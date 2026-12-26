@@ -6,7 +6,7 @@ use akort_daemon::AkortDaemon;
 use akort_daemon::error::NO_ROUTE_REASON;
 use akort_daemon::fixture::ids;
 use akort_daemon::harness::session_store as store;
-use akort_daemon::state::PendingRouteSwitch;
+use akort_daemon::routing::governance;
 use akort_daemon::storage::Tx;
 use akort_daemon::v1::{self, SendDeliveryMode as Mode};
 
@@ -41,7 +41,11 @@ pub(crate) async fn connect_only(d: &AkortDaemon, keys: &'static [&'static str])
 }
 
 /// Replaces `harness`'s models with `models`.
-async fn list_models(d: &AkortDaemon, harness: &'static str, models: &'static [&'static str]) {
+pub(crate) async fn list_models(
+    d: &AkortDaemon,
+    harness: &'static str,
+    models: &'static [&'static str],
+) {
     host(d, move |tx| {
         let old: Vec<_> = tx
             .rows::<v1::Model>()
@@ -84,7 +88,7 @@ pub(crate) async fn create(d: &AkortDaemon) -> Thread {
     }
 }
 
-async fn create_unpinned(d: &AkortDaemon) -> Thread {
+pub(crate) async fn create_unpinned(d: &AkortDaemon) -> Thread {
     connect_only(d, &[]).await;
     let thread = create(d).await;
     assert_eq!(route_of(d, &thread.agent), None);
@@ -97,7 +101,17 @@ pub(crate) async fn send(
     mode: Option<Mode>,
     fresh_context: bool,
 ) -> v1::Receipt {
-    let message_ref = Some(stage(d, &thread.target, "hello").await);
+    send_text(d, thread, "hello", mode, fresh_context).await
+}
+
+pub(crate) async fn send_text(
+    d: &AkortDaemon,
+    thread: &Thread,
+    text: &str,
+    mode: Option<Mode>,
+    fresh_context: bool,
+) -> v1::Receipt {
+    let message_ref = Some(stage(d, &thread.target, text).await);
     let request = v1::SendRequest {
         meta: meta(thread.target.clone(), 0),
         message_ref,
@@ -113,14 +127,14 @@ pub(crate) fn reason(receipt: &v1::Receipt) -> &str {
     &issue.provider.as_ref().expect("reason").reason_code
 }
 
-fn route_of(d: &AkortDaemon, agent: &str) -> Option<(String, String)> {
+pub(crate) fn route_of(d: &AkortDaemon, agent: &str) -> Option<(String, String)> {
     d.read(|s| {
         let route = s.get::<v1::Pin>(agent)?.route.clone()?;
         Some((route.harness_key, route.model_key))
     })
 }
 
-fn on(harness: &str, model: &str) -> Option<(String, String)> {
+pub(crate) fn on(harness: &str, model: &str) -> Option<(String, String)> {
     Some((harness.into(), model.into()))
 }
 
@@ -133,7 +147,7 @@ pub(crate) fn markers(d: &AkortDaemon, thread: &str) -> Vec<String> {
     labels.collect()
 }
 
-async fn forget_policies(d: &AkortDaemon) {
+pub(crate) async fn forget_policies(d: &AkortDaemon) {
     host(d, |tx| {
         let keys: Vec<_> = tx.rows::<v1::FallbackPolicy>().keys().cloned().collect();
         for key in keys {
@@ -258,45 +272,6 @@ async fn a_send_with_no_route_is_refused_and_writes_nothing() {
 }
 
 #[tokio::test]
-async fn a_send_waits_for_a_repin_or_an_open_model_decision() {
-    let dir = TestDir::new("auto-pin-exempt");
-    let d = common::open_seeded(&dir, clock());
-    connect_only(&d, &[ids::HARNESS_CLAUDE]).await;
-    let stopped = create(&d).await;
-    let stop = v1::StopAgentRequest {
-        meta: meta(entity(&stopped.agent), 0),
-        turn_id: String::new(),
-    };
-    assert_accepted(&d.submit(&owner(), stop).await.unwrap());
-    assert_eq!(route_of(&d, &stopped.agent), None);
-
-    let parked = create_unpinned(&d).await;
-    let agent = parked.agent.clone();
-    host(&d, move |tx| {
-        let mut row = tx.get::<v1::Agent>(&agent).cloned().unwrap();
-        row.state = Some(v1::AgentState::NeedsYou as i32);
-        tx.put(row);
-        let meta = tx.internal().agents.get_mut(&agent).unwrap();
-        meta.pending_route = Some(PendingRouteSwitch {
-            route_bytes: Vec::new(),
-            account_key: None,
-            context_policy: 0,
-            requested_generation: 0,
-            command_id: String::new(),
-            actor: String::new(),
-            device_id: String::new(),
-            target_bytes: Vec::new(),
-        });
-    })
-    .await;
-
-    for thread in [&stopped, &parked] {
-        assert_accepted(&send(&d, thread, Some(Mode::Auto), false).await);
-        assert_eq!(route_of(&d, &thread.agent), None, "the wait picks no route");
-    }
-}
-
-#[tokio::test]
 async fn a_denied_model_leaves_a_thread_that_can_still_send() {
     let dir = TestDir::new("auto-pin-denied");
     let d = common::open_seeded(&dir, clock());
@@ -341,9 +316,11 @@ async fn an_unroutable_promotion_holds_the_item_and_lets_the_command_stand() {
         edit: Some(v1::edit_queue_request::Edit::SetHeld(false)),
         ..Default::default()
     };
-    assert_accepted(&d.submit(&owner(), unhold(1)).await.unwrap());
+    let receipt = d.submit(&owner(), unhold(1)).await.unwrap();
+    assert_accepted(&receipt);
     let item = d.read(|s| s.get::<v1::QueueItem>("q-1").cloned().unwrap());
     assert!(item.held && item.claim_id.is_none());
+    assert_eq!(receipt.result, item.r#ref, "the receipt names the held row");
     let expected = format!("Not delivered: {NO_ROUTE_REASON}");
     assert_eq!(markers(&d, &thread.thread), [expected]);
 
@@ -352,6 +329,82 @@ async fn an_unroutable_promotion_holds_the_item_and_lets_the_command_stand() {
     assert_accepted(&d.submit(&owner(), unhold(revision)).await.unwrap());
     let item = d.read(|s| s.get::<v1::QueueItem>("q-1").cloned().unwrap());
     assert!(item.claim_id.is_some(), "the retry is dispatched");
+}
+
+#[tokio::test]
+async fn a_hold_stands_when_its_marker_cannot_be_written() {
+    let dir = TestDir::new("auto-pin-no-marker");
+    let d = common::open_seeded(&dir, clock());
+    let thread = create_unpinned(&d).await;
+    let thread_id = thread.thread.clone();
+    host(&d, move |tx| {
+        tx.put(v1::QueueItem {
+            r#ref: Some(tx.make_ref("queue", "q-1", 1)),
+            thread_id,
+            order_key: "q1".into(),
+            text_preview: "queued".into(),
+            held: true,
+            ..Default::default()
+        });
+        let queued = &mut tx.internal().queued_send_meta;
+        queued.insert("q-1".into(), Default::default());
+    })
+    .await;
+    host(&d, |tx| {
+        let renamed = "ALTER TABLE transcript_items RENAME TO transcript_gone";
+        tx.sql().execute_batch(renamed).unwrap();
+    })
+    .await;
+    let unhold = v1::EditQueueRequest {
+        meta: meta(entity("q-1"), 1),
+        item_id: "q-1".into(),
+        edit: Some(v1::edit_queue_request::Edit::SetHeld(false)),
+        ..Default::default()
+    };
+    let receipt = d.submit(&owner(), unhold).await.unwrap();
+    assert_accepted(&receipt);
+    let item = d.read(|s| s.get::<v1::QueueItem>("q-1").cloned().unwrap());
+    assert!(item.held);
+    assert_eq!(receipt.result, item.r#ref);
+}
+
+#[tokio::test]
+async fn a_route_dispatch_would_refuse_is_never_pinned() {
+    let dir = TestDir::new("auto-pin-governed");
+    let d = common::open_seeded(&dir, clock());
+    forget_policies(&d).await;
+    let models: &[&str] = &["claude-opus-5-5", "claude-sonnet-5-5"];
+    list_models(&d, ids::HARNESS_CLAUDE, models).await;
+    connect_only(&d, &[ids::HARNESS_CLAUDE]).await;
+    host(&d, |tx| {
+        // The best seeded Claude account has 88% left.
+        let floor = Some(95);
+        governance::put_policy(tx.sql(), "coordinator", "claude-opus-5-5", false, floor, 0)
+            .unwrap();
+        tx.put(v1::FallbackPolicy {
+            r#ref: Some(tx.make_ref("policies", "policy-effort", 1)),
+            scope: Some(v1::fallback_policy::Scope::RoleKey("coordinator".into())),
+            primary: Some(v1::RouteTarget {
+                environment_id: tx.env.to_owned(),
+                harness_key: ids::HARNESS_CLAUDE.into(),
+                model_key: "claude-haiku-5-5".into(),
+                pool_key: ids::POOL_CLAUDE.into(),
+                effort_key: Some("high".into()),
+                execution_mode: Some(v1::RouteExecutionMode::LocalExecution as i32),
+            }),
+            ..Default::default()
+        });
+    })
+    .await;
+    let thread = create(&d).await;
+    assert_eq!(
+        route_of(&d, &thread.agent),
+        on("claude", "claude-sonnet-5-5")
+    );
+    assert_accepted(&send(&d, &thread, None, false).await);
+    let rig = Rig::new(&d);
+    rig.drain().await;
+    assert_eq!(rig.1.delivered_turns().len(), 1);
 }
 
 /// Sends, then takes the pin away as an older daemon would have left it; `keep_origin` keeps the recorded fence.

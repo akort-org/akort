@@ -15,4 +15,5 @@ mod outage_auto_resume;
 mod recovery_batches;
 mod send_auto_pin;
 mod send_launch_window;
+mod send_route_waits;
 mod wal_recovery;

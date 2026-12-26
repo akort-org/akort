@@ -44,7 +44,7 @@ pub mod title;
 pub mod watchers;
 pub mod waves;
 
-pub(crate) use auto_pin::try_pin_migrated_route;
+pub(crate) use auto_pin::pin_best_route;
 
 pub fn cancel_intent_key(attempt_intent_key: &str) -> String {
     format!("cancel:{attempt_intent_key}")
@@ -711,7 +711,7 @@ fn create_mission_with_workspaces(
         delivery::dispatch_goal(tx, &root_id, request, goal)?;
     } else if let Some(route) = &request.initial_route {
         scheduler::pin_initial_route(tx, &root_id, route)?;
-    } else if !auto_pin::pin_best_route(tx, &root_id, None, None) {
+    } else if !auto_pin::pin_best_route(tx, &root_id, None, None)? {
         tracing::warn!(agent_id = %root_id, "mission created without a route pin; its first Send looks again");
     }
     Ok(Accepted::completed(1, result))
@@ -887,6 +887,9 @@ pub fn send_with_attachments(
 
 /// A Send whose turn the runtime has not yet acknowledged; a second Send would start a competing turn.
 pub(super) fn unsettled_send(tx: &Tx, agent_id: &str) -> Result<bool, crate::error::Rejection> {
+    if tx.has_staged_outbox_for(("agents", agent_id), &[OUTBOX_KIND_SEND]) {
+        return Ok(true);
+    }
     tx.sql
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM outbox WHERE kind = ?1 AND target_kind = 'agents' AND target_id = ?2 AND state != 'done')",
@@ -1073,11 +1076,12 @@ pub fn edit_queue(tx: &mut Tx, request: &v1::EditQueueRequest) -> Decision {
             .iter()
             .find(|(_, a)| a.thread_id == thread_id)
             .map(|(id, _)| id.clone())
-        && delivery::promote_next_queued_send(tx, &agent_id, true)?
-        && let Some(updated) = tx.get::<v1::QueueItem>(&request.item_id)
     {
-        rev = revision(&updated.r#ref);
-        result = updated.r#ref.clone();
+        delivery::promote_next_queued_send(tx, &agent_id, true)?;
+        if let Some(updated) = tx.get::<v1::QueueItem>(&request.item_id) {
+            rev = revision(&updated.r#ref);
+            result = updated.r#ref.clone();
+        }
     }
     Ok(Accepted::completed(rev, result))
 }
@@ -1855,7 +1859,6 @@ pub(crate) fn restart_seeded_in_tx(
         meta.turn_settled = false;
         meta.turn_generation
     };
-    scheduler::launches::debit(tx, &agent_id);
     let thread_id = agent.thread_id.clone();
     tx.put(v1::TranscriptItem {
         r#ref: Some(tx.make_ref("transcript", &item_id, 1)),
@@ -3602,7 +3605,6 @@ fn fail_claim(
         waves::on_turn_settled(tx, &s.agent_id)?;
     }
     if let Some((agent_id, turn_id)) = &s.started_turn {
-        scheduler::launches::cancel(tx, agent_id);
         // A stale Send that came off the queue is back in it, unheld: nothing was lost.
         let requeued = from_queue && failure.code == Some(IssueCode::StaleTurn as i32);
         if !requeued && !s.intent_key.starts_with(waves::WAKE_KEY_PREFIX) {
@@ -3841,7 +3843,6 @@ fn close_send(
     if let Some((agent_id, _)) = &s.started_turn
         && let Some(agent) = tx.get::<v1::Agent>(agent_id).cloned()
     {
-        scheduler::launches::cancel(tx, agent_id);
         let ordinal = citations::next_ordinal(tx, &agent.thread_id)?;
         let turn_id = tx
             .internal_ref()

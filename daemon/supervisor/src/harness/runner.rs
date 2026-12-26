@@ -412,11 +412,7 @@ fn gate_in_tx(
             "agent {agent_id} has no complete route identity (model, role, mission, account)"
         )));
     };
-    if route
-        .effort_key
-        .as_deref()
-        .is_some_and(|effort| !effort.is_empty())
-    {
+    if !governance::effort_enforceable(&route) {
         return Err(refused(
             "reasoning effort cannot be enforced by the runtime adapter",
         ));

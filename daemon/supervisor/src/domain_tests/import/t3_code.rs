@@ -215,10 +215,6 @@ async fn t3_code_migration_creates_real_entities_and_removes_atomically() {
         "commit_snapshot must not eagerly pin migrated routes"
     );
     daemon.read(|s| {
-        assert_eq!(
-            s.internal.accounts["acct-claude"].launches_in_window, 0,
-            "commit_snapshot must leave launches_in_window untouched"
-        );
         assert!(
             s.rows::<v1::RouteEvent>().is_empty(),
             "commit_snapshot must emit zero RouteEvents"

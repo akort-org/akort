@@ -423,7 +423,7 @@ fn a_model_kept_for_a_pin_is_not_picked_for_a_new_agent() {
                 ..Default::default()
             });
             tx.internal().agents.entry(agent.clone()).or_default();
-            Ok(crate::mission::try_pin_migrated_route(
+            Ok(crate::mission::test_support::try_pin_migrated_route(
                 tx, &agent, None, None,
             ))
         })

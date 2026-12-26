@@ -5,10 +5,12 @@ use std::collections::BTreeSet;
 use akort_proto::v1;
 use akort_proto::v1::{AccountLifecycleStatus, AgentState, IssueCode};
 
-use super::{mission_of_agent, refresh_mission, repin_route, set_agent_state};
+use super::{mission_of_agent, repin_after_stop, repin_route};
 use crate::error::{NO_ROUTE_REASON, ROUTES_BUSY_REASON, Rejection, issue};
-use crate::routing::governance::{SCARCE_TIER_MODELS, load_policy};
-use crate::scheduler;
+use crate::routing::accounts::usable::may_serve;
+use crate::routing::governance::SCARCE_TIER_MODELS;
+use crate::scheduler::initial_route::{self, Assessed, InitialPin, execution_env};
+use crate::scheduler::{self, InFlight};
 use crate::state::{DaemonState, account_status, agent_state};
 use crate::storage::Tx;
 
@@ -28,88 +30,87 @@ pub(super) fn no_route(reason: &str) -> Rejection {
 }
 
 /// Pins an unpinned agent for a Send. Every exit but `Installed` leaves the ledger untouched.
-pub(super) fn ensure_send_route(tx: &mut Tx, agent_id: &str) -> SendRoute {
+pub(super) fn ensure_send_route(tx: &mut Tx, agent_id: &str) -> Result<SendRoute, Rejection> {
     if tx.get::<v1::Pin>(agent_id).is_some() {
-        return SendRoute::Pinned;
+        return Ok(SendRoute::Pinned);
+    }
+    if awaits_repin(tx, agent_id) {
+        return retry_repin(tx, agent_id);
     }
     if route_pending(tx, agent_id) {
-        return SendRoute::Pending;
+        return Ok(SendRoute::Pending);
     }
     let migrated = crate::harness::session_store::read_migrated_thread_meta(tx.sql(), agent_id);
     let (provider, model) = migrated
         .map(|meta| (meta.source_provider, meta.source_model))
         .unwrap_or_default();
-    if !try_pin_migrated_route(tx, agent_id, provider.as_deref(), model.as_deref()) {
-        return SendRoute::Missing(missing_reason(tx, agent_id));
+    if pin_best_route(tx, agent_id, provider.as_deref(), model.as_deref())? {
+        return Ok(SendRoute::Installed);
     }
-    SendRoute::Installed
+    Ok(SendRoute::Missing(missing_reason(tx, agent_id)?))
 }
 
-/// The agent's route is not lost but on its way: a live turn, a re-pin after Stop, an open owner decision, or a spawn
-/// the scheduler parked with its task.
+fn awaits_repin(tx: &Tx, agent_id: &str) -> bool {
+    let agents = &tx.internal_ref().agents;
+    agents.get(agent_id).is_some_and(|meta| meta.awaiting_repin)
+}
+
+/// A resumed agent goes back to its own route; its Sends wait while that route is refused, never move to another one.
+fn retry_repin(tx: &mut Tx, agent_id: &str) -> Result<SendRoute, Rejection> {
+    let refusals = [
+        IssueCode::GateBlocked,
+        IssueCode::InvalidArgument,
+        IssueCode::NotFound,
+    ];
+    match repin_after_stop(tx, agent_id) {
+        Ok(()) if tx.get::<v1::Pin>(agent_id).is_some() => Ok(SendRoute::Installed),
+        Ok(()) => Ok(SendRoute::Pending),
+        Err(rejection)
+            if rejection
+                .code()
+                .is_some_and(|code| refusals.contains(&code)) =>
+        {
+            tracing::warn!(%agent_id, ?rejection, "the resumed agent's route is still refused; its Sends wait");
+            Ok(SendRoute::Pending)
+        }
+        Err(rejection) => Err(rejection),
+    }
+}
+
+/// Something live will pin the agent: its running turn, the resume after a Stop, or an open owner decision on a model.
 fn route_pending(tx: &Tx, agent_id: &str) -> bool {
     let Some(agent) = tx.get::<v1::Agent>(agent_id) else {
         return false;
     };
-    let state = agent_state(agent);
-    if let Some(meta) = tx.internal_ref().agents.get(agent_id) {
-        let live_turn = meta.active_attempt.is_some() && !meta.turn_settled;
-        let stopped = state == Some(AgentState::Stopped) || meta.explicit_stop;
-        if live_turn
-            || meta.awaiting_repin
-            || meta.pending_route.is_some()
-            || stopped && repin_route(tx, agent_id).is_some()
-        {
-            return true;
-        }
-    }
-    let model_decision_open = tx.rows::<v1::OwnerRequest>().values().any(|request| {
-        request.source_id == agent_id
-            && request.blocking
-            && request.resolution.is_none()
-            && matches!(
-                request.body,
-                Some(v1::owner_request::Body::ModelApproval(_))
-            )
-    });
-    let parked_spawn = state == Some(AgentState::Queued)
-        && tx.rows::<v1::QueueItem>().iter().any(|(id, item)| {
-            item.thread_id == agent.thread_id
-                && item.claim_id.is_none()
-                && !item.held
-                && !tx.internal_ref().queued_send_meta.contains_key(id)
-        });
-    model_decision_open || parked_spawn
-}
-
-/// A parked agent that just got its pin has nothing left to wait for; without this its Sends would only queue.
-pub(super) fn unpark(tx: &mut Tx, agent_id: &str) -> Result<(), Rejection> {
-    let parked = tx
-        .get::<v1::Agent>(agent_id)
-        .is_some_and(|agent| agent_state(agent) == Some(AgentState::Queued))
-        && tx
-            .internal_ref()
-            .agents
-            .get(agent_id)
-            .is_some_and(|meta| meta.turn_settled);
-    if parked {
-        set_agent_state(tx, agent_id, AgentState::Waiting)?;
-        if let Some(mission_id) = mission_of_agent(tx.state(), agent_id) {
-            refresh_mission(tx, &mission_id);
-        }
-    }
-    Ok(())
+    let Some(meta) = tx.internal_ref().agents.get(agent_id) else {
+        return false;
+    };
+    let stopped = agent_state(agent) == Some(AgentState::Stopped) || meta.explicit_stop;
+    let model_decision_open = || {
+        tx.rows::<v1::OwnerRequest>().values().any(|request| {
+            request.source_id == agent_id
+                && request.blocking
+                && request.resolution.is_none()
+                && matches!(
+                    request.body,
+                    Some(v1::owner_request::Body::ModelApproval(_))
+                )
+        })
+    };
+    meta.active_attempt.is_some() && !meta.turn_settled
+        || stopped && repin_route(tx, agent_id).is_some()
+        || model_decision_open()
 }
 
 /// A usable account that is only out of launches, in backoff or cooling down needs time, not a new connection.
-pub(super) fn missing_reason(tx: &Tx, agent_id: &str) -> &'static str {
+pub(super) fn missing_reason(tx: &Tx, agent_id: &str) -> Result<&'static str, Rejection> {
     let state = tx.state();
+    let in_flight = InFlight::read(tx, agent_id)?;
     let exec_env = execution_env(tx, agent_id);
     let now_ms = tx.now.timestamp_millis();
-    let pools: BTreeSet<String> = connected_harnesses(state)
+    let routes: Vec<v1::RouteTarget> = connected_harnesses(state)
         .iter()
         .flat_map(|harness| candidate_routes(tx, agent_id, &exec_env, harness, None))
-        .map(|route| route.pool_key)
         .collect();
     let busy = state.internal.accounts.iter().any(|(key, meta)| {
         let Some(account) = state.get::<v1::Account>(key) else {
@@ -118,43 +119,29 @@ pub(super) fn missing_reason(tx: &Tx, agent_id: &str) -> &'static str {
         let usable = match account_status(account) {
             Some(AccountLifecycleStatus::AccountStatusActive) => {
                 scheduler::account_health_admits(account)
-                    && !scheduler::account_admits(state, key, now_ms)
+                    && !scheduler::account_admits(state, &in_flight, key, now_ms)
             }
             Some(AccountLifecycleStatus::AccountStatusCooldown) => true,
             _ => false,
         };
-        usable && pools.contains(&meta.pool_key)
+        usable
+            && routes
+                .iter()
+                .any(|route| route.pool_key == meta.pool_key && may_serve(state, key, route))
     });
-    if busy {
+    Ok(if busy {
         ROUTES_BUSY_REASON
     } else {
         NO_ROUTE_REASON
-    }
+    })
 }
 
-/// A model that needs the Owner's word is never picked for them, however its key is prefixed.
-fn needs_owner(tx: &Tx, role_key: &str, model_key: &str) -> bool {
+/// A scarce model is never picked for the Owner, however its key is prefixed and whatever was approved before.
+fn is_scarce(model_key: &str) -> bool {
     let tail = model_key.rsplit('/').next().unwrap_or(model_key);
-    if SCARCE_TIER_MODELS
+    SCARCE_TIER_MODELS
         .iter()
         .any(|scarce| scarce.eq_ignore_ascii_case(tail))
-    {
-        return true;
-    }
-    match load_policy(tx.sql, role_key, model_key) {
-        Ok(policy) => policy.require_owner_approval,
-        Err(error) => {
-            tracing::warn!(%role_key, %model_key, %error, "model policy unreadable; not auto-picking it");
-            true
-        }
-    }
-}
-
-fn execution_env(tx: &Tx, agent_id: &str) -> String {
-    tx.get::<v1::Agent>(agent_id)
-        .map(|agent| agent.execution_environment_id.clone())
-        .filter(|env| !env.is_empty())
-        .unwrap_or_else(|| tx.env.to_owned())
 }
 
 fn role_of(tx: &Tx, agent_id: &str) -> String {
@@ -245,7 +232,6 @@ fn candidate_routes(
     if pools.is_empty() || !is_connected_harness(state, harness_key) {
         return Vec::new();
     }
-    let role_key = role_of(tx, agent_id);
     let preferred = state
         .providers
         .by_harness(harness_key)
@@ -269,7 +255,7 @@ fn candidate_routes(
         .filter(|model| model.harness_key == harness_key && !model.model_key.trim().is_empty())
         .filter(|model| crate::harness::catalog_sync::is_offered(model))
         .filter(|model| {
-            let held = needs_owner(tx, &role_key, &model.model_key);
+            let held = is_scarce(&model.model_key);
             if held && match_rank(&model.model_key) < 2 {
                 tracing::warn!(%agent_id, model_key = %model.model_key,
                     "the thread's own model needs owner approval; auto-pin skips it");
@@ -315,49 +301,55 @@ fn candidate_routes(
     routes
 }
 
-/// [`pin_best_route`] for work that starts now: the pin is charged to its account as a launch.
-pub(crate) fn try_pin_migrated_route(
-    tx: &mut Tx<'_>,
-    agent_id: &str,
-    preferred_provider: Option<&str>,
-    preferred_model: Option<&str>,
-) -> bool {
-    let pinned = pin_best_route(tx, agent_id, preferred_provider, preferred_model);
-    if pinned {
-        scheduler::launches::debit(tx, agent_id);
-    }
-    pinned
-}
-
 /// Pins an unpinned agent on its migrated provider and model, else its role policy's primary, else the first
 /// connected harness that admits it, local before remote. `false` when it was pinned already or nothing admits it.
-pub(super) fn pin_best_route(
+pub(crate) fn pin_best_route(
     tx: &mut Tx<'_>,
     agent_id: &str,
     preferred_provider: Option<&str>,
     preferred_model: Option<&str>,
-) -> bool {
+) -> Result<bool, Rejection> {
     if tx.get::<v1::Pin>(agent_id).is_some() {
-        return false;
+        return Ok(false);
     }
+    match best_route(tx, agent_id, preferred_provider, preferred_model)? {
+        Some(initial) => initial_route::install(tx, agent_id, initial).map(|_| true),
+        None => Ok(false),
+    }
+}
+
+fn best_route(
+    tx: &Tx<'_>,
+    agent_id: &str,
+    preferred_provider: Option<&str>,
+    preferred_model: Option<&str>,
+) -> Result<Option<InitialPin>, Rejection> {
     let exec_env = execution_env(tx, agent_id);
-    let try_routes = |tx: &mut Tx<'_>, routes: Vec<v1::RouteTarget>| {
-        routes
-            .iter()
-            .any(|route| scheduler::pin_initial_route(tx, agent_id, route).is_ok())
+    let in_flight = InFlight::read(tx, agent_id)?;
+    let first_ready = |routes: Vec<v1::RouteTarget>| -> Result<Option<InitialPin>, Rejection> {
+        for route in routes {
+            match initial_route::assess(tx, &in_flight, agent_id, &route)? {
+                Assessed::Ready(initial) => return Ok(Some(initial)),
+                Assessed::NoAccount => {}
+                Assessed::Refused(why) => tracing::warn!(
+                    %agent_id, harness_key = %route.harness_key, model_key = %route.model_key, why,
+                    "auto-pin skips a route dispatch would refuse"
+                ),
+            }
+        }
+        Ok(None)
     };
 
     if let Some(harness_key) = preferred_provider.and_then(canonical_migrated_harness) {
         let mut routes = candidate_routes(tx, agent_id, &exec_env, &harness_key, preferred_model);
         routes.extend(undiscovered_route(
             tx,
-            agent_id,
             &exec_env,
             &harness_key,
             preferred_model,
         ));
-        if try_routes(tx, routes) {
-            return true;
+        if let Some(initial) = first_ready(routes)? {
+            return Ok(Some(initial));
         }
     }
 
@@ -374,11 +366,11 @@ pub(super) fn pin_best_route(
         if primary.effort_key.as_deref() == Some("") {
             primary.effort_key = None;
         }
-        if needs_owner(tx, &role_key, &primary.model_key) {
+        if is_scarce(&primary.model_key) {
             tracing::warn!(%agent_id, model_key = %primary.model_key,
                 "the role policy's model needs owner approval; auto-pin skips it");
-        } else if try_routes(tx, vec![primary]) {
-            return true;
+        } else if let Some(initial) = first_ready(vec![primary])? {
+            return Ok(Some(initial));
         }
     }
 
@@ -386,16 +378,15 @@ pub(super) fn pin_best_route(
         .iter()
         .flat_map(|harness| candidate_routes(tx, agent_id, &exec_env, harness, preferred_model))
         .collect();
-    let (local, remote) = routes.into_iter().partition(|route| {
+    let (local, remote): (Vec<_>, Vec<_>) = routes.into_iter().partition(|route| {
         route.execution_mode == Some(v1::RouteExecutionMode::LocalExecution as i32)
     });
-    try_routes(tx, local) || try_routes(tx, remote)
+    first_ready(local.into_iter().chain(remote).collect())
 }
 
 /// A migrated thread's own model on its own harness, before discovery has listed any of that harness's models.
 fn undiscovered_route(
     tx: &Tx,
-    agent_id: &str,
     exec_env: &str,
     harness_key: &str,
     wanted: Option<&str>,
@@ -408,10 +399,7 @@ fn undiscovered_route(
     let Some(model_key) = wanted.map(str::trim).filter(|model| !model.is_empty()) else {
         return Vec::new();
     };
-    if listed
-        || !is_connected_harness(state, harness_key)
-        || needs_owner(tx, &role_of(tx, agent_id), model_key)
-    {
+    if listed || !is_connected_harness(state, harness_key) || is_scarce(model_key) {
         return Vec::new();
     }
     pools_of(state, harness_key)

@@ -317,8 +317,10 @@ impl AkortDaemon {
             {
                 return Err(invalid());
             }
+            let in_flight = scheduler::InFlight::read(tx, &agent)?;
             let ranked = scheduler::ranked_accounts(
                 tx.state(),
+                &in_flight,
                 &candidate.route.pool_key,
                 tx.now.timestamp_millis(),
             );

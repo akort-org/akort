@@ -243,6 +243,20 @@ async fn reactions_keep_pins_and_isolate_aimd_to_new_launches() {
         .await
         .expect("grow");
     assert_eq!(grown, 5);
+    // Seven seeded agents hold turns on north: the window admits a launch only once fewer than five do.
+    let full = spawn(&daemon, "worker", Some(ids::POOL_CODEX_ATLAS)).await;
+    assert_eq!(pin(&daemon, &full).account_key, ids::ACCOUNT_CODEX_TEAM);
+    daemon
+        .host(|tx| {
+            for agent in ["agent-w001", "agent-w002", "agent-w003"] {
+                let meta = tx.internal().agents.get_mut(agent).expect("seeded");
+                meta.turn_settled = true;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap()
+        .unwrap();
     let launched = spawn(&daemon, "worker", Some(ids::POOL_CODEX_ATLAS)).await;
     assert_eq!(pin(&daemon, &launched).account_key, ids::ACCOUNT_NORTH);
 
@@ -1731,9 +1745,20 @@ async fn connect_account_keeps_unverified_health_until_probed_and_admits_consist
         "connect_account must not fabricate a probe timestamp"
     );
 
-    assert!(daemon.read(|s| akort_daemon::scheduler::account_admits(s, "codex-unprobed", now_ms)));
-    let ranked =
-        daemon.read(|s| akort_daemon::scheduler::ranked_accounts(s, ids::POOL_CODEX_ATLAS, now_ms));
+    assert!(daemon.read(|s| akort_daemon::scheduler::account_admits(
+        s,
+        &Default::default(),
+        "codex-unprobed",
+        now_ms
+    )));
+    let ranked = daemon.read(|s| {
+        akort_daemon::scheduler::ranked_accounts(
+            s,
+            &Default::default(),
+            ids::POOL_CODEX_ATLAS,
+            now_ms,
+        )
+    });
     assert!(ranked.iter().any(|k| k == "codex-unprobed"));
     assert_eq!(
         ranked.last().map(String::as_str),
@@ -1755,7 +1780,12 @@ async fn connect_account_keeps_unverified_health_until_probed_and_admits_consist
         .await
         .expect("drain unprobed account");
     assert_eq!(phase(&drained), v1::ReceiptPhase::Completed);
-    assert!(!daemon.read(|s| akort_daemon::scheduler::account_admits(s, "codex-unprobed", now_ms)));
+    assert!(!daemon.read(|s| akort_daemon::scheduler::account_admits(
+        s,
+        &Default::default(),
+        "codex-unprobed",
+        now_ms
+    )));
     let reactivated = daemon
         .submit(
             &owner(),

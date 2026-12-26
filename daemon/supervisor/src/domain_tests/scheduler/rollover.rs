@@ -40,11 +40,15 @@ async fn rollover_walks_past_a_gated_first_candidate_to_an_eligible_cold_one() {
                 .cloned()
                 .expect("claude-max meta");
             tx.internal().accounts.insert("claude-zeta".into(), meta);
-            let alternatives: Vec<String> =
-                ranked_accounts(tx.state(), ids::POOL_CLAUDE, now_ms(tx))
-                    .into_iter()
-                    .filter(|key| key != ids::ACCOUNT_CLAUDE_TEAM)
-                    .collect();
+            let alternatives: Vec<String> = ranked_accounts(
+                tx.state(),
+                &Default::default(),
+                ids::POOL_CLAUDE,
+                now_ms(tx),
+            )
+            .into_iter()
+            .filter(|key| key != ids::ACCOUNT_CLAUDE_TEAM)
+            .collect();
             assert_eq!(alternatives.len(), 2, "{alternatives:?}");
             let key = crate::handoff::Route::new(&route, &alternatives[0]).session_key(&agent);
             store::put_handle(tx, &test_support::handle(&key, HandleState::Warm))

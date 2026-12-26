@@ -13,6 +13,7 @@ use sha2::{Digest, Sha256};
 use super::accounts::harness_for_provider;
 use crate::authz::CanonicalRole;
 use crate::error::{GuardrailEvent, GuardrailKind, Rejection};
+use crate::scheduler::InFlight;
 use crate::state::{AccountEndpoint, DaemonState, SecretRef};
 use crate::storage::{ResolvedSpawn, consume_model_approval, verify_model_approval_grant};
 
@@ -345,12 +346,13 @@ impl<F: Fn(&str) -> LiveAccount> LiveDispatchState for F {
 #[doc(hidden)]
 pub struct DaemonLiveState<'a> {
     pub state: &'a DaemonState,
+    pub in_flight: &'a InFlight,
     pub now_ms: i64,
 }
 
 impl LiveDispatchState for DaemonLiveState<'_> {
     fn account(&self, account_id: &str) -> LiveAccount {
-        live_account_from_state(self.state, account_id, self.now_ms, false)
+        live_account_from_state(self.state, account_id, self.now_ms, Some(self.in_flight))
     }
 }
 
@@ -363,7 +365,7 @@ pub struct DispatchLiveState<'a> {
 
 impl LiveDispatchState for DispatchLiveState<'_> {
     fn account(&self, account_id: &str) -> LiveAccount {
-        live_account_from_state(self.state, account_id, self.now_ms, true)
+        live_account_from_state(self.state, account_id, self.now_ms, None)
     }
 }
 
@@ -371,12 +373,11 @@ fn live_account_from_state(
     state: &DaemonState,
     account_id: &str,
     now_ms: i64,
-    existing_pin: bool,
+    new_pin: Option<&InFlight>,
 ) -> LiveAccount {
-    let eligible = if existing_pin {
-        crate::scheduler::account_dispatch_eligible(state, account_id, now_ms)
-    } else {
-        crate::scheduler::account_admits(state, account_id, now_ms)
+    let eligible = match new_pin {
+        None => crate::scheduler::account_dispatch_eligible(state, account_id, now_ms),
+        Some(in_flight) => crate::scheduler::account_admits(state, in_flight, account_id, now_ms),
     };
     let mut any_quota = false;
     let mut worst_used = 0.0_f64;
@@ -925,6 +926,23 @@ fn insert_pending(
         }
         Err(error) => Err(error.into()),
     }
+}
+
+/// Whether `evaluate` would admit the dispatch now, decided without asking the owner or writing anything.
+pub fn would_admit(
+    sql: &Connection,
+    input: &GovernanceInput<'_>,
+    live: &dyn LiveDispatchState,
+) -> Result<bool, GovernanceError> {
+    Ok(matches!(
+        assess(sql, input, live)?,
+        Assessment::Admit | Assessment::Approved(_)
+    ))
+}
+
+/// No runtime adapter can enforce a reasoning effort yet, so a route that names one never dispatches.
+pub fn effort_enforceable(route: &v1::RouteTarget) -> bool {
+    route.effort_key.as_deref().is_none_or(str::is_empty)
 }
 
 /// The single governance gate for every new pin; records a pending binding when the owner must decide.

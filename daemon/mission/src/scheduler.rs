@@ -14,7 +14,7 @@ use crate::authz::CanonicalRole;
 #[doc(hidden)]
 pub use crate::capacity::tx_state_dir;
 pub use crate::capacity::{
-    DEFAULT_ACCOUNT_CAPACITY, account_admits, account_dispatch_eligible, aimd_admits,
+    DEFAULT_ACCOUNT_CAPACITY, InFlight, account_admits, account_dispatch_eligible, aimd_admits,
 };
 pub(crate) use crate::capacity::{account_health_admits, now_ms};
 use crate::clock::{digest_hex, from_ts, ts};
@@ -78,7 +78,6 @@ pub enum ErrorOutcome {
 
 pub fn aimd_halve(meta: &mut AccountMeta) {
     meta.aimd_window = (meta.aimd_window / 2).max(1);
-    meta.launches_in_window = 0;
 }
 
 pub fn aimd_grow(meta: &mut AccountMeta) {
@@ -113,12 +112,19 @@ fn pin_count(state: &DaemonState, account_key: &str) -> usize {
 }
 
 /// Eligible accounts of a pool ranked by verified health, unreserved headroom, workload, then stable key.
-pub fn ranked_accounts(state: &DaemonState, pool_key: &str, now_ms: i64) -> Vec<String> {
+pub fn ranked_accounts(
+    state: &DaemonState,
+    in_flight: &InFlight,
+    pool_key: &str,
+    now_ms: i64,
+) -> Vec<String> {
     let mut eligible: Vec<(String, u8, f64, usize)> = state
         .internal
         .accounts
         .iter()
-        .filter(|(key, meta)| meta.pool_key == pool_key && account_admits(state, key, now_ms))
+        .filter(|(key, meta)| {
+            meta.pool_key == pool_key && account_admits(state, in_flight, key, now_ms)
+        })
         .map(|(key, _)| {
             let health_rank = state.get::<v1::Account>(key).map_or(2, account_health_rank);
             (
@@ -160,11 +166,12 @@ fn managed_account_ids(
 /// [`admitting_accounts`] without those known not to serve the route's model.
 fn route_accounts(
     tx: &Tx,
+    in_flight: &InFlight,
     route: &v1::RouteTarget,
     leaving: Option<&str>,
     agent_id: Option<&str>,
 ) -> Result<Vec<String>, crate::error::Rejection> {
-    let mut accounts = admitting_accounts(tx, route, leaving, agent_id)?;
+    let mut accounts = admitting_accounts(tx, in_flight, route, leaving, agent_id)?;
     accounts.retain(|key| crate::routing::accounts::usable::may_serve(tx.state(), key, route));
     Ok(accounts)
 }
@@ -173,13 +180,14 @@ fn route_accounts(
 /// sources come first in `account_sources` pick order (F503-verified, CLIProxy cooldowns skipped), then legacy accounts.
 fn admitting_accounts(
     tx: &Tx,
+    in_flight: &InFlight,
     route: &v1::RouteTarget,
     leaving: Option<&str>,
     agent_id: Option<&str>,
 ) -> Result<Vec<String>, crate::error::Rejection> {
     use crate::routing::accounts::{self, AccountError, PoolDecision};
     let now = now_ms(tx);
-    let ranked = ranked_accounts(tx.state(), &route.pool_key, now);
+    let ranked = ranked_accounts(tx.state(), in_flight, &route.pool_key, now);
     let provider = accounts::provider_for_harness(&route.harness_key);
     let managed = managed_account_ids(tx.sql, provider)?;
     if managed.is_empty() {
@@ -199,7 +207,7 @@ fn admitting_accounts(
                 .accounts
                 .get(&source.account_id)
                 .is_some_and(|meta| meta.pool_key == route.pool_key)
-            && account_admits(tx.state(), &source.account_id, now)
+            && account_admits(tx.state(), in_flight, &source.account_id, now)
             && !state_dir
                 .is_some_and(|dir| accounts::is_source_in_cliproxy_cooldown(dir, source, now_secs))
             && state_dir
@@ -432,8 +440,7 @@ pub(crate) fn emit_handoff_transcript(
     Ok(())
 }
 
-/// Installs the agent's single active pin at a freshly allocated generation. An unfinished turn or an open launch
-/// charges it to the account's window now; an idle pin is charged by its first Send.
+/// Installs the agent's single active pin at a freshly allocated generation.
 /// The only allocator: a generation is never reused, even after its pin was released.
 #[doc(hidden)]
 pub fn install_pin(
@@ -470,7 +477,6 @@ pub fn install_pin(
             },
         )?;
     }
-    launches::on_pin_installed(tx, agent_id);
     new_route_event(
         tx,
         agent_id,
@@ -589,7 +595,12 @@ fn waits_on_cross_family_quota(state: &DaemonState, agent_id: &str) -> bool {
 
 /// A route the reviewer may run on (its pin or a policy entry) that an account now admits.
 /// A green report on one account says nothing about the cross-family rule, so the wait overlay outlives it until this holds.
-fn cross_family_route_recovered(state: &DaemonState, agent_id: &str, now_ms: i64) -> bool {
+fn cross_family_route_recovered(
+    state: &DaemonState,
+    in_flight: &InFlight,
+    agent_id: &str,
+    now_ms: i64,
+) -> bool {
     let author = reviewer_author(state, agent_id);
     let policy = state
         .internal
@@ -606,7 +617,7 @@ fn cross_family_route_recovered(state: &DaemonState, agent_id: &str, now_ms: i64
         .chain(chain.into_iter().flatten().map(|candidate| candidate.route))
         .any(|route| {
             cross_family_ok(state, author.as_deref(), &route).is_ok()
-                && !ranked_accounts(state, &route.pool_key, now_ms).is_empty()
+                && !ranked_accounts(state, in_flight, &route.pool_key, now_ms).is_empty()
         })
 }
 
@@ -627,6 +638,7 @@ fn resolve_route_account(
         reviewer_author(tx.state(), agent_id).as_deref(),
         target_route,
     )?;
+    let in_flight = InFlight::read(tx, agent_id)?;
     if tx
         .get::<v1::Pool>(&target_route.pool_key)
         .is_some_and(|pool| pool.harness_key != target_route.harness_key)
@@ -644,7 +656,7 @@ fn resolve_route_account(
             if !in_pool || account.harness_key != target_route.harness_key {
                 return Err(invalid());
             }
-            if !route_accounts(tx, target_route, None, None)?
+            if !route_accounts(tx, &in_flight, target_route, None, None)?
                 .iter()
                 .any(|admitted| admitted == key)
             {
@@ -652,7 +664,7 @@ fn resolve_route_account(
             }
             Ok(key.to_owned())
         }
-        None => route_accounts(tx, target_route, None, None)?
+        None => route_accounts(tx, &in_flight, target_route, None, None)?
             .into_iter()
             .find(|key| {
                 tx.get::<v1::Account>(key)
@@ -821,45 +833,7 @@ fn supersede_pending_route(
     Ok(())
 }
 
-pub(crate) fn pin_initial_route(
-    tx: &mut Tx,
-    agent_id: &str,
-    route: &v1::RouteTarget,
-) -> Result<v1::Pin, crate::error::Rejection> {
-    let exec_env = tx
-        .get::<v1::Agent>(agent_id)
-        .map(|agent| agent.execution_environment_id.clone())
-        .filter(|env| !env.is_empty())
-        .unwrap_or_else(|| tx.env.to_owned());
-    if route.model_key.is_empty() {
-        return Err(invalid());
-    }
-    let mode = validate_route(route, &exec_env)?;
-    let account_key = resolve_route_account(tx, agent_id, route, None)?;
-    let pin = install_pin(
-        tx,
-        agent_id,
-        route.clone(),
-        &account_key,
-        RouteEventKind::Pinned,
-        None,
-        "initial_route",
-    )?;
-    if mode == RouteExecutionMode::RemoteInferenceLocalExecution {
-        crate::remote::enqueue_slot_reservation(tx, agent_id, &pin);
-    }
-    let mission_id = mission_of_agent(tx.state(), agent_id).unwrap_or_default();
-    let role_key = tx
-        .get::<v1::Agent>(agent_id)
-        .map(|agent| agent.role_key.clone())
-        .unwrap_or_default();
-    if let Some(policy) = resolve_policy(tx.state(), &mission_id, &role_key, &route.pool_key)
-        && let Some(meta) = tx.internal().agents.get_mut(agent_id)
-    {
-        meta.policy_id = Some(policy_id(&policy));
-    }
-    Ok(pin)
-}
+pub(crate) use initial_route::pin_initial_route;
 
 #[doc(hidden)]
 pub fn set_agent_route(tx: &mut Tx, request: &v1::SetAgentRouteRequest) -> Decision {
@@ -1032,6 +1006,7 @@ pub fn set_agent_route(tx: &mut Tx, request: &v1::SetAgentRouteRequest) -> Decis
                     crate::remote::enqueue_slot_reservation(tx, &request.agent_id, &next);
                 }
                 supersede_pending_route(tx, &request.agent_id, &next)?;
+                on_route_landed(tx, &request.agent_id)?;
                 tx.wake_outbox();
                 return Ok(Accepted::completed(next.generation, next.r#ref));
             }
@@ -1058,6 +1033,9 @@ pub fn set_agent_route(tx: &mut Tx, request: &v1::SetAgentRouteRequest) -> Decis
                 existing_pin.as_ref(),
                 "manual_switch",
             )?;
+            if existing_pin.is_none() {
+                on_route_landed(tx, &request.agent_id)?;
+            }
             Ok(Accepted::completed(next.generation, next.r#ref))
         }
     }
@@ -1216,6 +1194,25 @@ fn store_pending_route(
             winner,
         )?;
     }
+    Ok(())
+}
+
+/// A first or re-installed route landed on an idle agent: a parked spawn's own task starts before anything the Owner
+/// queued behind it, otherwise the queue's next item does. The caller has finished its own writes.
+pub(crate) fn on_route_landed(tx: &mut Tx, agent_id: &str) -> Result<(), crate::error::Rejection> {
+    let queued = tx
+        .get::<v1::Agent>(agent_id)
+        .is_some_and(|agent| agent_state(agent) == Some(AgentState::Queued));
+    if !queued || !turn_settled(tx, agent_id) {
+        crate::mission::delivery::promote_next_queued_send(tx, agent_id, true)?;
+        return Ok(());
+    }
+    set_agent_state(tx, agent_id, AgentState::Waiting)?;
+    flush_parked_task(tx, agent_id)?;
+    if let Some(mission_id) = mission_of_agent(tx.state(), agent_id) {
+        refresh_mission(tx, &mission_id);
+    }
+    tx.wake_outbox();
     Ok(())
 }
 
@@ -1383,7 +1380,8 @@ fn resume_denied_primary(
     if cross_family_ok(tx.state(), author.as_deref(), &primary_route).is_err() {
         return deny_fallback_state(tx, agent_id);
     }
-    let Some(account_key) = route_accounts(tx, &primary_route, None, None)?
+    let in_flight = InFlight::read(tx, agent_id)?;
+    let Some(account_key) = route_accounts(tx, &in_flight, &primary_route, None, None)?
         .into_iter()
         .find(|key| {
             tx.get::<v1::Account>(key)
@@ -1662,7 +1660,6 @@ pub(crate) fn release_pin(
     kind: RouteEventKind,
     reason: &str,
 ) -> Result<(), crate::error::Rejection> {
-    launches::release(tx, agent_id);
     let Some(pin) = tx.remove::<v1::Pin>(agent_id) else {
         return Ok(());
     };
@@ -1942,8 +1939,10 @@ fn evaluate_dispatch_governance(
         };
         governance::evaluate(tx.sql, &input, &live, now).map_err(governance_rejection)
     } else {
+        let in_flight = InFlight::read(tx, requester_agent_id)?;
         let live = governance::DaemonLiveState {
             state: tx.state(),
+            in_flight: &in_flight,
             now_ms: now,
         };
         governance::evaluate(tx.sql, &input, &live, now).map_err(governance_rejection)
@@ -2117,6 +2116,7 @@ pub fn spawn(tx: &mut Tx, request: &v1::SpawnRequest) -> Decision {
     };
     let policy = resolve_policy(tx.state(), &mission_id, &request.role_key, &pool_hint);
     let exec_env = tx.env.to_owned();
+    let in_flight = InFlight::read(tx, "")?;
     let mut chosen: Option<(u64, bool, v1::RouteTarget, String)> = None;
     if let Some(policy) = &policy {
         let active = tx
@@ -2143,7 +2143,7 @@ pub fn spawn(tx: &mut Tx, request: &v1::SpawnRequest) -> Decision {
                 earlier_unavailable = true;
                 continue;
             }
-            let ranked = route_accounts(tx, &candidate.route, None, None)?;
+            let ranked = route_accounts(tx, &in_flight, &candidate.route, None, None)?;
             earlier_unavailable |= ranked.is_empty();
             if let Some(account) = ranked.first() {
                 chosen = Some((
@@ -2175,7 +2175,9 @@ pub fn spawn(tx: &mut Tx, request: &v1::SpawnRequest) -> Decision {
             execution_mode: Some(RouteExecutionMode::LocalExecution as i32),
         };
         if cross_family(tx.state(), &route)
-            && let Some(account) = route_accounts(tx, &route, None, None)?.into_iter().next()
+            && let Some(account) = route_accounts(tx, &in_flight, &route, None, None)?
+                .into_iter()
+                .next()
         {
             chosen = Some((0, false, route, account));
         }
@@ -2185,7 +2187,7 @@ pub fn spawn(tx: &mut Tx, request: &v1::SpawnRequest) -> Decision {
     {
         validate_route(&parent_route, &exec_env)?;
         if cross_family(tx.state(), &parent_route)
-            && let Some(account) = route_accounts(tx, &parent_route, None, None)?
+            && let Some(account) = route_accounts(tx, &in_flight, &parent_route, None, None)?
                 .into_iter()
                 .next()
         {
@@ -2823,10 +2825,18 @@ fn try_rollover(
     let route = pin.route.clone().unwrap_or_default();
     let current_account = pin.account_key.clone();
     let author = reviewer_author(tx.state(), agent_id);
+    let in_flight = InFlight::read(tx, agent_id)?;
     let tier1 = cross_family_ok(tx.state(), author.as_deref(), &route)
         .is_ok()
         .then(|| {
-            route_accounts(tx, &route, Some(&current_account), Some(agent_id)).map(|ranked| {
+            route_accounts(
+                tx,
+                &in_flight,
+                &route,
+                Some(&current_account),
+                Some(agent_id),
+            )
+            .map(|ranked| {
                 let ranked = ranked
                     .into_iter()
                     .filter(|account| *account != current_account);
@@ -2882,8 +2892,13 @@ fn try_rollover(
             let Ok(mode) = validate_route(&candidate.route, &exec_env) else {
                 continue;
             };
-            let ranked =
-                route_accounts(tx, &candidate.route, Some(&current_account), Some(agent_id))?;
+            let ranked = route_accounts(
+                tx,
+                &in_flight,
+                &candidate.route,
+                Some(&current_account),
+                Some(agent_id),
+            )?;
             let Some(account) = admitted_account(tx, &pin, &candidate.route, ranked) else {
                 continue;
             };
@@ -3062,6 +3077,7 @@ pub fn report_green(
         .filter(|pin| pin.account_key == account_key)
         .map(|pin| pin.agent_id.clone())
         .collect();
+    let in_flight = InFlight::read(tx, "")?;
     for agent_id in &pinned {
         let held = tx
             .internal_ref()
@@ -3070,7 +3086,7 @@ pub fn report_green(
             .is_some_and(|meta| meta.hold.is_some());
         if held
             || waits_on_cross_family_quota(tx.state(), agent_id)
-                && !cross_family_route_recovered(tx.state(), agent_id, now_ms(tx))
+                && !cross_family_route_recovered(tx.state(), &in_flight, agent_id, now_ms(tx))
         {
             continue;
         }
@@ -3329,7 +3345,6 @@ pub fn outage_terminal_in_tx(
     {
         set_agent_state(tx, agent_id, AgentState::Waiting)?;
     }
-    launches::release(tx, agent_id);
     hold_for_outage_in_tx(tx, agent_id, account, class, signal)
 }
 
@@ -3636,7 +3651,8 @@ impl PrimaryMove {
 fn plan_primary(tx: &Tx, agent_id: &str) -> Result<PrimaryMove, crate::error::Rejection> {
     let pin = tx.get::<v1::Pin>(agent_id).cloned().ok_or_else(not_found)?;
     let primary = failback_primary(tx.state(), agent_id)?;
-    let account = route_accounts(tx, &primary, None, None)?
+    let in_flight = InFlight::read(tx, agent_id)?;
+    let account = route_accounts(tx, &in_flight, &primary, None, None)?
         .into_iter()
         .next()
         .ok_or_else(|| no_account(tx.state(), agent_id))?;
@@ -3736,7 +3752,11 @@ fn settle_turn_boundary(
         if let Some(meta) = tx.internal().agents.get_mut(agent_id) {
             meta.turn_settled = true;
         }
-        launches::on_turn_ended(tx, agent_id);
+        if let Some(pin) = &existing_pin
+            && let Some(account) = tx.internal().accounts.get_mut(&pin.account_key)
+        {
+            aimd_grow(account);
+        }
     }
     let pending_route = tx
         .internal()
@@ -4787,7 +4807,7 @@ pub fn load_attempt_remaining(
     Ok(remaining.map(|r| r as u64))
 }
 
-pub(crate) mod launches;
+pub(crate) mod initial_route;
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub mod test_support;

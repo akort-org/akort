@@ -206,11 +206,15 @@ async fn an_explicit_route_whose_accounts_are_busy_is_refused_with_the_reason() 
         let accounts: Vec<_> = tx.rows::<v1::Account>().keys().cloned().collect();
         for key in accounts {
             if let Some(meta) = tx.internal().accounts.get_mut(&key) {
-                meta.launches_in_window = meta.aimd_window;
+                (meta.aimd_window, meta.aimd_capacity) = (1, 1);
             }
         }
     })
     .await;
+    // One launch per Claude account at most, so two goals fill whatever the seed left free.
+    for _ in 0..2 {
+        submit(&d, &request(GOAL)).await;
+    }
     let with_route = v1::CreateMissionRequest {
         initial_route: Some(route_to(ids::MODEL_CLAUDE_OPUS)),
         ..request(GOAL)
