@@ -43,6 +43,8 @@ pub mod endpoint;
 pub mod identity;
 #[doc(hidden)]
 pub mod login_process;
+#[doc(hidden)]
+pub mod usable;
 #[cfg(any(windows, test))]
 pub(crate) use crate::fsutil::is_unique_file_id;
 
@@ -3192,18 +3194,13 @@ pub fn sync_routable_account_in_tx(tx: &mut Tx, row: &AccountSource) {
         pool.account_count += 1;
         bump(&mut pool.r#ref);
         tx.put(pool);
-        if let Some(mut harness) = tx.get::<v1::Harness>(&harness_key).cloned() {
-            harness.account_count += 1;
-            bump(&mut harness.r#ref);
-            tx.put(harness);
-        }
     }
     let mut account = existing.unwrap_or_else(|| v1::Account {
         r#ref: Some(tx.make_ref("accounts", &row.account_id, 0)),
         health: Some(v1::AccountHealth::Unknown as i32),
         ..Default::default()
     });
-    account.harness_key = harness_key;
+    account.harness_key = harness_key.clone();
     account.label = if row.label.is_empty() {
         row.account_id.clone()
     } else {
@@ -3217,6 +3214,7 @@ pub fn sync_routable_account_in_tx(tx: &mut Tx, row: &AccountSource) {
     account.status = Some(status as i32);
     bump(&mut account.r#ref);
     tx.put(account);
+    usable::sync_account_count(tx, &harness_key);
     let flag = tx.internal_ref().route_endpoints.get(&row.account_id);
     let endpoint = endpoint::route_endpoint(flag, row);
     let meta = tx

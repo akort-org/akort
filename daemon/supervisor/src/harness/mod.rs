@@ -2,6 +2,7 @@
 
 pub mod adapters;
 pub mod agent_sockets;
+pub mod discovery;
 pub mod hibernation;
 pub mod memory;
 pub mod outage;

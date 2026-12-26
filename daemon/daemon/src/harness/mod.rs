@@ -9,10 +9,10 @@ pub use akort_daemon_mcp::mcp::drain::{
 };
 pub use akort_daemon_mission::harness::{
     AdapterDescriptor, AdapterFamily, CAPABILITY_KEYS, CUSTOM_ACP, DiscoveredModel,
-    MCP_SERVER_GENERATION_META_PREFIX, McpServerDrainAction, McpServerDrainEvent, ModelDiscovery,
+    MCP_SERVER_GENERATION_META_PREFIX, McpServerDrainAction, McpServerDrainEvent,
     OUTBOX_KIND_MCP_SERVER_DRAIN, ProviderSignal, QuotaWindowKind, ROLE_CONFIG_META_PREFIX,
-    RoleConfigOverride, StaticDiscovery, UNUSABLE_RETRY_AFTER_MS, classify,
-    close_unreadable_mcp_drain_in_tx, effective_capabilities, provider_error, update_role,
+    RoleConfigOverride, UNUSABLE_RETRY_AFTER_MS, classify, close_unreadable_mcp_drain_in_tx,
+    effective_capabilities, provider_error, update_role,
 };
 
 pub mod workspace {
@@ -29,6 +29,10 @@ pub mod agent_sockets {
     pub use akort_daemon_supervisor::harness::agent_sockets::{
         AgentSockets, WithAgentSockets, agent_mcp_endpoint, windows_agent_mcp_pipe_name,
     };
+}
+
+pub mod discovery {
+    pub use akort_daemon_supervisor::harness::discovery::{HarnessSync, start_harness_sync};
 }
 
 pub mod hibernation {

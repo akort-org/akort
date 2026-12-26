@@ -64,5 +64,6 @@ akort-provider-opencode = { workspace = true, features = ["test-support"] }
 base64.workspace = true
 ed25519-dalek.workspace = true
 prost.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 tracing-subscriber.workspace = true
 zeroize.workspace = true
