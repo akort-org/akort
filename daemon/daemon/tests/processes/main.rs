@@ -16,3 +16,4 @@ mod platform_compat;
 mod route_endpoint;
 mod sandbox_bwrap_e2e;
 mod shim_restart_e2e;
+mod tray;

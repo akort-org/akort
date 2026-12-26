@@ -184,6 +184,38 @@ async fn a_managed_akortd_nobody_reaches_ends_after_the_startup_grace() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn the_startup_grace_starts_when_a_slow_boot_is_over() {
+    let hub = hub();
+    tokio::time::sleep(STARTUP_GRACE * 2).await;
+    hub.set_managed();
+    assert_after(abandoned_after(&hub).await, STARTUP_GRACE);
+    assert_refused(&hub);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_waiter_follows_a_startup_grace_that_starts_again() {
+    let hub = managed();
+    let waiting = tokio::spawn({
+        let hub = hub.clone();
+        async move { abandoned_after(&hub).await }
+    });
+    let passed = STARTUP_GRACE - SECOND;
+    tokio::time::sleep(passed).await;
+    hub.set_managed();
+    assert_after(waiting.await.expect("join"), passed + STARTUP_GRACE);
+}
+
+#[tokio::test(start_paused = true)]
+async fn set_managed_never_extends_a_detach() {
+    let hub = managed();
+    drop(attach(&hub, "a"));
+    let passed = DETACH_GRACE - SECOND;
+    tokio::time::sleep(passed).await;
+    hub.set_managed();
+    assert_after(abandoned_after(&hub).await, SECOND);
+}
+
+#[tokio::test(start_paused = true)]
 async fn an_early_detach_uses_the_detach_grace() {
     let hub = managed();
     drop(attach(&hub, "a"));

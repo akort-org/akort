@@ -289,6 +289,7 @@ dependencies = [
  "akort-providers",
  "akort-shim",
  "akort-test-alloc",
+ "akort-tray",
  "axum",
  "base64 0.22.1",
  "bytes",
@@ -308,6 +309,7 @@ dependencies = [
  "rusqlite",
  "rustix",
  "rustls",
+ "serde",
  "serde_json",
  "sha2 0.11.3",
  "snow",
@@ -322,6 +324,7 @@ dependencies = [
  "uuid",
  "webpki-roots 1.0.12",
  "windows-sys 0.61.2",
+ "zbus 4.4.0",
  "zeroize",
 ]
 

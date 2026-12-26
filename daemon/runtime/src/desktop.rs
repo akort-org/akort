@@ -24,7 +24,7 @@ mod tests;
 
 /// How long a managed akortd waits for a desktop to come back after the last one left.
 pub const DETACH_GRACE: Duration = Duration::from_secs(5);
-/// How long a managed akortd waits for its first desktop.
+/// How long a managed akortd waits for its first desktop once it can serve one.
 pub const STARTUP_GRACE: Duration = Duration::from_secs(60);
 pub const MAX_INSTANCE_ID_BYTES: usize = 128;
 
@@ -133,9 +133,13 @@ impl DesktopHub {
         })
     }
 
-    /// Marks this akortd as started by a desktop, so it may end with the last window.
+    /// Marks this akortd as started by a desktop, so it may end with the last window. Called once it can serve one: `STARTUP_GRACE` runs from here, not from a slow boot.
     pub fn set_managed(&self) {
         let mut state = self.state.lock();
+        if state.last_generation == 0 {
+            state.idle_since = Instant::now();
+            state.idle_epoch += 1;
+        }
         if !state.managed {
             state.managed = true;
             state.supervision_changed();
