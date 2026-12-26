@@ -318,6 +318,11 @@ pub fn classify_receipt(label: &str, receipt: &v1::Receipt) -> ReceiptOutcome {
     }
 }
 
+/// The daemon writes what the owner should read as a sentence; everything else is a code such as `quota_exhausted`.
+fn is_sentence(reason: &str) -> bool {
+    reason.contains(' ') && reason.ends_with(['.', '!', '?'])
+}
+
 pub fn format_receipt_issue(label: &str, receipt: &v1::Receipt) -> String {
     let fallback = match receipt
         .phase
@@ -351,6 +356,9 @@ pub fn format_receipt_issue(label: &str, receipt: &v1::Receipt) -> String {
         .map(|p| p.reason_code.as_str())
         .filter(|r| !r.is_empty())
     {
+        if is_sentence(reason) {
+            return reason.to_owned();
+        }
         return format!("{label}: {code_text} ({reason})");
     }
     if let Some(count) = issue.blocker_count.filter(|&n| n > 0) {

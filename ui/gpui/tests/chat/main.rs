@@ -15,6 +15,7 @@ mod older_messages;
 mod optimistic_send;
 #[path = "older_messages/paged_client.rs"]
 mod paged_client;
+mod refusals;
 #[path = "composer_receipts/refusing_client.rs"]
 mod refusing_client;
 mod request_answers;

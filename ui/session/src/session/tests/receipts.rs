@@ -9,6 +9,37 @@ use crate::session::{
 };
 use crate::v1;
 
+#[test]
+fn a_reason_written_as_a_sentence_is_shown_alone_and_a_code_is_not() {
+    let blocked = |reason: &str| {
+        let receipt = v1::Receipt {
+            phase: Some(v1::ReceiptPhase::Rejected as i32),
+            issue: Some(v1::Issue {
+                code: Some(v1::IssueCode::GateBlocked as i32),
+                provider: Some(v1::ProviderError {
+                    reason_code: reason.to_owned(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        classify_receipt("send", &receipt)
+    };
+    let sentence = "Every connected account is busy or rate limited. Try again shortly.";
+    for (reason, shown) in [
+        (sentence, sentence),
+        ("quota_exhausted", "send: blocked (quota_exhausted)"),
+        (
+            "resume refused: gone",
+            "send: blocked (resume refused: gone)",
+        ),
+        ("v1.2.", "send: blocked (v1.2.)"),
+    ] {
+        assert_eq!(blocked(reason), ReceiptOutcome::Rejected(shown.to_owned()));
+    }
+}
+
 #[tokio::test]
 async fn receipt_outcome_preserves_draft_on_reject_or_fail_and_clears_only_unchanged_thread_draft()
 {

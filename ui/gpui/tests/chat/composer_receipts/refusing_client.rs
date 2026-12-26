@@ -23,8 +23,17 @@ pub enum Fault {
     LoseRequest,
     /// The host refuses it outright.
     Refuse,
-    /// The host answers with a rejection receipt.
-    Reject,
+    /// The host answers with a rejection receipt that carries this issue.
+    Reject(Box<v1::Issue>),
+}
+
+impl Fault {
+    pub fn reject_invalid() -> Self {
+        Self::Reject(Box::new(v1::Issue {
+            code: Some(v1::IssueCode::InvalidArgument as i32),
+            ..Default::default()
+        }))
+    }
 }
 
 #[derive(Default)]
@@ -42,6 +51,8 @@ pub struct Faults {
     pub next: Mutex<VecDeque<Fault>>,
     /// Like `next`, for request answers only.
     pub next_answer: Mutex<VecDeque<Fault>>,
+    /// Like `next`, for new missions only.
+    pub next_create: Mutex<VecDeque<Fault>>,
     /// Client request ID of every send, steer and route switch, in order.
     pub sent: Mutex<Vec<String>>,
 }
@@ -92,14 +103,11 @@ impl Faults {
     }
 }
 
-fn rejection(client_request_id: String) -> v1::Receipt {
+fn rejection(client_request_id: String, issue: v1::Issue) -> v1::Receipt {
     v1::Receipt {
         client_request_id,
         phase: Some(v1::ReceiptPhase::Rejected as i32),
-        issue: Some(v1::Issue {
-            code: Some(v1::IssueCode::InvalidArgument as i32),
-            ..Default::default()
-        }),
+        issue: Some(issue),
         ..Default::default()
     }
 }
@@ -129,7 +137,7 @@ fn run(
             }
             Fault::LoseRequest => Err(ClientError::Transport("link down".into())),
             Fault::Refuse => Err(ClientError::InvalidArgument("refused".into())),
-            Fault::Reject => Ok(rejection(id)),
+            Fault::Reject(issue) => Ok(rejection(id, *issue)),
         }
     })
 }
@@ -192,6 +200,11 @@ macro_rules! delegate_client {
                     inner.answer_request(as_shadow_answer(request))
                 })
             }
+            fn create_mission(&self, r: v1::CreateMissionRequest) -> Rpc<v1::Receipt> {
+                let id = r.meta.as_ref().map(|meta| meta.client_request_id.clone());
+                let inner = self.inner.clone();
+                run(&self.faults.next_create, id.unwrap_or_default(), move || inner.create_mission(r))
+            }
             fn send(&self, r: v1::SendRequest) -> Rpc<v1::Receipt> {
                 let inner = self.inner.clone();
                 self.faults.apply(r.meta.clone().as_ref(), move || inner.send(r))
@@ -246,7 +259,7 @@ delegate_client! {
     list_blockers(ListBlockersRequest) -> ListBlockersResponse; list_artifacts(ListArtifactsRequest) -> ListArtifactsResponse; list_chunks(ListChunksRequest) -> ListChunksResponse; list_thread_read_grants(ListThreadReadGrantsRequest) -> ListThreadReadGrantsResponse;
     upload_artifact(UploadArtifactRequest) -> UploadArtifactResponse; create_project(CreateProjectRequest) -> Receipt; preview_import(PreviewImportRequest) -> Receipt;
     stage_import(StageImportRequest) -> Receipt; commit_import(CommitImportRequest) -> Receipt; cancel_import(CancelImportRequest) -> Receipt; remove_import(RemoveImportRequest) -> Receipt;
-    create_mission(CreateMissionRequest) -> Receipt; archive_mission(ArchiveMissionRequest) -> Receipt; queue(QueueRequest) -> Receipt;
+    archive_mission(ArchiveMissionRequest) -> Receipt; queue(QueueRequest) -> Receipt;
     update_stage(UpdateStageRequest) -> Receipt;
     update_todo(UpdateTodoRequest) -> Receipt; ask_parent(AskParentRequest) -> Receipt; escalate(EscalateRequest) -> Receipt; set_permissions(SetPermissionsRequest) -> Receipt;
     create_thread_read_grant(CreateThreadReadGrantRequest) -> Receipt; revoke_thread_read_grant(RevokeThreadReadGrantRequest) -> Receipt; list_subtree(ListSubtreeRequest) -> ListSubtreeResponse; list_ancestors(ListAncestorsRequest) -> ListAncestorsResponse;

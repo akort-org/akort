@@ -122,7 +122,10 @@ fn refusal_of(subject: Subject<'_>, receipt: &v1::Receipt) -> Option<Refusal> {
             RefusedAt::Machine,
             format!("This machine cannot open {title}'s sign-in."),
         ),
-        _ => (RefusedAt::SignIn, format!("{detail}.")),
+        _ => (
+            RefusedAt::SignIn,
+            format!("{}.", detail.trim_end_matches('.')),
+        ),
     };
     let is_generic = matches!(
         code,
