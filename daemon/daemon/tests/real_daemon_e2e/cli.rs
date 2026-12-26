@@ -45,7 +45,13 @@ fn bridge_binary() -> PathBuf {
     }
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let built = std::process::Command::new(cargo)
-        .args(["build", "-p", "akort-mcp-bridge", "--message-format=json"])
+        .args([
+            "build",
+            "--offline",
+            "-p",
+            "akort-mcp-bridge",
+            "--message-format=json",
+        ])
         .stderr(std::process::Stdio::inherit())
         .output()
         .expect("run cargo build");

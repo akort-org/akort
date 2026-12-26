@@ -148,7 +148,6 @@ async fn connect_then_send() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs M2"]
 async fn goal_create() {
     let sandbox = Sandbox::new();
     let daemon = Akortd::start(&sandbox, &[]);
