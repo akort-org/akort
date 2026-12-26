@@ -8,16 +8,15 @@ use akort_client::shadow::atlas::{AGENT_EVENTS, AGENT_MAP_VIEW, MISSION_LIVE, TH
 use akort_gpui::session::{AgentTarget, WindowKey};
 use akort_gpui::views::agent_chat::selectable_text;
 use akort_gpui::views::popout::PopoutView;
-use gpui::{Modifiers, TestAppContext, VisualTestContext, px, size};
+use gpui::{ClipboardItem, Modifiers, TestAppContext, VisualTestContext, px, size};
 
 use crate::harness::*;
 use crate::refusing_client;
 
-const COPY_KEY: &str = if cfg!(target_os = "macos") {
-    "cmd-c"
-} else {
-    "ctrl-c"
-};
+const MAC: bool = cfg!(target_os = "macos");
+const COPY_KEY: &str = if MAC { "cmd-c" } else { "ctrl-c" };
+const PASTE_KEY: &str = if MAC { "cmd-v" } else { "ctrl-v" };
+const SELECT_ALL_KEY: &str = if MAC { "cmd-a" } else { "ctrl-a" };
 
 fn click_in(vcx: &mut VisualTestContext, id: &'static str) {
     let bounds = vcx.debug_bounds(id).unwrap_or_else(|| panic!("no {id}"));
@@ -76,6 +75,19 @@ fn settle(h: &mut Harness) {
         pump_once(h);
         h.vcx.run_until_parked();
     }
+}
+
+fn edits_sent(h: &Harness) -> u64 {
+    h.session.read_with(&h.vcx, |s, _| {
+        let shadow = s.shadow.as_ref().expect("shadow controls");
+        shadow.dispatch_count("edit_queue")
+    })
+}
+
+fn toasts(h: &Harness, title: &str) -> usize {
+    h.session.read_with(&h.vcx, |s, _| {
+        s.toasts.iter().filter(|t| t.title == title).count()
+    })
 }
 
 fn copied(h: &Harness) -> Option<String> {
@@ -222,6 +234,7 @@ fn an_edit_ends_when_its_prompt_leaves_the_queue(cx: &mut TestAppContext) {
     pump_until(&mut h, |s| s.snapshot.queue_view(&tid).len() == 1);
     settle(&mut h);
     assert!(!shows(&mut h, "agent-chat-q-input-0"));
+    assert_eq!(toasts(&h, "Your edit wasn't saved"), 1, "told once");
     h.vcx.simulate_keystrokes("enter");
     settle(&mut h);
     assert_eq!(queued(&h, &tid), ["Second prompt"]);
@@ -272,6 +285,16 @@ fn a_popout_and_the_panel_edit_one_prompt_apart(cx: &mut TestAppContext) {
     click_in(&mut popout, "agent-chat-q-input-0");
     popout.simulate_keystrokes("end");
     popout.simulate_input(" there");
+    for _ in 0..6 {
+        popout.simulate_keystrokes("shift-enter");
+    }
+    let input = popout.debug_bounds("agent-chat-q-input-0").unwrap();
+    let line_height = px(18.0);
+    assert!(
+        input.size.height > line_height && input.size.height <= px(50.0),
+        "{input:?} grows but fits the list"
+    );
+    popout.simulate_keystrokes("backspace backspace backspace backspace backspace backspace");
     click_in(&mut popout, "agent-chat-q-save-0");
     pump_queued(&mut h, &tid, "First prompt there");
     settle(&mut h);
@@ -314,4 +337,95 @@ fn a_prompt_still_being_sent_has_no_actions(cx: &mut TestAppContext) {
     assert!(shows(&mut h, "agent-chat-q-edit-0"));
     assert!(!shows(&mut h, "agent-chat-q-edit-1"));
     drop(sending);
+}
+
+const CODE_PROMPT: &str =
+    "  Fix this:\n```rust\nfn main() {\n\tif a {\n        b();\n    }\n}\n```\n";
+
+#[gpui::test]
+fn a_multiline_prompt_keeps_its_lines_on_both_surfaces(cx: &mut TestAppContext) {
+    let mut h = open_harness(cx);
+    let tid = open_inline(&mut h, AGENT_MAP_VIEW).thread_id;
+    let last = queued(&h, THREAD_COORDINATOR).len();
+    h.session.update(&mut h.vcx, |s, cx| {
+        s.queue_editor_open = true;
+        cx.notify();
+    });
+    for (prefix, thread, idx) in [
+        ("agent-chat-q", tid.as_str(), 0),
+        ("q", THREAD_COORDINATOR, last),
+    ] {
+        let id = |control: &str| -> &'static str {
+            Box::leak(format!("{prefix}-{control}-{idx}").into_boxed_str())
+        };
+        queue(&mut h, thread, CODE_PROMPT);
+        for save in [Some("enter"), None] {
+            let sent = edits_sent(&h);
+            click(&mut h, id("edit"));
+            match save {
+                Some(key) => {
+                    click(&mut h, id("input"));
+                    h.vcx.simulate_keystrokes(key);
+                }
+                None => click(&mut h, id("save")),
+            }
+            settle(&mut h);
+            assert!(!shows(&mut h, id("input")), "{prefix}: closed");
+            assert_eq!(edits_sent(&h), sent, "{prefix}: nothing to save");
+            assert_eq!(queued(&h, thread)[idx], CODE_PROMPT);
+        }
+
+        click(&mut h, id("edit"));
+        click(&mut h, id("input"));
+        h.vcx.simulate_keystrokes(SELECT_ALL_KEY);
+        h.vcx.simulate_keystrokes("right");
+        h.vcx.simulate_input("Then");
+        h.vcx.simulate_keystrokes("shift-enter");
+        h.vcx.simulate_input("test it");
+        h.vcx.simulate_keystrokes("enter");
+        pump_queued(&mut h, thread, &format!("{CODE_PROMPT}Then\ntest it"));
+        settle(&mut h);
+        assert!(!shows(&mut h, id("input")), "{prefix}: saved and closed");
+    }
+}
+
+#[gpui::test]
+fn typing_on_after_saving_a_long_prompt_does_not_block_the_next_save(cx: &mut TestAppContext) {
+    let mut h = open_harness(cx);
+    let tid = open_queued(&mut h).thread_id;
+    // The limit falls inside a character, which the daemon then leaves out.
+    let long = format!("{}{}", "a".repeat(4095), "é".repeat(20));
+    h.vcx.write_to_clipboard(ClipboardItem::new_string(long));
+    edit_first(&mut h, "");
+    h.vcx.simulate_keystrokes(SELECT_ALL_KEY);
+    h.vcx.simulate_keystrokes(PASTE_KEY);
+    h.vcx.simulate_keystrokes("enter");
+    h.vcx.simulate_input("!");
+    pump_queued(&mut h, &tid, &"a".repeat(4095));
+    settle(&mut h);
+    assert!(shows(&mut h, "agent-chat-q-input-0"), "newer text is open");
+    assert!(!shows(&mut h, "agent-chat-q-changed-0"));
+
+    let sent = edits_sent(&h);
+    click(&mut h, "agent-chat-q-save-0");
+    settle(&mut h);
+    assert_eq!(edits_sent(&h), sent + 1);
+    assert!(!shows(&mut h, "agent-chat-q-input-0"), "saved and closed");
+}
+
+#[gpui::test]
+fn a_receipt_leaves_a_reopened_editor_alone(cx: &mut TestAppContext) {
+    let mut h = open_harness(cx);
+    let tid = open_queued(&mut h).thread_id;
+    edit_first(&mut h, " saved");
+    h.vcx.simulate_keystrokes("enter");
+    click(&mut h, "agent-chat-q-cancel-0");
+    edit_first(&mut h, " newer");
+    pump_queued(&mut h, &tid, "First prompt saved");
+    settle(&mut h);
+    assert!(shows(&mut h, "agent-chat-q-input-0"), "still open");
+    assert!(shows(&mut h, "agent-chat-q-changed-0"));
+    h.vcx.simulate_keystrokes("enter");
+    settle(&mut h);
+    assert_eq!(queued(&h, &tid), ["First prompt saved"]);
 }

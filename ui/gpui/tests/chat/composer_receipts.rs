@@ -462,7 +462,7 @@ fn a_prompt_that_changed_during_an_edit_is_not_overwritten(cx: &mut TestAppConte
         "the newer prompt stands"
     );
     let kept = h.vcx.update(|_, cx| {
-        let config = TextInputConfig::single_line("Edit queued prompt…");
+        let config = TextInputConfig::composer("Edit queued prompt…");
         text_input::input_for(&format!("queue-edit:{item_id}"), config, cx)
             .read(cx)
             .text()

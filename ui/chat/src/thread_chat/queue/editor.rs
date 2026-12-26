@@ -10,10 +10,16 @@ use akort_ui_session::session::{AgentPresentation, QueueItemBase};
 
 /// The daemon cuts queue previews at this many bytes, on a character boundary.
 const PREVIEW_LIMIT: usize = 4096;
+const EDITOR_PAD_Y: f32 = 5.0;
 
 /// False when `preview` may be cut short; saving an edit of it would lose the rest of the prompt.
 fn is_whole_prompt(preview: &str) -> bool {
     preview.len() + char::MAX.len_utf8() <= PREVIEW_LIMIT
+}
+
+/// What the daemon keeps of `text` as its preview.
+fn preview_of(text: &str) -> &str {
+    &text[..text.floor_char_boundary(PREVIEW_LIMIT)]
 }
 
 /// One thread's strip in one place; a thread shown twice has an editor of its own in each.
@@ -50,53 +56,76 @@ impl EditSurface {
     }
 }
 
-/// The open editor: the version it was opened on, and whether its save has no receipt yet.
+/// The open editor and the version of the prompt it was opened on.
 struct QueueEditing {
+    /// Tells it from an editor opened later on the same prompt, which can have the same input.
+    id: u64,
     base: QueueItemBase,
-    saving: bool,
+    /// What the input held for `base`; its text differs once there is something to save.
+    original: String,
+    /// The text of a save that has no receipt yet.
+    saving: Option<String>,
     input: Entity<TextInput>,
     _submit: Subscription,
 }
 
 #[derive(Default)]
-struct QueueEdits(HashMap<EditSurface, QueueEditing>);
+struct QueueEdits {
+    open: HashMap<EditSurface, QueueEditing>,
+    last_id: u64,
+}
 
 impl Global for QueueEdits {}
 
 fn edit_on<'a>(surface: &EditSurface, cx: &'a App) -> Option<&'a QueueEditing> {
-    cx.try_global::<QueueEdits>()?.0.get(surface)
+    cx.try_global::<QueueEdits>()?.open.get(surface)
 }
 
-fn input_config(bump: f32) -> TextInputConfig {
-    let mut config = TextInputConfig::single_line("Edit queued prompt…");
+/// At most as tall as the list, so that the whole editor is in view.
+fn input_config(max_height: f32, bump: f32) -> TextInputConfig {
+    let mut config = TextInputConfig::composer("Edit queued prompt…");
     config.font_size = theme::size::CHROME_SMALL + bump;
     config.line_height = 18.0 + bump;
+    let fitting = ((max_height - 2.0 * (EDITOR_PAD_Y + 1.0)) / config.line_height) as usize;
+    config.max_lines = fitting.clamp(1, config.max_lines);
     config
 }
 
-fn open(surface: EditSurface, base: QueueItemBase, bump: f32, cx: &mut Context<DesktopSession>) {
+fn open(
+    surface: EditSurface,
+    base: QueueItemBase,
+    config: TextInputConfig,
+    cx: &mut Context<DesktopSession>,
+) {
     close(&surface, cx);
-    let input = text_input::input_for(&surface.input_key(&base.item_id), input_config(bump), cx);
-    input.update(cx, |input, cx| input.sync_external(&base.preview, cx));
+    let input = text_input::input_for(&surface.input_key(&base.item_id), config, cx);
+    let original = input.update(cx, |input, cx| {
+        input.sync_external(&base.preview, cx);
+        input.text().to_owned()
+    });
     let submit_surface = surface.clone();
     let submit = cx.subscribe(&input, move |s, _, event: &TextInputEvent, cx| {
         if *event == TextInputEvent::Submit {
             save(s, &submit_surface, cx);
         }
     });
+    let edits = cx.default_global::<QueueEdits>();
+    edits.last_id += 1;
     let editing = QueueEditing {
+        id: edits.last_id,
         base,
-        saving: false,
+        original,
+        saving: None,
         input,
         _submit: submit,
     };
-    cx.default_global::<QueueEdits>().0.insert(surface, editing);
+    edits.open.insert(surface, editing);
     cx.notify();
 }
 
 /// Drops the surface's open edit with its input; the caller repaints.
 pub(super) fn close(surface: &EditSurface, cx: &mut App) {
-    let edits = &mut cx.default_global::<QueueEdits>().0;
+    let edits = &mut cx.default_global::<QueueEdits>().open;
     let Some(closed) = edits.remove(surface) else {
         return;
     };
@@ -111,26 +140,37 @@ pub(super) fn close(surface: &EditSurface, cx: &mut App) {
 }
 
 /// Closes the edits whose prompt left the queue or whose window is gone.
-pub(super) fn drop_ended(session: &DesktopSession, cx: &mut App) {
-    let Some(edits) = cx.try_global::<QueueEdits>().filter(|e| !e.0.is_empty()) else {
+pub(super) fn drop_ended(session: &DesktopSession, cx: &mut Context<DesktopSession>) {
+    let Some(edits) = cx.try_global::<QueueEdits>() else {
         return;
     };
-    let windows = cx.windows();
-    let is_open = |id: WindowId| windows.iter().any(|window| window.window_id() == id);
+    let is_open = |id| cx.windows().iter().any(|window| window.window_id() == id);
     let mut ended = Vec::new();
-    for (surface, editing) in &edits.0 {
+    for (surface, editing) in &edits.open {
         let item_id = &editing.base.item_id;
         let is_queued = session.snapshot.queue.contains_key(item_id);
         if is_queued && surface.window_id.is_none_or(is_open) {
             continue;
         }
-        if editing.input.read(cx).text() != editing.base.preview {
+        // The outcome of a running save is reported by its receipt.
+        let kept = editing.saving.as_ref().unwrap_or(&editing.original);
+        let is_unsaved = editing.input.read(cx).text() != kept;
+        if is_unsaved {
             tracing::warn!(%item_id, is_queued, "queue edit ended with unsaved text");
         }
-        ended.push(surface.clone());
+        ended.push((surface.clone(), is_unsaved && !is_queued));
     }
-    for surface in ended {
+    for (surface, tell) in ended {
         close(&surface, cx);
+        if tell {
+            let session = cx.entity();
+            cx.defer(move |cx| {
+                session.update(cx, |session, cx| {
+                    let reason = "The prompt already left the queue".into();
+                    session.push_error_toast("Your edit wasn't saved", Some(reason), cx);
+                });
+            });
+        }
     }
 }
 
@@ -140,44 +180,49 @@ fn save(session: &mut DesktopSession, surface: &EditSurface, cx: &mut Context<De
         tracing::warn!(?surface, "queue edit submitted without an open editor");
         return;
     };
-    let (base, input) = (editing.base.clone(), editing.input.clone());
-    let submitted = input.read(cx).text().to_owned();
-    let text = submitted.trim().to_owned();
-    if text.is_empty() {
+    let (id, base, input) = (editing.id, editing.base.clone(), editing.input.clone());
+    let text = input.read(cx).text().to_owned();
+    if text.trim().is_empty() {
         session.push_error_toast("A queued prompt can't be empty", None, cx);
         return;
     }
-    if editing.saving || base.is_superseded(&session.store.snapshot()) {
+    let saving = editing.saving.is_some();
+    if saving || base.is_superseded(&session.store.snapshot()) {
         tracing::info!(
             item_id = %base.item_id,
-            saving = editing.saving,
+            saving,
             "queue edit not saved: a save is running or the prompt changed"
         );
         cx.notify();
         return;
     }
-    if let Some(editing) = cx.global_mut::<QueueEdits>().0.get_mut(surface) {
-        editing.saving = true;
-    }
+    let is_unchanged = text == editing.original;
     cx.notify();
-    let (surface, saved) = (surface.clone(), text.clone());
-    session.replace_queue_item(base.clone(), text, cx, move |_, receipt, cx| {
-        let is_same = |editing: &QueueEditing| editing.input == input && editing.base == base;
-        if !edit_on(&surface, cx).is_some_and(is_same) {
+    if is_unchanged {
+        close(surface, cx);
+        return;
+    }
+    if let Some(editing) = cx.global_mut::<QueueEdits>().open.get_mut(surface) {
+        editing.saving = Some(text.clone());
+    }
+    let surface = surface.clone();
+    session.replace_queue_item(base, text.clone(), cx, move |_, receipt, cx| {
+        if edit_on(&surface, cx).is_none_or(|editing| editing.id != id) {
             return;
         }
         cx.notify();
-        if receipt.is_some() && input.read(cx).text() == submitted {
+        if receipt.is_some() && input.read(cx).text() == text {
             close(&surface, cx);
             return;
         }
-        let Some(editing) = cx.global_mut::<QueueEdits>().0.get_mut(&surface) else {
+        let Some(editing) = cx.global_mut::<QueueEdits>().open.get_mut(&surface) else {
             return;
         };
-        editing.saving = false;
+        editing.saving = None;
         if let Some(receipt) = receipt {
             editing.base.revision = receipt.result.map_or(receipt.revision, |r| r.revision);
-            editing.base.preview = saved;
+            editing.base.preview = preview_of(&text).to_owned();
+            editing.original = text;
         }
     });
 }
@@ -197,12 +242,13 @@ pub(super) fn edit_button(
                 "Only part of this prompt is available here, so it can't be edited",
             ));
     }
-    let (surface, item_id, bump) = (config.surface.clone(), entry.item_id.clone(), config.bump);
+    let (surface, item_id) = (config.surface.clone(), entry.item_id.clone());
+    let input = input_config(config.max_height, config.bump);
     button.on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
         let base =
             QueueItemBase::of(&s.snapshot, &item_id).filter(|base| is_whole_prompt(&base.preview));
         match base {
-            Some(base) => open(surface.clone(), base, bump, cx),
+            Some(base) => open(surface.clone(), base, input.clone(), cx),
             None => {
                 s.push_error_toast("This prompt changed; try again", None, cx);
             }
@@ -219,21 +265,22 @@ pub(super) fn render(
     cx: &mut Context<DesktopSession>,
 ) -> Option<AnyElement> {
     let editing = edit_on(&config.surface, cx).filter(|e| e.base.item_id == item_id)?;
-    let superseded = !editing.saving && editing.base.is_superseded(&session.snapshot);
-    let (saving, input) = (editing.saving, editing.input.clone());
+    let saving = editing.saving.is_some();
+    let superseded = !saving && editing.base.is_superseded(&session.snapshot);
+    let input = editing.input.clone();
     input.update(cx, |input, cx| {
-        input.set_config(input_config(config.bump), cx);
+        input.set_config(input_config(config.max_height, config.bump), cx);
     });
 
     let save_button = if saving {
         components::disabled_cta(
-            SharedString::from(config.id("saving", idx)),
+            SharedString::from(format!("{}-saving", config.id_prefix)),
             "Saving…",
             "Waiting for the queue to answer",
         )
     } else if superseded {
         components::disabled_cta(
-            SharedString::from(config.id("save-blocked", idx)),
+            SharedString::from(format!("{}-save-blocked", config.id_prefix)),
             "Save",
             "This prompt has changed",
         )
@@ -259,7 +306,7 @@ pub(super) fn render(
         .items_center()
         .gap(px(6.0))
         .px(px(8.0))
-        .py(px(5.0))
+        .py(px(EDITOR_PAD_Y))
         .rounded(px(radius::BTN))
         .bg(theme::PANEL)
         .border_1()
@@ -299,3 +346,6 @@ pub(super) fn render(
 fn editor_button(id: String, label: &'static str) -> Stateful<Div> {
     components::secondary_button(SharedString::from(id.clone()), label).debug_selector(move || id)
 }
+
+#[cfg(test)]
+mod tests;
