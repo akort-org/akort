@@ -49,6 +49,7 @@ pub(crate) mod usage;
 mod usage_detail;
 mod usage_metrics;
 mod usage_subject;
+pub(crate) mod workflow_stages;
 
 pub use account_rows::{
     QuotaBarModel, UnifiedAccountRow, build_unified_account_row, move_source_by_delta,

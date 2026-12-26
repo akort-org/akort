@@ -12,6 +12,7 @@ mod quit_fence;
 mod storage;
 mod supervisor;
 mod theme_pref;
+mod workflow_stages_pref;
 
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
@@ -41,6 +42,7 @@ use crate::storage::FileDeviceStorage;
 use crate::supervisor::{
     DEFAULT_DEVICE_ID, DEFAULT_OWNER_PRINCIPAL, DaemonArgs, Readiness, WatchEnd,
 };
+use crate::workflow_stages_pref::WorkflowStagesPref;
 
 const EXIT_USAGE: u8 = 2;
 const EXIT_BACKEND: u8 = 3;
@@ -404,6 +406,10 @@ fn run_app(
                 }
                 session
             });
+            let mut stages_pref = args
+                .screenshot
+                .is_none()
+                .then(|| WorkflowStagesPref::restore(&session, state_dir.clone(), cx));
             let mut background = None;
             if let Some(attendance) = attendance {
                 background = Some(BackgroundPref::follow(&session, state_dir.clone(), cx));
@@ -411,7 +417,10 @@ fn run_app(
                 end_with_watch(attendance.watch, attendance.fence, cx);
             }
             let mut saved_theme = theme::active();
-            cx.observe(&session, move |_, _| {
+            cx.observe(&session, move |session, cx| {
+                if let Some(pref) = &mut stages_pref {
+                    pref.save_change(session.read(cx));
+                }
                 let current = theme::active();
                 if current != saved_theme {
                     saved_theme = current;
