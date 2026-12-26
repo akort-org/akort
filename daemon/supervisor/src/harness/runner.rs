@@ -24,6 +24,7 @@ use super::settle::{DispatchedGovernance, TurnLedger, accept_attempt_in_tx};
 use crate::Io;
 use crate::authz::{CanonicalRole, effective_role_class};
 use crate::daemon::AkortDaemon;
+use crate::error::NO_ROUTE_REASON;
 use crate::mcp::preamble::{
     DocHintSource, NoDocHints, RoleInstructionContext, StageSpecSummary, build_role_instructions,
 };
@@ -313,6 +314,10 @@ pub(super) fn gate_error(error: StoreError) -> DispatchError {
     match error {
         StoreError::Blocked(block) => block_error(block),
         StoreError::Writer(message) if message.starts_with(GOVERNANCE_REFUSAL_PREFIX) => {
+            // No pin is not a governance verdict: the Owner reads that text without the gate's prefix.
+            if message.ends_with(NO_ROUTE_REASON) {
+                return DispatchError::NotExecuted(NO_ROUTE_REASON.into());
+            }
             DispatchError::NotExecuted(message)
         }
         error => DispatchError::NotExecuted(format!("{GOVERNANCE_REFUSAL_PREFIX}{error}")),
@@ -389,7 +394,7 @@ fn gate_in_tx(
     let pin = tx
         .get::<v1::Pin>(agent_id)
         .cloned()
-        .ok_or_else(|| refused(format_args!("agent {agent_id} has no route pin")))?;
+        .ok_or_else(|| refused(NO_ROUTE_REASON))?;
     let route = pin
         .route
         .clone()
@@ -978,7 +983,7 @@ impl PoolRunner {
     ) -> Result<DispatchAck, Failed> {
         let _inflight = self.enter(&intent.intent_key);
         let Some((key, authorized)) = self.session_for(intent) else {
-            return Err(DispatchError::NotExecuted("agent has no route pin".into()).into());
+            return Err(DispatchError::NotExecuted(NO_ROUTE_REASON.into()).into());
         };
         let Some(adapter) = self.adapter(&key) else {
             return Err(DispatchError::NotExecuted(format!(

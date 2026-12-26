@@ -20,6 +20,7 @@ use super::session_store::{
 };
 use super::settle::{TurnLedger, accept_attempt_in_tx};
 use crate::daemon::AkortDaemon;
+use crate::error::NO_ROUTE_REASON;
 use crate::handoff::SeedError;
 use crate::mcp::preamble::DocHintSource;
 use crate::routing::governance::DispatchKind;
@@ -157,7 +158,7 @@ fn plan(tx: &mut Tx, agent_id: &str, claim: &OutboxClaim) -> Result<Step, StoreE
         }
         (false, None) => {
             let Some(key) = pin_key(tx, agent_id) else {
-                return Ok(Step::NotExecuted("agent has no route pin".into()));
+                return Ok(Step::NotExecuted(NO_ROUTE_REASON.into()));
             };
             // Nothing to retire: the first session launched from here is already a fresh descendant.
             let retired = RestartProgress {
@@ -177,7 +178,7 @@ fn plan(tx: &mut Tx, agent_id: &str, claim: &OutboxClaim) -> Result<Step, StoreE
                 cold: false,
                 turn,
             },
-            None => Step::NotExecuted("agent has no route pin".into()),
+            None => Step::NotExecuted(NO_ROUTE_REASON.into()),
         },
         (true, Some(handle)) if handle.state == HandleState::Hibernated => Step::Relaunch {
             key: handle.key,

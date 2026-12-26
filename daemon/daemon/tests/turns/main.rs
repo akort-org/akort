@@ -12,4 +12,6 @@ mod harness_hooks_usage;
 mod harness_transcript;
 mod outage_auto_resume;
 mod recovery_batches;
+mod send_auto_pin;
+mod send_launch_window;
 mod wal_recovery;

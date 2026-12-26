@@ -303,7 +303,8 @@ async fn p1_2_p1_3_p1_4_idle_queue_unhold_strict_validation_and_steer_restore() 
             .await
             .unwrap()
             .settled,
-        1
+        2,
+        "the idle thread's promoted Send runs too"
     );
     assert_accepted(
         &send(

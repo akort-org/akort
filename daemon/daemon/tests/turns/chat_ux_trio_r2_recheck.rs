@@ -56,16 +56,16 @@ impl TitleGenerator for RecGen {
     }
 }
 
-struct Rig(
-    Arc<AkortDaemon>,
-    Arc<FakeAdapter>,
-    Arc<Hibernator>,
-    Arc<TurnLedger>,
-    PoolRunner,
+pub(crate) struct Rig(
+    pub(crate) Arc<AkortDaemon>,
+    pub(crate) Arc<FakeAdapter>,
+    pub(crate) Arc<Hibernator>,
+    pub(crate) Arc<TurnLedger>,
+    pub(crate) PoolRunner,
 );
 
 impl Rig {
-    fn new(d: &Arc<AkortDaemon>) -> Self {
+    pub(crate) fn new(d: &Arc<AkortDaemon>) -> Self {
         let ledger = Arc::new(TurnLedger::new(d.clone()));
         let obs = Arc::new(SettlementBridge::new(ledger.clone()));
         let ad = FakeAdapter::new(ids::HARNESS_CLAUDE, RuntimeClass::Multiplexed);
@@ -81,7 +81,7 @@ impl Rig {
         Self(d.clone(), adapter, hib, ledger, runner)
     }
 
-    async fn drain(&self) {
+    pub(crate) async fn drain(&self) {
         let end = tokio::time::Instant::now() + Duration::from_secs(5);
         while tokio::time::Instant::now() < end {
             let fut = self.0.drain_agent_outbox_gated(&self.4, self.2.clone());
@@ -95,7 +95,7 @@ impl Rig {
         panic!("expected 1 settled outbox item");
     }
 
-    async fn settle(&self, aid: &str) {
+    pub(crate) async fn settle(&self, aid: &str) {
         let (att, model) = self.0.read(|s| {
             let m = s.get::<v1::Pin>(aid).and_then(|p| p.route.as_ref());
             (
@@ -125,7 +125,7 @@ impl Rig {
     }
 }
 
-fn tgt(m: &str, t: &str, a: &str) -> v1::Target {
+pub(crate) fn tgt(m: &str, t: &str, a: &str) -> v1::Target {
     let mut b = local();
     (b.mission_id, b.thread_id, b.entity_id) = (Some(m.into()), Some(t.into()), Some(a.into()));
     b
@@ -145,7 +145,7 @@ async fn ok<R: akort_daemon::Command + 'static>(d: &AkortDaemon, req: R) -> v1::
     r
 }
 
-async fn mk_mission(d: &AkortDaemon, title: &str) -> (String, String, String) {
+pub(crate) async fn mk_mission(d: &AkortDaemon, title: &str) -> (String, String, String) {
     let mut t = local();
     t.project_id = Some(ids::PROJECT_ATLAS.into());
     let mut req = v1::CreateMissionRequest::default();
@@ -162,7 +162,7 @@ async fn mk_mission(d: &AkortDaemon, title: &str) -> (String, String, String) {
     (mid, aid, tid)
 }
 
-async fn stage(d: &AkortDaemon, t: &v1::Target, text: &str) -> v1::Ref {
+pub(crate) async fn stage(d: &AkortDaemon, t: &v1::Target, text: &str) -> v1::Ref {
     let mut req = v1::StageBatchRequest::default();
     (req.meta, req.batch_id) = (meta(t.clone(), 0), rid());
     req.purpose = Some(v1::StagePurpose::MessageBody as i32);

@@ -32,6 +32,7 @@ use crate::scheduler;
 use crate::state::{ActiveAttempt, AgentMeta, DaemonState, MissionMeta, agent_state, ref_id};
 use crate::storage::{Accepted, Decision, Tx, blob_payload};
 
+mod auto_pin;
 pub mod citations;
 pub mod control;
 pub mod delivery;
@@ -42,6 +43,8 @@ pub mod test_support;
 pub mod title;
 pub mod watchers;
 pub mod waves;
+
+pub(crate) use auto_pin::try_pin_migrated_route;
 
 pub fn cancel_intent_key(attempt_intent_key: &str) -> String {
     format!("cancel:{attempt_intent_key}")
@@ -735,6 +738,8 @@ fn create_mission_with_workspaces(
     }
     if let Some(route) = &request.initial_route {
         scheduler::pin_initial_route(tx, &root_id, route)?;
+    } else if !auto_pin::pin_best_route(tx, &root_id, None, None) {
+        tracing::warn!(agent_id = %root_id, "mission created without a route pin; its first Send looks again");
     }
     Ok(Accepted::completed(1, result))
 }
@@ -891,209 +896,6 @@ pub fn format_send_payload_with_attachments(
     } else {
         format!("{}\n\n{block}", body_text.trim_end_matches(['\r', '\n']))
     }
-}
-
-fn canonical_migrated_harness(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    let mapped = match lower.as_str() {
-        "claude" | "claudeagent" | "claude-agent" | "claude_agent" | "claude-code"
-        | "claude_code" | "claudecliproxy" | "claude-cliproxy" | "claude_cliproxy"
-        | "anthropic" => "claude",
-        "codex" | "codex_2" | "codex-2" | "codex2" | "openai" => "codex",
-        "antigravity" | "antigravity-acp" | "antigravity_acp" => "antigravity",
-        "cursor" => "cursor",
-        "grok" => "grok",
-        "kiro" => "kiro",
-        "pi" => "pi",
-        "muse-code" | "muse_code" | "musecode" => "muse-code",
-        "local-v1" | "local_v1" | "localv1" | "ollama" | "vllm" => "local-v1",
-        _ if lower.starts_with("opencode") => "opencode",
-        _ if lower.starts_with("claude") => "claude",
-        _ if lower.starts_with("codex") => "codex",
-        _ => return Some(trimmed.to_owned()),
-    };
-    Some(mapped.to_owned())
-}
-
-fn is_connected_harness(state: &DaemonState, harness_key: &str) -> bool {
-    state
-        .get::<v1::Harness>(harness_key)
-        .is_some_and(|h| h.connection == Some(v1::HarnessConnection::Connected as i32))
-}
-
-fn candidate_routes_for_harness(
-    state: &DaemonState,
-    exec_env: &str,
-    harness_key: &str,
-    preferred_model: Option<&str>,
-) -> Vec<v1::RouteTarget> {
-    if !is_connected_harness(state, harness_key) {
-        return Vec::new();
-    }
-    let mut pools = std::collections::BTreeSet::new();
-    for pool in state.rows::<v1::Pool>().values() {
-        if pool.harness_key == harness_key && !pool.pool_key.is_empty() {
-            pools.insert(pool.pool_key.clone());
-        }
-    }
-    for (account_id, meta) in &state.internal.accounts {
-        if !meta.pool_key.is_empty()
-            && state
-                .get::<v1::Account>(account_id)
-                .is_some_and(|acct| acct.harness_key == harness_key)
-        {
-            pools.insert(meta.pool_key.clone());
-        }
-    }
-    if pools.is_empty() {
-        return Vec::new();
-    }
-    let pref = preferred_model
-        .map(str::trim)
-        .filter(|model| !model.is_empty());
-    let pref_tail = pref.and_then(|model| model.rsplit_once('/').map(|(_, tail)| tail));
-
-    let mut models: Vec<(u8, u8, String, String, v1::RouteExecutionMode)> = state
-        .rows::<v1::Model>()
-        .values()
-        .filter(|model| model.harness_key == harness_key && !model.model_key.trim().is_empty())
-        .map(|model| {
-            let local =
-                model.host_environment_id.is_empty() || model.host_environment_id == exec_env;
-            let (env_id, mode) = if local {
-                (exec_env.to_owned(), v1::RouteExecutionMode::LocalExecution)
-            } else {
-                (
-                    model.host_environment_id.clone(),
-                    v1::RouteExecutionMode::RemoteInferenceLocalExecution,
-                )
-            };
-            let match_rank = match pref {
-                Some(wanted) if model.model_key == wanted => 0,
-                Some(wanted)
-                    if model.model_key.eq_ignore_ascii_case(wanted)
-                        || pref_tail
-                            .is_some_and(|tail| model.model_key.eq_ignore_ascii_case(tail)) =>
-                {
-                    1
-                }
-                _ => 2,
-            };
-            let locality_rank = if local { 0 } else { 1 };
-            (
-                match_rank,
-                locality_rank,
-                model.model_key.clone(),
-                env_id,
-                mode,
-            )
-        })
-        .collect();
-    models.sort_by(|a, b| (a.0, a.1, &a.2, &a.3).cmp(&(b.0, b.1, &b.2, &b.3)));
-    if models.is_empty()
-        && let Some(wanted) = pref
-    {
-        models.push((
-            0,
-            0,
-            wanted.to_owned(),
-            exec_env.to_owned(),
-            v1::RouteExecutionMode::LocalExecution,
-        ));
-    }
-
-    let mut routes = Vec::new();
-    for (_, _, model_key, environment_id, mode) in models {
-        for pool_key in &pools {
-            routes.push(v1::RouteTarget {
-                environment_id: environment_id.clone(),
-                harness_key: harness_key.to_owned(),
-                model_key: model_key.clone(),
-                pool_key: pool_key.clone(),
-                effort_key: None,
-                execution_mode: Some(mode as i32),
-            });
-        }
-    }
-    routes
-}
-
-pub(crate) fn try_pin_migrated_route(
-    tx: &mut Tx<'_>,
-    agent_id: &str,
-    preferred_provider: Option<&str>,
-    preferred_model: Option<&str>,
-) -> bool {
-    if tx.get::<v1::Pin>(agent_id).is_some() {
-        return false;
-    }
-    let exec_env = tx
-        .get::<v1::Agent>(agent_id)
-        .map(|agent| agent.execution_environment_id.clone())
-        .filter(|env| !env.is_empty())
-        .unwrap_or_else(|| tx.env.to_owned());
-
-    if let Some(harness_key) = preferred_provider.and_then(canonical_migrated_harness) {
-        let candidates =
-            candidate_routes_for_harness(tx.state(), &exec_env, &harness_key, preferred_model);
-        for route in candidates {
-            if scheduler::pin_initial_route(tx, agent_id, &route).is_ok() {
-                return true;
-            }
-        }
-    }
-
-    let mission_id = mission_of_agent(tx.state(), agent_id).unwrap_or_default();
-    let role_key = tx
-        .get::<v1::Agent>(agent_id)
-        .map(|agent| agent.role_key.clone())
-        .filter(|role| !role.is_empty())
-        .unwrap_or_else(|| "coordinator".to_owned());
-    let policy = scheduler::resolve_policy(tx.state(), &mission_id, &role_key, "").or_else(|| {
-        (role_key != "coordinator")
-            .then(|| scheduler::resolve_policy(tx.state(), &mission_id, "coordinator", ""))
-            .flatten()
-    });
-    if let Some(mut primary) = policy.and_then(|p| p.primary)
-        && is_connected_harness(tx.state(), &primary.harness_key)
-    {
-        if primary.effort_key.as_deref() == Some("") {
-            primary.effort_key = None;
-        }
-        if scheduler::pin_initial_route(tx, agent_id, &primary).is_ok() {
-            return true;
-        }
-    }
-
-    let connected_harnesses: Vec<String> = tx
-        .rows::<v1::Harness>()
-        .values()
-        .filter(|h| h.connection == Some(v1::HarnessConnection::Connected as i32))
-        .map(|h| h.harness_key.clone())
-        .collect();
-    let mut local_routes = Vec::new();
-    let mut remote_routes = Vec::new();
-    for harness_key in connected_harnesses {
-        for route in
-            candidate_routes_for_harness(tx.state(), &exec_env, &harness_key, preferred_model)
-        {
-            if route.execution_mode == Some(v1::RouteExecutionMode::LocalExecution as i32) {
-                local_routes.push(route);
-            } else {
-                remote_routes.push(route);
-            }
-        }
-    }
-    for route in local_routes.into_iter().chain(remote_routes) {
-        if scheduler::pin_initial_route(tx, agent_id, &route).is_ok() {
-            return true;
-        }
-    }
-    false
 }
 
 #[doc(hidden)]
@@ -2159,6 +1961,14 @@ pub(super) fn repin_after_stop(tx: &mut Tx, agent_id: &str) -> Result<(), crate:
     if tx.get::<v1::Pin>(agent_id).is_some() {
         return Ok(());
     }
+    let Some(route) = repin_route(tx, agent_id) else {
+        return Ok(());
+    };
+    scheduler::pin_initial_route(tx, agent_id, &route).map(drop)
+}
+
+/// The route `repin_after_stop` installs; `None` for an agent that never had one.
+fn repin_route(tx: &Tx, agent_id: &str) -> Option<v1::RouteTarget> {
     let last_route = || {
         tx.rows::<v1::RouteEvent>()
             .values()
@@ -2172,10 +1982,7 @@ pub(super) fn repin_after_stop(tx: &mut Tx, agent_id: &str) -> Result<(), crate:
             })
             .and_then(|event| event.to_route.clone())
     };
-    let Some(route) = scheduler::policy_primary(tx.state(), agent_id).or_else(last_route) else {
-        return Ok(());
-    };
-    scheduler::pin_initial_route(tx, agent_id, &route).map(drop)
+    scheduler::policy_primary(tx.state(), agent_id).or_else(last_route)
 }
 
 /// Whether `agent_id` is an Owner-resumed agent still without its re-pin; the first installed pin retires the marker.
@@ -3800,6 +3607,7 @@ fn fail_claim(
     if !finish_claim(tx, &s.intent_key, s.claim_generation, "done")? {
         return Ok(false);
     }
+    let from_queue = s.promoted_item_id.is_some();
     if let Some(qid) = s.promoted_item_id
         && let Some(mut q) = tx.get::<v1::QueueItem>(&qid).cloned()
         && (q.claim_id.as_deref() == Some(s.command_id.as_str())
@@ -3820,8 +3628,13 @@ fn fail_claim(
         end_unexecuted_safe_restart(tx, &s.agent_id, &s.intent_key)?;
         waves::on_turn_settled(tx, &s.agent_id)?;
     }
-    if let Some((agent_id, _)) = &s.started_turn {
+    if let Some((agent_id, turn_id)) = &s.started_turn {
         scheduler::launches::cancel(tx, agent_id);
+        // A stale Send that came off the queue is back in it, unheld: nothing was lost.
+        let requeued = from_queue && failure.code == Some(IssueCode::StaleTurn as i32);
+        if !requeued && !s.intent_key.starts_with(waves::WAKE_KEY_PREFIX) {
+            delivery::mark_undelivered(tx, agent_id, turn_id, &s.intent_key, &failure)?;
+        }
     }
     settle_outbox_receipt(
         tx,
@@ -4991,8 +4804,8 @@ pub fn build_guide(
 mod tests {
     use super::{
         AgentOutboxPayload, ENVELOPE_ROTATION, RestartEnvelopes, RestartPhase, RestartProgress,
-        RestartRotation, SeedAck, SeedDelivery, canonical_migrated_harness,
-        format_send_payload_with_attachments, restart_intent_key, steer_intent_key, with_envelope,
+        RestartRotation, SeedAck, SeedDelivery, format_send_payload_with_attachments,
+        restart_intent_key, steer_intent_key, with_envelope,
     };
     use crate::state::{ActiveAttempt, AttemptKey, AttemptKind, AttemptPhase};
     use akort_proto::v1;
@@ -5144,27 +4957,5 @@ mod tests {
         assert!(attachment_only.starts_with("[Attachments"));
         assert!(attachment_only.contains("name=(unnamed)"));
         assert_eq!(attachment_only.lines().count(), 2, "{attachment_only:?}");
-    }
-
-    #[test]
-    fn canonical_migrated_harness_maps_known_provider_aliases() {
-        for (raw, expected) in [
-            ("claudeAgent", "claude"),
-            ("claudeCliproxy", "claude"),
-            ("claude", "claude"),
-            ("codex", "codex"),
-            ("codex_2", "codex"),
-            ("antigravity", "antigravity"),
-            ("opencode", "opencode"),
-            ("opencode-serve", "opencode"),
-            ("custom-acp", "custom-acp"),
-        ] {
-            assert_eq!(
-                canonical_migrated_harness(raw).as_deref(),
-                Some(expected),
-                "{raw}"
-            );
-        }
-        assert_eq!(canonical_migrated_harness("   "), None);
     }
 }
