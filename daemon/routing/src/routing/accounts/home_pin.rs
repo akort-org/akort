@@ -67,7 +67,8 @@ impl HomePin {
         true
     }
 
-    /// Anonymous `st_dev`s (btrfs) change across boots, but inodes and which levels share a filesystem do not; Windows serials persist.
+    /// Anonymous `st_dev`s (btrfs) change across boots, but a single-filesystem chain's inodes do not; Windows serials persist.
+    /// Rejects any cross-mount child chain so a replacement subvolume at a child mount boundary can never pass.
     fn renumbered_as(&self, live: &Self) -> bool {
         let (pinned, now) = (&self.chain, &live.chain);
         let consistent = |pin: &Self| pin.chain.last() == Some(&(pin.dev, pin.ino));
@@ -76,11 +77,9 @@ impl HomePin {
             && consistent(live)
             && pinned.len() == now.len()
             && pinned[0].0 != now[0].0
+            && pinned.iter().all(|a| a.0 == pinned[0].0)
+            && now.iter().all(|b| b.0 == now[0].0)
             && pinned.iter().zip(now).all(|(a, b)| a.1 == b.1)
-            && pinned.iter().zip(now).enumerate().all(|(k, (a, b))| {
-                let rest = pinned[k + 1..].iter().zip(&now[k + 1..]);
-                rest.into_iter().all(|(c, d)| (a.0 == c.0) == (b.0 == d.0))
-            })
     }
 }
 
@@ -166,7 +165,10 @@ mod tests {
         let booted = with_dev([61; 4]);
         reconcile(&LIVE, &LIVE).unwrap();
         reconcile(&booted, &LIVE).unwrap();
-        reconcile(&with_dev([61, 61, 70, 70]), &with_dev([59, 59, 61, 61])).unwrap();
+        assert!(
+            reconcile(&with_dev([61, 61, 70, 70]), &with_dev([59, 59, 61, 61])).is_err(),
+            "cross-mount child chain is refused across a device shift"
+        );
 
         for (case, devs) in [
             ("child", [61, 61, 61, 59]),

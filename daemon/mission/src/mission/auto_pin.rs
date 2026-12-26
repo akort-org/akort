@@ -120,7 +120,8 @@ pub(super) fn missing_reason(tx: &Tx, agent_id: &str) -> Result<&'static str, Re
         let (usable, busy) = match account_status(account) {
             Some(AccountLifecycleStatus::AccountStatusActive) => (
                 scheduler::account_health_admits(account),
-                !scheduler::account_admits(state, &in_flight, key, now_ms),
+                !scheduler::account_admits(state, &in_flight, key, now_ms)
+                    || cliproxy_cooling_down(tx, key)?,
             ),
             Some(AccountLifecycleStatus::AccountStatusCooldown) => (true, true),
             _ => (false, false),
@@ -146,6 +147,21 @@ pub(super) fn missing_reason(tx: &Tx, agent_id: &str) -> Result<&'static str, Re
     })
 }
 
+fn cliproxy_cooling_down(tx: &Tx, account_id: &str) -> Result<bool, Rejection> {
+    let Some(state_dir) = scheduler::tx_state_dir(tx) else {
+        return Ok(false);
+    };
+    let source = accounts::get(tx.sql, account_id).map_err(scheduler::pool_error)?;
+    let Some(source) = source.filter(|row| row.enabled && accounts::is_managed_source(row)) else {
+        return Ok(false);
+    };
+    Ok(accounts::is_source_in_cliproxy_cooldown(
+        state_dir,
+        &source,
+        tx.now.timestamp(),
+    ))
+}
+
 /// Whether dispatch refuses the account's enabled source over its home folder.
 fn home_failed(tx: &Tx, account_id: &str) -> Result<bool, Rejection> {
     let Some(state_dir) = scheduler::tx_state_dir(tx) else {
@@ -157,9 +173,7 @@ fn home_failed(tx: &Tx, account_id: &str) -> Result<bool, Rejection> {
     };
     Ok(matches!(
         accounts::verify_fresh_launch(tx.sql, state_dir, &source),
-        Err(AccountError::HomeContainment { .. }
-            | AccountError::LiveHome { .. }
-            | AccountError::Daemon(_))
+        Err(AccountError::HomeContainment { .. } | AccountError::LiveHome { .. })
     ))
 }
 
