@@ -58,6 +58,7 @@ async fn list_models(d: &AkortDaemon, harness: &'static str, models: &'static [&
                 harness_key: harness.into(),
                 model_key: (*model_key).into(),
                 host_environment_id: String::new(),
+                discovered_at: Some(akort_daemon::clock::ts(tx.now)),
                 ..Default::default()
             });
         }
