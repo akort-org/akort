@@ -395,6 +395,7 @@ dependencies = [
  "rustix",
  "serde_json",
  "sha2 0.11.3",
+ "tracing",
  "uuid",
  "winapi-util",
  "windows-sys 0.61.2",

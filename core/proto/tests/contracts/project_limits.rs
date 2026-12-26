@@ -4,10 +4,10 @@ use akort_proto::{
     ConversionError, MAX_FAVICON_BYTES, MAX_FAVICON_PATH_BYTES, MAX_ICON_EMOJI_BYTES,
     MAX_ICON_MONOGRAM_CHARS, MAX_ICON_NAME_BYTES, MAX_MISSION_TARGET_FOLDERS,
     MAX_TRACKED_FOLDER_NAME_BYTES, MAX_TRACKED_FOLDER_PATH_BYTES, MAX_TRACKED_FOLDERS,
-    PROJECT_COLORS, normalize_folder_path, normalize_tracked_folder_name, v1,
-    validate_favicon_path, validate_project_color, validate_project_icon,
-    validate_project_settings, validate_target_folders, validate_tracked_folder,
-    validate_tracked_folders,
+    PROJECT_COLORS, is_absolute_folder_path, is_valid_secret_path, normalize_folder_path,
+    normalize_tracked_folder_name, strip_windows_verbatim_drive, v1, validate_favicon_path,
+    validate_project_color, validate_project_icon, validate_project_settings,
+    validate_target_folders, validate_tracked_folder, validate_tracked_folders,
 };
 use prost::Message;
 
@@ -549,4 +549,43 @@ fn project_settings_validation_and_prost_round_trip() {
         v1::CreateMissionRequest::decode(create_mission.encode_to_vec().as_slice())
             .expect("create_mission decodes");
     assert_eq!(decoded_create, create_mission);
+}
+
+#[test]
+fn absolute_paths_are_recognised_for_both_platforms_on_any_host() {
+    for path in ["/", "/srv/repo", r"C:\Users\dev", "c:/work", r"Z:\"] {
+        assert!(is_absolute_folder_path(path), "{path}");
+        assert!(is_valid_secret_path(path), "{path}");
+    }
+    for path in [
+        "",
+        "repo",
+        "C:",
+        "C:repo",
+        r"\repo",
+        r"\\server\share",
+        r"\\?\C:\repo",
+        "//?/C:/repo",
+        r"\\.\pipe\x",
+        "//./pipe/x",
+    ] {
+        assert!(!is_absolute_folder_path(path), "{path}");
+        assert!(!is_valid_secret_path(path), "{path}");
+    }
+    assert!(!is_valid_secret_path("C:\\a\nb"));
+}
+
+#[test]
+fn only_verbatim_drive_paths_lose_their_prefix() {
+    for (path, plain) in [
+        (r"\\?\C:\repo", r"C:\repo"),
+        ("//?/c:/repo", "c:/repo"),
+        (r"\\?\UNC\server\share", r"\\?\UNC\server\share"),
+        (r"\\?\C:repo", r"\\?\C:repo"),
+        ("//?//srv", "//?//srv"),
+        (r"C:\repo", r"C:\repo"),
+        ("/srv/repo", "/srv/repo"),
+    ] {
+        assert_eq!(strip_windows_verbatim_drive(path), plain);
+    }
 }

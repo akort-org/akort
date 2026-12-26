@@ -21,6 +21,7 @@ use crate::test_support::TempDir;
 mod removal;
 mod reuse;
 mod t3_code;
+mod windows_roots;
 
 #[tokio::test]
 async fn the_writer_entry_never_scans_a_preview_source() {
@@ -31,10 +32,7 @@ async fn the_writer_entry_never_scans_a_preview_source() {
     let request = v1::PreviewImportRequest {
         source_ref: Some(v1::Ref {
             kind: "repo".into(),
-            id: std::fs::canonicalize(&source.0)
-                .expect("canonical")
-                .to_string_lossy()
-                .into(),
+            id: canonical(&source.0),
             ..Default::default()
         }),
         ..Default::default()
@@ -65,6 +63,13 @@ fn cmd_meta(daemon: &AkortDaemon, expected_revision: u64) -> Option<v1::CommandM
         device_id: "desktop-local".into(),
         expected_revision,
     })
+}
+
+/// The canonical path as the daemon reports and stores it, without a Windows verbatim prefix.
+fn canonical(path: &Path) -> String {
+    strip_windows_verbatim(&std::fs::canonicalize(path).expect("canonical"))
+        .to_string_lossy()
+        .into_owned()
 }
 
 fn assert_completed(receipt: &v1::Receipt) {
@@ -151,8 +156,5 @@ fn seed_t3_dir(dir: &Path, repo_root: &str, plain_dir_root: &str, missing_root: 
         .to_string(),
     )
     .expect("settings.json");
-    std::fs::canonicalize(dir)
-        .expect("canonical")
-        .to_string_lossy()
-        .into_owned()
+    canonical(dir)
 }

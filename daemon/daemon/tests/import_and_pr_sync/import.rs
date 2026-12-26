@@ -32,8 +32,7 @@ fn make_repo(path: &Path) -> String {
 }
 
 fn canonical(path: &Path) -> String {
-    std::fs::canonicalize(path)
-        .expect("canonical")
+    akort_daemon::import::strip_windows_verbatim(&std::fs::canonicalize(path).expect("canonical"))
         .to_string_lossy()
         .into_owned()
 }

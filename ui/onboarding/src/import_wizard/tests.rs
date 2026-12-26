@@ -10,7 +10,8 @@ use super::detect::{
 use super::model::removable_copy;
 use super::state::{ensure_selection_initialized, ui_state};
 use super::workspace_data::{
-    apply_root_aliases, discover_workspaces_from_parts, discover_workspaces_from_parts_with_aliases,
+    apply_root_aliases, canonical_source_path, discover_workspaces_from_parts,
+    discover_workspaces_from_parts_with_aliases,
 };
 use super::workspace_ops::unpreviewed_local_sources_from_parts;
 use super::*;
@@ -439,6 +440,14 @@ fn root_aliases_merge_manifests_and_preserve_user_edited_selection(cx: &mut gpui
         apply_root_aliases("/projects-other/akort", &aliases),
         "/projects-other/akort"
     );
+    let drive = vec![("D:\\code\\".to_owned(), r"C:\Users\dev\code".to_owned())];
+    for (path, resolved) in [
+        (r"D:\code\akort", r"C:\Users\dev\code\akort"),
+        (r"D:\code", r"C:\Users\dev\code"),
+        (r"D:\code-other\akort", r"D:\code-other\akort"),
+    ] {
+        assert_eq!(apply_root_aliases(path, &drive), resolved);
+    }
 
     let local_repos = vec![DetectedLocalRepo {
         canonical_path: "/home/dev/projects/akort".to_owned(),
@@ -532,4 +541,20 @@ fn root_aliases_merge_manifests_and_preserve_user_edited_selection(cx: &mut gpui
                 .contains(&merged[0].canonical_path)
         );
     });
+}
+
+#[test]
+fn windows_folder_paths_are_recognised_and_normalized() {
+    for (raw, key) in [
+        (r"C:\Users\dev\akort\", r"C:\Users\dev\akort"),
+        ("c:/work/app", "c:/work/app"),
+        (r"\\?\C:\work", r"C:\work"),
+    ] {
+        assert!(super::detect::looks_like_folder_path(raw), "{raw}");
+        assert_eq!(canonical_source_path(raw).as_deref(), Some(key));
+    }
+    for raw in ["C:work", "work/app", r"\\server\share"] {
+        assert!(!super::detect::looks_like_folder_path(raw), "{raw}");
+        assert_eq!(canonical_source_path(raw), None, "{raw}");
+    }
 }

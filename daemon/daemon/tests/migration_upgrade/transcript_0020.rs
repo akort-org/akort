@@ -199,7 +199,7 @@ async fn upgrade_0019_to_0020_moves_100k_rows_once() {
         let conn = db(&dir);
         assert!(all_rows(&conn, MOVED) == before, "{pass}: byte for byte");
         assert!(all_rows(&conn, STORED).is_empty(), "{pass}");
-        assert_eq!(all_rows(&conn, CHECKSUMS).len(), 20, "{pass}");
+        assert_eq!(all_rows(&conn, CHECKSUMS).len(), 21, "{pass}");
     }
 
     let conn = db(&dir);

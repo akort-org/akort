@@ -643,7 +643,9 @@ impl TempRepo {
         std::fs::write(dir.join("README.md"), "seam\n").expect("readme");
         git(&["add", "-A"]);
         git(&["commit", "-q", "-m", "init"]);
-        Self(std::fs::canonicalize(&dir).expect("canonical repo"))
+        Self(common::strip_windows_verbatim(
+            &std::fs::canonicalize(&dir).expect("canonical repo"),
+        ))
     }
 }
 

@@ -960,7 +960,9 @@ fn parse_secret_ref(spec: &str, flag: &str) -> Result<SecretRef, String> {
     };
     match spec.split_once(':') {
         Some(("env", name)) if valid_env(name) => Ok(SecretRef::Env(name.to_owned())),
-        Some(("file", path)) if path.starts_with('/') => Ok(SecretRef::File(path.to_owned())),
+        Some(("file", path)) if akort_proto::is_valid_secret_path(path) => {
+            Ok(SecretRef::File(path.to_owned()))
+        }
         _ => Err(format!(
             "{flag}: the secret must be env:NAME or file:/abs/path (value not shown)"
         )),

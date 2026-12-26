@@ -1,7 +1,6 @@
 //! The projects known per machine before its store has them, and creating a project.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
 
 use akort_client::{AkortStore, Command, StoreSnapshot, v1};
 use gpui::Context;
@@ -35,13 +34,7 @@ pub fn reset() {
     *env_projects().lock() = HashMap::new();
 }
 
-#[doc(hidden)]
-pub fn user_home_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-}
+pub use akort_ui_kit::format::user_home_dir;
 
 pub fn cached_projects_for_env(env_id: &str) -> Vec<v1::Project> {
     env_projects()

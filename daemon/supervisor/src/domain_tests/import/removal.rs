@@ -9,14 +9,8 @@ async fn remove_import_gate_blocks_on_local_work_without_mutating() {
     std::fs::create_dir_all(repo_dir.join(".git")).expect("git");
     let plain_dir = workspaces.0.join("plain-b");
     std::fs::create_dir_all(&plain_dir).expect("plain");
-    let repo_root = std::fs::canonicalize(&repo_dir)
-        .expect("canon")
-        .to_string_lossy()
-        .into_owned();
-    let plain_root = std::fs::canonicalize(&plain_dir)
-        .expect("canon")
-        .to_string_lossy()
-        .into_owned();
+    let repo_root = canonical(&repo_dir);
+    let plain_root = canonical(&plain_dir);
     let missing_root = workspaces.0.join("missing").to_string_lossy().into_owned();
     let root = seed_t3_dir(&source.0, &repo_root, &plain_root, &missing_root);
 

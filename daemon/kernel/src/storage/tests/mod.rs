@@ -30,6 +30,7 @@ mod interlock;
 mod model_approval;
 mod readers;
 mod receipts;
+mod repo_roots;
 mod rowids;
 mod savepoints;
 mod transcript_rows;

@@ -1,9 +1,7 @@
-use std::path::Path;
-
 use crate::v1;
 use akort_ui_kit::theme::{self, AgentState, Token};
 
-use super::detect::canonical_home_dir;
+use super::detect::{canonical_home_dir, user_home_dir};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImportSourceKind {
@@ -208,10 +206,10 @@ pub(super) fn expand_leading_tilde(path: &str) -> Result<String, String> {
     let Some(rest) = rest else {
         return Ok(path.to_owned());
     };
-    let Some(home) = std::env::var_os("HOME") else {
-        return Err("Cannot expand `~`: HOME environment variable is not set".to_owned());
+    let Some(home) = user_home_dir() else {
+        return Err("Cannot expand `~`: HOME or USERPROFILE is not set".to_owned());
     };
-    let home = canonical_home_dir(Path::new(&home));
+    let home = canonical_home_dir(&home);
     let rest = rest.trim_start_matches(['/', '\\']);
     let expanded = if rest.is_empty() {
         home

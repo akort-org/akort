@@ -9,14 +9,8 @@ async fn t3_code_migration_creates_real_entities_and_removes_atomically() {
     std::fs::create_dir_all(repo_dir.join(".git")).expect("git dir");
     let plain_dir = workspaces.0.join("plain-b");
     std::fs::create_dir_all(&plain_dir).expect("plain dir");
-    let repo_root = std::fs::canonicalize(&repo_dir)
-        .expect("canon repo")
-        .to_string_lossy()
-        .into_owned();
-    let plain_root = std::fs::canonicalize(&plain_dir)
-        .expect("canon plain")
-        .to_string_lossy()
-        .into_owned();
+    let repo_root = canonical(&repo_dir);
+    let plain_root = canonical(&plain_dir);
     let missing_root = workspaces
         .0
         .join("missing-c")

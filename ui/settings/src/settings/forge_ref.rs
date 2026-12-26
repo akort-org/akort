@@ -1,5 +1,7 @@
 //! Where the GitHub credential lives, as a reference; the secret itself never enters the app.
 
+use akort_proto::is_valid_secret_path;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ForgeCredentialSourceView {
     Env(String),
@@ -34,10 +36,6 @@ fn is_valid_forge_env_name(name: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
 }
 
-fn is_valid_forge_secret_path(path: &str) -> bool {
-    path.starts_with('/') && !path.chars().any(char::is_control)
-}
-
 pub fn parse_forge_credential_ref(raw: &str) -> Result<ForgeCredentialSourceView, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -50,7 +48,7 @@ pub fn parse_forge_credential_ref(raw: &str) -> Result<ForgeCredentialSourceView
         return Err("Enter a variable name like env:GH_TOKEN.".to_owned());
     }
     if let Some(path) = trimmed.strip_prefix("file:") {
-        if is_valid_forge_secret_path(path) {
+        if is_valid_secret_path(path) {
             return Ok(ForgeCredentialSourceView::File(path.to_owned()));
         }
         return Err("Enter a full path like file:/run/secrets/gh.".to_owned());
@@ -123,7 +121,7 @@ pub fn format_forge_cli_command(source: &ForgeCredentialSourceView) -> Option<St
             "akortd --forge-token {}",
             shell_quote_arg(&format!("github=env:{name}"))
         )),
-        ForgeCredentialSourceView::File(path) if is_valid_forge_secret_path(path) => Some(format!(
+        ForgeCredentialSourceView::File(path) if is_valid_secret_path(path) => Some(format!(
             "akortd --forge-token {}",
             shell_quote_arg(&format!("github=file:{path}"))
         )),

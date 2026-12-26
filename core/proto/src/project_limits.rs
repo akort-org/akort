@@ -17,6 +17,7 @@ pub const MAX_ICON_EMOJI_BYTES: usize = 32;
 pub const MAX_ICON_MONOGRAM_CHARS: usize = 3;
 pub const MAX_TRACKED_FOLDER_NAME_BYTES: usize = 128;
 pub const MAX_TRACKED_FOLDER_PATH_BYTES: usize = 1024;
+pub const MAX_REPO_ROOT_BYTES: usize = 4096;
 pub const MAX_MISSION_TARGET_FOLDERS: usize = MAX_TRACKED_FOLDERS;
 
 const FAVICON_EXTENSIONS: [&str; 6] = [".svg", ".png", ".ico", ".webp", ".jpg", ".jpeg"];
@@ -52,7 +53,19 @@ fn is_unc_path(path: &str) -> bool {
     path.starts_with(r"\\")
 }
 
-fn is_absolute_folder_path(path: &str) -> bool {
+/// Strips `\\?\` or `//?/` from a verbatim drive path such as `\\?\C:\repo`; every other path is unchanged.
+pub fn strip_windows_verbatim_drive(path: &str) -> &str {
+    path.strip_prefix(r"\\?\")
+        .or_else(|| path.strip_prefix("//?/"))
+        .filter(|rest| !rest.starts_with('/') && is_absolute_folder_path(rest))
+        .unwrap_or(path)
+}
+
+/// A POSIX (`/srv`) or Windows drive (`C:\srv`, `c:/srv`) absolute path on any host; never a verbatim, device or UNC one.
+pub fn is_absolute_folder_path(path: &str) -> bool {
+    if is_verbatim_or_device_path(path) {
+        return false;
+    }
     if path.starts_with('/') {
         return true;
     }
@@ -61,6 +74,16 @@ fn is_absolute_folder_path(path: &str) -> bool {
         && bytes[0].is_ascii_alphabetic()
         && bytes[1] == b':'
         && matches!(bytes[2], b'/' | b'\\')
+}
+
+/// Whether `path` can be stored as a project's root; the `project_repo_bindings.repo_root` CHECK mirrors this rule.
+pub fn is_repo_root_path(path: &str) -> bool {
+    path.len() <= MAX_REPO_ROOT_BYTES && !path.contains('\0') && is_absolute_folder_path(path)
+}
+
+/// An absolute secret-file path without control characters.
+pub fn is_valid_secret_path(path: &str) -> bool {
+    is_absolute_folder_path(path) && !path.chars().any(char::is_control)
 }
 
 fn validate_folder_path(field: &'static str, path: &str) -> Result<(), ConversionError> {

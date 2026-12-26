@@ -16,17 +16,33 @@ pub fn relative_age(created_at_secs: Option<i64>, now_secs: i64) -> Option<Strin
 
 #[doc(hidden)]
 pub fn canonical_home_dir(home: &Path) -> PathBuf {
-    std::fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf())
+    std::fs::canonicalize(home).map_or_else(
+        |_| home.to_path_buf(),
+        |canonical| {
+            canonical.to_str().map_or_else(
+                || canonical.clone(),
+                |path| PathBuf::from(akort_proto::strip_windows_verbatim_drive(path)),
+            )
+        },
+    )
+}
+
+/// `HOME`, or `USERPROFILE` where Windows sets no `HOME`.
+#[doc(hidden)]
+pub fn user_home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|home| !home.is_empty())
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .filter(|home| !home.is_empty())
+        .map(PathBuf::from)
 }
 
 pub fn shorten_home_path(path: &str) -> String {
-    let Some(home) = std::env::var_os("HOME") else {
+    let Some(home) = user_home_dir() else {
         return path.to_owned();
     };
-    let raw_home = PathBuf::from(&home).to_string_lossy().into_owned();
-    let canon_home = canonical_home_dir(Path::new(&home))
-        .to_string_lossy()
-        .into_owned();
+    let raw_home = home.to_string_lossy().into_owned();
+    let canon_home = canonical_home_dir(&home).to_string_lossy().into_owned();
     for prefix in [canon_home, raw_home] {
         let trimmed = prefix.trim_end_matches(['/', '\\']);
         if trimmed.is_empty() {

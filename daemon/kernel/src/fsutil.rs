@@ -11,25 +11,16 @@ pub enum Uncontained {
     Missing,
 }
 
-/// Strips the Windows verbatim `\\?\` prefix from standard drive-letter paths (`\\?\X:\...` -> `X:\...`).
+/// [`akort_proto::strip_windows_verbatim_drive`] on a [`Path`]; `fs::canonicalize` returns that verbatim form on Windows.
 pub fn strip_windows_verbatim(path: &Path) -> PathBuf {
-    let Some(s) = path.to_str() else {
-        return path.to_path_buf();
-    };
-    let bytes = s.as_bytes();
-    if bytes.len() >= 7
-        && s.starts_with(r"\\?\")
-        && bytes[4].is_ascii_alphabetic()
-        && bytes[5] == b':'
-        && bytes[6] == b'\\'
-    {
-        return PathBuf::from(&s[4..]);
-    }
-    path.to_path_buf()
+    path.to_str().map_or_else(
+        || path.to_path_buf(),
+        |path| PathBuf::from(akort_proto::strip_windows_verbatim_drive(path)),
+    )
 }
 
 /// The one containment rule for a source or bound repo root: absolute, no `.`/`..`, already canonical (no
-/// symlinked component), existing, and disjoint from the daemon state dir.
+/// symlinked component), existing, and disjoint from the daemon state dir. Returned without a verbatim prefix.
 pub fn contained_path(given: &Path, state_dir: &Path) -> Result<PathBuf, Uncontained> {
     if given.as_os_str().is_empty()
         || !given.is_absolute()
@@ -54,11 +45,7 @@ pub fn contained_path(given: &Path, state_dir: &Path) -> Result<PathBuf, Unconta
     if canon_norm.starts_with(&state_norm) || state_norm.starts_with(&canon_norm) {
         return Err(Uncontained::Invalid);
     }
-    if cfg!(windows) && given_norm == given {
-        Ok(canon_norm)
-    } else {
-        Ok(canonical)
-    }
+    Ok(canon_norm)
 }
 
 /// [`contained_path`] that is also a real directory (no `.git` required).

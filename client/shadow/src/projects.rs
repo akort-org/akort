@@ -57,20 +57,11 @@ fn bounded_project_id(raw: &str) -> Result<String, Rejection> {
     Ok(raw.to_owned())
 }
 
-fn strip_windows_verbatim(path: &Path) -> PathBuf {
-    let Some(s) = path.to_str() else {
-        return path.to_path_buf();
-    };
-    let bytes = s.as_bytes();
-    if bytes.len() >= 7
-        && s.starts_with(r"\\?\")
-        && bytes[4].is_ascii_alphabetic()
-        && bytes[5] == b':'
-        && bytes[6] == b'\\'
-    {
-        return PathBuf::from(&s[4..]);
-    }
-    path.to_path_buf()
+pub(crate) fn strip_windows_verbatim(path: &Path) -> PathBuf {
+    path.to_str().map_or_else(
+        || path.to_path_buf(),
+        |path| PathBuf::from(akort_proto::strip_windows_verbatim_drive(path)),
+    )
 }
 
 fn verify_admitted_dir(given: &Path) -> Option<PathBuf> {

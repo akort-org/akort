@@ -168,12 +168,18 @@ fn contained_source(kind: SourceKind, raw: &str, state_dir: &Path) -> Result<Pat
     #[cfg(any(test, feature = "test-support"))]
     hooks::record_scan(raw);
     let given = Path::new(raw);
-    match kind {
+    let path = match kind {
         SourceKind::Repo => contained_repo(given, state_dir),
         SourceKind::Dir => contained_dir(given, state_dir),
         _ => contained_path(given, state_dir),
     }
-    .map_err(rejected)
+    .map_err(rejected)?;
+    if matches!(kind, SourceKind::Repo | SourceKind::Dir)
+        && !path.to_str().is_some_and(akort_proto::is_repo_root_path)
+    {
+        return Err(invalid());
+    }
+    Ok(path)
 }
 
 #[cfg(unix)]

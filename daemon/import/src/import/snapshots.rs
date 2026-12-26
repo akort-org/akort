@@ -13,6 +13,7 @@ use sha2::{Digest, Sha256};
 use super::source::{
     Fingerprint, MAX_SESSION_TURNS, MAX_TURN_BYTES, Scan, ScannedItem, SourceKind, clip,
     contained_path, content_text, is_sensitive_key_name, rejected, scrub_session_text,
+    strip_windows_verbatim,
 };
 use crate::error::{Rejection, invalid, unsupported};
 
@@ -215,7 +216,7 @@ pub(super) fn unchanged(kind: SourceKind, path: &Path, expected: &Fingerprint) -
     let Ok(canonical) = fs::canonicalize(path) else {
         return false;
     };
-    if canonical != path {
+    if strip_windows_verbatim(&canonical) != strip_windows_verbatim(path) {
         return false;
     }
     let Ok(meta) = fs::symlink_metadata(path) else {
@@ -633,12 +634,13 @@ fn canonical_or_trimmed_cwd(raw: &str) -> Option<String> {
     if raw.chars().any(char::is_control) {
         return None;
     }
-    let trimmed = raw.trim().trim_end_matches('/');
+    let trimmed = akort_proto::normalize_folder_path(raw);
+    let trimmed = Some(trimmed.as_str()).filter(|path| *path != "/")?;
     validate_workspace_root(trimmed)?;
     if let Ok(canon) = fs::canonicalize(trimmed)
         && let Some(s) = canon.to_str()
     {
-        return validate_workspace_root(s);
+        return validate_workspace_root(akort_proto::strip_windows_verbatim_drive(s));
     }
     Some(trimmed.to_owned())
 }

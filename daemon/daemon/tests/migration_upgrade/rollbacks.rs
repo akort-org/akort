@@ -1,3 +1,13 @@
+/// The 0008 bindings table 0021 rebuilt, with its rows.
+pub(crate) const ROLLBACK_0021: &str = "
+    CREATE TABLE project_repo_bindings_keep AS SELECT * FROM project_repo_bindings;
+    DROP TABLE project_repo_bindings;
+    CREATE TABLE project_repo_bindings (project_id TEXT PRIMARY KEY, repo_root TEXT NOT NULL CHECK (substr(repo_root,1,1) = '/'),
+  updated_at TEXT NOT NULL);
+    INSERT INTO project_repo_bindings SELECT * FROM project_repo_bindings_keep;
+    DROP TABLE project_repo_bindings_keep;
+    DELETE FROM schema_migrations WHERE version = 21;";
+
 /// Everything 0020 adds, with its transcript rows back in `entities`; its indexes go with their tables.
 pub(crate) const ROLLBACK_0020: &str = "
     INSERT INTO entities (kind, id, body, updated_cursor)

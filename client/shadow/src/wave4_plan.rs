@@ -3426,12 +3426,14 @@ impl Shared {
                 return Err(issue(v1::IssueCode::InvalidArgument));
             }
             let root = std::fs::canonicalize(requested)
+                .map(|root| crate::projects::strip_windows_verbatim(&root))
                 .map_err(|_| issue(v1::IssueCode::InvalidArgument))?;
             if !root.join(".git").exists() {
                 return Err(issue(v1::IssueCode::InvalidArgument));
             }
             let canonical = root
                 .to_str()
+                .filter(|root| akort_proto::is_repo_root_path(root))
                 .ok_or_else(|| issue(v1::IssueCode::InvalidArgument))?
                 .to_owned();
             w.plan_w4

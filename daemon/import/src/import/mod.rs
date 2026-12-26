@@ -122,6 +122,13 @@ impl Admitted {
 #[doc(hidden)]
 pub fn classify_workspace(root: &str, state_dir: &Path) -> WorkspaceClassification {
     let path = Path::new(root);
+    if !akort_proto::is_repo_root_path(akort_proto::strip_windows_verbatim_drive(root)) {
+        tracing::warn!(
+            root,
+            "workspace root cannot be bound; its project is imported unbound"
+        );
+        return WorkspaceClassification::Imported;
+    }
     if let Ok(canonical) = contained_repo(path, state_dir)
         && let Some(canonical_str) = canonical.to_str()
     {

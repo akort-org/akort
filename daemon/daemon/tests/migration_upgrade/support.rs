@@ -103,6 +103,10 @@ pub(crate) const MIGRATION_SQLS: &[(i64, &str)] = &[
         20,
         include_str!("../../../kernel/migrations/0020_transcript_items_and_retention.sql"),
     ),
+    (
+        21,
+        include_str!("../../../kernel/migrations/0021_windows_repo_root_paths.sql"),
+    ),
 ];
 
 pub(crate) fn queue_request(

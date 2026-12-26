@@ -169,36 +169,10 @@ pub struct DiscoveredWorkspace {
     pub manifest_bindings: Vec<WorkspaceManifestBinding>,
 }
 
-fn strip_windows_verbatim_drive(path: &str) -> &str {
-    let stripped = path
-        .strip_prefix(r"\\?\")
-        .or_else(|| path.strip_prefix("//?/"));
-    if let Some(rest) = stripped {
-        let b = rest.as_bytes();
-        if b.len() >= 3
-            && b[0].is_ascii_alphabetic()
-            && b[1] == b':'
-            && matches!(b[2], b'/' | b'\\')
-        {
-            return rest;
-        }
-    }
-    path
-}
-
 pub fn normalize_workspace_key(path: &str) -> Option<String> {
-    const FORBIDDEN: [&str; 5] = [r"\\?\", "//?/", r"\\.\", "//./", r"\\"];
-    let trimmed = strip_windows_verbatim_drive(path.trim());
-    let b = trimmed.as_bytes();
-    let is_abs = trimmed.starts_with('/')
-        || (b.len() >= 3
-            && b[0].is_ascii_alphabetic()
-            && b[1] == b':'
-            && matches!(b[2], b'/' | b'\\'));
-    if trimmed.is_empty()
-        || !is_abs
+    let trimmed = crate::strip_windows_verbatim_drive(path.trim());
+    if !crate::is_absolute_folder_path(trimmed)
         || trimmed.chars().any(char::is_control)
-        || FORBIDDEN.iter().any(|p| trimmed.starts_with(p))
         || trimmed.split(['/', '\\']).any(|s| matches!(s, "." | ".."))
     {
         return None;

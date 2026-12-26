@@ -1110,7 +1110,9 @@ pub fn set_project_repo(tx: &mut Tx, request: &v1::SetProjectRepoRequest) -> Dec
     if !requested.is_absolute() {
         return Err(invalid());
     }
-    let root = std::fs::canonicalize(requested).map_err(|_| invalid())?;
+    let root = std::fs::canonicalize(requested)
+        .map(|root| crate::import::strip_windows_verbatim(&root))
+        .map_err(|_| invalid())?;
     match disk::is_repo(&root) {
         Ok(true) => {}
         Ok(false) | Err(_) => return Err(invalid()),
@@ -1135,6 +1137,14 @@ pub const REPO_BINDING_KIND: &str = "repo_binding";
 /// The one writer of `project_repo_bindings`; bumps `Project` revision (and moves a `repo_binding` mirror) in the same tx.
 #[doc(hidden)]
 pub fn bind_repo(tx: &mut Tx, project_id: &str, root: &str) -> Result<(), Rejection> {
+    if !akort_proto::is_repo_root_path(root) {
+        tracing::warn!(
+            project_id,
+            root,
+            "refusing a repo root of an unsupported path form"
+        );
+        return Err(invalid());
+    }
     tx.sql
         .execute(
             "INSERT INTO project_repo_bindings (project_id, repo_root, updated_at) VALUES (?1, ?2, ?3)

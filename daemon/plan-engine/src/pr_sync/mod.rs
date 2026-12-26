@@ -108,10 +108,7 @@ pub fn validate_token(raw: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// An absolute secret-file path without control characters.
-pub fn is_valid_secret_path(path: &str) -> bool {
-    path.starts_with('/') && !path.chars().any(char::is_control)
-}
+pub use akort_proto::is_valid_secret_path;
 
 /// Header of a provisioned vault record; a bare token can never start with it because tokens hold no newline.
 const RECORD_V1: &str = "akort-forge-v1\n";

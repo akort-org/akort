@@ -167,19 +167,7 @@ pub async fn until(
 }
 
 pub fn strip_windows_verbatim(path: &std::path::Path) -> std::path::PathBuf {
-    let Some(s) = path.to_str() else {
-        return path.to_path_buf();
-    };
-    let bytes = s.as_bytes();
-    if bytes.len() >= 7
-        && s.starts_with(r"\\?\")
-        && bytes[4].is_ascii_alphabetic()
-        && bytes[5] == b':'
-        && bytes[6] == b'\\'
-    {
-        return std::path::PathBuf::from(&s[4..]);
-    }
-    path.to_path_buf()
+    akort_proto::strip_windows_verbatim_drive(path.to_str().expect("utf8 path")).into()
 }
 
 pub struct TempDir(pub std::path::PathBuf);

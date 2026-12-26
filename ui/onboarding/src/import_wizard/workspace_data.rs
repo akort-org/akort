@@ -141,8 +141,8 @@ pub(super) fn reference_now_ms(session: &DesktopSession) -> i64 {
 
 pub(super) fn apply_root_aliases(path: &str, aliases: &[(String, String)]) -> String {
     for (alias, primary) in aliases {
-        let alias = alias.trim_end_matches('/');
-        let primary = primary.trim_end_matches('/');
+        let alias = alias.trim_end_matches(['/', '\\']);
+        let primary = primary.trim_end_matches(['/', '\\']);
         if alias.is_empty() || alias == primary {
             continue;
         }
@@ -150,7 +150,7 @@ pub(super) fn apply_root_aliases(path: &str, aliases: &[(String, String)]) -> St
             return primary.to_owned();
         }
         if let Some(rest) = path.strip_prefix(alias)
-            && rest.starts_with('/')
+            && rest.starts_with(['/', '\\'])
         {
             return format!("{primary}{rest}");
         }

@@ -158,12 +158,21 @@ fn forge_credential_ref_parsing_never_echoes_rejected_secrets() {
         ))
     );
 
+    for path in [r"C:\Users\dev\gh.txt", "c:/secrets/gh"] {
+        assert_eq!(
+            parse_forge_credential_ref(&format!("file:{path}")),
+            Ok(ForgeCredentialSourceView::File(path.to_owned()))
+        );
+    }
+
     let secrets = [
         "ghp_F264SECRET0123456789abcdefghij",
         "github_pat_F264SECRET0123456789",
         "bare-string-not-a-ref",
         "env:1NOTVALID",
         "file:relative/path",
+        "file:C:relative",
+        r"file:\\server\share\gh",
     ];
     for secret in secrets {
         let error = parse_forge_credential_ref(secret).expect_err(secret);

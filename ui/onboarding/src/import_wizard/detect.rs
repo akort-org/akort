@@ -4,11 +4,11 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use akort_proto::onboarding::normalize_workspace_key;
+use akort_proto::{onboarding::normalize_workspace_key, strip_windows_verbatim_drive};
 
 use super::model::ImportSourceKind;
-pub(super) use akort_ui_kit::format::canonical_home_dir;
 pub use akort_ui_kit::format::shorten_home_path;
+pub(super) use akort_ui_kit::format::{canonical_home_dir, user_home_dir};
 
 const MAX_SCAN_ENTRIES: usize = 4096;
 const MAX_LOCAL_REPOS: usize = 512;
@@ -55,8 +55,8 @@ pub(super) fn detect_local_sources_under(home: &Path) -> Vec<DetectedImportSourc
 }
 
 pub fn detect_local_sources() -> Vec<DetectedImportSource> {
-    std::env::var_os("HOME")
-        .map(|home| detect_local_sources_under(Path::new(&home)))
+    user_home_dir()
+        .map(|home| detect_local_sources_under(&home))
         .unwrap_or_default()
 }
 
@@ -184,8 +184,8 @@ pub(super) fn detect_local_git_repos_in_roots(roots: &[PathBuf]) -> Vec<Detected
 
 pub(super) fn detect_local_git_repos_with_aliases() -> LocalRepoScan {
     let mut roots = Vec::new();
-    if let Some(home) = std::env::var_os("HOME") {
-        let home = canonical_home_dir(Path::new(&home));
+    if let Some(home) = user_home_dir() {
+        let home = canonical_home_dir(&home);
         for sub in ["projects", "code", "dev", "src"] {
             roots.push(home.join(sub));
         }
@@ -200,13 +200,8 @@ pub fn detect_local_git_repos() -> Vec<DetectedLocalRepo> {
 
 pub(super) fn looks_like_folder_path(raw: &str) -> bool {
     let trimmed = raw.trim();
-    let b = trimmed.as_bytes();
     trimmed == "~"
         || trimmed.starts_with("~/")
         || trimmed.starts_with("~\\")
-        || trimmed.starts_with('/')
-        || (b.len() >= 3
-            && b[0].is_ascii_alphabetic()
-            && b[1] == b':'
-            && matches!(b[2], b'/' | b'\\'))
+        || akort_proto::is_absolute_folder_path(strip_windows_verbatim_drive(trimmed))
 }
