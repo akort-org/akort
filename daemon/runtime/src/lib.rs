@@ -5,6 +5,7 @@ pub mod bound;
 pub mod browser;
 pub mod daemon;
 pub mod design;
+pub mod desktop;
 pub mod fixture;
 mod host;
 #[doc(hidden)]
@@ -137,6 +138,7 @@ pub fn router_with(
 ) -> tonic::transport::server::Router {
     use v1::artifact_service_server::ArtifactServiceServer;
     use v1::browser_service_server::BrowserServiceServer;
+    use v1::desktop_service_server::DesktopServiceServer;
     use v1::docs_service_server::DocsServiceServer;
     use v1::environment_service_server::EnvironmentServiceServer;
     use v1::event_stream_service_server::EventStreamServiceServer;
@@ -172,6 +174,7 @@ pub fn router_with(
         .add_service(BrowserServiceServer::from_arc(service.clone()))
         .add_service(UpdateServiceServer::from_arc(service.clone()))
         .add_service(ScheduleServiceServer::from_arc(service.clone()))
+        .add_service(DesktopServiceServer::from_arc(service.clone()))
         .add_service(mesh)
         .add_service(EventStreamServiceServer::from_arc(service))
 }

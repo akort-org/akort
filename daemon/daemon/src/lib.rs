@@ -29,6 +29,7 @@ pub mod state;
 pub mod storage;
 pub mod stream;
 pub mod telemetry;
+pub mod tray_host;
 pub mod updater;
 
 pub use akort_daemon_kernel::{Io, failpoint, failpoint_async};

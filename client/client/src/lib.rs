@@ -46,7 +46,7 @@ pub use akort_client_core::{
     subscribe_scope_digest, validate_transcript_attachments,
 };
 pub use akort_client_grpc::{
-    BackendMode, ConnectedClient, GrpcAuth, GrpcTransport, RelayTls, connect, connect_with_auth,
-    http_uri,
+    BackendMode, ConnectedClient, GrpcAuth, GrpcTransport, RelayTls, attach_desktop, connect,
+    connect_with_auth, http_uri,
 };
 pub use shadow::{ScenarioInput, ShadowBackend, ShadowControls};

@@ -17,6 +17,7 @@ use akort_daemon::harness::providers::{
 use akort_daemon::mesh::coord_tunnel::{CoordConfig, WakePrivacy};
 use akort_daemon::process::cgroup::{CgroupFs, ScopeFs, Undelegated};
 use akort_daemon::state::{AccountEndpoint, SecretRef};
+use akort_daemon::tray_host::{HANDOVER_ENV, TrayHandle, TrayHost, TrayOptions};
 use akort_daemon::{AkortDaemon, DaemonConfig};
 use base64::Engine;
 
@@ -44,7 +45,8 @@ const USAGE: &str = "usage: akortd --state-dir <dir> [--listen 127.0.0.1:50051] 
 [--forge-token github=env:NAME|file:/abs]... \
 [--cgroup-delegated <dir>] [--egress-trusted <ip:port>]... \
 [--coord-url https://<relay>] [--coord-operator-pub <b64url>] [--coord-generic-wake] [--coord-ca <pem>] \
-[--mesh-lanes [--mesh-work-root <dir>]] [--update-check-interval-secs <secs>] [--update-preflight [--preflight-update-id <id>]] [--allow-insecure-plaintext-remote]\n\
+[--mesh-lanes [--mesh-work-root <dir>]] [--update-check-interval-secs <secs>] [--update-preflight [--preflight-update-id <id>]] \
+[--tray [--desktop-bin <path>] [--desktop-managed]] [--allow-insecure-plaintext-remote]\n\
 The local API is always served over owner-only IPC (<state-dir>/akortd.sock, or \\\\.\\pipe\\akortd-<SID> on Windows); --listen adds TCP.";
 
 #[cfg(not(feature = "dev-insecure-plaintext"))]
@@ -56,7 +58,8 @@ const USAGE: &str = "usage: akortd --state-dir <dir> [--listen 127.0.0.1:50051] 
 [--forge-token github=env:NAME|file:/abs]... \
 [--cgroup-delegated <dir>] [--egress-trusted <ip:port>]... \
 [--coord-url https://<relay>] [--coord-operator-pub <b64url>] [--coord-generic-wake] [--coord-ca <pem>] \
-[--mesh-lanes [--mesh-work-root <dir>]] [--update-check-interval-secs <secs>] [--update-preflight [--preflight-update-id <id>]]\n\
+[--mesh-lanes [--mesh-work-root <dir>]] [--update-check-interval-secs <secs>] [--update-preflight [--preflight-update-id <id>]] \
+[--tray [--desktop-bin <path>] [--desktop-managed]]\n\
 The local API is always served over owner-only IPC (<state-dir>/akortd.sock, or \\\\.\\pipe\\akortd-<SID> on Windows); --listen adds TCP.";
 
 /// Path-list (`:`-separated on unix) of `<id>=<dir>` entries, merged with `--workspace`.
@@ -96,6 +99,12 @@ struct Args {
     preflight_update_id: Option<String>,
     /// Seconds between background update checks; zero disables them.
     update_check_interval_secs: u64,
+    /// Show the tray icon.
+    tray: bool,
+    /// The desktop the icon opens.
+    desktop_bin: Option<PathBuf>,
+    /// A desktop started this akortd, so closing the last window may end it.
+    desktop_managed: bool,
     #[cfg(feature = "dev-insecure-plaintext")]
     allow_insecure_plaintext_remote: bool,
 }
@@ -1240,6 +1249,9 @@ fn parse(
     let mut update_preflight = false;
     let mut preflight_update_id = None;
     let mut update_check_interval_secs = DEFAULT_UPDATE_CHECK_INTERVAL_SECS;
+    let mut tray = false;
+    let mut desktop_bin = None;
+    let mut desktop_managed = false;
     let mut coord = Coord {
         url: env(COORD_URL_ENV)
             .map(|raw| {
@@ -1283,6 +1295,15 @@ fn parse(
                     .parse()
                     .map_err(|e| format!("--update-check-interval-secs: {e}"))?;
             }
+            "--tray" => tray = true,
+            "--desktop-bin" => {
+                let path = PathBuf::from(value("--desktop-bin")?);
+                if !path.is_absolute() {
+                    return Err("--desktop-bin needs an absolute path".to_owned());
+                }
+                desktop_bin = Some(path);
+            }
+            "--desktop-managed" => desktop_managed = true,
             "--seed-atlas" => seed_atlas = true,
             "--mesh-lanes" => mesh_lanes = true,
             "--mesh-work-root" => mesh_work_root = Some(PathBuf::from(value("--mesh-work-root")?)),
@@ -1369,6 +1390,9 @@ fn parse(
     if preflight_update_id.is_some() && !update_preflight {
         return Err("--preflight-update-id needs --update-preflight".to_owned());
     }
+    if !tray && (desktop_bin.is_some() || desktop_managed) {
+        return Err("--desktop-bin and --desktop-managed need --tray".to_owned());
+    }
     let mcp_bridge = match (bridge_command, bridge_args.is_empty()) {
         (Some(command), _) => Some(McpBridge {
             command,
@@ -1403,6 +1427,9 @@ fn parse(
         update_preflight,
         preflight_update_id,
         update_check_interval_secs,
+        tray,
+        desktop_bin,
+        desktop_managed,
         #[cfg(feature = "dev-insecure-plaintext")]
         allow_insecure_plaintext_remote,
     })
@@ -1422,8 +1449,7 @@ fn absolute_user_home(home: Option<PathBuf>) -> Option<PathBuf> {
     None
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
     if std::env::args().nth(1).as_deref() == Some("__lane-shim") {
         return akort_daemon::mesh::lane_process::shim_main(std::env::args().skip(2));
     }
@@ -1505,9 +1531,14 @@ async fn main() -> ExitCode {
             akort_shim::BINARY_NAME
         );
     }
-    match run(args, providers, install_path).await {
+    let (outcome, desktops) = if args.tray {
+        serve_with_tray(args, providers, install_path, akort_tray::host)
+    } else {
+        (on_runtime(run(args, providers, install_path, None)), None)
+    };
+    match outcome {
         Ok(None) => ExitCode::SUCCESS,
-        Ok(Some(binary)) => reexec(&binary),
+        Ok(Some(binary)) => reexec(&binary, desktops),
         Err(StartupError::Usage(message)) => {
             eprintln!("{message}");
             ExitCode::from(2)
@@ -1519,10 +1550,74 @@ async fn main() -> ExitCode {
     }
 }
 
-/// Replaces this process with `binary` under the same arguments, after an update or rollback released the state dir.
-fn reexec(binary: &std::path::Path) -> ExitCode {
+type RunOutcome = Result<Option<PathBuf>, StartupError>;
+
+/// Runs the daemon on a multi-thread runtime, as `#[tokio::main]` does.
+fn on_runtime(daemon: impl Future<Output = RunOutcome>) -> RunOutcome {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| {
+            StartupError::Failed(format!("akortd: cannot start the async runtime: {error}"))
+        })?;
+    let outcome = runtime.block_on(daemon);
+    // A restart never waits for a stuck blocking task; replacing the process ends it.
+    if matches!(outcome, Ok(Some(_))) {
+        runtime.shutdown_background();
+    }
+    outcome
+}
+
+/// The daemon's outcome with what still reads the clicks.
+type Hosted = (RunOutcome, TrayHost);
+
+/// Runs the daemon beside its tray icon; a "Quit Akort" of any moment wins over a restart. The second value is for the successor's `HANDOVER_ENV`.
+fn serve_with_tray(
+    args: Args,
+    providers: Arc<ProviderRegistry>,
+    install_path: PathBuf,
+    host: impl FnOnce(akort_tray::TrayPort, Box<dyn FnOnce() -> Hosted + Send>) -> Hosted,
+) -> (RunOutcome, Option<OsString>) {
+    let (port, mut tray) = TrayHost::new(TrayOptions {
+        state_dir: args.state_dir.clone(),
+        install_path: install_path.clone(),
+        desktop_bin: args.desktop_bin.clone(),
+        managed: args.desktop_managed,
+    });
+    #[cfg(unix)]
+    if let Some(handed) = std::env::var_os(HANDOVER_ENV) {
+        tray.adopt_desktops(&handed);
+    }
+    let worker = move || {
+        let handle = tray.handle();
+        let outcome =
+            on_runtime(tray.drive(Box::pin(run(args, providers, install_path, Some(handle)))));
+        (outcome, tray)
+    };
+    let (outcome, mut tray) = host(port, Box::new(worker));
+    let outcome = match (tray.quit_requested(), outcome) {
+        (true, Ok(Some(binary))) => {
+            tracing::info!(binary = %binary.display(), "quit requested from the tray icon; not restarting");
+            Ok(None)
+        }
+        (_, outcome) => outcome,
+    };
+    (outcome, tray.desktops_to_hand_over())
+}
+
+fn successor(binary: &std::path::Path, desktops: Option<OsString>) -> std::process::Command {
     let mut command = std::process::Command::new(binary);
     command.args(std::env::args_os().skip(1));
+    match desktops {
+        Some(desktops) => command.env(HANDOVER_ENV, desktops),
+        None => command.env_remove(HANDOVER_ENV),
+    };
+    command
+}
+
+/// Replaces this process with `binary` under the same arguments, after an update or rollback released the state dir.
+fn reexec(binary: &std::path::Path, desktops: Option<OsString>) -> ExitCode {
+    let mut command = successor(binary, desktops);
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -1684,6 +1779,7 @@ struct UpdateRuntime {
     release: tokio::sync::watch::Sender<bool>,
     released: tokio::sync::watch::Sender<bool>,
     restart: std::sync::Mutex<Option<PathBuf>>,
+    tray: Option<TrayHandle>,
 }
 
 impl UpdateRuntime {
@@ -1693,6 +1789,7 @@ impl UpdateRuntime {
         stop: Arc<tokio::sync::watch::Sender<bool>>,
         install_path: PathBuf,
         operator_shutdown: Arc<std::sync::atomic::AtomicBool>,
+        tray: Option<TrayHandle>,
     ) -> Self {
         Self {
             daemon,
@@ -1706,11 +1803,22 @@ impl UpdateRuntime {
             release: tokio::sync::watch::channel(false).0,
             released: tokio::sync::watch::channel(false).0,
             restart: std::sync::Mutex::new(None),
+            tray,
         }
     }
 
     fn activating(&self) -> bool {
         self.activating.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Whether this stop is meant to end in a re-exec.
+    fn restarting(&self) -> bool {
+        self.activating()
+            || self
+                .restart
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_some()
     }
 
     fn drain_grace(&self) -> Option<Duration> {
@@ -1720,7 +1828,14 @@ impl UpdateRuntime {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    fn show_updating(&self) {
+        if let Some(tray) = &self.tray {
+            tray.updating();
+        }
+    }
+
     fn request_restart(&self, binary: PathBuf) {
+        self.show_updating();
         *self
             .restart
             .lock()
@@ -1791,6 +1906,7 @@ impl akort_daemon::updater::activate::ActivationRuntimeHooks for UpdateRuntime {
     fn close_admission(&self) -> HookFuture<'_, ()> {
         self.activating
             .store(true, std::sync::atomic::Ordering::Release);
+        self.show_updating();
         self.daemon.set_draining_for_update(true);
         self.hibernator.close_admission();
         Box::pin(async { Ok(()) })
@@ -1991,7 +2107,8 @@ async fn run(
     args: Args,
     providers: Arc<ProviderRegistry>,
     install_path: PathBuf,
-) -> Result<Option<PathBuf>, StartupError> {
+    tray: Option<TrayHandle>,
+) -> RunOutcome {
     let coord_config = validate_startup_config(&args)?;
     use akort_daemon::updater::activate::{self, BootRecovery};
     let boot_recovery = match activate::recover_interrupted_update_on_boot(
@@ -2341,6 +2458,7 @@ async fn run(
         stop_tx.clone(),
         install_path,
         operator_shutdown.clone(),
+        tray.clone(),
     ));
     let _activation_runtime =
         activate::install_activation_runtime(&args.state_dir, update_runtime.clone());
@@ -2377,11 +2495,26 @@ async fn run(
         first: std::sync::Mutex::new(None),
     };
     let hibernation_task = hibernator.clone().spawn_until(stop_rx.clone());
+    if let Some(tray) = &tray {
+        tray.ready(daemon.desktop());
+    }
+    let signal_tray = tray.clone();
     let signal_stop = stop_tx.clone();
     // Lives until `run` returns, so a stop signal during an activation is recorded instead of swallowed.
     let signal_task = tokio::spawn(async move {
-        termination_signal().await;
-        tracing::info!("shutdown requested");
+        let tray_stop = async {
+            match &signal_tray {
+                Some(tray) => tray.stop_cause().await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            () = termination_signal() => tracing::info!("shutdown requested"),
+            cause = tray_stop => tracing::info!(?cause, "shutdown requested"),
+        }
+        if let Some(tray) = &signal_tray {
+            tray.stopping();
+        }
         operator_shutdown.store(true, std::sync::atomic::Ordering::Release);
         signal_stop.send_replace(true);
     });
@@ -2462,6 +2595,14 @@ async fn run(
             true
         }
     });
+    // Only a failed listener has not shown its stop yet.
+    match &tray {
+        Some(tray) if update_runtime.restarting() => tray.updating(),
+        Some(tray) => tray.stopping(),
+        None => {}
+    }
+    // An open desktop stream would hold the server drain to its limit.
+    daemon.desktop().close();
     let _ = scheduled_tasks_task.await;
     let now = tokio::time::Instant::now();
     let drain = update_runtime
@@ -2555,6 +2696,10 @@ async fn termination_signal() {
     }
 }
 
+#[cfg(all(test, unix))]
+#[path = "akortd/quit_during_update.rs"]
+mod quit_during_update;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2616,6 +2761,51 @@ mod tests {
                 ("cli".to_owned(), PathBuf::from("/srv/c=d")),
             ]
         );
+    }
+
+    #[test]
+    fn the_tray_flags_parse_and_need_the_tray() {
+        const DESKTOP: &str = if cfg!(windows) {
+            r"C:\bin\akort-desktop.exe"
+        } else {
+            "/bin/akort-desktop"
+        };
+        let parsed = |flags: &[&str]| {
+            let flags = [&["--state-dir", S_DIR], flags].concat();
+            parse(args(&flags), no_env)
+                .map(|args| (args.tray, args.desktop_bin, args.desktop_managed))
+        };
+        assert_eq!(parsed(&[]), Ok((false, None, false)));
+        assert_eq!(parsed(&["--tray"]), Ok((true, None, false)));
+        assert_eq!(
+            parsed(&["--desktop-managed", "--desktop-bin", DESKTOP, "--tray"]),
+            Ok((true, Some(PathBuf::from(DESKTOP)), true))
+        );
+        for bad in [
+            &["--desktop-managed"][..],
+            &["--desktop-bin", DESKTOP],
+            &["--tray", "--desktop-bin", "akort-desktop"],
+            &["--tray", "--desktop-bin"],
+        ] {
+            assert!(parsed(bad).is_err(), "{bad:?}");
+        }
+        for flag in ["--tray", "--desktop-bin", "--desktop-managed"] {
+            assert!(USAGE.contains(flag), "{flag}");
+        }
+    }
+
+    #[test]
+    fn a_restart_does_not_wait_for_a_stuck_blocking_task() {
+        let (_held, hold) = std::sync::mpsc::channel::<()>();
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let outcome = on_runtime(async move {
+                tokio::task::spawn_blocking(move || hold.recv());
+                Ok(Some(PathBuf::from("next")))
+            });
+            done.send(outcome.is_ok())
+        });
+        assert_eq!(finished.recv_timeout(Duration::from_secs(20)), Ok(true));
     }
 
     #[test]
@@ -3213,7 +3403,9 @@ mod tests {
             let parsed = parse(args(&raw), no_env).expect("parse");
             let providers = providers_of(&parsed);
             assert!(
-                run(parsed, providers, test_install_path()).await.is_err(),
+                run(parsed, providers, test_install_path(), None)
+                    .await
+                    .is_err(),
                 "{label}"
             );
             assert!(
@@ -3364,7 +3556,7 @@ mod tests {
         let providers = providers_of(&parsed);
         let metrics = tokio::runtime::Handle::current().metrics();
         let alive_before = metrics.num_alive_tasks();
-        let failed = run(parsed, providers, test_install_path()).await;
+        let failed = run(parsed, providers, test_install_path(), None).await;
         assert!(
             matches!(&failed, Err(StartupError::Failed(message)) if message.contains("cannot listen")),
             "{failed:?}"
@@ -3869,7 +4061,11 @@ mod tests {
                 "nested={nested}"
             );
             let providers = providers_of(&parsed);
-            assert!(run(parsed, providers, test_install_path()).await.is_err());
+            assert!(
+                run(parsed, providers, test_install_path(), None)
+                    .await
+                    .is_err()
+            );
             assert!(
                 !dir.exists(),
                 "an overlapping work root created the state dir or akortd.lock"
@@ -4029,6 +4225,7 @@ mod tests {
             Arc::new(tokio::sync::watch::channel(false).0),
             install_path.to_path_buf(),
             operator_shutdown.clone(),
+            None,
         );
         (runtime, operator_shutdown)
     }
@@ -4058,6 +4255,52 @@ mod tests {
         assert_eq!(runtime.take_restart(), None);
         runtime.daemon.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn the_icon_shows_an_update_through_a_rollback() {
+        use akort_daemon::updater::activate::ActivationRuntimeHooks;
+        use akort_tray::TrayActions;
+        let dir = temp_state_dir("tray-update");
+        let install = dir.join("akortd");
+        let (port, host) = TrayHost::new(TrayOptions {
+            state_dir: dir.clone(),
+            install_path: install.clone(),
+            desktop_bin: None,
+            managed: false,
+        });
+        let (mut runtime, _) = update_runtime(&dir, &install);
+        let tray = host.handle();
+        tray.ready(runtime.daemon.desktop());
+        runtime.tray = Some(tray.clone());
+        let shows = |status: &str, actions| {
+            let view = port.view.borrow();
+            assert_eq!((view.status.as_str(), view.actions), (status, actions));
+        };
+        shows("Akort · Running", TrayActions::All);
+        runtime.close_admission().await.unwrap();
+        shows("Akort · Updating…", TrayActions::QuitOnly);
+        runtime.terminate_candidate().await.unwrap();
+        shows("Akort · Updating…", TrayActions::QuitOnly);
+        runtime.resume_after_rollback(false).await.unwrap();
+        shows("Akort · Updating…", TrayActions::QuitOnly);
+        tray.stopping();
+        runtime.close_admission().await.unwrap();
+        shows("Akort · Stopping…", TrayActions::None);
+        runtime.daemon.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_a_successor_learns_of_the_desktops_to_reap() {
+        let handed = |desktops: Option<&str>| {
+            let command = successor("akortd".as_ref(), desktops.map(OsString::from));
+            let mut vars = command.get_envs();
+            let var = vars.find(|(name, _)| *name == HANDOVER_ENV);
+            var.expect("set or removed").1.map(OsString::from)
+        };
+        assert_eq!(handed(Some("7,9")), Some(OsString::from("7,9")));
+        assert_eq!(handed(None), None, "an inherited value is not passed on");
     }
 
     const PRODUCTION_ADAPTER_KEYS: [&str; 5] =

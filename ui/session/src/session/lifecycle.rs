@@ -92,6 +92,7 @@ impl DesktopSession {
             snapshot,
             backend_label: backend_label.into(),
             dev_mode,
+            background: None,
             sidebar_collapsed: false,
             panel_collapsed: false,
             threadless_tab_open: false,

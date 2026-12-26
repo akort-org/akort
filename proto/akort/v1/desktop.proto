@@ -1,0 +1,42 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+syntax = "proto3";
+
+package akort.v1;
+
+// Owner-only, local IPC only: the desktop windows of this machine and the akortd they share.
+service DesktopService {
+  // Held open for as long as one desktop process runs; its end means that desktop is gone.
+  rpc AttachDesktop(AttachDesktopRequest) returns (stream DesktopEvent);
+}
+
+enum DesktopTrayState {
+  DESKTOP_TRAY_STATE_OFF = 0;
+  DESKTOP_TRAY_STATE_VISIBLE = 1;
+  DESKTOP_TRAY_STATE_UNAVAILABLE = 2;
+}
+
+message AttachDesktopRequest {
+  // Random per desktop process, 1 to 128 bytes; attaching it again replaces its earlier stream.
+  string instance_id = 1;
+}
+
+message DesktopEvent {
+  oneof event {
+    DesktopSupervision supervision = 1;
+    RaiseDesktop raise = 2;
+    QuitDesktop quit = 3;
+  }
+}
+
+// Always the first event, and sent again whenever it changes.
+message DesktopSupervision {
+  // A desktop started this akortd, so closing the last window may end it.
+  bool managed = 1;
+  optional DesktopTrayState tray = 2;
+  // Canonical state directory of this akortd; a desktop that uses another one must not apply its settings here.
+  string state_dir = 3;
+}
+
+message RaiseDesktop {}
+
+message QuitDesktop {}

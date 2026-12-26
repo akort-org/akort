@@ -289,6 +289,7 @@ dependencies = [
  "akort-providers",
  "akort-shim",
  "akort-test-alloc",
+ "akort-tray",
  "axum",
  "base64 0.22.1",
  "bytes",
@@ -308,6 +309,7 @@ dependencies = [
  "rusqlite",
  "rustix",
  "rustls",
+ "serde",
  "serde_json",
  "sha2 0.11.3",
  "snow",
@@ -322,6 +324,7 @@ dependencies = [
  "uuid",
  "webpki-roots 1.0.12",
  "windows-sys 0.61.2",
+ "zbus 4.4.0",
  "zeroize",
 ]
 
@@ -747,12 +750,16 @@ version = "0.1.0"
 dependencies = [
  "akort-client",
  "akort-gpui",
+ "akort-proto",
+ "akort-ui-session",
  "gpui",
  "gpui_platform",
  "raw-window-handle",
  "tokio",
+ "tokio-stream",
  "tracing",
  "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]
@@ -1054,6 +1061,25 @@ dependencies = [
 [[package]]
 name = "akort-test-alloc"
 version = "0.1.0"
+
+[[package]]
+name = "akort-tray"
+version = "0.1.0"
+dependencies = [
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-core-foundation",
+ "objc2-core-graphics",
+ "objc2-foundation 0.3.2",
+ "png",
+ "serde",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-stream",
+ "tracing",
+ "windows-sys 0.61.2",
+ "zbus 4.4.0",
+]
 
 [[package]]
 name = "akort-ui-chat"

@@ -9,6 +9,7 @@ use gpui::{Context, Task};
 mod accounts;
 mod agent;
 mod agent_actions;
+mod background;
 mod capture_models;
 mod capture_onboarding;
 mod capture_settings;
@@ -69,6 +70,7 @@ pub use agent::{
     sorted_model_approval_policies, sorted_thread_read_grants, thread_interests_live,
     to_proto_apply_timing, to_proto_context_policy, transcript_attachments_for_thread,
 };
+pub use background::{BackgroundHost, BackgroundMode, TrayIcon};
 #[doc(hidden)]
 pub use capture_onboarding::{CAPTURED_NAME, OnboardingCapture, found_row_id};
 #[doc(hidden)]
@@ -118,6 +120,8 @@ pub struct DesktopSession {
     pub backend_label: String,
 
     pub dev_mode: bool,
+    /// `None` without a local akortd to keep running: remote, Shadow and captures.
+    pub background: Option<BackgroundMode>,
     pub sidebar_collapsed: bool,
     pub panel_collapsed: bool,
     threadless_tab_open: bool,

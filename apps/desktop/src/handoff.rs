@@ -4,9 +4,12 @@
 pub mod extract;
 pub mod fsutil;
 pub mod json;
+mod relaunch;
 pub mod semver;
 pub mod sha256;
 pub mod swap;
+
+pub use relaunch::{ORIGINAL_START_ARG, relaunch_desktop};
 
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
@@ -509,16 +512,6 @@ fn copy_hashed(from: &Path, to: &Path, expected_len: u64) -> Result<String, Stri
     }
     out.sync_all().map_err(|e| e.to_string())?;
     Ok(hasher.finish_hex())
-}
-
-/// Starts the swapped binary with this process's arguments, detached so it outlives us; `akortd` is untouched.
-pub fn relaunch_desktop(install_path: &Path) -> std::io::Result<()> {
-    let mut command = std::process::Command::new(install_path);
-    command
-        .args(std::env::args_os().skip(1))
-        .stdin(std::process::Stdio::null());
-    crate::supervisor::detach(&mut command);
-    command.spawn().map(drop)
 }
 
 #[cfg(test)]

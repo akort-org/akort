@@ -1555,7 +1555,7 @@ async fn prove_subscribe_on(
 
 impl GrpcTransport {
     /// One authenticated unary call on a generated stub; pairing channels may only make pairing calls.
-    fn call<Req, Resp, Fut>(
+    pub(crate) fn call<Req, Resp, Fut>(
         &self,
         pairing_call: bool,
         request: Req,

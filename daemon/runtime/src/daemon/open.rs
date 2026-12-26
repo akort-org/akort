@@ -181,6 +181,7 @@ impl AkortDaemon {
             bridge_mint: Arc::new(tokio::sync::Mutex::new(())),
             activation_notify: Arc::new(Notify::new()),
             schedule_notify: Arc::new(Notify::new()),
+            desktop: Arc::default(),
             draining_for_update: Arc::new(AtomicBool::new(false)),
             _state_dir_pin: state_dir_pin,
             #[cfg(test)]

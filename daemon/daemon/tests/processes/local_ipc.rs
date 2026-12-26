@@ -128,6 +128,8 @@ mod unix {
 
     use crate::common::{clock, count, issue, local, phase, rid};
 
+    mod desktop_attach;
+
     const READY_DEADLINE: Duration = Duration::from_secs(60);
     const OWNER_DEVICE: &str = "desktop-local";
     const AGENT_ID: &str = "agent-w001";

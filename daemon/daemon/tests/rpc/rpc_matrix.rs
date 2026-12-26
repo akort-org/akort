@@ -12,6 +12,7 @@ use crate::common;
 use akort_client::v1;
 use akort_client::v1::artifact_service_client::ArtifactServiceClient;
 use akort_client::v1::browser_service_client::BrowserServiceClient;
+use akort_client::v1::desktop_service_client::DesktopServiceClient;
 use akort_client::v1::docs_service_client::DocsServiceClient;
 use akort_client::v1::environment_service_client::EnvironmentServiceClient;
 use akort_client::v1::event_stream_service_client::EventStreamServiceClient;
@@ -721,6 +722,19 @@ async fn drive_update(live: &Live, m: &mut Matrix) {
     });
 }
 
+/// The matrix server is loopback TCP, where even the owner is refused; `processes::local_ipc` proves the served path.
+async fn drive_desktop(live: &Live, m: &mut Matrix) {
+    let mut desktop = DesktopServiceClient::with_interceptor(live.channel.clone(), live.owner());
+    drive!(m, "DesktopService", desktop {
+        attach_desktop(v1::AttachDesktopRequest { instance_id: "rpc-matrix".into() }),
+    });
+    let refused = m.0["DesktopService/AttachDesktop"].as_ref();
+    assert_eq!(
+        refused.expect_err("local IPC only").code(),
+        Code::PermissionDenied
+    );
+}
+
 async fn drive_streams(live: &Live, m: &mut Matrix) {
     let owner = live.owner();
     let ch = live.channel.clone();
@@ -812,6 +826,7 @@ async fn every_public_rpc_is_served_and_pending_rpcs_stay_truthful() {
     Box::pin(drive_docs(&live, &mut m)).await;
     Box::pin(drive_browser(&live, &mut m)).await;
     Box::pin(drive_update(&live, &mut m)).await;
+    Box::pin(drive_desktop(&live, &mut m)).await;
     Box::pin(drive_streams(&live, &mut m)).await;
 
     let declared = public_proto_rpcs();
@@ -819,8 +834,8 @@ async fn every_public_rpc_is_served_and_pending_rpcs_stay_truthful() {
         .iter()
         .map(|rpc| rpc.split('/').next().expect("service"))
         .collect();
-    assert_eq!(services.len(), 14, "public services: {services:?}");
-    assert_eq!(declared.len(), 213, "public RPC count drifted");
+    assert_eq!(services.len(), 15, "public services: {services:?}");
+    assert_eq!(declared.len(), 214, "public RPC count drifted");
     let exercised: BTreeSet<String> = m.0.keys().cloned().collect();
     assert_eq!(
         exercised

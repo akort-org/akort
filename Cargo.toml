@@ -13,6 +13,7 @@ members = [
     "daemon/evals",
     "apps/browser-host",
     "core/shim",
+    "core/tray",
     "client/core",
     "client/shadow",
     "client/grpc",
@@ -62,6 +63,7 @@ akort-mesh = { path = "core/mesh" }
 akort-client = { path = "client/client" }
 akort-daemon = { path = "daemon/daemon" }
 akort-shim = { path = "core/shim" }
+akort-tray = { path = "core/tray" }
 akort-gpui = { path = "ui/gpui" }
 akort-test-alloc = { path = "core/test-alloc" }
 akort-client-core = { path = "client/core" }

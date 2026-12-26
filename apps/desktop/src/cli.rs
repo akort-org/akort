@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use akort_client::{BackendMode, mint_bridge_token_request};
 use akort_gpui::session::VIEW_STEMS;
 
+use crate::handoff::ORIGINAL_START_ARG;
 use crate::storage::validate_bridge_token_output_path_lexical;
 use crate::supervisor::DEFAULT_BRIDGE_PROFILE;
 
@@ -54,6 +55,17 @@ pub struct Args {
     pub size: (u32, u32),
     pub view: Option<String>,
     pub screenshot: Option<PathBuf>,
+    /// Only from the desktop this one replaced after an update; never in `USAGE`.
+    pub original_start_ms: Option<u64>,
+}
+
+impl Args {
+    /// A window the owner looks at, on this machine's akortd; captures and token minting are neither.
+    pub fn attends_daemon(&self) -> bool {
+        self.action == Action::RunDesktop
+            && self.screenshot.is_none()
+            && is_local_ipc(&self.backend)
+    }
 }
 
 /// The local daemon state directory: `$AKORT_STATE_DIR`, `%LOCALAPPDATA%\akort` (Windows), `$XDG_STATE_HOME/akort`, `$HOME/.local/state/akort`, or `<temp>/akort`.
@@ -90,7 +102,15 @@ pub fn is_local_ipc(mode: &BackendMode) -> bool {
 }
 
 /// Rejects malformed endpoints, unknown names and incompatible capture or subcommand inputs.
-pub fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
+pub fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
+    let mut args = args.peekable();
+    let original_start_ms = args
+        .next_if(|arg| arg == ORIGINAL_START_ARG)
+        .map(|name| {
+            let value = args.next().and_then(|raw| raw.parse::<u64>().ok());
+            value.ok_or_else(|| format!("{name} needs milliseconds"))
+        })
+        .transpose()?;
     let mut backend = None;
     let mut state_dir = None;
     let mut is_mint = false;
@@ -110,6 +130,7 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
         size: (1440, 900),
         view: None,
         screenshot: None,
+        original_start_ms,
     };
     while let Some(flag) = args.next() {
         let mut value = |name: &str| args.next().ok_or_else(|| format!("{name} needs a value"));
@@ -278,6 +299,37 @@ mod tests {
         let a = args(&["--backend", "shadow"]).unwrap();
         assert_eq!(a.backend, BackendMode::Shadow);
         assert!(!is_local_ipc(&a.backend));
+    }
+
+    #[test]
+    fn only_a_window_on_the_local_daemon_attends_it() {
+        assert!(args(&[]).unwrap().attends_daemon());
+        assert!(args(&["--seed-atlas", "--dev"]).unwrap().attends_daemon());
+        for other in [
+            &["--screenshot", "/tmp/a.png"][..],
+            &["mint-bridge-token"],
+            &["--backend", "shadow"],
+            &["--backend", "grpc://127.0.0.1:1"],
+            &["--help"],
+        ] {
+            assert!(!args(other).unwrap().attends_daemon(), "{other:?}");
+        }
+    }
+
+    #[test]
+    fn the_original_start_is_private_and_only_the_first_argument() {
+        assert_eq!(args(&[]).unwrap().original_start_ms, None);
+        let relaunched = args(&[ORIGINAL_START_ARG, "1500", "--dev"]).unwrap();
+        assert_eq!(relaunched.original_start_ms, Some(1500));
+        assert!(relaunched.dev);
+        for bad in [
+            &[ORIGINAL_START_ARG][..],
+            &[ORIGINAL_START_ARG, "soon"],
+            &["--dev", ORIGINAL_START_ARG, "1500"],
+        ] {
+            assert!(args(bad).is_err(), "{bad:?}");
+        }
+        assert!(!USAGE.contains(ORIGINAL_START_ARG));
     }
 
     #[test]

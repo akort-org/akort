@@ -3,7 +3,9 @@
 use std::sync::Arc;
 
 use akort_client::StoreSnapshot;
-use akort_gpui::session::{DesktopSession, SettingsAnchor, SettingsPage};
+use akort_gpui::session::{
+    BackgroundHost, BackgroundMode, DesktopSession, SettingsAnchor, SettingsPage, TrayIcon,
+};
 use akort_gpui::v1;
 use akort_gpui::views::routing::{cached_mcp_servers_for_session, reset_mcp_cache_for_test};
 use akort_gpui::views::settings::{
@@ -155,6 +157,53 @@ fn the_layout_card_changes_the_layout(cx: &mut TestAppContext) {
     page.click("settings-reset-layout");
     let (collapsed, fraction) = page.act(|s, _| (s.sidebar_collapsed, s.portrait_fraction));
     assert!(!collapsed && (fraction - 0.45).abs() < f32::EPSILON);
+}
+
+#[gpui::test]
+fn the_background_switch_needs_a_local_akortd_the_app_runs(cx: &mut TestAppContext) {
+    const SWITCH: &str = "settings-keep-running";
+    let mut page = Page::open(cx, SettingsPage::App);
+    let kept = |page: &mut Page| page.act(|s, _| s.background.map(|mode| mode.keep_running));
+    assert!(!page.has(SWITCH), "no local akortd, no row");
+    page.act(|s, cx| s.set_keep_running(false, cx));
+    assert_eq!(kept(&mut page), None);
+
+    page.act(|s, cx| {
+        s.background = Some(BackgroundMode::new(true));
+        cx.notify();
+    });
+    let managed = |tray| BackgroundHost::Managed { tray };
+    page.click(SWITCH);
+    assert_eq!(
+        kept(&mut page),
+        Some(true),
+        "nobody said yet whose akortd it is"
+    );
+    for host in [
+        managed(TrayIcon::Pending),
+        managed(TrayIcon::Visible),
+        managed(TrayIcon::Unavailable),
+    ] {
+        page.act(|s, cx| s.set_background_host(host, cx));
+        for expected in [false, true] {
+            page.click(SWITCH);
+            assert_eq!(kept(&mut page), Some(expected), "{host:?}");
+        }
+    }
+    page.act(|s, cx| s.set_background_host(BackgroundHost::External, cx));
+    page.click(SWITCH);
+    assert_eq!(kept(&mut page), Some(true), "an external akortd ignores it");
+
+    let section = SettingsAnchor::Section("background");
+    page.act(|s, cx| s.open_settings_at(SettingsPage::App, section, cx));
+    page.drive();
+    let marked = page.bounds("settings-anchor");
+    let switch = page.bounds(SWITCH);
+    assert!(marked.contains(&switch.center()));
+    assert!(page.bounds("settings-reset-layout").bottom() < marked.top());
+    assert!(marked.bottom() < page.bounds("settings-update-auto-check").top());
+    page.resize(620.0, 2400.0);
+    page.assert_fits(SWITCH);
 }
 
 #[gpui::test]

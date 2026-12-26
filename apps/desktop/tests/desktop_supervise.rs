@@ -271,3 +271,49 @@ fn symlinked_device_storage_fails_closed_at_startup() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("symlink"), "{stderr}");
 }
+
+#[test]
+fn a_relaunch_after_a_quit_ends_before_any_startup_work() {
+    let dir = TempDir::new("relaunch-quit");
+    std::fs::write(dir.path().join("desktop-quit"), "1500").expect("write marker");
+    let state = dir.path().to_str().unwrap();
+    let out = run_desktop(&["--internal-original-start-ms", "1000", "--state-dir", state]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    let left: Vec<_> = std::fs::read_dir(dir.path())
+        .expect("list the state dir")
+        .map(|entry| entry.expect("an entry").file_name())
+        .collect();
+    assert_eq!(left, ["desktop-quit"], "no akortd was started");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_dead_socket_of_another_state_dir_starts_and_writes_nothing() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TempDir::new("foreign-socket");
+    let (state, other) = (dir.path().join("a"), dir.path().join("b"));
+    std::fs::create_dir(&other).expect("the other state dir");
+    let akortd = dir.path().join("akortd");
+    let spawned = dir.path().join("spawned");
+    let body = format!("#!/bin/sh\ntouch {}\n", spawned.display());
+    std::fs::write(&akortd, body).expect("write the script");
+    std::fs::set_permissions(&akortd, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+    let install = dir.path().join("bin");
+    std::fs::create_dir(&install).expect("the install dir");
+    let desktop = install.join("akort-desktop");
+    std::fs::copy(BIN, &desktop).expect("a desktop without an akortd beside it");
+    let out = Command::new(desktop)
+        .arg("--backend")
+        .arg(format!("unix://{}", other.join("akortd.sock").display()))
+        .arg("--state-dir")
+        .arg(&state)
+        .env("AKORTD_BIN", &akortd)
+        .output()
+        .expect("spawn akort-desktop");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(3), "{stderr}");
+    assert!(stderr.contains("desktop_state_dir_mismatch"), "{stderr}");
+    assert!(!spawned.exists() && !state.exists(), "{stderr}");
+}

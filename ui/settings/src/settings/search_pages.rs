@@ -130,6 +130,18 @@ pub(super) fn app(
         .value(revision)
         .synonyms("commit sha build version"),
     ]);
+    if let Some(background) = session.background {
+        entries.push(
+            row(
+                "app-background",
+                app::KEEP_RUNNING,
+                "App / Background",
+                section("background"),
+            )
+            .value(on_off(background.outlives_window()))
+            .synonyms("tray taskbar quit close background daemon"),
+        );
+    }
     if let Some((_, backend)) = backend_info_row(session.dev_mode, &session.backend_label) {
         entries.push(
             row(
