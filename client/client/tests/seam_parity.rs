@@ -577,8 +577,10 @@ impl Backend {
                 .await
                 .expect("shadow import source"),
             Driver::Live(_) if generation > 1 => {
-                std::fs::write(repo.join(format!("change-{generation}.txt")), "changed\n")
-                    .expect("mutate import source");
+                let git_dir = repo.join(".git");
+                let moved = repo.join(format!(".git-replaced-{generation}"));
+                std::fs::rename(&git_dir, &moved).expect("move repo .git");
+                std::fs::create_dir(&git_dir).expect("replace repo .git");
             }
             Driver::Live(_) => {}
         }
