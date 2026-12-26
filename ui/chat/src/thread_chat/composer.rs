@@ -14,6 +14,7 @@ use crate::agent_chat::{
     delivery, draft_quotes, reading_attachments, render_staged_handoff_pill, stage_in_background,
     staged_attachments,
 };
+use crate::coordinator::resolve_composer_target;
 use crate::v1;
 use akort_ui_kit::shortcuts::is_primary_mod;
 use akort_ui_kit::text_input::{self, TextInput, TextInputConfig, TextInputEvent};
@@ -24,6 +25,8 @@ use akort_ui_session::session::{
 };
 
 use send_gate::SendGate;
+
+const CONVERSATION_CHANGED: &str = "The conversation changed; try again";
 
 /// Why a composer cannot be used now; asked again when something is sent, pasted or dropped.
 type BlockReason = fn(&DesktopSession, &AgentTarget) -> Option<&'static str>;
@@ -59,6 +62,67 @@ pub(crate) struct ComposerConfig<'a> {
     pub(crate) queue_strip: Option<AnyElement>,
 }
 
+/// The conversation a composer was drawn for, which its surface may have left since.
+#[derive(Clone)]
+struct Binding {
+    target: AgentTarget,
+    mount: ComposerMount,
+    block: BlockReason,
+}
+
+impl Binding {
+    /// The target to send to or stage on now, or why there is none.
+    fn live_target(&self, session: &DesktopSession) -> Result<AgentTarget, &'static str> {
+        let live = match self.mount {
+            ComposerMount::Coordinator => resolve_composer_target(session, ""),
+            ComposerMount::Agent(AgentPresentation::Inline) => {
+                session.inline_agent.clone().ok_or(CONVERSATION_CHANGED)?
+            }
+            ComposerMount::Agent(AgentPresentation::Detached) => self.target.clone(),
+        };
+        if let Some(reason) = (self.block)(session, &live) {
+            return Err(reason);
+        }
+        // The mission of a conversation can become known after it was drawn.
+        let is_same =
+            live.thread_id == self.target.thread_id && live.agent_id == self.target.agent_id;
+        is_same.then_some(live).ok_or(CONVERSATION_CHANGED)
+    }
+
+    /// Runs `act` on the live target, or says why nothing happens.
+    fn act(
+        &self,
+        session: &mut DesktopSession,
+        cx: &mut Context<DesktopSession>,
+        act: impl FnOnce(&mut DesktopSession, &AgentTarget, &mut Context<DesktopSession>),
+    ) {
+        match self.live_target(session) {
+            Ok(target) => act(session, &target, cx),
+            Err(reason) => {
+                session.push_error_toast(reason, None, cx);
+            }
+        }
+    }
+
+    /// Stages pasted or dropped items on the live target.
+    fn attach(
+        &self,
+        session: &mut DesktopSession,
+        items: Vec<IncomingAttachment>,
+        rejected_title: &'static str,
+        cx: &mut Context<DesktopSession>,
+    ) {
+        self.act(session, cx, |session, target, cx| {
+            if target.thread_id.is_empty() {
+                let reason = "This agent has no thread to attach files to";
+                session.push_error_toast(reason, None, cx);
+                return;
+            }
+            stage_in_background(target, items, rejected_title, cx);
+        });
+    }
+}
+
 /// Completes the input to `/clear `, ready for a message.
 fn complete_clear(
     session: &mut DesktopSession,
@@ -74,58 +138,30 @@ fn complete_clear(
     session.set_thread_draft(thread_id, draft, cx);
 }
 
-/// Stages pasted or dropped items, or says why this composer takes none.
-fn attach(
-    session: &mut DesktopSession,
-    target: &AgentTarget,
-    block: BlockReason,
-    items: Vec<IncomingAttachment>,
-    rejected_title: &'static str,
-    cx: &mut Context<DesktopSession>,
-) {
-    let no_thread = target
-        .thread_id
-        .is_empty()
-        .then_some("This agent has no thread to attach files to");
-    if let Some(reason) = block(session, target).or(no_thread) {
-        session.push_error_toast(reason, None, cx);
-        return;
-    }
-    stage_in_background(target, items, rejected_title, cx);
-}
-
 fn subscribe(
-    target: AgentTarget,
+    binding: Binding,
     draft_key: String,
-    block: BlockReason,
     input: &Entity<TextInput>,
     cx: &mut Context<DesktopSession>,
 ) -> Subscription {
     cx.subscribe(input, move |session, input, event: &TextInputEvent, cx| {
-        let thread_id = target.thread_id.as_str();
-        if let Some(reason) = block(session, &target) {
-            if matches!(
-                event,
-                TextInputEvent::Submit | TextInputEvent::SecondarySubmit
-            ) {
-                session.push_error_toast(reason, None, cx);
-            }
-            return;
-        }
+        let thread_id = binding.target.thread_id.as_str();
+        let is_blocked = (binding.block)(session, &binding.target).is_some();
         match event {
+            TextInputEvent::Submit => binding.act(session, cx, |session, target, cx| {
+                let draft = draft_quotes::full_draft(session, thread_id, input.read(cx).text());
+                StagedComposerAttachment::submit_for_target(session, target, &draft, cx);
+            }),
+            TextInputEvent::SecondarySubmit => binding.act(session, cx, |session, target, cx| {
+                let draft = draft_quotes::full_draft(session, thread_id, input.read(cx).text());
+                StagedComposerAttachment::steer_for_target(session, target, &draft, cx);
+            }),
+            _ if is_blocked => {}
             TextInputEvent::Change(text) => {
                 delivery::set_slash_popup_dismissed(thread_id, false, cx);
                 let (draft, resync) = draft_quotes::edited_draft(session, thread_id, text);
                 inputs::set_shown_draft(&draft_key, (!resync).then(|| draft.clone()), cx);
                 session.set_thread_draft(thread_id, draft, cx);
-            }
-            TextInputEvent::Submit => {
-                let draft = draft_quotes::full_draft(session, thread_id, input.read(cx).text());
-                StagedComposerAttachment::submit_for_target(session, &target, &draft, cx);
-            }
-            TextInputEvent::SecondarySubmit => {
-                let draft = draft_quotes::full_draft(session, thread_id, input.read(cx).text());
-                StagedComposerAttachment::steer_for_target(session, &target, &draft, cx);
             }
             TextInputEvent::Tab(false) => {
                 let dismissed = delivery::is_slash_popup_dismissed(thread_id, cx);
@@ -142,6 +178,14 @@ fn subscribe(
 }
 
 impl ComposerConfig<'_> {
+    fn binding(&self) -> Binding {
+        Binding {
+            target: self.target.clone(),
+            mount: self.mount,
+            block: self.block,
+        }
+    }
+
     /// The input of this composer, showing the thread's draft and wired to it.
     pub(crate) fn mount_input(
         &self,
@@ -168,13 +212,7 @@ impl ComposerConfig<'_> {
         inputs::mount_composer(self.mount, &self.draft_key, thread_id, &input, cx);
         inputs::sync_draft(&self.draft_key, session.thread_draft(thread_id), cx);
         if inputs::needs_subscription(&self.draft_key, cx) {
-            let subscription = subscribe(
-                self.target.clone(),
-                self.draft_key.clone(),
-                self.block,
-                &input,
-                cx,
-            );
+            let subscription = subscribe(self.binding(), self.draft_key.clone(), &input, cx);
             inputs::set_subscription(&self.draft_key, subscription, cx);
         }
         input
@@ -216,13 +254,12 @@ impl ComposerConfig<'_> {
         let staged_strip = has_attachments
             .then(|| chrome::render_staged_strip(target, &staged, &reading, bump, cx));
 
-        let block = self.block;
         let key_input = input.clone();
-        let key_target = target.clone();
-        let drop_target = target.clone();
+        let key_binding = self.binding();
+        let drop_binding = self.binding();
         let card = chrome::composer_card(self.ids.card, self.compact)
             .capture_key_down(cx.listener(move |s, event: &KeyDownEvent, _, cx| {
-                on_key(s, &key_target, block, &key_input, event, cx);
+                on_key(s, &key_binding, &key_input, event, cx);
             }))
             .when(blocked.is_none(), |card| {
                 card.drag_over::<ExternalPaths>(|style, _, _, _| {
@@ -235,14 +272,7 @@ impl ComposerConfig<'_> {
             .on_drop(cx.listener(move |s, paths: &ExternalPaths, _, cx| {
                 let paths = paths.paths().iter().cloned();
                 let items = paths.map(IncomingAttachment::File).collect();
-                attach(
-                    s,
-                    &drop_target,
-                    block,
-                    items,
-                    "Dropped attachment rejected",
-                    cx,
-                );
+                drop_binding.attach(s, items, "Dropped attachment rejected", cx);
             }))
             .children(quote_chips)
             .children(citation_strip)
@@ -279,10 +309,9 @@ impl ComposerConfig<'_> {
             draft_is_blank: draft.trim().is_empty(),
         };
         let (enabled, tooltip) = gate.resolve();
-        let block = self.block;
-        let target = self.target.clone();
+        let binding = self.binding();
         let input = input.clone();
-        chrome::send_button(
+        let button = chrome::send_button(
             self.ids.send,
             enabled,
             self.send_is_primary,
@@ -290,14 +319,17 @@ impl ComposerConfig<'_> {
             self.bump,
         )
         .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
-            if let Some(reason) = block(s, &target) {
-                s.push_error_toast(reason, None, cx);
-                return;
-            }
-            let draft = draft_quotes::full_draft(s, &target.thread_id, input.read(cx).text());
-            StagedComposerAttachment::submit_for_target(s, &target, &draft, cx);
-        }))
-        .into_any_element()
+            binding.act(s, cx, |s, target, cx| {
+                let draft = draft_quotes::full_draft(s, &target.thread_id, input.read(cx).text());
+                StagedComposerAttachment::submit_for_target(s, target, &draft, cx);
+            });
+        }));
+        let (id, state) = (self.ids.send, if enabled { "enabled" } else { "disabled" });
+        div()
+            .debug_selector(|| format!("{id}-{state}"))
+            .flex_none()
+            .child(button)
+            .into_any_element()
     }
 
     fn render_stop(
@@ -345,39 +377,46 @@ impl ComposerConfig<'_> {
         input: &Entity<TextInput>,
         cx: &mut Context<DesktopSession>,
     ) -> Option<AnyElement> {
-        let thread_id = self.target.thread_id.clone();
+        let binding = self.binding();
         let draft_key = self.draft_key.clone();
         let repaint = self.repaint;
         let session = cx.entity();
         let popup_input = input.clone();
         delivery::render_slash_command_popup(
             input.read(cx).text(),
-            delivery::is_slash_popup_dismissed(&thread_id, cx),
+            delivery::is_slash_popup_dismissed(&self.target.thread_id, cx),
             move |_, window, cx| {
                 let input = &popup_input;
                 session.update(cx, |s, cx| {
-                    if s.is_thread_running(&thread_id) {
-                        complete_clear(s, &thread_id, &draft_key, input, cx);
-                        input.update(cx, |ti, cx| ti.focus(window, cx));
-                    } else {
-                        let draft = draft_quotes::full_draft(s, &thread_id, input.read(cx).text());
-                        delivery::set_slash_popup_dismissed(&thread_id, false, cx);
-                        s.clear_context_from_composer(&thread_id, draft, cx);
-                    }
+                    binding.act(s, cx, |s, target, cx| {
+                        let thread_id = target.thread_id.as_str();
+                        if s.is_thread_running(thread_id) {
+                            complete_clear(s, thread_id, &draft_key, input, cx);
+                            input.update(cx, |ti, cx| ti.focus(window, cx));
+                        } else {
+                            let draft =
+                                draft_quotes::full_draft(s, thread_id, input.read(cx).text());
+                            delivery::set_slash_popup_dismissed(thread_id, false, cx);
+                            s.clear_context_from_composer(thread_id, draft, cx);
+                        }
+                    });
                 });
                 repaint(window, cx);
             },
             cx,
         )
-        .map(IntoElement::into_any_element)
+        .map(|popup| {
+            popup
+                .debug_selector(|| "composer-slash-popup".to_owned())
+                .into_any_element()
+        })
     }
 }
 
 /// Escape closes the slash popup and a paste takes attachments; every other key is the input's.
 fn on_key(
     session: &mut DesktopSession,
-    target: &AgentTarget,
-    block: BlockReason,
+    binding: &Binding,
     input: &Entity<TextInput>,
     event: &KeyDownEvent,
     cx: &mut Context<DesktopSession>,
@@ -385,9 +424,10 @@ fn on_key(
     let ks = &event.keystroke;
     let held = &ks.modifiers;
     if ks.key == "escape" && !(held.control || held.platform || held.alt || held.shift) {
-        let dismissed = delivery::is_slash_popup_dismissed(&target.thread_id, cx);
+        let thread_id = binding.target.thread_id.as_str();
+        let dismissed = delivery::is_slash_popup_dismissed(thread_id, cx);
         if delivery::should_show_slash_popup(input.read(cx).text(), dismissed) {
-            delivery::set_slash_popup_dismissed(&target.thread_id, true, cx);
+            delivery::set_slash_popup_dismissed(thread_id, true, cx);
             cx.stop_propagation();
             cx.notify();
         }
@@ -401,7 +441,7 @@ fn on_key(
         .map(IncomingAttachment::from_clipboard)
         .unwrap_or_default();
     if !items.is_empty() {
-        attach(session, target, block, items, "Attachment rejected", cx);
+        binding.attach(session, items, "Attachment rejected", cx);
         cx.stop_propagation();
     }
 }

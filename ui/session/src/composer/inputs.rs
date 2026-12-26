@@ -1,6 +1,6 @@
 //! The text inputs mounted for each thread's draft, in agent chats and in the Coordinator.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use gpui::{App, Entity, Global, Subscription, Window, WindowId};
 
@@ -114,12 +114,10 @@ fn unmount(cx: &mut App, is_stale: impl Fn(&str, &MountedComposer) -> bool) -> V
 }
 
 /// Cancels the uploads of those `threads` that no composer shows any more, the Coordinator's included.
-fn cancel_unmounted_uploads(threads: Vec<String>, cx: &mut App) {
-    let shown: HashSet<String> = mounted(cx).map(|c| c.thread_id.clone()).collect();
+fn cancel_unmounted_uploads(mut threads: Vec<String>, cx: &mut App) {
+    threads.retain(|thread_id| mounted(cx).all(|composer| composer.thread_id != *thread_id));
     for thread_id in threads {
-        if !shown.contains(&thread_id) {
-            cancel_uploads_for_thread(&thread_id, cx);
-        }
+        cancel_uploads_for_thread(&thread_id, cx);
     }
 }
 
