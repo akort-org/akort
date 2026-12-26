@@ -591,6 +591,17 @@ pub struct AgentMeta {
     pub pending_fresh_context: bool,
     #[serde(default)]
     pub fresh_context_watermark: Option<u64>,
+    /// The account launch the agent's pin was charged for, kept once released so a pin is charged only once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch: Option<PinLaunch>,
+}
+
+/// One pin's launch against its account's congestion window; `open` until its first turn ends.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PinLaunch {
+    pub account_key: String,
+    pub pin_generation: u64,
+    pub open: bool,
 }
 
 /// The daemon instance that reserved one attempt.
@@ -800,6 +811,7 @@ impl Default for AgentMeta {
             awaiting_repin: false,
             pending_fresh_context: false,
             fresh_context_watermark: None,
+            launch: None,
         }
     }
 }

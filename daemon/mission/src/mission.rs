@@ -2080,6 +2080,7 @@ pub(crate) fn restart_seeded_in_tx(
         meta.turn_settled = false;
         meta.turn_generation
     };
+    scheduler::launches::debit(tx, &agent_id);
     let thread_id = agent.thread_id.clone();
     tx.put(v1::TranscriptItem {
         r#ref: Some(tx.make_ref("transcript", &item_id, 1)),
@@ -3819,6 +3820,9 @@ fn fail_claim(
         end_unexecuted_safe_restart(tx, &s.agent_id, &s.intent_key)?;
         waves::on_turn_settled(tx, &s.agent_id)?;
     }
+    if let Some((agent_id, _)) = &s.started_turn {
+        scheduler::launches::cancel(tx, agent_id);
+    }
     settle_outbox_receipt(
         tx,
         s.actor,
@@ -4051,6 +4055,7 @@ fn close_send(
     if let Some((agent_id, _)) = &s.started_turn
         && let Some(agent) = tx.get::<v1::Agent>(agent_id).cloned()
     {
+        scheduler::launches::cancel(tx, agent_id);
         let ordinal = citations::next_ordinal(tx, &agent.thread_id)?;
         let turn_id = tx
             .internal_ref()

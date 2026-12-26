@@ -83,7 +83,6 @@ pub fn aimd_halve(meta: &mut AccountMeta) {
 
 pub fn aimd_grow(meta: &mut AccountMeta) {
     meta.aimd_window = (meta.aimd_window + 1).min(meta.aimd_capacity.max(1));
-    meta.launches_in_window = 0;
 }
 
 fn account_health_rank(account: &v1::Account) -> u8 {
@@ -421,7 +420,8 @@ pub(crate) fn emit_handoff_transcript(
     Ok(())
 }
 
-/// Installs the agent's single active pin at a freshly allocated generation, debiting one launch from the account window.
+/// Installs the agent's single active pin at a freshly allocated generation. An unfinished turn or an open launch
+/// charges it to the account's window now; an idle pin is charged by its first Send.
 /// The only allocator: a generation is never reused, even after its pin was released.
 #[doc(hidden)]
 pub fn install_pin(
@@ -458,9 +458,7 @@ pub fn install_pin(
             },
         )?;
     }
-    if let Some(meta) = tx.internal().accounts.get_mut(account_key) {
-        meta.launches_in_window += 1;
-    }
+    launches::on_pin_installed(tx, agent_id);
     new_route_event(
         tx,
         agent_id,
@@ -1652,6 +1650,7 @@ pub(crate) fn release_pin(
     kind: RouteEventKind,
     reason: &str,
 ) -> Result<(), crate::error::Rejection> {
+    launches::release(tx, agent_id);
     let Some(pin) = tx.remove::<v1::Pin>(agent_id) else {
         return Ok(());
     };
@@ -3318,6 +3317,7 @@ pub fn outage_terminal_in_tx(
     {
         set_agent_state(tx, agent_id, AgentState::Waiting)?;
     }
+    launches::release(tx, agent_id);
     hold_for_outage_in_tx(tx, agent_id, account, class, signal)
 }
 
@@ -3720,10 +3720,11 @@ fn settle_turn_boundary(
 ) -> Result<Option<v1::Pin>, crate::error::Rejection> {
     let (meta, existing_pin) =
         turn_end_fence(tx, agent_id, turn_id, turn_generation, pin_generation)?;
-    if !meta.turn_settled
-        && let Some(meta) = tx.internal().agents.get_mut(agent_id)
-    {
-        meta.turn_settled = true;
+    if !meta.turn_settled {
+        if let Some(meta) = tx.internal().agents.get_mut(agent_id) {
+            meta.turn_settled = true;
+        }
+        launches::on_turn_ended(tx, agent_id);
     }
     let pending_route = tx
         .internal()
@@ -4774,6 +4775,7 @@ pub fn load_attempt_remaining(
     Ok(remaining.map(|r| r as u64))
 }
 
+pub(crate) mod launches;
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub mod test_support;

@@ -277,6 +277,7 @@ fn dispatch_send_body(
             mig.source_model.as_deref(),
         );
     }
+    crate::scheduler::launches::debit(tx, &agent_id);
     let cmd_id = if promoted_item_id.is_some() {
         format!("promote-{}", tx.next_id("send"))
     } else {
