@@ -73,7 +73,11 @@ fn event(event: Event) -> Reply {
 }
 
 fn supervised(managed: bool, tray: Option<i32>) -> Reply {
-    event(Event::Supervision(v1::DesktopSupervision { managed, tray }))
+    event(Event::Supervision(v1::DesktopSupervision {
+        managed,
+        tray,
+        ..Default::default()
+    }))
 }
 
 /// A stream that says `replies`; it ends once the returned sender is dropped.
@@ -163,7 +167,13 @@ async fn a_quit_missed_while_detached_still_quits_without_attaching_again() {
 
 #[test]
 fn every_supervision_state_has_its_host() {
-    let host = |managed, tray| host_of(&v1::DesktopSupervision { managed, tray });
+    let host = |managed, tray| {
+        host_of(&v1::DesktopSupervision {
+            managed,
+            tray,
+            ..Default::default()
+        })
+    };
     let managed = |tray| BackgroundHost::Managed { tray };
     for (state, tray) in [
         (v1::DesktopTrayState::Off, TrayIcon::Pending),

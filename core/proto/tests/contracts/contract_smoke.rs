@@ -3238,6 +3238,7 @@ fn desktop_presence_contract() {
     }
     let supervision = message("DesktopSupervision");
     assert_field(&supervision, "managed", 1, Type::Bool, None);
+    assert_field(&supervision, "state_dir", 3, Type::String, None);
     assert_field(
         &supervision,
         "tray",

@@ -276,6 +276,7 @@ impl Stream for DesktopEvents {
             Event::Supervision(v1::DesktopSupervision {
                 managed: state.managed,
                 tray: Some(state.tray as i32),
+                ..Default::default()
             })
         } else if std::mem::take(&mut entry.raise) {
             Event::Raise(v1::RaiseDesktop {})

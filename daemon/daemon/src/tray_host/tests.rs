@@ -118,6 +118,7 @@ async fn an_attached_desktop_is_raised_and_told_to_quit() {
     let supervision = Event::Supervision(v1::DesktopSupervision {
         managed: true,
         tray: Some(DesktopTrayState::Unavailable as i32),
+        ..Default::default()
     });
     host.drive(async {
         let mut next = async || {

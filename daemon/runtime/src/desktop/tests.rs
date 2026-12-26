@@ -41,6 +41,7 @@ fn supervision(managed: bool, tray: v1::DesktopTrayState) -> Event {
     Event::Supervision(v1::DesktopSupervision {
         managed,
         tray: Some(tray as i32),
+        ..Default::default()
     })
 }
 
