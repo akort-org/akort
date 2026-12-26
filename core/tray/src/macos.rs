@@ -1,151 +1,110 @@
-//! Not implemented yet: warns and leaves the worker without an icon.
+//! The icon as an NSStatusItem. AppKit runs here on the main thread; only wakeups come from other threads.
 
+#[allow(unsafe_code)]
+mod delegate;
+#[allow(unsafe_code)]
+mod icon;
+mod lifecycle;
+
+use std::panic::{AssertUnwindSafe, catch_unwind};
+
+use objc2::MainThreadMarker;
+use objc2::rc::{Retained, autoreleasepool};
+use objc2::runtime::{NSObjectProtocol, ProtocolObject};
+use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
+use objc2_core_graphics::CGSessionCopyCurrentDictionary;
+use objc2_foundation::{NSActivityOptions, NSProcessInfo, ns_string};
+
+use self::delegate::Delegate;
 use crate::TrayState;
 use crate::session::Session;
 
+/// Returns after the worker has ended, or at once when there can be no icon. During a logout the process ends in here.
 pub(crate) fn run(session: Session) {
-    tracing::warn!(
-        code = "tray_not_implemented",
-        "Akort has no menu bar icon on macOS yet"
-    );
-    session.set_state(TrayState::Unavailable);
+    autoreleasepool(|_| serve(session));
 }
 
-/// Never called: proves that the manifest enables what the backend needs, and keeps the shared parts in use.
-#[allow(dead_code, unsafe_code)]
-fn contract(session: Session) {
-    use objc2::rc::Retained;
-    use objc2::runtime::{AnyObject, NSObjectProtocol, ProtocolObject};
-    use objc2::{
-        AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel,
-    };
-    use objc2_app_kit::{
-        NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate,
-        NSApplicationTerminateReply, NSEvent, NSEventModifierFlags, NSEventType, NSImage, NSMenu,
-        NSMenuItem, NSStatusBar, NSVariableStatusItemLength,
-    };
-    use objc2_core_graphics::CGSessionCopyCurrentDictionary;
-    use objc2_foundation::{
-        NSActivityOptions, NSArray, NSData, NSObject, NSObjectNSThreadPerformAdditions, NSPoint,
-        NSProcessInfo, NSRunLoopCommonModes, NSSize, ns_string,
-    };
-
-    use crate::{icon, menu, session::Wake};
-
-    struct Ivars(Session);
-
-    define_class!(
-        // SAFETY: NSObject has no subclassing requirements, and the class has no Drop.
-        #[unsafe(super(NSObject))]
-        #[thread_kind = MainThreadOnly]
-        #[name = "AkortTrayContract"]
-        #[ivars = Ivars]
-        struct Delegate;
-
-        unsafe impl NSObjectProtocol for Delegate {}
-
-        unsafe impl NSApplicationDelegate for Delegate {
-            #[unsafe(method(applicationShouldTerminate:))]
-            fn should_terminate(&self, _app: &NSApplication) -> NSApplicationTerminateReply {
-                self.ivars().0.clicks.item(menu::ItemId::Quit, None);
-                NSApplicationTerminateReply::TerminateLater
-            }
-        }
-
-        impl Delegate {
-            #[unsafe(method(clicked:))]
-            fn clicked(&self, item: &NSMenuItem) {
-                if let Some(id) = menu::ItemId::from_raw(item.tag() as i32) {
-                    self.ivars().0.clicks.item(id, None);
-                }
-            }
-        }
-    );
-
+fn serve(session: Session) {
     let Some(mtm) = MainThreadMarker::new() else {
-        return;
+        tracing::warn!(
+            code = "tray_not_main_thread",
+            "AppKit needs the main thread, so no menu bar icon"
+        );
+        return session.set_state(TrayState::Unavailable);
     };
-    let _ = CGSessionCopyCurrentDictionary().is_some();
-    let info = NSProcessInfo::processInfo();
-    let activity = info.beginActivityWithOptions_reason(
-        NSActivityOptions::UserInitiatedAllowingIdleSystemSleep,
-        ns_string!("tray"),
-    );
-    let _ = session.relay(|wake| match wake {
-        Wake::View | Wake::Stop => {}
-    });
-    let view = session.clicks.view();
-
+    // Without a window server NSApplication ends the process.
+    if CGSessionCopyCurrentDictionary().is_none() {
+        tracing::warn!(
+            code = "tray_no_window_server",
+            "no graphical session, so no menu bar icon"
+        );
+        return session.set_state(TrayState::Unavailable);
+    }
+    let _awake = Activity::begin();
     let app = NSApplication::sharedApplication(mtm);
-    app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
-    let delegate: Retained<Delegate> = {
-        let this = Delegate::alloc(mtm).set_ivars(Ivars(session));
-        // SAFETY: NSObject's init has this signature.
-        unsafe { msg_send![super(this), init] }
-    };
-    app.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
-
-    let bar = NSStatusBar::systemStatusBar();
-    let item = bar.statusItemWithLength(NSVariableStatusItemLength);
-    let (_, png) = icon::png_for(44);
-    let image = NSImage::initWithData(NSImage::alloc(), &NSData::with_bytes(png));
-    if let (Some(button), Some(image)) = (item.button(mtm), image) {
-        image.setSize(NSSize::new(22.0, 22.0));
-        button.setImage(Some(&image));
-        button.setToolTip(Some(ns_string!("Akort")));
-    }
-    let native = NSMenu::new(mtm);
-    native.setAutoenablesItems(false);
-    for entry in menu::items(&view) {
-        let row = match entry.kind {
-            menu::ItemKind::Separator => NSMenuItem::separatorItem(mtm),
-            menu::ItemKind::Text { enabled, .. } => {
-                let row = NSMenuItem::new(mtm);
-                row.setTitle(ns_string!("label"));
-                row.setEnabled(enabled);
-                row.setTag(entry.id.raw() as isize);
-                let target: &AnyObject = &delegate;
-                // SAFETY: `clicked:` exists on the delegate and takes the sender.
-                unsafe {
-                    row.setTarget(Some(target));
-                    row.setAction(Some(sel!(clicked:)));
-                }
-                row
-            }
-        };
-        native.addItem(&row);
-    }
-    item.setMenu(Some(&native));
-
-    // SAFETY: the selector exists and takes one object; the mode is a Foundation constant.
-    unsafe {
-        let modes = NSArray::from_slice(&[NSRunLoopCommonModes]);
-        delegate.performSelectorOnMainThread_withObject_waitUntilDone_modes(
-            sel!(clicked:),
-            None,
-            false,
-            Some(&modes),
+    if !app.setActivationPolicy(NSApplicationActivationPolicy::Accessory) {
+        tracing::warn!(
+            code = "tray_activation_policy_refused",
+            "Akort may show an icon in the Dock"
         );
     }
-    native.cancelTracking();
-    bar.removeStatusItem(&item);
-    // SAFETY: `activity` is what beginActivity returned.
-    unsafe { info.endActivity(&activity) };
-    app.stop(None);
-    let wake = NSEvent::otherEventWithType_location_modifierFlags_timestamp_windowNumber_context_subtype_data1_data2(
-        NSEventType::ApplicationDefined,
-        NSPoint::new(0.0, 0.0),
-        NSEventModifierFlags::empty(),
-        0.0,
-        0,
-        None,
-        0,
-        0,
-        0,
-    );
-    if let Some(wake) = wake {
-        app.postEvent_atStart(&wake, true);
+    // AppKit holds the delegate weakly: this binding keeps it alive.
+    let delegate = Delegate::new(mtm, session);
+    app.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+    match delegate.relay() {
+        Ok(relay) => {
+            while !delegate.has_left() {
+                app.run();
+            }
+            // The relay's reference to the delegate must not be the last one: AppKit objects die on this thread.
+            if relay.join().is_err() {
+                tracing::warn!(
+                    code = "tray_relay_panicked",
+                    "the menu bar icon's relay failed"
+                );
+            }
+        }
+        Err(error) => {
+            tracing::warn!(code = "tray_relay_failed", %error, "running without a menu bar icon");
+            delegate.set_state(TrayState::Unavailable);
+        }
     }
-    app.replyToApplicationShouldTerminate(true);
-    app.run();
+    app.setDelegate(None);
+}
+
+/// Unwinding into Objective-C frames is not allowed; `fallback` stands in for the result of a panic.
+fn guarded<T>(callback: &'static str, fallback: T, body: impl FnOnce() -> T) -> T {
+    catch_unwind(AssertUnwindSafe(body)).unwrap_or_else(|_| {
+        tracing::error!(
+            code = "tray_callback_panicked",
+            callback,
+            "a menu bar icon callback failed"
+        );
+        fallback
+    })
+}
+
+/// Keeps App Nap away from the daemon in this process; the idle Mac may still sleep.
+struct Activity {
+    info: Retained<NSProcessInfo>,
+    token: Retained<ProtocolObject<dyn NSObjectProtocol>>,
+}
+
+impl Activity {
+    fn begin() -> Self {
+        let info = NSProcessInfo::processInfo();
+        let token = info.beginActivityWithOptions_reason(
+            NSActivityOptions::UserInitiatedAllowingIdleSystemSleep,
+            ns_string!("Akort runs agents in the background"),
+        );
+        Self { info, token }
+    }
+}
+
+impl Drop for Activity {
+    #[allow(unsafe_code)]
+    fn drop(&mut self) {
+        // SAFETY: the token is what beginActivity of the same object returned, and it is ended once.
+        unsafe { self.info.endActivity(&self.token) };
+    }
 }
