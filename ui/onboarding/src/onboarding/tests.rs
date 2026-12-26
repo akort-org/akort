@@ -28,11 +28,10 @@ fn test_layout(w: f32, h: f32, rail_w: Option<f32>) -> LayoutRects {
 
 #[test]
 fn onboarding_steps_copy_is_clean_and_jargon_free() {
-    assert_eq!(ONBOARDING_STEPS.len(), 4);
+    assert_eq!(ONBOARDING_STEPS.len(), 3);
     assert_eq!(ONBOARDING_STEPS[0].label, "Accounts");
     assert_eq!(ONBOARDING_STEPS[1].label, "Workspaces");
-    assert_eq!(ONBOARDING_STEPS[2].label, "Workflow");
-    assert_eq!(ONBOARDING_STEPS[3].label, "Start");
+    assert_eq!(ONBOARDING_STEPS[2].label, "Start");
 
     let banned = [
         "demo seed",

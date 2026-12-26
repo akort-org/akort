@@ -57,6 +57,7 @@ mod toasts;
 mod types;
 mod updates;
 mod window_keys;
+mod workflow;
 
 pub use agent::{
     AgentAction, AgentPresentation, AgentRouteView, AgentTarget, GRID_PIN_LIMIT_ERROR,
@@ -106,6 +107,9 @@ pub use types::{
     ToastKind, ToastUndoAction, WorkspaceImportOp,
 };
 pub use window_keys::{PopoutSurface, VIEW_STEMS, WindowKey, WindowSlot};
+pub use workflow::{
+    DIRECT_LABEL, WORKFLOW_FIRST_LABEL, WORKFLOW_STAGES, WorkflowStage, default_workflow_stages,
+};
 
 use crate::v1;
 
@@ -140,6 +144,8 @@ pub struct DesktopSession {
     named_sign_in_seq: u64,
     onboarding_workspaces_batch_seq: u64,
     pub default_interaction_mode: v1::InteractionMode,
+    /// The mode picked on setup's Start step; every new visit to setup starts from the default.
+    pub onboarding_start_mode: v1::InteractionMode,
     pub default_workflow_stages: Vec<String>,
     pub selected_schedule_id: Option<String>,
     pub schedule_form_open: bool,
@@ -171,6 +177,8 @@ pub struct DesktopSession {
     pub new_thread_submitting: bool,
     pub new_thread_submit_seq: u64,
     new_thread_open_seq: u64,
+    /// The mode the New Thread popover opened with.
+    pub new_thread_open_mode: v1::InteractionMode,
     pub account_popover_open: bool,
     pub route_picker_target_agent: Option<String>,
     pub staged_handoffs: HashMap<String, StagedHandoff>,

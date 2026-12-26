@@ -169,11 +169,6 @@ impl DesktopSession {
                 self.active_mission_id.clear();
                 management = Some(Onboarding(OnboardingStep::Project));
             }
-            "w2-onboarding-stages" => {
-                self.dev_mode = false;
-                self.active_mission_id.clear();
-                management = Some(Onboarding(OnboardingStep::Stages));
-            }
             "w2-onboarding-launch" => {
                 self.dev_mode = false;
                 self.active_mission_id.clear();

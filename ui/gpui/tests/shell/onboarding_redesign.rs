@@ -3,6 +3,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::onboarding_host::{Setup, two_logins};
 use akort_client::shadow::atlas::ENV_LOCAL;
 use akort_client::shadow::{ScenarioInput, ShadowControls};
 use akort_client::{AkortStore, BackendMode, DeviceScope, connect, v1};
@@ -94,14 +95,13 @@ fn seed_src(rt: &Rt, sh: &ShadowControls, kind: &str, path: &str, fp: &str, item
 }
 
 #[gpui::test]
-fn renders_all_four_onboarding_stems_and_imports_across_desktop_and_portrait(
+fn renders_all_three_onboarding_stems_and_imports_across_desktop_and_portrait(
     cx: &mut TestAppContext,
 ) {
     let (_, _, _, sess, mut vcx) = build_shadow_root(cx);
     for (stem, mgmt, modal) in [
         ("w2-onboarding-connect", Some(Onb(Step::Connect)), false),
         ("w2-onboarding-project", Some(Onb(Step::Project)), false),
-        ("w2-onboarding-stages", Some(Onb(Step::Stages)), false),
         ("w2-onboarding-launch", Some(Onb(Step::Launch)), false),
         ("imports", None, true),
     ] {
@@ -277,7 +277,7 @@ fn step_02_restage_guard_dir_import_and_batch_advance(cx: &mut TestAppContext) {
 
     let run_ws = |vcx: &mut VisualTestContext, op: Op, want: Phase| {
         sess.update(vcx, |s, cx| {
-            s.run_workspace_import_batch(vec![op], Some(Step::Stages), cx)
+            s.run_workspace_import_batch(vec![op], Some(Step::Launch), cx)
         });
         pump_until(&rt, vcx, |v| {
             sess.read_with(v, |s, _| s.onboarding_workspaces_batch.phase == want)
@@ -341,52 +341,158 @@ fn step_02_restage_guard_dir_import_and_batch_advance(cx: &mut TestAppContext) {
     }));
     assert_eq!(
         sess.read_with(&vcx, |s, _| s.active_management),
-        Some(Onb(Step::Stages))
+        Some(Onb(Step::Launch))
     );
 }
 
+const WORKFLOW_FIRST: &str = "onboard-start-workflow-first";
+const DIRECT: &str = "onboard-start-direct";
+const PLANS: &str = "onboard-start-as:Plans the work and runs it through your workflow stages.";
+const ONE_AGENT: &str = "onboard-start-as:One agent works on it straight away, without stages.";
+
+/// The Start step with the host's projects read and no thread open, as on a first run.
+fn open_start(cx: &mut TestAppContext) -> Setup {
+    let mut setup = Setup::open(cx, two_logins());
+    setup.session.update(&mut setup.vcx, |s, cx| {
+        s.active_mission_id.clear();
+        s.refresh_projects(cx);
+    });
+    setup.settle();
+    setup.show(Step::Launch);
+    setup
+}
+
+fn assert_defaults_kept(setup: &Setup) {
+    setup.session.read_with(&setup.vcx, |s, _| {
+        assert_eq!(s.default_interaction_mode, v1::InteractionMode::Plan);
+        assert!(s.opted_out_workflow_stages().is_empty());
+    });
+}
+
 #[gpui::test]
-fn step_03_workflow_reaches_create_thread_and_step_04_redirects_without_project(
-    cx: &mut TestAppContext,
-) {
-    let (rt, store, _, sess, mut vcx) = build_shadow_root(cx);
-    sess.update(&mut vcx, |s, _| {
-        s.apply_initial_view("w2-onboarding-stages").unwrap()
+fn three_steps_lead_to_start_and_back_again(cx: &mut TestAppContext) {
+    let mut setup = Setup::open(cx, Vec::new());
+    let counted = |setup: &mut Setup, number: u8, label: &str| {
+        setup.resize(1512.0, 960.0);
+        assert!(setup.has(format!("onboarding-step-pill:Step {number} of 3")));
+        setup.resize(640.0, 860.0);
+        let progress = format!("onboarding-progress:Step {number} of 3: {label}");
+        assert!(setup.has(progress));
+        setup.resize(1512.0, 960.0);
+    };
+    counted(&mut setup, 1, "Accounts");
+    setup.click("accounts-continue");
+    setup.settle();
+    assert_eq!(setup.step(), Some(Step::Project));
+    counted(&mut setup, 2, "Workspaces");
+    for forward in ["onboard-workspaces-skip", "import-next"] {
+        setup.click(forward);
+        setup.settle();
+        assert_eq!(setup.step(), Some(Step::Launch), "{forward}");
+        counted(&mut setup, 3, "Start");
+        setup.click("launch-back");
+        assert_eq!(setup.step(), Some(Step::Project), "{forward}");
+    }
+}
+
+#[gpui::test]
+fn the_first_thread_starts_the_way_the_start_step_says(cx: &mut TestAppContext) {
+    let all_stages = "workflow:research,spec,build,review,verify,ship";
+    for (choice, mode, workflow) in [
+        (None, v1::InteractionMode::Plan, Some(all_stages)),
+        (Some(DIRECT), v1::InteractionMode::Default, None),
+    ] {
+        let mut setup = open_start(cx);
+        assert!(setup.has(PLANS) && !setup.has(ONE_AGENT));
+        if let Some(choice) = choice {
+            setup.click(choice);
+            assert!(setup.has(ONE_AGENT) && !setup.has(PLANS));
+        }
+        setup.click("onboard-launch-thread");
+        setup.settle();
+        let launches = setup.host.launches.lock().clone();
+        let [request] = launches.as_slice() else {
+            panic!("one click, one thread: {launches:?}");
+        };
+        assert_eq!(request.interaction_mode, Some(mode as i32));
+        let stages = request.stages_ref.as_ref().map(|r| r.id.as_str());
+        assert_eq!(stages, workflow);
+        assert_defaults_kept(&setup);
+    }
+}
+
+#[gpui::test]
+fn new_thread_from_the_start_step_opens_in_the_chosen_mode(cx: &mut TestAppContext) {
+    for (choices, mode) in [
+        (vec![], v1::InteractionMode::Plan),
+        (vec![DIRECT], v1::InteractionMode::Default),
+        (vec![DIRECT, WORKFLOW_FIRST], v1::InteractionMode::Plan),
+    ] {
+        let mut setup = open_start(cx);
+        for choice in choices {
+            setup.click(choice);
+        }
+        setup.click("onboard-new-thread-popover");
+        setup.session.read_with(&setup.vcx, |s, _| {
+            assert!(s.new_thread_popover_open);
+            assert_eq!(s.new_thread_open_mode, mode);
+        });
+        let chip = match mode {
+            v1::InteractionMode::Plan => "new-thread-mode:workflow-first",
+            v1::InteractionMode::Default => "new-thread-mode:direct",
+        };
+        assert!(setup.has(chip), "{chip}");
+        assert_defaults_kept(&setup);
+    }
+}
+
+#[gpui::test]
+fn setting_up_again_starts_from_workflow_first(cx: &mut TestAppContext) {
+    let mut setup = open_start(cx);
+    setup.click(DIRECT);
+    setup.show(Step::Project);
+    setup.show(Step::Launch);
+    assert!(setup.has(ONE_AGENT), "one setup keeps its choice");
+    setup.session.update(&mut setup.vcx, |s, cx| {
+        s.skip_setup(cx);
+        s.set_up_akort(cx);
     });
-    vcx.run_until_parked();
-    assert_eq!(workflow_mode(), WorkflowMode::OrchestrationFirst);
-    set_workflow_mode(WorkflowMode::Direct);
-    (0..6).for_each(toggle_workflow_stage);
-    assert_eq!(
-        enabled_workflow_stages().into_iter().filter(|&b| b).count(),
-        1
-    );
-    sess.update(&mut vcx, sync_workflow_to_session);
-    let before = store.snapshot().missions.len();
-    sess.update(&mut vcx, |s, cx| {
-        assert_eq!(s.default_interaction_mode, v1::InteractionMode::Default);
-        assert_eq!(s.default_workflow_stages, vec!["Ship"]);
-        s.active_mission_id.clear();
-        s.open_management(Some(Onb(Step::Launch)), cx);
-        assert!(launch_first_thread_from_onboarding(s, cx));
-    });
-    pump_until(&rt, &mut vcx, |_| store.snapshot().missions.len() > before);
-    let snap = store.snapshot();
-    assert!(
-        snap.missions
-            .values()
-            .any(|m| m.stage_ref.as_ref().map(|r| r.id.as_str()) == Some("workflow:ship"))
-    );
-    sess.update(&mut vcx, |s, cx| {
-        s.active_mission_id.clear();
+    setup.settle();
+    setup.show(Step::Launch);
+    assert!(setup.has(PLANS) && !setup.has(ONE_AGENT));
+}
+
+#[gpui::test]
+fn the_start_choice_fits_a_narrow_window(cx: &mut TestAppContext) {
+    let mut setup = open_start(cx);
+    setup.resize(640.0, 860.0);
+    let card = setup.bounds("onboarding-card");
+    for shown in [PLANS, ONE_AGENT] {
+        let row = setup.bounds(shown);
+        let (first, second) = (setup.bounds(WORKFLOW_FIRST), setup.bounds(DIRECT));
+        assert!(card.left() <= row.left() && row.right() <= card.right());
+        assert!(row.left() < first.left() && first.right() <= second.left());
+        assert!(second.right() <= row.right());
+        assert!(row.top() <= second.top() && second.bottom() <= row.bottom());
+        setup.click(DIRECT);
+    }
+}
+
+#[gpui::test]
+fn a_launch_without_a_project_goes_back_to_workspaces(cx: &mut TestAppContext) {
+    let mut setup = open_start(cx);
+    setup.session.update(&mut setup.vcx, |s, cx| {
         let mut snap = (*s.snapshot).clone();
         Arc::make_mut(&mut snap.projects).clear();
         (s.snapshot, s.projects) = (Arc::new(snap), Arc::default());
-        s.open_management(Some(Onb(Step::Launch)), cx);
-        assert!(!launch_first_thread_from_onboarding(s, cx));
-        assert_eq!(s.active_management, Some(Onb(Step::Project)));
+        cx.notify();
+    });
+    setup.click("onboard-launch-thread");
+    assert_eq!(setup.step(), Some(Step::Project));
+    setup.session.read_with(&setup.vcx, |s, _| {
         assert_eq!(s.status_notice.as_deref(), Some(PICK_WORKSPACE_NOTICE));
     });
+    assert!(setup.host.launches.lock().is_empty());
 }
 
 #[test]

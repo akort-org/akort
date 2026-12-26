@@ -23,5 +23,6 @@ mod pr_diff_close;
 mod setup_skip;
 mod shell_chrome;
 mod thread_launch;
+mod thread_mode;
 #[path = "../ui_sources/mod.rs"]
 mod ui_sources;

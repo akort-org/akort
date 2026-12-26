@@ -41,7 +41,7 @@ pub(super) struct OnboardingStepSpec {
     pub subtitle: &'static str,
 }
 
-pub(super) const ONBOARDING_STEPS: [OnboardingStepSpec; 4] = [
+pub(super) const ONBOARDING_STEPS: [OnboardingStepSpec; 3] = [
     OnboardingStepSpec {
         step: OnboardingStep::Connect,
         id: "onboard-step-connect",
@@ -57,16 +57,9 @@ pub(super) const ONBOARDING_STEPS: [OnboardingStepSpec; 4] = [
         subtitle: "Choose repos to open",
     },
     OnboardingStepSpec {
-        step: OnboardingStep::Stages,
-        id: "onboard-step-stages",
-        number: "3",
-        label: "Workflow",
-        subtitle: "How new threads start",
-    },
-    OnboardingStepSpec {
         step: OnboardingStep::Launch,
         id: "onboard-step-launch",
-        number: "4",
+        number: "3",
         label: "Start",
         subtitle: "Launch your first thread",
     },
@@ -76,8 +69,7 @@ pub(super) fn step_index_of(step: OnboardingStep) -> usize {
     match step {
         OnboardingStep::Connect => 0,
         OnboardingStep::Project => 1,
-        OnboardingStep::Stages => 2,
-        OnboardingStep::Launch => 3,
+        OnboardingStep::Launch => 2,
     }
 }
 

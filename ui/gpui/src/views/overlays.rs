@@ -41,7 +41,7 @@ pub use new_thread::{
     selected_new_thread_project_id, submit_new_thread, toggle_new_thread_folder,
 };
 pub(crate) use new_thread::{
-    available_environments, available_starting_routes, available_worktrees,
+    ThreadMode, available_environments, available_starting_routes, available_worktrees,
     should_clear_new_thread_prompt,
 };
 
@@ -2368,6 +2368,7 @@ mod tests {
             s.create_thread_with_callback(
                 "proj-nonexistent".to_owned(),
                 v1::WorktreePolicy::IsolatedPerLane,
+                s.default_interaction_mode,
                 ENV_LOCAL.to_owned(),
                 "Keep this prompt on failure".to_owned(),
                 None,

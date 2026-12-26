@@ -102,6 +102,8 @@ pub struct Host {
     pub sign_in_answers: Mutex<VecDeque<Answer>>,
     pub copies: Mutex<Vec<v1::AddAccountSourceRequest>>,
     pub sign_ins: Mutex<Vec<v1::LaunchLocalAccountLoginRequest>>,
+    /// The in-memory host drops the interaction mode, so the requests themselves are kept.
+    pub launches: Mutex<Vec<v1::CreateMissionRequest>>,
 }
 
 impl Host {
@@ -207,6 +209,11 @@ macro_rules! scripted_client {
                 scripted(request.meta.clone(), answer, self.inner.add_account_source(request))
             }
 
+            fn create_mission(&self, request: v1::CreateMissionRequest) -> Rpc<v1::Receipt> {
+                self.host.launches.lock().push(request.clone());
+                self.inner.create_mission(request)
+            }
+
             fn list_account_sources(
                 &self,
                 request: v1::ListAccountSourcesRequest,
@@ -249,7 +256,7 @@ scripted_client! {
     list_stages(ListStagesRequest) -> ListStagesResponse; list_checks(ListChecksRequest) -> ListChecksResponse; list_todos(ListTodosRequest) -> ListTodosResponse; list_requests(ListRequestsRequest) -> ListRequestsResponse;
     list_blockers(ListBlockersRequest) -> ListBlockersResponse; list_thread_read_grants(ListThreadReadGrantsRequest) -> ListThreadReadGrantsResponse; get_receipt(ReceiptQuery) -> ReceiptLookup; create_project(CreateProjectRequest) -> Receipt;
     preview_import(PreviewImportRequest) -> Receipt; stage_import(StageImportRequest) -> Receipt; commit_import(CommitImportRequest) -> Receipt; cancel_import(CancelImportRequest) -> Receipt;
-    remove_import(RemoveImportRequest) -> Receipt; create_mission(CreateMissionRequest) -> Receipt; archive_mission(ArchiveMissionRequest) -> Receipt; send(SendRequest) -> Receipt;
+    remove_import(RemoveImportRequest) -> Receipt; archive_mission(ArchiveMissionRequest) -> Receipt; send(SendRequest) -> Receipt;
     queue(QueueRequest) -> Receipt; edit_queue(EditQueueRequest) -> Receipt; steer(SteerRequest) -> Receipt; answer_request(AnswerRequestRequest) -> Receipt;
     update_stage(UpdateStageRequest) -> Receipt; update_todo(UpdateTodoRequest) -> Receipt; ask_parent(AskParentRequest) -> Receipt; escalate(EscalateRequest) -> Receipt;
     set_permissions(SetPermissionsRequest) -> Receipt; create_thread_read_grant(CreateThreadReadGrantRequest) -> Receipt; revoke_thread_read_grant(RevokeThreadReadGrantRequest) -> Receipt; list_subtree(ListSubtreeRequest) -> ListSubtreeResponse;

@@ -17,6 +17,7 @@ mod settings_app_tools;
 mod settings_held_provider;
 mod settings_machines_usage;
 mod settings_models;
+mod settings_models_stages;
 mod settings_paste_code;
 mod settings_project;
 mod settings_project_revisions;

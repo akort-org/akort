@@ -10,6 +10,7 @@ use std::sync::Arc;
 use akort_client::shadow::atlas::{ACCOUNT_CODEX_STUDIO, PROJECT_ATLAS};
 use akort_gpui::session::{
     BackgroundHost, BackgroundMode, ManagementView, SettingsAnchor, SettingsPage, TrayIcon,
+    WORKFLOW_STAGES,
 };
 use akort_gpui::v1;
 use akort_gpui::views::routing::{UsageBy, cached_mcp_servers_for_session, models_rows};
@@ -213,6 +214,24 @@ fn values_follow_what_changes(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn the_workflow_stages_are_found_by_every_name_they_have(cx: &mut TestAppContext) {
+    let mut shell = Shell::open(cx);
+    let words = ["workflow", "orchestration", "opt out", "direct"];
+    let names = WORKFLOW_STAGES.map(|stage| stage.name);
+    for text in words.into_iter().chain(names) {
+        let found = shell.ids(text);
+        assert!(found.contains(&"workflow-stages".to_owned()), "{text}");
+    }
+    let value = |shell: &mut Shell| shell.value("workflow-stages");
+    assert_eq!(value(&mut shell).as_deref(), Some("All 6 on"));
+    shell.act(|s, cx| {
+        s.set_workflow_stage_enabled("Spec", false, cx);
+        s.set_workflow_stage_enabled("Ship", false, cx);
+    });
+    assert_eq!(value(&mut shell).as_deref(), Some("4 of 6 on"));
+}
+
+#[gpui::test]
 fn unknown_values_are_not_guessed(cx: &mut TestAppContext) {
     let mut shell = Shell::open(cx);
     shell.act(|s, cx| {
@@ -374,6 +393,13 @@ fn enter_and_a_click_open_one_setting_of_every_group(cx: &mut TestAppContext) {
             SettingsPage::Models,
             implementer_opus,
             Some("models-open-implementer"),
+        ),
+        (
+            "verify",
+            "workflow-stages".to_owned(),
+            SettingsPage::Models,
+            SettingsAnchor::WorkflowStages,
+            Some("workflow-stages"),
         ),
         (
             "wait for running",

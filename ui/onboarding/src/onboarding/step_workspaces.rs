@@ -1,6 +1,7 @@
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    ClickEvent, Context, IntoElement, ParentElement, StatefulInteractiveElement, Styled, div, px,
+    ClickEvent, Context, InteractiveElement, IntoElement, ParentElement,
+    StatefulInteractiveElement, Styled, div, px,
 };
 
 use crate::import_wizard::{
@@ -86,23 +87,22 @@ pub(super) fn render_step_workspaces(
         .items_center()
         .gap(px(10.0))
         .child(
-            ghost_link_btn("onboard-workspaces-skip", "Skip for now", bump).on_click(cx.listener(
-                |s, _: &ClickEvent, _, cx| {
+            ghost_link_btn("onboard-workspaces-skip", "Skip for now", bump)
+                .debug_selector(|| "onboard-workspaces-skip".to_owned())
+                .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
                     s.status_notice = None;
-                    s.open_management(Some(ManagementView::Onboarding(OnboardingStep::Stages)), cx);
-                },
-            )),
+                    s.open_management(Some(ManagementView::Onboarding(OnboardingStep::Launch)), cx);
+                })),
         )
         .child(
-            components::large_primary_button("import-next", cta_label, ready, bump).when(
-                ready,
-                |el| {
+            components::large_primary_button("import-next", cta_label, ready, bump)
+                .debug_selector(|| "import-next".to_owned())
+                .when(ready, |el| {
                     el.on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
                         s.status_notice = None;
-                        trigger_workspace_import_with_advance(s, Some(OnboardingStep::Stages), cx);
+                        trigger_workspace_import_with_advance(s, Some(OnboardingStep::Launch), cx);
                     }))
-                },
-            ),
+                }),
         )
         .into_any_element();
 

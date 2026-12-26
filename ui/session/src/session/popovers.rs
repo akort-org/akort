@@ -3,6 +3,7 @@
 use gpui::Context;
 
 use super::{AgentTarget, ContextMenuState, DesktopSession, MenuAnchor, WindowSlot};
+use crate::v1;
 
 impl DesktopSession {
     #[doc(hidden)]
@@ -10,7 +11,11 @@ impl DesktopSession {
         self.new_thread_open_seq
     }
 
+    /// Every open starts in the default mode, so the mode of an earlier one never stays.
     pub(super) fn set_new_thread_popover_open(&mut self, open: bool) {
+        if open {
+            self.new_thread_open_mode = self.default_interaction_mode;
+        }
         if self.new_thread_popover_open != open {
             self.new_thread_popover_open = open;
             self.new_thread_open_seq = self.new_thread_open_seq.wrapping_add(1);
@@ -19,6 +24,15 @@ impl DesktopSession {
 
     pub fn open_new_thread_popover(&mut self, cx: &mut Context<Self>) {
         self.open_new_thread_popover_for(None, cx);
+    }
+
+    pub fn open_new_thread_popover_with_mode(
+        &mut self,
+        mode: v1::InteractionMode,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_new_thread_popover(cx);
+        self.new_thread_open_mode = mode;
     }
 
     pub fn close_new_thread_popover(&mut self, cx: &mut Context<Self>) {

@@ -1,4 +1,4 @@
-//! Models: what the open thread runs on, and each role's models, switching rules and approvals.
+//! Models: what the open thread runs on, each role's models, switching rules and approvals, and the workflow stages.
 
 use super::*;
 use crate::settings::page::{content_width, first_time};
@@ -78,6 +78,7 @@ pub(crate) fn render_models(
     follow_anchor(session, cx);
     roles::load_rows(session, cx);
     let table = roles::render_table(session, content_width(layout), bump, cx);
+    let stages = workflow_stages::render_stages(session, bump, cx);
     col()
         .gap(px(20.0))
         .child(page_title(
@@ -100,4 +101,5 @@ pub(crate) fn render_models(
                         .min_w_0(),
                 ),
         )
+        .child(stages)
 }

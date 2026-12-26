@@ -54,7 +54,6 @@ pub enum DetailsSubView {
 pub enum OnboardingStep {
     Connect,
     Project,
-    Stages,
     Launch,
 }
 

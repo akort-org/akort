@@ -204,6 +204,7 @@ fn deferred_after_turn_handoff_separates_local_undo_from_backend_queued_info(
         s.create_thread(
             "proj-nonexistent".to_owned(),
             v1::WorktreePolicy::IsolatedPerLane,
+            s.default_interaction_mode,
             ENV_LOCAL.to_owned(),
             "Should preserve popover on error".to_owned(),
             None,

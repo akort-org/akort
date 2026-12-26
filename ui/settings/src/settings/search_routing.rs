@@ -4,7 +4,8 @@ use gpui::{Context, SharedString};
 
 use super::search_index::{SearchEntry, SearchGroup, SearchTarget};
 use crate::routing::search_facts::{self, RoleFact};
-use akort_ui_session::session::{DesktopSession, SettingsAnchor, SettingsPage};
+use crate::routing::workflow_stages;
+use akort_ui_session::session::{DesktopSession, SettingsAnchor, SettingsPage, WORKFLOW_STAGES};
 
 pub(super) const fn on_off(on: bool) -> &'static str {
     if on { "On" } else { "Off" }
@@ -158,6 +159,20 @@ pub(super) fn models(
             .synonyms("this thread current model account"),
         );
     }
+    let stage_names = WORKFLOW_STAGES.map(|stage| stage.name).join(" ");
+    entries.push(
+        SearchEntry::new(
+            SearchGroup::Models,
+            "workflow-stages",
+            workflow_stages::TITLE,
+            "Models",
+            SearchTarget::at(SettingsPage::Models, SettingsAnchor::WorkflowStages),
+        )
+        .value(workflow_stages::stages_summary(session))
+        .synonyms(format!(
+            "workflow-first orchestration opt out direct {stage_names}"
+        )),
+    );
     let mut roles = search_facts::roles(session, cx);
     roles.sort_by(|a, b| a.name.cmp(&b.name));
     let role_anchor = |role: &RoleFact| SettingsAnchor::Role(role.key.clone());

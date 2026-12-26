@@ -67,6 +67,7 @@ fn new_thread_submission_fencing_protects_reopened_popover_and_newer_draft(
         s.create_thread_with_callback(
             PROJECT_ATLAS.to_owned(),
             v1::WorktreePolicy::IsolatedPerLane,
+            s.default_interaction_mode,
             ENV_LOCAL.to_owned(),
             submitted_prompt.clone(),
             None,
@@ -93,6 +94,7 @@ fn new_thread_submission_fencing_protects_reopened_popover_and_newer_draft(
         s.create_thread_with_callback(
             PROJECT_ATLAS.to_owned(),
             v1::WorktreePolicy::IsolatedPerLane,
+            s.default_interaction_mode,
             ENV_LOCAL.to_owned(),
             "Blocked concurrent draft".to_owned(),
             None,

@@ -21,6 +21,7 @@ use gpui::{
 };
 
 use crate::v1;
+use crate::views::overlays::ThreadMode;
 use akort_ui_kit::components;
 use akort_ui_kit::layout::{LayoutMode, LayoutRects};
 use akort_ui_kit::theme;
@@ -50,6 +51,7 @@ struct HomeState {
     /// The project shown when the draft was typed, so a changing default cannot move it.
     draft_project: Option<String>,
     shared_checkout: bool,
+    thread_mode: ThreadMode,
     error: Option<String>,
     expanded_projects: Rc<HashSet<String>>,
     cards: Option<Rc<Cards>>,

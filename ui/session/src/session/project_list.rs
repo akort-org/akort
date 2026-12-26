@@ -111,21 +111,6 @@ impl DesktopSession {
         .detach();
     }
 
-    pub fn set_default_workflow(
-        &mut self,
-        mode: v1::InteractionMode,
-        stages: Vec<String>,
-        cx: &mut Context<Self>,
-    ) {
-        self.default_interaction_mode = mode;
-        self.default_workflow_stages = stages
-            .into_iter()
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
-            .collect();
-        cx.notify();
-    }
-
     pub fn create_project(&mut self, workspace_ref: v1::Ref, cx: &mut Context<Self>) {
         let rpc = self.store.create_project(workspace_ref);
         self.run_receipt("create project", rpc, cx, |s, _, cx| {

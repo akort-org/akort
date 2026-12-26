@@ -53,6 +53,8 @@ pub enum SettingsAnchor {
         role: String,
         model: String,
     },
+    /// Models, at the stages new workflows run.
+    WorkflowStages,
     Section(&'static str),
 }
 

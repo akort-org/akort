@@ -18,10 +18,13 @@ use akort_ui_session::session::{DesktopSession, ThreadLaunch};
 
 mod choices;
 mod drafts;
+mod mode;
 
 use drafts::{ThreadDraft, keep_failed_draft};
+use mode::render_mode_chip;
 
 pub(crate) use choices::{available_environments, available_starting_routes, available_worktrees};
+pub(crate) use mode::ThreadMode;
 
 use super::folder_picker;
 pub use super::folder_picker::{ProjectChoice, available_projects};
@@ -39,6 +42,7 @@ pub(super) struct NewThreadState {
     pub(super) worktree_index: usize,
     pub(super) env_index: usize,
     pub(super) route_index: usize,
+    mode: ThreadMode,
     pub(super) selected_folders: Vec<String>,
     pub(super) error: Option<String>,
     pub(super) open_gen: u64,
@@ -207,6 +211,7 @@ pub(super) fn sync_new_thread_lifecycle(
             state.worktree_index = 0;
             state.env_index = 0;
             state.route_index = 0;
+            state.mode = session.new_thread_open_mode.into();
             state.selected_folders.clear();
             state.error = None;
             state.open_gen = state.open_gen.wrapping_add(1);
@@ -240,7 +245,15 @@ pub fn submit_new_thread(
         return;
     }
     let session_id = cx.entity_id();
-    let (selected_project_id, worktree_idx, env_idx, route_idx, selected_folders, submit_open_gen) = {
+    let (
+        selected_project_id,
+        worktree_idx,
+        env_idx,
+        route_idx,
+        mode,
+        selected_folders,
+        submit_open_gen,
+    ) = {
         let store = cx.default_global::<OverlayUiStore>();
         let st = &store.sessions.entry(session_id).or_default().new_thread;
         (
@@ -248,6 +261,7 @@ pub fn submit_new_thread(
             st.worktree_index,
             st.env_index,
             st.route_index,
+            st.mode,
             st.selected_folders.clone(),
             st.open_gen,
         )
@@ -295,11 +309,13 @@ pub fn submit_new_thread(
         worktree_index: worktree_idx,
         env_index: env_idx,
         route_index: route_idx,
+        mode,
         folders: selected_folders,
     };
     session.create_thread_with_folders_and_callback(
         project.id.clone(),
         worktree.policy,
+        mode.into(),
         env.id.clone(),
         prompt,
         route,
@@ -360,6 +376,7 @@ pub(super) fn render_new_thread_popover(
         worktree_idx,
         env_idx,
         route_idx,
+        mode,
         selected_folders,
         inline_error,
         open_gen,
@@ -371,6 +388,7 @@ pub(super) fn render_new_thread_popover(
             st.worktree_index,
             st.env_index,
             st.route_index,
+            st.mode,
             st.selected_folders.clone(),
             st.error.clone(),
             st.open_gen,
@@ -532,6 +550,7 @@ pub(super) fn render_new_thread_popover(
                         cx.notify();
                     })),
                 )
+                .child(render_mode_chip(mode, bump, cx))
                 .child({
                     let env_chip =
                         chip_button("new-thread-env-chip", "monitor", env.label.clone(), bump)
@@ -649,6 +668,7 @@ pub(super) fn render_new_thread_popover(
         .child({
             let empty_btn = div()
                 .id("new-thread-create-empty")
+                .debug_selector(|| "new-thread-create-empty".to_owned())
                 .flex()
                 .flex_row()
                 .items_center()
@@ -692,6 +712,7 @@ pub(super) fn render_new_thread_popover(
             .into_any_element()
         } else {
             components::primary_button("new-thread-submit", primary_label)
+                .debug_selector(|| "new-thread-submit".to_owned())
                 .gap(px(6.0))
                 .child(components::primary_keycap("↵"))
                 .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {

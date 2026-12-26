@@ -12,7 +12,7 @@ use gpui::{App, Context};
 use super::{
     AccountsBatch, COORDINATOR_TRANSCRIPT, DesktopSession, DetailsSubView, OnboardingBatchState,
     PanelTab, PlanSubView, PrSubTab, SchedulesUi, SessionEvent, SettingsPage, WindowSlot, chat_ux,
-    interests::COORDINATOR_QUEUE, pr_guides,
+    default_workflow_stages, interests::COORDINATOR_QUEUE, pr_guides,
 };
 use crate::v1;
 
@@ -109,8 +109,9 @@ impl DesktopSession {
             renewals: Vec::new(),
             named_sign_in_seq: 0,
             onboarding_workspaces_batch_seq: 0,
-            default_interaction_mode: v1::InteractionMode::Default,
-            default_workflow_stages: Vec::new(),
+            default_interaction_mode: v1::InteractionMode::Plan,
+            onboarding_start_mode: v1::InteractionMode::Plan,
+            default_workflow_stages: default_workflow_stages(),
             selected_schedule_id: None,
             schedule_form_open: false,
             schedule_form_draft: crate::schedule_form::ScheduleFormDraft::default(),
@@ -138,6 +139,7 @@ impl DesktopSession {
             new_thread_submitting: false,
             new_thread_submit_seq: 0,
             new_thread_open_seq: 0,
+            new_thread_open_mode: v1::InteractionMode::Plan,
             account_popover_open: false,
             route_picker_target_agent: None,
             staged_handoffs: HashMap::new(),
