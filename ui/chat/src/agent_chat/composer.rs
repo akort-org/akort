@@ -2,6 +2,7 @@
 
 use gpui::{Div, Entity, Stateful};
 
+pub(crate) use super::input::staged::render_staged_strip;
 use super::verification::owned_lane;
 use super::*;
 use akort_ui_kit::text_input::TextInput;

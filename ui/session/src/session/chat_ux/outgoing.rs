@@ -190,7 +190,6 @@ impl DesktopSession {
     ) {
         if self.clear_thread_draft_if_unchanged(thread_id, draft, cx) {
             inputs::clear_composer_inputs(thread_id, draft, cx);
-            inputs::clear_coordinator_inputs(thread_id, draft, cx);
         }
     }
 

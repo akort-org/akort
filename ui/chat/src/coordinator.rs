@@ -16,9 +16,9 @@ use std::sync::Arc;
 
 use akort_client::StoreSnapshot;
 use gpui::{
-    AnyElement, App, ClickEvent, Context, Entity, EntityId, FocusHandle, Focusable as _,
-    FontWeight, Global, InteractiveElement, IntoElement, KeyDownEvent, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Subscription, div, px,
+    AnyElement, App, ClickEvent, Context, Entity, FocusHandle, Focusable as _, FontWeight, Global,
+    InteractiveElement, IntoElement, ParentElement, SharedString, StatefulInteractiveElement,
+    Styled, div, px,
 };
 
 use crate::agent_chat::message::{AuthorIdentity, GROUP_GAP, TURN_GAP, TurnScope};
@@ -27,9 +27,8 @@ use crate::v1;
 use akort_ui_kit::components;
 use akort_ui_kit::layout::{LayoutMode, LayoutRects, Rect};
 use akort_ui_kit::surface::{local, placed};
-use akort_ui_kit::text_input::{self, TextInput, TextInputConfig, TextInputEvent};
+use akort_ui_kit::text_input::{self, TextInputConfig};
 use akort_ui_kit::theme::{self, AgentState};
-use akort_ui_session::composer::inputs::CoordinatorInputs;
 use akort_ui_session::session::{AgentTarget, DesktopSession, PanelTab, resolve_agent_route_view};
 
 pub(crate) use batches::batch_progress_label;
@@ -81,7 +80,6 @@ impl CoordinatorUiState {
 #[derive(Default)]
 struct CoordinatorComposerState {
     focus_handle: Option<FocusHandle>,
-    subscriptions: HashMap<String, (EntityId, String, Subscription)>,
 }
 
 impl Global for CoordinatorComposerState {}
@@ -165,7 +163,7 @@ pub fn render_coordinator_with_state(
         cx,
     );
     let queue_strip = render_queue_section(session, &composer_target, ui, bump, cx);
-    let composer = render_composer(session, layout, &composer_target, false, queue_strip, cx);
+    let composer = render_composer(session, layout, &composer_target, queue_strip, cx);
 
     let jump_local = local(layout.jump_strip, frame);
     let body_rect = Rect::new(
