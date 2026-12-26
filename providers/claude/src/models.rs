@@ -1,7 +1,14 @@
 //! The models Claude Code can be asked for, by full id: an alias would fail the executed-model check.
 
+use std::time::Duration;
+
 use akort_daemon_kernel::Io;
+use akort_providers::cli_login::CliLogin;
+use akort_providers::cli_probe::{CliProbe, DEADLINE, Step, live_or_table};
 use akort_providers::provider::{DiscoveryError, DiscoveryRequest, ModelCatalog, ModelListing};
+use serde_json::{Value, json};
+
+use crate::ENV_CLAUDE_CONFIG_DIR;
 
 const TABLE: &[(&str, &str)] = &[
     ("claude-opus-5-5", "Opus 5.5"),
@@ -12,7 +19,31 @@ const TABLE: &[(&str, &str)] = &[
 
 const PREFERRED: &[&str] = &["claude-opus-5-5", "claude-sonnet-5-5"];
 
-pub(crate) struct ClaudeModels;
+const ARGS: &[&str] = &[
+    "-p",
+    "--input-format",
+    "stream-json",
+    "--output-format",
+    "stream-json",
+    "--verbose",
+];
+const REQUEST_ID: &str = "r1";
+/// The row that repeats another one as the account's default.
+const DEFAULT_ROW: &str = "default";
+
+pub(crate) struct ClaudeModels {
+    pub(crate) cli: CliLogin,
+    deadline: Duration,
+}
+
+impl ClaudeModels {
+    pub(crate) fn new(cli: CliLogin) -> Self {
+        Self {
+            cli,
+            deadline: DEADLINE,
+        }
+    }
+}
 
 impl ModelCatalog for ClaudeModels {
     fn preferred(&self) -> &'static [&'static str] {
@@ -23,18 +54,53 @@ impl ModelCatalog for ClaudeModels {
         &'a self,
         _request: &'a DiscoveryRequest,
     ) -> Io<'a, Result<ModelListing, DiscoveryError>> {
-        Box::pin(async { Ok(ModelListing::from_table(TABLE)) })
+        Box::pin(async {
+            let probe = CliProbe {
+                cli: self.cli.clone(),
+                args: ARGS,
+                home_env: ENV_CLAUDE_CONFIG_DIR,
+                deadline: self.deadline,
+            };
+            let initialize = json!({
+                "type": "control_request",
+                "request_id": REQUEST_ID,
+                "request": { "subtype": "initialize" },
+            });
+            let found = probe.run(vec![initialize.to_string()], read_answer).await;
+            Ok(live_or_table(TABLE, found))
+        })
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn every_preferred_model_is_in_the_table() {
-        for key in ClaudeModels.preferred() {
-            assert!(TABLE.iter().any(|(listed, _)| listed == key), "{key}");
-        }
+fn read_answer(line: &[u8]) -> Step<Vec<(String, String)>> {
+    let Ok(message) = serde_json::from_slice::<Value>(line) else {
+        return Step::Skip;
+    };
+    let answer = &message["response"];
+    if message["type"] != "control_response" || answer["request_id"] != REQUEST_ID {
+        return Step::Skip;
     }
+    if answer["subtype"] == "error" {
+        return Step::Refused("the command refused to list its models");
+    }
+    let Some(models) = answer["response"]["models"].as_array() else {
+        return Step::Refused("the command answered without a model list");
+    };
+    let (defaults, named): (Vec<_>, Vec<_>) =
+        models.iter().partition(|row| row["value"] == DEFAULT_ROW);
+    let text = |row: &Value, field: &str| row[field].as_str().unwrap_or_default().to_owned();
+    // "Default (recommended)" names a role, not a model, so that row comes last and without its label.
+    let rows = named
+        .into_iter()
+        .map(|row| (text(row, "resolvedModel"), text(row, "displayName")))
+        .chain(
+            defaults
+                .into_iter()
+                .map(|row| (text(row, "resolvedModel"), String::new())),
+        );
+    Step::Done(rows.collect())
 }
+
+#[cfg(all(test, unix))]
+#[path = "models_tests.rs"]
+mod tests;

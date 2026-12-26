@@ -2,6 +2,7 @@
 
 pub mod agent_endpoint;
 pub mod cli_login;
+pub mod cli_probe;
 #[doc(hidden)]
 pub mod failure;
 pub mod pool;

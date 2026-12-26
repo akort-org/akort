@@ -121,6 +121,7 @@ impl IdentityExtractor for LoginAccount {
 pub struct ClaudeProvider {
     config: ClaudeConfig,
     login: CliLogin,
+    models: ClaudeModels,
 }
 
 impl ClaudeProvider {
@@ -144,7 +145,11 @@ impl ClaudeProvider {
             binary: config.binary.clone(),
             search_path: settings.search_path.clone(),
         };
-        Self { config, login }
+        Self {
+            config,
+            models: ClaudeModels::new(login.clone()),
+            login,
+        }
     }
 
     fn adapter(&self, wiring: &RuntimeWiring) -> ClaudeCli {
@@ -190,7 +195,7 @@ impl Provider for ClaudeProvider {
     }
 
     fn models(&self) -> &dyn ModelCatalog {
-        &ClaudeModels
+        &self.models
     }
 }
 

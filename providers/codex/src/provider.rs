@@ -127,6 +127,7 @@ impl Lifecycle for UnverifiedHosts {
 pub struct CodexProvider {
     config: CodexConfig,
     login: CliLogin,
+    models: CodexModels,
 }
 
 impl CodexProvider {
@@ -158,7 +159,11 @@ impl CodexProvider {
             binary: config.binary.clone(),
             search_path: settings.search_path.clone(),
         };
-        Self { config, login }
+        Self {
+            config,
+            models: CodexModels::new(login.clone()),
+            login,
+        }
     }
 
     fn adapter(&self, wiring: &RuntimeWiring) -> CodexAppServer {
@@ -205,7 +210,7 @@ impl Provider for CodexProvider {
     }
 
     fn models(&self) -> &dyn ModelCatalog {
-        &CodexModels
+        &self.models
     }
 }
 

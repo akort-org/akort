@@ -168,9 +168,14 @@ async fn the_owner_retires_one_exact_binding_of_an_old_host() {
 
 #[test]
 fn settings_reach_the_launch_config() {
-    let CodexProvider { config, login } = CodexProvider::new(&settings());
+    let CodexProvider {
+        config,
+        login,
+        models,
+    } = CodexProvider::new(&settings());
     assert_eq!(config.binary, PathBuf::from("/bin/own"));
     assert_eq!(login.binary, config.binary);
+    assert_eq!(models.cli.binary, config.binary);
     assert_eq!(config.state_dir, PathBuf::from("/state/codex"));
     assert_eq!(config.daemon_state_dir, Some(PathBuf::from("/state")));
     assert_eq!(config.mcp_bridge, settings().mcp_bridge);
