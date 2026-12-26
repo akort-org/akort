@@ -3,7 +3,7 @@
 use akort_daemon_kernel::state::SecretRef;
 use akort_proto::endpoint_uri::local_v1_uri;
 use akort_providers::pool::PoolError;
-use http::Uri;
+use http::{HeaderValue, Uri};
 use zeroize::Zeroizing;
 
 use crate::{ApiKeySource, LocalOpenAiV1, provider, secret_ref};
@@ -34,6 +34,21 @@ impl RouteAuth {
                     .map_err(|err| format!("secret read aborted: {err}"))?
             }
         }
+    }
+
+    /// The `Authorization` value for one request; `None` for an endpoint without a key.
+    pub(crate) async fn authorization(&self) -> Result<Option<HeaderValue>, String> {
+        let Some(secret) = self.bearer().await? else {
+            return Ok(None);
+        };
+        let mut line = Zeroizing::new(String::with_capacity(secret.len() + 7));
+        line.push_str("Bearer ");
+        line.push_str(&secret);
+        // hyper keeps its own copy of the header value, which cannot be zeroized.
+        let mut value =
+            HeaderValue::from_str(&line).map_err(|_| "api key is not a valid header value")?;
+        value.set_sensitive(true);
+        Ok(Some(value))
     }
 }
 
@@ -75,6 +90,17 @@ impl LocalOpenAiV1 {
         account_key: &str,
         intent_key: Option<&str>,
     ) -> Result<Route, PoolError> {
+        let (completions, auth) = self.resolve(account_key, intent_key, "chat/completions")?;
+        Ok(Route { completions, auth })
+    }
+
+    /// Where `/v1/{leaf}` of `account_key` answers and the bearer it takes.
+    pub(crate) fn resolve(
+        &self,
+        account_key: &str,
+        intent_key: Option<&str>,
+        leaf: &str,
+    ) -> Result<(Uri, RouteAuth), PoolError> {
         let refused = |message: String| PoolError::LaunchRefused(format!("local-v1 {message}"));
         if let Some(message) = &self.tls_error {
             return Err(refused(message.clone()));
@@ -82,10 +108,7 @@ impl LocalOpenAiV1 {
         let (base, auth) = self
             .target(account_key, intent_key)?
             .ok_or_else(|| refused(provider::no_route(self.endpoints.as_deref(), account_key)))?;
-        Ok(Route {
-            completions: local_v1_uri(&base, "chat/completions").map_err(&refused)?,
-            auth,
-        })
+        Ok((local_v1_uri(&base, leaf).map_err(&refused)?, auth))
     }
 
     /// Where a probe asks and the route's epoch; `None` when nothing can be asked, whatever the reason.

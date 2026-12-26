@@ -84,15 +84,18 @@ impl EndpointProvider for KeylessEndpoint {
 
 pub struct LocalV1Provider {
     config: LocalV1Config,
+    models: LocalV1Models,
 }
 
 impl LocalV1Provider {
     pub fn new(settings: &ProviderSettings) -> Self {
+        let config = LocalV1Config {
+            state_dir: settings.state_dir.clone(),
+            ..LocalV1Config::default()
+        };
         Self {
-            config: LocalV1Config {
-                state_dir: settings.state_dir.clone(),
-                ..LocalV1Config::default()
-            },
+            models: LocalV1Models::new(config.clone()),
+            config,
         }
     }
 
@@ -149,7 +152,7 @@ impl Provider for LocalV1Provider {
     }
 
     fn models(&self) -> &dyn ModelCatalog {
-        &LocalV1Models
+        &self.models
     }
 }
 
