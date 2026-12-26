@@ -288,7 +288,7 @@ async fn create_mission_materializes_workflow_stages_and_persists_interaction_mo
             &owner(),
             v1::CreateMissionRequest {
                 meta: project_meta(&project_id),
-                goal: "Ship onboarding redesign".into(),
+                title: Some("Ship onboarding redesign".into()),
                 stages_ref: Some(v1::Ref {
                     kind: "stages".into(),
                     id: "workflow:research,build,verify,build".into(),
@@ -358,7 +358,7 @@ async fn create_mission_materializes_workflow_stages_and_persists_interaction_mo
             &owner(),
             v1::CreateMissionRequest {
                 meta: project_meta(&project_id),
-                goal: "Quick direct fix".into(),
+                title: Some("Quick direct fix".into()),
                 stages_ref: Some(v1::Ref {
                     kind: "stages".into(),
                     id: "workflow:build".into(),
@@ -400,7 +400,7 @@ async fn create_mission_materializes_workflow_stages_and_persists_interaction_mo
             &owner(),
             v1::CreateMissionRequest {
                 meta: project_meta(&project_id),
-                goal: "Bad workflow".into(),
+                title: Some("Bad workflow".into()),
                 stages_ref: Some(v1::Ref {
                     kind: "stages".into(),
                     id: "workflow:bad/slug".into(),

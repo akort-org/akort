@@ -314,7 +314,6 @@ async fn remote_harness_commit_leaves_routes_unpinned_and_preserves_existing_pre
     daemon.read(|s| {
         assert!(s.rows::<v1::Pin>().is_empty());
         assert!(s.rows::<v1::RouteEvent>().is_empty());
-        assert_eq!(s.internal.accounts["acct-remote"].launches_in_window, 0);
     });
     let (slot_outbox, prefs_during) = crate::internal::store(&daemon)
         .read_sql(|sql| {

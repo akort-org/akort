@@ -68,6 +68,8 @@ impl TestPort {
             capabilities: ProviderCapabilities::from_hooks(import, true, import, false, true),
             home,
             endpoint: None,
+            held: None,
+            preferred_models: &[],
         };
         Self {
             catalog: Arc::new(

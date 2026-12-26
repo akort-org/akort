@@ -1,3 +1,4 @@
+pub mod catalog_sync;
 pub mod session_store;
 
 // Paths that moved files still name; the modules of these names live in higher crates.
@@ -27,7 +28,6 @@ use akort_proto::v1::{CapabilitySupport, HarnessConnection, IssueCode};
 use rusqlite::OptionalExtension;
 use tonic::Status;
 
-use crate::Io;
 use crate::authz::CanonicalRole;
 use crate::clock::ts;
 use crate::error::{invalid, issue, not_found, revision_conflict};
@@ -125,15 +125,7 @@ pub fn discover_models(tx: &mut Tx, request: &v1::DiscoverModelsRequest) -> Deci
         .get::<v1::Harness>(&harness_key)
         .cloned()
         .ok_or_else(not_found)?;
-    tx.enqueue(
-        format!(
-            "discover:{harness_key}:{}",
-            tx.request_id.unwrap_or_default()
-        ),
-        "discover_models",
-        ("harnesses", &harness_key),
-        Vec::new(),
-    );
+    catalog_sync::enqueue_listing(tx, &harness_key)?;
     Ok(Accepted::intent(
         crate::mission::revision(&harness.r#ref),
         harness.r#ref,
@@ -167,13 +159,21 @@ pub fn effective_capabilities(
     let Some(harness) = state.get::<v1::Harness>(harness_key) else {
         return Vec::new();
     };
-    let adapter = describe(&state.providers, &harness.adapter_key);
     let model_known = model_key.is_empty()
         || state
             .tables
             .models
             .values()
             .any(|model| model.harness_key == harness_key && model.model_key == model_key);
+    harness_capabilities(state, harness, model_known)
+}
+
+fn harness_capabilities(
+    state: &DaemonState,
+    harness: &v1::Harness,
+    model_known: bool,
+) -> Vec<v1::Capability> {
+    let adapter = describe(&state.providers, &harness.adapter_key);
     let gate = harness_effective(harness, adapter.family).and(if model_known {
         Ok(())
     } else {
@@ -664,15 +664,19 @@ pub fn update_role(tx: &mut Tx, request: &v1::UpdateRoleRequest) -> Decision {
 
 #[doc(hidden)]
 pub fn project_capabilities(tx: &mut Tx, harness_key: &str) {
-    if let Some(harness) = tx.get::<v1::Harness>(harness_key)
-        && describe(&tx.state().providers, &harness.adapter_key).family == AdapterFamily::Generic
-    {
+    let Some(harness) = tx.get::<v1::Harness>(harness_key) else {
+        return;
+    };
+    if describe(&tx.state().providers, &harness.adapter_key).family == AdapterFamily::Generic {
         tracing::warn!(
             harness_key,
             adapter_key = %harness.adapter_key,
             "harness_adapter_unknown: no installed provider describes it, so its capabilities stay unknown"
         );
     }
+    let effective_at = Some(ts(tx.now));
+    // Every listed model is known, so all of them share one answer.
+    let capabilities = harness_capabilities(tx.state(), harness, true);
     let models: Vec<String> = std::iter::once(String::new())
         .chain(
             tx.rows::<v1::Model>()
@@ -682,9 +686,8 @@ pub fn project_capabilities(tx: &mut Tx, harness_key: &str) {
         )
         .collect();
     for model_key in models {
-        for mut capability in effective_capabilities(tx.state(), harness_key, &model_key) {
-            capability.effective_at = Some(ts(tx.now));
-            let key = format!("{harness_key}|{model_key}|{}", capability.key);
+        for capability in &capabilities {
+            let key = capability_row_key(harness_key, &model_key, &capability.key);
             let unchanged = tx.get::<CapabilityRow>(&key).is_some_and(|row| {
                 row.capability
                     .as_ref()
@@ -696,40 +699,23 @@ pub fn project_capabilities(tx: &mut Tx, harness_key: &str) {
                     key,
                     harness_key: harness_key.to_owned(),
                     model_key: model_key.clone(),
-                    capability: Some(capability),
+                    capability: Some(v1::Capability {
+                        effective_at,
+                        ..capability.clone()
+                    }),
                 });
             }
         }
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DiscoveredModel {
-    pub model_key: String,
-    pub label: String,
+fn capability_row_key(harness_key: &str, model_key: &str, capability: &str) -> String {
+    format!("{harness_key}|{model_key}|{capability}")
 }
 
-pub trait ModelDiscovery: Send + Sync {
-    fn discover(
-        &self,
-        harness_key: &str,
-        host_environment_id: &str,
-    ) -> Io<'_, Result<Vec<DiscoveredModel>, v1::ProviderError>>;
-}
+pub use akort_daemon_kernel::provider_catalog::DiscoveredModel;
 
-pub struct StaticDiscovery(pub Vec<DiscoveredModel>);
-
-impl ModelDiscovery for StaticDiscovery {
-    fn discover(
-        &self,
-        _harness_key: &str,
-        _host: &str,
-    ) -> Io<'_, Result<Vec<DiscoveredModel>, v1::ProviderError>> {
-        let models = self.0.clone();
-        Box::pin(async move { Ok(models) })
-    }
-}
-
+/// Adds or relabels models without pruning any.
 #[doc(hidden)]
 pub fn install_models(
     tx: &mut Tx,
@@ -737,37 +723,7 @@ pub fn install_models(
     host_environment_id: &str,
     models: &[DiscoveredModel],
 ) -> Result<v1::Harness, crate::error::Rejection> {
-    let mut harness = tx
-        .get::<v1::Harness>(harness_key)
-        .cloned()
-        .ok_or_else(not_found)?;
-    for model in models {
-        let id = format!("{harness_key}/{}", model.model_key);
-        tx.put(v1::Model {
-            r#ref: Some(tx.make_ref("models", &id, 1)),
-            harness_key: harness_key.to_owned(),
-            model_key: model.model_key.clone(),
-            label: model.label.clone(),
-            host_environment_id: host_environment_id.to_owned(),
-            discovered_at: Some(ts(tx.now)),
-        });
-    }
-    harness.model_count = tx
-        .rows::<v1::Model>()
-        .values()
-        .filter(|model| model.harness_key == harness_key)
-        .count() as u64;
-    if describe(&tx.state().providers, &harness.adapter_key).family
-        == AdapterFamily::LocalOpenAiCompatible
-        && !models.is_empty()
-    {
-        harness.handshake_verified = true;
-        harness.connection = Some(HarnessConnection::Connected as i32);
-    }
-    bump(&mut harness.r#ref);
-    tx.put(harness.clone());
-    project_capabilities(tx, harness_key);
-    Ok(harness)
+    catalog_sync::add_models(tx, harness_key, host_environment_id, models)
 }
 
 pub fn provider_error(signal: &ProviderSignal, route_ref: Option<v1::Ref>) -> v1::ProviderError {

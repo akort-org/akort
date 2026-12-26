@@ -344,6 +344,7 @@ async fn delivery_modes_auto_queue_steer_restart_and_queue_promotion() {
     let dir = TestDir::new("ux-delivery");
     let d = common::open_seeded(&dir, clock());
     let (mid, aid, tid) = mk_mission(&d, Some("Delivery test"), "Initial running turn").await;
+    common::start_goal_turn(&d, &aid).await;
     let tgt = target_of(&mid, &tid, &aid);
 
     let leg = send(&d, &tgt, "legacy", vec![], None, false).await.unwrap();
@@ -435,6 +436,7 @@ async fn restart_active_with_fresh_context_stamps_marker_watermark_and_safe_rest
     let dir = TestDir::new("ux-restart-fresh");
     let d = common::open_seeded(&dir, clock());
     let (mid, aid, tid) = mk_mission(&d, Some("Restart fresh"), "Active work").await;
+    common::start_goal_turn(&d, &aid).await;
     let tgt = target_of(&mid, &tid, &aid);
 
     let restart_mode = Some(v1::SendDeliveryMode::Restart);
@@ -575,6 +577,12 @@ async fn clear_context_retires_native_session_and_suppresses_migrated_replay() {
 
     // Migrated thread replay with last_delivered_ordinal == 0 must be suppressed by fresh watermark.
     let (mm, am, tm) = mk_mission(&d, Some("Migrated"), "Old import").await;
+    common::start_goal_turn(&d, &am).await;
+    let (turn, pin_generation) = d.active_turn(&am).unwrap();
+    let generation = d.active_turn_generation(&am).unwrap();
+    d.settle_turn(&am, &turn, generation, pin_generation)
+        .await
+        .unwrap();
     let mkey = SessionKey {
         agent_id: am.clone(),
         harness_key: ids::HARNESS_CLAUDE.into(),
@@ -596,9 +604,6 @@ async fn clear_context_retires_native_session_and_suppresses_migrated_replay() {
                 imported_through_ordinal: 1,
             };
             store::write_migrated_thread_meta(tx.sql, &am, &mig).unwrap();
-            let mut agent = tx.get::<v1::Agent>(&am).cloned().unwrap();
-            agent.state = Some(v1::AgentState::Waiting as i32);
-            tx.put(agent);
             Ok(())
         }
     })

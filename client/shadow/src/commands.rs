@@ -334,7 +334,7 @@ impl World {
         items
     }
 
-    fn append_transcript(
+    pub(super) fn append_transcript(
         &mut self,
         thread_id: &str,
         turn_id: &str,
@@ -603,9 +603,11 @@ impl World {
             rec.turn_settled = false;
             rec.agent.state = Some(v1::AgentState::Running as i32);
         });
-        let revision = self.agents[agent_id].turn_generation;
-        self.acked_receipts.push((receipt_key, revision, None));
-        self.complete_acked_receipts();
+        if let Some(receipt_key) = receipt_key {
+            let revision = self.agents[agent_id].turn_generation;
+            self.acked_receipts.push((receipt_key, revision, None));
+            self.complete_acked_receipts();
+        }
     }
 
     /// Completes each acked Send's or finished sign-in's stored receipt as the daemon's settlement does; unstored ones wait.
@@ -636,7 +638,9 @@ impl World {
             return;
         };
         let committed_at = self.cursor(self.head + 1);
-        if let Some(stored) = self.receipts.get_mut(&send.receipt_key) {
+        if let Some(key) = &send.receipt_key
+            && let Some(stored) = self.receipts.get_mut(key)
+        {
             let receipt = &mut stored.receipt;
             receipt.phase = Some(v1::ReceiptPhase::Failed as i32);
             receipt.revision = 0;
@@ -918,30 +922,17 @@ impl Shared {
                 .clone()
                 .filter(|r| !r.id.is_empty())
                 .unwrap_or_else(|| w.r("stage", &format!("stage-{mission_id}-build"), 1));
-            let (initial_state, initial_counts) = if goal.is_empty() {
-                (
-                    v1::AgentState::Waiting,
-                    v1::AgentCounts {
-                        waiting: 1,
-                        ..Default::default()
-                    },
-                )
-            } else {
-                (
-                    v1::AgentState::Running,
-                    v1::AgentCounts {
-                        running: 1,
-                        ..Default::default()
-                    },
-                )
+            let initial_counts = v1::AgentCounts {
+                waiting: 1,
+                ..Default::default()
             };
             let root_agent = v1::Agent {
                 r#ref: Some(w.r("agent", &root_id, 1)),
                 parent_id: None,
-                thread_id: thread_id.clone(),
+                thread_id,
                 title: "Coordinator".to_owned(),
                 role_key: "coordinator".to_owned(),
-                state: Some(initial_state as i32),
+                state: Some(v1::AgentState::Waiting as i32),
                 overlay: None,
                 pin_ref: None,
                 stage_ref: Some(stages_ref.clone()),
@@ -956,11 +947,11 @@ impl Shared {
                     mission_id: mission_id.clone(),
                     depth: 0,
                     ordinal: 0,
-                    current_turn: turn_id.clone(),
+                    current_turn: turn_id,
                     recovery_paused: false,
                     explicit_stop: false,
                     turn_generation: 1,
-                    turn_settled: goal.is_empty(),
+                    turn_settled: true,
                     context_generation: 0,
                 },
             );
@@ -1003,7 +994,7 @@ impl Shared {
                 );
             }
             if !goal.is_empty() {
-                w.append_transcript(&thread_id, &turn_id, "owner", goal.to_owned());
+                super::chat_ux::dispatch_goal(w, &root_id, goal);
             }
             Ok(Committed::completed(mission_ref))
         })

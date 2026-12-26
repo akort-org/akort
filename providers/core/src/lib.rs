@@ -2,14 +2,17 @@
 
 pub mod agent_endpoint;
 pub mod cli_login;
+pub mod cli_probe;
 #[doc(hidden)]
 pub mod failure;
+pub mod listing;
 pub mod pool;
 pub mod probe;
 pub mod provider;
 pub mod registry;
 #[doc(hidden)]
 pub mod replay;
+pub mod sandbox_launch;
 pub mod shared_host;
 pub mod shim;
 

@@ -28,6 +28,9 @@ pub trait DispatchGate: Send + Sync {
     /// Starts or joins the supervised resume of a `DispatchCheck::Cold` key; never awaits it.
     fn resume_cold(self: Arc<Self>, _key: SessionKey) {}
 
+    /// The parked refusal of `agent_id`'s resume was reported to a Send it failed; the next Send tries again.
+    fn refusal_spent(&self, _agent_id: &str) {}
+
     /// Whether the outbox may claim new work; checked inside the claim transaction, false once shutdown begins.
     fn admission_open(&self) -> bool {
         true

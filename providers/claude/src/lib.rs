@@ -1,10 +1,13 @@
 //! Official `claude` CLI: one contained `claude -p` stream-json subprocess per session, never PID-adopted.
 
+#[cfg(all(test, unix))]
+mod delivery_tests;
+mod models;
 pub mod provider;
 
 #[cfg(unix)]
 use std::collections::HashMap;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -15,8 +18,9 @@ use parking_lot::Mutex;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout};
+use tokio::sync::watch;
 #[cfg(unix)]
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 use akort_daemon_authz::authz::CanonicalRole;
@@ -33,14 +37,19 @@ use akort_daemon_kernel::usage::{CallUsage, SampleSession, UsageSample};
 use akort_providers::Observed;
 use akort_providers::agent_endpoint::MCP_SOCKET_FILE;
 use akort_providers::launch_env::ENV_FOLDERS_MANIFEST;
+#[cfg(unix)]
+use akort_providers::pool::StrayProcess;
 use akort_providers::pool::role_is_read_only;
 use akort_providers::pool::{
-    LaunchSpec, PoolError, Prepared, QuotaWindowSample, ReattachRefused, Reattached,
+    LaunchSpec, NotRun, PoolError, Prepared, QuotaWindowSample, ReattachRefused, Reattached,
     RuntimeAdapter, RuntimeClass, SessionBinding, SessionKey, SessionLaunch, TerminateOutcome,
     ToolCallEvent, TurnAccepted, TurnAttempt, TurnObserver, TurnOutcome, TurnReconcile,
     TurnRequest, redact_bearers, terminate_verified,
 };
 use akort_providers::replay::render_replay;
+use akort_providers::sandbox_launch::{
+    contained_launch_error, is_exec_failure, is_launcher_complaint, refuse_hidden_program,
+};
 #[cfg(unix)]
 use akort_providers::shared_host::HostProof;
 pub use akort_providers::shim::{EGRESS_SOCKET_FILE, McpBridge};
@@ -50,6 +59,8 @@ pub(crate) use akort_providers::shim::{ensure_shims_dir, resolve_shim_binary};
 const ENV_CLAUDE_CONFIG_DIR: &str = "CLAUDE_CONFIG_DIR";
 #[cfg(unix)]
 const SHIM_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long the end of a session waits for the last words of what ran it.
+const LAST_WORDS_TIMEOUT: Duration = Duration::from_millis(500);
 #[cfg(unix)]
 const SHIM_STREAM_CHANNEL_CAPACITY: usize = 256;
 #[cfg(unix)]
@@ -116,10 +127,23 @@ struct Session {
     /// The model claude last reported in a session init; empty until reported.
     model: Mutex<String>,
     external_session_id: String,
+    program: PathBuf,
     transport: SessionTransport,
     book: Mutex<TurnBook>,
     io_tasks: Mutex<Vec<JoinHandle<()>>>,
     mode: Option<ContainmentMode>,
+    last_words: watch::Sender<LastWords>,
+}
+
+/// What tells a claude that ran from a launcher that could not start it.
+#[derive(Debug, Default)]
+struct LastWords {
+    /// The launcher's shell wrote to stderr.
+    complaint: bool,
+    /// Anything reached stdout.
+    spoke: bool,
+    stdout_ended: bool,
+    stderr_ended: bool,
 }
 
 enum SessionTransport {
@@ -142,7 +166,7 @@ enum ReaderGate {
 #[cfg(unix)]
 #[derive(Debug, Clone)]
 enum ShimExit {
-    Exited { seq: u64 },
+    Exited { seq: u64, code: Option<i32> },
     Disconnected,
 }
 
@@ -245,7 +269,11 @@ impl ShimTransport {
         self.writer.lock().await.send(frame).await
     }
 
-    async fn send_stdin(&self, tag: String, bytes: Vec<u8>) -> Result<bool, String> {
+    async fn send_stdin(&self, tag: String, bytes: Vec<u8>) -> Result<bool, Unsent> {
+        let unproven = |reason: String| Unsent {
+            unwritten: false,
+            reason,
+        };
         let rx = {
             let mut pending = self.pending_stdin.lock();
             if pending.closed {
@@ -253,7 +281,10 @@ impl ShimTransport {
                     .close_reason
                     .as_deref()
                     .unwrap_or("shim reader closed");
-                return Err(format!("shim session closed: {reason}"));
+                return Err(Unsent {
+                    unwritten: true,
+                    reason: format!("shim session closed: {reason}"),
+                });
             }
             let (tx, rx) = oneshot::channel();
             pending.waiters.insert(tag.clone(), tx);
@@ -267,12 +298,15 @@ impl ShimTransport {
             .await
         {
             self.pending_stdin.lock().waiters.remove(&tag);
-            return Err(format!("shim stdin send: {error}"));
+            return Err(unproven(format!("shim stdin send: {error}")));
         }
         match rx.await {
             Ok(Ok(duplicate)) => Ok(duplicate),
-            Ok(Err(reason)) => Err(reason),
-            Err(_) => Err("shim reader closed awaiting stdin ack".into()),
+            Ok(Err(reason)) => Err(Unsent {
+                unwritten: reason == akort_shim::STDIN_CLOSED,
+                reason,
+            }),
+            Err(_) => Err(unproven("shim reader closed awaiting stdin ack".into())),
         }
     }
 }
@@ -287,11 +321,158 @@ impl Session {
             task.abort();
         }
     }
+
+    fn note_stderr(&self, line: &str) {
+        if is_launcher_complaint(line) {
+            self.last_words.send_modify(|words| words.complaint = true);
+        }
+    }
+
+    /// Queues `attempt` and marks it unproven until its write is acknowledged or known never to have begun.
+    fn enqueue(&self, attempt: &TurnAttempt) -> Enqueued {
+        let mut book = self.book.lock();
+        if let Some(accepted) = book.delivered.get(&attempt.intent_key) {
+            return Enqueued::Delivered(accepted.clone());
+        }
+        if book.unproven.contains(&attempt.intent_key) {
+            return Enqueued::Unproven;
+        }
+        if book.closed.is_some() {
+            return Enqueued::Closed;
+        }
+        book.unproven.insert(attempt.intent_key.clone());
+        book.queue.push_back(Queued {
+            attempt: attempt.clone(),
+            cancel_requested: false,
+            evidence: Evidence::default(),
+            reported_models: Vec::new(),
+        });
+        Enqueued::Queued
+    }
+
+    fn unqueue(&self, attempt: &TurnAttempt) {
+        self.book
+            .lock()
+            .queue
+            .retain(|queued| queued.attempt.intent_key != attempt.intent_key);
+    }
+
+    fn delivered(&self, attempt: &TurnAttempt) -> TurnAccepted {
+        let accepted = TurnAccepted {
+            runtime_ack_id: runtime_ack_id(&self.external_session_id, &attempt.intent_key),
+        };
+        let mut book = self.book.lock();
+        book.unproven.remove(&attempt.intent_key);
+        book.delivered
+            .insert(attempt.intent_key.clone(), accepted.clone());
+        accepted
+    }
+
+    /// Proof that the sandbox never started claude: its shell complained, claude wrote nothing, and the exit code is the
+    /// shell's own for a failed exec.
+    async fn not_started(&self) -> Option<NotRun> {
+        let mut words = self.last_words.subscribe();
+        let ended = words.wait_for(|words| words.stdout_ended && words.stderr_ended);
+        let silent = match tokio::time::timeout(LAST_WORDS_TIMEOUT, ended).await {
+            Ok(Ok(words)) => words.complaint && !words.spoke,
+            _ => false,
+        };
+        if !silent {
+            return None;
+        }
+        let exit_code = match &self.transport {
+            SessionTransport::Direct { child, .. } => {
+                let exited = async { child.lock().await.wait().await };
+                tokio::time::timeout(LAST_WORDS_TIMEOUT, exited)
+                    .await
+                    .ok()?
+                    .ok()?
+                    .code()?
+            }
+            #[cfg(unix)]
+            SessionTransport::Shim(shim) => match &*shim.exited.borrow() {
+                Some(ShimExit::Exited { code, .. }) => (*code)?,
+                _ => return None,
+            },
+        };
+        is_exec_failure(exit_code).then(|| NotRun::Program {
+            adapter: "claude",
+            program: self.program.clone(),
+            exit_code,
+        })
+    }
+
+    /// A turn of which nothing was written.
+    async fn unwritten(&self, attempt: &TurnAttempt) -> PoolError {
+        self.unqueue(attempt);
+        self.book.lock().unproven.remove(&attempt.intent_key);
+        PoolError::NeverRan(
+            self.not_started()
+                .await
+                .unwrap_or(NotRun::SessionOver("claude")),
+        )
+    }
+
+    /// A turn claude may have read: only proof that claude never started says otherwise.
+    async fn unacknowledged(&self, attempt: &TurnAttempt, reason: &str) -> PoolError {
+        self.unqueue(attempt);
+        match self.not_started().await {
+            Some(why) => {
+                self.book.lock().unproven.remove(&attempt.intent_key);
+                PoolError::NeverRan(why)
+            }
+            None => PoolError::Launch(format!("claude: write not acknowledged: {reason}")),
+        }
+    }
+
+    /// Ends every open turn: claude is gone, or was never there.
+    async fn close(&self, reason: String, observer: Option<&dyn TurnObserver>) {
+        let failed = match self.not_started().await {
+            Some(why) => TurnOutcome::NotRun(why),
+            None => TurnOutcome::Failed(reason.clone()),
+        };
+        let unsettled: Vec<_> = {
+            let mut book = self.book.lock();
+            book.closed = Some(reason);
+            book.queue.drain(..).collect()
+        };
+        let Some(observer) = observer else {
+            return;
+        };
+        for queued in unsettled {
+            let outcome = match queued.cancel_requested {
+                true => TurnOutcome::Cancelled,
+                false => failed.clone(),
+            };
+            observer
+                .on_turn_settled(&self.agent_id, &queued.attempt, outcome)
+                .await;
+        }
+    }
+}
+
+enum Enqueued {
+    Queued,
+    Delivered(TurnAccepted),
+    /// An earlier write of the same turn was never acknowledged.
+    Unproven,
+    Closed,
+}
+
+/// A stdin frame that was not acknowledged.
+#[cfg(unix)]
+#[derive(Debug)]
+struct Unsent {
+    /// Whether the shim provably wrote none of it.
+    unwritten: bool,
+    reason: String,
 }
 
 #[derive(Default)]
 struct TurnBook {
     delivered: BTreeMap<String, TurnAccepted>,
+    /// Intents whose write began and was never acknowledged; claude may have read them.
+    unproven: BTreeSet<String>,
     /// Turns written to stdin and not yet settled; claude answers them in order.
     queue: VecDeque<Queued>,
     closed: Option<String>,
@@ -455,6 +636,8 @@ impl ClaudeCli {
             egress_bridge.map(PathBuf::as_path),
         );
 
+        refuse_hidden_program("claude", &config.containment, &sandbox, &config.binary)?;
+
         #[cfg(unix)]
         if let Some(shim_binary) = config.shim_binary.as_deref() {
             return self
@@ -508,6 +691,7 @@ impl ClaudeCli {
             identity: key.sample_session(binding.session_gen),
             model: Mutex::new(String::new()),
             external_session_id,
+            program: config.binary.clone(),
             transport: SessionTransport::Direct {
                 stdin: Arc::new(tokio::sync::Mutex::new(Some(stdin))),
                 child: Box::new(tokio::sync::Mutex::new(child)),
@@ -515,9 +699,10 @@ impl ClaudeCli {
             book: Mutex::new(TurnBook::default()),
             io_tasks: Mutex::new(Vec::new()),
             mode: Some(contained.mode),
+            last_words: watch::Sender::default(),
         });
         let reader = tokio::spawn(read_stream(session.clone(), stdout, self.observer.clone()));
-        let drain = tokio::spawn(drain_stderr(launch.external_session_id.clone(), stderr));
+        let drain = tokio::spawn(drain_stderr(session.clone(), stderr));
         session.io_tasks.lock().extend([reader, drain]);
         tracing::info!(
             agent_id = %key.agent_id,
@@ -570,7 +755,7 @@ impl ClaudeCli {
             stdio: akort_shim::StdioMode::Pipe,
             orphan_timeout: Some(akort_shim::DEFAULT_ORPHAN_TIMEOUT),
             ring_bytes: akort_shim::DEFAULT_RING_BYTES,
-            stderr_log: Some(stderr_log),
+            stderr_log: Some(stderr_log.clone()),
         };
         let sandbox = sandbox.with_supervisor(shim_cmd.argv());
         let io = SpawnIo {
@@ -611,8 +796,18 @@ impl ClaudeCli {
             Ok(connected) => connected,
             Err(error) => {
                 contained.kill_process_group();
-                let _ = contained.child.wait().await;
-                return Err(error);
+                let exited = contained.child.wait().await.is_ok();
+                return Err(match (exited, error) {
+                    (false, _) => PoolError::MayStillRun(Some(StrayProcess {
+                        pid,
+                        start_identity,
+                    })),
+                    (true, PoolError::Launch(_)) => PoolError::NeverRan(NotRun::ExitedUnready {
+                        adapter: "claude",
+                        log: stderr_log,
+                    }),
+                    (true, error) => error,
+                });
             }
         };
         let welcome_valid = welcome.version == akort_shim::PROTOCOL_VERSION
@@ -641,6 +836,7 @@ impl ClaudeCli {
             key,
             binding.session_gen,
             external_session_id,
+            self.config.binary.clone(),
             client,
             Some(contained.child),
             Some(contained.mode),
@@ -749,7 +945,7 @@ impl ClaudeCli {
             }
         }
 
-        if let Some(ShimExit::Exited { seq }) = observed_exit {
+        if let Some(ShimExit::Exited { seq, .. }) = observed_exit {
             // Unparked consumer tasks flush durably and send Ack; parked ones exited without acking.
             if was_parked {
                 let _ = shim.send_frame(&akort_shim::ClientFrame::Ack { seq }).await;
@@ -980,6 +1176,7 @@ impl RuntimeAdapter for ClaudeCli {
                     key,
                     binding.session_gen,
                     external_session_id,
+                    self.config.binary.clone(),
                     client,
                     None,
                     None,
@@ -1036,88 +1233,52 @@ impl RuntimeAdapter for ClaudeCli {
                 match &session.transport {
                     SessionTransport::Direct { stdin, .. } => {
                         let mut stdin = stdin.clone().lock_owned().await;
-                        {
-                            let mut book = session.book.lock();
-                            if let Some(accepted) = book.delivered.get(&attempt.intent_key) {
-                                return Ok(accepted.clone());
+                        match session.enqueue(&attempt) {
+                            Enqueued::Queued => {}
+                            Enqueued::Delivered(accepted) => return Ok(accepted),
+                            Enqueued::Unproven => {
+                                return Err(session
+                                    .unacknowledged(&attempt, "already written once")
+                                    .await);
                             }
-                            if let Some(reason) = &book.closed {
-                                return Err(PoolError::Launch(format!(
-                                    "claude: session closed: {reason}"
-                                )));
-                            }
-                            book.queue.push_back(Queued {
-                                attempt: attempt.clone(),
-                                cancel_requested: false,
-                                evidence: Evidence::default(),
-                                reported_models: Vec::new(),
-                            });
+                            Enqueued::Closed => return Err(session.unwritten(&attempt).await),
                         }
+                        let mut taken = 0;
                         let written = match stdin.as_mut() {
-                            Some(pipe) => write_line(pipe, &line).await,
+                            Some(pipe) => write_counted(pipe, &line, &mut taken).await,
                             None => Err(std::io::ErrorKind::BrokenPipe.into()),
                         };
-                        let mut book = session.book.lock();
                         match written {
-                            Ok(()) => {
-                                let accepted = TurnAccepted {
-                                    runtime_ack_id: runtime_ack_id(
-                                        &session.external_session_id,
-                                        &attempt.intent_key,
-                                    ),
-                                };
-                                book.delivered
-                                    .insert(attempt.intent_key.clone(), accepted.clone());
-                                Ok(accepted)
-                            }
-                            Err(error) => {
-                                book.queue.retain(|queued| {
-                                    queued.attempt.intent_key != attempt.intent_key
-                                });
-                                Err(PoolError::Launch(format!("claude: stdin write: {error}")))
-                            }
+                            Ok(()) => Ok(session.delivered(&attempt)),
+                            Err(_) if taken == 0 => Err(session.unwritten(&attempt).await),
+                            Err(error) => Err(session
+                                .unacknowledged(&attempt, &format!("stdin write: {error}"))
+                                .await),
                         }
                     }
                     #[cfg(unix)]
                     SessionTransport::Shim(shim) => {
                         shim.arm();
                         let _stdin_guard = shim.stdin_lock.clone().lock_owned().await;
-                        {
-                            let mut book = session.book.lock();
-                            if let Some(accepted) = book.delivered.get(&attempt.intent_key) {
-                                return Ok(accepted.clone());
+                        match session.enqueue(&attempt) {
+                            Enqueued::Queued => {}
+                            Enqueued::Delivered(accepted) => return Ok(accepted),
+                            Enqueued::Unproven => {
+                                return Err(session
+                                    .unacknowledged(&attempt, "already written once")
+                                    .await);
                             }
-                            if let Some(reason) = &book.closed {
-                                return Err(PoolError::Launch(format!(
-                                    "claude: session closed: {reason}"
-                                )));
-                            }
-                            book.queue.push_back(Queued {
-                                attempt: attempt.clone(),
-                                cancel_requested: false,
-                                evidence: Evidence::default(),
-                                reported_models: Vec::new(),
-                            });
+                            Enqueued::Closed => return Err(session.unwritten(&attempt).await),
                         }
                         let sent = shim.send_stdin(attempt.intent_key.clone(), line).await;
-                        let mut book = session.book.lock();
                         match sent {
-                            Ok(_duplicate) => {
-                                let accepted = TurnAccepted {
-                                    runtime_ack_id: runtime_ack_id(
-                                        &session.external_session_id,
-                                        &attempt.intent_key,
-                                    ),
-                                };
-                                book.delivered
-                                    .insert(attempt.intent_key.clone(), accepted.clone());
-                                Ok(accepted)
+                            Ok(_duplicate) => Ok(session.delivered(&attempt)),
+                            Err(unsent) if unsent.unwritten => {
+                                Err(session.unwritten(&attempt).await)
                             }
-                            Err(reason) => {
-                                book.queue.retain(|queued| {
-                                    queued.attempt.intent_key != attempt.intent_key
-                                });
-                                Err(PoolError::Launch(format!("claude: {reason}")))
+                            // The exit may be reported before the ack of a write claude already read.
+                            Err(unsent) => {
+                                Err(session.unacknowledged(&attempt, &unsent.reason).await)
                             }
                         }
                     }
@@ -1140,9 +1301,21 @@ impl RuntimeAdapter for ClaudeCli {
                     launch.external_session_id
                 ));
             };
-            match session.book.lock().delivered.get(intent_key) {
-                Some(accepted) => TurnReconcile::Accepted(accepted.clone()),
-                None => TurnReconcile::NotExecuted,
+            let started = async { session.not_started().await.is_none() };
+            {
+                let book = session.book.lock();
+                if let Some(accepted) = book.delivered.get(intent_key) {
+                    return TurnReconcile::Accepted(accepted.clone());
+                }
+                if !book.unproven.contains(intent_key) {
+                    return TurnReconcile::NotExecuted;
+                }
+            }
+            match started.await {
+                true => TurnReconcile::Unknown(
+                    "claude may have read the message: its write was never acknowledged".into(),
+                ),
+                false => TurnReconcile::NotExecuted,
             }
         })
     }
@@ -1257,19 +1430,8 @@ fn build_sandbox_spec(
         .with_extra_env(ENV_CLAUDE_CONFIG_DIR, claude_home.to_string_lossy())
 }
 
-/// Refusals no retry can fix (bad config, missing or unexecutable binary, no containment) vs transient failures.
 fn launch_error(error: ContainmentError) -> PoolError {
-    use std::io::ErrorKind::{NotFound, PermissionDenied};
-    let permanent = match &error {
-        ContainmentError::ContainmentUnavailable { .. } => true,
-        ContainmentError::Io(io) => matches!(io.kind(), NotFound | PermissionDenied),
-        _ => false,
-    };
-    let message = format!("claude: {error}");
-    match permanent {
-        true => PoolError::LaunchRefused(message),
-        false => PoolError::Launch(message),
-    }
+    contained_launch_error("claude", error)
 }
 
 fn launch_args(
@@ -1422,6 +1584,7 @@ fn build_shim_session(
     key: &SessionKey,
     session_gen: i64,
     external_session_id: String,
+    program: PathBuf,
     client: akort_shim::client::ShimClient,
     child: Option<Child>,
     mode: Option<ContainmentMode>,
@@ -1447,6 +1610,7 @@ fn build_shim_session(
         identity: key.sample_session(session_gen),
         model: Mutex::new(String::new()),
         external_session_id,
+        program,
         transport: SessionTransport::Shim(shim.clone()),
         book: Mutex::new(TurnBook {
             delivered,
@@ -1454,6 +1618,7 @@ fn build_shim_session(
         }),
         io_tasks: Mutex::new(Vec::new()),
         mode,
+        last_words: watch::Sender::default(),
     });
     // Dedicated reader task ensures `ShimReader::next` is never cancelled mid-frame by a `select!`.
     let pump = tokio::spawn(shim_frame_pump(reader, pending_stdin, exited_tx, stream_tx));
@@ -1506,9 +1671,12 @@ async fn shim_frame_pump(
                     })
                     .await;
             }
-            Ok(Some(akort_shim::ShimFrame::Exited { seq, exit: _ })) => {
+            Ok(Some(akort_shim::ShimFrame::Exited { seq, exit })) => {
                 pending_stdin.lock().close("claude exited");
-                exited.send_replace(Some(ShimExit::Exited { seq }));
+                exited.send_replace(Some(ShimExit::Exited {
+                    seq,
+                    code: exit.code,
+                }));
                 let _ = stream_tx.send(ShimStreamEvent::Exited { seq }).await;
                 break;
             }
@@ -1563,6 +1731,7 @@ async fn read_shim_stream(
                     if stdout_pending_start.is_none() {
                         stdout_pending_start = Some(seq);
                     }
+                    session.last_words.send_modify(|words| words.spoke = true);
                     stdout_buf.extend_from_slice(&bytes);
                     if more {
                         continue;
@@ -1628,6 +1797,7 @@ async fn read_shim_stream(
                         stderr = %redact_bearers(line),
                         "claude"
                     );
+                    session.note_stderr(line);
                     let safe_seq = safe_ack_seq(
                         max_completed_seq,
                         stdout_pending_start,
@@ -1653,23 +1823,11 @@ async fn read_shim_stream(
             }
         }
     };
-
-    let unsettled: Vec<_> = {
-        let mut book = session.book.lock();
-        book.closed = Some(reason.clone());
-        book.queue.drain(..).collect()
-    };
-    for queued in unsettled {
-        if let Some(observer) = &observer {
-            let outcome = match queued.cancel_requested {
-                true => TurnOutcome::Cancelled,
-                false => TurnOutcome::Failed(reason.clone()),
-            };
-            observer
-                .on_turn_settled(&session.agent_id, &queued.attempt, outcome)
-                .await;
-        }
-    }
+    session.last_words.send_modify(|words| {
+        words.stdout_ended = true;
+        words.stderr_ended = true;
+    });
+    session.close(reason, observer.as_deref()).await;
     if let Some(seq) = exited_seq {
         let flushed = match &observer {
             Some(observer) => observer.flush_durably().await,
@@ -1730,6 +1888,21 @@ async fn drain_io_tasks(session: &Session, grace: Duration) {
     }
 }
 
+/// [`write_line`] that reports in `taken` how many bytes the pipe took, also when it fails.
+async fn write_counted(
+    pipe: &mut ChildStdin,
+    line: &[u8],
+    taken: &mut usize,
+) -> std::io::Result<()> {
+    while *taken < line.len() {
+        match pipe.write(&line[*taken..]).await? {
+            0 => return Err(std::io::ErrorKind::WriteZero.into()),
+            written => *taken += written,
+        }
+    }
+    pipe.flush().await
+}
+
 async fn write_line(pipe: &mut ChildStdin, line: &[u8]) -> std::io::Result<()> {
     pipe.write_all(line).await?;
     pipe.flush().await
@@ -1761,16 +1934,22 @@ async fn send_interrupt(session: &Session) -> Result<(), PoolError> {
             shim.send_stdin(tag, line)
                 .await
                 .map(|_| ())
-                .map_err(|error| PoolError::Launch(format!("claude: interrupt: {error}")))
+                .map_err(|unsent| {
+                    PoolError::Launch(format!("claude: interrupt: {}", unsent.reason))
+                })
         }
     }
 }
 
-async fn drain_stderr(session: String, stderr: tokio::process::ChildStderr) {
+async fn drain_stderr(session: Arc<Session>, stderr: tokio::process::ChildStderr) {
     let mut lines = BufReader::new(stderr).lines();
     while let Ok(Some(line)) = lines.next_line().await {
-        tracing::debug!(%session, stderr = %redact_bearers(&line), "claude");
+        tracing::debug!(session = %session.external_session_id, stderr = %redact_bearers(&line), "claude");
+        session.note_stderr(&line);
     }
+    session
+        .last_words
+        .send_modify(|words| words.stderr_ended = true);
 }
 
 /// Parses claude's stream-json stdout in order, reporting each event for the turn claude is running.
@@ -1786,28 +1965,17 @@ async fn read_stream(
             Ok(None) => break "claude exited".to_owned(),
             Err(error) => break format!("claude stdout: {error}"),
         };
+        session.last_words.send_modify(|words| words.spoke = true);
         let Ok(event) = serde_json::from_str::<Value>(&line) else {
             tracing::debug!(session = %session.external_session_id, line = %redact_bearers(&line), "unparsed claude output");
             continue;
         };
         handle_event(&session, &event, observer.as_deref()).await;
     };
-    let unsettled: Vec<_> = {
-        let mut book = session.book.lock();
-        book.closed = Some(reason.clone());
-        book.queue.drain(..).collect()
-    };
-    for queued in unsettled {
-        if let Some(observer) = &observer {
-            let outcome = match queued.cancel_requested {
-                true => TurnOutcome::Cancelled,
-                false => TurnOutcome::Failed(reason.clone()),
-            };
-            observer
-                .on_turn_settled(&session.agent_id, &queued.attempt, outcome)
-                .await;
-        }
-    }
+    session
+        .last_words
+        .send_modify(|words| words.stdout_ended = true);
+    session.close(reason, observer.as_deref()).await;
 }
 
 async fn handle_event(session: &Session, event: &Value, observer: Option<&dyn TurnObserver>) {
@@ -2420,6 +2588,7 @@ mod tests {
             &key,
             1,
             "sess-f998".into(),
+            "claude".into(),
             client,
             None,
             None,
@@ -2450,7 +2619,7 @@ mod tests {
         .await
         .expect("send_stdin must not hang after reader exited")
         .unwrap_err();
-        assert!(direct_err.contains("closed"), "{direct_err}");
+        assert!(direct_err.unwritten, "{direct_err:?}");
 
         cli.sessions
             .lock()
@@ -2477,7 +2646,7 @@ mod tests {
             .await
             .expect("deliver_turn must fail fast instead of hanging")
             .unwrap_err();
-        assert!(matches!(err, PoolError::Launch(_)), "{err:?}");
+        assert!(matches!(err, PoolError::NeverRan(_)), "{err:?}");
         server.abort();
     }
 
@@ -2525,6 +2694,7 @@ mod tests {
             &key,
             1,
             "sess-abort".into(),
+            "claude".into(),
             client,
             None,
             None,
@@ -2560,7 +2730,7 @@ mod tests {
             .expect("in-flight send_stdin must wake on reader abort")
             .unwrap()
             .unwrap_err();
-        assert!(err.contains("exited") || err.contains("closed"), "{err}");
+        assert!(!err.unwritten, "{err:?}");
         assert!(shim.pending_stdin.lock().closed);
         server.abort();
     }
@@ -2787,7 +2957,7 @@ mod tests {
         let user = dir.0.join("home");
         let worktree = dir.0.join("w");
         let state_dir = dir.0.join("s");
-        let bin = dir.0.join("bin");
+        let bin = worktree.join("bin");
         for path in [&user, &worktree, &state_dir, &bin] {
             std::fs::create_dir_all(path).unwrap();
         }

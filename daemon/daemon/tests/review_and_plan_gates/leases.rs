@@ -3026,14 +3026,14 @@ mod scopes {
         use akort_daemon::containment::{
             ContainedChild, ContainmentError, ContainmentMode, ContainmentPolicy, SpawnIo,
             WorkerSandboxSpec, ensure_agent_socket_dir, launch_contained,
-            probe_containment_available,
+            probe_containment_available, spawn_contained,
         };
         use akort_daemon::harness::hibernation::{
             HibernationError, Hibernator, ResumeStep, WakeOutcome,
         };
         use akort_daemon::harness::memory::FakeSampler;
         use akort_daemon::harness::pool::{
-            FakeAdapter, LaunchContract, LaunchSpec, PoolError, Prepared, ReattachRefused,
+            FakeAdapter, LaunchContract, LaunchSpec, NotRun, PoolError, Prepared, ReattachRefused,
             Reattached, RuntimeAdapter, RuntimeClass, SessionBinding, SessionLaunch,
             TerminateOutcome,
         };
@@ -3132,6 +3132,8 @@ mod scopes {
             IgnoresJoin,
             /// Promises `Contained` and fails with no proof the launch never started.
             Ambiguous,
+            /// Promises `Contained`, joins, and is killed before bubblewrap releases its program.
+            DiesAfterJoin,
             /// Promises nothing (a shared or uncontained host): its tree runs outside any scope.
             Uncovered,
         }
@@ -3256,6 +3258,18 @@ mod scopes {
                 Ok(pid)
             }
 
+            fn die_after_join(&self, key: &SessionKey, spec: &LaunchSpec) -> PoolError {
+                let sock_dir = ensure_agent_socket_dir(&self.root.join("state"), &key.agent_id)
+                    .expect("socket dir");
+                let sandbox = WorkerSandboxSpec::new(&key.agent_id, self.worktree(), sock_dir)
+                    .with_scope_join(spec.scope_join.clone());
+                let policy = ContainmentPolicy::new();
+                let pending = spawn_contained(&policy, &sandbox, "true", &[""], SpawnIo::piped())
+                    .expect("joined");
+                drop(pending);
+                PoolError::NeverRan(NotRun::NotReady("claude"))
+            }
+
             fn spawn_outside(&self) -> u32 {
                 let child = tokio::process::Command::new("sleep")
                     .arg("300")
@@ -3326,6 +3340,7 @@ mod scopes {
                     let pid = match self.mode {
                         Mode::Contained | Mode::FallsBack => self.launch(key, spec)?,
                         Mode::IgnoresJoin | Mode::Uncovered => self.spawn_outside(),
+                        Mode::DiesAfterJoin => return Err(self.die_after_join(key, spec)),
                         Mode::Ambiguous => {
                             return Err(PoolError::Launch("exit status unknown".into()));
                         }
@@ -3544,6 +3559,32 @@ mod scopes {
             assert!(unjoined.reservations.is_empty() && unjoined.members.is_empty());
             assert!(unjoined.covered, "nothing ran, nothing escaped");
             assert!(recorded(&daemon, agent).await.is_none());
+            shutdown(daemon);
+        }
+
+        /// A launcher known dead after it joined, before its program was released, ran nothing: no hold.
+        #[tokio::test]
+        async fn a_launch_that_died_after_its_join_is_reverted() {
+            if !bwrap("a_launch_that_died_after_its_join_is_reverted") {
+                return;
+            }
+            let dir = TestDir::new("lease-scope-died-joined");
+            let fs = launch_cgroups(Procs::Accepts);
+            let daemon = open_seeded(&dir, clock());
+            let agent = "agent-died-joined";
+            let (lease_id, _, turn) = scoped_holder(&daemon, &fs, agent).await;
+            let adapter = ScopedAdapter::new("died-joined", Mode::DiesAfterJoin);
+
+            let failed = hibernator(&daemon, &fs, &adapter)
+                .launch_fresh(&session(agent), turn)
+                .await;
+            assert!(
+                matches!(&failed, Err(HibernationError::Pool(PoolError::NeverRan(_)))),
+                "{failed:?}"
+            );
+            assert_eq!(handle(&daemon, agent).await.state, HandleState::Closed);
+            let after = scope(&daemon, &lease_id);
+            assert!(after.reservations.is_empty() && after.members.is_empty());
             shutdown(daemon);
         }
 

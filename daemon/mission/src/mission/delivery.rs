@@ -2,6 +2,7 @@ use akort_proto::v1;
 use akort_proto::v1::{AgentState, IssueCode, SendDeliveryMode};
 use prost::Message;
 
+use super::auto_pin::{SendRoute, ensure_send_route, missing_reason, no_route};
 use super::citations::{
     decode_queued_attachments, encode_queued_attachments, format_turn_payload,
     from_queued_citations, next_ordinal, put_owner_item, read_queued_item_body,
@@ -12,11 +13,12 @@ use super::{
     ENVELOPE_FRESH_CONTEXT, ENVELOPE_PROMOTED_ITEM, MAX_QUEUE_PREVIEW, OUTBOX_KIND_SEND,
     OUTBOX_KIND_STEER, close_unsettled_sends, encode_intent, mission_of_agent, pause_phase,
     refresh_mission, repin_after_stop, require_current_turn, revision, send_intent_key,
-    set_agent_state, steer_intent_key, target, thread_agent, truncate_utf8, try_pin_migrated_route,
+    set_agent_state, steer_intent_key, target, thread_agent, truncate_utf8,
     unsettled_send_or_restart, with_envelope,
 };
 use crate::clock::ts;
-use crate::error::{Rejection, invalid, issue};
+use crate::error::{DaemonError, Rejection, invalid, issue, not_found};
+use crate::scheduler;
 use crate::state::{QueuedSendMeta, agent_state, ref_id};
 use crate::storage::{Accepted, Decision, Tx};
 
@@ -31,7 +33,9 @@ fn is_blocked(tx: &Tx, agent: &v1::Agent, agent_id: &str) -> Result<bool, Reject
         .values()
         .any(|w| w.parent_id == agent_id && w.wake_receipt.is_none());
     let busy = match agent_state(agent) {
-        Some(AgentState::Running | AgentState::NeedsYou | AgentState::Queued) => true,
+        // Running alone proves nothing: a resumed agent is Running with its turn already closed.
+        Some(AgentState::Running) => barrier || turn_open(tx, agent_id),
+        Some(AgentState::NeedsYou | AgentState::Queued) => true,
         Some(AgentState::Waiting) => barrier,
         _ => false,
     };
@@ -40,6 +44,14 @@ fn is_blocked(tx: &Tx, agent: &v1::Agent, agent_id: &str) -> Result<bool, Reject
         .values()
         .any(|i| i.thread_id == agent.thread_id && i.claim_id.is_none());
     Ok(busy || backlog || unsettled_send_or_restart(tx, agent_id)?)
+}
+
+/// The agent's current turn has not ended, whatever its state label says.
+fn turn_open(tx: &Tx, agent_id: &str) -> bool {
+    let agents = &tx.internal_ref().agents;
+    agents
+        .get(agent_id)
+        .is_none_or(|meta| meta.active_attempt.is_some() || !meta.turn_settled)
 }
 
 fn encode_meta(
@@ -133,6 +145,15 @@ pub fn send_with_attachments(
     let message = request.message_ref.clone().ok_or_else(invalid)?;
     let (agent, stored_target) = thread_agent(tx, target(&request.meta)?)?;
     let agent_id = ref_id(&agent.r#ref);
+    // A Steer joins a turn that already runs; every other mode may start one, so it needs a route first.
+    if mode != Some(SendDeliveryMode::Steer) {
+        match ensure_send_route(tx, &agent_id)? {
+            SendRoute::Pinned | SendRoute::Pending => {}
+            SendRoute::Installed => scheduler::on_route_landed(tx, &agent_id)?,
+            SendRoute::Missing(reason) => return Err(no_route(reason)),
+        }
+    }
+    let agent = tx.get::<v1::Agent>(&agent_id).cloned().unwrap_or(agent);
     match mode {
         None => {
             if is_blocked(tx, &agent, &agent_id)? {
@@ -146,13 +167,15 @@ pub fn send_with_attachments(
                 Some(message),
                 text,
                 attachments,
-                None,
-                true,
+                SendOrigin::Owner,
             )
         }
         Some(SendDeliveryMode::Auto) => {
             if is_blocked(tx, &agent, &agent_id)? {
-                enqueue_queued_send(tx, &agent, &stored_target, request, message, attachments)
+                let accepted =
+                    enqueue_queued_send(tx, &agent, &stored_target, request, message, attachments)?;
+                // An idle agent has no turn end to promote its queue.
+                promote_into(tx, &agent_id, accepted)
             } else {
                 let text = read_sealed_text(tx, &message, &stored_target)?;
                 dispatch_send_body(
@@ -162,28 +185,21 @@ pub fn send_with_attachments(
                     Some(message),
                     text,
                     attachments,
-                    None,
-                    true,
+                    SendOrigin::Owner,
                 )
             }
         }
         Some(SendDeliveryMode::Queue) => {
-            let mut accepted =
+            let accepted =
                 enqueue_queued_send(tx, &agent, &stored_target, request, message, attachments)?;
-            if promote_next_queued_send(tx, &agent_id, true)?
-                && let Some(ref_id_str) = accepted.result.as_ref().map(|r| r.id.clone())
-                && let Some(updated) = tx.get::<v1::QueueItem>(&ref_id_str)
-            {
-                accepted.revision = revision(&updated.r#ref);
-                accepted.result = updated.r#ref.clone();
-            }
-            Ok(accepted)
+            promote_into(tx, &agent_id, accepted)
         }
         Some(SendDeliveryMode::Steer) => {
             if request.fresh_context {
                 return Err(invalid());
             }
-            let is_running = agent_state(&agent) == Some(AgentState::Running);
+            let is_running =
+                agent_state(&agent) == Some(AgentState::Running) && turn_open(tx, &agent_id);
             if let Some(expected) = &request.expected_turn_id {
                 require_current_turn(tx, &agent, expected)?;
                 if !is_running {
@@ -215,6 +231,18 @@ pub fn send_with_attachments(
             dispatch_restart_send(tx, &agent, &stored_target, request, message, attachments)
         }
     }
+}
+
+/// Promotes the next queued item, then refreshes `accepted`: a promotion or a hold may have moved the item just queued.
+fn promote_into(tx: &mut Tx, agent_id: &str, mut accepted: Accepted) -> Decision {
+    promote_next_queued_send(tx, agent_id, true)?;
+    if let Some(ref_id_str) = accepted.result.as_ref().map(|r| r.id.clone())
+        && let Some(updated) = tx.get::<v1::QueueItem>(&ref_id_str)
+    {
+        accepted.revision = revision(&updated.r#ref);
+        accepted.result = updated.r#ref.clone();
+    }
+    Ok(accepted)
 }
 
 fn enqueue_queued_send(
@@ -254,6 +282,58 @@ fn enqueue_queued_send(
     Ok(Accepted::completed(1, result))
 }
 
+/// Whose text a dispatched turn runs; only an `Owner` Send's client receipt follows the turn.
+enum SendOrigin {
+    Owner,
+    Promoted(String),
+    /// The goal of the CreateMission in this tx, which has already settled the title.
+    Goal,
+}
+
+/// Runs a new mission's goal as its root agent's first owner turn. An error refuses the whole create.
+pub(super) fn dispatch_goal(
+    tx: &mut Tx,
+    agent_id: &str,
+    request: &v1::CreateMissionRequest,
+    goal: &str,
+) -> Result<(), Rejection> {
+    if let Some(route) = &request.initial_route {
+        scheduler::pin_initial_route(tx, agent_id, route)
+            .map_err(|rejection| explain_blocked(tx, agent_id, rejection))?;
+    } else if let SendRoute::Missing(reason) = ensure_send_route(tx, agent_id)? {
+        return Err(no_route(reason));
+    }
+    let agent = tx
+        .get::<v1::Agent>(agent_id)
+        .cloned()
+        .ok_or_else(not_found)?;
+    let send = v1::SendRequest {
+        meta: request.meta.clone(),
+        ..Default::default()
+    };
+    dispatch_send_body(
+        tx,
+        &agent,
+        &send,
+        None,
+        goal.to_owned(),
+        Vec::new(),
+        SendOrigin::Goal,
+    )
+    .map(drop)
+}
+
+/// A route that admits no account is refused with the Owner-facing reason.
+fn explain_blocked(tx: &Tx, agent_id: &str, rejection: Rejection) -> Rejection {
+    match rejection.code() {
+        Some(IssueCode::GateBlocked) => match missing_reason(tx, agent_id) {
+            Ok(reason) => rejection.with_reason(reason),
+            Err(unreadable) => unreadable,
+        },
+        _ => rejection,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn dispatch_send_body(
     tx: &mut Tx,
@@ -262,27 +342,18 @@ fn dispatch_send_body(
     message: Option<v1::Ref>,
     full_text: String,
     attachments: Vec<v1::Attachment>,
-    promoted_item_id: Option<String>,
-    reserve_title: bool,
+    origin: SendOrigin,
 ) -> Decision {
     let agent_id = ref_id(&agent.r#ref);
-    if agent.pin_ref.is_none()
-        && let Some(mig) =
-            crate::harness::session_store::read_migrated_thread_meta(tx.sql(), &agent_id)
-    {
-        try_pin_migrated_route(
-            tx,
-            &agent_id,
-            mig.source_provider.as_deref(),
-            mig.source_model.as_deref(),
-        );
-    }
-    let cmd_id = if promoted_item_id.is_some() {
-        format!("promote-{}", tx.next_id("send"))
-    } else {
+    let owner_id = |tx: &mut Tx| {
         tx.request_id
             .map(str::to_owned)
             .unwrap_or_else(|| tx.next_id("send"))
+    };
+    let cmd_id = match &origin {
+        SendOrigin::Owner => owner_id(tx),
+        SendOrigin::Promoted(_) => format!("promote-{}", tx.next_id("send")),
+        SendOrigin::Goal => format!("create-{}", owner_id(tx)),
     };
     if request.fresh_context {
         apply_fresh_context_in_tx(tx, agent, &cmd_id)?;
@@ -299,9 +370,13 @@ fn dispatch_send_body(
         attachments,
         request.citations.clone(),
     )?;
-    if reserve_title {
+    if matches!(origin, SendOrigin::Owner) {
         super::title::reserve_auto_title_in_tx(tx, &agent_id, result.as_ref(), &full_text);
     }
+    let promoted_item_id = match origin {
+        SendOrigin::Promoted(item_id) => Some(item_id),
+        SendOrigin::Owner | SendOrigin::Goal => None,
+    };
     let turn_gen = tx
         .internal_ref()
         .agents
@@ -368,7 +443,9 @@ fn dispatch_restart_send(
         .map(|m| (m.turn_id.clone(), m.active_attempt.is_some()))
         .unwrap_or_default();
     let state = agent_state(agent);
-    let active = matches!(state, Some(AgentState::Running | AgentState::NeedsYou)) || has_attempt;
+    let active = has_attempt
+        || state == Some(AgentState::NeedsYou)
+        || state == Some(AgentState::Running) && turn_open(tx, &agent_id);
     if active && !turn.is_empty() {
         return enqueue_steer(
             tx,
@@ -383,7 +460,8 @@ fn dispatch_restart_send(
     }
     close_unsettled_sends(tx, &agent_id, "restart")?;
     if state == Some(AgentState::Stopped) {
-        repin_after_stop(tx, &agent_id)?;
+        repin_after_stop(tx, &agent_id)
+            .map_err(|rejection| explain_blocked(tx, &agent_id, rejection))?;
         if let Some(m) = tx.internal().agents.get_mut(&agent_id) {
             m.explicit_stop = false;
             m.recovery_paused = false;
@@ -404,8 +482,7 @@ fn dispatch_restart_send(
         Some(message),
         full_text,
         attachments,
-        None,
-        true,
+        SendOrigin::Owner,
     )
 }
 
@@ -487,27 +564,133 @@ fn enqueue_steer(
     Ok(Accepted::intent(turn_gen, result))
 }
 
-fn hold_unreadable_queued_item(
-    tx: &mut Tx,
-    agent: &v1::Agent,
-    mut item: v1::QueueItem,
-) -> Result<(), Rejection> {
+fn hold_queued_item(tx: &mut Tx, mut item: v1::QueueItem) {
     let item_id = ref_id(&item.r#ref);
     let next_rev = revision(&item.r#ref) + 1;
     item.r#ref = Some(tx.make_ref("queue", &item_id, next_rev));
     item.held = true;
     item.claim_id = None;
     tx.put(item);
-    let agent_id = ref_id(&agent.r#ref);
-    let turn_id = tx
-        .internal_ref()
+}
+
+fn hold_unreadable_queued_item(tx: &mut Tx, agent: &v1::Agent, item: v1::QueueItem) {
+    let item_id = ref_id(&item.r#ref);
+    hold_queued_item(tx, item);
+    let marker_id = tx.next_id("marker");
+    let turn_id = current_turn(tx, &ref_id(&agent.r#ref));
+    let label = format!("queue_promote_failed:unreadable_body:{item_id}");
+    mark_queue_held(tx, agent, turn_id, marker_id, label);
+}
+
+/// The hold itself already shows in the queue, so a marker that cannot be written must not undo it.
+fn mark_queue_held(
+    tx: &mut Tx,
+    agent: &v1::Agent,
+    turn_id: String,
+    marker_id: String,
+    label: String,
+) {
+    if let Err(rejection) = put_marker(tx, agent, turn_id, marker_id, label) {
+        let thread_id = &agent.thread_id;
+        tracing::warn!(%thread_id, ?rejection, "queued Send held without its marker");
+    }
+}
+
+fn current_turn(tx: &Tx, agent_id: &str) -> String {
+    tx.internal_ref()
         .agents
-        .get(&agent_id)
+        .get(agent_id)
         .map(|m| m.turn_id.clone())
-        .unwrap_or_default();
+        .unwrap_or_default()
+}
+
+/// Tells the Owner, in the thread, that a Send they saw accepted never ran; `shown` replaces a reason in a provider's words.
+pub(super) fn mark_undelivered(
+    tx: &mut Tx,
+    agent_id: &str,
+    turn_id: &str,
+    intent_key: &str,
+    failure: &v1::Issue,
+    shown: Option<&str>,
+) -> Result<(), Rejection> {
+    let Some(agent) = tx.get::<v1::Agent>(agent_id).cloned() else {
+        return Ok(());
+    };
+    let provider_reason = failure
+        .provider
+        .as_ref()
+        .map(|provider| provider.reason_code.as_str())
+        .filter(|reason| !reason.is_empty());
+    let reason = match shown.or(provider_reason) {
+        Some(reason) => truncate_utf8(reason, MAX_UNDELIVERED_REASON),
+        None if failure.code == Some(IssueCode::StaleTurn as i32) => STALE_SEND_REASON,
+        None => "the daemon gave no reason.",
+    };
+    put_marker(
+        tx,
+        &agent,
+        turn_id.to_owned(),
+        format!("undelivered:{intent_key}"),
+        format!("Not delivered: {reason}"),
+    )
+}
+
+const ROUTING_FAILED_REASON: &str =
+    "The daemon could not choose an account for this thread. Send it again.";
+
+/// Tells the Owner, in the thread, that a runtime which may still run holds the thread's messages back.
+pub fn mark_held(tx: &mut Tx, agent_id: &str, reason: &str) -> Result<(), Rejection> {
+    let Some(agent) = tx.get::<v1::Agent>(agent_id).cloned() else {
+        return Ok(());
+    };
+    let marker_id = tx.next_id("marker");
+    let turn_id = current_turn(tx, agent_id);
+    let reason = truncate_utf8(reason, MAX_UNDELIVERED_REASON);
+    put_marker(
+        tx,
+        &agent,
+        turn_id,
+        marker_id,
+        format!(
+            "Not delivered yet: {reason}. The agent may still be running. Stop it, resume it, then send again."
+        ),
+    )
+}
+
+/// Tells the Owner, in the thread, that a message's turn ended before the agent wrote anything.
+pub fn mark_unanswered(
+    tx: &mut Tx,
+    agent_id: &str,
+    turn_id: &str,
+    reason: &str,
+) -> Result<(), Rejection> {
+    let Some(agent) = tx.get::<v1::Agent>(agent_id).cloned() else {
+        return Ok(());
+    };
+    let marker_id = tx.next_id("marker");
+    let reason = truncate_utf8(reason, MAX_UNDELIVERED_REASON);
+    put_marker(
+        tx,
+        &agent,
+        turn_id.to_owned(),
+        marker_id,
+        format!("Not answered: {reason}"),
+    )
+}
+
+const MAX_UNDELIVERED_REASON: usize = 512;
+const STALE_SEND_REASON: &str =
+    "The thread moved on to another turn or account before this message started. Send it again.";
+
+fn put_marker(
+    tx: &mut Tx,
+    agent: &v1::Agent,
+    turn_id: String,
+    marker_id: String,
+    label: String,
+) -> Result<(), Rejection> {
     let ordinal = next_ordinal(tx, &agent.thread_id)?;
     let transcript_id = tx.next_id("transcript");
-    let marker_id = tx.next_id("marker");
     tx.put(v1::TranscriptItem {
         r#ref: Some(tx.make_ref("transcript", &transcript_id, 1)),
         thread_id: agent.thread_id.clone(),
@@ -517,7 +700,7 @@ fn hold_unreadable_queued_item(
         occurred_at: Some(ts(tx.now)),
         body: Some(v1::transcript_item::Body::Marker(v1::MarkerNotice {
             marker_id,
-            label: format!("queue_promote_failed:unreadable_body:{item_id}"),
+            label,
         })),
         attachments: Vec::new(),
         citations: Vec::new(),
@@ -541,7 +724,7 @@ pub(crate) fn promote_one_queued_item(
     let full_text = match read_queued_item_body(tx, agent, &item, strict_body) {
         Ok(text) => text,
         Err(_) => {
-            hold_unreadable_queued_item(tx, agent, item)?;
+            hold_unreadable_queued_item(tx, agent, item);
             return Ok(false);
         }
     };
@@ -561,8 +744,7 @@ pub(crate) fn promote_one_queued_item(
         item.message_ref,
         full_text,
         attachments,
-        Some(item_id),
-        false,
+        SendOrigin::Promoted(item_id),
     )?;
     Ok(true)
 }
@@ -583,8 +765,10 @@ pub(crate) fn promote_next_queued_send(
         state,
         Some(AgentState::Done | AgentState::Failed | AgentState::Stopped)
     );
-    let idle_mismatch =
-        require_waiting && (state != Some(AgentState::Waiting) || meta.active_attempt.is_some());
+    // A Running agent whose turn is settled (checked below) is as idle as a Waiting one.
+    let idle_mismatch = require_waiting
+        && (!matches!(state, Some(AgentState::Waiting | AgentState::Running))
+            || meta.active_attempt.is_some());
     let paused = mission_of_agent(tx.state(), agent_id)
         .and_then(|mid| tx.get::<v1::Mission>(&mid))
         .is_some_and(|m| pause_phase(m) != v1::PausePhase::Live);
@@ -621,6 +805,31 @@ pub(crate) fn promote_next_queued_send(
         return Ok(false);
     }
     candidates.sort_by(|a, b| a.order_key.cmp(&b.order_key));
+    // Never an error: this runs inside a resume, a settle or an edit, which must stand.
+    let route = tx
+        .savepoint(|tx| ensure_send_route(tx, agent_id).map_err(DaemonError::from))
+        .map_err(|_| issue(IssueCode::Unsupported))?
+        .unwrap_or_else(|error| {
+            tracing::error!(%agent_id, %error, "routing a queued Send failed");
+            SendRoute::Missing(ROUTING_FAILED_REASON)
+        });
+    match route {
+        SendRoute::Pinned | SendRoute::Installed => {}
+        // A re-pin carries Sends that are already in the outbox, not queue items.
+        SendRoute::Pending if meta.awaiting_repin => {}
+        // The owner decision or the scheduler that pins the agent promotes its queue itself.
+        SendRoute::Pending => return Ok(false),
+        SendRoute::Missing(reason) => {
+            tracing::warn!(%agent_id, reason, "queued Sends held: the agent has no route");
+            for item in candidates {
+                hold_queued_item(tx, item);
+            }
+            let marker_id = tx.next_id("marker");
+            let label = format!("Not delivered: {reason}");
+            mark_queue_held(tx, &agent, meta.turn_id, marker_id, label);
+            return Ok(false);
+        }
+    }
     for item in candidates {
         let strict = tx
             .internal_ref()

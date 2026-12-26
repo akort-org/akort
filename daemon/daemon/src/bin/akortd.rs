@@ -2249,15 +2249,15 @@ async fn run(
         mcp_gateway.clone(),
         Some(egress_policy(&args.egress_trusted)),
     );
-    let endpoints = akort_daemon::routing::endpoints::RouteEndpoints::new(
+    let endpoints = Arc::new(akort_daemon::routing::endpoints::RouteEndpoints::new(
         daemon.clone(),
         args.route_endpoints.clone(),
         turn_ledger.clone(),
-    );
+    ));
     let adapters = providers.runtimes(&RuntimeWiring {
         host: Arc::new(akort_daemon::process::ProcfsHost),
         observer: Some(turn_observer),
-        endpoints: Some(Arc::new(endpoints)),
+        endpoints: Some(endpoints.clone()),
     });
     let adapters = wrap_adapters_with_agent_sockets(adapters, &agent_sockets);
     tracing::info!(
@@ -2285,7 +2285,7 @@ async fn run(
             std::sync::Arc::new(akort_daemon::process::ProcfsHost),
         )
         .with_registry(&adapters)
-        .with_providers(providers)
+        .with_providers(providers.clone())
         .with_launch_specs(workspaces.clone())
         .with_token_authority(mcp_authority.clone())
         .with_scope_fs(scopes.clone())
@@ -2299,6 +2299,7 @@ async fn run(
         .map(|(_, bound)| format!(" listen_tls={bound}"))
         .unwrap_or_default();
     let mut mesh_lanes = None;
+    let mut harness_sync = None;
     let boot = async {
         let recovered_moves = akort_daemon::routing::accounts::recover_moves_async(&daemon)
             .await
@@ -2339,6 +2340,16 @@ async fn run(
                 .await
                 .map_err(|error| format!("forge token provisioning failed: {error}"))?;
         }
+        harness_sync = Some(
+            akort_daemon::harness::discovery::start_harness_sync(
+                daemon.clone(),
+                providers,
+                Arc::new(akort_daemon::process::ProcfsHost),
+                endpoints,
+            )
+            .await
+            .map_err(|error| format!("harness catalogue sync failed: {error}"))?,
+        );
         // The last gate: any earlier boot failure leaves no dispatcher running; Mode 2's failure stops it via shutdown.
         if args.mesh_lanes {
             use akort_daemon::mesh::dispatch::{MeshLanesConfig, boot_mesh_lanes};
@@ -2383,6 +2394,9 @@ async fn run(
         Ok(mode2) => mode2,
         Err(message) => {
             drop(sockets);
+            if let Some(harness_sync) = harness_sync {
+                harness_sync.stop().await;
+            }
             drain_boot_failure(
                 &daemon,
                 &hibernator,
@@ -2631,6 +2645,9 @@ async fn run(
 
     supervisor.abort();
     mcp_drain_consumer.stop().await;
+    if let Some(harness_sync) = harness_sync {
+        harness_sync.stop().await;
+    }
     let _ = hibernation_task.await;
     // Drained: an activation now records its resume list on the live Store, then asks for the release.
     update_runtime.drained.send_replace(true);

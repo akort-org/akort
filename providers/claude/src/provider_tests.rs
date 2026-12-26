@@ -171,9 +171,14 @@ fn an_account_file_left_by_someone_else_adds_nothing() {
 
 #[test]
 fn settings_reach_the_launch_config() {
-    let ClaudeProvider { config, login } = ClaudeProvider::new(&settings());
+    let ClaudeProvider {
+        config,
+        login,
+        models,
+    } = ClaudeProvider::new(&settings());
     assert_eq!(config.binary, PathBuf::from("/bin/own"));
     assert_eq!(login.binary, config.binary);
+    assert_eq!(models.cli.binary, config.binary);
     assert_eq!(config.state_dir, Some(PathBuf::from("/state")));
     assert_eq!(config.mcp_bridge, settings().mcp_bridge);
     assert_eq!(config.bridge_path, Some(PathBuf::from("/bin/bridge")));

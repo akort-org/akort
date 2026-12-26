@@ -85,8 +85,8 @@ pub(crate) struct StoredReceipt {
 pub(crate) struct UnackedSend {
     /// The turn the Send starts once acked.
     pub turn: String,
-    /// Key of its stored receipt, failed if Stop or Restart cancels the Send.
-    pub receipt_key: String,
+    /// Its stored receipt, failed if Stop or Restart cancels the Send; none for a goal, whose create is complete.
+    pub receipt_key: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]

@@ -30,7 +30,8 @@ pub fn try_pin_migrated_route(
     preferred_provider: Option<&str>,
     preferred_model: Option<&str>,
 ) -> bool {
-    super::try_pin_migrated_route(tx, agent_id, preferred_provider, preferred_model)
+    super::pin_best_route(tx, agent_id, preferred_provider, preferred_model)
+        .expect("the ledger is readable")
 }
 
 #[doc(hidden)]

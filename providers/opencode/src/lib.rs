@@ -1,5 +1,8 @@
 //! `opencode serve` v2 HTTP: one reconnectable host per account (per agent when contained) multiplexing its sessions.
 
+mod models;
+#[cfg(all(test, unix))]
+mod models_tests;
 pub mod provider;
 
 use std::collections::{BTreeMap, VecDeque};
@@ -38,11 +41,12 @@ use akort_providers::failure::{Failure, provider_signal, wait_ms};
 use akort_providers::launch_env::{ENV_FOLDERS_MANIFEST, launch_folder_env};
 use akort_providers::pool::role_is_read_only;
 use akort_providers::pool::{
-    CancelOutcome, HandoffReplay, LaunchSpec, PoolError, Prepared, ReattachRefused, Reattached,
-    RuntimeAdapter, RuntimeClass, SessionBinding, SessionKey, SessionLaunch, TerminateOutcome,
-    ToolCallEvent, TurnAccepted, TurnAttempt, TurnObserver, TurnOutcome, TurnReconcile,
-    TurnRequest, terminate_verified,
+    CancelOutcome, HandoffReplay, LaunchSpec, NotRun, PoolError, Prepared, ReattachRefused,
+    Reattached, RuntimeAdapter, RuntimeClass, SessionBinding, SessionKey, SessionLaunch,
+    StrayProcess, TerminateOutcome, ToolCallEvent, TurnAccepted, TurnAttempt, TurnObserver,
+    TurnOutcome, TurnReconcile, TurnRequest, terminate_verified,
 };
+use akort_providers::sandbox_launch::{contained_launch_error, refuse_hidden_program};
 use akort_providers::shared_host::{
     DurableBinding, HostBinding, HostInstance, HostLauncher, HostLookup, HostProof,
     SharedHostSupervisor, StartedHost, UnbindProof, terminate_detached,
@@ -310,7 +314,7 @@ impl ProcessServe {
     ) -> Result<WorkerSandboxSpec, PoolError> {
         let config = &self.config;
         let sock_dir = ensure_agent_socket_dir(config.daemon_state_dir(), serve.agent_id)
-            .map_err(contained_launch_error)?;
+            .map_err(launch_error)?;
         let mut sandbox = WorkerSandboxSpec::new(serve.agent_id, serve.worktree, &sock_dir)
             .with_allow_uncontained_local_workers(
                 config.containment.allow_uncontained_local_workers,
@@ -448,21 +452,27 @@ impl ProcessServe {
             stdout: log.into(),
             stderr: log_err.into(),
         };
+        refuse_hidden_program("opencode", &config.containment, &sandbox, &program)?;
         let launched = spawn_contained(&config.containment, &sandbox, &program, &args, io)
-            .map_err(contained_launch_error)?
+            .map_err(launch_error)?
             .ready_async()
             .await
-            .map_err(contained_launch_error)?;
+            .map_err(launch_error)?;
+        let identity = launched.child.id().and_then(|pid| self.identify(pid));
+        if control_sock.is_some() && identity.is_none() {
+            launched.kill_process_group();
+        }
         let mut child = launched.child;
-        let identity = child.id().and_then(|pid| self.identify(pid));
         let listener = match (control_sock, identity) {
             (None, pid) => ServeListener::Tcp { pid },
             (Some(control_sock), Some(pid)) => ServeListener::Unix { control_sock, pid },
             (Some(_), None) => {
-                let _ = child.start_kill();
-                return Err(PoolError::Launch(
-                    "opencode: contained host has no verifiable identity".into(),
-                ));
+                return Err(match child.wait().await {
+                    Ok(_) => PoolError::Launch(
+                        "opencode: contained host has no verifiable identity".into(),
+                    ),
+                    Err(_) => PoolError::MayStillRun(None),
+                });
             }
         };
         tokio::spawn(async move {
@@ -520,19 +530,8 @@ fn resolve_program(program: &Path) -> Result<PathBuf, PoolError> {
         .map_err(|err| launch_io_error(format!("spawning {found:?}"), &err))
 }
 
-/// Refusals no retry can fix (bad config, missing or unexecutable binary, no containment) vs transient failures.
-fn contained_launch_error(error: ContainmentError) -> PoolError {
-    use std::io::ErrorKind::{NotFound, PermissionDenied};
-    let permanent = match &error {
-        ContainmentError::ContainmentUnavailable { .. } => true,
-        ContainmentError::Io(io) => matches!(io.kind(), NotFound | PermissionDenied),
-        _ => false,
-    };
-    let message = format!("opencode: {error}");
-    match permanent {
-        true => PoolError::LaunchRefused(message),
-        false => PoolError::Launch(message),
-    }
+fn launch_error(error: ContainmentError) -> PoolError {
+    contained_launch_error("opencode", error)
 }
 
 impl ServeBackend for ProcessServe {
@@ -566,7 +565,7 @@ impl ServeBackend for ProcessServe {
                 return self.launch(serve, None).await;
             }
             let socket_dir = ensure_agent_home_dir(self.config.daemon_state_dir(), serve.agent_id)
-                .map_err(contained_launch_error)?
+                .map_err(launch_error)?
                 .join("oc")
                 .join(instance_dir_name(serve.instance_id));
             create_private_dir(&socket_dir)?;
@@ -877,9 +876,14 @@ impl HttpReply {
         self.classified(what, PoolError::Launch)
     }
 
-    /// Like [`Self::ok`] for session launch RPCs, where a 4xx is a permanent launch refusal.
+    /// Like [`Self::ok`] for session launch RPCs, where a 4xx is a permanent launch refusal the thread quotes, so without its body.
     fn launch_ok(self, what: &str) -> Result<Value, PoolError> {
+        let answered = format!("{what}: HTTP {}", self.status);
         self.classified(what, PoolError::LaunchRefused)
+            .map_err(|error| match error {
+                PoolError::LaunchRefused(_) => PoolError::LaunchRefused(answered),
+                error => error,
+            })
     }
 
     /// Like [`Self::ok`] for turn-time RPCs, where a 4xx is a permanent turn rejection.
@@ -1328,16 +1332,14 @@ impl OpenCodeLauncher {
         Ok(())
     }
 
-    /// Waits for the new host to answer `/api/info`, backing off between connection attempts.
+    /// Waits for the new host to answer `/api/info`, backing off between connection attempts. A host that only seems
+    /// gone is `NeverRan` too, so the caller must prove its exit before it passes that on.
     async fn await_ready(&self, host: &mut OpenCodeHost) -> Result<(), PoolError> {
         let deadline = Instant::now() + self.config.startup_timeout;
         let mut backoff = Duration::from_millis(25);
         loop {
             if matches!(host.endpoint, Endpoint::Unix(_)) && !self.backend.is_alive(&host.pid) {
-                return Err(PoolError::Launch(format!(
-                    "opencode serve exited before it was ready; see {}",
-                    host.dir.join("serve.log").display()
-                )));
+                return Err(PoolError::NeverRan(NotRun::NotReady("opencode")));
             }
             match self.identify(host).await {
                 Ok(()) => return Ok(()),
@@ -1473,11 +1475,18 @@ impl OpenCodeLauncher {
             self.await_ready(&mut host).await
         };
         if let Err(err) = ready.await {
-            if let Some(pid) = &spawned
-                && let Err(stop) = self.backend.stop(pid).await
-            {
+            let stopped = match &spawned {
+                Some(pid) => self.backend.stop(pid).await,
+                None => Err(PoolError::Unverified(
+                    "opencode: host has no identity".into(),
+                )),
+            };
+            if let Err(stop) = stopped {
                 tracing::warn!(%stop, "an opencode host that never got ready may still run");
-                return Err(err);
+                return Err(PoolError::MayStillRun(spawned.map(|pid| StrayProcess {
+                    pid: pid.pid,
+                    start_identity: pid.start_identity,
+                })));
             }
             remove_instance(&dir, host.socket_dir.as_deref());
             return Err(err);
@@ -1568,9 +1577,7 @@ impl HostLauncher for OpenCodeLauncher {
                 })?;
                 let home = std::fs::canonicalize(self.config.daemon_state_dir())
                     .map_err(|err| PoolError::Launch(format!("daemon state dir: {err}")))
-                    .and_then(|state| {
-                        agent_home_dir(&state, agent_id).map_err(contained_launch_error)
-                    })?;
+                    .and_then(|state| agent_home_dir(&state, agent_id).map_err(launch_error))?;
                 if !sock.starts_with(&home) {
                     return Err(PoolError::Launch(format!(
                         "control socket {} is not in agent {agent_id}'s home",
@@ -3044,6 +3051,108 @@ mod tests {
         assert_eq!(backend.0.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert!(dir.exists(), "an unproven host keeps its instance dir");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A contained host that is not seen alive; `exits` is whether its stop proves it gone.
+    struct SilentBackend {
+        exits: bool,
+    }
+
+    impl ServeBackend for SilentBackend {
+        fn start<'a>(
+            &'a self,
+            _: &'a Path,
+            _: u16,
+            _: &'a str,
+            _: &'a BTreeMap<String, String>,
+        ) -> Io<'a, Result<(), PoolError>> {
+            Box::pin(async { Err(PoolError::Launch("unused".into())) })
+        }
+
+        fn uses_contained_launch(&self) -> bool {
+            true
+        }
+
+        fn start_for_agent<'a>(
+            &'a self,
+            serve: &'a AgentServe<'a>,
+        ) -> Io<'a, Result<ServeListener, PoolError>> {
+            let control_sock = serve.workdir.join("sock").join(CONTROL_SOCKET_FILE);
+            Box::pin(async {
+                Ok(ServeListener::Unix {
+                    control_sock,
+                    pid: HostPid {
+                        pid: 4242,
+                        start_identity: "boot:1".into(),
+                    },
+                })
+            })
+        }
+
+        fn identify(&self, _: u32) -> Option<HostPid> {
+            None
+        }
+
+        fn is_alive(&self, _: &HostPid) -> bool {
+            false
+        }
+
+        fn stop<'a>(&'a self, _: &'a HostPid) -> Io<'a, Result<(), PoolError>> {
+            Box::pin(async {
+                match self.exits {
+                    true => Ok(()),
+                    false => Err(PoolError::Unverified("liveness unknown".into())),
+                }
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_host_that_never_got_ready_is_over_only_once_its_exit_is_proven() {
+        let stray = PoolError::MayStillRun(Some(StrayProcess {
+            pid: 4242,
+            start_identity: "boot:1".into(),
+        }));
+        let gone = PoolError::NeverRan(NotRun::NotReady("opencode"));
+        for (exits, expected) in [(false, stray), (true, gone)] {
+            let state_dir =
+                std::env::temp_dir().join(format!("akort-opencode-{}", uuid::Uuid::now_v7()));
+            let config = OpenCodeConfig {
+                state_dir: state_dir.clone(),
+                ..OpenCodeConfig::default()
+            };
+            let launcher = OpenCodeLauncher::new(config, Arc::new(SilentBackend { exits }));
+            let agent = AgentHost {
+                account_key: "acct".into(),
+                agent_id: "agent".into(),
+                worktree: state_dir.clone(),
+                mcp_endpoint: None,
+                role: None,
+                folder_env: BTreeMap::new(),
+            };
+            let failed = launcher.start_contained(&agent, "instance").await.err();
+            assert_eq!(failed, Some(expected));
+            assert_eq!(
+                state_dir.join("instance").exists(),
+                !exits,
+                "a host that may run keeps its records"
+            );
+            let _ = std::fs::remove_dir_all(&state_dir);
+        }
+    }
+
+    #[test]
+    fn a_launch_refusal_names_the_status_and_never_the_body() {
+        let reply = HttpReply {
+            status: StatusCode::BAD_REQUEST,
+            body: Bytes::from_static(b"bad key sk-secret"),
+        };
+        assert_eq!(
+            reply.launch_ok("create session"),
+            Err(PoolError::LaunchRefused(
+                "create session: HTTP 400 Bad Request".into()
+            ))
+        );
     }
 
     #[tokio::test]

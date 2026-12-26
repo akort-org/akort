@@ -2,12 +2,12 @@
 
 pub use akort_providers::pool::{
     CancelOutcome, ENV_AGENT_ROLE, FakeAdapter, FakeCall, HandoffReplay, HarnessPool,
-    LaunchContract, LaunchSpec, PoolError, Prepared, ProbeOutcome, ProbeTarget, QuotaWindowSample,
-    ReattachRefused, Reattached, ReplayMessage, ReplayRole, RuntimeAdapter, RuntimeClass,
-    SessionBinding, SessionKey, SessionLaunch, TerminateOutcome, ToolCallEvent, TurnAccepted,
-    TurnAttempt, TurnObserver, TurnOutcome, TurnReconcile, TurnRequest, WarmSession, bearer_spans,
-    is_bearer_char, new_bind_token, process_group_token, redact_bearers, role_is_read_only,
-    terminate_verified,
+    LaunchContract, LaunchSpec, NotRun, PoolError, Prepared, ProbeOutcome, ProbeTarget,
+    QuotaWindowSample, ReattachRefused, Reattached, ReplayMessage, ReplayRole, RuntimeAdapter,
+    RuntimeClass, SessionBinding, SessionKey, SessionLaunch, StrayProcess, TerminateOutcome,
+    ToolCallEvent, TurnAccepted, TurnAttempt, TurnObserver, TurnOutcome, TurnReconcile,
+    TurnRequest, WarmSession, bearer_spans, is_bearer_char, new_bind_token, process_group_token,
+    redact_bearers, role_is_read_only, terminate_verified,
 };
 
 pub use super::adapters::{

@@ -14,6 +14,9 @@ pub struct McpServerDrainEvent {
     pub revision: u64,
 }
 
+/// An owner's model listing of one harness; the harness sync service settles it.
+pub const OUTBOX_KIND_DISCOVER_MODELS: &str = "discover_models";
+
 pub const OUTBOX_KIND_STEER: &str = "steer_agent";
 pub const OUTBOX_KIND_RESTART_AGENT: &str = "restart_agent";
 pub const OUTBOX_KIND_SEND: &str = "send_agent";

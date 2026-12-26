@@ -14,7 +14,8 @@ use akort_proto::v1::CapabilitySupport;
 use super::*;
 use crate::pool::{LaunchSpec, ReattachRefused, Reattached, RuntimeClass, TerminateOutcome};
 use crate::provider::{
-    AuthImport, BrowserLogin, EndpointProvider, IdentityExtractor, Lifecycle, ProviderUnavailable,
+    AuthImport, BrowserLogin, DiscoveryError, DiscoveryRequest, EndpointProvider,
+    IdentityExtractor, Lifecycle, ModelCatalog, ModelListing, ProviderUnavailable,
 };
 
 const HOME: HomeContract = HomeContract::Env("QUILL_HOME");
@@ -33,6 +34,7 @@ struct Fake {
     endpoint: bool,
     lifecycle: bool,
     held: Option<&'static str>,
+    preferred: &'static [&'static str],
     runtime_key: &'static str,
 }
 
@@ -64,6 +66,7 @@ fn fake(harness_key: &'static str, account_key: &'static str) -> Fake {
         endpoint: false,
         lifecycle: false,
         held: None,
+        preferred: &[],
         runtime_key: harness_key,
     }
 }
@@ -95,6 +98,21 @@ impl Provider for Fake {
     }
     fn held(&self) -> Option<&str> {
         self.held
+    }
+    fn models(&self) -> &dyn ModelCatalog {
+        self
+    }
+}
+
+impl ModelCatalog for Fake {
+    fn preferred(&self) -> &'static [&'static str] {
+        self.preferred
+    }
+    fn discover<'a>(
+        &'a self,
+        _: &'a DiscoveryRequest,
+    ) -> Io<'a, Result<ModelListing, DiscoveryError>> {
+        Box::pin(async { Err(DiscoveryError("fake".into())) })
     }
 }
 
@@ -313,6 +331,52 @@ fn a_held_provider_keeps_its_other_capabilities_and_needs_a_reason() {
         let refused = refusal(held_with(false, false, Some(reason)));
         assert_eq!(refused, Some(invalid), "{reason:?}");
     }
+}
+
+#[test]
+fn an_entry_carries_the_hold_and_the_preferred_models() {
+    let provider = Fake {
+        held: Some("no luck"),
+        preferred: &["best", "next"],
+        ..fake("quill", "quill")
+    };
+    let registry = registry(vec![provider, fake("sable", "sable")])
+        .ok()
+        .unwrap();
+    let [quill, sable] = registry.catalog().entries() else {
+        panic!("two providers, two entries");
+    };
+    assert_eq!(quill.held.as_deref(), Some("no luck"));
+    assert_eq!(quill.preferred_models, ["best", "next"]);
+    assert_eq!(sable.held, None);
+    assert!(sable.preferred_models.is_empty());
+}
+
+#[test]
+fn a_blank_preferred_model_is_refused() {
+    for preferred in [&[""][..], &["best", " \n"]] {
+        let provider = Fake {
+            preferred,
+            ..fake("quill", "quill")
+        };
+        let invalid = ProviderBuildError::InvalidMeta {
+            provider: "quill",
+            field: "preferred_models",
+        };
+        assert_eq!(refusal(provider), Some(invalid), "{preferred:?}");
+    }
+}
+
+#[test]
+fn a_table_listing_keeps_every_row_in_order_and_is_complete() {
+    let listing = ModelListing::from_table(&[("b", "Bee"), ("a", "Ay")]);
+    let rows: Vec<_> = listing
+        .models
+        .iter()
+        .map(|model| (model.model_key.as_str(), model.label.as_str()))
+        .collect();
+    assert_eq!(rows, [("b", "Bee"), ("a", "Ay")]);
+    assert!(listing.degraded.is_empty());
 }
 
 #[test]

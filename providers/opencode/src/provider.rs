@@ -10,10 +10,11 @@ use akort_proto::v1::CapabilitySupport::{Partial as P, Supported as S};
 use akort_providers::Observed;
 use akort_providers::pool::RuntimeAdapter;
 use akort_providers::provider::{
-    AuthImport, BrowserLogin, EndpointProvider, IdentityExtractor, Lifecycle, Provider,
-    ProviderSettings, RuntimeWiring,
+    AuthImport, BrowserLogin, EndpointProvider, IdentityExtractor, Lifecycle, ModelCatalog,
+    Provider, ProviderSettings, RuntimeWiring,
 };
 
+use crate::models::OpenCodeModels;
 use crate::{OpenCodeConfig, OpenCodeServe};
 
 pub static META: ProviderMeta = ProviderMeta {
@@ -54,6 +55,7 @@ const UNCOPYABLE: &str = "OpenCode logins only work inside OpenCode for now";
 
 pub struct OpenCodeProvider {
     config: OpenCodeConfig,
+    models: OpenCodeModels,
 }
 
 impl OpenCodeProvider {
@@ -78,7 +80,10 @@ impl OpenCodeProvider {
         if let Some(binary) = settings.binaries.get(META.harness_key) {
             config.binary = binary.clone();
         }
-        Self { config }
+        Self {
+            models: OpenCodeModels::new(config.binary.clone()),
+            config,
+        }
     }
 
     fn adapter(&self, wiring: &RuntimeWiring) -> OpenCodeServe {
@@ -122,6 +127,10 @@ impl Provider for OpenCodeProvider {
 
     fn held(&self) -> Option<&str> {
         None
+    }
+
+    fn models(&self) -> &dyn ModelCatalog {
+        &self.models
     }
 }
 
@@ -211,7 +220,7 @@ mod tests {
 
     #[test]
     fn settings_reach_the_launch_config() {
-        let OpenCodeProvider { config } = OpenCodeProvider::new(&settings());
+        let OpenCodeProvider { config, .. } = OpenCodeProvider::new(&settings());
         assert_eq!(config.binary, PathBuf::from("/bin/own"));
         assert_eq!(config.state_dir, PathBuf::from("/state/opencode"));
         assert_eq!(config.daemon_state_dir, Some(PathBuf::from("/state")));

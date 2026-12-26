@@ -11,8 +11,8 @@ use akort_daemon_kernel::Io;
 pub use akort_daemon_kernel::redact::{bearer_spans, is_bearer_char, redact_bearers};
 use akort_daemon_kernel::session::ProviderSignal;
 pub use akort_daemon_kernel::session::{
-    PoolError, Prepared, QuotaWindowSample, RuntimeClass, SessionBinding, SessionKey,
-    SessionLaunch, new_bind_token, process_group_token,
+    NotRun, PoolError, Prepared, QuotaWindowSample, RuntimeClass, SessionBinding, SessionKey,
+    SessionLaunch, StrayProcess, new_bind_token, process_group_token,
 };
 use akort_daemon_kernel::usage::{CommandSample, UsageSample};
 pub use akort_provider_types::launch::{
@@ -132,7 +132,10 @@ pub struct ToolCallEvent {
 pub enum TurnOutcome {
     Completed,
     Cancelled,
+    /// The provider's or runtime's own words, for diagnostics only.
     Failed(String),
+    /// The turn was handed over, but the program that should have read it never started.
+    NotRun(NotRun),
 }
 
 /// One user turn handed to a warm session.
@@ -547,6 +550,7 @@ struct FakeState {
     prepares: usize,
     prepare_failure: Option<PoolError>,
     launch_failure: Option<PoolError>,
+    delivery_failure: Option<PoolError>,
     reattach: Option<Result<Reattached, ReattachRefused>>,
     accepted: BTreeMap<String, TurnAccepted>,
     delivered: Vec<TurnRequest>,
@@ -578,6 +582,7 @@ impl FakeAdapter {
                 prepares: 0,
                 prepare_failure: None,
                 launch_failure: None,
+                delivery_failure: None,
                 reattach: None,
                 accepted: BTreeMap::new(),
                 delivered: Vec::new(),
@@ -659,6 +664,11 @@ impl FakeAdapter {
     /// The next `spawn` or `resume` fails with `error` without creating a session.
     pub fn fail_next_launch(&self, error: PoolError) {
         self.state.lock().launch_failure = Some(error);
+    }
+
+    /// The next `deliver_turn` fails with `error` and records nothing.
+    pub fn fail_next_delivery(&self, error: PoolError) {
+        self.state.lock().delivery_failure = Some(error);
     }
 
     /// Overrides `reattach`; unscripted, a multiplexed fake verifies the binding against its own live sessions.
@@ -893,6 +903,9 @@ impl RuntimeAdapter for FakeAdapter {
             let mut state = self.state.lock();
             if let Some(accepted) = state.accepted.get(&turn.attempt.intent_key) {
                 return Ok(accepted.clone());
+            }
+            if let Some(error) = state.delivery_failure.take() {
+                return Err(error);
             }
             if !state.live.contains_key(&launch.external_session_id) {
                 return Err(PoolError::Launch(format!(

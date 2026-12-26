@@ -6,7 +6,9 @@ use std::time::Duration;
 
 use parking_lot::Mutex;
 
-use crate::pool::{PoolError, ReattachRefused, SessionBinding, SessionLaunch, TerminateOutcome};
+use crate::pool::{
+    PoolError, ReattachRefused, SessionBinding, SessionLaunch, StrayProcess, TerminateOutcome,
+};
 use akort_daemon_containment::process::{Liveness, ProcessHost};
 use akort_daemon_kernel::Io;
 
@@ -408,6 +410,14 @@ pub struct HostProof {
 }
 
 impl HostProof {
+    /// What a failed launch leaves behind when this process cannot be proven gone.
+    pub fn stray(&self) -> StrayProcess {
+        StrayProcess {
+            pid: self.pid,
+            start_identity: self.start_identity.clone(),
+        }
+    }
+
     /// Whether the host process was seen exiting. Identity evidence (exited or pid reused) counts everywhere; on Linux a still-alive host is also watched through its pidfd for the grace period.
     pub async fn exited(&self) -> bool {
         match self.host.inspect(self.pid, &self.start_identity) {

@@ -102,6 +102,8 @@ fn entry(
         capabilities,
         home,
         endpoint,
+        held: None,
+        preferred_models: &[],
     }
 }
 

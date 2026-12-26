@@ -25,7 +25,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderValue};
+use http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE};
 use http::{Method, Request, StatusCode, Uri};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Incoming;
@@ -57,6 +57,9 @@ use akort_providers::pool::{
     TurnReconcile, TurnRequest, in_process_launch,
 };
 
+mod models;
+#[cfg(test)]
+mod models_tests;
 pub mod provider;
 mod route;
 
@@ -952,23 +955,12 @@ async fn post_completion(
         .header(ACCEPT, "text/event-stream")
         .body(Full::new(Bytes::from(body)))
         .map_err(|err| not_sent(PoolError::Launch(format!("building request: {err}"))))?;
-    if let Some(secret) = route
+    if let Some(value) = route
         .auth
-        .bearer()
+        .authorization()
         .await
         .map_err(|err| not_sent(PoolError::TurnRejected(err)))?
     {
-        let mut line = Zeroizing::new(String::with_capacity(secret.len() + 7));
-        line.push_str("Bearer ");
-        line.push_str(&secret);
-        drop(secret);
-        // hyper keeps its own copy of the header value, which cannot be zeroized.
-        let mut value = HeaderValue::from_str(&line).map_err(|_| {
-            not_sent(PoolError::TurnRejected(
-                "api key is not a valid header value".into(),
-            ))
-        })?;
-        value.set_sensitive(true);
         request.headers_mut().insert(AUTHORIZATION, value);
     }
     match tokio::time::timeout(timeout, client.request(request)).await {

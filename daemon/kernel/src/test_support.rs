@@ -71,6 +71,8 @@ pub fn two_made_up_providers() -> Arc<ProviderCatalog> {
         capabilities: ProviderCapabilities::from_hooks(true, true, true, false, true),
         home: HomeContract::Env("QUILL_HOME"),
         endpoint: None,
+        held: None,
+        preferred_models: &[],
     };
     let sable = CatalogEntry {
         meta: ProviderMeta {
@@ -95,6 +97,8 @@ pub fn two_made_up_providers() -> Arc<ProviderCatalog> {
         endpoint: Some(EndpointRules {
             accepts_stored_key: false,
         }),
+        held: None,
+        preferred_models: &[],
     };
     Arc::new(ProviderCatalog::new(vec![quill, sable]).expect("the made-up keys differ"))
 }

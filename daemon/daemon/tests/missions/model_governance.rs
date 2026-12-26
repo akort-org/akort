@@ -27,6 +27,7 @@ use akort_daemon::routing::governance::{
     GovernanceDecision, GovernanceError, GovernanceInput, LiveAccount, NO_REASONING_EFFORT,
     RejectReason, SpawnBypass,
 };
+use akort_daemon::scheduler::InFlight;
 use akort_daemon::state::{AccountEndpoint, AccountMeta, AgentMeta, SecretRef};
 use akort_daemon::storage::{
     IMPLICIT_MODEL_POLICY_REVISION, ResolvedSpawn, consume_model_approval, migrate_through,
@@ -3149,15 +3150,34 @@ async fn f523_full_account_with_no_window_still_delivers_its_existing_pin() {
         if let Some(meta) = tx.internal().accounts.get_mut("acct") {
             meta.aimd_window = 1;
             meta.aimd_capacity = 1;
-            meta.launches_in_window = 1;
         }
+        tx.put(v1::Agent {
+            r#ref: Some(tx.make_ref("agents", "busy", 1)),
+            thread_id: "thread-busy".into(),
+            state: Some(v1::AgentState::Running as i32),
+            ..Default::default()
+        });
+        tx.internal()
+            .agents
+            .insert("busy".into(), Default::default());
+        tx.put(v1::Pin {
+            r#ref: Some(tx.make_ref("pins", "busy", 1)),
+            agent_id: "busy".into(),
+            account_key: "acct".into(),
+            generation: 1,
+            ..Default::default()
+        });
+        let in_flight = InFlight::read(tx, "").expect("in flight");
+        assert_eq!(in_flight.on("acct"), 1);
+        let now = tx.now.timestamp_millis();
+        assert!(!akort_daemon::scheduler::account_admits(
+            tx.state(),
+            &in_flight,
+            "acct",
+            now
+        ));
     })
     .await;
-    let now = rig.daemon.now().timestamp_millis();
-    assert!(
-        !rig.daemon
-            .read(|state| akort_daemon::scheduler::account_admits(state, "acct", now))
-    );
     rig.dispatch_turn("intent-1", 1)
         .await
         .expect("existing pin delivers despite full slots and consumed launch window");

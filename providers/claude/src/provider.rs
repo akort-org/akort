@@ -15,10 +15,11 @@ use akort_providers::Observed;
 use akort_providers::cli_login::CliLogin;
 use akort_providers::pool::RuntimeAdapter;
 use akort_providers::provider::{
-    AuthImport, BrowserLogin, EndpointProvider, IdentityExtractor, Lifecycle, Provider,
-    ProviderSettings, RuntimeWiring,
+    AuthImport, BrowserLogin, EndpointProvider, IdentityExtractor, Lifecycle, ModelCatalog,
+    Provider, ProviderSettings, RuntimeWiring,
 };
 
+use crate::models::ClaudeModels;
 use crate::{ClaudeCli, ClaudeConfig, ENV_CLAUDE_CONFIG_DIR};
 
 #[path = "identity.rs"]
@@ -120,6 +121,7 @@ impl IdentityExtractor for LoginAccount {
 pub struct ClaudeProvider {
     config: ClaudeConfig,
     login: CliLogin,
+    models: ClaudeModels,
 }
 
 impl ClaudeProvider {
@@ -143,7 +145,11 @@ impl ClaudeProvider {
             binary: config.binary.clone(),
             search_path: settings.search_path.clone(),
         };
-        Self { config, login }
+        Self {
+            config,
+            models: ClaudeModels::new(login.clone()),
+            login,
+        }
     }
 
     fn adapter(&self, wiring: &RuntimeWiring) -> ClaudeCli {
@@ -186,6 +192,10 @@ impl Provider for ClaudeProvider {
 
     fn held(&self) -> Option<&str> {
         None
+    }
+
+    fn models(&self) -> &dyn ModelCatalog {
+        &self.models
     }
 }
 

@@ -303,7 +303,8 @@ async fn p1_2_p1_3_p1_4_idle_queue_unhold_strict_validation_and_steer_restore() 
             .await
             .unwrap()
             .settled,
-        1
+        2,
+        "the idle thread's promoted Send runs too"
     );
     assert_accepted(
         &send(
@@ -500,6 +501,7 @@ async fn p1_3_parked_flush_single_item_and_p1_4_unreadable_promotion_holds() {
     );
 
     let (m_bad, a_bad, t_bad) = mk_mission(&d, Some("Corrupt body"), "Active turn").await;
+    common::start_goal_turn(&d, &a_bad).await;
     let q_bad = send(
         &d,
         &tgt(&m_bad, &t_bad, &a_bad),

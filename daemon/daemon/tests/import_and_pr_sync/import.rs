@@ -4759,13 +4759,6 @@ INSERT INTO orchestration_v2_projection_messages VALUES
     .expect("rows");
     drop(conn);
 
-    let launches_before: std::collections::BTreeMap<String, u32> = daemon.read(|s| {
-        s.internal
-            .accounts
-            .iter()
-            .map(|(k, v)| (k.clone(), v.launches_in_window))
-            .collect()
-    });
     let route_events_before = daemon.read(|s| s.rows::<v1::RouteEvent>().len());
 
     let root = canonical(source.path());
@@ -4776,21 +4769,11 @@ INSERT INTO orchestration_v2_projection_messages VALUES
     let root_id = mission_root_id(&daemon, &mission_ref.id);
     let root_thread_id = format!("thread-{root_id}");
 
-    // Commit must not eagerly pin routes, consume AIMD launch windows, or enqueue slot reservations.
+    // Commit must not eagerly pin routes or enqueue slot reservations.
     daemon.read(|s| {
         assert!(
             s.get::<v1::Pin>(&root_id).is_none(),
             "migrated thread must not be eagerly pinned on commit"
-        );
-        let launches_after: std::collections::BTreeMap<String, u32> = s
-            .internal
-            .accounts
-            .iter()
-            .map(|(k, v)| (k.clone(), v.launches_in_window))
-            .collect();
-        assert_eq!(
-            launches_after, launches_before,
-            "commit must leave launches_in_window untouched"
         );
         assert_eq!(
             s.rows::<v1::RouteEvent>().len(),

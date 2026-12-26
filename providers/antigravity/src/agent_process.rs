@@ -1,10 +1,11 @@
 //! The process a host was started as. Under bubblewrap that is not the agent but its parent, which ends with it.
 
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use akort_daemon_containment::process::{Liveness, ProcessHost, ProcfsHost};
-use akort_providers::pool::PoolError;
+use akort_providers::pool::{NotRun, PoolError};
 use akort_providers::shared_host::HostProof;
 use tokio::process::{Child, Command};
 
@@ -26,6 +27,10 @@ pub(crate) struct AgentProcess {
     info: Option<InfoPipe>,
     /// The agent's pid and start identity, once known.
     agent: Option<(u32, String)>,
+    /// The pid bubblewrap named, also when its identity could not be read.
+    named: Option<u32>,
+    /// Bubblewrap did not answer in time, so an agent nobody named may exist.
+    unanswered: bool,
 }
 
 impl AgentProcess {
@@ -35,6 +40,8 @@ impl AgentProcess {
             wrapped: false,
             info: None,
             agent: None,
+            named: None,
+            unanswered: false,
         })
     }
 
@@ -58,6 +65,8 @@ impl AgentProcess {
             wrapped: true,
             info: Some(info.into()),
             agent: None,
+            named: None,
+            unanswered: false,
         })
     }
 
@@ -72,7 +81,10 @@ impl AgentProcess {
         let pid = match self.info.take() {
             Some(info) => tokio::time::timeout(timeout, wrapped_pid(info))
                 .await
-                .unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into()))
+                .unwrap_or_else(|_| {
+                    self.unanswered = true;
+                    Err(std::io::ErrorKind::TimedOut.into())
+                })
                 .map(Some)
                 .map_err(|error| {
                     PoolError::LaunchRefused(format!("acp: bubblewrap named no agent: {error}"))
@@ -85,21 +97,51 @@ impl AgentProcess {
             let _ = self.info.take();
             self.child.id()
         };
+        self.named = pid;
         self.agent = pid.and_then(|pid| Some((pid, ProcfsHost::start_identity(pid)?)));
         self.agent
             .clone()
             .ok_or_else(|| PoolError::Launch("acp: host has no start identity".into()))
     }
 
-    /// Kills a host that failed to start; a complaint of bubblewrap in `stderr` replaces `error`.
-    pub(crate) async fn abort(mut self, error: PoolError, stderr: &Path) -> PoolError {
+    /// Kills a host that failed to start; a complaint of bubblewrap in `stderr` replaces `error`, and an agent that
+    /// cannot be proven gone replaces both.
+    pub(crate) async fn abort(
+        mut self,
+        error: PoolError,
+        stderr: &Path,
+        host: Arc<dyn ProcessHost>,
+        grace: Duration,
+    ) -> PoolError {
         self.kill_all();
-        let _ = self.child.wait().await;
+        let reaped = self.child.wait().await.is_ok();
+        let proof = self.agent.take().map(|(pid, start_identity)| HostProof {
+            host,
+            pid,
+            start_identity,
+            grace,
+        });
+        let gone = match &proof {
+            _ if !self.wrapped => true,
+            Some(proof) => proof.exited().await,
+            None => {
+                !self.unanswered
+                    && self
+                        .named
+                        .is_none_or(|pid| ProcfsHost::start_identity(pid).is_none())
+            }
+        };
+        if !(reaped && gone) {
+            return PoolError::MayStillRun(proof.map(|proof| proof.stray()));
+        }
         match self.wrapped.then(|| bwrap_complaint(stderr)).flatten() {
             Some(reason) => PoolError::LaunchRefused(format!(
                 "acp: the agent could not be kept away from the keyring: {reason}"
             )),
-            None => error,
+            None => match error {
+                PoolError::Launch(_) => PoolError::NeverRan(NotRun::NotReady("the ACP agent")),
+                error => error,
+            },
         }
     }
 

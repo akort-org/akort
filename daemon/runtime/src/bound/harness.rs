@@ -2,10 +2,9 @@ use std::sync::Arc;
 
 use akort_proto::v1;
 use parking_lot::Mutex;
-use tonic::Status;
 
 use crate::daemon::AkortDaemon;
-use crate::harness::{ModelDiscovery, install_models, valid_identifier_key};
+use crate::harness::valid_identifier_key;
 use crate::mission::revision;
 use crate::role_config::{ROLE_CONFIG_META_PREFIX, RoleConfigOverride};
 use crate::session::StoreError;
@@ -38,25 +37,6 @@ pub async fn read_role_config(
     match raw {
         Some(text) => Ok(Some(serde_json::from_str(&text)?)),
         None => Ok(None),
-    }
-}
-
-impl AkortDaemon {
-    pub async fn run_discovery(
-        &self,
-        harness_key: &str,
-        host_environment_id: &str,
-        discovery: &dyn ModelDiscovery,
-    ) -> Result<v1::Harness, Status> {
-        let host = host_environment_id.to_owned();
-        let models = discovery
-            .discover(harness_key, &host)
-            .await
-            .map_err(|error| Status::unavailable(error.reason_code))?;
-        let key = harness_key.to_owned();
-        self.host(move |tx| install_models(tx, &key, &host, &models))
-            .await?
-            .map_err(|_| Status::not_found("harness"))
     }
 }
 

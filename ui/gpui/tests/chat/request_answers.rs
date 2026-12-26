@@ -168,7 +168,7 @@ impl Form {
 fn a_refused_custom_answer_keeps_its_text_and_says_why(cx: &mut TestAppContext) {
     let mut form = Form::open(cx);
     form.type_answer("Every minute");
-    form.plan(Fault::Reject);
+    form.plan(Fault::reject_invalid());
     form.h.vcx.simulate_keystrokes("enter");
     assert!(form.answering());
     assert_eq!(form.text(), "Every minute", "kept while waiting");
@@ -211,7 +211,7 @@ fn edit_while_waiting(cx: &mut TestAppContext, refused: bool) {
     let mut form = Form::open(cx);
     form.type_answer("Every minute");
     if refused {
-        form.plan(Fault::Reject);
+        form.plan(Fault::reject_invalid());
     }
     form.h.vcx.simulate_keystrokes("enter");
     form.h.vcx.simulate_input(" or so");
@@ -230,7 +230,7 @@ fn the_recommended_answer_on_home_is_sent_once_and_shows_a_refusal(cx: &mut Test
         s.open_management(Some(ManagementView::Home), cx);
     });
     form.h.vcx.run_until_parked();
-    form.plan(Fault::Reject);
+    form.plan(Fault::reject_invalid());
     form.click("home-answer");
     assert!(form.shows("home-sending") && !form.shows("home-answer"));
     form.settle();

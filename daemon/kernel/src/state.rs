@@ -925,7 +925,9 @@ pub struct AccountMeta {
     pub pool_key: String,
     pub aimd_window: u32,
     pub aimd_capacity: u32,
-    pub launches_in_window: u32,
+    /// Retired: launches are derived (`routing::capacity::InFlight`). Always 0, and written only so an older build can load the row.
+    #[serde(rename = "launches_in_window", default, skip_deserializing)]
+    pub retired_launches: u32,
     pub retry_after_until_ms: Option<i64>,
     pub outage_since_ms: Option<i64>,
     pub drain_request: Option<String>,
@@ -940,6 +942,27 @@ pub struct AccountMeta {
     /// Native codex thread id to the cumulative token total already counted for it; one u64 per thread per account, pruned when sessions retire (L4b follow-up).
     #[serde(default)]
     pub codex_thread_totals: BTreeMap<String, u64>,
+    /// What the account last listed; read it through [`Self::known_models`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub served_models: Option<ServedModels>,
+}
+
+impl AccountMeta {
+    /// Model key to label of what the account serves; `None` when unknown, as it is after a move to another endpoint.
+    pub fn known_models(&self) -> Option<&BTreeMap<String, String>> {
+        let served = self.served_models.as_ref()?;
+        (served.endpoint == self.endpoint).then_some(&served.models)
+    }
+}
+
+/// The models an account listed, and the endpoint it listed them at.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServedModels {
+    pub endpoint: Option<AccountEndpoint>,
+    pub models: BTreeMap<String, String>,
+    /// The list was cut short, so a model missing from it may still be served.
+    #[serde(default)]
+    pub partial: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1293,10 +1316,17 @@ mod tests {
         .expect("old agent row");
         assert_eq!((agent.active_attempt, agent.hold), (None, None));
         let account: AccountMeta = serde_json::from_str(
-            r#"{"pool_key":"p","aimd_window":1,"aimd_capacity":1,"launches_in_window":0,"retry_after_until_ms":null,"outage_since_ms":null,"drain_request":null}"#,
+            r#"{"pool_key":"p","aimd_window":1,"aimd_capacity":1,"launches_in_window":8,"retry_after_until_ms":null,"outage_since_ms":null,"drain_request":null}"#,
         )
         .expect("old account row");
-        assert_eq!((account.endpoint, account.probe_epoch), (None, 0));
+        assert_eq!(account.known_models(), None);
+        assert_eq!((account.retired_launches, account.probe_epoch), (0, 0));
+        assert_eq!(account.endpoint, None);
+        let row = serde_json::to_value(AccountMeta::default()).unwrap();
+        assert_eq!(
+            row["launches_in_window"], 0,
+            "an older build still needs it"
+        );
         let internal: InternalState = serde_json::from_str(
             r#"{"seeded_atlas":true,"sequence":3,"agent_ordinal":0,"agents":{},"nodes":{},"accounts":{},"missions":{},"review_slots":{},"policy_active_ordinal":{},"resources":{},"pairing_codes":{}}"#,
         )

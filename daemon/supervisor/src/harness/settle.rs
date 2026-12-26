@@ -9,7 +9,9 @@ use parking_lot::Mutex;
 use tokio::sync::{Notify, oneshot};
 
 use super::ProviderSignal;
-use super::pool::{QuotaWindowSample, ToolCallEvent, TurnAttempt, TurnObserver, TurnOutcome};
+use super::pool::{
+    NotRun, QuotaWindowSample, ToolCallEvent, TurnAttempt, TurnObserver, TurnOutcome,
+};
 use super::transcript::{Cursor, Output, RowWrites, SEGMENT_BYTES, write_in_tx};
 use crate::Io;
 use crate::daemon::AkortDaemon;
@@ -188,6 +190,14 @@ struct Terminal {
     usage: Vec<UsageSample>,
     watermark: Option<Watermark>,
     signal: Option<ProviderSignal>,
+    /// Set when the turn failed and left nothing in the thread.
+    unanswered: Option<Unanswered>,
+}
+
+/// Why a failed turn left nothing; the provider's own words stay in the log.
+enum Unanswered {
+    NotRun(NotRun),
+    Failed { http_status: Option<u16> },
 }
 
 /// What a `SettleFailed` hold records instead of the settle: the usage and the size of the unwritten tail.
@@ -578,8 +588,14 @@ impl TurnLedger {
             );
             return;
         };
-        if let TurnOutcome::Failed(reason) = &outcome {
-            tracing::warn!(agent_id, ?attempt, %reason, "turn failed in the runtime");
+        match &outcome {
+            TurnOutcome::Failed(reason) => {
+                tracing::warn!(agent_id, ?attempt, %reason, "turn failed in the runtime");
+            }
+            TurnOutcome::NotRun(reason) => {
+                tracing::warn!(agent_id, ?attempt, %reason, "the runtime never started");
+            }
+            TurnOutcome::Completed | TurnOutcome::Cancelled => {}
         }
         entry.terminal = Some(outcome);
     }
@@ -701,6 +717,14 @@ fn terminal_of(entry: &Entry) -> Terminal {
         usage: entry.usage.clone(),
         watermark: entry.watermark.clone(),
         signal: entry.signal.clone(),
+        unanswered: match &entry.terminal {
+            _ if entry.cursor.rows != 0 || !entry.pending.is_empty() => None,
+            Some(TurnOutcome::Failed(_)) => Some(Unanswered::Failed {
+                http_status: entry.signal.as_ref().and_then(|signal| signal.http_status),
+            }),
+            Some(TurnOutcome::NotRun(why)) => Some(Unanswered::NotRun(why.clone())),
+            Some(TurnOutcome::Completed | TurnOutcome::Cancelled) | None => None,
+        },
     }
 }
 
@@ -815,6 +839,7 @@ fn write_slice(
             {
                 // F521/F559: an unverified model's output never reaches the transcript; its usage and guardrail still commit.
                 account_in_tx(tx, &plan.agent_id, evidence)?;
+                mark_unanswered(tx, &plan.agent_id, &plan.attempt, evidence)?;
                 return Ok(unwritten(Settled::MismatchBlocked));
             }
             Fence::Current => verified = true,
@@ -1154,6 +1179,7 @@ fn settle_in_tx(
         attempt.turn_generation,
         pin_generation,
     )?;
+    mark_unanswered(tx, agent_id, attempt, terminal)?;
     if let Some(active) = clear_attempt_in_tx(tx, agent_id, |active| {
         active.intent_key == attempt.intent_key
     }) {
@@ -1165,6 +1191,31 @@ fn settle_in_tx(
         )?;
     }
     Ok(Settled::Settled)
+}
+
+/// Says in the thread that a failed turn left nothing there, whatever its settle or model check decided.
+fn mark_unanswered(
+    tx: &mut Tx,
+    agent_id: &str,
+    attempt: &TurnAttempt,
+    terminal: &Terminal,
+) -> Result<(), Rejection> {
+    let harness = || {
+        tx.get::<v1::Pin>(agent_id)
+            .and_then(|pin| pin.route.as_ref())
+            .map_or("the agent", |route| route.harness_key.as_str())
+    };
+    let reason = match &terminal.unanswered {
+        None => return Ok(()),
+        Some(Unanswered::NotRun(why)) => why.to_string(),
+        Some(Unanswered::Failed {
+            http_status: Some(status),
+        }) => format!("{} failed (HTTP {status})", harness()),
+        Some(Unanswered::Failed { http_status: None }) => {
+            format!("{} failed before it answered", harness())
+        }
+    };
+    crate::mission::delivery::mark_unanswered(tx, agent_id, &attempt.turn_id, &reason)
 }
 
 /// The distinct models the provider reported; an empty model_key is an unreported field (see `CallUsage`), not an executed model.
@@ -1958,6 +2009,44 @@ mod tests {
                     );
                     assert!(rig.rows(&attempt).is_empty());
                 }
+            }
+        }
+
+        /// The model check fails a strict turn that failed without a word, as it did before failures left a marker.
+        #[tokio::test]
+        async fn a_strict_turn_that_fails_silently_is_still_blocked_and_says_so() {
+            let not_run = NotRun::SessionOver("claude");
+            for (name, outcome, expected) in [
+                (
+                    "strict-failed",
+                    TurnOutcome::Failed("API Error: bad key sk-secret".into()),
+                    "Not answered: codex failed before it answered".to_owned(),
+                ),
+                (
+                    "strict-not-run",
+                    TurnOutcome::NotRun(not_run.clone()),
+                    format!("Not answered: {not_run}"),
+                ),
+            ] {
+                let (rig, attempt) = rig(name).await;
+                rig.ledger.settled(AGENT, &attempt, outcome);
+                let mut ticket = rig.ledger.ticket(&attempt.intent_key).expect("tracked");
+                let reports = rig.drain(&mut ticket).await;
+                assert_eq!(
+                    reports.last().expect("report").terminals,
+                    vec![(attempt.intent_key.clone(), Settled::MismatchBlocked)]
+                );
+                assert_eq!(rig.guardrails().await, 1);
+                assert_eq!(rig.state(), Some(v1::AgentState::Failed));
+                let labels: Vec<_> = rig
+                    .rows(&attempt)
+                    .into_iter()
+                    .filter_map(|item| match item.body {
+                        Some(v1::transcript_item::Body::Marker(marker)) => Some(marker.label),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(labels, [expected]);
             }
         }
 

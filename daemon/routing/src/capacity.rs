@@ -1,16 +1,70 @@
-use akort_proto::v1;
-use akort_proto::v1::{AccountHealth, AccountLifecycleStatus as Status};
+use std::collections::{HashMap, HashSet};
 
-use crate::state::{AccountMeta, DaemonState, account_health, account_status};
+use akort_proto::v1;
+use akort_proto::v1::{AccountHealth, AccountLifecycleStatus as Status, AgentState, IssueCode};
+
+use crate::error::{Rejection, issue};
+use crate::state::{AccountMeta, DaemonState, account_health, account_status, agent_state};
 use crate::storage::Tx;
+use akort_daemon_kernel::outbox::{OUTBOX_KIND_RESTART_AGENT, OUTBOX_KIND_SEND};
 
 pub const DEFAULT_ACCOUNT_CAPACITY: u32 = 8;
 
-pub fn aimd_admits(meta: &AccountMeta, now_ms: i64) -> bool {
+/// Launches in flight by account, derived from the pins and the work that is live on them; nothing stores a count.
+/// Reading costs one pass over all pins and one query over the open outbox rows, so take it once per decision.
+#[derive(Debug, Default)]
+pub struct InFlight(HashMap<String, u32>);
+
+impl InFlight {
+    /// `deciding` is left out: an agent never competes with its own launch for a route.
+    pub fn read(tx: &Tx, deciding: &str) -> Result<Self, Rejection> {
+        let kinds = [OUTBOX_KIND_SEND, OUTBOX_KIND_RESTART_AGENT];
+        let undelivered: HashSet<String> = tx
+            .sql
+            .prepare_cached(
+                "SELECT DISTINCT target_id FROM outbox
+                 WHERE state IN ('pending', 'claimed') AND target_kind = 'agents' AND kind IN (?1, ?2)",
+            )
+            .and_then(|mut statement| statement.query_map(kinds, |row| row.get(0))?.collect())
+            .map_err(|error| {
+                tracing::error!(%error, "open launches unreadable");
+                issue(IssueCode::Unsupported)
+            })?;
+        let mut open = HashMap::new();
+        for (agent_id, pin) in tx.rows::<v1::Pin>() {
+            if agent_id != deciding
+                && (undelivered.contains(agent_id)
+                    || turn_in_flight(tx.state(), agent_id)
+                    || tx.has_staged_outbox_for(("agents", agent_id), &kinds))
+            {
+                *open.entry(pin.account_key.clone()).or_default() += 1;
+            }
+        }
+        Ok(Self(open))
+    }
+
+    pub fn on(&self, account_key: &str) -> u32 {
+        self.0.get(account_key).copied().unwrap_or(0)
+    }
+}
+
+/// A turn the runtime holds, or one the agent is Running that has not reached it yet: a spawn, or a turn being restarted.
+pub fn turn_in_flight(state: &DaemonState, agent_id: &str) -> bool {
+    let running = state
+        .get::<v1::Agent>(agent_id)
+        .is_some_and(|agent| agent_state(agent) == Some(AgentState::Running));
+    state
+        .internal
+        .agents
+        .get(agent_id)
+        .is_some_and(|meta| meta.active_attempt.is_some() || running && !meta.turn_settled)
+}
+
+pub fn aimd_admits(meta: &AccountMeta, in_flight: u32, now_ms: i64) -> bool {
     let retry_clear = meta
         .retry_after_until_ms
         .is_none_or(|until| now_ms >= until);
-    retry_clear && meta.launches_in_window < meta.aimd_window.max(1)
+    retry_clear && in_flight < meta.aimd_window.max(1)
 }
 
 #[doc(hidden)]
@@ -27,7 +81,12 @@ pub fn account_health_admits(account: &v1::Account) -> bool {
 }
 
 /// Only ACTIVE accounts with healthy or unverified health admit new pins, subject to AIMD and slot capacity.
-pub fn account_admits(state: &DaemonState, account_key: &str, now_ms: i64) -> bool {
+pub fn account_admits(
+    state: &DaemonState,
+    in_flight: &InFlight,
+    account_key: &str,
+    now_ms: i64,
+) -> bool {
     let Some(account) = state.get::<v1::Account>(account_key) else {
         return false;
     };
@@ -45,7 +104,7 @@ pub fn account_admits(state: &DaemonState, account_key: &str, now_ms: i64) -> bo
         .internal
         .accounts
         .get(account_key)
-        .is_none_or(|meta| aimd_admits(meta, now_ms))
+        .is_none_or(|meta| aimd_admits(meta, in_flight.on(account_key), now_ms))
 }
 
 /// An already-pinned account keeps dispatching unless inactive, unhealthy, or in retry backoff.

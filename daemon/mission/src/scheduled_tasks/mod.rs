@@ -177,7 +177,9 @@ fn has_route_pin(tx: &Tx<'_>, agent_id: &str) -> bool {
 
 fn ensure_route_pin(tx: &mut Tx<'_>, agent_id: &str) -> Result<(), DispatchErr> {
     if !has_route_pin(tx, agent_id) {
-        let _ = crate::mission::try_pin_migrated_route(tx, agent_id, None, None);
+        crate::mission::pin_best_route(tx, agent_id, None, None).map_err(|rejection| {
+            DispatchErr::Failed(format!("pinning a route failed: {:?}", rejection.code()))
+        })?;
     }
     if !has_route_pin(tx, agent_id) {
         return Err(DispatchErr::Failed(

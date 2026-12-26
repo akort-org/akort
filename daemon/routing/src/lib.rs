@@ -46,6 +46,6 @@ mod mission {
 }
 mod scheduler {
     pub(crate) use crate::capacity::{
-        DEFAULT_ACCOUNT_CAPACITY, account_admits, account_dispatch_eligible,
+        DEFAULT_ACCOUNT_CAPACITY, InFlight, account_admits, account_dispatch_eligible,
     };
 }

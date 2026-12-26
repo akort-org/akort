@@ -10,9 +10,10 @@ use akort_providers::Observed;
 use akort_providers::pool::RuntimeAdapter;
 use akort_providers::provider::{
     AuthImport, BrowserLogin, EndpointProvider, EndpointSource, IdentityExtractor, Lifecycle,
-    Provider, ProviderSettings, RuntimeWiring,
+    ModelCatalog, Provider, ProviderSettings, RuntimeWiring,
 };
 
+use crate::models::LocalV1Models;
 use crate::{LocalOpenAiV1, LocalV1Config};
 
 pub static META: ProviderMeta = ProviderMeta {
@@ -83,15 +84,18 @@ impl EndpointProvider for KeylessEndpoint {
 
 pub struct LocalV1Provider {
     config: LocalV1Config,
+    models: LocalV1Models,
 }
 
 impl LocalV1Provider {
     pub fn new(settings: &ProviderSettings) -> Self {
+        let config = LocalV1Config {
+            state_dir: settings.state_dir.clone(),
+            ..LocalV1Config::default()
+        };
         Self {
-            config: LocalV1Config {
-                state_dir: settings.state_dir.clone(),
-                ..LocalV1Config::default()
-            },
+            models: LocalV1Models::new(config.clone()),
+            config,
         }
     }
 
@@ -145,6 +149,10 @@ impl Provider for LocalV1Provider {
 
     fn held(&self) -> Option<&str> {
         None
+    }
+
+    fn models(&self) -> &dyn ModelCatalog {
+        &self.models
     }
 }
 

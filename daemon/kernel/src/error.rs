@@ -106,6 +106,12 @@ pub struct GuardrailEvent {
     pub detail: Option<String>,
 }
 
+/// Why an unpinned thread cannot start a turn; the UI shows it verbatim.
+pub const NO_ROUTE_REASON: &str = "No connected account can run this thread. Connect an account in Settings or pick a model, then send again.";
+/// The same refusal when an account exists but admits no new launch right now.
+pub const ROUTES_BUSY_REASON: &str =
+    "Every connected account is busy or rate limited. Try again shortly.";
+
 /// A typed rejection: the command was validly addressed but refused. Boxed to keep `Result` small.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Rejection {
@@ -151,6 +157,12 @@ impl Rejection {
 
     pub fn with_blockers(mut self, blockers: v1::Ref) -> Self {
         self.issue.blockers = Some(blockers);
+        self
+    }
+
+    /// Owner-facing text, carried in the only free-text field an `Issue` has.
+    pub fn with_reason(mut self, text: &str) -> Self {
+        self.issue.provider.get_or_insert_default().reason_code = text.to_owned();
         self
     }
 

@@ -1727,7 +1727,7 @@ async fn mission(node: &Node) -> (String, u64) {
                     },
                     0,
                 ),
-                goal: "gate mission".into(),
+                title: Some("gate mission".into()),
                 runtime_mode: Some(v1::RuntimeMode::ApprovalRequired as i32),
                 interaction_mode: Some(v1::InteractionMode::Default as i32),
                 worktree_policy: Some(v1::WorktreePolicy::IsolatedPerLane as i32),

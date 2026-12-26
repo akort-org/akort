@@ -11,7 +11,7 @@ use super::hibernation::{
     Exit, HeldPass, HibernationError, Hibernator, RetireOutcome, RetirePlan, WakeOutcome,
 };
 use super::pool::{
-    CancelOutcome, PoolError, ReattachRefused, RuntimeAdapter, RuntimeClass, RuntimeTable,
+    CancelOutcome, NotRun, PoolError, ReattachRefused, RuntimeAdapter, RuntimeClass, RuntimeTable,
     SessionKey, SessionLaunch, TurnAttempt, TurnReconcile, TurnRequest,
 };
 use super::restart::{Restarter, release_attempt_in_tx};
@@ -24,6 +24,7 @@ use super::settle::{DispatchedGovernance, TurnLedger, accept_attempt_in_tx};
 use crate::Io;
 use crate::authz::{CanonicalRole, effective_role_class};
 use crate::daemon::AkortDaemon;
+use crate::error::NO_ROUTE_REASON;
 use crate::mcp::preamble::{
     DocHintSource, NoDocHints, RoleInstructionContext, StageSpecSummary, build_role_instructions,
 };
@@ -138,15 +139,26 @@ struct Failed {
 fn dispatch_error(error: PoolError) -> DispatchError {
     match error {
         PoolError::NotWired { .. } => DispatchError::NotExecuted(NOT_WIRED_REASON.into()),
-        PoolError::Launch(_) | PoolError::Signal(_) | PoolError::ResumeUnsupported(_) => {
-            DispatchError::Transient(error.to_string())
-        }
+        PoolError::NeverRan(reason) => DispatchError::NotExecuted(reason.to_string()),
+        PoolError::Launch(_)
+        | PoolError::MayStillRun(_)
+        | PoolError::Signal(_)
+        | PoolError::ResumeUnsupported(_) => DispatchError::Transient(error.to_string()),
+        PoolError::TurnRejected(_) => DispatchError::Rejected {
+            shown: error.shown("the provider"),
+            detail: error.to_string(),
+        },
         PoolError::LaunchRefused(_)
         | PoolError::Unverified(_)
         | PoolError::Unsupported(_)
-        | PoolError::BindingMismatch(_)
-        | PoolError::TurnRejected(_) => DispatchError::Permanent(error.to_string()),
-        PoolError::Refused { error, .. } => dispatch_error(*error),
+        | PoolError::BindingMismatch(_) => DispatchError::Permanent(error.to_string()),
+        PoolError::Refused { .. } => {
+            let shown = error.shown("the provider");
+            match dispatch_error(error.unrefused().clone()) {
+                DispatchError::Rejected { detail, .. } => DispatchError::Rejected { shown, detail },
+                other => other,
+            }
+        }
     }
 }
 
@@ -313,6 +325,10 @@ pub(super) fn gate_error(error: StoreError) -> DispatchError {
     match error {
         StoreError::Blocked(block) => block_error(block),
         StoreError::Writer(message) if message.starts_with(GOVERNANCE_REFUSAL_PREFIX) => {
+            // No pin is not a governance verdict: the Owner reads that text without the gate's prefix.
+            if message.ends_with(NO_ROUTE_REASON) {
+                return DispatchError::NotExecuted(NO_ROUTE_REASON.into());
+            }
             DispatchError::NotExecuted(message)
         }
         error => DispatchError::NotExecuted(format!("{GOVERNANCE_REFUSAL_PREFIX}{error}")),
@@ -389,7 +405,7 @@ fn gate_in_tx(
     let pin = tx
         .get::<v1::Pin>(agent_id)
         .cloned()
-        .ok_or_else(|| refused(format_args!("agent {agent_id} has no route pin")))?;
+        .ok_or_else(|| refused(NO_ROUTE_REASON))?;
     let route = pin
         .route
         .clone()
@@ -407,11 +423,7 @@ fn gate_in_tx(
             "agent {agent_id} has no complete route identity (model, role, mission, account)"
         )));
     };
-    if route
-        .effort_key
-        .as_deref()
-        .is_some_and(|effort| !effort.is_empty())
-    {
+    if !governance::effort_enforceable(&route) {
         return Err(refused(
             "reasoning effort cannot be enforced by the runtime adapter",
         ));
@@ -526,6 +538,8 @@ pub struct PoolRunner {
     ledger: Arc<TurnLedger>,
     docs: Arc<dyn DocHintSource>,
     attempts: Mutex<BTreeMap<String, Attempted>>,
+    /// Sends whose session was found over once already; a second time they fail instead of relaunching again.
+    relaunched: Mutex<BTreeSet<String>>,
     /// Intents between their reservation and `deliver_turn`'s return; a cancel waits for these to resolve.
     inflight: Mutex<BTreeSet<String>>,
 }
@@ -647,6 +661,7 @@ impl PoolRunner {
             ledger,
             docs: Arc::new(NoDocHints),
             attempts: Mutex::new(BTreeMap::new()),
+            relaunched: Mutex::new(BTreeSet::new()),
             inflight: Mutex::new(BTreeSet::new()),
         }
     }
@@ -978,7 +993,7 @@ impl PoolRunner {
     ) -> Result<DispatchAck, Failed> {
         let _inflight = self.enter(&intent.intent_key);
         let Some((key, authorized)) = self.session_for(intent) else {
-            return Err(DispatchError::NotExecuted("agent has no route pin".into()).into());
+            return Err(DispatchError::NotExecuted(NO_ROUTE_REASON.into()).into());
         };
         let Some(adapter) = self.adapter(&key) else {
             return Err(DispatchError::NotExecuted(format!(
@@ -1001,9 +1016,13 @@ impl PoolRunner {
             turn_gen: auth.turn_gen,
             pin_gen: auth.pin_gen,
         };
-        let (expected_gen, warm_reuse) = self
+        let (expected_gen, warm_reuse) = match self
             .prepare_session_for_delivery(&key, authorized, auth, &claim, origin)
-            .await?;
+            .await
+        {
+            Ok(prepared) => prepared,
+            Err(error) => return Err(self.unless_held(&intent.agent_id, error).await.into()),
+        };
         let attempt = TurnAttempt {
             intent_key: intent.intent_key.clone(),
             turn_id: intent.turn_id.clone(),
@@ -1114,9 +1133,67 @@ impl PoolRunner {
                     delivered: Some(Box::new(delivery)),
                 }),
             },
+            Err(PoolError::NeverRan(reason)) => {
+                let ended = &delivery;
+                Err(self
+                    .session_ended(intent, &ended.key, ended.session_gen, authorized, reason)
+                    .await)
+            }
             Err(error) => Err(self
                 .rejected(&intent.agent_id, claim, auth.pin_gen, error, delivery)
                 .await),
+        }
+    }
+
+    /// A session found over before it took this turn is let go. One that was warm already is relaunched, once per Send;
+    /// one launched for this Send, or over again, fails it with the reason.
+    async fn session_ended(
+        &self,
+        intent: &AgentDispatch,
+        key: &SessionKey,
+        session_gen: i64,
+        was_warm: bool,
+        reason: NotRun,
+    ) -> Failed {
+        self.release_reserved(&intent.agent_id, &intent.intent_key)
+            .await;
+        if let Err(error) = self
+            .launcher
+            .release_ended(key, session_gen, reason.clone())
+            .await
+        {
+            return DispatchError::Transient(format!("ended session not released: {error}")).into();
+        }
+        let first = self.relaunched.lock().insert(intent.intent_key.clone());
+        if was_warm && first {
+            return DispatchError::Transient(format!("relaunching an ended session: {reason}"))
+                .into();
+        }
+        self.unless_held(
+            &intent.agent_id,
+            DispatchError::NotExecuted(reason.to_string()),
+        )
+        .await
+        .into()
+    }
+
+    /// A Send refused while its session is held stays queued behind that hold instead of failing as if nothing ran.
+    async fn unless_held(&self, agent_id: &str, error: DispatchError) -> DispatchError {
+        let (DispatchError::Permanent(reason)
+        | DispatchError::NotExecuted(reason)
+        | DispatchError::Rejected { detail: reason, .. }) = &error
+        else {
+            return error;
+        };
+        let agent = agent_id.to_owned();
+        let held = store::write(&self.daemon, move |tx| {
+            store::agent_has_session_recovery_hold(tx, &agent)
+        })
+        .await
+        .unwrap_or(true);
+        match held {
+            true => DispatchError::Transient(format!("session held: {reason}")),
+            false => error,
         }
     }
 
@@ -1776,9 +1853,15 @@ impl PoolRunner {
         outcome: Result<DispatchAck, Failed>,
     ) -> Result<DispatchAck, DispatchError> {
         let failed = match outcome {
-            Ok(ack) => return Ok(ack),
+            Ok(ack) => {
+                self.relaunched.lock().remove(&intent.intent_key);
+                return Ok(ack);
+            }
             Err(failed) => failed,
         };
+        if !matches!(failed.error, DispatchError::Transient(_)) {
+            self.relaunched.lock().remove(&intent.intent_key);
+        }
         match (&failed.error, failed.delivered) {
             (DispatchError::Transient(_), Some(delivery)) => {
                 self.attempts
@@ -2685,7 +2768,11 @@ mod tests {
         let failed = rig.runner.dispatch(rig.dispatch(send("hi")).await).await;
 
         assert!(
-            matches!(&failed, Err(DispatchError::Permanent(reason)) if reason.contains("input too large")),
+            matches!(
+                &failed,
+                Err(DispatchError::Rejected { shown, detail })
+                    if detail.contains("input too large") && !shown.contains("input too large")
+            ),
             "{failed:?}"
         );
         assert_eq!(rig.adapter.turns().len(), 1);

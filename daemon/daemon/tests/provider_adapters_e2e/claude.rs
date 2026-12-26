@@ -992,7 +992,7 @@ async fn steer_identity_and_provider_cancel_stay_unsupported_for_a_process_bound
 }
 
 #[tokio::test]
-async fn turn_time_refusals_split_into_turn_rejected_and_transient_launch() {
+async fn turn_time_refusals_split_into_turn_rejected_and_never_ran() {
     let rig = Rig::new().await;
     let launch = rig
         .claude
@@ -1012,7 +1012,7 @@ async fn turn_time_refusals_split_into_turn_rejected_and_transient_launch() {
     let after = turn("intent-2", "turn-2", "again");
     assert!(matches!(
         rig.claude.deliver_turn(&launch, &after).await,
-        Err(PoolError::Launch(_))
+        Err(PoolError::NeverRan(_))
     ));
     assert!(matches!(
         rig.claude.cancel_turn(&launch, &after.attempt).await,

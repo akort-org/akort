@@ -139,7 +139,10 @@ fn catalog_entry(provider: &dyn Provider) -> Result<CatalogEntry, ProviderBuildE
         .uncopyable_traces
         .iter()
         .all(|trace| is_reason(trace.reason));
+    let preferred_models = provider.models().preferred();
+    let preferred_are_named = preferred_models.iter().all(|key| !key.trim().is_empty());
     for (field, valid) in [
+        ("preferred_models", preferred_are_named),
         ("home", home_is_valid),
         ("harness_key", is_provider_key(meta.harness_key)),
         ("account_key", is_provider_key(meta.account_key)),
@@ -170,6 +173,8 @@ fn catalog_entry(provider: &dyn Provider) -> Result<CatalogEntry, ProviderBuildE
         capabilities,
         home,
         endpoint,
+        held: held.map(str::to_owned),
+        preferred_models,
     })
 }
 

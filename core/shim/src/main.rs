@@ -31,8 +31,8 @@ mod unix {
 
     use akort_shim::proto::{self, ClientFrame, ShimFrame, ct_eq_token};
     use akort_shim::{
-        DEFAULT_RING_BYTES, ExitStatusInfo, MAX_SUN_PATH_BYTES, PROTOCOL_VERSION, SignalKind,
-        StdioMode, StreamKind,
+        DEFAULT_RING_BYTES, ExitStatusInfo, MAX_SUN_PATH_BYTES, PROTOCOL_VERSION, STDIN_CLOSED,
+        SignalKind, StdioMode, StreamKind,
     };
     use nix::fcntl::{FcntlArg, FdFlag, fcntl};
     use nix::sys::signal::{Signal, kill};
@@ -1045,7 +1045,7 @@ mod unix {
                                         let reason = if args.stdio == StdioMode::Inherit {
                                             "stdin not piped in inherit mode"
                                         } else {
-                                            "stdin closed"
+                                            STDIN_CLOSED
                                         };
                                         if let Some(client) = attached.as_ref() {
                                             client.send(ShimFrame::StdinError {
@@ -1069,7 +1069,7 @@ mod unix {
                                             if let Some(client) = attached.as_ref() {
                                                 client.send(ShimFrame::StdinError {
                                                     tag,
-                                                    reason: "stdin closed".to_string(),
+                                                    reason: STDIN_CLOSED.to_string(),
                                                 });
                                             }
                                         }

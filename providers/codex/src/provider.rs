@@ -18,10 +18,11 @@ use akort_providers::Observed;
 use akort_providers::cli_login::CliLogin;
 use akort_providers::pool::{RuntimeAdapter, TerminateOutcome};
 use akort_providers::provider::{
-    AuthImport, BrowserLogin, EndpointProvider, IdentityExtractor, Lifecycle, Provider,
-    ProviderSettings, RuntimeWiring,
+    AuthImport, BrowserLogin, EndpointProvider, IdentityExtractor, Lifecycle, ModelCatalog,
+    Provider, ProviderSettings, RuntimeWiring,
 };
 
+use crate::models::CodexModels;
 use crate::{CodexAppServer, CodexConfig, ENV_CODEX_HOME, retire_unverified_binding_for_owner};
 
 #[path = "identity.rs"]
@@ -126,6 +127,7 @@ impl Lifecycle for UnverifiedHosts {
 pub struct CodexProvider {
     config: CodexConfig,
     login: CliLogin,
+    models: CodexModels,
 }
 
 impl CodexProvider {
@@ -157,7 +159,11 @@ impl CodexProvider {
             binary: config.binary.clone(),
             search_path: settings.search_path.clone(),
         };
-        Self { config, login }
+        Self {
+            config,
+            models: CodexModels::new(login.clone()),
+            login,
+        }
     }
 
     fn adapter(&self, wiring: &RuntimeWiring) -> CodexAppServer {
@@ -201,6 +207,10 @@ impl Provider for CodexProvider {
 
     fn held(&self) -> Option<&str> {
         None
+    }
+
+    fn models(&self) -> &dyn ModelCatalog {
+        &self.models
     }
 }
 
