@@ -4,16 +4,14 @@ use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
 use std::time::Duration;
 
 use akort_daemon_containment::containment::{ContainedChild, ContainmentMode};
-use akort_daemon_containment::process::{ProcessHost, ProcfsHost};
 use akort_daemon_kernel::Io;
 use akort_daemon_kernel::provider_catalog::DiscoveredModel;
+use akort_providers::cli_probe::{ended, warn_unlabelled};
 use akort_providers::probe::usable_model_text;
 use akort_providers::provider::{DiscoveryError, DiscoveryRequest, ModelCatalog, ModelListing};
-use akort_providers::shared_host::HostProof;
 use http::Method;
 use serde_json::Value;
 use tokio::task::JoinSet;
@@ -31,6 +29,8 @@ const PREFERRED: &[&str] = &[
 
 /// Covers the start, the wait for plugins to load and the answer of one account's server.
 const LIST_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long a killed server may take to be reaped.
+const REAP_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_MODELS: usize = 2048;
 const STILL_USABLE: &str = "a model typed as provider/model still works";
 /// The daemon's own variables the server sees; everything else, keys included, stays out.
@@ -68,23 +68,17 @@ pub(crate) struct Served {
 /// A foreground server for one listing; dropping it kills its whole process group.
 struct OneShot {
     launched: ContainedChild,
-    exit: Option<HostProof>,
     host: OpenCodeHost,
 }
 
 impl Drop for OneShot {
     fn drop(&mut self) {
-        self.launched.kill_process_group();
+        self.kill();
     }
 }
 
 impl OneShot {
-    fn start(
-        binary: &Path,
-        home: &Path,
-        processes: Arc<dyn ProcessHost>,
-        timeout: Duration,
-    ) -> Result<Self, String> {
+    fn start(binary: &Path, home: &Path, timeout: Duration) -> Result<Self, String> {
         let failed = |error: &dyn std::fmt::Display| format!("OpenCode could not start: {error}");
         let binary = resolve_program(binary).map_err(|error| failed(&error))?;
         let port = free_port().map_err(|error| failed(&error))?;
@@ -112,14 +106,6 @@ impl OneShot {
         #[cfg(unix)]
         command.process_group(0);
         let child = command.spawn().map_err(|error| failed(&error))?;
-        let exit = child.id().and_then(|pid| {
-            Some(HostProof {
-                host: processes,
-                pid,
-                start_identity: ProcfsHost::start_identity(pid)?,
-                grace: timeout,
-            })
-        });
         Ok(Self {
             launched: ContainedChild {
                 child,
@@ -138,15 +124,23 @@ impl OneShot {
                 worktree: None,
                 socket_dir: None,
             },
-            exit,
         })
     }
 
-    /// Asks until the server names a model; `waiting` keeps why it has not yet.
-    async fn list(&self, waiting: &mut &'static str) -> Result<Served, String> {
+    /// Asks until the server names a model or exits; `waiting` keeps why it has not yet.
+    async fn list_or_exit(&mut self, waiting: &mut &'static str) -> Result<Served, String> {
+        tokio::select! {
+            listed = Self::list(&self.host, waiting) => listed,
+            () = ended(&mut self.launched.child) => {
+                Err("OpenCode exited before it listed its models".into())
+            }
+        }
+    }
+
+    async fn list(host: &OpenCodeHost, waiting: &mut &'static str) -> Result<Served, String> {
         let mut backoff = Duration::from_millis(50);
         loop {
-            if let Ok(reply) = self.host.call(Method::GET, "/api/model", None).await {
+            if let Ok(reply) = host.call(Method::GET, "/api/model", None).await {
                 match reply.status.as_u16() {
                     200 => match parse(&reply.json())? {
                         Some(served) => return Ok(served),
@@ -161,18 +155,24 @@ impl OneShot {
         }
     }
 
-    /// Resolves true once the server is seen exiting; it stays unreaped, so its pid still names its own group.
-    async fn exited(&self) -> bool {
-        match &self.exit {
-            Some(exit) => exit.exited().await,
-            None => false,
+    /// Does nothing once the server is reaped.
+    fn kill(&self) {
+        if let Some(pid) = self.launched.child.id()
+            && let Err(error) = self.launched.try_kill_process_group()
+        {
+            tracing::warn!(pid, %error, "opencode_discovery_group_not_killed");
         }
     }
 
     async fn stop(mut self) {
-        self.launched.kill_process_group();
-        if let Err(error) = self.launched.child.wait().await {
-            tracing::warn!(%error, "opencode_discovery_server_unreaped");
+        self.kill();
+        match tokio::time::timeout(REAP_TIMEOUT, self.launched.child.wait()).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => tracing::warn!(%error, "opencode_discovery_server_unreaped"),
+            Err(_) => tracing::warn!(
+                limit = ?REAP_TIMEOUT,
+                "opencode_discovery_server_unreaped: it did not end in time"
+            ),
         }
     }
 }
@@ -184,6 +184,7 @@ pub(crate) fn parse(answer: &Value) -> Result<Option<Served>, String> {
         .ok_or("OpenCode did not answer with a model list")?;
     let enabled = rows.iter().filter(|row| row["enabled"] != false);
     let (mut models, mut unusable) = (Vec::new(), 0_usize);
+    let mut unlabelled = Vec::new();
     for row in enabled {
         let key = row["providerID"]
             .as_str()
@@ -196,6 +197,9 @@ pub(crate) fn parse(answer: &Value) -> Result<Option<Served>, String> {
             continue;
         };
         let label = row["name"].as_str().filter(|name| usable_model_text(name));
+        if label.is_none() {
+            unlabelled.push(model_key.clone());
+        }
         models.push(DiscoveredModel {
             label: label.unwrap_or(&model_key).to_owned(),
             model_key,
@@ -207,6 +211,7 @@ pub(crate) fn parse(answer: &Value) -> Result<Option<Served>, String> {
     if models.is_empty() {
         return Ok(None);
     }
+    warn_unlabelled("opencode", &unlabelled);
     let excess = models.len().saturating_sub(MAX_MODELS);
     models.truncate(MAX_MODELS);
     let problem = (unusable + excess > 0).then(|| {
@@ -217,21 +222,10 @@ pub(crate) fn parse(answer: &Value) -> Result<Option<Served>, String> {
     Ok(Some(Served { models, problem }))
 }
 
-async fn ask(
-    binary: PathBuf,
-    home: PathBuf,
-    processes: Arc<dyn ProcessHost>,
-    timeout: Duration,
-) -> Result<Served, String> {
-    let server = OneShot::start(&binary, &home, processes, timeout)?;
+async fn ask(binary: PathBuf, home: PathBuf, timeout: Duration) -> Result<Served, String> {
+    let mut server = OneShot::start(&binary, &home, timeout)?;
     let mut waiting = "OpenCode did not answer";
-    let listed = tokio::time::timeout(timeout, async {
-        tokio::select! {
-            listed = server.list(&mut waiting) => listed,
-            true = server.exited() => Err("OpenCode exited before it listed its models".into()),
-        }
-    })
-    .await;
+    let listed = tokio::time::timeout(timeout, server.list_or_exit(&mut waiting)).await;
     server.stop().await;
     listed.unwrap_or_else(|_| Err(format!("{waiting} within {timeout:?}")))
 }
@@ -270,7 +264,7 @@ impl OpenCodeModels {
         let mut asked = JoinSet::new();
         for (index, (_, home)) in homes.iter().enumerate() {
             let (binary, home) = (self.binary.clone(), home.to_path_buf());
-            let answer = ask(binary, home, request.host.clone(), self.timeout);
+            let answer = ask(binary, home, self.timeout);
             asked.spawn(async move { (index, answer.await) });
         }
         let mut answers: Vec<Result<Served, String>> = Vec::new();

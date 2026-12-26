@@ -70,7 +70,7 @@ fn the_scarce_model_is_listed_but_never_preferred() {
 async fn every_page_is_read_and_hidden_rows_are_skipped() {
     let listing = listed(
         r#"expect() { read -r line; case "$line" in *"$1"*) ;; *) exit 1 ;; esac; }
-[ "$*" = app-server ] || exit 1
+[ "$*" = 'app-server -c cli_auth_credentials_store="file" -c mcp_oauth_credentials_store="file"' ] || exit 1
 expect '"method":"initialize"'
 echo '{"id":1,"result":{"userAgent":"codex/1"}}'
 expect '"method":"initialized"'

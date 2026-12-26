@@ -161,6 +161,8 @@ async fn an_abandoned_question_leaves_nothing_behind() {
     until("the command never started", || dir.0.join("ready").exists()).await;
     asking.abort();
     assert!(asking.await.unwrap_err().is_cancelled());
+    // Checked at once: the cancelled question itself waited for the cleanup.
+    assert!(!PathBuf::from(dir.text("home")).exists());
     assert_nothing_left(&dir).await;
 }
 
@@ -175,6 +177,7 @@ fn a_stopped_runtime_leaves_nothing_behind() {
         dir.0.join("ready").exists()
     }));
     drop(asking);
+    assert!(!PathBuf::from(dir.text("home")).exists());
     watching.block_on(assert_nothing_left(&dir));
 }
 
@@ -213,25 +216,140 @@ async fn a_missing_command_says_what_to_install() {
     assert!(refused.contains("Install The Tool"), "{refused}");
 }
 
+/// Removal is retried for half a second here, on a runtime with a single thread.
+#[tokio::test]
+async fn removing_a_stubborn_home_does_not_block_the_runtime() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = TempDir::new();
+    let body = r#"printf '%s' "$HOME" >"$out/home"
+mkdir "$HOME/tmp/held"; : >"$HOME/tmp/held/file"; chmod 500 "$HOME/tmp/held"; echo done"#;
+    let asking = dir.probe(body, DEADLINE).run(Vec::new(), first_line);
+    tokio::pin!(asking);
+    let (mut last, mut longest) = (Instant::now(), Duration::ZERO);
+    let answer = loop {
+        tokio::select! {
+            biased;
+            answer = &mut asking => break answer,
+            () = tokio::time::sleep(Duration::from_millis(5)) => {}
+        }
+        longest = longest.max(last.elapsed());
+        last = Instant::now();
+    };
+    longest = longest.max(last.elapsed());
+    let home = PathBuf::from(dir.text("home"));
+    if home.exists() {
+        let held = home.join("tmp/held");
+        std::fs::set_permissions(held, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+    assert_eq!(answer.unwrap(), "done");
+    assert!(
+        longest < REMOVE_PAUSE * REMOVE_ATTEMPTS * 4 / 5,
+        "{longest:?}"
+    );
+}
+
 #[test]
-fn a_listing_drops_blanks_and_repeats_and_keeps_known_labels() {
+fn only_a_group_that_may_live_on_is_a_failed_kill() {
+    use rustix::io::Errno;
+
+    assert!(!group_may_survive(Errno::SRCH, false, false));
+    assert!(!group_may_survive(Errno::PERM, true, true));
+    assert!(group_may_survive(Errno::PERM, false, true));
+    assert!(group_may_survive(Errno::PERM, true, false));
+}
+
+#[tokio::test]
+async fn an_ended_child_is_noticed_and_left_unreaped() {
+    let mut child = Command::new("/bin/sh")
+        .args(["-c", "read -r _"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    assert!(!has_ended(&mut child));
+    drop(child.stdin.take());
+    let noticed = tokio::time::timeout(Duration::from_secs(20), ended(&mut child)).await;
+    assert!(noticed.is_ok());
+    assert!(is_running(&child.id().unwrap().to_string()));
+    assert!(child.wait().await.is_ok());
+}
+
+#[derive(Clone, Default)]
+struct Log(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Log {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        std::io::Write::write(&mut *self.0.lock().unwrap(), bytes)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn logged(run: impl FnOnce()) -> String {
+    let log = Log::default();
+    let writer = log.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    tracing::subscriber::with_default(subscriber, || {
+        tracing::callsite::rebuild_interest_cache();
+        run();
+    });
+    let bytes = log.0.lock().unwrap().clone();
+    String::from_utf8(bytes).unwrap()
+}
+
+/// The only test that may reach this warning: a first use on another thread could switch it off for good.
+#[test]
+fn a_listing_drops_repeats_keeps_known_labels_and_warns_once_about_missing_ones() {
     let table = [("a", "Known A"), ("b", "Known B")];
     let row = |key: &str, label: &str| (key.to_owned(), label.to_owned());
-    let rows = vec![
-        row("a", "Other"),
-        row(" ", "Blank"),
-        row("a", "Again"),
-        row("c", "New C"),
-        row("d", ""),
-    ];
-    let listing = live_or_table(&table, Ok(rows));
-    let expected = [("a", "Known A"), ("c", "New C"), ("d", "d")];
-    assert_eq!(listing, ModelListing::from_table(&expected));
+    let labelled = vec![row("a", ""), row("a", "Again"), row("c", "New C")];
+    let quiet = logged(|| {
+        let listing = live_or_table("tool", &table, Ok(labelled.clone()));
+        let expected = [("a", "Known A"), ("c", "New C")];
+        assert_eq!(listing, ModelListing::from_table(&expected));
+    });
+    assert_eq!(quiet, "");
 
-    let empty = live_or_table(&table, Ok(vec![row("", "Blank")]));
-    assert_eq!(empty.models, ModelListing::from_table(&table).models);
+    let warned = logged(|| {
+        let rows = [labelled, vec![row("d", ""), row("e", "\u{7}")]].concat();
+        let listing = live_or_table("tool", &table, Ok(rows));
+        let expected = [("a", "Known A"), ("c", "New C"), ("d", "d"), ("e", "e")];
+        assert_eq!(listing, ModelListing::from_table(&expected));
+    });
+    assert_eq!(warned.lines().count(), 1, "{warned}");
+    for field in ["model_labels_missing", "provider=\"tool\"", "count=2"] {
+        assert!(warned.contains(field), "{warned}");
+    }
+}
+
+#[test]
+fn a_dropped_row_degrades_the_listing() {
+    let table = [("a", "Known A")];
+    let row = |key: &str| (key.to_owned(), "Label".to_owned());
+    let mixed = vec![row("c"), row(" "), row("x\ny")];
+    let listing = live_or_table("tool", &table, Ok(mixed));
     assert_eq!(
-        empty.degraded,
-        ["built-in model list used: the command listed no models"]
+        listing.models,
+        ModelListing::from_table(&[("c", "Label")]).models
     );
+    assert_eq!(listing.degraded, ["2 listed models have no usable id"]);
+
+    for (rows, problem) in [
+        (vec![], "the command listed no models"),
+        (
+            vec![row("")],
+            "the command listed no model with a usable id",
+        ),
+    ] {
+        let listing = live_or_table("tool", &table, Ok(rows));
+        assert_eq!(listing.models, ModelListing::from_table(&table).models);
+        let expected = format!("built-in model list used: {problem}");
+        assert_eq!(listing.degraded, [expected]);
+    }
 }

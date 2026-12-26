@@ -31,3 +31,6 @@ uuid.workspace = true
 [target.'cfg(unix)'.dependencies]
 akort-shim.workspace = true
 rustix.workspace = true
+
+[dev-dependencies]
+tracing-subscriber.workspace = true

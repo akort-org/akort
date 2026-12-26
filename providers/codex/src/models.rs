@@ -9,6 +9,7 @@ use akort_providers::provider::{DiscoveryError, DiscoveryRequest, ModelCatalog, 
 use serde_json::{Value, json};
 
 use crate::ENV_CODEX_HOME;
+use crate::provider::META;
 
 const TABLE: &[(&str, &str)] = &[
     ("gpt-6.3-astra", "GPT-6.3-Astra"),
@@ -23,7 +24,14 @@ const TABLE: &[(&str, &str)] = &[
 
 const PREFERRED: &[&str] = &["gpt-6.2-sol", "gpt-6.1-sol"];
 
-const ARGS: &[&str] = &["app-server"];
+/// The machine's own config may choose the OS keyring, which a fresh home does not undo.
+const ARGS: &[&str] = &[
+    "app-server",
+    "-c",
+    r#"cli_auth_credentials_store="file""#,
+    "-c",
+    r#"mcp_oauth_credentials_store="file""#,
+];
 const PAGE_ROWS: u32 = 100;
 const MAX_PAGES: usize = 10;
 const INITIALIZE_ID: u64 = 1;
@@ -70,7 +78,7 @@ impl ModelCatalog for CodexModels {
             let found = probe
                 .run(vec![initialize.to_string()], move |line| pages.read(line))
                 .await;
-            Ok(live_or_table(TABLE, found))
+            Ok(live_or_table(META.harness_key, TABLE, found))
         })
     }
 }

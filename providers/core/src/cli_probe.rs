@@ -2,6 +2,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::mpsc;
 use std::time::Duration;
 
 use akort_daemon_kernel::provider_catalog::DiscoveredModel;
@@ -10,6 +11,7 @@ use tokio::process::{Child, Command};
 use tokio::sync::oneshot;
 
 use crate::cli_login::CliLogin;
+use crate::probe::usable_model_text;
 use crate::provider::{BrowserLogin, ModelListing};
 
 /// How long a CLI may take to answer.
@@ -17,6 +19,9 @@ pub const DEADLINE: Duration = Duration::from_secs(10);
 
 const MAX_OUTPUT_BYTES: u64 = 8 * 1024 * 1024;
 const KILL_GRACE: Duration = Duration::from_secs(2);
+/// Longer than killing and removing may take together.
+const CLEANUP_LIMIT: Duration = Duration::from_secs(6);
+const EXIT_POLL: Duration = Duration::from_millis(50);
 const REMOVE_ATTEMPTS: u32 = 25;
 const REMOVE_PAUSE: Duration = Duration::from_millis(20);
 
@@ -80,40 +85,59 @@ pub struct CliProbe {
 }
 
 impl CliProbe {
-    /// Sends `opening`, then feeds each output line to `step`. The CLI's process group and home are gone when this returns, and soon after it is dropped.
+    /// Sends `opening`, then feeds each output line to `step`. The CLI's process group and home are gone when this returns or is dropped.
     pub async fn run<T: Send + 'static>(
         self,
         opening: Vec<String>,
         step: impl FnMut(&[u8]) -> Step<T> + Send + 'static,
     ) -> Result<T, ProbeError> {
-        // The task outlives a dropped caller, whose end of the channel closes, and still cleans up.
-        let (_caller, abandoned) = oneshot::channel::<()>();
-        tokio::spawn(self.run_to_cleanup(opening, step, abandoned))
-            .await
-            .unwrap_or_else(|error| {
-                tracing::warn!(%error, "cli_probe_task_failed");
-                Err(ProbeError::Abandoned)
-            })
+        let (tell, answer) = oneshot::channel();
+        let (abandon, abandoned) = oneshot::channel();
+        let (finish, finished) = mpsc::channel();
+        // A thread of its own: cleaning up blocks, and must go on when the caller's runtime stops.
+        let started = std::thread::Builder::new()
+            .name("cli-probe".into())
+            .spawn(move || {
+                let _finish = finish;
+                let _ = tell.send(self.run_to_cleanup(opening, step, abandoned));
+            });
+        started.map_err(|error| ProbeError::Spawn(error.kind()))?;
+        let _asking = Asking {
+            abandon: Some(abandon),
+            finished,
+        };
+        answer.await.unwrap_or_else(|_| {
+            tracing::warn!("cli_probe_thread_failed");
+            Err(ProbeError::Abandoned)
+        })
     }
 
-    async fn run_to_cleanup<T>(
+    /// Blocking.
+    fn run_to_cleanup<T>(
         self,
         opening: Vec<String>,
         step: impl FnMut(&[u8]) -> Step<T>,
         abandoned: oneshot::Receiver<()>,
     ) -> Result<T, ProbeError> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|error| ProbeError::Spawn(error.kind()))?;
+        // Declared before the child, so it is removed after the child is killed.
         let home = ProbeHome::create().map_err(|error| ProbeError::Home(error.kind()))?;
-        let child = self.command(&home.0)?.spawn();
-        let mut group = ProbeGroup(child.map_err(|error| ProbeError::Spawn(error.kind()))?);
-        let answer = tokio::select! {
-            answer = tokio::time::timeout(self.deadline, talk(&mut group.0, opening, step)) => {
-                answer.unwrap_or(Err(ProbeError::TimedOut(self.deadline)))
-            }
-            _ = abandoned => Err(ProbeError::Abandoned),
-        };
-        group.stop().await;
-        home.remove().await;
-        answer
+        let mut command = self.command(&home.0)?;
+        runtime.block_on(async {
+            let child = command.spawn();
+            let mut group = ProbeGroup(child.map_err(|error| ProbeError::Spawn(error.kind()))?);
+            let answer = tokio::select! {
+                answer = tokio::time::timeout(self.deadline, talk(&mut group.0, opening, step)) => {
+                    answer.unwrap_or(Err(ProbeError::TimedOut(self.deadline)))
+                }
+                _ = abandoned => Err(ProbeError::Abandoned),
+            };
+            group.stop().await;
+            answer
+        })
     }
 
     fn command(&self, home: &Path) -> Result<Command, ProbeError> {
@@ -144,6 +168,22 @@ impl CliProbe {
         #[cfg(unix)]
         command.process_group(0);
         Ok(command)
+    }
+}
+
+/// Dropping it ends the question and waits, for a bounded time, until its thread has cleaned up.
+struct Asking {
+    abandon: Option<oneshot::Sender<()>>,
+    /// Never carries a value; it closes when the thread ends.
+    finished: mpsc::Receiver<()>,
+}
+
+impl Drop for Asking {
+    fn drop(&mut self) {
+        drop(self.abandon.take());
+        if self.finished.recv_timeout(CLEANUP_LIMIT) == Err(mpsc::RecvTimeoutError::Timeout) {
+            tracing::warn!("cli_probe_cleanup_unfinished");
+        }
     }
 }
 
@@ -188,15 +228,20 @@ struct ProbeGroup(Child);
 impl ProbeGroup {
     fn kill(&mut self) {
         #[cfg(unix)]
-        if let Some(group) = self
-            .0
-            .id()
-            .and_then(|pid| i32::try_from(pid).ok())
-            .and_then(rustix::process::Pid::from_raw)
+        if let Some(group) = typed_pid(&self.0)
+            && let Err(error) =
+                rustix::process::kill_process_group(group, rustix::process::Signal::KILL)
         {
-            let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
+            let leader_ended = matches!(self.0.try_wait(), Ok(Some(_)));
+            if group_may_survive(error, leader_ended, cfg!(target_os = "macos")) {
+                tracing::warn!(group = group.as_raw_nonzero().get(), %error, "cli_probe_group_not_killed");
+            }
         }
-        let _ = self.0.start_kill();
+        if let Some(pid) = self.0.id()
+            && let Err(error) = self.0.start_kill()
+        {
+            tracing::warn!(pid, %error, "cli_probe_not_killed");
+        }
     }
 
     async fn stop(mut self) {
@@ -240,6 +285,43 @@ impl Drop for ProbeGroup {
     }
 }
 
+#[cfg(unix)]
+fn typed_pid(child: &Child) -> Option<rustix::process::Pid> {
+    rustix::process::Pid::from_raw(i32::try_from(child.id()?).ok()?)
+}
+
+/// macOS answers `EPERM` for a group whose only member is an ended, unreaped leader.
+#[cfg(unix)]
+fn group_may_survive(error: rustix::io::Errno, leader_ended: bool, macos: bool) -> bool {
+    use rustix::io::Errno;
+    error != Errno::SRCH && !(error == Errno::PERM && leader_ended && macos)
+}
+
+/// Resolves once `child` has ended. On Unix it stays unreaped, so its pid still names its own process group.
+pub async fn ended(child: &mut Child) {
+    while !has_ended(child) {
+        tokio::time::sleep(EXIT_POLL).await;
+    }
+}
+
+#[cfg(unix)]
+fn has_ended(child: &mut Child) -> bool {
+    use rustix::io::Errno;
+    use rustix::process::{WaitId, WaitIdOptions, waitid};
+
+    let Some(pid) = typed_pid(child) else {
+        return true;
+    };
+    let look = WaitIdOptions::EXITED | WaitIdOptions::NOWAIT | WaitIdOptions::NOHANG;
+    !matches!(waitid(WaitId::Pid(pid), look), Ok(None) | Err(Errno::INTR))
+}
+
+#[cfg(not(unix))]
+fn has_ended(child: &mut Child) -> bool {
+    !matches!(child.try_wait(), Ok(None))
+}
+
+/// Blocking to make and to drop.
 struct ProbeHome(PathBuf);
 
 impl ProbeHome {
@@ -257,66 +339,86 @@ impl ProbeHome {
         }
         Ok(home)
     }
-
-    /// A killed descendant may still be finishing a write, so removal is tried again; `Drop` tries last and warns.
-    async fn remove(self) {
-        for _ in 0..REMOVE_ATTEMPTS {
-            if tokio::fs::remove_dir_all(&self.0).await.is_ok() {
-                return;
-            }
-            tokio::time::sleep(REMOVE_PAUSE).await;
-        }
-    }
 }
 
 impl Drop for ProbeHome {
     fn drop(&mut self) {
-        match std::fs::remove_dir_all(&self.0) {
-            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-                tracing::warn!(home = %self.0.display(), %error, "cli_probe_home_left_behind");
+        // A killed descendant may still be finishing a write, so removal is tried again.
+        for _ in 0..REMOVE_ATTEMPTS {
+            if std::fs::remove_dir_all(&self.0).is_ok() {
+                return;
             }
-            _ => {}
+            std::thread::sleep(REMOVE_PAUSE);
         }
+        if let Err(error) = std::fs::remove_dir_all(&self.0) {
+            tracing::warn!(home = %self.0.display(), %error, "cli_probe_home_left_behind");
+        }
+    }
+}
+
+/// One warning per listing for the models that show their id because the provider gave them no usable label.
+pub fn warn_unlabelled(provider: &str, model_keys: &[String]) {
+    if let Some(first) = model_keys.first() {
+        let count = model_keys.len();
+        tracing::warn!(
+            provider,
+            count,
+            first,
+            "model_labels_missing: the model id is shown"
+        );
     }
 }
 
 /// The `(model_key, label)` rows a CLI listed, or all of `table` marked degraded. The table's label wins, and a row without a label shows its key.
 pub fn live_or_table(
+    provider: &str,
     table: &[(&str, &str)],
     found: Result<Vec<(String, String)>, ProbeError>,
 ) -> ModelListing {
-    let mut models: Vec<DiscoveredModel> = Vec::new();
-    let problem = match found {
-        Ok(rows) => {
-            for (key, label) in rows {
-                let (key, label) = (key.trim(), label.trim());
-                if key.is_empty() || models.iter().any(|model| model.model_key == key) {
-                    continue;
-                }
-                let known = table.iter().find(|(listed, _)| *listed == key);
-                let label = match known {
-                    Some((_, label)) => label,
-                    None if label.is_empty() => key,
-                    None => label,
-                };
-                models.push(DiscoveredModel {
-                    model_key: key.to_owned(),
-                    label: label.to_owned(),
-                });
-            }
-            "the command listed no models".to_owned()
-        }
-        Err(error) => error.to_string(),
-    };
-    if !models.is_empty() {
-        return ModelListing {
-            models,
-            degraded: Vec::new(),
-        };
-    }
-    ModelListing {
+    let from_table = |problem: String| ModelListing {
         degraded: vec![format!("built-in model list used: {problem}")],
         ..ModelListing::from_table(table)
+    };
+    let rows = match found {
+        Ok(rows) => rows,
+        Err(error) => return from_table(error.to_string()),
+    };
+    let mut models: Vec<DiscoveredModel> = Vec::new();
+    let (mut unlabelled, mut unusable) = (Vec::new(), 0_usize);
+    for (key, label) in rows {
+        let (key, label) = (key.trim(), label.trim());
+        if !usable_model_text(key) {
+            unusable += 1;
+            continue;
+        }
+        if models.iter().any(|model| model.model_key == key) {
+            continue;
+        }
+        let known = table.iter().find(|(listed, _)| *listed == key);
+        let label = match known {
+            Some((_, label)) => label,
+            None if usable_model_text(label) => label,
+            None => {
+                unlabelled.push(key.to_owned());
+                key
+            }
+        };
+        models.push(DiscoveredModel {
+            model_key: key.to_owned(),
+            label: label.to_owned(),
+        });
+    }
+    if models.is_empty() {
+        return from_table(match unusable {
+            0 => "the command listed no models".to_owned(),
+            _ => "the command listed no model with a usable id".to_owned(),
+        });
+    }
+    warn_unlabelled(provider, &unlabelled);
+    let degraded = (unusable > 0).then(|| format!("{unusable} listed models have no usable id"));
+    ModelListing {
+        models,
+        degraded: degraded.into_iter().collect(),
     }
 }
 

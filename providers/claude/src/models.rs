@@ -4,11 +4,12 @@ use std::time::Duration;
 
 use akort_daemon_kernel::Io;
 use akort_providers::cli_login::CliLogin;
-use akort_providers::cli_probe::{CliProbe, DEADLINE, Step, live_or_table};
+use akort_providers::cli_probe::{CliProbe, DEADLINE, ProbeError, Step, live_or_table};
 use akort_providers::provider::{DiscoveryError, DiscoveryRequest, ModelCatalog, ModelListing};
 use serde_json::{Value, json};
 
 use crate::ENV_CLAUDE_CONFIG_DIR;
+use crate::provider::META;
 
 const TABLE: &[(&str, &str)] = &[
     ("claude-opus-5-5", "Opus 5.5"),
@@ -34,6 +35,8 @@ const DEFAULT_ROW: &str = "default";
 pub(crate) struct ClaudeModels {
     pub(crate) cli: CliLogin,
     deadline: Duration,
+    /// As [`std::env::consts::OS`] names it.
+    os: &'static str,
 }
 
 impl ClaudeModels {
@@ -41,8 +44,16 @@ impl ClaudeModels {
         Self {
             cli,
             deadline: DEADLINE,
+            os: std::env::consts::OS,
         }
     }
+}
+
+/// Why Claude may not be started just to list models: on macOS it reads the login Keychain whatever its home is.
+fn listing_refusal(os: &str) -> Option<&'static str> {
+    (os == "macos").then_some(
+        "Claude Code is not asked on macOS, where it would read the login Keychain (anthropics/claude-code#70697)",
+    )
 }
 
 impl ModelCatalog for ClaudeModels {
@@ -55,6 +66,10 @@ impl ModelCatalog for ClaudeModels {
         _request: &'a DiscoveryRequest,
     ) -> Io<'a, Result<ModelListing, DiscoveryError>> {
         Box::pin(async {
+            if let Some(reason) = listing_refusal(self.os) {
+                let refused = Err(ProbeError::Refused(reason));
+                return Ok(live_or_table(META.harness_key, TABLE, refused));
+            }
             let probe = CliProbe {
                 cli: self.cli.clone(),
                 args: ARGS,
@@ -67,7 +82,7 @@ impl ModelCatalog for ClaudeModels {
                 "request": { "subtype": "initialize" },
             });
             let found = probe.run(vec![initialize.to_string()], read_answer).await;
-            Ok(live_or_table(TABLE, found))
+            Ok(live_or_table(META.harness_key, TABLE, found))
         })
     }
 }

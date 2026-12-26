@@ -40,4 +40,5 @@ tracing.workspace = true
 [dev-dependencies]
 akort-daemon-kernel = { workspace = true, features = ["test-support"] }
 akort-shim.workspace = true
+tracing-subscriber.workspace = true
 uuid.workspace = true

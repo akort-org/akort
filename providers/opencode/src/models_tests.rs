@@ -139,7 +139,6 @@ async fn every_failure_kills_the_server_and_says_a_typed_model_works() {
             "OpenCode kept answering with a server error within 3s",
         ),
         (json!("hang"), "OpenCode did not answer within 3s"),
-        #[cfg(target_os = "linux")]
         (json!("exit"), "OpenCode exited before it listed its models"),
     ] {
         let home = Home::new(&answers);
@@ -202,9 +201,9 @@ async fn no_home_or_no_binary_is_an_error() {
 }
 
 #[test]
-fn rows_without_a_usable_id_degrade_and_a_bad_name_falls_back_to_the_key() {
+fn rows_without_a_usable_id_degrade() {
     let rows = [
-        row("p", "ok", "\u{7}", true),
+        row("p", "ok", "Fine", true),
         row("a/b", "x", "X", true),
         row("p", "", "X", true),
         row("p", "a\nb", "X", true),
@@ -215,7 +214,7 @@ fn rows_without_a_usable_id_degrade_and_a_bad_name_falls_back_to_the_key() {
         .expect("one model");
     assert_eq!(served.models.len(), 1);
     assert_eq!(served.models[0].model_key, "p/ok");
-    assert_eq!(served.models[0].label, "p/ok");
+    assert_eq!(served.models[0].label, "Fine");
     let problem = "4 models have no usable id and 0 beyond 2048 were left out";
     assert_eq!(served.problem.as_deref(), Some(problem));
     assert_eq!(
@@ -223,4 +222,48 @@ fn rows_without_a_usable_id_degrade_and_a_bad_name_falls_back_to_the_key() {
         Ok(None)
     );
     assert!(parse(&json!({ "data": [{}] })).is_err());
+}
+
+#[derive(Clone, Default)]
+struct Log(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Log {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().expect("log").write(bytes)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The only test that may reach this warning: a first use on another thread could switch it off for good.
+#[test]
+fn names_replaced_by_the_id_are_warned_about_once() {
+    let log = Log::default();
+    let writer = log.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    let rows = [
+        row("p", "x", "", true),
+        row("p", "y", "\u{7}", true),
+        row("p", "z", "Z", true),
+    ];
+    tracing::subscriber::with_default(subscriber, || {
+        tracing::callsite::rebuild_interest_cache();
+        let served = parse(&json!({ "data": rows }))
+            .expect("a list")
+            .expect("models");
+        let labels: Vec<&str> = served
+            .models
+            .iter()
+            .map(|model| model.label.as_str())
+            .collect();
+        assert_eq!(labels, ["p/x", "p/y", "Z"]);
+    });
+    let logged = String::from_utf8(log.0.lock().expect("log").clone()).expect("text");
+    assert_eq!(logged.lines().count(), 1, "{logged}");
+    assert!(logged.contains("provider=\"opencode\" count=2"), "{logged}");
 }

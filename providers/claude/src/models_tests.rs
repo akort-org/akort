@@ -16,7 +16,11 @@ fn models(binary: &Path, deadline: Duration) -> ClaudeModels {
         binary: binary.to_owned(),
         search_path: Some("/usr/bin:/bin".into()),
     };
-    ClaudeModels { cli, deadline }
+    ClaudeModels {
+        cli,
+        deadline,
+        os: "linux",
+    }
 }
 
 /// Written by a shell: a file open for writing here could leak into a concurrent fork and fail with `ETXTBSY`.
@@ -72,7 +76,6 @@ echo '{"type":"control_response","response":{"subtype":"success","request_id":"r
 DEFAULT,
 {"value":"opus","resolvedModel":"claude-opus-5-5","displayName":"Opus"},
 {"value":"next","resolvedModel":"claude-next-1","displayName":"Next"},
-{"value":"alias","displayName":"No full id"},
 {"value":"again","resolvedModel":"claude-next-1","displayName":"Again"}]}}}' | tr -d '\n'
 echo"#;
     let with_default = |model: &str| {
@@ -123,6 +126,33 @@ async fn a_hanging_command_falls_back_to_the_table_and_leaves_no_home() {
     assert_table(&listing, "did not answer within 2s");
     let home = std::fs::read_to_string(dir.0.join("home")).unwrap();
     assert!(Path::new(&home).is_absolute() && !Path::new(&home).exists());
+}
+
+#[tokio::test]
+async fn macos_gets_the_table_without_starting_claude() {
+    assert_eq!(listing_refusal("linux"), None);
+    assert_eq!(listing_refusal("windows"), None);
+    let dir = TempDir::new("claude-models-macos");
+    let binary = dir.0.join("claude");
+    write_script(&binary, r#": >"${0%/*}/started""#);
+    let mut models = models(&binary, DEADLINE);
+    let started = dir.0.join("started");
+    models.os = "macos";
+    assert_table(&discover(&models).await, "login Keychain");
+    assert!(!started.exists());
+    models.os = "linux";
+    assert_table(&discover(&models).await, "ended without an answer");
+    assert!(started.exists());
+}
+
+#[tokio::test]
+async fn a_row_without_a_full_id_degrades_the_listing() {
+    let listing = listed(
+        r#"read -r _; echo '{"type":"control_response","response":{"request_id":"r1","response":{"models":[{"value":"opus","resolvedModel":"claude-opus-5-5"},{"value":"alias","displayName":"No full id"}]}}}'"#,
+    )
+    .await;
+    assert_eq!(listing.models.len(), 1);
+    assert_eq!(listing.degraded, ["1 listed models have no usable id"]);
 }
 
 #[tokio::test]
