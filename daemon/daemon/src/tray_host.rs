@@ -155,16 +155,10 @@ impl TrayHandle {
         self.0.stopping();
     }
 
-    /// akortd is about to restart: "Quit Akort" still works and prevents that.
+    /// An update began: akortd takes no new work and restarts, also after a rollback. "Quit Akort" still works and prevents that.
     pub fn updating(&self) {
         self.0
             .change(&[TrayActions::All], TrayActions::QuitOnly, UPDATING);
-    }
-
-    /// The update was called off before akortd stopped serving.
-    pub fn serving_again(&self) {
-        self.0
-            .change(&[TrayActions::QuitOnly], TrayActions::All, RUNNING);
     }
 
     /// Resolves when the icon or the last closed window ends akortd; call it after `ready`.

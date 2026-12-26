@@ -1957,16 +1957,6 @@ impl akort_daemon::updater::activate::ActivationRuntimeHooks for UpdateRuntime {
         Box::pin(async { Ok(()) })
     }
 
-    /// The first step of every rollback; one that restarts akortd in the end shows the update again.
-    fn terminate_candidate(&self) -> HookFuture<'_, ()> {
-        if let Some(tray) = &self.tray
-            && !*self.stop.borrow()
-        {
-            tray.serving_again();
-        }
-        Box::pin(async { Ok(()) })
-    }
-
     fn resume_after_rollback(&self, _runtime_released: bool) -> HookFuture<'_, ()> {
         Box::pin(async move {
             // Admission and dispatch were closed for good, so the restored binary restarts and resumes from the handoff.
@@ -4266,7 +4256,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_icon_shows_an_update_until_it_is_called_off() {
+    async fn the_icon_shows_an_update_through_a_rollback() {
         use akort_daemon::updater::activate::ActivationRuntimeHooks;
         use akort_tray::TrayActions;
         let dir = temp_state_dir("tray-update");
@@ -4289,14 +4279,11 @@ mod tests {
         runtime.close_admission().await.unwrap();
         shows("Akort · Updating…", TrayActions::QuitOnly);
         runtime.terminate_candidate().await.unwrap();
-        shows("Akort · Running", TrayActions::All);
-        runtime.resume_after_rollback(false).await.unwrap();
         shows("Akort · Updating…", TrayActions::QuitOnly);
-        runtime.terminate_candidate().await.unwrap();
+        runtime.resume_after_rollback(false).await.unwrap();
         shows("Akort · Updating…", TrayActions::QuitOnly);
         tray.stopping();
         runtime.close_admission().await.unwrap();
-        tray.serving_again();
         shows("Akort · Stopping…", TrayActions::None);
         runtime.daemon.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
