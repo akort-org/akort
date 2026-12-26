@@ -2,6 +2,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use akort_daemon_containment::process::ProcfsHost;
+use akort_daemon_kernel::provider_catalog::AccountModels;
 use akort_daemon_kernel::state::{AccountEndpoint, SecretRef};
 use akort_providers::probe::MAX_MODEL_KEY_BYTES;
 use akort_providers::provider::{
@@ -80,6 +81,10 @@ async fn discover(accounts: Vec<DiscoveryAccount>) -> Result<ModelListing, Disco
         .expect("discovery is bounded")
 }
 
+fn exactly(keys: &[&str]) -> AccountModels {
+    AccountModels::Exactly(keys.iter().map(|key| (*key).to_owned()).collect())
+}
+
 fn keys(listing: &ModelListing) -> Vec<&str> {
     let keys = listing.models.iter();
     keys.map(|model| model.model_key.as_str()).collect()
@@ -91,10 +96,9 @@ async fn a_server_list_becomes_the_models() {
     let found = discover(vec![account("a", &format!("{}/v1", server.url))])
         .await
         .expect("listed");
-    assert_eq!(
-        found,
-        ModelListing::from_table(&[("qwen3", "qwen3"), ("llama", "llama")])
-    );
+    let table = ModelListing::from_table(&[("qwen3", "qwen3"), ("llama", "llama")]);
+    let accounts = Some([("a".into(), exactly(&["llama", "qwen3"]))].into());
+    assert_eq!(found, ModelListing { accounts, ..table });
     let asked = server.requests.recv().await.expect("one request");
     assert!(asked.starts_with("get /v1/models http/1.1"), "{asked}");
     assert!(!asked.contains("authorization"), "{asked}");
@@ -175,11 +179,14 @@ async fn accounts_are_merged_and_a_broken_one_only_degrades() {
     let first = serve(listing(&["shared", "one"])).await;
     let second = serve(listing(&["two", "shared"])).await;
     let down = serve(Some((500, String::new()))).await;
+    let mut bare = account("e", "");
+    bare.endpoint = None;
     let found = discover(vec![
         account("a", &first.url),
         account("b", &down.url),
         account("c", &second.url),
         account("d", "http://not-loopback.test"),
+        bare,
     ])
     .await
     .expect("two servers answer");
@@ -188,9 +195,18 @@ async fn accounts_are_merged_and_a_broken_one_only_degrades() {
         found.degraded,
         [
             "account b: its server answered HTTP 500",
-            "account d: its endpoint cannot be used"
+            "account d: its endpoint cannot be used",
+            "account e: it has no endpoint to ask"
         ]
     );
+    let said = [
+        ("a".into(), exactly(&["one", "shared"])),
+        ("b".into(), AccountModels::Failed),
+        ("c".into(), exactly(&["shared", "two"])),
+        ("d".into(), AccountModels::Failed),
+        ("e".into(), exactly(&[])),
+    ];
+    assert_eq!(found.accounts, Some(said.into()));
 }
 
 #[tokio::test]
@@ -218,6 +234,8 @@ async fn unusable_and_excess_rows_degrade_the_list() {
         .await
         .expect("one");
     assert_eq!(keys(&found), ["ok"]);
+    let some = AccountModels::AtLeast(["ok".to_owned()].into());
+    assert_eq!(found.accounts, Some([("a".into(), some)].into()));
     assert_eq!(
         found.degraded,
         ["account a: 3 listed models have no usable id"]

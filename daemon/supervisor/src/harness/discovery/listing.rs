@@ -18,6 +18,7 @@ use crate::process::ProcessHost;
 use crate::routing::accounts::{Binding, list};
 
 pub(super) const LISTING_LIMIT: Duration = Duration::from_secs(120);
+const MAX_REASON_BYTES: usize = 1024;
 
 pub(super) async fn list_models(
     daemon: Arc<AkortDaemon>,
@@ -68,4 +69,9 @@ async fn account_homes(
         .into_iter()
         .filter_map(|row| Some((row.account_id, home(row.binding)?)))
         .collect())
+}
+
+/// A reason as a receipt carries it.
+pub(super) fn shorten(reason: &str) -> &str {
+    &reason[..reason.floor_char_boundary(MAX_REASON_BYTES)]
 }

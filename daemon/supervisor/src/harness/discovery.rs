@@ -4,9 +4,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
+use akort_daemon_kernel::provider_catalog::AccountModels;
 use akort_daemon_mission::harness::catalog_sync::{
-    AccountSet, ListingIntent, discovery_accounts, install_listing, needs_sync, pending_listings,
-    settle_listing, sync_catalog, sync_harness,
+    AccountSet, Listing, ListingIntent, accounts_fingerprint, discovery_accounts, install_listing,
+    needs_sync, pending_listings, settle_listing, sync_catalog, sync_harness,
 };
 use akort_proto::v1;
 use akort_proto::v1::event::Change;
@@ -24,11 +25,10 @@ use crate::state::Entity;
 use crate::storage::CommitBatch;
 
 mod listing;
-use listing::list_models;
+use listing::{list_models, shorten};
 
 const RETRY_FIRST: Duration = Duration::from_secs(30);
 const RETRY_CAP: Duration = Duration::from_secs(600);
-const MAX_REASON_BYTES: usize = 1024;
 
 /// The running service; `stop` signals it and joins, and it also exits on daemon shutdown.
 pub struct HarnessSync {
@@ -73,6 +73,10 @@ pub async fn start_harness_sync(
         endpoints,
         lanes,
         taken: BTreeSet::new(),
+        unsettled: Vec::new(),
+        seen: None,
+        repair_at: None,
+        repairs: 0,
         runs: JoinSet::new(),
     };
     let (stop_tx, stop_rx) = oneshot::channel();
@@ -104,10 +108,15 @@ struct FailedRun {
 }
 
 enum Ended {
-    Installed,
+    /// `retry` when an account did not answer.
+    Installed {
+        retry: bool,
+    },
     /// The accounts changed while it ran, so it answers nobody.
     Stale,
     Failed(String),
+    /// The ledger refused the outcome, so its requests are still open.
+    Unstored(String),
 }
 
 struct Service {
@@ -116,8 +125,15 @@ struct Service {
     host: Arc<dyn ProcessHost>,
     endpoints: Arc<dyn EndpointSource>,
     lanes: BTreeMap<String, Lane>,
-    /// Intent keys of the requests held in a lane.
+    /// Intent keys of the requests this service holds until their settlement commits.
     taken: BTreeSet<String>,
+    /// Requests whose refusal the ledger did not take yet, with the reason.
+    unsettled: Vec<(Vec<ListingIntent>, String)>,
+    /// The accounts as the last commit left them.
+    seen: Option<u64>,
+    /// When to go over the ledger again after it failed.
+    repair_at: Option<Instant>,
+    repairs: u32,
     runs: JoinSet<Result<ModelListing, String>>,
 }
 
@@ -136,6 +152,7 @@ impl Service {
                 _ = async { let _ = shutdown.wait_for(|stopped| *stopped).await; } => break,
                 Some(ended) = self.runs.join_next_with_id() => self.finish(ended).await,
                 () = sleep_until(retry_at) => self.consider_all().await,
+                () = sleep_until(self.repair_at) => self.repair().await,
                 received = commits.recv() => match received {
                     Ok(batch) => self.follow(&batch).await,
                     Err(RecvError::Lagged(_)) => self.resync().await,
@@ -147,6 +164,7 @@ impl Service {
     }
 
     async fn resync(&mut self) {
+        self.seen = Some(self.daemon.read(accounts_fingerprint));
         for key in self.keys() {
             self.sync(&key).await;
         }
@@ -154,31 +172,43 @@ impl Service {
         self.consider_all().await;
     }
 
+    /// Not every commit that moves an account carries an event of that account, so each one is compared.
     async fn follow(&mut self, batch: &CommitBatch) {
-        let mut touched = BTreeSet::new();
-        let mut asked = false;
-        for (_, event, _) in &batch.events {
-            match &event.change {
-                Some(Change::Account(account)) => {
-                    touched.insert(account.harness_key.clone());
-                }
-                // A deletion does not say whose account it was.
-                Some(Change::Deleted(gone)) if gone.kind == v1::Account::KIND => {
-                    touched.extend(self.keys());
-                }
-                Some(Change::Receipt(receipt)) => asked |= accepts_a_listing(receipt),
-                _ => {}
-            }
-        }
-        for key in touched {
-            if self.lanes.contains_key(&key) {
+        let accounts = Some(self.daemon.read(accounts_fingerprint));
+        let moved = self.seen != accounts;
+        self.seen = accounts;
+        if moved {
+            for key in self.keys() {
                 self.sync(&key).await;
-                self.consider(&key).await;
             }
         }
+        let asked = batch.events.iter().any(|(_, event, _)| {
+            matches!(&event.change, Some(Change::Receipt(receipt)) if accepts_a_listing(receipt))
+        });
         if asked {
             self.take_requests().await;
+        }
+        if moved || asked {
             self.consider_all().await;
+        }
+    }
+
+    /// Goes over everything the ledger refused before; a new refusal plans the next, later round.
+    async fn repair(&mut self) {
+        self.repair_at = None;
+        for (intents, reason) in std::mem::take(&mut self.unsettled) {
+            self.refuse(intents, reason).await;
+        }
+        self.resync().await;
+        if self.repair_at.is_none() {
+            self.repairs = 0;
+        }
+    }
+
+    fn plan_repair(&mut self) {
+        if self.repair_at.is_none() {
+            self.repairs = self.repairs.saturating_add(1);
+            self.repair_at = Some(Instant::now() + retry_delay(self.repairs));
         }
     }
 
@@ -194,8 +224,9 @@ impl Service {
             .min()
     }
 
-    async fn sync(&self, key: &str) {
-        if !self.daemon.read(|state| needs_sync(state, key)) {
+    async fn sync(&mut self, key: &str) {
+        let env = self.daemon.environment_id();
+        if !self.daemon.read(|state| needs_sync(state, env, key)) {
             return;
         }
         let harness_key = key.to_owned();
@@ -204,7 +235,8 @@ impl Service {
             .host(move |tx| sync_harness(tx, &harness_key))
             .await;
         if let Some(reason) = refusal(synced) {
-            tracing::warn!(harness_key = key, %reason, "harness not synced with its accounts");
+            tracing::warn!(harness_key = key, %reason, "harness not synced with its accounts; trying again later");
+            self.plan_repair();
         }
     }
 
@@ -212,7 +244,8 @@ impl Service {
         let pending = match self.daemon.query_ledger(pending_listings).await {
             Ok(pending) => pending,
             Err(error) => {
-                tracing::warn!(%error, "model listing requests could not be read; they stay pending");
+                tracing::warn!(%error, "model listing requests could not be read; trying again later");
+                self.plan_repair();
                 return;
             }
         };
@@ -228,7 +261,7 @@ impl Service {
                     let reason = accounts.err().unwrap_or_else(|| {
                         "no installed provider can list the models of this harness".into()
                     });
-                    self.refuse(vec![intent], &reason).await;
+                    self.refuse(vec![intent], reason).await;
                 }
             }
         }
@@ -251,7 +284,7 @@ impl Service {
             Err(reason) => {
                 (lane.listed, lane.failed) = (None, None);
                 let waiting = std::mem::take(&mut lane.waiting);
-                self.refuse(waiting, &reason).await;
+                self.refuse(waiting, reason).await;
                 return;
             }
         };
@@ -298,52 +331,63 @@ impl Service {
         }) else {
             return;
         };
-        let outcome = outcome.and_then(|listing| match listing.models.is_empty() {
-            true => Err("the provider listed no models".to_owned()),
-            false => Ok(listing),
-        });
-        let ended = match outcome {
-            Ok(listing) => self.install(&key, &run, listing).await,
-            Err(reason) => {
-                let now = self.daemon.read(|state| discovery_accounts(state, &key));
-                if now.as_ref() == Ok(&run.accounts) {
-                    Ended::Failed(reason)
-                } else {
-                    Ended::Stale
-                }
-            }
-        };
+        let ended = self.conclude(&key, &run, outcome).await;
         self.record(&key, run, ended).await;
         self.consider(&key).await;
     }
 
-    async fn install(&self, key: &str, run: &Run, listing: ModelListing) -> Ended {
-        for reason in &listing.degraded {
-            tracing::warn!(harness_key = key, %reason, "model listing degraded: it may miss models, so none is removed");
+    /// Stores the outcome and answers its requests in one transaction, unless the accounts are no longer the listed ones.
+    async fn conclude(&self, key: &str, run: &Run, outcome: Result<ModelListing, String>) -> Ended {
+        let outcome = outcome.and_then(|listing| match listing.models.is_empty() {
+            true => Err("the provider listed no models".to_owned()),
+            false => Ok(listing),
+        });
+        for reason in outcome.iter().flat_map(|listing| &listing.degraded) {
+            tracing::warn!(harness_key = key, %reason, "model listing degraded: it may miss models");
         }
+        let unstored = match &outcome {
+            Ok(_) => "the model list could not be stored".to_owned(),
+            Err(reason) => reason.clone(),
+        };
         let (harness_key, accounts, intents) =
             (key.to_owned(), run.accounts.clone(), run.intents.clone());
-        let installed = self
+        let stored = self
             .daemon
             .host(move |tx| {
                 if discovery_accounts(tx.state(), &harness_key).as_ref() != Ok(&accounts) {
-                    return Ok(false);
+                    return Ok(Ended::Stale);
                 }
-                let complete = listing.degraded.is_empty();
-                install_listing(tx, &harness_key, &listing.models, complete)?;
+                let (answer, ended) = match outcome {
+                    Ok(listing) => {
+                        let ModelListing {
+                            models,
+                            degraded,
+                            accounts,
+                        } = &listing;
+                        let listed = Listing {
+                            models,
+                            accounts: accounts.as_ref(),
+                            complete: degraded.is_empty(),
+                        };
+                        install_listing(tx, &harness_key, &listed)?;
+                        let mut answers = accounts.iter().flat_map(BTreeMap::values);
+                        let retry = answers.any(|answer| *answer == AccountModels::Failed);
+                        (None, Ended::Installed { retry })
+                    }
+                    Err(reason) => (Some(shorten(&reason).to_owned()), Ended::Failed(reason)),
+                };
                 for intent in &intents {
-                    settle_listing(tx, intent, Ok(()))?;
+                    settle_listing(tx, intent, answer.as_deref().map_or(Ok(()), Err))?;
                 }
-                Ok(true)
+                Ok(ended)
             })
             .await;
-        match installed {
-            Ok(Ok(true)) => Ended::Installed,
-            Ok(Ok(false)) => Ended::Stale,
+        match stored {
+            Ok(Ok(ended)) => ended,
             other => {
                 let error = refusal(other).unwrap_or_default();
-                tracing::warn!(harness_key = key, %error, "a model listing was not stored");
-                Ended::Failed("the model list could not be stored".into())
+                tracing::warn!(harness_key = key, %error, "the outcome of a model listing was not stored");
+                Ended::Unstored(unstored)
             }
         }
     }
@@ -352,59 +396,69 @@ impl Service {
         let Some(lane) = self.lanes.get_mut(key) else {
             return;
         };
-        match ended {
-            Ended::Installed => {
-                (lane.listed, lane.failed) = (Some(run.accounts), None);
-                self.release(&run.intents);
-            }
+        let reason = match &ended {
             Ended::Stale => {
                 tracing::info!(
                     harness_key = key,
                     "model listing dropped: its accounts changed while it ran"
                 );
                 lane.waiting.splice(0..0, run.intents);
+                return;
             }
-            Ended::Failed(reason) => {
-                let earlier = lane
-                    .failed
-                    .take_if(|failed| failed.accounts == run.accounts);
-                let attempts = earlier.map_or(1, |failed| failed.attempts.saturating_add(1));
-                let retry_in = retry_delay(attempts);
-                lane.failed = Some(FailedRun {
-                    accounts: run.accounts,
-                    attempts,
-                    retry_at: Instant::now() + retry_in,
-                });
-                tracing::warn!(
-                    harness_key = key,
-                    %reason,
-                    attempts,
-                    retry_in_secs = retry_in.as_secs(),
-                    "model discovery failed; the models listed before stay"
-                );
-                self.refuse(run.intents, &reason).await;
+            Ended::Installed { retry } => {
+                lane.listed = Some(run.accounts.clone());
+                retry.then_some("an account did not answer")
             }
+            Ended::Failed(reason) | Ended::Unstored(reason) => Some(reason.as_str()),
+        };
+        let earlier = lane
+            .failed
+            .take()
+            .filter(|failed| failed.accounts == run.accounts);
+        if let Some(reason) = reason {
+            let attempts = earlier.map_or(1, |failed| failed.attempts.saturating_add(1));
+            let retry_in = retry_delay(attempts);
+            lane.failed = Some(FailedRun {
+                accounts: run.accounts,
+                attempts,
+                retry_at: Instant::now() + retry_in,
+            });
+            tracing::warn!(
+                harness_key = key,
+                %reason,
+                attempts,
+                retry_in_secs = retry_in.as_secs(),
+                "model discovery incomplete; the models listed before stay"
+            );
+        }
+        match ended {
+            Ended::Unstored(reason) => self.refuse(run.intents, reason).await,
+            _ => self.release(&run.intents),
         }
     }
 
-    async fn refuse(&mut self, intents: Vec<ListingIntent>, reason: &str) {
+    /// Answers the requests with the reason; the service keeps those the ledger does not take and tries again.
+    async fn refuse(&mut self, intents: Vec<ListingIntent>, reason: String) {
         if intents.is_empty() {
             return;
         }
-        let cut = reason.floor_char_boundary(MAX_REASON_BYTES);
-        let (asked, reason) = (intents.clone(), reason[..cut].to_owned());
+        let (asked, answer) = (intents.clone(), shorten(&reason).to_owned());
         let settled = self
             .daemon
             .host(move |tx| {
                 asked
                     .iter()
-                    .try_for_each(|intent| settle_listing(tx, intent, Err(&reason)))
+                    .try_for_each(|intent| settle_listing(tx, intent, Err(&answer)))
             })
             .await;
-        if let Some(error) = refusal(settled) {
-            tracing::warn!(%error, "model listing requests could not be answered; they stay pending");
+        match refusal(settled) {
+            None => self.release(&intents),
+            Some(error) => {
+                tracing::warn!(%error, "model listing requests could not be answered; trying again later");
+                self.unsettled.push((intents, reason));
+                self.plan_repair();
+            }
         }
-        self.release(&intents);
     }
 
     fn release(&mut self, intents: &[ListingIntent]) {

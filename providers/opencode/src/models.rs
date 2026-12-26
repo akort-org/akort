@@ -1,6 +1,5 @@
 //! OpenCode has no built-in model list; a one-shot server in each account's own home names the models that account can use.
 
-use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -8,13 +7,15 @@ use std::time::Duration;
 
 use akort_daemon_containment::containment::{ContainedChild, ContainmentMode};
 use akort_daemon_kernel::Io;
-use akort_daemon_kernel::provider_catalog::DiscoveredModel;
+use akort_daemon_kernel::provider_catalog::{AccountModels, DiscoveredModel};
 use akort_providers::cli_probe::{ended, warn_unlabelled};
+use akort_providers::listing::{Question, Served, ask_accounts};
 use akort_providers::probe::usable_model_text;
-use akort_providers::provider::{DiscoveryError, DiscoveryRequest, ModelCatalog, ModelListing};
+use akort_providers::provider::{
+    DiscoveryAccount, DiscoveryError, DiscoveryRequest, ModelCatalog, ModelListing,
+};
 use http::Method;
 use serde_json::Value;
-use tokio::task::JoinSet;
 
 use crate::{
     ENV_SERVER_PASSWORD, Endpoint, HostPid, OpenCodeHost, authorization, free_port, new_client,
@@ -56,13 +57,6 @@ const HOME_DIRS: [(&str, &str); 4] = [
 pub(crate) struct OpenCodeModels {
     binary: PathBuf,
     timeout: Duration,
-}
-
-/// What one account's server listed, and why that may not be all of it.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) struct Served {
-    pub(crate) models: Vec<DiscoveredModel>,
-    pub(crate) problem: Option<String>,
 }
 
 /// A foreground server for one listing; dropping it kills its whole process group.
@@ -245,55 +239,32 @@ impl OpenCodeModels {
     }
 
     async fn list(&self, request: &DiscoveryRequest) -> Result<ModelListing, DiscoveryError> {
-        let mut homes = Vec::new();
-        for account in &request.accounts {
-            match &account.home {
-                Some(home) => homes.push((account.account_key.as_str(), home)),
-                None => tracing::warn!(
-                    provider = "opencode",
-                    account_key = account.account_key,
-                    "model_discovery_account_skipped: the account has no home"
-                ),
-            }
-        }
-        if homes.is_empty() {
+        if request
+            .accounts
+            .iter()
+            .all(|account| account.home.is_none())
+        {
             return Err(DiscoveryError(format!(
                 "no OpenCode account has a home to list models from; {STILL_USABLE}"
             )));
         }
-        let mut asked = JoinSet::new();
-        for (index, (_, home)) in homes.iter().enumerate() {
-            let (binary, home) = (self.binary.clone(), home.to_path_buf());
-            let answer = ask(binary, home, self.timeout);
-            asked.spawn(async move { (index, answer.await) });
-        }
-        let mut answers: Vec<Result<Served, String>> = Vec::new();
-        answers.resize_with(homes.len(), || Err("asking OpenCode was aborted".into()));
-        while let Some(joined) = asked.join_next().await {
-            if let Ok((index, served)) = joined {
-                answers[index] = served;
-            }
-        }
-        let mut seen = BTreeSet::new();
-        let (mut models, mut degraded) = (Vec::new(), Vec::new());
-        for ((key, _), answer) in homes.iter().zip(answers) {
-            let (listed, problem) = match answer {
-                Ok(served) => (served.models, served.problem),
-                Err(problem) => (Vec::new(), Some(problem)),
+        let question = |account: &DiscoveryAccount| {
+            let question = match account.home.clone() {
+                Some(home) => Question::Ask(ask(self.binary.clone(), home, self.timeout)),
+                // A model typed for it still works, so it is not known to serve none.
+                None => {
+                    Question::Skip("it has no home to list models from", AccountModels::Unknown)
+                }
             };
-            degraded.extend(problem.map(|problem| format!("account {key}: {problem}")));
-            models.extend(
-                listed
-                    .into_iter()
-                    .filter(|model| seen.insert(model.model_key.clone())),
-            );
-        }
-        match models.is_empty() {
+            (account.account_key.clone(), question)
+        };
+        let listing = ask_accounts(request.accounts.iter().map(question).collect()).await;
+        match listing.models.is_empty() {
             true => Err(DiscoveryError(format!(
                 "{}; {STILL_USABLE}",
-                degraded.join("; ")
+                listing.degraded.join("; ")
             ))),
-            false => Ok(ModelListing { models, degraded }),
+            false => Ok(listing),
         }
     }
 }

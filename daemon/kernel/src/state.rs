@@ -952,6 +952,24 @@ pub struct AccountMeta {
     /// Native codex thread id to the cumulative token total already counted for it; one u64 per thread per account, pruned when sessions retire (L4b follow-up).
     #[serde(default)]
     pub codex_thread_totals: BTreeMap<String, u64>,
+    /// What the account last listed; read it through [`Self::known_models`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub served_models: Option<ServedModels>,
+}
+
+impl AccountMeta {
+    /// Model key to label of what the account serves; `None` when unknown, as it is after a move to another endpoint.
+    pub fn known_models(&self) -> Option<&BTreeMap<String, String>> {
+        let served = self.served_models.as_ref()?;
+        (served.endpoint == self.endpoint).then_some(&served.models)
+    }
+}
+
+/// The models an account listed, and the endpoint it listed them at.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServedModels {
+    pub endpoint: Option<AccountEndpoint>,
+    pub models: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1308,6 +1326,7 @@ mod tests {
             r#"{"pool_key":"p","aimd_window":1,"aimd_capacity":1,"launches_in_window":0,"retry_after_until_ms":null,"outage_since_ms":null,"drain_request":null}"#,
         )
         .expect("old account row");
+        assert_eq!(account.known_models(), None);
         assert_eq!((account.endpoint, account.probe_epoch), (None, 0));
         let internal: InternalState = serde_json::from_str(
             r#"{"seeded_atlas":true,"sequence":3,"agent_ordinal":0,"agents":{},"nodes":{},"accounts":{},"missions":{},"review_slots":{},"policy_active_ordinal":{},"resources":{},"pairing_codes":{}}"#,

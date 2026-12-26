@@ -1,5 +1,7 @@
 //! Plain facts about the installed providers, readable below the provider crates.
 
+use std::collections::BTreeSet;
+
 use akort_proto::v1::CapabilitySupport;
 
 use crate::login_files::UncopyableTrace;
@@ -146,6 +148,18 @@ pub struct CatalogEntry {
 pub struct DiscoveredModel {
     pub model_key: String,
     pub label: String,
+}
+
+/// What one account said about the models it serves, by model key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AccountModels {
+    Exactly(BTreeSet<String>),
+    /// These and maybe more.
+    AtLeast(BTreeSet<String>),
+    /// It did not answer, so what it said before still stands.
+    Failed,
+    /// It cannot be asked, so nothing is known about it.
+    Unknown,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]

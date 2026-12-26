@@ -419,6 +419,7 @@ pub fn live_or_table(
     ModelListing {
         models,
         degraded: degraded.into_iter().collect(),
+        accounts: None,
     }
 }
 

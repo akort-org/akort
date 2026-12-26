@@ -3,10 +3,11 @@
 use akort_daemon_kernel::Io;
 use akort_daemon_kernel::provider_catalog::{AdapterFamily, HomeContract, ProviderMeta};
 use akort_daemon_kernel::test_support::TempDir;
+use akort_provider_local_v1::provider::LocalV1Provider;
 use akort_providers::pool::RuntimeAdapter;
 use akort_providers::provider::{
     AuthImport, BrowserLogin, DiscoveryAccount, DiscoveryError, DiscoveryRequest, EndpointProvider,
-    IdentityExtractor, Lifecycle, ModelCatalog, Provider, RuntimeWiring,
+    IdentityExtractor, Lifecycle, ModelCatalog, Provider, ProviderSettings, RuntimeWiring,
 };
 use tokio::sync::mpsc;
 use v1::ReceiptPhase;
@@ -98,7 +99,7 @@ pub(super) fn listing(keys: &[&str]) -> ModelListing {
 pub(super) struct Rig {
     dir: TempDir,
     pub(super) daemon: Arc<AkortDaemon>,
-    registry: Arc<ProviderRegistry>,
+    pub(super) registry: Arc<ProviderRegistry>,
     pub(super) sync: Option<HarnessSync>,
     pub(super) calls: mpsc::UnboundedReceiver<Call>,
 }
@@ -126,7 +127,25 @@ impl Rig {
             provider("opencode", "opencode", cli, Some("held here")),
             provider("local-v1", "local_v1", local, None),
         ]);
-        let registry = Arc::new(registry.expect("registry"));
+        Self::with(registry.expect("registry"), dir, calls, seeded)
+    }
+
+    /// Its only provider is the real one for local endpoints.
+    pub(super) fn local() -> Self {
+        let local = LocalV1Provider::new(&ProviderSettings::default());
+        let registry = ProviderRegistry::from_providers(vec![Arc::new(local)]);
+        let (_, calls) = mpsc::unbounded_channel();
+        let dir = TempDir::new("harness-sync-local");
+        Self::with(registry.expect("registry"), dir, calls, false)
+    }
+
+    fn with(
+        registry: ProviderRegistry,
+        dir: TempDir,
+        calls: mpsc::UnboundedReceiver<Call>,
+        seeded: bool,
+    ) -> Self {
+        let registry = Arc::new(registry);
         let daemon = open_daemon(&dir, &registry, seeded);
         Self {
             dir,
@@ -144,17 +163,22 @@ impl Rig {
     }
 
     pub(super) async fn start(&mut self) {
-        let ledger = Arc::new(TurnLedger::manual(self.daemon.clone()));
-        let endpoints = RouteEndpoints::new(self.daemon.clone(), BTreeMap::new(), ledger);
+        let endpoints = self.endpoints();
         let sync = start_harness_sync(
             self.daemon.clone(),
             self.registry.clone(),
             Arc::new(crate::process::ProcfsHost),
-            Arc::new(endpoints),
+            endpoints,
         )
         .await
         .expect("boot sync");
         self.sync = Some(sync);
+    }
+
+    pub(super) fn endpoints(&self) -> Arc<RouteEndpoints> {
+        let ledger = Arc::new(TurnLedger::manual(self.daemon.clone()));
+        let daemon = self.daemon.clone();
+        Arc::new(RouteEndpoints::new(daemon, BTreeMap::new(), ledger))
     }
 
     pub(super) async fn restart(&mut self) {

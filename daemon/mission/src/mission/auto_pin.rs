@@ -267,6 +267,7 @@ fn candidate_routes(
         .rows::<v1::Model>()
         .values()
         .filter(|model| model.harness_key == harness_key && !model.model_key.trim().is_empty())
+        .filter(|model| crate::harness::catalog_sync::is_offered(model))
         .filter(|model| {
             let held = needs_owner(tx, &role_key, &model.model_key);
             if held && match_rank(&model.model_key) < 2 {

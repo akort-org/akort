@@ -5,6 +5,7 @@ pub mod cli_login;
 pub mod cli_probe;
 #[doc(hidden)]
 pub mod failure;
+pub mod listing;
 pub mod pool;
 pub mod probe;
 pub mod provider;

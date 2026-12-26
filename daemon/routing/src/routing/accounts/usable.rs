@@ -5,23 +5,35 @@ use crate::state::{DaemonState, account_status};
 use crate::storage::Tx;
 use crate::v1;
 
+pub fn is_usable(account: &v1::Account) -> bool {
+    use v1::AccountLifecycleStatus::{AccountStatusDisabled, AccountStatusDisconnected};
+    !matches!(
+        account_status(account),
+        Some(AccountStatusDisabled | AccountStatusDisconnected)
+    )
+}
+
 /// The keys of the harness's usable accounts, sorted.
 pub fn usable_accounts<'a>(
     state: &'a DaemonState,
     harness_key: &'a str,
 ) -> impl Iterator<Item = &'a str> {
-    use v1::AccountLifecycleStatus::{AccountStatusDisabled, AccountStatusDisconnected};
     state
         .rows::<v1::Account>()
         .iter()
-        .filter(move |(_, account)| {
-            account.harness_key == harness_key
-                && !matches!(
-                    account_status(account),
-                    Some(AccountStatusDisabled | AccountStatusDisconnected)
-                )
-        })
+        .filter(move |(_, account)| account.harness_key == harness_key && is_usable(account))
         .map(|(key, _)| key.as_str())
+}
+
+/// Whether the account may take a new pin on `route`: only one known not to serve the model on this host may not.
+pub fn may_serve(state: &DaemonState, account_key: &str, route: &v1::RouteTarget) -> bool {
+    let remote = v1::RouteExecutionMode::RemoteInferenceLocalExecution as i32;
+    if route.model_key.is_empty() || route.execution_mode == Some(remote) {
+        return true;
+    }
+    let meta = state.internal.accounts.get(account_key);
+    meta.and_then(|meta| meta.known_models())
+        .is_none_or(|models| models.contains_key(&route.model_key))
 }
 
 /// Stores the harness's usable account count; writes nothing when it is already right.

@@ -13,7 +13,7 @@ use akort_daemon_kernel::login_files::{
     SideFile,
 };
 use akort_daemon_kernel::provider_catalog::{
-    DiscoveredModel, EndpointRules, HomeContract, ProviderMeta,
+    AccountModels, DiscoveredModel, EndpointRules, HomeContract, ProviderMeta,
 };
 use akort_daemon_kernel::session::{PoolError, SessionBinding, SessionKey};
 use akort_daemon_kernel::state::AccountEndpoint;
@@ -63,8 +63,10 @@ pub struct DiscoveryRequest {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelListing {
     pub models: Vec<DiscoveredModel>,
-    /// Per problem, why the list may be incomplete; the caller warns with it and does not prune.
+    /// Per problem, why the list may be incomplete; the caller warns with it.
     pub degraded: Vec<String>,
+    /// What each asked account serves, by account key; `None` when every account serves all of `models`.
+    pub accounts: Option<BTreeMap<String, AccountModels>>,
 }
 
 impl ModelListing {
@@ -77,6 +79,7 @@ impl ModelListing {
         Self {
             models: table.iter().map(model).collect(),
             degraded: Vec::new(),
+            accounts: None,
         }
     }
 }

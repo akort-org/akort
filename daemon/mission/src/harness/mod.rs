@@ -723,7 +723,7 @@ pub fn install_models(
     host_environment_id: &str,
     models: &[DiscoveredModel],
 ) -> Result<v1::Harness, crate::error::Rejection> {
-    catalog_sync::store_models(tx, harness_key, host_environment_id, models, false)
+    catalog_sync::add_models(tx, harness_key, host_environment_id, models)
 }
 
 pub fn provider_error(signal: &ProviderSignal, route_ref: Option<v1::Ref>) -> v1::ProviderError {

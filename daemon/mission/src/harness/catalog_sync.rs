@@ -1,24 +1,27 @@
 //! Keeps the harness, model and capability rows true to the installed providers, their accounts and their listings.
 //! Nothing here writes a row or bumps a revision that is already right.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
 
-use akort_daemon_kernel::provider_catalog::{CatalogEntry, DiscoveredModel};
-use akort_proto::v1::{self, HarnessConnection, IssueCode, ReceiptPhase};
-use rusqlite::{Connection, params};
-use serde::{Deserialize, Serialize};
+use akort_daemon_kernel::provider_catalog::{AccountModels, CatalogEntry, DiscoveredModel};
+use akort_proto::v1::{self, HarnessConnection};
 
 use super::{AdapterFamily, capability_row_key, describe, new_harness, project_capabilities};
-use crate::clock::ts;
-use crate::error::{DaemonError, Rejection, issue, not_found};
+use crate::error::{Rejection, not_found};
 use crate::mission::{bump, revision};
-use crate::outbox::OUTBOX_KIND_DISCOVER_MODELS;
 use crate::providers::types::descriptor::CAPABILITY_KEYS;
-use crate::routing::accounts::usable::{sync_account_count, usable_accounts};
-use crate::state::{CapabilityRow, DaemonState, Entity};
-use crate::storage::{Tx, lookup_receipt};
+use crate::routing::accounts::usable::{is_usable, usable_accounts};
+use crate::state::{CapabilityRow, DaemonState};
+use crate::storage::Tx;
 
-const LISTING_METHOD: &str = "DiscoverModelsRequest";
+mod models;
+mod requests;
+
+pub use models::is_offered;
+use models::{ModelEdit, account_model_edits, model_edits, remember_accounts};
+pub(super) use requests::enqueue_listing;
+pub use requests::{ListingIntent, pending_listings, settle_listing};
 
 /// The usable accounts of a harness, each with its probe epoch: a listing is only true for the set it was made with.
 pub type AccountSet = Vec<(String, u64)>;
@@ -40,38 +43,76 @@ pub fn sync_catalog(tx: &mut Tx) -> Result<(), Rejection> {
     Ok(())
 }
 
-/// Matches the account count, the connection and the capability rows of one harness to its accounts.
+/// Matches the models, the account count, the connection and the capability rows of one harness to its accounts.
 pub fn sync_harness(tx: &mut Tx, harness_key: &str) -> Result<(), Rejection> {
-    sync_account_count(tx, harness_key);
-    let mut harness = tx
-        .get::<v1::Harness>(harness_key)
-        .cloned()
-        .ok_or_else(not_found)?;
-    let connection = connection(tx.state(), &harness, harness.account_count);
-    if harness.connection != connection {
-        harness.connection = connection;
-        bump(&mut harness.r#ref);
-        tx.put(harness);
-    }
-    project_capabilities(tx, harness_key);
-    Ok(())
+    let edits = account_model_edits(tx.state(), tx.env, harness_key);
+    reconcile(tx, harness_key, edits, follow_accounts).map(drop)
 }
 
-/// Whether [`sync_harness`] would write anything, without reading any model.
-pub fn needs_sync(state: &DaemonState, harness_key: &str) -> bool {
+/// Whether [`sync_harness`] would write anything on the host `env`.
+pub fn needs_sync(state: &DaemonState, env: &str, harness_key: &str) -> bool {
     let Some(harness) = state.get::<v1::Harness>(harness_key) else {
         return false;
     };
-    let count = usable_accounts(state, harness_key).count() as u64;
+    let mut synced = harness.clone();
+    follow_accounts(state, &mut synced);
     // One transaction projects every cell, so the first one tells which revision they all carry.
     let first_cell = capability_row_key(harness_key, "", CAPABILITY_KEYS[0]);
     let projected = state
         .get::<CapabilityRow>(&first_cell)
         .and_then(|row| Some(row.capability.as_ref()?.revision));
     !state.internal.seeded_atlas
-        && (harness.account_count != count
-            || harness.connection != connection(state, harness, count)
-            || projected != Some(revision(&harness.r#ref)))
+        && (synced != *harness
+            || projected != Some(revision(&harness.r#ref))
+            || !account_model_edits(state, env, harness_key).is_empty())
+}
+
+/// Changes whenever an account becomes usable or not, or its probe epoch moves.
+pub fn accounts_fingerprint(state: &DaemonState) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    for (key, account) in state.rows::<v1::Account>() {
+        let epoch = state
+            .internal
+            .accounts
+            .get(key)
+            .map(|meta| meta.probe_epoch);
+        (key, &account.harness_key, is_usable(account), epoch).hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+fn follow_accounts(state: &DaemonState, harness: &mut v1::Harness) {
+    harness.account_count = usable_accounts(state, &harness.harness_key).count() as u64;
+    harness.connection = connection(state, harness, harness.account_count);
+}
+
+/// Applies the model edits and what `change` makes of the harness, then projects its capabilities once.
+fn reconcile(
+    tx: &mut Tx,
+    harness_key: &str,
+    edits: Vec<ModelEdit>,
+    change: impl FnOnce(&DaemonState, &mut v1::Harness),
+) -> Result<v1::Harness, Rejection> {
+    let before = tx
+        .get::<v1::Harness>(harness_key)
+        .cloned()
+        .ok_or_else(not_found)?;
+    for edit in edits {
+        edit.apply(tx, harness_key);
+    }
+    let mut harness = before.clone();
+    harness.model_count = tx
+        .rows::<v1::Model>()
+        .values()
+        .filter(|model| model.harness_key == harness_key)
+        .count() as u64;
+    change(tx.state(), &mut harness);
+    if harness != before {
+        bump(&mut harness.r#ref);
+        tx.put(harness.clone());
+    }
+    project_capabilities(tx, harness_key);
+    Ok(harness)
 }
 
 fn connection(state: &DaemonState, harness: &v1::Harness, accounts: u64) -> Option<i32> {
@@ -115,261 +156,69 @@ pub fn discovery_accounts(state: &DaemonState, harness_key: &str) -> Result<Acco
     Ok(accounts)
 }
 
-/// Stores what a provider listed on this host; `complete` also drops this host's rows it no longer names.
+/// What a provider listed on this host.
+pub struct Listing<'a> {
+    pub models: &'a [DiscoveredModel],
+    /// What each account serves; `None` when every account serves all of `models`.
+    pub accounts: Option<&'a BTreeMap<String, AccountModels>>,
+    /// Without `accounts`, whether a model it does not name is gone; with them, each account's answer says so.
+    pub complete: bool,
+}
+
+/// Stores a listing, for each account that answered and as the harness's models, and syncs the harness.
 pub fn install_listing(
     tx: &mut Tx,
     harness_key: &str,
-    models: &[DiscoveredModel],
-    complete: bool,
+    listing: &Listing<'_>,
 ) -> Result<(), Rejection> {
-    let env = tx.env;
-    store_models(tx, harness_key, env, models, complete)?;
-    sync_harness(tx, harness_key)
+    let named = named_models(harness_key, listing.models);
+    remember_accounts(tx, harness_key, listing.accounts, &named);
+    let edits = match listing.accounts {
+        Some(_) => account_model_edits(tx.state(), tx.env, harness_key),
+        None => model_edits(tx.state(), tx.env, harness_key, &named, listing.complete),
+    };
+    reconcile(tx, harness_key, edits, |state, harness| {
+        verify_local(state, harness, !named.is_empty());
+        follow_accounts(state, harness);
+    })
+    .map(drop)
 }
 
-pub(super) fn store_models(
+/// Adds or relabels models of `host` without pruning any or looking at the accounts.
+pub(super) fn add_models(
     tx: &mut Tx,
     harness_key: &str,
-    host_environment_id: &str,
+    host: &str,
     models: &[DiscoveredModel],
-    complete: bool,
 ) -> Result<v1::Harness, Rejection> {
-    let mut harness = tx
-        .get::<v1::Harness>(harness_key)
-        .cloned()
-        .ok_or_else(not_found)?;
-    let before = harness.clone();
-    let mut listed: BTreeMap<&str, &str> = BTreeMap::new();
+    let named = named_models(harness_key, models);
+    let edits = model_edits(tx.state(), host, harness_key, &named, false);
+    reconcile(tx, harness_key, edits, |state, harness| {
+        verify_local(state, harness, !named.is_empty());
+    })
+}
+
+/// A local endpoint is proven by the first models it lists.
+fn verify_local(state: &DaemonState, harness: &mut v1::Harness, listed: bool) {
+    let family = describe(&state.providers, &harness.adapter_key).family;
+    harness.handshake_verified |= listed && family == AdapterFamily::LocalOpenAiCompatible;
+}
+
+/// Model key to label, the first of a repeated key.
+fn named_models<'a>(
+    harness_key: &str,
+    models: &'a [DiscoveredModel],
+) -> BTreeMap<&'a str, &'a str> {
+    let mut named = BTreeMap::new();
     for DiscoveredModel { model_key, label } in models {
         if model_key.trim().is_empty() {
             tracing::warn!(harness_key, "a listed model without a key was skipped");
             continue;
         }
-        listed.entry(model_key).or_insert(label);
+        named.entry(model_key.as_str()).or_insert(label.as_str());
     }
-    for (model_key, label) in &listed {
-        put_model(tx, harness_key, host_environment_id, model_key, label);
-    }
-    if complete {
-        prune_models(tx, harness_key, host_environment_id, &listed);
-    }
-    harness.model_count = tx
-        .rows::<v1::Model>()
-        .values()
-        .filter(|model| model.harness_key == harness_key)
-        .count() as u64;
-    if describe(&tx.state().providers, &harness.adapter_key).family
-        == AdapterFamily::LocalOpenAiCompatible
-        && !listed.is_empty()
-    {
-        harness.handshake_verified = true;
-    }
-    if harness != before {
-        bump(&mut harness.r#ref);
-        tx.put(harness.clone());
-    }
-    project_capabilities(tx, harness_key);
-    Ok(harness)
-}
-
-fn put_model(tx: &mut Tx, harness_key: &str, host: &str, model_key: &str, label: &str) {
-    let id = format!("{harness_key}/{model_key}");
-    let stored = tx.get::<v1::Model>(&id);
-    if stored.is_some_and(|row| row.label == label && row.host_environment_id == host) {
-        return;
-    }
-    let next = stored.map_or(0, |row| revision(&row.r#ref)) + 1;
-    tx.put(v1::Model {
-        r#ref: Some(tx.make_ref("models", &id, next)),
-        harness_key: harness_key.to_owned(),
-        model_key: model_key.to_owned(),
-        label: label.to_owned(),
-        host_environment_id: host.to_owned(),
-        discovered_at: Some(ts(tx.now)),
-    });
-}
-
-/// A model some agent is pinned to stays, or its next turn would run on an unknown model.
-fn prune_models(tx: &mut Tx, harness_key: &str, host: &str, listed: &BTreeMap<&str, &str>) {
-    let pinned: BTreeSet<&str> = tx
-        .rows::<v1::Pin>()
-        .values()
-        .filter_map(|pin| pin.route.as_ref())
-        .filter(|route| route.harness_key == harness_key)
-        .map(|route| route.model_key.as_str())
-        .collect();
-    let gone: Vec<(String, String)> = tx
-        .rows::<v1::Model>()
-        .iter()
-        .filter(|(_, model)| model.harness_key == harness_key && model.host_environment_id == host)
-        .filter(|(_, model)| !listed.contains_key(model.model_key.as_str()))
-        .filter(|(_, model)| !pinned.contains(model.model_key.as_str()))
-        .map(|(id, model)| (id.clone(), model.model_key.clone()))
-        .collect();
-    for (id, model_key) in gone {
-        tx.remove::<v1::Model>(&id);
-        for capability in CAPABILITY_KEYS {
-            tx.remove::<CapabilityRow>(&capability_row_key(harness_key, &model_key, capability));
-        }
-    }
-}
-
-/// Whose `DiscoverModels` receipt a listing settles.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ListingRequester {
-    actor: String,
-    device_id: String,
-    client_request_id: String,
-}
-
-/// One committed `DiscoverModels` that has not been answered yet.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ListingIntent {
-    pub intent_key: String,
-    pub harness_key: String,
-    /// `None` when no single receipt can be told to be the asker's.
-    requester: Option<ListingRequester>,
-}
-
-pub(super) fn enqueue_listing(tx: &mut Tx, harness_key: &str) -> Result<(), Rejection> {
-    let requester = ListingRequester {
-        actor: tx.actor.to_owned(),
-        device_id: tx.device.to_owned(),
-        client_request_id: tx.request_id.unwrap_or_default().to_owned(),
-    };
-    let payload = serde_json::to_vec(&requester).map_err(|_| issue(IssueCode::Unsupported))?;
-    let ListingRequester {
-        actor,
-        device_id,
-        client_request_id,
-    } = requester;
-    tx.enqueue(
-        format!("discover:{harness_key}:{actor}:{device_id}:{client_request_id}"),
-        OUTBOX_KIND_DISCOVER_MODELS,
-        (v1::Harness::KIND, harness_key),
-        payload,
-    );
-    Ok(())
-}
-
-/// Every unanswered request, oldest first, those an earlier start left behind included.
-pub fn pending_listings(sql: &Connection) -> Result<Vec<ListingIntent>, DaemonError> {
-    let mut stmt = sql.prepare(
-        "SELECT intent_key, target_id, payload FROM outbox
-         WHERE kind = ?1 AND state = 'pending' ORDER BY created_cursor, intent_key",
-    )?;
-    let rows = stmt
-        .query_map(params![OUTBOX_KIND_DISCOVER_MODELS], |row| {
-            Ok((
-                row.get(0)?,
-                row.get(1)?,
-                crate::storage::blob_payload(row, 2)?,
-            ))
-        })?
-        .collect::<Result<Vec<(String, String, Option<Vec<u8>>)>, _>>()?;
-    rows.into_iter()
-        .map(|(intent_key, harness_key, payload)| {
-            let requester = match payload.as_deref() {
-                None | Some([]) => legacy_requester(sql, &intent_key, &harness_key)?,
-                Some(bytes) => serde_json::from_slice(bytes)
-                    .inspect_err(|error| {
-                        tracing::warn!(%intent_key, %error, "a model listing request has an unreadable payload");
-                    })
-                    .ok(),
-            };
-            Ok(ListingIntent {
-                intent_key,
-                harness_key,
-                requester,
-            })
-        })
-        .collect()
-}
-
-/// Requests queued before the payload named the asker carry the request id in their key alone.
-fn legacy_requester(
-    sql: &Connection,
-    intent_key: &str,
-    harness_key: &str,
-) -> Result<Option<ListingRequester>, DaemonError> {
-    let Some(request_id) = intent_key.strip_prefix(&format!("discover:{harness_key}:")) else {
-        return Ok(None);
-    };
-    let mut stmt = sql.prepare(
-        "SELECT actor, device_id FROM receipts
-         WHERE client_request_id = ?1 AND method = ?2 AND provenance_unknown = 0 LIMIT 2",
-    )?;
-    let mut askers = stmt
-        .query_map(params![request_id, LISTING_METHOD], |row| {
-            Ok(ListingRequester {
-                actor: row.get(0)?,
-                device_id: row.get(1)?,
-                client_request_id: request_id.to_owned(),
-            })
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    let only = askers.pop();
-    Ok(only.filter(|_| askers.is_empty()))
-}
-
-/// Closes one request and its receipt: `Completed` with the harness, or `Failed` with the reason.
-pub fn settle_listing(
-    tx: &mut Tx,
-    intent: &ListingIntent,
-    outcome: Result<(), &str>,
-) -> Result<(), Rejection> {
-    let refused = |error: DaemonError| {
-        tracing::warn!(intent_key = %intent.intent_key, %error, "a model listing request could not be settled");
-        issue(IssueCode::Unsupported)
-    };
-    let closed = tx
-        .sql
-        .execute(
-            "UPDATE outbox SET state = 'done' WHERE intent_key = ?1 AND kind = ?2 AND state = 'pending'",
-            params![intent.intent_key, OUTBOX_KIND_DISCOVER_MODELS],
-        )
-        .map_err(|error| refused(error.into()))?;
-    if closed == 0 {
-        return Ok(());
-    }
-    let receipt = match &intent.requester {
-        Some(asker) => lookup_receipt(
-            tx.sql,
-            &asker.actor,
-            &asker.device_id,
-            tx.env,
-            &asker.client_request_id,
-        )
-        .map_err(refused)?,
-        None => None,
-    };
-    let (Some(asker), Some(mut receipt)) = (&intent.requester, receipt) else {
-        tracing::warn!(intent_key = %intent.intent_key, "a model listing request has no receipt to settle");
-        return Ok(());
-    };
-    match outcome {
-        Ok(()) => {
-            let harness = tx.get::<v1::Harness>(&intent.harness_key);
-            receipt.phase = Some(ReceiptPhase::Completed as i32);
-            receipt.result = harness.and_then(|harness| harness.r#ref.clone());
-            receipt.revision = revision(&receipt.result);
-        }
-        Err(reason) => {
-            receipt.phase = Some(ReceiptPhase::Failed as i32);
-            receipt.issue = Some(v1::Issue {
-                code: Some(IssueCode::ProviderFailure as i32),
-                provider: Some(v1::ProviderError {
-                    reason_code: reason.to_owned(),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            });
-        }
-    }
-    tx.settle_receipt(&asker.actor, &asker.device_id, receipt);
-    Ok(())
+    named
 }
 
 #[cfg(test)]
-#[path = "catalog_sync_tests.rs"]
 mod tests;

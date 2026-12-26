@@ -3,6 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use akort_daemon_containment::process::ProcfsHost;
+use akort_daemon_kernel::provider_catalog::AccountModels;
 use akort_providers::provider::{
     DiscoveryAccount, DiscoveryError, DiscoveryRequest, ModelCatalog, ModelListing,
 };
@@ -90,6 +91,10 @@ async fn discover(
         .expect("discovery is bounded")
 }
 
+fn exactly(keys: &[&str]) -> AccountModels {
+    AccountModels::Exactly(keys.iter().map(|key| (*key).to_owned()).collect())
+}
+
 fn failed(problem: &str) -> Result<ModelListing, DiscoveryError> {
     Err(DiscoveryError(format!("{problem}; {TYPED}")))
 }
@@ -103,10 +108,10 @@ async fn an_empty_first_answer_is_asked_again_and_nothing_is_left_running() {
     ] });
     let home = Home::new(&json!([[500, {}], [200, { "data": [] }], [200, listed]]));
     let found = discover(FAKE, Duration::from_secs(15), &[("a", Some(&home.0))]).await;
-    let expected = ModelListing::from_table(&[
-        ("anthropic/claude-sonnet-5-5", "Sonnet 5.5"),
-        ("openrouter/z/glm", "GLM"),
-    ]);
+    let keys = ["anthropic/claude-sonnet-5-5", "openrouter/z/glm"];
+    let table = ModelListing::from_table(&[(keys[0], "Sonnet 5.5"), (keys[1], "GLM")]);
+    let accounts = Some([("a".into(), exactly(&keys))].into());
+    let expected = ModelListing { accounts, ..table };
     assert_eq!(found, Ok(expected));
     home.assert_nothing_runs().await;
 
@@ -181,7 +186,17 @@ async fn accounts_are_merged_and_a_broken_one_only_degrades() {
     ];
     let found = discover(FAKE, Duration::from_secs(15), &homes).await;
     let mut expected = ModelListing::from_table(&[("p/x", "x"), ("p/y", "y"), ("p/z", "z")]);
-    expected.degraded = vec!["account b: OpenCode answered HTTP 403".into()];
+    expected.degraded = vec![
+        "account b: OpenCode answered HTTP 403".into(),
+        "account d: it has no home to list models from".into(),
+    ];
+    let said = [
+        ("a".into(), exactly(&["p/x", "p/y"])),
+        ("b".into(), AccountModels::Failed),
+        ("c".into(), exactly(&["p/y", "p/z"])),
+        ("d".into(), AccountModels::Unknown),
+    ];
+    expected.accounts = Some(said.into());
     assert_eq!(found, Ok(expected));
 }
 

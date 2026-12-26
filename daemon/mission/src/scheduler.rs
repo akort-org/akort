@@ -157,9 +157,21 @@ fn managed_account_ids(
         .collect())
 }
 
+/// [`admitting_accounts`] without those known not to serve the route's model.
+fn route_accounts(
+    tx: &Tx,
+    route: &v1::RouteTarget,
+    leaving: Option<&str>,
+    agent_id: Option<&str>,
+) -> Result<Vec<String>, crate::error::Rejection> {
+    let mut accounts = admitting_accounts(tx, route, leaving, agent_id)?;
+    accounts.retain(|key| crate::routing::accounts::usable::may_serve(tx.state(), key, route));
+    Ok(accounts)
+}
+
 /// Admitting accounts of `route`'s pool in dispatch order. With owner-added sources for its provider, eligible
 /// sources come first in `account_sources` pick order (F503-verified, CLIProxy cooldowns skipped), then legacy accounts.
-fn route_accounts(
+fn admitting_accounts(
     tx: &Tx,
     route: &v1::RouteTarget,
     leaving: Option<&str>,
