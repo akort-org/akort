@@ -426,7 +426,11 @@ fn a_model_kept_for_a_pin_is_not_picked_for_a_new_agent() {
                 state: Some(v1::AgentState::Waiting as i32),
                 ..Default::default()
             });
-            tx.internal().agents.entry(agent.clone()).or_default();
+            tx.internal()
+                .agents
+                .entry(agent.clone())
+                .or_default()
+                .mission_id = "mission".into();
             Ok(crate::mission::test_support::try_pin_migrated_route(
                 tx, &agent, None, None,
             ))
@@ -494,7 +498,11 @@ fn a_new_pin_prefers_the_account_that_listed_the_model() {
             state: Some(v1::AgentState::Waiting as i32),
             ..Default::default()
         });
-        tx.internal().agents.entry("agent".into()).or_default();
+        tx.internal()
+            .agents
+            .entry("agent".into())
+            .or_default()
+            .mission_id = "mission".into();
         Ok(crate::mission::test_support::try_pin_migrated_route(
             tx, "agent", None, None,
         ))

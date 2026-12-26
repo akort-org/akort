@@ -55,9 +55,13 @@ async fn pinned(rig: &Rig, model: &'static str) -> String {
             execution_environment_id: tx.env.to_owned(),
             ..Default::default()
         });
-        tx.internal()
-            .agents
-            .insert(model.to_owned(), AgentMeta::default());
+        tx.internal().agents.insert(
+            model.to_owned(),
+            AgentMeta {
+                mission_id: "mission".into(),
+                ..Default::default()
+            },
+        );
         let pinned = try_pin_migrated_route(tx, model, Some("local-v1"), Some(model));
         assert!(pinned, "no account takes {model}");
     })

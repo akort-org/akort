@@ -686,10 +686,11 @@ fn create_mission_with_workspaces(
     let result = mission.r#ref.clone();
     // Insert the mission before its child agent and transcript so event_scope resolves project_id on them.
     tx.put(mission);
+    let thread_id = format!("thread-{root_id}");
     let root = v1::Agent {
         r#ref: Some(tx.make_ref("agents", &root_id, 1)),
         parent_id: None,
-        thread_id: format!("thread-{root_id}"),
+        thread_id,
         title: "Coordinator".to_owned(),
         role_key: "coordinator".to_owned(),
         state: Some(AgentState::Waiting as i32),
