@@ -7,6 +7,10 @@ mod icon;
 mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
+// The logout rules need no AppKit, so every host tests them.
+#[cfg(all(test, not(target_os = "macos")))]
+#[path = "macos/lifecycle.rs"]
+mod macos_lifecycle;
 mod menu;
 mod session;
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
