@@ -373,9 +373,12 @@ fn step_03_workflow_reaches_create_thread_and_step_04_redirects_without_project(
     pump_until(&rt, &mut vcx, |_| store.snapshot().missions.len() > before);
     let snap = store.snapshot();
     assert!(
-        snap.missions
+        !snap
+            .missions
             .values()
-            .any(|m| m.stage_ref.as_ref().map(|r| r.id.as_str()) == Some("workflow:ship"))
+            .filter_map(|m| m.stage_ref.as_ref())
+            .any(|r| r.id.starts_with("workflow:")),
+        "a Direct launch carries no workflow"
     );
     sess.update(&mut vcx, |s, cx| {
         s.active_mission_id.clear();

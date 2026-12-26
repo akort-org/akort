@@ -119,6 +119,7 @@ fn launch(session: &mut DesktopSession, cx: &mut Context<DesktopSession>) {
     session.create_thread_with_folders_and_callback(
         project_id,
         policy,
+        session.default_interaction_mode,
         env.id,
         draft,
         route,

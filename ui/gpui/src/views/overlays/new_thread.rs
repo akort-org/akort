@@ -300,6 +300,7 @@ pub fn submit_new_thread(
     session.create_thread_with_folders_and_callback(
         project.id.clone(),
         worktree.policy,
+        session.default_interaction_mode,
         env.id.clone(),
         prompt,
         route,

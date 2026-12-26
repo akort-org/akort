@@ -2368,6 +2368,7 @@ mod tests {
             s.create_thread_with_callback(
                 "proj-nonexistent".to_owned(),
                 v1::WorktreePolicy::IsolatedPerLane,
+                s.default_interaction_mode,
                 ENV_LOCAL.to_owned(),
                 "Keep this prompt on failure".to_owned(),
                 None,

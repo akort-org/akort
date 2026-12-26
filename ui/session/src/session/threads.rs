@@ -11,6 +11,7 @@ impl DesktopSession {
         &mut self,
         project_id: String,
         worktree_policy: v1::WorktreePolicy,
+        interaction_mode: v1::InteractionMode,
         env_id: String,
         prompt: String,
         starting_route: Option<v1::RouteTarget>,
@@ -19,6 +20,7 @@ impl DesktopSession {
         self.create_thread_with_callback(
             project_id,
             worktree_policy,
+            interaction_mode,
             env_id,
             prompt,
             starting_route,
@@ -33,6 +35,7 @@ impl DesktopSession {
         &mut self,
         project_id: String,
         worktree_policy: v1::WorktreePolicy,
+        interaction_mode: v1::InteractionMode,
         env_id: String,
         prompt: String,
         starting_route: Option<v1::RouteTarget>,
@@ -42,6 +45,7 @@ impl DesktopSession {
         self.create_thread_with_folders_and_callback(
             project_id,
             worktree_policy,
+            interaction_mode,
             env_id,
             prompt,
             starting_route,
@@ -56,6 +60,7 @@ impl DesktopSession {
         &mut self,
         project_id: String,
         worktree_policy: v1::WorktreePolicy,
+        interaction_mode: v1::InteractionMode,
         env_id: String,
         prompt: String,
         mut starting_route: Option<v1::RouteTarget>,
@@ -88,27 +93,14 @@ impl DesktopSession {
         } else {
             (trimmed, Some(trimmed.chars().take(60).collect::<String>()))
         };
-        let stages_ref = (!self.default_workflow_stages.is_empty()).then(|| {
-            let joined = self
-                .default_workflow_stages
-                .iter()
-                .map(|stage| stage.to_ascii_lowercase())
-                .collect::<Vec<_>>()
-                .join(",");
-            v1::Ref {
-                kind: "stages".to_owned(),
-                id: format!("workflow:{joined}"),
-                revision: 1,
-                environment_id: self.snapshot.environment_id.clone(),
-            }
-        });
+        let stages_ref = self.workflow_stages_ref(interaction_mode);
         let rpc = self.store.create_mission_with_stages_and_folders(
             &project_id,
             goal,
             stages_ref,
             title,
             v1::RuntimeMode::ApprovalRequired,
-            self.default_interaction_mode,
+            interaction_mode,
             worktree_policy,
             starting_route,
             target_folders,

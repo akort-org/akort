@@ -192,6 +192,7 @@ fn wave2_mutations_dispatch_real_seam_a_rpcs_against_shadow(cx: &mut gpui::TestA
         s.create_thread(
             PROJECT_ATLAS.to_owned(),
             v1::WorktreePolicy::SharedCheckout,
+            s.default_interaction_mode,
             ENV_LOCAL.to_owned(),
             "Verify wave 2 thread creation".to_owned(),
             None,

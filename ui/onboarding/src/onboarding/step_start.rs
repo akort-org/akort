@@ -119,6 +119,7 @@ pub fn launch_first_thread_from_onboarding(
         session.create_thread(
             project_id,
             v1::WorktreePolicy::SharedCheckout,
+            session.default_interaction_mode,
             env_id,
             String::new(),
             None,
