@@ -8,7 +8,7 @@ use prost_types::{
     FileDescriptorSet,
 };
 
-const FILES: [&str; 16] = [
+const FILES: [&str; 17] = [
     "akort/v1/common.proto",
     "akort/v1/project.proto",
     "akort/v1/mission.proto",
@@ -25,9 +25,10 @@ const FILES: [&str; 16] = [
     "akort/v1/browser.proto",
     "akort/v1/update.proto",
     "akort/v1/schedule.proto",
+    "akort/v1/desktop.proto",
 ];
 
-const SERVICES: [&str; 15] = [
+const SERVICES: [&str; 16] = [
     "ProjectService",
     "MissionService",
     "TreeService",
@@ -43,6 +44,7 @@ const SERVICES: [&str; 15] = [
     "BrowserService",
     "UpdateService",
     "ScheduleService",
+    "DesktopService",
 ];
 
 fn akort_files() -> Vec<FileDescriptorProto> {
@@ -121,7 +123,7 @@ pub(crate) fn assert_field(
 }
 
 #[test]
-fn descriptor_set_contains_exactly_the_sixteen_akort_files() {
+fn descriptor_set_contains_exactly_the_seventeen_akort_files() {
     let files = akort_files();
     let names: BTreeSet<&str> = files.iter().map(|file| file.name()).collect();
     assert_eq!(names, FILES.into_iter().collect());
@@ -151,7 +153,7 @@ fn descriptor_set_contains_exactly_the_sixteen_akort_files() {
 }
 
 #[test]
-fn exactly_fifteen_services_and_only_allowlisted_rpcs_stream() {
+fn exactly_sixteen_services_and_only_allowlisted_rpcs_stream() {
     let services: Vec<_> = akort_files()
         .into_iter()
         .flat_map(|file| file.service)
@@ -193,6 +195,12 @@ fn exactly_fifteen_services_and_only_allowlisted_rpcs_stream() {
                     assert_eq!(method.output_type(), ".akort.v1.ArtifactChunk");
                     streaming_seen.insert("FetchArtifact");
                 }
+                ("DesktopService", "AttachDesktop") => {
+                    assert!(!method.client_streaming() && method.server_streaming());
+                    assert_eq!(method.input_type(), ".akort.v1.AttachDesktopRequest");
+                    assert_eq!(method.output_type(), ".akort.v1.DesktopEvent");
+                    streaming_seen.insert("AttachDesktop");
+                }
                 _ => {
                     assert!(
                         !streaming,
@@ -212,6 +220,7 @@ fn exactly_fifteen_services_and_only_allowlisted_rpcs_stream() {
             "ReturnLaneBundle",
             "StreamRemoteCommandLogs",
             "FetchArtifact",
+            "AttachDesktop",
         ])
     );
 }
@@ -3199,4 +3208,41 @@ fn speculative_pipelining_contract() {
     assert_field(&bump, "name", 1, Type::String, None);
     assert_field(&bump, "consumed", 2, Type::Uint64, None);
     assert_field(&bump, "published", 3, Type::Uint64, None);
+}
+
+#[test]
+fn desktop_presence_contract() {
+    assert_enum(
+        "DesktopTrayState",
+        &[
+            "DESKTOP_TRAY_STATE_OFF",
+            "DESKTOP_TRAY_STATE_VISIBLE",
+            "DESKTOP_TRAY_STATE_UNAVAILABLE",
+        ],
+    );
+    assert_field(
+        &message("AttachDesktopRequest"),
+        "instance_id",
+        1,
+        Type::String,
+        None,
+    );
+    let event = message("DesktopEvent");
+    for (name, number, type_name) in [
+        ("supervision", 1, ".akort.v1.DesktopSupervision"),
+        ("raise", 2, ".akort.v1.RaiseDesktop"),
+        ("quit", 3, ".akort.v1.QuitDesktop"),
+    ] {
+        assert_field(&event, name, number, Type::Message, Some(type_name));
+        assert_eq!(field(&event, name).oneof_index, Some(0), "{name}");
+    }
+    let supervision = message("DesktopSupervision");
+    assert_field(&supervision, "managed", 1, Type::Bool, None);
+    assert_field(
+        &supervision,
+        "tray",
+        2,
+        Type::Enum,
+        Some(".akort.v1.DesktopTrayState"),
+    );
 }

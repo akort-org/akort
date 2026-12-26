@@ -49,6 +49,8 @@ pub enum Rpc {
     RequestAccessToken,
     ActivateCredentialOwner,
     ListCredentialGrants,
+    /// `AttachDesktop`: the Owner on local IPC only, which loopback TCP is not.
+    AttachDesktop,
 }
 
 impl Rpc {
@@ -252,6 +254,10 @@ pub fn check(rpc: Rpc, actor: &Actor, ctx: &ConnCtx, grant: Option<&DeviceGrant>
         },
         Caller::Bridge => match rpc {
             Rpc::BrowserRead | Rpc::BrowserCommand => Verdict::Delegate,
+            _ => Verdict::Deny,
+        },
+        Caller::Owner if rpc == Rpc::AttachDesktop => match ctx.transport {
+            Transport::Uds => Verdict::Allow,
             _ => Verdict::Deny,
         },
         Caller::Owner => owner(rpc),
@@ -629,6 +635,7 @@ mod tests {
         Rpc::RequestAccessToken,
         Rpc::ActivateCredentialOwner,
         Rpc::ListCredentialGrants,
+        Rpc::AttachDesktop,
     ];
 
     #[test]
@@ -677,6 +684,41 @@ mod tests {
                 assert_eq!(check(rpc, &agent(), &conn, None), Verdict::PreAuth);
             }
         }
+    }
+
+    #[test]
+    fn only_the_owner_on_local_ipc_attaches_a_desktop() {
+        let attach = |actor: &Actor, conn: &ConnCtx, grant: Option<&DeviceGrant>| {
+            check(Rpc::AttachDesktop, actor, conn, grant)
+        };
+        let uds = ctx(Transport::Uds);
+        assert_eq!(attach(&Actor::owner(), &uds, None), Verdict::Allow);
+        for transport in [
+            Transport::Loopback,
+            Transport::Tls,
+            Transport::Plaintext,
+            Transport::CoordNoise,
+            Transport::MeshNoise,
+        ] {
+            assert_eq!(
+                attach(&Actor::owner(), &ctx(transport), None),
+                Verdict::Deny,
+                "owner over {transport:?}"
+            );
+        }
+        let phone = Actor::device("owner", "phone");
+        for actor in [agent(), bridge_actor(), phone.clone(), peer_actor()] {
+            assert_eq!(attach(&actor, &uds, None), Verdict::Deny, "{actor:?}");
+        }
+        let full = grant(&Scope::ALL);
+        assert_eq!(
+            attach(&phone, &ctx(Transport::Tls), Some(&full)),
+            Verdict::Deny
+        );
+        assert_eq!(
+            attach(&peer_actor(), &peer_ctx(Transport::MeshNoise), None),
+            Verdict::Deny
+        );
     }
 
     #[test]

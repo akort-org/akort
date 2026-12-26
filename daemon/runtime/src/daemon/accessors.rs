@@ -48,6 +48,10 @@ impl AkortDaemon {
         &self.mesh
     }
 
+    pub fn desktop(&self) -> &Arc<crate::desktop::DesktopHub> {
+        &self.desktop
+    }
+
     pub fn workspaces(&self) -> Option<&Arc<crate::harness::workspace::WorkspaceResolver>> {
         self.workspaces.as_ref()
     }

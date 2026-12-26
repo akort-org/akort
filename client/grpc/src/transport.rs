@@ -155,7 +155,17 @@ impl BackendMode {
         actor: &str,
         device_id: &str,
     ) -> Result<ConnectedClient, ClientError> {
-        let auth = match (&self, token_file) {
+        let auth = self.load_auth(token_file, actor, device_id)?;
+        connect_with_auth(self, auth).await
+    }
+
+    pub(crate) fn load_auth(
+        &self,
+        token_file: Option<&Path>,
+        actor: &str,
+        device_id: &str,
+    ) -> Result<Option<GrpcAuth>, ClientError> {
+        Ok(match (self, token_file) {
             (Self::Shadow, _) => Some(GrpcAuth::new(actor, device_id, "")),
             (_, Some(path)) => Some(GrpcAuth::from_token_file(path, actor, device_id)?),
             (Self::Unix { path }, None) => match sibling_token_path(path) {
@@ -171,8 +181,20 @@ impl BackendMode {
                 | Self::NamedPipe { .. },
                 None,
             ) => None,
-        };
-        connect_with_auth(self, auth).await
+        })
+    }
+
+    /// The transport endpoint of a local IPC backend; `None` for every other backend.
+    pub(crate) fn local_ipc_endpoint(&self) -> Result<Option<String>, ClientError> {
+        match self {
+            Self::Unix { path } => Ok(Some(format!("unix://{}", path.display()))),
+            Self::NamedPipe { name } => named_pipe_name(name)?.map(Some).ok_or_else(|| {
+                ClientError::InvalidArgument(format!("not a local named pipe: {name}"))
+            }),
+            Self::Shadow | Self::Grpc { .. } | Self::GrpcTls { .. } | Self::Coord { .. } => {
+                Ok(None)
+            }
+        }
     }
 }
 
@@ -272,21 +294,12 @@ pub async fn connect_with_auth(
                 mesh: Some(link),
             })
         }
-        BackendMode::Unix { path } => {
-            let endpoint = format!("unix://{}", path.display());
+        BackendMode::Unix { .. } | BackendMode::NamedPipe { .. } => {
+            let endpoint = mode
+                .local_ipc_endpoint()?
+                .ok_or_else(|| ClientError::InvalidArgument("not a local IPC backend".into()))?;
             Ok(ConnectedClient {
                 client: Arc::new(GrpcTransport::connect_with_auth(&endpoint, auth).await?),
-                shadow: None,
-                host_pins: None,
-                mesh: None,
-            })
-        }
-        BackendMode::NamedPipe { name } => {
-            let pipe = named_pipe_name(&name)?.ok_or_else(|| {
-                ClientError::InvalidArgument(format!("not a local named pipe: {name}"))
-            })?;
-            Ok(ConnectedClient {
-                client: Arc::new(GrpcTransport::connect_with_auth(&pipe, auth).await?),
                 shadow: None,
                 host_pins: None,
                 mesh: None,

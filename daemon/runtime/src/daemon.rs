@@ -109,6 +109,8 @@ pub struct AkortDaemon {
     activation_notify: Arc<Notify>,
     /// Signalled after a schedule mutation commits or on shutdown; the scheduled tasks loop waits on it.
     schedule_notify: Arc<Notify>,
+    /// The desktop windows attached over local IPC.
+    desktop: Arc<crate::desktop::DesktopHub>,
     /// Set once an activation closes admission; external work is refused until the process restarts or rolls back.
     draining_for_update: Arc<AtomicBool>,
     /// Keeps the verified state directory pinned for the daemon's lifetime.

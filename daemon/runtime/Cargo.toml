@@ -72,4 +72,5 @@ akort-daemon-lanes = { workspace = true, features = ["mesh-test-hooks", "test-su
 akort-daemon-mission = { workspace = true, features = ["test-support"] }
 akort-daemon-plan-engine = { workspace = true, features = ["test-support"] }
 akort-daemon-routing = { workspace = true, features = ["test-support"] }
+tokio = { workspace = true, features = ["test-util"] }
 tracing-subscriber.workspace = true

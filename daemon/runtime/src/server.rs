@@ -99,7 +99,7 @@ impl AkortService {
         &self.daemon
     }
 
-    async fn authenticate<T>(&self, request: &Request<T>) -> Result<Actor, Status> {
+    pub(crate) async fn authenticate<T>(&self, request: &Request<T>) -> Result<Actor, Status> {
         if let Some(actor) = mesh::connection_actor(self.daemon.mesh(), &conn_ctx(request)) {
             return actor;
         }
@@ -121,7 +121,12 @@ impl AkortService {
     }
 
     /// S3 policy for an authenticated caller; runs before every handler.
-    fn gate<T>(&self, request: &Request<T>, actor: &Actor, rpc: Rpc) -> Result<Verdict, Status> {
+    pub(crate) fn gate<T>(
+        &self,
+        request: &Request<T>,
+        actor: &Actor,
+        rpc: Rpc,
+    ) -> Result<Verdict, Status> {
         let ctx = conn_ctx(request);
         let grant = self.daemon.mesh().device_grant(&actor.device);
         policy::check(rpc, actor, &ctx, grant.as_deref()).into_result()
