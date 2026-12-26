@@ -652,20 +652,11 @@ fn create_mission_with_workspaces(
     let root_id = tx.next_id("agent");
     let stages =
         materialize_workflow_stages(tx, &root_id, interaction_mode, request.stages_ref.clone())?;
-    let root_thread_id = format!("thread-{root_id}");
-    let root_turn_id = format!("turn-{root_id}-1");
-    let initial_state = if goal.is_empty() {
-        AgentState::Waiting
-    } else {
-        AgentState::Running
-    };
     let env = tx.env.to_owned();
-    let mut counts = v1::AgentCounts::default();
-    match initial_state {
-        AgentState::Running => counts.running = 1,
-        AgentState::Waiting => counts.waiting = 1,
-        _ => {}
-    }
+    let counts = v1::AgentCounts {
+        waiting: 1,
+        ..Default::default()
+    };
     tx.internal().missions.insert(
         mission_id.clone(),
         MissionMeta {
@@ -698,10 +689,10 @@ fn create_mission_with_workspaces(
     let root = v1::Agent {
         r#ref: Some(tx.make_ref("agents", &root_id, 1)),
         parent_id: None,
-        thread_id: root_thread_id.clone(),
+        thread_id: format!("thread-{root_id}"),
         title: "Coordinator".to_owned(),
         role_key: "coordinator".to_owned(),
-        state: Some(initial_state as i32),
+        state: Some(AgentState::Waiting as i32),
         stage_ref: Some(stages),
         execution_environment_id: tx.env.to_owned(),
         ..Default::default()
@@ -710,33 +701,15 @@ fn create_mission_with_workspaces(
         root_id.clone(),
         AgentMeta {
             mission_id,
-            turn_id: root_turn_id.clone(),
+            turn_id: format!("turn-{root_id}-1"),
             turn_settled: true,
             ..Default::default()
         },
     );
     tx.put(root);
     if !goal.is_empty() {
-        let item_id = tx.next_id("transcript");
-        tx.put(v1::TranscriptItem {
-            r#ref: Some(tx.make_ref("transcript", &item_id, 1)),
-            thread_id: root_thread_id,
-            turn_id: root_turn_id,
-            wave_id: String::new(),
-            ordinal: 1,
-            occurred_at: Some(ts(tx.now)),
-            body: Some(v1::transcript_item::Body::Text(v1::TextSegment {
-                author_id: tx.actor.to_owned(),
-                text: goal.to_owned(),
-                continuation_ref: None,
-                author_role: Some(v1::TranscriptSpeakerRole::TranscriptSpeakerOwner as i32),
-                author_label: Some("Owner".to_owned()),
-            })),
-            attachments: Vec::new(),
-            citations: Vec::new(),
-        });
-    }
-    if let Some(route) = &request.initial_route {
+        delivery::dispatch_goal(tx, &root_id, request, goal)?;
+    } else if let Some(route) = &request.initial_route {
         scheduler::pin_initial_route(tx, &root_id, route)?;
     } else if !auto_pin::pin_best_route(tx, &root_id, None, None) {
         tracing::warn!(agent_id = %root_id, "mission created without a route pin; its first Send looks again");

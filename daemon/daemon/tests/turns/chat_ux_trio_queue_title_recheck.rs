@@ -501,6 +501,7 @@ async fn p1_3_parked_flush_single_item_and_p1_4_unreadable_promotion_holds() {
     );
 
     let (m_bad, a_bad, t_bad) = mk_mission(&d, Some("Corrupt body"), "Active turn").await;
+    common::start_goal_turn(&d, &a_bad).await;
     let q_bad = send(
         &d,
         &tgt(&m_bad, &t_bad, &a_bad),

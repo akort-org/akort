@@ -233,7 +233,7 @@ fn dispatch_owner_turn(
     let r = w.append_transcript_full(thread, &turn, "owner", text.clone(), attachments, citations);
     maybe_auto_title_mission(w, mission_id, &text);
     let next_turn_gen = w.agents[agent_id].turn_generation + 1;
-    let receipt_key = super::receipt_key(&ctx.device_id, &ctx.request_id);
+    let receipt_key = Some(super::receipt_key(&ctx.device_id, &ctx.request_id));
     w.unacked_sends.insert(
         agent_id.to_owned(),
         super::world::UnackedSend { turn, receipt_key },
@@ -244,6 +244,21 @@ fn dispatch_owner_turn(
         revision: next_turn_gen,
         result: Some(w.r("transcript", &r.id, 1)),
     })
+}
+
+/// Runs a new mission's goal as its root agent's first turn.
+pub(super) fn dispatch_goal(w: &mut World, agent_id: &str, goal: &str) {
+    let rec = &w.agents[agent_id];
+    let (thread, turn) = (rec.agent.thread_id.clone(), rec.current_turn.clone());
+    w.append_transcript(&thread, &turn, "owner", goal.to_owned());
+    w.unacked_sends.insert(
+        agent_id.to_owned(),
+        super::world::UnackedSend {
+            turn,
+            receipt_key: None,
+        },
+    );
+    w.ack_authorized_send(agent_id);
 }
 
 pub(super) fn execute_send(

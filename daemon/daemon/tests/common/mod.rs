@@ -369,3 +369,30 @@ pub async fn end_turn(daemon: &AkortDaemon, agent: &str) -> Result<Option<v1::Pi
         .turn_boundary(agent, &turn, turn_generation, pin_generation)
         .await
 }
+
+/// Accepts whatever it is given, like a runtime that has started the turn.
+pub struct AckRunner;
+
+impl akort_daemon::AgentRunner for AckRunner {
+    fn dispatch(
+        &self,
+        intent: akort_daemon::mission::AgentDispatch,
+    ) -> akort_daemon::Io<'_, Result<akort_daemon::DispatchAck, akort_daemon::mission::DispatchError>>
+    {
+        Box::pin(async move {
+            Ok(akort_daemon::DispatchAck::new(format!(
+                "ack:{}",
+                intent.intent_key
+            )))
+        })
+    }
+}
+
+/// Starts the turn that a mission's goal left in the outbox.
+pub async fn start_goal_turn(daemon: &AkortDaemon, agent: &str) {
+    let state = || daemon.read(|s| s.get::<v1::Agent>(agent).expect("agent").state);
+    assert_eq!(state(), Some(v1::AgentState::Waiting as i32));
+    let report = daemon.drain_agent_outbox(&AckRunner).await.expect("drain");
+    assert!(report.settled > 0 && report.failed == 0, "{report:?}");
+    assert_eq!(state(), Some(v1::AgentState::Running as i32));
+}

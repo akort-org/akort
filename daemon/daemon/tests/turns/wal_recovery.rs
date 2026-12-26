@@ -52,7 +52,7 @@ async fn receipts_events_and_projection_survive_restart() {
             expected_revision: 0,
             device_id: "desktop-local".into(),
         }),
-        goal: "Live courier tracking".into(),
+        title: Some("Live courier tracking".into()),
         stages_ref: None,
         runtime_mode: Some(v1::RuntimeMode::ApprovalRequired as i32),
         interaction_mode: Some(v1::InteractionMode::Default as i32),

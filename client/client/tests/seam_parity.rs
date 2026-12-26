@@ -3172,7 +3172,12 @@ async fn create_mission_and_thread_scenario(b: Backend) -> CreateMissionThreadOb
     let s = until(&b.store, move |s| {
         s.missions
             .get(&m_key)
-            .is_some_and(|m| s.agents.contains_key(&m.root_id) && s.pins.contains_key(&m.root_id))
+            .filter(|m| m.counts.is_some_and(|counts| counts.running == 1))
+            .and_then(|m| s.agents.get(&m.root_id))
+            .is_some_and(|root| {
+                root.state == Some(v1::AgentState::Running as i32)
+                    && s.pins.contains_key(&rid(&root.r#ref))
+            })
     })
     .await;
     let mission = s.missions[&mission_id].clone();

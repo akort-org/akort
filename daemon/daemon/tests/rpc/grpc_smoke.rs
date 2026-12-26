@@ -2267,7 +2267,7 @@ async fn create_mission_steer_restart_watcher_queue_mcp_and_typed_sync_events() 
             .counts
             .as_ref()
             .map(|c| (c.running, c.waiting, c.done)),
-        Some((1, 0, 0))
+        Some((0, 1, 0))
     );
     let root_id = stored_mission.root_id.clone();
     let root_agent = daemon
@@ -2289,6 +2289,8 @@ async fn create_mission_steer_restart_watcher_queue_mcp_and_typed_sync_events() 
         Some(v1::transcript_item::Body::Text(seg))
             if seg.author_role == Some(v1::TranscriptSpeakerRole::TranscriptSpeakerOwner as i32)
     ));
+
+    common::start_goal_turn(&daemon, &root_id).await;
 
     // Queue text_preview + EditQueue(ReplaceMessageRef, Move) returning moved_ref & moved_rev.
     let q_target = v1::Target {
@@ -2403,25 +2405,8 @@ async fn create_mission_steer_restart_watcher_queue_mcp_and_typed_sync_events() 
         Some(promoted.client_request_id.clone()),
         "promoted queue item is claimed until an execution adapter confirms delivery"
     );
-    struct SmokeExecAdapter;
-    impl akort_daemon::AgentRunner for SmokeExecAdapter {
-        fn dispatch(
-            &self,
-            intent: akort_daemon::mission::AgentDispatch,
-        ) -> akort_daemon::Io<
-            '_,
-            Result<akort_daemon::DispatchAck, akort_daemon::mission::DispatchError>,
-        > {
-            Box::pin(async move {
-                Ok(akort_daemon::DispatchAck::new(format!(
-                    "ack:{}",
-                    intent.intent_key
-                )))
-            })
-        }
-    }
     let drain_report = daemon
-        .drain_agent_outbox(&SmokeExecAdapter)
+        .drain_agent_outbox(&common::AckRunner)
         .await
         .expect("drain promoted steer");
     assert_eq!(drain_report.settled, 1);

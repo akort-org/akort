@@ -162,13 +162,13 @@ pub(super) fn put_owner_item(
     let id = tx.next_id("transcript");
     let ordinal = next_ordinal(tx, &agent.thread_id)?;
     persist_attachments(tx, &id, &attachments)?;
-    let (text, continuation_ref) = if full_text.len() > MAX_INLINE_EXCERPT {
-        (
+    // Without a source to continue from, a cut would lose the rest, so the item keeps the whole text.
+    let (text, continuation_ref) = match source_ref {
+        Some(source) if full_text.len() > MAX_INLINE_EXCERPT => (
             truncate_utf8(full_text, MAX_INLINE_EXCERPT).to_owned(),
-            source_ref,
-        )
-    } else {
-        (full_text.to_owned(), None)
+            Some(source),
+        ),
+        _ => (full_text.to_owned(), None),
     };
     let item = v1::TranscriptItem {
         r#ref: Some(tx.make_ref("transcript", &id, 1)),

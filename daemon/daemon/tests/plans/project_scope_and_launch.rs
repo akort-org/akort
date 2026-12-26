@@ -99,11 +99,10 @@ impl Live {
         };
         self.submit_ok(req).await;
     }
-    async fn mk_mission(&self, pid: &str, goal: &str, target_folders: Vec<String>) -> String {
+    async fn mk_mission(&self, pid: &str, title: &str, target_folders: Vec<String>) -> String {
         let req = v1::CreateMissionRequest {
             meta: meta(pt(pid), 0),
-            goal: goal.into(),
-            title: Some(goal.into()),
+            title: Some(title.into()),
             target_folders,
             runtime_mode: Some(v1::RuntimeMode::FullAccess as i32),
             interaction_mode: Some(v1::InteractionMode::Default as i32),

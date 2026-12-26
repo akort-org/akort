@@ -17,7 +17,8 @@ use super::{
     unsettled_send_or_restart, with_envelope,
 };
 use crate::clock::ts;
-use crate::error::{Rejection, invalid, issue};
+use crate::error::{Rejection, invalid, issue, not_found};
+use crate::scheduler;
 use crate::state::{QueuedSendMeta, agent_state, ref_id};
 use crate::storage::{Accepted, Decision, Tx};
 
@@ -160,8 +161,7 @@ pub fn send_with_attachments(
                 Some(message),
                 text,
                 attachments,
-                None,
-                true,
+                SendOrigin::Owner,
             )
         }
         Some(SendDeliveryMode::Auto) => {
@@ -182,8 +182,7 @@ pub fn send_with_attachments(
                     Some(message),
                     text,
                     attachments,
-                    None,
-                    true,
+                    SendOrigin::Owner,
                 )
             }
         }
@@ -279,6 +278,55 @@ fn enqueue_queued_send(
     Ok(Accepted::completed(1, result))
 }
 
+/// Whose text a dispatched turn runs; only an `Owner` Send's client receipt follows the turn.
+enum SendOrigin {
+    Owner,
+    Promoted(String),
+    /// The goal of the CreateMission in this tx, which has already settled the title.
+    Goal,
+}
+
+/// Runs a new mission's goal as its root agent's first owner turn. An error refuses the whole create.
+pub(super) fn dispatch_goal(
+    tx: &mut Tx,
+    agent_id: &str,
+    request: &v1::CreateMissionRequest,
+    goal: &str,
+) -> Result<(), Rejection> {
+    if let Some(route) = &request.initial_route {
+        scheduler::pin_initial_route(tx, agent_id, route)
+            .map_err(|rejection| explain_blocked(tx, agent_id, rejection))?;
+    } else if let SendRoute::Missing(reason) = ensure_send_route(tx, agent_id) {
+        return Err(no_route(reason));
+    }
+    let agent = tx
+        .get::<v1::Agent>(agent_id)
+        .cloned()
+        .ok_or_else(not_found)?;
+    let send = v1::SendRequest {
+        meta: request.meta.clone(),
+        ..Default::default()
+    };
+    dispatch_send_body(
+        tx,
+        &agent,
+        &send,
+        None,
+        goal.to_owned(),
+        Vec::new(),
+        SendOrigin::Goal,
+    )
+    .map(drop)
+}
+
+/// A route that admits no account is refused with the Owner-facing reason.
+fn explain_blocked(tx: &Tx, agent_id: &str, rejection: Rejection) -> Rejection {
+    match rejection.code() {
+        Some(IssueCode::GateBlocked) => rejection.with_reason(missing_reason(tx, agent_id)),
+        _ => rejection,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn dispatch_send_body(
     tx: &mut Tx,
@@ -287,17 +335,19 @@ fn dispatch_send_body(
     message: Option<v1::Ref>,
     full_text: String,
     attachments: Vec<v1::Attachment>,
-    promoted_item_id: Option<String>,
-    reserve_title: bool,
+    origin: SendOrigin,
 ) -> Decision {
     let agent_id = ref_id(&agent.r#ref);
-    crate::scheduler::launches::debit(tx, &agent_id);
-    let cmd_id = if promoted_item_id.is_some() {
-        format!("promote-{}", tx.next_id("send"))
-    } else {
+    scheduler::launches::debit(tx, &agent_id);
+    let owner_id = |tx: &mut Tx| {
         tx.request_id
             .map(str::to_owned)
             .unwrap_or_else(|| tx.next_id("send"))
+    };
+    let cmd_id = match &origin {
+        SendOrigin::Owner => owner_id(tx),
+        SendOrigin::Promoted(_) => format!("promote-{}", tx.next_id("send")),
+        SendOrigin::Goal => format!("create-{}", owner_id(tx)),
     };
     if request.fresh_context {
         apply_fresh_context_in_tx(tx, agent, &cmd_id)?;
@@ -314,9 +364,13 @@ fn dispatch_send_body(
         attachments,
         request.citations.clone(),
     )?;
-    if reserve_title {
+    if matches!(origin, SendOrigin::Owner) {
         super::title::reserve_auto_title_in_tx(tx, &agent_id, result.as_ref(), &full_text);
     }
+    let promoted_item_id = match origin {
+        SendOrigin::Promoted(item_id) => Some(item_id),
+        SendOrigin::Owner | SendOrigin::Goal => None,
+    };
     let turn_gen = tx
         .internal_ref()
         .agents
@@ -398,10 +452,8 @@ fn dispatch_restart_send(
     }
     close_unsettled_sends(tx, &agent_id, "restart")?;
     if state == Some(AgentState::Stopped) {
-        repin_after_stop(tx, &agent_id).map_err(|rejection| match rejection.code() {
-            Some(IssueCode::GateBlocked) => rejection.with_reason(missing_reason(tx, &agent_id)),
-            _ => rejection,
-        })?;
+        repin_after_stop(tx, &agent_id)
+            .map_err(|rejection| explain_blocked(tx, &agent_id, rejection))?;
         if let Some(m) = tx.internal().agents.get_mut(&agent_id) {
             m.explicit_stop = false;
             m.recovery_paused = false;
@@ -422,8 +474,7 @@ fn dispatch_restart_send(
         Some(message),
         full_text,
         attachments,
-        None,
-        true,
+        SendOrigin::Owner,
     )
 }
 
@@ -636,8 +687,7 @@ pub(crate) fn promote_one_queued_item(
         item.message_ref,
         full_text,
         attachments,
-        Some(item_id),
-        false,
+        SendOrigin::Promoted(item_id),
     )?;
     Ok(true)
 }
