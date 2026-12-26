@@ -173,8 +173,13 @@ fn the_background_switch_needs_a_local_akortd_the_app_runs(cx: &mut TestAppConte
         cx.notify();
     });
     let managed = |tray| BackgroundHost::Managed { tray };
+    page.click(SWITCH);
+    assert_eq!(
+        kept(&mut page),
+        Some(true),
+        "nobody said yet whose akortd it is"
+    );
     for host in [
-        BackgroundHost::Unknown,
         managed(TrayIcon::Pending),
         managed(TrayIcon::Visible),
         managed(TrayIcon::Unavailable),

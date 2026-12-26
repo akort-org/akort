@@ -31,6 +31,8 @@ pub fn relaunch_desktop(install_path: &Path, started_ms: u64) -> std::io::Result
 mod tests {
     use std::time::{Duration, UNIX_EPOCH};
 
+    use akort_client::BackendMode;
+
     use super::*;
     use crate::handoff::tests::TempDir;
     use crate::quit_fence::QuitFence;
@@ -41,7 +43,7 @@ mod tests {
         let state = dir.path().to_str().unwrap();
         let at = |ms| UNIX_EPOCH + Duration::from_millis(ms);
         let own = ["--state-dir", state, "--dev"].map(OsString::from);
-        let old = QuitFence::new(dir.path(), at(1000), None);
+        let old = QuitFence::new(dir.path(), &BackendMode::Shadow, at(1000), None);
         assert!(!old.quit_requested(), "the check before the relaunch");
         std::fs::write(dir.path().join("desktop-quit"), "1500").unwrap();
 
@@ -51,14 +53,24 @@ mod tests {
             let strings = args.iter().map(|arg| arg.to_str().unwrap().to_owned());
             let parsed = crate::cli::parse(strings).unwrap();
             assert!(parsed.dev && parsed.attends_daemon());
-            let next = QuitFence::new(&parsed.state_dir, at(started), parsed.original_start_ms);
+            let next = QuitFence::new(
+                &parsed.state_dir,
+                &parsed.backend,
+                at(started),
+                parsed.original_start_ms,
+            );
             assert!(next.quit_requested());
             args = successor_args(args.into_iter(), next.started_ms());
         }
 
         let launched = crate::cli::parse(["--state-dir".into(), state.into()].into_iter()).unwrap();
         assert_eq!(launched.original_start_ms, None);
-        let launched = QuitFence::new(dir.path(), at(2000), launched.original_start_ms);
+        let launched = QuitFence::new(
+            dir.path(),
+            &BackendMode::Shadow,
+            at(2000),
+            launched.original_start_ms,
+        );
         assert!(!launched.quit_requested(), "a launch after the Quit stays");
     }
 }

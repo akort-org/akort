@@ -39,9 +39,9 @@ impl BackgroundMode {
         }
     }
 
-    /// False while the preference has no effect on this akortd.
+    /// Only an akortd known to follow the preference; until then a change could be saved for another one.
     pub fn is_editable(&self) -> bool {
-        self.host != BackgroundHost::External
+        matches!(self.host, BackgroundHost::Managed { .. })
     }
 
     /// What really happens when the last window closes, whatever the preference says.
@@ -51,7 +51,7 @@ impl BackgroundMode {
 }
 
 impl DesktopSession {
-    /// Changes nothing without a local akortd or while an external one ignores the preference.
+    /// Changes nothing unless akortd is known to follow the preference.
     pub fn set_keep_running(&mut self, keep_running: bool, cx: &mut Context<Self>) {
         let Some(background) = self.background.as_mut().filter(|b| b.is_editable()) else {
             return;
@@ -102,6 +102,7 @@ mod tests {
     fn an_external_akortd_outlives_the_window_whatever_is_saved() {
         let mut mode = BackgroundMode::new(false);
         assert!(!mode.outlives_window());
+        assert!(!mode.is_editable(), "nobody said yet whose akortd it is");
         mode.host = BackgroundHost::External;
         assert!(mode.outlives_window());
         assert!(!mode.is_editable());

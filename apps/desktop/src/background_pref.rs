@@ -115,11 +115,19 @@ impl BackgroundPref {
 
 #[cfg(test)]
 mod tests {
+    use akort_gpui::session::{BackgroundHost, TrayIcon};
     use akort_ui_session::test_support::test_session;
     use gpui::TestAppContext;
 
     use super::*;
     use crate::handoff::tests::TempDir;
+
+    fn managed(session: &Entity<DesktopSession>, cx: &mut TestAppContext) {
+        let tray = TrayIcon::Visible;
+        let host = BackgroundHost::Managed { tray };
+        session.update(cx, |s, cx| s.set_background_host(host, cx));
+        cx.run_until_parked();
+    }
 
     #[test]
     fn the_preference_round_trips_and_defaults_to_on() {
@@ -145,6 +153,16 @@ mod tests {
             session.read_with(cx, |s, _| s.background.map(|b| b.keep_running))
         };
         assert_eq!(shown(cx), Some(false));
+
+        session.update(cx, |s, cx| s.set_keep_running(true, cx));
+        cx.run_until_parked();
+        assert_eq!(
+            shown(cx),
+            Some(false),
+            "not before akortd is known to be ours"
+        );
+        assert_eq!(read_keep_running(dir.path()), (false, None));
+        managed(&session, cx);
 
         session.update(cx, |s, cx| s.set_keep_running(true, cx));
         cx.run_until_parked();
@@ -179,6 +197,7 @@ mod tests {
         let file = dir.path().join(BACKGROUND_FILE);
         let session = test_session(cx, true);
         let pref = cx.update(|cx| BackgroundPref::follow(&session, dir.path().to_path_buf(), cx));
+        managed(&session, cx);
         let (_, cx) = cx.add_window_view(|window, cx| {
             pref.clone().reread_on_activation(&session, window, cx);
             Blank

@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use akort_client::{AkortStore, BackendMode, Rpc, v1};
 
 use crate::handoff::{self, ApplyContext, ApplyOutcome, HandoffError, HandoffPlan};
+use crate::ownership::Ownership;
 use crate::quit_fence::QuitFence;
 use crate::storage::{
     BRIDGE_TOKEN_FILE, has_valid_bridge_token, mirror_bridge_token, read_verified_bridge_token,
@@ -168,7 +169,7 @@ pub enum SupervisorState {
     Starting,
     Backoff,
     Attached,
-    /// The akortd of another state directory went away; it is not ours to start.
+    /// An akortd that is not known to be ours went away; another one must not take its place.
     ForeignDaemonGone,
     /// The tray's Quit ended this UI; no akortd is started any more.
     QuitRequested,
@@ -202,8 +203,10 @@ pub trait SupervisorOps {
     fn now(&self) -> Instant;
     /// Whether the tray's Quit came after this process started.
     fn quit_requested(&self) -> bool;
-    /// Whether the akortd last attached to serves another state directory.
-    fn foreign_daemon(&self) -> bool;
+    /// Whose akortd answers, or answered last, at the endpoint.
+    fn ownership(&self) -> Ownership;
+    /// akortd answered; `own_child` when the one we started is still running.
+    fn answered(&self, own_child: bool);
     /// What `program` prints as its usage; an error when it cannot be asked.
     fn usage(&self, program: &Path) -> impl Future<Output = Result<String, String>> + Send;
     fn observe(&self, _state: SupervisorState) {}
@@ -286,6 +289,8 @@ impl<O: SupervisorOps> Supervisor<O> {
     }
 
     fn attached(&mut self) {
+        let status = self.child.as_mut().map(|c| self.ops.child_status(c));
+        self.ops.answered(status == Some(ChildStatus::Running));
         self.backoff = Backoff::new();
         self.set(SupervisorState::Attached);
     }
@@ -317,6 +322,12 @@ impl<O: SupervisorOps> Supervisor<O> {
             } else {
                 started += elapsed;
             }
+            if deadlines.is_some() && started >= REEXEC_GRACE && !self.ops.ownership().may_start() {
+                return Err(
+                    "no akortd answers at this endpoint, and it is not the one of this state directory"
+                        .to_owned(),
+                );
+            }
             if let Some((start_limit, update_limit)) = deadlines {
                 if started >= start_limit {
                     return Err(format!(
@@ -335,6 +346,19 @@ impl<O: SupervisorOps> Supervisor<O> {
     }
 
     async fn next_pause(&mut self, grace: &mut ReexecGrace, now: Instant) -> Duration {
+        // The update lock and our child belong to our state directory, so neither says anything here.
+        let ownership = self.ops.ownership();
+        if !ownership.may_start() {
+            if self.state != SupervisorState::ForeignDaemonGone {
+                tracing::warn!(
+                    code = "foreign_akortd_gone",
+                    ?ownership,
+                    "an akortd not known to serve our state directory stopped; waiting for it instead of starting ours"
+                );
+            }
+            self.set(SupervisorState::ForeignDaemonGone);
+            return WATCH_INTERVAL;
+        }
         match self.ops.probe_update_lock() {
             Ok(UpdateLockProbe::ActiveUpdateHeld) => {
                 grace.update_held = true;
@@ -380,16 +404,6 @@ impl<O: SupervisorOps> Supervisor<O> {
                 self.set(SupervisorState::Starting);
                 START_POLL
             }
-            None if self.ops.foreign_daemon() => {
-                if self.state != SupervisorState::ForeignDaemonGone {
-                    tracing::warn!(
-                        code = "foreign_akortd_gone",
-                        "the akortd of another state directory stopped; waiting for it instead of starting ours"
-                    );
-                }
-                self.set(SupervisorState::ForeignDaemonGone);
-                WATCH_INTERVAL
-            }
             None => {
                 self.set(SupervisorState::Spawning);
                 match self.ops.spawn_daemon(&self.program, &self.args.current()) {
@@ -430,6 +444,11 @@ impl<O: SupervisorOps> Supervisor<O> {
 
     /// Acts on `akortd`'s current update intent once; true once the desktop binary was swapped.
     pub async fn handoff_tick(&mut self, state_dir: &Path, install_path: &Path) -> bool {
+        // Its update intent is about files in its own state directory.
+        if self.ops.ownership() != Ownership::Ours {
+            tracing::debug!("no desktop update from an akortd that is not known to be ours");
+            return false;
+        }
         let status = match self.ops.update_status().await {
             Ok(status) => status,
             Err(error) => {
@@ -581,8 +600,12 @@ impl SupervisorOps for SystemSupervisorOps {
         self.fence.quit_requested()
     }
 
-    fn foreign_daemon(&self) -> bool {
-        self.fence.foreign_daemon()
+    fn ownership(&self) -> Ownership {
+        self.fence.owner().get()
+    }
+
+    fn answered(&self, own_child: bool) {
+        self.fence.owner().answered(own_child);
     }
 
     async fn usage(&self, program: &Path) -> Result<String, String> {

@@ -8,7 +8,9 @@ mod support;
 use std::sync::Arc;
 
 use akort_client::shadow::atlas::{ACCOUNT_CODEX_STUDIO, PROJECT_ATLAS};
-use akort_gpui::session::{BackgroundMode, ManagementView, SettingsAnchor, SettingsPage};
+use akort_gpui::session::{
+    BackgroundHost, BackgroundMode, ManagementView, SettingsAnchor, SettingsPage, TrayIcon,
+};
 use akort_gpui::v1;
 use akort_gpui::views::routing::{UsageBy, cached_mcp_servers_for_session, models_rows};
 use akort_gpui::views::settings::{
@@ -135,7 +137,11 @@ fn the_background_setting_is_found_only_where_it_exists(cx: &mut TestAppContext)
         assert!(found(&mut shell, text), "{text}");
     }
     assert_eq!(shell.value("app-background").as_deref(), Some("On"));
-    shell.act(|s, cx| s.set_keep_running(false, cx));
+    let tray = TrayIcon::Visible;
+    shell.act(|s, cx| {
+        s.set_background_host(BackgroundHost::Managed { tray }, cx);
+        s.set_keep_running(false, cx);
+    });
     assert_eq!(shell.value("app-background").as_deref(), Some("Off"));
     let section = SettingsAnchor::Section("background");
     let entry = shell.entry("app-background");

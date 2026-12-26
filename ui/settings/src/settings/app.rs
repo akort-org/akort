@@ -118,7 +118,11 @@ fn render_background_card(
             s.set_keep_running(!on, cx);
         }))
     } else {
-        switch_locked(ID, on, "This Akort service was started outside the app.")
+        let reason = match mode.host {
+            BackgroundHost::External => "This Akort service was started outside the app.",
+            _ => "Waiting for the Akort service to say how it was started.",
+        };
+        switch_locked(ID, on, reason)
     };
     let row = setting_row(
         KEEP_RUNNING,

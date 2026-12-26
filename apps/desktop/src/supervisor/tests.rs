@@ -3,6 +3,8 @@ use std::sync::{Arc, Mutex};
 use super::*;
 use crate::handoff::tests::TempDir;
 
+mod bridge;
+
 fn block_on<F: Future>(future: F) -> F::Output {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -24,9 +26,15 @@ struct World {
     clock: Duration,
     probe_cost: Duration,
     quit: bool,
-    foreign: bool,
     usage: Option<Result<String, String>>,
     usage_reads: usize,
+}
+
+/// Of a pipe, which does not tell by itself whose akortd serves it.
+fn unsettled_fence(state_dir: &Path) -> QuitFence {
+    let name = r"\\.\pipe\akortd-S-1".to_owned();
+    let mode = BackendMode::NamedPipe { name };
+    QuitFence::new(state_dir, &mode, std::time::SystemTime::now(), None)
 }
 
 type Script = Box<dyn FnMut(&mut World) + Send>;
@@ -34,6 +42,7 @@ type Script = Box<dyn FnMut(&mut World) + Send>;
 #[derive(Clone)]
 struct Fake {
     epoch: Instant,
+    fence: QuitFence,
     world: Arc<Mutex<World>>,
     on_sleep: Arc<Mutex<Script>>,
     on_spawn: Arc<Mutex<Script>>,
@@ -46,6 +55,7 @@ impl Fake {
     ) -> Self {
         Self {
             epoch: Instant::now(),
+            fence: unsettled_fence(Path::new("/state")),
             world: Arc::default(),
             on_sleep: Arc::new(Mutex::new(Box::new(on_sleep))),
             on_spawn: Arc::new(Mutex::new(Box::new(on_spawn))),
@@ -135,8 +145,12 @@ impl SupervisorOps for Fake {
         self.world().quit
     }
 
-    fn foreign_daemon(&self) -> bool {
-        self.world().foreign
+    fn ownership(&self) -> Ownership {
+        self.fence.owner().get()
+    }
+
+    fn answered(&self, own_child: bool) {
+        self.fence.owner().answered(own_child);
     }
 
     async fn usage(&self, _program: &Path) -> Result<String, String> {
@@ -331,6 +345,17 @@ fn a_clean_exit_gets_a_reexec_grace_before_any_respawn() {
     assert!(fake.backoffs().is_empty());
 }
 
+/// An akortd that only leaves `spawned` behind.
+fn script(program: &Path, spawned: &Path) {
+    std::fs::create_dir_all(program.parent().unwrap()).unwrap();
+    std::fs::write(program, format!("#!/bin/sh\ntouch {}\n", spawned.display())).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(program, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+}
+
 fn write_quit_marker(dir: &TempDir, at: std::time::SystemTime) {
     let since = at.duration_since(std::time::UNIX_EPOCH).unwrap();
     let marker = dir.path().join(akort_proto::desktop_state::QUIT_FILE);
@@ -389,7 +414,10 @@ fn the_akortd_of_another_state_dir_is_waited_for_and_never_replaced() {
         |_| panic!("must not start ours in its place"),
         |w| w.healthy = w.sleeps.len() > 20,
     );
-    fake.world().foreign = true;
+    let other = TempDir::new("foreign");
+    let other = std::fs::canonicalize(other.path()).unwrap();
+    fake.fence.owner().reported(&other.display().to_string());
+    fake.world().lock = Some(UpdateLockProbe::ActiveUpdateHeld);
     let mut sup = fake.supervisor(false);
     block_on(sup.keep_alive());
     assert_eq!(sup.state, SupervisorState::Attached, "it came back");
@@ -407,6 +435,50 @@ fn a_quit_before_akortd_is_up_ends_the_start_without_a_spawn() {
         let mut sup = fake.supervisor(false);
         assert_eq!(block_on(sup.ensure_ready()), Ok(Readiness::QuitRequested));
     }
+}
+
+#[test]
+fn an_akortd_we_only_found_is_not_replaced_until_it_is_known_to_be_ours() {
+    let fake = Fake::new(
+        |w| w.healthy = true,
+        |w| assert!(w.sleeps.len() < 50, "waits for ever"),
+    );
+    fake.world().healthy = true;
+    let mut sup = fake.supervisor(false);
+    assert_eq!(block_on(sup.ensure_ready()), Ok(Readiness::Attached));
+    assert_eq!(fake.fence.owner().get(), Ownership::Unknown);
+    fake.world().healthy = false;
+    let refused = block_on(sup.ensure_ready()).unwrap_err();
+    assert!(
+        refused.contains("not the one of this state directory"),
+        "{refused}"
+    );
+    assert!(fake.world().spawns.is_empty());
+    assert!(fake.world().clock < REEXEC_GRACE + 2 * WATCH_INTERVAL);
+
+    let fence = fake.fence.clone();
+    *fake.on_sleep.lock().unwrap() = Box::new(move |_| fence.owner().too_old_to_say());
+    block_on(sup.keep_alive());
+    assert_eq!(fake.world().spawns.len(), 1);
+    assert_eq!(fake.fence.owner().get(), Ownership::Ours, "we started it");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_socket_in_another_directory_never_starts_ours() {
+    let (dir, other) = (TempDir::new("own-dir"), TempDir::new("other-dir"));
+    let install = dir.path().join("bin/akort-desktop");
+    let spawned = dir.path().join("spawned");
+    script(&install.with_file_name(DAEMON_BINARY_NAME), &spawned);
+    let state = dir.path().join("state");
+    let mode = BackendMode::local_unix(other.path());
+    let fence = QuitFence::new(&state, &mode, std::time::SystemTime::now(), None);
+    let args = DaemonArgs::plain(&state, false);
+    let mut sup = supervise(&mode, None, Some(&install), args, &fence).unwrap();
+    let ready =
+        block_on(async { tokio::time::timeout(Duration::from_secs(20), sup.ensure_ready()).await });
+    assert!(ready.expect("gives up soon").is_err());
+    assert!(!spawned.exists() && !state.exists());
 }
 
 /// Only the marker says it here: the supervisor knows nothing of the presence stream.
@@ -446,21 +518,12 @@ fn the_real_supervisor_starts_nothing_after_the_quit_marker() {
     write_quit_marker(&dir, started + Duration::from_millis(5));
     let spawned = dir.path().join("spawned");
     let program = dir.path().join(DAEMON_BINARY_NAME);
-    std::fs::write(
-        &program,
-        format!("#!/bin/sh\ntouch {}\n", spawned.display()),
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
-    }
+    script(&program, &spawned);
     let mode = BackendMode::local_ipc(dir.path()).unwrap();
     let install = dir.path().join("akort-desktop");
     let ready = |started| {
         let args = DaemonArgs::plain(dir.path(), false);
-        let fence = QuitFence::new(dir.path(), started, None);
+        let fence = QuitFence::new(dir.path(), &mode, started, None);
         let mut sup = supervise(&mode, None, Some(&install), args, &fence).unwrap();
         block_on(async { tokio::time::timeout(Duration::from_secs(2), sup.ensure_ready()).await })
     };
@@ -558,7 +621,7 @@ fn spawned_daemon_is_detached_and_survives_the_supervisor() {
         mode: BackendMode::local_unix(dir.path()),
         token_file: None,
         state_dir: dir.path().to_path_buf(),
-        fence: QuitFence::new(dir.path(), std::time::SystemTime::now(), None),
+        fence: unsettled_fence(dir.path()),
     };
     let child = ops
         .spawn_daemon(Path::new("sleep"), &os(&["30"]))
@@ -650,7 +713,7 @@ fn remote_and_shadow_backends_bypass_supervision() {
     ] {
         let dir = TempDir::new("bypass");
         let args = DaemonArgs::plain(dir.path(), false);
-        let fence = QuitFence::new(dir.path(), std::time::SystemTime::now(), None);
+        let fence = QuitFence::new(dir.path(), &mode, std::time::SystemTime::now(), None);
         assert!(supervise(&mode, None, None, args, &fence).is_none());
     }
 }
@@ -703,6 +766,12 @@ fn installed_version_recovery_settles_through_update_status() {
         v1::UpdateStatus::default(),
     ];
     let mut sup = fake.supervisor(false);
+    fake.fence.owner().answered(false);
+    let install = dir.path().join("akort-desktop");
+    assert!(!block_on(sup.handoff_tick(dir.path(), &install)));
+    assert_eq!(fake.world().status_calls, 0, "not known to be ours");
+    assert!(updates.join(handoff::HANDOFF_FILE).exists());
+    fake.fence.owner().too_old_to_say();
     let swapped = block_on(sup.handoff_tick(dir.path(), &dir.path().join("akort-desktop")));
     assert!(!swapped);
     assert_eq!(fake.world().status_calls, 2, "status read, then settle");
@@ -718,6 +787,7 @@ fn installed_version_recovery_settles_through_update_status() {
 fn idle_status_never_touches_the_state_dir() {
     let dir = TempDir::new("watch-idle");
     let fake = Fake::new(|_| {}, |_| {});
+    fake.fence.owner().answered(true);
     let mut sup = fake.supervisor(false);
     assert!(!block_on(
         sup.handoff_tick(dir.path(), &dir.path().join("akort-desktop"))
@@ -763,179 +833,4 @@ fn serving_host_comes_from_the_cursor_not_a_local_peer_row() {
         serving_environment_id(&rows_only).as_deref(),
         Some("env-busy")
     );
-}
-
-type MintReplyFn = Box<
-    dyn FnMut(&str, Option<u32>) -> Result<v1::MintBridgeTokenResponse, akort_client::ClientError>
-        + Send,
->;
-
-struct FakeMinter {
-    calls: Mutex<Vec<(String, Option<u32>)>>,
-    reply: Mutex<MintReplyFn>,
-}
-
-impl FakeMinter {
-    fn new(
-        f: impl FnMut(
-            &str,
-            Option<u32>,
-        ) -> Result<v1::MintBridgeTokenResponse, akort_client::ClientError>
-        + Send
-        + 'static,
-    ) -> Self {
-        Self {
-            calls: Mutex::new(Vec::new()),
-            reply: Mutex::new(Box::new(f)),
-        }
-    }
-
-    fn calls(&self) -> Vec<(String, Option<u32>)> {
-        self.calls.lock().unwrap().clone()
-    }
-}
-
-impl BridgeTokenMinter for FakeMinter {
-    fn mint_bridge_token(
-        &self,
-        profile_id: &str,
-        ttl_secs: Option<u32>,
-    ) -> Rpc<v1::MintBridgeTokenResponse> {
-        self.calls
-            .lock()
-            .unwrap()
-            .push((profile_id.to_owned(), ttl_secs));
-        let res = (self.reply.lock().unwrap())(profile_id, ttl_secs);
-        Box::pin(async move { res })
-    }
-}
-
-fn completed_mint_response(token_id: &str, path: &Path) -> v1::MintBridgeTokenResponse {
-    v1::MintBridgeTokenResponse {
-        token_id: token_id.to_owned(),
-        token_path: path.display().to_string(),
-        expires_at: None,
-        receipt: Some(v1::Receipt {
-            phase: Some(v1::ReceiptPhase::Completed as i32),
-            ..Default::default()
-        }),
-    }
-}
-
-#[test]
-fn mint_bridge_token_verifies_daemon_file_and_mirrors_privately() {
-    let dir = TempDir::new("mint-ok");
-    let daemon_token = dir.path().join(BRIDGE_TOKEN_FILE);
-    let mirror_dest = dir.path().join("browser-host").join(BRIDGE_TOKEN_FILE);
-    let bearer = format!("akort-bridge:tok-99:{}", "cd".repeat(32));
-    let daemon_token_for_cb = daemon_token.clone();
-    let bearer_for_cb = bearer.clone();
-    let minter = FakeMinter::new(move |_, _| {
-        crate::storage::write_private_atomic(&daemon_token_for_cb, bearer_for_cb.as_bytes())
-            .unwrap();
-        Ok(completed_mint_response("tok-99", &daemon_token_for_cb))
-    });
-
-    let minted = block_on(mint_bridge_token(
-        &minter,
-        true,
-        "work",
-        Some(3600),
-        Some(&mirror_dest),
-    ))
-    .unwrap();
-    assert_eq!(minted.token_id, "tok-99");
-    assert_eq!(minted.token_path, mirror_dest);
-    assert_eq!(minted.expires_at_secs, None);
-    assert_eq!(minter.calls(), vec![("work".to_owned(), Some(3600))]);
-    assert_eq!(std::fs::read_to_string(&mirror_dest).unwrap(), bearer);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(&mirror_dest)
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(mode, 0o600);
-    }
-}
-
-#[test]
-fn mint_bridge_token_rejects_failed_receipt_and_mismatched_file() {
-    let dir = TempDir::new("mint-reject");
-    let rejected = FakeMinter::new(|_, _| {
-        Ok(v1::MintBridgeTokenResponse {
-            token_id: String::new(),
-            token_path: String::new(),
-            expires_at: None,
-            receipt: Some(v1::Receipt {
-                phase: Some(v1::ReceiptPhase::Rejected as i32),
-                issue: Some(v1::Issue {
-                    code: Some(v1::IssueCode::PermissionDenied as i32),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            }),
-        })
-    });
-    let err = block_on(mint_bridge_token(&rejected, true, "default", None, None)).unwrap_err();
-    assert!(err.contains("ISSUE_CODE_PERMISSION_DENIED"), "{err}");
-
-    let path = dir.path().join(BRIDGE_TOKEN_FILE);
-    crate::storage::write_private_atomic(
-        &path,
-        format!("akort-bridge:other:{}", "aa".repeat(32)).as_bytes(),
-    )
-    .unwrap();
-    let path_cb = path.clone();
-    let mismatch = FakeMinter::new(move |_, _| Ok(completed_mint_response("tok-1", &path_cb)));
-    let err = block_on(mint_bridge_token(&mismatch, true, "default", None, None)).unwrap_err();
-    assert!(err.contains("expected `tok-1`"), "{err}");
-}
-
-#[test]
-fn bootstrap_bridge_token_mints_only_when_missing_on_local_ipc() {
-    let dir = TempDir::new("bootstrap-bridge");
-    let token_path = dir.path().join(BRIDGE_TOKEN_FILE);
-    let token_path_cb = token_path.clone();
-    let minter = FakeMinter::new(move |_, _| {
-        let bearer = format!("akort-bridge:tok-init:{}", "ef".repeat(32));
-        crate::storage::write_private_atomic(&token_path_cb, bearer.as_bytes()).unwrap();
-        Ok(completed_mint_response("tok-init", &token_path_cb))
-    });
-
-    assert!(
-        block_on(bootstrap_bridge_token_if_missing(
-            &BackendMode::Shadow,
-            dir.path(),
-            &minter
-        ))
-        .unwrap()
-        .is_none()
-    );
-    assert!(minter.calls().is_empty());
-
-    let local = BackendMode::local_ipc(dir.path()).unwrap();
-    let first = block_on(bootstrap_bridge_token_if_missing(
-        &local,
-        dir.path(),
-        &minter,
-    ))
-    .unwrap()
-    .expect("first local connect mints bridge.token");
-    assert_eq!(first.token_id, "tok-init");
-    assert_eq!(minter.calls().len(), 1);
-
-    let second = block_on(bootstrap_bridge_token_if_missing(
-        &local,
-        dir.path(),
-        &minter,
-    ))
-    .unwrap();
-    assert!(
-        second.is_none(),
-        "existing valid bridge.token is never rotated on reconnect"
-    );
-    assert_eq!(minter.calls().len(), 1);
 }

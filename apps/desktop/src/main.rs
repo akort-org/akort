@@ -6,6 +6,7 @@ mod background_pref;
 mod capture;
 mod cli;
 mod handoff;
+mod ownership;
 mod presence;
 mod quit_fence;
 mod storage;
@@ -33,7 +34,8 @@ use gpui::{
 };
 
 use crate::background_pref::BackgroundPref;
-use crate::presence::PresenceEvent;
+use crate::ownership::Ownership;
+use crate::presence::Presence;
 use crate::quit_fence::QuitFence;
 use crate::storage::FileDeviceStorage;
 use crate::supervisor::{
@@ -67,7 +69,12 @@ fn main() -> ExitCode {
         println!("{}", cli::USAGE);
         return ExitCode::SUCCESS;
     }
-    let fence = QuitFence::new(&args.state_dir, started, args.original_start_ms);
+    let fence = QuitFence::new(
+        &args.state_dir,
+        &args.backend,
+        started,
+        args.original_start_ms,
+    );
     let attended = args.attends_daemon();
     if attended && fence.quit_requested() {
         return quit_during_startup();
@@ -117,12 +124,27 @@ fn main() -> ExitCode {
     }
     let presence = attended
         .then(|| presence::start(&rt, args.backend.clone(), token_file.clone(), fence.clone()));
+    if let Some(presence) = presence.as_ref() {
+        match rt.block_on(presence.settled(&fence)) {
+            Ok(Readiness::Attached) => {}
+            Ok(Readiness::QuitRequested) => return quit_during_startup(),
+            Err(message) => {
+                tracing::error!(code = "akortd_lost_before_supervision", %message);
+                eprintln!("backend unavailable: {message}");
+                return ExitCode::from(EXIT_BACKEND);
+            }
+        }
+    }
+    let ours = fence.owner().get() == Ownership::Ours;
+    if attended && !ours {
+        tracing::info!("no bridge.token for an akortd that is not known to be ours");
+    }
     let backend = match rt.block_on(open_backend(
         args.backend.clone(),
         token_file,
         &args.state_dir,
         args.dev,
-        args.screenshot.is_some(),
+        attended && ours,
     )) {
         Ok(backend) => backend,
         Err(_) if attended && fence.quit_requested() => return quit_during_startup(),
@@ -156,7 +178,7 @@ fn quit_during_startup() -> ExitCode {
 /// What ties a window to this machine's akortd while it is open.
 struct Attendance {
     watch: tokio::sync::oneshot::Receiver<WatchEnd>,
-    presence: tokio::sync::mpsc::UnboundedReceiver<PresenceEvent>,
+    presence: Presence,
     fence: QuitFence,
 }
 
@@ -287,7 +309,7 @@ async fn open_backend(
     token_file: Option<PathBuf>,
     state_dir: &Path,
     dev: bool,
-    is_capture: bool,
+    may_mint_bridge_token: bool,
 ) -> Result<Backend, String> {
     let label = backend_label(&mode, dev);
     let storage = build_device_storage(&mode, state_dir)?;
@@ -307,7 +329,7 @@ async fn open_backend(
             tracing::warn!("timed out reconciling persisted outbox intents");
         }
     }
-    if !is_capture
+    if may_mint_bridge_token
         && let Err(error) =
             supervisor::bootstrap_bridge_token_if_missing(&mode, state_dir, &store).await
     {
