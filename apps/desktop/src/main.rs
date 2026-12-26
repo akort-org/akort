@@ -32,6 +32,7 @@ use gpui::{
     point, px, size,
 };
 
+use crate::background_pref::BackgroundPref;
 use crate::presence::PresenceEvent;
 use crate::quit_fence::QuitFence;
 use crate::storage::FileDeviceStorage;
@@ -66,6 +67,11 @@ fn main() -> ExitCode {
         println!("{}", cli::USAGE);
         return ExitCode::SUCCESS;
     }
+    let fence = QuitFence::new(&args.state_dir, started, args.original_start_ms);
+    let attended = args.attends_daemon();
+    if attended && fence.quit_requested() {
+        return quit_during_startup();
+    }
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -79,8 +85,6 @@ fn main() -> ExitCode {
     if let Some(path) = install_path.as_deref() {
         handoff::swap::cleanup_stale_old_binaries(path);
     }
-    let fence = QuitFence::new(&args.state_dir, started);
-    let attended = args.attends_daemon();
     let mut daemon_args = DaemonArgs::plain(&args.state_dir, args.seed_atlas);
     if attended {
         daemon_args = daemon_args.with_tray(install_path.as_deref());
@@ -378,8 +382,9 @@ fn run_app(
                 }
                 session
             });
+            let mut background = None;
             if let Some(attendance) = attendance {
-                background_pref::follow(&session, state_dir.clone(), cx);
+                background = Some(BackgroundPref::follow(&session, state_dir.clone(), cx));
                 presence::follow(attendance.presence, session.clone(), cx);
                 end_with_watch(attendance.watch, attendance.fence, cx);
             }
@@ -421,6 +426,9 @@ fn run_app(
                 ..Default::default()
             };
             let task = cx.open_window(options, move |window, cx| {
+                if let Some(background) = background {
+                    background.reread_on_activation(&session, window, cx);
+                }
                 cx.new(|cx| RootView::new(session, window, cx))
             });
             match args.screenshot.clone() {
@@ -450,7 +458,7 @@ fn end_with_watch(watch: tokio::sync::oneshot::Receiver<WatchEnd>, fence: QuitFe
                 return;
             }
         };
-        match handoff::relaunch_desktop(&install_path) {
+        match handoff::relaunch_desktop(&install_path, fence.started_ms()) {
             Ok(()) => cx.update(|cx| cx.quit()),
             Err(error) => eprintln!(
                 "updated {} but could not relaunch it: {error}",

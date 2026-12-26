@@ -72,11 +72,20 @@ impl DesktopSession {
         }
     }
 
+    /// Shows what is saved, whoever runs akortd.
+    pub fn show_saved_keep_running(&mut self, saved: bool, cx: &mut Context<Self>) {
+        let Some(background) = self.background.as_mut() else {
+            return;
+        };
+        if background.keep_running != saved {
+            background.keep_running = saved;
+            cx.notify();
+        }
+    }
+
     /// Returns the switch to what is really saved and says why.
     pub fn keep_running_not_saved(&mut self, saved: bool, error: &str, cx: &mut Context<Self>) {
-        if let Some(background) = self.background.as_mut() {
-            background.keep_running = saved;
-        }
+        self.show_saved_keep_running(saved, cx);
         self.push_error_toast(
             "Could not save Keep running in background",
             Some(error.to_owned().into()),

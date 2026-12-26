@@ -271,3 +271,18 @@ fn symlinked_device_storage_fails_closed_at_startup() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("symlink"), "{stderr}");
 }
+
+#[test]
+fn a_relaunch_after_a_quit_ends_before_any_startup_work() {
+    let dir = TempDir::new("relaunch-quit");
+    std::fs::write(dir.path().join("desktop-quit"), "1500").expect("write marker");
+    let state = dir.path().to_str().unwrap();
+    let out = run_desktop(&["--internal-original-start-ms", "1000", "--state-dir", state]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    let left: Vec<_> = std::fs::read_dir(dir.path())
+        .expect("list the state dir")
+        .map(|entry| entry.expect("an entry").file_name())
+        .collect();
+    assert_eq!(left, ["desktop-quit"], "no akortd was started");
+}

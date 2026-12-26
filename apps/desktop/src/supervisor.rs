@@ -27,6 +27,7 @@ pub const DAEMON_BIN_ENV: &str = "AKORTD_BIN";
 mod daemon_args;
 
 pub use daemon_args::DaemonArgs;
+use daemon_args::read_usage;
 
 const START_POLL: Duration = Duration::from_millis(100);
 const UPDATE_POLL: Duration = Duration::from_millis(500);
@@ -167,6 +168,8 @@ pub enum SupervisorState {
     Starting,
     Backoff,
     Attached,
+    /// The akortd of another state directory went away; it is not ours to start.
+    ForeignDaemonGone,
     /// The tray's Quit ended this UI; no akortd is started any more.
     QuitRequested,
 }
@@ -199,6 +202,10 @@ pub trait SupervisorOps {
     fn now(&self) -> Instant;
     /// Whether the tray's Quit came after this process started.
     fn quit_requested(&self) -> bool;
+    /// Whether the akortd last attached to serves another state directory.
+    fn foreign_daemon(&self) -> bool;
+    /// What `program` prints as its usage; an error when it cannot be asked.
+    fn usage(&self, program: &Path) -> impl Future<Output = Result<String, String>> + Send;
     fn observe(&self, _state: SupervisorState) {}
 }
 
@@ -322,12 +329,12 @@ impl<O: SupervisorOps> Supervisor<O> {
                     ));
                 }
             }
-            let pause = self.next_pause(&mut grace, now);
+            let pause = self.next_pause(&mut grace, now).await;
             self.ops.sleep(pause).await;
         }
     }
 
-    fn next_pause(&mut self, grace: &mut ReexecGrace, now: Instant) -> Duration {
+    async fn next_pause(&mut self, grace: &mut ReexecGrace, now: Instant) -> Duration {
         match self.ops.probe_update_lock() {
             Ok(UpdateLockProbe::ActiveUpdateHeld) => {
                 grace.update_held = true;
@@ -362,13 +369,26 @@ impl<O: SupervisorOps> Supervisor<O> {
             }
             Some(ChildStatus::Exited { code }) => {
                 self.child = None;
-                self.args.child_failed(&self.program, code);
+                if self.args.may_be_refused(code) {
+                    let usage = self.ops.usage(&self.program).await;
+                    self.args.refused(&self.program, usage);
+                }
                 self.set(SupervisorState::Backoff);
                 self.backoff.take()
             }
             None if grace.until.is_some_and(|until| now < until) => {
                 self.set(SupervisorState::Starting);
                 START_POLL
+            }
+            None if self.ops.foreign_daemon() => {
+                if self.state != SupervisorState::ForeignDaemonGone {
+                    tracing::warn!(
+                        code = "foreign_akortd_gone",
+                        "the akortd of another state directory stopped; waiting for it instead of starting ours"
+                    );
+                }
+                self.set(SupervisorState::ForeignDaemonGone);
+                WATCH_INTERVAL
             }
             None => {
                 self.set(SupervisorState::Spawning);
@@ -559,6 +579,14 @@ impl SupervisorOps for SystemSupervisorOps {
 
     fn quit_requested(&self) -> bool {
         self.fence.quit_requested()
+    }
+
+    fn foreign_daemon(&self) -> bool {
+        self.fence.foreign_daemon()
+    }
+
+    async fn usage(&self, program: &Path) -> Result<String, String> {
+        read_usage(program).await
     }
 }
 

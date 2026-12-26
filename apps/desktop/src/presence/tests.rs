@@ -1,6 +1,5 @@
 use std::collections::VecDeque;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use akort_gpui::session::BackgroundMode;
 use akort_ui_session::test_support::test_session;
@@ -10,6 +9,7 @@ use tokio::time::Instant;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 
 use super::*;
+use crate::handoff::tests::TempDir;
 
 type Reply = Result<v1::DesktopEvent, String>;
 type Answer = Result<UnboundedReceiverStream<Reply>, ClientError>;
@@ -19,16 +19,19 @@ struct Host {
     began: Instant,
     answers: Mutex<VecDeque<Answer>>,
     attached: Mutex<Vec<Duration>>,
-    quit: AtomicBool,
+    dir: TempDir,
+    fence: QuitFence,
 }
 
 impl Host {
     fn new(answers: impl IntoIterator<Item = Answer>) -> Self {
+        let dir = TempDir::new("presence");
         Self {
             began: Instant::now(),
             answers: Mutex::new(answers.into_iter().collect()),
             attached: Mutex::default(),
-            quit: AtomicBool::new(false),
+            fence: QuitFence::new(dir.path(), std::time::SystemTime::now(), None),
+            dir,
         }
     }
 
@@ -39,12 +42,7 @@ impl Host {
     }
 
     async fn run(&self, events: &UnboundedSender<PresenceEvent>) {
-        stay_attached(
-            || self.attach(),
-            || self.quit.load(Ordering::Relaxed),
-            events,
-        )
-        .await;
+        stay_attached(|| self.attach(), &self.fence, events).await;
     }
 
     /// Runs for `limit` and returns the pause before each attach after the first.
@@ -148,6 +146,37 @@ async fn raise_and_quit_reach_the_window_and_quit_ends_the_presence() {
     ];
     assert_eq!(drain(&mut seen), expected);
     assert_eq!(host.attached.lock().unwrap().len(), 1);
+    assert!(host.fence.quit_requested(), "latched without a marker");
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_akortd_of_another_state_dir_is_external_and_never_replaced() {
+    let other = TempDir::new("presence-other");
+    let named = |dir: &TempDir| {
+        event(Event::Supervision(v1::DesktopSupervision {
+            managed: true,
+            state_dir: std::fs::canonicalize(dir.path())
+                .unwrap()
+                .display()
+                .to_string(),
+            ..Default::default()
+        }))
+    };
+    let tray = TrayIcon::Pending;
+    let host = Host::new([ended([named(&other)])]);
+    let (_, seen) = host.pauses(Duration::from_secs(1)).await;
+    assert_eq!(seen, [PresenceEvent::Host(BackgroundHost::External)]);
+    assert!(host.fence.foreign_daemon(), "also once its stream is gone");
+
+    let host = Host::new([]);
+    let own = ended([named(&host.dir)]);
+    host.answers.lock().unwrap().push_back(own);
+    let (_, seen) = host.pauses(Duration::from_secs(1)).await;
+    assert_eq!(
+        seen,
+        [PresenceEvent::Host(BackgroundHost::Managed { tray })]
+    );
+    assert!(!host.fence.foreign_daemon());
 }
 
 #[tokio::test(start_paused = true)]
@@ -157,7 +186,8 @@ async fn a_quit_missed_while_detached_still_quits_without_attaching_again() {
     let (events, mut seen) = unbounded_channel();
     let quit_while_detached = async {
         tokio::time::sleep(Duration::from_secs(1)).await;
-        host.quit.store(true, Ordering::Relaxed);
+        let marker = (host.fence.started_ms() + 1).to_string();
+        std::fs::write(host.dir.path().join("desktop-quit"), marker).unwrap();
         drop(open);
     };
     tokio::join!(host.run(&events), quit_while_detached);
@@ -168,11 +198,13 @@ async fn a_quit_missed_while_detached_still_quits_without_attaching_again() {
 #[test]
 fn every_supervision_state_has_its_host() {
     let host = |managed, tray| {
-        host_of(&v1::DesktopSupervision {
+        let supervision = v1::DesktopSupervision {
             managed,
             tray,
             ..Default::default()
-        })
+        };
+        assert_eq!(host_of(&supervision, true), BackgroundHost::External);
+        host_of(&supervision, false)
     };
     let managed = |tray| BackgroundHost::Managed { tray };
     for (state, tray) in [
@@ -194,8 +226,8 @@ fn a_closed_window_stops_the_presence() {
         .enable_all()
         .build()
         .unwrap();
-    let dir = crate::handoff::tests::TempDir::new("presence-stop");
-    let fence = QuitFence::new(dir.path(), std::time::SystemTime::now());
+    let dir = TempDir::new("presence-stop");
+    let fence = QuitFence::new(dir.path(), std::time::SystemTime::now(), None);
     let mode = BackendMode::local_ipc(dir.path()).unwrap();
     let events = start(&rt, mode, None, fence);
     assert_eq!(rt.metrics().num_alive_tasks(), 1);

@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use akort_client::{BackendMode, mint_bridge_token_request};
 use akort_gpui::session::VIEW_STEMS;
 
+use crate::handoff::ORIGINAL_START_ARG;
 use crate::storage::validate_bridge_token_output_path_lexical;
 use crate::supervisor::DEFAULT_BRIDGE_PROFILE;
 
@@ -54,6 +55,8 @@ pub struct Args {
     pub size: (u32, u32),
     pub view: Option<String>,
     pub screenshot: Option<PathBuf>,
+    /// Only from the desktop this one replaced after an update; never in `USAGE`.
+    pub original_start_ms: Option<u64>,
 }
 
 impl Args {
@@ -99,7 +102,15 @@ pub fn is_local_ipc(mode: &BackendMode) -> bool {
 }
 
 /// Rejects malformed endpoints, unknown names and incompatible capture or subcommand inputs.
-pub fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
+pub fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
+    let mut args = args.peekable();
+    let original_start_ms = args
+        .next_if(|arg| arg == ORIGINAL_START_ARG)
+        .map(|name| {
+            let value = args.next().and_then(|raw| raw.parse::<u64>().ok());
+            value.ok_or_else(|| format!("{name} needs milliseconds"))
+        })
+        .transpose()?;
     let mut backend = None;
     let mut state_dir = None;
     let mut is_mint = false;
@@ -119,6 +130,7 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
         size: (1440, 900),
         view: None,
         screenshot: None,
+        original_start_ms,
     };
     while let Some(flag) = args.next() {
         let mut value = |name: &str| args.next().ok_or_else(|| format!("{name} needs a value"));
@@ -302,6 +314,22 @@ mod tests {
         ] {
             assert!(!args(other).unwrap().attends_daemon(), "{other:?}");
         }
+    }
+
+    #[test]
+    fn the_original_start_is_private_and_only_the_first_argument() {
+        assert_eq!(args(&[]).unwrap().original_start_ms, None);
+        let relaunched = args(&[ORIGINAL_START_ARG, "1500", "--dev"]).unwrap();
+        assert_eq!(relaunched.original_start_ms, Some(1500));
+        assert!(relaunched.dev);
+        for bad in [
+            &[ORIGINAL_START_ARG][..],
+            &[ORIGINAL_START_ARG, "soon"],
+            &["--dev", ORIGINAL_START_ARG, "1500"],
+        ] {
+            assert!(args(bad).is_err(), "{bad:?}");
+        }
+        assert!(!USAGE.contains(ORIGINAL_START_ARG));
     }
 
     #[test]

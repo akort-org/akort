@@ -56,7 +56,7 @@ pub fn start(
     rt.spawn(async move {
         tokio::select! {
             () = events.closed() => {}
-            () = stay_attached(attach, || fence.quit_requested(), &events) => {}
+            () = stay_attached(attach, &fence, &events) => {}
         }
     });
     receiver
@@ -65,7 +65,7 @@ pub fn start(
 /// Returns only once the owner quit Akort.
 async fn stay_attached<A, S, E>(
     attach: impl Fn() -> A,
-    quit_requested: impl Fn() -> bool,
+    fence: &QuitFence,
     events: &UnboundedSender<PresenceEvent>,
 ) where
     A: Future<Output = Result<S, ClientError>>,
@@ -81,7 +81,7 @@ async fn stay_attached<A, S, E>(
     let (mut failure_reported, mut incompatible_reported) = (false, false);
     loop {
         // A Quit while no stream was open left only its marker.
-        if quit_requested() {
+        if fence.quit_requested() {
             tell(PresenceEvent::Quit);
             return;
         }
@@ -104,10 +104,13 @@ async fn stay_attached<A, S, E>(
                     (failure_reported, incompatible_reported) = (false, false);
                     match event {
                         Some(Event::Supervision(supervision)) => {
-                            tell(PresenceEvent::Host(host_of(&supervision)));
+                            fence.check_state_dir(&supervision.state_dir);
+                            let host = host_of(&supervision, fence.foreign_daemon());
+                            tell(PresenceEvent::Host(host));
                         }
                         Some(Event::Raise(_)) => tell(PresenceEvent::Raise),
                         Some(Event::Quit(_)) => {
+                            fence.latch_quit();
                             tell(PresenceEvent::Quit);
                             return;
                         }
@@ -147,8 +150,8 @@ async fn stay_attached<A, S, E>(
     }
 }
 
-fn host_of(supervision: &v1::DesktopSupervision) -> BackgroundHost {
-    if !supervision.managed {
+fn host_of(supervision: &v1::DesktopSupervision, foreign: bool) -> BackgroundHost {
+    if foreign || !supervision.managed {
         return BackgroundHost::External;
     }
     let tray = match supervision.tray.map(v1::DesktopTrayState::try_from) {

@@ -24,6 +24,9 @@ struct World {
     clock: Duration,
     probe_cost: Duration,
     quit: bool,
+    foreign: bool,
+    usage: Option<Result<String, String>>,
+    usage_reads: usize,
 }
 
 type Script = Box<dyn FnMut(&mut World) + Send>;
@@ -130,6 +133,16 @@ impl SupervisorOps for Fake {
 
     fn quit_requested(&self) -> bool {
         self.world().quit
+    }
+
+    fn foreign_daemon(&self) -> bool {
+        self.world().foreign
+    }
+
+    async fn usage(&self, _program: &Path) -> Result<String, String> {
+        let mut world = self.world();
+        world.usage_reads += 1;
+        world.usage.clone().expect("only a refused start asks")
     }
 
     fn observe(&self, state: SupervisorState) {
@@ -334,6 +347,7 @@ fn an_akortd_without_the_tray_flags_is_started_again_without_them() {
         },
         |w| w.healthy = w.children.last() == Some(&ChildStatus::Running),
     );
+    fake.world().usage = Some(Ok("usage: akortd --state-dir <dir>".to_owned()));
     let args = DaemonArgs::plain(Path::new("/state"), false).with_tray(None);
     let mut sup = fake.supervisor_with(args);
     assert_eq!(block_on(sup.ensure_ready()), Ok(Readiness::Attached));
@@ -345,6 +359,43 @@ fn an_akortd_without_the_tray_flags_is_started_again_without_them() {
     *fake.world().children.last_mut().unwrap() = ChildStatus::Exited { code: Some(1) };
     block_on(sup.keep_alive());
     assert_eq!(fake.world().spawns.last(), Some(&plain), "for good");
+    assert_eq!(fake.world().usage_reads, 1);
+}
+
+#[test]
+fn a_refused_configuration_or_an_unreadable_usage_keeps_the_tray_flags() {
+    let current = "usage: akortd --state-dir <dir> [--tray [--desktop-managed]]";
+    for usage in [Ok(current.to_owned()), Err("no answer".to_owned())] {
+        let fake = Fake::new(
+            |w| {
+                if w.spawns.len() < 3 {
+                    *w.children.last_mut().unwrap() = ChildStatus::Exited { code: Some(2) };
+                }
+            },
+            |w| w.healthy = w.children.last() == Some(&ChildStatus::Running),
+        );
+        fake.world().usage = Some(usage);
+        let args = DaemonArgs::plain(Path::new("/state"), false).with_tray(None);
+        let mut sup = fake.supervisor_with(args.clone());
+        assert_eq!(block_on(sup.ensure_ready()), Ok(Readiness::Attached));
+        assert_eq!(fake.world().spawns, vec![args.current(); 3]);
+        assert_eq!(fake.world().usage_reads, 2, "once for each refusal");
+    }
+}
+
+#[test]
+fn the_akortd_of_another_state_dir_is_waited_for_and_never_replaced() {
+    let fake = Fake::new(
+        |_| panic!("must not start ours in its place"),
+        |w| w.healthy = w.sleeps.len() > 20,
+    );
+    fake.world().foreign = true;
+    let mut sup = fake.supervisor(false);
+    block_on(sup.keep_alive());
+    assert_eq!(sup.state, SupervisorState::Attached, "it came back");
+    let world = fake.world();
+    assert!(world.states.contains(&SupervisorState::ForeignDaemonGone));
+    assert!(world.spawns.is_empty());
 }
 
 #[test]
@@ -409,7 +460,7 @@ fn the_real_supervisor_starts_nothing_after_the_quit_marker() {
     let install = dir.path().join("akort-desktop");
     let ready = |started| {
         let args = DaemonArgs::plain(dir.path(), false);
-        let fence = QuitFence::new(dir.path(), started);
+        let fence = QuitFence::new(dir.path(), started, None);
         let mut sup = supervise(&mode, None, Some(&install), args, &fence).unwrap();
         block_on(async { tokio::time::timeout(Duration::from_secs(2), sup.ensure_ready()).await })
     };
@@ -507,7 +558,7 @@ fn spawned_daemon_is_detached_and_survives_the_supervisor() {
         mode: BackendMode::local_unix(dir.path()),
         token_file: None,
         state_dir: dir.path().to_path_buf(),
-        fence: QuitFence::new(dir.path(), std::time::SystemTime::now()),
+        fence: QuitFence::new(dir.path(), std::time::SystemTime::now(), None),
     };
     let child = ops
         .spawn_daemon(Path::new("sleep"), &os(&["30"]))
@@ -599,7 +650,7 @@ fn remote_and_shadow_backends_bypass_supervision() {
     ] {
         let dir = TempDir::new("bypass");
         let args = DaemonArgs::plain(dir.path(), false);
-        let fence = QuitFence::new(dir.path(), std::time::SystemTime::now());
+        let fence = QuitFence::new(dir.path(), std::time::SystemTime::now(), None);
         assert!(supervise(&mode, None, None, args, &fence).is_none());
     }
 }
