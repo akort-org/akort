@@ -1,133 +1,28 @@
 use akort_client::v1;
-use gpui::Context;
 use parking_lot::Mutex;
 
 use akort_ui_session::projects_cache;
-use akort_ui_session::session::DesktopSession;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum WorkflowMode {
-    Direct,
-    OrchestrationFirst,
-}
+const DEFAULT_START_MODE: v1::InteractionMode = v1::InteractionMode::Plan;
 
-impl WorkflowMode {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Direct => "Direct",
-            Self::OrchestrationFirst => "Orchestration-first",
-        }
-    }
-
-    pub fn to_interaction_mode(self) -> v1::InteractionMode {
-        match self {
-            Self::Direct => v1::InteractionMode::Default,
-            Self::OrchestrationFirst => v1::InteractionMode::Plan,
-        }
-    }
-}
-
-pub(super) struct StageSpec {
-    pub name: &'static str,
-    pub icon: &'static str,
-    pub description: &'static str,
-}
-
-pub(super) const WORKFLOW_STAGES: [StageSpec; 6] = [
-    StageSpec {
-        name: "Research",
-        icon: "telescope",
-        description: "Explore the codebase and trace callers.",
-    },
-    StageSpec {
-        name: "Spec",
-        icon: "drafting-compass",
-        description: "Lock interfaces and file boundaries first.",
-    },
-    StageSpec {
-        name: "Build",
-        icon: "code-xml",
-        description: "Implement changes in focused lanes.",
-    },
-    StageSpec {
-        name: "Review",
-        icon: "scan-eye",
-        description: "Cross-check diffs against contracts.",
-    },
-    StageSpec {
-        name: "Verify",
-        icon: "flask-conical",
-        description: "Run targeted checks and visual tests.",
-    },
-    StageSpec {
-        name: "Ship",
-        icon: "git-merge",
-        description: "Prepare clean commits and PR summaries.",
-    },
-];
-
-pub(super) struct OnboardingUiState {
-    pub workflow_mode: WorkflowMode,
-    pub enabled_stages: [bool; 6],
-}
-
-impl Default for OnboardingUiState {
-    fn default() -> Self {
-        Self {
-            workflow_mode: WorkflowMode::OrchestrationFirst,
-            enabled_stages: [true; 6],
-        }
-    }
-}
-
-pub(super) fn ui_state() -> &'static Mutex<OnboardingUiState> {
+fn state() -> &'static Mutex<v1::InteractionMode> {
     thread_local! {
-        static STATE: &'static Mutex<OnboardingUiState> = Box::leak(Box::default());
+        static START_MODE: &'static Mutex<v1::InteractionMode> =
+            Box::leak(Box::new(Mutex::new(DEFAULT_START_MODE)));
     }
-    STATE.with(|state| *state)
+    START_MODE.with(|mode| *mode)
+}
+
+/// The mode the Start step launches the first thread in.
+pub(super) fn start_mode() -> v1::InteractionMode {
+    *state().lock()
+}
+
+pub(super) fn set_start_mode(mode: v1::InteractionMode) {
+    *state().lock() = mode;
 }
 
 pub fn reset_onboarding_ui_state() {
-    *ui_state().lock() = OnboardingUiState::default();
+    set_start_mode(DEFAULT_START_MODE);
     projects_cache::reset();
-}
-
-pub fn workflow_mode() -> WorkflowMode {
-    ui_state().lock().workflow_mode
-}
-
-pub fn set_workflow_mode(mode: WorkflowMode) {
-    ui_state().lock().workflow_mode = mode;
-}
-
-pub fn enabled_workflow_stages() -> [bool; 6] {
-    ui_state().lock().enabled_stages
-}
-
-fn stage_names_for(enabled: &[bool; 6]) -> Vec<String> {
-    WORKFLOW_STAGES
-        .iter()
-        .enumerate()
-        .filter(|&(idx, _)| enabled[idx])
-        .map(|(_, spec)| spec.name.to_owned())
-        .collect()
-}
-
-pub fn sync_workflow_to_session(session: &mut DesktopSession, cx: &mut Context<DesktopSession>) {
-    let (mode, stages) = {
-        let st = ui_state().lock();
-        (st.workflow_mode, stage_names_for(&st.enabled_stages))
-    };
-    session.set_default_workflow(mode.to_interaction_mode(), stages, cx);
-}
-
-pub fn toggle_workflow_stage(index: usize) {
-    if index >= WORKFLOW_STAGES.len() {
-        return;
-    }
-    let mut st = ui_state().lock();
-    let next = !st.enabled_stages[index];
-    if next || st.enabled_stages.iter().filter(|&&on| on).count() > 1 {
-        st.enabled_stages[index] = next;
-    }
 }

@@ -319,7 +319,7 @@ component "OnboardingTopBar" id="chrome.onboarding-top-bar" w=1512 h=56 layout=r
   }
   frame "Onboarding Step Pill" id="chrome.onboarding-top-bar.step-pill" w=hug h=26 layout=row justify=center items=center px=$tok.space.md fill=$tok.bg.card radius=$tok.radius.pill {
     stroke $tok.border.line
-    text "Step 1 of 4" id="chrome.onboarding-top-bar.step-text" font="Inter" color=$tok.text.muted auto-resize=width-and-height text-style=@tok.mono-sm
+    text "Step 1 of 3" id="chrome.onboarding-top-bar.step-text" font="Inter" color=$tok.text.muted auto-resize=width-and-height text-style=@tok.mono-sm
   }
   frame "Onboarding Skip Pill" id="chrome.onboarding-top-bar.skip" w=hug h=30 layout=row justify=center items=center px=$tok.space.md fill=$tok.bg.card radius=$tok.radius.btn {
     stroke $tok.border.line

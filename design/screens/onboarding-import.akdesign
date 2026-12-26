@@ -4,7 +4,7 @@ use "components/primitives.akdesign" as prim
 use "tokens/akort.akdesign" as tok
 artboard "Onboarding Import" id="screen.onboarding-import" w=1512 h=960 layout=column fill=$tok.bg.canvas {
   instance "chrome::OnboardingTopBar" id="ob-import.top-bar" {
-    override "chrome.onboarding-top-bar.step-text" text="Step 2 of 4"
+    override "chrome.onboarding-top-bar.step-text" text="Step 2 of 3"
   }
   frame "Center Stage" id="ob-import.stage" w=1512 h=904 layout=column justify=center items=center fill=$tok.bg.canvas {
     frame "Onboarding Shell Card" id="ob-import.shell" clip=true w=1120 h=780 layout=row fill=$tok.bg.card radius=$tok.radius.card {
@@ -22,13 +22,8 @@ artboard "Onboarding Import" id="screen.onboarding-import" w=1512 h=960 layout=c
               override "chrome.onboarding-step-item.active.title" text="Workspaces"
               override "chrome.onboarding-step-item.active.sub" text="Choose repos to open"
             }
-            instance "chrome::StepPending" id="ob-import.step.workflow" {
-              override "chrome.onboarding-step-item.pending.num" text="3"
-              override "chrome.onboarding-step-item.pending.title" text="Workflow"
-              override "chrome.onboarding-step-item.pending.sub" text="How new threads start"
-            }
             instance "chrome::StepPending" id="ob-import.step.start" {
-              override "chrome.onboarding-step-item.pending.num" text="4"
+              override "chrome.onboarding-step-item.pending.num" text="3"
               override "chrome.onboarding-step-item.pending.title" text="Start"
               override "chrome.onboarding-step-item.pending.sub" text="Launch your first thread"
             }

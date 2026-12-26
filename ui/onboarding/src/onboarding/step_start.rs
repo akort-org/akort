@@ -11,7 +11,8 @@ use crate::import_wizard::{
 use akort_ui_kit::components;
 use akort_ui_kit::theme;
 use akort_ui_session::session::{
-    DesktopSession, ManagementView, OnboardingBatchPhase, OnboardingStep,
+    DIRECT_LABEL, DesktopSession, ManagementView, OnboardingBatchPhase, OnboardingStep,
+    WORKFLOW_FIRST_LABEL,
 };
 
 use super::accounts::StepView;
@@ -20,20 +21,23 @@ use super::chrome::{
     STATUS_ERROR_BG, STATUS_ERROR_FG, TEXT_BODY, TEXT_INK, TEXT_MUTED, TEXT_TERTIARY, footer_bar,
 };
 use super::shell::{StepContent, step_head};
-use super::state::{WORKFLOW_STAGES, sync_workflow_to_session, ui_state};
+use super::state::{set_start_mode, start_mode};
 use akort_ui_session::projects_cache::last_created_project_id_for_env;
 
 pub const PICK_WORKSPACE_NOTICE: &str =
     "Pick or add a workspace before starting your first thread.";
 
-fn summary_row(
+pub(super) const START_AS_LABEL: &str = "Start as";
+pub(super) const WORKFLOW_FIRST_DESCRIPTION: &str =
+    "Plans the work and runs it through your workflow stages.";
+pub(super) const DIRECT_DESCRIPTION: &str = "One agent works on it straight away, without stages.";
+
+fn summary_line(
     icon_name: &'static str,
     label: &'static str,
     value: String,
-    action_id: &'static str,
-    target: OnboardingStep,
+    trailing: impl IntoElement,
     bump: f32,
-    cx: &mut Context<DesktopSession>,
 ) -> Div {
     div()
         .flex()
@@ -65,29 +69,76 @@ fn summary_row(
                         .overflow_hidden(),
                 ),
         )
-        .child(
-            div()
-                .id(action_id)
-                .flex()
-                .items_center()
-                .flex_none()
-                .h(px(28.0))
-                .px(px(10.0))
-                .rounded(px(7.0))
-                .bg(BG_ELEVATED)
-                .border_1()
-                .border_color(BORDER_CARD)
-                .hover(|s| s.bg(BG_TONAL))
-                .cursor_pointer()
-                .child(components::text(
-                    theme::size::CHROME_SMALL + bump,
-                    TEXT_BODY,
-                    "Edit",
-                ))
-                .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
-                    s.open_management(Some(ManagementView::Onboarding(target)), cx);
-                })),
-        )
+        .child(trailing)
+}
+
+fn summary_row(
+    icon_name: &'static str,
+    label: &'static str,
+    value: String,
+    action_id: &'static str,
+    target: OnboardingStep,
+    bump: f32,
+    cx: &mut Context<DesktopSession>,
+) -> Div {
+    let edit = div()
+        .id(action_id)
+        .flex()
+        .items_center()
+        .flex_none()
+        .h(px(28.0))
+        .px(px(10.0))
+        .rounded(px(7.0))
+        .bg(BG_ELEVATED)
+        .border_1()
+        .border_color(BORDER_CARD)
+        .hover(|s| s.bg(BG_TONAL))
+        .cursor_pointer()
+        .child(components::text(
+            theme::size::CHROME_SMALL + bump,
+            TEXT_BODY,
+            "Edit",
+        ))
+        .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+            s.open_management(Some(ManagementView::Onboarding(target)), cx);
+        }));
+    summary_line(icon_name, label, value, edit, bump)
+}
+
+fn start_as_row(bump: f32, cx: &mut Context<DesktopSession>) -> Div {
+    let chosen = start_mode();
+    let choices = [
+        (
+            "onboard-start-workflow-first",
+            WORKFLOW_FIRST_LABEL,
+            v1::InteractionMode::Plan,
+        ),
+        (
+            "onboard-start-direct",
+            DIRECT_LABEL,
+            v1::InteractionMode::Default,
+        ),
+    ];
+    let segments = choices.map(|(id, label, mode)| {
+        components::segment(id, label, mode == chosen)
+            .debug_selector(move || id.to_owned())
+            .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                set_start_mode(mode);
+                cx.notify();
+            }))
+    });
+    let description = match chosen {
+        v1::InteractionMode::Plan => WORKFLOW_FIRST_DESCRIPTION,
+        _ => DIRECT_DESCRIPTION,
+    };
+    summary_line(
+        "workflow",
+        START_AS_LABEL,
+        description.to_owned(),
+        components::segmented(segments),
+        bump,
+    )
+    .debug_selector(move || format!("onboard-start-as:{description}"))
 }
 
 /// Setup stays on screen until the thread exists, so a failed launch can simply be retried.
@@ -95,7 +146,6 @@ pub fn launch_first_thread_from_onboarding(
     session: &mut DesktopSession,
     cx: &mut Context<DesktopSession>,
 ) -> bool {
-    sync_workflow_to_session(session, cx);
     let has_active_thread = !session.active_mission_id.is_empty()
         && session
             .snapshot
@@ -119,7 +169,7 @@ pub fn launch_first_thread_from_onboarding(
         session.create_thread(
             project_id,
             v1::WorktreePolicy::SharedCheckout,
-            session.default_interaction_mode,
+            start_mode(),
             env_id,
             String::new(),
             None,
@@ -188,32 +238,16 @@ pub(super) fn render_step_start(
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> StepContent {
-    let (workflow_mode, enabled_stages) = {
-        let st = ui_state().lock();
-        (st.workflow_mode, st.enabled_stages)
-    };
     ensure_discovery_scan(cx);
     let ws_summary = workspace_picker_summary(session, cx);
     let workspaces_value = workspaces_summary_value(session, &ws_summary);
-
-    let enabled_names: Vec<&'static str> = WORKFLOW_STAGES
-        .iter()
-        .enumerate()
-        .filter_map(|(i, spec)| enabled_stages[i].then_some(spec.name))
-        .collect();
-    let workflow_value = format!(
-        "{} · {} stages ({})",
-        workflow_mode.label(),
-        enabled_names.len(),
-        enabled_names.join(" → ")
-    );
 
     let any_failed = accounts.has_failed()
         || session.onboarding_workspaces_batch.phase == OnboardingBatchPhase::Failed;
     let subtitle = if any_failed {
         "Some imports did not finish cleanly — review the rows below or retry before starting."
     } else {
-        "Your isolated accounts, workspaces, and workflow defaults are configured."
+        "Your isolated accounts and workspaces are configured."
     };
 
     let mut failed_msgs = accounts.failures();
@@ -264,15 +298,7 @@ pub(super) fn render_step_start(
             cx,
         ))
         .child(div().w_full().h(px(1.0)).bg(BORDER_HAIRLINE))
-        .child(summary_row(
-            "workflow",
-            "Workflow",
-            workflow_value,
-            "onboard-summary-edit-stages",
-            OnboardingStep::Stages,
-            bump,
-            cx,
-        ));
+        .child(start_as_row(bump, cx));
 
     let reassurance = div()
         .flex()
@@ -294,8 +320,12 @@ pub(super) fn render_step_start(
 
     let footer_left = components::large_secondary_button("launch-back", "← Back", bump)
         .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
-            s.open_management(Some(ManagementView::Onboarding(OnboardingStep::Stages)), cx);
+            s.open_management(
+                Some(ManagementView::Onboarding(OnboardingStep::Project)),
+                cx,
+            );
         }))
+        .debug_selector(|| "launch-back".to_owned())
         .into_any_element();
 
     let launching = session.new_thread_submitting;
@@ -311,10 +341,10 @@ pub(super) fn render_step_start(
         .gap(px(10.0))
         .child(
             components::large_secondary_button("onboard-new-thread-popover", "New thread…", bump)
+                .debug_selector(|| "onboard-new-thread-popover".to_owned())
                 .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
-                    sync_workflow_to_session(s, cx);
                     s.open_management(None, cx);
-                    s.open_new_thread_popover(cx);
+                    s.open_new_thread_popover_with_mode(start_mode(), cx);
                 })),
         )
         .child(

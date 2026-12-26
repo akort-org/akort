@@ -25,7 +25,7 @@ fn two_found_logins_are_added_with_one_click(cx: &mut TestAppContext) {
     let mut setup = Setup::open(cx, two_logins());
     assert_eq!(setup.step(), Some(Step::Connect));
     assert!(setup.has(title("Akort found 2 accounts on this computer")));
-    assert!(setup.has("onboarding-step-pill:Step 1 of 4"));
+    assert!(setup.has("onboarding-step-pill:Step 1 of 3"));
     setup.rename(CODEX, "Client work");
     setup.click(button("Use 2 accounts"));
     setup.settle();
@@ -324,10 +324,10 @@ fn the_buttons_stay_in_the_window_and_only_the_list_scrolls(cx: &mut TestAppCont
         let narrow = w <= 760.0;
         assert_eq!(setup.has("onboarding-rail"), !narrow);
         assert_eq!(
-            setup.has("onboarding-progress:Step 1 of 4: Accounts"),
+            setup.has("onboarding-progress:Step 1 of 3: Accounts"),
             narrow
         );
-        for step in [Step::Project, Step::Stages, Step::Launch] {
+        for step in [Step::Project, Step::Launch] {
             setup.show(step);
             assert_eq!(setup.bounds("onboarding-card"), card, "{step:?} {w}x{h}");
         }

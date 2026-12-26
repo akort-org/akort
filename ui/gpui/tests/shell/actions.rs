@@ -291,9 +291,9 @@ fn zero_cut_hygiene_check_forbids_banned_ui_copy() {
 
 #[test]
 fn view_stems_and_overlay_geometry_contracts() {
-    assert_eq!(VIEW_STEMS.len(), 73);
+    assert_eq!(VIEW_STEMS.len(), 72);
     let unique: BTreeSet<&str> = VIEW_STEMS.iter().copied().collect();
-    assert_eq!(unique.len(), 73, "all 73 view stems must be unique");
+    assert_eq!(unique.len(), 72, "all 72 view stems must be unique");
     for stem in VIEW_STEMS {
         assert!(!stem.ends_with("-dark"), "stem `{stem}` must omit -dark");
         if matches!(stem, "imports" | "usage") {
@@ -322,7 +322,6 @@ fn view_stems_and_overlay_geometry_contracts() {
         "w2-4k",
         "w2-onboarding-connect",
         "w2-onboarding-project",
-        "w2-onboarding-stages",
         "w2-onboarding-launch",
     ] {
         assert!(

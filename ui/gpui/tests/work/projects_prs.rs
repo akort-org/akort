@@ -859,7 +859,7 @@ fn fresh_state_reaches_create_project_without_demo_seed(cx: &mut TestAppContext)
         assert!(s.toasts.iter().any(|t| t.title == "Project created"));
     });
 
-    // Render onboarding again on success feedback (and Step 4 launch).
+    // Render onboarding again on success feedback (and Step 3 launch).
     let (_onboarding_window, onboarding_vcx) = cx.add_window_view({
         let session = session.clone();
         move |_, _| OnboardingManagementView { session }

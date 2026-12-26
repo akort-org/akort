@@ -29,11 +29,6 @@ component "SetupRail" id="oba.rail" w=276 h=680 layout=column justify=between p=
       instance "chrome::StepPending" id="oba.rail.s2"
       instance "chrome::StepPending" id="oba.rail.s3" {
         override "chrome.onboarding-step-item.pending.num" text="3"
-        override "chrome.onboarding-step-item.pending.title" text="Workflow"
-        override "chrome.onboarding-step-item.pending.sub" text="How new threads start"
-      }
-      instance "chrome::StepPending" id="oba.rail.s4" {
-        override "chrome.onboarding-step-item.pending.num" text="4"
         override "chrome.onboarding-step-item.pending.title" text="Start"
         override "chrome.onboarding-step-item.pending.sub" text="Launch your first thread"
       }

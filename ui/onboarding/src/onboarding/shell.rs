@@ -117,7 +117,7 @@ fn trust_copy(step: OnboardingStep, accounts: &StepView) -> (&'static str, Strin
             "Non-destructive discovery",
             "Originals stay untouched on disk.",
         ),
-        OnboardingStep::Stages | OnboardingStep::Launch => (
+        OnboardingStep::Launch => (
             "Local-first execution",
             "Code and keys stay on your machine.",
         ),
