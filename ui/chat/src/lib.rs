@@ -6,3 +6,4 @@ pub mod agent_chat;
 #[doc(hidden)]
 pub mod chat_view;
 pub mod coordinator;
+mod thread_chat;
