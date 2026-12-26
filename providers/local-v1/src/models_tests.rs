@@ -3,6 +3,7 @@ use std::time::Duration;
 
 use akort_daemon_containment::process::ProcfsHost;
 use akort_daemon_kernel::state::{AccountEndpoint, SecretRef};
+use akort_providers::probe::MAX_MODEL_KEY_BYTES;
 use akort_providers::provider::{
     DiscoveryAccount, DiscoveryError, DiscoveryRequest, ModelCatalog, ModelListing,
 };
@@ -12,7 +13,7 @@ use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 
 use crate::LocalV1Config;
-use crate::models::{LIST_MAX_BYTES, LocalV1Models, MAX_MODEL_ID_BYTES, MAX_MODELS};
+use crate::models::{LIST_MAX_BYTES, LocalV1Models, MAX_MODELS};
 
 const BOUND: Duration = Duration::from_secs(10);
 
@@ -211,7 +212,7 @@ async fn an_unreachable_server_fails_and_a_missing_endpoint_is_not_asked() {
 
 #[tokio::test]
 async fn unusable_and_excess_rows_degrade_the_list() {
-    let long = "x".repeat(MAX_MODEL_ID_BYTES + 1);
+    let long = "x".repeat(MAX_MODEL_KEY_BYTES + 1);
     let server = serve(listing(&["ok", " ", &long, "b\u{7}"])).await;
     let found = discover(vec![account("a", &server.url)])
         .await

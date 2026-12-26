@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use akort_daemon_kernel::Io;
 use akort_daemon_kernel::provider_catalog::DiscoveredModel;
+use akort_providers::probe::usable_model_text;
 use akort_providers::provider::{
     DiscoveryAccount, DiscoveryError, DiscoveryRequest, ModelCatalog, ModelListing,
 };
@@ -22,7 +23,6 @@ use crate::{LocalOpenAiV1, LocalV1Config, StaticEndpoints};
 const LIST_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) const LIST_MAX_BYTES: usize = 1024 * 1024;
 pub(crate) const MAX_MODELS: usize = 512;
-pub(crate) const MAX_MODEL_ID_BYTES: usize = 256;
 
 pub(crate) struct LocalV1Models {
     config: LocalV1Config,
@@ -180,7 +180,7 @@ fn parse(body: &[u8]) -> Result<Served, String> {
     let mut ids: Vec<String> = rows
         .iter()
         .filter_map(|row| row["id"].as_str())
-        .filter(|id| usable_id(id))
+        .filter(|id| usable_model_text(id))
         .map(str::to_owned)
         .collect();
     if ids.is_empty() {
@@ -198,10 +198,6 @@ fn parse(body: &[u8]) -> Result<Served, String> {
         )),
     };
     Ok(Served { ids, problem })
-}
-
-fn usable_id(id: &str) -> bool {
-    !id.trim().is_empty() && id.len() <= MAX_MODEL_ID_BYTES && !id.chars().any(char::is_control)
 }
 
 impl ModelCatalog for LocalV1Models {

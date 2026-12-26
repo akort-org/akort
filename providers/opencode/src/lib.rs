@@ -1,6 +1,8 @@
 //! `opencode serve` v2 HTTP: one reconnectable host per account (per agent when contained) multiplexing its sessions.
 
 mod models;
+#[cfg(all(test, unix))]
+mod models_tests;
 pub mod provider;
 
 use std::collections::{BTreeMap, VecDeque};

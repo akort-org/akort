@@ -24,6 +24,16 @@ pub fn models_uri(base: &str) -> Option<Uri> {
     akort_proto::endpoint_uri::local_v1_uri(base, "models").ok()
 }
 
+/// Longest model key a live listing may add to the catalogue.
+pub const MAX_MODEL_KEY_BYTES: usize = 256;
+
+/// Whether text a provider listed may name a model: not blank, bounded, no control characters.
+pub fn usable_model_text(text: &str) -> bool {
+    !text.trim().is_empty()
+        && text.len() <= MAX_MODEL_KEY_BYTES
+        && !text.chars().any(char::is_control)
+}
+
 type ProbeClient = Client<HttpsConnector<HttpConnector>, Empty<Bytes>>;
 
 fn probe_client() -> &'static ProbeClient {
