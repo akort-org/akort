@@ -144,7 +144,7 @@ pub fn ranked_accounts(
     eligible.into_iter().map(|(key, _, _, _)| key).collect()
 }
 
-fn pool_error(error: crate::routing::accounts::AccountError) -> crate::error::Rejection {
+pub(crate) fn pool_error(error: crate::routing::accounts::AccountError) -> crate::error::Rejection {
     tracing::warn!(%error, "account pool read failed during routing");
     invalid()
 }
@@ -212,8 +212,15 @@ fn admitting_accounts(
             && account_admits(tx.state(), in_flight, &source.account_id, now)
             && !state_dir
                 .is_some_and(|dir| accounts::is_source_in_cliproxy_cooldown(dir, source, now_secs))
-            && state_dir
-                .is_none_or(|dir| accounts::verify_fresh_launch(tx.sql, dir, source).is_ok());
+            && state_dir.is_none_or(|dir| {
+                match accounts::verify_fresh_launch(tx.sql, dir, source) {
+                    Ok(_) => true,
+                    Err(error) => {
+                        tracing::warn!(account_id = %source.account_id, %error, "account failed fresh-launch verification");
+                        false
+                    }
+                }
+            });
         verdicts
             .borrow_mut()
             .insert(source.account_id.clone(), verdict);
@@ -234,14 +241,19 @@ fn admitting_accounts(
             }
             Ok(ref fresh @ PoolDecision::FreshSession { ref account, .. }) => {
                 let launchable = match (state_dir, agent_id) {
-                    (Some(dir), Some(agent)) => accounts::verify_failover_launch(
+                    (Some(dir), Some(agent)) => match accounts::verify_failover_launch(
                         tx.sql,
                         dir,
                         agent,
                         &route.harness_key,
                         fresh,
-                    )
-                    .is_ok(),
+                    ) {
+                        Ok(_) => true,
+                        Err(error) => {
+                            tracing::warn!(account_id = %account.account_id, %error, "account failed failover-launch verification");
+                            false
+                        }
+                    },
                     _ => true,
                 };
                 if launchable {

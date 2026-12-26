@@ -3,10 +3,10 @@
 use std::sync::Arc;
 
 use akort_daemon::AkortDaemon;
-use akort_daemon::error::NO_ROUTE_REASON;
+use akort_daemon::error::{ACCOUNT_HOME_REASON, NO_ROUTE_REASON};
 use akort_daemon::fixture::ids;
 use akort_daemon::harness::session_store as store;
-use akort_daemon::routing::governance;
+use akort_daemon::routing::{accounts, governance};
 use akort_daemon::storage::Tx;
 use akort_daemon::v1::{self, SendDeliveryMode as Mode};
 
@@ -461,4 +461,92 @@ async fn a_send_closed_as_stale_says_so_in_the_thread() {
     let labels = markers(&d, &thread.thread);
     assert_eq!(labels.len(), 1, "{labels:?}");
     assert!(labels[0].starts_with("Not delivered: The thread moved on"));
+}
+
+/// Leaves `local-1` the only Claude account, with each pinned level's `st_dev` replaced by `dev(level, st_dev)`.
+#[cfg(unix)]
+async fn one_local_account(
+    d: &AkortDaemon,
+    dir: &TestDir,
+    dev: fn(usize, i64) -> i64,
+) -> std::path::PathBuf {
+    connect_only(d, &[ids::HARNESS_CLAUDE]).await;
+    let state = dir.path().canonicalize().unwrap();
+    let home = state.join("accounts").join("claude").join("local-1");
+    let mut private = std::fs::DirBuilder::new();
+    std::os::unix::fs::DirBuilderExt::mode(&mut private, 0o700);
+    private.recursive(true).create(&home).unwrap();
+    let home_path = home.to_str().unwrap().to_owned();
+    host(d, move |tx| {
+        for key in [ids::ACCOUNT_CLAUDE_TEAM, ids::ACCOUNT_CLAUDE_MAX] {
+            let mut seeded = tx.get::<v1::Account>(key).cloned().unwrap();
+            seeded.status = Some(v1::AccountLifecycleStatus::AccountStatusDisabled as i32);
+            tx.put(seeded);
+        }
+        let inserted = tx.sql().execute(
+            "INSERT INTO account_sources (account_id, provider, provider_account_id, source_kind,
+               priority, enabled, refresh_owner, home_path, generation, created_at_ms, updated_at_ms)
+             VALUES ('local-1', 'claude', 'org-1', 'local', 0, 1, 'local_harness', ?1, 1, 1, 1)",
+            [&home_path],
+        );
+        assert_eq!(inserted.unwrap(), 1);
+        let unpinned = accounts::get(tx.sql(), "local-1").unwrap().unwrap();
+        accounts::verify_fresh_launch(tx.sql(), &state, &unpinned).unwrap();
+        let pins = "SELECT home_chain_pins FROM account_sources WHERE account_id = 'local-1'";
+        let pins: String = tx.sql().query_row(pins, [], |row| row.get(0)).unwrap();
+        let mut chain: Vec<(i64, i64)> = serde_json::from_str(&pins).unwrap();
+        for (level, pin) in chain.iter_mut().enumerate() {
+            pin.0 = dev(level, pin.0);
+        }
+        let changed = tx.sql().execute(
+            "UPDATE account_sources SET home_dev = ?1, home_chain_pins = ?2,
+               generation = generation + 1 WHERE account_id = 'local-1'",
+            (
+                chain.last().unwrap().0,
+                serde_json::to_string(&chain).unwrap(),
+            ),
+        );
+        assert_eq!(changed.unwrap(), 1);
+        let row = accounts::get(tx.sql(), "local-1").unwrap().unwrap();
+        accounts::sync_routable_account_in_tx(tx, &row);
+    })
+    .await;
+    home
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_send_still_runs_after_a_reboot_renumbered_the_filesystem_of_the_account_home() {
+    let dir = TestDir::new("auto-pin-reboot");
+    let d = common::open_seeded(&dir, clock());
+    let thread = create_unpinned(&d).await;
+    one_local_account(&d, &dir, |_, dev| dev ^ 1).await;
+    assert_accepted(&send(&d, &thread, None, false).await);
+    let account = d.read(|s| s.get::<v1::Pin>(&thread.agent).unwrap().account_key.clone());
+    assert_eq!(account, "local-1");
+    let rig = Rig::new(&d);
+    rig.drain().await;
+    assert_eq!(rig.1.delivered_turns().len(), 1);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_send_refused_over_the_account_home_says_so() {
+    let dir = TestDir::new("auto-pin-home-mount");
+    let d = common::open_seeded(&dir, clock());
+    let thread = create_unpinned(&d).await;
+    let home = one_local_account(
+        &d,
+        &dir,
+        |level, dev| if level == 3 { dev ^ 1 } else { dev },
+    );
+    let home = home.await;
+    let refused = send(&d, &thread, None, false).await;
+    assert_rejected(&refused, v1::IssueCode::GateBlocked);
+    assert_eq!(reason(&refused), ACCOUNT_HOME_REASON);
+    assert_eq!(route_of(&d, &thread.agent), None);
+
+    std::fs::remove_dir(&home).unwrap();
+    let refused = send(&d, &thread, None, false).await;
+    assert_eq!(reason(&refused), ACCOUNT_HOME_REASON);
 }

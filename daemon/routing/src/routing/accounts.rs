@@ -39,6 +39,7 @@ pub use akort_daemon_kernel::login_files::LocalLoginCommand;
 mod browser_launcher;
 #[doc(hidden)]
 pub mod endpoint;
+mod home_pin;
 #[doc(hidden)]
 pub mod identity;
 #[doc(hidden)]
@@ -47,6 +48,9 @@ pub mod login_process;
 pub mod usable;
 #[cfg(any(windows, test))]
 pub(crate) use crate::fsutil::is_unique_file_id;
+#[doc(hidden)]
+pub use home_pin::HomePin;
+use home_pin::reconcile_pin;
 
 /// `rotation_attempts.agent_id` of an owner source move; agent ids are UUIDv7 and never contain `:`.
 pub const MOVE_AGENT_ID: &str = "owner:account-move";
@@ -325,80 +329,6 @@ impl ProxyReads {
 
 /// One CLIProxy row to read: `(account_id, base_url, secret_ref)`.
 type ProxyTarget = (String, String, String);
-
-/// F292: a Local home's `(st_dev, st_ino)` and the chain from the state dir down to it, as `account_sources` stores them.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[doc(hidden)]
-pub struct HomePin {
-    dev: i64,
-    ino: i64,
-    chain: Vec<(i64, i64)>,
-}
-
-impl HomePin {
-    fn from_identities(identities: &[(u64, u64)]) -> Self {
-        let chain: Vec<_> = identities
-            .iter()
-            .map(|&(dev, ino)| (dev as i64, ino as i64))
-            .collect();
-        let (dev, ino) = *chain
-            .last()
-            .expect("a walked chain holds at least its base");
-        Self { dev, ino, chain }
-    }
-
-    fn chain_json(&self) -> String {
-        serde_json::to_string(&self.chain).expect("integer pairs serialize")
-    }
-
-    /// The pin a row stores, or `None` for a non-Local or legacy 0012 row.
-    fn load(sql: &Connection, account_id: &str) -> Result<Option<Self>, AccountError> {
-        let row: Option<(Option<i64>, Option<i64>, Option<String>)> = sql
-            .query_row(
-                "SELECT home_dev, home_ino, home_chain_pins FROM account_sources WHERE account_id = ?1",
-                params![account_id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .optional()?;
-        let Some((Some(dev), Some(ino), Some(chain))) = row else {
-            return Ok(None);
-        };
-        let chain = serde_json::from_str(&chain).map_err(|error| AccountError::Invalid {
-            field: "home_chain_pins",
-            reason: error.to_string(),
-        })?;
-        Ok(Some(Self { dev, ino, chain }))
-    }
-}
-
-/// F292: the live home must still be the pinned one; a legacy unpinned Local row records its first pin, all three columns at once.
-fn reconcile_pin(
-    sql: &Connection,
-    account_id: &str,
-    home: &Path,
-    live: &HomePin,
-) -> Result<(), AccountError> {
-    let replaced = || AccountError::HomeContainment {
-        home: home.to_path_buf(),
-        reason: "was replaced after it was created",
-    };
-    match HomePin::load(sql, account_id)? {
-        Some(pinned) if pinned == *live => Ok(()),
-        Some(_) => Err(replaced()),
-        None => {
-            let updated = sql.execute(
-                "UPDATE account_sources SET home_dev = ?2, home_ino = ?3, home_chain_pins = ?4
-                 WHERE account_id = ?1 AND source_kind = 'local' AND home_dev IS NULL",
-                params![account_id, live.dev, live.ino, live.chain_json()],
-            )?;
-            // Zero rows: another writer pinned it first, so its pin must be this one.
-            if updated == 0 && HomePin::load(sql, account_id)?.as_ref() != Some(live) {
-                return Err(replaced());
-            }
-            Ok(())
-        }
-    }
-}
 
 /// Resolves every symlink in `path` (at most 40 hops), keeping a missing tail lexically, so a dangling link still names its target.
 /// The deepest existing ancestor is spelled as `std::fs::canonicalize` spells it (Windows: `\\?\C:\...`), so the result compares
@@ -923,9 +853,13 @@ fn verify_launch_account_home(
         .and_then(|()| ensure_no_pending_move(db, &row.provider, &row.provider_account_id))
         .map_err(|error| error.to_string())?;
     match HomePin::load(db, account_id).map_err(|error| error.to_string())? {
-        Some(pin) if pin != HomePin::from_identities(&chain.identities) => Err(format!(
-            "account home {shown} was replaced after it was created"
-        )),
+        Some(pin)
+            if !pin.matches_live(&HomePin::from_identities(&chain.identities), account_id) =>
+        {
+            Err(format!(
+                "account home {shown} was replaced after it was created"
+            ))
+        }
         _ => Ok(()),
     }
 }
@@ -1190,7 +1124,9 @@ impl AccountPool {
     ) -> Result<PathBuf, AccountError> {
         let (binding, live) = self.checked_binding(&as_new(account))?;
         match (binding, live, HomePin::load(sql, &account.account_id)?) {
-            (Binding::Local { home_path }, Some(live), Some(pinned)) if live == pinned => {
+            (Binding::Local { home_path }, Some(live), Some(pinned))
+                if pinned.matches_live(&live, &account.account_id) =>
+            {
                 Ok(home_path)
             }
             (binding, ..) => Err(AccountError::HomeContainment {
