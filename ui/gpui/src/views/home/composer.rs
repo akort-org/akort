@@ -7,9 +7,9 @@ use gpui::{
 
 use crate::v1;
 use crate::views::overlays::{
-    ProjectChoice, available_environments, available_projects, available_starting_routes,
-    available_worktrees, next_project_id, resolve_selected_project, should_clear_new_thread_prompt,
-    validate_submission_selection,
+    ProjectChoice, ThreadMode, available_environments, available_projects,
+    available_starting_routes, available_worktrees, next_project_id, resolve_selected_project,
+    should_clear_new_thread_prompt, validate_submission_selection,
 };
 use crate::views::sidebar::resolve_project_favicon;
 use akort_ui_kit::components;
@@ -23,7 +23,7 @@ use akort_ui_session::session::{DesktopSession, ThreadLaunch};
 use super::{col, content_width, row, state};
 
 const INPUT_KEY: &str = "home-composer";
-const STACKED_BELOW: f32 = 680.0;
+const STACKED_BELOW: f32 = 920.0;
 const EMPTY_PROMPT: &str = "Describe what you want to work on first.";
 
 pub fn composer_input(cx: &mut App) -> Entity<TextInput> {
@@ -98,6 +98,7 @@ fn launch(session: &mut DesktopSession, cx: &mut Context<DesktopSession>) {
     } else {
         v1::WorktreePolicy::IsolatedPerLane
     };
+    let mode = state(cx).thread_mode;
     let target = Target::resolve(session, cx);
     let project_id =
         match validate_submission_selection(&target.projects, target.selected.as_deref(), &[]) {
@@ -119,7 +120,7 @@ fn launch(session: &mut DesktopSession, cx: &mut Context<DesktopSession>) {
     session.create_thread_with_folders_and_callback(
         project_id,
         policy,
-        session.default_interaction_mode,
+        mode.into(),
         env.id,
         draft,
         route,
@@ -224,15 +225,23 @@ pub(super) fn render_composer(
         .child(input);
     let chip = render_project_chip(session, index, bump, cx);
     let toggle = render_worktree_toggle(session, bump, cx);
+    let mode = render_mode_toggle(bump, cx);
     let start = render_start(session, cx);
 
     let body = if stacked {
         col().gap(px(8.0)).child(field.px(px(4.0))).child(
             row()
+                .items_end()
                 .gap(px(8.0))
-                .child(chip)
-                .child(toggle)
-                .child(div().flex_1())
+                .child(
+                    row()
+                        .flex_1()
+                        .flex_wrap()
+                        .gap(px(8.0))
+                        .child(chip)
+                        .child(toggle)
+                        .child(mode),
+                )
                 .child(start),
         )
     } else {
@@ -242,6 +251,7 @@ pub(super) fn render_composer(
             .child(chip)
             .child(field)
             .child(toggle)
+            .child(mode)
             .child(start)
     };
     let mut card = components::card()
@@ -371,6 +381,32 @@ fn render_worktree_toggle(
         .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
             let st = state(cx);
             st.shared_checkout = !st.shared_checkout;
+            cx.notify();
+        }))
+        .into_any_element()
+}
+
+fn render_mode_toggle(bump: f32, cx: &mut Context<DesktopSession>) -> AnyElement {
+    let mode = state(cx).thread_mode;
+    let (icon_color, text_color) = match mode {
+        ThreadMode::WorkflowFirst => (theme::ACCENT, theme::BODY),
+        ThreadMode::Direct => (theme::TERTIARY, theme::MUTED),
+    };
+    control("home-composer-mode")
+        .debug_selector(move || mode.selector("home-composer-mode"))
+        .rounded_full()
+        .hover(|s| s.bg(theme::SURFACE_ACTIVE).border_color(theme::HOVER_EDGE))
+        .cursor_pointer()
+        .tooltip(components::text_tooltip(mode.tooltip()))
+        .child(components::icon(mode.icon(), 13.0, icon_color))
+        .child(components::text(
+            theme::size::CHROME + bump,
+            text_color,
+            mode.label(),
+        ))
+        .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
+            let st = state(cx);
+            st.thread_mode = st.thread_mode.toggled();
             cx.notify();
         }))
         .into_any_element()

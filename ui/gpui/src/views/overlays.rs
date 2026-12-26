@@ -41,7 +41,7 @@ pub use new_thread::{
     selected_new_thread_project_id, submit_new_thread, toggle_new_thread_folder,
 };
 pub(crate) use new_thread::{
-    available_environments, available_starting_routes, available_worktrees,
+    ThreadMode, available_environments, available_starting_routes, available_worktrees,
     should_clear_new_thread_prompt,
 };
 

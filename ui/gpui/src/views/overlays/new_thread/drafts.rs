@@ -2,7 +2,7 @@
 
 use gpui::Context;
 
-use super::{NewThreadState, new_thread_input};
+use super::{NewThreadState, ThreadMode, new_thread_input};
 use crate::views::overlays::OverlayUiStore;
 use akort_ui_session::session::DesktopSession;
 
@@ -13,6 +13,7 @@ pub(super) struct ThreadDraft {
     pub(super) worktree_index: usize,
     pub(super) env_index: usize,
     pub(super) route_index: usize,
+    pub(super) mode: ThreadMode,
     pub(super) folders: Vec<String>,
 }
 
@@ -22,6 +23,7 @@ impl NewThreadState {
         self.worktree_index = draft.worktree_index;
         self.env_index = draft.env_index;
         self.route_index = draft.route_index;
+        self.mode = draft.mode;
         self.selected_folders = draft.folders;
         self.error = None;
     }
