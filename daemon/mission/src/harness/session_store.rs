@@ -13,8 +13,8 @@ use crate::mission::{RestartEnvelopes, RestartPhase, RestartProgress};
 pub use crate::session::{
     Admission, Busy, CheckpointRef, DispatchBlock, Fence, HANDOFF_CHECKPOINT_PREFIX, HandleState,
     HoldReason, LaunchMarker, MIGRATED_THREAD_META_PREFIX, MigratedThreadMeta,
-    RETIRE_CHECKPOINT_PREFIX, SESSION_PROCESS_PREFIX, SessionHandle, StoreError, TurnFence,
-    admission, admission_for, delete_migrated_thread_meta, list, list_for_agent, load,
+    RETIRE_CHECKPOINT_PREFIX, SESSION_PROCESS_PREFIX, SessionHandle, StoreError, StrayProcess,
+    TurnFence, admission, admission_for, delete_migrated_thread_meta, list, list_for_agent, load,
     migrated_thread_meta_key, read_migrated_thread_meta, write_migrated_thread_meta,
 };
 pub(crate) use crate::session::{
@@ -1642,6 +1642,24 @@ pub fn hold_for_recovery(
     expected: Fence,
 ) -> Result<SessionHandle, StoreError> {
     hold(tx, key, expected, true)
+}
+
+/// [`hold_for_recovery`] for a failed launch, keeping the identity of the process it may have left running.
+pub fn hold_failed_launch(
+    tx: &mut Tx,
+    key: &SessionKey,
+    expected: Fence,
+    stray: Option<&StrayProcess>,
+) -> Result<SessionHandle, StoreError> {
+    if let Some(stray) = stray {
+        let launch = SessionLaunch {
+            pid: Some(stray.pid),
+            start_identity: Some(stray.start_identity.clone()),
+            ..launch_of(&require_fence(tx, key, expected)?, None)
+        };
+        record_process(tx, key, &launch, expected.session_gen);
+    }
+    hold_for_recovery(tx, key, expected)
 }
 
 /// The hold; `launch_may_run` false when the caller proved the provider never ran, so the marker always resets.

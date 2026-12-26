@@ -7,7 +7,7 @@ use std::time::Duration;
 use akort_daemon::AkortDaemon;
 use akort_daemon::fixture::ids;
 use akort_daemon::harness::pool::{
-    FakeCall, PoolError, SessionKey, TurnAttempt, TurnObserver, TurnOutcome,
+    FakeCall, NotRun, PoolError, SessionKey, StrayProcess, TurnAttempt, TurnObserver, TurnOutcome,
 };
 use akort_daemon::harness::session_store::{self as store, HandleState};
 use akort_daemon::harness::settle::{Settled, SettlementBridge};
@@ -18,7 +18,20 @@ use super::chat_ux_trio_r2_recheck::Rig;
 use super::send_auto_pin::{Thread, connect_only, create, markers, send};
 use crate::common::{self, TestDir, assert_accepted, clock};
 
-const CAUSE: &str = "claude: worker exited before signalling readiness";
+/// Stands for whatever a provider or program may have written.
+const SECRET: &str = "sk-secret";
+
+fn cause() -> NotRun {
+    NotRun::Program {
+        adapter: "claude",
+        program: "/x/claude".into(),
+        exit_code: 127,
+    }
+}
+
+fn over() -> NotRun {
+    NotRun::SessionOver("claude")
+}
 
 #[derive(Clone, Default)]
 struct Log(Arc<Mutex<Vec<u8>>>);
@@ -56,6 +69,7 @@ impl Log {
                 && line.contains(cause)
         };
         assert!(text.lines().any(named), "{text}");
+        assert!(!text.contains(SECRET), "{text}");
     }
 }
 
@@ -123,16 +137,16 @@ async fn a_launch_that_never_ran_ends_the_send_with_one_marker() {
     let thread = claude_thread(&d).await;
     let rig = Rig::new(&d);
     let (log, _guard) = Log::start();
-    rig.1.fail_next_launch(PoolError::NeverRan(CAUSE.into()));
+    rig.1.fail_next_launch(PoolError::NeverRan(cause()));
     assert_accepted(&send(&d, &thread, None, false).await);
     passes(&rig).await;
 
     assert_eq!(
         markers(&d, &thread.thread),
-        [format!("Not delivered: {CAUSE}")]
+        [format!("Not delivered: {}", cause())]
     );
     assert_eq!((spawns(&rig), open_sends(&d, &thread).await), (1, 0));
-    log.assert_warned(&thread.agent, CAUSE);
+    log.assert_warned(&thread.agent, &cause().to_string());
     assert_usable(&d, &rig, &thread).await;
 }
 
@@ -144,18 +158,59 @@ async fn a_launch_that_may_have_started_stays_held_and_says_so_once() {
     let rig = Rig::new(&d);
     let (log, _guard) = Log::start();
     rig.1
-        .fail_next_launch(PoolError::Launch("exit status unknown".into()));
+        .fail_next_launch(PoolError::Launch(format!("HTTP 500: {SECRET}")));
     assert_accepted(&send(&d, &thread, None, false).await);
     passes(&rig).await;
 
     let labels = markers(&d, &thread.thread);
     assert_eq!(labels.len(), 1, "{labels:?}");
     assert!(labels[0].starts_with("Not delivered yet: "), "{labels:?}");
-    assert!(labels[0].contains("exit status unknown"), "{labels:?}");
+    assert!(labels[0].contains("claude failed to launch"), "{labels:?}");
+    assert!(!labels[0].contains(SECRET), "{labels:?}");
     let held = session_of(&d, &thread).await.state;
     assert_eq!(held, HandleState::RecoveryHold);
     assert_eq!((spawns(&rig), open_sends(&d, &thread).await), (1, 1));
-    log.assert_warned(&thread.agent, "exit status unknown");
+    log.assert_warned(&thread.agent, "claude failed to launch");
+}
+
+/// A host that never got ready and could not be proven gone: one hold, no second host, the Send still waiting.
+#[tokio::test]
+async fn a_host_that_may_still_run_is_never_joined_by_a_second() {
+    let dir = TestDir::new("failed-launch-stray");
+    let d = common::open_seeded(&dir, clock());
+    let thread = claude_thread(&d).await;
+    let rig = Rig::new(&d);
+    rig.1
+        .fail_next_prepare(PoolError::MayStillRun(Some(StrayProcess {
+            pid: 4242,
+            start_identity: "boot:1".into(),
+        })));
+    assert_accepted(&send(&d, &thread, None, false).await);
+    passes(&rig).await;
+
+    let labels = markers(&d, &thread.thread);
+    assert_eq!(labels.len(), 1, "{labels:?}");
+    assert!(labels[0].starts_with("Not delivered yet: "), "{labels:?}");
+    let held = session_of(&d, &thread).await.state;
+    assert_eq!(held, HandleState::RecoveryHold);
+    assert_eq!((rig.1.prepares(), spawns(&rig)), (1, 0));
+    assert_eq!(open_sends(&d, &thread).await, 1);
+}
+
+#[tokio::test]
+async fn a_providers_own_words_never_reach_the_thread() {
+    let dir = TestDir::new("failed-launch-rejected");
+    let d = common::open_seeded(&dir, clock());
+    let thread = claude_thread(&d).await;
+    let rig = Rig::new(&d);
+    let rejected = format!("prompt: HTTP 400: {SECRET}");
+    rig.1.fail_next_delivery(PoolError::TurnRejected(rejected));
+    assert_accepted(&send(&d, &thread, None, false).await);
+    passes(&rig).await;
+    assert_eq!(
+        markers(&d, &thread.thread),
+        ["Not delivered: the provider refused the message"]
+    );
 }
 
 #[tokio::test]
@@ -183,8 +238,8 @@ async fn a_host_that_keeps_failing_to_start_ends_the_send_after_the_window() {
     let rig = Rig::with(&d, |hibernator| {
         hibernator.with_launch_retry_window(Duration::from_millis(50))
     });
-    let cause = "codex app-server not ready";
-    rig.1.fail_next_prepare(PoolError::Launch(cause.into()));
+    let cause = format!("codex app-server not ready: {SECRET}");
+    rig.1.fail_next_prepare(PoolError::Launch(cause.clone()));
     assert_accepted(&send(&d, &thread, None, false).await);
     rig.0
         .drain_agent_outbox_gated(&rig.4, rig.2.clone())
@@ -193,11 +248,14 @@ async fn a_host_that_keeps_failing_to_start_ends_the_send_after_the_window() {
     assert!(markers(&d, &thread.thread).is_empty(), "still retried");
 
     tokio::time::sleep(Duration::from_millis(60)).await;
-    rig.1.fail_next_prepare(PoolError::Launch(cause.into()));
+    rig.1.fail_next_prepare(PoolError::Launch(cause));
     passes(&rig).await;
     assert_eq!(
         markers(&d, &thread.thread),
-        [format!("Not delivered: {cause}")]
+        [format!(
+            "Not delivered: {}",
+            NotRun::KeptFailing("claude".into())
+        )]
     );
     assert_eq!(open_sends(&d, &thread).await, 0);
     assert_usable(&d, &rig, &thread).await;
@@ -210,20 +268,19 @@ async fn a_cli_that_died_before_it_took_the_turn_ends_the_send_with_one_marker()
     let thread = claude_thread(&d).await;
     let rig = Rig::new(&d);
     let (log, _guard) = Log::start();
-    let cause = "claude could not run: /bin/sh: claude: No such file or directory";
-    rig.1.fail_next_delivery(PoolError::NeverRan(cause.into()));
+    rig.1.fail_next_delivery(PoolError::NeverRan(cause()));
     assert_accepted(&send(&d, &thread, None, false).await);
     passes(&rig).await;
 
     assert_eq!(
         markers(&d, &thread.thread),
-        [format!("Not delivered: {cause}")]
+        [format!("Not delivered: {}", cause())]
     );
     let session = session_of(&d, &thread).await;
     assert_eq!(session.state, HandleState::Hibernated);
     assert_eq!(session.external_session_id, None, "never resumed natively");
     assert_eq!((spawns(&rig), open_sends(&d, &thread).await), (1, 0));
-    log.assert_warned(&thread.agent, cause);
+    log.assert_warned(&thread.agent, &cause().to_string());
     assert_usable(&d, &rig, &thread).await;
 }
 
@@ -236,18 +293,14 @@ async fn a_warm_session_found_over_is_relaunched_once_for_the_send() {
     assert_usable(&d, &rig, &thread).await;
     rig.settle(&thread.agent).await;
 
-    rig.1
-        .fail_next_delivery(PoolError::NeverRan("claude exited".into()));
+    rig.1.fail_next_delivery(PoolError::NeverRan(over()));
     assert_accepted(&send(&d, &thread, None, false).await);
     rig.drain().await;
     assert_eq!((spawns(&rig), rig.1.delivered_turns().len()), (2, 2));
     assert!(markers(&d, &thread.thread).is_empty());
     rig.settle(&thread.agent).await;
 
-    let ends = || {
-        rig.1
-            .fail_next_delivery(PoolError::NeverRan("claude exited".into()))
-    };
+    let ends = || rig.1.fail_next_delivery(PoolError::NeverRan(over()));
     ends();
     assert_accepted(&send(&d, &thread, None, false).await);
     for _ in 0..8 {
@@ -260,14 +313,30 @@ async fn a_warm_session_found_over_is_relaunched_once_for_the_send() {
     }
     assert_eq!(
         markers(&d, &thread.thread),
-        ["Not delivered: claude exited"]
+        [format!("Not delivered: {}", over())]
     );
     assert_eq!(spawns(&rig), 3, "relaunched once, then given up");
 }
 
 #[tokio::test]
 async fn a_turn_whose_runtime_died_without_a_word_is_marked_unanswered_once() {
-    let dir = TestDir::new("failed-launch-unanswered");
+    let failed = TurnOutcome::Failed(format!("claude exited: {SECRET}"));
+    unanswered("died", failed, "claude failed before it answered").await;
+}
+
+#[tokio::test]
+async fn a_turn_whose_program_never_started_says_so_once() {
+    let why = cause();
+    unanswered(
+        "not-run",
+        TurnOutcome::NotRun(why.clone()),
+        &why.to_string(),
+    )
+    .await;
+}
+
+async fn unanswered(name: &str, outcome: TurnOutcome, reason: &str) {
+    let dir = TestDir::new(&format!("failed-launch-{name}"));
     let d = common::open_seeded(&dir, clock());
     let thread = claude_thread(&d).await;
     let rig = Rig::new(&d);
@@ -283,15 +352,14 @@ async fn a_turn_whose_runtime_died_without_a_word_is_marked_unanswered_once() {
     };
     let ticket = rig.3.ticket(&attempt.intent_key).unwrap();
     SettlementBridge::new(rig.3.clone())
-        .on_turn_settled(
-            &thread.agent,
-            &attempt,
-            TurnOutcome::Failed("claude exited".into()),
-        )
+        .on_turn_settled(&thread.agent, &attempt, outcome)
         .await;
     assert_eq!(ticket.wait().await, Some(Settled::Settled));
 
-    assert_eq!(markers(&d, &thread.thread), ["Not answered: claude exited"]);
+    assert_eq!(
+        markers(&d, &thread.thread),
+        [format!("Not answered: {reason}")]
+    );
     let state = d.read(|s| s.get::<v1::Agent>(&thread.agent).unwrap().state);
     assert_eq!(state, Some(v1::AgentState::Waiting as i32));
     assert_usable(&d, &rig, &thread).await;

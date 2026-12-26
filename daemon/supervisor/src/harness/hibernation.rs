@@ -35,7 +35,7 @@ mod launch_failure;
 mod owner_retirement;
 
 pub use launch_failure::LAUNCH_RETRY_WINDOW;
-use launch_failure::{classify, hold_and_report, report_hold};
+use launch_failure::{classify, hold_and_report, report_hold, shown};
 
 pub const CHECKPOINT_DIR: &str = "harness-checkpoints";
 /// Sampling cadence while non-multiplexed warm sessions exist.
@@ -845,7 +845,7 @@ impl Hibernator {
                 Err(error) => {
                     return DispatchGateDecision::Blocked(match is_permanent_refusal(&error) {
                         Some(refused) => DispatchBlock::ResumeRefused {
-                            reason: refused.to_string(),
+                            reason: refused.shown(&key.harness_key),
                         },
                         None => DispatchBlock::ResumeFailed {
                             reason: error.to_string(),
@@ -1784,7 +1784,7 @@ impl Hibernator {
                         Refusal {
                             session_gen,
                             turn,
-                            reason: refused.to_string(),
+                            reason: refused.shown(&key.harness_key),
                         },
                     );
                 }
@@ -1994,6 +1994,15 @@ impl Hibernator {
                 .await?;
                 return Ok(WakeOutcome::Fenced(fence));
             }
+            // A shared host that may still run is kept by the hold, or the next Send would start a second one.
+            Err(Unready::Failed(HibernationError::Pool(error @ PoolError::MayStillRun(_)))) => {
+                let (target, held) = (key.clone(), error.clone());
+                store::write(&self.daemon, move |tx| {
+                    hold_and_report(tx, &target, reserved_fence, &held)
+                })
+                .await?;
+                return Err(error.into());
+            }
             Err(Unready::Failed(error)) => {
                 let target = key.clone();
                 store::write(&self.daemon, move |tx| {
@@ -2116,7 +2125,7 @@ impl Hibernator {
             Ok(launch) => launch,
             Err(error) => {
                 let (unstarted, error) = classify(join.as_ref(), error);
-                let (target, reason) = (key.clone(), error.to_string());
+                let (target, failed) = (key.clone(), error.clone());
                 let (in_tx_token, in_tx_attempt) = (token_id.clone(), attempt.clone());
                 let settled = store::write(&self.daemon, move |tx| match unstarted {
                     true => {
@@ -2127,7 +2136,7 @@ impl Hibernator {
                     }
                     false => {
                         cgroup::invalidate(tx, &in_tx_attempt);
-                        hold_and_report(tx, &target, fence, &reason)
+                        hold_and_report(tx, &target, fence, &failed)
                     }
                 })
                 .await;
@@ -2254,10 +2263,10 @@ impl Hibernator {
         error: PoolError,
     ) -> HibernationError {
         tracing::warn!(?key, %error, "launch rejected by its binding; held for reconciliation");
-        let (target, attempt, reason) = (key.clone(), attempt.to_owned(), error.to_string());
+        let (target, attempt, rejected) = (key.clone(), attempt.to_owned(), error.clone());
         if let Err(hold) = store::write(&self.daemon, move |tx| {
             cgroup::invalidate(tx, &attempt);
-            hold_and_report(tx, &target, fence, &reason)
+            hold_and_report(tx, &target, fence, &rejected)
         })
         .await
         {
@@ -2278,7 +2287,7 @@ impl Hibernator {
         error: HibernationError,
     ) -> HibernationError {
         let (target, attempt, recorded) = (key.clone(), attempt.to_owned(), launch.clone());
-        let reason = error.to_string();
+        let reason = shown(key, &error);
         let held = store::write(&self.daemon, move |tx| {
             cgroup::invalidate(tx, &attempt);
             if store::load(tx.sql, &target)?.is_some_and(|row| row.fence() == fence) {
@@ -2489,7 +2498,12 @@ impl Hibernator {
                 RuntimeLiveness::Unknown
             }
         };
-        match (adapter.runtime_class(), authority) {
+        // A shared host names a process only on the hold of a launch that never got ready: that process is the runtime.
+        let class = match (adapter.runtime_class(), process) {
+            (RuntimeClass::Multiplexed, Some(_)) => RuntimeClass::PerSessionSubprocess,
+            (class, _) => class,
+        };
+        match (class, authority) {
             (RuntimeClass::PerSessionSubprocess, Authority::ReadOnly { .. }) => {
                 exited(self.exit_now(process))
             }
@@ -4023,6 +4037,66 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(state, "claimed", "the sibling account session may own it");
+    }
+
+    /// A shared host that never got ready and may still run is held by its pid: no second one starts until it is gone.
+    #[tokio::test]
+    async fn a_shared_host_that_may_still_run_is_held_with_its_process() {
+        for (liveness, expected) in [
+            (Liveness::Alive, Reconciled::RecoveryHold),
+            (Liveness::Unknown, Reconciled::RecoveryHold),
+            (Liveness::Exited, Reconciled::ReleasedViaHandoff),
+        ] {
+            let host = Arc::new(FixedHost(liveness));
+            let rig = rig_with_host(&format!("hib-stray-{liveness:?}"), host);
+            let k = key("a1", "codex", "acct");
+            seed_agent(&rig.daemon, "a1", AgentState::Waiting).await;
+            store::write(&rig.daemon, {
+                let k = k.clone();
+                move |tx| {
+                    let mut agent = tx.get::<v1::Agent>("a1").cloned().expect("agent");
+                    agent.thread_id = "thread-a1".into();
+                    tx.put(agent);
+                    store::put_live_pin(tx, &k);
+                    store::put_handle(tx, &handle(&k, HandleState::Hibernated))
+                }
+            })
+            .await
+            .unwrap();
+            let stray = PoolError::MayStillRun(Some(crate::harness::pool::StrayProcess {
+                pid: 4242,
+                start_identity: "boot:1".into(),
+            }));
+            rig.codex.fail_next_prepare(stray.clone());
+            assert_eq!(
+                rig.hibernator.wake(&k).await,
+                Err(HibernationError::Pool(stray))
+            );
+            assert_eq!(
+                get(&rig.daemon, &k).await.state,
+                HandleState::RecoveryHold,
+                "{liveness:?}"
+            );
+            let process_id = store::session_process_id(&k);
+            let process = rig
+                .daemon
+                .read(|s| s.get::<v1::OwnedProcess>(&process_id).cloned())
+                .expect("the process stays known");
+            assert_eq!(
+                (process.pid, process.start_identity.as_str()),
+                (4242, "boot:1")
+            );
+            assert_eq!(
+                rig.hibernator.wake(&k).await,
+                Ok(WakeOutcome::NotWakeable(HandleState::RecoveryHold))
+            );
+            assert_eq!(rig.codex.prepares(), 1, "no second host");
+            assert_eq!(
+                rig.hibernator.reconcile_on_boot().await.unwrap(),
+                vec![(k.clone(), expected)],
+                "{liveness:?}"
+            );
+        }
     }
 
     #[tokio::test]

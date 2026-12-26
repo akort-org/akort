@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use super::{HibernationError, Hibernator, failed_unstarted, proves_not_started};
 use crate::containment::ScopeJoin;
-use crate::harness::pool::{PoolError, SessionKey, redact_bearers};
+use crate::harness::pool::{NotRun, PoolError, SessionKey};
 use crate::harness::session_store::{self as store, HandleState, StoreError};
 use crate::storage::Tx;
 
@@ -16,7 +16,7 @@ pub const LAUNCH_RETRY_WINDOW: Duration = Duration::from_secs(10);
 pub(super) fn classify(join: Option<&ScopeJoin>, error: PoolError) -> (bool, PoolError) {
     let unstarted = failed_unstarted(join, &error);
     let error = match error {
-        PoolError::NeverRan(reason) if !unstarted => PoolError::Launch(reason),
+        PoolError::NeverRan(reason) if !unstarted => PoolError::Launch(reason.to_string()),
         error if unstarted && !proves_not_started(&error) => {
             PoolError::LaunchRefused(error.to_string())
         }
@@ -25,20 +25,32 @@ pub(super) fn classify(join: Option<&ScopeJoin>, error: PoolError) -> (bool, Poo
     (unstarted, error)
 }
 
-/// Holds `key` and says so in its thread, in the tx that takes the hold.
+/// `error` in the words the log and the thread may quote.
+pub(super) fn shown(key: &SessionKey, error: &HibernationError) -> String {
+    match error {
+        HibernationError::Pool(error) => error.shown(&key.harness_key),
+        error => error.to_string(),
+    }
+}
+
+/// Holds `key` with the process `error` names, if any, and says so in its thread, in the tx that takes the hold.
 pub(super) fn hold_and_report(
     tx: &mut Tx,
     key: &SessionKey,
     fence: store::Fence,
-    reason: &str,
+    error: &PoolError,
 ) -> Result<store::SessionHandle, StoreError> {
-    let held = store::hold_for_recovery(tx, key, fence)?;
-    report_hold(tx, key, reason)?;
+    let stray = match error {
+        PoolError::MayStillRun(stray) => stray.as_ref(),
+        _ => None,
+    };
+    let held = store::hold_failed_launch(tx, key, fence, stray)?;
+    report_hold(tx, key, &error.shown(&key.harness_key))?;
     Ok(held)
 }
 
 pub(super) fn report_hold(tx: &mut Tx, key: &SessionKey, reason: &str) -> Result<(), StoreError> {
-    crate::mission::delivery::mark_held(tx, &key.agent_id, &redact_bearers(reason))
+    crate::mission::delivery::mark_held(tx, &key.agent_id, reason)
         .map_err(|rejection| StoreError::Effect(format!("held marker: {rejection:?}")))
 }
 
@@ -65,7 +77,7 @@ impl Hibernator {
             return PoolError::Launch(reason).into();
         }
         failing.remove(key);
-        PoolError::NeverRan(reason).into()
+        PoolError::NeverRan(NotRun::KeptFailing(key.harness_key.clone())).into()
     }
 
     /// The one place every launch outcome passes: a failure is logged with who, what and why.
@@ -77,7 +89,7 @@ impl Hibernator {
             Err(error) => tracing::warn!(
                 agent_id = %key.agent_id,
                 harness = %key.harness_key,
-                error = %redact_bearers(&error.to_string()),
+                error = %shown(key, error),
                 "agent runtime did not launch"
             ),
         }
@@ -89,12 +101,12 @@ impl Hibernator {
         &self,
         key: &SessionKey,
         session_gen: i64,
-        reason: &str,
+        why: NotRun,
     ) -> Result<(), HibernationError> {
         tracing::warn!(
             agent_id = %key.agent_id,
             harness = %key.harness_key,
-            error = %redact_bearers(reason),
+            error = %why,
             "agent runtime ended before it took a message"
         );
         let adapter = self.adapter(key)?;
@@ -115,7 +127,7 @@ impl Hibernator {
         if let Err(error) = &stopped {
             tracing::warn!(?key, %error, "could not prove an ended runtime gone; session held");
         }
-        let (target, reason, gone) = (key.clone(), reason.to_owned(), stopped.is_ok());
+        let (target, gone) = (key.clone(), stopped.is_ok());
         let fence = handle.fence();
         let observation_id = Self::observation_id(&handle);
         store::write(&self.daemon, move |tx| {
@@ -125,7 +137,7 @@ impl Hibernator {
             {
                 store::release_warm(tx, &target, fence, true)?;
             } else {
-                hold_and_report(tx, &target, fence, &reason)?;
+                hold_and_report(tx, &target, fence, &PoolError::NeverRan(why))?;
             }
             Ok(())
         })

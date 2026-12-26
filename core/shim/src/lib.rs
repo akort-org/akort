@@ -15,6 +15,8 @@ pub use proto::{ClientFrame, ShimFrame, ct_eq_token};
 pub const PROTOCOL_VERSION: u32 = 1;
 pub const SHIMS_DIR: &str = "shims";
 pub const BINARY_NAME: &str = "akort-shim";
+/// The `StdinError` reason of a frame the shim refused without writing any of it.
+pub const STDIN_CLOSED: &str = "stdin closed";
 pub const ENV_SHIM_BIN: &str = "AKORT_SHIM_BIN";
 pub const DEFAULT_ORPHAN_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 pub const DEFAULT_RING_BYTES: usize = 32 * 1024 * 1024;

@@ -9,31 +9,30 @@ use akort_daemon_containment::containment::{
 };
 use akort_daemon_containment::exec_path::canonical_executable_file;
 
-use crate::pool::{PoolError, redact_bearers};
-
-const MAX_COMPLAINT_CHARS: usize = 200;
+use crate::pool::{NotRun, PoolError};
 
 /// Containment releases a program only once its launch succeeded, so no failure here ever ran one: a refusal no retry
 /// can fix (no containment, missing or unexecutable file), or a launch that died on its way.
-pub fn contained_launch_error(adapter: &str, error: ContainmentError) -> PoolError {
+pub fn contained_launch_error(adapter: &'static str, error: ContainmentError) -> PoolError {
     let permanent = match &error {
         ContainmentError::ContainmentUnavailable { .. } => true,
         ContainmentError::Io(io) => matches!(io.kind(), NotFound | PermissionDenied),
         _ => false,
     };
-    let message = format!("{adapter}: {error}");
-    match (permanent, error) {
-        (true, _) => PoolError::LaunchRefused(message),
-        (false, ContainmentError::LaunchRefused { .. }) => PoolError::NeverRan(format!(
-            "{message}. The sandbox did not start: check akort-mcp-bridge and bubblewrap, then send again."
-        )),
-        (false, _) => PoolError::NeverRan(message),
+    if permanent {
+        return PoolError::LaunchRefused(format!("{adapter}: {error}"));
     }
+    let sandbox = matches!(error, ContainmentError::LaunchRefused { .. });
+    let error = error.to_string();
+    PoolError::NeverRan(match sandbox {
+        true => NotRun::Sandbox { adapter, error },
+        false => NotRun::Containment { adapter, error },
+    })
 }
 
 /// Refuses a contained launch of `program` when no file it names is visible inside `sandbox`.
 pub fn refuse_hidden_program(
-    adapter: &str,
+    adapter: &'static str,
     policy: &ContainmentPolicy,
     sandbox: &WorkerSandboxSpec,
     program: &Path,
@@ -47,10 +46,10 @@ pub fn refuse_hidden_program(
     {
         return Ok(());
     }
-    Err(PoolError::LaunchRefused(format!(
-        "{adapter} is installed at {}, which the sandbox cannot see (No such file or directory). Install it under /usr, then send again.",
-        hidden.display()
-    )))
+    Err(PoolError::NeverRan(NotRun::Hidden {
+        adapter,
+        program: hidden.clone(),
+    }))
 }
 
 /// The executables `program` can mean: itself, or every match of a bare name on the sandbox's `PATH`.
@@ -101,19 +100,14 @@ fn visible(policy: &ContainmentPolicy, sandbox: &WorkerSandboxSpec, path: &Path)
     canonical_executable_file(path).is_ok_and(|file| mounted(path) && mounted(&file))
 }
 
-/// What bubblewrap or the launcher's shell, which runs as `--`, wrote in `line`; the CLI's own words may be private.
-pub fn launcher_complaint(line: &str) -> Option<String> {
-    let line = line.trim();
-    let complaint = match line.strip_prefix("--: ") {
-        Some(shell) => shell.strip_prefix("line 1: ").unwrap_or(shell),
-        None => line.starts_with("bwrap: ").then_some(line)?,
-    };
-    Some(
-        redact_bearers(complaint)
-            .chars()
-            .take(MAX_COMPLAINT_CHARS)
-            .collect(),
-    )
+/// Whether `line` is the launcher's shell, which runs as `--`, failing; only with exit code 126 or 127 was it its `exec`.
+pub fn is_launcher_complaint(line: &str) -> bool {
+    line.starts_with("--: ")
+}
+
+/// Whether a shell that could not exec its program exits with `code`.
+pub fn is_exec_failure(code: i32) -> bool {
+    matches!(code, 126 | 127)
 }
 
 #[cfg(all(test, target_os = "linux"))]

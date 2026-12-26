@@ -112,7 +112,11 @@ impl AkortDaemon {
                         report.uncertain += 1;
                     }
                 }
-                Ok(ReconcileOutcome::Uncertain(reason)) | Err(DispatchError::Permanent(reason)) => {
+                Ok(ReconcileOutcome::Uncertain(reason))
+                | Err(
+                    DispatchError::Permanent(reason)
+                    | DispatchError::Rejected { detail: reason, .. },
+                ) => {
                     if self
                         .settle(move |tx| fence_uncertain(tx, intent_key, claim_generation, reason))
                         .await?
@@ -270,7 +274,9 @@ impl AkortDaemon {
             Err(DispatchError::NotExecuted(reason)) if settlement.restart_turn.is_some() => {
                 self.end_restart(settlement, reason, true, report).await?;
             }
-            Err(DispatchError::Permanent(reason)) if settlement.restart_turn.is_some() => {
+            Err(
+                DispatchError::Permanent(reason) | DispatchError::Rejected { detail: reason, .. },
+            ) if settlement.restart_turn.is_some() => {
                 self.end_restart(settlement, reason, false, report).await?;
             }
             Err(DispatchError::Transient(_)) => {
@@ -280,9 +286,15 @@ impl AkortDaemon {
                     .await?;
                 report.retryable += 1;
             }
-            Err(DispatchError::Permanent(reason) | DispatchError::NotExecuted(reason)) => {
+            Err(error) => {
+                let (reason, shown) = match error {
+                    DispatchError::Rejected { shown, detail } => (detail, Some(shown)),
+                    DispatchError::Transient(reason)
+                    | DispatchError::Permanent(reason)
+                    | DispatchError::NotExecuted(reason) => (reason, None),
+                };
                 if self
-                    .settle(move |tx| fail_dispatched(tx, settlement, reason))
+                    .settle(move |tx| fail_dispatched(tx, settlement, reason, shown.as_deref()))
                     .await?
                 {
                     report.failed += 1;

@@ -3033,7 +3033,7 @@ mod scopes {
         };
         use akort_daemon::harness::memory::FakeSampler;
         use akort_daemon::harness::pool::{
-            FakeAdapter, LaunchContract, LaunchSpec, PoolError, Prepared, ReattachRefused,
+            FakeAdapter, LaunchContract, LaunchSpec, NotRun, PoolError, Prepared, ReattachRefused,
             Reattached, RuntimeAdapter, RuntimeClass, SessionBinding, SessionLaunch,
             TerminateOutcome,
         };
@@ -3267,7 +3267,7 @@ mod scopes {
                 let pending = spawn_contained(&policy, &sandbox, "true", &[""], SpawnIo::piped())
                     .expect("joined");
                 drop(pending);
-                PoolError::NeverRan("exited before signalling readiness".into())
+                PoolError::NeverRan(NotRun::NotReady("claude"))
             }
 
             fn spawn_outside(&self) -> u32 {

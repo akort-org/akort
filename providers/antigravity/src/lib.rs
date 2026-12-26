@@ -684,8 +684,13 @@ impl AcpLauncher {
                     conn.close("host failed to start".into());
                     task.abort();
                 }
-                let error = child.abort(error, &dir.join(STDERR_FILE)).await;
-                let _ = std::fs::remove_dir_all(dir);
+                let (host, grace) = (self.process_host.clone(), self.config.term_grace);
+                let error = child
+                    .abort(error, &dir.join(STDERR_FILE), host, grace)
+                    .await;
+                if !matches!(error, PoolError::MayStillRun(_)) {
+                    let _ = std::fs::remove_dir_all(dir);
+                }
                 Err(error)
             }
             (Ok(_), Err(error)) => Err(error),

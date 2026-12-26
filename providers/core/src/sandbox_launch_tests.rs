@@ -70,9 +70,10 @@ fn a_hidden_program_is_refused_with_its_path_and_a_remedy() {
         (on_path(bin.clone()), Path::new("claude")),
     ] {
         let refused = refuse_hidden_program("claude", &policy, &sandbox, program);
-        let Err(PoolError::LaunchRefused(reason)) = refused else {
+        let Err(PoolError::NeverRan(reason @ NotRun::Hidden { .. })) = refused else {
             panic!("{refused:?}");
         };
+        let reason = reason.to_string();
         assert!(
             reason.contains(&hidden.display().to_string()) && reason.contains("Install it"),
             "{reason}"
@@ -99,7 +100,7 @@ fn a_failed_launch_is_a_refusal_or_proof_that_nothing_ran() {
     };
     assert!(matches!(
         contained_launch_error("codex", died),
-        PoolError::NeverRan(reason) if reason.contains("before signalling readiness")
+        PoolError::NeverRan(reason) if reason.to_string().contains("before signalling readiness")
     ));
     assert!(matches!(
         contained_launch_error("codex", ContainmentError::Io(NotFound.into())),
@@ -108,11 +109,13 @@ fn a_failed_launch_is_a_refusal_or_proof_that_nothing_ran() {
 }
 
 #[test]
-fn only_the_launcher_is_quoted() {
-    assert_eq!(
-        launcher_complaint("--: line 1: /x/claude: No such file or directory\n").as_deref(),
-        Some("/x/claude: No such file or directory")
-    );
-    assert!(launcher_complaint("bwrap: Can't mkdir").is_some());
-    assert_eq!(launcher_complaint("Error: bad key sk-secret"), None);
+fn only_the_launchers_shell_counts_as_a_failed_exec() {
+    assert!(is_launcher_complaint(
+        "--: line 1: /x/claude: No such file or directory"
+    ));
+    assert!(is_launcher_complaint("--: 1: exec: /x/claude: not found"));
+    assert!(!is_launcher_complaint("Error: bad key sk-secret"));
+    assert!(!is_launcher_complaint("bwrap: sk-secret"));
+    assert!(is_exec_failure(126) && is_exec_failure(127));
+    assert!(!is_exec_failure(0) && !is_exec_failure(1));
 }

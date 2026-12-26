@@ -903,7 +903,10 @@ impl Restarter<'_> {
                         )
                         .await
                         .map_err(|error| match error {
-                            DispatchError::Permanent(reason) => DispatchError::NotExecuted(reason),
+                            DispatchError::Permanent(reason)
+                            | DispatchError::Rejected { detail: reason, .. } => {
+                                DispatchError::NotExecuted(reason)
+                            }
                             other => other,
                         })
                     }

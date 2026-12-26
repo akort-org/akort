@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use rusqlite::types::Value;
 use rusqlite::{Connection, params, params_from_iter};
 
@@ -132,6 +134,50 @@ pub struct SessionLaunch {
     pub process_group_token: Option<String>,
 }
 
+/// Why a runtime never ran what it was given, in words fit for the thread: fixed text, labels, paths, exit codes and
+/// containment's own errors, never what a provider or program wrote.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum NotRun {
+    #[error(
+        "{adapter}: {error}. The sandbox did not start: check akort-mcp-bridge and bubblewrap, then send again."
+    )]
+    Sandbox {
+        adapter: &'static str,
+        error: String,
+    },
+    #[error("{adapter}: {error}")]
+    Containment {
+        adapter: &'static str,
+        error: String,
+    },
+    #[error("{adapter} is installed at {}, which the sandbox cannot see (No such file or directory). Install it under /usr, then send again.", .program.display())]
+    Hidden {
+        adapter: &'static str,
+        program: PathBuf,
+    },
+    #[error("{adapter} could not run: the sandbox could not start {} (exit code {exit_code})", .program.display())]
+    Program {
+        adapter: &'static str,
+        program: PathBuf,
+        exit_code: i32,
+    },
+    #[error("{adapter} exited before it was ready; see {}", .log.display())]
+    ExitedUnready { adapter: &'static str, log: PathBuf },
+    #[error("{0} was stopped before it got ready")]
+    NotReady(&'static str),
+    #[error("the {0} session ended before it took the message")]
+    SessionOver(&'static str),
+    #[error("{0} kept failing to start")]
+    KeptFailing(String),
+}
+
+/// A process a failed launch may have left running.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StrayProcess {
+    pub pid: u32,
+    pub start_identity: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum PoolError {
     #[error("{adapter_key}: {operation} is not wired yet")]
@@ -154,7 +200,10 @@ pub enum PoolError {
     /// The runtime is gone or shut to us and nothing it was given ever ran: a launch that died on its way, or a turn
     /// that found its session already over.
     #[error("{0}")]
-    NeverRan(String),
+    NeverRan(NotRun),
+    /// A launch failed and its process, named when known, could not be proven gone: the session must be held.
+    #[error("a runtime that never got ready may still run ({0:?})")]
+    MayStillRun(Option<StrayProcess>),
     #[error("native resume unsupported: {0}")]
     ResumeUnsupported(String),
     /// The runtime permanently refused a delivered turn; retrying the same input cannot succeed.
@@ -170,6 +219,27 @@ pub enum PoolError {
 }
 
 impl PoolError {
+    /// This error in words fit for the thread and the log: what a provider or program said is never quoted.
+    pub fn shown(&self, who: &str) -> String {
+        match self {
+            Self::NotWired { .. }
+            | Self::Unsupported(_)
+            | Self::LaunchRefused(_)
+            | Self::NeverRan(_) => self.to_string(),
+            Self::Launch(_) | Self::ResumeUnsupported(_) => format!("{who} failed to launch"),
+            Self::MayStillRun(_) => format!("{who} never got ready"),
+            Self::Signal(_) | Self::Unverified(_) => {
+                format!("the exit of {who} could not be proven")
+            }
+            Self::BindingMismatch(_) => format!("{who} answered for another session"),
+            Self::TurnRejected(_) => format!("{who} refused the message"),
+            Self::Refused { error, signal } => match signal.http_status {
+                Some(status) => format!("{who} refused the message (HTTP {status})"),
+                None => error.shown(who),
+            },
+        }
+    }
+
     /// The error a refusal wraps, or this error itself.
     pub fn unrefused(&self) -> &PoolError {
         match self {

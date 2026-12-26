@@ -11,7 +11,7 @@ use super::hibernation::{
     Exit, HeldPass, HibernationError, Hibernator, RetireOutcome, RetirePlan, WakeOutcome,
 };
 use super::pool::{
-    CancelOutcome, PoolError, ReattachRefused, RuntimeAdapter, RuntimeClass, RuntimeTable,
+    CancelOutcome, NotRun, PoolError, ReattachRefused, RuntimeAdapter, RuntimeClass, RuntimeTable,
     SessionKey, SessionLaunch, TurnAttempt, TurnReconcile, TurnRequest,
 };
 use super::restart::{Restarter, release_attempt_in_tx};
@@ -139,16 +139,26 @@ struct Failed {
 fn dispatch_error(error: PoolError) -> DispatchError {
     match error {
         PoolError::NotWired { .. } => DispatchError::NotExecuted(NOT_WIRED_REASON.into()),
-        PoolError::NeverRan(reason) => DispatchError::NotExecuted(reason),
-        PoolError::Launch(_) | PoolError::Signal(_) | PoolError::ResumeUnsupported(_) => {
-            DispatchError::Transient(error.to_string())
-        }
+        PoolError::NeverRan(reason) => DispatchError::NotExecuted(reason.to_string()),
+        PoolError::Launch(_)
+        | PoolError::MayStillRun(_)
+        | PoolError::Signal(_)
+        | PoolError::ResumeUnsupported(_) => DispatchError::Transient(error.to_string()),
+        PoolError::TurnRejected(_) => DispatchError::Rejected {
+            shown: error.shown("the provider"),
+            detail: error.to_string(),
+        },
         PoolError::LaunchRefused(_)
         | PoolError::Unverified(_)
         | PoolError::Unsupported(_)
-        | PoolError::BindingMismatch(_)
-        | PoolError::TurnRejected(_) => DispatchError::Permanent(error.to_string()),
-        PoolError::Refused { error, .. } => dispatch_error(*error),
+        | PoolError::BindingMismatch(_) => DispatchError::Permanent(error.to_string()),
+        PoolError::Refused { .. } => {
+            let shown = error.shown("the provider");
+            match dispatch_error(error.unrefused().clone()) {
+                DispatchError::Rejected { detail, .. } => DispatchError::Rejected { shown, detail },
+                other => other,
+            }
+        }
     }
 }
 
@@ -1143,11 +1153,15 @@ impl PoolRunner {
         key: &SessionKey,
         session_gen: i64,
         was_warm: bool,
-        reason: String,
+        reason: NotRun,
     ) -> Failed {
         self.release_reserved(&intent.agent_id, &intent.intent_key)
             .await;
-        if let Err(error) = self.launcher.release_ended(key, session_gen, &reason).await {
+        if let Err(error) = self
+            .launcher
+            .release_ended(key, session_gen, reason.clone())
+            .await
+        {
             return DispatchError::Transient(format!("ended session not released: {error}")).into();
         }
         let first = self.relaunched.lock().insert(intent.intent_key.clone());
@@ -1155,14 +1169,20 @@ impl PoolRunner {
             return DispatchError::Transient(format!("relaunching an ended session: {reason}"))
                 .into();
         }
-        self.unless_held(&intent.agent_id, DispatchError::NotExecuted(reason))
-            .await
-            .into()
+        self.unless_held(
+            &intent.agent_id,
+            DispatchError::NotExecuted(reason.to_string()),
+        )
+        .await
+        .into()
     }
 
     /// A Send refused while its session is held stays queued behind that hold instead of failing as if nothing ran.
     async fn unless_held(&self, agent_id: &str, error: DispatchError) -> DispatchError {
-        let (DispatchError::Permanent(reason) | DispatchError::NotExecuted(reason)) = &error else {
+        let (DispatchError::Permanent(reason)
+        | DispatchError::NotExecuted(reason)
+        | DispatchError::Rejected { detail: reason, .. }) = &error
+        else {
             return error;
         };
         let agent = agent_id.to_owned();
@@ -2748,7 +2768,11 @@ mod tests {
         let failed = rig.runner.dispatch(rig.dispatch(send("hi")).await).await;
 
         assert!(
-            matches!(&failed, Err(DispatchError::Permanent(reason)) if reason.contains("input too large")),
+            matches!(
+                &failed,
+                Err(DispatchError::Rejected { shown, detail })
+                    if detail.contains("input too large") && !shown.contains("input too large")
+            ),
             "{failed:?}"
         );
         assert_eq!(rig.adapter.turns().len(), 1);

@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use akort_daemon_containment::process::{Liveness, ProcessHost, ProcfsHost};
 use akort_providers::pool::{PoolError, RuntimeAdapter, TerminateOutcome};
 
@@ -181,4 +183,28 @@ async fn an_agent_that_left_its_group_is_killed_when_its_start_fails() {
         let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
     }
     assert!(was_killed, "the agent outlived its failed start");
+}
+
+struct UnknownHost;
+
+impl ProcessHost for UnknownHost {
+    fn inspect(&self, _pid: u32, _start_identity: &str) -> Liveness {
+        Liveness::Unknown
+    }
+}
+
+#[tokio::test]
+async fn an_agent_whose_exit_is_unproven_is_reported_as_still_running() {
+    if !has_bwrap() {
+        return;
+    }
+    let world = World::new();
+    world.register(ACCOUNT).await;
+    let launch = world.managed_launch(world.agent_that(true, LONER));
+    let runtime = AcpRuntime::managed(Arc::new(UnknownHost), world.config(), launch);
+    let failed = runtime.prepare(&key("a"), &world.spec()).await;
+    assert!(
+        matches!(&failed, Err(PoolError::MayStillRun(Some(stray))) if stray.pid == world.agent_pid()),
+        "{failed:?}"
+    );
 }

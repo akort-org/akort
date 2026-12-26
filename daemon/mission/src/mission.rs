@@ -188,6 +188,9 @@ pub enum DispatchError {
     Transient(String),
     #[error("permanent dispatch failure: {0}")]
     Permanent(String),
+    /// A `Permanent` failure in the provider's own words, `detail`; the thread only ever quotes `shown`.
+    #[error("permanent dispatch failure: {detail}")]
+    Rejected { shown: String, detail: String },
     /// Proven never started and owned by no runtime; settled at once as failed, never retried.
     #[error("dispatch not executed: {0}")]
     NotExecuted(String),
@@ -3054,6 +3057,7 @@ pub fn claim_intent(
             tx,
             intent.settlement(),
             issue(IssueCode::StaleTurn).into_issue(),
+            None,
         )?;
         return Ok(IntentClaim::Stale);
     }
@@ -3129,7 +3133,12 @@ pub fn refuse_intent(
             params![intent_key, next_gen as i64],
         )
         .map_err(|_| issue(IssueCode::Unsupported))?;
-    fail_dispatched(tx, intent.settlement(), format!("resume refused: {reason}"))
+    fail_dispatched(
+        tx,
+        intent.settlement(),
+        format!("resume refused: {reason}"),
+        None,
+    )
 }
 
 /// Re-checks a claim's authorization right before runtime dispatch; a moved fence requeues it undispatched.
@@ -3374,7 +3383,7 @@ pub fn fail_restart(
         false => RestartEnd::Moved,
     };
     let Some((agent_id, turn_id, turn_generation)) = s.restart_turn.clone() else {
-        return fail_dispatched(tx, s, reason).map(finished);
+        return fail_dispatched(tx, s, reason, None).map(finished);
     };
     let envelopes = crate::harness::session_store::restart_row(tx, &s.intent_key)
         .map_err(|_| issue(IssueCode::Unsupported))?
@@ -3396,7 +3405,7 @@ pub fn fail_restart(
         rotation::abandon_in_tx(tx, &agent_id, rotation.rotation_gen);
     }
     crate::harness::restart::release_attempt_in_tx(tx, &agent_id, &s.intent_key);
-    if !fail_dispatched(tx, s, reason)? {
+    if !fail_dispatched(tx, s, reason, None)? {
         return Ok(RestartEnd::Moved);
     }
     let pin_generation = tx
@@ -3564,6 +3573,7 @@ pub fn fail_dispatched(
     tx: &mut Tx,
     s: ClaimSettlement,
     reason: String,
+    shown: Option<&str>,
 ) -> Result<bool, crate::error::Rejection> {
     let failure = v1::Issue {
         provider: Some(v1::ProviderError {
@@ -3572,7 +3582,7 @@ pub fn fail_dispatched(
         }),
         ..issue(IssueCode::ProviderFailure).into_issue()
     };
-    fail_claim(tx, s, failure)
+    fail_claim(tx, s, failure, shown)
 }
 
 /// Marks a claim done without running it: restores a promoted item's rank and fails the receipt with `failure`.
@@ -3580,6 +3590,7 @@ fn fail_claim(
     tx: &mut Tx,
     s: ClaimSettlement,
     failure: v1::Issue,
+    shown: Option<&str>,
 ) -> Result<bool, crate::error::Rejection> {
     if !finish_claim(tx, &s.intent_key, s.claim_generation, "done")? {
         return Ok(false);
@@ -3609,7 +3620,7 @@ fn fail_claim(
         // A stale Send that came off the queue is back in it, unheld: nothing was lost.
         let requeued = from_queue && failure.code == Some(IssueCode::StaleTurn as i32);
         if !requeued && !s.intent_key.starts_with(waves::WAKE_KEY_PREFIX) {
-            delivery::mark_undelivered(tx, agent_id, turn_id, &s.intent_key, &failure)?;
+            delivery::mark_undelivered(tx, agent_id, turn_id, &s.intent_key, &failure, shown)?;
         }
     }
     settle_outbox_receipt(

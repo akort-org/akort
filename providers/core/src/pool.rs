@@ -11,8 +11,8 @@ use akort_daemon_kernel::Io;
 pub use akort_daemon_kernel::redact::{bearer_spans, is_bearer_char, redact_bearers};
 use akort_daemon_kernel::session::ProviderSignal;
 pub use akort_daemon_kernel::session::{
-    PoolError, Prepared, QuotaWindowSample, RuntimeClass, SessionBinding, SessionKey,
-    SessionLaunch, new_bind_token, process_group_token,
+    NotRun, PoolError, Prepared, QuotaWindowSample, RuntimeClass, SessionBinding, SessionKey,
+    SessionLaunch, StrayProcess, new_bind_token, process_group_token,
 };
 use akort_daemon_kernel::usage::{CommandSample, UsageSample};
 pub use akort_provider_types::launch::{
@@ -132,7 +132,10 @@ pub struct ToolCallEvent {
 pub enum TurnOutcome {
     Completed,
     Cancelled,
+    /// The provider's or runtime's own words, for diagnostics only.
     Failed(String),
+    /// The turn was handed over, but the program that should have read it never started.
+    NotRun(NotRun),
 }
 
 /// One user turn handed to a warm session.

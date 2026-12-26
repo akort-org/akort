@@ -37,10 +37,10 @@ use akort_providers::agent_endpoint::agent_mcp_endpoint;
 use akort_providers::launch_env::{ENV_FOLDERS_MANIFEST, launch_folder_env};
 use akort_providers::pool::role_is_read_only;
 use akort_providers::pool::{
-    CancelOutcome, LaunchSpec, PoolError, Prepared, ReattachRefused, Reattached, RuntimeAdapter,
-    RuntimeClass, SessionBinding, SessionKey, SessionLaunch, TerminateOutcome, ToolCallEvent,
-    TurnAccepted, TurnAttempt, TurnObserver, TurnOutcome, TurnReconcile, TurnRequest,
-    in_process_launch, terminate_verified,
+    CancelOutcome, LaunchSpec, NotRun, PoolError, Prepared, ReattachRefused, Reattached,
+    RuntimeAdapter, RuntimeClass, SessionBinding, SessionKey, SessionLaunch, StrayProcess,
+    TerminateOutcome, ToolCallEvent, TurnAccepted, TurnAttempt, TurnObserver, TurnOutcome,
+    TurnReconcile, TurnRequest, in_process_launch, terminate_verified,
 };
 use akort_providers::replay::render_replay;
 use akort_providers::sandbox_launch::{contained_launch_error, refuse_hidden_program};
@@ -1947,10 +1947,10 @@ impl CodexLauncher {
                 Err(error) => error,
             };
             if self.host.inspect(record.pid, &record.start_identity) != Liveness::Alive {
-                return Err(PoolError::NeverRan(format!(
-                    "codex app-server exited before listening ({last}); see {}",
-                    dirs.meta.join(LOG_FILE).display()
-                )));
+                return Err(PoolError::NeverRan(NotRun::ExitedUnready {
+                    adapter: "codex",
+                    log: dirs.meta.join(LOG_FILE),
+                }));
             }
             if Instant::now() >= deadline {
                 return Err(PoolError::Launch(format!(
@@ -2163,7 +2163,10 @@ impl CodexLauncher {
                 }
                 Err(stop) => {
                     tracing::warn!(%stop, %error, "a codex app-server that never became ready may still run; keeping its pin");
-                    Err(stop)
+                    Err(PoolError::MayStillRun(Some(StrayProcess {
+                        pid: record.pid,
+                        start_identity: record.start_identity,
+                    })))
                 }
             },
         }
@@ -4782,6 +4785,44 @@ mod tests {
         assert!(
             matches!(&disabled, Err(PoolError::LaunchRefused(msg)) if msg.contains("disabled")),
             "{disabled:?}"
+        );
+    }
+
+    /// An unknown liveness is no exit: the host is reported with its identity and its pin refuses a second one.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_host_whose_exit_is_unproven_is_reported_as_still_running() {
+        let dir = short_root();
+        let user = dir.0.join("home");
+        std::fs::create_dir_all(&user).unwrap();
+        let state_dir = dir.0.join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let script = dir.0.join("fake-codex.sh");
+        std::fs::write(&script, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let env = BTreeMap::from([("HOME".to_owned(), user.display().to_string())]);
+        let app = CodexAppServer::new(
+            Arc::new(FixedHost(Liveness::Unknown)),
+            CodexConfig {
+                binary: script,
+                state_dir: state_dir.join("codex"),
+                env: env.clone(),
+                startup_timeout: Duration::from_secs(2),
+                containment: uncontained(),
+                ..CodexConfig::default()
+            },
+        );
+        let key = akort_daemon_kernel::test_support::key("a1", "codex", "acct");
+        let spec = worktree_spec(&dir.0, env);
+        let first = app.prepare(&key, &spec).await;
+        assert!(
+            matches!(&first, Err(PoolError::MayStillRun(Some(_)))),
+            "{first:?}"
+        );
+        let second = app.prepare(&key, &spec).await;
+        assert!(
+            matches!(&second, Err(PoolError::Launch(reason)) if reason.contains("live-pinned")),
+            "{second:?}"
         );
     }
 

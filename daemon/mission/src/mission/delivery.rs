@@ -604,13 +604,14 @@ fn current_turn(tx: &Tx, agent_id: &str) -> String {
         .unwrap_or_default()
 }
 
-/// Tells the Owner, in the thread, that a Send they saw accepted never ran.
+/// Tells the Owner, in the thread, that a Send they saw accepted never ran; `shown` replaces a reason in a provider's words.
 pub(super) fn mark_undelivered(
     tx: &mut Tx,
     agent_id: &str,
     turn_id: &str,
     intent_key: &str,
     failure: &v1::Issue,
+    shown: Option<&str>,
 ) -> Result<(), Rejection> {
     let Some(agent) = tx.get::<v1::Agent>(agent_id).cloned() else {
         return Ok(());
@@ -620,7 +621,7 @@ pub(super) fn mark_undelivered(
         .as_ref()
         .map(|provider| provider.reason_code.as_str())
         .filter(|reason| !reason.is_empty());
-    let reason = match provider_reason {
+    let reason = match shown.or(provider_reason) {
         Some(reason) => truncate_utf8(reason, MAX_UNDELIVERED_REASON),
         None if failure.code == Some(IssueCode::StaleTurn as i32) => STALE_SEND_REASON,
         None => "the daemon gave no reason.",
