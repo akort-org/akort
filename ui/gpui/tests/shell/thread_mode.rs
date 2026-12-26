@@ -6,6 +6,7 @@ use std::sync::Arc;
 use akort_client::{AkortClient, AkortStore, DeviceScope, Inbound, MemoryDeviceStorage, Rpc, v1};
 use akort_client_core::{for_each_extended_unary_rpc, for_each_unary_rpc};
 use akort_gpui::session::{DesktopSession, bootstrap_store};
+use akort_gpui::views::home::composer_input;
 use gpui::{Bounds, Entity, Pixels, TestAppContext, VisualTestContext, point, px, size};
 use parking_lot::Mutex;
 use tokio_stream::wrappers::ReceiverStream;
@@ -161,6 +162,23 @@ fn home_launches_in_the_mode_its_pill_shows(cx: &mut TestAppContext) {
     });
     let without_review = workflow("workflow:research,spec,build,verify,ship");
     assert_eq!(launch(&mut vcx, "Toggled back"), without_review);
+}
+
+#[gpui::test]
+fn a_draft_typed_during_a_direct_launch_does_not_inherit_direct(cx: &mut TestAppContext) {
+    let (session, mut vcx, created) = open_recorded(cx, true, |_| {});
+    click(&mut vcx, "home-composer-field");
+    vcx.simulate_input("Direct");
+    click(&mut vcx, HOME_WORKFLOW);
+    click(&mut vcx, "home-start-thread");
+    assert!(session.read_with(&vcx, |s, _| s.new_thread_submitting));
+    click(&mut vcx, "home-composer-field");
+    vcx.simulate_input(" and then the next one");
+    assert_eq!(sent(&session, &mut vcx, &created), direct());
+    go_home(&session, &mut vcx);
+    let kept = vcx.update(|_, cx| composer_input(cx).read(cx).text().to_owned());
+    assert_eq!(kept, "Direct and then the next one");
+    shown(&mut vcx, HOME_WORKFLOW, HOME_DIRECT);
 }
 
 #[gpui::test]

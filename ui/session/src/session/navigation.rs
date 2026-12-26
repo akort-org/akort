@@ -254,6 +254,10 @@ impl DesktopSession {
         if view.is_none() && matches!(self.active_management, Some(ManagementView::Onboarding(_))) {
             self.fresh_onboarding_dismissed = true;
         }
+        let in_setup = |view| matches!(view, Some(ManagementView::Onboarding(_)));
+        if in_setup(view) && !in_setup(self.active_management) {
+            self.onboarding_start_mode = self.default_interaction_mode;
+        }
         self.active_management = view;
         self.settings_menu = None;
         self.threadless_tab_open = false;

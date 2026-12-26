@@ -437,8 +437,29 @@ fn new_thread_from_the_start_step_opens_in_the_chosen_mode(cx: &mut TestAppConte
             assert!(s.new_thread_popover_open);
             assert_eq!(s.new_thread_open_mode, mode);
         });
+        let chip = match mode {
+            v1::InteractionMode::Plan => "new-thread-mode:workflow-first",
+            v1::InteractionMode::Default => "new-thread-mode:direct",
+        };
+        assert!(setup.has(chip), "{chip}");
         assert_defaults_kept(&setup);
     }
+}
+
+#[gpui::test]
+fn setting_up_again_starts_from_workflow_first(cx: &mut TestAppContext) {
+    let mut setup = open_start(cx);
+    setup.click(DIRECT);
+    setup.show(Step::Project);
+    setup.show(Step::Launch);
+    assert!(setup.has(ONE_AGENT), "one setup keeps its choice");
+    setup.session.update(&mut setup.vcx, |s, cx| {
+        s.skip_setup(cx);
+        s.set_up_akort(cx);
+    });
+    setup.settle();
+    setup.show(Step::Launch);
+    assert!(setup.has(PLANS) && !setup.has(ONE_AGENT));
 }
 
 #[gpui::test]

@@ -110,6 +110,7 @@ impl DesktopSession {
             named_sign_in_seq: 0,
             onboarding_workspaces_batch_seq: 0,
             default_interaction_mode: v1::InteractionMode::Plan,
+            onboarding_start_mode: v1::InteractionMode::Plan,
             default_workflow_stages: default_workflow_stages(),
             selected_schedule_id: None,
             schedule_form_open: false,

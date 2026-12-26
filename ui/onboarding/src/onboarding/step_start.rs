@@ -21,7 +21,6 @@ use super::chrome::{
     STATUS_ERROR_BG, STATUS_ERROR_FG, TEXT_BODY, TEXT_INK, TEXT_MUTED, TEXT_TERTIARY, footer_bar,
 };
 use super::shell::{StepContent, step_head};
-use super::state::{set_start_mode, start_mode};
 use akort_ui_session::projects_cache::last_created_project_id_for_env;
 
 pub const PICK_WORKSPACE_NOTICE: &str =
@@ -105,8 +104,7 @@ fn summary_row(
     summary_line(icon_name, label, value, edit, bump)
 }
 
-fn start_as_row(bump: f32, cx: &mut Context<DesktopSession>) -> Div {
-    let chosen = start_mode();
+fn start_as_row(chosen: v1::InteractionMode, bump: f32, cx: &mut Context<DesktopSession>) -> Div {
     let choices = [
         (
             "onboard-start-workflow-first",
@@ -122,8 +120,8 @@ fn start_as_row(bump: f32, cx: &mut Context<DesktopSession>) -> Div {
     let segments = choices.map(|(id, label, mode)| {
         components::segment(id, label, mode == chosen)
             .debug_selector(move || id.to_owned())
-            .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
-                set_start_mode(mode);
+            .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                s.onboarding_start_mode = mode;
                 cx.notify();
             }))
     });
@@ -169,7 +167,7 @@ pub fn launch_first_thread_from_onboarding(
         session.create_thread(
             project_id,
             v1::WorktreePolicy::SharedCheckout,
-            start_mode(),
+            session.onboarding_start_mode,
             env_id,
             String::new(),
             None,
@@ -298,7 +296,7 @@ pub(super) fn render_step_start(
             cx,
         ))
         .child(div().w_full().h(px(1.0)).bg(BORDER_HAIRLINE))
-        .child(start_as_row(bump, cx));
+        .child(start_as_row(session.onboarding_start_mode, bump, cx));
 
     let reassurance = div()
         .flex()
@@ -344,7 +342,7 @@ pub(super) fn render_step_start(
                 .debug_selector(|| "onboard-new-thread-popover".to_owned())
                 .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
                     s.open_management(None, cx);
-                    s.open_new_thread_popover_with_mode(start_mode(), cx);
+                    s.open_new_thread_popover_with_mode(s.onboarding_start_mode, cx);
                 })),
         )
         .child(

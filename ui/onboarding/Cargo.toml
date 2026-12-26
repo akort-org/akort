@@ -18,7 +18,6 @@ akort-ui-session.workspace = true
 akort-ui-settings.workspace = true
 chrono.workspace = true
 gpui.workspace = true
-parking_lot.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
@@ -27,6 +26,7 @@ akort-client-core.workspace = true
 akort-ui-kit = { workspace = true, features = ["test-support"] }
 akort-ui-session = { workspace = true, features = ["test-support"] }
 gpui = { workspace = true, features = ["test-support"] }
+parking_lot.workspace = true
 tokio.workspace = true
 tokio-stream.workspace = true
 uuid.workspace = true

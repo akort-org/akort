@@ -11,7 +11,6 @@ pub const DIRECT_LABEL: &str = "Direct";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WorkflowStage {
     pub name: &'static str,
-    pub icon: &'static str,
     pub description: &'static str,
 }
 
@@ -19,32 +18,26 @@ pub struct WorkflowStage {
 pub const WORKFLOW_STAGES: [WorkflowStage; 6] = [
     WorkflowStage {
         name: "Research",
-        icon: "telescope",
         description: "Explore the codebase and trace callers.",
     },
     WorkflowStage {
         name: "Spec",
-        icon: "drafting-compass",
         description: "Lock interfaces and file boundaries first.",
     },
     WorkflowStage {
         name: "Build",
-        icon: "code-xml",
         description: "Implement changes in focused lanes.",
     },
     WorkflowStage {
         name: "Review",
-        icon: "scan-eye",
         description: "Cross-check diffs against contracts.",
     },
     WorkflowStage {
         name: "Verify",
-        icon: "flask-conical",
         description: "Run targeted checks and visual tests.",
     },
     WorkflowStage {
         name: "Ship",
-        icon: "git-merge",
         description: "Prepare clean commits and PR summaries.",
     },
 ];

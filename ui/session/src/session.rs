@@ -144,6 +144,8 @@ pub struct DesktopSession {
     named_sign_in_seq: u64,
     onboarding_workspaces_batch_seq: u64,
     pub default_interaction_mode: v1::InteractionMode,
+    /// The mode picked on setup's Start step; every new visit to setup starts from the default.
+    pub onboarding_start_mode: v1::InteractionMode,
     pub default_workflow_stages: Vec<String>,
     pub selected_schedule_id: Option<String>,
     pub schedule_form_open: bool,

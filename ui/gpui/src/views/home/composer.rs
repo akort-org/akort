@@ -135,11 +135,14 @@ fn launch(session: &mut DesktopSession, cx: &mut Context<DesktopSession>) {
                     return false;
                 }
             }
+            // The mode was for this thread only; one picked since then is for the next.
+            let st = state(cx);
+            if st.thread_mode == mode {
+                st.thread_mode = ThreadMode::default();
+            }
             if should_clear_new_thread_prompt(input.read(cx).text(), &submitted) {
                 input.update(cx, |i, cx| i.sync_external("", cx));
-                let st = state(cx);
-                st.draft_project = None;
-                st.thread_mode = ThreadMode::default();
+                state(cx).draft_project = None;
             }
             true
         },
