@@ -328,6 +328,7 @@ impl Api {
         rows.into_iter()
             .filter_map(|row| match row.body {
                 Some(v1::transcript_item::Body::Text(text)) => Some(text.text),
+                Some(v1::transcript_item::Body::Marker(marker)) => Some(marker.label),
                 _ => None,
             })
             .collect()

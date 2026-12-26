@@ -43,6 +43,7 @@ use akort_providers::pool::{
     in_process_launch, terminate_verified,
 };
 use akort_providers::replay::render_replay;
+use akort_providers::sandbox_launch::{contained_launch_error, refuse_hidden_program};
 use akort_providers::shared_host::{
     DurableBinding, HostBinding, HostInstance, HostLauncher, HostLookup, HostProof,
     SharedHostSupervisor, StartedHost, UnbindProof, terminate_detached,
@@ -149,19 +150,8 @@ fn host_slot(account_key: &str, agent_id: &str) -> String {
     json!([account_key, agent_id]).to_string()
 }
 
-/// Refusals no retry can fix (bad config, missing or unexecutable binary, no containment) vs transient failures.
 fn launch_error(error: ContainmentError) -> PoolError {
-    use std::io::ErrorKind::{NotFound, PermissionDenied};
-    let permanent = match &error {
-        ContainmentError::ContainmentUnavailable { .. } => true,
-        ContainmentError::Io(io) => matches!(io.kind(), NotFound | PermissionDenied),
-        _ => false,
-    };
-    let message = format!("codex: {error}");
-    match permanent {
-        true => PoolError::LaunchRefused(message),
-        false => PoolError::Launch(message),
-    }
+    contained_launch_error("codex", error)
 }
 
 /// `path` with its parent resolved, as bubblewrap binds a socket at its canonical path.
@@ -1957,7 +1947,7 @@ impl CodexLauncher {
                 Err(error) => error,
             };
             if self.host.inspect(record.pid, &record.start_identity) != Liveness::Alive {
-                return Err(PoolError::Launch(format!(
+                return Err(PoolError::NeverRan(format!(
                     "codex app-server exited before listening ({last}); see {}",
                     dirs.meta.join(LOG_FILE).display()
                 )));
@@ -2086,6 +2076,12 @@ impl CodexLauncher {
             stdout: log.into(),
             stderr: log_err.into(),
         };
+        refuse_hidden_program(
+            "codex",
+            &self.config.containment,
+            &sandbox,
+            &self.config.binary,
+        )?;
         let launched = spawn_contained(
             &self.config.containment,
             &sandbox,
@@ -4879,7 +4875,7 @@ mod tests {
         let spec = worktree_spec(&dir.0, plain);
         let started = app.prepare(&key, &spec).await;
         assert!(
-            matches!(&started, Err(PoolError::Launch(_))),
+            matches!(&started, Err(PoolError::NeverRan(_))),
             "the fake host exits before listening: {started:?}"
         );
         let logged = std::fs::read_to_string(&log).unwrap();

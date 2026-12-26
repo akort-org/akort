@@ -9,7 +9,7 @@ use std::time::Duration;
 use akort_daemon::v1;
 
 use crate::api::{Api, Thread, accepted, reference};
-use crate::harness::{Akortd, POLL, Sandbox};
+use crate::harness::{Akortd, POLL, Sandbox, until};
 
 const MODEL: &str = "claude-opus-5-5";
 const REPLY: &str = "fake claude reply";
@@ -183,7 +183,6 @@ mod failed_launch_is_visible {
     use super::*;
 
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "launch failures are silent"]
     async fn broken_bridge() {
         let sandbox = Sandbox::new();
         // Its `egress` subcommand never reports ready, so the sandbox exits 98 before the CLI starts.
@@ -193,8 +192,34 @@ mod failed_launch_is_visible {
         assert_failure_visible(&sandbox, "work", &bridge, cause).await;
     }
 
+    /// Launched into the sandbox, then dead at once: the reason shows, and once the CLI works again so does the thread.
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "launch failures are silent"]
+    async fn cli_that_dies_at_once_and_is_repaired() {
+        let sandbox = Sandbox::new();
+        let (daemon, mut api, thread) = claude_thread(&sandbox, "work", &bridge_binary()).await;
+        let cli = sandbox.home().join("work/claude");
+        write_program(&cli, "#!/nonexistent/node\n");
+        accepted(&api.send(&thread, "hello from akort").await);
+        until("a reason in the thread", async || {
+            let rows = api.transcript(&thread.thread).await;
+            let told = |row: &String| row.starts_with("Not ") && row.contains("could not run");
+            rows.iter().any(told).then_some(())
+        })
+        .await;
+        api.settled(&thread).await;
+        let reasons = |rows: &[String]| rows.iter().filter(|row| row.starts_with("Not ")).count();
+        assert_eq!(reasons(&api.transcript(&thread.thread).await), 1);
+        assert!(daemon.log_text().lines().any(|line| {
+            line.contains("WARN") && line.contains("could not run") && line.contains("claude")
+        }));
+
+        write_program(&cli, FAKE);
+        accepted(&api.send(&thread, "hello again").await);
+        api.wait_for_text(&thread.thread, REPLY).await;
+        assert_eq!(reasons(&api.transcript(&thread.thread).await), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn unmounted_binary() {
         let sandbox = Sandbox::new();
         let cause = "No such file or directory";

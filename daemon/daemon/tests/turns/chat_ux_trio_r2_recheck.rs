@@ -66,6 +66,10 @@ pub(crate) struct Rig(
 
 impl Rig {
     pub(crate) fn new(d: &Arc<AkortDaemon>) -> Self {
+        Self::with(d, |hibernator| hibernator)
+    }
+
+    pub(crate) fn with(d: &Arc<AkortDaemon>, tune: impl FnOnce(Hibernator) -> Hibernator) -> Self {
         let ledger = Arc::new(TurnLedger::new(d.clone()));
         let obs = Arc::new(SettlementBridge::new(ledger.clone()));
         let ad = FakeAdapter::new(ids::HARNESS_CLAUDE, RuntimeClass::Multiplexed);
@@ -76,7 +80,7 @@ impl Rig {
         let hib = Hibernator::new(d.clone(), samp, clock(), env.clone())
             .with_registry(&reg)
             .with_launch_specs(env);
-        let hib = Arc::new(hib);
+        let hib = Arc::new(tune(hib));
         let runner = PoolRunner::new(d.clone(), &reg, hib.clone(), ledger.clone());
         Self(d.clone(), adapter, hib, ledger, runner)
     }

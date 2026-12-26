@@ -579,11 +579,17 @@ fn hold_unreadable_queued_item(tx: &mut Tx, agent: &v1::Agent, item: v1::QueueIt
     let marker_id = tx.next_id("marker");
     let turn_id = current_turn(tx, &ref_id(&agent.r#ref));
     let label = format!("queue_promote_failed:unreadable_body:{item_id}");
-    mark_held(tx, agent, turn_id, marker_id, label);
+    mark_queue_held(tx, agent, turn_id, marker_id, label);
 }
 
 /// The hold itself already shows in the queue, so a marker that cannot be written must not undo it.
-fn mark_held(tx: &mut Tx, agent: &v1::Agent, turn_id: String, marker_id: String, label: String) {
+fn mark_queue_held(
+    tx: &mut Tx,
+    agent: &v1::Agent,
+    turn_id: String,
+    marker_id: String,
+    label: String,
+) {
     if let Err(rejection) = put_marker(tx, agent, turn_id, marker_id, label) {
         let thread_id = &agent.thread_id;
         tracing::warn!(%thread_id, ?rejection, "queued Send held without its marker");
@@ -630,6 +636,47 @@ pub(super) fn mark_undelivered(
 
 const ROUTING_FAILED_REASON: &str =
     "The daemon could not choose an account for this thread. Send it again.";
+
+/// Tells the Owner, in the thread, that a runtime which may still run holds the thread's messages back.
+pub fn mark_held(tx: &mut Tx, agent_id: &str, reason: &str) -> Result<(), Rejection> {
+    let Some(agent) = tx.get::<v1::Agent>(agent_id).cloned() else {
+        return Ok(());
+    };
+    let marker_id = tx.next_id("marker");
+    let turn_id = current_turn(tx, agent_id);
+    let reason = truncate_utf8(reason, MAX_UNDELIVERED_REASON);
+    put_marker(
+        tx,
+        &agent,
+        turn_id,
+        marker_id,
+        format!(
+            "Not delivered yet: {reason}. The agent may still be running. Stop it, resume it, then send again."
+        ),
+    )
+}
+
+/// Tells the Owner, in the thread, that a message's turn ended before the agent wrote anything.
+pub fn mark_unanswered(
+    tx: &mut Tx,
+    agent_id: &str,
+    turn_id: &str,
+    reason: &str,
+) -> Result<(), Rejection> {
+    let Some(agent) = tx.get::<v1::Agent>(agent_id).cloned() else {
+        return Ok(());
+    };
+    let marker_id = tx.next_id("marker");
+    let reason = truncate_utf8(reason, MAX_UNDELIVERED_REASON);
+    put_marker(
+        tx,
+        &agent,
+        turn_id.to_owned(),
+        marker_id,
+        format!("Not answered: {reason}"),
+    )
+}
+
 const MAX_UNDELIVERED_REASON: usize = 512;
 const STALE_SEND_REASON: &str =
     "The thread moved on to another turn or account before this message started. Send it again.";
@@ -778,7 +825,7 @@ pub(crate) fn promote_next_queued_send(
             }
             let marker_id = tx.next_id("marker");
             let label = format!("Not delivered: {reason}");
-            mark_held(tx, &agent, meta.turn_id, marker_id, label);
+            mark_queue_held(tx, &agent, meta.turn_id, marker_id, label);
             return Ok(false);
         }
     }

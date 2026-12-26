@@ -31,7 +31,11 @@ use crate::process::cgroup::{self, ScopeFs, Undelegated};
 use crate::process::{Liveness, ProcessHost};
 use crate::state::{ActiveAttempt, AttemptKind, AttemptPhase};
 
+mod launch_failure;
 mod owner_retirement;
+
+pub use launch_failure::LAUNCH_RETRY_WINDOW;
+use launch_failure::{classify, hold_and_report, report_hold};
 
 pub const CHECKPOINT_DIR: &str = "harness-checkpoints";
 /// Sampling cadence while non-multiplexed warm sessions exist.
@@ -459,7 +463,9 @@ struct Refusal {
 fn is_permanent_refusal(error: &HibernationError) -> Option<&PoolError> {
     match error {
         HibernationError::Pool(
-            refused @ (PoolError::LaunchRefused(_) | PoolError::TurnRejected(_)),
+            refused @ (PoolError::LaunchRefused(_)
+            | PoolError::TurnRejected(_)
+            | PoolError::NeverRan(_)),
         ) => Some(refused),
         _ => None,
     }
@@ -469,7 +475,10 @@ fn is_permanent_refusal(error: &HibernationError) -> Option<&PoolError> {
 fn proves_not_started(error: &PoolError) -> bool {
     matches!(
         error,
-        PoolError::NotWired { .. } | PoolError::LaunchRefused(_) | PoolError::TurnRejected(_)
+        PoolError::NotWired { .. }
+            | PoolError::LaunchRefused(_)
+            | PoolError::TurnRejected(_)
+            | PoolError::NeverRan(_)
     )
 }
 
@@ -492,6 +501,9 @@ pub struct Hibernator {
     resumes: parking_lot::Mutex<BTreeMap<SessionKey, tokio::task::JoinHandle<()>>>,
     /// Permanent resume refusals, valid while the session generation and turn they were seen at hold.
     refusals: parking_lot::Mutex<BTreeMap<SessionKey, Refusal>>,
+    /// Since when each session's launches fail before a runtime exists.
+    failing_launches: parking_lot::Mutex<BTreeMap<SessionKey, tokio::time::Instant>>,
+    launch_retry_window: Duration,
     /// Dispatch admission: once set, no new resume reserves or reaches `spawning`.
     closed: Arc<AtomicBool>,
     /// The runner's ledger; boot registers an adopted seed in it so the seed's terminal callback settles. `None` holds instead.
@@ -614,11 +626,13 @@ fn register_launch(
     )))
 }
 
-/// Whether a failed launch provably ran nothing: the launcher's join evidence outranks the adapter's error mapping.
+/// Whether a failed launch provably ran nothing: the launcher's join evidence outranks the adapter's error mapping,
+/// except that a joined launcher known dead before it released its program ran nothing either.
 fn failed_unstarted(join: Option<&ScopeJoin>, error: &PoolError) -> bool {
     match join.and_then(ScopeJoin::outcome) {
         Some(JoinOutcome::Refused) => true,
-        Some(JoinOutcome::Joined | JoinOutcome::Unconfirmed) => false,
+        Some(JoinOutcome::Joined) => matches!(error, PoolError::NeverRan(_)),
+        Some(JoinOutcome::Unconfirmed) => false,
         None => proves_not_started(error),
     }
 }
@@ -647,6 +661,12 @@ impl DispatchGate for Hibernator {
 
     fn resume_cold(self: Arc<Self>, key: SessionKey) {
         self.ensure_resume(key);
+    }
+
+    fn refusal_spent(&self, agent_id: &str) {
+        self.refusals
+            .lock()
+            .retain(|key, _| key.agent_id != agent_id);
     }
 
     fn admission_open(&self) -> bool {
@@ -691,6 +711,8 @@ impl Hibernator {
             transitions: parking_lot::Mutex::new(BTreeMap::new()),
             resumes: parking_lot::Mutex::new(BTreeMap::new()),
             refusals: parking_lot::Mutex::new(BTreeMap::new()),
+            failing_launches: parking_lot::Mutex::new(BTreeMap::new()),
+            launch_retry_window: LAUNCH_RETRY_WINDOW,
             closed: Arc::new(AtomicBool::new(false)),
             ledger: None,
             token_authority: None,
@@ -1906,6 +1928,7 @@ impl Hibernator {
         turn: TurnFence,
     ) -> Result<WakeOutcome, HibernationError> {
         let outcome = self.launch_once(adapter, key, reserved, turn).await;
+        self.note_launch(key, &outcome);
         self.transitioned(key);
         outcome
     }
@@ -1977,7 +2000,7 @@ impl Hibernator {
                     store::revert_unstarted(tx, &target, reserved_fence)
                 })
                 .await?;
-                return Err(error);
+                return Err(self.bounded_retry(key, error));
             }
         };
         let (target, closed) = (key.clone(), Arc::clone(&self.closed));
@@ -2092,12 +2115,8 @@ impl Hibernator {
         let launch = match launched {
             Ok(launch) => launch,
             Err(error) => {
-                let unstarted = failed_unstarted(join.as_ref(), &error);
-                let error = match unstarted && !proves_not_started(&error) {
-                    true => PoolError::LaunchRefused(error.to_string()),
-                    false => error,
-                };
-                let target = key.clone();
+                let (unstarted, error) = classify(join.as_ref(), error);
+                let (target, reason) = (key.clone(), error.to_string());
                 let (in_tx_token, in_tx_attempt) = (token_id.clone(), attempt.clone());
                 let settled = store::write(&self.daemon, move |tx| match unstarted {
                     true => {
@@ -2108,7 +2127,7 @@ impl Hibernator {
                     }
                     false => {
                         cgroup::invalidate(tx, &in_tx_attempt);
-                        store::hold_for_recovery(tx, &target, fence)
+                        hold_and_report(tx, &target, fence, &reason)
                     }
                 })
                 .await;
@@ -2235,10 +2254,10 @@ impl Hibernator {
         error: PoolError,
     ) -> HibernationError {
         tracing::warn!(?key, %error, "launch rejected by its binding; held for reconciliation");
-        let (target, attempt) = (key.clone(), attempt.to_owned());
+        let (target, attempt, reason) = (key.clone(), attempt.to_owned(), error.to_string());
         if let Err(hold) = store::write(&self.daemon, move |tx| {
             cgroup::invalidate(tx, &attempt);
-            store::hold_for_recovery(tx, &target, fence)
+            hold_and_report(tx, &target, fence, &reason)
         })
         .await
         {
@@ -2259,10 +2278,12 @@ impl Hibernator {
         error: HibernationError,
     ) -> HibernationError {
         let (target, attempt, recorded) = (key.clone(), attempt.to_owned(), launch.clone());
+        let reason = error.to_string();
         let held = store::write(&self.daemon, move |tx| {
             cgroup::invalidate(tx, &attempt);
             if store::load(tx.sql, &target)?.is_some_and(|row| row.fence() == fence) {
                 store::hold_for_recovery(tx, &target, fence)?;
+                report_hold(tx, &target, &reason)?;
             }
             store::record_held_launch(tx, &target, fence.session_gen, &attempt, &recorded)
         })

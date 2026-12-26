@@ -547,6 +547,7 @@ struct FakeState {
     prepares: usize,
     prepare_failure: Option<PoolError>,
     launch_failure: Option<PoolError>,
+    delivery_failure: Option<PoolError>,
     reattach: Option<Result<Reattached, ReattachRefused>>,
     accepted: BTreeMap<String, TurnAccepted>,
     delivered: Vec<TurnRequest>,
@@ -578,6 +579,7 @@ impl FakeAdapter {
                 prepares: 0,
                 prepare_failure: None,
                 launch_failure: None,
+                delivery_failure: None,
                 reattach: None,
                 accepted: BTreeMap::new(),
                 delivered: Vec::new(),
@@ -659,6 +661,11 @@ impl FakeAdapter {
     /// The next `spawn` or `resume` fails with `error` without creating a session.
     pub fn fail_next_launch(&self, error: PoolError) {
         self.state.lock().launch_failure = Some(error);
+    }
+
+    /// The next `deliver_turn` fails with `error` and records nothing.
+    pub fn fail_next_delivery(&self, error: PoolError) {
+        self.state.lock().delivery_failure = Some(error);
     }
 
     /// Overrides `reattach`; unscripted, a multiplexed fake verifies the binding against its own live sessions.
@@ -893,6 +900,9 @@ impl RuntimeAdapter for FakeAdapter {
             let mut state = self.state.lock();
             if let Some(accepted) = state.accepted.get(&turn.attempt.intent_key) {
                 return Ok(accepted.clone());
+            }
+            if let Some(error) = state.delivery_failure.take() {
+                return Err(error);
             }
             if !state.live.contains_key(&launch.external_session_id) {
                 return Err(PoolError::Launch(format!(

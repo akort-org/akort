@@ -12,6 +12,7 @@ pub mod provider;
 pub mod registry;
 #[doc(hidden)]
 pub mod replay;
+pub mod sandbox_launch;
 pub mod shared_host;
 pub mod shim;
 

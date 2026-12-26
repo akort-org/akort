@@ -176,6 +176,7 @@ impl AkortDaemon {
                         .settle(move |tx| refuse_intent(tx, &intent_key, reason))
                         .await?
                     {
+                        gate.refusal_spent(&agent_id);
                         report.failed += 1;
                     }
                 }

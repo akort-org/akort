@@ -46,6 +46,7 @@ use akort_providers::pool::{
     ToolCallEvent, TurnAccepted, TurnAttempt, TurnObserver, TurnOutcome, TurnReconcile,
     TurnRequest, terminate_verified,
 };
+use akort_providers::sandbox_launch::{contained_launch_error, refuse_hidden_program};
 use akort_providers::shared_host::{
     DurableBinding, HostBinding, HostInstance, HostLauncher, HostLookup, HostProof,
     SharedHostSupervisor, StartedHost, UnbindProof, terminate_detached,
@@ -313,7 +314,7 @@ impl ProcessServe {
     ) -> Result<WorkerSandboxSpec, PoolError> {
         let config = &self.config;
         let sock_dir = ensure_agent_socket_dir(config.daemon_state_dir(), serve.agent_id)
-            .map_err(contained_launch_error)?;
+            .map_err(launch_error)?;
         let mut sandbox = WorkerSandboxSpec::new(serve.agent_id, serve.worktree, &sock_dir)
             .with_allow_uncontained_local_workers(
                 config.containment.allow_uncontained_local_workers,
@@ -451,11 +452,12 @@ impl ProcessServe {
             stdout: log.into(),
             stderr: log_err.into(),
         };
+        refuse_hidden_program("opencode", &config.containment, &sandbox, &program)?;
         let launched = spawn_contained(&config.containment, &sandbox, &program, &args, io)
-            .map_err(contained_launch_error)?
+            .map_err(launch_error)?
             .ready_async()
             .await
-            .map_err(contained_launch_error)?;
+            .map_err(launch_error)?;
         let mut child = launched.child;
         let identity = child.id().and_then(|pid| self.identify(pid));
         let listener = match (control_sock, identity) {
@@ -523,19 +525,8 @@ fn resolve_program(program: &Path) -> Result<PathBuf, PoolError> {
         .map_err(|err| launch_io_error(format!("spawning {found:?}"), &err))
 }
 
-/// Refusals no retry can fix (bad config, missing or unexecutable binary, no containment) vs transient failures.
-fn contained_launch_error(error: ContainmentError) -> PoolError {
-    use std::io::ErrorKind::{NotFound, PermissionDenied};
-    let permanent = match &error {
-        ContainmentError::ContainmentUnavailable { .. } => true,
-        ContainmentError::Io(io) => matches!(io.kind(), NotFound | PermissionDenied),
-        _ => false,
-    };
-    let message = format!("opencode: {error}");
-    match permanent {
-        true => PoolError::LaunchRefused(message),
-        false => PoolError::Launch(message),
-    }
+fn launch_error(error: ContainmentError) -> PoolError {
+    contained_launch_error("opencode", error)
 }
 
 impl ServeBackend for ProcessServe {
@@ -569,7 +560,7 @@ impl ServeBackend for ProcessServe {
                 return self.launch(serve, None).await;
             }
             let socket_dir = ensure_agent_home_dir(self.config.daemon_state_dir(), serve.agent_id)
-                .map_err(contained_launch_error)?
+                .map_err(launch_error)?
                 .join("oc")
                 .join(instance_dir_name(serve.instance_id));
             create_private_dir(&socket_dir)?;
@@ -1337,7 +1328,7 @@ impl OpenCodeLauncher {
         let mut backoff = Duration::from_millis(25);
         loop {
             if matches!(host.endpoint, Endpoint::Unix(_)) && !self.backend.is_alive(&host.pid) {
-                return Err(PoolError::Launch(format!(
+                return Err(PoolError::NeverRan(format!(
                     "opencode serve exited before it was ready; see {}",
                     host.dir.join("serve.log").display()
                 )));
@@ -1571,9 +1562,7 @@ impl HostLauncher for OpenCodeLauncher {
                 })?;
                 let home = std::fs::canonicalize(self.config.daemon_state_dir())
                     .map_err(|err| PoolError::Launch(format!("daemon state dir: {err}")))
-                    .and_then(|state| {
-                        agent_home_dir(&state, agent_id).map_err(contained_launch_error)
-                    })?;
+                    .and_then(|state| agent_home_dir(&state, agent_id).map_err(launch_error))?;
                 if !sock.starts_with(&home) {
                     return Err(PoolError::Launch(format!(
                         "control socket {} is not in agent {agent_id}'s home",

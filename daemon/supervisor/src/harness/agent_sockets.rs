@@ -506,8 +506,9 @@ mod tests {
         let state_dir = daemon.state_dir().to_path_buf();
         let worktree = dir.0.join("worktree");
         std::fs::create_dir_all(&worktree).unwrap();
-        let binary = dir.0.join("bin").join("claude");
-        std::fs::create_dir_all(binary.parent().unwrap()).unwrap();
+        // The worktree is mounted in the sandbox; a CLI elsewhere under /tmp is refused.
+        let binary = worktree.join("claude");
+        std::fs::create_dir_all(dir.0.join("bin")).unwrap();
         std::fs::write(&binary, FAKE_CLAUDE).unwrap();
         std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
         // A contained launch waits for the forwarder's ready byte on `--ready-fd N` (argv `egress <addr> <sock> --ready-fd N`).

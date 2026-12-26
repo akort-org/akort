@@ -9,7 +9,9 @@ use parking_lot::Mutex;
 use tokio::sync::{Notify, oneshot};
 
 use super::ProviderSignal;
-use super::pool::{QuotaWindowSample, ToolCallEvent, TurnAttempt, TurnObserver, TurnOutcome};
+use super::pool::{
+    QuotaWindowSample, ToolCallEvent, TurnAttempt, TurnObserver, TurnOutcome, redact_bearers,
+};
 use super::transcript::{Cursor, Output, RowWrites, SEGMENT_BYTES, write_in_tx};
 use crate::Io;
 use crate::daemon::AkortDaemon;
@@ -188,6 +190,8 @@ struct Terminal {
     usage: Vec<UsageSample>,
     watermark: Option<Watermark>,
     signal: Option<ProviderSignal>,
+    /// Why the turn failed, when it left nothing in the thread.
+    unanswered: Option<String>,
 }
 
 /// What a `SettleFailed` hold records instead of the settle: the usage and the size of the unwritten tail.
@@ -701,6 +705,14 @@ fn terminal_of(entry: &Entry) -> Terminal {
         usage: entry.usage.clone(),
         watermark: entry.watermark.clone(),
         signal: entry.signal.clone(),
+        unanswered: match &entry.terminal {
+            Some(TurnOutcome::Failed(reason))
+                if entry.cursor.rows == 0 && entry.pending.is_empty() =>
+            {
+                Some(redact_bearers(reason).into_owned())
+            }
+            _ => None,
+        },
     }
 }
 
@@ -786,11 +798,11 @@ fn write_slice(
         };
         let strict = is_strict_governance(gov);
         match fence(tx, &plan.agent_id, &plan.attempt, plan.pin_generation)? {
-            // F564: a provider that dropped before reporting a model leaves a strict turn unverifiable; the outage still closes it, unwritten.
+            // F564: a runtime that dropped before reporting a model leaves a strict turn unverifiable; it still closes, unwritten.
             Fence::Current
                 if strict
-                    && evidence.signal.is_some()
-                    && outage.is_some()
+                    && (evidence.unanswered.is_some()
+                        || (evidence.signal.is_some() && outage.is_some()))
                     && reported_models(&evidence.usage).is_empty() =>
             {
                 account_in_tx(tx, &plan.agent_id, evidence)?;
@@ -1154,6 +1166,9 @@ fn settle_in_tx(
         attempt.turn_generation,
         pin_generation,
     )?;
+    if let Some(reason) = &terminal.unanswered {
+        crate::mission::delivery::mark_unanswered(tx, agent_id, &attempt.turn_id, reason)?;
+    }
     if let Some(active) = clear_attempt_in_tx(tx, agent_id, |active| {
         active.intent_key == attempt.intent_key
     }) {

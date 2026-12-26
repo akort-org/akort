@@ -42,6 +42,9 @@ use akort_providers::pool::{
     TurnRequest, redact_bearers, terminate_verified,
 };
 use akort_providers::replay::render_replay;
+use akort_providers::sandbox_launch::{
+    contained_launch_error, launcher_complaint, refuse_hidden_program,
+};
 #[cfg(unix)]
 use akort_providers::shared_host::HostProof;
 pub use akort_providers::shim::{EGRESS_SOCKET_FILE, McpBridge};
@@ -51,6 +54,8 @@ pub(crate) use akort_providers::shim::{ensure_shims_dir, resolve_shim_binary};
 const ENV_CLAUDE_CONFIG_DIR: &str = "CLAUDE_CONFIG_DIR";
 #[cfg(unix)]
 const SHIM_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long the end of a session waits for the last words of what ran it.
+const LAST_WORDS_TIMEOUT: Duration = Duration::from_millis(500);
 #[cfg(unix)]
 const SHIM_STREAM_CHANNEL_CAPACITY: usize = 256;
 #[cfg(unix)]
@@ -121,6 +126,14 @@ struct Session {
     book: Mutex<TurnBook>,
     io_tasks: Mutex<Vec<JoinHandle<()>>>,
     mode: Option<ContainmentMode>,
+    last_words: watch::Sender<LastWords>,
+}
+
+/// What the launcher around claude wrote to stderr, and whether stderr has ended.
+#[derive(Debug, Default)]
+struct LastWords {
+    complaint: Option<String>,
+    ended: bool,
 }
 
 enum SessionTransport {
@@ -288,6 +301,76 @@ impl Session {
             task.abort();
         }
     }
+
+    fn note_stderr(&self, line: &str) {
+        if let Some(complaint) = launcher_complaint(line) {
+            self.last_words
+                .send_modify(|words| words.complaint = Some(complaint));
+        }
+    }
+
+    fn stderr_ended(&self) {
+        self.last_words.send_modify(|words| words.ended = true);
+    }
+
+    fn enqueue(&self, attempt: &TurnAttempt) -> Enqueued {
+        let mut book = self.book.lock();
+        if let Some(accepted) = book.delivered.get(&attempt.intent_key) {
+            return Enqueued::Delivered(accepted.clone());
+        }
+        if let Some(reason) = &book.closed {
+            return Enqueued::Closed(reason.clone());
+        }
+        book.queue.push_back(Queued {
+            attempt: attempt.clone(),
+            cancel_requested: false,
+            evidence: Evidence::default(),
+            reported_models: Vec::new(),
+        });
+        Enqueued::Queued
+    }
+
+    fn unqueue(&self, attempt: &TurnAttempt) {
+        self.book
+            .lock()
+            .queue
+            .retain(|queued| queued.attempt.intent_key != attempt.intent_key);
+    }
+
+    fn delivered(&self, attempt: &TurnAttempt) -> TurnAccepted {
+        let accepted = TurnAccepted {
+            runtime_ack_id: runtime_ack_id(&self.external_session_id, &attempt.intent_key),
+        };
+        self.book
+            .lock()
+            .delivered
+            .insert(attempt.intent_key.clone(), accepted.clone());
+        accepted
+    }
+
+    /// `closed`, or the launcher's own account of why claude never came up.
+    async fn end_reason(&self, closed: &str) -> String {
+        let mut words = self.last_words.subscribe();
+        let _ = tokio::time::timeout(LAST_WORDS_TIMEOUT, words.wait_for(|words| words.ended)).await;
+        match &self.last_words.borrow().complaint {
+            Some(complaint) => format!("claude could not run: {complaint}"),
+            None => closed.to_owned(),
+        }
+    }
+
+    /// A turn this session never took because it was already over.
+    async fn never_took(&self, closed: &str) -> PoolError {
+        PoolError::NeverRan(format!(
+            "{} before it took the message",
+            self.end_reason(closed).await
+        ))
+    }
+}
+
+enum Enqueued {
+    Queued,
+    Delivered(TurnAccepted),
+    Closed(String),
 }
 
 #[derive(Default)]
@@ -456,6 +539,8 @@ impl ClaudeCli {
             egress_bridge.map(PathBuf::as_path),
         );
 
+        refuse_hidden_program("claude", &config.containment, &sandbox, &config.binary)?;
+
         #[cfg(unix)]
         if let Some(shim_binary) = config.shim_binary.as_deref() {
             return self
@@ -516,9 +601,10 @@ impl ClaudeCli {
             book: Mutex::new(TurnBook::default()),
             io_tasks: Mutex::new(Vec::new()),
             mode: Some(contained.mode),
+            last_words: watch::Sender::default(),
         });
         let reader = tokio::spawn(read_stream(session.clone(), stdout, self.observer.clone()));
-        let drain = tokio::spawn(drain_stderr(launch.external_session_id.clone(), stderr));
+        let drain = tokio::spawn(drain_stderr(session.clone(), stderr));
         session.io_tasks.lock().extend([reader, drain]);
         tracing::info!(
             agent_id = %key.agent_id,
@@ -612,8 +698,11 @@ impl ClaudeCli {
             Ok(connected) => connected,
             Err(error) => {
                 contained.kill_process_group();
-                let _ = contained.child.wait().await;
-                return Err(error);
+                let exited = contained.child.wait().await.is_ok();
+                return Err(match error {
+                    PoolError::Launch(reason) if exited => PoolError::NeverRan(reason),
+                    error => error,
+                });
             }
         };
         let welcome_valid = welcome.version == akort_shim::PROTOCOL_VERSION
@@ -1037,45 +1126,23 @@ impl RuntimeAdapter for ClaudeCli {
                 match &session.transport {
                     SessionTransport::Direct { stdin, .. } => {
                         let mut stdin = stdin.clone().lock_owned().await;
-                        {
-                            let mut book = session.book.lock();
-                            if let Some(accepted) = book.delivered.get(&attempt.intent_key) {
-                                return Ok(accepted.clone());
+                        match session.enqueue(&attempt) {
+                            Enqueued::Queued => {}
+                            Enqueued::Delivered(accepted) => return Ok(accepted),
+                            Enqueued::Closed(reason) => {
+                                return Err(session.never_took(&reason).await);
                             }
-                            if let Some(reason) = &book.closed {
-                                return Err(PoolError::Launch(format!(
-                                    "claude: session closed: {reason}"
-                                )));
-                            }
-                            book.queue.push_back(Queued {
-                                attempt: attempt.clone(),
-                                cancel_requested: false,
-                                evidence: Evidence::default(),
-                                reported_models: Vec::new(),
-                            });
                         }
                         let written = match stdin.as_mut() {
                             Some(pipe) => write_line(pipe, &line).await,
                             None => Err(std::io::ErrorKind::BrokenPipe.into()),
                         };
-                        let mut book = session.book.lock();
                         match written {
-                            Ok(()) => {
-                                let accepted = TurnAccepted {
-                                    runtime_ack_id: runtime_ack_id(
-                                        &session.external_session_id,
-                                        &attempt.intent_key,
-                                    ),
-                                };
-                                book.delivered
-                                    .insert(attempt.intent_key.clone(), accepted.clone());
-                                Ok(accepted)
-                            }
+                            Ok(()) => Ok(session.delivered(&attempt)),
                             Err(error) => {
-                                book.queue.retain(|queued| {
-                                    queued.attempt.intent_key != attempt.intent_key
-                                });
-                                Err(PoolError::Launch(format!("claude: stdin write: {error}")))
+                                session.unqueue(&attempt);
+                                tracing::debug!(%error, "claude stdin write failed");
+                                Err(session.never_took("claude exited").await)
                             }
                         }
                     }
@@ -1083,42 +1150,26 @@ impl RuntimeAdapter for ClaudeCli {
                     SessionTransport::Shim(shim) => {
                         shim.arm();
                         let _stdin_guard = shim.stdin_lock.clone().lock_owned().await;
-                        {
-                            let mut book = session.book.lock();
-                            if let Some(accepted) = book.delivered.get(&attempt.intent_key) {
-                                return Ok(accepted.clone());
+                        match session.enqueue(&attempt) {
+                            Enqueued::Queued => {}
+                            Enqueued::Delivered(accepted) => return Ok(accepted),
+                            Enqueued::Closed(reason) => {
+                                return Err(session.never_took(&reason).await);
                             }
-                            if let Some(reason) = &book.closed {
-                                return Err(PoolError::Launch(format!(
-                                    "claude: session closed: {reason}"
-                                )));
-                            }
-                            book.queue.push_back(Queued {
-                                attempt: attempt.clone(),
-                                cancel_requested: false,
-                                evidence: Evidence::default(),
-                                reported_models: Vec::new(),
-                            });
                         }
                         let sent = shim.send_stdin(attempt.intent_key.clone(), line).await;
-                        let mut book = session.book.lock();
                         match sent {
-                            Ok(_duplicate) => {
-                                let accepted = TurnAccepted {
-                                    runtime_ack_id: runtime_ack_id(
-                                        &session.external_session_id,
-                                        &attempt.intent_key,
-                                    ),
-                                };
-                                book.delivered
-                                    .insert(attempt.intent_key.clone(), accepted.clone());
-                                Ok(accepted)
-                            }
+                            Ok(_duplicate) => Ok(session.delivered(&attempt)),
                             Err(reason) => {
-                                book.queue.retain(|queued| {
-                                    queued.attempt.intent_key != attempt.intent_key
-                                });
-                                Err(PoolError::Launch(format!("claude: {reason}")))
+                                session.unqueue(&attempt);
+                                // The shim acks a write before it reports the exit; a lost link proves nothing.
+                                let mut exited = shim.exited.subscribe();
+                                match wait_shim_exit(&mut exited, LAST_WORDS_TIMEOUT).await {
+                                    Some(ShimExit::Exited { .. }) => {
+                                        Err(session.never_took("claude exited").await)
+                                    }
+                                    _ => Err(PoolError::Launch(format!("claude: {reason}"))),
+                                }
                             }
                         }
                     }
@@ -1258,19 +1309,8 @@ fn build_sandbox_spec(
         .with_extra_env(ENV_CLAUDE_CONFIG_DIR, claude_home.to_string_lossy())
 }
 
-/// Refusals no retry can fix (bad config, missing or unexecutable binary, no containment) vs transient failures.
 fn launch_error(error: ContainmentError) -> PoolError {
-    use std::io::ErrorKind::{NotFound, PermissionDenied};
-    let permanent = match &error {
-        ContainmentError::ContainmentUnavailable { .. } => true,
-        ContainmentError::Io(io) => matches!(io.kind(), NotFound | PermissionDenied),
-        _ => false,
-    };
-    let message = format!("claude: {error}");
-    match permanent {
-        true => PoolError::LaunchRefused(message),
-        false => PoolError::Launch(message),
-    }
+    contained_launch_error("claude", error)
 }
 
 fn launch_args(
@@ -1455,6 +1495,7 @@ fn build_shim_session(
         }),
         io_tasks: Mutex::new(Vec::new()),
         mode,
+        last_words: watch::Sender::default(),
     });
     // Dedicated reader task ensures `ShimReader::next` is never cancelled mid-frame by a `select!`.
     let pump = tokio::spawn(shim_frame_pump(reader, pending_stdin, exited_tx, stream_tx));
@@ -1629,6 +1670,7 @@ async fn read_shim_stream(
                         stderr = %redact_bearers(line),
                         "claude"
                     );
+                    session.note_stderr(line);
                     let safe_seq = safe_ack_seq(
                         max_completed_seq,
                         stdout_pending_start,
@@ -1654,6 +1696,8 @@ async fn read_shim_stream(
             }
         }
     };
+    session.stderr_ended();
+    let reason = session.end_reason(&reason).await;
 
     let unsettled: Vec<_> = {
         let mut book = session.book.lock();
@@ -1767,11 +1811,13 @@ async fn send_interrupt(session: &Session) -> Result<(), PoolError> {
     }
 }
 
-async fn drain_stderr(session: String, stderr: tokio::process::ChildStderr) {
+async fn drain_stderr(session: Arc<Session>, stderr: tokio::process::ChildStderr) {
     let mut lines = BufReader::new(stderr).lines();
     while let Ok(Some(line)) = lines.next_line().await {
-        tracing::debug!(%session, stderr = %redact_bearers(&line), "claude");
+        tracing::debug!(session = %session.external_session_id, stderr = %redact_bearers(&line), "claude");
+        session.note_stderr(&line);
     }
+    session.stderr_ended();
 }
 
 /// Parses claude's stream-json stdout in order, reporting each event for the turn claude is running.
@@ -1793,6 +1839,7 @@ async fn read_stream(
         };
         handle_event(&session, &event, observer.as_deref()).await;
     };
+    let reason = session.end_reason(&reason).await;
     let unsettled: Vec<_> = {
         let mut book = session.book.lock();
         book.closed = Some(reason.clone());
@@ -2478,7 +2525,7 @@ mod tests {
             .await
             .expect("deliver_turn must fail fast instead of hanging")
             .unwrap_err();
-        assert!(matches!(err, PoolError::Launch(_)), "{err:?}");
+        assert!(matches!(err, PoolError::NeverRan(_)), "{err:?}");
         server.abort();
     }
 
@@ -2788,7 +2835,7 @@ mod tests {
         let user = dir.0.join("home");
         let worktree = dir.0.join("w");
         let state_dir = dir.0.join("s");
-        let bin = dir.0.join("bin");
+        let bin = worktree.join("bin");
         for path in [&user, &worktree, &state_dir, &bin] {
             std::fs::create_dir_all(path).unwrap();
         }

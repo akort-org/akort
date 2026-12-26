@@ -99,7 +99,10 @@ impl AgentProcess {
             Some(reason) => PoolError::LaunchRefused(format!(
                 "acp: the agent could not be kept away from the keyring: {reason}"
             )),
-            None => error,
+            None => match error {
+                PoolError::Launch(reason) => PoolError::NeverRan(reason),
+                error => error,
+            },
         }
     }
 

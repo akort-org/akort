@@ -151,6 +151,10 @@ pub enum PoolError {
     BindingMismatch(String),
     #[error("launch refused: {0}")]
     LaunchRefused(String),
+    /// The runtime is gone or shut to us and nothing it was given ever ran: a launch that died on its way, or a turn
+    /// that found its session already over.
+    #[error("{0}")]
+    NeverRan(String),
     #[error("native resume unsupported: {0}")]
     ResumeUnsupported(String),
     /// The runtime permanently refused a delivered turn; retrying the same input cannot succeed.
