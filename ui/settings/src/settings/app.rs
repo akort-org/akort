@@ -112,7 +112,7 @@ fn render_background_card(
     cx: &mut Context<DesktopSession>,
 ) -> Div {
     const ID: &str = "settings-keep-running";
-    let on = mode.keep_running;
+    let on = mode.outlives_window();
     let control = if mode.is_editable() {
         switch(ID, on).on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
             s.set_keep_running(!on, cx);

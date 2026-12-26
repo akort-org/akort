@@ -43,6 +43,11 @@ impl BackgroundMode {
     pub fn is_editable(&self) -> bool {
         self.host != BackgroundHost::External
     }
+
+    /// What really happens when the last window closes, whatever the preference says.
+    pub fn outlives_window(&self) -> bool {
+        self.keep_running || self.host == BackgroundHost::External
+    }
 }
 
 impl DesktopSession {
@@ -77,5 +82,19 @@ impl DesktopSession {
             Some(error.to_owned().into()),
             cx,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_external_akortd_outlives_the_window_whatever_is_saved() {
+        let mut mode = BackgroundMode::new(false);
+        assert!(!mode.outlives_window());
+        mode.host = BackgroundHost::External;
+        assert!(mode.outlives_window());
+        assert!(!mode.is_editable());
     }
 }

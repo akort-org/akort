@@ -138,7 +138,7 @@ pub(super) fn app(
                 "App / Background",
                 section("background"),
             )
-            .value(on_off(background.keep_running))
+            .value(on_off(background.outlives_window()))
             .synonyms("tray taskbar quit close background daemon"),
         );
     }
