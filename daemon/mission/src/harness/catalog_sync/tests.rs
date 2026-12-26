@@ -400,6 +400,10 @@ fn a_partial_answer_adds_to_what_the_account_said_before() {
     let accounts = [("a".to_owned(), some)].into();
     host.install("sable-1", &[model("y", "Y")], Some(&accounts), false);
     assert_eq!(host.models("sable-1"), ["x", "y"]);
+    // It was cut short, so what it left out is unlisted, not refused.
+    assert!(host.takes("a", "z"));
+    assert!(usable::listed_model(&host.0, "a", &route("sable-1", "y")));
+    assert!(!usable::listed_model(&host.0, "a", &route("sable-1", "z")));
     let unknown = [("a".to_owned(), AccountModels::Unknown)].into();
     host.install("sable-1", &[], Some(&unknown), false);
     assert!(host.takes("a", "z"));
@@ -442,21 +446,61 @@ fn a_same_named_model_of_another_host_is_never_overwritten() {
     host.run(|tx| add_models(tx, "quill-1", "other-env", &[model("m", "Theirs")]));
     let theirs = host.0.get::<v1::Model>("quill-1/m").cloned();
     host.list("quill-1", &["m"], true);
-    let own = host.0.get::<v1::Model>("quill-1/m@env").cloned().unwrap();
+    let own = host.0.get::<v1::Model>("quill-1:env/m").cloned().unwrap();
     assert_eq!(own.host_environment_id, "env");
-    assert_eq!(own.r#ref.as_ref().unwrap().id, "quill-1/m@env");
+    assert_eq!(own.r#ref.as_ref().unwrap().id, "quill-1:env/m");
     let before = host.rows();
     host.list("quill-1", &["m"], true);
     assert_eq!(host.rows(), before);
     host.list("quill-1", &["n"], true);
     assert_eq!(host.0.get::<v1::Model>("quill-1/m").cloned(), theirs);
-    assert!(host.0.get::<v1::Model>("quill-1/m@env").is_none());
+    assert!(host.0.get::<v1::Model>("quill-1:env/m").is_none());
     // Their row still needs its cells.
     assert!(
         host.0
             .get::<CapabilityRow>(&capability_row_key("quill-1", "m", "tools"))
             .is_some()
     );
+}
+
+#[test]
+fn a_model_named_like_another_one_on_this_host_keeps_its_own_row() {
+    let mut host = Host::new();
+    let names = ["env/m", "m", "m@env"];
+    host.list("quill-1", &names, true);
+    let before = host.rows();
+    host.list("quill-1", &names, true);
+    assert_eq!(host.rows(), before);
+    assert_eq!(host.models("quill-1"), names);
+}
+
+#[test]
+fn a_new_pin_prefers_the_account_that_listed_the_model() {
+    let mut host = Host::new();
+    for key in ["a-silent", "b-listed"] {
+        host.account(key, "sable-1", Active);
+        host.run(move |tx| {
+            let meta = tx.internal().accounts.get_mut(key).unwrap();
+            meta.pool_key = "pool".into();
+            (meta.aimd_window, meta.aimd_capacity) = (4, 4);
+            Ok(())
+        });
+    }
+    host.answers(&[("a-silent", None), ("b-listed", Some(&["x"]))]);
+    host.run(|tx| {
+        tx.put(v1::Agent {
+            r#ref: Some(tx.make_ref("agents", "agent", 1)),
+            role_key: "implementer".into(),
+            state: Some(v1::AgentState::Waiting as i32),
+            ..Default::default()
+        });
+        tx.internal().agents.entry("agent".into()).or_default();
+        Ok(crate::mission::test_support::try_pin_migrated_route(
+            tx, "agent", None, None,
+        ))
+    });
+    let pin = host.0.get::<v1::Pin>("agent").expect("pinned");
+    assert_eq!(pin.account_key, "b-listed");
 }
 
 #[test]

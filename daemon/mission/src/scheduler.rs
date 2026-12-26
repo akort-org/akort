@@ -163,7 +163,7 @@ fn managed_account_ids(
         .collect())
 }
 
-/// [`admitting_accounts`] without those known not to serve the route's model.
+/// [`admitting_accounts`] without those known not to serve the route's model; those that listed it come first.
 fn route_accounts(
     tx: &Tx,
     in_flight: &InFlight,
@@ -173,6 +173,8 @@ fn route_accounts(
 ) -> Result<Vec<String>, crate::error::Rejection> {
     let mut accounts = admitting_accounts(tx, in_flight, route, leaving, agent_id)?;
     accounts.retain(|key| crate::routing::accounts::usable::may_serve(tx.state(), key, route));
+    accounts
+        .sort_by_key(|key| !crate::routing::accounts::usable::listed_model(tx.state(), key, route));
     Ok(accounts)
 }
 

@@ -29,7 +29,7 @@ pub(super) fn remember_accounts(
             );
             continue;
         };
-        let (keys, mut models) = match answers.map(|answers| answers.get(key)) {
+        let (keys, mut models, partial) = match answers.map(|answers| answers.get(key)) {
             Some(None | Some(AccountModels::Failed)) => continue,
             None | Some(Some(AccountModels::Unknown)) => {
                 if meta.served_models.is_some() {
@@ -37,9 +37,9 @@ pub(super) fn remember_accounts(
                 }
                 continue;
             }
-            Some(Some(AccountModels::Exactly(keys))) => (keys, BTreeMap::new()),
+            Some(Some(AccountModels::Exactly(keys))) => (keys, BTreeMap::new(), false),
             Some(Some(AccountModels::AtLeast(keys))) => {
-                (keys, meta.known_models().cloned().unwrap_or_default())
+                (keys, meta.known_models().cloned().unwrap_or_default(), true)
             }
         };
         let label = |key: &String| named.get(key.as_str()).map(|label| (*label).to_owned());
@@ -48,7 +48,11 @@ pub(super) fn remember_accounts(
                 .filter_map(|key| Some((key.clone(), label(key)?))),
         );
         let endpoint = meta.endpoint.clone();
-        let served = Some(ServedModels { endpoint, models });
+        let served = Some(ServedModels {
+            endpoint,
+            models,
+            partial,
+        });
         if meta.served_models != served {
             changed.push((key.to_owned(), served));
         }
@@ -192,7 +196,7 @@ pub(super) fn model_edits(
     edits
 }
 
-/// `harness/model`, unless another host's row holds that id; the host is then part of ours.
+/// `harness/model`, unless another host's row holds that id; ours is then `harness:host/model`, which no plain id can be.
 fn row_id(
     rows: &BTreeMap<String, v1::Model>,
     host: &str,
@@ -200,7 +204,7 @@ fn row_id(
     model_key: &str,
 ) -> String {
     let plain = format!("{harness_key}/{model_key}");
-    let own = format!("{plain}@{host}");
+    let own = format!("{harness_key}:{host}/{model_key}");
     let foreign = rows
         .get(&plain)
         .is_some_and(|row| !row.host_environment_id.is_empty() && row.host_environment_id != host);

@@ -960,6 +960,9 @@ impl AccountMeta {
 pub struct ServedModels {
     pub endpoint: Option<AccountEndpoint>,
     pub models: BTreeMap<String, String>,
+    /// The list was cut short, so a model missing from it may still be served.
+    #[serde(default)]
+    pub partial: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

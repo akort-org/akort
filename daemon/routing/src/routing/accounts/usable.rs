@@ -32,8 +32,18 @@ pub fn may_serve(state: &DaemonState, account_key: &str, route: &v1::RouteTarget
         return true;
     }
     let meta = state.internal.accounts.get(account_key);
+    let partial = meta
+        .and_then(|meta| meta.served_models.as_ref())
+        .is_some_and(|served| served.partial);
     meta.and_then(|meta| meta.known_models())
-        .is_none_or(|models| models.contains_key(&route.model_key))
+        .is_none_or(|models| partial || models.contains_key(&route.model_key))
+}
+
+/// Whether the account itself listed the route's model.
+pub fn listed_model(state: &DaemonState, account_key: &str, route: &v1::RouteTarget) -> bool {
+    let meta = state.internal.accounts.get(account_key);
+    meta.and_then(|meta| meta.known_models())
+        .is_some_and(|models| models.contains_key(&route.model_key))
 }
 
 /// Stores the harness's usable account count; writes nothing when it is already right.
