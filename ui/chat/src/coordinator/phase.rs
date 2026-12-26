@@ -53,13 +53,9 @@ pub(super) fn conversation_phase(
 pub(super) fn composer_block(
     session: &DesktopSession,
     target: &AgentTarget,
-    standalone_popout: bool,
 ) -> Option<&'static str> {
     if !target.thread_id.is_empty() {
         return None;
-    }
-    if standalone_popout {
-        return Some("This agent is not available");
     }
     Some(match conversation_phase(session, "", false) {
         ConversationPhase::NoThread => "Open a thread to send a message",

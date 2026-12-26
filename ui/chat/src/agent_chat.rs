@@ -17,7 +17,7 @@ pub(crate) mod older_notice;
 pub(crate) mod on_screen;
 pub(crate) mod outgoing_row;
 pub mod overlays;
-pub(crate) mod queue;
+mod queue;
 pub mod rich_text;
 mod row_height;
 pub(crate) mod rows;
@@ -48,7 +48,7 @@ use std::collections::HashMap;
 #[cfg(test)]
 use std::sync::Arc;
 
-use akort_client::{QueueEdit, QueueEntry, StoreSnapshot};
+use akort_client::StoreSnapshot;
 use chrono::DateTime;
 use gpui::{
     AnyElement, App, ClickEvent, Context, FontWeight, Global, InteractiveElement, IntoElement,
@@ -69,7 +69,7 @@ use akort_ui_session::session::{
 
 use header::{agent_route_pill_in_snapshot, render_header};
 use message::{GROUP_GAP, TURN_GAP, TurnScope};
-use queue::{render_queue_strip, render_status_banner};
+use queue::{render_queue_section, render_status_banner};
 use transcript::render_transcript;
 
 const CONTENT_MAX_W: f32 = 760.0;
@@ -184,7 +184,6 @@ pub fn render_agent_chat_for_window(
 
     let transcript = render_transcript(session, target, presentation, compact, bump, window_id, cx);
 
-    let queue_entries = session.snapshot.queue_view(&target.thread_id);
     let pad_x = if compact { 12.0 } else { 18.0 };
     let mut footer_stack = div()
         .flex_none()
@@ -208,8 +207,8 @@ pub fn render_agent_chat_for_window(
         footer_inner = footer_inner.child(banner);
     }
 
-    let queue_strip = (!queue_entries.is_empty())
-        .then(|| render_queue_strip(target, &queue_entries, compact, bump, cx));
+    let queue_strip =
+        render_queue_section(session, target, presentation, window_id, compact, bump, cx);
     footer_inner = footer_inner.child(input::render_composer(
         session,
         target,

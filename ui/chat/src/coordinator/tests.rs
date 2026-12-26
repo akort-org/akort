@@ -30,48 +30,12 @@ fn needs_you_strip_height_is_32px() {
 
 #[test]
 fn coordinator_queue_primary_emphasis_toggles_off_when_inline_agent_open() {
-    assert!(coordinator_queue_is_primary_for(
-        PanelTab::Tree,
-        false,
-        false,
-        false,
-        false,
-    ));
-    assert!(!coordinator_queue_is_primary_for(
-        PanelTab::NeedsYou,
-        false,
-        false,
-        false,
-        false,
-    ));
-    assert!(!coordinator_queue_is_primary_for(
-        PanelTab::Tree,
-        true,
-        false,
-        false,
-        false,
-    ));
-    assert!(!coordinator_queue_is_primary_for(
-        PanelTab::Tree,
-        false,
-        true,
-        false,
-        false,
-    ));
-    assert!(!coordinator_queue_is_primary_for(
-        PanelTab::Tree,
-        false,
-        false,
-        true,
-        false,
-    ));
-    assert!(coordinator_queue_is_primary_for(
-        PanelTab::NeedsYou,
-        true,
-        false,
-        true,
-        true,
-    ));
+    let is_primary = coordinator_queue_is_primary_for;
+    assert!(is_primary(PanelTab::Tree, false, false, false));
+    assert!(!is_primary(PanelTab::NeedsYou, false, false, false));
+    assert!(!is_primary(PanelTab::Tree, true, false, false));
+    assert!(!is_primary(PanelTab::Tree, false, true, false));
+    assert!(!is_primary(PanelTab::Tree, false, false, true));
 }
 
 #[gpui::test]

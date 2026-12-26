@@ -213,7 +213,7 @@ fn render_staged_chip(
         .into_any_element()
 }
 
-pub(super) fn render_staged_strip(
+pub(crate) fn render_staged_strip(
     target: &AgentTarget,
     entries: &[StagedComposerAttachment],
     reading: &[ReadingAttachment],

@@ -213,7 +213,7 @@ pub(crate) fn worker_card(card: WorkerCard, bump: f32) -> Stateful<Div> {
     }
 }
 
-pub(super) fn render_spawn_item(
+pub(crate) fn render_spawn_item(
     session: &DesktopSession,
     notice: &v1::SpawnNotice,
     item_key: &str,

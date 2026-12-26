@@ -16,9 +16,9 @@ use std::sync::Arc;
 
 use akort_client::StoreSnapshot;
 use gpui::{
-    AnyElement, App, ClickEvent, Context, Entity, EntityId, FocusHandle, Focusable as _,
-    FontWeight, Global, InteractiveElement, IntoElement, KeyDownEvent, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Subscription, div, px,
+    AnyElement, App, ClickEvent, Context, Entity, FocusHandle, Focusable as _, FontWeight, Global,
+    InteractiveElement, IntoElement, ParentElement, SharedString, StatefulInteractiveElement,
+    Styled, div, px,
 };
 
 use crate::agent_chat::message::{AuthorIdentity, GROUP_GAP, TURN_GAP, TurnScope};
@@ -27,16 +27,15 @@ use crate::v1;
 use akort_ui_kit::components;
 use akort_ui_kit::layout::{LayoutMode, LayoutRects, Rect};
 use akort_ui_kit::surface::{local, placed};
-use akort_ui_kit::text_input::{self, TextInput, TextInputConfig, TextInputEvent};
+use akort_ui_kit::text_input::{self, TextInputConfig};
 use akort_ui_kit::theme::{self, AgentState};
-use akort_ui_session::composer::inputs::CoordinatorInputs;
 use akort_ui_session::session::{AgentTarget, DesktopSession, PanelTab, resolve_agent_route_view};
 
 pub(crate) use batches::batch_progress_label;
 use batches::{render_batch_divider, render_folded_wave, render_needs_you_strip};
 use composer::render_composer;
 use jump_strip::render_jump_strip;
-use queue::{QueueEditing, render_queue_section};
+use queue::render_queue_section;
 use transcript_row::ThreadScope;
 use workers::{render_spawn_card, render_worker_group};
 
@@ -68,7 +67,6 @@ pub struct CoordinatorUiState {
     pub expanded_waves: HashSet<String>,
     pub queue_editor_open: bool,
     pub jump_filter: JumpFilter,
-    pub(crate) editing_queue_item: Option<QueueEditing>,
 }
 
 impl CoordinatorUiState {
@@ -82,9 +80,6 @@ impl CoordinatorUiState {
 #[derive(Default)]
 struct CoordinatorComposerState {
     focus_handle: Option<FocusHandle>,
-    subscriptions: HashMap<String, (EntityId, String, Subscription)>,
-    queue_edit_subs: HashMap<String, (EntityId, Subscription)>,
-    editing_queue_fallback: Option<QueueEditing>,
 }
 
 impl Global for CoordinatorComposerState {}
@@ -151,14 +146,11 @@ pub fn render_coordinator_with_state(
     let expanded_waves = ui
         .map(|u| u.read(cx).expanded_waves.clone())
         .unwrap_or_default();
-    let queue_editor_open =
-        session.queue_editor_open || ui.is_some_and(|u| u.read(cx).queue_editor_open);
 
     let root_id = session.coordinator_agent_id().unwrap_or_default();
     let root_agent = session.agent(&root_id);
     let thread_id = session.coordinator_thread_id().unwrap_or_default();
     let composer_target = resolve_composer_target(session, &root_id);
-    let queue_entries = session.snapshot.queue_view(&composer_target.thread_id);
 
     let jump = render_jump_strip(session, layout, root_agent, jump_filter, ui, cx);
     let reading = render_reading_area(
@@ -170,18 +162,8 @@ pub fn render_coordinator_with_state(
         ui,
         cx,
     );
-    let queue_strip = (!queue_entries.is_empty()).then(|| {
-        render_queue_section(
-            session,
-            &composer_target,
-            &queue_entries,
-            queue_editor_open,
-            ui,
-            bump,
-            cx,
-        )
-    });
-    let composer = render_composer(session, layout, &composer_target, false, queue_strip, cx);
+    let queue_strip = render_queue_section(session, &composer_target, ui, bump, cx);
+    let composer = render_composer(session, layout, &composer_target, queue_strip, cx);
 
     let jump_local = local(layout.jump_strip, frame);
     let body_rect = Rect::new(

@@ -8,6 +8,7 @@ use crate::chat_view::{
     ChatModel, ChatRows, ChatStyle, ChatView, RowId, RowScope, follow_citation, load_ahead,
     render_search,
 };
+use crate::thread_chat::row::{RowContext, RowSurface};
 
 /// Consecutive tools or workers sit together; everything else gets the full turn gap.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -64,13 +65,14 @@ struct ChatScope {
 }
 
 impl ChatScope {
-    fn turns<'a>(&'a self, session: &'a DesktopSession) -> TurnScope<'a> {
-        TurnScope {
-            target: Some(&self.target),
-            agent: session.agent(&self.target.agent_id),
+    fn row<'a>(&'a self, session: &'a DesktopSession) -> RowContext<'a> {
+        RowContext {
+            session,
+            surface: RowSurface::Agent(&self.target),
             thread_id: &self.target.thread_id,
             window_id: self.window_id,
             view: &self.view,
+            bump: self.bump,
         }
     }
 
@@ -92,7 +94,7 @@ impl ChatScope {
                     tracing::error!(%request_id, "a sent message left the session before its row");
                     return None;
                 };
-                let turns = self.turns(session);
+                let turns = self.row(session).turns();
                 let row = outgoing_row::render_outgoing_row(session, message, turns, self.bump, cx);
                 Some(column(div().child(row)))
             }
@@ -103,89 +105,15 @@ impl ChatScope {
             }
             RowId::Item(key) => {
                 let item = scope.rows.window().row(scope.row.item?)?;
-                let row = self.render_item(session, item, key, cx)?;
-                let highlighted = cx
-                    .try_global::<citations::TranscriptCitationUiState>()
-                    .is_some_and(|ui| ui.is_highlighted(&self.target.thread_id, key));
-                let row = if highlighted {
-                    div()
-                        .rounded(px(theme::radius::INPUT))
-                        .bg(theme::ACCENT.alpha(0.10))
-                        .border_1()
-                        .border_color(theme::ACCENT)
-                        .p(px(6.0))
-                        .child(row)
-                } else {
-                    div().child(row)
-                };
-                Some(column(
-                    row.debug_selector(|| format!("agent-chat-row-{key}")),
-                ))
+                let row = self.row(session).render_item(key, item, None, cx)?;
+                let row = div().child(row);
+                let row = row.debug_selector(|| format!("agent-chat-row-{key}"));
+                Some(column(row))
             }
             RowId::Batch(_) | RowId::Worker(_) | RowId::MoreWorkers(_) | RowId::RouteSwitch(_) => {
                 tracing::error!(row = ?scope.row.id, "an agent chat has no rows of this kind");
                 None
             }
-        }
-    }
-
-    fn render_item(
-        &self,
-        session: &DesktopSession,
-        item: &v1::TranscriptItem,
-        key: &str,
-        cx: &mut Context<DesktopSession>,
-    ) -> Option<AnyElement> {
-        let (target, bump) = (&self.target, self.bump);
-        let time = format_timestamp(item.occurred_at.as_ref().map(|t| (t.seconds, t.nanos)));
-        let body = item.body.as_ref().map(|body| match body {
-            v1::transcript_item::Body::Text(seg) => message::render_text_turn(
-                session,
-                self.turns(session),
-                seg,
-                &item.citations,
-                key,
-                &time,
-                bump,
-                cx,
-            ),
-            v1::transcript_item::Body::Tool(tool) => rows::render_tool_item(tool, &time, bump),
-            v1::transcript_item::Body::Spawn(notice) => {
-                rows::render_spawn_item(session, notice, key, bump, cx)
-            }
-            v1::transcript_item::Body::Approval(notice) => {
-                rows::render_approval_item(session, notice, &time, key, bump, cx)
-            }
-            v1::transcript_item::Body::Marker(notice) => rows::render_marker_item(notice, bump),
-            v1::transcript_item::Body::Evidence(evidence_ref) => {
-                rows::render_evidence_item(evidence_ref, &time, bump)
-            }
-            v1::transcript_item::Body::Handoff(notice) => {
-                render_handoff_divider(session, &target.agent_id, key, notice, &time, bump, cx)
-            }
-        });
-        let attachments = media::render_item_attachments_for_window(
-            session,
-            target,
-            item,
-            key,
-            bump,
-            self.window_id,
-            cx,
-        );
-        match (body, attachments) {
-            (Some(body), Some(attachments)) => Some(
-                div()
-                    .flex()
-                    .flex_col()
-                    .w_full()
-                    .min_w_0()
-                    .gap(px(6.0))
-                    .child(body)
-                    .child(attachments)
-                    .into_any_element(),
-            ),
-            (body, attachments) => body.or(attachments),
         }
     }
 }

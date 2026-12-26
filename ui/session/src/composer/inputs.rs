@@ -1,37 +1,39 @@
 //! The text inputs mounted for each thread's draft, in agent chats and in the Coordinator.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
-use gpui::{App, Entity, EntityId, Global, Subscription, Window, WindowId};
+use gpui::{App, Entity, Global, Subscription, Window, WindowId};
 
 use super::attachments::{ComposerAttachmentsState, cancel_uploads_for_thread};
 use super::draft_quotes;
 use crate::session::AgentPresentation;
 use akort_ui_kit::text_input::{self, TextInput};
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+/// The surface a composer is mounted on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[doc(hidden)]
-pub struct ComposerKey {
-    #[doc(hidden)]
-    pub presentation: AgentPresentation,
-    #[doc(hidden)]
-    pub draft_key: String,
-    #[doc(hidden)]
-    pub thread_id: String,
+pub enum ComposerMount {
+    Agent(AgentPresentation),
+    Coordinator,
 }
 
+struct MountedComposer {
+    mount: ComposerMount,
+    thread_id: String,
+    input: Entity<TextInput>,
+    /// The draft the input shows; `None` makes the next render write it again.
+    shown_draft: Option<String>,
+    /// Belongs to `input` and `thread_id`; dropped when either changes.
+    subscription: Option<Subscription>,
+}
+
+/// Every mounted composer by draft key.
 #[derive(Default)]
-#[doc(hidden)]
-pub struct AgentChatInputState {
-    #[doc(hidden)]
-    pub inputs: HashMap<ComposerKey, Entity<TextInput>>,
-    #[doc(hidden)]
-    pub subscriptions: HashMap<String, (EntityId, Subscription)>,
-    #[doc(hidden)]
-    pub last_synced_drafts: HashMap<String, String>,
+struct ComposerInputs {
+    mounted: HashMap<String, MountedComposer>,
 }
 
-impl Global for AgentChatInputState {}
+impl Global for ComposerInputs {}
 
 #[doc(hidden)]
 pub fn composer_draft_key(
@@ -49,59 +51,155 @@ pub fn composer_draft_key(
     }
 }
 
-pub fn is_any_composer_focused(window: &Window, cx: &App) -> bool {
-    cx.try_global::<AgentChatInputState>().is_some_and(|state| {
-        state
-            .inputs
-            .values()
-            .any(|entity| entity.read(cx).is_focused(window))
-    })
+fn mounted(cx: &App) -> impl Iterator<Item = &MountedComposer> {
+    cx.try_global::<ComposerInputs>()
+        .into_iter()
+        .flat_map(|state| state.mounted.values())
 }
 
-pub fn is_any_composer_selecting(window: &Window, cx: &App) -> bool {
-    cx.try_global::<AgentChatInputState>().is_some_and(|state| {
-        state.inputs.values().any(|entity| {
-            let ti = entity.read(cx);
-            ti.is_focused(window) && !ti.selected_range().is_empty()
-        })
-    })
+fn agent_composers(cx: &App) -> impl Iterator<Item = &MountedComposer> {
+    mounted(cx).filter(|composer| matches!(composer.mount, ComposerMount::Agent(_)))
 }
 
-pub fn focus_composer_for_thread(thread_id: &str, window: &mut Window, cx: &mut App) -> bool {
-    let input = cx.try_global::<AgentChatInputState>().and_then(|state| {
-        state
-            .inputs
-            .iter()
-            .find(|(k, _)| k.thread_id == thread_id)
-            .map(|(_, entity)| entity.clone())
-    });
-    if let Some(input) = input {
-        input.update(cx, |ti, cx| ti.focus(window, cx));
-        return true;
+/// Records what `draft_key` shows. One inline agent is open at a time, so mounting it drops the others.
+#[doc(hidden)]
+pub fn mount_composer(
+    mount: ComposerMount,
+    draft_key: &str,
+    thread_id: &str,
+    input: &Entity<TextInput>,
+    cx: &mut App,
+) {
+    let state = cx.default_global::<ComposerInputs>();
+    let mut left_threads = Vec::new();
+    match state.mounted.get_mut(draft_key) {
+        Some(composer) if composer.input == *input => {
+            if composer.thread_id != thread_id {
+                let left = std::mem::replace(&mut composer.thread_id, thread_id.to_owned());
+                composer.subscription = None;
+                left_threads.push(left);
+            }
+        }
+        _ => {
+            let composer = MountedComposer {
+                mount,
+                thread_id: thread_id.to_owned(),
+                input: input.clone(),
+                shown_draft: None,
+                subscription: None,
+            };
+            let replaced = state.mounted.insert(draft_key.to_owned(), composer);
+            left_threads.extend(replaced.map(|composer| composer.thread_id));
+        }
     }
-    false
+    if mount != ComposerMount::Agent(AgentPresentation::Inline) {
+        return;
+    }
+    left_threads.extend(unmount(cx, |key, composer| {
+        composer.mount == mount && key != draft_key
+    }));
+    cancel_unmounted_uploads(left_threads, cx);
+}
+
+/// Removes the matching composers and returns their threads.
+fn unmount(cx: &mut App, is_stale: impl Fn(&str, &MountedComposer) -> bool) -> Vec<String> {
+    if !cx.has_global::<ComposerInputs>() {
+        return Vec::new();
+    }
+    cx.global_mut::<ComposerInputs>()
+        .mounted
+        .extract_if(|key, composer| is_stale(key, composer))
+        .map(|(_, composer)| composer.thread_id)
+        .collect()
+}
+
+/// Cancels the uploads of those `threads` that no composer shows any more, the Coordinator's included.
+fn cancel_unmounted_uploads(mut threads: Vec<String>, cx: &mut App) {
+    threads.retain(|thread_id| mounted(cx).all(|composer| composer.thread_id != *thread_id));
+    for thread_id in threads {
+        cancel_uploads_for_thread(&thread_id, cx);
+    }
+}
+
+/// Writes `draft` into the input, unless it is the draft the input already shows.
+#[doc(hidden)]
+pub fn sync_draft(draft_key: &str, draft: String, cx: &mut App) {
+    let state = cx.default_global::<ComposerInputs>();
+    let Some(composer) = state.mounted.get_mut(draft_key) else {
+        return;
+    };
+    if composer.shown_draft.as_ref() == Some(&draft) {
+        return;
+    }
+    let input = composer.input.clone();
+    let (_, body) = draft_quotes::split_draft(&draft);
+    composer.shown_draft = Some(draft);
+    input.update(cx, |ti, cx| ti.sync_external(&body, cx));
+}
+
+/// Notes the draft an edit left in the input; `None` when the input must be written again.
+#[doc(hidden)]
+pub fn set_shown_draft(draft_key: &str, draft: Option<String>, cx: &mut App) {
+    let state = cx.default_global::<ComposerInputs>();
+    if let Some(composer) = state.mounted.get_mut(draft_key) {
+        composer.shown_draft = draft;
+    }
+}
+
+#[doc(hidden)]
+pub fn needs_subscription(draft_key: &str, cx: &App) -> bool {
+    cx.try_global::<ComposerInputs>()
+        .and_then(|state| state.mounted.get(draft_key))
+        .is_some_and(|composer| composer.subscription.is_none())
+}
+
+#[doc(hidden)]
+pub fn set_subscription(draft_key: &str, subscription: Subscription, cx: &mut App) {
+    let state = cx.default_global::<ComposerInputs>();
+    if let Some(composer) = state.mounted.get_mut(draft_key) {
+        composer.subscription = Some(subscription);
+    }
+}
+
+/// Whether an agent chat's composer has the focus; the Coordinator's does not count.
+pub fn is_any_composer_focused(window: &Window, cx: &App) -> bool {
+    agent_composers(cx).any(|composer| composer.input.read(cx).is_focused(window))
+}
+
+/// Whether text is selected in the focused composer of an agent chat.
+pub fn is_any_composer_selecting(window: &Window, cx: &App) -> bool {
+    agent_composers(cx).any(|composer| {
+        let ti = composer.input.read(cx);
+        ti.is_focused(window) && !ti.selected_range().is_empty()
+    })
+}
+
+/// Focuses the agent chat that shows `thread_id`; `false` when none does.
+pub fn focus_composer_for_thread(thread_id: &str, window: &mut Window, cx: &mut App) -> bool {
+    let input = agent_composers(cx)
+        .find(|composer| composer.thread_id == thread_id)
+        .map(|composer| composer.input.clone());
+    let Some(input) = input else {
+        return false;
+    };
+    input.update(cx, |ti, cx| ti.focus(window, cx));
+    true
 }
 
 /// Empties the mounted inputs of a thread whose sent `draft` was just cleared.
 pub(crate) fn clear_composer_inputs(thread_id: &str, draft: &str, cx: &mut App) {
     let targets: Vec<(String, Entity<TextInput>)> = cx
-        .try_global::<AgentChatInputState>()
-        .map(|state| {
-            state
-                .inputs
-                .iter()
-                .filter(|(k, _)| k.thread_id == thread_id)
-                .map(|(k, e)| (k.draft_key.clone(), e.clone()))
-                .collect()
-        })
-        .unwrap_or_default();
+        .try_global::<ComposerInputs>()
+        .into_iter()
+        .flat_map(|state| &state.mounted)
+        .filter(|(_, composer)| composer.thread_id == thread_id)
+        .map(|(key, composer)| (key.clone(), composer.input.clone()))
+        .collect();
     let (_, expected_body) = draft_quotes::split_draft(draft);
-    for (draft_key, entity) in targets {
-        if entity.read(cx).text() == expected_body {
-            entity.update(cx, |ti, cx| ti.clear(cx));
-            cx.default_global::<AgentChatInputState>()
-                .last_synced_drafts
-                .insert(draft_key, String::new());
+    for (draft_key, input) in targets {
+        if input.read(cx).text() == expected_body {
+            input.update(cx, |ti, cx| ti.clear(cx));
+            set_shown_draft(&draft_key, Some(String::new()), cx);
         }
     }
 }
@@ -111,86 +209,24 @@ pub fn prune_unmounted_composers(
     active_thread_id: Option<&str>,
     cx: &mut App,
 ) {
-    let stale_keys: Vec<ComposerKey> = cx
-        .try_global::<AgentChatInputState>()
-        .map(|state| {
-            state
-                .inputs
-                .keys()
-                .filter(|key| {
-                    key.presentation == presentation
-                        && active_thread_id != Some(key.thread_id.as_str())
-                })
-                .cloned()
-                .collect()
-        })
-        .unwrap_or_default();
-    if !stale_keys.is_empty() {
-        let state = cx.global_mut::<AgentChatInputState>();
-        for key in &stale_keys {
-            state.inputs.remove(key);
-            state.subscriptions.remove(&key.draft_key);
-            state.last_synced_drafts.remove(&key.draft_key);
-        }
-        if presentation == AgentPresentation::Inline && active_thread_id.is_none() {
-            text_input::prune_text_inputs("agent-composer:inline:", None, cx);
-        }
+    let removed = unmount(cx, |_, composer| {
+        composer.mount == ComposerMount::Agent(presentation)
+            && active_thread_id != Some(composer.thread_id.as_str())
+    });
+    if !removed.is_empty()
+        && presentation == AgentPresentation::Inline
+        && active_thread_id.is_none()
+    {
+        text_input::prune_text_inputs("agent-composer:inline:", None, cx);
     }
-    let mounted_threads: HashSet<String> = cx
-        .try_global::<AgentChatInputState>()
-        .map(|state| state.inputs.keys().map(|k| k.thread_id.clone()).collect())
-        .unwrap_or_default();
-    let stale_upload_threads: Vec<String> = cx
+    let uploading: Vec<String> = cx
         .try_global::<ComposerAttachmentsState>()
-        .map(|state| {
-            state
-                .active_uploads
-                .keys()
-                .filter(|tid| {
-                    active_thread_id != Some(tid.as_str())
-                        && !mounted_threads.contains(tid.as_str())
-                })
-                .cloned()
-                .collect()
-        })
-        .unwrap_or_default();
-    for tid in stale_upload_threads {
-        cancel_uploads_for_thread(&tid, cx);
-    }
-}
-
-/// The Coordinator's mounted inputs by draft key, each with its thread, and the draft each one shows.
-#[derive(Default)]
-#[doc(hidden)]
-pub struct CoordinatorInputs {
-    pub inputs: HashMap<String, (String, Entity<TextInput>)>,
-    pub last_synced_drafts: HashMap<String, String>,
-}
-
-impl Global for CoordinatorInputs {}
-
-/// Empties the mounted inputs of a thread whose sent `draft` was just cleared.
-pub(crate) fn clear_coordinator_inputs(thread_id: &str, draft: &str, cx: &mut App) {
-    let targets: Vec<(String, Entity<TextInput>)> = cx
-        .try_global::<CoordinatorInputs>()
-        .map(|state| {
-            state
-                .inputs
-                .iter()
-                .filter(|(_, (tid, _))| tid == thread_id)
-                .map(|(k, (_, e))| (k.clone(), e.clone()))
-                .collect()
-        })
-        .unwrap_or_default();
-    let (_, expected_body) = draft_quotes::split_draft(draft);
-    for (draft_key, entity) in targets {
-        if entity.read(cx).text() == expected_body {
-            entity.update(cx, |ti, cx| ti.clear(cx));
-            cx.default_global::<CoordinatorInputs>()
-                .last_synced_drafts
-                .insert(draft_key, String::new());
-        }
-    }
+        .into_iter()
+        .flat_map(|state| state.active_uploads.keys())
+        .filter(|thread_id| active_thread_id != Some(thread_id.as_str()))
+        .cloned()
+        .collect();
+    cancel_unmounted_uploads(uploading, cx);
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -202,37 +238,22 @@ pub fn focus_handle_for_test(
 ) -> gpui::FocusHandle {
     use akort_ui_kit::text_input::TextInputConfig;
     use gpui::Focusable as _;
-    if let Some(existing) = cx.try_global::<AgentChatInputState>().and_then(|state| {
-        state
-            .inputs
-            .iter()
-            .find(|(k, _)| k.presentation == presentation && k.thread_id == thread_id)
-            .map(|(_, entity)| entity.focus_handle(cx))
-    }) {
-        return existing;
+    let mount = ComposerMount::Agent(presentation);
+    if let Some(existing) =
+        mounted(cx).find(|composer| composer.mount == mount && composer.thread_id == thread_id)
+    {
+        return existing.input.focus_handle(cx);
     }
     let draft_key = composer_draft_key(presentation, None, thread_id);
-    let entity = text_input::input_for(&draft_key, TextInputConfig::composer("Message…"), cx);
-    let handle = entity.focus_handle(cx);
-    cx.default_global::<AgentChatInputState>().inputs.insert(
-        ComposerKey {
-            presentation,
-            draft_key,
-            thread_id: thread_id.to_owned(),
-        },
-        entity,
-    );
-    handle
+    let input = text_input::input_for(&draft_key, TextInputConfig::composer("Message…"), cx);
+    mount_composer(mount, &draft_key, thread_id, &input, cx);
+    input.focus_handle(cx)
 }
 
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub fn tracked_composer_count_for_test(presentation: AgentPresentation, cx: &App) -> usize {
-    cx.try_global::<AgentChatInputState>().map_or(0, |state| {
-        state
-            .inputs
-            .keys()
-            .filter(|k| k.presentation == presentation)
-            .count()
-    })
+    mounted(cx)
+        .filter(|composer| composer.mount == ComposerMount::Agent(presentation))
+        .count()
 }
