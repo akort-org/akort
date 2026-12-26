@@ -17,8 +17,9 @@ use akort_providers::pool::{
     TerminateOutcome,
 };
 use akort_providers::provider::{
-    AuthImport, BrowserLogin, EndpointProvider, IdentityExtractor, Lifecycle, Provider,
-    ProviderUnavailable, RuntimeWiring,
+    AuthImport, BrowserLogin, DiscoveryError, DiscoveryRequest, EndpointProvider,
+    IdentityExtractor, Lifecycle, ModelCatalog, ModelListing, Provider, ProviderUnavailable,
+    RuntimeWiring,
 };
 use akort_providers::registry::ProviderRegistry;
 
@@ -105,6 +106,21 @@ impl Provider for FakeProvider {
     }
     fn held(&self) -> Option<&str> {
         self.held.as_deref()
+    }
+    fn models(&self) -> &dyn ModelCatalog {
+        self
+    }
+}
+
+impl ModelCatalog for FakeProvider {
+    fn preferred(&self) -> &'static [&'static str] {
+        &[]
+    }
+    fn discover<'a>(
+        &'a self,
+        _: &'a DiscoveryRequest,
+    ) -> Io<'a, Result<ModelListing, DiscoveryError>> {
+        Box::pin(async { Err(DiscoveryError("the fake lists no models".into())) })
     }
 }
 

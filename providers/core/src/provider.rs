@@ -12,7 +12,9 @@ use akort_daemon_kernel::login_files::{
     CandidateFolder, LocalLoginCommand, LoginConflict, LoginFiles, LoginLayout, LoginStyle,
     SideFile,
 };
-use akort_daemon_kernel::provider_catalog::{EndpointRules, HomeContract, ProviderMeta};
+use akort_daemon_kernel::provider_catalog::{
+    DiscoveredModel, EndpointRules, HomeContract, ProviderMeta,
+};
 use akort_daemon_kernel::session::{PoolError, SessionBinding, SessionKey};
 use akort_daemon_kernel::state::AccountEndpoint;
 use akort_proto::upstream_identity::UpstreamIdentity;
@@ -32,7 +34,57 @@ pub trait Provider: Send + Sync + 'static {
     fn lifecycle(&self) -> Option<&dyn Lifecycle>;
     /// Why this machine cannot use the provider's accounts, in words for the owner; `None` when it can.
     fn held(&self) -> Option<&str>;
+    fn models(&self) -> &dyn ModelCatalog;
 }
+
+pub trait ModelCatalog: Send + Sync {
+    /// Models safe to pick unasked, best first; never a scarce or top-price one.
+    fn preferred(&self) -> &'static [&'static str];
+    fn discover<'a>(
+        &'a self,
+        request: &'a DiscoveryRequest,
+    ) -> Io<'a, Result<ModelListing, DiscoveryError>>;
+}
+
+#[derive(Clone)]
+pub struct DiscoveryAccount {
+    pub account_key: String,
+    pub endpoint: Option<AccountEndpoint>,
+    pub home: Option<PathBuf>,
+}
+
+#[derive(Clone)]
+pub struct DiscoveryRequest {
+    pub host: Arc<dyn ProcessHost>,
+    /// Usable accounts only.
+    pub accounts: Vec<DiscoveryAccount>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelListing {
+    pub models: Vec<DiscoveredModel>,
+    /// Per problem, why the list may be incomplete; the caller warns with it and does not prune.
+    pub degraded: Vec<String>,
+}
+
+impl ModelListing {
+    /// A complete listing of `(model_key, label)` rows.
+    pub fn from_table(table: &[(&str, &str)]) -> Self {
+        let model = |&(model_key, label): &(&str, &str)| DiscoveredModel {
+            model_key: model_key.to_owned(),
+            label: label.to_owned(),
+        };
+        Self {
+            models: table.iter().map(model).collect(),
+            degraded: Vec::new(),
+        }
+    }
+}
+
+/// No models at all; never quotes secrets or endpoint addresses.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{0}")]
+pub struct DiscoveryError(pub String);
 
 /// Describes a login that can be copied from a folder; the account engine does the copying.
 pub trait AuthImport: Send + Sync {

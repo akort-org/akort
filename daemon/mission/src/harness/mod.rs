@@ -703,11 +703,7 @@ pub fn project_capabilities(tx: &mut Tx, harness_key: &str) {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DiscoveredModel {
-    pub model_key: String,
-    pub label: String,
-}
+pub use akort_daemon_kernel::provider_catalog::DiscoveredModel;
 
 pub trait ModelDiscovery: Send + Sync {
     fn discover(

@@ -57,6 +57,7 @@ use akort_providers::pool::{
     TurnReconcile, TurnRequest, in_process_launch,
 };
 
+mod models;
 pub mod provider;
 mod route;
 

@@ -38,6 +38,8 @@ pub(in crate::bound) fn entry(key: &'static str) -> CatalogEntry {
         capabilities: ProviderCapabilities::from_hooks(true, true, true, false, true),
         home: HomeContract::None,
         endpoint: None,
+        held: None,
+        preferred_models: &[],
     }
 }
 

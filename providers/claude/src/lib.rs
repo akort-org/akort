@@ -1,5 +1,6 @@
 //! Official `claude` CLI: one contained `claude -p` stream-json subprocess per session, never PID-adopted.
 
+mod models;
 pub mod provider;
 
 #[cfg(unix)]

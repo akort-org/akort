@@ -10,9 +10,10 @@ use akort_providers::Observed;
 use akort_providers::pool::RuntimeAdapter;
 use akort_providers::provider::{
     AuthImport, BrowserLogin, EndpointProvider, EndpointSource, IdentityExtractor, Lifecycle,
-    Provider, ProviderSettings, RuntimeWiring,
+    ModelCatalog, Provider, ProviderSettings, RuntimeWiring,
 };
 
+use crate::models::LocalV1Models;
 use crate::{LocalOpenAiV1, LocalV1Config};
 
 pub static META: ProviderMeta = ProviderMeta {
@@ -145,6 +146,10 @@ impl Provider for LocalV1Provider {
 
     fn held(&self) -> Option<&str> {
         None
+    }
+
+    fn models(&self) -> &dyn ModelCatalog {
+        &LocalV1Models
     }
 }
 

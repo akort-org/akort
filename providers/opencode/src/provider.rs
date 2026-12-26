@@ -10,10 +10,11 @@ use akort_proto::v1::CapabilitySupport::{Partial as P, Supported as S};
 use akort_providers::Observed;
 use akort_providers::pool::RuntimeAdapter;
 use akort_providers::provider::{
-    AuthImport, BrowserLogin, EndpointProvider, IdentityExtractor, Lifecycle, Provider,
-    ProviderSettings, RuntimeWiring,
+    AuthImport, BrowserLogin, EndpointProvider, IdentityExtractor, Lifecycle, ModelCatalog,
+    Provider, ProviderSettings, RuntimeWiring,
 };
 
+use crate::models::OpenCodeModels;
 use crate::{OpenCodeConfig, OpenCodeServe};
 
 pub static META: ProviderMeta = ProviderMeta {
@@ -122,6 +123,10 @@ impl Provider for OpenCodeProvider {
 
     fn held(&self) -> Option<&str> {
         None
+    }
+
+    fn models(&self) -> &dyn ModelCatalog {
+        &OpenCodeModels
     }
 }
 

@@ -1,5 +1,6 @@
 //! `codex app-server`: one bubblewrap-contained host per (account, agent), driven over its WebSocket-over-UDS control socket.
 
+mod models;
 pub mod provider;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};

@@ -10,6 +10,7 @@ mod identity;
 mod isolation;
 mod lifecycle;
 mod login;
+mod models;
 pub mod provider;
 #[cfg(all(test, unix))]
 mod test_support;

@@ -11,8 +11,8 @@ use akort_proto::v1::CapabilitySupport::{Partial as P, Supported as S};
 use akort_providers::Observed;
 use akort_providers::pool::RuntimeAdapter;
 use akort_providers::provider::{
-    AuthImport, BrowserLogin, EndpointProvider, IdentityExtractor, Lifecycle, Provider,
-    ProviderSettings, ProviderUnavailable, RuntimeWiring,
+    AuthImport, BrowserLogin, EndpointProvider, IdentityExtractor, Lifecycle, ModelCatalog,
+    Provider, ProviderSettings, ProviderUnavailable, RuntimeWiring,
 };
 
 use crate::account_home::{LaunchPlace, ManagedLaunch};
@@ -22,6 +22,7 @@ use crate::host_files::HostRoot;
 use crate::isolation::KeyringIsolation;
 use crate::lifecycle::AbandonedHosts;
 use crate::login::{APP_DATA, LoginAccount, TRACES};
+use crate::models::AntigravityModels;
 use crate::{AcpConfig, AcpRuntime};
 
 const HOME_FLAG: &str = "--gemini-dir";
@@ -153,6 +154,10 @@ impl Provider for AntigravityProvider {
 
     fn held(&self) -> Option<&str> {
         self.launch.keyring.held()
+    }
+
+    fn models(&self) -> &dyn ModelCatalog {
+        &AntigravityModels
     }
 }
 

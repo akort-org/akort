@@ -15,10 +15,11 @@ use akort_providers::Observed;
 use akort_providers::cli_login::CliLogin;
 use akort_providers::pool::RuntimeAdapter;
 use akort_providers::provider::{
-    AuthImport, BrowserLogin, EndpointProvider, IdentityExtractor, Lifecycle, Provider,
-    ProviderSettings, RuntimeWiring,
+    AuthImport, BrowserLogin, EndpointProvider, IdentityExtractor, Lifecycle, ModelCatalog,
+    Provider, ProviderSettings, RuntimeWiring,
 };
 
+use crate::models::ClaudeModels;
 use crate::{ClaudeCli, ClaudeConfig, ENV_CLAUDE_CONFIG_DIR};
 
 #[path = "identity.rs"]
@@ -186,6 +187,10 @@ impl Provider for ClaudeProvider {
 
     fn held(&self) -> Option<&str> {
         None
+    }
+
+    fn models(&self) -> &dyn ModelCatalog {
+        &ClaudeModels
     }
 }
 

@@ -136,6 +136,16 @@ pub struct CatalogEntry {
     pub capabilities: ProviderCapabilities,
     pub home: HomeContract,
     pub endpoint: Option<EndpointRules>,
+    /// Why this machine cannot use the provider's accounts; `None` when it can.
+    pub held: Option<String>,
+    /// Model keys safe to pick unasked, best first.
+    pub preferred_models: &'static [&'static str],
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveredModel {
+    pub model_key: String,
+    pub label: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -222,6 +232,8 @@ mod tests {
             capabilities: ProviderCapabilities::from_hooks(false, false, false, false, false),
             home: HomeContract::None,
             endpoint: None,
+            held: None,
+            preferred_models: &[],
         }
     }
 
