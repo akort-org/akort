@@ -2,9 +2,12 @@
 //! `akort-desktop`: parses flags, starts or attaches to the local `akortd`, builds one backend and store, then
 //! opens the GPUI main window (and optionally captures it).
 
+mod background_pref;
 mod capture;
 mod cli;
 mod handoff;
+mod presence;
+mod quit_fence;
 mod storage;
 mod supervisor;
 mod theme_pref;
@@ -14,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use akort_client::{
     AkortStore, BackendMode, ClientError, ConnectedClient, DeviceScope, DeviceStorage,
@@ -29,8 +32,12 @@ use gpui::{
     point, px, size,
 };
 
+use crate::presence::PresenceEvent;
+use crate::quit_fence::QuitFence;
 use crate::storage::FileDeviceStorage;
-use crate::supervisor::{DEFAULT_DEVICE_ID, DEFAULT_OWNER_PRINCIPAL};
+use crate::supervisor::{
+    DEFAULT_DEVICE_ID, DEFAULT_OWNER_PRINCIPAL, DaemonArgs, Readiness, WatchEnd,
+};
 
 const EXIT_USAGE: u8 = 2;
 const EXIT_BACKEND: u8 = 3;
@@ -38,6 +45,8 @@ const EXIT_FONTS: u8 = 4;
 const CONNECT_DEADLINE: Duration = Duration::from_secs(15);
 
 fn main() -> ExitCode {
+    // First, so a tray Quit during startup counts as after it.
+    let started = SystemTime::now();
     // Captured before any swap: Linux reports a replaced `/proc/self/exe` as "<path> (deleted)".
     let install_path = std::env::current_exe().ok();
     tracing_subscriber::fmt()
@@ -70,24 +79,40 @@ fn main() -> ExitCode {
     if let Some(path) = install_path.as_deref() {
         handoff::swap::cleanup_stale_old_binaries(path);
     }
-    let supervisor = match rt.block_on(supervisor::ensure_daemon_ready(
+    let fence = QuitFence::new(&args.state_dir, started);
+    let attended = args.attends_daemon();
+    let mut daemon_args = DaemonArgs::plain(&args.state_dir, args.seed_atlas);
+    if attended {
+        daemon_args = daemon_args.with_tray(install_path.as_deref());
+    }
+    let mut supervisor = supervisor::supervise(
         &args.backend,
-        &args.state_dir,
         args.token_file.as_deref(),
-        args.seed_atlas,
         install_path.as_deref(),
-    )) {
-        Ok(supervisor) => supervisor,
-        Err(message) => {
-            eprintln!("backend unavailable: {message}");
-            return ExitCode::from(EXIT_BACKEND);
+        daemon_args,
+        &fence,
+    );
+    if let Some(supervisor) = supervisor.as_mut() {
+        match rt.block_on(supervisor.ensure_ready()) {
+            Ok(Readiness::Attached) => {}
+            Ok(Readiness::QuitRequested) if attended => return quit_during_startup(),
+            Ok(Readiness::QuitRequested) => {
+                eprintln!("backend unavailable: Akort was quit from its tray icon");
+                return ExitCode::from(EXIT_BACKEND);
+            }
+            Err(message) => {
+                eprintln!("backend unavailable: {message}");
+                return ExitCode::from(EXIT_BACKEND);
+            }
         }
-    };
+    }
     let token_file =
         supervisor::resolve_token_file(&args.backend, args.token_file.as_deref(), &args.state_dir);
     if let cli::Action::MintBridgeToken(opts) = &args.action {
         return run_mint_bridge_token(&rt, &args.backend, token_file, opts);
     }
+    let presence = attended
+        .then(|| presence::start(&rt, args.backend.clone(), token_file.clone(), fence.clone()));
     let backend = match rt.block_on(open_backend(
         args.backend.clone(),
         token_file,
@@ -96,24 +121,39 @@ fn main() -> ExitCode {
         args.screenshot.is_some(),
     )) {
         Ok(backend) => backend,
+        Err(_) if attended && fence.quit_requested() => return quit_during_startup(),
         Err(message) => {
             eprintln!("backend unavailable: {message}");
             return ExitCode::from(EXIT_BACKEND);
         }
     };
     // Headless captures stay deterministic: no background supervision or self-update.
-    let relaunch = supervisor
-        .filter(|_| args.screenshot.is_none())
-        .map(|mut supervisor| {
-            let (tx, rx) = tokio::sync::oneshot::channel();
-            let state_dir = args.state_dir.clone();
-            rt.spawn(async move {
-                let swapped = supervisor.watch(state_dir, install_path).await;
-                let _ = tx.send(swapped);
-            });
-            rx
+    let attendance = supervisor.zip(presence).map(|(mut supervisor, presence)| {
+        let (tx, watch) = tokio::sync::oneshot::channel();
+        let state_dir = args.state_dir.clone();
+        rt.spawn(async move {
+            let end = supervisor.watch(state_dir, install_path).await;
+            let _ = tx.send(end);
         });
-    run_app(args, rt, backend, relaunch)
+        Attendance {
+            watch,
+            presence,
+            fence,
+        }
+    });
+    run_app(args, rt, backend, attendance)
+}
+
+fn quit_during_startup() -> ExitCode {
+    tracing::info!("the owner quit Akort while the desktop was starting");
+    ExitCode::SUCCESS
+}
+
+/// What ties a window to this machine's akortd while it is open.
+struct Attendance {
+    watch: tokio::sync::oneshot::Receiver<WatchEnd>,
+    presence: tokio::sync::mpsc::UnboundedReceiver<PresenceEvent>,
+    fence: QuitFence,
 }
 
 fn run_mint_bridge_token(
@@ -296,7 +336,7 @@ fn run_app(
     args: cli::Args,
     rt: Arc<tokio::runtime::Runtime>,
     backend: Backend,
-    relaunch: Option<tokio::sync::oneshot::Receiver<PathBuf>>,
+    attendance: Option<Attendance>,
 ) -> ExitCode {
     let exit = Rc::new(Cell::new(0u8));
     let app_exit = exit.clone();
@@ -338,6 +378,11 @@ fn run_app(
                 }
                 session
             });
+            if let Some(attendance) = attendance {
+                background_pref::follow(&session, state_dir.clone(), cx);
+                presence::follow(attendance.presence, session.clone(), cx);
+                end_with_watch(attendance.watch, attendance.fence, cx);
+            }
             let mut saved_theme = theme::active();
             cx.observe(&session, move |_, _| {
                 let current = theme::active();
@@ -382,19 +427,28 @@ fn run_app(
                 Some(path) => capture::capture_after_open(task, path, app_exit.clone(), cx),
                 None => task.detach_and_log_err(cx),
             }
-            if let Some(relaunch) = relaunch {
-                relaunch_after_swap(relaunch, cx);
-            }
             cx.activate(true);
         });
     ExitCode::from(exit.get())
 }
 
-/// Starts the swapped binary, then quits from inside GPUI: macOS `terminate:` never returns from `run()`.
-fn relaunch_after_swap(swapped: tokio::sync::oneshot::Receiver<PathBuf>, cx: &mut App) {
+/// Starts a swapped binary unless the owner quit, then quits from inside GPUI: macOS `terminate:` never returns from `run()`.
+fn end_with_watch(watch: tokio::sync::oneshot::Receiver<WatchEnd>, fence: QuitFence, cx: &mut App) {
     cx.spawn(async move |cx| {
-        let Ok(install_path) = swapped.await else {
-            return;
+        let install_path = match watch.await {
+            Ok(WatchEnd::Swapped(install_path)) if !fence.quit_requested() => install_path,
+            Ok(WatchEnd::Swapped(_) | WatchEnd::QuitRequested) => {
+                tracing::info!("the owner quit Akort; closing the desktop");
+                cx.update(|cx| cx.quit());
+                return;
+            }
+            Err(_) => {
+                tracing::error!(
+                    code = "akortd_watch_ended",
+                    "akortd is no longer supervised"
+                );
+                return;
+            }
         };
         match handoff::relaunch_desktop(&install_path) {
             Ok(()) => cx.update(|cx| cx.quit()),

@@ -8,7 +8,7 @@ mod support;
 use std::sync::Arc;
 
 use akort_client::shadow::atlas::{ACCOUNT_CODEX_STUDIO, PROJECT_ATLAS};
-use akort_gpui::session::{ManagementView, SettingsAnchor, SettingsPage};
+use akort_gpui::session::{BackgroundMode, ManagementView, SettingsAnchor, SettingsPage};
 use akort_gpui::v1;
 use akort_gpui::views::routing::{UsageBy, cached_mcp_servers_for_session, models_rows};
 use akort_gpui::views::settings::{
@@ -116,6 +116,30 @@ fn values_agree_with_the_pages(cx: &mut TestAppContext) {
         assert!(!entry.keys.is_empty(), "{}", entry.id);
         assert!(shell.has(format!("shortcut:{}:{}", entry.title, entry.keys.join(" "))));
     }
+}
+
+#[gpui::test]
+fn the_background_setting_is_found_only_where_it_exists(cx: &mut TestAppContext) {
+    let mut shell = Shell::open(cx);
+    let found = |shell: &mut Shell, text: &str| {
+        let groups = shell.found(text);
+        let mut entries = groups.into_iter().flat_map(|(_, entries)| entries);
+        entries.any(|entry| entry.id == "app-background")
+    };
+    assert!(!found(&mut shell, "tray"));
+    shell.act(|s, cx| {
+        s.background = Some(BackgroundMode::new(true));
+        cx.notify();
+    });
+    for text in ["tray", "taskbar", "quit", "close", "daemon", "keep running"] {
+        assert!(found(&mut shell, text), "{text}");
+    }
+    assert_eq!(shell.value("app-background").as_deref(), Some("On"));
+    shell.act(|s, cx| s.set_keep_running(false, cx));
+    assert_eq!(shell.value("app-background").as_deref(), Some("Off"));
+    let section = SettingsAnchor::Section("background");
+    let entry = shell.entry("app-background");
+    assert_eq!(anchor_of(&entry), (SettingsPage::App, Some(section)));
 }
 
 #[gpui::test]

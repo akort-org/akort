@@ -1,0 +1,81 @@
+//! Whether Akort outlives its last window, and who runs the akortd that decides it.
+
+use gpui::Context;
+
+use super::DesktopSession;
+
+/// What akortd says about its tray icon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TrayIcon {
+    /// Not reported yet.
+    #[default]
+    Pending,
+    Visible,
+    Unavailable,
+}
+
+/// Who runs the akortd behind this window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BackgroundHost {
+    #[default]
+    Unknown,
+    /// A desktop started it, so closing the last window may end it.
+    Managed { tray: TrayIcon },
+    /// Started outside the app; closing windows never ends it.
+    External,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BackgroundMode {
+    pub keep_running: bool,
+    pub host: BackgroundHost,
+}
+
+impl BackgroundMode {
+    pub fn new(keep_running: bool) -> Self {
+        Self {
+            keep_running,
+            host: BackgroundHost::Unknown,
+        }
+    }
+
+    /// False while the preference has no effect on this akortd.
+    pub fn is_editable(&self) -> bool {
+        self.host != BackgroundHost::External
+    }
+}
+
+impl DesktopSession {
+    /// Changes nothing without a local akortd or while an external one ignores the preference.
+    pub fn set_keep_running(&mut self, keep_running: bool, cx: &mut Context<Self>) {
+        let Some(background) = self.background.as_mut().filter(|b| b.is_editable()) else {
+            return;
+        };
+        if background.keep_running != keep_running {
+            background.keep_running = keep_running;
+            cx.notify();
+        }
+    }
+
+    pub fn set_background_host(&mut self, host: BackgroundHost, cx: &mut Context<Self>) {
+        let Some(background) = self.background.as_mut() else {
+            return;
+        };
+        if background.host != host {
+            background.host = host;
+            cx.notify();
+        }
+    }
+
+    /// Returns the switch to what is really saved and says why.
+    pub fn keep_running_not_saved(&mut self, saved: bool, error: &str, cx: &mut Context<Self>) {
+        if let Some(background) = self.background.as_mut() {
+            background.keep_running = saved;
+        }
+        self.push_error_toast(
+            "Could not save Keep running in background",
+            Some(error.to_owned().into()),
+            cx,
+        );
+    }
+}

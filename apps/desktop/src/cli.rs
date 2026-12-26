@@ -56,6 +56,15 @@ pub struct Args {
     pub screenshot: Option<PathBuf>,
 }
 
+impl Args {
+    /// A window the owner looks at, on this machine's akortd; captures and token minting are neither.
+    pub fn attends_daemon(&self) -> bool {
+        self.action == Action::RunDesktop
+            && self.screenshot.is_none()
+            && is_local_ipc(&self.backend)
+    }
+}
+
 /// The local daemon state directory: `$AKORT_STATE_DIR`, `%LOCALAPPDATA%\akort` (Windows), `$XDG_STATE_HOME/akort`, `$HOME/.local/state/akort`, or `<temp>/akort`.
 pub fn default_state_dir() -> PathBuf {
     resolve_state_dir(cfg!(windows), |key| std::env::var(key).ok())
@@ -278,6 +287,21 @@ mod tests {
         let a = args(&["--backend", "shadow"]).unwrap();
         assert_eq!(a.backend, BackendMode::Shadow);
         assert!(!is_local_ipc(&a.backend));
+    }
+
+    #[test]
+    fn only_a_window_on_the_local_daemon_attends_it() {
+        assert!(args(&[]).unwrap().attends_daemon());
+        assert!(args(&["--seed-atlas", "--dev"]).unwrap().attends_daemon());
+        for other in [
+            &["--screenshot", "/tmp/a.png"][..],
+            &["mint-bridge-token"],
+            &["--backend", "shadow"],
+            &["--backend", "grpc://127.0.0.1:1"],
+            &["--help"],
+        ] {
+            assert!(!args(other).unwrap().attends_daemon(), "{other:?}");
+        }
     }
 
     #[test]

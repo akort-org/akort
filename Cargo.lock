@@ -746,12 +746,16 @@ version = "0.1.0"
 dependencies = [
  "akort-client",
  "akort-gpui",
+ "akort-proto",
+ "akort-ui-session",
  "gpui",
  "gpui_platform",
  "raw-window-handle",
  "tokio",
+ "tokio-stream",
  "tracing",
  "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]
