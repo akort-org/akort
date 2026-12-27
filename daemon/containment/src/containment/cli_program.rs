@@ -38,6 +38,13 @@ pub(super) fn cli_mounts(
     for candidate in installed_as(program, scope.search_path) {
         match grants.grant(&candidate) {
             Ok(file) => {
+                if let Some(earlier) = &refused {
+                    tracing::warn!(
+                        selected = %candidate.display(),
+                        refused = %earlier,
+                        "worker CLI skipped a refused PATH candidate and fell back to another"
+                    );
+                }
                 queue.push_back((candidate, file));
                 break;
             }
@@ -344,7 +351,12 @@ fn script_needs(
                 exec_targets(line, dir)
                     .into_iter()
                     .filter_map(|target| match target {
-                        Target::File(path) => path.is_file().then_some(Ok(path)),
+                        Target::Executable(path) => {
+                            is_executable_file(&path).ok().map(|()| Ok(path))
+                        }
+                        Target::Script(path) => (path.is_file()
+                            && is_wrapper_script_path(&path, dir))
+                        .then_some(Ok(path)),
                         Target::Name(name) => Some(on_path(&name)),
                     }),
             );
@@ -353,9 +365,18 @@ fn script_needs(
     needs
 }
 
+/// Only scripts inside the wrapper's own directory or a package store (`node_modules`/`.pnpm`) may be mounted as a non-executable `exec` operand.
+fn is_wrapper_script_path(path: &Path, basedir: &Path) -> bool {
+    path.starts_with(basedir)
+        || path
+            .components()
+            .any(|c| matches!(c, Component::Normal(n) if n == OsStr::new("node_modules") || n == OsStr::new(".pnpm")))
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum Target {
-    File(PathBuf),
+    Executable(PathBuf),
+    Script(PathBuf),
     Name(String),
 }
 
@@ -373,14 +394,18 @@ fn exec_targets(line: &str, basedir: &Path) -> Vec<Target> {
         .take(2)
         .enumerate()
         .filter_map(|(index, word)| {
+            let file_target = |path: PathBuf| match index {
+                0 => Target::Executable(path),
+                _ => Target::Script(path),
+            };
             let inside = ["$basedir/", "${basedir}/"]
                 .iter()
                 .find_map(|prefix| word.strip_prefix(prefix));
             if let Some(rest) = inside {
-                return Some(Target::File(basedir.join(rest)));
+                return Some(file_target(basedir.join(rest)));
             }
             if word.starts_with('/') {
-                return Some(Target::File(word.into()));
+                return Some(file_target(word.into()));
             }
             let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '+');
             let is_name = index == 0

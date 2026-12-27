@@ -63,7 +63,7 @@ impl Fixture {
         let program = program.into();
         let spec = self.spec(&program, path);
         let paths = validate_spec(&ContainmentPolicy::new(), &spec).unwrap();
-        let mut planned = os_ro_mounts(Some(&paths.state_dir));
+        let mut planned = os_ro_mounts();
         planned.push(Mount::Bind(paths.worktree.clone()));
         let env = collect_sandbox_env(&spec, &paths);
         cli_mounts(&cli_scope(&planned, &spec, &paths, &env), &program).unwrap()
@@ -263,15 +263,17 @@ fn rerun_with_opt(test: &str, opt: &Path) {
 }
 
 #[tokio::test]
-async fn a_wrapper_runs_its_cli_under_opt_read_only() {
+async fn a_wrapper_runs_its_cli_under_opt_read_only_without_exposing_other_opt_files() {
     let fx = Fixture::new();
     if std::env::var_os(OWN_OPT).is_none() {
         fx.script(
             "opt/claude-code/bin/claude",
-            "#!/bin/sh\nif (echo broken >>\"$0\") 2>/dev/null; then echo WRITABLE; fi\nif touch /opt/new 2>/dev/null; then echo CREATED; fi\necho \"ran $0 $1\"\n",
+            "#!/bin/sh\nif (echo broken >>\"$0\") 2>/dev/null; then echo WRITABLE; fi\nif test -e /opt/other/secret; then echo LEAKED; fi\necho \"ran $0 $1\"\n",
         );
+        std::fs::create_dir_all(fx.home.join("opt/other")).unwrap();
+        std::fs::write(fx.home.join("opt/other/secret"), "top-secret").unwrap();
         rerun_with_opt(
-            "a_wrapper_runs_its_cli_under_opt_read_only",
+            "a_wrapper_runs_its_cli_under_opt_read_only_without_exposing_other_opt_files",
             &fx.home.join("opt"),
         );
         return;
@@ -281,7 +283,8 @@ async fn a_wrapper_runs_its_cli_under_opt_read_only() {
         "bin/claude",
         "#!/bin/sh\nexec /opt/claude-code/bin/claude \"$@\"\n",
     );
-    assert!(is_os_ro_mounted(cli, &fx.state));
+    assert!(!os_ro_mounts().contains(&Mount::RoBind("/opt".into())));
+    assert!(!is_os_ro_mounted(cli, &fx.state));
     for program in [cli, &wrapper] {
         let spec = fx.spec(program, "/usr/bin:/bin");
         if let Some(output) = run(&spec, program).await {
@@ -291,12 +294,29 @@ async fn a_wrapper_runs_its_cli_under_opt_read_only() {
 }
 
 #[test]
-fn opt_is_left_out_when_it_overlaps_the_state_dir() {
-    for state in ["/opt", "/opt/akort/state", "/"] {
-        let state = Path::new(state);
-        assert!(!os_ro_mounts(Some(state)).contains(&Mount::RoBind("/opt".into())));
-        assert!(!is_os_ro_mounted(Path::new("/opt/x"), state));
-    }
+fn wrapper_refuses_non_executable_and_home_root_files() {
+    let fx = Fixture::new();
+    let claude_json = fx.home.join(".claude.json");
+    std::fs::write(&claude_json, "{\"oauthAccount\":{}}").unwrap();
+    assert!(exposes_private_dir(&claude_json, std::slice::from_ref(&fx.home)).is_some());
+
+    let data_file = fx.home.join("docs/notes.txt");
+    std::fs::create_dir_all(data_file.parent().unwrap()).unwrap();
+    std::fs::write(&data_file, "plain data").unwrap();
+    let wrapper = fx.script(
+        ".local/bin/wrap",
+        &format!(
+            "#!/bin/sh\nexec {} \"{}\"\n",
+            data_file.display(),
+            claude_json.display()
+        ),
+    );
+    let mounts = fx.mounts(&wrapper, "/usr/bin");
+    assert!(
+        !mounts.contains(&Mount::RoBind(data_file))
+            && !mounts.contains(&Mount::RoBind(claude_json)),
+        "wrapper must never mount non-executable targets or $HOME dotfiles: {mounts:?}"
+    );
 }
 
 #[test]
@@ -369,16 +389,17 @@ fn a_package_around_the_worktree_never_hides_it() {
 #[test]
 fn wrapper_lines_name_what_they_exec() {
     let dir = Path::new("/d");
-    let file = |path: &str| Target::File(path.into());
+    let exec = |path: &str| Target::Executable(path.into());
+    let script = |path: &str| Target::Script(path.into());
     for (line, targets) in [
-        ("exec /opt/c/claude \"$@\"", vec![file("/opt/c/claude")]),
+        ("exec /opt/c/claude \"$@\"", vec![exec("/opt/c/claude")]),
         (
             "A=1 exec '/a b/node' \"$basedir/x.js\"",
-            vec![file("/a b/node"), file("/d/x.js")],
+            vec![exec("/a b/node"), script("/d/x.js")],
         ),
         (
             "exec node \"${basedir}/x.js\"",
-            vec![Target::Name("node".into()), file("/d/x.js")],
+            vec![Target::Name("node".into()), script("/d/x.js")],
         ),
         ("exec \"$@\"", vec![]),
         ("# exec /a", vec![]),

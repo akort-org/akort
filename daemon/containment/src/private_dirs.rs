@@ -42,6 +42,20 @@ pub(crate) fn exposes_private_dir(path: &Path, user_homes: &[PathBuf]) -> Option
             _ => None,
         })
         .collect();
+    for home in user_homes {
+        let real = std::fs::canonicalize(home);
+        for home in [Some(home.as_path()), real.as_deref().ok()]
+            .into_iter()
+            .flatten()
+        {
+            if path.parent() == Some(home) {
+                return Some(format!(
+                    "is a top-level file or folder directly inside user home {}",
+                    home.display()
+                ));
+            }
+        }
+    }
     for dir in LIVE_CLI_DIRS.iter().chain(SECRET_DIRS) {
         if names.windows(dir.len()).any(|window| window == *dir) {
             return Some(format!("is inside the private folder {}", dir.join("/")));

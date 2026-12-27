@@ -1694,25 +1694,10 @@ const OS_RO_EXEC_ROOTS: &[&str] = &[
     "/run/current-system/sw",
 ];
 
-/// Whether the sandbox shows `/opt`, which it must not when `state_dir` overlaps it.
-#[cfg(target_os = "linux")]
-fn mounts_opt(state_dir: Option<&Path>) -> bool {
-    let Ok(opt) = std::fs::canonicalize("/opt") else {
-        return false;
-    };
-    let clear = |state_dir: &Path| {
-        let state_dir = std::fs::canonicalize(state_dir).unwrap_or_else(|_| state_dir.into());
-        reject_state_dir_overlap(&opt, &state_dir, "/opt").is_ok()
-    };
-    opt.is_dir() && state_dir.is_none_or(clear)
-}
-
 pub fn is_os_ro_mounted(canonical_path: &Path, state_dir: &Path) -> bool {
+    let _ = state_dir;
     #[cfg(target_os = "linux")]
     {
-        if canonical_path.starts_with("/opt") && mounts_opt(Some(state_dir)) {
-            return true;
-        }
         OS_RO_EXEC_ROOTS.iter().any(|root| {
             canonical_path.starts_with(root)
                 || std::fs::canonicalize(root)
@@ -1722,7 +1707,7 @@ pub fn is_os_ro_mounted(canonical_path: &Path, state_dir: &Path) -> bool {
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (canonical_path, state_dir);
+        let _ = canonical_path;
         false
     }
 }
@@ -1804,7 +1789,7 @@ pub fn resolve_contained_executable(
 }
 
 #[cfg(target_os = "linux")]
-fn os_ro_mounts(state_dir: Option<&Path>) -> Vec<Mount> {
+fn os_ro_mounts() -> Vec<Mount> {
     let mut mounts = vec![Mount::RoBind("/usr".into())];
     mounts.extend(
         ["/bin", "/sbin", "/lib", "/lib64"]
@@ -1817,11 +1802,6 @@ fn os_ro_mounts(state_dir: Option<&Path>) -> Vec<Mount> {
             .filter(|entry| Path::new(entry).is_dir())
             .map(|entry| Mount::RoBind(entry.into())),
     );
-    if mounts_opt(state_dir) {
-        mounts.push(Mount::RoBind("/opt".into()));
-    } else if Path::new("/opt").is_dir() {
-        tracing::warn!("/opt overlaps the daemon state dir; the sandbox does not show it");
-    }
     // Mount only TLS/runtime config from /etc; deliberately omit /etc/resolv.conf.
     mounts.extend(
         [
@@ -1848,7 +1828,7 @@ fn worker_mounts(
     spec: &WorkerSandboxSpec,
     paths: &ValidatedPaths,
 ) -> Result<Vec<Mount>, ContainmentError> {
-    let mut mounts = os_ro_mounts(Some(&paths.state_dir));
+    let mut mounts = os_ro_mounts();
     let after_os = mounts.len();
     mounts.extend(paths.allowed_rw_paths.iter().cloned().map(Mount::Bind));
     mounts.extend(paths.ro_paths.iter().cloned().map(Mount::RoBind));
@@ -2012,7 +1992,7 @@ pub fn probe_containment_available(
     if policy.disable_userns {
         args.push("--disable-userns".into());
     }
-    append_mounts(&mut args, &os_ro_mounts(None));
+    append_mounts(&mut args, &os_ro_mounts());
     if seccomp_file.is_some() {
         args.push("--seccomp".into());
         args.push(SECCOMP_CHILD_FD.to_string().into());
@@ -2877,7 +2857,7 @@ mod tests {
     #[test]
     fn refuses_state_dir_nested_under_system_bound_path() {
         let state_dir = std::fs::canonicalize("/usr/share").expect("system path");
-        let mounts = os_ro_mounts(None);
+        let mounts = os_ro_mounts();
         assert!(mounts.contains(&Mount::RoBind("/usr".into())));
         assert!(matches!(
             validate_mounts(&mounts, &state_dir, &[]),
