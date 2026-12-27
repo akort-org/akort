@@ -66,6 +66,20 @@ fn the_scarce_model_is_listed_but_never_preferred() {
     assert!(!PREFERRED.contains(&"gpt-6.3-astra"));
 }
 
+#[test]
+fn a_newer_flagship_is_the_default_before_older_small_and_scarce_models() {
+    let default_of = |offered: &[&'static str]| {
+        let rank = |key: &&&str| akort_proto::default_model_rank(PREFERRED, key);
+        *offered.iter().min_by_key(rank).unwrap()
+    };
+    let future = ["gpt-6-luna", "gpt-6-sol", "gpt-6.3-astra", "gpt-6.4-sol"];
+    assert_eq!(default_of(&future), "gpt-6.4-sol");
+    assert_eq!(
+        default_of(&["gpt-6-luna", "gpt-6.4-mini", "gpt-7"]),
+        "gpt-7"
+    );
+}
+
 #[tokio::test]
 async fn every_page_is_read_and_hidden_rows_are_skipped() {
     let listing = listed(

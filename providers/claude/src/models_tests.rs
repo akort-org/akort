@@ -64,6 +64,24 @@ fn every_preferred_model_is_in_the_table() {
     }
 }
 
+fn default_of<'a>(offered: &[&'a str]) -> &'a str {
+    let rank = |key: &&&str| akort_proto::default_model_rank(PREFERRED, key);
+    offered.iter().min_by_key(rank).unwrap()
+}
+
+#[test]
+fn the_newest_opus_is_the_default_and_never_fable() {
+    let live = [
+        "claude-fable-5-2",
+        "claude-haiku-5-5",
+        "claude-opus-5-6",
+        "claude-sonnet-5-6",
+    ];
+    assert_eq!(default_of(&live), "claude-opus-5-6");
+    let future = ["claude-fable-5-2", "claude-haiku-5-5", "claude-opus-5-7"];
+    assert_eq!(default_of(&future), "claude-opus-5-7");
+}
+
 #[tokio::test]
 async fn the_full_ids_are_listed_once_and_the_default_row_adds_only_a_new_model() {
     let answer = r#"

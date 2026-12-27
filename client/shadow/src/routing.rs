@@ -1,3 +1,4 @@
+use akort_proto::account_health_admits;
 use prost::Message;
 
 use super::world::{AccountRec, FallbackState, PendingRouteSwitch, World, bump, ref_id, ts};
@@ -58,15 +59,6 @@ impl MoveCause {
             Self::SustainedOutage | Self::ModelError => v1::HandoffReason::Outage,
         }
     }
-}
-
-fn account_health_admits(account: &v1::Account) -> bool {
-    matches!(
-        account
-            .health
-            .and_then(|h| v1::AccountHealth::try_from(h).ok()),
-        Some(v1::AccountHealth::Healthy | v1::AccountHealth::Unknown)
-    )
 }
 
 fn account_health_rank(account: &v1::Account) -> u8 {

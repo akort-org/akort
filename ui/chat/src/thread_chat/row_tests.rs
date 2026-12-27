@@ -95,3 +95,20 @@ fn both_surfaces_box_the_cited_item_and_no_other(cx: &mut TestAppContext) {
     let boxed = plain.map(|height| height.map(|height| height + px(14.0)));
     assert_eq!(heights(tool(), Some(KEY), cx), boxed);
 }
+
+#[gpui::test]
+fn a_long_refusal_wraps_instead_of_being_cut(cx: &mut TestAppContext) {
+    let marker = |label: String| {
+        Body::Marker(v1::MarkerNotice {
+            marker_id: "marker-a".to_owned(),
+            label,
+        })
+    };
+    let refusal = "Not delivered: launch refused: launch spec: unknown workspace";
+    let short = heights(marker("Not delivered: busy".to_owned()), None, cx);
+    let path = format!("{refusal} \"/home/{}\"", "long-folder-name/".repeat(30));
+    for (row, long) in short.into_iter().zip(heights(marker(path), None, cx)) {
+        let (short, long) = (row.expect("a row"), long.expect("a row"));
+        assert!(long >= short * 2.0, "{long:?} against {short:?}");
+    }
+}

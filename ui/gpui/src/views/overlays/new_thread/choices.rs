@@ -1,6 +1,7 @@
 //! Worktree, environment and route choices offered by the new-thread popover.
 
 use crate::v1;
+use akort_proto::{account_health_admits, default_model_rank};
 use akort_ui_session::session::{DesktopSession, resolve_agent_route_view};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -41,11 +42,11 @@ pub(crate) fn available_environments(session: &DesktopSession) -> Vec<EnvChoice>
     }]
 }
 
-fn has_active_healthy_account(session: &DesktopSession, harness_key: &str) -> bool {
+fn has_usable_account(session: &DesktopSession, harness_key: &str) -> bool {
     session.snapshot.accounts.values().any(|acc| {
         acc.harness_key == harness_key
             && acc.status == Some(v1::AccountLifecycleStatus::AccountStatusActive as i32)
-            && acc.health == Some(v1::AccountHealth::Healthy as i32)
+            && account_health_admits(acc)
     })
 }
 
@@ -79,12 +80,15 @@ pub(crate) fn available_starting_routes(
                 .get(&model.harness_key)
                 .is_some_and(|h| h.connection == Some(v1::HarnessConnection::Connected as i32))
                 && pool_for_harness(session, &model.harness_key).is_some()
-                && has_active_healthy_account(session, &model.harness_key)
+                && has_usable_account(session, &model.harness_key)
         })
         .collect();
     connected_models.sort_by(|a, b| {
         a.harness_key
             .cmp(&b.harness_key)
+            .then_with(|| {
+                default_model_rank(&[], &a.model_key).cmp(&default_model_rank(&[], &b.model_key))
+            })
             .then_with(|| a.label.cmp(&b.label))
             .then_with(|| a.model_key.cmp(&b.model_key))
     });
@@ -177,3 +181,7 @@ pub(crate) fn available_starting_routes(
     }
     choices
 }
+
+#[cfg(test)]
+#[path = "choices_tests.rs"]
+mod tests;

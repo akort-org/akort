@@ -346,7 +346,7 @@ pub(crate) fn render_marker_item(notice: &v1::MarkerNotice, bump: f32) -> AnyEle
         .child(
             components::text(theme::size::CHROME_SMALL + bump, theme::TERTIARY, label)
                 .min_w_0()
-                .truncate(),
+                .whitespace_normal(),
         )
         .child(components::hairline_h().flex_1())
         .into_any_element()
