@@ -309,21 +309,32 @@ fn wrapper_refuses_non_executable_traversal_home_root_and_git_worktrees() {
     let home_link = fx.link(&real_bin, ".claude-link");
     assert!(fx.refusal(&home_link).contains("directly inside user home"));
 
-    // Lexical traversal `$basedir/../../.claude.json` cannot escape wrapper basedir.
-    let traversal_wrap = fx.script(
-        ".local/bin/escape",
-        "#!/bin/sh\nexec /bin/sh \"$basedir/../../.claude.json\"\n",
-    );
-    let traversal_mounts = fx.mounts(&traversal_wrap, "/usr/bin:/bin");
-    assert!(
-        !traversal_mounts.contains(&Mount::RoBind(claude_json.clone())),
-        "traversal wrapper must never mount $HOME/.claude.json: {traversal_mounts:?}"
-    );
-
-    // Non-executable data file in exec position is ignored.
+    // Lexical traversal `$basedir/../../docs/notes.txt` cannot escape wrapper basedir even for a non-home-root file.
     let data_file = fx.home.join("docs/notes.txt");
     std::fs::create_dir_all(data_file.parent().unwrap()).unwrap();
     std::fs::write(&data_file, "plain data").unwrap();
+    let traversal_wrap = fx.script(
+        ".local/bin/escape",
+        "#!/bin/sh\nexec /bin/sh \"$basedir/../../docs/notes.txt\"\n",
+    );
+    let traversal_mounts = fx.mounts(&traversal_wrap, "/usr/bin:/bin");
+    assert!(
+        !traversal_mounts.contains(&Mount::RoBind(data_file.clone())),
+        "traversal wrapper must never mount files outside basedir: {traversal_mounts:?}"
+    );
+
+    // Non-executable shebang target is ignored (never mounted).
+    let bad_shebang = fx.script(
+        ".local/bin/bad-shebang",
+        &format!("#!{}\n", data_file.display()),
+    );
+    let shebang_mounts = fx.mounts(&bad_shebang, "/usr/bin:/bin");
+    assert!(
+        !shebang_mounts.contains(&Mount::RoBind(data_file.clone())),
+        "non-executable shebang must never be mounted: {shebang_mounts:?}"
+    );
+
+    // Non-executable data file in exec position is ignored.
     let wrapper = fx.script(
         ".local/bin/wrap",
         &format!(

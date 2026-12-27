@@ -347,13 +347,20 @@ fn script_needs(
     let Some(interpreter) = shebang.next().map(Path::new) else {
         return Vec::new();
     };
-    let mut needs = vec![Ok(interpreter.to_path_buf())];
+    let mut needs = Vec::new();
+    if is_executable_file(interpreter).is_ok() {
+        needs.push(Ok(interpreter.to_path_buf()));
+    }
     let mut name = interpreter.file_name().and_then(OsStr::to_str);
     if name == Some("env") {
         name = shebang.find(|word| !word.starts_with('-') && !word.contains('='));
-        needs.extend(name.map(|name| match name.contains('/') {
-            true => Ok(name.into()),
-            false => on_path(name),
+        needs.extend(name.and_then(|name| {
+            match name.contains('/') {
+                true => is_executable_file(Path::new(name))
+                    .ok()
+                    .map(|()| Ok(name.into())),
+                false => Some(on_path(name)),
+            }
         }));
     }
     if name.is_some_and(|name| SHELLS.contains(&name)) && (head.len() as u64) < MAX_WRAPPER_BYTES {
@@ -395,18 +402,22 @@ fn inside_git_checkout(path: &Path, user_homes: &[PathBuf]) -> bool {
     false
 }
 
-/// Only scripts whose canonical path stays inside the wrapper's canonical directory or a package store (`node_modules`/`.pnpm`) may be mounted as a non-executable `exec` operand.
+/// Only scripts whose canonical path stays inside the wrapper's canonical directory (or a `node_modules`/`.pnpm` store under the wrapper's install prefix) may be mounted as a non-executable `exec` operand.
 fn is_wrapper_script_path(path: &Path, basedir: &Path) -> bool {
-    let Ok(canon_path) = std::fs::canonicalize(path) else {
+    let (Ok(canon_path), Ok(canon_base)) =
+        (std::fs::canonicalize(path), std::fs::canonicalize(basedir))
+    else {
         return false;
     };
-    let in_basedir = std::fs::canonicalize(basedir)
-        .ok()
-        .is_some_and(|canon_base| canon_path.starts_with(&canon_base));
-    in_basedir
-        || canon_path
-            .components()
-            .any(|c| matches!(c, Component::Normal(n) if n == OsStr::new("node_modules") || n == OsStr::new(".pnpm")))
+    if canon_path.starts_with(&canon_base) {
+        return true;
+    }
+    let prefix = canon_base.parent().unwrap_or(&canon_base);
+    let under_prefix = canon_path.starts_with(prefix);
+    let in_js_store = canon_path
+        .components()
+        .any(|c| matches!(c, Component::Normal(n) if n == OsStr::new("node_modules") || n == OsStr::new(".pnpm")));
+    under_prefix && in_js_store
 }
 
 #[derive(Debug, PartialEq, Eq)]
