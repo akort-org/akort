@@ -32,16 +32,9 @@ const SECRET_DIRS: &[&[&str]] = &[
     &[".local", "share", "keyrings"],
 ];
 
-/// Why mounting the canonical `path` would show a user home or a private folder, or `None`. A private folder's name counts under any parent.
+/// Why `path` sits directly inside a user home (e.g. `~/.claude.json`, `~/.netrc`), or `None`.
 #[cfg(target_os = "linux")]
-pub(crate) fn exposes_private_dir(path: &Path, user_homes: &[PathBuf]) -> Option<String> {
-    let names: Vec<&OsStr> = path
-        .components()
-        .filter_map(|component| match component {
-            Component::Normal(name) => Some(name),
-            _ => None,
-        })
-        .collect();
+pub(crate) fn exposes_home_top_level(path: &Path, user_homes: &[PathBuf]) -> Option<String> {
     for home in user_homes {
         let real = std::fs::canonicalize(home);
         for home in [Some(home.as_path()), real.as_deref().ok()]
@@ -55,6 +48,22 @@ pub(crate) fn exposes_private_dir(path: &Path, user_homes: &[PathBuf]) -> Option
                 ));
             }
         }
+    }
+    None
+}
+
+/// Why mounting the canonical `path` would show a user home or a private folder, or `None`. A private folder's name counts under any parent.
+#[cfg(target_os = "linux")]
+pub(crate) fn exposes_private_dir(path: &Path, user_homes: &[PathBuf]) -> Option<String> {
+    let names: Vec<&OsStr> = path
+        .components()
+        .filter_map(|component| match component {
+            Component::Normal(name) => Some(name),
+            _ => None,
+        })
+        .collect();
+    if let Some(reason) = exposes_home_top_level(path, user_homes) {
+        return Some(reason);
     }
     for dir in LIVE_CLI_DIRS.iter().chain(SECRET_DIRS) {
         if names.windows(dir.len()).any(|window| window == *dir) {

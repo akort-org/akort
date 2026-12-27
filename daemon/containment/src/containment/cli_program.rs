@@ -7,7 +7,7 @@ use std::path::{Component, Path, PathBuf};
 
 use super::{ContainmentError, Mount, reject_state_dir_overlap, rejects_host_secret_exposure};
 use crate::exec_path::is_executable_file;
-use crate::private_dirs::exposes_private_dir;
+use crate::private_dirs::{exposes_home_top_level, exposes_private_dir};
 
 const LABEL: &str = "worker CLI";
 const MAX_LINKS: usize = 40;
@@ -230,8 +230,20 @@ impl Grants<'_> {
         }
         if let Some(root) = &root {
             links.retain(|(link, _)| !link.starts_with(root));
+            if inside_git_checkout(root, &self.scope.user_homes) {
+                return Err(refusal(
+                    root,
+                    "is inside a git repository/worktree and cannot be auto-mounted",
+                ));
+            }
         }
-        // A recreated link shows only its own name, so a link above a user home is harmless.
+        // A recreated link shows only its own name, so a link inside a subdir of home is safe,
+        // but top-level home entries (e.g. `~/.claude.json`) are still refused.
+        for (link, _) in &links {
+            if let Some(reason) = exposes_home_top_level(link, &self.scope.user_homes) {
+                return Err(refusal(link, &reason));
+            }
+        }
         let shown_links = links.iter().map(|(link, _)| (link, [].as_slice()));
         let shown_root = root.iter().map(|root| (root, &self.scope.user_homes[..]));
         for (shown, user_homes) in shown_links.chain(shown_root) {
@@ -365,10 +377,34 @@ fn script_needs(
     needs
 }
 
-/// Only scripts inside the wrapper's own directory or a package store (`node_modules`/`.pnpm`) may be mounted as a non-executable `exec` operand.
+/// True when `path` lies inside a git checkout/worktree (stops before checking user homes or `/`).
+fn inside_git_checkout(path: &Path, user_homes: &[PathBuf]) -> bool {
+    let homes: Vec<PathBuf> = user_homes
+        .iter()
+        .flat_map(|home| [Some(home.clone()), std::fs::canonicalize(home).ok()])
+        .flatten()
+        .collect();
+    for dir in path.ancestors() {
+        if dir.parent().is_none() || homes.iter().any(|home| home == dir) {
+            break;
+        }
+        if std::fs::symlink_metadata(dir.join(".git")).is_ok() {
+            return true;
+        }
+    }
+    false
+}
+
+/// Only scripts whose canonical path stays inside the wrapper's canonical directory or a package store (`node_modules`/`.pnpm`) may be mounted as a non-executable `exec` operand.
 fn is_wrapper_script_path(path: &Path, basedir: &Path) -> bool {
-    path.starts_with(basedir)
-        || path
+    let Ok(canon_path) = std::fs::canonicalize(path) else {
+        return false;
+    };
+    let in_basedir = std::fs::canonicalize(basedir)
+        .ok()
+        .is_some_and(|canon_base| canon_path.starts_with(&canon_base));
+    in_basedir
+        || canon_path
             .components()
             .any(|c| matches!(c, Component::Normal(n) if n == OsStr::new("node_modules") || n == OsStr::new(".pnpm")))
 }

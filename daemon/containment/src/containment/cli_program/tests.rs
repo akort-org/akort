@@ -294,12 +294,33 @@ async fn a_wrapper_runs_its_cli_under_opt_read_only_without_exposing_other_opt_f
 }
 
 #[test]
-fn wrapper_refuses_non_executable_and_home_root_files() {
+fn wrapper_refuses_non_executable_traversal_home_root_and_git_worktrees() {
     let fx = Fixture::new();
     let claude_json = fx.home.join(".claude.json");
     std::fs::write(&claude_json, "{\"oauthAccount\":{}}").unwrap();
     assert!(exposes_private_dir(&claude_json, std::slice::from_ref(&fx.home)).is_some());
 
+    // Executable directly at $HOME/.claude.json is refused through grant().
+    let home_exec = fx.script(".claude-exec", "#!/bin/sh\n");
+    assert!(fx.refusal(&home_exec).contains("directly inside user home"));
+
+    // Symlink directly at $HOME/.claude-link -> real bin is also refused through grant().
+    let real_bin = fx.script(".local/share/tool/bin/run", "#!/bin/sh\n");
+    let home_link = fx.link(&real_bin, ".claude-link");
+    assert!(fx.refusal(&home_link).contains("directly inside user home"));
+
+    // Lexical traversal `$basedir/../../.claude.json` cannot escape wrapper basedir.
+    let traversal_wrap = fx.script(
+        ".local/bin/escape",
+        "#!/bin/sh\nexec /bin/sh \"$basedir/../../.claude.json\"\n",
+    );
+    let traversal_mounts = fx.mounts(&traversal_wrap, "/usr/bin:/bin");
+    assert!(
+        !traversal_mounts.contains(&Mount::RoBind(claude_json.clone())),
+        "traversal wrapper must never mount $HOME/.claude.json: {traversal_mounts:?}"
+    );
+
+    // Non-executable data file in exec position is ignored.
     let data_file = fx.home.join("docs/notes.txt");
     std::fs::create_dir_all(data_file.parent().unwrap()).unwrap();
     std::fs::write(&data_file, "plain data").unwrap();
@@ -316,6 +337,15 @@ fn wrapper_refuses_non_executable_and_home_root_files() {
         !mounts.contains(&Mount::RoBind(data_file))
             && !mounts.contains(&Mount::RoBind(claude_json)),
         "wrapper must never mount non-executable targets or $HOME dotfiles: {mounts:?}"
+    );
+
+    // A CLI sitting inside another project's git repository/worktree is refused for auto-mount.
+    let other_repo = fx.home.join("other-project");
+    std::fs::create_dir_all(other_repo.join(".git")).unwrap();
+    let repo_cli = fx.script("other-project/bin/claude", "#!/bin/sh\n");
+    assert!(
+        fx.refusal(&repo_cli).contains("git repository/worktree"),
+        "CLI in another git repo must be refused"
     );
 }
 
