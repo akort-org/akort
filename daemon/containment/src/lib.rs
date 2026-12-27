@@ -9,6 +9,8 @@ pub mod daemon {
 }
 #[doc(hidden)]
 pub mod exec_path;
+#[doc(hidden)]
+pub mod private_dirs;
 pub mod process;
 
 use akort_daemon_kernel::{

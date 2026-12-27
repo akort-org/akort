@@ -26,7 +26,7 @@ use akort_daemon_authz::authz::CanonicalRole;
 use akort_daemon_containment::containment::{
     ContainmentError, ContainmentMode, ContainmentPolicy, ENV_AGENT_TOKEN, ENV_MCP_SOCK,
     NetworkMode, SpawnIo, WorkerSandboxSpec, agent_home_dir, ensure_agent_home_dir,
-    ensure_agent_socket_dir, spawn_contained,
+    ensure_agent_socket_dir, is_os_ro_mounted, spawn_contained,
 };
 use akort_daemon_containment::process::{Liveness, ProcessHost, ProcfsHost};
 use akort_daemon_kernel::Io;
@@ -59,7 +59,6 @@ const HOSTS_DIR: &str = "cx";
 const INSTANCE_ID_LEN: usize = 12;
 const ENV_CODEX_HOME: &str = "CODEX_HOME";
 /// Host OS paths bubblewrap already binds read-only; a program elsewhere is bound beside them.
-const SYSTEM_RO_ROOTS: &[&str] = &["/usr", "/bin", "/sbin", "/lib", "/lib64", "/nix/store"];
 /// `sockaddr_un.sun_path` holds 104 bytes on Apple platforms and 108 elsewhere, including the NUL.
 #[cfg(target_vendor = "apple")]
 const SUN_PATH_MAX: usize = 103;
@@ -172,13 +171,6 @@ fn resolve_program(program: &Path) -> Option<PathBuf> {
             .find(|candidate| candidate.is_file())?,
     };
     std::fs::canonicalize(found).ok()
-}
-
-/// A program outside the OS paths the sandbox already binds, which must be bound to be executable inside it.
-fn unbound_program(program: &Path) -> Option<PathBuf> {
-    let program = resolve_program(program)?;
-    let bound = SYSTEM_RO_ROOTS.iter().any(|root| program.starts_with(root));
-    (!bound).then_some(program)
 }
 
 fn bridge_args(bridge: &McpBridge, endpoint: &Path) -> Vec<String> {
@@ -1496,13 +1488,11 @@ impl CodexLauncher {
             .mcp_bridge
             .as_ref()
             .map(|bridge| Path::new(&bridge.command));
-        for program in [Some(config.binary.as_path()), bridge]
-            .into_iter()
-            .flatten()
+        sandbox = sandbox.with_cli_program(&config.binary);
+        if let Some(bridge) = bridge.and_then(resolve_program)
+            && !is_os_ro_mounted(&bridge, daemon_state)
         {
-            if let Some(program) = unbound_program(program) {
-                sandbox = sandbox.with_allowed_ro_path(program);
-            }
+            sandbox = sandbox.with_allowed_ro_path(bridge);
         }
         for (name, value) in config.env.iter().chain(&context.folder_env) {
             if name != ENV_AGENT_TOKEN && name != ENV_CODEX_HOME {

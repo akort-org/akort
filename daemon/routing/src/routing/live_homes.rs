@@ -3,19 +3,9 @@
 
 use std::path::{Path, PathBuf};
 
-use super::accounts::env_user_home;
+pub use akort_daemon_containment::private_dirs::LIVE_CLI_DIRS;
 
-/// Path components under a user home; constant, so it holds even for a provider that is not registered.
-pub const LIVE_CLI_DIRS: &[&[&str]] = &[
-    &[".claude"],
-    &[".codex"],
-    &[".gemini"],
-    &[".antigravity"],
-    &[".config", "antigravity"],
-    &[".t3", "userdata", "providers"],
-    &[".local", "share", "opencode"],
-    &[".config", "opencode"],
-];
+use super::accounts::env_user_home;
 
 /// Every live CLI home under the process's own user home and under each of `extra_user_homes`.
 pub(super) fn live_cli_homes(extra_user_homes: &[&Path]) -> Vec<PathBuf> {

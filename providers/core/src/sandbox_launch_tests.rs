@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use super::*;
 
 struct Dir(PathBuf);
@@ -6,7 +8,7 @@ impl Dir {
     fn new() -> Self {
         let dir =
             std::env::temp_dir().join(format!("akort-sandbox-launch-{}", uuid::Uuid::now_v7()));
-        for name in ["work", "bin"] {
+        for name in ["work", "bin", "state/agent-sockets/agent-1"] {
             std::fs::create_dir_all(dir.join(name)).unwrap();
         }
         Self(std::fs::canonicalize(dir).unwrap())
@@ -21,7 +23,11 @@ impl Dir {
     }
 
     fn sandbox(&self) -> WorkerSandboxSpec {
-        WorkerSandboxSpec::new("agent-1", self.0.join("work"), self.0.join("sock"))
+        WorkerSandboxSpec::new(
+            "agent-1",
+            self.0.join("work"),
+            self.0.join("state/agent-sockets/agent-1"),
+        )
     }
 }
 
@@ -37,7 +43,9 @@ fn a_program_is_visible_only_when_its_name_and_its_file_are_mounted() {
     let policy = ContainmentPolicy::new();
     let sandbox = dir.sandbox();
     let hidden = dir.program("bin/claude");
-    let seen = |sandbox: &WorkerSandboxSpec, path: &Path| visible(&policy, sandbox, path);
+    let seen = |sandbox: &WorkerSandboxSpec, path: &Path| {
+        hidden_program(&policy, sandbox, path).unwrap().is_none()
+    };
 
     assert!(seen(&sandbox, Path::new("/bin/sh")));
     assert!(seen(&sandbox, &dir.program("work/claude")));
@@ -46,12 +54,37 @@ fn a_program_is_visible_only_when_its_name_and_its_file_are_mounted() {
         &sandbox.clone().with_allowed_ro_path(&hidden),
         &hidden
     ));
+    assert!(seen(&sandbox.clone().with_cli_program(&hidden), &hidden));
     let link = dir.0.join("claude");
     std::os::unix::fs::symlink("/bin/sh", &link).unwrap();
     assert!(!seen(&sandbox, &link), "the name itself is not there");
+    assert!(seen(&sandbox.clone().with_cli_program(&link), &link));
     let inside = dir.0.join("work/linked");
     std::os::unix::fs::symlink(&hidden, &inside).unwrap();
     assert!(!seen(&sandbox, &inside), "the link leads out");
+}
+
+#[test]
+fn a_cli_the_sandbox_will_not_mount_is_refused_with_the_reason() {
+    let dir = Dir::new();
+    let policy = ContainmentPolicy::new();
+    if probe_containment_available(&policy).is_err() {
+        eprintln!("SKIP: bubblewrap unavailable");
+        return;
+    }
+    let hidden = dir.program("bin/claude");
+    let sandbox = dir.sandbox().with_cli_program(&hidden);
+    assert_eq!(
+        refuse_hidden_program("claude", &policy, &sandbox, &hidden),
+        Ok(())
+    );
+    let in_state = dir.program("state/claude");
+    let sandbox = dir.sandbox().with_cli_program(&in_state);
+    let refused = refuse_hidden_program("claude", &policy, &sandbox, &in_state);
+    assert!(
+        matches!(&refused, Err(PoolError::NeverRan(reason)) if reason.to_string().contains("overlaps daemon state dir")),
+        "{refused:?}"
+    );
 }
 
 #[test]

@@ -145,7 +145,6 @@ async fn cli_provider_replies() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "sandbox does not mount a CLI installed under the home folder"]
 async fn cli_provider_in_home_bin() {
     // Where Claude Code's native installer puts it.
     assert_replies(".local/bin").await;
@@ -222,7 +221,8 @@ mod failed_launch_is_visible {
     #[tokio::test(flavor = "multi_thread")]
     async fn unmounted_binary() {
         let sandbox = Sandbox::new();
-        let cause = "No such file or directory";
-        assert_failure_visible(&sandbox, ".local/bin", &bridge_binary(), cause).await;
+        // The sandbox never shows a private folder, not even for a CLI inside it.
+        let cause = "is inside the private folder .config";
+        assert_failure_visible(&sandbox, ".config/bin", &bridge_binary(), cause).await;
     }
 }

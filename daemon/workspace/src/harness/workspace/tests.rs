@@ -72,3 +72,64 @@ fn resolve_fails_closed_when_the_dir_drifts() {
         Err(WorkspaceError::Invalid { .. })
     ));
 }
+
+fn launch_error_of_imported_project(id: &Path, state_dir: Option<&Path>) -> WorkspaceError {
+    let workspace = v1::Ref {
+        kind: IMPORTED_WORKSPACE_KIND.into(),
+        id: id.to_str().unwrap().into(),
+        ..Default::default()
+    };
+    let project = v1::Project {
+        workspace_ref: Some(workspace),
+        ..Default::default()
+    };
+    let mut state = DaemonState::default();
+    state.tables.projects.insert("p1".into(), project);
+    let sql = rusqlite::Connection::open_in_memory().unwrap();
+    sql.execute_batch(
+        "CREATE TABLE project_repo_bindings (project_id TEXT PRIMARY KEY, repo_root TEXT NOT NULL);",
+    )
+    .unwrap();
+    resolve_mission_or_project_workspace(&state, Some(&sql), None, state_dir, "p1", None)
+        .unwrap_err()
+}
+
+#[test]
+fn an_imported_folder_around_the_state_dir_says_so() {
+    let dir = TempDir::new("workspace-imported");
+    let home = std::fs::canonicalize(&dir.0).unwrap();
+    let state_dir = home.join(".local/state/akort");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    let error = launch_error_of_imported_project(&home, Some(&state_dir));
+    assert_eq!(
+        error,
+        WorkspaceError::ContainsStateDir(home.to_str().unwrap().into())
+    );
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "cannot run agents in {home:?} because it contains Akort's state folder; open a subfolder or repository instead"
+        )
+    );
+}
+
+#[test]
+fn any_other_unbound_imported_project_says_it_is_not_bound() {
+    let dir = TempDir::new("workspace-imported-other");
+    let base = std::fs::canonicalize(&dir.0).unwrap();
+    let state_dir = base.join("state");
+    let other = base.join("other");
+    for path in [&state_dir, &other] {
+        std::fs::create_dir(path).unwrap();
+    }
+    for (id, state_dir) in [
+        (other.as_path(), Some(state_dir.as_path())),
+        (&base.join("gone"), Some(&state_dir)),
+        (Path::new("imported:t3_code"), Some(&state_dir)),
+        (&base, None),
+    ] {
+        let error = launch_error_of_imported_project(id, state_dir);
+        assert_eq!(error, WorkspaceError::NotBound(id.to_str().unwrap().into()));
+        assert!(error.to_string().contains("not bound to a folder"));
+    }
+}

@@ -29,7 +29,7 @@ use akort_daemon_authz::authz::CanonicalRole;
 use akort_daemon_containment::containment::{
     ContainmentError, ContainmentPolicy, ENV_AGENT_TOKEN, ENV_MCP_SOCK, NetworkMode, SpawnIo,
     WorkerSandboxSpec, agent_home_dir, ensure_agent_home_dir, ensure_agent_socket_dir,
-    probe_containment_available, spawn_contained,
+    is_os_ro_mounted, probe_containment_available, spawn_contained,
 };
 use akort_daemon_containment::process::{Liveness, ProcessHost, ProcfsHost};
 use akort_daemon_kernel::Io;
@@ -359,7 +359,7 @@ impl ProcessServe {
             }
         }
         for program in programs {
-            if !is_os_path(program) {
+            if !is_os_ro_mounted(program, config.daemon_state_dir()) {
                 sandbox = sandbox.with_allowed_ro_path(*program);
             }
         }
@@ -390,7 +390,7 @@ impl ProcessServe {
                         )
                     })?;
                 let bridge = resolve_program(&bridge)?;
-                let mut programs = vec![binary.as_path(), bridge.as_path()];
+                let mut programs = vec![bridge.as_path()];
                 let mcp_command = config
                     .mcp_bridge
                     .as_ref()
@@ -406,6 +406,7 @@ impl ProcessServe {
                 }
                 let sandbox = self
                     .sandbox(serve, &programs, Some(socket_dir))?
+                    .with_cli_program(&binary)
                     .with_inherited_fd(password_pipe(serve.password)?);
                 let mut args: Vec<std::ffi::OsString> = vec![
                     "ingress-exec".into(),
@@ -423,10 +424,11 @@ impl ProcessServe {
             }
             None => {
                 let sandbox = self
-                    .sandbox(serve, &[binary.as_path()], None)?
+                    .sandbox(serve, &[], None)?
+                    .with_cli_program(&binary)
                     .with_extra_env(ENV_SERVER_PASSWORD, serve.password);
                 let args = serve_args.iter().map(Into::into).collect();
-                (binary, args, None, sandbox)
+                (binary.clone(), args, None, sandbox)
             }
         };
         #[cfg(unix)]
@@ -452,7 +454,7 @@ impl ProcessServe {
             stdout: log.into(),
             stderr: log_err.into(),
         };
-        refuse_hidden_program("opencode", &config.containment, &sandbox, &program)?;
+        refuse_hidden_program("opencode", &config.containment, &sandbox, &binary)?;
         let launched = spawn_contained(&config.containment, &sandbox, &program, &args, io)
             .map_err(launch_error)?
             .ready_async()
@@ -504,13 +506,6 @@ fn password_pipe(
     Err(PoolError::LaunchRefused(
         "opencode: sandboxed hosts are unsupported on this platform".into(),
     ))
-}
-
-/// Paths bwrap already mounts read-only for every worker.
-fn is_os_path(path: &Path) -> bool {
-    ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/nix/store"]
-        .iter()
-        .any(|root| path.starts_with(root))
 }
 
 /// `program` as an absolute canonical path, searching the daemon's `PATH` for a bare name.

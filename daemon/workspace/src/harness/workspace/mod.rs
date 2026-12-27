@@ -16,6 +16,8 @@ pub use crate::providers::types::launch_env::{
 use crate::state::DaemonState;
 
 pub const DIR_BINDING_KIND: &str = "dir_binding";
+/// A project imported from another app whose folder could not be bound.
+pub const IMPORTED_WORKSPACE_KIND: &str = "imported_workspace";
 pub const MAX_LAUNCH_FOLDERS_MANIFEST_BYTES: usize = 512 * 1024;
 
 #[derive(serde::Serialize)]
@@ -44,6 +46,12 @@ pub struct ResolvedWorkspace {
 pub enum WorkspaceError {
     #[error("unknown workspace {0:?}")]
     Unknown(String),
+    #[error(
+        "cannot run agents in {0:?} because it contains Akort's state folder; open a subfolder or repository instead"
+    )]
+    ContainsStateDir(String),
+    #[error("project workspace {0:?} is read-only: it is not bound to a folder")]
+    NotBound(String),
     #[error("workspace {id:?} at {path:?} is unusable: {reason}")]
     Invalid {
         id: String,
@@ -269,7 +277,7 @@ pub fn resolve_mission_or_project_workspace(
             }
             _ => resolve_bound_root_fallback(project_id, sql, state_dir)?
                 .map(|cwd| ResolvedWorkspace::simple(cwd, WorkspaceOrigin::LegacyBinding))
-                .ok_or_else(|| WorkspaceError::Unknown(ws.id.clone())),
+                .ok_or_else(|| unbound_workspace(ws, state_dir)),
         };
     }
 
@@ -281,6 +289,21 @@ pub fn resolve_mission_or_project_workspace(
     }
 
     resolve_tracked_default_folder(project_id, sql, state_dir)
+}
+
+fn unbound_workspace(ws: &v1::Ref, state_dir: Option<&Path>) -> WorkspaceError {
+    if ws.kind != IMPORTED_WORKSPACE_KIND {
+        return WorkspaceError::Unknown(ws.id.clone());
+    }
+    let state = state_dir.and_then(|dir| std::fs::canonicalize(dir).ok());
+    let root = Path::new(&ws.id);
+    let root = root.is_absolute().then(|| std::fs::canonicalize(root).ok());
+    match (state, root.flatten()) {
+        (Some(state), Some(root)) if state.starts_with(&root) => {
+            WorkspaceError::ContainsStateDir(ws.id.clone())
+        }
+        _ => WorkspaceError::NotBound(ws.id.clone()),
+    }
 }
 
 fn read_persisted_tracked(
