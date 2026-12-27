@@ -46,10 +46,14 @@ pub enum ConversionError {
 pub mod chat_ux;
 pub use chat_ux::*;
 
+mod account_health;
+pub use account_health::account_health_admits;
 mod account_login;
 pub mod account_name;
 pub mod desktop_state;
 pub mod endpoint_uri;
+mod model_rank;
+pub use model_rank::{DefaultModelRank, default_model_rank};
 pub mod onboarding;
 pub mod upstream_identity;
 

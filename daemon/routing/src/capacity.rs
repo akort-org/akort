@@ -1,10 +1,10 @@
 use std::collections::{HashMap, HashSet};
 
 use akort_proto::v1;
-use akort_proto::v1::{AccountHealth, AccountLifecycleStatus as Status, AgentState, IssueCode};
+use akort_proto::v1::{AccountLifecycleStatus as Status, AgentState, IssueCode};
 
 use crate::error::{Rejection, issue};
-use crate::state::{AccountMeta, DaemonState, account_health, account_status, agent_state};
+use crate::state::{AccountMeta, DaemonState, account_status, agent_state};
 use crate::storage::Tx;
 use akort_daemon_kernel::outbox::{OUTBOX_KIND_RESTART_AGENT, OUTBOX_KIND_SEND};
 
@@ -73,12 +73,7 @@ pub fn now_ms(tx: &Tx) -> i64 {
 }
 
 #[doc(hidden)]
-pub fn account_health_admits(account: &v1::Account) -> bool {
-    matches!(
-        account_health(account),
-        Some(AccountHealth::Healthy | AccountHealth::Unknown)
-    )
-}
+pub use akort_proto::account_health_admits;
 
 /// Only ACTIVE accounts with healthy or unverified health admit new pins, subject to AIMD and slot capacity.
 pub fn account_admits(

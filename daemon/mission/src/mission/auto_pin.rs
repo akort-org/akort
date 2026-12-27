@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 
+use akort_proto::default_model_rank;
 use akort_proto::v1;
 use akort_proto::v1::{AccountLifecycleStatus, AgentState, IssueCode};
 
@@ -260,7 +261,7 @@ fn pools_of(state: &DaemonState, harness_key: &str) -> BTreeSet<String> {
 }
 
 /// The harness's routes, best first: the wanted model, then local before remote, then the provider's preferred
-/// models. Models that need the Owner are left out, the wanted one too.
+/// models, then by tier and version. Models that need the Owner are left out, the wanted one too.
 fn candidate_routes(
     tx: &Tx,
     agent_id: &str,
@@ -308,11 +309,10 @@ fn candidate_routes(
         model.host_environment_id.is_empty() || model.host_environment_id == exec_env
     };
     models.sort_by_key(|model| {
-        let place = preferred.iter().position(|key| *key == model.model_key);
         (
             match_rank(&model.model_key),
             !is_local(model),
-            place.unwrap_or(preferred.len()),
+            default_model_rank(preferred, &model.model_key),
             model.model_key.clone(),
             model.host_environment_id.clone(),
         )

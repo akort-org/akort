@@ -200,6 +200,18 @@ async fn create_pins_by_catalogue_order_then_preferred_models() {
 }
 
 #[tokio::test]
+async fn a_newer_opus_than_any_preferred_model_is_picked_before_fable() {
+    let dir = TestDir::new("auto-pin-newer");
+    let d = common::open_seeded(&dir, clock());
+    forget_policies(&d).await;
+    connect_only(&d, &[ids::HARNESS_CLAUDE]).await;
+    let live = &["claude-fable-5-2", "claude-haiku-5-5", "claude-opus-5-7"];
+    list_models(&d, ids::HARNESS_CLAUDE, live).await;
+    let thread = create(&d).await;
+    assert_eq!(route_of(&d, &thread.agent), on("claude", "claude-opus-5-7"));
+}
+
+#[tokio::test]
 async fn a_scarce_model_is_never_auto_picked() {
     let dir = TestDir::new("auto-pin-scarce");
     let d = common::open_seeded(&dir, clock());
