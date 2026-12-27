@@ -1,3 +1,5 @@
+#[cfg(target_os = "linux")]
+mod cli_program;
 pub mod egress;
 
 use std::collections::BTreeMap;
@@ -192,6 +194,8 @@ pub struct WorkerSandboxSpec {
     pub agent_id: String,
     pub worktree_path: PathBuf,
     pub allowed_ro_paths: Vec<PathBuf>,
+    /// The worker's own CLI, an absolute path or a bare name on `PATH`; mounted read-only wherever it is installed.
+    pub cli_program: Option<PathBuf>,
     /// Canonical regular files inside `$STATE_DIR/launch_context/` bound read-only into the sandbox.
     pub ro_state_files: Vec<PathBuf>,
     pub rw_paths: Vec<PathBuf>,
@@ -281,6 +285,7 @@ impl WorkerSandboxSpec {
             agent_id: agent_id.into(),
             worktree_path: worktree_path.into(),
             allowed_ro_paths: Vec::new(),
+            cli_program: None,
             ro_state_files: Vec::new(),
             rw_paths: Vec::new(),
             allowed_rw_paths: Vec::new(),
@@ -306,6 +311,11 @@ impl WorkerSandboxSpec {
 
     pub fn with_allowed_ro_path(mut self, path: impl Into<PathBuf>) -> Self {
         self.allowed_ro_paths.push(path.into());
+        self
+    }
+
+    pub fn with_cli_program(mut self, program: impl Into<PathBuf>) -> Self {
+        self.cli_program = Some(program.into());
         self
     }
 
@@ -1684,9 +1694,25 @@ const OS_RO_EXEC_ROOTS: &[&str] = &[
     "/run/current-system/sw",
 ];
 
-pub fn is_os_ro_mounted(canonical_path: &Path) -> bool {
+/// Whether the sandbox shows `/opt`, which it must not when `state_dir` overlaps it.
+#[cfg(target_os = "linux")]
+fn mounts_opt(state_dir: Option<&Path>) -> bool {
+    let Ok(opt) = std::fs::canonicalize("/opt") else {
+        return false;
+    };
+    let clear = |state_dir: &Path| {
+        let state_dir = std::fs::canonicalize(state_dir).unwrap_or_else(|_| state_dir.into());
+        reject_state_dir_overlap(&opt, &state_dir, "/opt").is_ok()
+    };
+    opt.is_dir() && state_dir.is_none_or(clear)
+}
+
+pub fn is_os_ro_mounted(canonical_path: &Path, state_dir: &Path) -> bool {
     #[cfg(target_os = "linux")]
     {
+        if canonical_path.starts_with("/opt") && mounts_opt(Some(state_dir)) {
+            return true;
+        }
         OS_RO_EXEC_ROOTS.iter().any(|root| {
             canonical_path.starts_with(root)
                 || std::fs::canonicalize(root)
@@ -1696,7 +1722,7 @@ pub fn is_os_ro_mounted(canonical_path: &Path) -> bool {
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = canonical_path;
+        let _ = (canonical_path, state_dir);
         false
     }
 }
@@ -1778,7 +1804,7 @@ pub fn resolve_contained_executable(
 }
 
 #[cfg(target_os = "linux")]
-fn os_ro_mounts() -> Vec<Mount> {
+fn os_ro_mounts(state_dir: Option<&Path>) -> Vec<Mount> {
     let mut mounts = vec![Mount::RoBind("/usr".into())];
     mounts.extend(
         ["/bin", "/sbin", "/lib", "/lib64"]
@@ -1791,6 +1817,11 @@ fn os_ro_mounts() -> Vec<Mount> {
             .filter(|entry| Path::new(entry).is_dir())
             .map(|entry| Mount::RoBind(entry.into())),
     );
+    if mounts_opt(state_dir) {
+        mounts.push(Mount::RoBind("/opt".into()));
+    } else if Path::new("/opt").is_dir() {
+        tracing::warn!("/opt overlaps the daemon state dir; the sandbox does not show it");
+    }
     // Mount only TLS/runtime config from /etc; deliberately omit /etc/resolv.conf.
     mounts.extend(
         [
@@ -1813,8 +1844,12 @@ fn os_ro_mounts() -> Vec<Mount> {
 }
 
 #[cfg(target_os = "linux")]
-fn worker_mounts(paths: &ValidatedPaths) -> Result<Vec<Mount>, ContainmentError> {
-    let mut mounts = os_ro_mounts();
+fn worker_mounts(
+    spec: &WorkerSandboxSpec,
+    paths: &ValidatedPaths,
+) -> Result<Vec<Mount>, ContainmentError> {
+    let mut mounts = os_ro_mounts(Some(&paths.state_dir));
+    let after_os = mounts.len();
     mounts.extend(paths.allowed_rw_paths.iter().cloned().map(Mount::Bind));
     mounts.extend(paths.ro_paths.iter().cloned().map(Mount::RoBind));
     mounts.extend(paths.ro_state_files.iter().cloned().map(Mount::RoBind));
@@ -1836,6 +1871,12 @@ fn worker_mounts(paths: &ValidatedPaths) -> Result<Vec<Mount>, ContainmentError>
             sockets
         }
     };
+    if let Some(program) = &spec.cli_program {
+        let env = collect_sandbox_env(spec, paths);
+        let cli = cli_program::cli_mounts(&cli_scope(&mounts, spec, paths, &env), program)?;
+        // Below every other bind, so a package folder never hides a worktree inside it.
+        mounts.splice(after_os..after_os, cli);
+    }
     let state_dir_grants: Vec<&PathBuf> = socket_grants
         .into_iter()
         .chain(paths.rw_paths.iter())
@@ -1843,6 +1884,50 @@ fn worker_mounts(paths: &ValidatedPaths) -> Result<Vec<Mount>, ContainmentError>
         .collect();
     validate_mounts(&mounts, &paths.state_dir, &state_dir_grants)?;
     Ok(mounts)
+}
+
+#[cfg(target_os = "linux")]
+fn cli_scope<'a>(
+    planned: &'a [Mount],
+    spec: &WorkerSandboxSpec,
+    paths: &'a ValidatedPaths,
+    env: &'a BTreeMap<String, String>,
+) -> cli_program::Scope<'a> {
+    let user_homes = [
+        std::env::var_os("HOME").map(PathBuf::from),
+        spec.extra_env.get("HOME").map(PathBuf::from),
+    ];
+    cli_program::Scope {
+        planned,
+        state_dir: &paths.state_dir,
+        user_homes: user_homes
+            .into_iter()
+            .flatten()
+            .filter(|home| home.is_absolute())
+            .collect(),
+        search_path: OsStr::new(env.get("PATH").map_or("", String::as_str)),
+    }
+}
+
+/// Where `program` is installed when no file it can mean is visible inside `spec`'s sandbox.
+pub fn hidden_program(
+    policy: &ContainmentPolicy,
+    spec: &WorkerSandboxSpec,
+    program: &Path,
+) -> Result<Option<PathBuf>, ContainmentError> {
+    #[cfg(target_os = "linux")]
+    {
+        let paths = validate_spec(policy, spec)?;
+        let mounts = worker_mounts(spec, &paths)?;
+        let env = collect_sandbox_env(spec, &paths);
+        let scope = cli_scope(&mounts, spec, &paths, &env);
+        Ok(cli_program::hidden(&scope, program))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (policy, spec, program);
+        Ok(None)
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -1889,7 +1974,7 @@ pub fn planned_bwrap_mount_args(
     spec: &WorkerSandboxSpec,
 ) -> Result<Vec<OsString>, ContainmentError> {
     let paths = validate_spec(policy, spec)?;
-    let mounts = worker_mounts(&paths)?;
+    let mounts = worker_mounts(spec, &paths)?;
     let mut args = Vec::new();
     append_mounts(&mut args, &mounts);
     Ok(args)
@@ -1927,7 +2012,7 @@ pub fn probe_containment_available(
     if policy.disable_userns {
         args.push("--disable-userns".into());
     }
-    append_mounts(&mut args, &os_ro_mounts());
+    append_mounts(&mut args, &os_ro_mounts(None));
     if seccomp_file.is_some() {
         args.push("--seccomp".into());
         args.push(SECCOMP_CHILD_FD.to_string().into());
@@ -2106,7 +2191,7 @@ fn spawn_bwrap_contained(
     program_args: &[OsString],
     io: SpawnIo,
 ) -> Result<(Child, LaunchStatus, Ack), ContainmentError> {
-    let mounts = worker_mounts(paths)?;
+    let mounts = worker_mounts(spec, paths)?;
     let seccomp_file = create_seccomp_memfd(policy)?;
     let token_fd = launch_token_fd(spec)?;
     let (status, status_child) = std::os::unix::net::UnixStream::pair()?;
@@ -2556,7 +2641,7 @@ mod tests {
         policy: &ContainmentPolicy,
         spec: &WorkerSandboxSpec,
     ) -> Result<Vec<Mount>, ContainmentError> {
-        worker_mounts(&validate_spec(policy, spec)?)
+        worker_mounts(spec, &validate_spec(policy, spec)?)
     }
 
     fn assert_invalid(spec: &WorkerSandboxSpec) {
@@ -2792,7 +2877,7 @@ mod tests {
     #[test]
     fn refuses_state_dir_nested_under_system_bound_path() {
         let state_dir = std::fs::canonicalize("/usr/share").expect("system path");
-        let mounts = os_ro_mounts();
+        let mounts = os_ro_mounts(None);
         assert!(mounts.contains(&Mount::RoBind("/usr".into())));
         assert!(matches!(
             validate_mounts(&mounts, &state_dir, &[]),

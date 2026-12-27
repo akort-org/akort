@@ -1425,6 +1425,7 @@ fn build_sandbox_spec(
         };
     }
     sandbox
+        .with_cli_program(&config.binary)
         .with_scope_join(spec.scope_join.clone())
         .with_rw_path(claude_home)
         .with_extra_env(ENV_CLAUDE_CONFIG_DIR, claude_home.to_string_lossy())

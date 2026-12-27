@@ -671,7 +671,11 @@ fn resolve_agent_store_workspace(
                 Some((scope, Some(resolved.cwd)))
             }
         },
-        Err(WorkspaceError::Unknown(workspace_id)) => Some((workspace_id, None)),
+        Err(
+            WorkspaceError::Unknown(workspace_id)
+            | WorkspaceError::ContainsStateDir(workspace_id)
+            | WorkspaceError::NotBound(workspace_id),
+        ) => Some((workspace_id, None)),
         Err(WorkspaceError::NoWorkspace(_)) => None,
         Err(WorkspaceError::Invalid { reason, .. }) => {
             tracing::warn!(
@@ -1047,7 +1051,7 @@ pub fn prepare_contained_stdio_launch(
     }
     let mut spec = WorkerSandboxSpec::new(worker_id, workspace_path, sock_dir)
         .with_allow_uncontained_local_workers(policy.allow_uncontained_local_workers);
-    if !crate::containment::is_os_ro_mounted(&canonical_exe)
+    if !crate::containment::is_os_ro_mounted(&canonical_exe, &state_dir_canon)
         && !canonical_exe.starts_with(&workspace_canon)
     {
         spec = spec.with_allowed_ro_path(&canonical_exe);

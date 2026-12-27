@@ -19,7 +19,7 @@ use crate::error::{Rejection, gate_blocked, invalid, not_found, revision_conflic
 use crate::harness::session_store::{
     MigratedThreadMeta, delete_migrated_thread_meta, write_migrated_thread_meta,
 };
-use crate::harness::workspace::DIR_BINDING_KIND;
+use crate::harness::workspace::{DIR_BINDING_KIND, IMPORTED_WORKSPACE_KIND};
 use crate::harness::{
     MCP_SERVER_GENERATION_META_PREFIX, McpServerDrainAction, McpServerDrainEvent,
     OUTBOX_KIND_MCP_SERVER_DRAIN,
@@ -67,7 +67,6 @@ pub fn seed_t3_snapshot_db(path: &Path, sql: &str) -> Result<(), String> {
 pub const MAX_MIGRATED_THREAD_MESSAGES: usize = 500;
 const UNSCRUBBED_MIGRATION_REDACTED: &str =
     "[Content redacted during migration due to unparsed sensitive text]";
-const IMPORTED_WORKSPACE_KIND: &str = "imported_workspace";
 const IMPORT_PREFERENCES_META_KEY: &str = "import.preferences";
 
 #[doc(hidden)]

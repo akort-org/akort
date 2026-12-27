@@ -1,13 +1,12 @@
 //! What a contained CLI launch that did not come up proves, for every adapter that launches one.
 
 use std::io::ErrorKind::{NotFound, PermissionDenied};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use akort_daemon_containment::containment::{
-    ContainmentError, ContainmentPolicy, WorkerSandboxSpec, is_os_ro_mounted,
+    ContainmentError, ContainmentPolicy, WorkerSandboxSpec, hidden_program,
     probe_containment_available,
 };
-use akort_daemon_containment::exec_path::canonical_executable_file;
 
 use crate::pool::{NotRun, PoolError};
 
@@ -37,67 +36,16 @@ pub fn refuse_hidden_program(
     sandbox: &WorkerSandboxSpec,
     program: &Path,
 ) -> Result<(), PoolError> {
-    let installed = installed_as(program, sandbox);
-    let Some(hidden) = installed.first() else {
-        return Ok(());
+    let refused = match hidden_program(policy, sandbox, program) {
+        Ok(None) => return Ok(()),
+        Ok(Some(program)) => PoolError::NeverRan(NotRun::Hidden { adapter, program }),
+        Err(error) => contained_launch_error(adapter, error),
     };
-    if installed.iter().any(|path| visible(policy, sandbox, path))
-        || probe_containment_available(policy).is_err()
-    {
-        return Ok(());
+    // Without a sandbox the launch path decides.
+    match probe_containment_available(policy) {
+        Ok(_) => Err(refused),
+        Err(_) => Ok(()),
     }
-    Err(PoolError::NeverRan(NotRun::Hidden {
-        adapter,
-        program: hidden.clone(),
-    }))
-}
-
-/// The executables `program` can mean: itself, or every match of a bare name on the sandbox's `PATH`.
-fn installed_as(program: &Path, sandbox: &WorkerSandboxSpec) -> Vec<PathBuf> {
-    let candidates: Vec<PathBuf> = if program.is_absolute() {
-        vec![program.to_path_buf()]
-    } else if program.components().count() == 1 {
-        let path = sandbox
-            .extra_env
-            .get("PATH")
-            .map(Into::into)
-            .or_else(|| std::env::var_os("PATH"))
-            .unwrap_or_default();
-        std::env::split_paths(&path)
-            .filter(|dir| dir.is_absolute())
-            .map(|dir| dir.join(program))
-            .collect()
-    } else {
-        Vec::new()
-    };
-    candidates
-        .into_iter()
-        .filter(|path| canonical_executable_file(path).is_ok())
-        .collect()
-}
-
-/// Both the name the sandbox execs and the file behind it must be mounted.
-fn visible(policy: &ContainmentPolicy, sandbox: &WorkerSandboxSpec, path: &Path) -> bool {
-    let mounts: Vec<&PathBuf> = [
-        &policy.extra_ro_paths,
-        &sandbox.allowed_ro_paths,
-        &sandbox.allowed_rw_paths,
-        &sandbox.rw_paths,
-        &sandbox.ro_state_files,
-    ]
-    .into_iter()
-    .flatten()
-    .chain([&sandbox.worktree_path])
-    .chain(&sandbox.egress_forwarder)
-    .collect();
-    let mounted = |path: &Path| {
-        is_os_ro_mounted(path)
-            || mounts.iter().any(|mount| {
-                path.starts_with(mount)
-                    || std::fs::canonicalize(mount).is_ok_and(|mount| path.starts_with(mount))
-            })
-    };
-    canonical_executable_file(path).is_ok_and(|file| mounted(path) && mounted(&file))
 }
 
 /// Whether `line` is the launcher's shell, which runs as `--`, failing; only with exit code 126 or 127 was it its `exec`.
