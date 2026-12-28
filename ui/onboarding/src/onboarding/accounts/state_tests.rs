@@ -66,18 +66,22 @@ fn opening_the_step_searches_once_and_check_again_searches_anew(cx: &mut TestApp
 }
 
 #[gpui::test]
-fn the_demo_host_has_three_logins_found_and_ticked(cx: &mut TestAppContext) {
+fn the_demo_host_has_four_logins_found_and_ticked(cx: &mut TestAppContext) {
     let page = Page::open(cx, Host::default());
     let view = page.searched(cx);
     assert_eq!(
         ids(&view),
-        ["found-claude", "found-codex", "found-antigravity"]
+        [
+            "found-claude",
+            "found-codex",
+            "found-antigravity",
+            "found-opencode"
+        ]
     );
-    assert_eq!((view.ticked(), view.selected()), (3, (3, 3)));
+    assert_eq!((view.ticked(), view.selected()), (4, (4, 4)));
     let labels: Vec<&str> = view.sign_ins.iter().map(|p| p.label.as_str()).collect();
-    assert_eq!(labels, ["Claude", "Codex", "Antigravity"]);
-    let note = "OpenCode is signed in here too. Akort cannot copy that login yet: OpenCode logins only work inside OpenCode for now.";
-    assert_eq!(view.notes, [note]);
+    assert_eq!(labels, ["Claude", "Codex", "Antigravity", "OpenCode"]);
+    assert!(view.notes.is_empty());
     assert_eq!(view.notice, None);
 }
 
@@ -87,12 +91,12 @@ fn another_session_starts_over(cx: &mut TestAppContext) {
         Page::open(cx, Host::default()),
         Page::open(cx, Host::default()),
     );
-    assert_eq!(first.searched(cx).ticked(), 3);
+    assert_eq!(first.searched(cx).ticked(), 4);
     first.update(cx, |_, cx| {
         found_mut("found-claude", cx).unwrap().ticked = false;
     });
-    assert_eq!(first.view(cx).ticked(), 2);
-    assert_eq!(second.searched(cx).ticked(), 3);
+    assert_eq!(first.view(cx).ticked(), 3);
+    assert_eq!(second.searched(cx).ticked(), 4);
 }
 
 #[gpui::test]
@@ -172,13 +176,13 @@ fn a_failed_search_says_so_and_keeps_the_rows(cx: &mut TestAppContext) {
     assert_eq!(view.stage, Stage::NotSearched);
     assert!(view.notice.unwrap().contains("did not search"));
 
-    assert_eq!(page.check_again(cx).ticked(), 3);
+    assert_eq!(page.check_again(cx).ticked(), 4);
     page.update(cx, |_, cx| {
         found_mut("found-codex", cx).unwrap().ticked = false;
     });
     page.answers([Answer::Down]);
     let view = page.check_again(cx);
-    assert_eq!((view.stage, view.ticked()), (Stage::Found, 2));
+    assert_eq!((view.stage, view.ticked()), (Stage::Found, 3));
     assert!(view.notice.is_some());
 }
 
@@ -224,7 +228,7 @@ fn a_blocked_provider_and_a_made_up_one_work_like_any_other(cx: &mut TestAppCont
     assert_eq!(view.ticked(), 2, "a blocker stops only the sign-in");
     assert_eq!(view.rows[1].provider.label, "Sixth Sense");
     let open: Vec<bool> = view.sign_ins.iter().map(|p| p.can_sign_in()).collect();
-    assert_eq!(open, [false, true, true, true]);
+    assert_eq!(open, [false, true, true, true, true]);
 
     page.update(cx, |_, cx| step(cx).page = StepPage::AddAccount);
     let adding = page.view(cx).adding.expect("a provider is chosen");
@@ -362,7 +366,7 @@ fn every_opening_searches_and_the_rows_stay_meanwhile(cx: &mut TestAppContext) {
         page.go(cx, Some(OnboardingStep::Connect));
         let view = page.view(cx);
         assert!(view.searching);
-        assert_eq!((view.stage, view.ticked()), (Stage::Found, 2));
+        assert_eq!((view.stage, view.ticked()), (Stage::Found, 3));
         assert!(!page.searched(cx).searching);
         expected += 1;
         assert_eq!(searches(), expected);
@@ -402,6 +406,6 @@ fn an_answer_after_the_step_was_left_moves_nobody(cx: &mut TestAppContext) {
         assert_eq!(s.active_management, next);
         assert!(step(cx).page == StepPage::List && step(cx).focus_next.is_none());
     });
-    assert_eq!(page.view(cx).ticked(), 3);
+    assert_eq!(page.view(cx).ticked(), 4);
     assert_eq!(*page.host.searches.lock(), 1);
 }

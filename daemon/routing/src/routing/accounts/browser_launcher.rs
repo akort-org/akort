@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use akort_daemon_kernel::provider_catalog::{CatalogEntry, HomeContract, ProviderCatalog};
 
-use super::login_process::ParentEnv;
+use super::login_process::{LoginEnv, ParentEnv};
 use crate::containment::{DirChainMode, open_private_dir_chain};
 
 const LAUNCHER_DIR: &str = "login-browser";
@@ -57,6 +57,30 @@ while [ -n "$rest" ]; do
 done
 run xdg-open "$url"
 "#;
+
+/// Builds the command that opens `url` via the `BROWSER` launcher in `env`.
+pub(super) fn open_url_command(
+    env: &LoginEnv,
+    url: &str,
+) -> Result<std::process::Command, &'static str> {
+    let Some(browser) = env
+        .iter()
+        .rfind(|(key, _)| *key == "BROWSER")
+        .map(|(_, value)| value.as_os_str())
+        .filter(|value| !value.is_empty())
+    else {
+        tracing::warn!(
+            code = "login_url_no_browser_launcher",
+            "no browser launcher is available to open the sign-in link"
+        );
+        return Err("no browser launcher is available to open the sign-in link");
+    };
+    let mut cmd = std::process::Command::new(browser);
+    cmd.arg(url)
+        .env_clear()
+        .envs(env.iter().map(|(key, value)| (*key, value.as_os_str())));
+    Ok(cmd)
+}
 
 /// Falls back to the user's own `BROWSER`, which then opens with the isolated home.
 pub(super) fn browser(

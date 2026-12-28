@@ -75,6 +75,7 @@ impl AccountProviders for Listed {
     fn login_style(&self, provider: &str) -> Option<LoginStyle> {
         match provider {
             "pasted" => Some(LoginStyle::PasteCode { url_hosts: &[] }),
+            "printed" => Some(LoginStyle::OpensPrintedUrl { url_hosts: &[] }),
             "second" => Some(LoginStyle::OpensBrowser),
             _ => None,
         }
@@ -163,6 +164,14 @@ fn every_fact_of_an_entry_reaches_its_descriptor() {
     assert_eq!(rows[1].hooks, Some(hooks));
     let pasted = rows[2].hooks.as_ref().unwrap();
     assert!(pasted.browser_login && pasted.login_paste_code);
+}
+
+#[test]
+fn opens_printed_url_sets_browser_login_without_paste_code() {
+    let rows = list(vec![entry("printed")], None);
+    let hooks = rows[0].hooks.as_ref().unwrap();
+    assert!(hooks.browser_login);
+    assert!(!hooks.login_paste_code);
 }
 
 #[test]

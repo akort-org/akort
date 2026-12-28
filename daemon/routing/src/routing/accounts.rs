@@ -45,6 +45,8 @@ pub mod identity;
 #[doc(hidden)]
 pub mod login_process;
 #[doc(hidden)]
+pub use login_process::open_login_url;
+#[doc(hidden)]
 pub mod usable;
 #[cfg(any(windows, test))]
 pub(crate) use crate::fsutil::is_unique_file_id;

@@ -150,7 +150,11 @@ mod tests {
 
     #[test]
     fn an_issue_without_a_provider_or_a_reason_is_still_a_sentence() {
-        let snapshot = listing(demo_five());
+        let mut providers = demo_five();
+        let mut nohooks = super::super::provider::tests::descriptor("nohooks", "NoHooks");
+        nohooks.hooks = None;
+        providers.push(nohooks);
+        let snapshot = listing(providers);
         let issue = |provider: &str, reason: &str, uncopyable| v1::LocalLoginIssue {
             provider_key: provider.to_owned(),
             source_path: String::new(),
@@ -160,7 +164,7 @@ mod tests {
         let issues = [
             issue("", "", true),
             issue("", "no room", true),
-            issue("opencode", "no room.", true),
+            issue("nohooks", "no room.", true),
             issue("codex", " ", false),
             issue("", ".", false),
         ];
@@ -174,7 +178,7 @@ mod tests {
             notes(&[], sources),
             [
                 "An unnamed provider is signed in here. Akort cannot copy that login yet.",
-                "An unnamed provider and OpenCode are signed in here. Akort cannot copy those logins yet: no room.",
+                "An unnamed provider and NoHooks are signed in here. Akort cannot copy those logins yet: no room.",
                 "Akort could not check Codex completely.",
                 "Akort could not check this computer completely.",
             ]

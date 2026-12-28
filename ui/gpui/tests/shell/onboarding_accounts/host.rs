@@ -58,11 +58,28 @@ pub fn two_logins() -> Vec<v1::DetectedLogin> {
     vec![claude_login(), codex_login()]
 }
 
-pub fn uncopyable_opencode() -> v1::LocalLoginIssue {
+pub fn synthetic_provider() -> v1::ProviderDescriptor {
+    v1::ProviderDescriptor {
+        provider_key: "synthetic".to_owned(),
+        harness_key: "synthetic".to_owned(),
+        label: "Synthetic".to_owned(),
+        account_label: "Synthetic".to_owned(),
+        badge: Some(v1::ProviderBadge {
+            letters: "Sy".to_owned(),
+            fill_rgb: 0x1E222D,
+            edge_rgb: 0x32394B,
+            text_rgb: 0xD5D9E4,
+        }),
+        hooks: Some(v1::ProviderHooks::default()),
+        ..Default::default()
+    }
+}
+
+pub fn uncopyable_synthetic() -> v1::LocalLoginIssue {
     v1::LocalLoginIssue {
-        provider_key: "opencode".to_owned(),
-        source_path: "/home/me/.local/share/opencode".to_owned(),
-        reason: "OpenCode logins only work inside OpenCode for now".to_owned(),
+        provider_key: "synthetic".to_owned(),
+        source_path: "/home/me/.local/share/synthetic".to_owned(),
+        reason: "Synthetic logins only work inside Synthetic for now".to_owned(),
         uncopyable: true,
     }
 }

@@ -91,7 +91,7 @@ fn the_layout_is_one_private_login_file() {
     let names: Vec<_> = LAYOUT.files.iter().map(|file| file.name).collect();
     assert_eq!(names, ["auth.json"]);
     assert_eq!(LAYOUT.files[0].max_bytes, 1024 * 1024);
-    assert_eq!(LAYOUT.folder, None);
+    assert!(LAYOUT.folder.is_empty());
 }
 
 #[test]

@@ -61,58 +61,85 @@ mod unix {
         }
     }
 
+    #[derive(Debug, Clone, Copy)]
+    struct CreatedFolder {
+        depth: usize,
+        name: &'static str,
+    }
+
     /// What one [`write_login`] created, removable until the account is stored.
     #[derive(Debug)]
     #[must_use = "a refused add must roll this back"]
     pub struct WrittenLogin {
         home: CheckedDir,
-        /// `None`: the files lie in the home itself.
-        folder: Option<CheckedDir>,
-        created_folder: Option<&'static str>,
+        /// Nested layout folders in depth order; empty means the files lie in the home itself.
+        folders: Vec<CheckedDir>,
+        created_folders: Vec<CreatedFolder>,
         files: Vec<(String, EntryId)>,
     }
 
     impl WrittenLogin {
-        fn target(&self) -> &CheckedDir {
-            self.folder.as_ref().unwrap_or(&self.home)
+        fn dir_at(&self, depth: usize) -> &CheckedDir {
+            match depth.checked_sub(1) {
+                Some(index) => &self.folders[index],
+                None => &self.home,
+            }
         }
 
-        /// Removes the files, then the folder if this call made it; an entry replaced since then is left and logged.
+        fn target(&self) -> &CheckedDir {
+            self.folders.last().unwrap_or(&self.home)
+        }
+
+        /// Removes the files, then any folders this call made (deepest first); an entry replaced since then is left and logged.
         pub fn rollback(self) {
             for (name, id) in self.files.iter().rev() {
                 remove(self.target(), name, Some(*id), AtFlags::empty());
             }
-            if let Some(name) = self.created_folder {
+            for created in self.created_folders.iter().rev() {
+                let parent = self.dir_at(created.depth);
                 let id = self
-                    .folder
-                    .as_ref()
+                    .folders
+                    .get(created.depth)
                     .and_then(|folder| folder.metadata().ok())
                     .map(|meta| EntryId::from(&meta));
-                remove(&self.home, name, id, AtFlags::REMOVEDIR);
+                remove(parent, created.name, id, AtFlags::REMOVEDIR);
             }
         }
 
-        fn open_folder(&mut self, name: &'static str) -> Result<(), AccountError> {
-            let path = Path::new(name);
-            single_name(path).map_err(bad_import)?;
-            match rustix::fs::mkdirat(self.home.file(), path, Mode::RWXU) {
-                Ok(()) => self.created_folder = Some(name),
-                Err(Errno::EXIST) => {}
-                Err(error) => return Err(bad_import(format!("cannot create {name}: {error}"))),
+        fn open_folders(&mut self, components: &[&'static str]) -> Result<(), AccountError> {
+            for &name in components {
+                let path = Path::new(name);
+                single_name(path).map_err(bad_import)?;
+                let depth = self.folders.len();
+                let created =
+                    match rustix::fs::mkdirat(self.dir_at(depth).file(), path, Mode::RWXU) {
+                        Ok(()) => {
+                            self.created_folders.push(CreatedFolder { depth, name });
+                            true
+                        }
+                        Err(Errno::EXIST) => false,
+                        Err(error) => {
+                            return Err(bad_import(format!("cannot create {name}: {error}")));
+                        }
+                    };
+                let folder = self
+                    .dir_at(depth)
+                    .open_child(path)
+                    .map_err(bad_import)?
+                    .ok_or_else(|| bad_import(format!("{name} vanished while it was opened")))?;
+                self.folders.push(folder);
+                let folder = self.folders.last().expect("folder was just pushed");
+                if created {
+                    rustix::fs::fchmod(folder.file(), Mode::RWXU)
+                        .map_err(|e| bad_import(format!("cannot make {name} private: {e}")))?;
+                }
+                if !private_folder(folder) {
+                    return Err(bad_import(format!(
+                        "{name} must be private to its owner (0700)"
+                    )));
+                }
             }
-            let folder = self
-                .home
-                .open_child(path)
-                .map_err(bad_import)?
-                .ok_or_else(|| bad_import(format!("{name} vanished while it was opened")))?;
-            let folder = self.folder.insert(folder);
-            if self.created_folder.is_some() {
-                rustix::fs::fchmod(folder.file(), Mode::RWXU)
-                    .map_err(|e| bad_import(format!("cannot make {name} private: {e}")))?;
-            }
-            private_folder(folder)
-                .then_some(())
-                .ok_or_else(|| bad_import(format!("{name} must be private to its owner (0700)")))
+            Ok(())
         }
 
         fn write_file(&mut self, name: &'static str, bytes: &[u8]) -> Result<(), AccountError> {
@@ -153,9 +180,7 @@ mod unix {
         }
 
         fn write_all(&mut self, login: &FoundLogin) -> Result<(), AccountError> {
-            if let Some(name) = login.layout.folder {
-                self.open_folder(name)?;
-            }
+            self.open_folders(login.layout.folder)?;
             for (name, _) in login.files.iter() {
                 single_name(Path::new(name)).map_err(bad_import)?;
                 match rustix::fs::statat(self.target().file(), name, AtFlags::SYMLINK_NOFOLLOW) {
@@ -171,7 +196,7 @@ mod unix {
             for (name, bytes) in login.files.iter() {
                 self.write_file(name, bytes)?;
             }
-            for folder in self.folder.iter().chain([&self.home]) {
+            for folder in self.folders.iter().rev().chain([&self.home]) {
                 rustix::fs::fsync(folder.file())
                     .map_err(|e| bad_import(format!("cannot sync isolated home: {e}")))?;
             }
@@ -262,8 +287,8 @@ mod unix {
     ) -> Result<WrittenLogin, AccountError> {
         let mut written = WrittenLogin {
             home: open_home(state_dir, home, uid)?,
-            folder: None,
-            created_folder: None,
+            folders: Vec::new(),
+            created_folders: Vec::new(),
             files: Vec::new(),
         };
         match written.write_all(login) {

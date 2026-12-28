@@ -53,9 +53,28 @@ pub type LoginEnv = Vec<(&'static str, OsString)>;
 
 #[doc(hidden)]
 pub fn make_login_dirs(home: &Path) -> std::io::Result<()> {
-    LOGIN_XDG_DIRS
-        .iter()
-        .try_for_each(|(_, dir)| std::fs::create_dir_all(home.join(dir)))
+    #[cfg(unix)]
+    {
+        use std::ffi::OsStr;
+
+        use crate::containment::{DirChainMode, open_private_dir_chain};
+
+        for (_, dir) in LOGIN_XDG_DIRS {
+            let parts: Vec<&OsStr> = Path::new(dir)
+                .components()
+                .map(|part| part.as_os_str())
+                .collect();
+            open_private_dir_chain(home, &parts, DirChainMode::CreateStrictPrivate)
+                .map_err(|error| std::io::Error::other(error.to_string()))?;
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        LOGIN_XDG_DIRS
+            .iter()
+            .try_for_each(|(_, dir)| std::fs::create_dir_all(home.join(dir)))
+    }
 }
 
 /// Whether `provider` has a sign-in on the daemon at `dir_key`; an override set there decides alone.
@@ -109,7 +128,10 @@ pub fn login_env(
             field: "provider",
             reason: format!("{provider:?} is not a provider of this host"),
         })?;
-    let owner_opens_page = matches!(style, Some(LoginStyle::PasteCode { .. }));
+    let owner_opens_page = match style {
+        Some(LoginStyle::PasteCode { .. }) => true,
+        Some(LoginStyle::OpensBrowser | LoginStyle::OpensPrintedUrl { .. }) | None => false,
+    };
     let display = match owner_opens_page {
         true => &[],
         false => LOGIN_DISPLAY_ENV,
@@ -120,8 +142,9 @@ pub fn login_env(
         .filter_map(|key| Some((*key, parent(key)?)))
         .collect();
     env.push(("HOME", home.into()));
-    if let HomeContract::Env(name) = entry.home {
-        env.push((name, home.into()));
+    match entry.home {
+        HomeContract::Env(name) => env.push((name, home.into())),
+        HomeContract::None | HomeContract::Argument(_) | HomeContract::Xdg => {}
     }
     env.extend(LOGIN_XDG_DIRS.map(|(key, dir)| (key, home.join(dir).into())));
     if owner_opens_page {
@@ -135,6 +158,82 @@ pub fn login_env(
     #[cfg(not(target_os = "linux"))]
     let _ = state_dir;
     Ok(env)
+}
+
+/// Opens `url` in the user's browser without blocking; only `https://` URLs are accepted and the URL is never logged or quoted in errors.
+#[doc(hidden)]
+pub fn open_login_url(env: &LoginEnv, url: &str) -> Result<(), &'static str> {
+    if !url.starts_with("https://")
+        || url.len() == "https://".len()
+        || url.bytes().any(|byte| byte.is_ascii_control())
+    {
+        return Err("the sign-in link must be an https URL");
+    }
+    let cmd = browser_open_command(env, url)?;
+    spawn_detached(cmd)
+}
+
+fn browser_open_command(
+    env: &LoginEnv,
+    url: &str,
+) -> Result<std::process::Command, &'static str> {
+    #[cfg(target_os = "linux")]
+    {
+        super::browser_launcher::open_url_command(env, url)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = env;
+        let mut cmd = std::process::Command::new("open");
+        cmd.arg(url);
+        Ok(cmd)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = env;
+        let mut cmd = std::process::Command::new("cmd");
+        cmd.args(["/C", "start", "", url]);
+        Ok(cmd)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        let _ = (env, url);
+        Err("opening a browser link is not supported on this platform")
+    }
+}
+
+fn spawn_detached(mut cmd: std::process::Command) -> Result<(), &'static str> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let spawn_failed = |error: std::io::Error| {
+        tracing::warn!(
+            code = "login_url_open_failed",
+            %error,
+            "failed to open browser for sign-in link"
+        );
+        "the browser could not be opened for the sign-in link"
+    };
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) => {
+            let mut child = tokio::process::Command::from(cmd)
+                .spawn()
+                .map_err(spawn_failed)?;
+            handle.spawn(async move {
+                let _ = child.wait().await;
+            });
+            Ok(())
+        }
+        Err(_) => {
+            let mut child = cmd.spawn().map_err(spawn_failed)?;
+            let _ = std::thread::Builder::new()
+                .name("login-url-reaper".into())
+                .spawn(move || {
+                    let _ = child.wait();
+                });
+            Ok(())
+        }
+    }
 }
 
 /// Talks to a login CLI over its stdin and stdout. An error is why the sign-in fails at once, so it must quote nothing the CLI printed.

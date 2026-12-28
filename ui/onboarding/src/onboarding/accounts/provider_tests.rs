@@ -30,7 +30,13 @@ pub(in super::super) fn descriptor(key: &str, label: &str) -> v1::ProviderDescri
 /// Like the demo host's list.
 pub(in super::super) fn demo_five() -> Vec<v1::ProviderDescriptor> {
     let mut open_code = descriptor("opencode", "OpenCode");
-    open_code.hooks = None;
+    open_code.hooks = Some(v1::ProviderHooks {
+        auth_import: true,
+        identity: true,
+        browser_login: true,
+        isolated_home: true,
+        ..Default::default()
+    });
     let mut local = descriptor("local_v1", "Local /v1");
     local.account_label = "Local endpoint".to_owned();
     local.terminal_command.clear();

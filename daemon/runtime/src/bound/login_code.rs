@@ -33,6 +33,7 @@ pub(crate) const CODE_USED: &str =
 pub(crate) const ALREADY_ENDED: &str = "This sign-in has already ended. Start again.";
 
 pub(crate) const NO_LINK: &str = "The sign-in printed too much text without a sign-in link.";
+pub(crate) const READ_FAILED: &str = "reading the sign-in output failed";
 pub(crate) const NOTHING_SAVED: &str = "The sign-in finished but saved no login for this account.";
 
 pub(crate) const REPLACED: &str = "A newer sign-in for this account took its place.";
@@ -149,7 +150,7 @@ impl LoginCode {
                 }
                 Some(url_hosts)
             }
-            Some(LoginStyle::OpensBrowser) | None => None,
+            Some(LoginStyle::OpensBrowser | LoginStyle::OpensPrintedUrl { .. }) | None => None,
         }
     }
 
@@ -341,6 +342,52 @@ async fn read(from: &mut (impl AsyncRead + Unpin), chunk: &mut [u8]) -> usize {
         tracing::warn!(kind = ?error.kind(), "the output of a sign-in is not readable");
         0
     })
+}
+
+/// Finds the first allowed sign-in link on `from`, opens it once via `open`, and drains stdout to EOF.
+pub(crate) async fn open_printed_link(
+    hosts: &'static [&'static str],
+    mut from: impl AsyncRead + Unpin,
+    open: impl FnOnce(&str) -> Result<(), &'static str>,
+) -> Result<(), &'static str> {
+    let mut chunk = Zeroizing::new(vec![0; READ_BYTES]);
+    let mut search = LinkSearch::new(hosts);
+    loop {
+        match from.read(&mut chunk).await {
+            Ok(0) => return Ok(()),
+            Ok(read) => match search.push(&chunk[..read]) {
+                Searched::Nothing => {}
+                Searched::Link(url) => {
+                    let opened = open(&url);
+                    drop(url);
+                    drop(search);
+                    opened?;
+                    break;
+                }
+                Searched::Full => {
+                    tracing::warn!(
+                        code = "login_link_missing",
+                        "the sign-in printed too much without a link"
+                    );
+                    return Err(NO_LINK);
+                }
+            },
+            Err(error) => {
+                tracing::warn!(kind = ?error.kind(), "the output of a sign-in is not readable");
+                return Err(READ_FAILED);
+            }
+        }
+    }
+    loop {
+        match from.read(&mut chunk).await {
+            Ok(0) => return Ok(()),
+            Ok(_) => {}
+            Err(error) => {
+                tracing::warn!(kind = ?error.kind(), "the output of a sign-in is not readable");
+                return Err(READ_FAILED);
+            }
+        }
+    }
 }
 
 /// What the owner who started a sign-in learns about it; with a `code`, hands that to the waiting CLI. No refusal quotes the code.

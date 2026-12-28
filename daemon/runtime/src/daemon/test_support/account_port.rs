@@ -18,7 +18,7 @@ use akort_proto::v1::CapabilitySupport;
 
 /// Copied into `kept`; every word `key=<k>` in a file names an account, and two files that differ contradict.
 pub static LAYOUT: LoginLayout = LoginLayout {
-    folder: Some("kept"),
+    folder: &["kept"],
     files: &[
         LoginFile {
             name: "first",

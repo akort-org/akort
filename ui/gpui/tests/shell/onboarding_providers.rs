@@ -7,7 +7,8 @@ use gpui::TestAppContext;
 use tokio::sync::oneshot;
 
 use crate::onboarding_host::{
-    Answer, Host, Listing, Setup, claude_login, codex_login, login, two_logins, uncopyable_opencode,
+    Answer, Host, Listing, Setup, claude_login, codex_login, login, synthetic_provider, two_logins,
+    uncopyable_synthetic,
 };
 use crate::paste_code_host::{App, LANDING};
 
@@ -44,7 +45,8 @@ fn import(provider: &str, id: &str, name: &str, folder: &str) -> (String, String
 
 /// Nothing on screen adds an account.
 fn offers_nothing(setup: &mut Setup) -> bool {
-    let cards = ["claude", "codex", "antigravity"].map(|key| format!("accounts-sign-in-{key}"));
+    let cards = ["claude", "codex", "antigravity", "opencode"]
+        .map(|key| format!("accounts-sign-in-{key}"));
     let rows = [CLAUDE, CODEX, ANTIGRAVITY].map(|id| format!("accounts-row-{id}"));
     let add = ["accounts-add".to_owned()];
     let mut all = cards.into_iter().chain(rows).chain(add);
@@ -142,14 +144,15 @@ fn what_the_search_could_not_do_is_told_with_its_reason(cx: &mut TestAppContext)
         reason: "auth.json is too large".to_owned(),
         uncopyable: false,
     };
-    host.scan.lock().issues = vec![unreadable, uncopyable_opencode()];
+    *host.edit_providers.lock() = Some(|providers| providers.push(synthetic_provider()));
+    host.scan.lock().issues = vec![unreadable, uncopyable_synthetic()];
     let mut setup = Setup::on(cx, host);
     assert!(setup.has("accounts-notes"));
     assert!(setup.has(
         "accounts-note:Akort could not check Codex in ~/.codex completely: auth.json is too large."
     ));
-    assert!(setup.has("accounts-note:OpenCode is signed in here too. Akort cannot copy that login yet: OpenCode logins only work inside OpenCode for now."));
-    assert!(!setup.has("accounts-row-found-opencode"), "it is no choice");
+    assert!(setup.has("accounts-note:Synthetic is signed in here too. Akort cannot copy that login yet: Synthetic logins only work inside Synthetic for now."));
+    assert!(!setup.has("accounts-row-found-synthetic"), "it is no choice");
     assert!(setup.has("accounts-continue:Use 1 account"));
 }
 
@@ -157,14 +160,12 @@ fn what_the_search_could_not_do_is_told_with_its_reason(cx: &mut TestAppContext)
 fn without_a_login_every_provider_with_a_sign_in_has_a_card(cx: &mut TestAppContext) {
     let mut setup = Setup::open(cx, Vec::new());
     assert!(setup.has("onboarding-title:Connect your first account"));
-    for key in ["claude", "codex", "antigravity"] {
+    for key in ["claude", "codex", "antigravity", "opencode"] {
         assert!(setup.has(format!("accounts-sign-in-{key}")), "{key}");
     }
-    for key in ["opencode", "local_v1"] {
-        assert!(!setup.has(format!("accounts-sign-in-{key}")), "{key}");
-    }
+    assert!(!setup.has("accounts-sign-in-local_v1"), "local_v1");
     assert!(setup.has(
-        "accounts-terminal:Sign in with the claude, codex or antigravity command, then check again."
+        "accounts-terminal:Sign in with the claude, codex, antigravity or opencode command, then check again."
     ));
     assert!(!setup.has("accounts-notes") && !setup.has("accounts-list-roomy"));
 }

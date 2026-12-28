@@ -18,11 +18,12 @@ use http::Method;
 use serde_json::Value;
 
 use crate::{
-    ENV_SERVER_PASSWORD, Endpoint, HostPid, OpenCodeHost, authorization, free_port, new_client,
-    resolve_program,
+    ENV_SERVER_PASSWORD, Endpoint, HostPid, OpenCodeHost, XDG_HOME_DIRS, authorization,
+    ensure_xdg_home_dirs, free_port, new_client, resolve_program,
 };
 
 const PREFERRED: &[&str] = &[
+    "anthropic/claude-sonnet-5-6",
     "anthropic/claude-sonnet-5-5",
     "openai/gpt-6.2-sol",
     "opencode/big-pickle",
@@ -46,13 +47,6 @@ const INHERITED_ENV: &[&str] = &[
     "TEMP",
     "TMP",
 ];
-/// The folders a sign-in in an account home writes to.
-const HOME_DIRS: [(&str, &str); 4] = [
-    ("XDG_CONFIG_HOME", ".xdg/config"),
-    ("XDG_DATA_HOME", ".xdg/data"),
-    ("XDG_STATE_HOME", ".xdg/state"),
-    ("XDG_CACHE_HOME", ".xdg/cache"),
-];
 
 pub(crate) struct OpenCodeModels {
     binary: PathBuf,
@@ -75,13 +69,14 @@ impl OneShot {
     fn start(binary: &Path, home: &Path, timeout: Duration) -> Result<Self, String> {
         let failed = |error: &dyn std::fmt::Display| format!("OpenCode could not start: {error}");
         let binary = resolve_program(binary).map_err(|error| failed(&error))?;
+        ensure_xdg_home_dirs(home).map_err(|error| failed(&error))?;
         let port = free_port().map_err(|error| failed(&error))?;
         let password = hex::encode(rand::random::<[u8; 32]>());
         let authorization = authorization(&password).map_err(|error| failed(&error))?;
         let inherited = INHERITED_ENV
             .iter()
             .filter_map(|name| Some((*name, std::env::var_os(name)?)));
-        let own = HOME_DIRS.map(|(name, dir)| (name, OsString::from(home.join(dir))));
+        let own = XDG_HOME_DIRS.map(|(name, dir)| (name, OsString::from(home.join(dir))));
         let mut command = tokio::process::Command::new(binary);
         command
             .args(["serve", "--hostname", "127.0.0.1", "--port"])

@@ -41,6 +41,8 @@ pub enum HomeContract {
     None,
     Env(&'static str),
     Argument(&'static str),
+    /// Isolates via `HOME` and `XDG_{CONFIG,DATA,STATE,CACHE}_HOME` under `<home>/.xdg/*`.
+    Xdg,
 }
 
 impl HomeContract {
@@ -307,5 +309,10 @@ mod tests {
             ];
             assert_eq!(read, std::array::from_fn(on));
         }
+    }
+
+    #[test]
+    fn xdg_home_contract_is_shell_safe() {
+        assert!(HomeContract::Xdg.is_shell_safe());
     }
 }

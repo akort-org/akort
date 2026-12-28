@@ -9,7 +9,7 @@ use akort_daemon_routing::routing::login_store::{
 use akort_daemon_routing::routing::provider_port::AccountProviders;
 use rusqlite::Connection;
 
-use crate::bound::login_code::{LoginCode, check_saved};
+use crate::bound::login_code::{LoginCode, check_saved, open_printed_link};
 use crate::daemon::AkortDaemon;
 use crate::error::DaemonError;
 use crate::routing::accounts::identity::{
@@ -17,7 +17,8 @@ use crate::routing::accounts::identity::{
     lock_provider,
 };
 use crate::routing::accounts::login_process::{
-    LoginEnv, LoginTalk, login_command, login_env, make_login_dirs, offers_login_with, spawn_login,
+    LoginEnv, LoginTalk, login_command, login_env, make_login_dirs, offers_login_with,
+    open_login_url, spawn_login,
 };
 use crate::routing::accounts::login_receipt::{LoginEnd, LoginReceipt};
 use crate::routing::accounts::named_login::{NamedHome, NamedLogin};
@@ -609,17 +610,30 @@ async fn finish_local_login(
     status.provider = prepared.provider;
     status.isolated_home = prepared.home;
     update_login(&dir_key, status.clone());
-    let hosts = code.link_hosts(providers.login_style(&status.provider));
+    let style = providers.login_style(&status.provider);
+    let hosts = code.link_hosts(style);
     let mut unnamed = prepared.unnamed;
     if hosts.is_none()
         && let Some(home) = unnamed.take()
     {
         home.keep();
     }
-    let talk = hosts.map(|hosts| -> LoginTalk<'_> {
-        let code = &code;
-        Box::new(move |to, from| Box::pin(code.talk(hosts, to, from)))
-    });
+    let talk: Option<LoginTalk<'_>> = match (hosts, style) {
+        (Some(hosts), _) => {
+            let code = &code;
+            Some(Box::new(move |to, from| Box::pin(code.talk(hosts, to, from))))
+        }
+        (None, Some(LoginStyle::OpensPrintedUrl { url_hosts })) => {
+            let env_for_open = prepared.env.clone();
+            Some(Box::new(move |to, from| {
+                drop(to);
+                Box::pin(open_printed_link(url_hosts, from, move |url| {
+                    open_login_url(&env_for_open, url)
+                }))
+            }))
+        }
+        _ => None,
+    };
     let mut outcome = spawn_login(
         &prepared.command,
         prepared.env,
@@ -734,7 +748,7 @@ pub(crate) fn prepare_login(
                 refused("the login files in the account's folder cannot be read")
             })?)
         }
-        Some(LoginStyle::OpensBrowser) | None => None,
+        Some(LoginStyle::OpensBrowser | LoginStyle::OpensPrintedUrl { .. }) | None => None,
     };
     Ok(PreparedLogin {
         provider,

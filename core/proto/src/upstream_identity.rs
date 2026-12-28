@@ -109,7 +109,7 @@ const fn kind(
 }
 
 /// Every key there is; [`LoginKeys::add`] takes only these.
-static KINDS: [Kind; 12] = [
+static KINDS: [Kind; 15] = [
     kind("claude", "acct", Form::Uuid, IdentityStrength::Account),
     kind(
         "claude",
@@ -147,6 +147,9 @@ static KINDS: [Kind; 12] = [
         Form::Hashed,
         IdentityStrength::Token,
     ),
+    kind("opencode", "acct", Form::Hashed, IdentityStrength::Account),
+    kind("opencode", "key", Form::Hashed, IdentityStrength::ApiKey),
+    kind("opencode", "token", Form::Hashed, IdentityStrength::Token),
 ];
 
 /// A value of another JSON type counts as missing instead of hiding every other field.

@@ -460,9 +460,8 @@ fn the_first_account_can_be_added_with_only_available_providers(cx: &mut TestApp
             ("antigravity", v1::HarnessConnection::Available),
         ],
     );
-    for none in ["first-account-cursor", "first-account-opencode"] {
-        assert!(!h.shows(none), "{none} takes no accounts");
-    }
+    assert!(!h.shows("first-account-cursor"), "cursor takes no accounts");
+    assert!(h.shows("first-account-opencode"), "opencode takes accounts");
     h.click("first-account-antigravity");
     assert_eq!(page(&h), add_account("antigravity"));
     fill_form(&mut h, "starter");
@@ -494,6 +493,7 @@ fn add_account_offers_the_hosts_providers_in_its_order(cx: &mut TestAppContext) 
     register_only(&mut h, &[]);
     let mut providers = five_providers();
     providers.insert(0, described("sixth", "Sixth Sense", SIGNS_IN));
+    providers.push(described("nohooks", "NoHooks", NO_HOOKS));
     list(&mut h, listing(providers));
     show(&mut h, SettingsPage::AddAccount(None));
     let cards = [
@@ -501,6 +501,7 @@ fn add_account_offers_the_hosts_providers_in_its_order(cx: &mut TestAppContext) 
         "add-account-provider-claude",
         "add-account-provider-codex",
         "add-account-provider-antigravity",
+        "add-account-provider-opencode",
         "add-account-provider-local_v1",
     ];
     let places: Vec<_> = cards
@@ -512,7 +513,7 @@ fn add_account_offers_the_hosts_providers_in_its_order(cx: &mut TestAppContext) 
         })
         .collect();
     assert!(places.is_sorted(), "{places:?}");
-    assert!(!h.shows("add-account-provider-opencode"));
+    assert!(!h.shows("add-account-provider-nohooks"));
     assert_eq!(bound_provider(&h), None, "nothing is preselected");
 
     h.click("add-account-provider-sixth");
@@ -617,13 +618,15 @@ fn add_account_shows_a_provider_this_machine_cannot_use_without_offering_it(
         ..NO_HOOKS
     });
     providers[2].login_blocker = "Needs a tool. Install it.".to_owned();
+    providers.push(described("nohooks", "NoHooks", NO_HOOKS));
     list(&mut h, listing(providers));
     assert!(h.shows("add-account-provider-antigravity:Needs a tool. Install it."));
     assert!(
         !h.shows("add-account-blocker:Needs a tool. Install it."),
         "said once"
     );
-    assert!(!h.shows("add-account-provider-opencode"));
+    assert!(h.shows("add-account-provider-opencode"));
+    assert!(!h.shows("add-account-provider-nohooks"));
     let binding = |h: &Harness| add_source::with_form(h.session.entity_id(), |f| f.binding());
     assert_eq!(binding(&h), None, "it is not chosen any more");
     let typed = |h: &Harness| add_source::with_form(h.session.entity_id(), |f| f.name.clone());

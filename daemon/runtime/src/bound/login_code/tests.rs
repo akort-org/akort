@@ -414,3 +414,122 @@ async fn a_shutdown_stops_the_talk_and_forgets_the_sign_in() {
         assert_eq!(sign_in.refusal(Some(CODE)), gone());
     }
 }
+
+#[test]
+fn opens_printed_url_takes_no_code() {
+    let sign_in = SignIn::new();
+    let code = sign_in.open_unconfirmed();
+    assert_eq!(
+        code.link_hosts(Some(LoginStyle::OpensPrintedUrl { url_hosts: HOSTS })),
+        None
+    );
+    assert!(!code.takes_code());
+    assert_eq!(sign_in.refusal(None), gone());
+    assert_eq!(sign_in.refusal(Some(CODE)), gone());
+    assert!(replace(&sign_in.dir, &Actor::owner(), ACCOUNT).is_none());
+    code.finish().unwrap();
+}
+
+#[tokio::test]
+async fn open_printed_link_opens_split_ansi_url_once_and_drains_to_eof() {
+    let hosts: &[&str] = &["opencode.ai"];
+    let expected = "https://opencode.ai/console/device?user_code=ABCD-1234";
+    let (mut stdout, from) = duplex(1024);
+    let opened = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen = Arc::clone(&opened);
+    let reader = tokio::spawn(async move {
+        open_printed_link(hosts, from, move |url| {
+            seen.lock().push(url.to_owned());
+            Ok(())
+        })
+        .await
+    });
+
+    let parts = [
+        "Enter code: ABCD-1234\n\x1b[4mhttps://opencode.ai/console/",
+        "device?user_code=ABCD-1234\x1b[0m\n",
+        "Waiting for approval...\n",
+    ];
+    for part in parts {
+        within(stdout.write_all(part.as_bytes())).await.unwrap();
+    }
+    within(stdout.write_all(&vec![b'z'; 200 * 1024]))
+        .await
+        .unwrap();
+    drop(stdout);
+
+    assert_eq!(within(reader).await.unwrap(), Ok(()));
+    assert_eq!(*opened.lock(), vec![expected.to_owned()]);
+}
+
+#[tokio::test]
+async fn open_printed_link_ignores_disallowed_hosts_and_fails_when_full() {
+    let hosts: &[&str] = &["opencode.ai"];
+    let (mut stdout, from) = duplex(1024);
+    let called = Arc::new(Mutex::new(false));
+    let seen = Arc::clone(&called);
+    let reader = tokio::spawn(async move {
+        open_printed_link(hosts, from, move |_| {
+            *seen.lock() = true;
+            Ok(())
+        })
+        .await
+    });
+
+    let noise = format!(
+        "https://evil.example/console/device?user_code=1234\n{}",
+        " ".repeat(link::MAX_SEARCHED_BYTES)
+    );
+    let _ = within(stdout.write_all(noise.as_bytes())).await;
+    drop(stdout);
+
+    assert_eq!(within(reader).await.unwrap(), Err(NO_LINK));
+    assert!(!*called.lock());
+}
+
+#[tokio::test]
+async fn open_printed_link_returns_ok_on_immediate_eof() {
+    let hosts: &[&str] = &["opencode.ai"];
+    let (stdout, from) = duplex(64);
+    drop(stdout);
+    let mut called = false;
+    let result = within(open_printed_link(hosts, from, |_| {
+        called = true;
+        Ok(())
+    }))
+    .await;
+    assert_eq!(result, Ok(()));
+    assert!(!called);
+}
+
+#[tokio::test]
+async fn open_printed_link_propagates_opener_error() {
+    let hosts: &[&str] = &["opencode.ai"];
+    let (mut stdout, from) = duplex(256);
+    let err = "the browser could not be opened for the sign-in link";
+    let reader = tokio::spawn(async move { open_printed_link(hosts, from, |_| Err(err)).await });
+    stdout
+        .write_all(b"https://opencode.ai/console/device?user_code=ABCD-1234\n")
+        .await
+        .unwrap();
+    assert_eq!(within(reader).await.unwrap(), Err(err));
+    drop(stdout);
+}
+
+#[tokio::test]
+async fn open_printed_link_reports_read_error() {
+    struct BrokenReader;
+
+    impl AsyncRead for BrokenReader {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            _buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Err(std::io::Error::other("pipe failed")))
+        }
+    }
+
+    let result = within(open_printed_link(&["opencode.ai"], BrokenReader, |_| Ok(()))).await;
+    assert_eq!(result, Err(READ_FAILED));
+}

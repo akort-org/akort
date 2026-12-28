@@ -119,7 +119,7 @@ impl ModelCatalog for Fake {
 impl AuthImport for Fake {
     fn layout(&self) -> &'static LoginLayout {
         &LoginLayout {
-            folder: None,
+            folder: &[],
             files: &[],
         }
     }
@@ -443,6 +443,26 @@ fn a_home_argument_must_be_a_long_flag() {
         };
         assert_eq!(refusal(with_home(flag)), Some(invalid), "{flag:?}");
     }
+}
+
+#[test]
+fn xdg_home_is_accepted_for_a_provider_with_login_hooks() {
+    let provider = Fake {
+        home: HomeContract::Xdg,
+        auth_import: true,
+        identity: true,
+        browser_login: true,
+        ..fake("quill", "quill")
+    };
+    let registry = registry(vec![provider]).ok().unwrap();
+    let [entry] = registry.catalog().entries() else {
+        panic!("one provider, one entry");
+    };
+    assert_eq!(entry.home, HomeContract::Xdg);
+    assert_eq!(
+        entry.capabilities,
+        ProviderCapabilities::from_hooks(true, true, true, false, true)
+    );
 }
 
 fn long(len: usize) -> &'static str {

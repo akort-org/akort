@@ -127,7 +127,7 @@ impl ModelCatalog for FakeProvider {
 impl AuthImport for FakeProvider {
     fn layout(&self) -> &'static LoginLayout {
         &LoginLayout {
-            folder: None,
+            folder: &[],
             files: &[],
         }
     }

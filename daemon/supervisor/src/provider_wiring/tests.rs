@@ -98,7 +98,7 @@ fn an_account_key_the_store_refuses_fails_startup() {
 #[test]
 fn without_a_path_every_cli_sign_in_names_what_is_missing() {
     let port = port(&ProviderSettings::default());
-    for provider in ["claude", "codex"] {
+    for provider in ["claude", "codex", "opencode"] {
         let blocker = port.login_blocker(provider).expect("sign-in is refused");
         assert!(blocker.contains("akortd has no PATH"), "{blocker}");
         assert!(blocker.contains(&format!("--adapter-bin {provider}=")));
@@ -138,7 +138,6 @@ fn a_missing_hook_or_provider_is_refused() {
     let installed = port(&ProviderSettings::default());
     for (port, provider) in [
         (&held, "antigravity"),
-        (&installed, "opencode"),
         (&installed, "local_v1"),
         (&installed, "local-v1"),
         (&installed, "nobody"),
@@ -151,7 +150,6 @@ fn a_missing_hook_or_provider_is_refused() {
         let blocker = reason.clone().filter(|_| provider == "antigravity");
         assert_eq!(port.login_blocker(provider), blocker, "{provider}");
     }
-    assert!(installed.identify("opencode", &no_files(), None).is_err());
     assert!(installed.identify("nobody", &no_files(), None).is_err());
 }
 
@@ -170,4 +168,37 @@ fn the_port_answers_from_the_providers_own_hooks() {
         assert!(port.check_login(provider, &no_files()).is_err());
         assert_eq!(port.identify(provider, &no_files(), None), Ok(Vec::new()));
     }
+    assert_eq!(
+        port.login_style("opencode"),
+        Some(LoginStyle::OpensPrintedUrl {
+            url_hosts: &["opencode.ai"],
+        })
+    );
+    let oc_layout = port.login_layout("opencode").unwrap();
+    assert_eq!(oc_layout.folder, &[".xdg", "data", "opencode"]);
+    assert_eq!(oc_layout.files[0].name, "auth.json");
+    assert_eq!(port.login_candidates("opencode").len(), 2);
+    assert!(port.side_files("opencode").is_empty());
+    let oc_invalid = LoginFiles::new(vec![(
+        "auth.json",
+        zeroize::Zeroizing::new(br#"{"apiKey":"sk-1"}"#.to_vec()),
+    )]);
+    let oc_valid = LoginFiles::new(vec![(
+        "auth.json",
+        zeroize::Zeroizing::new(br#"{"openai":{"type":"api","key":"sk-1"}}"#.to_vec()),
+    )]);
+    assert!(port.check_login("opencode", &no_files()).is_err());
+    assert!(port.check_login("opencode", &oc_invalid).is_err());
+    assert!(port.check_login("opencode", &oc_valid).is_ok());
+    let ids = port.identify("opencode", &oc_valid, None).unwrap();
+    assert_eq!(ids.len(), 1);
+    assert!(ids[0].key.starts_with("opencode-key:"), "{ids:?}");
+    let with_bin = self::port(&ProviderSettings {
+        binaries: [("opencode".to_owned(), std::env::current_exe().unwrap())].into(),
+        ..ProviderSettings::default()
+    });
+    assert!(matches!(
+        with_bin.login_command("opencode", Path::new("/nonexistent")),
+        Some(Ok(_))
+    ));
 }

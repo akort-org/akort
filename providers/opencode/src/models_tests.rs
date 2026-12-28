@@ -282,3 +282,17 @@ fn names_replaced_by_the_id_are_warned_about_once() {
     assert_eq!(logged.lines().count(), 1, "{logged}");
     assert!(logged.contains("provider=\"opencode\" count=2"), "{logged}");
 }
+
+#[test]
+fn preferred_models_put_newest_sonnet_first() {
+    let models = OpenCodeModels::new(PathBuf::from("opencode"));
+    assert_eq!(
+        models.preferred(),
+        [
+            "anthropic/claude-sonnet-5-6",
+            "anthropic/claude-sonnet-5-5",
+            "openai/gpt-6.2-sol",
+            "opencode/big-pickle",
+        ]
+    );
+}

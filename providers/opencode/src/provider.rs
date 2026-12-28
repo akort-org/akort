@@ -1,19 +1,22 @@
-//! What OpenCode is and how its runtime is built; it has no account hooks because no agent sees a host login.
+//! What OpenCode is: its XDG login files, device sign-in and how its runtime is built.
 
+use std::path::Path;
 use std::sync::Arc;
 
-use akort_daemon_kernel::login_files::{CandidateFolder, UncopyableTrace};
+use akort_daemon_kernel::login_files::{LocalLoginCommand, LoginStyle};
 use akort_daemon_kernel::provider_catalog::{
     AdapterFamily, HomeContract, ProviderBadge, ProviderMeta,
 };
 use akort_proto::v1::CapabilitySupport::{Partial as P, Supported as S};
 use akort_providers::Observed;
+use akort_providers::cli_login::CliLogin;
 use akort_providers::pool::RuntimeAdapter;
 use akort_providers::provider::{
     AuthImport, BrowserLogin, EndpointProvider, IdentityExtractor, Lifecycle, ModelCatalog,
-    Provider, ProviderSettings, RuntimeWiring,
+    Provider, ProviderSettings, ProviderUnavailable, RuntimeWiring,
 };
 
+use crate::auth::LoginAccount;
 use crate::models::OpenCodeModels;
 use crate::{OpenCodeConfig, OpenCodeServe};
 
@@ -37,24 +40,30 @@ pub static META: ProviderMeta = ProviderMeta {
         "Single shared opencode serve daemon serves unlimited concurrent sessions.",
     )],
     seals_agent_bearer: true,
-    uncopyable_traces: &[
-        UncopyableTrace {
-            folder: CandidateFolder::Fixed(&[".local", "share", "opencode"]),
-            files: &["auth.json"],
-            reason: UNCOPYABLE,
-        },
-        UncopyableTrace {
-            folder: CandidateFolder::Fixed(&[".config", "opencode"]),
-            files: &["auth.json"],
-            reason: UNCOPYABLE,
-        },
-    ],
+    uncopyable_traces: &[],
 };
 
-const UNCOPYABLE: &str = "OpenCode logins only work inside OpenCode for now";
+struct OpenCodeLogin(CliLogin);
+
+impl BrowserLogin for OpenCodeLogin {
+    fn style(&self) -> LoginStyle {
+        LoginStyle::OpensPrintedUrl {
+            url_hosts: &["opencode.ai"],
+        }
+    }
+
+    fn command(&self, home: &Path) -> Result<LocalLoginCommand, ProviderUnavailable> {
+        self.0.command(home)
+    }
+
+    fn available(&self) -> Result<(), ProviderUnavailable> {
+        self.0.available()
+    }
+}
 
 pub struct OpenCodeProvider {
     config: OpenCodeConfig,
+    login: OpenCodeLogin,
     models: OpenCodeModels,
 }
 
@@ -80,8 +89,23 @@ impl OpenCodeProvider {
         if let Some(binary) = settings.binaries.get(META.harness_key) {
             config.binary = binary.clone();
         }
+        let login = OpenCodeLogin(CliLogin {
+            harness_key: META.harness_key,
+            product: "OpenCode",
+            args: &[
+                "auth",
+                "login",
+                "--standalone",
+                "opencode",
+                "--method",
+                "device",
+            ],
+            binary: config.binary.clone(),
+            search_path: settings.search_path.clone(),
+        });
         Self {
             models: OpenCodeModels::new(config.binary.clone()),
+            login,
             config,
         }
     }
@@ -98,7 +122,7 @@ impl Provider for OpenCodeProvider {
     }
 
     fn home(&self) -> HomeContract {
-        HomeContract::None
+        HomeContract::Xdg
     }
 
     fn runtime(&self, wiring: &RuntimeWiring) -> Arc<dyn RuntimeAdapter> {
@@ -106,15 +130,15 @@ impl Provider for OpenCodeProvider {
     }
 
     fn auth_import(&self) -> Option<&dyn AuthImport> {
-        None
+        Some(&LoginAccount)
     }
 
     fn identity(&self) -> Option<&dyn IdentityExtractor> {
-        None
+        Some(&LoginAccount)
     }
 
     fn browser_login(&self) -> Option<&dyn BrowserLogin> {
-        None
+        Some(&self.login)
     }
 
     fn endpoint(&self) -> Option<&dyn EndpointProvider> {
@@ -143,6 +167,7 @@ mod tests {
     use akort_daemon_kernel::Io;
     use akort_daemon_kernel::usage::{CommandSample, UsageSample};
     use akort_providers::pool::TurnObserver;
+    use akort_providers::registry::ProviderRegistry;
     use akort_providers::shim::McpBridge;
 
     use super::*;
@@ -208,14 +233,67 @@ mod tests {
     }
 
     #[test]
-    fn no_account_hook_is_claimed() {
+    fn account_hooks_and_xdg_home_contract_are_wired() {
         let provider = OpenCodeProvider::new(&settings());
-        assert_eq!(provider.home(), HomeContract::None);
-        assert!(provider.auth_import().is_none());
-        assert!(provider.identity().is_none());
-        assert!(provider.browser_login().is_none());
+        assert_eq!(provider.home(), HomeContract::Xdg);
+        assert!(provider.auth_import().is_some());
+        assert!(provider.identity().is_some());
+        assert!(provider.browser_login().is_some());
         assert!(provider.endpoint().is_none());
         assert!(provider.lifecycle().is_none());
+        assert!(META.uncopyable_traces.is_empty());
+
+        let registry = ProviderRegistry::from_providers(vec![Arc::new(provider)]).unwrap();
+        let entry = registry.catalog().by_account("opencode").unwrap();
+        assert!(entry.capabilities.auth_import());
+        assert!(entry.capabilities.identity());
+        assert!(entry.capabilities.browser_login());
+        assert!(entry.capabilities.isolated_home());
+        assert!(!entry.capabilities.endpoint());
+        assert_eq!(entry.home, HomeContract::Xdg);
+    }
+
+    #[test]
+    fn browser_login_uses_device_flow_and_honours_binary_availability() {
+        let own = std::env::current_exe().unwrap();
+        let provider = OpenCodeProvider::new(&ProviderSettings {
+            binaries: [("opencode".to_owned(), own.clone())].into(),
+            ..ProviderSettings::default()
+        });
+        let login = provider.browser_login().unwrap();
+        assert_eq!(
+            login.style(),
+            LoginStyle::OpensPrintedUrl {
+                url_hosts: &["opencode.ai"],
+            }
+        );
+        assert!(login.available().is_ok());
+        let command = login.command(&own).unwrap();
+        assert_eq!(command.binary, own);
+        assert_eq!(
+            command.args,
+            [
+                "auth",
+                "login",
+                "--standalone",
+                "opencode",
+                "--method",
+                "device"
+            ]
+        );
+
+        let missing = OpenCodeProvider::new(&ProviderSettings {
+            search_path: None,
+            ..ProviderSettings::default()
+        });
+        let err = missing
+            .browser_login()
+            .unwrap()
+            .available()
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Install OpenCode"), "{err}");
+        assert!(err.contains("--adapter-bin opencode="), "{err}");
     }
 
     #[test]

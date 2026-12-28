@@ -6,7 +6,7 @@ use gpui::{TestAppContext, px};
 use tokio::sync::oneshot;
 
 use crate::onboarding_host::{
-    Answer, Host, Setup, UUID, claude_login, two_logins, uncopyable_opencode,
+    Answer, Host, Setup, UUID, claude_login, synthetic_provider, two_logins, uncopyable_synthetic,
 };
 
 const CLAUDE: &str = "found-claude";
@@ -287,7 +287,8 @@ fn add_another_opens_inside_the_step_and_keeps_the_choices(cx: &mut TestAppConte
 #[gpui::test]
 fn the_buttons_stay_in_the_window_and_only_the_list_scrolls(cx: &mut TestAppContext) {
     let host = Host::with(two_logins());
-    host.scan.lock().issues.push(uncopyable_opencode());
+    *host.edit_providers.lock() = Some(|providers| providers.push(synthetic_provider()));
+    host.scan.lock().issues.push(uncopyable_synthetic());
     let mut setup = Setup::on(cx, host);
     for at in 0..8 {
         setup.has_account(

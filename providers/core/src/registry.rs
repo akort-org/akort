@@ -127,7 +127,7 @@ fn catalog_entry(provider: &dyn Provider) -> Result<CatalogEntry, ProviderBuildE
     }
     let held = provider.held();
     let home_is_valid = match home {
-        HomeContract::None => true,
+        HomeContract::None | HomeContract::Xdg => true,
         HomeContract::Env(_) => home.is_shell_safe(),
         HomeContract::Argument(flag) => is_long_flag(flag),
     };

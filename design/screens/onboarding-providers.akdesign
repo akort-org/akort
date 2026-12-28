@@ -11,7 +11,7 @@ artboard "Onboarding Providers" id="screen.onboarding-providers" w=1512 h=960 la
       frame "Step Content" id="found.step-content-36" w=fill h=fill layout=column justify=between px=36 py=$tok.space.xxl {
         frame "Step Body" id="found.step-body-35" w=fill h=hug layout=column gap=$tok.space.xl {
           frame "Title Block" id="found.title-block-3" w=fill h=hug layout=column gap=$tok.space.sm {
-            text "Akort found 3 accounts on this computer" id="found.text-1" font="Inter" color=$tok.text.ink auto-resize=width-and-height text-style=@tok.display-sm
+            text "Akort found 4 accounts on this computer" id="found.text-1" font="Inter" color=$tok.text.ink auto-resize=width-and-height text-style=@tok.display-sm
             text "Use them as they are, or rename them first. Akort copies each login and leaves the original alone." id="found.text-2" w=fill h=hug font="Inter" color=$tok.text.muted auto-resize=height text-style=@tok.app-note
           }
           frame "Accounts Card" id="found.accounts-card-25" clip=true w=fill h=hug layout=column strokes-in-layout=true fill=$tok.bg.sidebar radius=$tok.radius.card {
@@ -70,6 +70,24 @@ artboard "Onboarding Providers" id="screen.onboarding-providers" w=1512 h=960 la
               }
             }
             rect "Row Divider" id="found.divider-47" w=fill h=1 fill=$tok.border.line
+            instance "oba::AccountRow" id="found.account-54" w=fill {
+              override "oba.row.title" text="OpenCode"
+              override "oba.row.detail" text="Signed in on this computer"
+              slot "lead" {
+                instance "prim::CheckOn" id="found.check-52"
+              }
+              slot "glyph" {
+                instance "prim::GlyphOpenCode" id="found.glyph-53" w=32 h=32
+              }
+              slot "trailing" {
+                frame "Name Field" id="found.name-field-51" w=176 h=32 layout=row items=center gap=$tok.space.sm px=$tok.space.compact strokes-in-layout=true fill=$tok.bg.sidebar radius=$tok.radius.btn {
+                  stroke $tok.border.card
+                  text "Personal" id="found.text-55" w=fill h=hug font="Inter" color=$tok.text.ink auto-resize=height text-style=@tok.app-note
+                  icon "pencil" id="found.icon-56" size=12 color=$tok.text.tertiary
+                }
+              }
+            }
+            rect "Row Divider" id="found.divider-57" w=fill h=1 fill=$tok.border.line
             frame "Add Row" id="found.add-row-48" w=fill h=hug layout=row items=center gap=$tok.space.lg pr=$tok.space.lg {
               frame "Add Another" id="found.add-another-22" w=fill h=hug layout=row items=center gap=$tok.space.md px=$tok.space.lg py=$tok.space.lg {
                 frame "Add Mark" id="found.add-mark-17" w=32 h=32 layout=row justify=center items=center strokes-in-layout=true fill=$tok.bg.elevated radius=$tok.radius.btn {
@@ -78,7 +96,7 @@ artboard "Onboarding Providers" id="screen.onboarding-providers" w=1512 h=960 la
                 }
                 frame "More Copy" id="found.more-copy-20" w=fill h=hug layout=column gap=$tok.space.hair {
                   text "Add another account" id="found.text-18" font="Inter" color=$tok.text.ink auto-resize=width-and-height text-style=@tok.label-md
-                  text "A second Claude, Codex or Antigravity, for example one for work." id="found.text-19" font="Inter" color=$tok.text.muted auto-resize=width-and-height text-style=@tok.app-meta-row
+                  text "A second Claude, Codex, Antigravity or OpenCode, for example one for work." id="found.text-19" font="Inter" color=$tok.text.muted auto-resize=width-and-height text-style=@tok.app-meta-row
                 }
                 icon "chevron-right" id="found.icon-21" size=14 color=$tok.text.tertiary
               }
@@ -88,17 +106,13 @@ artboard "Onboarding Providers" id="screen.onboarding-providers" w=1512 h=960 la
               }
             }
           }
-          frame "Quiet Note" id="found.quiet-note-28" w=fill h=hug layout=row items=center gap=$tok.space.sm px=$tok.space.xs {
-            icon "info" id="found.icon-26" size=14 color=$tok.text.tertiary
-            text "OpenCode is signed in here too. Akort cannot copy that login yet: OpenCode logins only work inside OpenCode for now." id="found.text-27" w=fill h=hug font="Inter" color=$tok.text.muted auto-resize=height text-style=@tok.app-meta-row
-          }
         }
         frame "Footer" id="found.footer-33" w=fill h=hug layout=row justify=between items=center pt=$tok.space.lg strokes-in-layout=true stroke-weights=[1, 0, 0, 0] {
           stroke $tok.border.hairline
           text "Change this any time in Settings, Accounts." id="found.text-31" font="Inter" color=$tok.text.muted auto-resize=width-and-height text-style=@tok.app-meta-row
           frame "Footer Actions" id="found.footer-actions-32" w=hug h=hug layout=row items=center gap=$tok.space.md {
             frame "Use Accounts Button" id="found.use-accounts-button-30" w=hug h=36 layout=row justify=center items=center gap=$tok.space.snug px=$tok.space.page strokes-in-layout=true fill=$tok.brand.primary radius=$tok.radius.btn {
-              text "Use 3 accounts" id="found.text-29" font="Inter" color=$tok.text.on-primary auto-resize=width-and-height text-style=@tok.label-md
+              text "Use 4 accounts" id="found.text-29" font="Inter" color=$tok.text.on-primary auto-resize=width-and-height text-style=@tok.label-md
             }
           }
         }

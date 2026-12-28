@@ -121,7 +121,7 @@ async fn provider_endpoint_with_a_key_is_stored_when_the_key_is_its_own() {
 async fn provider_without_import_answers_with_a_rejected_receipt() {
     let seen = parity(|b| async move {
         let mut answers = Vec::new();
-        for provider in ["opencode", "local_v1"] {
+        for provider in ["local_v1"] {
             let source = v1::AccountSource {
                 harness_key: provider.into(),
                 home_path: None,
@@ -148,19 +148,18 @@ async fn provider_without_import_answers_with_a_rejected_receipt() {
 #[tokio::test]
 async fn provider_without_a_browser_login_refuses_every_sign_in() {
     let seen = parity(|b| async move {
-        let home = b.state_dir().join("accounts/opencode/src-open");
+        let home = b.state_dir().join("accounts/local_v1/src-local");
         let source = v1::AccountSource {
-            harness_key: "opencode".into(),
-            ..local_source("src-open", &home)
+            harness_key: "local_v1".into(),
+            ..local_source("src-local", &home)
         };
         let added = add_source(&b, source).await;
         assert_eq!(added.expect("added").issue, None);
         let mut answers = Vec::new();
         for (source_id, provider, name) in [
-            ("", "opencode", None),
-            ("", "opencode", Some("Work")),
-            ("src-open", "", None),
             ("", "local_v1", None),
+            ("", "local_v1", Some("Work")),
+            ("src-local", "", None),
         ] {
             let request = v1::LaunchLocalAccountLoginRequest {
                 meta: m(env(), 0),
@@ -276,7 +275,7 @@ async fn provider_scan_of_the_demo_equals_a_real_scan_of_the_same_logins() {
     let (shadow, _controls) = common::shadow();
     let demo = within(shadow.list_account_sources(searching())).await;
     let real = seen_scan(real, &home);
-    assert_eq!((real.0.len(), real.1.len()), (3, 1));
+    assert_eq!((real.0.len(), real.1.len()), (4, 0));
     assert_eq!(seen_scan(demo.expect("listed"), "/Users/me"), real);
 }
 
@@ -307,7 +306,7 @@ async fn provider_this_machine_cannot_use_looks_the_same_on_both_hosts() {
     let hooks = held(&demo).hooks.expect("hooks");
     assert!(!hooks.browser_login && !hooks.auth_import && !held(&demo).login_blocker.is_empty());
     let demo = seen_scan(demo, "/Users/me");
-    assert_eq!((demo.0.len(), demo.1.len()), (2, 2), "only mentioned");
+    assert_eq!((demo.0.len(), demo.1.len()), (3, 1), "only mentioned");
     assert_eq!(demo, seen_scan(real, &home));
 
     let request = v1::LaunchLocalAccountLoginRequest {
