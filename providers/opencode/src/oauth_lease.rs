@@ -228,8 +228,18 @@ impl OAuthLeaseTable {
             tracing::warn!(code = "opencode_oauth_lease_read_failed", account_home = %account_home.display(), "cannot reattach legacy v1 OAuth lease without lease_id and auth digest");
             return Err(PoolError::Launch("opencode: legacy v1 OAuth lease cannot be reattached".into()));
         };
-        if existing.host_instance_id.as_deref() != Some(expected_instance_id) {
-            return Ok(None);
+        match existing.host_instance_id.as_deref() {
+            Some(found) if found == expected_instance_id => {}
+            None => {
+                // Backfill predecessor v2 leases lacking host_instance_id only when caller-provided PID matches.
+                if pid.is_none() || existing.pid.is_none() {
+                    return Ok(None);
+                }
+                let mut backfilled = existing.clone();
+                backfilled.host_instance_id = Some(expected_instance_id.to_owned());
+                self.write_record(&key, &backfilled)?;
+            }
+            Some(_) => return Ok(None),
         }
         let lease = OAuthLease { lease_id: existing.lease_id, host_instance_id: expected_instance_id.to_owned(), account_home: account_home.to_path_buf(), runtime_home: runtime_home.to_path_buf(), slot: existing.slot, account_auth_sha256 };
         Ok(Some((lease, existing.pid)))

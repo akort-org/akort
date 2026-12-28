@@ -23,6 +23,7 @@ use crate::home::{
     AGENT_RUNTIME_SUBDIR, XDG_HOME_DIRS, account_dir_hash, apply_isolated_env,
     ensure_xdg_home_dirs, prepare_agent_runtime_home, seed_runtime_credentials,
 };
+use crate::oauth_lease::OAuthLeaseTable;
 use crate::{
     AgentServe, HOST_ISOLATION_VERSION, HostPid, HostRecord, OpenCodeConfig, OpenCodeLauncher,
     OpenCodeServe, ProcessServe, ServeBackend, ServeListener, create_private_dir, write_record,
@@ -417,4 +418,51 @@ async fn reattach_and_lookup_refuse_legacy_or_mismatched_host_records() {
     let mismatch_uri = "http://127.0.0.1:4101#mismatch-acct";
     write_record(&mismatch_dir, &HostRecord { control_channel_uri: mismatch_uri.into(), account_key: "oc-acct".into(), agent_id: Some("agent-1".into()), worktree: None, launcher: None, isolation_version: HOST_ISOLATION_VERSION, runtime_home: Some(runtime_home), account_home: Some(registered.with_file_name("other-account")) }).unwrap();
     assert_eq!(adapter.reattach(&key, &SessionBinding { control_channel_uri: Some(mismatch_uri.into()), ..binding }).await.unwrap_err(), ReattachRefused::Mismatch);
+}
+
+#[tokio::test]
+async fn oauth_predecessor_lease_without_instance_id_reattaches_writes_back_and_hands_off() {
+    let env = TestEnv::new("opencode-oauth-predecessor-v2");
+    let oauth_home = env.register_auth(
+        "acct-predec",
+        br#"{"opencode":{"type":"oauth","access":"access_1","refresh":"refresh_1","expires":1000}}"#,
+    ).await;
+    let backend = Arc::new(LiveMockBackend::new());
+    let adapter = OpenCodeServe::with_backend(env.cfg(BTreeMap::new()), backend.clone());
+    let spec = env.spec();
+    let key1 = session_key("agent-1", "acct-predec");
+    let binding1 = SessionBinding::fresh(adapter.prepare(&key1, &spec).await.unwrap());
+    let launch1 = adapter.spawn(&key1, &spec, &binding1).await.unwrap();
+    let uri1 = launch1.control_channel_uri.as_deref().unwrap();
+    let (_, inst_id) = uri1.rsplit_once('#').unwrap();
+    let host1 = adapter.supervisor().launcher().connect(uri1).await.unwrap();
+    let rt1 = prepare_agent_runtime_home(&env.state, "agent-1", "acct-predec", &[]).unwrap();
+
+    let lease_path = env.state.join("opencode/oauth-owners").join(format!("{}.json", OAuthLeaseTable::lease_key(&oauth_home)));
+    let mut lease_json: Value = serde_json::from_slice(&std::fs::read(&lease_path).unwrap()).unwrap();
+    assert!(lease_json.as_object_mut().unwrap().remove("host_instance_id").is_some());
+    std::fs::write(&lease_path, serde_json::to_vec(&lease_json).unwrap()).unwrap();
+
+    let table = OAuthLeaseTable::new(&env.state.join("opencode"));
+    assert!(table.lease_record_for_runtime(&oauth_home, &rt1, inst_id, None).unwrap().is_none());
+    let after_none: Value = serde_json::from_slice(&std::fs::read(&lease_path).unwrap()).unwrap();
+    assert!(after_none.get("host_instance_id").is_none());
+
+    write_auth(&rt1, br#"{"opencode":{"type":"oauth","access":"access_2","refresh":"refresh_2","expires":2000}}"#);
+
+    let restarted = OpenCodeServe::with_backend(env.cfg(BTreeMap::new()), backend.clone());
+    let reattached = restarted.reattach(&key1, &binding1).await.unwrap();
+    let backfilled: Value = serde_json::from_slice(&std::fs::read(&lease_path).unwrap()).unwrap();
+    assert_eq!(backfilled["host_instance_id"], json!(inst_id));
+
+    restarted.terminate(&reattached.launch).await.unwrap();
+    assert!(!backend.is_alive(&host1.pid));
+    assert!(!lease_path.exists());
+    let synced = read_auth(&oauth_home);
+    assert_eq!((synced["opencode"]["access"].as_str(), synced["opencode"]["refresh"].as_str(), synced["opencode"]["expires"].as_i64()), (Some("access_2"), Some("refresh_2"), Some(2000)));
+
+    launch_session(&restarted, &session_key("agent-2", "acct-predec"), &spec).await.unwrap();
+    let rt2 = prepare_agent_runtime_home(&env.state, "agent-2", "acct-predec", &[]).unwrap();
+    let seeded = read_auth(&rt2);
+    assert_eq!((seeded["opencode"]["access"].as_str(), seeded["opencode"]["refresh"].as_str(), seeded["opencode"]["expires"].as_i64()), (Some("access_2"), Some("refresh_2"), Some(2000)));
 }
