@@ -41,8 +41,26 @@ fn canon_str(path: &Path) -> String {
 fn mk_live_worktree(main: &Path, wt: &Path, name: &str) {
     let wt_git = main.join(".git/worktrees").join(name);
     fs::create_dir_all(&wt_git).unwrap();
-    fs::write(wt_git.join("commondir"), "../..\n").unwrap();
     fs::create_dir_all(wt).unwrap();
+    fs::write(wt_git.join("commondir"), "../..\n").unwrap();
+    fs::write(
+        wt_git.join("gitdir"),
+        format!("{}\n", wt.join(".git").display()),
+    )
+    .unwrap();
+    fs::write(wt.join(".git"), format!("gitdir: {}\n", wt_git.display())).unwrap();
+}
+
+fn mk_registered_wt(common_git: &Path, wt: &Path, name: &str, commondir: &str) {
+    let wt_git = common_git.join("worktrees").join(name);
+    fs::create_dir_all(&wt_git).unwrap();
+    fs::create_dir_all(wt).unwrap();
+    fs::write(wt_git.join("commondir"), format!("{commondir}\n")).unwrap();
+    fs::write(
+        wt_git.join("gitdir"),
+        format!("{}\n", wt.join(".git").display()),
+    )
+    .unwrap();
     fs::write(wt.join(".git"), format!("gitdir: {}\n", wt_git.display())).unwrap();
 }
 
@@ -187,89 +205,154 @@ fn live_linked_worktrees_collapse_into_parent_without_overriding_title() {
 
 #[test]
 fn deleted_ephemeral_worktrees_fold_when_matched_and_hide_when_unresolved() {
-    let parent = "/fake/projects/horizonmc";
-    let parent_repo = DetectedLocalRepo {
-        canonical_path: parent.to_owned(),
-        display_name: "horizonmc".to_owned(),
-        modified_at_ms: Some(NOW_MS),
-    };
-    let manifest = make_manifest("m-eph", "t3_code");
-    let matched_t3 = make_item(
-        "m-eph",
-        "t-eph-t3",
-        "thread",
-        Some("/fake/.t3/worktrees/horizonmc/t3-deleted"),
-        None,
-        None,
-    );
-    let matched_claude = make_item(
-        "m-eph",
-        "t-eph-cl",
-        "thread",
-        Some("/fake/projects/horizonmc/.claude/worktrees/agent-1"),
-        None,
-        None,
-    );
-    let matched_dotwt = make_item(
-        "m-eph",
-        "t-eph-dw",
-        "thread",
-        Some("/fake/projects/horizonmc/.worktrees/feat-x"),
-        None,
-        None,
-    );
-    let orphan_t3 = make_item(
-        "m-eph",
-        "t-ghost-t3",
-        "thread",
-        Some("/nowhere-akort/.t3/worktrees/ghost-repo-999/t3-abc"),
-        None,
-        None,
-    );
-    let orphan_claude = make_item(
-        "m-eph",
-        "t-ghost-cl",
-        "thread",
-        Some("/nowhere-akort/.claude/worktrees/orphan"),
-        None,
-        None,
-    );
-    let orphan_dotwt = make_item(
-        "m-eph",
-        "t-ghost-dw",
-        "thread",
-        Some("/nowhere-akort/.worktrees/orphan"),
-        None,
-        None,
-    );
-    let items = vec![
-        &matched_t3,
-        &matched_claude,
-        &matched_dotwt,
-        &orphan_t3,
-        &orphan_claude,
-        &orphan_dotwt,
-    ];
+    let home = TempDir::new("eph-home");
+    let main = home.0.join("projects/horizonmc");
+    fs::create_dir_all(main.join(".git")).unwrap();
+    let main_canon = canon_str(&main);
+    let t3_eph = canon_str(&home.0.join(".t3/worktrees/horizonmc/t3-deleted"));
+    let cl_eph = canon_str(&main.join(".claude/worktrees/agent-1"));
+    let dw_eph = canon_str(&main.join(".worktrees/feat-x"));
 
+    let manifest = make_manifest("m-eph", "t3_code");
+    let items_owned = [
+        make_item("m-eph", "t-eph-t3", "thread", Some(&t3_eph), None, None),
+        make_item("m-eph", "t-eph-cl", "thread", Some(&cl_eph), None, None),
+        make_item("m-eph", "t-eph-dw", "thread", Some(&dw_eph), None, None),
+        make_item("m-eph", "t-ghost-t3", "thread", Some("/nowhere-akort/.t3/worktrees/ghost-repo-999/t3-abc"), None, None),
+        make_item("m-eph", "t-ghost-cl", "thread", Some("/nowhere-akort/.claude/worktrees/orphan"), None, None),
+        make_item("m-eph", "t-ghost-dw", "thread", Some("/nowhere-akort/.worktrees/orphan"), None, None),
+    ];
+    let items: Vec<&v1::ImportItem> = items_owned.iter().collect();
     let out = discover_workspaces_from_parts_with_aliases(
         &[&manifest],
         |_| items.clone(),
-        &[parent_repo],
+        &[],
         &[],
         &[],
         NOW_MS,
     );
     assert_eq!(out.len(), 1);
-    let ws = &out[0];
-    assert_eq!(ws.canonical_path, parent);
-    assert_eq!(ws.display_name, "horizonmc");
-    assert_eq!(ws.thread_count, 3);
-    let bound_ids: Vec<&str> = ws
+    assert_eq!(out[0].canonical_path, main_canon);
+    assert_eq!(out[0].display_name, "horizonmc");
+    assert_eq!(out[0].thread_count, 3);
+    let bound_ids: Vec<&str> = out[0]
         .manifest_bindings
         .iter()
         .flat_map(|b| b.item_ids.iter().map(String::as_str))
         .collect();
     assert_eq!(bound_ids, vec!["t-eph-cl", "t-eph-dw", "t-eph-t3"]);
+}
+
+#[test]
+fn ephemeral_worktree_does_not_fold_into_other_sources_or_manifests() {
+    let custom = "/non-standard/custom";
+    let local_repo = DetectedLocalRepo {
+        canonical_path: custom.to_owned(),
+        display_name: "custom".to_owned(),
+        modified_at_ms: Some(NOW_MS),
+    };
+    let m_t3 = make_manifest("m-t3", "t3_code");
+    let m_other = make_manifest("m-other", "claude_code");
+    let eph = make_item("m-t3", "t-eph", "thread", Some("/fake/.t3/worktrees/custom/t3-abc"), None, None);
+    let other_proj = make_item("m-other", "p-other", "project", Some(custom), Some("custom"), None);
+
+    let out = discover_workspaces_from_parts_with_aliases(
+        &[&m_t3, &m_other],
+        |id| match id {
+            "m-t3" => vec![&eph],
+            "m-other" => vec![&other_proj],
+            _ => Vec::new(),
+        },
+        &[local_repo],
+        &[custom.to_owned()],
+        &[],
+        NOW_MS,
+    );
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].canonical_path, custom);
+    assert_eq!(out[0].thread_count, 0);
+    assert!(out[0].manifest_bindings.iter().all(|b| b.manifest_id != "m-t3"));
+}
+
+#[test]
+fn bare_and_separate_git_dir_worktrees_skipped_while_submodule_kept() {
+    let tmp = TempDir::new("layouts");
+    let bare_git = tmp.0.join("bare.git");
+    let bare_wt = tmp.0.join("bare-wt");
+    mk_registered_wt(&bare_git, &bare_wt, "bare-wt", "../..");
+
+    let sep_git = tmp.0.join("sep-git");
+    let sep_main = tmp.0.join("sep-main");
+    let sep_wt = tmp.0.join("sep-wt");
+    fs::create_dir_all(&sep_git).unwrap();
+    fs::create_dir_all(&sep_main).unwrap();
+    fs::write(sep_main.join(".git"), format!("gitdir: {}\n", sep_git.display())).unwrap();
+    mk_registered_wt(&sep_git, &sep_wt, "sep-wt", "../..");
+
+    let host_wt_dir = tmp.0.join("host/worktrees");
+    let sub = host_wt_dir.join("separated");
+    let sub_git = tmp.0.join("host/.git/modules/separated");
+    fs::create_dir_all(&sub_git).unwrap();
+    fs::create_dir_all(&sub).unwrap();
+    fs::write(sub.join(".git"), format!("gitdir: {}\n", sub_git.display())).unwrap();
+
+    let repos = detect_local_git_repos_in_roots(&[tmp.0.clone(), host_wt_dir]);
+    let mut names: Vec<&str> = repos.iter().map(|r| r.display_name.as_str()).collect();
+    names.sort_unstable();
+    assert_eq!(names, vec!["host", "sep-main", "separated"]);
+
+    let (bare_wt_c, sep_wt_c, sub_c) = (canon_str(&bare_wt), canon_str(&sep_wt), canon_str(&sub));
+    let manifest = make_manifest("m-lay", "t3_code");
+    let items_owned = [
+        make_item("m-lay", "t-bare", "thread", Some(&bare_wt_c), None, None),
+        make_item("m-lay", "t-sep", "thread", Some(&sep_wt_c), None, None),
+        make_item("m-lay", "t-sub", "thread", Some(&sub_c), None, None),
+    ];
+    let items: Vec<&v1::ImportItem> = items_owned.iter().collect();
+    let out = discover_workspaces_from_parts_with_aliases(
+        &[&manifest],
+        |_| items.clone(),
+        &[DetectedLocalRepo { canonical_path: bare_wt_c, display_name: "bare-wt".to_owned(), modified_at_ms: Some(NOW_MS) }],
+        &[],
+        &[],
+        NOW_MS,
+    );
+    let paths: Vec<&str> = out.iter().map(|w| w.canonical_path.as_str()).collect();
+    assert_eq!(paths, vec![sub_c.as_str()]);
+}
+
+#[gpui::test]
+fn try_add_folder_path_selects_resolved_parent_of_live_linked_worktree(
+    cx: &mut gpui::TestAppContext,
+) {
+    let tmp = TempDir::new("add-folder-wt");
+    let main = tmp.0.join("horizonmc");
+    let wt = tmp.0.join("t3-live");
+    mk_live_worktree(&main, &wt, "t3-live");
+    let (main_canon, wt_canon) = (canon_str(&main), canon_str(&wt));
+    let session = akort_ui_session::test_support::test_session(cx, false);
+
+    let added = session.update(cx, |s, cx| {
+        super::workspace_data::try_add_folder_path(s, &wt_canon, cx)
+    });
+    assert!(added);
+    cx.update(|cx| {
+        let st = super::state::ui_state(cx);
+        assert!(st.manual_folders.contains(&main_canon));
+        assert!(!st.manual_folders.contains(&wt_canon));
+        assert!(st.selected_paths.contains(&main_canon));
+        assert!(!st.selected_paths.contains(&wt_canon));
+        let out = discover_workspaces_from_parts_with_aliases(
+            &[],
+            |_| Vec::new(),
+            &[],
+            &st.manual_folders,
+            &[],
+            NOW_MS,
+        );
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].canonical_path, main_canon);
+    });
 }
 
 #[test]

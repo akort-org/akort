@@ -537,5 +537,14 @@ mod tests {
         ));
         assert!(!is_raw_project_key_title("-8604f0f7", Some("-8604f0f7")));
         assert!(!is_raw_project_key_title("Akort", Some("akort-12345678")));
+        assert!(!is_raw_project_key_title("my-app-deadbeef", None));
+        assert!(!is_raw_project_key_title(
+            "my-app-deadbeef",
+            Some("my-app-deadbeef-12345678")
+        ));
+        assert!(!is_raw_project_key_title(
+            "my-app-deadbeef",
+            Some("e4cc0afc-8e8d-4e2c-9b66-cdeba4f1ccb1")
+        ));
     }
 }

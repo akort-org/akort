@@ -1,8 +1,12 @@
 //! The staged, committed and cleaned-up steps of one workspace import.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 use akort_client::AkortStore;
+use akort_proto::{
+    onboarding::normalize_workspace_key,
+    worktree::{ResolvedWorkspace, resolve_workspace_path},
+};
 
 use super::{ReceiptOutcome, WorkspaceImportOp, classify_receipt};
 use crate::v1;
@@ -67,6 +71,93 @@ async fn cancel_temp_import(
         },
         Err(error) => {
             tracing::warn!(%label, manifest_id = %temp_ref.id, %error, "cleanup cancel of temporary import manifest failed");
+        }
+    }
+}
+
+fn reconcile_project_source_paths<'a>(
+    expected_paths: &BTreeSet<&'a str>,
+    old_rows: &[v1::ImportItem],
+    refreshed_rows: &'a [v1::ImportItem],
+    matched_paths: &mut BTreeSet<&'a str>,
+    confirm_paths: &mut BTreeSet<&'a str>,
+    seen_ids: &mut HashSet<String>,
+    matched_ids: &mut Vec<String>,
+) {
+    let mut old_known_roots = Vec::new();
+    let mut seen_roots = HashSet::new();
+    for item in old_rows {
+        if item.disposition == Some(v1::ImportItemDisposition::Skipped as i32) {
+            continue;
+        }
+        let Some(ws) = item
+            .workspace_root
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        if let ResolvedWorkspace::Canonical(root) = resolve_workspace_path(ws, &[])
+            && seen_roots.insert(root.clone())
+        {
+            old_known_roots.push(root);
+        }
+    }
+
+    for &expected in expected_paths {
+        if matched_paths.contains(expected) || !expected.starts_with("project:") {
+            continue;
+        }
+        let Some(old_ws) = old_rows
+            .iter()
+            .find(|item| {
+                item.disposition != Some(v1::ImportItemDisposition::Skipped as i32)
+                    && item.source_path == expected
+            })
+            .and_then(|item| item.workspace_root.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let ResolvedWorkspace::Canonical(resolved_root) =
+            resolve_workspace_path(old_ws, &old_known_roots)
+        else {
+            continue;
+        };
+        let Some(target_key) = normalize_workspace_key(&resolved_root) else {
+            continue;
+        };
+        let Some((refreshed, id)) = refreshed_rows.iter().find_map(|item| {
+            if item.disposition == Some(v1::ImportItemDisposition::Skipped as i32)
+                || item.item_kind.as_deref() != Some("project")
+                || item
+                    .workspace_root
+                    .as_deref()
+                    .and_then(normalize_workspace_key)
+                    .as_deref()
+                    != Some(target_key.as_str())
+            {
+                return None;
+            }
+            let id = item
+                .r#ref
+                .as_ref()
+                .map(|r| r.id.as_str())
+                .filter(|id| !id.is_empty())?;
+            Some((item, id))
+        }) else {
+            continue;
+        };
+        matched_paths.insert(expected);
+        confirm_paths.insert(if refreshed.source_path.is_empty() {
+            expected
+        } else {
+            refreshed.source_path.as_str()
+        });
+        if seen_ids.insert(id.to_owned()) {
+            matched_ids.push(id.to_owned());
         }
     }
 }
@@ -153,7 +244,8 @@ pub(super) async fn execute_workspace_import_op(
             };
             let mut matched_ids = Vec::new();
             let mut seen_ids = HashSet::new();
-            let mut matched_paths = std::collections::BTreeSet::new();
+            let mut matched_paths = BTreeSet::new();
+            let mut confirm_paths = BTreeSet::new();
             for item in &listed.rows {
                 if item.disposition == Some(v1::ImportItemDisposition::Skipped as i32) {
                     continue;
@@ -166,8 +258,29 @@ pub(super) async fn execute_workspace_import_op(
                         .filter(|id| !id.is_empty())
                 {
                     matched_paths.insert(item.source_path.as_str());
+                    confirm_paths.insert(item.source_path.as_str());
                     if seen_ids.insert(id.to_owned()) {
                         matched_ids.push(id.to_owned());
+                    }
+                }
+            }
+            if matched_paths.len() < expected_paths.len()
+                && expected_paths.iter().any(|p| p.starts_with("project:"))
+            {
+                match store.import_items(manifest_ref.clone()).await {
+                    Ok(old_listed) => {
+                        reconcile_project_source_paths(
+                            &expected_paths,
+                            &old_listed.rows,
+                            &listed.rows,
+                            &mut matched_paths,
+                            &mut confirm_paths,
+                            &mut seen_ids,
+                            &mut matched_ids,
+                        );
+                    }
+                    Err(error) => {
+                        tracing::debug!(%label, manifest_id = %manifest_ref.id, %error, "failed to load original staged import items for worktree project reconciliation");
                     }
                 }
             }
@@ -247,7 +360,7 @@ pub(super) async fn execute_workspace_import_op(
                 })
                 .map(|item| item.source_path.as_str())
                 .collect();
-            let unconfirmed = expected_paths
+            let unconfirmed = confirm_paths
                 .iter()
                 .filter(|p| !confirmed_paths.contains(*p))
                 .count();
@@ -329,5 +442,59 @@ pub(super) async fn execute_workspace_import_op(
             )?);
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(id: &str, kind: &str, source_path: &str, ws: &str) -> v1::ImportItem {
+        v1::ImportItem {
+            r#ref: Some(v1::Ref {
+                kind: "import_items".to_owned(),
+                id: id.to_owned(),
+                ..Default::default()
+            }),
+            source_path: source_path.to_owned(),
+            item_kind: Some(kind.to_owned()),
+            workspace_root: Some(ws.to_owned()),
+            disposition: Some(v1::ImportItemDisposition::New as i32),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn reconcile_collapses_old_live_worktree_project_to_canonical_project() {
+        let base = std::env::temp_dir().join(format!("akort-reconcile-{}", std::process::id()));
+        let main = base.join("repo");
+        let wt = base.join("wt");
+        let wt_git = main.join(".git/worktrees/wt");
+        std::fs::create_dir_all(&wt_git).unwrap();
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::write(wt_git.join("commondir"), "../..\n").unwrap();
+        std::fs::write(wt_git.join("gitdir"), format!("{}\n", wt.join(".git").display())).unwrap();
+        std::fs::write(wt.join(".git"), format!("gitdir: {}\n", wt_git.display())).unwrap();
+        let main_norm = normalize_workspace_key(&std::fs::canonicalize(&main).unwrap().to_string_lossy()).unwrap();
+        let wt_norm = normalize_workspace_key(&std::fs::canonicalize(&wt).unwrap().to_string_lossy()).unwrap();
+
+        let expected: BTreeSet<&str> = ["project:wt-1", "project:orphan"].into_iter().collect();
+        let old_rows = vec![
+            row("old-wt", "project", "project:wt-1", &wt_norm),
+            row("old-orphan", "project", "project:orphan", "/nowhere/.t3/worktrees/missing/t3-x"),
+        ];
+        let refreshed_rows = vec![
+            row("new-main", "project", "project:main-1", &main_norm),
+            row("new-thread", "thread", "thread:1", &main_norm),
+        ];
+        let (mut matched_paths, mut confirm_paths, mut seen_ids, mut matched_ids) =
+            (BTreeSet::new(), BTreeSet::new(), HashSet::new(), Vec::new());
+        reconcile_project_source_paths(
+            &expected, &old_rows, &refreshed_rows, &mut matched_paths, &mut confirm_paths, &mut seen_ids, &mut matched_ids,
+        );
+        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!(matched_paths, BTreeSet::from(["project:wt-1"]));
+        assert_eq!(confirm_paths, BTreeSet::from(["project:main-1"]));
+        assert_eq!(matched_ids, vec!["new-main"]);
     }
 }
