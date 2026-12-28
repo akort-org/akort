@@ -11,6 +11,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use akort_proto::v1::IssueCode;
+use akort_proto::worktree::{GitCheckoutKind, inspect_git_checkout_direct};
 use prost::Message;
 #[cfg(unix)]
 use rustix::fs::{AtFlags, FileType, Mode, OFlags, Stat};
@@ -174,10 +175,50 @@ fn contained_source(kind: SourceKind, raw: &str, state_dir: &Path) -> Result<Pat
         _ => contained_path(given, state_dir),
     }
     .map_err(rejected)?;
-    if matches!(kind, SourceKind::Repo | SourceKind::Dir)
-        && !path.to_str().is_some_and(akort_proto::is_repo_root_path)
-    {
-        return Err(invalid());
+    if matches!(kind, SourceKind::Repo | SourceKind::Dir) {
+        let resolved = match inspect_git_checkout_direct(&path) {
+            Ok(GitCheckoutKind::LinkedWorktree {
+                main_repo_root: Some(main),
+            }) => {
+                tracing::debug!(
+                    raw = %path.display(),
+                    main_root = %main,
+                    "resolving direct linked worktree import target during admission"
+                );
+                let main_path = Path::new(&main);
+                match kind {
+                    SourceKind::Repo => contained_repo(main_path, state_dir),
+                    SourceKind::Dir => contained_dir(main_path, state_dir),
+                    _ => unreachable!(),
+                }
+                .map_err(rejected)?
+            }
+            Ok(
+                GitCheckoutKind::LinkedWorktree {
+                    main_repo_root: None,
+                }
+                | GitCheckoutKind::DanglingLinkedWorktree,
+            ) => {
+                tracing::warn!(
+                    raw = %path.display(),
+                    "rejecting direct import of parentless or dangling linked worktree"
+                );
+                return Err(invalid());
+            }
+            Err(err) => {
+                tracing::warn!(
+                    raw = %path.display(),
+                    ?err,
+                    "rejecting direct import after git checkout inspection error"
+                );
+                return Err(invalid());
+            }
+            Ok(GitCheckoutKind::Standalone | GitCheckoutKind::None) => path,
+        };
+        if !resolved.to_str().is_some_and(akort_proto::is_repo_root_path) {
+            return Err(invalid());
+        }
+        return Ok(resolved);
     }
     Ok(path)
 }

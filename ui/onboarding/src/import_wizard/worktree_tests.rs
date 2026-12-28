@@ -206,10 +206,11 @@ fn live_linked_worktrees_collapse_into_parent_without_overriding_title() {
 #[test]
 fn deleted_ephemeral_worktrees_fold_when_matched_and_hide_when_unresolved() {
     let home = TempDir::new("eph-home");
-    let main = home.0.join("projects/horizonmc");
+    let repo = "eph-sample-repo";
+    let main = home.0.join("projects").join(repo);
     fs::create_dir_all(main.join(".git")).unwrap();
     let main_canon = canon_str(&main);
-    let t3_eph = canon_str(&home.0.join(".t3/worktrees/horizonmc/t3-deleted"));
+    let t3_eph = canon_str(&home.0.join(".t3/worktrees").join(repo).join("t3-deleted"));
     let cl_eph = canon_str(&main.join(".claude/worktrees/agent-1"));
     let dw_eph = canon_str(&main.join(".worktrees/feat-x"));
 
@@ -233,7 +234,7 @@ fn deleted_ephemeral_worktrees_fold_when_matched_and_hide_when_unresolved() {
     );
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].canonical_path, main_canon);
-    assert_eq!(out[0].display_name, "horizonmc");
+    assert_eq!(out[0].display_name, repo);
     assert_eq!(out[0].thread_count, 3);
     let bound_ids: Vec<&str> = out[0]
         .manifest_bindings
@@ -468,4 +469,70 @@ fn project_item_raw_or_empty_titles_fall_back_to_directory_basename() {
         assert_eq!(out.len(), 1, "case {idx}");
         assert_eq!(out[0].display_name, want, "case {idx}");
     }
+}
+
+#[test]
+fn deleted_t3_worktree_folds_to_manifest_archive_repo_over_disk_projects_repo() {
+    let home = TempDir::new("p1-3");
+    let disk_repo = home.0.join("projects/widget");
+    let archive_repo = home.0.join("archive/widget");
+    fs::create_dir_all(disk_repo.join(".git")).unwrap();
+    fs::create_dir_all(archive_repo.join(".git")).unwrap();
+    let disk_canon = canon_str(&disk_repo);
+    let archive_canon = canon_str(&archive_repo);
+    let deleted_wt = canon_str(&home.0.join(".t3/worktrees/widget/t3-abc"));
+
+    let manifest = make_manifest("m-p1-3", "t3_code");
+    let wt_thread = make_item("m-p1-3", "t-wt", "thread", Some(&deleted_wt), None, None);
+    let archive_proj = make_item("m-p1-3", "p-arch", "project", Some(&archive_canon), Some("widget"), None);
+    let items = vec![&wt_thread, &archive_proj];
+
+    let out = discover_workspaces_from_parts_with_aliases(
+        &[&manifest],
+        |_| items.clone(),
+        &[],
+        &[],
+        &[],
+        NOW_MS,
+    );
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].canonical_path, archive_canon);
+    assert_ne!(out[0].canonical_path, disk_canon);
+    assert_eq!(out[0].thread_count, 1);
+    let bound_ids: Vec<&str> = out[0]
+        .manifest_bindings
+        .iter()
+        .flat_map(|b| b.item_ids.iter().map(String::as_str))
+        .collect();
+    assert!(bound_ids.contains(&"t-wt"), "missing t-wt in {bound_ids:?}");
+    assert!(bound_ids.contains(&"p-arch"), "missing p-arch in {bound_ids:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn manifest_item_with_symlinked_dot_git_is_skipped() {
+    let tmp = TempDir::new("symlink-git");
+    let target_git = tmp.0.join("real-git");
+    let unsafe_repo = tmp.0.join("unsafe-repo");
+    fs::create_dir_all(&target_git).unwrap();
+    fs::create_dir_all(&unsafe_repo).unwrap();
+    std::os::unix::fs::symlink(&target_git, unsafe_repo.join(".git")).unwrap();
+    let unsafe_canon = canon_str(&unsafe_repo);
+
+    let manifest = make_manifest("m-sym", "t3_code");
+    let unsafe_proj = make_item("m-sym", "p-unsafe", "project", Some(&unsafe_canon), Some("unsafe-repo"), None);
+    let unsafe_local = DetectedLocalRepo {
+        canonical_path: unsafe_canon,
+        display_name: "unsafe-repo".to_owned(),
+        modified_at_ms: Some(NOW_MS),
+    };
+    let out = discover_workspaces_from_parts_with_aliases(
+        &[&manifest],
+        |_| vec![&unsafe_proj],
+        &[unsafe_local],
+        &[],
+        &[],
+        NOW_MS,
+    );
+    assert!(out.is_empty(), "expected symlinked .git workspace to be skipped, got {out:?}");
 }

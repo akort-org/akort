@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Worktree collapsing and workspace path canonicalization for snapshot migrators.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 use akort_proto::onboarding::{is_raw_project_key_title, normalize_workspace_key};
 use akort_proto::worktree::{
-    GitCheckoutKind, ResolvedWorkspace, inspect_git_checkout, is_ephemeral_worktree_path,
-    resolve_workspace_path, workspace_basename,
+    GitCheckoutKind, ResolvedWorkspace, collect_known_workspace_roots, inspect_git_checkout,
+    is_ephemeral_worktree_path, resolve_workspace_path, workspace_basename,
 };
 
 use super::snapshots::{
@@ -20,32 +20,6 @@ pub(super) struct CollapsedT3Project {
     pub target: Option<MigrationProject>,
     pub source_default_model: Option<String>,
     pub original_workspace_root: Option<String>,
-}
-
-pub(super) fn collect_known_workspace_roots<'a>(
-    roots: impl IntoIterator<Item = Option<&'a str>>,
-) -> Vec<String> {
-    let mut seen = HashSet::new();
-    let mut known_roots = Vec::new();
-    for ws in roots.into_iter().flatten() {
-        let candidate = match inspect_git_checkout(Path::new(ws)) {
-            Ok(GitCheckoutKind::LinkedWorktree {
-                main_repo_root: Some(main),
-            }) => main,
-            Ok(
-                GitCheckoutKind::LinkedWorktree {
-                    main_repo_root: None,
-                }
-                | GitCheckoutKind::DanglingLinkedWorktree,
-            ) => continue,
-            _ if !is_ephemeral_worktree_path(ws) => ws.to_owned(),
-            _ => continue,
-        };
-        if seen.insert(candidate.clone()) {
-            known_roots.push(candidate);
-        }
-    }
-    known_roots
 }
 
 pub(super) fn append_workspace_provenance(detail: &mut String, raw_ws: &str) {
@@ -92,8 +66,9 @@ fn record_cwd_project_alias(
 }
 
 pub(super) fn resolve_thread_workspaces(plan: &mut MigrationPlan) {
-    let known_roots =
-        collect_known_workspace_roots(plan.threads.iter().map(|t| t.workspace_root.as_deref()));
+    let known_roots = collect_known_workspace_roots(
+        plan.threads.iter().filter_map(|t| t.workspace_root.as_deref()),
+    );
     let mut projects_by_cwd: BTreeMap<String, MigrationProject> = BTreeMap::new();
     for thread in &mut plan.threads {
         let Some(raw_ws) = thread.workspace_root.clone() else {
@@ -122,18 +97,34 @@ pub(super) fn resolve_thread_workspaces(plan: &mut MigrationPlan) {
                 thread.project_key = Some(entry.project_key.clone());
                 thread.workspace_root = Some(root);
             }
-            unresolved @ (ResolvedWorkspace::LinkedWithoutParent
-            | ResolvedWorkspace::UnresolvedEphemeral) => {
-                let reason = match unresolved {
-                    ResolvedWorkspace::LinkedWithoutParent => "linked_without_parent",
-                    ResolvedWorkspace::UnresolvedEphemeral => "unresolved_ephemeral",
-                    ResolvedWorkspace::Canonical(_) => unreachable!(),
-                };
+            ResolvedWorkspace::LinkedWithoutParent => {
                 tracing::debug!(
-                    reason,
+                    reason = "linked_without_parent",
                     cwd = %raw_ws,
                     thread_id = %thread.thread_id,
                     "dropping unresolvable worktree workspace root"
+                );
+                thread.project_key = None;
+                thread.workspace_root = None;
+                append_workspace_provenance(&mut thread.detail, &raw_ws);
+            }
+            ResolvedWorkspace::UnresolvedEphemeral => {
+                tracing::debug!(
+                    reason = "unresolved_ephemeral",
+                    cwd = %raw_ws,
+                    thread_id = %thread.thread_id,
+                    "dropping unresolvable worktree workspace root"
+                );
+                thread.project_key = None;
+                thread.workspace_root = None;
+                append_workspace_provenance(&mut thread.detail, &raw_ws);
+            }
+            ResolvedWorkspace::InspectionError(err) => {
+                tracing::warn!(
+                    cwd = %raw_ws,
+                    thread_id = %thread.thread_id,
+                    ?err,
+                    "git checkout inspection failed; leaving workspace unbound"
                 );
                 thread.project_key = None;
                 thread.workspace_root = None;
@@ -157,18 +148,20 @@ pub(super) fn collapse_t3_projects(
     HashMap<String, CollapsedT3Project>,
     BTreeMap<String, String>,
 ) {
-    let known_roots =
-        collect_known_workspace_roots(raw_projects.iter().map(|p| p.workspace_root.as_deref()));
+    let known_roots = collect_known_workspace_roots(
+        raw_projects.iter().filter_map(|p| p.workspace_root.as_deref()),
+    );
     let mut normal = Vec::new();
     let mut worktrees = Vec::new();
     for proj in raw_projects {
-        let is_worktree = proj.workspace_root.as_deref().is_some_and(|ws| {
+        let needs_resolution = proj.workspace_root.as_deref().is_some_and(|ws| {
             matches!(
                 inspect_git_checkout(Path::new(ws)),
                 Ok(GitCheckoutKind::LinkedWorktree { .. } | GitCheckoutKind::DanglingLinkedWorktree)
+                    | Err(_)
             ) || is_ephemeral_worktree_path(ws)
         });
-        if is_worktree {
+        if needs_resolution {
             worktrees.push(proj);
         } else {
             normal.push(proj);
@@ -250,18 +243,44 @@ pub(super) fn collapse_t3_projects(
                 );
                 collapsed_projects.push(proj);
             }
-            unresolved @ (ResolvedWorkspace::LinkedWithoutParent
-            | ResolvedWorkspace::UnresolvedEphemeral) => {
-                let reason = match unresolved {
-                    ResolvedWorkspace::LinkedWithoutParent => "linked_without_parent",
-                    ResolvedWorkspace::UnresolvedEphemeral => "unresolved_ephemeral",
-                    ResolvedWorkspace::Canonical(_) => unreachable!(),
-                };
+            ResolvedWorkspace::LinkedWithoutParent => {
                 tracing::debug!(
-                    reason,
+                    reason = "linked_without_parent",
                     workspace_root = %ws,
                     project_id = %proj.project_key,
                     "dropping unresolvable T3 worktree project"
+                );
+                project_remap.insert(
+                    old_id,
+                    CollapsedT3Project {
+                        target: None,
+                        source_default_model,
+                        original_workspace_root,
+                    },
+                );
+            }
+            ResolvedWorkspace::UnresolvedEphemeral => {
+                tracing::debug!(
+                    reason = "unresolved_ephemeral",
+                    workspace_root = %ws,
+                    project_id = %proj.project_key,
+                    "dropping unresolvable T3 worktree project"
+                );
+                project_remap.insert(
+                    old_id,
+                    CollapsedT3Project {
+                        target: None,
+                        source_default_model,
+                        original_workspace_root,
+                    },
+                );
+            }
+            ResolvedWorkspace::InspectionError(err) => {
+                tracing::warn!(
+                    workspace_root = %ws,
+                    project_id = %proj.project_key,
+                    ?err,
+                    "git checkout inspection failed; leaving workspace unbound"
                 );
                 project_remap.insert(
                     old_id,

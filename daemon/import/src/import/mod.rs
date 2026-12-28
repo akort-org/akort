@@ -9,6 +9,7 @@ pub mod source;
 pub mod store;
 mod worktree_collapse;
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
@@ -119,20 +120,6 @@ impl Admitted {
     }
 }
 
-fn resolve_direct_workspace_target(raw: &str) -> String {
-    if let Some(main_root) = akort_proto::worktree::resolve_live_linked_worktree(Path::new(raw))
-        && akort_proto::is_repo_root_path(akort_proto::strip_windows_verbatim_drive(&main_root))
-    {
-        tracing::debug!(
-            raw,
-            main_root = %main_root,
-            "resolving direct linked worktree import target to main repository root"
-        );
-        return main_root;
-    }
-    raw.to_owned()
-}
-
 #[doc(hidden)]
 pub fn classify_workspace(root: &str, state_dir: &Path) -> WorkspaceClassification {
     let path = Path::new(root);
@@ -174,9 +161,9 @@ pub fn classify_workspace(root: &str, state_dir: &Path) -> WorkspaceClassificati
             tracing::warn!(
                 root,
                 ?err,
-                "git checkout inspection failed during workspace classification"
+                "git checkout inspection failed during workspace classification; importing unbound"
             );
-            root.to_owned()
+            return WorkspaceClassification::Imported;
         }
     };
     if !akort_proto::is_repo_root_path(akort_proto::strip_windows_verbatim_drive(&target)) {
@@ -233,14 +220,9 @@ pub fn preview_import(
     if kind.is_snapshot() {
         return preview_snapshot(tx, kind, id, scan, mission_id);
     }
-    let target_path = if matches!(kind, SourceKind::Repo | SourceKind::Dir) {
-        resolve_direct_workspace_target(&scan.path)
-    } else {
-        scan.path.clone()
-    };
-    let duplicate = has_copy(tx, kind, &target_path)?;
+    let duplicate = has_copy(tx, kind, &scan.path)?;
     let workspace_root =
-        matches!(kind, SourceKind::Repo | SourceKind::Dir).then_some(target_path);
+        matches!(kind, SourceKind::Repo | SourceKind::Dir).then(|| scan.path.clone());
     let updated_at = mtime_ns_to_timestamp(scan.fingerprint.mtime_ns);
     let record = ImportRecord {
         manifest: Some(v1::ImportManifest {
@@ -416,6 +398,20 @@ fn find_existing_project_for_root(
     Ok(None)
 }
 
+fn rootless_workspace_id(kind: SourceKind, project_key: &str) -> String {
+    format!("{}:{project_key}", kind.as_str())
+}
+
+fn project_lookup_workspace_id<'a>(
+    kind: SourceKind,
+    proj: &'a source::MigrationProject,
+) -> Cow<'a, str> {
+    match proj.workspace_root.as_deref() {
+        Some(root) => Cow::Borrowed(root),
+        None => Cow::Owned(rootless_workspace_id(kind, &proj.project_key)),
+    }
+}
+
 fn resolve_aliased_source_path<'a>(plan: &'a MigrationPlan, source_path: &'a str) -> &'a str {
     plan.project_source_aliases
         .get(source_path)
@@ -517,10 +513,11 @@ fn verify_snapshot_existing_copy(
                 .projects
                 .iter()
                 .find(|p| p.source_path == canonical_path)
-                && let Some(root) = project.workspace_root.as_deref()
-                && find_existing_project_for_root(tx, root)?.is_some()
             {
-                return Ok(true);
+                let lookup_id = project_lookup_workspace_id(plan.flavor, project);
+                if find_existing_project_for_root(tx, &lookup_id)?.is_some() {
+                    return Ok(true);
+                }
             }
             Ok(same_source_copied.contains(&item.source_path)
                 || same_source_copied.contains(canonical_path))
@@ -560,10 +557,11 @@ fn snapshot_item_disposition(
                     .projects
                     .iter()
                     .find(|p| p.source_path == item.source_path)
-                    && let Some(root) = project.workspace_root.as_deref()
-                    && find_existing_project_for_root(tx, root)?.is_some()
                 {
-                    is_dup = true;
+                    let lookup_id = project_lookup_workspace_id(plan.flavor, project);
+                    if find_existing_project_for_root(tx, &lookup_id)?.is_some() {
+                        is_dup = true;
+                    }
                 }
             }
             "mcp_server" => {
@@ -707,16 +705,11 @@ pub fn stage_import(tx: &mut Tx, request: &v1::StageImportRequest, admitted: Adm
         }
         return save(tx, &row, from);
     }
-    let target_path = if matches!(row.kind, SourceKind::Repo | SourceKind::Dir) {
-        resolve_direct_workspace_target(&row.path)
-    } else {
-        row.path.clone()
-    };
-    let duplicate = has_copy(tx, row.kind, &target_path)?;
+    let duplicate = has_copy(tx, row.kind, &row.path)?;
     for item in &mut row.record.items {
         item.disposition = Some(disposition(duplicate) as i32);
         if matches!(row.kind, SourceKind::Repo | SourceKind::Dir) {
-            item.workspace_root = Some(target_path.clone());
+            item.workspace_root = Some(row.path.clone());
         }
     }
     if !request.selected_item_ids.is_empty() {
@@ -766,24 +759,19 @@ pub fn commit_import(
             keep_both,
         );
     }
-    let target_path = if matches!(row.kind, SourceKind::Repo | SourceKind::Dir) {
-        resolve_direct_workspace_target(&row.path)
-    } else {
-        row.path.clone()
-    };
-    if has_copy(tx, row.kind, &target_path)? && !keep_both {
+    if has_copy(tx, row.kind, &row.path)? && !keep_both {
         for item in &mut row.record.items {
             item.disposition = Some(v1::ImportItemDisposition::Skipped as i32);
             item.verified_existing_copy = Some(true);
             if matches!(row.kind, SourceKind::Repo | SourceKind::Dir) {
-                item.workspace_root = Some(target_path.clone());
+                item.workspace_root = Some(row.path.clone());
             }
         }
         return save(tx, &row, from);
     }
     let (copy, created) = match row.kind {
-        SourceKind::Repo => create_project(tx, &target_path, REPO_BINDING_KIND)?,
-        SourceKind::Dir => create_project(tx, &target_path, DIR_BINDING_KIND)?,
+        SourceKind::Repo => create_project(tx, &row.path, REPO_BINDING_KIND)?,
+        SourceKind::Dir => create_project(tx, &row.path, DIR_BINDING_KIND)?,
         _ => create_transcript(
             tx,
             &row.id,
@@ -797,7 +785,7 @@ pub fn commit_import(
         item.disposition = Some(v1::ImportItemDisposition::Imported as i32);
         item.copy_ref = Some(copy.clone());
         if matches!(row.kind, SourceKind::Repo | SourceKind::Dir) {
-            item.workspace_root = Some(target_path.clone());
+            item.workspace_root = Some(row.path.clone());
         }
     }
     let accepted = save(tx, &row, from)?;
@@ -980,6 +968,12 @@ fn commit_snapshot(
                 .push(index);
         }
     }
+    let prior_copy_refs: Vec<Option<v1::Ref>> = row
+        .record
+        .items
+        .iter()
+        .map(|item| item.copy_ref.clone())
+        .collect();
     for item in &mut row.record.items {
         item.disposition = Some(v1::ImportItemDisposition::Skipped as i32);
         item.copy_ref = None;
@@ -1012,9 +1006,10 @@ fn commit_snapshot(
             continue;
         };
         if eligible_flags[idx] {
+            let lookup_id = project_lookup_workspace_id(row.kind, proj);
             if !keep_both
-                && let Some(root) = proj.workspace_root.as_deref()
-                && let Some((existing_id, existing_ref)) = find_existing_project_for_root(tx, root)?
+                && let Some((existing_id, existing_ref)) =
+                    find_existing_project_for_root(tx, &lookup_id)?
             {
                 project_ids.insert(proj.project_key.clone(), existing_id);
                 row.record.items[idx].copy_ref = Some(existing_ref);
@@ -1038,7 +1033,14 @@ fn commit_snapshot(
                         (tx.make_ref(IMPORTED_WORKSPACE_KIND, root, 0), None)
                     }
                 },
-                None => (tx.make_ref(IMPORTED_WORKSPACE_KIND, &name, 0), None),
+                None => (
+                    tx.make_ref(
+                        IMPORTED_WORKSPACE_KIND,
+                        &rootless_workspace_id(row.kind, &proj.project_key),
+                        0,
+                    ),
+                    None,
+                ),
             };
             let project_ref = tx.make_ref(PROJECTS, &id, 1);
             if let Some(canonical) = bind_target {
@@ -1061,8 +1063,13 @@ fn commit_snapshot(
         {
             project_ids.insert(proj.project_key.clone(), existing_id);
         } else if proj.workspace_root.is_none() {
-            let name = project_display_name(proj);
-            if let Some((existing_id, _)) = find_existing_project_for_root(tx, &name)? {
+            let ws_id = rootless_workspace_id(row.kind, &proj.project_key);
+            if let Some(copy_ref) = prior_copy_refs[idx].as_ref()
+                && copy_ref.kind == PROJECTS
+                && tx.get::<v1::Project>(&copy_ref.id).is_some()
+            {
+                project_ids.insert(proj.project_key.clone(), copy_ref.id.clone());
+            } else if let Some((existing_id, _)) = find_existing_project_for_root(tx, &ws_id)? {
                 project_ids.insert(proj.project_key.clone(), existing_id);
             }
         }

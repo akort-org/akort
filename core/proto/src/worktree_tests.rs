@@ -249,6 +249,10 @@ fn unix_symlink_dotdot_and_fifo_security() {
     fs::create_dir_all(&wt_sym_dotgit).unwrap();
     symlink(wt_real.join(".git"), wt_sym_dotgit.join(".git")).unwrap();
     assert_eq!(inspect_git_checkout(&wt_sym_dotgit), Err(WorktreeIoError::UnsafeSymlink));
+    assert_eq!(
+        resolve_workspace_path(&pstr(&wt_sym_dotgit), &[]),
+        ResolvedWorkspace::InspectionError(WorktreeIoError::UnsafeSymlink)
+    );
     assert!(!is_linked_git_worktree_dir(&wt_sym_dotgit));
 
     // Symlink inside a valid parent repo must STOP upward walk rather than falling through to parent.
@@ -280,6 +284,10 @@ fn unix_symlink_dotdot_and_fifo_security() {
     let status = Command::new("mkfifo").arg(wt_fifo.join(".git")).status().unwrap();
     assert!(status.success(), "mkfifo failed");
     assert_eq!(inspect_git_checkout(&wt_fifo), Err(WorktreeIoError::NotRegularFile));
+    assert_eq!(
+        resolve_workspace_path(&pstr(&wt_fifo), &[]),
+        ResolvedWorkspace::InspectionError(WorktreeIoError::NotRegularFile)
+    );
     assert!(!is_linked_git_worktree_dir(&wt_fifo));
     assert_eq!(resolve_live_linked_worktree(&wt_fifo), None);
 
@@ -392,4 +400,124 @@ fn ephemeral_heuristics_require_credible_repos_t3_prefix_and_unambiguous_codex()
     }
     assert_eq!(resolve_workspace_path("/plain/repo/", &[]), ResolvedWorkspace::Canonical("/plain/repo".into()));
     assert_eq!(resolve_workspace_path("  rel/path  ", &[]), ResolvedWorkspace::Canonical("rel/path".into()));
+}
+
+#[test]
+fn deleted_child_in_live_worktree_and_ephemeral_boundaries() {
+    let tmp = TempDir::new("deleted-child");
+    let main = tmp.0.join("repo");
+    let wt = tmp.0.join("wt-live");
+    init_repo_with_commit(&main);
+    git(&main, &["worktree", "add", "-b", "feat", &pstr(&wt)]);
+    let want = canonical_or_norm(&main);
+
+    let deleted_sub = wt.join("deleted/nested");
+    assert_eq!(
+        inspect_git_checkout(&deleted_sub),
+        Ok(GitCheckoutKind::LinkedWorktree { main_repo_root: Some(want.clone()) })
+    );
+    assert_eq!(inspect_git_checkout_direct(&deleted_sub), Ok(GitCheckoutKind::None));
+    assert_eq!(resolve_workspace_path(&pstr(&deleted_sub), &[]), ResolvedWorkspace::Canonical(want.clone()));
+
+    let deleted_claude = main.join(".claude/worktrees/deleted-wt");
+    assert_eq!(inspect_git_checkout(&deleted_claude), Ok(GitCheckoutKind::None));
+    assert_eq!(resolve_workspace_path(&pstr(&deleted_claude), &[]), ResolvedWorkspace::Canonical(want.clone()));
+
+    let existing_nonrepo = main.join(".worktrees/nonrepo");
+    fs::create_dir_all(&existing_nonrepo).unwrap();
+    assert_eq!(inspect_git_checkout(&existing_nonrepo), Ok(GitCheckoutKind::None));
+    assert_eq!(resolve_workspace_path(&pstr(&existing_nonrepo), &[]), ResolvedWorkspace::Canonical(want.clone()));
+
+    let indep_src = main.join(".worktrees/independent/src");
+    init_repo_with_commit(indep_src.parent().unwrap());
+    fs::create_dir_all(&indep_src).unwrap();
+    assert_eq!(inspect_git_checkout(&indep_src), Ok(GitCheckoutKind::Standalone));
+    assert_eq!(
+        resolve_workspace_path(&pstr(&indep_src), &[want]),
+        ResolvedWorkspace::Canonical(canonical_or_norm(&indep_src))
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let decoy = tmp.0.join("decoy");
+        fs::create_dir_all(&decoy).unwrap();
+        symlink(&decoy, wt.join("sym-dir")).unwrap();
+        let through_sym = wt.join("sym-dir/deleted-sub");
+        assert_eq!(inspect_git_checkout(&through_sym), Err(WorktreeIoError::UnsafeSymlink));
+        assert_eq!(
+            resolve_workspace_path(&pstr(&through_sym), &[]),
+            ResolvedWorkspace::InspectionError(WorktreeIoError::UnsafeSymlink)
+        );
+    }
+}
+
+#[test]
+fn real_git_bare_repo_named_dot_git_and_bare_config_parser() {
+    let tmp = TempDir::new("bare-dotgit");
+    let seed = tmp.0.join("seed");
+    let holder = tmp.0.join("holder");
+    let bare_dot_git = holder.join(".git");
+    let wt = tmp.0.join("bare-dotgit-wt");
+    init_repo_with_commit(&seed);
+    fs::create_dir_all(&holder).unwrap();
+    git(&holder, &["init", "--bare", "-b", "main", &pstr(&bare_dot_git)]);
+    git(&seed, &["push", &pstr(&bare_dot_git), "main"]);
+    git(&bare_dot_git, &["worktree", "add", "-b", "wt-bare", &pstr(&wt)]);
+
+    assert_eq!(inspect_git_checkout(&wt), Ok(GitCheckoutKind::LinkedWorktree { main_repo_root: None }));
+    assert_eq!(resolve_live_linked_worktree(&wt), None);
+    assert_eq!(resolve_workspace_path(&pstr(&wt), &[]), ResolvedWorkspace::LinkedWithoutParent);
+
+    for (cfg, want) in [
+        ("[core]\n\tbare = true\n", true),
+        ("[CORE]\n\tBARE = YES # comment\n", true),
+        ("[core]\n\tbare = \"on\" ; comment\n", true),
+        ("[core]\n\tbare = 1\n", true),
+        ("[core] bare = true\n", true),
+        ("[core]\n\tbare = true\n[core]\n\tbare = false\n", false),
+        ("[core]\n\tbare = false\n[core]\n\tbare = true\n", true),
+        ("[core]\n\t# bare = true\n\t; bare = true\n", false),
+        ("[branch \"main\"]\n\tbare = true\n", false),
+        ("[core \"sub\"]\n\tbare = true\n", false),
+    ] {
+        assert_eq!(is_bare_git_config(cfg), want, "cfg: {cfg:?}");
+    }
+}
+
+#[test]
+fn collect_known_workspace_roots_filters_ephemeral_and_errors() {
+    let tmp = TempDir::new("collect-roots");
+    let home = tmp.0.join("home");
+    let proj_widget = home.join("projects/widget");
+    let archive_widget = home.join("archive/widget");
+    init_repo_with_commit(&proj_widget);
+    fs::create_dir_all(&archive_widget).unwrap();
+
+    let deleted_t3 = format!("{}/.t3/worktrees/widget/t3-abc", pstr(&home));
+    let archive_str = pstr(&archive_widget);
+    let known = collect_known_workspace_roots([deleted_t3.as_str(), archive_str.as_str()]);
+    assert_eq!(known, vec![archive_str.clone()]);
+    assert_eq!(
+        resolve_workspace_path_inner(&deleted_t3, &known, &[pstr(&home)]),
+        ResolvedWorkspace::Canonical(archive_str.clone())
+    );
+
+    let wt = tmp.0.join("wt-proj");
+    git(&proj_widget, &["worktree", "add", "-b", "w1", &pstr(&wt)]);
+    let dangling = tmp.0.join("wt-dangling");
+    write_gitfile(&dangling, "gitdir: /nonexistent-akort-root/.git/worktrees/w1\n");
+    let bad = tmp.0.join("wt-bad");
+    write_gitfile(&bad, "not-a-gitdir\n");
+    let (wt_s, dang_s, bad_s, proj_c) = (pstr(&wt), pstr(&dangling), pstr(&bad), canonical_or_norm(&proj_widget));
+    let collected = collect_known_workspace_roots([
+        deleted_t3.as_str(),
+        wt_s.as_str(),
+        proj_c.as_str(),
+        dang_s.as_str(),
+        bad_s.as_str(),
+        archive_str.as_str(),
+        "rel/ignored",
+    ]);
+    assert_eq!(collected, vec![proj_c, archive_str]);
 }

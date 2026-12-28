@@ -2,22 +2,22 @@
 
 //! Linked git worktree detection and ephemeral worktree workspace path resolution.
 
+use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read};
 #[cfg(unix)]
 use std::os::{fd::OwnedFd, unix::fs::MetadataExt};
 use std::path::{Component, Path, PathBuf};
-
 use crate::onboarding::normalize_workspace_key;
 
 const MAX_GIT_META_BYTES: usize = 8 * 1024;
+const MAX_GIT_CONFIG_BYTES: usize = 256 * 1024;
 const MAX_ANCESTOR_LEVELS: usize = 16;
 const STANDARD_REPO_DIRS: [&str; 4] = ["projects", "code", "dev", "src"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorktreeIoError { UnsafeSymlink, NotRegularFile, InvalidMetadata, Io }
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GitCheckoutKind {
     None,
@@ -28,7 +28,6 @@ pub enum GitCheckoutKind {
     /// Direct `.git` file pointing to a missing `<...>/.git/worktrees/<name>` admin directory.
     DanglingLinkedWorktree,
 }
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResolvedWorkspace {
     Canonical(String),
@@ -36,32 +35,35 @@ pub enum ResolvedWorkspace {
     LinkedWithoutParent,
     /// Deleted ephemeral worktree path that could not be uniquely resolved to a credible parent repo.
     UnresolvedEphemeral,
+    /// Filesystem inspection failed due to an unsafe symlink, non-regular file, or I/O/metadata error.
+    InspectionError(WorktreeIoError),
 }
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EphemeralKind { Claude, DotWorktrees, T3, Codex }
-
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum DirIdentity {
-    #[cfg(unix)]
-    Unix(u64, u64),
-    Path(String),
-}
-
+enum DirIdentity { #[cfg(unix)] Unix(u64, u64), Path(String) }
 enum RepoMatch { Unique(String), None, Ambiguous }
 enum OpenErr { NotFound, Io(WorktreeIoError) }
 enum DotGitKind { Missing, Directory, RegularFile }
+enum StartDir { Dir(DirHandle), Missing, NotDir }
 
+#[cfg(windows)]
+fn is_windows_reparse(meta: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    (meta.file_attributes() & 0x400) != 0 || meta.file_type().is_symlink()
+}
+fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)] { is_windows_reparse(meta) }
+    #[cfg(not(windows))] { meta.file_type().is_symlink() }
+}
 impl RepoMatch {
     fn into_workspace(self) -> ResolvedWorkspace {
         match self { Self::Unique(p) => ResolvedWorkspace::Canonical(p), _ => ResolvedWorkspace::UnresolvedEphemeral }
     }
 }
-
 fn opt_open<T>(res: Result<T, OpenErr>) -> Result<Option<T>, WorktreeIoError> {
     match res { Ok(v) => Ok(Some(v)), Err(OpenErr::NotFound) => Ok(None), Err(OpenErr::Io(e)) => Err(e) }
 }
-
 fn lstat_opt(path: &Path) -> Result<Option<fs::Metadata>, WorktreeIoError> {
     match fs::symlink_metadata(path) {
         Ok(m) => Ok(Some(m)),
@@ -74,22 +76,17 @@ struct DirHandle { #[cfg(unix)] fd: OwnedFd, real_path: PathBuf }
 
 #[cfg(unix)]
 impl DirHandle {
-    const DIR_FLAGS: rustix::fs::OFlags = rustix::fs::OFlags::RDONLY
-        .union(rustix::fs::OFlags::DIRECTORY)
-        .union(rustix::fs::OFlags::NOFOLLOW)
-        .union(rustix::fs::OFlags::NONBLOCK)
-        .union(rustix::fs::OFlags::CLOEXEC);
+    const DIR_FLAGS: rustix::fs::OFlags = rustix::fs::OFlags::RDONLY.union(rustix::fs::OFlags::DIRECTORY)
+        .union(rustix::fs::OFlags::NOFOLLOW).union(rustix::fs::OFlags::NONBLOCK).union(rustix::fs::OFlags::CLOEXEC);
 
     fn open_target_root(_target: &Path) -> Result<Self, OpenErr> {
         let fd = rustix::fs::openat(rustix::fs::CWD, "/", Self::DIR_FLAGS, rustix::fs::Mode::empty())
             .map_err(|_| OpenErr::Io(WorktreeIoError::Io))?;
         Ok(Self { fd, real_path: PathBuf::from("/") })
     }
-
     fn clone_handle(&self) -> Result<Self, OpenErr> {
         Ok(Self { fd: self.fd.try_clone().map_err(|_| OpenErr::Io(WorktreeIoError::Io))?, real_path: self.real_path.clone() })
     }
-
     fn open_child_dir(&self, name: &OsStr) -> Result<Self, OpenErr> {
         use rustix::{fs::{AtFlags, FileType, Mode, openat, statat}, io::Errno};
         match openat(&self.fd, name, Self::DIR_FLAGS, Mode::empty()) {
@@ -103,7 +100,6 @@ impl DirHandle {
             Err(_) => Err(OpenErr::Io(WorktreeIoError::Io)),
         }
     }
-
     fn stat_dot_git(&self) -> Result<DotGitKind, WorktreeIoError> {
         use rustix::{fs::{AtFlags, FileType, statat}, io::Errno};
         let st = match statat(&self.fd, ".git", AtFlags::SYMLINK_NOFOLLOW) {
@@ -113,8 +109,7 @@ impl DirHandle {
         };
         match FileType::from_raw_mode(st.st_mode) {
             FileType::Directory => {
-                self.open_child_dir(OsStr::new(".git"))
-                    .map_err(|e| match e { OpenErr::NotFound => WorktreeIoError::Io, OpenErr::Io(err) => err })?;
+                self.open_child_dir(OsStr::new(".git")).map_err(|e| match e { OpenErr::NotFound => WorktreeIoError::Io, OpenErr::Io(err) => err })?;
                 Ok(DotGitKind::Directory)
             }
             FileType::RegularFile => Ok(DotGitKind::RegularFile),
@@ -122,7 +117,6 @@ impl DirHandle {
             _ => Err(WorktreeIoError::NotRegularFile),
         }
     }
-
     fn read_regular_file(&self, name: &str, max_bytes: usize) -> Result<Option<String>, WorktreeIoError> {
         use rustix::{fs::{FileType, Mode, OFlags, fstat, openat}, io::Errno};
         let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
@@ -139,7 +133,6 @@ impl DirHandle {
         if size > max_bytes as u64 { return Err(WorktreeIoError::InvalidMetadata); }
         read_bounded_utf8(File::from(fd), size as usize, max_bytes).map(Some)
     }
-
     fn same_dir(&self, other: &Self) -> Result<bool, WorktreeIoError> {
         let sa = rustix::fs::fstat(&self.fd).map_err(|_| WorktreeIoError::Io)?;
         let sb = rustix::fs::fstat(&other.fd).map_err(|_| WorktreeIoError::Io)?;
@@ -149,6 +142,11 @@ impl DirHandle {
 
 #[cfg(not(unix))]
 impl DirHandle {
+    #[cfg(windows)]
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    #[cfg(windows)]
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+
     fn open_target_root(target: &Path) -> Result<Self, OpenErr> {
         let mut root = PathBuf::new();
         for comp in target.components() {
@@ -160,26 +158,53 @@ impl DirHandle {
         }
         Ok(Self { real_path: root })
     }
-
     fn clone_handle(&self) -> Result<Self, OpenErr> { Ok(Self { real_path: self.real_path.clone() }) }
-
+    fn stat_dot_git(&self) -> Result<DotGitKind, WorktreeIoError> {
+        let Some(m) = lstat_opt(&self.real_path.join(".git"))? else { return Ok(DotGitKind::Missing) };
+        if is_symlink_or_reparse(&m) { return Err(WorktreeIoError::UnsafeSymlink); }
+        if m.file_type().is_dir() {
+            self.open_child_dir(OsStr::new(".git")).map_err(|e| match e { OpenErr::NotFound => WorktreeIoError::Io, OpenErr::Io(err) => err })?;
+            Ok(DotGitKind::Directory)
+        } else if m.file_type().is_file() { Ok(DotGitKind::RegularFile) } else { Err(WorktreeIoError::NotRegularFile) }
+    }
+    fn same_dir(&self, other: &Self) -> Result<bool, WorktreeIoError> {
+        Ok(canonical_or_norm(&self.real_path) == canonical_or_norm(&other.real_path))
+    }
+    #[cfg(windows)]
+    fn open_child_dir(&self, name: &OsStr) -> Result<Self, OpenErr> {
+        use std::os::windows::fs::OpenOptionsExt;
+        let next = self.real_path.join(name);
+        let h = fs::OpenOptions::new().access_mode(0)
+            .custom_flags(Self::FILE_FLAG_BACKUP_SEMANTICS | Self::FILE_FLAG_OPEN_REPARSE_POINT).open(&next)
+            .map_err(|e| if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) { OpenErr::NotFound } else { OpenErr::Io(WorktreeIoError::Io) })?;
+        let meta = h.metadata().map_err(|_| OpenErr::Io(WorktreeIoError::Io))?;
+        if is_windows_reparse(&meta) { Err(OpenErr::Io(WorktreeIoError::UnsafeSymlink)) }
+        else if !meta.is_dir() { Err(OpenErr::Io(WorktreeIoError::InvalidMetadata)) }
+        else { Ok(Self { real_path: next }) }
+    }
+    #[cfg(windows)]
+    fn read_regular_file(&self, name: &str, max_bytes: usize) -> Result<Option<String>, WorktreeIoError> {
+        use std::os::windows::fs::OpenOptionsExt;
+        let file = match fs::OpenOptions::new().read(true).custom_flags(Self::FILE_FLAG_OPEN_REPARSE_POINT).open(self.real_path.join(name)) {
+            Ok(f) => f,
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => return Ok(None),
+            Err(_) => return Err(WorktreeIoError::Io),
+        };
+        let meta = file.metadata().map_err(|_| WorktreeIoError::Io)?;
+        if is_windows_reparse(&meta) { Err(WorktreeIoError::UnsafeSymlink) }
+        else if !meta.is_file() { Err(WorktreeIoError::NotRegularFile) }
+        else if meta.len() > max_bytes as u64 { Err(WorktreeIoError::InvalidMetadata) }
+        else { read_bounded_utf8(file, meta.len() as usize, max_bytes).map(Some) }
+    }
+    #[cfg(not(windows))]
     fn open_child_dir(&self, name: &OsStr) -> Result<Self, OpenErr> {
         let next = self.real_path.join(name);
         let Some(m) = lstat_opt(&next).map_err(OpenErr::Io)? else { return Err(OpenErr::NotFound) };
-        if m.file_type().is_symlink() { return Err(OpenErr::Io(WorktreeIoError::UnsafeSymlink)); }
-        if !m.file_type().is_dir() { return Err(OpenErr::Io(WorktreeIoError::InvalidMetadata)); }
-        Ok(Self { real_path: next })
+        if m.file_type().is_symlink() { Err(OpenErr::Io(WorktreeIoError::UnsafeSymlink)) }
+        else if !m.file_type().is_dir() { Err(OpenErr::Io(WorktreeIoError::InvalidMetadata)) }
+        else { Ok(Self { real_path: next }) }
     }
-
-    fn stat_dot_git(&self) -> Result<DotGitKind, WorktreeIoError> {
-        let Some(m) = lstat_opt(&self.real_path.join(".git"))? else { return Ok(DotGitKind::Missing) };
-        let ft = m.file_type();
-        if ft.is_symlink() { Err(WorktreeIoError::UnsafeSymlink) }
-        else if ft.is_dir() { Ok(DotGitKind::Directory) }
-        else if ft.is_file() { Ok(DotGitKind::RegularFile) }
-        else { Err(WorktreeIoError::NotRegularFile) }
-    }
-
+    #[cfg(not(windows))]
     fn read_regular_file(&self, name: &str, max_bytes: usize) -> Result<Option<String>, WorktreeIoError> {
         let path = self.real_path.join(name);
         let Some(m) = lstat_opt(&path)? else { return Ok(None) };
@@ -187,14 +212,8 @@ impl DirHandle {
         if !m.file_type().is_file() { return Err(WorktreeIoError::NotRegularFile); }
         if m.len() > max_bytes as u64 { return Err(WorktreeIoError::InvalidMetadata); }
         let file = File::open(&path).map_err(|_| WorktreeIoError::Io)?;
-        if !file.metadata().map_err(|_| WorktreeIoError::Io)?.file_type().is_file() {
-            return Err(WorktreeIoError::NotRegularFile);
-        }
+        if !file.metadata().map_err(|_| WorktreeIoError::Io)?.file_type().is_file() { return Err(WorktreeIoError::NotRegularFile); }
         read_bounded_utf8(file, m.len() as usize, max_bytes).map(Some)
-    }
-
-    fn same_dir(&self, other: &Self) -> Result<bool, WorktreeIoError> {
-        Ok(canonical_or_norm(&self.real_path) == canonical_or_norm(&other.real_path))
     }
 }
 
@@ -205,28 +224,25 @@ impl DirHandle {
         for comp in path.components() {
             match comp {
                 Component::RootDir => {}
-                #[cfg(not(unix))]
-                Component::Prefix(_) => {}
+                #[cfg(not(unix))] Component::Prefix(_) => {}
                 Component::Normal(seg) => dir = dir.open_child_dir(seg)?,
                 _ => return Err(OpenErr::Io(WorktreeIoError::InvalidMetadata)),
             }
         }
         Ok(dir)
     }
-
-    fn open_start(path: &Path) -> Result<Option<Self>, WorktreeIoError> {
-        let Some(meta) = lstat_opt(path)? else { return Ok(None) };
-        if meta.file_type().is_symlink() { return Err(WorktreeIoError::UnsafeSymlink); }
-        if !meta.file_type().is_dir() { return Ok(None); }
+    fn open_start(path: &Path) -> Result<StartDir, WorktreeIoError> {
+        let Some(meta) = lstat_opt(path)? else { return Ok(StartDir::Missing) };
+        if is_symlink_or_reparse(&meta) { return Err(WorktreeIoError::UnsafeSymlink); }
+        if !meta.file_type().is_dir() { return Ok(StartDir::NotDir); }
         // Canonicalize the starting path once to resolve legitimate OS prefixes (e.g. macOS /var -> /private/var).
         let real_path = match fs::canonicalize(path) {
             Ok(p) => p,
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(StartDir::Missing),
             Err(_) => return Err(WorktreeIoError::Io),
         };
-        opt_open(Self::open_from_root(&real_path))
+        Ok(opt_open(Self::open_from_root(&real_path))?.map_or(StartDir::Missing, StartDir::Dir))
     }
-
     fn open_relative_dir(&self, raw_target: &str) -> Result<Self, OpenErr> {
         let target = crate::strip_windows_verbatim_drive(raw_target.trim());
         if target.is_empty() || target.chars().any(char::is_control) { return Err(OpenErr::Io(WorktreeIoError::InvalidMetadata)); }
@@ -235,10 +251,8 @@ impl DirHandle {
         for comp in target_path.components() {
             match comp {
                 Component::RootDir | Component::CurDir => {}
-                #[cfg(not(unix))]
-                Component::Prefix(_) => {}
-                #[cfg(unix)]
-                Component::Prefix(_) => return Err(OpenErr::Io(WorktreeIoError::InvalidMetadata)),
+                #[cfg(not(unix))] Component::Prefix(_) => {}
+                #[cfg(unix)] Component::Prefix(_) => return Err(OpenErr::Io(WorktreeIoError::InvalidMetadata)),
                 Component::ParentDir => {
                     if !cur.real_path.pop() { return Err(OpenErr::Io(WorktreeIoError::InvalidMetadata)); }
                     cur = Self::open_from_root(&cur.real_path)?;
@@ -248,7 +262,6 @@ impl DirHandle {
         }
         Ok(cur)
     }
-
     fn parent(&self) -> Result<Option<Self>, WorktreeIoError> {
         self.real_path.parent().filter(|p| *p != self.real_path).map_or(Ok(None), |p| opt_open(Self::open_from_root(p)))
     }
@@ -257,30 +270,25 @@ impl DirHandle {
 fn read_bounded_utf8(file: File, hint_len: usize, max_bytes: usize) -> Result<String, WorktreeIoError> {
     let mut buf = Vec::with_capacity(hint_len.min(max_bytes));
     file.take(max_bytes as u64 + 1).read_to_end(&mut buf).map_err(|_| WorktreeIoError::Io)?;
-    if buf.len() > max_bytes { return Err(WorktreeIoError::InvalidMetadata); }
-    String::from_utf8(buf).map_err(|_| WorktreeIoError::InvalidMetadata)
+    if buf.len() > max_bytes { Err(WorktreeIoError::InvalidMetadata) } else { String::from_utf8(buf).map_err(|_| WorktreeIoError::InvalidMetadata) }
 }
-
 fn canonical_or_norm(path: &Path) -> String {
     fs::canonicalize(path).ok().and_then(|p| p.to_str().and_then(normalize_workspace_key))
         .or_else(|| path.to_str().and_then(normalize_workspace_key))
         .unwrap_or_else(|| path.to_string_lossy().into_owned())
 }
-
 fn parse_git_file_target_str(content: &str) -> Result<&str, WorktreeIoError> {
     let raw = content.lines().next().and_then(|l| l.strip_prefix("gitdir:")).ok_or(WorktreeIoError::InvalidMetadata)?.trim();
     let target = crate::strip_windows_verbatim_drive(raw);
     if target.is_empty() || target.chars().any(char::is_control) { return Err(WorktreeIoError::InvalidMetadata); }
     Ok(target)
 }
-
 fn is_dangling_worktree_target(target: &str) -> bool {
     let segs: Vec<&str> = target.split(['/', '\\']).filter(|s| !s.is_empty()).collect();
     let n = segs.len();
     n >= 3 && segs[n - 3] == ".git" && segs[n - 2] == "worktrees"
         && !matches!(segs[n - 1], "." | "..") && !segs[..n - 2].contains(&"modules")
 }
-
 fn parse_gitdir_backlink_parent(raw: &str) -> Option<&str> {
     let trimmed = crate::strip_windows_verbatim_drive(raw.trim());
     if trimmed.is_empty() || trimmed.chars().any(char::is_control) || trimmed.ends_with(['/', '\\']) { return None; }
@@ -291,6 +299,39 @@ fn parse_gitdir_backlink_parent(raw: &str) -> Option<&str> {
     let b = parent.as_bytes();
     if b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':' { return Some(&trimmed[..idx + 1]); }
     Some(parent)
+}
+fn strip_ini_comment(line: &str) -> &str {
+    let (mut quoted, mut esc) = (false, false);
+    for (i, ch) in line.char_indices() {
+        if esc { esc = false; continue; }
+        match ch { '\\' if quoted => esc = true, '"' => quoted = !quoted, '#' | ';' if !quoted => return &line[..i], _ => {} }
+    }
+    line
+}
+fn is_bare_git_config(config: &str) -> bool {
+    let (mut in_core, mut bare) = (false, false);
+    for raw in config.strip_prefix('\u{feff}').unwrap_or(config).lines() {
+        let mut line = strip_ini_comment(raw).trim();
+        if let Some(rest) = line.strip_prefix('[') {
+            let Some(end) = rest.find(']') else { continue };
+            in_core = rest[..end].trim().eq_ignore_ascii_case("core");
+            line = rest[end + 1..].trim();
+        }
+        if !in_core || line.is_empty() { continue; }
+        let (key, val) = line.split_once('=').map_or((line, None), |(k, v)| (k.trim(), Some(v)));
+        if !key.eq_ignore_ascii_case("bare") { continue; }
+        let Some(raw_val) = val else { bare = true; continue; };
+        let (mut unq, mut quoted, mut esc) = (String::with_capacity(raw_val.len()), false, false);
+        for ch in raw_val.trim().chars() {
+            match ch { _ if esc => { unq.push(ch); esc = false; } '\\' if quoted => esc = true, '"' => quoted = !quoted, _ => unq.push(ch) }
+        }
+        match unq.to_ascii_lowercase().as_str() {
+            "true" | "yes" | "on" => bare = true,
+            "" | "false" | "no" | "off" => bare = false,
+            other => if let Ok(n) = other.parse::<i64>() { bare = n != 0; },
+        }
+    }
+    bare
 }
 
 fn inspect_dot_git_at(ancestor: &DirHandle, is_direct: bool) -> Result<GitCheckoutKind, WorktreeIoError> {
@@ -316,7 +357,10 @@ fn inspect_dot_git_at(ancestor: &DirHandle, is_direct: bool) -> Result<GitChecko
     let Some(back_str) = parse_gitdir_backlink_parent(&back_raw) else { return Ok(GitCheckoutKind::Standalone) };
     let Some(back_parent) = opt_open(git_dir.open_relative_dir(back_str))? else { return Ok(GitCheckoutKind::Standalone) };
     if !back_parent.same_dir(ancestor)? { return Ok(GitCheckoutKind::Standalone); }
-    let main_repo_root = if common_dir.real_path.file_name() == Some(OsStr::new(".git"))
+    let is_dot_git = common_dir.real_path.file_name() == Some(OsStr::new(".git"));
+    let is_bare = is_dot_git
+        && common_dir.read_regular_file("config", MAX_GIT_CONFIG_BYTES)?.as_deref().is_some_and(is_bare_git_config);
+    let main_repo_root = if is_dot_git && !is_bare
         && let Some(main_root) = common_dir.real_path.parent()
         && let Some(main_dir) = opt_open(DirHandle::open_from_root(main_root))?
         && !main_dir.same_dir(ancestor)?
@@ -328,31 +372,42 @@ fn inspect_git_checkout_inner(path: &Path, max_levels: usize) -> Result<GitCheck
     let Some(norm) = path.to_str().and_then(normalize_workspace_key) else { return Err(WorktreeIoError::InvalidMetadata) };
     let host_path = Path::new(&norm);
     if !host_path.is_absolute() { return Ok(GitCheckoutKind::None); }
-    let Some(mut cur) = DirHandle::open_start(host_path)? else { return Ok(GitCheckoutKind::None) };
-    for level in 0..=max_levels {
+    let (mut anc, mut start) = (host_path, None);
+    for step in 0..=max_levels {
+        match DirHandle::open_start(anc)? {
+            StartDir::Dir(dir) => { start = Some((dir, step)); break; }
+            StartDir::NotDir => return Ok(GitCheckoutKind::None),
+            StartDir::Missing => {}
+        }
+        let Some(p) = anc.parent().filter(|p| *p != anc) else { break };
+        anc = p;
+    }
+    let Some((mut cur, levels_walked)) = start else { return Ok(GitCheckoutKind::None) };
+    let (mut crossed_ephemeral, mut prev_was_worktrees) = (false, false);
+    for level in levels_walked..=max_levels {
         match inspect_dot_git_at(&cur, level == 0)? {
             GitCheckoutKind::None => {}
-            found => return Ok(found),
+            found @ (GitCheckoutKind::LinkedWorktree { .. } | GitCheckoutKind::DanglingLinkedWorktree) => return Ok(found),
+            GitCheckoutKind::Standalone => return Ok(if levels_walked == 0 && !crossed_ephemeral { GitCheckoutKind::Standalone } else { GitCheckoutKind::None }),
         }
         if level == max_levels { break; }
+        let seg = cur.real_path.file_name();
+        crossed_ephemeral |= seg == Some(OsStr::new(".worktrees"))
+            || (prev_was_worktrees && matches!(seg.and_then(OsStr::to_str), Some(".claude" | ".t3" | ".codex")));
+        prev_was_worktrees = seg == Some(OsStr::new("worktrees"));
         let Some(parent) = cur.parent()? else { break };
         cur = parent;
     }
     Ok(GitCheckoutKind::None)
 }
-
 pub fn inspect_git_checkout(path: &Path) -> Result<GitCheckoutKind, WorktreeIoError> { inspect_git_checkout_inner(path, MAX_ANCESTOR_LEVELS) }
-
 pub fn inspect_git_checkout_direct(path: &Path) -> Result<GitCheckoutKind, WorktreeIoError> { inspect_git_checkout_inner(path, 0) }
-
 pub fn resolve_live_linked_worktree(path: &Path) -> Option<String> {
     match inspect_git_checkout(path) { Ok(GitCheckoutKind::LinkedWorktree { main_repo_root }) => main_repo_root, _ => None }
 }
-
 pub fn is_linked_git_worktree_dir(path: &Path) -> bool {
     matches!(inspect_git_checkout_direct(path), Ok(GitCheckoutKind::LinkedWorktree { .. } | GitCheckoutKind::DanglingLinkedWorktree))
 }
-
 pub fn is_standalone_git_repo_dir(path: &Path) -> bool { matches!(inspect_git_checkout_direct(path), Ok(GitCheckoutKind::Standalone)) }
 
 pub fn workspace_basename(path: &str) -> Option<&str> {
@@ -365,18 +420,12 @@ pub fn workspace_basename(path: &str) -> Option<&str> {
 }
 
 fn split_normalized_path(norm: &str) -> Option<(&str, char, Vec<&str>)> {
-    if let Some(rest) = norm.strip_prefix('/') {
-        return Some(("/", '/', rest.split('/').filter(|s| !s.is_empty()).collect()));
-    }
+    if let Some(rest) = norm.strip_prefix('/') { return Some(("/", '/', rest.split('/').filter(|s| !s.is_empty()).collect())); }
     let b = norm.as_bytes();
-    if b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'/' | b'\\') {
-        return Some((&norm[..3], b[2] as char, norm[3..].split(['/', '\\']).filter(|s| !s.is_empty()).collect()));
-    }
-    None
+    (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'/' | b'\\'))
+        .then(|| (&norm[..3], b[2] as char, norm[3..].split(['/', '\\']).filter(|s| !s.is_empty()).collect()))
 }
-
 fn is_filesystem_root(path: &str) -> bool { split_normalized_path(path).is_some_and(|(_, _, segs)| segs.is_empty()) }
-
 fn parse_ephemeral_path(norm: &str) -> Option<(EphemeralKind, String, char, Vec<&str>)> {
     let (root, sep, segs) = split_normalized_path(norm)?;
     for i in 0..segs.len() {
@@ -394,27 +443,21 @@ fn parse_ephemeral_path(norm: &str) -> Option<(EphemeralKind, String, char, Vec<
     }
     None
 }
-
 pub fn is_ephemeral_worktree_path(raw: &str) -> bool {
     normalize_workspace_key(raw).as_deref().is_some_and(|norm| parse_ephemeral_path(norm).is_some())
 }
-
 fn dir_identity(norm: &str) -> DirIdentity {
     #[cfg(unix)]
     if let Ok(meta) = fs::metadata(norm) && meta.is_dir() { return DirIdentity::Unix(meta.dev(), meta.ino()); }
     DirIdentity::Path(canonical_or_norm(Path::new(norm)))
 }
-
 fn find_matching_known_root(target: &str, known_roots: &[String]) -> Option<String> {
     known_roots.iter().find(|r| r.as_str() == target)
-        .or_else(|| { let id = dir_identity(target); known_roots.iter().find(|r| dir_identity(r) == id) })
-        .cloned()
+        .or_else(|| { let id = dir_identity(target); known_roots.iter().find(|r| dir_identity(r) == id) }).cloned()
 }
-
 fn is_credible_repo(path: &str, known: &[String]) -> bool {
     find_matching_known_root(path, known).is_some() || is_standalone_git_repo_dir(Path::new(path))
 }
-
 fn dedup_repo_matches(entries: impl IntoIterator<Item = (DirIdentity, String)>) -> RepoMatch {
     let mut seen: Vec<(DirIdentity, String)> = Vec::new();
     for (id, spelling) in entries {
@@ -442,7 +485,8 @@ fn resolve_workspace_path_inner(raw: &str, known_roots: &[String], env_homes: &[
     match inspect_git_checkout(Path::new(&norm)) {
         Ok(GitCheckoutKind::LinkedWorktree { main_repo_root: Some(main) }) => return ResolvedWorkspace::Canonical(prefer(&main)),
         Ok(GitCheckoutKind::LinkedWorktree { main_repo_root: None } | GitCheckoutKind::DanglingLinkedWorktree) => return ResolvedWorkspace::LinkedWithoutParent,
-        Ok(GitCheckoutKind::Standalone) | Err(_) => return ResolvedWorkspace::Canonical(norm),
+        Ok(GitCheckoutKind::Standalone) => return ResolvedWorkspace::Canonical(norm),
+        Err(err) => return ResolvedWorkspace::InspectionError(err),
         Ok(GitCheckoutKind::None) => {}
     }
     let Some((kind, prefix, sep, after)) = parse_ephemeral_path(&norm) else { return ResolvedWorkspace::Canonical(norm) };
@@ -454,22 +498,17 @@ fn resolve_workspace_path_inner(raw: &str, known_roots: &[String], env_homes: &[
             if valid_prefix && is_credible_repo(&prefix, &known) { return ResolvedWorkspace::Canonical(prefer(&prefix)); }
             if after.len() < 2 { return ResolvedWorkspace::UnresolvedEphemeral; }
             let repo = after[0];
-            if valid_prefix && let Some(cand) = normalize_workspace_key(&format!("{prefix}{sep}{repo}")) && is_credible_repo(&cand, &known) {
-                return ResolvedWorkspace::Canonical(prefer(&cand));
-            }
+            if valid_prefix && let Some(cand) = normalize_workspace_key(&format!("{prefix}{sep}{repo}")) && is_credible_repo(&cand, &known) { return ResolvedWorkspace::Canonical(prefer(&cand)); }
             let mut hints = vec![prefix.as_str()];
             hints.extend(env_homes.iter().map(String::as_str).filter(|h| *h != prefix.as_str()));
             match_repo_name(repo, &known, &hints, sep).into_workspace()
         }
-        EphemeralKind::T3 if after.len() >= 2 && after[1].starts_with("t3-") && after[1].len() > 3 => {
-            match_repo_name(after[0], &known, &[prefix.as_str()], sep).into_workspace()
-        }
+        EphemeralKind::T3 if after.len() >= 2 && after[1].starts_with("t3-") && after[1].len() > 3 => match_repo_name(after[0], &known, &[prefix.as_str()], sep).into_workspace(),
         EphemeralKind::T3 => ResolvedWorkspace::UnresolvedEphemeral,
         EphemeralKind::Codex => {
             let Some(&first) = after.first() else { return ResolvedWorkspace::UnresolvedEphemeral };
-            let hints = [prefix.as_str()];
-            let m0 = match_repo_name(first, &known, &hints, sep);
-            let m1 = after.get(1).map_or(RepoMatch::None, |s| match_repo_name(s, &known, &hints, sep));
+            let m0 = match_repo_name(first, &known, &[prefix.as_str()], sep);
+            let m1 = after.get(1).map_or(RepoMatch::None, |s| match_repo_name(s, &known, &[prefix.as_str()], sep));
             match (m0, m1) {
                 (RepoMatch::Ambiguous, _) | (_, RepoMatch::Ambiguous) | (RepoMatch::None, RepoMatch::None) => ResolvedWorkspace::UnresolvedEphemeral,
                 (RepoMatch::Unique(a), RepoMatch::Unique(b)) if dir_identity(&a) == dir_identity(&b) => ResolvedWorkspace::Canonical(a),
@@ -480,12 +519,27 @@ fn resolve_workspace_path_inner(raw: &str, known_roots: &[String], env_homes: &[
     }
 }
 
+/// Seeds canonical known roots from live linked worktrees, standalone repos, and non-ephemeral paths.
+pub fn collect_known_workspace_roots<'a>(roots: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let (mut out, mut seen) = (Vec::new(), HashSet::new());
+    for raw in roots {
+        let Some(norm) = normalize_workspace_key(raw) else { continue };
+        let candidate = match inspect_git_checkout(Path::new(&norm)) {
+            Ok(GitCheckoutKind::LinkedWorktree { main_repo_root: Some(main) }) => main,
+            Ok(GitCheckoutKind::Standalone) => norm,
+            Ok(GitCheckoutKind::None) if !is_ephemeral_worktree_path(&norm) => norm,
+            _ => continue,
+        };
+        if seen.insert(candidate.clone()) { out.push(candidate); }
+    }
+    out
+}
+
 pub fn resolve_workspace_path(raw: &str, known_roots: &[String]) -> ResolvedWorkspace {
     let env_homes: Vec<String> = ["HOME", "USERPROFILE"]
         .into_iter().filter_map(|k| std::env::var(k).ok()).filter_map(|v| normalize_workspace_key(&v)).collect();
     resolve_workspace_path_inner(raw, known_roots, &env_homes)
 }
-
 #[cfg(test)]
 #[path = "worktree_tests.rs"]
 mod tests;

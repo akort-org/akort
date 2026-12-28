@@ -5,7 +5,7 @@ use std::collections::{BTreeSet, HashSet};
 use akort_client::AkortStore;
 use akort_proto::{
     onboarding::normalize_workspace_key,
-    worktree::{ResolvedWorkspace, resolve_workspace_path},
+    worktree::{ResolvedWorkspace, collect_known_workspace_roots, resolve_workspace_path},
 };
 
 use super::{ReceiptOutcome, WorkspaceImportOp, classify_receipt};
@@ -84,26 +84,14 @@ fn reconcile_project_source_paths<'a>(
     seen_ids: &mut HashSet<String>,
     matched_ids: &mut Vec<String>,
 ) {
-    let mut old_known_roots = Vec::new();
-    let mut seen_roots = HashSet::new();
-    for item in old_rows {
-        if item.disposition == Some(v1::ImportItemDisposition::Skipped as i32) {
-            continue;
-        }
-        let Some(ws) = item
-            .workspace_root
-            .as_deref()
+    let old_known_roots = collect_known_workspace_roots(
+        old_rows
+            .iter()
+            .filter(|item| item.disposition != Some(v1::ImportItemDisposition::Skipped as i32))
+            .filter_map(|item| item.workspace_root.as_deref())
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-        else {
-            continue;
-        };
-        if let ResolvedWorkspace::Canonical(root) = resolve_workspace_path(ws, &[])
-            && seen_roots.insert(root.clone())
-        {
-            old_known_roots.push(root);
-        }
-    }
+            .filter(|s| !s.is_empty()),
+    );
 
     for &expected in expected_paths {
         if matched_paths.contains(expected) || !expected.starts_with("project:") {
@@ -129,27 +117,36 @@ fn reconcile_project_source_paths<'a>(
         let Some(target_key) = normalize_workspace_key(&resolved_root) else {
             continue;
         };
-        let Some((refreshed, id)) = refreshed_rows.iter().find_map(|item| {
-            if item.disposition == Some(v1::ImportItemDisposition::Skipped as i32)
-                || item.item_kind.as_deref() != Some("project")
-                || item
-                    .workspace_root
-                    .as_deref()
-                    .and_then(normalize_workspace_key)
-                    .as_deref()
-                    != Some(target_key.as_str())
-            {
-                return None;
-            }
-            let id = item
-                .r#ref
-                .as_ref()
-                .map(|r| r.id.as_str())
-                .filter(|id| !id.is_empty())?;
-            Some((item, id))
-        }) else {
+        let old_key = normalize_workspace_key(old_ws);
+        if old_key.as_deref() == Some(target_key.as_str()) {
             continue;
-        };
+        }
+        let matches: Vec<(&v1::ImportItem, &str)> = refreshed_rows
+            .iter()
+            .filter_map(|item| {
+                if item.disposition == Some(v1::ImportItemDisposition::Skipped as i32)
+                    || item.item_kind.as_deref() != Some("project")
+                    || item
+                        .workspace_root
+                        .as_deref()
+                        .and_then(normalize_workspace_key)
+                        .as_deref()
+                        != Some(target_key.as_str())
+                {
+                    return None;
+                }
+                let id = item
+                    .r#ref
+                    .as_ref()
+                    .map(|r| r.id.as_str())
+                    .filter(|id| !id.is_empty())?;
+                Some((item, id))
+            })
+            .collect();
+        if matches.len() != 1 {
+            continue;
+        }
+        let (refreshed, id) = matches[0];
         matched_paths.insert(expected);
         confirm_paths.insert(if refreshed.source_path.is_empty() {
             expected
@@ -496,5 +493,52 @@ mod tests {
         assert_eq!(matched_paths, BTreeSet::from(["project:wt-1"]));
         assert_eq!(confirm_paths, BTreeSet::from(["project:main-1"]));
         assert_eq!(matched_ids, vec!["new-main"]);
+    }
+
+    #[test]
+    fn reconcile_does_not_substitute_deleted_non_worktree_project_sharing_root() {
+        let expected: BTreeSet<&str> = ["project:deleted-a"].into_iter().collect();
+        let old_rows = vec![
+            row("old-a", "project", "project:deleted-a", "/projects/shared"),
+            row("old-b", "project", "project:kept-b", "/projects/shared"),
+        ];
+        let refreshed_rows = vec![row("new-b", "project", "project:kept-b", "/projects/shared")];
+        let (mut matched_paths, mut confirm_paths, mut seen_ids, mut matched_ids) =
+            (BTreeSet::new(), BTreeSet::new(), HashSet::new(), Vec::new());
+        reconcile_project_source_paths(
+            &expected, &old_rows, &refreshed_rows, &mut matched_paths, &mut confirm_paths, &mut seen_ids, &mut matched_ids,
+        );
+        assert!(matched_paths.is_empty());
+        assert!(confirm_paths.is_empty());
+        assert!(matched_ids.is_empty());
+    }
+
+    #[test]
+    fn reconcile_does_not_substitute_when_multiple_refreshed_projects_share_target_root() {
+        let base = std::env::temp_dir().join(format!("akort-reconcile-ambig-{}", std::process::id()));
+        let (main, wt) = (base.join("repo"), base.join("wt"));
+        let wt_git = main.join(".git/worktrees/wt");
+        std::fs::create_dir_all(&wt_git).unwrap();
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::write(wt_git.join("commondir"), "../..\n").unwrap();
+        std::fs::write(wt_git.join("gitdir"), format!("{}\n", wt.join(".git").display())).unwrap();
+        std::fs::write(wt.join(".git"), format!("gitdir: {}\n", wt_git.display())).unwrap();
+        let main_norm = normalize_workspace_key(&std::fs::canonicalize(&main).unwrap().to_string_lossy()).unwrap();
+        let wt_norm = normalize_workspace_key(&std::fs::canonicalize(&wt).unwrap().to_string_lossy()).unwrap();
+        let expected: BTreeSet<&str> = ["project:wt-1"].into_iter().collect();
+        let old_rows = vec![row("old-wt", "project", "project:wt-1", &wt_norm)];
+        let refreshed_rows = vec![
+            row("new-main-a", "project", "project:main-a", &main_norm),
+            row("new-main-b", "project", "project:main-b", &main_norm),
+        ];
+        let (mut matched_paths, mut confirm_paths, mut seen_ids, mut matched_ids) =
+            (BTreeSet::new(), BTreeSet::new(), HashSet::new(), Vec::new());
+        reconcile_project_source_paths(
+            &expected, &old_rows, &refreshed_rows, &mut matched_paths, &mut confirm_paths, &mut seen_ids, &mut matched_ids,
+        );
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(matched_paths.is_empty());
+        assert!(confirm_paths.is_empty());
+        assert!(matched_ids.is_empty());
     }
 }

@@ -6,7 +6,8 @@ use akort_proto::onboarding::{
     is_raw_project_key_title, merge_and_deduplicate_workspaces, normalize_workspace_key,
 };
 use akort_proto::worktree::{
-    ResolvedWorkspace, resolve_live_linked_worktree, resolve_workspace_path,
+    ResolvedWorkspace, collect_known_workspace_roots, resolve_live_linked_worktree,
+    resolve_workspace_path,
 };
 use gpui::{App, Context};
 
@@ -205,21 +206,6 @@ fn resolve_item_raw_path(
     })
 }
 
-fn collect_known_root(
-    aliased: &str,
-    root_aliases: &[(String, String)],
-    seen: &mut HashSet<String>,
-    out: &mut Vec<String>,
-) {
-    let ResolvedWorkspace::Canonical(resolved) = resolve_workspace_path(aliased, &[]) else {
-        return;
-    };
-    let root = apply_root_aliases(&resolved, root_aliases);
-    if seen.insert(root.clone()) {
-        out.push(root);
-    }
-}
-
 pub(super) fn discover_workspaces_from_parts_with_aliases<'a>(
     manifests: &[&'a v1::ImportManifest],
     items_for: impl Fn(&str) -> Vec<&'a v1::ImportItem>,
@@ -265,8 +251,7 @@ pub(super) fn discover_workspaces_from_parts_with_aliases<'a>(
         }
 
         // Scope known roots strictly to this manifest so onboarding matches daemon resolution.
-        let mut manifest_known_roots: Vec<String> = Vec::new();
-        let mut seen_known: HashSet<String> = HashSet::new();
+        let mut raw_aliased: Vec<String> = Vec::new();
         let mut seen_raw: HashSet<String> = HashSet::new();
         let mut item_paths = Vec::with_capacity(items.len());
         for item in items {
@@ -282,15 +267,17 @@ pub(super) fn discover_workspaces_from_parts_with_aliases<'a>(
             };
             let aliased = apply_root_aliases(&raw_path, root_aliases);
             if seen_raw.insert(aliased.clone()) {
-                collect_known_root(
-                    &aliased,
-                    root_aliases,
-                    &mut seen_known,
-                    &mut manifest_known_roots,
-                );
+                raw_aliased.push(aliased.clone());
             }
             item_paths.push((item, aliased));
         }
+        let mut seen_known: HashSet<String> = HashSet::new();
+        let manifest_known_roots: Vec<String> =
+            collect_known_workspace_roots(raw_aliased.iter().map(String::as_str))
+                .into_iter()
+                .map(|root| apply_root_aliases(&root, root_aliases))
+                .filter(|root| seen_known.insert(root.clone()))
+                .collect();
 
         let mut resolved_cache: HashMap<String, ResolvedWorkspace> = HashMap::new();
         for (item, aliased) in item_paths {
@@ -303,6 +290,14 @@ pub(super) fn discover_workspaces_from_parts_with_aliases<'a>(
                         path = %aliased,
                         manifest_id,
                         "hiding unresolved/unparented worktree item from onboarding"
+                    );
+                    continue;
+                }
+                ResolvedWorkspace::InspectionError(err) => {
+                    tracing::warn!(
+                        path = %aliased,
+                        ?err,
+                        "skipping workspace with git inspection error in onboarding"
                     );
                     continue;
                 }
@@ -339,6 +334,14 @@ pub(super) fn discover_workspaces_from_parts_with_aliases<'a>(
             .or_insert_with(|| resolve_workspace_path(&aliased, &[]));
         let canonical_path = match resolved {
             ResolvedWorkspace::LinkedWithoutParent | ResolvedWorkspace::UnresolvedEphemeral => {
+                continue;
+            }
+            ResolvedWorkspace::InspectionError(err) => {
+                tracing::warn!(
+                    path = %aliased,
+                    ?err,
+                    "skipping workspace with git inspection error in onboarding"
+                );
                 continue;
             }
             ResolvedWorkspace::Canonical(path) => apply_root_aliases(path, root_aliases),

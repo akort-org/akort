@@ -494,16 +494,20 @@ fn cached_prefix_manifest_reconciles_on_stage_commit_and_reuses_existing_parent(
 #[test]
 fn direct_repo_import_of_live_worktree_binds_parent_repo_root() {
     let tmp = TempDir::new("direct-repo-wt");
-    let state_dir = tmp.path().join("state");
-    fs::create_dir_all(&state_dir).expect("state dir");
+    let state_dir = tmp.state_dir();
     let main_repo = tmp.path().join("repos/horizonmc");
     let wt_dir = tmp.path().join("wt/horizonmc-direct");
     make_live_worktree(&main_repo, &wt_dir, "direct");
 
+    let p_scan = source::scan(SourceKind::Repo, &pstr(&wt_dir), &state_dir).expect("scan repo wt");
+    assert_eq!(p_scan.path, pstr(&main_repo));
+    let dir_scan = source::scan(SourceKind::Dir, &pstr(&wt_dir), &state_dir).expect("scan dir wt");
+    assert_eq!(dir_scan.path, pstr(&main_repo));
+
     let mut state = DaemonState::default();
-    let p_adm = Admitted::from_scan(source::scan(SourceKind::Repo, &pstr(&wt_dir), &state_dir));
-    let s_adm = Admitted::from_scan(source::scan(SourceKind::Repo, &pstr(&wt_dir), &state_dir));
-    let c_adm = Admitted::from_scan(source::scan(SourceKind::Repo, &pstr(&wt_dir), &state_dir));
+    let p_adm = Admitted::from_scan(Ok(p_scan));
+    let s_adm = Admitted::from_scan(source::scan(SourceKind::Repo, &pstr(&main_repo), &state_dir));
+    let c_adm = Admitted::from_scan(source::scan(SourceKind::Repo, &pstr(&main_repo), &state_dir));
     let p2_adm = Admitted::from_scan(source::scan(SourceKind::Repo, &pstr(&wt_dir), &state_dir));
     run_detached(&mut state, "env", chrono::Utc::now(), |tx| {
         let req = v1::PreviewImportRequest {
@@ -512,15 +516,16 @@ fn direct_repo_import_of_live_worktree_binds_parent_repo_root() {
         };
         let mref = preview_import(tx, &req, p_adm)?.result.expect("manifest");
         let items = store::list_items(tx.sql(), &mref.id, None).expect("items");
+        assert_eq!(items[0].1.source_path, pstr(&main_repo));
         assert_eq!(items[0].1.workspace_root.as_deref(), Some(pstr(&main_repo).as_str()));
         let sref = stage_import(tx, &v1::StageImportRequest {
-            meta: Some(v1::CommandMeta { expected_revision: mref.revision, ..Default::default() }),
+            meta: cmd_meta(mref.revision),
             manifest_ref: Some(mref),
             duplicate_policy: Some(v1::DuplicatePolicy::Skip as i32),
             selected_item_ids: Vec::new(),
         }, s_adm)?.result.expect("staged");
         commit_import(tx, &v1::CommitImportRequest {
-            meta: Some(v1::CommandMeta { expected_revision: sref.revision, ..Default::default() }),
+            meta: cmd_meta(sref.revision),
             manifest_ref: Some(sref),
         }, c_adm)?;
         let projs: Vec<v1::Project> = tx.rows::<v1::Project>().values().cloned().collect();
@@ -532,6 +537,180 @@ fn direct_repo_import_of_live_worktree_binds_parent_repo_root() {
         let dup_ref = preview_import(tx, &req, p2_adm)?.result.expect("dup manifest");
         let dup_items = store::list_items(tx.sql(), &dup_ref.id, None).expect("dup items");
         assert_eq!(dup_items[0].1.disposition, Some(v1::ImportItemDisposition::Duplicate as i32));
+        Ok(())
+    }).expect("detached").expect("ok");
+}
+
+#[test]
+fn direct_import_rejects_worktree_whose_parent_escapes_containment() {
+    let tmp = TempDir::new("direct-wt-contained");
+    let state_dir = tmp.state_dir();
+    let main_inside_state = state_dir.join("secret-parent");
+    let wt_outside = tmp.path().join("wt/escaped-child");
+    make_live_worktree(&main_inside_state, &wt_outside, "escaped");
+    assert!(source::scan(SourceKind::Repo, &pstr(&wt_outside), &state_dir).is_err());
+    assert!(source::scan(SourceKind::Dir, &pstr(&wt_outside), &state_dir).is_err());
+}
+
+#[test]
+fn direct_import_rejects_parentless_and_dangling_linked_worktrees() {
+    let tmp = TempDir::new("direct-wt-parentless");
+    let state_dir = tmp.state_dir();
+    let bare = tmp.path().join("bare/horizonmc.git");
+    let wt_bare = tmp.path().join("wt/bare-direct");
+    make_bare_repo_worktree(&bare, &wt_bare, "direct");
+
+    let bare_dot_git = tmp.path().join("bare-named/.git");
+    let wt_bare_dot = tmp.path().join("wt/bare-dotgit-direct");
+    make_bare_repo_worktree(&bare_dot_git, &wt_bare_dot, "dotgit");
+    fs::write(bare_dot_git.join("config"), "[core]\n\tbare = true\n").expect("write bare config");
+
+    let wt_dangling = tmp.path().join("wt/dangling-direct");
+    fs::create_dir_all(&wt_dangling).expect("dangling dir");
+    fs::write(
+        wt_dangling.join(".git"),
+        format!("gitdir: {}\n", pstr(&tmp.path().join("gone/.git/worktrees/dead"))),
+    )
+    .expect("dangling .git");
+
+    for wt in [&wt_bare, &wt_bare_dot, &wt_dangling] {
+        assert!(source::scan(SourceKind::Repo, &pstr(wt), &state_dir).is_err());
+        assert!(source::scan(SourceKind::Dir, &pstr(wt), &state_dir).is_err());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn inspection_error_leaves_workspace_unbound_and_preserves_provenance() {
+    let tmp = TempDir::new("inspection-err");
+    let state_dir = tmp.state_dir();
+    let outside_git = tmp.path().join("outside-git");
+    fs::create_dir_all(&outside_git).expect("outside git");
+    let bad_repo = tmp.path().join("repos/symlink-git");
+    fs::create_dir_all(&bad_repo).expect("bad repo");
+    std::os::unix::fs::symlink(&outside_git, bad_repo.join(".git")).expect("symlink .git");
+
+    assert_eq!(classify_workspace(&pstr(&bad_repo), &state_dir), WorkspaceClassification::Imported);
+    assert!(source::scan(SourceKind::Repo, &pstr(&bad_repo), &state_dir).is_err());
+    assert!(source::scan(SourceKind::Dir, &pstr(&bad_repo), &state_dir).is_err());
+
+    let claude_root = tmp.path().join("claude-symlink");
+    write_claude_session(&claude_root.join("s-bad.jsonl"), "s-bad", &pstr(&bad_repo), "Symlink task");
+    let claude_out = run_full_import(SourceKind::ClaudeCode, &pstr(&claude_root), &state_dir);
+    assert!(items_of_kind(&claude_out.preview_items, "project").is_empty());
+    let c_thread = items_of_kind(&claude_out.preview_items, "thread")[0];
+    assert_eq!((c_thread.project_key.as_deref(), c_thread.workspace_root.as_deref()), (None, None));
+    assert!(c_thread.detail.as_deref().unwrap_or("").contains(&pstr(&bad_repo)));
+    assert!(repo_projects(&claude_out.projects).is_empty());
+    assert_eq!(claude_out.missions.len(), 1);
+
+    let t3_dir = tmp.path().join("t3-symlink");
+    let body = format!(
+        "INSERT INTO projection_projects VALUES ('p-bad', 'symlink-git', '{bad}', 'gpt-5', '2026-04-01T00:00:00Z', '2026-04-01T00:00:00Z');
+         INSERT INTO projection_threads VALUES ('t-bad', 'p-bad', 'Symlink T3', NULL, '2026-04-01T01:00:00Z', '2026-04-01T01:00:00Z');
+         INSERT INTO projection_thread_messages VALUES ('m1', 't-bad', 'user', 'hi', '2026-04-01T01:00:00Z');",
+        bad = pstr(&bad_repo),
+    );
+    write_t3_db(&t3_dir, "title", &body);
+    let t3_out = run_full_import(SourceKind::T3Code, &pstr(&t3_dir), &state_dir);
+    assert!(items_of_kind(&t3_out.preview_items, "project").is_empty());
+    let t3_thread = items_of_kind(&t3_out.preview_items, "thread")[0];
+    assert_eq!((t3_thread.project_key.as_deref(), t3_thread.workspace_root.as_deref()), (None, None));
+    assert!(t3_thread.detail.as_deref().unwrap_or("").contains(&pstr(&bad_repo)));
+    assert!(repo_projects(&t3_out.projects).is_empty());
+    assert_eq!(t3_out.missions.len(), 1);
+}
+
+#[test]
+fn rootless_t3_untitled_projects_do_not_collide_across_imports() {
+    let tmp = TempDir::new("t3-rootless-collision");
+    let state_dir = tmp.state_dir();
+    let t3_dir = tmp.path().join("t3-rootless");
+    let id1 = "aaaaaaaa-1111-4111-8111-111111111111";
+    let id2 = "bbbbbbbb-2222-4222-8222-222222222222";
+    let body = format!(
+        "INSERT INTO projection_projects VALUES
+            ('{id1}', '{id1}', NULL, NULL, '2026-04-01T00:00:00Z', '2026-04-01T00:00:00Z'),
+            ('{id2}', '{id2}', NULL, NULL, '2026-04-01T00:00:00Z', '2026-04-01T00:00:00Z');
+         INSERT INTO projection_threads VALUES
+            ('t1', '{id1}', 'First P1', NULL, '2026-04-01T01:00:00Z', '2026-04-01T01:00:00Z'),
+            ('t2', '{id2}', 'First P2', NULL, '2026-04-01T02:00:00Z', '2026-04-01T02:00:00Z');
+         INSERT INTO projection_thread_messages VALUES
+            ('m1', 't1', 'user', 'hi 1', '2026-04-01T01:00:00Z'),
+            ('m2', 't2', 'user', 'hi 2', '2026-04-01T02:00:00Z');"
+    );
+    write_t3_db(&t3_dir, "title", &body);
+
+    let mut state = DaemonState::default();
+    let run_wave = |tx: &mut Tx| -> Result<CommittedOutcome, Rejection> {
+        let p_adm = Admitted::from_scan(source::scan(SourceKind::T3Code, &pstr(&t3_dir), &state_dir));
+        let s_adm = Admitted::from_scan(source::scan(SourceKind::T3Code, &pstr(&t3_dir), &state_dir));
+        let c_adm = admit_with_turns(SourceKind::T3Code, &pstr(&t3_dir), &state_dir);
+        let req = v1::PreviewImportRequest {
+            meta: None,
+            source_ref: Some(v1::Ref { kind: "t3_code".into(), id: pstr(&t3_dir), revision: 0, ..Default::default() }),
+        };
+        let mref = preview_import(tx, &req, p_adm)?.result.expect("manifest");
+        let preview_items = store::list_items(tx.sql(), &mref.id, None)
+            .expect("items")
+            .into_iter()
+            .map(|(_, item)| item)
+            .collect();
+        let sref = stage_import(tx, &v1::StageImportRequest {
+            meta: cmd_meta(mref.revision),
+            manifest_ref: Some(mref),
+            duplicate_policy: Some(v1::DuplicatePolicy::Skip as i32),
+            selected_item_ids: Vec::new(),
+        }, s_adm)?.result.expect("staged");
+        commit_import(tx, &v1::CommitImportRequest { meta: cmd_meta(sref.revision), manifest_ref: Some(sref) }, c_adm)?;
+        Ok(CommittedOutcome {
+            preview_items,
+            projects: tx.rows::<v1::Project>().values().cloned().collect(),
+            missions: tx.rows::<v1::Mission>().values().cloned().collect(),
+        })
+    };
+
+    run_detached(&mut state, "env", chrono::Utc::now(), |tx| {
+        let first = run_wave(tx)?;
+        assert_eq!(first.projects.len(), 2);
+        let p1 = first.projects.iter().find(|p| p.workspace_ref.as_ref().is_some_and(|w| w.id == format!("t3_code:{id1}"))).expect("p1");
+        let p2 = first.projects.iter().find(|p| p.workspace_ref.as_ref().is_some_and(|w| w.id == format!("t3_code:{id2}"))).expect("p2");
+        assert_eq!((p1.name.as_str(), p2.name.as_str()), ("Untitled project", "Untitled project"));
+        let p1_id = p1.r#ref.as_ref().expect("p1 ref").id.clone();
+        let p2_id = p2.r#ref.as_ref().expect("p2 ref").id.clone();
+        assert_ne!(p1_id, p2_id);
+        assert_eq!(first.missions.iter().find(|m| m.title == "First P1").expect("t1").project_id, p1_id);
+        assert_eq!(first.missions.iter().find(|m| m.title == "First P2").expect("t2").project_id, p2_id);
+
+        let conn = rusqlite::Connection::open(t3_dir.join("statev2.sqlite")).expect("open t3 db");
+        conn.execute_batch(&format!(
+            "INSERT INTO projection_threads VALUES
+                ('t1b', '{id1}', 'Second P1', NULL, '2026-04-02T01:00:00Z', '2026-04-02T01:00:00Z'),
+                ('t2b', '{id2}', 'Second P2', NULL, '2026-04-02T02:00:00Z', '2026-04-02T02:00:00Z');
+             INSERT INTO projection_thread_messages VALUES
+                ('m3', 't1b', 'user', 'more 1', '2026-04-02T01:00:00Z'),
+                ('m4', 't2b', 'user', 'more 2', '2026-04-02T02:00:00Z');"
+        )).expect("insert second wave");
+        drop(conn);
+
+        let rescan = source::scan(SourceKind::T3Code, &pstr(&t3_dir), &state_dir).expect("rescan");
+        let rescan_plan = rescan.migration.as_ref().expect("plan");
+        let empty = HashSet::new();
+        for item in rescan.items.iter().filter(|i| i.source_path.starts_with("project:")) {
+            assert_eq!(
+                snapshot_item_disposition(tx, item, rescan_plan, &empty)?,
+                v1::ImportItemDisposition::Duplicate
+            );
+        }
+
+        let second = run_wave(tx)?;
+        assert_eq!(second.projects.len(), 2);
+        for proj_item in items_of_kind(&second.preview_items, "project") {
+            assert_eq!(proj_item.disposition, Some(v1::ImportItemDisposition::Duplicate as i32));
+        }
+        assert_eq!(second.missions.len(), 4);
+        assert_eq!(second.missions.iter().find(|m| m.title == "Second P1").expect("t1b").project_id, p1_id);
+        assert_eq!(second.missions.iter().find(|m| m.title == "Second P2").expect("t2b").project_id, p2_id);
         Ok(())
     }).expect("detached").expect("ok");
 }
