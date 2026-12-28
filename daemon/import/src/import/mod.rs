@@ -237,6 +237,21 @@ pub fn preview_import(
     let workspace_root =
         matches!(kind, SourceKind::Repo | SourceKind::Dir).then(|| target_path.to_owned());
     let updated_at = mtime_ns_to_timestamp(scan.fingerprint.mtime_ns);
+    let (resolved_workspace_root, resolved_fingerprint) =
+        if matches!(kind, SourceKind::Repo | SourceKind::Dir) {
+            (
+                Some(
+                    scan.resolved_workspace_root
+                        .unwrap_or_else(|| scan.path.clone()),
+                ),
+                Some(
+                    scan.resolved_fingerprint
+                        .unwrap_or_else(|| scan.fingerprint.clone()),
+                ),
+            )
+        } else {
+            (None, None)
+        };
     let record = ImportRecord {
         manifest: Some(v1::ImportManifest {
             r#ref: Some(tx.make_ref(MANIFESTS, &id, 1)),
@@ -262,8 +277,8 @@ pub fn preview_import(
         mission_id,
         snapshot_flavor: kind.stored_flavor().map(str::to_owned),
         selected_item_ids: Vec::new(),
-        resolved_workspace_root: scan.resolved_workspace_root,
-        resolved_fingerprint: scan.resolved_fingerprint,
+        resolved_workspace_root,
+        resolved_fingerprint,
     };
     insert_previewed(tx, id, kind, scan.path, record)
 }
@@ -767,8 +782,16 @@ pub fn stage_import(tx: &mut Tx, request: &v1::StageImportRequest, admitted: Adm
         return save(tx, &row, from);
     }
     if matches!(row.kind, SourceKind::Repo | SourceKind::Dir) {
-        row.record.resolved_workspace_root = scan.resolved_workspace_root.clone();
-        row.record.resolved_fingerprint = scan.resolved_fingerprint.clone();
+        row.record.resolved_workspace_root = Some(
+            scan.resolved_workspace_root
+                .clone()
+                .unwrap_or_else(|| row.path.clone()),
+        );
+        row.record.resolved_fingerprint = Some(
+            scan.resolved_fingerprint
+                .clone()
+                .unwrap_or_else(|| scan.fingerprint.clone()),
+        );
     }
     let target_path = scan.resolved_workspace_root.as_deref().unwrap_or(&row.path);
     let duplicate = has_copy(tx, row.kind, target_path)?;
@@ -1026,16 +1049,31 @@ fn commit_snapshot(
         .items
         .iter()
         .map(|item| {
-            if item.selected == Some(false)
-                || item.disposition == Some(v1::ImportItemDisposition::Skipped as i32)
+            let canonical_path = resolve_aliased_source_path(plan, item.source_path.as_str());
+            let rooted_project = rooted_plan_project_root(plan, canonical_path);
+            let explicitly_deselected = !row.record.selected_item_ids.is_empty()
+                && !item
+                    .r#ref
+                    .as_ref()
+                    .is_some_and(|r| row.record.selected_item_ids.contains(&r.id))
+                && !row.record.selected_item_ids.contains(&item.source_path);
+            let stale_worktree_duplicate = rooted_project.is_some()
+                && !explicitly_deselected
+                && item.disposition == Some(v1::ImportItemDisposition::Skipped as i32)
+                && scanned_by_path
+                    .get(canonical_path)
+                    .is_some_and(|scanned| !scanned.skipped)
+                && (copied.contains(&item.source_path) || copied.contains(canonical_path));
+            if !stale_worktree_duplicate
+                && (item.selected == Some(false)
+                    || item.disposition == Some(v1::ImportItemDisposition::Skipped as i32))
             {
                 return Ok(false);
             }
             if keep_both {
                 return Ok(true);
             }
-            let canonical_path = resolve_aliased_source_path(plan, item.source_path.as_str());
-            if let Some(root) = rooted_plan_project_root(plan, canonical_path) {
+            if let Some(root) = rooted_project {
                 return Ok(find_existing_project_for_root(tx, root)?.is_none());
             }
             Ok(!copied.contains(&item.source_path) && !copied.contains(canonical_path))
@@ -1881,17 +1919,27 @@ fn fence(row: &ImportRow, scan: Result<Scan, Rejection>) -> Result<Scan, Rejecti
         return Err(stale());
     }
     if matches!(row.kind, SourceKind::Repo | SourceKind::Dir) {
+        let actual_dest = scan
+            .resolved_workspace_root
+            .as_deref()
+            .unwrap_or(&scan.path);
+        let actual_fp = scan
+            .resolved_fingerprint
+            .as_ref()
+            .unwrap_or(&scan.fingerprint);
+        let dest_kind = if scan.resolved_workspace_root.is_some() {
+            SourceKind::Repo
+        } else {
+            row.kind
+        };
         match (
             row.record.resolved_workspace_root.as_deref(),
             row.record.resolved_fingerprint.as_ref(),
         ) {
             (Some(exp_dest), Some(exp_fp)) => {
-                let Some(actual_fp) = scan.resolved_fingerprint.as_ref() else {
-                    return Err(stale());
-                };
-                if scan.resolved_workspace_root.as_deref() != Some(exp_dest)
-                    || !exp_fp.same_source(SourceKind::Repo, actual_fp)
-                    || !source::unchanged(SourceKind::Repo, exp_dest, actual_fp)
+                if actual_dest != exp_dest
+                    || !exp_fp.same_source(dest_kind, actual_fp)
+                    || !source::unchanged(dest_kind, exp_dest, actual_fp)
                 {
                     return Err(stale());
                 }
@@ -1908,10 +1956,10 @@ fn fence(row: &ImportRow, scan: Result<Scan, Rejection>) -> Result<Scan, Rejecti
                 {
                     return Err(stale());
                 }
-                if let (Some(dest), Some(actual_fp)) = (
+                if let (Some(dest), Some(resolved_fp)) = (
                     scan.resolved_workspace_root.as_deref(),
                     scan.resolved_fingerprint.as_ref(),
-                ) && !source::unchanged(SourceKind::Repo, dest, actual_fp)
+                ) && !source::unchanged(SourceKind::Repo, dest, resolved_fp)
                 {
                     return Err(stale());
                 }

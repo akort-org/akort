@@ -4,13 +4,12 @@ use std::fs;
 use std::path::Path;
 
 use super::worktree_tests::{
-    TempDir, commit_req, items_of_kind, list_manifest_items, make_bare_repo_worktree,
-    make_live_worktree, preview_req, pstr, run_snapshot_wave, stage_req, write_t3_db,
+    TempDir, admit_with_turns, commit_req, items_of_kind, list_manifest_items,
+    make_bare_repo_worktree, make_live_worktree, preview_req, pstr, run_snapshot_wave, stage_req,
+    write_t3_db,
 };
 #[cfg(unix)]
-use super::worktree_tests::{
-    admit_with_turns, seed_cached_claude_manifest_custom, write_claude_session,
-};
+use super::worktree_tests::{seed_cached_claude_manifest_custom, write_claude_session};
 use super::*;
 use crate::state::DaemonState;
 use crate::storage::run_detached;
@@ -57,16 +56,20 @@ fn seed_pre_upgrade_direct_manifest(
     let now_ms = tx.now.timestamp_millis();
     store::insert(tx.sql(), &row, now_ms).expect("insert cached direct manifest");
     if initial_state == store::State::Staged {
-        row.state = store::State::Staged;
-        if let Some(m) = row.record.manifest.as_mut() {
-            m.status = Some(store::State::Staged.status() as i32);
-            if let Some(r) = m.r#ref.as_mut() {
-                r.revision = 2;
-            }
-        }
-        store::update(tx.sql(), &row, store::State::Previewed, now_ms).expect("advance to staged");
+        advance_row_to_staged(tx, &mut row, now_ms);
     }
     row.record.manifest.expect("manifest").r#ref.expect("ref")
+}
+
+fn advance_row_to_staged(tx: &Tx, row: &mut store::ImportRow, now_ms: i64) {
+    row.state = store::State::Staged;
+    if let Some(m) = row.record.manifest.as_mut() {
+        m.status = Some(store::State::Staged.status() as i32);
+        if let Some(r) = m.r#ref.as_mut() {
+            r.revision = 2;
+        }
+    }
+    store::update(tx.sql(), row, store::State::Previewed, now_ms).expect("advance to staged");
 }
 
 fn seed_committed_t3_row(
@@ -510,16 +513,9 @@ fn cached_claude_manifest_with_legacy_posix_windows_key_reconciles_to_canonical_
     .expect("ok");
 }
 
-#[test]
-fn pre_upgrade_t3_worktree_copy_does_not_suppress_canonical_parent_project_creation() {
-    let tmp = TempDir::new("t3-pre-upgrade-wt-copy");
-    let state_dir = tmp.state_dir();
-    let main_repo = tmp.path().join("projects/akort");
-    let wt_dir = tmp.path().join("wt/akort-feat");
-    make_live_worktree(&main_repo, &wt_dir, "feat");
-    let t3_dir = tmp.path().join("t3-wt-reimport");
+fn write_t3_worktree_reimport_db(t3_dir: &Path, wt_dir: &Path) {
     write_t3_db(
-        &t3_dir,
+        t3_dir,
         "title",
         &format!(
             "INSERT INTO projection_projects VALUES
@@ -530,9 +526,20 @@ fn pre_upgrade_t3_worktree_copy_does_not_suppress_canonical_parent_project_creat
              INSERT INTO projection_thread_messages VALUES
                 ('m1', 't-old', 'user', 'old', '2026-04-01T01:00:00Z'),
                 ('m2', 't-new', 'user', 'new', '2026-04-02T01:00:00Z');",
-            wt = pstr(&wt_dir),
+            wt = pstr(wt_dir),
         ),
     );
+}
+
+#[test]
+fn pre_upgrade_t3_worktree_copy_does_not_suppress_canonical_parent_project_creation() {
+    let tmp = TempDir::new("t3-pre-upgrade-wt-copy");
+    let state_dir = tmp.state_dir();
+    let main_repo = tmp.path().join("projects/akort");
+    let wt_dir = tmp.path().join("wt/akort-feat");
+    make_live_worktree(&main_repo, &wt_dir, "feat");
+    let t3_dir = tmp.path().join("t3-wt-reimport");
+    write_t3_worktree_reimport_db(&t3_dir, &wt_dir);
 
     let mut state = DaemonState::default();
     run_detached(&mut state, "env", chrono::Utc::now(), |tx| {
@@ -687,5 +694,153 @@ fn direct_import_rejects_parentless_and_dangling_linked_worktrees() {
     for wt in [&wt_bare, &wt_bare_dot, &wt_dangling] {
         assert!(source::scan(SourceKind::Repo, &pstr(wt), &state_dir).is_err());
         assert!(source::scan(SourceKind::Dir, &pstr(wt), &state_dir).is_err());
+    }
+}
+
+#[test]
+fn direct_dir_import_rejects_plain_dir_converted_to_worktree_after_stage() {
+    let tmp = TempDir::new("dir-to-wt-after-stage");
+    let state_dir = tmp.state_dir();
+    let main_repo = tmp.path().join("repos/horizonmc");
+    let plain_dir = tmp.path().join("dirs/workspace");
+    fs::create_dir_all(&plain_dir).expect("create plain dir");
+    let (main_s, plain_s) = (pstr(&main_repo), pstr(&plain_dir));
+    #[cfg(unix)]
+    let inode_of = |p: &Path| {
+        use std::os::unix::fs::MetadataExt;
+        let m = fs::symlink_metadata(p).unwrap();
+        (m.dev(), m.ino())
+    };
+    let mut state = DaemonState::default();
+    run_detached(&mut state, "env", chrono::Utc::now(), |tx| {
+        let sref = preview_and_stage_direct(tx, SourceKind::Dir, &plain_dir, &state_dir)?;
+        #[cfg(unix)]
+        let before = inode_of(&plain_dir);
+        make_live_worktree(&main_repo, &plain_dir, "converted");
+        #[cfg(unix)]
+        assert_eq!(before, inode_of(&plain_dir));
+        let scan = source::scan(SourceKind::Dir, &plain_s, &state_dir).expect("rescan");
+        assert_eq!(
+            scan.resolved_workspace_root.as_deref(),
+            Some(main_s.as_str())
+        );
+        let err = commit_import(tx, &commit_req(sref), Admitted::from_scan(Ok(scan)))
+            .expect_err("commit must reject plain dir converted to linked worktree after stage");
+        assert_eq!(
+            err.into_issue().code,
+            Some(v1::IssueCode::RevisionConflict as i32)
+        );
+        assert!(tx.rows::<v1::Project>().is_empty());
+        assert!(project_bound_to(tx.sql(), &main_s)?.is_none());
+        assert!(project_bound_to(tx.sql(), &plain_s)?.is_none());
+        Ok(())
+    })
+    .expect("detached")
+    .expect("ok");
+}
+
+#[test]
+fn already_staged_pre_upgrade_t3_reimport_recovers_stale_duplicate_but_respects_explicit_deselection()
+ {
+    use v1::ImportItemDisposition::{New, Skipped};
+    let tmp = TempDir::new("t3-staged-stale-dup");
+    let state_dir = tmp.state_dir();
+    let (main_repo, wt_dir, t3_dir) = (
+        tmp.path().join("projects/akort"),
+        tmp.path().join("wt/akort-feat"),
+        tmp.path().join("t3-staged"),
+    );
+    make_live_worktree(&main_repo, &wt_dir, "feat");
+    write_t3_worktree_reimport_db(&t3_dir, &wt_dir);
+    let (main_s, wt_s, t3_s) = (pstr(&main_repo), pstr(&wt_dir), pstr(&t3_dir));
+
+    for (selected_item_ids, expect_canonical) in
+        [(Vec::new(), true), (vec!["thread:t-new".to_owned()], false)]
+    {
+        let mut state = DaemonState::default();
+        let commit_adm = admit_with_turns(SourceKind::T3Code, &t3_s, &state_dir);
+        let fp = commit_adm.scan.as_ref().expect("scan").fingerprint.clone();
+        run_detached(&mut state, "env", chrono::Utc::now(), |tx| {
+            let (old_wt_ref, _) = create_project(tx, &wt_s, REPO_BINDING_KIND)?;
+            seed_committed_t3_row(
+                tx,
+                "import-pre-wt",
+                &t3_dir,
+                "project:p-wt",
+                old_wt_ref,
+                Some(wt_s.clone()),
+                "thread:t-old",
+            );
+            let id = "import-staged-pre";
+            let items = [
+                ("s-proj", "project:p-wt", "project", Skipped, Some(&wt_s)),
+                ("s-told", "thread:t-old", "thread", Skipped, None),
+                ("s-tnew", "thread:t-new", "thread", New, None),
+            ]
+            .into_iter()
+            .map(|(rid, src, kind, disp, ws)| v1::ImportItem {
+                r#ref: Some(tx.make_ref(ITEMS, rid, 1)),
+                manifest_id: id.into(),
+                source_path: src.into(),
+                disposition: Some(disp as i32),
+                selected: Some(disp == New),
+                item_kind: Some(kind.into()),
+                workspace_root: ws.cloned(),
+                ..Default::default()
+            })
+            .collect();
+            let mut row = store::ImportRow {
+                id: id.into(),
+                actor: tx.actor.to_owned(),
+                kind: SourceKind::T3Code,
+                path: t3_s.clone(),
+                state: store::State::Previewed,
+                record: store::ImportRecord {
+                    manifest: Some(v1::ImportManifest {
+                        r#ref: Some(tx.make_ref(MANIFESTS, id, 1)),
+                        source_ref: Some(tx.make_ref("t3_code", &t3_s, 0)),
+                        status: Some(store::State::Previewed.status() as i32),
+                        item_count: 3,
+                        created_at: Some(ts(tx.now)),
+                        ..Default::default()
+                    }),
+                    items,
+                    duplicate_policy: Some(v1::DuplicatePolicy::Skip as i32),
+                    fingerprint: Some(fp.clone()),
+                    snapshot_flavor: Some("t3_code".into()),
+                    selected_item_ids: selected_item_ids.clone(),
+                    ..Default::default()
+                },
+            };
+            let now_ms = tx.now.timestamp_millis();
+            store::insert(tx.sql(), &row, now_ms).expect("insert staged");
+            advance_row_to_staged(tx, &mut row, now_ms);
+            let sref = row.record.manifest.expect("manifest").r#ref.expect("ref");
+            commit_import(tx, &commit_req(sref), commit_adm)?;
+            let projs = tx.rows::<v1::Project>();
+            let canonical = projs
+                .values()
+                .find(|p| p.workspace_ref.as_ref().is_some_and(|w| w.id == main_s));
+            let mission = tx
+                .rows::<v1::Mission>()
+                .values()
+                .find(|m| m.title == "New Thread")
+                .expect("new mission");
+            if expect_canonical {
+                let p = canonical.expect("canonical parent project must be created");
+                let cid = p.r#ref.as_ref().expect("ref").id.as_str();
+                assert_eq!(
+                    (p.name.as_str(), mission.project_id.as_str()),
+                    ("akort", cid)
+                );
+                assert!(projs.values().all(|p| p.name != "Imported (T3 Code)"));
+            } else {
+                assert!(canonical.is_none());
+                assert!(project_bound_to(tx.sql(), &main_s)?.is_none());
+            }
+            Ok(())
+        })
+        .expect("detached")
+        .expect("ok");
     }
 }
