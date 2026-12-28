@@ -536,3 +536,45 @@ fn manifest_item_with_symlinked_dot_git_is_skipped() {
     );
     assert!(out.is_empty(), "expected symlinked .git workspace to be skipped, got {out:?}");
 }
+
+#[test]
+fn dir_and_repo_manifests_inside_live_worktree_subdir_resolve_to_main_repo() {
+    let tmp = TempDir::new("dir-wt-subdir");
+    let main = tmp.0.join("horizonmc");
+    let wt = tmp.0.join("t3-live");
+    let subdir = wt.join("subdir");
+    mk_live_worktree(&main, &wt, "t3-live");
+    fs::create_dir_all(&subdir).unwrap();
+    let main_canon = canon_str(&main);
+    let subdir_canon = canon_str(&subdir);
+
+    for (idx, kind) in ["dir", "repo"].into_iter().enumerate() {
+        for (case, ws_root, title) in [
+            ("admitted", Some(main_canon.as_str()), Some("horizonmc")),
+            ("cached", Some(subdir_canon.as_str()), Some("subdir")),
+            ("fallback", None, Some("subdir")),
+        ] {
+            let mut manifest = make_manifest(&format!("m-{kind}-{case}-{idx}"), kind);
+            manifest.source_ref.as_mut().unwrap().id = subdir_canon.clone();
+            let item = make_item(
+                &format!("m-{kind}-{case}-{idx}"),
+                &format!("p-{kind}-{case}"),
+                "project",
+                ws_root,
+                title,
+                None,
+            );
+            let out = discover_workspaces_from_parts_with_aliases(
+                &[&manifest],
+                |_| vec![&item],
+                &[],
+                &[],
+                &[],
+                NOW_MS,
+            );
+            assert_eq!(out.len(), 1, "{kind}/{case}");
+            assert_eq!(out[0].canonical_path, main_canon, "{kind}/{case}");
+            assert_eq!(out[0].display_name, "horizonmc", "{kind}/{case}");
+        }
+    }
+}

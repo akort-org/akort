@@ -10,10 +10,10 @@ use crate::storage::run_detached;
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
-struct TempDir(PathBuf);
+pub(super) struct TempDir(PathBuf);
 
 impl TempDir {
-    fn new(tag: &str) -> Self {
+    pub(super) fn new(tag: &str) -> Self {
         let path = std::env::temp_dir().join(format!(
             "akort-import-wt-{tag}-{}-{}",
             std::process::id(),
@@ -24,11 +24,11 @@ impl TempDir {
         Self(fs::canonicalize(&path).unwrap_or(path))
     }
 
-    fn path(&self) -> &Path {
+    pub(super) fn path(&self) -> &Path {
         &self.0
     }
 
-    fn state_dir(&self) -> PathBuf {
+    pub(super) fn state_dir(&self) -> PathBuf {
         let dir = self.0.join("state");
         fs::create_dir_all(&dir).expect("state dir");
         dir
@@ -41,7 +41,7 @@ impl Drop for TempDir {
     }
 }
 
-fn pstr(path: &Path) -> String {
+pub(super) fn pstr(path: &Path) -> String {
     path.to_str().expect("utf8 path").to_owned()
 }
 
@@ -59,7 +59,7 @@ fn write_worktree_links(common_git_dir: &Path, wt: &Path, name: &str) {
     fs::write(wt.join(".git"), format!("gitdir: {}\n", pstr(&wt_git))).expect("write .git file");
 }
 
-fn make_live_worktree(main: &Path, wt: &Path, name: &str) {
+pub(super) fn make_live_worktree(main: &Path, wt: &Path, name: &str) {
     make_git_repo(main);
     write_worktree_links(&main.join(".git"), wt, name);
 }
@@ -99,7 +99,7 @@ fn write_codex_rollout(path: &Path, session_id: &str, cwd: &str, prompt: &str) {
     fs::write(path, format!("{body}\n")).expect("write codex rollout");
 }
 
-fn admit_with_turns(kind: SourceKind, source_path: &str, state_dir: &Path) -> Admitted {
+pub(super) fn admit_with_turns(kind: SourceKind, source_path: &str, state_dir: &Path) -> Admitted {
     let scan = source::scan(kind, source_path, state_dir).expect("scan source");
     let thread_paths: Vec<String> = scan
         .migration
@@ -127,7 +127,7 @@ struct CommittedOutcome {
     missions: Vec<v1::Mission>,
 }
 
-fn cmd_meta(rev: u64) -> Option<v1::CommandMeta> {
+pub(super) fn cmd_meta(rev: u64) -> Option<v1::CommandMeta> {
     Some(v1::CommandMeta { expected_revision: rev, ..Default::default() })
 }
 
@@ -164,7 +164,7 @@ fn run_full_import(kind: SourceKind, source_path: &str, state_dir: &Path) -> Com
     .expect("import accepted")
 }
 
-fn items_of_kind<'a>(items: &'a [v1::ImportItem], kind: &str) -> Vec<&'a v1::ImportItem> {
+pub(super) fn items_of_kind<'a>(items: &'a [v1::ImportItem], kind: &str) -> Vec<&'a v1::ImportItem> {
     items.iter().filter(|item| item.item_kind.as_deref() == Some(kind)).collect()
 }
 
@@ -181,7 +181,7 @@ const T3_SCHEMA_SQL: &str = "
         message_id TEXT PRIMARY KEY, thread_id TEXT, role TEXT, text TEXT, created_at TEXT
     );";
 
-fn write_t3_db(dir: &Path, title_col: &str, body_sql: &str) {
+pub(super) fn write_t3_db(dir: &Path, title_col: &str, body_sql: &str) {
     fs::create_dir_all(dir).expect("t3 dir");
     seed_t3_snapshot_db(&dir.join("statev2.sqlite"), &format!("{}\n{body_sql}", T3_SCHEMA_SQL.replace("{title_col}", title_col)))
         .expect("seed t3 db");
@@ -500,14 +500,16 @@ fn direct_repo_import_of_live_worktree_binds_parent_repo_root() {
     make_live_worktree(&main_repo, &wt_dir, "direct");
 
     let p_scan = source::scan(SourceKind::Repo, &pstr(&wt_dir), &state_dir).expect("scan repo wt");
-    assert_eq!(p_scan.path, pstr(&main_repo));
+    assert_eq!(p_scan.path, pstr(&wt_dir));
+    assert_eq!(p_scan.resolved_workspace_root.as_deref(), Some(pstr(&main_repo).as_str()));
     let dir_scan = source::scan(SourceKind::Dir, &pstr(&wt_dir), &state_dir).expect("scan dir wt");
-    assert_eq!(dir_scan.path, pstr(&main_repo));
+    assert_eq!(dir_scan.path, pstr(&wt_dir));
+    assert_eq!(dir_scan.resolved_workspace_root.as_deref(), Some(pstr(&main_repo).as_str()));
 
     let mut state = DaemonState::default();
     let p_adm = Admitted::from_scan(Ok(p_scan));
-    let s_adm = Admitted::from_scan(source::scan(SourceKind::Repo, &pstr(&main_repo), &state_dir));
-    let c_adm = Admitted::from_scan(source::scan(SourceKind::Repo, &pstr(&main_repo), &state_dir));
+    let s_adm = Admitted::from_scan(source::scan(SourceKind::Repo, &pstr(&wt_dir), &state_dir));
+    let c_adm = Admitted::from_scan(source::scan(SourceKind::Repo, &pstr(&wt_dir), &state_dir));
     let p2_adm = Admitted::from_scan(source::scan(SourceKind::Repo, &pstr(&wt_dir), &state_dir));
     run_detached(&mut state, "env", chrono::Utc::now(), |tx| {
         let req = v1::PreviewImportRequest {
@@ -516,7 +518,7 @@ fn direct_repo_import_of_live_worktree_binds_parent_repo_root() {
         };
         let mref = preview_import(tx, &req, p_adm)?.result.expect("manifest");
         let items = store::list_items(tx.sql(), &mref.id, None).expect("items");
-        assert_eq!(items[0].1.source_path, pstr(&main_repo));
+        assert_eq!(items[0].1.source_path, pstr(&wt_dir));
         assert_eq!(items[0].1.workspace_root.as_deref(), Some(pstr(&main_repo).as_str()));
         let sref = stage_import(tx, &v1::StageImportRequest {
             meta: cmd_meta(mref.revision),

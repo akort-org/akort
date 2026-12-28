@@ -8,7 +8,15 @@ use std::fs::{self, File};
 use std::io::{ErrorKind, Read};
 #[cfg(unix)]
 use std::os::{fd::OwnedFd, unix::fs::MetadataExt};
+#[cfg(windows)]
+use std::os::windows::{ffi::OsStrExt, fs::{MetadataExt as _, OpenOptionsExt as _}, io::AsRawHandle as _};
 use std::path::{Component, Path, PathBuf};
+#[cfg(windows)]
+use windows_sys::Win32::{Foundation::GENERIC_READ, Storage::FileSystem::{
+    BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    FILE_TRAVERSE, GetFileInformationByHandle,
+}};
 use crate::onboarding::normalize_workspace_key;
 
 const MAX_GIT_META_BYTES: usize = 8 * 1024;
@@ -49,8 +57,17 @@ enum StartDir { Dir(DirHandle), Missing, NotDir }
 
 #[cfg(windows)]
 fn is_windows_reparse(meta: &fs::Metadata) -> bool {
-    use std::os::windows::fs::MetadataExt;
-    (meta.file_attributes() & 0x400) != 0 || meta.file_type().is_symlink()
+    (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 || meta.file_type().is_symlink()
+}
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn windows_file_id(file: &File) -> Result<(u32, u32, u32), WorktreeIoError> {
+    // SAFETY: `BY_HANDLE_FILE_INFORMATION` is POD and `file` is an open handle.
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 { return Err(WorktreeIoError::Io); }
+    let idx = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+    if info.dwVolumeSerialNumber == 0 || idx == 0 || idx == u64::MAX { return Err(WorktreeIoError::Io); }
+    Ok((info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow))
 }
 fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
     #[cfg(windows)] { is_windows_reparse(meta) }
@@ -72,7 +89,7 @@ fn lstat_opt(path: &Path) -> Result<Option<fs::Metadata>, WorktreeIoError> {
     }
 }
 
-struct DirHandle { #[cfg(unix)] fd: OwnedFd, real_path: PathBuf }
+struct DirHandle { #[cfg(unix)] fd: OwnedFd, #[cfg(windows)] pinned_dirs: Vec<File>, real_path: PathBuf }
 
 #[cfg(unix)]
 impl DirHandle {
@@ -108,10 +125,7 @@ impl DirHandle {
             Err(_) => return Err(WorktreeIoError::Io),
         };
         match FileType::from_raw_mode(st.st_mode) {
-            FileType::Directory => {
-                self.open_child_dir(OsStr::new(".git")).map_err(|e| match e { OpenErr::NotFound => WorktreeIoError::Io, OpenErr::Io(err) => err })?;
-                Ok(DotGitKind::Directory)
-            }
+            FileType::Directory => { self.open_dot_git_dir()?; Ok(DotGitKind::Directory) }
             FileType::RegularFile => Ok(DotGitKind::RegularFile),
             FileType::Symlink => Err(WorktreeIoError::UnsafeSymlink),
             _ => Err(WorktreeIoError::NotRegularFile),
@@ -140,71 +154,91 @@ impl DirHandle {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
 impl DirHandle {
-    #[cfg(windows)]
-    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-    #[cfg(windows)]
-    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
-
-    fn open_target_root(target: &Path) -> Result<Self, OpenErr> {
-        let mut root = PathBuf::new();
-        for comp in target.components() {
-            match comp {
-                Component::Prefix(p) => root.push(p.as_os_str()),
-                Component::RootDir => { root.push(Component::RootDir.as_os_str()); break; }
-                _ => break,
-            }
-        }
-        Ok(Self { real_path: root })
+    fn open_pinned(path: &Path, access: u32) -> Result<File, OpenErr> {
+        // Withhold FILE_SHARE_DELETE so held ancestor handles block rename/delete swaps into reparse points.
+        fs::OpenOptions::new().access_mode(access).share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT).open(path)
+            .map_err(|e| if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) { OpenErr::NotFound } else { OpenErr::Io(WorktreeIoError::Io) })
     }
-    fn clone_handle(&self) -> Result<Self, OpenErr> { Ok(Self { real_path: self.real_path.clone() }) }
-    fn stat_dot_git(&self) -> Result<DotGitKind, WorktreeIoError> {
-        let Some(m) = lstat_opt(&self.real_path.join(".git"))? else { return Ok(DotGitKind::Missing) };
-        if is_symlink_or_reparse(&m) { return Err(WorktreeIoError::UnsafeSymlink); }
-        if m.file_type().is_dir() {
-            self.open_child_dir(OsStr::new(".git")).map_err(|e| match e { OpenErr::NotFound => WorktreeIoError::Io, OpenErr::Io(err) => err })?;
-            Ok(DotGitKind::Directory)
-        } else if m.file_type().is_file() { Ok(DotGitKind::RegularFile) } else { Err(WorktreeIoError::NotRegularFile) }
-    }
-    fn same_dir(&self, other: &Self) -> Result<bool, WorktreeIoError> {
-        Ok(canonical_or_norm(&self.real_path) == canonical_or_norm(&other.real_path))
-    }
-    #[cfg(windows)]
-    fn open_child_dir(&self, name: &OsStr) -> Result<Self, OpenErr> {
-        use std::os::windows::fs::OpenOptionsExt;
-        let next = self.real_path.join(name);
-        let h = fs::OpenOptions::new().access_mode(0)
-            .custom_flags(Self::FILE_FLAG_BACKUP_SEMANTICS | Self::FILE_FLAG_OPEN_REPARSE_POINT).open(&next)
-            .map_err(|e| if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) { OpenErr::NotFound } else { OpenErr::Io(WorktreeIoError::Io) })?;
+    fn open_pinned_dir(path: &Path) -> Result<File, OpenErr> {
+        let h = Self::open_pinned(path, FILE_TRAVERSE | FILE_READ_ATTRIBUTES)?;
         let meta = h.metadata().map_err(|_| OpenErr::Io(WorktreeIoError::Io))?;
         if is_windows_reparse(&meta) { Err(OpenErr::Io(WorktreeIoError::UnsafeSymlink)) }
-        else if !meta.is_dir() { Err(OpenErr::Io(WorktreeIoError::InvalidMetadata)) }
-        else { Ok(Self { real_path: next }) }
+        else if !meta.is_dir() { Err(OpenErr::Io(WorktreeIoError::InvalidMetadata)) } else { Ok(h) }
     }
-    #[cfg(windows)]
-    fn read_regular_file(&self, name: &str, max_bytes: usize) -> Result<Option<String>, WorktreeIoError> {
-        use std::os::windows::fs::OpenOptionsExt;
-        let file = match fs::OpenOptions::new().read(true).custom_flags(Self::FILE_FLAG_OPEN_REPARSE_POINT).open(self.real_path.join(name)) {
-            Ok(f) => f,
-            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => return Ok(None),
-            Err(_) => return Err(WorktreeIoError::Io),
+    fn clone_pinned(handles: &[File]) -> Result<Vec<File>, OpenErr> { handles.iter().map(|f| f.try_clone().map_err(|_| OpenErr::Io(WorktreeIoError::Io))).collect() }
+    fn open_target_root(target: &Path) -> Result<Self, OpenErr> {
+        use std::path::Prefix;
+        let (mut comps, mut root) = (target.components(), PathBuf::new());
+        let share_root = match comps.next() {
+            Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)) => { root.push(p.as_os_str()); false }
+            Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::UNC(..) | Prefix::VerbatimUNC(..)) => { root.push(p.as_os_str()); true }
+            _ => return Err(OpenErr::Io(WorktreeIoError::InvalidMetadata)),
         };
+        if comps.next() != Some(Component::RootDir) && !share_root { return Err(OpenErr::Io(WorktreeIoError::InvalidMetadata)); }
+        root.push(Component::RootDir.as_os_str());
+        Ok(Self { pinned_dirs: vec![Self::open_pinned_dir(&root)?], real_path: root })
+    }
+    fn clone_handle(&self) -> Result<Self, OpenErr> { Ok(Self { pinned_dirs: Self::clone_pinned(&self.pinned_dirs)?, real_path: self.real_path.clone() }) }
+    fn open_child_dir(&self, name: &OsStr) -> Result<Self, OpenErr> {
+        if name.is_empty() || name.encode_wide().any(|u| u == u16::from(b'/') || u == u16::from(b'\\')) { return Err(OpenErr::Io(WorktreeIoError::InvalidMetadata)); }
+        let next = self.real_path.join(name);
+        let child = Self::open_pinned_dir(&next)?;
+        let mut pinned_dirs = Self::clone_pinned(&self.pinned_dirs)?;
+        pinned_dirs.push(child);
+        Ok(Self { pinned_dirs, real_path: next })
+    }
+    fn stat_dot_git(&self) -> Result<DotGitKind, WorktreeIoError> {
+        let Some(h) = opt_open(Self::open_pinned(&self.real_path.join(".git"), FILE_READ_ATTRIBUTES))? else { return Ok(DotGitKind::Missing) };
+        let meta = h.metadata().map_err(|_| WorktreeIoError::Io)?;
+        if is_windows_reparse(&meta) { Err(WorktreeIoError::UnsafeSymlink) }
+        else if meta.is_dir() { self.open_dot_git_dir()?; Ok(DotGitKind::Directory) }
+        else if meta.is_file() { Ok(DotGitKind::RegularFile) } else { Err(WorktreeIoError::NotRegularFile) }
+    }
+    fn read_regular_file(&self, name: &str, max_bytes: usize) -> Result<Option<String>, WorktreeIoError> {
+        let Some(file) = opt_open(Self::open_pinned(&self.real_path.join(name), GENERIC_READ))? else { return Ok(None) };
         let meta = file.metadata().map_err(|_| WorktreeIoError::Io)?;
         if is_windows_reparse(&meta) { Err(WorktreeIoError::UnsafeSymlink) }
         else if !meta.is_file() { Err(WorktreeIoError::NotRegularFile) }
         else if meta.len() > max_bytes as u64 { Err(WorktreeIoError::InvalidMetadata) }
         else { read_bounded_utf8(file, meta.len() as usize, max_bytes).map(Some) }
     }
-    #[cfg(not(windows))]
+    fn same_dir(&self, other: &Self) -> Result<bool, WorktreeIoError> {
+        Ok(windows_file_id(self.pinned_dirs.last().ok_or(WorktreeIoError::InvalidMetadata)?)?
+            == windows_file_id(other.pinned_dirs.last().ok_or(WorktreeIoError::InvalidMetadata)?)?)
+    }
+    fn pop_parent(&self) -> Result<Option<Self>, OpenErr> {
+        let mut real_path = self.real_path.clone();
+        if self.pinned_dirs.len() <= 1 || !real_path.pop() { return Ok(None); }
+        Ok(Some(Self { pinned_dirs: Self::clone_pinned(&self.pinned_dirs[..self.pinned_dirs.len() - 1])?, real_path }))
+    }
+}
+
+#[cfg(all(not(unix), not(windows)))]
+impl DirHandle {
+    fn open_target_root(target: &Path) -> Result<Self, OpenErr> {
+        let mut root = PathBuf::new();
+        for comp in target.components() {
+            match comp { Component::Prefix(p) => root.push(p.as_os_str()), Component::RootDir => { root.push(Component::RootDir.as_os_str()); break; } _ => break }
+        }
+        Ok(Self { real_path: root })
+    }
+    fn clone_handle(&self) -> Result<Self, OpenErr> { Ok(Self { real_path: self.real_path.clone() }) }
+    fn stat_dot_git(&self) -> Result<DotGitKind, WorktreeIoError> {
+        let Some(m) = lstat_opt(&self.real_path.join(".git"))? else { return Ok(DotGitKind::Missing) };
+        if m.file_type().is_symlink() { Err(WorktreeIoError::UnsafeSymlink) }
+        else if m.file_type().is_dir() { self.open_dot_git_dir()?; Ok(DotGitKind::Directory) }
+        else if m.file_type().is_file() { Ok(DotGitKind::RegularFile) } else { Err(WorktreeIoError::NotRegularFile) }
+    }
+    fn same_dir(&self, other: &Self) -> Result<bool, WorktreeIoError> { Ok(canonical_or_norm(&self.real_path) == canonical_or_norm(&other.real_path)) }
     fn open_child_dir(&self, name: &OsStr) -> Result<Self, OpenErr> {
         let next = self.real_path.join(name);
         let Some(m) = lstat_opt(&next).map_err(OpenErr::Io)? else { return Err(OpenErr::NotFound) };
         if m.file_type().is_symlink() { Err(OpenErr::Io(WorktreeIoError::UnsafeSymlink)) }
-        else if !m.file_type().is_dir() { Err(OpenErr::Io(WorktreeIoError::InvalidMetadata)) }
-        else { Ok(Self { real_path: next }) }
+        else if !m.file_type().is_dir() { Err(OpenErr::Io(WorktreeIoError::InvalidMetadata)) } else { Ok(Self { real_path: next }) }
     }
-    #[cfg(not(windows))]
     fn read_regular_file(&self, name: &str, max_bytes: usize) -> Result<Option<String>, WorktreeIoError> {
         let path = self.real_path.join(name);
         let Some(m) = lstat_opt(&path)? else { return Ok(None) };
@@ -218,6 +252,13 @@ impl DirHandle {
 }
 
 impl DirHandle {
+    fn open_dot_git_dir(&self) -> Result<(), WorktreeIoError> {
+        self.open_child_dir(OsStr::new(".git")).map(|_| ()).map_err(|e| match e { OpenErr::NotFound => WorktreeIoError::Io, OpenErr::Io(err) => err })
+    }
+    #[cfg(not(windows))]
+    fn pop_parent(&self) -> Result<Option<Self>, OpenErr> {
+        self.real_path.parent().filter(|p| *p != self.real_path).map_or(Ok(None), |p| Self::open_from_root(p).map(Some))
+    }
     fn open_from_root(path: &Path) -> Result<Self, OpenErr> {
         if !path.is_absolute() { return Err(OpenErr::Io(WorktreeIoError::InvalidMetadata)); }
         let mut dir = Self::open_target_root(path)?;
@@ -250,20 +291,18 @@ impl DirHandle {
         let mut cur = if target_path.is_absolute() { Self::open_target_root(target_path)? } else { self.clone_handle()? };
         for comp in target_path.components() {
             match comp {
-                Component::RootDir | Component::CurDir => {}
-                #[cfg(not(unix))] Component::Prefix(_) => {}
-                #[cfg(unix)] Component::Prefix(_) => return Err(OpenErr::Io(WorktreeIoError::InvalidMetadata)),
-                Component::ParentDir => {
-                    if !cur.real_path.pop() { return Err(OpenErr::Io(WorktreeIoError::InvalidMetadata)); }
-                    cur = Self::open_from_root(&cur.real_path)?;
-                }
+                Component::CurDir => {}
+                Component::RootDir if target_path.is_absolute() => {}
+                #[cfg(not(unix))] Component::Prefix(_) if target_path.is_absolute() => {}
+                Component::RootDir | Component::Prefix(_) => return Err(OpenErr::Io(WorktreeIoError::InvalidMetadata)),
+                Component::ParentDir => cur = cur.pop_parent()?.ok_or(OpenErr::Io(WorktreeIoError::InvalidMetadata))?,
                 Component::Normal(seg) => cur = cur.open_child_dir(seg)?,
             }
         }
         Ok(cur)
     }
     fn parent(&self) -> Result<Option<Self>, WorktreeIoError> {
-        self.real_path.parent().filter(|p| *p != self.real_path).map_or(Ok(None), |p| opt_open(Self::open_from_root(p)))
+        match self.pop_parent() { Ok(v) => Ok(v), Err(OpenErr::NotFound) => Ok(None), Err(OpenErr::Io(e)) => Err(e) }
     }
 }
 
@@ -368,33 +407,37 @@ fn inspect_dot_git_at(ancestor: &DirHandle, is_direct: bool) -> Result<GitChecko
     Ok(GitCheckoutKind::LinkedWorktree { main_repo_root })
 }
 
+fn step_crossed_ephemeral(seg: Option<&OsStr>, crossed: &mut bool, prev_was_worktrees: &mut bool) {
+    *crossed |= seg == Some(OsStr::new(".worktrees"))
+        || (*prev_was_worktrees && matches!(seg.and_then(OsStr::to_str), Some(".claude" | ".t3" | ".codex")));
+    *prev_was_worktrees = seg == Some(OsStr::new("worktrees"));
+}
+
 fn inspect_git_checkout_inner(path: &Path, max_levels: usize) -> Result<GitCheckoutKind, WorktreeIoError> {
     let Some(norm) = path.to_str().and_then(normalize_workspace_key) else { return Err(WorktreeIoError::InvalidMetadata) };
     let host_path = Path::new(&norm);
     if !host_path.is_absolute() { return Ok(GitCheckoutKind::None); }
     let (mut anc, mut start) = (host_path, None);
+    let (mut crossed_ephemeral, mut prev_was_worktrees) = (false, false);
     for step in 0..=max_levels {
         match DirHandle::open_start(anc)? {
             StartDir::Dir(dir) => { start = Some((dir, step)); break; }
             StartDir::NotDir => return Ok(GitCheckoutKind::None),
             StartDir::Missing => {}
         }
+        step_crossed_ephemeral(anc.file_name(), &mut crossed_ephemeral, &mut prev_was_worktrees);
         let Some(p) = anc.parent().filter(|p| *p != anc) else { break };
         anc = p;
     }
     let Some((mut cur, levels_walked)) = start else { return Ok(GitCheckoutKind::None) };
-    let (mut crossed_ephemeral, mut prev_was_worktrees) = (false, false);
     for level in levels_walked..=max_levels {
         match inspect_dot_git_at(&cur, level == 0)? {
             GitCheckoutKind::None => {}
             found @ (GitCheckoutKind::LinkedWorktree { .. } | GitCheckoutKind::DanglingLinkedWorktree) => return Ok(found),
-            GitCheckoutKind::Standalone => return Ok(if levels_walked == 0 && !crossed_ephemeral { GitCheckoutKind::Standalone } else { GitCheckoutKind::None }),
+            GitCheckoutKind::Standalone => return Ok(if !crossed_ephemeral { GitCheckoutKind::Standalone } else { GitCheckoutKind::None }),
         }
         if level == max_levels { break; }
-        let seg = cur.real_path.file_name();
-        crossed_ephemeral |= seg == Some(OsStr::new(".worktrees"))
-            || (prev_was_worktrees && matches!(seg.and_then(OsStr::to_str), Some(".claude" | ".t3" | ".codex")));
-        prev_was_worktrees = seg == Some(OsStr::new("worktrees"));
+        step_crossed_ephemeral(cur.real_path.file_name(), &mut crossed_ephemeral, &mut prev_was_worktrees);
         let Some(parent) = cur.parent()? else { break };
         cur = parent;
     }

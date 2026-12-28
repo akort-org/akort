@@ -887,6 +887,7 @@ dependencies = [
  "tonic-prost",
  "tonic-prost-build",
  "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

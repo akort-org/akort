@@ -173,8 +173,35 @@ fn independent_repo_inside_dot_worktrees_is_not_folded() {
     let inner_c = canonical_or_norm(&inner);
     assert_eq!(inspect_git_checkout(&inner), Ok(GitCheckoutKind::Standalone));
     assert_eq!(
-        resolve_workspace_path(&pstr(&inner), &[outer_c]),
+        resolve_workspace_path(&pstr(&inner), std::slice::from_ref(&outer_c)),
         ResolvedWorkspace::Canonical(inner_c)
+    );
+
+    let existing_sub = inner.join("existing-sub");
+    fs::create_dir_all(&existing_sub).unwrap();
+    let deleted_sub = inner.join("deleted-sub");
+    for sub in [&existing_sub, &deleted_sub] {
+        assert_eq!(inspect_git_checkout(sub), Ok(GitCheckoutKind::Standalone));
+        assert_eq!(
+            resolve_workspace_path(&pstr(sub), std::slice::from_ref(&outer_c)),
+            ResolvedWorkspace::Canonical(canonical_or_norm(sub))
+        );
+    }
+
+    let deleted_wt = outer.join(".worktrees/deleted-wt");
+    assert_eq!(inspect_git_checkout(&deleted_wt), Ok(GitCheckoutKind::None));
+    assert_eq!(
+        resolve_workspace_path(&pstr(&deleted_wt), std::slice::from_ref(&outer_c)),
+        ResolvedWorkspace::Canonical(outer_c.clone())
+    );
+
+    // Also verify deleted `.claude/worktrees` child when `.claude` exists but `worktrees` does not.
+    fs::create_dir_all(outer.join(".claude")).unwrap();
+    let deleted_claude_wt = outer.join(".claude/worktrees/deleted-wt");
+    assert_eq!(inspect_git_checkout(&deleted_claude_wt), Ok(GitCheckoutKind::None));
+    assert_eq!(
+        resolve_workspace_path(&pstr(&deleted_claude_wt), std::slice::from_ref(&outer_c)),
+        ResolvedWorkspace::Canonical(outer_c)
     );
 }
 

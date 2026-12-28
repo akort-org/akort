@@ -192,6 +192,7 @@ pub(super) fn scan(kind: SourceKind, raw: &str, state_dir: &Path) -> Result<Scan
     }
     Ok(Scan {
         path,
+        resolved_workspace_root: None,
         fingerprint: Fingerprint {
             dev,
             ino,
