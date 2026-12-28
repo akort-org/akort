@@ -210,6 +210,15 @@ pub fn preview_import(
     if !source::unchanged(kind, &scan.path, &scan.fingerprint) {
         return Err(revision_conflict(0));
     }
+    if matches!(kind, SourceKind::Repo | SourceKind::Dir)
+        && let (Some(dest), Some(dest_fp)) = (
+            scan.resolved_workspace_root.as_deref(),
+            scan.resolved_fingerprint.as_ref(),
+        )
+        && !source::unchanged(SourceKind::Repo, dest, dest_fp)
+    {
+        return Err(revision_conflict(0));
+    }
     let mission_id = requested_mission(&request.meta);
     if let Some(ref mid) = mission_id
         && tx.get::<v1::Mission>(mid).is_none()
@@ -253,6 +262,8 @@ pub fn preview_import(
         mission_id,
         snapshot_flavor: kind.stored_flavor().map(str::to_owned),
         selected_item_ids: Vec::new(),
+        resolved_workspace_root: scan.resolved_workspace_root,
+        resolved_fingerprint: scan.resolved_fingerprint,
     };
     insert_previewed(tx, id, kind, scan.path, record)
 }
@@ -326,6 +337,8 @@ fn preview_snapshot(
         mission_id,
         snapshot_flavor: kind.stored_flavor().map(str::to_owned),
         selected_item_ids: Vec::new(),
+        resolved_workspace_root: None,
+        resolved_fingerprint: None,
     };
     insert_previewed(tx, id, kind, scan.path, record)
 }
@@ -421,6 +434,13 @@ fn resolve_aliased_source_path<'a>(plan: &'a MigrationPlan, source_path: &'a str
         .get(source_path)
         .map(String::as_str)
         .unwrap_or(source_path)
+}
+
+fn rooted_plan_project_root<'a>(plan: &'a MigrationPlan, canonical_path: &str) -> Option<&'a str> {
+    plan.projects
+        .iter()
+        .find(|p| p.source_path == canonical_path)
+        .and_then(|p| p.workspace_root.as_deref())
 }
 
 fn project_display_name(proj: &source::MigrationProject) -> String {
@@ -536,13 +556,18 @@ fn verify_snapshot_existing_copy(
                 .iter()
                 .find(|p| p.source_path == canonical_path)
             {
-                let lookup_id = project_lookup_workspace_id(plan.flavor, project);
-                if find_existing_project_for_root(tx, &lookup_id)?.is_some() {
-                    return Ok(true);
+                if let Some(root) = project.workspace_root.as_deref() {
+                    return Ok(find_existing_project_for_root(tx, root)?.is_some());
                 }
-                if project.workspace_root.is_none()
-                    && find_prior_committed_project_id(tx, plan.flavor, source_root, canonical_path)?
-                        .is_some()
+                let lookup_id = project_lookup_workspace_id(plan.flavor, project);
+                if find_existing_project_for_root(tx, &lookup_id)?.is_some()
+                    || find_prior_committed_project_id(
+                        tx,
+                        plan.flavor,
+                        source_root,
+                        canonical_path,
+                    )?
+                    .is_some()
                 {
                     return Ok(true);
                 }
@@ -576,6 +601,14 @@ fn snapshot_item_disposition(
 ) -> Result<v1::ImportItemDisposition, Rejection> {
     if item.skipped {
         return Ok(v1::ImportItemDisposition::Skipped);
+    }
+    if let Some(meta) = plan.item_meta.get(&item.source_path)
+        && meta.item_kind == "project"
+        && let Some(root) = rooted_plan_project_root(plan, &item.source_path)
+    {
+        return Ok(disposition(
+            find_existing_project_for_root(tx, root)?.is_some(),
+        ));
     }
     let mut is_dup = copied.contains(&item.source_path);
     if !is_dup && let Some(meta) = plan.item_meta.get(&item.source_path) {
@@ -733,10 +766,11 @@ pub fn stage_import(tx: &mut Tx, request: &v1::StageImportRequest, admitted: Adm
         }
         return save(tx, &row, from);
     }
-    let target_path = scan
-        .resolved_workspace_root
-        .as_deref()
-        .unwrap_or(&row.path);
+    if matches!(row.kind, SourceKind::Repo | SourceKind::Dir) {
+        row.record.resolved_workspace_root = scan.resolved_workspace_root.clone();
+        row.record.resolved_fingerprint = scan.resolved_fingerprint.clone();
+    }
+    let target_path = scan.resolved_workspace_root.as_deref().unwrap_or(&row.path);
     let duplicate = has_copy(tx, row.kind, target_path)?;
     for item in &mut row.record.items {
         item.disposition = Some(disposition(duplicate) as i32);
@@ -791,10 +825,7 @@ pub fn commit_import(
             keep_both,
         );
     }
-    let target_path = scan
-        .resolved_workspace_root
-        .as_deref()
-        .unwrap_or(&row.path);
+    let target_path = scan.resolved_workspace_root.as_deref().unwrap_or(&row.path);
     if has_copy(tx, row.kind, target_path)? && !keep_both {
         for item in &mut row.record.items {
             item.disposition = Some(v1::ImportItemDisposition::Skipped as i32);
@@ -995,13 +1026,21 @@ fn commit_snapshot(
         .items
         .iter()
         .map(|item| {
+            if item.selected == Some(false)
+                || item.disposition == Some(v1::ImportItemDisposition::Skipped as i32)
+            {
+                return Ok(false);
+            }
+            if keep_both {
+                return Ok(true);
+            }
             let canonical_path = resolve_aliased_source_path(plan, item.source_path.as_str());
-            item.selected != Some(false)
-                && item.disposition != Some(v1::ImportItemDisposition::Skipped as i32)
-                && (keep_both
-                    || (!copied.contains(&item.source_path) && !copied.contains(canonical_path)))
+            if let Some(root) = rooted_plan_project_root(plan, canonical_path) {
+                return Ok(find_existing_project_for_root(tx, root)?.is_none());
+            }
+            Ok(!copied.contains(&item.source_path) && !copied.contains(canonical_path))
         })
-        .collect();
+        .collect::<Result<Vec<_>, Rejection>>()?;
     let mut aliased_indices_by_canonical: HashMap<&str, Vec<usize>> = HashMap::new();
     for (index, item) in row.record.items.iter().enumerate() {
         if let Some(canonical_path) = plan.project_source_aliases.get(&item.source_path) {
@@ -1840,6 +1879,45 @@ fn fence(row: &ImportRow, scan: Result<Scan, Rejection>) -> Result<Scan, Rejecti
         || !source::unchanged(row.kind, &scan.path, &scan.fingerprint)
     {
         return Err(stale());
+    }
+    if matches!(row.kind, SourceKind::Repo | SourceKind::Dir) {
+        match (
+            row.record.resolved_workspace_root.as_deref(),
+            row.record.resolved_fingerprint.as_ref(),
+        ) {
+            (Some(exp_dest), Some(exp_fp)) => {
+                let Some(actual_fp) = scan.resolved_fingerprint.as_ref() else {
+                    return Err(stale());
+                };
+                if scan.resolved_workspace_root.as_deref() != Some(exp_dest)
+                    || !exp_fp.same_source(SourceKind::Repo, actual_fp)
+                    || !source::unchanged(SourceKind::Repo, exp_dest, actual_fp)
+                {
+                    return Err(stale());
+                }
+            }
+            (None, None) => {
+                let recorded_dest = row
+                    .record
+                    .items
+                    .first()
+                    .and_then(|i| i.workspace_root.as_deref());
+                if let Some(prev_dest) = recorded_dest
+                    && prev_dest != row.path
+                    && scan.resolved_workspace_root.as_deref() != Some(prev_dest)
+                {
+                    return Err(stale());
+                }
+                if let (Some(dest), Some(actual_fp)) = (
+                    scan.resolved_workspace_root.as_deref(),
+                    scan.resolved_fingerprint.as_ref(),
+                ) && !source::unchanged(SourceKind::Repo, dest, actual_fp)
+                {
+                    return Err(stale());
+                }
+            }
+            (Some(_), None) | (None, Some(_)) => return Err(stale()),
+        }
     }
     Ok(scan)
 }

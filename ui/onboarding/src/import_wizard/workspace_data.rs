@@ -1,13 +1,11 @@
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
 
 use akort_proto::onboarding::{
     DiscoveredWorkspace, RecencyBucket, WorkspaceCandidate, WorkspaceSourceKind,
     is_raw_project_key_title, merge_and_deduplicate_workspaces, normalize_workspace_key,
 };
 use akort_proto::worktree::{
-    ResolvedWorkspace, collect_known_workspace_roots, resolve_live_linked_worktree,
-    resolve_workspace_path,
+    ResolvedWorkspace, collect_known_workspace_roots, resolve_workspace_path, workspace_basename,
 };
 use gpui::{App, Context};
 
@@ -187,6 +185,27 @@ fn clean_project_display_name(item: &v1::ImportItem) -> Option<String> {
         .then(|| title.to_owned())
 }
 
+pub(super) fn display_item_label(item: &v1::ImportItem, group: ImportItemGroup) -> String {
+    if group == ImportItemGroup::Projects {
+        clean_project_display_name(item)
+            .or_else(|| {
+                item.workspace_root
+                    .as_deref()
+                    .and_then(workspace_basename)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            })
+            .unwrap_or_else(|| "Untitled project".to_owned())
+    } else {
+        item.title
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .unwrap_or(&item.source_path)
+            .to_owned()
+    }
+}
+
 fn resolve_item_raw_path(
     manifest: &v1::ImportManifest,
     item: &v1::ImportItem,
@@ -260,8 +279,7 @@ pub(super) fn discover_workspaces_from_parts_with_aliases<'a>(
             {
                 continue;
             }
-            let Some(raw_path) =
-                resolve_item_raw_path(manifest, item, source_kind, &project_roots)
+            let Some(raw_path) = resolve_item_raw_path(manifest, item, source_kind, &project_roots)
             else {
                 continue;
             };
@@ -360,9 +378,16 @@ pub(super) fn discover_workspaces_from_parts_with_aliases<'a>(
     }
     for folder in manual_folders {
         let aliased = apply_root_aliases(folder, root_aliases);
-        let canonical_path = match resolve_live_linked_worktree(Path::new(&aliased)) {
-            Some(main) => apply_root_aliases(&main, root_aliases),
-            None => aliased,
+        let canonical_path = match resolve_workspace_path(&aliased, &[]) {
+            ResolvedWorkspace::Canonical(resolved) => apply_root_aliases(&resolved, root_aliases),
+            ResolvedWorkspace::LinkedWithoutParent | ResolvedWorkspace::UnresolvedEphemeral => {
+                tracing::debug!(path = %aliased, "hiding unresolved manual worktree folder from onboarding");
+                continue;
+            }
+            ResolvedWorkspace::InspectionError(err) => {
+                tracing::warn!(path = %aliased, ?err, "hiding manual folder with git inspection error from onboarding");
+                continue;
+            }
         };
         candidates.push(WorkspaceCandidate {
             canonical_path,
@@ -468,9 +493,31 @@ pub(super) fn try_add_folder_path(
     };
     let root_aliases = cached_root_aliases(cx);
     let canonical = apply_root_aliases(&canonical, &root_aliases);
-    let canonical = match resolve_live_linked_worktree(Path::new(&canonical)) {
-        Some(main) => apply_root_aliases(&main, &root_aliases),
-        None => canonical,
+    let canonical = match resolve_workspace_path(&canonical, &[]) {
+        ResolvedWorkspace::Canonical(resolved) => apply_root_aliases(&resolved, &root_aliases),
+        ResolvedWorkspace::LinkedWithoutParent => {
+            session.last_error = Some(
+                "That folder is a linked git worktree without a resolvable main repository checkout."
+                    .to_owned(),
+            );
+            cx.notify();
+            return false;
+        }
+        ResolvedWorkspace::UnresolvedEphemeral => {
+            session.last_error = Some(
+                "That folder is an ephemeral worktree path whose parent repository could not be resolved."
+                    .to_owned(),
+            );
+            cx.notify();
+            return false;
+        }
+        ResolvedWorkspace::InspectionError(err) => {
+            tracing::warn!(path = %canonical, ?err, "rejecting manual folder after git inspection error");
+            session.last_error =
+                Some("Could not safely inspect git metadata for that folder.".to_owned());
+            cx.notify();
+            return false;
+        }
     };
     let st = ui_state(cx);
     if !st.manual_folders.contains(&canonical) {

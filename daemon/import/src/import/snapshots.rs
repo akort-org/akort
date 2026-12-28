@@ -193,6 +193,7 @@ pub(super) fn scan(kind: SourceKind, raw: &str, state_dir: &Path) -> Result<Scan
     Ok(Scan {
         path,
         resolved_workspace_root: None,
+        resolved_fingerprint: None,
         fingerprint: Fingerprint {
             dev,
             ino,
@@ -649,21 +650,7 @@ fn canonical_or_trimmed_cwd(raw: &str) -> Option<String> {
 }
 
 pub(super) fn project_key_from_cwd(cwd: &str) -> (String, String) {
-    let base = akort_proto::worktree::workspace_basename(cwd).unwrap_or(cwd);
-    let slug: String = base
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c.to_ascii_lowercase()
-            } else {
-                '-'
-            }
-        })
-        .collect();
-    let slug = slug.trim_matches('-');
-    let slug = if slug.is_empty() { "workspace" } else { slug };
-    let hash = hex::encode(Sha256::digest(cwd.as_bytes()));
-    (format!("{slug}-{}", &hash[..8]), base.to_owned())
+    akort_proto::worktree::deterministic_cwd_project_key(cwd)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]

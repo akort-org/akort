@@ -149,6 +149,7 @@ pub struct ScannedItem {
 pub struct Scan {
     pub path: String,
     pub resolved_workspace_root: Option<String>,
+    pub resolved_fingerprint: Option<Fingerprint>,
     pub fingerprint: Fingerprint,
     pub turns: Vec<SessionTurn>,
     pub items: Vec<ScannedItem>,
@@ -229,6 +230,18 @@ fn contained_source(
 }
 
 #[cfg(unix)]
+fn fingerprint_resolved_repo(dest: &str) -> Result<Fingerprint, Rejection> {
+    let dest_path = Path::new(dest);
+    let checked = fs::symlink_metadata(dest_path).map_err(|_| invalid())?;
+    let (source, stat) = open_source(SourceKind::Repo, dest_path)?;
+    if stat_identity(&stat) != (checked.dev(), checked.ino()) {
+        return Err(invalid());
+    }
+    let digest = root_digest(SourceKind::Repo, &source)?;
+    Ok(fingerprint(&stat, digest))
+}
+
+#[cfg(unix)]
 #[doc(hidden)]
 pub fn scan(kind: SourceKind, raw: &str, state_dir: &Path) -> Result<Scan, Rejection> {
     if kind.is_snapshot() {
@@ -246,9 +259,14 @@ pub fn scan(kind: SourceKind, raw: &str, state_dir: &Path) -> Result<Scan, Rejec
         SourceKind::Repo | SourceKind::Dir => (root_digest(kind, &source)?, Vec::new()),
         _ => read_session(source, stat.st_size as u64)?,
     };
+    let resolved_fingerprint = match (kind, resolved_workspace_root.as_deref()) {
+        (SourceKind::Repo | SourceKind::Dir, Some(dest)) => Some(fingerprint_resolved_repo(dest)?),
+        _ => None,
+    };
     Ok(Scan {
         path: path.to_str().ok_or_else(invalid)?.to_owned(),
         resolved_workspace_root,
+        resolved_fingerprint,
         fingerprint: fingerprint(&stat, digest),
         turns,
         items: Vec::new(),
@@ -339,6 +357,17 @@ fn git_digest(tag: char, (dev, ino): (u64, u64)) -> String {
     format!("git:{tag}:{dev}:{ino}")
 }
 
+#[cfg(not(unix))]
+fn fingerprint_resolved_repo(dest: &str) -> Result<Fingerprint, Rejection> {
+    let dest_path = Path::new(dest);
+    #[cfg(windows)]
+    let (_file, metadata, (dev, ino)) = open_source_windows(SourceKind::Repo, dest_path)?;
+    #[cfg(not(windows))]
+    let (metadata, (dev, ino)) = (source_metadata(SourceKind::Repo, dest_path)?, (0u64, 0u64));
+    let digest = root_digest(SourceKind::Repo, dest_path)?;
+    Ok(portable_fingerprint(&metadata, dev, ino, digest))
+}
+
 /// Portable scan without fd anchoring: links and reparse points are refused outright on open.
 #[cfg(not(unix))]
 #[doc(hidden)]
@@ -361,9 +390,14 @@ pub fn scan(kind: SourceKind, raw: &str, state_dir: &Path) -> Result<Scan, Rejec
             read_session_file(file, metadata.len())?
         }
     };
+    let resolved_fingerprint = match (kind, resolved_workspace_root.as_deref()) {
+        (SourceKind::Repo | SourceKind::Dir, Some(dest)) => Some(fingerprint_resolved_repo(dest)?),
+        _ => None,
+    };
     Ok(Scan {
         path: path.to_str().ok_or_else(invalid)?.to_owned(),
         resolved_workspace_root,
+        resolved_fingerprint,
         fingerprint: portable_fingerprint(&metadata, dev, ino, digest),
         turns,
         items: Vec::new(),

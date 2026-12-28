@@ -504,7 +504,10 @@ mod tests {
     fn raw_project_key_title_detection() {
         assert!(is_raw_project_key_title("", None));
         assert!(is_raw_project_key_title("   ", Some("akort")));
-        assert!(is_raw_project_key_title("e4cc0afc-8e8d-4e2c-9b66-cdeba4f1ccb1", None));
+        assert!(is_raw_project_key_title(
+            "e4cc0afc-8e8d-4e2c-9b66-cdeba4f1ccb1",
+            None
+        ));
         assert!(is_raw_project_key_title(
             "  E4CC0AFC-8E8D-4E2C-9B66-CDEBA4F1CCB1  ",
             Some("other")

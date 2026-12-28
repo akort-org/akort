@@ -2,11 +2,27 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use akort_proto::onboarding::normalize_workspace_key;
+use akort_proto::onboarding::{DiscoveredWorkspace, normalize_workspace_key};
 
 use super::detect::{DetectedLocalRepo, detect_local_git_repos_in_roots};
-use super::workspace_data::discover_workspaces_from_parts_with_aliases;
+use super::workspace_data::discover_workspaces_from_parts_with_aliases as discover_raw;
 use crate::v1;
+
+fn discover<'a>(
+    manifests: &[&'a v1::ImportManifest],
+    items_for: impl Fn(&str) -> Vec<&'a v1::ImportItem>,
+    repos: &[DetectedLocalRepo],
+    manual: &[String],
+) -> Vec<DiscoveredWorkspace> {
+    discover_raw(manifests, items_for, repos, manual, &[], NOW_MS)
+}
+
+fn bound_ids(ws: &DiscoveredWorkspace) -> Vec<&str> {
+    ws.manifest_bindings
+        .iter()
+        .flat_map(|b| b.item_ids.iter().map(String::as_str))
+        .collect()
+}
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
 const NOW_MS: i64 = 1_800_000_000_000;
@@ -134,73 +150,70 @@ fn detect_local_git_repos_skips_live_and_dangling_linked_worktrees() {
 #[test]
 fn live_linked_worktrees_collapse_into_parent_without_overriding_title() {
     let tmp = TempDir::new("collapse");
-    let main = tmp.0.join("horizonmc");
-    let wt = tmp.0.join("t3-6c328c1a");
+    let (main, wt) = (tmp.0.join("horizonmc"), tmp.0.join("t3-6c328c1a"));
     mk_live_worktree(&main, &wt, "t3-6c328c1a");
-    let main_canon = canon_str(&main);
-    let wt_canon = canon_str(&wt);
-
+    let (main_c, wt_c) = (canon_str(&main), canon_str(&wt));
     let manifest = make_manifest("m-t3", "t3_code");
-    let wt_proj = make_item(
-        "m-t3",
-        "p-wt",
-        "project",
-        Some(&wt_canon),
-        Some("t3-6c328c1a"),
-        Some("t3-6c328c1a"),
+    let (wp, mp) = (
+        make_item(
+            "m-t3",
+            "p-wt",
+            "project",
+            Some(&wt_c),
+            Some("t3-6c328c1a"),
+            Some("t3-6c328c1a"),
+        ),
+        make_item(
+            "m-t3",
+            "p-main",
+            "project",
+            Some(&main_c),
+            Some("horizonmc"),
+            Some("e4cc0afc-8e8d-4e2c-9b66-cdeba4f1ccb1"),
+        ),
     );
-    let main_proj = make_item(
-        "m-t3",
-        "p-main",
-        "project",
-        Some(&main_canon),
-        Some("horizonmc"),
-        Some("e4cc0afc-8e8d-4e2c-9b66-cdeba4f1ccb1"),
+    let (mt, wt_t) = (
+        make_item("m-t3", "t-main", "thread", Some(&main_c), None, None),
+        make_item("m-t3", "t-wt", "thread", Some(&wt_c), None, None),
     );
-    let main_thread = make_item("m-t3", "t-main", "thread", Some(&main_canon), None, None);
-    let wt_thread = make_item("m-t3", "t-wt", "thread", Some(&wt_canon), None, None);
-    let stale_repo = DetectedLocalRepo {
-        canonical_path: wt_canon.clone(),
+    let stale = DetectedLocalRepo {
+        canonical_path: wt_c.clone(),
         display_name: "t3-6c328c1a".to_owned(),
         modified_at_ms: Some(NOW_MS),
     };
-
-    let items = vec![&wt_proj, &main_proj, &main_thread, &wt_thread];
-    let out = discover_workspaces_from_parts_with_aliases(
+    let all = vec![&wp, &mp, &mt, &wt_t];
+    let out = discover(
         &[&manifest],
-        |_| items.clone(),
-        &[stale_repo],
-        std::slice::from_ref(&wt_canon),
-        &[],
-        NOW_MS,
+        |_| all.clone(),
+        &[stale],
+        std::slice::from_ref(&wt_c),
     );
     assert_eq!(out.len(), 1);
-    let ws = &out[0];
-    assert_eq!(ws.canonical_path, main_canon);
-    assert_eq!(ws.display_name, "horizonmc");
-    assert_eq!(ws.thread_count, 2);
-    let bound_ids: Vec<&str> = ws
-        .manifest_bindings
-        .iter()
-        .flat_map(|b| b.item_ids.iter().map(String::as_str))
-        .collect();
-    for expected in ["p-wt", "p-main", "t-main", "t-wt"] {
-        assert!(bound_ids.contains(&expected), "missing {expected} in {bound_ids:?}");
-    }
-
-    let wt_only = vec![&wt_proj, &wt_thread];
-    let out_wt_only = discover_workspaces_from_parts_with_aliases(
-        &[&manifest],
-        |_| wt_only.clone(),
-        &[],
-        &[],
-        &[],
-        NOW_MS,
+    let w = &out[0];
+    assert_eq!(
+        (
+            w.canonical_path.as_str(),
+            w.display_name.as_str(),
+            w.thread_count
+        ),
+        (main_c.as_str(), "horizonmc", 2)
     );
-    assert_eq!(out_wt_only.len(), 1);
-    assert_eq!(out_wt_only[0].canonical_path, main_canon);
-    assert_eq!(out_wt_only[0].display_name, "horizonmc");
-    assert_eq!(out_wt_only[0].thread_count, 1);
+    let ids = bound_ids(w);
+    for exp in ["p-wt", "p-main", "t-main", "t-wt"] {
+        assert!(ids.contains(&exp), "missing {exp} in {ids:?}");
+    }
+    let wt_only = vec![&wp, &wt_t];
+    let out2 = discover(&[&manifest], |_| wt_only.clone(), &[], &[]);
+    assert_eq!(out2.len(), 1);
+    let w2 = &out2[0];
+    assert_eq!(
+        (
+            w2.canonical_path.as_str(),
+            w2.display_name.as_str(),
+            w2.thread_count
+        ),
+        (main_c.as_str(), "horizonmc", 1)
+    );
 }
 
 #[test]
@@ -209,70 +222,88 @@ fn deleted_ephemeral_worktrees_fold_when_matched_and_hide_when_unresolved() {
     let repo = "eph-sample-repo";
     let main = home.0.join("projects").join(repo);
     fs::create_dir_all(main.join(".git")).unwrap();
-    let main_canon = canon_str(&main);
-    let t3_eph = canon_str(&home.0.join(".t3/worktrees").join(repo).join("t3-deleted"));
-    let cl_eph = canon_str(&main.join(".claude/worktrees/agent-1"));
-    let dw_eph = canon_str(&main.join(".worktrees/feat-x"));
-
+    let main_c = canon_str(&main);
+    let t3 = canon_str(&home.0.join(".t3/worktrees").join(repo).join("t3-deleted"));
+    let cl = canon_str(&main.join(".claude/worktrees/agent-1"));
+    let dw = canon_str(&main.join(".worktrees/feat-x"));
     let manifest = make_manifest("m-eph", "t3_code");
-    let items_owned = [
-        make_item("m-eph", "t-eph-t3", "thread", Some(&t3_eph), None, None),
-        make_item("m-eph", "t-eph-cl", "thread", Some(&cl_eph), None, None),
-        make_item("m-eph", "t-eph-dw", "thread", Some(&dw_eph), None, None),
-        make_item("m-eph", "t-ghost-t3", "thread", Some("/nowhere-akort/.t3/worktrees/ghost-repo-999/t3-abc"), None, None),
-        make_item("m-eph", "t-ghost-cl", "thread", Some("/nowhere-akort/.claude/worktrees/orphan"), None, None),
-        make_item("m-eph", "t-ghost-dw", "thread", Some("/nowhere-akort/.worktrees/orphan"), None, None),
-    ];
-    let items: Vec<&v1::ImportItem> = items_owned.iter().collect();
-    let out = discover_workspaces_from_parts_with_aliases(
-        &[&manifest],
-        |_| items.clone(),
-        &[],
-        &[],
-        &[],
-        NOW_MS,
-    );
+    let owned: Vec<_> = [
+        ("t-eph-t3", t3.as_str()),
+        ("t-eph-cl", cl.as_str()),
+        ("t-eph-dw", dw.as_str()),
+        (
+            "t-ghost-t3",
+            "/nowhere-akort/.t3/worktrees/ghost-repo-999/t3-abc",
+        ),
+        ("t-ghost-cl", "/nowhere-akort/.claude/worktrees/orphan"),
+        ("t-ghost-dw", "/nowhere-akort/.worktrees/orphan"),
+    ]
+    .into_iter()
+    .map(|(id, p)| make_item("m-eph", id, "thread", Some(p), None, None))
+    .collect();
+    let items: Vec<&v1::ImportItem> = owned.iter().collect();
+    let out = discover(&[&manifest], |_| items.clone(), &[], &[]);
     assert_eq!(out.len(), 1);
-    assert_eq!(out[0].canonical_path, main_canon);
-    assert_eq!(out[0].display_name, repo);
-    assert_eq!(out[0].thread_count, 3);
-    let bound_ids: Vec<&str> = out[0]
-        .manifest_bindings
-        .iter()
-        .flat_map(|b| b.item_ids.iter().map(String::as_str))
-        .collect();
-    assert_eq!(bound_ids, vec!["t-eph-cl", "t-eph-dw", "t-eph-t3"]);
+    let w = &out[0];
+    assert_eq!(
+        (
+            w.canonical_path.as_str(),
+            w.display_name.as_str(),
+            w.thread_count
+        ),
+        (main_c.as_str(), repo, 3)
+    );
+    assert_eq!(bound_ids(w), vec!["t-eph-cl", "t-eph-dw", "t-eph-t3"]);
 }
 
 #[test]
 fn ephemeral_worktree_does_not_fold_into_other_sources_or_manifests() {
     let custom = "/non-standard/custom";
-    let local_repo = DetectedLocalRepo {
+    let local = DetectedLocalRepo {
         canonical_path: custom.to_owned(),
         display_name: "custom".to_owned(),
         modified_at_ms: Some(NOW_MS),
     };
-    let m_t3 = make_manifest("m-t3", "t3_code");
-    let m_other = make_manifest("m-other", "claude_code");
-    let eph = make_item("m-t3", "t-eph", "thread", Some("/fake/.t3/worktrees/custom/t3-abc"), None, None);
-    let other_proj = make_item("m-other", "p-other", "project", Some(custom), Some("custom"), None);
-
-    let out = discover_workspaces_from_parts_with_aliases(
-        &[&m_t3, &m_other],
-        |id| match id {
-            "m-t3" => vec![&eph],
-            "m-other" => vec![&other_proj],
-            _ => Vec::new(),
-        },
-        &[local_repo],
-        &[custom.to_owned()],
-        &[],
-        NOW_MS,
+    let (m_t3, m_o) = (
+        make_manifest("m-t3", "t3_code"),
+        make_manifest("m-other", "claude_code"),
     );
-    assert_eq!(out.len(), 1);
-    assert_eq!(out[0].canonical_path, custom);
-    assert_eq!(out[0].thread_count, 0);
-    assert!(out[0].manifest_bindings.iter().all(|b| b.manifest_id != "m-t3"));
+    let eph = make_item(
+        "m-t3",
+        "t-eph",
+        "thread",
+        Some("/fake/.t3/worktrees/custom/t3-abc"),
+        None,
+        None,
+    );
+    let op = make_item(
+        "m-other",
+        "p-other",
+        "project",
+        Some(custom),
+        Some("custom"),
+        None,
+    );
+    let out = discover(
+        &[&m_t3, &m_o],
+        |id| if id == "m-t3" { vec![&eph] } else { vec![&op] },
+        &[local],
+        &[custom.to_owned()],
+    );
+    assert_eq!(
+        (
+            out.len(),
+            out[0].canonical_path.as_str(),
+            out[0].thread_count
+        ),
+        (1, custom, 0)
+    );
+    assert!(
+        out[0]
+            .manifest_bindings
+            .iter()
+            .all(|b| b.manifest_id != "m-t3")
+    );
 }
 
 #[test]
@@ -287,7 +318,11 @@ fn bare_and_separate_git_dir_worktrees_skipped_while_submodule_kept() {
     let sep_wt = tmp.0.join("sep-wt");
     fs::create_dir_all(&sep_git).unwrap();
     fs::create_dir_all(&sep_main).unwrap();
-    fs::write(sep_main.join(".git"), format!("gitdir: {}\n", sep_git.display())).unwrap();
+    fs::write(
+        sep_main.join(".git"),
+        format!("gitdir: {}\n", sep_git.display()),
+    )
+    .unwrap();
     mk_registered_wt(&sep_git, &sep_wt, "sep-wt", "../..");
 
     let host_wt_dir = tmp.0.join("host/worktrees");
@@ -310,13 +345,15 @@ fn bare_and_separate_git_dir_worktrees_skipped_while_submodule_kept() {
         make_item("m-lay", "t-sub", "thread", Some(&sub_c), None, None),
     ];
     let items: Vec<&v1::ImportItem> = items_owned.iter().collect();
-    let out = discover_workspaces_from_parts_with_aliases(
+    let out = discover(
         &[&manifest],
         |_| items.clone(),
-        &[DetectedLocalRepo { canonical_path: bare_wt_c, display_name: "bare-wt".to_owned(), modified_at_ms: Some(NOW_MS) }],
+        &[DetectedLocalRepo {
+            canonical_path: bare_wt_c,
+            display_name: "bare-wt".to_owned(),
+            modified_at_ms: Some(NOW_MS),
+        }],
         &[],
-        &[],
-        NOW_MS,
     );
     let paths: Vec<&str> = out.iter().map(|w| w.canonical_path.as_str()).collect();
     assert_eq!(paths, vec![sub_c.as_str()]);
@@ -343,14 +380,7 @@ fn try_add_folder_path_selects_resolved_parent_of_live_linked_worktree(
         assert!(!st.manual_folders.contains(&wt_canon));
         assert!(st.selected_paths.contains(&main_canon));
         assert!(!st.selected_paths.contains(&wt_canon));
-        let out = discover_workspaces_from_parts_with_aliases(
-            &[],
-            |_| Vec::new(),
-            &[],
-            &st.manual_folders,
-            &[],
-            NOW_MS,
-        );
+        let out = discover(&[], |_| Vec::new(), &[], &st.manual_folders);
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].canonical_path, main_canon);
     });
@@ -358,116 +388,103 @@ fn try_add_folder_path_selects_resolved_parent_of_live_linked_worktree(
 
 #[test]
 fn t3_uuid_and_agent_slug_hash_project_keys_never_become_display_names() {
-    let t3_manifest = make_manifest("m-t3", "t3_code");
-    let t3_proj = make_item(
+    let (h, o, c) = (
+        "/fake/projects/horizonmc",
+        "/fake/projects/other",
+        "/fake/projects/codexrepo",
+    );
+    let u = "e4cc0afc-8e8d-4e2c-9b66-cdeba4f1ccb1";
+    let (m_t3, m_cl, m_cx) = (
+        make_manifest("m-t3", "t3_code"),
+        make_manifest("m-cl", "claude_code"),
+        make_manifest("m-cx", "codex"),
+    );
+    let t3_p = make_item(
         "m-t3",
         "p-t3",
         "project",
-        Some("/fake/projects/horizonmc"),
+        Some(h),
         Some("horizonmc"),
-        Some("e4cc0afc-8e8d-4e2c-9b66-cdeba4f1ccb1"),
+        Some(u),
     );
-    let t3_thread_joined = make_item(
-        "m-t3",
-        "t-t3-join",
-        "thread",
-        None,
-        None,
-        Some("e4cc0afc-8e8d-4e2c-9b66-cdeba4f1ccb1"),
-    );
-    let t3_thread_solo = make_item(
+    let t3_j = make_item("m-t3", "t-t3-join", "thread", None, None, Some(u));
+    let t3_s = make_item(
         "m-t3",
         "t-t3-solo",
         "thread",
-        Some("/fake/projects/other"),
+        Some(o),
         None,
         Some("11111111-2222-3333-4444-555555555555"),
     );
-
-    let cl_manifest = make_manifest("m-cl", "claude_code");
-    let cl_thread = make_item(
+    let cl_t = make_item(
         "m-cl",
         "t-cl",
         "thread",
-        Some("/fake/projects/horizonmc"),
+        Some(h),
         None,
         Some("horizonmc-8604f0f7"),
     );
-    let cx_manifest = make_manifest("m-cx", "codex");
-    let cx_thread = make_item(
+    let cx_t = make_item(
         "m-cx",
         "t-cx",
         "thread",
-        Some("/fake/projects/codexrepo"),
+        Some(c),
         None,
         Some("codexrepo-deadbeef"),
     );
-
-    let out = discover_workspaces_from_parts_with_aliases(
-        &[&t3_manifest, &cl_manifest, &cx_manifest],
+    let out = discover(
+        &[&m_t3, &m_cl, &m_cx],
         |id| match id {
-            "m-t3" => vec![&t3_proj, &t3_thread_joined, &t3_thread_solo],
-            "m-cl" => vec![&cl_thread],
-            "m-cx" => vec![&cx_thread],
+            "m-t3" => vec![&t3_p, &t3_j, &t3_s],
+            "m-cl" => vec![&cl_t],
+            "m-cx" => vec![&cx_t],
             _ => Vec::new(),
         },
         &[],
         &[],
-        &[],
-        NOW_MS,
     );
-    let by_path: std::collections::HashMap<&str, _> = out
-        .iter()
-        .map(|w| (w.canonical_path.as_str(), w))
-        .collect();
-    assert_eq!(by_path["/fake/projects/horizonmc"].display_name, "horizonmc");
-    assert_eq!(by_path["/fake/projects/horizonmc"].thread_count, 2);
-    assert_eq!(by_path["/fake/projects/other"].display_name, "other");
-    assert_eq!(by_path["/fake/projects/codexrepo"].display_name, "codexrepo");
+    let by: std::collections::HashMap<&str, _> =
+        out.iter().map(|w| (w.canonical_path.as_str(), w)).collect();
+    assert_eq!(
+        (by[h].display_name.as_str(), by[h].thread_count),
+        ("horizonmc", 2)
+    );
+    assert_eq!(
+        (by[o].display_name.as_str(), by[c].display_name.as_str()),
+        ("other", "codexrepo")
+    );
 }
 
 #[test]
 fn project_item_raw_or_empty_titles_fall_back_to_directory_basename() {
     let manifest = make_manifest("m-proj", "claude_code");
+    let (h, u, k) = (
+        "/fake/projects/horizonmc",
+        "e4cc0afc-8e8d-4e2c-9b66-cdeba4f1ccb1",
+        "horizonmc-8604f0f7",
+    );
     let cases = [
-        (None, Some("horizonmc-8604f0f7"), "horizonmc"),
-        (Some("   "), Some("horizonmc-8604f0f7"), "horizonmc"),
-        (
-            Some("e4cc0afc-8e8d-4e2c-9b66-cdeba4f1ccb1"),
-            Some("e4cc0afc-8e8d-4e2c-9b66-cdeba4f1ccb1"),
-            "horizonmc",
-        ),
-        (
-            Some("horizonmc-8604f0f7"),
-            Some("horizonmc-8604f0f7"),
-            "horizonmc",
-        ),
-        (
-            Some("Horizon MC"),
-            Some("horizonmc-8604f0f7"),
-            "Horizon MC",
-        ),
+        (None, Some(k), "horizonmc"),
+        (Some("   "), Some(k), "horizonmc"),
+        (Some(u), Some(u), "horizonmc"),
+        (Some(k), Some(k), "horizonmc"),
+        (Some("Horizon MC"), Some(k), "Horizon MC"),
     ];
-
     for (idx, (title, key, want)) in cases.into_iter().enumerate() {
         let proj = make_item(
             "m-proj",
             &format!("p-{idx}"),
             "project",
-            Some("/fake/projects/horizonmc"),
+            Some(h),
             title,
             key,
         );
-        let out = discover_workspaces_from_parts_with_aliases(
-            &[&manifest],
-            |_| vec![&proj],
-            &[],
-            &[],
-            &[],
-            NOW_MS,
+        let out = discover(&[&manifest], |_| vec![&proj], &[], &[]);
+        assert_eq!(
+            (out.len(), out[0].display_name.as_str()),
+            (1, want),
+            "case {idx}"
         );
-        assert_eq!(out.len(), 1, "case {idx}");
-        assert_eq!(out[0].display_name, want, "case {idx}");
     }
 }
 
@@ -484,57 +501,61 @@ fn deleted_t3_worktree_folds_to_manifest_archive_repo_over_disk_projects_repo() 
 
     let manifest = make_manifest("m-p1-3", "t3_code");
     let wt_thread = make_item("m-p1-3", "t-wt", "thread", Some(&deleted_wt), None, None);
-    let archive_proj = make_item("m-p1-3", "p-arch", "project", Some(&archive_canon), Some("widget"), None);
+    let archive_proj = make_item(
+        "m-p1-3",
+        "p-arch",
+        "project",
+        Some(&archive_canon),
+        Some("widget"),
+        None,
+    );
     let items = vec![&wt_thread, &archive_proj];
 
-    let out = discover_workspaces_from_parts_with_aliases(
-        &[&manifest],
-        |_| items.clone(),
-        &[],
-        &[],
-        &[],
-        NOW_MS,
+    let out = discover(&[&manifest], |_| items.clone(), &[], &[]);
+    assert_eq!(
+        (
+            out.len(),
+            out[0].canonical_path.as_str(),
+            out[0].thread_count
+        ),
+        (1, archive_canon.as_str(), 1)
     );
-    assert_eq!(out.len(), 1);
-    assert_eq!(out[0].canonical_path, archive_canon);
     assert_ne!(out[0].canonical_path, disk_canon);
-    assert_eq!(out[0].thread_count, 1);
-    let bound_ids: Vec<&str> = out[0]
-        .manifest_bindings
-        .iter()
-        .flat_map(|b| b.item_ids.iter().map(String::as_str))
-        .collect();
-    assert!(bound_ids.contains(&"t-wt"), "missing t-wt in {bound_ids:?}");
-    assert!(bound_ids.contains(&"p-arch"), "missing p-arch in {bound_ids:?}");
+    let ids = bound_ids(&out[0]);
+    assert!(
+        ids.contains(&"t-wt") && ids.contains(&"p-arch"),
+        "got {ids:?}"
+    );
 }
 
 #[cfg(unix)]
 #[test]
 fn manifest_item_with_symlinked_dot_git_is_skipped() {
     let tmp = TempDir::new("symlink-git");
-    let target_git = tmp.0.join("real-git");
-    let unsafe_repo = tmp.0.join("unsafe-repo");
+    let (target_git, unsafe_repo) = (tmp.0.join("real-git"), tmp.0.join("unsafe-repo"));
     fs::create_dir_all(&target_git).unwrap();
     fs::create_dir_all(&unsafe_repo).unwrap();
     std::os::unix::fs::symlink(&target_git, unsafe_repo.join(".git")).unwrap();
-    let unsafe_canon = canon_str(&unsafe_repo);
-
+    let unsafe_c = canon_str(&unsafe_repo);
     let manifest = make_manifest("m-sym", "t3_code");
-    let unsafe_proj = make_item("m-sym", "p-unsafe", "project", Some(&unsafe_canon), Some("unsafe-repo"), None);
-    let unsafe_local = DetectedLocalRepo {
-        canonical_path: unsafe_canon,
+    let p = make_item(
+        "m-sym",
+        "p-unsafe",
+        "project",
+        Some(&unsafe_c),
+        Some("unsafe-repo"),
+        None,
+    );
+    let local = DetectedLocalRepo {
+        canonical_path: unsafe_c,
         display_name: "unsafe-repo".to_owned(),
         modified_at_ms: Some(NOW_MS),
     };
-    let out = discover_workspaces_from_parts_with_aliases(
-        &[&manifest],
-        |_| vec![&unsafe_proj],
-        &[unsafe_local],
-        &[],
-        &[],
-        NOW_MS,
+    let out = discover(&[&manifest], |_| vec![&p], &[local], &[]);
+    assert!(
+        out.is_empty(),
+        "expected symlinked .git workspace to be skipped, got {out:?}"
     );
-    assert!(out.is_empty(), "expected symlinked .git workspace to be skipped, got {out:?}");
 }
 
 #[test]
@@ -564,17 +585,94 @@ fn dir_and_repo_manifests_inside_live_worktree_subdir_resolve_to_main_repo() {
                 title,
                 None,
             );
-            let out = discover_workspaces_from_parts_with_aliases(
-                &[&manifest],
-                |_| vec![&item],
-                &[],
-                &[],
-                &[],
-                NOW_MS,
-            );
+            let out = discover(&[&manifest], |_| vec![&item], &[], &[]);
             assert_eq!(out.len(), 1, "{kind}/{case}");
             assert_eq!(out[0].canonical_path, main_canon, "{kind}/{case}");
             assert_eq!(out[0].display_name, "horizonmc", "{kind}/{case}");
         }
+    }
+}
+
+fn unresolved_manual_paths(tmp: &Path) -> Vec<String> {
+    let eph = tmp.join(".t3/worktrees/no-such-repo/t3-abc");
+    let bare_git = tmp.join("bare.git");
+    let bare_wt = tmp.join("bare-wt");
+    mk_registered_wt(&bare_git, &bare_wt, "bare-wt", "../..");
+    let mut paths = vec![canon_str(&eph), canon_str(&bare_wt)];
+    #[cfg(unix)]
+    {
+        let target_git = tmp.join("real-git");
+        let sym_repo = tmp.join("sym-repo");
+        fs::create_dir_all(&target_git).unwrap();
+        fs::create_dir_all(&sym_repo).unwrap();
+        std::os::unix::fs::symlink(&target_git, sym_repo.join(".git")).unwrap();
+        paths.push(canon_str(&sym_repo));
+    }
+    paths
+}
+
+#[gpui::test]
+fn try_add_folder_path_rejects_unresolved_ephemeral_parentless_and_symlink_error(
+    cx: &mut gpui::TestAppContext,
+) {
+    let tmp = TempDir::new("reject-manual");
+    let session = akort_ui_session::test_support::test_session(cx, false);
+    for path in unresolved_manual_paths(&tmp.0) {
+        let res = session.update(cx, |s, cx| {
+            (
+                super::workspace_data::try_add_folder_path(s, &path, cx),
+                s.last_error.is_some(),
+            )
+        });
+        assert_eq!(res, (false, true), "expected rejection + error for {path}");
+        cx.update(|cx| {
+            let st = super::state::ui_state(cx);
+            assert!(
+                !st.manual_folders.contains(&path) && !st.selected_paths.contains(&path),
+                "kept {path}"
+            );
+        });
+    }
+}
+
+#[test]
+fn discover_workspaces_hides_unresolved_manual_folders() {
+    let tmp = TempDir::new("hide-manual");
+    let out = discover(&[], |_| Vec::new(), &[], &unresolved_manual_paths(&tmp.0));
+    assert!(out.is_empty(), "expected no cards, got {out:?}");
+}
+
+#[test]
+fn history_detail_label_hides_raw_uuid_and_slug_hash_project_identifiers() {
+    use super::items::ImportItemGroup::{Projects as P, Threads as T};
+    let (u, k, ws) = (
+        "e4cc0afc-8e8d-4e2c-9b66-cdeba4f1ccb1",
+        "horizonmc-8604f0f7",
+        Some("/projects/horizonmc"),
+    );
+    let (usp, ksp) = (format!("project:{u}"), format!("project:{k}"));
+    for (g, sp, w, t, pk, want) in [
+        (P, usp.as_str(), ws, Some(u), Some(u), "horizonmc"),
+        (P, usp.as_str(), None, None, Some(u), "Untitled project"),
+        (P, ksp.as_str(), ws, Some(k), Some(k), "horizonmc"),
+        (
+            P,
+            ksp.as_str(),
+            ws,
+            Some("Horizon MC"),
+            Some(k),
+            "Horizon MC",
+        ),
+        (T, "thread:abc", None, None, None, "thread:abc"),
+    ] {
+        let item = v1::ImportItem {
+            source_path: sp.to_owned(),
+            ..make_item("m-h", "i-1", "project", w, t, pk)
+        };
+        assert_eq!(
+            super::workspace_data::display_item_label(&item, g),
+            want,
+            "{sp}"
+        );
     }
 }

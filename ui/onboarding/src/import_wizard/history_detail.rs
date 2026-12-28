@@ -20,6 +20,7 @@ use super::model::{
     import_item_disposition_label, import_status_presentation, openable_mission_id, policy_label,
 };
 use super::state::ui_state;
+use super::workspace_data::display_item_label;
 use super::{
     BG_ELEVATED, BG_SIDEBAR, BORDER_CARD, TEXT_INK, TEXT_MUTED, action_banner, badge_chip,
     notice_banner,
@@ -155,12 +156,7 @@ fn render_item_groups(
             let selectable = can_stage && is_item_selectable(item);
             let id_str = item_id(item).to_owned();
             let checked = selectable && !deselected.contains(&id_str);
-            let title = item
-                .title
-                .as_deref()
-                .filter(|t| !t.trim().is_empty())
-                .unwrap_or(&item.source_path)
-                .to_owned();
+            let title = display_item_label(item, group);
             let mut badges = div()
                 .flex()
                 .flex_row()

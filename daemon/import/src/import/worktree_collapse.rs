@@ -7,7 +7,8 @@ use std::path::Path;
 use akort_proto::onboarding::{is_raw_project_key_title, normalize_workspace_key};
 use akort_proto::worktree::{
     GitCheckoutKind, ResolvedWorkspace, collect_known_workspace_roots, inspect_git_checkout,
-    is_ephemeral_worktree_path, resolve_workspace_path, workspace_basename,
+    is_ephemeral_worktree_path, legacy_posix_cwd_project_key, resolve_workspace_path,
+    workspace_basename,
 };
 
 use super::snapshots::{
@@ -46,28 +47,41 @@ fn record_cwd_project_alias(
     canonical_root: &str,
     canonical_source_path: &str,
 ) {
+    let mut insert_alias = |key: String| {
+        let source = format!("project:{key}");
+        if source != canonical_source_path {
+            aliases.insert(source, canonical_source_path.to_owned());
+        }
+    };
     if raw_ws != canonical_root {
         let (old_key, _) = project_key_from_cwd(raw_ws);
-        let old_source = format!("project:{old_key}");
-        if old_source != canonical_source_path {
-            aliases.insert(old_source, canonical_source_path.to_owned());
-        }
+        insert_alias(old_key);
+    }
+    if let Some(legacy_key) = legacy_posix_cwd_project_key(raw_ws) {
+        insert_alias(legacy_key);
+    }
+    if canonical_root != raw_ws
+        && let Some(legacy_root_key) = legacy_posix_cwd_project_key(canonical_root)
+    {
+        insert_alias(legacy_root_key);
     }
     if let Some(norm_raw) = normalize_workspace_key(raw_ws)
         && norm_raw != raw_ws
         && norm_raw != canonical_root
     {
         let (norm_key, _) = project_key_from_cwd(&norm_raw);
-        let norm_source = format!("project:{norm_key}");
-        if norm_source != canonical_source_path {
-            aliases.insert(norm_source, canonical_source_path.to_owned());
+        insert_alias(norm_key);
+        if let Some(legacy_norm_key) = legacy_posix_cwd_project_key(&norm_raw) {
+            insert_alias(legacy_norm_key);
         }
     }
 }
 
 pub(super) fn resolve_thread_workspaces(plan: &mut MigrationPlan) {
     let known_roots = collect_known_workspace_roots(
-        plan.threads.iter().filter_map(|t| t.workspace_root.as_deref()),
+        plan.threads
+            .iter()
+            .filter_map(|t| t.workspace_root.as_deref()),
     );
     let mut projects_by_cwd: BTreeMap<String, MigrationProject> = BTreeMap::new();
     for thread in &mut plan.threads {
@@ -149,7 +163,9 @@ pub(super) fn collapse_t3_projects(
     BTreeMap<String, String>,
 ) {
     let known_roots = collect_known_workspace_roots(
-        raw_projects.iter().filter_map(|p| p.workspace_root.as_deref()),
+        raw_projects
+            .iter()
+            .filter_map(|p| p.workspace_root.as_deref()),
     );
     let mut normal = Vec::new();
     let mut worktrees = Vec::new();
@@ -157,7 +173,8 @@ pub(super) fn collapse_t3_projects(
         let needs_resolution = proj.workspace_root.as_deref().is_some_and(|ws| {
             matches!(
                 inspect_git_checkout(Path::new(ws)),
-                Ok(GitCheckoutKind::LinkedWorktree { .. } | GitCheckoutKind::DanglingLinkedWorktree)
+                Ok(GitCheckoutKind::LinkedWorktree { .. }
+                    | GitCheckoutKind::DanglingLinkedWorktree)
                     | Err(_)
             ) || is_ephemeral_worktree_path(ws)
         });
