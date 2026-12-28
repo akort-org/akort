@@ -80,7 +80,7 @@ impl TestPort {
                 .unwrap(),
             ),
             layout: LoginLayout {
-                folder: Some("kept"),
+                folder: &["kept"],
                 files: &[
                     LoginFile {
                         name: "first",

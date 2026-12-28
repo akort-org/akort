@@ -9,7 +9,7 @@ use akort_daemon_routing::routing::login_store::{
 use akort_daemon_routing::routing::provider_port::AccountProviders;
 use rusqlite::Connection;
 
-use crate::bound::login_code::{LoginCode, check_saved};
+use crate::bound::login_code::{LoginCode, LoginFlow, NO_SIGN_IN_LINK, check_saved};
 use crate::daemon::AkortDaemon;
 use crate::error::DaemonError;
 use crate::routing::accounts::identity::{
@@ -17,7 +17,8 @@ use crate::routing::accounts::identity::{
     lock_provider,
 };
 use crate::routing::accounts::login_process::{
-    LoginEnv, LoginTalk, login_command, login_env, make_login_dirs, offers_login_with, spawn_login,
+    LoginEnv, LoginTalk, login_command, login_env, make_login_dirs, offers_login_with,
+    open_login_url, spawn_login,
 };
 use crate::routing::accounts::login_receipt::{LoginEnd, LoginReceipt};
 use crate::routing::accounts::named_login::{NamedHome, NamedLogin};
@@ -422,7 +423,7 @@ pub(crate) struct PreparedLogin {
     /// The new home of a sign-in without a name, until that is known to have worked.
     unnamed: Option<UnnamedHome>,
     owner_uid: u32,
-    /// What the home held before; only for a sign-in with a pasted code.
+    /// What the home held before; for tracked sign-ins that must save fresh credentials.
     before: Option<LoginSnapshot>,
 }
 
@@ -508,7 +509,7 @@ pub(crate) fn local_login_settled(
                 target.account_id(),
                 shutdown,
             );
-            code.link_hosts(style);
+            code.begin(style);
             runtime.spawn(run_local_login(dir_key, target, status, pending, code));
         } else if local_logins()
             .0
@@ -519,8 +520,11 @@ pub(crate) fn local_login_settled(
             tracing::debug!(%session_id, "local login already claimed; not relaunched");
         } else {
             tracing::warn!(%session_id, "too many sign-ins are running; not started");
-            let pastes = matches!(style, Some(LoginStyle::PasteCode { .. }));
-            if let Some(pending) = pending.filter(|_| target.named.is_some() || pastes) {
+            let tracked = matches!(
+                style,
+                Some(LoginStyle::PasteCode { .. } | LoginStyle::OpensPrintedUrl { .. })
+            );
+            if let Some(pending) = pending.filter(|_| target.named.is_some() || tracked) {
                 runtime.spawn(async move { pending.settle(LoginEnd::failed()).await });
             }
         }
@@ -574,7 +578,7 @@ async fn run_local_login(
     // The session ends first: a client that retries on the receipt must find the name free.
     end_login(&dir_key, &session_id, outcome);
     // The receipt of a browser sign-in into an existing account stays open.
-    if let Some(pending) = pending.filter(|_| named || code.takes_code()) {
+    if let Some(pending) = pending.filter(|_| named || code.tracks_lifecycle()) {
         pending.settle(end).await;
     }
     // Last: whoever learns that the sign-in ended finds its receipt settled.
@@ -609,17 +613,32 @@ async fn finish_local_login(
     status.provider = prepared.provider;
     status.isolated_home = prepared.home;
     update_login(&dir_key, status.clone());
-    let hosts = code.link_hosts(providers.login_style(&status.provider));
+    let style = providers.login_style(&status.provider);
+    let flow = code.begin(style);
+    let tracked = flow != LoginFlow::Background;
     let mut unnamed = prepared.unnamed;
-    if hosts.is_none()
+    if !tracked
         && let Some(home) = unnamed.take()
     {
         home.keep();
     }
-    let talk = hosts.map(|hosts| -> LoginTalk<'_> {
-        let code = &code;
-        Box::new(move |to, from| Box::pin(code.talk(hosts, to, from)))
-    });
+    let talk: Option<LoginTalk<'_>> = match flow {
+        LoginFlow::PasteCode(hosts) => {
+            let code = &code;
+            Some(Box::new(move |to, from| Box::pin(code.talk(hosts, to, from))))
+        }
+        LoginFlow::OpenPrintedUrl(url_hosts) => {
+            let code = &code;
+            let env_for_open = prepared.env.clone();
+            Some(Box::new(move |to, from| {
+                drop(to);
+                Box::pin(code.talk_printed_url(url_hosts, from, move |url| {
+                    open_login_url(&env_for_open, url)
+                }))
+            }))
+        }
+        LoginFlow::Background => None,
+    };
     let mut outcome = spawn_login(
         &prepared.command,
         prepared.env,
@@ -631,6 +650,18 @@ async fn finish_local_login(
     if let Err(reason) = code.finish() {
         outcome = LocalLoginOutcome::Refused {
             reason: reason.into(),
+        };
+    }
+    if matches!(flow, LoginFlow::OpenPrintedUrl(_))
+        && outcome == LocalLoginOutcome::Succeeded
+        && !code.link_opened()
+    {
+        tracing::warn!(
+            code = "login_link_missing",
+            "the sign-in ended without showing a link"
+        );
+        outcome = LocalLoginOutcome::Refused {
+            reason: NO_SIGN_IN_LINK.into(),
         };
     }
     if let Some(before) = prepared.before
@@ -661,7 +692,7 @@ async fn finish_local_login(
     }
     match (prepared.named, pending) {
         (Some(named), Some(pending)) => named.settle(outcome, pending).await,
-        (None, Some(pending)) if hosts.is_some() && outcome == LocalLoginOutcome::Succeeded => {
+        (None, Some(pending)) if tracked && outcome == LocalLoginOutcome::Succeeded => {
             let renewed = Renewed {
                 account_id: &source_id,
                 provider: &status.provider,
@@ -727,7 +758,7 @@ pub(crate) fn prepare_login(
     let style = target.providers.login_style(&provider);
     let (command, env) = login_in_home(target, &dir_key, config, &provider, style, &home)?;
     let before = match style {
-        Some(LoginStyle::PasteCode { .. }) => {
+        Some(LoginStyle::PasteCode { .. } | LoginStyle::OpensPrintedUrl { .. }) => {
             let before = snapshot_home_login(&*target.providers, &provider, &home, owner_uid);
             Some(before.map_err(|error| {
                 tracing::warn!(provider, %error, "sign-in refused: the login files in its home are not readable");
@@ -768,7 +799,11 @@ fn login_in_home(
             tracing::warn!(code = "login_command_unavailable", provider, %reason, "sign-in refused: its CLI cannot run on this machine");
             refused(reason.into())
         })?;
-    make_login_dirs(home).map_err(|error| {
+    let layout_folder = target
+        .providers
+        .login_layout(provider)
+        .map_or(&[][..], |layout| layout.folder);
+    make_login_dirs(home, layout_folder).map_err(|error| {
         tracing::warn!(provider, %error, "sign-in folders not created");
         LocalLoginOutcome::SpawnFailed
     })?;

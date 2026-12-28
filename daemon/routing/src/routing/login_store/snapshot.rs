@@ -41,7 +41,7 @@ pub fn snapshot_home_login(
         )
     };
     let folder = CheckedDir::open_exact(&home, uid, FolderRule::OwnedByUser)
-        .and_then(|home| home.open_below(layout.folder.as_slice()));
+        .and_then(|home| home.open_below(layout.folder));
     let mut marks = Vec::new();
     let read_all = || {
         let folder = match folder {

@@ -29,7 +29,8 @@ fn snapshot(accounts: &[(&str, v1::Account)]) -> StoreSnapshot {
         provider("claude", true),
         provider("codex", true),
         provider("antigravity", true),
-        provider("opencode", false),
+        provider("opencode", true),
+        provider("nohooks", false),
     ];
     let mut snap = StoreSnapshot {
         provider_listing: akort_client::ProviderListing::Ready {
@@ -42,6 +43,7 @@ fn snapshot(accounts: &[(&str, v1::Account)]) -> StoreSnapshot {
         ("claude", v1::HarnessConnection::Connected),
         ("codex", v1::HarnessConnection::Connected),
         ("opencode", v1::HarnessConnection::Available),
+        ("nohooks", v1::HarnessConnection::Available),
         ("cursor", v1::HarnessConnection::Available),
         ("antigravity", v1::HarnessConnection::Disabled),
     ] {
@@ -91,7 +93,7 @@ fn providers_with_accounts_come_first_and_only_addable_ones_follow_empty() {
         .iter()
         .map(|p| (p.key.as_str(), p.accounts.len()))
         .collect();
-    assert_eq!(shown, [("claude", 2), ("codex", 0)]);
+    assert_eq!(shown, [("claude", 2), ("codex", 0), ("opencode", 0)]);
     assert_eq!(rows[0].accounts[0].label, "Max");
     assert_eq!(rows[0].accounts[1].label, "Team");
 }

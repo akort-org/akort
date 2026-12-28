@@ -3171,6 +3171,14 @@ mod tests {
             .await
             .unwrap();
         assert!(completed(&codex_ok));
+        let opencode_ok = client
+            .add_account_source(add(
+                local("opencode-personal", "opencode", "local:opencode:personal"),
+                Some("/home/user/.local/share/opencode"),
+            ))
+            .await
+            .unwrap();
+        assert!(completed(&opencode_ok));
 
         assert!(matches!(
             client
@@ -3202,7 +3210,7 @@ mod tests {
             );
         }
 
-        for unsupported in ["opencode", "local_v1"] {
+        for unsupported in ["local_v1"] {
             let res = client
                 .add_account_source(add(
                     local(

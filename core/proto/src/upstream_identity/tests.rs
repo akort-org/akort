@@ -93,7 +93,7 @@ fn only_keys_in_their_exact_form_are_derived() {
         format!("claude-acct:{}", uuid.replace('-', "")),
         format!("claude-sub:{hash}"),
         format!("antigravity-key:{hash}"),
-        format!("opencode-token:{hash}"),
+        format!("unknown-token:{hash}"),
         format!("claude-token:{}", hash.to_uppercase()),
         format!("claude-token:{}", &hash[1..]),
         format!("claude-token:{hash}0"),
@@ -108,6 +108,28 @@ fn only_keys_in_their_exact_form_are_derived() {
     assert!(is_derived_identity(&format!("claude-acct:{uuid}")));
     for kind in ["email", "sub", "token"] {
         assert!(is_derived_identity(&format!("antigravity-{kind}:{hash}")));
+    }
+    for kind in ["acct", "key", "token"] {
+        assert!(is_derived_identity(&format!("opencode-{kind}:{hash}")));
+    }
+}
+
+#[test]
+fn opencode_login_keys_are_derived_with_expected_strengths() {
+    let mut keys = LoginKeys::new("opencode");
+    keys.add("acct", Some("account-id"));
+    keys.add("key", Some("api-key"));
+    keys.add("token", Some("refresh-token"));
+    let keys = keys.into_vec();
+    assert_eq!(keys.len(), 3);
+    assert!(keys[0].key.starts_with("opencode-acct:"));
+    assert_eq!(keys[0].strength, IdentityStrength::Account);
+    assert!(keys[1].key.starts_with("opencode-key:"));
+    assert_eq!(keys[1].strength, IdentityStrength::ApiKey);
+    assert!(keys[2].key.starts_with("opencode-token:"));
+    assert_eq!(keys[2].strength, IdentityStrength::Token);
+    for identity in &keys {
+        assert!(is_derived_identity(&identity.key), "{}", identity.key);
     }
 }
 
@@ -180,6 +202,24 @@ fn stored_keys_keep_their_bytes() {
             "token",
             "r",
             "antigravity-token:ff19746eb002e83b5d4306feb99862ea",
+        ),
+        (
+            "opencode",
+            "acct",
+            "a",
+            "opencode-acct:275e55201fb6f07f386cffcdebbfc749",
+        ),
+        (
+            "opencode",
+            "key",
+            "k",
+            "opencode-key:215062f246aab9a2a751c4606254e430",
+        ),
+        (
+            "opencode",
+            "token",
+            "r",
+            "opencode-token:237c8667f544320434ab837097683ea8",
         ),
     ];
     assert_eq!(stored.len(), KINDS.len());

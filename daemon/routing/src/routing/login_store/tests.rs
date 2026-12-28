@@ -74,7 +74,7 @@ fn login_copy_without_a_folder_goes_into_the_home_itself() {
     let fix = Fixture::new();
     fix.put(".two/second", "alone");
     let mut port = TestPort::plain();
-    port.layout.folder = None;
+    port.layout.folder = &[];
     let login = stage(&fix, &port, ".two").unwrap();
     let written = write(&fix, &login).unwrap();
     assert_eq!(mode(&fix.home.join("second")), 0o600);
@@ -415,4 +415,145 @@ fn login_folder_rule_decides_who_else_may_write() {
     assert!(writable_by_others(0o775, other, own, other));
     assert!(writable_by_others(0o775, own, own, other));
     assert!(!writable_by_others(0o755, other, own, primary));
+}
+
+fn nested_port() -> TestPort {
+    let mut port = TestPort::plain();
+    port.layout.folder = &[".xdg", "data", "opencode"];
+    port
+}
+
+#[test]
+fn nested_login_folder_roundtrips_read_and_snapshot() {
+    let fix = Fixture::new();
+    fix.put(".src/first", SECRET);
+    fix.put(".src/second", "other");
+    let port = nested_port();
+    let login = stage(&fix, &port, ".src").unwrap();
+    let _written = write(&fix, &login).unwrap();
+
+    let xdg = fix.home.join(".xdg");
+    let data = xdg.join("data");
+    let opencode = data.join("opencode");
+    for dir in [&xdg, &data, &opencode] {
+        assert_eq!(mode(dir), 0o700, "{}", dir.display());
+    }
+    for file in ["first", "second"] {
+        assert_eq!(mode(&opencode.join(file)), 0o600);
+    }
+
+    let read = read_home_login(&port, "two", &fix.home, uid())
+        .unwrap()
+        .unwrap();
+    assert_eq!(read.files().get("first"), Some(SECRET.as_bytes()));
+    assert_eq!(read.files().get("second"), Some(&b"other"[..]));
+
+    let seen = snapshot_home_login(&port, "two", &fix.home, uid()).unwrap();
+    assert!(read.written_since(&seen).is_empty());
+    std::fs::write(opencode.join("first"), "rotated").unwrap();
+    let after = read_home_login(&port, "two", &fix.home, uid())
+        .unwrap()
+        .unwrap();
+    let changed: Vec<_> = after
+        .written_since(&seen)
+        .iter()
+        .map(|(name, _)| name)
+        .collect();
+    assert_eq!(changed, ["first"]);
+}
+
+#[test]
+fn nested_login_folder_rollback_cleans_only_newly_created_dirs() {
+    let fix = Fixture::new();
+    fix.put(".src/first", SECRET);
+    fix.put(".src/second", "other");
+    let port = nested_port();
+    let login = stage(&fix, &port, ".src").unwrap();
+
+    write(&fix, &login).unwrap().rollback();
+    assert_eq!(std::fs::read_dir(&fix.home).unwrap().count(), 0);
+
+    let mut failing = stage(&fix, &port, ".src").unwrap();
+    let long: &'static str = "x".repeat(250).leak();
+    failing.files = LoginFiles::new(vec![
+        ("first", SECRET.as_bytes().to_vec().into()),
+        (long, SECRET.as_bytes().to_vec().into()),
+    ]);
+    assert!(refusal(write(&fix, &failing)).contains("cannot stage"));
+    assert_eq!(std::fs::read_dir(&fix.home).unwrap().count(), 0);
+
+    let xdg = fix.home.join(".xdg");
+    std::fs::create_dir(&xdg).unwrap();
+    chmod(&xdg, 0o700);
+    write(&fix, &login).unwrap().rollback();
+    assert!(xdg.is_dir());
+    assert_eq!(std::fs::read_dir(&xdg).unwrap().count(), 0);
+    assert!(!xdg.join("data").exists());
+    assert!(!xdg.join("data/opencode").exists());
+
+    let written = write(&fix, &login).unwrap();
+    let opencode = xdg.join("data/opencode");
+    std::fs::rename(&opencode, xdg.join("data/moved")).unwrap();
+    std::fs::create_dir(&opencode).unwrap();
+    written.rollback();
+    assert!(opencode.is_dir());
+    assert!(xdg.join("data").is_dir());
+}
+
+#[test]
+fn nested_login_folder_refuses_open_or_linked_intermediate_dir() {
+    let fix = Fixture::new();
+    fix.put(".src/first", SECRET);
+    let port = nested_port();
+    let login = stage(&fix, &port, ".src").unwrap();
+
+    let xdg = fix.home.join(".xdg");
+    let data = xdg.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    chmod(&xdg, 0o700);
+    chmod(&data, 0o755);
+    assert!(refusal(write(&fix, &login)).contains("data must be private"));
+    assert_eq!(mode(&data), 0o755);
+    assert!(!data.join("opencode").exists());
+
+    std::fs::remove_dir(&data).unwrap();
+    let elsewhere = fix.put("elsewhere/file", "x");
+    symlink(elsewhere.parent().unwrap(), &data).unwrap();
+    assert!(refusal(write(&fix, &login)).contains("data must not be a symlink"));
+    assert!(data.is_symlink());
+}
+
+#[test]
+fn rollback_verifies_created_folder_identity_and_leaves_swapped_or_unverified_dirs() {
+    let fix = Fixture::new();
+    fix.put(".src/first", SECRET);
+    fix.put(".src/second", "other");
+    let port = nested_port();
+    let login = stage(&fix, &port, ".src").unwrap();
+
+    write(&fix, &login).unwrap().rollback();
+    assert_eq!(std::fs::read_dir(&fix.home).unwrap().count(), 0);
+
+    let written = write(&fix, &login).unwrap();
+    let xdg = fix.home.join(".xdg");
+    let data = xdg.join("data");
+    let opencode = data.join("opencode");
+    let moved_aside = fix.user.join("moved-opencode");
+    std::fs::rename(&opencode, &moved_aside).unwrap();
+    std::fs::create_dir(&opencode).unwrap();
+    chmod(&opencode, 0o700);
+    written.rollback();
+    assert!(opencode.is_dir(), "replaced directory must not be unlinked");
+    assert!(data.is_dir());
+    assert!(xdg.is_dir());
+
+    std::fs::remove_dir_all(&xdg).unwrap();
+    let unverified = fix.home.join("unverified");
+    std::fs::create_dir(&unverified).unwrap();
+    let home = CheckedDir::open_exact(&fix.home, uid(), FolderRule::OwnedByUser).unwrap();
+    WrittenLogin::with_unverified_created_folder(home, "unverified").rollback();
+    assert!(
+        unverified.is_dir(),
+        "unverified directory without EntryId must not be unlinked"
+    );
 }

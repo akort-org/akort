@@ -33,6 +33,8 @@ pub(crate) const CODE_USED: &str =
 pub(crate) const ALREADY_ENDED: &str = "This sign-in has already ended. Start again.";
 
 pub(crate) const NO_LINK: &str = "The sign-in printed too much text without a sign-in link.";
+pub(crate) const NO_SIGN_IN_LINK: &str = "The sign-in ended without showing a sign-in link.";
+pub(crate) const READ_FAILED: &str = "reading the sign-in output failed";
 pub(crate) const NOTHING_SAVED: &str = "The sign-in finished but saved no login for this account.";
 
 pub(crate) const REPLACED: &str = "A newer sign-in for this account took its place.";
@@ -64,12 +66,20 @@ impl Starter {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LoginFlow {
+    PasteCode(&'static [&'static str]),
+    OpenPrintedUrl(&'static [&'static str]),
+    Background,
+}
+
 enum State {
     Starting,
     AwaitingCode {
         link: Zeroizing<String>,
         code: oneshot::Sender<Zeroizing<Vec<u8>>>,
     },
+    AwaitingBrowser,
     Finishing,
     /// A newer sign-in of its starter waits until this one has ended.
     Replaced,
@@ -78,11 +88,17 @@ enum State {
     TakesNoCode,
 }
 
+struct SessionState {
+    state: State,
+    takes_code: bool,
+    link_opened: bool,
+}
+
 struct Session {
     id: String,
     /// The account a named sign-in will add, or the one that signs in again.
     account_id: Option<String>,
-    state: Mutex<State>,
+    inner: Mutex<SessionState>,
     changed: Notify,
 }
 
@@ -95,7 +111,7 @@ impl Session {
         loop {
             let mut changed = std::pin::pin!(self.changed.notified());
             changed.as_mut().enable();
-            if wanted(&self.state.lock()) {
+            if wanted(&self.inner.lock().state) {
                 return;
             }
             changed.await;
@@ -112,7 +128,7 @@ pub(crate) struct LoginCode {
 }
 
 impl LoginCode {
-    /// For a session that was just claimed; it takes no code until `link_hosts` confirms that. An ended one is forgotten once `LocalLogins` no longer keeps its session.
+    /// For a session that was just claimed; it stays untracked until `begin` confirms its style.
     pub(crate) fn open(
         dir_key: &Path,
         actor: &Actor,
@@ -124,13 +140,20 @@ impl LoginCode {
         let session = Arc::new(Session {
             id: session_id.to_owned(),
             account_id: account_id.map(str::to_owned),
-            state: Mutex::new(State::TakesNoCode),
+            inner: Mutex::new(SessionState {
+                state: State::TakesNoCode,
+                takes_code: false,
+                link_opened: false,
+            }),
             changed: Notify::new(),
         });
         let mut entries = ENTRIES.lock();
         let logins = local_logins().0.lock();
         entries.retain(|starter, session| {
-            let over = matches!(*session.state.lock(), State::Ended | State::TakesNoCode);
+            let over = matches!(
+                session.inner.lock().state,
+                State::Ended | State::TakesNoCode
+            );
             let key = (starter.dir_key.clone(), session.id.clone());
             !over || logins.statuses.contains_key(&key)
         });
@@ -139,23 +162,97 @@ impl LoginCode {
         Self { session, shutdown }
     }
 
-    /// The hosts the link may be on; `None` for a sign-in that takes no code, which then answers like an unknown one.
-    pub(crate) fn link_hosts(&self, style: Option<LoginStyle>) -> Option<&'static [&'static str]> {
-        match style {
+    /// Confirms the provider's login style and transitions an unstarted session into its tracked state.
+    pub(crate) fn begin(&self, style: Option<LoginStyle>) -> LoginFlow {
+        let mut inner = self.session.inner.lock();
+        let (flow, changed) = match style {
             Some(LoginStyle::PasteCode { url_hosts }) => {
-                let mut state = self.session.state.lock();
-                if matches!(*state, State::TakesNoCode) {
-                    *state = State::Starting;
-                }
-                Some(url_hosts)
+                let changed = if matches!(inner.state, State::TakesNoCode) {
+                    inner.state = State::Starting;
+                    inner.takes_code = true;
+                    true
+                } else {
+                    false
+                };
+                (LoginFlow::PasteCode(url_hosts), changed)
             }
-            Some(LoginStyle::OpensBrowser) | None => None,
+            Some(LoginStyle::OpensPrintedUrl { url_hosts }) => {
+                let changed = if matches!(inner.state, State::TakesNoCode | State::Starting) {
+                    inner.state = State::AwaitingBrowser;
+                    inner.takes_code = false;
+                    true
+                } else {
+                    false
+                };
+                (LoginFlow::OpenPrintedUrl(url_hosts), changed)
+            }
+            Some(LoginStyle::OpensBrowser) | None => {
+                let changed = if matches!(inner.state, State::Starting | State::AwaitingBrowser) {
+                    inner.state = State::TakesNoCode;
+                    inner.takes_code = false;
+                    true
+                } else {
+                    false
+                };
+                (LoginFlow::Background, changed)
+            }
+        };
+        drop(inner);
+        if changed {
+            self.session.changed.notify_waiters();
+        }
+        flow
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn link_hosts(&self, style: Option<LoginStyle>) -> Option<&'static [&'static str]> {
+        match self.begin(style) {
+            LoginFlow::PasteCode(hosts) => Some(hosts),
+            LoginFlow::OpenPrintedUrl(_) | LoginFlow::Background => None,
         }
     }
 
-    /// Whether this is known to be a sign-in with a pasted code.
+    #[cfg(all(test, unix))]
     pub(crate) fn takes_code(&self) -> bool {
-        !matches!(*self.session.state.lock(), State::TakesNoCode)
+        self.session.inner.lock().takes_code
+    }
+
+    /// Whether this sign-in tracks concurrency, replacement, shutdown drain, and receipt settlement.
+    pub(crate) fn tracks_lifecycle(&self) -> bool {
+        !matches!(self.session.inner.lock().state, State::TakesNoCode)
+    }
+
+    /// Whether an allowed printed sign-in link was opened during this session.
+    pub(crate) fn link_opened(&self) -> bool {
+        self.session.inner.lock().link_opened
+    }
+
+    /// Opens the first allowed printed sign-in link and drains stdout; aborts on replacement or shutdown.
+    pub(crate) async fn talk_printed_url(
+        &self,
+        hosts: &'static [&'static str],
+        from: impl AsyncRead + Unpin,
+        open: impl FnOnce(&str) -> Result<(), &'static str>,
+    ) -> Result<(), &'static str> {
+        let replaced = self
+            .session
+            .reaches(|state| matches!(state, State::Replaced));
+        let mut shutdown = self.shutdown.clone();
+        let talk = async {
+            open_printed_link(hosts, from, |url| {
+                open(url)?;
+                self.session.inner.lock().link_opened = true;
+                Ok(())
+            })
+            .await?;
+            std::future::pending().await
+        };
+        tokio::select! {
+            biased;
+            () = replaced => Err(REPLACED),
+            _ = shutdown.wait_for(|stop| *stop) => Err(STOPPED),
+            failed = talk => failed,
+        }
     }
 
     /// [`Self::converse`] until the CLI exits; an error as soon as a newer sign-in replaces this one or the daemon stops.
@@ -210,11 +307,11 @@ impl LoginCode {
         drop(search);
         let (code, pasted) = oneshot::channel();
         {
-            let mut state = self.session.state.lock();
-            if !matches!(*state, State::Starting) {
+            let mut inner = self.session.inner.lock();
+            if !matches!(inner.state, State::Starting) {
                 return Ok(());
             }
-            *state = State::AwaitingCode { link, code };
+            inner.state = State::AwaitingCode { link, code };
         }
         tracing::info!(%session_id, "the sign-in waits for a pasted code");
         let answer = async move {
@@ -231,11 +328,11 @@ impl LoginCode {
 
     /// The CLI is gone, so its link is of no more use. From here on nothing replaces the sign-in; an error when something did.
     pub(crate) fn finish(&self) -> Result<(), &'static str> {
-        let mut state = self.session.state.lock();
-        match *state {
+        let mut inner = self.session.inner.lock();
+        match inner.state {
             State::TakesNoCode => {}
             State::Replaced => return Err(REPLACED),
-            _ => *state = State::Finishing,
+            _ => inner.state = State::Finishing,
         }
         Ok(())
     }
@@ -248,16 +345,16 @@ impl Drop for LoginCode {
             let mut entries = ENTRIES.lock();
             entries.retain(|_, session| !Arc::ptr_eq(session, &self.session));
         }
-        let mut state = self.session.state.lock();
-        if !matches!(*state, State::TakesNoCode) {
-            *state = State::Ended;
+        let mut inner = self.session.inner.lock();
+        if !matches!(inner.state, State::TakesNoCode) {
+            inner.state = State::Ended;
         }
-        drop(state);
+        drop(inner);
         self.session.changed.notify_waiters();
     }
 }
 
-/// Whether a pasted-code sign-in for `account_id` still runs, of whomever.
+/// Whether a tracked sign-in for `account_id` still runs, of whomever.
 pub(crate) fn is_running(dir_key: &Path, account_id: &str) -> bool {
     let entries = ENTRIES.lock();
     let logins = local_logins().0.lock();
@@ -268,7 +365,7 @@ pub(crate) fn is_running(dir_key: &Path, account_id: &str) -> bool {
         };
         starter.dir_key == dir_key
             && session.account_id.as_deref() == Some(account_id)
-            && !matches!(*session.state.lock(), State::TakesNoCode)
+            && !matches!(session.inner.lock().state, State::TakesNoCode)
             && status().is_some_and(|status| status.outcome == LocalLoginOutcome::Running)
     })
 }
@@ -283,7 +380,7 @@ impl Outgoing {
     }
 }
 
-/// Waits until every pasted-code sign-in of the daemon at `dir_key` has ended, once its shutdown was signalled.
+/// Waits until every tracked sign-in of the daemon at `dir_key` has ended, once its shutdown was signalled.
 pub(crate) async fn drain(dir_key: &Path) {
     let running: Vec<_> = {
         let entries = ENTRIES.lock();
@@ -291,7 +388,10 @@ pub(crate) async fn drain(dir_key: &Path) {
             .iter()
             .filter(|(starter, _)| starter.dir_key == dir_key);
         here.filter(|(_, session)| {
-            !matches!(*session.state.lock(), State::Ended | State::TakesNoCode)
+            !matches!(
+                session.inner.lock().state,
+                State::Ended | State::TakesNoCode
+            )
         })
         .map(|(_, session)| Arc::clone(session))
         .collect()
@@ -309,7 +409,7 @@ pub(crate) async fn drain(dir_key: &Path) {
     }
 }
 
-/// Stops the sign-in that `actor` started for `account_id`, unless it has its code already. A code that comes later is refused.
+/// Stops the tracked sign-in that `actor` started for `account_id`, unless it is already finishing.
 pub(crate) fn replace(dir_key: &Path, actor: &Actor, account_id: &str) -> Option<Outgoing> {
     let entries = ENTRIES.lock();
     let mut same = entries.iter().filter_map(|(starter, session)| {
@@ -320,14 +420,17 @@ pub(crate) fn replace(dir_key: &Path, actor: &Actor, account_id: &str) -> Option
         .then_some(session)
     });
     let stop = |session: &&Arc<Session>| {
-        let mut state = session.state.lock();
-        let waits = matches!(*state, State::Starting | State::AwaitingCode { .. });
+        let mut inner = session.inner.lock();
+        let waits = matches!(
+            inner.state,
+            State::Starting | State::AwaitingCode { .. } | State::AwaitingBrowser
+        );
         if waits {
-            *state = State::Replaced;
+            inner.state = State::Replaced;
         }
         waits
     };
-    let leaving = |session: &&Arc<Session>| matches!(*session.state.lock(), State::Replaced);
+    let leaving = |session: &&Arc<Session>| matches!(session.inner.lock().state, State::Replaced);
     // One that is on its way out already only counts when no other one waits.
     let session = same.clone().find(stop).or_else(|| same.find(leaving))?;
     let session = Arc::clone(session);
@@ -343,6 +446,58 @@ async fn read(from: &mut (impl AsyncRead + Unpin), chunk: &mut [u8]) -> usize {
     })
 }
 
+/// Finds the first allowed sign-in link on `from`, opens it once via `open`, and drains stdout to EOF.
+pub(crate) async fn open_printed_link(
+    hosts: &'static [&'static str],
+    mut from: impl AsyncRead + Unpin,
+    open: impl FnOnce(&str) -> Result<(), &'static str>,
+) -> Result<(), &'static str> {
+    let mut chunk = Zeroizing::new(vec![0; READ_BYTES]);
+    let mut search = LinkSearch::new(hosts);
+    loop {
+        match from.read(&mut chunk).await {
+            Ok(0) => {
+                tracing::warn!(
+                    code = "login_link_missing",
+                    "the sign-in ended without showing a link"
+                );
+                return Err(NO_SIGN_IN_LINK);
+            }
+            Ok(read) => match search.push(&chunk[..read]) {
+                Searched::Nothing => {}
+                Searched::Link(url) => {
+                    let opened = open(&url);
+                    drop(url);
+                    drop(search);
+                    opened?;
+                    break;
+                }
+                Searched::Full => {
+                    tracing::warn!(
+                        code = "login_link_missing",
+                        "the sign-in printed too much without a link"
+                    );
+                    return Err(NO_LINK);
+                }
+            },
+            Err(error) => {
+                tracing::warn!(kind = ?error.kind(), "the output of a sign-in is not readable");
+                return Err(READ_FAILED);
+            }
+        }
+    }
+    loop {
+        match from.read(&mut chunk).await {
+            Ok(0) => return Ok(()),
+            Ok(_) => {}
+            Err(error) => {
+                tracing::warn!(kind = ?error.kind(), "the output of a sign-in is not readable");
+                return Err(READ_FAILED);
+            }
+        }
+    }
+}
+
 /// What the owner who started a sign-in learns about it; with a `code`, hands that to the waiting CLI. No refusal quotes the code.
 pub(crate) fn answer(
     dir_key: &Path,
@@ -355,10 +510,15 @@ pub(crate) fn answer(
     let starter = Starter::new(dir_key, actor, request_id);
     let session = ENTRIES.lock().get(&starter).cloned();
     let session = session.ok_or_else(|| Status::not_found(NOT_YOURS))?;
-    let mut state = session.state.lock();
+    let mut inner = session.inner.lock();
+    if !inner.takes_code {
+        return Err(Status::not_found(NOT_YOURS));
+    }
     let refused = Status::failed_precondition;
-    let (now, link) = match (&*state, code) {
-        (State::TakesNoCode, _) => return Err(Status::not_found(NOT_YOURS)),
+    let (now, link) = match (&inner.state, code) {
+        (State::TakesNoCode | State::AwaitingBrowser, _) => {
+            return Err(Status::not_found(NOT_YOURS));
+        }
         (State::Starting, None) => (Wire::Starting, String::new()),
         (State::AwaitingCode { link, .. }, None) => (Wire::AwaitingCode, link.to_string()),
         (State::Finishing | State::Replaced, None) => (Wire::Finishing, String::new()),
@@ -368,7 +528,7 @@ pub(crate) fn answer(
         (State::Replaced | State::Ended, Some(_)) => return Err(refused(ALREADY_ENDED)),
         (State::AwaitingCode { .. }, Some(text)) => {
             if let State::AwaitingCode { code, .. } =
-                std::mem::replace(&mut *state, State::Finishing)
+                std::mem::replace(&mut inner.state, State::Finishing)
             {
                 // Sized first: growing would leave a copy behind.
                 let mut line = Zeroizing::new(Vec::with_capacity(text.len() + 1));

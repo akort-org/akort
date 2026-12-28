@@ -169,9 +169,11 @@ fn the_table_groups_accounts_and_says_what_each_one_has_left(cx: &mut TestAppCon
         assert!(row.top() >= last, "{id} stands with its provider");
         last = row.bottom();
     }
+    let last = shell.bounds(format!("accounts-row-{ACCOUNT_STUDIO_GPU}"));
+    let empty_opencode = shell.bounds("accounts-provider-opencode");
     assert!(
-        !shell.has("accounts-provider-opencode"),
-        "it takes no accounts"
+        empty_opencode.top() >= last.bottom(),
+        "providers without accounts follow"
     );
     for cell in [
         "accounts-quota-codex-north:38% used",

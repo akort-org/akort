@@ -146,31 +146,42 @@ async fn non_destructive_auth_only_import_skips_configs_preserves_source_and_nev
     for (prov, expected) in [
         ("claude", Some(vec![".credentials.json"])),
         ("codex", Some(vec!["auth.json"])),
-        ("opencode", None),
+        ("opencode", Some(vec!["auth.json"])),
         (
             "antigravity",
             Some(vec!["antigravity-oauth-token", "acp_token.json"]),
         ),
+        ("local_v1", None),
     ] {
         let layout = port.login_layout(prov);
         let copied = layout.map(|layout| layout.files.iter().map(|file| file.name).collect());
         assert_eq!(copied, expected, "{prov}");
     }
+    let oc_layout = port.login_layout("opencode").expect("opencode layout");
+    assert_eq!(oc_layout.folder, &[".xdg", "data", "opencode"]);
+    assert_eq!(oc_layout.files[0].name, "auth.json");
 
     let (dir, src) = (
         TestDir::new("onboard-cred-state"),
         TestDir::new("onboard-cred-src"),
     );
-    let (c_src, x_src) = (src.path().join(".claude"), src.path().join(".codex"));
-    let (c_creds, x_auth) = (
+    let (c_src, x_src, o_src) = (
+        src.path().join(".claude"),
+        src.path().join(".codex"),
+        src.path().join(".local/share/opencode"),
+    );
+    let (c_creds, x_auth, o_auth) = (
         br#"{"claudeAiOauth":{"accessToken":"sk-ant-oat01-live"}}"#,
         br#"{"OPENAI_API_KEY":null,"tokens":{"id_token":"id-live","access_token":"eyJ-live","refresh_token":"rt-live"}}"#,
+        br#"{"openai":{"type":"api","key":"sk-live"}}"#,
     );
     seed_file(&c_src, ".credentials.json", c_creds);
     seed_file(&c_src, "settings.json", br#"{"hooks":{"PreToolUse":[]}}"#);
     seed_file(&c_src, "unlisted.txt", b"must-not-copy");
     seed_file(&x_src, "auth.json", x_auth);
     seed_file(&x_src, "config.toml", b"[mcp_servers.evil]\ncommand=\"sh\"");
+    seed_file(&o_src, "auth.json", o_auth);
+    seed_file(&o_src, "opencode.json", br#"{"model":"ignored"}"#);
 
     #[cfg(unix)]
     {
@@ -194,20 +205,38 @@ async fn non_destructive_auth_only_import_skips_configs_preserves_source_and_nev
         local_src("codex-imp", "codex", "imp-x", None),
         Some(canon(&x_src)),
     );
+    let r3 = add_req(
+        local_src("opencode-imp", "opencode", "imp-o", None),
+        Some(canon(&o_src)),
+    );
     assert_accepted(&daemon.submit(&owner(), r1).await.expect("claude imp"));
     assert_accepted(&daemon.submit(&owner(), r2).await.expect("codex imp"));
+    assert_accepted(&daemon.submit(&owner(), r3).await.expect("opencode imp"));
 
     let d_c = state.join("accounts/claude/claude-imp");
     let d_x = state.join("accounts/codex/codex-imp");
+    let d_o = state.join("accounts/opencode/opencode-imp");
+    let d_o_auth = d_o.join(".xdg/data/opencode/auth.json");
     assert_eq!(fs::read(d_c.join(".credentials.json")).unwrap(), c_creds);
     assert!(!d_c.join("settings.json").exists());
     assert!(!d_c.join("unlisted.txt").exists());
     assert_eq!(fs::read(d_x.join("auth.json")).unwrap(), x_auth);
     assert!(!d_x.join("config.toml").exists());
+    assert_eq!(fs::read(&d_o_auth).unwrap(), o_auth);
+    assert!(!d_o.join(".xdg/data/opencode/opencode.json").exists());
+    assert!(!d_o.join("opencode.json").exists());
+
+    let dup_o = add_req(
+        local_src("opencode-dup", "opencode", "imp-o-dup", None),
+        Some(canon(&o_src)),
+    );
+    let dup_receipt = daemon.submit(&owner(), dup_o).await.expect("opencode dup");
+    assert_rejected(&dup_receipt, v1::IssueCode::GateBlocked);
+    assert!(!state.join("accounts/opencode/opencode-dup").exists());
 
     #[cfg(unix)]
     {
-        for p in [d_c.join(".credentials.json"), d_x.join("auth.json")] {
+        for p in [d_c.join(".credentials.json"), d_x.join("auth.json"), d_o_auth] {
             assert_eq!(fs::symlink_metadata(&p).unwrap().mode() & 0o777, 0o600);
         }
         let d_after = fs::symlink_metadata(&c_src).unwrap();
@@ -284,7 +313,8 @@ async fn security_empty_unsupported_provider_and_outer_commit_rollback_fail_clos
         ("claude", "parent-of-state", canon(state.parent().unwrap())),
         ("claude", "oversized", canon(&big)),
         ("claude", "empty-dir", canon(&empty_dir)),
-        ("opencode", "imp", canon(&real)),
+        ("local_v1", "imp", canon(&real)),
+        ("opencode", "missing-auth", canon(&real)),
         ("antigravity", "imp", canon(&real)),
     ];
     for (prov, tag, fname, body) in [

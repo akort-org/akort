@@ -142,7 +142,7 @@ static PROVIDERS: [DemoProvider; 5] = [
         terminal_command: "opencode",
         letters: "Oc",
         rgb: [0x162B4D, 0x4B7BF5, 0x93C5FD],
-        hooks: NO_HOOKS,
+        hooks: CLI_ACCOUNT,
         held: None,
         turn_support: [S, S, P, S, S, P, P, P, S],
         turn_notes: &[(
@@ -331,6 +331,11 @@ pub(crate) fn login_scan(w: &World) -> v1::LocalLoginScan {
             &[".gemini", "antigravity-acp"],
             &[("email", "me@example.com")],
         ),
+        login(
+            "opencode",
+            &[".local", "share", "opencode"],
+            &[("key", "6:openai|3:api|1:k")],
+        ),
     ];
     let uncopyable = |provider: &str, source_path, reason: &str| v1::LocalLoginIssue {
         provider_key: provider.to_owned(),
@@ -351,11 +356,6 @@ pub(crate) fn login_scan(w: &World) -> v1::LocalLoginScan {
             None => logins.push(login),
         }
     }
-    issues.push(uncopyable(
-        "opencode",
-        below_home(&[".local", "share", "opencode"]),
-        "OpenCode logins only work inside OpenCode for now",
-    ));
     v1::LocalLoginScan { logins, issues }
 }
 
@@ -490,7 +490,7 @@ mod tests {
     #[tokio::test]
     async fn found_logins_have_derived_keys_that_no_seeded_account_uses() {
         let (client, controls) = ShadowBackend::atlas();
-        for harness in [HARNESS_CLAUDE, HARNESS_CODEX, "antigravity"] {
+        for harness in [HARNESS_CLAUDE, HARNESS_CODEX, "antigravity", "opencode"] {
             controls.seed_account_homes(harness);
         }
         let listed = page(&client, 0, "", true).await;
@@ -498,7 +498,7 @@ mod tests {
         let seeded: BTreeSet<_> = listed.rows.iter().map(|s| &s.upstream_identity).collect();
         let logins = listed.local_logins.expect("scan").logins;
         let providers: Vec<_> = logins.iter().map(|l| l.provider_key.as_str()).collect();
-        assert_eq!(providers, ["claude", "codex", "antigravity"]);
+        assert_eq!(providers, ["claude", "codex", "antigravity", "opencode"]);
         assert!(ACCOUNTS_ROOT.starts_with(HOME));
         for login in &logins {
             assert!(login.source_path.starts_with(HOME));
@@ -526,17 +526,21 @@ mod tests {
                 .expect(provider);
             assert_eq!(receipt.phase, Some(v1::ReceiptPhase::Completed as i32));
         }
-        assert_eq!(page(&client, 0, "", false).await.rows.len(), 3);
+        assert_eq!(page(&client, 0, "", false).await.rows.len(), 4);
     }
 
     #[tokio::test]
     async fn providers_without_a_browser_login_refuse_a_named_sign_in() {
         let (client, _controls) = ShadowBackend::atlas();
-        for provider in ["opencode", "local_v1"] {
+        for provider in ["local_v1"] {
             let receipt = sign_in(&client, provider, "Work").await;
             let code = receipt.issue.and_then(|issue| issue.code);
             assert_eq!(code, Some(v1::IssueCode::Unsupported as i32), "{provider}");
         }
         assert!(page(&client, 0, "", false).await.rows.is_empty());
+
+        let opencode = sign_in(&client, "opencode", "Work").await;
+        assert!(opencode.issue.is_none(), "{opencode:?}");
+        assert_eq!(opencode.phase, Some(v1::ReceiptPhase::Accepted as i32));
     }
 }

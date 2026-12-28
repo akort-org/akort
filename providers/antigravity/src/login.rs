@@ -50,7 +50,7 @@ pub(crate) const TRACES: &[UncopyableTrace] = &[
 ];
 
 pub(crate) static LAYOUT: LoginLayout = LoginLayout {
-    folder: Some(APP_DATA),
+    folder: &[APP_DATA],
     files: &[
         LoginFile {
             name: OAUTH_FILE,

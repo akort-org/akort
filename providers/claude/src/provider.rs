@@ -51,7 +51,7 @@ pub static META: ProviderMeta = ProviderMeta {
 };
 
 static LAYOUT: LoginLayout = LoginLayout {
-    folder: None,
+    folder: &[],
     files: &[LoginFile {
         name: LOGIN_FILE,
         max_bytes: 1024 * 1024,

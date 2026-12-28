@@ -46,6 +46,8 @@ mod unix {
     use super::super::{bad_import, plain_absolute};
     use super::{AccountError, FoundLogin, Path};
 
+    static WRITE_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     struct EntryId {
         dev: u64,
@@ -61,58 +63,118 @@ mod unix {
         }
     }
 
+    #[derive(Debug, Clone, Copy)]
+    struct CreatedFolder {
+        depth: usize,
+        name: &'static str,
+        id: Option<EntryId>,
+    }
+
     /// What one [`write_login`] created, removable until the account is stored.
     #[derive(Debug)]
     #[must_use = "a refused add must roll this back"]
     pub struct WrittenLogin {
         home: CheckedDir,
-        /// `None`: the files lie in the home itself.
-        folder: Option<CheckedDir>,
-        created_folder: Option<&'static str>,
+        /// Nested layout folders in depth order; empty means the files lie in the home itself.
+        folders: Vec<CheckedDir>,
+        created_folders: Vec<CreatedFolder>,
         files: Vec<(String, EntryId)>,
     }
 
     impl WrittenLogin {
+        #[cfg(test)]
+        pub(in super::super) fn with_unverified_created_folder(
+            home: CheckedDir,
+            name: &'static str,
+        ) -> Self {
+            Self {
+                home,
+                folders: Vec::new(),
+                created_folders: vec![CreatedFolder {
+                    depth: 0,
+                    name,
+                    id: None,
+                }],
+                files: Vec::new(),
+            }
+        }
+
+        fn dir_at(&self, depth: usize) -> &CheckedDir {
+            match depth.checked_sub(1) {
+                Some(index) => &self.folders[index],
+                None => &self.home,
+            }
+        }
+
         fn target(&self) -> &CheckedDir {
-            self.folder.as_ref().unwrap_or(&self.home)
+            self.folders.last().unwrap_or(&self.home)
         }
 
-        /// Removes the files, then the folder if this call made it; an entry replaced since then is left and logged.
+        /// Removes the files, then any folders this call made (deepest first); an entry replaced or unverified since then is left and logged.
         pub fn rollback(self) {
+            let _guard = WRITE_LOCK.lock();
+            self.rollback_inner();
+        }
+
+        fn rollback_inner(self) {
             for (name, id) in self.files.iter().rev() {
-                remove(self.target(), name, Some(*id), AtFlags::empty());
+                remove(self.target(), name, *id, AtFlags::empty());
             }
-            if let Some(name) = self.created_folder {
-                let id = self
-                    .folder
-                    .as_ref()
-                    .and_then(|folder| folder.metadata().ok())
-                    .map(|meta| EntryId::from(&meta));
-                remove(&self.home, name, id, AtFlags::REMOVEDIR);
+            for created in self.created_folders.iter().rev() {
+                let parent = self.dir_at(created.depth);
+                let Some(id) = created.id else {
+                    tracing::warn!(
+                        code = "login_rollback_incomplete",
+                        path = %parent.path().join(created.name).display(),
+                        "created directory identity could not be verified, leaving it in place"
+                    );
+                    continue;
+                };
+                remove(parent, created.name, id, AtFlags::REMOVEDIR);
             }
         }
 
-        fn open_folder(&mut self, name: &'static str) -> Result<(), AccountError> {
-            let path = Path::new(name);
-            single_name(path).map_err(bad_import)?;
-            match rustix::fs::mkdirat(self.home.file(), path, Mode::RWXU) {
-                Ok(()) => self.created_folder = Some(name),
-                Err(Errno::EXIST) => {}
-                Err(error) => return Err(bad_import(format!("cannot create {name}: {error}"))),
+        fn open_folders(&mut self, components: &[&'static str]) -> Result<(), AccountError> {
+            for &name in components {
+                let path = Path::new(name);
+                single_name(path).map_err(bad_import)?;
+                let depth = self.folders.len();
+                let created =
+                    match rustix::fs::mkdirat(self.dir_at(depth).file(), path, Mode::RWXU) {
+                        Ok(()) => {
+                            self.created_folders.push(CreatedFolder {
+                                depth,
+                                name,
+                                id: None,
+                            });
+                            true
+                        }
+                        Err(Errno::EXIST) => false,
+                        Err(error) => {
+                            return Err(bad_import(format!("cannot create {name}: {error}")));
+                        }
+                    };
+                let folder = self
+                    .dir_at(depth)
+                    .open_child(path)
+                    .map_err(bad_import)?
+                    .ok_or_else(|| bad_import(format!("{name} vanished while it was opened")))?;
+                if created && let Some(entry) = self.created_folders.last_mut() {
+                    entry.id = folder.metadata().ok().map(|meta| EntryId::from(&meta));
+                }
+                self.folders.push(folder);
+                let folder = self.folders.last().expect("folder was just pushed");
+                if created {
+                    rustix::fs::fchmod(folder.file(), Mode::RWXU)
+                        .map_err(|e| bad_import(format!("cannot make {name} private: {e}")))?;
+                }
+                if !private_folder(folder) {
+                    return Err(bad_import(format!(
+                        "{name} must be private to its owner (0700)"
+                    )));
+                }
             }
-            let folder = self
-                .home
-                .open_child(path)
-                .map_err(bad_import)?
-                .ok_or_else(|| bad_import(format!("{name} vanished while it was opened")))?;
-            let folder = self.folder.insert(folder);
-            if self.created_folder.is_some() {
-                rustix::fs::fchmod(folder.file(), Mode::RWXU)
-                    .map_err(|e| bad_import(format!("cannot make {name} private: {e}")))?;
-            }
-            private_folder(folder)
-                .then_some(())
-                .ok_or_else(|| bad_import(format!("{name} must be private to its owner (0700)")))
+            Ok(())
         }
 
         fn write_file(&mut self, name: &'static str, bytes: &[u8]) -> Result<(), AccountError> {
@@ -130,7 +192,12 @@ mod unix {
             let id = match file.metadata() {
                 Ok(meta) => EntryId::from(&meta),
                 Err(error) => {
-                    remove(self.target(), &temp, None, AtFlags::empty());
+                    tracing::warn!(
+                        code = "login_rollback_incomplete",
+                        path = %self.target().path().join(&temp).display(),
+                        %error,
+                        "staged login file identity could not be verified, leaving it in place"
+                    );
                     return Err(failed("stage", &error));
                 }
             };
@@ -153,9 +220,7 @@ mod unix {
         }
 
         fn write_all(&mut self, login: &FoundLogin) -> Result<(), AccountError> {
-            if let Some(name) = login.layout.folder {
-                self.open_folder(name)?;
-            }
+            self.open_folders(login.layout.folder)?;
             for (name, _) in login.files.iter() {
                 single_name(Path::new(name)).map_err(bad_import)?;
                 match rustix::fs::statat(self.target().file(), name, AtFlags::SYMLINK_NOFOLLOW) {
@@ -171,7 +236,7 @@ mod unix {
             for (name, bytes) in login.files.iter() {
                 self.write_file(name, bytes)?;
             }
-            for folder in self.folder.iter().chain([&self.home]) {
+            for folder in self.folders.iter().rev().chain([&self.home]) {
                 rustix::fs::fsync(folder.file())
                     .map_err(|e| bad_import(format!("cannot sync isolated home: {e}")))?;
             }
@@ -190,9 +255,9 @@ mod unix {
         folder.metadata().is_ok_and(|meta| meta.mode() & 0o077 == 0)
     }
 
-    /// With no `id` the entry was made a moment ago and could not be examined.
+    /// Only unlinks `name` when `statat` proves its `(dev, ino)` still matches `id`.
     #[allow(clippy::unnecessary_cast)]
-    fn remove(dir: &CheckedDir, name: &str, id: Option<EntryId>, flags: AtFlags) {
+    fn remove(dir: &CheckedDir, name: &str, id: EntryId, flags: AtFlags) {
         let same = match rustix::fs::statat(dir.file(), name, AtFlags::SYMLINK_NOFOLLOW) {
             Err(Errno::NOENT) => return,
             Err(error) => Err(error),
@@ -201,7 +266,7 @@ mod unix {
                     dev: stat.st_dev as u64,
                     ino: stat.st_ino as u64,
                 };
-                Ok(id.is_none_or(|id| id == found))
+                Ok(id == found)
             }
         };
         let path = dir.path().join(name);
@@ -262,14 +327,15 @@ mod unix {
     ) -> Result<WrittenLogin, AccountError> {
         let mut written = WrittenLogin {
             home: open_home(state_dir, home, uid)?,
-            folder: None,
-            created_folder: None,
+            folders: Vec::new(),
+            created_folders: Vec::new(),
             files: Vec::new(),
         };
+        let _guard = WRITE_LOCK.lock();
         match written.write_all(login) {
             Ok(()) => Ok(written),
             Err(error) => {
-                written.rollback();
+                written.rollback_inner();
                 Err(error)
             }
         }

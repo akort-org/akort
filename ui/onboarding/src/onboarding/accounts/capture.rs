@@ -1,8 +1,6 @@
 //! What the capture harness shows on Step 01. Everything is made up and only the demo host gets it.
 
-use akort_client::shadow::atlas::{
-    HARNESS_CLAUDE as CLAUDE, HARNESS_CODEX as CODEX, HARNESS_OPENCODE,
-};
+use akort_client::shadow::atlas::{HARNESS_CLAUDE as CLAUDE, HARNESS_CODEX as CODEX};
 use akort_client::v1;
 use gpui::Context;
 
@@ -48,9 +46,10 @@ pub(super) fn fill(
         OnboardingCapture::Checking | OnboardingCapture::None => Vec::new(),
         OnboardingCapture::Many => {
             step.issues = vec![v1::LocalLoginIssue {
-                provider_key: HARNESS_OPENCODE.to_owned(),
-                source_path: "/home/me/.local/share/opencode".to_owned(),
-                reason: "OpenCode logins only work inside OpenCode for now".to_owned(),
+                provider_key: "antigravity".to_owned(),
+                source_path: "/home/me/.gemini/antigravity-acp".to_owned(),
+                reason: "this computer cannot keep it apart from the login in its keyring"
+                    .to_owned(),
                 uncopyable: true,
             }];
             many(session)

@@ -11,10 +11,10 @@ pub struct LoginFile {
     pub max_bytes: usize,
 }
 
-/// `folder` is one component under the account home, made 0700; `None` uses the home itself.
+/// Path components under the account home, each made 0700; empty (`&[]`) uses the home itself.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoginLayout {
-    pub folder: Option<&'static str>,
+    pub folder: &'static [&'static str],
     pub files: &'static [LoginFile],
 }
 
@@ -96,6 +96,8 @@ pub enum LoginStyle {
     OpensBrowser,
     /// The CLI prints a link on one of `url_hosts` and reads one pasted code.
     PasteCode { url_hosts: &'static [&'static str] },
+    /// The CLI prints a sign-in link on one of `url_hosts` to stdout and finishes once approved in the browser (no pasted code).
+    OpensPrintedUrl { url_hosts: &'static [&'static str] },
 }
 
 /// The official CLI a local login runs, in its isolated home.

@@ -192,7 +192,7 @@ pub fn read_home_login(
     let home = plain_absolute(home, "home_path")?;
     let read = || {
         let home = CheckedDir::open_exact(&home, uid, FolderRule::OwnedByUser)?;
-        match home.open_below(layout.folder.as_slice())? {
+        match home.open_below(layout.folder)? {
             Some(folder) => FoundLogin::read(provider, layout, folder, &mut { usize::MAX }),
             None => Ok(None),
         }

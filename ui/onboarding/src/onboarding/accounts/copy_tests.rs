@@ -17,6 +17,18 @@ struct Case {
     end: SearchEnd,
 }
 
+fn hookless() -> v1::ProviderDescriptor {
+    let mut provider = descriptor("nohooks", "NoHooks");
+    provider.hooks = None;
+    provider
+}
+
+fn with_hookless() -> akort_client::StoreSnapshot {
+    let mut providers = demo_five();
+    providers.push(hookless());
+    listing(providers)
+}
+
 fn uncopyable(provider: &str) -> v1::LocalLoginIssue {
     v1::LocalLoginIssue {
         provider_key: provider.to_owned(),
@@ -79,7 +91,7 @@ fn failed(failure: AccountCopyFailure) -> AccountCopyState {
 fn checking_shows_nothing_to_press() {
     let mut case = Case::new(Vec::new());
     case.checking = true;
-    let view = case.view_with(&["opencode"]);
+    let view = case.view_with(&["nohooks"]);
     assert_eq!(view.stage, Stage::Checking);
     assert_eq!(view.title, "Looking for accounts on this computer");
     assert_eq!(view.button.kind, ButtonKind::Off);
@@ -89,7 +101,8 @@ fn checking_shows_nothing_to_press() {
 #[test]
 fn found_accounts_are_one_click_away() {
     let mut case = Case::new(found_two());
-    let view = case.view_with(&["opencode", "antigravity"]);
+    case.saved = with_hookless();
+    let view = case.view_with(&["nohooks", "antigravity"]);
     assert_eq!(view.stage, Stage::Found);
     assert_eq!(view.title, "Akort found 2 accounts on this computer");
     assert_eq!(
@@ -101,7 +114,7 @@ fn found_accounts_are_one_click_away() {
     assert_eq!(
         view.notes,
         [
-            "OpenCode and Antigravity are signed in here too. Akort cannot copy those logins yet: it is kept elsewhere."
+            "NoHooks and Antigravity are signed in here too. Akort cannot copy those logins yet: it is kept elsewhere."
         ]
     );
     assert_eq!(view.footer, "Change this any time in Settings, Accounts.");
@@ -126,11 +139,11 @@ fn found_accounts_are_one_click_away() {
     );
 
     case.found.truncate(1);
-    let view = case.view_with(&["opencode"]);
+    let view = case.view_with(&["nohooks"]);
     assert_eq!(view.title, "Akort found 1 account on this computer");
     assert_eq!(
         view.notes,
-        ["OpenCode is signed in here too. Akort cannot copy that login yet: it is kept elsewhere."]
+        ["NoHooks is signed in here too. Akort cannot copy that login yet: it is kept elsewhere."]
     );
 }
 
@@ -246,14 +259,15 @@ fn accounts_of_an_earlier_visit_are_ready() {
 #[test]
 fn nothing_found_offers_the_sign_in() {
     let mut case = Case::new(Vec::new());
-    let view = case.view_with(&["opencode"]);
+    case.saved = with_hookless();
+    let view = case.view_with(&["nohooks"]);
     assert_eq!(view.stage, Stage::Empty);
     assert!(view.is_sign_in_only());
     assert_eq!(view.title, "Connect your first account");
     assert_eq!(button(&view), ("Continue without one", ButtonKind::Quiet));
     assert_eq!(
         view.notes,
-        ["OpenCode is signed in here. Akort cannot copy that login yet: it is kept elsewhere."]
+        ["NoHooks is signed in here. Akort cannot copy that login yet: it is kept elsewhere."]
     );
     assert_eq!(
         view.footer,
@@ -280,19 +294,20 @@ fn nothing_found_offers_the_sign_in() {
 #[test]
 fn an_open_sign_in_never_holds_the_button() {
     let mut case = Case::new(found_two());
+    case.saved = with_hookless();
     case.sign_ins = vec![sign_in(
         "codex-client",
         "Client work",
         NamedSignInPhase::Open,
     )];
-    let view = case.view_with(&["opencode"]);
+    let view = case.view_with(&["nohooks"]);
     assert_eq!(button(&view), ("Use 2 accounts", ButtonKind::Primary));
     assert_eq!(view.title, "Akort found 2 accounts on this computer");
     assert_eq!(
         view.notes,
         [
             "You do not have to wait. Client work appears in Settings, Accounts once it is signed in.",
-            "OpenCode is signed in here too. Akort cannot copy that login yet: it is kept elsewhere.",
+            "NoHooks is signed in here too. Akort cannot copy that login yet: it is kept elsewhere.",
         ]
     );
     let (title, detail) = row_text(&view.rows[2]);
@@ -339,7 +354,7 @@ fn no_text_uses_a_word_from_the_inside() {
     one_failed.batch = batch(&[("found-codex", failed(AccountCopyFailure::NoLogin))]);
     cases.push(one_failed);
     for case in &cases {
-        let view = case.view_with(&["opencode"]);
+        let view = case.view_with(&["nohooks"]);
         let rows = view.rows.iter().map(row_text);
         said.extend(rows.flat_map(|(title, detail)| [title, detail]));
         said.extend([view.summary(), view.title, view.subtitle, view.footer]);
@@ -378,15 +393,17 @@ fn every_problem_of_the_search_has_its_own_line() {
     ];
     let mut other = uncopyable("antigravity");
     other.reason = "no safe place for it".to_owned();
-    case.issues.extend([uncopyable("opencode"), other]);
+    case.issues.extend([uncopyable("nohooks"), other]);
+    let mut providers = demo_five();
+    providers.push(hookless());
     case.saved.provider_listing = ProviderListing::Ready {
-        providers: demo_five().into(),
+        providers: providers.into(),
         dropped: 1,
     };
     assert_eq!(
         case.view().notes,
         [
-            "OpenCode is signed in here too. Akort cannot copy that login yet: it is kept elsewhere.",
+            "NoHooks is signed in here too. Akort cannot copy that login yet: it is kept elsewhere.",
             "Antigravity is signed in here too. Akort cannot copy that login yet: no safe place for it.",
             "Akort could not check Codex in ~/.codex completely: auth.json belongs to another user.",
             "Akort could not check this computer completely: 8 more problems are not listed.",
@@ -489,10 +506,10 @@ fn a_provider_nobody_has_heard_of_reads_like_the_others() {
     case.saved = listing(five);
     let view = case.view();
     let keys: Vec<&str> = view.sign_ins.iter().map(|p| &*p.key).collect();
-    assert_eq!(keys, ["claude", "sixth", "codex", "antigravity"]);
+    assert_eq!(keys, ["claude", "sixth", "codex", "antigravity", "opencode"]);
     assert_eq!(
         command_text(&view.commands),
-        "the claude, sixth, codex or antigravity command"
+        "the claude, sixth, codex, antigravity or opencode command"
     );
     assert_eq!(command_text(&[]), "the provider's own command");
     assert_eq!(command_text(&view.commands[..1]), "the claude command");

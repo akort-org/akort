@@ -358,9 +358,30 @@ fn rows_follow_the_hosts_order_and_unlisted_providers_come_last_by_key() {
 #[test]
 fn a_login_the_host_cannot_copy_is_no_row() {
     let mut found = found_two();
-    found[1].login.provider = "opencode".into();
-    let rows = account_rows(&found, &AccountsBatch::default(), &[], &accounts(&[]));
+    let nohooks = login("nohooks", "nohooks-acct:1");
+    found[1] = FoundLogin::new(found_row_id(&nohooks.provider), nohooks);
+    let mut providers = demo_five();
+    providers.push(v1::ProviderDescriptor {
+        provider_key: "nohooks".to_owned(),
+        harness_key: "nohooks".to_owned(),
+        label: "NoHooks".to_owned(),
+        account_label: "NoHooks".to_owned(),
+        hooks: None,
+        ..Default::default()
+    });
+    let rows = account_rows(&found, &AccountsBatch::default(), &[], &listing(providers));
     assert_eq!(shown(&rows), [("found-claude", &ready(true))]);
+
+    let opencode = login("opencode", "opencode-key:1");
+    found[1] = FoundLogin::new(found_row_id(&opencode.provider), opencode);
+    let rows = account_rows(&found, &AccountsBatch::default(), &[], &accounts(&[]));
+    assert_eq!(
+        shown(&rows),
+        [
+            ("found-claude", &ready(true)),
+            ("found-opencode", &ready(true)),
+        ]
+    );
 }
 
 #[test]

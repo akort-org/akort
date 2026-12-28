@@ -52,10 +52,41 @@ pub(super) type ParentEnv<'a> = &'a dyn Fn(&str) -> Option<OsString>;
 pub type LoginEnv = Vec<(&'static str, OsString)>;
 
 #[doc(hidden)]
-pub fn make_login_dirs(home: &Path) -> std::io::Result<()> {
-    LOGIN_XDG_DIRS
-        .iter()
-        .try_for_each(|(_, dir)| std::fs::create_dir_all(home.join(dir)))
+pub fn make_login_dirs(home: &Path, layout_folder: &[&str]) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::ffi::OsStr;
+
+        use crate::containment::{DirChainMode, open_private_dir_chain};
+
+        for (_, dir) in LOGIN_XDG_DIRS {
+            let parts: Vec<&OsStr> = Path::new(dir)
+                .components()
+                .map(|part| part.as_os_str())
+                .collect();
+            open_private_dir_chain(home, &parts, DirChainMode::CreateStrictPrivate)
+                .map_err(|error| std::io::Error::other(error.to_string()))?;
+        }
+        if !layout_folder.is_empty() {
+            let parts: Vec<&OsStr> = layout_folder.iter().map(OsStr::new).collect();
+            open_private_dir_chain(home, &parts, DirChainMode::CreateStrictPrivate)
+                .map_err(|error| std::io::Error::other(error.to_string()))?;
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        LOGIN_XDG_DIRS
+            .iter()
+            .try_for_each(|(_, dir)| std::fs::create_dir_all(home.join(dir)))?;
+        if !layout_folder.is_empty() {
+            let target = layout_folder
+                .iter()
+                .fold(home.to_path_buf(), |path, part| path.join(part));
+            std::fs::create_dir_all(target)?;
+        }
+        Ok(())
+    }
 }
 
 /// Whether `provider` has a sign-in on the daemon at `dir_key`; an override set there decides alone.
@@ -109,7 +140,10 @@ pub fn login_env(
             field: "provider",
             reason: format!("{provider:?} is not a provider of this host"),
         })?;
-    let owner_opens_page = matches!(style, Some(LoginStyle::PasteCode { .. }));
+    let owner_opens_page = match style {
+        Some(LoginStyle::PasteCode { .. }) => true,
+        Some(LoginStyle::OpensBrowser | LoginStyle::OpensPrintedUrl { .. }) | None => false,
+    };
     let display = match owner_opens_page {
         true => &[],
         false => LOGIN_DISPLAY_ENV,
@@ -120,8 +154,9 @@ pub fn login_env(
         .filter_map(|key| Some((*key, parent(key)?)))
         .collect();
     env.push(("HOME", home.into()));
-    if let HomeContract::Env(name) = entry.home {
-        env.push((name, home.into()));
+    match entry.home {
+        HomeContract::Env(name) => env.push((name, home.into())),
+        HomeContract::None | HomeContract::Argument(_) | HomeContract::Xdg => {}
     }
     env.extend(LOGIN_XDG_DIRS.map(|(key, dir)| (key, home.join(dir).into())));
     if owner_opens_page {
@@ -135,6 +170,166 @@ pub fn login_env(
     #[cfg(not(target_os = "linux"))]
     let _ = state_dir;
     Ok(env)
+}
+
+/// Opens `url` in the user's browser without blocking; only safe `https://` URLs are accepted and the URL is never logged or quoted in errors.
+#[doc(hidden)]
+pub fn open_login_url(env: &LoginEnv, url: &str) -> Result<(), &'static str> {
+    if !is_safe_login_url(url) {
+        return Err("the sign-in link must be an https URL");
+    }
+    let cmd = browser_open_command(env, url)?;
+    spawn_detached(cmd)
+}
+
+fn is_safe_login_url(url: &str) -> bool {
+    url.starts_with("https://")
+        && url.len() > "https://".len()
+        && !url
+            .bytes()
+            .any(|b| b <= 0x20 || b == 0x7f || matches!(b, b'"' | b'\'' | b'`'))
+        && !url.chars().any(char::is_whitespace)
+}
+
+fn browser_open_command(
+    env: &LoginEnv,
+    url: &str,
+) -> Result<std::process::Command, &'static str> {
+    #[cfg(target_os = "linux")]
+    {
+        super::browser_launcher::open_url_command(env, url)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = env;
+        let mut cmd = std::process::Command::new("open");
+        cmd.arg(url);
+        Ok(cmd)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = env;
+        let mut cmd = std::process::Command::new("rundll32.exe");
+        cmd.args(["url.dll,FileProtocolHandler", url]);
+        Ok(cmd)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        let _ = (env, url);
+        Err("opening a browser link is not supported on this platform")
+    }
+}
+
+fn check_immediate_exit(
+    result: std::io::Result<Option<std::process::ExitStatus>>,
+) -> Result<bool, &'static str> {
+    match result {
+        Ok(Some(status)) if !status.success() => {
+            tracing::warn!(
+                code = "login_browser_launcher_failed",
+                exit_code = ?status.code(),
+                "the browser launcher exited unsuccessfully"
+            );
+            Err("the browser launcher failed to open the sign-in link")
+        }
+        Ok(Some(_)) => Ok(true),
+        Ok(None) => Ok(false),
+        Err(error) => {
+            tracing::warn!(
+                code = "login_browser_reaper_failed",
+                %error,
+                "failed to inspect browser launcher status"
+            );
+            Ok(false)
+        }
+    }
+}
+
+fn log_browser_launcher_exit(result: std::io::Result<std::process::ExitStatus>) {
+    match result {
+        Ok(status) if status.success() => {}
+        Ok(status) => tracing::warn!(
+            code = "login_browser_launcher_failed",
+            exit_code = ?status.code(),
+            "the browser launcher exited unsuccessfully"
+        ),
+        Err(error) => tracing::warn!(
+            code = "login_browser_reaper_failed",
+            %error,
+            "failed to wait for browser launcher"
+        ),
+    }
+}
+
+fn spawn_detached(mut cmd: std::process::Command) -> Result<(), &'static str> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let spawn_failed = |error: std::io::Error| {
+        tracing::warn!(
+            code = "login_url_open_failed",
+            %error,
+            "failed to open browser for sign-in link"
+        );
+        "the browser could not be opened for the sign-in link"
+    };
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) => {
+            let mut child = tokio::process::Command::from(cmd)
+                .spawn()
+                .map_err(spawn_failed)?;
+            if check_immediate_exit(child.try_wait())? {
+                return Ok(());
+            }
+            handle.spawn(async move {
+                log_browser_launcher_exit(child.wait().await);
+            });
+            Ok(())
+        }
+        Err(_) => {
+            let mut child = cmd.spawn().map_err(spawn_failed)?;
+            if check_immediate_exit(child.try_wait())? {
+                return Ok(());
+            }
+            reap_browser_child_sync(child, |task| {
+                std::thread::Builder::new()
+                    .name("akort-login-browser-reap".into())
+                    .spawn(task)
+            })
+        }
+    }
+}
+
+fn reap_browser_child_sync<F>(child: std::process::Child, spawn: F) -> Result<(), &'static str>
+where
+    F: FnOnce(Box<dyn FnOnce() + Send + 'static>) -> std::io::Result<std::thread::JoinHandle<()>>,
+{
+    let child = std::sync::Arc::new(parking_lot::Mutex::new(Some(child)));
+    let handle = std::sync::Arc::clone(&child);
+    let task = Box::new(move || {
+        if let Some(mut child) = handle.lock().take() {
+            log_browser_launcher_exit(child.wait());
+        }
+    });
+    if let Err(error) = spawn(task) {
+        tracing::warn!(
+            code = "login_browser_reaper_failed",
+            %error,
+            "failed to spawn browser launcher reaper thread"
+        );
+        if let Some(mut child) = child.lock().take() {
+            let _ = child.kill();
+            if let Err(wait_error) = child.wait() {
+                tracing::warn!(
+                    code = "login_browser_reaper_failed",
+                    error = %wait_error,
+                    "failed to reap browser launcher after reaper spawn failed"
+                );
+            }
+        }
+        return Err("the browser launcher could not be tracked");
+    }
+    Ok(())
 }
 
 /// Talks to a login CLI over its stdin and stdout. An error is why the sign-in fails at once, so it must quote nothing the CLI printed.

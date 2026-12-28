@@ -296,13 +296,14 @@ fn only_a_provider_with_an_endpoint_has_the_form_for_one_and_it_asks_for_no_key(
     cx: &mut TestAppContext,
 ) {
     let mut page = open(cx, Some("claude"));
-    for key in ["claude", "codex", "antigravity"] {
+    for key in ["claude", "codex", "antigravity", "opencode"] {
         page.show(Some(key));
         assert!(page.has(SIGN_IN) && page.has("add-way-folder"), "{key}");
         assert!(!page.has("add-way-custom"), "{key} has no endpoint");
         assert!(!page.has("add-source-submit-folder"), "closed until asked");
     }
-    assert!(!page.has("add-account-provider-opencode"));
+    page.click("add-account-provider-opencode");
+    assert!(page.has(SIGN_IN) && page.has("add-way-folder") && page.has("add-way-proxy"));
 
     page.click("add-account-provider-local_v1");
     assert!(page.has("add-account-no-sign-in") && !page.has(SIGN_IN));
@@ -385,7 +386,7 @@ fn a_host_that_lists_no_providers_says_so_and_adds_nothing(cx: &mut TestAppConte
     page.write(NAME, "Client work");
     page.list_providers(Vec::clear);
     assert!(page.has("provider-listing:This host runs an older Akort that does not list its providers. Update it to add accounts."));
-    for key in ["claude", "codex", "antigravity", "local_v1"] {
+    for key in ["claude", "codex", "antigravity", "opencode", "local_v1"] {
         assert!(!page.has(format!("add-account-provider-{key}")), "{key}");
     }
     page.click(SIGN_IN);
@@ -516,6 +517,7 @@ fn the_footer_leads_to_the_other_providers_and_nothing_is_cut_off(cx: &mut TestA
         &mut page,
         &[
             "add-account-provider-claude",
+            "add-account-provider-opencode",
             "add-account-provider-local_v1",
             NAME,
             "add-account-path:~/.akort/accounts/codex/codex-client-work",

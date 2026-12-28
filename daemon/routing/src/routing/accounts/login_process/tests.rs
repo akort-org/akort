@@ -25,6 +25,10 @@ fn catalog() -> ProviderCatalog {
     (more.meta.harness_key, more.meta.account_key) = ("more", "more");
     more.home = HomeContract::Env("MORE_HOME");
     entries.push(more);
+    let mut xdg = entries[0].clone();
+    (xdg.meta.harness_key, xdg.meta.account_key) = ("xdg", "xdg");
+    xdg.home = HomeContract::Xdg;
+    entries.push(xdg);
     ProviderCatalog::new(entries).unwrap()
 }
 
@@ -340,7 +344,7 @@ exit 0"#;
         };
         let parent = dir.daemon_env();
         let home = dir.home();
-        make_login_dirs(&home).unwrap();
+        make_login_dirs(&home, &[]).unwrap();
         let env = dir.login_env(&parent, "two");
         let outcome = run(&command, env, &home).await;
         assert_eq!(outcome, LocalLoginOutcome::Succeeded);
@@ -554,4 +558,276 @@ async fn a_talk_that_fails_ends_the_login_and_an_exit_ends_the_talk() {
     assert_eq!(outcome, LocalLoginOutcome::Failed { exit_code: Some(4) });
     let outcome = talk("sleep 60", Duration::from_millis(200), endless()).await;
     assert_eq!(outcome, LocalLoginOutcome::TimedOut);
+}
+
+#[test]
+fn xdg_home_contract_and_opens_printed_url_set_expected_login_env() {
+    let dir = Dir::new();
+    let mut parent = dir.daemon_env();
+    parent.insert("BROWSER".into(), "firefox".into());
+    let home = dir.home();
+    let to_map = |env: LoginEnv| -> HashMap<&'static str, OsString> { env.into_iter().collect() };
+
+    let xdg_env = to_map(
+        dir.try_login_env(
+            &parent,
+            "xdg",
+            Some(LoginStyle::OpensPrintedUrl {
+                url_hosts: &["login.test"],
+            }),
+        )
+        .unwrap(),
+    );
+    assert_eq!(xdg_env["HOME"], home.as_os_str());
+    for (key, rel) in LOGIN_XDG_DIRS {
+        assert_eq!(xdg_env[key], home.join(rel).into_os_string());
+    }
+    assert!(!xdg_env.contains_key("TWO_HOME"));
+    assert!(!xdg_env.contains_key("MORE_HOME"));
+    for key in LOGIN_DISPLAY_ENV {
+        assert_eq!(xdg_env[key], *format!("desktop-{key}"));
+    }
+    let launcher = dir.state().join("login-browser/open-url").into_os_string();
+    let expected = cfg!(target_os = "linux").then_some(&launcher);
+    assert_eq!(xdg_env.get("BROWSER"), expected);
+
+    let opens_browser = to_map(
+        dir.try_login_env(&parent, "xdg", Some(LoginStyle::OpensBrowser))
+            .unwrap(),
+    );
+    assert_eq!(xdg_env, opens_browser);
+}
+
+#[test]
+fn make_login_dirs_creates_strict_0700_xdg_tree() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = Dir::new();
+    let home = dir.home();
+    let xdg = home.join(".xdg");
+    std::fs::create_dir(&xdg).unwrap();
+    std::fs::set_permissions(&xdg, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    make_login_dirs(&home, &[]).unwrap();
+    for path in std::iter::once(xdg.clone()).chain(LOGIN_XDG_DIRS.map(|(_, rel)| home.join(rel))) {
+        let mode = std::fs::symlink_metadata(&path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700, "{}", path.display());
+    }
+
+    let linked_home = dir.state().join("linked-home");
+    std::fs::create_dir(&linked_home).unwrap();
+    std::os::unix::fs::symlink(&dir.0, linked_home.join(".xdg")).unwrap();
+    assert!(make_login_dirs(&linked_home, &[]).is_err());
+}
+
+#[test]
+fn make_login_dirs_precreates_layout_folder_with_strict_0700() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = Dir::new();
+    let home = dir.home();
+    make_login_dirs(&home, &[".xdg", "data", "opencode"]).unwrap();
+    for rel in [".xdg", ".xdg/data", ".xdg/data/opencode"] {
+        let path = home.join(rel);
+        let mode = std::fs::symlink_metadata(&path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700, "{}", path.display());
+    }
+
+    let linked_home = dir.state().join("linked-layout-home");
+    std::fs::create_dir_all(linked_home.join(".xdg/data")).unwrap();
+    std::os::unix::fs::symlink(&dir.0, linked_home.join(".xdg/data/opencode")).unwrap();
+    assert!(make_login_dirs(&linked_home, &[".xdg", "data", "opencode"]).is_err());
+}
+
+#[tokio::test]
+async fn open_login_url_rejects_non_https_unsafe_chars_and_missing_browser() {
+    let empty_env: LoginEnv = Vec::new();
+    for bad in [
+        "",
+        "http://login.test/secret-token",
+        "https://",
+        "file:///etc/passwd",
+        "https://login.test/a\nb",
+        "https://login.test/a\rb",
+        "https://login.test/a\tb",
+        "https://login.test/secret-token with space",
+        "https://login.test/a\u{00a0}b",
+        "https://login.test/a\x00b",
+        "https://login.test/a\x1fb",
+        "https://login.test/a\x7fb",
+        "https://login.test/\"secret-token\"",
+        "https://login.test/'secret-token'",
+        "https://login.test/`secret-token`",
+    ] {
+        let err = open_login_url(&empty_env, bad).unwrap_err();
+        assert_eq!(err, "the sign-in link must be an https URL");
+        assert!(!err.contains("secret-token"), "{err}");
+        assert!(!err.contains("login.test"), "{err}");
+        assert!(!err.contains("/etc/passwd"), "{err}");
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let err = open_login_url(&empty_env, "https://login.test/auth").unwrap_err();
+        assert_eq!(
+            err,
+            "no browser launcher is available to open the sign-in link"
+        );
+        let blank_browser: LoginEnv = vec![("BROWSER", OsString::new())];
+        assert_eq!(
+            open_login_url(&blank_browser, "https://login.test/auth").unwrap_err(),
+            "no browser launcher is available to open the sign-in link"
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn open_login_url_returns_error_when_browser_spawn_fails() {
+    let dir = Dir::new();
+    let missing = dir.0.join("does-not-exist-browser");
+    let env: LoginEnv = vec![("BROWSER", missing.into_os_string())];
+    let err = open_login_url(&env, "https://login.test/secret-token").unwrap_err();
+    assert_eq!(err, "the browser could not be opened for the sign-in link");
+    assert!(!err.contains("secret-token"), "{err}");
+    assert!(!err.contains("login.test"), "{err}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn open_login_url_outside_tokio_returns_error_when_browser_spawn_fails_and_checks_immediate_exit() {
+    let dir = Dir::new();
+    let missing = dir.0.join("does-not-exist-browser");
+    let env: LoginEnv = vec![("BROWSER", missing.into_os_string())];
+    let err = open_login_url(&env, "https://login.test/secret-token").unwrap_err();
+    assert_eq!(err, "the browser could not be opened for the sign-in link");
+    assert!(!err.contains("secret-token"), "{err}");
+
+    let failed_status = std::process::Command::new("/bin/sh")
+        .args(["-c", "exit 7"])
+        .status()
+        .unwrap();
+    assert_eq!(
+        check_immediate_exit(Ok(Some(failed_status))),
+        Err("the browser launcher failed to open the sign-in link")
+    );
+    let ok_status = std::process::Command::new("/bin/sh")
+        .args(["-c", "exit 0"])
+        .status()
+        .unwrap();
+    assert_eq!(check_immediate_exit(Ok(Some(ok_status))), Ok(true));
+    assert_eq!(check_immediate_exit(Ok(None)), Ok(false));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn reap_browser_child_sync_kills_and_reaps_when_thread_spawn_fails() {
+    use std::io::Read;
+
+    let mut child = std::process::Command::new("/bin/sh")
+        .args(["-c", "sleep 60"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    let err = reap_browser_child_sync(child, |_| {
+        Err(std::io::Error::other("reaper spawn failed"))
+    })
+    .unwrap_err();
+    assert_eq!(err, "the browser launcher could not be tracked");
+
+    let (eof_tx, eof_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut sink = Vec::new();
+        let res = stdout.read_to_end(&mut sink).map(|_| sink);
+        let _ = eof_tx.send(res);
+    });
+    let sink = eof_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("killed browser launcher closed stdout within timeout")
+        .unwrap();
+    assert!(sink.is_empty());
+
+    let ok_child = std::process::Command::new("/bin/sh")
+        .args(["-c", "exit 0"])
+        .spawn()
+        .unwrap();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    reap_browser_child_sync(ok_child, move |task| {
+        std::thread::Builder::new()
+            .name("akort-login-browser-reap-test".into())
+            .spawn(move || {
+                task();
+                let _ = done_tx.send(());
+            })
+    })
+    .unwrap();
+    done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("reaper thread ran to completion within timeout");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn open_login_url_launches_browser_for_xdg_printed_url() {
+    const TEST_URL: &str = "https://login.test/device?code=ABCD-1234";
+    const LOG_TOOL: &str = r#"
+out=$(dirname "$0")/../xdg-open
+env > "$out.env"
+printf '%s\n' "$#" "$@" > "$out.args"
+exit 0"#;
+
+    let dir = Dir::new();
+    dir.tool("xdg-open", LOG_TOOL);
+    let parent = dir.daemon_env();
+    let env = dir
+        .try_login_env(
+            &parent,
+            "xdg",
+            Some(LoginStyle::OpensPrintedUrl {
+                url_hosts: &["login.test"],
+            }),
+        )
+        .unwrap();
+
+    crate::routing::accounts::open_login_url(&env, TEST_URL).unwrap();
+
+    let args_path = dir.0.join("xdg-open.args");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(text) = std::fs::read_to_string(&args_path)
+                && !text.is_empty()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("detached browser launcher wrote marker within timeout");
+
+    let recorded: Vec<_> = std::fs::read_to_string(&args_path)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(recorded, ["1", TEST_URL]);
+    let browser_env = dir.vars("xdg-open.env");
+    assert_eq!(
+        browser_env["HOME"],
+        dir.0.join("real home").to_str().unwrap()
+    );
+    assert_eq!(browser_env["XDG_CONFIG_HOME"], "/it's/config");
+    assert!(!browser_env.contains_key("XDG_DATA_HOME"));
+    assert!(!browser_env.contains_key("TWO_HOME"));
+    assert!(SECRET_VARS.iter().all(|key| !browser_env.contains_key(*key)));
+    assert!(browser_env.values().all(|value| value != SECRET));
 }

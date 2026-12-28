@@ -523,7 +523,7 @@ fn copy_has_no_banned_terms() {
 fn every_capture_of_step_01_shows_its_own_state_and_leaves_nothing_behind(cx: &mut TestAppContext) {
     let (rt, _, _, sess, mut vcx) = build_shadow_root(cx);
     vcx.simulate_resize(size(px(1512.0), px(960.0)));
-    let found = "onboarding-title:Akort found 3 accounts on this computer";
+    let found = "onboarding-title:Akort found 4 accounts on this computer";
     let waits =
         |vcx: &mut VisualTestContext| sess.update(vcx, |s, cx| awaits_account_search(s, cx));
     let mut card = None;

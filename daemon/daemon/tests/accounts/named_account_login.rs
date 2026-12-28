@@ -343,7 +343,7 @@ async fn hostile_names_are_refused_with_a_reason_and_touch_no_disk() {
     };
     let refused = host.daemon.submit(&owner(), both).await.expect_err("both");
     assert_eq!(refused.code(), tonic::Code::InvalidArgument);
-    for provider in ["opencode", "local_v1"] {
+    for provider in ["local_v1"] {
         let refused = host.sign_in(provider, Some("Work")).await;
         assert_rejected(&refused, v1::IssueCode::Unsupported);
     }
@@ -504,6 +504,12 @@ async fn only_a_provider_with_a_browser_login_offers_a_sign_in() {
     let host = Host::new("named-offered", "exit 0");
     let port = akort_daemon::harness::providers::account_port();
     assert_eq!(browser_sign_in_providers(), ["claude", "codex"]);
+    assert_eq!(
+        port.login_style("opencode"),
+        Some(akort_daemon::harness::providers::LoginStyle::OpensPrintedUrl {
+            url_hosts: &["opencode.ai"],
+        })
+    );
     accounts::clear_local_login_config(host.daemon.state_dir());
     for provider in akort_proto::ACCOUNT_PROVIDERS {
         if port.login_style(provider).is_none() {
@@ -512,4 +518,354 @@ async fn only_a_provider_with_a_browser_login_offers_a_sign_in() {
         }
     }
     assert!(!host.state.join("accounts").exists());
+}
+
+#[cfg(target_os = "linux")]
+mod opencode_printed_url {
+    use super::*;
+
+    const NO_SIGN_IN_LINK: &str = "The sign-in ended without showing a sign-in link.";
+    const NOTHING_SAVED: &str = "The sign-in finished but saved no login for this account.";
+
+    struct OpenCodeHost {
+        host: Host,
+        recorded: PathBuf,
+        opened: PathBuf,
+        recorder: PathBuf,
+    }
+
+    impl OpenCodeHost {
+        fn new(name: &str) -> Self {
+            let host = Host::new(name, "exit 1");
+            let recorded = host.tools.path().join("opened-urls");
+            let opened = host.tools.path().join("browser-opened");
+            let recorder = host.tools.path().join("record-browser");
+            write_program(
+                &recorder,
+                format!(
+                    "#!/bin/sh\nprintf '%s\\n' \"$1\" >> '{}'\ntouch '{}'\n",
+                    recorded.display(),
+                    opened.display(),
+                ),
+            );
+            Self {
+                host,
+                recorded,
+                opened,
+                recorder,
+            }
+        }
+
+        fn configure(&self, body: &str) {
+            let _ = std::fs::remove_file(&self.opened);
+            let cli = self
+                .host
+                .tools
+                .path()
+                .join(format!("opencode-{}", uuid::Uuid::now_v7()));
+            let expected_browser = self.host.state.join("login-browser/open-url");
+            let script = format!(
+                "#!/bin/sh\n\
+                 case \"$BROWSER\" in\n\
+                   '{browser}')\n\
+                     cp '{recorder}' \"$BROWSER.tmp\"\n\
+                     chmod 700 \"$BROWSER.tmp\"\n\
+                     mv \"$BROWSER.tmp\" \"$BROWSER\"\n\
+                     ;;\n\
+                   *) exit 97 ;;\n\
+                 esac\n\
+                 {body}\n",
+                browser = expected_browser.display(),
+                recorder = self.recorder.display(),
+            );
+            write_program(&cli, script);
+            accounts::set_local_login_config(
+                self.host.daemon.state_dir(),
+                LocalLoginConfig {
+                    commands: BTreeMap::from([(
+                        "opencode".to_owned(),
+                        LocalLoginCommand {
+                            binary: cli,
+                            args: Vec::new(),
+                        },
+                    )]),
+                    timeout: LIMIT,
+                },
+            );
+        }
+
+        fn print_and_wait_script(&self, url: &str) -> String {
+            format!(
+                "printf '%s\\n' '{url}'\n\
+                 i=0\n\
+                 while [ ! -f '{opened}' ] && [ \"$i\" -lt 200 ]; do\n\
+                   sleep 0.02\n\
+                   i=$((i + 1))\n\
+                 done\n\
+                 [ -f '{opened}' ] || exit 98",
+                opened = self.opened.display(),
+            )
+        }
+
+        fn write_auth_script(api_key: &str) -> String {
+            format!(
+                "mkdir -p \"$XDG_DATA_HOME/opencode\"\n\
+                 printf '{{\"openai\":{{\"type\":\"api\",\"key\":\"{api_key}\"}}}}\\n' > \"$XDG_DATA_HOME/opencode/auth.json\"\n\
+                 chmod 600 \"$XDG_DATA_HOME/opencode/auth.json\""
+            )
+        }
+
+        fn recorded_urls(&self) -> Vec<String> {
+            std::fs::read_to_string(&self.recorded)
+                .map(|text| text.lines().map(str::to_owned).collect())
+                .unwrap_or_default()
+        }
+
+        async fn submit_and_wait(
+            &self,
+            request: v1::LaunchLocalAccountLoginRequest,
+        ) -> (LocalLoginStatus, v1::Receipt) {
+            let accepted = self
+                .host
+                .daemon
+                .submit(&owner(), request.clone())
+                .await
+                .expect("submit");
+            let status = self.host.settled(&accepted).await;
+            let settled = self
+                .host
+                .daemon
+                .submit(&owner(), request)
+                .await
+                .expect("replay receipt");
+            (status, settled)
+        }
+    }
+
+    #[tokio::test]
+    async fn opencode_printed_url_named_sign_in_adds_account_and_opens_url() {
+        let oc = OpenCodeHost::new("opencode-named-ok");
+        let url = "https://opencode.ai/console/device?user_code=TEST-1234";
+        oc.configure(&format!(
+            "{}\n{}\nexit 0",
+            oc.print_and_wait_script(url),
+            OpenCodeHost::write_auth_script("sk-login-1"),
+        ));
+
+        let request = login("opencode", Some("Work"));
+        let request_id = request
+            .meta
+            .as_ref()
+            .expect("meta")
+            .client_request_id
+            .clone();
+        let (status, receipt) = oc.submit_and_wait(request).await;
+        assert_eq!(status.outcome, LocalLoginOutcome::Succeeded);
+        assert_eq!(status.source_id, "opencode-work");
+        assert_eq!(common::phase(&receipt), v1::ReceiptPhase::Completed);
+        let added = receipt.result.as_ref().expect("added account ref");
+        assert_eq!(
+            (added.kind.as_str(), added.id.as_str()),
+            ("account_sources", "opencode-work")
+        );
+        assert_eq!(oc.recorded_urls(), vec![url.to_owned()]);
+
+        let listed = oc.host.listed().await;
+        let row = listed
+            .rows
+            .iter()
+            .find(|row| id(row) == "opencode-work")
+            .expect("opencode-work listed");
+        assert_eq!(row.harness_key, "opencode");
+        assert_eq!(row.label, "Work");
+        assert!(row.enabled);
+        assert!(
+            row.upstream_identity.starts_with("opencode-key:"),
+            "got {}",
+            row.upstream_identity
+        );
+        assert!(akort_proto::upstream_identity::is_derived_identity(
+            &row.upstream_identity
+        ));
+
+        let ask = oc
+            .host
+            .daemon
+            .continue_account_login(
+                &owner(),
+                v1::ContinueAccountLoginRequest {
+                    target: Some(common::local()),
+                    client_request_id: request_id,
+                    code: None,
+                },
+            )
+            .await
+            .expect_err("printed-url flow never answers ContinueAccountLogin");
+        assert_eq!(ask.code(), tonic::Code::NotFound);
+    }
+
+    #[tokio::test]
+    async fn opencode_printed_url_exit_zero_without_url_is_refused() {
+        let oc = OpenCodeHost::new("opencode-no-url");
+        oc.configure(&format!(
+            "{}\nexit 0",
+            OpenCodeHost::write_auth_script("sk-no-url"),
+        ));
+
+        let (status, receipt) = oc.submit_and_wait(login("opencode", Some("Work"))).await;
+        assert_eq!(
+            status.outcome,
+            LocalLoginOutcome::Refused {
+                reason: NO_SIGN_IN_LINK.into()
+            }
+        );
+        assert_eq!(common::phase(&receipt), v1::ReceiptPhase::Failed);
+        assert!(oc.host.listed().await.rows.is_empty());
+        assert!(!oc.host.home("opencode", "opencode-work").exists());
+        assert!(oc.recorded_urls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn opencode_printed_url_exit_zero_without_credentials_is_refused() {
+        let oc = OpenCodeHost::new("opencode-no-creds");
+        let url = "https://opencode.ai/console/device?user_code=TEST-5678";
+        oc.configure(&format!("{}\nexit 0", oc.print_and_wait_script(url)));
+
+        let (status, receipt) = oc.submit_and_wait(login("opencode", Some("Work"))).await;
+        assert_eq!(
+            status.outcome,
+            LocalLoginOutcome::Refused {
+                reason: NOTHING_SAVED.into()
+            }
+        );
+        assert_eq!(common::phase(&receipt), v1::ReceiptPhase::Failed);
+        assert!(oc.host.listed().await.rows.is_empty());
+        assert!(!oc.host.home("opencode", "opencode-work").exists());
+        assert_eq!(oc.recorded_urls(), vec![url.to_owned()]);
+    }
+
+    #[tokio::test]
+    async fn opencode_printed_url_relogin_settles_and_rejects_duplicate_credentials() {
+        let oc = OpenCodeHost::new("opencode-relogin");
+        let work_url = "https://opencode.ai/console/device?user_code=WORK-1";
+        oc.configure(&format!(
+            "{}\n{}\nexit 0",
+            oc.print_and_wait_script(work_url),
+            OpenCodeHost::write_auth_script("sk-work-1"),
+        ));
+        let (status, _) = oc.submit_and_wait(login("opencode", Some("Work"))).await;
+        assert_eq!(status.outcome, LocalLoginOutcome::Succeeded);
+
+        let private_url = "https://opencode.ai/console/device?user_code=PRIV-1";
+        oc.configure(&format!(
+            "{}\n{}\nexit 0",
+            oc.print_and_wait_script(private_url),
+            OpenCodeHost::write_auth_script("sk-private-1"),
+        ));
+        let (status, _) = oc.submit_and_wait(login("opencode", Some("Private"))).await;
+        assert_eq!(status.outcome, LocalLoginOutcome::Succeeded);
+
+        let renew_url = "https://opencode.ai/console/device?user_code=RENEW-1";
+        oc.configure(&format!(
+            "{}\n{}\nexit 0",
+            oc.print_and_wait_script(renew_url),
+            OpenCodeHost::write_auth_script("sk-work-2"),
+        ));
+        let renew_work = v1::LaunchLocalAccountLoginRequest {
+            source_id: "opencode-work".into(),
+            ..login("", None)
+        };
+        let (status, receipt) = oc.submit_and_wait(renew_work).await;
+        assert_eq!(status.outcome, LocalLoginOutcome::Succeeded);
+        assert_eq!(common::phase(&receipt), v1::ReceiptPhase::Completed);
+        let result = receipt.result.as_ref().expect("renewed account ref");
+        assert_eq!(
+            (result.kind.as_str(), result.id.as_str()),
+            ("account_sources", "opencode-work")
+        );
+
+        let dup_url = "https://opencode.ai/console/device?user_code=RENEW-DUP";
+        oc.configure(&format!(
+            "{}\n{}\nexit 0",
+            oc.print_and_wait_script(dup_url),
+            OpenCodeHost::write_auth_script("sk-work-2"),
+        ));
+        let renew_private = v1::LaunchLocalAccountLoginRequest {
+            source_id: "opencode-private".into(),
+            ..login("", None)
+        };
+        let (status, receipt) = oc.submit_and_wait(renew_private).await;
+        assert_eq!(
+            status.outcome,
+            LocalLoginOutcome::Refused {
+                reason: "Already connected as Work".into()
+            }
+        );
+        assert_rejected(&receipt, v1::IssueCode::GateBlocked);
+
+        let rows = oc.host.listed().await.rows;
+        let work = rows.iter().find(|r| id(r) == "opencode-work").unwrap();
+        let private = rows.iter().find(|r| id(r) == "opencode-private").unwrap();
+        assert!(work.enabled);
+        assert!(!private.enabled);
+        assert_eq!(
+            oc.recorded_urls(),
+            vec![
+                work_url.to_owned(),
+                private_url.to_owned(),
+                renew_url.to_owned(),
+                dup_url.to_owned(),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn opencode_printed_url_umask_022_keeps_data_dir_0700_and_readable_login() {
+        use std::os::unix::fs::MetadataExt;
+
+        let oc = OpenCodeHost::new("opencode-umask-022");
+        let url = "https://opencode.ai/console/device?user_code=UMASK-022";
+        oc.configure(&format!(
+            "umask 022\n{}\n{}\nexit 0",
+            oc.print_and_wait_script(url),
+            OpenCodeHost::write_auth_script("sk-umask-022"),
+        ));
+
+        let (status, receipt) = oc.submit_and_wait(login("opencode", Some("Work"))).await;
+        assert_eq!(status.outcome, LocalLoginOutcome::Succeeded);
+        assert_eq!(common::phase(&receipt), v1::ReceiptPhase::Completed);
+
+        let account_home = oc.host.home("opencode", "opencode-work");
+        for rel in [".xdg", ".xdg/data", ".xdg/data/opencode"] {
+            let path = account_home.join(rel);
+            let mode = std::fs::symlink_metadata(&path)
+                .expect("metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o700, "{}", path.display());
+        }
+        let auth_path = account_home.join(".xdg/data/opencode/auth.json");
+        let auth_mode = std::fs::symlink_metadata(&auth_path)
+            .expect("auth metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(auth_mode, 0o600);
+
+        let uid = std::fs::symlink_metadata(&oc.host.state)
+            .expect("state metadata")
+            .uid();
+        let found = akort_daemon_routing::routing::login_store::read_home_login(
+            &**oc.host.daemon.account_providers(),
+            "opencode",
+            &account_home,
+            uid,
+        )
+        .expect("read_home_login")
+        .expect("saved opencode login");
+        assert_eq!(found.provider(), "opencode");
+        let bytes = found.files().get("auth.json").expect("auth.json bytes");
+        assert!(std::str::from_utf8(bytes).unwrap().contains("sk-umask-022"));
+    }
 }

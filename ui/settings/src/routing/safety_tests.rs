@@ -80,9 +80,16 @@ fn five_providers() -> Vec<v1::ProviderDescriptor> {
         described("claude", "Claude", SIGNS_IN),
         described("codex", "Codex", SIGNS_IN),
         described("antigravity", "Antigravity", SIGNS_IN),
-        described("opencode", "OpenCode", NO_HOOKS),
+        described("opencode", "OpenCode", SIGNS_IN),
         described("local_v1", "Local /v1", ENDPOINT),
     ]
+}
+
+fn with_hookless_provider(mut snapshot: StoreSnapshot) -> StoreSnapshot {
+    let mut providers = five_providers();
+    providers.push(described("nohooks", "NoHooks", NO_HOOKS));
+    snapshot.provider_listing = listing(providers);
+    snapshot
 }
 
 /// Registers `rows` on a host that lists the five providers.
@@ -123,27 +130,36 @@ fn an_account_form_is_offered_only_where_the_host_takes_accounts() {
         ("grok", Connected),
         ("local-v1", Available),
     ];
-    let bound = |key: &str| {
-        let target = account_setup::AccountTarget::of(&registry(&mixed), key);
+    let bound_in = |snapshot: &StoreSnapshot, key: &str| {
+        let target = account_setup::AccountTarget::of(snapshot, key);
         assert_eq!(target.harness, key, "the target is never swapped");
         target.binding.map(|binding| binding.provider.to_string())
     };
+    let bound = |key: &str| bound_in(&registry(&mixed), key);
+    let with_hookless = with_hookless_provider(registry(&mixed));
     assert_eq!(bound("grok"), None);
     assert_eq!(bound("cursor"), None);
-    assert_eq!(bound("opencode"), None, "it has no way to take one");
+    assert_eq!(
+        bound_in(&with_hookless, "nohooks"),
+        None,
+        "it has no way to take one"
+    );
+    assert_eq!(bound("opencode").as_deref(), Some("opencode"));
     assert_eq!(bound("claude").as_deref(), Some("claude"));
     assert_eq!(bound("local-v1").as_deref(), Some("local_v1"));
-    let providers = |rows: &[(&str, v1::HarnessConnection)]| {
-        account_setup::setup_choices(&registry(rows))
+    let choices = |snapshot: &StoreSnapshot| {
+        account_setup::setup_choices(snapshot)
             .into_iter()
             .map(|choice| choice.provider.to_string())
             .collect::<Vec<_>>()
     };
-    let all = ["claude", "codex", "antigravity", "local_v1"];
+    let providers = |rows: &[(&str, v1::HarnessConnection)]| choices(&registry(rows));
+    let all = ["claude", "codex", "antigravity", "opencode", "local_v1"];
     assert_eq!(providers(&[]), all);
     assert_eq!(providers(&mixed), all, "the registry adds and orders none");
+    assert_eq!(choices(&with_hookless), all);
     assert_eq!(providers(&[("claude", Disabled)]), all[1..]);
-    assert_eq!(providers(&[("local-v1", Disabled)]), all[..3]);
+    assert_eq!(providers(&[("local-v1", Disabled)]), all[..4]);
 }
 
 #[gpui::test]

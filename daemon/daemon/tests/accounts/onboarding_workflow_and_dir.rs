@@ -482,6 +482,7 @@ fn an_import_stages_only_logins_that_fit_the_strict_provider_schemas() {
         ("codex", br#"[]"#, false),
         ("claude", br#"{"apiKey":"sk-1"} trailing"#, false),
         ("opencode", br#"{"apiKey":"sk-1"}"#, false),
+        ("opencode", br#"{"openai":{"type":"api","key":"sk-1"}}"#, true),
     ];
     for (at, &(provider, body, expected_ok)) in cases.iter().enumerate() {
         let source = user.join(at.to_string());
