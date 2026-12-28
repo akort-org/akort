@@ -130,7 +130,7 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.akort-design-v${{ env.AKORT_DESIGN_VERSION }}
-          key: akort-design-v${{ env.AKORT_DESIGN_VERSION }}-${{ runner.os }}-${{ runner.arch }}
+          key: akort-design-${{ env.AKORT_DESIGN_COMMIT }}-no-default-features-${{ runner.os }}-${{ runner.arch }}
       - name: Install akort-design
         if: steps.akort-design-cache.outputs.cache-hit != 'true'
         run: |
@@ -160,7 +160,7 @@ jobs:
       - name: Python design-parity tests
         run: python3 -m unittest discover -s scripts/design_parity -p 'test_*.py'
       - name: Validate design workspace (check, lint, fmt)
-        run: ./scripts/design-parity validate
+        run: ./scripts/design-parity validate --json "$RUNNER_TEMP/validation-report.json"
       - name: akort-gpui token parity test
         run: cargo test -p akort-gpui --test design_token_parity
       - name: Build akort-desktop
@@ -178,6 +178,7 @@ jobs:
           path: |
             design/.parity-out
             ${{ runner.temp }}/parity-report.json
+            ${{ runner.temp }}/validation-report.json
           include-hidden-files: true
           if-no-files-found: warn
           retention-days: 14

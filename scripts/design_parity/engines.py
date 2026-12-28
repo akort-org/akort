@@ -291,6 +291,14 @@ def _wrap_stage_error(
     return RunnerError(clean, diagnostic=str(exc))
 
 
+def _warn_legacy_aliases(screen_id: str, rel: str) -> None:
+    print(
+        f"WARNING: screen '{screen_id}': akort-design rejected the .akd extension in {rel}; "
+        "retrying on a staged copy with .akdesign names. Rename the files to .akdesign.",
+        file=sys.stderr,
+    )
+
+
 def _run_akd_with_legacy_fallback(
     *,
     build_cmd: Callable[[Path, str, str | None], list[str]],
@@ -336,6 +344,7 @@ def _run_akd_with_legacy_fallback(
             ) from stage_exc
         if not should_retry:
             raise
+        _warn_legacy_aliases(screen_id, rel_source)
         with tempfile.TemporaryDirectory(prefix="akort-parity-akd-") as stage_str:
             stage_dir = Path(stage_str)
             try:
@@ -455,6 +464,7 @@ def export_with_engine(
                     or deadline <= time.monotonic()
                 ):
                     raise
+                _warn_legacy_aliases(screen.id, theme_rel)
                 try:
                     aliased_theme = stage_single_file_bounded(
                         resolved_root,

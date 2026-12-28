@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
+import signal
+import subprocess
 import sys
 import tempfile
 import time
@@ -139,7 +142,7 @@ class VersionGateTests(_Fixture):
     def test_rejects_older_and_unparseable_versions(self) -> None:
         for reported in (
             "akort-design 1.0.0", "akort-design 0.9.12", "akort-design 1.1.0-rc1",
-            "akort-design 1.1.0-rc1+build.5", "akort-design 1.1", "akort-design 01.1.0",
+            "akort-design 1.1.0-rc1+build.5", "akort-design 1.1", "akort-design 01.1.0", "akort-design 1.2.0-01",
             "akort-design v1.1.0", "akort-design 1.1.0 extra", "other-tool 9.9.9", "garbage", "",
         ):
             with self.subTest(reported=reported):
@@ -180,6 +183,36 @@ class VersionGateTests(_Fixture):
             with self.assertRaisesRegex(RunnerError, "1.0.0"):
                 engines.require_akort_design(binary)
         self.assertEqual(len(self.argvs()), 3)
+
+    def test_replacement_with_the_same_size_and_mtime_is_probed_again(self) -> None:
+        def write(name: str, version: str) -> Path:
+            return _make_exec(self.tmp / name, f"#!/bin/sh\necho akort-design {version}\n")
+
+        binary, older = write("tool", "1.1.0"), write("older", "1.0.0")
+        engines.require_akort_design(binary)
+        stat = binary.stat()
+        os.utime(older, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+        os.replace(older, binary)
+        self.assertEqual((binary.stat().st_size, binary.stat().st_mtime_ns), (stat.st_size, stat.st_mtime_ns))
+        with self.assertRaisesRegex(RunnerError, "reported version 1.0.0"):
+            engines.require_akort_design(binary)
+
+    def test_sigterm_ends_the_detached_tool(self) -> None:
+        fifo = self.tmp / "alive"
+        os.mkfifo(fifo)
+        # The tool holds the pipe's only write end, so end of file means that it is gone.
+        tool = _make_exec(self.tmp / "slow", f"#!/bin/sh\nexec 3>'{fifo}'\necho up >&3\nsleep 60\n")
+        code = f"from design_parity.tool_process import run_bounded; run_bounded([{str(tool)!r}], 60)"
+        harness = subprocess.Popen([sys.executable, "-c", code], cwd=_SCRIPTS_DIR)
+        self.addCleanup(harness.wait)
+        self.addCleanup(harness.kill)
+        with fifo.open(encoding="utf-8") as pipe:
+            self.assertEqual(pipe.readline(), "up\n")
+            started = time.monotonic()
+            harness.send_signal(signal.SIGTERM)
+            self.assertEqual(harness.wait(timeout=10), 128 + signal.SIGTERM)
+            self.assertEqual(pipe.read(), "")
+        self.assertLess(time.monotonic() - started, 10.0)
 
     def test_every_akort_design_export_path_enforces_the_minimum(self) -> None:
         openpencil = _make_stub_openpencil(self.tmp / "openpencil", self.log)

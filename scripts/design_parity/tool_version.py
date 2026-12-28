@@ -14,8 +14,9 @@ VERSION_PROBE_TIMEOUT_SECS = 10.0
 
 _NUM = r"(0|[1-9][0-9]{0,8})"
 _IDENTS = r"[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*"
+_PRE_IDENT = r"(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)"
 _VERSION_RE = re.compile(
-    rf"akort-design ({_NUM}\.{_NUM}\.{_NUM}(?:-(?P<pre>{_IDENTS}))?(?:\+{_IDENTS})?)"
+    rf"akort-design ({_NUM}\.{_NUM}\.{_NUM}(?:-(?P<pre>{_PRE_IDENT}(?:\.{_PRE_IDENT})*))?(?:\+{_IDENTS})?)"
 )
 
 
@@ -24,7 +25,7 @@ class AkortDesignTool(NamedTuple):
     version: str
 
 
-_verified: dict[tuple[str, int, int], str] = {}
+_verified: dict[tuple[str, int, int, int, int, int], str] = {}
 
 
 def minimum_version_text() -> str:
@@ -69,7 +70,8 @@ def require_min_version(path: Path, *, timeout_secs: float | None = None) -> Ako
         stat = resolved.stat()
     except OSError as exc:
         raise _rejected(path, f"could not be read: {exc}") from exc
-    key = (str(resolved), stat.st_mtime_ns, stat.st_size)
+    # ctime and inode catch a replacement that keeps the old size and mtime.
+    key = (str(resolved), stat.st_dev, stat.st_ino, stat.st_ctime_ns, stat.st_mtime_ns, stat.st_size)
     version = _verified.get(key)
     if version is None:
         limit = VERSION_PROBE_TIMEOUT_SECS
