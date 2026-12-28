@@ -11,6 +11,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use akort_proto::v1::IssueCode;
+use akort_proto::worktree::{GitCheckoutKind, inspect_git_checkout};
 use prost::Message;
 #[cfg(unix)]
 use rustix::fs::{AtFlags, FileType, Mode, OFlags, Stat};
@@ -147,6 +148,8 @@ pub struct ScannedItem {
 
 pub struct Scan {
     pub path: String,
+    pub resolved_workspace_root: Option<String>,
+    pub resolved_fingerprint: Option<Fingerprint>,
     pub fingerprint: Fingerprint,
     pub turns: Vec<SessionTurn>,
     pub items: Vec<ScannedItem>,
@@ -164,7 +167,11 @@ pub(super) fn rejected(reason: Uncontained) -> Rejection {
     }
 }
 
-fn contained_source(kind: SourceKind, raw: &str, state_dir: &Path) -> Result<PathBuf, Rejection> {
+fn contained_source(
+    kind: SourceKind,
+    raw: &str,
+    state_dir: &Path,
+) -> Result<(PathBuf, Option<String>), Rejection> {
     #[cfg(any(test, feature = "test-support"))]
     hooks::record_scan(raw);
     let given = Path::new(raw);
@@ -174,12 +181,64 @@ fn contained_source(kind: SourceKind, raw: &str, state_dir: &Path) -> Result<Pat
         _ => contained_path(given, state_dir),
     }
     .map_err(rejected)?;
-    if matches!(kind, SourceKind::Repo | SourceKind::Dir)
-        && !path.to_str().is_some_and(akort_proto::is_repo_root_path)
-    {
+    if matches!(kind, SourceKind::Repo | SourceKind::Dir) {
+        if !path.to_str().is_some_and(akort_proto::is_repo_root_path) {
+            return Err(invalid());
+        }
+        let resolved_workspace_root = match inspect_git_checkout(&path) {
+            Ok(GitCheckoutKind::LinkedWorktree {
+                main_repo_root: Some(main),
+            }) => {
+                tracing::debug!(
+                    raw = %path.display(),
+                    main_root = %main,
+                    "resolving direct linked worktree import target during admission"
+                );
+                let main_path = Path::new(&main);
+                let parent = contained_repo(main_path, state_dir).map_err(rejected)?;
+                let parent_str = parent.to_str().ok_or_else(invalid)?;
+                if !akort_proto::is_repo_root_path(parent_str) {
+                    return Err(invalid());
+                }
+                Some(parent_str.to_owned())
+            }
+            Ok(
+                GitCheckoutKind::LinkedWorktree {
+                    main_repo_root: None,
+                }
+                | GitCheckoutKind::DanglingLinkedWorktree,
+            ) => {
+                tracing::warn!(
+                    raw = %path.display(),
+                    "rejecting direct import of parentless or dangling linked worktree"
+                );
+                return Err(invalid());
+            }
+            Err(err) => {
+                tracing::warn!(
+                    raw = %path.display(),
+                    ?err,
+                    "rejecting direct import after git checkout inspection error"
+                );
+                return Err(invalid());
+            }
+            Ok(GitCheckoutKind::Standalone | GitCheckoutKind::None) => None,
+        };
+        return Ok((path, resolved_workspace_root));
+    }
+    Ok((path, None))
+}
+
+#[cfg(unix)]
+fn fingerprint_resolved_repo(dest: &str) -> Result<Fingerprint, Rejection> {
+    let dest_path = Path::new(dest);
+    let checked = fs::symlink_metadata(dest_path).map_err(|_| invalid())?;
+    let (source, stat) = open_source(SourceKind::Repo, dest_path)?;
+    if stat_identity(&stat) != (checked.dev(), checked.ino()) {
         return Err(invalid());
     }
-    Ok(path)
+    let digest = root_digest(SourceKind::Repo, &source)?;
+    Ok(fingerprint(&stat, digest))
 }
 
 #[cfg(unix)]
@@ -188,7 +247,7 @@ pub fn scan(kind: SourceKind, raw: &str, state_dir: &Path) -> Result<Scan, Rejec
     if kind.is_snapshot() {
         return super::snapshots::scan(kind, raw, state_dir);
     }
-    let path = contained_source(kind, raw, state_dir)?;
+    let (path, resolved_workspace_root) = contained_source(kind, raw, state_dir)?;
     let checked = fs::symlink_metadata(&path).map_err(|_| invalid())?;
     #[cfg(any(test, feature = "test-support"))]
     hooks::before_open();
@@ -200,8 +259,14 @@ pub fn scan(kind: SourceKind, raw: &str, state_dir: &Path) -> Result<Scan, Rejec
         SourceKind::Repo | SourceKind::Dir => (root_digest(kind, &source)?, Vec::new()),
         _ => read_session(source, stat.st_size as u64)?,
     };
+    let resolved_fingerprint = match (kind, resolved_workspace_root.as_deref()) {
+        (SourceKind::Repo | SourceKind::Dir, Some(dest)) => Some(fingerprint_resolved_repo(dest)?),
+        _ => None,
+    };
     Ok(Scan {
         path: path.to_str().ok_or_else(invalid)?.to_owned(),
+        resolved_workspace_root,
+        resolved_fingerprint,
         fingerprint: fingerprint(&stat, digest),
         turns,
         items: Vec::new(),
@@ -292,6 +357,17 @@ fn git_digest(tag: char, (dev, ino): (u64, u64)) -> String {
     format!("git:{tag}:{dev}:{ino}")
 }
 
+#[cfg(not(unix))]
+fn fingerprint_resolved_repo(dest: &str) -> Result<Fingerprint, Rejection> {
+    let dest_path = Path::new(dest);
+    #[cfg(windows)]
+    let (_file, metadata, (dev, ino)) = open_source_windows(SourceKind::Repo, dest_path)?;
+    #[cfg(not(windows))]
+    let (metadata, (dev, ino)) = (source_metadata(SourceKind::Repo, dest_path)?, (0u64, 0u64));
+    let digest = root_digest(SourceKind::Repo, dest_path)?;
+    Ok(portable_fingerprint(&metadata, dev, ino, digest))
+}
+
 /// Portable scan without fd anchoring: links and reparse points are refused outright on open.
 #[cfg(not(unix))]
 #[doc(hidden)]
@@ -299,7 +375,7 @@ pub fn scan(kind: SourceKind, raw: &str, state_dir: &Path) -> Result<Scan, Rejec
     if kind.is_snapshot() {
         return super::snapshots::scan(kind, raw, state_dir);
     }
-    let path = contained_source(kind, raw, state_dir)?;
+    let (path, resolved_workspace_root) = contained_source(kind, raw, state_dir)?;
     #[cfg(any(test, feature = "test-support"))]
     hooks::before_open();
     #[cfg(windows)]
@@ -314,8 +390,14 @@ pub fn scan(kind: SourceKind, raw: &str, state_dir: &Path) -> Result<Scan, Rejec
             read_session_file(file, metadata.len())?
         }
     };
+    let resolved_fingerprint = match (kind, resolved_workspace_root.as_deref()) {
+        (SourceKind::Repo | SourceKind::Dir, Some(dest)) => Some(fingerprint_resolved_repo(dest)?),
+        _ => None,
+    };
     Ok(Scan {
         path: path.to_str().ok_or_else(invalid)?.to_owned(),
+        resolved_workspace_root,
+        resolved_fingerprint,
         fingerprint: portable_fingerprint(&metadata, dev, ino, digest),
         turns,
         items: Vec::new(),

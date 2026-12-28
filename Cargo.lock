@@ -878,6 +878,7 @@ dependencies = [
  "http",
  "prost",
  "prost-types",
+ "rustix",
  "serde",
  "serde_json",
  "sha2 0.11.3",
@@ -886,6 +887,7 @@ dependencies = [
  "tonic-prost",
  "tonic-prost-build",
  "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

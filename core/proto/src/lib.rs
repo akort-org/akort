@@ -56,6 +56,7 @@ mod model_rank;
 pub use model_rank::{DefaultModelRank, default_model_rank};
 pub mod onboarding;
 pub mod upstream_identity;
+pub mod worktree;
 
 mod limits;
 pub use limits::*;

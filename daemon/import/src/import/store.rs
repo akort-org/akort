@@ -86,6 +86,10 @@ pub struct ImportRecord {
     pub snapshot_flavor: Option<String>,
     #[prost(string, repeated, tag = "8")]
     pub selected_item_ids: Vec<String>,
+    #[prost(string, optional, tag = "9")]
+    pub resolved_workspace_root: Option<String>,
+    #[prost(message, optional, tag = "10")]
+    pub resolved_fingerprint: Option<Fingerprint>,
 }
 
 impl ImportRecord {
@@ -316,6 +320,29 @@ pub(super) fn copied_item_paths_for_source(
     .filter(|item| item.copy_ref.is_some())
     .map(|item| item.source_path)
     .collect())
+}
+
+/// Most recent committed `copy_ref` for `item_source_path` from the exact same `kind` and `source_root`.
+pub(super) fn copied_item_copy_ref_for_source(
+    sql: &Connection,
+    kind: SourceKind,
+    source_root: &str,
+    item_source_path: &str,
+) -> Result<Option<v1::Ref>, Rejection> {
+    Ok(query(
+        sql,
+        "WHERE state = 'committed' AND source_kind = ?1 AND source_path = ?2 ORDER BY updated_at_ms DESC, rowid DESC",
+        [kind.sql_kind(), source_root],
+    )
+    .map_err(storage_failed)?
+    .into_iter()
+    .filter(|row| row.kind == kind && row.path == source_root)
+    .flat_map(|row| row.record.items)
+    .find_map(|item| {
+        (item.source_path == item_source_path)
+            .then_some(item.copy_ref)
+            .flatten()
+    }))
 }
 
 /// Reads the SQLite `ReadCut` (`environment_id`, `stream_epoch`, head) inside the active snapshot.
@@ -730,6 +757,89 @@ mod tests {
         assert!(
             find_by_copy(&sql, &mk_ref("projects", "project-reused"), "owner").is_err(),
             "reused copy_ref not in record.created must not match"
+        );
+    }
+
+    #[test]
+    fn copied_item_copy_ref_for_source_returns_latest_matching_copy_ref() {
+        let sql = Connection::open_in_memory().expect("mem db");
+        sql.execute_batch(
+            "CREATE TABLE import_sessions (
+                import_id TEXT PRIMARY KEY,
+                actor TEXT NOT NULL,
+                source_kind TEXT NOT NULL,
+                source_path TEXT NOT NULL,
+                state TEXT NOT NULL,
+                preview BLOB,
+                created_at_ms INTEGER NOT NULL,
+                updated_at_ms INTEGER NOT NULL
+            );",
+        )
+        .expect("schema");
+        let mk_ref = |kind: &str, id: &str| v1::Ref {
+            kind: kind.into(),
+            id: id.into(),
+            revision: 1,
+            ..Default::default()
+        };
+        let insert_committed =
+            |id: &str, kind: SourceKind, path: &str, copy: Option<v1::Ref>, ts: i64| {
+                let row = ImportRow {
+                    id: id.into(),
+                    actor: "owner".into(),
+                    kind,
+                    path: path.into(),
+                    state: State::Committed,
+                    record: ImportRecord {
+                        items: vec![v1::ImportItem {
+                            source_path: "project:u1".into(),
+                            copy_ref: copy,
+                            ..Default::default()
+                        }],
+                        snapshot_flavor: kind.stored_flavor().map(str::to_owned),
+                        ..Default::default()
+                    },
+                };
+                insert(&sql, &row, ts).expect("insert");
+            };
+        insert_committed(
+            "imp-1",
+            SourceKind::T3Code,
+            "/t3",
+            Some(mk_ref("projects", "p-old")),
+            10,
+        );
+        insert_committed(
+            "imp-2",
+            SourceKind::T3Code,
+            "/t3",
+            Some(mk_ref("projects", "p-new")),
+            20,
+        );
+        insert_committed("imp-3", SourceKind::T3Code, "/t3", None, 30);
+        insert_committed(
+            "imp-other-src",
+            SourceKind::T3Code,
+            "/other",
+            Some(mk_ref("projects", "p-other")),
+            40,
+        );
+        insert_committed(
+            "imp-other-kind",
+            SourceKind::ClaudeCode,
+            "/t3",
+            Some(mk_ref("projects", "p-claude")),
+            50,
+        );
+
+        let found = copied_item_copy_ref_for_source(&sql, SourceKind::T3Code, "/t3", "project:u1")
+            .expect("query")
+            .expect("some");
+        assert_eq!(found.id, "p-new");
+        assert!(
+            copied_item_copy_ref_for_source(&sql, SourceKind::T3Code, "/missing", "project:u1")
+                .expect("query")
+                .is_none()
         );
     }
 }

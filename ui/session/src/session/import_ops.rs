@@ -1,8 +1,15 @@
 //! The staged, committed and cleaned-up steps of one workspace import.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 use akort_client::AkortStore;
+use akort_proto::{
+    onboarding::normalize_workspace_key,
+    worktree::{
+        ResolvedWorkspace, collect_known_workspace_roots, deterministic_cwd_project_key,
+        legacy_posix_cwd_project_key, resolve_workspace_path,
+    },
+};
 
 use super::{ReceiptOutcome, WorkspaceImportOp, classify_receipt};
 use crate::v1;
@@ -67,6 +74,160 @@ async fn cancel_temp_import(
         },
         Err(error) => {
             tracing::warn!(%label, manifest_id = %temp_ref.id, %error, "cleanup cancel of temporary import manifest failed");
+        }
+    }
+}
+
+fn trimmed_non_empty(raw: Option<&str>) -> Option<&str> {
+    raw.map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn item_ws_key(item: &v1::ImportItem) -> Option<String> {
+    trimmed_non_empty(item.workspace_root.as_deref()).and_then(normalize_workspace_key)
+}
+
+fn confirmed_refreshed_project_key<'a>(
+    expected_paths: &BTreeSet<&str>,
+    matched_paths: &BTreeSet<&str>,
+    old_rows: &[v1::ImportItem],
+    refreshed_rows: &'a [v1::ImportItem],
+    old_proj_key: Option<&str>,
+    old_key: Option<&str>,
+) -> Option<&'a str> {
+    let skipped = Some(v1::ImportItemDisposition::Skipped as i32);
+    let mut confirmed_key: Option<&'a str> = None;
+    for old_thread in old_rows {
+        let thread_path = old_thread.source_path.as_str();
+        if old_thread.disposition == skipped
+            || old_thread.item_kind.as_deref() != Some("thread")
+            || !expected_paths.contains(thread_path)
+            || !matched_paths.contains(thread_path)
+        {
+            continue;
+        }
+        let belongs = match trimmed_non_empty(old_thread.project_key.as_deref()) {
+            Some(tk) => old_proj_key == Some(tk),
+            None => old_key.is_some() && item_ws_key(old_thread).as_deref() == old_key,
+        };
+        if !belongs {
+            continue;
+        }
+        for refreshed_thread in refreshed_rows {
+            if refreshed_thread.disposition == skipped
+                || refreshed_thread.item_kind.as_deref() != Some("thread")
+                || refreshed_thread.source_path != thread_path
+            {
+                continue;
+            }
+            let Some(new_key) = trimmed_non_empty(refreshed_thread.project_key.as_deref()) else {
+                continue;
+            };
+            match confirmed_key {
+                None => confirmed_key = Some(new_key),
+                Some(existing) if existing == new_key => {}
+                Some(_) => return None,
+            }
+        }
+    }
+    confirmed_key
+}
+
+struct ReconcileOut<'a, 'b> {
+    matched_paths: &'b mut BTreeSet<&'a str>,
+    confirm_paths: &'b mut BTreeSet<&'a str>,
+    seen_ids: &'b mut HashSet<String>,
+    matched_ids: &'b mut Vec<String>,
+}
+
+fn reconcile_project_source_paths<'a>(
+    source_kind: &str,
+    expected_paths: &BTreeSet<&'a str>,
+    old_rows: &[v1::ImportItem],
+    refreshed_rows: &'a [v1::ImportItem],
+    out: &mut ReconcileOut<'a, '_>,
+) {
+    if !matches!(source_kind, "claude_code" | "codex") {
+        return;
+    }
+    let skipped = Some(v1::ImportItemDisposition::Skipped as i32);
+    let old_known_roots = collect_known_workspace_roots(
+        old_rows
+            .iter()
+            .filter(|item| item.disposition != skipped)
+            .filter_map(|item| trimmed_non_empty(item.workspace_root.as_deref())),
+    );
+
+    for &expected in expected_paths {
+        if out.matched_paths.contains(expected) || !expected.starts_with("project:") {
+            continue;
+        }
+        let Some(old_proj) = old_rows.iter().find(|item| {
+            item.disposition != skipped
+                && item.item_kind.as_deref() == Some("project")
+                && item.source_path == expected
+        }) else {
+            continue;
+        };
+        let Some(old_ws) = trimmed_non_empty(old_proj.workspace_root.as_deref()) else {
+            continue;
+        };
+        let (old_canon_key, _) = deterministic_cwd_project_key(old_ws);
+        let matches_old_ws = expected == format!("project:{old_canon_key}")
+            || legacy_posix_cwd_project_key(old_ws)
+                .is_some_and(|legacy| expected == format!("project:{legacy}"));
+        if !matches_old_ws {
+            continue;
+        }
+        let ResolvedWorkspace::Canonical(resolved_root) =
+            resolve_workspace_path(old_ws, &old_known_roots)
+        else {
+            continue;
+        };
+        let Some(target_key) = normalize_workspace_key(&resolved_root) else {
+            continue;
+        };
+        let old_key = normalize_workspace_key(old_ws);
+        let (canon_key, _) = deterministic_cwd_project_key(&resolved_root);
+        let canon_source_path = format!("project:{canon_key}");
+        if canon_source_path == expected {
+            continue;
+        }
+        let old_proj_key = trimmed_non_empty(old_proj.project_key.as_deref())
+            .or_else(|| trimmed_non_empty(expected.strip_prefix("project:")));
+        if confirmed_refreshed_project_key(
+            expected_paths,
+            out.matched_paths,
+            old_rows,
+            refreshed_rows,
+            old_proj_key,
+            old_key.as_deref(),
+        ) != Some(canon_key.as_str())
+        {
+            continue;
+        }
+        let matches: Vec<(&v1::ImportItem, &str)> = refreshed_rows
+            .iter()
+            .filter_map(|item| {
+                if item.disposition == skipped
+                    || item.item_kind.as_deref() != Some("project")
+                    || item.source_path != canon_source_path
+                    || trimmed_non_empty(item.project_key.as_deref()) != Some(canon_key.as_str())
+                    || item_ws_key(item).as_deref() != Some(target_key.as_str())
+                {
+                    return None;
+                }
+                let id = trimmed_non_empty(item.r#ref.as_ref().map(|r| r.id.as_str()))?;
+                Some((item, id))
+            })
+            .collect();
+        if matches.len() != 1 {
+            continue;
+        }
+        let (refreshed, id) = matches[0];
+        out.matched_paths.insert(expected);
+        out.confirm_paths.insert(refreshed.source_path.as_str());
+        if out.seen_ids.insert(id.to_owned()) {
+            out.matched_ids.push(id.to_owned());
         }
     }
 }
@@ -137,6 +298,7 @@ pub(super) async fn execute_workspace_import_op(
             if expected_paths.is_empty() {
                 return Err(format!("{label}: no selected source paths to restage"));
             }
+            let source_kind = source_ref.kind.clone();
             let previewed = store
                 .preview_import(source_ref)
                 .await
@@ -153,7 +315,8 @@ pub(super) async fn execute_workspace_import_op(
             };
             let mut matched_ids = Vec::new();
             let mut seen_ids = HashSet::new();
-            let mut matched_paths = std::collections::BTreeSet::new();
+            let mut matched_paths = BTreeSet::new();
+            let mut confirm_paths = BTreeSet::new();
             for item in &listed.rows {
                 if item.disposition == Some(v1::ImportItemDisposition::Skipped as i32) {
                     continue;
@@ -166,8 +329,34 @@ pub(super) async fn execute_workspace_import_op(
                         .filter(|id| !id.is_empty())
                 {
                     matched_paths.insert(item.source_path.as_str());
+                    confirm_paths.insert(item.source_path.as_str());
                     if seen_ids.insert(id.to_owned()) {
                         matched_ids.push(id.to_owned());
+                    }
+                }
+            }
+            if matched_paths.len() < expected_paths.len()
+                && matches!(source_kind.as_str(), "claude_code" | "codex")
+                && expected_paths.iter().any(|p| p.starts_with("project:"))
+            {
+                match store.import_items(manifest_ref.clone()).await {
+                    Ok(old_listed) => {
+                        let mut out = ReconcileOut {
+                            matched_paths: &mut matched_paths,
+                            confirm_paths: &mut confirm_paths,
+                            seen_ids: &mut seen_ids,
+                            matched_ids: &mut matched_ids,
+                        };
+                        reconcile_project_source_paths(
+                            &source_kind,
+                            &expected_paths,
+                            &old_listed.rows,
+                            &listed.rows,
+                            &mut out,
+                        );
+                    }
+                    Err(error) => {
+                        tracing::debug!(%label, manifest_id = %manifest_ref.id, %error, "failed to load original staged import items for worktree project reconciliation");
                     }
                 }
             }
@@ -247,7 +436,7 @@ pub(super) async fn execute_workspace_import_op(
                 })
                 .map(|item| item.source_path.as_str())
                 .collect();
-            let unconfirmed = expected_paths
+            let unconfirmed = confirm_paths
                 .iter()
                 .filter(|p| !confirmed_paths.contains(*p))
                 .count();
@@ -329,5 +518,192 @@ pub(super) async fn execute_workspace_import_op(
             )?);
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(id: &str, sp: &str, ws: &str, key: Option<&str>) -> v1::ImportItem {
+        let kind = sp.split(':').next().unwrap_or("project").to_owned();
+        v1::ImportItem {
+            r#ref: Some(v1::Ref {
+                kind: "import_items".to_owned(),
+                id: id.to_owned(),
+                ..Default::default()
+            }),
+            source_path: sp.to_owned(),
+            item_kind: Some(kind),
+            workspace_root: Some(ws.to_owned()),
+            project_key: key.map(str::to_owned),
+            disposition: Some(v1::ImportItemDisposition::New as i32),
+            ..Default::default()
+        }
+    }
+
+    fn pk(ws: &str) -> (String, String) {
+        let k = deterministic_cwd_project_key(ws).0;
+        let sp = format!("project:{k}");
+        (k, sp)
+    }
+
+    fn wt_roots(tag: &str) -> (std::path::PathBuf, String, String) {
+        let b = std::env::temp_dir().join(format!("akort-reconcile-{tag}-{}", std::process::id()));
+        let (main, wt) = (b.join("repo"), b.join("wt"));
+        let g = main.join(".git/worktrees/wt");
+        std::fs::create_dir_all(&g).unwrap();
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::write(g.join("commondir"), "../..\n").unwrap();
+        let gf = format!("{}\n", wt.join(".git").display());
+        let wf = format!("gitdir: {}\n", g.display());
+        std::fs::write(g.join("gitdir"), gf).unwrap();
+        std::fs::write(wt.join(".git"), wf).unwrap();
+        let norm = |d: &std::path::Path| {
+            normalize_workspace_key(&std::fs::canonicalize(d).unwrap().to_string_lossy()).unwrap()
+        };
+        let (m, w) = (norm(&main), norm(&wt));
+        (b, m, w)
+    }
+
+    fn run<'a>(
+        kind: &str,
+        exp: &[&'a str],
+        old: &[v1::ImportItem],
+        fresh: &'a [v1::ImportItem],
+        pre: &[&'a str],
+    ) -> (BTreeSet<&'a str>, BTreeSet<&'a str>, Vec<String>) {
+        let exp: BTreeSet<&'a str> = exp.iter().copied().collect();
+        let (mut m, mut c, mut s, mut i) = (
+            pre.iter().copied().collect(),
+            BTreeSet::new(),
+            HashSet::new(),
+            Vec::new(),
+        );
+        let mut out = ReconcileOut {
+            matched_paths: &mut m,
+            confirm_paths: &mut c,
+            seen_ids: &mut s,
+            matched_ids: &mut i,
+        };
+        reconcile_project_source_paths(kind, &exp, old, fresh, &mut out);
+        (m, c, i)
+    }
+
+    #[test]
+    fn reconcile_never_substitutes_t3_project_even_when_thread_reassigned() {
+        let (b, main, wt) = wt_roots("t3-no-sub");
+        let old = [
+            row("a", "project:proj-a", &wt, Some("proj-a")),
+            row("t", "thread:1", &wt, Some("proj-a")),
+        ];
+        let fresh = [
+            row("b", "project:proj-b", &main, Some("proj-b")),
+            row("t2", "thread:1", &main, Some("proj-b")),
+        ];
+        let exp = ["project:proj-a", "thread:1"];
+        let (m, c, ids) = run("t3_code", &exp, &old, &fresh, &["thread:1"]);
+        let _ = std::fs::remove_dir_all(&b);
+        assert_eq!(m, BTreeSet::from(["thread:1"]));
+        assert!(c.is_empty() && ids.is_empty());
+    }
+
+    #[test]
+    fn reconcile_collapses_old_claude_live_worktree_project_to_canonical_project() {
+        let (b, main, wt) = wt_roots("collapse");
+        let ((wk, wsp), (mk, msp)) = (pk(&wt), pk(&main));
+        let orphan = "/nowhere/.t3/worktrees/missing/t3-x";
+        let old = [
+            row("old-wt", &wsp, &wt, Some(&wk)),
+            row("old-t", "thread:1", &wt, Some(&wk)),
+            row("o", "project:orphan", orphan, None),
+        ];
+        let fresh = [
+            row("new-main", &msp, &main, Some(&mk)),
+            row("new-t", "thread:1", &main, Some(&mk)),
+        ];
+        let exp = [wsp.as_str(), "project:orphan", "thread:1"];
+        let (m, c, ids) = run("claude_code", &exp, &old, &fresh, &["thread:1"]);
+        let _ = std::fs::remove_dir_all(&b);
+        assert_eq!(m, BTreeSet::from([wsp.as_str(), "thread:1"]));
+        assert_eq!(c, BTreeSet::from([msp.as_str()]));
+        assert_eq!(ids, vec!["new-main"]);
+    }
+
+    #[test]
+    fn reconcile_does_not_substitute_deleted_worktree_project_when_only_unrelated_project_survives()
+    {
+        let (b, main, wt) = wt_roots("deleted-wt");
+        let (wk, wsp) = pk(&wt);
+        let old = [
+            row("old-wt", &wsp, &wt, Some(&wk)),
+            row("o", "project:other", &main, Some("other")),
+            row("ot", "thread:other", &main, Some("other")),
+        ];
+        let fresh = [
+            row("no", "project:other", &main, Some("other")),
+            row("nt", "thread:other", &main, Some("other")),
+        ];
+        let (m, c, ids) = run("claude_code", &[wsp.as_str()], &old, &fresh, &[]);
+        let _ = std::fs::remove_dir_all(&b);
+        assert!(m.is_empty() && c.is_empty() && ids.is_empty());
+    }
+
+    #[test]
+    fn reconcile_does_not_substitute_deleted_non_worktree_project_sharing_root() {
+        let (sk, ssp) = pk("/projects/shared");
+        let s = "/projects/shared";
+        let old = [
+            row("a", &ssp, s, Some(&sk)),
+            row("b", "project:kept-b", s, None),
+        ];
+        let fresh = [row("nb", "project:kept-b", s, None)];
+        let (m, c, ids) = run("claude_code", &[ssp.as_str()], &old, &fresh, &[]);
+        assert!(m.is_empty() && c.is_empty() && ids.is_empty());
+    }
+
+    #[test]
+    fn reconcile_does_not_substitute_when_multiple_refreshed_projects_share_target_root() {
+        let (b, main, wt) = wt_roots("ambig");
+        let ((wk, wsp), (mk, msp)) = (pk(&wt), pk(&main));
+        let old = [
+            row("old-wt", &wsp, &wt, Some(&wk)),
+            row("old-t", "thread:1", &wt, Some(&wk)),
+        ];
+        let fresh = [
+            row("a", &msp, &main, Some(&mk)),
+            row("b", &msp, &main, Some(&mk)),
+            row("t", "thread:1", &main, Some(&mk)),
+        ];
+        let exp = [wsp.as_str(), "thread:1"];
+        let (m, c, ids) = run("claude_code", &exp, &old, &fresh, &["thread:1"]);
+        let _ = std::fs::remove_dir_all(&b);
+        assert_eq!(m, BTreeSet::from(["thread:1"]));
+        assert!(c.is_empty() && ids.is_empty());
+    }
+
+    #[test]
+    fn reconcile_does_not_substitute_when_linked_threads_disagree_on_project_key() {
+        let (b, main, wt) = wt_roots("conflict");
+        let ((wk, wsp), (mk, msp)) = (pk(&wt), pk(&main));
+        let old = [
+            row("old-wt", &wsp, &wt, Some(&wk)),
+            row("t1", "thread:1", &wt, Some(&wk)),
+            row("t2", "thread:2", &wt, Some(&wk)),
+        ];
+        let fresh = [
+            row("na", &msp, &main, Some(&mk)),
+            row("nb", "project:other-b", &main, Some("other-b")),
+            row("nt1", "thread:1", &main, Some(&mk)),
+            row("nt2", "thread:2", &main, Some("other-b")),
+        ];
+        let (exp, pre) = (
+            [wsp.as_str(), "thread:1", "thread:2"],
+            ["thread:1", "thread:2"],
+        );
+        let (m, c, ids) = run("claude_code", &exp, &old, &fresh, &pre);
+        let _ = std::fs::remove_dir_all(&b);
+        assert_eq!(m, BTreeSet::from(pre));
+        assert!(c.is_empty() && ids.is_empty());
     }
 }

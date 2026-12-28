@@ -278,6 +278,21 @@ pub fn merge_and_deduplicate_workspaces(
     workspaces
 }
 
+pub fn is_raw_project_key_title(title: &str, project_key: Option<&str>) -> bool {
+    let trimmed = title.trim();
+    if trimmed.is_empty() || uuid::Uuid::parse_str(trimmed).is_ok() {
+        return true;
+    }
+    if project_key.map(str::trim) == Some(trimmed)
+        && let Some((prefix, suffix)) = trimmed.rsplit_once('-')
+    {
+        return !prefix.is_empty()
+            && suffix.len() == 8
+            && suffix.bytes().all(|b| b.is_ascii_hexdigit());
+    }
+    false
+}
+
 pub fn format_relative_recency(updated_at_ms: Option<i64>, now_ms: i64) -> String {
     let Some(ts) = updated_at_ms else {
         return "older".to_owned();
@@ -483,5 +498,56 @@ mod tests {
             Some(r"C:\Users\dev\akort".to_owned())
         );
         assert_eq!(normalize_workspace_key(r"\\?\UNC\server\share\akort"), None);
+    }
+
+    #[test]
+    fn raw_project_key_title_detection() {
+        assert!(is_raw_project_key_title("", None));
+        assert!(is_raw_project_key_title("   ", Some("akort")));
+        assert!(is_raw_project_key_title(
+            "e4cc0afc-8e8d-4e2c-9b66-cdeba4f1ccb1",
+            None
+        ));
+        assert!(is_raw_project_key_title(
+            "  E4CC0AFC-8E8D-4E2C-9B66-CDEBA4F1CCB1  ",
+            Some("other")
+        ));
+        assert!(is_raw_project_key_title(
+            "horizonmc-8604f0f7",
+            Some("horizonmc-8604f0f7")
+        ));
+        assert!(is_raw_project_key_title(
+            "  my-app-DEADBEEF ",
+            Some("my-app-DEADBEEF")
+        ));
+        assert!(!is_raw_project_key_title("horizonmc-8604f0f7", None));
+        assert!(!is_raw_project_key_title(
+            "horizonmc-8604f0f7",
+            Some("other-8604f0f7")
+        ));
+        assert!(!is_raw_project_key_title("horizonmc", Some("horizonmc")));
+        assert!(!is_raw_project_key_title(
+            "horizonmc-8604f0f",
+            Some("horizonmc-8604f0f")
+        ));
+        assert!(!is_raw_project_key_title(
+            "horizonmc-8604f0f7a",
+            Some("horizonmc-8604f0f7a")
+        ));
+        assert!(!is_raw_project_key_title(
+            "horizonmc-8604f0fg",
+            Some("horizonmc-8604f0fg")
+        ));
+        assert!(!is_raw_project_key_title("-8604f0f7", Some("-8604f0f7")));
+        assert!(!is_raw_project_key_title("Akort", Some("akort-12345678")));
+        assert!(!is_raw_project_key_title("my-app-deadbeef", None));
+        assert!(!is_raw_project_key_title(
+            "my-app-deadbeef",
+            Some("my-app-deadbeef-12345678")
+        ));
+        assert!(!is_raw_project_key_title(
+            "my-app-deadbeef",
+            Some("e4cc0afc-8e8d-4e2c-9b66-cdeba4f1ccb1")
+        ));
     }
 }
