@@ -27,75 +27,16 @@ from .manifest import (
     ManifestError,
     ScreenConfig,
 )
+from .tool_process import RunnerError, _format_output, scrub_ephemeral_paths
+from .tool_version import AkortDesignTool, require_min_version
 
 DEFAULT_AKORT_DESIGN_DEV_ROOT = Path("/projects/akort-design")
 WORKSPACE_MANIFEST = "akdesign.toml"
-_MAX_OUTPUT_CHARS = 800
 _DIRECT_REJECTED_RE = re.compile(r"(?i)(?:unknown|unrecognized|unexpected|invalid)[^\n]*--direct")
-_STAGING_PNG_PATH_RE = re.compile(r"(?:[^\s'\"()]+/)?\.[A-Za-z0-9._-]+\.tmp\.png")
-_TEMP_PARITY_DIR_RE = re.compile(
-    r"(?:[^\s'\"()]+/)?akort-parity-(?:akd|op|state)-[A-Za-z0-9_.-]+"
-)
-_STAGING_SEG_RE = re.compile(r"(?:[^\s'\"()]+/)?\.staging\.[A-Za-z0-9_.-]+")
-
-
-class RunnerError(RuntimeError):
-    """Raised when an export, Xvfb session, or desktop capture step fails."""
-
-    def __init__(self, message: str, *, diagnostic: str | None = None) -> None:
-        super().__init__(message)
-        self.diagnostic = diagnostic if diagnostic is not None else message
-
-
-def scrub_ephemeral_paths(
-    text: str,
-    *,
-    staging_paths: Sequence[Path] = (),
-    temp_dirs: Sequence[Path] = (),
-) -> str:
-    if not text:
-        return text
-    out = text
-    replacements: list[tuple[str, str]] = []
-    for path in staging_paths:
-        for variant in {str(path), str(path.resolve())}:
-            if variant:
-                replacements.append((variant, "<staging-png>"))
-    for path in temp_dirs:
-        for variant in {str(path), str(path.resolve())}:
-            if variant:
-                replacements.append((variant, "<tmp-dir>"))
-    for needle, token in sorted(replacements, key=lambda item: len(item[0]), reverse=True):
-        out = out.replace(needle, token)
-    out = _STAGING_PNG_PATH_RE.sub("<staging-png>", out)
-    out = _TEMP_PARITY_DIR_RE.sub("<tmp-dir>", out)
-    out = _STAGING_SEG_RE.sub("<staging>", out)
-    return out
 
 
 def _is_executable_file(path: Path) -> bool:
     return path.is_file() and os.access(path, os.X_OK)
-
-
-def _decode_stream(data: str | bytes | None) -> str:
-    if data is None:
-        return ""
-    return data.decode("utf-8", errors="replace") if isinstance(data, bytes) else data
-
-
-def _format_output(stdout: str | bytes | None, stderr: str | bytes | None) -> str:
-    parts = []
-    err_text, out_text = _decode_stream(stderr).strip(), _decode_stream(stdout).strip()
-    if err_text:
-        parts.append(f"stderr: {err_text}")
-    if out_text:
-        parts.append(f"stdout: {out_text}")
-    if not parts:
-        return ""
-    combined = " | ".join(parts)
-    if len(combined) > _MAX_OUTPUT_CHARS:
-        combined = combined[: _MAX_OUTPUT_CHARS - 3] + "..."
-    return f" ({combined})"
 
 
 def _resolve_explicit_bin(value: Path | str, label: str, *, which: Callable[[str], str | None]) -> Path:
@@ -163,6 +104,13 @@ def resolve_akort_design_bin(
         "akort-design binary not found; pass --akort-design-bin, set AKORT_DESIGN_BIN, "
         f"install akort-design in PATH, or build {base / 'target' / 'release' / 'akort-design'} (or debug)"
     )
+
+
+def require_akort_design(
+    explicit: Path | str | None = None, *, timeout_secs: float | None = None
+) -> AkortDesignTool:
+    """Resolve the binary about to be run and refuse it below the minimum version."""
+    return require_min_version(resolve_akort_design_bin(explicit), timeout_secs=timeout_secs)
 
 
 def _validate_export_targets(screen: ScreenConfig) -> list[tuple[str, str]]:
@@ -445,7 +393,7 @@ def export_with_engine(
                 f"({screen.page!r}); use 'node' or 'page_id', or pass --engine openpencil"
             )
         theme_path, theme_rel = _resolve_theme_rel(screen, resolved_root)
-        akd_bin = resolve_akort_design_bin(akort_design_bin)
+        akd_bin = require_akort_design(akort_design_bin, timeout_secs=deadline - time.monotonic()).path
         if suffix in AKD_SUFFIXES:
             _run_akd_with_legacy_fallback(
                 build_cmd=lambda root, src, thm: build_akort_design_render_command(
@@ -549,7 +497,7 @@ def export_with_engine(
         )
     else:
         _, theme_rel = _resolve_theme_rel(screen, resolved_root)
-        akd_bin = resolve_akort_design_bin(akort_design_bin)
+        akd_bin = require_akort_design(akort_design_bin, timeout_secs=deadline - time.monotonic()).path
         op_bin = resolve_openpencil_bin(openpencil_bin)
         with tempfile.TemporaryDirectory(prefix="akort-parity-op-") as tmp_str:
             tmp_dir = Path(tmp_str)

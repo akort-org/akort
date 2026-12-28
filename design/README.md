@@ -22,7 +22,8 @@ Compares `akort-design` (primary) or OpenPencil (fallback) `.akd` (legacy `.akde
 - `spacing_grid` in `akdesign.toml` is 4 px and applies to literal values; off-grid spacing needs a `space` token.
 - The faint dot grid behind the tree and plan canvases is left out. The disabled Send label and the Start thread keycap are more contrasty than the app so that they meet WCAG AA.
 - To read an exported `.fig` back in, build a page from `design/pages/`. A `.fig` built directly from a screen needs `import --split`.
-- Check changes with `akort-design --root design check akdesign.toml`, `lint` and `fmt --check`.
+- `line-height` needs a unit: `20px`, `140%` or `auto`. akort-design 1.1.0 and later reject a bare number.
+- Check changes with `./scripts/design-parity validate`. It runs `akort-design --root design <step> akdesign.toml` for `check`, `lint` and `fmt --check`, which cover every `.akdesign` file under `tokens/`, `components/`, `screens/` and `pages/`, including files that no screen uses. To fix formatting, run `akort-design --root design fmt akdesign.toml`.
 
 ## Manifest Schema (`design/parity.toml`)
 
@@ -54,6 +55,8 @@ Compares `akort-design` (primary) or OpenPencil (fallback) `.akd` (legacy `.akde
 
 ### Reference Export Engines & Binary Resolution
 
+`akort-design` 1.1.0 is the minimum version. The harness runs `akort-design --version` before it uses the binary, with either engine, and fails if the version is older (`1.1.0-rc1` counts as older), unreadable, or not reported within 10 seconds. There is no fallback. OpenPencil exports of `.fig` sources do not use `akort-design` and skip this test.
+
 - **`akort-design` (default)**:
   - `.akd` (primary) and `.akdesign` (legacy alias) sources run `akort-design --root <workspace> render <source> --direct -f png -s <scale> -o <out>` (plus `--node`, `--viewport`, `--mode`, `--theme` when configured). `<workspace>` is the nearest ancestor of the source that holds `akdesign.toml`, never above the repo root, or the repo root when there is none. Source and theme are passed relative to it.
   - Parity uses direct rendering, so it does not validate the `.fig` round trip. A binary without `render --direct` fails; the harness never falls back to compile-first rendering.
@@ -78,17 +81,29 @@ Run via `./scripts/design-parity`:
 
 ```bash
 ./scripts/design-parity list [--manifest <path>] [--json <path>]
+./scripts/design-parity validate [--manifest <path>] [--akort-design-bin <path>] [--timeout <seconds>] [--json <path>]
 ./scripts/design-parity export [--screen <id>...] [--out-dir <dir>] [--engine akort-design|openpencil] [--akort-design-bin <path>] [--openpencil-bin <path>]
 ./scripts/design-parity capture [--screen <id>...] [--out-dir <dir>] [--desktop-bin <path>] [--size WxH]
 ./scripts/design-parity compare <ref.png> <app.png> [--diff <diff.png>] [--side-by-side <cmp.png>] [--max-diff-pct N] [--color-threshold T] [--min-ssim S] [--no-min-ssim] [--no-ignore-aa] [--json <report.json>]
-./scripts/design-parity check [--screen <id>...] [--out-dir <dir>] [--engine akort-design|openpencil] [--desktop-bin <path>] [--akort-design-bin <path>] [--openpencil-bin <path>] [--json <report.json>] [--skip-export] [--skip-capture]
+./scripts/design-parity check [--screen <id>...] [--out-dir <dir>] [--engine akort-design|openpencil] [--desktop-bin <path>] [--akort-design-bin <path>] [--openpencil-bin <path>] [--json <report.json>] [--skip-validate] [--skip-export] [--skip-capture] [--require-enabled] [--timeout <seconds>]
 ```
+
+### Source Validation
+
+`validate` runs `check`, `lint` and `fmt --check` on the sources of every screen in the manifest, disabled ones included. All three steps run even if one fails, and `--timeout` (default 60) limits each step.
+
+- Each design workspace is validated once, through its `akdesign.toml`. A source that this does not cover is validated on its own: one with no `akdesign.toml` above it, one outside the four module directories, or a `.akd` file.
+- `akort-design` 1.1.0 itself rejects the `.akd` extension, so a `.akd` source fails validation even though export can still stage it. Use `.akdesign`.
+- `.fig` sources have nothing to validate, and the output says so. A manifest with nothing to validate is an error (exit 2).
+- Errors and wrong formatting fail. Warnings do not: many of them describe the shipped app, such as desktop controls smaller than 44 px. Their count is always printed, and `akort-design --root design lint akdesign.toml` lists them. Do not relax `[rules]` in `akdesign.toml` to remove them.
+
+`check` validates the selected screens once before it exports them. If validation fails, the screens are still compared, but the run fails with exit 1. `--skip-validate` turns validation off, and `--skip-export` does too because it needs no `akort-design`; both print a warning.
 
 ### Exit Codes
 
 - `0` — all selected screens passed, or 0 enabled screens were selected.
-- `1` — parity failure, or a runtime/IO error.
-- `2` — CLI argument error or manifest validation error.
+- `1` — parity failure, source validation failure, or a runtime/IO error.
+- `2` — CLI argument error, manifest validation error, nothing to validate (`validate`), or no enabled screens with `--require-enabled`.
 
 ## JSON Report Schemas
 
@@ -106,11 +121,17 @@ Passing `--json <path>` writes a UTF-8 JSON report:
   - `diff_bbox`: `{ x, y, width, height }` or `null`.
   - `ssim`: luminance SSIM score or `null` (for dimension mismatches).
   - `diff_path` / `side_by_side_path`: saved artifact paths or `null`.
-- **`check`**: `{ version, passed, summary, screens }`
+- **`validate`**: `{ version, manifest, validation }`, with `validation` as described under `check`.
+- **`check`**: `{ version, passed, summary, screens, validation }`
   - `version`: schema version (`1`).
-  - `passed`: boolean overall verdict.
-  - `summary`: `{ total, passed, failed, errored }`.
+  - `passed`: boolean overall verdict; `false` if a screen or the source validation failed.
+  - `summary`: `{ total, passed, failed, errored }`, counting screens only.
   - `screens`: array of per-screen objects (`id`, `status`, `passed`, `error`, `ref_path`, `app_path`, `diff_path`, `side_by_side_path`, `result`), where `result` matches the `compare` schema or is `null` on error.
+  - `validation`: `{ status, reason, tool_version, workspaces, unvalidated_sources }`.
+    - `status`: `"passed"`, `"failed"` or `"skipped"`; `reason` explains the last two and is otherwise `null`.
+    - `tool_version`: the `akort-design` version used, or `null` if none was accepted or needed.
+    - `workspaces`: one `{ root, target, screens, steps }` per validated target; each step is `{ step, passed, exit_code, summary, output }`, with `exit_code` `null` on a timeout.
+    - `unvalidated_sources`: `.fig` sources.
 
 ## How Parity Is Measured
 
@@ -131,7 +152,7 @@ Failed `export`, `capture`, or `check` runs clear stale outputs and publish atom
 ## Prerequisites
 
 - **Python 3** with `tomllib` (stdlib in 3.11+), `Pillow`, and `numpy`.
-- **`akort-design` CLI** — primary headless reference engine (resolved from `--akort-design-bin`, `AKORT_DESIGN_BIN`, `PATH`, or `/projects/akort-design/target/{release,debug}/akort-design`).
+- **`akort-design` CLI 1.1.0 or later** — primary headless reference engine (resolved from `--akort-design-bin`, `AKORT_DESIGN_BIN`, `PATH`, or `/projects/akort-design/target/{release,debug}/akort-design`). Install it with `cargo install --git https://github.com/akort-org/akort-design --tag v1.1.0 --locked --no-default-features --bin akort-design`.
 - **`openpencil` CLI (`v0.18.0+`)** — optional fallback reference engine invoked headlessly with `--engine openpencil`.
 - **`akort-desktop`** binary.
 - **`Xvfb`** for headless X11 display hosting.
@@ -140,8 +161,8 @@ Failed `export`, `capture`, or `check` runs clear stale outputs and publish atom
 
 ## Quick Workflow
 
-1. Drop `<screen>.akd` (or legacy `<screen>.akdesign` / `<screen>.fig`) into `design/screens/`.
-2. Point `source = "design/screens/<screen>.akd"` (or legacy `.akdesign` / `fig`) and set `enabled = true` in `design/parity.toml`.
+1. Drop `<screen>.akdesign` (or `<screen>.fig`) into `design/screens/`.
+2. Point `source = "design/screens/<screen>.akdesign"` (or `fig`) and set `enabled = true` in `design/parity.toml`.
 3. Run:
 
 ```bash
