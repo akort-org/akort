@@ -19,7 +19,7 @@ use akort_daemon::harness::pool::{
 use akort_daemon::harness::providers::production_runtimes;
 use akort_daemon::harness::{ProviderSignal, classify};
 use akort_daemon::mcp::advisories::{CommandSample, UsageSample};
-use akort_daemon::process::ProcfsHost;
+use akort_daemon::process::{Liveness, ProcfsHost};
 use axum::Router;
 use axum::body::Body;
 use axum::extract::{Path as UrlPath, Query, State};
@@ -806,6 +806,14 @@ impl ServeBackend for MockBackend {
             .lock()
             .get(&pid.pid)
             .is_some_and(|host| host.alive.load(Ordering::SeqCst))
+    }
+
+    fn liveness(&self, pid: &HostPid) -> Liveness {
+        if self.is_alive(pid) {
+            Liveness::Alive
+        } else {
+            Liveness::Exited
+        }
     }
 
     fn stop<'a>(&'a self, pid: &'a HostPid) -> Io<'a, Result<(), PoolError>> {

@@ -157,33 +157,40 @@ pub(crate) fn open_account_opencode_dir(account_home: &Path) -> Result<Option<Ow
 }
 
 #[cfg(unix)]
-pub(crate) fn write_private_file_at(
-    dir_fd: BorrowedFd<'_>,
-    name: &str,
-    bytes: &[u8],
-) -> Result<(), PoolError> {
-    use rustix::fs::{AtFlags, Mode, OFlags, fchmod, fsync, openat, renameat, unlinkat};
+pub(crate) fn stage_private_file_at(dir_fd: BorrowedFd<'_>, name: &str, bytes: &[u8]) -> Result<String, PoolError> {
+    use rustix::fs::{AtFlags, Mode, OFlags, fchmod, openat, unlinkat};
     validate_single_name(name)?;
     let temp = format!(".{name}.tmp.{}", uuid::Uuid::now_v7());
     let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let mode = Mode::RUSR | Mode::WUSR;
-    let mut file = File::from(
-        openat(dir_fd, &temp, flags, mode).map_err(|e| launch_err(format!("staging {name}: {e}")))?,
-    );
-    let res = (|| -> Result<(), PoolError> {
-        fchmod(&file, mode).map_err(|e| launch_err(format!("chmod {name}: {e}")))?;
-        file.write_all(bytes)
-            .and_then(|()| file.sync_all())
-            .map_err(|e| launch_err(format!("writing {name}: {e}")))?;
-        drop(file);
-        renameat(dir_fd, &temp, dir_fd, name)
-            .map_err(|e| launch_err(format!("publishing {name}: {e}")))
-    })();
+    let mut file = File::from(openat(dir_fd, &temp, flags, mode).map_err(|e| launch_err(format!("staging {name}: {e}")))?);
+    let res = fchmod(&file, mode).map_err(|e| launch_err(format!("chmod {name}: {e}")))
+        .and_then(|()| file.write_all(bytes).and_then(|()| file.sync_all()).map_err(|e| launch_err(format!("writing {name}: {e}"))));
+    drop(file);
     if let Err(err) = res {
         let _ = unlinkat(dir_fd, &temp, AtFlags::empty());
         return Err(err);
     }
+    Ok(temp)
+}
+
+#[cfg(unix)]
+pub(crate) fn publish_staged_file_at(dir_fd: BorrowedFd<'_>, temp: &str, name: &str) -> Result<(), PoolError> {
+    use rustix::fs::{fsync, renameat};
+    validate_single_name(name)?;
+    renameat(dir_fd, temp, dir_fd, name).map_err(|e| launch_err(format!("publishing {name}: {e}")))?;
     fsync(dir_fd).map_err(|e| launch_err(format!("syncing dir for {name}: {e}")))
+}
+
+#[cfg(unix)]
+pub(crate) fn write_private_file_at(dir_fd: BorrowedFd<'_>, name: &str, bytes: &[u8]) -> Result<(), PoolError> {
+    use rustix::fs::{AtFlags, unlinkat};
+    let temp = stage_private_file_at(dir_fd, name, bytes)?;
+    if let Err(err) = publish_staged_file_at(dir_fd, &temp, name) {
+        let _ = unlinkat(dir_fd, &temp, AtFlags::empty());
+        return Err(err);
+    }
+    Ok(())
 }
 
 #[cfg(unix)]

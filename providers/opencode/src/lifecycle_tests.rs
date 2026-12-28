@@ -15,7 +15,10 @@ use parking_lot::Mutex;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+use crate::home::prepare_agent_runtime_home;
+use crate::home_tests::{LiveMockBackend, TestEnv, launch_session, read_auth, session_key};
 use crate::lifecycle::OpenCodeLegacyHosts;
+use crate::oauth_lease::OAuthLeaseTable;
 use crate::provider::OpenCodeProvider;
 use crate::{
     AgentServe, BINDINGS_FILE, HOST_FILE, HOST_ISOLATION_VERSION, HostPid, HostRecord,
@@ -122,6 +125,7 @@ impl ServeBackend for LoopbackBackend {
     }
     fn identify(&self, pid: u32) -> Option<HostPid> { Some(HostPid { pid, start_identity: format!("mock:{pid}") }) }
     fn is_alive(&self, _: &HostPid) -> bool { true }
+    fn liveness(&self, _: &HostPid) -> Liveness { Liveness::Alive }
     fn stop<'a>(&'a self, _: &'a HostPid) -> akort_daemon_kernel::Io<'a, Result<(), PoolError>> { Box::pin(async { Ok(()) }) }
 }
 
@@ -203,36 +207,134 @@ async fn multi_binding_legacy_host_requires_confirmed_interrupt_before_unbound()
     let stored_unreach: Vec<StoredBinding> = serde_json::from_slice(&std::fs::read(unreach_dir.join(BINDINGS_FILE)).unwrap()).unwrap();
     assert!(stored_unreach.iter().all(|b| !b.unbound));
 
-    // Reachable multi-binding host confirms POST /api/session/{id}/interrupt before returning Unbound.
+    // Route-aware multi-binding host testing 200 interrupt and 404 confirmation via GET /api/session.
+    #[derive(Clone)]
+    struct MockRouteState {
+        interrupt_status: u16,
+        list_status: u16,
+        list_body: String,
+    }
+    let state = Arc::new(Mutex::new(MockRouteState {
+        interrupt_status: 200,
+        list_status: 200,
+        list_body: "[]".into(),
+    }));
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let seen: Arc<Mutex<Vec<String>>> = Arc::default();
     let seen_srv = seen.clone();
+    let state_srv = state.clone();
     tokio::spawn(async move {
         while let Ok((mut sock, _)) = listener.accept().await {
             let mut buf = [0u8; 1024];
             let n = sock.read(&mut buf).await.unwrap_or(0);
             let req = String::from_utf8_lossy(&buf[..n]).into_owned();
-            seen_srv.lock().push(req);
-            let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}").await;
+            let line = req.lines().next().unwrap_or("").to_owned();
+            seen_srv.lock().push(line.clone());
+            let st = state_srv.lock().clone();
+            let (code, body) = if line.starts_with("POST /api/session/") && line.contains("/interrupt ") {
+                (st.interrupt_status, if st.interrupt_status == 200 { "{}".into() } else { "not found".into() })
+            } else if line.starts_with("GET /api/session ") {
+                (st.list_status, st.list_body)
+            } else {
+                (404, "unknown route".into())
+            };
+            let reason = if code == 200 { "OK" } else { "Not Found" };
+            let resp = format!("HTTP/1.1 {code} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            let _ = sock.write_all(resp.as_bytes()).await;
         }
     });
 
     let mut sleeper = Sleeper::spawn();
     let uri = format!("http://127.0.0.1:{port}#legacy-multi");
-    let (b1, b2) = (binding("bind:1", &uri), binding("bind:2", &uri));
+    let (b1, b2, b3, b4) = (binding("bind:1", &uri), binding("bind:2", &uri), binding("bind:3", &uri), binding("bind:4", &uri));
     let inst_dir = write_instance(&opencode_dir, "legacy-multi", HostRecord {
         control_channel_uri: uri, account_key: "oc-acct".into(), agent_id: None, worktree: None,
         launcher: Some(sleeper.pid.clone()), isolation_version: 0, runtime_home: None, account_home: None,
-    }, &[StoredBinding::from(&b1), StoredBinding::from(&b2)]);
+    }, &[StoredBinding::from(&b1), StoredBinding::from(&b2), StoredBinding::from(&b3), StoredBinding::from(&b4)]);
     write_durably(&inst_dir, PASSWORD_FILE, b"secret-pw").unwrap();
 
+    // 1. Generic endpoint 404 (POST .../interrupt -> 404 AND GET /api/session -> 404) refuses and preserves unbound == false.
+    *state.lock() = MockRouteState { interrupt_status: 404, list_status: 404, list_body: "not found".into() };
+    assert!(matches!(hosts.retire_for_owner(&ProcfsHost, &key("agent-a", "oc-acct"), &b1, "ses_1").await, Err(PoolError::Unverified(_))));
+    let stored: Vec<StoredBinding> = serde_json::from_slice(&std::fs::read(inst_dir.join(BINDINGS_FILE)).unwrap()).unwrap();
+    assert!(stored.iter().all(|b| !b.unbound));
+
+    // 2. Interrupt 404 where GET /api/session STILL lists target session refuses and preserves unbound == false.
+    *state.lock() = MockRouteState { interrupt_status: 404, list_status: 200, list_body: r#"[{"id":"ses_1"},{"id":"other"}]"#.into() };
+    assert!(matches!(hosts.retire_for_owner(&ProcfsHost, &key("agent-a", "oc-acct"), &b1, "ses_1").await, Err(PoolError::Unverified(_))));
+    let stored: Vec<StoredBinding> = serde_json::from_slice(&std::fs::read(inst_dir.join(BINDINGS_FILE)).unwrap()).unwrap();
+    assert!(stored.iter().all(|b| !b.unbound));
+
+    // 3. Interrupt 200 confirms interrupt -> Unbound.
+    *state.lock() = MockRouteState { interrupt_status: 200, list_status: 404, list_body: String::new() };
     assert_eq!(hosts.retire_for_owner(&ProcfsHost, &key("agent-a", "oc-acct"), &b1, "ses_1").await.unwrap(), TerminateOutcome::Unbound);
     assert!(seen.lock().iter().any(|r| r.starts_with("POST /api/session/ses_1/interrupt ")));
+
+    // 4. Interrupt 404 + GET /api/session 200 [] / [{"id":"other"}] confirms absence -> Unbound.
+    *state.lock() = MockRouteState { interrupt_status: 404, list_status: 200, list_body: r#"[{"id":"other"}]"#.into() };
+    assert_eq!(hosts.retire_for_owner(&ProcfsHost, &key("agent-b", "oc-acct"), &b2, "ses_2").await.unwrap(), TerminateOutcome::Unbound);
+    *state.lock() = MockRouteState { interrupt_status: 404, list_status: 200, list_body: r#"{"data":[]}"#.into() };
+    assert_eq!(hosts.retire_for_owner(&ProcfsHost, &key("agent-c", "oc-acct"), &b3, "ses_3").await.unwrap(), TerminateOutcome::Unbound);
+
+    // Final binding stops the host process.
     assert_eq!(ProcfsHost.inspect(sleeper.pid.pid, &sleeper.pid.start_identity), Liveness::Alive);
-    assert_eq!(hosts.retire_for_owner(&ProcfsHost, &key("agent-b", "oc-acct"), &b2, "ses_2").await.unwrap(), TerminateOutcome::NotRunning);
+    assert_eq!(hosts.retire_for_owner(&ProcfsHost, &key("agent-d", "oc-acct"), &b4, "ses_4").await.unwrap(), TerminateOutcome::NotRunning);
     sleeper.wait_reaped().await;
     assert_ne!(ProcfsHost.inspect(sleeper.pid.pid, &sleeper.pid.start_identity), Liveness::Alive);
+}
+
+#[tokio::test]
+async fn legacy_v1_oauth_retirement_clears_c2410a5f_lease_and_allows_v2_launch() {
+    let env = TestEnv::new("opencode-v1-oauth-migrate");
+    let oauth_home = env.register_auth(
+        "acct-v1-oauth",
+        br#"{"opencode":{"type":"oauth","access":"v1_acc","refresh":"v1_ref","expires":1000}}"#,
+    ).await;
+    let opencode_dir = env.state.join("opencode");
+    create_private_dir(&opencode_dir).unwrap();
+    let rt_home = prepare_agent_runtime_home(&env.state, "agent-1", "acct-v1-oauth", &[]).unwrap();
+
+    let mut sleeper = Sleeper::spawn();
+    let uri = "http://127.0.0.1:4299#legacy-v1-oauth";
+    let b = binding("bind:v1", uri);
+    let mut stored = StoredBinding::from(&b);
+    stored.external_session_id = Some("ses_v1".into());
+    write_instance(&opencode_dir, "legacy-v1-oauth", HostRecord {
+        control_channel_uri: uri.into(),
+        account_key: "acct-v1-oauth".into(),
+        agent_id: Some("agent-1".into()),
+        worktree: None,
+        launcher: Some(sleeper.pid.clone()),
+        isolation_version: 1,
+        runtime_home: Some(rt_home.clone()),
+        account_home: Some(oauth_home.clone()),
+    }, &[stored]);
+
+    // Write c2410a5f-era v1 OAuthOwnerRecord JSON (without lease_id or account_auth_sha256).
+    let owners_dir = opencode_dir.join("oauth-owners");
+    create_private_dir(&owners_dir).unwrap();
+    let lease_file = format!("{}.json", OAuthLeaseTable::lease_key(&oauth_home));
+    let v1_lease = json!({
+        "slot": "acct-v1-oauth\0agent-1",
+        "runtime_home": rt_home,
+        "pid": sleeper.pid,
+    });
+    write_durably(&owners_dir, &lease_file, &serde_json::to_vec(&v1_lease).unwrap()).unwrap();
+
+    let provider = OpenCodeProvider::new(&ProviderSettings { state_dir: Some(env.state.clone()), ..ProviderSettings::default() });
+    let lifecycle = provider.lifecycle().expect("opencode lifecycle hook");
+    assert_eq!(
+        lifecycle.retire_for_owner(&ProcfsHost, &key("agent-1", "acct-v1-oauth"), &b, "ses_v1").await.unwrap(),
+        TerminateOutcome::NotRunning
+    );
+    sleeper.wait_reaped().await;
+    assert!(!owners_dir.join(&lease_file).exists(), "legacy v1 OAuth lease file should be cleared");
+
+    let backend = Arc::new(LiveMockBackend::new());
+    let adapter = OpenCodeServe::with_backend(env.cfg(BTreeMap::new()), backend);
+    launch_session(&adapter, &session_key("agent-1", "acct-v1-oauth"), &env.spec()).await.unwrap();
+    assert_eq!(read_auth(&oauth_home)["opencode"]["refresh"], "v1_ref");
 }
 
 #[tokio::test]

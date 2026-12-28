@@ -11,6 +11,8 @@ mod models;
 #[cfg(all(test, unix))]
 mod models_tests;
 mod oauth_lease;
+#[cfg(test)]
+mod oauth_lease_tests;
 pub mod provider;
 
 use std::collections::{BTreeMap, VecDeque};
@@ -290,13 +292,7 @@ pub trait ServeBackend: Send + Sync + 'static {
 
     fn is_alive(&self, pid: &HostPid) -> bool;
 
-    fn liveness(&self, pid: &HostPid) -> Liveness {
-        if self.is_alive(pid) {
-            Liveness::Alive
-        } else {
-            Liveness::Exited
-        }
-    }
+    fn liveness(&self, pid: &HostPid) -> Liveness;
 
     /// Ok only once the host's exit is proven.
     fn stop<'a>(&'a self, pid: &'a HostPid) -> Io<'a, Result<(), PoolError>>;
@@ -897,7 +893,7 @@ fn failure(error: &Value) -> (TurnOutcome, Option<ProviderSignal>) {
 
 pub(crate) struct HttpReply {
     pub(crate) status: StatusCode,
-    body: Bytes,
+    pub(crate) body: Bytes,
 }
 
 impl HttpReply {
@@ -1265,18 +1261,22 @@ impl OpenCodeHost {
     }
 
     fn read_bindings(&self) -> Result<Vec<StoredBinding>, PoolError> {
-        match std::fs::read(self.dir.join(BINDINGS_FILE)) {
-            Ok(bytes) => serde_json::from_slice(&bytes)
-                .map_err(|err| PoolError::Launch(format!("corrupt binding sidecar: {err}"))),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-            Err(err) => Err(PoolError::Launch(format!("reading binding sidecar: {err}"))),
-        }
+        read_bindings_in_dir(&self.dir)
     }
 
     fn write_bindings(&self, bindings: &[StoredBinding]) -> Result<(), PoolError> {
         let bytes = serde_json::to_vec(bindings)
             .map_err(|err| PoolError::Launch(format!("encoding bindings: {err}")))?;
         write_durably(&self.dir, BINDINGS_FILE, &bytes)
+    }
+}
+
+fn read_bindings_in_dir(dir: &Path) -> Result<Vec<StoredBinding>, PoolError> {
+    match std::fs::read(dir.join(BINDINGS_FILE)) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map_err(|err| PoolError::Launch(format!("corrupt binding sidecar: {err}"))),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(err) => Err(PoolError::Launch(format!("reading binding sidecar: {err}"))),
     }
 }
 
@@ -1351,6 +1351,11 @@ impl OpenCodeLauncher {
             staged: Mutex::new(BTreeMap::new()),
             oauth_leases,
         }
+    }
+
+    fn has_active_bindings(&self, dir: &Path) -> Result<bool, PoolError> {
+        let _sidecar = self.sidecar.lock();
+        Ok(read_bindings_in_dir(dir)?.iter().any(|b| !b.unbound))
     }
 
     fn acquire_oauth_lease(
@@ -1754,16 +1759,11 @@ impl HostLauncher for OpenCodeLauncher {
             })?;
             let mut host = self.host(endpoint, dir.clone(), password.trim())?;
             host.worktree = record.worktree;
-            if let (Some(acct_home), Some(rt_home)) = (&record.account_home, &record.runtime_home) {
-                host.oauth_lease = self
-                    .oauth_leases
-                    .lease_for_reattached(acct_home, rt_home);
-            }
             if record.agent_id.is_none()
-                && let Some(runtime_home) = record.runtime_home
+                && let Some(runtime_home) = &record.runtime_home
                 && !runtime_home.starts_with(&dir)
             {
-                host.shared_runtime_home = Some(runtime_home);
+                host.shared_runtime_home = Some(runtime_home.clone());
             }
             if let Endpoint::Unix(sock) = &host.endpoint {
                 let agent_id = record.agent_id.as_deref().ok_or_else(|| {
@@ -1784,6 +1784,11 @@ impl HostLauncher for OpenCodeLauncher {
                 })?;
             }
             self.identify(&mut host).await?;
+            if let (Some(acct_home), Some(rt_home)) = (&record.account_home, &record.runtime_home) {
+                host.oauth_lease = self
+                    .oauth_leases
+                    .lease_for_reattached(acct_home, rt_home, &host.pid)?;
+            }
             Ok(Arc::new(host))
         })
     }
@@ -2309,6 +2314,8 @@ pub struct OpenCodeServe {
     streams: Mutex<BTreeMap<String, AbortHandle>>,
     /// Serialises stream setup so one host never gets two event streams.
     stream_setup: tokio::sync::Mutex<()>,
+    /// Serialises per-slot binding reservation against final OAuth host teardown.
+    slot_lifecycle: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl OpenCodeServe {
@@ -2324,6 +2331,7 @@ impl OpenCodeServe {
             shared: Arc::new(Shared::default()),
             streams: Mutex::new(BTreeMap::new()),
             stream_setup: tokio::sync::Mutex::new(()),
+            slot_lifecycle: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -2364,6 +2372,106 @@ impl OpenCodeServe {
         match self.launcher().backend.uses_contained_launch() {
             true => format!("{}\u{0}{}", key.account_key, key.agent_id),
             false => key.account_key.clone(),
+        }
+    }
+
+    fn host_slot_for_record(&self, record: &HostRecord) -> String {
+        match (
+            self.launcher().backend.uses_contained_launch(),
+            record.agent_id.as_deref(),
+        ) {
+            (true, Some(agent_id)) => format!("{}\u{0}{}", record.account_key, agent_id),
+            _ => record.account_key.clone(),
+        }
+    }
+
+    fn slot_lock(&self, slot_key: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.slot_lifecycle
+            .lock()
+            .entry(slot_key.to_owned())
+            .or_default()
+            .clone()
+    }
+
+    fn drop_stream(&self, uri: &str) {
+        if let Some(abort) = self.streams.lock().remove(uri) {
+            abort.abort();
+        }
+        self.shared.live_streams.lock().remove(uri);
+    }
+
+    /// Stops and releases an OAuth-leased host after detached unbind when no active sessions or bindings remain.
+    async fn release_detached_oauth_host(
+        &self,
+        uri: &str,
+        endpoint: &Endpoint,
+        dir: &Path,
+        record: &HostRecord,
+        host_slot: &str,
+    ) -> Result<(), PoolError> {
+        let (Some(acct_home), Some(rt_home)) = (&record.account_home, &record.runtime_home) else {
+            return Ok(());
+        };
+        let has_in_memory = self
+            .shared
+            .sessions
+            .lock()
+            .values()
+            .any(|other| other.host.control_channel_uri == uri);
+        if has_in_memory || self.launcher().has_active_bindings(dir)? {
+            return Ok(());
+        }
+        match self.launcher().connect(uri).await {
+            Ok(handle) => {
+                if handle.oauth_lease.is_some() {
+                    if !self.supervisor.remove(host_slot).await? {
+                        self.launcher().stop(&handle).await?;
+                    }
+                    self.drop_stream(uri);
+                }
+                Ok(())
+            }
+            Err(connect_err) => {
+                let Some((lease, lease_pid)) = self
+                    .launcher()
+                    .oauth_leases
+                    .lease_record_for_runtime(acct_home, rt_home)?
+                else {
+                    return Ok(());
+                };
+                let pid = record
+                    .launcher
+                    .as_ref()
+                    .or(lease_pid.as_ref())
+                    .ok_or_else(|| {
+                        PoolError::Unverified(format!(
+                            "opencode: detached OAuth host unreachable ({connect_err}) without verifiable PID"
+                        ))
+                    })?;
+                match self.launcher().backend.liveness(pid) {
+                    Liveness::Exited | Liveness::Reused => {}
+                    Liveness::Alive => self.launcher().backend.stop(pid).await?,
+                    Liveness::Unknown => {
+                        return Err(PoolError::Unverified(format!(
+                            "opencode: cannot prove detached OAuth host pid {} exited",
+                            pid.pid
+                        )));
+                    }
+                }
+                self.launcher().oauth_leases.release_after_stop(&lease)?;
+                let socket_dir = match endpoint {
+                    Endpoint::Unix(sock) => sock.parent(),
+                    Endpoint::Tcp(_) => None,
+                };
+                let shared_rt = record
+                    .agent_id
+                    .is_none()
+                    .then_some(rt_home.as_path())
+                    .filter(|rt| !rt.starts_with(dir));
+                let _ = remove_instance(dir, socket_dir, shared_rt);
+                self.drop_stream(uri);
+                Ok(())
+            }
         }
     }
 
@@ -2457,9 +2565,10 @@ impl OpenCodeServe {
         spec: &LaunchSpec,
         binding: &SessionBinding,
     ) -> Result<Arc<HostInstance<Arc<OpenCodeHost>>>, PoolError> {
-        self.supervisor
-            .reserve_binding(&self.host_slot(key), binding)
-            .await?;
+        let slot = self.host_slot(key);
+        let slot_lock = self.slot_lock(&slot);
+        let _guard = slot_lock.lock().await;
+        self.supervisor.reserve_binding(&slot, binding).await?;
         let instance = self.ensure_host(key, spec).await?;
         if binding.control_channel_uri.as_deref() != Some(&instance.control_channel_uri) {
             return Err(PoolError::BindingMismatch(
@@ -2641,6 +2750,8 @@ impl RuntimeAdapter for OpenCodeServe {
         spec: &'a LaunchSpec,
     ) -> Io<'a, Result<Prepared, PoolError>> {
         Box::pin(async move {
+            let slot_lock = self.slot_lock(&self.host_slot(key));
+            let _guard = slot_lock.lock().await;
             let instance = self.ensure_host(key, spec).await?;
             Ok(Prepared {
                 control_channel_uri: Some(instance.control_channel_uri.clone()),
@@ -2747,6 +2858,9 @@ impl RuntimeAdapter for OpenCodeServe {
         binding: &'a SessionBinding,
     ) -> Io<'a, Result<Reattached, ReattachRefused>> {
         Box::pin(async move {
+            let slot = self.host_slot(key);
+            let slot_lock = self.slot_lock(&slot);
+            let _guard = slot_lock.lock().await;
             let launcher = self.launcher();
             if let Some(uri) = binding.control_channel_uri.as_deref() {
                 let agent_id = launcher
@@ -2758,10 +2872,7 @@ impl RuntimeAdapter for OpenCodeServe {
                 }
                 launcher.verify_reattach_homes(uri, key)?;
             }
-            let target = self
-                .supervisor
-                .reattach(&self.host_slot(key), binding)
-                .await?;
+            let target = self.supervisor.reattach(&slot, binding).await?;
             self.ensure_stream(&target.instance)
                 .await
                 .map_err(|_| ReattachRefused::Mismatch)?;
@@ -2779,14 +2890,38 @@ impl RuntimeAdapter for OpenCodeServe {
         launch: &'a SessionLaunch,
     ) -> Io<'a, Result<TerminateOutcome, PoolError>> {
         Box::pin(async move {
-            let Some(slot) = self
+            let maybe_slot = self
                 .shared
                 .sessions
                 .lock()
-                .remove(&launch.external_session_id)
-            else {
-                return terminate_detached(&self.supervisor, launch, "opencode").await;
+                .get(&launch.external_session_id)
+                .cloned();
+            let Some(slot) = maybe_slot else {
+                let parsed = launch
+                    .control_channel_uri
+                    .as_deref()
+                    .and_then(|uri| parse_host_uri(uri).map(|(ep, id)| (uri, ep, id)));
+                let meta = parsed.and_then(|(uri, ep, id)| {
+                    let dir = self.launcher().config.state_dir.join(&id);
+                    read_record(&dir).ok().map(|record| {
+                        let host_slot = self.host_slot_for_record(&record);
+                        (uri, ep, dir, record, host_slot)
+                    })
+                });
+                let slot_lock = meta.as_ref().map(|(_, _, _, _, s)| self.slot_lock(s));
+                let _guard = match &slot_lock {
+                    Some(lock) => Some(lock.lock().await),
+                    None => None,
+                };
+                let outcome = terminate_detached(&self.supervisor, launch, "opencode").await?;
+                if let Some((uri, endpoint, dir, record, host_slot)) = meta {
+                    self.release_detached_oauth_host(uri, &endpoint, &dir, &record, &host_slot)
+                        .await?;
+                }
+                return Ok(outcome);
             };
+            let slot_lock = self.slot_lock(&slot.host_slot);
+            let _guard = slot_lock.lock().await;
             if let Some(effect) = slot.settle_now(TurnOutcome::Cancelled) {
                 let path = format!("/api/session/{}/interrupt", launch.external_session_id);
                 if let Err(err) = slot.host.handle.call(Method::POST, &path, None).await {
@@ -2804,23 +2939,27 @@ impl RuntimeAdapter for OpenCodeServe {
                     slot.binding.session_bind_token
                 )));
             }
+            let has_other_sessions = self
+                .shared
+                .sessions
+                .lock()
+                .iter()
+                .any(|(id, other)| {
+                    id != &launch.external_session_id && Arc::ptr_eq(&other.host, &slot.host)
+                });
             let release_oauth_host = slot.host.handle.oauth_lease.is_some()
-                && !self
-                    .shared
-                    .sessions
-                    .lock()
-                    .values()
-                    .any(|other| Arc::ptr_eq(&other.host, &slot.host));
+                && !has_other_sessions
+                && !self.launcher().has_active_bindings(&slot.host.handle.dir)?;
             if release_oauth_host {
-                self.supervisor.remove(&slot.host_slot).await?;
-                if let Some(abort) = self.streams.lock().remove(&slot.host.control_channel_uri) {
-                    abort.abort();
+                if !self.supervisor.remove(&slot.host_slot).await? {
+                    self.launcher().stop(&slot.host.handle).await?;
                 }
-                self.shared
-                    .live_streams
-                    .lock()
-                    .remove(&slot.host.control_channel_uri);
+                self.drop_stream(&slot.host.control_channel_uri);
             }
+            self.shared
+                .sessions
+                .lock()
+                .remove(&launch.external_session_id);
             Ok(TerminateOutcome::NotRunning)
         })
     }
@@ -3270,6 +3409,10 @@ mod tests {
             false
         }
 
+        fn liveness(&self, _: &HostPid) -> Liveness {
+            Liveness::Unknown
+        }
+
         fn stop<'a>(&'a self, _: &'a HostPid) -> Io<'a, Result<(), PoolError>> {
             Box::pin(async {
                 self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -3345,6 +3488,13 @@ mod tests {
 
         fn is_alive(&self, _: &HostPid) -> bool {
             false
+        }
+
+        fn liveness(&self, _: &HostPid) -> Liveness {
+            match self.exits {
+                true => Liveness::Exited,
+                false => Liveness::Unknown,
+            }
         }
 
         fn stop<'a>(&'a self, _: &'a HostPid) -> Io<'a, Result<(), PoolError>> {

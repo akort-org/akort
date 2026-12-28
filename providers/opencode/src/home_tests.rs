@@ -11,7 +11,7 @@ use akort_daemon_routing::routing::cliproxy::{AuthFile, CliProxyError, ProxyRead
 use akort_providers::launch_env::ENV_FOLDERS_MANIFEST;
 use akort_providers::pool::{
     LaunchSpec, PoolError, ReattachRefused, RuntimeAdapter, SessionBinding, SessionKey,
-    SessionLaunch, TerminateOutcome,
+    SessionLaunch,
 };
 use akort_providers::shared_host::{HostLauncher, HostLookup};
 use parking_lot::Mutex;
@@ -23,11 +23,9 @@ use crate::home::{
     AGENT_RUNTIME_SUBDIR, XDG_HOME_DIRS, account_dir_hash, apply_isolated_env,
     ensure_xdg_home_dirs, prepare_agent_runtime_home, seed_runtime_credentials,
 };
-use crate::oauth_lease::{OAuthLeaseTable, OAuthOwnerRecord};
 use crate::{
     AgentServe, HOST_ISOLATION_VERSION, HostPid, HostRecord, OpenCodeConfig, OpenCodeLauncher,
-    OpenCodeServe, ProcessServe, ServeBackend, ServeListener, create_private_dir, write_durably,
-    write_record,
+    OpenCodeServe, ProcessServe, ServeBackend, ServeListener, create_private_dir, write_record,
 };
 
 type CapturedLaunch = (Option<PathBuf>, BTreeMap<String, String>);
@@ -55,15 +53,30 @@ impl ServeBackend for CapturingBackend {
     }
     fn identify(&self, _: u32) -> Option<HostPid> { None }
     fn is_alive(&self, _: &HostPid) -> bool { false }
+    fn liveness(&self, _: &HostPid) -> Liveness { Liveness::Exited }
     fn stop<'a>(&'a self, _: &'a HostPid) -> Io<'a, Result<(), PoolError>> { Box::pin(async { Ok(()) }) }
 }
 
 /// Loopback mock backend answering `/api/info`, `/api/event`, `/api/session`, and `/interrupt`.
-struct LiveMockBackend { next_pid: AtomicU32, live: Mutex<BTreeSet<u32>>, unknown: Mutex<BTreeSet<u32>> }
+pub(crate) struct LiveMockBackend {
+    next_pid: AtomicU32,
+    live: Mutex<BTreeSet<u32>>,
+    unknown: Mutex<BTreeSet<u32>>,
+    fail_stops: Mutex<u32>,
+}
 impl LiveMockBackend {
-    fn new() -> Self { Self { next_pid: AtomicU32::new(50_000), live: Mutex::new(BTreeSet::new()), unknown: Mutex::new(BTreeSet::new()) } }
-    fn kill_pid(&self, pid: u32) { self.live.lock().remove(&pid); }
-    fn mark_unknown(&self, pid: u32) { self.live.lock().remove(&pid); self.unknown.lock().insert(pid); }
+    pub(crate) fn new() -> Self {
+        Self {
+            next_pid: AtomicU32::new(50_000),
+            live: Mutex::new(BTreeSet::new()),
+            unknown: Mutex::new(BTreeSet::new()),
+            fail_stops: Mutex::new(0),
+        }
+    }
+    pub(crate) fn kill_pid(&self, pid: u32) { self.live.lock().remove(&pid); }
+    pub(crate) fn mark_unknown(&self, pid: u32) { self.live.lock().remove(&pid); self.unknown.lock().insert(pid); }
+    pub(crate) fn fail_next_stops(&self, count: u32) { *self.fail_stops.lock() = count; }
+    pub(crate) fn insert_live(&self, pid: u32) { self.live.lock().insert(pid); }
 }
 
 async fn read_http_req(sock: &mut tokio::net::TcpStream) -> Option<(String, Vec<u8>)> {
@@ -138,27 +151,36 @@ impl ServeBackend for LiveMockBackend {
         else if self.live.lock().contains(&pid.pid) { Liveness::Alive }
         else { Liveness::Exited }
     }
-    fn stop<'a>(&'a self, pid: &'a HostPid) -> Io<'a, Result<(), PoolError>> { self.live.lock().remove(&pid.pid); Box::pin(async { Ok(()) }) }
+    fn stop<'a>(&'a self, pid: &'a HostPid) -> Io<'a, Result<(), PoolError>> {
+        let mut fail = self.fail_stops.lock();
+        if *fail > 0 {
+            *fail -= 1;
+            return Box::pin(async { Err(PoolError::Unverified("mock stop failure".into())) });
+        }
+        drop(fail);
+        self.live.lock().remove(&pid.pid);
+        Box::pin(async { Ok(()) })
+    }
 }
 
-struct TestEnv { _dir: akort_daemon_kernel::test_support::TempDir, root: PathBuf, state: PathBuf, wt: PathBuf, user: PathBuf }
+pub(crate) struct TestEnv { _dir: akort_daemon_kernel::test_support::TempDir, pub(crate) root: PathBuf, pub(crate) state: PathBuf, pub(crate) wt: PathBuf, pub(crate) user: PathBuf }
 impl TestEnv {
-    fn new(name: &str) -> Self {
+    pub(crate) fn new(name: &str) -> Self {
         let dir = akort_daemon_kernel::test_support::TempDir::new(name);
         let (root, state, wt, user) = (dir.0.clone(), dir.0.join("state"), dir.0.join("wt"), dir.0.join("user"));
         std::fs::create_dir_all(&wt).unwrap();
         std::fs::create_dir_all(&user).unwrap();
         Self { _dir: dir, root, state, wt, user }
     }
-    fn spec(&self) -> LaunchSpec {
+    pub(crate) fn spec(&self) -> LaunchSpec {
         let mut spec = LaunchSpec { cwd: self.wt.clone(), ..LaunchSpec::default() };
         spec.env.insert("HOME".into(), self.user.to_string_lossy().into_owned());
         spec
     }
-    fn cfg(&self, env: BTreeMap<String, String>) -> OpenCodeConfig {
+    pub(crate) fn cfg(&self, env: BTreeMap<String, String>) -> OpenCodeConfig {
         OpenCodeConfig { state_dir: self.state.join("opencode"), daemon_state_dir: Some(self.state.clone()), env, ..OpenCodeConfig::default() }
     }
-    async fn register_local(&self, account_id: &str) -> PathBuf {
+    pub(crate) async fn register_local(&self, account_id: &str) -> PathBuf {
         std::fs::create_dir_all(&self.state).unwrap();
         let pool = AccountPool::new(&self.state, Some(&self.user), Arc::new(CaptureProxy)).unwrap();
         let home = pool.prepare_local_home("opencode", account_id).unwrap();
@@ -167,7 +189,7 @@ impl TestEnv {
         pool.register(&conn, &NewAccount { account_id: account_id.into(), provider: "opencode".into(), provider_account_id: format!("opencode-key-{account_id}"), priority: 0, binding: Binding::Local { home_path: home.clone() } }, 1).await.unwrap();
         home
     }
-    async fn register_auth(&self, account_id: &str, body: &[u8]) -> PathBuf {
+    pub(crate) async fn register_auth(&self, account_id: &str, body: &[u8]) -> PathBuf {
         let home = self.register_local(account_id).await;
         ensure_xdg_home_dirs(&home).unwrap();
         write_auth(&home, body);
@@ -175,20 +197,20 @@ impl TestEnv {
     }
 }
 
-fn session_key(agent_id: &str, account_key: &str) -> SessionKey {
+pub(crate) fn session_key(agent_id: &str, account_key: &str) -> SessionKey {
     SessionKey { agent_id: agent_id.into(), harness_key: "opencode".into(), provider_key: "opencode".into(), account_key: account_key.into() }
 }
-async fn launch_session(adapter: &OpenCodeServe, key: &SessionKey, spec: &LaunchSpec) -> Result<SessionLaunch, PoolError> {
+pub(crate) async fn launch_session(adapter: &OpenCodeServe, key: &SessionKey, spec: &LaunchSpec) -> Result<SessionLaunch, PoolError> {
     let prepared = adapter.prepare(key, spec).await?;
     adapter.spawn(key, spec, &SessionBinding::fresh(prepared)).await
 }
-fn write_auth(home: &Path, body: &[u8]) { akort_daemon_kernel::ipc::write_private_file(&home.join(".xdg/data/opencode"), LOGIN_FILE, body).unwrap(); }
-fn read_auth(home: &Path) -> Value { serde_json::from_slice(&std::fs::read(home.join(".xdg/data/opencode/auth.json")).unwrap()).unwrap() }
-fn set_mode(path: &Path, mode: u32) {
+pub(crate) fn write_auth(home: &Path, body: &[u8]) { akort_daemon_kernel::ipc::write_private_file(&home.join(".xdg/data/opencode"), LOGIN_FILE, body).unwrap(); }
+pub(crate) fn read_auth(home: &Path) -> Value { serde_json::from_slice(&std::fs::read(home.join(".xdg/data/opencode/auth.json")).unwrap()).unwrap() }
+pub(crate) fn set_mode(path: &Path, mode: u32) {
     #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap(); }
     #[cfg(not(unix))] { let _ = (path, mode); }
 }
-fn assert_mode(path: &Path, expected: u32) {
+pub(crate) fn assert_mode(path: &Path, expected: u32) {
     #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; assert_eq!(std::fs::symlink_metadata(path).unwrap().permissions().mode() & 0o777, expected); }
     #[cfg(not(unix))] { let _ = (path, expected); }
 }
@@ -202,7 +224,7 @@ fn assert_isolated_xdg_env(env: &BTreeMap<String, String>, runtime_home: &Path) 
 fn agent_serve<'a>(agent_id: &'a str, worktree: &'a Path, workdir: &'a Path, runtime_home: &'a Path, env: &'a BTreeMap<String, String>) -> AgentServe<'a> {
     AgentServe { agent_id, instance_id: "inst-1", worktree, workdir, runtime_home, port: 0, password: "pw", env, mcp_endpoint: None }
 }
-fn write_opencode_db_cred(home: &Path, rows: &[(i64, &str, &str, i64)]) {
+pub(crate) fn write_opencode_db_cred(home: &Path, rows: &[(i64, &str, &str, i64)]) {
     let conn = rusqlite::Connection::open(home.join(".xdg/data/opencode/opencode.db")).unwrap();
     conn.execute_batch("CREATE TABLE IF NOT EXISTS credential (id INTEGER PRIMARY KEY, integration_id TEXT NOT NULL, value TEXT NOT NULL, active INTEGER NOT NULL); DELETE FROM credential;").unwrap();
     for &(id, integ, val, active) in rows {
@@ -395,89 +417,4 @@ async fn reattach_and_lookup_refuse_legacy_or_mismatched_host_records() {
     let mismatch_uri = "http://127.0.0.1:4101#mismatch-acct";
     write_record(&mismatch_dir, &HostRecord { control_channel_uri: mismatch_uri.into(), account_key: "oc-acct".into(), agent_id: Some("agent-1".into()), worktree: None, launcher: None, isolation_version: HOST_ISOLATION_VERSION, runtime_home: Some(runtime_home), account_home: Some(registered.with_file_name("other-account")) }).unwrap();
     assert_eq!(adapter.reattach(&key, &SessionBinding { control_channel_uri: Some(mismatch_uri.into()), ..binding }).await.unwrap_err(), ReattachRefused::Mismatch);
-}
-
-#[tokio::test]
-async fn oauth_handoff_via_runtime_terminate_and_crash_recovery() {
-    let env = TestEnv::new("opencode-oauth-lease");
-    env.register_auth("acct-static", br#"{"openai":{"type":"api","key":"sk-static"}}"#).await;
-    let oauth_home = env.register_auth("acct-oauth", br#"{"opencode":{"type":"oauth","access":"access_1","refresh":"refresh_1","expires":1000}}"#).await;
-    set_mode(&oauth_home.join(".xdg/data/opencode"), 0o755);
-
-    let backend = Arc::new(LiveMockBackend::new());
-    let adapter = OpenCodeServe::with_backend(env.cfg(BTreeMap::new()), backend.clone());
-    let spec = env.spec();
-    launch_session(&adapter, &session_key("agent-1", "acct-static"), &spec).await.unwrap();
-    launch_session(&adapter, &session_key("agent-2", "acct-static"), &spec).await.unwrap();
-
-    let l1 = launch_session(&adapter, &session_key("agent-1", "acct-oauth"), &spec).await.unwrap();
-    assert!(matches!(adapter.prepare(&session_key("agent-2", "acct-oauth"), &spec).await, Err(PoolError::LaunchRefused(_))));
-
-    let rt1 = prepare_agent_runtime_home(&env.state, "agent-1", "acct-oauth", &[]).unwrap();
-    write_auth(&rt1, br#"{"opencode":{"type":"oauth","access":"access_2","refresh":"refresh_2","expires":2000}}"#);
-    let host1 = adapter.supervisor().launcher().connect(l1.control_channel_uri.as_deref().unwrap()).await.unwrap();
-    assert_eq!(adapter.terminate(&l1).await.unwrap(), TerminateOutcome::NotRunning);
-    assert!(!backend.is_alive(&host1.pid));
-    assert_eq!(read_auth(&oauth_home)["opencode"], json!({"type":"oauth","access":"access_2","refresh":"refresh_2","expires":2000}));
-    assert_mode(&oauth_home.join(".xdg/data/opencode"), 0o700);
-    assert_mode(&oauth_home.join(".xdg/data/opencode/auth.json"), 0o600);
-
-    let l2 = launch_session(&adapter, &session_key("agent-2", "acct-oauth"), &spec).await.unwrap();
-    let rt2 = prepare_agent_runtime_home(&env.state, "agent-2", "acct-oauth", &[]).unwrap();
-    assert_eq!(read_auth(&rt2)["opencode"]["refresh"], "refresh_2");
-
-    write_opencode_db_cred(&rt2, &[(1, "opencode", r#"{"type":"oauth","access":"access_3","refresh":"refresh_3","expires":3000}"#, 1)]);
-    let host2 = adapter.supervisor().launcher().connect(l2.control_channel_uri.as_deref().unwrap()).await.unwrap();
-    backend.kill_pid(host2.pid.pid);
-
-    let restarted = OpenCodeServe::with_backend(env.cfg(BTreeMap::new()), backend.clone());
-    launch_session(&restarted, &session_key("agent-1", "acct-oauth"), &spec).await.unwrap();
-    assert_eq!(read_auth(&oauth_home)["opencode"], json!({"type":"oauth","access":"access_3","refresh":"refresh_3","expires":3000}));
-    assert_eq!(read_auth(&rt1)["opencode"]["access"], "access_3");
-}
-
-#[tokio::test]
-async fn oauth_takeover_refuses_unknown_liveness_and_pidless_startup_record() {
-    let env = TestEnv::new("opencode-oauth-guards");
-    let oauth_home = env.register_auth("acct-guard", br#"{"opencode":{"type":"oauth","access":"a1","refresh":"r1","expires":1000}}"#).await;
-    let backend = Arc::new(LiveMockBackend::new());
-    let adapter = OpenCodeServe::with_backend(env.cfg(BTreeMap::new()), backend.clone());
-    let spec = env.spec();
-    let l1 = launch_session(&adapter, &session_key("agent-1", "acct-guard"), &spec).await.unwrap();
-    let host1 = adapter.supervisor().launcher().connect(l1.control_channel_uri.as_deref().unwrap()).await.unwrap();
-    backend.mark_unknown(host1.pid.pid);
-    assert!(matches!(adapter.prepare(&session_key("agent-2", "acct-guard"), &spec).await, Err(PoolError::LaunchRefused(_))));
-
-    let owners_dir = env.state.join("opencode/oauth-owners");
-    let key = OAuthLeaseTable::lease_key(&oauth_home);
-    let pidless = OAuthOwnerRecord { lease_id: "pending-lease".into(), slot: "acct-guard\0agent-1".into(), runtime_home: env.root.join("rt"), pid: None, account_auth_sha256: [0; 32] };
-    write_durably(&owners_dir, &format!("{key}.json"), &serde_json::to_vec(&pidless).unwrap()).unwrap();
-    assert!(matches!(adapter.prepare(&session_key("agent-2", "acct-guard"), &spec).await, Err(PoolError::LaunchRefused(_))));
-}
-
-#[tokio::test]
-async fn oauth_writeback_protects_relogin_and_rejects_stale_expires_or_swapped_identity() {
-    let env = TestEnv::new("opencode-oauth-writeback");
-    let oauth_home = env.register_auth("acct-wb", br#"{"opencode":{"type":"oauth","access":"a1","refresh":"r1","expires":1000,"accountId":"id-1","enterpriseUrl":"https://ent.a"}}"#).await;
-    let backend = Arc::new(LiveMockBackend::new());
-    let adapter = OpenCodeServe::with_backend(env.cfg(BTreeMap::new()), backend.clone());
-    let spec = env.spec();
-    let rt1 = prepare_agent_runtime_home(&env.state, "agent-1", "acct-wb", &[]).unwrap();
-
-    let l1 = launch_session(&adapter, &session_key("agent-1", "acct-wb"), &spec).await.unwrap();
-    write_auth(&rt1, br#"{"opencode":{"type":"oauth","access":"a_old","refresh":"r_diff","expires":1000,"accountId":"id-1","enterpriseUrl":"https://ent.a"}}"#);
-    adapter.terminate(&l1).await.unwrap();
-    assert_eq!(read_auth(&oauth_home)["opencode"]["refresh"], "r1");
-
-    let l2 = launch_session(&adapter, &session_key("agent-1", "acct-wb"), &spec).await.unwrap();
-    write_auth(&rt1, br#"{"opencode":{"type":"oauth","access":"a_swap","refresh":"r_swap","expires":2000,"accountId":"id-other","enterpriseUrl":"https://ent.a"}}"#);
-    adapter.terminate(&l2).await.unwrap();
-    assert_eq!(read_auth(&oauth_home)["opencode"]["refresh"], "r1");
-
-    let l3 = launch_session(&adapter, &session_key("agent-1", "acct-wb"), &spec).await.unwrap();
-    write_auth(&oauth_home, br#"{"opencode":{"type":"oauth","access":"relogin_acc","refresh":"relogin_ref","expires":1500,"accountId":"id-1","enterpriseUrl":"https://ent.a"}}"#);
-    write_auth(&rt1, br#"{"opencode":{"type":"oauth","access":"a_stale","refresh":"r_stale","expires":2500,"accountId":"id-1","enterpriseUrl":"https://ent.a"}}"#);
-    adapter.terminate(&l3).await.unwrap();
-    assert_eq!(read_auth(&oauth_home)["opencode"]["refresh"], "relogin_ref");
-    launch_session(&adapter, &session_key("agent-2", "acct-wb"), &spec).await.unwrap();
 }

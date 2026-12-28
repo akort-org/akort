@@ -16,6 +16,7 @@ use http_body_util::{BodyExt, Full};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
+use crate::oauth_lease::OAuthLeaseTable;
 use crate::{
     BINDINGS_FILE, Endpoint, HOST_FILE, HOST_ISOLATION_VERSION, HostPid, HostRecord,
     MAX_RESPONSE_BYTES, OpenCodeHost, PASSWORD_FILE, StoredBinding, authorization, new_client,
@@ -81,8 +82,18 @@ impl OpenCodeLegacyHosts {
             return Err(mismatch("stored legacy binding names another session"));
         }
         let pid = resolve_legacy_pid(&dir, &endpoint, &record).await?;
+        let clear_legacy_oauth = || {
+            if let Some(acct_home) = record.account_home.as_deref() {
+                OAuthLeaseTable::new(&self.state_dir).clear_dead_legacy_lease_for_account(
+                    acct_home,
+                    record.runtime_home.as_deref(),
+                    Some(&pid),
+                );
+            }
+        };
         match host.inspect(pid.pid, &pid.start_identity) {
             Liveness::Exited | Liveness::Reused => {
+                clear_legacy_oauth();
                 cleanup_socket_dir(&endpoint);
                 return Ok(TerminateOutcome::NotRunning);
             }
@@ -103,6 +114,7 @@ impl OpenCodeLegacyHosts {
             return Ok(TerminateOutcome::Unbound);
         }
         stop_legacy_host(host, &pid, binding, self.grace).await?;
+        clear_legacy_oauth();
         if !std::mem::replace(&mut bindings[stored_idx].unbound, true) {
             let bytes = serde_json::to_vec(&bindings)
                 .map_err(|e| PoolError::Launch(format!("opencode: encoding bindings: {e}")))?;
@@ -125,10 +137,43 @@ async fn interrupt_legacy_session(
         .map_err(|_| refuse())?;
     let path = format!("/api/session/{}/interrupt", query_escape(external_session_id));
     let reply = host.call(Method::POST, &path, None).await.map_err(|_| refuse())?;
-    if reply.status.is_success() || reply.status == StatusCode::NOT_FOUND {
+    if reply.status.is_success() {
         return Ok(());
     }
+    if reply.status == StatusCode::NOT_FOUND {
+        let not_confirmed = || unverified("legacy host returned 404 on interrupt without confirming session absence");
+        let list = host.call(Method::GET, "/api/session", None).await.map_err(|_| not_confirmed())?;
+        if list.status == StatusCode::OK && session_absent_in_list(&list.body, external_session_id) {
+            return Ok(());
+        }
+        return Err(not_confirmed());
+    }
     Err(refuse())
+}
+
+fn session_absent_in_list(body: &[u8], external_session_id: &str) -> bool {
+    let Ok(value) = serde_json::from_slice::<Value>(body) else {
+        return false;
+    };
+    let items = match &value {
+        Value::Array(items) => items,
+        Value::Object(obj) => {
+            if obj.get("cursor").and_then(|c| c.get("next")).is_some_and(|n| !n.is_null()) {
+                return false;
+            }
+            let Some(items) = obj.get("data").and_then(Value::as_array) else {
+                return false;
+            };
+            items
+        }
+        _ => return false,
+    };
+    items.iter().all(|item| {
+        item.as_object()
+            .and_then(|o| o.get("id"))
+            .and_then(Value::as_str)
+            .is_some_and(|id| id != external_session_id)
+    })
 }
 
 fn cleanup_socket_dir(endpoint: &Endpoint) {
