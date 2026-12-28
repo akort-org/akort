@@ -79,30 +79,30 @@ tokens "Akort" modes=[dark] {
 }
 
 styles {
-  text "app-body" font="Inter" weight=400 size=14 line-height=22
-  text "app-chrome" font="Inter" weight=400 size=12.5 line-height=20
-  text "app-counter" font="JetBrains Mono" weight=400 size=11 line-height=18
-  text "app-counter-tight" font="JetBrains Mono" weight=400 size=11 line-height=16
-  text "app-heading" font="Inter" weight=400 size=15 line-height=24
-  text "app-log" font="JetBrains Mono" weight=400 size=12 line-height=18
-  text "app-meta" font="Inter" weight=400 size=12 line-height=19
-  text "app-meta-row" font="Inter" weight=400 size=12 line-height=18
-  text "app-monogram" font="Inter" weight=400 size=10.4 line-height=16
-  text "app-note" font="Inter" weight=400 size=13 line-height=20
-  text "app-question" font="Inter" weight=400 size=13.5 line-height=20
-  text "app-return" font="Inter" weight=400 size=11 line-height=18
-  text "app-section" font="Inter" weight=400 size=11 line-height=18
-  text "app-title" font="Inter" weight=400 size=13 line-height=21
-  text "app-tray" font="Inter" weight=400 size=11.5 line-height=18
-  text "body-md" font="Inter" weight=400 size=13 line-height=20
-  text "body-sm" font="Inter" weight=400 size=12 line-height=17
-  text "display-sm" font="Inter" weight=600 size=22 line-height=28
-  text "label-md" font="Inter" weight=500 size=13 line-height=18
-  text "label-sm" font="Inter" weight=500 size=12 line-height=16
-  text "mono-md" font="JetBrains Mono" weight=500 size=12 line-height=16
-  text "mono-sm" font="JetBrains Mono" weight=400 size=12 line-height=16
-  text "section-cap" font="Inter" weight=600 size=12 line-height=16 letter-spacing=0.6
-  text "title-lg" font="Inter" weight=600 size=16 line-height=22
-  text "title-md" font="Inter" weight=600 size=14 line-height=20
-  text "title-sm" font="Inter" weight=600 size=13 line-height=18
+  text "app-body" font="Inter" weight=400 size=14 line-height=22px
+  text "app-chrome" font="Inter" weight=400 size=12.5 line-height=20px
+  text "app-counter" font="JetBrains Mono" weight=400 size=11 line-height=18px
+  text "app-counter-tight" font="JetBrains Mono" weight=400 size=11 line-height=16px
+  text "app-heading" font="Inter" weight=400 size=15 line-height=24px
+  text "app-log" font="JetBrains Mono" weight=400 size=12 line-height=18px
+  text "app-meta" font="Inter" weight=400 size=12 line-height=19px
+  text "app-meta-row" font="Inter" weight=400 size=12 line-height=18px
+  text "app-monogram" font="Inter" weight=400 size=10.4 line-height=16px
+  text "app-note" font="Inter" weight=400 size=13 line-height=20px
+  text "app-question" font="Inter" weight=400 size=13.5 line-height=20px
+  text "app-return" font="Inter" weight=400 size=11 line-height=18px
+  text "app-section" font="Inter" weight=400 size=11 line-height=18px
+  text "app-title" font="Inter" weight=400 size=13 line-height=21px
+  text "app-tray" font="Inter" weight=400 size=11.5 line-height=18px
+  text "body-md" font="Inter" weight=400 size=13 line-height=20px
+  text "body-sm" font="Inter" weight=400 size=12 line-height=17px
+  text "display-sm" font="Inter" weight=600 size=22 line-height=28px
+  text "label-md" font="Inter" weight=500 size=13 line-height=18px
+  text "label-sm" font="Inter" weight=500 size=12 line-height=16px
+  text "mono-md" font="JetBrains Mono" weight=500 size=12 line-height=16px
+  text "mono-sm" font="JetBrains Mono" weight=400 size=12 line-height=16px
+  text "section-cap" font="Inter" weight=600 size=12 line-height=16px letter-spacing=0.6
+  text "title-lg" font="Inter" weight=600 size=16 line-height=22px
+  text "title-md" font="Inter" weight=600 size=14 line-height=20px
+  text "title-sm" font="Inter" weight=600 size=13 line-height=18px
 }

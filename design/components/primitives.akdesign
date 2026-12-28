@@ -153,6 +153,10 @@ component-set "ProviderGlyph" id="prim.provider-glyph" w=hug h=hug layout=row ga
     stroke $tok.border.positive
     text "Cx" id="prim.provider-glyph.codex.label" font="Inter" color=$tok.state.running auto-resize=width-and-height text-style=@tok.mono-md
   }
+  component "GlyphAntigravity" id="prim.provider-glyph.antigravity" w=34 h=34 layout=row justify=center items=center fill=$tok.status.purple radius=$tok.radius.btn {
+    stroke $tok.border.purple
+    text "Ag" id="prim.provider-glyph.antigravity.label" font="Inter" color=$tok.brand.accent auto-resize=width-and-height text-style=@tok.mono-md
+  }
 }
 component-set "CheckBox" id="prim.checkbox" w=hug h=hug layout=row gap=$tok.space.md {
   component "CheckOn" id="prim.checkbox.on" w=18 h=18 layout=row justify=center items=center fill=$tok.brand.indigo radius=$tok.radius.xs {

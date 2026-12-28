@@ -63,7 +63,6 @@ source = "design/screens/onboarding-providers.akdesign"
 view = "w2-onboarding-connect"
 size = "1512x960"
 mode = "guided"
-enabled = false # design source is the approved accounts step; not yet compared with an app capture of it
 
 [[screen]]
 id = "onboarding-project"
@@ -71,4 +70,4 @@ source = "design/screens/onboarding-import.akdesign"
 view = "w2-onboarding-project"
 size = "1512x960"
 mode = "guided"
-enabled = false # design source predates the shipped workspace step: 3.71% diff, SSIM 0.731
+enabled = false # design source predates the shipped workspace step (card height, list, counts): 4.19% diff, SSIM 0.708
