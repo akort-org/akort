@@ -16,6 +16,15 @@ use crate::{HostPid, ServeBackend, create_private_dir, digest_hex, write_durably
 
 const OAUTH_OWNERS_SUBDIR: &str = "oauth-owners";
 
+static OAUTH_LEASE_LOCK: Mutex<()> = Mutex::new(());
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WriteBackOutcome {
+    Applied,
+    SkippedChangedOrUnchanged,
+    DeferredReloginActive,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct OAuthOwnerRecord {
     #[serde(default)]
@@ -46,7 +55,6 @@ pub(crate) struct OAuthLease {
 /// Coordinates single-owner OAuth refresh leases per canonical account home across hosts and restarts.
 pub(crate) struct OAuthLeaseTable {
     dir: PathBuf,
-    lock: Mutex<()>,
 }
 
 fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
@@ -55,7 +63,7 @@ fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
 
 impl OAuthLeaseTable {
     pub(crate) fn new(state_dir: &Path) -> Self {
-        Self { dir: state_dir.join(OAUTH_OWNERS_SUBDIR), lock: Mutex::new(()) }
+        Self { dir: state_dir.join(OAUTH_OWNERS_SUBDIR) }
     }
 
     pub(crate) fn lease_key(account_home: &Path) -> String {
@@ -92,20 +100,22 @@ impl OAuthLeaseTable {
         }
     }
 
-    fn sync_and_release_locked(&self, key: &str, lease: &OAuthLease) -> Result<bool, PoolError> {
+    fn sync_and_release_locked(&self, key: &str, lease: &OAuthLease) -> Result<WriteBackOutcome, PoolError> {
         let current = self.read_record(key)?;
         if current.as_ref().map(|r| r.lease_id.as_str()) != Some(lease.lease_id.as_str()) {
             tracing::warn!(code = "opencode_oauth_writeback_lease_lost", slot = %lease.slot, lease_id = %lease.lease_id, "skipping OAuth write-back because lease ownership was lost");
-            return Ok(false);
+            return Ok(WriteBackOutcome::SkippedChangedOrUnchanged);
         }
-        let updated = sync_rotated_oauth_to_account_home(&lease.runtime_home, &lease.account_home, &lease.account_auth_sha256)?;
-        self.remove_record(key);
-        Ok(updated)
+        let outcome = sync_rotated_oauth_to_account_home(&lease.runtime_home, &lease.account_home, &lease.account_auth_sha256)?;
+        if outcome != WriteBackOutcome::DeferredReloginActive {
+            self.remove_record(key);
+        }
+        Ok(outcome)
     }
 
     /// Acquires exclusive OAuth refresh ownership before seeding or spawning; recovers rotated tokens only from proven-exited owners.
     pub(crate) fn acquire(&self, backend: &dyn ServeBackend, slot: &str, account_home: &Path, runtime_home: &Path) -> Result<OAuthLease, PoolError> {
-        let _guard = self.lock.lock();
+        let _guard = OAUTH_LEASE_LOCK.lock();
         let key = Self::lease_key(account_home);
         if let Some(existing) = self.read_record(&key)? {
             let Some(pid) = existing.pid.as_ref() else {
@@ -127,7 +137,11 @@ impl OAuthLeaseTable {
                         self.remove_record(&key);
                     } else if let Some(account_auth_sha256) = existing.account_auth_sha256 {
                         let prev = OAuthLease { lease_id: existing.lease_id, account_home: account_home.to_path_buf(), runtime_home: existing.runtime_home, slot: existing.slot, account_auth_sha256 };
-                        self.sync_and_release_locked(&key, &prev)?;
+                        if self.sync_and_release_locked(&key, &prev)? == WriteBackOutcome::DeferredReloginActive {
+                            return Err(PoolError::LaunchRefused(
+                                "opencode: relogin is currently in progress for this account".into(),
+                            ));
+                        }
                     }
                 }
             }
@@ -141,7 +155,7 @@ impl OAuthLeaseTable {
     }
 
     pub(crate) fn bind_pid(&self, lease: &OAuthLease, pid: &HostPid) -> Result<(), PoolError> {
-        let _guard = self.lock.lock();
+        let _guard = OAUTH_LEASE_LOCK.lock();
         let key = Self::lease_key(&lease.account_home);
         if self.read_record(&key)?.as_ref().map(|r| r.lease_id.as_str()) != Some(lease.lease_id.as_str()) {
             return Err(PoolError::LaunchRefused("opencode: OAuth refresh lease ownership was lost before host PID binding".into()));
@@ -150,25 +164,24 @@ impl OAuthLeaseTable {
     }
 
     pub(crate) fn abort_lease(&self, lease: &OAuthLease) {
-        let _guard = self.lock.lock();
+        let _guard = OAUTH_LEASE_LOCK.lock();
         let key = Self::lease_key(&lease.account_home);
         if let Ok(Some(existing)) = self.read_record(&key) && existing.lease_id == lease.lease_id {
             self.remove_record(&key);
         }
     }
 
-    pub(crate) fn release_after_stop(&self, lease: &OAuthLease) -> Result<(), PoolError> {
-        let _guard = self.lock.lock();
+    pub(crate) fn release_after_stop(&self, lease: &OAuthLease) -> Result<WriteBackOutcome, PoolError> {
+        let _guard = OAUTH_LEASE_LOCK.lock();
         let key = Self::lease_key(&lease.account_home);
-        self.sync_and_release_locked(&key, lease)?;
-        Ok(())
+        self.sync_and_release_locked(&key, lease)
     }
 
     pub(crate) fn clear_dead_legacy_lease_for_account(&self, account_home: &Path, runtime_home: Option<&Path>, pid: Option<&HostPid>) {
-        let _guard = self.lock.lock();
+        let _guard = OAUTH_LEASE_LOCK.lock();
         let key = Self::lease_key(account_home);
         let Ok(Some(existing)) = self.read_record(&key) else { return; };
-        if !existing.is_legacy_v1() { return; }
+        if !existing.lease_id.is_empty() || !existing.is_legacy_v1() { return; }
         let rt_matches = runtime_home.is_none_or(|rt| existing.runtime_home == rt);
         let pid_matches = match (&existing.pid, pid) {
             (Some(ep), Some(rp)) => ep == rp,
@@ -181,13 +194,13 @@ impl OAuthLeaseTable {
         }
     }
 
-    fn read_matching_v2_lease(
+    pub(crate) fn lease_record_for_runtime(
         &self,
         account_home: &Path,
         runtime_home: &Path,
         pid: Option<&HostPid>,
     ) -> Result<Option<(OAuthLease, Option<HostPid>)>, PoolError> {
-        let _guard = self.lock.lock();
+        let _guard = OAUTH_LEASE_LOCK.lock();
         let key = Self::lease_key(account_home);
         let Some(existing) = self.read_record(&key).inspect_err(|err| {
             tracing::warn!(code = "opencode_oauth_lease_read_failed", account_home = %account_home.display(), reason = %err, "failed to read OAuth lease during reattach");
@@ -197,7 +210,7 @@ impl OAuthLeaseTable {
         if existing.runtime_home != runtime_home {
             return Ok(None);
         }
-        if let Some(expected_pid) = pid && existing.pid.as_ref().is_some_and(|p| p != expected_pid) {
+        if let Some(expected_pid) = pid && existing.pid.as_ref() != Some(expected_pid) {
             return Ok(None);
         }
         let Some(account_auth_sha256) = existing.account_auth_sha256.filter(|_| !existing.lease_id.is_empty()) else {
@@ -209,11 +222,7 @@ impl OAuthLeaseTable {
     }
 
     pub(crate) fn lease_for_reattached(&self, account_home: &Path, runtime_home: &Path, pid: &HostPid) -> Result<Option<OAuthLease>, PoolError> {
-        Ok(self.read_matching_v2_lease(account_home, runtime_home, Some(pid))?.map(|(lease, _)| lease))
-    }
-
-    pub(crate) fn lease_record_for_runtime(&self, account_home: &Path, runtime_home: &Path) -> Result<Option<(OAuthLease, Option<HostPid>)>, PoolError> {
-        self.read_matching_v2_lease(account_home, runtime_home, None)
+        Ok(self.lease_record_for_runtime(account_home, runtime_home, Some(pid))?.map(|(lease, _)| lease))
     }
 }
 
@@ -286,7 +295,7 @@ fn sync_rotated_oauth_to_account_home(
     owner_runtime_home: &Path,
     account_home: &Path,
     expected_account_auth_sha256: &[u8; 32],
-) -> Result<bool, PoolError> {
+) -> Result<WriteBackOutcome, PoolError> {
     #[cfg(not(unix))]
     {
         let _ = (owner_runtime_home, account_home, expected_account_auth_sha256);
@@ -317,31 +326,31 @@ fn sync_rotated_oauth_to_account_home(
         }
 
         let Some(acct_fd) = open_account_opencode_dir(account_home)? else {
-            return Ok(false);
+            return Ok(WriteBackOutcome::SkippedChangedOrUnchanged);
         };
         let Some(current_bytes) = read_account_auth_at(acct_fd.as_fd())? else {
             tracing::warn!(
                 code = "opencode_oauth_writeback_skipped_changed",
                 "skipping OAuth write-back because account auth credentials disappeared"
             );
-            return Ok(false);
+            return Ok(WriteBackOutcome::SkippedChangedOrUnchanged);
         };
         if sha256_bytes(&current_bytes) != *expected_account_auth_sha256 {
             tracing::warn!(
                 code = "opencode_oauth_writeback_skipped_changed",
                 "skipping OAuth write-back because account auth.json changed since lease acquisition"
             );
-            return Ok(false);
+            return Ok(WriteBackOutcome::SkippedChangedOrUnchanged);
         }
         let Ok(mut acct_map) = serde_json::from_slice::<Map<String, Value>>(&current_bytes) else {
-            return Ok(false);
+            return Ok(WriteBackOutcome::SkippedChangedOrUnchanged);
         };
         let rt_fd = match open_pinned_private_dir(owner_runtime_home, &OPENCODE_DATA_COMPONENTS, false) {
             Ok(Some(fd)) => fd,
-            Ok(None) => return Ok(false),
+            Ok(None) => return Ok(WriteBackOutcome::SkippedChangedOrUnchanged),
             Err(err) => {
                 tracing::warn!(code = "opencode_oauth_sync_back_skipped", reason = %err, "skipping OAuth sync-back from unverified runtime home");
-                return Ok(false);
+                return Ok(WriteBackOutcome::SkippedChangedOrUnchanged);
             }
         };
         let db_creds = read_db_credentials_at(rt_fd.as_fd())
@@ -368,7 +377,7 @@ fn sync_rotated_oauth_to_account_home(
             }
         }
         if !updated {
-            return Ok(false);
+            return Ok(WriteBackOutcome::SkippedChangedOrUnchanged);
         }
         let bytes = serde_json::to_vec(&Value::Object(acct_map))
             .map_err(|e| PoolError::Launch(format!("opencode: encoding synced auth: {e}")))?;
@@ -387,9 +396,9 @@ fn sync_rotated_oauth_to_account_home(
             drop(staged);
             tracing::warn!(
                 code = "opencode_oauth_writeback_skipped_relogin_active",
-                "skipping OAuth write-back because a local relogin is active for this account"
+                "deferring OAuth write-back because a local relogin is active for this account"
             );
-            return Ok(false);
+            return Ok(WriteBackOutcome::DeferredReloginActive);
         }
         let latest = read_account_auth_at(acct_fd.as_fd())?;
         if latest.as_deref().map(sha256_bytes) != Some(*expected_account_auth_sha256) {
@@ -399,14 +408,14 @@ fn sync_rotated_oauth_to_account_home(
                 code = "opencode_oauth_writeback_skipped_changed",
                 "skipping OAuth write-back because account auth.json changed before publish"
             );
-            return Ok(false);
+            return Ok(WriteBackOutcome::SkippedChangedOrUnchanged);
         }
         fchmod(acct_fd.as_fd(), Mode::RWXU)
             .map_err(|e| PoolError::Launch(format!("opencode: chmod account opencode dir 0700: {e}")))?;
         publish_staged_file_at(acct_fd.as_fd(), staged.temp.as_deref().unwrap_or(""), LOGIN_FILE)?;
         staged.temp = None;
         drop(logins);
-        Ok(true)
+        Ok(WriteBackOutcome::Applied)
     }
 }
 

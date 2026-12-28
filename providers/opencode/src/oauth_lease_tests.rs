@@ -17,16 +17,30 @@ use crate::home_tests::{
     write_auth, write_opencode_db_cred,
 };
 use crate::oauth_lease::{OAuthLeaseTable, OAuthOwnerRecord};
-use crate::{HostPid, OpenCodeServe, ServeBackend, create_private_dir, write_durably};
+use crate::{HostPid, OpenCodeServe, PASSWORD_FILE, ServeBackend, create_private_dir, write_durably};
 
 struct LoginGuard {
     dir_key: PathBuf,
     session_id: String,
+    active: bool,
+}
+
+impl LoginGuard {
+    fn new(dir_key: PathBuf, session_id: String) -> Self {
+        Self { dir_key, session_id, active: true }
+    }
+
+    fn finish(mut self, outcome: LocalLoginOutcome) {
+        self.active = false;
+        end_login(&self.dir_key, &self.session_id, outcome);
+    }
 }
 
 impl Drop for LoginGuard {
     fn drop(&mut self) {
-        end_login(&self.dir_key, &self.session_id, LocalLoginOutcome::Succeeded);
+        if self.active {
+            end_login(&self.dir_key, &self.session_id, LocalLoginOutcome::Succeeded);
+        }
     }
 }
 
@@ -210,7 +224,7 @@ async fn oauth_writeback_blocks_active_relogin_and_requires_exact_identity_field
             outcome: LocalLoginOutcome::Running,
         },
     ));
-    let _login_guard = LoginGuard { dir_key: env.state.clone(), session_id };
+    let _login_guard = LoginGuard::new(env.state.clone(), session_id);
     adapter.terminate(&l3).await.unwrap();
     assert_eq!(read_auth(&oauth_home)["opencode"]["refresh"], "r1");
     drop(_login_guard);
@@ -257,4 +271,123 @@ async fn oauth_reattach_fails_closed_when_lease_file_is_corrupt() {
 
     let restarted = OpenCodeServe::with_backend(env.cfg(BTreeMap::new()), backend);
     assert_eq!(restarted.reattach(&key, &binding).await.unwrap_err(), ReattachRefused::Mismatch);
+}
+
+#[tokio::test]
+async fn oauth_detached_retry_after_proven_host_exit_completes_writeback_without_connect() {
+    let env = TestEnv::new("opencode-oauth-exited-detached");
+    let oauth_home = env.register_auth(
+        "acct-exited",
+        br#"{"opencode":{"type":"oauth","access":"a1","refresh":"r1","expires":1000}}"#,
+    ).await;
+    let backend = Arc::new(LiveMockBackend::new());
+    let adapter = OpenCodeServe::with_backend(env.cfg(BTreeMap::new()), backend.clone());
+    let spec = env.spec();
+
+    let l1 = launch_session(&adapter, &session_key("agent-1", "acct-exited"), &spec).await.unwrap();
+    let uri = l1.control_channel_uri.as_deref().unwrap();
+    let rt1 = prepare_agent_runtime_home(&env.state, "agent-1", "acct-exited", &[]).unwrap();
+    write_auth(&rt1, br#"{"opencode":{"type":"oauth","access":"a2","refresh":"r2","expires":2000}}"#);
+    let host1 = adapter.supervisor().launcher().connect(uri).await.unwrap();
+
+    // Mark host exited and remove instance password so connect() fails without touching a live endpoint.
+    backend.kill_pid(host1.pid.pid);
+    let (_, inst_id) = uri.rsplit_once('#').unwrap();
+    let _ = std::fs::remove_file(env.state.join("opencode").join(inst_id).join(PASSWORD_FILE));
+
+    let detached = OpenCodeServe::with_backend(env.cfg(BTreeMap::new()), backend.clone());
+    assert!(detached.supervisor().launcher().connect(uri).await.is_err());
+    assert_eq!(detached.terminate(&l1).await.unwrap(), TerminateOutcome::NotRunning);
+    assert_eq!(read_auth(&oauth_home)["opencode"]["refresh"], "r2");
+    let lease_path = env.state.join("opencode/oauth-owners").join(format!("{}.json", OAuthLeaseTable::lease_key(&oauth_home)));
+    assert!(!lease_path.exists());
+
+    launch_session(&detached, &session_key("agent-2", "acct-exited"), &spec).await.unwrap();
+    let rt2 = prepare_agent_runtime_home(&env.state, "agent-2", "acct-exited", &[]).unwrap();
+    assert_eq!(read_auth(&rt2)["opencode"]["refresh"], "r2");
+}
+
+#[tokio::test]
+async fn oauth_relogin_deferred_lease_recovers_after_relogin_failure() {
+    let env = TestEnv::new("opencode-oauth-relogin-recover");
+    let oauth_home = env.register_auth(
+        "acct-rel",
+        br#"{"opencode":{"type":"oauth","access":"a1","refresh":"r1","expires":1000}}"#,
+    ).await;
+    let backend = Arc::new(LiveMockBackend::new());
+    let adapter = OpenCodeServe::with_backend(env.cfg(BTreeMap::new()), backend.clone());
+    let spec = env.spec();
+
+    let l1 = launch_session(&adapter, &session_key("agent-1", "acct-rel"), &spec).await.unwrap();
+    let rt1 = prepare_agent_runtime_home(&env.state, "agent-1", "acct-rel", &[]).unwrap();
+    write_auth(&rt1, br#"{"opencode":{"type":"oauth","access":"a2","refresh":"r2","expires":2000}}"#);
+
+    let session_id = format!("relogin-{}", uuid::Uuid::now_v7());
+    assert!(claim_login(
+        env.state.clone(),
+        LocalLoginStatus {
+            session_id: session_id.clone(),
+            source_id: "acct-rel".into(),
+            provider: "opencode".into(),
+            isolated_home: oauth_home.clone(),
+            outcome: LocalLoginOutcome::Running,
+        },
+    ));
+    let login_guard = LoginGuard::new(env.state.clone(), session_id);
+
+    assert_eq!(adapter.terminate(&l1).await.unwrap(), TerminateOutcome::NotRunning);
+    assert_eq!(read_auth(&oauth_home)["opencode"]["refresh"], "r1");
+    let lease_path = env.state.join("opencode/oauth-owners").join(format!("{}.json", OAuthLeaseTable::lease_key(&oauth_home)));
+    assert!(lease_path.exists(), "deferred lease must remain on disk while relogin is active");
+
+    // While relogin is still running, acquire must fail closed without deleting the deferred lease.
+    assert!(matches!(adapter.prepare(&session_key("agent-2", "acct-rel"), &spec).await, Err(PoolError::LaunchRefused(_))));
+    assert!(lease_path.exists());
+
+    // Relogin fails without updating auth.json -> Agent 2 takeover recovers Agent 1's rotated token.
+    login_guard.finish(LocalLoginOutcome::Failed { exit_code: Some(1) });
+    launch_session(&adapter, &session_key("agent-2", "acct-rel"), &spec).await.unwrap();
+    assert_eq!(read_auth(&oauth_home)["opencode"]["refresh"], "r2");
+    let rt2 = prepare_agent_runtime_home(&env.state, "agent-2", "acct-rel", &[]).unwrap();
+    assert_eq!(read_auth(&rt2)["opencode"]["refresh"], "r2");
+}
+
+#[tokio::test]
+async fn clear_dead_legacy_lease_refuses_to_unlink_v2_lease() {
+    let env = TestEnv::new("opencode-oauth-no-clear-v2");
+    let oauth_home = env.register_auth(
+        "acct-v2-keep",
+        br#"{"opencode":{"type":"oauth","access":"a1","refresh":"r1","expires":1000}}"#,
+    ).await;
+    let opencode_dir = env.state.join("opencode");
+    let owners_dir = opencode_dir.join("oauth-owners");
+    create_private_dir(&owners_dir).unwrap();
+    let rt_home = prepare_agent_runtime_home(&env.state, "agent-1", "acct-v2-keep", &[]).unwrap();
+    let pid = HostPid { pid: 88_888, start_identity: "mock:88888".into() };
+    let key = OAuthLeaseTable::lease_key(&oauth_home);
+    let lease_file = format!("{key}.json");
+    let table = OAuthLeaseTable::new(&opencode_dir);
+
+    let v2 = OAuthOwnerRecord {
+        lease_id: "v2-lease-id".into(),
+        slot: "acct-v2-keep\0agent-1".into(),
+        runtime_home: rt_home.clone(),
+        pid: Some(pid.clone()),
+        account_auth_sha256: Some([7; 32]),
+    };
+    write_durably(&owners_dir, &lease_file, &serde_json::to_vec(&v2).unwrap()).unwrap();
+    table.clear_dead_legacy_lease_for_account(&oauth_home, Some(&rt_home), Some(&pid));
+    assert!(owners_dir.join(&lease_file).exists(), "v2 lease must never be unlinked by legacy cleanup");
+
+    // Non-empty lease_id without sha256 must also never be unlinked.
+    let partial_v2 = OAuthOwnerRecord { account_auth_sha256: None, ..v2.clone() };
+    write_durably(&owners_dir, &lease_file, &serde_json::to_vec(&partial_v2).unwrap()).unwrap();
+    table.clear_dead_legacy_lease_for_account(&oauth_home, Some(&rt_home), Some(&pid));
+    assert!(owners_dir.join(&lease_file).exists());
+
+    // True legacy v1 record (empty lease_id, no sha256) matching runtime_home and pid IS cleared.
+    let v1 = OAuthOwnerRecord { lease_id: String::new(), account_auth_sha256: None, ..v2 };
+    write_durably(&owners_dir, &lease_file, &serde_json::to_vec(&v1).unwrap()).unwrap();
+    table.clear_dead_legacy_lease_for_account(&oauth_home, Some(&rt_home), Some(&pid));
+    assert!(!owners_dir.join(&lease_file).exists());
 }

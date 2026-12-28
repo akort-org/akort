@@ -11,7 +11,7 @@ use akort_providers::pool::{
 };
 use akort_providers::provider::Lifecycle;
 use bytes::Bytes;
-use http::{Method, Request, StatusCode, header::AUTHORIZATION};
+use http::{Method, Request, header::AUTHORIZATION};
 use http_body_util::{BodyExt, Full};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -140,40 +140,7 @@ async fn interrupt_legacy_session(
     if reply.status.is_success() {
         return Ok(());
     }
-    if reply.status == StatusCode::NOT_FOUND {
-        let not_confirmed = || unverified("legacy host returned 404 on interrupt without confirming session absence");
-        let list = host.call(Method::GET, "/api/session", None).await.map_err(|_| not_confirmed())?;
-        if list.status == StatusCode::OK && session_absent_in_list(&list.body, external_session_id) {
-            return Ok(());
-        }
-        return Err(not_confirmed());
-    }
     Err(refuse())
-}
-
-fn session_absent_in_list(body: &[u8], external_session_id: &str) -> bool {
-    let Ok(value) = serde_json::from_slice::<Value>(body) else {
-        return false;
-    };
-    let items = match &value {
-        Value::Array(items) => items,
-        Value::Object(obj) => {
-            if obj.get("cursor").and_then(|c| c.get("next")).is_some_and(|n| !n.is_null()) {
-                return false;
-            }
-            let Some(items) = obj.get("data").and_then(Value::as_array) else {
-                return false;
-            };
-            items
-        }
-        _ => return false,
-    };
-    items.iter().all(|item| {
-        item.as_object()
-            .and_then(|o| o.get("id"))
-            .and_then(Value::as_str)
-            .is_some_and(|id| id != external_session_id)
-    })
 }
 
 fn cleanup_socket_dir(endpoint: &Endpoint) {

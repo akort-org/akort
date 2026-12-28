@@ -207,16 +207,14 @@ async fn multi_binding_legacy_host_requires_confirmed_interrupt_before_unbound()
     let stored_unreach: Vec<StoredBinding> = serde_json::from_slice(&std::fs::read(unreach_dir.join(BINDINGS_FILE)).unwrap()).unwrap();
     assert!(stored_unreach.iter().all(|b| !b.unbound));
 
-    // Route-aware multi-binding host testing 200 interrupt and 404 confirmation via GET /api/session.
+    // Route-aware multi-binding host: only HTTP 2xx on POST /api/session/{id}/interrupt confirms interrupt.
     #[derive(Clone)]
     struct MockRouteState {
         interrupt_status: u16,
-        list_status: u16,
         list_body: String,
     }
     let state = Arc::new(Mutex::new(MockRouteState {
         interrupt_status: 200,
-        list_status: 200,
         list_body: "[]".into(),
     }));
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
@@ -233,13 +231,13 @@ async fn multi_binding_legacy_host_requires_confirmed_interrupt_before_unbound()
             seen_srv.lock().push(line.clone());
             let st = state_srv.lock().clone();
             let (code, body) = if line.starts_with("POST /api/session/") && line.contains("/interrupt ") {
-                (st.interrupt_status, if st.interrupt_status == 200 { "{}".into() } else { "not found".into() })
+                (st.interrupt_status, if st.interrupt_status == 200 { "{}".into() } else { "err".into() })
             } else if line.starts_with("GET /api/session ") {
-                (st.list_status, st.list_body)
+                (200, st.list_body)
             } else {
                 (404, "unknown route".into())
             };
-            let reason = if code == 200 { "OK" } else { "Not Found" };
+            let reason = match code { 200 => "OK", 500 => "Internal Server Error", _ => "Not Found" };
             let resp = format!("HTTP/1.1 {code} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
             let _ = sock.write_all(resp.as_bytes()).await;
         }
@@ -247,39 +245,32 @@ async fn multi_binding_legacy_host_requires_confirmed_interrupt_before_unbound()
 
     let mut sleeper = Sleeper::spawn();
     let uri = format!("http://127.0.0.1:{port}#legacy-multi");
-    let (b1, b2, b3, b4) = (binding("bind:1", &uri), binding("bind:2", &uri), binding("bind:3", &uri), binding("bind:4", &uri));
+    let (b1, b2) = (binding("bind:1", &uri), binding("bind:2", &uri));
     let inst_dir = write_instance(&opencode_dir, "legacy-multi", HostRecord {
         control_channel_uri: uri, account_key: "oc-acct".into(), agent_id: None, worktree: None,
         launcher: Some(sleeper.pid.clone()), isolation_version: 0, runtime_home: None, account_home: None,
-    }, &[StoredBinding::from(&b1), StoredBinding::from(&b2), StoredBinding::from(&b3), StoredBinding::from(&b4)]);
+    }, &[StoredBinding::from(&b1), StoredBinding::from(&b2)]);
     write_durably(&inst_dir, PASSWORD_FILE, b"secret-pw").unwrap();
 
-    // 1. Generic endpoint 404 (POST .../interrupt -> 404 AND GET /api/session -> 404) refuses and preserves unbound == false.
-    *state.lock() = MockRouteState { interrupt_status: 404, list_status: 404, list_body: "not found".into() };
-    assert!(matches!(hosts.retire_for_owner(&ProcfsHost, &key("agent-a", "oc-acct"), &b1, "ses_1").await, Err(PoolError::Unverified(_))));
-    let stored: Vec<StoredBinding> = serde_json::from_slice(&std::fs::read(inst_dir.join(BINDINGS_FILE)).unwrap()).unwrap();
-    assert!(stored.iter().all(|b| !b.unbound));
+    // 404 (even if GET /api/session would return [] or paginated empty) and 500 refuse without setting unbound.
+    for (status, list_body) in [(404, "[]"), (404, r#"{"data":[],"cursor":"next"}"#), (500, "[]")] {
+        *state.lock() = MockRouteState { interrupt_status: status, list_body: list_body.into() };
+        assert!(matches!(hosts.retire_for_owner(&ProcfsHost, &key("agent-a", "oc-acct"), &b1, "ses_1").await, Err(PoolError::Unverified(_))));
+        let stored: Vec<StoredBinding> = serde_json::from_slice(&std::fs::read(inst_dir.join(BINDINGS_FILE)).unwrap()).unwrap();
+        assert!(stored.iter().all(|b| !b.unbound));
+    }
+    assert!(!seen.lock().iter().any(|r| r.starts_with("GET /api/session ")));
 
-    // 2. Interrupt 404 where GET /api/session STILL lists target session refuses and preserves unbound == false.
-    *state.lock() = MockRouteState { interrupt_status: 404, list_status: 200, list_body: r#"[{"id":"ses_1"},{"id":"other"}]"#.into() };
-    assert!(matches!(hosts.retire_for_owner(&ProcfsHost, &key("agent-a", "oc-acct"), &b1, "ses_1").await, Err(PoolError::Unverified(_))));
-    let stored: Vec<StoredBinding> = serde_json::from_slice(&std::fs::read(inst_dir.join(BINDINGS_FILE)).unwrap()).unwrap();
-    assert!(stored.iter().all(|b| !b.unbound));
-
-    // 3. Interrupt 200 confirms interrupt -> Unbound.
-    *state.lock() = MockRouteState { interrupt_status: 200, list_status: 404, list_body: String::new() };
+    // Interrupt 200 confirms interrupt -> Unbound.
+    *state.lock() = MockRouteState { interrupt_status: 200, list_body: "[]".into() };
     assert_eq!(hosts.retire_for_owner(&ProcfsHost, &key("agent-a", "oc-acct"), &b1, "ses_1").await.unwrap(), TerminateOutcome::Unbound);
     assert!(seen.lock().iter().any(|r| r.starts_with("POST /api/session/ses_1/interrupt ")));
-
-    // 4. Interrupt 404 + GET /api/session 200 [] / [{"id":"other"}] confirms absence -> Unbound.
-    *state.lock() = MockRouteState { interrupt_status: 404, list_status: 200, list_body: r#"[{"id":"other"}]"#.into() };
-    assert_eq!(hosts.retire_for_owner(&ProcfsHost, &key("agent-b", "oc-acct"), &b2, "ses_2").await.unwrap(), TerminateOutcome::Unbound);
-    *state.lock() = MockRouteState { interrupt_status: 404, list_status: 200, list_body: r#"{"data":[]}"#.into() };
-    assert_eq!(hosts.retire_for_owner(&ProcfsHost, &key("agent-c", "oc-acct"), &b3, "ses_3").await.unwrap(), TerminateOutcome::Unbound);
+    let stored: Vec<StoredBinding> = serde_json::from_slice(&std::fs::read(inst_dir.join(BINDINGS_FILE)).unwrap()).unwrap();
+    assert!(stored.iter().find(|b| b.session_bind_token == "bind:1").unwrap().unbound);
 
     // Final binding stops the host process.
     assert_eq!(ProcfsHost.inspect(sleeper.pid.pid, &sleeper.pid.start_identity), Liveness::Alive);
-    assert_eq!(hosts.retire_for_owner(&ProcfsHost, &key("agent-d", "oc-acct"), &b4, "ses_4").await.unwrap(), TerminateOutcome::NotRunning);
+    assert_eq!(hosts.retire_for_owner(&ProcfsHost, &key("agent-b", "oc-acct"), &b2, "ses_2").await.unwrap(), TerminateOutcome::NotRunning);
     sleeper.wait_reaped().await;
     assert_ne!(ProcfsHost.inspect(sleeper.pid.pid, &sleeper.pid.start_identity), Liveness::Alive);
 }
