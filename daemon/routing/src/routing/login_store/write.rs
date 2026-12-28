@@ -65,6 +65,7 @@ mod unix {
     struct CreatedFolder {
         depth: usize,
         name: &'static str,
+        id: Option<EntryId>,
     }
 
     /// What one [`write_login`] created, removable until the account is stored.
@@ -79,6 +80,23 @@ mod unix {
     }
 
     impl WrittenLogin {
+        #[cfg(test)]
+        pub(in super::super) fn with_unverified_created_folder(
+            home: CheckedDir,
+            name: &'static str,
+        ) -> Self {
+            Self {
+                home,
+                folders: Vec::new(),
+                created_folders: vec![CreatedFolder {
+                    depth: 0,
+                    name,
+                    id: None,
+                }],
+                files: Vec::new(),
+            }
+        }
+
         fn dir_at(&self, depth: usize) -> &CheckedDir {
             match depth.checked_sub(1) {
                 Some(index) => &self.folders[index],
@@ -90,18 +108,21 @@ mod unix {
             self.folders.last().unwrap_or(&self.home)
         }
 
-        /// Removes the files, then any folders this call made (deepest first); an entry replaced since then is left and logged.
+        /// Removes the files, then any folders this call made (deepest first); an entry replaced or unverified since then is left and logged.
         pub fn rollback(self) {
             for (name, id) in self.files.iter().rev() {
-                remove(self.target(), name, Some(*id), AtFlags::empty());
+                remove(self.target(), name, *id, AtFlags::empty());
             }
             for created in self.created_folders.iter().rev() {
                 let parent = self.dir_at(created.depth);
-                let id = self
-                    .folders
-                    .get(created.depth)
-                    .and_then(|folder| folder.metadata().ok())
-                    .map(|meta| EntryId::from(&meta));
+                let Some(id) = created.id else {
+                    tracing::warn!(
+                        code = "login_rollback_incomplete",
+                        path = %parent.path().join(created.name).display(),
+                        "created directory identity could not be verified, leaving it in place"
+                    );
+                    continue;
+                };
                 remove(parent, created.name, id, AtFlags::REMOVEDIR);
             }
         }
@@ -114,7 +135,11 @@ mod unix {
                 let created =
                     match rustix::fs::mkdirat(self.dir_at(depth).file(), path, Mode::RWXU) {
                         Ok(()) => {
-                            self.created_folders.push(CreatedFolder { depth, name });
+                            self.created_folders.push(CreatedFolder {
+                                depth,
+                                name,
+                                id: None,
+                            });
                             true
                         }
                         Err(Errno::EXIST) => false,
@@ -127,6 +152,9 @@ mod unix {
                     .open_child(path)
                     .map_err(bad_import)?
                     .ok_or_else(|| bad_import(format!("{name} vanished while it was opened")))?;
+                if created && let Some(entry) = self.created_folders.last_mut() {
+                    entry.id = folder.metadata().ok().map(|meta| EntryId::from(&meta));
+                }
                 self.folders.push(folder);
                 let folder = self.folders.last().expect("folder was just pushed");
                 if created {
@@ -157,7 +185,12 @@ mod unix {
             let id = match file.metadata() {
                 Ok(meta) => EntryId::from(&meta),
                 Err(error) => {
-                    remove(self.target(), &temp, None, AtFlags::empty());
+                    tracing::warn!(
+                        code = "login_rollback_incomplete",
+                        path = %self.target().path().join(&temp).display(),
+                        %error,
+                        "staged login file identity could not be verified, leaving it in place"
+                    );
                     return Err(failed("stage", &error));
                 }
             };
@@ -215,9 +248,9 @@ mod unix {
         folder.metadata().is_ok_and(|meta| meta.mode() & 0o077 == 0)
     }
 
-    /// With no `id` the entry was made a moment ago and could not be examined.
+    /// Only unlinks `name` when `statat` proves its `(dev, ino)` still matches `id`.
     #[allow(clippy::unnecessary_cast)]
-    fn remove(dir: &CheckedDir, name: &str, id: Option<EntryId>, flags: AtFlags) {
+    fn remove(dir: &CheckedDir, name: &str, id: EntryId, flags: AtFlags) {
         let same = match rustix::fs::statat(dir.file(), name, AtFlags::SYMLINK_NOFOLLOW) {
             Err(Errno::NOENT) => return,
             Err(error) => Err(error),
@@ -226,7 +259,7 @@ mod unix {
                     dev: stat.st_dev as u64,
                     ino: stat.st_ino as u64,
                 };
-                Ok(id.is_none_or(|id| id == found))
+                Ok(id == found)
             }
         };
         let path = dir.path().join(name);

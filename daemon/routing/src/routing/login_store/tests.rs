@@ -522,3 +522,38 @@ fn nested_login_folder_refuses_open_or_linked_intermediate_dir() {
     assert!(refusal(write(&fix, &login)).contains("data must not be a symlink"));
     assert!(data.is_symlink());
 }
+
+#[test]
+fn rollback_verifies_created_folder_identity_and_leaves_swapped_or_unverified_dirs() {
+    let fix = Fixture::new();
+    fix.put(".src/first", SECRET);
+    fix.put(".src/second", "other");
+    let port = nested_port();
+    let login = stage(&fix, &port, ".src").unwrap();
+
+    write(&fix, &login).unwrap().rollback();
+    assert_eq!(std::fs::read_dir(&fix.home).unwrap().count(), 0);
+
+    let written = write(&fix, &login).unwrap();
+    let xdg = fix.home.join(".xdg");
+    let data = xdg.join("data");
+    let opencode = data.join("opencode");
+    let moved_aside = fix.user.join("moved-opencode");
+    std::fs::rename(&opencode, &moved_aside).unwrap();
+    std::fs::create_dir(&opencode).unwrap();
+    chmod(&opencode, 0o700);
+    written.rollback();
+    assert!(opencode.is_dir(), "replaced directory must not be unlinked");
+    assert!(data.is_dir());
+    assert!(xdg.is_dir());
+
+    std::fs::remove_dir_all(&xdg).unwrap();
+    let unverified = fix.home.join("unverified");
+    std::fs::create_dir(&unverified).unwrap();
+    let home = CheckedDir::open_exact(&fix.home, uid(), FolderRule::OwnedByUser).unwrap();
+    WrittenLogin::with_unverified_created_folder(home, "unverified").rollback();
+    assert!(
+        unverified.is_dir(),
+        "unverified directory without EntryId must not be unlinked"
+    );
+}

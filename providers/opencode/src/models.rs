@@ -17,9 +17,10 @@ use akort_providers::provider::{
 use http::Method;
 use serde_json::Value;
 
+use crate::home::{XDG_HOME_DIRS, ensure_xdg_home_dirs};
 use crate::{
-    ENV_SERVER_PASSWORD, Endpoint, HostPid, OpenCodeHost, XDG_HOME_DIRS, authorization,
-    ensure_xdg_home_dirs, free_port, new_client, resolve_program,
+    ENV_SERVER_PASSWORD, Endpoint, HostPid, OpenCodeHost, authorization, free_port, new_client,
+    resolve_program,
 };
 
 const PREFERRED: &[&str] = &[
@@ -112,6 +113,7 @@ impl OneShot {
                 timeout,
                 worktree: None,
                 socket_dir: None,
+                shared_runtime_home: None,
             },
         })
     }

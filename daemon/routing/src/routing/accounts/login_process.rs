@@ -160,17 +160,23 @@ pub fn login_env(
     Ok(env)
 }
 
-/// Opens `url` in the user's browser without blocking; only `https://` URLs are accepted and the URL is never logged or quoted in errors.
+/// Opens `url` in the user's browser without blocking; only safe `https://` URLs are accepted and the URL is never logged or quoted in errors.
 #[doc(hidden)]
 pub fn open_login_url(env: &LoginEnv, url: &str) -> Result<(), &'static str> {
-    if !url.starts_with("https://")
-        || url.len() == "https://".len()
-        || url.bytes().any(|byte| byte.is_ascii_control())
-    {
+    if !is_safe_login_url(url) {
         return Err("the sign-in link must be an https URL");
     }
     let cmd = browser_open_command(env, url)?;
     spawn_detached(cmd)
+}
+
+fn is_safe_login_url(url: &str) -> bool {
+    url.starts_with("https://")
+        && url.len() > "https://".len()
+        && !url
+            .bytes()
+            .any(|b| b <= 0x20 || b == 0x7f || matches!(b, b'"' | b'\'' | b'`'))
+        && !url.chars().any(char::is_whitespace)
 }
 
 fn browser_open_command(
@@ -191,14 +197,55 @@ fn browser_open_command(
     #[cfg(target_os = "windows")]
     {
         let _ = env;
-        let mut cmd = std::process::Command::new("cmd");
-        cmd.args(["/C", "start", "", url]);
+        let mut cmd = std::process::Command::new("rundll32.exe");
+        cmd.args(["url.dll,FileProtocolHandler", url]);
         Ok(cmd)
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     {
         let _ = (env, url);
         Err("opening a browser link is not supported on this platform")
+    }
+}
+
+fn check_immediate_exit(
+    result: std::io::Result<Option<std::process::ExitStatus>>,
+) -> Result<bool, &'static str> {
+    match result {
+        Ok(Some(status)) if !status.success() => {
+            tracing::warn!(
+                code = "login_browser_launcher_failed",
+                exit_code = ?status.code(),
+                "the browser launcher exited unsuccessfully"
+            );
+            Err("the browser launcher failed to open the sign-in link")
+        }
+        Ok(Some(_)) => Ok(true),
+        Ok(None) => Ok(false),
+        Err(error) => {
+            tracing::warn!(
+                code = "login_browser_reaper_failed",
+                %error,
+                "failed to inspect browser launcher status"
+            );
+            Ok(false)
+        }
+    }
+}
+
+fn log_browser_launcher_exit(result: std::io::Result<std::process::ExitStatus>) {
+    match result {
+        Ok(status) if status.success() => {}
+        Ok(status) => tracing::warn!(
+            code = "login_browser_launcher_failed",
+            exit_code = ?status.code(),
+            "the browser launcher exited unsuccessfully"
+        ),
+        Err(error) => tracing::warn!(
+            code = "login_browser_reaper_failed",
+            %error,
+            "failed to wait for browser launcher"
+        ),
     }
 }
 
@@ -219,18 +266,31 @@ fn spawn_detached(mut cmd: std::process::Command) -> Result<(), &'static str> {
             let mut child = tokio::process::Command::from(cmd)
                 .spawn()
                 .map_err(spawn_failed)?;
+            if check_immediate_exit(child.try_wait())? {
+                return Ok(());
+            }
             handle.spawn(async move {
-                let _ = child.wait().await;
+                log_browser_launcher_exit(child.wait().await);
             });
             Ok(())
         }
         Err(_) => {
             let mut child = cmd.spawn().map_err(spawn_failed)?;
-            let _ = std::thread::Builder::new()
-                .name("login-url-reaper".into())
+            if check_immediate_exit(child.try_wait())? {
+                return Ok(());
+            }
+            if let Err(error) = std::thread::Builder::new()
+                .name("akort-login-browser-reap".into())
                 .spawn(move || {
-                    let _ = child.wait();
-                });
+                    log_browser_launcher_exit(child.wait());
+                })
+            {
+                tracing::warn!(
+                    code = "login_browser_reaper_failed",
+                    %error,
+                    "failed to spawn browser launcher reaper thread"
+                );
+            }
             Ok(())
         }
     }

@@ -415,19 +415,128 @@ async fn a_shutdown_stops_the_talk_and_forgets_the_sign_in() {
     }
 }
 
-#[test]
-fn opens_printed_url_takes_no_code() {
+#[tokio::test]
+async fn opens_printed_url_tracks_lifecycle_without_taking_a_code() {
+    let owner = Actor::owner();
     let sign_in = SignIn::new();
     let code = sign_in.open_unconfirmed();
     assert_eq!(
-        code.link_hosts(Some(LoginStyle::OpensPrintedUrl { url_hosts: HOSTS })),
-        None
+        code.begin(Some(LoginStyle::OpensPrintedUrl { url_hosts: HOSTS })),
+        LoginFlow::OpenPrintedUrl(HOSTS)
     );
     assert!(!code.takes_code());
+    assert!(code.tracks_lifecycle());
+    assert!(is_running(&sign_in.dir, ACCOUNT));
     assert_eq!(sign_in.refusal(None), gone());
     assert_eq!(sign_in.refusal(Some(CODE)), gone());
-    assert!(replace(&sign_in.dir, &Actor::owner(), ACCOUNT).is_none());
-    code.finish().unwrap();
+
+    for other in [
+        Actor::owner_with("owner", "another-device"),
+        Actor::owner_with("another-owner", "desktop-local"),
+    ] {
+        assert!(replace(&sign_in.dir, &other, ACCOUNT).is_none());
+    }
+    let outgoing = replace(&sign_in.dir, &owner, ACCOUNT).expect("awaiting browser is replaceable");
+    assert_eq!(code.finish(), Err(REPLACED));
+    assert_eq!(sign_in.refusal(None), gone());
+    assert_eq!(sign_in.refusal(Some(CODE)), gone());
+
+    let dir = sign_in.dir.clone();
+    let drained = tokio::spawn(async move { drain(&dir).await });
+    tokio::task::yield_now().await;
+    assert!(!drained.is_finished());
+
+    let ended = outgoing.ended();
+    tokio::pin!(ended);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), ended.as_mut())
+            .await
+            .is_err()
+    );
+    drop(code);
+    within(ended).await;
+    within(drained).await.unwrap();
+    assert_eq!(sign_in.refusal(None), gone());
+    assert_eq!(sign_in.refusal(Some(CODE)), gone());
+}
+
+#[tokio::test]
+async fn talk_printed_url_aborts_on_replace_and_shutdown() {
+    let hosts: &[&str] = &["opencode.ai"];
+    let url = "https://opencode.ai/console/device?user_code=REPL-1234";
+
+    let sign_in = SignIn::new();
+    let code = Arc::new(sign_in.open_unconfirmed());
+    assert_eq!(
+        code.begin(Some(LoginStyle::OpensPrintedUrl { url_hosts: hosts })),
+        LoginFlow::OpenPrintedUrl(hosts)
+    );
+    let (_stdout, from) = duplex(256);
+    let opened = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen = Arc::clone(&opened);
+    let task = {
+        let code = Arc::clone(&code);
+        tokio::spawn(async move {
+            code.talk_printed_url(hosts, from, move |link| {
+                seen.lock().push(link.to_owned());
+                Ok(())
+            })
+            .await
+        })
+    };
+    tokio::task::yield_now().await;
+    assert!(replace(&sign_in.dir, &Actor::owner(), ACCOUNT).is_some());
+    assert_eq!(within(task).await.unwrap(), Err(REPLACED));
+    assert!(!code.link_opened());
+    assert!(opened.lock().is_empty());
+
+    let sign_in = SignIn::new();
+    let code = Arc::new(sign_in.open_unconfirmed());
+    assert_eq!(
+        code.begin(Some(LoginStyle::OpensPrintedUrl { url_hosts: hosts })),
+        LoginFlow::OpenPrintedUrl(hosts)
+    );
+    let (mut stdout, from) = duplex(256);
+    let opened = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen = Arc::clone(&opened);
+    let task = {
+        let code = Arc::clone(&code);
+        tokio::spawn(async move {
+            code.talk_printed_url(hosts, from, move |link| {
+                seen.lock().push(link.to_owned());
+                Ok(())
+            })
+            .await
+        })
+    };
+    stdout
+        .write_all(format!("{url}\n").as_bytes())
+        .await
+        .unwrap();
+    within(async {
+        while !code.link_opened() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    assert_eq!(*opened.lock(), vec![url.to_owned()]);
+    assert!(replace(&sign_in.dir, &Actor::owner(), ACCOUNT).is_some());
+    assert_eq!(within(task).await.unwrap(), Err(REPLACED));
+
+    let sign_in = SignIn::new();
+    let code = Arc::new(sign_in.open_unconfirmed());
+    assert_eq!(
+        code.begin(Some(LoginStyle::OpensPrintedUrl { url_hosts: hosts })),
+        LoginFlow::OpenPrintedUrl(hosts)
+    );
+    let (_stdout, from) = duplex(256);
+    let task = {
+        let code = Arc::clone(&code);
+        tokio::spawn(async move { code.talk_printed_url(hosts, from, |_| Ok(())).await })
+    };
+    tokio::task::yield_now().await;
+    sign_in.shutdown.send_replace(true);
+    assert_eq!(within(task).await.unwrap(), Err(STOPPED));
 }
 
 #[tokio::test]
@@ -488,7 +597,7 @@ async fn open_printed_link_ignores_disallowed_hosts_and_fails_when_full() {
 }
 
 #[tokio::test]
-async fn open_printed_link_returns_ok_on_immediate_eof() {
+async fn open_printed_link_fails_on_immediate_eof() {
     let hosts: &[&str] = &["opencode.ai"];
     let (stdout, from) = duplex(64);
     drop(stdout);
@@ -498,7 +607,7 @@ async fn open_printed_link_returns_ok_on_immediate_eof() {
         Ok(())
     }))
     .await;
-    assert_eq!(result, Ok(()));
+    assert_eq!(result, Err(NO_SIGN_IN_LINK));
     assert!(!called);
 }
 

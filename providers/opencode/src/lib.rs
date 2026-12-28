@@ -3,6 +3,9 @@
 mod auth;
 #[cfg(test)]
 mod auth_tests;
+mod home;
+#[cfg(test)]
+mod home_tests;
 mod models;
 #[cfg(all(test, unix))]
 mod models_tests;
@@ -62,6 +65,7 @@ const PASSWORD_FILE: &str = "password";
 const BINDINGS_FILE: &str = "bindings.json";
 /// Who a host was started for and where it answers, so a reconnect can prove both.
 const HOST_FILE: &str = "host.json";
+pub(crate) const HOST_ISOLATION_VERSION: u32 = 1;
 const SERVE_LOG_FILE: &str = "serve.log";
 const CONTROL_SOCKET_FILE: &str = "control.sock";
 const ENV_SERVER_PASSWORD: &str = "OPENCODE_SERVER_PASSWORD";
@@ -76,87 +80,6 @@ const STOP_GRACE: Duration = Duration::from_secs(5);
 /// The host is an untrusted contained worker, so no reply may grow akortd without bound.
 const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 const FREE_PORT_ATTEMPTS: usize = 8;
-
-pub(crate) const XDG_HOME_DIRS: [(&str, &str); 4] = [
-    ("XDG_CONFIG_HOME", ".xdg/config"),
-    ("XDG_DATA_HOME", ".xdg/data"),
-    ("XDG_STATE_HOME", ".xdg/state"),
-    ("XDG_CACHE_HOME", ".xdg/cache"),
-];
-
-pub(crate) fn ensure_xdg_home_dirs(home: &Path) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::ffi::OsStr;
-
-        use akort_daemon_containment::containment::{DirChainMode, open_private_dir_chain};
-
-        for (_, dir) in XDG_HOME_DIRS {
-            let parts: Vec<&OsStr> = Path::new(dir)
-                .components()
-                .map(|part| part.as_os_str())
-                .collect();
-            open_private_dir_chain(home, &parts, DirChainMode::CreateStrictPrivate)
-                .map_err(|error| std::io::Error::other(error.to_string()))?;
-        }
-        Ok(())
-    }
-    #[cfg(not(unix))]
-    {
-        XDG_HOME_DIRS
-            .iter()
-            .try_for_each(|(_, dir)| std::fs::create_dir_all(home.join(dir)))
-    }
-}
-
-fn apply_account_home_env(env: &mut BTreeMap<String, String>, account_home: &Path) {
-    let home = account_home.to_string_lossy().into_owned();
-    env.insert("HOME".into(), home.clone());
-    env.insert("USERPROFILE".into(), home);
-    for (var, subdir) in XDG_HOME_DIRS {
-        env.insert(
-            var.into(),
-            account_home.join(subdir).to_string_lossy().into_owned(),
-        );
-    }
-}
-
-fn resolve_opencode_account_home(
-    daemon_state_dir: &Path,
-    key: &SessionKey,
-    spec: &LaunchSpec,
-) -> Result<PathBuf, PoolError> {
-    if std::fs::symlink_metadata(daemon_state_dir).is_err() {
-        create_private_dir(daemon_state_dir)?;
-    }
-    let extra_user_homes: Vec<&Path> = spec
-        .env
-        .get("HOME")
-        .map(|home| Path::new(home.as_str()))
-        .into_iter()
-        .collect();
-    match akort_daemon_routing::routing::accounts::resolve_and_verify_launch_home(
-        daemon_state_dir,
-        "opencode",
-        &key.account_key,
-        None,
-        &extra_user_homes,
-    )
-    .map_err(|reason| PoolError::LaunchRefused(format!("opencode: {reason}")))?
-    {
-        Some(resolved) => Ok(resolved),
-        None => {
-            let home =
-                ensure_agent_home_dir(daemon_state_dir, &key.agent_id).map_err(launch_error)?;
-            akort_daemon_routing::routing::accounts::verify_isolated_cli_home(
-                &home,
-                &extra_user_homes,
-            )
-            .map_err(|reason| PoolError::LaunchRefused(format!("opencode: {reason}")))?;
-            Ok(home)
-        }
-    }
-}
 
 /// Launch settings for the `opencode serve` hosts.
 #[derive(Debug, Clone)]
@@ -325,7 +248,7 @@ pub struct AgentServe<'a> {
     pub instance_id: &'a str,
     pub worktree: &'a Path,
     pub workdir: &'a Path,
-    pub account_home: &'a Path,
+    pub runtime_home: &'a Path,
     pub port: u16,
     pub password: &'a str,
     pub env: &'a BTreeMap<String, String>,
@@ -404,7 +327,7 @@ impl ProcessServe {
             .with_allow_uncontained_local_workers(
                 config.containment.allow_uncontained_local_workers,
             )
-            .with_rw_path(serve.account_home);
+            .with_rw_path(serve.runtime_home);
         if let Some(socket_dir) = socket_dir {
             sandbox = sandbox.with_rw_path(socket_dir);
         }
@@ -436,18 +359,15 @@ impl ProcessServe {
                 })
                 .with_egress_forwarder(bridge);
         }
-        for (name, value) in serve.env {
+        let mut sanitized_env = serve.env.clone();
+        home::apply_isolated_env(&mut sanitized_env, serve.runtime_home);
+        for (name, value) in sanitized_env {
             if name != ENV_AGENT_TOKEN && name != ENV_SERVER_PASSWORD {
                 if name == ENV_FOLDERS_MANIFEST {
-                    sandbox = sandbox.with_ro_state_file(value);
+                    sandbox = sandbox.with_ro_state_file(&value);
                 }
                 sandbox = sandbox.with_extra_env(name, value);
             }
-        }
-        let mut isolated_env = BTreeMap::new();
-        apply_account_home_env(&mut isolated_env, serve.account_home);
-        for (name, value) in isolated_env {
-            sandbox = sandbox.with_extra_env(name, value);
         }
         for program in programs {
             if !is_os_ro_mounted(program, config.daemon_state_dir()) {
@@ -616,7 +536,7 @@ fn resolve_program(program: &Path) -> Result<PathBuf, PoolError> {
         .map_err(|err| launch_io_error(format!("spawning {found:?}"), &err))
 }
 
-fn launch_error(error: ContainmentError) -> PoolError {
+pub(crate) fn launch_error(error: ContainmentError) -> PoolError {
     contained_launch_error("opencode", error)
 }
 
@@ -873,6 +793,8 @@ pub struct OpenCodeHost {
     worktree: Option<PathBuf>,
     /// The sandbox-writable dir holding only `control.sock`, removed with the host.
     socket_dir: Option<PathBuf>,
+    /// Shared-backend runtime home stored outside `dir`, removed when the host stops.
+    shared_runtime_home: Option<PathBuf>,
 }
 
 /// What the daemon-private instance dir records about a host, so a reconnect can prove whose it is and where it answers.
@@ -885,6 +807,12 @@ struct HostRecord {
     worktree: Option<PathBuf>,
     /// The sandbox launcher behind a control socket, since the sandboxed host reports a namespace-local pid.
     launcher: Option<HostPid>,
+    #[serde(default)]
+    isolation_version: u32,
+    #[serde(default)]
+    runtime_home: Option<PathBuf>,
+    #[serde(default)]
+    account_home: Option<PathBuf>,
 }
 
 /// Where a prompt sits on the host: in history (`Delivered`), waiting in the inbox, or unknown to it.
@@ -1333,7 +1261,7 @@ fn free_port() -> Result<u16, PoolError> {
     ))
 }
 
-fn create_private_dir(dir: &Path) -> Result<(), PoolError> {
+pub(crate) fn create_private_dir(dir: &Path) -> Result<(), PoolError> {
     let mut builder = std::fs::DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]
@@ -1350,7 +1278,8 @@ struct AgentHost {
     agent_id: String,
     /// Canonical; the only workspace the sandbox mounts.
     worktree: PathBuf,
-    account_home: PathBuf,
+    runtime_home: PathBuf,
+    account_home: Option<PathBuf>,
     /// The agent's canonical MCP socket; always set when an MCP bridge is configured, which points `mcp.akort` at it.
     mcp_endpoint: Option<String>,
     role: Option<CanonicalRole>,
@@ -1397,6 +1326,7 @@ impl OpenCodeLauncher {
             timeout: self.config.request_timeout,
             worktree: None,
             socket_dir: None,
+            shared_runtime_home: None,
         })
     }
 
@@ -1450,7 +1380,7 @@ impl OpenCodeLauncher {
         create_private_dir(&dir)?;
         let password = hex::encode(rand::random::<[u8; 32]>());
         if let Err(err) = write_durably(&dir, PASSWORD_FILE, password.as_bytes()) {
-            remove_instance(&dir, None);
+            remove_instance(&dir, None, None);
             return Err(err);
         }
         Ok((dir, password))
@@ -1462,11 +1392,24 @@ impl OpenCodeLauncher {
         instance_id: &str,
     ) -> Result<StartedHost<Arc<OpenCodeHost>>, PoolError> {
         let (dir, password) = self.new_instance(instance_id)?;
+        let mut shared_cleanup = None;
         let started = async {
+            let account_home = match self.config.daemon_state_dir.as_deref() {
+                Some(dsd) => home::resolve_account_home(dsd, account_key, &[])?,
+                None => None,
+            };
+            let (runtime_home, external_cleanup) = home::prepare_shared_runtime_home(
+                self.config.daemon_state_dir.as_deref(),
+                &dir,
+                instance_id,
+            )?;
+            shared_cleanup = external_cleanup.clone();
+            home::seed_runtime_credentials(account_home.as_deref(), &runtime_home)?;
             let port = free_port()?;
             let endpoint = Endpoint::Tcp(format!("http://127.0.0.1:{port}"));
             let control_channel_uri = endpoint.uri(instance_id);
             let mut host = self.host(endpoint, dir.clone(), &password)?;
+            host.shared_runtime_home = external_cleanup;
             write_record(
                 &dir,
                 &HostRecord {
@@ -1475,9 +1418,13 @@ impl OpenCodeLauncher {
                     agent_id: None,
                     worktree: None,
                     launcher: None,
+                    isolation_version: HOST_ISOLATION_VERSION,
+                    runtime_home: Some(runtime_home.clone()),
+                    account_home,
                 },
             )?;
             let mut env = self.config.env.clone();
+            home::apply_isolated_env(&mut env, &runtime_home);
             let base = env.get(ENV_CONFIG_CONTENT).map(String::as_str);
             let content = config_content_with_policy(base, None, None)?;
             env.insert(ENV_CONFIG_CONTENT.into(), content);
@@ -1490,12 +1437,12 @@ impl OpenCodeLauncher {
         };
         let started = started.await;
         if started.is_err() {
-            remove_instance(&dir, None);
+            remove_instance(&dir, None, shared_cleanup.as_deref());
         }
         started
     }
 
-    /// One agent's host in its own sandbox; only a socket-only dir in the agent's home is ever mounted into it.
+    /// One agent's host in its own sandbox; only its per-agent runtime home and socket dir are mounted into it.
     async fn start_contained(
         &self,
         agent: &AgentHost,
@@ -1503,16 +1450,11 @@ impl OpenCodeLauncher {
     ) -> Result<StartedHost<Arc<OpenCodeHost>>, PoolError> {
         let (dir, password) = self.new_instance(instance_id)?;
         let staged = async {
-            ensure_xdg_home_dirs(&agent.account_home).map_err(|err| {
-                PoolError::Launch(format!(
-                    "opencode: creating XDG directories in {}: {err}",
-                    agent.account_home.display()
-                ))
-            })?;
+            home::seed_runtime_credentials(agent.account_home.as_deref(), &agent.runtime_home)?;
             let port = free_port()?;
             let mut env = self.config.env.clone();
             env.extend(agent.folder_env.iter().map(|(k, v)| (k.clone(), v.clone())));
-            apply_account_home_env(&mut env, &agent.account_home);
+            home::apply_isolated_env(&mut env, &agent.runtime_home);
             let mcp = self
                 .config
                 .mcp_bridge
@@ -1526,7 +1468,7 @@ impl OpenCodeLauncher {
                 instance_id,
                 worktree: &agent.worktree,
                 workdir: &dir,
-                account_home: &agent.account_home,
+                runtime_home: &agent.runtime_home,
                 port,
                 password: &password,
                 env: &env,
@@ -1538,7 +1480,7 @@ impl OpenCodeLauncher {
         let (port, listener) = match staged.await {
             Ok(staged) => staged,
             Err(err) => {
-                remove_instance(&dir, None);
+                remove_instance(&dir, None, None);
                 return Err(err);
             }
         };
@@ -1565,6 +1507,9 @@ impl OpenCodeLauncher {
                 agent_id: Some(agent.agent_id.clone()),
                 worktree: Some(agent.worktree.clone()),
                 launcher: matches!(host.endpoint, Endpoint::Unix(_)).then(|| host.pid.clone()),
+                isolation_version: HOST_ISOLATION_VERSION,
+                runtime_home: Some(agent.runtime_home.clone()),
+                account_home: agent.account_home.clone(),
             };
             write_record(&dir, &record)?;
             self.await_ready(&mut host).await
@@ -1583,7 +1528,7 @@ impl OpenCodeLauncher {
                     start_identity: pid.start_identity,
                 })));
             }
-            remove_instance(&dir, host.socket_dir.as_deref());
+            remove_instance(&dir, host.socket_dir.as_deref(), None);
             return Err(err);
         }
         Ok(StartedHost {
@@ -1592,16 +1537,52 @@ impl OpenCodeLauncher {
         })
     }
 
+    fn record_matches_owner(
+        record: &HostRecord,
+        uri: &str,
+        account_key: &str,
+        agent_id: Option<&str>,
+    ) -> bool {
+        record.control_channel_uri == uri
+            && record.account_key == account_key
+            && record.agent_id.as_deref() == agent_id
+            && record.isolation_version == HOST_ISOLATION_VERSION
+            && record.runtime_home.is_some()
+    }
+
     /// Whether `uri` names a host this daemon started for exactly this account and, per-agent, this agent.
     fn owned_by(&self, uri: &str, account_key: &str, agent_id: Option<&str>) -> bool {
         let Some((_, instance_id)) = parse_host_uri(uri) else {
             return false;
         };
-        read_record(&self.config.state_dir.join(instance_id)).is_ok_and(|record| {
-            record.control_channel_uri == uri
-                && record.account_key == account_key
-                && record.agent_id.as_deref() == agent_id
-        })
+        read_record(&self.config.state_dir.join(instance_id))
+            .is_ok_and(|record| Self::record_matches_owner(&record, uri, account_key, agent_id))
+    }
+
+    fn verify_reattach_homes(&self, uri: &str, key: &SessionKey) -> Result<(), ReattachRefused> {
+        let (_, instance_id) = parse_host_uri(uri).ok_or(ReattachRefused::Mismatch)?;
+        let record = read_record(&self.config.state_dir.join(instance_id))
+            .map_err(|_| ReattachRefused::Mismatch)?;
+        if self.backend.uses_contained_launch() {
+            let expected_runtime_home =
+                home::expected_agent_runtime_home(self.config.daemon_state_dir(), &key.agent_id)
+                    .map_err(|_| ReattachRefused::Mismatch)?;
+            let expected_account_home =
+                home::resolve_account_home(self.config.daemon_state_dir(), &key.account_key, &[])
+                    .map_err(|_| ReattachRefused::Mismatch)?;
+            if record.runtime_home.as_deref() != Some(expected_runtime_home.as_path())
+                || record.account_home != expected_account_home
+            {
+                return Err(ReattachRefused::Mismatch);
+            }
+        } else if let Some(dsd) = self.config.daemon_state_dir.as_deref() {
+            let expected_account_home = home::resolve_account_home(dsd, &key.account_key, &[])
+                .map_err(|_| ReattachRefused::Mismatch)?;
+            if record.account_home != expected_account_home {
+                return Err(ReattachRefused::Mismatch);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1618,10 +1599,15 @@ fn read_record(dir: &Path) -> Result<HostRecord, PoolError> {
         .map_err(|err| PoolError::Launch(format!("no host record in {}: {err}", dir.display())))
 }
 
-/// Removes a host's private instance dir and its control-socket dir; a missing one is already gone.
-fn remove_instance(dir: &Path, socket_dir: Option<&Path>) -> Option<std::io::Error> {
+/// Removes a host's private instance dir, control-socket dir, and any external shared runtime home.
+fn remove_instance(
+    dir: &Path,
+    socket_dir: Option<&Path>,
+    shared_runtime_home: Option<&Path>,
+) -> Option<std::io::Error> {
     std::iter::once(dir)
         .chain(socket_dir)
+        .chain(shared_runtime_home)
         .filter_map(|dir| std::fs::remove_dir_all(dir).err())
         .find(|err| err.kind() != std::io::ErrorKind::NotFound)
 }
@@ -1664,8 +1650,14 @@ impl HostLauncher for OpenCodeLauncher {
             let password = std::fs::read_to_string(dir.join(PASSWORD_FILE)).map_err(|err| {
                 PoolError::Launch(format!("no host instance {instance_id}: {err}"))
             })?;
-            let mut host = self.host(endpoint, dir, password.trim())?;
+            let mut host = self.host(endpoint, dir.clone(), password.trim())?;
             host.worktree = record.worktree;
+            if record.agent_id.is_none()
+                && let Some(runtime_home) = record.runtime_home
+                && !runtime_home.starts_with(&dir)
+            {
+                host.shared_runtime_home = Some(runtime_home);
+            }
             if let Endpoint::Unix(sock) = &host.endpoint {
                 let agent_id = record.agent_id.as_deref().ok_or_else(|| {
                     PoolError::Launch(format!("contained host {instance_id} names no agent"))
@@ -1697,7 +1689,11 @@ impl HostLauncher for OpenCodeLauncher {
         Box::pin(async move {
             // `is_alive` folds an unprovable liveness into false, so only the backend's stop may prove exit.
             self.backend.stop(&handle.pid).await?;
-            match remove_instance(&handle.dir, handle.socket_dir.as_deref()) {
+            match remove_instance(
+                &handle.dir,
+                handle.socket_dir.as_deref(),
+                handle.shared_runtime_home.as_deref(),
+            ) {
                 Some(err) => Err(PoolError::Launch(format!("removing host directory: {err}"))),
                 None => Ok(()),
             }
@@ -1729,6 +1725,12 @@ impl HostLauncher for OpenCodeLauncher {
         binding: &'a SessionBinding,
     ) -> Io<'a, Result<HostLookup, PoolError>> {
         Box::pin(async move {
+            let Ok(record) = read_record(&handle.dir) else {
+                return Ok(HostLookup::Unknown);
+            };
+            if record.isolation_version != HOST_ISOLATION_VERSION || record.runtime_home.is_none() {
+                return Ok(HostLookup::Unknown);
+            }
             let token = &binding.session_bind_token;
             let Some(stored) = handle
                 .read_bindings()?
@@ -2268,8 +2270,28 @@ impl OpenCodeServe {
             let worktree = std::fs::canonicalize(&directory).map_err(|err| {
                 PoolError::LaunchRefused(format!("opencode session directory {directory}: {err}"))
             })?;
+            let daemon_state_dir = launcher.config.daemon_state_dir();
+            let extra_user_homes: Vec<&Path> = spec
+                .env
+                .get("HOME")
+                .map(|home| Path::new(home.as_str()))
+                .into_iter()
+                .collect();
             let account_home =
-                resolve_opencode_account_home(launcher.config.daemon_state_dir(), key, spec)?;
+                home::resolve_account_home(daemon_state_dir, &key.account_key, &extra_user_homes)?;
+            if account_home.is_none() {
+                tracing::warn!(
+                    code = "opencode_account_home_missing",
+                    account_key = %key.account_key,
+                    agent_id = %key.agent_id,
+                    "no registered local opencode account home; launching with empty per-agent XDG runtime home"
+                );
+            }
+            let runtime_home = home::prepare_agent_runtime_home(
+                daemon_state_dir,
+                &key.agent_id,
+                &extra_user_homes,
+            )?;
             let mcp_endpoint = launcher.config.mcp_endpoint(&key.agent_id, &spec.env);
             let mcp_endpoint = match &launcher.config.mcp_bridge {
                 Some(_) => Some(mcp_endpoint?),
@@ -2281,6 +2303,7 @@ impl OpenCodeServe {
                     account_key: key.account_key.clone(),
                     agent_id: key.agent_id.clone(),
                     worktree,
+                    runtime_home,
                     account_home,
                     mcp_endpoint,
                     role: spec.role(),
@@ -2622,6 +2645,7 @@ impl RuntimeAdapter for OpenCodeServe {
                 if !launcher.owned_by(uri, &key.account_key, agent_id) {
                     return Err(ReattachRefused::Mismatch);
                 }
+                launcher.verify_reattach_homes(uri, key)?;
             }
             let target = self
                 .supervisor
@@ -3220,13 +3244,14 @@ mod tests {
                 ..OpenCodeConfig::default()
             };
             let launcher = OpenCodeLauncher::new(config, Arc::new(SilentBackend { exits }));
-            let account_home = state_dir.join("home");
-            create_private_dir(&account_home).unwrap();
+            let runtime_home = state_dir.join("home");
+            create_private_dir(&runtime_home).unwrap();
             let agent = AgentHost {
                 account_key: "acct".into(),
                 agent_id: "agent".into(),
                 worktree: state_dir.clone(),
-                account_home,
+                runtime_home,
+                account_home: None,
                 mcp_endpoint: None,
                 role: None,
                 folder_env: BTreeMap::new(),
@@ -3354,6 +3379,7 @@ mod tests {
                 timeout: Duration::from_secs(1),
                 worktree: None,
                 socket_dir: None,
+                shared_runtime_home: None,
             }),
         });
         SessionSlot {
@@ -3663,8 +3689,8 @@ mod tests {
             },
             Arc::new(ProcfsHost),
         );
-        let account_home = ensure_agent_home_dir(&state_dir, "a1").unwrap();
-        ensure_xdg_home_dirs(&account_home).unwrap();
+        let runtime_home =
+            home::prepare_agent_runtime_home(&state_dir, "a1", &[]).unwrap();
         let env = BTreeMap::new();
         let listener = serve
             .start_for_agent(&AgentServe {
@@ -3672,7 +3698,7 @@ mod tests {
                 instance_id: "inst-shim",
                 worktree: &worktree,
                 workdir: &workdir,
-                account_home: &account_home,
+                runtime_home: &runtime_home,
                 port: 19001,
                 password: "secret-password",
                 env: &env,
@@ -3780,285 +3806,5 @@ mod tests {
             assert_eq!(ro_cfg["tools"]["patch"], false);
             assert_eq!(ro_cfg["tools"]["bash"], true);
         }
-    }
-
-    #[test]
-    fn sandbox_grants_ro_state_file_for_folders_manifest() {
-        let dir = akort_daemon_kernel::test_support::TempDir::new("opencode-manifest");
-        let state_dir = dir.0.join("state");
-        let worktree = dir.0.join("wt");
-        std::fs::create_dir_all(&state_dir).unwrap();
-        std::fs::create_dir_all(&worktree).unwrap();
-        let manifest = state_dir.join("launch_context/folders-a1.json");
-        let backend = ProcessServe::with_config(
-            OpenCodeConfig {
-                state_dir: state_dir.join("opencode"),
-                ..OpenCodeConfig::default()
-            },
-            Arc::new(ProcfsHost),
-        );
-        let env = BTreeMap::from([(
-            ENV_FOLDERS_MANIFEST.to_owned(),
-            manifest.to_string_lossy().into_owned(),
-        )]);
-        let account_home = ensure_agent_home_dir(&state_dir, "a1").unwrap();
-        let serve = AgentServe {
-            agent_id: "a1",
-            instance_id: "inst-1",
-            worktree: &worktree,
-            workdir: &dir.0,
-            account_home: &account_home,
-            port: 0,
-            password: "pw",
-            env: &env,
-            mcp_endpoint: None,
-        };
-        let sandbox = backend.sandbox(&serve, &[], None).unwrap();
-        assert_eq!(sandbox.ro_state_files, vec![manifest.clone()]);
-        assert_eq!(
-            sandbox
-                .extra_env
-                .get(ENV_FOLDERS_MANIFEST)
-                .map(String::as_str),
-            Some(manifest.to_string_lossy().as_ref())
-        );
-    }
-
-    #[test]
-    fn sandbox_binds_account_home_rw_and_isolates_home_and_xdg_env() {
-        let dir = akort_daemon_kernel::test_support::TempDir::new("opencode-xdg-sandbox");
-        let state_dir = dir.0.join("state");
-        let worktree = dir.0.join("wt");
-        std::fs::create_dir_all(&state_dir).unwrap();
-        std::fs::create_dir_all(&worktree).unwrap();
-        let account_home = ensure_agent_home_dir(&state_dir, "a1").unwrap();
-        let socket_dir = account_home.join("oc/inst");
-        create_private_dir(&socket_dir).unwrap();
-        let backend = ProcessServe::with_config(
-            OpenCodeConfig {
-                state_dir: state_dir.join("opencode"),
-                daemon_state_dir: Some(state_dir.clone()),
-                ..OpenCodeConfig::default()
-            },
-            Arc::new(ProcfsHost),
-        );
-        let hostile_env = BTreeMap::from([
-            ("HOME".to_owned(), "/host/user".to_owned()),
-            ("USERPROFILE".to_owned(), "/host/user".to_owned()),
-            (
-                "XDG_DATA_HOME".to_owned(),
-                "/host/user/.local/share".to_owned(),
-            ),
-            (
-                "XDG_CONFIG_HOME".to_owned(),
-                "/host/user/.config".to_owned(),
-            ),
-        ]);
-        let serve = AgentServe {
-            agent_id: "a1",
-            instance_id: "inst-1",
-            worktree: &worktree,
-            workdir: &dir.0,
-            account_home: &account_home,
-            port: 0,
-            password: "pw",
-            env: &hostile_env,
-            mcp_endpoint: None,
-        };
-        for maybe_sock in [None, Some(socket_dir.as_path())] {
-            let sandbox = backend.sandbox(&serve, &[], maybe_sock).unwrap();
-            assert!(sandbox.rw_paths.contains(&account_home));
-            if let Some(sock) = maybe_sock {
-                assert!(sandbox.rw_paths.contains(&sock.to_path_buf()));
-            }
-            let home_str = account_home.to_string_lossy().into_owned();
-            assert_eq!(sandbox.extra_env.get("HOME"), Some(&home_str));
-            assert_eq!(sandbox.extra_env.get("USERPROFILE"), Some(&home_str));
-            for (var, subdir) in XDG_HOME_DIRS {
-                assert_eq!(
-                    sandbox.extra_env.get(var),
-                    Some(&account_home.join(subdir).to_string_lossy().into_owned()),
-                    "{var}"
-                );
-            }
-        }
-    }
-
-    struct CaptureProxy;
-
-    impl akort_daemon_routing::routing::cliproxy::ProxyReader for CaptureProxy {
-        fn auth_files<'a>(
-            &'a self,
-            _base_url: &'a str,
-            _secret_ref: &'a str,
-        ) -> Io<
-            'a,
-            Result<
-                Vec<akort_daemon_routing::routing::cliproxy::AuthFile>,
-                akort_daemon_routing::routing::cliproxy::CliProxyError,
-            >,
-        > {
-            Box::pin(async { Ok(Vec::new()) })
-        }
-    }
-
-    struct CapturingBackend {
-        captured: Mutex<Option<(PathBuf, BTreeMap<String, String>)>>,
-    }
-
-    impl ServeBackend for CapturingBackend {
-        fn start<'a>(
-            &'a self,
-            _: &'a Path,
-            _: u16,
-            _: &'a str,
-            _: &'a BTreeMap<String, String>,
-        ) -> Io<'a, Result<(), PoolError>> {
-            Box::pin(async { Err(PoolError::Launch("unused".into())) })
-        }
-
-        fn uses_contained_launch(&self) -> bool {
-            true
-        }
-
-        fn start_for_agent<'a>(
-            &'a self,
-            serve: &'a AgentServe<'a>,
-        ) -> Io<'a, Result<ServeListener, PoolError>> {
-            *self.captured.lock() = Some((serve.account_home.to_path_buf(), serve.env.clone()));
-            Box::pin(async { Err(PoolError::Launch("captured".into())) })
-        }
-
-        fn identify(&self, _: u32) -> Option<HostPid> {
-            None
-        }
-
-        fn is_alive(&self, _: &HostPid) -> bool {
-            false
-        }
-
-        fn stop<'a>(&'a self, _: &'a HostPid) -> Io<'a, Result<(), PoolError>> {
-            Box::pin(async { Ok(()) })
-        }
-    }
-
-    async fn register_local_opencode(state_dir: &Path, user: &Path, account_id: &str) -> PathBuf {
-        std::fs::create_dir_all(state_dir).unwrap();
-        let pool = akort_daemon_routing::routing::accounts::AccountPool::new(
-            state_dir,
-            Some(user),
-            Arc::new(CaptureProxy),
-        )
-        .unwrap();
-        let home = pool.prepare_local_home("opencode", account_id).unwrap();
-        let mut conn =
-            rusqlite::Connection::open(state_dir.join(akort_daemon_kernel::storage::DATABASE_FILE))
-                .unwrap();
-        akort_daemon_kernel::storage::migrate_through(&mut conn, i64::MAX).unwrap();
-        pool.register(
-            &conn,
-            &akort_daemon_routing::routing::accounts::NewAccount {
-                account_id: account_id.into(),
-                provider: "opencode".into(),
-                provider_account_id: format!("opencode-key-{account_id}"),
-                priority: 0,
-                binding: akort_daemon_routing::routing::accounts::Binding::Local {
-                    home_path: home.clone(),
-                },
-            },
-            1,
-        )
-        .await
-        .unwrap();
-        home
-    }
-
-    #[tokio::test]
-    async fn launch_uses_registered_local_account_home_or_isolated_agent_home_and_refuses_host_home()
-     {
-        let dir = akort_daemon_kernel::test_support::TempDir::new("opencode-acct-home");
-        let state_dir = dir.0.join("state");
-        let worktree = dir.0.join("wt");
-        let user_home = dir.0.join("user");
-        std::fs::create_dir_all(&worktree).unwrap();
-        std::fs::create_dir_all(&user_home).unwrap();
-        let registered = register_local_opencode(&state_dir, &user_home, "oc-local").await;
-
-        let backend = Arc::new(CapturingBackend {
-            captured: Mutex::new(None),
-        });
-        let adapter = OpenCodeServe::with_backend(
-            OpenCodeConfig {
-                state_dir: state_dir.join("opencode"),
-                daemon_state_dir: Some(state_dir.clone()),
-                ..OpenCodeConfig::default()
-            },
-            backend.clone(),
-        );
-        let local_key = SessionKey {
-            agent_id: "agent-1".into(),
-            harness_key: "opencode".into(),
-            provider_key: "opencode".into(),
-            account_key: "oc-local".into(),
-        };
-        let mut spec = LaunchSpec {
-            cwd: worktree.clone(),
-            ..LaunchSpec::default()
-        };
-        spec.env
-            .insert("HOME".into(), user_home.to_string_lossy().into_owned());
-
-        let err = adapter.prepare(&local_key, &spec).await.unwrap_err();
-        assert!(matches!(err, PoolError::Launch(msg) if msg == "captured"));
-        let (used_home, used_env) = backend.captured.lock().take().unwrap();
-        assert_eq!(used_home, registered);
-        assert_eq!(
-            used_env.get("HOME"),
-            Some(&registered.to_string_lossy().into_owned())
-        );
-        for (var, subdir) in XDG_HOME_DIRS {
-            let expected_dir = registered.join(subdir);
-            assert!(
-                expected_dir.is_dir(),
-                "{} should exist",
-                expected_dir.display()
-            );
-            assert_eq!(
-                used_env.get(var),
-                Some(&expected_dir.to_string_lossy().into_owned())
-            );
-        }
-
-        let fallback_key = SessionKey {
-            account_key: "oc-unbound".into(),
-            ..local_key.clone()
-        };
-        let err = adapter.prepare(&fallback_key, &spec).await.unwrap_err();
-        assert!(matches!(err, PoolError::Launch(msg) if msg == "captured"));
-        let (fallback_home, _) = backend.captured.lock().take().unwrap();
-        let expected_agent_home = ensure_agent_home_dir(&state_dir, "agent-1").unwrap();
-        assert_eq!(fallback_home, expected_agent_home);
-
-        let mut host_collision_spec = spec.clone();
-        host_collision_spec.env.insert(
-            "HOME".into(),
-            expected_agent_home.to_string_lossy().into_owned(),
-        );
-        let refused = adapter
-            .prepare(&fallback_key, &host_collision_spec)
-            .await
-            .unwrap_err();
-        assert!(
-            matches!(refused, PoolError::LaunchRefused(_)),
-            "expected LaunchRefused for host home collision, got {refused:?}"
-        );
-
-        std::fs::remove_dir_all(&registered).unwrap();
-        create_private_dir(&registered).unwrap();
-        let swapped = adapter.prepare(&local_key, &spec).await.unwrap_err();
-        assert!(
-            matches!(&swapped, PoolError::LaunchRefused(msg) if msg.contains("was replaced")),
-            "expected LaunchRefused for swapped pin, got {swapped:?}"
-        );
     }
 }

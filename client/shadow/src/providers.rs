@@ -334,7 +334,7 @@ pub(crate) fn login_scan(w: &World) -> v1::LocalLoginScan {
         login(
             "opencode",
             &[".local", "share", "opencode"],
-            &[("key", "openai\0api\0k")],
+            &[("key", "6:openai|3:api|1:k")],
         ),
     ];
     let uncopyable = |provider: &str, source_path, reason: &str| v1::LocalLoginIssue {

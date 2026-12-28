@@ -625,7 +625,7 @@ fn make_login_dirs_creates_strict_0700_xdg_tree() {
 }
 
 #[tokio::test]
-async fn open_login_url_rejects_non_https_and_missing_browser() {
+async fn open_login_url_rejects_non_https_unsafe_chars_and_missing_browser() {
     let empty_env: LoginEnv = Vec::new();
     for bad in [
         "",
@@ -633,8 +633,19 @@ async fn open_login_url_rejects_non_https_and_missing_browser() {
         "https://",
         "file:///etc/passwd",
         "https://login.test/a\nb",
+        "https://login.test/a\rb",
+        "https://login.test/a\tb",
+        "https://login.test/secret-token with space",
+        "https://login.test/a\u{00a0}b",
+        "https://login.test/a\x00b",
+        "https://login.test/a\x1fb",
+        "https://login.test/a\x7fb",
+        "https://login.test/\"secret-token\"",
+        "https://login.test/'secret-token'",
+        "https://login.test/`secret-token`",
     ] {
         let err = open_login_url(&empty_env, bad).unwrap_err();
+        assert_eq!(err, "the sign-in link must be an https URL");
         assert!(!err.contains("secret-token"), "{err}");
         assert!(!err.contains("login.test"), "{err}");
         assert!(!err.contains("/etc/passwd"), "{err}");
@@ -653,6 +664,44 @@ async fn open_login_url_rejects_non_https_and_missing_browser() {
             "no browser launcher is available to open the sign-in link"
         );
     }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn open_login_url_returns_error_when_browser_spawn_fails() {
+    let dir = Dir::new();
+    let missing = dir.0.join("does-not-exist-browser");
+    let env: LoginEnv = vec![("BROWSER", missing.into_os_string())];
+    let err = open_login_url(&env, "https://login.test/secret-token").unwrap_err();
+    assert_eq!(err, "the browser could not be opened for the sign-in link");
+    assert!(!err.contains("secret-token"), "{err}");
+    assert!(!err.contains("login.test"), "{err}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn open_login_url_outside_tokio_returns_error_when_browser_spawn_fails_and_checks_immediate_exit() {
+    let dir = Dir::new();
+    let missing = dir.0.join("does-not-exist-browser");
+    let env: LoginEnv = vec![("BROWSER", missing.into_os_string())];
+    let err = open_login_url(&env, "https://login.test/secret-token").unwrap_err();
+    assert_eq!(err, "the browser could not be opened for the sign-in link");
+    assert!(!err.contains("secret-token"), "{err}");
+
+    let failed_status = std::process::Command::new("/bin/sh")
+        .args(["-c", "exit 7"])
+        .status()
+        .unwrap();
+    assert_eq!(
+        check_immediate_exit(Ok(Some(failed_status))),
+        Err("the browser launcher failed to open the sign-in link")
+    );
+    let ok_status = std::process::Command::new("/bin/sh")
+        .args(["-c", "exit 0"])
+        .status()
+        .unwrap();
+    assert_eq!(check_immediate_exit(Ok(Some(ok_status))), Ok(true));
+    assert_eq!(check_immediate_exit(Ok(None)), Ok(false));
 }
 
 #[cfg(target_os = "linux")]
