@@ -799,7 +799,11 @@ fn login_in_home(
             tracing::warn!(code = "login_command_unavailable", provider, %reason, "sign-in refused: its CLI cannot run on this machine");
             refused(reason.into())
         })?;
-    make_login_dirs(home).map_err(|error| {
+    let layout_folder = target
+        .providers
+        .login_layout(provider)
+        .map_or(&[][..], |layout| layout.folder);
+    make_login_dirs(home, layout_folder).map_err(|error| {
         tracing::warn!(provider, %error, "sign-in folders not created");
         LocalLoginOutcome::SpawnFailed
     })?;

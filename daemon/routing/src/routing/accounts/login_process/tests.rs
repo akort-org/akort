@@ -344,7 +344,7 @@ exit 0"#;
         };
         let parent = dir.daemon_env();
         let home = dir.home();
-        make_login_dirs(&home).unwrap();
+        make_login_dirs(&home, &[]).unwrap();
         let env = dir.login_env(&parent, "two");
         let outcome = run(&command, env, &home).await;
         assert_eq!(outcome, LocalLoginOutcome::Succeeded);
@@ -608,7 +608,7 @@ fn make_login_dirs_creates_strict_0700_xdg_tree() {
     std::fs::create_dir(&xdg).unwrap();
     std::fs::set_permissions(&xdg, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-    make_login_dirs(&home).unwrap();
+    make_login_dirs(&home, &[]).unwrap();
     for path in std::iter::once(xdg.clone()).chain(LOGIN_XDG_DIRS.map(|(_, rel)| home.join(rel))) {
         let mode = std::fs::symlink_metadata(&path)
             .unwrap()
@@ -621,7 +621,30 @@ fn make_login_dirs_creates_strict_0700_xdg_tree() {
     let linked_home = dir.state().join("linked-home");
     std::fs::create_dir(&linked_home).unwrap();
     std::os::unix::fs::symlink(&dir.0, linked_home.join(".xdg")).unwrap();
-    assert!(make_login_dirs(&linked_home).is_err());
+    assert!(make_login_dirs(&linked_home, &[]).is_err());
+}
+
+#[test]
+fn make_login_dirs_precreates_layout_folder_with_strict_0700() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = Dir::new();
+    let home = dir.home();
+    make_login_dirs(&home, &[".xdg", "data", "opencode"]).unwrap();
+    for rel in [".xdg", ".xdg/data", ".xdg/data/opencode"] {
+        let path = home.join(rel);
+        let mode = std::fs::symlink_metadata(&path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700, "{}", path.display());
+    }
+
+    let linked_home = dir.state().join("linked-layout-home");
+    std::fs::create_dir_all(linked_home.join(".xdg/data")).unwrap();
+    std::os::unix::fs::symlink(&dir.0, linked_home.join(".xdg/data/opencode")).unwrap();
+    assert!(make_login_dirs(&linked_home, &[".xdg", "data", "opencode"]).is_err());
 }
 
 #[tokio::test]

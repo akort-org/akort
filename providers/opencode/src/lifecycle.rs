@@ -11,18 +11,19 @@ use akort_providers::pool::{
 };
 use akort_providers::provider::Lifecycle;
 use bytes::Bytes;
-use http::{Method, Request, header::AUTHORIZATION};
+use http::{Method, Request, StatusCode, header::AUTHORIZATION};
 use http_body_util::{BodyExt, Full};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use crate::{
     BINDINGS_FILE, Endpoint, HOST_FILE, HOST_ISOLATION_VERSION, HostPid, HostRecord,
-    MAX_RESPONSE_BYTES, PASSWORD_FILE, StoredBinding, authorization, new_client, parse_host_uri,
-    write_durably,
+    MAX_RESPONSE_BYTES, OpenCodeHost, PASSWORD_FILE, StoredBinding, authorization, new_client,
+    parse_host_uri, query_escape, write_durably,
 };
 
 const LEGACY_INFO_TIMEOUT: Duration = Duration::from_secs(2);
+const LEGACY_INTERRUPT_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn unverified(msg: impl std::fmt::Display) -> PoolError {
     PoolError::Unverified(format!("opencode: {msg}"))
@@ -69,14 +70,14 @@ impl OpenCodeLegacyHosts {
             return Err(mismatch("external session id is empty"));
         }
         let mut bindings: Vec<StoredBinding> = read_json_nofollow(&dir, BINDINGS_FILE)?.unwrap_or_default();
-        let stored = bindings
-            .iter_mut()
-            .find(|b| b.session_bind_token == binding.session_bind_token)
+        let stored_idx = bindings
+            .iter()
+            .position(|b| b.session_bind_token == binding.session_bind_token)
             .ok_or_else(|| unverified("legacy host has no record of this binding"))?;
-        if SessionBinding::from(stored.clone()) != *binding {
+        if SessionBinding::from(bindings[stored_idx].clone()) != *binding {
             return Err(mismatch("stored legacy binding differs"));
         }
-        if stored.external_session_id.as_deref().is_some_and(|id| id != external_session_id) {
+        if bindings[stored_idx].external_session_id.as_deref().is_some_and(|id| id != external_session_id) {
             return Err(mismatch("stored legacy binding names another session"));
         }
         let pid = resolve_legacy_pid(&dir, &endpoint, &record).await?;
@@ -88,18 +89,46 @@ impl OpenCodeLegacyHosts {
             Liveness::Unknown => return Err(unverified(format!("liveness of legacy host pid {} is unknown", pid.pid))),
             Liveness::Alive => {}
         }
-        if !std::mem::replace(&mut stored.unbound, true) {
-            let bytes = serde_json::to_vec(&bindings)
-                .map_err(|e| PoolError::Launch(format!("opencode: encoding bindings: {e}")))?;
-            write_durably(&dir, BINDINGS_FILE, &bytes)?;
-        }
-        if bindings.iter().any(|b| !b.unbound) {
+        let has_other_active = bindings
+            .iter()
+            .any(|b| !b.unbound && b.session_bind_token != binding.session_bind_token);
+        if has_other_active {
+            if !bindings[stored_idx].unbound {
+                interrupt_legacy_session(&dir, &endpoint, external_session_id).await?;
+                bindings[stored_idx].unbound = true;
+                let bytes = serde_json::to_vec(&bindings)
+                    .map_err(|e| PoolError::Launch(format!("opencode: encoding bindings: {e}")))?;
+                write_durably(&dir, BINDINGS_FILE, &bytes)?;
+            }
             return Ok(TerminateOutcome::Unbound);
         }
         stop_legacy_host(host, &pid, binding, self.grace).await?;
+        if !std::mem::replace(&mut bindings[stored_idx].unbound, true) {
+            let bytes = serde_json::to_vec(&bindings)
+                .map_err(|e| PoolError::Launch(format!("opencode: encoding bindings: {e}")))?;
+            let _ = write_durably(&dir, BINDINGS_FILE, &bytes);
+        }
         cleanup_socket_dir(&endpoint);
         Ok(TerminateOutcome::NotRunning)
     }
+}
+
+async fn interrupt_legacy_session(
+    dir: &Path,
+    endpoint: &Endpoint,
+    external_session_id: &str,
+) -> Result<(), PoolError> {
+    let refuse = || unverified("legacy host did not confirm session interrupt; refusing partial retirement");
+    let pw_bytes = read_bytes_nofollow(dir, PASSWORD_FILE)?.ok_or_else(refuse)?;
+    let password = String::from_utf8(pw_bytes).map_err(|_| refuse())?;
+    let host = OpenCodeHost::for_endpoint(endpoint.clone(), dir.to_path_buf(), password.trim(), LEGACY_INTERRUPT_TIMEOUT)
+        .map_err(|_| refuse())?;
+    let path = format!("/api/session/{}/interrupt", query_escape(external_session_id));
+    let reply = host.call(Method::POST, &path, None).await.map_err(|_| refuse())?;
+    if reply.status.is_success() || reply.status == StatusCode::NOT_FOUND {
+        return Ok(());
+    }
+    Err(refuse())
 }
 
 fn cleanup_socket_dir(endpoint: &Endpoint) {

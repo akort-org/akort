@@ -1,12 +1,13 @@
 //! Single-owner durable OAuth refresh lease and atomic validated credential write-back for OpenCode.
 
-use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
+use akort_daemon_containment::process::Liveness;
 use akort_providers::pool::PoolError;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
 
 use crate::auth::LOGIN_FILE;
 use crate::{HostPid, ServeBackend, create_private_dir, digest_hex, write_durably};
@@ -14,33 +15,40 @@ use crate::{HostPid, ServeBackend, create_private_dir, digest_hex, write_durably
 const OAUTH_OWNERS_SUBDIR: &str = "oauth-owners";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct OAuthOwnerRecord {
-    slot: String,
-    runtime_home: PathBuf,
-    pid: Option<HostPid>,
+pub(crate) struct OAuthOwnerRecord {
+    pub(crate) lease_id: String,
+    pub(crate) slot: String,
+    pub(crate) runtime_home: PathBuf,
+    pub(crate) pid: Option<HostPid>,
+    pub(crate) account_auth_sha256: [u8; 32],
 }
 
 /// Active OAuth refresh ownership held by a live or starting host instance.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct OAuthLease {
+    pub(crate) lease_id: String,
     pub(crate) account_home: PathBuf,
     pub(crate) runtime_home: PathBuf,
     pub(crate) slot: String,
+    pub(crate) account_auth_sha256: [u8; 32],
 }
 
 /// Coordinates single-owner OAuth refresh leases per canonical account home across hosts and restarts.
 pub(crate) struct OAuthLeaseTable {
     dir: PathBuf,
-    /// Serializes lease transitions and tracks in-flight starts that do not yet have a pid.
-    in_flight: Mutex<BTreeSet<String>>,
+    lock: Mutex<()>,
+}
+
+fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
+    Sha256::digest(bytes).into()
 }
 
 impl OAuthLeaseTable {
     pub(crate) fn new(state_dir: &Path) -> Self {
-        Self { dir: state_dir.join(OAUTH_OWNERS_SUBDIR), in_flight: Mutex::new(BTreeSet::new()) }
+        Self { dir: state_dir.join(OAUTH_OWNERS_SUBDIR), lock: Mutex::new(()) }
     }
 
-    fn lease_key(account_home: &Path) -> String {
+    pub(crate) fn lease_key(account_home: &Path) -> String {
         let canon = std::fs::canonicalize(account_home).unwrap_or_else(|_| account_home.to_path_buf());
         digest_hex(&[&canon.to_string_lossy()])[..16].to_owned()
     }
@@ -74,7 +82,27 @@ impl OAuthLeaseTable {
         }
     }
 
-    /// Acquires exclusive OAuth refresh ownership before seeding or spawning; recovers rotated tokens from dead owners.
+    fn sync_and_release_locked(&self, key: &str, lease: &OAuthLease) -> Result<bool, PoolError> {
+        let current = self.read_record(key)?;
+        if current.as_ref().map(|r| r.lease_id.as_str()) != Some(lease.lease_id.as_str()) {
+            tracing::warn!(
+                code = "opencode_oauth_writeback_lease_lost",
+                slot = %lease.slot,
+                lease_id = %lease.lease_id,
+                "skipping OAuth write-back because lease ownership was lost"
+            );
+            return Ok(false);
+        }
+        let updated = sync_rotated_oauth_to_account_home(
+            &lease.runtime_home,
+            &lease.account_home,
+            &lease.account_auth_sha256,
+        )?;
+        self.remove_record(key);
+        Ok(updated)
+    }
+
+    /// Acquires exclusive OAuth refresh ownership before seeding or spawning; recovers rotated tokens only from proven-exited owners.
     pub(crate) fn acquire(
         &self,
         backend: &dyn ServeBackend,
@@ -82,63 +110,114 @@ impl OAuthLeaseTable {
         account_home: &Path,
         runtime_home: &Path,
     ) -> Result<OAuthLease, PoolError> {
-        let mut in_flight = self.in_flight.lock();
+        let _guard = self.lock.lock();
         let key = Self::lease_key(account_home);
         if let Some(existing) = self.read_record(&key)? {
-            let live = existing
-                .pid
-                .as_ref()
-                .map_or_else(|| in_flight.contains(&key), |pid| backend.is_alive(pid));
-            if live {
+            let Some(pid) = existing.pid.as_ref() else {
                 tracing::warn!(
-                    code = "opencode_oauth_refresh_owner_busy",
+                    code = "opencode_oauth_refresh_owner_unverified",
                     owner_slot = %existing.slot,
                     requester_slot = %slot,
-                    "refusing concurrent OAuth host; another host owns refresh for this account"
+                    "refusing OAuth takeover; prior refresh owner startup has no verifiable PID"
                 );
                 return Err(PoolError::LaunchRefused(
-                    "opencode: OAuth account already has an active refresh owner; concurrent isolated agents cannot share a rotating refresh token".into(),
+                    "opencode: prior OAuth refresh owner startup did not record a verifiable PID".into(),
                 ));
+            };
+            match backend.liveness(pid) {
+                Liveness::Alive => {
+                    tracing::warn!(
+                        code = "opencode_oauth_refresh_owner_busy",
+                        owner_slot = %existing.slot,
+                        requester_slot = %slot,
+                        "refusing concurrent OAuth host; another host owns refresh for this account"
+                    );
+                    return Err(PoolError::LaunchRefused(
+                        "opencode: OAuth account already has an active refresh owner; concurrent isolated agents cannot share a rotating refresh token".into(),
+                    ));
+                }
+                Liveness::Unknown => {
+                    tracing::warn!(
+                        code = "opencode_oauth_refresh_owner_unverified",
+                        owner_slot = %existing.slot,
+                        requester_slot = %slot,
+                        "refusing OAuth takeover; cannot prove prior refresh owner exited"
+                    );
+                    return Err(PoolError::LaunchRefused(
+                        "opencode: cannot prove whether prior OAuth refresh owner exited".into(),
+                    ));
+                }
+                Liveness::Exited | Liveness::Reused => {
+                    let prev = OAuthLease {
+                        lease_id: existing.lease_id,
+                        account_home: account_home.to_path_buf(),
+                        runtime_home: existing.runtime_home,
+                        slot: existing.slot,
+                        account_auth_sha256: existing.account_auth_sha256,
+                    };
+                    self.sync_and_release_locked(&key, &prev)?;
+                }
             }
-            sync_rotated_oauth_to_account_home(&existing.runtime_home, account_home)?;
-            self.remove_record(&key);
         }
-        self.write_record(&key, &OAuthOwnerRecord { slot: slot.to_owned(), runtime_home: runtime_home.to_path_buf(), pid: None })?;
-        in_flight.insert(key);
-        Ok(OAuthLease { account_home: account_home.to_path_buf(), runtime_home: runtime_home.to_path_buf(), slot: slot.to_owned() })
+        let current_bytes = crate::home::read_account_auth_bytes(account_home)?.ok_or_else(|| {
+            PoolError::LaunchRefused("opencode: OAuth credentials missing during lease acquisition".into())
+        })?;
+        let account_auth_sha256 = sha256_bytes(&current_bytes);
+        let lease_id = uuid::Uuid::now_v7().to_string();
+        self.write_record(
+            &key,
+            &OAuthOwnerRecord {
+                lease_id: lease_id.clone(),
+                slot: slot.to_owned(),
+                runtime_home: runtime_home.to_path_buf(),
+                pid: None,
+                account_auth_sha256,
+            },
+        )?;
+        Ok(OAuthLease {
+            lease_id,
+            account_home: account_home.to_path_buf(),
+            runtime_home: runtime_home.to_path_buf(),
+            slot: slot.to_owned(),
+            account_auth_sha256,
+        })
     }
 
     pub(crate) fn bind_pid(&self, lease: &OAuthLease, pid: &HostPid) -> Result<(), PoolError> {
-        let mut in_flight = self.in_flight.lock();
+        let _guard = self.lock.lock();
         let key = Self::lease_key(&lease.account_home);
-        self.write_record(&key, &OAuthOwnerRecord { slot: lease.slot.clone(), runtime_home: lease.runtime_home.clone(), pid: Some(pid.clone()) })?;
-        in_flight.remove(&key);
-        Ok(())
+        let current = self.read_record(&key)?;
+        if current.as_ref().map(|r| r.lease_id.as_str()) != Some(lease.lease_id.as_str()) {
+            return Err(PoolError::LaunchRefused(
+                "opencode: OAuth refresh lease ownership was lost before host PID binding".into(),
+            ));
+        }
+        self.write_record(
+            &key,
+            &OAuthOwnerRecord {
+                lease_id: lease.lease_id.clone(),
+                slot: lease.slot.clone(),
+                runtime_home: lease.runtime_home.clone(),
+                pid: Some(pid.clone()),
+                account_auth_sha256: lease.account_auth_sha256,
+            },
+        )
     }
 
-    pub(crate) fn abort_pending(&self, lease: &OAuthLease) {
-        let mut in_flight = self.in_flight.lock();
+    pub(crate) fn abort_lease(&self, lease: &OAuthLease) {
+        let _guard = self.lock.lock();
         let key = Self::lease_key(&lease.account_home);
-        in_flight.remove(&key);
         if let Ok(Some(existing)) = self.read_record(&key)
-            && existing.slot == lease.slot
-            && existing.runtime_home == lease.runtime_home
+            && existing.lease_id == lease.lease_id
         {
             self.remove_record(&key);
         }
     }
 
     pub(crate) fn release_after_stop(&self, lease: &OAuthLease) -> Result<(), PoolError> {
-        let mut in_flight = self.in_flight.lock();
+        let _guard = self.lock.lock();
         let key = Self::lease_key(&lease.account_home);
-        in_flight.remove(&key);
-        sync_rotated_oauth_to_account_home(&lease.runtime_home, &lease.account_home)?;
-        if let Ok(Some(existing)) = self.read_record(&key)
-            && existing.slot == lease.slot
-            && existing.runtime_home == lease.runtime_home
-        {
-            self.remove_record(&key);
-        }
+        self.sync_and_release_locked(&key, lease)?;
         Ok(())
     }
 
@@ -146,20 +225,17 @@ impl OAuthLeaseTable {
         &self,
         account_home: &Path,
         runtime_home: &Path,
-        fallback_slot: &str,
     ) -> Option<OAuthLease> {
-        let _guard = self.in_flight.lock();
+        let _guard = self.lock.lock();
         let key = Self::lease_key(account_home);
-        if let Ok(Some(existing)) = self.read_record(&key)
-            && existing.runtime_home == runtime_home
-        {
-            return Some(OAuthLease { account_home: account_home.to_path_buf(), runtime_home: runtime_home.to_path_buf(), slot: existing.slot });
-        }
-        crate::home::read_account_auth_bytes(account_home)
-            .ok()
-            .flatten()
-            .is_some_and(|b| auth_has_oauth(&b))
-            .then(|| OAuthLease { account_home: account_home.to_path_buf(), runtime_home: runtime_home.to_path_buf(), slot: fallback_slot.to_owned() })
+        let existing = self.read_record(&key).ok()??;
+        (existing.runtime_home == runtime_home).then(|| OAuthLease {
+            lease_id: existing.lease_id,
+            account_home: account_home.to_path_buf(),
+            runtime_home: runtime_home.to_path_buf(),
+            slot: existing.slot,
+            account_auth_sha256: existing.account_auth_sha256,
+        })
     }
 }
 
@@ -174,11 +250,12 @@ pub(crate) fn auth_has_oauth(bytes: &[u8]) -> bool {
 }
 
 struct OAuthFields<'a> {
-    refresh: &'a str,
     expires: f64,
+    account_id: Option<&'a str>,
+    enterprise_url: Option<&'a str>,
 }
 
-fn parse_valid_oauth(value: &Value) -> Option<OAuthFields<'_>> {
+fn parse_valid_oauth<'a>(value: &'a Value) -> Option<OAuthFields<'a>> {
     let obj = value.as_object()?;
     if obj.get("type").and_then(Value::as_str)? != "oauth" {
         return None;
@@ -189,15 +266,23 @@ fn parse_valid_oauth(value: &Value) -> Option<OAuthFields<'_>> {
     if access.trim().is_empty() || refresh.trim().is_empty() {
         return None;
     }
-    for opt in ["accountId", "enterpriseUrl"] {
-        if let Some(val) = obj.get(opt)
-            && !val.is_null()
-            && !val.is_string()
-        {
-            return None;
+    let opt_str = |key: &str| -> Option<Option<&'a str>> {
+        match obj.get(key) {
+            None | Some(Value::Null) => Some(None),
+            Some(Value::String(s)) => Some(Some(s.as_str())),
+            Some(_) => None,
         }
-    }
-    Some(OAuthFields { refresh, expires })
+    };
+    Some(OAuthFields {
+        expires,
+        account_id: opt_str("accountId")?,
+        enterprise_url: opt_str("enterpriseUrl")?,
+    })
+}
+
+fn identity_matches(existing: &OAuthFields<'_>, candidate: &OAuthFields<'_>) -> bool {
+    existing.account_id.is_none_or(|id| candidate.account_id == Some(id))
+        && existing.enterprise_url.is_none_or(|url| candidate.enterprise_url == Some(url))
 }
 
 fn pick_best_candidate<'a>(
@@ -207,7 +292,7 @@ fn pick_best_candidate<'a>(
 ) -> Option<&'a Value> {
     let qualify = |val: &'a Value| {
         let f = parse_valid_oauth(val)?;
-        (f.expires > existing.expires || f.refresh != existing.refresh).then_some((val, f.expires))
+        (f.expires > existing.expires && identity_matches(existing, &f)).then_some((val, f.expires))
     };
     match (db_cand.and_then(qualify), json_cand.and_then(qualify)) {
         (Some((db_val, db_exp)), Some((json_val, json_exp))) => {
@@ -218,37 +303,47 @@ fn pick_best_candidate<'a>(
     }
 }
 
-/// Syncs fresher or rotated OAuth entries from `owner_runtime_home` back to `account_home/.xdg/data/opencode/auth.json` atomically.
-pub(crate) fn sync_rotated_oauth_to_account_home(
+/// Revision-pinned write-back of strictly fresher OAuth entries from `owner_runtime_home` to `account_home`.
+fn sync_rotated_oauth_to_account_home(
     owner_runtime_home: &Path,
     account_home: &Path,
+    expected_account_auth_sha256: &[u8; 32],
 ) -> Result<bool, PoolError> {
     #[cfg(not(unix))]
     {
-        let _ = (owner_runtime_home, account_home);
-        return Err(PoolError::LaunchRefused("opencode: OAuth write-back requires Unix pinned directory enforcement".into()));
+        let _ = (owner_runtime_home, account_home, expected_account_auth_sha256);
+        return Err(PoolError::LaunchRefused(
+            "opencode: OAuth write-back requires Unix pinned directory enforcement".into(),
+        ));
     }
     #[cfg(unix)]
     {
         use std::os::fd::AsFd;
         use crate::home::{
-            MAX_AUTH_FILE_BYTES, OPENCODE_DATA_COMPONENTS, open_pinned_private_dir,
-            read_db_credentials_at, read_private_file_at, write_private_file_at,
+            MAX_AUTH_FILE_BYTES, OPENCODE_DATA_COMPONENTS, open_account_opencode_dir,
+            open_pinned_private_dir, read_account_auth_at, read_db_credentials_at,
+            read_private_file_at, write_private_file_at,
         };
 
-        let Some(acct_fd) = open_pinned_private_dir(account_home, &OPENCODE_DATA_COMPONENTS, false)?
-        else {
+        let Some(acct_fd) = open_account_opencode_dir(account_home)? else {
             return Ok(false);
         };
-        let mut acct_map = match read_private_file_at(acct_fd.as_fd(), LOGIN_FILE, MAX_AUTH_FILE_BYTES)? {
-            Some(bytes) => match serde_json::from_slice::<Map<String, Value>>(&bytes) {
-                Ok(map) => map,
-                Err(_) => return Ok(false),
-            },
-            None => match read_db_credentials_at(acct_fd.as_fd())? {
-                Some(map) => map,
-                None => return Ok(false),
-            },
+        let Some(current_bytes) = read_account_auth_at(acct_fd.as_fd())? else {
+            tracing::warn!(
+                code = "opencode_oauth_writeback_skipped_changed",
+                "skipping OAuth write-back because account auth credentials disappeared"
+            );
+            return Ok(false);
+        };
+        if sha256_bytes(&current_bytes) != *expected_account_auth_sha256 {
+            tracing::warn!(
+                code = "opencode_oauth_writeback_skipped_changed",
+                "skipping OAuth write-back because account auth.json changed since lease acquisition"
+            );
+            return Ok(false);
+        }
+        let Ok(mut acct_map) = serde_json::from_slice::<Map<String, Value>>(&current_bytes) else {
+            return Ok(false);
         };
         let rt_fd = match open_pinned_private_dir(owner_runtime_home, &OPENCODE_DATA_COMPONENTS, false) {
             Ok(Some(fd)) => fd,
@@ -286,6 +381,8 @@ pub(crate) fn sync_rotated_oauth_to_account_home(
         }
         let bytes = serde_json::to_vec(&Value::Object(acct_map))
             .map_err(|e| PoolError::Launch(format!("opencode: encoding synced auth: {e}")))?;
+        rustix::fs::fchmod(acct_fd.as_fd(), rustix::fs::Mode::RWXU)
+            .map_err(|e| PoolError::Launch(format!("opencode: chmod account opencode dir 0700: {e}")))?;
         write_private_file_at(acct_fd.as_fd(), LOGIN_FILE, &bytes)?;
         Ok(true)
     }

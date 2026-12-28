@@ -67,7 +67,7 @@ const PASSWORD_FILE: &str = "password";
 const BINDINGS_FILE: &str = "bindings.json";
 /// Who a host was started for and where it answers, so a reconnect can prove both.
 const HOST_FILE: &str = "host.json";
-pub(crate) const HOST_ISOLATION_VERSION: u32 = 1;
+pub(crate) const HOST_ISOLATION_VERSION: u32 = 2;
 const SERVE_LOG_FILE: &str = "serve.log";
 const CONTROL_SOCKET_FILE: &str = "control.sock";
 const ENV_SERVER_PASSWORD: &str = "OPENCODE_SERVER_PASSWORD";
@@ -289,6 +289,14 @@ pub trait ServeBackend: Send + Sync + 'static {
     fn identify(&self, pid: u32) -> Option<HostPid>;
 
     fn is_alive(&self, pid: &HostPid) -> bool;
+
+    fn liveness(&self, pid: &HostPid) -> Liveness {
+        if self.is_alive(pid) {
+            Liveness::Alive
+        } else {
+            Liveness::Exited
+        }
+    }
 
     /// Ok only once the host's exit is proven.
     fn stop<'a>(&'a self, pid: &'a HostPid) -> Io<'a, Result<(), PoolError>>;
@@ -594,7 +602,11 @@ impl ServeBackend for ProcessServe {
     }
 
     fn is_alive(&self, pid: &HostPid) -> bool {
-        self.host.inspect(pid.pid, &pid.start_identity) == Liveness::Alive
+        self.liveness(pid) == Liveness::Alive
+    }
+
+    fn liveness(&self, pid: &HostPid) -> Liveness {
+        self.host.inspect(pid.pid, &pid.start_identity)
     }
 
     fn stop<'a>(&'a self, pid: &'a HostPid) -> Io<'a, Result<(), PoolError>> {
@@ -883,8 +895,8 @@ fn failure(error: &Value) -> (TurnOutcome, Option<ProviderSignal>) {
     (TurnOutcome::Failed(message), failure_signal(error))
 }
 
-struct HttpReply {
-    status: StatusCode,
+pub(crate) struct HttpReply {
+    pub(crate) status: StatusCode,
     body: Bytes,
 }
 
@@ -948,6 +960,29 @@ fn authorization(password: &str) -> Result<HeaderValue, PoolError> {
 }
 
 impl OpenCodeHost {
+    pub(crate) fn for_endpoint(
+        endpoint: Endpoint,
+        dir: PathBuf,
+        password: &str,
+        timeout: Duration,
+    ) -> Result<Self, PoolError> {
+        Ok(Self {
+            endpoint,
+            authorization: authorization(password)?,
+            dir,
+            pid: HostPid {
+                pid: 0,
+                start_identity: String::new(),
+            },
+            client: new_client(),
+            timeout,
+            worktree: None,
+            socket_dir: None,
+            shared_runtime_home: None,
+            oauth_lease: None,
+        })
+    }
+
     fn request_builder(&self, method: Method, path: &str) -> http::request::Builder {
         let builder = match &self.endpoint {
             Endpoint::Tcp(base) => Request::builder().uri(format!("{base}{path}")),
@@ -993,7 +1028,7 @@ impl OpenCodeHost {
         }
     }
 
-    async fn call(
+    pub(crate) async fn call(
         &self,
         method: Method,
         path: &str,
@@ -1481,7 +1516,7 @@ impl OpenCodeLauncher {
         let started = started.await;
         if started.is_err() {
             if let Some(lease) = pending_lease.as_ref() {
-                self.oauth_leases.abort_pending(lease);
+                self.oauth_leases.abort_lease(lease);
             }
             remove_instance(&dir, None, shared_cleanup.as_deref());
         }
@@ -1534,7 +1569,7 @@ impl OpenCodeLauncher {
             Ok(staged) => staged,
             Err(err) => {
                 if let Some(lease) = pending_lease.as_ref() {
-                    self.oauth_leases.abort_pending(lease);
+                    self.oauth_leases.abort_lease(lease);
                 }
                 remove_instance(&dir, None, None);
                 return Err(err);
@@ -1592,7 +1627,7 @@ impl OpenCodeLauncher {
                 })));
             }
             if let Some(lease) = pending_lease.as_ref() {
-                self.oauth_leases.abort_pending(lease);
+                self.oauth_leases.abort_lease(lease);
             }
             remove_instance(&dir, host.socket_dir.as_deref(), None);
             return Err(err);
@@ -1720,13 +1755,9 @@ impl HostLauncher for OpenCodeLauncher {
             let mut host = self.host(endpoint, dir.clone(), password.trim())?;
             host.worktree = record.worktree;
             if let (Some(acct_home), Some(rt_home)) = (&record.account_home, &record.runtime_home) {
-                let slot = match &record.agent_id {
-                    Some(agent_id) => format!("{}\u{0}{agent_id}", record.account_key),
-                    None => record.account_key.clone(),
-                };
                 host.oauth_lease = self
                     .oauth_leases
-                    .lease_for_reattached(acct_home, rt_home, &slot);
+                    .lease_for_reattached(acct_home, rt_home);
             }
             if record.agent_id.is_none()
                 && let Some(runtime_home) = record.runtime_home
@@ -2742,7 +2773,7 @@ impl RuntimeAdapter for OpenCodeServe {
         })
     }
 
-    /// Unbinds the session and interrupts its turn; the shared host keeps running.
+    /// Unbinds the session and interrupts its turn; stops and releases an OAuth-leased host when its last session ends.
     fn terminate<'a>(
         &'a self,
         launch: &'a SessionLaunch,
@@ -2763,17 +2794,34 @@ impl RuntimeAdapter for OpenCodeServe {
                 }
                 self.shared.report(&slot.agent_id, effect).await;
             }
-            match self
+            let unbound = self
                 .supervisor
                 .unbind(&slot.host_slot, &slot.binding, &launch.external_session_id)
-                .await?
-            {
-                true => Ok(TerminateOutcome::NotRunning),
-                false => Err(PoolError::BindingMismatch(format!(
+                .await?;
+            if !unbound {
+                return Err(PoolError::BindingMismatch(format!(
                     "opencode: no host proof that binding {} is gone",
                     slot.binding.session_bind_token
-                ))),
+                )));
             }
+            let release_oauth_host = slot.host.handle.oauth_lease.is_some()
+                && !self
+                    .shared
+                    .sessions
+                    .lock()
+                    .values()
+                    .any(|other| Arc::ptr_eq(&other.host, &slot.host));
+            if release_oauth_host {
+                self.supervisor.remove(&slot.host_slot).await?;
+                if let Some(abort) = self.streams.lock().remove(&slot.host.control_channel_uri) {
+                    abort.abort();
+                }
+                self.shared
+                    .live_streams
+                    .lock()
+                    .remove(&slot.host.control_channel_uri);
+            }
+            Ok(TerminateOutcome::NotRunning)
         })
     }
 

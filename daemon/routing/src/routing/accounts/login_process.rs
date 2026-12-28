@@ -52,7 +52,7 @@ pub(super) type ParentEnv<'a> = &'a dyn Fn(&str) -> Option<OsString>;
 pub type LoginEnv = Vec<(&'static str, OsString)>;
 
 #[doc(hidden)]
-pub fn make_login_dirs(home: &Path) -> std::io::Result<()> {
+pub fn make_login_dirs(home: &Path, layout_folder: &[&str]) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         use std::ffi::OsStr;
@@ -67,13 +67,25 @@ pub fn make_login_dirs(home: &Path) -> std::io::Result<()> {
             open_private_dir_chain(home, &parts, DirChainMode::CreateStrictPrivate)
                 .map_err(|error| std::io::Error::other(error.to_string()))?;
         }
+        if !layout_folder.is_empty() {
+            let parts: Vec<&OsStr> = layout_folder.iter().map(OsStr::new).collect();
+            open_private_dir_chain(home, &parts, DirChainMode::CreateStrictPrivate)
+                .map_err(|error| std::io::Error::other(error.to_string()))?;
+        }
         Ok(())
     }
     #[cfg(not(unix))]
     {
         LOGIN_XDG_DIRS
             .iter()
-            .try_for_each(|(_, dir)| std::fs::create_dir_all(home.join(dir)))
+            .try_for_each(|(_, dir)| std::fs::create_dir_all(home.join(dir)))?;
+        if !layout_folder.is_empty() {
+            let target = layout_folder
+                .iter()
+                .fold(home.to_path_buf(), |path, part| path.join(part));
+            std::fs::create_dir_all(target)?;
+        }
+        Ok(())
     }
 }
 

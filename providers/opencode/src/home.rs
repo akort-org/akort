@@ -79,40 +79,39 @@ fn validate_single_name(name: &str) -> Result<(), PoolError> {
 }
 
 #[cfg(unix)]
-fn check_private_dir_fd(fd: BorrowedFd<'_>, label: &str, uid: u32) -> Result<(), PoolError> {
+#[derive(Clone, Copy)]
+enum LeafPerm {
+    StrictPrivate,
+    ClosedToOthers,
+}
+
+#[cfg(unix)]
+fn check_dir_fd(fd: BorrowedFd<'_>, label: &str, uid: u32, perm: LeafPerm) -> Result<(), PoolError> {
     let st = rustix::fs::fstat(fd).map_err(|e| refuse(format!("fstat {label}: {e}")))?;
     if rustix::fs::FileType::from_raw_mode(st.st_mode) != rustix::fs::FileType::Directory {
         return Err(refuse(format!("{label} must be a directory")));
     } else if st.st_uid != uid {
         return Err(refuse(format!("{label} belongs to another user")));
-    } else if st.st_mode & 0o077 != 0 {
-        return Err(refuse(format!("{label} must be private (0700)")));
     }
-    Ok(())
+    match perm {
+        LeafPerm::StrictPrivate if st.st_mode & 0o077 != 0 => Err(refuse(format!("{label} must be private (0700)"))),
+        LeafPerm::ClosedToOthers if st.st_mode & 0o022 != 0 => Err(refuse(format!("{label} is writable by group or others"))),
+        _ => Ok(()),
+    }
 }
 
 #[cfg(unix)]
-pub(crate) fn open_pinned_private_dir(
-    base: &Path,
-    components: &[&str],
-    create: bool,
-) -> Result<Option<OwnedFd>, PoolError> {
+fn open_pinned_dir_with_leaf(base: &Path, components: &[&str], create: bool, leaf_perm: LeafPerm) -> Result<Option<OwnedFd>, PoolError> {
     use rustix::fs::{Mode, OFlags, fchmod, mkdirat, open, openat};
     use rustix::io::Errno;
     use std::path::Component;
-
-    if !base.is_absolute()
-        || base.components().any(|c| matches!(c, Component::CurDir | Component::ParentDir))
-    {
+    if !base.is_absolute() || base.components().any(|c| matches!(c, Component::CurDir | Component::ParentDir)) {
         return Err(refuse(format!("invalid base directory {}", base.display())));
     }
     let uid = rustix::process::geteuid().as_raw();
-    let flags =
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
     let map_err = |label: &str, err: Errno| match err {
-        Errno::LOOP | Errno::NOTDIR | Errno::MLINK => {
-            refuse(format!("{label} must be a private directory, not a symlink"))
-        }
+        Errno::LOOP | Errno::NOTDIR | Errno::MLINK => refuse(format!("{label} must be a private directory, not a symlink")),
         other => refuse(format!("opening {label}: {other}")),
     };
     let mut cur = match open(base, flags, Mode::empty()) {
@@ -120,17 +119,15 @@ pub(crate) fn open_pinned_private_dir(
         Err(Errno::NOENT) if !create => return Ok(None),
         Err(err) => return Err(map_err(&base.display().to_string(), err)),
     };
-    check_private_dir_fd(cur.as_fd(), &base.display().to_string(), uid)?;
-    for &comp in components {
+    check_dir_fd(cur.as_fd(), &base.display().to_string(), uid, LeafPerm::StrictPrivate)?;
+    for (idx, &comp) in components.iter().enumerate() {
         validate_single_name(comp)?;
         let mut created_now = false;
         if create {
             match mkdirat(&cur, comp, Mode::RWXU) {
                 Ok(()) => created_now = true,
                 Err(Errno::EXIST) => {}
-                Err(Errno::LOOP | Errno::NOTDIR | Errno::ACCESS) => {
-                    return Err(refuse(format!("cannot create private dir {comp}")));
-                }
+                Err(Errno::LOOP | Errno::NOTDIR | Errno::ACCESS) => return Err(refuse(format!("cannot create private dir {comp}"))),
                 Err(err) => return Err(launch_err(format!("creating private dir {comp}: {err}"))),
             }
         }
@@ -142,10 +139,21 @@ pub(crate) fn open_pinned_private_dir(
         if created_now {
             fchmod(&next, Mode::RWXU).map_err(|e| refuse(format!("chmod {comp} 0700: {e}")))?;
         }
-        check_private_dir_fd(next.as_fd(), comp, uid)?;
+        let perm = if idx + 1 == components.len() { leaf_perm } else { LeafPerm::StrictPrivate };
+        check_dir_fd(next.as_fd(), comp, uid, perm)?;
         cur = next;
     }
     Ok(Some(cur))
+}
+
+#[cfg(unix)]
+pub(crate) fn open_pinned_private_dir(base: &Path, components: &[&str], create: bool) -> Result<Option<OwnedFd>, PoolError> {
+    open_pinned_dir_with_leaf(base, components, create, LeafPerm::StrictPrivate)
+}
+
+#[cfg(unix)]
+pub(crate) fn open_account_opencode_dir(account_home: &Path) -> Result<Option<OwnedFd>, PoolError> {
+    open_pinned_dir_with_leaf(account_home, &OPENCODE_DATA_COMPONENTS, false, LeafPerm::ClosedToOthers)
 }
 
 #[cfg(unix)]
@@ -303,33 +311,21 @@ pub(crate) fn apply_isolated_env(env: &mut BTreeMap<String, String>, runtime_hom
     }
 }
 
-pub(crate) fn resolve_account_home(
-    daemon_state_dir: &Path,
-    account_key: &str,
-    extra_user_homes: &[&Path],
-) -> Result<Option<PathBuf>, PoolError> {
+pub(crate) fn resolve_account_home(daemon_state_dir: &Path, account_key: &str, extra_user_homes: &[&Path]) -> Result<Option<PathBuf>, PoolError> {
     if std::fs::symlink_metadata(daemon_state_dir).is_err() {
         create_private_dir(daemon_state_dir)?;
     }
-    resolve_and_verify_launch_home(daemon_state_dir, "opencode", account_key, None, extra_user_homes)
-        .map_err(refuse)
+    resolve_and_verify_launch_home(daemon_state_dir, "opencode", account_key, None, extra_user_homes).map_err(refuse)
 }
 
-pub(crate) fn expected_agent_runtime_home(
-    daemon_state_dir: &Path,
-    agent_id: &str,
-    account_key: &str,
-) -> Result<PathBuf, PoolError> {
+pub(crate) fn expected_agent_runtime_home(daemon_state_dir: &Path, agent_id: &str, account_key: &str) -> Result<PathBuf, PoolError> {
     #[cfg(not(unix))]
     { let _ = (daemon_state_dir, agent_id, account_key); Err(unix_required()) }
     #[cfg(unix)]
     {
         let state = std::fs::canonicalize(daemon_state_dir)
             .map_err(|e| refuse(format!("daemon state dir {}: {e}", daemon_state_dir.display())))?;
-        Ok(agent_home_dir(&state, agent_id)
-            .map_err(launch_error)?
-            .join(AGENT_RUNTIME_SUBDIR)
-            .join(account_dir_hash(account_key)))
+        Ok(agent_home_dir(&state, agent_id).map_err(launch_error)?.join(AGENT_RUNTIME_SUBDIR).join(account_dir_hash(account_key)))
     }
 }
 
@@ -416,19 +412,21 @@ pub(crate) fn seed_runtime_credentials(account_home: Option<&Path>, runtime_home
     }
 }
 
+#[cfg(unix)]
+pub(crate) fn read_account_auth_at(dir_fd: BorrowedFd<'_>) -> Result<Option<Vec<u8>>, PoolError> {
+    if let Some(bytes) = read_private_file_at(dir_fd, LOGIN_FILE, MAX_AUTH_FILE_BYTES)? {
+        return Ok(Some(bytes));
+    }
+    Ok(read_db_credentials_at(dir_fd)?.and_then(|m| serde_json::to_vec(&Value::Object(m)).ok()))
+}
+
 pub(crate) fn read_account_auth_bytes(account_home: &Path) -> Result<Option<Vec<u8>>, PoolError> {
     #[cfg(not(unix))]
     { let _ = account_home; Err(unix_required()) }
     #[cfg(unix)]
     {
-        let Some(dir_fd) = open_pinned_private_dir(account_home, &OPENCODE_DATA_COMPONENTS, false)?
-        else {
-            return Ok(None);
-        };
-        if let Some(bytes) = read_private_file_at(dir_fd.as_fd(), LOGIN_FILE, MAX_AUTH_FILE_BYTES)? {
-            return Ok(Some(bytes));
-        }
-        Ok(read_db_credentials_at(dir_fd.as_fd())?.and_then(|m| serde_json::to_vec(&Value::Object(m)).ok()))
+        let Some(dir_fd) = open_account_opencode_dir(account_home)? else { return Ok(None); };
+        read_account_auth_at(dir_fd.as_fd())
     }
 }
 
@@ -471,9 +469,7 @@ fn convert_db_credential(parsed: &Value) -> Option<Value> {
             if access.trim().is_empty() || refresh.trim().is_empty() { return None; }
             let mut entry = Map::from_iter([("type".into(), json!("oauth")), ("access".into(), json!(access)), ("refresh".into(), json!(refresh)), ("expires".into(), expires.clone())]);
             for opt in ["accountId", "enterpriseUrl"] {
-                if let Some(v) = obj.get(opt).and_then(Value::as_str).filter(|v| !v.trim().is_empty()) {
-                    entry.insert(opt.into(), json!(v));
-                }
+                if let Some(v) = obj.get(opt).and_then(Value::as_str).filter(|v| !v.trim().is_empty()) { entry.insert(opt.into(), json!(v)); }
             }
             Some(Value::Object(entry))
         }

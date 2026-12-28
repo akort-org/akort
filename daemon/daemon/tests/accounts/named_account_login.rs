@@ -818,4 +818,54 @@ mod opencode_printed_url {
             ]
         );
     }
+
+    #[tokio::test]
+    async fn opencode_printed_url_umask_022_keeps_data_dir_0700_and_readable_login() {
+        use std::os::unix::fs::MetadataExt;
+
+        let oc = OpenCodeHost::new("opencode-umask-022");
+        let url = "https://opencode.ai/console/device?user_code=UMASK-022";
+        oc.configure(&format!(
+            "umask 022\n{}\n{}\nexit 0",
+            oc.print_and_wait_script(url),
+            OpenCodeHost::write_auth_script("sk-umask-022"),
+        ));
+
+        let (status, receipt) = oc.submit_and_wait(login("opencode", Some("Work"))).await;
+        assert_eq!(status.outcome, LocalLoginOutcome::Succeeded);
+        assert_eq!(common::phase(&receipt), v1::ReceiptPhase::Completed);
+
+        let account_home = oc.host.home("opencode", "opencode-work");
+        for rel in [".xdg", ".xdg/data", ".xdg/data/opencode"] {
+            let path = account_home.join(rel);
+            let mode = std::fs::symlink_metadata(&path)
+                .expect("metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o700, "{}", path.display());
+        }
+        let auth_path = account_home.join(".xdg/data/opencode/auth.json");
+        let auth_mode = std::fs::symlink_metadata(&auth_path)
+            .expect("auth metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(auth_mode, 0o600);
+
+        let uid = std::fs::symlink_metadata(&oc.host.state)
+            .expect("state metadata")
+            .uid();
+        let found = akort_daemon_routing::routing::login_store::read_home_login(
+            &**oc.host.daemon.account_providers(),
+            "opencode",
+            &account_home,
+            uid,
+        )
+        .expect("read_home_login")
+        .expect("saved opencode login");
+        assert_eq!(found.provider(), "opencode");
+        let bytes = found.files().get("auth.json").expect("auth.json bytes");
+        assert!(std::str::from_utf8(bytes).unwrap().contains("sk-umask-022"));
+    }
 }
