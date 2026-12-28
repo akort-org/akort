@@ -128,12 +128,23 @@ pub fn classify_workspace(root: &str, state_dir: &Path) -> WorkspaceClassificati
         );
         return WorkspaceClassification::Imported;
     }
-    if let Ok(canonical) = contained_repo(path, state_dir)
+    let target = if let Some(main_root) = akort_proto::worktree::resolve_live_linked_worktree(path) {
+        tracing::debug!(
+            root,
+            main_root = %main_root,
+            "classifying live linked git worktree via main repository root"
+        );
+        main_root
+    } else {
+        root.to_owned()
+    };
+    let target_path = Path::new(&target);
+    if let Ok(canonical) = contained_repo(target_path, state_dir)
         && let Some(canonical_str) = canonical.to_str()
     {
         return WorkspaceClassification::Repo(canonical_str.to_owned());
     }
-    if let Ok(canonical) = contained_path(path, state_dir)
+    if let Ok(canonical) = contained_path(target_path, state_dir)
         && canonical.is_dir()
         && let Some(canonical_str) = canonical.to_str()
     {
@@ -1686,6 +1697,8 @@ pub mod test_support;
 
 #[cfg(test)]
 mod removal_tests;
+#[cfg(test)]
+mod worktree_tests;
 
 #[cfg(test)]
 mod tests {

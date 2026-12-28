@@ -1436,6 +1436,63 @@ fn non_empty_str(value: Option<&Value>) -> Option<&str> {
         .filter(|s| !s.is_empty())
 }
 
+fn collect_known_workspace_roots<'a>(
+    roots: impl IntoIterator<Item = Option<&'a str>>,
+) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut known_roots = Vec::new();
+    for ws in roots.into_iter().flatten() {
+        let candidate = match akort_proto::worktree::resolve_live_linked_worktree(Path::new(ws)) {
+            Some(main) => main,
+            None if !akort_proto::worktree::is_ephemeral_worktree_path(ws) => ws.to_owned(),
+            None => continue,
+        };
+        if seen.insert(candidate.clone()) {
+            known_roots.push(candidate);
+        }
+    }
+    known_roots
+}
+
+fn resolve_thread_workspaces(plan: &mut MigrationPlan) {
+    let known_roots =
+        collect_known_workspace_roots(plan.threads.iter().map(|t| t.workspace_root.as_deref()));
+    let mut projects_by_cwd: BTreeMap<String, MigrationProject> = BTreeMap::new();
+    for thread in &mut plan.threads {
+        let Some(raw_ws) = thread.workspace_root.clone() else {
+            thread.project_key = None;
+            continue;
+        };
+        match akort_proto::worktree::resolve_workspace_path(&raw_ws, &known_roots) {
+            akort_proto::worktree::ResolvedWorkspace::Canonical(root) => {
+                let entry = projects_by_cwd.entry(root.clone()).or_insert_with(|| {
+                    let (key, title) = project_key_from_cwd(&root);
+                    MigrationProject {
+                        source_path: format!("project:{key}"),
+                        project_key: key,
+                        title,
+                        workspace_root: Some(root.clone()),
+                        default_model: None,
+                        updated_at: None,
+                    }
+                });
+                thread.project_key = Some(entry.project_key.clone());
+                thread.workspace_root = Some(root);
+            }
+            akort_proto::worktree::ResolvedWorkspace::UnresolvedEphemeral => {
+                tracing::debug!(
+                    cwd = %raw_ws,
+                    thread_id = %thread.thread_id,
+                    "dropping unresolvable ephemeral worktree workspace root"
+                );
+                thread.project_key = None;
+                thread.workspace_root = None;
+            }
+        }
+    }
+    plan.projects = projects_by_cwd.into_values().collect();
+}
+
 mod claude {
     use super::*;
 
@@ -1455,18 +1512,15 @@ mod claude {
             preferences: None,
             item_meta: BTreeMap::new(),
         };
-        let mut projects_by_cwd: BTreeMap<String, MigrationProject> = BTreeMap::new();
 
         if !is_dir {
             let (parent, name) = split(root)?;
             let dir = Dir::open(parent)?;
             let size = dir.stat(name).map_or(0, |(_, s)| s);
-            if let Some(thread) =
-                preview_session_file(&dir, name, size, None, &mut projects_by_cwd)?
-            {
+            if let Some(thread) = preview_session_file(&dir, name, size, None)? {
                 plan.threads.push(thread);
             }
-            plan.projects = projects_by_cwd.into_values().collect();
+            resolve_thread_workspaces(&mut plan);
             return Ok((plan, VERSION.into()));
         }
 
@@ -1526,12 +1580,11 @@ mod claude {
                 &candidate.rel_path,
                 candidate.size,
                 Some(candidate.mtime_ns),
-                &mut projects_by_cwd,
             )? {
                 plan.threads.push(thread);
             }
         }
-        plan.projects = projects_by_cwd.into_values().collect();
+        resolve_thread_workspaces(&mut plan);
         Ok((plan, VERSION.into()))
     }
 
@@ -1625,7 +1678,6 @@ mod claude {
         rel_path: &str,
         file_size: u64,
         mtime_ns: Option<i64>,
-        projects_by_cwd: &mut BTreeMap<String, MigrationProject>,
     ) -> Result<Option<MigrationThread>, Rejection> {
         let Ok(file) = dir.open_relative_file(rel_path) else {
             return Ok(None);
@@ -1714,20 +1766,6 @@ mod claude {
 
         let stem = file_stem_of(rel_path);
         let thread_id = session_id.clone().unwrap_or_else(|| stem.clone());
-        let project_key = cwd.as_ref().map(|workspace| {
-            let entry = projects_by_cwd.entry(workspace.clone()).or_insert_with(|| {
-                let (key, title) = project_key_from_cwd(workspace);
-                MigrationProject {
-                    source_path: format!("project:{key}"),
-                    project_key: key,
-                    title,
-                    workspace_root: Some(workspace.clone()),
-                    default_model: None,
-                    updated_at: None,
-                }
-            });
-            entry.project_key.clone()
-        });
         let header_ms = updated_at
             .as_deref()
             .and_then(super::parse_timestamp_ms)
@@ -1745,7 +1783,7 @@ mod claude {
             source_path: format!("thread:{rel_path}"),
             thread_id,
             title,
-            project_key,
+            project_key: None,
             workspace_root: cwd,
             provider: Some("claude".into()),
             model,
@@ -1885,19 +1923,16 @@ mod codex {
             preferences: None,
             item_meta: BTreeMap::new(),
         };
-        let mut projects_by_cwd: BTreeMap<String, MigrationProject> = BTreeMap::new();
 
         if !is_dir {
             let (parent, name) = split(root)?;
             let dir = Dir::open(parent)?;
             let size = dir.stat(name).map_or(0, |(_, s)| s);
             let empty_index = HashMap::new();
-            if let Some(thread) =
-                preview_rollout_file(&dir, name, size, None, &empty_index, &mut projects_by_cwd)?
-            {
+            if let Some(thread) = preview_rollout_file(&dir, name, size, None, &empty_index)? {
                 plan.threads.push(thread);
             }
-            plan.projects = projects_by_cwd.into_values().collect();
+            resolve_thread_workspaces(&mut plan);
             return Ok((plan, VERSION.into()));
         }
 
@@ -1960,12 +1995,11 @@ mod codex {
                 candidate.size,
                 Some(candidate.mtime_ns),
                 &index,
-                &mut projects_by_cwd,
             )? {
                 plan.threads.push(thread);
             }
         }
-        plan.projects = projects_by_cwd.into_values().collect();
+        resolve_thread_workspaces(&mut plan);
         Ok((plan, VERSION.into()))
     }
 
@@ -2078,7 +2112,6 @@ mod codex {
         file_size: u64,
         mtime_ns: Option<i64>,
         index: &HashMap<String, (String, Option<String>)>,
-        projects_by_cwd: &mut BTreeMap<String, MigrationProject>,
     ) -> Result<Option<MigrationThread>, Rejection> {
         let Ok(file) = dir.open_relative_file(rel_path) else {
             return Ok(None);
@@ -2233,21 +2266,6 @@ mod codex {
             .map(|(t, _)| t.clone())
             .or(first_user)
             .unwrap_or(stem);
-
-        let project_key = cwd.as_ref().map(|workspace| {
-            let entry = projects_by_cwd.entry(workspace.clone()).or_insert_with(|| {
-                let (key, title) = project_key_from_cwd(workspace);
-                MigrationProject {
-                    source_path: format!("project:{key}"),
-                    project_key: key,
-                    title,
-                    workspace_root: Some(workspace.clone()),
-                    default_model: None,
-                    updated_at: None,
-                }
-            });
-            entry.project_key.clone()
-        });
         let detail = match (&model, &cwd) {
             (Some(m), Some(c)) => format!("codex · {m} · {c}"),
             (Some(m), None) => format!("codex · {m}"),
@@ -2259,7 +2277,7 @@ mod codex {
             source_path: format!("thread:{rel_path}"),
             thread_id,
             title,
-            project_key,
+            project_key: None,
             workspace_root: cwd,
             provider: Some("codex".into()),
             model,
@@ -3136,6 +3154,103 @@ mod t3 {
         Ok(format!("t3_code.v{user_version}:{}", tables.join(",")))
     }
 
+    fn collapse_t3_projects(
+        raw_projects: Vec<MigrationProject>,
+    ) -> (
+        Vec<MigrationProject>,
+        HashMap<String, Option<MigrationProject>>,
+    ) {
+        let known_roots = collect_known_workspace_roots(
+            raw_projects.iter().map(|p| p.workspace_root.as_deref()),
+        );
+        let mut normal = Vec::new();
+        let mut worktrees = Vec::new();
+        for proj in raw_projects {
+            let is_worktree = proj.workspace_root.as_deref().is_some_and(|ws| {
+                let path = Path::new(ws);
+                akort_proto::worktree::resolve_live_linked_worktree(path).is_some()
+                    || akort_proto::worktree::is_linked_git_worktree_dir(path)
+                    || akort_proto::worktree::is_ephemeral_worktree_path(ws)
+            });
+            if is_worktree {
+                worktrees.push(proj);
+            } else {
+                normal.push(proj);
+            }
+        }
+
+        let mut collapsed_projects: Vec<MigrationProject> = Vec::with_capacity(normal.len());
+        let mut project_remap: HashMap<String, Option<MigrationProject>> = HashMap::new();
+        for proj in normal {
+            project_remap.insert(proj.project_key.clone(), Some(proj.clone()));
+            collapsed_projects.push(proj);
+        }
+        for mut proj in worktrees {
+            let old_id = proj.project_key.clone();
+            let Some(ws) = proj.workspace_root.clone() else {
+                project_remap.insert(old_id, Some(proj.clone()));
+                collapsed_projects.push(proj);
+                continue;
+            };
+            match akort_proto::worktree::resolve_workspace_path(&ws, &known_roots) {
+                akort_proto::worktree::ResolvedWorkspace::Canonical(resolved) => {
+                    if resolved != ws {
+                        if let Some(existing) = collapsed_projects
+                            .iter()
+                            .find(|p| p.workspace_root.as_deref() == Some(resolved.as_str()))
+                        {
+                            project_remap.insert(old_id, Some(existing.clone()));
+                            continue;
+                        }
+                        let old_base = Path::new(&ws).file_name().and_then(OsStr::to_str);
+                        if (old_base == Some(proj.title.as_str())
+                            || akort_proto::onboarding::is_raw_project_key_title(
+                                &proj.title,
+                                Some(&proj.project_key),
+                            ))
+                            && let Some(new_base) = Path::new(&resolved)
+                                .file_name()
+                                .and_then(OsStr::to_str)
+                                .filter(|s| !s.is_empty())
+                        {
+                            proj.title = new_base.to_owned();
+                        }
+                        proj.workspace_root = Some(resolved);
+                    }
+                    project_remap.insert(old_id, Some(proj.clone()));
+                    collapsed_projects.push(proj);
+                }
+                akort_proto::worktree::ResolvedWorkspace::UnresolvedEphemeral => {
+                    tracing::debug!(
+                        workspace_root = %ws,
+                        project_id = %proj.project_key,
+                        "dropping unresolvable ephemeral T3 worktree project"
+                    );
+                    project_remap.insert(old_id, None);
+                }
+            }
+        }
+        (collapsed_projects, project_remap)
+    }
+
+    fn resolve_thread_project(
+        project_id: Option<String>,
+        project_remap: &HashMap<String, Option<MigrationProject>>,
+    ) -> (Option<String>, Option<String>, Option<String>) {
+        let Some(id) = project_id.filter(|s| !s.is_empty()) else {
+            return (None, None, None);
+        };
+        match project_remap.get(&id) {
+            Some(Some(target)) => (
+                Some(target.project_key.clone()),
+                target.workspace_root.clone(),
+                target.default_model.clone(),
+            ),
+            Some(None) => (None, None, None),
+            None => (Some(id), None, None),
+        }
+    }
+
     fn read_preview(conn: &Connection) -> Result<(MigrationPlan, String), Rejection> {
         let tx =
             Transaction::new_unchecked(conn, TransactionBehavior::Deferred).map_err(sql_failed)?;
@@ -3144,12 +3259,9 @@ mod t3 {
             return Err(invalid());
         }
         let ver = version(&tx, &schema)?;
-        let projects = read_projects(&tx, &schema)?;
-        let projects_by_id: HashMap<String, MigrationProject> = projects
-            .iter()
-            .map(|p| (p.project_key.clone(), p.clone()))
-            .collect();
-        let threads = read_threads(&tx, &schema, &projects_by_id)?;
+        let raw_projects = read_projects(&tx, &schema)?;
+        let (projects, project_remap) = collapse_t3_projects(raw_projects);
+        let threads = read_threads(&tx, &schema, &project_remap)?;
         let plan = MigrationPlan {
             flavor: SourceKind::T3Code,
             projects,
@@ -3195,15 +3307,21 @@ mod t3 {
         } else {
             schema.text(TABLE, "default_model")
         };
+        let title_col = if schema.has(TABLE, "title") {
+            schema.text(TABLE, "title")
+        } else {
+            schema.text(TABLE, "name")
+        };
         let order = if schema.has(TABLE, "title") {
             "title ASC, project_id ASC"
+        } else if schema.has(TABLE, "name") {
+            "name ASC, project_id ASC"
         } else {
             "project_id ASC"
         };
         let query = format!(
-            "SELECT CAST(project_id AS TEXT), {title}, {ws}, {model_col}, {updated}, {created}
+            "SELECT CAST(project_id AS TEXT), {title_col}, {ws}, {model_col}, {updated}, {created}
              FROM \"{TABLE}\" WHERE {where_clause} ORDER BY {order} LIMIT {MAX_IMPORT_ITEMS}",
-            title = schema.text(TABLE, "title"),
             ws = schema.text(TABLE, "workspace_root"),
             updated = schema.text(TABLE, "updated_at"),
             created = schema.text(TABLE, "created_at"),
@@ -3231,11 +3349,20 @@ mod t3 {
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .map(|s| clip_clean(&scrub_title(s), MAX_TITLE_BYTES))
+                .and_then(|s| {
+                    let clean = clip_clean(&scrub_title(s), MAX_TITLE_BYTES);
+                    (!clean.is_empty()
+                        && !akort_proto::onboarding::is_raw_project_key_title(
+                            &clean,
+                            Some(&project_id),
+                        ))
+                    .then_some(clean)
+                })
                 .or_else(|| {
                     workspace_root
                         .as_deref()
                         .and_then(|w| Path::new(w).file_name().and_then(OsStr::to_str))
+                        .filter(|s| !s.is_empty())
                         .map(str::to_owned)
                 })
                 .unwrap_or_else(|| project_id.clone());
@@ -3474,7 +3601,7 @@ mod t3 {
     fn read_threads(
         sql: &Connection,
         schema: &Schema,
-        projects: &HashMap<String, MigrationProject>,
+        project_remap: &HashMap<String, Option<MigrationProject>>,
     ) -> Result<Vec<MigrationThread>, Rejection> {
         let mut out = Vec::new();
         let mut seen = HashSet::new();
@@ -3564,13 +3691,10 @@ mod t3 {
                 if resolved.provider.is_none() {
                     resolved.provider = default_provider.filter(|s| !s.trim().is_empty());
                 }
-                let proj = project_id
-                    .as_deref()
-                    .filter(|s| !s.is_empty())
-                    .and_then(|id| projects.get(id));
-                let workspace_root = proj.and_then(|p| p.workspace_root.clone());
+                let (project_key, workspace_root, default_model) =
+                    resolve_thread_project(project_id, project_remap);
                 if resolved.model.is_none() {
-                    resolved.model = proj.and_then(|p| p.default_model.clone());
+                    resolved.model = default_model;
                 }
                 let title = title
                     .as_deref()
@@ -3587,7 +3711,7 @@ mod t3 {
                     source_path: format!("thread:{thread_id}"),
                     thread_id,
                     title,
-                    project_key: project_id.filter(|s| !s.is_empty()),
+                    project_key,
                     workspace_root,
                     provider: resolved.provider,
                     model: resolved.model,
@@ -3659,11 +3783,11 @@ mod t3 {
                 if resolved.model.is_none() {
                     resolved.model = sel_model;
                 }
-                let proj = project_id
-                    .as_deref()
-                    .filter(|s| !s.is_empty())
-                    .and_then(|id| projects.get(id));
-                let workspace_root = proj.and_then(|p| p.workspace_root.clone());
+                let (project_key, workspace_root, default_model) =
+                    resolve_thread_project(project_id, project_remap);
+                if resolved.model.is_none() {
+                    resolved.model = default_model;
+                }
                 let title = title
                     .as_deref()
                     .map(str::trim)
@@ -3679,7 +3803,7 @@ mod t3 {
                     source_path: format!("thread:{thread_id}"),
                     thread_id,
                     title,
-                    project_key: project_id.filter(|s| !s.is_empty()),
+                    project_key,
                     workspace_root,
                     provider: resolved.provider,
                     model: resolved.model,

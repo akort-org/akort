@@ -1,8 +1,13 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
 
 use akort_proto::onboarding::{
     DiscoveredWorkspace, RecencyBucket, WorkspaceCandidate, WorkspaceSourceKind,
-    merge_and_deduplicate_workspaces, normalize_workspace_key,
+    is_raw_project_key_title, merge_and_deduplicate_workspaces, normalize_workspace_key,
+};
+use akort_proto::worktree::{
+    ResolvedWorkspace, is_ephemeral_worktree_path, resolve_live_linked_worktree,
+    resolve_workspace_path,
 };
 use gpui::{App, Context};
 
@@ -176,6 +181,50 @@ pub(super) fn discover_workspaces_from_parts<'a>(
     )
 }
 
+fn clean_project_display_name(item: &v1::ImportItem) -> Option<String> {
+    let title = item.title.as_deref()?.trim();
+    (!title.is_empty() && !is_raw_project_key_title(title, item.project_key.as_deref()))
+        .then(|| title.to_owned())
+}
+
+fn resolve_item_raw_path(
+    manifest: &v1::ImportManifest,
+    item: &v1::ImportItem,
+    source_kind: ImportSourceKind,
+    project_roots: &HashMap<&str, String>,
+) -> Option<String> {
+    extract_item_workspace_path(manifest, item, source_kind).or_else(|| {
+        (classify_import_item_group(item) == ImportItemGroup::Threads)
+            .then(|| {
+                item.project_key
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .and_then(|pk| project_roots.get(pk).cloned())
+            })
+            .flatten()
+    })
+}
+
+fn collect_known_root(
+    raw: &str,
+    root_aliases: &[(String, String)],
+    seen: &mut HashSet<String>,
+    out: &mut Vec<String>,
+) {
+    let aliased = apply_root_aliases(raw, root_aliases);
+    let root = if let Some(main) = resolve_live_linked_worktree(Path::new(&aliased)) {
+        apply_root_aliases(&main, root_aliases)
+    } else if !is_ephemeral_worktree_path(&aliased) {
+        aliased
+    } else {
+        return;
+    };
+    if seen.insert(root.clone()) {
+        out.push(root);
+    }
+}
+
 pub(super) fn discover_workspaces_from_parts_with_aliases<'a>(
     manifests: &[&'a v1::ImportManifest],
     items_for: impl Fn(&str) -> Vec<&'a v1::ImportItem>,
@@ -184,7 +233,22 @@ pub(super) fn discover_workspaces_from_parts_with_aliases<'a>(
     root_aliases: &[(String, String)],
     now_ms: i64,
 ) -> Vec<DiscoveredWorkspace> {
-    let mut candidates = Vec::new();
+    let mut known_roots: Vec<String> = Vec::new();
+    let mut seen_known: HashSet<String> = HashSet::new();
+
+    for repo in local_repos {
+        collect_known_root(
+            &repo.canonical_path,
+            root_aliases,
+            &mut seen_known,
+            &mut known_roots,
+        );
+    }
+    for folder in manual_folders {
+        collect_known_root(folder, root_aliases, &mut seen_known, &mut known_roots);
+    }
+
+    let mut active_manifests = Vec::new();
     for manifest in manifests {
         if !is_active_import_status(manifest.status) {
             continue;
@@ -220,33 +284,55 @@ pub(super) fn discover_workspaces_from_parts_with_aliases<'a>(
             }
         }
 
+        for item in &items {
+            if item.disposition == Some(v1::ImportItemDisposition::Skipped as i32)
+                || parse_skipped_cap_summary(&item.source_path).is_some()
+            {
+                continue;
+            }
+            if let Some(raw_path) =
+                resolve_item_raw_path(manifest, item, source_kind, &project_roots)
+            {
+                collect_known_root(&raw_path, root_aliases, &mut seen_known, &mut known_roots);
+            }
+        }
+
+        active_manifests.push((manifest, manifest_id, source_kind, ws_source, items, project_roots));
+    }
+
+    let mut candidates = Vec::new();
+    for (manifest, manifest_id, source_kind, ws_source, items, project_roots) in active_manifests {
         for item in items {
             if item.disposition == Some(v1::ImportItemDisposition::Skipped as i32)
                 || parse_skipped_cap_summary(&item.source_path).is_some()
             {
                 continue;
             }
-            let group = classify_import_item_group(item);
-            let canonical_path =
-                extract_item_workspace_path(manifest, item, source_kind).or_else(|| {
-                    (group == ImportItemGroup::Threads)
-                        .then(|| {
-                            item.project_key
-                                .as_deref()
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                                .and_then(|pk| project_roots.get(pk).cloned())
-                        })
-                        .flatten()
-                });
-            let Some(canonical_path) = canonical_path else {
+            let Some(raw_path) =
+                resolve_item_raw_path(manifest, item, source_kind, &project_roots)
+            else {
                 continue;
             };
-            let canonical_path = apply_root_aliases(&canonical_path, root_aliases);
-            let display_name = if group == ImportItemGroup::Projects {
-                item.title.clone().or_else(|| item.project_key.clone())
+            let aliased = apply_root_aliases(&raw_path, root_aliases);
+            let canonical_path = match resolve_workspace_path(&aliased, &known_roots) {
+                ResolvedWorkspace::UnresolvedEphemeral => {
+                    tracing::debug!(
+                        path = %aliased,
+                        manifest_id,
+                        "hiding unresolved ephemeral worktree item from onboarding"
+                    );
+                    continue;
+                }
+                ResolvedWorkspace::Canonical(resolved) => {
+                    apply_root_aliases(&resolved, root_aliases)
+                }
+            };
+            let remapped_from_worktree = canonical_path != aliased;
+            let group = classify_import_item_group(item);
+            let display_name = if group == ImportItemGroup::Projects && !remapped_from_worktree {
+                clean_project_display_name(item)
             } else {
-                item.project_key.clone()
+                None
             };
             let id = item_id(item);
             candidates.push(WorkspaceCandidate {
@@ -265,9 +351,15 @@ pub(super) fn discover_workspaces_from_parts_with_aliases<'a>(
         }
     }
     for repo in local_repos {
+        let aliased = apply_root_aliases(&repo.canonical_path, root_aliases);
+        let canonical_path = match resolve_workspace_path(&aliased, &known_roots) {
+            ResolvedWorkspace::UnresolvedEphemeral => continue,
+            ResolvedWorkspace::Canonical(resolved) => apply_root_aliases(&resolved, root_aliases),
+        };
+        let remapped = canonical_path != aliased;
         candidates.push(WorkspaceCandidate {
-            canonical_path: apply_root_aliases(&repo.canonical_path, root_aliases),
-            display_name: Some(repo.display_name.clone()),
+            canonical_path,
+            display_name: (!remapped).then(|| repo.display_name.clone()),
             source: WorkspaceSourceKind::LocalRepo,
             thread_count: 0,
             latest_activity_ms: repo.modified_at_ms,
@@ -277,8 +369,13 @@ pub(super) fn discover_workspaces_from_parts_with_aliases<'a>(
         });
     }
     for folder in manual_folders {
+        let aliased = apply_root_aliases(folder, root_aliases);
+        let canonical_path = match resolve_live_linked_worktree(Path::new(&aliased)) {
+            Some(main) => apply_root_aliases(&main, root_aliases),
+            None => aliased,
+        };
         candidates.push(WorkspaceCandidate {
-            canonical_path: apply_root_aliases(folder, root_aliases),
+            canonical_path,
             display_name: None,
             source: WorkspaceSourceKind::LocalRepo,
             thread_count: 0,

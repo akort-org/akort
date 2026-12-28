@@ -4,7 +4,10 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use akort_proto::{onboarding::normalize_workspace_key, strip_windows_verbatim_drive};
+use akort_proto::{
+    onboarding::normalize_workspace_key, strip_windows_verbatim_drive,
+    worktree::is_linked_git_worktree_dir,
+};
 
 use super::model::ImportSourceKind;
 pub use akort_ui_kit::format::shorten_home_path;
@@ -148,7 +151,10 @@ pub(super) fn detect_local_git_repos_with_aliases_in_roots(roots: &[PathBuf]) ->
             }
             let name = entry.file_name().to_string_lossy().into_owned();
             let path = entry.path();
-            if name.starts_with('.') || !path.join(".git").exists() {
+            if name.starts_with('.')
+                || !path.join(".git").exists()
+                || is_linked_git_worktree_dir(&path)
+            {
                 continue;
             }
             let Some(canonical_path) = normalize_workspace_key(&path.to_string_lossy()) else {

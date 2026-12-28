@@ -12,6 +12,8 @@ mod workspace_ops;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod worktree_tests;
 
 use gpui::{
     AnyElement, ClickEvent, Context, Div, FontWeight, InteractiveElement, IntoElement,
