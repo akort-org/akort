@@ -358,18 +358,38 @@ impl<L: HostLauncher> SharedHostSupervisor<L> {
             .await
     }
 
-    /// Stops and detaches the account's host while holding its slot, so no `ensure` or reattach interleaves.
-    pub async fn remove(&self, account_key: &str) -> Result<bool, PoolError> {
+    async fn remove_matching(
+        &self,
+        account_key: &str,
+        control_channel_uri: Option<&str>,
+    ) -> Result<bool, PoolError> {
         let Some(slot) = self.slots.lock().get(account_key).cloned() else {
             return Ok(false);
         };
         let mut current = slot.lock.lock().await;
-        let Some(instance) = current.as_ref() else {
+        let Some(instance) = current.as_ref().filter(|instance| {
+            control_channel_uri.is_none_or(|uri| instance.control_channel_uri == uri)
+        }) else {
             return Ok(false);
         };
         self.launcher.stop(&instance.handle).await?;
         *current = None;
         Ok(true)
+    }
+
+    /// Stops and detaches the account's host while holding its slot, so no `ensure` or reattach interleaves.
+    pub async fn remove(&self, account_key: &str) -> Result<bool, PoolError> {
+        self.remove_matching(account_key, None).await
+    }
+
+    /// Stops and detaches the account's host only if its control channel matches `control_channel_uri`.
+    pub async fn remove_if_uri(
+        &self,
+        account_key: &str,
+        control_channel_uri: &str,
+    ) -> Result<bool, PoolError> {
+        self.remove_matching(account_key, Some(control_channel_uri))
+            .await
     }
 
     pub fn restarts(&self, account_key: &str) -> u32 {
@@ -1096,6 +1116,55 @@ mod tests {
         assert_ne!(fresh.control_channel_uri, host.control_channel_uri);
         assert_eq!(supervisor.restarts("acct"), 0);
         assert_eq!(supervisor.remove("nobody").await, Ok(false));
+    }
+
+    #[tokio::test]
+    async fn remove_if_uri_stops_matching_host_and_preserves_newer_host() {
+        let world = Arc::default();
+        let supervisor = supervisor(&world);
+        let old = supervisor.ensure("acct").await.unwrap();
+        assert_eq!(
+            supervisor
+                .remove_if_uri("acct", "uds:///run/acct/other.sock")
+                .await,
+            Ok(false)
+        );
+        assert_eq!(
+            supervisor
+                .remove_if_uri("nobody", &old.control_channel_uri)
+                .await,
+            Ok(false)
+        );
+        assert!(old.handle.alive.load(Ordering::SeqCst));
+        assert_eq!(supervisor.launcher().stops.load(Ordering::SeqCst), 0);
+
+        assert_eq!(
+            supervisor
+                .remove_if_uri("acct", &old.control_channel_uri)
+                .await,
+            Ok(true)
+        );
+        assert!(!old.handle.alive.load(Ordering::SeqCst));
+        assert_eq!(supervisor.launcher().stops.load(Ordering::SeqCst), 1);
+
+        let newer = supervisor.ensure("acct").await.unwrap();
+        assert_ne!(newer.control_channel_uri, old.control_channel_uri);
+        assert_eq!(
+            supervisor
+                .remove_if_uri("acct", &old.control_channel_uri)
+                .await,
+            Ok(false)
+        );
+        assert!(newer.handle.alive.load(Ordering::SeqCst));
+        assert_eq!(supervisor.launcher().stops.load(Ordering::SeqCst), 1);
+        assert!(Arc::ptr_eq(&supervisor.ensure("acct").await.unwrap(), &newer));
+        assert_eq!(
+            supervisor
+                .remove_if_uri("acct", &newer.control_channel_uri)
+                .await,
+            Ok(true)
+        );
+        assert!(!newer.handle.alive.load(Ordering::SeqCst));
     }
 
     #[tokio::test(flavor = "current_thread")]

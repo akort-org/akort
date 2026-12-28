@@ -1396,6 +1396,7 @@ impl OpenCodeLauncher {
     fn acquire_oauth_lease(
         &self,
         slot_key: &str,
+        instance_id: &str,
         account_home: Option<&Path>,
         runtime_home: &Path,
     ) -> Result<Option<oauth_lease::OAuthLease>, PoolError> {
@@ -1409,7 +1410,13 @@ impl OpenCodeLauncher {
             return Ok(None);
         }
         self.oauth_leases
-            .acquire(self.backend.as_ref(), slot_key, acct_home, runtime_home)
+            .acquire(
+                self.backend.as_ref(),
+                slot_key,
+                instance_id,
+                acct_home,
+                runtime_home,
+            )
             .map(Some)
     }
 
@@ -1516,8 +1523,12 @@ impl OpenCodeLauncher {
                 instance_id,
             )?;
             shared_cleanup = external_cleanup.clone();
-            pending_lease =
-                self.acquire_oauth_lease(account_key, account_home.as_deref(), &runtime_home)?;
+            pending_lease = self.acquire_oauth_lease(
+                account_key,
+                instance_id,
+                account_home.as_deref(),
+                &runtime_home,
+            )?;
             home::seed_runtime_credentials(account_home.as_deref(), &runtime_home)?;
             let port = free_port()?;
             let endpoint = Endpoint::Tcp(format!("http://127.0.0.1:{port}"));
@@ -1575,6 +1586,7 @@ impl OpenCodeLauncher {
         let staged = async {
             pending_lease = self.acquire_oauth_lease(
                 &slot_key,
+                instance_id,
                 agent.account_home.as_deref(),
                 &agent.runtime_home,
             )?;
@@ -1776,16 +1788,12 @@ fn cleanup_host_instance(
 }
 
 fn binding_matches_launch(stored: &StoredBinding, uri: &str, launch: &SessionLaunch) -> bool {
-    if stored.control_channel_uri.as_deref() != Some(uri) {
-        return false;
-    }
-    if stored.session_bind_token == launch.session_bind_token {
-        return stored
+    stored.control_channel_uri.as_deref() == Some(uri)
+        && stored.session_bind_token == launch.session_bind_token
+        && stored
             .external_session_id
             .as_deref()
-            .is_none_or(|id| id == launch.external_session_id);
-    }
-    stored.external_session_id.as_deref() == Some(launch.external_session_id.as_str())
+            .is_none_or(|id| id == launch.external_session_id)
 }
 
 impl HostLauncher for OpenCodeLauncher {
@@ -1854,9 +1862,12 @@ impl HostLauncher for OpenCodeLauncher {
             }
             self.identify(&mut host).await?;
             if let (Some(acct_home), Some(rt_home)) = (&record.account_home, &record.runtime_home) {
-                host.oauth_lease = self
-                    .oauth_leases
-                    .lease_for_reattached(acct_home, rt_home, &host.pid)?;
+                host.oauth_lease = self.oauth_leases.lease_for_reattached(
+                    acct_home,
+                    rt_home,
+                    &instance_id,
+                    &host.pid,
+                )?;
             }
             Ok(Arc::new(host))
         })
@@ -2383,6 +2394,15 @@ impl Shared {
     }
 }
 
+struct DetachedHost<'a> {
+    uri: &'a str,
+    endpoint: Endpoint,
+    instance_id: String,
+    dir: PathBuf,
+    record: HostRecord,
+    host_slot: String,
+}
+
 pub struct OpenCodeServe {
     supervisor: SharedHostSupervisor<OpenCodeLauncher>,
     shared: Arc<Shared>,
@@ -2475,64 +2495,57 @@ impl OpenCodeServe {
         self.shared.live_streams.lock().remove(uri);
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn finish_stopped_detached_oauth(
         &self,
-        uri: &str,
-        endpoint: &Endpoint,
-        dir: &Path,
-        record: &HostRecord,
-        host_slot: &str,
+        host: &DetachedHost<'_>,
         rt_home: &Path,
         lease: &oauth_lease::OAuthLease,
     ) -> Result<(), PoolError> {
-        let has_other_slot_session = self
-            .shared
-            .sessions
-            .lock()
-            .values()
-            .any(|other| other.host_slot == host_slot && other.host.control_channel_uri != uri);
-        let removed = !has_other_slot_session && self.supervisor.remove(host_slot).await?;
+        let removed = self
+            .supervisor
+            .remove_if_uri(&host.host_slot, host.uri)
+            .await?;
         if !removed {
             let outcome = self.launcher().oauth_leases.release_after_stop(lease)?;
-            let socket_dir = match endpoint {
+            let socket_dir = match &host.endpoint {
                 Endpoint::Unix(sock) => sock.parent(),
                 Endpoint::Tcp(_) => None,
             };
-            let shared_rt = record
+            let shared_rt = host
+                .record
                 .agent_id
                 .is_none()
                 .then_some(rt_home)
-                .filter(|rt| !rt.starts_with(dir));
+                .filter(|rt| !rt.starts_with(&host.dir));
             let preserve_rt = (outcome == oauth_lease::WriteBackOutcome::DeferredReloginActive)
                 .then_some(rt_home);
-            let _ = cleanup_host_instance(dir, socket_dir, shared_rt, preserve_rt);
+            let _ = cleanup_host_instance(&host.dir, socket_dir, shared_rt, preserve_rt);
         }
-        self.drop_stream(uri);
+        self.drop_stream(host.uri);
         Ok(())
     }
 
     /// Completes detached unbind and OAuth write-back directly when durable records prove the host already exited.
     async fn try_terminate_exited_detached(
         &self,
-        uri: &str,
-        endpoint: &Endpoint,
-        dir: &Path,
-        record: &HostRecord,
-        host_slot: &str,
+        host: &DetachedHost<'_>,
         launch: &SessionLaunch,
     ) -> Result<Option<TerminateOutcome>, PoolError> {
         let launcher = self.launcher();
-        if !launcher.has_matching_binding(dir, uri, launch)? {
+        if !launcher.has_matching_binding(&host.dir, host.uri, launch)? {
             return Ok(None);
         }
-        let oauth_record = match (&record.account_home, &record.runtime_home) {
-            (Some(acct_home), Some(rt_home)) => launcher
-                .oauth_leases
-                .lease_record_for_runtime(acct_home, rt_home, record.launcher.as_ref())?,
+        let oauth_record = match (&host.record.account_home, &host.record.runtime_home) {
+            (Some(acct_home), Some(rt_home)) => launcher.oauth_leases.lease_record_for_runtime(
+                acct_home,
+                rt_home,
+                &host.instance_id,
+                host.record.launcher.as_ref(),
+            )?,
             _ => None,
         };
-        let pid = record
+        let pid = host
+            .record
             .launcher
             .as_ref()
             .or_else(|| oauth_record.as_ref().and_then(|(_, pid)| pid.as_ref()));
@@ -2542,7 +2555,8 @@ impl OpenCodeServe {
         if !matches!(launcher.backend.liveness(pid), Liveness::Exited | Liveness::Reused) {
             return Ok(None);
         }
-        let Some(has_active_bindings) = launcher.mark_binding_unbound_in_dir(dir, uri, launch)?
+        let Some(has_active_bindings) =
+            launcher.mark_binding_unbound_in_dir(&host.dir, host.uri, launch)?
         else {
             return Ok(None);
         };
@@ -2551,32 +2565,27 @@ impl OpenCodeServe {
             .sessions
             .lock()
             .values()
-            .any(|other| other.host.control_channel_uri == uri);
+            .any(|other| other.host.control_channel_uri == host.uri);
         if !has_in_memory && !has_active_bindings {
-            if let (Some(_), Some(rt_home), Some((lease, _))) =
-                (&record.account_home, &record.runtime_home, oauth_record)
-            {
-                self.finish_stopped_detached_oauth(
-                    uri, endpoint, dir, record, host_slot, rt_home, &lease,
-                )
-                .await?;
+            if let (Some(_), Some(rt_home), Some((lease, _))) = (
+                &host.record.account_home,
+                &host.record.runtime_home,
+                oauth_record,
+            ) {
+                self.finish_stopped_detached_oauth(host, rt_home, &lease)
+                    .await?;
             } else {
-                self.drop_stream(uri);
+                self.drop_stream(host.uri);
             }
         }
         Ok(Some(TerminateOutcome::NotRunning))
     }
 
     /// Stops and releases an OAuth-leased host after detached unbind when no active sessions or bindings remain.
-    async fn release_detached_oauth_host(
-        &self,
-        uri: &str,
-        endpoint: &Endpoint,
-        dir: &Path,
-        record: &HostRecord,
-        host_slot: &str,
-    ) -> Result<(), PoolError> {
-        let (Some(acct_home), Some(rt_home)) = (&record.account_home, &record.runtime_home) else {
+    async fn release_detached_oauth_host(&self, host: &DetachedHost<'_>) -> Result<(), PoolError> {
+        let (Some(acct_home), Some(rt_home)) =
+            (&host.record.account_home, &host.record.runtime_home)
+        else {
             return Ok(());
         };
         let has_in_memory = self
@@ -2584,17 +2593,21 @@ impl OpenCodeServe {
             .sessions
             .lock()
             .values()
-            .any(|other| other.host.control_channel_uri == uri);
-        if has_in_memory || self.launcher().has_active_bindings(dir)? {
+            .any(|other| other.host.control_channel_uri == host.uri);
+        if has_in_memory || self.launcher().has_active_bindings(&host.dir)? {
             return Ok(());
         }
-        match self.launcher().connect(uri).await {
+        match self.launcher().connect(host.uri).await {
             Ok(handle) => {
                 if handle.oauth_lease.is_some() {
-                    if !self.supervisor.remove(host_slot).await? {
+                    if !self
+                        .supervisor
+                        .remove_if_uri(&host.host_slot, host.uri)
+                        .await?
+                    {
                         self.launcher().stop(&handle).await?;
                     }
-                    self.drop_stream(uri);
+                    self.drop_stream(host.uri);
                 }
                 Ok(())
             }
@@ -2602,11 +2615,17 @@ impl OpenCodeServe {
                 let Some((lease, lease_pid)) = self
                     .launcher()
                     .oauth_leases
-                    .lease_record_for_runtime(acct_home, rt_home, record.launcher.as_ref())?
+                    .lease_record_for_runtime(
+                        acct_home,
+                        rt_home,
+                        &host.instance_id,
+                        host.record.launcher.as_ref(),
+                    )?
                 else {
                     return Ok(());
                 };
-                let pid = record
+                let pid = host
+                    .record
                     .launcher
                     .as_ref()
                     .or(lease_pid.as_ref())
@@ -2625,10 +2644,8 @@ impl OpenCodeServe {
                         )));
                     }
                 }
-                self.finish_stopped_detached_oauth(
-                    uri, endpoint, dir, record, host_slot, rt_home, &lease,
-                )
-                .await
+                self.finish_stopped_detached_oauth(host, rt_home, &lease)
+                    .await
             }
         }
     }
@@ -3055,36 +3072,44 @@ impl RuntimeAdapter for OpenCodeServe {
                 .get(&launch.external_session_id)
                 .cloned();
             let Some(slot) = maybe_slot else {
-                let parsed = launch
+                let meta = launch
                     .control_channel_uri
                     .as_deref()
-                    .and_then(|uri| parse_host_uri(uri).map(|(ep, id)| (uri, ep, id)));
-                let meta = parsed.and_then(|(uri, ep, id)| {
-                    let dir = self.launcher().config.state_dir.join(&id);
-                    read_record(&dir)
-                        .ok()
-                        .filter(|record| record.control_channel_uri == uri)
-                        .map(|record| {
-                            let host_slot = self.host_slot_for_record(&record);
-                            (uri, ep, dir, record, host_slot)
-                        })
-                });
-                let slot_lock = meta.as_ref().map(|(_, _, _, _, s)| self.slot_lock(s));
+                    .and_then(|uri| {
+                        parse_host_uri(uri).map(|(endpoint, instance_id)| (uri, endpoint, instance_id))
+                    })
+                    .and_then(|(uri, endpoint, instance_id)| {
+                        let dir = self.launcher().config.state_dir.join(&instance_id);
+                        read_record(&dir)
+                            .ok()
+                            .filter(|record| record.control_channel_uri == uri)
+                            .map(|record| {
+                                let host_slot = self.host_slot_for_record(&record);
+                                DetachedHost {
+                                    uri,
+                                    endpoint,
+                                    instance_id,
+                                    dir,
+                                    record,
+                                    host_slot,
+                                }
+                            })
+                    });
+                let slot_lock = meta.as_ref().map(|host| self.slot_lock(&host.host_slot));
                 let _guard = match &slot_lock {
                     Some(lock) => Some(lock.lock().await),
                     None => None,
                 };
-                if let Some((uri, endpoint, dir, record, host_slot)) = &meta
+                if let Some(host) = &meta
                     && let Some(outcome) = self
-                        .try_terminate_exited_detached(uri, endpoint, dir, record, host_slot, launch)
+                        .try_terminate_exited_detached(host, launch)
                         .await?
                 {
                     return Ok(outcome);
                 }
                 let outcome = terminate_detached(&self.supervisor, launch, "opencode").await?;
-                if let Some((uri, endpoint, dir, record, host_slot)) = meta {
-                    self.release_detached_oauth_host(uri, &endpoint, &dir, &record, &host_slot)
-                        .await?;
+                if let Some(host) = meta {
+                    self.release_detached_oauth_host(&host).await?;
                 }
                 return Ok(outcome);
             };
@@ -3119,7 +3144,11 @@ impl RuntimeAdapter for OpenCodeServe {
                 && !has_other_sessions
                 && !self.launcher().has_active_bindings(&slot.host.handle.dir)?;
             if release_oauth_host {
-                if !self.supervisor.remove(&slot.host_slot).await? {
+                if !self
+                    .supervisor
+                    .remove_if_uri(&slot.host_slot, &slot.host.control_channel_uri)
+                    .await?
+                {
                     self.launcher().stop(&slot.host.handle).await?;
                 }
                 self.drop_stream(&slot.host.control_channel_uri);

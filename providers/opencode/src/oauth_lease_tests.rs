@@ -6,7 +6,7 @@ use akort_daemon_routing::routing::accounts::{
     LocalLoginOutcome, LocalLoginStatus, claim_login, end_login,
 };
 use akort_providers::pool::{
-    PoolError, ReattachRefused, RuntimeAdapter, SessionBinding, TerminateOutcome,
+    PoolError, ReattachRefused, RuntimeAdapter, SessionBinding, SessionLaunch, TerminateOutcome,
 };
 use akort_providers::shared_host::HostLauncher;
 use serde_json::json;
@@ -17,7 +17,11 @@ use crate::home_tests::{
     write_auth, write_opencode_db_cred,
 };
 use crate::oauth_lease::{OAuthLeaseTable, OAuthOwnerRecord};
-use crate::{HostPid, OpenCodeServe, PASSWORD_FILE, ServeBackend, create_private_dir, write_durably};
+use crate::{
+    BINDINGS_FILE, HOST_ISOLATION_VERSION, HostPid, HostRecord, OpenCodeServe, PASSWORD_FILE,
+    ServeBackend, StoredBinding, binding_matches_launch, create_private_dir, write_durably,
+    write_record,
+};
 
 struct LoginGuard {
     dir_key: PathBuf,
@@ -171,6 +175,7 @@ async fn oauth_takeover_refuses_unknown_liveness_pidless_and_upgrades_dead_v1_re
         runtime_home: env.root.join("rt"),
         pid: None,
         account_auth_sha256: Some([0; 32]),
+        host_instance_id: Some("inst-pidless".into()),
     };
     write_durably(&owners_dir, &format!("{key}.json"), &serde_json::to_vec(&pidless).unwrap()).unwrap();
     assert!(matches!(adapter.prepare(&session_key("agent-2", "acct-guard"), &spec).await, Err(PoolError::LaunchRefused(_))));
@@ -267,7 +272,7 @@ async fn oauth_reattach_fails_closed_when_lease_file_is_corrupt() {
 
     let table = OAuthLeaseTable::new(&env.state.join("opencode"));
     let rt = prepare_agent_runtime_home(&env.state, "agent-1", "acct-corrupt", &[]).unwrap();
-    assert!(table.lease_for_reattached(&oauth_home, &rt, &HostPid { pid: 1, start_identity: "x".into() }).is_err());
+    assert!(table.lease_for_reattached(&oauth_home, &rt, "inst-corrupt", &HostPid { pid: 1, start_identity: "x".into() }).is_err());
 
     let restarted = OpenCodeServe::with_backend(env.cfg(BTreeMap::new()), backend);
     assert_eq!(restarted.reattach(&key, &binding).await.unwrap_err(), ReattachRefused::Mismatch);
@@ -374,6 +379,7 @@ async fn clear_dead_legacy_lease_refuses_to_unlink_v2_lease() {
         runtime_home: rt_home.clone(),
         pid: Some(pid.clone()),
         account_auth_sha256: Some([7; 32]),
+        host_instance_id: Some("inst-v2".into()),
     };
     write_durably(&owners_dir, &lease_file, &serde_json::to_vec(&v2).unwrap()).unwrap();
     table.clear_dead_legacy_lease_for_account(&oauth_home, Some(&rt_home), Some(&pid));
@@ -386,8 +392,106 @@ async fn clear_dead_legacy_lease_refuses_to_unlink_v2_lease() {
     assert!(owners_dir.join(&lease_file).exists());
 
     // True legacy v1 record (empty lease_id, no sha256) matching runtime_home and pid IS cleared.
-    let v1 = OAuthOwnerRecord { lease_id: String::new(), account_auth_sha256: None, ..v2 };
+    let v1 = OAuthOwnerRecord { lease_id: String::new(), account_auth_sha256: None, host_instance_id: None, ..v2 };
     write_durably(&owners_dir, &lease_file, &serde_json::to_vec(&v1).unwrap()).unwrap();
     table.clear_dead_legacy_lease_for_account(&oauth_home, Some(&rt_home), Some(&pid));
     assert!(!owners_dir.join(&lease_file).exists());
+}
+
+#[tokio::test]
+async fn oauth_detached_exit_proof_rejects_other_instance_lease() {
+    let env = TestEnv::new("opencode-oauth-xinst");
+    let oauth_home = env.register_auth("acct-xinst", br#"{"opencode":{"type":"oauth","access":"a1","refresh":"r1","expires":1000}}"#).await;
+    let rt_home = prepare_agent_runtime_home(&env.state, "agent-1", "acct-xinst", &[]).unwrap();
+    write_auth(&rt_home, br#"{"opencode":{"type":"oauth","access":"a2","refresh":"r2","expires":2000}}"#);
+
+    let opencode_dir = env.state.join("opencode");
+    let old_dir = opencode_dir.join("inst-old");
+    create_private_dir(&old_dir).unwrap();
+    let old_uri = "http://127.0.0.1:49991#inst-old";
+    write_record(&old_dir, &HostRecord {
+        control_channel_uri: old_uri.into(), account_key: "acct-xinst".into(), agent_id: Some("agent-1".into()),
+        worktree: None, launcher: None, isolation_version: HOST_ISOLATION_VERSION,
+        runtime_home: Some(rt_home.clone()), account_home: Some(oauth_home.clone()),
+    }).unwrap();
+    let stored = StoredBinding {
+        control_channel_uri: Some(old_uri.into()), session_bind_token: "bind-old".into(),
+        resume_attempt_id: "att-1".into(), session_gen: 1, external_session_id: Some("ses-old".into()), unbound: false,
+    };
+    write_durably(&old_dir, BINDINGS_FILE, &serde_json::to_vec(&[stored]).unwrap()).unwrap();
+
+    let owners_dir = opencode_dir.join("oauth-owners");
+    create_private_dir(&owners_dir).unwrap();
+    let lease_file = format!("{}.json", OAuthLeaseTable::lease_key(&oauth_home));
+    let newer_dead = OAuthOwnerRecord {
+        lease_id: "lease-new".into(), slot: "acct-xinst\0agent-1".into(), runtime_home: rt_home.clone(),
+        pid: Some(HostPid { pid: 99_001, start_identity: "mock:99001".into() }),
+        account_auth_sha256: Some([3; 32]), host_instance_id: Some("inst-new".into()),
+    };
+    write_durably(&owners_dir, &lease_file, &serde_json::to_vec(&newer_dead).unwrap()).unwrap();
+
+    let table = OAuthLeaseTable::new(&opencode_dir);
+    assert!(table.lease_record_for_runtime(&oauth_home, &rt_home, "inst-old", None).unwrap().is_none());
+    assert!(table.lease_record_for_runtime(&oauth_home, &rt_home, "inst-new", None).unwrap().is_some());
+
+    let adapter = OpenCodeServe::with_backend(env.cfg(BTreeMap::new()), Arc::new(LiveMockBackend::new()));
+    let launch = SessionLaunch {
+        pid: None, start_identity: None, external_session_id: "ses-old".into(),
+        control_channel_uri: Some(old_uri.into()), session_bind_token: "bind-old".into(), process_group_token: None,
+    };
+    assert!(matches!(adapter.terminate(&launch).await, Err(PoolError::BindingMismatch(_))));
+    assert!(owners_dir.join(&lease_file).exists());
+    assert_eq!(read_auth(&oauth_home)["opencode"]["refresh"], "r1");
+}
+
+#[tokio::test]
+async fn oauth_detached_terminate_preserves_newer_host_in_same_slot() {
+    let env = TestEnv::new("opencode-oauth-slot-evict");
+    let oauth_home = env.register_auth("acct-evict", br#"{"opencode":{"type":"oauth","access":"a1","refresh":"r1","expires":1000}}"#).await;
+    let backend = Arc::new(LiveMockBackend::new());
+    let adapter1 = OpenCodeServe::with_backend(env.cfg(BTreeMap::new()), backend.clone());
+    let key = session_key("agent-1", "acct-evict");
+    let spec = env.spec();
+
+    let l1 = launch_session(&adapter1, &key, &spec).await.unwrap();
+    let uri1 = l1.control_channel_uri.as_deref().unwrap();
+    let host1 = adapter1.supervisor().launcher().connect(uri1).await.unwrap();
+    let lease_path = env.state.join("opencode/oauth-owners").join(format!("{}.json", OAuthLeaseTable::lease_key(&oauth_home)));
+    let lease1_bytes = std::fs::read(&lease_path).unwrap();
+    std::fs::remove_file(&lease_path).unwrap();
+
+    // Cache a newer host in adapter2's supervisor slot, then restore host1's lease and detached-terminate l1.
+    let adapter2 = OpenCodeServe::with_backend(env.cfg(BTreeMap::new()), backend.clone());
+    let uri2 = adapter2.prepare(&key, &spec).await.unwrap().control_channel_uri.unwrap();
+    assert_ne!(uri1, uri2);
+    let host2 = adapter2.supervisor().launcher().connect(&uri2).await.unwrap();
+    std::fs::write(&lease_path, &lease1_bytes).unwrap();
+
+    assert_eq!(adapter2.terminate(&l1).await.unwrap(), TerminateOutcome::NotRunning);
+    assert!(!backend.is_alive(&host1.pid));
+    assert!(backend.is_alive(&host2.pid));
+    assert_eq!(adapter2.prepare(&key, &spec).await.unwrap().control_channel_uri.as_deref(), Some(uri2.as_str()));
+}
+
+#[tokio::test]
+async fn binding_matches_launch_requires_matching_session_bind_token() {
+    let uri = "http://127.0.0.1:49992#inst-tok";
+    let stored = StoredBinding {
+        control_channel_uri: Some(uri.into()), session_bind_token: "bind-real".into(),
+        resume_attempt_id: "att-1".into(), session_gen: 1, external_session_id: Some("ses-1".into()), unbound: false,
+    };
+    let matching = SessionLaunch {
+        pid: None, start_identity: None, external_session_id: "ses-1".into(),
+        control_channel_uri: Some(uri.into()), session_bind_token: "bind-real".into(), process_group_token: None,
+    };
+    let wrong_token = SessionLaunch { session_bind_token: "bind-other".into(), ..matching.clone() };
+    let wrong_session = SessionLaunch { external_session_id: "ses-2".into(), ..matching.clone() };
+    assert!(binding_matches_launch(&stored, uri, &matching));
+    assert!(!binding_matches_launch(&stored, uri, &wrong_token));
+    assert!(!binding_matches_launch(&stored, uri, &wrong_session));
+    assert!(!binding_matches_launch(&stored, "http://127.0.0.1:49992#other", &matching));
+
+    let unconfirmed = StoredBinding { external_session_id: None, ..stored };
+    assert!(binding_matches_launch(&unconfirmed, uri, &matching));
+    assert!(!binding_matches_launch(&unconfirmed, uri, &wrong_token));
 }
