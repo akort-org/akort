@@ -83,47 +83,65 @@ def _kill_group(proc: subprocess.Popen[bytes]) -> None:
         proc.kill()
 
 
+class _GroupGuard:
+    """Turns SIGTERM into SystemExit, held back until the spawned process is known and can be killed."""
+
+    def __init__(self) -> None:
+        self._armed = False
+        self._pending: int | None = None
+
+    def on_signal(self, signum: int, _frame: Any) -> None:
+        self._pending = signum
+        if self._armed:
+            raise SystemExit(128 + signum)
+
+    def arm(self) -> None:
+        self._armed = True
+        self.raise_pending()
+
+    def raise_pending(self) -> None:
+        if self._pending is not None:
+            raise SystemExit(128 + self._pending)
+
+
 @contextmanager
-def _sigterm_as_exit() -> Iterator[None]:
-    """Turn SIGTERM into SystemExit, so cleanup of a detached child runs when the harness is cancelled."""
+def _guard_sigterm() -> Iterator[_GroupGuard]:
+    guard = _GroupGuard()
     if threading.current_thread() is not threading.main_thread():
-        yield
+        yield guard
         return
-
-    def _exit(signum: int, _frame: Any) -> None:
-        raise SystemExit(128 + signum)
-
-    previous = signal.signal(signal.SIGTERM, _exit)
+    previous = signal.signal(signal.SIGTERM, guard.on_signal)
     try:
-        yield
+        yield guard
     finally:
         signal.signal(signal.SIGTERM, signal.SIG_DFL if previous is None else previous)
 
 
 def run_bounded(cmd: Sequence[str], timeout_secs: float) -> subprocess.CompletedProcess[str]:
     """Run a command in its own process group; a timeout or SIGTERM ends the whole group."""
-    with _sigterm_as_exit():
-        return _run_group(cmd, timeout_secs)
-
-
-def _run_group(cmd: Sequence[str], timeout_secs: float) -> subprocess.CompletedProcess[str]:
-    proc = subprocess.Popen(
-        list(cmd),
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        start_new_session=True,
-    )
-    with proc:
+    with _guard_sigterm() as guard:
         try:
-            out, err = proc.communicate(timeout=timeout_secs)
-        except BaseException:
-            _kill_group(proc)
-            try:
-                proc.communicate(timeout=_KILL_DRAIN_SECS)
-            except subprocess.TimeoutExpired:
-                for stream in (proc.stdout, proc.stderr):
-                    if stream is not None:
-                        stream.close()
+            proc = subprocess.Popen(
+                list(cmd),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                start_new_session=True,
+            )
+        except OSError:
+            guard.raise_pending()
             raise
+        with proc:
+            try:
+                guard.arm()
+                out, err = proc.communicate(timeout=timeout_secs)
+            except BaseException:
+                _kill_group(proc)
+                try:
+                    proc.communicate(timeout=_KILL_DRAIN_SECS)
+                except subprocess.TimeoutExpired:
+                    for stream in (proc.stdout, proc.stderr):
+                        if stream is not None:
+                            stream.close()
+                raise
     return subprocess.CompletedProcess(list(cmd), proc.returncode, _decode_stream(out), _decode_stream(err))

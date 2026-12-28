@@ -293,7 +293,7 @@ def _wrap_stage_error(
 
 def _warn_legacy_aliases(screen_id: str, rel: str) -> None:
     print(
-        f"WARNING: screen '{screen_id}': akort-design rejected the .akd extension in {rel}; "
+        f"WARNING: screen '{screen_id}': akort-design rejected an .akd file used by {rel}; "
         "retrying on a staged copy with .akdesign names. Rename the files to .akdesign.",
         file=sys.stderr,
     )

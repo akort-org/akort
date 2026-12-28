@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import select
 import signal
 import subprocess
 import sys
@@ -17,7 +18,7 @@ _SCRIPTS_DIR = str(Path(__file__).resolve().parents[1])
 if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
 
-from design_parity import engines, source_check, tool_version  # noqa: E402
+from design_parity import engines, source_check, tool_process, tool_version  # noqa: E402
 from design_parity.manifest import load_manifest  # noqa: E402
 from design_parity.test_akort_design import (  # noqa: E402
     _make_exec,
@@ -204,15 +205,39 @@ class VersionGateTests(_Fixture):
         tool = _make_exec(self.tmp / "slow", f"#!/bin/sh\nexec 3>'{fifo}'\necho up >&3\nsleep 60\n")
         code = f"from design_parity.tool_process import run_bounded; run_bounded([{str(tool)!r}], 60)"
         harness = subprocess.Popen([sys.executable, "-c", code], cwd=_SCRIPTS_DIR)
-        self.addCleanup(harness.wait)
+        self.addCleanup(harness.wait, timeout=10)
         self.addCleanup(harness.kill)
-        with fifo.open(encoding="utf-8") as pipe:
-            self.assertEqual(pipe.readline(), "up\n")
-            started = time.monotonic()
-            harness.send_signal(signal.SIGTERM)
-            self.assertEqual(harness.wait(timeout=10), 128 + signal.SIGTERM)
-            self.assertEqual(pipe.read(), "")
-        self.assertLess(time.monotonic() - started, 10.0)
+        reader = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
+        self.addCleanup(os.close, reader)
+
+        def read() -> bytes:
+            self.assertTrue(select.select([reader], [], [], 10)[0], "the tool neither wrote nor closed the pipe")
+            return os.read(reader, 16)
+
+        self.assertEqual(read(), b"up\n")
+        harness.send_signal(signal.SIGTERM)
+        self.assertEqual(harness.wait(timeout=10), 128 + signal.SIGTERM)
+        self.assertEqual(read(), b"")
+
+    def test_sigterm_while_spawning_ends_the_tool_and_restores_the_handler(self) -> None:
+        tool = _make_exec(self.tmp / "slow", "#!/bin/sh\nsleep 60\n")
+        previous = signal.getsignal(signal.SIGTERM)
+        spawned: list[subprocess.Popen[bytes]] = []
+        real_popen = subprocess.Popen
+
+        def popen_then_sigterm(*args: object, **kwargs: object) -> subprocess.Popen[bytes]:
+            spawned.append(real_popen(*args, **kwargs))
+            signal.raise_signal(signal.SIGTERM)
+            return spawned[0]
+
+        with (
+            mock.patch.object(tool_process.subprocess, "Popen", popen_then_sigterm),
+            self.assertRaises(SystemExit) as ctx,
+        ):
+            tool_process.run_bounded([str(tool)], 30)
+        self.assertEqual(ctx.exception.code, 128 + signal.SIGTERM)
+        self.assertEqual(spawned[0].returncode, -signal.SIGKILL)
+        self.assertIs(signal.getsignal(signal.SIGTERM), previous)
 
     def test_every_akort_design_export_path_enforces_the_minimum(self) -> None:
         openpencil = _make_stub_openpencil(self.tmp / "openpencil", self.log)

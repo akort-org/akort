@@ -157,10 +157,11 @@ jobs:
         with:
           path: ~/.akort-design-v${{ env.AKORT_DESIGN_VERSION }}
           key: ${{ steps.akort-design-cache.outputs.cache-primary-key }}
-      - name: Python design-parity tests
-        run: python3 -m unittest discover -s scripts/design_parity -p 'test_*.py'
+      # Before the unit tests, which also validate the workspace but write no report to upload.
       - name: Validate design workspace (check, lint, fmt)
         run: ./scripts/design-parity validate --json "$RUNNER_TEMP/validation-report.json"
+      - name: Python design-parity tests
+        run: python3 -m unittest discover -s scripts/design_parity -p 'test_*.py'
       - name: akort-gpui token parity test
         run: cargo test -p akort-gpui --test design_token_parity
       - name: Build akort-desktop

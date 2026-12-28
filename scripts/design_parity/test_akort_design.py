@@ -747,7 +747,7 @@ enabled = true
         self.assertTrue((self.out_dir / "main.ref.png").is_file())
         calls = _read_log(self.log)
         self.assertEqual(len(calls), 2)
-        self.assertIn("WARNING: screen 'main': akort-design rejected the .akd extension", stderr)
+        self.assertIn("WARNING: screen 'main': akort-design rejected an .akd file used by design/screens/main.akd", stderr)
         self.assertEqual(calls[0]["argv"][:4], ["--root", str(self.tmp.resolve() / "design"), "render", "screens/main.akd"])
         retry_argv = calls[1]["argv"]
         self.assertNotEqual(retry_argv[1], str(self.tmp.resolve() / "design"))
@@ -848,7 +848,7 @@ enabled = true
         self.assertEqual(rc, 0, stderr)
         calls = _read_log(self.log)
         self.assertEqual(len(calls), 3)
-        self.assertIn("rejected the .akd extension in design/tokens/dark.akd", stderr)
+        self.assertIn("rejected an .akd file used by design/tokens/dark.akd", stderr)
         self.assertEqual(calls[2]["argv"][calls[2]["argv"].index("--theme") + 1], "design/tokens/dark.akdesign")
         self.assertTrue(calls[2]["theme_exists"])
 
