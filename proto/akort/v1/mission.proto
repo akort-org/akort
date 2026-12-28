@@ -443,6 +443,55 @@ message RequestResolution {
   RequestAnswer answer = 4;
 }
 
+enum PromptSeverity {
+  PROMPT_SEVERITY_INFO = 0;
+  PROMPT_SEVERITY_WARNING = 1;
+  PROMPT_SEVERITY_ERROR = 2;
+  PROMPT_SEVERITY_ACTION_REQUIRED = 3;
+}
+
+enum PromptSurface {
+  PROMPT_SURFACE_NEEDS_YOU = 0;
+  PROMPT_SURFACE_BANNER = 1;
+  PROMPT_SURFACE_MODAL = 2;
+}
+
+enum PromptActionStyle {
+  PROMPT_ACTION_STYLE_PRIMARY = 0;
+  PROMPT_ACTION_STYLE_SECONDARY = 1;
+  PROMPT_ACTION_STYLE_DANGER = 2;
+  PROMPT_ACTION_STYLE_GHOST = 3;
+}
+
+message PromptDetail {
+  string label = 1;
+  string value = 2;
+  bool monospace = 3;
+}
+
+message PromptAction {
+  string action_id = 1;
+  string label = 2;
+  optional PromptActionStyle style = 3;
+  oneof behavior {
+    bool resolve = 4;
+    string navigate_route = 5;
+    string open_doc_url = 6;
+  }
+  bool keeps_open = 7;
+}
+
+message ActionPromptBody {
+  string dedup_key = 1;
+  string category = 2;
+  optional PromptSeverity severity = 3;
+  optional PromptSurface surface = 4;
+  string title = 5;
+  string body = 6;
+  repeated PromptDetail details = 7;
+  repeated PromptAction actions = 8;
+}
+
 message OwnerRequest {
   Ref ref = 1;
   string source_id = 2;
@@ -458,6 +507,7 @@ message OwnerRequest {
     FailedCiBody failed_ci = 11;
     ModelApprovalBody model_approval = 17;
     BrowserOriginApprovalBody browser_origin = 18;
+    ActionPromptBody action_prompt = 19;
   }
   RequestResolution resolution = 12;
   optional string source_mission_id = 13;

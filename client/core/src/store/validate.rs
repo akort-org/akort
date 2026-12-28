@@ -1,7 +1,7 @@
 use super::{
-    MAX_BROWSER_ORIGIN_REQUEST_ROW_BYTES, MAX_MODEL_APPROVAL_REQUEST_ROW_BYTES,
-    MAX_UPDATE_STATUS_ROW_BYTES, estimate_owner_request_row_bytes,
-    estimate_update_status_row_bytes,
+    MAX_ACTION_PROMPT_REQUEST_ROW_BYTES, MAX_BROWSER_ORIGIN_REQUEST_ROW_BYTES,
+    MAX_MODEL_APPROVAL_REQUEST_ROW_BYTES, MAX_UPDATE_STATUS_ROW_BYTES,
+    estimate_owner_request_row_bytes, estimate_update_status_row_bytes,
 };
 use crate::{ClientError, v1};
 
@@ -29,6 +29,10 @@ pub(super) fn check_owner_request(req: &v1::OwnerRequest) -> Result<(), ClientEr
             akort_proto::optional_enum::<v1::BrowserTool>("browser_origin.tool", body.tool)?;
             require_text("browser_origin.target_origin", &body.target_origin)?;
             MAX_BROWSER_ORIGIN_REQUEST_ROW_BYTES
+        }
+        Some(Body::ActionPrompt(prompt)) => {
+            akort_proto::validate_action_prompt_body(prompt)?;
+            MAX_ACTION_PROMPT_REQUEST_ROW_BYTES
         }
         _ => return Ok(()),
     };

@@ -23,6 +23,9 @@ pub use executor::{
 pub use origin::canonical_origin;
 pub use redact::REDACTED_VALUE;
 
+use crate::action_prompt::{
+    ActionPromptSpec, emit_or_reuse_action_prompt, is_denied_for_dedup_keys,
+};
 use crate::authz::ActorKind;
 use crate::daemon::{Actor, AkortDaemon};
 use crate::error::{DaemonError, Rejection, conflict_with, invalid, issue, not_found};
@@ -44,6 +47,10 @@ const COLUMNS: &str = "binding_id, actor, mission_id, profile_id, tab_id, frame_
 const ORIGIN_CHANGED_PREFIX: &str = "browser.origin_changed.";
 const APPROVAL_CONSUMED_PREFIX: &str = "browser.approval.consumed.";
 const REQUESTS_KIND: &str = "requests";
+const EXTENSION_MISSING_CATEGORY: &str = "browser.extension_missing";
+const NO_TAB_ATTACHED_CATEGORY: &str = "browser.no_tab_attached";
+const RETRY_ACTION: &str = "retry";
+const DENY_ACTION: &str = "deny";
 
 /// Tools that act on the page or run script: they pause behind `NeedsYou` for an external origin
 /// and are refused to read-only roles.
@@ -712,8 +719,8 @@ pub fn list_tab_bindings(
 struct ToolRequest {
     call_id: String,
     tool: v1::BrowserTool,
-    binding_id: String,
-    binding: v1::BrowserTabBinding,
+    /// `(binding_id, binding)`; only an agent's call may lack it, and the gate answers that with a prompt.
+    bound: Option<(String, v1::BrowserTabBinding)>,
     arguments: Map<String, Value>,
     target_origin: Option<String>,
 }
@@ -824,21 +831,28 @@ fn normalize_destination(
     }
 }
 
-fn parse_tool_request(request: v1::BrowserToolRequest) -> Result<ToolRequest, Status> {
-    let bad = |message: String| Status::invalid_argument(message);
-    if request.call_id.trim().is_empty() {
-        return Err(bad("call_id is required".into()));
+/// The validated binding and its id; `Ok(None)` when `optional` and the identity is absent or incomplete.
+fn parse_binding(
+    binding: Option<v1::BrowserTabBinding>,
+    optional: bool,
+) -> Result<Option<(String, v1::BrowserTabBinding)>, Status> {
+    let incomplete = |message: String| match optional {
+        true => Ok(None),
+        false => Err(Status::invalid_argument(message)),
+    };
+    let Some(mut binding) = binding else {
+        return incomplete("binding is required".into());
+    };
+    let missing = missing_identity(&binding);
+    if let Some(field) = missing
+        && !optional
+    {
+        return incomplete(format!("binding.{field} is required"));
     }
-    let tool = akort_proto::require_enum::<v1::BrowserTool>("tool", request.tool)
-        .map_err(|e| bad(e.to_string()))?;
-    let mut binding = request
-        .binding
-        .ok_or_else(|| bad("binding is required".into()))?;
-    if let Some(field) = missing_identity(&binding) {
-        return Err(bad(format!("binding.{field} is required")));
+    if !binding.origin.trim().is_empty() {
+        akort_proto::validate_browser_origin("binding.origin", &binding.origin)
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
     }
-    akort_proto::validate_browser_origin("binding.origin", &binding.origin)
-        .map_err(|e| bad(e.to_string()))?;
     akort_proto::optional_enum::<v1::BrowserTabAttachment>(
         "binding.attachment",
         binding.attachment,
@@ -849,14 +863,33 @@ fn parse_tool_request(request: v1::BrowserToolRequest) -> Result<ToolRequest, St
             binding.external_origin_approval,
         )
     })
-    .map_err(|e| bad(e.to_string()))?;
-    let binding_id = binding
+    .map_err(|e| Status::invalid_argument(e.to_string()))?;
+    if missing.is_some() {
+        return Ok(None);
+    }
+    let Some(binding_id) = binding
         .r#ref
         .as_ref()
         .map(|r| r.id.trim().to_owned())
         .filter(|id| !id.is_empty())
-        .ok_or_else(|| bad("binding.ref.id is required".into()))?;
+    else {
+        return incomplete("binding.ref.id is required".into());
+    };
     binding.origin = canonical_origin(&binding.origin);
+    Ok(Some((binding_id, binding)))
+}
+
+fn parse_tool_request(
+    request: v1::BrowserToolRequest,
+    binding_optional: bool,
+) -> Result<ToolRequest, Status> {
+    let bad = |message: String| Status::invalid_argument(message);
+    if request.call_id.trim().is_empty() {
+        return Err(bad("call_id is required".into()));
+    }
+    let tool = akort_proto::require_enum::<v1::BrowserTool>("tool", request.tool)
+        .map_err(|e| bad(e.to_string()))?;
+    let bound = parse_binding(request.binding, binding_optional)?;
     let mut arguments = match request.arguments_json.trim() {
         "" => Map::new(),
         raw => match serde_json::from_str::<Value>(raw) {
@@ -864,12 +897,14 @@ fn parse_tool_request(request: v1::BrowserToolRequest) -> Result<ToolRequest, St
             _ => return Err(bad("arguments_json must be a JSON object".into())),
         },
     };
-    let target_origin = normalize_destination(tool, &binding.origin, &mut arguments)?;
+    let target_origin = match &bound {
+        Some((_, binding)) => normalize_destination(tool, &binding.origin, &mut arguments)?,
+        None => None,
+    };
     Ok(ToolRequest {
         call_id: request.call_id,
         tool,
-        binding_id,
-        binding,
+        bound,
         arguments,
         target_origin,
     })
@@ -914,6 +949,174 @@ fn tool_error(code: &str, message: impl Into<String>) -> v1::browser_tool_respon
 enum Gate {
     Execute(v1::BrowserTabBinding),
     Answer(v1::browser_tool_response::Outcome),
+}
+
+/// The native messaging host name and where `native-manifests.mjs` installs it on this platform.
+fn native_host_setup_hint() -> String {
+    let (chrome, firefox) = if cfg!(windows) {
+        (
+            r"HKCU\Software\Google\Chrome\NativeMessagingHosts\dev.akort.browser_host",
+            r"HKCU\Software\Mozilla\NativeMessagingHosts\dev.akort.browser_host",
+        )
+    } else if cfg!(target_os = "macos") {
+        (
+            "~/Library/Application Support/Google/Chrome/NativeMessagingHosts/dev.akort.browser_host.json",
+            "~/Library/Application Support/Mozilla/NativeMessagingHosts/dev.akort.browser_host.json",
+        )
+    } else {
+        (
+            "~/.config/google-chrome/NativeMessagingHosts/dev.akort.browser_host.json",
+            "~/.mozilla/native-messaging-hosts/dev.akort.browser_host.json",
+        )
+    };
+    format!("dev.akort.browser_host\nChrome: {chrome}\nFirefox: {firefox}")
+}
+
+fn prompt_detail(label: &str, value: String) -> v1::PromptDetail {
+    v1::PromptDetail {
+        label: label.into(),
+        value,
+        monospace: true,
+    }
+}
+
+fn resolve_action(action_id: &str, label: &str, style: v1::PromptActionStyle) -> v1::PromptAction {
+    v1::PromptAction {
+        action_id: action_id.into(),
+        label: label.into(),
+        style: Some(style as i32),
+        behavior: Some(v1::prompt_action::Behavior::Resolve(true)),
+        keeps_open: false,
+    }
+}
+
+/// Owner prompts for one agent call, with host reachability sampled before the gate transaction.
+struct AgentPrompts {
+    source_id: String,
+    tool: String,
+    extension_key: String,
+    tab_key: String,
+    endpoint: String,
+    host_reachable: bool,
+    profile_reachable: bool,
+}
+
+impl AgentPrompts {
+    /// `None` for owner, device and bridge callers, which never raise a prompt.
+    fn for_call(daemon: &AkortDaemon, actor: &Actor, call: &ToolRequest) -> Option<Self> {
+        let ActorKind::Agent { mission_id, .. } = &actor.kind else {
+            return None;
+        };
+        let has_executor = executor::executor_for(daemon).is_some();
+        let endpoint = bridge_endpoint(daemon.state_dir()).unwrap_or_else(|error| {
+            tracing::warn!(%error, "browser bridge endpoint unresolved; the prompt shows the socket name");
+            BRIDGE_SOCKET_FILE.into()
+        });
+        Some(Self {
+            source_id: actor.principal.clone(),
+            tool: tool_wire_name(call.tool),
+            extension_key: format!("{EXTENSION_MISSING_CATEGORY}:{mission_id}"),
+            tab_key: format!("{NO_TAB_ATTACHED_CATEGORY}:{mission_id}"),
+            endpoint,
+            host_reachable: has_executor || bridge_hub::has_connected_host(daemon),
+            profile_reachable: has_executor
+                || call.bound.as_ref().is_some_and(|(_, binding)| {
+                    bridge_hub::has_connected_profile(daemon, &binding.profile_id)
+                }),
+        })
+    }
+
+    fn denied(&self, tx: &Tx) -> bool {
+        is_denied_for_dedup_keys(
+            tx,
+            &[self.extension_key.clone(), self.tab_key.clone()],
+            DENY_ACTION,
+        )
+    }
+
+    fn extension_missing(&self, tx: &mut Tx) -> Result<Gate, Rejection> {
+        use v1::PromptActionStyle as Style;
+        let setup = v1::PromptAction {
+            action_id: "setup_extension".into(),
+            label: "Set up extension".into(),
+            style: Some(Style::Primary as i32),
+            behavior: Some(v1::prompt_action::Behavior::NavigateRoute(
+                "settings:tools#browser".into(),
+            )),
+            keeps_open: true,
+        };
+        self.emit(
+            tx,
+            &self.extension_key,
+            EXTENSION_MISSING_CATEGORY,
+            "Browser extension isn't connected",
+            format!(
+                "An agent wants to run {}. Akort has no built-in browser: it uses your own Chrome or Firefox through the Akort extension. Install and connect the extension in Settings -> Tools, then click Retry.",
+                self.tool
+            ),
+            vec![
+                prompt_detail("Tool", self.tool.clone()),
+                prompt_detail("Bridge endpoint", self.endpoint.clone()),
+                prompt_detail("Native host", native_host_setup_hint()),
+            ],
+            vec![
+                setup,
+                resolve_action(RETRY_ACTION, "Retry", Style::Secondary),
+                resolve_action(DENY_ACTION, "Deny", Style::Danger),
+            ],
+        )
+    }
+
+    fn no_tab_attached(&self, tx: &mut Tx) -> Result<Gate, Rejection> {
+        use v1::PromptActionStyle as Style;
+        self.emit(
+            tx,
+            &self.tab_key,
+            NO_TAB_ATTACHED_CATEGORY,
+            "No browser tab attached",
+            format!(
+                "An agent wants to run {}, but it has no attached tab. Open the Akort extension popup in your browser, attach a tab, then click Retry.",
+                self.tool
+            ),
+            vec![prompt_detail("Tool", self.tool.clone())],
+            vec![
+                resolve_action(RETRY_ACTION, "Retry", Style::Primary),
+                resolve_action(DENY_ACTION, "Deny", Style::Ghost),
+            ],
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit(
+        &self,
+        tx: &mut Tx,
+        dedup_key: &str,
+        category: &str,
+        title: &str,
+        body: String,
+        details: Vec<v1::PromptDetail>,
+        actions: Vec<v1::PromptAction>,
+    ) -> Result<Gate, Rejection> {
+        let reference = emit_or_reuse_action_prompt(
+            tx,
+            ActionPromptSpec {
+                dedup_key: dedup_key.into(),
+                category: category.into(),
+                severity: v1::PromptSeverity::ActionRequired,
+                surface: v1::PromptSurface::NeedsYou,
+                title: title.into(),
+                body,
+                details,
+                actions,
+                blocking: true,
+                source_id: self.source_id.clone(),
+                origin: v1::RequestOrigin::OwnerEscalation,
+            },
+        )?;
+        Ok(Gate::Answer(
+            v1::browser_tool_response::Outcome::ApprovalRequest(reference),
+        ))
+    }
 }
 
 enum OriginVerdict {
@@ -1073,7 +1276,12 @@ fn request_origin_approval(
 
 /// Caller credential, role, stored-row ownership and the identity tuple are all checked before
 /// anything is written; only a call that passes them may revoke on an origin change.
-fn gate(tx: &mut Tx, actor: &Actor, call: &ToolRequest) -> Result<Result<Gate, Status>, Rejection> {
+fn gate(
+    tx: &mut Tx,
+    actor: &Actor,
+    call: &ToolRequest,
+    prompts: Option<&AgentPrompts>,
+) -> Result<Result<Gate, Status>, Rejection> {
     match &actor.kind {
         ActorKind::Bridge { token_id, .. } => {
             if let Err(status) = live_bridge_record(tx.sql, token_id, tx.now.timestamp_millis()) {
@@ -1087,10 +1295,28 @@ fn gate(tx: &mut Tx, actor: &Actor, call: &ToolRequest) -> Result<Result<Gate, S
         }
         ActorKind::Owner | ActorKind::Device => {}
     }
-    let Some(row) = PolicyRow::load(tx.sql, &call.binding_id)
-        .map_err(store_failure)?
-        .filter(|row| row.revoked_at_ms.is_none())
-    else {
+    if let Some(prompts) = prompts {
+        if prompts.denied(tx) {
+            return Ok(Ok(Gate::Answer(tool_error(
+                "approval_denied",
+                "the owner denied browser access for this mission",
+            ))));
+        }
+        if !prompts.host_reachable {
+            return prompts.extension_missing(tx).map(Ok);
+        }
+    }
+    let live = match &call.bound {
+        Some((binding_id, binding)) => PolicyRow::load(tx.sql, binding_id)
+            .map_err(store_failure)?
+            .filter(|row| row.revoked_at_ms.is_none())
+            .map(|row| (row, binding)),
+        None => None,
+    };
+    let Some((row, binding)) = live else {
+        if let Some(prompts) = prompts {
+            return prompts.no_tab_attached(tx).map(Ok);
+        }
         return Ok(Ok(Gate::Answer(tool_error(
             "not_bound",
             "browser binding is not live; bind the tab again",
@@ -1101,13 +1327,13 @@ fn gate(tx: &mut Tx, actor: &Actor, call: &ToolRequest) -> Result<Result<Gate, S
             "browser binding belongs to another browser profile, agent or mission",
         )));
     }
-    if let Some(field) = row.identity_mismatch(&call.binding) {
+    if let Some(field) = row.identity_mismatch(binding) {
         return Ok(Ok(Gate::Answer(tool_error(
             "identity_mismatch",
             format!("binding {field} does not match the bound tab"),
         ))));
     }
-    if call.binding.origin != row.origin {
+    if binding.origin != row.origin {
         retire(tx, &row)?;
         let marker = serde_json::json!({ "prior_origin": row.origin }).to_string();
         crate::storage::set_meta(
@@ -1120,6 +1346,11 @@ fn gate(tx: &mut Tx, actor: &Actor, call: &ToolRequest) -> Result<Result<Gate, S
             "identity_mismatch",
             "binding origin changed; prior binding invalidated and fresh approval is required",
         ))));
+    }
+    if let Some(prompts) = prompts
+        && !prompts.profile_reachable
+    {
+        return prompts.extension_missing(tx).map(Ok);
     }
     gate_origin(tx, row, call).map(Ok)
 }
@@ -1231,10 +1462,14 @@ pub async fn invoke_browser_tool(
     request: v1::BrowserToolRequest,
 ) -> Result<v1::BrowserToolResponse, Status> {
     bridge_hub::ensure_ready(daemon).await;
-    let call = parse_tool_request(request)?;
+    let binding_optional = matches!(actor.kind, ActorKind::Agent { .. });
+    let call = parse_tool_request(request, binding_optional)?;
+    let prompts = AgentPrompts::for_call(daemon, actor, &call);
     let gate_actor = actor.clone();
     let (call, decided) = daemon
-        .host(move |tx| gate(tx, &gate_actor, &call).map(|decided| (call, decided)))
+        .host(move |tx| {
+            gate(tx, &gate_actor, &call, prompts.as_ref()).map(|decided| (call, decided))
+        })
         .await?
         .map_err(|_| Status::internal("browser binding store failed"))?;
     let (outcome, attachments) = match decided? {

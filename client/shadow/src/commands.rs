@@ -1315,12 +1315,18 @@ impl Shared {
                 return Err(conflict);
             }
             check_revision(ctx.expected_revision, ref_rev(&request.r#ref))?;
-            let answer = req
+            let request_answer = req
                 .answer
                 .clone()
-                .and_then(|a| a.answer)
+                .ok_or_else(|| issue(v1::IssueCode::InvalidArgument))?;
+            let answer = request_answer
+                .answer
+                .clone()
                 .ok_or_else(|| issue(v1::IssueCode::InvalidArgument))?;
             let valid = match (&request.body, &answer) {
+                (Some(Body::ActionPrompt(prompt)), _) => {
+                    akort_proto::validate_action_prompt_answer(prompt, &request_answer).is_ok()
+                }
                 (Some(Body::Decision(d)), Answer::OptionKey(key)) => {
                     d.options.iter().any(|o| &o.option_key == key)
                 }

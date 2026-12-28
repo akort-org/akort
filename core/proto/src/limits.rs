@@ -50,6 +50,31 @@ pub const MAX_SCHEDULE_TASK_RECORD_BYTES: usize = MAX_SCHEDULE_TITLE_BYTES
     + MAX_SCHEDULE_ERROR_BYTES
     + 2_048;
 
+pub const MAX_ACTION_PROMPT_REQUEST_ROW_BYTES: usize = 8 * 1024;
+pub const MAX_ACTION_PROMPT_DEDUP_KEY_BYTES: usize = 160;
+pub const MAX_ACTION_PROMPT_CATEGORY_BYTES: usize = 64;
+pub const MAX_ACTION_PROMPT_TITLE_BYTES: usize = 160;
+pub const MAX_ACTION_PROMPT_BODY_BYTES: usize = 2048;
+pub const MAX_ACTION_PROMPT_DETAILS: usize = 8;
+pub const MAX_ACTION_PROMPT_DETAIL_LABEL_BYTES: usize = 64;
+pub const MAX_ACTION_PROMPT_DETAIL_VALUE_BYTES: usize = 512;
+pub const MAX_ACTION_PROMPT_ACTIONS: usize = 5;
+pub const MAX_ACTION_PROMPT_ACTION_ID_BYTES: usize = 64;
+pub const MAX_ACTION_PROMPT_ACTION_LABEL_BYTES: usize = 64;
+pub const MAX_ACTION_PROMPT_DOC_URL_BYTES: usize = 1024;
+pub const ALLOWED_ACTION_PROMPT_ROUTES: &[&str] = &[
+    "needs_you",
+    "settings:accounts",
+    "settings:models",
+    "settings:app",
+    "settings:keyboard",
+    "settings:tools",
+    "settings:tools#browser",
+    "settings:tools#mcp",
+    "settings:tools#github",
+    "settings:machines",
+];
+
 pub(crate) fn invalid(field: &'static str, reason: &'static str) -> ConversionError {
     ConversionError::Invalid { field, reason }
 }
@@ -598,4 +623,255 @@ pub fn validate_send_with_attachments_request(
         }
     }
     Ok(())
+}
+
+fn is_prompt_ident_byte(b: u8) -> bool {
+    b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
+}
+
+fn validate_prompt_text(
+    field: &'static str,
+    value: &str,
+    max: usize,
+    allow_multiline: bool,
+) -> Result<(), ConversionError> {
+    if value.trim().is_empty() {
+        return Err(invalid(field, "must not be blank"));
+    }
+    above(field, value.len(), max)?;
+    let has_forbidden_ctrl = value.chars().any(|c| {
+        c.is_control() && !(allow_multiline && matches!(c, '\n' | '\t'))
+    });
+    if has_forbidden_ctrl {
+        return Err(invalid(field, "must not contain control characters"));
+    }
+    Ok(())
+}
+
+pub fn validate_action_prompt_route(
+    field: &'static str,
+    route: &str,
+) -> Result<(), ConversionError> {
+    if ALLOWED_ACTION_PROMPT_ROUTES.contains(&route) {
+        Ok(())
+    } else {
+        Err(invalid(field, "not an allowed action prompt route"))
+    }
+}
+
+pub fn validate_action_prompt_doc_url(
+    field: &'static str,
+    url: &str,
+) -> Result<(), ConversionError> {
+    required(field, url)?;
+    above(field, url.len(), MAX_ACTION_PROMPT_DOC_URL_BYTES)?;
+    let Some(after_scheme) = url.strip_prefix("https://") else {
+        return Err(invalid(field, "must be an https:// URL"));
+    };
+    if !url.bytes().all(|b| b.is_ascii_graphic() && b != b'\\') {
+        return Err(invalid(
+            field,
+            "must be printable non-whitespace ASCII without backslashes",
+        ));
+    }
+    let (authority, rest) = match after_scheme.find(['/', '?', '#']) {
+        Some(idx) => (&after_scheme[..idx], &after_scheme[idx..]),
+        None => (after_scheme, ""),
+    };
+    if authority.is_empty() || authority.contains(['@', ':']) {
+        return Err(invalid(
+            field,
+            "must not be empty or contain userinfo or a custom port",
+        ));
+    }
+    let path = rest.split(['?', '#']).next().unwrap_or("");
+    match authority.to_ascii_lowercase().as_str() {
+        "akort.dev" => {
+            if !path.is_empty() && !path.starts_with('/') {
+                return Err(invalid(field, "path must be empty or start with /"));
+            }
+        }
+        "github.com" => {
+            if path != "/akort-org" && !path.starts_with("/akort-org/") {
+                return Err(invalid(
+                    field,
+                    "github.com URLs must live under /akort-org",
+                ));
+            }
+        }
+        _ => return Err(invalid(field, "host is not an allowed doc host")),
+    }
+    if path.split('/').any(|seg| matches!(seg, "." | "..")) {
+        return Err(invalid(field, "path must not contain dot segments"));
+    }
+    let lower_path = path.to_ascii_lowercase();
+    if lower_path.contains("%2e") || lower_path.contains("%2f") || lower_path.contains("%5c") {
+        return Err(invalid(
+            field,
+            "path must not contain percent-encoded dots or slashes",
+        ));
+    }
+    Ok(())
+}
+
+pub fn validate_action_prompt_body(body: &v1::ActionPromptBody) -> Result<(), ConversionError> {
+    required("action_prompt.dedup_key", &body.dedup_key)?;
+    above(
+        "action_prompt.dedup_key",
+        body.dedup_key.len(),
+        MAX_ACTION_PROMPT_DEDUP_KEY_BYTES,
+    )?;
+    if !body.dedup_key.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(invalid(
+            "action_prompt.dedup_key",
+            "must contain only printable non-whitespace ASCII",
+        ));
+    }
+
+    required("action_prompt.category", &body.category)?;
+    above(
+        "action_prompt.category",
+        body.category.len(),
+        MAX_ACTION_PROMPT_CATEGORY_BYTES,
+    )?;
+    if !body.category.bytes().all(is_prompt_ident_byte)
+        || !body.category.contains('.')
+        || body.category.starts_with('.')
+        || body.category.ends_with('.')
+        || body.category.contains("..")
+    {
+        return Err(invalid(
+            "action_prompt.category",
+            "must be a dotted lowercase ASCII identifier",
+        ));
+    }
+
+    require_enum::<v1::PromptSeverity>("action_prompt.severity", body.severity)?;
+    require_enum::<v1::PromptSurface>("action_prompt.surface", body.surface)?;
+    validate_prompt_text(
+        "action_prompt.title",
+        &body.title,
+        MAX_ACTION_PROMPT_TITLE_BYTES,
+        false,
+    )?;
+    validate_prompt_text(
+        "action_prompt.body",
+        &body.body,
+        MAX_ACTION_PROMPT_BODY_BYTES,
+        true,
+    )?;
+
+    above(
+        "action_prompt.details",
+        body.details.len(),
+        MAX_ACTION_PROMPT_DETAILS,
+    )?;
+    for detail in &body.details {
+        validate_prompt_text(
+            "detail.label",
+            &detail.label,
+            MAX_ACTION_PROMPT_DETAIL_LABEL_BYTES,
+            false,
+        )?;
+        validate_prompt_text(
+            "detail.value",
+            &detail.value,
+            MAX_ACTION_PROMPT_DETAIL_VALUE_BYTES,
+            true,
+        )?;
+    }
+
+    if body.actions.is_empty() {
+        return Err(ConversionError::BelowMinimum {
+            field: "action_prompt.actions",
+            value: 0,
+            min: 1,
+        });
+    }
+    above(
+        "action_prompt.actions",
+        body.actions.len(),
+        MAX_ACTION_PROMPT_ACTIONS,
+    )?;
+    let mut seen_action_ids = HashSet::with_capacity(body.actions.len());
+    for action in &body.actions {
+        required("action.action_id", &action.action_id)?;
+        above(
+            "action.action_id",
+            action.action_id.len(),
+            MAX_ACTION_PROMPT_ACTION_ID_BYTES,
+        )?;
+        if !action.action_id.bytes().all(is_prompt_ident_byte) {
+            return Err(invalid(
+                "action.action_id",
+                "must contain only lowercase ASCII [a-z0-9._-]",
+            ));
+        }
+        if !seen_action_ids.insert(action.action_id.as_str()) {
+            return Err(invalid("action.action_id", "duplicate action id"));
+        }
+        validate_prompt_text(
+            "action.label",
+            &action.label,
+            MAX_ACTION_PROMPT_ACTION_LABEL_BYTES,
+            false,
+        )?;
+        require_enum::<v1::PromptActionStyle>("action.style", action.style)?;
+        match action.behavior.as_ref() {
+            Some(v1::prompt_action::Behavior::Resolve(true)) => {
+                if action.keeps_open {
+                    return Err(invalid(
+                        "action.keeps_open",
+                        "resolve actions cannot set keeps_open",
+                    ));
+                }
+            }
+            Some(v1::prompt_action::Behavior::Resolve(false)) => {
+                return Err(invalid("action.resolve", "resolve behavior must be true"));
+            }
+            Some(v1::prompt_action::Behavior::NavigateRoute(route)) => {
+                validate_action_prompt_route("action.navigate_route", route)?;
+            }
+            Some(v1::prompt_action::Behavior::OpenDocUrl(url)) => {
+                validate_action_prompt_doc_url("action.open_doc_url", url)?;
+            }
+            None => {
+                return Err(ConversionError::Missing {
+                    field: "action.behavior",
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn validate_action_prompt_answer(
+    prompt: &v1::ActionPromptBody,
+    answer: &v1::RequestAnswer,
+) -> Result<(), ConversionError> {
+    match answer.answer.as_ref() {
+        Some(v1::request_answer::Answer::OptionKey(key)) => {
+            let ok = prompt.actions.iter().any(|action| {
+                action.action_id == *key
+                    && !action.keeps_open
+                    && matches!(
+                        action.behavior,
+                        Some(v1::prompt_action::Behavior::Resolve(true))
+                    )
+            });
+            if ok {
+                Ok(())
+            } else {
+                Err(invalid(
+                    "answer.option_key",
+                    "must match a resolve action on the prompt",
+                ))
+            }
+        }
+        Some(_) => Err(invalid(
+            "answer",
+            "action prompts accept only an option_key answer",
+        )),
+        None => Err(ConversionError::Missing { field: "answer" }),
+    }
 }

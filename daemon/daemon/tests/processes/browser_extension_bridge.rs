@@ -1878,4 +1878,162 @@ mod unix {
         );
         rig.stop().await;
     }
+
+    impl Rig {
+        async fn invoke_unbound(
+            &self,
+            by: &Bridge,
+            tool: v1::BrowserTool,
+        ) -> v1::BrowserToolResponse {
+            let request = v1::BrowserToolRequest {
+                target: Some(local()),
+                call_id: rid(),
+                tool: Some(tool as i32),
+                binding: None,
+                arguments_json: "{}".into(),
+            };
+            self.browser()
+                .invoke_browser_tool(self.auth(Some(by), request))
+                .await
+                .expect("InvokeBrowserTool")
+                .into_inner()
+        }
+
+        async fn answer_option(
+            &self,
+            by: Option<&Bridge>,
+            request_id: &str,
+            option_key: &str,
+        ) -> Result<v1::Receipt, tonic::Status> {
+            let mut meta = meta(by.map_or(OWNER_DEVICE, |b| b.device.as_str()));
+            if let Some(target) = meta.as_mut().and_then(|meta| meta.target.as_mut()) {
+                target.mission_id = Some(ids::MISSION_LIVE.into());
+            }
+            let request = v1::AnswerRequestRequest {
+                meta,
+                request_id: request_id.into(),
+                answer: Some(v1::RequestAnswer {
+                    answer: Some(v1::request_answer::Answer::OptionKey(option_key.into())),
+                }),
+            };
+            akort_rpc::v1::mission_service_client::MissionServiceClient::new(self.uds.clone())
+                .answer_request(self.auth(by, request))
+                .await
+                .map(tonic::Response::into_inner)
+        }
+
+        fn action_prompt(
+            &self,
+            response: &v1::BrowserToolResponse,
+        ) -> (String, v1::ActionPromptBody) {
+            let id = approval_ref(response).id;
+            let request = self
+                .daemon
+                .read(|s| s.get::<v1::OwnerRequest>(&id).cloned())
+                .expect("stored request");
+            match request.body {
+                Some(v1::owner_request::Body::ActionPrompt(prompt)) => (id, prompt),
+                other => panic!("expected an action prompt, got {other:?}"),
+            }
+        }
+
+        /// Spawns the real native host for the minted `default` profile and waits for its hub session.
+        async fn connect_host(&self, binary: &Path) -> Host {
+            let mut child = tokio::process::Command::new(binary)
+                .arg(format!("--endpoint=unix://{}", self.socket.display()))
+                .arg(format!("--state-dir={}", self.state_dir().display()))
+                .arg("chrome-extension://akort-test/")
+                .env_remove("AKORT_BRIDGE_TOKEN_FILE")
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .kill_on_drop(true)
+                .spawn()
+                .expect("spawn akort-browser-host");
+            let mut host = Host {
+                stdin: child.stdin.take().expect("stdin"),
+                stdout: child.stdout.take().expect("stdout"),
+                child,
+            };
+            let hello = host
+                .call(json!({ "v": 1, "id": "h1", "type": "hello", "extension_version": "0.0.0-test", "browser": "chrome" }))
+                .await;
+            assert_eq!(hello["daemon_connected"], true, "{hello}");
+            tokio::time::timeout(
+                std::time::Duration::from_secs(60),
+                akort_daemon::browser::bridge_session_connected(&self.daemon, "default"),
+            )
+            .await
+            .expect("host dials the bridge hub");
+            host
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn agent_browser_prompts_run_from_missing_extension_to_denied_tab() {
+        let binary = host_binary();
+        let rig = Rig::without_executor().await;
+        let agent = rig.agent(ids::AGENT_EVENTS, "lead").await;
+        let tool = v1::BrowserTool::TabsContext;
+
+        let (first, prompt) = rig.action_prompt(&rig.invoke_unbound(&agent, tool).await);
+        assert_eq!(prompt.category, "browser.extension_missing");
+        assert_eq!(
+            rig.agent_state(ids::AGENT_EVENTS),
+            Some(v1::AgentState::NeedsYou)
+        );
+        let (reused, _) = rig.action_prompt(&rig.invoke_unbound(&agent, tool).await);
+        assert_eq!(reused, first, "an open prompt is reused");
+
+        let refused = rig
+            .answer_option(Some(&agent), &first, "retry")
+            .await
+            .expect_err("an agent cannot answer its own prompt");
+        assert_eq!(refused.code(), Code::PermissionDenied, "{refused:?}");
+        for key in ["setup_extension", "no-such-option"] {
+            let receipt = rig
+                .answer_option(None, &first, key)
+                .await
+                .expect("AnswerRequest receipt");
+            assert_eq!(
+                phase(&receipt),
+                v1::ReceiptPhase::Rejected,
+                "{key}: {receipt:?}"
+            );
+            assert_eq!(
+                issue(&receipt),
+                Some(v1::IssueCode::InvalidArgument),
+                "{key}"
+            );
+        }
+
+        let receipt = rig
+            .answer_option(None, &first, "retry")
+            .await
+            .expect("owner retries");
+        assert_eq!(phase(&receipt), v1::ReceiptPhase::Completed, "{receipt:?}");
+        let (fresh, prompt) = rig.action_prompt(&rig.invoke_unbound(&agent, tool).await);
+        assert_ne!(fresh, first, "still disconnected raises a new prompt");
+        assert_eq!(prompt.category, "browser.extension_missing");
+
+        rig.mint("default").await;
+        let host = rig.connect_host(&binary).await;
+        let receipt = rig
+            .answer_option(None, &fresh, "retry")
+            .await
+            .expect("owner retries after connecting");
+        assert_eq!(phase(&receipt), v1::ReceiptPhase::Completed, "{receipt:?}");
+        let (no_tab, prompt) = rig.action_prompt(&rig.invoke_unbound(&agent, tool).await);
+        assert_eq!(prompt.category, "browser.no_tab_attached");
+
+        let receipt = rig
+            .answer_option(None, &no_tab, "deny")
+            .await
+            .expect("owner denies");
+        assert_eq!(phase(&receipt), v1::ReceiptPhase::Completed, "{receipt:?}");
+        let denied = rig.invoke_unbound(&agent, tool).await;
+        assert_eq!(error_code(&denied), "approval_denied");
+        drop(host);
+        rig.stop().await;
+    }
 }

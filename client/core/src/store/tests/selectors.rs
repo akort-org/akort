@@ -211,3 +211,49 @@ fn needs_you_selectors_split_model_and_browser_approvals() {
         NeedsYouKind::BrowserOrigin
     );
 }
+
+#[test]
+fn needs_you_selectors_return_only_open_action_prompts() {
+    let prompt_req = |id: &str, resolved: bool| v1::OwnerRequest {
+        r#ref: reference("owner_request", id, 1),
+        resolution: resolved.then(Default::default),
+        body: Some(v1::owner_request::Body::ActionPrompt(
+            v1::ActionPromptBody {
+                dedup_key: format!("browser.origin:{id}"),
+                category: "browser.origin".into(),
+                severity: Some(v1::PromptSeverity::ActionRequired as i32),
+                surface: Some(v1::PromptSurface::NeedsYou as i32),
+                title: "Browser setup".into(),
+                body: "Open settings or dismiss.".into(),
+                details: vec![],
+                actions: vec![v1::PromptAction {
+                    action_id: "dismiss".into(),
+                    label: "Dismiss".into(),
+                    style: Some(v1::PromptActionStyle::Secondary as i32),
+                    behavior: Some(v1::prompt_action::Behavior::Resolve(true)),
+                    keeps_open: false,
+                }],
+            },
+        )),
+        ..Default::default()
+    };
+
+    let mut view = StoreSnapshot::default();
+    view.try_apply_change(Change::OwnerRequest(model_request("m")))
+        .unwrap();
+    view.try_apply_change(Change::OwnerRequest(browser_request("b")))
+        .unwrap();
+    view.try_apply_change(Change::OwnerRequest(prompt_req("ap-open", false)))
+        .unwrap();
+    view.try_apply_change(Change::OwnerRequest(prompt_req("ap-done", true)))
+        .unwrap();
+
+    let open = view.open_action_prompts();
+    assert_eq!(open.len(), 1);
+    assert_eq!(rid(&open[0].0.r#ref), "ap-open");
+    assert_eq!(open[0].1.dedup_key, "browser.origin:ap-open");
+    assert_eq!(
+        StoreSnapshot::needs_you_kind(open[0].0),
+        NeedsYouKind::ActionPrompt
+    );
+}

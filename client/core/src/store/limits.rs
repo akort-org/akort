@@ -37,6 +37,8 @@ pub const MAX_SCHEDULED_TASKS: usize = 1024;
 pub const MAX_SCHEDULED_TASK_ROW_BYTES: usize = akort_proto::MAX_SCHEDULE_TASK_RECORD_BYTES;
 pub const MAX_MODEL_APPROVAL_REQUEST_ROW_BYTES: usize = 4 * 1024;
 pub const MAX_BROWSER_ORIGIN_REQUEST_ROW_BYTES: usize = 4 * 1024;
+pub const MAX_ACTION_PROMPT_REQUEST_ROW_BYTES: usize =
+    akort_proto::MAX_ACTION_PROMPT_REQUEST_ROW_BYTES;
 /// Total owner requests above which resolved ones are evicted; unanswered requests are never evicted and may exceed it.
 pub const MAX_REQUESTS_RESIDENCY: usize = 1024;
 /// Rows an unpinned thread keeps loaded; pinned ones have no limit.

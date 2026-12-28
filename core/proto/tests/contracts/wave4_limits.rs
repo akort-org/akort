@@ -1404,3 +1404,217 @@ fn stage_import_selected_item_ids_respect_bounds() {
         })
     );
 }
+
+fn action_prompt() -> v1::ActionPromptBody {
+    v1::ActionPromptBody {
+        dedup_key: "browser.origin:example".into(),
+        category: "browser.origin".into(),
+        severity: Some(v1::PromptSeverity::ActionRequired as i32),
+        surface: Some(v1::PromptSurface::NeedsYou as i32),
+        title: "Browser setup required".into(),
+        body: "Open settings or dismiss.\n\tSecond line.".into(),
+        details: vec![v1::PromptDetail {
+            label: "Origin".into(),
+            value: "https://example.test".into(),
+            monospace: true,
+        }],
+        actions: vec![
+            v1::PromptAction {
+                action_id: "dismiss".into(),
+                label: "Dismiss".into(),
+                style: Some(v1::PromptActionStyle::Secondary as i32),
+                behavior: Some(v1::prompt_action::Behavior::Resolve(true)),
+                keeps_open: false,
+            },
+            v1::PromptAction {
+                action_id: "open_settings".into(),
+                label: "Open settings".into(),
+                style: Some(v1::PromptActionStyle::Primary as i32),
+                behavior: Some(v1::prompt_action::Behavior::NavigateRoute(
+                    "settings:tools#browser".into(),
+                )),
+                keeps_open: true,
+            },
+            v1::PromptAction {
+                action_id: "docs".into(),
+                label: "Docs".into(),
+                style: Some(v1::PromptActionStyle::Ghost as i32),
+                behavior: Some(v1::prompt_action::Behavior::OpenDocUrl(
+                    "https://akort.dev/docs/browser".into(),
+                )),
+                keeps_open: true,
+            },
+        ],
+    }
+}
+
+#[test]
+fn action_prompt_routes_and_doc_urls_are_strictly_bounded() {
+    use akort_proto::{
+        ALLOWED_ACTION_PROMPT_ROUTES, validate_action_prompt_doc_url, validate_action_prompt_route,
+    };
+    for route in ALLOWED_ACTION_PROMPT_ROUTES {
+        assert_eq!(validate_action_prompt_route("route", route), Ok(()));
+    }
+    for bad in ["", "settings", "settings:tools#other", "https://akort.dev"] {
+        assert!(matches!(
+            validate_action_prompt_route("route", bad),
+            Err(ConversionError::Invalid { field: "route", .. })
+        ));
+    }
+    for good in [
+        "https://akort.dev",
+        "https://akort.dev/",
+        "https://akort.dev/docs/guide?v=1#top",
+        "https://AKORT.DEV/docs",
+        "https://github.com/akort-org",
+        "https://github.com/akort-org/akort/blob/main/README.md",
+    ] {
+        assert_eq!(
+            validate_action_prompt_doc_url("url", good),
+            Ok(()),
+            "{good:?}"
+        );
+    }
+    for bad in [
+        "",
+        "http://akort.dev/docs",
+        "https://evil.com/docs",
+        "https://akort.dev@evil.com/docs",
+        "https://akort.dev:8443/docs",
+        "https://github.com/other-org/repo",
+        "https://github.com/akort-org-fake/repo",
+        "https://github.com/akort-org/../other",
+        "https://github.com/akort-org/./repo",
+        "https://github.com/akort-org/%2e%2e/other",
+        "https://github.com/akort-org/%2E%2E/other",
+        "https://akort.dev/docs/a%2fb",
+        "https://akort.dev/docs/a%5cb",
+        "https://akort.dev\\evil",
+        "https://akort.dev/docs with space",
+    ] {
+        assert!(
+            validate_action_prompt_doc_url("url", bad).is_err(),
+            "{bad:?} must be rejected"
+        );
+    }
+    let long = format!(
+        "https://akort.dev/{}",
+        "a".repeat(akort_proto::MAX_ACTION_PROMPT_DOC_URL_BYTES)
+    );
+    assert!(matches!(
+        validate_action_prompt_doc_url("url", &long),
+        Err(ConversionError::AboveMaximum { field: "url", .. })
+    ));
+}
+
+#[test]
+fn action_prompt_body_and_answer_enforce_all_invariants() {
+    use akort_proto::{
+        MAX_ACTION_PROMPT_ACTIONS, MAX_ACTION_PROMPT_BODY_BYTES, MAX_ACTION_PROMPT_CATEGORY_BYTES,
+        MAX_ACTION_PROMPT_DEDUP_KEY_BYTES, MAX_ACTION_PROMPT_DETAILS,
+        MAX_ACTION_PROMPT_TITLE_BYTES, validate_action_prompt_answer, validate_action_prompt_body,
+    };
+    let ok = action_prompt();
+    assert_eq!(validate_action_prompt_body(&ok), Ok(()));
+
+    let resolve_answer = v1::RequestAnswer {
+        answer: Some(v1::request_answer::Answer::OptionKey("dismiss".into())),
+    };
+    assert_eq!(validate_action_prompt_answer(&ok, &resolve_answer), Ok(()));
+
+    for bad_answer in [
+        v1::RequestAnswer { answer: None },
+        v1::RequestAnswer {
+            answer: Some(v1::request_answer::Answer::OptionKey("unknown".into())),
+        },
+        v1::RequestAnswer {
+            answer: Some(v1::request_answer::Answer::OptionKey(
+                "open_settings".into(),
+            )),
+        },
+        v1::RequestAnswer {
+            answer: Some(v1::request_answer::Answer::OptionKey("docs".into())),
+        },
+        v1::RequestAnswer {
+            answer: Some(v1::request_answer::Answer::Approval(
+                v1::ApprovalDecision::AllowOnce as i32,
+            )),
+        },
+        v1::RequestAnswer {
+            answer: Some(v1::request_answer::Answer::CustomRef(v1::Ref::default())),
+        },
+    ] {
+        assert!(
+            validate_action_prompt_answer(&ok, &bad_answer).is_err(),
+            "{bad_answer:?} must be rejected"
+        );
+    }
+
+    let cases: &[fn(&mut v1::ActionPromptBody)] = &[
+        |p| p.dedup_key = "has space".into(),
+        |p| p.dedup_key = "k".repeat(MAX_ACTION_PROMPT_DEDUP_KEY_BYTES + 1),
+        |p| p.category = "nodot".into(),
+        |p| p.category = ".lead".into(),
+        |p| p.category = "trail.".into(),
+        |p| p.category = "a..b".into(),
+        |p| p.category = "Upper.Case".into(),
+        |p| p.category = format!("a.{}", "b".repeat(MAX_ACTION_PROMPT_CATEGORY_BYTES)),
+        |p| p.severity = None,
+        |p| p.severity = Some(99),
+        |p| p.surface = None,
+        |p| p.surface = Some(99),
+        |p| p.title = "   ".into(),
+        |p| p.title = "bad\ntitle".into(),
+        |p| p.title = "t".repeat(MAX_ACTION_PROMPT_TITLE_BYTES + 1),
+        |p| p.body = " \n\t ".into(),
+        |p| p.body = "bad\rbody".into(),
+        |p| p.body = "b".repeat(MAX_ACTION_PROMPT_BODY_BYTES + 1),
+        |p| {
+            p.details = vec![
+                v1::PromptDetail {
+                    label: "L".into(),
+                    value: "V".into(),
+                    monospace: false,
+                };
+                MAX_ACTION_PROMPT_DETAILS + 1
+            ];
+        },
+        |p| p.details[0].label = "bad\nlabel".into(),
+        |p| p.details[0].value = "bad\u{0}value".into(),
+        |p| p.actions.clear(),
+        |p| {
+            p.actions = (0..=MAX_ACTION_PROMPT_ACTIONS)
+                .map(|i| v1::PromptAction {
+                    action_id: format!("a{i}"),
+                    label: "A".into(),
+                    style: Some(v1::PromptActionStyle::Secondary as i32),
+                    behavior: Some(v1::prompt_action::Behavior::Resolve(true)),
+                    keeps_open: false,
+                })
+                .collect();
+        },
+        |p| {
+            p.actions[1].action_id = p.actions[0].action_id.clone();
+        },
+        |p| p.actions[0].action_id = "BAD".into(),
+        |p| p.actions[0].style = None,
+        |p| p.actions[0].behavior = None,
+        |p| p.actions[0].keeps_open = true,
+        |p| {
+            p.actions[0].behavior = Some(v1::prompt_action::Behavior::Resolve(false));
+        },
+    ];
+    for (idx, mutate) in cases.iter().enumerate() {
+        let mut p = action_prompt();
+        mutate(&mut p);
+        assert!(
+            validate_action_prompt_body(&p).is_err(),
+            "case {idx} must be rejected"
+        );
+    }
+
+    let mut bad_keeps_open = action_prompt();
+    bad_keeps_open.actions[0].keeps_open = true;
+    assert!(validate_action_prompt_answer(&bad_keeps_open, &resolve_answer).is_err());
+}

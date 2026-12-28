@@ -1298,7 +1298,19 @@ pub fn answer_request(tx: &mut Tx, request: &v1::AnswerRequestRequest) -> Decisi
         expect_revision(&request.meta, revision(&owner_request.r#ref))?;
     }
     let answer = request.answer.clone().ok_or_else(invalid)?;
+    let mut action_prompt_label = None;
     match (&owner_request.body, &answer.answer) {
+        (Some(v1::owner_request::Body::ActionPrompt(prompt)), _) => {
+            akort_proto::validate_action_prompt_answer(prompt, &answer).map_err(|_| invalid())?;
+            if let Some(v1::request_answer::Answer::OptionKey(key)) = &answer.answer {
+                action_prompt_label = prompt
+                    .actions
+                    .iter()
+                    .find(|action| &action.action_id == key)
+                    .map(|action| action.label.clone())
+                    .or_else(|| Some(key.clone()));
+            }
+        }
         (
             Some(v1::owner_request::Body::Decision(decision)),
             Some(v1::request_answer::Answer::OptionKey(key)),
@@ -1346,11 +1358,17 @@ pub fn answer_request(tx: &mut Tx, request: &v1::AnswerRequestRequest) -> Decisi
         })
     {
         set_agent_state(tx, &source, AgentState::Running)?;
-        let summary = match request.answer.as_ref().and_then(|a| a.answer.as_ref()) {
-            Some(v1::request_answer::Answer::OptionKey(key)) => format!("option {key}"),
-            Some(v1::request_answer::Answer::CustomRef(r)) => format!("{} {}", r.kind, r.id),
-            Some(v1::request_answer::Answer::Approval(raw)) => format!("approval decision {raw}"),
-            None => "no answer".to_owned(),
+        let summary = if let Some(label) = action_prompt_label {
+            label
+        } else {
+            match request.answer.as_ref().and_then(|a| a.answer.as_ref()) {
+                Some(v1::request_answer::Answer::OptionKey(key)) => format!("option {key}"),
+                Some(v1::request_answer::Answer::CustomRef(r)) => format!("{} {}", r.kind, r.id),
+                Some(v1::request_answer::Answer::Approval(raw)) => {
+                    format!("approval decision {raw}")
+                }
+                None => "no answer".to_owned(),
+            }
         };
         // The inbox holds the continuation through a pause; resume schedules it.
         waves::enqueue_system_wake(
@@ -4198,6 +4216,7 @@ pub fn search(
                     .map(|binding| binding.selected_model.clone())
                     .unwrap_or_default(),
                 Some(v1::owner_request::Body::BrowserOrigin(body)) => body.summary.clone(),
+                Some(v1::owner_request::Body::ActionPrompt(body)) => body.title.clone(),
                 None => String::new(),
             };
             candidates.push(hit(

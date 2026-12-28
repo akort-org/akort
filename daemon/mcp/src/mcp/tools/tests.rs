@@ -1243,3 +1243,218 @@ fn the_typed_guard_authorizes_what_the_real_decoder_produces() {
         );
     }
 }
+
+fn owner_request_count(daemon: &AkortDaemon) -> usize {
+    daemon.read(|state| state.rows::<v1::OwnerRequest>().len())
+}
+
+async fn call_browser(daemon: &AkortDaemon, actor: &Actor, args: Value) -> Value {
+    dispatch_builtin_tool(daemon, actor, "akort.browser", args)
+        .await
+        .expect("akort.browser answers")
+        .payload
+}
+
+/// The prompt an `approval_request` outcome points at, as `(request_id, body)`.
+fn raised_prompt(daemon: &AkortDaemon, payload: &Value) -> (String, v1::ActionPromptBody) {
+    assert_eq!(payload["outcome"], "approval_request", "{payload}");
+    let id = payload["approval_request"]["id"]
+        .as_str()
+        .expect("request id")
+        .to_owned();
+    let request = daemon
+        .read(|state| state.get::<v1::OwnerRequest>(&id).cloned())
+        .expect("stored owner request");
+    match request.body {
+        Some(v1::owner_request::Body::ActionPrompt(prompt)) => (id, prompt),
+        other => panic!("expected an action prompt, got {other:?}"),
+    }
+}
+
+async fn owner_answers(daemon: &AkortDaemon, request_id: &str, option_key: &str) {
+    let request = v1::AnswerRequestRequest {
+        meta: Some(v1::CommandMeta {
+            client_request_id: akort_proto::new_request_id(),
+            expected_revision: 0,
+            target: Some(v1::Target {
+                environment_id: ids::ENV_LOCAL.into(),
+                ..Default::default()
+            }),
+            device_id: "desktop-local".into(),
+        }),
+        request_id: request_id.into(),
+        answer: Some(v1::RequestAnswer {
+            answer: Some(v1::request_answer::Answer::OptionKey(option_key.into())),
+        }),
+    };
+    let receipt = daemon
+        .submit(&Actor::owner(), request)
+        .await
+        .expect("AnswerRequest");
+    assert_eq!(
+        receipt.phase,
+        Some(v1::ReceiptPhase::Completed as i32),
+        "{receipt:?}"
+    );
+}
+
+#[test]
+fn no_mcp_tool_creates_action_prompts() {
+    let tools = list_all_tools();
+    assert_eq!(tools.len(), McpTool::ALL.len());
+    for (tool, definition) in McpTool::ALL.into_iter().zip(&tools) {
+        assert_eq!(definition.name, tool.name());
+        assert!(!tool.name().contains("prompt"), "{}", tool.name());
+        for spec in handlers::tool_actions(tool).unwrap_or_default() {
+            assert!(
+                !spec.name.contains("prompt"),
+                "{} {}",
+                tool.name(),
+                spec.name
+            );
+        }
+        let wire = serde_json::to_string(definition).expect("definition json");
+        for forbidden in ["action_prompt", "ActionPrompt", "dedup_key", "keeps_open"] {
+            assert!(
+                !wire.contains(forbidden),
+                "{} exposes {forbidden}",
+                tool.name()
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn browser_list_bindings_never_prompts_without_a_host_or_tab() {
+    let dir = TempDir::new("browser-list-quiet");
+    let daemon = open_seeded(&dir);
+    let authority = McpTokenAuthority::new().expect("authority");
+    let actor = agent_actor(&daemon, &authority, ids::AGENT_MAP_VIEW, "lead").await;
+    let before = owner_request_count(&daemon);
+    let listed = call_browser(&daemon, &actor, json!({ "tool": "list_bindings" })).await;
+    assert_eq!(listed["bindings"], json!([]), "{listed}");
+    assert_eq!(owner_request_count(&daemon), before);
+    daemon.shutdown();
+}
+
+#[tokio::test]
+async fn browser_call_without_a_host_prompts_until_retried_or_denied() {
+    let dir = TempDir::new("browser-no-host");
+    let daemon = open_seeded(&dir);
+    let authority = McpTokenAuthority::new().expect("authority");
+    let actor = agent_actor(&daemon, &authority, ids::AGENT_MAP_VIEW, "lead").await;
+    let before = owner_request_count(&daemon);
+    let call = || json!({ "tool": "tabs_context" });
+
+    for bad in [
+        json!({ "tool": "tabs_context", "binding": "tab-1" }),
+        json!({ "tool": "tabs_context", "binding": { "origin": "javascript:alert(1)" } }),
+        json!({ "tool": "tabs_context", "arguments": [] }),
+    ] {
+        let refused = dispatch_builtin_tool(&daemon, &actor, "akort.browser", bad.clone())
+            .await
+            .expect_err("malformed call");
+        assert_eq!(refused.code(), "INVALID_ARGUMENT", "{bad}: {refused}");
+    }
+    assert_eq!(
+        owner_request_count(&daemon),
+        before,
+        "malformed calls never prompt"
+    );
+
+    let (first, prompt) = raised_prompt(&daemon, &call_browser(&daemon, &actor, call()).await);
+    assert_eq!(prompt.category, "browser.extension_missing");
+    assert_eq!(
+        prompt.dedup_key,
+        format!("browser.extension_missing:{}", ids::MISSION_LIVE)
+    );
+    assert!(prompt.body.contains("tabs_context"), "{}", prompt.body);
+    let actions: Vec<_> = prompt
+        .actions
+        .iter()
+        .map(|a| (a.action_id.as_str(), a.keeps_open))
+        .collect();
+    assert_eq!(
+        actions,
+        [("setup_extension", true), ("retry", false), ("deny", false)]
+    );
+
+    let null_binding = json!({ "tool": "tabs_context", "binding": null });
+    let (again, _) = raised_prompt(&daemon, &call_browser(&daemon, &actor, null_binding).await);
+    assert_eq!(again, first, "an open prompt is reused");
+    assert_eq!(owner_request_count(&daemon), before + 1);
+
+    owner_answers(&daemon, &first, "retry").await;
+    let (fresh, _) = raised_prompt(&daemon, &call_browser(&daemon, &actor, call()).await);
+    assert_ne!(fresh, first, "a spent retry raises a new prompt");
+    assert_eq!(owner_request_count(&daemon), before + 2);
+
+    owner_answers(&daemon, &fresh, "deny").await;
+    for _ in 0..2 {
+        let denied = call_browser(&daemon, &actor, call()).await;
+        assert_eq!(denied["outcome"], "error", "{denied}");
+        assert_eq!(denied["error"]["code"], "approval_denied", "{denied}");
+    }
+    assert_eq!(
+        owner_request_count(&daemon),
+        before + 2,
+        "a denied mission is never prompted again"
+    );
+    daemon.shutdown();
+}
+
+#[tokio::test]
+async fn browser_call_without_a_tab_prompts_then_runs_once_bound() {
+    let dir = TempDir::new("browser-no-tab");
+    let daemon = open_seeded(&dir);
+    let _executor = crate::browser::register_browser_executor(&daemon, Arc::new(EchoBrowser));
+    let authority = McpTokenAuthority::new().expect("authority");
+    let me = ids::AGENT_MAP_VIEW;
+    let actor = agent_actor(&daemon, &authority, me, "lead").await;
+
+    let unbound = call_browser(&daemon, &actor, json!({ "tool": "tabs_context" })).await;
+    let (id, prompt) = raised_prompt(&daemon, &unbound);
+    assert_eq!(prompt.category, "browser.no_tab_attached");
+    assert_eq!(
+        prompt.dedup_key,
+        format!("browser.no_tab_attached:{}", ids::MISSION_LIVE)
+    );
+    let stale = browser_call("tabs_context", "btb-gone", me, "1");
+    let (reused, _) = raised_prompt(&daemon, &call_browser(&daemon, &actor, stale).await);
+    assert_eq!(reused, id, "a dead binding raises the same prompt");
+
+    insert_binding(&daemon, "btb-live", me, "1").await;
+    owner_answers(&daemon, &id, "retry").await;
+    let bound = browser_call("tabs_context", "btb-live", me, "1");
+    let ran = call_browser(&daemon, &actor, bound).await;
+    assert_eq!(ran["outcome"], "ok", "{ran}");
+    assert_eq!(ran["result"]["tool"], "tabs_context", "{ran}");
+    daemon.shutdown();
+}
+
+/// A role refused by policy gets `PERMISSION_DENIED` without the owner ever seeing a prompt.
+#[tokio::test]
+async fn browser_calls_refused_by_role_never_prompt() {
+    let dir = TempDir::new("browser-role-quiet");
+    let daemon = open_seeded(&dir);
+    let authority = McpTokenAuthority::new().expect("authority");
+    let before = owner_request_count(&daemon);
+    for (agent, role, tool) in [
+        (ids::AGENT_MAP_VIEW, "researcher", "navigate"),
+        (ids::AGENT_EVENTS, "watcher", "tabs_context"),
+    ] {
+        let actor = agent_actor(&daemon, &authority, agent, role).await;
+        let refused = dispatch_mcp_tool(
+            &daemon,
+            &actor,
+            McpTool::Browser,
+            Access::Full,
+            &json!({ "tool": tool }),
+        )
+        .await
+        .expect_err("role refused at the service");
+        assert_eq!(refused.code(), "PERMISSION_DENIED", "{role}: {refused}");
+    }
+    assert_eq!(owner_request_count(&daemon), before);
+    daemon.shutdown();
+}

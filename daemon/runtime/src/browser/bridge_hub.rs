@@ -74,6 +74,17 @@ fn existing_hub(db_path: &Path) -> Option<Arc<Hub>> {
     HUBS.lock().get(&state_key(db_path)).cloned()
 }
 
+/// Whether any authenticated browser extension host is connected to this daemon.
+pub fn has_connected_host(daemon: &AkortDaemon) -> bool {
+    existing_hub(daemon.database_path()).is_some_and(|hub| !hub.sessions.lock().is_empty())
+}
+
+/// Whether an authenticated host for `profile_id` is connected to this daemon.
+pub fn has_connected_profile(daemon: &AkortDaemon, profile_id: &str) -> bool {
+    existing_hub(daemon.database_path())
+        .is_some_and(|hub| hub.sessions.lock().contains_key(profile_id))
+}
+
 /// Starts the listener on the current runtime if it is not running; returns its readiness signal.
 fn start(db_path: &Path, clock: Option<Arc<dyn Clock>>) -> Option<watch::Receiver<Option<bool>>> {
     let runtime = tokio::runtime::Handle::try_current().ok()?;

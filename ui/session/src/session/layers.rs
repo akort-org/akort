@@ -21,6 +21,7 @@ impl DesktopSession {
             route_picker_open: self.route_picker_open,
             command_palette_open: self.command_palette_open,
             import_modal_open: self.import_modal_open,
+            action_prompt_modal_open: self.active_action_prompt_modal().is_some(),
             shell_dropdown_open,
             recovery_drawer_open: self.recovery_drawer_open,
             queue_editor_open: self.queue_editor_open && thread_visible,
@@ -61,6 +62,9 @@ impl DesktopSession {
                 self.reset_palette_search_state();
             }
             DismissTarget::ImportModal => self.close_import_modal(cx),
+            DismissTarget::ActionPromptModal => {
+                self.dismiss_active_action_prompt_modal(cx);
+            }
             DismissTarget::ShellDropdown => {}
             DismissTarget::RecoveryDrawer => self.recovery_drawer_open = false,
             DismissTarget::QueueEditor => self.queue_editor_open = false,

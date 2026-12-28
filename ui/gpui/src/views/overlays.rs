@@ -21,6 +21,7 @@ use akort_ui_session::session::{
 use akort_ui_settings::settings::{self, SearchTarget};
 
 mod account_popover;
+mod action_prompt;
 mod context_menu;
 mod folder_picker;
 mod import_modal;
@@ -32,6 +33,7 @@ mod route_picker;
 mod thread_recency;
 mod toasts;
 
+pub(crate) use action_prompt::prompt_severity;
 pub use context_menu::{handle_context_menu_key, handle_context_menu_key_for_window};
 pub(crate) use folder_picker::{
     next_project_id, resolve_selected_project, validate_submission_selection,
@@ -279,15 +281,28 @@ pub fn render_overlays_for_window(
         route_picker::sync_route_picker_lifecycle(session, cx);
         let account_open_gen = sync_account_popover_lifecycle(session, cx);
 
-        if let Some(banner) = session
+        let recovery = session
             .snapshot
             .recovery_banner()
-            .filter(|b| b.unresolved_count > 0 && !session.recovery_banner_dismissed)
-        {
+            .filter(|b| b.unresolved_count > 0 && !session.recovery_banner_dismissed);
+        if let Some(banner) = &recovery {
             any = true;
             layers = layers.child(recovery_banner::render_recovery_banner(
-                session, layout, &banner, cx,
+                session, layout, banner, cx,
             ));
+        }
+
+        if let Some(banner) =
+            action_prompt::render_action_prompt_banner(session, layout, recovery.as_ref(), cx)
+        {
+            any = true;
+            layers = layers.child(banner);
+        }
+
+        // Below the import dialog, as Escape closes that one first.
+        if let Some(modal) = action_prompt::render_action_prompt_modal(session, layout, cx) {
+            any = true;
+            layers = layers.child(modal);
         }
 
         if session.import_modal_open {
@@ -704,6 +719,7 @@ fn request_title(req: &v1::OwnerRequest) -> String {
             )
         }
         Some(v1::owner_request::Body::BrowserOrigin(b)) => b.summary.clone(),
+        Some(v1::owner_request::Body::ActionPrompt(prompt)) => prompt.title.clone(),
         None => "Pending owner request".to_owned(),
     }
 }

@@ -8,14 +8,14 @@ use akort_client::{
 
 use crate::outbox::{ClaimKind, MobileDeviceStorage, OutboxClaim};
 use crate::records::{
-    MobileAccountDrainPolicy, MobileAccountLifecycleStatus, MobileDecisionOption, MobileError,
-    MobileFallbackPolicy, MobileMission, MobileNeedsYouRequest, MobileReceipt, MobileReceiptPhase,
+    MobileAccountDrainPolicy, MobileAccountLifecycleStatus, MobileError, MobileFallbackPolicy,
+    MobileMission, MobileNeedsYouRequest, MobileReceipt, MobileReceiptPhase,
     MobileRecoveryLeadEntry, MobileRecoveryLeadsPage, MobileRequestAnswer, MobileResumeAllResult,
-    MobileSearchResult, MobileSteerMethod, project_receipt, project_recovery_lead,
-    project_resume_all, project_search, ref_id, ref_rev, ts_ms,
+    MobileSearchResult, MobileSteerMethod, project_owner_request, project_receipt,
+    project_recovery_lead, project_resume_all, project_search, ref_id, ref_rev, ts_ms,
 };
 use crate::session::MobileSession;
-use crate::wave4::{MobileTranscriptPage, project_needs_you, project_transcript_item};
+use crate::wave4::{MobileTranscriptPage, project_transcript_item};
 
 const MAX_DEEP_LINK_BYTES: usize = 2048;
 const MAX_DEEP_LINK_SEGMENT_BYTES: usize = 128;
@@ -303,99 +303,6 @@ fn project_mission(m: &v1::Mission) -> MobileMission {
         request_count: m.request_count,
         stale_since_ms: ts_ms(m.stale_since),
         archived: m.archived,
-    }
-}
-
-fn project_owner_request(
-    snap: &akort_client::StoreSnapshot,
-    req: &v1::OwnerRequest,
-) -> MobileNeedsYouRequest {
-    let (kind, question, detail, options) = match req.body.as_ref() {
-        Some(v1::owner_request::Body::Decision(d)) => (
-            "Decision".to_owned(),
-            d.question.clone(),
-            String::new(),
-            d.options
-                .iter()
-                .map(|o| MobileDecisionOption {
-                    option_key: o.option_key.clone(),
-                    label: o.label.clone(),
-                    recommended: o.recommended,
-                })
-                .collect(),
-        ),
-        Some(v1::owner_request::Body::Escalation(e)) => (
-            "Escalation".to_owned(),
-            e.question.clone(),
-            e.from_agent_id.clone(),
-            Vec::new(),
-        ),
-        Some(v1::owner_request::Body::Grant(g)) => (
-            "Grant".to_owned(),
-            g.reason.clone(),
-            format!("{} ({} paths)", g.repo_id, g.path_count),
-            Vec::new(),
-        ),
-        Some(v1::owner_request::Body::Approval(a)) => (
-            "Approval".to_owned(),
-            a.summary.clone(),
-            a.kind
-                .and_then(|k| v1::ApprovalKind::try_from(k).ok())
-                .map_or_else(String::new, |k| format!("{k:?}")),
-            Vec::new(),
-        ),
-        Some(v1::owner_request::Body::FailedCi(f)) => (
-            "FailedCi".to_owned(),
-            format!("{} ({})", f.check_name, f.pr_id),
-            f.head_sha.clone(),
-            Vec::new(),
-        ),
-        Some(v1::owner_request::Body::ModelApproval(m)) => {
-            let binding = m.binding.clone().unwrap_or_default();
-            (
-                "ModelApproval".to_owned(),
-                format!("{} ({})", binding.selected_model, binding.reasoning_effort),
-                format!("{} → {}", m.role_key, m.primary_model),
-                Vec::new(),
-            )
-        }
-        Some(v1::owner_request::Body::BrowserOrigin(b)) => (
-            "BrowserOrigin".to_owned(),
-            b.summary.clone(),
-            b.target_origin.clone(),
-            Vec::new(),
-        ),
-        None => (
-            "Unknown".to_owned(),
-            String::new(),
-            String::new(),
-            Vec::new(),
-        ),
-    };
-    let wave4 = project_needs_you(snap, req);
-    let origin = req
-        .origin
-        .and_then(|o| v1::RequestOrigin::try_from(o).ok())
-        .map_or_else(|| "Unknown".to_owned(), |o| format!("{o:?}"));
-    MobileNeedsYouRequest {
-        request_id: ref_id(&req.r#ref),
-        revision: ref_rev(&req.r#ref),
-        source_id: req.source_id.clone(),
-        origin,
-        blocking: req.blocking,
-        created_at_ms: ts_ms(req.created_at).unwrap_or(0),
-        kind,
-        question,
-        detail,
-        options,
-        resolved: req.resolution.is_some(),
-        typed_kind: wave4.typed_kind,
-        mission_id: wave4.mission_id,
-        mission_title: wave4.mission_title,
-        agent_title: wave4.agent_title,
-        agent_role: wave4.agent_role,
-        model_approval: wave4.model_approval,
-        browser_origin: wave4.browser_origin,
     }
 }
 

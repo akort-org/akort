@@ -289,6 +289,7 @@ pub struct MobileAccountSourcesPage {
 pub enum MobileNeedsYouKind {
     ModelApproval,
     BrowserOrigin,
+    ActionPrompt,
     Decision,
     Approval,
     Escalation,
@@ -302,6 +303,7 @@ impl From<NeedsYouKind> for MobileNeedsYouKind {
         match kind {
             NeedsYouKind::ModelApproval => Self::ModelApproval,
             NeedsYouKind::BrowserOrigin => Self::BrowserOrigin,
+            NeedsYouKind::ActionPrompt => Self::ActionPrompt,
             NeedsYouKind::Decision => Self::Decision,
             NeedsYouKind::Approval => Self::Approval,
             NeedsYouKind::Escalation => Self::Escalation,

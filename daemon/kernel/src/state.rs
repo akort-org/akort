@@ -435,7 +435,7 @@ tables! {
     missions: v1::Mission => "missions", |v| ref_id(&v.r#ref), change Mission;
     waves: v1::Wave => "waves", |v| ref_id(&v.r#ref), change Wave;
     queue_items: v1::QueueItem => "queue", |v| ref_id(&v.r#ref), change QueueItem;
-    requests: v1::OwnerRequest => "requests", |v| ref_id(&v.r#ref), change OwnerRequest;
+    requests: v1::OwnerRequest => "requests", |v| ref_id(&v.r#ref), change OwnerRequest, admit admit_owner_request;
     todos: v1::Todo => "todos", |v| ref_id(&v.r#ref);
     projects: v1::Project => "projects", |v| ref_id(&v.r#ref), change Project, admit admit_project;
     tree_milestones: v1::Milestone => "tree_milestones", |v| ref_id(&v.r#ref);
@@ -482,6 +482,20 @@ tables! {
     contracts: v1::Contract => "contracts", |v| ref_id(&v.r#ref);
     log_chunks: v1::LogChunk => "log_chunks", |v| ref_id(&v.r#ref);
     scheduled_tasks: v1::ScheduledTask => "scheduled_tasks", |v| v.id.clone(), change ScheduledTask;
+}
+
+fn admit_owner_request(req: &v1::OwnerRequest) -> Result<(), String> {
+    if let Some(v1::owner_request::Body::ActionPrompt(prompt)) = req.body.as_ref() {
+        akort_proto::validate_action_prompt_body(prompt).map_err(|error| error.to_string())?;
+        let encoded_len = prost::Message::encoded_len(req);
+        if encoded_len > akort_proto::MAX_ACTION_PROMPT_REQUEST_ROW_BYTES {
+            return Err(format!(
+                "action_prompt request encoded size {encoded_len} exceeds maximum {}",
+                akort_proto::MAX_ACTION_PROMPT_REQUEST_ROW_BYTES
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn admit_project(project: &v1::Project) -> Result<(), String> {

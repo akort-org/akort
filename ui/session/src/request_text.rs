@@ -84,6 +84,7 @@ pub fn request_question(req: &v1::OwnerRequest) -> Option<String> {
             format!("Allow the browser to open {}?", b.target_origin.trim())
         }
         Body::BrowserOrigin(_) => String::new(),
+        Body::ActionPrompt(prompt) => prompt.title.clone(),
     };
     let text = text.trim();
     (!text.is_empty()).then(|| text.to_owned())
@@ -109,6 +110,10 @@ pub(crate) fn outcome_label(req: &v1::OwnerRequest, answer: Option<&Answer>) -> 
             (Some(Body::Decision(decision)), _) => {
                 let option = decision.options.iter().find(|o| o.option_key == *key);
                 return format!("Answered: {}", option.map_or(key.as_str(), |o| &o.label));
+            }
+            (Some(Body::ActionPrompt(prompt)), _) => {
+                let action = prompt.actions.iter().find(|a| a.action_id == *key);
+                return action.map_or_else(|| format!("Answered: {key}"), |a| a.label.clone());
             }
             _ => return format!("Answered: {key}"),
         },

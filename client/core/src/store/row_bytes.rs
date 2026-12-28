@@ -227,6 +227,34 @@ pub fn estimate_owner_request_row_bytes(req: &v1::OwnerRequest) -> usize {
                 + body.target_origin.len()
                 + body.summary.len()
         }
+        Some(Body::ActionPrompt(prompt)) => {
+            let details: usize = prompt
+                .details
+                .iter()
+                .map(|d| std::mem::size_of::<v1::PromptDetail>() + d.label.len() + d.value.len())
+                .sum();
+            let actions: usize = prompt
+                .actions
+                .iter()
+                .map(|a| {
+                    let behavior = match &a.behavior {
+                        Some(v1::prompt_action::Behavior::NavigateRoute(s))
+                        | Some(v1::prompt_action::Behavior::OpenDocUrl(s)) => s.len(),
+                        _ => 0,
+                    };
+                    std::mem::size_of::<v1::PromptAction>()
+                        + a.action_id.len()
+                        + a.label.len()
+                        + behavior
+                })
+                .sum();
+            prompt.dedup_key.len()
+                + prompt.category.len()
+                + prompt.title.len()
+                + prompt.body.len()
+                + details
+                + actions
+        }
         _ => 0,
     };
     std::mem::size_of::<v1::OwnerRequest>()

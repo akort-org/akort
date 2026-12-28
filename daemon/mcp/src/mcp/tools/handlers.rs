@@ -1806,10 +1806,10 @@ fn browser_tool_kind(name: &str) -> Result<v1::BrowserTool, McpError> {
 fn parse_browser_binding(
     actor: &Actor,
     args: &Map<String, Value>,
-) -> Result<v1::BrowserTabBinding, McpError> {
-    let raw = args
-        .get("binding")
-        .ok_or_else(|| McpError::InvalidArgument("binding is required".into()))?;
+) -> Result<Option<v1::BrowserTabBinding>, McpError> {
+    let Some(raw) = args.get("binding").filter(|raw| !raw.is_null()) else {
+        return Ok(None);
+    };
     let fields = raw
         .as_object()
         .ok_or_else(|| McpError::InvalidArgument("binding must be an object".into()))?;
@@ -1876,7 +1876,7 @@ fn parse_browser_binding(
         })
         .transpose()?
         .or(Some(v1::ExternalOriginApproval::NotRequired as i32));
-    Ok(v1::BrowserTabBinding {
+    Ok(Some(v1::BrowserTabBinding {
         r#ref: binding_id.map(|id| v1::Ref {
             kind: crate::browser::BINDING_REF_KIND.into(),
             id,
@@ -1891,7 +1891,7 @@ fn parse_browser_binding(
         origin: field("origin")?,
         attachment,
         external_origin_approval,
-    })
+    }))
 }
 
 async fn handle_browser(
@@ -1972,7 +1972,16 @@ async fn handle_browser(
     let mission_id = opt_str(args, "mission_id")?
         .filter(|id| !id.is_empty())
         .map(str::to_owned)
-        .or_else(|| (!binding.mission_id.is_empty()).then(|| binding.mission_id.clone()));
+        .or_else(|| {
+            binding
+                .as_ref()
+                .filter(|b| !b.mission_id.is_empty())
+                .map(|b| b.mission_id.clone())
+        })
+        .or_else(|| match &actor.kind {
+            ActorKind::Agent { mission_id, .. } => Some(mission_id.clone()),
+            ActorKind::Owner | ActorKind::Device | ActorKind::Bridge { .. } => None,
+        });
     let request = v1::BrowserToolRequest {
         target: Some(v1::Target {
             environment_id: daemon.environment_id().to_owned(),
@@ -1981,7 +1990,7 @@ async fn handle_browser(
         }),
         call_id,
         tool: Some(tool as i32),
-        binding: Some(binding),
+        binding,
         arguments_json,
     };
     let response = daemon.invoke_browser_tool(actor, request).await?;

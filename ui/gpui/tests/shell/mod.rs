@@ -1,5 +1,6 @@
 //! The window around the pages: layout, keyboard, home, inbox, overlays and onboarding.
 
+mod action_prompt;
 mod actions;
 mod home;
 mod home_navigation;

@@ -9,6 +9,7 @@ use gpui::{
 
 use crate::v1;
 use crate::v1::owner_request::Body;
+use crate::views::overlays::prompt_severity;
 use crate::views::sidebar::resolve_project_favicon;
 use akort_ui_kit::components::{self, Tone};
 pub use akort_ui_kit::format::relative_age;
@@ -67,6 +68,7 @@ pub fn requests_for_project<'a>(
 fn kind(req: &v1::OwnerRequest) -> (&'static str, Tone) {
     match &req.body {
         Some(Body::FailedCi(_)) => ("Failed check", Tone::Danger),
+        Some(Body::ActionPrompt(prompt)) => prompt_severity(prompt),
         _ if req.blocking => ("Blocking", Tone::Warn),
         Some(Body::Decision(_)) => ("Decision", Tone::Warn),
         Some(Body::Escalation(_)) => ("Question", Tone::Warn),

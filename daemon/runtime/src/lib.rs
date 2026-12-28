@@ -1,6 +1,8 @@
 //! `AkortDaemon`, its command implementations, the networked mesh and the gRPC server.
 
 #[doc(hidden)]
+pub mod action_prompt;
+#[doc(hidden)]
 pub mod bound;
 pub mod browser;
 pub mod daemon;
