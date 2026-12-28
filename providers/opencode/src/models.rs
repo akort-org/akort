@@ -114,6 +114,7 @@ impl OneShot {
                 worktree: None,
                 socket_dir: None,
                 shared_runtime_home: None,
+                oauth_lease: None,
             },
         })
     }

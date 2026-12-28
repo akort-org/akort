@@ -279,21 +279,45 @@ fn spawn_detached(mut cmd: std::process::Command) -> Result<(), &'static str> {
             if check_immediate_exit(child.try_wait())? {
                 return Ok(());
             }
-            if let Err(error) = std::thread::Builder::new()
-                .name("akort-login-browser-reap".into())
-                .spawn(move || {
-                    log_browser_launcher_exit(child.wait());
-                })
-            {
-                tracing::warn!(
-                    code = "login_browser_reaper_failed",
-                    %error,
-                    "failed to spawn browser launcher reaper thread"
-                );
-            }
-            Ok(())
+            reap_browser_child_sync(child, |task| {
+                std::thread::Builder::new()
+                    .name("akort-login-browser-reap".into())
+                    .spawn(task)
+            })
         }
     }
+}
+
+fn reap_browser_child_sync<F>(child: std::process::Child, spawn: F) -> Result<(), &'static str>
+where
+    F: FnOnce(Box<dyn FnOnce() + Send + 'static>) -> std::io::Result<std::thread::JoinHandle<()>>,
+{
+    let child = std::sync::Arc::new(parking_lot::Mutex::new(Some(child)));
+    let handle = std::sync::Arc::clone(&child);
+    let task = Box::new(move || {
+        if let Some(mut child) = handle.lock().take() {
+            log_browser_launcher_exit(child.wait());
+        }
+    });
+    if let Err(error) = spawn(task) {
+        tracing::warn!(
+            code = "login_browser_reaper_failed",
+            %error,
+            "failed to spawn browser launcher reaper thread"
+        );
+        if let Some(mut child) = child.lock().take() {
+            let _ = child.kill();
+            if let Err(wait_error) = child.wait() {
+                tracing::warn!(
+                    code = "login_browser_reaper_failed",
+                    error = %wait_error,
+                    "failed to reap browser launcher after reaper spawn failed"
+                );
+            }
+        }
+        return Err("the browser launcher could not be tracked");
+    }
+    Ok(())
 }
 
 /// Talks to a login CLI over its stdin and stdout. An error is why the sign-in fails at once, so it must quote nothing the CLI printed.

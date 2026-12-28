@@ -46,6 +46,8 @@ mod unix {
     use super::super::{bad_import, plain_absolute};
     use super::{AccountError, FoundLogin, Path};
 
+    static WRITE_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     struct EntryId {
         dev: u64,
@@ -110,6 +112,11 @@ mod unix {
 
         /// Removes the files, then any folders this call made (deepest first); an entry replaced or unverified since then is left and logged.
         pub fn rollback(self) {
+            let _guard = WRITE_LOCK.lock();
+            self.rollback_inner();
+        }
+
+        fn rollback_inner(self) {
             for (name, id) in self.files.iter().rev() {
                 remove(self.target(), name, *id, AtFlags::empty());
             }
@@ -324,10 +331,11 @@ mod unix {
             created_folders: Vec::new(),
             files: Vec::new(),
         };
+        let _guard = WRITE_LOCK.lock();
         match written.write_all(login) {
             Ok(()) => Ok(written),
             Err(error) => {
-                written.rollback();
+                written.rollback_inner();
                 Err(error)
             }
         }

@@ -84,8 +84,24 @@ fn optional_string_field(
 }
 
 fn normalize_enterprise_scope(url: Option<&str>) -> String {
-    url.map(|raw| raw.trim().trim_end_matches('/').to_ascii_lowercase())
-        .unwrap_or_default()
+    let Some(trimmed) = url
+        .map(|raw| raw.trim().trim_end_matches('/'))
+        .filter(|s| !s.is_empty())
+    else {
+        return String::new();
+    };
+    let Some((scheme, rest)) = trimmed.split_once("://") else {
+        return trimmed.to_ascii_lowercase();
+    };
+    let (authority, tail) = match rest.find(['/', '?', '#']) {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    format!(
+        "{}://{}{tail}",
+        scheme.to_ascii_lowercase(),
+        authority.to_ascii_lowercase()
+    )
 }
 
 fn parse_entry(value: &Value) -> Result<Credential, &'static str> {

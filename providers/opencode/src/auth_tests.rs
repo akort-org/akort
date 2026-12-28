@@ -217,6 +217,25 @@ fn enterprise_url_scopes_oauth_identities_and_normalizes_case_and_trailing_slash
 }
 
 #[test]
+fn enterprise_url_normalizes_scheme_and_authority_while_preserving_path_case() {
+    let mixed = auth_files(
+        br#"{"github":{"type":"oauth","access":"acc","refresh":"ref","expires":1700000000,"accountId":"alice","enterpriseUrl":"https://Ent.Example.COM/OrgA/"}}"#,
+    );
+    let normalized = auth_files(
+        br#"{"github":{"type":"oauth","access":"acc","refresh":"ref","expires":1700000000,"accountId":"alice","enterpriseUrl":"https://ent.example.com/OrgA"}}"#,
+    );
+    let lower_path = auth_files(
+        br#"{"github":{"type":"oauth","access":"acc","refresh":"ref","expires":1700000000,"accountId":"alice","enterpriseUrl":"https://ent.example.com/orga"}}"#,
+    );
+    let ids_mixed = LoginAccount.identify(&mixed, None).unwrap();
+    let ids_normalized = LoginAccount.identify(&normalized, None).unwrap();
+    let ids_lower_path = LoginAccount.identify(&lower_path, None).unwrap();
+    assert_eq!(ids_mixed, ids_normalized);
+    assert_ne!(ids_mixed[0], ids_lower_path[0]);
+    assert_ne!(ids_mixed[1], ids_lower_path[1]);
+}
+
+#[test]
 fn length_prefixed_encoding_prevents_delimiter_collisions() {
     assert_ne!(
         encode_parts(&["a|3:api", "b"]),

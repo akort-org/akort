@@ -705,6 +705,54 @@ fn open_login_url_outside_tokio_returns_error_when_browser_spawn_fails_and_check
 }
 
 #[cfg(target_os = "linux")]
+#[test]
+fn reap_browser_child_sync_kills_and_reaps_when_thread_spawn_fails() {
+    use std::io::Read;
+
+    let mut child = std::process::Command::new("/bin/sh")
+        .args(["-c", "sleep 60"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    let err = reap_browser_child_sync(child, |_| {
+        Err(std::io::Error::other("reaper spawn failed"))
+    })
+    .unwrap_err();
+    assert_eq!(err, "the browser launcher could not be tracked");
+
+    let (eof_tx, eof_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut sink = Vec::new();
+        let res = stdout.read_to_end(&mut sink).map(|_| sink);
+        let _ = eof_tx.send(res);
+    });
+    let sink = eof_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("killed browser launcher closed stdout within timeout")
+        .unwrap();
+    assert!(sink.is_empty());
+
+    let ok_child = std::process::Command::new("/bin/sh")
+        .args(["-c", "exit 0"])
+        .spawn()
+        .unwrap();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    reap_browser_child_sync(ok_child, move |task| {
+        std::thread::Builder::new()
+            .name("akort-login-browser-reap-test".into())
+            .spawn(move || {
+                task();
+                let _ = done_tx.send(());
+            })
+    })
+    .unwrap();
+    done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("reaper thread ran to completion within timeout");
+}
+
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn open_login_url_launches_browser_for_xdg_printed_url() {
     const TEST_URL: &str = "https://login.test/device?code=ABCD-1234";
