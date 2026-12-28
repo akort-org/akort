@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import shutil
 import sys
 import tempfile
 import unittest
@@ -17,6 +16,7 @@ if _SCRIPTS_DIR not in sys.path:
 from design_parity import engines  # noqa: E402
 from design_parity.manifest import Dimensions, ScreenConfig  # noqa: E402
 from design_parity.test_akort_design import (  # noqa: E402
+    _STUB_PROBE_SH,
     _make_exec,
     _make_stub_akort_design,
     _make_stub_legacy_akort_design,
@@ -24,6 +24,7 @@ from design_parity.test_akort_design import (  # noqa: E402
     _read_log,
     _run_cli,
 )
+from design_parity.test_source_check import _REAL_TOOL  # noqa: E402
 
 
 class WorkspaceRootTests(unittest.TestCase):
@@ -115,14 +116,14 @@ class WorkspaceRootTests(unittest.TestCase):
         self._touch("design/screens/main.akdesign")
         old = _make_exec(
             self.tmp / "old",
-            f"#!/bin/sh\necho call >> {self.log}\necho 'unknown flag `--direct` for `render`' >&2\nexit 2\n",
+            f"#!/bin/sh\n{_STUB_PROBE_SH}echo call >> {self.log}\necho 'unknown flag `--direct` for `render`' >&2\nexit 2\n",
         )
         rc, err = self._export("design/screens/main.akdesign", None, "--akort-design-bin", str(old))
         self.assertNotEqual(rc, 0)
         self.assertIn("does not support render --direct; upgrade it", err)
         self.assertEqual(self.log.read_text(encoding="utf-8"), "call\n")
 
-    @unittest.skipUnless(shutil.which("akort-design"), "akort-design is not installed")
+    @unittest.skipUnless(_REAL_TOOL, "akort-design >= 1.1.0 is not available")
     def test_real_direct_render_honours_node_viewport_mode_and_theme(self) -> None:
         self._touch("design/akdesign.toml", 'name = "Nested"\n')
         self._touch(

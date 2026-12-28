@@ -36,6 +36,21 @@ def _make_exec(path: Path, content: str = "#!/bin/sh\nexit 0\n") -> Path:
     return path
 
 
+_STUB_PROBE_PY = (
+    "import sys\n"
+    "if sys.argv[1:] == ['--version']:\n"
+    "    print('akort-design 1.1.0')\n"
+    "    sys.exit(0)\n"
+    "if sys.argv[1:2] == ['--root'] and sys.argv[3:4] in (['check'], ['lint'], ['fmt']):\n"
+    "    print('stub: 0 errors, 0 warnings')\n"
+    "    sys.exit(0)\n"
+)
+_STUB_PROBE_SH = (
+    "if [ \"$1\" = --version ]; then echo 'akort-design 1.1.0'; exit 0; fi\n"
+    "case \"$3\" in check|lint|fmt) exit 0;; esac\n"
+)
+
+
 def _run_cli(argv: list[str]) -> tuple[int, str, str]:
     stdout, stderr = io.StringIO(), io.StringIO()
     with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
@@ -45,6 +60,7 @@ def _run_cli(argv: list[str]) -> tuple[int, str, str]:
 
 def _make_stub_akort_design(stub_path: Path, log_path: Path, w: int = 320, h: int = 320) -> Path:
     script = f"""#!{sys.executable}
+{_STUB_PROBE_PY}
 import json, pathlib, sys
 log_path = pathlib.Path({str(log_path)!r})
 argv = sys.argv[1:]
@@ -96,6 +112,7 @@ sys.exit(2)
 
 def _make_stub_legacy_akort_design(stub_path: Path, log_path: Path, w: int = 320, h: int = 320) -> Path:
     script = f"""#!{sys.executable}
+{_STUB_PROBE_PY}
 import json, pathlib, sys
 log_path = pathlib.Path({str(log_path)!r})
 argv = sys.argv[1:]
@@ -393,7 +410,7 @@ enabled = true
 
     def test_check_failure_clears_stale_ref_and_reports_error(self) -> None:
         self._touch("design/screens/main.akdesign")
-        failing = _make_exec(self.tmp / "fail-akd", "#!/bin/sh\necho boom >&2\nexit 1\n")
+        failing = _make_exec(self.tmp / "fail-akd", f"#!/bin/sh\n{_STUB_PROBE_SH}echo boom >&2\nexit 1\n")
         mpath = self._write_manifest(
             '[[screen]]\nid = "main"\nsource = "design/screens/main.akdesign"\nview = "home"\nsize = "320x320"\nenabled = true\n'
         )
@@ -500,7 +517,7 @@ enabled = true
         self._touch("design/screens/broken.akdesign", "not valid dsl {{{\n")
         failing = _make_exec(
             self.tmp / "fail-akd",
-            f"#!{sys.executable}\n"
+            f"#!{sys.executable}\n{_STUB_PROBE_PY}"
             "import sys\n"
             "argv = sys.argv[1:]\n"
             "out = argv[argv.index('-o') + 1] if '-o' in argv else ''\n"
@@ -730,6 +747,7 @@ enabled = true
         self.assertTrue((self.out_dir / "main.ref.png").is_file())
         calls = _read_log(self.log)
         self.assertEqual(len(calls), 2)
+        self.assertIn("WARNING: screen 'main': akort-design rejected an .akd file used by design/screens/main.akd", stderr)
         self.assertEqual(calls[0]["argv"][:4], ["--root", str(self.tmp.resolve() / "design"), "render", "screens/main.akd"])
         retry_argv = calls[1]["argv"]
         self.assertNotEqual(retry_argv[1], str(self.tmp.resolve() / "design"))
@@ -750,7 +768,7 @@ enabled = true
         self._touch("design/screens/main.akd", "bad dsl")
         fail_bin = _make_exec(
             self.tmp / "parse-fail-akd",
-            f"#!{sys.executable}\nimport json, pathlib, sys\n"
+            f"#!{sys.executable}\n{_STUB_PROBE_PY}import json, pathlib, sys\n"
             f"with pathlib.Path({str(self.log)!r}).open('a', encoding='utf-8') as fh:\n"
             "    fh.write(json.dumps({'argv': sys.argv[1:]}) + '\\n')\n"
             "sys.stderr.write('parse error: unexpected token\\n')\nsys.exit(1)\n",
@@ -830,6 +848,7 @@ enabled = true
         self.assertEqual(rc, 0, stderr)
         calls = _read_log(self.log)
         self.assertEqual(len(calls), 3)
+        self.assertIn("rejected an .akd file used by design/tokens/dark.akd", stderr)
         self.assertEqual(calls[2]["argv"][calls[2]["argv"].index("--theme") + 1], "design/tokens/dark.akdesign")
         self.assertTrue(calls[2]["theme_exists"])
 
@@ -913,7 +932,7 @@ enabled = true
         self._touch("tokens/theme.akd", "tokens T {}\n")
         fail_retry = _make_exec(
             self.tmp / "fail-retry-akd",
-            f"#!{sys.executable}\nimport pathlib, sys\nargv = sys.argv[1:]\n"
+            f"#!{sys.executable}\n{_STUB_PROBE_PY}import pathlib, sys\nargv = sys.argv[1:]\n"
             "root = argv[argv.index('--root') + 1]\n"
             "entry = argv[argv.index('render') + 1]\n"
             "if entry.endswith('.akd'):\n"

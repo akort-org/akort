@@ -29,9 +29,16 @@ from .runner import (
     screen_artifact_lock,
     validate_png_file,
 )
+from .source_check import (
+    SourceValidation,
+    print_validation,
+    skipped_validation,
+    validate_sources,
+)
 
 _DEFAULT_EXPORT_TIMEOUT = 60.0
 _DEFAULT_CAPTURE_TIMEOUT = 90.0
+_DEFAULT_VALIDATE_TIMEOUT = 60.0
 
 
 def _default_repo_root() -> Path:
@@ -347,6 +354,59 @@ def _cmd_compare(args: argparse.Namespace) -> int:
     return 0 if result.passed else 1
 
 
+def _cmd_validate(args: argparse.Namespace) -> int:
+    try:
+        _validate_timeout(args.timeout)
+        manifest = load_manifest(Path(args.manifest))
+    except (ManifestError, ValueError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    result = validate_sources(
+        manifest.screens,
+        manifest.repo_root,
+        akort_design_bin=args.akort_design_bin,
+        timeout_secs=args.timeout,
+    )
+    nothing_to_validate = result.status == "skipped"
+    if nothing_to_validate:
+        result.status = "failed"
+        result.reason = f"{result.reason} in {manifest.path}"
+    print_validation(result)
+    if args.json:
+        payload: dict[str, object] = {
+            "version": 1,
+            "manifest": str(manifest.path),
+            "validation": result.to_dict(),
+        }
+        try:
+            _write_json(Path(args.json), payload)
+        except OSError as exc:
+            print(f"ERROR: failed to write JSON report {args.json}: {exc}", file=sys.stderr)
+            return 1
+    if nothing_to_validate:
+        return 2
+    return 1 if result.failed else 0
+
+
+def _validate_for_check(
+    args: argparse.Namespace, manifest: ParityManifest, screens: Sequence[ScreenConfig]
+) -> SourceValidation:
+    if args.skip_validate:
+        result = skipped_validation("--skip-validate was passed")
+    elif args.skip_export:
+        result = skipped_validation("--skip-export reuses existing references and runs no akort-design")
+    else:
+        result = validate_sources(
+            screens,
+            manifest.repo_root,
+            akort_design_bin=args.akort_design_bin,
+            timeout_secs=args.timeout if args.timeout is not None else _DEFAULT_VALIDATE_TIMEOUT,
+        )
+    print_validation(result)
+    return result
+
+
 def _cmd_check(args: argparse.Namespace) -> int:
     try:
         if args.timeout is not None:
@@ -369,6 +429,7 @@ def _cmd_check(args: argparse.Namespace) -> int:
                 "passed": not require_enabled,
                 "summary": {"total": 0, "passed": 0, "failed": 0, "errored": 0},
                 "screens": [],
+                "validation": skipped_validation("no enabled screens").to_dict(),
             }
             if require_enabled:
                 payload["error"] = message
@@ -386,6 +447,8 @@ def _cmd_check(args: argparse.Namespace) -> int:
     desktop_bin: str | None = args.desktop_bin
     export_timeout = args.timeout if args.timeout is not None else _DEFAULT_EXPORT_TIMEOUT
     capture_timeout = args.timeout if args.timeout is not None else _DEFAULT_CAPTURE_TIMEOUT
+
+    validation = _validate_for_check(args, manifest, screens)
 
     table_rows: list[list[str]] = []
     details: list[str] = []
@@ -537,7 +600,7 @@ def _cmd_check(args: argparse.Namespace) -> int:
     for line in details:
         print(line, file=sys.stderr)
 
-    all_passed = failed_count == 0 and errored_count == 0
+    all_passed = failed_count == 0 and errored_count == 0 and not validation.failed
     if args.json:
         payload = {
             "version": 1,
@@ -549,6 +612,7 @@ def _cmd_check(args: argparse.Namespace) -> int:
                 "errored": errored_count,
             },
             "screens": screen_entries,
+            "validation": validation.to_dict(),
         }
         try:
             _write_json(Path(args.json), payload)
@@ -576,6 +640,21 @@ def build_parser(repo_root: Path | None = None) -> argparse.ArgumentParser:
     list_parser.add_argument("--manifest", default=default_manifest, help="Path to parity.toml.")
     list_parser.add_argument("--json", help="Write structured screen listing JSON to path.")
     list_parser.set_defaults(handler=_cmd_list)
+
+    validate_parser = subparsers.add_parser(
+        "validate",
+        help="Run akort-design check, lint and fmt --check on every manifest source.",
+    )
+    validate_parser.add_argument("--manifest", default=default_manifest, help="Path to parity.toml.")
+    validate_parser.add_argument("--akort-design-bin", help="Explicit path to akort-design CLI.")
+    validate_parser.add_argument(
+        "--timeout",
+        type=float,
+        default=_DEFAULT_VALIDATE_TIMEOUT,
+        help="Per-step timeout in seconds.",
+    )
+    validate_parser.add_argument("--json", help="Write JSON validation report to path.")
+    validate_parser.set_defaults(handler=_cmd_validate)
 
     export_parser = subparsers.add_parser(
         "export", help="Export reference PNGs via akort-design or OpenPencil."
@@ -672,7 +751,7 @@ def build_parser(repo_root: Path | None = None) -> argparse.ArgumentParser:
 
     check_parser = subparsers.add_parser(
         "check",
-        help="Export, capture, and compare selected screens.",
+        help="Validate, export, capture, and compare selected screens.",
     )
     check_parser.add_argument("--manifest", default=default_manifest, help="Path to parity.toml.")
     check_parser.add_argument(
@@ -701,7 +780,12 @@ def build_parser(repo_root: Path | None = None) -> argparse.ArgumentParser:
     check_parser.add_argument(
         "--skip-export",
         action="store_true",
-        help="Reuse existing <out-dir>/<id>.ref.png files instead of exporting.",
+        help="Reuse existing <out-dir>/<id>.ref.png files instead of exporting; also skips validation.",
+    )
+    check_parser.add_argument(
+        "--skip-validate",
+        action="store_true",
+        help="Do not run akort-design check, lint and fmt --check on the selected sources.",
     )
     check_parser.add_argument(
         "--skip-capture",

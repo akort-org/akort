@@ -59,8 +59,12 @@ jobs:
         run: scripts/test.sh
 
   design-parity:
-    name: Design parity (Python harness, manifest, token parity)
+    name: Design parity (akort-design v1.1.0, tokens, live captures)
     runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      AKORT_DESIGN_VERSION: "1.1.0"
+      AKORT_DESIGN_COMMIT: 0a52a98548ef43802ee6850de5543511823917ab
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -84,15 +88,22 @@ jobs:
             libxcb-xfixes0-dev \
             pkg-config \
             python3-numpy \
-            python3-pil
+            python3-pil \
+            xvfb \
+            imagemagick \
+            libvulkan1 \
+            mesa-vulkan-drivers
+      - name: Check capture prerequisites
+        run: |
+          command -v Xvfb
+          command -v import
+          ls /usr/share/vulkan/icd.d/lvp_icd*.json
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: "1.100.1"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: ci-ubuntu-design-parity
-      - name: Python design-parity tests
-        run: python3 -m unittest discover -s scripts/design_parity -p 'test_*.py'
       - name: Validate design/parity.toml manifest
         run: |
           ./scripts/design-parity list --json "$RUNNER_TEMP/parity-list.json"
@@ -114,8 +125,64 @@ jobs:
           set -e
           test "$rc" -eq 2
           python3 -c 'import json, os; p = os.path.join(os.environ["RUNNER_TEMP"], "disabled-parity-report.json"); data = json.load(open(p, encoding="utf-8")); assert data.get("passed") is False and data.get("error"), f"unexpected report: {data!r}"'
+      - name: Restore akort-design
+        id: akort-design-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.akort-design-v${{ env.AKORT_DESIGN_VERSION }}
+          key: akort-design-${{ env.AKORT_DESIGN_COMMIT }}-no-default-features-${{ runner.os }}-${{ runner.arch }}
+      - name: Install akort-design
+        if: steps.akort-design-cache.outputs.cache-hit != 'true'
+        run: |
+          cargo install --git https://github.com/akort-org/akort-design --tag "v$AKORT_DESIGN_VERSION" \
+            --locked --no-default-features --bin akort-design --root "$HOME/.akort-design-v$AKORT_DESIGN_VERSION"
+      - name: Verify akort-design version and source commit
+        run: |
+          root="$HOME/.akort-design-v$AKORT_DESIGN_VERSION"
+          actual="$("$root/bin/akort-design" --version)"
+          if [ "$actual" != "akort-design $AKORT_DESIGN_VERSION" ]; then
+            echo "::error::expected 'akort-design $AKORT_DESIGN_VERSION', got '$actual'"
+            exit 1
+          fi
+          if ! grep -F "#$AKORT_DESIGN_COMMIT" "$root/.crates.toml"; then
+            echo "::error::akort-design was not built from $AKORT_DESIGN_COMMIT"
+            cat "$root/.crates.toml"
+            exit 1
+          fi
+          echo "$root/bin" >> "$GITHUB_PATH"
+      # Saved here, not in a post step, so a later parity failure still keeps the build.
+      - name: Save akort-design
+        if: steps.akort-design-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.akort-design-v${{ env.AKORT_DESIGN_VERSION }}
+          key: ${{ steps.akort-design-cache.outputs.cache-primary-key }}
+      # Before the unit tests, which also validate the workspace but write no report to upload.
+      - name: Validate design workspace (check, lint, fmt)
+        run: ./scripts/design-parity validate --json "$RUNNER_TEMP/validation-report.json"
+      - name: Python design-parity tests
+        run: python3 -m unittest discover -s scripts/design_parity -p 'test_*.py'
       - name: akort-gpui token parity test
         run: cargo test -p akort-gpui --test design_token_parity
+      - name: Build akort-desktop
+        run: cargo build -p akort-desktop
+      - name: Compare live captures with design exports
+        run: |
+          ./scripts/design-parity check --require-enabled \
+            --desktop-bin target/debug/akort-desktop \
+            --json "$RUNNER_TEMP/parity-report.json"
+      - name: Upload parity artifacts
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: design-parity
+          path: |
+            design/.parity-out
+            ${{ runner.temp }}/parity-report.json
+            ${{ runner.temp }}/validation-report.json
+          include-hidden-files: true
+          if-no-files-found: warn
+          retention-days: 14
 
   rust-macos:
     name: Rust macOS (daemon, shim, bridge, client, desktop)
