@@ -5,9 +5,7 @@ use gpui::{
     StatefulInteractiveElement, Styled, div, px,
 };
 
-use crate::import_wizard::{
-    WorkspacePickerSummary, ensure_discovery_scan, workspace_picker_summary,
-};
+use crate::import_wizard::{WorkspacePickerSummary, drive_discovery, workspace_picker_summary};
 use akort_ui_kit::components;
 use akort_ui_kit::theme;
 use akort_ui_session::session::{
@@ -236,7 +234,7 @@ pub(super) fn render_step_start(
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> StepContent {
-    ensure_discovery_scan(cx);
+    drive_discovery(session, cx);
     let ws_summary = workspace_picker_summary(session, cx);
     let workspaces_value = workspaces_summary_value(session, &ws_summary);
 

@@ -13,11 +13,12 @@ use crate::v1;
 use akort_ui_session::session::{DesktopSession, OnboardingBatchPhase};
 
 use super::detect::{DetectedLocalRepo, looks_like_folder_path};
+use super::discovery::{DiscoveryProgress, discovery_progress, discovery_settled};
 use super::items::{
     ImportItemGroup, classify_import_item_group, item_id, parse_skipped_cap_summary,
 };
 use super::model::{ImportSourceKind, expand_leading_tilde};
-use super::scan::{cached_local_git_repos, cached_root_aliases, first_scan_pending};
+use super::scan::{cached_local_git_repos, cached_root_aliases};
 use super::state::{ensure_session_selection, ui_state};
 
 #[derive(Debug, Clone)]
@@ -47,8 +48,9 @@ pub struct WorkspacePickerSummary {
     pub stale_count: usize,
     pub keep_older_history_background: bool,
     pub import_in_progress: bool,
-    /// Local repos are not known yet, so the counts are incomplete.
+    /// Discovery has not settled, so the counts are incomplete.
     pub scanning: bool,
+    pub discovery: DiscoveryProgress,
 }
 
 fn source_kind_to_workspace_source(kind: ImportSourceKind) -> WorkspaceSourceKind {
@@ -428,9 +430,10 @@ pub fn discover_workspaces_from_session(
 pub(super) fn summarize_workspaces(
     session: &DesktopSession,
     workspaces: &[DiscoveredWorkspace],
-    cx: &mut App,
+    cx: &mut Context<DesktopSession>,
 ) -> WorkspacePickerSummary {
-    let scanning = first_scan_pending(session, cx);
+    let scanning = !discovery_settled(session, cx);
+    let discovery = discovery_progress(session, cx);
     let st = ui_state(cx);
     let mut summary = WorkspacePickerSummary {
         total_discovered: workspaces.len(),
@@ -438,6 +441,7 @@ pub(super) fn summarize_workspaces(
         import_in_progress: session.onboarding_workspaces_batch.phase
             == OnboardingBatchPhase::Running,
         scanning,
+        discovery,
         ..WorkspacePickerSummary::default()
     };
     for ws in workspaces {
@@ -454,7 +458,10 @@ pub(super) fn summarize_workspaces(
     summary
 }
 
-pub fn workspace_picker_summary(session: &DesktopSession, cx: &mut App) -> WorkspacePickerSummary {
+pub fn workspace_picker_summary(
+    session: &DesktopSession,
+    cx: &mut Context<DesktopSession>,
+) -> WorkspacePickerSummary {
     let workspaces = discover_workspaces_from_session(session, cx);
     ensure_session_selection(session, &workspaces, cx);
     summarize_workspaces(session, &workspaces, cx)
@@ -519,13 +526,17 @@ pub(super) fn try_add_folder_path(
             return false;
         }
     };
+    let settled = discovery_settled(session, cx);
     let st = ui_state(cx);
     if !st.manual_folders.contains(&canonical) {
         st.manual_folders.push(canonical.clone());
     }
     st.selected_paths.insert(canonical);
-    st.selection_initialized = true;
-    st.user_edited_selection = true;
+    // Until discovery settles, the folder joins the default selection instead of replacing it.
+    if settled {
+        st.selection_initialized = true;
+        st.user_edited_selection = true;
+    }
     st.active_bucket = RecencyBucket::Active14d;
     session.last_error = None;
     true

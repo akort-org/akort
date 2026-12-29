@@ -1,4 +1,5 @@
 mod detect;
+mod discovery;
 mod history_detail;
 mod history_drawer;
 mod items;
@@ -20,7 +21,6 @@ use gpui::{
     ParentElement, SharedString, StatefulInteractiveElement, Styled, div, px,
 };
 
-use crate::v1;
 use akort_ui_kit::components;
 use akort_ui_kit::layout::LayoutRects;
 use akort_ui_kit::theme::{self, AgentState, Token};
@@ -30,6 +30,8 @@ pub use detect::{
     DetectedImportSource, DetectedLocalRepo, detect_local_git_repos, detect_local_sources,
     shorten_home_path,
 };
+pub(crate) use discovery::drive_discovery;
+pub use discovery::{DiscoveryProgress, DiscoverySource, DiscoveryStatus};
 pub use items::{
     ImportCapReason, ImportItemGroup, ImportPreviewCounts, SkippedCapSummary,
     classify_import_item_group, compute_selected_item_ids, is_mcp_definition_item,
@@ -42,7 +44,6 @@ pub use model::{
     import_status_presentation, openable_mission_id, resolve_selected_manifest_id,
     step_pill_active,
 };
-pub(crate) use scan::ensure_discovery_scan;
 pub use state::{set_keep_older_history_background, set_selected_workspace_paths};
 pub use workspace_data::{
     WorkspacePickerOptions, WorkspacePickerSummary, add_manual_folder_path,
@@ -161,7 +162,6 @@ pub fn render_import_wizard(
         cx,
     );
     let drawer = history_drawer::render_history_drawer(session, bump, cx);
-    let session_id = cx.entity_id();
 
     let header = div()
         .flex()
@@ -209,18 +209,8 @@ pub fn render_import_wizard(
                     TEXT_BODY,
                     "Refresh",
                 ))
-                .on_click(cx.listener(move |session, _: &ClickEvent, _, cx| {
-                    state::invalidate_discovery_caches(session_id, cx);
-                    session.refresh_imports(cx);
-                    let refs: Vec<v1::Ref> = session
-                        .import_manifests()
-                        .into_iter()
-                        .filter_map(|m| m.r#ref.clone())
-                        .collect();
-                    for m_ref in refs {
-                        session.refresh_import_items(m_ref, cx);
-                    }
-                    cx.notify();
+                .on_click(cx.listener(|session, _: &ClickEvent, _, cx| {
+                    discovery::restart_discovery(session, cx);
                 })),
         );
 

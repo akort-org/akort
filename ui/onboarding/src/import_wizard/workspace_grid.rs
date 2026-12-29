@@ -10,12 +10,9 @@ use akort_ui_kit::layout::LayoutRects;
 use akort_ui_kit::theme::{self, Token};
 use akort_ui_session::session::DesktopSession;
 
-use super::model::build_import_source_ref;
-use super::scan::{SCANNING_COPY, ensure_discovery_scan, scan_pending};
-use super::state::{
-    bind_session_scope, ensure_auto_source_previews, ensure_initial_hydration,
-    ensure_session_selection, ui_state, workspace_filter_input,
-};
+use super::discovery::{drive_discovery, restart_discovery};
+use super::scan::SCANNING_COPY;
+use super::state::{ensure_session_selection, ui_state, workspace_filter_input};
 use super::workspace_card::{
     bucket_pill, bulk_btn, render_opt_in_row, render_primary_footer, render_repo_card,
 };
@@ -31,15 +28,14 @@ use super::{
 
 fn render_top_bar(
     session: &DesktopSession,
-    discovered: usize,
+    summary: &WorkspacePickerSummary,
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> (Div, String) {
-    let filter_input = workspace_filter_input(discovered, cx);
+    let filter_input = workspace_filter_input(summary.total_discovered, cx);
     let query = filter_input.read(cx).text().trim().to_ascii_lowercase();
     let open_input = filter_input.clone();
     let unpreviewed = unpreviewed_local_sources(session, cx);
-    ensure_auto_source_previews(session, &unpreviewed, cx);
 
     let mut bar = div()
         .flex()
@@ -101,7 +97,7 @@ fn render_top_bar(
                 })),
         );
 
-    if !unpreviewed.is_empty() {
+    if !summary.scanning && !unpreviewed.is_empty() {
         let n = unpreviewed.len();
         bar = bar.child(
             div()
@@ -128,14 +124,8 @@ fn render_top_bar(
                     )
                     .font_weight(FontWeight::MEDIUM),
                 )
-                .on_click(cx.listener(move |session, _: &ClickEvent, _, cx| {
-                    let env_id = session.snapshot.environment_id.clone();
-                    for src in &unpreviewed {
-                        if let Ok(r) = build_import_source_ref(src.kind, &src.full_path, &env_id) {
-                            session.preview_import(r, cx);
-                        }
-                    }
-                    cx.notify();
+                .on_click(cx.listener(|session, _: &ClickEvent, _, cx| {
+                    restart_discovery(session, cx);
                 })),
         );
     }
@@ -149,16 +139,14 @@ pub fn render_workspace_picker(
     cx: &mut Context<DesktopSession>,
 ) -> (AnyElement, WorkspacePickerSummary) {
     let bump = layout.type_bump;
-    bind_session_scope(cx.entity_id(), cx);
-    ensure_initial_hydration(session, cx);
-    ensure_discovery_scan(cx);
+    drive_discovery(session, cx);
 
     let workspaces = discover_workspaces_from_session(session, cx);
     ensure_session_selection(session, &workspaces, cx);
     let summary = summarize_workspaces(session, &workspaces, cx);
     let now_ms = reference_now_ms(session);
 
-    let (top_bar, query) = render_top_bar(session, summary.total_discovered, bump, cx);
+    let (top_bar, query) = render_top_bar(session, &summary, bump, cx);
     let (active_bucket, selected_paths, keep_older) = {
         let st = ui_state(cx);
         (
@@ -389,7 +377,7 @@ pub fn render_workspace_picker(
                     components::mono(
                         theme::size::MONO_COUNTER + bump,
                         TEXT_TERTIARY,
-                        if !session.is_shadow() && scan_pending(cx) {
+                        if summary.scanning {
                             format!("{} discovered · {SCANNING_COPY}", summary.total_discovered)
                         } else {
                             format!("{} total discovered", summary.total_discovered)

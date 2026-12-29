@@ -5,6 +5,8 @@ use gpui::{
     Entity, IntoElement, ParentElement, Render, Styled, TestAppContext, Window, div, px, size,
 };
 
+use super::super::discovery::discovery_settled;
+use super::super::discovery::tests::Live;
 use super::super::render_import_wizard;
 use super::super::state::invalidate_discovery_caches;
 use super::*;
@@ -64,7 +66,7 @@ fn the_scan_runs_in_the_background_once_and_never_overwrites_an_invalidation(
     start(cx, "first");
     start(cx, "second");
     assert_eq!(runs.load(Ordering::SeqCst), 0, "nothing runs on the caller");
-    assert!(session.update(cx, |s, cx| first_scan_pending(s, cx)));
+    assert!(cx.update(scan_pending));
     cx.run_until_parked();
     assert_eq!(runs.load(Ordering::SeqCst), 1, "one scan in flight");
     assert_eq!(repo_names(cx), ["first"]);
@@ -87,13 +89,13 @@ fn the_scan_runs_in_the_background_once_and_never_overwrites_an_invalidation(
 }
 
 #[gpui::test]
-fn the_wizard_says_scanning_until_the_first_result(cx: &mut TestAppContext) {
-    let session = test_session(cx, true);
+fn the_wizard_says_scanning_until_discovery_settles(cx: &mut TestAppContext) {
+    let live = Live::open(cx);
     let running = cx
         .update(|cx| ui_state(cx).scan.begin())
         .expect("a scan runs");
 
-    let (host, vcx) = cx.add_window_view(|_, _| Host(session.clone()));
+    let (host, vcx) = cx.add_window_view(|_, _| Host(live.session.clone()));
     let mut vcx = vcx.clone();
     vcx.simulate_resize(size(px(1512.0), px(960.0)));
     vcx.run_until_parked();
@@ -105,6 +107,12 @@ fn the_wizard_says_scanning_until_the_first_result(cx: &mut TestAppContext) {
         assert!(st.scan.settle(running));
         st.discovered = Some(found("fresh"));
     });
+    host.update(&mut vcx, |_, cx| cx.notify());
+    vcx.run_until_parked();
+    assert!(live.update(&mut vcx, |s, cx| !discovery_settled(s, cx)));
+    assert!(!vcx.update(|_, cx| ui_state(cx).selection_initialized));
+
+    live.settle(&mut vcx);
     host.update(&mut vcx, |_, cx| cx.notify());
     vcx.run_until_parked();
     assert!(vcx.debug_bounds("workspace-picker-scanning").is_none());

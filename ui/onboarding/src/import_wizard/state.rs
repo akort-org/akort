@@ -9,8 +9,10 @@ use akort_ui_kit::text_input::{TextInput, TextInputConfig, TextInputEvent, input
 use akort_ui_session::session::DesktopSession;
 
 use super::detect::DetectedImportSource;
+use super::discovery::SessionDiscovery;
 use super::model::ImportSourceKind;
-use super::scan::{LocalDiscovery, first_scan_pending};
+use super::scan::LocalDiscovery;
+use super::workspace_data::discover_workspaces_from_session;
 
 pub(super) const SOURCE_INPUT_KEY: &str = "import-wizard-source-path";
 pub(super) const WORKSPACE_FILTER_INPUT_KEY: &str = "import-wizard-workspace-filter";
@@ -31,11 +33,13 @@ pub(super) struct ImportWizardUiState {
     pub scan: ScanSlot,
     /// Last finished scan, kept on screen while a newer one runs.
     pub discovered: Option<LocalDiscovery>,
+    /// The last finished scan gave no result, so `discovered` is older or missing.
+    pub scan_failed: bool,
     subscribed_inputs: HashSet<EntityId>,
-    initial_refreshed_sessions: HashSet<EntityId>,
-    initial_refresh_settled: HashSet<EntityId>,
-    auto_previewed_sources: HashSet<(EntityId, String)>,
-    hydrated_manifests: HashSet<(EntityId, String)>,
+    pub discovery: HashMap<EntityId, SessionDiscovery>,
+    pub initial_refreshed_sessions: HashSet<EntityId>,
+    /// Manifests whose items were asked for.
+    pub hydrated_manifests: HashSet<(EntityId, String)>,
 }
 
 impl Global for ImportWizardUiState {}
@@ -57,10 +61,10 @@ impl Default for ImportWizardUiState {
             deselected_items: HashMap::new(),
             scan: ScanSlot::default(),
             discovered: None,
+            scan_failed: false,
             subscribed_inputs: HashSet::new(),
+            discovery: HashMap::new(),
             initial_refreshed_sessions: HashSet::new(),
-            initial_refresh_settled: HashSet::new(),
-            auto_previewed_sources: HashSet::new(),
             hydrated_manifests: HashSet::new(),
         }
     }
@@ -94,15 +98,36 @@ pub fn set_selected_workspace_paths(paths: impl IntoIterator<Item = String>, cx:
     st.user_edited_selection = true;
 }
 
-/// Waits for the first scan, so its active repos are preselected with the rest.
+/// Shadow sessions select active workspaces as their items arrive; live ones wait for `settle_session_selection`.
 pub(super) fn ensure_session_selection(
     session: &DesktopSession,
     workspaces: &[DiscoveredWorkspace],
     cx: &mut App,
 ) {
-    if !first_scan_pending(session, cx) {
+    if session.is_shadow() {
         ensure_selection_initialized(workspaces, cx);
     }
+}
+
+/// Selects the active workspaces of a settled run, once; a selection the user edited stays.
+pub(super) fn settle_session_selection(session: &DesktopSession, cx: &mut Context<DesktopSession>) {
+    let session_id = cx.entity_id();
+    let st = ui_state(cx);
+    if st.selection_initialized || st.active_session_id != Some(session_id) {
+        return;
+    }
+    if !st.user_edited_selection {
+        let workspaces = discover_workspaces_from_session(session, cx);
+        ui_state(cx).selected_paths = active_paths(&workspaces).collect();
+    }
+    ui_state(cx).selection_initialized = true;
+}
+
+fn active_paths(workspaces: &[DiscoveredWorkspace]) -> impl Iterator<Item = String> {
+    workspaces
+        .iter()
+        .filter(|ws| ws.bucket == RecencyBucket::Active14d)
+        .map(|ws| ws.canonical_path.clone())
 }
 
 pub(super) fn ensure_selection_initialized(workspaces: &[DiscoveredWorkspace], cx: &mut App) {
@@ -113,105 +138,14 @@ pub(super) fn ensure_selection_initialized(workspaces: &[DiscoveredWorkspace], c
     if st.user_edited_selection {
         return;
     }
-    for ws in workspaces {
-        if ws.bucket == RecencyBucket::Active14d {
-            st.selected_paths.insert(ws.canonical_path.clone());
-        }
-    }
+    st.selected_paths.extend(active_paths(workspaces));
     st.selection_initialized = true;
-}
-
-pub(super) fn ensure_initial_hydration(session: &DesktopSession, cx: &mut Context<DesktopSession>) {
-    let session_id = cx.entity_id();
-    let manifests = session.import_manifests();
-    if manifests.is_empty() && ui_state(cx).initial_refreshed_sessions.insert(session_id) {
-        let weak = cx.weak_entity();
-        cx.defer(move |cx| {
-            let _ = weak.update(cx, |s, cx| {
-                s.refresh_imports_then(cx, move |_, cx| {
-                    ui_state(cx).initial_refresh_settled.insert(session_id);
-                    cx.notify();
-                });
-            });
-        });
-        return;
-    }
-    if !manifests.is_empty() {
-        ui_state(cx).initial_refresh_settled.insert(session_id);
-    }
-    let mut to_hydrate = Vec::new();
-    {
-        let seen = &mut ui_state(cx).hydrated_manifests;
-        for manifest in manifests {
-            let Some(m_ref) = manifest.r#ref.clone() else {
-                continue;
-            };
-            if manifest.item_count == 0 || !session.import_items(&m_ref.id).is_empty() {
-                continue;
-            }
-            if seen.insert((session_id, m_ref.id.clone())) {
-                to_hydrate.push(m_ref);
-            }
-        }
-    }
-    if !to_hydrate.is_empty() {
-        let weak = cx.weak_entity();
-        cx.defer(move |cx| {
-            let _ = weak.update(cx, |s, cx| {
-                for manifest_ref in to_hydrate {
-                    s.refresh_import_items(manifest_ref, cx);
-                }
-            });
-        });
-    }
-}
-
-/// Automatically runs read-only `PreviewImport` once per detected local source (T3 Code, Claude Code, Codex)
-/// after initial manifests and local discovery settle, so their projects and threads merge automatically.
-pub(super) fn ensure_auto_source_previews(
-    session: &DesktopSession,
-    unpreviewed: &[DetectedImportSource],
-    cx: &mut Context<DesktopSession>,
-) {
-    if session.is_shadow() || unpreviewed.is_empty() || first_scan_pending(session, cx) {
-        return;
-    }
-    let session_id = cx.entity_id();
-    if !ui_state(cx).initial_refresh_settled.contains(&session_id) {
-        return;
-    }
-    let env_id = session.snapshot.environment_id.clone();
-    let mut refs = Vec::new();
-    {
-        let seen = &mut ui_state(cx).auto_previewed_sources;
-        for src in unpreviewed {
-            let key = format!("{}:{}", src.kind.as_ref_kind(), src.full_path);
-            if seen.insert((session_id, key))
-                && let Ok(r) =
-                    super::model::build_import_source_ref(src.kind, &src.full_path, &env_id)
-            {
-                refs.push(r);
-            }
-        }
-    }
-    if !refs.is_empty() {
-        let weak = cx.weak_entity();
-        cx.defer(move |cx| {
-            let _ = weak.update(cx, |s, cx| {
-                for source_ref in refs {
-                    s.preview_import(source_ref, cx);
-                }
-            });
-        });
-    }
 }
 
 pub(super) fn invalidate_discovery_caches(session_id: EntityId, cx: &mut App) {
     let st = ui_state(cx);
     st.scan.invalidate();
     st.hydrated_manifests.retain(|(sid, _)| *sid != session_id);
-    st.auto_previewed_sources
-        .retain(|(sid, _)| *sid != session_id);
 }
 
 pub(super) fn workspace_filter_input(

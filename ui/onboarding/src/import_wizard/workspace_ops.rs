@@ -7,6 +7,7 @@ use crate::v1;
 use akort_ui_session::session::{DesktopSession, OnboardingStep, WorkspaceImportOp};
 
 use super::detect::DetectedImportSource;
+use super::discovery::discovery_settled;
 use super::items::item_id;
 use super::model::ImportSourceKind;
 use super::scan::{cached_detected_sources, cached_root_aliases};
@@ -16,6 +17,17 @@ use super::workspace_data::{
     manifest_covers_local_source,
 };
 
+/// The manifest was made from this source, whatever became of it since.
+pub(super) fn manifest_matches_source(
+    manifest: &v1::ImportManifest,
+    source: &DetectedImportSource,
+) -> bool {
+    manifest.source_ref.as_ref().is_some_and(|r| {
+        ImportSourceKind::from_ref_kind(&r.kind) == Some(source.kind)
+            && canonical_source_path(&r.id) == canonical_source_path(&source.full_path)
+    })
+}
+
 pub(super) fn unpreviewed_local_sources_from_parts<'a>(
     manifests: &[&'a v1::ImportManifest],
     items_for: impl Fn(&str) -> Vec<&'a v1::ImportItem>,
@@ -24,19 +36,8 @@ pub(super) fn unpreviewed_local_sources_from_parts<'a>(
     detected
         .into_iter()
         .filter(|src| {
-            let src_canon = canonical_source_path(&src.full_path);
             !manifests.iter().any(|m| {
-                let kind_match = m
-                    .source_ref
-                    .as_ref()
-                    .and_then(|r| ImportSourceKind::from_ref_kind(&r.kind))
-                    == Some(src.kind);
-                let path_match = m
-                    .source_ref
-                    .as_ref()
-                    .and_then(|r| canonical_source_path(&r.id))
-                    == src_canon;
-                if !(kind_match && path_match) {
+                if !manifest_matches_source(m, src) {
                     return false;
                 }
                 let items = m
@@ -79,8 +80,12 @@ fn manifest_label(manifest: &v1::ImportManifest, manifest_id: &str) -> String {
 
 pub fn build_workspace_import_ops(
     session: &DesktopSession,
-    cx: &mut App,
+    cx: &mut Context<DesktopSession>,
 ) -> (Vec<WorkspaceImportOp>, usize) {
+    if !discovery_settled(session, cx) {
+        tracing::warn!("no workspace import before discovery settles");
+        return (Vec::new(), 0);
+    }
     let workspaces = discover_workspaces_from_session(session, cx);
     ensure_session_selection(session, &workspaces, cx);
     let (selected_paths, keep_older) = {
@@ -232,6 +237,10 @@ pub fn trigger_workspace_import_with_advance(
     advance_on_success: Option<OnboardingStep>,
     cx: &mut Context<DesktopSession>,
 ) -> usize {
+    if !discovery_settled(session, cx) {
+        tracing::warn!("ignored a workspace import before discovery settled");
+        return 0;
+    }
     let (ops, selected_count) = build_workspace_import_ops(session, cx);
     session.last_error = None;
     session.run_workspace_import_batch(ops, advance_on_success, cx);
