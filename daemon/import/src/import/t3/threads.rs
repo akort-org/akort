@@ -93,6 +93,9 @@ pub(super) fn count_thread_messages(
             if !visible && hidden <= MAX_HIDDEN_ROWS {
                 continue;
             }
+            let unsure = usize::from(!visible);
+            let report = reader.report();
+            report.lost("umcode_hidden_messages_window", Some(name), unsure);
         }
         return Ok(if count.more {
             UNCOUNTED

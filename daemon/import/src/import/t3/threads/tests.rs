@@ -186,6 +186,23 @@ fn the_preview_and_the_loader_agree_on_how_many_hidden_rows_are_read() {
 }
 
 #[test]
+fn the_text_of_the_first_message_past_the_limit_is_never_loaded() {
+    let conn = umcode_db(&[("t", "1", &lineage("t", None, "", ""))]);
+    add_row(&conn, 1, "user", false, &"x".repeat(1024 * 1024));
+    add_row(&conn, 2, "user", false, "small");
+    // Loading a longer value than this fails the statement.
+    conn.set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH, 100_000)
+        .unwrap();
+    let schema = Schema::load(&conn).unwrap();
+    for (turns, kept) in [(1, vec!["small"]), (0, vec![])] {
+        let loaded = load_one_thread(&Reader::new(&conn), &schema, "t", &share(turns)).unwrap();
+        assert_eq!(texts(&loaded), kept);
+        assert_eq!(loaded.truncated_earlier, 2 - turns);
+    }
+    assert!(load_one_thread(&Reader::new(&conn), &schema, "t", &share(2)).is_err());
+}
+
+#[test]
 fn root_bodies_are_cut_in_sqlite_and_unreadable_ones_are_told_from_the_turn_limit() {
     let conn = umcode_db(&[("t", "1", &lineage("t", None, "", ""))]);
     let text = |text: &str| serde_json::json!({ "text": text }).to_string();

@@ -73,3 +73,22 @@ fn the_todo_and_plan_reads_sort_no_more_than_one_group_of_equal_keys() {
     let (todos, log) = read(None, &main);
     assert_eq!((titles(&todos), log.as_str()), (vec!["one"], ""));
 }
+
+#[test]
+fn a_plan_of_a_run_is_found_without_the_thread_index() {
+    let main = db(UMCODE_MAIN_SQL);
+    main.execute_batch("DROP INDEX orchestration_v2_projection_plans_thread_idx;")
+        .unwrap();
+    add_run(&main, "r", 1);
+    add_plan(
+        &main,
+        "p",
+        Some("r"),
+        "todo_list",
+        "active",
+        &steps(&[("one", "pending")]),
+    );
+    let (todos, log) = read(None, &main);
+    assert_eq!(titles(&todos), ["one"]);
+    assert!(log.contains("umcode_query_refused"), "{log}");
+}

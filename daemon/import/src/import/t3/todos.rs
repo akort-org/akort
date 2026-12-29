@@ -348,8 +348,11 @@ fn latest_plan(
         sql: "SELECT 1 FROM orchestration_v2_projection_plans
               WHERE thread_id = ?1 AND kind = ?2 AND status <> 'superseded' LIMIT 1",
     };
-    if main.one(any, &[&thread_id, &kind], |_| Ok(()))?.is_none() {
-        return Ok(None);
+    match main.one(any, &[&thread_id, &kind], |_| Ok(())) {
+        Ok(None) => return Ok(None),
+        // Without a thread index the lookup by run may still work; the reader has warned.
+        Ok(Some(())) | Err(ReadError::NoIndex(_)) => {}
+        Err(err) => return Err(err),
     }
     for (name, sql) in [
         ("umcode_plan_by_run", &by_run),
