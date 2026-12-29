@@ -353,6 +353,44 @@ fn a_stored_edge_without_a_contract_does_not_refuse_new_work() {
 }
 
 #[test]
+fn a_contract_from_another_node_never_satisfies_a_stored_edge() {
+    let mut state = base_state("m1");
+    for id in ["a", "b", "x", "y"] {
+        add_existing_node(&mut state, "m1", id, PlanNodeKind::Lane, "");
+    }
+    for (id, from, to, output) in [("e1", "a", "b", "contract:api@>=1"), ("e2", "x", "y", "")] {
+        let stored = v1::Edge {
+            prerequisite_id: from.into(),
+            dependent_id: to.into(),
+            required_output: output.into(),
+            ..Default::default()
+        };
+        state.tables.edges.insert(id.into(), stored);
+    }
+    let run = |publisher: &str| {
+        let input = CommitDagInput {
+            mission_id: "m1".into(),
+            repo_id: Some("atlas-app".into()),
+            expected_revision: 0,
+            client_request_id: "req-publisher".into(),
+            nodes: vec![node("c", PlanNodeKind::Lane, &["src/c.rs"])],
+            edges: vec![],
+            contracts: vec![contract("api", publisher, 1)],
+            dry_run: true,
+        };
+        evaluate_dry_run(None, &state, &Actor::owner(), &input, 0)
+    };
+    let CommitDagOutcome::Rejected(r) = run("c") else {
+        panic!("node c must not publish what b expects from a")
+    };
+    assert_eq!(r.diagnostics.len(), 1, "{:?}", r.diagnostics);
+    assert_eq!(r.diagnostics[0]["prerequisite_id"], "a");
+    let CommitDagOutcome::Accepted(_) = run("a") else {
+        panic!("the expected publisher is accepted")
+    };
+}
+
+#[test]
 fn p1_2_injective_edge_keys_and_p1_3_subtree_authz_and_foreign_redaction() {
     assert_ne!(
         commit_dag_edge_key("a-b", "c"),
