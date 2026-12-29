@@ -20,7 +20,7 @@ tokio-stream.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 uuid.workspace = true
-raw-window-handle = "0.6"
+raw-window-handle.workspace = true
 
 [dev-dependencies]
 akort-ui-session = { workspace = true, features = ["test-support"] }

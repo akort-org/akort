@@ -34,11 +34,11 @@ zeroize.workspace = true
 windows-sys.workspace = true
 
 [target.'cfg(unix)'.dependencies]
-command-fds = { version = "0.3", features = ["tokio"] }
+command-fds.workspace = true
 rustix.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
-nix = { version = "0.29", default-features = false, features = ["fs"] }
+nix = { workspace = true, features = ["fs"] }
 
 [dev-dependencies]
 akort-daemon-kernel = { workspace = true, features = ["test-support"] }

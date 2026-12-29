@@ -19,7 +19,7 @@ bytes.workspace = true
 chrono.workspace = true
 http-body-util.workspace = true
 http.workspace = true
-hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "ring"] }
+hyper-rustls.workspace = true
 hyper-util.workspace = true
 hyper.workspace = true
 parking_lot.workspace = true

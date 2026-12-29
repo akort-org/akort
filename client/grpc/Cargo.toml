@@ -20,8 +20,8 @@ prost.workspace = true
 sha2.workspace = true
 tokio.workspace = true
 tokio-stream.workspace = true
-hyper-util = { version = "0.1.22", features = ["tokio"] }
-tower = { version = "0.5.3", features = ["util"] }
+hyper-util.workspace = true
+tower = { workspace = true, features = ["util"] }
 hyper.workspace = true
 http-body-util.workspace = true
 parking_lot.workspace = true
@@ -30,7 +30,7 @@ zeroize.workspace = true
 rand.workspace = true
 base64.workspace = true
 serde_json.workspace = true
-webpki-roots = "1"
+webpki-roots.workspace = true
 rustls.workspace = true
 tokio-rustls.workspace = true
 
@@ -42,5 +42,5 @@ akort-client-core = { workspace = true, features = ["test-support"] }
 ed25519-dalek.workspace = true
 rcgen.workspace = true
 tokio-tungstenite.workspace = true
-futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+futures-util.workspace = true
 uuid.workspace = true

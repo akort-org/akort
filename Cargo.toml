@@ -53,8 +53,6 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.100"
 license = "AGPL-3.0-only"
-repository = "https://github.com/akort-org/akort"
-homepage = "https://akort.dev"
 publish = false
 
 [workspace.dependencies]
@@ -107,6 +105,7 @@ prost-types = "0.14.6"
 
 tokio = { version = "1.54", features = ["full"] }
 tokio-stream = "0.1"
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 
 rusqlite = { version = "0.44", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }
@@ -119,7 +118,6 @@ chrono = { version = "0.4", features = ["serde"] }
 icu_normalizer = { version = "2.4", default-features = false, features = ["compiled_data"] }
 jiff = "0.2"
 parking_lot = "0.12"
-smallvec = "1.16"
 
 sha2 = "0.11"
 subtle = "2.6"
@@ -130,10 +128,12 @@ hex = "0.4"
 base64 = "0.22"
 axum = "0.8"
 hyper = { version = "1", features = ["server", "client", "http1", "http2"] }
-hyper-util = { version = "0.1", features = ["tokio", "server", "server-auto", "client", "client-legacy", "http1", "http2"] }
+hyper-util = { version = "0.1.22", features = ["tokio", "server", "server-auto", "client", "client-legacy", "http1", "http2"] }
+hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "ring"] }
 http = "1"
 http-body-util = "0.1"
-tower = "0.5"
+url = "2.5"
+tower = "0.5.3"
 bytes = "1"
 zeroize = { version = "1.9", features = ["derive"] }
 snow = { version = "0.10.3", default-features = false, features = ["default-resolver", "ring-accelerated", "use-chacha20poly1305", "use-blake2", "use-curve25519", "use-getrandom", "std"] }
@@ -145,14 +145,30 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring"] }
 rcgen = { version = "0.14.12", default-features = false, features = ["ring", "pem"] }
 rustls-webpki = { version = "0.103", default-features = false, features = ["ring", "std"] }
+webpki-roots = "1"
 tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
 keyring = { version = "3.6.3", default-features = false, features = ["async-secret-service", "tokio", "crypto-rust"] }
+# Stays on 4.4: keyring already links it into akortd, so 5.x would add a second copy there.
+zbus = { version = "4.4", default-features = false, features = ["tokio"] }
 rustix = { version = "1.1", features = ["fs", "process", "time", "net", "param"] }
+nix = { version = "0.29", default-features = false }
+command-fds = { version = "0.3", features = ["tokio"] }
 windows-sys = { version = "0.61.2", default-features = false, features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Pipes", "Win32_System_Threading"] }
+winapi-util = "0.1.11"
+objc2 = "0.6.5"
+objc2-app-kit = { version = "0.3.2", default-features = false }
+objc2-core-foundation = { version = "0.3.2", default-features = false }
+objc2-core-graphics = { version = "0.3.2", default-features = false }
+objc2-foundation = { version = "0.3.2", default-features = false }
 
 uniffi = "0.33.0"
 gpui = "0.3.0"
 gpui_platform = { version = "0.3.0", features = ["wayland", "x11"] }
+raw-window-handle = "0.6"
+png = "0.18.1"
+resvg = { version = "=0.50.0", default-features = false }
+tiny-skia = { version = "=0.12.0", default-features = false, features = ["std", "simd"] }
+taffy = { version = "=0.16.1", default-features = false, features = ["std", "taffy_tree", "flexbox", "grid", "block_layout"] }
 
 # Line tables keep backtraces useful; full DWARF dominates link time and target size.
 [profile.dev]
