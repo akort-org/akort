@@ -582,7 +582,13 @@ fn advance(
 /// Root-identity fence for repos and dirs, content fence for sessions; live-safe root containment fence for snapshots.
 fn fence(row: &ImportRow, scan: Result<Scan, Rejection>) -> Result<Scan, Rejection> {
     let stale = || revision_conflict(row.record.revision().saturating_sub(1));
-    let scan = scan.map_err(|_| stale())?;
+    let scan = scan.map_err(|rejection| {
+        if rejection.issue().provider.is_some() {
+            rejection
+        } else {
+            stale()
+        }
+    })?;
     let Some(expected) = row.record.fingerprint.as_ref() else {
         return Err(stale());
     };

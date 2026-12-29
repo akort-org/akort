@@ -20,6 +20,9 @@ use crate::error::{Rejection, invalid, unsupported};
 use crate::harness::session_store::MigratedThreadMeta;
 use crate::storage::{Decision, Tx, read_meta};
 
+#[cfg(test)]
+mod tests;
+
 /// One `ImportItem` per scanned item, enriched with migration metadata and live duplicate detection.
 pub(super) fn preview_snapshot(
     tx: &mut Tx,
@@ -218,7 +221,10 @@ pub(super) fn committed_thread_identities(
         let Some(agent_id) = key.strip_prefix(prefix) else {
             continue;
         };
-        if tx.get::<v1::Agent>(agent_id).is_none() {
+        if tx
+            .get::<v1::Agent>(agent_id)
+            .is_none_or(|agent| agent.parent_id.is_some())
+        {
             continue;
         }
         let Ok(meta) = serde_json::from_str::<MigratedThreadMeta>(&raw) else {
@@ -277,11 +283,13 @@ pub(super) fn verify_snapshot_existing_copy(
             else {
                 return Ok(false);
             };
-            let native_match = thread
-                .native_session_id
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .is_some_and(|id| committed_threads.1.contains(id));
+            // Umcode threads can share one native session, so only their source identity counts.
+            let native_match = plan.flavor != SourceKind::T3Code
+                && thread
+                    .native_session_id
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .is_some_and(|id| committed_threads.1.contains(id));
             if native_match {
                 return Ok(true);
             }
