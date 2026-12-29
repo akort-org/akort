@@ -17,6 +17,7 @@ mod pairing;
 mod peer_lane;
 mod peer_router;
 mod push;
+mod read_auth;
 mod relay;
 mod remote_command;
 mod transport;
@@ -61,7 +62,11 @@ impl DaemonHost {
             .lock()
             .take()
             .expect("the fixture opened a daemon");
-        OnDaemon { daemon, fixture }
+        OnDaemon {
+            daemon,
+            fixture,
+            opened: self.opened.clone(),
+        }
     }
 }
 
@@ -69,6 +74,26 @@ impl DaemonHost {
 struct OnDaemon<F> {
     daemon: Arc<AkortDaemon>,
     fixture: F,
+    opened: Arc<Mutex<Option<Arc<AkortDaemon>>>>,
+}
+
+impl<F> OnDaemon<F> {
+    /// `reopen` closes the fixture's daemon and opens the next one on the same state.
+    fn reopen_by(self, reopen: impl FnOnce(F) -> F) -> Self {
+        let Self {
+            daemon,
+            fixture,
+            opened,
+        } = self;
+        drop(daemon);
+        let fixture = reopen(fixture);
+        let daemon = opened.lock().take().expect("the fixture reopened a daemon");
+        Self {
+            daemon,
+            fixture,
+            opened,
+        }
+    }
 }
 
 impl<F> Deref for OnDaemon<F> {
@@ -83,7 +108,7 @@ impl<F> Deref for OnDaemon<F> {
 fn the_mesh_of_this_test_binary_defaults_to_the_memory_vault() {
     let state_dir = std::path::Path::new("/state");
     assert_eq!(
-        crate::mesh::credentials::default_vault_mode(state_dir),
+        crate::mesh::credentials::test_support::default_vault_mode(state_dir),
         "memory"
     );
 }

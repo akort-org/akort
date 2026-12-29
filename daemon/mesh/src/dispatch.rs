@@ -3826,70 +3826,6 @@ mod tests {
         uncertain(fx.begin(LANE).await);
     }
 
-    fn code(result: Result<Begun, Rejection>) -> Option<IssueCode> {
-        result.expect_err("refused").code()
-    }
-
-    #[tokio::test]
-    async fn writer_rechecks_relative_and_root_paths() {
-        let fx = Fixture::new().await;
-        let state_repo = fx.root.0.join("state/wt");
-        let work_repo = fx.root.0.join("data/work/wt");
-        for repo in [&state_repo, &work_repo] {
-            std::fs::create_dir_all(repo).expect("dir");
-        }
-        for (path, expected) in [
-            (PathBuf::from("data/repo"), IssueCode::InvalidArgument),
-            (canonical(&state_repo), IssueCode::PermissionDenied),
-            (canonical(&work_repo), IssueCode::PermissionDenied),
-        ] {
-            let begin = fx.begin_with(LANE, &path);
-            let refused = fx.tx(move |tx| begin_dispatch(tx, &begin)).await;
-            assert_eq!(
-                code(refused),
-                Some(expected),
-                "writer re-check for {}",
-                path.display()
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn persisted_worktree_survives_reopen() {
-        let fx = Fixture::new().await;
-        let request = v1::DispatchBranchRequest {
-            meta: Some(v1::CommandMeta {
-                target: Some(v1::Target {
-                    mission_id: Some(MISSION.into()),
-                    node_id: Some(LANE.into()),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            }),
-            peer_env_id: PEER.into(),
-            repo_id: "repo".into(),
-            trust_profile: "default".into(),
-            worktree_path: fx.repo.to_string_lossy().into_owned(),
-            ..Default::default()
-        };
-        let id = fx
-            .tx(move |tx| begin_dispatch(tx, &Begin::from_request(&request, 1_000_000)))
-            .await
-            .expect("staged")
-            .dispatch_id;
-        let fx = fx.reopen();
-        let row = fx.row(&id).await;
-        assert_eq!(row.worktree_path.as_deref(), fx.repo.to_str());
-        let resolved = resolve_dispatch_worktree(&fx.daemon, &id)
-            .await
-            .expect("resolve");
-        assert_eq!(resolved, fx.repo);
-        assert_eq!(
-            repo_common_dir(&resolved).expect("common"),
-            fx.repo.join(".git")
-        );
-    }
-
     #[tokio::test]
     async fn force_fence_waits_for_outstanding_credentials_and_confirmation() {
         let fx = Fixture::new().await;
@@ -4852,27 +4788,12 @@ mod tests {
         begun.dispatch_id
     }
 
-    fn refusal(result: Result<(), MeshBootError>) -> CutoverRefusal {
-        match result {
-            Err(MeshBootError::Cutover(refusal)) => refusal,
-            other => panic!("expected a cutover refusal, got {other:?}"),
-        }
-    }
-
     fn db_only(refusal: &CutoverRefusal, names: &[String]) {
         assert_eq!(refusal.db_blockers, names);
         assert!(refusal.fs_blockers.is_empty(), "{refusal:?}");
         assert!(refusal.unreachable_roots.is_empty(), "{refusal:?}");
         assert!(!refusal.reboot_required, "{refusal:?}");
         assert_eq!(refusal.total, names.len());
-    }
-
-    fn legacy_claim(work_root: &Path) -> PathBuf {
-        let pool = work_root.join("pools/repo/default");
-        std::fs::create_dir_all(&pool).expect("pool");
-        let claim = pool.join("pool-0.owner");
-        std::fs::write(&claim, "legacy").expect("claim");
-        claim
     }
 
     #[tokio::test]
@@ -4944,20 +4865,6 @@ mod tests {
         );
         assert!(dump_rows(&fx).await.is_empty(), "no rows");
         assert_eq!(meta_of(&fx, META_CUTOVER).await, None);
-    }
-
-    #[tokio::test]
-    async fn cutover_inspects_a_previous_work_root() {
-        let fx = Fixture::new().await;
-        let claim = legacy_claim(&fx.root.0.join("data/work"));
-        let fx = fx.reopen_at("data/work-b");
-        let refused = refusal(mesh_cutover(&fx.daemon).await);
-        assert_eq!(
-            refused.fs_blockers,
-            vec![claim.to_string_lossy().into_owned()],
-            "root A's claim is found although the daemon now runs on root B"
-        );
-        assert_eq!(refused.total, 1);
     }
 
     #[tokio::test]

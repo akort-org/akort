@@ -1829,8 +1829,7 @@ enum BootVault {
 }
 
 /// The vault mode when neither the config nor [`VAULT_ENV`] names one.
-#[doc(hidden)]
-pub fn default_vault_mode(state_dir: &std::path::Path) -> &'static str {
+fn default_vault_mode(state_dir: &std::path::Path) -> &'static str {
     if cfg!(any(
         test,
         feature = "mesh-test-hooks",
@@ -2249,6 +2248,9 @@ pub async fn list_credential_grants(
     })
 }
 
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub mod test_support;
 #[cfg(test)]
 mod tests {
     use super::*;

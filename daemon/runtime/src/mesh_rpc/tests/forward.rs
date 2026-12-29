@@ -11,8 +11,9 @@ use tonic::{Request, Status};
 use crate::daemon::{AkortDaemon, DaemonConfig};
 use crate::identity::{Actor, PeerTransport};
 use crate::mesh::clock::FakeBootClock;
+use crate::mesh::forward::test_support::signed_message;
 use crate::mesh::forward::{
-    MAX_PAYLOAD_BYTES, MAX_TTL_MS, check_gateway_ingress, gateway_ingress_check, signed_message,
+    MAX_PAYLOAD_BYTES, MAX_TTL_MS, check_gateway_ingress, gateway_ingress_check,
 };
 use crate::mesh::policy::{self, Rpc, Verdict};
 use crate::mesh::{

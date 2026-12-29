@@ -71,6 +71,62 @@ impl Host {
     }
 }
 
+/// Crash states: each writes one half of a rotation step, for a reopen to finish.
+impl Host {
+    /// The key file announces a new leaf, whose SPKI is returned; its record never commits.
+    pub fn announce_in_file_only(&self, next_not_before_ms: u64, finalize_at_ms: u64) -> [u8; 32] {
+        let keys = self.keys();
+        let next = generate_leaf().expect("leaf");
+        let spki = next.spki_sha256;
+        let announced = keys.with_leaves(
+            clone_leaf(&keys.tls_leaf),
+            Some(LeafRotation::Announced {
+                next,
+                next_not_before_ms,
+                finalize_at_ms,
+            }),
+        );
+        write_private(&HostKeys::path(&self.dir), &announced.encode()).expect("file only");
+        spki
+    }
+
+    /// The key file switches to the announced leaf; the running daemon never swaps.
+    pub fn switch_in_file_only(&self, finalize_at_ms: u64) {
+        let current = self.keys();
+        let LeafRotation::Announced { next, .. } = current.rotation.as_ref().expect("announced")
+        else {
+            panic!("announced");
+        };
+        let switched = current.with_leaves(
+            clone_leaf(next),
+            Some(LeafRotation::Switched {
+                retired: clone_leaf(&current.tls_leaf),
+                finalize_at_ms,
+            }),
+        );
+        write_private(&HostKeys::path(&self.dir), &switched.encode()).expect("file, no swap");
+    }
+
+    /// The Finalize record commits; the key file never drops the retired leaf.
+    pub async fn finalize_in_record_only(&self) {
+        let keys = self.keys();
+        let step = self
+            .daemon
+            .host(move |tx| record_step(tx, &keys, false))
+            .await
+            .expect("host")
+            .expect("finalize record only");
+        assert_eq!(step, FileStep::Finalize);
+    }
+}
+
+/// The key file holds a new leaf; the record transaction for it was lost.
+pub fn replace_leaf_in_file_only(dir: &Path, keys: &HostKeys) -> HostKeys {
+    let replaced = keys.with_leaves(generate_leaf().expect("leaf"), None);
+    write_private(&HostKeys::path(dir), &replaced.encode()).expect("new leaf, tx lost");
+    replaced
+}
+
 pub fn install(policy: &tls::RotationPolicy, record: &v1::SpkiRotationRecord) {
     policy
         .install(

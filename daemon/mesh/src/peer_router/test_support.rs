@@ -72,3 +72,36 @@ pub async fn store_host_pins(
     let (record, _) = verified_record(env_id, &pin, pins)?;
     persist_rotation(daemon, env_id, &pin, &record).await
 }
+
+pub fn signed_delivery(
+    daemon: &DaemonCore,
+    env_id: &str,
+    message_id: &str,
+    payload: &v1::PeerPayload,
+) -> Result<v1::DeliverPeerMessageRequest, Status> {
+    super::signed_delivery(daemon, env_id, message_id, payload)
+}
+
+pub async fn deliver(
+    daemon: &Arc<DaemonCore>,
+    env_id: &str,
+    request: v1::DeliverPeerMessageRequest,
+) -> Result<v1::Receipt, Status> {
+    super::deliver(daemon, env_id, request).await
+}
+
+pub fn read_scope(service_method: &str, payload: &[u8]) -> Result<[u8; 32], Status> {
+    super::read_scope(service_method, payload)
+}
+
+pub async fn execute_read<F>(
+    authorized: &ReadAuthorized,
+    service_method: &str,
+    payload: &[u8],
+    get_receipt: impl FnOnce(Actor, v1::ReceiptQuery) -> F,
+) -> Result<Vec<u8>, Status>
+where
+    F: Future<Output = Result<v1::ReceiptLookup, Status>>,
+{
+    super::execute_read(authorized, service_method, payload, get_receipt).await
+}

@@ -10,7 +10,7 @@ use tonic::Status;
 
 use crate::daemon::{AkortDaemon, DaemonConfig};
 use crate::mesh::peer_router::test_support::*;
-use crate::mesh::peer_router::{GET_RECEIPT_METHOD, peer_client, read_scope};
+use crate::mesh::peer_router::{GET_RECEIPT_METHOD, peer_client};
 use crate::mesh::{ConnCtx, MeshPeer, Scope, clock, read_auth};
 use crate::test_support::TempDir;
 use crate::v1;

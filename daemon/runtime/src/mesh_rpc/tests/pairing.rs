@@ -4,7 +4,7 @@ use akort_mesh::canon::{self, JoinerKind};
 
 use super::{DaemonHost, OnDaemon};
 use crate::mesh::pairing::test_support::*;
-use crate::mesh::pairing::{OfferState, host_pins_message, key32, pair_finish};
+use crate::mesh::pairing::{OfferState, host_pins_message, pair_finish};
 
 fn origin(label: &str) -> OnDaemon<Origin> {
     let host = DaemonHost::new();

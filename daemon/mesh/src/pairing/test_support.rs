@@ -197,3 +197,7 @@ pub async fn scalar(daemon: &Arc<DaemonCore>, sql: &'static str) -> i64 {
         .expect("host")
         .expect("query")
 }
+
+pub fn key32(bytes: &[u8]) -> Result<[u8; 32], Status> {
+    super::key32(bytes)
+}

@@ -38,8 +38,7 @@ pub fn now_ms(runtime: &MeshRuntime) -> u64 {
 }
 
 /// The `akort-fwd-cmd-v1` message; the digest field must match the payload it travels with.
-#[doc(hidden)]
-pub fn signed_message(
+fn signed_message(
     envelope: &v1::ForwardedCommandEnvelope,
 ) -> Result<canon::CanonicalMessage, Status> {
     if envelope.canonical_command_sha256 != canon::sha256(&envelope.command_payload) {
@@ -299,3 +298,7 @@ pub async fn relay_to_destination(
 ) -> Result<v1::Receipt, Status> {
     super::peer_router::relay_forward(daemon, envelope).await
 }
+
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub mod test_support;

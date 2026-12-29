@@ -56,7 +56,7 @@ struct PushRig {
 
 impl PushRig {
     fn start(o: Served, config: CoordConfig) -> Self {
-        Self::start_with_http(o, config, FakeHttp::relay(Arc::default()))
+        Self::start_with_http(o, config, FakeHttp::enrolled())
     }
 
     fn start_with_http(o: Served, config: CoordConfig, http: FakeHttp) -> Self {
@@ -575,7 +575,7 @@ async fn a_lagged_event_stream_re_syncs_tokens_and_wakes_for_missed_transitions(
         vec![request_row("ci", failed_ci())],
     )
     .await;
-    let (http, mut routes) = FakeHttp::relay(Arc::default()).notifying();
+    let (http, mut routes) = FakeHttp::enrolled().notifying();
     let (events, rx) = broadcast::channel(1);
     for head in 0..3 {
         events

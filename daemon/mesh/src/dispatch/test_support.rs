@@ -325,3 +325,26 @@ pub fn branch_request(worktree: &Path, include_untracked: bool) -> v1::DispatchB
         ..Default::default()
     }
 }
+
+pub fn code(result: Result<Begun, Rejection>) -> Option<IssueCode> {
+    result.expect_err("refused").code()
+}
+
+pub fn refusal(result: Result<(), MeshBootError>) -> CutoverRefusal {
+    match result {
+        Err(MeshBootError::Cutover(refusal)) => refusal,
+        other => panic!("expected a cutover refusal, got {other:?}"),
+    }
+}
+
+pub fn legacy_claim(work_root: &Path) -> PathBuf {
+    let pool = work_root.join("pools/repo/default");
+    std::fs::create_dir_all(&pool).expect("pool");
+    let claim = pool.join("pool-0.owner");
+    std::fs::write(&claim, "legacy").expect("claim");
+    claim
+}
+
+pub fn repo_common_dir(worktree: &Path) -> Result<PathBuf, DaemonError> {
+    super::repo_common_dir(worktree)
+}

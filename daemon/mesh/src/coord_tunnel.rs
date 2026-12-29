@@ -617,8 +617,7 @@ pub struct RevocationReport {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[doc(hidden)]
-pub struct RevocationEnvelope {
+struct RevocationEnvelope {
     environment_id: String,
     device_id: String,
     operator_pub_b64: String,

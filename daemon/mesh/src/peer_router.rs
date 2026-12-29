@@ -660,8 +660,7 @@ pub async fn send_peer_message(
     deliver(daemon, env_id, request).await
 }
 
-#[doc(hidden)]
-pub fn signed_delivery(
+fn signed_delivery(
     daemon: &DaemonCore,
     env_id: &str,
     message_id: &str,
@@ -722,8 +721,7 @@ pub fn signed_delivery(
     })
 }
 
-#[doc(hidden)]
-pub async fn deliver(
+async fn deliver(
     daemon: &Arc<DaemonCore>,
     env_id: &str,
     request: v1::DeliverPeerMessageRequest,
@@ -963,8 +961,7 @@ where
 }
 
 /// The scope a forwarded read's proofs must sign; the same allowlist as `execute_read`.
-#[doc(hidden)]
-pub fn read_scope(service_method: &str, payload: &[u8]) -> Result<[u8; 32], Status> {
+fn read_scope(service_method: &str, payload: &[u8]) -> Result<[u8; 32], Status> {
     match service_method {
         GET_RECEIPT_METHOD => v1::ReceiptQuery::decode(payload)
             .map(|query| read_auth::receipt_scope_digest(&query))
@@ -974,8 +971,7 @@ pub fn read_scope(service_method: &str, payload: &[u8]) -> Result<[u8; 32], Stat
 }
 
 /// The forwardable read surface: each arm runs as exactly the proof's device and principal.
-#[doc(hidden)]
-pub async fn execute_read<F>(
+async fn execute_read<F>(
     authorized: &ReadAuthorized,
     service_method: &str,
     payload: &[u8],

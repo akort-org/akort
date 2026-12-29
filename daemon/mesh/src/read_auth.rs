@@ -795,154 +795,32 @@ pub async fn sweep_expired(daemon: &Arc<DaemonCore>) -> Result<usize, Status> {
     .await
 }
 
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub mod test_support;
 #[cfg(test)]
 mod tests {
+    use super::test_support::*;
     use super::*;
     use crate::clock::FakeBootClock;
-    use crate::open_core::open_core;
-    use crate::test_host::CoreConfig;
-    use crate::{DeviceGrant, MeshPeer, PeerPin, ScopeSet, insert_device_key, pin_peer};
+    use crate::open_core::core_host;
+    use crate::test_support::TempDir;
+    use crate::{MeshPeer, PeerPin};
 
-    const T0: i64 = 1_800_000_000_000;
-    const METHOD: &str = "/akort.v1.EventStreamService/SyncEvents";
-    const REQ: [u8; 32] = [42; 32];
-    const DEVICE_X25519: [u8; 32] = [9; 32];
-    const GW_NOISE: [u8; 32] = [5; 32];
-
-    struct TempDir(std::path::PathBuf);
-
-    impl TempDir {
-        fn new() -> Self {
-            let path =
-                std::env::temp_dir().join(format!("akort-read-auth-{}", uuid::Uuid::now_v7()));
-            std::fs::create_dir_all(&path).expect("create temp dir");
-            Self(path)
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    fn device_key() -> SigningKey {
-        SigningKey::from_bytes(&[3; 32])
-    }
-
-    fn dest_key() -> SigningKey {
-        SigningKey::from_bytes(&[4; 32])
-    }
-
-    fn scope(collection: &str) -> [u8; 32] {
-        canon::subscribe_scope_digest(&canon::SubscribeScope {
-            collection,
-            environment_id: "dest",
-            ..Default::default()
-        })
-    }
-
-    fn read(scope_digest: &[u8; 32]) -> ReadRequest<'_> {
-        ReadRequest {
-            method: METHOD,
-            request_sha256: &REQ,
-            scope: Scope::Read,
-            scope_digest,
-        }
-    }
-
-    fn pin(env_id: &str, ed25519_pub: [u8; 32], noise: [u8; 32]) -> PeerPin {
-        PeerPin {
-            env_id: env_id.into(),
-            ed25519_pub,
-            noise_x25519_pub: noise,
-            sealing_x25519_pub: [0; 32],
-            revoked: false,
-        }
-    }
-
-    /// A daemon serving `env` that knows the device and pins `peer`.
     async fn open(
         dir: &TempDir,
         env: &str,
         clock: &Arc<FakeBootClock>,
         peer: PeerPin,
     ) -> Arc<DaemonCore> {
-        let daemon = open_core(
-            CoreConfig::new(&dir.0)
-                .with_environment(env, env)
-                .with_mesh_clock(clock.clone()),
-        )
-        .expect("open daemon");
-        let grant = DeviceGrant {
-            device_id: "phone".into(),
-            principal_id: "owner".into(),
-            ed25519_pub: device_key().verifying_key().to_bytes(),
-            x25519_pub: DEVICE_X25519,
-            scopes: ScopeSet::of(&[Scope::Read]),
-            revoked: false,
-        };
-        daemon
-            .host(move |tx| {
-                insert_device_key(tx, &grant, b"cert", 0)?;
-                pin_peer(tx, &peer, 0)
-            })
-            .await
-            .expect("host")
-            .expect("seed");
-        daemon
+        open_on(&core_host(), dir, env, clock, peer).await
     }
 
-    fn proof(
-        destination: &str,
-        binding: [u8; 32],
-        nonce: &[u8],
-        collection: &str,
-    ) -> v1::DeviceReadProof {
-        let interest = scope(collection);
-        let (issued_at_ms, expires_at_ms) = (T0 as u64, T0 as u64 + 60_000);
-        let message = canon::device_read_proof(&canon::DeviceReadProofFields {
-            device_id: "phone",
-            principal_id: "owner",
-            destination_env_id: destination,
-            method: METHOD,
-            request_sha256: &REQ,
-            subscription_id: None,
-            interest_scope_digest: &interest,
-            channel_binding_hash: &binding,
-            read_nonce: nonce,
-            issued_at_ms,
-            expires_at_ms,
-        });
-        v1::DeviceReadProof {
-            device_id: "phone".into(),
-            principal_id: "owner".into(),
-            destination_env_id: destination.into(),
-            subscription_id: None,
-            interest_scope_digest: interest.to_vec(),
-            channel_binding_hash: binding.to_vec(),
-            read_nonce: nonce.to_vec(),
-            issued_at: canon::timestamp_from_ms(issued_at_ms).ok(),
-            expires_at: canon::timestamp_from_ms(expires_at_ms).ok(),
-            device_ed25519_sig: canon::sign(&device_key(), &message).to_vec(),
-            method: METHOD.into(),
-            request_sha256: REQ.to_vec(),
-        }
+    async fn gateway_daemon(dir: &TempDir, clock: &Arc<FakeBootClock>) -> Arc<DaemonCore> {
+        gateway_daemon_on(&core_host(), dir, clock).await
     }
 
-    fn tls(exporter: u8) -> ConnCtx {
-        ConnCtx {
-            locality: super::super::Locality::Remote,
-            transport: Transport::Tls,
-            binding: ChannelBinding::TlsExporter([exporter; 32]),
-            mesh_peer: None,
-            device_static: None,
-        }
-    }
-
-    fn h_cg_tls(exporter: u8) -> [u8; 32] {
-        canon::h_cg(GatewayBinding::TlsExporter(&[exporter; 32]))
-    }
+    const GW_NOISE: [u8; 32] = [5; 32];
 
     fn relay() -> ConnCtx {
         ConnCtx {
@@ -969,84 +847,9 @@ mod tests {
         canon::h_cd(DestinationBinding::NoiseHandshake(&[handshake; 32]))
     }
 
-    fn actor() -> Actor {
-        Actor::device("owner", "phone")
-    }
-
-    async fn gateway(
-        daemon: &Arc<DaemonCore>,
-        ctx: &ConnCtx,
-        gateway_read_proof: Option<&v1::DeviceReadProof>,
-        read_proof: Option<&v1::DeviceReadProof>,
-    ) -> Result<GatewayRead, Status> {
-        let scope_a = scope("a");
-        let request = GatewayReadRequest {
-            gateway_read_proof,
-            read_proof,
-            read: read(&scope_a),
-            live_tail: false,
-        };
-        authorize_gateway_read(daemon, ctx, &actor(), request).await
-    }
-
-    fn upstream_proof(nonce: u8) -> v1::DeviceReadProof {
-        let nonce = [nonce; 32];
-        proof(
-            "dest",
-            canon::h_cd(DestinationBinding::DestChallenge(&nonce)),
-            &nonce,
-            "a",
-        )
-    }
-
-    async fn gateway_daemon(dir: &TempDir, clock: &Arc<FakeBootClock>) -> Arc<DaemonCore> {
-        open(
-            dir,
-            "gw",
-            clock,
-            pin("dest", dest_key().verifying_key().to_bytes(), [7; 32]),
-        )
-        .await
-    }
-
-    fn authorized(collection: &str) -> ReadAuthorized {
-        ReadAuthorized {
-            device_id: "phone".into(),
-            principal_id: "owner".into(),
-            destination_env_id: "dest".into(),
-            interest_scope_digest: scope(collection),
-            expires_at_ms: T0 as u64 + 60_000,
-            authz_epoch: 0,
-        }
-    }
-
-    async fn cache_row(daemon: &Arc<DaemonCore>, grant: v1::CacheReadGrant) {
-        daemon
-            .host(move |tx| {
-                let expires = canon::timestamp_ms(grant.grant_expires_at.as_ref().expect("expiry")).expect("ms");
-                tx.sql()
-                    .execute(
-                        "INSERT INTO peer_snapshot_cache VALUES ('dest', ?1, ?2, ?3, 'Thread', 't1', 'e', 1, ?4, ?5, ?6, x'')",
-                        params![
-                            grant.device_id,
-                            grant.principal_id,
-                            grant.interest_scope,
-                            expires as i64,
-                            grant.grant_envelope_blob,
-                            grant.grant_signature
-                        ],
-                    )
-                    .expect("insert cache row");
-                Ok(())
-            })
-            .await
-            .expect("host")
-            .expect("cache row");
-    }
-
     #[tokio::test]
     async fn h_cg_is_valid_only_on_its_own_connection() {
-        let dir = TempDir::new();
+        let dir = TempDir::new("read-auth");
         let clock = Arc::new(FakeBootClock::new(T0));
         let daemon = gateway_daemon(&dir, &clock).await;
         let upstream = upstream_proof(1);
@@ -1074,7 +877,7 @@ mod tests {
 
     #[tokio::test]
     async fn cache_miss_needs_both_proofs_and_refusals_burn_nothing() {
-        let dir = TempDir::new();
+        let dir = TempDir::new("read-auth");
         let clock = Arc::new(FakeBootClock::new(T0));
         let daemon = gateway_daemon(&dir, &clock).await;
         let gw = proof("dest", h_cg_tls(1), &[11; 16], "a");
@@ -1103,85 +906,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cached_grant_hits_carries_authz_epoch_evicts_and_is_reverified_after_restart() {
-        let dir = TempDir::new();
-        let clock = Arc::new(FakeBootClock::new(T0));
-        let daemon = gateway_daemon(&dir, &clock).await;
-        let grant =
-            sign_cache_read_grant(&dest_key(), &authorized("a"), 3, T0 as u64).expect("sign");
-        let verified = verify_upstream_grant(&daemon, &authorized("a"), &grant)
-            .await
-            .expect("upstream grant");
-        assert_eq!((verified.owner_epoch, verified.authz_epoch), (3, 0));
-        let mut forged = grant.clone();
-        forged.owner_epoch = 4;
-        assert!(
-            verify_upstream_grant(&daemon, &authorized("a"), &forged)
-                .await
-                .is_err()
-        );
-        cache_row(&daemon, grant.clone()).await;
-
-        let gw = proof("dest", h_cg_tls(1), &[20; 16], "a");
-        let GatewayRead::Hit { grant: hit, .. } = gateway(&daemon, &tls(1), Some(&gw), None)
-            .await
-            .expect("hit")
-        else {
-            panic!("expected a cache hit");
-        };
-        assert!(hit.is_current(daemon.mesh(), T0 as u64));
-        daemon.mesh().bump_authz_epoch("phone");
-        assert!(!hit.is_current(daemon.mesh(), T0 as u64));
-        assert!(!hit.is_current(daemon.mesh(), hit.grant_expires_at_ms));
-
-        daemon.shutdown();
-        drop(daemon);
-        let daemon = gateway_daemon(&dir, &clock).await;
-        let gw = proof("dest", h_cg_tls(1), &[21; 16], "a");
-        let after_restart = gateway(&daemon, &tls(1), Some(&gw), None)
-            .await
-            .expect("re-verified hit");
-        assert!(matches!(after_restart, GatewayRead::Hit { .. }));
-        let other_interest = proof("dest", h_cg_tls(1), &[22; 16], "b");
-        assert!(
-            gateway(&daemon, &tls(1), Some(&other_interest), None)
-                .await
-                .is_err()
-        );
-
-        daemon
-            .host(|tx| {
-                tx.sql()
-                    .execute(
-                        "UPDATE peer_snapshot_cache SET grant_signature = zeroblob(64)",
-                        [],
-                    )
-                    .expect("tamper");
-                Ok(())
-            })
-            .await
-            .expect("host")
-            .expect("tamper");
-        let gw = proof("dest", h_cg_tls(1), &[23; 16], "a");
-        let read = gateway(&daemon, &tls(1), Some(&gw), Some(&upstream_proof(3)))
-            .await
-            .expect("tampered row is a miss");
-        assert!(matches!(read, GatewayRead::Upstream { .. }));
-
-        cache_row(&daemon, grant).await;
-        let evicted = daemon
-            .host(|tx| Ok(evict_device(tx.sql(), "phone").expect("evict")))
-            .await
-            .expect("host")
-            .expect("evict");
-        assert_eq!(evicted, 1);
-        let gw = proof("dest", h_cg_tls(1), &[24; 16], "a");
-        assert!(gateway(&daemon, &tls(1), Some(&gw), None).await.is_err());
-    }
-
-    #[tokio::test]
     async fn h_cd_challenge_works_exactly_once() {
-        let dir = TempDir::new();
+        let dir = TempDir::new("read-auth");
         let clock = Arc::new(FakeBootClock::new(T0));
         let daemon = open(&dir, "dest", &clock, pin("gw", [8; 32], GW_NOISE)).await;
         let request = v1::IssueReadChallengeRequest {
@@ -1242,7 +968,7 @@ mod tests {
 
     #[tokio::test]
     async fn read_nonce_seen_rejects_reuse_across_connections_and_interests() {
-        let dir = TempDir::new();
+        let dir = TempDir::new("read-auth");
         let clock = Arc::new(FakeBootClock::new(T0));
         let daemon = open(&dir, "dest", &clock, pin("gw", [8; 32], GW_NOISE)).await;
         let nonce = [40; 16];
@@ -1305,7 +1031,7 @@ mod tests {
 
     #[tokio::test]
     async fn sweep_is_indexed_and_bounded_per_tick() {
-        let dir = TempDir::new();
+        let dir = TempDir::new("read-auth");
         let clock = Arc::new(FakeBootClock::new(T0));
         let daemon = open(&dir, "dest", &clock, pin("gw", [8; 32], GW_NOISE)).await;
         let plan = daemon
@@ -1348,7 +1074,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_proof_for_another_scope_is_refused_before_its_nonce_is_used() {
-        let dir = TempDir::new();
+        let dir = TempDir::new("read-auth");
         let clock = Arc::new(FakeBootClock::new(T0));
         let daemon = open(&dir, "dest", &clock, pin("gw", [8; 32], GW_NOISE)).await;
         let narrow = proof("dest", h_cd_noise(1), &[50; 16], "a");
@@ -1450,7 +1176,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_direct_tls_device_proves_over_its_own_exporter_only() {
-        let dir = TempDir::new();
+        let dir = TempDir::new("read-auth");
         let clock = Arc::new(FakeBootClock::new(T0));
         let daemon = open(&dir, "dest", &clock, pin("gw", [8; 32], GW_NOISE)).await;
         let own = proof("dest", h_cg_tls(1), &[60; 16], "a");

@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::mesh::failpoint::Point;
-use crate::mesh::peer_router::{deliver, peer_session, send_peer_message, signed_delivery};
+use crate::mesh::peer_router::{peer_session, send_peer_message};
 use crate::mesh::{MeshEffect, credentials};
 use crate::mesh_rpc::coord_test_support::{RelayPair, relay_pair};
 

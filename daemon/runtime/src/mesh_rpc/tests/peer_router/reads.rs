@@ -2,7 +2,6 @@
 
 use super::*;
 use crate::identity::Actor;
-use crate::mesh::peer_router::execute_read;
 use crate::mesh::read_auth::{GatewayRead, GatewayReadRequest, ReadAuthorized, ReadRequest};
 
 #[tokio::test]

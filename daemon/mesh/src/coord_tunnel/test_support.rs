@@ -88,8 +88,13 @@ impl FakeHttp {
         (self, rx)
     }
 
+    /// Enrollment succeeds and nothing is revoked.
+    pub fn enrolled() -> Self {
+        Self::relay(Arc::default())
+    }
+
     /// Enrollment succeeds; revocation fetches return `revocations`.
-    pub fn relay(revocations: Arc<Mutex<Vec<RevocationEnvelope>>>) -> Self {
+    pub(super) fn relay(revocations: Arc<Mutex<Vec<RevocationEnvelope>>>) -> Self {
         Self::new(move |request| match request.method {
             http::Method::GET => reply(
                 200,

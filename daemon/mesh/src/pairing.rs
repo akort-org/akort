@@ -69,8 +69,7 @@ fn pake_status(error: PakeError) -> Status {
     }
 }
 
-#[doc(hidden)]
-pub fn key32(bytes: &[u8]) -> Result<[u8; 32], Status> {
+fn key32(bytes: &[u8]) -> Result<[u8; 32], Status> {
     bytes
         .try_into()
         .map_err(|_| Status::invalid_argument("expected a 32-byte key"))
@@ -1383,6 +1382,7 @@ mod tests {
     use akort_mesh::tls::{RotationPolicy, SpkiPolicy};
     use chrono::Duration;
 
+    use super::key32;
     use super::test_support::*;
     use super::*;
     use crate::identity::PeerTransport;
