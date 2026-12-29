@@ -1676,9 +1676,9 @@ fn grant_created_child_binding(
     agent_id: &str,
     parent_profile_id: &str,
     child_id: &str,
-) -> Result<(), Rejection> {
+) -> Result<bool, Rejection> {
     let Some(child) = PolicyRow::load(sql, child_id).map_err(store_failure)? else {
-        return Ok(());
+        return Ok(false);
     };
     if child.revoked_at_ms.is_none()
         && child.actor == USER_ATTACHED_ACTOR
@@ -1688,8 +1688,9 @@ fn grant_created_child_binding(
     {
         let key = browser_popup_grant_key(mission_id, agent_id, child_id);
         crate::storage::set_meta(sql, &key, "1").map_err(store_failure)?;
+        return Ok(true);
     }
-    Ok(())
+    Ok(false)
 }
 
 pub async fn invoke_browser_tool(
@@ -1713,7 +1714,7 @@ pub async fn invoke_browser_tool(
         Gate::Execute(binding) => {
             let parent_shared = is_owner_shared_wire(&binding);
             let parent_profile = binding.profile_id.clone();
-            let (outcome, attachments) = execute(
+            let (mut outcome, mut attachments) = execute(
                 daemon,
                 BrowserToolCall {
                     call_id: call.call_id.clone(),
@@ -1723,29 +1724,52 @@ pub async fn invoke_browser_tool(
                 },
             )
             .await;
-            if call.tool == v1::BrowserTool::TabsCreate
-                && parent_shared
+            let child_id = if call.tool == v1::BrowserTool::TabsCreate && parent_shared {
+                match &outcome {
+                    v1::browser_tool_response::Outcome::ResultJson(raw) => {
+                        created_child_binding_id(raw)
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            if let Some(child_id) = child_id
                 && let ActorKind::Agent {
                     agent_id,
                     mission_id,
                     ..
                 } = &actor.kind
-                && let v1::browser_tool_response::Outcome::ResultJson(raw) = &outcome
-                && let Some(child_id) = created_child_binding_id(raw)
             {
                 let (agent_id, mission_id) = (agent_id.clone(), mission_id.clone());
-                daemon
+                let granted_profile = parent_profile.clone();
+                let granted_child = child_id.clone();
+                let granted = daemon
                     .host(move |tx| {
                         grant_created_child_binding(
                             tx.sql,
                             &mission_id,
                             &agent_id,
-                            &parent_profile,
-                            &child_id,
+                            &granted_profile,
+                            &granted_child,
                         )
                     })
                     .await?
                     .map_err(|_| Status::internal("browser popup grant store failed"))?;
+                if !granted {
+                    tracing::warn!(
+                        child_id = %child_id,
+                        parent_profile = %parent_profile,
+                        "created child browser binding missing or invalid before grant could be written"
+                    );
+                    outcome = tool_error(
+                        "binding_grant_failed",
+                        format!(
+                            "created child tab binding {child_id} is no longer live or failed validation"
+                        ),
+                    );
+                    attachments.clear();
+                }
             }
             (outcome, attachments)
         }
@@ -2146,21 +2170,48 @@ mod tests {
         assert_eq!(created_child_binding_id("not-json"), None);
 
         let sql = memory_browser_db();
-        for (id, profile, attachment, revoked) in [
-            ("btb-child", "prof-a", TAB_GROUP_ATTACHMENT, None::<i64>),
-            ("btb-other-prof", "prof-b", TAB_GROUP_ATTACHMENT, None),
-            ("btb-popup", "prof-a", USER_ATTACHED_ATTACHMENT, None),
-            ("btb-revoked", "prof-a", TAB_GROUP_ATTACHMENT, Some(99)),
+        assert!(
+            !grant_created_child_binding(&sql, "mission-a", "agent-a", "prof-a", "btb-missing")
+                .expect("missing")
+        );
+        for (id, profile, attachment, revoked, expected) in [
+            (
+                "btb-child",
+                "prof-a",
+                TAB_GROUP_ATTACHMENT,
+                None::<i64>,
+                true,
+            ),
+            (
+                "btb-other-prof",
+                "prof-b",
+                TAB_GROUP_ATTACHMENT,
+                None,
+                false,
+            ),
+            ("btb-popup", "prof-a", USER_ATTACHED_ATTACHMENT, None, false),
+            (
+                "btb-revoked",
+                "prof-a",
+                TAB_GROUP_ATTACHMENT,
+                Some(99),
+                false,
+            ),
         ] {
             sql.execute(
                 "INSERT INTO browser_tab_policies VALUES (?1, 'owner', 'user-attached', ?2, '1', '0', 'd', 'https://a.test', ?3, 'not_required', 1, ?4)",
                 params![id, profile, attachment, revoked],
             )
             .expect("insert");
-            grant_created_child_binding(&sql, "mission-a", "agent-a", "prof-a", id).expect("grant");
+            assert_eq!(
+                grant_created_child_binding(&sql, "mission-a", "agent-a", "prof-a", id)
+                    .expect("grant"),
+                expected,
+                "{id}"
+            );
         }
         assert!(has_popup_grant(&sql, "mission-a", "agent-a", "btb-child").expect("child granted"));
-        for denied in ["btb-other-prof", "btb-popup", "btb-revoked"] {
+        for denied in ["btb-missing", "btb-other-prof", "btb-popup", "btb-revoked"] {
             assert!(
                 !has_popup_grant(&sql, "mission-a", "agent-a", denied).expect("not granted"),
                 "{denied}"

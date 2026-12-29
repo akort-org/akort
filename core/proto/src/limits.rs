@@ -51,6 +51,7 @@ pub const MAX_SCHEDULE_TASK_RECORD_BYTES: usize = MAX_SCHEDULE_TITLE_BYTES
     + 2_048;
 
 pub const MAX_ACTION_PROMPT_REQUEST_ROW_BYTES: usize = 8 * 1024;
+pub const MAX_ACTION_PROMPT_RESOLUTION_BYTES: usize = 4 * 1024;
 /// Headroom an open prompt leaves for `ref.revision` varint growth when resolved.
 pub const ACTION_PROMPT_REVISION_RESERVE_BYTES: usize = 16;
 pub const MAX_ACTION_PROMPT_UNRESOLVED_ROW_BYTES: usize =
@@ -911,7 +912,15 @@ pub fn validate_action_prompt_owner_request_budget(
         "owner_request.row_bytes",
         action_prompt_request_budget_bytes(request),
         max,
-    )
+    )?;
+    if let Some(resolution) = request.resolution.as_ref() {
+        above(
+            "owner_request.resolution_bytes",
+            prost::encoding::message::encoded_len(12, resolution),
+            MAX_ACTION_PROMPT_RESOLUTION_BYTES,
+        )?;
+    }
+    Ok(())
 }
 
 pub fn validate_action_prompt_answer(

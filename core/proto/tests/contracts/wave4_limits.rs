@@ -1644,9 +1644,9 @@ fn pad_action_prompt_row(request: &mut v1::OwnerRequest, target: usize) {
 fn open_action_prompt_rows_reserve_room_for_their_resolution() {
     use akort_proto::{
         ACTION_PROMPT_REVISION_RESERVE_BYTES, MAX_ACTION_PROMPT_REQUEST_ROW_BYTES,
-        MAX_ACTION_PROMPT_UNRESOLVED_ROW_BYTES, action_prompt_request_budget_bytes,
-        estimate_action_prompt_request_row_bytes, validate_action_prompt_answer,
-        validate_action_prompt_owner_request_budget,
+        MAX_ACTION_PROMPT_RESOLUTION_BYTES, MAX_ACTION_PROMPT_UNRESOLVED_ROW_BYTES,
+        action_prompt_request_budget_bytes, estimate_action_prompt_request_row_bytes,
+        validate_action_prompt_answer, validate_action_prompt_owner_request_budget,
     };
     let mut prompt = action_prompt();
     prompt.actions[0].action_id = "k".repeat(64);
@@ -1731,7 +1731,7 @@ fn open_action_prompt_rows_reserve_room_for_their_resolution() {
         );
     }
 
-    let mut full = base;
+    let mut full = base.clone();
     full.resolution = Some(resolution);
     let mut over = full.clone();
     pad_action_prompt_row(&mut full, MAX_ACTION_PROMPT_REQUEST_ROW_BYTES);
@@ -1739,4 +1739,28 @@ fn open_action_prompt_rows_reserve_room_for_their_resolution() {
     assert_eq!(validate_action_prompt_owner_request_budget(&full), Ok(()));
     pad_action_prompt_row(&mut over, MAX_ACTION_PROMPT_REQUEST_ROW_BYTES + 1);
     assert!(validate_action_prompt_owner_request_budget(&over).is_err());
+
+    let mut oversized_resolution = base;
+    let huge_resolution = v1::RequestResolution {
+        actor_id: "a".repeat(512),
+        device_id: "d".repeat(MAX_ACTION_PROMPT_RESOLUTION_BYTES),
+        resolved_at: Some(prost_types::Timestamp {
+            seconds: 1_800_000_000,
+            nanos: 0,
+        }),
+        answer: Some(v1::RequestAnswer {
+            answer: Some(v1::request_answer::Answer::OptionKey("k".repeat(64))),
+        }),
+    };
+    let huge_len = prost::encoding::message::encoded_len(12, &huge_resolution);
+    assert!(huge_len > MAX_ACTION_PROMPT_RESOLUTION_BYTES);
+    oversized_resolution.resolution = Some(huge_resolution);
+    assert_eq!(
+        validate_action_prompt_owner_request_budget(&oversized_resolution),
+        Err(ConversionError::AboveMaximum {
+            field: "owner_request.resolution_bytes",
+            value: huge_len as u64,
+            max: MAX_ACTION_PROMPT_RESOLUTION_BYTES as u64,
+        })
+    );
 }
