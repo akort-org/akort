@@ -58,6 +58,7 @@ pub fn all_onboarding_user_facing_copy() -> Vec<&'static str> {
         "Start first thread →",
         "Repositories, worktrees, and account homes stay local on this machine. Model requests go only to providers you enabled.",
     ];
+    copy.extend(crate::import_wizard::DISCOVERY_COPY);
     for step in &chrome::ONBOARDING_STEPS {
         copy.push(step.label);
         copy.push(step.subtitle);

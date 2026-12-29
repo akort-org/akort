@@ -1,3 +1,4 @@
+use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, Div, InteractiveElement, ParentElement, SharedString, Stateful, Styled, div, px,
 };
@@ -95,9 +96,11 @@ pub(super) fn quiet_cta_btn(
         .hover(|s| s.bg(BG_TONAL))
 }
 
+/// A quiet link in a step's footer; the caller adds its click handler only when it is `enabled`.
 pub(super) fn ghost_link_btn(
     id: &'static str,
     label: impl Into<SharedString>,
+    enabled: bool,
     bump: f32,
 ) -> Stateful<Div> {
     div()
@@ -107,8 +110,10 @@ pub(super) fn ghost_link_btn(
         .h(px(34.0))
         .px(px(10.0))
         .rounded(px(6.0))
-        .hover(|s| s.bg(BG_ELEVATED))
-        .cursor_pointer()
+        .map(|el| match enabled {
+            true => el.hover(|s| s.bg(BG_ELEVATED)).cursor_pointer(),
+            false => el.opacity(0.5),
+        })
         .child(components::text(
             theme::size::CHROME + bump,
             TEXT_MUTED,

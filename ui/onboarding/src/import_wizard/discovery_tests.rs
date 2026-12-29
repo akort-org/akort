@@ -137,7 +137,7 @@ impl Live {
         live
     }
 
-    fn pump(&self, cx: &mut TestAppContext) {
+    pub(in super::super) fn pump(&self, cx: &mut TestAppContext) {
         cx.run_until_parked();
         self.rt.block_on(async {
             for _ in 0..50 {
@@ -156,7 +156,7 @@ impl Live {
         self.session.update(cx, edit)
     }
 
-    fn drive(&self, cx: &mut TestAppContext) {
+    pub(in super::super) fn drive(&self, cx: &mut TestAppContext) {
         self.update(cx, |s, cx| drive_discovery(s, cx));
     }
 
@@ -164,7 +164,7 @@ impl Live {
         self.update(cx, restart_discovery);
     }
 
-    fn summary(&self, cx: &mut TestAppContext) -> WorkspacePickerSummary {
+    pub(in super::super) fn summary(&self, cx: &mut TestAppContext) -> WorkspacePickerSummary {
         self.update(cx, |s, cx| workspace_picker_summary(s, cx))
     }
 
@@ -186,12 +186,12 @@ impl Live {
         asked.iter().filter(|asked| *asked == name).count()
     }
 
-    fn refuse(&self, names: &[&str]) {
+    pub(in super::super) fn refuse(&self, names: &[&str]) {
         *self.host.refused.lock() = names.iter().map(|name| (*name).to_owned()).collect();
     }
 
     /// Lets the host preview a source.
-    fn seed(&self, kind: ImportSourceKind) {
+    pub(in super::super) fn seed(&self, kind: ImportSourceKind) {
         let source = source(kind);
         let item = r#"{"source_path":"/src/x#t1","turns":[{"assistant":false,"text":"hi"}]}"#;
         self.rt
@@ -206,7 +206,7 @@ impl Live {
     }
 
     /// Finishes the scan that `start` begins with `found` instead of what this machine holds.
-    fn scan_finds(
+    pub(in super::super) fn scan_finds(
         &self,
         cx: &mut TestAppContext,
         found: LocalDiscovery,
@@ -240,7 +240,7 @@ fn source(kind: ImportSourceKind) -> DetectedImportSource {
     }
 }
 
-fn found(kinds: &[ImportSourceKind], repos: &[&str]) -> LocalDiscovery {
+pub(in super::super) fn found(kinds: &[ImportSourceKind], repos: &[&str]) -> LocalDiscovery {
     let now = chrono::Utc::now().timestamp_millis();
     LocalDiscovery {
         sources: kinds.iter().copied().map(source).collect(),
@@ -389,6 +389,10 @@ fn no_source_is_previewed_while_the_saved_imports_are_unknown(cx: &mut TestAppCo
     live.scan_finds(cx, found(&[T3Code], &["a"]), |cx| live.drive(cx));
     let summary = live.settle(cx);
     assert_eq!(statuses(&summary), [Done, Failed, NotFound, NotFound]);
+    assert_eq!(
+        summary.discovery.failed_labels(),
+        ["T3 Code", "Saved imports"]
+    );
     assert_eq!(live.count("t3_code"), 0);
     assert_eq!(live.selected(cx), ["/repos/a"], "the rest still works");
 

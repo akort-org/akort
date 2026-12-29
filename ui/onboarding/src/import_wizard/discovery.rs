@@ -16,6 +16,7 @@ use super::workspace_data::is_active_import_status;
 use super::workspace_ops::{manifest_matches_source, unpreviewed_local_sources};
 
 const LOCAL_LABEL: &str = "Local repos";
+const SAVED_LABEL: &str = "Saved imports";
 const SOURCES: [(ImportSourceKind, &str); 3] = [
     (ImportSourceKind::T3Code, "T3 Code"),
     (ImportSourceKind::ClaudeCode, "Claude Code"),
@@ -55,6 +56,8 @@ pub struct DiscoveryProgress {
     pub completed_steps: usize,
     pub total_steps: usize,
     pub sources: Vec<DiscoverySource>,
+    /// The saved imports could not be listed; they are a step, not one of `sources`.
+    pub saved_imports_failed: bool,
 }
 
 impl DiscoveryProgress {
@@ -88,6 +91,7 @@ impl DiscoveryProgress {
             .iter()
             .filter(|source| source.status == DiscoveryStatus::Failed)
             .map(|source| source.label)
+            .chain(self.saved_imports_failed.then_some(SAVED_LABEL))
             .collect()
     }
 }
@@ -212,6 +216,7 @@ impl DiscoveryRun {
             completed_steps: self.steps().filter(|step| step.is_finished()).count(),
             total_steps: TOTAL_STEPS,
             sources,
+            saved_imports_failed: self.saved == DiscoveryStatus::Failed,
         }
     }
 }

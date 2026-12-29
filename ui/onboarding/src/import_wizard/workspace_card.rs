@@ -12,6 +12,7 @@ use akort_ui_kit::theme::{self, Token};
 use akort_ui_session::session::{DesktopSession, OnboardingBatchPhase, OnboardingBatchState};
 
 use super::detect::shorten_home_path;
+use super::scan::SCANNING_COPY;
 use super::state::ui_state;
 use super::workspace_data::WorkspacePickerSummary;
 use super::workspace_ops::trigger_workspace_import;
@@ -72,6 +73,41 @@ fn source_tag_chip(source: WorkspaceSourceKind, bump: f32) -> Div {
         .child(source.badge_label())
 }
 
+/// The look of a bucket pill, which also holds its room while there is nothing to count.
+pub(super) fn bucket_pill_shape(label: String, active: bool, show_dot: bool, bump: f32) -> Div {
+    let fill = if active {
+        BG_SELECTED_TINT
+    } else {
+        BG_ELEVATED
+    };
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .h(px(30.0))
+        .px(px(12.0))
+        .rounded_full()
+        .bg(fill)
+        .border_1()
+        .border_color(if active { BORDER_PRIMARY } else { BORDER_CARD })
+        .when(show_dot, |el| {
+            el.child(div().size(px(6.0)).rounded_full().bg(STATE_RUNNING))
+        })
+        .child(
+            components::text(
+                theme::size::CHROME_SMALL + bump,
+                if active { TEXT_INK } else { TEXT_MUTED },
+                label,
+            )
+            .font_weight(if active {
+                FontWeight::MEDIUM
+            } else {
+                FontWeight::NORMAL
+            }),
+        )
+}
+
 pub(super) fn bucket_pill(
     id: &'static str,
     label: String,
@@ -81,41 +117,12 @@ pub(super) fn bucket_pill(
     bucket: RecencyBucket,
     cx: &mut Context<DesktopSession>,
 ) -> Div {
-    let fill = if active {
-        BG_SELECTED_TINT
-    } else {
-        BG_ELEVATED
-    };
     div().child(
-        div()
+        bucket_pill_shape(label, active, show_dot, bump)
             .id(id)
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(6.0))
-            .h(px(30.0))
-            .px(px(12.0))
-            .rounded_full()
-            .bg(fill)
-            .border_1()
-            .border_color(if active { BORDER_PRIMARY } else { BORDER_CARD })
+            .debug_selector(move || id.to_owned())
             .hover(|s| s.bg(if active { BG_SELECTED_TINT } else { BG_TONAL }))
             .cursor_pointer()
-            .when(show_dot, |el| {
-                el.child(div().size(px(6.0)).rounded_full().bg(STATE_RUNNING))
-            })
-            .child(
-                components::text(
-                    theme::size::CHROME_SMALL + bump,
-                    if active { TEXT_INK } else { TEXT_MUTED },
-                    label,
-                )
-                .font_weight(if active {
-                    FontWeight::MEDIUM
-                } else {
-                    FontWeight::NORMAL
-                }),
-            )
             .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
                 ui_state(cx).active_bucket = bucket;
                 cx.notify();
@@ -123,14 +130,8 @@ pub(super) fn bucket_pill(
     )
 }
 
-pub(super) fn bulk_btn(
-    id: &'static str,
-    label: &'static str,
-    fg: Token,
-    bump: f32,
-) -> Stateful<Div> {
+pub(super) fn bulk_btn_shape(label: &'static str, fg: Token, bump: f32) -> Div {
     div()
-        .id(id)
         .flex()
         .items_center()
         .h(px(28.0))
@@ -139,13 +140,24 @@ pub(super) fn bulk_btn(
         .bg(BG_ELEVATED)
         .border_1()
         .border_color(BORDER_CARD)
-        .hover(|s| s.bg(BG_TONAL))
-        .cursor_pointer()
         .child(components::text(
             theme::size::CHROME_SMALL + bump,
             fg,
             label,
         ))
+}
+
+pub(super) fn bulk_btn(
+    id: &'static str,
+    label: &'static str,
+    fg: Token,
+    bump: f32,
+) -> Stateful<Div> {
+    bulk_btn_shape(label, fg, bump)
+        .id(id)
+        .debug_selector(move || id.to_owned())
+        .hover(|s| s.bg(BG_TONAL))
+        .cursor_pointer()
 }
 
 pub(super) fn render_repo_card(
@@ -236,6 +248,7 @@ pub(super) fn render_repo_card(
     div().flex_1().min_w_0().child(
         div()
             .id(SharedString::from(format!("workspace-card-{idx}")))
+            .debug_selector(move || format!("workspace-card-{idx}"))
             .flex()
             .flex_col()
             .min_w_0()
@@ -277,6 +290,7 @@ pub(super) fn render_opt_in_row(
     div().child(
         div()
             .id("workspace-picker-keep-older")
+            .debug_selector(|| "workspace-picker-keep-older".to_owned())
             .flex()
             .flex_row()
             .items_center()
@@ -340,7 +354,7 @@ pub(super) fn render_primary_footer(
             batch.completed, batch.total
         )
     } else if summary.scanning {
-        "Scanning…".to_owned()
+        SCANNING_COPY.to_owned()
     } else if count > 0 {
         format!("Import {count} repo{} →", if count == 1 { "" } else { "s" })
     } else {

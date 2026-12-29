@@ -1,5 +1,6 @@
 mod detect;
 mod discovery;
+mod discovery_card;
 mod history_detail;
 mod history_drawer;
 mod items;
@@ -32,6 +33,7 @@ pub use detect::{
 };
 pub(crate) use discovery::drive_discovery;
 pub use discovery::{DiscoveryProgress, DiscoverySource, DiscoveryStatus};
+pub(crate) use discovery_card::DISCOVERY_COPY;
 pub use items::{
     ImportCapReason, ImportItemGroup, ImportPreviewCounts, SkippedCapSummary,
     classify_import_item_group, compute_selected_item_ids, is_mcp_definition_item,

@@ -55,7 +55,8 @@ pub(super) fn render_step_workspaces(
     );
 
     let count = summary.selected_count;
-    let ready = !running && !summary.scanning;
+    let can_skip = !summary.scanning;
+    let ready = !running && can_skip;
     let cta_label = if running {
         format!(
             "Importing workspaces ({}/{})…",
@@ -73,6 +74,7 @@ pub(super) fn render_step_workspaces(
     };
 
     let footer_left = components::large_secondary_button("import-back", "← Back", bump)
+        .debug_selector(|| "import-back".to_owned())
         .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
             s.open_management(
                 Some(ManagementView::Onboarding(OnboardingStep::Connect)),
@@ -87,12 +89,17 @@ pub(super) fn render_step_workspaces(
         .items_center()
         .gap(px(10.0))
         .child(
-            ghost_link_btn("onboard-workspaces-skip", "Skip for now", bump)
+            ghost_link_btn("onboard-workspaces-skip", "Skip for now", can_skip, bump)
                 .debug_selector(|| "onboard-workspaces-skip".to_owned())
-                .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
-                    s.status_notice = None;
-                    s.open_management(Some(ManagementView::Onboarding(OnboardingStep::Launch)), cx);
-                })),
+                .when(can_skip, |el| {
+                    el.on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
+                        s.status_notice = None;
+                        s.open_management(
+                            Some(ManagementView::Onboarding(OnboardingStep::Launch)),
+                            cx,
+                        );
+                    }))
+                }),
         )
         .child(
             components::large_primary_button("import-next", cta_label, ready, bump)
