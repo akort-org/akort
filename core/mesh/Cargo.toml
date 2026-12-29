@@ -34,4 +34,4 @@ rustls-webpki.workspace = true
 tokio-tungstenite.workspace = true
 serde = { workspace = true }
 serde_json = { workspace = true }
-futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+futures-util.workspace = true

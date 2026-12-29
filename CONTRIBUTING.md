@@ -20,6 +20,8 @@ scripts/test.sh
 ```
 `scripts/test.sh` needs `cargo install --locked cargo-nextest --version 0.9.146`. Pass it nextest arguments to run some of the tests, such as `scripts/test.sh -E 'test(coord_tunnel)'`. `cargo test --workspace` runs the same tests, needs nothing installed and is much slower.
 
+Declare every dependency in `[workspace.dependencies]` of the root `Cargo.toml` and use `workspace = true` in the crates; `scripts/check_workspace_deps.py` enforces this in CI and in `scripts/test.sh`.
+
 ### Standalone Coordination Server (`apps/coordination-server`)
 ```bash
 cd apps/coordination-server

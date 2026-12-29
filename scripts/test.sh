@@ -9,11 +9,13 @@ readonly MARKER=.akort-test-run
 readonly EXIT_TMP_LIMIT=3
 readonly EXIT_MEMORY_LIMIT=4
 readonly EXIT_NO_CAP=5
+readonly EXIT_WORKSPACE_DEPS=6
 
 usage() {
   cat <<'EOF'
 Usage: scripts/test.sh [--cargo] [arguments for `cargo nextest run`]
 
+Checks that all crates inherit their dependencies from the root Cargo.toml (needs Python 3.11 or newer).
 Builds the helper programs once, runs the workspace tests with cargo-nextest, then the doc tests.
   scripts/test.sh                       all tests
   scripts/test.sh -E 'test(coord_)'     some tests; `-p <package>` skips the rest of the workspace and the doc tests
@@ -27,7 +29,8 @@ The tests get their own temp folder, in memory where that is possible. It is del
                          default only prints a warning, but a number given here stops the script.
 
 Exit codes: that of the tests; 2 wrong use, 3 temp folder over its limit, 4 memory cap reached,
-5 the requested memory cap does not work, or a test program was found outside it.
+5 the requested memory cap does not work, or a test program was found outside it,
+6 the check of the workspace dependencies failed.
 Nextest itself also ends with 4 when no test matches; it says so.
 EOF
 }
@@ -458,6 +461,14 @@ cargo_test_in_cap() {
   cargo test "$@"
 }
 
+check_workspace_deps() {
+  if ! python3 -c 'import tomllib' >/dev/null 2>&1; then
+    say 'WARNING: skipped the check of the workspace dependencies: it needs python3 3.11 or newer. CI enforces it.'
+    return
+  fi
+  python3 scripts/check_workspace_deps.py >&2 || die "$EXIT_WORKSPACE_DEPS" 'STOPPED: the check of the workspace dependencies failed'
+}
+
 # The part that runs inside the memory cap; its caller turns `set -e` off, so every step checks for errors.
 run_tests() {
   local mode=$1 programs argument whole=--workspace nextest='' code=0 doc_code=0
@@ -520,6 +531,7 @@ or run the slower plain \`cargo test\` with scripts/test.sh --cargo"
   if is_linux && ! printf 'a\0b c\0' | grep -qzFx -- 'b c' 2>/dev/null; then
     die 2 "'grep -z' does not work here; install GNU grep"
   fi
+  check_workspace_deps
 
   tmp='' unit='' cap_bytes='' runner_variable='' run_pid='' run_pids='' watcher_pid='' scope=()
   tmp_limit_kb=$(megabytes_from AKORT_TEST_TMP_LIMIT 4096)

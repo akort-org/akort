@@ -56,7 +56,7 @@ tonic.workspace = true
 tower.workspace = true
 tracing.workspace = true
 uuid.workspace = true
-webpki-roots = "1"
+webpki-roots.workspace = true
 x25519-dalek.workspace = true
 zeroize.workspace = true
 
