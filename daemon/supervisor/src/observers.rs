@@ -8,6 +8,7 @@ use crate::daemon::AkortDaemon;
 use crate::harness::pool::TurnObserver;
 use crate::mcp::advisories::{AdvisoryTracker, CommandSample, UsageSample};
 use crate::providers::types::launch::TurnAttempt;
+use crate::routing::accounts::record_quota_windows_in_tx;
 use crate::session::QuotaWindowSample;
 use crate::telemetry::{UsageCall, UsageCallSink, record_usage_call};
 
@@ -110,8 +111,7 @@ impl TurnObserver for UsageRecorder {
         windows: Vec<QuotaWindowSample>,
     ) -> Io<'a, ()> {
         Box::pin(async move {
-            crate::routing::accounts::record_quota_windows(&self.daemon, account_key, windows)
-                .await;
+            record_quota_windows(&self.daemon, account_key, windows).await;
         })
     }
 
@@ -126,6 +126,27 @@ impl TurnObserver for UsageRecorder {
 
     fn on_command<'a>(&'a self, _agent_id: &'a str, _sample: CommandSample) -> Io<'a, ()> {
         Box::pin(async {})
+    }
+}
+
+/// Records quota telemetry on the writer, so a later `daemon.host` call observes it committed.
+pub async fn record_quota_windows(
+    daemon: &AkortDaemon,
+    account_key: &str,
+    windows: Vec<QuotaWindowSample>,
+) {
+    if windows.is_empty() {
+        return;
+    }
+    let key = account_key.to_owned();
+    if let Err(status) = daemon
+        .host(move |tx| {
+            record_quota_windows_in_tx(tx, &key, &windows);
+            Ok(())
+        })
+        .await
+    {
+        tracing::debug!(%status, "quota window telemetry was not recorded");
     }
 }
 

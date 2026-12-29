@@ -64,7 +64,7 @@ mod authz {
     }
 }
 mod docs {
-    pub(crate) use crate::docs_watch::{DocHints, reconcile};
+    pub(crate) use crate::docs_watch::reconcile;
     pub(crate) use akort_daemon_workspace::docs::*;
 }
 mod mesh {

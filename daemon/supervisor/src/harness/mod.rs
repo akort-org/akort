@@ -3,6 +3,8 @@
 pub mod adapters;
 pub mod agent_sockets;
 pub mod discovery;
+#[doc(hidden)]
+pub mod doc_hints;
 pub mod hibernation;
 pub mod memory;
 pub mod outage;

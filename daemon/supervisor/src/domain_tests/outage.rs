@@ -1,10 +1,62 @@
-use akort_proto::v1::{AccountHealth, AccountLifecycleStatus as Status, ErrorClass};
+use std::sync::Arc;
+
+use akort_proto::v1::{
+    self, AccountHealth, AccountLifecycleStatus as Status, AgentState, ErrorClass, IssueCode,
+};
 use rusqlite::params;
 
-use super::*;
+use crate::clock::ManualClock;
 use crate::daemon::test_support::put_session;
+use crate::daemon::{AkortDaemon, DaemonConfig};
+use crate::error::issue;
+use crate::fixture::{at, ids};
 use crate::mission::set_agent_state;
-use crate::state::{AgentMeta, PendingRouteSwitch, account_health, account_status};
+use crate::scheduler::*;
+use crate::staging::STAGED_BATCH_KIND;
+use crate::state::{AgentMeta, PendingRouteSwitch, account_health, account_status, agent_state};
+
+fn stage_task(target: v1::Target, text: &str) -> v1::StageBatchRequest {
+    v1::StageBatchRequest {
+        meta: Some(v1::CommandMeta {
+            client_request_id: uuid::Uuid::now_v7().to_string(),
+            target: Some(target),
+            device_id: "desktop-local".into(),
+            ..Default::default()
+        }),
+        batch_id: format!("task-{}", uuid::Uuid::now_v7()),
+        purpose: Some(v1::StagePurpose::MessageBody as i32),
+        ordinal: 0,
+        digest: crate::staging::digest(text.as_bytes()),
+        chunk: text.as_bytes().to_vec(),
+        final_chunk: true,
+    }
+}
+
+fn phase(receipt: &v1::Receipt) -> Option<v1::ReceiptPhase> {
+    receipt
+        .phase
+        .and_then(|raw| v1::ReceiptPhase::try_from(raw).ok())
+}
+
+fn spawn_implementer() -> v1::SpawnRequest {
+    v1::SpawnRequest {
+        meta: Some(v1::CommandMeta {
+            client_request_id: uuid::Uuid::now_v7().to_string(),
+            target: Some(v1::Target {
+                environment_id: ids::ENV_LOCAL.into(),
+                mission_id: Some(ids::MISSION_LIVE.into()),
+                ..Default::default()
+            }),
+            device_id: "desktop-local".into(),
+            ..Default::default()
+        }),
+        parent_id: ids::AGENT_COORDINATOR.into(),
+        role_key: "implementer".into(),
+        owned_files: vec!["src/f0.rs".into()],
+        action: Some(v1::SpawnAction::Implement as i32),
+        ..Default::default()
+    }
+}
 
 struct Rig {
     dir: std::path::PathBuf,
@@ -208,11 +260,11 @@ impl OutageRig {
             agents: Vec::new(),
         };
         for _ in 0..agents {
-            let receipt = submit_spawn(
-                &rig.daemon,
-                fresh_spawn("implementer", 1, v1::SpawnAction::Implement),
-            )
-            .await;
+            let receipt = rig
+                .daemon
+                .submit(&crate::daemon::Actor::owner(), spawn_implementer())
+                .await
+                .expect("submit spawn");
             let agent = receipt.result.expect("child ref").id;
             let shared = rig.account.clone();
             let (agent_id, account) = (agent.clone(), shared.clone());

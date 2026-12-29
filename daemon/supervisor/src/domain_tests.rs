@@ -12,6 +12,7 @@ mod mcp_catalog;
 mod mcp_pipelining;
 mod mesh_interlock;
 mod mission;
+pub(crate) mod outage;
 mod pipelining;
 mod plan_engine;
 mod pr_sync;
@@ -22,7 +23,7 @@ mod rotation;
 #[cfg(unix)]
 mod routing_accounts;
 mod scheduled_tasks;
-pub(crate) mod scheduler;
+mod scheduler;
 mod session_store;
 mod staging;
 mod state_agents;

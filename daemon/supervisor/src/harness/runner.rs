@@ -2075,8 +2075,9 @@ pub fn spawn_outbox_worker(
     ledger: Arc<TurnLedger>,
 ) -> Option<OutboxWorker> {
     let runner = Arc::new(
-        PoolRunner::new(daemon.clone(), registry, gate.clone(), ledger)
-            .with_doc_hints(Arc::new(crate::docs::DocHints::new(daemon.clone()))),
+        PoolRunner::new(daemon.clone(), registry, gate.clone(), ledger).with_doc_hints(Arc::new(
+            crate::harness::doc_hints::DocHints::new(daemon.clone()),
+        )),
     );
     daemon.spawn_stoppable_gated_outbox_worker(runner, gate, OutboxRetry::default())
 }
