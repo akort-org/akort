@@ -1,17 +1,22 @@
+use std::sync::Arc;
+
 use gpui::{
-    Bounds, Entity, Modifiers, Pixels, Render, TestAppContext, VisualTestContext, Window, size,
+    AnyElement, Bounds, Entity, Modifiers, Pixels, Render, TestAppContext, VisualTestContext,
+    Window, size,
 };
 
 use akort_ui_kit::layout::{LayoutRects, compute_layout};
 use akort_ui_kit::project_icon::icon_exists;
 use akort_ui_kit::scan_slot::ScanTicket;
-use akort_ui_session::session::{ManagementView, OnboardingStep};
+use akort_ui_session::session::{ManagementView, OnboardingBatchPhase, OnboardingStep};
 use akort_ui_session::test_support::test_session;
 
 use super::super::discovery::tests::{Live, found};
 use super::super::model::ImportSourceKind::{ClaudeCode, Codex};
 use super::super::scan::{LocalDiscovery, ensure_scan_with};
-use super::super::state::ui_state;
+use super::super::state::{source_input, ui_state};
+use super::super::workspace_data::{discover_workspaces_from_session, workspace_picker_summary};
+use super::super::{WorkspacePickerOptions, render_import_wizard, render_workspace_picker};
 use super::*;
 use crate::onboarding::render_onboarding;
 
@@ -20,6 +25,12 @@ const CONTAINER: &str = "workspace-picker-container";
 const OPT_IN: &str = "workspace-picker-keep-older";
 const SKIP: &str = "onboard-workspaces-skip";
 const RETRY: &str = "workspace-picker-retry";
+const SCAN_SOURCES: &str = "workspace-picker-scan-sources";
+const REFRESH: &str = "import-wizard-refresh";
+const DRAWER: &str = "import-history-drawer-toggle";
+const PREVIEW: &str = "import-wizard-preview";
+const REPREVIEW: &str = "import-wizard-repreview";
+const GRID: &str = "workspace-picker-grid";
 const ROWS: [&str; 4] = [
     "workspace-scan-source:Local repos",
     "workspace-scan-source:T3 Code",
@@ -43,15 +54,17 @@ fn layout_of(window: &Window) -> LayoutRects {
     compute_layout(viewport.width.into(), viewport.height.into(), false, false)
 }
 
-/// The onboarding of a session, whatever step it is on.
-struct Onboarding(Entity<DesktopSession>);
+type Draw = fn(&DesktopSession, &LayoutRects, &mut Context<DesktopSession>) -> AnyElement;
 
-impl Render for Onboarding {
+/// The onboarding of a session, whatever step it is on, or its Import dialog.
+struct Surface(Entity<DesktopSession>, Draw);
+
+impl Render for Surface {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mut layout = layout_of(window);
         layout.rail = None;
-        self.0
-            .update(cx, |session, cx| render_onboarding(session, &layout, cx))
+        let draw = self.1;
+        self.0.update(cx, |session, cx| draw(session, &layout, cx))
     }
 }
 
@@ -65,7 +78,7 @@ fn hold_scan(cx: &mut TestAppContext) -> ScanTicket {
 
 struct Setup {
     live: Live,
-    host: Entity<Onboarding>,
+    host: Entity<Surface>,
     vcx: VisualTestContext,
     hold: Option<ScanTicket>,
 }
@@ -73,6 +86,10 @@ struct Setup {
 impl Setup {
     /// The workspace step, with the scan of this machine held back.
     fn open(cx: &mut TestAppContext, width: f32, height: f32) -> Self {
+        Self::open_surface(cx, render_onboarding, width, height)
+    }
+
+    fn open_surface(cx: &mut TestAppContext, draw: Draw, width: f32, height: f32) -> Self {
         let live = Live::open(cx);
         let hold = hold_scan(cx);
         live.update(cx, |s, cx| {
@@ -81,7 +98,7 @@ impl Setup {
                 cx,
             );
         });
-        let (host, vcx) = cx.add_window_view(|_, _| Onboarding(live.session.clone()));
+        let (host, vcx) = cx.add_window_view(|_, _| Surface(live.session.clone(), draw));
         let vcx = vcx.clone();
         vcx.simulate_resize(size(px(width), px(height)));
         let mut setup = Self {
@@ -116,7 +133,7 @@ impl Setup {
     }
 
     /// Runs discovery again on what is `on_disk`.
-    fn settle_failed(&mut self, on_disk: LocalDiscovery) {
+    fn settle_again(&mut self, on_disk: LocalDiscovery) {
         self.hold = None;
         self.live.scan_finds(&mut self.vcx, on_disk, |cx| {
             self.live.update(cx, restart_discovery)
@@ -137,6 +154,35 @@ impl Setup {
     fn click(&mut self, selector: &'static str) {
         let at = self.bounds(selector).center();
         self.vcx.simulate_click(at, Modifiers::default());
+        self.draw();
+    }
+
+    fn click_and_answer(&mut self, selector: &'static str) {
+        self.click(selector);
+        self.answer();
+    }
+
+    /// Long enough for a request and the reads that follow it.
+    fn answer(&mut self) {
+        for _ in 0..5 {
+            self.live.pump(&mut self.vcx);
+        }
+        self.draw();
+    }
+
+    fn manifests(&mut self) -> usize {
+        self.live
+            .update(&mut self.vcx, |s, _| s.import_manifests().len())
+    }
+
+    fn scanning(&mut self) -> bool {
+        self.live.summary(&mut self.vcx).scanning
+    }
+
+    fn set_batch(&mut self, phase: OnboardingBatchPhase) {
+        self.live.update(&mut self.vcx, |s, _| {
+            s.onboarding_workspaces_batch.phase = phase
+        });
         self.draw();
     }
 
@@ -236,8 +282,20 @@ fn skip_and_continue_wait_for_the_scan_and_back_does_not(cx: &mut TestAppContext
 }
 
 #[gpui::test]
-fn a_full_grid_moves_nothing_and_the_card_fits_every_window(cx: &mut TestAppContext) {
-    let mut setup = Setup::open(cx, 1512.0, 960.0);
+fn settling_moves_nothing_in_onboarding(cx: &mut TestAppContext) {
+    let setup = Setup::open(cx, 1512.0, 960.0);
+    assert_settling_moves_nothing(setup, Some(160.0));
+}
+
+#[gpui::test]
+fn settling_moves_nothing_in_the_import_dialog(cx: &mut TestAppContext) {
+    let setup = Setup::open_surface(cx, render_import_wizard, 1512.0, 960.0);
+    assert_settling_moves_nothing(setup, None);
+}
+
+/// `short_grid_h` is the grid height of the 720 px window.
+fn assert_settling_moves_nothing(mut setup: Setup, short_grid_h: Option<f32>) {
+    let results: [&[&str]; 3] = [&[], &["a"], &MANY];
     for (width, height) in [
         (1512.0, 960.0),
         (1280.0, 720.0),
@@ -249,8 +307,8 @@ fn a_full_grid_moves_nothing_and_the_card_fits_every_window(cx: &mut TestAppCont
         setup.scan_again(width, height);
         let container = setup.bounds(CONTAINER);
         let opt_in = setup.bounds(OPT_IN);
-        if height == 720.0 {
-            assert_eq!(container.size.height, px(full_container_h(160.0)));
+        if let Some(grid_h) = short_grid_h.filter(|_| height == 720.0) {
+            assert_eq!(container.size.height, px(full_container_h(grid_h)));
         }
         for part in ROWS.into_iter().chain([CARD, "workspace-picker-scan-bar"]) {
             let inner = setup.bounds(part);
@@ -259,15 +317,103 @@ fn a_full_grid_moves_nothing_and_the_card_fits_every_window(cx: &mut TestAppCont
         let rows = ROWS.map(|row| setup.bounds(row));
         assert!(rows.windows(2).all(|w| w[0].bottom() <= w[1].top()));
 
-        setup.settle_with(found(&[], &MANY));
-        assert_eq!(setup.bounds(CONTAINER), container, "{what}");
-        assert_eq!(setup.bounds(OPT_IN), opt_in, "{what}");
+        for repos in results {
+            for failed in [&[][..], &[Codex]] {
+                let what = format!("{what}, {} repos, failed {failed:?}", repos.len());
+                setup.settle_again(found(failed, repos));
+                assert_eq!(setup.has(FAILED_CODEX), !failed.is_empty(), "{what}");
+                assert_eq!(setup.bounds(CONTAINER), container, "{what}");
+                assert_eq!(setup.bounds(OPT_IN), opt_in, "{what}");
+                let footer_top = container.bottom() - px(CONTAINER_BAR_H + 1.0);
+                assert_eq!(setup.bounds(GRID).bottom(), footer_top, "{what}");
+                if !failed.is_empty() {
+                    let retry = setup.bounds(RETRY);
+                    assert_inside(container, retry, &what);
+                }
+            }
+        }
+    }
+}
 
-        setup.settle_failed(found(&[Codex], &MANY));
-        assert!(setup.has(FAILED_CODEX));
-        assert_eq!(setup.bounds(CONTAINER), container, "{what} with a notice");
-        let retry = setup.bounds(RETRY);
-        assert_inside(container, retry, &what);
+#[gpui::test]
+fn drawer_previews_wait_for_discovery(cx: &mut TestAppContext) {
+    let mut setup = Setup::open_surface(cx, render_import_wizard, 1512.0, 2000.0);
+    setup.live.seed(Codex);
+    setup.live.update(&mut setup.vcx, |_, cx| {
+        ui_state(cx).source_kind = Codex;
+        source_input(Codex, cx).update(cx, |input, cx| input.set_text("/src/codex", cx));
+    });
+    setup.click(DRAWER);
+    setup.click_and_answer(PREVIEW);
+    assert!(setup.scanning());
+    assert_eq!(setup.manifests(), 0, "no preview during discovery");
+
+    setup.settle_with(found(&[], &["a"]));
+    setup.click_and_answer(PREVIEW);
+    assert_eq!(setup.manifests(), 1);
+
+    setup.live.update(&mut setup.vcx, |s, cx| {
+        let manifest_ref = s.import_manifests()[0].r#ref.clone();
+        s.cancel_import(manifest_ref.expect("a manifest has a ref"), cx);
+    });
+    setup.answer();
+    setup.scan_again(1512.0, 2000.0);
+    setup.click_and_answer(REPREVIEW);
+    assert!(setup.scanning());
+    assert_eq!(setup.manifests(), 1, "no second preview during discovery");
+
+    setup.settle_with(found(&[], &["a"]));
+    setup.click_and_answer(REPREVIEW);
+    assert_eq!(setup.manifests(), 2);
+}
+
+#[gpui::test]
+fn nothing_is_resolved_or_counted_before_discovery_settles(cx: &mut TestAppContext) {
+    let mut setup = Setup::open(cx, 1512.0, 960.0);
+    setup.live.seed(Codex);
+    setup.settle_with(found(&[Codex], &["a", "b"]));
+    assert_eq!(setup.live.summary(&mut setup.vcx).total_discovered, 2);
+
+    setup.scan_again(1512.0, 960.0);
+    setup.live.pump(&mut setup.vcx);
+    setup.live.update(&mut setup.vcx, |s, cx| {
+        assert!(!s.snapshot.import_items.is_empty());
+        let snapshot = Arc::make_mut(&mut s.snapshot);
+        for item in Arc::make_mut(&mut snapshot.import_items).values_mut() {
+            item.workspace_root = Some("/repos/imported".to_owned());
+        }
+        assert_eq!(discover_workspaces_from_session(s, cx).len(), 3);
+        let layout = compute_layout(1512.0, 960.0, false, false);
+        let options = WorkspacePickerOptions::default();
+        let (_, drawn) = render_workspace_picker(s, &layout, options, cx);
+        for summary in [drawn, workspace_picker_summary(s, cx)] {
+            assert!(summary.scanning && summary.keep_older_history_background);
+            assert_eq!(summary.discovery.sources.len(), ROWS.len());
+            let counts = [
+                summary.total_discovered,
+                summary.selected_count,
+                summary.active_count,
+                summary.older_count,
+                summary.stale_count,
+            ];
+            assert_eq!((counts, summary.selected_threads), ([0; 5], 0));
+        }
+    });
+}
+
+#[gpui::test]
+fn discovery_cannot_be_restarted_during_an_import_batch(cx: &mut TestAppContext) {
+    let mut setup = Setup::open_surface(cx, render_import_wizard, 1512.0, 960.0);
+    setup.settle_with(found(&[Codex], &["a"]));
+    for control in [RETRY, SCAN_SOURCES, REFRESH] {
+        setup.set_batch(OnboardingBatchPhase::Running);
+        setup.click(control);
+        assert!(!setup.scanning(), "{control} during a batch");
+
+        setup.set_batch(OnboardingBatchPhase::Idle);
+        setup.click(control);
+        assert!(setup.scanning(), "{control} after the batch");
+        setup.settle_again(found(&[Codex], &["a"]));
     }
 }
 
@@ -289,7 +435,7 @@ fn a_failure_is_named_and_can_be_tried_again(cx: &mut TestAppContext) {
 fn saved_imports_that_cannot_be_listed_are_named(cx: &mut TestAppContext) {
     let mut setup = Setup::open(cx, 1512.0, 960.0);
     setup.live.refuse(&["list imports"]);
-    setup.settle_failed(found(&[], &["a"]));
+    setup.settle_again(found(&[], &["a"]));
     assert!(setup.has("workspace-picker-failed:Saved imports"));
     assert!(setup.has(RETRY));
 }
@@ -303,7 +449,7 @@ fn a_shadow_session_never_shows_the_scanning_card(cx: &mut TestAppContext) {
             cx,
         );
     });
-    let (host, vcx) = cx.add_window_view(|_, _| Onboarding(session.clone()));
+    let (host, vcx) = cx.add_window_view(|_, _| Surface(session.clone(), render_onboarding));
     let mut vcx = vcx.clone();
     vcx.simulate_resize(size(px(1512.0), px(960.0)));
     for _ in 0..3 {

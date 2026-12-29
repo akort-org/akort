@@ -9,7 +9,8 @@ use akort_ui_kit::components;
 use akort_ui_kit::theme;
 use akort_ui_session::session::DesktopSession;
 
-use super::history_detail::render_manifest_detail;
+use super::discovery::discovery_settled;
+use super::history_detail::{preview_button, render_manifest_detail};
 use super::items::should_show_disabled_mcp_notice;
 use super::model::{
     DISABLED_MCP_INERT_COPY_NOTICE, ImportSourceKind, build_import_source_ref,
@@ -30,6 +31,7 @@ fn render_preview_form(
     cx: &mut Context<DesktopSession>,
 ) -> Div {
     let detected = cached_detected_sources(cx);
+    let settled = discovery_settled(session, cx);
     let input = source_input(source_kind, cx);
     let selected_items = selected_manifest
         .and_then(|m| m.r#ref.as_ref())
@@ -158,9 +160,12 @@ fn render_preview_form(
                         .child(input),
                 )
                 .child(
-                    components::primary_button("import-wizard-preview", "Preview import")
-                        .flex_shrink_0()
-                        .on_click(cx.listener(move |session, _: &ClickEvent, _, cx| {
+                    preview_button(
+                        "import-wizard-preview",
+                        "Preview import",
+                        settled,
+                        components::primary_button,
+                        cx.listener(move |session, _: &ClickEvent, _, cx| {
                             let kind = ui_state(cx).source_kind;
                             let raw = source_input(kind, cx).read(cx).text().to_owned();
                             let env_id = session.snapshot.environment_id.clone();
@@ -174,7 +179,9 @@ fn render_preview_form(
                                     cx.notify();
                                 }
                             }
-                        })),
+                        }),
+                    )
+                    .flex_shrink_0(),
                 ),
         )
         .child(
@@ -310,6 +317,7 @@ pub(super) fn render_history_drawer(
 
     let toggle = div()
         .id("import-history-drawer-toggle")
+        .debug_selector(|| "import-history-drawer-toggle".to_owned())
         .flex()
         .flex_row()
         .items_center()

@@ -48,7 +48,7 @@ pub struct WorkspacePickerSummary {
     pub stale_count: usize,
     pub keep_older_history_background: bool,
     pub import_in_progress: bool,
-    /// Discovery has not settled, so the counts are incomplete.
+    /// Discovery has not settled, so nothing is counted yet.
     pub scanning: bool,
     pub discovery: DiscoveryProgress,
 }
@@ -427,6 +427,19 @@ pub fn discover_workspaces_from_session(
     )
 }
 
+/// Nothing before discovery settles: resolving paths reads the disk, and the counts would be incomplete.
+pub(super) fn settled_workspaces(
+    session: &DesktopSession,
+    cx: &mut Context<DesktopSession>,
+) -> Vec<DiscoveredWorkspace> {
+    if !discovery_settled(session, cx) {
+        return Vec::new();
+    }
+    let workspaces = discover_workspaces_from_session(session, cx);
+    ensure_session_selection(session, &workspaces, cx);
+    workspaces
+}
+
 pub(super) fn summarize_workspaces(
     session: &DesktopSession,
     workspaces: &[DiscoveredWorkspace],
@@ -462,8 +475,7 @@ pub fn workspace_picker_summary(
     session: &DesktopSession,
     cx: &mut Context<DesktopSession>,
 ) -> WorkspacePickerSummary {
-    let workspaces = discover_workspaces_from_session(session, cx);
-    ensure_session_selection(session, &workspaces, cx);
+    let workspaces = settled_workspaces(session, cx);
     summarize_workspaces(session, &workspaces, cx)
 }
 

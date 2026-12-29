@@ -1,8 +1,9 @@
 //! What the workspace picker shows while discovery runs, and what it says when a source failed.
 
+use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, ClickEvent, Context, Div, FontWeight, InteractiveElement, IntoElement,
-    ParentElement, StatefulInteractiveElement, Styled, div, px,
+    ParentElement, Stateful, StatefulInteractiveElement, Styled, div, px,
 };
 
 use akort_ui_kit::components;
@@ -10,6 +11,7 @@ use akort_ui_kit::theme::{self, AgentState, Token};
 use akort_ui_session::session::DesktopSession;
 
 use super::discovery::{DiscoveryProgress, DiscoverySource, DiscoveryStatus, restart_discovery};
+use super::workspace_data::WorkspacePickerSummary;
 use super::{
     BG_SIDEBAR, BG_TONAL, BORDER_CARD, STATE_RUNNING, TEXT_BODY, TEXT_INK, TEXT_MUTED,
     TEXT_TERTIARY, notice_banner,
@@ -171,13 +173,31 @@ pub(super) fn join_labels(labels: &[&str]) -> String {
     }
 }
 
+/// Makes `control` run discovery again, except while an import batch works on what discovery found.
+pub(super) fn restart_control(
+    control: Stateful<Div>,
+    hover_bg: Token,
+    import_in_progress: bool,
+    cx: &mut Context<DesktopSession>,
+) -> Stateful<Div> {
+    control.map(|el| match import_in_progress {
+        true => el.opacity(0.5),
+        false => el
+            .hover(move |s| s.bg(hover_bg))
+            .cursor_pointer()
+            .on_click(cx.listener(|session, _: &ClickEvent, _, cx| {
+                restart_discovery(session, cx);
+            })),
+    })
+}
+
 /// Names what could not be checked, with a way to run discovery again.
 pub(super) fn render_failure_notice(
-    discovery: &DiscoveryProgress,
+    summary: &WorkspacePickerSummary,
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> Option<AnyElement> {
-    let failed = discovery.failed_labels();
+    let failed = summary.discovery.failed_labels();
     if failed.is_empty() {
         return None;
     }
@@ -189,15 +209,11 @@ pub(super) fn render_failure_notice(
         .flex_none()
         .px(px(6.0))
         .rounded(px(4.0))
-        .hover(|s| s.bg(BG_TONAL))
-        .cursor_pointer()
+        .map(|el| restart_control(el, BG_TONAL, summary.import_in_progress, cx))
         .child(
             components::text(theme::size::CHROME_SMALL + bump, TEXT_INK, TRY_AGAIN)
                 .font_weight(FontWeight::MEDIUM),
-        )
-        .on_click(cx.listener(|session, _: &ClickEvent, _, cx| {
-            restart_discovery(session, cx);
-        }));
+        );
     let notice = div()
         .debug_selector(move || selector)
         .flex_none()

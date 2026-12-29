@@ -17,9 +17,10 @@ mod tests;
 #[cfg(test)]
 mod worktree_tests;
 
+use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, ClickEvent, Context, Div, FontWeight, InteractiveElement, IntoElement,
-    ParentElement, SharedString, StatefulInteractiveElement, Styled, div, px,
+    AnyElement, Context, Div, FontWeight, InteractiveElement, IntoElement, ParentElement,
+    SharedString, StatefulInteractiveElement, Styled, div, px,
 };
 
 use akort_ui_kit::components;
@@ -153,7 +154,7 @@ pub fn render_import_wizard(
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
     let bump = layout.type_bump;
-    let (picker, _summary) = render_workspace_picker(
+    let (picker, summary) = render_workspace_picker(
         session,
         layout,
         WorkspacePickerOptions {
@@ -192,6 +193,7 @@ pub fn render_import_wizard(
         .child(
             div()
                 .id("import-wizard-refresh")
+                .debug_selector(|| "import-wizard-refresh".to_owned())
                 .flex()
                 .flex_row()
                 .items_center()
@@ -203,17 +205,15 @@ pub fn render_import_wizard(
                 .bg(BG_ELEVATED)
                 .border_1()
                 .border_color(BORDER_CARD)
-                .hover(|s| s.bg(BG_TONAL))
-                .cursor_pointer()
+                .map(|el| {
+                    discovery_card::restart_control(el, BG_TONAL, summary.import_in_progress, cx)
+                })
                 .child(components::icon("rotate-cw", 12.0, TEXT_MUTED))
                 .child(components::text(
                     theme::size::CHROME_SMALL + bump,
                     TEXT_BODY,
                     "Refresh",
-                ))
-                .on_click(cx.listener(|session, _: &ClickEvent, _, cx| {
-                    discovery::restart_discovery(session, cx);
-                })),
+                )),
         );
 
     let batch = &session.onboarding_workspaces_batch;

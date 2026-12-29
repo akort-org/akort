@@ -2,8 +2,8 @@ use std::collections::HashSet;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, ClickEvent, Context, Div, InteractiveElement, IntoElement, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, div, px,
+    AnyElement, App, ClickEvent, Context, Div, InteractiveElement, IntoElement, ParentElement,
+    SharedString, Stateful, StatefulInteractiveElement, Styled, Window, div, px,
 };
 
 use crate::v1;
@@ -11,6 +11,7 @@ use akort_ui_kit::components;
 use akort_ui_kit::theme::{self, AgentState};
 use akort_ui_session::session::DesktopSession;
 
+use super::discovery::discovery_settled;
 use super::items::{
     ImportItemGroup, classify_import_item_group, compute_selected_item_ids, is_item_selectable,
     is_mcp_definition_item, item_id, item_skip_reason_label, summarize_import_preview,
@@ -25,6 +26,22 @@ use super::{
     BG_ELEVATED, BG_SIDEBAR, BORDER_CARD, TEXT_INK, TEXT_MUTED, action_banner, badge_chip,
     notice_banner,
 };
+
+/// Every preview makes a new manifest, so none starts while discovery may preview the same source.
+pub(super) fn preview_button(
+    id: &'static str,
+    label: &'static str,
+    settled: bool,
+    button: impl FnOnce(&'static str, &'static str) -> Stateful<Div>,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    let button = if settled {
+        button(id, label).on_click(on_click)
+    } else {
+        components::disabled_cta(id, label, "Wait for the workspace scan to finish")
+    };
+    button.debug_selector(move || id.to_owned())
+}
 
 fn render_item_groups(
     manifest: &v1::ImportManifest,
@@ -276,6 +293,8 @@ pub(super) fn render_manifest_detail(
         Some(v1::ImportStatus::Cancelled | v1::ImportStatus::Removed)
     );
 
+    let settled = discovery_settled(session, cx);
+
     let policy_row = div()
         .flex()
         .flex_row()
@@ -471,17 +490,20 @@ pub(super) fn render_manifest_detail(
                 true,
                 bump,
             ))
-            .child(
-                components::secondary_button("import-wizard-repreview", "Re-preview source")
-                    .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
-                        let kind = ImportSourceKind::from_ref_kind(&sr.kind)
-                            .unwrap_or(ImportSourceKind::Repo);
-                        let env_id = s.snapshot.environment_id.clone();
-                        if let Ok(next) = build_import_source_ref(kind, &sr.id, &env_id) {
-                            s.preview_import(next, cx);
-                        }
-                    })),
-            )
+            .child(preview_button(
+                "import-wizard-repreview",
+                "Re-preview source",
+                settled,
+                components::secondary_button,
+                cx.listener(move |s, _: &ClickEvent, _, cx| {
+                    let kind =
+                        ImportSourceKind::from_ref_kind(&sr.kind).unwrap_or(ImportSourceKind::Repo);
+                    let env_id = s.snapshot.environment_id.clone();
+                    if let Ok(next) = build_import_source_ref(kind, &sr.id, &env_id) {
+                        s.preview_import(next, cx);
+                    }
+                }),
+            ))
         })
         .when(has_actions, |d| d.child(actions_row))
         .into_any_element()

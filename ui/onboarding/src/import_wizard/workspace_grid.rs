@@ -10,19 +10,19 @@ use akort_ui_kit::layout::LayoutRects;
 use akort_ui_kit::theme::{self, Token};
 use akort_ui_session::session::DesktopSession;
 
-use super::discovery::{drive_discovery, restart_discovery};
+use super::discovery::drive_discovery;
 use super::discovery_card::{
     CONTAINER_BAR_H, full_container_h, picker_container, render_discovery_card,
-    render_failure_notice,
+    render_failure_notice, restart_control,
 };
-use super::state::{ensure_session_selection, ui_state, workspace_filter_input};
+use super::state::{ui_state, workspace_filter_input};
 use super::workspace_card::{
     bucket_pill, bucket_pill_shape, bulk_btn, bulk_btn_shape, render_opt_in_row,
     render_primary_footer, render_repo_card,
 };
 use super::workspace_data::{
-    WorkspacePickerOptions, WorkspacePickerSummary, discover_workspaces_from_session,
-    reference_now_ms, summarize_workspaces, try_add_folder_path,
+    WorkspacePickerOptions, WorkspacePickerSummary, reference_now_ms, settled_workspaces,
+    summarize_workspaces, try_add_folder_path,
 };
 use super::workspace_ops::unpreviewed_local_sources;
 use super::{
@@ -42,15 +42,9 @@ fn render_top_bar(
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> (Div, String) {
-    let listed = if summary.scanning {
-        0
-    } else {
-        summary.total_discovered
-    };
-    let filter_input = workspace_filter_input(listed, cx);
+    let filter_input = workspace_filter_input(summary.total_discovered, cx);
     let query = filter_input.read(cx).text().trim().to_ascii_lowercase();
     let open_input = filter_input.clone();
-    let unpreviewed = unpreviewed_local_sources(session, cx);
 
     let mut bar = div()
         .flex()
@@ -112,11 +106,16 @@ fn render_top_bar(
                 })),
         );
 
-    if !summary.scanning && !unpreviewed.is_empty() {
-        let n = unpreviewed.len();
+    let n = if summary.scanning {
+        0
+    } else {
+        unpreviewed_local_sources(session, cx).len()
+    };
+    if n > 0 {
         bar = bar.child(
             div()
                 .id("workspace-picker-scan-sources")
+                .debug_selector(|| "workspace-picker-scan-sources".to_owned())
                 .flex()
                 .flex_row()
                 .items_center()
@@ -128,8 +127,7 @@ fn render_top_bar(
                 .bg(STATUS_BLUE)
                 .border_1()
                 .border_color(BORDER_PRIMARY)
-                .hover(|s| s.bg(BG_SELECTED_TINT))
-                .cursor_pointer()
+                .map(|el| restart_control(el, BG_SELECTED_TINT, summary.import_in_progress, cx))
                 .child(components::icon("scan", 14.0, Token(0x93C5FD)))
                 .child(
                     components::text(
@@ -138,10 +136,7 @@ fn render_top_bar(
                         format!("Scan {n} source{}", if n == 1 { "" } else { "s" }),
                     )
                     .font_weight(FontWeight::MEDIUM),
-                )
-                .on_click(cx.listener(|session, _: &ClickEvent, _, cx| {
-                    restart_discovery(session, cx);
-                })),
+                ),
         );
     }
     (bar, query)
@@ -274,7 +269,13 @@ fn render_grid(
         .min_w_0()
         .gap(px(10.0))
         .p(px(12.0))
-        .max_h(px(options.max_grid_height_px))
+        .map(|el| {
+            if session.is_shadow() {
+                el.max_h(px(options.max_grid_height_px))
+            } else {
+                el.flex_1().min_h_0()
+            }
+        })
         .overflow_y_scroll();
     if visible.is_empty() {
         let msg = if summary.total_discovered == 0 {
@@ -326,10 +327,10 @@ fn render_grid(
         "Add any local folder path above to include it".to_owned()
     };
 
-    let notice = render_failure_notice(&summary.discovery, bump, cx);
+    let notice = render_failure_notice(summary, bump, cx);
     picker_container()
-        .when(notice.is_some(), |el| {
-            el.max_h(px(full_container_h(options.max_grid_height_px)))
+        .when(!session.is_shadow(), |el| {
+            el.h(px(full_container_h(options.max_grid_height_px)))
         })
         .child(
             div()
@@ -405,8 +406,7 @@ pub fn render_workspace_picker(
     let bump = layout.type_bump;
     drive_discovery(session, cx);
 
-    let workspaces = discover_workspaces_from_session(session, cx);
-    ensure_session_selection(session, &workspaces, cx);
+    let workspaces = settled_workspaces(session, cx);
     let summary = summarize_workspaces(session, &workspaces, cx);
 
     let (top_bar, query) = render_top_bar(session, &summary, bump, cx);
