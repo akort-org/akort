@@ -59,7 +59,35 @@ pub fn seed_t3_snapshot_db(path: &Path, sql: &str) -> Result<(), String> {
     conn.execute_batch("PRAGMA journal_mode = DELETE;")
         .map_err(|e| e.to_string())?;
     conn.execute_batch(sql).map_err(|e| e.to_string())?;
-    Ok(())
+    add_t3_lookup_indexes(&conn).map_err(|e| e.to_string())
+}
+
+/// Adds the thread lookup indexes every real database has; the T3 reader refuses to scan without them.
+fn add_t3_lookup_indexes(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    for (table, column) in [
+        ("projection_thread_messages", "thread_id"),
+        ("projection_thread_sessions", "thread_id"),
+        ("provider_session_runtime", "thread_id"),
+        ("orchestration_v2_projection_messages", "thread_id"),
+        ("orchestration_v2_projection_provider_sessions", "thread_id"),
+        ("orchestration_v2_projection_provider_threads", "thread_id"),
+        ("orchestration_v2_projection_plans", "thread_id"),
+        ("orchestration_v2_projection_subagents", "thread_id"),
+        ("orchestration_v2_projection_subagents", "child_thread_id"),
+    ] {
+        let present: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)",
+            [table, column],
+            |row| row.get(0),
+        )?;
+        if present {
+            tx.execute_batch(&format!(
+                "CREATE INDEX IF NOT EXISTS seed_{table}_{column} ON {table}({column});"
+            ))?;
+        }
+    }
+    tx.commit()
 }
 
 #[doc(hidden)]

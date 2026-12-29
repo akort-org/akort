@@ -27,12 +27,13 @@ mod turns;
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use rusqlite::{Connection, Transaction, TransactionBehavior};
+use rusqlite::{Transaction, TransactionBehavior};
 
 use self::config::extract_t3_config;
 use self::projects::read_projects;
+use self::reader::Reader;
 use self::schema::{Schema, version};
-use self::sqlite::{open_sqlite_readonly, sql_failed};
+use self::sqlite::{OpenedSqlite, open_sqlite_readonly, sql_failed};
 use self::threads::read_threads;
 use self::turns::load_one_thread;
 use super::snapshots::{
@@ -70,7 +71,7 @@ pub(super) fn scan(
     state_dir: &Path,
 ) -> Result<(MigrationPlan, String), Rejection> {
     let opened = open_sqlite_readonly(root, is_dir, state_dir)?;
-    let (mut plan, version) = read_preview(&opened.conn)?;
+    let (mut plan, version) = read_preview(&opened)?;
     opened.verify_unchanged()?;
 
     if is_dir {
@@ -90,8 +91,9 @@ pub(super) fn scan(
     Ok((plan, version))
 }
 
-fn read_preview(conn: &Connection) -> Result<(MigrationPlan, String), Rejection> {
-    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Deferred).map_err(sql_failed)?;
+fn read_preview(opened: &OpenedSqlite) -> Result<(MigrationPlan, String), Rejection> {
+    let tx = Transaction::new_unchecked(&opened.conn, TransactionBehavior::Deferred)
+        .map_err(sql_failed)?;
     let schema = Schema::load(&tx)?;
     if !CORE_TABLES.iter().any(|t| schema.has_table(t)) {
         return Err(invalid());
@@ -99,7 +101,7 @@ fn read_preview(conn: &Connection) -> Result<(MigrationPlan, String), Rejection>
     let ver = version(&tx, &schema)?;
     let raw_projects = read_projects(&tx, &schema)?;
     let (projects, project_remap, project_source_aliases) = collapse_t3_projects(raw_projects);
-    let threads = read_threads(&tx, &schema, &project_remap)?;
+    let threads = read_threads(&Reader::new(&tx), &schema, &project_remap)?;
     let plan = MigrationPlan {
         flavor: SourceKind::T3Code,
         projects,
@@ -128,6 +130,7 @@ pub(super) fn load_threads_turns(
     if !CORE_TABLES.iter().any(|t| schema.has_table(t)) {
         return Err(invalid());
     }
+    let reader = Reader::new(&tx);
     let mut out = BTreeMap::new();
     for source_path in thread_source_paths {
         let thread_id = if let Some(id) = source_path.strip_prefix("thread:") {
@@ -137,7 +140,7 @@ pub(super) fn load_threads_turns(
         } else {
             source_path.as_str()
         };
-        let loaded = load_one_thread(&tx, &schema, thread_id, max_messages_per_thread)?;
+        let loaded = load_one_thread(&reader, &schema, thread_id, max_messages_per_thread)?;
         out.insert(source_path.clone(), loaded);
     }
     drop(tx);

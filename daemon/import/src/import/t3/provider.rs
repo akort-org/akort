@@ -1,12 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Provider, model, and native session resolution for T3 Code threads.
 
-use rusqlite::{Connection, OptionalExtension};
 use serde_json::Value;
 
+use super::reader::{Query, ReadError, Reader};
 use super::schema::Schema;
-use super::sqlite::sql_failed;
-use crate::error::Rejection;
+use crate::error::{Rejection, invalid};
 use crate::import::snapshots::non_empty_str;
 
 pub(super) fn extract_model_from_selection(raw: Option<&str>) -> (Option<String>, Option<String>) {
@@ -30,8 +29,17 @@ pub(super) struct ResolvedProvider {
     pub(super) native_session_id: Option<String>,
 }
 
+/// A refused lookup leaves the provider of that thread empty; the reader has already warned.
+fn optional<T>(read: Result<Option<T>, ReadError>) -> Result<Option<T>, Rejection> {
+    match read {
+        Ok(found) => Ok(found),
+        Err(ReadError::NoIndex(_) | ReadError::Budget) => Ok(None),
+        Err(ReadError::Sql) => Err(invalid()),
+    }
+}
+
 pub(super) fn resolve_provider_info(
-    sql: &Connection,
+    reader: &Reader<'_>,
     schema: &Schema,
     thread_id: &str,
     active_provider_thread_id: Option<&str>,
@@ -54,18 +62,21 @@ pub(super) fn resolve_provider_info(
             prov = schema.text(T, "provider"),
             payload = schema.text(T, "payload_json"),
         );
-        if let Some((driver, inst, prov, payload)) = sql
-            .query_row(&query, [pt_id], |row| {
+        if let Some((driver, inst, prov, payload)) = optional(reader.one(
+            Query {
+                name: "provider_thread",
+                sql: &query,
+            },
+            &[&pt_id],
+            |row| {
                 Ok((
                     row.get::<_, Option<String>>(0)?,
                     row.get::<_, Option<String>>(1)?,
                     row.get::<_, Option<String>>(2)?,
                     row.get::<_, Option<String>>(3)?,
                 ))
-            })
-            .optional()
-            .map_err(sql_failed)?
-        {
+            },
+        ))? {
             info.provider = driver.or(prov).or(inst).filter(|s| !s.trim().is_empty());
             if let Some(payload) = payload
                 && let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(&payload)
@@ -98,17 +109,20 @@ pub(super) fn resolve_provider_info(
             model = schema.text(T, "model"),
             payload = schema.text(T, "payload_json"),
         );
-        if let Some((prov, model, payload)) = sql
-            .query_row(&query, [thread_id], |row| {
+        if let Some((prov, model, payload)) = optional(reader.one(
+            Query {
+                name: "provider_session",
+                sql: &query,
+            },
+            &[&thread_id],
+            |row| {
                 Ok((
                     row.get::<_, Option<String>>(0)?,
                     row.get::<_, Option<String>>(1)?,
                     row.get::<_, Option<String>>(2)?,
                 ))
-            })
-            .optional()
-            .map_err(sql_failed)?
-        {
+            },
+        ))? {
             if info.provider.is_none() {
                 info.provider = prov.filter(|s| !s.trim().is_empty());
             }
@@ -136,17 +150,20 @@ pub(super) fn resolve_provider_info(
             sid = schema.text(T, "provider_session_id"),
             ptid = schema.text(T, "provider_thread_id"),
         );
-        if let Some((prov, sid, ptid)) = sql
-            .query_row(&query, [thread_id], |row| {
+        if let Some((prov, sid, ptid)) = optional(reader.one(
+            Query {
+                name: "thread_session",
+                sql: &query,
+            },
+            &[&thread_id],
+            |row| {
                 Ok((
                     row.get::<_, Option<String>>(0)?,
                     row.get::<_, Option<String>>(1)?,
                     row.get::<_, Option<String>>(2)?,
                 ))
-            })
-            .optional()
-            .map_err(sql_failed)?
-        {
+            },
+        ))? {
             if info.provider.is_none() {
                 info.provider = prov.filter(|s| !s.trim().is_empty());
             }
@@ -167,16 +184,19 @@ pub(super) fn resolve_provider_info(
             prov = schema.text(T, "provider_name"),
             cursor = schema.text(T, "resume_cursor_json"),
         );
-        if let Some((prov, cursor)) = sql
-            .query_row(&query, [thread_id], |row| {
+        if let Some((prov, cursor)) = optional(reader.one(
+            Query {
+                name: "session_runtime",
+                sql: &query,
+            },
+            &[&thread_id],
+            |row| {
                 Ok((
                     row.get::<_, Option<String>>(0)?,
                     row.get::<_, Option<String>>(1)?,
                 ))
-            })
-            .optional()
-            .map_err(sql_failed)?
-        {
+            },
+        ))? {
             if info.provider.is_none() {
                 info.provider = prov.filter(|s| !s.trim().is_empty());
             }

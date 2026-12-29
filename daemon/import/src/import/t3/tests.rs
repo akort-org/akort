@@ -1,27 +1,32 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+pub(super) mod logs;
+mod settings;
 mod sqlite;
 
-use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
 use crate::harness::session_store::test_support::TempDir;
-use crate::import::snapshots::{
-    MigrationMcpServer, MigrationMcpTransport, REDACTED, T3_DB, load_snapshot_threads_turns, scan,
-};
+use crate::import::add_t3_lookup_indexes;
+use crate::import::snapshots::{T3_DB, load_snapshot_threads_turns, scan};
 use crate::import::source::SourceKind;
 
 pub(in crate::import) fn t3_db(path: &Path, sql: &str) {
     let conn = rusqlite::Connection::open(path).unwrap();
     conn.execute_batch(sql).unwrap();
+    add_t3_lookup_indexes(&conn).unwrap();
 }
 
 const T3_BASE: &str = "CREATE TABLE projection_threads (thread_id TEXT PRIMARY KEY);
         CREATE TABLE projection_thread_messages (message_id TEXT PRIMARY KEY, thread_id TEXT, role TEXT,
           text TEXT, created_at TEXT);
         CREATE TABLE orchestration_v2_projection_messages (message_id TEXT PRIMARY KEY, thread_id TEXT,
-          role TEXT, streaming INTEGER, created_at TEXT, payload_json TEXT);";
+          role TEXT, streaming INTEGER, created_at TEXT, payload_json TEXT);
+        CREATE INDEX idx_projection_thread_messages_thread_created_id
+          ON projection_thread_messages(thread_id, created_at, message_id);
+        CREATE INDEX orchestration_v2_projection_messages_thread_created_idx
+          ON orchestration_v2_projection_messages(thread_id, created_at, message_id);";
 
 #[test]
 fn t3_preview_and_commit_loader_handle_malformed_and_bounded_turns() {
@@ -137,117 +142,6 @@ fn t3_subagents_archived_and_deleted_threads_are_excluded() {
     assert_eq!(thread.provider.as_deref(), Some("claude"));
     assert_eq!(thread.native_session_id.as_deref(), Some("sess-abc"));
     assert_eq!(thread.message_count, 1);
-}
-
-#[test]
-fn t3_nested_mcp_transport_and_preferences_scrub_secrets() {
-    let state = TempDir::new("snap-mcp-state");
-    let source = TempDir::new("snap-mcp-src");
-    let root = fs::canonicalize(&source.0).unwrap();
-    t3_db(
-        &root.join(T3_DB),
-        &format!(
-            "{T3_BASE}
-                 INSERT INTO projection_threads VALUES ('t1');
-                 INSERT INTO projection_thread_messages VALUES ('m1', 't1', 'user', 'hi', '1');"
-        ),
-    );
-    fs::write(
-        root.join("settings.json"),
-        serde_json::json!({
-            "defaultModelSelection": {
-                "instanceId": "anthropic-main",
-                "model": "claude-opus-4-6",
-                "options": { "reasoningEffort": "high" }
-            },
-            "mcpServers": {
-                "local-tool": {
-                    "enabled": true,
-                    "transport": {
-                        "type": "stdio",
-                        "command": "npx",
-                        "args": ["-y", "@acme/mcp", "--api-key", "supersecret", "--token=ghp_1234567890abcdef"],
-                        "cwd": "/tmp",
-                        "env": [
-                            { "name": "NODE_ENV", "value": "production", "sensitive": false },
-                            { "name": "LC_ALL", "value": "C.UTF-8", "sensitive": false },
-                            { "name": "STRIPE_SECRET_KEY", "value": "sk-live-secret123456", "sensitive": true },
-                            { "name": "CUSTOM_TOKEN", "value": "tok_secret123456", "sensitive": false }
-                        ]
-                    }
-                },
-                "remote-api": {
-                    "enabled": false,
-                    "transport": {
-                        "type": "http",
-                        "url": "https://user:pass123@mcp.example.com/rpc",
-                        "headers": [
-                            { "name": "Authorization", "value": "Bearer eyJabc.def.ghi", "sensitive": true }
-                        ]
-                    }
-                },
-                "legacy-flat": {
-                    "command": "uvx",
-                    "args": ["mcp-server"],
-                    "env": {
-                        "RUST_LOG": "info",
-                        "API_KEY": "sk-secret12345678"
-                    }
-                }
-            }
-        })
-        .to_string(),
-    )
-    .unwrap();
-
-    let scanned = scan(SourceKind::T3Code, root.to_str().unwrap(), &state.0).unwrap();
-    let plan = scanned.migration.expect("plan");
-    let prefs = plan.preferences.expect("preferences");
-    assert_eq!(prefs.default_provider.as_deref(), Some("anthropic-main"));
-    assert_eq!(prefs.default_model.as_deref(), Some("claude-opus-4-6"));
-    assert_eq!(prefs.default_effort.as_deref(), Some("high"));
-
-    let by_key: HashMap<&str, &MigrationMcpServer> = plan
-        .mcp_servers
-        .iter()
-        .map(|s| (s.server_key.as_str(), s))
-        .collect();
-    match &by_key["local-tool"].transport {
-        MigrationMcpTransport::Stdio {
-            command,
-            args,
-            cwd,
-            safe_env,
-        } => {
-            assert_eq!(command, "npx");
-            assert_eq!(cwd.as_deref(), Some("/tmp"));
-            assert_eq!(args[3], REDACTED);
-            assert!(!args[4].contains("ghp_"));
-            assert_eq!(
-                safe_env.get("NODE_ENV").map(String::as_str),
-                Some("production")
-            );
-            assert_eq!(safe_env.get("LC_ALL").map(String::as_str), Some("C.UTF-8"));
-            assert!(!safe_env.contains_key("STRIPE_SECRET_KEY"));
-            assert!(!safe_env.contains_key("CUSTOM_TOKEN"));
-        }
-        other => panic!("expected stdio, got {other:?}"),
-    }
-    assert!(!by_key["remote-api"].enabled_in_source);
-    match &by_key["remote-api"].transport {
-        MigrationMcpTransport::Http { url } => {
-            assert!(!url.contains("pass123"));
-            assert!(url.contains("mcp.example.com/rpc"));
-        }
-        other => panic!("expected http, got {other:?}"),
-    }
-    match &by_key["legacy-flat"].transport {
-        MigrationMcpTransport::Stdio { safe_env, .. } => {
-            assert_eq!(safe_env.get("RUST_LOG").map(String::as_str), Some("info"));
-            assert!(!safe_env.contains_key("API_KEY"));
-        }
-        other => panic!("expected stdio, got {other:?}"),
-    }
 }
 
 #[test]

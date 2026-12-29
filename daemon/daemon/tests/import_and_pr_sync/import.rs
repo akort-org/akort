@@ -2914,6 +2914,12 @@ CREATE TABLE orchestration_v2_projection_messages (message_id TEXT PRIMARY KEY, 
   payload_json TEXT NOT NULL);
 CREATE TABLE orchestration_v2_projection_runs (run_id TEXT, thread_id TEXT, status TEXT, completed_at TEXT);
 CREATE TABLE orchestration_v2_projection_provider_sessions (thread_id TEXT, status TEXT);
+CREATE INDEX idx_projection_thread_messages_thread_created_id
+  ON projection_thread_messages(thread_id, created_at, message_id);
+CREATE INDEX orchestration_v2_projection_messages_thread_created_idx
+  ON orchestration_v2_projection_messages(thread_id, created_at, message_id);
+CREATE INDEX orchestration_v2_projection_provider_sessions_thread_idx
+  ON orchestration_v2_projection_provider_sessions(thread_id);
 ";
 
 const T3_SECRET: &str = "sk-ant-api03-t3snapshotsecret123456";
@@ -3327,6 +3333,8 @@ async fn t3_code_reads_older_schema_subsets_and_refuses_unrecognized_databases()
         "CREATE TABLE projection_threads (thread_id TEXT PRIMARY KEY, title TEXT);
          CREATE TABLE projection_thread_messages (message_id TEXT PRIMARY KEY, thread_id TEXT, role TEXT, text TEXT,
            created_at TEXT);
+         CREATE INDEX idx_projection_thread_messages_thread_created_id
+           ON projection_thread_messages(thread_id, created_at, message_id);
          INSERT INTO projection_threads VALUES ('legacy', 'legacy');
          INSERT INTO projection_thread_messages VALUES ('a', 'legacy', 'user', 'old schema question', '1'),
            ('b', 'legacy', 'assistant', 'old schema answer', '2');",
@@ -4414,7 +4422,9 @@ async fn t3_code_live_wal_migration_excludes_subagents_and_imports_nested_https_
                streaming INTEGER NOT NULL,
                created_at TEXT NOT NULL,
                payload_json TEXT NOT NULL
-             );",
+             );
+             CREATE INDEX orchestration_v2_projection_messages_thread_created_idx
+               ON orchestration_v2_projection_messages(thread_id, created_at, message_id);",
         )
         .expect("schema");
     writer
@@ -4735,7 +4745,9 @@ async fn migrated_thread_continues_on_send_and_delivers_handoff_replay_to_harnes
          CREATE TABLE orchestration_v2_projection_messages (
            message_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, role TEXT NOT NULL,
            streaming INTEGER NOT NULL, created_at TEXT NOT NULL, payload_json TEXT NOT NULL
-         );",
+         );
+         CREATE INDEX orchestration_v2_projection_messages_thread_created_idx
+           ON orchestration_v2_projection_messages(thread_id, created_at, message_id);",
     )
     .expect("schema");
     conn.execute(

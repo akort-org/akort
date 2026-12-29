@@ -1,29 +1,35 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Bounded per-thread message loader.
 
-use rusqlite::Connection;
 use serde_json::Value;
 
+use super::reader::{Query, Reader, messages_unreadable};
 use super::schema::Schema;
-use super::sqlite::sql_failed;
 use crate::error::Rejection;
 use crate::import::snapshots::{LoadedThreadTurns, MAX_RECORD_BYTES, scrubbed_turn};
 
 #[allow(dead_code)]
 pub(super) fn load_one_thread(
-    sql: &Connection,
+    reader: &Reader<'_>,
     schema: &Schema,
     thread_id: &str,
     max_messages: usize,
 ) -> Result<LoadedThreadTurns, Rejection> {
-    for (table, body_col, stream_col, is_payload) in [
+    for (name, table, body_col, stream_col, is_payload) in [
         (
+            "messages_v2",
             "orchestration_v2_projection_messages",
             "payload_json",
             "streaming",
             true,
         ),
-        ("projection_thread_messages", "text", "is_streaming", false),
+        (
+            "messages_v1",
+            "projection_thread_messages",
+            "text",
+            "is_streaming",
+            false,
+        ),
     ] {
         if !(schema.has(table, "thread_id")
             && schema.has(table, "role")
@@ -40,10 +46,17 @@ pub(super) fn load_one_thread(
             "SELECT COUNT(*) FROM \"{table}\"
                  WHERE thread_id = ?1 AND lower(role) IN ('user', 'assistant'){stream_filter}"
         );
-        let total_i64: i64 = sql
-            .query_row(&count_sql, [thread_id], |row| row.get(0))
-            .map_err(sql_failed)?;
-        let total = usize::try_from(total_i64).unwrap_or(0);
+        let total_i64: Option<i64> = reader
+            .content_one(
+                Query {
+                    name,
+                    sql: &count_sql,
+                },
+                &[&thread_id],
+                |row| row.get(0),
+            )
+            .map_err(messages_unreadable)?;
+        let total = usize::try_from(total_i64.unwrap_or(0)).unwrap_or(0);
         if total == 0 {
             continue;
         }
@@ -76,18 +89,19 @@ pub(super) fn load_one_thread(
             created = schema.text(table, "created_at"),
             max_rec = MAX_RECORD_BYTES,
         );
-        let mut stmt = sql.prepare(&query).map_err(sql_failed)?;
         let limit = i64::try_from(max_messages).unwrap_or(i64::MAX);
-        let mut rows = stmt
-            .query(rusqlite::params![thread_id, limit])
-            .map_err(sql_failed)?;
-        let mut fetched = 0usize;
+        let rows = reader
+            .content_rows(Query { name, sql: &query }, &[&thread_id, &limit], |row| {
+                Ok((
+                    row.get::<_, Option<String>>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
+            })
+            .map_err(messages_unreadable)?;
+        let fetched = rows.len();
         let mut turns = Vec::new();
-        while let Some(row) = rows.next().map_err(sql_failed)? {
-            fetched += 1;
-            let role: Option<String> = row.get(0).map_err(sql_failed)?;
-            let created_at: Option<String> = row.get(1).map_err(sql_failed)?;
-            let body: Option<String> = row.get(2).map_err(sql_failed)?;
+        for (role, created_at, body) in rows {
             let (Some(role), Some(body)) = (role, body) else {
                 continue;
             };

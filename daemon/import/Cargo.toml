@@ -40,3 +40,4 @@ rustix.workspace = true
 
 [dev-dependencies]
 akort-daemon-kernel = { workspace = true, features = ["test-support"] }
+tracing-subscriber.workspace = true
