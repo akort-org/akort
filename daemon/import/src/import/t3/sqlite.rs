@@ -13,6 +13,44 @@ use crate::import::snapshots::{Dir, Entry, MAX_SNAPSHOT_DB_BYTES, T3_DB, same_fi
 
 const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
 
+/// Why a database could not be opened; the size limit stays apart because the user can fix it.
+pub(super) enum OpenError {
+    WalTooLarge,
+    Other(Rejection),
+}
+
+impl From<Rejection> for OpenError {
+    fn from(rejection: Rejection) -> Self {
+        Self::Other(rejection)
+    }
+}
+
+impl From<OpenError> for Rejection {
+    fn from(err: OpenError) -> Self {
+        match err {
+            OpenError::WalTooLarge => unsupported().with_reason(
+                "Umcode closed without saving its database. Start Umcode once, quit it, then import again.",
+            ),
+            OpenError::Other(rejection) => rejection,
+        }
+    }
+}
+
+fn wal_too_large(db: &'static str, db_bytes: u64, wal_bytes: u64) -> OpenError {
+    tracing::warn!(
+        reason = "umcode_wal_too_large",
+        db,
+        db_bytes,
+        wal_bytes,
+        limit_bytes = MAX_SNAPSHOT_DB_BYTES
+    );
+    OpenError::WalTooLarge
+}
+
+fn len_of(file: &fs::File) -> Result<u64, Rejection> {
+    Ok(file.metadata().map_err(|_| invalid())?.len())
+}
+
 pub(super) fn sql_failed<E>(_: E) -> Rejection {
     invalid()
 }
@@ -56,36 +94,45 @@ impl PrivateWalCopy {
     fn new(
         dir: &Dir,
         db_name: &str,
+        label: &'static str,
         db_file: &mut fs::File,
         state_dir: &Path,
-    ) -> Result<Self, Rejection> {
+    ) -> Result<Self, OpenError> {
         let wal_name = format!("{db_name}-wal");
         let mut wal_file = dir.open_file(&wal_name)?;
-        let db_len = db_file.metadata().map_err(|_| invalid())?.len();
-        let wal_len = wal_file.metadata().map_err(|_| invalid())?.len();
+        let (db_len, wal_len) = (len_of(db_file)?, len_of(&wal_file)?);
         if db_len.saturating_add(wal_len) > MAX_SNAPSHOT_DB_BYTES {
-            return Err(invalid());
+            return Err(wal_too_large(label, db_len, wal_len));
         }
         let temp_dir = state_dir.join(format!(".import-wal-{}", uuid::Uuid::now_v7()));
-        fs::create_dir(&temp_dir).map_err(|_| unsupported())?;
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&temp_dir, fs::Permissions::from_mode(0o700));
-        }
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder.create(&temp_dir).map_err(|_| unsupported())?;
         let db_dest = temp_dir.join("copy.sqlite");
         let wal_dest = temp_dir.join("copy.sqlite-wal");
         let copy = Self {
             dir: temp_dir,
             db_path: db_dest.clone(),
         };
+        #[cfg(test)]
+        hooks::before_copy();
         let copied_db = copy_bounded_private(db_file, &db_dest, MAX_SNAPSHOT_DB_BYTES)?;
-        let remaining = MAX_SNAPSHOT_DB_BYTES.saturating_sub(copied_db);
-        let _ = copy_bounded_private(&mut wal_file, &wal_dest, remaining)?;
+        if copied_db > MAX_SNAPSHOT_DB_BYTES {
+            let db_len = len_of(db_file)?.max(copied_db);
+            return Err(wal_too_large(label, db_len, len_of(&wal_file)?));
+        }
+        let remaining = MAX_SNAPSHOT_DB_BYTES - copied_db;
+        let copied_wal = copy_bounded_private(&mut wal_file, &wal_dest, remaining)?;
+        if copied_wal > remaining {
+            let wal_len = len_of(&wal_file)?.max(copied_wal);
+            return Err(wal_too_large(label, copied_db, wal_len));
+        }
         if !same_file(db_file, &dir.path.join(db_name))
             || !same_file(&wal_file, &dir.path.join(&wal_name))
         {
-            return Err(invalid());
+            return Err(invalid().into());
         }
         Ok(copy)
     }
@@ -97,6 +144,7 @@ impl Drop for PrivateWalCopy {
     }
 }
 
+/// Copies at most one byte over `max_bytes`; a larger result than `max_bytes` means the file did not fit.
 fn copy_bounded_private(src: &mut fs::File, dest: &Path, max_bytes: u64) -> Result<u64, Rejection> {
     let mut options = fs::OpenOptions::new();
     options.write(true).create_new(true);
@@ -106,9 +154,6 @@ fn copy_bounded_private(src: &mut fs::File, dest: &Path, max_bytes: u64) -> Resu
     src.seek(SeekFrom::Start(0)).map_err(|_| invalid())?;
     let copied =
         std::io::copy(&mut Read::take(src, max_bytes + 1), &mut out).map_err(|_| invalid())?;
-    if copied > max_bytes {
-        return Err(invalid());
-    }
     out.flush().map_err(|_| unsupported())?;
     Ok(copied)
 }
@@ -151,14 +196,24 @@ pub(super) fn open_sqlite_readonly(
         let (parent, name) = split(root)?;
         (Dir::open(parent)?, name)
     };
+    Ok(open_sqlite_in(dir, db_name, "main", state_dir)?)
+}
+
+/// Opens `db_name` below an already checked directory; `label` names the database in diagnostics.
+pub(super) fn open_sqlite_in(
+    dir: Dir,
+    db_name: &str,
+    label: &'static str,
+    state_dir: &Path,
+) -> Result<OpenedSqlite, OpenError> {
     let db_path = dir.path.join(db_name);
     let mut file = dir.open_file(db_name)?;
     let header = header_of(&mut file)?;
     if &header[..16] != SQLITE_MAGIC {
-        return Err(invalid());
+        return Err(invalid().into());
     }
     if !same_file(&file, &db_path) {
-        return Err(invalid());
+        return Err(invalid().into());
     }
 
     let shm_name = format!("{db_name}-shm");
@@ -170,7 +225,7 @@ pub(super) fn open_sqlite_readonly(
     if let Some((kind, _)) = journal_stat
         && kind != Entry::File
     {
-        return Err(invalid());
+        return Err(invalid().into());
     }
 
     enum OpenMode {
@@ -186,7 +241,7 @@ pub(super) fn open_sqlite_readonly(
             if let Some((kind, _)) = wal_stat
                 && kind != Entry::File
             {
-                return Err(invalid());
+                return Err(invalid().into());
             }
             if shm_stat.is_some_and(|(kind, _)| kind == Entry::File) {
                 match dir.open_file_ro(&shm_name)? {
@@ -194,7 +249,7 @@ pub(super) fn open_sqlite_readonly(
                         if let Some((kind, _)) = dir.stat(&wal_name)
                             && kind != Entry::File
                         {
-                            return Err(invalid());
+                            return Err(invalid().into());
                         }
                         shm_guard = Some(shm_file);
                         OpenMode::DirectRo
@@ -202,24 +257,26 @@ pub(super) fn open_sqlite_readonly(
                     None => match dir.stat(&wal_name) {
                         None | Some((Entry::File, 0)) => OpenMode::DirectImmutable,
                         Some((Entry::File, _)) => OpenMode::CrashedWalCopy,
-                        Some(_) => return Err(invalid()),
+                        Some(_) => return Err(invalid().into()),
                     },
                 }
             } else if shm_stat.is_some() {
-                return Err(invalid());
+                return Err(invalid().into());
             } else {
                 match wal_stat {
                     None | Some((Entry::File, 0)) => OpenMode::DirectImmutable,
                     Some((Entry::File, _)) => OpenMode::CrashedWalCopy,
-                    Some(_) => return Err(invalid()),
+                    Some(_) => return Err(invalid().into()),
                 }
             }
         }
-        _ => return Err(invalid()),
+        _ => return Err(invalid().into()),
     };
 
     let copy = match mode {
-        OpenMode::CrashedWalCopy => Some(PrivateWalCopy::new(&dir, db_name, &mut file, state_dir)?),
+        OpenMode::CrashedWalCopy => Some(PrivateWalCopy::new(
+            &dir, db_name, label, &mut file, state_dir,
+        )?),
         OpenMode::DirectRo | OpenMode::DirectImmutable => None,
     };
 
@@ -253,7 +310,7 @@ pub(super) fn open_sqlite_readonly(
             )
             .map_err(sql_failed)?;
             if !same_file(&file, &db_path) {
-                return Err(invalid());
+                return Err(invalid().into());
             }
             conn.busy_timeout(Duration::from_millis(5000))
                 .map_err(sql_failed)?;
@@ -270,7 +327,7 @@ pub(super) fn open_sqlite_readonly(
                         {
                             open_immutable(&db_path)?
                         } else {
-                            return Err(sql_failed(err));
+                            return Err(sql_failed(err).into());
                         }
                     }
                 }
@@ -310,4 +367,24 @@ pub(super) fn open_sqlite_readonly(
     };
     opened.verify_unchanged()?;
     Ok(opened)
+}
+
+#[cfg(test)]
+pub(super) mod hooks {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static BEFORE_COPY: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    }
+
+    /// Runs `act` on this thread after the size check of a crashed WAL and before its copy.
+    pub(in crate::import::t3) fn on_before_copy(act: impl FnOnce() + 'static) {
+        BEFORE_COPY.with(|hook| *hook.borrow_mut() = Some(Box::new(act)));
+    }
+
+    pub(super) fn before_copy() {
+        if let Some(act) = BEFORE_COPY.with(|hook| hook.borrow_mut().take()) {
+            act();
+        }
+    }
 }

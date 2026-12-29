@@ -3,10 +3,17 @@
 use std::fs;
 use std::path::Path;
 
-use super::super::sqlite::sqlite_uri;
+use akort_proto::v1::IssueCode;
+
+use super::super::fork_db::tests::assert_wal_too_large;
+use super::super::sqlite::hooks::on_before_copy;
+use super::super::sqlite::{open_sqlite_readonly, sqlite_uri};
+use super::logs::logged;
 use super::{T3_BASE, t3_db};
 use crate::harness::session_store::test_support::TempDir;
-use crate::import::snapshots::{T3_DB, load_snapshot_threads_turns, scan, unchanged};
+use crate::import::snapshots::{
+    MAX_SNAPSHOT_DB_BYTES, T3_DB, load_snapshot_threads_turns, scan, unchanged,
+};
 use crate::import::source::SourceKind;
 
 #[cfg(unix)]
@@ -245,4 +252,49 @@ fn t3_rejects_symlinked_wal_and_journal_sidecars() {
         .err()
         .and_then(|r| r.code());
     assert_eq!(del_err, Some(akort_proto::v1::IssueCode::InvalidArgument));
+}
+
+#[test]
+fn a_main_wal_over_the_limit_rejects_through_the_size_check_and_the_copy() {
+    let state = TempDir::new("snap-wal-limit-state");
+    let source = TempDir::new("snap-wal-limit-src");
+    let root = fs::canonicalize(&source.0).unwrap();
+    let (db, wal) = (root.join(T3_DB), root.join("statev2.sqlite-wal"));
+    let set_len = |path: &Path, bytes: u64| {
+        let file = fs::OpenOptions::new().write(true).open(path).unwrap();
+        file.set_len(bytes).unwrap();
+    };
+    let check = |case: &str| {
+        let (result, log) =
+            logged(|| scan(SourceKind::T3Code, root.to_str().unwrap(), &state.0).map(|_| ()));
+        let rejection = result.err().unwrap_or_else(|| panic!("{case}: {log}"));
+        assert_wal_too_large(&rejection, &log, "main");
+        assert!(!log.contains(root.to_str().unwrap()), "{log}");
+        assert_eq!(fs::read_dir(&state.0).unwrap().count(), 0, "{case}");
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 2, "{case}");
+    };
+    for grows in [wal.clone(), db.clone()] {
+        let _ = fs::remove_file(&db);
+        let _ = fs::remove_file(&wal);
+        t3_db(&db, &format!("PRAGMA journal_mode = WAL; {T3_BASE}"));
+        fs::write(&wal, [0; 4096]).unwrap();
+        on_before_copy(move || set_len(&grows, MAX_SNAPSHOT_DB_BYTES + 1));
+        check("copy overflow");
+        check("size check");
+    }
+}
+
+#[test]
+fn a_private_copy_directory_that_cannot_be_made_rejects_the_import() {
+    let state = TempDir::new("snap-wal-nostate");
+    let source = TempDir::new("snap-wal-nostate-src");
+    let root = fs::canonicalize(&source.0).unwrap();
+    let db = root.join(T3_DB);
+    t3_db(&db, &format!("PRAGMA journal_mode = WAL; {T3_BASE}"));
+    fs::write(root.join("statev2.sqlite-wal"), [0; 4096]).unwrap();
+    let err = open_sqlite_readonly(&root, true, &state.0.join("missing"))
+        .err()
+        .unwrap();
+    assert_eq!(err.code(), Some(IssueCode::Unsupported));
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
 }
