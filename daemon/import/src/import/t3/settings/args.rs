@@ -62,13 +62,13 @@ pub(super) fn plain_command(command: &str) -> bool {
         && plain(command)
 }
 
-pub(super) fn plain_args(command: &str, args: &[String]) -> bool {
+pub(super) fn plain_args(command: &str, args: &[&str]) -> bool {
     let Some(rest) = after_operand(command, args) else {
         return false;
     };
     rest.iter().all(|arg| {
         if arg.starts_with('-') {
-            arg == "--" || split_flag(arg).is_some_and(|(_, value)| value.is_none_or(plain_value))
+            *arg == "--" || split_flag(arg).is_some_and(|(_, value)| value.is_none_or(plain_value))
         } else {
             plain_value(arg)
         }
@@ -76,21 +76,28 @@ pub(super) fn plain_args(command: &str, args: &[String]) -> bool {
 }
 
 /// Checks the runner's own arguments and returns the rest; an unknown flag ends the runner's part.
-fn after_operand<'a>(command: &str, args: &'a [String]) -> Option<&'a [String]> {
+fn after_operand<'a>(command: &str, args: &'a [&'a str]) -> Option<&'a [&'a str]> {
     let Some(runner) = runner(command) else {
         return Some(args);
     };
     let mut words: Vec<&str> = Vec::new();
     let mut ready = runner.subcommands.is_empty();
     let mut at = 0;
-    while let Some(arg) = args.get(at) {
+    while let Some(&arg) = args.get(at) {
         if arg == "--" {
             if !(ready && runner.takes_operand) {
                 break;
             }
             at += 1;
+            if let Some(operand) = args.get(at) {
+                if !plain_operand(operand) {
+                    return None;
+                }
+                at += 1;
+            }
+            break;
         } else if arg.starts_with('-') {
-            let (name, joined) = split_flag(arg)?;
+            let (name, joined) = split_value(arg);
             let Some((_, kind)) = runner.flags.iter().find(|(flag, _)| *flag == name) else {
                 break;
             };
@@ -142,12 +149,16 @@ fn after_operand<'a>(command: &str, args: &'a [String]) -> Option<&'a [String]> 
     Some(&args[at..])
 }
 
-/// Name and joined value of a flag that is known not to announce or contain a credential.
-fn split_flag(arg: &str) -> Option<(&str, Option<&str>)> {
-    let (name, value) = match arg.split_once('=') {
+fn split_value(arg: &str) -> (&str, Option<&str>) {
+    match arg.split_once('=') {
         Some((name, value)) => (name, Some(value)),
         None => (arg, None),
-    };
+    }
+}
+
+/// Name and joined value of a flag that is known not to announce or contain a credential.
+fn split_flag(arg: &str) -> Option<(&str, Option<&str>)> {
+    let (name, value) = split_value(arg);
     let long = name.strip_prefix("--");
     let body = long.or_else(|| name.strip_prefix('-'))?;
     let shaped = body.starts_with(|c: char| c.is_ascii_alphabetic())
@@ -253,9 +264,9 @@ mod tests {
     use super::*;
 
     fn accepts(line: &str) -> bool {
-        let mut words = line.split(' ').map(str::to_owned);
+        let mut words = line.split(' ');
         let command = words.next().unwrap();
-        plain_command(&command) && plain_args(&command, &words.collect::<Vec<_>>())
+        plain_command(command) && plain_args(command, &words.collect::<Vec<_>>())
     }
 
     #[test]
@@ -274,6 +285,9 @@ mod tests {
             "node ./server.js",
             "/usr/bin/node server.js --transport stdio",
             "python3 -m my_server",
+            "python3 -E server.py",
+            "deno run --allow-env npm:@acme/mcp",
+            "npm exec -- @scope/server --port 3000",
             "python -u server.py",
             "docker run -i --rm org/image",
             "docker run -i --rm --pull=always -v /srv/data:/data:ro ghcr.io/org/image:1.2-alpine",
@@ -302,6 +316,11 @@ mod tests {
             "npx -y pkg@hunter2",
             "npx @hunter2",
             "npx -y pkg -- hunter2",
+            "npx -y -- --yes hunter2",
+            "npx -- -p hunter2 pkg",
+            "python3 -- -m hunter2",
+            "deno run --allow-env=HUNTER x.ts",
+            "mcp-server --allow-env",
             "docker run --name hunter2 org/image",
             "docker run -e TOKEN org/image",
             "docker run -e TOKEN=a/b org/image",
@@ -347,8 +366,8 @@ mod tests {
             assert!(!accepts(line), "{line}");
         }
         assert!(!accepts("mcp-server "), "an empty argument");
-        assert!(!plain_args("npx", &["-p".into()]), "a missing value");
-        assert!(!plain_args("x", &["--a b".into()]));
+        assert!(!plain_args("npx", &["-p"]), "a missing value");
+        assert!(!plain_args("x", &["--a b"]));
         assert!(!plain_command("npx -y"));
     }
 }

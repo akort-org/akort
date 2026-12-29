@@ -7,13 +7,14 @@ mod plain;
 mod preferences;
 mod runners;
 mod server;
+mod variables;
 
 use std::collections::{HashMap, HashSet};
 
 use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
 
-use self::json::{Pairs, is_null, lenient, pairs};
+use self::json::{Key, Pairs, is_null, is_repeated, lenient, pairs};
 use self::plain::{plain, plain_name, slug};
 use self::server::{Checked, Outcome, check, same_transport};
 use crate::import::commit::mcp::normalize_mcp_server_key;
@@ -47,7 +48,7 @@ struct File {
 
 /// Servers of one place: global, or one project's overrides.
 struct Scope<'a> {
-    project: Option<&'a str>,
+    project: Key<'a>,
     servers: Pairs<'a>,
     /// The surrounding key occurs twice, so no entry can be trusted.
     ambiguous: bool,
@@ -116,16 +117,12 @@ fn read_files(mut files: Vec<File>, mut unreadable: bool, plan: &mut MigrationPl
     }
 
     let mut found = Found::default();
-    let mut project_ids = Vec::new();
     for (name, top) in &tops {
         global_servers(top, &mut found);
         if *name == SETTINGS {
             preferences::read(top, plan);
-            project_ids = projects_of(top, &mut found);
+            override_servers(top, &mut found);
         }
-    }
-    for (id, settings, ambiguous) in &project_ids {
-        override_servers(id, settings, *ambiguous, &mut found);
     }
 
     let manual = import_servers(&found, plan);
@@ -163,21 +160,21 @@ fn marker(plan: &mut MigrationPlan, source_path: &str, title: String) {
 
 fn values<'a, 'p>(top: &'p Pairs<'a>, key: &'p str) -> impl Iterator<Item = &'a RawValue> + 'p {
     top.iter()
-        .filter(move |(name, raw)| name == key && !is_null(raw))
+        .filter(move |(name, raw)| name.as_deref() == Some(key) && !is_null(raw))
         .map(|(_, raw)| *raw)
 }
 
 fn global_servers<'a>(top: &Pairs<'a>, found: &mut Found<'a>) {
     let mut maps: Vec<(&'a RawValue, bool)> = Vec::new();
     for key in SERVER_MAPS {
-        let ambiguous = values(top, key).count() > 1;
+        let ambiguous = is_repeated(top, key);
         maps.extend(values(top, key).map(|raw| (raw, ambiguous)));
     }
-    let twice = values(top, "mcp").count() > 1;
+    let twice = is_repeated(top, "mcp");
     for raw in values(top, "mcp") {
         match pairs(raw.get(), Some(&["servers"])) {
             Ok(mcp) => {
-                let ambiguous = twice || values(&mcp, "servers").count() > 1;
+                let ambiguous = twice || is_repeated(&mcp, "servers");
                 maps.extend(values(&mcp, "servers").map(|raw| (raw, ambiguous)));
             }
             Err(_) => found.unreadable = true,
@@ -195,8 +192,7 @@ fn global_servers<'a>(top: &Pairs<'a>, found: &mut Found<'a>) {
     }
 }
 
-fn projects_of<'a>(top: &Pairs<'a>, found: &mut Found<'_>) -> Vec<(String, &'a RawValue, bool)> {
-    let twice = values(top, OVERRIDES).count() > 1;
+fn override_servers<'a>(top: &Pairs<'a>, found: &mut Found<'a>) {
     let mut projects = Vec::new();
     for raw in values(top, OVERRIDES) {
         match pairs(raw.get(), None) {
@@ -204,37 +200,39 @@ fn projects_of<'a>(top: &Pairs<'a>, found: &mut Found<'_>) -> Vec<(String, &'a R
             Err(_) => found.unreadable = true,
         }
     }
-    let repeated = repeated(projects.iter().map(|(id, _)| id.as_str()));
-    projects
-        .iter()
-        .map(|(id, raw)| (id.clone(), *raw, twice || repeated.contains(id.as_str())))
-        .collect()
-}
-
-fn override_servers<'a>(
-    id: &'a str,
-    settings: &'a RawValue,
-    ambiguous: bool,
-    found: &mut Found<'a>,
-) {
-    if is_null(settings) {
-        return;
-    }
-    let Ok(project) = pairs(settings.get(), Some(&["mcpServers"])) else {
-        found.unreadable = true;
-        return;
+    let twice = is_repeated(top, OVERRIDES);
+    let ambiguous: Vec<bool> = {
+        let ids = repeated(names(&projects));
+        let is_twice = |(id, _): &(Key<'_>, _)| id.as_deref().is_some_and(|id| ids.contains(id));
+        projects
+            .iter()
+            .map(|project| twice || is_twice(project))
+            .collect()
     };
-    let twice = values(&project, "mcpServers").count() > 1;
-    for raw in values(&project, "mcpServers") {
-        match pairs(raw.get(), None) {
-            Ok(servers) => found.overrides.push(Scope {
-                project: Some(id),
-                servers,
-                ambiguous: ambiguous || twice,
-            }),
-            Err(_) => found.unreadable = true,
+    for ((id, settings), ambiguous) in projects.into_iter().zip(ambiguous) {
+        if is_null(settings) {
+            continue;
+        }
+        let Ok(project) = pairs(settings.get(), Some(&["mcpServers"])) else {
+            found.unreadable = true;
+            continue;
+        };
+        let ambiguous = ambiguous || is_repeated(&project, "mcpServers");
+        for raw in values(&project, "mcpServers") {
+            match pairs(raw.get(), None) {
+                Ok(servers) => found.overrides.push(Scope {
+                    project: id.clone(),
+                    servers,
+                    ambiguous,
+                }),
+                Err(_) => found.unreadable = true,
+            }
         }
     }
+}
+
+fn names<'p>(pairs: &'p Pairs<'_>) -> impl Iterator<Item = &'p str> {
+    pairs.iter().filter_map(|(name, _)| name.as_deref())
 }
 
 fn repeated<'a>(names: impl Iterator<Item = &'a str>) -> HashSet<&'a str> {
@@ -248,14 +246,14 @@ fn import_servers(found: &Found<'_>, plan: &mut MigrationPlan) -> usize {
     let mut candidates: Vec<MigrationMcpServer> = Vec::new();
     let mut global: HashMap<&str, (&RawValue, Option<Checked>)> = HashMap::new();
 
-    let names = || found.global.iter().flat_map(|scope| &scope.servers);
-    let twice = repeated(names().map(|(name, _)| name.as_str()));
+    let twice = repeated(found.global.iter().flat_map(|scope| names(&scope.servers)));
     for scope in &found.global {
         for (name, def) in &scope.servers {
-            if scope.ambiguous || twice.contains(name.as_str()) {
+            let name = name.as_deref().filter(|name| !twice.contains(name));
+            let Some(name) = name.filter(|_| !scope.ambiguous) else {
                 manual += 1;
                 continue;
-            }
+            };
             let checked = match check(def) {
                 Outcome::Plain(checked) => Some(checked),
                 Outcome::ToggleOnly | Outcome::Refused => None,
@@ -263,7 +261,7 @@ fn import_servers(found: &Found<'_>, plan: &mut MigrationPlan) -> usize {
             let server = checked
                 .as_ref()
                 .filter(|_| plain_name(name))
-                .and_then(|checked| finish(format!("mcp:{name}"), name.clone(), checked, None));
+                .and_then(|checked| finish(format!("mcp:{name}"), name.to_owned(), checked, None));
             match server {
                 Some(server) => candidates.push(server),
                 None => manual += 1,
@@ -274,14 +272,15 @@ fn import_servers(found: &Found<'_>, plan: &mut MigrationPlan) -> usize {
 
     let projects = known_projects(plan);
     for scope in &found.overrides {
-        let place = scope.project.and_then(|id| place(id, &projects));
-        let twice = repeated(scope.servers.iter().map(|(name, _)| name.as_str()));
+        let place = scope.project.as_deref().and_then(|id| place(id, &projects));
+        let twice = repeated(names(&scope.servers));
         for (name, def) in &scope.servers {
-            if scope.ambiguous || twice.contains(name.as_str()) {
+            let name = name.as_deref().filter(|name| !twice.contains(name));
+            let Some(name) = name.filter(|_| !scope.ambiguous) else {
                 manual += 1;
                 continue;
-            }
-            let base = global.get(name.as_str());
+            };
+            let base = global.get(name);
             if base.is_some_and(|(global, _)| same_transport(global, def)) {
                 continue;
             }

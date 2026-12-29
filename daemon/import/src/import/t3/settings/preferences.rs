@@ -1,32 +1,33 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! The default provider, model and effort.
 
+use std::borrow::Cow;
+
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
-use super::json::{Pairs, is_null, pairs};
+use super::json::{Pairs, is_null, is_repeated, pairs, text};
 use super::plain::plain;
 use crate::import::snapshots::MigrationPlan;
 
 const EFFORTS: [&str; 7] = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+const SELECTION_KEYS: [&str; 5] = ["instanceId", "provider", "model", "options", "effort"];
+const OPTION_KEYS: [&str; 3] = ["reasoningEffort", "effort", "thought_level"];
 
 #[derive(Deserialize)]
 struct ModelOption<'a> {
-    id: String,
+    #[serde(borrow)]
+    id: &'a RawValue,
     #[serde(borrow)]
     value: Option<&'a RawValue>,
-}
-
-enum Setting {
-    Absent,
-    Broken,
-    Text(String),
 }
 
 pub(super) fn read(top: &Pairs<'_>, plan: &mut MigrationPlan) {
     let (mut selection, mut options) = (Vec::new(), Vec::new());
     let mut options_broken = false;
-    match single(top, "defaultModelSelection").map(|raw| raw.map(|raw| pairs(raw.get(), None))) {
+    match single(top, "defaultModelSelection")
+        .map(|raw| raw.map(|raw| pairs(raw.get(), Some(&SELECTION_KEYS))))
+    {
         Ok(None) => {}
         Ok(Some(Ok(found))) => selection = found,
         Ok(Some(Err(_))) | Err(()) => dropped("defaultModelSelection"),
@@ -71,17 +72,20 @@ pub(super) fn read(top: &Pairs<'_>, plan: &mut MigrationPlan) {
     plan.preferences = (!prefs.is_empty()).then_some(prefs);
 }
 
-/// `[{ "id": "effort", "value": "high" }]` or `{ "effort": "high" }`.
+/// `[{ "id": "effort", "value": "high" }]` or `{ "effort": "high" }`; `None` when it has another shape.
 fn model_options(raw: &RawValue) -> Option<Pairs<'_>> {
     if !raw.get().starts_with('[') {
-        return pairs(raw.get(), None).ok();
+        return pairs(raw.get(), Some(&OPTION_KEYS)).ok();
     }
-    let list: Vec<ModelOption<'_>> = serde_json::from_str(raw.get()).ok()?;
-    Some(
-        list.into_iter()
-            .filter_map(|option| Some((option.id, option.value?)))
-            .collect(),
-    )
+    let mut options = Vec::new();
+    for option in serde_json::from_str::<Vec<ModelOption<'_>>>(raw.get()).ok()? {
+        let id = text(option.id)?;
+        if let Some(known) = OPTION_KEYS.iter().find(|known| **known == id) {
+            let value = option.value.unwrap_or(RawValue::NULL);
+            options.push((Some(Cow::Borrowed(*known)), value));
+        }
+    }
+    Some(options)
 }
 
 /// The first setting that is present decides; a refused one is dropped, not replaced.
@@ -90,39 +94,33 @@ fn first(
     field: &'static str,
     accepted: impl Fn(&str) -> bool,
 ) -> Option<String> {
-    let found = places
-        .iter()
-        .map(|(source, key)| setting(source, key))
-        .find(|setting| !matches!(setting, Setting::Absent))?;
-    match found {
-        Setting::Text(text) if accepted(&text) => Some(text),
-        _ => {
-            dropped(field);
-            None
+    for (source, key) in places {
+        let value = match single(source, key) {
+            Ok(None) => continue,
+            Ok(Some(raw)) => text(raw),
+            Err(()) => None,
+        };
+        if value.is_some_and(|value| value.trim().is_empty()) {
+            continue;
         }
+        let value = value.filter(|value| accepted(value));
+        if value.is_none() {
+            dropped(field);
+        }
+        return value.map(str::to_owned);
     }
-}
-
-fn setting(source: &Pairs<'_>, key: &str) -> Setting {
-    match single(source, key) {
-        Ok(None) => Setting::Absent,
-        Ok(Some(raw)) => match serde_json::from_str::<String>(raw.get()) {
-            Ok(text) if text.trim().is_empty() => Setting::Absent,
-            Ok(text) => Setting::Text(text),
-            Err(_) => Setting::Broken,
-        },
-        Err(()) => Setting::Broken,
-    }
+    None
 }
 
 /// The value of `key`, or an error when it occurs twice.
 fn single<'a>(source: &Pairs<'a>, key: &str) -> Result<Option<&'a RawValue>, ()> {
-    let mut found = source.iter().filter(|(name, _)| name == key);
-    match (found.next(), found.next()) {
-        (_, Some(_)) => Err(()),
-        (Some((_, raw)), None) if !is_null(raw) => Ok(Some(*raw)),
-        _ => Ok(None),
+    if is_repeated(source, key) {
+        return Err(());
     }
+    Ok(source
+        .iter()
+        .find(|(name, raw)| name.as_deref() == Some(key) && !is_null(raw))
+        .map(|(_, raw)| *raw))
 }
 
 fn dropped(field: &'static str) {

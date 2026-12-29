@@ -12,6 +12,8 @@ use crate::import::snapshots::{
 };
 use crate::import::source::SourceKind;
 
+mod strict;
+
 const TOKEN: &str = "sk-canary-0f1e2d3c";
 const PASSWORD: &str = "hunter2";
 const UUID: &str = "3f2b8c1d-9a4e-4f6b-8c2d-1e5f7a9b3c4d";

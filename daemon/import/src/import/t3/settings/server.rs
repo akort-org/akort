@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! One MCP server definition: decoded on its own, then proven plain as a whole or refused.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 
 use serde::Deserialize;
@@ -9,25 +10,29 @@ use serde_json::json;
 use serde_json::value::RawValue;
 
 use super::args::{plain_args, plain_command};
-use super::json::pairs;
-use super::plain::{plain_url, plain_variable};
+use super::json::{is_string, pairs, text};
+use super::plain::plain_url;
+use super::variables::{is_listed, plain_variable};
 use crate::import::snapshots::{
     MAX_DETAIL_BYTES, MigrationMcpServer, MigrationMcpTransport, clip_clean, parse_mcp_server,
 };
 use crate::mcp::pool::{ConfigValue, ExternalMcpTransport, validate_transport};
 
-/// Holds unchecked text, so it has no `Debug` and never leaves this module.
+/// Every text stays an undecoded slice of the file until a check has accepted it.
 #[derive(Deserialize)]
 struct Definition<'a> {
     enabled: Option<bool>,
     disabled: Option<bool>,
-    #[serde(rename = "type")]
-    kind: Option<String>,
-    command: Option<String>,
-    args: Option<Vec<String>>,
-    url: Option<String>,
-    #[serde(rename = "serverUrl")]
-    server_url: Option<String>,
+    #[serde(borrow, rename = "type")]
+    kind: Option<&'a RawValue>,
+    #[serde(borrow)]
+    command: Option<&'a RawValue>,
+    #[serde(borrow)]
+    args: Option<Vec<&'a RawValue>>,
+    #[serde(borrow)]
+    url: Option<&'a RawValue>,
+    #[serde(borrow, rename = "serverUrl")]
+    server_url: Option<&'a RawValue>,
     cwd: Option<IgnoredAny>,
     #[serde(borrow)]
     env: Option<&'a RawValue>,
@@ -49,12 +54,19 @@ impl Definition<'_> {
             || self.headers.is_some()
             || self.oauth.is_some()
     }
+
+    fn is_contradictory(&self) -> bool {
+        (self.enabled.is_some() && self.disabled.is_some())
+            || (self.transport.is_some() && self.has_own_transport())
+    }
 }
 
 #[derive(Deserialize)]
-struct Variable {
-    name: String,
-    value: Option<String>,
+struct Variable<'a> {
+    #[serde(borrow)]
+    name: &'a RawValue,
+    #[serde(borrow)]
+    value: Option<&'a RawValue>,
     sensitive: Option<bool>,
     #[serde(rename = "valueRedacted")]
     value_redacted: Option<bool>,
@@ -79,14 +91,16 @@ pub(super) enum Outcome {
     Refused,
 }
 
-/// True when both define the same transport in the same text, so a refused one counts once.
+/// True when both define nothing but the same transport in the same text, so a refused one counts once.
 pub(super) fn same_transport(a: &RawValue, b: &RawValue) -> bool {
-    let transport = |raw: &RawValue| {
-        serde_json::from_str::<Definition<'_>>(raw.get())
-            .ok()
-            .and_then(|def| def.transport.map(|t| t.get().to_owned()))
-    };
-    transport(a).is_some_and(|a| transport(b).is_some_and(|b| a == b))
+    transport_text(a).is_some_and(|a| transport_text(b) == Some(a))
+}
+
+fn transport_text(raw: &RawValue) -> Option<&str> {
+    let def: Definition<'_> = serde_json::from_str(raw.get()).ok()?;
+    (!def.is_contradictory())
+        .then_some(def.transport)?
+        .map(RawValue::get)
 }
 
 pub(super) fn check(def: &RawValue) -> Outcome {
@@ -100,12 +114,11 @@ pub(super) fn check(def: &RawValue) -> Outcome {
 }
 
 fn check_transport(outer: Definition<'_>) -> Option<Checked> {
-    let enabled = match (outer.enabled, outer.disabled) {
-        (Some(_), Some(_)) => return None,
-        (enabled, disabled) => enabled.or(disabled.map(|off| !off)),
-    };
+    if outer.is_contradictory() {
+        return None;
+    }
+    let enabled = outer.enabled.or(outer.disabled.map(|off| !off));
     let def = match outer.transport {
-        Some(_) if outer.has_own_transport() => return None,
         Some(raw) => {
             let inner: Definition<'_> = serde_json::from_str(raw.get()).ok()?;
             if inner.transport.is_some() || inner.enabled.is_some() || inner.disabled.is_some() {
@@ -118,7 +131,10 @@ fn check_transport(outer: Definition<'_>) -> Option<Checked> {
     if def.cwd.is_some() {
         return None;
     }
-    let kind = def.kind.as_deref();
+    let kind = match def.kind {
+        Some(raw) => Some(text(raw)?),
+        None => None,
+    };
     let url = match (def.url, def.server_url) {
         (Some(_), Some(_)) => return None,
         (url, server_url) => url.or(server_url),
@@ -132,8 +148,14 @@ fn check_transport(outer: Definition<'_>) -> Option<Checked> {
             {
                 return None;
             }
-            let args = def.args.unwrap_or_default();
-            if !(plain_command(&command) && plain_args(&command, &args)) {
+            let command = text(command)?;
+            let args: Vec<&str> = def
+                .args
+                .iter()
+                .flatten()
+                .map(|raw| text(raw))
+                .collect::<Option<_>>()?;
+            if !(plain_command(command) && plain_args(command, &args)) {
                 return None;
             }
             let safe_env = match def.env {
@@ -141,8 +163,8 @@ fn check_transport(outer: Definition<'_>) -> Option<Checked> {
                 None => BTreeMap::new(),
             };
             MigrationMcpTransport::Stdio {
-                command,
-                args,
+                command: command.to_owned(),
+                args: args.into_iter().map(str::to_owned).collect(),
                 cwd: None,
                 safe_env,
             }
@@ -151,10 +173,13 @@ fn check_transport(outer: Definition<'_>) -> Option<Checked> {
             let known = kind.is_none_or(|kind| {
                 matches!(kind, "http" | "sse" | "streamable_http" | "streamable-http")
             });
-            if !known || def.args.is_some() || def.env.is_some() || !plain_url(&url) {
+            if !known || def.args.is_some() || def.env.is_some() {
                 return None;
             }
-            MigrationMcpTransport::Http { url }
+            let url = text(url).filter(|url| plain_url(url))?;
+            MigrationMcpTransport::Http {
+                url: url.to_owned(),
+            }
         }
         _ => return None,
     };
@@ -169,40 +194,38 @@ fn check_transport(outer: Definition<'_>) -> Option<Checked> {
     Some(checked)
 }
 
-fn variables(env: &RawValue, left_out: &mut usize) -> Option<BTreeMap<String, String>> {
-    let text = env.get();
-    let list: Vec<Variable> = if text.starts_with('[') {
-        serde_json::from_str(text).ok()?
-    } else {
-        let mut list = Vec::new();
-        for (name, raw) in pairs(text, None).ok()? {
-            list.push(Variable {
-                name,
-                value: Some(serde_json::from_str(raw.get()).ok()?),
-                sensitive: None,
-                value_redacted: None,
-                stored_as: None,
-            });
-        }
-        list
-    };
-    let mut seen = HashSet::new();
-    if !list
-        .iter()
-        .all(|variable| seen.insert(variable.name.as_str()))
-    {
-        return None;
-    }
+/// `None` refuses the server: a wrong type, a repeated name or a name that cannot be compared.
+fn variables<'a>(env: &'a RawValue, left_out: &mut usize) -> Option<BTreeMap<String, String>> {
     let mut kept = BTreeMap::new();
-    for variable in &list {
-        let secret = variable.sensitive == Some(true)
-            || variable.value_redacted == Some(true)
-            || variable.stored_as.is_some();
-        match &variable.value {
-            Some(value) if !secret && plain_variable(&variable.name, value) => {
-                kept.insert(variable.name.clone(), value.clone());
+    let mut seen = HashSet::new();
+    let mut add = |name: Cow<'a, str>, value: Option<&RawValue>, secret: bool| {
+        if !value.is_none_or(is_string) {
+            return None;
+        }
+        // The value of a secret or unlisted variable is not even looked at.
+        let value = value
+            .filter(|_| !secret && is_listed(&name))
+            .and_then(text)
+            .filter(|value| plain_variable(&name, value));
+        match value {
+            Some(value) => {
+                kept.insert(name.clone().into_owned(), value.to_owned());
             }
-            _ => *left_out += 1,
+            None => *left_out += 1,
+        }
+        seen.insert(name).then_some(())
+    };
+    let source = env.get();
+    if source.starts_with('[') {
+        for variable in serde_json::from_str::<Vec<Variable<'_>>>(source).ok()? {
+            let secret = variable.sensitive == Some(true)
+                || variable.value_redacted == Some(true)
+                || variable.stored_as.is_some();
+            add(Cow::Borrowed(text(variable.name)?), variable.value, secret)?;
+        }
+    } else {
+        for (name, value) in pairs(source, None).ok()? {
+            add(name?, Some(value), false)?;
         }
     }
     Some(kept)
@@ -289,5 +312,24 @@ impl Checked {
             server.detail = clip_clean(&notes.join(" · "), MAX_DETAIL_BYTES);
         }
         Some(server)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_transport_is_compared_as_a_slice_of_the_source() {
+        let def = |text: &str| RawValue::from_string(text.to_owned()).unwrap();
+        let a = def(r#"{"transport": {"command": "x", "env": {"A": "\ud800"}}}"#);
+        let inside = |text: &str| a.get().as_bytes().as_ptr_range().contains(&text.as_ptr());
+        assert!(transport_text(&a).is_some_and(inside));
+        let b = def(r#"{"enabled": false, "transport": {"command": "x", "env": {"A": "\ud800"}}}"#);
+        assert!(same_transport(&a, &b));
+        let c = def(r#"{"transport": {"command": "x", "env": {"A": "b"}}}"#);
+        assert!(!same_transport(&a, &c));
+        let none = def("{}");
+        assert!(!same_transport(&none, &none));
     }
 }

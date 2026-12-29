@@ -6,6 +6,8 @@ use crate::import::source::{is_sensitive_key_name, scrub_session_text};
 const MAX_VALUE_BYTES: usize = 2048;
 const MAX_NAME_BYTES: usize = 128;
 const MAX_SLUG_BYTES: usize = 40;
+/// A date such as 20250929.
+const MAX_NUMBER_DIGITS: usize = 8;
 const REDACTED: &str = "[redacted]";
 /// Compared without case.
 const TOKEN_PREFIXES: [&str; 23] = [
@@ -40,7 +42,9 @@ const MIN_AFTER_PREFIX: usize = 4;
 pub(super) fn plain(text: &str) -> bool {
     if text.is_empty()
         || text.len() > MAX_VALUE_BYTES
-        || text.contains(|c: char| c.is_control() || matches!(c, '%' | '\\'))
+        || !text
+            .bytes()
+            .all(|b| (b' '..=b'~').contains(&b) && !matches!(b, b'%' | b'\\'))
         || text.contains(REDACTED)
         || has_token_prefix(text)
         || token_like(text)
@@ -78,6 +82,10 @@ fn switches(run: &str) -> usize {
         .count()
 }
 
+fn count_digits(text: &str) -> usize {
+    text.bytes().filter(u8::is_ascii_digit).count()
+}
+
 fn runs(text: &str) -> impl Iterator<Item = &str> {
     text.split(|c: char| !c.is_ascii_alphanumeric())
         .filter(|run| !run.is_empty())
@@ -89,11 +97,14 @@ fn token_like(text: &str) -> bool {
         let has = |test: fn(&u8) -> bool| run.as_bytes().iter().any(test);
         let mixed_case = has(u8::is_ascii_lowercase) && has(u8::is_ascii_uppercase);
         let switched = switches(run);
+        let digits = count_digits(run);
         total += switched;
         if run.len() >= 32
             || (run.len() >= 12 && has(u8::is_ascii_digit))
             || (run.len() >= 16 && mixed_case)
             || switched >= 4
+            || digits > MAX_NUMBER_DIGITS
+            || (digits >= 6 && digits < run.len())
         {
             return true;
         }
@@ -111,9 +122,10 @@ pub(super) fn plain_name(name: &str) -> bool {
         && plain(name)
 }
 
-/// The title is checked before slugging too, because a slug hides case and separators.
+/// The title is checked before slugging too, because a slug hides case, separators and other scripts.
 pub(super) fn slug(title: &str) -> Option<String> {
-    if !plain(title) {
+    let ascii: String = title.chars().filter(char::is_ascii).collect();
+    if !plain(&ascii) {
         return None;
     }
     let dashed: String = title
@@ -152,8 +164,11 @@ pub(super) fn plain_url(url: &str) -> bool {
         None => (authority, None),
     };
     let host_chars = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.');
+    let is_address = host.split('.').count() == 4 && host.split('.').all(short_number);
     host.starts_with(|c: char| c.is_ascii_alphanumeric())
         && host.bytes().all(host_chars)
+        && (is_address || count_digits(host) <= 5)
+        && count_digits(path) <= MAX_NUMBER_DIGITS
         && port.is_none_or(short_number)
         && (path.is_empty()
             || path
@@ -168,18 +183,12 @@ pub(super) fn plain_url(url: &str) -> bool {
 /// Unlike a file path, a URL path often is the credential, so mixed words and long numbers refuse.
 fn plain_segment(segment: &str) -> bool {
     let known = |run: &str| {
-        let digits = run.bytes().filter(u8::is_ascii_digit).count();
-        let letters = run.len() - digits;
-        match (digits, letters) {
+        let digits = count_digits(run);
+        match (digits, run.len() - digits) {
             (0, _) => true,
             (_, 0) => short_number(run),
-            _ => {
-                (switches(run) == 1 && letters <= 3)
-                    || (run.starts_with('v')
-                        && digits <= 3
-                        && run.len() <= 8
-                        && run.as_bytes()[1].is_ascii_digit())
-            }
+            (1..=3, 1..=3) if switches(run) == 1 => true,
+            _ => is_prerelease(run),
         }
     };
     !segment.is_empty()
@@ -190,42 +199,20 @@ fn plain_segment(segment: &str) -> bool {
         && runs(segment).all(known)
 }
 
-pub(super) fn short_number(text: &str) -> bool {
-    (1..=5).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_digit())
+/// `v1beta1`
+fn is_prerelease(run: &str) -> bool {
+    let number = |text: &str| text.len() <= 2 && text.bytes().all(|b| b.is_ascii_digit());
+    run.strip_prefix('v').is_some_and(|version| {
+        ["alpha", "beta", "rc"].iter().any(|stage| {
+            version
+                .split_once(stage)
+                .is_some_and(|(major, minor)| number(major) && number(minor))
+        })
+    })
 }
 
-/// The exact variables that may be stored, each only with a value of its own kind.
-pub(super) fn plain_variable(name: &str, value: &str) -> bool {
-    let word = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_alphabetic());
-    let shaped = match name {
-        "PATH" | "HOME" => value.split(':').all(|dir| dir.starts_with('/')),
-        "NODE_ENV" => matches!(
-            value,
-            "production" | "development" | "test" | "staging" | "local"
-        ),
-        "NO_COLOR" => matches!(value, "0" | "1" | "true" | "false"),
-        "RUST_LOG" => value.split(',').all(|part| {
-            let level = part.rsplit_once('=').map_or(part, |(_, level)| level);
-            matches!(level, "off" | "error" | "warn" | "info" | "debug" | "trace")
-        }),
-        "TZ" => value.split('/').all(|part| {
-            let (area, offset) = part.split_once(['+', '-']).unwrap_or((part, "0"));
-            area.split('_').all(word) && (short_number(offset) || word(offset))
-        }),
-        "LANG" | "LC_ALL" | "LC_CTYPE" | "LC_MESSAGES" | "LC_COLLATE" | "LC_NUMERIC"
-        | "LC_TIME" | "LC_MONETARY" => {
-            let (place, encoding) = value.split_once('.').unwrap_or((value, "UTF-8"));
-            let (language, country) = place.split_once('_').unwrap_or((place, "US"));
-            let known =
-                matches!(language, "C" | "POSIX") || (word(language) && language.len() <= 3);
-            known
-                && word(country)
-                && country.len() == 2
-                && matches!(encoding, "UTF-8" | "utf8" | "utf-8" | "UTF8")
-        }
-        _ => false,
-    };
-    shaped && plain(value)
+pub(super) fn short_number(text: &str) -> bool {
+    (1..=5).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_digit())
 }
 
 #[cfg(test)]
@@ -248,6 +235,12 @@ mod tests {
             "sk%2Dabcdefgh",
             "\\x73\\x6b",
             "a\nb",
+            "sk\u{200b}-live-secret",
+            "/my/ｓｋ",
+            "é",
+            "a1234567890",
+            "AB123456",
+            "123456789",
             "x [redacted]",
             "password=hunter2",
             "",
@@ -313,38 +306,10 @@ mod tests {
             "sk\u{200b}-abcdefgh",
             "AKIAABCDEFGH",
             "日本",
+            "zQ4x\u{200b}R7wL",
             "",
         ] {
             assert_eq!(slug(title), None, "{title:?}");
-        }
-    }
-
-    #[test]
-    fn variables_need_a_listed_name_and_a_value_of_its_kind() {
-        for (name, value) in [
-            ("PATH", "/usr/bin:/bin"),
-            ("NODE_ENV", "production"),
-            ("RUST_LOG", "info,hyper=warn"),
-            ("TZ", "Europe/Istanbul"),
-            ("TZ", "Etc/GMT+3"),
-            ("LC_ALL", "C.UTF-8"),
-            ("LANG", "en_US.UTF-8"),
-        ] {
-            assert!(plain_variable(name, value), "{name}={value}");
-        }
-        for (name, value) in [
-            ("LC_TOKEN", "C"),
-            ("LC_", "C"),
-            ("path", "/bin"),
-            ("PATH", "/bin:sk-abcdefgh"),
-            ("NODE_ENV", "hunter2"),
-            ("LC_ALL", "hunter2"),
-            ("RUST_LOG", "hunter2"),
-            ("TZ", "hunter2"),
-            ("NO_COLOR", "hunter2"),
-            ("LANG", ""),
-        ] {
-            assert!(!plain_variable(name, value), "{name}={value}");
         }
     }
 }
