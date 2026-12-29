@@ -271,20 +271,30 @@ impl Page {
                 for _ in 0..50 {
                     tokio::task::yield_now().await;
                 }
-                tokio::time::sleep(Duration::from_millis(2)).await;
             });
             self.vcx.run_until_parked();
         }
     }
 
     pub fn until(&mut self, what: &str, ready: impl Fn(&StoreSnapshot) -> bool) {
-        for _ in 0..200 {
-            self.settle();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut pass = 0u32;
+        loop {
+            self.vcx.run_until_parked();
             if self.session.read_with(&self.vcx, |s, _| ready(&s.snapshot)) {
                 return;
             }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for {what}"
+            );
+            self.settle();
+            pass = pass.saturating_add(1);
+            if pass >= 32 {
+                self.rt
+                    .block_on(async { tokio::time::sleep(Duration::from_millis(1)).await });
+            }
         }
-        panic!("timed out waiting for {what}");
     }
 
     /// Changes what the page sees until the host's next event.

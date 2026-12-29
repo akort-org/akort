@@ -74,7 +74,11 @@ fn confirm(session: &Entity<DesktopSession>, vcx: &mut VisualTestContext) -> usi
     vcx.simulate_keystrokes("ctrl-enter");
     let rt = session.read_with(vcx, |s, _| s.rt.clone());
     for _ in 0..20 {
-        rt.block_on(async { tokio::time::sleep(std::time::Duration::from_millis(1)).await });
+        rt.block_on(async {
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+        });
         vcx.run_until_parked();
     }
     session.read_with(vcx, |s, _| {

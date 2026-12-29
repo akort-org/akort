@@ -5,11 +5,11 @@ use akort_daemon::{Actor, AkortDaemon, DaemonConfig, DaemonError, v1};
 use prost::Message;
 use rusqlite::{Connection, params};
 
-use crate::common::*;
-use crate::support::{
+use super::support::{
     AGENT_ROOT, DEVICE_A, ENV, MIGRATION_SQLS, PRINCIPAL_SHARED, STREAM_EPOCH, insert_0004_receipt,
     make_receipt, queue_request, read_receipt_row, seed_0004_schema,
 };
+use crate::common::*;
 use akort_daemon::Command;
 
 #[tokio::test]

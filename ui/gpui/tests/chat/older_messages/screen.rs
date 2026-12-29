@@ -159,10 +159,9 @@ impl Screen {
     /// Lets the runtime run once and draws what follows.
     pub fn pump(&mut self) {
         self.rt.block_on(async {
-            for _ in 0..4 {
+            for _ in 0..16 {
                 tokio::task::yield_now().await;
             }
-            tokio::time::sleep(Duration::from_millis(5)).await;
         });
         self.vcx.run_until_parked();
     }
@@ -170,9 +169,15 @@ impl Screen {
     pub fn pump_until(&mut self, what: &str, mut is_done: impl FnMut(&mut Self) -> bool) {
         let deadline = Instant::now() + Duration::from_secs(20);
         self.vcx.run_until_parked();
+        let mut pass = 0u32;
         while !is_done(self) {
             assert!(Instant::now() < deadline, "{:?}: no {what}", self.surface);
             self.pump();
+            pass = pass.saturating_add(1);
+            if pass >= 32 {
+                self.rt
+                    .block_on(async { tokio::time::sleep(Duration::from_millis(1)).await });
+            }
         }
     }
 

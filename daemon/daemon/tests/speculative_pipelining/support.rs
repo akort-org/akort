@@ -19,7 +19,7 @@ use crate::common::{
     TestDir, assert_accepted, clock, count, meta, node, node_revision, open_plain, owner,
 };
 
-pub use crate::repo::*;
+pub use super::repo::*;
 
 pub const ENV: &str = akort_daemon::fixture::ids::ENV_LOCAL;
 pub const MISSION: &str = "mission-pipelining";

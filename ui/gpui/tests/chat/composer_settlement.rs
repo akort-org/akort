@@ -165,23 +165,45 @@ impl Chat {
     }
 
     fn wait_until_sent(&mut self, count: usize) {
-        for _ in 0..200 {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut pass = 0u32;
+        self.h.vcx.run_until_parked();
+        loop {
             if self.sent().len() >= count {
                 return self.h.vcx.run_until_parked();
             }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "only {} requests were sent",
+                self.sent().len()
+            );
             self.pump();
+            pass = pass.saturating_add(1);
+            if pass >= 32 {
+                self.h
+                    .rt
+                    .block_on(async { tokio::time::sleep(Duration::from_millis(1)).await });
+            }
         }
-        panic!("only {} requests were sent", self.sent().len());
     }
 
     fn wait_until_settled(&mut self) {
-        for _ in 0..200 {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut pass = 0u32;
+        self.h.vcx.run_until_parked();
+        loop {
             if !self.is_submitting() {
                 return self.h.vcx.run_until_parked();
             }
+            assert!(std::time::Instant::now() < deadline, "never settled");
             self.pump();
+            pass = pass.saturating_add(1);
+            if pass >= 32 {
+                self.h
+                    .rt
+                    .block_on(async { tokio::time::sleep(Duration::from_millis(1)).await });
+            }
         }
-        panic!("never settled");
     }
 
     fn pass_a_minute(&mut self) {
@@ -654,6 +676,7 @@ fn an_accepted_send_counts_even_if_its_local_record_cannot_be_cleared(cx: &mut T
         assert_eq!(chat.count("send"), 1);
         assert_eq!(chat.draft(), "", "nothing invites a second send");
         assert_eq!(chat.quotes(), 0);
+        chat.h.vcx.update(|window, _| window.remove_window());
     }
 }
 

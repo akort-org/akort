@@ -1,4 +1,4 @@
-use crate::wave4_case_rows::SHA_A;
+use super::wave4_case_rows::SHA_A;
 
 pub(crate) fn requester_binding_row(id: &str, mission: &str, agent: &str, scope: &str) -> String {
     format!(

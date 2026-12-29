@@ -2,7 +2,6 @@
 
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::time::Duration;
 
 use akort_client::shadow::atlas::ENV_LOCAL;
 use akort_client::{
@@ -390,7 +389,6 @@ impl Setup {
                 for _ in 0..50 {
                     tokio::task::yield_now().await;
                 }
-                tokio::time::sleep(Duration::from_millis(2)).await;
             });
             self.vcx.run_until_parked();
         }

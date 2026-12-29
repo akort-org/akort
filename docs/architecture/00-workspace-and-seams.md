@@ -159,17 +159,17 @@ The shared [fixture and parity test](03-client-sdk-and-shadow-seam.md) must incl
 | 1. Run `akort-desktop --backend shadow` | Open Atlas and observe the triage gate. |
 | 2. Start `akortd --listen 127.0.0.1:50051 --state-dir "$AKORT_TEST_DIR"` with AKORT_TEST_DIR set to an isolated test directory | The parity harness provides equivalent fixture data. Ordinary live stores show their own data. |
 | 3. Relaunch the same binary with `--backend grpc://127.0.0.1:50051` | Only the constructor changes. No state migration, edit, rebuild or silent switch on failure. |
-| 4. Run `RUSTUP_TOOLCHAIN=1.100.1 cargo test -p akort-client --test seam_parity` | Same reducer, real loopback tonic server, equivalent observations and receipts. Restore `--backend shadow` to reverse. |
+| 4. Run `RUSTUP_TOOLCHAIN=1.100.1 cargo test -p akort-client --test client seam_parity::` | Same reducer, real loopback tonic server, equivalent observations and receipts. Restore `--backend shadow` to reverse. |
 
-Most integration tests of a package share a few programs, because each program is linked on its own. A program is a folder `tests/<suite>/` whose `main.rs` names each file as a module; a file that `main.rs` does not name never runs. Run one file with `cargo test -p <package> --test <suite> <file>::`. A test that needs a process of its own stays a file directly in `tests/`.
+Most integration tests of a package share a few programs, because each program is linked on its own. A program is a file `tests/<suite>.rs` or a folder `tests/<suite>/` with a `main.rs`; it names each file as a module, directly or through a folder's `mod.rs`, and a file that no module names never runs. Run one file with `cargo test -p <package> --test <suite> <file>::`, or `<folder>::<file>::` for a file in a module folder. A test that needs a process of its own stays a file directly in `tests/`.
 
 | Package | Suites | Programs of their own |
 | --- | --- | --- |
-| `akort-gpui` | `settings`, `chat`, `shell`, `work` | `design_token_parity` |
-| `akort-client` | `state`, `threads` | `seam_parity`, `request_residency` |
+| `akort-gpui` | `gpui` (folders `settings`, `chat`, `shell`, `work`) | `design_token_parity` |
+| `akort-client` | `client` (folders `state`, `threads`, `seam_parity`) | |
 | `akort-proto` | `contracts` | |
 | `akort-mobile-ffi` | `ffi` | |
-| `akort-daemon` | `plans`, `hibernation`, `turns`, `accounts`, `missions`, `rpc`, `processes` | `contained_fd_hygiene`, `local_worker_owner_channel_denied`, `verify_streaming`, `cross_read_adopt_design`, `updater_rollback`, `updater_stage`, `import_and_pr_sync`, `migration_upgrade`, `provider_adapters_e2e`, `review_and_plan_gates`, `speculative_pipelining`, `bundle_security_containment`, `remote_build_offload`, `remote_lane_bundle`, `orphan_git_runs`, `mesh_auth_and_e2ee`, `credential_single_owner`, `coordination_e2ee_wire` |
+| `akort-daemon` | `suite_core` (modules `cross_read_adopt` [folder `cross_read_adopt_design`], `migration_upgrade`, `plans`, `review_and_plan_gates`, `rpc`), `suite_turns` (`hibernation`, `import_and_pr_sync`, `missions`, `turns`), `suite_processes` (`processes`, `provider_adapters_e2e`, `real_daemon_e2e`, `speculative_pipelining`), `accounts` | `contained_fd_hygiene`, `local_worker_owner_channel_denied`, `verify_streaming`, `design_engine`, `updater_rollback`, `updater_stage`; plus `--features mesh-test-hooks`: `bundle_security_containment`, `remote_build_offload`, `remote_lane_bundle`, `orphan_git_runs`, `mesh_auth_and_e2ee`, `credential_single_owner`, `coordination_e2ee_wire` |
 | `akort-evals` | `evals` | |
 
 Review the wire and store signatures together before implementation. Check generated descriptors first, then independently exercise daemon durability, store replay, transport mapping and Shadow behavior before joining at parity. Reject any UI-only gate, provider enum, unbounded collection, duplicate effect or client-specific policy.

@@ -173,6 +173,56 @@ opt-level = 1
 [profile.dev.package.akort-daemon-authz]
 opt-level = 1
 
+# Keep opt-level=2 overrides mirrored in [profile.test] so dev/test share deps; named overrides do not inherit "*".
+# Limited to small pure-Rust crypto loops and SVG rasterization (design_engine::perf_*); avoid ubiquitous/heavy crates
+# (serde_json, prost, image, font stack, regex) whose -O2 builds bloat cold and feature-reunified compiles.
+
+# Pure-Rust crypto / hashing hot loops
+[profile.dev.package.sha2]
+opt-level = 2
+debug = 0
+[profile.dev.package.ed25519-dalek]
+opt-level = 2
+debug = 0
+[profile.dev.package.curve25519-dalek]
+opt-level = 2
+debug = 0
+[profile.dev.package.x25519-dalek]
+opt-level = 2
+debug = 0
+[profile.dev.package.chacha20poly1305]
+opt-level = 2
+debug = 0
+[profile.dev.package.chacha20]
+opt-level = 2
+debug = 0
+[profile.dev.package.poly1305]
+opt-level = 2
+debug = 0
+[profile.dev.package.hmac]
+opt-level = 2
+debug = 0
+[profile.dev.package.hkdf]
+opt-level = 2
+debug = 0
+[profile.dev.package.blake2]
+opt-level = 2
+debug = 0
+
+# SVG / canvas rasterization (cuts exclusive-machine design_engine::perf_* stall ~7.6x)
+[profile.dev.package.resvg]
+opt-level = 2
+debug = 0
+[profile.dev.package.tiny-skia]
+opt-level = 2
+debug = 0
+[profile.dev.package.tiny-skia-path]
+opt-level = 2
+debug = 0
+[profile.dev.package.usvg]
+opt-level = 2
+debug = 0
+
 [profile.test]
 debug = "line-tables-only"
 
@@ -188,6 +238,54 @@ opt-level = 1
 
 [profile.test.package.akort-daemon-authz]
 opt-level = 1
+
+# Mirror [profile.dev.package.*] verbatim so dev and test share compiled dependencies.
+
+# Pure-Rust crypto / hashing hot loops
+[profile.test.package.sha2]
+opt-level = 2
+debug = 0
+[profile.test.package.ed25519-dalek]
+opt-level = 2
+debug = 0
+[profile.test.package.curve25519-dalek]
+opt-level = 2
+debug = 0
+[profile.test.package.x25519-dalek]
+opt-level = 2
+debug = 0
+[profile.test.package.chacha20poly1305]
+opt-level = 2
+debug = 0
+[profile.test.package.chacha20]
+opt-level = 2
+debug = 0
+[profile.test.package.poly1305]
+opt-level = 2
+debug = 0
+[profile.test.package.hmac]
+opt-level = 2
+debug = 0
+[profile.test.package.hkdf]
+opt-level = 2
+debug = 0
+[profile.test.package.blake2]
+opt-level = 2
+debug = 0
+
+# SVG / canvas rasterization (cuts exclusive-machine design_engine::perf_* stall ~7.6x)
+[profile.test.package.resvg]
+opt-level = 2
+debug = 0
+[profile.test.package.tiny-skia]
+opt-level = 2
+debug = 0
+[profile.test.package.tiny-skia-path]
+opt-level = 2
+debug = 0
+[profile.test.package.usvg]
+opt-level = 2
+debug = 0
 
 [workspace.lints.rust]
 unsafe_code = "deny"

@@ -21,7 +21,12 @@ const PROTOS: [&str; 17] = [
 ];
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let include_root = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR")?).join("../../proto");
+    let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR")?);
+    let include_root = manifest_dir
+        .parent()
+        .and_then(|p| p.parent())
+        .ok_or("CARGO_MANIFEST_DIR missing workspace root")?
+        .join("proto");
     let inputs: Vec<PathBuf> = PROTOS
         .iter()
         .map(|name| include_root.join(format!("akort/v1/{name}.proto")))

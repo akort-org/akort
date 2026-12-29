@@ -1,5 +1,5 @@
-use crate::wave4_0013_rows::{approval_grant_row, requester_binding_row, witness_expr};
-use crate::wave4_case_rows::{
+use super::wave4_0013_rows::{approval_grant_row, requester_binding_row, witness_expr};
+use super::wave4_case_rows::{
     Case, account_row, design_row, grant_row, import_row, ok, refused, tab_row,
 };
 

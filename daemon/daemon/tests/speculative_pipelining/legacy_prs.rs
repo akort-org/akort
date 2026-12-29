@@ -3,8 +3,8 @@
 use akort_daemon::pr_sync::{self, ForgeCheck, ForgePr, ForgePrState};
 use akort_daemon::v1::CheckStatus;
 
-use crate::roles::green;
-use crate::support::*;
+use super::roles::green;
+use super::support::*;
 
 const UNKNOWN: &str = "current_pr_unknown";
 

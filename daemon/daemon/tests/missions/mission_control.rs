@@ -1397,7 +1397,7 @@ mod stop_and_steer {
     use akort_daemon::{AkortDaemon, DaemonConfig, Io, v1};
     use parking_lot::Mutex;
 
-    use super::common::{self, TestDir, assert_accepted, entity, meta, owner};
+    use crate::common::{self, TestDir, assert_accepted, entity, meta, owner};
 
     const AGENT: &str = "agent-mc";
     const THREAD: &str = "thread-mc";

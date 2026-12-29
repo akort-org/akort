@@ -98,7 +98,11 @@ impl Inbox {
         act(self);
         let rt = self.session.read_with(&self.vcx, |s, _| s.rt.clone());
         for _ in 0..20 {
-            rt.block_on(async { tokio::time::sleep(std::time::Duration::from_millis(2)).await });
+            rt.block_on(async {
+                for _ in 0..8 {
+                    tokio::task::yield_now().await;
+                }
+            });
             self.vcx.run_until_parked();
         }
         self.decisions() - before

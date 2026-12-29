@@ -4227,7 +4227,7 @@ mod owner_live_release {
 
         /// The Owner-facing transcript marker that native context was discarded.
         fn recovered_cold(&self) -> bool {
-            super::common::agent_transcripts(&self.daemon)
+            crate::common::agent_transcripts(&self.daemon)
                 .iter()
                 .any(|item| {
                     matches!(

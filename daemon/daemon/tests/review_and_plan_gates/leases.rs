@@ -11,7 +11,7 @@ use akort_daemon::process::{Liveness, ProcessHost, SignalOutcome, Topology, requ
 use akort_daemon::v1;
 use akort_daemon::v1::IssueCode;
 
-use super::common::*;
+use crate::common::*;
 
 const RIG: &str = "rig";
 

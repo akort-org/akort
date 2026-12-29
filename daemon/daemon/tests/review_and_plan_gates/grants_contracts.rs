@@ -8,7 +8,7 @@ use akort_daemon::v1;
 use akort_daemon::v1::IssueCode;
 use akort_daemon::{Actor, AkortDaemon};
 
-use super::common::*;
+use crate::common::*;
 
 const REPO: &str = "atlas-app";
 

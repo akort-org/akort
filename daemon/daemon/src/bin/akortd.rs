@@ -5104,24 +5104,47 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn a_lane_mover_that_outlives_the_limit_is_gone_with_its_child() {
+        use tokio::io::AsyncReadExt as _;
+
+        struct DirGuard(PathBuf);
+        impl Drop for DirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
         let root = temp_state_dir("lane-mover-limit");
         std::fs::create_dir_all(&root).unwrap();
+        let _root_guard = DirGuard(root.clone());
         let (started, late) = (root.join("started"), root.join("late"));
+        // `read` is a POSIX shell builtin blocked on stdin, so there is no external descendant
+        // process (`sleep`) to orphan when the shell itself is killed on task drop.
         let script = format!(
-            ": >'{}'; sleep 1; : >'{}'",
+            ": >'{}'; read _ || true; : >'{}'",
             started.display(),
             late.display()
         );
         let (dropped_tx, mut dropped) = tokio::sync::oneshot::channel::<()>();
+        let (pipes_tx, pipes_rx) = tokio::sync::oneshot::channel();
         let stuck = tokio::spawn(async move {
             let _held = dropped_tx;
             let mut child = tokio::process::Command::new("sh")
                 .args(["-c", &script])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
                 .kill_on_drop(true)
                 .spawn()
                 .unwrap();
+            let stdin = child.stdin.take().expect("piped stdin");
+            let stdout = child.stdout.take().expect("piped stdout");
+            let _ = pipes_tx.send((stdin, stdout));
             let _ = child.wait().await;
         });
+        let (_stdin, mut stdout) = tokio::time::timeout(Duration::from_secs(20), pipes_rx)
+            .await
+            .expect("the child spawned in time")
+            .expect("child pipes channel stayed open");
+
         tokio::time::timeout(Duration::from_secs(20), async {
             while !started.exists() {
                 tokio::time::sleep(Duration::from_millis(5)).await;
@@ -5137,9 +5160,12 @@ mod tests {
             Err(tokio::sync::oneshot::error::TryRecvError::Closed),
             "the task is gone before the caller may release the lock"
         );
-        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let mut buf = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), stdout.read_to_end(&mut buf))
+            .await
+            .expect("stdout reached EOF once the killed child exited")
+            .expect("read child stdout");
         assert!(!late.exists(), "its child must not write after that");
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[tokio::test]

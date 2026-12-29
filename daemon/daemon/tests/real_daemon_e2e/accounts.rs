@@ -5,9 +5,9 @@ use std::fs;
 
 use akort_daemon::v1;
 
-use crate::api::{Api, Thread, accepted, blocked_reason};
-use crate::harness::{Akortd, Sandbox, until};
-use crate::mock::Mock;
+use super::api::{Api, Thread, accepted, blocked_reason};
+use super::harness::{Akortd, Sandbox, until};
+use super::mock::Mock;
 
 pub const MODEL: &str = "mock-model-a";
 const HELLO: &str = "hello from akort";

@@ -83,15 +83,15 @@ pub fn open_harness_on(
 
 pub fn pump_once(h: &Harness) {
     h.rt.block_on(async {
-        for _ in 0..4 {
+        for _ in 0..16 {
             tokio::task::yield_now().await;
         }
-        tokio::time::sleep(Duration::from_millis(10)).await;
     });
 }
 
 pub fn pump_until(h: &mut Harness, mut pred: impl FnMut(&DesktopSession) -> bool) {
     let deadline = Instant::now() + Duration::from_secs(5);
+    let mut pass = 0u32;
     loop {
         h.vcx.run_until_parked();
         if h.session.read_with(&h.vcx, |s, _| pred(s)) {
@@ -99,6 +99,10 @@ pub fn pump_until(h: &mut Harness, mut pred: impl FnMut(&DesktopSession) -> bool
         }
         assert!(Instant::now() < deadline, "timed out waiting for shadow");
         pump_once(h);
+        pass = pass.saturating_add(1);
+        if pass >= 32 {
+            h.rt.block_on(async { tokio::time::sleep(Duration::from_millis(1)).await });
+        }
     }
 }
 

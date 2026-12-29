@@ -1,7 +1,7 @@
 use rusqlite::Connection;
 
+use super::support::ENV;
 use crate::common::*;
-use crate::support::ENV;
 
 fn credential_fence_outcomes(conn: &Connection) -> Vec<(&'static str, bool)> {
     let run = |sql: &str| conn.execute(sql, []).is_ok();

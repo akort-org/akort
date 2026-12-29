@@ -195,6 +195,7 @@ fn every_input_changes_the_model(cx: &mut TestAppContext) {
         assert!(before == model(&mut app), "unchanged, before: {name}");
         change(&mut app);
         assert!(before != model(&mut app), "{name}");
+        app.vcx.update(|window, _| window.remove_window());
     }
 }
 
@@ -320,7 +321,8 @@ fn the_list_stays_where_the_reader_left_it(cx: &mut TestAppContext) {
 /// Lets the runtime finish the icon loads that are in flight.
 fn load_icons(app: &mut ScaleApp) {
     let rt = app.session.read_with(&app.vcx, |s, _| Arc::clone(&s.rt));
-    for _ in 0..2_000 {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    for pass in 0u32.. {
         app.vcx.run_until_parked();
         let loading = app.vcx.read(|cx| {
             cx.try_global::<FaviconCache>()
@@ -329,9 +331,16 @@ fn load_icons(app: &mut ScaleApp) {
         if loading == 0 {
             return;
         }
-        rt.block_on(async { tokio::time::sleep(Duration::from_millis(1)).await });
+        assert!(std::time::Instant::now() < deadline, "icons did not settle");
+        rt.block_on(async {
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            if pass >= 16 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        });
     }
-    panic!("icons did not settle");
 }
 
 fn has_answer(app: &mut ScaleApp, project: usize) -> bool {

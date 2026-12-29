@@ -152,7 +152,7 @@ Consume the generated `ResumeAllResponse { recovery_id, outcomes: [RecoveryLeadO
 
 ## Verification after review
 
-First freeze `DesktopSession`, `PanelRoute`, geometry and semantic tokens against [00](00-workspace-and-seams.md). Then work independently by file ownership above. These are future checks. Use `RUSTUP_TOOLCHAIN=1.100.1 cargo test -p akort-gpui --test <suite> <file>::` for each named integration target, such as `--test shell layout::`.
+First freeze `DesktopSession`, `PanelRoute`, geometry and semantic tokens against [00](00-workspace-and-seams.md). Then work independently by file ownership above. These are future checks. Use `RUSTUP_TOOLCHAIN=1.100.1 cargo test -p akort-gpui --test gpui <folder>::<file>::` for each named integration target, such as `--test gpui shell::layout::`.
 
 | Target | Required evidence |
 | --- | --- |

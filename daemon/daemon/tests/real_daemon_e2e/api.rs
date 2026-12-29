@@ -12,7 +12,7 @@ use tonic::metadata::{Ascii, MetadataValue};
 use tonic::service::interceptor::InterceptedService;
 use tonic::transport::{Channel, Endpoint, Uri};
 
-use crate::harness::{Akortd, LIMIT, Sandbox, until};
+use super::harness::{Akortd, LIMIT, Sandbox, until};
 
 const DEVICE: &str = "desktop-local";
 

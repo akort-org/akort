@@ -5,9 +5,9 @@ use akort_daemon::plan_engine::pipelining::{
 };
 use akort_daemon::v1::IssueCode;
 
+use super::roles::Reviewer;
+use super::support::*;
 use crate::common::{assert_accepted, assert_rejected};
-use crate::roles::Reviewer;
-use crate::support::*;
 
 fn pipelining_state(world: &World) -> PipeliningState {
     let state = world.daemon.read(|s| s.internal.pipelining.clone());

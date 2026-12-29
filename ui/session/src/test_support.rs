@@ -89,10 +89,19 @@ pub fn wait_until(
     pred: impl Fn(&DesktopSession) -> bool,
 ) {
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let mut pass = 0u32;
     while !session.read_with(cx, |s, _| pred(s)) {
         assert!(std::time::Instant::now() < deadline, "condition not met");
-        rt.block_on(async { tokio::time::sleep(Duration::from_millis(5)).await });
+        rt.block_on(async {
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            if pass >= 32 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        });
         cx.run_until_parked();
+        pass = pass.saturating_add(1);
     }
 }
 

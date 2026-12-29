@@ -91,8 +91,10 @@ fn a_refused_page_ends_the_search_until_retry(cx: &mut TestAppContext) {
 
 /// The page on its way still arrives, but no other one is asked for and nothing scrolls.
 fn assert_ended(screen: &mut Screen, release: tokio::sync::oneshot::Sender<()>, case: &str) {
+    let loaded_before = screen.loaded();
     let asked = screen.asked();
     release.send(()).unwrap();
+    screen.pump_until("the released page", |s| s.loaded() > loaded_before);
     screen.settle();
     assert_eq!(screen.asked(), asked, "{case}");
     assert!(!screen.shows(SEARCH), "{case}");

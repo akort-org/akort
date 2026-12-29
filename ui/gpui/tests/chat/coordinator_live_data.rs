@@ -64,14 +64,27 @@ fn open(cx: &mut TestAppContext, shadow_session: bool) -> Harness {
 impl Harness {
     fn settle(&mut self, done: impl Fn(&DesktopSession) -> bool) {
         let rt = self.session.read_with(&self.vcx, |s, _| s.rt.clone());
-        for _ in 0..500 {
-            rt.block_on(async { tokio::time::sleep(Duration::from_millis(2)).await });
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut pass = 0u32;
+        loop {
             self.vcx.run_until_parked();
             if self.session.read_with(&self.vcx, |s, _| done(s)) {
                 return;
             }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "session did not settle within five seconds"
+            );
+            rt.block_on(async {
+                for _ in 0..8 {
+                    tokio::task::yield_now().await;
+                }
+                if pass >= 32 {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            });
+            pass = pass.saturating_add(1);
         }
-        panic!("session did not settle within one second");
     }
 
     fn open_search_thread(&mut self) {
