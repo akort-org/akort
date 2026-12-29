@@ -23,6 +23,8 @@ mod events;
 mod grants;
 mod home;
 mod import_ops;
+#[cfg(test)]
+mod import_settle_tests;
 mod imports;
 mod initial_view;
 mod interests;
@@ -90,6 +92,7 @@ pub use events::SessionEvent;
 #[doc(hidden)]
 pub use home::OWNER_REQUEST_READS;
 use import_ops::execute_workspace_import_op;
+pub use imports::PreviewEnd;
 use interests::{
     COORDINATOR_TRANSCRIPT, close_coordinator_thread_interests, interest_live_at_least,
     open_coordinator_thread_interests, open_mission_tree_interest,

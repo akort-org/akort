@@ -10,18 +10,19 @@ use akort_ui_kit::layout::LayoutRects;
 use akort_ui_kit::theme::{self, Token};
 use akort_ui_session::session::DesktopSession;
 
-use super::model::build_import_source_ref;
-use super::scan::{SCANNING_COPY, ensure_discovery_scan, scan_pending};
-use super::state::{
-    bind_session_scope, ensure_auto_source_previews, ensure_initial_hydration,
-    ensure_session_selection, ui_state, workspace_filter_input,
+use super::discovery::drive_discovery;
+use super::discovery_card::{
+    CONTAINER_BAR_H, full_container_h, picker_container, render_discovery_card,
+    render_failure_notice, restart_control,
 };
+use super::state::{ui_state, workspace_filter_input};
 use super::workspace_card::{
-    bucket_pill, bulk_btn, render_opt_in_row, render_primary_footer, render_repo_card,
+    bucket_pill, bucket_pill_shape, bulk_btn, bulk_btn_shape, render_opt_in_row,
+    render_primary_footer, render_repo_card,
 };
 use super::workspace_data::{
-    WorkspacePickerOptions, WorkspacePickerSummary, discover_workspaces_from_session,
-    reference_now_ms, summarize_workspaces, try_add_folder_path,
+    WorkspacePickerOptions, WorkspacePickerSummary, reference_now_ms, settled_workspaces,
+    summarize_workspaces, try_add_folder_path,
 };
 use super::workspace_ops::unpreviewed_local_sources;
 use super::{
@@ -29,17 +30,21 @@ use super::{
     BORDER_PRIMARY, STATUS_BLUE, TEXT_BODY, TEXT_INK, TEXT_MUTED, TEXT_TERTIARY,
 };
 
+const BUCKETS: [(&str, RecencyBucket); 3] = [
+    ("workspace-bucket-active", RecencyBucket::Active14d),
+    ("workspace-bucket-older", RecencyBucket::Older15To90d),
+    ("workspace-bucket-stale", RecencyBucket::ArchivedStale),
+];
+
 fn render_top_bar(
     session: &DesktopSession,
-    discovered: usize,
+    summary: &WorkspacePickerSummary,
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> (Div, String) {
-    let filter_input = workspace_filter_input(discovered, cx);
+    let filter_input = workspace_filter_input(summary.total_discovered, cx);
     let query = filter_input.read(cx).text().trim().to_ascii_lowercase();
     let open_input = filter_input.clone();
-    let unpreviewed = unpreviewed_local_sources(session, cx);
-    ensure_auto_source_previews(session, &unpreviewed, cx);
 
     let mut bar = div()
         .flex()
@@ -101,11 +106,16 @@ fn render_top_bar(
                 })),
         );
 
-    if !unpreviewed.is_empty() {
-        let n = unpreviewed.len();
+    let n = if summary.scanning {
+        0
+    } else {
+        unpreviewed_local_sources(session, cx).len()
+    };
+    if n > 0 {
         bar = bar.child(
             div()
                 .id("workspace-picker-scan-sources")
+                .debug_selector(|| "workspace-picker-scan-sources".to_owned())
                 .flex()
                 .flex_row()
                 .items_center()
@@ -117,8 +127,7 @@ fn render_top_bar(
                 .bg(STATUS_BLUE)
                 .border_1()
                 .border_color(BORDER_PRIMARY)
-                .hover(|s| s.bg(BG_SELECTED_TINT))
-                .cursor_pointer()
+                .map(|el| restart_control(el, BG_SELECTED_TINT, summary.import_in_progress, cx))
                 .child(components::icon("scan", 14.0, Token(0x93C5FD)))
                 .child(
                     components::text(
@@ -127,59 +136,14 @@ fn render_top_bar(
                         format!("Scan {n} source{}", if n == 1 { "" } else { "s" }),
                     )
                     .font_weight(FontWeight::MEDIUM),
-                )
-                .on_click(cx.listener(move |session, _: &ClickEvent, _, cx| {
-                    let env_id = session.snapshot.environment_id.clone();
-                    for src in &unpreviewed {
-                        if let Ok(r) = build_import_source_ref(src.kind, &src.full_path, &env_id) {
-                            session.preview_import(r, cx);
-                        }
-                    }
-                    cx.notify();
-                })),
+                ),
         );
     }
     (bar, query)
 }
 
-pub fn render_workspace_picker(
-    session: &DesktopSession,
-    layout: &LayoutRects,
-    options: WorkspacePickerOptions,
-    cx: &mut Context<DesktopSession>,
-) -> (AnyElement, WorkspacePickerSummary) {
-    let bump = layout.type_bump;
-    bind_session_scope(cx.entity_id(), cx);
-    ensure_initial_hydration(session, cx);
-    ensure_discovery_scan(cx);
-
-    let workspaces = discover_workspaces_from_session(session, cx);
-    ensure_session_selection(session, &workspaces, cx);
-    let summary = summarize_workspaces(session, &workspaces, cx);
-    let now_ms = reference_now_ms(session);
-
-    let (top_bar, query) = render_top_bar(session, summary.total_discovered, bump, cx);
-    let (active_bucket, selected_paths, keep_older) = {
-        let st = ui_state(cx);
-        (
-            st.active_bucket,
-            st.selected_paths.clone(),
-            st.keep_older_history_background,
-        )
-    };
-    let visible: Vec<&DiscoveredWorkspace> = workspaces
-        .iter()
-        .filter(|ws| ws.bucket == active_bucket)
-        .filter(|ws| {
-            query.is_empty()
-                || ws.display_name.to_ascii_lowercase().contains(&query)
-                || ws.canonical_path.to_ascii_lowercase().contains(&query)
-        })
-        .collect();
-    let all_paths: Vec<String> = visible.iter().map(|w| w.canonical_path.clone()).collect();
-    let none_paths = all_paths.clone();
-
-    let bucket_row = div()
+fn bucket_row(pills: [Div; 3], bulk: [AnyElement; 2]) -> Div {
+    div()
         .flex()
         .flex_row()
         .items_center()
@@ -194,33 +158,7 @@ pub fn render_workspace_picker(
                 .flex_wrap()
                 .items_center()
                 .gap(px(8.0))
-                .child(bucket_pill(
-                    "workspace-bucket-active",
-                    format!("Active · 14d ({})", summary.active_count),
-                    active_bucket == RecencyBucket::Active14d,
-                    true,
-                    bump,
-                    RecencyBucket::Active14d,
-                    cx,
-                ))
-                .child(bucket_pill(
-                    "workspace-bucket-older",
-                    format!("Older · 15–90d ({})", summary.older_count),
-                    active_bucket == RecencyBucket::Older15To90d,
-                    false,
-                    bump,
-                    RecencyBucket::Older15To90d,
-                    cx,
-                ))
-                .child(bucket_pill(
-                    "workspace-bucket-stale",
-                    format!("Archived / Stale ({})", summary.stale_count),
-                    active_bucket == RecencyBucket::ArchivedStale,
-                    false,
-                    bump,
-                    RecencyBucket::ArchivedStale,
-                    cx,
-                )),
+                .children(pills),
         )
         .child(
             div()
@@ -229,51 +167,118 @@ pub fn render_workspace_picker(
                 .items_center()
                 .flex_shrink_0()
                 .gap(px(6.0))
-                .child(
-                    bulk_btn("workspace-picker-select-all", "All", TEXT_BODY, bump).on_click(
-                        cx.listener(move |_, _: &ClickEvent, _, cx| {
-                            let st = ui_state(cx);
-                            st.selected_paths.extend(all_paths.iter().cloned());
-                            st.selection_initialized = true;
-                            st.user_edited_selection = true;
-                            cx.notify();
-                        }),
-                    ),
-                )
-                .child(
-                    bulk_btn("workspace-picker-select-none", "None", TEXT_MUTED, bump).on_click(
-                        cx.listener(move |_, _: &ClickEvent, _, cx| {
-                            let st = ui_state(cx);
-                            for p in &none_paths {
-                                st.selected_paths.remove(p);
-                            }
-                            st.selection_initialized = true;
-                            st.user_edited_selection = true;
-                            cx.notify();
-                        }),
-                    ),
-                ),
-        );
+                .children(bulk),
+        )
+}
 
+fn bucket_label(bucket: RecencyBucket, count: usize) -> String {
+    match bucket {
+        RecencyBucket::Active14d => format!("Active · 14d ({count})"),
+        RecencyBucket::Older15To90d => format!("Older · 15–90d ({count})"),
+        RecencyBucket::ArchivedStale => format!("Archived / Stale ({count})"),
+    }
+}
+
+/// Holds the room of the bucket row, wrapped lines included, without showing or offering any of it.
+fn reserved_bucket_row(active_bucket: RecencyBucket, bump: f32) -> Div {
+    let pills = BUCKETS.map(|(_, bucket)| {
+        div().child(bucket_pill_shape(
+            bucket_label(bucket, 0),
+            active_bucket == bucket,
+            bucket == RecencyBucket::Active14d,
+            bump,
+        ))
+    });
+    let bulk =
+        ["All", "None"].map(|label| bulk_btn_shape(label, TEXT_BODY, bump).into_any_element());
+    bucket_row(pills, bulk).invisible()
+}
+
+fn render_bucket_row(
+    summary: &WorkspacePickerSummary,
+    active_bucket: RecencyBucket,
+    visible: &[&DiscoveredWorkspace],
+    bump: f32,
+    cx: &mut Context<DesktopSession>,
+) -> Div {
+    let all_paths: Vec<String> = visible.iter().map(|w| w.canonical_path.clone()).collect();
+    let none_paths = all_paths.clone();
+    let pills = BUCKETS.map(|(id, bucket)| {
+        let count = match bucket {
+            RecencyBucket::Active14d => summary.active_count,
+            RecencyBucket::Older15To90d => summary.older_count,
+            RecencyBucket::ArchivedStale => summary.stale_count,
+        };
+        bucket_pill(
+            id,
+            bucket_label(bucket, count),
+            active_bucket == bucket,
+            bucket == RecencyBucket::Active14d,
+            bump,
+            bucket,
+            cx,
+        )
+    });
+    let all = bulk_btn("workspace-picker-select-all", "All", TEXT_BODY, bump).on_click(
+        cx.listener(move |_, _: &ClickEvent, _, cx| {
+            let st = ui_state(cx);
+            st.selected_paths.extend(all_paths.iter().cloned());
+            st.selection_initialized = true;
+            st.user_edited_selection = true;
+            cx.notify();
+        }),
+    );
+    let none = bulk_btn("workspace-picker-select-none", "None", TEXT_MUTED, bump).on_click(
+        cx.listener(move |_, _: &ClickEvent, _, cx| {
+            let st = ui_state(cx);
+            for p in &none_paths {
+                st.selected_paths.remove(p);
+            }
+            st.selection_initialized = true;
+            st.user_edited_selection = true;
+            cx.notify();
+        }),
+    );
+    bucket_row(pills, [all.into_any_element(), none.into_any_element()])
+}
+
+fn render_grid(
+    session: &DesktopSession,
+    summary: &WorkspacePickerSummary,
+    visible: &[&DiscoveredWorkspace],
+    query: &str,
+    layout: &LayoutRects,
+    options: &WorkspacePickerOptions,
+    cx: &mut Context<DesktopSession>,
+) -> Div {
+    let bump = layout.type_bump;
+    let two_col = !options.compact && layout.window.w >= 720.0;
+    let now_ms = reference_now_ms(session);
+    let st = ui_state(cx);
+    let (active_bucket, selected_paths) = (st.active_bucket, st.selected_paths.clone());
     let bucket_heading = match active_bucket {
         RecencyBucket::Active14d => "ACTIVE · LAST 14 DAYS",
         RecencyBucket::Older15To90d => "OLDER · 15–90 DAYS",
         RecencyBucket::ArchivedStale => "ARCHIVED / STALE",
     };
-    let two_col = !options.compact && layout.window.w >= 720.0;
     let mut grid = div()
         .id("workspace-picker-grid")
+        .debug_selector(|| "workspace-picker-grid".to_owned())
         .flex()
         .flex_col()
         .min_w_0()
         .gap(px(10.0))
         .p(px(12.0))
-        .max_h(px(options.max_grid_height_px))
+        .map(|el| {
+            if session.is_shadow() {
+                el.max_h(px(options.max_grid_height_px))
+            } else {
+                el.flex_1().min_h_0()
+            }
+        })
         .overflow_y_scroll();
     if visible.is_empty() {
-        let msg = if summary.scanning {
-            "Scanning for local repos…"
-        } else if summary.total_discovered == 0 {
+        let msg = if summary.total_discovered == 0 {
             "No discovered repos yet. Paste a folder path above or scan local sources."
         } else if !query.is_empty() {
             "No repos in this bucket match your filter."
@@ -285,9 +290,6 @@ pub fn render_workspace_picker(
                 .py(px(24.0))
                 .flex()
                 .justify_center()
-                .when(summary.scanning, |el| {
-                    el.debug_selector(|| "workspace-picker-scanning".to_owned())
-                })
                 .child(components::text(
                     theme::size::CHROME_SMALL + bump,
                     TEXT_MUTED,
@@ -325,22 +327,19 @@ pub fn render_workspace_picker(
         "Add any local folder path above to include it".to_owned()
     };
 
-    let container = div()
-        .flex()
-        .flex_col()
-        .min_w_0()
-        .rounded(px(10.0))
-        .bg(BG_SIDEBAR)
-        .border_1()
-        .border_color(BORDER_CARD)
-        .overflow_hidden()
+    let notice = render_failure_notice(summary, bump, cx);
+    picker_container()
+        .when(!session.is_shadow(), |el| {
+            el.h(px(full_container_h(options.max_grid_height_px)))
+        })
         .child(
             div()
                 .flex()
                 .flex_row()
                 .items_center()
                 .justify_between()
-                .h(px(36.0))
+                .flex_none()
+                .h(px(CONTAINER_BAR_H))
                 .px(px(14.0))
                 .border_b_1()
                 .border_color(BORDER_HAIRLINE)
@@ -357,6 +356,7 @@ pub fn render_workspace_picker(
                     ),
                 )),
         )
+        .children(notice)
         .child(grid)
         .child(
             div()
@@ -364,7 +364,8 @@ pub fn render_workspace_picker(
                 .flex_row()
                 .items_center()
                 .justify_between()
-                .h(px(36.0))
+                .flex_none()
+                .h(px(CONTAINER_BAR_H))
                 .px(px(14.0))
                 .border_t_1()
                 .border_color(BORDER_HAIRLINE)
@@ -389,15 +390,48 @@ pub fn render_workspace_picker(
                     components::mono(
                         theme::size::MONO_COUNTER + bump,
                         TEXT_TERTIARY,
-                        if !session.is_shadow() && scan_pending(cx) {
-                            format!("{} discovered · {SCANNING_COPY}", summary.total_discovered)
-                        } else {
-                            format!("{} total discovered", summary.total_discovered)
-                        },
+                        format!("{} total discovered", summary.total_discovered),
                     )
                     .flex_shrink_0(),
                 ),
-        );
+        )
+}
+
+pub fn render_workspace_picker(
+    session: &DesktopSession,
+    layout: &LayoutRects,
+    options: WorkspacePickerOptions,
+    cx: &mut Context<DesktopSession>,
+) -> (AnyElement, WorkspacePickerSummary) {
+    let bump = layout.type_bump;
+    drive_discovery(session, cx);
+
+    let workspaces = settled_workspaces(session, cx);
+    let summary = summarize_workspaces(session, &workspaces, cx);
+
+    let (top_bar, query) = render_top_bar(session, &summary, bump, cx);
+    let st = ui_state(cx);
+    let (active_bucket, keep_older) = (st.active_bucket, st.keep_older_history_background);
+    let (bucket_row, container) = if summary.scanning {
+        (
+            reserved_bucket_row(active_bucket, bump),
+            render_discovery_card(&summary.discovery, options.max_grid_height_px, bump),
+        )
+    } else {
+        let visible: Vec<&DiscoveredWorkspace> = workspaces
+            .iter()
+            .filter(|ws| ws.bucket == active_bucket)
+            .filter(|ws| {
+                query.is_empty()
+                    || ws.display_name.to_ascii_lowercase().contains(&query)
+                    || ws.canonical_path.to_ascii_lowercase().contains(&query)
+            })
+            .collect();
+        (
+            render_bucket_row(&summary, active_bucket, &visible, bump, cx),
+            render_grid(session, &summary, &visible, &query, layout, &options, cx),
+        )
+    };
 
     let root = div()
         .flex()

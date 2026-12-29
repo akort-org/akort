@@ -8,7 +8,7 @@ use super::detect::{
     shorten_home_path,
 };
 use super::model::removable_copy;
-use super::state::{ensure_selection_initialized, ui_state};
+use super::state::{ensure_selection_initialized, ensure_session_selection, ui_state};
 use super::workspace_data::{
     apply_root_aliases, canonical_source_path, discover_workspaces_from_parts,
     discover_workspaces_from_parts_with_aliases,
@@ -369,7 +369,7 @@ fn detect_local_git_repos_scans_past_old_128_cap_and_picks_recent_logs_head() {
 }
 
 #[gpui::test]
-fn late_arriving_active_workspaces_auto_select_until_user_edits_selection(
+fn shadow_workspaces_auto_select_as_they_arrive_until_the_user_edits(
     cx: &mut gpui::TestAppContext,
 ) {
     let now_ms: i64 = 1_800_000_000_000;
@@ -414,13 +414,14 @@ fn late_arriving_active_workspaces_auto_select_until_user_edits_selection(
         now_ms,
     );
 
-    cx.update(|cx| {
-        ensure_selection_initialized(&first, cx);
+    let session = akort_ui_session::test_support::test_session(cx, false);
+    session.update(cx, |session, cx| {
+        ensure_session_selection(session, &first, cx);
         assert!(ui_state(cx).selected_paths.contains("/projects/first"));
-        ensure_selection_initialized(&both, cx);
+        ensure_session_selection(session, &both, cx);
         assert!(ui_state(cx).selected_paths.contains("/projects/from-t3"));
         ui_state(cx).user_edited_selection = true;
-        ensure_selection_initialized(&third, cx);
+        ensure_session_selection(session, &third, cx);
         assert!(!ui_state(cx).selected_paths.contains("/projects/after-edit"));
     });
 }

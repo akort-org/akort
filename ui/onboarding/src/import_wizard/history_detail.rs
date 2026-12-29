@@ -2,8 +2,8 @@ use std::collections::HashSet;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, ClickEvent, Context, Div, InteractiveElement, IntoElement, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, div, px,
+    AnyElement, App, ClickEvent, Context, Div, InteractiveElement, IntoElement, ParentElement,
+    SharedString, Stateful, StatefulInteractiveElement, Styled, Window, div, px,
 };
 
 use crate::v1;
@@ -11,13 +11,14 @@ use akort_ui_kit::components;
 use akort_ui_kit::theme::{self, AgentState};
 use akort_ui_session::session::DesktopSession;
 
+use super::discovery::{manual_preview_refusal, preview_manually};
 use super::items::{
     ImportItemGroup, classify_import_item_group, compute_selected_item_ids, is_item_selectable,
     is_mcp_definition_item, item_id, item_skip_reason_label, summarize_import_preview,
 };
 use super::model::{
-    ImportSourceKind, available_import_actions, build_import_source_ref,
-    import_item_disposition_label, import_status_presentation, openable_mission_id, policy_label,
+    ImportSourceKind, available_import_actions, import_item_disposition_label,
+    import_status_presentation, openable_mission_id, policy_label,
 };
 use super::state::ui_state;
 use super::workspace_data::display_item_label;
@@ -25,6 +26,21 @@ use super::{
     BG_ELEVATED, BG_SIDEBAR, BORDER_CARD, TEXT_INK, TEXT_MUTED, action_banner, badge_chip,
     notice_banner,
 };
+
+/// Every preview makes a new manifest, so none starts while another may still make one of the same source.
+pub(super) fn preview_button(
+    id: &'static str,
+    label: &'static str,
+    refusal: Option<&'static str>,
+    button: impl FnOnce(&'static str, &'static str) -> Stateful<Div>,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    let button = match refusal {
+        None => button(id, label).on_click(on_click),
+        Some(reason) => components::disabled_cta(id, label, reason),
+    };
+    button.debug_selector(move || id.to_owned())
+}
 
 fn render_item_groups(
     manifest: &v1::ImportManifest,
@@ -276,6 +292,10 @@ pub(super) fn render_manifest_detail(
         Some(v1::ImportStatus::Cancelled | v1::ImportStatus::Removed)
     );
 
+    let source_kind =
+        ImportSourceKind::from_ref_kind(&source_ref.kind).unwrap_or(ImportSourceKind::Repo);
+    let refusal = manual_preview_refusal(session, source_kind, cx);
+
     let policy_row = div()
         .flex()
         .flex_row()
@@ -465,23 +485,21 @@ pub(super) fn render_manifest_detail(
             cx,
         ))
         .when(terminal, |d| {
-            let sr = source_ref.clone();
+            let path = source_ref.id.clone();
             d.child(action_banner(
                 "Manifest is cancelled or removed. Re-preview to start over.".to_owned(),
                 true,
                 bump,
             ))
-            .child(
-                components::secondary_button("import-wizard-repreview", "Re-preview source")
-                    .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
-                        let kind = ImportSourceKind::from_ref_kind(&sr.kind)
-                            .unwrap_or(ImportSourceKind::Repo);
-                        let env_id = s.snapshot.environment_id.clone();
-                        if let Ok(next) = build_import_source_ref(kind, &sr.id, &env_id) {
-                            s.preview_import(next, cx);
-                        }
-                    })),
-            )
+            .child(preview_button(
+                "import-wizard-repreview",
+                "Re-preview source",
+                refusal,
+                components::secondary_button,
+                cx.listener(move |s, _: &ClickEvent, _, cx| {
+                    preview_manually(s, source_kind, &path, cx);
+                }),
+            ))
         })
         .when(has_actions, |d| d.child(actions_row))
         .into_any_element()

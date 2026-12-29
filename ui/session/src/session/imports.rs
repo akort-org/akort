@@ -2,14 +2,71 @@
 
 use std::collections::HashMap;
 
-use akort_client::Rpc;
+use akort_client::{AkortStore, Command, PendingCommand, PendingPhase, Rpc};
 use gpui::Context;
 
+use super::receipts::BackgroundCall;
 use super::{
     DesktopSession, ManagementView, OnboardingBatchPhase, OnboardingBatchState, OnboardingStep,
-    WorkspaceImportOp, execute_workspace_import_op, sorted_import_manifests,
+    ReceiptOutcome, WorkspaceImportOp, classify_receipt, execute_workspace_import_op,
+    sorted_import_manifests,
 };
 use crate::v1;
+
+/// How a preview request ended, as far as the host said.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreviewEnd {
+    /// The host made a manifest.
+    Imported,
+    /// The host made none and never will for this request.
+    Refused,
+    /// No receipt came, so a manifest may exist or still appear.
+    Unanswered,
+}
+
+impl PreviewEnd {
+    fn of(receipt: Option<&v1::Receipt>) -> Self {
+        match receipt.map(|receipt| classify_receipt("preview import", receipt)) {
+            Some(ReceiptOutcome::Accepted | ReceiptOutcome::Completed) => Self::Imported,
+            Some(ReceiptOutcome::Rejected(_) | ReceiptOutcome::Failed(_)) => Self::Refused,
+            None => Self::Unanswered,
+        }
+    }
+}
+
+/// A source kind no host knows: a preview of it is refused and its request ID is spent.
+const WITHDRAWN: &str = "withdrawn";
+
+/// Spends the request ID of `row`: the host then refuses the original request if it still arrives.
+fn withdrawal(store: &AkortStore, row: PendingCommand) -> Result<Command, String> {
+    let meta = v1::CommandMeta {
+        client_request_id: row.client_request_id,
+        target: row.target,
+        expected_revision: 0,
+        device_id: store.scope().device_id.clone(),
+    };
+    let nothing = v1::Ref {
+        kind: WITHDRAWN.to_owned(),
+        id: WITHDRAWN.to_owned(),
+        ..Default::default()
+    };
+    Command::preview_import(Some(meta), nothing).map_err(|error| error.to_string())
+}
+
+/// The manifest a receipt names, if it names one.
+fn receipt_manifest(receipt: v1::Receipt) -> Option<v1::Ref> {
+    receipt
+        .result
+        .filter(|r| r.kind == "imports" && !r.id.is_empty())
+}
+
+fn previewed_manifest(label: &str, receipt: v1::Receipt) -> Result<v1::Ref, String> {
+    match classify_receipt(label, &receipt) {
+        ReceiptOutcome::Accepted | ReceiptOutcome::Completed => receipt_manifest(receipt)
+            .ok_or_else(|| format!("{label}: the receipt names no import manifest")),
+        ReceiptOutcome::Rejected(message) | ReceiptOutcome::Failed(message) => Err(message),
+    }
+}
 
 impl DesktopSession {
     pub fn import_manifests(&self) -> Vec<&v1::ImportManifest> {
@@ -52,20 +109,127 @@ impl DesktopSession {
         self.run("refresh imports", rpc, cx, |_, _, _| {});
     }
 
+    /// Calls `on_settled` once; `Ok(false)` means the list stopped early, so an absent manifest may still exist.
     pub fn refresh_imports_then(
         &mut self,
         cx: &mut Context<Self>,
-        on_done: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
+        on_settled: impl FnOnce(&mut Self, Result<bool, String>, &mut Context<Self>) + 'static,
     ) {
+        let call = BackgroundCall::new("refresh imports", "all manifests");
         let rpc = self.store.refresh_imports();
-        self.run("refresh imports", rpc, cx, move |s, _, cx| {
-            on_done(s, cx);
-        });
+        self.run_background(call, rpc, cx, |listed| Ok(listed.complete), on_settled);
     }
 
     pub fn refresh_import_items(&mut self, manifest_ref: v1::Ref, cx: &mut Context<Self>) {
         let rpc = self.store.import_items(manifest_ref);
         self.run("refresh import items", rpc, cx, |_, _, _| {});
+    }
+
+    /// Calls `on_settled` once, whether the manifest's items arrived or the read failed.
+    pub fn refresh_import_items_then(
+        &mut self,
+        manifest_ref: v1::Ref,
+        cx: &mut Context<Self>,
+        on_settled: impl FnOnce(&mut Self, Result<(), String>, &mut Context<Self>) + 'static,
+    ) {
+        let call = BackgroundCall::new("refresh import items", manifest_ref.id.clone());
+        let rpc = self.store.import_items(manifest_ref);
+        self.run_background(call, rpc, cx, |_| Ok(()), on_settled);
+    }
+
+    /// A preview request with its own identity: the host makes at most one manifest of it, however often it is sent.
+    pub fn import_preview_command(&self, source_ref: v1::Ref) -> Result<Command, String> {
+        let scope = self.store.scope();
+        let mut command =
+            Command::preview_import(None, source_ref).map_err(|error| error.to_string())?;
+        command.bind(&scope.environment_id, &scope.device_id);
+        Ok(command)
+    }
+
+    /// Previews a source, then reads the manifests and the new one's items. `on_settled` runs once, after the last step, the first failure or the preview's deadline. `on_ended` runs once when the preview itself ends, even after that deadline, told how.
+    pub fn preview_import_then(
+        &mut self,
+        preview: Command,
+        cx: &mut Context<Self>,
+        on_ended: impl FnOnce(&mut Self, PreviewEnd, &mut Context<Self>) + 'static,
+        on_settled: impl FnOnce(&mut Self, Result<(), String>, &mut Context<Self>) + 'static,
+    ) {
+        let source = match &preview {
+            Command::PreviewImport(request) => request.source_ref.as_ref(),
+            _ => None,
+        };
+        let subject = source.map(|r| r.id.clone()).unwrap_or_default();
+        let call = BackgroundCall::new("preview import", subject);
+        let rpc = self.store.submit(preview);
+        self.settle_preview(call, rpc, cx, on_ended, on_settled);
+    }
+
+    pub(super) fn settle_preview(
+        &mut self,
+        call: BackgroundCall,
+        rpc: Rpc<v1::Receipt>,
+        cx: &mut Context<Self>,
+        on_ended: impl FnOnce(&mut Self, PreviewEnd, &mut Context<Self>) + 'static,
+        on_settled: impl FnOnce(&mut Self, Result<(), String>, &mut Context<Self>) + 'static,
+    ) {
+        let label = call.label;
+        let accept = move |receipt| previewed_manifest(label, receipt);
+        let judges = (PreviewEnd::of, accept);
+        self.run_background_command(call, rpc, cx, judges, on_ended, move |s, previewed, cx| {
+            let manifest_ref = match previewed {
+                Ok(manifest_ref) => manifest_ref,
+                Err(error) => return on_settled(s, Err(error), cx),
+            };
+            s.refresh_imports_then(cx, move |s, refreshed, cx| match refreshed {
+                Ok(_) if s.import_manifest(&manifest_ref.id).is_none() => {
+                    let error = format!("{label}: the new import is not among the listed ones");
+                    on_settled(s, Err(error), cx);
+                }
+                Ok(_) => s.refresh_import_items_then(manifest_ref, cx, on_settled),
+                Err(error) => on_settled(s, Err(error), cx),
+            });
+        });
+    }
+
+    /// Finds out what became of the unanswered previews `ids`; those the host never got are withdrawn, so they cannot import later. `on_settled` runs once, at the end or at the deadline, and `on_ended` once at the end.
+    pub fn resolve_previews_then(
+        &mut self,
+        ids: Vec<String>,
+        cx: &mut Context<Self>,
+        on_ended: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
+        on_settled: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
+    ) {
+        let call = BackgroundCall::new("resolve previews", ids.join(", "));
+        let store = self.store.clone();
+        let rpc: Rpc<()> = Box::pin(async move {
+            if let Err(error) = store.reconcile_pending().await {
+                tracing::warn!(%error, "some unanswered requests remain unresolved");
+            }
+            for id in ids {
+                let row = store.snapshot().pending.get(&id).cloned();
+                let Some(row) = row.filter(|row| row.phase == PendingPhase::Unknown) else {
+                    continue;
+                };
+                tracing::warn!(request = %id, "withdrawing a preview the host has not answered");
+                let withdrawn = match withdrawal(&store, row) {
+                    Ok(command) => store.submit(command).await.map_err(|e| e.to_string()),
+                    Err(error) => Err(error),
+                };
+                if let Err(error) = withdrawn {
+                    tracing::warn!(%error, request = %id, "the preview could not be withdrawn");
+                }
+            }
+            Ok(())
+        });
+        let judges = (|_: Option<&()>| (), Ok);
+        self.run_background_command(
+            call,
+            rpc,
+            cx,
+            judges,
+            |s, (), cx| on_ended(s, cx),
+            |s, _, cx| on_settled(s, cx),
+        );
     }
 
     fn run_import_receipt(
@@ -77,11 +241,7 @@ impl DesktopSession {
     ) {
         self.run_receipt(label, rpc, cx, move |s, receipt, cx| {
             s.refresh_imports(cx);
-            let refresh_ref = manifest_ref.or_else(|| {
-                receipt
-                    .result
-                    .filter(|r| r.kind == "imports" && !r.id.is_empty())
-            });
+            let refresh_ref = manifest_ref.or_else(|| receipt_manifest(receipt));
             if let Some(manifest_ref) = refresh_ref {
                 s.refresh_import_items(manifest_ref, cx);
             }
@@ -303,23 +463,17 @@ impl DesktopSession {
                 s.finish_workspace_imports(touched, cx);
                 return;
             };
-            let commit_ref = staged
-                .result
-                .filter(|r| r.kind == "imports" && !r.id.is_empty())
-                .unwrap_or_else(|| v1::Ref {
-                    revision: manifest_ref.revision.saturating_add(1),
-                    ..manifest_ref.clone()
-                });
+            let commit_ref = receipt_manifest(staged).unwrap_or_else(|| v1::Ref {
+                revision: manifest_ref.revision.saturating_add(1),
+                ..manifest_ref.clone()
+            });
             let commit_rpc = s.store.commit_import(commit_ref.clone());
             s.run_receipt_with_result("commit import", commit_rpc, cx, move |s, res, cx| {
                 let Ok(committed) = res else {
                     s.finish_workspace_imports(touched, cx);
                     return;
                 };
-                let final_ref = committed
-                    .result
-                    .filter(|r| r.kind == "imports" && !r.id.is_empty())
-                    .unwrap_or(commit_ref);
+                let final_ref = receipt_manifest(committed).unwrap_or(commit_ref);
                 touched.push(final_ref);
                 s.run_workspace_import_step(remaining, touched, cx);
             });

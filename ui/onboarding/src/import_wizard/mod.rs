@@ -1,4 +1,6 @@
 mod detect;
+mod discovery;
+mod discovery_card;
 mod history_detail;
 mod history_drawer;
 mod items;
@@ -15,12 +17,12 @@ mod tests;
 #[cfg(test)]
 mod worktree_tests;
 
+use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, ClickEvent, Context, Div, FontWeight, InteractiveElement, IntoElement,
-    ParentElement, SharedString, StatefulInteractiveElement, Styled, div, px,
+    AnyElement, Context, Div, FontWeight, InteractiveElement, IntoElement, ParentElement,
+    SharedString, StatefulInteractiveElement, Styled, div, px,
 };
 
-use crate::v1;
 use akort_ui_kit::components;
 use akort_ui_kit::layout::LayoutRects;
 use akort_ui_kit::theme::{self, AgentState, Token};
@@ -30,6 +32,9 @@ pub use detect::{
     DetectedImportSource, DetectedLocalRepo, detect_local_git_repos, detect_local_sources,
     shorten_home_path,
 };
+pub(crate) use discovery::drive_discovery;
+pub use discovery::{DiscoveryProgress, DiscoverySource, DiscoveryStatus};
+pub(crate) use discovery_card::DISCOVERY_COPY;
 pub use items::{
     ImportCapReason, ImportItemGroup, ImportPreviewCounts, SkippedCapSummary,
     classify_import_item_group, compute_selected_item_ids, is_mcp_definition_item,
@@ -42,7 +47,6 @@ pub use model::{
     import_status_presentation, openable_mission_id, resolve_selected_manifest_id,
     step_pill_active,
 };
-pub(crate) use scan::ensure_discovery_scan;
 pub use state::{set_keep_older_history_background, set_selected_workspace_paths};
 pub use workspace_data::{
     WorkspacePickerOptions, WorkspacePickerSummary, add_manual_folder_path,
@@ -150,7 +154,7 @@ pub fn render_import_wizard(
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
     let bump = layout.type_bump;
-    let (picker, _summary) = render_workspace_picker(
+    let (picker, summary) = render_workspace_picker(
         session,
         layout,
         WorkspacePickerOptions {
@@ -161,7 +165,6 @@ pub fn render_import_wizard(
         cx,
     );
     let drawer = history_drawer::render_history_drawer(session, bump, cx);
-    let session_id = cx.entity_id();
 
     let header = div()
         .flex()
@@ -190,6 +193,7 @@ pub fn render_import_wizard(
         .child(
             div()
                 .id("import-wizard-refresh")
+                .debug_selector(|| "import-wizard-refresh".to_owned())
                 .flex()
                 .flex_row()
                 .items_center()
@@ -201,27 +205,15 @@ pub fn render_import_wizard(
                 .bg(BG_ELEVATED)
                 .border_1()
                 .border_color(BORDER_CARD)
-                .hover(|s| s.bg(BG_TONAL))
-                .cursor_pointer()
+                .map(|el| {
+                    discovery_card::restart_control(el, BG_TONAL, summary.import_in_progress, cx)
+                })
                 .child(components::icon("rotate-cw", 12.0, TEXT_MUTED))
                 .child(components::text(
                     theme::size::CHROME_SMALL + bump,
                     TEXT_BODY,
                     "Refresh",
-                ))
-                .on_click(cx.listener(move |session, _: &ClickEvent, _, cx| {
-                    state::invalidate_discovery_caches(session_id, cx);
-                    session.refresh_imports(cx);
-                    let refs: Vec<v1::Ref> = session
-                        .import_manifests()
-                        .into_iter()
-                        .filter_map(|m| m.r#ref.clone())
-                        .collect();
-                    for m_ref in refs {
-                        session.refresh_import_items(m_ref, cx);
-                    }
-                    cx.notify();
-                })),
+                )),
         );
 
     let batch = &session.onboarding_workspaces_batch;
