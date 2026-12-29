@@ -259,12 +259,10 @@ impl Supervisor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain_tests::scheduler::outage::{
-        OutageRig, attempt_of, network_signal, quota_signal,
-    };
-    use crate::harness::pool::TurnOutcome;
-    use crate::harness::pool::{FakeAdapter, FakeCall, RuntimeClass};
-    use crate::harness::settle::Settled;
+    use crate::domain_tests::outage::{OutageRig, attempt_of, network_signal, quota_signal};
+    use crate::pool::TurnOutcome;
+    use crate::pool::{FakeAdapter, FakeCall, RuntimeClass};
+    use crate::settle::Settled;
 
     fn supervisor(rig: &OutageRig, fake: Option<Arc<FakeAdapter>>) -> Supervisor {
         let harness = rig.account_row().harness_key;
@@ -539,7 +537,7 @@ mod tests {
 
     #[tokio::test]
     async fn local_v1_proves_the_snapshot_endpoint_under_its_policy() {
-        use crate::harness::adapters::local_v1::{LocalOpenAiV1, LocalV1Config};
+        use crate::adapters::local_v1::{LocalOpenAiV1, LocalV1Config};
         let adapter = LocalOpenAiV1::new(LocalV1Config::default());
         let up = serve_status("401 Unauthorized").await;
         assert_eq!(
@@ -640,8 +638,8 @@ mod tests {
 
     #[tokio::test]
     async fn wire_429_with_oversized_retry_after_waits_for_the_owner() {
-        use crate::harness::adapters::local_v1::{LocalOpenAiV1, LocalV1Config};
-        use crate::harness::pool::{
+        use crate::adapters::local_v1::{LocalOpenAiV1, LocalV1Config};
+        use crate::pool::{
             LaunchSpec, PoolError, Prepared, SessionBinding, SessionKey, TurnRequest,
         };
         let rig = OutageRig::new("outage-wire-429-overflow", 1).await;

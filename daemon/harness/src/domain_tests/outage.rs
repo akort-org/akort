@@ -1,10 +1,62 @@
-use akort_proto::v1::{AccountHealth, AccountLifecycleStatus as Status, ErrorClass};
+use std::sync::Arc;
+
+use akort_proto::v1::{
+    self, AccountHealth, AccountLifecycleStatus as Status, AgentState, ErrorClass, IssueCode,
+};
 use rusqlite::params;
 
-use super::*;
+use crate::clock::ManualClock;
 use crate::daemon::test_support::put_session;
+use crate::daemon::{AkortDaemon, DaemonConfig};
+use crate::error::issue;
+use crate::fixture::{at, ids};
 use crate::mission::set_agent_state;
-use crate::state::{AgentMeta, PendingRouteSwitch, account_health, account_status};
+use crate::scheduler::*;
+use crate::staging::STAGED_BATCH_KIND;
+use crate::state::{AgentMeta, PendingRouteSwitch, account_health, account_status, agent_state};
+
+fn stage_task(target: v1::Target, text: &str) -> v1::StageBatchRequest {
+    v1::StageBatchRequest {
+        meta: Some(v1::CommandMeta {
+            client_request_id: uuid::Uuid::now_v7().to_string(),
+            target: Some(target),
+            device_id: "desktop-local".into(),
+            ..Default::default()
+        }),
+        batch_id: format!("task-{}", uuid::Uuid::now_v7()),
+        purpose: Some(v1::StagePurpose::MessageBody as i32),
+        ordinal: 0,
+        digest: crate::staging::digest(text.as_bytes()),
+        chunk: text.as_bytes().to_vec(),
+        final_chunk: true,
+    }
+}
+
+fn phase(receipt: &v1::Receipt) -> Option<v1::ReceiptPhase> {
+    receipt
+        .phase
+        .and_then(|raw| v1::ReceiptPhase::try_from(raw).ok())
+}
+
+fn spawn_implementer() -> v1::SpawnRequest {
+    v1::SpawnRequest {
+        meta: Some(v1::CommandMeta {
+            client_request_id: uuid::Uuid::now_v7().to_string(),
+            target: Some(v1::Target {
+                environment_id: ids::ENV_LOCAL.into(),
+                mission_id: Some(ids::MISSION_LIVE.into()),
+                ..Default::default()
+            }),
+            device_id: "desktop-local".into(),
+            ..Default::default()
+        }),
+        parent_id: ids::AGENT_COORDINATOR.into(),
+        role_key: "implementer".into(),
+        owned_files: vec!["src/f0.rs".into()],
+        action: Some(v1::SpawnAction::Implement as i32),
+        ..Default::default()
+    }
+}
 
 struct Rig {
     dir: std::path::PathBuf,
@@ -19,7 +71,7 @@ impl Drop for Rig {
     }
 }
 
-async fn idle_coordinator_rig(state: crate::harness::session_store::HandleState) -> Rig {
+async fn idle_coordinator_rig(state: crate::session_store::HandleState) -> Rig {
     let dir = std::env::temp_dir().join(format!("akort-admission-{}", uuid::Uuid::now_v7()));
     let daemon = AkortDaemon::open(
         DaemonConfig::new(&dir)
@@ -121,7 +173,7 @@ impl Rig {
 
 #[tokio::test]
 async fn send_while_hibernating_is_delivered_without_a_hold() {
-    use crate::harness::session_store::HandleState;
+    use crate::session_store::HandleState;
     let rig = idle_coordinator_rig(HandleState::Hibernating).await;
     let mut expected = rig.delivered();
     let (receipt, _) = rig.send(&crate::daemon::Actor::owner(), "cold hello").await;
@@ -153,16 +205,16 @@ impl Drop for OutageRig {
     }
 }
 
-pub(crate) fn network_signal() -> crate::harness::ProviderSignal {
-    crate::harness::ProviderSignal {
+pub(crate) fn network_signal() -> crate::ProviderSignal {
+    crate::ProviderSignal {
         network_failure: true,
         reason_code: "connect_refused".into(),
         ..Default::default()
     }
 }
 
-pub(crate) fn rate_signal(retry_after_ms: u64) -> crate::harness::ProviderSignal {
-    crate::harness::ProviderSignal {
+pub(crate) fn rate_signal(retry_after_ms: u64) -> crate::ProviderSignal {
+    crate::ProviderSignal {
         http_status: Some(429),
         retry_after_ms: Some(retry_after_ms),
         reason_code: "rate_limited".into(),
@@ -170,20 +222,18 @@ pub(crate) fn rate_signal(retry_after_ms: u64) -> crate::harness::ProviderSignal
     }
 }
 
-pub(crate) fn quota_signal(
-    resets_at: chrono::DateTime<chrono::Utc>,
-) -> crate::harness::ProviderSignal {
-    crate::harness::ProviderSignal {
+pub(crate) fn quota_signal(resets_at: chrono::DateTime<chrono::Utc>) -> crate::ProviderSignal {
+    crate::ProviderSignal {
         http_status: Some(429),
-        quota_window: Some(crate::harness::QuotaWindowKind::FiveHour),
+        quota_window: Some(crate::QuotaWindowKind::FiveHour),
         resets_at: Some(resets_at),
         reason_code: "quota".into(),
         ..Default::default()
     }
 }
 
-pub(crate) fn attempt_of(agent: &str) -> crate::harness::pool::TurnAttempt {
-    crate::harness::pool::TurnAttempt {
+pub(crate) fn attempt_of(agent: &str) -> crate::pool::TurnAttempt {
+    crate::pool::TurnAttempt {
         intent_key: format!("send:{agent}:o1"),
         turn_id: format!("turn-{agent}-o1"),
         turn_generation: 1,
@@ -208,11 +258,11 @@ impl OutageRig {
             agents: Vec::new(),
         };
         for _ in 0..agents {
-            let receipt = submit_spawn(
-                &rig.daemon,
-                fresh_spawn("implementer", 1, v1::SpawnAction::Implement),
-            )
-            .await;
+            let receipt = rig
+                .daemon
+                .submit(&crate::daemon::Actor::owner(), spawn_implementer())
+                .await
+                .expect("submit spawn");
             let agent = receipt.result.expect("child ref").id;
             let shared = rig.account.clone();
             let (agent_id, account) = (agent.clone(), shared.clone());
@@ -257,7 +307,7 @@ impl OutageRig {
     pub(crate) async fn close(
         &self,
         agent: &str,
-        signal: crate::harness::ProviderSignal,
+        signal: crate::ProviderSignal,
     ) -> Result<(), crate::error::Rejection> {
         let agent = agent.to_owned();
         self.daemon
@@ -266,7 +316,7 @@ impl OutageRig {
                 let attempt = attempt_of(&agent);
                 outage_terminal_in_tx(
                     tx,
-                    &crate::harness::settle::OutageClose {
+                    &crate::settle::OutageClose {
                         agent_id: &agent,
                         attempt: &attempt,
                         pin_generation,
@@ -448,9 +498,9 @@ async fn quota_hold_waits_for_reset_not_probe() {
 async fn explicit_quota_without_reset_stays_held_until_owner() {
     let rig = OutageRig::new("outage-quota-no-reset", 1).await;
     let agent = rig.agents[0].clone();
-    let spend_limit = crate::harness::ProviderSignal {
+    let spend_limit = crate::ProviderSignal {
         http_status: Some(429),
-        quota_window: Some(crate::harness::QuotaWindowKind::Weekly),
+        quota_window: Some(crate::QuotaWindowKind::Weekly),
         reason_code: "codex:apiKeySpendLimitExceeded".into(),
         ..Default::default()
     };
@@ -555,14 +605,14 @@ async fn refuse(
     agent: &str,
     claim_generation: u64,
     pin_offset: u64,
-    signal: crate::harness::ProviderSignal,
+    signal: crate::ProviderSignal,
 ) -> bool {
     let agent = agent.to_owned();
     rig.daemon
         .host(move |tx| {
             let pin_generation = tx.get::<v1::Pin>(&agent).expect("pin").generation + pin_offset;
             let attempt = attempt_of(&agent);
-            let claim = crate::harness::session_store::OutboxClaim {
+            let claim = crate::session_store::OutboxClaim {
                 intent_key: attempt.intent_key.clone(),
                 claim_generation,
             };

@@ -2076,7 +2076,7 @@ pub fn spawn_outbox_worker(
 ) -> Option<OutboxWorker> {
     let runner = Arc::new(
         PoolRunner::new(daemon.clone(), registry, gate.clone(), ledger)
-            .with_doc_hints(Arc::new(crate::docs::DocHints::new(daemon.clone()))),
+            .with_doc_hints(Arc::new(crate::doc_hints::DocHints::new(daemon.clone()))),
     );
     daemon.spawn_stoppable_gated_outbox_worker(runner, gate, OutboxRetry::default())
 }
@@ -2102,16 +2102,16 @@ mod tests {
 
     use super::*;
     use crate::daemon::test_support::{self as ts, TempDir};
-    use crate::harness::memory::FakeSampler;
-    use crate::harness::pool::SessionBinding;
-    use crate::harness::pool::{
+    use crate::memory::FakeSampler;
+    use crate::mission::{AgentOutboxPayload, OUTBOX_KIND_SEND, send_intent_key};
+    use crate::pool::SessionBinding;
+    use crate::pool::{
         FakeAdapter, FakeCall, LaunchSpec, Prepared, ReattachRefused, Reattached, RuntimeClass,
         TerminateOutcome, TurnAccepted, TurnObserver, TurnOutcome,
     };
-    use crate::harness::settle::SettlementBridge;
-    use crate::harness::transcript::Output;
-    use crate::harness::workspace::{LaunchSpecSource, WorkspaceError};
-    use crate::mission::{AgentOutboxPayload, OUTBOX_KIND_SEND, send_intent_key};
+    use crate::settle::SettlementBridge;
+    use crate::transcript::Output;
+    use crate::workspace::{LaunchSpecSource, WorkspaceError};
 
     /// A `FakeAdapter` whose turn delivery and reconciliation are scripted and recorded.
     /// Idempotent per `intent_key` like a real runtime: a repeat delivery returns the first ack and is not re-sent.
@@ -2128,7 +2128,7 @@ mod tests {
         /// When set, the runtime reports the turn completed before `deliver_turn` returns.
         settle_on_accept: Mutex<Option<Arc<dyn TurnObserver>>>,
         /// When set, a failing delivery first reports this provider signal, as a rejected request does.
-        reject_with: Mutex<Option<(Arc<dyn TurnObserver>, crate::harness::ProviderSignal)>>,
+        reject_with: Mutex<Option<(Arc<dyn TurnObserver>, crate::ProviderSignal)>>,
     }
 
     impl TurnAdapter {
@@ -2798,7 +2798,7 @@ mod tests {
     fn refused_429() -> PoolError {
         PoolError::Refused {
             error: Box::new(PoolError::TurnRejected("HTTP 429".into())),
-            signal: Box::new(crate::harness::ProviderSignal {
+            signal: Box::new(crate::ProviderSignal {
                 http_status: Some(429),
                 retry_after_ms: Some(30_000),
                 ..Default::default()
@@ -2850,10 +2850,9 @@ mod tests {
     async fn an_outage_signal_without_a_typed_refusal_never_holds() {
         let rig = rig("runner-ambiguous-signal", no_spec()).await;
         rig.warm().await;
-        let bridge: Arc<dyn TurnObserver> = Arc::new(crate::harness::outage::HealthBridge::new(
-            rig.ledger.clone(),
-        ));
-        let signal = crate::harness::ProviderSignal {
+        let bridge: Arc<dyn TurnObserver> =
+            Arc::new(crate::outage::HealthBridge::new(rig.ledger.clone()));
+        let signal = crate::ProviderSignal {
             http_status: Some(503),
             ..Default::default()
         };
@@ -2946,7 +2945,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_refused_cold_resume_fails_the_send_once_and_a_new_turn_resumes() {
-        use crate::harness::hibernation::{DispatchGate, DispatchGateDecision};
+        use crate::hibernation::{DispatchGate, DispatchGateDecision};
 
         let dir = TempDir::new("runner-resume-refused-cwd");
         let rig = rig("runner-resume-refused", FixedSpec(Ok(dir.0.clone()))).await;
@@ -3076,10 +3075,7 @@ mod tests {
         bridge
             .on_turn_settled("a1", &first, TurnOutcome::Completed)
             .await;
-        assert_eq!(
-            ticket.wait().await,
-            Some(crate::harness::settle::Settled::Settled)
-        );
+        assert_eq!(ticket.wait().await, Some(crate::settle::Settled::Settled));
         assert_eq!(rig.drain().await.settled, 1, "the waiting Send delivers");
         assert_eq!(rig.adapter.turns().len(), 2);
 
@@ -3094,10 +3090,7 @@ mod tests {
         bridge
             .on_turn_settled("a1", &stale, TurnOutcome::Completed)
             .await;
-        assert_eq!(
-            ticket.wait().await,
-            Some(crate::harness::settle::Settled::Dropped)
-        );
+        assert_eq!(ticket.wait().await, Some(crate::settle::Settled::Dropped));
         assert_eq!(
             turn_state(&rig.daemon),
             (Some(v1::AgentState::Running), "turn-a1-2".into(), false)
@@ -3317,7 +3310,7 @@ mod tests {
 
         assert_eq!(
             ticket.wait().await,
-            Some(crate::harness::settle::Settled::MismatchBlocked)
+            Some(crate::settle::Settled::MismatchBlocked)
         );
         assert_eq!(
             mismatch_events(&rig.daemon).await,
@@ -3368,7 +3361,7 @@ mod tests {
 
         assert_eq!(
             ticket.wait().await,
-            Some(crate::harness::settle::Settled::MismatchBlocked)
+            Some(crate::settle::Settled::MismatchBlocked)
         );
         let executed_model: String = store::write(&rig.daemon, |tx| {
             Ok(tx.sql.query_row(
@@ -3409,10 +3402,7 @@ mod tests {
             .on_turn_settled("a1", &attempt, TurnOutcome::Completed)
             .await;
 
-        assert_eq!(
-            ticket.wait().await,
-            Some(crate::harness::settle::Settled::Settled)
-        );
+        assert_eq!(ticket.wait().await, Some(crate::settle::Settled::Settled));
         assert_eq!(mismatch_events(&rig.daemon).await, 0);
         assert!(transcript_rows(&rig.daemon) > rows, "the output commits");
     }
@@ -3596,10 +3586,7 @@ mod tests {
             .on_turn_settled("a1", &attempt, TurnOutcome::Completed)
             .await;
 
-        assert_eq!(
-            ticket.wait().await,
-            Some(crate::harness::settle::Settled::Settled)
-        );
+        assert_eq!(ticket.wait().await, Some(crate::settle::Settled::Settled));
         assert_eq!(mismatch_events(&rig.daemon).await, 1);
         assert_eq!(
             turn_state(&rig.daemon),

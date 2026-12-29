@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use akort_daemon_kernel::secret_ref;
 use akort_proto::v1;
 use chrono::{DateTime, Duration, Utc};
 use parking_lot::Mutex;
@@ -10,7 +11,6 @@ use tonic::Status;
 
 use crate::bound::forge_outbox::{drain_forge_outbox, host_vault};
 use crate::daemon::AkortDaemon;
-use crate::harness::adapters::local_v1::secret_ref;
 use crate::mesh::SecretVault;
 use crate::pr_sync::{
     BASE_BACKOFF, Backoff, FORGE_WAKE, ForgeChangedFile, ForgeClient, ForgeCredentialStatus,

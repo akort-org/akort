@@ -6,11 +6,11 @@ use super::super::{Authority, HeldPass, OwnerClaim, Reconciled, RuntimeLiveness}
 use super::*;
 use crate::daemon::AkortDaemon;
 use crate::daemon::test_support::{self as ts, TempDir};
-use crate::harness::memory::FakeSampler;
-use crate::harness::pool::{FakeAdapter, ReattachRefused, RuntimeClass, SessionKey};
-use crate::harness::session_store::{self as store, HandleState};
+use crate::memory::FakeSampler;
+use crate::pool::{FakeAdapter, ReattachRefused, RuntimeClass, SessionKey};
 use crate::process::ProcfsHost;
 use crate::provider_wiring::test_support::FakeProvider;
+use crate::session_store::{self as store, HandleState};
 
 const HARNESS: &str = "quill";
 

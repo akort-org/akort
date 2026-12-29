@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use super::{HibernationError, Hibernator, failed_unstarted, proves_not_started};
 use crate::containment::ScopeJoin;
-use crate::harness::pool::{NotRun, PoolError, SessionKey};
-use crate::harness::session_store::{self as store, HandleState, StoreError};
+use crate::pool::{NotRun, PoolError, SessionKey};
+use crate::session_store::{self as store, HandleState, StoreError};
 use crate::storage::Tx;
 
 /// How long one session's launches may keep failing before a runtime exists; then the message that asked for it fails.

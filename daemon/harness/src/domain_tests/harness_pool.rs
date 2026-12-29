@@ -3,21 +3,21 @@ use std::sync::Arc;
 use akort_proto::v1;
 use akort_proto::v1::CapabilitySupport::{Supported, Unavailable};
 
-use crate::authz::CanonicalRole;
-use crate::daemon::AkortDaemon;
-use crate::harness::adapters::claude::test_support::{
+use crate::adapters::claude::test_support::{
     CLAUDE_COMPETING_ORCHESTRATION_TOOLS, CLAUDE_WRITE_TOOLS,
 };
-use crate::harness::adapters::claude::{claude_disallowed_tools, claude_disallowed_tools_arg};
-use crate::harness::adapters::codex::codex_disabled_features;
-use crate::harness::adapters::local_v1::StaticEndpoints;
-use crate::harness::adapters::opencode::opencode_disabled_tools;
-use crate::harness::adapters::opencode::test_support::{
+use crate::adapters::claude::{claude_disallowed_tools, claude_disallowed_tools_arg};
+use crate::adapters::codex::codex_disabled_features;
+use crate::adapters::local_v1::StaticEndpoints;
+use crate::adapters::opencode::opencode_disabled_tools;
+use crate::adapters::opencode::test_support::{
     OPENCODE_COMPETING_ORCHESTRATION_TOOLS, OPENCODE_WRITE_TOOLS,
 };
-use crate::harness::pool::*;
+use crate::authz::CanonicalRole;
+use crate::daemon::AkortDaemon;
 use crate::mcp::advisories::AdvisoryTracker;
 use crate::observers::AdvisoryBridge;
+use crate::pool::*;
 use crate::process::ProcfsHost;
 use crate::provider_wiring::production;
 use crate::providers::core::provider::{ProviderSettings, RuntimeWiring};
@@ -141,8 +141,8 @@ async fn fake_usage_over_150k_advises_the_parent_lead_once_per_crossing() {
     use crate::clock::ManualClock;
     use crate::daemon::DaemonConfig;
     use crate::fixture::{at, ids};
-    use crate::harness::session_store::test_support::TempDir;
     use crate::mcp::advisories::{ADVISORY_MARKER_PREFIX, AdvisoryKind, HIGH_CONTEXT_TOKENS};
+    use crate::session_store::test_support::TempDir;
 
     let dir = TempDir::new("usage-bridge");
     let daemon = AkortDaemon::open(

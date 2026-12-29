@@ -5,13 +5,13 @@ use std::sync::Arc;
 use super::pool::RuntimeTable;
 use crate::process::ProcessHost;
 
-pub use akort_daemon_kernel::login_files::LoginStyle;
-pub use akort_daemon_routing::routing::provider_port::AccountProviders;
-pub use akort_daemon_supervisor::harness::adapters::acp::KeyringIsolation;
-pub use akort_daemon_supervisor::harness::adapters::acp::provider::AntigravityProvider;
-pub use akort_daemon_supervisor::provider_wiring::{
+pub use akort_daemon_harness::adapters::acp::KeyringIsolation;
+pub use akort_daemon_harness::adapters::acp::provider::AntigravityProvider;
+pub use akort_daemon_harness::provider_wiring::{
     AccountPort, PRODUCTION, ProviderWiringError, production, production_with_antigravity,
 };
+pub use akort_daemon_kernel::login_files::LoginStyle;
+pub use akort_daemon_routing::routing::provider_port::AccountProviders;
 pub use akort_providers::provider::{EndpointSource, Provider, ProviderSettings, RuntimeWiring};
 pub use akort_providers::registry::{ProviderBuildError, ProviderRegistry};
 

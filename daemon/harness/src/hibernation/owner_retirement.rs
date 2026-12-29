@@ -5,8 +5,8 @@ use std::sync::Arc;
 use akort_providers::registry::ProviderRegistry;
 
 use super::Hibernator;
-use crate::harness::pool::{PoolError, TerminateOutcome};
-use crate::harness::session_store::SessionHandle;
+use crate::pool::{PoolError, TerminateOutcome};
+use crate::session_store::SessionHandle;
 
 impl Hibernator {
     /// Without a registry the Owner's recovery of a mismatched shared host is refused.

@@ -1,5 +1,4 @@
 mod model_approval;
-pub(crate) mod outage;
 mod review;
 mod rollover;
 mod spawn;
