@@ -425,7 +425,8 @@ pub(super) fn validate_commit_dag(
         ownership_entries,
         ownership_bytes,
         check_nodes_from: 0,
-        check_edges_from: 0,
+        // The caller cannot repair an edge that is already stored, such as one AddEdge took without a contract.
+        check_edges_from: existing_edge_count,
     };
     let contract_lookup = |name: &str| {
         candidate_contracts.get(name).copied().or_else(|| {
