@@ -5,11 +5,28 @@ use std::collections::HashMap;
 use akort_client::Rpc;
 use gpui::Context;
 
+use super::receipts::BackgroundCall;
 use super::{
     DesktopSession, ManagementView, OnboardingBatchPhase, OnboardingBatchState, OnboardingStep,
-    WorkspaceImportOp, execute_workspace_import_op, sorted_import_manifests,
+    ReceiptOutcome, WorkspaceImportOp, classify_receipt, execute_workspace_import_op,
+    sorted_import_manifests,
 };
 use crate::v1;
+
+/// The manifest a receipt names, if it names one.
+fn receipt_manifest(receipt: v1::Receipt) -> Option<v1::Ref> {
+    receipt
+        .result
+        .filter(|r| r.kind == "imports" && !r.id.is_empty())
+}
+
+fn previewed_manifest(label: &str, receipt: v1::Receipt) -> Result<v1::Ref, String> {
+    match classify_receipt(label, &receipt) {
+        ReceiptOutcome::Accepted | ReceiptOutcome::Completed => receipt_manifest(receipt)
+            .ok_or_else(|| format!("{label}: the receipt names no import manifest")),
+        ReceiptOutcome::Rejected(message) | ReceiptOutcome::Failed(message) => Err(message),
+    }
+}
 
 impl DesktopSession {
     pub fn import_manifests(&self) -> Vec<&v1::ImportManifest> {
@@ -52,20 +69,65 @@ impl DesktopSession {
         self.run("refresh imports", rpc, cx, |_, _, _| {});
     }
 
+    /// Calls `on_settled` once, whether the manifests arrived or the read failed.
     pub fn refresh_imports_then(
         &mut self,
         cx: &mut Context<Self>,
-        on_done: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
+        on_settled: impl FnOnce(&mut Self, Result<(), String>, &mut Context<Self>) + 'static,
     ) {
+        let call = BackgroundCall::new("refresh imports", "all manifests");
         let rpc = self.store.refresh_imports();
-        self.run("refresh imports", rpc, cx, move |s, _, cx| {
-            on_done(s, cx);
-        });
+        self.run_background(call, rpc, cx, |_| Ok(()), on_settled);
     }
 
     pub fn refresh_import_items(&mut self, manifest_ref: v1::Ref, cx: &mut Context<Self>) {
         let rpc = self.store.import_items(manifest_ref);
         self.run("refresh import items", rpc, cx, |_, _, _| {});
+    }
+
+    /// Calls `on_settled` once, whether the manifest's items arrived or the read failed.
+    pub fn refresh_import_items_then(
+        &mut self,
+        manifest_ref: v1::Ref,
+        cx: &mut Context<Self>,
+        on_settled: impl FnOnce(&mut Self, Result<(), String>, &mut Context<Self>) + 'static,
+    ) {
+        let call = BackgroundCall::new("refresh import items", manifest_ref.id.clone());
+        let rpc = self.store.import_items(manifest_ref);
+        self.run_background(call, rpc, cx, |_| Ok(()), on_settled);
+    }
+
+    /// Previews a source, then reads the manifests and the new one's items; `on_settled` runs once, after the last step or the first failure.
+    pub fn preview_import_then(
+        &mut self,
+        source_ref: v1::Ref,
+        cx: &mut Context<Self>,
+        on_settled: impl FnOnce(&mut Self, Result<(), String>, &mut Context<Self>) + 'static,
+    ) {
+        let call = BackgroundCall::new("preview import", source_ref.id.clone());
+        let rpc = self.store.preview_import(source_ref);
+        self.settle_preview(call, rpc, cx, on_settled);
+    }
+
+    pub(super) fn settle_preview(
+        &mut self,
+        call: BackgroundCall,
+        rpc: Rpc<v1::Receipt>,
+        cx: &mut Context<Self>,
+        on_settled: impl FnOnce(&mut Self, Result<(), String>, &mut Context<Self>) + 'static,
+    ) {
+        let label = call.label;
+        let accept = move |receipt| previewed_manifest(label, receipt);
+        self.run_background(call, rpc, cx, accept, move |s, previewed, cx| {
+            let manifest_ref = match previewed {
+                Ok(manifest_ref) => manifest_ref,
+                Err(error) => return on_settled(s, Err(error), cx),
+            };
+            s.refresh_imports_then(cx, move |s, refreshed, cx| match refreshed {
+                Ok(()) => s.refresh_import_items_then(manifest_ref, cx, on_settled),
+                Err(error) => on_settled(s, Err(error), cx),
+            });
+        });
     }
 
     fn run_import_receipt(
@@ -77,11 +139,7 @@ impl DesktopSession {
     ) {
         self.run_receipt(label, rpc, cx, move |s, receipt, cx| {
             s.refresh_imports(cx);
-            let refresh_ref = manifest_ref.or_else(|| {
-                receipt
-                    .result
-                    .filter(|r| r.kind == "imports" && !r.id.is_empty())
-            });
+            let refresh_ref = manifest_ref.or_else(|| receipt_manifest(receipt));
             if let Some(manifest_ref) = refresh_ref {
                 s.refresh_import_items(manifest_ref, cx);
             }
@@ -303,23 +361,17 @@ impl DesktopSession {
                 s.finish_workspace_imports(touched, cx);
                 return;
             };
-            let commit_ref = staged
-                .result
-                .filter(|r| r.kind == "imports" && !r.id.is_empty())
-                .unwrap_or_else(|| v1::Ref {
-                    revision: manifest_ref.revision.saturating_add(1),
-                    ..manifest_ref.clone()
-                });
+            let commit_ref = receipt_manifest(staged).unwrap_or_else(|| v1::Ref {
+                revision: manifest_ref.revision.saturating_add(1),
+                ..manifest_ref.clone()
+            });
             let commit_rpc = s.store.commit_import(commit_ref.clone());
             s.run_receipt_with_result("commit import", commit_rpc, cx, move |s, res, cx| {
                 let Ok(committed) = res else {
                     s.finish_workspace_imports(touched, cx);
                     return;
                 };
-                let final_ref = committed
-                    .result
-                    .filter(|r| r.kind == "imports" && !r.id.is_empty())
-                    .unwrap_or(commit_ref);
+                let final_ref = receipt_manifest(committed).unwrap_or(commit_ref);
                 touched.push(final_ref);
                 s.run_workspace_import_step(remaining, touched, cx);
             });

@@ -23,6 +23,8 @@ mod events;
 mod grants;
 mod home;
 mod import_ops;
+#[cfg(test)]
+mod import_settle_tests;
 mod imports;
 mod initial_view;
 mod interests;

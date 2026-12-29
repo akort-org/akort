@@ -1,10 +1,32 @@
 //! Runs RPCs off the GPUI thread and folds their receipts back into the session.
 
+use std::time::Duration;
+
 use akort_client::Rpc;
 use gpui::Context;
 
 use super::{DesktopSession, ReceiptOutcome, classify_receipt};
 use crate::v1;
+
+/// Longest one background read may take; a large T3 Code import is legitimately slow.
+const BACKGROUND_RPC_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// One background RPC: its action label, what it reads, and how long it may take.
+pub(super) struct BackgroundCall {
+    pub(super) label: &'static str,
+    pub(super) subject: String,
+    pub(super) timeout: Duration,
+}
+
+impl BackgroundCall {
+    pub(super) fn new(label: &'static str, subject: impl Into<String>) -> Self {
+        Self {
+            label,
+            subject: subject.into(),
+            timeout: BACKGROUND_RPC_TIMEOUT,
+        }
+    }
+}
 
 impl DesktopSession {
     // ---- mutations -------------------------------------------------------
@@ -36,6 +58,43 @@ impl DesktopSession {
                         session.last_error = Some(format!("{label}: {join}"));
                     }
                 }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Runs `rpc` without touching `last_error` or `status_notice`; `on_settled` runs once, on success or failure, with the store's rows already in `snapshot`.
+    pub(super) fn run_background<T: Send + 'static, U: 'static>(
+        &mut self,
+        call: BackgroundCall,
+        rpc: Rpc<T>,
+        cx: &mut Context<Self>,
+        accept: impl FnOnce(T) -> Result<U, String> + 'static,
+        on_settled: impl FnOnce(&mut Self, Result<U, String>, &mut Context<Self>) + 'static,
+    ) {
+        let BackgroundCall {
+            label,
+            subject,
+            timeout,
+        } = call;
+        let handle = self
+            .rt
+            .spawn(async move { tokio::time::timeout(timeout, rpc).await });
+        cx.spawn(async move |this, cx| {
+            let result = match handle.await {
+                Ok(Ok(Ok(value))) => accept(value),
+                Ok(Ok(Err(error))) => Err(format!("{label}: {error}")),
+                Ok(Err(_)) => Err(format!("{label}: timed out after {timeout:?}")),
+                Err(join) => Err(format!("{label}: {join}")),
+            };
+            if let Err(error) = &result {
+                tracing::warn!(%error, action = label, %subject, "background read failed");
+            }
+            this.update(cx, |session, cx| {
+                session.receive_store_snapshot(session.store.snapshot(), cx);
+                on_settled(session, result, cx);
                 cx.notify();
             })
             .ok();
