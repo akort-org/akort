@@ -1,10 +1,11 @@
 //! Preflight, projection load and environment identity at open.
 
+use std::fmt::Display;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use chrono::Utc;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, params};
 use tokio::sync::Notify;
 
 use super::codec;
@@ -46,20 +47,29 @@ pub(super) fn load_state(conn: &Connection) -> Result<DaemonState, DaemonError> 
             state.tables.load_row("recovery_leads", &body)?;
         }
     }
-    let internal: Option<(Vec<u8>, i64)> = conn
-        .query_row(
-            "SELECT body, codec FROM state_snapshots WHERE key = ?1",
-            params![INTERNAL_SNAPSHOT_KEY],
-            |row| Ok((row.get_ref(0)?.as_bytes()?.to_vec(), row.get(1)?)),
-        )
-        .optional()?;
-    if let Some((stored, codec)) = internal {
-        let row = format_args!("state snapshot {INTERNAL_SNAPSHOT_KEY}");
-        state.internal = serde_json::from_slice(&codec::decode(&row, codec, &stored)?)?;
+    {
+        let mut stmt = conn.prepare("SELECT body, codec FROM state_snapshots WHERE key = ?1")?;
+        let mut rows = stmt.query([INTERNAL_SNAPSHOT_KEY])?;
+        if let Some(row) = rows.next()? {
+            let name = format_args!("state snapshot {INTERNAL_SNAPSHOT_KEY}");
+            let stored = row.get_ref(0)?.as_bytes().map_err(rusqlite::Error::from)?;
+            let body = codec::decode(&name, row.get(1)?, stored)?;
+            state.internal =
+                serde_json::from_slice(&body).map_err(|error| malformed(&name, &error))?;
+        }
     }
     state.internal.pipelining =
         std::sync::Arc::new(crate::plan_engine::pipelining::store::load(conn)?);
     Ok(state)
+}
+
+/// Never passes the error's own text on: it can quote the snapshot, and preflight prints it.
+fn malformed(row: &dyn Display, error: &serde_json::Error) -> DaemonError {
+    let (category, line, column) = (error.classify(), error.line(), error.column());
+    tracing::warn!(%row, ?category, line, column, "a stored snapshot is malformed");
+    DaemonError::Corrupt(format!(
+        "{row}: malformed JSON ({category:?}) at line {line} column {column}"
+    ))
 }
 
 #[doc(hidden)]

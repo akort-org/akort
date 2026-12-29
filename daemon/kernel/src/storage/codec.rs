@@ -14,8 +14,8 @@ const ZSTD: i64 = 1;
 
 const LEVEL: i32 = 3;
 
-/// Bounds the decoder's window to 8 MiB; [`LEVEL`] writes windows up to 2^21.
-const WINDOW_LOG_MAX: u32 = 23;
+/// The decoder's window limit: no frame `encode` writes needs a window above its own body.
+const WINDOW_LOG_MAX: u32 = MAX_RAW_BYTES.ilog2();
 
 /// `min` for `transcript_items` and `event_log`.
 pub const MIN_ROW_BYTES: usize = 256;
@@ -24,7 +24,7 @@ pub const MIN_ROW_BYTES: usize = 256;
 pub const MIN_SNAPSHOT_BYTES: usize = 16 * 1024;
 
 /// The most one zstd frame may inflate to; a longer body is stored raw.
-pub const MAX_RAW_BYTES: usize = 16 << 20;
+pub const MAX_RAW_BYTES: usize = 4 << 20;
 
 /// The two columns of a stored body.
 #[derive(Debug)]
@@ -75,6 +75,9 @@ pub fn decode<'a>(
 
 /// Appends to an empty `raw`, which grows with real output only: the size a frame declares is untrusted.
 fn inflate(stored: &[u8], raw: &mut Vec<u8>) -> Result<(), String> {
+    if stored.len() > MAX_RAW_BYTES {
+        return Err(format!("stored in more than {MAX_RAW_BYTES} bytes"));
+    }
     let mut frame = Decoder::with_buffer(stored)
         .map_err(|error| error.to_string())?
         .single_frame();
@@ -101,4 +104,4 @@ fn inflate(stored: &[u8], raw: &mut Vec<u8>) -> Result<(), String> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

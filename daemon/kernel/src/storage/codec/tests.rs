@@ -98,12 +98,17 @@ fn a_raw_body_is_borrowed_whatever_it_holds() {
     }
 }
 
-/// Fails when a zstd upgrade makes the level write a window the decoder refuses.
+/// Fails when a zstd upgrade widens the window the level writes, which is what a decoder allocates.
 #[test]
-fn a_body_above_the_window_limit_round_trips() {
-    let raw = rows(400_000);
-    assert!(raw.len() > 1 << WINDOW_LOG_MAX, "{} bytes", raw.len());
+fn a_body_just_under_the_cap_round_trips_with_a_window_of_2_21() {
+    const SINGLE_SEGMENT: u8 = 1 << 5;
+    let mut raw = rows(200_000);
+    assert!(raw.len() > MAX_RAW_BYTES, "{} bytes", raw.len());
+    raw.truncate(MAX_RAW_BYTES - 1);
     assert_zstd(&raw, MIN_ROW_BYTES);
+    let stored = encode(&raw, MIN_ROW_BYTES).expect("encode").body;
+    assert_eq!(stored[4] & SINGLE_SEGMENT, 0, "the window is the body");
+    assert_eq!(stored[5], (21 - 10) << 3);
 }
 
 #[test]
@@ -115,6 +120,11 @@ fn encode_never_writes_what_decode_refuses() {
     let bomb = frame(&raw);
     assert!(bomb.len() < 16 * 1024, "{} bytes", bomb.len());
     assert_refused(&bomb, "inflates past");
+
+    let mut stored = noise(MAX_RAW_BYTES);
+    assert_refused(&stored, "Unknown frame descriptor");
+    stored.push(0);
+    assert_refused(&stored, "stored in more than");
 }
 
 #[test]
@@ -137,10 +147,10 @@ fn a_declared_size_allocates_nothing() {
 #[test]
 fn the_window_limit_is_exact() {
     let window = |log: u8| repeated(&[0, (log - 10) << 3], 1000);
-    let widest = window(23);
-    let body = decode(&"row", ZSTD, &widest).expect("2^23");
+    let widest = window(22);
+    let body = decode(&"row", ZSTD, &widest).expect("2^22");
     assert_eq!(*body, [b'x'; 1000]);
-    assert_refused(&window(24), "too much memory");
+    assert_refused(&window(23), "too much memory");
 }
 
 #[test]
@@ -194,8 +204,8 @@ fn only_one_whole_frame_with_a_body_is_accepted() {
     assert_refused(b"{\"not\":\"a frame\"}", "");
 }
 
-#[test]
-fn a_refusal_logs_one_warning_without_the_body() {
+/// What `run` logged on this thread.
+pub(in crate::storage) fn logged(run: impl FnOnce()) -> String {
     // With one dispatcher alive, tracing asks only the thread that reaches a warning first, and caches its "never".
     let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
     let (mut log, writer) = std::io::pipe().expect("pipe");
@@ -203,12 +213,18 @@ fn a_refusal_logs_one_warning_without_the_body() {
         .with_ansi(false)
         .with_writer(Arc::new(writer))
         .finish();
-    tracing::subscriber::with_default(subscriber, || {
+    tracing::subscriber::with_default(subscriber, run);
+    let mut text = String::new();
+    log.read_to_string(&mut text).expect("log");
+    text
+}
+
+#[test]
+fn a_refusal_logs_one_warning_without_the_body() {
+    let text = logged(|| {
         refused(ZSTD, b"hunter2");
         decode(&"row", RAW, b"hunter2").expect("raw");
     });
-    let mut text = String::new();
-    log.read_to_string(&mut text).expect("log");
     assert_eq!(text.lines().count(), 1, "{text}");
     for part in [
         "WARN",

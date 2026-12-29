@@ -2,7 +2,8 @@
 
 use prost::Message;
 
-use super::super::codec::{self, MIN_ROW_BYTES, MIN_SNAPSHOT_BYTES};
+use super::super::codec::tests::logged;
+use super::super::codec::{self, MAX_RAW_BYTES, MIN_ROW_BYTES, MIN_SNAPSHOT_BYTES};
 use super::super::event_usage::LOGGED_BYTES;
 use super::super::events::{EventPage, LoggedEvent, PAGE_BYTES, read_events};
 use super::super::flush::persist_snapshot;
@@ -204,7 +205,8 @@ fn a_page_ends_at_its_decoded_bytes_and_loses_no_event() {
         let event = said(cursor, &"abcdefgh".repeat(size / 8));
         let raw = event.encode_to_vec();
         let stored = codec::encode(&raw, MIN_ROW_BYTES).expect("encode");
-        assert!(stored.body.len() < 4_096, "{} bytes", stored.body.len());
+        let small = stored.body.len() < 4_096;
+        assert_eq!(small, raw.len() <= MAX_RAW_BYTES, "{size} bytes");
         append(&sql, cursor, &stored.body, stored.codec);
         expected.push((cursor, event));
     }
@@ -309,6 +311,49 @@ fn a_corrupt_snapshot_fails_the_load_by_name() {
         let reason = corrupt(load_state(&sql));
         let named = format!("state snapshot internal: codec {codec}: ");
         assert!(reason.starts_with(&named), "{reason}");
+    }
+}
+
+#[test]
+fn a_mistyped_snapshot_is_refused_without_quoting_it() {
+    const SENTINEL: &str = "hunter2-sentinel";
+    let json = serde_json::to_string(&internal(200)).expect("json");
+    let mistyped = json.replacen(
+        "\"sequence\":200",
+        &format!("\"sequence\":\"{SENTINEL}\""),
+        1,
+    );
+    let quoted = serde_json::from_str::<InternalState>(&mistyped).expect_err("mistyped");
+    assert!(quoted.to_string().contains(SENTINEL), "{quoted}");
+
+    let sql = ledger(i64::MAX);
+    persist_snapshot(&sql, 1, &internal(1)).expect("persist");
+    let frame = codec::encode(mistyped.as_bytes(), 0).expect("encode");
+    assert_eq!(frame.codec, ZSTD);
+    let store = |body: &dyn rusqlite::ToSql, codec: i64| {
+        let update = "UPDATE state_snapshots SET body = ?1, codec = ?2";
+        sql.execute(update, params![body, codec]).expect("store");
+    };
+    for (kind, codec) in [("blob", ZSTD), ("text", RAW)] {
+        match codec {
+            ZSTD => store(&frame.body, codec),
+            _ => store(&mistyped, codec),
+        }
+        assert_eq!(snapshot(&sql).0, kind);
+        let mut reason = String::new();
+        let log = logged(|| reason = corrupt(load_state(&sql)));
+        let named = "state snapshot internal: malformed JSON (Data) at line 1 column ";
+        assert!(reason.starts_with(named), "{reason}");
+        assert_eq!(log.lines().count(), 1, "{log}");
+        for part in [
+            "WARN",
+            "row=state snapshot internal",
+            "category=Data",
+            "column=",
+        ] {
+            assert!(log.contains(part), "{part} in {log}");
+        }
+        assert!(!reason.contains(SENTINEL) && !log.contains(SENTINEL));
     }
 }
 
