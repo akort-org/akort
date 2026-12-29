@@ -208,7 +208,7 @@ fn thread_and_subagent_columns_are_mapped() {
         thread,
         RawThread {
             id: "t".into(),
-            title: "x".repeat(512),
+            title: String::new(),
             parent: None,
             relation: Relation::Top,
             deleted: true,
@@ -234,6 +234,39 @@ fn thread_and_subagent_columns_are_mapped() {
         (Some("s1"), "9")
     );
     assert_eq!(source_status(Some("new state")), SourceStatus::Unknown);
+}
+
+#[test]
+fn a_path_or_title_cut_inside_a_word_never_shows_the_start_of_a_token() {
+    let token = format!("eyJhbGciOiJIUzI1NiJ9.{}", "eyJzdWIi".repeat(200));
+    let payload = |path: &str| {
+        format!(
+            r#"{{"worktreePath":"{path}","modelSelection":{{"model":"{}"}}}}"#,
+            "m".repeat(600)
+        )
+    };
+    let conn = umcode_db(&[
+        ("t", "1", &payload(&format!("/w/{token}"))),
+        ("s", "1", &payload(&format!("/w/my dir/{token}"))),
+    ]);
+    conn.execute(
+        "UPDATE orchestration_v2_projection_threads SET title = 'Use ' || ?1",
+        [&token],
+    )
+    .unwrap();
+    let schema = Schema::load(&conn).unwrap();
+    let reader = Reader::new(&conn);
+    let (found, log) =
+        logged(|| ["t", "s"].map(|id| Groups::new(&reader, &schema).find(id).unwrap().unwrap().0));
+    assert_eq!(found[0].worktree.as_deref(), Some("[redacted]"));
+    assert_eq!(found[1].worktree.as_deref(), Some("/w/my"));
+    for thread in found {
+        assert_eq!((thread.title.as_str(), thread.model), ("Use", None));
+    }
+    assert!(
+        log.contains("umcode_text_redacted") && log.contains("umcode_id_too_long"),
+        "{log}"
+    );
 }
 
 #[test]

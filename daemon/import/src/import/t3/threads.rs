@@ -1,15 +1,21 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Thread projection reader.
 
+pub(super) mod bounds;
 mod list;
 pub(super) mod sql;
+#[cfg(test)]
+mod tests;
 
 use std::collections::{HashMap, HashSet};
 
-use self::list::{Listed, list_v1, list_v2};
+use self::bounds::{MAX_COUNTED_ROWS, count_rows, shown};
+use self::list::{Listed, Listing, list_v1, list_v2, merge};
 use self::sql::{V2_THREADS, warn_capped};
 use super::provider::resolve_provider_info;
-use super::reader::{MAX_ID_BYTES, Query, Reader, messages_unreadable, warn_ids_too_long};
+use super::reader::{
+    Query, Reader, id_sql, id_too_long_sql, messages_unreadable, warn_ids_too_long,
+};
 use super::schema::Schema;
 use crate::error::Rejection;
 use crate::import::snapshots::{
@@ -22,7 +28,20 @@ use crate::import::worktree_collapse::{
 
 const V1_THREADS: &str = "projection_threads";
 const MAX_CANDIDATES: usize = MAX_IMPORT_THREADS * 4;
+const UNTITLED: &str = "Untitled thread";
+/// What `count_thread_messages` returns when a thread has more messages than it counts.
+const UNCOUNTED: u32 = MAX_COUNTED_ROWS as u32 + 1;
 
+/// The count for an item text; past the counting limit it says so and is no exact number.
+pub(super) fn messages_text(count: u32) -> String {
+    if count >= UNCOUNTED {
+        format!("more than {MAX_COUNTED_ROWS} messages")
+    } else {
+        format!("{count} messages")
+    }
+}
+
+/// Messages of a thread, or one over the counting limit; show it through `messages_text`.
 pub(super) fn count_thread_messages(
     reader: &Reader<'_>,
     schema: &Schema,
@@ -44,12 +63,9 @@ pub(super) fn count_thread_messages(
         if !schema.has(table, "thread_id") {
             continue;
         }
-        let sql = format!("SELECT COUNT(*) FROM \"{table}\" WHERE thread_id = ?1");
-        let count: i64 = reader
-            .content_one(Query { name, sql: &sql }, &[&thread_id], |row| row.get(0))
-            .map_err(messages_unreadable)?
-            .unwrap_or(0);
-        if count <= 0 {
+        let from = format!("FROM \"{table}\" WHERE thread_id = ?1");
+        let count = count_rows(reader, name, &from, &[&thread_id]).map_err(messages_unreadable)?;
+        if count.rows == 0 {
             continue;
         }
         if schema.has(table, "role") {
@@ -68,7 +84,11 @@ pub(super) fn count_thread_messages(
                 continue;
             }
         }
-        return Ok(u32::try_from(count).unwrap_or(u32::MAX));
+        return Ok(if count.more {
+            UNCOUNTED
+        } else {
+            count.rows as u32
+        });
     }
     Ok(0)
 }
@@ -91,14 +111,17 @@ pub(super) fn read_candidates(
     if !schema.has_table(V2_THREADS) && !schema.has_table(V1_THREADS) {
         return read_message_only_threads(reader, schema);
     }
-    let mut listed = Vec::new();
-    if schema.has(V2_THREADS, "thread_id") {
-        listed = list_v2(reader, schema, MAX_CANDIDATES)?;
-    }
-    if schema.has(V1_THREADS, "thread_id") {
-        listed.extend(list_v1(reader, schema, MAX_CANDIDATES - listed.len())?);
-    }
-    listed
+    let v2 = if schema.has(V2_THREADS, "thread_id") {
+        list_v2(reader, schema)?
+    } else {
+        Listing::default()
+    };
+    let v1 = if schema.has(V1_THREADS, "thread_id") {
+        list_v1(reader, schema)?
+    } else {
+        Listing::default()
+    };
+    merge([v2, v1])
         .into_iter()
         .map(|listed| {
             let count = count_thread_messages(reader, schema, &listed.thread_id)?;
@@ -153,12 +176,13 @@ fn describe(
         .title
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| clip_clean(&scrub_title(s), MAX_TITLE_BYTES))
-        .unwrap_or_else(|| thread_id.clone());
+        .filter(|title| *title != thread_id)
+        .map(|title| clip_clean(&scrub_title(title), MAX_TITLE_BYTES))
+        .filter(|title| !title.is_empty())
+        .unwrap_or_else(|| UNTITLED.to_owned());
     let mut detail = thread_detail(provider.as_deref(), model.as_deref(), message_count);
     if let Some(ws) = dropped_ws.as_deref() {
-        append_workspace_provenance(&mut detail, ws);
+        append_workspace_provenance(&mut detail, &shown(ws, MAX_DETAIL_BYTES));
     }
     let group_root = listed.root.unwrap_or_else(|| thread_id.clone());
     let thread = MigrationThread {
@@ -205,7 +229,7 @@ fn read_message_only_threads(
             let group_root = thread_id.clone();
             let thread = MigrationThread {
                 source_path: format!("thread:{thread_id}"),
-                title: thread_id.clone(),
+                title: UNTITLED.to_owned(),
                 thread_id,
                 project_key: None,
                 workspace_root: None,
@@ -225,54 +249,61 @@ fn read_message_only_threads(
     Ok(out)
 }
 
-/// Steps from one distinct thread id to the next, one index seek each.
+/// Steps from one readable thread id to the next, one index seek each; SQLite passes over the others.
 fn message_thread_ids(
     reader: &Reader<'_>,
     name: &'static str,
     table: &str,
 ) -> Result<Vec<String>, Rejection> {
-    let fetched_chars = MAX_ID_BYTES + 1;
-    let sql = format!(
-        "SELECT CAST(substr(min(thread_id), 1, {fetched_chars}) AS TEXT) FROM \"{table}\" WHERE thread_id > ?1"
+    let long = id_too_long_sql(&["thread_id".to_owned()]);
+    let next_sql = format!(
+        "SELECT {} FROM \"{table}\" WHERE thread_id > ?1 AND typeof(thread_id) = 'text' AND NOT {long}
+         ORDER BY thread_id LIMIT 1",
+        id_sql("thread_id")
     );
-    let mut ids = Vec::new();
-    let mut too_long = 0;
-    let mut after = String::new();
-    for step in 0..=MAX_IMPORT_THREADS {
+    // No readable id lies between two steps, so each group here is one skipped id.
+    let skipped_sql = format!(
+        "SELECT 1 FROM \"{table}\" WHERE thread_id > ?1 AND (?2 IS NULL OR thread_id < ?2)
+         GROUP BY thread_id LIMIT {MAX_IMPORT_THREADS}"
+    );
+    let mut ids: Vec<String> = Vec::new();
+    let mut skipped = 0;
+    loop {
+        let after = ids.last().map_or("", String::as_str);
         let next: Option<String> = reader
-            .content_one(Query { name, sql: &sql }, &[&after], |row| row.get(0))
+            .content_one(
+                Query {
+                    name,
+                    sql: &next_sql,
+                },
+                &[&after],
+                |row| row.get(0),
+            )
+            .map_err(messages_unreadable)?;
+        let query = Query {
+            name,
+            sql: &skipped_sql,
+        };
+        skipped += reader
+            .content_rows(query, &[&after, &next], |_| Ok(()))
             .map_err(messages_unreadable)?
-            .flatten();
+            .len();
         let Some(id) = next else {
             break;
         };
-        if step == MAX_IMPORT_THREADS {
-            warn_capped("umcode_threads_capped", name, step + 1, ids.len());
+        if ids.len() == MAX_IMPORT_THREADS {
+            warn_capped("umcode_threads_capped", name, ids.len() + 1, ids.len());
             break;
         }
-        after.clone_from(&id);
-        if id.len() <= MAX_ID_BYTES {
-            ids.push(id);
-            continue;
-        }
-        too_long += 1;
-        // Every id sharing a cut prefix is over the limit too, so the walk steps past them all.
-        if id.chars().count() == fetched_chars {
-            after.push(char::MAX);
-        }
+        ids.push(id);
     }
-    warn_ids_too_long(name, too_long);
+    warn_ids_too_long(name, skipped);
     Ok(ids)
 }
 
 fn thread_detail(provider: Option<&str>, model: Option<&str>, message_count: u32) -> String {
-    let mut parts = Vec::new();
-    if let Some(p) = provider {
-        parts.push(p.to_owned());
-    }
-    if let Some(m) = model {
-        parts.push(m.to_owned());
-    }
-    parts.push(format!("{message_count} messages"));
+    let names = [provider, model].into_iter().flatten();
+    let mut parts: Vec<String> = names.map(|name| shown(name, MAX_DETAIL_BYTES)).collect();
+    parts.push(messages_text(message_count));
     clip_clean(&parts.join(" · "), MAX_DETAIL_BYTES)
 }

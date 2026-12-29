@@ -2,17 +2,23 @@
 //! Reads the active fork plan of a root thread.
 #![allow(dead_code)]
 
+#[cfg(test)]
+mod tests;
+
 use rusqlite::Row;
+use rusqlite::types::ValueRef;
 
 use super::reader::{Query, ReadError, Reader, id_sql, warn_ids_too_long};
+use super::threads::bounds::{Losses, TITLE_BYTES, count_rows, window_sql};
+use super::threads::sql::{clip_sql, id_columns};
 
 /// Four times Umcode's own limits; a larger plan is not read.
 const MAX_READ_NODES: usize = 1_000;
 const MAX_READ_EDGES: usize = 4_096;
 const MAX_READ_DECISIONS: usize = 1_000;
 const MAX_READ_FINDINGS: usize = 1_000;
-const TITLE_CHARS: usize = 512;
-const TEXT_CHARS: usize = 4_096;
+/// Holds every question, answer and note Umcode accepts, at four bytes a character.
+const TEXT_BYTES: usize = 8_192;
 
 /// What the opened fork version has; `tables` covers plans, nodes, edges, decisions and findings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,7 +43,7 @@ pub(super) struct RawPlan {
     pub decisions: Vec<RawDecision>,
     /// Open, assigned, deferred, closed; the most severe first in each.
     pub findings: Vec<RawFinding>,
-    /// Rows in the source, including the ones that were not read.
+    /// Rows in the source, including the ones that were not read; past the counting limit a lower bound.
     pub found_nodes: usize,
     pub found_findings: usize,
     /// Over the read limits: only the title and `found_nodes` are filled.
@@ -108,18 +114,21 @@ pub(super) fn read_plan(
     let sql = format!(
         "SELECT {}, {} FROM fork_orch_plans WHERE root_thread_id = ?1 AND state = 'active'",
         id_sql("plan_id"),
-        text_sql("title", TITLE_CHARS)
+        window_sql("title", TITLE_BYTES)
     );
+    let losses = Losses::default();
     let query = Query {
         name: "plan",
         sql: &sql,
     };
     let Some((plan_id, title)) = fork.one(query, &[&top], |row| {
-        Ok((row.get::<_, Option<String>>(0)?, text(row, 1)?))
+        let title = losses.title(row, 1)?.unwrap_or_default();
+        Ok((row.get::<_, Option<String>>(0)?, title))
     })?
     else {
         return Ok(None);
     };
+    losses.warn("plan");
     let Some(plan_id) = plan_id else {
         warn_ids_too_long("plan", 1);
         return Ok(None);
@@ -149,15 +158,11 @@ pub(super) fn read_plan(
             ..Default::default()
         }));
     }
-    let nodes: Vec<RawNode> = node_rows.into_iter().flatten().collect();
-    warn_ids_too_long("plan_nodes", found_nodes - nodes.len());
+    let mut keyed: Vec<(i64, RawNode)> = node_rows.into_iter().flatten().collect();
+    keyed.sort_by(|(a_key, a), (b_key, b)| (a_key, &a.id).cmp(&(b_key, &b.id)));
+    let nodes: Vec<RawNode> = keyed.into_iter().map(|(_, node)| node).collect();
 
-    let mut findings = read_findings(fork, shape, &plan_id)?;
-    let mut found_findings = findings.len();
-    if found_findings > MAX_READ_FINDINGS {
-        findings.truncate(MAX_READ_FINDINGS);
-        found_findings = count(fork, "fork_orch_plan_findings", "1", &plan_id)?;
-    }
+    let (findings, found_findings) = read_findings(fork, shape, &plan_id)?;
     Ok(Some(RawPlan {
         title,
         nodes,
@@ -170,13 +175,13 @@ pub(super) fn read_plan(
     }))
 }
 
-/// One entry per row, None for a row whose own id is over the limit.
+/// Sort key and node of each row in index order, None for a row whose own id is over the limit.
 fn read_nodes(
     fork: &Reader<'_>,
     shape: &PlanShape,
     live: &str,
     plan_id: &str,
-) -> Result<Vec<Option<RawNode>>, ReadError> {
+) -> Result<Vec<Option<(i64, RawNode)>>, ReadError> {
     let thread = if shape.last_thread_id {
         "COALESCE(thread_id, last_thread_id)"
     } else {
@@ -187,34 +192,42 @@ fn read_nodes(
     } else {
         "verified_head_sha"
     };
+    let ([id, thread], too_long) = id_columns(["node_id".to_owned(), thread.to_owned()]);
     let sql = format!(
-        "SELECT {}, {}, {}, {}, {}, {} FROM fork_orch_plan_nodes
-         WHERE plan_id = ?1 AND {live} ORDER BY sort_key, node_id LIMIT {}",
-        id_sql("node_id"),
-        text_sql("title", TITLE_CHARS),
-        text_sql("kind", 32),
-        text_sql("status", 32),
-        id_sql(thread),
-        text_sql(sha, 65),
+        "SELECT {id}, {}, {}, {}, {thread}, {}, {too_long}, sort_key FROM fork_orch_plan_nodes
+         WHERE plan_id = ?1 AND {live} LIMIT {}",
+        window_sql("title", TITLE_BYTES),
+        word_sql("kind"),
+        word_sql("status"),
+        clip_sql(&format!("CAST({sha} AS TEXT)"), 65),
         MAX_READ_NODES + 1
     );
     let query = Query {
         name: "plan_nodes",
         sql: &sql,
     };
-    fork.rows(query, &[&plan_id], |row| {
+    let losses = Losses::default();
+    let rows = fork.rows(query, &[&plan_id], |row| {
+        losses.names(row, 6)?;
         let Some(id) = row.get::<_, Option<String>>(0)? else {
             return Ok(None);
         };
-        Ok(Some(RawNode {
+        let sort_key = match row.get_ref(7)? {
+            ValueRef::Integer(key) => key,
+            _ => i64::MAX,
+        };
+        let node = RawNode {
             id,
-            title: text(row, 1)?,
+            title: losses.title(row, 1)?.unwrap_or_default(),
             kind: text(row, 2)?,
             status: text(row, 3)?,
             thread: row.get(4)?,
             sha: row.get::<_, Option<String>>(5)?.filter(|sha| is_sha(sha)),
-        }))
-    })
+        };
+        Ok(Some((sort_key, node)))
+    })?;
+    losses.warn("plan_nodes");
+    Ok(rows)
 }
 
 /// One entry per row, None when the dependent's own id is over the limit.
@@ -255,29 +268,34 @@ fn read_edges(
 }
 
 fn read_decisions(fork: &Reader<'_>, plan_id: &str) -> Result<Vec<RawDecision>, ReadError> {
+    let ([id, node], too_long) = id_columns(["decision_id".to_owned(), "node_id".to_owned()]);
     let sql = format!(
-        "SELECT {}, {}, {}, status = 'resolved', {} FROM fork_orch_plan_decisions
+        "SELECT {id}, {node}, {}, status = 'resolved', {}, {too_long} FROM fork_orch_plan_decisions
          WHERE plan_id = ?1
          ORDER BY CAST(substr(decision_id, 2) AS INTEGER) DESC, decision_id LIMIT {}",
-        text_sql("decision_id", 32),
-        id_sql("node_id"),
-        text_sql("question", TEXT_CHARS),
-        text_sql("answer", TEXT_CHARS),
+        window_sql("question", TEXT_BYTES),
+        window_sql("answer", TEXT_BYTES),
         MAX_READ_DECISIONS + 1
     );
     let query = Query {
         name: "plan_decisions",
         sql: &sql,
     };
+    let losses = Losses::default();
     let mut decisions = fork.rows(query, &[&plan_id], |row| {
-        Ok(RawDecision {
-            id: text(row, 0)?,
+        losses.names(row, 5)?;
+        let Some(id) = row.get::<_, Option<String>>(0)? else {
+            return Ok(None);
+        };
+        Ok(Some(RawDecision {
+            id,
             node: row.get(1)?,
-            question: text(row, 2)?,
+            question: losses.text(row, 2, TEXT_BYTES)?.unwrap_or_default(),
             resolved: row.get(3)?,
-            answer: text(row, 4)?,
-        })
+            answer: losses.text(row, 4, TEXT_BYTES)?.unwrap_or_default(),
+        }))
     })?;
+    losses.warn("plan_decisions");
     if decisions.len() > MAX_READ_DECISIONS {
         decisions.truncate(MAX_READ_DECISIONS);
         tracing::warn!(
@@ -286,14 +304,15 @@ fn read_decisions(fork: &Reader<'_>, plan_id: &str) -> Result<Vec<RawDecision>, 
             kept = MAX_READ_DECISIONS
         );
     }
-    Ok(decisions)
+    Ok(decisions.into_iter().flatten().collect())
 }
 
+/// The findings in display order and how many the source has; open ones are read first.
 fn read_findings(
     fork: &Reader<'_>,
     shape: &PlanShape,
     plan_id: &str,
-) -> Result<Vec<RawFinding>, ReadError> {
+) -> Result<(Vec<RawFinding>, usize), ReadError> {
     let (node, join) = if shape.compacted_into {
         (
             "COALESCE(n.compacted_into, f.node_id)",
@@ -302,53 +321,96 @@ fn read_findings(
     } else {
         ("f.node_id", "")
     };
-    let sql = format!(
-        "SELECT {}, {}, {}, {}, {}, {} FROM fork_orch_plan_findings f {join}
-         WHERE f.plan_id = ?1
-         ORDER BY CASE f.status WHEN 'assigned' THEN 1 WHEN 'owner_deferred' THEN 2
-             WHEN 'verified_closed' THEN 3 ELSE 0 END,
-           f.severity, CAST(substr(f.finding_id, 2) AS INTEGER), f.finding_id LIMIT {}",
-        text_sql("f.severity", 32),
-        text_sql("f.summary", TITLE_CHARS),
-        id_sql(node),
-        text_sql("f.status", 32),
-        text_sql("f.deferred_by", 32),
-        text_sql("f.note", TEXT_CHARS),
-        MAX_READ_FINDINGS + 1
-    );
-    let query = Query {
-        name: "plan_findings",
-        sql: &sql,
+    let ([id, node, deferred_by], too_long) = id_columns([
+        "f.finding_id".to_owned(),
+        node.to_owned(),
+        "f.deferred_by".to_owned(),
+    ]);
+    let losses = Losses::default();
+    let mut rows = Vec::new();
+    let mut cut = false;
+    for settled in ["NOT IN", "IN"] {
+        let room = MAX_READ_FINDINGS - rows.len();
+        let sql = format!(
+            "SELECT {id}, {}, {}, {node}, {}, {deferred_by}, {}, {too_long},
+               CAST(substr(f.finding_id, 2) AS INTEGER) FROM fork_orch_plan_findings f {join}
+             WHERE f.plan_id = ?1 AND f.status {settled} ('owner_deferred', 'verified_closed')
+             ORDER BY f.finding_id LIMIT {}",
+            word_sql("f.severity"),
+            window_sql("f.summary", TITLE_BYTES),
+            word_sql("f.status"),
+            window_sql("f.note", TEXT_BYTES),
+            room + 1
+        );
+        let query = Query {
+            name: "plan_findings",
+            sql: &sql,
+        };
+        let mut found = fork.rows(query, &[&plan_id], |row| {
+            losses.names(row, 7)?;
+            let Some(id) = row.get::<_, Option<String>>(0)? else {
+                return Ok(None);
+            };
+            let finding = RawFinding {
+                severity: text(row, 1)?,
+                summary: losses.text(row, 2, TITLE_BYTES)?.unwrap_or_default(),
+                node: row.get(3)?,
+                status: text(row, 4)?,
+                deferred_by: row.get(5)?,
+                note: losses.text(row, 6, TEXT_BYTES)?.unwrap_or_default(),
+            };
+            let group = match finding.status.as_str() {
+                "assigned" => 1,
+                "owner_deferred" => 2,
+                "verified_closed" => 3,
+                _ => 0,
+            };
+            let number: i64 = row.get(8)?;
+            Ok(Some((
+                (group, finding.severity.clone(), number, id),
+                finding,
+            )))
+        })?;
+        cut |= found.len() > room;
+        found.truncate(room);
+        rows.append(&mut found);
+    }
+    losses.warn("plan_findings");
+    let found = if cut {
+        count(fork, "fork_orch_plan_findings", "1", plan_id)?
+    } else {
+        rows.len()
     };
-    fork.rows(query, &[&plan_id], |row| {
-        Ok(RawFinding {
-            severity: text(row, 0)?,
-            summary: text(row, 1)?,
-            node: row.get(2)?,
-            status: text(row, 3)?,
-            deferred_by: row.get(4)?,
-            note: text(row, 5)?,
-        })
-    })
+    let mut keyed: Vec<_> = rows.into_iter().flatten().collect();
+    keyed.sort_by(|(a, _), (b, _)| a.cmp(b));
+    Ok((
+        keyed.into_iter().map(|(_, finding)| finding).collect(),
+        found,
+    ))
 }
 
+/// Past the counting limit this is a lower bound, which is logged.
 fn count(
     fork: &Reader<'_>,
     table: &'static str,
     filter: &str,
     plan_id: &str,
 ) -> Result<usize, ReadError> {
-    let sql = format!("SELECT count(*) FROM {table} WHERE plan_id = ?1 AND {filter}");
-    let query = Query {
-        name: "plan_count",
-        sql: &sql,
-    };
-    let rows: Option<i64> = fork.one(query, &[&plan_id], |row| row.get(0))?;
-    Ok(rows.map_or(0, |rows| usize::try_from(rows).unwrap_or(usize::MAX)))
+    let from = format!("FROM {table} WHERE plan_id = ?1 AND {filter}");
+    let count = count_rows(fork, "plan_count", &from, &[&plan_id])?;
+    if count.more {
+        tracing::warn!(
+            reason = "umcode_plan_not_counted",
+            table,
+            more_than = count.rows
+        );
+    }
+    Ok(count.rows + usize::from(count.more))
 }
 
-fn text_sql(value: &str, chars: usize) -> String {
-    format!("substr(CAST({value} AS TEXT), 1, {chars})")
+/// A word of a closed set; a longer one is cut and then unknown.
+fn word_sql(column: &str) -> String {
+    clip_sql(&format!("CAST({column} AS TEXT)"), 32)
 }
 
 fn text(row: &Row<'_>, index: usize) -> rusqlite::Result<String> {

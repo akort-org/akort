@@ -4,6 +4,7 @@ use rusqlite::Connection;
 use serde_json::{Value, json};
 
 use super::*;
+use crate::import::snapshots::MAX_RECORD_BYTES;
 use crate::import::t3::raw::Relation;
 use crate::import::t3::roles::RoleSource;
 use crate::import::t3::tests::logs::logged;
@@ -187,13 +188,14 @@ fn a_cut_transcript_is_prompt_then_newest_messages_then_note() {
 fn message_reads_use_the_thread_index_without_a_sort_and_stay_off_the_budget() {
     let conn = db();
     add_message(&conn, "m", "1", "user", false, "hi");
-    let sources = message_sources(&Schema::load(&conn).unwrap());
+    let sources = message_sources(&Schema::load(&conn).unwrap(), 9);
     let indexes = ["messages_thread_created_idx", "messages_thread_created_id"];
     assert_eq!(sources.len(), indexes.len());
     for (source, index) in sources.iter().zip(indexes) {
-        for sql in [&source.count, &source.newest] {
+        let counted = format!("SELECT 1 {}", source.from);
+        for sql in [&counted, &source.newest] {
             let mut plan = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
-            let args = [&"child" as &dyn rusqlite::ToSql, &3, &9];
+            let args = [&"child" as &dyn rusqlite::ToSql, &3];
             let details: Vec<String> = plan
                 .query_map(&args[..plan.parameter_count()], |row| row.get("detail"))
                 .unwrap()
@@ -234,6 +236,16 @@ fn message_reads_use_the_thread_index_without_a_sort_and_stay_off_the_budget() {
         &ROOMY,
     );
     assert!(refused.is_err());
+}
+
+#[test]
+fn an_uncounted_rest_is_never_given_as_an_exact_number() {
+    let conn = db();
+    conn.execute_batch("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 10050)
+        INSERT INTO projection_thread_messages (message_id, thread_id, role, text, is_streaming, created_at, updated_at)
+        SELECT i, 'child', 'user', 'q', 0, '1', '1' FROM n").unwrap();
+    let agent = load(&conn, Some(thread("child")), None, ROOMY);
+    assert!(note_of(&agent).ends_with("More than 9960 earlier messages not imported."));
 }
 
 #[test]

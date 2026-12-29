@@ -39,7 +39,7 @@ use super::source::SourceKind;
 use super::worktree_collapse::collapse_t3_projects;
 use crate::error::{Rejection, invalid};
 
-const TABLES: [&str; 12] = [
+const TABLES: [&str; 13] = [
     "projection_projects",
     "projection_threads",
     "orchestration_v2_projection_threads",
@@ -50,6 +50,7 @@ const TABLES: [&str; 12] = [
     "projection_thread_messages",
     "projection_thread_sessions",
     "provider_session_runtime",
+    "projection_thread_pull_requests",
     "projection_turns",
     "orchestration_v2_projection_runs",
 ];

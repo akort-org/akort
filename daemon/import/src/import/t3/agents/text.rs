@@ -3,16 +3,13 @@
 
 use akort_host_fs::discovery::is_raw_project_key_title;
 
-use crate::import::snapshots::{
-    MAX_TITLE_BYTES, MigrationTurn, clip_clean, scrub_title, scrubbed_turn,
-};
-use crate::import::source::{clip, scrub_session_text};
+use crate::import::snapshots::{MAX_TITLE_BYTES, MigrationTurn, clip_clean, scrub_title};
+use crate::import::source::scrub_session_text;
 use crate::import::t3::raw::{RawSub, RawThread, SourceStatus};
 use crate::import::t3::roles::Role;
+use crate::import::t3::threads::bounds::{TITLE_BYTES, excerpt, shown};
 use crate::import::umcode::SYSTEM_ROLE;
 
-/// Below the 512 characters a listed title may have, so a title cut there is seen as cut.
-pub(super) const TITLE_WINDOW_BYTES: usize = 511;
 const MAX_WORKTREE_BYTES: usize = 1024;
 const UNTITLED: &str = "Subagent";
 
@@ -33,54 +30,10 @@ pub(super) struct Messages {
     pub turns: Vec<(MigrationTurn, bool)>,
     pub total: usize,
     pub earlier: usize,
+    /// The table holds more than `total`, so `earlier` is only a lower bound.
+    pub more: bool,
     pub shortened: usize,
     pub unreadable: usize,
-}
-
-struct Excerpt {
-    text: String,
-    cut: bool,
-    /// False when the cut may have split a secret, which would hide it from the scrubber.
-    whole_words: bool,
-}
-
-fn excerpt(bytes: &[u8], limit: usize) -> Excerpt {
-    let Some(next) = bytes.get(limit) else {
-        return Excerpt {
-            text: String::from_utf8_lossy(bytes).into_owned(),
-            cut: false,
-            whole_words: true,
-        };
-    };
-    let mut head = &bytes[..limit];
-    let mut whole_words = true;
-    if !next.is_ascii_whitespace() {
-        match head.iter().rposition(u8::is_ascii_whitespace) {
-            Some(end) => head = &head[..end],
-            None => whole_words = false,
-        }
-    }
-    Excerpt {
-        text: String::from_utf8_lossy(head).into_owned(),
-        cut: true,
-        whole_words,
-    }
-}
-
-/// A scrubbed turn of at most `limit` bytes, and whether its text was shortened.
-pub(super) fn bounded_turn(
-    role: &str,
-    bytes: &[u8],
-    at: Option<String>,
-    limit: usize,
-) -> (Option<MigrationTurn>, bool) {
-    let part = excerpt(bytes, limit);
-    let turn = scrubbed_turn(role, &part.text, at).map(|turn| MigrationTurn {
-        text: clip(turn.text, limit),
-        fully_scrubbed: turn.fully_scrubbed && part.whole_words,
-        ..turn
-    });
-    (turn, part.cut)
 }
 
 pub(super) fn non_blank(value: Option<String>) -> Option<String> {
@@ -99,7 +52,7 @@ pub(super) fn title(
         sub.and_then(|sub| sub.child_thread.as_deref()),
     ];
     let usable = |raw: &[u8]| {
-        let part = excerpt(raw, TITLE_WINDOW_BYTES);
+        let part = excerpt(raw, TITLE_BYTES);
         let raw = part.text.trim();
         let is_id = is_raw_project_key_title(raw, None) || ids.contains(&Some(raw));
         if is_id || !part.whole_words {
@@ -158,7 +111,7 @@ pub(super) fn note(
         None => "Status there: unknown, no subagent record was found.".to_owned(),
     });
     if let Some(slug) = &role.slug {
-        parts.push(format!("Role: {}.", scrubbed_part(slug, MAX_TITLE_BYTES)));
+        parts.push(format!("Role: {}.", shown(slug, MAX_TITLE_BYTES)));
     }
     if role.unread {
         parts.push("Its role could not be read.".to_owned());
@@ -167,7 +120,7 @@ pub(super) fn note(
         .and_then(|thread| thread.worktree.as_deref())
         .filter(|path| !path.trim().is_empty())
     {
-        let path = scrubbed_part(path, MAX_WORKTREE_BYTES);
+        let path = shown(path, MAX_WORKTREE_BYTES);
         parts.push(format!("Worktree: {path}."));
     }
     if let (None, Some(sub)) = (thread, sub) {
@@ -182,8 +135,15 @@ pub(super) fn note(
     if text.unread {
         parts.push("Its prompt and result could not be read.".to_owned());
     }
+    let mut earlier = messages.earlier;
+    if messages.more {
+        parts.push(format!(
+            "More than {earlier} earlier messages not imported."
+        ));
+        earlier = 0;
+    }
     for (count, noun, what) in [
-        (messages.earlier, "earlier message", "not imported"),
+        (earlier, "earlier message", "not imported"),
         (messages.unreadable, "message", "could not be read"),
         (messages.shortened, "long text", "shortened"),
     ] {
@@ -198,15 +158,5 @@ pub(super) fn note(
         text: scrubbed.text,
         fully_scrubbed: scrubbed.fully_scrubbed,
         created_at: None,
-    }
-}
-
-/// Scrubbed on its own, so one bad value does not cost the whole note.
-fn scrubbed_part(raw: &str, limit: usize) -> String {
-    let scrubbed = scrub_session_text(raw);
-    if scrubbed.fully_scrubbed {
-        clip_clean(&scrubbed.text, limit)
-    } else {
-        "[redacted]".to_owned()
     }
 }

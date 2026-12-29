@@ -13,6 +13,7 @@ use rusqlite::Row;
 use super::raw::{RawGroup, RawSub, RawThread, Relation, SourceStatus};
 use super::reader::{Query, ReadError, Reader, warn_ids_too_long};
 use super::schema::Schema;
+use super::threads::bounds::{Losses, TITLE_BYTES, whole_sql, window_sql};
 use super::threads::sql::{
     V2_THREADS, clip_sql, column, id_columns, payload_text, relation_sql, unset_sql, warn_capped,
 };
@@ -20,6 +21,8 @@ use super::threads::sql::{
 const SUBAGENTS: &str = "orchestration_v2_projection_subagents";
 const MAX_GROUP_THREADS: usize = 5_000;
 const MAX_THREAD_SUBS: usize = 2_000;
+const WORKTREE_BYTES: usize = 1_024;
+const TIME_BYTES: usize = 64;
 
 /// Reads groups for one scan; forks of one root share a single read.
 pub(super) struct Groups<'r> {
@@ -47,6 +50,7 @@ impl<'r> Groups<'r> {
         let mut walk = Walk::new(self.main, self.schema, RawGroup::default());
         let found = walk.fetch(id, None)?;
         warn_ids_too_long("group_thread", walk.long_threads);
+        walk.losses.warn("group_thread");
         Ok(found.map(|(thread, root)| {
             let root = root.unwrap_or_else(|| thread.id.clone());
             (thread, root)
@@ -97,6 +101,7 @@ struct Walk<'r> {
     dropped_subs: usize,
     long_threads: usize,
     long_subs: usize,
+    losses: Losses,
 }
 
 impl<'r> Walk<'r> {
@@ -112,6 +117,7 @@ impl<'r> Walk<'r> {
             dropped_subs: 0,
             long_threads: 0,
             long_subs: 0,
+            losses: Losses::default(),
         }
     }
 
@@ -129,9 +135,9 @@ impl<'r> Walk<'r> {
             name: "group_threads",
             sql: &sql,
         };
-        let mut rows = self
-            .main
-            .rows(query, &[&group_root], |row| thread_row(row, None))?;
+        let mut rows = self.main.rows(query, &[&group_root], |row| {
+            thread_row(row, None, &self.losses)
+        })?;
         self.group_cut = rows.len() > MAX_GROUP_THREADS;
         rows.truncate(MAX_GROUP_THREADS);
         for row in rows {
@@ -190,7 +196,7 @@ impl<'r> Walk<'r> {
         };
         let row = self
             .main
-            .one(query, &[&id], |row| thread_row(row, named_by))?;
+            .one(query, &[&id], |row| thread_row(row, named_by, &self.losses))?;
         self.long_threads += usize::from(matches!(row, Some(None)));
         Ok(row.flatten())
     }
@@ -203,13 +209,13 @@ impl<'r> Walk<'r> {
             "subagent_id".to_owned(),
             column(self.schema, SUBAGENTS, "child_thread_id"),
         ]);
-        let text = |name: &str| clip_sql(&self.schema.text(SUBAGENTS, name), 64);
+        let time = |name: &str| whole_sql(&column(self.schema, SUBAGENTS, name), TIME_BYTES);
         let sql = format!(
             "SELECT {too_long}, {id}, {child}, {status}, {started}, {updated}
              FROM {SUBAGENTS} WHERE thread_id = ?1 ORDER BY {order}subagent_id LIMIT {limit}",
-            status = text("status"),
-            started = text("started_at"),
-            updated = text("updated_at"),
+            status = clip_sql(&self.schema.text(SUBAGENTS, "status"), 64),
+            started = time("started_at"),
+            updated = time("updated_at"),
             order = if self.schema.has(SUBAGENTS, "started_at") {
                 "started_at, "
             } else {
@@ -263,6 +269,7 @@ impl<'r> Walk<'r> {
         }
         warn_ids_too_long("group_threads", self.long_threads);
         warn_ids_too_long("thread_subagents", self.long_subs);
+        self.losses.warn("group_threads");
         self.group
     }
 }
@@ -277,22 +284,24 @@ fn thread_columns(schema: &Schema) -> String {
         payload_text("$.modelSelection.instanceId"),
         payload_text("$.lineage.rootThreadId"),
     ]);
+    let ([model], long_model) = id_columns([payload_text("$.modelSelection.model")]);
     [
         too_long,
         id,
-        clip_sql(&schema.text(T, "title"), 512),
+        window_sql(&column(schema, T, "title"), TITLE_BYTES),
         provider_thread,
-        clip_sql(&schema.text(T, "updated_at"), 64),
+        whole_sql(&column(schema, T, "updated_at"), TIME_BYTES),
         format!("NOT {}", unset_sql(&column(schema, T, "deleted_at"))),
         relation_sql(),
         parent,
-        clip_sql(&payload_text("$.worktreePath"), 1024),
-        clip_sql(&payload_text("$.modelSelection.model"), 256),
+        window_sql(&payload_text("$.worktreePath"), WORKTREE_BYTES),
+        model,
         instance,
         "CASE WHEN json_valid(payload_json) THEN json_array_length(payload_json, '$.pullRequests') > 0
            OR (json_type(payload_json, '$.pullRequests') IS NULL AND json_type(payload_json, '$.linkedPullRequest') = 'object') END"
             .to_owned(),
         root,
+        long_model,
     ]
     .join(", ")
 }
@@ -301,10 +310,12 @@ fn thread_columns(schema: &Schema) -> String {
 fn thread_row(
     row: &Row<'_>,
     named_by: Option<&str>,
+    losses: &Losses,
 ) -> rusqlite::Result<Option<(RawThread, Option<String>)>> {
     if row.get::<_, bool>(0)? {
         return Ok(None);
     }
+    losses.names(row, 13)?;
     let mut parent: Option<String> = row.get(7)?;
     let relation = match row.get::<_, Option<String>>(6)?.as_deref() {
         Some("fork") => Relation::Fork,
@@ -319,13 +330,13 @@ fn thread_row(
     };
     let thread = RawThread {
         id: row.get(1)?,
-        title: row.get::<_, Option<String>>(2)?.unwrap_or_default(),
+        title: losses.title(row, 2)?.unwrap_or_default(),
         provider_thread: row.get(3)?,
         updated_at: row.get::<_, Option<String>>(4)?.unwrap_or_default(),
         deleted: row.get(5)?,
         relation,
         parent,
-        worktree: row.get(8)?,
+        worktree: losses.text(row, 8, WORKTREE_BYTES)?,
         model: row.get(9)?,
         instance: row.get(10)?,
         has_pr_links: row.get::<_, Option<bool>>(11)?.unwrap_or(false),

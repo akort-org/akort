@@ -130,7 +130,9 @@ fn t3_preview_and_commit_loader_handle_malformed_and_bounded_turns() {
     assert_eq!(loaded["thread:ok"].turns[0].text, "fine");
     assert_eq!(loaded["thread:sys"].turns.len(), 1);
     assert_eq!(loaded["thread:sys"].turns[0].text, "kept");
-    assert!(loaded["thread:bad"].turns.is_empty());
+    let bad = &loaded["thread:bad"].turns;
+    assert_eq!((bad.len(), bad[0].role.as_str()), (1, "system"));
+    assert_eq!(bad[0].text, "1 message could not be read, so not imported.");
 }
 
 #[test]

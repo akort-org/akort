@@ -6,16 +6,17 @@
 mod tests;
 mod text;
 
-use self::text::{
-    Messages, SubText, TITLE_WINDOW_BYTES, bounded_turn, non_blank, note, status_suffix, title,
-};
+use self::text::{Messages, SubText, non_blank, note, status_suffix, title};
 use super::provider::{ResolvedProvider, resolve_provider_info};
 use super::raw::{AgentSource, KeptAgent, RawGroup, RawSub, RawThread, SourceStatus, TurnShare};
-use super::reader::{Query, Reader, messages_unreadable};
+use super::reader::{Query, Reader, warn_ids_too_long};
 use super::roles::{Role, Roles};
 use super::schema::Schema;
+use super::threads::bounds::{TITLE_BYTES, window_sql};
+use super::threads::sql::{id_columns, payload_text};
+use super::turns::{Message, MessageSource, bounded_turn, message_sources};
 use crate::error::{Rejection, invalid};
-use crate::import::snapshots::{MAX_RECORD_BYTES, MigrationTurn};
+use crate::import::snapshots::MigrationTurn;
 use crate::import::umcode::LoadedAgent;
 
 const SUBAGENTS: &str = "orchestration_v2_projection_subagents";
@@ -73,6 +74,8 @@ fn resolve(
 struct Totals {
     messages_found: usize,
     messages_kept: usize,
+    /// Some thread has more messages than were counted.
+    more: bool,
     shortened: usize,
     unreadable: usize,
     texts_unread: usize,
@@ -90,11 +93,12 @@ impl Totals {
     }
 
     fn warn(&self) {
-        if self.messages_kept < self.messages_found || self.shortened > 0 {
+        if self.messages_kept < self.messages_found || self.more || self.shortened > 0 {
             tracing::warn!(
                 reason = "umcode_child_turns_capped",
                 found = self.messages_found,
                 kept = self.messages_kept,
+                found_is_minimum = self.more,
                 shortened = self.shortened,
                 unreadable = self.unreadable
             );
@@ -155,7 +159,7 @@ impl Loader<'_> {
         let title = title(&text, thread, sub, status_suffix(status));
 
         let mut prompt = None;
-        if messages.earlier > 0 || messages.turns.is_empty() {
+        if messages.earlier > 0 || messages.more || messages.turns.is_empty() {
             let started = sub.and_then(|sub| sub.started_at.clone());
             prompt = self.text_turn("user", text.prompt.as_deref(), started);
         }
@@ -175,6 +179,7 @@ impl Loader<'_> {
         messages.shortened = texts.iter().filter(|(_, cut)| *cut).count();
         totals.messages_found += messages.total;
         totals.messages_kept += messages.total - messages.earlier - messages.unreadable;
+        totals.more |= messages.more;
         totals.shortened += messages.shortened;
         totals.unreadable += messages.unreadable;
         totals.texts_unread += usize::from(text.unread);
@@ -210,26 +215,24 @@ impl Loader<'_> {
         {
             return unread;
         }
+        let ([model], long_model) = id_columns([payload_text("$.model")]);
         let sql = format!(
-            "SELECT {prompt}, {result}, {title},
-                    CASE WHEN json_valid(payload_json)
-                         THEN substr(CAST(json_extract(payload_json, '$.model') AS TEXT), 1, 256) END,
+            "SELECT {prompt}, {result}, {title}, {model},
                     CASE WHEN json_valid(payload_json)
                          THEN COALESCE(json_type(payload_json, '$.remoteChild'), 'null') <> 'null'
                          ELSE 0 END,
-                    NOT COALESCE(json_valid(payload_json), 0)
+                    NOT COALESCE(json_valid(payload_json), 0), {long_model}
              FROM {SUBAGENTS} WHERE subagent_id = ?1",
-            prompt = json_text_sql("prompt", "?2"),
-            result = json_text_sql("result", "?2"),
-            title = json_text_sql("title", "?3"),
+            prompt = window_sql(&payload_text("$.prompt"), self.turn_cap),
+            result = window_sql(&payload_text("$.result"), self.turn_cap),
+            title = window_sql(&payload_text("$.title"), TITLE_BYTES),
         );
         let query = Query {
             name: "subagent_text",
             sql: &sql,
         };
-        let args: [&dyn rusqlite::ToSql; 3] =
-            [&sub.id, &window(self.turn_cap), &window(TITLE_WINDOW_BYTES)];
-        let read = self.main.content_one(query, &args, |row| {
+        let read = self.main.content_one(query, &[&sub.id], |row| {
+            warn_ids_too_long("subagent_text", usize::from(row.get::<_, bool>(6)?));
             Ok(SubText {
                 prompt: row.get(0)?,
                 result: row.get(1)?,
@@ -245,25 +248,18 @@ impl Loader<'_> {
 
     /// The newest messages within the share, from the first table that has any.
     fn messages(&self, thread_id: &str) -> Result<Messages, Rejection> {
-        for source in message_sources(self.schema) {
-            let count = Query {
-                name: source.name,
-                sql: &source.count,
-            };
-            let total: i64 = self
-                .main
-                .content_one(count, &[&thread_id], |row| row.get(0))
-                .map_err(messages_unreadable)?
-                .unwrap_or(0);
-            if total > 0 {
-                let total = usize::try_from(total).unwrap_or(usize::MAX);
-                return self.newest(&source, thread_id, total);
+        for source in message_sources(self.schema, self.turn_cap) {
+            let total = source.count(self.main, thread_id)?;
+            if total.rows > 0 {
+                let mut messages = self.newest(&source, thread_id, total.rows)?;
+                messages.more = total.more;
+                return Ok(messages);
             }
         }
         Ok(Messages::default())
     }
 
-    /// Copies a row out of SQLite only while the share has room.
+    /// Keeps messages, newest first, until the first one that does not fit in the share.
     fn newest(
         &self,
         source: &MessageSource,
@@ -274,45 +270,25 @@ impl Loader<'_> {
             total,
             ..Default::default()
         };
-        let query = Query {
-            name: source.name,
-            sql: &source.newest,
-        };
         let mut left = self.share.bytes;
         let mut visited = 0;
         let mut full = false;
-        let limit = i64::try_from(self.share.turns).unwrap_or(i64::MAX);
-        self.main
-            .content_rows(
-                query,
-                &[&thread_id, &limit, &window(self.turn_cap)],
-                |row| {
-                    if full {
-                        return Ok(());
-                    }
-                    let Some(bytes) = row.get::<_, Option<Vec<u8>>>(2)? else {
-                        visited += 1;
-                        out.unreadable += 1;
-                        return Ok(());
-                    };
-                    let (turn, cut) = bounded_turn(
-                        &row.get::<_, String>(0)?,
-                        &bytes,
-                        row.get(1)?,
-                        self.turn_cap,
-                    );
-                    let size = turn.as_ref().map_or(0, |turn| turn.text.len());
-                    if size > left {
-                        full = true;
-                        return Ok(());
-                    }
-                    left -= size;
-                    visited += 1;
-                    out.turns.extend(turn.map(|turn| (turn, cut)));
-                    Ok(())
-                },
-            )
-            .map_err(messages_unreadable)?;
+        source.each_newest(self.main, thread_id, self.share.turns, |message| {
+            match message {
+                _ if full => return,
+                Message::Turn(turn, _) if turn.text.len() > left => {
+                    full = true;
+                    return;
+                }
+                Message::Turn(turn, cut) => {
+                    left -= turn.text.len();
+                    out.turns.push((turn, cut));
+                }
+                Message::Blank => {}
+                Message::Unreadable => out.unreadable += 1,
+            }
+            visited += 1;
+        })?;
         out.turns.reverse();
         out.earlier = total.saturating_sub(visited);
         Ok(out)
@@ -342,84 +318,4 @@ impl Loader<'_> {
         messages.turns.drain(..dropped);
         messages.earlier += dropped;
     }
-}
-
-/// Count and newest-first statements of one message table, with the filter and order of `load_one_thread`.
-struct MessageSource {
-    name: &'static str,
-    count: String,
-    newest: String,
-}
-
-fn message_sources(schema: &Schema) -> Vec<MessageSource> {
-    let v2_text = format!(
-        "CASE WHEN length(CAST(payload_json AS BLOB)) <= {MAX_RECORD_BYTES} THEN
-           CASE WHEN json_valid(payload_json) THEN COALESCE({}, x'') END END",
-        json_text_sql("text", "?3")
-    );
-    [
-        (
-            "child_messages_v2",
-            "orchestration_v2_projection_messages",
-            "payload_json",
-            "streaming",
-            v2_text.as_str(),
-        ),
-        (
-            "child_messages_v1",
-            "projection_thread_messages",
-            "text",
-            "is_streaming",
-            "substr(CAST(text AS BLOB), 1, ?3)",
-        ),
-    ]
-    .into_iter()
-    .filter(|(_, table, body, ..)| {
-        ["thread_id", "role", body]
-            .iter()
-            .all(|column| schema.has(table, column))
-    })
-    .map(|(name, table, _, streaming, text)| {
-        let settled = if schema.has(table, streaming) {
-            format!(" AND COALESCE({streaming}, 0) = 0")
-        } else {
-            String::new()
-        };
-        let from = format!(
-            "FROM {table} WHERE thread_id = ?1 AND lower(role) IN ('user', 'assistant'){settled}"
-        );
-        let tie_break = if schema.has(table, "message_id") {
-            "message_id DESC"
-        } else {
-            "rowid DESC"
-        };
-        let by_time = if schema.has(table, "created_at") {
-            "created_at DESC, "
-        } else {
-            ""
-        };
-        MessageSource {
-            name,
-            count: format!("SELECT COUNT(*) {from}"),
-            newest: format!(
-                "SELECT lower(role), {created}, {text} {from} ORDER BY {by_time}{tie_break} LIMIT ?2",
-                created = schema.text(table, "created_at"),
-            ),
-        }
-    })
-    .collect()
-}
-
-/// One byte over the limit, so a cut text can be told from one that just fits.
-fn window(limit: usize) -> i64 {
-    i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX)
-}
-
-/// The first `limit` bytes of a JSON string field; NULL when it is not a string.
-fn json_text_sql(field: &str, limit: &str) -> String {
-    format!(
-        "CASE WHEN json_valid(payload_json) THEN
-           CASE WHEN json_type(payload_json, '$.{field}') = 'text'
-                THEN substr(CAST(json_extract(payload_json, '$.{field}') AS BLOB), 1, {limit}) END END"
-    )
 }

@@ -159,6 +159,49 @@ fn the_single_link_counts_only_when_the_list_is_absent() {
 }
 
 #[test]
+fn a_legacy_self_hosted_link_keeps_its_port_and_no_default_one() {
+    for (url, host) in [
+        (
+            "https://git.example.com:3000/o/r/pulls/7",
+            "git.example.com:3000",
+        ),
+        ("https://Git.example.com:443/o/r/pulls/7", "git.example.com"),
+        ("http://git.example.com:80/o/r/pulls/7", "git.example.com"),
+        (
+            "https://gitlab.example.com:8443/o/r/-/merge_requests/7",
+            "gitlab.example.com",
+        ),
+        (
+            "https://azure.example.com:8443/c/_git/r/pullrequest/7",
+            "azure.example.com:8443",
+        ),
+    ] {
+        let conn = db();
+        let linked = json!({"repository": "o/r", "number": 7, "url": url});
+        add_v2(
+            &conn,
+            "t",
+            &json!({ "linkedPullRequest": linked }).to_string(),
+        );
+        let (links, _) = read(&conn, &[("t", AgentSlot::Root)]);
+        assert_eq!(names(&links), [format!("{host} {host}/o/r#7")]);
+    }
+}
+
+#[test]
+fn a_database_without_the_v1_link_table_reads_no_links_and_logs_no_error() {
+    let conn = db();
+    conn.execute_batch("DROP TABLE projection_thread_pull_requests")
+        .unwrap();
+    let (links, log) = read(
+        &conn,
+        &[("old", AgentSlot::Root), ("older", AgentSlot::Root)],
+    );
+    assert!(links.prs.is_empty());
+    assert_eq!(log, "");
+}
+
+#[test]
 fn duplicates_ignore_case_and_the_first_agent_wins_over_the_root() {
     let conn = db();
     let list = |links: &[Value]| json!({ "pullRequests": links }).to_string();
@@ -323,7 +366,7 @@ fn malformed_or_oversized_payloads_are_warned_about_and_do_not_stop_the_read() {
     add_v2(&conn, "broken", "{");
     add_v2(&conn, "object", "{\"pullRequests\":{}}");
     let huge =
-        json!({"pullRequests": [link("github.com", "o/r", 1)], "x": "x".repeat(MAX_PAYLOAD_CHARS)});
+        json!({"pullRequests": [link("github.com", "o/r", 1)], "x": "x".repeat(MAX_PAYLOAD_BYTES)});
     add_v2(&conn, "huge", &huge.to_string());
     let odd = with(link("github.com", "o/r", 2), "snapshot", json!([1]));
     add_v2(&conn, "good", &json!({ "pullRequests": [odd] }).to_string());

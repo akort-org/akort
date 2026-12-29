@@ -3,8 +3,9 @@
 
 use serde_json::Value;
 
-use super::reader::{Query, ReadError, Reader};
+use super::reader::{Query, ReadError, Reader, warn_ids_too_long};
 use super::schema::Schema;
+use super::threads::sql::{id_columns, json_text};
 use crate::error::{Rejection, invalid};
 use crate::import::snapshots::non_empty_str;
 
@@ -29,11 +30,65 @@ pub(super) struct ResolvedProvider {
     pub(super) native_session_id: Option<String>,
 }
 
-/// A refused lookup leaves the provider of that thread empty; the reader has already warned.
-fn optional<T>(read: Result<Option<T>, ReadError>) -> Result<Option<T>, Rejection> {
+impl ResolvedProvider {
+    /// Fills what is still missing with the first value of each list.
+    fn fill<const P: usize, const M: usize, const S: usize>(
+        &mut self,
+        provider: [Option<String>; P],
+        model: [Option<String>; M],
+        session: [Option<String>; S],
+    ) {
+        let first = |known: &mut Option<String>, found: &mut dyn Iterator<Item = String>| {
+            if known.is_none() {
+                *known = found.next();
+            }
+        };
+        first(&mut self.provider, &mut provider.into_iter().flatten());
+        first(&mut self.model, &mut model.into_iter().flatten());
+        first(
+            &mut self.native_session_id,
+            &mut session.into_iter().flatten(),
+        );
+    }
+}
+
+/// A trimmed name, or None when it is blank.
+pub(super) fn name(text: Option<String>) -> Option<String> {
+    text.map(|text| text.trim().to_owned())
+        .filter(|text| !text.is_empty())
+}
+
+/// The names in the first row of `from`; one over the id limit is counted and left out, never cut.
+fn names<const N: usize>(
+    reader: &Reader<'_>,
+    query: &'static str,
+    columns: [String; N],
+    from: &str,
+    key: &str,
+) -> Result<[Option<String>; N], Rejection> {
+    let (columns, too_long) = id_columns(columns);
+    let sql = format!("SELECT {too_long}, {} {from} LIMIT 1", columns.join(", "));
+    let read = reader.one(
+        Query {
+            name: query,
+            sql: &sql,
+        },
+        &[&key],
+        |row| {
+            let mut values = [const { None }; N];
+            for (index, value) in values.iter_mut().enumerate() {
+                *value = name(row.get(index + 1)?);
+            }
+            Ok((row.get::<_, bool>(0)?, values))
+        },
+    );
     match read {
-        Ok(found) => Ok(found),
-        Err(ReadError::NoIndex(_) | ReadError::Budget) => Ok(None),
+        Ok(Some((too_long, values))) => {
+            warn_ids_too_long(query, usize::from(too_long));
+            Ok(values)
+        }
+        // The reader has already warned about a refused lookup; the thread stays without provider.
+        Ok(None) | Err(ReadError::NoIndex(_) | ReadError::Budget) => Ok([const { None }; N]),
         Err(ReadError::Sql) => Err(invalid()),
     }
 }
@@ -46,170 +101,89 @@ pub(super) fn resolve_provider_info(
 ) -> Result<ResolvedProvider, Rejection> {
     let mut info = ResolvedProvider::default();
 
-    if let Some(pt_id) = active_provider_thread_id
-        && !pt_id.is_empty()
-        && schema.has(
-            "orchestration_v2_projection_provider_threads",
-            "provider_thread_id",
-        )
+    const THREADS: &str = "orchestration_v2_projection_provider_threads";
+    if let Some(id) = active_provider_thread_id.filter(|id| !id.is_empty())
+        && schema.has(THREADS, "provider_thread_id")
     {
-        const T: &str = "orchestration_v2_projection_provider_threads";
-        let query = format!(
-            "SELECT {driver}, {inst}, {prov}, {payload}
-                 FROM \"{T}\" WHERE provider_thread_id = ?1 LIMIT 1",
-            driver = schema.text(T, "driver"),
-            inst = schema.text(T, "provider_instance_id"),
-            prov = schema.text(T, "provider"),
-            payload = schema.text(T, "payload_json"),
-        );
-        if let Some((driver, inst, prov, payload)) = optional(reader.one(
-            Query {
-                name: "provider_thread",
-                sql: &query,
-            },
-            &[&pt_id],
-            |row| {
-                Ok((
-                    row.get::<_, Option<String>>(0)?,
-                    row.get::<_, Option<String>>(1)?,
-                    row.get::<_, Option<String>>(2)?,
-                    row.get::<_, Option<String>>(3)?,
-                ))
-            },
-        ))? {
-            info.provider = driver.or(prov).or(inst).filter(|s| !s.trim().is_empty());
-            if let Some(payload) = payload
-                && let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(&payload)
-            {
-                info.native_session_id = obj
-                    .get("nativeThreadRef")
-                    .and_then(|r| non_empty_str(r.get("nativeId")))
-                    .or_else(|| non_empty_str(obj.get("nativeSessionId")))
-                    .map(str::to_owned);
-                if info.model.is_none() {
-                    info.model = non_empty_str(obj.get("model")).map(str::to_owned);
-                }
-            }
-        }
+        let payload = schema.text(THREADS, "payload_json");
+        let [driver, provider, instance, model, native, session] = names(
+            reader,
+            "provider_thread",
+            [
+                schema.text(THREADS, "driver"),
+                schema.text(THREADS, "provider"),
+                schema.text(THREADS, "provider_instance_id"),
+                json_text(&payload, "$.model"),
+                json_text(&payload, "$.nativeThreadRef.nativeId"),
+                json_text(&payload, "$.nativeSessionId"),
+            ],
+            &format!("FROM \"{THREADS}\" WHERE provider_thread_id = ?1"),
+            id,
+        )?;
+        info.fill([driver, provider, instance], [model], [native, session]);
     }
 
+    const SESSIONS: &str = "orchestration_v2_projection_provider_sessions";
     if (info.provider.is_none() || info.model.is_none() || info.native_session_id.is_none())
-        && schema.has("orchestration_v2_projection_provider_sessions", "thread_id")
+        && schema.has(SESSIONS, "thread_id")
     {
-        const T: &str = "orchestration_v2_projection_provider_sessions";
-        let order = if schema.has(T, "updated_at") {
-            "ORDER BY updated_at DESC"
+        let order = if schema.has(SESSIONS, "updated_at") {
+            " ORDER BY updated_at DESC"
         } else {
             ""
         };
-        let query = format!(
-            "SELECT {prov}, {model}, {payload}
-                 FROM \"{T}\" WHERE thread_id = ?1 {order} LIMIT 1",
-            prov = schema.text(T, "provider"),
-            model = schema.text(T, "model"),
-            payload = schema.text(T, "payload_json"),
-        );
-        if let Some((prov, model, payload)) = optional(reader.one(
-            Query {
-                name: "provider_session",
-                sql: &query,
-            },
-            &[&thread_id],
-            |row| {
-                Ok((
-                    row.get::<_, Option<String>>(0)?,
-                    row.get::<_, Option<String>>(1)?,
-                    row.get::<_, Option<String>>(2)?,
-                ))
-            },
-        ))? {
-            if info.provider.is_none() {
-                info.provider = prov.filter(|s| !s.trim().is_empty());
-            }
-            if info.model.is_none() {
-                info.model = model.filter(|s| !s.trim().is_empty());
-            }
-            if info.native_session_id.is_none()
-                && let Some(payload) = payload
-                && let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(&payload)
-            {
-                info.native_session_id = non_empty_str(obj.get("nativeSessionId"))
-                    .or_else(|| non_empty_str(obj.get("resume")))
-                    .map(str::to_owned);
-            }
-        }
+        let payload = schema.text(SESSIONS, "payload_json");
+        let [provider, model, session, resume] = names(
+            reader,
+            "provider_session",
+            [
+                schema.text(SESSIONS, "provider"),
+                schema.text(SESSIONS, "model"),
+                json_text(&payload, "$.nativeSessionId"),
+                json_text(&payload, "$.resume"),
+            ],
+            &format!("FROM \"{SESSIONS}\" WHERE thread_id = ?1{order}"),
+            thread_id,
+        )?;
+        info.fill([provider], [model], [session, resume]);
     }
 
+    const V1_SESSIONS: &str = "projection_thread_sessions";
     if (info.provider.is_none() || info.native_session_id.is_none())
-        && schema.has("projection_thread_sessions", "thread_id")
+        && schema.has(V1_SESSIONS, "thread_id")
     {
-        const T: &str = "projection_thread_sessions";
-        let query = format!(
-            "SELECT {prov}, {sid}, {ptid} FROM \"{T}\" WHERE thread_id = ?1 LIMIT 1",
-            prov = schema.text(T, "provider_name"),
-            sid = schema.text(T, "provider_session_id"),
-            ptid = schema.text(T, "provider_thread_id"),
-        );
-        if let Some((prov, sid, ptid)) = optional(reader.one(
-            Query {
-                name: "thread_session",
-                sql: &query,
-            },
-            &[&thread_id],
-            |row| {
-                Ok((
-                    row.get::<_, Option<String>>(0)?,
-                    row.get::<_, Option<String>>(1)?,
-                    row.get::<_, Option<String>>(2)?,
-                ))
-            },
-        ))? {
-            if info.provider.is_none() {
-                info.provider = prov.filter(|s| !s.trim().is_empty());
-            }
-            if info.native_session_id.is_none() {
-                info.native_session_id = sid
-                    .filter(|s| !s.trim().is_empty())
-                    .or_else(|| ptid.filter(|s| !s.trim().is_empty()));
-            }
-        }
+        let [provider, session, thread] = names(
+            reader,
+            "thread_session",
+            [
+                schema.text(V1_SESSIONS, "provider_name"),
+                schema.text(V1_SESSIONS, "provider_session_id"),
+                schema.text(V1_SESSIONS, "provider_thread_id"),
+            ],
+            &format!("FROM \"{V1_SESSIONS}\" WHERE thread_id = ?1"),
+            thread_id,
+        )?;
+        info.fill([provider], [], [session, thread]);
     }
 
+    const RUNTIME: &str = "provider_session_runtime";
     if (info.provider.is_none() || info.native_session_id.is_none())
-        && schema.has("provider_session_runtime", "thread_id")
+        && schema.has(RUNTIME, "thread_id")
     {
-        const T: &str = "provider_session_runtime";
-        let query = format!(
-            "SELECT {prov}, {cursor} FROM \"{T}\" WHERE thread_id = ?1 LIMIT 1",
-            prov = schema.text(T, "provider_name"),
-            cursor = schema.text(T, "resume_cursor_json"),
-        );
-        if let Some((prov, cursor)) = optional(reader.one(
-            Query {
-                name: "session_runtime",
-                sql: &query,
-            },
-            &[&thread_id],
-            |row| {
-                Ok((
-                    row.get::<_, Option<String>>(0)?,
-                    row.get::<_, Option<String>>(1)?,
-                ))
-            },
-        ))? {
-            if info.provider.is_none() {
-                info.provider = prov.filter(|s| !s.trim().is_empty());
-            }
-            if info.native_session_id.is_none()
-                && let Some(cursor) = cursor
-                && let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(&cursor)
-            {
-                info.native_session_id = non_empty_str(obj.get("resume"))
-                    .or_else(|| non_empty_str(obj.get("sessionId")))
-                    .or_else(|| non_empty_str(obj.get("threadId")))
-                    .map(str::to_owned);
-            }
-        }
+        let cursor = schema.text(RUNTIME, "resume_cursor_json");
+        let [provider, resume, session, thread] = names(
+            reader,
+            "session_runtime",
+            [
+                schema.text(RUNTIME, "provider_name"),
+                json_text(&cursor, "$.resume"),
+                json_text(&cursor, "$.sessionId"),
+                json_text(&cursor, "$.threadId"),
+            ],
+            &format!("FROM \"{RUNTIME}\" WHERE thread_id = ?1"),
+            thread_id,
+        )?;
+        info.fill([provider], [], [resume, session, thread]);
     }
 
     Ok(info)

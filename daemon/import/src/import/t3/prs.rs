@@ -12,7 +12,8 @@ use serde_json::Value;
 
 use super::reader::{Query, ReadError, Reader};
 use super::schema::Schema;
-use super::todos::{MAX_PAYLOAD_CHARS, text_at, warn_json};
+use super::threads::bounds::{Count, count_rows, whole_sql};
+use super::todos::{MAX_PAYLOAD_BYTES, text_at, warn_json};
 use crate::import::snapshots::{MAX_TITLE_BYTES, clip_clean, scrub_title};
 use crate::import::source::scrub_session_text;
 use crate::import::umcode::{AgentSlot, LoadedPr};
@@ -80,7 +81,8 @@ impl Collector {
         let root = threads.iter().filter(|(_, slot)| is_root(*slot));
         for (thread_id, owner) in children.chain(root) {
             let is_v2 = schema.has_table(V2_THREADS) && self.v2_thread(main, thread_id, *owner)?;
-            if !is_v2 && schema.has_table("projection_threads") {
+            // An older inline link is reported once by the thread list.
+            if !is_v2 && schema.has_table("projection_thread_pull_requests") {
                 self.v1_thread(main, thread_id, *owner)?;
             }
         }
@@ -96,7 +98,7 @@ impl Collector {
     ) -> Result<bool, ReadError> {
         let guarded = |value: &str| {
             format!(
-                "CASE WHEN length(payload_json) <= {MAX_PAYLOAD_CHARS} THEN
+                "CASE WHEN length(CAST(payload_json AS BLOB)) <= {MAX_PAYLOAD_BYTES} THEN
                    CASE WHEN json_valid(payload_json) THEN {value} END END"
             )
         };
@@ -144,48 +146,51 @@ impl Collector {
         thread_id: &str,
         owner: AgentSlot,
     ) -> Result<(), ReadError> {
+        const NAME: &str = "umcode_pr_links_v1";
         let sql = format!(
-            "SELECT substr(CAST(host AS TEXT), 1, {name}), substr(CAST(repository AS TEXT), 1, {name}), number,
-               substr(CAST(url AS TEXT), 1, {url}),
-               CASE WHEN length(snapshot_json) > {MAX_PAYLOAD_CHARS} THEN '' ELSE CAST(snapshot_json AS TEXT) END
-             {V1_FILTER} LIMIT {limit}",
-            name = MAX_NAME_BYTES + 1,
-            url = MAX_URL_BYTES + 1,
-            limit = MAX_V1_LINKS + 1,
+            "SELECT {}, {}, number, {},
+               CASE WHEN length(CAST(snapshot_json AS BLOB)) > {MAX_PAYLOAD_BYTES} THEN '' ELSE CAST(snapshot_json AS TEXT) END
+             {V1_FILTER} LIMIT {}",
+            whole_sql("host", MAX_NAME_BYTES),
+            whole_sql("repository", MAX_NAME_BYTES),
+            whole_sql("url", MAX_URL_BYTES),
+            MAX_V1_LINKS + 1,
         );
         let query = Query {
-            name: "umcode_pr_links_v1",
+            name: NAME,
             sql: &sql,
         };
-        let mut rows = main.rows(query, &[&thread_id], |row| {
+        let mut read = 0;
+        main.rows(query, &[&thread_id], |row| {
+            read += 1;
+            if read > MAX_V1_LINKS {
+                return Ok(());
+            }
             let number = match row.get_ref(2)? {
                 ValueRef::Integer(number) => u64::try_from(number).ok(),
                 _ => None,
             };
+            // A bare string is not a snapshot, so `add` counts it as unreadable.
+            let snapshot =
+                text_at(row, 4)?.map(|text| serde_json::from_str(&text).unwrap_or(Value::from("")));
             let link = RawLink {
                 host: text_at(row, 0)?,
                 repository: text_at(row, 1)?,
                 number,
                 url: text_at(row, 3)?,
-                snapshot: None,
+                snapshot,
             };
-            Ok((link, text_at(row, 4)?))
-        })?;
-        if rows.len() > MAX_V1_LINKS {
-            let count = Query {
-                name: "umcode_pr_links_v1_count",
-                sql: &format!("SELECT COUNT(*) {V1_FILTER}"),
-            };
-            let found = main.one(count, &[&thread_id], |row| row.get::<_, i64>(0))?;
-            rows.truncate(MAX_V1_LINKS);
-            tracing::warn!(reason = "umcode_prs_capped", found, kept = rows.len());
-        }
-        for (mut link, snapshot) in rows {
-            if let Some(text) = snapshot {
-                // A bare string is not a snapshot, so `add` counts it as unreadable.
-                link.snapshot = Some(serde_json::from_str(&text).unwrap_or(Value::from("")));
-            }
             self.add(owner, link);
+            Ok(())
+        })?;
+        if read > MAX_V1_LINKS {
+            let Count { rows: found, more } = count_rows(main, NAME, V1_FILTER, &[&thread_id])?;
+            tracing::warn!(
+                reason = "umcode_prs_capped",
+                found,
+                found_is_minimum = more,
+                kept = MAX_V1_LINKS
+            );
         }
         Ok(())
     }
@@ -245,7 +250,7 @@ fn json_link(mut link: Value, legacy: bool) -> RawLink {
     let host = if legacy {
         url.as_deref()
             .and_then(web_url)
-            .map(|(host, _)| host.to_owned())
+            .map(|(authority, path)| legacy_host(authority, path))
     } else {
         text("host")
     };
@@ -274,7 +279,21 @@ fn identity(link: &RawLink) -> Option<(String, String, u64)> {
     Some((host, in_url.unwrap_or(repository).to_owned(), number))
 }
 
-/// Host without port or userinfo, and the path without its first slash, query or fragment.
+/// Umcode keys a link by its port only on forges people host themselves, told by the URL shape.
+fn legacy_host(authority: &str, path: &str) -> String {
+    let (host, port) = authority.split_once(':').unwrap_or((authority, ""));
+    let host = host.to_ascii_lowercase();
+    let github = host.split('.').any(|label| label == "github");
+    let forgejo = path.contains("/pulls/") && !github;
+    let azure = path.contains("_git/") && path.contains("/pullrequest/");
+    if port.is_empty() || !(forgejo || azure) {
+        host
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+/// Host with a port that is not the default of its scheme, without userinfo, and the path without its first slash, query or fragment.
 fn web_url(url: &str) -> Option<(&str, &str)> {
     let (scheme, rest) = url.split_once("://")?;
     let web = scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http");
@@ -285,7 +304,12 @@ fn web_url(url: &str) -> Option<(&str, &str)> {
     let (authority, path) = rest.split_once('/')?;
     let host = authority.rsplit('@').next()?;
     valid_host(&host.to_ascii_lowercase()).then_some(())?;
-    Some((host.split(':').next()?, path))
+    let default_port = if scheme.eq_ignore_ascii_case("https") {
+        ":443"
+    } else {
+        ":80"
+    };
+    Some((host.strip_suffix(default_port).unwrap_or(host), path))
 }
 
 fn valid_host(host: &str) -> bool {

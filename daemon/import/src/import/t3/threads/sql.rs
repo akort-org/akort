@@ -8,9 +8,19 @@ pub(in super::super) const V2_THREADS: &str = "orchestration_v2_projection_threa
 
 /// The string at `path` in the payload; NULL when it is absent, no string, or the JSON is broken.
 pub(in super::super) fn payload_text(path: &str) -> String {
+    json_text("payload_json", path)
+}
+
+/// Like `payload_text`, for the JSON in any expression.
+pub(in super::super) fn json_text(json: &str, path: &str) -> String {
     format!(
-        "CASE WHEN json_valid(payload_json) THEN CASE json_type(payload_json, '{path}') WHEN 'text' THEN json_extract(payload_json, '{path}') END END"
+        "CASE WHEN json_valid({json}) THEN CASE json_type({json}, '{path}') WHEN 'text' THEN json_extract({json}, '{path}') END END"
     )
+}
+
+/// 1 when the expression holds a JSON object, else 0.
+pub(in super::super) fn is_object_sql(json: &str) -> String {
+    format!("CASE WHEN json_valid({json}) THEN json_type({json}) = 'object' ELSE 0 END")
 }
 
 /// What the lineage says a thread is: `top`, `fork`, `side_chat`, `subagent`, or NULL when it is missing or invalid.
@@ -30,7 +40,7 @@ pub(in super::super) fn relation_sql() -> String {
     )
 }
 
-/// Cuts display text inside SQLite; never used for an identity.
+/// Cuts a word of a closed set, where a cut one is unknown; never for an identity or shown text.
 pub(in super::super) fn clip_sql(text: &str, chars: usize) -> String {
     format!("substr({text}, 1, {chars})")
 }

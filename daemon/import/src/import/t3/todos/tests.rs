@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+mod bounds;
+
 use rusqlite::{Connection, params};
 use serde_json::json;
 
@@ -346,7 +348,7 @@ fn an_oversized_native_list_is_reported_and_not_replaced_by_an_older_one() {
         "active",
         &steps(&[("old", "pending")]),
     );
-    let huge = steps(&[(&"x".repeat(MAX_PAYLOAD_CHARS), "pending")]);
+    let huge = steps(&[(&"x".repeat(MAX_PAYLOAD_BYTES), "pending")]);
     add_plan(&main, "b", Some("r2"), "todo_list", "active", &huge);
     let (todos, log) = read(None, &main);
     assert!(todos.is_empty());
@@ -357,7 +359,7 @@ fn an_oversized_native_list_is_reported_and_not_replaced_by_an_older_one() {
 fn text_is_scrubbed_and_clipped_and_a_cut_credential_does_not_leak() {
     let (fork, main) = (db(UMCODE_FORK_SQL), db(UMCODE_MAIN_SQL));
     let title = format!("{SECRET} {}", "é".repeat(200));
-    let lead = "w ".repeat((NOTE_READ_CHARS - 24) / 2);
+    let lead = "w ".repeat((NOTE_READ_BYTES - 24) / 2);
     let why = format!("{lead}https://user:hunter2hunter2@example.com/x");
     let unpark = format!("use {SECRET}");
     add(
@@ -376,10 +378,6 @@ fn text_is_scrubbed_and_clipped_and_a_cut_credential_does_not_leak() {
     assert!(todos[0].reason.as_ref().unwrap().len() <= MAX_NOTE_BYTES);
     let all = format!("{todos:?}");
     assert!(!all.contains("ghp_") && !all.contains("hunter2"), "{all}");
-    assert!(
-        !whole_words(why.chars().take(NOTE_READ_CHARS).collect(), NOTE_READ_CHARS)
-            .contains("user:")
-    );
 }
 
 #[test]

@@ -10,23 +10,30 @@ use rusqlite::Row;
 use rusqlite::types::ValueRef;
 use serde_json::Value;
 
-use super::reader::{Query, ReadError, Reader};
+use super::reader::{Query, ReadError, Reader, id_sql, warn_ids_too_long};
+use super::threads::bounds::{Count, Losses, TITLE_BYTES, count_rows, window_sql};
+use super::threads::sql::clip_sql;
 use crate::import::UNSCRUBBED_MIGRATION_REDACTED;
 use crate::import::snapshots::{MigrationTurn, clip_clean, scrub_title, scrubbed_turn};
 use crate::import::source::{clip, scrub_session_text};
 use crate::import::umcode::{AgentSlot, LoadedTodo, SYSTEM_ROLE};
 
 /// A larger JSON payload is reported and not parsed.
-pub(super) const MAX_PAYLOAD_CHARS: usize = 4 * 1024 * 1024;
+pub(super) const MAX_PAYLOAD_BYTES: usize = 4 * 1024 * 1024;
 const MAX_TODOS: usize = 1_000;
 const MAX_TODO_TITLE_BYTES: usize = 200;
 const MAX_NOTE_BYTES: usize = 4_096;
-const TITLE_READ_CHARS: usize = 512;
-const NOTE_READ_CHARS: usize = 4_608;
+const NOTE_READ_BYTES: usize = 4_608;
 const MAX_PLAN_TEXT_BYTES: usize = 32 * 1024;
 const UNTITLED: &str = "Untitled todo";
 
 const FORK_TODOS_FILTER: &str = "FROM fork_orch_todos WHERE thread_id = ?1 AND NOT (status = 'dropped' AND close_reason IS 'handed_up')";
+/// Filter and order of each read, the most important first; every order follows an index.
+const FORK_TODO_READS: [(&str, &str); 3] = [
+    ("status IN ('pending', 'in_progress')", "sort_key, id"),
+    ("status NOT IN ('pending', 'in_progress', 'dropped')", "id"),
+    ("status = 'dropped'", "id"),
+];
 
 /// Todos of one V2 thread; `fork` is None when the fork database or its todo table is missing.
 pub(super) fn read_todos(
@@ -35,18 +42,17 @@ pub(super) fn read_todos(
     thread_id: &str,
     agent: AgentSlot,
 ) -> Result<Vec<LoadedTodo>, ReadError> {
-    let rows = match fork {
+    let (rows, live) = match fork {
         Some(fork) => fork_rows(fork, thread_id)?,
-        None => Vec::new(),
+        None => (Vec::new(), false),
     };
-    let native = rows.iter().all(|row| row.status == "dropped");
     let stored = rows.len();
     let mut todos: Vec<_> = rows
         .into_iter()
         .filter_map(|row| row.into_todo(agent))
         .collect();
     let mut invalid = stored - todos.len();
-    if native {
+    if !live {
         let (steps, bad) = native_todos(main, thread_id, agent)?;
         todos.extend(steps);
         invalid += bad;
@@ -94,7 +100,7 @@ pub(super) fn read_proposed_plan(
 struct ForkRow {
     sort_key: i64,
     id: String,
-    title: String,
+    title: Option<String>,
     status: String,
     front: Option<String>,
     why: Option<String>,
@@ -102,47 +108,76 @@ struct ForkRow {
     close_reason: Option<String>,
 }
 
-fn fork_rows(fork: &Reader<'_>, thread_id: &str) -> Result<Vec<ForkRow>, ReadError> {
-    // Open rows come first, so a cut never hides one and `native` stays exact.
-    let sql = format!(
-        "SELECT sort_key, substr(CAST(id AS TEXT), 1, 256), substr(CAST(title AS TEXT), 1, {TITLE_READ_CHARS}),
-           CAST(status AS TEXT), CAST(front_state AS TEXT), substr(CAST(why AS TEXT), 1, {NOTE_READ_CHARS}),
-           substr(CAST(unpark_condition AS TEXT), 1, {NOTE_READ_CHARS}),
-           substr(CAST(close_reason AS TEXT), 1, {NOTE_READ_CHARS})
-         {FORK_TODOS_FILTER}
-         ORDER BY status = 'dropped', status = 'done', sort_key, id LIMIT {}",
-        MAX_TODOS + 1
-    );
-    let query = Query {
-        name: "umcode_todos",
-        sql: &sql,
-    };
-    let mut rows = fork.rows(query, &[&thread_id], |row| {
-        Ok(ForkRow {
-            sort_key: match row.get_ref(0)? {
-                ValueRef::Integer(key) => key,
-                _ => i64::MAX,
-            },
-            id: text_at(row, 1)?.unwrap_or_default(),
-            title: text_at(row, 2)?.unwrap_or_default(),
-            status: text_at(row, 3)?.unwrap_or_default(),
-            front: text_at(row, 4)?,
-            why: text_at(row, 5)?,
-            unpark: text_at(row, 6)?,
-            close_reason: text_at(row, 7)?,
-        })
-    })?;
-    if rows.len() > MAX_TODOS {
-        let count = Query {
-            name: "umcode_todos_count",
-            sql: &format!("SELECT COUNT(*) {FORK_TODOS_FILTER}"),
+/// The rows in display order, and whether any row that is not dropped exists.
+fn fork_rows(fork: &Reader<'_>, thread_id: &str) -> Result<(Vec<ForkRow>, bool), ReadError> {
+    const NAME: &str = "umcode_todos";
+    let losses = Losses::default();
+    let note = |column: &str| window_sql(column, NOTE_READ_BYTES);
+    let columns = [
+        "sort_key".to_owned(),
+        id_sql("id"),
+        window_sql("title", TITLE_BYTES),
+        clip_sql("CAST(status AS TEXT)", 32),
+        clip_sql("CAST(front_state AS TEXT)", 32),
+        note("why"),
+        note("unpark_condition"),
+        note("close_reason"),
+    ]
+    .join(", ");
+    let mut rows = Vec::new();
+    let mut live = false;
+    let mut cut = false;
+    for (filter, order) in FORK_TODO_READS {
+        let room = MAX_TODOS - rows.len();
+        let sql = format!(
+            "SELECT {columns} {FORK_TODOS_FILTER} AND {filter} ORDER BY {order} LIMIT {}",
+            room + 1
+        );
+        let query = Query {
+            name: NAME,
+            sql: &sql,
         };
-        let found = fork.one(count, &[&thread_id], |row| row.get::<_, i64>(0))?;
-        rows.truncate(MAX_TODOS);
-        tracing::warn!(reason = "umcode_todos_capped", found, kept = rows.len());
+        let mut found = fork.rows(query, &[&thread_id], |row| fork_row(row, &losses))?;
+        live |= !found.is_empty() && filter != "status = 'dropped'";
+        cut |= found.len() > room;
+        found.truncate(room);
+        rows.append(&mut found);
     }
+    if cut {
+        let Count { rows: found, more } = count_rows(fork, NAME, FORK_TODOS_FILTER, &[&thread_id])?;
+        tracing::warn!(
+            reason = "umcode_todos_capped",
+            found,
+            found_is_minimum = more,
+            kept = rows.len()
+        );
+    }
+    let read = rows.len();
+    let mut rows: Vec<ForkRow> = rows.into_iter().flatten().collect();
+    warn_ids_too_long(NAME, read - rows.len());
+    losses.warn(NAME);
     rows.sort_by(|a, b| (a.sort_key, &a.id).cmp(&(b.sort_key, &b.id)));
-    Ok(rows)
+    Ok((rows, live))
+}
+
+/// None for a row whose id is over the limit.
+fn fork_row(row: &Row<'_>, losses: &Losses) -> rusqlite::Result<Option<ForkRow>> {
+    let Some(id) = text_at(row, 1)? else {
+        return Ok(None);
+    };
+    Ok(Some(ForkRow {
+        sort_key: match row.get_ref(0)? {
+            ValueRef::Integer(key) => key,
+            _ => i64::MAX,
+        },
+        id,
+        title: losses.title(row, 2)?,
+        status: text_at(row, 3)?.unwrap_or_default(),
+        front: text_at(row, 4)?,
+        why: losses.text(row, 5, NOTE_READ_BYTES)?,
+        unpark: losses.text(row, 6, NOTE_READ_BYTES)?,
+        close_reason: losses.text(row, 7, NOTE_READ_BYTES)?,
+    }))
 }
 
 impl ForkRow {
@@ -167,7 +202,7 @@ impl ForkRow {
         };
         Some(LoadedTodo {
             agent,
-            title: todo_title(whole_words(self.title, TITLE_READ_CHARS)),
+            title: todo_title(&self.title.unwrap_or_default()),
             state,
             reason,
             unblock_when,
@@ -199,7 +234,7 @@ fn native_todos(
             };
             Some(LoadedTodo {
                 agent,
-                title: todo_title(step.get("text")?.as_str()?.to_owned()),
+                title: todo_title(step.get("text")?.as_str()?),
                 state,
                 reason: None,
                 unblock_when: None,
@@ -235,20 +270,25 @@ fn latest_plan(
     thread_id: &str,
     kind: &'static str,
 ) -> Result<Option<NativePlan>, ReadError> {
-    let columns = format!(
-        "SELECT CAST(plan.status AS TEXT),
-           CASE WHEN length(plan.payload_json) <= {MAX_PAYLOAD_CHARS} THEN CAST(plan.payload_json AS TEXT) END
-         FROM orchestration_v2_projection_plans AS plan"
+    // The inner query sorts ids only, so at most one payload is read.
+    let plan = |newest: &str| {
+        format!(
+            "SELECT CAST(chosen.status AS TEXT),
+               CASE WHEN length(CAST(chosen.payload_json AS BLOB)) <= {MAX_PAYLOAD_BYTES} THEN CAST(chosen.payload_json AS TEXT) END
+             FROM orchestration_v2_projection_plans AS chosen WHERE chosen.plan_id = ({newest} LIMIT 1)"
+        )
+    };
+    let by_run = plan(
+        "SELECT plan.plan_id FROM orchestration_v2_projection_runs AS owner
+           CROSS JOIN orchestration_v2_projection_plans AS plan
+           ON plan.run_id = owner.run_id AND plan.thread_id = owner.thread_id
+         WHERE owner.thread_id = ?1 AND plan.kind = ?2 AND plan.status <> 'superseded'
+         ORDER BY owner.ordinal DESC, plan.plan_id DESC",
     );
-    let by_run = format!(
-        "{columns} CROSS JOIN orchestration_v2_projection_runs AS owner
-           ON owner.run_id = plan.run_id AND owner.thread_id = plan.thread_id
-         WHERE plan.thread_id = ?1 AND plan.kind = ?2 AND plan.status <> 'superseded'
-         ORDER BY owner.ordinal DESC, plan.plan_id DESC LIMIT 1"
-    );
-    let without_run = format!(
-        "{columns} WHERE plan.thread_id = ?1 AND plan.kind = ?2 AND +plan.run_id IS NULL
-           AND plan.status = 'active' ORDER BY plan.plan_id DESC LIMIT 1"
+    let without_run = plan(
+        "SELECT plan.plan_id FROM orchestration_v2_projection_plans AS plan
+         WHERE plan.thread_id = ?1 AND plan.kind = ?2 AND +plan.run_id IS NULL
+           AND plan.status = 'active' ORDER BY plan.plan_id DESC",
     );
     for (name, sql) in [
         ("umcode_plan_by_run", &by_run),
@@ -285,16 +325,8 @@ pub(super) fn warn_json(source: &'static str, count: usize) {
     }
 }
 
-/// Drops the last word of a text SQLite cut, since half a credential no longer looks like one.
-fn whole_words(mut text: String, read_chars: usize) -> String {
-    if text.chars().count() >= read_chars {
-        text.truncate(text.rfind(char::is_whitespace).unwrap_or(0));
-    }
-    text
-}
-
-fn todo_title(raw: String) -> String {
-    let title = clip_clean(&scrub_title(&raw), MAX_TODO_TITLE_BYTES);
+fn todo_title(raw: &str) -> String {
+    let title = clip_clean(&scrub_title(raw), MAX_TODO_TITLE_BYTES);
     if title.is_empty() {
         UNTITLED.to_owned()
     } else {
@@ -303,7 +335,6 @@ fn todo_title(raw: String) -> String {
 }
 
 fn note(raw: String) -> Option<String> {
-    let raw = whole_words(raw, NOTE_READ_CHARS);
     let scrubbed = scrub_session_text(raw.trim());
     if !scrubbed.fully_scrubbed {
         return Some(UNSCRUBBED_MIGRATION_REDACTED.to_owned());

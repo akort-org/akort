@@ -3,16 +3,18 @@
 
 use rusqlite::Row;
 
-use super::super::provider::extract_model_from_selection;
+use super::super::provider::name;
 use super::super::reader::{Query, ReadError, Reader, warn_ids_too_long};
 use super::super::schema::Schema;
-use super::V1_THREADS;
+use super::bounds::{Losses, TITLE_BYTES, whole_sql, window_sql};
 use super::sql::{
-    V2_THREADS, clip_sql, column, id_columns, payload_text, relation_sql, unset_sql, warn_capped,
+    V2_THREADS, column, id_columns, is_object_sql, json_text, payload_text, relation_sql,
+    unset_sql, warn_capped,
 };
+use super::{MAX_CANDIDATES, V1_THREADS};
 use crate::error::{Rejection, invalid};
 
-const TEXT_CHARS: usize = 512;
+const TIME_BYTES: usize = 64;
 
 /// One row of a thread table; the fallbacks apply where the provider tables name nothing.
 pub(super) struct Listed {
@@ -26,6 +28,44 @@ pub(super) struct Listed {
     pub fallback_model: Option<String>,
     pub root: Option<String>,
     pub fork: bool,
+    pub workflow_step: bool,
+}
+
+/// The rows of one thread table, read one past the candidate limit.
+#[derive(Default)]
+pub(super) struct Listing {
+    query: &'static str,
+    /// Rows read, the ones with an over-long id included.
+    found: usize,
+    pub threads: Vec<Listed>,
+}
+
+/// Every conversation of both tables comes before any workflow step; each cut table warns.
+pub(super) fn merge(listings: [Listing; 2]) -> Vec<Listed> {
+    let mut room = MAX_CANDIDATES;
+    let mut conversations = Vec::new();
+    let mut steps = Vec::new();
+    let mut sizes = Vec::new();
+    for listing in listings {
+        let (listed_steps, listed): (Vec<_>, Vec<_>) = listing
+            .threads
+            .into_iter()
+            .partition(|thread| thread.workflow_step);
+        let kept = listed.len().min(room);
+        room -= kept;
+        sizes.push((listing.query, listing.found, listed.len(), kept));
+        conversations.extend(listed.into_iter().take(kept));
+        steps.push(listed_steps);
+    }
+    for ((query, found, listed, kept), steps) in sizes.into_iter().zip(steps) {
+        let kept_steps = steps.len().min(room);
+        room -= kept_steps;
+        if found > MAX_CANDIDATES || kept + kept_steps < listed + steps.len() {
+            warn_capped("umcode_threads_capped", query, found, kept + kept_steps);
+        }
+        conversations.extend(steps.into_iter().take(kept_steps));
+    }
+    conversations
 }
 
 fn live_filters(schema: &Schema, table: &str) -> Vec<String> {
@@ -46,40 +86,32 @@ fn newest_first(schema: &Schema, table: &str) -> &'static str {
     }
 }
 
-/// Lists at most `room` threads; the first column flags a row with an over-long id, which is skipped.
+/// The first column flags a row with an over-long id, which is skipped.
 fn list(
     reader: &Reader<'_>,
     query: Query<'_>,
-    room: usize,
-    mut map: impl FnMut(&Row<'_>) -> rusqlite::Result<Listed>,
-) -> Result<Vec<Listed>, ReadError> {
+    mut map: impl FnMut(&Row<'_>, &Losses) -> rusqlite::Result<Listed>,
+) -> Result<Listing, ReadError> {
     let name = query.name;
-    let mut rows = reader.list_threads(query, &[], |row| {
+    let losses = Losses::default();
+    let rows = reader.list_threads(query, &[], |row| {
         if row.get::<_, bool>(0)? {
             return Ok(None);
         }
-        map(row).map(Some)
+        map(row, &losses).map(Some)
     })?;
     let found = rows.len();
-    rows.truncate(room);
-    if found > room {
-        warn_capped("umcode_threads_capped", name, found, room);
-    }
-    let read = rows.len();
-    let listed: Vec<Listed> = rows.into_iter().flatten().collect();
-    warn_ids_too_long(name, read - listed.len());
-    Ok(listed)
+    let threads: Vec<Listed> = rows.into_iter().flatten().collect();
+    warn_ids_too_long(name, found - threads.len());
+    losses.warn(name);
+    Ok(Listing {
+        query: name,
+        found,
+        threads,
+    })
 }
 
-fn filled(text: Option<String>) -> Option<String> {
-    text.filter(|text| !text.trim().is_empty())
-}
-
-pub(super) fn list_v2(
-    reader: &Reader<'_>,
-    schema: &Schema,
-    room: usize,
-) -> Result<Vec<Listed>, Rejection> {
+pub(super) fn list_v2(reader: &Reader<'_>, schema: &Schema) -> Result<Listing, Rejection> {
     const T: &str = V2_THREADS;
     let has_payload = schema.has(T, "payload_json");
     let payload = |path: &str| {
@@ -92,10 +124,10 @@ pub(super) fn list_v2(
     let (relation, step) = if has_payload {
         (
             relation_sql(),
-            "COALESCE(CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.lineage.workflowStep') END, 0), ",
+            "COALESCE(CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.lineage.workflowStep') END, 0)",
         )
     } else {
-        ("NULL".to_owned(), "")
+        ("NULL".to_owned(), "0")
     };
     let ([id, project, provider_thread, instance, root], too_long) = id_columns([
         column(schema, T, "thread_id"),
@@ -104,44 +136,48 @@ pub(super) fn list_v2(
         payload("$.modelSelection.instanceId"),
         payload("$.lineage.rootThreadId"),
     ]);
-    let text = |name: &str| clip_sql(&schema.text(T, name), TEXT_CHARS);
-    let clipped = |path: &str| clip_sql(&payload(path), TEXT_CHARS);
+    let ([default_provider, provider, model, old_model], long_names) = id_columns([
+        column(schema, T, "default_provider"),
+        payload("$.modelSelection.provider"),
+        payload("$.modelSelection.model"),
+        payload("$.model"),
+    ]);
     // Lineage wins: a subagent row only speaks for a thread whose own lineage says nothing.
     let sql_with = |unclaimed: &str| {
         format!(
             "SELECT {too_long}, {id}, {project}, {title}, {default_provider}, {provider_thread}, {created}, {updated},
-                    {instance}, {provider}, {model}, {old_model}, {root}, {relation}
+                    {instance}, {provider}, {model}, {old_model}, {root}, {relation}, {step} <> 0, {long_names}
              FROM \"{T}\"
              WHERE {live} AND CASE COALESCE({relation}, '')
                WHEN 'top' THEN 1 WHEN 'fork' THEN 1 WHEN '' THEN {unclaimed} ELSE 0 END
-             ORDER BY {step}{order} LIMIT {limit}",
-            title = text("title"),
-            default_provider = text("default_provider"),
-            created = text("created_at"),
-            updated = text("updated_at"),
-            provider = clipped("$.modelSelection.provider"),
-            model = clipped("$.modelSelection.model"),
-            old_model = clipped("$.model"),
+             ORDER BY {step} <> 0, {order} LIMIT {limit}",
+            title = window_sql(&column(schema, T, "title"), TITLE_BYTES),
+            created = whole_sql(&column(schema, T, "created_at"), TIME_BYTES),
+            updated = whole_sql(&column(schema, T, "updated_at"), TIME_BYTES),
             live = live_filters(schema, T).join(" AND "),
             order = newest_first(schema, T),
-            limit = room + 1,
+            limit = MAX_CANDIDATES + 1,
         )
     };
-    let map = |row: &Row<'_>| {
+    let map = |row: &Row<'_>, losses: &Losses| {
+        losses.names(row, 15)?;
         let relation: Option<String> = row.get(13)?;
         Ok(Listed {
             thread_id: row.get(1)?,
             project_id: row.get(2)?,
-            title: row.get(3)?,
+            title: losses.title(row, 3)?,
             provider_thread: row.get(5)?,
             created_at: row.get(6)?,
             updated_at: row.get(7)?,
-            fallback_provider: filled(row.get(8)?)
-                .or(filled(row.get(9)?))
-                .or(filled(row.get(4)?)),
-            fallback_model: filled(row.get(10)?).or(filled(row.get(11)?)),
-            root: filled(row.get(12)?),
+            fallback_provider: name(row.get(8)?)
+                .or(name(row.get(9)?))
+                .or(name(row.get(4)?)),
+            fallback_model: name(row.get(10)?).or(name(row.get(11)?)),
+            root: row
+                .get::<_, Option<String>>(12)?
+                .filter(|root| !root.trim().is_empty()),
             fork: relation.as_deref() == Some("fork"),
+            workflow_step: row.get(14)?,
         })
     };
     if schema.has("orchestration_v2_projection_subagents", "child_thread_id") {
@@ -151,7 +187,7 @@ pub(super) fn list_v2(
                 "NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_subagents s WHERE s.child_thread_id = orchestration_v2_projection_threads.thread_id)",
             ),
         };
-        match list(reader, query, room, map) {
+        match list(reader, query, map) {
             // The lineage filter alone still excludes children that record their parent.
             Err(ReadError::NoIndex(_)) => {}
             other => return other.map_err(|_| invalid()),
@@ -161,14 +197,10 @@ pub(super) fn list_v2(
         name: "threads_v2_by_lineage",
         sql: &sql_with("1"),
     };
-    list(reader, query, room, map).map_err(|_| invalid())
+    list(reader, query, map).map_err(|_| invalid())
 }
 
-pub(super) fn list_v1(
-    reader: &Reader<'_>,
-    schema: &Schema,
-    room: usize,
-) -> Result<Vec<Listed>, Rejection> {
+pub(super) fn list_v1(reader: &Reader<'_>, schema: &Schema) -> Result<Listing, Rejection> {
     const T: &str = V1_THREADS;
     let mut filters = live_filters(schema, T);
     // The V2 row decides about its thread, so one archived or deleted there stays away.
@@ -177,7 +209,7 @@ pub(super) fn list_v1(
             "NOT EXISTS (SELECT 1 FROM {V2_THREADS} v WHERE v.thread_id = {V1_THREADS}.thread_id)"
         ));
     }
-    let model = if schema.has(T, "model_selection_json") {
+    let selection = if schema.has(T, "model_selection_json") {
         schema.text(T, "model_selection_json")
     } else {
         schema.text(T, "model")
@@ -186,37 +218,60 @@ pub(super) fn list_v1(
         column(schema, T, "thread_id"),
         column(schema, T, "project_id"),
     ]);
-    let text = |name: &str| clip_sql(&schema.text(T, name), TEXT_CHARS);
+    // A selection that is no JSON object is the bare model name of an old version.
+    let ([instance, provider, model, bare], long_names) = id_columns([
+        json_text(&selection, "$.instanceId"),
+        json_text(&selection, "$.provider"),
+        json_text(&selection, "$.model"),
+        format!(
+            "CASE WHEN NOT ({}) THEN {selection} END",
+            is_object_sql(&selection)
+        ),
+    ]);
+    // Umcode kept one link inline before migration 50 moved the links into their own table.
+    let inline_link = if schema.has(T, "linked_pull_request_json")
+        && !schema.has_table("projection_thread_pull_requests")
+    {
+        is_object_sql("linked_pull_request_json")
+    } else {
+        "0".to_owned()
+    };
     let sql = format!(
-        "SELECT {too_long}, {id}, {project}, {title}, {model}, {created}, {updated}
+        "SELECT {too_long}, {id}, {project}, {title}, {created}, {updated},
+                {instance}, {provider}, {model}, {bare}, {long_names}, {inline_link}
              FROM \"{T}\" WHERE {where_clause} ORDER BY {order} LIMIT {limit}",
-        title = text("title"),
-        created = text("created_at"),
-        updated = text("updated_at"),
+        title = window_sql(&column(schema, T, "title"), TITLE_BYTES),
+        created = whole_sql(&column(schema, T, "created_at"), TIME_BYTES),
+        updated = whole_sql(&column(schema, T, "updated_at"), TIME_BYTES),
         where_clause = filters.join(" AND "),
         order = newest_first(schema, T),
-        limit = room + 1,
+        limit = MAX_CANDIDATES + 1,
     );
     let query = Query {
         name: "threads_v1",
         sql: &sql,
     };
-    list(reader, query, room, |row| {
-        let selection: Option<String> = row.get(4)?;
-        let (fallback_provider, fallback_model) =
-            extract_model_from_selection(selection.as_deref());
+    let mut inline_links = 0;
+    let listing = list(reader, query, |row, losses| {
+        losses.names(row, 10)?;
+        inline_links += usize::from(row.get::<_, bool>(11)?);
         Ok(Listed {
             thread_id: row.get(1)?,
             project_id: row.get(2)?,
-            title: row.get(3)?,
+            title: losses.title(row, 3)?,
             provider_thread: None,
-            created_at: row.get(5)?,
-            updated_at: row.get(6)?,
-            fallback_provider,
-            fallback_model,
+            created_at: row.get(4)?,
+            updated_at: row.get(5)?,
+            fallback_provider: name(row.get(6)?).or(name(row.get(7)?)),
+            fallback_model: name(row.get(8)?).or(name(row.get(9)?)),
             root: None,
             fork: false,
+            workflow_step: false,
         })
     })
-    .map_err(|_| invalid())
+    .map_err(|_| invalid())?;
+    if inline_links > 0 {
+        tracing::warn!(reason = "umcode_prs_unsupported", count = inline_links);
+    }
+    Ok(listing)
 }
