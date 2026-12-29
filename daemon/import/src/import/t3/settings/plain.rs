@@ -164,7 +164,7 @@ pub(super) fn plain_url(url: &str) -> bool {
         None => (authority, None),
     };
     let host_chars = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.');
-    let is_address = host.split('.').count() == 4 && host.split('.').all(short_number);
+    let is_address = host.parse::<std::net::Ipv4Addr>().is_ok();
     host.starts_with(|c: char| c.is_ascii_alphanumeric())
         && host.bytes().all(host_chars)
         && (is_address || count_digits(host) <= 5)
@@ -218,6 +218,12 @@ pub(super) fn short_number(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_real_address_may_be_all_digits_in_a_host() {
+        assert!(plain_url("http://192.168.100.200:8080/mcp"));
+        assert!(!plain_url("https://12345.67890.12345.67890/mcp"));
+    }
 
     #[test]
     fn credentials_are_not_plain_wherever_they_start() {
