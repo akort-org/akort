@@ -98,15 +98,23 @@ impl Chat {
 
     /// Runs until `pred`, checking after every step that `text` is on screen exactly once.
     fn pump_shown_once(&mut self, text: &str, pred: impl Fn(&DesktopSession) -> bool) {
-        for _ in 0..300 {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let mut pass = 0u32;
+        loop {
             self.h.vcx.run_until_parked();
             assert_eq!(self.drawn(text), 1);
             if self.h.session.read_with(&self.h.vcx, |s, _| pred(s)) {
                 return;
             }
+            assert!(std::time::Instant::now() < deadline, "condition not met");
             pump_once(&self.h);
+            pass = pass.saturating_add(1);
+            if pass >= 32 {
+                self.h.rt.block_on(async {
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await
+                });
+            }
         }
-        panic!("condition not met");
     }
 
     fn phases(&self) -> Vec<String> {

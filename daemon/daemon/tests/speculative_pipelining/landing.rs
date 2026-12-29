@@ -2,12 +2,14 @@
 
 use akort_daemon::plan_engine::pipelining::{ReconcileReason, ReconcileState};
 
-use crate::support::*;
+use super::support::*;
 
 /// 2. The body runs in a process of its own, whose `git` is counted.
 #[tokio::test]
 async fn unchanged_upstream_lands_without_git() {
-    let Some(git) = CountedGit::here("landing::unchanged_upstream_lands_without_git") else {
+    let Some(git) =
+        CountedGit::here("speculative_pipelining::landing::unchanged_upstream_lands_without_git")
+    else {
         return;
     };
     let world = World::new("pipe-2").await;

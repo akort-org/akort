@@ -1,13 +1,13 @@
 //! Owner requests nobody answered stay in the store whatever their number; only resolved ones are evicted.
 
 use std::cell::RefCell;
-use std::sync::Once;
 
 use akort_client::v1::event::Change;
 use akort_client::{MAX_REQUESTS_RESIDENCY as CAP, StoreSnapshot, v1};
 use tracing::field::{Field, Visit};
 use tracing::span::{Attributes, Id, Record};
-use tracing::{Event, Level, Metadata, Subscriber};
+use tracing::subscriber::{DefaultGuard, NoSubscriber};
+use tracing::{Dispatch, Event, Level, Metadata, Subscriber};
 
 const OVER_CAP: &str = "unanswered owner requests exceed the residency cap; all are kept";
 const EVICTED: &str = "resolved owner request evicted at the residency cap";
@@ -48,12 +48,21 @@ impl Subscriber for ThreadLog {
     fn exit(&self, _: &Id) {}
 }
 
-/// An empty store on a thread whose diagnostics are recorded from here on.
-fn store() -> StoreSnapshot {
-    static INSTALL: Once = Once::new();
-    INSTALL.call_once(|| tracing::subscriber::set_global_default(ThreadLog).unwrap());
+/// Keeps the thread-local subscriber active until dropped.
+struct Recording {
+    _default: DefaultGuard,
+    _second: Dispatch,
+}
+
+/// An empty store on a thread whose diagnostics are recorded until the guard drops.
+fn store() -> (StoreSnapshot, Recording) {
     LOG.with_borrow_mut(Vec::clear);
-    StoreSnapshot::default()
+    let recording = Recording {
+        _default: tracing::subscriber::set_default(ThreadLog),
+        // While only one dispatcher exists, a parallel test's thread without it would mute these callsites for all.
+        _second: Dispatch::new(NoSubscriber::default()),
+    };
+    (StoreSnapshot::default(), recording)
 }
 
 fn logged(level: Level, message: &str) -> usize {
@@ -81,17 +90,17 @@ fn key(index: usize) -> String {
     format!("r{index:05}")
 }
 
-fn filled(rows: usize, resolved: impl Fn(usize) -> bool) -> StoreSnapshot {
-    let mut view = store();
+fn filled(rows: usize, resolved: impl Fn(usize) -> bool) -> (StoreSnapshot, Recording) {
+    let (mut view, recording) = store();
     for i in 0..rows {
         put(&mut view, &key(i), 1, resolved(i));
     }
-    view
+    (view, recording)
 }
 
 #[test]
 fn unanswered_requests_above_the_cap_are_all_kept_with_one_warning() {
-    let view = filled(CAP + 500, |_| false);
+    let (view, _log) = filled(CAP + 500, |_| false);
     assert_eq!(view.requests.len(), CAP + 500);
     assert!((0..CAP + 500).all(|i| view.requests.contains_key(&key(i))));
     assert_eq!(view.open_requests().len(), CAP + 500);
@@ -101,7 +110,7 @@ fn unanswered_requests_above_the_cap_are_all_kept_with_one_warning() {
 
 #[test]
 fn only_resolved_requests_are_evicted_lowest_key_first() {
-    let mut view = filled(CAP, |i| i % 2 == 1);
+    let (mut view, _log) = filled(CAP, |i| i % 2 == 1);
     for i in CAP..CAP + 100 {
         put(&mut view, &key(i), 1, false);
     }
@@ -118,7 +127,7 @@ fn only_resolved_requests_are_evicted_lowest_key_first() {
 
 #[test]
 fn late_answers_shrink_the_store_back_to_the_cap() {
-    let mut view = filled(CAP + 500, |_| false);
+    let (mut view, _log) = filled(CAP + 500, |_| false);
     put(&mut view, &key(700), 2, true);
     assert!(
         view.requests[&key(700)].resolution.is_some(),
@@ -138,7 +147,7 @@ fn late_answers_shrink_the_store_back_to_the_cap() {
 
 #[test]
 fn a_resolved_row_written_when_all_others_are_unanswered_waits_for_the_next_write() {
-    let mut view = filled(CAP, |_| false);
+    let (mut view, _log) = filled(CAP, |_| false);
     put(&mut view, "a", 1, true);
     assert_eq!(view.requests.len(), CAP + 1);
     assert!(view.requests.contains_key("a"));
@@ -151,7 +160,7 @@ fn a_resolved_row_written_when_all_others_are_unanswered_waits_for_the_next_writ
 
 #[test]
 fn a_reopened_request_is_protected_again() {
-    let mut view = filled(CAP, |i| i < 2);
+    let (mut view, _log) = filled(CAP, |i| i < 2);
     put(&mut view, &key(0), 2, false);
     for i in CAP..CAP + 10 {
         put(&mut view, &key(i), 1, false);
@@ -163,7 +172,7 @@ fn a_reopened_request_is_protected_again() {
 
 #[test]
 fn every_upward_crossing_warns_once() {
-    let mut view = filled(CAP + 1, |_| false);
+    let (mut view, _log) = filled(CAP + 1, |_| false);
     assert_eq!(logged(Level::WARN, OVER_CAP), 1);
     put(&mut view, &key(5), 2, true);
     put(&mut view, &key(6), 2, true);
@@ -178,7 +187,7 @@ fn every_upward_crossing_warns_once() {
 
 #[test]
 fn a_request_without_an_id_is_refused_loudly() {
-    let mut view = store();
+    let (mut view, _log) = store();
     put(&mut view, "", 1, false);
     assert!(view.requests.is_empty());
     assert_eq!(logged(Level::WARN, NO_ID), 1);

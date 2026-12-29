@@ -2,17 +2,17 @@ use akort_daemon::clock::digest_hex;
 use akort_daemon::storage::migrate_through;
 use akort_daemon::{AkortDaemon, DaemonConfig, DaemonError};
 
-use crate::common::*;
-use crate::peer_lane_support::{db, fresh_db};
-use crate::released::{CHECKSUMS, all_rows, released};
-use crate::rollbacks::{
+use super::peer_lane_support::{db, fresh_db};
+use super::released::{CHECKSUMS, all_rows, released};
+use super::rollbacks::{
     ROLLBACK_0012, ROLLBACK_0013, ROLLBACK_0015, ROLLBACK_0016, ROLLBACK_0017, ROLLBACK_0018,
     ROLLBACK_0019, ROLLBACK_0020, ROLLBACK_0021, SCHEMA,
 };
-use crate::rowid_0014::{rollback_0014, shipped_0014};
-use crate::support::{ENV, MIGRATION_SQLS};
-use crate::wave4_schema::assert_wave4_schema;
-use crate::wave4_support::predecessor_tables;
+use super::rowid_0014::{rollback_0014, shipped_0014};
+use super::support::{ENV, MIGRATION_SQLS};
+use super::wave4_schema::assert_wave4_schema;
+use super::wave4_support::predecessor_tables;
+use crate::common::*;
 
 #[tokio::test]
 async fn wave4_0012_upgrade_keeps_receipts_the_daemon_wrote() {

@@ -107,15 +107,27 @@ impl Page {
 
     fn save(&mut self) {
         self.act(save_project_settings);
-        for _ in 0..500 {
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let mut pass = 0u32;
+        loop {
             if !self.draft().saving {
                 return;
             }
-            self.rt
-                .block_on(async { tokio::time::sleep(Duration::from_millis(1)).await });
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for the save"
+            );
+            self.rt.block_on(async {
+                for _ in 0..8 {
+                    tokio::task::yield_now().await;
+                }
+                if pass >= 32 {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            });
             self.vcx.run_until_parked();
+            pass = pass.saturating_add(1);
         }
-        panic!("timed out waiting for the save");
     }
 
     /// Brings the window up to date with the host.
@@ -125,8 +137,11 @@ impl Page {
             .expect("projects");
         self.vcx.run_until_parked();
         for _ in 0..20 {
-            self.rt
-                .block_on(async { tokio::time::sleep(Duration::from_millis(1)).await });
+            self.rt.block_on(async {
+                for _ in 0..8 {
+                    tokio::task::yield_now().await;
+                }
+            });
             self.vcx.run_until_parked();
         }
     }

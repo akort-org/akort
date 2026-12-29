@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 #![allow(unused_imports)]
 
-use super::common::*;
+use crate::common::*;
 
 use akort_daemon::design::gate::{self, DesignSource};
 use akort_daemon::error::Rejection;

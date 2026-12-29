@@ -45,8 +45,8 @@ fn import(provider: &str, id: &str, name: &str, folder: &str) -> (String, String
 
 /// Nothing on screen adds an account.
 fn offers_nothing(setup: &mut Setup) -> bool {
-    let cards = ["claude", "codex", "antigravity", "opencode"]
-        .map(|key| format!("accounts-sign-in-{key}"));
+    let cards =
+        ["claude", "codex", "antigravity", "opencode"].map(|key| format!("accounts-sign-in-{key}"));
     let rows = [CLAUDE, CODEX, ANTIGRAVITY].map(|id| format!("accounts-row-{id}"));
     let add = ["accounts-add".to_owned()];
     let mut all = cards.into_iter().chain(rows).chain(add);
@@ -152,7 +152,10 @@ fn what_the_search_could_not_do_is_told_with_its_reason(cx: &mut TestAppContext)
         "accounts-note:Akort could not check Codex in ~/.codex completely: auth.json is too large."
     ));
     assert!(setup.has("accounts-note:Synthetic is signed in here too. Akort cannot copy that login yet: Synthetic logins only work inside Synthetic for now."));
-    assert!(!setup.has("accounts-row-found-synthetic"), "it is no choice");
+    assert!(
+        !setup.has("accounts-row-found-synthetic"),
+        "it is no choice"
+    );
     assert!(setup.has("accounts-continue:Use 1 account"));
 }
 

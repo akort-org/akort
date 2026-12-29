@@ -1053,7 +1053,6 @@ mod tests {
             insert_usage_call(&sql, &call(n, "m1", n % 9 == 0, 1_000 + n, Some(2_000 + n)))
                 .unwrap();
         }
-        sql.execute_batch("COMMIT").unwrap();
         for n in 0..500u64 {
             insert(
                 &sql,
@@ -1066,6 +1065,7 @@ mod tests {
                 ),
             );
         }
+        sql.execute_batch("COMMIT").unwrap();
 
         let started = Instant::now();
         let summary = roi_summary(&sql, &target("m1")).expect("summary");

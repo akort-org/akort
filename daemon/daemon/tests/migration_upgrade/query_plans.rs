@@ -1,6 +1,6 @@
 use rusqlite::Connection;
 
-use crate::peer_lane_support::fresh_db;
+use super::peer_lane_support::fresh_db;
 
 fn plan(conn: &Connection, sql: &str) -> String {
     conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))

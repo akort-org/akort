@@ -1,6 +1,3 @@
-#[path = "../common/mod.rs"]
-mod common;
-
 mod lead_scope_and_docs;
 mod plan_gates;
 mod plan_oneshot_dag;

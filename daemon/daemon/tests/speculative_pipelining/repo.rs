@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::{Duration, Instant};
 
+use super::support::World;
 use crate::common::TestDir;
-use crate::support::World;
 
 /// Runs git under a wall-clock limit, away from the user's configuration.
 pub fn try_git(dir: &Path, args: &[&str]) -> Output {

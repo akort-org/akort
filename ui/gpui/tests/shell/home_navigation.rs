@@ -111,12 +111,25 @@ fn open_home_loads_projects_when_they_are_missing(cx: &mut TestAppContext) {
         s.open_home(cx);
         s.rt.clone()
     });
-    for _ in 0..200 {
-        rt.block_on(async { tokio::time::sleep(std::time::Duration::from_millis(2)).await });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut pass = 0u32;
+    loop {
         vcx.run_until_parked();
         if session.read_with(&vcx, |s, _| s.projects_loaded) {
             break;
         }
+        if std::time::Instant::now() >= deadline {
+            break;
+        }
+        rt.block_on(async {
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            if pass >= 32 {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        });
+        pass = pass.saturating_add(1);
     }
     assert!(session.read_with(&vcx, |s, _| s.projects_loaded));
 }

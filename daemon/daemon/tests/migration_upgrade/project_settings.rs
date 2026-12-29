@@ -1,7 +1,7 @@
 use akort_daemon::{Actor, v1};
 
+use super::support::ENV;
 use crate::common::*;
-use crate::support::ENV;
 
 #[tokio::test]
 async fn project_settings_sqlite_failure_rolls_back_entities_and_tables() {

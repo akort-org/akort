@@ -1,8 +1,8 @@
 use akort_daemon::clock::digest_hex;
 use rusqlite::Connection;
 
-use crate::query_plans::Rows;
-use crate::support::MIGRATION_SQLS;
+use super::query_plans::Rows;
+use super::support::MIGRATION_SQLS;
 
 pub(crate) fn all_rows(conn: &Connection, sql: &str) -> Rows {
     let mut stmt = conn.prepare(sql).expect("prepare");

@@ -10,7 +10,7 @@ use akort_daemon::storage::{ThreadReadGrant, insert_thread_read_grant};
 use akort_daemon::{Actor, AkortDaemon, v1};
 use serde_json::{Value, json};
 
-use super::common::*;
+use crate::common::*;
 
 const SR_ROOT: &str = "agent-sr-root";
 const AI_ROOT: &str = "agent-ai-root";

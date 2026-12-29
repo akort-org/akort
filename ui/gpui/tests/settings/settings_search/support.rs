@@ -48,7 +48,6 @@ impl<'a> Shell<'a> {
     pub fn drive(&mut self) {
         for _ in 0..6 {
             self.h.drive_rt(self.cx);
-            self.h.vcx.run_until_parked();
         }
     }
 

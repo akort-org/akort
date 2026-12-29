@@ -2,18 +2,16 @@
 
 mod busy_host_load;
 #[path = "publishing/client.rs"]
-mod client;
-#[path = "../common/mod.rs"]
-mod common;
+pub(crate) mod client;
 mod cursors;
 #[path = "hot_tail/events.rs"]
-mod events;
+pub(crate) mod events;
 mod history;
 mod history_no_total;
 mod history_paging;
 mod history_races;
 #[path = "history/host.rs"]
-mod host;
+pub(crate) mod host;
 mod hot_tail;
 mod late_pages;
 mod listing;
@@ -21,7 +19,7 @@ mod prefetch;
 mod publishing;
 mod reconnect_tail;
 mod shadow;
-mod storage;
+pub(crate) mod storage;
 mod submit;
 mod transcript_scale;
 mod transcripts;

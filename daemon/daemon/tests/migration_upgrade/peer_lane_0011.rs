@@ -1,12 +1,12 @@
 use akort_daemon::{AkortDaemon, DaemonConfig, DaemonError};
 use rusqlite::{Connection, params};
 
-use crate::common::*;
-use crate::peer_lane_support::{
+use super::peer_lane_support::{
     PEER_DISPATCH, ROLLBACK_0011, TERMINAL_STATES, assert_peer_lane_fence, assert_peer_lane_schema,
     fresh_db, reopen_and_migrate,
 };
-use crate::support::ENV;
+use super::support::ENV;
+use crate::common::*;
 
 #[tokio::test]
 async fn peer_lane_0011_on_a_fresh_db() {

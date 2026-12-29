@@ -1,6 +1,3 @@
-#[path = "../common/mod.rs"]
-mod common;
-
 mod akort_design_bridge;
 mod akort_design_bridge_security;
 mod akort_design_mcp;

@@ -10,14 +10,14 @@ mod composer_settlement;
 mod coordinator_attachments;
 mod coordinator_live_data;
 #[path = "chat_ux_trio/harness.rs"]
-mod harness;
+pub(crate) mod harness;
 mod older_messages;
 mod optimistic_send;
 #[path = "older_messages/paged_client.rs"]
-mod paged_client;
+pub(crate) mod paged_client;
 mod refusals;
 #[path = "composer_receipts/refusing_client.rs"]
-mod refusing_client;
+pub(crate) mod refusing_client;
 mod request_answers;
 #[path = "older_messages/screen.rs"]
-mod screen;
+pub(crate) mod screen;

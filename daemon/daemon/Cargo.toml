@@ -23,6 +23,34 @@ path = "src/lib.rs"
 name = "akortd"
 path = "src/bin/akortd.rs"
 
+[[test]]
+name = "bundle_security_containment"
+required-features = ["mesh-test-hooks"]
+
+[[test]]
+name = "coordination_e2ee_wire"
+required-features = ["mesh-test-hooks"]
+
+[[test]]
+name = "credential_single_owner"
+required-features = ["mesh-test-hooks"]
+
+[[test]]
+name = "mesh_auth_and_e2ee"
+required-features = ["mesh-test-hooks"]
+
+[[test]]
+name = "orphan_git_runs"
+required-features = ["mesh-test-hooks"]
+
+[[test]]
+name = "remote_build_offload"
+required-features = ["mesh-test-hooks"]
+
+[[test]]
+name = "remote_lane_bundle"
+required-features = ["mesh-test-hooks"]
+
 [dependencies]
 akort-daemon-authz.workspace = true
 akort-daemon-containment.workspace = true

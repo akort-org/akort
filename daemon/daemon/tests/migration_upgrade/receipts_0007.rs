@@ -7,13 +7,13 @@ use akort_daemon::{Actor, v1};
 use prost::Message;
 use rusqlite::{Connection, params};
 
-use crate::common::*;
-use crate::receipts_seed::legacy_entities;
-use crate::support::{
+use super::receipts_seed::legacy_entities;
+use super::support::{
     AGENT_ROOT, AGENT_WORKER, DEVICE_A, DEVICE_B, ENV, MIGRATION_SQLS, MISSION_ID,
     PRINCIPAL_SHARED, STREAM_EPOCH, STUDIO, insert_0004_receipt, make_receipt, queue_request,
     read_receipt_row, seed_0004_schema,
 };
+use crate::common::*;
 use akort_daemon::Command;
 
 #[tokio::test]

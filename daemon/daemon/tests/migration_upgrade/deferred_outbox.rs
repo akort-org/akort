@@ -7,8 +7,8 @@ use akort_daemon::state::PendingRouteSwitch;
 use akort_daemon::{Actor, AkortDaemon, Io, v1};
 use rusqlite::params;
 
+use super::support::{DEVICE_A, DEVICE_B, PRINCIPAL_SHARED};
 use crate::common::*;
-use crate::support::{DEVICE_A, DEVICE_B, PRINCIPAL_SHARED};
 
 #[tokio::test]
 async fn deferred_outbox_and_route_switch_settlement_are_device_scoped() {

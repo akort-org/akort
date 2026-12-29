@@ -1,9 +1,9 @@
 use rusqlite::Connection;
 
-use crate::peer_lane_support::{has_column, has_object};
-use crate::wave4_0013_cases::wave4_0013_cases;
-use crate::wave4_case_rows::WAVE4_TABLES;
-use crate::wave4_cases::wave4_cases;
+use super::peer_lane_support::{has_column, has_object};
+use super::wave4_0013_cases::wave4_0013_cases;
+use super::wave4_case_rows::WAVE4_TABLES;
+use super::wave4_cases::wave4_cases;
 
 pub(crate) fn assert_wave4_schema(conn: &Connection) {
     conn.pragma_update(None, "foreign_keys", "ON")

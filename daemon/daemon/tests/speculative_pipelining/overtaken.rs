@@ -8,7 +8,7 @@ use std::task::Poll;
 
 use akort_daemon::plan_engine::pipelining::{self, ReconcileReason, StopAt};
 
-use crate::support::*;
+use super::support::*;
 
 /// Polls `work` until `reached` holds; it makes no progress until it is awaited again.
 async fn pause_at<T>(work: &mut (impl Future<Output = T> + Unpin), reached: impl Fn() -> bool) {

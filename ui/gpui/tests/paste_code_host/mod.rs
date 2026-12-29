@@ -180,7 +180,6 @@ impl App {
                 for _ in 0..50 {
                     tokio::task::yield_now().await;
                 }
-                tokio::time::sleep(Duration::from_millis(2)).await;
             });
             self.vcx.run_until_parked();
         }

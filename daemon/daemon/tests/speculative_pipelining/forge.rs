@@ -3,8 +3,8 @@
 use akort_daemon::pr_sync::{ForgeMergeOutcome, ForgePr, ForgePrState};
 use akort_daemon::v1::{self, LandingStageState as Stage};
 
-use crate::roles::{Forge, green};
-use crate::support::*;
+use super::roles::{Forge, green};
+use super::support::*;
 
 /// N is clean, approved at C2 on PR 2, and its landing is accepted but not yet driven.
 async fn landing(name: &str) -> (World, String) {

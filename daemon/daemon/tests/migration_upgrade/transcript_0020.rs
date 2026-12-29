@@ -8,11 +8,11 @@ use akort_daemon::{AkortDaemon, DaemonConfig, v1};
 use prost::Message;
 use rusqlite::{Connection, params};
 
+use super::peer_lane_support::db;
+use super::released::{CHECKSUMS, all_rows};
+use super::rollbacks::SCHEMA;
+use super::support::ENV;
 use crate::common::*;
-use crate::peer_lane_support::db;
-use crate::released::{CHECKSUMS, all_rows};
-use crate::rollbacks::SCHEMA;
-use crate::support::ENV;
 
 const LARGE: u64 = 100_000;
 const THREADS: u64 = 40;
@@ -326,7 +326,7 @@ async fn a_kill_before_the_commit_leaves_0019_and_a_retry_succeeds() {
         // The files as a kill leaves them: every page of the move in the WAL, no commit frame.
         let conn = db(&dir);
         conn.pragma_update(None, "cache_size", 10).expect("spill");
-        let sql = crate::support::MIGRATION_SQLS[19].1;
+        let sql = super::support::MIGRATION_SQLS[19].1;
         conn.execute_batch(&format!(
             "BEGIN IMMEDIATE; {sql};
              INSERT INTO transcript_items (id, thread_id, ordinal, body, updated_cursor)

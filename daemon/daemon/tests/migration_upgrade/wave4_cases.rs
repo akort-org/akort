@@ -1,4 +1,4 @@
-use crate::wave4_case_rows::{
+use super::wave4_case_rows::{
     Case, SHA_A, account_row, binding_row, design_row, grant_row, import_row, ok, refused, tab_row,
     witness_row,
 };

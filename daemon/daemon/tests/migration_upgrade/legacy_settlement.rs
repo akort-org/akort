@@ -8,11 +8,11 @@ use akort_daemon::{Actor, AkortDaemon, Io, v1};
 use prost::Message;
 use rusqlite::{Connection, params};
 
-use crate::common::*;
-use crate::support::{
+use super::support::{
     AGENT_ROOT, AGENT_WORKER, DEVICE_A, DEVICE_B, ENV, MISSION_ID, PRINCIPAL_SHARED, PROJECT_ID,
     STREAM_EPOCH, insert_0004_receipt, read_receipt_row, seed_0004_schema,
 };
+use crate::common::*;
 use akort_daemon::Command;
 
 #[tokio::test]

@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use akort_daemon::v1;
 
-use crate::api::{Api, Thread, accepted, reference};
-use crate::harness::{Akortd, POLL, Sandbox, until};
+use super::api::{Api, Thread, accepted, reference};
+use super::harness::{Akortd, POLL, Sandbox, until};
 
 const MODEL: &str = "claude-opus-5-5";
 const REPLY: &str = "fake claude reply";

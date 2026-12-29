@@ -1,6 +1,6 @@
 #![allow(unused_imports)]
 
-use super::common::*;
+use crate::common::*;
 use akort_daemon::AkortDaemon;
 use akort_daemon::fixture::ids;
 use akort_daemon::plan_engine::review_gates;
