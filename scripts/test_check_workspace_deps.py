@@ -62,6 +62,8 @@ class CheckWorkspaceDeps(unittest.TestCase):
             "git table": '[dependencies]\nserde = { git = "https://example.com/serde" }',
             "workspace = false": "[dependencies]\nserde = { workspace = false }",
             "workspace as a string": '[dependencies]\nserde = { workspace = "true" }',
+            "version next to workspace": '[dependencies]\nserde = { workspace = true, version = "=0.0.1" }',
+            "path next to workspace": '[dependencies]\nserde = { workspace = true, path = "missing" }',
             "dotted key": '[dependencies]\nserde.version = "1"',
             "header": '[dependencies.serde]\nversion = "1"',
         }
@@ -71,7 +73,13 @@ class CheckWorkspaceDeps(unittest.TestCase):
                 self.assert_violations(("crate-a", "dependencies", "serde"))
 
     def test_every_section_is_checked(self):
-        kinds = check_workspace_deps.DEPENDENCY_TABLES
+        kinds = (
+            "dependencies",
+            "dev-dependencies",
+            "dev_dependencies",
+            "build-dependencies",
+            "build_dependencies",
+        )
         targets = ("target.'cfg(unix)'.", "target.'cfg(target_os = \"linux\")'.", "target.'x86_64-pc-windows-msvc'.")
         for section in [prefix + kind for prefix in ("", *targets) for kind in kinds]:
             with self.subTest(section):

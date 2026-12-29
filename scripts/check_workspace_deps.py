@@ -23,6 +23,8 @@ DEPENDENCY_TABLES = (
     "build-dependencies",
     "build_dependencies",
 )
+# Cargo silently ignores other keys such as `version` or `path` next to `workspace = true`.
+MEMBER_KEYS = {"workspace", "features", "optional", "public", "default-features", "default_features"}
 HINT = (
     "Fix: declare the dependency in [workspace.dependencies] of the root Cargo.toml and write "
     "`name = { workspace = true }` in the crate; the crate's own features stay in the crate. "
@@ -86,6 +88,14 @@ def dependency_tables(manifest, path):
             yield f"target.'{target}'.{name}", table(settings, name, path)
 
 
+def entry_problem(entry):
+    if not isinstance(entry, dict) or entry.get("workspace") is not True:
+        return "does not use `workspace = true`"
+    if extra := sorted(entry.keys() - MEMBER_KEYS):
+        return f"sets {', '.join(extra)} next to `workspace = true`"
+    return None
+
+
 def check(root):
     """Returns (violations, number of members, number of dependency entries in them)."""
     root = root.resolve()
@@ -112,8 +122,8 @@ def check(root):
         for section, dependencies in dependency_tables(manifest, path):
             for name, entry in dependencies.items():
                 entries += 1
-                if not isinstance(entry, dict) or entry.get("workspace") is not True:
-                    violations.append(Violation(crate, path, section, name, "does not use `workspace = true`"))
+                if problem := entry_problem(entry):
+                    violations.append(Violation(crate, path, section, name, problem))
     return violations, len(folders), entries
 
 
