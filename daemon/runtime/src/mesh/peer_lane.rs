@@ -33,8 +33,8 @@ use super::worktree_pool::{Slot, WorktreePool};
 use super::{ConnCtx, LaneLaunch, ProcIdentity, ProcState, QuarantineDirection, RemoteLaneRunner};
 use crate::Io;
 use crate::containment::{ContainmentPolicy, SpawnIo, WorkerSandboxSpec, ensure_agent_socket_dir};
-use crate::daemon::AkortDaemon;
 use crate::error::DaemonError;
+use crate::mesh::DaemonCore;
 use crate::v1;
 
 pub const PEER_LANES_DISABLED: &str =
@@ -191,7 +191,7 @@ pub struct ReturnUpload {
 pub trait PeerLink: Send + Sync {
     fn deliver<'a>(
         &'a self,
-        daemon: &'a Arc<AkortDaemon>,
+        daemon: &'a Arc<DaemonCore>,
         env_id: &'a str,
         message_id: &'a str,
         payload: v1::PeerPayload,
@@ -199,7 +199,7 @@ pub trait PeerLink: Send + Sync {
 
     fn return_lane<'a>(
         &'a self,
-        daemon: &'a Arc<AkortDaemon>,
+        daemon: &'a Arc<DaemonCore>,
         env_id: &'a str,
         upload: ReturnUpload,
     ) -> Io<'a, Result<v1::BundleReceipt, Status>>;
@@ -210,7 +210,7 @@ pub struct MeshPeerLink;
 impl PeerLink for MeshPeerLink {
     fn deliver<'a>(
         &'a self,
-        daemon: &'a Arc<AkortDaemon>,
+        daemon: &'a Arc<DaemonCore>,
         env_id: &'a str,
         message_id: &'a str,
         payload: v1::PeerPayload,
@@ -224,7 +224,7 @@ impl PeerLink for MeshPeerLink {
 
     fn return_lane<'a>(
         &'a self,
-        daemon: &'a Arc<AkortDaemon>,
+        daemon: &'a Arc<DaemonCore>,
         env_id: &'a str,
         upload: ReturnUpload,
     ) -> Io<'a, Result<v1::BundleReceipt, Status>> {
@@ -427,7 +427,7 @@ async fn park_at(armed: &Mutex<Option<(String, Arc<TestHold>)>>, dispatch_id: &s
 
 /// Builds the B5 layout per call; held as a factory so the runtime never owns a daemon handle.
 pub type HostFactory =
-    Arc<dyn Fn(&Arc<AkortDaemon>) -> Result<DispatchHost, DaemonError> + Send + Sync>;
+    Arc<dyn Fn(&Arc<DaemonCore>) -> Result<DispatchHost, DaemonError> + Send + Sync>;
 
 pub const DEFAULT_LIMITS: RunLimits = RunLimits {
     memory_bytes: 2 * 1024 * 1024 * 1024,
@@ -611,7 +611,7 @@ impl PeerLanes {
     }
 
     /// akortd's `--mesh-lanes` host: pinned peers only, a cap of 2, and no agent command (harness wiring comes later).
-    pub fn default_for(daemon: &AkortDaemon) -> Arc<Self> {
+    pub fn default_for(daemon: &DaemonCore) -> Arc<Self> {
         Arc::new(Self::new(
             AcceptPolicy::default(),
             Arc::new(ContainedAgentRunner {
@@ -964,7 +964,7 @@ fn prove_origin(sql: &Connection, dispatch_id: &str, caller: &str) -> Result<(u6
 }
 
 async fn write<R: Send + 'static>(
-    daemon: &AkortDaemon,
+    daemon: &DaemonCore,
     decide: impl FnOnce(&Connection, i64) -> Result<R, Status> + Send + 'static,
 ) -> Result<R, Status> {
     let refusal = Arc::new(Mutex::new(None::<Status>));
@@ -1013,7 +1013,7 @@ fn set_state(
 
 /// The lane run's `ProcIdentity` in `dispatch_worktrees.sandbox_*`; live records need `launching` at the fence.
 struct LaneLedger {
-    daemon: Arc<AkortDaemon>,
+    daemon: Arc<DaemonCore>,
     dispatch_id: String,
     fence: u64,
     live: Option<Arc<LiveLane>>,
@@ -1024,7 +1024,7 @@ struct LaneLedger {
 
 impl LaneLedger {
     fn new(
-        daemon: &Arc<AkortDaemon>,
+        daemon: &Arc<DaemonCore>,
         dispatch_id: &str,
         fence: u64,
         live: Option<Arc<LiveLane>>,
@@ -1335,7 +1335,7 @@ fn reserve_launch(sql: &Connection, dispatch_id: &str, fence: u64) -> Result<boo
 /// What `build_return` needs from a lane whose run ended on its own.
 /// A `returning` lane whose run and commands are proven exited: everything its finalize and delivery need.
 struct ReturnRun {
-    daemon: Arc<AkortDaemon>,
+    daemon: Arc<DaemonCore>,
     lanes: Arc<PeerLanes>,
     host: Arc<DispatchHost>,
     pool: WorktreePool,
@@ -1348,7 +1348,7 @@ struct ReturnRun {
 }
 
 async fn start(
-    daemon: &Arc<AkortDaemon>,
+    daemon: &Arc<DaemonCore>,
     ctx: &ConnCtx,
     request: v1::StartRemoteLaneRequest,
 ) -> Result<v1::Receipt, Status> {
@@ -1427,7 +1427,7 @@ impl LaunchFailure {
 
 /// The daemon-owned launch task and driver of one admitted dispatch, from `reserve_launch` to its terminal write.
 struct Driver {
-    daemon: Arc<AkortDaemon>,
+    daemon: Arc<DaemonCore>,
     lanes: Arc<PeerLanes>,
     host: Arc<DispatchHost>,
     live: Arc<LiveLane>,
@@ -1787,7 +1787,7 @@ impl Driver {
 
 /// One terminal write after a quiescence proof: state, `exit_code`, `failure_detail` and the exit notice in one tx.
 async fn settle_terminal(
-    daemon: &Arc<AkortDaemon>,
+    daemon: &Arc<DaemonCore>,
     lanes: &PeerLanes,
     dispatch_id: &str,
     proof: Proof,
@@ -1935,7 +1935,7 @@ fn stop_on_expiry(
 
 /// The driver's BOOTTIME lease deadline, re-armed from the committed lease, until it stops the lane or is aborted.
 async fn lease_timer(
-    daemon: Arc<AkortDaemon>,
+    daemon: Arc<DaemonCore>,
     lanes: Arc<PeerLanes>,
     live: Arc<LiveLane>,
     dispatch_id: String,
@@ -2028,7 +2028,7 @@ fn rebuild_slot(pool: &WorktreePool, dispatch_id: &str, slot_id: &str) -> Option
 }
 
 /// Whether peer lanes are installed and boot reconcile has finished.
-pub fn lanes_ready(daemon: &AkortDaemon) -> bool {
+pub fn lanes_ready(daemon: &DaemonCore) -> bool {
     daemon
         .mesh()
         .peer_lanes()
@@ -2037,7 +2037,7 @@ pub fn lanes_ready(daemon: &AkortDaemon) -> bool {
 
 /// The dispatch's G3 gate lock, refused while mesh lanes are disabled.
 pub fn dispatch_gate(
-    daemon: &AkortDaemon,
+    daemon: &DaemonCore,
     dispatch_id: &str,
 ) -> Result<Arc<tokio::sync::Mutex<()>>, Status> {
     let lanes = daemon
@@ -2049,7 +2049,7 @@ pub fn dispatch_gate(
 
 /// Installs the peer-lane host and, on every newly admitted peer session (dialed or accepted), resends
 /// the pending outbox. Callers: akortd `--mesh-lanes` and in-process gates.
-pub fn install(daemon: &Arc<AkortDaemon>, lanes: Arc<PeerLanes>) -> Result<(), DaemonError> {
+pub fn install(daemon: &Arc<DaemonCore>, lanes: Arc<PeerLanes>) -> Result<(), DaemonError> {
     daemon.mesh().install_peer_lanes(lanes)?;
     super::peer_router::on_peer_connected(
         daemon,
@@ -2070,7 +2070,7 @@ pub(crate) struct CommandSandbox {
 
 /// The live lane's sandbox for `dispatch_id`, refused unless lanes are ready and the dispatch is running.
 pub(crate) async fn command_sandbox(
-    daemon: &Arc<AkortDaemon>,
+    daemon: &Arc<DaemonCore>,
     dispatch_id: &str,
 ) -> Result<CommandSandbox, Status> {
     let lanes = daemon
@@ -2149,7 +2149,7 @@ fn lane_spec(
 
 /// Slot, launch spec, `bind_run`, then B0 under the bound run id; a failure before the bind frees the claim here.
 async fn launch(
-    daemon: &Arc<AkortDaemon>,
+    daemon: &Arc<DaemonCore>,
     lanes: &PeerLanes,
     host: &DispatchHost,
     request: &v1::StartRemoteLaneRequest,
@@ -2651,7 +2651,7 @@ fn stored_return(bytes: &[u8], slot: &Slot) -> Result<ReturnUpload, String> {
 /// Frees a terminal lane's claim after its finalize and delivery tasks: slot guard, `reap_prefix` of the claim's git
 /// cgroups, the release variant, then `slot_released_at_ms`.
 async fn release_slot(
-    daemon: &Arc<AkortDaemon>,
+    daemon: &Arc<DaemonCore>,
     lanes: &PeerLanes,
     launcher: &LaneLauncher,
     pool: &WorktreePool,
@@ -2679,7 +2679,7 @@ async fn release_slot(
     stamp_released(daemon, &id).await
 }
 
-async fn stamp_released(daemon: &Arc<AkortDaemon>, dispatch_id: &str) -> Result<(), DaemonError> {
+async fn stamp_released(daemon: &Arc<DaemonCore>, dispatch_id: &str) -> Result<(), DaemonError> {
     let (id, clock) = (dispatch_id.to_owned(), daemon.mesh().clock().clone());
     write(daemon, move |sql, _| {
         sql.execute(
@@ -2696,7 +2696,7 @@ async fn stamp_released(daemon: &Arc<AkortDaemon>, dispatch_id: &str) -> Result<
 
 /// Runs off the supervisor so a slow dial never delays the watchdog.
 async fn heartbeat(
-    daemon: Arc<AkortDaemon>,
+    daemon: Arc<DaemonCore>,
     lanes: Arc<PeerLanes>,
     origin: String,
     scope: ReturnScope,
@@ -2726,7 +2726,7 @@ async fn heartbeat(
 
 /// Durable before send: the row commits `pending`, then the same delivery path [`flush_outbox`] retries.
 async fn send_outbox(
-    daemon: &Arc<AkortDaemon>,
+    daemon: &Arc<DaemonCore>,
     lanes: &Arc<PeerLanes>,
     dest: &str,
     message_id: &str,
@@ -2766,7 +2766,7 @@ impl Drop for InFlight {
 
 /// The `pending` row alone; idempotent on `(dest, message_id)`.
 async fn enqueue_outbox(
-    daemon: &Arc<AkortDaemon>,
+    daemon: &Arc<DaemonCore>,
     dest: &str,
     message_id: &str,
     scope: &ReturnScope,
@@ -2810,7 +2810,7 @@ fn enqueue_in_tx(
 /// Delivers one claimed row's stored payload if it is still `pending`, the send bounded by `PEER_RPC_DEADLINE`;
 /// only a receipt marks it `sent`.
 async fn deliver_pending(
-    daemon: &Arc<AkortDaemon>,
+    daemon: &Arc<DaemonCore>,
     lanes: &PeerLanes,
     claim: &InFlight,
 ) -> Result<(), Status> {
@@ -2854,7 +2854,7 @@ const FLUSH_BATCH: i64 = 256;
 
 /// The mesh sweep tick's peer-lane step: wakes the origin dispatcher and the staged-attempt GC (neither is
 /// awaited), then resends every `pending` `peer_outbox` row; a no-op without `--mesh-lanes`.
-pub async fn flush_outbox(daemon: &Arc<AkortDaemon>) {
+pub async fn flush_outbox(daemon: &Arc<DaemonCore>) {
     super::dispatch::sweep(daemon.environment_id());
     if let Some(lanes) = daemon.mesh().peer_lanes() {
         wake_gc(daemon, &lanes);
@@ -2864,7 +2864,7 @@ pub async fn flush_outbox(daemon: &Arc<AkortDaemon>) {
 }
 
 /// Runs staged-attempt GC passes off the tick, one runner at a time, until a pass reports nothing more due.
-fn wake_gc(daemon: &Arc<AkortDaemon>, lanes: &Arc<PeerLanes>) {
+fn wake_gc(daemon: &Arc<DaemonCore>, lanes: &Arc<PeerLanes>) {
     if lanes.require_ready().is_err() || lanes.gc_running.swap(true, Ordering::AcqRel) {
         return;
     }
@@ -2900,7 +2900,7 @@ impl Drop for GcRunning {
 }
 
 /// Resends `pending` rows oldest first, each in its own task; rows already in flight are skipped, never awaited.
-async fn flush(daemon: &Arc<AkortDaemon>, only_dest: Option<String>) {
+async fn flush(daemon: &Arc<DaemonCore>, only_dest: Option<String>) {
     let Some(lanes) = daemon.mesh().peer_lanes() else {
         return;
     };
@@ -2942,7 +2942,7 @@ async fn flush(daemon: &Arc<AkortDaemon>, only_dest: Option<String>) {
 }
 
 async fn renew(
-    daemon: &Arc<AkortDaemon>,
+    daemon: &Arc<DaemonCore>,
     ctx: &ConnCtx,
     request: v1::RenewDispatchLeaseRequest,
 ) -> Result<v1::Receipt, Status> {
@@ -3211,7 +3211,7 @@ fn cancel_tx(
 }
 
 async fn cancel(
-    daemon: &Arc<AkortDaemon>,
+    daemon: &Arc<DaemonCore>,
     ctx: &ConnCtx,
     dispatch_id: &str,
     dispatch_fence: u64,
@@ -3235,7 +3235,7 @@ async fn cancel(
 }
 
 async fn commit_cancel(
-    daemon: Arc<AkortDaemon>,
+    daemon: Arc<DaemonCore>,
     lanes: Arc<PeerLanes>,
     origin: String,
     dispatch_id: String,
@@ -3288,7 +3288,7 @@ pub struct ReconcileReport {
 /// akortd runs it only on the `--mesh-lanes` path: a daemon restarted without the flag leaves these rows
 /// untouched (no lazy partial action), and the next start with it reconciles them. In-process gates call it
 /// explicitly after `install_peer_lanes`.
-pub async fn boot_reconcile(daemon: &Arc<AkortDaemon>) -> Result<ReconcileReport, DaemonError> {
+pub async fn boot_reconcile(daemon: &Arc<DaemonCore>) -> Result<ReconcileReport, DaemonError> {
     let lanes = daemon
         .mesh()
         .peer_lanes()
@@ -3356,7 +3356,7 @@ pub async fn boot_reconcile(daemon: &Arc<AkortDaemon>) -> Result<ReconcileReport
 
 /// `→ stopping` for a row boot could not settle, before readiness: no command admission, no renewal, no supervisor.
 /// [`settle_stopped`] (the tick) or a later boot finishes it once every exit is proven.
-async fn stop_unsettled(daemon: &Arc<AkortDaemon>, dispatch_id: &str) -> Result<(), DaemonError> {
+async fn stop_unsettled(daemon: &Arc<DaemonCore>, dispatch_id: &str) -> Result<(), DaemonError> {
     let id = dispatch_id.to_owned();
     write(daemon, move |sql, _| {
         sql.execute(
@@ -3382,7 +3382,7 @@ struct Unfinished {
 }
 
 async fn reconcile_row(
-    daemon: &Arc<AkortDaemon>,
+    daemon: &Arc<DaemonCore>,
     lanes: &Arc<PeerLanes>,
     host: &Arc<DispatchHost>,
     unfinished: Unfinished,
@@ -3509,7 +3509,7 @@ struct HeldClaim {
 /// Frees the claims of terminal rows a crash or a dropped driver left held, after their commands' exit proof.
 /// `unbound` (boot only) adds rows that crashed before their `slot_id` write, which the held-slot index omits.
 async fn release_terminal_claims(
-    daemon: &Arc<AkortDaemon>,
+    daemon: &Arc<DaemonCore>,
     lanes: &Arc<PeerLanes>,
     unbound: bool,
 ) -> Result<(), DaemonError> {
@@ -3595,7 +3595,7 @@ async fn release_terminal_claims(
 /// Settles driverless `stopping` rows (boot's [`stop_unsettled`]) once the lane's exit is recorded and
 /// `drain_attached` proves every attached command exited; their claims are then freed as terminal.
 async fn settle_stopped(
-    daemon: &Arc<AkortDaemon>,
+    daemon: &Arc<DaemonCore>,
     lanes: &Arc<PeerLanes>,
 ) -> Result<(), DaemonError> {
     let (mut after, mut host) = (String::new(), None);
@@ -3664,7 +3664,7 @@ async fn settle_stopped(
 
 /// Runs [`settle_stopped`] then [`release_terminal_claims`] off the sweep tick, one runner at a time. Each recovery
 /// waits at most [`RECOVERY_BOUND`] (its kill is already issued), so a stuck command never starves the claim pass.
-fn wake_reclaim(daemon: &Arc<AkortDaemon>, lanes: &Arc<PeerLanes>) {
+fn wake_reclaim(daemon: &Arc<DaemonCore>, lanes: &Arc<PeerLanes>) {
     if lanes.require_ready().is_err() || lanes.reclaim_running.swap(true, Ordering::AcqRel) {
         return;
     }
@@ -3685,7 +3685,7 @@ fn wake_reclaim(daemon: &Arc<AkortDaemon>, lanes: &Arc<PeerLanes>) {
 /// Frees every pool claim naming `dispatch_id`, including one taken before its `slot_id` write; with none left,
 /// only stamps `slot_released_at_ms`.
 async fn release_claims(
-    daemon: &Arc<AkortDaemon>,
+    daemon: &Arc<DaemonCore>,
     lanes: &PeerLanes,
     launcher: &LaneLauncher,
     pool: &WorktreePool,
@@ -3765,7 +3765,7 @@ fn into_daemon(status: Status) -> DaemonError {
 }
 
 pub async fn start_remote_lane(
-    daemon: &Arc<AkortDaemon>,
+    daemon: &Arc<DaemonCore>,
     ctx: &ConnCtx,
     request: v1::StartRemoteLaneRequest,
 ) -> Result<v1::Receipt, DaemonError> {
@@ -3773,7 +3773,7 @@ pub async fn start_remote_lane(
 }
 
 pub async fn renew_dispatch_lease(
-    daemon: &Arc<AkortDaemon>,
+    daemon: &Arc<DaemonCore>,
     ctx: &ConnCtx,
     request: v1::RenewDispatchLeaseRequest,
 ) -> Result<v1::Receipt, DaemonError> {
@@ -3782,7 +3782,7 @@ pub async fn renew_dispatch_lease(
 
 /// Peer-side cancel: kills the lane's cgroup, waits for exit proof, then emits `CancelAck`.
 pub async fn cancel_lane(
-    daemon: &Arc<AkortDaemon>,
+    daemon: &Arc<DaemonCore>,
     ctx: &ConnCtx,
     dispatch_id: &str,
     dispatch_fence: u64,
@@ -3796,7 +3796,7 @@ pub async fn cancel_lane(
 
 /// `peer_mesh_service!` handler: keeps PERMISSION_DENIED for fence/orphan refusals.
 pub async fn start_remote_lane_rpc(
-    daemon: &Arc<AkortDaemon>,
+    daemon: &Arc<DaemonCore>,
     request: Request<v1::StartRemoteLaneRequest>,
 ) -> Result<v1::Receipt, Status> {
     let ctx = super::conn_ctx(&request);
@@ -3804,7 +3804,7 @@ pub async fn start_remote_lane_rpc(
 }
 
 pub async fn renew_dispatch_lease_rpc(
-    daemon: &Arc<AkortDaemon>,
+    daemon: &Arc<DaemonCore>,
     request: Request<v1::RenewDispatchLeaseRequest>,
 ) -> Result<v1::Receipt, Status> {
     let ctx = super::conn_ctx(&request);
@@ -3813,7 +3813,7 @@ pub async fn renew_dispatch_lease_rpc(
 
 /// The origin's forwarded `CancelDispatch` arriving at this peer.
 pub async fn cancel_dispatch_rpc(
-    daemon: &Arc<AkortDaemon>,
+    daemon: &Arc<DaemonCore>,
     request: Request<v1::CancelDispatchRequest>,
 ) -> Result<v1::Receipt, Status> {
     let ctx = super::conn_ctx(&request);
@@ -3854,7 +3854,7 @@ mod tests {
     use tokio::sync::Notify;
 
     use super::*;
-    use crate::daemon::DaemonConfig;
+    use crate::daemon::{AkortDaemon, DaemonConfig};
     use crate::mesh::clock::FakeBootClock;
     use crate::mesh::{BootClock, ChannelBinding, Locality, MeshPeer, PeerPin, Transport};
 
@@ -4102,7 +4102,7 @@ mod tests {
     impl PeerLink for RecordingLink {
         fn deliver<'a>(
             &'a self,
-            _daemon: &'a Arc<AkortDaemon>,
+            _daemon: &'a Arc<DaemonCore>,
             env_id: &'a str,
             message_id: &'a str,
             payload: v1::PeerPayload,
@@ -4129,7 +4129,7 @@ mod tests {
 
         fn return_lane<'a>(
             &'a self,
-            _daemon: &'a Arc<AkortDaemon>,
+            _daemon: &'a Arc<DaemonCore>,
             _env_id: &'a str,
             upload: ReturnUpload,
         ) -> Io<'a, Result<v1::BundleReceipt, Status>> {
@@ -4228,7 +4228,7 @@ mod tests {
     }
 
     /// `DispatchHost::for_daemon` with the libtest shim instead of the akortd binary.
-    fn test_host(daemon: &Arc<AkortDaemon>) -> Result<DispatchHost, DaemonError> {
+    fn test_host(daemon: &Arc<DaemonCore>) -> Result<DispatchHost, DaemonError> {
         DispatchHost::new(
             daemon,
             lane_process::test_launcher(daemon.mesh(), crate::SHIM_ENTRY),

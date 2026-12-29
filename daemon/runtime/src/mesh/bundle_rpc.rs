@@ -1,8 +1,8 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use crate::daemon::AkortDaemon;
 use crate::error::DaemonError;
+use crate::mesh::DaemonCore;
 use crate::mesh::bundle::{
     GC_BATCH, GC_DUE, GcPass, GcRow, Received, Staged, answer_negotiation, check_candidates,
     check_claims, mesh_sender, missing_receipt, reject, stage_present_tip,
@@ -15,7 +15,7 @@ use crate::v1;
 /// Peer side: answers only from the calling origin's own mirror of `repo_id` (never another origin's),
 /// and never creates it; an origin with no mirror yet shares no base.
 pub async fn negotiate_bundle_refs(
-    daemon: &Arc<AkortDaemon>,
+    daemon: &Arc<DaemonCore>,
     ctx: &ConnCtx,
     request: v1::NegotiateBundleRefsRequest,
 ) -> Result<v1::NegotiateBundleRefsResponse, DaemonError> {
@@ -41,7 +41,7 @@ pub(crate) async fn negotiate_with(
 
 /// A dispatch this host already tombstoned at or past `fence` takes no more bundles.
 async fn tombstoned(
-    daemon: &AkortDaemon,
+    daemon: &DaemonCore,
     dispatch_id: &str,
     fence: u64,
 ) -> Result<bool, DaemonError> {
@@ -62,7 +62,7 @@ async fn tombstoned(
 /// quarantine into the mirror. An `EmptyDeltaNotice` only stages a tip the mirror already holds.
 /// §2.5: UNAVAILABLE until peer lanes finished boot reconcile (an embedded listener can serve before that).
 pub async fn stream_git_bundle<S>(
-    daemon: &Arc<AkortDaemon>,
+    daemon: &Arc<DaemonCore>,
     ctx: &ConnCtx,
     chunks: S,
 ) -> Result<v1::BundleReceipt, tonic::Status>
@@ -76,7 +76,7 @@ where
 }
 
 async fn receive_dispatch_bundle<S>(
-    daemon: &Arc<AkortDaemon>,
+    daemon: &Arc<DaemonCore>,
     ctx: &ConnCtx,
     chunks: S,
 ) -> Result<v1::BundleReceipt, DaemonError>
@@ -148,7 +148,7 @@ where
 }
 
 async fn gc_write<R: Send + 'static>(
-    daemon: &AkortDaemon,
+    daemon: &DaemonCore,
     write: impl FnOnce(&rusqlite::Connection) -> rusqlite::Result<R> + Send + 'static,
 ) -> Result<R, DaemonError> {
     daemon

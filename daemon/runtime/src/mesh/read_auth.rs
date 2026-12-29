@@ -10,8 +10,8 @@ use subtle::ConstantTimeEq;
 use tonic::Status;
 
 use super::{ChannelBinding, ConnCtx, MeshRuntime, Scope, Transport};
-use crate::daemon::AkortDaemon;
 use crate::identity::{Actor, ActorKind};
+use crate::mesh::DaemonCore;
 pub use crate::mesh::{evict_device, evict_peer};
 use crate::v1;
 
@@ -163,7 +163,7 @@ fn bytes32(bytes: &[u8], field: &str) -> Result<[u8; 32], Status> {
 }
 
 async fn on_writer<R: Send + 'static>(
-    daemon: &AkortDaemon,
+    daemon: &DaemonCore,
     decide: impl FnOnce(&Connection) -> Result<R, Status> + Send + 'static,
 ) -> Result<R, Status> {
     let refusal = Arc::new(parking_lot::Mutex::new(None));
@@ -322,7 +322,7 @@ fn live_peer_pub(sql: &Connection, env_id: &str) -> Result<Option<[u8; 32]>, Sta
 
 /// Destination: hands a single-use nonce to a live relaying peer or to the device itself.
 pub async fn issue_read_challenge(
-    daemon: &Arc<AkortDaemon>,
+    daemon: &Arc<DaemonCore>,
     ctx: &ConnCtx,
     request: v1::IssueReadChallengeRequest,
 ) -> Result<v1::IssueReadChallengeResponse, Status> {
@@ -424,7 +424,7 @@ fn challenge_bound_to(nonce: &[u8], device_id: &str, issuer: &[u8]) -> bool {
 
 /// Destination: verifies an `h_cd`-bound proof and consumes its challenge and nonce in one writer transaction.
 pub async fn verify_read_proof(
-    daemon: &Arc<AkortDaemon>,
+    daemon: &Arc<DaemonCore>,
     ctx: &ConnCtx,
     caller: &Actor,
     proof: &v1::DeviceReadProof,
@@ -563,7 +563,7 @@ fn verify_grant_blob(
 
 /// Gateway: verifies a grant returned upstream against the destination's pin before it is cached.
 pub async fn verify_upstream_grant(
-    daemon: &Arc<AkortDaemon>,
+    daemon: &Arc<DaemonCore>,
     authorized: &ReadAuthorized,
     grant: &v1::CacheReadGrant,
 ) -> Result<VerifiedGrant, Status> {
@@ -587,7 +587,7 @@ pub struct CacheRow<'a> {
 
 /// Gateway: verifies the upstream grant and persists it with its row in one writer transaction.
 pub async fn store_upstream_grant(
-    daemon: &Arc<AkortDaemon>,
+    daemon: &Arc<DaemonCore>,
     authorized: &ReadAuthorized,
     grant: &v1::CacheReadGrant,
     row: CacheRow<'_>,
@@ -712,7 +712,7 @@ fn cached_grant(
 
 /// Gateway: every call needs an `h_cg` proof; a miss or live tail also needs an upstream `read_proof`.
 pub async fn authorize_gateway_read(
-    daemon: &Arc<AkortDaemon>,
+    daemon: &Arc<DaemonCore>,
     ctx: &ConnCtx,
     actor: &Actor,
     request: GatewayReadRequest<'_>,
@@ -787,7 +787,7 @@ pub fn sweep_expired_sql(sql: &Connection, now_ms: u64) -> rusqlite::Result<usiz
     Ok(removed)
 }
 
-pub async fn sweep_expired(daemon: &Arc<AkortDaemon>) -> Result<usize, Status> {
+pub async fn sweep_expired(daemon: &Arc<DaemonCore>) -> Result<usize, Status> {
     let now = now_ms(daemon.mesh());
     on_writer(daemon, move |sql| {
         sweep_expired_sql(sql, now).map_err(sql_status)
@@ -798,7 +798,7 @@ pub async fn sweep_expired(daemon: &Arc<AkortDaemon>) -> Result<usize, Status> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::daemon::DaemonConfig;
+    use crate::daemon::{AkortDaemon, DaemonConfig};
     use crate::mesh::clock::FakeBootClock;
     use crate::mesh::{DeviceGrant, MeshPeer, PeerPin, ScopeSet, insert_device_key, pin_peer};
 

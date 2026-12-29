@@ -1,10 +1,12 @@
 //! Sovereign mesh runtime (plan 3D-1): the kernel's connection context and device registry, plus transport and services.
 
+mod account_fence;
 mod attempt_ledger;
 pub mod bundle;
 mod bundle_rpc;
 mod conn;
 pub mod coord_tunnel;
+mod core;
 pub mod credentials;
 #[doc(hidden)]
 pub mod devices;
@@ -27,8 +29,10 @@ pub mod service;
 pub mod transport;
 
 #[cfg(test)]
-use crate::daemon::PeerTransport;
+use crate::identity::PeerTransport;
+pub use crate::mesh::account_fence::AccountPoolFence;
 pub use crate::mesh::conn::{conn_ctx, peer_addr};
+pub use crate::mesh::core::{CoreParts, DaemonCore};
 pub use crate::mesh::mesh_host::{MeshHost, connection_actor};
 #[cfg(any(test, feature = "mesh-test-hooks"))]
 pub use akort_daemon_kernel::mesh::failpoint;

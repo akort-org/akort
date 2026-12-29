@@ -20,6 +20,7 @@ mod account_login;
 mod agent_tokens;
 mod bridge_mint_queue;
 mod bridge_tokens;
+mod drop_order;
 mod finding_evidence;
 mod ledger;
 mod owner_only;

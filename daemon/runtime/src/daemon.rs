@@ -2,16 +2,16 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 
-use tokio::sync::{Notify, watch};
+use tokio::sync::Notify;
 use zeroize::Zeroizing;
 
 use akort_daemon_containment::daemon::instance;
 use akort_daemon_routing::routing::provider_port::AccountProviders;
 
 use crate::clock::Clock;
-use crate::file_lock::HeldFileLock;
+use crate::mesh::DaemonCore;
 use crate::storage::Store;
-use crate::{mesh, mission, plan_engine};
+use crate::{mission, plan_engine};
 
 mod accessors;
 mod account_login;
@@ -71,12 +71,11 @@ pub const DEFAULT_RAM_LOW_WATERMARK_PCT: u32 = 65;
 pub const DEFAULT_IDLE_HIBERNATE_SECS: u64 = 600;
 
 pub struct AkortDaemon {
-    pub(crate) store: Store,
+    pub(crate) store: Arc<Store>,
     pub(crate) clock: Arc<dyn Clock>,
     pub(crate) outbox_notify: Arc<Notify>,
     /// Signalled each time the outbox worker blocks (parked or in backoff) with no `outbox_notify` wake pending.
     pub(crate) outbox_parked: Arc<Notify>,
-    pub(crate) shutdown_tx: watch::Sender<bool>,
     pub(crate) active_outbox_workers: Arc<AtomicUsize>,
     pub(crate) agent_runner: Option<Arc<dyn mission::AgentRunner>>,
     title_generator: Arc<dyn mission::title::TitleGenerator>,
@@ -84,8 +83,6 @@ pub struct AkortDaemon {
     user_home: Option<PathBuf>,
     active_title_jobs: Arc<parking_lot::Mutex<std::collections::HashSet<String>>>,
     self_weak: std::sync::OnceLock<std::sync::Weak<AkortDaemon>>,
-    state_dir: PathBuf,
-    state_lock: parking_lot::Mutex<Option<HeldFileLock>>,
     /// This daemon's process, stamped on every attempt it reserves.
     instance: String,
     /// Earlier daemon processes of this store not yet proven gone when this one took the lock.
@@ -98,8 +95,6 @@ pub struct AkortDaemon {
     idle_hibernate_secs: u64,
     #[cfg(any(test, feature = "dev-insecure-plaintext"))]
     allow_insecure_plaintext_remote: bool,
-    mesh: mesh::MeshHost,
-    mesh_work_root: Option<PathBuf>,
     workspaces: Option<Arc<crate::harness::workspace::WorkspaceResolver>>,
     verify: plan_engine::verify::VerifyConfig,
     akd_bridge: crate::design::akd_bridge::AkortDesignBridge,
@@ -113,8 +108,17 @@ pub struct AkortDaemon {
     desktop: Arc<crate::desktop::DesktopHub>,
     /// Set once an activation closes admission; external work is refused until the process restarts or rolls back.
     draining_for_update: Arc<AtomicBool>,
-    /// Keeps the verified state directory pinned for the daemon's lifetime.
-    _state_dir_pin: Option<crate::ipc::VerifiedDir>,
     #[cfg(test)]
     enqueue_probe: parking_lot::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    /// Last on purpose: it owns the state lock, which must outlive this struct's own handle on `store`.
+    core: Arc<DaemonCore>,
+}
+
+/// `Arc<DaemonCore>` rather than `DaemonCore`, so `&Arc<AkortDaemon>` coerces to `&Arc<DaemonCore>`.
+impl std::ops::Deref for AkortDaemon {
+    type Target = Arc<DaemonCore>;
+
+    fn deref(&self) -> &Arc<DaemonCore> {
+        &self.core
+    }
 }

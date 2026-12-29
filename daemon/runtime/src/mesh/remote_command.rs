@@ -30,6 +30,7 @@ use crate::Io;
 use crate::containment::{ContainmentPolicy, SpawnIo, WorkerSandboxSpec};
 use crate::daemon::AkortDaemon;
 use crate::error::{DaemonError, Rejection, gate_blocked, issue, issue_status, not_found};
+use crate::mesh::DaemonCore;
 use crate::storage::{Accepted, Decision, Tx};
 use crate::v1;
 use crate::v1::IssueCode;
@@ -139,14 +140,14 @@ type AttachedKey = (PathBuf, String);
 static ATTACHED: LazyLock<Mutex<HashMap<AttachedKey, watch::Sender<usize>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-fn attached_key(daemon: &AkortDaemon, dispatch_id: &str) -> AttachedKey {
+fn attached_key(daemon: &DaemonCore, dispatch_id: &str) -> AttachedKey {
     (daemon.state_dir().to_path_buf(), dispatch_id.to_owned())
 }
 
 /// One attached launcher, registered before its exec claim and released when its task ends.
 pub(crate) struct Attached(AttachedKey);
 
-pub(crate) fn attach(daemon: &AkortDaemon, dispatch_id: &str) -> Attached {
+pub(crate) fn attach(daemon: &DaemonCore, dispatch_id: &str) -> Attached {
     let key = attached_key(daemon, dispatch_id);
     ATTACHED
         .lock()
@@ -217,7 +218,7 @@ fn log_page(
         .collect()
 }
 
-fn still_authorized(daemon: &AkortDaemon, authorized: &ReadAuthorized) -> Result<(), Status> {
+fn still_authorized(daemon: &DaemonCore, authorized: &ReadAuthorized) -> Result<(), Status> {
     let now = u64::try_from(daemon.mesh().clock().now_ms()).unwrap_or(u64::MAX);
     if !authorized.is_current(daemon.mesh()) || now >= authorized.expires_at_ms {
         return Err(Status::permission_denied("log read authorization ended"));
@@ -270,7 +271,7 @@ pub async fn stream_remote_command_logs(
     }
     let (sender, receiver) = tokio::sync::mpsc::channel(LOG_PAGE);
     let tail = LogTail {
-        daemon: daemon.clone(),
+        daemon: daemon.core().clone(),
         authorized: authorized.clone(),
         appended: appends(&command_id),
         command_id,
@@ -282,12 +283,12 @@ pub async fn stream_remote_command_logs(
             let _ = sender.send(Err(status)).await;
         }
     });
-    Ok(emit(daemon.clone(), authorized, authz, receiver))
+    Ok(emit(daemon.core().clone(), authorized, authz, receiver))
 }
 
 /// The outbound log stream: queued frames are rechecked as they leave, and a revoke drops everything still buffered.
 fn emit(
-    daemon: Arc<AkortDaemon>,
+    daemon: Arc<DaemonCore>,
     authorized: ReadAuthorized,
     authz: watch::Receiver<u64>,
     queued: tokio::sync::mpsc::Receiver<Result<v1::LogChunk, Status>>,
@@ -304,7 +305,7 @@ fn emit(
 
 /// Ends the stream with `PERMISSION_DENIED` at the first frame emitted at or past expiry or after an authz change.
 struct AtEmission {
-    daemon: Arc<AkortDaemon>,
+    daemon: Arc<DaemonCore>,
     authorized: ReadAuthorized,
     queued: Option<tokio_stream::wrappers::ReceiverStream<Result<v1::LogChunk, Status>>>,
 }
@@ -329,7 +330,7 @@ impl Stream for AtEmission {
 }
 
 struct LogTail {
-    daemon: Arc<AkortDaemon>,
+    daemon: Arc<DaemonCore>,
     authorized: ReadAuthorized,
     appended: watch::Receiver<u64>,
     command_id: String,
@@ -525,7 +526,7 @@ pub(crate) fn reserve_exec(tx: &mut Tx, request: &v1::RunRemoteCommandRequest) -
 }
 
 async fn write<R: Send + 'static>(
-    daemon: &AkortDaemon,
+    daemon: &DaemonCore,
     apply: impl FnOnce(&Connection, i64) -> rusqlite::Result<R> + Send + 'static,
 ) -> Result<R, Status> {
     daemon
@@ -539,7 +540,7 @@ async fn write<R: Send + 'static>(
 
 /// The single exec right: digest, live pin, admitting lane with an unexpired lease, held lease; returns the persisted spec.
 async fn claim_exec(
-    daemon: &AkortDaemon,
+    daemon: &DaemonCore,
     request: &v1::RunRemoteCommandRequest,
 ) -> Result<Option<v1::RunRemoteCommandRequest>, Status> {
     if !peer_lane::lanes_ready(daemon) {
@@ -645,7 +646,7 @@ pub async fn run_remote_command(
 
 /// Claim and launch in one daemon-owned task, attached before the claim, so a dropped handler can't strand a claim.
 fn launch_claimed(
-    daemon: &Arc<AkortDaemon>,
+    daemon: &Arc<DaemonCore>,
     request: v1::RunRemoteCommandRequest,
 ) -> tokio::sync::oneshot::Receiver<Result<bool, Status>> {
     let (claimed, outcome) = tokio::sync::oneshot::channel();
@@ -672,13 +673,13 @@ fn launch_claimed(
 
 /// S7 identity records: `spawning`/`gated` need an admitting lane, `running` also G3 and its lease; `exited` is unconditional.
 pub(crate) struct CommandLedger {
-    daemon: Arc<AkortDaemon>,
+    daemon: Arc<DaemonCore>,
     command_id: String,
     dispatch_id: String,
 }
 
 impl CommandLedger {
-    fn new(daemon: &Arc<AkortDaemon>, command_id: &str, dispatch_id: &str) -> Self {
+    fn new(daemon: &Arc<DaemonCore>, command_id: &str, dispatch_id: &str) -> Self {
         Self {
             daemon: daemon.clone(),
             command_id: command_id.to_owned(),
@@ -775,7 +776,7 @@ impl ProcLedger for CommandLedger {
 }
 
 struct LogSink {
-    daemon: Arc<AkortDaemon>,
+    daemon: Arc<DaemonCore>,
     command_id: String,
     ordinal: std::sync::atomic::AtomicU64,
     kept: std::sync::atomic::AtomicU64,
@@ -819,7 +820,7 @@ impl LogSink {
 }
 
 async fn settle(
-    daemon: &AkortDaemon,
+    daemon: &DaemonCore,
     command_id: &str,
     state: &'static str,
     exit_code: Option<i32>,
@@ -837,7 +838,7 @@ async fn settle(
 
 /// Runs the claimed spec in its dispatch's live slot; a refused sandbox is a proven non-exec.
 async fn execute(
-    daemon: &Arc<AkortDaemon>,
+    daemon: &Arc<DaemonCore>,
     request: v1::RunRemoteCommandRequest,
 ) -> Result<(), Status> {
     match peer_lane::command_sandbox(daemon, &request.dispatch_id).await {
@@ -860,7 +861,7 @@ async fn execute(
 
 /// B0 launch of one attached command; exit recorded only after the S7 proof, output past [`MAX_LOG_BYTES`] dropped.
 pub(crate) async fn run_attached(
-    daemon: &Arc<AkortDaemon>,
+    daemon: &Arc<DaemonCore>,
     launcher: &LaneLauncher,
     sandbox: WorkerSandboxSpec,
     limits: &RunLimits,
@@ -952,7 +953,7 @@ fn unproven(
 }
 
 /// `cgroup.kill` every attached run of `dispatch_id` that has a cgroup; one not created yet aborts at its gate.
-async fn kill_attached(daemon: &AkortDaemon, dispatch_id: &str) -> Result<(), DaemonError> {
+async fn kill_attached(daemon: &DaemonCore, dispatch_id: &str) -> Result<(), DaemonError> {
     let id = dispatch_id.to_owned();
     let runs = daemon
         .query_ledger(move |sql| Ok(unproven(sql, Some(&id))?))
@@ -971,7 +972,7 @@ async fn kill_attached(daemon: &AkortDaemon, dispatch_id: &str) -> Result<(), Da
 
 /// Removes the cgroup of every command of `dispatch_id` whose exit proof is recorded; a retry after a recovery that
 /// stopped between its proof commit and the removal. `rmdir` never removes a populated cgroup.
-async fn reap_proven(daemon: &AkortDaemon, dispatch_id: &str) -> Result<(), DaemonError> {
+async fn reap_proven(daemon: &DaemonCore, dispatch_id: &str) -> Result<(), DaemonError> {
     let id = dispatch_id.to_owned();
     let paths = daemon
         .query_ledger(move |sql| {
@@ -1005,7 +1006,7 @@ async fn reap_proven(daemon: &AkortDaemon, dispatch_id: &str) -> Result<(), Daem
 
 /// Proves every command attached to `dispatch_id` exited, killing them once `kill` flips; needs admission closed; returns the latest exit.
 pub async fn drain_attached(
-    daemon: &Arc<AkortDaemon>,
+    daemon: &Arc<DaemonCore>,
     launcher: &LaneLauncher,
     dispatch_id: &str,
     mut kill: watch::Receiver<bool>,
@@ -1105,7 +1106,7 @@ pub struct CommandReconcile {
 
 /// Boot, before lane recovery: kill and prove every recorded run (legacy rows too), then mark unfinished rows
 /// `exec_uncertain`. A failed proof quarantines only its lane: the row keeps `sandbox_exited_at_ms` NULL.
-pub async fn boot_reconcile(daemon: &Arc<AkortDaemon>) -> Result<CommandReconcile, Status> {
+pub async fn boot_reconcile(daemon: &Arc<DaemonCore>) -> Result<CommandReconcile, Status> {
     let runs = daemon.query_ledger(|sql| Ok(unproven(sql, None)?)).await?;
     if !runs.is_empty() {
         let launcher = LaneLauncher::new(daemon.mesh()).map_err(Status::from)?;
@@ -1315,7 +1316,7 @@ mod tests {
         queued: tokio::sync::mpsc::Receiver<Result<v1::LogChunk, Status>>,
     ) -> LogStream {
         let authz = fx.daemon.mesh().subscribe_authz(&authorized.device_id);
-        emit(fx.daemon.clone(), authorized, authz, queued)
+        emit(fx.daemon.core().clone(), authorized, authz, queued)
     }
 
     async fn rows(fx: &Fx) -> i64 {

@@ -1,4 +1,5 @@
 use super::*;
+use crate::file_lock::HeldFileLock;
 
 #[test]
 fn plaintext_listeners_stay_on_loopback_unless_explicitly_allowed() {

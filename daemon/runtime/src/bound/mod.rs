@@ -1,3 +1,4 @@
+pub(crate) mod account_fence;
 #[doc(hidden)]
 pub mod accounts;
 #[doc(hidden)]

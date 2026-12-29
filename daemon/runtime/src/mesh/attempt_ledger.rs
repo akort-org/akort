@@ -1,14 +1,14 @@
 use rusqlite::params;
 
 use crate::Io;
-use crate::daemon::AkortDaemon;
 use crate::error::{DaemonError, issue};
+use crate::mesh::DaemonCore;
 use crate::mesh::QuarantineState;
 use crate::mesh::quarantine::{
     AttemptBinding, AttemptKey, AttemptLedger, decode_packs, encode_packs, reject, ttl_ms,
 };
 
-impl AttemptLedger for AkortDaemon {
+impl AttemptLedger for DaemonCore {
     fn begin<'a>(
         &'a self,
         key: &'a AttemptKey,
@@ -208,7 +208,7 @@ impl AttemptLedger for AkortDaemon {
 }
 
 async fn host_write(
-    daemon: &AkortDaemon,
+    daemon: &DaemonCore,
     write: impl FnOnce(&rusqlite::Connection) -> rusqlite::Result<usize> + Send + 'static,
 ) -> Result<usize, DaemonError> {
     daemon

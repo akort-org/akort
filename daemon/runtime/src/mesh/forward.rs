@@ -15,6 +15,7 @@ use super::{ConnCtx, DispatchState, MeshPeer, MeshRuntime, Scope, ScopeSet, Tran
 use crate::authz;
 use crate::daemon::{AkortDaemon, AuthorizeCheck, Command, CommandIdentity};
 use crate::identity::{Actor, PeerTransport};
+use crate::mesh::DaemonCore;
 use crate::server::{ACTOR_HEADER, CREDENTIAL_HEADER, DEVICE_HEADER};
 use crate::state::DaemonState;
 use crate::storage::{CommandEnvelope, PreReplayGuard};
@@ -483,7 +484,7 @@ pub(crate) async fn caller<T>(
         .await
 }
 
-async fn target_pinned(daemon: &Arc<AkortDaemon>, env_id: &str) -> Result<bool, Status> {
+async fn target_pinned(daemon: &Arc<DaemonCore>, env_id: &str) -> Result<bool, Status> {
     let env_id = env_id.to_owned();
     daemon
         .query_ledger(move |sql| {
@@ -498,7 +499,7 @@ async fn target_pinned(daemon: &Arc<AkortDaemon>, env_id: &str) -> Result<bool, 
 
 /// Gateway ingress for a client hop; `Ok` means the envelope may be relayed unchanged.
 pub async fn gateway_ingress_check(
-    daemon: &Arc<AkortDaemon>,
+    daemon: &Arc<DaemonCore>,
     actor: &Actor,
     ctx: &ConnCtx,
     envelope: &v1::ForwardedCommandEnvelope,
@@ -535,7 +536,7 @@ pub async fn forward_signed_command(
 
 /// Relays an ingress-checked envelope unchanged to `target_env_id`; `peer_router` replaces this body.
 pub async fn relay_to_destination(
-    daemon: &Arc<AkortDaemon>,
+    daemon: &Arc<DaemonCore>,
     envelope: v1::ForwardedCommandEnvelope,
 ) -> Result<v1::Receipt, Status> {
     super::peer_router::relay_forward(daemon, envelope).await

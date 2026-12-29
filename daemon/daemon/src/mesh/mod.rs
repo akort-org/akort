@@ -14,7 +14,7 @@ pub use akort_daemon_kernel::mesh::{
 };
 pub use akort_daemon_lanes::lane::{LaneLaunch, RemoteLaneRunner};
 
-pub use akort_daemon_runtime::mesh::{conn_ctx, connection_actor};
+pub use akort_daemon_runtime::mesh::{DaemonCore, conn_ctx, connection_actor};
 
 pub mod clock {
     pub use akort_daemon_kernel::mesh::clock::{FakeBootClock, SystemBootClock};

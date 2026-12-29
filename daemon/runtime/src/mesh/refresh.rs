@@ -14,7 +14,7 @@ use super::credentials::{
     load_peer_ed25519, now_ms, read, tombstone_grant, verify_proof, write,
 };
 use super::{Activation, ConnCtx, CredentialAccountState, TokenEndpointError, TokenGrant};
-use crate::daemon::AkortDaemon;
+use crate::mesh::DaemonCore;
 pub use crate::mesh::account_locks::AccountLocks;
 use crate::v1;
 
@@ -63,7 +63,7 @@ fn kind_sql(kind: v1::CredentialGrantKind) -> &'static str {
 /// Class 1 (`Static`) credentials neither expire nor refresh, so an OAuth bearer cannot be
 /// enrolled as static to slip past D8.
 pub async fn authorize_account(
-    daemon: &Arc<AkortDaemon>,
+    daemon: &Arc<DaemonCore>,
     account_key: &str,
     kind: v1::CredentialGrantKind,
     grant: TokenGrant,
@@ -73,7 +73,7 @@ pub async fn authorize_account(
 }
 
 async fn authorize_inner(
-    daemon: &Arc<AkortDaemon>,
+    daemon: &Arc<DaemonCore>,
     account_key: &str,
     kind: v1::CredentialGrantKind,
     grant: TokenGrant,
@@ -160,7 +160,7 @@ async fn authorize_inner(
 /// vault token that no longer matches the digest proves the keystore commit landed, otherwise
 /// one probe decides and `invalid_grant` disconnects instead of looping.
 pub async fn refresh_locked(
-    daemon: &Arc<AkortDaemon>,
+    daemon: &Arc<DaemonCore>,
     store: &LeaseStore,
     account_key: &str,
     _guard: &OwnedMutexGuard<()>,
@@ -168,10 +168,10 @@ pub async fn refresh_locked(
     let vault = store.vault()?.clone();
     let self_env = daemon.environment_id().to_owned();
     let account = read(daemon, {
-        let account_key = account_key.to_owned();
+        let (fence, account_key) = (daemon.account_fence().clone(), account_key.to_owned());
         move |sql| {
             let account = load_account(sql, &account_key)?.ok_or(CredentialError::NotFound)?;
-            check_account_pool_fence(sql, &account_key)?;
+            fence.check(sql, &account_key)?;
             Ok(account)
         }
     })
@@ -236,15 +236,15 @@ pub async fn refresh_locked(
 }
 
 async fn set_marker(
-    daemon: &Arc<AkortDaemon>,
+    daemon: &Arc<DaemonCore>,
     account_key: &str,
     digest: Vec<u8>,
 ) -> Result<(), CredentialError> {
     let now = now_ms(daemon);
-    let account_key = account_key.to_owned();
+    let (fence, account_key) = (daemon.account_fence().clone(), account_key.to_owned());
     write(daemon, move |tx| {
         let sql = tx.sql();
-        check_account_pool_fence(sql, &account_key)?;
+        fence.check(sql, &account_key)?;
         sql.execute(
             "UPDATE credential_accounts SET refresh_in_progress = 1, old_token_digest = ?2,
                updated_at_ms = ?3
@@ -256,45 +256,9 @@ async fn set_marker(
     .await
 }
 
-/// Fences mesh refresh: a pending move or zero enabled account-pool owner blocks it, and a
-/// non-local enabled owner (CLIProxy / Custom) keeps refresh out of the mesh's hands.
-fn check_account_pool_fence(
-    sql: &rusqlite::Connection,
-    account_key: &str,
-) -> Result<(), CredentialError> {
-    use crate::routing::accounts::{self, AccountError, Binding};
-    let Some((provider, provider_account_id)) = account_key.split_once(':') else {
-        return Ok(());
-    };
-    let map_error = |error: AccountError| match error {
-        AccountError::MoveInProgress { .. } => CredentialError::TransferInProgress,
-        other => CredentialError::Daemon(crate::error::DaemonError::Invalid(other.to_string())),
-    };
-    match accounts::refresh_owner(sql, provider, provider_account_id) {
-        Ok(Some(owner)) => match owner.binding {
-            Binding::Local { .. } => Ok(()),
-            Binding::Cliproxy { .. } | Binding::Custom { .. } => Err(CredentialError::Denied(
-                "account refresh is not locally owned",
-            )),
-        },
-        Ok(None) => {
-            let managed = accounts::list(sql, provider)
-                .map_err(map_error)?
-                .iter()
-                .any(|row| row.provider_account_id == provider_account_id);
-            if managed {
-                Err(CredentialError::TransferInProgress)
-            } else {
-                Ok(())
-            }
-        }
-        Err(error) => Err(map_error(error)),
-    }
-}
-
 /// The new upstream token is in the vault: clear the marker and bump `token_revision`.
 async fn commit_refresh(
-    daemon: &Arc<AkortDaemon>,
+    daemon: &Arc<DaemonCore>,
     account_key: &str,
 ) -> Result<(), CredentialError> {
     let now = now_ms(daemon);
@@ -311,7 +275,7 @@ async fn commit_refresh(
     .await
 }
 
-async fn disconnect(daemon: &Arc<AkortDaemon>, account_key: &str) -> Result<(), CredentialError> {
+async fn disconnect(daemon: &Arc<DaemonCore>, account_key: &str) -> Result<(), CredentialError> {
     let now = now_ms(daemon);
     let account_key = account_key.to_owned();
     write(daemon, move |tx| {
@@ -327,7 +291,7 @@ async fn disconnect(daemon: &Arc<AkortDaemon>, account_key: &str) -> Result<(), 
 }
 
 pub async fn refresh_account(
-    daemon: &Arc<AkortDaemon>,
+    daemon: &Arc<DaemonCore>,
     account_key: &str,
 ) -> Result<(), CredentialError> {
     let (daemon, account_key) = (daemon.clone(), account_key.to_owned());
@@ -341,7 +305,7 @@ pub async fn refresh_account(
 
 /// Eagerly settles every owned account a crash left mid-refresh (serve paths settle lazily too).
 pub async fn recover_refreshes(
-    daemon: &Arc<AkortDaemon>,
+    daemon: &Arc<DaemonCore>,
 ) -> Vec<(String, Result<(), CredentialError>)> {
     let self_env = daemon.environment_id().to_owned();
     let pending = read(daemon, move |sql| {
@@ -379,7 +343,7 @@ pub struct TransferOutcome {
 /// A restart resumes only the recorded `(transfer_id, successor_env_id)`. Peer RPCs (revokes,
 /// activation, owner_changed) run after the lock is released, each under a deadline.
 pub async fn transfer(
-    daemon: &Arc<AkortDaemon>,
+    daemon: &Arc<DaemonCore>,
     account_key: &str,
     successor_env_id: &str,
     expected_owner_epoch: u64,
@@ -396,7 +360,7 @@ pub async fn transfer(
 }
 
 async fn transfer_inner(
-    daemon: &Arc<AkortDaemon>,
+    daemon: &Arc<DaemonCore>,
     account_key: &str,
     successor_env_id: &str,
     expected_owner_epoch: u64,
@@ -612,7 +576,7 @@ async fn transfer_inner(
 /// Best effort: the tombstones are already durable, so an unreachable peer only keeps a bearer
 /// until it expires upstream (the honest revocation bound).
 async fn revoke_peers(
-    daemon: &Arc<AkortDaemon>,
+    daemon: &Arc<DaemonCore>,
     store: &LeaseStore,
     account_key: &str,
     tombstoned: &[(String, GrantRow)],
@@ -636,7 +600,7 @@ async fn revoke_peers(
 
 /// Delivers the stored proof to the successor; a durable ack ends the transfer.
 async fn deliver_activation(
-    daemon: &Arc<AkortDaemon>,
+    daemon: &Arc<DaemonCore>,
     store: &LeaseStore,
     proof: &v1::PurgeProof,
 ) -> Result<bool, CredentialError> {
@@ -673,13 +637,13 @@ async fn deliver_activation(
 }
 
 /// Boot/periodic: redeliver every minted proof the successor has not yet acknowledged.
-pub async fn resume_pending_activations(daemon: &Arc<AkortDaemon>) -> Vec<(String, bool)> {
+pub async fn resume_pending_activations(daemon: &Arc<DaemonCore>) -> Vec<(String, bool)> {
     resume_activations(daemon, None).await
 }
 
 /// Redelivers unacknowledged proofs, optionally only those naming `successor`.
 pub async fn resume_activations(
-    daemon: &Arc<AkortDaemon>,
+    daemon: &Arc<DaemonCore>,
     successor: Option<&str>,
 ) -> Vec<(String, bool)> {
     let self_env = daemon.environment_id().to_owned();
@@ -745,7 +709,7 @@ fn tombstone_digest(
 /// expected-epoch CAS moves the account to `awaiting_reauth`. One proof activates exactly one
 /// host, once; redelivering an applied proof answers `AlreadyActivated` (the old owner's ack).
 pub async fn activate(
-    daemon: &Arc<AkortDaemon>,
+    daemon: &Arc<DaemonCore>,
     from_peer: &str,
     proof: &v1::PurgeProof,
 ) -> Result<(), CredentialError> {
@@ -754,7 +718,7 @@ pub async fn activate(
 }
 
 async fn activate_inner(
-    daemon: &Arc<AkortDaemon>,
+    daemon: &Arc<DaemonCore>,
     from_peer: &str,
     proof: &v1::PurgeProof,
 ) -> Result<(), CredentialError> {
@@ -831,7 +795,7 @@ fn receipt(meta: Option<&v1::CommandMeta>, phase: v1::ReceiptPhase) -> v1::Recei
 /// `Completed` only once the successor acknowledged activation; until then `Accepted`
 /// (transferring), and a repeat call or `resume_pending_activations` redelivers.
 pub async fn transfer_credential_owner(
-    daemon: &Arc<AkortDaemon>,
+    daemon: &Arc<DaemonCore>,
     request: v1::TransferCredentialOwnerRequest,
 ) -> Result<v1::Receipt, CredentialError> {
     if !request.old_owner_purge_proof.is_empty() {
@@ -854,7 +818,7 @@ pub async fn transfer_credential_owner(
 }
 
 pub async fn activate_credential_owner(
-    daemon: &Arc<AkortDaemon>,
+    daemon: &Arc<DaemonCore>,
     ctx: &ConnCtx,
     request: v1::ActivateCredentialOwnerRequest,
 ) -> Result<v1::Receipt, CredentialError> {
@@ -900,114 +864,5 @@ mod tests {
         assert!(!contended.is_finished());
         drop(held);
         contended.await.unwrap();
-    }
-
-    fn pool_db() -> rusqlite::Connection {
-        let mut conn = rusqlite::Connection::open_in_memory().expect("open");
-        crate::storage::migrate_through(&mut conn, i64::MAX).expect("migrate");
-        conn
-    }
-
-    fn insert_source(
-        conn: &rusqlite::Connection,
-        account_id: &str,
-        provider_account_id: &str,
-        kind: &str,
-        enabled: bool,
-    ) {
-        let (owner, home, base_url, secret_ref) = match kind {
-            "local" => ("local_harness", Some("/tmp/akort-home"), None, None),
-            "cliproxy" => (
-                "cliproxy",
-                None,
-                Some("https://proxy.test"),
-                Some("keychain:p"),
-            ),
-            "custom" => ("none", None, Some("https://custom.test"), None),
-            other => panic!("kind {other}"),
-        };
-        conn.execute(
-            "INSERT INTO account_sources (account_id, provider, provider_account_id, source_kind,
-               priority, enabled, refresh_owner, home_path, base_url, secret_ref,
-               created_at_ms, updated_at_ms)
-             VALUES (?1, 'claude', ?2, ?3, 0, ?4, ?5, ?6, ?7, ?8, 1, 1)",
-            params![
-                account_id,
-                provider_account_id,
-                kind,
-                enabled,
-                owner,
-                home,
-                base_url,
-                secret_ref
-            ],
-        )
-        .expect("insert source");
-    }
-
-    #[test]
-    fn fence_allows_unmanaged_credential_account_key() {
-        let conn = pool_db();
-        assert!(check_account_pool_fence(&conn, "claude:org-unmanaged").is_ok());
-        assert!(check_account_pool_fence(&conn, "no-colon").is_ok());
-    }
-
-    #[test]
-    fn fence_allows_enabled_local_source() {
-        let conn = pool_db();
-        insert_source(&conn, "local-1", "org-1", "local", true);
-        assert!(check_account_pool_fence(&conn, "claude:org-1").is_ok());
-    }
-
-    #[test]
-    fn fence_refuses_pending_move_even_with_enabled_source() {
-        let conn = pool_db();
-        insert_source(&conn, "local-1", "org-1", "local", false);
-        insert_source(&conn, "proxy-1", "org-1", "cliproxy", false);
-        conn.execute(
-            "INSERT INTO rotation_attempts (attempt_id, agent_id, provider, from_account_id,
-               to_account_id, reason, outcome, started_at_ms)
-             VALUES ('attempt-1', ?1, 'claude', 'local-1', 'proxy-1', ?2, 'pending', 1)",
-            params![
-                crate::routing::accounts::MOVE_AGENT_ID,
-                crate::routing::accounts::MOVE_REASON
-            ],
-        )
-        .expect("insert pending move");
-        // Even a source row enabled outside the move (e.g. stale state) cannot bypass the pending fence.
-        conn.execute(
-            "UPDATE account_sources SET enabled = 1 WHERE account_id = 'proxy-1'",
-            [],
-        )
-        .expect("enable");
-        assert!(matches!(
-            check_account_pool_fence(&conn, "claude:org-1"),
-            Err(CredentialError::TransferInProgress)
-        ));
-    }
-
-    #[test]
-    fn fence_refuses_quiesced_account_with_no_enabled_owner() {
-        let conn = pool_db();
-        insert_source(&conn, "local-1", "org-1", "local", false);
-        assert!(matches!(
-            check_account_pool_fence(&conn, "claude:org-1"),
-            Err(CredentialError::TransferInProgress)
-        ));
-    }
-
-    #[test]
-    fn fence_refuses_non_local_owners() {
-        for kind in ["cliproxy", "custom"] {
-            let conn = pool_db();
-            insert_source(&conn, "acct-1", "org-1", kind, true);
-            assert!(
-                matches!(
-                    check_account_pool_fence(&conn, "claude:org-1"),
-                    Err(CredentialError::Denied(_))
-                ),
-                "{kind} owner must be refused"
-            );
-        }
     }
 }

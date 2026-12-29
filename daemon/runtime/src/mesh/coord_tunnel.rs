@@ -38,6 +38,7 @@ use zeroize::Zeroizing;
 
 use crate::daemon::AkortDaemon;
 use crate::error::{DaemonError, Rejection, issue};
+use crate::mesh::DaemonCore;
 use crate::mesh::Transport;
 use crate::mesh::host_keys::HostKeys;
 use crate::mesh::pairing::{self, QrCoordination};
@@ -542,7 +543,7 @@ pub fn start_with<C: TunnelConnector, H: CoordHttp>(
     });
     let (dial_tx, dial_rx) = mpsc::channel(DIAL_BACKLOG);
     let dialer = Arc::new(RelayDialer {
-        daemon: daemon.clone(),
+        daemon: daemon.core().clone(),
         tunnel_url: tunnel_url(&config.coordination_url)?,
         keys: core.keys.clone(),
         commands: dial_tx,
@@ -551,7 +552,7 @@ pub fn start_with<C: TunnelConnector, H: CoordHttp>(
     daemon
         .mesh()
         .set_coord_dialer(Some(Arc::downgrade(&dialer)));
-    let events = daemon.store.events.subscribe();
+    let events = daemon.commits();
     let watch = daemon.read(PushWatch::seed);
     let (push_tx, push_rx) = mpsc::unbounded_channel();
     let push = Arc::new(CoordPushBridge::new(push_tx));
@@ -638,7 +639,7 @@ struct SignerEnrollment<'a> {
 }
 
 struct Core<H> {
-    daemon: Arc<AkortDaemon>,
+    daemon: Arc<DaemonCore>,
     http: H,
     keys: Arc<HostKeys>,
     env_id: String,
@@ -668,7 +669,7 @@ fn push_platform(raw: &str) -> Option<PushPlatform> {
     }
 }
 
-async fn load_push_tokens(daemon: &AkortDaemon) -> Result<Vec<StoredPushToken>, DaemonError> {
+async fn load_push_tokens(daemon: &DaemonCore) -> Result<Vec<StoredPushToken>, DaemonError> {
     let rows = daemon
         .query_ledger(|sql| {
             let mut statement = sql.prepare(
@@ -836,7 +837,7 @@ async fn push_worker<H: CoordHttp>(
     }
 }
 
-fn host_keys(daemon: &AkortDaemon) -> Result<Arc<HostKeys>, DaemonError> {
+fn host_keys(daemon: &DaemonCore) -> Result<Arc<HostKeys>, DaemonError> {
     daemon
         .mesh()
         .host_keys()
@@ -855,7 +856,7 @@ fn random_b64(len: usize) -> Result<String, DaemonError> {
     Ok(b64(&bytes))
 }
 
-fn now_ms(daemon: &AkortDaemon) -> u64 {
+fn now_ms(daemon: &DaemonCore) -> u64 {
     daemon.now().timestamp_millis().max(0) as u64
 }
 
@@ -937,7 +938,7 @@ pub fn seal_rendezvous_offer(
 }
 
 impl<H: CoordHttp> Core<H> {
-    fn new(daemon: &Arc<AkortDaemon>, config: &CoordConfig, http: H) -> Result<Self, DaemonError> {
+    fn new(daemon: &Arc<DaemonCore>, config: &CoordConfig, http: H) -> Result<Self, DaemonError> {
         let keys = host_keys(daemon)?;
         let ns = canon::coord_namespace(&keys.ed25519.verifying_key().to_bytes());
         Ok(Self {
@@ -1429,7 +1430,7 @@ fn serde_plain<T: Serialize>(value: &T) -> Result<String, DaemonError> {
 
 /// Daemon→daemon Mode 2: dials a pinned peer through this daemon's running tunnel.
 pub struct RelayDialer {
-    daemon: Arc<AkortDaemon>,
+    daemon: Arc<DaemonCore>,
     tunnel_url: String,
     keys: Arc<HostKeys>,
     commands: mpsc::Sender<DialCommand>,
@@ -1440,7 +1441,7 @@ pub struct RelayDialer {
 /// against the peer's pinned noise static. UNAVAILABLE when Mode 2 is off or the peer has no
 /// coordination route on this relay; PERMISSION_DENIED when the peer is not (or no longer) pinned.
 pub async fn dial_peer_via_relay(
-    daemon: &Arc<AkortDaemon>,
+    daemon: &Arc<DaemonCore>,
     peer_env_id: &str,
 ) -> Result<(tonic::transport::Channel, crate::mesh::ConnCtx), Status> {
     daemon
@@ -1663,7 +1664,7 @@ impl Drop for AbortOnDrop {
 
 /// A pairing session pins the one PAKE attempt it started; dropping it abandons that attempt.
 struct PairingSession {
-    daemon: Arc<AkortDaemon>,
+    daemon: Arc<DaemonCore>,
     attempt: Option<(String, String)>,
     /// The started offer's expiry (daemon clock), which bounds the session's life.
     expires_at_ms: u64,
@@ -5775,7 +5776,7 @@ mod tests {
         assert!(welcomed_a.recv().await.unwrap().starts_with("POST"));
         assert!(welcomed_b.recv().await.unwrap().starts_with("POST"));
         let dialer = Arc::new(RelayDialer {
-            daemon: a.daemon.clone(),
+            daemon: a.daemon.core().clone(),
             tunnel_url: tunnel_url(COORD).unwrap(),
             keys: a.daemon.mesh().host_keys().unwrap(),
             commands: dial_tx,

@@ -821,7 +821,7 @@ async fn hooks_and_malicious_user_include_never_execute() {
             daemon.mesh().clock().clone(),
         )
         .expect("sandbox"),
-        daemon,
+        daemon: daemon.core().clone(),
         ro_dir: fx.ro(),
         scratch: fx.root.join("data/scratch"),
     };
@@ -1129,7 +1129,7 @@ async fn attempt_binding_is_exact_and_a_pin_revoked_mid_quarantine_refuses_stagi
     })
     .await;
     let q = Quarantine {
-        ledger: daemon.clone(),
+        ledger: daemon.core().clone(),
         ..fx.quarantine(QuarantineLimits::default())
     };
     let request = fx.bundle("b1", &[("b.txt", b"b\n")], None, IN_REF);

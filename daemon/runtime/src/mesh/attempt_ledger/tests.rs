@@ -16,7 +16,7 @@ async fn daemon_ledger_transitions_are_conditional_and_publish_is_durable() {
     let root = PathBuf::from(format!("/tmp/akl-{}", &id[id.len() - 8..]));
     std::fs::create_dir_all(root.join("state")).expect("state");
     let daemon = AkortDaemon::open(DaemonConfig::new(root.join("state"))).expect("daemon");
-    let ledger: &dyn AttemptLedger = &*daemon;
+    let ledger: &dyn AttemptLedger = &**daemon.core();
     let key = AttemptKey {
         dispatch_id: "d1".into(),
         attempt_id: "a1".into(),
@@ -111,7 +111,7 @@ async fn a_peer_attempt_stages_only_under_a_live_pin_and_records_its_packs_and_g
     let root = PathBuf::from(format!("/tmp/akp-{}", &id[id.len() - 8..]));
     std::fs::create_dir_all(root.join("state")).expect("state");
     let daemon = AkortDaemon::open(DaemonConfig::new(root.join("state"))).expect("daemon");
-    let ledger: &dyn AttemptLedger = &*daemon;
+    let ledger: &dyn AttemptLedger = &**daemon.core();
     let key = |attempt: &str| AttemptKey {
         dispatch_id: "d1".into(),
         attempt_id: attempt.into(),

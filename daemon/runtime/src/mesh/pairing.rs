@@ -16,9 +16,9 @@ use super::host_keys::HostKeys;
 use super::{
     ChannelBinding, ConnCtx, DeviceGrant, HostIdentity, PeerPin, Scope, ScopeSet, Transport,
 };
-use crate::daemon::AkortDaemon;
 use crate::error::{Rejection, issue, issue_status};
 use crate::identity::Actor;
+use crate::mesh::DaemonCore;
 use crate::storage::Tx;
 use crate::v1;
 use akort_proto::v1::IssueCode;
@@ -83,11 +83,11 @@ fn random_hex(len: usize) -> Result<String, Status> {
     Ok(hex::encode(&*bytes))
 }
 
-fn now_ms(daemon: &AkortDaemon) -> u64 {
+fn now_ms(daemon: &DaemonCore) -> u64 {
     daemon.now().timestamp_millis().max(0) as u64
 }
 
-fn host_keys(daemon: &AkortDaemon) -> Result<Arc<HostKeys>, Status> {
+fn host_keys(daemon: &DaemonCore) -> Result<Arc<HostKeys>, Status> {
     daemon
         .mesh()
         .host_keys()
@@ -602,7 +602,7 @@ impl PairingTable {
 
 /// Owner-only (S3): mints one offer with a QR secret and a typed code, both shown once.
 pub async fn create_offer(
-    daemon: &Arc<AkortDaemon>,
+    daemon: &Arc<DaemonCore>,
     actor: &Actor,
     _ctx: &ConnCtx,
     request: v1::CreatePairingOfferRequest,
@@ -752,7 +752,7 @@ fn offer_response(
 
 /// Pre-auth `PairStart` on a direct connection.
 pub async fn pair_start(
-    daemon: &Arc<AkortDaemon>,
+    daemon: &Arc<DaemonCore>,
     ctx: &ConnCtx,
     request: v1::PairStartRequest,
 ) -> Result<v1::PairStartResponse, Status> {
@@ -762,7 +762,7 @@ pub async fn pair_start(
 
 /// `PairStart` on any path: claims the offer, then answers with `pB`, `cB` and the context `cB` covers.
 pub async fn pair_start_on(
-    daemon: &Arc<AkortDaemon>,
+    daemon: &Arc<DaemonCore>,
     path: PairPath,
     request: v1::PairStartRequest,
 ) -> Result<v1::PairStartResponse, Status> {
@@ -811,7 +811,7 @@ pub async fn pair_start_on(
 
 /// Pre-auth `PairFinish` on a direct connection.
 pub async fn pair_finish(
-    daemon: &Arc<AkortDaemon>,
+    daemon: &Arc<DaemonCore>,
     ctx: &ConnCtx,
     request: v1::PairFinishRequest,
 ) -> Result<v1::PairFinishResponse, Status> {
@@ -821,7 +821,7 @@ pub async fn pair_finish(
 
 /// `PairFinish` on any path: exactly one caller per offer reaches the writer; any failure after the claim burns it.
 pub async fn pair_finish_on(
-    daemon: &Arc<AkortDaemon>,
+    daemon: &Arc<DaemonCore>,
     path: PairPath,
     request: v1::PairFinishRequest,
 ) -> Result<v1::PairFinishResponse, Status> {
@@ -1095,7 +1095,7 @@ pub(crate) fn admit_device(
 }
 
 async fn admit(
-    daemon: &Arc<AkortDaemon>,
+    daemon: &Arc<DaemonCore>,
     keys: &Arc<HostKeys>,
     path: &PairPath,
     claimed: &Claimed,
@@ -1154,7 +1154,7 @@ async fn admit(
 
 /// Pre-auth `GetHostPins`: the signed pins and current rotation record, re-signed in the writer when due.
 pub async fn get_host_pins(
-    daemon: &Arc<AkortDaemon>,
+    daemon: &Arc<DaemonCore>,
     _ctx: &ConnCtx,
     _request: v1::GetHostPinsRequest,
 ) -> Result<v1::GetHostPinsResponse, Status> {
@@ -1383,6 +1383,7 @@ mod tests {
 
     use super::*;
     use crate::clock::ManualClock;
+    use crate::daemon::AkortDaemon;
     use crate::daemon::{DaemonConfig, PeerTransport};
     use crate::mesh::Locality;
 

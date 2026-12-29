@@ -315,7 +315,7 @@ pub(crate) fn prepare_post_commit_dispatcher(daemon: &AkortDaemon) -> PostCommit
     let db_path = daemon.store.path.clone();
     let state_lock = daemon.store.state.clone();
     let clock = daemon.clock.clone();
-    let mut shutdown_rx = daemon.shutdown_tx.subscribe();
+    let mut shutdown_rx = daemon.shutdown_receiver();
 
     tokio::spawn(async move {
         // If replay short-circuits or `decide` returns Err, `tx` drops without sending.

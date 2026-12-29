@@ -19,18 +19,9 @@ impl AkortDaemon {
         self.draining_for_update.load(Ordering::Acquire)
     }
 
-    pub fn is_shutting_down(&self) -> bool {
-        *self.shutdown_tx.borrow()
-    }
-
     #[doc(hidden)]
     pub fn draining_flag(&self) -> Arc<AtomicBool> {
         self.draining_for_update.clone()
-    }
-
-    #[doc(hidden)]
-    pub fn shutdown_receiver(&self) -> watch::Receiver<bool> {
-        self.shutdown_tx.subscribe()
     }
 
     pub fn set_draining_for_update(&self, draining: bool) {
@@ -40,8 +31,8 @@ impl AkortDaemon {
 
     /// `Unavailable` while this daemon drains for an update or any activation owns its state directory.
     pub fn refuse_while_updating(&self) -> Result<(), Status> {
-        let locked = !self.state_dir.as_os_str().is_empty()
-            && crate::updater::activate::is_activation_locked(&self.state_dir);
+        let locked = !self.state_dir().as_os_str().is_empty()
+            && crate::updater::activate::is_activation_locked(self.state_dir());
         if self.is_draining_for_update() || locked {
             return Err(Status::unavailable(DRAINING_FOR_UPDATE));
         }

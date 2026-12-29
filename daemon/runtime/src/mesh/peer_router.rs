@@ -22,6 +22,7 @@ use super::{
 use crate::daemon::AkortDaemon;
 use crate::error::DaemonError;
 use crate::identity::Actor;
+use crate::mesh::DaemonCore;
 use crate::v1;
 use sha2::Digest;
 
@@ -56,15 +57,15 @@ pub struct PeerRouter {
 
 /// Runs after a new peer session is admitted (dialed or accepted, direct or relay), never on a cache hit.
 pub type PeerConnectedHook = Box<HookFn>;
-type HookFn = dyn Fn(&Arc<AkortDaemon>, &str) + Send + Sync;
+type HookFn = dyn Fn(&Arc<DaemonCore>, &str) + Send + Sync;
 
 #[derive(Default)]
 struct ConnectedHooks {
-    daemon: std::sync::Weak<AkortDaemon>,
+    daemon: std::sync::Weak<DaemonCore>,
     hooks: Vec<Arc<HookFn>>,
 }
 
-pub fn on_peer_connected(daemon: &Arc<AkortDaemon>, hook: PeerConnectedHook) {
+pub fn on_peer_connected(daemon: &Arc<DaemonCore>, hook: PeerConnectedHook) {
     let mut connected = daemon.mesh().peer_router().connected.write();
     connected.daemon = Arc::downgrade(daemon);
     connected.hooks.push(Arc::from(hook));
@@ -343,7 +344,7 @@ fn routes(rows: &[v1::ConnectionRoute]) -> Vec<Route> {
 }
 
 /// The single dial recipe: live pin for the IK static, route rows (preferred first) for addresses and SPKI.
-pub async fn dial_target(daemon: &AkortDaemon, env_id: &str) -> Result<DialTarget, Status> {
+pub async fn dial_target(daemon: &DaemonCore, env_id: &str) -> Result<DialTarget, Status> {
     plan(daemon, env_id)
         .await?
         .direct
@@ -351,7 +352,7 @@ pub async fn dial_target(daemon: &AkortDaemon, env_id: &str) -> Result<DialTarge
         .ok_or_else(|| Status::unavailable("no direct route to the peer"))
 }
 
-async fn live_pin(daemon: &AkortDaemon, env_id: &str) -> Result<LivePin, Status> {
+async fn live_pin(daemon: &DaemonCore, env_id: &str) -> Result<LivePin, Status> {
     let lookup = env_id.to_owned();
     daemon
         .query_ledger(move |sql| {
@@ -380,7 +381,7 @@ struct Plan {
     tunnel: bool,
 }
 
-async fn plan(daemon: &AkortDaemon, env_id: &str) -> Result<Plan, Status> {
+async fn plan(daemon: &DaemonCore, env_id: &str) -> Result<Plan, Status> {
     if daemon.mesh().host_keys().is_none() {
         return Err(Status::unavailable("host keys are not installed"));
     }
@@ -428,7 +429,7 @@ async fn plan(daemon: &AkortDaemon, env_id: &str) -> Result<Plan, Status> {
 }
 
 /// A session to a linked peer for any service (`PeerMeshService`, `EventStreamService`, ...).
-pub async fn peer_session(daemon: &Arc<AkortDaemon>, env_id: &str) -> Result<PeerSession, Status> {
+pub async fn peer_session(daemon: &Arc<DaemonCore>, env_id: &str) -> Result<PeerSession, Status> {
     let runtime = daemon.mesh();
     runtime
         .peer_router()
@@ -437,7 +438,7 @@ pub async fn peer_session(daemon: &Arc<AkortDaemon>, env_id: &str) -> Result<Pee
 }
 
 /// Dial; route-row pins get upgraded to the peer's signed rotation record, and a rotated leaf recovers through it.
-async fn connect(daemon: &Arc<AkortDaemon>, env_id: &str) -> Result<PeerSession, Status> {
+async fn connect(daemon: &Arc<DaemonCore>, env_id: &str) -> Result<PeerSession, Status> {
     let runtime = daemon.mesh();
     let plan = plan(daemon, env_id).await?;
     let Some(resolved) = plan.direct else {
@@ -464,14 +465,14 @@ fn relay_fallback(tunnel: bool, error: &DaemonError) -> bool {
 }
 
 /// Mode 2: the relay carries a fresh IK against the pinned static; the session is admitted like a direct one.
-async fn via_relay(daemon: &Arc<AkortDaemon>, env_id: &str) -> Result<PeerSession, Status> {
+async fn via_relay(daemon: &Arc<DaemonCore>, env_id: &str) -> Result<PeerSession, Status> {
     let (channel, ctx) = super::coord_tunnel::dial_peer_via_relay(daemon, env_id).await?;
     Ok(PeerSession { ctx, channel })
 }
 
 /// On a route-pinned session the record must name a leaf the route rows pinned.
 async fn seed_rotation(
-    daemon: &AkortDaemon,
+    daemon: &DaemonCore,
     env_id: &str,
     resolved: &Resolved,
     session: &PeerSession,
@@ -494,7 +495,7 @@ async fn seed_rotation(
 
 /// SPKI mismatch: one bootstrap fetch, and the record is stored only once a redial pinned to it succeeds.
 async fn recover_rotation(
-    daemon: &AkortDaemon,
+    daemon: &DaemonCore,
     env_id: &str,
     resolved: &Resolved,
 ) -> Result<PeerSession, Status> {
@@ -575,7 +576,7 @@ fn verified_record(
 
 /// One writer CAS: stored only if the pin is unchanged and `rotation_seq` strictly increases.
 async fn persist_rotation(
-    daemon: &AkortDaemon,
+    daemon: &DaemonCore,
     env_id: &str,
     pin: &LivePin,
     record: &v1::SpkiRotationRecord,
@@ -605,7 +606,7 @@ async fn persist_rotation(
 }
 
 pub async fn peer_client(
-    daemon: &Arc<AkortDaemon>,
+    daemon: &Arc<DaemonCore>,
     env_id: &str,
 ) -> Result<PeerMeshServiceClient<Channel>, Status> {
     Ok(peer_session(daemon, env_id).await?.client())
@@ -613,7 +614,7 @@ pub async fn peer_client(
 
 /// A dead connection drops the cached session (its channel never redials) and is retryable UNAVAILABLE.
 fn after_call<T>(
-    daemon: &AkortDaemon,
+    daemon: &DaemonCore,
     env_id: &str,
     result: Result<tonic::Response<T>, Status>,
 ) -> Result<T, Status> {
@@ -636,7 +637,7 @@ fn connection_failed(status: &Status) -> bool {
 
 /// Gateway relay of an ingress-checked `ForwardSignedCommand`; the destination re-proves everything.
 pub async fn relay_forward(
-    daemon: &Arc<AkortDaemon>,
+    daemon: &Arc<DaemonCore>,
     envelope: v1::ForwardedCommandEnvelope,
 ) -> Result<v1::Receipt, Status> {
     let env_id = envelope.target_env_id.clone();
@@ -653,7 +654,7 @@ pub const MAX_MESSAGE_ID_LEN: usize = 256;
 
 /// Signs and delivers a `PeerEnvelope`; `message_id` comes from the caller's durable state so retries dedupe.
 pub async fn send_peer_message(
-    daemon: &Arc<AkortDaemon>,
+    daemon: &Arc<DaemonCore>,
     env_id: &str,
     message_id: &str,
     payload: v1::PeerPayload,
@@ -663,7 +664,7 @@ pub async fn send_peer_message(
 }
 
 fn signed_delivery(
-    daemon: &AkortDaemon,
+    daemon: &DaemonCore,
     env_id: &str,
     message_id: &str,
     payload: &v1::PeerPayload,
@@ -724,7 +725,7 @@ fn signed_delivery(
 }
 
 async fn deliver(
-    daemon: &Arc<AkortDaemon>,
+    daemon: &Arc<DaemonCore>,
     env_id: &str,
     request: v1::DeliverPeerMessageRequest,
 ) -> Result<v1::Receipt, Status> {
@@ -803,7 +804,7 @@ pub async fn receive_peer_message(
 
 /// Idempotent effects of a verified envelope; an already-applied effect (`Stale`) counts as done.
 async fn apply_peer_payload(
-    daemon: &Arc<AkortDaemon>,
+    daemon: &Arc<DaemonCore>,
     request: &v1::DeliverPeerMessageRequest,
 ) -> Result<(), Status> {
     crate::failpoint_async!(
@@ -834,7 +835,7 @@ async fn apply_peer_payload(
 
 /// `IssueReadChallenge`: issued here for this host; for a linked peer, a device's own request is relayed one hop.
 pub async fn issue_read_challenge(
-    daemon: &Arc<AkortDaemon>,
+    daemon: &Arc<DaemonCore>,
     actor: &Actor,
     ctx: &ConnCtx,
     request: v1::IssueReadChallengeRequest,
@@ -880,7 +881,7 @@ pub async fn forward_signed_read(
 }
 
 async fn gateway_read(
-    daemon: &Arc<AkortDaemon>,
+    daemon: &Arc<DaemonCore>,
     ctx: &ConnCtx,
     actor: &Actor,
     request: v1::ForwardSignedReadRequest,

@@ -17,6 +17,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use akort_daemon::daemon::Actor;
+use akort_daemon::mesh::DaemonCore;
 use akort_daemon::mesh::bundle::EditFence;
 use akort_daemon::mesh::clock::FakeBootClock;
 use akort_daemon::mesh::dispatch::{
@@ -189,7 +190,7 @@ impl OriginHooks {
 impl OriginLink for OriginHooks {
     fn negotiate<'a>(
         &'a self,
-        daemon: &'a Arc<AkortDaemon>,
+        daemon: &'a Arc<DaemonCore>,
         peer: &'a str,
         request: v1::NegotiateBundleRefsRequest,
     ) -> Io<'a, Result<v1::NegotiateBundleRefsResponse, Status>> {
@@ -201,7 +202,7 @@ impl OriginLink for OriginHooks {
 
     fn stream_bundle<'a>(
         &'a self,
-        daemon: &'a Arc<AkortDaemon>,
+        daemon: &'a Arc<DaemonCore>,
         peer: &'a str,
         chunks: BundleChunkStream,
     ) -> Io<'a, Result<v1::BundleReceipt, Status>> {
@@ -213,7 +214,7 @@ impl OriginLink for OriginHooks {
 
     fn start<'a>(
         &'a self,
-        daemon: &'a Arc<AkortDaemon>,
+        daemon: &'a Arc<DaemonCore>,
         peer: &'a str,
         request: v1::StartRemoteLaneRequest,
     ) -> Io<'a, Result<v1::Receipt, Status>> {
@@ -222,7 +223,7 @@ impl OriginLink for OriginHooks {
 
     fn cancel<'a>(
         &'a self,
-        daemon: &'a Arc<AkortDaemon>,
+        daemon: &'a Arc<DaemonCore>,
         peer: &'a str,
         request: v1::CancelDispatchRequest,
     ) -> Io<'a, Result<(v1::Receipt, [u8; 32]), Status>> {
@@ -231,7 +232,7 @@ impl OriginLink for OriginHooks {
 
     fn renew<'a>(
         &'a self,
-        daemon: &'a Arc<AkortDaemon>,
+        daemon: &'a Arc<DaemonCore>,
         peer: &'a str,
         request: v1::RenewDispatchLeaseRequest,
     ) -> Io<'a, Result<v1::Receipt, Status>> {
@@ -317,7 +318,7 @@ impl PeerHooks {
 impl PeerLink for PeerHooks {
     fn deliver<'a>(
         &'a self,
-        daemon: &'a Arc<AkortDaemon>,
+        daemon: &'a Arc<DaemonCore>,
         env_id: &'a str,
         message_id: &'a str,
         payload: v1::PeerPayload,
@@ -348,7 +349,7 @@ impl PeerLink for PeerHooks {
 
     fn return_lane<'a>(
         &'a self,
-        daemon: &'a Arc<AkortDaemon>,
+        daemon: &'a Arc<DaemonCore>,
         env_id: &'a str,
         upload: ReturnUpload,
     ) -> Io<'a, Result<v1::BundleReceipt, Status>> {

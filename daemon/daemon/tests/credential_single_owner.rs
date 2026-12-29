@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use akort_daemon::error::DaemonError;
+use akort_daemon::mesh::DaemonCore;
 use akort_daemon::mesh::clock::FakeBootClock;
 use akort_daemon::mesh::credentials::{
     self, CredentialConfig, CredentialError, CredentialHost, CredentialPeers, HostKeySource,
@@ -110,7 +111,7 @@ struct DirectPeers {
 impl CredentialPeers for DirectPeers {
     fn push_lease<'a>(
         &'a self,
-        _daemon: &'a Arc<AkortDaemon>,
+        _daemon: &'a Arc<DaemonCore>,
         peer: &'a str,
         request: v1::PushCredentialLeaseRequest,
     ) -> Io<'a, Result<v1::Receipt, DaemonError>> {
@@ -126,7 +127,7 @@ impl CredentialPeers for DirectPeers {
 
     fn revoke_lease<'a>(
         &'a self,
-        _daemon: &'a Arc<AkortDaemon>,
+        _daemon: &'a Arc<DaemonCore>,
         peer: &'a str,
         request: v1::RevokeTokenLeaseRequest,
     ) -> Io<'a, Result<v1::Receipt, DaemonError>> {
@@ -142,7 +143,7 @@ impl CredentialPeers for DirectPeers {
 
     fn request_access_token<'a>(
         &'a self,
-        _daemon: &'a Arc<AkortDaemon>,
+        _daemon: &'a Arc<DaemonCore>,
         owner: &'a str,
         request: v1::RequestAccessTokenRequest,
     ) -> Io<'a, Result<v1::RequestAccessTokenResponse, DaemonError>> {
@@ -158,7 +159,7 @@ impl CredentialPeers for DirectPeers {
 
     fn activate_owner<'a>(
         &'a self,
-        _daemon: &'a Arc<AkortDaemon>,
+        _daemon: &'a Arc<DaemonCore>,
         successor: &'a str,
         request: v1::ActivateCredentialOwnerRequest,
     ) -> Io<'a, Result<v1::Receipt, DaemonError>> {
@@ -177,12 +178,12 @@ impl CredentialPeers for DirectPeers {
 
     fn owner_changed<'a>(
         &'a self,
-        _daemon: &'a Arc<AkortDaemon>,
+        _daemon: &'a Arc<DaemonCore>,
         peer: &'a str,
         message: v1::CredentialOwnerChanged,
     ) -> Io<'a, Result<(), DaemonError>> {
         Box::pin(async move {
-            credentials::apply_owner_changed(&self.net.daemon(peer)?, &self.from, message)
+            credentials::apply_owner_changed(self.net.daemon(peer)?.core(), &self.from, message)
                 .await
                 .map_err(|error| DaemonError::Invalid(error.to_string()))
         })

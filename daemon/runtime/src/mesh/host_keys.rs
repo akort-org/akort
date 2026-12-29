@@ -13,8 +13,8 @@ use zeroize::Zeroizing;
 
 use super::pairing::{announce_rotation, current_rotation, finalize_rotation, load_rotation};
 use super::{HostIdentity, MeshHost, read_auth};
-use crate::daemon::AkortDaemon;
 use crate::error::{DaemonError, Rejection};
+use crate::mesh::DaemonCore;
 use crate::storage::Tx;
 
 pub const HOST_KEYS_DIR: &str = "mesh";
@@ -1146,7 +1146,7 @@ pub fn converge_rotation(tx: &mut Tx, mesh: &MeshHost) -> Result<(), Rejection> 
     })
 }
 
-fn installed(daemon: &AkortDaemon) -> Result<Arc<HostKeys>, DaemonError> {
+fn installed(daemon: &DaemonCore) -> Result<Arc<HostKeys>, DaemonError> {
     daemon
         .mesh()
         .host_keys()
@@ -1196,7 +1196,7 @@ fn apply_step(mesh: &MeshHost, keys: &HostKeys, step: FileStep) -> Result<LeafPh
 }
 
 async fn advance_locked(
-    daemon: &Arc<AkortDaemon>,
+    daemon: &Arc<DaemonCore>,
     finalize_early: bool,
 ) -> Result<LeafPhase, DaemonError> {
     let keys = installed(daemon)?;
@@ -1216,13 +1216,13 @@ async fn advance_locked(
 }
 
 /// Performs whichever rotation step is due (Announce resume, Switch at `next_not_before`, Finalize at the deadline).
-pub async fn advance_leaf_rotation(daemon: &Arc<AkortDaemon>) -> Result<LeafPhase, DaemonError> {
+pub async fn advance_leaf_rotation(daemon: &Arc<DaemonCore>) -> Result<LeafPhase, DaemonError> {
     let _guard = ROTATION.lock().await;
     advance_locked(daemon, false).await
 }
 
 /// Explicit early Finalize of a switched rotation: signs `seq+2` for the served leaf, then drops the retired one.
-pub async fn finalize_leaf_rotation(daemon: &Arc<AkortDaemon>) -> Result<LeafPhase, DaemonError> {
+pub async fn finalize_leaf_rotation(daemon: &Arc<DaemonCore>) -> Result<LeafPhase, DaemonError> {
     let _guard = ROTATION.lock().await;
     if !matches!(installed(daemon)?.leaf_phase(), LeafPhase::Switched { .. }) {
         return Err(DaemonError::Invalid(
@@ -1234,7 +1234,7 @@ pub async fn finalize_leaf_rotation(daemon: &Arc<AkortDaemon>) -> Result<LeafPha
 
 /// Starts an S1 leaf rotation: persists the next leaf, then commits the signed Announce record.
 pub async fn rotate_leaf(
-    daemon: &Arc<AkortDaemon>,
+    daemon: &Arc<DaemonCore>,
     next_not_before_ms: u64,
     finalize_at_ms: u64,
 ) -> Result<LeafPhase, DaemonError> {
@@ -1264,9 +1264,9 @@ pub async fn rotate_leaf(
 }
 
 /// Starts the periodic driver: read-auth expiry sweep plus due leaf-rotation steps; it ends on daemon shutdown.
-pub fn start(daemon: &Arc<AkortDaemon>) -> tokio::task::JoinHandle<()> {
+pub fn start(daemon: &Arc<DaemonCore>) -> tokio::task::JoinHandle<()> {
     let daemon = daemon.clone();
-    let mut stop = daemon.shutdown_tx.subscribe();
+    let mut stop = daemon.shutdown_receiver();
     crate::mesh::credentials::register_reconnect_hook(&daemon);
     tokio::spawn(async move {
         let clock = daemon.mesh().clock().clone();
@@ -1307,6 +1307,7 @@ mod tests {
 
     use super::*;
     use crate::clock::ManualClock;
+    use crate::daemon::AkortDaemon;
     use crate::v1;
 
     const HOUR: u64 = 3_600_000;

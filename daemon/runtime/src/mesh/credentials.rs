@@ -15,8 +15,8 @@ use super::refresh::{self, AccountLocks};
 use super::vault::VaultGate;
 use super::{BrokeredTokenSource, ConnCtx, CredentialAccountState, SecretVault, TokenEndpoint};
 use crate::Io;
-use crate::daemon::AkortDaemon;
 use crate::error::{DaemonError, Rejection, invalid};
+use crate::mesh::DaemonCore;
 pub use crate::mesh::credential_row::{AccountRow, CredentialError, load_account};
 use crate::storage::Tx;
 use crate::v1;
@@ -52,32 +52,32 @@ pub trait HostKeySource: Send + Sync {
 pub trait CredentialPeers: Send + Sync {
     fn push_lease<'a>(
         &'a self,
-        daemon: &'a Arc<AkortDaemon>,
+        daemon: &'a Arc<DaemonCore>,
         peer: &'a str,
         request: v1::PushCredentialLeaseRequest,
     ) -> Io<'a, Result<v1::Receipt, DaemonError>>;
     fn revoke_lease<'a>(
         &'a self,
-        daemon: &'a Arc<AkortDaemon>,
+        daemon: &'a Arc<DaemonCore>,
         peer: &'a str,
         request: v1::RevokeTokenLeaseRequest,
     ) -> Io<'a, Result<v1::Receipt, DaemonError>>;
     fn request_access_token<'a>(
         &'a self,
-        daemon: &'a Arc<AkortDaemon>,
+        daemon: &'a Arc<DaemonCore>,
         owner: &'a str,
         request: v1::RequestAccessTokenRequest,
     ) -> Io<'a, Result<v1::RequestAccessTokenResponse, DaemonError>>;
     /// `Ok` is the successor's ack; an `ALREADY_EXISTS` answer counts as an ack too.
     fn activate_owner<'a>(
         &'a self,
-        daemon: &'a Arc<AkortDaemon>,
+        daemon: &'a Arc<DaemonCore>,
         successor: &'a str,
         request: v1::ActivateCredentialOwnerRequest,
     ) -> Io<'a, Result<v1::Receipt, DaemonError>>;
     fn owner_changed<'a>(
         &'a self,
-        daemon: &'a Arc<AkortDaemon>,
+        daemon: &'a Arc<DaemonCore>,
         peer: &'a str,
         message: v1::CredentialOwnerChanged,
     ) -> Io<'a, Result<(), DaemonError>>;
@@ -204,10 +204,7 @@ impl LeaseStore {
         self.peers.as_ref()
     }
 
-    pub(crate) fn host(
-        &self,
-        daemon: &Arc<AkortDaemon>,
-    ) -> Result<CredentialHost, CredentialError> {
+    pub(crate) fn host(&self, daemon: &Arc<DaemonCore>) -> Result<CredentialHost, CredentialError> {
         let host = match &self.host {
             Some(source) => source.credential_host(),
             None => daemon.mesh().host_keys().map(|keys| CredentialHost {
@@ -232,7 +229,7 @@ impl LeaseStore {
 
     pub async fn checkout(
         self: &Arc<Self>,
-        daemon: &Arc<AkortDaemon>,
+        daemon: &Arc<DaemonCore>,
         account_key: &str,
         purpose: &str,
     ) -> Result<LeaseGuard, CredentialError> {
@@ -243,7 +240,7 @@ impl LeaseStore {
 
     pub async fn share(
         self: &Arc<Self>,
-        daemon: &Arc<AkortDaemon>,
+        daemon: &Arc<DaemonCore>,
         account_key: &str,
         peer: &str,
         kind: v1::CredentialGrantKind,
@@ -255,7 +252,7 @@ impl LeaseStore {
 
     pub async fn unshare(
         self: &Arc<Self>,
-        daemon: &Arc<AkortDaemon>,
+        daemon: &Arc<DaemonCore>,
         account_key: &str,
         peer: &str,
         reason: Option<String>,
@@ -267,7 +264,7 @@ impl LeaseStore {
 
     pub async fn answer_access_request(
         self: &Arc<Self>,
-        daemon: &Arc<AkortDaemon>,
+        daemon: &Arc<DaemonCore>,
         peer: &str,
         request: &v1::RequestAccessTokenRequest,
     ) -> Result<v1::PushCredentialLeaseRequest, CredentialError> {
@@ -278,7 +275,7 @@ impl LeaseStore {
 
     pub async fn install(
         self: &Arc<Self>,
-        daemon: &Arc<AkortDaemon>,
+        daemon: &Arc<DaemonCore>,
         from_peer: &str,
         push: &v1::PushCredentialLeaseRequest,
     ) -> Result<(), CredentialError> {
@@ -289,7 +286,7 @@ impl LeaseStore {
 
     pub async fn report_unauthorized(
         self: &Arc<Self>,
-        daemon: &Arc<AkortDaemon>,
+        daemon: &Arc<DaemonCore>,
         account_key: &str,
         failed_generation: u64,
     ) -> Result<(), CredentialError> {
@@ -305,7 +302,7 @@ impl LeaseStore {
 
     pub async fn accept_revoke(
         self: &Arc<Self>,
-        daemon: &Arc<AkortDaemon>,
+        daemon: &Arc<DaemonCore>,
         from_peer: &str,
         request: &v1::RevokeTokenLeaseRequest,
     ) -> Result<(), CredentialError> {
@@ -316,7 +313,7 @@ impl LeaseStore {
 
     pub async fn withdraw_consent(
         self: &Arc<Self>,
-        daemon: &Arc<AkortDaemon>,
+        daemon: &Arc<DaemonCore>,
         account_key: &str,
         owner_env: &str,
     ) -> Result<(), CredentialError> {
@@ -327,7 +324,7 @@ impl LeaseStore {
 
     pub async fn accept_share(
         self: &Arc<Self>,
-        daemon: &Arc<AkortDaemon>,
+        daemon: &Arc<DaemonCore>,
         account_key: &str,
         owner_env: &str,
         kind: v1::CredentialGrantKind,
@@ -340,7 +337,7 @@ impl LeaseStore {
     /// Re-validates `(owner_epoch, grant_generation, token_generation)` and tombstones under the account lock.
     async fn checkout_inner(
         &self,
-        daemon: &Arc<AkortDaemon>,
+        daemon: &Arc<DaemonCore>,
         account_key: &str,
         purpose: &str,
     ) -> Result<LeaseGuard, CredentialError> {
@@ -415,7 +412,7 @@ impl LeaseStore {
 
     async fn owner_checkout(
         &self,
-        daemon: &Arc<AkortDaemon>,
+        daemon: &Arc<DaemonCore>,
         account: &AccountRow,
         guard: &tokio::sync::OwnedMutexGuard<()>,
     ) -> Result<LeaseGuard, CredentialError> {
@@ -440,7 +437,7 @@ impl LeaseStore {
     /// The owner's current upstream access token, refreshed first when it has expired.
     async fn owner_access(
         &self,
-        daemon: &Arc<AkortDaemon>,
+        daemon: &Arc<DaemonCore>,
         account_key: &str,
         guard: &tokio::sync::OwnedMutexGuard<()>,
     ) -> Result<(i64, Zeroizing<Vec<u8>>), CredentialError> {
@@ -473,7 +470,7 @@ impl LeaseStore {
     /// Owner: opt `peer` into `account_key` (bumping `grant_generation`) and push a first lease.
     async fn share_inner(
         &self,
-        daemon: &Arc<AkortDaemon>,
+        daemon: &Arc<DaemonCore>,
         account_key: &str,
         peer: &str,
         kind: v1::CredentialGrantKind,
@@ -527,7 +524,7 @@ impl LeaseStore {
     /// Owner: stop sharing with `peer`; the tombstone commits before any peer is told.
     async fn unshare_inner(
         &self,
-        daemon: &Arc<AkortDaemon>,
+        daemon: &Arc<DaemonCore>,
         account_key: &str,
         peer: &str,
         reason: Option<String>,
@@ -568,7 +565,7 @@ impl LeaseStore {
     /// registration commit before the lease is sealed or sent (S9).
     pub(crate) async fn issue_locked(
         &self,
-        daemon: &Arc<AkortDaemon>,
+        daemon: &Arc<DaemonCore>,
         account_key: &str,
         peer: &str,
         guard: &tokio::sync::OwnedMutexGuard<()>,
@@ -665,7 +662,7 @@ impl LeaseStore {
 
     async fn send_push(
         &self,
-        daemon: &Arc<AkortDaemon>,
+        daemon: &Arc<DaemonCore>,
         peer: &str,
         push: v1::PushCredentialLeaseRequest,
     ) {
@@ -679,7 +676,7 @@ impl LeaseStore {
     /// current vault access token triggers an upstream refresh; everyone else gets a re-issue.
     async fn answer_access_request_inner(
         &self,
-        daemon: &Arc<AkortDaemon>,
+        daemon: &Arc<DaemonCore>,
         peer: &str,
         request: &v1::RequestAccessTokenRequest,
     ) -> Result<v1::PushCredentialLeaseRequest, CredentialError> {
@@ -746,7 +743,7 @@ impl LeaseStore {
     /// Consumer: verify the fence tuple, open the sealed token and keep it in RAM.
     async fn install_inner(
         &self,
-        daemon: &Arc<AkortDaemon>,
+        daemon: &Arc<DaemonCore>,
         from_peer: &str,
         push: &v1::PushCredentialLeaseRequest,
     ) -> Result<(), CredentialError> {
@@ -872,7 +869,7 @@ impl LeaseStore {
     /// Consumer: after a provider 401, ask the owner for a fresh lease (coalesced locally too).
     async fn report_unauthorized_inner(
         &self,
-        daemon: &Arc<AkortDaemon>,
+        daemon: &Arc<DaemonCore>,
         account_key: &str,
         failed_generation: u64,
     ) -> Result<(), CredentialError> {
@@ -936,7 +933,7 @@ impl LeaseStore {
     /// Consumer: the owner revoked; the tombstone commits, then RAM is zeroed.
     async fn accept_revoke_inner(
         &self,
-        daemon: &Arc<AkortDaemon>,
+        daemon: &Arc<DaemonCore>,
         from_peer: &str,
         request: &v1::RevokeTokenLeaseRequest,
     ) -> Result<(), CredentialError> {
@@ -990,7 +987,7 @@ impl LeaseStore {
     /// later pushes for this or any older generation are refused until a new opt-in.
     async fn withdraw_consent_inner(
         &self,
-        daemon: &Arc<AkortDaemon>,
+        daemon: &Arc<DaemonCore>,
         account_key: &str,
         owner_env: &str,
     ) -> Result<(), CredentialError> {
@@ -1040,7 +1037,7 @@ impl LeaseStore {
     /// After a restart a Class 1 lease comes back from the vault, re-fenced by the grant row.
     async fn restore_static_lease(
         &self,
-        daemon: &Arc<AkortDaemon>,
+        daemon: &Arc<DaemonCore>,
         account_key: &str,
         self_env: &str,
     ) -> Result<(), CredentialError> {
@@ -1083,7 +1080,7 @@ impl LeaseStore {
     /// Consumer: opt in to leases for `account_key` from `owner_env` (the per-peer consent row).
     async fn accept_share_inner(
         &self,
-        daemon: &Arc<AkortDaemon>,
+        daemon: &Arc<DaemonCore>,
         account_key: &str,
         owner_env: &str,
         kind: v1::CredentialGrantKind,
@@ -1317,7 +1314,7 @@ pub fn settle_interrupted_refreshes(tx: &mut Tx) -> Result<usize, Rejection> {
 
 /// Retries a stored, unacknowledged transfer proof as soon as its successor's session is
 /// admitted, instead of waiting for the next sweep tick.
-pub fn register_reconnect_hook(daemon: &Arc<AkortDaemon>) {
+pub fn register_reconnect_hook(daemon: &Arc<DaemonCore>) {
     super::peer_router::on_peer_connected(
         daemon,
         Box::new(|daemon, env_id| {
@@ -1335,7 +1332,7 @@ pub fn register_reconnect_hook(daemon: &Arc<AkortDaemon>) {
 
 /// Periodic (mesh sweep tick, first run at boot): redeliver unacknowledged activations — a
 /// peer that reconnects is retried within one tick — and prune expired issuance history.
-pub async fn sweep(daemon: &Arc<AkortDaemon>) {
+pub async fn sweep(daemon: &Arc<DaemonCore>) {
     for (account, activated) in refresh::resume_pending_activations(daemon).await {
         tracing::debug!(%account, activated, "credential activation redelivery");
     }
@@ -1688,7 +1685,7 @@ pub fn outstanding_dispatch_credentials(
 /// Consumer · S9 `CredentialOwnerChanged`: verified against the pinned old owner, applied only
 /// when every field agrees with the proof and the epoch moves strictly forward.
 pub async fn apply_owner_changed(
-    daemon: &Arc<AkortDaemon>,
+    daemon: &Arc<DaemonCore>,
     from_env: &str,
     message: v1::CredentialOwnerChanged,
 ) -> Result<(), CredentialError> {
@@ -1697,7 +1694,7 @@ pub async fn apply_owner_changed(
 }
 
 async fn apply_owner_changed_inner(
-    daemon: &Arc<AkortDaemon>,
+    daemon: &Arc<DaemonCore>,
     from_env: &str,
     message: v1::CredentialOwnerChanged,
 ) -> Result<(), CredentialError> {
@@ -1880,7 +1877,7 @@ fn keyring_service(state_dir: &std::path::Path) -> String {
 #[derive(Debug, Default)]
 pub struct MeshPeers;
 
-fn peer_status(daemon: &Arc<AkortDaemon>, env_id: &str, status: tonic::Status) -> DaemonError {
+fn peer_status(daemon: &Arc<DaemonCore>, env_id: &str, status: tonic::Status) -> DaemonError {
     if status.code() == tonic::Code::Unavailable {
         daemon.mesh().peer_router().invalidate(env_id);
     }
@@ -1905,7 +1902,7 @@ macro_rules! mesh_peer_call {
 impl CredentialPeers for MeshPeers {
     fn push_lease<'a>(
         &'a self,
-        daemon: &'a Arc<AkortDaemon>,
+        daemon: &'a Arc<DaemonCore>,
         peer: &'a str,
         request: v1::PushCredentialLeaseRequest,
     ) -> Io<'a, Result<v1::Receipt, DaemonError>> {
@@ -1914,7 +1911,7 @@ impl CredentialPeers for MeshPeers {
 
     fn revoke_lease<'a>(
         &'a self,
-        daemon: &'a Arc<AkortDaemon>,
+        daemon: &'a Arc<DaemonCore>,
         peer: &'a str,
         request: v1::RevokeTokenLeaseRequest,
     ) -> Io<'a, Result<v1::Receipt, DaemonError>> {
@@ -1923,7 +1920,7 @@ impl CredentialPeers for MeshPeers {
 
     fn request_access_token<'a>(
         &'a self,
-        daemon: &'a Arc<AkortDaemon>,
+        daemon: &'a Arc<DaemonCore>,
         owner: &'a str,
         request: v1::RequestAccessTokenRequest,
     ) -> Io<'a, Result<v1::RequestAccessTokenResponse, DaemonError>> {
@@ -1932,7 +1929,7 @@ impl CredentialPeers for MeshPeers {
 
     fn activate_owner<'a>(
         &'a self,
-        daemon: &'a Arc<AkortDaemon>,
+        daemon: &'a Arc<DaemonCore>,
         successor: &'a str,
         request: v1::ActivateCredentialOwnerRequest,
     ) -> Io<'a, Result<v1::Receipt, DaemonError>> {
@@ -1954,7 +1951,7 @@ impl CredentialPeers for MeshPeers {
     /// Signed `PeerEnvelope` via `DeliverPeerMessage`; the id is deterministic so retries dedupe.
     fn owner_changed<'a>(
         &'a self,
-        daemon: &'a Arc<AkortDaemon>,
+        daemon: &'a Arc<DaemonCore>,
         peer: &'a str,
         message: v1::CredentialOwnerChanged,
     ) -> Io<'a, Result<(), DaemonError>> {
@@ -1973,11 +1970,11 @@ impl CredentialPeers for MeshPeers {
 
 /// Hands brokered tokens to consumers; backed solely by `LeaseStore::checkout`.
 pub struct LeaseTokenSource {
-    daemon: Weak<AkortDaemon>,
+    daemon: Weak<DaemonCore>,
 }
 
 impl LeaseTokenSource {
-    pub fn new(daemon: &Arc<AkortDaemon>) -> Self {
+    pub fn new(daemon: &Arc<DaemonCore>) -> Self {
         Self {
             daemon: Arc::downgrade(daemon),
         }
@@ -2019,11 +2016,11 @@ pub(crate) async fn detach<T: Send + 'static>(
         .map_err(|join| CredentialError::Unavailable(format!("credential task failed: {join}")))?
 }
 
-pub(crate) fn store(daemon: &Arc<AkortDaemon>) -> Result<Arc<LeaseStore>, CredentialError> {
+pub(crate) fn store(daemon: &Arc<DaemonCore>) -> Result<Arc<LeaseStore>, CredentialError> {
     daemon.mesh().credentials().ok_or(CredentialError::NoVault)
 }
 
-pub(crate) fn now_ms(daemon: &Arc<AkortDaemon>) -> i64 {
+pub(crate) fn now_ms(daemon: &Arc<DaemonCore>) -> i64 {
     daemon.mesh().clock().now_ms()
 }
 
@@ -2045,7 +2042,7 @@ fn expiry_ms(ts: Option<&prost_types::Timestamp>) -> Result<i64, CredentialError
 
 /// Runs `body` in the writer; a typed refusal rolls the whole transaction back.
 pub(crate) async fn write<T: Send + 'static>(
-    daemon: &Arc<AkortDaemon>,
+    daemon: &Arc<DaemonCore>,
     body: impl FnOnce(&mut Tx) -> Result<T, CredentialError> + Send + 'static,
 ) -> Result<T, CredentialError> {
     let refusal = Arc::new(Mutex::new(None));
@@ -2070,7 +2067,7 @@ pub(crate) async fn write<T: Send + 'static>(
 
 /// A read through the writer (credential rows are tiny and the account lock already serializes).
 pub(crate) async fn read<T: Send + 'static>(
-    daemon: &Arc<AkortDaemon>,
+    daemon: &Arc<DaemonCore>,
     body: impl FnOnce(&rusqlite::Connection) -> Result<T, CredentialError> + Send + 'static,
 ) -> Result<T, CredentialError> {
     write(daemon, move |tx| body(tx.sql())).await
@@ -2092,7 +2089,7 @@ fn caller_peer(ctx: &ConnCtx) -> Option<&str> {
 }
 
 pub async fn push_credential_lease(
-    daemon: &Arc<AkortDaemon>,
+    daemon: &Arc<DaemonCore>,
     ctx: &ConnCtx,
     request: v1::PushCredentialLeaseRequest,
 ) -> Result<v1::Receipt, CredentialError> {
@@ -2102,7 +2099,7 @@ pub async fn push_credential_lease(
 }
 
 pub async fn request_access_token(
-    daemon: &Arc<AkortDaemon>,
+    daemon: &Arc<DaemonCore>,
     ctx: &ConnCtx,
     request: v1::RequestAccessTokenRequest,
 ) -> Result<v1::RequestAccessTokenResponse, CredentialError> {
@@ -2119,7 +2116,7 @@ pub async fn request_access_token(
 }
 
 pub async fn revoke_token_lease(
-    daemon: &Arc<AkortDaemon>,
+    daemon: &Arc<DaemonCore>,
     ctx: &ConnCtx,
     request: v1::RevokeTokenLeaseRequest,
 ) -> Result<v1::Receipt, CredentialError> {
@@ -2143,7 +2140,7 @@ pub async fn revoke_token_lease(
 /// Owner-local: on the account owner this shares to (or unshares from) `peer_env_id`; on a
 /// consumer it records consent to receive leases from `peer_env_id`, the owner.
 pub async fn set_credential_share(
-    daemon: &Arc<AkortDaemon>,
+    daemon: &Arc<DaemonCore>,
     _ctx: &ConnCtx,
     request: v1::SetCredentialShareRequest,
 ) -> Result<v1::Receipt, CredentialError> {
@@ -2187,7 +2184,7 @@ pub async fn set_credential_share(
 
 /// Metadata only: never token bytes.
 pub async fn list_credential_grants(
-    daemon: &Arc<AkortDaemon>,
+    daemon: &Arc<DaemonCore>,
     _ctx: &ConnCtx,
     request: v1::ListCredentialGrantsRequest,
 ) -> Result<v1::ListCredentialGrantsResponse, CredentialError> {
@@ -2247,6 +2244,7 @@ pub async fn list_credential_grants(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::daemon::AkortDaemon;
 
     /// Activation fails while the successor is offline, then succeeds once it reconnects.
     #[derive(Default)]
@@ -2265,7 +2263,7 @@ mod tests {
     impl CredentialPeers for ReconnectingSuccessor {
         fn push_lease<'a>(
             &'a self,
-            _daemon: &'a Arc<AkortDaemon>,
+            _daemon: &'a Arc<DaemonCore>,
             _peer: &'a str,
             _request: v1::PushCredentialLeaseRequest,
         ) -> Io<'a, Result<v1::Receipt, DaemonError>> {
@@ -2274,7 +2272,7 @@ mod tests {
 
         fn revoke_lease<'a>(
             &'a self,
-            _daemon: &'a Arc<AkortDaemon>,
+            _daemon: &'a Arc<DaemonCore>,
             _peer: &'a str,
             _request: v1::RevokeTokenLeaseRequest,
         ) -> Io<'a, Result<v1::Receipt, DaemonError>> {
@@ -2283,7 +2281,7 @@ mod tests {
 
         fn request_access_token<'a>(
             &'a self,
-            _daemon: &'a Arc<AkortDaemon>,
+            _daemon: &'a Arc<DaemonCore>,
             _owner: &'a str,
             _request: v1::RequestAccessTokenRequest,
         ) -> Io<'a, Result<v1::RequestAccessTokenResponse, DaemonError>> {
@@ -2292,7 +2290,7 @@ mod tests {
 
         fn activate_owner<'a>(
             &'a self,
-            _daemon: &'a Arc<AkortDaemon>,
+            _daemon: &'a Arc<DaemonCore>,
             _successor: &'a str,
             _request: v1::ActivateCredentialOwnerRequest,
         ) -> Io<'a, Result<v1::Receipt, DaemonError>> {
@@ -2310,7 +2308,7 @@ mod tests {
 
         fn owner_changed<'a>(
             &'a self,
-            _daemon: &'a Arc<AkortDaemon>,
+            _daemon: &'a Arc<DaemonCore>,
             _peer: &'a str,
             _message: v1::CredentialOwnerChanged,
         ) -> Io<'a, Result<(), DaemonError>> {

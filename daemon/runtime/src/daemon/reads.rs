@@ -9,7 +9,6 @@ use crate::authz::{self, ReadScope};
 use crate::bound::local_logins::scan_local_logins;
 use crate::bound::provider_wire::provider_descriptors;
 use crate::error::DaemonError;
-use crate::state::DaemonState;
 
 /// Normalizes `target`'s node selector (`node_id` / `entity_id`, which must agree) in place and
 /// returns the `ReadScope::Browser` bound to exactly that selector, so authz and query never diverge.
@@ -35,11 +34,6 @@ pub(crate) fn canonical_browser_read_scope(target: &mut v1::Target) -> Result<Re
 }
 
 impl AkortDaemon {
-    /// Runs a short host-internal read against the live projection. Never await inside `read`.
-    pub fn read<R>(&self, read: impl FnOnce(&DaemonState) -> R) -> R {
-        read(&self.store.state.read())
-    }
-
     /// Authorizes `scope`, releases the projection, then runs `read` on the snapshot that authorized it.
     pub async fn read_sql_authorized<R: Send + 'static>(
         &self,
@@ -261,14 +255,6 @@ impl AkortDaemon {
         let scope = canonical_browser_read_scope(request.target.get_or_insert_default())?;
         self.read_authorized(actor, scope, |_| ()).await?;
         crate::browser::invoke_browser_tool(self, actor, request).await
-    }
-
-    /// Host-internal, unauthorized: rows for a caller go through [`Self::read_sql_authorized`] or [`Self::read_pinned`].
-    pub async fn query_ledger<R: Send + 'static>(
-        &self,
-        read: impl FnOnce(&rusqlite::Connection) -> Result<R, DaemonError> + Send + 'static,
-    ) -> Result<R, Status> {
-        Ok(self.store.read_sql(read).await?)
     }
 
     /// The desktop's attach probe; it fails closed while an update owns the daemon so no UI attaches mid-activation.

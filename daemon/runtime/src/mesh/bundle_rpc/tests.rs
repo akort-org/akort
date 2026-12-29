@@ -2,6 +2,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 use super::*;
+use crate::daemon::AkortDaemon;
 use crate::mesh::bundle::dispatch_in_ref;
 use crate::mesh::bundle::test_support::host_git;
 use crate::mesh::lane_process;

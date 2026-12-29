@@ -17,8 +17,8 @@ use super::git::{ContainedGit, GitSandbox};
 use super::lane_process::{LaneLauncher, ProcLedger};
 use super::{ProcIdentity, ProcState, PromotionState};
 use crate::Io;
-use crate::daemon::AkortDaemon;
 use crate::error::{DaemonError, issue};
+use crate::mesh::DaemonCore;
 pub use crate::mesh::quarantine::ZERO_SHA;
 use crate::storage::Tx;
 use crate::v1;
@@ -57,7 +57,7 @@ pub enum PromotionOutcome {
 
 #[derive(Clone)]
 pub struct Promoter {
-    pub daemon: Arc<AkortDaemon>,
+    pub daemon: Arc<DaemonCore>,
     pub sandbox: GitSandbox,
     pub launcher: LaneLauncher,
     pub ro_dir: PathBuf,
@@ -77,7 +77,7 @@ fn is_sha(value: &str) -> bool {
 }
 
 async fn host<R: Send + 'static>(
-    daemon: &AkortDaemon,
+    daemon: &DaemonCore,
     query: impl FnOnce(&Tx) -> rusqlite::Result<R> + Send + 'static,
 ) -> Result<R, DaemonError> {
     daemon
@@ -129,7 +129,7 @@ impl RefPromotionLock {
 
 /// Persists the promotion git run's `ProcIdentity` into `remote_dispatches.promotion_*`.
 struct PromotionLedger {
-    daemon: Arc<AkortDaemon>,
+    daemon: Arc<DaemonCore>,
     dispatch_id: String,
 }
 
@@ -521,7 +521,7 @@ mod tests {
 
     use super::*;
     use crate::containment::ContainmentPolicy;
-    use crate::daemon::DaemonConfig;
+    use crate::daemon::{AkortDaemon, DaemonConfig};
     use crate::mesh::failpoint::Point;
     use crate::mesh::lane_process;
 
@@ -586,7 +586,7 @@ mod tests {
             host_git(&repo, &["update-ref", "refs/akort/keep", &new]);
             host_git(&repo, &["reset", "-q", "--hard", &old]);
             let promoter = Promoter {
-                daemon,
+                daemon: daemon.core().clone(),
                 sandbox,
                 launcher,
                 ro_dir: root.join("data/ro"),

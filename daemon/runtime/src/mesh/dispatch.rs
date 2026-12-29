@@ -32,8 +32,8 @@ use super::{
     QuarantineState, credentials, interlock,
 };
 use crate::Io;
-use crate::daemon::AkortDaemon;
 use crate::error::{DaemonError, Rejection, issue};
+use crate::mesh::DaemonCore;
 use crate::storage::Tx;
 use crate::v1;
 use v1::IssueCode;
@@ -244,7 +244,7 @@ impl Dispatcher {
         self.wake_all();
     }
 
-    fn daemon(&self) -> &Arc<AkortDaemon> {
+    fn daemon(&self) -> &Arc<DaemonCore> {
         &self.host.daemon
     }
 
@@ -277,14 +277,14 @@ impl Dispatcher {
     /// Boot step 9: the event loop on the post-commit broadcast plus every worker, then one full scan.
     pub fn start(self: &Arc<Self>) {
         self.spawn_workers();
-        let events = self.daemon().store.events.subscribe();
+        let events = self.daemon().commits();
         tokio::spawn(self.clone().run_events(events));
         self.wake_all();
     }
 
     /// Every commit wakes the workers; `Lagged` is a full scan, `Closed` one scan and then exit.
     pub async fn run_events<T: Clone>(self: Arc<Self>, mut events: broadcast::Receiver<T>) {
-        let mut stop = self.daemon().shutdown_tx.subscribe();
+        let mut stop = self.daemon().shutdown_receiver();
         loop {
             tokio::select! {
                 _ = stop.wait_for(|stopped| *stopped) => return,
@@ -315,7 +315,7 @@ impl Dispatcher {
         Fut: std::future::Future<Output = Option<i64>> + Send + 'static,
     {
         let this = self.clone();
-        let mut stop = this.daemon().shutdown_tx.subscribe();
+        let mut stop = this.daemon().shutdown_receiver();
         tokio::spawn(async move {
             let clock = this.daemon().mesh().clock().clone();
             let mut next: Option<i64> = None;
@@ -1141,7 +1141,7 @@ impl From<DaemonError> for DriveError {
 
 /// Boot step 4: registers this environment's dispatcher, not ready; replaces one from an earlier open.
 pub fn install(
-    daemon: &Arc<AkortDaemon>,
+    daemon: &Arc<DaemonCore>,
     mut config: DispatcherConfig,
 ) -> Result<Arc<Dispatcher>, DaemonError> {
     let mut host = match config.host.take() {
@@ -1168,7 +1168,7 @@ pub fn install(
 }
 
 /// Boot step 8: origin reconcile of the current roots (§2.5 steps 1–4), then readiness.
-pub async fn boot_reconcile(daemon: &Arc<AkortDaemon>) -> Result<(), DaemonError> {
+pub async fn boot_reconcile(daemon: &Arc<DaemonCore>) -> Result<(), DaemonError> {
     let dispatcher = dispatcher(daemon.environment_id())
         .ok_or_else(|| DaemonError::Invalid("origin dispatcher is not installed".into()))?;
     dispatcher.reconcile().await?;
@@ -1224,7 +1224,7 @@ fn step<T>(step: &'static str, result: Result<T, DaemonError>) -> Result<T, Mesh
 
 /// The only `--mesh-lanes` startup path (akortd and in-process gates), in the fixed G4 order.
 pub async fn boot_mesh_lanes(
-    daemon: &Arc<AkortDaemon>,
+    daemon: &Arc<DaemonCore>,
     config: MeshLanesConfig,
 ) -> Result<MeshLanes, MeshBootError> {
     step("cgroup delegation", CgroupRoot::ensure().map(drop))?;
@@ -1256,7 +1256,7 @@ pub async fn boot_mesh_lanes(
 }
 
 /// Reaps every git run cgroup that no ledger row names, in any state.
-async fn reap_orphan_git_runs(daemon: &Arc<AkortDaemon>) -> Result<(), DaemonError> {
+async fn reap_orphan_git_runs(daemon: &Arc<DaemonCore>) -> Result<(), DaemonError> {
     let ledgered = daemon
         .query_ledger(|sql| {
             let mut statement = sql.prepare(
@@ -1402,7 +1402,7 @@ fn system_boot_id() -> String {
 }
 
 /// G4a boot step 2: records this process's cgroup runs root before anything is spawned under it.
-pub async fn record_runs_root(daemon: &Arc<AkortDaemon>) -> Result<(), DaemonError> {
+pub async fn record_runs_root(daemon: &Arc<DaemonCore>) -> Result<(), DaemonError> {
     let runs = CgroupRoot::get()?.runs.to_string_lossy().into_owned();
     let clock = daemon.mesh().clock().clone();
     commit(daemon, move |tx| {
@@ -1533,7 +1533,7 @@ fn inspect_runs_root(root: &str, refusal: &mut CutoverRefusal) {
 
 /// G4b: once per DB, refuses mesh lanes while any pre-0011 row, claim or live run can remain. A
 /// refusal changes nothing but `rmdir` of cgroups proven empty and the pending reboot marker.
-pub async fn mesh_cutover(daemon: &Arc<AkortDaemon>) -> Result<(), MeshBootError> {
+pub async fn mesh_cutover(daemon: &Arc<DaemonCore>) -> Result<(), MeshBootError> {
     let snapshot = step(
         "cutover scan",
         daemon
@@ -1631,32 +1631,32 @@ pub type BundleChunkStream = tokio_stream::wrappers::ReceiverStream<v1::BundleCh
 pub trait OriginLink: Send + Sync {
     fn negotiate<'a>(
         &'a self,
-        daemon: &'a Arc<AkortDaemon>,
+        daemon: &'a Arc<DaemonCore>,
         peer: &'a str,
         request: v1::NegotiateBundleRefsRequest,
     ) -> Io<'a, Result<v1::NegotiateBundleRefsResponse, Status>>;
     fn stream_bundle<'a>(
         &'a self,
-        daemon: &'a Arc<AkortDaemon>,
+        daemon: &'a Arc<DaemonCore>,
         peer: &'a str,
         chunks: BundleChunkStream,
     ) -> Io<'a, Result<v1::BundleReceipt, Status>>;
     fn start<'a>(
         &'a self,
-        daemon: &'a Arc<AkortDaemon>,
+        daemon: &'a Arc<DaemonCore>,
         peer: &'a str,
         request: v1::StartRemoteLaneRequest,
     ) -> Io<'a, Result<v1::Receipt, Status>>;
     /// The receipt and the Noise static of the authenticated session that answered it.
     fn cancel<'a>(
         &'a self,
-        daemon: &'a Arc<AkortDaemon>,
+        daemon: &'a Arc<DaemonCore>,
         peer: &'a str,
         request: v1::CancelDispatchRequest,
     ) -> Io<'a, Result<(v1::Receipt, [u8; 32]), Status>>;
     fn renew<'a>(
         &'a self,
-        daemon: &'a Arc<AkortDaemon>,
+        daemon: &'a Arc<DaemonCore>,
         peer: &'a str,
         request: v1::RenewDispatchLeaseRequest,
     ) -> Io<'a, Result<v1::Receipt, Status>>;
@@ -1677,7 +1677,7 @@ async fn bounded<T>(
 impl OriginLink for MeshOriginLink {
     fn negotiate<'a>(
         &'a self,
-        daemon: &'a Arc<AkortDaemon>,
+        daemon: &'a Arc<DaemonCore>,
         peer: &'a str,
         request: v1::NegotiateBundleRefsRequest,
     ) -> Io<'a, Result<v1::NegotiateBundleRefsResponse, Status>> {
@@ -1689,7 +1689,7 @@ impl OriginLink for MeshOriginLink {
 
     fn stream_bundle<'a>(
         &'a self,
-        daemon: &'a Arc<AkortDaemon>,
+        daemon: &'a Arc<DaemonCore>,
         peer: &'a str,
         chunks: BundleChunkStream,
     ) -> Io<'a, Result<v1::BundleReceipt, Status>> {
@@ -1701,7 +1701,7 @@ impl OriginLink for MeshOriginLink {
 
     fn start<'a>(
         &'a self,
-        daemon: &'a Arc<AkortDaemon>,
+        daemon: &'a Arc<DaemonCore>,
         peer: &'a str,
         request: v1::StartRemoteLaneRequest,
     ) -> Io<'a, Result<v1::Receipt, Status>> {
@@ -1713,7 +1713,7 @@ impl OriginLink for MeshOriginLink {
 
     fn cancel<'a>(
         &'a self,
-        daemon: &'a Arc<AkortDaemon>,
+        daemon: &'a Arc<DaemonCore>,
         peer: &'a str,
         request: v1::CancelDispatchRequest,
     ) -> Io<'a, Result<(v1::Receipt, [u8; 32]), Status>> {
@@ -1736,7 +1736,7 @@ impl OriginLink for MeshOriginLink {
 
     fn renew<'a>(
         &'a self,
-        daemon: &'a Arc<AkortDaemon>,
+        daemon: &'a Arc<DaemonCore>,
         peer: &'a str,
         request: v1::RenewDispatchLeaseRequest,
     ) -> Io<'a, Result<v1::Receipt, Status>> {
@@ -1903,7 +1903,7 @@ impl LaneLayout {
 
 /// The long-lived context of Pattern A on this host: the daemon, its contained-git sandbox and layout.
 pub struct DispatchHost {
-    pub daemon: Arc<AkortDaemon>,
+    pub daemon: Arc<DaemonCore>,
     pub sandbox: GitSandbox,
     pub launcher: LaneLauncher,
     pub layout: LaneLayout,
@@ -1912,7 +1912,7 @@ pub struct DispatchHost {
 
 impl DispatchHost {
     /// From `--mesh-lanes` (cgroup delegation) and `DaemonConfig.mesh_work_root`; `Containment` otherwise.
-    pub fn new(daemon: &Arc<AkortDaemon>, launcher: LaneLauncher) -> Result<Self, DaemonError> {
+    pub fn new(daemon: &Arc<DaemonCore>, launcher: LaneLauncher) -> Result<Self, DaemonError> {
         CgroupRoot::get()?;
         let layout = LaneLayout::new(daemon.mesh_work_root()?)?;
         std::fs::create_dir_all(layout.ro_dir())?;
@@ -1932,7 +1932,7 @@ impl DispatchHost {
     }
 
     /// The production host: this executable is the lane shim.
-    pub fn for_daemon(daemon: &Arc<AkortDaemon>) -> Result<Self, DaemonError> {
+    pub fn for_daemon(daemon: &Arc<DaemonCore>) -> Result<Self, DaemonError> {
         Self::new(daemon, LaneLauncher::new(daemon.mesh())?)
     }
 
@@ -2440,7 +2440,7 @@ fn mark_stale_peer(tx: &mut Tx, dispatch_id: &str, now_ms: i64) -> Result<(), Re
 }
 
 async fn write<R: Send + 'static>(
-    daemon: &AkortDaemon,
+    daemon: &DaemonCore,
     decide: impl FnOnce(&mut Tx) -> Result<R, Rejection> + Send + 'static,
 ) -> Result<Result<R, Rejection>, DaemonError> {
     daemon
@@ -2457,7 +2457,7 @@ fn rejected(rejection: Rejection) -> DaemonError {
 }
 
 async fn commit<R: Send + 'static>(
-    daemon: &AkortDaemon,
+    daemon: &DaemonCore,
     decide: impl FnOnce(&mut Tx) -> Result<R, Rejection> + Send + 'static,
 ) -> Result<R, DaemonError> {
     write(daemon, decide).await?.map_err(rejected)
@@ -2489,7 +2489,7 @@ fn peer_error(env_id: &str, status: &Status) -> DaemonError {
 
 /// A peer call's result; UNAVAILABLE also drops the cached session so the next call redials.
 fn after_call<T>(
-    daemon: &AkortDaemon,
+    daemon: &DaemonCore,
     env_id: &str,
     result: Result<tonic::Response<T>, Status>,
 ) -> Result<T, Status> {
@@ -2520,7 +2520,7 @@ fn timestamp(ms: i64) -> Option<prost_types::Timestamp> {
 
 /// The dispatch's worktree as persisted on its row, so restart and recovery use the same path.
 pub async fn resolve_dispatch_worktree(
-    daemon: &AkortDaemon,
+    daemon: &DaemonCore,
     dispatch_id: &str,
 ) -> Result<PathBuf, DaemonError> {
     resolve_worktree(&load_row(daemon, dispatch_id).await?)
@@ -2635,7 +2635,7 @@ fn receipt(
     }
 }
 
-fn dispatch_ref(daemon: &AkortDaemon, dispatch_id: &str, fence: u64) -> v1::Ref {
+fn dispatch_ref(daemon: &DaemonCore, dispatch_id: &str, fence: u64) -> v1::Ref {
     v1::Ref {
         kind: "remote_dispatches".into(),
         id: dispatch_id.to_owned(),
@@ -2647,7 +2647,7 @@ fn dispatch_ref(daemon: &AkortDaemon, dispatch_id: &str, fence: u64) -> v1::Ref 
 /// Origin-local entry (owner/agent, not the peer RPC; the peer's `CancelDispatch` handler is `peer_lane`):
 /// commits `cancel_requested`; the dispatcher's cancel worker sends `CancelDispatch` until E3 lands.
 pub async fn cancel_dispatch(
-    daemon: &Arc<AkortDaemon>,
+    daemon: &Arc<DaemonCore>,
     request: v1::CancelDispatchRequest,
 ) -> Result<v1::Receipt, DaemonError> {
     let (id, fence) = (request.dispatch_id.clone(), request.dispatch_fence);
@@ -2754,7 +2754,7 @@ pub fn force_fence_in_tx(
 }
 
 pub async fn force_fence_dispatch(
-    daemon: &Arc<AkortDaemon>,
+    daemon: &Arc<DaemonCore>,
     _ctx: &ConnCtx,
     request: v1::ForceFenceDispatchRequest,
 ) -> Result<v1::Receipt, DaemonError> {
@@ -2932,7 +2932,7 @@ pub fn apply_peer_payload(
 }
 
 /// The pinned, unrevoked ed25519 key of a linked peer.
-pub async fn pinned_ed25519(daemon: &AkortDaemon, env_id: &str) -> Result<Vec<u8>, DaemonError> {
+pub async fn pinned_ed25519(daemon: &DaemonCore, env_id: &str) -> Result<Vec<u8>, DaemonError> {
     let env = env_id.to_owned();
     daemon
         .query_ledger(move |sql| {
@@ -3085,7 +3085,7 @@ pub fn refusal_answer(
     }
 }
 
-async fn load_row(daemon: &AkortDaemon, dispatch_id: &str) -> Result<DispatchRow, DaemonError> {
+async fn load_row(daemon: &DaemonCore, dispatch_id: &str) -> Result<DispatchRow, DaemonError> {
     let id = dispatch_id.to_owned();
     daemon
         .query_ledger(move |sql| Ok(load_dispatch(sql, &id)?))
@@ -3319,7 +3319,7 @@ fn decision(row: &DispatchRow, return_id: &str) -> Option<v1::BundleReceipt> {
 
 /// The claimed `origin_return` attempt as lane Q staged it: tip and the packs it imported.
 async fn staged_return(
-    daemon: &Arc<AkortDaemon>,
+    daemon: &Arc<DaemonCore>,
     dispatch_id: &str,
     attempt_id: &str,
 ) -> Result<Quarantined, DaemonError> {
@@ -3669,7 +3669,7 @@ where
 /// The origin's `ReturnLaneBundle` handler: only a pinned mesh peer may return a lane, and only once the origin
 /// finished boot reconcile.
 pub async fn return_lane_bundle_rpc(
-    daemon: &Arc<AkortDaemon>,
+    daemon: &Arc<DaemonCore>,
     request: tonic::Request<tonic::Streaming<v1::BundleChunk>>,
 ) -> Result<v1::BundleReceipt, Status> {
     let ctx = super::conn_ctx(&request);
@@ -3719,7 +3719,7 @@ mod tests {
     use std::process::Command;
 
     use super::*;
-    use crate::daemon::DaemonConfig;
+    use crate::daemon::{AkortDaemon, DaemonConfig};
     use crate::mesh::lane_process;
     use crate::state::MissionMeta;
 
@@ -5449,7 +5449,7 @@ mod tests {
     impl OriginLink for StubLink {
         fn negotiate<'a>(
             &'a self,
-            _: &'a Arc<AkortDaemon>,
+            _: &'a Arc<DaemonCore>,
             _: &'a str,
             _: v1::NegotiateBundleRefsRequest,
         ) -> Io<'a, Result<v1::NegotiateBundleRefsResponse, Status>> {
@@ -5459,7 +5459,7 @@ mod tests {
 
         fn stream_bundle<'a>(
             &'a self,
-            _: &'a Arc<AkortDaemon>,
+            _: &'a Arc<DaemonCore>,
             _: &'a str,
             _: BundleChunkStream,
         ) -> Io<'a, Result<v1::BundleReceipt, Status>> {
@@ -5468,7 +5468,7 @@ mod tests {
 
         fn start<'a>(
             &'a self,
-            _: &'a Arc<AkortDaemon>,
+            _: &'a Arc<DaemonCore>,
             _: &'a str,
             _: v1::StartRemoteLaneRequest,
         ) -> Io<'a, Result<v1::Receipt, Status>> {
@@ -5483,7 +5483,7 @@ mod tests {
 
         fn cancel<'a>(
             &'a self,
-            _: &'a Arc<AkortDaemon>,
+            _: &'a Arc<DaemonCore>,
             _: &'a str,
             _: v1::CancelDispatchRequest,
         ) -> Io<'a, Result<(v1::Receipt, [u8; 32]), Status>> {
@@ -5494,7 +5494,7 @@ mod tests {
 
         fn renew<'a>(
             &'a self,
-            _: &'a Arc<AkortDaemon>,
+            _: &'a Arc<DaemonCore>,
             _: &'a str,
             _: v1::RenewDispatchLeaseRequest,
         ) -> Io<'a, Result<v1::Receipt, Status>> {
