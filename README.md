@@ -29,7 +29,8 @@ Website: [akort.dev](https://akort.dev)
 | `daemon/daemon` | `akortd` binary and the facade over the other `daemon/` and `providers/` crates, plus the daemon integration tests |
 | `daemon/kernel` / `daemon/containment` / `daemon/authz` | SQLite store and migrations, state and IPC / worker sandbox, processes and leases / service-layer authorization |
 | `daemon/{routing,workspace,lanes,import,updater}` | Accounts and model policy, projects and docs index, git lanes and quarantine, session import, signed updates |
-| `daemon/{mission,plan-engine,runtime,mcp,supervisor}` | Mission rules, plan gates and lane verification, the running daemon with gRPC and mesh, the MCP gateway, session supervision |
+| `daemon/{mission,plan-engine,mesh,runtime,mcp}` | Mission rules, plan gates and lane verification, the peer mesh, the running daemon with gRPC, the MCP gateway |
+| `daemon/harness` / `daemon/supervisor` | Agent sessions, dispatch, hibernation and the provider list / background workers: watchers, schedules, PR sync, plan verification |
 | `providers/{types,core}` | Shared adapter data / the `Provider` and `RuntimeAdapter` traits, `ProviderRegistry` and session pool |
 | `providers/{claude,codex,antigravity,opencode,local-v1}` | One crate per provider: its description, login rules and runtime ([how to add one](docs/architecture/00-workspace-and-seams.md#adding-a-provider)) |
 | `client/client` | Client SDK facade over the three crates below, plus the backend parity tests |

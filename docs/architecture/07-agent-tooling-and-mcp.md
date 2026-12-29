@@ -100,7 +100,7 @@ Oversized tool responses (> 32 KiB) spill to immutable `Artifact` storage and re
 
 ## Multiplexed harness pool and fenced LRU RAM-watermark hibernation
 
-Extend `providers/types/src/descriptor.rs` (which declares the 9th capability key `low_memory` in `CAPABILITY_KEYS`) with `providers/core/src/pool.rs` and `daemon/supervisor/src/harness/hibernation.rs`:
+Extend `providers/types/src/descriptor.rs` (which declares the 9th capability key `low_memory` in `CAPABILITY_KEYS`) with `providers/core/src/pool.rs` and `daemon/harness/src/hibernation.rs`:
 
 | Runtime class | Adapters (`adapter_key`) | `low_memory` capability | Process model and resident footprint |
 | --- | --- | --- | --- |
@@ -260,7 +260,7 @@ House model-facing verification under `evals/` (`evals/cases/*.json` + `daemon/e
 - **H6.** Harness launch admission calls `process::admission_fenced(state, holder_id)` and refuses to relaunch/reuse a session process ref while the holder's lease is `REVOKING`.
 - **H7.** cgroup v2 group quiescence (delivered behind `--cgroup-delegated`): the harness launches each covered lease holder in its own cgroup v2 scope; revocation = `cgroup.kill` + wait `populated=0`, then automatic release. Without the flag, every lease stays Owner-confirmed.
 - **H8.** Live eval `ModelDriver`: a scriptable per-model prompt→MCP-call loop in the harness, so `cargo run -p akort-evals --bin live` can run the 8 behavioral cases for real (the stub exits 3 until then).
-- **Surfaces touched:** Daemon (`mcp/`, `providers/core/src/pool.rs`, `harness/hibernation.rs`, `plan_engine/{verify/,scope.rs}`, `docs/`), Desktop/Mobile capability & **Docs** views (reconciling 9th `low_memory` capability in [04](04-frontend-gpui.md), [05](05-mobile-apps.md), [06](06-landing-site.md)), Details/Plan views (`HandoffNotice.artifact_ref`, `DIFF_UNAVAILABLE`, stage checks/waivers, Lead rotation divider, `Stale` doc pills), and i18n reason codes.
+- **Surfaces touched:** Daemon (`mcp/`, `providers/core/src/pool.rs`, `daemon/harness/src/hibernation.rs`, `plan_engine/{verify/,scope.rs}`, `docs/`), Desktop/Mobile capability & **Docs** views (reconciling 9th `low_memory` capability in [04](04-frontend-gpui.md), [05](05-mobile-apps.md), [06](06-landing-site.md)), Details/Plan views (`HandoffNotice.artifact_ref`, `DIFF_UNAVAILABLE`, stage checks/waivers, Lead rotation divider, `Stale` doc pills), and i18n reason codes.
 
 **Acceptance gates** — extend existing proof seams (`daemon/daemon/tests/plans/plan_gates.rs:54`, `wal_recovery.rs:134`, `grpc_smoke.rs:1095`) and run `RUSTUP_TOOLCHAIN=1.100.1 cargo test -p akort-daemon --test <name>`. Seven targets are modules of a suite and run with `--test <suite> <module>::`: `processes::mcp_gateway` (`suite_processes`), `hibernation::harness_hibernation` and `hibernation::hibernation_resuming_crash_recovery` (`suite_turns`), `plans::wave_and_watchers`, `plans::lead_scope_and_docs`, `review_and_plan_gates` and `migration_upgrade` (`suite_core`). `eval_contracts` runs with `cargo test -p akort-evals --test evals eval_contracts::`:
 

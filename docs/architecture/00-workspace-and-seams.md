@@ -31,11 +31,13 @@ Use one `Cargo.toml` with resolver 3, inherited edition `2024`, workspace depend
 | `providers/opencode` | OpenCode provider. Depends on providers/core, akort-proto, akort-accounts and daemon/{kernel,containment,authz}. |
 | `daemon/workspace` | Projects, project docs index, artifacts and the design engine. Depends on akort-proto, providers/types and daemon/{kernel,containment,authz}. |
 | `daemon/import` | Import of existing repos and sessions. Depends on akort-proto, akort-host-fs and daemon/{kernel,authz,workspace}. |
-| `daemon/mission` | Mission, scheduler, handoff, session-handle and scheduled-task decisions. Depends on akort-proto, akort-accounts, akort-chat-ux, akort-mesh, providers/types and daemon/{kernel,containment,authz,routing,workspace}. |
+| `daemon/mission` | Mission, scheduler, handoff, session-handle and scheduled-task decisions. Depends on akort-proto, akort-accounts, akort-chat-ux, providers/types and daemon/{kernel,containment,authz,routing,workspace}. |
 | `daemon/plan-engine` | Plan gates, scope, commit DAG, lane verification and PR sync decisions. Depends on akort-proto and daemon/{kernel,containment,authz,routing,lanes,workspace,mission}. |
-| `daemon/runtime` | `AkortDaemon`, its command table and reads, the tonic server, event streams, the mesh host and the Atlas fixture. Depends on akort-proto, akort-rpc, akort-accounts, akort-chat-ux, akort-mesh and every daemon crate above. |
+| `daemon/mesh` | `akort-daemon-mesh`: `DaemonCore` (the ledger, its clock, the mesh host and the state-dir lock), mesh transport and policy, peer sessions, pairing, dispatch, remote lanes, credential leases and the coordination tunnel. It names no command: the caller passes the served router, the account fence and the receipts. Depends on akort-proto, akort-rpc, akort-mesh and daemon/{kernel,containment,lanes}, never on another daemon crate. |
+| `daemon/runtime` | `AkortDaemon`, its command table and reads, the tonic server, event streams, the mesh handlers that need a command (`mesh_rpc/`) and the Atlas fixture. Depends on akort-proto, akort-rpc, akort-accounts, akort-chat-ux, akort-mesh and every daemon crate above except daemon/lanes, which it reaches through daemon/mesh. |
 | `daemon/mcp` | MCP gateway, tool catalog, preamble and external server pool. Depends on akort-proto, providers/types and daemon/{kernel,containment,authz,workspace,mission,plan-engine,runtime}. |
-| `daemon/supervisor` | `provider_wiring.rs`, the only list of the installed providers, plus the dispatch runner, hibernation, outage recovery and the background workers. Depends on akort-proto, akort-accounts, all `providers/` crates and every daemon crate above except daemon/lanes and daemon/import. |
+| `daemon/harness` | `akort-daemon-harness`: `provider_wiring.rs`, the only list of the installed providers, plus the dispatch runner, settlement, hibernation, discovery and outage recovery. Depends on akort-proto, akort-accounts, all `providers/` crates and daemon/{kernel,containment,authz,routing,workspace,mission,runtime,mcp}. |
+| `daemon/supervisor` | The background workers: watchers, schedules, PR poller, docs watch, maintenance, update check, and plan verification and pipelining. Depends on akort-proto and daemon/{kernel,containment,authz,routing,workspace,updater,mission,plan-engine,runtime,mcp}, never on daemon/harness or a provider crate. |
 | `daemon/daemon` | Facade: `src/lib.rs` re-exports the public API of the crates above item by item. `src/bin/akortd.rs` owns boot and shutdown. Holds the integration tests. Depends on akort-proto, akort-host-fs, akort-mesh, akort-shim, providers/core and every daemon crate above. Adapter logs use the targets `akort_provider*`, so `RUST_LOG=akort_daemon=debug,akort_provider=debug` covers the daemon and its adapters. |
 | `daemon/evals` | Model-facing evals. Depends on daemon/daemon alone. |
 | `client/core` | The `AkortClient` trait, `Command`, the `AkortStore` reducer, sync, outbox, device identity and pure pairing. Depends on akort-proto, akort-accounts, akort-chat-ux and akort-mesh. No transport. |
@@ -75,15 +77,15 @@ A provider is one crate that implements `Provider` (`providers/core/src/provider
 
 **Two phases.** `akortd` builds the registry before it opens the daemon, because the daemon needs the account rules at boot. It builds the runtimes afterwards.
 
-**Two views for the crates below.** `daemon/{routing,workspace,mission,plan-engine,lanes,runtime,mcp}` must not depend on `providers/core`. The provider crates use the account ledger in routing, so the edge would be a cycle for routing, and a change to a provider trait would rebuild the whole daemon. These crates read two things instead:
+**Two views for the crates below.** `daemon/{routing,workspace,mission,plan-engine,lanes,mesh,runtime,mcp}` must not depend on `providers/core`. The provider crates use the account ledger in routing, so the edge would be a cycle for routing, and a change to a provider trait would rebuild the whole daemon. These crates read two things instead:
 
 - `ProviderCatalog` in `daemon/kernel` holds the plain facts, in display order.
-- `AccountProviders` in `daemon/routing` is the port the account engine asks about login files, identities and sign-in commands. `AccountPort` in `daemon/supervisor` answers it from the registry. Without a registry, `NoAccountProviders` refuses every call and logs `provider_registry_missing`.
+- `AccountProviders` in `daemon/routing` is the port the account engine asks about login files, identities and sign-in commands. `AccountPort` in `daemon/harness` answers it from the registry. Without a registry, `NoAccountProviders` refuses every call and logs `provider_registry_missing`.
 
 This check must print nothing:
 
 ```sh
-for c in routing workspace mission plan-engine lanes runtime mcp; do cargo tree -p akort-daemon-$c --offline --prefix none | grep -E '^akort-providers ' && echo "BAD $c"; done
+for c in routing workspace mission plan-engine lanes mesh runtime mcp; do cargo tree -p akort-daemon-$c --offline --prefix none | grep -E '^akort-providers ' && echo "BAD $c"; done
 ```
 
 ### Pasted-code sign-in
@@ -113,7 +115,7 @@ Limits:
 ### Adding a provider
 
 1. Create `providers/<name>` and implement `Provider`. Return `None` for every hook that does not work end to end.
-2. Add its factory to `daemon/supervisor/src/provider_wiring.rs`.
+2. Add its factory to `daemon/harness/src/provider_wiring.rs`.
 3. Add its account key to `ACCOUNT_PROVIDERS` in `core/proto/src/limits.rs`, and add a migration that extends the `account_sources.provider` CHECK. If the harness key is spelled differently, extend the two key mappings in `daemon/routing/src/routing/accounts.rs` and the one in `client/core/src/store/snapshot/selectors.rs`.
 4. With an `identity` hook, add its key kinds to `KINDS` in `core/accounts/src/upstream_identity.rs`. Keys are stored, so a kind never changes afterwards. Test them against literal keys.
 5. With an `auth_import` hook, add its live folders to `LIVE_CLI_DIRS` in `daemon/routing/src/routing/live_homes.rs`. Startup fails without this.

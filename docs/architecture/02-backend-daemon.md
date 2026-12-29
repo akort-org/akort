@@ -9,11 +9,11 @@
 | Module under `daemon/` | Boundary |
 | --- | --- |
 | `kernel/src/storage.rs` | SQLite writer actor, short read transactions, ordered event replay, snapshot windows, receipts, checkpoints, inbox and outbox. |
-| `supervisor/src/harness/`, `mission/src/harness/` | Registry keyed by open strings, adapter discovery, explicit effective capabilities, error classification and provider session I/O. The adapters live in `providers/`. |
-| `mission/src/scheduler.rs` | Pure decisions about stages, queues, waits, recovery, route selection and slot reservations. `supervisor/src/harness/outage.rs` owns clocks, network notifications and lightweight probes. |
+| `harness/src/`, `mission/src/harness/` | Registry keyed by open strings, adapter discovery, explicit effective capabilities, error classification and provider session I/O. The adapters live in `providers/`. |
+| `mission/src/scheduler.rs` | Pure decisions about stages, queues, waits, recovery, route selection and slot reservations. `harness/src/outage.rs` owns clocks, network notifications and lightweight probes. |
 | `plan-engine/src/plan_engine.rs` | Structural review, ownership, DAG edits, verification evidence, triage, compaction and landing decisions. Forge operations run through an effect adapter. |
 | `containment/src/process.rs` | Captured process identity, liveness, resource leases, checkpoints, owned worktree and container operations. |
-| `mission/src/remote.rs`, `runtime/src/mesh/` | Paired devices, machine identity, peer receipts, branch dispatch, owner fencing and transfer. |
+| `mission/src/remote.rs`, `mesh/src/`, `runtime/src/mesh_rpc/` | Paired devices, machine identity, peer receipts, branch dispatch, owner fencing and transfer. |
 
 **Rust boundary signatures.** `Io<'a, T>` denotes `Pin<Box<dyn Future<Output = T> + Send + 'a>>`. All adapter traits are `Send + Sync`. Inputs are owned. Return values cross tasks without holding borrowed locks. Internal types below encapsulate validated generated values and host-only handles.
 
