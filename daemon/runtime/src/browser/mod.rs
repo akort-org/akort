@@ -38,7 +38,8 @@ use crate::mission::{
     BROWSER_TAB_GROUP_ATTACHMENT as TAB_GROUP_ATTACHMENT,
     BROWSER_USER_ATTACHED_ACTOR as USER_ATTACHED_ACTOR,
     BROWSER_USER_ATTACHED_ATTACHMENT as USER_ATTACHED_ATTACHMENT,
-    BROWSER_USER_ATTACHED_MISSION as USER_ATTACHED_MISSION, browser_popup_grant_key,
+    BROWSER_USER_ATTACHED_MISSION as USER_ATTACHED_MISSION, browser_popup_grant_binding_id,
+    browser_popup_grant_key, browser_popup_tab_action_id, claimed_popup_binding_ids,
 };
 use crate::storage::{Accepted, Decision, Tx};
 use v1::IssueCode;
@@ -215,7 +216,7 @@ fn agent_can_invoke_sql() -> String {
         "((actor = ?1 AND mission_id = ?2)
           OR (actor = '{USER_ATTACHED_ACTOR}' AND mission_id = '{USER_ATTACHED_MISSION}'
               AND attachment IN ('{USER_ATTACHED_ATTACHMENT}', '{TAB_GROUP_ATTACHMENT}')
-              AND EXISTS (SELECT 1 FROM meta WHERE meta.key = '{POPUP_GRANT_PREFIX}' || ?2 || '|' || ?1 || '|' || browser_tab_policies.binding_id)))"
+              AND EXISTS (SELECT 1 FROM meta WHERE meta.key = '{POPUP_GRANT_PREFIX}' || lower(hex(?2)) || '.' || lower(hex(?1)) || '.' || lower(hex(browser_tab_policies.binding_id)))))"
     )
 }
 
@@ -472,11 +473,7 @@ fn revoke_popup_grants(sql: &Connection, binding_id: &str) -> Result<(), Rejecti
         .and_then(|rows| rows.collect::<Result<Vec<_>, _>>())
         .map_err(store_failure)?;
     for key in keys {
-        if key
-            .strip_prefix(POPUP_GRANT_PREFIX)
-            .and_then(|rest| rest.rsplit_once('|'))
-            .is_some_and(|(_, id)| id == binding_id)
-        {
+        if browser_popup_grant_binding_id(&key).as_deref() == Some(binding_id) {
             sql.execute("DELETE FROM meta WHERE key = ?1", params![key])
                 .map_err(store_failure)?;
         }
@@ -1119,6 +1116,96 @@ fn resolve_action(action_id: &str, label: &str, style: v1::PromptActionStyle) ->
     }
 }
 
+struct UnclaimedPopupTab {
+    binding_id: String,
+    profile_id: String,
+    tab_id: String,
+    origin: String,
+}
+
+fn unclaimed_live_popup_tabs(sql: &Connection) -> Result<Vec<UnclaimedPopupTab>, Rejection> {
+    let mut stmt = sql
+        .prepare(
+            "SELECT binding_id, profile_id, tab_id, origin FROM browser_tab_policies
+             WHERE revoked_at_ms IS NULL AND actor = ?1 AND mission_id = ?2 AND attachment = ?3
+             ORDER BY created_at_ms ASC, binding_id ASC",
+        )
+        .map_err(store_failure)?;
+    let rows = stmt
+        .query_map(
+            params![
+                USER_ATTACHED_ACTOR,
+                USER_ATTACHED_MISSION,
+                USER_ATTACHED_ATTACHMENT,
+            ],
+            |row| {
+                Ok(UnclaimedPopupTab {
+                    binding_id: row.get(0)?,
+                    profile_id: row.get(1)?,
+                    tab_id: row.get(2)?,
+                    origin: row.get(3)?,
+                })
+            },
+        )
+        .and_then(|rows| rows.collect::<Result<Vec<_>, _>>())
+        .map_err(store_failure)?;
+    let claimed = claimed_popup_binding_ids(sql).map_err(store_failure)?;
+    Ok(rows
+        .into_iter()
+        .filter(|row| !claimed.contains(row.binding_id.as_str()))
+        .collect())
+}
+
+fn sanitize_single_line(raw: &str, max_bytes: usize, fallback: &str) -> String {
+    let mut clean: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    clean = clean.trim().to_owned();
+    if clean.is_empty() {
+        clean = fallback.to_owned();
+    }
+    truncate_utf8(&mut clean, max_bytes);
+    let trimmed = clean.trim();
+    if trimmed.is_empty() {
+        fallback.to_owned()
+    } else if trimmed.len() == clean.len() {
+        clean
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn short_origin(origin: &str) -> String {
+    let stripped = origin
+        .strip_prefix("https://")
+        .or_else(|| origin.strip_prefix("http://"))
+        .unwrap_or(origin);
+    sanitize_single_line(stripped, 36, "tab")
+}
+
+fn short_tab(tab_id: &str) -> String {
+    sanitize_single_line(tab_id, 12, "tab")
+}
+
+fn popup_tab_action_label(origin: &str, tab_id: &str) -> String {
+    let tab = short_tab(tab_id);
+    let origin_budget = akort_proto::MAX_ACTION_PROMPT_ACTION_LABEL_BYTES
+        .saturating_sub(7 + tab.len())
+        .max(1);
+    let mut origin_text = short_origin(origin);
+    truncate_utf8(&mut origin_text, origin_budget);
+    let origin_text = origin_text.trim();
+    let origin_text = if origin_text.is_empty() {
+        "tab"
+    } else {
+        origin_text
+    };
+    let mut label = format!("Use {origin_text} ({tab})");
+    truncate_utf8(&mut label, akort_proto::MAX_ACTION_PROMPT_ACTION_LABEL_BYTES);
+    label
+}
+
 /// Owner prompts for one agent call, with host reachability sampled before the gate transaction.
 struct AgentPrompts {
     source_id: String,
@@ -1211,6 +1298,80 @@ impl AgentPrompts {
 
     fn no_tab_attached(&self, tx: &mut Tx) -> Result<Gate, Rejection> {
         use v1::PromptActionStyle as Style;
+        let all_unclaimed = unclaimed_live_popup_tabs(tx.sql)?;
+        let reachable_unclaimed: Vec<&UnclaimedPopupTab> = all_unclaimed
+            .iter()
+            .filter(|row| {
+                self.connected_profiles
+                    .as_ref()
+                    .is_none_or(|connected| connected.contains(&row.profile_id))
+            })
+            .collect();
+        if all_unclaimed.len() >= 2 && !reachable_unclaimed.is_empty() {
+            const MAX_TAB_ACTIONS: usize = akort_proto::MAX_ACTION_PROMPT_ACTIONS - 2;
+            let shown = if reachable_unclaimed.len() > MAX_TAB_ACTIONS {
+                &reachable_unclaimed[reachable_unclaimed.len() - MAX_TAB_ACTIONS..]
+            } else {
+                &reachable_unclaimed[..]
+            };
+            let mut details = Vec::with_capacity(1 + shown.len());
+            details.push(prompt_detail("Tool", self.tool.clone()));
+            let mut actions = Vec::with_capacity(shown.len() + 2);
+            let mut seen_action_ids = HashSet::with_capacity(shown.len());
+            for row in shown {
+                let action_id = browser_popup_tab_action_id(&row.binding_id);
+                if !seen_action_ids.insert(action_id.clone()) {
+                    continue;
+                }
+                let detail_label = sanitize_single_line(
+                    &format!("Tab {}", row.tab_id),
+                    akort_proto::MAX_ACTION_PROMPT_DETAIL_LABEL_BYTES,
+                    "Tab",
+                );
+                let detail_value = sanitize_single_line(
+                    &row.origin,
+                    akort_proto::MAX_ACTION_PROMPT_DETAIL_VALUE_BYTES,
+                    "(unknown origin)",
+                );
+                details.push(prompt_detail(&detail_label, detail_value));
+                let style = if actions.is_empty() {
+                    Style::Primary
+                } else {
+                    Style::Secondary
+                };
+                actions.push(resolve_action(
+                    &action_id,
+                    &popup_tab_action_label(&row.origin, &row.tab_id),
+                    style,
+                ));
+            }
+            if !actions.is_empty() {
+                actions.push(resolve_action(RETRY_ACTION, "Retry", Style::Secondary));
+                actions.push(resolve_action(DENY_ACTION, "Deny", Style::Ghost));
+                let body = if reachable_unclaimed.len() > MAX_TAB_ACTIONS {
+                    format!(
+                        "An agent wants to run {}. Multiple attached browser tabs are available ({} unclaimed; showing the {} newest). Choose which tab to share with this mission, or attach another tab and click Retry.",
+                        self.tool,
+                        reachable_unclaimed.len(),
+                        MAX_TAB_ACTIONS
+                    )
+                } else {
+                    format!(
+                        "An agent wants to run {}. Multiple attached browser tabs are available. Choose which tab to share with this mission, or attach another tab and click Retry.",
+                        self.tool
+                    )
+                };
+                return self.emit(
+                    tx,
+                    &self.tab_key,
+                    NO_TAB_ATTACHED_CATEGORY,
+                    "Choose a browser tab to attach",
+                    body,
+                    details,
+                    actions,
+                );
+            }
+        }
         self.emit(
             tx,
             &self.tab_key,
@@ -2107,6 +2268,64 @@ mod tests {
         assert!(!has_popup_grant(&sql, "mission-a", "agent-a", "btb-1").expect("revoked"));
         assert!(has_popup_grant(&sql, "mission-a", "agent-a", "btb-10").expect("btb-10 kept"));
         assert!(has_popup_grant(&sql, "mission-a", "agent-a", "btb-1_x").expect("btb-1_x kept"));
+
+        // Special characters (|, ., %, _) in binding_id work across SQL listing, invocation, and revocation.
+        let pipe_id = "btb|pipe.1";
+        let pipe_like_id = "btb|pipe.1%_x";
+        sql.execute(
+            "INSERT INTO browser_tab_policies VALUES (?1, 'owner', 'user-attached', 'p', '1', '0', 'd', 'https://a.test', 'user_attached', 'not_required', 10, NULL)",
+            params![pipe_id],
+        )
+        .expect("insert pipe binding");
+        sql.execute(
+            "INSERT INTO browser_tab_policies VALUES (?1, 'owner', 'user-attached', 'p', '2', '0', 'd', 'https://a.test', 'user_attached', 'not_required', 11, NULL)",
+            params![pipe_like_id],
+        )
+        .expect("insert pipe-like binding");
+        let pipe_row = row(
+            pipe_id,
+            USER_ATTACHED_ACTOR,
+            USER_ATTACHED_MISSION,
+            USER_ATTACHED_ATTACHMENT,
+        );
+        assert!(
+            !caller_can_invoke(&sql, &agent_a, &pipe_row).expect("ungranted pipe"),
+            "pipe binding must be denied before grant"
+        );
+        crate::storage::set_meta(
+            &sql,
+            &browser_popup_grant_key("mission-a", "agent-a", pipe_id),
+            "1",
+        )
+        .expect("grant pipe binding");
+        crate::storage::set_meta(
+            &sql,
+            &browser_popup_grant_key("mission-a", "agent-a", pipe_like_id),
+            "1",
+        )
+        .expect("grant pipe-like binding");
+        assert!(
+            caller_can_invoke(&sql, &agent_a, &pipe_row).expect("granted pipe"),
+            "pipe binding must be invocable once granted"
+        );
+        let listed_ids: Vec<String> = sql
+            .prepare(&format!(
+                "SELECT binding_id FROM browser_tab_policies WHERE revoked_at_ms IS NULL AND {} ORDER BY created_at_ms ASC, binding_id ASC",
+                agent_can_invoke_sql()
+            ))
+            .expect("prepare agent_can_invoke_sql")
+            .query_map(params!["agent-a", "mission-a"], |r| r.get::<_, String>(0))
+            .expect("query")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("collect");
+        assert_eq!(listed_ids, vec![pipe_id, pipe_like_id]);
+
+        revoke_popup_grants(&sql, pipe_id).expect("revoke pipe binding");
+        assert!(!caller_can_invoke(&sql, &agent_a, &pipe_row).expect("revoked pipe"));
+        assert!(
+            has_popup_grant(&sql, "mission-a", "agent-a", pipe_like_id)
+                .expect("sibling pipe-like grant kept")
+        );
     }
 
     #[test]

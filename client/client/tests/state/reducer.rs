@@ -3346,6 +3346,68 @@ async fn shadow_seed_action_prompt_validates_answers() {
 }
 
 #[tokio::test]
+async fn shadow_answer_request_rejects_oversized_action_prompt_resolution() {
+    use akort_client::{AkortClient, ScenarioInput, ShadowBackend};
+
+    let (client, controls) = ShadowBackend::atlas();
+    let req_id = "req-action-prompt-oversized-res";
+    controls
+        .inject(ScenarioInput::SeedActionPrompt(Box::new(
+            sample_action_prompt_request(req_id, "agent-location-stream"),
+        )))
+        .await
+        .expect("seed valid action prompt");
+
+    let oversized_device = "d".repeat(akort_proto::MAX_ACTION_PROMPT_RESOLUTION_BYTES);
+    let oversized_client = client.clone().with_device_id(oversized_device.clone());
+    let rejected = oversized_client
+        .answer_request(v1::AnswerRequestRequest {
+            meta: Some(v1::CommandMeta {
+                client_request_id: "0195f2c0-0000-7000-8000-000000000101".into(),
+                device_id: oversized_device,
+                target: Some(v1::Target {
+                    environment_id: "env-local".into(),
+                    entity_id: Some(req_id.into()),
+                    ..Default::default()
+                }),
+                expected_revision: 1,
+            }),
+            request_id: req_id.into(),
+            answer: Some(v1::RequestAnswer {
+                answer: Some(v1::request_answer::Answer::OptionKey("dismiss".into())),
+            }),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        rejected.issue.and_then(|i| i.code),
+        Some(v1::IssueCode::InvalidArgument as i32)
+    );
+
+    // Prompt remains open at revision 1 and can still be resolved by a normal-sized device.
+    let ok = client
+        .answer_request(v1::AnswerRequestRequest {
+            meta: Some(v1::CommandMeta {
+                client_request_id: "0195f2c0-0000-7000-8000-000000000102".into(),
+                device_id: "desktop-local".into(),
+                target: Some(v1::Target {
+                    environment_id: "env-local".into(),
+                    entity_id: Some(req_id.into()),
+                    ..Default::default()
+                }),
+                expected_revision: 1,
+            }),
+            request_id: req_id.into(),
+            answer: Some(v1::RequestAnswer {
+                answer: Some(v1::request_answer::Answer::OptionKey("dismiss".into())),
+            }),
+        })
+        .await
+        .unwrap();
+    assert_eq!(ok.phase, Some(v1::ReceiptPhase::Completed as i32));
+}
+
+#[tokio::test]
 async fn shadow_open_non_blocking_prompt_does_not_keep_the_agent_parked() {
     use crate::common::{agent, meta, phase, shadow, state, target};
     use akort_client::ScenarioInput;

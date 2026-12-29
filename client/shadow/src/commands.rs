@@ -1344,21 +1344,23 @@ impl Shared {
                 return Err(issue(v1::IssueCode::InvalidArgument));
             }
             let now = w.now;
-            let request = w
-                .requests
-                .get_mut(&req.request_id)
-                .ok_or_else(|| issue(v1::IssueCode::NotFound))?;
-            request.resolution = Some(v1::RequestResolution {
+            let mut updated = request;
+            updated.resolution = Some(v1::RequestResolution {
                 actor_id: "principal-owner".to_owned(),
                 device_id: ctx.device_id.clone(),
                 resolved_at: ts(now),
                 answer: req.answer.clone(),
             });
-            bump(&mut request.r#ref);
-            let request = request.clone();
-            let r = request.r#ref.clone().unwrap_or_default();
-            let source = request.source_id.clone();
-            w.emit(Change::OwnerRequest(request));
+            bump(&mut updated.r#ref);
+            if matches!(updated.body, Some(Body::ActionPrompt(_)))
+                && akort_proto::validate_action_prompt_owner_request_budget(&updated).is_err()
+            {
+                return Err(issue(v1::IssueCode::InvalidArgument));
+            }
+            w.requests.insert(req.request_id.clone(), updated.clone());
+            let r = updated.r#ref.clone().unwrap_or_default();
+            let source = updated.source_id.clone();
+            w.emit(Change::OwnerRequest(updated));
             let waiting_on_owner = w
                 .agents
                 .get(&source)

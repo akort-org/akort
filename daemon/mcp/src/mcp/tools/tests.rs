@@ -2078,20 +2078,41 @@ async fn two_missions_retry_each_receive_only_their_own_attached_tab() {
             .expect("unbind prior tab");
     }
 
+    // Interleaved Case 1: older prompt A answered first while 2 unclaimed tabs exist.
     let (prompt_a2, _) = raised_prompt(&daemon, &call_browser(&daemon, &agent_a, unbound()).await);
-    let tab3_id = popup_attach(&daemon, "23").await;
     let (prompt_b2, _) = raised_prompt(&daemon, &call_browser(&daemon, &agent_b, unbound()).await);
+    let tab3_id = popup_attach(&daemon, "23").await;
     let tab4_id = popup_attach(&daemon, "24").await;
+
+    owner_answers(&daemon, &prompt_a2, "retry").await;
+    assert!(
+        listed_bindings(&daemon, &agent_a).await.is_empty(),
+        "retry with 2 unclaimed tabs must refuse to guess"
+    );
+    let (choose_a2, choose_a2_body) =
+        raised_prompt(&daemon, &call_browser(&daemon, &agent_a, unbound()).await);
+    assert_eq!(choose_a2_body.category, "browser.no_tab_attached");
+    assert_eq!(choose_a2_body.title, "Choose a browser tab to attach");
+    let tab3_action = crate::mission::browser_popup_tab_action_id(&tab3_id);
+    let tab4_action = crate::mission::browser_popup_tab_action_id(&tab4_id);
+    let a2_action_ids: Vec<&str> = choose_a2_body
+        .actions
+        .iter()
+        .map(|a| a.action_id.as_str())
+        .collect();
+    assert_eq!(
+        a2_action_ids,
+        vec![tab3_action.as_str(), tab4_action.as_str(), "retry", "deny"]
+    );
+    owner_answers(&daemon, &choose_a2, &tab3_action).await;
+    let a_interleaved = listed_bindings(&daemon, &agent_a).await;
+    assert_eq!(a_interleaved.len(), 1, "{a_interleaved:?}");
+    assert_eq!(a_interleaved[0]["binding_id"], tab3_id.as_str());
 
     owner_answers(&daemon, &prompt_b2, "retry").await;
     let b_interleaved = listed_bindings(&daemon, &agent_b).await;
     assert_eq!(b_interleaved.len(), 1, "{b_interleaved:?}");
     assert_eq!(b_interleaved[0]["binding_id"], tab4_id.as_str());
-
-    owner_answers(&daemon, &prompt_a2, "retry").await;
-    let a_interleaved = listed_bindings(&daemon, &agent_a).await;
-    assert_eq!(a_interleaved.len(), 1, "{a_interleaved:?}");
-    assert_eq!(a_interleaved[0]["binding_id"], tab3_id.as_str());
 
     let read_tab3 = json!({ "tool": "get_page_text", "binding": a_interleaved[0] });
     let read_tab4 = json!({ "tool": "get_page_text", "binding": b_interleaved[0] });
@@ -2114,6 +2135,80 @@ async fn two_missions_retry_each_receive_only_their_own_attached_tab() {
         dispatch_builtin_tool(&daemon, &agent_a, "akort.browser", read_tab4)
             .await
             .expect_err("mission A cannot invoke tab 4")
+            .code(),
+        "PERMISSION_DENIED"
+    );
+
+    for id in [&tab3_id, &tab4_id] {
+        daemon
+            .submit(
+                &Actor::owner(),
+                v1::UnbindTabRequest {
+                    meta: local_meta("desktop-local"),
+                    binding_id: id.clone(),
+                },
+            )
+            .await
+            .expect("unbind interleaved tab");
+    }
+
+    // Interleaved Case 2: newer prompt B answered first while 2 unclaimed tabs exist.
+    let (prompt_a3, _) = raised_prompt(&daemon, &call_browser(&daemon, &agent_a, unbound()).await);
+    let (prompt_b3, _) = raised_prompt(&daemon, &call_browser(&daemon, &agent_b, unbound()).await);
+    let tab5_id = popup_attach(&daemon, "25").await;
+    let tab6_id = popup_attach(&daemon, "26").await;
+
+    owner_answers(&daemon, &prompt_b3, "retry").await;
+    assert!(
+        listed_bindings(&daemon, &agent_b).await.is_empty(),
+        "retry with 2 unclaimed tabs must refuse to guess for newer prompt too"
+    );
+    let (choose_b3, choose_b3_body) =
+        raised_prompt(&daemon, &call_browser(&daemon, &agent_b, unbound()).await);
+    assert_eq!(choose_b3_body.category, "browser.no_tab_attached");
+    assert_eq!(choose_b3_body.title, "Choose a browser tab to attach");
+    let tab5_action = crate::mission::browser_popup_tab_action_id(&tab5_id);
+    let tab6_action = crate::mission::browser_popup_tab_action_id(&tab6_id);
+    let b3_action_ids: Vec<&str> = choose_b3_body
+        .actions
+        .iter()
+        .map(|a| a.action_id.as_str())
+        .collect();
+    assert_eq!(
+        b3_action_ids,
+        vec![tab5_action.as_str(), tab6_action.as_str(), "retry", "deny"]
+    );
+    owner_answers(&daemon, &choose_b3, &tab6_action).await;
+    let b_second = listed_bindings(&daemon, &agent_b).await;
+    assert_eq!(b_second.len(), 1, "{b_second:?}");
+    assert_eq!(b_second[0]["binding_id"], tab6_id.as_str());
+
+    owner_answers(&daemon, &prompt_a3, "retry").await;
+    let a_second = listed_bindings(&daemon, &agent_a).await;
+    assert_eq!(a_second.len(), 1, "{a_second:?}");
+    assert_eq!(a_second[0]["binding_id"], tab5_id.as_str());
+
+    let read_tab5 = json!({ "tool": "get_page_text", "binding": a_second[0] });
+    let read_tab6 = json!({ "tool": "get_page_text", "binding": b_second[0] });
+    assert_eq!(
+        call_browser(&daemon, &agent_a, read_tab5.clone()).await["outcome"],
+        "ok"
+    );
+    assert_eq!(
+        call_browser(&daemon, &agent_b, read_tab6.clone()).await["outcome"],
+        "ok"
+    );
+    assert_eq!(
+        dispatch_builtin_tool(&daemon, &agent_b, "akort.browser", read_tab5)
+            .await
+            .expect_err("mission B cannot invoke tab 5")
+            .code(),
+        "PERMISSION_DENIED"
+    );
+    assert_eq!(
+        dispatch_builtin_tool(&daemon, &agent_a, "akort.browser", read_tab6)
+            .await
+            .expect_err("mission A cannot invoke tab 6")
             .code(),
         "PERMISSION_DENIED"
     );

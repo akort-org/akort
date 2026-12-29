@@ -9,6 +9,7 @@ use akort_proto::v1;
 use akort_proto::v1::{AgentState, IssueCode};
 use prost::Message;
 use rusqlite::{OptionalExtension, params};
+use sha2::Digest;
 use tokio::sync::watch;
 
 use crate::Io;
@@ -1287,7 +1288,9 @@ pub fn steer(tx: &mut Tx, request: &v1::SteerRequest) -> Decision {
 #[doc(hidden)]
 pub const BROWSER_NO_TAB_ATTACHED_CATEGORY: &str = "browser.no_tab_attached";
 #[doc(hidden)]
-pub const BROWSER_POPUP_GRANT_PREFIX: &str = "browser.popup_grant|";
+pub const BROWSER_POPUP_GRANT_PREFIX: &str = "browser.popup_grant.";
+#[doc(hidden)]
+pub const BROWSER_POPUP_TAB_ACTION_PREFIX: &str = "tab-";
 #[doc(hidden)]
 pub const BROWSER_USER_ATTACHED_ACTOR: &str = "owner";
 #[doc(hidden)]
@@ -1299,72 +1302,133 @@ pub const BROWSER_TAB_GROUP_ATTACHMENT: &str = "akort_tab_group";
 
 #[doc(hidden)]
 pub fn browser_popup_grant_key(mission_id: &str, agent_id: &str, binding_id: &str) -> String {
-    format!("{BROWSER_POPUP_GRANT_PREFIX}{mission_id}|{agent_id}|{binding_id}")
+    format!(
+        "{BROWSER_POPUP_GRANT_PREFIX}{}.{}.{}",
+        hex::encode(mission_id.as_bytes()),
+        hex::encode(agent_id.as_bytes()),
+        hex::encode(binding_id.as_bytes()),
+    )
 }
 
-fn grant_live_popup_tab(
+#[doc(hidden)]
+pub fn browser_popup_grant_binding_id(meta_key: &str) -> Option<String> {
+    let rest = meta_key.strip_prefix(BROWSER_POPUP_GRANT_PREFIX)?;
+    let mut parts = rest.split('.');
+    let mission_hex = parts.next()?;
+    let agent_hex = parts.next()?;
+    let binding_hex = parts.next()?;
+    if parts.next().is_some()
+        || hex::decode(mission_hex).is_err()
+        || hex::decode(agent_hex).is_err()
+    {
+        return None;
+    }
+    let binding_bytes = hex::decode(binding_hex).ok()?;
+    String::from_utf8(binding_bytes).ok()
+}
+
+#[doc(hidden)]
+pub fn browser_popup_tab_action_id(binding_id: &str) -> String {
+    let digest = hex::encode(sha2::Sha256::digest(binding_id.as_bytes()));
+    format!("{BROWSER_POPUP_TAB_ACTION_PREFIX}{}", &digest[..16])
+}
+
+#[doc(hidden)]
+pub fn claimed_popup_binding_ids(
+    sql: &rusqlite::Connection,
+) -> Result<HashSet<String>, rusqlite::Error> {
+    let mut stmt = sql.prepare("SELECT key FROM meta WHERE substr(key, 1, length(?1)) = ?1")?;
+    let keys = stmt
+        .query_map(params![BROWSER_POPUP_GRANT_PREFIX], |row| {
+            row.get::<_, String>(0)
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(keys
+        .into_iter()
+        .filter_map(|key| browser_popup_grant_binding_id(&key))
+        .collect())
+}
+
+fn grant_popup_tab_for_answer(
     sql: &rusqlite::Connection,
     mission_id: &str,
     agent_id: &str,
-    prompt_created_ms: i64,
+    option_key: &str,
 ) -> Result<(), crate::error::Rejection> {
     let mut stmt = sql
         .prepare(
-            "SELECT binding_id, created_at_ms FROM browser_tab_policies
+            "SELECT binding_id FROM browser_tab_policies
              WHERE revoked_at_ms IS NULL AND actor = ?1 AND mission_id = ?2 AND attachment = ?3
-             ORDER BY created_at_ms DESC, binding_id DESC",
+             ORDER BY created_at_ms ASC, binding_id ASC",
         )
         .map_err(|error| {
             tracing::error!(%error, "browser_tab_policies lookup failed");
             issue(IssueCode::ProviderFailure)
         })?;
-    let candidates = stmt
+    let live_ids = stmt
         .query_map(
             params![
                 BROWSER_USER_ATTACHED_ACTOR,
                 BROWSER_USER_ATTACHED_MISSION,
                 BROWSER_USER_ATTACHED_ATTACHMENT,
             ],
-            |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+            |row| row.get::<_, String>(0),
         )
         .and_then(|rows| rows.collect::<Result<Vec<_>, _>>())
         .map_err(|error| {
             tracing::error!(%error, "browser_tab_policies scan failed");
             issue(IssueCode::ProviderFailure)
         })?;
-    let mut grant_stmt = sql
-        .prepare("SELECT key FROM meta WHERE substr(key, 1, length(?1)) = ?1")
-        .map_err(|error| {
-            tracing::error!(%error, "browser popup grant lookup failed");
-            issue(IssueCode::ProviderFailure)
-        })?;
-    let claimed_ids: HashSet<String> = grant_stmt
-        .query_map(params![BROWSER_POPUP_GRANT_PREFIX], |row| {
-            row.get::<_, String>(0)
-        })
-        .and_then(|rows| rows.collect::<Result<Vec<_>, _>>())
-        .map_err(|error| {
-            tracing::error!(%error, "browser popup grant scan failed");
-            issue(IssueCode::ProviderFailure)
-        })?
+    let claimed_ids = claimed_popup_binding_ids(sql).map_err(|error| {
+        tracing::error!(%error, "browser popup grant lookup failed");
+        issue(IssueCode::ProviderFailure)
+    })?;
+    let unclaimed: Vec<String> = live_ids
         .into_iter()
-        .filter_map(|key| {
-            key.strip_prefix(BROWSER_POPUP_GRANT_PREFIX)
-                .and_then(|rest| rest.rsplit_once('|'))
-                .map(|(_, id)| id.to_owned())
-        })
+        .filter(|id| !claimed_ids.contains(id.as_str()))
         .collect();
-    let chosen = candidates
-        .iter()
-        .find(|(id, created_at_ms)| {
-            !claimed_ids.contains(id.as_str()) && *created_at_ms >= prompt_created_ms
-        })
-        .or_else(|| {
-            candidates
-                .iter()
-                .find(|(id, _)| !claimed_ids.contains(id.as_str()))
-        });
-    if let Some((binding_id, _)) = chosen {
+    let chosen = if option_key.starts_with(BROWSER_POPUP_TAB_ACTION_PREFIX) {
+        let mut matches = unclaimed
+            .iter()
+            .filter(|id| browser_popup_tab_action_id(id) == option_key);
+        let first = matches.next();
+        if matches.next().is_some() {
+            tracing::warn!(
+                mission_id,
+                agent_id,
+                option_key,
+                "ambiguous popup tab action id; refusing to grant"
+            );
+            None
+        } else {
+            if first.is_none() {
+                tracing::warn!(
+                    mission_id,
+                    agent_id,
+                    option_key,
+                    "selected popup tab is no longer unclaimed or live"
+                );
+            }
+            first
+        }
+    } else if option_key == "retry" {
+        match unclaimed.as_slice() {
+            [only] => Some(only),
+            [] => None,
+            many => {
+                tracing::info!(
+                    mission_id,
+                    agent_id,
+                    unclaimed_count = many.len(),
+                    "multiple unclaimed popup tabs exist on retry; waiting for explicit tab selection"
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+    if let Some(binding_id) = chosen {
         let key = browser_popup_grant_key(mission_id, agent_id, binding_id);
         crate::storage::set_meta(sql, &key, "1").map_err(|error| {
             tracing::error!(%error, "browser popup grant write failed");
@@ -1390,7 +1454,7 @@ pub fn answer_request(tx: &mut Tx, request: &v1::AnswerRequestRequest) -> Decisi
     }
     let answer = request.answer.clone().ok_or_else(invalid)?;
     let mut action_prompt_label = None;
-    let mut grant_popup_tabs = false;
+    let mut popup_tab_answer_key = None;
     match (&owner_request.body, &answer.answer) {
         (Some(v1::owner_request::Body::ActionPrompt(prompt)), _) => {
             akort_proto::validate_action_prompt_answer(prompt, &answer).map_err(|_| invalid())?;
@@ -1401,8 +1465,11 @@ pub fn answer_request(tx: &mut Tx, request: &v1::AnswerRequestRequest) -> Decisi
                     .find(|action| &action.action_id == key)
                     .map(|action| action.label.clone())
                     .or_else(|| Some(key.clone()));
-                grant_popup_tabs =
-                    prompt.category == BROWSER_NO_TAB_ATTACHED_CATEGORY && key == "retry";
+                if prompt.category == BROWSER_NO_TAB_ATTACHED_CATEGORY
+                    && (key == "retry" || key.starts_with(BROWSER_POPUP_TAB_ACTION_PREFIX))
+                {
+                    popup_tab_answer_key = Some(key.clone());
+                }
             }
         }
         (
@@ -1432,23 +1499,18 @@ pub fn answer_request(tx: &mut Tx, request: &v1::AnswerRequestRequest) -> Decisi
     let rev = bump(&mut owner_request.r#ref);
     let source = owner_request.source_id.clone();
     let source_mission_id = owner_request.source_mission_id.clone();
-    let prompt_created_ms = owner_request.created_at.as_ref().map_or(0, |ts| {
-        ts.seconds
-            .saturating_mul(1_000)
-            .saturating_add(i64::from(ts.nanos / 1_000_000))
-    });
     let result = owner_request.r#ref.clone();
     let was_ask_parent = matches!(
         owner_request.body,
         Some(v1::owner_request::Body::Escalation(_))
     );
     tx.put(owner_request);
-    if grant_popup_tabs {
+    if let Some(option_key) = popup_tab_answer_key {
         if let Some(mission_id) = mission_of_agent(tx.state(), &source)
             .filter(|m| !m.is_empty())
             .or_else(|| source_mission_id.filter(|m| !m.is_empty()))
         {
-            grant_live_popup_tab(tx.sql, &mission_id, &source, prompt_created_ms)?;
+            grant_popup_tab_for_answer(tx.sql, &mission_id, &source, &option_key)?;
         } else {
             tracing::warn!(source_id = %source, "cannot grant popup tabs: agent mission unknown");
         }
@@ -4919,9 +4981,9 @@ pub fn build_guide(
 mod tests {
     use super::{
         AgentOutboxPayload, ENVELOPE_ROTATION, RestartEnvelopes, RestartPhase, RestartProgress,
-        RestartRotation, SeedAck, SeedDelivery, browser_popup_grant_key,
-        format_send_payload_with_attachments, grant_live_popup_tab, params, restart_intent_key,
-        steer_intent_key, with_envelope,
+        RestartRotation, SeedAck, SeedDelivery, browser_popup_grant_binding_id,
+        browser_popup_grant_key, browser_popup_tab_action_id, format_send_payload_with_attachments,
+        grant_popup_tab_for_answer, params, restart_intent_key, steer_intent_key, with_envelope,
     };
     use crate::state::{ActiveAttempt, AttemptKey, AttemptKind, AttemptPhase};
     use akort_proto::v1;
@@ -5109,29 +5171,49 @@ mod tests {
                 .is_some()
         };
 
-        insert("btb-000001", 110);
-        grant_live_popup_tab(&sql, "m-a", "a-1", 100).expect("retry A");
-        assert!(has_grant("m-a", "a-1", "btb-000001"));
+        let pipe_key = browser_popup_grant_key("m|a.1", "a|1.x", "btb|pipe.1");
+        assert_eq!(
+            browser_popup_grant_binding_id(&pipe_key).as_deref(),
+            Some("btb|pipe.1")
+        );
+        assert_eq!(browser_popup_grant_binding_id("browser.popup_grant.zz.00.00"), None);
+        assert_eq!(browser_popup_grant_binding_id("browser.popup_grant.00.00"), None);
+        assert_eq!(
+            browser_popup_grant_binding_id("browser.popup_grant.00.00.00.00"),
+            None
+        );
 
-        grant_live_popup_tab(&sql, "m-b", "b-1", 120).expect("retry B without new tab");
-        assert!(!has_grant("m-b", "b-1", "btb-000001"));
+        insert("btb|pipe.1", 110);
+        grant_popup_tab_for_answer(&sql, "m-a", "a-1", "retry").expect("retry A with 1 tab");
+        assert!(has_grant("m-a", "a-1", "btb|pipe.1"));
+
+        grant_popup_tab_for_answer(&sql, "m-b", "b-1", "retry").expect("retry B with 0 unclaimed");
+        assert!(!has_grant("m-b", "b-1", "btb|pipe.1"));
 
         insert("btb-000002", 130);
-        grant_live_popup_tab(&sql, "m-b", "b-1", 120).expect("retry B with tab 2");
+        grant_popup_tab_for_answer(&sql, "m-b", "b-1", "retry").expect("retry B with 1 unclaimed");
         assert!(has_grant("m-b", "b-1", "btb-000002"));
-        assert!(!has_grant("m-b", "b-1", "btb-000001"));
+        assert!(!has_grant("m-b", "b-1", "btb|pipe.1"));
 
         insert("btb-000003", 210);
         insert("btb-000004", 230);
-        grant_live_popup_tab(&sql, "m-b", "b-1", 220).expect("interleaved retry B");
-        assert!(has_grant("m-b", "b-1", "btb-000004"));
-        assert!(!has_grant("m-b", "b-1", "btb-000003"));
-        grant_live_popup_tab(&sql, "m-a", "a-1", 200).expect("interleaved retry A");
+        grant_popup_tab_for_answer(&sql, "m-a", "a-1", "retry").expect("retry A ambiguous");
+        assert!(!has_grant("m-a", "a-1", "btb-000003"));
+        assert!(!has_grant("m-a", "a-1", "btb-000004"));
+
+        let tab3_action = browser_popup_tab_action_id("btb-000003");
+        grant_popup_tab_for_answer(&sql, "m-a", "a-1", &tab3_action)
+            .expect("explicit tab 3 selection");
         assert!(has_grant("m-a", "a-1", "btb-000003"));
         assert!(!has_grant("m-a", "a-1", "btb-000004"));
 
-        insert("btb-000005", 300);
-        grant_live_popup_tab(&sql, "m-c", "c-1", 350).expect("pre-prompt unclaimed fallback");
-        assert!(has_grant("m-c", "c-1", "btb-000005"));
+        grant_popup_tab_for_answer(&sql, "m-b", "b-1", "retry")
+            .expect("retry B claims remaining unique tab 4");
+        assert!(has_grant("m-b", "b-1", "btb-000004"));
+        assert!(!has_grant("m-b", "b-1", "btb-000003"));
+
+        grant_popup_tab_for_answer(&sql, "m-c", "c-1", &tab3_action)
+            .expect("already claimed tab action grants nothing");
+        assert!(!has_grant("m-c", "c-1", "btb-000003"));
     }
 }
