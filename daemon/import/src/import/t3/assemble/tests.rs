@@ -5,6 +5,7 @@ mod budgets;
 mod drift;
 mod end_to_end;
 mod gaps;
+mod one_pass;
 mod support;
 
 use crate::import::t3::tests::logs::logged;

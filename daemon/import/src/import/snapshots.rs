@@ -165,6 +165,17 @@ pub(crate) fn is_denylisted_path(path: &Path) -> bool {
 }
 
 pub(super) fn scan(kind: SourceKind, raw: &str, state_dir: &Path) -> Result<Scan, Rejection> {
+    scan_and_load_snapshot(kind, raw, state_dir, &[], 0).map(|(scan, _)| scan)
+}
+
+/// A scan and the turns of the selected threads; T3 Code databases are read once for both.
+pub fn scan_and_load_snapshot(
+    kind: SourceKind,
+    raw: &str,
+    state_dir: &Path,
+    thread_source_paths: &[String],
+    max_messages_per_thread: usize,
+) -> Result<(Scan, BTreeMap<String, LoadedThreadTurns>), Rejection> {
     #[cfg(any(test, feature = "test-support"))]
     super::source::hooks::record_scan(raw);
     let given = Path::new(raw);
@@ -179,8 +190,14 @@ pub(super) fn scan(kind: SourceKind, raw: &str, state_dir: &Path) -> Result<Scan
     let (dev, ino) = root_identity(&root, meta.is_dir())?;
     let path = path_string(&root)?;
     let mut budget = MAX_ENTRIES;
+    let mut loaded = BTreeMap::new();
     let (plan, version) = match kind {
-        SourceKind::T3Code => t3::scan(&root, meta.is_dir(), state_dir)?,
+        SourceKind::T3Code => {
+            let (paths, max) = (thread_source_paths, max_messages_per_thread);
+            let scanned = t3::scan(&root, meta.is_dir(), state_dir, paths, max)?;
+            loaded = scanned.loaded;
+            (scanned.plan, scanned.version)
+        }
         SourceKind::ClaudeCode => claude::scan(&root, meta.is_dir(), state_dir, &mut budget)?,
         SourceKind::Codex => codex::scan(&root, meta.is_dir(), &mut budget)?,
         SourceKind::Repo | SourceKind::Dir | SourceKind::Session => return Err(invalid()),
@@ -189,7 +206,16 @@ pub(super) fn scan(kind: SourceKind, raw: &str, state_dir: &Path) -> Result<Scan
     if items.is_empty() {
         return Err(invalid());
     }
-    Ok(Scan {
+    if kind != SourceKind::T3Code {
+        loaded = load_snapshot_threads_turns(
+            kind,
+            Path::new(&path),
+            state_dir,
+            thread_source_paths,
+            max_messages_per_thread,
+        )?;
+    }
+    let scan = Scan {
         path,
         resolved_workspace_root: None,
         resolved_fingerprint: None,
@@ -203,7 +229,8 @@ pub(super) fn scan(kind: SourceKind, raw: &str, state_dir: &Path) -> Result<Scan
         turns: Vec::new(),
         items,
         migration: Some(plan),
-    })
+    };
+    Ok((scan, loaded))
 }
 
 /// Live-safe root check: verifies canonical containment and root inode without rejecting WAL sidecars.
