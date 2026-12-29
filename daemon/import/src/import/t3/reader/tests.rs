@@ -5,10 +5,13 @@ use std::collections::HashMap;
 use rusqlite::Connection;
 
 use super::super::schema::Schema;
+use super::super::sqlite::open_sqlite_readonly;
 use super::super::tests::logs::logged;
 use super::super::threads::{count_thread_messages, read_threads};
 use super::super::turns::load_one_thread;
 use super::*;
+use crate::harness::session_store::test_support::TempDir;
+use crate::import::snapshots::T3_DB;
 use crate::import::test_support::{UMCODE_FORK_SQL, UMCODE_MAIN_SQL};
 
 const V1_MESSAGES_M005: &str = "CREATE TABLE projection_thread_messages (
@@ -182,7 +185,14 @@ fn the_budget_stops_at_its_row_and_byte_limits_but_not_for_content() {
     let sql = "SELECT body FROM t WHERE id = ?1";
     let three = Ok(vec!["12345".to_owned(); 3]);
     for (rows, bytes, fits) in [(3, 15, true), (2, 15, false), (3, 14, false)] {
-        let reader = Reader::with_budget(&conn, rows, bytes);
+        let reader = Reader::with_limits(
+            &conn,
+            Limits {
+                rows,
+                bytes,
+                ..Limits::DEFAULT
+            },
+        );
         let (read, log) = logged(|| reader.rows(query(sql), &[&"a"], text));
         assert_eq!(
             read,
@@ -294,4 +304,172 @@ fn an_id_over_the_limit_skips_its_row_and_is_never_cut() {
         assert_eq!(ids.unwrap(), ["z", longest.as_str()]);
         assert!(log.contains("umcode_id_too_long"), "{log}");
     }
+}
+
+const PRESENCE: &str = "SELECT 1 FROM orchestration_v2_projection_messages
+    WHERE thread_id = ?1 AND lower(role) IN ('user', 'assistant') AND COALESCE(streaming, 0) = 0 LIMIT 1";
+const SUBAGENTS: &str = "SELECT subagent_id FROM orchestration_v2_projection_subagents
+    WHERE thread_id = ?1 ORDER BY started_at, subagent_id LIMIT 2001";
+
+/// One thread owns nearly all rows and `ANALYZE` has recorded that.
+fn analyzed_sql() -> String {
+    format!(
+        "{UMCODE_MAIN_SQL}
+         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 20000)
+         INSERT INTO orchestration_v2_projection_messages
+           (message_id, thread_id, role, streaming, created_at, updated_at, payload_json)
+         SELECT 'm' || i, iif(i = 7, 'rare', 'common'), 'user', 0, i, i, '{{}}' FROM n;
+         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 500)
+         INSERT INTO orchestration_v2_projection_subagents
+           (subagent_id, thread_id, parent_node_id, provider, origin, status, updated_at, payload_json)
+         SELECT 's' || i, 'common', 'n', 'p', 'o', 'done', '1', '{{}}' FROM n;
+         ANALYZE;"
+    )
+}
+
+#[test]
+fn a_plan_does_not_depend_on_the_bound_value() {
+    let conn = db(&analyzed_sql());
+    let plan = |id: &str| {
+        let reader = Reader::new(&conn);
+        reader.shape(PRESENCE, &[&id]).unwrap()
+    };
+    assert_eq!(plan("rare"), plan("common"));
+    for order in [["rare", "common"], ["common", "rare"]] {
+        let reader = Reader::new(&conn);
+        let results = order.map(|id| {
+            let read = reader.content_one(query(PRESENCE), &[&id], |_| Ok(()));
+            let stmt = conn.prepare_cached(PRESENCE).unwrap();
+            assert_eq!(stmt.reset_status(StatementStatus::FullscanStep), 0, "{id}");
+            read.is_ok()
+        });
+        assert_eq!(results[0], results[1], "{order:?}");
+    }
+}
+
+#[test]
+fn an_analyzed_source_with_one_huge_thread_is_read_through_its_indexes() {
+    let (state, source) = (
+        TempDir::new("reader-stat-state"),
+        TempDir::new("reader-stat"),
+    );
+    let root = std::fs::canonicalize(&source.0).unwrap();
+    let seed = Connection::open(root.join(T3_DB)).unwrap();
+    seed.execute_batch(&analyzed_sql()).unwrap();
+    seed.close().unwrap();
+    for order in [["rare", "common"], ["common", "rare"]] {
+        let opened = open_sqlite_readonly(&root, true, &state.0).unwrap();
+        let reader = Reader::new(&opened.conn);
+        for id in order {
+            let found = reader.content_one(query(PRESENCE), &[&id], |_| Ok(()));
+            assert_eq!(found, Ok(Some(())), "{id}");
+            let children = reader.rows(query(SUBAGENTS), &[&id], text).unwrap();
+            assert_eq!(children.len(), if id == "common" { 500 } else { 0 });
+        }
+        for sql in [PRESENCE, SUBAGENTS] {
+            let stmt = opened.conn.prepare_cached(sql).unwrap();
+            assert_eq!(stmt.get_status(StatementStatus::FullscanStep), 0, "{sql}");
+        }
+    }
+}
+
+#[test]
+fn an_indexed_statement_that_returns_nothing_stops_at_the_step_limit() {
+    let (state, source) = (
+        TempDir::new("reader-step-state"),
+        TempDir::new("reader-step"),
+    );
+    let root = std::fs::canonicalize(&source.0).unwrap();
+    let seed = Connection::open(root.join(T3_DB)).unwrap();
+    seed.execute_batch(
+        "CREATE TABLE t (id TEXT, n INTEGER); CREATE INDEX t_id ON t(id, n);
+         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 6000)
+         INSERT INTO t SELECT 'a', i FROM n;",
+    )
+    .unwrap();
+    seed.close().unwrap();
+    let opened = open_sqlite_readonly(&root, true, &state.0).unwrap();
+    let endless =
+        "SELECT 'x' FROM t a CROSS JOIN t b ON b.id = a.id WHERE a.id = ?1 AND a.n + b.n < 0";
+    let small = "SELECT id FROM t WHERE id = ?1 AND n = 1";
+    let reader = Reader::new(&opened.conn);
+    let ((), log) = logged(|| {
+        for _ in 0..2 {
+            let read = reader.content_one(query(endless), &[&"a"], text);
+            assert_eq!(read, Err(ReadError::Budget));
+        }
+        assert_eq!(
+            reader.one(query(small), &[&"a"], text),
+            Ok(Some("a".into()))
+        );
+    });
+    assert_eq!(log.lines().count(), 1, "{log}");
+    assert!(log.contains("umcode_statement_budget"), "{log}");
+    let (_, steps) = log.split_once(" steps=").unwrap();
+    let steps: u64 = steps.split_whitespace().next().unwrap().parse().unwrap();
+    assert!(steps < Limits::DEFAULT.statement_steps + 10_000, "{steps}");
+}
+
+#[test]
+fn step_limits_cover_the_outline_as_a_whole_and_leave_the_thread_list_its_own() {
+    let mut conn = db(&analyzed_sql());
+    meter(&mut conn).unwrap();
+    let count = "SELECT CAST(COUNT(*) AS TEXT) FROM orchestration_v2_projection_subagents WHERE thread_id = ?1";
+    let limits = Limits {
+        outline_steps: 5_000,
+        statement_steps: 4_000,
+        list_steps: 10_000_000,
+        ..Limits::DEFAULT
+    };
+    let reader = Reader::with_limits(&conn, limits);
+    let ((), log) = logged(|| {
+        let read = |sql: &str| reader.rows(query(sql), &[&"common"], text).map(|_| ());
+        let results: Vec<_> = (0..8).map(|_| read(count)).collect();
+        let fits = results.iter().take_while(|read| read.is_ok()).count();
+        assert!((1..8).contains(&fits), "{fits}");
+        assert!(
+            results[fits..]
+                .iter()
+                .all(|read| *read == Err(ReadError::Budget))
+        );
+        assert_eq!(read("SELECT 'x' WHERE ?1 = ?1"), Err(ReadError::Budget));
+        let content = reader.content_one(query(count), &[&"common"], text);
+        assert_eq!(content, Ok(Some("500".into())));
+    });
+    assert_eq!(log.matches("umcode_read_budget").count(), 1, "{log}");
+    assert_eq!(log.lines().count(), 1, "{log}");
+
+    conn.execute_batch(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 2000)
+         INSERT INTO orchestration_v2_projection_threads (thread_id, project_id, title,
+           default_provider, runtime_mode, interaction_mode, created_at, updated_at, payload_json)
+         SELECT 't' || i, 'p', 'T', 'claude', 'full', 'default', '1', '1', '{}' FROM n;",
+    )
+    .unwrap();
+    let list = "SELECT thread_id FROM orchestration_v2_projection_threads";
+    let reader = Reader::with_limits(&conn, limits);
+    assert_eq!(
+        reader.list_threads(query(list), &[], text).unwrap().len(),
+        2_000
+    );
+    let small = Limits {
+        list_steps: 4_000,
+        ..limits
+    };
+    let reader = Reader::with_limits(&conn, small);
+    assert_eq!(
+        reader.list_threads(query(list), &[], text),
+        Err(ReadError::Budget)
+    );
+}
+
+#[test]
+fn a_connection_without_a_step_check_is_reported() {
+    let conn = db(&analyzed_sql());
+    let children =
+        "SELECT subagent_id FROM orchestration_v2_projection_subagents WHERE thread_id = ?1";
+    let reader = Reader::new(&conn);
+    let (read, log) = logged(|| reader.rows(query(children), &[&"common"], text));
+    assert_eq!(read.map(|rows| rows.len()), Ok(500));
+    assert!(log.contains("umcode_reader_unmetered"), "{log}");
 }

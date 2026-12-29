@@ -202,7 +202,7 @@ fn sqlite_uri_percent_encodes_reserved_chars_and_preserves_utf8() {
         "file:/home/ümit/a%25b%3Fc%23d/statev2.sqlite?mode=ro&immutable=1"
     );
     let ro = sqlite_uri(Path::new("/tmp/db.sqlite"), false).unwrap();
-    assert_eq!(ro, "file:/tmp/db.sqlite?mode=ro");
+    assert_eq!(ro, "file:/tmp/db.sqlite?mode=ro&readonly_shm=1");
 }
 
 #[cfg(unix)]

@@ -256,7 +256,7 @@ fn garbage_and_wrong_types_are_unreadable() {
     let mut bytes = fs::read(source.db()).unwrap();
     bytes[100..4096].fill(0xff);
     fs::write(source.db(), bytes).unwrap();
-    source.assert_unreadable("Sql(");
+    source.assert_unreadable("Open(");
 }
 
 #[cfg(unix)]
@@ -354,4 +354,56 @@ fn the_wal_limit_rejects_through_the_size_check_and_the_copy() {
         check("copy overflow");
         check("size check");
     }
+}
+
+#[test]
+fn the_probe_and_every_later_read_share_one_snapshot() {
+    let source = Source::seeded("migrated", "PRAGMA journal_mode = WAL;");
+    let writer = Connection::open(source.db()).unwrap();
+    writer.execute_batch("PRAGMA user_version = 25;").unwrap();
+    let (fork, _) = source.ready();
+    assert!(fork.shape.roles);
+    writer
+        .execute_batch("ALTER TABLE fork_orch_roles RENAME TO moved;")
+        .unwrap();
+    assert!(has_tables(&fork.sqlite.conn, &ROLE_TABLES).unwrap());
+    drop(fork);
+    let (fork, _) = source.ready();
+    assert!(!fork.shape.roles);
+}
+
+#[test]
+fn a_crashed_wal_with_a_blank_shm_is_read_in_place_without_a_write() {
+    let source = Source::new("blank-shm");
+    let live = Source::new("blank-shm-live");
+    fs::create_dir(source.dir()).unwrap();
+    fs::create_dir(live.dir()).unwrap();
+    let writer = Connection::open(live.db()).unwrap();
+    writer
+        .execute_batch(&format!(
+            "PRAGMA synchronous = OFF; PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0; {UMCODE_FORK_SQL}"
+        ))
+        .unwrap();
+    fs::copy(live.db(), source.db()).unwrap();
+    fs::copy(live.wal(), source.wal()).unwrap();
+    fs::write(source.dir().join("orchestration.sqlite-shm"), [0; 32768]).unwrap();
+    let files = || -> Vec<_> {
+        let paths = names(&source.dir())
+            .into_iter()
+            .map(|name| source.dir().join(name));
+        paths
+            .map(|path| {
+                (
+                    fs::read(&path).unwrap(),
+                    fs::metadata(&path).unwrap().modified().unwrap(),
+                )
+            })
+            .collect()
+    };
+    let before = files();
+    let (fork, log) = source.ready();
+    assert_eq!((fork.shape, log.as_str()), (FULL, ""));
+    assert!(names(&source.state.0).is_empty());
+    drop(fork);
+    assert!(before == files(), "the source was written");
 }

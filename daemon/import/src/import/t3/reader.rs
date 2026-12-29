@@ -2,19 +2,21 @@
 //! The guarded reader: every statement on an Umcode thread table goes through it.
 #![allow(dead_code)]
 
+mod budget;
 #[cfg(test)]
 mod tests;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 
+use rusqlite::config::DbConfig;
 use rusqlite::types::ValueRef;
-use rusqlite::{Connection, Row, ToSql};
+use rusqlite::{CachedStatement, Connection, ErrorCode, Row, StatementStatus, ToSql};
 
+pub(super) use self::budget::meter;
+use self::budget::{Allowance, Limits};
 use crate::error::{Rejection, invalid, unsupported};
 
-const OUTLINE_MAX_ROWS: u64 = 100_000;
-const OUTLINE_MAX_BYTES: u64 = 64 * 1024 * 1024;
 /// A longer id skips its row; it is never cut or looked up.
 pub(super) const MAX_ID_BYTES: usize = 512;
 const THREAD_LISTS: [&str; 2] = ["orchestration_v2_projection_threads", "projection_threads"];
@@ -46,11 +48,26 @@ enum Access {
 }
 
 struct ReadBudget {
-    max_rows: u64,
-    max_bytes: u64,
+    limits: Limits,
     rows: Cell<u64>,
     bytes: Cell<u64>,
+    steps: Cell<u64>,
     exhausted: Cell<bool>,
+}
+
+impl ReadBudget {
+    fn steps_left(&self) -> u64 {
+        let spent = self.steps.get();
+        self.limits.outline_steps.saturating_sub(spent)
+    }
+
+    fn grant(&self, access: Access) -> u64 {
+        match access {
+            Access::Metered => self.limits.statement_steps.min(self.steps_left()),
+            Access::Content => self.limits.statement_steps,
+            Access::ThreadList => self.limits.list_steps,
+        }
+    }
 }
 
 /// Runs a statement only when its query plan is indexed, and warns about each one it refuses.
@@ -63,19 +80,19 @@ pub(super) struct Reader<'c> {
 
 impl<'c> Reader<'c> {
     pub(super) fn new(conn: &'c Connection) -> Self {
-        Self::with_budget(conn, OUTLINE_MAX_ROWS, OUTLINE_MAX_BYTES)
+        Self::with_limits(conn, Limits::DEFAULT)
     }
 
-    fn with_budget(conn: &'c Connection, max_rows: u64, max_bytes: u64) -> Self {
+    fn with_limits(conn: &'c Connection, limits: Limits) -> Self {
         Self {
             conn,
             shapes: RefCell::default(),
             reported: RefCell::default(),
             budget: ReadBudget {
-                max_rows,
-                max_bytes,
+                limits,
                 rows: Cell::new(0),
                 bytes: Cell::new(0),
+                steps: Cell::new(0),
                 exhausted: Cell::new(false),
             },
         }
@@ -170,7 +187,7 @@ impl Reader<'_> {
         q: &Query<'_>,
         args: &[&dyn ToSql],
         access: Access,
-        mut on_row: impl FnMut(&Row<'_>) -> rusqlite::Result<bool>,
+        on_row: impl FnMut(&Row<'_>) -> rusqlite::Result<bool>,
     ) -> Result<(), ReadError> {
         if access == Access::Metered && self.budget.exhausted.get() {
             return Err(ReadError::Budget);
@@ -187,6 +204,35 @@ impl Reader<'_> {
             }
         }
         let mut stmt = self.conn.prepare_cached(q.sql).map_err(failed)?;
+        stmt.reset_status(StatementStatus::VmStep);
+        let granted = self.budget.grant(access);
+        let allowance = Allowance::grant(granted);
+        let read = self.feed(&mut stmt, q.name, args, access, on_row);
+        let steps = u64::from(stmt.get_status(StatementStatus::VmStep).unsigned_abs());
+        if access == Access::Metered {
+            self.budget.steps.set(self.budget.steps.get() + steps);
+        }
+        if allowance.was_ignored(steps) && self.first_report("umcode_reader_unmetered", q.name) {
+            tracing::warn!(reason = "umcode_reader_unmetered", query = q.name, steps);
+        }
+        if allowance.is_used_up() {
+            return Err(self.out_of_steps(q.name, access, steps, granted));
+        }
+        read
+    }
+
+    fn feed(
+        &self,
+        stmt: &mut CachedStatement<'_>,
+        name: &'static str,
+        args: &[&dyn ToSql],
+        access: Access,
+        mut on_row: impl FnMut(&Row<'_>) -> rusqlite::Result<bool>,
+    ) -> Result<(), ReadError> {
+        let failed = |err: rusqlite::Error| match err.sqlite_error_code() {
+            Some(ErrorCode::OperationInterrupted) => ReadError::Budget,
+            _ => self.failed(name, &err),
+        };
         let mut rows = stmt.query(args).map_err(failed)?;
         while let Some(row) = rows.next().map_err(failed)? {
             if access == Access::Metered {
@@ -203,6 +249,9 @@ impl Reader<'_> {
         if let Some(shape) = self.shapes.borrow().get(sql) {
             return Ok(*shape);
         }
+        // Without this guarantee a bound value could give the execution another plan than this one.
+        self.conn
+            .set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_QPSG, true)?;
         let mut stmt = self.conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
         let plan = stmt
             .query_map(args, |row| {
@@ -221,18 +270,41 @@ impl Reader<'_> {
         let budget = &self.budget;
         budget.rows.set(budget.rows.get() + 1);
         budget.bytes.set(budget.bytes.get().saturating_add(bytes));
-        if budget.rows.get() <= budget.max_rows && budget.bytes.get() <= budget.max_bytes {
+        if budget.rows.get() <= budget.limits.rows && budget.bytes.get() <= budget.limits.bytes {
             return Ok(());
         }
+        Err(self.outline_spent())
+    }
+
+    fn outline_spent(&self) -> ReadError {
+        let budget = &self.budget;
         budget.exhausted.set(true);
         tracing::warn!(
             reason = "umcode_read_budget",
             rows = budget.rows.get(),
             bytes = budget.bytes.get(),
-            max_rows = budget.max_rows,
-            max_bytes = budget.max_bytes
+            steps = budget.steps.get(),
+            max_rows = budget.limits.rows,
+            max_bytes = budget.limits.bytes,
+            max_steps = budget.limits.outline_steps
         );
-        Err(ReadError::Budget)
+        ReadError::Budget
+    }
+
+    fn out_of_steps(
+        &self,
+        query: &'static str,
+        access: Access,
+        steps: u64,
+        max_steps: u64,
+    ) -> ReadError {
+        if access == Access::Metered && self.budget.steps_left() == 0 {
+            return self.outline_spent();
+        }
+        if self.first_report("umcode_statement_budget", query) {
+            tracing::warn!(reason = "umcode_statement_budget", query, steps, max_steps);
+        }
+        ReadError::Budget
     }
 
     fn failed(&self, query: &'static str, err: &rusqlite::Error) -> ReadError {
@@ -251,11 +323,14 @@ impl Reader<'_> {
     }
 }
 
-/// Automatic indexes and bloom filters read a whole table without a `SCAN` line of their own.
+/// Automatic indexes, bloom filters and skip-scans may read a whole table without a `SCAN` line of their own.
 fn classify(plan: &[(i64, String)]) -> Shape {
     let mut shape = Shape::Indexed;
     for (parent, detail) in plan {
-        if detail.contains(" USING AUTOMATIC ") || detail.starts_with("BLOOM FILTER") {
+        if detail.contains(" USING AUTOMATIC ")
+            || detail.contains("(ANY(")
+            || detail.starts_with("BLOOM FILTER")
+        {
             return Shape::Refused;
         }
         if !detail.starts_with("SCAN") || detail == "SCAN CONSTANT ROW" {
@@ -309,6 +384,8 @@ pub(super) fn messages_unreadable(err: ReadError) -> Rejection {
         ReadError::NoIndex(_) => unsupported().with_reason(
             "This Umcode database has no message index. Start Umcode once, then import again.",
         ),
-        ReadError::Budget | ReadError::Sql => invalid(),
+        ReadError::Budget => unsupported()
+            .with_reason("A thread in this Umcode database has too many messages to import."),
+        ReadError::Sql => invalid(),
     }
 }

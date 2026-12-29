@@ -9,7 +9,7 @@ use std::collections::HashSet;
 use std::path::Path;
 
 use akort_proto::v1::IssueCode;
-use rusqlite::{Connection, Transaction, TransactionBehavior};
+use rusqlite::Connection;
 
 use super::sqlite::{OpenError, OpenedSqlite, open_sqlite_in};
 use crate::error::Rejection;
@@ -109,6 +109,7 @@ pub(super) struct ForkShape {
     pub node_compacted_into: bool,
 }
 
+/// Its connection stays in the read transaction of the probe, so read from it without a new one.
 pub(super) struct OpenedFork {
     pub sqlite: OpenedSqlite,
     pub shape: ForkShape,
@@ -169,21 +170,22 @@ fn unreadable(fault: &Fault) -> ForkDb {
     ForkDb::Unreadable
 }
 
+/// Leaves its read transaction open; it ends with the connection.
 fn probe(conn: &Connection) -> Result<ForkShape, Fault> {
-    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Deferred)?;
-    if !has_tables(&tx, &MEMBER_TABLES)? {
+    conn.execute_batch("BEGIN DEFERRED")?;
+    if !has_tables(conn, &MEMBER_TABLES)? {
         return Err(Fault::MissingTable(MEMBER_TABLES[0].0));
     }
-    let node = columns(&tx, PLAN_NODES)?;
+    let node = columns(conn, PLAN_NODES)?;
     let shape = ForkShape {
-        roles: has_tables(&tx, &ROLE_TABLES)?,
-        todos: has_tables(&tx, &TODO_TABLES)?,
-        plans: has_tables(&tx, &PLAN_TABLES)?,
+        roles: has_tables(conn, &ROLE_TABLES)?,
+        todos: has_tables(conn, &TODO_TABLES)?,
+        plans: has_tables(conn, &PLAN_TABLES)?,
         node_last_thread_id: node.contains("last_thread_id"),
         node_attested_sha: node.contains("attested_sha"),
         node_compacted_into: node.contains("compacted_into"),
     };
-    let user_version: i64 = tx.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    let user_version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     if user_version > KNOWN_USER_VERSION {
         tracing::warn!(
             reason = "umcode_fork_newer",
