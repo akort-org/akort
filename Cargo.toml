@@ -179,6 +179,7 @@ gpui = "0.3.0"
 gpui_platform = { version = "0.3.0", features = ["wayland", "x11"] }
 raw-window-handle = "0.6"
 png = "0.18.1"
+akort-design = { version = "1.2.0", default-features = false }
 resvg = { version = "=0.50.0", default-features = false }
 tiny-skia = { version = "=0.12.0", default-features = false, features = ["std", "simd"] }
 taffy = { version = "=0.16.1", default-features = false, features = ["std", "taffy_tree", "flexbox", "grid", "block_layout"] }
