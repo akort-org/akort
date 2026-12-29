@@ -487,13 +487,8 @@ tables! {
 fn admit_owner_request(req: &v1::OwnerRequest) -> Result<(), String> {
     if let Some(v1::owner_request::Body::ActionPrompt(prompt)) = req.body.as_ref() {
         akort_proto::validate_action_prompt_body(prompt).map_err(|error| error.to_string())?;
-        let encoded_len = prost::Message::encoded_len(req);
-        if encoded_len > akort_proto::MAX_ACTION_PROMPT_REQUEST_ROW_BYTES {
-            return Err(format!(
-                "action_prompt request encoded size {encoded_len} exceeds maximum {}",
-                akort_proto::MAX_ACTION_PROMPT_REQUEST_ROW_BYTES
-            ));
-        }
+        akort_proto::validate_action_prompt_owner_request_budget(req)
+            .map_err(|error| error.to_string())?;
     }
     Ok(())
 }

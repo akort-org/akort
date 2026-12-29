@@ -554,7 +554,8 @@ enum class NeedsYouKind(val wireName: String) {
     Escalation("ESCALATION"),
     Grant("GRANT"),
     FailedCi("FAILED_CI"),
-    Other("OTHER")
+    Other("OTHER"),
+    ActionPrompt("ACTION_PROMPT")
 }
 
 enum class ApprovalDecision(val wireName: String) {
@@ -3591,7 +3592,7 @@ class AkortMobileViewModel(
     }
 
     private fun optionKeyFor(requestId: String, answer: String): String? =
-        _uiState.value.needsYouItems.firstOrNull { it.requestId == requestId }?.options?.firstOrNull { it.id == answer }?.id
+        _uiState.value.needsYouItems.firstOrNull { it.requestId == requestId }?.options?.firstOrNull { it.id == answer || it.label == answer }?.id
 
     private fun reportBridgeError(error: Throwable) {
         _uiState.update { it.copy(lastBridgeError = error.message ?: error::class.simpleName) }

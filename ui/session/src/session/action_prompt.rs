@@ -158,10 +158,10 @@ impl DesktopSession {
         let Some(Body::ActionPrompt(prompt)) = request.body.as_ref() else {
             return None;
         };
-        let mission = request.source_mission_id.as_deref().unwrap_or_default();
+        let mission = self.snapshot.needs_you_source(request).mission_id;
         let shown = request.resolution.is_none()
             && prompt.surface == Some(surface as i32)
-            && (mission.is_empty() || mission == self.active_mission_id)
+            && mission.is_none_or(|id| id == self.active_mission_id)
             && !self
                 .dismissed_action_prompt_overlays
                 .contains(request_id(request));
@@ -306,6 +306,48 @@ mod tests {
             s.dismiss_action_prompt_overlay("banner", cx);
             assert_eq!(shown_id(s.active_action_prompt_banner()), None);
             assert_eq!(s.owner_requests().len(), 3, "dismissing answers nothing");
+        });
+    }
+
+    #[gpui::test]
+    fn a_prompt_without_a_mission_follows_its_source_agent(cx: &mut TestAppContext) {
+        let session = session_with(
+            cx,
+            [None, Some("")]
+                .into_iter()
+                .zip([v1::PromptSurface::Banner, v1::PromptSurface::Modal])
+                .map(|(mission, surface)| v1::OwnerRequest {
+                    source_id: "agent-child".to_owned(),
+                    ..prompt(surface.as_str_name(), surface, mission)
+                })
+                .collect(),
+        );
+        session.update(cx, |s, cx| {
+            s.publish_edit_for_test(
+                |next| {
+                    let agent = |parent: Option<&str>| v1::Agent {
+                        parent_id: parent.map(str::to_owned),
+                        ..Default::default()
+                    };
+                    let agents = [
+                        ("agent-root".to_owned(), agent(None)),
+                        ("agent-child".to_owned(), agent(Some("agent-root"))),
+                    ];
+                    next.agents = Arc::new(agents.into_iter().collect());
+                    let mission = v1::Mission {
+                        root_id: "agent-root".to_owned(),
+                        ..Default::default()
+                    };
+                    let missions = [("mission-source".to_owned(), mission)];
+                    next.missions = Arc::new(missions.into_iter().collect());
+                },
+                cx,
+            );
+            for (active, shown) in [("elsewhere", false), ("mission-source", true)] {
+                s.active_mission_id = active.to_owned();
+                assert_eq!(s.active_action_prompt_banner().is_some(), shown, "{active}");
+                assert_eq!(s.active_action_prompt_modal().is_some(), shown, "{active}");
+            }
         });
     }
 

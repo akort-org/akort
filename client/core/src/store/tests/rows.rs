@@ -5,6 +5,7 @@ use super::helpers::{
     update_status,
 };
 use crate::store::bounded::check_row;
+use crate::store::validate::check_owner_request;
 use crate::store::{
     MAX_ACCOUNT_SOURCE_ROW_BYTES, MAX_ACTION_PROMPT_REQUEST_ROW_BYTES,
     MAX_BROWSER_ORIGIN_REQUEST_ROW_BYTES, MAX_DESIGN_GATE_ROW_BYTES,
@@ -533,4 +534,74 @@ fn action_prompt_body_is_validated_and_budgeted() {
         assert_eq!(view.rejected_malformed_events, n as u64 + 1);
     }
     assert!(Arc::ptr_eq(&before, &view.requests));
+}
+
+fn pad_action_prompt_row(request: &mut v1::OwnerRequest, target: usize) {
+    let need = target
+        .checked_sub(akort_proto::action_prompt_request_budget_bytes(request))
+        .expect("row starts below the target");
+    let Some(v1::owner_request::Body::ActionPrompt(prompt)) = request.body.as_mut() else {
+        panic!("not an action prompt");
+    };
+    let in_body = need.min(akort_proto::MAX_ACTION_PROMPT_BODY_BYTES - prompt.body.len());
+    prompt.body.push_str(&"b".repeat(in_body));
+    let Some(v1::prompt_action::Behavior::OpenDocUrl(url)) = prompt.actions[2].behavior.as_mut()
+    else {
+        panic!("third action opens a doc url");
+    };
+    url.push_str(&"u".repeat(need - in_body));
+    akort_proto::validate_action_prompt_body(prompt).expect("fits per-field limits");
+    assert_eq!(
+        akort_proto::action_prompt_request_budget_bytes(request),
+        target
+    );
+}
+
+#[test]
+fn action_prompt_admission_matches_the_daemon_budget_at_both_boundaries() {
+    let open_max = akort_proto::MAX_ACTION_PROMPT_UNRESOLVED_ROW_BYTES;
+    let mut open = action_prompt_request("ap-boundary");
+    if let Some(v1::owner_request::Body::ActionPrompt(p)) = open.body.as_mut() {
+        p.details = (0..akort_proto::MAX_ACTION_PROMPT_DETAILS)
+            .map(|i| v1::PromptDetail {
+                label: format!("l{i}"),
+                value: "v".repeat(akort_proto::MAX_ACTION_PROMPT_DETAIL_VALUE_BYTES),
+                monospace: false,
+            })
+            .collect();
+    }
+    let mut resolved = open.clone();
+    resolved.resolution = Some(v1::RequestResolution {
+        actor_id: "a".repeat(64),
+        device_id: "d".repeat(64),
+        resolved_at: Some(prost_types::Timestamp {
+            seconds: 1_800_000_000,
+            nanos: 999_999_999,
+        }),
+        answer: Some(v1::RequestAnswer {
+            answer: Some(v1::request_answer::Answer::OptionKey("k".repeat(64))),
+        }),
+    });
+    for (base, size, admitted) in [
+        (&open, open_max, true),
+        (&open, open_max + 1, false),
+        (&open, MAX_ACTION_PROMPT_REQUEST_ROW_BYTES, false),
+        (&resolved, open_max + 1, true),
+        (&resolved, MAX_ACTION_PROMPT_REQUEST_ROW_BYTES, true),
+        (&resolved, MAX_ACTION_PROMPT_REQUEST_ROW_BYTES + 1, false),
+    ] {
+        let mut row = base.clone();
+        pad_action_prompt_row(&mut row, size);
+        assert_eq!(
+            estimate_owner_request_row_bytes(&row),
+            akort_proto::estimate_action_prompt_request_row_bytes(&row)
+        );
+        let daemon = akort_proto::validate_action_prompt_owner_request_budget(&row);
+        assert_eq!(daemon.is_ok(), admitted, "daemon budget at {size}");
+        assert_eq!(
+            check_owner_request(&row).is_ok(),
+            admitted,
+            "client admission at {size}"
+        );
+    }
 }

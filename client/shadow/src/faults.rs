@@ -638,6 +638,7 @@ impl Shared {
                 if request.created_at.is_none() {
                     request.created_at = ts(w.now);
                 }
+                akort_proto::validate_action_prompt_owner_request_budget(&request)?;
                 let source_id = request.source_id.clone();
                 let source_mission = request
                     .source_mission_id

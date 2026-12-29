@@ -239,6 +239,14 @@ mod unix {
         }
 
         async fn unbind(&self, by: Option<&Bridge>, binding_id: &str) -> v1::Receipt {
+            self.try_unbind(by, binding_id).await.expect("UnbindTab")
+        }
+
+        async fn try_unbind(
+            &self,
+            by: Option<&Bridge>,
+            binding_id: &str,
+        ) -> Result<v1::Receipt, tonic::Status> {
             let device = by.map_or(OWNER_DEVICE, |b| b.device.as_str());
             let request = v1::UnbindTabRequest {
                 meta: meta(device),
@@ -247,8 +255,7 @@ mod unix {
             self.browser()
                 .unbind_tab(self.auth(by, request))
                 .await
-                .expect("UnbindTab")
-                .into_inner()
+                .map(tonic::Response::into_inner)
         }
 
         async fn list(
@@ -2033,6 +2040,86 @@ mod unix {
         assert_eq!(phase(&receipt), v1::ReceiptPhase::Completed, "{receipt:?}");
         let denied = rig.invoke_unbound(&agent, tool).await;
         assert_eq!(error_code(&denied), "approval_denied");
+        drop(host);
+        rig.stop().await;
+    }
+    /// The popup's own attach -> Retry -> list -> invoke, through the real `akort-browser-host`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn popup_attached_tab_serves_the_agent_through_the_native_host() {
+        let binary = host_binary();
+        let rig = Rig::without_executor().await;
+        let agent = rig.agent(ids::AGENT_EVENTS, "lead").await;
+        rig.mint("default").await;
+        let mut host = rig.connect_host(&binary).await;
+        let tool = v1::BrowserTool::GetPageText;
+        let (prompt_id, prompt) = rig.action_prompt(&rig.invoke_unbound(&agent, tool).await);
+        assert_eq!(prompt.category, "browser.no_tab_attached");
+
+        let bind = host
+            .call(json!({ "v": 1, "id": "b1", "type": "bind", "binding": {
+                "actor_id": "owner",
+                "mission_id": "user-attached",
+                "profile_id": "default",
+                "tab_id": "12",
+                "frame_id": "0",
+                "document_id": "doc-12",
+                "origin": ORIGIN,
+                "attachment": "user_attached"
+            } }))
+            .await;
+        assert_eq!(bind["outcome"], "ok", "{bind}");
+        let attached = bind["binding"].clone();
+        let binding_id = attached["binding_id"]
+            .as_str()
+            .expect("binding_id")
+            .to_owned();
+        let receipt = rig
+            .answer_option(None, &prompt_id, "retry")
+            .await
+            .expect("owner retries");
+        assert_eq!(phase(&receipt), v1::ReceiptPhase::Completed, "{receipt:?}");
+        let retried = rig.invoke_unbound(&agent, tool).await;
+        assert_eq!(error_code(&retried), "binding_required");
+
+        let listed = rig.list(Some(&agent), None).await.expect("list").rows;
+        assert_eq!(listed.len(), 1, "{listed:?}");
+        assert_eq!(id_of(&listed[0]), binding_id);
+        assert_eq!(listed[0].actor_id, "owner");
+        assert_eq!(listed[0].mission_id, "user-attached");
+        assert_eq!(
+            listed[0].attachment,
+            Some(v1::BrowserTabAttachment::UserAttached as i32)
+        );
+
+        let refused = rig
+            .try_unbind(Some(&agent), &binding_id)
+            .await
+            .expect_err("an agent cannot unbind the owner's tab");
+        assert_eq!(refused.code(), Code::PermissionDenied, "{refused:?}");
+        assert!(!rig.revoked(&binding_id));
+
+        let (response, relayed) = tokio::join!(
+            rig.invoke(Some(&agent), tool, &listed[0], json!({})),
+            answer_invoke(&mut host, "get_page_text", json!({ "text": "popup page" })),
+        );
+        for key in [
+            "binding_id",
+            "actor_id",
+            "mission_id",
+            "profile_id",
+            "tab_id",
+            "frame_id",
+            "document_id",
+            "origin",
+            "attachment",
+        ] {
+            assert_eq!(
+                relayed["binding"][key], attached[key],
+                "the extension only accepts its stored {key}"
+            );
+        }
+        let response = response.expect("agent invoke");
+        assert_eq!(result_json(&response)["text"], "popup page");
         drop(host);
         rig.stop().await;
     }

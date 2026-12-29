@@ -289,13 +289,14 @@ pub struct MobileAccountSourcesPage {
 pub enum MobileNeedsYouKind {
     ModelApproval,
     BrowserOrigin,
-    ActionPrompt,
     Decision,
     Approval,
     Escalation,
     Grant,
     FailedCi,
     Other,
+    // Appended last: UniFFI encodes variants by position.
+    ActionPrompt,
 }
 
 impl From<NeedsYouKind> for MobileNeedsYouKind {

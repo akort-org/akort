@@ -1363,11 +1363,11 @@ impl Shared {
                 .agents
                 .get(&source)
                 .is_some_and(|a| state_of(&a.agent) == Some(v1::AgentState::NeedsYou));
-            let still_open = w
+            let still_blocked = w
                 .requests
                 .values()
-                .any(|r| r.source_id == source && r.resolution.is_none());
-            if waiting_on_owner && !still_open {
+                .any(|r| r.source_id == source && r.blocking && r.resolution.is_none());
+            if waiting_on_owner && !still_blocked {
                 w.update_agent(&source, |rec| {
                     rec.agent.state = Some(v1::AgentState::Running as i32)
                 });

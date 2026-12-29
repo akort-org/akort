@@ -1972,15 +1972,13 @@ async fn handle_browser(
     let mission_id = opt_str(args, "mission_id")?
         .filter(|id| !id.is_empty())
         .map(str::to_owned)
-        .or_else(|| {
-            binding
+        .or_else(|| match &actor.kind {
+            // An owner-attached binding names the `user-attached` mission, never the calling agent's.
+            ActorKind::Agent { mission_id, .. } => Some(mission_id.clone()),
+            ActorKind::Owner | ActorKind::Device | ActorKind::Bridge { .. } => binding
                 .as_ref()
                 .filter(|b| !b.mission_id.is_empty())
-                .map(|b| b.mission_id.clone())
-        })
-        .or_else(|| match &actor.kind {
-            ActorKind::Agent { mission_id, .. } => Some(mission_id.clone()),
-            ActorKind::Owner | ActorKind::Device | ActorKind::Bridge { .. } => None,
+                .map(|b| b.mission_id.clone()),
         });
     let request = v1::BrowserToolRequest {
         target: Some(v1::Target {

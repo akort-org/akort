@@ -96,6 +96,7 @@ fun InboxKindPill(kind: NeedsYouKind, modifier: Modifier = Modifier) {
         NeedsYouKind.Grant -> stringResource(R.string.inbox_kind_grant)
         NeedsYouKind.FailedCi -> stringResource(R.string.inbox_kind_failed_ci)
         NeedsYouKind.Other -> stringResource(R.string.inbox_kind_other)
+        NeedsYouKind.ActionPrompt -> stringResource(R.string.inbox_kind_action_prompt)
     }
     val accent = when (kind) {
         NeedsYouKind.ModelApproval -> AkortColors.Accent

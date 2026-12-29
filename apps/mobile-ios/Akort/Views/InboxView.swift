@@ -378,9 +378,11 @@ private struct DecisionCardView: View {
     let onCopyUnsent: () -> Void
     let onSend: (String) -> Void
 
+    private var acceptsCustomReply: Bool { item.kind != .actionPrompt }
+
     private var resolvedAnswer: String {
         let trimmed = customReply.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmed.isEmpty { return trimmed }
+        if acceptsCustomReply && !trimmed.isEmpty { return trimmed }
         if let id = selectedOptionId,
            let match = item.options.first(where: { $0.id == id }) {
             return match.label
@@ -454,17 +456,19 @@ private struct DecisionCardView: View {
                     .buttonStyle(.plain)
                 }
 
-                TextField("inbox.custom_placeholder", text: $customReply)
-                    .font(AkortTypography.editable)
-                    .foregroundStyle(AkortColor.ink)
-                    .padding(.horizontal, 12)
-                    .frame(minHeight: AkortMetrics.minHitTarget)
-                    .background(AkortColor.composer, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .stroke(AkortColor.inputEdge, lineWidth: 1)
-                    )
-                    .accessibilityIdentifier("inbox.custom_input.\(item.requestId)")
+                if acceptsCustomReply {
+                    TextField("inbox.custom_placeholder", text: $customReply)
+                        .font(AkortTypography.editable)
+                        .foregroundStyle(AkortColor.ink)
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: AkortMetrics.minHitTarget)
+                        .background(AkortColor.composer, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .stroke(AkortColor.inputEdge, lineWidth: 1)
+                        )
+                        .accessibilityIdentifier("inbox.custom_input.\(item.requestId)")
+                }
 
                 Button {
                     onSend(resolvedAnswer)

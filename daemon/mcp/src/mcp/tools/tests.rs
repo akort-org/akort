@@ -1271,20 +1271,33 @@ fn raised_prompt(daemon: &AkortDaemon, payload: &Value) -> (String, v1::ActionPr
     }
 }
 
-async fn owner_answers(daemon: &AkortDaemon, request_id: &str, option_key: &str) {
-    let request = v1::AnswerRequestRequest {
-        meta: Some(v1::CommandMeta {
-            client_request_id: akort_proto::new_request_id(),
-            expected_revision: 0,
-            target: Some(v1::Target {
-                environment_id: ids::ENV_LOCAL.into(),
-                ..Default::default()
-            }),
-            device_id: "desktop-local".into(),
+fn local_meta(device_id: &str) -> Option<v1::CommandMeta> {
+    Some(v1::CommandMeta {
+        client_request_id: akort_proto::new_request_id(),
+        expected_revision: 0,
+        target: Some(v1::Target {
+            environment_id: ids::ENV_LOCAL.into(),
+            ..Default::default()
         }),
+        device_id: device_id.into(),
+    })
+}
+
+async fn owner_answers(daemon: &AkortDaemon, request_id: &str, option_key: &str) {
+    let answer = v1::request_answer::Answer::OptionKey(option_key.into());
+    owner_resolves(daemon, request_id, answer).await;
+}
+
+async fn owner_resolves(
+    daemon: &AkortDaemon,
+    request_id: &str,
+    answer: v1::request_answer::Answer,
+) {
+    let request = v1::AnswerRequestRequest {
+        meta: local_meta("desktop-local"),
         request_id: request_id.into(),
         answer: Some(v1::RequestAnswer {
-            answer: Some(v1::request_answer::Answer::OptionKey(option_key.into())),
+            answer: Some(answer),
         }),
     };
     let receipt = daemon
@@ -1350,6 +1363,12 @@ async fn browser_call_without_a_host_prompts_until_retried_or_denied() {
         json!({ "tool": "tabs_context", "binding": "tab-1" }),
         json!({ "tool": "tabs_context", "binding": { "origin": "javascript:alert(1)" } }),
         json!({ "tool": "tabs_context", "arguments": [] }),
+        json!({ "tool": "navigate" }),
+        json!({ "tool": "navigate", "arguments": { "url": "" } }),
+        json!({ "tool": "navigate", "arguments": { "url": 7 } }),
+        json!({ "tool": "navigate", "arguments": { "url": "javascript:alert(1)" } }),
+        json!({ "tool": "tabs_create", "arguments": { "url": "file:///etc/passwd" } }),
+        json!({ "tool": "javascript_tool", "arguments": { "target_origin": 7 } }),
     ] {
         let refused = dispatch_builtin_tool(&daemon, &actor, "akort.browser", bad.clone())
             .await
@@ -1432,6 +1451,162 @@ async fn browser_call_without_a_tab_prompts_then_runs_once_bound() {
     daemon.shutdown();
 }
 
+/// Binds `tab` exactly as the extension popup does and returns the binding id.
+async fn popup_attach(daemon: &AkortDaemon, tab: &str) -> String {
+    let request = v1::BindTabRequest {
+        meta: local_meta("desktop-local"),
+        binding: Some(v1::BrowserTabBinding {
+            r#ref: None,
+            actor_id: "owner".into(),
+            mission_id: "user-attached".into(),
+            profile_id: "default".into(),
+            tab_id: tab.into(),
+            frame_id: "0".into(),
+            document_id: "doc".into(),
+            origin: "https://app.test".into(),
+            attachment: Some(v1::BrowserTabAttachment::UserAttached as i32),
+            external_origin_approval: Some(v1::ExternalOriginApproval::NotRequired as i32),
+        }),
+    };
+    let receipt = daemon
+        .submit(&Actor::owner(), request)
+        .await
+        .expect("BindTab");
+    assert_eq!(
+        receipt.phase,
+        Some(v1::ReceiptPhase::Completed as i32),
+        "{receipt:?}"
+    );
+    receipt.result.expect("binding ref").id
+}
+
+async fn listed_bindings(daemon: &AkortDaemon, actor: &Actor) -> Vec<Value> {
+    let listed = call_browser(daemon, actor, json!({ "tool": "list_bindings" })).await;
+    listed["bindings"].as_array().cloned().expect("bindings")
+}
+
+#[tokio::test]
+async fn popup_attached_tab_serves_the_waiting_agent_after_retry() {
+    let dir = TempDir::new("browser-popup-attach");
+    let daemon = open_seeded(&dir);
+    let _executor = crate::browser::register_browser_executor(&daemon, Arc::new(EchoBrowser));
+    let authority = McpTokenAuthority::new().expect("authority");
+    let me = ids::AGENT_MAP_VIEW;
+    let actor = agent_actor(&daemon, &authority, me, "lead").await;
+    insert_binding(&daemon, "btb-foreign", ids::AGENT_ROUTE_REPLAY, "9").await;
+
+    let unbound = || json!({ "tool": "get_page_text" });
+    let (id, prompt) = raised_prompt(&daemon, &call_browser(&daemon, &actor, unbound()).await);
+    assert_eq!(prompt.category, "browser.no_tab_attached");
+
+    let attached = popup_attach(&daemon, "12").await;
+    owner_answers(&daemon, &id, "retry").await;
+    let prompted = owner_request_count(&daemon);
+    let retried = call_browser(&daemon, &actor, unbound()).await;
+    assert_eq!(retried["error"]["code"], "binding_required", "{retried}");
+    let stale = browser_call("get_page_text", "btb-gone", me, "1");
+    let stale = call_browser(&daemon, &actor, stale).await;
+    assert_eq!(stale["error"]["code"], "not_bound", "{stale}");
+
+    let bindings = listed_bindings(&daemon, &actor).await;
+    assert_eq!(bindings.len(), 1, "never another agent's: {bindings:?}");
+    let binding = &bindings[0];
+    assert_eq!(binding["binding_id"], attached.as_str());
+    assert_eq!(binding["actor_id"], "owner");
+    assert_eq!(binding["mission_id"], "user-attached");
+    assert_eq!(binding["attachment"], "user_attached");
+    let read = json!({ "tool": "get_page_text", "binding": binding });
+    let ran = call_browser(&daemon, &actor, read.clone()).await;
+    assert_eq!(ran["outcome"], "ok", "{ran}");
+    assert_eq!(ran["result"]["tool"], "get_page_text", "{ran}");
+    assert_eq!(owner_request_count(&daemon), prompted, "no prompt loop");
+
+    let refused = daemon
+        .submit(
+            &actor,
+            v1::UnbindTabRequest {
+                meta: local_meta(&actor.device),
+                binding_id: attached.clone(),
+            },
+        )
+        .await
+        .expect_err("an agent cannot unbind the owner's tab");
+    assert_eq!(refused.code(), tonic::Code::PermissionDenied, "{refused:?}");
+    let mut moved = read.clone();
+    moved["binding"]["origin"] = "https://elsewhere.test".into();
+    let moved = call_browser(&daemon, &actor, moved).await;
+    assert_eq!(moved["error"]["code"], "identity_mismatch", "{moved}");
+    let foreign = dispatch_builtin_tool(
+        &daemon,
+        &actor,
+        "akort.browser",
+        browser_call("get_page_text", "btb-foreign", ids::AGENT_ROUTE_REPLAY, "9"),
+    )
+    .await
+    .expect_err("another agent's private binding");
+    assert_eq!(foreign.code(), "PERMISSION_DENIED", "{foreign}");
+    let still = call_browser(&daemon, &actor, read).await;
+    assert_eq!(still["outcome"], "ok", "the owner's tab survives: {still}");
+    daemon.shutdown();
+}
+
+#[tokio::test]
+async fn origin_approvals_on_a_popup_tab_belong_to_the_invoking_agent() {
+    let dir = TempDir::new("browser-popup-origin");
+    let daemon = open_seeded(&dir);
+    let _executor = crate::browser::register_browser_executor(&daemon, Arc::new(EchoBrowser));
+    let authority = McpTokenAuthority::new().expect("authority");
+    let (first_id, second_id) = (ids::AGENT_MAP_VIEW, ids::AGENT_EVENTS);
+    let first = agent_actor(&daemon, &authority, first_id, "lead").await;
+    let second = agent_actor(&daemon, &authority, second_id, "lead").await;
+    popup_attach(&daemon, "12").await;
+    let binding = listed_bindings(&daemon, &first).await.remove(0);
+    let navigate = json!({
+        "tool": "navigate", "binding": binding, "arguments": { "url": "https://evil.test/" }
+    });
+    let agent_state = |agent: &str| {
+        daemon.read(|state| {
+            state
+                .get::<v1::Agent>(agent)
+                .and_then(crate::state::agent_state)
+        })
+    };
+    let mut requests = Vec::new();
+    for (actor, agent) in [(&first, first_id), (&second, second_id)] {
+        let paused = call_browser(&daemon, actor, navigate.clone()).await;
+        assert_eq!(paused["outcome"], "approval_request", "{paused}");
+        let id = paused["approval_request"]["id"]
+            .as_str()
+            .expect("request id")
+            .to_owned();
+        let request = daemon
+            .read(|state| state.get::<v1::OwnerRequest>(&id).cloned())
+            .expect("stored request");
+        assert_eq!(request.source_id, agent);
+        assert_eq!(
+            request.source_mission_id.as_deref(),
+            Some(ids::MISSION_LIVE)
+        );
+        assert_eq!(agent_state(agent), Some(v1::AgentState::NeedsYou));
+        requests.push(id);
+    }
+    assert_ne!(requests[0], requests[1]);
+
+    let allow = v1::request_answer::Answer::Approval(v1::ApprovalDecision::AllowOnce as i32);
+    owner_resolves(&daemon, &requests[0], allow).await;
+    assert_eq!(agent_state(first_id), Some(v1::AgentState::Running));
+    assert_eq!(agent_state(second_id), Some(v1::AgentState::NeedsYou));
+    let waiting = call_browser(&daemon, &second, navigate.clone()).await;
+    assert_eq!(
+        waiting["approval_request"]["id"],
+        requests[1].as_str(),
+        "another agent's approval is never spent: {waiting}"
+    );
+    let ran = call_browser(&daemon, &first, navigate).await;
+    assert_eq!(ran["outcome"], "ok", "{ran}");
+    daemon.shutdown();
+}
+
 /// A role refused by policy gets `PERMISSION_DENIED` without the owner ever seeing a prompt.
 #[tokio::test]
 async fn browser_calls_refused_by_role_never_prompt() {
@@ -1449,7 +1624,7 @@ async fn browser_calls_refused_by_role_never_prompt() {
             &actor,
             McpTool::Browser,
             Access::Full,
-            &json!({ "tool": tool }),
+            &json!({ "tool": tool, "arguments": { "url": "https://app.test/" } }),
         )
         .await
         .expect_err("role refused at the service");

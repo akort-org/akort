@@ -226,6 +226,32 @@ fn prompt_confirmation_falls_back_to_the_first_resolve_action() {
 }
 
 #[test]
+fn prompt_confirmation_never_picks_a_danger_action() {
+    use v1::PromptActionStyle::{Danger, Secondary};
+    let resolve = || Some(Behavior::Resolve(true));
+    let danger = prompt_action("delete", Danger, resolve());
+    assert_eq!(confirmed_action_id(vec![danger.clone()]), None);
+
+    let actions = vec![danger, prompt_action("later", Secondary, resolve())];
+    assert_eq!(confirmed_action_id(actions).as_deref(), Some("later"));
+}
+
+#[test]
+fn prompt_confirmation_skips_missing_and_unknown_styles() {
+    use v1::PromptActionStyle::{Ghost, Secondary};
+    let resolve = || Some(Behavior::Resolve(true));
+    let with_style = |style: Option<i32>| v1::PromptAction {
+        style,
+        ..prompt_action("odd", Secondary, resolve())
+    };
+    for style in [None, Some(99)] {
+        assert_eq!(confirmed_action_id(vec![with_style(style)]), None);
+        let actions = vec![with_style(style), prompt_action("skip", Ghost, resolve())];
+        assert_eq!(confirmed_action_id(actions).as_deref(), Some("skip"));
+    }
+}
+
+#[test]
 fn prompt_severity_sets_the_pill_label_and_tone() {
     use v1::PromptSeverity::{ActionRequired, Error, Info, Warning};
     let kind = |severity: Option<i32>| {

@@ -180,7 +180,8 @@ fun InboxScreen(
 
         itemsIndexed(filtered, key = { _, item -> "needsyou-${item.requestId}" }) { index, item ->
             val selectedOpt = selectedOptionByRequest[item.requestId]
-            val customReply = customReplyByRequest[item.requestId].orEmpty()
+            val acceptsCustomReply = item.kind != NeedsYouKind.ActionPrompt
+            val customReply = if (acceptsCustomReply) customReplyByRequest[item.requestId].orEmpty() else ""
             val resolvedAnswer = customReply.trim().ifEmpty {
                 item.options.firstOrNull { it.id == selectedOpt }?.label.orEmpty()
             }
@@ -350,24 +351,26 @@ fun InboxScreen(
                             }
                         }
 
-                        OutlinedTextField(
-                            value = customReply,
-                            onValueChange = { value ->
-                                customReplyByRequest[item.requestId] = value
-                                if (value.isNotEmpty()) selectedOptionByRequest.remove(item.requestId)
-                            },
-                            modifier = Modifier.fillMaxWidth(),
-                            shape = RoundedCornerShape(AkortDimens.ComposerRadius),
-                            placeholder = { Text(stringResource(R.string.inbox_custom_placeholder), color = AkortColors.Muted) },
-                            colors = OutlinedTextFieldDefaults.colors(
-                                focusedContainerColor = AkortColors.Composer,
-                                unfocusedContainerColor = AkortColors.Composer,
-                                focusedBorderColor = AkortColors.Focus,
-                                unfocusedBorderColor = AkortColors.InputEdge,
-                                focusedTextColor = AkortColors.Ink,
-                                unfocusedTextColor = AkortColors.Ink
+                        if (acceptsCustomReply) {
+                            OutlinedTextField(
+                                value = customReply,
+                                onValueChange = { value ->
+                                    customReplyByRequest[item.requestId] = value
+                                    if (value.isNotEmpty()) selectedOptionByRequest.remove(item.requestId)
+                                },
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(AkortDimens.ComposerRadius),
+                                placeholder = { Text(stringResource(R.string.inbox_custom_placeholder), color = AkortColors.Muted) },
+                                colors = OutlinedTextFieldDefaults.colors(
+                                    focusedContainerColor = AkortColors.Composer,
+                                    unfocusedContainerColor = AkortColors.Composer,
+                                    focusedBorderColor = AkortColors.Focus,
+                                    unfocusedBorderColor = AkortColors.InputEdge,
+                                    focusedTextColor = AkortColors.Ink,
+                                    unfocusedTextColor = AkortColors.Ink
+                                )
                             )
-                        )
+                        }
 
                         Button(
                             onClick = { onSubmitAnswer(item.requestId, resolvedAnswer) },

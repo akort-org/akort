@@ -1,11 +1,11 @@
 use super::{
-    MAX_ACTION_PROMPT_REQUEST_ROW_BYTES, MAX_BROWSER_ORIGIN_REQUEST_ROW_BYTES,
-    MAX_MODEL_APPROVAL_REQUEST_ROW_BYTES, MAX_UPDATE_STATUS_ROW_BYTES,
-    estimate_owner_request_row_bytes, estimate_update_status_row_bytes,
+    MAX_BROWSER_ORIGIN_REQUEST_ROW_BYTES, MAX_MODEL_APPROVAL_REQUEST_ROW_BYTES,
+    MAX_UPDATE_STATUS_ROW_BYTES, estimate_owner_request_row_bytes,
+    estimate_update_status_row_bytes,
 };
 use crate::{ClientError, v1};
 
-/// Admits model and browser-origin approval bodies: required fields, closed enums and their byte budgets.
+/// Admits model-approval, browser-origin and action-prompt bodies: required fields, closed enums and their byte budgets.
 pub(super) fn check_owner_request(req: &v1::OwnerRequest) -> Result<(), ClientError> {
     use v1::owner_request::Body;
     let max = match &req.body {
@@ -32,7 +32,8 @@ pub(super) fn check_owner_request(req: &v1::OwnerRequest) -> Result<(), ClientEr
         }
         Some(Body::ActionPrompt(prompt)) => {
             akort_proto::validate_action_prompt_body(prompt)?;
-            MAX_ACTION_PROMPT_REQUEST_ROW_BYTES
+            akort_proto::validate_action_prompt_owner_request_budget(req)?;
+            return Ok(());
         }
         _ => return Ok(()),
     };

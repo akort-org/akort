@@ -51,6 +51,10 @@ const EXTENSION_MISSING_CATEGORY: &str = "browser.extension_missing";
 const NO_TAB_ATTACHED_CATEGORY: &str = "browser.no_tab_attached";
 const RETRY_ACTION: &str = "retry";
 const DENY_ACTION: &str = "deny";
+/// The identity the extension popup binds an owner-attached tab under (`apps/browser-extension/src/core/runtime.ts`).
+const USER_ATTACHED_ACTOR: &str = "owner";
+const USER_ATTACHED_MISSION: &str = "user-attached";
+const USER_ATTACHED_ATTACHMENT: &str = "user_attached";
 
 /// Tools that act on the page or run script: they pause behind `NeedsYou` for an external origin
 /// and are refused to read-only roles.
@@ -134,7 +138,7 @@ pub fn estimate_origin_request_row_bytes(request: &v1::OwnerRequest) -> usize {
         + body
 }
 
-/// Whether `actor` may act on a stored binding: a bridge only within its profile, an agent only on its own mission rows.
+/// Whether `actor` may manage a stored binding: a bridge only within its profile, an agent only on its own mission rows.
 fn caller_owns(actor: &Actor, row: &PolicyRow) -> bool {
     match &actor.kind {
         ActorKind::Bridge { profile_id, .. } => *profile_id == row.profile_id,
@@ -145,6 +149,43 @@ fn caller_owns(actor: &Actor, row: &PolicyRow) -> bool {
         } => *agent_id == row.actor && *mission_id == row.mission_id,
         ActorKind::Owner | ActorKind::Device => true,
     }
+}
+
+/// A tab the owner attached from the extension popup, which every browser-capable agent may use.
+fn is_owner_user_attached(row: &PolicyRow) -> bool {
+    row.actor == USER_ATTACHED_ACTOR
+        && row.mission_id == USER_ATTACHED_MISSION
+        && row.attachment == USER_ATTACHED_ATTACHMENT
+}
+
+/// Whether `actor` may run tools on a stored binding; using an owner-attached tab never grants managing it.
+fn caller_can_invoke(actor: &Actor, row: &PolicyRow) -> bool {
+    caller_owns(actor, row)
+        || (matches!(actor.kind, ActorKind::Agent { .. }) && is_owner_user_attached(row))
+}
+
+/// `caller_can_invoke` for an agent as a SQL predicate over `?1` = agent id and `?2` = mission id.
+fn agent_can_invoke_sql() -> String {
+    format!(
+        "((actor = ?1 AND mission_id = ?2)
+          OR (actor = '{USER_ATTACHED_ACTOR}' AND mission_id = '{USER_ATTACHED_MISSION}' AND attachment = '{USER_ATTACHED_ATTACHMENT}'))"
+    )
+}
+
+fn has_live_binding_for_agent(
+    sql: &Connection,
+    agent_id: &str,
+    mission_id: &str,
+) -> Result<bool, Rejection> {
+    sql.query_row(
+        &format!(
+            "SELECT EXISTS(SELECT 1 FROM browser_tab_policies WHERE revoked_at_ms IS NULL AND {})",
+            agent_can_invoke_sql()
+        ),
+        params![agent_id, mission_id],
+        |row| row.get(0),
+    )
+    .map_err(store_failure)
 }
 
 fn admit_binding(actor: &Actor, request: &v1::BindTabRequest) -> Result<(), Rejection> {
@@ -190,7 +231,7 @@ fn attachment_column(binding: &v1::BrowserTabBinding) -> Result<&'static str, Re
     .map_err(|_| invalid())?
     {
         v1::BrowserTabAttachment::AkortTabGroup => Ok("akort_tab_group"),
-        v1::BrowserTabAttachment::UserAttached => Ok("user_attached"),
+        v1::BrowserTabAttachment::UserAttached => Ok(USER_ATTACHED_ATTACHMENT),
     }
 }
 
@@ -496,7 +537,7 @@ impl PolicyRow {
 
     fn to_wire(&self, environment_id: &str) -> v1::BrowserTabBinding {
         let attachment = match self.attachment.as_str() {
-            "user_attached" => v1::BrowserTabAttachment::UserAttached,
+            USER_ATTACHED_ATTACHMENT => v1::BrowserTabAttachment::UserAttached,
             _ => v1::BrowserTabAttachment::AkortTabGroup,
         };
         v1::BrowserTabBinding {
@@ -550,7 +591,7 @@ fn attachment_label(raw: i32) -> Option<&'static str> {
         .ok()
         .map(|value| match value {
             v1::BrowserTabAttachment::AkortTabGroup => "akort_tab_group",
-            v1::BrowserTabAttachment::UserAttached => "user_attached",
+            v1::BrowserTabAttachment::UserAttached => USER_ATTACHED_ATTACHMENT,
         })
 }
 
@@ -669,24 +710,27 @@ pub fn list_tab_bindings(
         Some((created, id)) => (Some(*created), Some(id.as_str())),
         None => (None, None),
     };
+    let visible = match owner {
+        Some(_) => agent_can_invoke_sql(),
+        None => "(?2 IS NULL OR mission_id = ?2)".to_owned(),
+    };
     let mut stmt = sql.prepare(&format!(
         "SELECT {COLUMNS} FROM browser_tab_policies
          WHERE revoked_at_ms IS NULL
-           AND (?1 IS NULL OR mission_id = ?1)
-           AND (?2 IS NULL OR profile_id = ?2)
-           AND (?6 IS NULL OR actor = ?6)
-           AND (?3 IS NULL OR created_at_ms > ?3 OR (created_at_ms = ?3 AND binding_id > ?4))
-         ORDER BY created_at_ms ASC, binding_id ASC LIMIT ?5"
+           AND {visible}
+           AND (?3 IS NULL OR profile_id = ?3)
+           AND (?4 IS NULL OR created_at_ms > ?4 OR (created_at_ms = ?4 AND binding_id > ?5))
+         ORDER BY created_at_ms ASC, binding_id ASC LIMIT ?6"
     ))?;
     let rows = stmt
         .query_map(
             params![
+                owner,
                 mission,
                 profile,
                 after_created,
                 after_id,
-                (size + 1) as i64,
-                owner
+                (size + 1) as i64
             ],
             PolicyRow::read,
         )?
@@ -762,6 +806,16 @@ fn bare_target(arguments: &Map<String, Value>) -> Result<Option<String>, Status>
             })
         })
         .transpose()
+}
+
+/// An unbound call's first absolute destination origin, so only arguments no binding could satisfy are refused.
+fn assumed_origin(arguments: &Map<String, Value>) -> String {
+    ["target_origin", "url", "origin", "href"]
+        .into_iter()
+        .filter_map(|key| arguments.get(key)?.as_str())
+        .filter_map(|raw| origin::resolved_origin(raw.trim(), ""))
+        .find(|origin| !origin.is_empty())
+        .unwrap_or_default()
 }
 
 /// Validates the one destination each tool reads (`apps/browser-extension/src/core/tools.ts`), writes
@@ -897,10 +951,11 @@ fn parse_tool_request(
             _ => return Err(bad("arguments_json must be a JSON object".into())),
         },
     };
-    let target_origin = match &bound {
-        Some((_, binding)) => normalize_destination(tool, &binding.origin, &mut arguments)?,
-        None => None,
+    let binding_origin = match &bound {
+        Some((_, binding)) => binding.origin.clone(),
+        None => assumed_origin(&arguments),
     };
+    let target_origin = normalize_destination(tool, &binding_origin, &mut arguments)?;
     Ok(ToolRequest {
         call_id: request.call_id,
         tool,
@@ -1130,11 +1185,12 @@ fn consumed_key(request_id: &str) -> String {
     format!("{APPROVAL_CONSUMED_PREFIX}{request_id}")
 }
 
-/// `Deny` is final for `(binding, target)`, `AllowScope` covers every tool there, and `AllowOnce`
-/// covers one unconsumed call of the approved tool.
+/// `Deny` is final for `(source, binding, target)`, `AllowScope` covers every tool there, and
+/// `AllowOnce` covers one unconsumed call of the approved tool.
 fn origin_verdict(
     tx: &Tx,
     binding_id: &str,
+    source_id: &str,
     tool: v1::BrowserTool,
     target_origin: &str,
 ) -> Result<Option<OriginVerdict>, Rejection> {
@@ -1143,7 +1199,8 @@ fn origin_verdict(
         let Some((body, id)) = browser_body_binding(request) else {
             continue;
         };
-        if id != binding_id || body.target_origin != target_origin {
+        if id != binding_id || request.source_id != source_id || body.target_origin != target_origin
+        {
             continue;
         }
         let Some(resolution) = &request.resolution else {
@@ -1206,20 +1263,35 @@ fn truncate_utf8(text: &mut String, max_bytes: usize) {
     }
 }
 
+/// Who a paused call belongs to: the invoking agent, else the binding's own actor.
+fn approval_source<'a>(actor: &'a Actor, row: &'a PolicyRow) -> (&'a str, &'a str) {
+    match &actor.kind {
+        ActorKind::Agent {
+            agent_id,
+            mission_id,
+            ..
+        } => (agent_id.as_str(), mission_id.as_str()),
+        ActorKind::Owner | ActorKind::Device | ActorKind::Bridge { .. } => {
+            (row.actor.as_str(), row.mission_id.as_str())
+        }
+    }
+}
+
 fn request_origin_approval(
     tx: &mut Tx,
     row: &PolicyRow,
+    (source_id, source_mission_id): (&str, &str),
     tool: v1::BrowserTool,
     target_origin: &str,
 ) -> Result<v1::Ref, Rejection> {
     let request_id = tx.next_id("browser-origin");
     let reference = tx.make_ref(REQUESTS_KIND, &request_id, 1);
     let role = tx
-        .get::<v1::Agent>(&row.actor)
+        .get::<v1::Agent>(source_id)
         .map(|agent| agent.role_key.clone());
     let mut request = v1::OwnerRequest {
         r#ref: Some(reference.clone()),
-        source_id: row.actor.clone(),
+        source_id: source_id.to_owned(),
         origin: Some(v1::RequestOrigin::OwnerEscalation as i32),
         route_ref: Some(tx.make_ref(BINDING_REF_KIND, &row.binding_id, BINDING_REVISION)),
         blocking: true,
@@ -1230,8 +1302,7 @@ fn request_origin_approval(
                 tool: Some(tool as i32),
                 target_origin: target_origin.to_owned(),
                 summary: format!(
-                    "{} wants to run {} against {target_origin} from tab {} ({})",
-                    row.actor,
+                    "{source_id} wants to run {} against {target_origin} from tab {} ({})",
                     tool_wire_name(tool),
                     row.tab_id,
                     row.origin
@@ -1239,7 +1310,7 @@ fn request_origin_approval(
             },
         )),
         resolution: None,
-        source_mission_id: Some(row.mission_id.clone()),
+        source_mission_id: Some(source_mission_id.to_owned()),
         source_mission_title: None,
         source_agent_title: None,
         source_agent_role: role,
@@ -1257,7 +1328,7 @@ fn request_origin_approval(
     }
     tx.put(request);
     let live = tx
-        .get::<v1::Agent>(&row.actor)
+        .get::<v1::Agent>(source_id)
         .and_then(crate::state::agent_state)
         .is_some_and(|state| {
             !matches!(
@@ -1266,16 +1337,50 @@ fn request_origin_approval(
             )
         });
     if live {
-        crate::mission::set_agent_state(tx, &row.actor, v1::AgentState::NeedsYou)?;
+        crate::mission::set_agent_state(tx, source_id, v1::AgentState::NeedsYou)?;
     }
-    if let Some(mission_id) = crate::mission::mission_of_agent(tx.state(), &row.actor) {
+    if let Some(mission_id) = crate::mission::mission_of_agent(tx.state(), source_id) {
         crate::mission::refresh_mission(tx, &mission_id);
     }
     Ok(reference)
 }
 
+/// Answers a call with no live binding; only an agent without any usable tab raises the prompt.
+fn answer_unbound(
+    tx: &mut Tx,
+    actor: &Actor,
+    call: &ToolRequest,
+    prompts: Option<&AgentPrompts>,
+) -> Result<Gate, Rejection> {
+    if let ActorKind::Agent {
+        agent_id,
+        mission_id,
+        ..
+    } = &actor.kind
+        && has_live_binding_for_agent(tx.sql, agent_id, mission_id)?
+    {
+        return Ok(Gate::Answer(match call.bound {
+            Some(_) => tool_error(
+                "not_bound",
+                "browser binding is not live; call list_bindings to select an attached tab",
+            ),
+            None => tool_error(
+                "binding_required",
+                "a browser tab is attached; call list_bindings and pass one of the live bindings",
+            ),
+        }));
+    }
+    match prompts {
+        Some(prompts) => prompts.no_tab_attached(tx),
+        None => Ok(Gate::Answer(tool_error(
+            "not_bound",
+            "browser binding is not live; bind the tab again",
+        ))),
+    }
+}
+
 /// Caller credential, role, stored-row ownership and the identity tuple are all checked before
-/// anything is written; only a call that passes them may revoke on an origin change.
+/// anything is written; only a caller that also owns the binding may revoke it on an origin change.
 fn gate(
     tx: &mut Tx,
     actor: &Actor,
@@ -1314,15 +1419,9 @@ fn gate(
         None => None,
     };
     let Some((row, binding)) = live else {
-        if let Some(prompts) = prompts {
-            return prompts.no_tab_attached(tx).map(Ok);
-        }
-        return Ok(Ok(Gate::Answer(tool_error(
-            "not_bound",
-            "browser binding is not live; bind the tab again",
-        ))));
+        return answer_unbound(tx, actor, call, prompts).map(Ok);
     };
-    if !caller_owns(actor, &row) {
+    if !caller_can_invoke(actor, &row) {
         return Ok(Err(Status::permission_denied(
             "browser binding belongs to another browser profile, agent or mission",
         )));
@@ -1334,6 +1433,12 @@ fn gate(
         ))));
     }
     if binding.origin != row.origin {
+        if !caller_owns(actor, &row) {
+            return Ok(Ok(Gate::Answer(tool_error(
+                "identity_mismatch",
+                "binding origin does not match the attached tab; call list_bindings again",
+            ))));
+        }
         retire(tx, &row)?;
         let marker = serde_json::json!({ "prior_origin": row.origin }).to_string();
         crate::storage::set_meta(
@@ -1352,10 +1457,15 @@ fn gate(
     {
         return prompts.extension_missing(tx).map(Ok);
     }
-    gate_origin(tx, row, call).map(Ok)
+    gate_origin(tx, actor, row, call).map(Ok)
 }
 
-fn gate_origin(tx: &mut Tx, row: PolicyRow, call: &ToolRequest) -> Result<Gate, Rejection> {
+fn gate_origin(
+    tx: &mut Tx,
+    actor: &Actor,
+    row: PolicyRow,
+    call: &ToolRequest,
+) -> Result<Gate, Rejection> {
     let approval = approval_from_column(&row.approval);
     if !is_mutating(call.tool) {
         return Ok(Gate::Execute(row.to_wire(tx.env)));
@@ -1374,7 +1484,8 @@ fn gate_origin(tx: &mut Tx, row: PolicyRow, call: &ToolRequest) -> Result<Gate, 
     if !external && approval != v1::ExternalOriginApproval::Pending {
         return Ok(Gate::Execute(row.to_wire(tx.env)));
     }
-    match origin_verdict(tx, &row.binding_id, call.tool, &target)? {
+    let source = approval_source(actor, &row);
+    match origin_verdict(tx, &row.binding_id, source.0, call.tool, &target)? {
         Some(verdict @ (OriginVerdict::Scope | OriginVerdict::Once(_))) => {
             if let OriginVerdict::Once(request_id) = &verdict {
                 crate::storage::set_meta(tx.sql, &consumed_key(request_id), "1")
@@ -1405,7 +1516,7 @@ fn gate_origin(tx: &mut Tx, row: PolicyRow, call: &ToolRequest) -> Result<Gate, 
             v1::browser_tool_response::Outcome::ApprovalRequest(reference),
         )),
         None => {
-            let reference = request_origin_approval(tx, &row, call.tool, &target)?;
+            let reference = request_origin_approval(tx, &row, source, call.tool, &target)?;
             Ok(Gate::Answer(
                 v1::browser_tool_response::Outcome::ApprovalRequest(reference),
             ))
@@ -1631,6 +1742,106 @@ mod tests {
             None
         );
         assert_eq!(read["url"], "https://anything.test");
+    }
+
+    fn unbound(tool: v1::BrowserTool, arguments: &Value) -> Result<ToolRequest, Status> {
+        parse_tool_request(
+            v1::BrowserToolRequest {
+                call_id: "c".into(),
+                tool: Some(tool as i32),
+                arguments_json: arguments.to_string(),
+                ..Default::default()
+            },
+            true,
+        )
+    }
+
+    #[test]
+    fn unbound_calls_refuse_only_arguments_no_binding_could_satisfy() {
+        use v1::BrowserTool as T;
+        for (tool, bad) in [
+            (T::Navigate, json!({})),
+            (T::Navigate, json!({ "url": null })),
+            (T::Navigate, json!({ "url": "  " })),
+            (T::Navigate, json!({ "url": 7 })),
+            (T::Navigate, json!({ "url": "/relative" })),
+            (T::Navigate, json!({ "url": "javascript:alert(1)" })),
+            (T::Navigate, json!({ "url": "file:///etc/passwd" })),
+            (
+                T::Navigate,
+                json!({ "url": "https://a.test/", "href": "https://b.test/" }),
+            ),
+            (T::TabsCreate, json!({ "url": "javascript:alert(1)" })),
+            (T::TabsCreate, json!({ "origin": "https://a.test" })),
+            (T::JavascriptTool, json!({ "url": "file:///etc/passwd" })),
+            (
+                T::JavascriptTool,
+                json!({ "target_origin": "https://a.test/path" }),
+            ),
+            (
+                T::FormInput,
+                json!({ "url": "https://a.test/", "href": "https://b.test/" }),
+            ),
+            (T::UploadImage, json!({ "target_origin": 7 })),
+        ] {
+            let refused = unbound(tool, &bad).err().map(|status| status.code());
+            assert_eq!(
+                refused,
+                Some(tonic::Code::InvalidArgument),
+                "{tool:?} {bad}"
+            );
+        }
+        for (tool, good) in [
+            (T::Navigate, json!({ "url": "https://a.test/x" })),
+            (T::TabsCreate, json!({})),
+            (T::JavascriptTool, json!({ "url": "https://a.test/x" })),
+            (
+                T::JavascriptTool,
+                json!({ "target_origin": "https://a.test", "url": "/x" }),
+            ),
+            (T::FormInput, json!({ "url": "/same-doc", "ref": "q" })),
+            (T::TabsContext, json!({})),
+        ] {
+            assert!(unbound(tool, &good).is_ok(), "{tool:?} {good}");
+        }
+    }
+
+    #[test]
+    fn agents_use_but_never_manage_owner_attached_tabs() {
+        let agent = Actor::agent("token", "agent-a", "lead", "mission-a", 1, 1);
+        let row = |actor: &str, mission: &str, attachment: &str| PolicyRow {
+            binding_id: "btb-1".into(),
+            actor: actor.into(),
+            mission_id: mission.into(),
+            profile_id: "default".into(),
+            tab_id: "1".into(),
+            frame_id: "0".into(),
+            document_id: "doc".into(),
+            origin: "https://a.test".into(),
+            attachment: attachment.into(),
+            approval: "not_required".into(),
+            created_at_ms: 0,
+            revoked_at_ms: None,
+        };
+        for (stored, owns, invokes) in [
+            (row("agent-a", "mission-a", "akort_tab_group"), true, true),
+            (row("owner", "user-attached", "user_attached"), false, true),
+            (
+                row("owner", "user-attached", "akort_tab_group"),
+                false,
+                false,
+            ),
+            (row("owner", "mission-a", "user_attached"), false, false),
+            (
+                row("agent-b", "user-attached", "user_attached"),
+                false,
+                false,
+            ),
+            (row("agent-b", "mission-a", "akort_tab_group"), false, false),
+        ] {
+            assert_eq!(caller_owns(&agent, &stored), owns, "{stored:?}");
+            assert_eq!(caller_can_invoke(&agent, &stored), invokes, "{stored:?}");
+        }
     }
 
     #[test]

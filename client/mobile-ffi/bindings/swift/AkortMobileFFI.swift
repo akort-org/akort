@@ -9732,6 +9732,7 @@ public enum MobileNeedsYouKind: Equatable, Hashable {
     case grant
     case failedCi
     case other
+    case actionPrompt
 
 
 
@@ -9768,6 +9769,8 @@ public struct FfiConverterTypeMobileNeedsYouKind: FfiConverterRustBuffer {
         case 7: return .failedCi
         
         case 8: return .other
+        
+        case 9: return .actionPrompt
         
         default: throw UniffiInternalError.unexpectedEnumCase
         }
@@ -9807,6 +9810,10 @@ public struct FfiConverterTypeMobileNeedsYouKind: FfiConverterRustBuffer {
         
         case .other:
             writeInt(&buf, Int32(8))
+        
+        
+        case .actionPrompt:
+            writeInt(&buf, Int32(9))
         
         }
     }

@@ -3325,7 +3325,10 @@ async fn shadow_seed_action_prompt_validates_answers() {
         bad_key.issue.and_then(|i| i.code),
         Some(v1::IssueCode::InvalidArgument as i32)
     );
-    let nav_key = answer(v1::request_answer::Answer::OptionKey("open_settings".into())).await;
+    let nav_key = answer(v1::request_answer::Answer::OptionKey(
+        "open_settings".into(),
+    ))
+    .await;
     assert_eq!(
         nav_key.issue.and_then(|i| i.code),
         Some(v1::IssueCode::InvalidArgument as i32)
@@ -3340,6 +3343,51 @@ async fn shadow_seed_action_prompt_validates_answers() {
     );
     let ok = answer(v1::request_answer::Answer::OptionKey("dismiss".into())).await;
     assert_eq!(ok.phase, Some(v1::ReceiptPhase::Completed as i32));
+}
+
+#[tokio::test]
+async fn shadow_open_non_blocking_prompt_does_not_keep_the_agent_parked() {
+    use crate::common::{agent, meta, phase, shadow, state, target};
+    use akort_client::ScenarioInput;
+    use akort_client::shadow::atlas::{AGENT_LOCATION_STREAM, REQUEST_REFRESH};
+
+    let (client, controls) = shadow();
+    for (id, blocking) in [("ap-passive", false), ("ap-blocking", true)] {
+        let mut request = sample_action_prompt_request(id, AGENT_LOCATION_STREAM);
+        request.blocking = blocking;
+        controls
+            .inject(ScenarioInput::SeedActionPrompt(Box::new(request)))
+            .await
+            .expect("seed action prompt");
+    }
+
+    for (request_id, key, expected) in [
+        (REQUEST_REFRESH, "every-5s", v1::AgentState::NeedsYou),
+        ("ap-blocking", "dismiss", v1::AgentState::Running),
+    ] {
+        let receipt = client
+            .answer_request(v1::AnswerRequestRequest {
+                meta: meta(
+                    v1::Target {
+                        entity_id: Some(request_id.into()),
+                        ..target()
+                    },
+                    1,
+                ),
+                request_id: request_id.into(),
+                answer: Some(v1::RequestAnswer {
+                    answer: Some(v1::request_answer::Answer::OptionKey(key.into())),
+                }),
+            })
+            .await
+            .unwrap();
+        assert_eq!(phase(&receipt), v1::ReceiptPhase::Completed);
+        assert_eq!(
+            state(&agent(&client, AGENT_LOCATION_STREAM).await),
+            expected,
+            "after answering {request_id}"
+        );
+    }
 }
 
 #[test]

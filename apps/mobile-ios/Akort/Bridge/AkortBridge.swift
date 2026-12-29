@@ -811,6 +811,7 @@ public enum NeedsYouKind: String, Codable, Sendable {
     case grant = "GRANT"
     case failedCi = "FAILED_CI"
     case other = "OTHER"
+    case actionPrompt = "ACTION_PROMPT"
 }
 
 public enum ApprovalDecision: String, Codable, Sendable {
@@ -6909,6 +6910,7 @@ public final class FfiAkortMobileClient: AkortMobileClient, @unchecked Sendable 
         case .grant: .grant
         case .failedCi: .failedCi
         case .other: .other
+        case .actionPrompt: .actionPrompt
         }
     }
 

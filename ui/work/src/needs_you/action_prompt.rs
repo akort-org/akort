@@ -17,42 +17,51 @@ use akort_ui_session::session::DesktopSession;
 const DETAIL_LABEL_W: f32 = 120.0;
 
 pub(super) fn severity_kind(prompt: &v1::ActionPromptBody) -> (&'static str, Tone) {
-    let raw = prompt.severity.unwrap_or_default();
-    let severity = v1::PromptSeverity::try_from(raw).unwrap_or_else(|_| {
-        tracing::warn!(raw, "unknown action prompt severity, shown as info");
-        v1::PromptSeverity::Info
-    });
-    match severity {
-        v1::PromptSeverity::Info => ("Info", Tone::Info),
-        v1::PromptSeverity::Warning => ("Warning", Tone::Warn),
-        v1::PromptSeverity::Error => ("Error", Tone::Danger),
-        v1::PromptSeverity::ActionRequired => ("Action required", Tone::Warn),
+    match prompt.severity.map(v1::PromptSeverity::try_from) {
+        Some(Ok(v1::PromptSeverity::Info)) => ("Info", Tone::Info),
+        Some(Ok(v1::PromptSeverity::Warning)) => ("Warning", Tone::Warn),
+        Some(Ok(v1::PromptSeverity::Error)) => ("Error", Tone::Danger),
+        Some(Ok(v1::PromptSeverity::ActionRequired)) => ("Action required", Tone::Warn),
+        None | Some(Err(_)) => {
+            tracing::warn!(
+                dedup_key = %prompt.dedup_key,
+                severity = ?prompt.severity,
+                "action prompt has no known severity; shown as info"
+            );
+            ("Info", Tone::Info)
+        }
     }
 }
 
-fn action_style(action: &v1::PromptAction) -> v1::PromptActionStyle {
-    let raw = action.style.unwrap_or_default();
-    v1::PromptActionStyle::try_from(raw).unwrap_or_else(|_| {
-        let action_id = action.action_id.as_str();
+fn known_style(action: &v1::PromptAction) -> Option<v1::PromptActionStyle> {
+    let style = action
+        .style
+        .and_then(|raw| v1::PromptActionStyle::try_from(raw).ok());
+    if style.is_none() {
         tracing::warn!(
-            raw,
-            action_id,
-            "unknown action prompt style, shown as secondary"
+            action_id = %action.action_id,
+            style = ?action.style,
+            "action prompt button has no known style; shown as secondary, never confirmed by keyboard"
         );
-        v1::PromptActionStyle::Secondary
-    })
+    }
+    style
 }
 
-/// The action the keyboard confirms; links are never confirmed this way.
+/// The action the keyboard confirms; never a link, a danger action or one of unknown style.
 pub(super) fn primary_resolve_action(prompt: &v1::ActionPromptBody) -> Option<&v1::PromptAction> {
-    let mut resolving = prompt
-        .actions
-        .iter()
-        .filter(|action| matches!(action.behavior, Some(Behavior::Resolve(true))));
-    let first = resolving.clone().next();
-    resolving
-        .find(|action| action_style(action) == v1::PromptActionStyle::Primary)
-        .or(first)
+    use v1::PromptActionStyle::{Ghost, Primary, Secondary};
+    let mut first = None;
+    for action in &prompt.actions {
+        if !matches!(action.behavior, Some(Behavior::Resolve(true))) {
+            continue;
+        }
+        match known_style(action) {
+            Some(Primary) => return Some(action),
+            Some(Secondary | Ghost) => first = first.or(Some(action)),
+            _ => {}
+        }
+    }
+    first
 }
 
 fn detail_row(detail: &v1::PromptDetail, bump: f32) -> AnyElement {
@@ -89,7 +98,7 @@ fn action_button(
     let id = SharedString::from(format!("action-prompt-{req_id}-{}", action.action_id));
     let selector = format!("action-prompt-btn-{req_id}-{}", action.action_id);
     let label = action.label.clone();
-    let button = match action_style(action) {
+    let button = match known_style(action).unwrap_or(v1::PromptActionStyle::Secondary) {
         v1::PromptActionStyle::Primary => components::primary_button(id, label),
         v1::PromptActionStyle::Secondary => components::secondary_button(id, label),
         v1::PromptActionStyle::Danger => components::danger_button(id, label),

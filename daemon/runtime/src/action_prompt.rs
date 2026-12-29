@@ -1,7 +1,6 @@
 //! Daemon-internal helpers for owner-only `ActionPrompt` requests (no MCP tools or agent RPCs).
 
 use akort_proto::v1;
-use prost::Message;
 
 use crate::clock::ts;
 use crate::error::{Rejection, invalid};
@@ -150,11 +149,10 @@ pub fn emit_or_reuse_action_prompt(
         source_agent_title,
         source_agent_role,
     };
-    let encoded_len = request.encoded_len();
-    if encoded_len > akort_proto::MAX_ACTION_PROMPT_REQUEST_ROW_BYTES {
+    if let Err(error) = akort_proto::validate_action_prompt_owner_request_budget(&request) {
         tracing::warn!(
-            encoded_len,
-            max = akort_proto::MAX_ACTION_PROMPT_REQUEST_ROW_BYTES,
+            source_id = %request.source_id,
+            %error,
             "rejecting oversized action prompt owner request"
         );
         return Err(invalid());
@@ -593,5 +591,79 @@ mod tests {
             },
         ));
         assert!(bad_row.admit().is_err());
+    }
+
+    #[tokio::test]
+    async fn max_budget_prompt_stays_answerable_and_oversized_never_parks() {
+        use v1::prompt_action::Behavior;
+        const AGENT: &str = ids::AGENT_LOCATION_STREAM;
+        const MAX: usize = akort_proto::MAX_ACTION_PROMPT_UNRESOLVED_ROW_BYTES;
+        let dir = TempDir::new("action-prompt-budget");
+        let daemon = open_seeded(&dir);
+        prepare_agent(&daemon).await;
+
+        let option_key = "k".repeat(akort_proto::MAX_ACTION_PROMPT_ACTION_ID_BYTES);
+        let resolve_id = option_key.clone();
+        let spec = move |key: &str, blocking: bool, pad: usize| {
+            let mut spec = sample_spec(key, AGENT, blocking);
+            spec.actions[0].action_id = resolve_id.clone();
+            spec.details = (0..akort_proto::MAX_ACTION_PROMPT_DETAILS)
+                .map(|i| v1::PromptDetail {
+                    label: format!("l{i}"),
+                    value: "v".repeat(akort_proto::MAX_ACTION_PROMPT_DETAIL_VALUE_BYTES),
+                    monospace: false,
+                })
+                .collect();
+            let in_body = pad.min(akort_proto::MAX_ACTION_PROMPT_BODY_BYTES - spec.body.len());
+            spec.body.push_str(&"b".repeat(in_body));
+            let Some(Behavior::OpenDocUrl(url)) = spec.actions[3].behavior.as_mut() else {
+                panic!("fourth action opens a doc url");
+            };
+            url.push_str(&"u".repeat(pad - in_body));
+            spec
+        };
+        let budget_of = |id: &str| {
+            daemon.read(|state| {
+                let row = state.get::<v1::OwnerRequest>(id).expect("stored prompt");
+                akort_proto::action_prompt_request_budget_bytes(row)
+            })
+        };
+
+        let probe_spec = spec("ext:budget:0", false, 0);
+        let probe = host_tx(&daemon, move |tx| {
+            emit_or_reuse_action_prompt(tx, probe_spec)
+        })
+        .await
+        .expect("emit probe");
+        let pad = MAX - budget_of(&probe.id);
+
+        let over_spec = spec("ext:budget:1", true, pad + 1);
+        host_tx(&daemon, move |tx| {
+            assert!(emit_or_reuse_action_prompt(tx, over_spec).is_err());
+            assert!(find_open_by_dedup_key(tx, "ext:budget:1").is_none());
+            assert_eq!(
+                tx.get::<v1::Agent>(AGENT).and_then(agent_state),
+                Some(v1::AgentState::Running)
+            );
+            Ok(())
+        })
+        .await
+        .expect("oversized prompt leaves the transaction untouched");
+
+        let max_spec = spec("ext:budget:2", true, pad);
+        let emitted = host_tx(&daemon, move |tx| emit_or_reuse_action_prompt(tx, max_spec))
+            .await
+            .expect("emit at the budget");
+        assert_eq!(budget_of(&emitted.id), MAX);
+        assert_eq!(state_of(&daemon, AGENT), Some(v1::AgentState::NeedsYou));
+
+        let answer = answer_req(&emitted.id, option_answer(&option_key));
+        host_tx(&daemon, move |tx| {
+            mission::answer_request(tx, &answer).map(|_| ())
+        })
+        .await
+        .expect("a prompt at the budget stays answerable");
+        assert!(budget_of(&emitted.id) > MAX);
+        assert_eq!(state_of(&daemon, AGENT), Some(v1::AgentState::Running));
     }
 }

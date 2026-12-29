@@ -17,6 +17,9 @@ use crate::v1;
 
 const BANNER_W: f32 = 560.0;
 const BANNER_TEXT_MAX_H: f32 = 240.0;
+/// Window height always left for the banner, over the recovery drawer if need be.
+const BANNER_RESERVED_H: f32 = 140.0;
+const BANNER_MIN_H: f32 = 96.0;
 const MODAL_W: f32 = 520.0;
 /// Window height kept free for the dialog's header, buttons and margins.
 const MODAL_CHROME_H: f32 = 240.0;
@@ -51,6 +54,14 @@ fn recovery_height(banner: &RecoveryBanner, drawer_open: bool) -> f32 {
     }
     let rows = banner.total_leads.clamp(1, RECOVERY_MAX_ROWS) as f32;
     RECOVERY_HEAD_H + RECOVERY_DRAWER_BASE_H + rows * RECOVERY_ROW_H
+}
+
+/// Top and height limit of the banner, placed `below` the chrome but kept inside the window.
+fn banner_placement(window_h: f32, chrome_bottom: f32, below: f32) -> (f32, f32) {
+    let highest = chrome_bottom + 8.0;
+    let lowest = (window_h - BANNER_RESERVED_H).max(highest);
+    let top = (highest + below).min(lowest).round();
+    (top, (window_h - top - 8.0).max(BANNER_MIN_H))
 }
 
 fn dismiss_button(
@@ -213,9 +224,12 @@ pub(super) fn render_action_prompt_banner(
     let below = recovery.map_or(0.0, |banner| {
         recovery_height(banner, session.recovery_drawer_open) + 8.0
     });
-    let y = (layout.chrome.bottom() + 8.0 + below).round();
+    let (y, max_h) = banner_placement(layout.window.h, layout.chrome.bottom(), below);
 
     let card = div()
+        .id("action-prompt-banner-card")
+        .max_h(px(max_h))
+        .overflow_y_scroll()
         .flex()
         .flex_col()
         .w_full()
@@ -231,6 +245,7 @@ pub(super) fn render_action_prompt_banner(
             div()
                 .flex()
                 .flex_row()
+                .flex_none()
                 .items_center()
                 .gap(px(8.0))
                 .child(heading(&prompt, bump))
@@ -326,4 +341,35 @@ pub(super) fn render_action_prompt_modal(
             .child(dialog)
             .into_any_element(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CHROME_BOTTOM: f32 = 44.0;
+
+    #[test]
+    fn banner_stays_in_the_smallest_window_under_a_full_recovery_drawer() {
+        let below = RECOVERY_HEAD_H
+            + RECOVERY_DRAWER_BASE_H
+            + RECOVERY_MAX_ROWS as f32 * RECOVERY_ROW_H
+            + 8.0;
+        let (top, max_h) = banner_placement(320.0, CHROME_BOTTOM, below);
+        assert_eq!((top, max_h), (180.0, 132.0));
+        assert!(top + max_h <= 320.0);
+    }
+
+    #[test]
+    fn banner_sits_below_the_recovery_banner_when_there_is_room() {
+        let (top, max_h) = banner_placement(900.0, CHROME_BOTTOM, 276.0);
+        assert_eq!((top, max_h), (328.0, 564.0));
+        assert_eq!(banner_placement(320.0, CHROME_BOTTOM, 0.0).0, 52.0);
+    }
+
+    #[test]
+    fn banner_never_covers_the_chrome() {
+        let (top, max_h) = banner_placement(120.0, CHROME_BOTTOM, 276.0);
+        assert_eq!((top, max_h), (52.0, BANNER_MIN_H));
+    }
 }
