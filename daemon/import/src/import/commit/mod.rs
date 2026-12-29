@@ -6,7 +6,7 @@ mod plan;
 #[cfg(test)]
 mod tests;
 mod threads;
-mod tree;
+pub(super) mod tree;
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -17,7 +17,7 @@ use super::preview::{
     project_display_name, project_lookup_workspace_id, resolve_aliased_source_path,
     rooted_plan_project_root, rootless_workspace_id, verify_snapshot_existing_copy,
 };
-use super::source::{self, MigrationPlan, Scan, ScannedItem, SourceKind};
+use super::source::{self, MigrationPlan, MigrationThread, Scan, ScannedItem, SourceKind};
 use super::store::{self, ImportRow, State};
 use super::{PROJECTS, WorkspaceClassification, manifest_ref, save};
 use crate::clock::ts;
@@ -33,6 +33,16 @@ struct CommitItems<'a> {
     item_index_by_path: &'a HashMap<String, usize>,
     eligible_flags: &'a [bool],
     keep_both: bool,
+}
+
+impl<'a> CommitItems<'a> {
+    /// Threads to commit, with the index of their item.
+    fn eligible_threads(self) -> impl Iterator<Item = (usize, &'a MigrationThread)> {
+        self.plan.threads.iter().filter_map(move |thread| {
+            let index = *self.item_index_by_path.get(&thread.source_path)?;
+            self.eligible_flags[index].then_some((index, thread))
+        })
+    }
 }
 
 fn source_display_name(kind: SourceKind) -> &'static str {
@@ -167,6 +177,17 @@ pub(super) fn commit_snapshot(
             Ok(!copied.contains(&item.source_path) && !copied.contains(canonical_path))
         })
         .collect::<Result<Vec<_>, Rejection>>()?;
+    let items = CommitItems {
+        plan,
+        item_index_by_path: &item_index_by_path,
+        eligible_flags: &eligible_flags,
+        keep_both,
+    };
+    let trees = items
+        .eligible_threads()
+        .filter_map(|(_, thread)| admitted_turns.get(&thread.source_path)?.tree.as_deref());
+    tree::check_trees(trees)?;
+
     let mut aliased_indices_by_canonical: HashMap<&str, Vec<usize>> = HashMap::new();
     for (index, item) in row.record.items.iter().enumerate() {
         if let Some(canonical_path) = plan.project_source_aliases.get(&item.source_path) {
@@ -284,12 +305,6 @@ pub(super) fn commit_snapshot(
         }
     }
 
-    let items = CommitItems {
-        plan,
-        item_index_by_path: &item_index_by_path,
-        eligible_flags: &eligible_flags,
-        keep_both,
-    };
     let created_missions = threads::commit_threads(
         tx,
         &mut row,
