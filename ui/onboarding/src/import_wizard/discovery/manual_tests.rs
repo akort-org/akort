@@ -238,7 +238,86 @@ fn continue_says_why_a_changed_staged_import_cannot_go_on(cx: &mut TestAppContex
             batch.errors,
             ["A preview of this source is already running"]
         );
+
+        s.onboarding_workspaces_batch.phase = OnboardingBatchPhase::Running;
+        let running = s.onboarding_workspaces_batch.clone();
+        assert_eq!(trigger_workspace_import(s, cx), 0);
+        assert_eq!(
+            s.onboarding_workspaces_batch, running,
+            "a click on the frame before keeps the import locked"
+        );
     });
     live.pump(cx);
     assert_eq!(live.count("codex"), 2, "no third preview");
+}
+
+#[gpui::test]
+fn an_unanswered_preview_is_repeated_however_its_path_is_spelled(cx: &mut TestAppContext) {
+    let live = idle(cx);
+    live.refuse(&["codex"]);
+    live.preview(cx, Codex);
+    live.pump(cx);
+    live.refuse(&[]);
+    for path in ["/src/codex/", " //src//codex "] {
+        live.update(cx, |_, cx| {
+            let ours = run_mut(cx).lost_preview(2, &codex_at(path));
+            assert!(ours.is_some(), "{path} is the same folder");
+        });
+    }
+    live.update(cx, |s, cx| preview_manually(s, Codex, "/src/codex/", cx));
+    live.pump(cx);
+    let sent = live.host.previews.lock().clone();
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[0], sent[1], "the same command");
+    assert_eq!(live.hosted(), 1);
+}
+
+fn codex_at(path: &str) -> v1::Ref {
+    v1::Ref {
+        kind: "codex".to_owned(),
+        ..a_ref(path)
+    }
+}
+
+/// The replaced preview is nobody's any more, so no source is previewed until a refresh resolves it.
+#[gpui::test]
+fn a_preview_of_another_folder_never_frees_an_unanswered_one(cx: &mut TestAppContext) {
+    let live = idle(cx);
+    let item = r#"{"source_path":"/src/y#t1","turns":[{"assistant":false,"text":"hi"}]}"#;
+    live.seed_path("codex", "/src/other".to_owned(), vec![item.to_owned()]);
+    live.refuse(&["codex"]);
+    live.preview(cx, Codex);
+    live.pump(cx);
+    live.refuse(&[]);
+    live.update(cx, |s, cx| preview_manually(s, Codex, "/src/other", cx));
+    live.wait_for(cx, ITEMS, 1);
+    live.pump(cx);
+    assert_eq!(live.error(cx), None);
+    live.preview(cx, Codex);
+    assert_eq!(
+        live.error(cx).as_deref(),
+        Some("An earlier preview has no answer yet. Refresh first")
+    );
+    let lost = live.host.previews.lock()[0].clone();
+    assert_eq!(refresh(&live, cx), Done);
+    let straggler = live.client.preview_import(lost);
+    let _refused = live.rt.block_on(straggler);
+    assert_eq!(live.hosted(), 2, "one import for each folder");
+}
+
+#[gpui::test]
+fn a_second_continue_leaves_the_running_import_alone(cx: &mut TestAppContext) {
+    let live = idle(cx);
+    live.update(cx, |s, cx| {
+        set_selected_workspace_paths(["/repos/a".to_owned()], cx);
+        assert_eq!(trigger_workspace_import(s, cx), 1);
+        let running = s.onboarding_workspaces_batch.clone();
+        assert_eq!(running.phase, OnboardingBatchPhase::Running);
+        assert_eq!(
+            trigger_workspace_import(s, cx),
+            0,
+            "a click on the old frame"
+        );
+        assert_eq!(s.onboarding_workspaces_batch, running);
+    });
 }

@@ -254,6 +254,10 @@ pub fn trigger_workspace_import_with_advance(
     advance_on_success: Option<OnboardingStep>,
     cx: &mut Context<DesktopSession>,
 ) -> usize {
+    if session.onboarding_workspaces_batch.phase == OnboardingBatchPhase::Running {
+        tracing::warn!("ignored a workspace import while another one runs");
+        return 0;
+    }
     if !discovery_settled(session, cx) {
         tracing::warn!("ignored a workspace import before discovery settled");
         return 0;

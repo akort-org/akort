@@ -6,6 +6,7 @@ use akort_client::Command;
 use akort_ui_session::session::PreviewEnd;
 
 use super::super::model::ImportSourceKind;
+use super::super::workspace_data::canonical_source_path;
 use crate::v1;
 
 const LOCAL_LABEL: &str = "Local repos";
@@ -126,6 +127,15 @@ struct Reservation {
 
 fn request_id(command: &Command) -> Option<String> {
     Some(command.meta()?.client_request_id.clone())
+}
+
+/// Whether the host reads the same folder for both, however each path is spelled.
+fn is_same_source(a: &v1::Ref, b: &v1::Ref) -> bool {
+    let identity = |r: &v1::Ref| {
+        let kind = ImportSourceKind::from_ref_kind(&r.kind)?;
+        Some((kind, canonical_source_path(&r.id)?))
+    };
+    a == b || identity(a).is_some_and(|source| identity(b) == Some(source))
 }
 
 /// The transitions of one session's discovery, without its RPCs.
@@ -332,7 +342,7 @@ impl DiscoveryRun {
     pub(super) fn lost_preview(&self, index: usize, source_ref: &v1::Ref) -> Option<Box<Command>> {
         let held = self.reservations[index].as_ref()?;
         let is_same = matches!(&*held.command, Command::PreviewImport(request)
-            if request.source_ref.as_ref() == Some(source_ref));
+            if request.source_ref.as_ref().is_some_and(|held| is_same_source(held, source_ref)));
         (held.answer == PreviewAnswer::Lost && is_same).then(|| held.command.clone())
     }
 
