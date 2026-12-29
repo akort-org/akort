@@ -3144,9 +3144,11 @@ async fn t3_code_snapshot_imports_quiesced_threads_and_inert_mcp_without_touchin
         ("thread:v2-prov".into(), New),
         ("thread:v2-bad".into(), New),
         ("mcp:t3-stdio".into(), New),
-        ("mcp:t3-inline-secret".into(), New),
         ("mcp:t3-http".into(), New),
-        ("mcp:t3-userinfo".into(), New),
+        (
+            "settings:mcp_manual".into(),
+            v1::ImportItemDisposition::Skipped,
+        ),
     ]
     .into_iter()
     .collect();
@@ -3174,15 +3176,12 @@ async fn t3_code_snapshot_imports_quiesced_threads_and_inert_mcp_without_touchin
     assert_eq!(proj_copy.kind, "projects");
     assert!(project(&daemon, &proj_copy.id).is_some());
 
-    // Unsafe MCP transports stay skipped at commit; system-only and streaming-only threads were omitted at preview.
-    for skipped_path in ["mcp:t3-inline-secret", "mcp:t3-userinfo"] {
-        let item = item_by_path(skipped_path);
-        assert_eq!(
-            disposition_of(item),
-            v1::ImportItemDisposition::Skipped,
-            "{skipped_path}"
-        );
-        assert!(item.copy_ref.is_none(), "{skipped_path}");
+    // Servers that are not provably plain are only counted; system-only and streaming-only threads were omitted at preview.
+    let manual = item_by_path("settings:mcp_manual");
+    assert_eq!(disposition_of(manual), v1::ImportItemDisposition::Skipped);
+    assert!(manual.copy_ref.is_none());
+    for unnamed in ["t3-inline-secret", "t3-userinfo"] {
+        assert!(items.iter().all(|item| !item.source_path.contains(unnamed)));
     }
 
     let t_ok_mission = item_by_path("thread:t-ok")

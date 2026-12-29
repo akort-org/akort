@@ -3,7 +3,6 @@
 
 mod agents;
 mod assemble;
-mod config;
 mod fork_db;
 mod graph;
 mod group;
@@ -29,16 +28,13 @@ use std::path::Path;
 
 use rusqlite::{Transaction, TransactionBehavior};
 
-use self::config::extract_t3_config;
 use self::projects::read_projects;
 use self::reader::Reader;
 use self::schema::{Schema, version};
 use self::sqlite::{OpenedSqlite, open_sqlite_readonly, sql_failed};
 use self::threads::read_threads;
 use self::turns::load_one_thread;
-use super::snapshots::{
-    Entry, Loaded, LoadedThreadTurns, MAX_RECORD_BYTES, MigrationPlan, load_bounded,
-};
+use super::snapshots::{LoadedThreadTurns, MigrationPlan};
 use super::source::SourceKind;
 use super::worktree_collapse::collapse_t3_projects;
 use crate::error::{Rejection, invalid};
@@ -75,18 +71,7 @@ pub(super) fn scan(
     opened.verify_unchanged()?;
 
     if is_dir {
-        for config in ["settings.json", "mcp.json"] {
-            if opened
-                .dir
-                .stat(config)
-                .is_some_and(|(kind, _)| kind == Entry::File)
-            {
-                let file = opened.dir.open_file(config)?;
-                if let Loaded::Bytes(bytes) = load_bounded(file, MAX_RECORD_BYTES)? {
-                    extract_t3_config(&bytes, config == "settings.json", &mut plan);
-                }
-            }
-        }
+        settings::read_settings(&opened.dir, &mut plan);
     }
     Ok((plan, version))
 }
