@@ -23,7 +23,9 @@ Website: [akort.dev](https://akort.dev)
 | Path | Role |
 | --- | --- |
 | `proto/akort/v1/` | Canonical Protobuf wire contracts (`Mission`, `Tree`, `Plan`, `Pr`, `Routing`, `Environment`, `Search`, `EventStream`, `PeerMesh`, `Docs`) |
-| `core/proto` | Generated Rust protobuf types and contract smoke tests |
+| `core/proto` | Generated Rust protobuf messages, descriptor, conversions and limits, plus the contract smoke tests |
+| `core/rpc` | Generated tonic clients and servers for those messages |
+| `core/{host-fs,accounts,chat-ux}` | Worktrees, workspace discovery and desktop state files / account names, identity and endpoints / mission titles and chat text rules |
 | `daemon/daemon` | `akortd` binary and the facade over the other `daemon/` and `providers/` crates, plus the daemon integration tests |
 | `daemon/kernel` / `daemon/containment` / `daemon/authz` | SQLite store and migrations, state and IPC / worker sandbox, processes and leases / service-layer authorization |
 | `daemon/{routing,workspace,lanes,import,updater}` | Accounts and model policy, projects and docs index, git lanes and quarantine, session import, signed updates |
