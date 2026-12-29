@@ -21,15 +21,15 @@ use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 use tokio::sync::watch;
 use tokio_stream::Stream;
-use tonic::{Request, Status};
+use tonic::Status;
 
 use super::lane_process::{self, GatePermit, LaneLauncher, ProcLedger, RunCgroup, RunLimits};
 use super::read_auth::{self, ReadAuthorized, ReadRequest};
-use super::{ConnCtx, ProcIdentity, ProcState, Scope, conn_ctx, peer_lane};
+use super::{ConnCtx, ProcIdentity, ProcState, Scope, peer_lane};
 use crate::Io;
 use crate::containment::{ContainmentPolicy, SpawnIo, WorkerSandboxSpec};
-use crate::daemon::AkortDaemon;
 use crate::error::{DaemonError, Rejection, gate_blocked, issue, issue_status, not_found};
+use crate::identity::Actor;
 use crate::mesh::DaemonCore;
 use crate::storage::{Accepted, Decision, Tx};
 use crate::v1;
@@ -226,14 +226,13 @@ fn still_authorized(daemon: &DaemonCore, authorized: &ReadAuthorized) -> Result<
     Ok(())
 }
 
-/// The origin's (or its device's) log tail: proof first, then the fence tuple, then every frame rechecked at emission.
-pub async fn stream_remote_command_logs(
-    daemon: &Arc<AkortDaemon>,
-    request: Request<v1::RemoteCommandLogRequest>,
+/// The origin's (or its device's) log tail, for the authenticated caller `actor` on `ctx`: proof first, then the fence tuple, then every frame rechecked at emission.
+pub async fn stream_logs(
+    daemon: &Arc<DaemonCore>,
+    ctx: &ConnCtx,
+    actor: &Actor,
+    request: v1::RemoteCommandLogRequest,
 ) -> Result<LogStream, Status> {
-    let ctx: ConnCtx = conn_ctx(&request);
-    let actor = super::forward::caller(daemon, &request, &ctx).await?;
-    let request = request.into_inner();
     let proof = request
         .read_proof
         .clone()
@@ -247,7 +246,7 @@ pub async fn stream_remote_command_logs(
         scope: Scope::Logs,
         scope_digest: &scope_digest,
     };
-    let authorized = read_auth::verify_read_proof(daemon, &ctx, &actor, &proof, read).await?;
+    let authorized = read_auth::verify_read_proof(daemon, ctx, actor, &proof, read).await?;
     // A revoke between verification and this subscribe fails the `still_authorized` check below.
     let authz = daemon.mesh().subscribe_authz(&authorized.device_id);
     still_authorized(daemon, &authorized)?;
@@ -271,7 +270,7 @@ pub async fn stream_remote_command_logs(
     }
     let (sender, receiver) = tokio::sync::mpsc::channel(LOG_PAGE);
     let tail = LogTail {
-        daemon: daemon.core().clone(),
+        daemon: daemon.clone(),
         authorized: authorized.clone(),
         appended: appends(&command_id),
         command_id,
@@ -283,7 +282,7 @@ pub async fn stream_remote_command_logs(
             let _ = sender.send(Err(status)).await;
         }
     });
-    Ok(emit(daemon.core().clone(), authorized, authz, receiver))
+    Ok(emit(daemon.clone(), authorized, authz, receiver))
 }
 
 /// The outbound log stream: queued frames are rechecked as they leave, and a revoke drops everything still buffered.
@@ -591,20 +590,13 @@ async fn claim_exec(
         .map_err(issue_status)
 }
 
-/// The executor's RPC: reservation first (a retry replays its receipt), then at most one exec, only for an accepted receipt.
-pub async fn run_remote_command(
-    daemon: &Arc<AkortDaemon>,
-    request: Request<v1::RunRemoteCommandRequest>,
-) -> Result<v1::Receipt, Status> {
-    let ctx = conn_ctx(&request);
-    let origin = ctx
-        .mesh_peer
-        .as_ref()
-        .map(|peer| peer.env_id.clone())
-        .ok_or_else(|| Status::permission_denied("remote commands come only from a mesh peer"))?;
-    let actor = super::forward::caller(daemon, &request, &ctx).await?;
-    let request = request.into_inner();
-    let expected = command_request_id(&origin, &request.command_id);
+/// The checks before the reservation: the request id is bound to `origin`, the mesh peer on the connection, and lanes are ready.
+pub fn check_run(
+    daemon: &DaemonCore,
+    origin: &str,
+    request: &v1::RunRemoteCommandRequest,
+) -> Result<(), Status> {
+    let expected = command_request_id(origin, &request.command_id);
     if request
         .meta
         .as_ref()
@@ -618,7 +610,15 @@ pub async fn run_remote_command(
     if !peer_lane::lanes_ready(daemon) {
         return Err(issue_status(issue(IssueCode::GateBlocked)));
     }
-    let receipt = daemon.submit_from(&actor, &ctx, request.clone()).await?;
+    Ok(())
+}
+
+/// At most one exec, only for an accepted receipt; `receipt` must be the reservation's own answer to `request`.
+pub async fn launch_reserved(
+    daemon: &Arc<DaemonCore>,
+    request: v1::RunRemoteCommandRequest,
+    receipt: v1::Receipt,
+) -> Result<v1::Receipt, Status> {
     if receipt.issue.is_some() || receipt.phase == Some(v1::ReceiptPhase::Rejected as i32) {
         return Ok(receipt);
     }
@@ -1140,10 +1140,13 @@ mod tests {
     use tokio_stream::StreamExt;
 
     use super::*;
+    use crate::daemon::AkortDaemon;
     use crate::daemon::DaemonConfig;
     use crate::mesh::clock::FakeBootClock;
     use crate::mesh::failpoint::Point;
     use crate::mesh::{ChannelBinding, Locality, MeshPeer, PeerPin, Transport};
+    use crate::mesh_rpc::remote_command::run_remote_command;
+    use tonic::Request;
 
     const ORIGIN: &str = "env-a";
     const OTHER: &str = "env-b";

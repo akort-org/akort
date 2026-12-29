@@ -5632,7 +5632,7 @@ mod tests {
         let fx = Fixture::new().await;
         let request = branch_request(&fx.repo, true);
         let route = |request: v1::DispatchBranchRequest| {
-            fx.tx(move |tx| crate::mesh::service::dispatch_branch(tx, &request))
+            fx.tx(move |tx| crate::mesh_rpc::service::dispatch_branch(tx, &request))
         };
         let blocked = |result: Result<_, Rejection>| {
             assert_eq!(

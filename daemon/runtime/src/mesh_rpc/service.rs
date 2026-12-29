@@ -7,10 +7,10 @@ use akort_rpc::v1::peer_mesh_service_server::PeerMeshService;
 use tokio_stream::Stream;
 use tonic::{Request, Response, Status, Streaming};
 
-use super::ConnCtx;
-use super::policy::{Rpc, Verdict};
 use crate::daemon::AkortDaemon;
 use crate::identity::Actor;
+use crate::mesh::policy::{Rpc, Verdict};
+use crate::mesh::{ConnCtx, dispatch, pairing, peer_lane, peer_router};
 use crate::server::AkortService;
 use crate::storage::{Accepted, Decision, Tx};
 use crate::v1;
@@ -21,7 +21,7 @@ pub async fn create_pairing_offer(
     ctx: &ConnCtx,
     request: v1::CreatePairingOfferRequest,
 ) -> Result<v1::CreatePairingOfferResponse, Status> {
-    super::pairing::create_offer(daemon, actor, ctx, request).await
+    pairing::create_offer(daemon, actor, ctx, request).await
 }
 
 pub async fn pair_start(
@@ -29,7 +29,7 @@ pub async fn pair_start(
     ctx: &ConnCtx,
     request: v1::PairStartRequest,
 ) -> Result<v1::PairStartResponse, Status> {
-    super::pairing::pair_start(daemon, ctx, request).await
+    pairing::pair_start(daemon, ctx, request).await
 }
 
 pub async fn pair_finish(
@@ -37,7 +37,7 @@ pub async fn pair_finish(
     ctx: &ConnCtx,
     request: v1::PairFinishRequest,
 ) -> Result<v1::PairFinishResponse, Status> {
-    super::pairing::pair_finish(daemon, ctx, request).await
+    pairing::pair_finish(daemon, ctx, request).await
 }
 
 pub async fn get_host_pins(
@@ -45,7 +45,7 @@ pub async fn get_host_pins(
     ctx: &ConnCtx,
     request: v1::GetHostPinsRequest,
 ) -> Result<v1::GetHostPinsResponse, Status> {
-    super::pairing::get_host_pins(daemon, ctx, request).await
+    pairing::get_host_pins(daemon, ctx, request).await
 }
 
 pub async fn issue_read_challenge(
@@ -55,7 +55,7 @@ pub async fn issue_read_challenge(
     _verdict: Verdict,
     request: v1::IssueReadChallengeRequest,
 ) -> Result<v1::IssueReadChallengeResponse, Status> {
-    super::peer_router::issue_read_challenge(daemon, actor, ctx, request).await
+    peer_router::issue_read_challenge(daemon, actor, ctx, request).await
 }
 
 /// Inbox first, then payload effects; the receipt reaches the sender only after they apply.
@@ -65,13 +65,13 @@ pub async fn deliver_peer_message(
     ctx: &ConnCtx,
     request: v1::DeliverPeerMessageRequest,
 ) -> Result<v1::Receipt, Status> {
-    super::peer_router::receive_peer_message(daemon, actor, ctx, request).await
+    super::peer_message::receive_peer_message(daemon, actor, ctx, request).await
 }
 
 /// The `DispatchBranchRequest` ledger route: readiness, cap, worktree, both S8 guards and the `staging`
 /// row; the origin dispatcher drives it from there.
 pub(crate) fn dispatch_branch(tx: &mut Tx, request: &v1::DispatchBranchRequest) -> Decision {
-    let begun = super::dispatch::route_dispatch_branch(tx, request)?;
+    let begun = dispatch::route_dispatch_branch(tx, request)?;
     let result = v1::Ref {
         kind: "remote_dispatches".into(),
         id: begun.dispatch_id,
@@ -227,13 +227,13 @@ peer_mesh_service! {
         stream_remote_command_logs(v1::RemoteCommandLogRequest) -> LogStream => StreamRemoteCommandLogs, super::remote_command::stream_remote_command_logs;
         negotiate_bundle_refs(v1::NegotiateBundleRefsRequest) -> v1::NegotiateBundleRefsResponse => NegotiateBundleRefs, dispatch_rpc::negotiate;
         stream_git_bundle(Streaming<v1::BundleChunk>) -> v1::BundleReceipt => StreamGitBundle, dispatch_rpc::stream_git_bundle;
-        return_lane_bundle(Streaming<v1::BundleChunk>) -> v1::BundleReceipt => ReturnLaneBundle, super::dispatch::return_lane_bundle_rpc;
+        return_lane_bundle(Streaming<v1::BundleChunk>) -> v1::BundleReceipt => ReturnLaneBundle, dispatch::return_lane_bundle_rpc;
         cancel_dispatch(v1::CancelDispatchRequest) -> v1::Receipt => CancelDispatch, dispatch_rpc::cancel;
         force_fence_dispatch(v1::ForceFenceDispatchRequest) -> v1::Receipt => ForceFenceDispatch, dispatch_rpc::force_fence;
-        start_remote_lane(v1::StartRemoteLaneRequest) -> v1::Receipt => StartRemoteLane, super::peer_lane::start_remote_lane_rpc;
-        renew_dispatch_lease(v1::RenewDispatchLeaseRequest) -> v1::Receipt => RenewDispatchLease, super::peer_lane::renew_dispatch_lease_rpc;
+        start_remote_lane(v1::StartRemoteLaneRequest) -> v1::Receipt => StartRemoteLane, peer_lane::start_remote_lane_rpc;
+        renew_dispatch_lease(v1::RenewDispatchLeaseRequest) -> v1::Receipt => RenewDispatchLease, peer_lane::renew_dispatch_lease_rpc;
         forward_signed_command(v1::ForwardedCommandEnvelope) -> v1::Receipt => ForwardSignedCommand, super::forward::forward_signed_command;
-        forward_signed_read(v1::ForwardSignedReadRequest) -> v1::ForwardSignedReadResponse => ForwardSignedRead, super::peer_router::forward_signed_read;
+        forward_signed_read(v1::ForwardSignedReadRequest) -> v1::ForwardSignedReadResponse => ForwardSignedRead, super::signed_read::forward_signed_read;
         push_credential_lease(v1::PushCredentialLeaseRequest) -> v1::Receipt => PushCredentialLease, credential_rpc::push_lease;
         request_access_token(v1::RequestAccessTokenRequest) -> v1::RequestAccessTokenResponse => RequestAccessToken, credential_rpc::request_access_token;
         revoke_token_lease(v1::RevokeTokenLeaseRequest) -> v1::Receipt => RevokeTokenLease, credential_rpc::revoke_lease;

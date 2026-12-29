@@ -16,10 +16,7 @@ use super::dialer::{self, DialTarget, Route, RouteKind};
 use super::read_auth::{
     self, CacheRow, GatewayRead, GatewayReadRequest, ReadAuthorized, ReadRequest,
 };
-use super::{
-    ConnCtx, MeshPeer, MeshRuntime, PEER_DEVICE_PREFIX, Scope, conn_ctx, credentials, pairing,
-};
-use crate::daemon::AkortDaemon;
+use super::{ConnCtx, MeshPeer, MeshRuntime, PEER_DEVICE_PREFIX, Scope, credentials, pairing};
 use crate::error::DaemonError;
 use crate::identity::Actor;
 use crate::mesh::DaemonCore;
@@ -777,18 +774,16 @@ pub fn peer_client_request_id(envelope: &v1::PeerEnvelope) -> String {
         .to_string()
 }
 
-/// Receiver: the deduped inbox row commits pending; effects run until it is marked completed, so a crash heals on retry.
-pub async fn receive_peer_message(
-    daemon: &Arc<AkortDaemon>,
-    actor: &Actor,
-    ctx: &ConnCtx,
-    request: v1::DeliverPeerMessageRequest,
+/// Applies an accepted inbox row, then completes it; `receipt` must be the inbox command's own answer to `request`.
+pub async fn settle_delivered(
+    daemon: &Arc<DaemonCore>,
+    request: &v1::DeliverPeerMessageRequest,
+    receipt: v1::Receipt,
 ) -> Result<v1::Receipt, Status> {
-    let receipt = daemon.submit_from(actor, ctx, request.clone()).await?;
     if receipt.phase() != v1::ReceiptPhase::Accepted {
         return Ok(receipt);
     }
-    apply_peer_payload(daemon, &request).await?;
+    apply_peer_payload(daemon, request).await?;
     let (origin, message_id) = (request.origin_id.clone(), request.message_id.clone());
     daemon
         .host(move |tx| {
@@ -862,25 +857,8 @@ pub async fn issue_read_challenge(
 pub const PEER_PAYLOAD_KIND: &str = "peer_payload";
 pub const GET_RECEIPT_METHOD: &str = "/akort.v1.MissionService/GetReceipt";
 
-/// `ForwardSignedRead`: a live pinned peer is the relaying gateway (destination hop); anyone else is ingress.
-pub async fn forward_signed_read(
-    daemon: &Arc<AkortDaemon>,
-    request: tonic::Request<v1::ForwardSignedReadRequest>,
-) -> Result<v1::ForwardSignedReadResponse, Status> {
-    let ctx = conn_ctx(&request);
-    if let Some(peer) = ctx
-        .mesh_peer
-        .as_ref()
-        .filter(|peer| daemon.mesh().is_live_peer(peer))
-    {
-        let relay = Actor::device(peer.device_id(), peer.device_id());
-        return destination_read(daemon, &ctx, &relay, request.into_inner()).await;
-    }
-    let actor = super::forward::caller(daemon, &request, &ctx).await?;
-    gateway_read(daemon, &ctx, &actor, request.into_inner()).await
-}
-
-async fn gateway_read(
+/// Gateway half of `ForwardSignedRead`; `actor` must be the authenticated caller on `ctx`.
+pub async fn gateway_read(
     daemon: &Arc<DaemonCore>,
     ctx: &ConnCtx,
     actor: &Actor,
@@ -934,12 +912,17 @@ async fn gateway_read(
     Ok(response)
 }
 
-async fn destination_read(
-    daemon: &Arc<AkortDaemon>,
+/// Destination half of `ForwardSignedRead`; `relay` must be the live pinned peer on `ctx`, and `get_receipt` runs only as the proof's verified actor.
+pub async fn destination_read<F>(
+    daemon: &Arc<DaemonCore>,
     ctx: &ConnCtx,
     relay: &Actor,
     request: v1::ForwardSignedReadRequest,
-) -> Result<v1::ForwardSignedReadResponse, Status> {
+    get_receipt: impl FnOnce(Actor, v1::ReceiptQuery) -> F,
+) -> Result<v1::ForwardSignedReadResponse, Status>
+where
+    F: Future<Output = Result<v1::ReceiptLookup, Status>>,
+{
     let proof = request
         .read_proof
         .as_ref()
@@ -954,10 +937,10 @@ async fn destination_read(
     };
     let authorized = read_auth::verify_read_proof(daemon, ctx, relay, proof, read).await?;
     let response_payload = execute_read(
-        daemon,
         &authorized,
         &request.service_method,
         &request.request_payload,
+        get_receipt,
     )
     .await?;
     let keys = daemon
@@ -988,12 +971,15 @@ fn read_scope(service_method: &str, payload: &[u8]) -> Result<[u8; 32], Status> 
 }
 
 /// The forwardable read surface: each arm runs as exactly the proof's device and principal.
-async fn execute_read(
-    daemon: &Arc<AkortDaemon>,
+async fn execute_read<F>(
     authorized: &ReadAuthorized,
     service_method: &str,
     payload: &[u8],
-) -> Result<Vec<u8>, Status> {
+    get_receipt: impl FnOnce(Actor, v1::ReceiptQuery) -> F,
+) -> Result<Vec<u8>, Status>
+where
+    F: Future<Output = Result<v1::ReceiptLookup, Status>>,
+{
     let actor = Actor::device(
         authorized.principal_id.clone(),
         authorized.device_id.clone(),
@@ -1002,7 +988,7 @@ async fn execute_read(
         GET_RECEIPT_METHOD => {
             let query = v1::ReceiptQuery::decode(payload)
                 .map_err(|_| Status::invalid_argument("malformed ReceiptQuery"))?;
-            Ok(daemon.get_receipt(&actor, query).await?.encode_to_vec())
+            Ok(get_receipt(actor, query).await?.encode_to_vec())
         }
         _ => Err(Status::permission_denied("read is not forwardable")),
     }
@@ -1017,10 +1003,11 @@ mod tests {
     use tokio::net::TcpListener;
 
     use super::*;
+    use crate::daemon::AkortDaemon;
     use crate::daemon::DaemonConfig;
     use crate::mesh::host_keys::HostKeys;
     use crate::mesh::transport::tests::{FixedSpki, pin};
-    use crate::mesh::transport::{self, accept_connection, acceptor};
+    use crate::mesh::transport::{accept_connection, acceptor};
     use crate::mesh::{MeshEffect, MeshHost, PeerPin, clock, pin_peer};
 
     fn runtime_with_keys() -> MeshHost {
@@ -1287,7 +1274,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("addr");
         let daemon = daemon.clone();
-        tokio::spawn(transport::serve_tls_listener_with_shutdown(
+        tokio::spawn(crate::mesh_rpc::serve::serve_tls_listener_with_shutdown(
             daemon,
             listener,
             std::future::pending(),
@@ -1986,10 +1973,10 @@ mod tests {
             authz_epoch: 0,
         };
         let err = execute_read(
-            &b,
             &authorized,
             "/akort.v1.MissionService/ListMissions",
             &[],
+            |_, _| async { unreachable!("a refused method reads no receipt") },
         )
         .await
         .unwrap_err();
@@ -2889,13 +2876,13 @@ mod tests {
         TempDir,
         Arc<AkortDaemon>,
         Arc<AkortDaemon>,
-        super::super::coord_tunnel::test_support::RelayPair,
+        crate::mesh_rpc::coord_test_support::RelayPair,
     ) {
         let (dir_a, dir_b) = (TempDir::new(), TempDir::new());
         let (a, b) = (open(&dir_a, "env-a"), open(&dir_b, "env-b"));
         link(&a, &b, None).await;
         link(&b, &a, None).await;
-        let relay = super::super::coord_tunnel::test_support::relay_pair(&a, &b)
+        let relay = crate::mesh_rpc::coord_test_support::relay_pair(&a, &b)
             .await
             .expect("relay pair");
         (dir_a, dir_b, a, b, relay)

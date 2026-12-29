@@ -1538,7 +1538,7 @@ mod tests {
         let genesis = host.record().await;
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("addr");
-        tokio::spawn(crate::mesh::transport::serve_tls_listener_with_shutdown(
+        tokio::spawn(crate::mesh_rpc::serve::serve_tls_listener_with_shutdown(
             host.daemon.clone(),
             listener,
             std::future::pending(),

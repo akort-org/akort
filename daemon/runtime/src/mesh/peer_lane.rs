@@ -6669,7 +6669,7 @@ mod tests {
         });
         command.extensions_mut().insert(peer_ctx(ORIGIN));
         let admitted =
-            super::super::remote_command::run_remote_command(&lanes.daemon, command).await;
+            crate::mesh_rpc::remote_command::run_remote_command(&lanes.daemon, command).await;
         assert!(
             admitted.as_ref().is_ok_and(|receipt| {
                 receipt.issue.as_ref().and_then(|issue| issue.code)

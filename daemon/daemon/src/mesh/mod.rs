@@ -59,12 +59,13 @@ pub mod coord_tunnel {
         HyperHttp, META_DELIVERY_CURSOR, META_ENROLL_ISSUED_AT_MS, META_ENROLLED_AT_MS,
         META_OPERATOR_PUB, PushCommand, PushPlatform, RelayDialer, RevocationReport,
         TunnelConnector, TunnelLink, WakeKind, WakePrivacy, WssConnector, client_tls,
-        dial_peer_via_relay, seal_rendezvous_offer, start, start_with, tunnel_url, webpki_roots,
+        dial_peer_via_relay, seal_rendezvous_offer, tunnel_url, webpki_roots,
     };
+    pub use akort_daemon_runtime::mesh_rpc::coord::{start, start_with};
 
     #[cfg(feature = "mesh-test-hooks")]
     pub mod test_support {
-        pub use akort_daemon_runtime::mesh::coord_tunnel::test_support::{
+        pub use akort_daemon_runtime::mesh_rpc::coord_test_support::{
             NullHttp, RELAY_URL, RelayPair, relay_pair,
         };
     }
@@ -108,9 +109,11 @@ pub mod dispatch {
 
 pub mod forward {
     pub use akort_daemon_runtime::mesh::forward::{
-        MAX_PAYLOAD_BYTES, MAX_TTL_MS, WAVE4_COMMAND_FORWARDING, check_destination,
-        check_gateway_ingress, forward_signed_command, gateway_ingress_check, method_path,
-        relay_to_destination,
+        MAX_PAYLOAD_BYTES, MAX_TTL_MS, check_destination, check_gateway_ingress,
+        gateway_ingress_check, relay_to_destination,
+    };
+    pub use akort_daemon_runtime::mesh_rpc::forward::{
+        WAVE4_COMMAND_FORWARDING, forward_signed_command, method_path,
     };
 }
 
@@ -151,10 +154,11 @@ pub mod peer_router {
     pub use akort_daemon_runtime::mesh::peer_router::{
         BOOTSTRAP_BACKOFF_BASE_MS, BOOTSTRAP_BACKOFF_MAX_MS, GET_RECEIPT_METHOD,
         MAX_MESSAGE_ID_LEN, PEER_PAYLOAD_KIND, PeerConnectedHook, PeerRouter, PeerSession,
-        dial_target, forward_signed_read, issue_read_challenge, on_peer_connected, peer_client,
-        peer_client_request_id, peer_session, receive_peer_message, relay_forward,
-        send_peer_message,
+        dial_target, issue_read_challenge, on_peer_connected, peer_client, peer_client_request_id,
+        peer_session, relay_forward, send_peer_message,
     };
+    pub use akort_daemon_runtime::mesh_rpc::peer_message::receive_peer_message;
+    pub use akort_daemon_runtime::mesh_rpc::signed_read::forward_signed_read;
 }
 
 pub mod policy {
@@ -195,12 +199,15 @@ pub mod remote_command {
         CommandReconcile, LOGS_METHOD, LogStream, MAX_ATTACHED_COMMANDS, STATE_EXEC_RESERVED,
         STATE_EXEC_UNCERTAIN, STATE_EXITED, STATE_FAILED, STATE_RUNNING, boot_reconcile,
         command_request_id, drain_attached, forget, has_unproven, logs_request_sha256,
-        notify_appended, recover_uncertain, run_remote_command, stream_remote_command_logs,
+        notify_appended, recover_uncertain,
+    };
+    pub use akort_daemon_runtime::mesh_rpc::remote_command::{
+        run_remote_command, stream_remote_command_logs,
     };
 }
 
 pub mod service {
-    pub use akort_daemon_runtime::mesh::service::{
+    pub use akort_daemon_runtime::mesh_rpc::service::{
         create_pairing_offer, deliver_peer_message, get_host_pins, issue_read_challenge,
         pair_finish, pair_start,
     };
@@ -211,7 +218,10 @@ pub mod transport {
         ALPN_H2, ALPN_MESH, HANDSHAKE_TIMEOUT, IkAdmission, ListenerConfig, MeshConnectInfo,
         MeshIo, MeshKeepalive, accept_connection, acceptor, admit, admit_ik, bind_ik,
         check_listener, mesh_endpoint, mesh_endpoint_with, mesh_server, mesh_server_with,
-        precheck_ik, serve, serve_tls_listener_with_shutdown, serve_with_shutdown,
+        precheck_ik,
+    };
+    pub use akort_daemon_runtime::mesh_rpc::serve::{
+        serve, serve_tls_listener_with_shutdown, serve_with_shutdown,
     };
 }
 

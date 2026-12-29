@@ -21,8 +21,8 @@ use super::host_keys::HostKeys;
 use super::{
     ChannelBinding, ConnCtx, Locality, MeshHost, MeshRuntime, Transport, connection_actor,
 };
-use crate::daemon::AkortDaemon;
 use crate::error::DaemonError;
+use crate::mesh::DaemonCore;
 pub use crate::mesh::MeshConnectInfo;
 
 pub const ALPN_MESH: &[u8] = tls::ALPN_MESH;
@@ -88,28 +88,10 @@ pub fn check_listener(config: &ListenerConfig) -> Result<(), DaemonError> {
     }
 }
 
-/// Accepts connections until shutdown, building one `ConnCtx` per connection.
-pub async fn serve(daemon: Arc<AkortDaemon>, config: ListenerConfig) -> Result<(), DaemonError> {
-    serve_with_shutdown(daemon, config, std::future::pending()).await
-}
-
-pub async fn serve_with_shutdown(
-    daemon: Arc<AkortDaemon>,
-    config: ListenerConfig,
-    shutdown: impl Future<Output = ()> + Send,
-) -> Result<(), DaemonError> {
-    check_listener(&config)?;
-    let listener = TcpListener::bind(config.addr).await?;
-    if config.tls {
-        serve_tls_listener_with_shutdown(daemon, listener, shutdown).await
-    } else {
-        crate::server::serve_with_shutdown(listener, daemon, shutdown).await
-    }
-}
-
-/// Serves pinned TLS on a bound listener: ALPN `h2` gets an exporter binding, `akort-mesh/1` runs IK first.
-pub async fn serve_tls_listener_with_shutdown(
-    daemon: Arc<AkortDaemon>,
+/// Serves `router` over pinned TLS on a bound listener: ALPN `h2` gets an exporter binding, `akort-mesh/1` runs IK first.
+pub async fn serve_tls_router(
+    daemon: &Arc<DaemonCore>,
+    router: tonic::transport::server::Router,
     listener: TcpListener,
     shutdown: impl Future<Output = ()> + Send,
 ) -> Result<(), DaemonError> {
@@ -117,7 +99,7 @@ pub async fn serve_tls_listener_with_shutdown(
     live.current(daemon.mesh())?;
     let (tx, rx) = mpsc::channel::<Result<MeshIo, io::Error>>(64);
     let accept = tokio::spawn(accept_loop(listener, live, daemon.mesh().clone(), tx));
-    let served = crate::router_with(mesh_server(), daemon)
+    let served = router
         .serve_with_incoming_shutdown(ReceiverStream::new(rx), shutdown)
         .await;
     accept.abort();
@@ -483,7 +465,9 @@ pub(crate) mod tests {
     use tokio_rustls::TlsConnector;
 
     use super::*;
+    use crate::daemon::AkortDaemon;
     use crate::mesh::{MeshEffect, PeerPin, clock};
+    use crate::mesh_rpc::serve::serve_tls_listener_with_shutdown;
 
     #[derive(Debug)]
     pub(crate) struct FixedSpki(pub [u8; 32]);

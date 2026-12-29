@@ -5,9 +5,8 @@ use tokio_stream::StreamExt;
 
 use super::*;
 use crate::daemon::test_support::{TempDir, clock, open};
-use crate::mesh::{
-    ChannelBinding, ConnCtx, Locality, MeshPeer, PeerPin, Transport, forward, peer_router, pin_peer,
-};
+use crate::mesh::{ChannelBinding, ConnCtx, Locality, MeshPeer, PeerPin, Transport, pin_peer};
+use crate::mesh_rpc::{forward, signed_read};
 
 const ATTACH_PATH: &str = "/akort.v1.DesktopService/AttachDesktop";
 const SECOND: Duration = Duration::from_secs(1);
@@ -394,7 +393,7 @@ async fn neither_forwarding_entry_point_carries_the_attach() {
         ..Default::default()
     });
     read.extensions_mut().insert(relayed);
-    let refused = peer_router::forward_signed_read(&daemon, read)
+    let refused = signed_read::forward_signed_read(&daemon, read)
         .await
         .expect_err("not a read");
     assert_eq!(refused.code(), tonic::Code::PermissionDenied);

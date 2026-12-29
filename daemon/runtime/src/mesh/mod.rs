@@ -25,7 +25,6 @@ pub mod promotion;
 pub mod read_auth;
 pub mod refresh;
 pub mod remote_command;
-pub mod service;
 pub mod transport;
 
 #[cfg(test)]

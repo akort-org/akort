@@ -11,6 +11,7 @@ mod host;
 #[doc(hidden)]
 pub mod internal;
 pub mod mesh;
+pub mod mesh_rpc;
 pub mod plan_engine;
 #[doc(hidden)]
 pub mod retention;
