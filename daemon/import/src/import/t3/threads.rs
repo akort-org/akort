@@ -32,6 +32,9 @@ const UNCOUNTED: u32 = MAX_COUNTED_ROWS as u32 + 1;
 
 /// The count for an item text; past the counting limit it says so and is no exact number.
 pub(in crate::import) fn messages_text(count: u32) -> String {
+    if count == 1 {
+        return "1 message".to_owned();
+    }
     format!("{} messages", shown_count(count))
 }
 

@@ -168,7 +168,7 @@ fn twenty_thousand_threads_and_three_hundred_subagents_preview_in_time() {
     assert_eq!(plan.threads.len(), 250);
     assert_eq!(
         plan.threads[0].detail,
-        "1 messages · 300 agents (200 imported) · claude"
+        "1 message · 300 agents (200 imported) · claude"
     );
     assert_eq!(tree.agents.len(), 200);
     assert!(preview.as_secs() < 5, "{preview:?}");

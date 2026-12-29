@@ -85,7 +85,7 @@ fn an_unreadable_fork_and_a_bare_database_file_leave_a_marker() {
         assert!(marker.skipped);
         let plan = scanned.migration.unwrap();
         assert_eq!(plan.item_meta[&marker.source_path].title, FORK_TITLE);
-        assert_eq!(plan.threads[0].detail, "claude · 1 messages");
+        assert_eq!(plan.threads[0].detail, "claude · 1 message");
     }
     fs::remove_dir_all(source.root.join("fork")).unwrap();
     let (scanned, log) = logged(|| source.scan().unwrap());
@@ -126,7 +126,7 @@ fn a_plan_over_the_read_limit_says_that_its_findings_were_not_read() {
     source.fork.execute_batch("COMMIT").unwrap();
     with_tx(|tx| {
         let (imported, log) = logged(|| source.import(tx, &[]));
-        let detail = "1 messages · plan 1001 nodes (0 imported) · findings not read · claude";
+        let detail = "1 message · plan 1001 nodes (0 imported) · findings not read · claude";
         assert_eq!(imported.details("r"), (detail, detail));
         assert!(log.contains("umcode_findings_unread"), "{log}");
         assert!(log.contains("umcode_plan_damaged"), "{log}");
@@ -155,7 +155,7 @@ fn an_unreadable_subagent_table_is_shown_and_the_thread_keeps_its_messages() {
         source.main.execute_batch(damage).unwrap();
         with_tx(|tx| {
             let (imported, log) = logged(|| source.import(tx, &[]));
-            let detail = "1 messages · agents not read · claude";
+            let detail = "1 message · agents not read · claude";
             assert_eq!(imported.details("r"), (detail, detail));
             let warned = format!("reason=\"{reason}\" query=\"thread_subagents\"");
             assert!(log.contains(&warned), "{warned}: {log}");
@@ -187,9 +187,9 @@ fn a_tree_keeps_the_worktree_text_a_thread_without_one_shows() {
     source.agent("tree", "tree", "a", "completed");
     with_tx(|tx| {
         let imported = source.import(tx, &[]);
-        let plain = format!("claude · 1 messages · {lost}");
+        let plain = format!("claude · 1 message · {lost}");
         assert_eq!(imported.details("plain"), (plain.as_str(), plain.as_str()));
-        let tree = format!("1 messages · 1 agent · {lost} · claude");
+        let tree = format!("1 message · 1 agent · {lost} · claude");
         assert_eq!(imported.details("tree"), (tree.as_str(), tree.as_str()));
     });
 }
@@ -210,8 +210,11 @@ fn a_proposed_plan_alone_is_listed_and_imported() {
             titles(&imported.previewed, "thread"),
             ["Title empty", "Title talk"]
         );
-        for (id, messages, before, plan) in [("empty", 0, 0, "Plan E"), ("talk", 1, 1, "Plan T")] {
-            let detail = format!("{messages} messages · proposed plan · claude");
+        for (id, messages, before, plan) in [
+            ("empty", "0 messages", 0, "Plan E"),
+            ("talk", "1 message", 1, "Plan T"),
+        ] {
+            let detail = format!("{messages} · proposed plan · claude");
             assert_eq!(imported.details(id), (detail.as_str(), detail.as_str()));
             let texts = root_texts(tx, &format!("Title {id}"));
             assert_eq!((texts.len(), texts[before].as_str()), (before + 2, plan));
@@ -235,11 +238,11 @@ fn a_skipped_content_notice_is_imported_and_never_counted_as_a_message() {
     source.agent("tree", "tree", "a", "completed");
     with_tx(|tx| {
         let imported = source.import(tx, &[]);
-        let plain = "claude · 1 messages";
+        let plain = "claude · 1 message";
         assert_eq!(imported.details("plain"), (plain, plain));
         assert_eq!(root_texts(tx, "Title plain"), [NOTICE]);
         let (previewed, committed) = imported.details("tree");
-        assert_eq!(previewed, "1 messages · 1 agent · claude");
+        assert_eq!(previewed, "1 message · 1 agent · claude");
         assert_eq!(committed, "0 messages · 1 agent · claude");
         assert_eq!(root_texts(tx, "Title tree")[0], NOTICE);
     });

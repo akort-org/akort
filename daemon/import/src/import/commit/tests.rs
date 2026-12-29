@@ -143,7 +143,7 @@ fn a_tree_is_written_once_in_scope_order() {
         assert_eq!(item.message_count, Some(1));
         assert_eq!(
             item.detail(),
-            "1 messages · 5 agents (3 imported) · plan 2 nodes · 3 todos · 2 PRs · \
+            "1 message · 5 agents (3 imported) · plan 2 nodes · 3 todos · 2 PRs · \
              1 side chat not imported · claude · opus"
         );
     });
