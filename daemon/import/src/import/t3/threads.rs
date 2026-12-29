@@ -15,6 +15,7 @@ use self::sql::{V2_THREADS, warn_capped};
 use super::provider::resolve_provider_info;
 use super::reader::{Query, Reader, id_sql, id_too_long_sql, messages_unreadable};
 use super::schema::Schema;
+use super::turns::{MAX_HIDDEN_ROWS, visible_sql};
 use crate::error::Rejection;
 use crate::import::snapshots::{
     MAX_DETAIL_BYTES, MAX_IMPORT_THREADS, MAX_TITLE_BYTES, MigrationThread, clip_clean, scrub_title,
@@ -75,18 +76,21 @@ pub(super) fn count_thread_messages(
             continue;
         }
         if schema.has(table, "role") {
-            let stream_filter = if schema.has(table, stream_col) {
-                format!(" AND COALESCE(\"{stream_col}\", 0) = 0")
-            } else {
-                String::new()
-            };
             let sql = format!(
-                "SELECT 1 FROM \"{table}\" WHERE thread_id = ?1 AND lower(role) IN ('user', 'assistant'){stream_filter} LIMIT 1"
+                "SELECT {} {from} LIMIT {}",
+                visible_sql(schema, table, stream_col),
+                MAX_HIDDEN_ROWS + 1
             );
-            let visible = reader
-                .content_one(Query { name, sql: &sql }, &[&thread_id], |_| Ok(()))
+            let (mut hidden, mut visible) = (0, false);
+            reader
+                .content_until(Query { name, sql: &sql }, &[&thread_id], |row| {
+                    visible = row.get(0)?;
+                    hidden += usize::from(!visible);
+                    Ok(!visible)
+                })
                 .map_err(messages_unreadable)?;
-            if visible.is_none() {
+            // With more hidden rows than that, the loader stops too and writes a note.
+            if !visible && hidden <= MAX_HIDDEN_ROWS {
                 continue;
             }
         }

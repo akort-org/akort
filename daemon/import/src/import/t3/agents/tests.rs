@@ -8,6 +8,7 @@ use crate::import::snapshots::MAX_RECORD_BYTES;
 use crate::import::t3::raw::Relation;
 use crate::import::t3::roles::RoleSource;
 use crate::import::t3::tests::logs::logged;
+use crate::import::t3::turns::message_sources;
 use crate::import::test_support::{UMCODE_FORK_SQL, UMCODE_MAIN_SQL};
 use crate::import::umcode::{AgentSlot, LoadedTree, SYSTEM_ROLE};
 
@@ -196,7 +197,7 @@ fn message_reads_use_the_thread_index_without_a_sort_and_stay_off_the_budget() {
     assert_eq!(sources.len(), indexes.len());
     for (source, index) in sources.iter().zip(indexes) {
         let counted = format!("SELECT 1 {}", source.from);
-        for sql in [&counted, &source.newest] {
+        for (sql, covering) in [(&counted, true), (&source.newest, false)] {
             let mut plan = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
             let args = [&"child" as &dyn rusqlite::ToSql, &3];
             let details: Vec<String> = plan
@@ -205,7 +206,10 @@ fn message_reads_use_the_thread_index_without_a_sort_and_stay_off_the_budget() {
                 .collect::<Result<_, _>>()
                 .unwrap();
             assert_eq!(details.len(), 1, "{details:?}");
-            assert!(details[0].starts_with("SEARCH") && details[0].contains(index));
+            assert!(details[0].starts_with("SEARCH"), "{details:?}");
+            // Any index on the thread id can count; only this one gives the order.
+            assert!(covering || details[0].contains(index), "{details:?}");
+            assert_eq!(details[0].contains("COVERING INDEX"), covering);
         }
     }
 
@@ -250,6 +254,26 @@ fn an_uncounted_rest_is_never_given_as_an_exact_number() {
         SELECT i, 'child', 'user', 'q', 0, '1', '1' FROM n").unwrap();
     let agent = load(&conn, Some(thread("child")), None, ROOMY);
     assert!(note_of(&agent).ends_with("More than 9960 earlier messages not imported."));
+}
+
+#[test]
+fn a_child_with_only_hidden_messages_past_the_window_says_that_some_were_left_out() {
+    for (count, note) in [
+        (1_000, None),
+        (1_001, Some("1 earlier message not imported.")),
+    ] {
+        let conn = db();
+        for n in 0..count {
+            add_message(&conn, &format!("m{n:04}"), "1", "system", false, "x");
+        }
+        let agent = load(&conn, Some(thread("child")), None, ROOMY);
+        assert_eq!(agent.turns.len(), 1);
+        let text = note_of(&agent);
+        match note {
+            Some(note) => assert!(text.ends_with(note), "{text}"),
+            None => assert!(!text.contains("earlier"), "{text}"),
+        }
+    }
 }
 
 #[test]
