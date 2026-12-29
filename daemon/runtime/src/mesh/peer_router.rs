@@ -19,9 +19,9 @@ use super::read_auth::{
 use super::{
     ConnCtx, MeshPeer, MeshRuntime, PEER_DEVICE_PREFIX, Scope, conn_ctx, credentials, pairing,
 };
-use crate::daemon::Actor;
 use crate::daemon::AkortDaemon;
 use crate::error::DaemonError;
+use crate::identity::Actor;
 use crate::v1;
 use sha2::Digest;
 
@@ -790,7 +790,9 @@ pub async fn receive_peer_message(
     apply_peer_payload(daemon, &request).await?;
     let (origin, message_id) = (request.origin_id.clone(), request.message_id.clone());
     daemon
-        .host(move |tx| crate::remote::complete_peer_message(tx, &origin, &message_id).map(drop))
+        .host(move |tx| {
+            super::peer_envelope::complete_peer_message(tx, &origin, &message_id).map(drop)
+        })
         .await?
         .map_err(crate::error::issue_status)?;
     Ok(v1::Receipt {

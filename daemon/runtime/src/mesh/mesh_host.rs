@@ -3,17 +3,12 @@ use std::sync::Arc;
 use parking_lot::RwLock;
 use tonic::Status;
 
-use crate::daemon::Actor;
 use crate::error::DaemonError;
+use crate::identity::Actor;
 use crate::mesh::{
     BootClock, ConnCtx, MeshRuntime, Transport, clock, coord_tunnel, credentials, host_keys,
     pairing, peer_lane, peer_router,
 };
-
-/// The connection context of a request: the transport-inserted extension, else derived from the socket.
-pub fn conn_ctx<T>(request: &tonic::Request<T>) -> ConnCtx {
-    crate::server::conn_ctx(request)
-}
 
 struct Slots {
     host_keys: RwLock<Option<Arc<host_keys::HostKeys>>>,

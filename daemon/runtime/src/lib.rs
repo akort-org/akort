@@ -27,8 +27,8 @@ use akort_daemon_containment::{containment, process};
 #[cfg(any(test, feature = "test-support"))]
 use akort_daemon_kernel::test_support;
 use akort_daemon_kernel::{
-    clock, error, event_scope, failpoint_async, file_lock, identity, paging, session, staging,
-    state, storage, telemetry, transcript,
+    clock, error, event_scope, failpoint_async, file_lock, identity, ledger, paging, session,
+    staging, state, storage, telemetry, transcript,
 };
 #[cfg(test)]
 use akort_daemon_kernel::{tokens, transcript_work};
@@ -110,7 +110,7 @@ mod projects {
     pub(crate) use akort_daemon_workspace::projects::*;
 }
 mod remote {
-    pub(crate) use crate::bound::remote::{deliver_peer_message, revoke_device};
+    pub(crate) use crate::bound::remote::deliver_peer_message;
     pub(crate) use akort_daemon_mission::remote::*;
 }
 mod updater {

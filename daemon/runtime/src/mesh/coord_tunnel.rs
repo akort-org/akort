@@ -1180,7 +1180,7 @@ impl<H: CoordHttp> Core<H> {
                 return Ok(false);
             }
             if tx.get::<v1::Device>(&envelope.device_id).is_some() {
-                crate::remote::revoke_device(
+                super::devices::revoke_device(
                     tx,
                     &v1::RevokeDeviceRequest {
                         meta: None,

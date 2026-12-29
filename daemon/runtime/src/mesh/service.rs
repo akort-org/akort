@@ -9,7 +9,8 @@ use tonic::{Request, Response, Status, Streaming};
 
 use super::ConnCtx;
 use super::policy::{Rpc, Verdict};
-use crate::daemon::{Actor, AkortDaemon};
+use crate::daemon::AkortDaemon;
+use crate::identity::Actor;
 use crate::server::AkortService;
 use crate::storage::{Accepted, Decision, Tx};
 use crate::v1;
@@ -159,8 +160,7 @@ mod credential_rpc {
     use tonic::{Request, Status};
 
     use crate::daemon::AkortDaemon;
-    use crate::mesh::{credentials, refresh};
-    use crate::server::conn_ctx;
+    use crate::mesh::{conn_ctx, credentials, refresh};
     use crate::v1;
 
     pub(super) async fn push_lease(

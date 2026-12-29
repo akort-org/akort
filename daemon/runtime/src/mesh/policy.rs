@@ -6,8 +6,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use tonic::Status;
 
 use super::{ConnCtx, DeviceGrant, PEER_DEVICE_PREFIX, Scope, Transport};
-use crate::authz::ActorKind;
-use crate::daemon::Actor;
+use crate::identity::{Actor, ActorKind};
 use crate::state::DaemonState;
 use crate::v1;
 
@@ -461,7 +460,7 @@ pub fn pre_replay(
         let denied = || Status::permission_denied("peer envelope is not signed by this peer");
         let request = <v1::DeliverPeerMessageRequest as prost::Message>::decode(request.as_slice())
             .map_err(|_| denied())?;
-        crate::remote::verify_peer_envelope_signature(sql, &actor.device, &request)
+        super::peer_envelope::verify_peer_envelope_signature(sql, &actor.device, &request)
             .map_err(|_| denied())?;
     }
     Ok(PreReplay::Settled)

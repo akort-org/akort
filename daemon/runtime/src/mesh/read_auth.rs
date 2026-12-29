@@ -10,8 +10,8 @@ use subtle::ConstantTimeEq;
 use tonic::Status;
 
 use super::{ChannelBinding, ConnCtx, MeshRuntime, Scope, Transport};
-use crate::authz::ActorKind;
-use crate::daemon::{Actor, AkortDaemon};
+use crate::daemon::AkortDaemon;
+use crate::identity::{Actor, ActorKind};
 pub use crate::mesh::{evict_device, evict_peer};
 use crate::v1;
 

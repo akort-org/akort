@@ -76,7 +76,7 @@ mod mcp {
     }
 }
 mod mesh {
-    pub(crate) use akort_daemon_kernel::mesh::{PEER_DEVICE_PREFIX, interlock};
+    pub(crate) use akort_daemon_kernel::mesh::{interlock, pairable};
 }
 mod plan_engine {
     pub(crate) use crate::effects::settle_effect;

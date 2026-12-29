@@ -16,8 +16,9 @@ use super::host_keys::HostKeys;
 use super::{
     ChannelBinding, ConnCtx, DeviceGrant, HostIdentity, PeerPin, Scope, ScopeSet, Transport,
 };
-use crate::daemon::{Actor, AkortDaemon};
+use crate::daemon::AkortDaemon;
 use crate::error::{Rejection, issue, issue_status};
+use crate::identity::Actor;
 use crate::storage::Tx;
 use crate::v1;
 use akort_proto::v1::IssueCode;
@@ -1053,7 +1054,7 @@ pub(crate) fn admit_device(
         scopes: ScopeSet::of(&scopes),
         revoked: false,
     };
-    crate::remote::ensure_device_pairable(tx, &grant.device_id)?;
+    super::pairable::ensure_device_pairable(tx, &grant.device_id)?;
     if !super::insert_device_key(
         tx,
         &grant,
@@ -1064,7 +1065,7 @@ pub(crate) fn admit_device(
     }
     let rev = tx
         .get::<v1::Device>(&grant.device_id)
-        .map(|existing| crate::mission::revision(&existing.r#ref))
+        .map(|existing| crate::ledger::revision(&existing.r#ref))
         .unwrap_or(0)
         + 1;
     let device = v1::Device {
@@ -1118,7 +1119,7 @@ async fn admit(
     };
     let verifier = match (&admission, &bearer) {
         (Admission::Device { grant, .. }, Some(bearer)) => {
-            Some(crate::daemon::credential_digest(&grant.device_id, bearer))
+            Some(crate::identity::credential_digest(&grant.device_id, bearer))
         }
         _ => None,
     };
@@ -1644,12 +1645,12 @@ mod tests {
             .read(|s| s.internal.device_credentials.get("phone-qr").cloned());
         assert_eq!(
             verifier,
-            Some(crate::daemon::credential_digest("phone-qr", &bearer)),
+            Some(crate::identity::credential_digest("phone-qr", &bearer)),
             "the verifier is a digest of the random bearer"
         );
         assert_ne!(
             verifier,
-            Some(crate::daemon::credential_digest(
+            Some(crate::identity::credential_digest(
                 "phone-qr",
                 &hex::encode(&join.ed25519_pub)
             )),

@@ -11,10 +11,11 @@ use rusqlite::{Connection, OptionalExtension, params};
 use tonic::{Request, Status};
 
 use super::policy::{self, Proof, Rpc, Verdict};
-use super::{ConnCtx, DispatchState, MeshPeer, MeshRuntime, Scope, ScopeSet, Transport};
+use super::{ConnCtx, DispatchState, MeshPeer, MeshRuntime, Scope, ScopeSet, Transport, conn_ctx};
 use crate::authz;
-use crate::daemon::{Actor, AkortDaemon, AuthorizeCheck, Command, CommandIdentity, PeerTransport};
-use crate::server::{ACTOR_HEADER, CREDENTIAL_HEADER, DEVICE_HEADER, conn_ctx};
+use crate::daemon::{AkortDaemon, AuthorizeCheck, Command, CommandIdentity};
+use crate::identity::{Actor, PeerTransport};
+use crate::server::{ACTOR_HEADER, CREDENTIAL_HEADER, DEVICE_HEADER};
 use crate::state::DaemonState;
 use crate::storage::{CommandEnvelope, PreReplayGuard};
 use crate::v1;
