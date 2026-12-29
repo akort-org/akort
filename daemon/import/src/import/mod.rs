@@ -11,6 +11,7 @@ pub mod source;
 #[doc(hidden)]
 pub mod store;
 mod t3;
+mod umcode;
 mod worktree_collapse;
 
 use std::collections::{BTreeMap, HashMap, HashSet};

@@ -14,6 +14,7 @@ use crate::import::snapshots::{
     MAX_DETAIL_BYTES, MAX_IMPORT_THREADS, MAX_TITLE_BYTES, MigrationThread, clip_clean,
     non_empty_str, scrub_title,
 };
+use crate::import::umcode::TreeOutline;
 use crate::import::worktree_collapse::{
     CollapsedT3Project, append_workspace_provenance, resolve_t3_thread_project,
 };
@@ -190,6 +191,7 @@ pub(super) fn read_threads(
                 updated_at,
                 archived: false,
                 detail,
+                outline: TreeOutline::default(),
             });
         }
     }
@@ -284,6 +286,7 @@ pub(super) fn read_threads(
                 updated_at,
                 archived: false,
                 detail,
+                outline: TreeOutline::default(),
             });
         }
     }
@@ -331,6 +334,7 @@ pub(super) fn read_threads(
                     updated_at: None,
                     archived: false,
                     detail: thread_detail(None, None, message_count),
+                    outline: TreeOutline::default(),
                 });
             }
         }

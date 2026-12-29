@@ -2,7 +2,11 @@
 //! Snapshot commit: item eligibility and projects, then threads, MCP servers and preferences.
 
 pub(super) mod mcp;
+mod plan;
+#[cfg(test)]
+mod tests;
 mod threads;
+mod tree;
 
 use std::collections::{BTreeMap, HashMap};
 

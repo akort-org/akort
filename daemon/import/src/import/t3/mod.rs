@@ -1,14 +1,27 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Live-safe, read-only migrator for T3 Code SQLite snapshots.
 
+mod agents;
+mod assemble;
 mod config;
+mod fork_db;
+mod graph;
+mod group;
+mod plan;
+mod plan_graph;
 mod projects;
 mod provider;
+mod prs;
+mod raw;
+mod reader;
+mod roles;
 mod schema;
+mod settings;
 mod sqlite;
 #[cfg(test)]
 pub(super) mod tests;
 mod threads;
+mod todos;
 mod turns;
 
 use std::collections::BTreeMap;
@@ -95,6 +108,7 @@ fn read_preview(conn: &Connection) -> Result<(MigrationPlan, String), Rejection>
         preferences: None,
         item_meta: BTreeMap::new(),
         project_source_aliases,
+        markers: Vec::new(),
     };
     Ok((plan, ver))
 }

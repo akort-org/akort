@@ -51,6 +51,7 @@ pub(super) fn load_one_thread(
             return Ok(LoadedThreadTurns {
                 turns: Vec::new(),
                 truncated_earlier: total,
+                tree: None,
             });
         }
         let desc = total > max_messages;
@@ -114,10 +115,8 @@ pub(super) fn load_one_thread(
         return Ok(LoadedThreadTurns {
             turns,
             truncated_earlier,
+            tree: None,
         });
     }
-    Ok(LoadedThreadTurns {
-        turns: Vec::new(),
-        truncated_earlier: 0,
-    })
+    Ok(LoadedThreadTurns::default())
 }

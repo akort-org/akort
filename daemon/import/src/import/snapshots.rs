@@ -16,6 +16,7 @@ use super::source::{
     strip_windows_verbatim,
 };
 use super::t3;
+use super::umcode::{LoadedTree, SkippedMarker, TreeOutline};
 use crate::error::{Rejection, invalid};
 
 #[allow(dead_code)]
@@ -69,6 +70,7 @@ pub struct MigrationThread {
     pub updated_at: Option<String>,
     pub archived: bool,
     pub detail: String,
+    pub outline: TreeOutline,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -128,6 +130,7 @@ pub struct MigrationPlan {
     pub preferences: Option<MigrationPreferences>,
     pub item_meta: BTreeMap<String, MigrationItemMeta>,
     pub project_source_aliases: BTreeMap<String, String>,
+    pub markers: Vec<SkippedMarker>,
 }
 
 #[allow(dead_code)]
@@ -140,10 +143,11 @@ pub struct MigrationTurn {
 }
 
 #[allow(dead_code)]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct LoadedThreadTurns {
     pub turns: Vec<MigrationTurn>,
     pub truncated_earlier: usize,
+    pub tree: Option<Box<LoadedTree>>,
 }
 
 /// A credential-bearing name: `secrets`, `.credentials.json`, `auth.json`, `.env`, `.env.*`, `*.key`, `*.pem`.
@@ -533,6 +537,27 @@ fn finalize_plan(
         });
     }
 
+    for marker in &plan.markers {
+        let source_path = bounded(&marker.source_path, "");
+        item_meta.insert(
+            source_path.clone(),
+            MigrationItemMeta {
+                item_kind: marker.item_kind.into(),
+                title: clip_clean(&marker.title, MAX_TITLE_BYTES),
+                detail: String::new(),
+                project_key: None,
+                message_count: None,
+                workspace_root: None,
+                updated_at_ms: None,
+            },
+        );
+        items.push(ScannedItem {
+            source_path,
+            skipped: true,
+            turns: Vec::new(),
+        });
+    }
+
     let mut hasher = Sha256::new();
     hasher.update(plan.flavor.as_str().as_bytes());
     hasher.update([0]);
@@ -819,7 +844,7 @@ mod dir {
             Ok(out)
         }
 
-        pub(super) fn child(&self, name: &str) -> Result<Self, Rejection> {
+        pub(in crate::import) fn child(&self, name: &str) -> Result<Self, Rejection> {
             let path = self.path.join(name);
             guard(&path)?;
             let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
@@ -969,7 +994,7 @@ mod dir {
             Ok(out)
         }
 
-        pub(super) fn child(&self, name: &str) -> Result<Self, Rejection> {
+        pub(in crate::import) fn child(&self, name: &str) -> Result<Self, Rejection> {
             Self::open(&self.path.join(name))
         }
 
@@ -1454,6 +1479,7 @@ mod claude {
             preferences: None,
             item_meta: BTreeMap::new(),
             project_source_aliases: BTreeMap::new(),
+            markers: Vec::new(),
         };
 
         if !is_dir {
@@ -1736,6 +1762,7 @@ mod claude {
             updated_at,
             archived: false,
             detail: clip_clean(&detail, MAX_DETAIL_BYTES),
+            outline: TreeOutline::default(),
         }))
     }
 
@@ -1844,6 +1871,7 @@ mod claude {
         Ok(LoadedThreadTurns {
             turns,
             truncated_earlier,
+            tree: None,
         })
     }
 }
@@ -1866,6 +1894,7 @@ mod codex {
             preferences: None,
             item_meta: BTreeMap::new(),
             project_source_aliases: BTreeMap::new(),
+            markers: Vec::new(),
         };
 
         if !is_dir {
@@ -2231,6 +2260,7 @@ mod codex {
             updated_at,
             archived: false,
             detail: clip_clean(&detail, MAX_DETAIL_BYTES),
+            outline: TreeOutline::default(),
         }))
     }
 
@@ -2378,6 +2408,7 @@ mod codex {
         Ok(LoadedThreadTurns {
             turns,
             truncated_earlier,
+            tree: None,
         })
     }
 
@@ -2855,16 +2886,55 @@ mod tests {
                 updated_at: None,
                 archived: false,
                 detail: String::new(),
+                outline: TreeOutline::default(),
             }],
             mcp_servers: Vec::new(),
             preferences: None,
             item_meta: BTreeMap::new(),
             project_source_aliases: BTreeMap::new(),
+            markers: Vec::new(),
         };
         let (_, items, _) = finalize_plan("/root", plan, "v");
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].source_path, clipped);
         assert!(items[0].skipped && items[0].turns.is_empty());
+    }
+
+    #[test]
+    fn markers_become_titled_skipped_items_after_the_item_limit() {
+        let mcp_servers = (0..=MAX_IMPORT_ITEMS)
+            .map(|n| MigrationMcpServer {
+                source_path: format!("mcp:s{n}"),
+                server_key: format!("s{n}"),
+                transport: MigrationMcpTransport::Http { url: "x".into() },
+                enabled_in_source: true,
+                detail: String::new(),
+            })
+            .collect();
+        let plan = MigrationPlan {
+            flavor: SourceKind::T3Code,
+            projects: Vec::new(),
+            threads: Vec::new(),
+            mcp_servers,
+            preferences: None,
+            item_meta: BTreeMap::new(),
+            project_source_aliases: BTreeMap::new(),
+            markers: vec![SkippedMarker {
+                source_path: "notice:fork".into(),
+                item_kind: "notice",
+                title: "Plan could not be read".into(),
+            }],
+        };
+        let (plan, items, _) = finalize_plan("/root", plan, "v");
+        assert_eq!(items.len(), MAX_IMPORT_ITEMS + 2);
+        let last = items.last().unwrap();
+        assert_eq!(
+            (last.source_path.as_str(), last.skipped),
+            ("notice:fork", true)
+        );
+        let meta = &plan.item_meta["notice:fork"];
+        assert_eq!(meta.item_kind, "notice");
+        assert_eq!(meta.title, "Plan could not be read");
     }
 
     #[cfg(unix)]

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! RemoveImport: deletes what a committed import created once `verify` finds it untouched.
 
+mod footprint;
 mod verify;
 
 use akort_proto::v1;
