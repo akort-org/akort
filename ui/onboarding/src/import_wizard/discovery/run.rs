@@ -351,11 +351,6 @@ impl DiscoveryRun {
             .map(|command| Box::new(command.clone()))
     }
 
-    /// A listed import of `source_ref` tells what became of its preview.
-    pub(super) fn source_listed(&mut self, source_ref: &v1::Ref) {
-        self.lost.retain(|command| !previews(command, source_ref));
-    }
-
     /// Returns the previews to start.
     pub(super) fn plan_sources(
         &mut self,

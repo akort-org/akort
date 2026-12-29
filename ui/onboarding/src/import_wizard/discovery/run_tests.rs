@@ -134,11 +134,10 @@ fn a_source_stays_reserved_until_its_own_preview_is_answered() {
 
     run.preview_ended(0, 0, PreviewEnd::Refused);
     assert!(run.preview_refusal(0).is_some(), "it ended after the list");
-    run.source_listed(&a_ref("claude"));
     run.plan_sources([Failed, Done, Done].map(SourcePlan::Finished));
     assert!(
-        run.lost_preview(&a_ref("claude")).is_none(),
-        "a listed import settles it"
+        run.lost_preview(&a_ref("claude")).is_some(),
+        "a listed import may be an older one"
     );
     run.restart();
     assert!(run.begin_saved_imports());

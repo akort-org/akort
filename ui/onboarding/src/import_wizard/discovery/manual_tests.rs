@@ -315,27 +315,65 @@ fn a_second_continue_leaves_the_running_import_alone(cx: &mut TestAppContext) {
     });
 }
 
-/// Once its import is listed, a preview the user asks for is a new one, and an old answer is not replayed.
+/// A listed import of the same folder may be an older one, so it never settles an unanswered request.
 #[gpui::test]
-fn a_listed_import_ends_the_wait_for_an_answer(cx: &mut TestAppContext) {
-    let live = idle(cx);
-    live.refuse(&["codex"]);
-    live.preview(cx, Codex);
-    live.pump(cx);
-    let sent = live.host.previews.lock()[0].clone();
-    let lost = live.client.preview_import(sent);
-    live.rt.block_on(lost).expect("the daemon makes it");
-    live.refuse(&[]);
+fn a_refresh_repeats_an_unanswered_preview_whatever_is_listed(cx: &mut TestAppContext) {
+    for is_older_partial in [true, false] {
+        let live = idle(cx);
+        let items = ["/src/x#t1", "/src/x#t2"].map(|path| {
+            format!(r#"{{"source_path":"{path}","turns":[{{"assistant":false,"text":"hi"}}]}}"#)
+        });
+        live.seed_path("codex", source(Codex).full_path, items.to_vec());
+        live.preview(cx, Codex);
+        live.wait_for(cx, ITEMS, 1);
+        live.pump(cx);
+        if is_older_partial {
+            commit_one_item(&live, cx);
+        }
 
-    live.scan_finds(cx, found(&[], &["a"]), |cx| live.restart(cx));
-    live.settle(cx);
-    let path = source(Codex).full_path;
-    live.update(cx, |_, cx| {
-        let codex = v1::Ref {
-            kind: "codex".to_owned(),
-            ..a_ref(&path)
-        };
-        assert!(run_mut(cx).lost_preview(&codex).is_none());
+        live.refuse(&["codex"]);
+        live.preview(cx, Codex);
+        live.pump(cx);
+        live.refuse(&[]);
+        assert_eq!(refresh(&live, cx), Done);
+        let sent = live.host.previews.lock().clone();
+        assert_eq!(sent.len(), 3, "older partial: {is_older_partial}");
+        assert_eq!(sent[1], sent[2], "the same request ID");
+        let late = live.client.preview_import(sent[1].clone());
+        live.rt.block_on(late).expect("the daemon replays it");
+        assert_eq!(live.hosted(), 2, "the older import and one new one");
+
+        assert_eq!(refresh(&live, cx), Done);
+        assert_eq!(live.count("codex"), 3, "an answered request is settled");
+    }
+}
+
+/// Leaves the only import committed without its second item, so its source is previewed again.
+fn commit_one_item(live: &Live, cx: &mut TestAppContext) {
+    let store = live.update(cx, |s, _| s.store.clone());
+    let snapshot = store.snapshot();
+    let ids = snapshot.import_items.values();
+    let first = ids
+        .filter_map(|item| Some(item.r#ref.as_ref()?.id.clone()))
+        .min();
+    let manifest_ref = || {
+        let manifests = store.snapshot().import_manifests.clone();
+        let mut refs = manifests.values().filter_map(|m| m.r#ref.clone());
+        refs.next().expect("one import")
+    };
+    let skip = v1::DuplicatePolicy::Skip;
+    live.rt.block_on(async {
+        let first = vec![first.expect("an item")];
+        let staged = store
+            .stage_import_selected(manifest_ref(), skip, first)
+            .await;
+        staged.expect("staged");
+        store.refresh_imports().await.expect("listed");
+        store
+            .commit_import(manifest_ref())
+            .await
+            .expect("committed");
+        store.refresh_imports().await.expect("listed");
     });
-    assert_eq!((live.count("codex"), live.hosted()), (1, 1));
+    live.pump(cx);
 }

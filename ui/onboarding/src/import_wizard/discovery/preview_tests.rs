@@ -31,11 +31,11 @@ pub(super) fn overdue_preview(cx: &mut TestAppContext) -> (Live, Arc<Semaphore>)
     (live, gate)
 }
 
-/// Retries and expects the one manifest of the one preview.
-fn retry_finds_it(live: &Live, cx: &mut TestAppContext) {
+/// Retries and expects one manifest, however often the same request was `sent`.
+fn retry_finds_it(live: &Live, cx: &mut TestAppContext, sent: usize) {
     live.scan_finds(cx, on_disk(), |cx| live.restart(cx));
     assert_eq!(statuses(&live.settle(cx))[3], Done);
-    assert_eq!((live.count("codex"), live.manifests(cx)), (1, 1));
+    assert_eq!((live.count("codex"), live.manifests(cx)), (sent, 1));
 }
 
 #[gpui::test]
@@ -44,7 +44,7 @@ fn a_late_import_that_lands_before_the_retry_lists_is_found(cx: &mut TestAppCont
     gate.add_permits(1);
     live.pump(cx);
     assert_eq!(statuses(&live.summary(cx))[3], Failed, "until a retry");
-    retry_finds_it(&live, cx);
+    retry_finds_it(&live, cx, 1);
 }
 
 #[gpui::test]
@@ -64,7 +64,7 @@ fn a_late_import_that_lands_after_the_retry_listed_is_not_previewed_again(cx: &m
         [Done, NotFound, NotFound, Failed]
     );
     assert_eq!(live.count("codex"), 1);
-    retry_finds_it(&live, cx);
+    retry_finds_it(&live, cx, 1);
 }
 
 #[gpui::test]
@@ -117,7 +117,7 @@ fn an_import_whose_answer_was_lost_is_found_by_the_retry(cx: &mut TestAppContext
     assert_eq!(statuses(&live.settle(cx))[3], Failed);
 
     live.refuse(&[]);
-    retry_finds_it(&live, cx);
+    retry_finds_it(&live, cx, 2);
 }
 
 /// The first request may still be on its way when the retry lists, so listing alone proves nothing.

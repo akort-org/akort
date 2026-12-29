@@ -250,9 +250,6 @@ fn plan_sources(
     let run = run_mut(cx);
     let mut active = session.import_manifests();
     active.retain(|manifest| is_active_import_status(manifest.status));
-    for source_ref in active.iter().filter_map(|m| m.source_ref.as_ref()) {
-        run.source_listed(source_ref);
-    }
     let unread: Vec<_> = active
         .into_iter()
         .filter(|manifest| {
@@ -286,17 +283,20 @@ fn plan_sources(
         let Some(source) = found else {
             return SourcePlan::Finished(DiscoveryStatus::NotFound);
         };
-        if run.saved != DiscoveryStatus::Failed && !unpreviewed.contains(source) {
+        let is_covered = run.saved != DiscoveryStatus::Failed && !unpreviewed.contains(source);
+        let env_id = &session.snapshot.environment_id;
+        let source_ref = build_import_source_ref(kind, &source.full_path, env_id);
+        let lost = source_ref.as_ref().ok().and_then(|r| run.lost_preview(r));
+        let refusal = run.preview_refusal(index);
+        // A listed import may be an older one, so only the host's answer to an unanswered request settles it.
+        if is_covered && (lost.is_none() || refusal.is_some()) {
             return SourcePlan::Finished(DiscoveryStatus::Done);
         }
-        if let Some(refusal) = run.preview_refusal(index) {
+        if let Some(refusal) = refusal {
             return failed(refusal);
         }
-        let env_id = &session.snapshot.environment_id;
-        let command = build_import_source_ref(kind, &source.full_path, env_id).and_then(|r| {
-            let lost = run.lost_preview(&r);
-            lost.map_or_else(|| session.import_preview_command(r).map(Box::new), Ok)
-        });
+        let command = source_ref
+            .and_then(|r| lost.map_or_else(|| session.import_preview_command(r).map(Box::new), Ok));
         match command {
             Ok(command) => SourcePlan::Preview(command),
             Err(error) => failed(&error),

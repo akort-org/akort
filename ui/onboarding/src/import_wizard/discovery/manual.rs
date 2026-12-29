@@ -45,7 +45,9 @@ pub(in super::super) fn restage_refusal(
     let kind = ImportSourceKind::from_ref_kind(&source_ref.kind)?;
     manual_preview_refusal(session, kind, cx).or_else(|| {
         let is_lost = !session.is_shadow() && run_mut(cx).lost_preview(source_ref).is_some();
-        is_lost.then_some("An earlier preview of this source has no answer yet. Refresh first")
+        is_lost.then_some(
+            "An earlier preview of this source has no answer yet. Refresh, or preview it again",
+        )
     })
 }
 
