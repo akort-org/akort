@@ -145,7 +145,7 @@ fn a_harmless_change_takes_mission_transcript_and_tree_from_one_snapshot() {
 #[test]
 fn a_part_that_becomes_unreadable_after_the_preview_refuses_stage_and_commit() {
     type Break = fn(&Umcode);
-    let cases: [(&str, Break); 7] = [
+    let cases: [(&str, Break); 8] = [
         ("fork", |source| {
             fs::write(source.root.join("fork/orchestration.sqlite"), "garbage").unwrap();
         }),
@@ -174,6 +174,7 @@ fn a_part_that_becomes_unreadable_after_the_preview_refuses_stage_and_commit() {
                 "payload_json = json_set(payload_json, '$.x', hex(zeroblob(3000000)))",
             );
         }),
+        ("broken payload", |source| set(source, "payload_json = '{'")),
         ("malformed links", |source| {
             set(
                 source,
@@ -230,6 +231,58 @@ fn a_part_that_becomes_unreadable_after_the_preview_refuses_stage_and_commit() {
             assert_eq!(tx.rows::<v1::Mission>().len(), 1);
         });
     }
+}
+
+#[test]
+fn an_unread_part_of_the_preview_never_hides_another_that_breaks_later() {
+    let source = source("masked");
+    source.proposed_plan("r", "Plan R");
+    source
+        .main
+        .execute_batch(
+            "INSERT INTO orchestration_v2_projection_plans (plan_id, thread_id, node_id, kind, status, payload_json)
+             VALUES ('list', 'r', 'n', 'todo_list', 'active', '{')",
+        )
+        .unwrap();
+    with_tx(|tx| {
+        let manifest = preview(tx, &source);
+        let staged = stage(tx, &source, &manifest).expect("the unread list was shown");
+        set_plan(&source, "pp-r", "'{'");
+        let result = commit(tx, &source, staged, || {});
+        assert_refused(tx, result, "could not be read");
+    });
+}
+
+#[test]
+fn a_withdrawn_plan_leaves_no_trace_in_the_committed_item() {
+    let source = Umcode::new("withdrawn");
+    source.root("r");
+    source.message("r", "m1", "user", "hi");
+    source.proposed_plan("r", "Plan R");
+    with_tx(|tx| {
+        let manifest = preview(tx, &source);
+        let shown = list_manifest_items(tx, &manifest.id);
+        assert!(
+            shown
+                .iter()
+                .any(|item| item.detail().contains("proposed plan"))
+        );
+        let staged = stage(tx, &source, &manifest).unwrap();
+        source
+            .main
+            .execute_batch("UPDATE orchestration_v2_projection_plans SET status = 'superseded'")
+            .unwrap();
+        source.message("r", "m2", "user", "again");
+        let items = commit(tx, &source, staged, || {}).unwrap();
+        let item = items.iter().find(|item| item.source_path == "thread:r");
+        let item = item.expect("item");
+        assert!(
+            !item.detail().contains("proposed plan"),
+            "{}",
+            item.detail()
+        );
+        assert_eq!(item.message_count, Some(2));
+    });
 }
 
 #[test]

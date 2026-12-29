@@ -10,14 +10,20 @@ use crate::error::{Rejection, invalid};
 pub(super) const SYSTEM_ROLE: &str = "system";
 /// Part of the source path of the notice that counts what was over a limit.
 pub(super) const OVER_LIMIT: &str = "#skipped:over_limit:";
-const AGENTS_UNREAD: &str = "agents not read";
-const FINDINGS_UNREAD: &str = "findings not read";
-const WORK_UNREAD: &str = "some plan, todos or PRs not read";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Tally {
     pub found: u32,
     pub kept: u32,
+}
+
+/// Work of a thread that exists but could not be read, all or in part; one kind never hides another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct UnreadWork {
+    pub plan: bool,
+    pub proposed_plan: bool,
+    pub todos: bool,
+    pub prs: bool,
 }
 
 /// Counts for one top-level thread. Preview fills it; commit refills it with what was written.
@@ -39,8 +45,7 @@ pub struct TreeOutline {
     pub proposed_plan: bool,
     /// The plan was over the read limit, so its findings were neither read nor counted.
     pub findings_unread: bool,
-    /// Plan, todos or pull requests could not be read, all or in part.
-    pub work_unread: bool,
+    pub unread: UnreadWork,
     /// The worktree the thread ran in, when no project could be kept for it.
     pub worktree: Option<String>,
 }
@@ -58,20 +63,31 @@ impl TreeOutline {
 
     /// True when a part is unread here that the item detail `shown` does not call unread.
     pub(super) fn is_unread_since(&self, shown: &str) -> bool {
-        let unread = [
-            (self.agents_unread, AGENTS_UNREAD),
-            (self.findings_unread, FINDINGS_UNREAD),
-            (self.work_unread, WORK_UNREAD),
+        let shown: Vec<&str> = shown.split(" · ").collect();
+        self.unread_parts()
+            .any(|part| !shown.contains(&format!("{part} not read").as_str()))
+    }
+
+    /// What could not be read, each by the name the user sees.
+    pub(super) fn unread_parts(&self) -> impl Iterator<Item = &'static str> {
+        let parts = [
+            (self.agents_unread, "agents"),
+            (self.unread.plan, "plan"),
+            (self.findings_unread, "findings"),
+            (self.unread.proposed_plan, "proposed plan"),
+            (self.unread.todos, "todos"),
+            (self.unread.prs, "PRs"),
         ];
-        let mut unread = unread.into_iter().filter(|(is_unread, _)| *is_unread);
-        unread.any(|(_, text)| !shown.split(" · ").any(|part| part == text))
+        parts
+            .into_iter()
+            .filter_map(|(is_unread, name)| is_unread.then_some(name))
     }
 
     pub(super) fn detail_parts(&self) -> Vec<String> {
-        let mut parts = Vec::new();
-        if self.agents_unread {
-            parts.push(AGENTS_UNREAD.to_owned());
-        } else if self.agents.found > 0 {
+        // First, so that clipping never cuts what the commit compares.
+        let unread = self.unread_parts().map(|part| format!("{part} not read"));
+        let mut parts: Vec<String> = unread.collect();
+        if self.agents.found > 0 && !self.agents_unread {
             parts.push(counted(self.agents, "agent"));
         }
         if self.plan_nodes.found > 0 {
@@ -80,17 +96,11 @@ impl TreeOutline {
         if self.proposed_plan {
             parts.push("proposed plan".to_owned());
         }
-        if self.findings_unread {
-            parts.push(FINDINGS_UNREAD.to_owned());
-        }
         if self.todos.found > 0 {
             parts.push(counted(self.todos, "todo"));
         }
         if self.prs.found > 0 {
             parts.push(counted(self.prs, "PR"));
-        }
-        if self.work_unread {
-            parts.push(WORK_UNREAD.to_owned());
         }
         if self.side_chats > 0 {
             let plural = if self.side_chats == 1 { "" } else { "s" };
@@ -399,12 +409,25 @@ mod tests {
         assert!(moved.is_empty());
         let partial = TreeOutline {
             findings_unread: true,
-            work_unread: true,
+            todos: Tally { found: 2, kept: 2 },
+            unread: UnreadWork {
+                todos: true,
+                ..Default::default()
+            },
             ..Default::default()
         };
         assert_eq!(
             partial.detail_parts(),
-            ["findings not read", "some plan, todos or PRs not read"]
+            ["findings not read", "todos not read", "2 todos"]
         );
+        let shown = "1 message · findings not read · todos not read · 2 todos · claude";
+        assert!(!partial.is_unread_since(shown));
+        for part in ["plan", "proposed plan", "PRs"] {
+            let mut later = partial.clone();
+            later.unread.plan = part == "plan";
+            later.unread.proposed_plan = part == "proposed plan";
+            later.unread.prs = part == "PRs";
+            assert!(later.is_unread_since(shown), "{part}");
+        }
     }
 }

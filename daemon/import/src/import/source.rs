@@ -28,7 +28,7 @@ pub use super::snapshots::{
 #[allow(unused_imports)]
 pub use super::umcode::{
     AgentSlot, LoadedAgent, LoadedFinding, LoadedNode, LoadedPr, LoadedTodo, LoadedTree,
-    SkippedMarker, Tally, TreeOutline,
+    SkippedMarker, Tally, TreeOutline, UnreadWork,
 };
 pub use crate::fsutil::{
     Uncontained, contained_dir, contained_path, contained_repo, strip_windows_verbatim,

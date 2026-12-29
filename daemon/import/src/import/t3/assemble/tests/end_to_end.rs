@@ -224,8 +224,5 @@ fn the_real_load_path_runs_only_indexed_statements() {
         "Umcode plan, todos and roles could not be read"
     );
     let detail = &plan.threads[0].detail;
-    assert!(
-        detail.contains("some plan, todos or PRs not read"),
-        "{detail}"
-    );
+    assert!(detail.contains(" · plan not read"), "{detail}");
 }

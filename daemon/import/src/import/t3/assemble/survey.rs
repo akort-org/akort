@@ -134,7 +134,7 @@ impl Surveyor<'_> {
                 mission.plan = Some(plan);
             }
             Ok(None) => {}
-            Err(_) => outline.work_unread = true,
+            Err(_) => outline.unread.plan = true,
         }
     }
 
@@ -147,10 +147,10 @@ impl Surveyor<'_> {
         match read_proposed_plan(self.cx.main, &mission.thread.thread_id) {
             Ok(plan) => {
                 outline.proposed_plan = plan.turn.is_some();
-                outline.work_unread |= plan.unreadable;
+                outline.unread.proposed_plan = plan.unreadable;
                 mission.proposed_plan = plan.turn;
             }
-            Err(_) => outline.work_unread = true,
+            Err(_) => outline.unread.proposed_plan = true,
         }
     }
 
@@ -170,10 +170,10 @@ impl Surveyor<'_> {
                 Ok(mut read) => {
                     mission.todos.append(&mut read.todos);
                     unread += read.unread;
-                    mission.thread.outline.work_unread |= read.unreadable;
+                    mission.thread.outline.unread.todos |= read.unreadable;
                 }
                 Err(_) => {
-                    mission.thread.outline.work_unread = true;
+                    mission.thread.outline.unread.todos = true;
                     break;
                 }
             }
@@ -201,10 +201,10 @@ impl Surveyor<'_> {
         match read_prs(self.cx.main, self.cx.schema, &linked) {
             Ok(links) => {
                 mission.thread.outline.prs.found = count(links.prs.len() + links.unread);
-                mission.thread.outline.work_unread |= links.unreadable;
+                mission.thread.outline.unread.prs = links.unreadable;
                 mission.prs = links.prs;
             }
-            Err(_) => mission.thread.outline.work_unread = true,
+            Err(_) => mission.thread.outline.unread.prs = true,
         }
     }
 

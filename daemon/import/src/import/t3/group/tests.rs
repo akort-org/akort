@@ -219,7 +219,8 @@ fn thread_and_subagent_columns_are_mapped() {
     );
     let linked = find("linked");
     assert!(linked.has_pr_links && !linked.deleted);
-    assert!(!find("empty").has_pr_links && !find("broken").has_pr_links);
+    assert!(!find("empty").has_pr_links);
+    assert!(find("broken").has_pr_links, "the PR reader reports it");
     assert!(read(&conn, "gone", "gone").threads.is_empty());
 
     let family = family();

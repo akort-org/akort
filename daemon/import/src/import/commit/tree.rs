@@ -11,7 +11,9 @@ use crate::import::snapshots::{
 };
 use crate::import::source::{SourceKind, scrub_session_text};
 use crate::import::t3::{messages_text, shown, shown_count};
-use crate::import::umcode::{AgentSlot, LoadedAgent, LoadedTree, SYSTEM_ROLE, Tally, TreeOutline};
+use crate::import::umcode::{
+    AgentSlot, LoadedAgent, LoadedTree, SYSTEM_ROLE, Tally, TreeOutline, UnreadWork,
+};
 use crate::import::{AGENTS, TRANSCRIPT, UNSCRUBBED_MIGRATION_REDACTED};
 use crate::state::{AgentMeta, MissionMeta, NodeMeta};
 use crate::storage::Tx;
@@ -376,8 +378,21 @@ pub(super) fn root_note(
             (already_linked > 0).then(|| format!("{already_linked} already linked in Akort"));
         parts.push(format!("PRs: {}.", total(outline.prs, linked)));
     }
-    if outline.work_unread {
-        parts.push("Some of its plan, todos or PRs could not be read.".into());
+    let UnreadWork {
+        plan,
+        proposed_plan,
+        todos,
+        prs,
+    } = outline.unread;
+    for (is_unread, part) in [
+        (plan, "plan"),
+        (proposed_plan, "proposed plan"),
+        (todos, "todos"),
+        (prs, "PRs"),
+    ] {
+        if is_unread {
+            parts.push(format!("Not all of its {part} could be read."));
+        }
     }
     if outline.side_chats > 0 {
         parts.push(format!(

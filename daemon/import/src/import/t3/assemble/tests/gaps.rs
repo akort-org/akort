@@ -126,7 +126,7 @@ fn a_plan_over_the_read_limit_says_that_its_findings_were_not_read() {
     source.fork.execute_batch("COMMIT").unwrap();
     with_tx(|tx| {
         let (imported, log) = logged(|| source.import(tx, &[]));
-        let detail = "1 message · plan 1001 nodes (0 imported) · findings not read · claude";
+        let detail = "1 message · findings not read · plan 1001 nodes (0 imported) · claude";
         assert_eq!(imported.details("r"), (detail, detail));
         assert!(log.contains("umcode_findings_unread"), "{log}");
         assert!(log.contains("umcode_plan_damaged"), "{log}");

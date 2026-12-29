@@ -142,6 +142,8 @@ pub(super) fn commit_threads(
         item.disposition = Some(v1::ImportItemDisposition::Imported as i32);
         if snapshot.is_some() {
             item.title = Some(thread.title.clone());
+            item.detail = Some(thread.detail.clone());
+            item.message_count = Some(thread.message_count);
         }
         if let Some(part) = &part {
             let messages = loaded.turns.iter().filter(|turn| turn.role != SYSTEM_ROLE);

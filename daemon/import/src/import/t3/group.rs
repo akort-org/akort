@@ -282,11 +282,14 @@ fn thread_columns(schema: &Schema) -> String {
         window_sql(&payload_text("$.worktreePath"), WORKTREE_BYTES),
         model,
         instance,
-        // Links of a wrong type count as links, so the PR reader sees and reports them.
-        "CASE WHEN json_valid(payload_json) THEN CASE COALESCE(json_type(payload_json, '$.pullRequests'), 'absent')
-           WHEN 'array' THEN json_array_length(payload_json, '$.pullRequests') > 0
-           WHEN 'absent' THEN COALESCE(json_type(payload_json, '$.linkedPullRequest'), 'null') <> 'null'
-           ELSE 1 END END"
+        // A broken payload and links of a wrong type count as links, so the PR reader sees and reports them.
+        "CASE WHEN payload_json IS NULL THEN 0
+           WHEN json_valid(payload_json) THEN CASE WHEN json_type(payload_json) = 'object' THEN
+             CASE COALESCE(json_type(payload_json, '$.pullRequests'), 'absent')
+             WHEN 'array' THEN json_array_length(payload_json, '$.pullRequests') > 0
+             WHEN 'absent' THEN COALESCE(json_type(payload_json, '$.linkedPullRequest'), 'null') <> 'null'
+             ELSE 1 END ELSE 1 END
+           ELSE 1 END"
             .to_owned(),
         root,
         long_model,

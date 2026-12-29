@@ -106,9 +106,11 @@ impl Collector {
         };
         let sql = format!(
             "SELECT {}, {}, {} FROM {V2_THREADS} WHERE thread_id = ?1",
-            guarded("COALESCE(json_type(payload_json, '$.pullRequests'), 'absent')"),
+            guarded("CASE json_type(payload_json) WHEN 'object' THEN COALESCE(json_type(payload_json, '$.pullRequests'), 'absent') END"),
             guarded("json_extract(payload_json, '$.pullRequests')"),
-            guarded("json_extract(payload_json, '$.linkedPullRequest')"),
+            // `x` is no JSON, so a link of another type is reported.
+            guarded("CASE COALESCE(json_type(payload_json, '$.linkedPullRequest'), 'null') WHEN 'null' THEN NULL
+                       WHEN 'object' THEN json_extract(payload_json, '$.linkedPullRequest') ELSE 'x' END"),
         );
         let query = Query {
             name: "umcode_pr_links",
