@@ -236,7 +236,11 @@ async fn non_destructive_auth_only_import_skips_configs_preserves_source_and_nev
 
     #[cfg(unix)]
     {
-        for p in [d_c.join(".credentials.json"), d_x.join("auth.json"), d_o_auth] {
+        for p in [
+            d_c.join(".credentials.json"),
+            d_x.join("auth.json"),
+            d_o_auth,
+        ] {
             assert_eq!(fs::symlink_metadata(&p).unwrap().mode() & 0o777, 0o600);
         }
         let d_after = fs::symlink_metadata(&c_src).unwrap();
@@ -551,4 +555,56 @@ async fn preview_import_populates_validated_workspace_root_and_checked_timestamp
         );
     }
     daemon.shutdown();
+}
+
+/// The desktop withdraws a preview it lost track of by spending its request ID on a kind no daemon knows.
+#[tokio::test]
+async fn a_refused_preview_spends_its_request_id_so_the_original_never_imports() {
+    let dir = TestDir::new("onboard-imp-withdraw");
+    let fx = TestDir::new("onboard-imp-withdraw-fx");
+    let daemon = open_plain(&dir, "env-local", clock());
+    // Accepted below, so only the spent request ID can refuse it.
+    let repo_dir = fx.path().join("repo");
+    fs::create_dir_all(repo_dir.join(".git")).unwrap();
+    let request = |meta: &Option<v1::CommandMeta>, kind: &str, id: String| {
+        let source_ref = v1::Ref {
+            kind: kind.into(),
+            id,
+            ..Default::default()
+        };
+        v1::PreviewImportRequest {
+            meta: meta.clone(),
+            source_ref: Some(source_ref),
+        }
+    };
+    let actor = owner();
+    let submit = |request| daemon.submit(&actor, request);
+    let manifests = || async {
+        AkortService::new(daemon.clone())
+            .list_imports(owner_request(&daemon, v1::ListImportsRequest::default()))
+            .await
+            .expect("list imports")
+            .into_inner()
+            .rows
+            .len()
+    };
+
+    let lost = meta(local(), 0);
+    let withdrawal = request(&lost, "withdrawn", "withdrawn".into());
+    let refused = submit(withdrawal).await.expect("a recorded refusal");
+    assert_eq!(phase(&refused), v1::ReceiptPhase::Rejected);
+    if let Ok(receipt) = submit(request(&lost, "repo", canon(&repo_dir))).await {
+        assert_eq!(phase(&receipt), v1::ReceiptPhase::Rejected);
+    }
+    assert_eq!(manifests().await, 0, "the original came too late");
+
+    let landed = meta(local(), 0);
+    let original = request(&landed, "repo", canon(&repo_dir));
+    assert_accepted(&submit(original.clone()).await.expect("preview"));
+    let withdrawal = request(&landed, "withdrawn", "withdrawn".into());
+    if let Ok(receipt) = submit(withdrawal).await {
+        assert_eq!(phase(&receipt), v1::ReceiptPhase::Rejected);
+    }
+    assert_accepted(&submit(original).await.expect("replay"));
+    assert_eq!(manifests().await, 1, "a landed import stays, once");
 }

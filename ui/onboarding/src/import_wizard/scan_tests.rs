@@ -203,7 +203,9 @@ fn only_an_absent_path_is_quietly_not_found() {
     set_mode(0o000);
     let is_root = std::fs::read_dir(&locked).is_ok();
     let scan = scan_roots(&[locked.clone(), code]);
+    let around = scan_roots(&[home.to_path_buf()]);
     set_mode(0o700);
+    assert!(!around.is_incomplete, "a folder nobody here may enter");
     assert_eq!(scan.is_incomplete, !is_root, "a root that cannot be listed");
     assert_eq!(scan.repos.len(), 1);
 }

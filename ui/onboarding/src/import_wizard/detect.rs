@@ -104,11 +104,13 @@ pub fn detect_local_sources() -> Vec<DetectedImportSource> {
     scan_local_sources().found
 }
 
-/// A folder that cannot be checked may be a repo, so it leaves the scan incomplete.
+/// A folder that cannot be checked may be a repo, so it leaves the scan incomplete. One this user may not enter, such as `lost+found`, is only logged: no import could use it.
 fn has_git_entry(dir: &Path, is_incomplete: &mut bool) -> bool {
     let git = dir.join(".git");
     let found = present(&git, std::fs::metadata(&git));
-    *is_incomplete |= found.is_err();
+    *is_incomplete |= found
+        .as_ref()
+        .is_err_and(|error| error.kind() != io::ErrorKind::PermissionDenied);
     matches!(found, Ok(Some(_)))
 }
 
