@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Which transcript rows redact together, and the bounded text around a page they redact with.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ops::ControlFlow;
 
@@ -12,6 +13,7 @@ use super::{MAX_AGENT_BEARER_LEN, body_text, free_text};
 use crate::DaemonError;
 use crate::harness::pool::is_bearer_char;
 use crate::state::ref_id;
+use crate::storage::codec;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) struct AttemptKey {
@@ -220,6 +222,29 @@ pub(super) fn group_needs_after(rows: &[v1::TranscriptItem], members: &[usize]) 
     false
 }
 
+/// The statement both attempt lookups take.
+pub(super) const POINT_ROW: &str = "SELECT id, codec, body FROM transcript_items WHERE id = ?1";
+
+/// The decoded body of a row selected as `id, codec, body`.
+pub(super) fn stored_body<'r>(row: &'r rusqlite::Row<'_>) -> Result<Cow<'r, [u8]>, DaemonError> {
+    let id = row.get_ref(0)?.as_str().map_err(rusqlite::Error::from)?;
+    let stored = row.get_ref(2)?.as_blob().map_err(rusqlite::Error::from)?;
+    codec::decode(&format_args!("transcript {id}"), row.get(1)?, stored)
+}
+
+fn stored_item(
+    point_stmt: &mut rusqlite::Statement<'_>,
+    id: &str,
+) -> Result<Option<v1::TranscriptItem>, DaemonError> {
+    let mut rows = point_stmt.query([id])?;
+    let Some(row) = rows.next()? else {
+        return Ok(None);
+    };
+    crate::transcript_work::visited();
+    crate::transcript_work::decoded();
+    Ok(Some(v1::TranscriptItem::decode(&*stored_body(row)?)?))
+}
+
 pub(super) fn lookup_attempt_before(
     point_stmt: &mut rusqlite::Statement<'_>,
     thread_id: &str,
@@ -227,21 +252,15 @@ pub(super) fn lookup_attempt_before(
     first_seq: u64,
     stats: &mut SelectStats,
 ) -> Result<String, DaemonError> {
-    use rusqlite::OptionalExtension;
     let delimited = |text: &str| text.contains(|c| !is_bearer_char(c));
     let mut pieces: Vec<String> = Vec::new();
     let mut need = MAX_AGENT_BEARER_LEN;
     for seq in (1..first_seq).rev() {
         let id = format!("transcript-{}-{seq}", key.attempt_key);
         stats.attempt_lookups += 1;
-        let Some(blob): Option<Vec<u8>> =
-            point_stmt.query_row([&id], |row| row.get(0)).optional()?
-        else {
+        let Some(item) = stored_item(point_stmt, &id)? else {
             break;
         };
-        crate::transcript_work::visited();
-        crate::transcript_work::decoded();
-        let item = v1::TranscriptItem::decode(blob.as_slice())?;
         if item.thread_id != thread_id {
             break;
         }
@@ -280,7 +299,6 @@ pub(super) fn lookup_attempt_after(
     last_seq: u64,
     stats: &mut SelectStats,
 ) -> Result<String, DaemonError> {
-    use rusqlite::OptionalExtension;
     let delimited = |text: &str| text.contains(|c| !is_bearer_char(c));
     let mut out = String::new();
     let mut need = MAX_AGENT_BEARER_LEN;
@@ -289,14 +307,9 @@ pub(super) fn lookup_attempt_after(
         seq = next_seq;
         let id = format!("transcript-{}-{seq}", key.attempt_key);
         stats.attempt_lookups += 1;
-        let Some(blob): Option<Vec<u8>> =
-            point_stmt.query_row([&id], |row| row.get(0)).optional()?
-        else {
+        let Some(item) = stored_item(point_stmt, &id)? else {
             break;
         };
-        crate::transcript_work::visited();
-        crate::transcript_work::decoded();
-        let item = v1::TranscriptItem::decode(blob.as_slice())?;
         if item.thread_id != thread_id {
             break;
         }

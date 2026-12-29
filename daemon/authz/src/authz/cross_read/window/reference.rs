@@ -11,8 +11,9 @@ use prost::Message;
 use super::TranscriptWindow;
 use crate::DaemonError;
 use crate::authz::cross_read::groups::{
-    AdjacentKey, AttemptGroupMeta, AttemptKey, RedactionGroup, RowClass, SelectStats, classify_row,
-    group_needs_after, group_needs_before, lookup_attempt_after, lookup_attempt_before,
+    AdjacentKey, AttemptGroupMeta, AttemptKey, POINT_ROW, RedactionGroup, RowClass, SelectStats,
+    classify_row, group_needs_after, group_needs_before, lookup_attempt_after,
+    lookup_attempt_before, stored_body,
 };
 use crate::authz::cross_read::{MAX_AGENT_BEARER_LEN, body_text};
 use crate::harness::pool::is_bearer_char;
@@ -418,7 +419,7 @@ pub(super) fn select_by_full_scan(
     };
 
     let mut stmt = sql.prepare_cached(
-        "SELECT id, body FROM transcript_items WHERE thread_id = ?1 ORDER BY ordinal, id",
+        "SELECT id, codec, body FROM transcript_items WHERE thread_id = ?1 ORDER BY ordinal, id",
     )?;
 
     match bounds.start {
@@ -431,10 +432,8 @@ pub(super) fn select_by_full_scan(
                 crate::transcript_work::visited();
                 let cur_idx = idx;
                 idx += 1;
-                let blob = row
-                    .get_ref(1)?
-                    .as_bytes()
-                    .map_err(|_| DaemonError::Invalid("transcript body must be BLOB".into()))?;
+                let body = stored_body(row)?;
+                let blob: &[u8] = &body;
                 let Some((row_thread, ordinal, empty_text)) = peek_transcript_header(blob) else {
                     continue;
                 };
@@ -495,10 +494,8 @@ pub(super) fn select_by_full_scan(
                 crate::transcript_work::visited();
                 let cur_idx = idx;
                 idx += 1;
-                let blob = row
-                    .get_ref(1)?
-                    .as_bytes()
-                    .map_err(|_| DaemonError::Invalid("transcript body must be BLOB".into()))?;
+                let body = stored_body(row)?;
+                let blob: &[u8] = &body;
                 let Some((row_thread, ordinal, empty_text)) = peek_transcript_header(blob) else {
                     continue;
                 };
@@ -571,10 +568,8 @@ pub(super) fn select_by_full_scan(
                 crate::transcript_work::visited();
                 let cur_idx = idx;
                 idx += 1;
-                let blob = row
-                    .get_ref(1)?
-                    .as_bytes()
-                    .map_err(|_| DaemonError::Invalid("transcript body must be BLOB".into()))?;
+                let body = stored_body(row)?;
+                let blob: &[u8] = &body;
                 let Some((row_thread, ordinal, empty_text)) = peek_transcript_header(blob) else {
                     continue;
                 };
@@ -696,8 +691,7 @@ pub(super) fn select_by_full_scan(
         build_redaction_groups(&rows, &adjacent_before, &adjacent_after);
 
     if !attempt_groups.is_empty() {
-        let mut point_stmt =
-            sql.prepare_cached("SELECT body FROM transcript_items WHERE id = ?1")?;
+        let mut point_stmt = sql.prepare_cached(POINT_ROW)?;
         for meta in attempt_groups {
             let group = &mut groups[meta.group_idx];
             if meta.first_seq > 1 && group_needs_before(&rows, &group.members) {
