@@ -169,7 +169,7 @@ fn an_import_batch_does_not_preview_a_held_source(cx: &mut TestAppContext) {
     let ops = |live: &Live, cx: &mut TestAppContext, kind: ImportSourceKind| {
         let source_ref = v1::Ref {
             kind: kind.as_ref_kind().to_owned(),
-            ..a_ref("/src/x")
+            ..a_ref(&source(kind).full_path)
         };
         let ops = [WorkspaceImportOp::RestageAndCommit {
             label: "x".to_owned(),
@@ -258,13 +258,7 @@ fn an_unanswered_preview_is_repeated_however_its_path_is_spelled(cx: &mut TestAp
     live.preview(cx, Codex);
     live.pump(cx);
     live.refuse(&[]);
-    for path in ["/src/codex/", " //src//codex "] {
-        live.update(cx, |_, cx| {
-            let ours = run_mut(cx).lost_preview(2, &codex_at(path));
-            assert!(ours.is_some(), "{path} is the same folder");
-        });
-    }
-    live.update(cx, |s, cx| preview_manually(s, Codex, "/src/codex/", cx));
+    live.update(cx, |s, cx| preview_manually(s, Codex, "/src/./codex/", cx));
     live.pump(cx);
     let sent = live.host.previews.lock().clone();
     assert_eq!(sent.len(), 2);
@@ -272,36 +266,35 @@ fn an_unanswered_preview_is_repeated_however_its_path_is_spelled(cx: &mut TestAp
     assert_eq!(live.hosted(), 1);
 }
 
-fn codex_at(path: &str) -> v1::Ref {
-    v1::Ref {
-        kind: "codex".to_owned(),
-        ..a_ref(path)
-    }
-}
-
-/// The replaced preview is nobody's any more, so no source is previewed until a refresh resolves it.
+/// The daemon made the first import, then the app lost both the answer and its own note of the request.
 #[gpui::test]
-fn a_preview_of_another_folder_never_frees_an_unanswered_one(cx: &mut TestAppContext) {
+fn a_preview_of_another_folder_never_replaces_an_unanswered_one(cx: &mut TestAppContext) {
     let live = idle(cx);
     let item = r#"{"source_path":"/src/y#t1","turns":[{"assistant":false,"text":"hi"}]}"#;
     live.seed_path("codex", "/src/other".to_owned(), vec![item.to_owned()]);
     live.refuse(&["codex"]);
     live.preview(cx, Codex);
     live.pump(cx);
+    let other = |live: &Live, cx: &mut TestAppContext| {
+        live.update(cx, |s, cx| preview_manually(s, Codex, "/src/other", cx));
+        live.pump(cx);
+    };
+    other(&live, cx);
+    let sent = live.host.previews.lock().clone();
+    let lost = live.client.preview_import(sent[0].clone());
+    live.rt.block_on(lost).expect("the daemon makes the first");
+
     live.refuse(&[]);
-    live.update(cx, |s, cx| preview_manually(s, Codex, "/src/other", cx));
+    live.preview(cx, Codex);
     live.wait_for(cx, ITEMS, 1);
     live.pump(cx);
     assert_eq!(live.error(cx), None);
-    live.preview(cx, Codex);
-    assert_eq!(
-        live.error(cx).as_deref(),
-        Some("An earlier preview has no answer yet. Refresh first")
-    );
-    let lost = live.host.previews.lock()[0].clone();
-    assert_eq!(refresh(&live, cx), Done);
-    let straggler = live.client.preview_import(lost);
-    let _refused = live.rt.block_on(straggler);
+    assert_eq!(live.hosted(), 1, "the retry finds the first import");
+    other(&live, cx);
+    live.wait_for(cx, ITEMS, 2);
+    live.pump(cx);
+    let resent = live.host.previews.lock()[2..].to_vec();
+    assert_eq!(resent, sent, "both retries send the original command");
     assert_eq!(live.hosted(), 2, "one import for each folder");
 }
 
@@ -320,4 +313,29 @@ fn a_second_continue_leaves_the_running_import_alone(cx: &mut TestAppContext) {
         );
         assert_eq!(s.onboarding_workspaces_batch, running);
     });
+}
+
+/// Once its import is listed, a preview the user asks for is a new one, and an old answer is not replayed.
+#[gpui::test]
+fn a_listed_import_ends_the_wait_for_an_answer(cx: &mut TestAppContext) {
+    let live = idle(cx);
+    live.refuse(&["codex"]);
+    live.preview(cx, Codex);
+    live.pump(cx);
+    let sent = live.host.previews.lock()[0].clone();
+    let lost = live.client.preview_import(sent);
+    live.rt.block_on(lost).expect("the daemon makes it");
+    live.refuse(&[]);
+
+    live.scan_finds(cx, found(&[], &["a"]), |cx| live.restart(cx));
+    live.settle(cx);
+    let path = source(Codex).full_path;
+    live.update(cx, |_, cx| {
+        let codex = v1::Ref {
+            kind: "codex".to_owned(),
+            ..a_ref(&path)
+        };
+        assert!(run_mut(cx).lost_preview(&codex).is_none());
+    });
+    assert_eq!((live.count("codex"), live.hosted()), (1, 1));
 }

@@ -248,10 +248,13 @@ fn plan_sources(
     let unchecked = cached_failed_sources(cx);
     let unpreviewed = unpreviewed_local_sources(session, cx);
     let run = run_mut(cx);
-    let unread: Vec<_> = session
-        .import_manifests()
+    let mut active = session.import_manifests();
+    active.retain(|manifest| is_active_import_status(manifest.status));
+    for source_ref in active.iter().filter_map(|m| m.source_ref.as_ref()) {
+        run.source_listed(source_ref);
+    }
+    let unread: Vec<_> = active
         .into_iter()
-        .filter(|manifest| is_active_import_status(manifest.status))
         .filter(|manifest| {
             let manifest_ref = manifest.r#ref.as_ref();
             manifest_ref.is_some_and(|r| run.failed_items.contains(&r.id))
@@ -291,7 +294,7 @@ fn plan_sources(
         }
         let env_id = &session.snapshot.environment_id;
         let command = build_import_source_ref(kind, &source.full_path, env_id).and_then(|r| {
-            let lost = run.lost_preview(index, &r);
+            let lost = run.lost_preview(&r);
             lost.map_or_else(|| session.import_preview_command(r).map(Box::new), Ok)
         });
         match command {

@@ -244,8 +244,7 @@ pub(super) fn refused_restage(
         let WorkspaceImportOp::RestageAndCommit { source_ref, .. } = op else {
             return None;
         };
-        let kind = ImportSourceKind::from_ref_kind(&source_ref.kind)?;
-        restage_refusal(session, kind, cx)
+        restage_refusal(session, source_ref, cx)
     })
 }
 

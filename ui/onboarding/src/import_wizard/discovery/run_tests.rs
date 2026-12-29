@@ -125,18 +125,19 @@ fn a_source_stays_reserved_until_its_own_preview_is_answered() {
     run.saved_imports_listed(1, true, HashSet::new());
     run.read_ended();
     assert!(run.preview_refusal(0).is_some(), "it still runs");
-    assert!(run.lost_preview(0, &a_ref("t3")).is_none());
+    assert!(run.lost_preview(&a_ref("t3")).is_none());
     assert_eq!(run.preview_refusal(1), None);
-    assert!(run.lost_preview(1, &a_ref("claude")).is_some());
-    assert!(run.lost_preview(1, &a_ref("elsewhere")).is_none());
+    assert!(run.lost_preview(&a_ref("claude")).is_some());
+    assert!(run.lost_preview(&a_ref("elsewhere")).is_none());
     assert_eq!(run.preview_refusal(2), None);
-    assert!(run.lost_preview(2, &a_ref("codex")).is_none());
+    assert!(run.lost_preview(&a_ref("codex")).is_none());
 
     run.preview_ended(0, 0, PreviewEnd::Refused);
     assert!(run.preview_refusal(0).is_some(), "it ended after the list");
+    run.source_listed(&a_ref("claude"));
     run.plan_sources([Failed, Done, Done].map(SourcePlan::Finished));
     assert!(
-        run.lost_preview(1, &a_ref("claude")).is_none(),
+        run.lost_preview(&a_ref("claude")).is_none(),
         "a listed import settles it"
     );
     run.restart();
@@ -192,4 +193,35 @@ fn a_run_lists_after_older_reads_and_one_bounded_resolver() {
     run.resolver_ended();
     run.resolver_settled();
     assert!(run.can_list() && !run.begin_resolving(), "once per run");
+}
+
+#[test]
+fn a_folder_is_the_same_however_its_path_is_spelled() {
+    let codex = |id: &str| v1::Ref {
+        kind: "codex".to_owned(),
+        ..a_ref(id)
+    };
+    let ours = codex("/x/.codex");
+    for same in ["/x/.codex/", "/x/./.codex", "//x//.codex/.", "/./x/.codex"] {
+        assert!(is_same_source(&ours, &codex(same)), "{same}");
+    }
+    for other in ["/x/codex", "/x/.codex/sub", "/x", "x/.codex", "/x/.Codex"] {
+        assert!(!is_same_source(&ours, &codex(other)), "{other}");
+    }
+    let claude = v1::Ref {
+        kind: "claude_code".to_owned(),
+        ..ours.clone()
+    };
+    assert!(!is_same_source(&ours, &claude));
+}
+
+#[test]
+fn an_unanswered_preview_outlives_every_refresh() {
+    let mut run = DiscoveryRun::default();
+    run.plan_sources(previews());
+    run.preview_ended(0, 1, PreviewEnd::Unanswered);
+    for _ in 0..2 {
+        run.restart();
+        assert!(run.lost_preview(&a_ref("claude")).is_some());
+    }
 }

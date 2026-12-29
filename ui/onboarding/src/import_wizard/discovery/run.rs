@@ -1,13 +1,14 @@
 //! The state machine of one session's discovery: what is known, and which previews may start.
 
 use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 
 use akort_client::Command;
 use akort_ui_session::session::PreviewEnd;
 
 use super::super::model::ImportSourceKind;
-use super::super::workspace_data::canonical_source_path;
 use crate::v1;
+use akort_proto::strip_windows_verbatim_drive;
 
 const LOCAL_LABEL: &str = "Local repos";
 const SAVED_LABEL: &str = "Saved imports";
@@ -104,8 +105,6 @@ enum PreviewAnswer {
     Reading,
     /// Still running past its deadline: it may make a manifest at any time.
     Overdue,
-    /// It ended without a receipt; only the same command can be sent again without risking a second manifest.
-    Lost,
 }
 
 /// The request that finds out what became of previews this session did not send.
@@ -129,13 +128,20 @@ fn request_id(command: &Command) -> Option<String> {
     Some(command.meta()?.client_request_id.clone())
 }
 
-/// Whether the host reads the same folder for both, however each path is spelled.
+/// Whether the host reads the same folder for both. It compares path components too, so `/x/./y/` is `/x/y`.
 fn is_same_source(a: &v1::Ref, b: &v1::Ref) -> bool {
-    let identity = |r: &v1::Ref| {
-        let kind = ImportSourceKind::from_ref_kind(&r.kind)?;
-        Some((kind, canonical_source_path(&r.id)?))
+    let folder = |r: &v1::Ref| -> PathBuf {
+        Path::new(strip_windows_verbatim_drive(&r.id))
+            .components()
+            .collect()
     };
-    a == b || identity(a).is_some_and(|source| identity(b) == Some(source))
+    let kind = |r: &v1::Ref| ImportSourceKind::from_ref_kind(&r.kind);
+    kind(a) == kind(b) && folder(a) == folder(b)
+}
+
+fn previews(command: &Command, source_ref: &v1::Ref) -> bool {
+    matches!(command, Command::PreviewImport(request)
+        if request.source_ref.as_ref().is_some_and(|sent| is_same_source(sent, source_ref)))
 }
 
 /// The transitions of one session's discovery, without its RPCs.
@@ -153,6 +159,8 @@ pub(super) struct DiscoveryRun {
     pub(super) sources: [DiscoveryStatus; SOURCES.len()],
     /// Kept across runs, until each preview's outcome is known.
     reservations: [Option<Reservation>; SOURCES.len()],
+    /// Previews that ended without a receipt, kept across runs: only the same command can be sent again without risking a second manifest.
+    lost: Vec<Command>,
     /// Sources with an import that this run's list may lack.
     unlisted: [bool; SOURCES.len()],
     /// Reads of this and older runs that could still store rows.
@@ -172,6 +180,7 @@ impl DiscoveryRun {
             generation: self.generation + 1,
             reload_items: true,
             reservations: std::mem::take(&mut self.reservations),
+            lost: std::mem::take(&mut self.lost),
             reads: self.reads,
             resolver: self.resolver,
             unrelated: std::mem::take(&mut self.unrelated),
@@ -226,9 +235,11 @@ impl DiscoveryRun {
     }
 
     pub(super) fn accounts_for(&self, id: &String) -> bool {
-        let mut held = self.reservations.iter().flatten();
+        let held = self.reservations.iter().flatten().map(|r| &*r.command);
         self.unrelated.contains(id)
-            || held.any(|held| request_id(&held.command).as_ref() == Some(id))
+            || held
+                .chain(&self.lost)
+                .any(|command| request_id(command).as_ref() == Some(id))
     }
 
     pub(super) fn begin_saved_imports(&mut self) -> bool {
@@ -324,11 +335,6 @@ impl DiscoveryRun {
         }
     }
 
-    /// Only the same command may preview this source again.
-    pub(super) fn is_lost(&self, index: usize) -> bool {
-        self.answer(index) == Some(PreviewAnswer::Lost)
-    }
-
     /// Every preview of a source holds it, whoever asked for it.
     pub(super) fn reserve(&mut self, index: usize, command: Box<Command>) {
         self.reservations[index] = Some(Reservation {
@@ -339,11 +345,15 @@ impl DiscoveryRun {
     }
 
     /// The command of an earlier preview of `source_ref` that ended without a receipt.
-    pub(super) fn lost_preview(&self, index: usize, source_ref: &v1::Ref) -> Option<Box<Command>> {
-        let held = self.reservations[index].as_ref()?;
-        let is_same = matches!(&*held.command, Command::PreviewImport(request)
-            if request.source_ref.as_ref().is_some_and(|held| is_same_source(held, source_ref)));
-        (held.answer == PreviewAnswer::Lost && is_same).then(|| held.command.clone())
+    pub(super) fn lost_preview(&self, source_ref: &v1::Ref) -> Option<Box<Command>> {
+        let mut lost = self.lost.iter();
+        lost.find(|command| previews(command, source_ref))
+            .map(|command| Box::new(command.clone()))
+    }
+
+    /// A listed import of `source_ref` tells what became of its preview.
+    pub(super) fn source_listed(&mut self, source_ref: &v1::Ref) {
+        self.lost.retain(|command| !previews(command, source_ref));
     }
 
     /// Returns the previews to start.
@@ -354,13 +364,7 @@ impl DiscoveryRun {
         let mut previews = Vec::new();
         for (index, plan) in plans.into_iter().enumerate() {
             self.sources[index] = match plan {
-                SourcePlan::Finished(status) => {
-                    let is_covered = status == DiscoveryStatus::Done;
-                    if is_covered && self.answer(index) == Some(PreviewAnswer::Lost) {
-                        self.reservations[index] = None;
-                    }
-                    status
-                }
+                SourcePlan::Finished(status) => status,
                 SourcePlan::Preview(command) => {
                     previews.push((index, (*command).clone()));
                     self.reserve(index, command);
@@ -382,10 +386,16 @@ impl DiscoveryRun {
             return;
         };
         let was_overdue = held.answer == PreviewAnswer::Overdue;
-        match end {
-            PreviewEnd::Unanswered => held.answer = PreviewAnswer::Lost,
-            PreviewEnd::Imported if !was_overdue => held.answer = PreviewAnswer::Reading,
-            PreviewEnd::Imported | PreviewEnd::Refused => self.reservations[index] = None,
+        let command = held.command.clone();
+        if end == PreviewEnd::Imported && !was_overdue {
+            held.answer = PreviewAnswer::Reading;
+        } else {
+            self.reservations[index] = None;
+        }
+        self.lost
+            .retain(|lost| request_id(lost) != request_id(&command));
+        if end == PreviewEnd::Unanswered {
+            self.lost.push(*command);
         }
         // Nobody reads the import of an overdue preview before the next run.
         self.unlisted[index] |= was_overdue && end == PreviewEnd::Imported;
@@ -402,7 +412,7 @@ impl DiscoveryRun {
                 self.reservations[index] = None;
                 self.unlisted[index] |= !ok;
             }
-            PreviewAnswer::Overdue | PreviewAnswer::Lost => {}
+            PreviewAnswer::Overdue => {}
         }
     }
 

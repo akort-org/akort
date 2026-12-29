@@ -36,14 +36,15 @@ pub(in super::super) fn manual_preview_refusal(
     has_strays.then_some("An earlier preview has no answer yet. Refresh first")
 }
 
-/// Why an import batch cannot preview a source of this kind anew.
+/// Why an import batch cannot preview this source anew.
 pub(in super::super) fn restage_refusal(
     session: &DesktopSession,
-    kind: ImportSourceKind,
+    source_ref: &v1::Ref,
     cx: &mut Context<DesktopSession>,
 ) -> Option<&'static str> {
+    let kind = ImportSourceKind::from_ref_kind(&source_ref.kind)?;
     manual_preview_refusal(session, kind, cx).or_else(|| {
-        let is_lost = !session.is_shadow() && run_mut(cx).is_lost(source_index(kind)?);
+        let is_lost = !session.is_shadow() && run_mut(cx).lost_preview(source_ref).is_some();
         is_lost.then_some("An earlier preview of this source has no answer yet. Refresh first")
     })
 }
@@ -110,7 +111,7 @@ fn start_preview(
         session.preview_import_then(command, cx, |_, _, _| {}, read_manually_ended);
         return Ok(());
     };
-    let command = match run_mut(cx).lost_preview(index, &source_ref) {
+    let command = match run_mut(cx).lost_preview(&source_ref) {
         Some(lost) => lost,
         None => Box::new(session.import_preview_command(source_ref)?),
     };
