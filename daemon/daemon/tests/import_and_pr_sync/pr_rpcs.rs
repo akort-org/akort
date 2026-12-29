@@ -2805,17 +2805,7 @@ async fn owner_and_device_attachments_are_readable_by_the_mission_only_and_emit_
         assert_eq!(denied.code(), tonic::Code::PermissionDenied, "{denied:?}");
     }
 
-    let env = ids::ENV_LOCAL.to_owned();
-    let epoch = daemon.stream_epoch().to_owned();
-    let events = daemon
-        .query_ledger(move |conn| {
-            akort_daemon::storage::read_events(conn, &env, &epoch, 0, u64::MAX >> 1, 100_000)
-        })
-        .await
-        .expect("read events");
-    let akort_daemon::storage::EventPage::Events(events) = events else {
-        panic!("nothing was pruned: {events:?}");
-    };
+    let events = stored::all_events(&daemon, 100_000).await;
     for (item_id, artifact_id, size) in
         [(&owner_item, &owner_id, 11), (&device_item, &device_id, 12)]
     {
