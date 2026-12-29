@@ -798,8 +798,9 @@ pub async fn sweep_expired(daemon: &Arc<DaemonCore>) -> Result<usize, Status> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::daemon::{AkortDaemon, DaemonConfig};
     use crate::mesh::clock::FakeBootClock;
+    use crate::mesh::open_core::open_core;
+    use crate::mesh::test_host::CoreConfig;
     use crate::mesh::{DeviceGrant, MeshPeer, PeerPin, ScopeSet, insert_device_key, pin_peer};
 
     const T0: i64 = 1_800_000_000_000;
@@ -866,9 +867,9 @@ mod tests {
         env: &str,
         clock: &Arc<FakeBootClock>,
         peer: PeerPin,
-    ) -> Arc<AkortDaemon> {
-        let daemon = AkortDaemon::open(
-            DaemonConfig::new(&dir.0)
+    ) -> Arc<DaemonCore> {
+        let daemon = open_core(
+            CoreConfig::new(&dir.0)
                 .with_environment(env, env)
                 .with_mesh_clock(clock.clone()),
         )
@@ -973,7 +974,7 @@ mod tests {
     }
 
     async fn gateway(
-        daemon: &Arc<AkortDaemon>,
+        daemon: &Arc<DaemonCore>,
         ctx: &ConnCtx,
         gateway_read_proof: Option<&v1::DeviceReadProof>,
         read_proof: Option<&v1::DeviceReadProof>,
@@ -998,7 +999,7 @@ mod tests {
         )
     }
 
-    async fn gateway_daemon(dir: &TempDir, clock: &Arc<FakeBootClock>) -> Arc<AkortDaemon> {
+    async fn gateway_daemon(dir: &TempDir, clock: &Arc<FakeBootClock>) -> Arc<DaemonCore> {
         open(
             dir,
             "gw",
@@ -1019,7 +1020,7 @@ mod tests {
         }
     }
 
-    async fn cache_row(daemon: &Arc<AkortDaemon>, grant: v1::CacheReadGrant) {
+    async fn cache_row(daemon: &Arc<DaemonCore>, grant: v1::CacheReadGrant) {
         daemon
             .host(move |tx| {
                 let expires = canon::timestamp_ms(grant.grant_expires_at.as_ref().expect("expiry")).expect("ms");

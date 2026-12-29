@@ -211,7 +211,7 @@ mod tests {
 
     use super::*;
     use crate::mesh::host_keys::HostKeys;
-    use crate::mesh::transport::tests::{FixedSpki, pin};
+    use crate::mesh::transport::test_support::{FixedSpki, pin};
     use crate::mesh::transport::{accept_connection, acceptor};
     use crate::mesh::{MeshEffect, clock};
 

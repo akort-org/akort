@@ -9,3 +9,5 @@ pub mod remote_command;
 pub mod serve;
 pub mod service;
 pub mod signed_read;
+#[cfg(test)]
+mod tests;

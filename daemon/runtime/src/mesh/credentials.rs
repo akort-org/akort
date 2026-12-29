@@ -190,7 +190,7 @@ impl LeaseStore {
         &self.locks
     }
 
-    pub(crate) fn vault(&self) -> Result<&Arc<dyn SecretVault>, CredentialError> {
+    pub fn vault(&self) -> Result<&Arc<dyn SecretVault>, CredentialError> {
         self.vault.as_ref().ok_or(CredentialError::NoVault)
     }
 
@@ -2244,7 +2244,8 @@ pub async fn list_credential_grants(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::daemon::AkortDaemon;
+    use crate::mesh::open_core::open_core;
+    use crate::mesh::test_host::CoreConfig;
 
     /// Activation fails while the successor is offline, then succeeds once it reconnects.
     #[derive(Default)]
@@ -2319,10 +2320,8 @@ mod tests {
     #[tokio::test]
     async fn reconnect_hook_redelivers_the_successors_pending_proof() {
         let dir = std::env::temp_dir().join(format!("akort-cred-hook-{}", uuid::Uuid::now_v7()));
-        let daemon = AkortDaemon::open(
-            crate::daemon::DaemonConfig::new(&dir).with_environment("env-a", "env-a"),
-        )
-        .expect("open");
+        let daemon =
+            open_core(CoreConfig::new(&dir).with_environment("env-a", "env-a")).expect("open");
         let successor = super::super::PeerPin {
             env_id: "env-b".into(),
             ed25519_pub: [1; 32],

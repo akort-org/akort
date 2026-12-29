@@ -15,6 +15,8 @@ pub mod dispatch;
 pub mod forward;
 pub mod host_keys;
 mod mesh_host;
+#[cfg(test)]
+mod open_core;
 pub mod pairing;
 #[doc(hidden)]
 pub mod peer_envelope;
@@ -25,6 +27,9 @@ pub mod promotion;
 pub mod read_auth;
 pub mod refresh;
 pub mod remote_command;
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub mod test_host;
 pub mod transport;
 
 #[cfg(test)]

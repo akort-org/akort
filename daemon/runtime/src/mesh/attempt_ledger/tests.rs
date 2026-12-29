@@ -1,10 +1,12 @@
 use std::path::PathBuf;
 
-use crate::daemon::{AkortDaemon, DaemonConfig};
 use crate::error::issue;
+use crate::mesh::DaemonCore;
+use crate::mesh::open_core::open_core;
 use crate::mesh::quarantine::{
     AttemptBinding, AttemptKey, AttemptLedger, pin_staged_attempt, test_binding, ttl_ms,
 };
+use crate::mesh::test_host::CoreConfig;
 use crate::mesh::{QuarantineDirection, QuarantineState};
 
 /// `env-origin`'s pinned ed25519 key in [`pin_origin`].
@@ -15,8 +17,8 @@ async fn daemon_ledger_transitions_are_conditional_and_publish_is_durable() {
     let id = uuid::Uuid::now_v7().simple().to_string();
     let root = PathBuf::from(format!("/tmp/akl-{}", &id[id.len() - 8..]));
     std::fs::create_dir_all(root.join("state")).expect("state");
-    let daemon = AkortDaemon::open(DaemonConfig::new(root.join("state"))).expect("daemon");
-    let ledger: &dyn AttemptLedger = &**daemon.core();
+    let daemon = open_core(CoreConfig::new(root.join("state"))).expect("daemon");
+    let ledger: &dyn AttemptLedger = &*daemon;
     let key = AttemptKey {
         dispatch_id: "d1".into(),
         attempt_id: "a1".into(),
@@ -78,7 +80,7 @@ async fn daemon_ledger_transitions_are_conditional_and_publish_is_durable() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-async fn pin_origin(daemon: &AkortDaemon, env: &str) {
+async fn pin_origin(daemon: &DaemonCore, env: &str) {
     let pin = crate::mesh::PeerPin {
         env_id: env.into(),
         ed25519_pub: [1; 32],
@@ -93,7 +95,7 @@ async fn pin_origin(daemon: &AkortDaemon, env: &str) {
         .expect("pin");
 }
 
-async fn pin(daemon: &AkortDaemon, key: &AttemptKey, binding: &AttemptBinding, wnow: i64) -> bool {
+async fn pin(daemon: &DaemonCore, key: &AttemptKey, binding: &AttemptBinding, wnow: i64) -> bool {
     let (key, binding) = (key.clone(), binding.clone());
     daemon
         .host(move |tx| {
@@ -110,8 +112,8 @@ async fn a_peer_attempt_stages_only_under_a_live_pin_and_records_its_packs_and_g
     let id = uuid::Uuid::now_v7().simple().to_string();
     let root = PathBuf::from(format!("/tmp/akp-{}", &id[id.len() - 8..]));
     std::fs::create_dir_all(root.join("state")).expect("state");
-    let daemon = AkortDaemon::open(DaemonConfig::new(root.join("state"))).expect("daemon");
-    let ledger: &dyn AttemptLedger = &**daemon.core();
+    let daemon = open_core(CoreConfig::new(root.join("state"))).expect("daemon");
+    let ledger: &dyn AttemptLedger = &*daemon;
     let key = |attempt: &str| AttemptKey {
         dispatch_id: "d1".into(),
         attempt_id: attempt.into(),

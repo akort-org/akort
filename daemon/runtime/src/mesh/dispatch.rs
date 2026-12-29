@@ -3714,66 +3714,17 @@ where
     .map_err(pending)?
 }
 
+#[cfg(all(any(test, feature = "test-support"), target_os = "linux"))]
+#[doc(hidden)]
+pub mod test_support;
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use std::process::Command;
 
+    use super::test_support::*;
     use super::*;
-    use crate::daemon::{AkortDaemon, DaemonConfig};
-    use crate::mesh::lane_process;
-    use crate::state::MissionMeta;
-
-    const MISSION: &str = "m1";
-    const LANE: &str = "lane-a";
-    const PEER: &str = "env-peer";
-    const PEER_NOISE: [u8; 32] = [2; 32];
-
-    fn host_git(repo: &Path, args: &[&str]) -> String {
-        let out = Command::new("git")
-            .args(["-c", "user.name=t", "-c", "user.email=t@t", "-C"])
-            .arg(repo)
-            .args(args)
-            .output()
-            .expect("host git");
-        assert!(
-            out.status.success(),
-            "{args:?}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        String::from_utf8(out.stdout)
-            .expect("utf8")
-            .trim()
-            .to_owned()
-    }
-
-    struct TempRoot(PathBuf);
-
-    impl Drop for TempRoot {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    struct Fixture {
-        root: TempRoot,
-        daemon: Arc<AkortDaemon>,
-        peer_key: ed25519_dalek::SigningKey,
-        /// A real git worktree outside both roots, with one commit.
-        repo: PathBuf,
-    }
-
-    fn open_daemon_at(
-        root: &Path,
-        work: &str,
-        clock: Option<Arc<dyn crate::mesh::BootClock>>,
-    ) -> Arc<AkortDaemon> {
-        std::fs::create_dir_all(root.join(work)).expect("work root");
-        let mut config = DaemonConfig::new(root.join("state")).with_mesh_work_root(root.join(work));
-        if let Some(clock) = clock {
-            config = config.with_mesh_clock(clock);
-        }
-        AkortDaemon::open(config).expect("daemon")
-    }
+    use crate::mesh::bundle::test_support::host_git;
+    use crate::mesh::open_core::core_host;
 
     impl Fixture {
         async fn new() -> Self {
@@ -3781,155 +3732,8 @@ mod tests {
         }
 
         async fn build(clock: Option<Arc<dyn crate::mesh::BootClock>>) -> Self {
-            let id = uuid::Uuid::now_v7().simple().to_string();
-            let root = PathBuf::from(format!("/tmp/akd-{}", &id[id.len() - 8..]));
-            for dir in ["state", "data/repo", "data/ro", "data/work"] {
-                std::fs::create_dir_all(root.join(dir)).expect("dir");
-            }
-            let repo = root.join("data/repo");
-            host_git(&repo, &["init", "-q", "-b", "main"]);
-            std::fs::write(repo.join("a"), "1").expect("a");
-            host_git(&repo, &["add", "-A"]);
-            host_git(&repo, &["commit", "-q", "-m", "base"]);
-            let daemon = open_daemon_at(&root, "data/work", clock);
-            let peer_key = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
-            let pin = crate::mesh::PeerPin {
-                env_id: PEER.into(),
-                ed25519_pub: peer_key.verifying_key().to_bytes(),
-                noise_x25519_pub: PEER_NOISE,
-                sealing_x25519_pub: [3; 32],
-                revoked: false,
-            };
-            daemon
-                .host(move |tx| {
-                    let env = tx.env.to_owned();
-                    tx.internal().missions.insert(
-                        MISSION.into(),
-                        MissionMeta {
-                            owner_epoch: 1,
-                            owner_environment_id: env,
-                            checkpoint: None,
-                            ..Default::default()
-                        },
-                    );
-                    crate::mesh::pin_peer(tx, &pin, 0)
-                })
-                .await
-                .expect("host")
-                .expect("seed");
-            Self {
-                root: TempRoot(root),
-                daemon,
-                peer_key,
-                repo: std::fs::canonicalize(repo).expect("repo"),
-            }
+            Self::new_on(&core_host(), clock).await
         }
-
-        fn reopen(self) -> Self {
-            self.reopen_at("data/work")
-        }
-
-        fn reopen_at(self, work: &str) -> Self {
-            let Self {
-                root,
-                daemon,
-                peer_key,
-                repo,
-            } = self;
-            daemon.shutdown();
-            drop(daemon);
-            let daemon = open_daemon_at(&root.0, work, None);
-            Self {
-                root,
-                daemon,
-                peer_key,
-                repo,
-            }
-        }
-
-        /// Contained git needs the exclusive delegated cgroup: only `#[ignore]`d tests call this.
-        fn host(&self) -> DispatchHost {
-            let launcher = lane_process::test_launcher(self.daemon.mesh(), crate::SHIM_ENTRY);
-            DispatchHost::new(&self.daemon, launcher).expect("dispatch host")
-        }
-
-        fn begin_with(&self, lane: &str, worktree: &Path) -> Begin {
-            Begin {
-                mission_id: MISSION.into(),
-                lane_id: lane.into(),
-                agent_id: "agent-1".into(),
-                peer_env_id: PEER.into(),
-                repo_id: "repo".into(),
-                trust_profile: "default".into(),
-                worktree_path: worktree.to_string_lossy().into_owned(),
-                include_untracked: false,
-                lease_expires_at_ms: 1_000_000,
-            }
-        }
-
-        async fn tx<R: Send + 'static>(
-            &self,
-            decide: impl FnOnce(&mut Tx) -> Result<R, Rejection> + Send + 'static,
-        ) -> Result<R, Rejection> {
-            self.daemon.host(decide).await.expect("writer")
-        }
-
-        async fn begin(&self, lane: &str) -> Result<Begun, Rejection> {
-            let begin = self.begin_with(lane, &self.repo);
-            self.tx(move |tx| begin_dispatch(tx, &begin)).await
-        }
-
-        async fn sql(&self, statement: &'static str, id: String) {
-            self.tx(move |tx| {
-                tx.sql()
-                    .execute(statement, params![id])
-                    .map(drop)
-                    .map_err(sql_err)
-            })
-            .await
-            .expect("sql");
-        }
-
-        async fn row(&self, id: &str) -> DispatchRow {
-            load_row(&self.daemon, id).await.expect("row")
-        }
-
-        /// A credential lease the next Start registers as an outstanding dispatch credential.
-        async fn issuance(&self, expires_at_ms: i64) {
-            self.tx(move |tx| {
-                tx.sql()
-                    .execute(
-                        "INSERT INTO credential_issuances (account_key, peer_env_id, owner_epoch,
-                           grant_generation, token_generation, token_revision, expires_at_ms)
-                         VALUES ('claude:acct', ?1, 1, 1, 1, 0, ?2)",
-                        params![PEER, expires_at_ms],
-                    )
-                    .map(drop)
-                    .map_err(sql_err)
-            })
-            .await
-            .expect("issuance");
-        }
-
-        /// A dispatch that reached the peer: snapshot recorded and the start committed.
-        async fn started(&self, lane: &str) -> Begun {
-            let begun = self.begin(lane).await.expect("begin");
-            let (id, fence) = (begun.dispatch_id.clone(), begun.fence);
-            self.tx(move |tx| {
-                record_snapshot(tx, &id, fence, &"b".repeat(40), &"d".repeat(40))?;
-                commit_start(tx, &id, fence, "a1", "refs/akort/staging/x/a1", 10).map(drop)
-            })
-            .await
-            .expect("start");
-            begun
-        }
-    }
-
-    fn uncertain(result: Result<impl std::fmt::Debug, Rejection>) {
-        assert_eq!(
-            result.expect_err("guarded").code(),
-            Some(IssueCode::OwnershipUncertain)
-        );
     }
 
     #[test]
@@ -4253,7 +4057,7 @@ mod tests {
         .await
         .expect("mission");
         let paused = fx
-            .tx(|tx| Ok(crate::mission::reconcile_pause_pending(tx).len()))
+            .tx(|tx| Ok(akort_daemon_mission::mission::reconcile_pause_pending(tx).len()))
             .await
             .expect("reconcile");
         assert_eq!(paused, 0, "an active dispatch keeps the pause pending");
@@ -4274,7 +4078,7 @@ mod tests {
         .await
         .expect("quiesced");
         let paused = fx
-            .tx(|tx| Ok(crate::mission::reconcile_pause_pending(tx).len()))
+            .tx(|tx| Ok(akort_daemon_mission::mission::reconcile_pause_pending(tx).len()))
             .await
             .expect("reconcile");
         assert_eq!(paused, 1);
@@ -5405,112 +5209,6 @@ mod tests {
         assert_eq!(meta_of(&fx, META_CUTOVER).await, None);
     }
 
-    #[derive(Debug, Default, Clone, Copy)]
-    struct Calls {
-        negotiate: usize,
-        start: usize,
-        cancel: usize,
-        renew: usize,
-    }
-
-    /// An `OriginLink` that answers locally; Start and Renew replies park until the test releases them.
-    struct StubLink {
-        calls: tokio::sync::watch::Sender<Calls>,
-        hold_start: bool,
-        hold_renew: bool,
-        refuse_renew: AtomicBool,
-        start_gate: Semaphore,
-        renew_gate: Semaphore,
-        cancel_reply: parking_lot::Mutex<v1::Receipt>,
-    }
-
-    impl StubLink {
-        fn new(hold_start: bool, hold_renew: bool) -> Arc<Self> {
-            Arc::new(Self {
-                calls: tokio::sync::watch::channel(Calls::default()).0,
-                hold_start,
-                hold_renew,
-                refuse_renew: AtomicBool::new(false),
-                start_gate: Semaphore::new(0),
-                renew_gate: Semaphore::new(0),
-                cancel_reply: parking_lot::Mutex::new(v1::Receipt::default()),
-            })
-        }
-
-        async fn seen(&self, done: impl Fn(&Calls) -> bool) {
-            let mut calls = self.calls.subscribe();
-            tokio::time::timeout(Duration::from_secs(60), calls.wait_for(|c| done(c)))
-                .await
-                .expect("link call in time")
-                .expect("link alive");
-        }
-    }
-
-    impl OriginLink for StubLink {
-        fn negotiate<'a>(
-            &'a self,
-            _: &'a Arc<DaemonCore>,
-            _: &'a str,
-            _: v1::NegotiateBundleRefsRequest,
-        ) -> Io<'a, Result<v1::NegotiateBundleRefsResponse, Status>> {
-            self.calls.send_modify(|c| c.negotiate += 1);
-            Box::pin(async { Err(Status::unavailable("stub peer offline")) })
-        }
-
-        fn stream_bundle<'a>(
-            &'a self,
-            _: &'a Arc<DaemonCore>,
-            _: &'a str,
-            _: BundleChunkStream,
-        ) -> Io<'a, Result<v1::BundleReceipt, Status>> {
-            Box::pin(async { Err(Status::unavailable("stub peer offline")) })
-        }
-
-        fn start<'a>(
-            &'a self,
-            _: &'a Arc<DaemonCore>,
-            _: &'a str,
-            _: v1::StartRemoteLaneRequest,
-        ) -> Io<'a, Result<v1::Receipt, Status>> {
-            self.calls.send_modify(|c| c.start += 1);
-            Box::pin(async move {
-                if self.hold_start {
-                    self.start_gate.acquire().await.expect("gate").forget();
-                }
-                Ok(v1::Receipt::default())
-            })
-        }
-
-        fn cancel<'a>(
-            &'a self,
-            _: &'a Arc<DaemonCore>,
-            _: &'a str,
-            _: v1::CancelDispatchRequest,
-        ) -> Io<'a, Result<(v1::Receipt, [u8; 32]), Status>> {
-            let reply = self.cancel_reply.lock().clone();
-            self.calls.send_modify(|c| c.cancel += 1);
-            Box::pin(async move { Ok((reply, PEER_NOISE)) })
-        }
-
-        fn renew<'a>(
-            &'a self,
-            _: &'a Arc<DaemonCore>,
-            _: &'a str,
-            _: v1::RenewDispatchLeaseRequest,
-        ) -> Io<'a, Result<v1::Receipt, Status>> {
-            self.calls.send_modify(|c| c.renew += 1);
-            Box::pin(async move {
-                if self.refuse_renew.load(Ordering::Acquire) {
-                    return Err(Status::failed_precondition("return upload committed"));
-                }
-                if self.hold_renew {
-                    self.renew_gate.acquire().await.expect("gate").forget();
-                }
-                Ok(v1::Receipt::default())
-            })
-        }
-    }
-
     /// Installed and reconciled (ready) but with no worker running yet.
     async fn ready(fx: &Fixture, link: Arc<StubLink>, lease: Duration) -> Arc<Dispatcher> {
         let config = DispatcherConfig {
@@ -5554,25 +5252,6 @@ mod tests {
             })
             .await
             .expect("status")
-    }
-
-    fn branch_request(worktree: &Path, include_untracked: bool) -> v1::DispatchBranchRequest {
-        v1::DispatchBranchRequest {
-            meta: Some(v1::CommandMeta {
-                target: Some(v1::Target {
-                    mission_id: Some(MISSION.into()),
-                    node_id: Some(LANE.into()),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            }),
-            peer_env_id: PEER.into(),
-            repo_id: "repo".into(),
-            trust_profile: "default".into(),
-            worktree_path: worktree.to_string_lossy().into_owned(),
-            include_untracked,
-            ..Default::default()
-        }
     }
 
     #[tokio::test]
@@ -5624,52 +5303,6 @@ mod tests {
             fx.begin("lane-over").await.is_ok(),
             "terminal rows do not count"
         );
-    }
-
-    #[tokio::test]
-    #[ignore = "needs exclusive delegated cgroup; run via the systemd-run runner"]
-    async fn ledger_route_refuses_until_the_origin_is_ready() {
-        let fx = Fixture::new().await;
-        let request = branch_request(&fx.repo, true);
-        let route = |request: v1::DispatchBranchRequest| {
-            fx.tx(move |tx| crate::mesh_rpc::service::dispatch_branch(tx, &request))
-        };
-        let blocked = |result: Result<_, Rejection>| {
-            assert_eq!(
-                result.expect_err("not ready").code(),
-                Some(IssueCode::GateBlocked)
-            )
-        };
-        blocked(route(request.clone()).await);
-        let lease = Duration::from_secs(600);
-        let config = DispatcherConfig {
-            edit_fence: Arc::new(S8EditFence),
-            host: Some(fx.host()),
-            lease,
-            link: StubLink::new(false, false),
-        };
-        install(&fx.daemon, config).expect("install");
-        blocked(route(request.clone()).await);
-        boot_reconcile(&fx.daemon).await.expect("ready");
-        let before = fx.daemon.mesh().clock().now_ms();
-        let id = route(request.clone())
-            .await
-            .expect("staged")
-            .result
-            .expect("dispatch ref")
-            .id;
-        let row = fx.row(&id).await;
-        assert_eq!(
-            (
-                row.state,
-                row.fence,
-                row.lane_id.as_str(),
-                row.include_untracked
-            ),
-            (DispatchState::Staging, 1, LANE, true)
-        );
-        assert!(row.lease_expires_at_ms >= before + ms(lease));
-        uncertain(route(request).await);
     }
 
     #[tokio::test]

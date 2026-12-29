@@ -3846,17 +3846,146 @@ fn cancel_receipt(
     receipt
 }
 
+#[cfg(all(
+    any(test, all(feature = "test-support", feature = "mesh-test-hooks")),
+    target_os = "linux"
+))]
+#[doc(hidden)]
+pub mod test_support;
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use std::path::Path;
     use std::process::Command;
 
-    use tokio::sync::Notify;
-
+    use super::test_support::*;
     use super::*;
-    use crate::daemon::{AkortDaemon, DaemonConfig};
-    use crate::mesh::clock::FakeBootClock;
-    use crate::mesh::{BootClock, ChannelBinding, Locality, MeshPeer, PeerPin, Transport};
+    use crate::mesh::open_core::{core_host, open_core};
+    use crate::mesh::test_host::CoreConfig;
+    use crate::mesh::{BootClock, PeerPin};
+
+    impl Lanes {
+        async fn new(script: Option<&str>) -> Self {
+            Self::new_on(&core_host(), script).await
+        }
+
+        fn live(&self, dispatch_id: &str) -> Arc<LiveLane> {
+            self.lanes.live(dispatch_id).expect("a live driver")
+        }
+
+        fn hold_record(&self, state: ProcState, after: bool) -> Arc<TestHold> {
+            let hold = TestHold::new();
+            *self.lanes.record_hold.lock() = Some(RecordHold {
+                state,
+                after,
+                hold: hold.clone(),
+            });
+            hold
+        }
+
+        /// Launches `d1` at fence 1 and parks it at B0's last wait; the slot checkout's git runs pass that point first.
+        async fn lane_last_wait(&self) -> crate::mesh::failpoint::Barrier {
+            let spawned = self.hold_record(ProcState::Spawning, true);
+            self.launch("d1", 1).await;
+            spawned.reached().await;
+            let barrier = self
+                .daemon
+                .mesh()
+                .failpoints()
+                .barrier(Point::LaneProcessAfterSpawnBeforeGate);
+            spawned.release();
+            barrier.reached().await;
+            barrier
+        }
+
+        fn advance_past(&self, at_ms: i64) {
+            let by = at_ms + 1_000 - self.clock.now_ms();
+            self.clock
+                .advance(Duration::from_millis(u64::try_from(by).unwrap_or(0)));
+        }
+
+        async fn lease(&self, dispatch_id: &str) -> i64 {
+            let id = dispatch_id.to_owned();
+            self.daemon
+                .query_ledger(move |sql| {
+                    Ok(sql.query_row(
+                        "SELECT lease_expires_at FROM dispatch_worktrees WHERE dispatch_id = ?1",
+                        params![id],
+                        |r| r.get(0),
+                    )?)
+                })
+                .await
+                .expect("lease")
+        }
+
+        fn slot_dir(&self, slot_id: &str) -> PathBuf {
+            let index = slot_id.split_once(':').expect("slot id").0;
+            let work = std::fs::canonicalize(self.fx.0.join("work")).expect("work");
+            work.join(format!("pools/repo1/trusted/pool-{index}"))
+        }
+
+        fn hold_finalize(&self, at: FinalizeAt) -> Arc<TestHold> {
+            let hold = TestHold::new();
+            *self.lanes.finalize_hold.lock() = Some((at, hold.clone()));
+            hold
+        }
+
+        /// Commits a change into `d1`'s slot from the host; a lane has no git dir of its own to commit with.
+        async fn commit_in_slot(&self) {
+            let slot = self.slot_dir(&self.row("d1").await.1);
+            let mirror = self
+                .dispatch_host()
+                .layout
+                .mirror(ORIGIN, "repo1")
+                .expect("mirror");
+            std::fs::write(slot.join("tree/new.txt"), "changed\n").expect("write");
+            for args in [&["add", "-A"][..], &["commit", "-q", "-m", "lane work"][..]] {
+                let out = Command::new("git")
+                    .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                    .args(args)
+                    .env("GIT_DIR", slot.join("slot.git"))
+                    .env("GIT_WORK_TREE", slot.join("tree"))
+                    .env("GIT_ALTERNATE_OBJECT_DIRECTORIES", mirror.join("objects"))
+                    .output()
+                    .expect("git");
+                assert!(
+                    out.status.success(),
+                    "{args:?}: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+        }
+
+        /// Lets `attempts` pending return attempts back off, each after its backoff deadline is armed.
+        async fn advance_pending(&self, attempts: u64) {
+            let mut pending = self.lanes.pending_returns.subscribe();
+            for n in 1..=attempts {
+                pending.wait_for(|seen| *seen >= n).await.expect("pending");
+                self.clock.advance(RETURN_BACKOFF);
+            }
+        }
+
+        /// `d1`'s run is proven exited and its finalize is parked at `at`.
+        async fn finalize_parked(&self, script_change: bool, at: FinalizeAt) -> Arc<TestHold> {
+            let hold = self.hold_finalize(at);
+            self.launch("d1", 1).await;
+            hold.reached().await;
+            if script_change {
+                self.commit_in_slot().await;
+            }
+            hold
+        }
+
+        async fn assert_slot_freed(&self, slot_id: &str) {
+            assert!(
+                !self.owner_marker(slot_id).exists(),
+                "the claim is released"
+            );
+            assert!(
+                self.slot_released_at("d1").await.is_some(),
+                "slot_released_at_ms is recorded"
+            );
+        }
+    }
 
     fn scope() -> ReturnScope {
         ReturnScope {
@@ -3878,24 +4007,6 @@ mod tests {
             boot_id: "b".into(),
             state: ProcState::Exited,
             exited_at_ms: Some(1_000),
-        }
-    }
-
-    struct Fixture(PathBuf);
-
-    impl Fixture {
-        fn new(prefix: &str) -> Self {
-            let id = uuid::Uuid::now_v7().simple().to_string();
-            Self(PathBuf::from(format!(
-                "/tmp/{prefix}-{}",
-                &id[id.len() - 8..]
-            )))
-        }
-    }
-
-    impl Drop for Fixture {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
         }
     }
 
@@ -4032,7 +4143,7 @@ mod tests {
     #[tokio::test]
     async fn fence_is_read_through_one_accessor_and_never_decreases() {
         let fx = Fixture::new("akf");
-        let daemon = AkortDaemon::open(DaemonConfig::new(fx.0.join("state"))).expect("daemon");
+        let daemon = open_core(CoreConfig::new(fx.0.join("state"))).expect("daemon");
         let outcome = daemon
             .host(|tx| {
                 let sql = tx.sql();
@@ -4065,510 +4176,6 @@ mod tests {
         assert_eq!(outcome.1, Some(("env-a".to_owned(), 1, 0)));
         assert_eq!(outcome.2, [true, true, false, false, false, false]);
         assert_eq!(outcome.3, Some(("env-a".to_owned(), 2, 5)));
-    }
-
-    const ORIGIN: &str = "env-o";
-    const OTHER: &str = "env-x";
-
-    #[derive(Default)]
-    struct RecordingLink {
-        messages: Mutex<Vec<(String, String, v1::PeerPayload)>>,
-        returns: Mutex<Vec<(ReturnUpload, u64)>>,
-        /// Deliveries still to refuse with UNAVAILABLE (the origin is offline).
-        fail_deliveries: std::sync::atomic::AtomicUsize,
-        attempts: std::sync::atomic::AtomicUsize,
-        delivered: Notify,
-        /// Returns still to leave hanging forever (a crash mid-delivery); each one signals `return_started`.
-        hold_returns: std::sync::atomic::AtomicUsize,
-        return_started: Notify,
-        /// Answers for the next return attempts, in order; once empty every return is accepted.
-        return_script: Mutex<std::collections::VecDeque<Result<v1::BundleReceipt, Status>>>,
-        /// Every upload the link was asked to send, answered or not.
-        return_attempts: Mutex<Vec<ReturnUpload>>,
-        /// Heartbeat sends hang forever (a slow origin); each one signals `heartbeat_parked`.
-        park_heartbeats: std::sync::atomic::AtomicBool,
-        heartbeat_parked: Notify,
-    }
-
-    impl RecordingLink {
-        fn script_returns(
-            &self,
-            answers: impl IntoIterator<Item = Result<v1::BundleReceipt, Status>>,
-        ) {
-            self.return_script.lock().extend(answers);
-        }
-    }
-
-    impl PeerLink for RecordingLink {
-        fn deliver<'a>(
-            &'a self,
-            _daemon: &'a Arc<DaemonCore>,
-            env_id: &'a str,
-            message_id: &'a str,
-            payload: v1::PeerPayload,
-        ) -> Io<'a, Result<(), Status>> {
-            use std::sync::atomic::Ordering;
-            self.attempts.fetch_add(1, Ordering::SeqCst);
-            let refuse = self
-                .fail_deliveries
-                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
-                .is_ok();
-            if refuse {
-                return Box::pin(async { Err(Status::unavailable("origin offline")) });
-            }
-            if message_id.starts_with("heartbeat:") && self.park_heartbeats.load(Ordering::SeqCst) {
-                self.heartbeat_parked.notify_one();
-                return Box::pin(std::future::pending());
-            }
-            self.messages
-                .lock()
-                .push((env_id.to_owned(), message_id.to_owned(), payload));
-            self.delivered.notify_one();
-            Box::pin(async { Ok(()) })
-        }
-
-        fn return_lane<'a>(
-            &'a self,
-            _daemon: &'a Arc<DaemonCore>,
-            _env_id: &'a str,
-            upload: ReturnUpload,
-        ) -> Io<'a, Result<v1::BundleReceipt, Status>> {
-            self.return_attempts.lock().push(upload.clone());
-            let held = self
-                .hold_returns
-                .try_update(
-                    std::sync::atomic::Ordering::SeqCst,
-                    std::sync::atomic::Ordering::SeqCst,
-                    |left| left.checked_sub(1),
-                )
-                .is_ok();
-            if held {
-                self.return_started.notify_one();
-                return Box::pin(std::future::pending());
-            }
-            if let Some(answer) = self.return_script.lock().pop_front() {
-                return Box::pin(async move { answer });
-            }
-            let bytes = upload
-                .bundle
-                .as_ref()
-                .and_then(|path| std::fs::metadata(path).ok())
-                .map_or(0, |meta| meta.len());
-            let dispatch_id = upload.dispatch_id.clone();
-            self.returns.lock().push((upload, bytes));
-            Box::pin(async move {
-                Ok(v1::BundleReceipt {
-                    dispatch_id,
-                    accepted: true,
-                    ..Default::default()
-                })
-            })
-        }
-    }
-
-    fn host_git(repo: &Path, args: &[&str]) -> String {
-        let out = Command::new("git")
-            .args(["-c", "user.name=t", "-c", "user.email=t@t", "-C"])
-            .arg(repo)
-            .args(args)
-            .output()
-            .expect("host git");
-        assert!(
-            out.status.success(),
-            "{args:?}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        String::from_utf8(out.stdout)
-            .expect("utf8")
-            .trim()
-            .to_owned()
-    }
-
-    struct Lanes {
-        fx: Fixture,
-        clock: Arc<FakeBootClock>,
-        daemon: Arc<AkortDaemon>,
-        lanes: Arc<PeerLanes>,
-        link: Arc<RecordingLink>,
-        tip: String,
-        script: Option<String>,
-    }
-
-    fn install_lanes(
-        daemon: &Arc<AkortDaemon>,
-        script: Option<&str>,
-        link: &Arc<RecordingLink>,
-    ) -> Arc<PeerLanes> {
-        let lanes = PeerLanes::new(
-            AcceptPolicy {
-                origins: Some([ORIGIN.to_owned()].into()),
-                trust_profiles: None,
-                max_concurrent: 2,
-            },
-            Arc::new(ContainedAgentRunner {
-                state_dir: daemon.state_dir().to_path_buf(),
-            }),
-            script.map(|script| LaneCommand {
-                program: "/bin/sh".into(),
-                args: vec!["-c".into(), script.into()],
-            }),
-            RunLimits {
-                memory_bytes: 512 * 1024 * 1024,
-                pids: 64,
-                cpu_millicores: 1000,
-                fsize_bytes: None,
-                nofile: Some(256),
-            },
-            link.clone(),
-        )
-        .with_host(Arc::new(test_host));
-        let lanes = Arc::new(lanes);
-        install(daemon, lanes.clone()).expect("install");
-        lanes
-    }
-
-    /// `DispatchHost::for_daemon` with the libtest shim instead of the akortd binary.
-    fn test_host(daemon: &Arc<DaemonCore>) -> Result<DispatchHost, DaemonError> {
-        DispatchHost::new(
-            daemon,
-            lane_process::test_launcher(daemon.mesh(), crate::SHIM_ENTRY),
-        )
-    }
-
-    fn code<T>(result: Result<T, Status>) -> Result<(), tonic::Code> {
-        result.map(|_| ()).map_err(|status| status.code())
-    }
-
-    fn peer_ctx(env_id: &str) -> ConnCtx {
-        ConnCtx {
-            locality: Locality::Remote,
-            transport: Transport::MeshNoise,
-            binding: ChannelBinding::Noise([4; 32]),
-            mesh_peer: Some(MeshPeer {
-                env_id: env_id.to_owned(),
-                noise_static: [1; 32],
-            }),
-            device_static: None,
-        }
-    }
-
-    impl Lanes {
-        async fn new(script: Option<&str>) -> Self {
-            let fx = Fixture::new("akl7");
-            let (state, work) = (fx.0.join("state"), fx.0.join("work"));
-            std::fs::create_dir_all(&state).expect("state");
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("epoch")
-                .as_millis();
-            let clock = Arc::new(FakeBootClock::new(i64::try_from(now).expect("ms")));
-            let daemon = AkortDaemon::open(
-                DaemonConfig::new(&state)
-                    .with_mesh_work_root(&work)
-                    .with_mesh_clock(clock.clone()),
-            )
-            .expect("daemon");
-            let host = test_host(&daemon).expect("host");
-            let mirror = host.layout.mirror(ORIGIN, "repo1").expect("mirror");
-            host.owned_repo(&mirror, Vec::new()).expect("mirror init");
-            let src = fx.0.join("src");
-            std::fs::create_dir_all(&src).expect("src");
-            host_git(&src, &["init", "-q", "-b", "main"]);
-            std::fs::write(src.join("a.txt"), "a\n").expect("a");
-            host_git(&src, &["add", "-A"]);
-            host_git(&src, &["commit", "-q", "-m", "one"]);
-            let tip = host_git(&src, &["rev-parse", "HEAD"]);
-            host_git(
-                &src,
-                &[
-                    "push",
-                    "-q",
-                    mirror.to_str().expect("utf8"),
-                    "main:refs/akort/staging/d1/a1",
-                ],
-            );
-            daemon
-                .host(|tx| {
-                    for (env, key) in [(ORIGIN, 1u8), (OTHER, 2u8)] {
-                        let pin = PeerPin {
-                            env_id: env.into(),
-                            ed25519_pub: [key; 32],
-                            noise_x25519_pub: [key; 32],
-                            sealing_x25519_pub: [key; 32],
-                            revoked: false,
-                        };
-                        crate::mesh::pin_peer(tx, &pin, 1)?;
-                    }
-                    Ok(())
-                })
-                .await
-                .expect("host")
-                .expect("pins");
-            let link = Arc::new(RecordingLink::default());
-            let lanes = install_lanes(&daemon, script, &link);
-            boot_reconcile(&daemon).await.expect("reconcile");
-            Self {
-                fx,
-                clock,
-                daemon,
-                lanes,
-                link,
-                tip,
-                script: script.map(str::to_owned),
-            }
-        }
-
-        /// The crash half of a gate: shut the daemon down, reopen its state, install fresh lanes, no reconcile yet.
-        fn reopen(self) -> Self {
-            let Self {
-                fx,
-                clock,
-                daemon,
-                lanes,
-                link,
-                tip,
-                script,
-            } = self;
-            lanes.abandon_supervisors();
-            daemon.shutdown();
-            drop((daemon, lanes));
-            let config = DaemonConfig::new(fx.0.join("state"))
-                .with_mesh_work_root(fx.0.join("work"))
-                .with_mesh_clock(clock.clone());
-            let daemon = AkortDaemon::open(config).expect("reopen");
-            let lanes = install_lanes(&daemon, script.as_deref(), &link);
-            Self {
-                fx,
-                clock,
-                daemon,
-                lanes,
-                link,
-                tip,
-                script,
-            }
-        }
-
-        async fn stage(&self, dispatch_id: &str, fence: u64) {
-            let now = self.daemon.mesh().clock().now_ms();
-            stage_attempt(&self.daemon, dispatch_id, &self.tip, fence, now).await;
-        }
-
-        /// Stages `dispatch_id` at `fence` and starts it; the lane launches in its daemon-owned task.
-        async fn launch(&self, dispatch_id: &str, fence: u64) {
-            self.stage(dispatch_id, fence).await;
-            start(
-                &self.daemon,
-                &peer_ctx(ORIGIN),
-                self.request(dispatch_id, fence),
-            )
-            .await
-            .expect("start");
-        }
-
-        fn live(&self, dispatch_id: &str) -> Arc<LiveLane> {
-            self.lanes.live(dispatch_id).expect("a live driver")
-        }
-
-        async fn ack(&self, dispatch_id: &str, fence: u64) -> v1::CancelAck {
-            outbox_ack(&self.daemon, dispatch_id, fence)
-                .await
-                .expect("a queued CancelAck")
-        }
-
-        /// `(state, sandbox_proc_state, sandbox_exited_at_ms, failure_detail, has return_upload)`.
-        async fn settled_row(
-            &self,
-            dispatch_id: &str,
-        ) -> (String, Option<String>, Option<i64>, Option<String>, bool) {
-            let id = dispatch_id.to_owned();
-            self.daemon
-                .query_ledger(move |sql| {
-                    Ok(sql.query_row(
-                        "SELECT state, sandbox_proc_state, sandbox_exited_at_ms, failure_detail,
-                                return_upload IS NOT NULL
-                         FROM dispatch_worktrees WHERE dispatch_id = ?1",
-                        params![id],
-                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-                    )?)
-                })
-                .await
-                .expect("row")
-        }
-
-        fn hold_record(&self, state: ProcState, after: bool) -> Arc<TestHold> {
-            let hold = TestHold::new();
-            *self.lanes.record_hold.lock() = Some(RecordHold {
-                state,
-                after,
-                hold: hold.clone(),
-            });
-            hold
-        }
-
-        /// Launches `d1` at fence 1 and parks it at B0's last wait; the slot checkout's git runs pass that point first.
-        async fn lane_last_wait(&self) -> crate::mesh::failpoint::Barrier {
-            let spawned = self.hold_record(ProcState::Spawning, true);
-            self.launch("d1", 1).await;
-            spawned.reached().await;
-            let barrier = self
-                .daemon
-                .mesh()
-                .failpoints()
-                .barrier(Point::LaneProcessAfterSpawnBeforeGate);
-            spawned.release();
-            barrier.reached().await;
-            barrier
-        }
-
-        fn advance_past(&self, at_ms: i64) {
-            let by = at_ms + 1_000 - self.clock.now_ms();
-            self.clock
-                .advance(Duration::from_millis(u64::try_from(by).unwrap_or(0)));
-        }
-
-        async fn lease(&self, dispatch_id: &str) -> i64 {
-            let id = dispatch_id.to_owned();
-            self.daemon
-                .query_ledger(move |sql| {
-                    Ok(sql.query_row(
-                        "SELECT lease_expires_at FROM dispatch_worktrees WHERE dispatch_id = ?1",
-                        params![id],
-                        |r| r.get(0),
-                    )?)
-                })
-                .await
-                .expect("lease")
-        }
-
-        fn request(&self, dispatch_id: &str, fence: u64) -> v1::StartRemoteLaneRequest {
-            let lease = self.daemon.mesh().clock().now_ms() + 600_000;
-            v1::StartRemoteLaneRequest {
-                meta: None,
-                dispatch_id: dispatch_id.into(),
-                lane_id: "lane-1".into(),
-                repo_id: "repo1".into(),
-                attempt_id: "a1".into(),
-                staging_ref: format!("refs/akort/staging/{dispatch_id}/a1"),
-                tip_sha: self.tip.clone(),
-                owner_epoch: 1,
-                dispatch_fence: fence,
-                trust_profile: "trusted".into(),
-                lease_expires_at: canon::timestamp_from_ms(lease as u64).ok(),
-            }
-        }
-
-        fn renewal(&self, dispatch_id: &str, fence: u64) -> v1::RenewDispatchLeaseRequest {
-            let lease = self.daemon.mesh().clock().now_ms() + 900_000;
-            v1::RenewDispatchLeaseRequest {
-                meta: None,
-                dispatch_id: dispatch_id.into(),
-                dispatch_fence: fence,
-                lease_expires_at: canon::timestamp_from_ms(lease as u64).ok(),
-            }
-        }
-
-        async fn row(&self, dispatch_id: &str) -> (String, String, Option<String>) {
-            let id = dispatch_id.to_owned();
-            self.daemon
-                .query_ledger(move |sql| {
-                    Ok(sql.query_row(
-                        "SELECT state, slot_id, sandbox_cgroup_path FROM dispatch_worktrees WHERE dispatch_id = ?1",
-                        params![id],
-                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                    )?)
-                })
-                .await
-                .expect("row")
-        }
-
-        fn owner_marker(&self, slot_id: &str) -> PathBuf {
-            let index = slot_id.split_once(':').expect("slot id").0;
-            let work = std::fs::canonicalize(self.fx.0.join("work")).expect("work");
-            work.join(format!("pools/repo1/trusted/pool-{index}.owner"))
-        }
-
-        fn slot_dir(&self, slot_id: &str) -> PathBuf {
-            let index = slot_id.split_once(':').expect("slot id").0;
-            let work = std::fs::canonicalize(self.fx.0.join("work")).expect("work");
-            work.join(format!("pools/repo1/trusted/pool-{index}"))
-        }
-
-        fn hold_finalize(&self, at: FinalizeAt) -> Arc<TestHold> {
-            let hold = TestHold::new();
-            *self.lanes.finalize_hold.lock() = Some((at, hold.clone()));
-            hold
-        }
-
-        /// Commits a change into `d1`'s slot from the host; a lane has no git dir of its own to commit with.
-        async fn commit_in_slot(&self) {
-            let slot = self.slot_dir(&self.row("d1").await.1);
-            let mirror = test_host(&self.daemon)
-                .expect("host")
-                .layout
-                .mirror(ORIGIN, "repo1")
-                .expect("mirror");
-            std::fs::write(slot.join("tree/new.txt"), "changed\n").expect("write");
-            for args in [&["add", "-A"][..], &["commit", "-q", "-m", "lane work"][..]] {
-                let out = Command::new("git")
-                    .args(["-c", "user.name=t", "-c", "user.email=t@t"])
-                    .args(args)
-                    .env("GIT_DIR", slot.join("slot.git"))
-                    .env("GIT_WORK_TREE", slot.join("tree"))
-                    .env("GIT_ALTERNATE_OBJECT_DIRECTORIES", mirror.join("objects"))
-                    .output()
-                    .expect("git");
-                assert!(
-                    out.status.success(),
-                    "{args:?}: {}",
-                    String::from_utf8_lossy(&out.stderr)
-                );
-            }
-        }
-
-        /// Lets `attempts` pending return attempts back off, each after its backoff deadline is armed.
-        async fn advance_pending(&self, attempts: u64) {
-            let mut pending = self.lanes.pending_returns.subscribe();
-            for n in 1..=attempts {
-                pending.wait_for(|seen| *seen >= n).await.expect("pending");
-                self.clock.advance(RETURN_BACKOFF);
-            }
-        }
-
-        async fn slot_released_at(&self, dispatch_id: &str) -> Option<i64> {
-            let id = dispatch_id.to_owned();
-            self.daemon
-                .query_ledger(move |sql| {
-                    Ok(sql.query_row(
-                        "SELECT slot_released_at_ms FROM dispatch_worktrees WHERE dispatch_id = ?1",
-                        params![id],
-                        |r| r.get(0),
-                    )?)
-                })
-                .await
-                .expect("row")
-        }
-
-        /// `d1`'s run is proven exited and its finalize is parked at `at`.
-        async fn finalize_parked(&self, script_change: bool, at: FinalizeAt) -> Arc<TestHold> {
-            let hold = self.hold_finalize(at);
-            self.launch("d1", 1).await;
-            hold.reached().await;
-            if script_change {
-                self.commit_in_slot().await;
-            }
-            hold
-        }
-
-        async fn assert_slot_freed(&self, slot_id: &str) {
-            assert!(
-                !self.owner_marker(slot_id).exists(),
-                "the claim is released"
-            );
-            assert!(
-                self.slot_released_at("d1").await.is_some(),
-                "slot_released_at_ms is recorded"
-            );
-        }
     }
 
     fn refusal() -> v1::BundleReceipt {
@@ -4707,8 +4314,8 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(60), collected)
             .await
             .expect("the tick runs the staged-attempt GC");
-        let mirror = test_host(&lanes.daemon)
-            .expect("host")
+        let mirror = lanes
+            .dispatch_host()
             .layout
             .mirror(ORIGIN, "repo1")
             .expect("mirror");
@@ -4754,7 +4361,7 @@ mod tests {
     async fn start_is_refused_by_install_command_and_policy() {
         let fx = Fixture::new("akn7");
         std::fs::create_dir_all(fx.0.join("state")).expect("state");
-        let bare = AkortDaemon::open(DaemonConfig::new(fx.0.join("state"))).expect("daemon");
+        let bare = open_core(CoreConfig::new(fx.0.join("state"))).expect("daemon");
         let lanes = Lanes::new(None).await;
         let request = lanes.request("d1", 1);
         let not_installed = start(&bare, &peer_ctx(ORIGIN), request.clone())
@@ -4898,10 +4505,10 @@ mod tests {
     }
 
     /// Lanes installed but not yet reconciled, on a daemon without a work root; needs no cgroup.
-    fn unreconciled(link: &Arc<RecordingLink>) -> (Fixture, Arc<AkortDaemon>) {
+    fn unreconciled(link: &Arc<RecordingLink>) -> (Fixture, Arc<DaemonCore>) {
         let fx = Fixture::new("akr7");
         std::fs::create_dir_all(fx.0.join("state")).expect("state");
-        let daemon = AkortDaemon::open(DaemonConfig::new(fx.0.join("state"))).expect("daemon");
+        let daemon = open_core(CoreConfig::new(fx.0.join("state"))).expect("daemon");
         let lanes = PeerLanes::new(
             AcceptPolicy::default(),
             Arc::new(ContainedAgentRunner {
@@ -4915,7 +4522,7 @@ mod tests {
         (fx, daemon)
     }
 
-    async fn outbox_state(daemon: &AkortDaemon, message_id: &str) -> String {
+    async fn outbox_state(daemon: &DaemonCore, message_id: &str) -> String {
         let id = message_id.to_owned();
         daemon
             .query_ledger(move |sql| {
@@ -4930,7 +4537,7 @@ mod tests {
     }
 
     /// Waits on `progress` until `message_id` is `sent`; the receiver predates the read, so no commit is missed.
-    async fn until_sent(daemon: &AkortDaemon, lanes: &PeerLanes, message_id: &str) {
+    async fn until_sent(daemon: &DaemonCore, lanes: &PeerLanes, message_id: &str) {
         let mut progress = lanes.progress();
         while outbox_state(daemon, message_id).await != "sent" {
             progress.changed().await.expect("progress");
@@ -5261,64 +4868,13 @@ mod tests {
         }
     }
 
-    /// A staged `peer_receive` attempt `a1` bound to `(ORIGIN, repo1, epoch 1, fence)`, staged at `staged_at_ms`
-    /// under ORIGIN's pin key `[1; 32]`.
-    async fn stage_attempt(
-        daemon: &Arc<AkortDaemon>,
-        dispatch_id: &str,
-        tip: &str,
-        fence: u64,
-        staged_at_ms: i64,
-    ) {
-        let (id, tip) = (dispatch_id.to_owned(), tip.to_owned());
-        let in_ref = super::bundle::dispatch_in_ref(dispatch_id);
-        write(daemon, move |sql, _| {
-            sql.execute(
-                "INSERT INTO quarantine_attempts (dispatch_id, attempt_id, direction, state, tip_sha,
-                   origin_env_id, repo_id, owner_epoch, dispatch_fence, ref_name, staged_at_ms, gc_due_at_ms,
-                   pin_ed25519)
-                 VALUES (?1, 'a1', 'peer_receive', 'staged', ?2, ?3, 'repo1', 1, ?4, ?5, ?6, ?6, ?7)",
-                params![id, tip, ORIGIN, fence as i64, in_ref, staged_at_ms, [1u8; 32].to_vec()],
-            )
-            .map_err(internal)
-        })
-        .await
-        .expect("staged");
-    }
-
-    async fn outbox_ack(
-        daemon: &Arc<AkortDaemon>,
-        dispatch_id: &str,
-        fence: u64,
-    ) -> Option<v1::CancelAck> {
-        use prost::Message;
-        let id = cancel_ack_id(dispatch_id, fence);
-        let bytes: Option<Vec<u8>> = daemon
-            .query_ledger(move |sql| {
-                Ok(sql
-                    .query_row(
-                        "SELECT payload FROM peer_outbox WHERE message_id = ?1",
-                        params![id],
-                        |r| r.get(0),
-                    )
-                    .optional()?)
-            })
-            .await
-            .expect("outbox");
-        let payload = v1::PeerPayload::decode(bytes?.as_slice()).expect("payload");
-        match payload.kind {
-            Some(v1::peer_payload::Kind::CancelAck(ack)) => Some(ack),
-            other => panic!("expected a CancelAck, got {other:?}"),
-        }
-    }
-
     fn acked_ms(ack: &v1::CancelAck) -> i64 {
         let at = canon::timestamp_ms(ack.acked_at.as_ref().expect("acked_at")).expect("ms");
         i64::try_from(at).expect("ms")
     }
 
     /// Ready lanes (no cgroup needed) with both peers pinned.
-    async fn ready(link: &Arc<RecordingLink>) -> (Fixture, Arc<AkortDaemon>) {
+    async fn ready(link: &Arc<RecordingLink>) -> (Fixture, Arc<DaemonCore>) {
         let (fx, daemon) = unreconciled(link);
         daemon
             .host(|tx| {
@@ -5357,7 +4913,7 @@ mod tests {
     }
 
     async fn try_admit(
-        daemon: &Arc<AkortDaemon>,
+        daemon: &Arc<DaemonCore>,
         origin: &str,
         request: v1::StartRemoteLaneRequest,
     ) -> Result<Admitted, Status> {
@@ -5374,16 +4930,6 @@ mod tests {
             )
         })
         .await
-    }
-
-    async fn scalar<T: rusqlite::types::FromSql + Send + 'static>(
-        daemon: &Arc<AkortDaemon>,
-        query: &'static str,
-    ) -> T {
-        daemon
-            .query_ledger(move |sql| Ok(sql.query_row(query, [], |r| r.get(0))?))
-            .await
-            .expect(query)
     }
 
     #[tokio::test]
@@ -6455,23 +6001,6 @@ mod tests {
         lanes.assert_slot_freed(&slot_id).await;
     }
 
-    /// Waits on `progress` (taken before each read) until `d`'s row state satisfies `done`; bounded so a lost wake fails.
-    async fn until_state(lanes: &Lanes, dispatch_id: &str, done: impl Fn(&str) -> bool) -> String {
-        let wait = async {
-            let mut progress = lanes.lanes.progress();
-            loop {
-                let state = lanes.row(dispatch_id).await.0;
-                if done(&state) {
-                    return state;
-                }
-                progress.changed().await.expect("progress");
-            }
-        };
-        tokio::time::timeout(Duration::from_secs(60), wait)
-            .await
-            .unwrap_or_else(|_| panic!("{dispatch_id} never reached the expected state"))
-    }
-
     async fn settled_within(lanes: &Lanes, dispatch_id: &str) {
         tokio::time::timeout(Duration::from_secs(60), lanes.lanes.settled(dispatch_id))
             .await
@@ -6617,145 +6146,6 @@ mod tests {
         settled_within(&lanes, "d1").await;
         assert_eq!(lanes.row("d1").await.0, "cancelled");
         assert!(lanes.ack("d1", 2).await.exit_proven);
-    }
-
-    #[tokio::test]
-    #[ignore = "needs exclusive delegated cgroup; run via the systemd-run runner in tests/bundle_security_containment.rs"]
-    async fn a_failed_command_recovery_closes_admission_and_the_tick_settles_once_proven() {
-        let lanes = Lanes::new(Some("exec sleep 600")).await;
-        lanes.launch("d1", 1).await;
-        until_state(&lanes, "d1", |state| state == "running").await;
-        let slot_id = lanes.row("d1").await.1;
-        let ghost = seed_ghost_command(&lanes).await;
-
-        let lanes = lanes.reopen();
-        let _ = super::super::remote_command::boot_reconcile(&lanes.daemon).await;
-        let report = boot_reconcile(&lanes.daemon).await.expect("reconcile");
-        assert_eq!(report.unproven, vec!["d1".to_owned()]);
-        assert!(report.settled.is_empty());
-        let (state, proc_state, _, _, _) = lanes.settled_row("d1").await;
-        assert_eq!(
-            (state.as_str(), proc_state.as_deref()),
-            ("stopping", Some("exited")),
-            "the lane is proven exited; admission closed before readiness while its command is unproven"
-        );
-        assert!(lanes.owner_marker(&slot_id).exists(), "the slot is kept");
-        assert_eq!(lanes.slot_released_at("d1").await, None);
-        assert!(
-            lanes.link.returns.lock().is_empty(),
-            "no return is finalized"
-        );
-
-        let mut command = Request::new(v1::RunRemoteCommandRequest {
-            meta: Some(v1::CommandMeta {
-                client_request_id: super::super::remote_command::command_request_id(
-                    ORIGIN, "c-new",
-                ),
-                device_id: format!("peer:{ORIGIN}"),
-                target: Some(v1::Target {
-                    environment_id: lanes.daemon.environment_id().to_owned(),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            }),
-            command_id: "c-new".into(),
-            dispatch_id: "d1".into(),
-            lane_id: "lane-1".into(),
-            dispatch_fence: 1,
-            lease_id: "lease-d1".into(),
-            lease_fence: 1,
-            command_label: "build".into(),
-            argv: vec!["/bin/true".into()],
-        });
-        command.extensions_mut().insert(peer_ctx(ORIGIN));
-        let admitted =
-            crate::mesh_rpc::remote_command::run_remote_command(&lanes.daemon, command).await;
-        assert!(
-            admitted.as_ref().is_ok_and(|receipt| {
-                receipt.issue.as_ref().and_then(|issue| issue.code)
-                    == Some(v1::IssueCode::GateBlocked as i32)
-            }),
-            "no command is admitted into a lane without a supervisor: {admitted:?}"
-        );
-        let launched: i64 = scalar(
-            &lanes.daemon,
-            "SELECT COUNT(*) FROM remote_commands WHERE command_id = 'c-new'",
-        )
-        .await;
-        assert_eq!(launched, 0);
-        assert_eq!(
-            code(renew(&lanes.daemon, &peer_ctx(ORIGIN), lanes.renewal("d1", 1)).await),
-            Err(tonic::Code::FailedPrecondition),
-            "nor is its lease renewed"
-        );
-
-        flush_outbox(&lanes.daemon).await;
-        assert!(
-            lanes.owner_marker(&slot_id).exists(),
-            "nor freed by the tick while the command is unproven"
-        );
-        assert_eq!(lanes.row("d1").await.0, "stopping");
-        std::fs::create_dir(&ghost).expect("the command's cgroup is reachable again");
-        let wait = async {
-            let mut progress = lanes.lanes.progress();
-            flush_outbox(&lanes.daemon).await;
-            while lanes.slot_released_at("d1").await.is_none() {
-                progress.changed().await.expect("progress");
-                flush_outbox(&lanes.daemon).await;
-            }
-        };
-        tokio::time::timeout(Duration::from_secs(60), wait)
-            .await
-            .expect("the tick settles the lane once its command's exit is proven");
-        assert_eq!(lanes.row("d1").await.0, "expired");
-        let notice = lanes.ack("d1", 1).await;
-        assert!(notice.exit_proven);
-        assert!(!lanes.owner_marker(&slot_id).exists(), "the slot is freed");
-    }
-
-    /// Gives `d1` a resource lease and an attached command whose cgroup is gone without a recorded exit; returns that path.
-    async fn seed_ghost_command(lanes: &Lanes) -> PathBuf {
-        lanes
-            .daemon
-            .host(|tx| {
-                tx.put(v1::Lease {
-                    r#ref: Some(tx.make_ref("leases", "lease-d1", 1)),
-                    environment_id: tx.env.to_owned(),
-                    resource_key: "build".into(),
-                    slots: 1,
-                    holder_id: "d1".into(),
-                    fence: 1,
-                    acquired_at: None,
-                    revoking: false,
-                    ..Default::default()
-                });
-                Ok(())
-            })
-            .await
-            .expect("host")
-            .expect("a resource lease the origin still holds");
-        let ghost = CgroupRoot::ensure()
-            .expect("delegated cgroup v2")
-            .runs
-            .join("run-cmd-ghost-b2");
-        let (ghost_path, boot_id) = (
-            ghost.to_string_lossy().into_owned(),
-            lanes.daemon.mesh().clock().boot_id(),
-        );
-        write(&lanes.daemon, move |sql, _| {
-            sql.execute(
-                "INSERT INTO remote_commands (command_id, mission_id, lane_id, peer_env_id, owner_epoch,
-                   dispatch_fence, lease_id, lease_fence, state, updated_cursor, dispatch_id, slot_claim,
-                   sandbox_cgroup_path, sandbox_shim_pid, sandbox_start_identity, sandbox_boot_id, sandbox_proc_state)
-                 VALUES ('c-ghost', '', 'lane-1', ?1, 1, 1, 'lease-d1', 1, 'running', 0, 'd1', '',
-                   ?2, 1, 'gone', ?3, 'running')",
-                params![ORIGIN, ghost_path, boot_id],
-            )
-            .map_err(internal)
-        })
-        .await
-        .expect("an attached command whose cgroup vanished without a recorded exit");
-        ghost
     }
 
     #[tokio::test]

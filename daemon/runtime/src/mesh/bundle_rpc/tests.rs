@@ -2,11 +2,12 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 use super::*;
-use crate::daemon::AkortDaemon;
 use crate::mesh::bundle::dispatch_in_ref;
 use crate::mesh::bundle::test_support::host_git;
 use crate::mesh::lane_process;
+use crate::mesh::open_core::open_core;
 use crate::mesh::quarantine::AttemptBinding;
+use crate::mesh::test_host::CoreConfig;
 
 fn mesh_ctx(env_id: &str) -> ConnCtx {
     use crate::mesh::{ChannelBinding, Locality, MeshPeer, Transport};
@@ -31,12 +32,11 @@ fn negotiation(tip: &str) -> v1::NegotiateBundleRefsRequest {
 }
 
 /// Two pinned origins, `env-a` and `env-b`, on a daemon with a mesh work root under `root`.
-async fn two_origin_daemon(root: &Path) -> Arc<AkortDaemon> {
+async fn two_origin_daemon(root: &Path) -> Arc<DaemonCore> {
     use crate::mesh::PeerPin;
-    let daemon = AkortDaemon::open(
-        crate::daemon::DaemonConfig::new(root.join("state")).with_mesh_work_root(root.join("work")),
-    )
-    .expect("daemon");
+    let daemon =
+        open_core(CoreConfig::new(root.join("state")).with_mesh_work_root(root.join("work")))
+            .expect("daemon");
     daemon
         .host(|tx| {
             for (env, key) in [("env-a", 1u8), ("env-b", 2u8)] {
@@ -137,7 +137,7 @@ async fn negotiation_answers_only_from_the_callers_own_mirror() {
 /// A peer host over a two-origin daemon, with `env-a`'s `repo1` mirror holding `base`.
 struct PeerFixture {
     root: PathBuf,
-    daemon: Arc<AkortDaemon>,
+    daemon: Arc<DaemonCore>,
     host: DispatchHost,
     src: PathBuf,
     mirror: PathBuf,
@@ -448,7 +448,7 @@ async fn stream_git_bundle_answers_unavailable_until_peer_lanes_are_ready() {
             env_id: "env-a".into(),
             noise_static: [1; 32],
         }),
-        ..ConnCtx::from_peer_transport(crate::daemon::PeerTransport::InProcess)
+        ..ConnCtx::from_peer_transport(crate::identity::PeerTransport::InProcess)
     };
     let chunks = tokio_stream::iter(Vec::<Result<v1::BundleChunk, tonic::Status>>::new());
     let refused = stream_git_bundle(&daemon, &ctx, chunks)

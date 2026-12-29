@@ -521,9 +521,10 @@ mod tests {
 
     use super::*;
     use crate::containment::ContainmentPolicy;
-    use crate::daemon::{AkortDaemon, DaemonConfig};
     use crate::mesh::failpoint::Point;
     use crate::mesh::lane_process;
+    use crate::mesh::open_core::open_core;
+    use crate::mesh::test_host::CoreConfig;
 
     fn host_git(repo: &Path, args: &[&str]) -> String {
         let out = Command::new("git")
@@ -565,7 +566,7 @@ mod tests {
             for dir in ["state", "data/ro", "data/repo", "data/imp.git"] {
                 std::fs::create_dir_all(root.join(dir)).expect("dir");
             }
-            let daemon = AkortDaemon::open(DaemonConfig::new(root.join("state"))).expect("daemon");
+            let daemon = open_core(CoreConfig::new(root.join("state"))).expect("daemon");
             let launcher = lane_process::test_launcher(daemon.mesh(), crate::SHIM_ENTRY);
             let sandbox = GitSandbox::new(
                 ContainmentPolicy::new(),
@@ -586,7 +587,7 @@ mod tests {
             host_git(&repo, &["update-ref", "refs/akort/keep", &new]);
             host_git(&repo, &["reset", "-q", "--hard", &old]);
             let promoter = Promoter {
-                daemon: daemon.core().clone(),
+                daemon: daemon.clone(),
                 sandbox,
                 launcher,
                 ro_dir: root.join("data/ro"),

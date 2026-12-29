@@ -69,7 +69,8 @@ fn pake_status(error: PakeError) -> Status {
     }
 }
 
-fn key32(bytes: &[u8]) -> Result<[u8; 32], Status> {
+#[doc(hidden)]
+pub fn key32(bytes: &[u8]) -> Result<[u8; 32], Status> {
     bytes
         .try_into()
         .map_err(|_| Status::invalid_argument("expected a 32-byte key"))
@@ -1374,319 +1375,21 @@ pub fn host_pins_message(pins: &v1::HostPins) -> Result<CanonicalMessage, Status
     }))
 }
 
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub mod test_support;
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-
     use akort_mesh::tls::{RotationPolicy, SpkiPolicy};
-    use chrono::{Duration, TimeZone, Utc};
+    use chrono::Duration;
 
+    use super::test_support::*;
     use super::*;
-    use crate::clock::ManualClock;
-    use crate::daemon::AkortDaemon;
-    use crate::daemon::{DaemonConfig, PeerTransport};
-    use crate::mesh::Locality;
-
-    const ENV: &str = "env-origin";
-
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn new(label: &str) -> Self {
-            let path =
-                std::env::temp_dir().join(format!("akort-pair-{label}-{}", uuid::Uuid::now_v7()));
-            std::fs::create_dir_all(&path).expect("temp dir");
-            Self(path)
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    struct Origin {
-        daemon: Arc<AkortDaemon>,
-        clock: Arc<ManualClock>,
-        _dir: TempDir,
-    }
+    use crate::identity::PeerTransport;
+    use crate::mesh::open_core::core_host;
 
     fn origin(label: &str) -> Origin {
-        let dir = TempDir::new(label);
-        let clock = Arc::new(ManualClock::new(
-            Utc.with_ymd_and_hms(2026, 12, 1, 0, 0, 0).unwrap(),
-        ));
-        let daemon = AkortDaemon::open(
-            DaemonConfig::new(&dir.0)
-                .with_environment(ENV, ENV)
-                .with_clock(clock.clone()),
-        )
-        .expect("open daemon");
-        Origin {
-            daemon,
-            clock,
-            _dir: dir,
-        }
-    }
-
-    fn tls(exporter: u8) -> ConnCtx {
-        ConnCtx {
-            locality: Locality::Remote,
-            transport: Transport::Tls,
-            binding: ChannelBinding::TlsExporter([exporter; 32]),
-            mesh_peer: None,
-            device_static: None,
-        }
-    }
-
-    fn served(daemon: &AkortDaemon) -> [u8; 32] {
-        daemon
-            .mesh()
-            .host_keys()
-            .expect("keys")
-            .tls_leaf
-            .spki_sha256
-    }
-
-    async fn offer(daemon: &Arc<AkortDaemon>, kind: JoinerKind) -> v1::CreatePairingOfferResponse {
-        create_offer(
-            daemon,
-            &Actor::owner(),
-            &ConnCtx::from_peer_transport(PeerTransport::UnixSocket),
-            v1::CreatePairingOfferRequest {
-                joiner_kind: Some(joiner_kind_proto(kind)),
-                ..Default::default()
-            },
-        )
-        .await
-        .expect("create offer")
-    }
-
-    #[derive(Clone, Copy)]
-    enum Code<'a> {
-        Qr(&'a [u8]),
-        Typed(&'a str),
-    }
-
-    /// The joiner side of S2, rebuilding the AAD from what it observed itself.
-    struct Joiner {
-        kind: JoinerKind,
-        observed_spki: [u8; 32],
-        path_binding: [u8; 32],
-    }
-
-    struct Pending {
-        keys: Result<PakeKeys, PakeError>,
-        finish: v1::PairFinishRequest,
-    }
-
-    impl Joiner {
-        fn over(ctx: &ConnCtx, observed_spki: [u8; 32], kind: JoinerKind) -> Self {
-            Self {
-                kind,
-                observed_spki,
-                path_binding: *ctx.binding.hash().expect("bound"),
-            }
-        }
-
-        async fn start(
-            &self,
-            daemon: &Arc<AkortDaemon>,
-            ctx: &ConnCtx,
-            offer_id: &str,
-            code: Code<'_>,
-            join: &v1::PairingJoin,
-        ) -> Result<Pending, Status> {
-            use v1::pair_start_request::Offer as Sel;
-            let (secret, salt, selector) = match code {
-                Code::Qr(secret) => (
-                    secret.to_vec(),
-                    pake::pake_salt_qr(offer_id),
-                    Sel::OfferId(offer_id.to_owned()),
-                ),
-                Code::Typed(typed) => {
-                    let parsed = pake::parse_typed_code(typed).expect("typed code");
-                    (
-                        parsed.secret.to_vec(),
-                        pake::pake_salt_typed(&parsed.locator),
-                        Sel::Locator(typed[..pake::LOCATOR_CHARS].to_ascii_lowercase()),
-                    )
-                }
-            };
-            let w = pake::password_scalar(&secret, &salt).expect("w");
-            let (spake, p_a) = Spake2::start(Role::Joiner, &w).expect("pA");
-            let started = pair_start(
-                daemon,
-                ctx,
-                v1::PairStartRequest {
-                    offer: Some(selector),
-                    p_a,
-                },
-            )
-            .await?;
-            let context = started.context.expect("context");
-            let aad = pair_aad(&context, &self.observed_spki, &self.path_binding).expect("aad");
-            let keys = spake
-                .finish(
-                    &pake::identity_a(self.kind),
-                    &pake::identity_b(&context.origin_env_id),
-                    &started.p_b,
-                    &aad,
-                )
-                .and_then(|keys| keys.verify_peer_confirmation(&started.c_b).map(|()| keys));
-            let finish = match &keys {
-                Ok(keys) => v1::PairFinishRequest {
-                    offer_id: context.offer_id.clone(),
-                    attempt_id: started.attempt_id,
-                    c_a: keys.confirm_mine.to_vec(),
-                    join_ciphertext: keys
-                        .take_sealer()
-                        .and_then(|sealer| sealer.seal(&join.encode_to_vec()))
-                        .map(|sealed| sealed.into_bytes())
-                        .expect("seal"),
-                },
-                Err(_) => v1::PairFinishRequest {
-                    offer_id: context.offer_id.clone(),
-                    attempt_id: started.attempt_id,
-                    c_a: vec![0; 32],
-                    join_ciphertext: vec![0; 48],
-                },
-            };
-            Ok(Pending { keys, finish })
-        }
-    }
-
-    fn device_join(device_id: &str, seed: u8) -> v1::PairingJoin {
-        v1::PairingJoin {
-            joiner_kind: Some(v1::PairingJoinerKind::Device as i32),
-            device: Some(v1::DeviceIdentity {
-                device_id: device_id.into(),
-                label: "Phone".into(),
-                platform_key: "ios".into(),
-                ..Default::default()
-            }),
-            ed25519_pub: SigningKey::from_bytes(&[seed; 32])
-                .verifying_key()
-                .to_bytes()
-                .to_vec(),
-            noise_x25519_pub: vec![seed.wrapping_add(1); 32],
-            ..Default::default()
-        }
-    }
-
-    fn open_result(keys: &PakeKeys, response: &v1::PairFinishResponse) -> v1::PairingResult {
-        let plain = keys
-            .open_from_peer(&response.result_ciphertext)
-            .expect("open result");
-        v1::PairingResult::decode(plain.as_slice()).expect("decode result")
-    }
-
-    async fn scalar(daemon: &Arc<AkortDaemon>, sql: &'static str) -> i64 {
-        daemon
-            .host(move |tx| {
-                tx.sql()
-                    .query_row(sql, [], |row| row.get(0))
-                    .map_err(|_| issue(IssueCode::Unsupported))
-            })
-            .await
-            .expect("host")
-            .expect("query")
-    }
-
-    #[tokio::test]
-    async fn qr_and_typed_codes_pair_devices_with_bearer_verifier_apart_from_public_key() {
-        let o = origin("codes");
-        let ctx = tls(7);
-        let joiner = Joiner::over(&ctx, served(&o.daemon), JoinerKind::Device);
-
-        let by_qr = offer(&o.daemon, JoinerKind::Device).await;
-        let qr = by_qr.qr.as_ref().expect("qr");
-        let join = device_join("phone-qr", 1);
-        let pending = joiner
-            .start(&o.daemon, &ctx, &qr.offer_id, Code::Qr(&qr.secret), &join)
-            .await
-            .expect("start");
-        let keys = pending.keys.expect("cB verifies");
-        let response = pair_finish(&o.daemon, &ctx, pending.finish)
-            .await
-            .expect("finish");
-        let result = open_result(&keys, &response);
-        let bearer = result.bearer.expect("direct TLS device gets a bearer");
-        let cert = result.cert.expect("cert");
-        let identity = o.daemon.mesh().host_keys().unwrap().identity(ENV);
-        canon::verify_device_cert(
-            canon::device_cert(&canon::DeviceCertFields {
-                device_id: &cert.device_id,
-                principal_id: &cert.principal_id,
-                issuer_env_id: &cert.issuer_env_id,
-                ed25519_pub: &key32(&cert.ed25519_pub).unwrap(),
-                x25519_pub: &key32(&cert.x25519_pub).unwrap(),
-                scopes: cert.scopes.iter().map(String::as_str).collect(),
-                issued_at_ms: cert.issued_at_ms,
-            })
-            .as_bytes(),
-            &cert.issuer_ed25519_sig,
-            &identity.ed25519_pub,
-        )
-        .expect("cert signed by the origin");
-        assert_eq!(cert.scopes, vec!["read", "write", "answer"]);
-        let pins = result.host_pins.expect("pins");
-        canon::verify_host_pins(
-            host_pins_message(&pins).unwrap().as_bytes(),
-            &pins.origin_ed25519_sig,
-            &identity.ed25519_pub,
-        )
-        .expect("signed host pins");
-
-        let grant = o.daemon.mesh().device_grant("phone-qr").expect("grant");
-        assert_eq!(grant.ed25519_pub.to_vec(), join.ed25519_pub);
-        let verifier = o
-            .daemon
-            .read(|s| s.internal.device_credentials.get("phone-qr").cloned());
-        assert_eq!(
-            verifier,
-            Some(crate::identity::credential_digest("phone-qr", &bearer)),
-            "the verifier is a digest of the random bearer"
-        );
-        assert_ne!(
-            verifier,
-            Some(crate::identity::credential_digest(
-                "phone-qr",
-                &hex::encode(&join.ed25519_pub)
-            )),
-            "the public key is never the credential"
-        );
-        let actor = o
-            .daemon
-            .authenticate(None, Some("phone-qr"), Some(&bearer), false)
-            .expect("bearer authenticates");
-        assert_eq!(actor.device, "phone-qr");
-        assert_eq!(
-            o.daemon.mesh().pairing().offer_state(&qr.offer_id),
-            Some(OfferState::Consumed)
-        );
-
-        let by_code = offer(&o.daemon, JoinerKind::Device).await;
-        let pending = joiner
-            .start(
-                &o.daemon,
-                &ctx,
-                &by_code.offer.as_ref().unwrap().offer_id,
-                Code::Typed(&by_code.typed_code),
-                &device_join("phone-typed", 9),
-            )
-            .await
-            .expect("typed start");
-        let keys = pending.keys.expect("typed cB");
-        let response = pair_finish(&o.daemon, &ctx, pending.finish)
-            .await
-            .expect("typed finish");
-        assert!(open_result(&keys, &response).bearer.is_some());
-        assert_eq!(
-            scalar(&o.daemon, "SELECT COUNT(*) FROM device_keys").await,
-            2
-        );
+        origin_on(&core_host(), label)
     }
 
     #[tokio::test]
@@ -2501,7 +2204,7 @@ mod tests {
         Ok(open_result(&keys, &response))
     }
 
-    fn label_of(daemon: &AkortDaemon, device_id: &str) -> Option<String> {
+    fn label_of(daemon: &DaemonCore, device_id: &str) -> Option<String> {
         daemon.read(|s| {
             s.get::<v1::Device>(device_id)
                 .map(|device| device.label.clone())
@@ -2556,7 +2259,7 @@ mod tests {
         }
     }
 
-    async fn pinned_sealing(daemon: &Arc<AkortDaemon>) -> Option<Vec<u8>> {
+    async fn pinned_sealing(daemon: &Arc<DaemonCore>) -> Option<Vec<u8>> {
         daemon
             .host(|tx| {
                 tx.sql()

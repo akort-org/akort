@@ -43,7 +43,7 @@ pub use akort_proto::v1;
 pub use daemon::{Actor, AkortDaemon, Command, DaemonConfig, PeerTransport};
 
 /// The test [`mesh::lane_process::test_launcher`] re-enters this crate's test binary through.
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 const SHIM_ENTRY: &str = "shim_tests::shim_entry";
 
 // Paths that moved files still name: modules of lower crates, plus their items in `bound`.
