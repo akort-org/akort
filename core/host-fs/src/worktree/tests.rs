@@ -13,6 +13,8 @@ pub(super) struct TempDir(pub(super) PathBuf);
 impl TempDir {
     pub(super) fn new(tag: &str) -> Self {
         let base = fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir());
+        // Windows canonicalizes to a verbatim path, which git and the workspace keys do not use.
+        let base = PathBuf::from(akort_proto::strip_windows_verbatim_drive(&pstr(&base)));
         let p = base.join(format!(
             "akort-wt-{tag}-{}-{}",
             std::process::id(),
@@ -65,6 +67,12 @@ pub(super) fn init_repo_with_commit(dir: &Path) {
 pub(super) fn write_gitfile(dir: &Path, body: &str) {
     fs::create_dir_all(dir).unwrap();
     fs::write(dir.join(".git"), body).unwrap();
+}
+
+/// Writes a `.git` file that points at `admin` below a repository that does not exist.
+pub(super) fn write_dangling_gitfile(tmp: &TempDir, dir: &Path, admin: &str) {
+    let missing = pstr(&tmp.0.join("missing-root"));
+    write_gitfile(dir, &format!("gitdir: {missing}/{admin}\n"));
 }
 
 pub(super) fn mk_synthetic_worktree(main: &Path, wt: &Path, name: &str, rel: bool) {
@@ -124,10 +132,7 @@ fn relative_gitdir_bounds_dangling_children_and_depth_limit() {
     );
 
     let dangling = tmp.0.join("wt-dangling");
-    write_gitfile(
-        &dangling,
-        "gitdir: /nonexistent-akort-root/.git/worktrees/w1\n",
-    );
+    write_dangling_gitfile(&tmp, &dangling, ".git/worktrees/w1");
     assert_eq!(
         inspect_git_checkout_direct(&dangling),
         Ok(GitCheckoutKind::DanglingLinkedWorktree)
@@ -164,10 +169,7 @@ fn relative_gitdir_bounds_dangling_children_and_depth_limit() {
     );
 
     let dangling_mod = tmp.0.join("mod-dangling");
-    write_gitfile(
-        &dangling_mod,
-        "gitdir: /nonexistent-akort-root/.git/modules/worktrees/separated\n",
-    );
+    write_dangling_gitfile(&tmp, &dangling_mod, ".git/modules/worktrees/separated");
     assert_eq!(
         inspect_git_checkout_direct(&dangling_mod),
         Ok(GitCheckoutKind::Standalone)

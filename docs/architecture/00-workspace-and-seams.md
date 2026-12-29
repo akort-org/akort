@@ -10,7 +10,7 @@ Use one `Cargo.toml` with resolver 3, inherited edition `2024`, workspace depend
 
 | Path | Public boundary and allowed local dependencies |
 | --- | --- |
-| `proto/akort/v1/` | `common.proto` plus `mission.proto`, `tree.proto`, `plan.proto`, `pr.proto`, `routing.proto`, `environment.proto`, `search.proto`, `events.proto`. One package, `akort.v1`. |
+| `proto/akort/v1/` | The 17 files listed in `core/proto/protos.rs`: `common.proto`, one file per domain and `events.proto`. One package, `akort.v1`. |
 | `core/proto` | `build.rs` compiles the 17 inputs listed in `protos.rs` into OUT_DIR with prost-build. `src/lib.rs` exports the `v1` messages, the descriptor, checked ID/time conversions, limits and citation checks. No tonic stubs, persistence, policy, hand-maintained DTOs or UI. |
 | `core/rpc` | `akort-rpc`: the generated tonic clients and servers under `v1`. `build.rs` reads the same `core/proto/protos.rs` and takes every message from akort-proto. Depends on akort-proto. |
 | `core/host-fs` | `akort-host-fs`: git worktrees, workspace discovery and the desktop state files. Depends on akort-proto. |
