@@ -8,7 +8,7 @@ use super::reader::{Query, Reader, messages_unreadable};
 use super::schema::Schema;
 use super::threads::bounds::{count_rows, excerpt, whole_sql, window_sql};
 use super::threads::sql::{is_object_sql, payload_text};
-use crate::error::Rejection;
+use crate::error::{Rejection, invalid};
 use crate::import::snapshots::{LoadedThreadTurns, MAX_RECORD_BYTES, MigrationTurn, scrubbed_turn};
 use crate::import::source::{MAX_TURN_BYTES, clip};
 use crate::import::umcode::SYSTEM_ROLE;
@@ -31,10 +31,10 @@ pub(super) struct MessageSource {
     pub name: &'static str,
     /// Every row of a thread, hidden ones too, so an index alone can count them.
     pub from: String,
-    /// Visible flag, role, time and text, newest first; a hidden or unreadable message has no text.
+    /// Row id and visible flag, newest first; no text, because a sort would load that of every row.
     pub newest: String,
-    /// The visible flag alone, in the same order; `?3` rows are skipped through the index.
-    pub flags: String,
+    /// Role, time and text of one row; a message that cannot be read has no text.
+    pub message: String,
     turn_bytes: usize,
 }
 
@@ -81,13 +81,13 @@ pub(super) fn message_sources(schema: &Schema, turn_bytes: usize) -> Vec<Message
         } else {
             ""
         };
-        let order = format!("ORDER BY {by_time}{tie_break} LIMIT ?2");
         MessageSource {
             name,
-            flags: format!("SELECT {visible} {from} {order} OFFSET ?3"),
             newest: format!(
-                "SELECT {visible}, lower(role), {created}, CASE WHEN {visible} THEN {text} END
-                 {from} {order}",
+                "SELECT rowid, {visible} {from} ORDER BY {by_time}{tie_break} LIMIT ?2"
+            ),
+            message: format!(
+                "SELECT lower(role), {created}, {text} FROM {table} WHERE rowid = ?1",
                 created = whole_sql(&schema.text(table, "created_at"), 64),
             ),
             from,
@@ -105,45 +105,39 @@ impl MessageSource {
         thread_id: &str,
         share: &TurnShare,
     ) -> Result<Option<Newest>, Rejection> {
+        let Chosen {
+            ids,
+            mut hidden,
+            more: mut stopped,
+        } = self.choose(reader, thread_id, share.turns)?;
         let mut out = Newest::default();
         let mut left = share.bytes;
-        let mut hidden = 0;
-        let mut stopped = false;
-        let query = Query {
-            name: self.name,
-            sql: &self.newest,
-        };
-        let limit = share.turns.saturating_add(MAX_HIDDEN_ROWS + 1);
-        // No row is stepped to past the last turn, because that would load its text.
-        let limit = if share.turns == 0 { 0 } else { sql_int(limit) };
-        reader
-            .content_until(query, &[&thread_id, &limit], |row| {
-                if !row.get::<_, bool>(0)? {
-                    hidden += 1;
-                    stopped = hidden > MAX_HIDDEN_ROWS;
-                    return Ok(!stopped);
+        for (id, hidden_before) in ids {
+            let query = Query {
+                name: self.name,
+                sql: &self.message,
+            };
+            let message = reader
+                .content_one(query, &[&id], |row| self.message(row))
+                .map_err(messages_unreadable)?
+                .ok_or_else(invalid)?;
+            match message {
+                Message::Turn(turn, _) if turn.text.len() > left => {
+                    out.full = true;
+                    stopped = true;
+                    hidden = hidden_before;
+                    break;
                 }
-                match self.message(row)? {
-                    Message::Turn(turn, _) if turn.text.len() > left => {
-                        out.full = true;
-                        stopped = true;
-                        return Ok(false);
-                    }
-                    Message::Turn(turn, cut) => {
-                        left -= turn.text.len();
-                        out.turns.push((turn, cut));
-                    }
-                    Message::Blank => {}
-                    Message::Unreadable => out.unreadable += 1,
+                Message::Turn(turn, cut) => {
+                    left -= turn.text.len();
+                    out.turns.push((turn, cut));
                 }
-                out.visited += 1;
-                Ok(out.visited < share.turns)
-            })
-            .map_err(messages_unreadable)?;
-        out.turns.reverse();
-        if !stopped && out.visited == share.turns {
-            stopped = self.has_older(reader, thread_id, out.visited, &mut hidden)?;
+                Message::Blank => {}
+                Message::Unreadable => out.unreadable += 1,
+            }
+            out.visited += 1;
         }
+        out.turns.reverse();
         if !stopped {
             return Ok((out.visited > 0).then_some(out));
         }
@@ -162,47 +156,58 @@ impl MessageSource {
         Ok(Some(out))
     }
 
-    /// Whether a visible message follows the rows already read, or the hidden rows used up the window.
-    fn has_older(
+    /// Chooses up to `turns` messages by their visible flag alone.
+    fn choose(
         &self,
         reader: &Reader<'_>,
         thread_id: &str,
-        visited: usize,
-        hidden: &mut usize,
-    ) -> Result<bool, Rejection> {
+        turns: usize,
+    ) -> Result<Chosen, Rejection> {
+        let mut out = Chosen::default();
         let query = Query {
             name: self.name,
-            sql: &self.flags,
+            sql: &self.newest,
         };
-        let window = sql_int(MAX_HIDDEN_ROWS + 1 - *hidden);
-        let read = sql_int(visited + *hidden);
-        let mut visible = false;
+        let limit = turns.saturating_add(MAX_HIDDEN_ROWS + 1);
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
         reader
-            .content_until(query, &[&thread_id, &window, &read], |row| {
-                visible = row.get(0)?;
-                *hidden += usize::from(!visible);
-                Ok(!visible)
+            .content_until(query, &[&thread_id, &limit], |row| {
+                if !row.get::<_, bool>(1)? {
+                    out.hidden += 1;
+                    out.more = out.hidden > MAX_HIDDEN_ROWS;
+                } else if out.ids.len() == turns {
+                    out.more = true;
+                } else {
+                    out.ids.push((row.get(0)?, out.hidden));
+                }
+                Ok(!out.more)
             })
             .map_err(messages_unreadable)?;
-        Ok(visible || *hidden > MAX_HIDDEN_ROWS)
+        Ok(out)
     }
 
     fn message(&self, row: &Row<'_>) -> rusqlite::Result<Message> {
-        let Some(bytes) = row.get::<_, Option<Vec<u8>>>(3)? else {
+        let Some(bytes) = row.get::<_, Option<Vec<u8>>>(2)? else {
             return Ok(Message::Unreadable);
         };
         let (turn, cut) = bounded_turn(
-            &row.get::<_, String>(1)?,
+            &row.get::<_, String>(0)?,
             &bytes,
-            row.get(2)?,
+            row.get(1)?,
             self.turn_bytes,
         );
         Ok(turn.map_or(Message::Blank, |turn| Message::Turn(turn, cut)))
     }
 }
 
-fn sql_int(count: usize) -> i64 {
-    i64::try_from(count).unwrap_or(i64::MAX)
+#[derive(Default)]
+struct Chosen {
+    /// Row ids of visible messages, newest first, each with the number of newer hidden rows.
+    ids: Vec<(i64, usize)>,
+    /// All hidden rows seen.
+    hidden: usize,
+    /// Another visible message follows, or the hidden rows used up the window.
+    more: bool,
 }
 
 /// The newest messages of a thread and what is known about the older ones.
