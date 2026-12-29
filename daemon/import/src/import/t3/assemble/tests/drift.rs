@@ -41,6 +41,13 @@ fn set(source: &Umcode, change: &str) {
     assert_eq!(source.main.execute(&sql, []).unwrap(), 1);
 }
 
+fn set_plan(source: &Umcode, id: &str, payload: &str) {
+    let sql = format!(
+        "UPDATE orchestration_v2_projection_plans SET payload_json = {payload} WHERE plan_id = ?1"
+    );
+    assert_eq!(source.main.execute(&sql, [id]).unwrap(), 1);
+}
+
 fn preview(tx: &mut Tx, source: &Umcode) -> v1::Ref {
     let request = preview_req(SourceKind::T3Code, source.path());
     let preview = preview_import(tx, &request, Admitted::from_scan(source.scan()));
@@ -138,7 +145,7 @@ fn a_harmless_change_takes_mission_transcript_and_tree_from_one_snapshot() {
 #[test]
 fn a_part_that_becomes_unreadable_after_the_preview_refuses_stage_and_commit() {
     type Break = fn(&Umcode);
-    let cases: [(&str, Break); 3] = [
+    let cases: [(&str, Break); 7] = [
         ("fork", |source| {
             fs::write(source.root.join("fork/orchestration.sqlite"), "garbage").unwrap();
         }),
@@ -153,7 +160,40 @@ fn a_part_that_becomes_unreadable_after_the_preview_refuses_stage_and_commit() {
                 )
                 .unwrap();
         }),
+        ("proposed plan", |source| {
+            set_plan(
+                source,
+                "pp-r",
+                "json_object('markdown', hex(zeroblob(3000000)))",
+            );
+        }),
+        ("native todos", |source| set_plan(source, "list", "'{'")),
+        ("oversized links", |source| {
+            set(
+                source,
+                "payload_json = json_set(payload_json, '$.x', hex(zeroblob(3000000)))",
+            );
+        }),
+        ("malformed links", |source| {
+            set(
+                source,
+                "payload_json = json_set(payload_json, '$.pullRequests', 7)",
+            );
+        }),
     ];
+    let source = |name: &str| {
+        let source = source(name);
+        source.pr("r", 1, "open");
+        source.proposed_plan("r", "Plan R");
+        source
+            .main
+            .execute_batch(
+                "INSERT INTO orchestration_v2_projection_plans (plan_id, thread_id, node_id, kind, status, payload_json)
+                 VALUES ('list', 'r', 'n', 'todo_list', 'active', '{\"steps\":[]}')",
+            )
+            .unwrap();
+        source
+    };
     for (name, break_it) in cases {
         for at in ["stage", "commit scan", "load"] {
             // The load reads no settings.

@@ -301,8 +301,8 @@ fn malformed_native_lists_and_unknown_values_are_warned_about_and_skipped() {
     for payload in ["{", "[]", "{\"steps\":7}"] {
         let main = db(UMCODE_MAIN_SQL);
         add_plan(&main, "p", None, "todo_list", "active", payload);
-        let (todos, log) = read(None, &main);
-        assert!(todos.is_empty());
+        let (read, log) = read_all(None, &main);
+        assert!(read.todos.is_empty() && read.unreadable, "{payload}");
         assert!(log.contains("umcode_json_unreadable"), "{payload}: {log}");
     }
     let main = db(UMCODE_MAIN_SQL);
@@ -358,8 +358,8 @@ fn an_oversized_native_list_is_reported_and_not_replaced_by_an_older_one() {
     );
     let huge = steps(&[(&"x".repeat(MAX_PAYLOAD_BYTES), "pending")]);
     add_plan(&main, "b", Some("r2"), "todo_list", "active", &huge);
-    let (todos, log) = read(None, &main);
-    assert!(todos.is_empty());
+    let (read, log) = read_all(None, &main);
+    assert!(read.todos.is_empty() && read.unreadable);
     assert!(log.contains("umcode_json_unreadable"), "{log}");
 }
 
@@ -412,7 +412,7 @@ fn a_cut_keeps_open_todos_and_counts_the_rest() {
             ..PLAIN
         },
     );
-    let ReadTodos { todos, unread } = read_all(Some(&fork), &main).0;
+    let ReadTodos { todos, unread, .. } = read_all(Some(&fork), &main).0;
     assert_eq!(todos.len(), MAX_TODOS);
     assert_eq!(todos.last().unwrap().title, "open");
     assert_eq!(unread, 6);
@@ -422,7 +422,7 @@ fn a_cut_keeps_open_todos_and_counts_the_rest() {
     list.extend(done);
     list.push(("last", "running"));
     add_plan(&main, "p", None, "todo_list", "active", &steps(&list));
-    let ReadTodos { todos, unread } = read_all(None, &main).0;
+    let ReadTodos { todos, unread, .. } = read_all(None, &main).0;
     assert_eq!(todos.len(), MAX_TODOS);
     assert_eq!(
         (todos[0].title.as_str(), todos[999].title.as_str()),
@@ -438,7 +438,9 @@ fn only_a_draft_or_active_proposed_plan_is_read_and_its_cut_is_visible() {
         add_run(&main, "r", 1);
         let payload = json!({ "markdown": markdown }).to_string();
         add_plan(&main, "p", Some("r"), "proposed_plan", status, &payload);
-        logged(|| read_proposed_plan(&Reader::new(&main), "t").unwrap())
+        let (read, log) = logged(|| read_proposed_plan(&Reader::new(&main), "t").unwrap());
+        assert!(!read.unreadable);
+        (read.turn, log)
     };
     for status in ["draft", "active"] {
         let turn = plan(status, "# Plan").0.unwrap();

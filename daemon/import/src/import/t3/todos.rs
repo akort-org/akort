@@ -41,6 +41,15 @@ pub(super) struct ReadTodos {
     pub todos: Vec<LoadedTodo>,
     /// Rows beyond the read limit.
     pub unread: usize,
+    /// A list exists whose stored text cannot be read.
+    pub unreadable: bool,
+}
+
+/// The newest proposed plan; `unreadable` when one exists whose stored text cannot be read.
+#[derive(Debug, Default)]
+pub(super) struct ProposedPlan {
+    pub turn: Option<MigrationTurn>,
+    pub unreadable: bool,
 }
 
 /// Todos of one V2 thread; a source is None when its database or table is missing.
@@ -64,35 +73,45 @@ pub(super) fn read_todos(
         .filter_map(|row| row.into_todo(agent))
         .collect();
     let mut invalid = stored - todos.len();
+    let mut unreadable = false;
     if let Some(main) = main.filter(|_| !live) {
         let steps = native_todos(main, thread_id, agent)?;
         todos.extend(steps.todos);
         invalid += steps.invalid;
         unread += steps.unread;
+        unreadable = steps.unreadable;
     }
     if let Some(reader) = main.or(fork) {
         reader.report().lost("umcode_todo_invalid", None, invalid);
     }
-    Ok(ReadTodos { todos, unread })
+    Ok(ReadTodos {
+        todos,
+        unread,
+        unreadable,
+    })
 }
 
 /// The newest proposed plan of a V2 thread as one system turn, if it is still a draft or active.
 pub(super) fn read_proposed_plan(
     main: &Reader<'_>,
     thread_id: &str,
-) -> Result<Option<MigrationTurn>, ReadError> {
+) -> Result<ProposedPlan, ReadError> {
     let Some(plan) = latest_plan(main, thread_id, "proposed_plan")? else {
-        return Ok(None);
+        return Ok(ProposedPlan::default());
     };
     if !matches!(plan.status.as_str(), "draft" | "active") {
-        return Ok(None);
+        return Ok(ProposedPlan::default());
     }
-    let Some(markdown) = plan.payload.get("markdown").and_then(Value::as_str) else {
+    let markdown = plan.payload.as_ref().and_then(|text| text.get("markdown"));
+    let Some(markdown) = markdown.and_then(Value::as_str) else {
         report_json(main, "umcode_proposed_plan", 1);
-        return Ok(None);
+        return Ok(ProposedPlan {
+            turn: None,
+            unreadable: true,
+        });
     };
     let Some(mut turn) = scrubbed_turn(SYSTEM_ROLE, markdown, None) else {
-        return Ok(None);
+        return Ok(ProposedPlan::default());
     };
     if !turn.fully_scrubbed {
         turn.text = UNSCRUBBED_MIGRATION_REDACTED.to_owned();
@@ -104,7 +123,10 @@ pub(super) fn read_proposed_plan(
         main.report()
             .cut("umcode_plan_text_capped", None, found, turn.text.len());
     }
-    Ok(Some(turn))
+    Ok(ProposedPlan {
+        turn: Some(turn),
+        unreadable: false,
+    })
 }
 
 struct ForkRow {
@@ -233,15 +255,20 @@ struct Steps {
     todos: Vec<LoadedTodo>,
     invalid: usize,
     unread: usize,
+    unreadable: bool,
 }
 
 fn native_todos(main: &Reader<'_>, thread_id: &str, agent: AgentSlot) -> Result<Steps, ReadError> {
     let Some(plan) = latest_plan(main, thread_id, "todo_list")? else {
         return Ok(Steps::default());
     };
-    let Some(steps) = plan.payload.get("steps").and_then(Value::as_array) else {
+    let steps = plan.payload.as_ref().and_then(|text| text.get("steps"));
+    let Some(steps) = steps.and_then(Value::as_array) else {
         report_json(main, "umcode_native_todos", 1);
-        return Ok(Steps::default());
+        return Ok(Steps {
+            unreadable: true,
+            ..Steps::default()
+        });
     };
     let mut todos: Vec<_> = steps
         .iter()
@@ -279,12 +306,14 @@ fn native_todos(main: &Reader<'_>, thread_id: &str, agent: AgentSlot) -> Result<
         unread: found - todos.len(),
         todos,
         invalid,
+        unreadable: false,
     })
 }
 
 struct NativePlan {
     status: String,
-    payload: Value,
+    /// None when the stored text is too large or no JSON.
+    payload: Option<Value>,
 }
 
 /// The plan of the latest run that has one, else the active plan without a run.
@@ -322,10 +351,7 @@ fn latest_plan(
         })?;
         if let Some((status, payload)) = row {
             let payload = payload.and_then(|text| serde_json::from_str(&text).ok());
-            if payload.is_none() {
-                report_json(main, name, 1);
-            }
-            return Ok(payload.map(|payload| NativePlan { status, payload }));
+            return Ok(Some(NativePlan { status, payload }));
         }
     }
     Ok(None)

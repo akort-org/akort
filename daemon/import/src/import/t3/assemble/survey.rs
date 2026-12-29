@@ -146,8 +146,9 @@ impl Surveyor<'_> {
         let outline = &mut mission.thread.outline;
         match read_proposed_plan(self.cx.main, &mission.thread.thread_id) {
             Ok(plan) => {
-                outline.proposed_plan = plan.is_some();
-                mission.proposed_plan = plan;
+                outline.proposed_plan = plan.turn.is_some();
+                outline.work_unread |= plan.unreadable;
+                mission.proposed_plan = plan.turn;
             }
             Err(_) => outline.work_unread = true,
         }
@@ -169,6 +170,7 @@ impl Surveyor<'_> {
                 Ok(mut read) => {
                     mission.todos.append(&mut read.todos);
                     unread += read.unread;
+                    mission.thread.outline.work_unread |= read.unreadable;
                 }
                 Err(_) => {
                     mission.thread.outline.work_unread = true;
@@ -199,6 +201,7 @@ impl Surveyor<'_> {
         match read_prs(self.cx.main, self.cx.schema, &linked) {
             Ok(links) => {
                 mission.thread.outline.prs.found = count(links.prs.len() + links.unread);
+                mission.thread.outline.work_unread |= links.unreadable;
                 mission.prs = links.prs;
             }
             Err(_) => mission.thread.outline.work_unread = true,

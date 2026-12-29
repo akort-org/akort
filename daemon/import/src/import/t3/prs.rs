@@ -35,6 +35,8 @@ pub(super) struct PrLinks {
     pub invalid: usize,
     /// Links beyond the read limit.
     pub unread: usize,
+    /// The stored links of a thread cannot be read.
+    pub unreadable: bool,
 }
 
 /// `threads` holds the ids of one tree in tree order, each with its kept agent.
@@ -128,16 +130,21 @@ impl Collector {
                         }
                     }
                 }
-                _ => self.unreadable += 1,
+                _ => self.links_unreadable(),
             },
             Some("absent") => match parse(linked) {
                 None => {}
                 Some(Ok(link @ Value::Object(_))) => self.add(owner, json_link(link, true)),
-                Some(_) => self.unreadable += 1,
+                Some(_) => self.links_unreadable(),
             },
-            _ => self.unreadable += 1,
+            _ => self.links_unreadable(),
         }
         Ok(true)
+    }
+
+    fn links_unreadable(&mut self) {
+        self.unreadable += 1;
+        self.links.unreadable = true;
     }
 
     fn v1_thread(
