@@ -8,6 +8,7 @@ use super::super::umcode_support::{Agent, within};
 use super::*;
 use crate::mesh::SecretVault;
 use crate::mesh::vault::MemoryVault;
+use crate::plan_engine::commit_dag::CommitDagOutcome;
 use crate::plan_engine::verify::{StopAt, VerifyConfig, run_one};
 use crate::pr_sync::{
     ForgeCheck, ForgeClient, ForgeError, ForgePr, ForgePrState, ForgeToken, GITHUB, PrSync,
@@ -251,4 +252,13 @@ async fn an_imported_lane_never_lands_its_open_pr() {
     assert!(rig.daemon.read(|s| s.rows::<v1::LandingStage>().is_empty()));
     let calls = forge_calls(&rig, &source.head).await;
     assert_eq!(calls, ["poll acme/app#1"], "never a merge");
+}
+
+#[tokio::test]
+async fn an_imported_plan_accepts_new_nodes() {
+    let source = Source::full("grow");
+    let rig = Rig::new("grow").await;
+    let imported = rig.import(&source, DuplicatePolicy::Skip, &[]).await;
+    let added = rig.add_node(&imported.mission("r")).await;
+    assert!(matches!(added, CommitDagOutcome::Accepted(_)), "{added:?}");
 }
