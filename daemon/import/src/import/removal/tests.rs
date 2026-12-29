@@ -1,8 +1,10 @@
 //! Whether an import may be removed, against a count over every stored row.
 
+mod umcode;
+
 use std::collections::{BTreeMap, HashSet};
 
-use super::verify::extra_transcripts;
+use super::verify::{StoredRows, extra_transcripts};
 use super::*;
 use crate::error::{DaemonError, Rejection, gate_blocked};
 use crate::import::source::SourceKind;
@@ -68,12 +70,17 @@ fn assert_as_recounted(tx: &Tx, model: &Model) -> bool {
         );
     }
     for thread in THREADS {
-        let created = HashSet::from(["r-0", "r-1"]);
+        let mut created = StoredRows::from([("r-0", None), ("r-1", None)]);
         let scanned = model
             .iter()
-            .filter(|(id, item)| item.thread_id == thread && !created.contains(id.as_str()));
-        let extra = extra_transcripts(tx, thread, &created).expect("rows");
-        assert_eq!(extra, scanned.count() as u64, "{thread:?}");
+            .filter(|(id, item)| item.thread_id == thread && !created.contains_key(id.as_str()))
+            .count() as u64;
+        let extra = extra_transcripts(tx, &[thread.to_owned()], &mut created).expect("rows");
+        assert_eq!(extra, scanned, "{thread:?}");
+        for (id, revision) in created {
+            let stored = model.get(id).and_then(|item| item.r#ref.as_ref());
+            assert_eq!(revision, stored.map(|r| r.revision), "{id}");
+        }
     }
     removable
 }
