@@ -22,11 +22,18 @@ fn is_id_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, '-' | '_')
 }
 
-/// True when `id` occurs in `value` and is not part of a longer id.
+/// True when `value` holds the pull request `id` whole; a repository name goes on after a `.` or `/`.
 fn has_whole(value: &str, id: &str) -> bool {
+    let in_name = |c: char| is_id_char(c) || matches!(c, '.' | '/');
     value.match_indices(id).any(|(at, _)| {
-        !value[..at].ends_with(is_id_char) && !value[at + id.len()..].starts_with(is_id_char)
+        !value[..at].ends_with(in_name) && !value[at + id.len()..].starts_with(in_name)
     })
+}
+
+/// The pull request in an `archived-pr/<length>/<pr id>/<lane id>` key of `daemon/mission`.
+fn archived_pr(value: &str) -> Option<&str> {
+    let (length, rest) = value.strip_prefix("archived-pr/")?.split_once('/')?;
+    rest.get(..length.parse().ok()?)
 }
 
 /// Every id a removal would leave dangling, built from `record.created` alone.
@@ -71,6 +78,7 @@ impl<'a> Footprint<'a> {
     fn names(&self, value: &str) -> bool {
         self.ids.contains(value)
             || (value.contains('/') && self.slashed.iter().any(|id| has_whole(value, id)))
+            || archived_pr(value).is_some_and(|id| self.ids.contains(id))
             || value
                 .split(|c: char| !is_id_char(c))
                 .filter(|part| !part.is_empty())

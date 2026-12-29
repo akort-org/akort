@@ -381,6 +381,8 @@ fn a_composite_key_names_a_pull_request_only_as_a_whole() {
         "pr-acme/app-13",
         "project=p;entity=pr-acme/app-13",
         "entity=pr-acme/app-13;turn=t",
+        "forge:approve:pr-acme/app-13:abc:1",
+        "archived-pr/14/pr-acme/app-13/node-000099",
     ] {
         assert!(footprint.names(value), "{value}");
     }
@@ -388,10 +390,30 @@ fn a_composite_key_names_a_pull_request_only_as_a_whole() {
         "entity=pr-acme/app-1",
         "entity=pr-acme/app-130",
         "entity=xpr-acme/app-13",
+        "pr-acme/app-13.preview-7",
+        "entity=pr-acme/app-13.preview-7",
+        "pr-acme/app-13/tools-2",
+        "pr-git.example.com/pr-acme/app-13",
+        "archived-pr/24/pr-acme/app-13.preview-7/node-000099",
         "acme/app",
     ] {
         assert!(!footprint.names(value), "{value}");
     }
+}
+
+#[test]
+fn a_check_of_another_repository_never_blocks() {
+    detached(|tx| {
+        put_import(tx);
+        for (pr_id, blocks) in [(format!("{PR}.preview-7"), 0), (PR.to_owned(), 1)] {
+            let check = v1::PrCheck {
+                r#ref: row("check-foreign"),
+                pr_id,
+                ..Default::default()
+            };
+            assert_eq!(count_after(tx, |tx| tx.put(check)), blocks);
+        }
+    });
 }
 
 #[test]
