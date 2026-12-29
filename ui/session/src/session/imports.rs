@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use akort_client::Rpc;
+use akort_client::{Command, Rpc};
 use gpui::Context;
 
 use super::receipts::BackgroundCall;
@@ -69,15 +69,15 @@ impl DesktopSession {
         self.run("refresh imports", rpc, cx, |_, _, _| {});
     }
 
-    /// Calls `on_settled` once, whether the manifests arrived or the read failed.
+    /// Calls `on_settled` once; `Ok(false)` means the list stopped early, so an absent manifest may still exist.
     pub fn refresh_imports_then(
         &mut self,
         cx: &mut Context<Self>,
-        on_settled: impl FnOnce(&mut Self, Result<(), String>, &mut Context<Self>) + 'static,
+        on_settled: impl FnOnce(&mut Self, Result<bool, String>, &mut Context<Self>) + 'static,
     ) {
         let call = BackgroundCall::new("refresh imports", "all manifests");
         let rpc = self.store.refresh_imports();
-        self.run_background(call, rpc, cx, |_| Ok(()), on_settled);
+        self.run_background(call, rpc, cx, |listed| Ok(listed.complete), on_settled);
     }
 
     pub fn refresh_import_items(&mut self, manifest_ref: v1::Ref, cx: &mut Context<Self>) {
@@ -97,16 +97,31 @@ impl DesktopSession {
         self.run_background(call, rpc, cx, |_| Ok(()), on_settled);
     }
 
-    /// Previews a source, then reads the manifests and the new one's items; `on_settled` runs once, after the last step or the first failure.
+    /// A preview request with its own identity: the host makes at most one manifest of it, however often it is sent.
+    pub fn import_preview_command(&self, source_ref: v1::Ref) -> Result<Command, String> {
+        let scope = self.store.scope();
+        let mut command =
+            Command::preview_import(None, source_ref).map_err(|error| error.to_string())?;
+        command.bind(&scope.environment_id, &scope.device_id);
+        Ok(command)
+    }
+
+    /// Previews a source, then reads the manifests and the new one's items. `on_settled` runs once, after the last step, the first failure or the preview's deadline. `on_ended` runs once when the preview itself ends, even after that deadline, told whether the host answered it.
     pub fn preview_import_then(
         &mut self,
-        source_ref: v1::Ref,
+        preview: Command,
         cx: &mut Context<Self>,
+        on_ended: impl FnOnce(&mut Self, bool, &mut Context<Self>) + 'static,
         on_settled: impl FnOnce(&mut Self, Result<(), String>, &mut Context<Self>) + 'static,
     ) {
-        let call = BackgroundCall::new("preview import", source_ref.id.clone());
-        let rpc = self.store.preview_import(source_ref);
-        self.settle_preview(call, rpc, cx, on_settled);
+        let source = match &preview {
+            Command::PreviewImport(request) => request.source_ref.as_ref(),
+            _ => None,
+        };
+        let subject = source.map(|r| r.id.clone()).unwrap_or_default();
+        let call = BackgroundCall::new("preview import", subject);
+        let rpc = self.store.submit(preview);
+        self.settle_preview(call, rpc, cx, on_ended, on_settled);
     }
 
     pub(super) fn settle_preview(
@@ -114,17 +129,22 @@ impl DesktopSession {
         call: BackgroundCall,
         rpc: Rpc<v1::Receipt>,
         cx: &mut Context<Self>,
+        on_ended: impl FnOnce(&mut Self, bool, &mut Context<Self>) + 'static,
         on_settled: impl FnOnce(&mut Self, Result<(), String>, &mut Context<Self>) + 'static,
     ) {
         let label = call.label;
         let accept = move |receipt| previewed_manifest(label, receipt);
-        self.run_background(call, rpc, cx, accept, move |s, previewed, cx| {
+        self.run_background_command(call, rpc, cx, accept, on_ended, move |s, previewed, cx| {
             let manifest_ref = match previewed {
                 Ok(manifest_ref) => manifest_ref,
                 Err(error) => return on_settled(s, Err(error), cx),
             };
             s.refresh_imports_then(cx, move |s, refreshed, cx| match refreshed {
-                Ok(()) => s.refresh_import_items_then(manifest_ref, cx, on_settled),
+                Ok(_) if s.import_manifest(&manifest_ref.id).is_none() => {
+                    let error = format!("{label}: the new import is not among the listed ones");
+                    on_settled(s, Err(error), cx);
+                }
+                Ok(_) => s.refresh_import_items_then(manifest_ref, cx, on_settled),
                 Err(error) => on_settled(s, Err(error), cx),
             });
         });

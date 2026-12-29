@@ -1,6 +1,7 @@
 #[cfg(unix)]
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -29,37 +30,84 @@ pub struct DetectedLocalRepo {
     pub modified_at_ms: Option<i64>,
 }
 
-pub(super) fn detect_local_sources_under(home: &Path) -> Vec<DetectedImportSource> {
-    let home = canonical_home_dir(home);
-    let mut found = Vec::new();
-    let t3_dir = home.join(".t3").join("userdata");
-    if t3_dir.join("statev2.sqlite").exists() {
-        found.push(DetectedImportSource {
-            kind: ImportSourceKind::T3Code,
-            full_path: t3_dir.to_string_lossy().into_owned(),
-            display_path: "~/.t3/userdata".to_owned(),
-        });
-    }
-    for (sub, kind, display) in [
-        (".claude", ImportSourceKind::ClaudeCode, "~/.claude"),
-        (".codex", ImportSourceKind::Codex, "~/.codex"),
-    ] {
-        let dir = home.join(sub);
-        if dir.is_dir() {
-            found.push(DetectedImportSource {
-                kind,
-                full_path: dir.to_string_lossy().into_owned(),
-                display_path: display.to_owned(),
-            });
+/// The import sources of this machine, and the kinds that could not be checked.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct SourceScan {
+    pub found: Vec<DetectedImportSource>,
+    pub failed: Vec<ImportSourceKind>,
+}
+
+/// `Ok(None)` when the path is absent; any other failure is logged and returned.
+fn present<T>(path: &Path, read: io::Result<T>) -> io::Result<Option<T>> {
+    match read {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => {
+            tracing::warn!(path = %path.display(), %error, "workspace discovery could not read a path");
+            Err(error)
         }
     }
-    found
+}
+
+pub(super) fn scan_local_sources_under(home: &Path) -> SourceScan {
+    let home = canonical_home_dir(home);
+    let t3_dir = home.join(".t3").join("userdata");
+    let t3_db = t3_dir.join("statev2.sqlite");
+    let (claude_dir, codex_dir) = (home.join(".claude"), home.join(".codex"));
+    let mut scan = SourceScan::default();
+    for (kind, dir, marker, display) in [
+        (ImportSourceKind::T3Code, &t3_dir, &t3_db, "~/.t3/userdata"),
+        (
+            ImportSourceKind::ClaudeCode,
+            &claude_dir,
+            &claude_dir,
+            "~/.claude",
+        ),
+        (ImportSourceKind::Codex, &codex_dir, &codex_dir, "~/.codex"),
+    ] {
+        match present(marker, std::fs::metadata(marker)) {
+            Ok(Some(meta)) if meta.is_dir() || marker != dir => {
+                scan.found.push(DetectedImportSource {
+                    kind,
+                    full_path: dir.to_string_lossy().into_owned(),
+                    display_path: display.to_owned(),
+                });
+            }
+            Ok(_) => {}
+            Err(_) => scan.failed.push(kind),
+        }
+    }
+    scan
+}
+
+pub(super) fn scan_local_sources() -> SourceScan {
+    let Some(home) = user_home_dir() else {
+        tracing::warn!("workspace discovery found no home folder to look for import sources in");
+        return SourceScan {
+            found: Vec::new(),
+            failed: vec![
+                ImportSourceKind::T3Code,
+                ImportSourceKind::ClaudeCode,
+                ImportSourceKind::Codex,
+            ],
+        };
+    };
+    scan_local_sources_under(&home)
+}
+
+#[cfg(test)]
+pub(super) fn detect_local_sources_under(home: &Path) -> Vec<DetectedImportSource> {
+    scan_local_sources_under(home).found
 }
 
 pub fn detect_local_sources() -> Vec<DetectedImportSource> {
-    user_home_dir()
-        .map(|home| detect_local_sources_under(&home))
-        .unwrap_or_default()
+    scan_local_sources().found
+}
+
+/// A folder this user may not enter is skipped with a warning; the other repos of its root stay usable.
+fn has_git_entry(dir: &Path) -> bool {
+    let git = dir.join(".git");
+    matches!(present(&git, std::fs::metadata(&git)), Ok(Some(_)))
 }
 
 fn system_time_ms(ts: SystemTime) -> Option<i64> {
@@ -89,6 +137,8 @@ fn git_repo_recency_ms(dir: &Path) -> Option<i64> {
 pub(super) struct LocalRepoScan {
     pub repos: Vec<DetectedLocalRepo>,
     pub root_aliases: Vec<(String, String)>,
+    /// A root exists but could not be read in full, so repos may be missing.
+    pub is_incomplete: bool,
 }
 
 pub(super) fn detect_local_git_repos_with_aliases_in_roots(roots: &[PathBuf]) -> LocalRepoScan {
@@ -105,12 +155,17 @@ pub(super) fn detect_local_git_repos_with_aliases_in_roots(roots: &[PathBuf]) ->
     let mut seen_repos = HashSet::new();
     let mut repos = Vec::new();
     let mut visited = 0usize;
+    let mut is_incomplete = false;
 
     for root in roots {
         if visited >= MAX_SCAN_ENTRIES {
             break;
         }
-        let Ok(meta) = std::fs::symlink_metadata(root) else {
+        let Ok(meta) = present(root, std::fs::symlink_metadata(root)) else {
+            is_incomplete = true;
+            continue;
+        };
+        let Some(meta) = meta else {
             continue;
         };
         if !meta.file_type().is_dir() {
@@ -134,10 +189,18 @@ pub(super) fn detect_local_git_repos_with_aliases_in_roots(roots: &[PathBuf]) ->
             }
             seen_root_inodes.insert(inode, norm_root);
         }
-        let Ok(entries) = std::fs::read_dir(&canon_root) else {
+        let Ok(entries) = present(&canon_root, std::fs::read_dir(&canon_root)) else {
+            is_incomplete = true;
             continue;
         };
-        for entry in entries.flatten() {
+        for entry in entries.into_iter().flatten() {
+            let Ok(entry) = present(&canon_root, entry) else {
+                is_incomplete = true;
+                continue;
+            };
+            let Some(entry) = entry else {
+                continue;
+            };
             if visited >= MAX_SCAN_ENTRIES {
                 break;
             }
@@ -150,10 +213,7 @@ pub(super) fn detect_local_git_repos_with_aliases_in_roots(roots: &[PathBuf]) ->
             }
             let name = entry.file_name().to_string_lossy().into_owned();
             let path = entry.path();
-            if name.starts_with('.')
-                || !path.join(".git").exists()
-                || is_linked_git_worktree_dir(&path)
-            {
+            if name.starts_with('.') || !has_git_entry(&path) || is_linked_git_worktree_dir(&path) {
                 continue;
             }
             let Some(canonical_path) = normalize_workspace_key(&path.to_string_lossy()) else {
@@ -179,6 +239,7 @@ pub(super) fn detect_local_git_repos_with_aliases_in_roots(roots: &[PathBuf]) ->
     LocalRepoScan {
         repos,
         root_aliases,
+        is_incomplete,
     }
 }
 
@@ -189,14 +250,18 @@ pub(super) fn detect_local_git_repos_in_roots(roots: &[PathBuf]) -> Vec<Detected
 
 pub(super) fn detect_local_git_repos_with_aliases() -> LocalRepoScan {
     let mut roots = Vec::new();
-    if let Some(home) = user_home_dir() {
+    let home = user_home_dir();
+    let has_home = home.is_some();
+    if let Some(home) = home {
         let home = canonical_home_dir(&home);
         for sub in ["projects", "code", "dev", "src"] {
             roots.push(home.join(sub));
         }
     }
     roots.push(PathBuf::from("/projects"));
-    detect_local_git_repos_with_aliases_in_roots(&roots)
+    let mut scan = detect_local_git_repos_with_aliases_in_roots(&roots);
+    scan.is_incomplete |= !has_home;
+    scan
 }
 
 pub fn detect_local_git_repos() -> Vec<DetectedLocalRepo> {

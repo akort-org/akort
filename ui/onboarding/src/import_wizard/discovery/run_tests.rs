@@ -1,0 +1,174 @@
+use super::*;
+use DiscoveryStatus::{Done, Failed, Pending, Scanning};
+
+fn a_ref(id: &str) -> v1::Ref {
+    v1::Ref {
+        id: id.to_owned(),
+        ..Default::default()
+    }
+}
+
+fn previews() -> [SourcePlan; 3] {
+    ["t3", "claude", "codex"].map(|id| {
+        let command = Command::preview_import(None, a_ref(id)).expect("a source");
+        SourcePlan::Preview(Box::new(command))
+    })
+}
+
+#[test]
+fn the_total_is_constant_and_the_bar_never_moves_back() {
+    let mut run = DiscoveryRun::default();
+    let mut last = -1.0;
+    let mut step = |run: &DiscoveryRun, completed: usize| {
+        let progress = run.progress();
+        assert_eq!(
+            (progress.completed_steps, progress.total_steps),
+            (completed, 5)
+        );
+        assert!(progress.fraction() >= last);
+        last = progress.fraction();
+        progress
+    };
+    let labels: Vec<_> = step(&run, 0).sources.iter().map(|s| s.label).collect();
+    assert_eq!(labels, ["Local repos", "T3 Code", "Claude Code", "Codex"]);
+    assert!(run.begin_saved_imports());
+    assert!(!run.begin_saved_imports(), "listed once");
+    run.saved_imports_listed(0, true, ["a".to_owned(), "b".to_owned()].into());
+    step(&run, 0);
+    run.local = Scanning;
+    step(&run, 0);
+    run.local = Done;
+    step(&run, 1);
+    run.items_settled(0, "b".to_owned(), true);
+    assert!(!run.can_plan_sources(), "items of `a` are unknown");
+    step(&run, 1);
+    run.items_settled(0, "a".to_owned(), false);
+    step(&run, 2);
+    assert!(run.can_plan_sources());
+    assert_eq!(run.plan_sources(previews()).len(), 3);
+    assert!(!run.can_plan_sources(), "planned once");
+    step(&run, 2);
+    for (index, completed) in [(2, 3), (0, 4), (1, 5)] {
+        assert!(!run.is_settled());
+        run.preview_settled(0, index, index != 0);
+        step(&run, completed);
+    }
+    let progress = step(&run, 5);
+    assert!(run.is_settled());
+    assert_eq!(progress.checked_sources(), 4);
+    assert_eq!(progress.failed_labels(), ["T3 Code", "Saved imports"]);
+    assert!((progress.fraction() - 1.0).abs() < f32::EPSILON);
+    assert!(DiscoveryProgress::default().fraction().abs() < f32::EPSILON);
+}
+
+#[test]
+fn results_of_an_older_run_are_ignored_but_its_previews_are_waited_for() {
+    let mut run = DiscoveryRun {
+        local: Done,
+        saved: Done,
+        ..DiscoveryRun::default()
+    };
+    run.plan_sources(previews());
+    run.restart();
+    assert_eq!(run.progress().completed_steps, 0);
+    assert!(
+        !run.begin_saved_imports(),
+        "older previews still make manifests"
+    );
+    for index in 0..3 {
+        run.preview_ended(0, index, true);
+        run.preview_settled(0, index, true);
+    }
+    assert_eq!(run.sources, [Pending; 3]);
+    assert!(run.begin_saved_imports());
+
+    run.saved_imports_failed(0);
+    run.saved_imports_listed(0, true, HashSet::new());
+    assert_eq!(run.saved, Scanning);
+    run.saved_imports_listed(1, true, ["a".to_owned()].into());
+    run.items_settled(0, "a".to_owned(), false);
+    assert_eq!(run.saved, Scanning);
+    assert!(run.failed_items.is_empty());
+    run.items_settled(1, "a".to_owned(), true);
+    assert_eq!(run.saved, Done);
+}
+
+#[test]
+fn an_unreadable_import_of_no_known_source_is_named() {
+    let mut run = DiscoveryRun {
+        local: Done,
+        ..DiscoveryRun::default()
+    };
+    assert!(run.begin_saved_imports());
+    run.saved_imports_listed(0, true, ["folder".to_owned()].into());
+    run.items_settled(0, "folder".to_owned(), false);
+    run.plan_sources([Done, Done, Done].map(SourcePlan::Finished));
+    assert!(run.is_settled());
+    assert_eq!(run.progress().failed_labels(), ["Saved imports"]);
+}
+
+#[test]
+fn a_source_stays_reserved_until_its_own_preview_is_answered() {
+    let mut run = DiscoveryRun {
+        local: Done,
+        saved: Done,
+        ..DiscoveryRun::default()
+    };
+    run.plan_sources(previews());
+    run.preview_settled(0, 0, false);
+    run.preview_ended(0, 1, false);
+    run.preview_ended(0, 2, true);
+    run.restart();
+    assert!(run.begin_saved_imports());
+    run.saved_imports_listed(1, true, HashSet::new());
+    assert!(run.preview_refusal(0).is_some(), "it still runs");
+    assert!(run.lost_preview(0, &a_ref("t3")).is_none());
+    assert_eq!(run.preview_refusal(1), None);
+    assert!(run.lost_preview(1, &a_ref("claude")).is_some());
+    assert!(run.lost_preview(1, &a_ref("elsewhere")).is_none());
+    assert_eq!(run.preview_refusal(2), None);
+    assert!(run.lost_preview(2, &a_ref("codex")).is_none());
+
+    run.preview_ended(0, 0, true);
+    assert!(run.preview_refusal(0).is_some(), "it ended after the list");
+    run.plan_sources([Failed, Done, Done].map(SourcePlan::Finished));
+    assert!(
+        run.lost_preview(1, &a_ref("claude")).is_none(),
+        "a listed import settles it"
+    );
+    run.restart();
+    assert!(run.begin_saved_imports());
+    assert_eq!(run.preview_refusal(0), None);
+}
+
+#[test]
+fn an_older_run_cannot_release_a_newer_preview() {
+    let mut run = DiscoveryRun::default();
+    run.restart();
+    run.plan_sources(previews());
+    run.preview_ended(0, 0, true);
+    run.preview_settled(0, 0, false);
+    assert!(run.is_preview_awaited());
+    assert_eq!(run.answer(0), Some(PreviewAnswer::Awaited));
+}
+
+#[test]
+fn imports_of_a_failed_source_and_unread_ones_are_withheld() {
+    let manifest = |id: &str, kind: &str| v1::ImportManifest {
+        r#ref: Some(a_ref(id)),
+        source_ref: Some(v1::Ref {
+            kind: kind.to_owned(),
+            ..a_ref("/src")
+        }),
+        ..Default::default()
+    };
+    let run = DiscoveryRun {
+        sources: [Failed, Done, Done],
+        failed_items: ["unread".to_owned()].into(),
+        ..DiscoveryRun::default()
+    };
+    assert!(run.withholds(&manifest("new", "t3_code")));
+    assert!(run.withholds(&manifest("unread", "repo")));
+    assert!(!run.withholds(&manifest("new", "codex")));
+    assert!(!run.withholds(&manifest("new", "repo")));
+}

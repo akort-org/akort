@@ -9,9 +9,10 @@ use akort_ui_session::session::DesktopSession;
 
 use super::detect::{
     DetectedImportSource, DetectedLocalRepo, detect_local_git_repos_with_aliases,
-    detect_local_sources,
+    scan_local_sources,
 };
 use super::discovery::resume_after_scan;
+use super::model::ImportSourceKind;
 use super::state::ui_state;
 
 /// A folder on an unreachable network drive can block the scan forever.
@@ -23,15 +24,22 @@ pub(super) struct LocalDiscovery {
     pub sources: Vec<DetectedImportSource>,
     pub repos: Vec<DetectedLocalRepo>,
     pub root_aliases: Vec<(String, String)>,
+    /// Kinds whose folder exists or may exist, but could not be checked.
+    pub failed_sources: Vec<ImportSourceKind>,
+    /// `repos` lacks those of a root that could not be read.
+    pub is_repos_incomplete: bool,
 }
 
 impl LocalDiscovery {
     fn detect() -> Self {
         let repo_scan = detect_local_git_repos_with_aliases();
+        let source_scan = scan_local_sources();
         Self {
-            sources: detect_local_sources(),
+            sources: source_scan.found,
             repos: repo_scan.repos,
             root_aliases: repo_scan.root_aliases,
+            failed_sources: source_scan.failed,
+            is_repos_incomplete: repo_scan.is_incomplete,
         }
     }
 }
@@ -50,13 +58,19 @@ pub(super) fn ensure_scan_with(
     detect: impl FnOnce() -> LocalDiscovery + Send + 'static,
     cx: &mut Context<DesktopSession>,
 ) {
+    follow_scan(async move { catch_unwind(AssertUnwindSafe(detect)) }, cx);
+}
+
+/// Stores what `scan` finds; without a result within `SCAN_TIMEOUT` the scan has failed.
+fn follow_scan(
+    scan: impl Future<Output = std::thread::Result<LocalDiscovery>> + Send + 'static,
+    cx: &mut Context<DesktopSession>,
+) {
     let Some(ticket) = ui_state(cx).scan.begin() else {
         return;
     };
     let executor = cx.background_executor().clone();
-    let scan = executor
-        .spawn(async move { catch_unwind(AssertUnwindSafe(detect)) })
-        .with_timeout(SCAN_TIMEOUT, &executor);
+    let scan = executor.spawn(scan).with_timeout(SCAN_TIMEOUT, &executor);
     cx.spawn(async move |this, cx| {
         let outcome = match scan.await {
             Ok(Ok(found)) => Ok(found),
@@ -86,6 +100,14 @@ pub(super) fn cached_detected_sources(cx: &mut App) -> Vec<DetectedImportSource>
     st.discovered
         .as_ref()
         .map(|found| found.sources.clone())
+        .unwrap_or_default()
+}
+
+pub(super) fn cached_failed_sources(cx: &mut App) -> Vec<ImportSourceKind> {
+    let st = ui_state(cx);
+    st.discovered
+        .as_ref()
+        .map(|found| found.failed_sources.clone())
         .unwrap_or_default()
 }
 

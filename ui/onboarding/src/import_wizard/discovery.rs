@@ -2,225 +2,26 @@
 
 use std::collections::HashSet;
 
+use akort_client::Command;
 use gpui::{App, Context, WeakEntity};
 
 use crate::v1;
-use akort_ui_session::session::DesktopSession;
+use akort_ui_session::session::{DesktopSession, OnboardingBatchPhase};
 
 use super::model::{ImportSourceKind, build_import_source_ref};
-use super::scan::{cached_detected_sources, ensure_discovery_scan, scan_pending};
+use super::scan::{
+    cached_detected_sources, cached_failed_sources, ensure_discovery_scan, scan_pending,
+};
 use super::state::{
     bind_session_scope, invalidate_discovery_caches, settle_session_selection, ui_state,
 };
 use super::workspace_data::is_active_import_status;
 use super::workspace_ops::{manifest_matches_source, unpreviewed_local_sources};
+use run::{DiscoveryRun, SOURCES, SourcePlan};
 
-const LOCAL_LABEL: &str = "Local repos";
-const SAVED_LABEL: &str = "Saved imports";
-const SOURCES: [(ImportSourceKind, &str); 3] = [
-    (ImportSourceKind::T3Code, "T3 Code"),
-    (ImportSourceKind::ClaudeCode, "Claude Code"),
-    (ImportSourceKind::Codex, "Codex"),
-];
-/// The local scan, the saved imports and every source, whether present or not.
-const TOTAL_STEPS: usize = 2 + SOURCES.len();
+mod run;
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum DiscoveryStatus {
-    #[default]
-    Pending,
-    Scanning,
-    Done,
-    NotFound,
-    Failed,
-}
-
-impl DiscoveryStatus {
-    fn is_finished(self) -> bool {
-        matches!(self, Self::Done | Self::NotFound | Self::Failed)
-    }
-
-    fn from_ok(ok: bool) -> Self {
-        if ok { Self::Done } else { Self::Failed }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DiscoverySource {
-    pub label: &'static str,
-    pub status: DiscoveryStatus,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct DiscoveryProgress {
-    pub completed_steps: usize,
-    pub total_steps: usize,
-    pub sources: Vec<DiscoverySource>,
-    /// The saved imports, or the items of one, could not be read; they are a step, not one of `sources`.
-    pub saved_imports_failed: bool,
-}
-
-impl DiscoveryProgress {
-    /// Shadow sessions have nothing to discover on this machine.
-    fn complete() -> Self {
-        DiscoveryRun {
-            local: DiscoveryStatus::Done,
-            saved: DiscoveryStatus::Done,
-            sources: [DiscoveryStatus::Done; SOURCES.len()],
-            ..DiscoveryRun::default()
-        }
-        .progress()
-    }
-
-    pub fn fraction(&self) -> f32 {
-        if self.total_steps == 0 {
-            return 0.0;
-        }
-        self.completed_steps as f32 / self.total_steps as f32
-    }
-
-    pub fn checked_sources(&self) -> usize {
-        self.sources
-            .iter()
-            .filter(|source| source.status.is_finished())
-            .count()
-    }
-
-    pub fn failed_labels(&self) -> Vec<&'static str> {
-        self.sources
-            .iter()
-            .filter(|source| source.status == DiscoveryStatus::Failed)
-            .map(|source| source.label)
-            .chain(self.saved_imports_failed.then_some(SAVED_LABEL))
-            .collect()
-    }
-}
-
-/// How the last phase treats one source.
-#[derive(Debug, Clone, PartialEq)]
-enum SourcePlan {
-    Finished(DiscoveryStatus),
-    Preview(v1::Ref),
-}
-
-/// The transitions of one session's discovery, without its RPCs.
-#[derive(Debug, Default)]
-struct DiscoveryRun {
-    generation: u64,
-    reload_items: bool,
-    local: DiscoveryStatus,
-    saved: DiscoveryStatus,
-    loading_items: HashSet<String>,
-    failed_items: HashSet<String>,
-    sources: [DiscoveryStatus; SOURCES.len()],
-    /// Counts older runs too: their manifests must exist before this run lists the saved imports.
-    previews_in_flight: usize,
-}
-
-impl DiscoveryRun {
-    fn restart(&mut self) {
-        *self = Self {
-            generation: self.generation + 1,
-            reload_items: true,
-            previews_in_flight: self.previews_in_flight,
-            ..Self::default()
-        };
-    }
-
-    fn begin_saved_imports(&mut self) -> bool {
-        let ready = self.saved == DiscoveryStatus::Pending && self.previews_in_flight == 0;
-        if ready {
-            self.saved = DiscoveryStatus::Scanning;
-        }
-        ready
-    }
-
-    fn saved_imports_failed(&mut self, generation: u64) {
-        if generation == self.generation {
-            self.saved = DiscoveryStatus::Failed;
-        }
-    }
-
-    fn saved_imports_listed(&mut self, generation: u64, loading: HashSet<String>) {
-        if generation == self.generation {
-            self.loading_items = loading;
-            self.finish_items();
-        }
-    }
-
-    fn items_settled(&mut self, generation: u64, manifest_id: String, ok: bool) {
-        if generation != self.generation || !self.loading_items.remove(&manifest_id) {
-            return;
-        }
-        if !ok {
-            self.failed_items.insert(manifest_id);
-        }
-        self.finish_items();
-    }
-
-    fn finish_items(&mut self) {
-        if self.loading_items.is_empty() {
-            self.saved = DiscoveryStatus::Done;
-        }
-    }
-
-    fn can_plan_sources(&self) -> bool {
-        self.local.is_finished()
-            && self.saved.is_finished()
-            && self.sources.contains(&DiscoveryStatus::Pending)
-    }
-
-    /// Returns the previews to start.
-    fn plan_sources(&mut self, plans: [SourcePlan; SOURCES.len()]) -> Vec<(usize, v1::Ref)> {
-        let mut previews = Vec::new();
-        for (index, plan) in plans.into_iter().enumerate() {
-            self.sources[index] = match plan {
-                SourcePlan::Finished(status) => status,
-                SourcePlan::Preview(source_ref) => {
-                    previews.push((index, source_ref));
-                    DiscoveryStatus::Scanning
-                }
-            };
-        }
-        self.previews_in_flight += previews.len();
-        previews
-    }
-
-    fn preview_settled(&mut self, generation: u64, index: usize, ok: bool) {
-        self.previews_in_flight = self.previews_in_flight.saturating_sub(1);
-        if generation == self.generation {
-            self.sources[index] = DiscoveryStatus::from_ok(ok);
-        }
-    }
-
-    fn steps(&self) -> impl Iterator<Item = DiscoveryStatus> {
-        [self.local, self.saved].into_iter().chain(self.sources)
-    }
-
-    fn is_settled(&self) -> bool {
-        self.steps().all(DiscoveryStatus::is_finished)
-    }
-
-    fn progress(&self) -> DiscoveryProgress {
-        let mut sources = vec![DiscoverySource {
-            label: LOCAL_LABEL,
-            status: self.local,
-        }];
-        sources.extend(
-            SOURCES
-                .iter()
-                .zip(self.sources)
-                .map(|((_, label), status)| DiscoverySource { label, status }),
-        );
-        DiscoveryProgress {
-            completed_steps: self.steps().filter(|step| step.is_finished()).count(),
-            total_steps: TOTAL_STEPS,
-            sources,
-            saved_imports_failed: self.saved == DiscoveryStatus::Failed
-                || !self.failed_items.is_empty(),
-        }
-    }
-}
+pub use run::{DiscoveryProgress, DiscoverySource, DiscoveryStatus};
 
 pub(super) struct SessionDiscovery {
     session: WeakEntity<DesktopSession>,
@@ -259,7 +60,6 @@ pub(super) fn discovery_settled(
 pub(crate) fn drive_discovery(session: &DesktopSession, cx: &mut Context<DesktopSession>) {
     bind_session_scope(cx.entity_id(), cx);
     if session.is_shadow() {
-        ensure_discovery_scan(cx);
         hydrate_shadow_imports(session, cx);
     } else {
         advance(session, cx);
@@ -268,11 +68,15 @@ pub(crate) fn drive_discovery(session: &DesktopSession, cx: &mut Context<Desktop
 
 /// Runs discovery again: rescans, rereads every manifest's items and retries failed sources.
 pub(super) fn restart_discovery(session: &mut DesktopSession, cx: &mut Context<DesktopSession>) {
+    if session.onboarding_workspaces_batch.phase == OnboardingBatchPhase::Running {
+        tracing::warn!("ignored a workspace rescan while an import runs");
+        return;
+    }
     let session_id = cx.entity_id();
     invalidate_discovery_caches(session_id, cx);
     if session.is_shadow() {
         session.refresh_imports(cx);
-        for manifest_ref in take_unread_manifests(session, true, cx) {
+        for manifest_ref in take_unread_manifests(session, true, &HashSet::new(), cx) {
             session.refresh_import_items(manifest_ref, cx);
         }
     } else {
@@ -315,7 +119,8 @@ fn advance(session: &DesktopSession, cx: &mut Context<DesktopSession>) {
     }
     if run_mut(cx).is_settled() {
         settle_session_selection(session, cx);
-        hydrate_new_manifests(session, cx);
+        let withheld = withheld_manifests(session, cx);
+        hydrate_new_manifests(session, &withheld, cx);
     }
 }
 
@@ -323,13 +128,18 @@ fn advance_local_scan(cx: &mut Context<DesktopSession>) {
     if run_mut(cx).local.is_finished() {
         return;
     }
-    let status = if scan_pending(cx) {
+    if scan_pending(cx) {
         ensure_discovery_scan(cx);
-        DiscoveryStatus::Scanning
-    } else {
-        DiscoveryStatus::from_ok(!ui_state(cx).scan_failed)
-    };
-    run_mut(cx).local = status;
+        run_mut(cx).local = DiscoveryStatus::Scanning;
+        return;
+    }
+    let st = ui_state(cx);
+    let is_scan_lost = st.scan_failed;
+    let found = st.discovered.as_ref();
+    let is_incomplete = found.is_some_and(|found| found.is_repos_incomplete);
+    let run = run_mut(cx);
+    run.is_scan_lost = is_scan_lost;
+    run.local = DiscoveryStatus::from_ok(!is_scan_lost && !is_incomplete);
 }
 
 fn read_saved_imports(cx: &mut Context<DesktopSession>) {
@@ -340,7 +150,7 @@ fn read_saved_imports(cx: &mut Context<DesktopSession>) {
                 return;
             }
             match result {
-                Ok(()) => read_manifest_items(session, cx),
+                Ok(is_complete) => read_manifest_items(session, is_complete, cx),
                 Err(error) => {
                     tracing::warn!(source = "saved imports", %error, "workspace discovery failed");
                     run_mut(cx).saved_imports_failed(generation);
@@ -352,12 +162,19 @@ fn read_saved_imports(cx: &mut Context<DesktopSession>) {
     });
 }
 
-fn read_manifest_items(session: &mut DesktopSession, cx: &mut Context<DesktopSession>) {
+fn read_manifest_items(
+    session: &mut DesktopSession,
+    is_complete: bool,
+    cx: &mut Context<DesktopSession>,
+) {
+    if !is_complete {
+        tracing::warn!("workspace discovery got only a part of the saved imports");
+    }
     let run = run_mut(cx);
     let (generation, reload) = (run.generation, run.reload_items);
-    let unread = take_unread_manifests(session, reload, cx);
+    let unread = take_unread_manifests(session, reload, &HashSet::new(), cx);
     let ids = unread.iter().map(|manifest| manifest.id.clone()).collect();
-    run_mut(cx).saved_imports_listed(generation, ids);
+    run_mut(cx).saved_imports_listed(generation, is_complete, ids);
     for manifest_ref in unread {
         let manifest_id = manifest_ref.id.clone();
         session.refresh_import_items_then(manifest_ref, cx, move |session, result, cx| {
@@ -377,6 +194,7 @@ fn plan_sources(
     cx: &mut Context<DesktopSession>,
 ) -> [SourcePlan; SOURCES.len()] {
     let detected = cached_detected_sources(cx);
+    let unchecked = cached_failed_sources(cx);
     let unpreviewed = unpreviewed_local_sources(session, cx);
     let run = run_mut(cx);
     let unread: Vec<_> = session
@@ -388,13 +206,17 @@ fn plan_sources(
             manifest_ref.is_some_and(|r| run.failed_items.contains(&r.id))
         })
         .collect();
-    SOURCES.map(|(kind, label)| {
+    std::array::from_fn(|index| {
+        let (kind, label) = SOURCES[index];
         let failed = |error: &str| {
             tracing::warn!(source = label, error, "workspace discovery failed");
             SourcePlan::Finished(DiscoveryStatus::Failed)
         };
-        if run.local == DiscoveryStatus::Failed {
+        if run.is_scan_lost {
             return failed("the local scan failed, so the source is unknown");
+        }
+        if unchecked.contains(&kind) {
+            return failed("its folder could not be checked");
         }
         let found = detected.iter().find(|source| source.kind == kind);
         let is_unread = unread.iter().any(|manifest| match found {
@@ -410,27 +232,36 @@ fn plan_sources(
         let Some(source) = found else {
             return SourcePlan::Finished(DiscoveryStatus::NotFound);
         };
-        if run.saved == DiscoveryStatus::Failed {
-            return failed("the saved imports could not be read");
-        }
-        if !unpreviewed.contains(source) {
+        if run.saved != DiscoveryStatus::Failed && !unpreviewed.contains(source) {
             return SourcePlan::Finished(DiscoveryStatus::Done);
         }
-        match build_import_source_ref(kind, &source.full_path, &session.snapshot.environment_id) {
-            Ok(source_ref) => SourcePlan::Preview(source_ref),
+        if let Some(refusal) = run.preview_refusal(index) {
+            return failed(refusal);
+        }
+        let env_id = &session.snapshot.environment_id;
+        let command = build_import_source_ref(kind, &source.full_path, env_id).and_then(|r| {
+            let lost = run.lost_preview(index, &r);
+            lost.map_or_else(|| session.import_preview_command(r).map(Box::new), Ok)
+        });
+        match command {
+            Ok(command) => SourcePlan::Preview(command),
             Err(error) => failed(&error),
         }
     })
 }
 
-fn start_previews(previews: Vec<(usize, v1::Ref)>, cx: &mut Context<DesktopSession>) {
+fn start_previews(previews: Vec<(usize, Command)>, cx: &mut Context<DesktopSession>) {
     if previews.is_empty() {
         return;
     }
     let generation = run_mut(cx).generation;
     defer_on_session(cx, move |session, cx| {
-        for (index, source_ref) in previews {
-            session.preview_import_then(source_ref, cx, move |session, result, cx| {
+        for (index, command) in previews {
+            let on_ended = move |session: &mut DesktopSession, is_answered, cx: &mut Context<_>| {
+                run_mut(cx).preview_ended(generation, index, is_answered);
+                advance(session, cx);
+            };
+            session.preview_import_then(command, cx, on_ended, move |session, result, cx| {
                 if let Err(error) = &result {
                     tracing::warn!(source = SOURCES[index].1, %error, "workspace discovery failed");
                 }
@@ -455,10 +286,11 @@ fn defer_on_session(
     });
 }
 
-/// The manifests whose items this session has not asked for yet, or all of them on `reload`.
+/// The manifests whose items this session has not asked for yet, or all of them on `reload`, without the `withheld` ones.
 fn take_unread_manifests(
     session: &DesktopSession,
     reload: bool,
+    withheld: &HashSet<String>,
     cx: &mut Context<DesktopSession>,
 ) -> Vec<v1::Ref> {
     let session_id = cx.entity_id();
@@ -467,6 +299,7 @@ fn take_unread_manifests(
         .import_manifests()
         .into_iter()
         .filter_map(|manifest| Some((manifest.r#ref.clone()?, manifest.item_count)))
+        .filter(|(manifest_ref, _)| !withheld.contains(&manifest_ref.id))
         .filter(|(manifest_ref, item_count)| {
             let unread = *item_count > 0 && session.import_items(&manifest_ref.id).is_empty();
             (reload || unread)
@@ -476,9 +309,26 @@ fn take_unread_manifests(
         .collect()
 }
 
+/// The manifests that only an explicit retry may read again.
+fn withheld_manifests(
+    session: &DesktopSession,
+    cx: &mut Context<DesktopSession>,
+) -> HashSet<String> {
+    let run = run_mut(cx);
+    let manifests = session.import_manifests().into_iter();
+    manifests
+        .filter(|manifest| run.withholds(manifest))
+        .filter_map(|manifest| Some(manifest.r#ref.as_ref()?.id.clone()))
+        .collect()
+}
+
 /// Reads the items of manifests that arrived on their own, such as from another device.
-fn hydrate_new_manifests(session: &DesktopSession, cx: &mut Context<DesktopSession>) {
-    let unread = take_unread_manifests(session, false, cx);
+fn hydrate_new_manifests(
+    session: &DesktopSession,
+    withheld: &HashSet<String>,
+    cx: &mut Context<DesktopSession>,
+) {
+    let unread = take_unread_manifests(session, false, withheld, cx);
     if unread.is_empty() {
         return;
     }
@@ -492,7 +342,7 @@ fn hydrate_new_manifests(session: &DesktopSession, cx: &mut Context<DesktopSessi
 fn hydrate_shadow_imports(session: &DesktopSession, cx: &mut Context<DesktopSession>) {
     let session_id = cx.entity_id();
     if !session.import_manifests().is_empty() {
-        hydrate_new_manifests(session, cx);
+        hydrate_new_manifests(session, &HashSet::new(), cx);
     } else if ui_state(cx).initial_refreshed_sessions.insert(session_id) {
         defer_on_session(cx, |session, cx| session.refresh_imports(cx));
     }

@@ -3,6 +3,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use akort_client::shadow::atlas::{ENV_LOCAL, IMPORT_SHADOW_T3};
@@ -19,14 +20,14 @@ const REPO: &str = "/fixture/settle-repo";
 
 /// What one callback saw: its result, and the manifests and items the session showed then.
 #[derive(Clone, Debug, PartialEq)]
-struct Settled {
+struct ReadResult {
     result: Result<(), String>,
     manifests: usize,
     items: usize,
 }
 
-type Calls = Rc<RefCell<Vec<Settled>>>;
-type OnSettled =
+type Calls = Rc<RefCell<Vec<ReadResult>>>;
+type WhenRead =
     Box<dyn FnOnce(&mut DesktopSession, Result<(), String>, &mut Context<DesktopSession>)>;
 
 struct Fixture {
@@ -78,17 +79,29 @@ impl Fixture {
     fn settle(
         &self,
         cx: &mut TestAppContext,
-        start: impl FnOnce(&mut DesktopSession, OnSettled, &mut Context<DesktopSession>),
-    ) -> Settled {
+        start: impl FnOnce(&mut DesktopSession, WhenRead, &mut Context<DesktopSession>),
+    ) -> ReadResult {
+        self.settle_after(cx, Duration::ZERO, start)
+    }
+
+    /// Like `settle`, once `wait` has passed on GPUI's clock.
+    fn settle_after(
+        &self,
+        cx: &mut TestAppContext,
+        wait: Duration,
+        start: impl FnOnce(&mut DesktopSession, WhenRead, &mut Context<DesktopSession>),
+    ) -> ReadResult {
         let calls = self.calls.clone();
-        let on_settled: OnSettled = Box::new(move |s, result, _| {
-            calls.borrow_mut().push(Settled {
+        let on_settled: WhenRead = Box::new(move |s, result, _| {
+            calls.borrow_mut().push(ReadResult {
                 result,
                 manifests: s.snapshot.import_manifests.len(),
                 items: s.snapshot.import_items.len(),
             });
         });
         self.session.update(cx, |s, cx| start(s, on_settled, cx));
+        cx.run_until_parked();
+        cx.executor().advance_clock(wait);
         let calls = self.calls.clone();
         wait_until(cx, &self.rt, &self.session, |_| !calls.borrow().is_empty());
         for _ in 0..20 {
@@ -105,18 +118,19 @@ impl Fixture {
     }
 
     /// Runs the preview chain on a preview RPC of the test's own.
-    fn settle_preview(&self, cx: &mut TestAppContext, rpc: Rpc<v1::Receipt>) -> Settled {
+    fn settle_preview(&self, cx: &mut TestAppContext, rpc: Rpc<v1::Receipt>) -> ReadResult {
         self.settle(cx, |s, done, cx| {
-            s.settle_preview(preview_call(Duration::from_secs(5)), rpc, cx, done);
+            let call = BackgroundCall::new("preview import", REPO);
+            s.settle_preview(call, rpc, cx, |_, _, _| {}, done);
         })
     }
 }
 
-fn preview_call(timeout: Duration) -> BackgroundCall {
-    BackgroundCall {
-        timeout,
-        ..BackgroundCall::new("preview import", REPO)
-    }
+/// Previews a repo of the shadow host through the store.
+fn preview(s: &mut DesktopSession, id: &str, done: WhenRead, cx: &mut Context<DesktopSession>) {
+    let command = s.import_preview_command(reference("repo", id));
+    let command = command.expect("a valid source");
+    s.preview_import_then(command, cx, |_, _, _| {}, done);
 }
 
 fn reference(kind: &str, id: &str) -> v1::Ref {
@@ -137,7 +151,7 @@ fn answered(phase: v1::ReceiptPhase, result: Option<v1::Ref>) -> Rpc<v1::Receipt
     Box::pin(async move { Ok(receipt) })
 }
 
-fn error(settled: &Settled) -> &str {
+fn error(settled: &ReadResult) -> &str {
     settled.result.as_ref().expect_err("the read failed")
 }
 
@@ -145,7 +159,11 @@ fn error(settled: &Settled) -> &str {
 fn refreshed_manifests_and_items_are_shown_when_the_callback_runs(cx: &mut TestAppContext) {
     let fixture = Fixture::new(cx);
     fixture.seed_manifests(cx);
-    let refreshed = fixture.settle(cx, |s, done, cx| s.refresh_imports_then(cx, done));
+    let refreshed = fixture.settle(cx, |s, done, cx| {
+        s.refresh_imports_then(cx, |s, listed, cx| {
+            done(s, listed.map(|complete| assert!(complete)), cx);
+        });
+    });
     assert_eq!(refreshed.result, Ok(()));
     assert_eq!((refreshed.manifests, refreshed.items), (3, 0));
 
@@ -162,7 +180,7 @@ fn a_preview_settles_after_its_manifest_and_items_arrived(cx: &mut TestAppContex
     let fixture = Fixture::new(cx);
     fixture.seed_repo(cx);
     let settled = fixture.settle(cx, |s, done, cx| {
-        s.preview_import_then(reference("repo", REPO), cx, done);
+        preview(s, REPO, done, cx);
     });
     assert_eq!(settled.result, Ok(()));
     assert_eq!((settled.manifests, settled.items), (1, 1));
@@ -173,7 +191,7 @@ fn a_preview_the_host_refuses_settles_with_its_reason(cx: &mut TestAppContext) {
     let fixture = Fixture::new(cx);
     fixture.seed_manifests(cx);
     let settled = fixture.settle(cx, |s, done, cx| {
-        s.preview_import_then(reference("repo", "/fixture/absent"), cx, done);
+        preview(s, "/fixture/absent", done, cx);
     });
     assert_eq!(error(&settled), "preview import: target not found");
     assert_eq!(settled.manifests, 0, "no later step ran");
@@ -197,6 +215,18 @@ fn a_preview_without_a_manifest_runs_no_later_step(cx: &mut TestAppContext) {
         assert_eq!(error(&settled), expected);
         assert_eq!(settled.manifests, 0, "no later step ran");
     }
+}
+
+#[gpui::test]
+fn a_preview_whose_import_is_not_listed_fails(cx: &mut TestAppContext) {
+    let fixture = Fixture::new(cx);
+    fixture.seed_manifests(cx);
+    let unlisted = Some(reference("imports", "import-unlisted"));
+    let read = fixture.settle_preview(cx, answered(v1::ReceiptPhase::Completed, unlisted));
+    assert_eq!(
+        error(&read),
+        "preview import: the new import is not among the listed ones"
+    );
 }
 
 #[gpui::test]
@@ -224,12 +254,62 @@ fn items_of_a_ref_that_names_no_manifest_settle_with_an_error(cx: &mut TestAppCo
     );
 }
 
+/// Sets its flag when the RPC that owns it is dropped.
+struct Dropped(Arc<AtomicBool>);
+
+impl Drop for Dropped {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+const DEADLINE: Duration = Duration::from_secs(120);
+
 #[gpui::test]
-fn an_rpc_that_never_answers_settles_when_its_time_is_up(cx: &mut TestAppContext) {
+fn a_read_that_never_answers_ends_when_its_time_is_up(cx: &mut TestAppContext) {
     let fixture = Fixture::new(cx);
-    let settled = fixture.settle(cx, |s, done, cx| {
-        let call = preview_call(Duration::from_millis(20));
-        s.settle_preview(call, Box::pin(std::future::pending()), cx, done);
+    let dropped = Arc::new(AtomicBool::new(false));
+    let guard = Dropped(dropped.clone());
+    let rpc: Rpc<()> = Box::pin(async move {
+        let _guard = guard;
+        std::future::pending().await
     });
-    assert_eq!(error(&settled), "preview import: timed out after 20ms");
+    let read = fixture.settle_after(cx, DEADLINE, |s, done, cx| {
+        let call = BackgroundCall::new("refresh imports", "all manifests");
+        s.run_background(call, rpc, cx, Ok, done);
+    });
+    assert_eq!(error(&read), "refresh imports: timed out after 120s");
+    assert!(dropped.load(Ordering::SeqCst), "nothing reads on");
+}
+
+#[gpui::test]
+fn a_preview_past_its_deadline_runs_on_and_reports_its_end_once(cx: &mut TestAppContext) {
+    let fixture = Fixture::new(cx);
+    for is_answered in [true, false] {
+        let (send, answer) = tokio::sync::oneshot::channel::<v1::Receipt>();
+        let rpc = Box::pin(async move { answer.await.map_err(|_| ClientError::Closed) });
+        let ended = Rc::new(RefCell::new(Vec::new()));
+        let seen = ended.clone();
+        let read = fixture.settle_after(cx, DEADLINE, |s, done, cx| {
+            let call = BackgroundCall::new("preview import", REPO);
+            let on_ended = move |_: &mut DesktopSession, answered, _: &mut Context<_>| {
+                seen.borrow_mut().push(answered);
+            };
+            s.settle_preview(call, rpc, cx, on_ended, done);
+        });
+        assert_eq!(error(&read), "preview import: timed out after 120s");
+        assert!(ended.borrow().is_empty(), "its outcome is unknown");
+
+        if is_answered {
+            send.send(v1::Receipt::default())
+                .expect("the RPC still runs");
+        } else {
+            drop(send);
+        }
+        wait_until(cx, &fixture.rt, &fixture.session, |_| {
+            !ended.borrow().is_empty()
+        });
+        assert_eq!(*ended.borrow(), [is_answered]);
+        assert!(fixture.calls.borrow().is_empty(), "the caller hears once");
+    }
 }

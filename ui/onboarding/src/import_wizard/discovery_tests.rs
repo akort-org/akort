@@ -1,5 +1,6 @@
 use std::any::Any;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use akort_client::shadow::atlas::ENV_LOCAL;
@@ -14,6 +15,7 @@ use akort_ui_session::session::{
 use akort_ui_session::test_support::test_session;
 use gpui::{AppContext as _, Entity, TestAppContext};
 use parking_lot::Mutex;
+use tokio::sync::Semaphore;
 use tokio_stream::wrappers::ReceiverStream;
 
 use super::super::detect::{DetectedImportSource, DetectedLocalRepo};
@@ -25,30 +27,69 @@ use super::*;
 
 const LISTS: &str = "list imports";
 const ITEMS: &str = "list items";
+const RECEIPT: &str = "receipt";
 
-/// Counts the import requests of a session and refuses the ones a test names.
+/// Counts the import requests of a session and answers the ones a test names in its own way.
 #[derive(Default)]
 struct Host {
     refused: Mutex<Vec<String>>,
     asked: Mutex<Vec<String>>,
+    /// Requests of this name fail once that many were answered.
+    failing_after: Mutex<Option<(&'static str, usize)>>,
+    /// While set, previews reach the host only when the test opens the gate.
+    gate: Mutex<Option<Arc<Semaphore>>>,
+    /// The host acts on previews, but its answers never arrive.
+    loses_answers: AtomicBool,
+    caps_lists: AtomicBool,
+    previews: Mutex<Vec<v1::PreviewImportRequest>>,
 }
 
 impl Host {
-    fn answer<R: Send + 'static>(&self, request: &dyn Any, ask: impl FnOnce() -> Rpc<R>) -> Rpc<R> {
+    fn answer<R: Send + 'static>(
+        &self,
+        request: &dyn Any,
+        ask: impl FnOnce() -> Rpc<R> + Send + 'static,
+    ) -> Rpc<R> {
+        let preview = request.downcast_ref::<v1::PreviewImportRequest>();
         let name = if request.is::<v1::ListImportsRequest>() {
             LISTS.to_owned()
         } else if request.is::<v1::ListImportItemsRequest>() {
             ITEMS.to_owned()
-        } else if let Some(preview) = request.downcast_ref::<v1::PreviewImportRequest>() {
+        } else if request.is::<v1::ReceiptQuery>() {
+            RECEIPT.to_owned()
+        } else if let Some(preview) = preview {
+            self.previews.lock().push(preview.clone());
             preview.source_ref.as_ref().expect("a source").kind.clone()
         } else {
             return ask();
         };
         self.asked.lock().push(name.clone());
-        if self.refused.lock().contains(&name) {
-            return Box::pin(async { Err(ClientError::Transport("host down".into())) });
+        let count = self.asked.lock().iter().filter(|n| **n == name).count();
+        let is_worn = self
+            .failing_after
+            .lock()
+            .is_some_and(|(failing, after)| failing == name && count > after);
+        let down = || ClientError::Transport("host down".into());
+        if is_worn || self.refused.lock().contains(&name) {
+            return Box::pin(async move { Err(down()) });
         }
-        ask()
+        let gate = self.gate.lock().clone().filter(|_| preview.is_some());
+        let is_lost = preview.is_some() && self.loses_answers.load(Ordering::SeqCst);
+        let is_capped = self.caps_lists.load(Ordering::SeqCst);
+        Box::pin(async move {
+            if let Some(gate) = gate {
+                gate.acquire().await.expect("the gate stays").forget();
+            }
+            let mut answer = ask().await?;
+            if is_lost {
+                return Err(down());
+            }
+            let list = (&mut answer as &mut dyn Any).downcast_mut::<v1::ListImportsResponse>();
+            if let Some(list) = list.filter(|_| is_capped) {
+                list.page.get_or_insert_default().has_more = true;
+            }
+            Ok(answer)
+        })
     }
 }
 
@@ -61,8 +102,8 @@ macro_rules! impl_extended {
     ($( $module:ident :: $client:ident { $( $method:ident => $rpc:ident ( $req:ident ) -> $resp:ident ; )* } )*) => {
         $($(
             fn $method(&self, request: v1::$req) -> Rpc<v1::$resp> {
-                let asked = request.clone();
-                self.host.answer(&asked, || self.inner.$method(request))
+                let (asked, inner) = (request.clone(), self.inner.clone());
+                self.host.answer(&asked, move || inner.$method(request))
             }
         )*)*
     };
@@ -73,8 +114,8 @@ macro_rules! impl_scripted_client {
         impl AkortClient for ScriptedClient {
             $($(
                 fn $method(&self, request: v1::$req) -> Rpc<v1::$resp> {
-                    let asked = request.clone();
-                    self.host.answer(&asked, || self.inner.$method(request))
+                    let (asked, inner) = (request.clone(), self.inner.clone());
+                    self.host.answer(&asked, move || inner.$method(request))
                 }
             )*)*
 
@@ -90,6 +131,7 @@ for_each_unary_rpc!(impl_scripted_client);
 
 /// A live session whose requests only move while a test pumps them.
 pub(in super::super) struct Live {
+    client: Arc<dyn AkortClient>,
     host: Arc<Host>,
     shadow: ShadowControls,
     rt: Arc<tokio::runtime::Runtime>,
@@ -105,10 +147,11 @@ impl Live {
             .expect("tokio runtime");
         let rt = Arc::new(rt);
         let host = Arc::new(Host::default());
-        let (store, shadow, mission_id) = rt.block_on(async {
+        let (client, store, shadow, mission_id) = rt.block_on(async {
             let connected = connect(BackendMode::Shadow).await.expect("shadow connects");
+            let inner = connected.client;
             let client = ScriptedClient {
-                inner: connected.client,
+                inner: inner.clone(),
                 host: host.clone(),
             };
             let scope = DeviceScope {
@@ -119,6 +162,7 @@ impl Live {
             let store = AkortStore::new(Arc::new(client), scope);
             let mission_id = bootstrap_store(&store).await.expect("store bootstraps");
             (
+                inner,
                 store,
                 connected.shadow.expect("shadow controls"),
                 mission_id,
@@ -127,6 +171,7 @@ impl Live {
         let session = cx
             .new(|cx| DesktopSession::new(rt.clone(), store, None, "test", mission_id, false, cx));
         let live = Self {
+            client,
             host,
             shadow,
             rt,
@@ -223,6 +268,19 @@ impl Live {
         cx.run_until_parked();
     }
 
+    fn manifests(&self, cx: &mut TestAppContext) -> usize {
+        self.update(cx, |s, _| s.import_manifests().len())
+    }
+
+    /// Pumps until the host was asked for `name` `count` times.
+    fn wait_for(&self, cx: &mut TestAppContext, name: &str, count: usize) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while self.count(name) < count {
+            assert!(Instant::now() < deadline, "`{name}` was not asked for");
+            self.pump(cx);
+        }
+    }
+
     fn selected(&self, cx: &mut TestAppContext) -> Vec<String> {
         let mut paths: Vec<_> =
             cx.update(|cx| ui_state(cx).selected_paths.iter().cloned().collect());
@@ -252,7 +310,7 @@ pub(in super::super) fn found(kinds: &[ImportSourceKind], repos: &[&str]) -> Loc
                 modified_at_ms: Some(now),
             })
             .collect(),
-        root_aliases: Vec::new(),
+        ..LocalDiscovery::default()
     }
 }
 
@@ -261,110 +319,8 @@ fn statuses(summary: &WorkspacePickerSummary) -> [DiscoveryStatus; 4] {
     statuses.try_into().expect("four sources")
 }
 
-fn a_ref(id: &str) -> v1::Ref {
-    v1::Ref {
-        id: id.to_owned(),
-        ..Default::default()
-    }
-}
-
-use DiscoveryStatus::{Done, Failed, NotFound, Pending, Scanning};
+use DiscoveryStatus::{Done, Failed, NotFound};
 use ImportSourceKind::{ClaudeCode, Codex, T3Code};
-
-fn previews() -> [SourcePlan; 3] {
-    ["t3", "claude", "codex"].map(|id| SourcePlan::Preview(a_ref(id)))
-}
-
-#[test]
-fn the_total_is_constant_and_the_bar_never_moves_back() {
-    let mut run = DiscoveryRun::default();
-    let mut last = -1.0;
-    let mut step = |run: &DiscoveryRun, completed: usize| {
-        let progress = run.progress();
-        assert_eq!(
-            (progress.completed_steps, progress.total_steps),
-            (completed, 5)
-        );
-        assert!(progress.fraction() >= last);
-        last = progress.fraction();
-        progress
-    };
-    let labels: Vec<_> = step(&run, 0).sources.iter().map(|s| s.label).collect();
-    assert_eq!(labels, ["Local repos", "T3 Code", "Claude Code", "Codex"]);
-    assert!(run.begin_saved_imports());
-    assert!(!run.begin_saved_imports(), "listed once");
-    run.saved_imports_listed(0, ["a".to_owned(), "b".to_owned()].into());
-    step(&run, 0);
-    run.local = Scanning;
-    step(&run, 0);
-    run.local = Done;
-    step(&run, 1);
-    run.items_settled(0, "b".to_owned(), true);
-    assert!(!run.can_plan_sources(), "items of `a` are unknown");
-    step(&run, 1);
-    run.items_settled(0, "a".to_owned(), false);
-    step(&run, 2);
-    assert!(run.can_plan_sources());
-    assert_eq!(run.plan_sources(previews()).len(), 3);
-    assert!(!run.can_plan_sources(), "planned once");
-    step(&run, 2);
-    for (index, completed) in [(2, 3), (0, 4), (1, 5)] {
-        assert!(!run.is_settled());
-        run.preview_settled(0, index, index != 0);
-        step(&run, completed);
-    }
-    let progress = step(&run, 5);
-    assert!(run.is_settled());
-    assert_eq!(progress.checked_sources(), 4);
-    assert_eq!(progress.failed_labels(), ["T3 Code", "Saved imports"]);
-    assert!((progress.fraction() - 1.0).abs() < f32::EPSILON);
-    assert!(DiscoveryProgress::default().fraction().abs() < f32::EPSILON);
-}
-
-#[test]
-fn results_of_an_older_run_are_ignored_but_its_previews_are_waited_for() {
-    let mut run = DiscoveryRun {
-        local: Done,
-        saved: Done,
-        ..DiscoveryRun::default()
-    };
-    run.plan_sources(previews());
-    run.restart();
-    assert_eq!(run.progress().completed_steps, 0);
-    assert!(
-        !run.begin_saved_imports(),
-        "older previews still make manifests"
-    );
-    for index in 0..3 {
-        run.preview_settled(0, index, true);
-    }
-    assert_eq!(run.sources, [Pending; 3]);
-    assert!(run.begin_saved_imports());
-
-    run.saved_imports_failed(0);
-    run.saved_imports_listed(0, HashSet::new());
-    assert_eq!(run.saved, Scanning);
-    run.saved_imports_listed(1, ["a".to_owned()].into());
-    run.items_settled(0, "a".to_owned(), false);
-    assert_eq!(run.saved, Scanning);
-    assert!(run.failed_items.is_empty());
-    run.items_settled(1, "a".to_owned(), true);
-    assert_eq!(run.saved, Done);
-}
-
-#[test]
-fn an_unreadable_import_of_no_known_source_is_named() {
-    let mut run = DiscoveryRun {
-        local: Done,
-        ..DiscoveryRun::default()
-    };
-    assert!(run.begin_saved_imports());
-    run.saved_imports_listed(0, ["folder".to_owned()].into());
-    run.items_settled(0, "folder".to_owned(), false);
-    run.plan_sources([Done, Done, Done].map(SourcePlan::Finished));
-    assert!(run.is_settled());
-    assert_eq!(run.progress().failed_labels(), ["Saved imports"]);
-}
 
 #[gpui::test]
 fn sources_settle_without_a_render_and_only_a_failed_one_is_previewed_again(
@@ -469,7 +425,7 @@ fn a_refresh_waits_for_the_preview_it_interrupts(cx: &mut TestAppContext) {
     let on_disk = || found(&[Codex], &["a"]);
     live.scan_finds(cx, on_disk(), |cx| live.drive(cx));
     let deadline = Instant::now() + Duration::from_secs(5);
-    while live.update(cx, |_, cx| run_mut(cx).previews_in_flight) == 0 {
+    while !live.update(cx, |_, cx| run_mut(cx).is_preview_awaited()) {
         assert!(Instant::now() < deadline, "no preview");
         live.rt.block_on(tokio::task::yield_now());
         cx.run_until_parked();
@@ -584,9 +540,36 @@ fn a_shadow_session_is_settled_from_the_start(cx: &mut TestAppContext) {
     assert!(!summary.scanning);
     assert_eq!(statuses(&summary), [Done; 4]);
     assert_eq!(summary.discovery.completed_steps, 5);
+    let never_scanned = |cx: &mut TestAppContext| {
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let st = ui_state(cx);
+            st.discovered.is_none() && st.scan.begin().is_some()
+        })
+    };
+    assert!(never_scanned(cx), "showing it scans nothing");
     session.update(cx, restart_discovery);
+    assert!(never_scanned(cx), "refreshing it scans nothing");
     let summary = session.update(cx, |s, cx| workspace_picker_summary(s, cx));
     assert!(!summary.scanning);
+
+    let live = Live::open(cx);
+    live.shadow.seed_onboarding_imports();
+    live.drive(cx);
+    live.settle(cx);
+    session.update(cx, |s, cx| {
+        s.snapshot = live.session.read(cx).snapshot.clone();
+        assert!(!s.import_manifests().is_empty());
+        drive_discovery(s, cx);
+    });
+    let is_followed = |cx: &mut TestAppContext, session: &Entity<DesktopSession>| {
+        cx.update(|cx| ui_state(cx).discovery.contains_key(&session.entity_id()))
+    };
+    assert!(is_followed(cx, &live.session));
+    assert!(
+        !is_followed(cx, &session),
+        "the end of a live scan must not wake it"
+    );
 }
 
 struct LastStep(Entity<DesktopSession>);
@@ -610,3 +593,8 @@ fn the_last_step_alone_finishes_discovery(cx: &mut TestAppContext) {
     assert!(!live.settle(cx).scanning);
     assert_eq!(live.count(LISTS), 1);
 }
+
+#[path = "discovery/failure_tests.rs"]
+mod failures;
+#[path = "discovery/preview_tests.rs"]
+mod previews;

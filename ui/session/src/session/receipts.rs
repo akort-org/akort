@@ -2,8 +2,9 @@
 
 use std::time::Duration;
 
-use akort_client::Rpc;
-use gpui::Context;
+use akort_client::{ClientError, Rpc};
+use gpui::{Context, FutureExt as _};
+use tokio::task::JoinError;
 
 use super::{DesktopSession, ReceiptOutcome, classify_receipt};
 use crate::v1;
@@ -25,6 +26,17 @@ impl BackgroundCall {
             subject: subject.into(),
             timeout: BACKGROUND_RPC_TIMEOUT,
         }
+    }
+}
+
+fn rpc_result<T>(
+    label: &str,
+    joined: Result<Result<T, ClientError>, JoinError>,
+) -> Result<T, String> {
+    match joined {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(error)) => Err(format!("{label}: {error}")),
+        Err(join) => Err(format!("{label}: {join}")),
     }
 }
 
@@ -65,7 +77,7 @@ impl DesktopSession {
         .detach();
     }
 
-    /// Runs `rpc` without touching `last_error` or `status_notice`; `on_settled` runs once, on success or failure, with the store's rows already in `snapshot`.
+    /// Runs a read without touching `last_error` or `status_notice`; the deadline ends it, and `on_settled` runs once with the store's rows already in `snapshot`.
     pub(super) fn run_background<T: Send + 'static, U: 'static>(
         &mut self,
         call: BackgroundCall,
@@ -79,15 +91,15 @@ impl DesktopSession {
             subject,
             timeout,
         } = call;
-        let handle = self
-            .rt
-            .spawn(async move { tokio::time::timeout(timeout, rpc).await });
+        let mut handle = self.rt.spawn(rpc);
+        let executor = cx.background_executor().clone();
         cx.spawn(async move |this, cx| {
-            let result = match handle.await {
-                Ok(Ok(Ok(value))) => accept(value),
-                Ok(Ok(Err(error))) => Err(format!("{label}: {error}")),
-                Ok(Err(_)) => Err(format!("{label}: timed out after {timeout:?}")),
-                Err(join) => Err(format!("{label}: {join}")),
+            let result = match (&mut handle).with_timeout(timeout, &executor).await {
+                Ok(joined) => rpc_result(label, joined).and_then(accept),
+                Err(_) => {
+                    handle.abort();
+                    Err(format!("{label}: timed out after {timeout:?}"))
+                }
             };
             if let Err(error) = &result {
                 tracing::warn!(%error, action = label, %subject, "background read failed");
@@ -95,6 +107,65 @@ impl DesktopSession {
             this.update(cx, |session, cx| {
                 session.receive_store_snapshot(session.store.snapshot(), cx);
                 on_settled(session, result, cx);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Like `run_background` for a command: the deadline settles the caller but never drops `rpc`, and `on_ended` runs once when it ends, told whether a receipt came.
+    pub(super) fn run_background_command<U: 'static>(
+        &mut self,
+        call: BackgroundCall,
+        rpc: Rpc<v1::Receipt>,
+        cx: &mut Context<Self>,
+        accept: impl FnOnce(v1::Receipt) -> Result<U, String> + 'static,
+        on_ended: impl FnOnce(&mut Self, bool, &mut Context<Self>) + 'static,
+        on_settled: impl FnOnce(&mut Self, Result<U, String>, &mut Context<Self>) + 'static,
+    ) {
+        let BackgroundCall {
+            label,
+            subject,
+            timeout,
+        } = call;
+        let mut handle = self.rt.spawn(rpc);
+        let executor = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            let in_time = (&mut handle).with_timeout(timeout, &executor).await.ok();
+            let (joined, on_settled) = match in_time {
+                Some(joined) => (joined, Some(on_settled)),
+                None => {
+                    let error = format!("{label}: timed out after {timeout:?}");
+                    tracing::warn!(%error, action = label, %subject, "background command is still running");
+                    this.update(cx, |session, cx| {
+                        session.receive_store_snapshot(session.store.snapshot(), cx);
+                        on_settled(session, Err(error), cx);
+                        cx.notify();
+                    })
+                    .ok();
+                    (handle.await, None)
+                }
+            };
+            let receipt = rpc_result(label, joined);
+            let is_answered = receipt.is_ok();
+            let result = receipt.and_then(accept);
+            let is_late = on_settled.is_none();
+            match &result {
+                Err(error) => {
+                    tracing::warn!(%error, action = label, %subject, is_late, "background command failed");
+                }
+                Ok(_) if is_late => {
+                    tracing::info!(action = label, %subject, "background command finished after its deadline");
+                }
+                Ok(_) => {}
+            }
+            this.update(cx, |session, cx| {
+                session.receive_store_snapshot(session.store.snapshot(), cx);
+                on_ended(session, is_answered, cx);
+                if let Some(on_settled) = on_settled {
+                    on_settled(session, result, cx);
+                }
                 cx.notify();
             })
             .ok();
