@@ -305,6 +305,92 @@ fn p1_1_combined_graph_planned_files_and_p2_3_build_contract_validation() {
 }
 
 #[test]
+fn a_stored_edge_without_a_contract_does_not_refuse_new_work() {
+    let mut state = base_state("m1");
+    for id in ["a", "b"] {
+        add_existing_node(&mut state, "m1", id, PlanNodeKind::Lane, "");
+    }
+    state.tables.edges.insert(
+        "e1".into(),
+        v1::Edge {
+            prerequisite_id: "a".into(),
+            dependent_id: "b".into(),
+            ..Default::default()
+        },
+    );
+    let input = |edges| CommitDagInput {
+        mission_id: "m1".into(),
+        repo_id: Some("atlas-app".into()),
+        expected_revision: 0,
+        client_request_id: "req-stored-edge".into(),
+        nodes: vec![node("c", PlanNodeKind::Lane, &["src/c.rs"])],
+        edges,
+        contracts: vec![],
+        dry_run: true,
+    };
+    let run = |edges| evaluate_dry_run(None, &state, &Actor::owner(), &input(edges), 0);
+
+    let CommitDagOutcome::Accepted(ok) = run(vec![]) else {
+        panic!("a new node next to a stored edge must be accepted")
+    };
+    assert_eq!(ok.metrics.edge_count, 1, "the stored edge still counts");
+
+    let CommitDagOutcome::Rejected(r) = run(vec![edge("b", "c", "")]) else {
+        panic!("a new edge still needs a contract")
+    };
+    assert_eq!(r.diagnostics.len(), 1);
+    assert_eq!(r.diagnostics[0]["code"], "edge_without_contract");
+    assert_eq!(r.diagnostics[0]["prerequisite_id"], "b");
+
+    let closing = vec![
+        edge("b", "c", "contract:cb@>=1"),
+        edge("c", "a", "contract:cc@>=1"),
+    ];
+    let CommitDagOutcome::Rejected(r) = run(closing) else {
+        panic!("a cycle through a stored edge must be rejected")
+    };
+    assert_eq!(r.diagnostics[0]["code"], "cycle");
+}
+
+#[test]
+fn a_contract_from_another_node_never_satisfies_a_stored_edge() {
+    let mut state = base_state("m1");
+    for id in ["a", "b", "x", "y"] {
+        add_existing_node(&mut state, "m1", id, PlanNodeKind::Lane, "");
+    }
+    for (id, from, to, output) in [("e1", "a", "b", "contract:api@>=1"), ("e2", "x", "y", "")] {
+        let stored = v1::Edge {
+            prerequisite_id: from.into(),
+            dependent_id: to.into(),
+            required_output: output.into(),
+            ..Default::default()
+        };
+        state.tables.edges.insert(id.into(), stored);
+    }
+    let run = |publisher: &str| {
+        let input = CommitDagInput {
+            mission_id: "m1".into(),
+            repo_id: Some("atlas-app".into()),
+            expected_revision: 0,
+            client_request_id: "req-publisher".into(),
+            nodes: vec![node("c", PlanNodeKind::Lane, &["src/c.rs"])],
+            edges: vec![],
+            contracts: vec![contract("api", publisher, 1)],
+            dry_run: true,
+        };
+        evaluate_dry_run(None, &state, &Actor::owner(), &input, 0)
+    };
+    let CommitDagOutcome::Rejected(r) = run("c") else {
+        panic!("node c must not publish what b expects from a")
+    };
+    assert_eq!(r.diagnostics.len(), 1, "{:?}", r.diagnostics);
+    assert_eq!(r.diagnostics[0]["prerequisite_id"], "a");
+    let CommitDagOutcome::Accepted(_) = run("a") else {
+        panic!("the expected publisher is accepted")
+    };
+}
+
+#[test]
 fn p1_2_injective_edge_keys_and_p1_3_subtree_authz_and_foreign_redaction() {
     assert_ne!(
         commit_dag_edge_key("a-b", "c"),

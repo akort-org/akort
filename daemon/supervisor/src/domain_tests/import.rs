@@ -21,6 +21,10 @@ use crate::test_support::TempDir;
 mod removal;
 mod reuse;
 mod t3_code;
+mod umcode_removal;
+mod umcode_source;
+mod umcode_support;
+mod umcode_tree;
 mod windows_roots;
 
 #[tokio::test]
@@ -137,13 +141,17 @@ fn seed_t3_dir(dir: &Path, repo_root: &str, plain_dir_root: &str, missing_root: 
             },
             "defaultEffort": "high",
             "mcpServers": {
-                "my/github__tool": {
+                "my-github__tool": {
                     "command": "npx",
                     "args": ["-y", "@modelcontextprotocol/server-github"],
                     "env": {
                         "NODE_ENV": "production",
                         "GITHUB_TOKEN": "ghp_shouldnotbedumped12345"
                     }
+                },
+                "my/github__tool": {
+                    "command": "npx",
+                    "args": ["-y", "@modelcontextprotocol/server-github"]
                 },
                 "linear": {
                     "url": "https://mcp.linear.app/mcp"

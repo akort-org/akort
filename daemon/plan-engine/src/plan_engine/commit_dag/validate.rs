@@ -416,6 +416,13 @@ pub(super) fn validate_commit_dag(
         candidate_contracts.insert(c.name.as_str(), (c.publisher_node_id.as_str(), c.version));
     }
 
+    // The caller cannot repair a stored edge, such as one AddEdge took without a contract. A stored
+    // edge whose contract this request publishes is checked, or another node could satisfy it.
+    let is_published_here = |edge: &(usize, usize, &str)| matches!(contracts::parse_requirement(edge.2), Some(Some((name, _))) if candidate_contracts.contains_key(name));
+    let stored = &mut edges[..existing_edge_count];
+    stored.sort_by_key(is_published_here);
+    let check_edges_from = stored.partition_point(|edge| !is_published_here(edge));
+
     let shape_input = DagShapeInput {
         mission_id: &input.mission_id,
         node_ids: &node_ids,
@@ -425,7 +432,7 @@ pub(super) fn validate_commit_dag(
         ownership_entries,
         ownership_bytes,
         check_nodes_from: 0,
-        check_edges_from: 0,
+        check_edges_from,
     };
     let contract_lookup = |name: &str| {
         candidate_contracts.get(name).copied().or_else(|| {

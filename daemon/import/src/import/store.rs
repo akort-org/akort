@@ -125,13 +125,6 @@ impl ImportRecord {
             item.selected = Some(matched);
         }
     }
-
-    #[allow(dead_code)]
-    pub(super) fn selected_items(&self) -> impl Iterator<Item = &v1::ImportItem> {
-        self.items
-            .iter()
-            .filter(|item| item.selected != Some(false))
-    }
 }
 
 #[doc(hidden)]
@@ -561,26 +554,19 @@ mod tests {
             ],
             ..Default::default()
         };
+        let selected = |record: &ImportRecord| -> Vec<String> {
+            let items = record.items.iter();
+            let items = items.filter(|item| item.selected != Some(false));
+            items.map(|item| item.source_path.clone()).collect()
+        };
         record.apply_selection(&[]);
-        let selected: Vec<&str> = record
-            .selected_items()
-            .map(|item| item.source_path.as_str())
-            .collect();
-        assert_eq!(selected, vec!["project:p1", "thread:t1"]);
+        assert_eq!(selected(&record), vec!["project:p1", "thread:t1"]);
 
         record.apply_selection(&["imp-1:000001".into(), "project:p1".into()]);
-        let selected: Vec<&str> = record
-            .selected_items()
-            .map(|item| item.source_path.as_str())
-            .collect();
-        assert_eq!(selected, vec!["project:p1", "thread:t1"]);
+        assert_eq!(selected(&record), vec!["project:p1", "thread:t1"]);
 
         record.apply_selection(&["thread:t1".into()]);
-        let selected: Vec<&str> = record
-            .selected_items()
-            .map(|item| item.source_path.as_str())
-            .collect();
-        assert_eq!(selected, vec!["thread:t1"]);
+        assert_eq!(selected(&record), vec!["thread:t1"]);
         assert!(record.contains_item_id("thread:t1"));
         assert!(record.contains_item_id("imp-1:000001"));
         assert!(!record.contains_item_id("missing"));

@@ -431,6 +431,7 @@ async fn imported_mission_delivers_mission_agent_and_transcript_for_project_scop
         "CREATE TABLE projection_projects (project_id TEXT PRIMARY KEY, title TEXT, workspace_root TEXT, default_model_selection_json TEXT);
          CREATE TABLE projection_threads (thread_id TEXT PRIMARY KEY, project_id TEXT, title TEXT, model_selection_json TEXT, created_at TEXT, updated_at TEXT, archived_at TEXT);
          CREATE TABLE projection_thread_messages (message_id TEXT PRIMARY KEY, thread_id TEXT, role TEXT, text TEXT, created_at TEXT);
+         CREATE INDEX idx_projection_thread_messages_thread_created_id ON projection_thread_messages(thread_id, created_at, message_id);
          INSERT INTO projection_projects VALUES ('p1','P1','{}',NULL), ('p2','P2','{}',NULL);
          INSERT INTO projection_threads VALUES ('t1','p1','T1',NULL,'2026-06-01T10:00:00Z','2026-06-01T10:01:00Z',NULL), ('t2','p2','T2',NULL,'2026-06-01T10:00:00Z','2026-06-01T10:01:00Z',NULL);
          INSERT INTO projection_thread_messages VALUES ('m1','t1','user','Hi p1','2026-06-01T10:00:01Z'), ('m2','t2','user','Hi p2','2026-06-01T10:00:02Z');",

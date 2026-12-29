@@ -97,13 +97,25 @@ async fn t3_code_migration_creates_real_entities_and_removes_atomically() {
     }));
     assert!(items.iter().any(|(_, i)| {
         i.item_kind.as_deref() == Some("mcp_server")
-            && i.title.as_deref() == Some("my/github__tool")
+            && i.title.as_deref() == Some("my-github__tool")
     }));
     assert!(
         items
             .iter()
             .any(|(_, i)| i.item_kind.as_deref() == Some("preferences"))
     );
+    // The server with `/` in its name and the one with a URL fragment share one marker, which names neither.
+    let manual: Vec<_> = items
+        .iter()
+        .filter(|(_, i)| i.source_path == "settings:mcp_manual")
+        .collect();
+    assert_eq!(manual.len(), 1);
+    assert_eq!(manual[0].1.title(), "2 MCP servers need manual setup");
+    assert_eq!(
+        manual[0].1.disposition(),
+        v1::ImportItemDisposition::Skipped
+    );
+    assert!(!format!("{items:?}").contains("my/github"));
 
     // Unknown selected_item_id and DuplicatePolicy::Replace must fail cleanly.
     let bad_sel = daemon
@@ -288,7 +300,7 @@ async fn t3_code_migration_creates_real_entities_and_removes_atomically() {
         mcps["my-github-tool"].state,
         Some(v1::McpServerState::Disabled as i32)
     );
-    assert_eq!(mcps["my-github-tool"].label, "my/github__tool");
+    assert_eq!(mcps["my-github-tool"].label, "my-github__tool");
     assert_eq!(mcps["linear"].transport_key, "streamable_http");
     let parsed_cfg =
         ExternalMcpServerConfig::parse("my-github-tool", gh_cfg.expect("gh cfg").as_bytes())

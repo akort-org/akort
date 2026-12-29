@@ -25,6 +25,11 @@ pub use super::snapshots::{
     MigrationPlan, MigrationPreferences, MigrationProject, MigrationThread, MigrationTurn,
     load_snapshot_threads_turns,
 };
+#[allow(unused_imports)]
+pub use super::umcode::{
+    AgentSlot, LoadedAgent, LoadedFinding, LoadedNode, LoadedPr, LoadedTodo, LoadedTree,
+    SkippedMarker, Tally, TreeOutline, UnreadWork,
+};
 pub use crate::fsutil::{
     Uncontained, contained_dir, contained_path, contained_repo, strip_windows_verbatim,
 };
@@ -153,12 +158,8 @@ pub struct Scan {
     pub fingerprint: Fingerprint,
     pub turns: Vec<SessionTurn>,
     pub items: Vec<ScannedItem>,
-    #[allow(dead_code)]
     pub migration: Option<MigrationPlan>,
 }
-
-#[allow(dead_code)]
-pub type ScannedSource = Scan;
 
 pub(super) fn rejected(reason: Uncontained) -> Rejection {
     match reason {

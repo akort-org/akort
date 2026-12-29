@@ -5,3 +5,5 @@ mod import;
 mod pr_rpcs;
 mod pr_sync;
 mod red_first;
+mod umcode_continuation;
+mod umcode_round_trip;

@@ -2,45 +2,43 @@
 //! Import pipeline: PreviewImport -> StageImport -> CommitImport, with CancelImport and RemoveImport.
 //! Source IO runs at admission (`admit_*`, off the writer); decisions only re-fence the scanned identity.
 
+mod commit;
+mod consistency;
+mod preview;
+mod removal;
 mod snapshots;
 #[doc(hidden)]
 pub mod source;
 #[doc(hidden)]
 pub mod store;
+mod t3;
+mod umcode;
 mod worktree_collapse;
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
 use akort_proto::v1::{self};
 
 use crate::clock::ts;
-use crate::docs::{REPO_BINDING_KIND, bind_repo, bound_root, project_bound_to, unbind_repo};
-use crate::error::{Rejection, gate_blocked, invalid, not_found, revision_conflict, unsupported};
-use crate::harness::session_store::{
-    MigratedThreadMeta, delete_migrated_thread_meta, write_migrated_thread_meta,
-};
-use crate::harness::workspace::{DIR_BINDING_KIND, IMPORTED_WORKSPACE_KIND};
-use crate::harness::{
-    MCP_SERVER_GENERATION_META_PREFIX, McpServerDrainAction, McpServerDrainEvent,
-    OUTBOX_KIND_MCP_SERVER_DRAIN,
-};
+use crate::docs::{REPO_BINDING_KIND, bind_repo, project_bound_to};
+use crate::error::{Rejection, invalid, not_found, revision_conflict, unsupported};
+use crate::harness::workspace::DIR_BINDING_KIND;
+#[cfg(any(test, feature = "test-support"))]
+use crate::harness::workspace::IMPORTED_WORKSPACE_KIND;
 pub use crate::import_scope::{
     IMPORT_THREAD_PREFIX, ImportedThreadScope, encode_imported_author, parse_imported_author,
 };
-use crate::mcp::pool::{
-    ConfigValue, ExternalMcpServerConfig, ExternalMcpTransport, MCP_SERVER_CONFIG_META_PREFIX,
-    validate_external_segment, validate_transport,
-};
-use crate::mcp::{EXTERNAL_TOOL_PREFIX, MCP_TOOL_PREFIX};
 use crate::mission::expect_revision;
-use crate::state::{AgentMeta, MissionMeta};
-use crate::storage::{Accepted, Decision, Tx, read_meta, set_meta};
+use crate::storage::{Accepted, Decision, Tx};
+use commit::commit_snapshot;
+use preview::{duplicates, preview_snapshot, snapshot_item_disposition};
+#[doc(hidden)]
+pub use removal::remove_import;
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub use source::hooks;
-use source::{MigrationMcpTransport, MigrationPlan, Scan, ScannedItem, SourceKind};
+use source::{Scan, ScannedItem, SourceKind};
 pub use source::{
     Uncontained, contained_dir, contained_path, contained_repo, strip_windows_verbatim,
 };
@@ -62,7 +60,35 @@ pub fn seed_t3_snapshot_db(path: &Path, sql: &str) -> Result<(), String> {
     conn.execute_batch("PRAGMA journal_mode = DELETE;")
         .map_err(|e| e.to_string())?;
     conn.execute_batch(sql).map_err(|e| e.to_string())?;
-    Ok(())
+    add_t3_lookup_indexes(&conn).map_err(|e| e.to_string())
+}
+
+/// Adds the thread lookup indexes every real database has; the T3 reader refuses to scan without them.
+fn add_t3_lookup_indexes(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    for (table, column) in [
+        ("projection_thread_messages", "thread_id"),
+        ("projection_thread_sessions", "thread_id"),
+        ("provider_session_runtime", "thread_id"),
+        ("orchestration_v2_projection_messages", "thread_id"),
+        ("orchestration_v2_projection_provider_sessions", "thread_id"),
+        ("orchestration_v2_projection_provider_threads", "thread_id"),
+        ("orchestration_v2_projection_plans", "thread_id"),
+        ("orchestration_v2_projection_subagents", "thread_id"),
+        ("orchestration_v2_projection_subagents", "child_thread_id"),
+    ] {
+        let present: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)",
+            [table, column],
+            |row| row.get(0),
+        )?;
+        if present {
+            tx.execute_batch(&format!(
+                "CREATE INDEX IF NOT EXISTS seed_{table}_{column} ON {table}({column});"
+            ))?;
+        }
+    }
+    tx.commit()
 }
 
 #[doc(hidden)]
@@ -302,369 +328,6 @@ fn insert_previewed(
     Ok(Accepted::completed(1, manifest_ref(&row)))
 }
 
-/// One `ImportItem` per scanned item, enriched with migration metadata and live duplicate detection.
-fn preview_snapshot(
-    tx: &mut Tx,
-    kind: SourceKind,
-    id: String,
-    scan: Scan,
-    mission_id: Option<String>,
-) -> Decision {
-    let copied = store::copied_item_paths(tx.sql(), kind)?;
-    let plan = scan.migration.as_ref().ok_or_else(invalid)?;
-    let mut items = Vec::with_capacity(scan.items.len());
-    for (index, item) in scan.items.iter().enumerate() {
-        let disp = snapshot_item_disposition(tx, item, plan, &copied)?;
-        let meta = plan.item_meta.get(&item.source_path);
-        items.push(v1::ImportItem {
-            r#ref: Some(tx.make_ref(ITEMS, &format!("{id}:{index:06}"), 1)),
-            manifest_id: id.clone(),
-            source_path: item.source_path.clone(),
-            disposition: Some(disp as i32),
-            copy_ref: None,
-            item_kind: meta.map(|m| m.item_kind.clone()),
-            title: meta.map(|m| m.title.clone()),
-            detail: meta.map(|m| m.detail.clone()),
-            project_key: meta.and_then(|m| m.project_key.clone()),
-            message_count: meta.and_then(|m| m.message_count),
-            selected: Some(disp != v1::ImportItemDisposition::Skipped),
-            workspace_root: meta.and_then(|m| m.workspace_root.clone()),
-            updated_at: meta
-                .and_then(|m| m.updated_at_ms)
-                .and_then(chrono::DateTime::from_timestamp_millis)
-                .map(akort_proto::utc_to_timestamp),
-            verified_existing_copy: None,
-        });
-    }
-    let record = ImportRecord {
-        manifest: Some(v1::ImportManifest {
-            r#ref: Some(tx.make_ref(MANIFESTS, &id, 1)),
-            source_ref: Some(tx.make_ref(kind.as_str(), &scan.path, 0)),
-            status: Some(State::Previewed.status() as i32),
-            item_count: items.len() as u64,
-            duplicate_count: duplicates(&items),
-            created_at: Some(ts(tx.now)),
-        }),
-        items,
-        duplicate_policy: None,
-        fingerprint: Some(scan.fingerprint),
-        created: Vec::new(),
-        mission_id,
-        snapshot_flavor: kind.stored_flavor().map(str::to_owned),
-        selected_item_ids: Vec::new(),
-        resolved_workspace_root: None,
-        resolved_fingerprint: None,
-    };
-    insert_previewed(tx, id, kind, scan.path, record)
-}
-
-fn same_existing_dir(a: &str, b: &str) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let (pa, pb) = (Path::new(a), Path::new(b));
-        if pa.is_absolute()
-            && pb.is_absolute()
-            && let (Ok(ma), Ok(mb)) = (std::fs::metadata(pa), std::fs::metadata(pb))
-            && ma.is_dir()
-            && mb.is_dir()
-        {
-            return (ma.dev(), ma.ino()) == (mb.dev(), mb.ino());
-        }
-    }
-    let _ = (a, b);
-    false
-}
-
-fn workspace_roots_match(a: &str, b: &str) -> bool {
-    if a == b {
-        return true;
-    }
-    if let (Some(na), Some(nb)) = (
-        akort_host_fs::discovery::normalize_workspace_key(a),
-        akort_host_fs::discovery::normalize_workspace_key(b),
-    ) && na == nb
-    {
-        return true;
-    }
-    same_existing_dir(a, b)
-}
-
-fn find_existing_project_for_root(
-    tx: &Tx,
-    root: &str,
-) -> Result<Option<(String, v1::Ref)>, Rejection> {
-    if let Some(project_id) = project_bound_to(tx.sql(), root)?
-        && let Some(project) = tx.get::<v1::Project>(&project_id)
-    {
-        let project_ref = project
-            .r#ref
-            .clone()
-            .unwrap_or_else(|| tx.make_ref(PROJECTS, &project_id, 1));
-        return Ok(Some((project_id, project_ref)));
-    }
-    if let Some(norm) = akort_host_fs::discovery::normalize_workspace_key(root)
-        && norm != root
-        && let Some(project_id) = project_bound_to(tx.sql(), &norm)?
-        && let Some(project) = tx.get::<v1::Project>(&project_id)
-    {
-        let project_ref = project
-            .r#ref
-            .clone()
-            .unwrap_or_else(|| tx.make_ref(PROJECTS, &project_id, 1));
-        return Ok(Some((project_id, project_ref)));
-    }
-    for (project_id, project) in tx.rows::<v1::Project>() {
-        if project
-            .workspace_ref
-            .as_ref()
-            .is_some_and(|w| workspace_roots_match(&w.id, root))
-        {
-            let project_ref = project
-                .r#ref
-                .clone()
-                .unwrap_or_else(|| tx.make_ref(PROJECTS, project_id, 1));
-            return Ok(Some((project_id.clone(), project_ref)));
-        }
-    }
-    Ok(None)
-}
-
-fn rootless_workspace_id(kind: SourceKind, project_key: &str) -> String {
-    format!("{}:{project_key}", kind.as_str())
-}
-
-fn project_lookup_workspace_id<'a>(
-    kind: SourceKind,
-    proj: &'a source::MigrationProject,
-) -> Cow<'a, str> {
-    match proj.workspace_root.as_deref() {
-        Some(root) => Cow::Borrowed(root),
-        None => Cow::Owned(rootless_workspace_id(kind, &proj.project_key)),
-    }
-}
-
-fn resolve_aliased_source_path<'a>(plan: &'a MigrationPlan, source_path: &'a str) -> &'a str {
-    plan.project_source_aliases
-        .get(source_path)
-        .map(String::as_str)
-        .unwrap_or(source_path)
-}
-
-fn rooted_plan_project_root<'a>(plan: &'a MigrationPlan, canonical_path: &str) -> Option<&'a str> {
-    plan.projects
-        .iter()
-        .find(|p| p.source_path == canonical_path)
-        .and_then(|p| p.workspace_root.as_deref())
-}
-
-fn project_display_name(proj: &source::MigrationProject) -> String {
-    let trimmed = proj.title.trim();
-    if !trimmed.is_empty()
-        && !akort_host_fs::discovery::is_raw_project_key_title(trimmed, Some(&proj.project_key))
-    {
-        return proj.title.clone();
-    }
-    proj.workspace_root
-        .as_deref()
-        .and_then(akort_host_fs::worktree::workspace_basename)
-        .map(str::to_owned)
-        .unwrap_or_else(|| snapshots::UNTITLED_PROJECT_TITLE.to_owned())
-}
-
-fn committed_thread_identities(
-    tx: &Tx,
-    source_flavor: &str,
-) -> Result<(HashSet<String>, HashSet<String>), Rejection> {
-    let prefix = crate::harness::session_store::MIGRATED_THREAD_META_PREFIX;
-    let pattern = format!("{prefix}%");
-    let mut stmt = tx
-        .sql()
-        .prepare("SELECT key, value FROM meta WHERE key LIKE ?1")
-        .map_err(|_| unsupported())?;
-    let rows = stmt
-        .query_map(rusqlite::params![pattern], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })
-        .map_err(|_| unsupported())?;
-    let mut thread_ids = HashSet::new();
-    let mut native_ids = HashSet::new();
-    for row in rows {
-        let (key, raw) = row.map_err(|_| unsupported())?;
-        let Some(agent_id) = key.strip_prefix(prefix) else {
-            continue;
-        };
-        if tx.get::<v1::Agent>(agent_id).is_none() {
-            continue;
-        }
-        let Ok(meta) = serde_json::from_str::<MigratedThreadMeta>(&raw) else {
-            continue;
-        };
-        if meta.source_flavor != source_flavor {
-            continue;
-        }
-        if !meta.source_thread_id.is_empty() {
-            thread_ids.insert(meta.source_thread_id);
-        }
-        if let Some(native) = meta.native_session_id.filter(|s| !s.is_empty()) {
-            native_ids.insert(native);
-        }
-    }
-    Ok((thread_ids, native_ids))
-}
-
-fn find_prior_committed_project_id(
-    tx: &Tx,
-    kind: SourceKind,
-    source_root: &str,
-    item_source_path: &str,
-) -> Result<Option<String>, Rejection> {
-    let Some(copy_ref) =
-        store::copied_item_copy_ref_for_source(tx.sql(), kind, source_root, item_source_path)?
-    else {
-        return Ok(None);
-    };
-    if copy_ref.kind == PROJECTS && tx.get::<v1::Project>(&copy_ref.id).is_some() {
-        return Ok(Some(copy_ref.id));
-    }
-    Ok(None)
-}
-
-fn verify_snapshot_existing_copy(
-    tx: &Tx,
-    source_root: &str,
-    item: &v1::ImportItem,
-    plan: &MigrationPlan,
-    same_source_copied: &HashSet<String>,
-    committed_threads: &(HashSet<String>, HashSet<String>),
-) -> Result<bool, Rejection> {
-    let canonical_path = resolve_aliased_source_path(plan, &item.source_path);
-    let kind = plan
-        .item_meta
-        .get(canonical_path)
-        .map(|m| m.item_kind.as_str())
-        .or(item.item_kind.as_deref());
-    match kind {
-        Some("thread") => {
-            let Some(thread) = plan
-                .threads
-                .iter()
-                .find(|t| t.source_path == item.source_path)
-            else {
-                return Ok(false);
-            };
-            let native_match = thread
-                .native_session_id
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .is_some_and(|id| committed_threads.1.contains(id));
-            if native_match {
-                return Ok(true);
-            }
-            let thread_match =
-                !thread.thread_id.is_empty() && committed_threads.0.contains(&thread.thread_id);
-            Ok(same_source_copied.contains(&item.source_path) && thread_match)
-        }
-        Some("project") => {
-            if let Some(project) = plan
-                .projects
-                .iter()
-                .find(|p| p.source_path == canonical_path)
-            {
-                if let Some(root) = project.workspace_root.as_deref() {
-                    return Ok(find_existing_project_for_root(tx, root)?.is_some());
-                }
-                let lookup_id = project_lookup_workspace_id(plan.flavor, project);
-                if find_existing_project_for_root(tx, &lookup_id)?.is_some()
-                    || find_prior_committed_project_id(
-                        tx,
-                        plan.flavor,
-                        source_root,
-                        canonical_path,
-                    )?
-                    .is_some()
-                {
-                    return Ok(true);
-                }
-            }
-            Ok(same_source_copied.contains(&item.source_path)
-                || same_source_copied.contains(canonical_path))
-        }
-        Some("mcp_server") => {
-            let exists = plan
-                .mcp_servers
-                .iter()
-                .find(|s| s.source_path == item.source_path)
-                .is_some_and(|server| {
-                    let key = normalize_mcp_server_key(&server.server_key);
-                    tx.get::<v1::McpServer>(&key).is_some()
-                });
-            Ok(exists)
-        }
-        Some("preferences") => Ok(read_meta(tx.sql(), IMPORT_PREFERENCES_META_KEY)
-            .map_err(|_| unsupported())?
-            .is_some()),
-        _ => Ok(same_source_copied.contains(&item.source_path)),
-    }
-}
-
-fn snapshot_item_disposition(
-    tx: &Tx,
-    item: &ScannedItem,
-    plan: &MigrationPlan,
-    copied: &HashSet<String>,
-) -> Result<v1::ImportItemDisposition, Rejection> {
-    if item.skipped {
-        return Ok(v1::ImportItemDisposition::Skipped);
-    }
-    if let Some(meta) = plan.item_meta.get(&item.source_path)
-        && meta.item_kind == "project"
-        && let Some(root) = rooted_plan_project_root(plan, &item.source_path)
-    {
-        return Ok(disposition(
-            find_existing_project_for_root(tx, root)?.is_some(),
-        ));
-    }
-    let mut is_dup = copied.contains(&item.source_path);
-    if !is_dup && let Some(meta) = plan.item_meta.get(&item.source_path) {
-        match meta.item_kind.as_str() {
-            "project" => {
-                if let Some(project) = plan
-                    .projects
-                    .iter()
-                    .find(|p| p.source_path == item.source_path)
-                {
-                    let lookup_id = project_lookup_workspace_id(plan.flavor, project);
-                    if find_existing_project_for_root(tx, &lookup_id)?.is_some() {
-                        is_dup = true;
-                    }
-                }
-            }
-            "mcp_server" => {
-                if let Some(server) = plan
-                    .mcp_servers
-                    .iter()
-                    .find(|s| s.source_path == item.source_path)
-                {
-                    let key = normalize_mcp_server_key(&server.server_key);
-                    if tx.get::<v1::McpServer>(&key).is_some() {
-                        is_dup = true;
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    Ok(disposition(is_dup))
-}
-
-fn duplicates(items: &[v1::ImportItem]) -> u64 {
-    items
-        .iter()
-        .filter(|item| item.disposition == Some(v1::ImportItemDisposition::Duplicate as i32))
-        .count() as u64
-}
-
 #[doc(hidden)]
 pub fn stage_import(tx: &mut Tx, request: &v1::StageImportRequest, admitted: Admitted) -> Decision {
     akort_proto::validate_stage_import(request).map_err(|_| invalid())?;
@@ -715,6 +378,7 @@ pub fn stage_import(tx: &mut Tx, request: &v1::StageImportRequest, admitted: Adm
             .map(String::as_str)
             .collect();
         let mut extra_selected_ids: Vec<String> = Vec::new();
+        let mut vanished = 0;
         for item in &mut row.record.items {
             let disp = if let Some(scanned) = scanned_by_path.get(item.source_path.as_str()) {
                 snapshot_item_disposition(tx, scanned, plan, &copied)?
@@ -751,6 +415,16 @@ pub fn stage_import(tx: &mut Tx, request: &v1::StageImportRequest, admitted: Adm
                     snapshot_item_disposition(tx, scanned, plan, &copied)?
                 }
             } else {
+                let is_wanted = requested_selected.is_empty()
+                    || requested_selected.contains(item.source_path.as_str())
+                    || item
+                        .r#ref
+                        .as_ref()
+                        .is_some_and(|r| requested_selected.contains(r.id.as_str()));
+                if row.kind == SourceKind::T3Code && is_wanted && consistency::is_thread(item) {
+                    consistency::mark_vanished(item);
+                    vanished += 1;
+                }
                 v1::ImportItemDisposition::Skipped
             };
             item.disposition = Some(disp as i32);
@@ -775,6 +449,14 @@ pub fn stage_import(tx: &mut Tx, request: &v1::StageImportRequest, admitted: Adm
         } else {
             row.record.selected_item_ids.clear();
             row.record.apply_selection(&[]);
+        }
+        if row.kind == SourceKind::T3Code {
+            let skipped = Some(v1::ImportItemDisposition::Skipped as i32);
+            let selected = |_, item: &v1::ImportItem| {
+                item.selected != Some(false) && item.disposition != skipped
+            };
+            consistency::check_preview(&row.record.items, selected, plan, &BTreeMap::new())?;
+            consistency::warn_vanished(vanished);
         }
         if let Some(manifest) = row.record.manifest.as_mut() {
             manifest.duplicate_count = duplicate_count;
@@ -882,993 +564,11 @@ pub fn commit_import(
     Ok(Accepted::completed(accepted.revision, Some(copy)))
 }
 
-fn source_display_name(kind: SourceKind) -> &'static str {
-    match kind {
-        SourceKind::T3Code => "T3 Code",
-        SourceKind::ClaudeCode => "Claude Code",
-        SourceKind::Codex => "Codex",
-        SourceKind::Session => "Session",
-        SourceKind::Repo => "Repo",
-        SourceKind::Dir => "Folder",
-    }
-}
-
-fn normalize_mcp_server_key(raw: &str) -> String {
-    let mut slug: String = raw
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
-                c
-            } else {
-                '-'
-            }
-        })
-        .collect();
-    while slug.contains("__") {
-        slug = slug.replace("__", "-");
-    }
-    slug = slug.trim_matches('_').to_owned();
-    if slug.is_empty() {
-        slug = "imported-server".to_owned();
-    } else if slug.starts_with(MCP_TOOL_PREFIX)
-        || slug.eq_ignore_ascii_case("akort")
-        || slug.starts_with(EXTERNAL_TOOL_PREFIX)
-    {
-        slug = format!("imported-{slug}");
-    }
-    if slug.len() > 128 {
-        slug.truncate(128);
-        slug = slug.trim_end_matches('_').to_owned();
-        if slug.is_empty() {
-            slug = "imported-server".to_owned();
-        }
-    }
-    slug
-}
-
-fn disambiguate_mcp_server_key(tx: &Tx, base: &str) -> String {
-    let mut n = 2u64;
-    loop {
-        let suffix = format!("-{n}");
-        let max_base = 128usize.saturating_sub(suffix.len());
-        let mut prefix = base.to_owned();
-        if prefix.len() > max_base {
-            prefix.truncate(max_base);
-            prefix = prefix.trim_end_matches('_').to_owned();
-            if prefix.is_empty() {
-                prefix = "imported".to_owned();
-            }
-        }
-        let candidate = format!("{prefix}{suffix}");
-        if tx.get::<v1::McpServer>(&candidate).is_none()
-            && validate_external_segment("server_key", &candidate).is_ok()
-        {
-            return candidate;
-        }
-        n += 1;
-    }
-}
-
-fn parse_turn_timestamp(
-    raw: Option<&str>,
-    fallback: chrono::DateTime<chrono::Utc>,
-) -> prost_types::Timestamp {
-    raw.and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
-        .map(|parsed| ts(parsed.with_timezone(&chrono::Utc)))
-        .unwrap_or_else(|| ts(fallback))
-}
-
-fn ensure_fallback_project(
-    tx: &mut Tx,
-    kind: SourceKind,
-    cached: &mut Option<String>,
-    created: &mut Vec<v1::Ref>,
-    created_projects: &mut Vec<v1::Ref>,
-) -> String {
-    if let Some(id) = cached.as_ref() {
-        return id.clone();
-    }
-    let fallback_name = format!("Imported ({})", source_display_name(kind));
-    let fallback_workspace_id = format!("imported:{}", kind.as_str());
-    for (project_id, project) in tx.rows::<v1::Project>() {
-        if project.name == fallback_name
-            || project
-                .workspace_ref
-                .as_ref()
-                .is_some_and(|w| w.kind == IMPORTED_WORKSPACE_KIND && w.id == fallback_workspace_id)
-        {
-            *cached = Some(project_id.clone());
-            return project_id.clone();
-        }
-    }
-    let id = crate::projects::next_project_id(tx);
-    let project_ref = tx.make_ref(PROJECTS, &id, 1);
-    tx.put(v1::Project {
-        r#ref: Some(project_ref.clone()),
-        name: fallback_name,
-        workspace_ref: Some(tx.make_ref(IMPORTED_WORKSPACE_KIND, &fallback_workspace_id, 0)),
-        created_at: Some(ts(tx.now)),
-        settings: None,
-    });
-    created.push(project_ref.clone());
-    created_projects.push(project_ref);
-    *cached = Some(id.clone());
-    id
-}
-
-/// Materializes real projects, continuable missions, external MCP servers, and preferences atomically.
-fn commit_snapshot(
-    tx: &mut Tx,
-    mut row: ImportRow,
-    from: State,
-    scan: &Scan,
-    admitted_turns: &BTreeMap<String, source::LoadedThreadTurns>,
-    workspace_kinds: &BTreeMap<String, WorkspaceClassification>,
-    keep_both: bool,
-) -> Decision {
-    let plan = scan.migration.as_ref().ok_or_else(invalid)?;
-    let copied = store::copied_item_paths(tx.sql(), row.kind)?;
-    let same_source_copied = store::copied_item_paths_for_source(tx.sql(), row.kind, &row.path)?;
-    let committed_threads = committed_thread_identities(tx, row.kind.as_str())?;
-    let item_index_by_path: HashMap<String, usize> = row
-        .record
-        .items
-        .iter()
-        .enumerate()
-        .map(|(index, item)| (item.source_path.clone(), index))
-        .collect();
-    let scanned_by_path: HashMap<&str, &ScannedItem> = scan
-        .items
-        .iter()
-        .map(|item| (item.source_path.as_str(), item))
-        .collect();
-    let already_copied_flags: Vec<bool> = row
-        .record
-        .items
-        .iter()
-        .map(|item| {
-            let canonical_path = resolve_aliased_source_path(plan, item.source_path.as_str());
-            let Some(scanned) = scanned_by_path.get(canonical_path) else {
-                return Ok(false);
-            };
-            if scanned.skipped {
-                return Ok(false);
-            }
-            verify_snapshot_existing_copy(
-                tx,
-                &row.path,
-                item,
-                plan,
-                &same_source_copied,
-                &committed_threads,
-            )
-        })
-        .collect::<Result<Vec<_>, Rejection>>()?;
-    let eligible_flags: Vec<bool> = row
-        .record
-        .items
-        .iter()
-        .map(|item| {
-            let canonical_path = resolve_aliased_source_path(plan, item.source_path.as_str());
-            let rooted_project = rooted_plan_project_root(plan, canonical_path);
-            let explicitly_deselected = !row.record.selected_item_ids.is_empty()
-                && !item
-                    .r#ref
-                    .as_ref()
-                    .is_some_and(|r| row.record.selected_item_ids.contains(&r.id))
-                && !row.record.selected_item_ids.contains(&item.source_path);
-            let stale_worktree_duplicate = rooted_project.is_some()
-                && !explicitly_deselected
-                && item.disposition == Some(v1::ImportItemDisposition::Skipped as i32)
-                && scanned_by_path
-                    .get(canonical_path)
-                    .is_some_and(|scanned| !scanned.skipped)
-                && (copied.contains(&item.source_path) || copied.contains(canonical_path));
-            if !stale_worktree_duplicate
-                && (item.selected == Some(false)
-                    || item.disposition == Some(v1::ImportItemDisposition::Skipped as i32))
-            {
-                return Ok(false);
-            }
-            if keep_both {
-                return Ok(true);
-            }
-            if let Some(root) = rooted_project {
-                return Ok(find_existing_project_for_root(tx, root)?.is_none());
-            }
-            Ok(!copied.contains(&item.source_path) && !copied.contains(canonical_path))
-        })
-        .collect::<Result<Vec<_>, Rejection>>()?;
-    let mut aliased_indices_by_canonical: HashMap<&str, Vec<usize>> = HashMap::new();
-    for (index, item) in row.record.items.iter().enumerate() {
-        if let Some(canonical_path) = plan.project_source_aliases.get(&item.source_path) {
-            aliased_indices_by_canonical
-                .entry(canonical_path.as_str())
-                .or_default()
-                .push(index);
-        }
-    }
-    let prior_copy_refs: Vec<Option<v1::Ref>> = row
-        .record
-        .items
-        .iter()
-        .map(|item| item.copy_ref.clone())
-        .collect();
-    for item in &mut row.record.items {
-        item.disposition = Some(v1::ImportItemDisposition::Skipped as i32);
-        item.copy_ref = None;
-        item.verified_existing_copy = None;
-    }
-
-    let mut project_ids: HashMap<String, String> = HashMap::new();
-    let mut created_projects: Vec<v1::Ref> = Vec::new();
-    let mut created_missions: Vec<v1::Ref> = Vec::new();
-    let mut created_mcp_servers: Vec<v1::Ref> = Vec::new();
-    let mut fallback_project_id: Option<String> = None;
-
-    for proj in &plan.projects {
-        let direct_idx = item_index_by_path.get(&proj.source_path).copied();
-        let aliased = aliased_indices_by_canonical
-            .get(proj.source_path.as_str())
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
-        let idx = if let Some(d) = direct_idx
-            && eligible_flags[d]
-        {
-            d
-        } else if let Some(&a) = aliased.iter().find(|&&i| eligible_flags[i]) {
-            a
-        } else if let Some(d) = direct_idx {
-            d
-        } else if let Some(&a) = aliased.first() {
-            a
-        } else {
-            continue;
-        };
-        if eligible_flags[idx] {
-            let lookup_id = project_lookup_workspace_id(row.kind, proj);
-            if !keep_both
-                && let Some((existing_id, existing_ref)) =
-                    find_existing_project_for_root(tx, &lookup_id)?
-            {
-                project_ids.insert(proj.project_key.clone(), existing_id);
-                row.record.items[idx].copy_ref = Some(existing_ref);
-                row.record.items[idx].disposition =
-                    Some(v1::ImportItemDisposition::Imported as i32);
-                continue;
-            }
-            let id = crate::projects::next_project_id(tx);
-            let name = project_display_name(proj);
-            let (workspace_ref, bind_target) = match proj.workspace_root.as_deref() {
-                Some(root) => match workspace_kinds.get(root) {
-                    Some(WorkspaceClassification::Repo(canonical)) => (
-                        tx.make_ref(REPO_BINDING_KIND, canonical, 0),
-                        Some(canonical.clone()),
-                    ),
-                    Some(WorkspaceClassification::Dir(canonical)) => (
-                        tx.make_ref(DIR_BINDING_KIND, canonical, 0),
-                        Some(canonical.clone()),
-                    ),
-                    Some(WorkspaceClassification::Imported) | None => {
-                        (tx.make_ref(IMPORTED_WORKSPACE_KIND, root, 0), None)
-                    }
-                },
-                None => (
-                    tx.make_ref(
-                        IMPORTED_WORKSPACE_KIND,
-                        &rootless_workspace_id(row.kind, &proj.project_key),
-                        0,
-                    ),
-                    None,
-                ),
-            };
-            let project_ref = tx.make_ref(PROJECTS, &id, 1);
-            if let Some(canonical) = bind_target {
-                bind_repo(tx, &id, &canonical)?;
-            }
-            tx.put(v1::Project {
-                r#ref: Some(project_ref.clone()),
-                name,
-                workspace_ref: Some(workspace_ref),
-                created_at: Some(ts(tx.now)),
-                settings: None,
-            });
-            row.record.created.push(project_ref.clone());
-            created_projects.push(project_ref.clone());
-            project_ids.insert(proj.project_key.clone(), id);
-            row.record.items[idx].copy_ref = Some(project_ref);
-            row.record.items[idx].disposition = Some(v1::ImportItemDisposition::Imported as i32);
-        } else if let Some(root) = proj.workspace_root.as_deref()
-            && let Some((existing_id, _)) = find_existing_project_for_root(tx, root)?
-        {
-            project_ids.insert(proj.project_key.clone(), existing_id);
-        } else if proj.workspace_root.is_none() {
-            let ws_id = rootless_workspace_id(row.kind, &proj.project_key);
-            if let Some(copy_ref) = prior_copy_refs[idx].as_ref()
-                && copy_ref.kind == PROJECTS
-                && tx.get::<v1::Project>(&copy_ref.id).is_some()
-            {
-                project_ids.insert(proj.project_key.clone(), copy_ref.id.clone());
-            } else if let Some(existing_id) =
-                find_prior_committed_project_id(tx, row.kind, &row.path, &proj.source_path)?
-            {
-                project_ids.insert(proj.project_key.clone(), existing_id);
-            } else if let Some((existing_id, _)) = find_existing_project_for_root(tx, &ws_id)? {
-                project_ids.insert(proj.project_key.clone(), existing_id);
-            }
-        }
-    }
-
-    for thread in &plan.threads {
-        let Some(&idx) = item_index_by_path.get(&thread.source_path) else {
-            continue;
-        };
-        if !eligible_flags[idx] {
-            continue;
-        }
-        let Some(loaded) = admitted_turns.get(&thread.source_path) else {
-            continue;
-        };
-        if loaded.turns.is_empty() {
-            continue;
-        }
-        let project_id = if let Some(pid) = thread
-            .project_key
-            .as_deref()
-            .and_then(|key| project_ids.get(key))
-            .cloned()
-        {
-            pid
-        } else if let Some(root) = thread.workspace_root.as_deref()
-            && let Some((existing_id, _)) = find_existing_project_for_root(tx, root)?
-        {
-            existing_id
-        } else {
-            ensure_fallback_project(
-                tx,
-                row.kind,
-                &mut fallback_project_id,
-                &mut row.record.created,
-                &mut created_projects,
-            )
-        };
-
-        let mission_id = tx.next_id("mission");
-        let root_id = tx.next_id("agent");
-        let root_thread_id = format!("thread-{root_id}");
-        let stages = tx.make_ref("stages", "guided", 1);
-        let owner_env = tx.env.to_owned();
-        tx.internal().missions.insert(
-            mission_id.clone(),
-            MissionMeta {
-                owner_epoch: 1,
-                owner_environment_id: owner_env,
-                checkpoint: None,
-                runtime_mode: Some(v1::RuntimeMode::ApprovalRequired as i32),
-                target_folders: Vec::new(),
-                ..Default::default()
-            },
-        );
-        write_migrated_thread_meta(
-            tx.sql(),
-            &root_id,
-            &MigratedThreadMeta {
-                source_flavor: row.kind.as_str().to_owned(),
-                source_thread_id: thread.thread_id.clone(),
-                source_provider: thread.provider.clone(),
-                source_model: thread.model.clone(),
-                native_session_id: thread.native_session_id.clone(),
-                imported_through_ordinal: loaded.turns.len() as u64,
-            },
-        )
-        .map_err(|_| unsupported())?;
-
-        let title_scrub = source::scrub_session_text(&thread.title);
-        let scrubbed_title = if !title_scrub.fully_scrubbed {
-            "[Redacted title]".to_owned()
-        } else if title_scrub.text.trim().is_empty() {
-            thread.thread_id.clone()
-        } else {
-            title_scrub.text
-        };
-        let counts = v1::AgentCounts {
-            waiting: 1,
-            ..Default::default()
-        };
-        let mission_ref = tx.make_ref(MISSIONS, &mission_id, 1);
-        // Emit the mission before its child agent and transcript so event_scope resolves project_id on them.
-        tx.put(v1::Mission {
-            r#ref: Some(mission_ref.clone()),
-            project_id,
-            root_id: root_id.clone(),
-            title: scrubbed_title,
-            stage_ref: Some(stages.clone()),
-            pause_phase: Some(v1::PausePhase::Live as i32),
-            counts: Some(counts),
-            request_count: 0,
-            archived: thread.archived,
-            ..Default::default()
-        });
-
-        tx.internal().agents.insert(
-            root_id.clone(),
-            AgentMeta {
-                mission_id: mission_id.clone(),
-                turn_id: format!("turn-{root_id}-{}", loaded.turns.len()),
-                turn_settled: true,
-                ..Default::default()
-            },
-        );
-        let agent_ref = tx.make_ref(AGENTS, &root_id, 1);
-        tx.put(v1::Agent {
-            r#ref: Some(agent_ref.clone()),
-            parent_id: None,
-            thread_id: root_thread_id.clone(),
-            title: "Coordinator".to_owned(),
-            role_key: "coordinator".to_owned(),
-            state: Some(v1::AgentState::Waiting as i32),
-            stage_ref: Some(stages),
-            execution_environment_id: tx.env.to_owned(),
-            ..Default::default()
-        });
-
-        for (turn_idx, turn) in loaded.turns.iter().enumerate() {
-            let ordinal = turn_idx as u64 + 1;
-            let item_id = tx.next_id(TRANSCRIPT);
-            let item_ref = tx.make_ref(TRANSCRIPT, &item_id, 1);
-            let safe_text = if !turn.fully_scrubbed {
-                UNSCRUBBED_MIGRATION_REDACTED.to_owned()
-            } else {
-                let rescrub = source::scrub_session_text(&turn.text);
-                if rescrub.fully_scrubbed {
-                    rescrub.text
-                } else {
-                    UNSCRUBBED_MIGRATION_REDACTED.to_owned()
-                }
-            };
-            let (role, author_id, author_label) = if turn.role == "user" {
-                (
-                    v1::TranscriptSpeakerRole::TranscriptSpeakerOwner,
-                    "owner".to_owned(),
-                    "Owner",
-                )
-            } else {
-                (
-                    v1::TranscriptSpeakerRole::TranscriptSpeakerAgent,
-                    root_id.clone(),
-                    "Assistant",
-                )
-            };
-            tx.put(v1::TranscriptItem {
-                r#ref: Some(item_ref.clone()),
-                thread_id: root_thread_id.clone(),
-                turn_id: format!("turn-{root_id}-{ordinal}"),
-                ordinal,
-                occurred_at: Some(parse_turn_timestamp(turn.created_at.as_deref(), tx.now)),
-                body: Some(v1::transcript_item::Body::Text(v1::TextSegment {
-                    author_id,
-                    text: safe_text,
-                    continuation_ref: None,
-                    author_role: Some(role as i32),
-                    author_label: Some(author_label.to_owned()),
-                })),
-                ..Default::default()
-            });
-            row.record.created.push(item_ref);
-        }
-
-        row.record.created.push(agent_ref);
-        row.record.created.push(mission_ref.clone());
-        created_missions.push(mission_ref.clone());
-        row.record.items[idx].copy_ref = Some(mission_ref);
-        row.record.items[idx].disposition = Some(v1::ImportItemDisposition::Imported as i32);
-    }
-
-    for server in &plan.mcp_servers {
-        let Some(&idx) = item_index_by_path.get(&server.source_path) else {
-            continue;
-        };
-        if !eligible_flags[idx] {
-            continue;
-        }
-        let transport = match &server.transport {
-            MigrationMcpTransport::Stdio {
-                command,
-                args,
-                cwd: _,
-                safe_env,
-            } => ExternalMcpTransport::Stdio {
-                command: command.clone(),
-                args: args.iter().cloned().map(ConfigValue::Plain).collect(),
-                env: safe_env
-                    .iter()
-                    .map(|(k, v)| (k.clone(), ConfigValue::Plain(v.clone())))
-                    .collect(),
-            },
-            MigrationMcpTransport::Http { url } => ExternalMcpTransport::StreamableHttp {
-                url: url.clone(),
-                headers: BTreeMap::new(),
-            },
-        };
-        let cfg = ExternalMcpServerConfig {
-            transport,
-            allowed_roles: None,
-            require_tool_approval: true,
-            allowed_tools: None,
-            workspace_root_flag: None,
-            max_tools: None,
-            raw_tool_budget_tokens: None,
-            tool_budget_tokens: None,
-        };
-        if validate_transport(&cfg.transport).is_err() {
-            continue;
-        }
-        let mut key = normalize_mcp_server_key(&server.server_key);
-        if let Some(existing) = tx.get::<v1::McpServer>(&key) {
-            if !keep_both {
-                let existing_ref = existing
-                    .r#ref
-                    .clone()
-                    .unwrap_or_else(|| tx.make_ref(MCP_SERVERS, &key, 1));
-                row.record.items[idx].copy_ref = Some(existing_ref);
-                row.record.items[idx].disposition =
-                    Some(v1::ImportItemDisposition::Imported as i32);
-                continue;
-            }
-            key = disambiguate_mcp_server_key(tx, &key);
-        }
-        let Ok(encoded) = serde_json::to_string(&cfg) else {
-            continue;
-        };
-        if ExternalMcpServerConfig::parse(&key, encoded.as_bytes()).is_err() {
-            continue;
-        }
-        let config_meta_key = format!("{MCP_SERVER_CONFIG_META_PREFIX}{key}");
-        let generation_meta_key = format!("{MCP_SERVER_GENERATION_META_PREFIX}{key}");
-        let generation_floor = read_meta(tx.sql(), &generation_meta_key)
-            .map_err(|_| unsupported())?
-            .and_then(|raw| raw.parse::<u64>().ok())
-            .unwrap_or(0);
-        let rev = generation_floor + 1;
-        set_meta(tx.sql(), &config_meta_key, &encoded).map_err(|_| unsupported())?;
-        set_meta(tx.sql(), &generation_meta_key, &rev.to_string()).map_err(|_| unsupported())?;
-        let mcp_ref = tx.make_ref(MCP_SERVERS, &key, rev);
-        tx.put(v1::McpServer {
-            r#ref: Some(mcp_ref.clone()),
-            server_key: key.clone(),
-            label: server.server_key.clone(),
-            transport_key: cfg.transport_key().to_owned(),
-            state: Some(v1::McpServerState::Disabled as i32),
-            tool_count: 0,
-            config_ref: Some(tx.make_ref("mcp_server_config", &key, rev)),
-        });
-        row.record.created.push(mcp_ref.clone());
-        created_mcp_servers.push(mcp_ref.clone());
-        row.record.items[idx].copy_ref = Some(mcp_ref);
-        row.record.items[idx].disposition = Some(v1::ImportItemDisposition::Imported as i32);
-    }
-
-    if let Some(prefs) = &plan.preferences
-        && let Some(&idx) = item_index_by_path.get("preferences:default")
-        && eligible_flags[idx]
-        && read_meta(tx.sql(), IMPORT_PREFERENCES_META_KEY)
-            .map_err(|_| unsupported())?
-            .is_none()
-    {
-        let payload = serde_json::json!({
-            "import_id": row.id,
-            "source_flavor": row.kind.as_str(),
-            "default_provider": prefs.default_provider,
-            "default_model": prefs.default_model,
-            "default_effort": prefs.default_effort,
-        });
-        set_meta(tx.sql(), IMPORT_PREFERENCES_META_KEY, &payload.to_string())
-            .map_err(|_| unsupported())?;
-        row.record.items[idx].copy_ref = manifest_ref(&row);
-        row.record.items[idx].disposition = Some(v1::ImportItemDisposition::Imported as i32);
-    }
-
-    for (idx, item) in row.record.items.iter_mut().enumerate() {
-        if item.disposition == Some(v1::ImportItemDisposition::Skipped as i32)
-            && already_copied_flags[idx]
-        {
-            item.verified_existing_copy = Some(true);
-        }
-    }
-
-    let primary = created_missions
-        .first()
-        .or_else(|| created_projects.first())
-        .or_else(|| created_mcp_servers.first())
-        .cloned()
-        .or_else(|| manifest_ref(&row));
-    let accepted = save(tx, &row, from)?;
-    Ok(Accepted::completed(accepted.revision, primary))
-}
-
 #[doc(hidden)]
 pub fn cancel_import(tx: &mut Tx, request: &v1::CancelImportRequest) -> Decision {
     let mut row = load_manifest(tx, request.manifest_ref.as_ref())?;
     let from = advance(&mut row, &request.meta, State::Cancelled)?;
     save(tx, &row, from)
-}
-
-/// Undoes exactly the entities a committed import created, refusing once any was changed, rebound or gained
-/// work; it never touches the source on disk.
-#[doc(hidden)]
-pub fn remove_import(tx: &mut Tx, request: &v1::RemoveImportRequest) -> Decision {
-    let copy = request
-        .copy_ref
-        .as_ref()
-        .filter(|copy| {
-            matches!(
-                copy.kind.as_str(),
-                PROJECTS | MISSIONS | THREADS | MCP_SERVERS | MANIFESTS
-            ) && !copy.id.is_empty()
-        })
-        .ok_or_else(invalid)?;
-    let mut row = if copy.kind == MANIFESTS {
-        store::load_committed(tx.sql(), &copy.id, tx.actor)?
-    } else {
-        store::find_by_copy(tx.sql(), copy, tx.actor)?
-    };
-    let from = advance(&mut row, &request.meta, State::Removed)?;
-    verify_removable(tx, &row, copy)?;
-
-    for created in &row.record.created {
-        if created.kind == TRANSCRIPT {
-            tx.remove::<v1::TranscriptItem>(&created.id);
-            tx.sql()
-                .execute(
-                    "DELETE FROM transcript_attachments WHERE item_id = ?1",
-                    rusqlite::params![&created.id],
-                )
-                .map_err(|_| unsupported())?;
-        }
-    }
-    for created in &row.record.created {
-        if created.kind == PINS {
-            tx.remove::<v1::Pin>(&created.id);
-        }
-    }
-    for created in &row.record.created {
-        if created.kind == AGENTS {
-            tx.remove::<v1::Agent>(&created.id);
-            tx.internal().agents.remove(&created.id);
-            delete_migrated_thread_meta(tx.sql(), &created.id).map_err(|_| unsupported())?;
-        }
-    }
-    for created in &row.record.created {
-        if created.kind == MISSIONS {
-            tx.remove::<v1::Mission>(&created.id);
-            tx.internal().missions.remove(&created.id);
-        }
-    }
-    for created in &row.record.created {
-        if created.kind == PROJECTS {
-            if bound_root(tx.sql(), &created.id)
-                .map_err(|_| unsupported())?
-                .is_some()
-            {
-                unbind_repo(tx, &created.id)?;
-            }
-            crate::projects::delete_project_settings(tx.sql(), &created.id)
-                .map_err(|_| unsupported())?;
-            tx.remove::<v1::Project>(&created.id);
-        }
-    }
-    for created in &row.record.created {
-        if created.kind == MCP_SERVERS {
-            let key = &created.id;
-            let next_rev = created.revision + 1;
-            tx.remove::<v1::McpServer>(key);
-            tx.sql()
-                .execute(
-                    "DELETE FROM meta WHERE key = ?1",
-                    rusqlite::params![format!("{MCP_SERVER_CONFIG_META_PREFIX}{key}")],
-                )
-                .map_err(|_| unsupported())?;
-            set_meta(
-                tx.sql(),
-                &format!("{MCP_SERVER_GENERATION_META_PREFIX}{key}"),
-                &next_rev.to_string(),
-            )
-            .map_err(|_| unsupported())?;
-            let event = McpServerDrainEvent {
-                server_key: key.clone(),
-                action: McpServerDrainAction::Remove,
-                revision: next_rev,
-            };
-            tx.enqueue(
-                format!("mcp_drain:{key}:{next_rev}"),
-                OUTBOX_KIND_MCP_SERVER_DRAIN,
-                (MCP_SERVERS, key),
-                serde_json::to_vec(&event).unwrap_or_default(),
-            );
-        }
-    }
-    let imported_prefs = row.record.items.iter().any(|item| {
-        item.item_kind.as_deref() == Some("preferences")
-            && item.disposition == Some(v1::ImportItemDisposition::Imported as i32)
-    });
-    if imported_prefs
-        && let Some(raw) =
-            read_meta(tx.sql(), IMPORT_PREFERENCES_META_KEY).map_err(|_| unsupported())?
-        && serde_json::from_str::<serde_json::Value>(&raw)
-            .ok()
-            .and_then(|v| {
-                v.get("import_id")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::to_owned)
-            })
-            .as_deref()
-            == Some(row.id.as_str())
-    {
-        tx.sql()
-            .execute(
-                "DELETE FROM meta WHERE key = ?1",
-                rusqlite::params![IMPORT_PREFERENCES_META_KEY],
-            )
-            .map_err(|_| unsupported())?;
-    }
-    save(tx, &row, from)
-}
-
-fn verify_removable(tx: &Tx, row: &ImportRow, copy: &v1::Ref) -> Result<(), Rejection> {
-    let mut created_missions: HashSet<&str> = HashSet::new();
-    let mut created_pins: HashSet<&str> = HashSet::new();
-    let mut created_transcripts: HashSet<&str> = HashSet::new();
-
-    for created in &row.record.created {
-        let current = match created.kind.as_str() {
-            PROJECTS => tx
-                .get::<v1::Project>(&created.id)
-                .and_then(|p| p.r#ref.clone()),
-            MISSIONS => {
-                created_missions.insert(created.id.as_str());
-                tx.get::<v1::Mission>(&created.id)
-                    .and_then(|m| m.r#ref.clone())
-            }
-            AGENTS => tx
-                .get::<v1::Agent>(&created.id)
-                .and_then(|a| a.r#ref.clone()),
-            PINS => {
-                created_pins.insert(created.id.as_str());
-                tx.get::<v1::Pin>(&created.id).and_then(|p| p.r#ref.clone())
-            }
-            TRANSCRIPT => {
-                created_transcripts.insert(created.id.as_str());
-                let row = tx.transcripts().get(&created.id);
-                row.map_err(crate::transcript::unreadable)?
-                    .and_then(|t| t.r#ref)
-            }
-            MCP_SERVERS => tx
-                .get::<v1::McpServer>(&created.id)
-                .and_then(|s| s.r#ref.clone()),
-            _ => None,
-        };
-        if current.map(|r| r.revision) != Some(created.revision) {
-            return Err(gate_blocked(created.clone(), 1));
-        }
-    }
-
-    for created in &row.record.created {
-        if created.kind == AGENTS
-            && tx.get::<v1::Pin>(&created.id).is_some()
-            && !created_pins.contains(created.id.as_str())
-        {
-            return Err(gate_blocked(created.clone(), 1));
-        }
-    }
-
-    for created in &row.record.created {
-        if created.kind == MISSIONS {
-            verify_mission_removable(tx, created, &created_transcripts)?;
-        }
-    }
-
-    if row.kind == SourceKind::Session {
-        let thread_id = format!("{IMPORT_THREAD_PREFIX}{}", row.id);
-        let extra = extra_transcripts(tx, &thread_id, &created_transcripts)?;
-        if extra > 0 {
-            return Err(gate_blocked(copy.clone(), extra));
-        }
-    }
-
-    for created in &row.record.created {
-        if created.kind == PROJECTS {
-            verify_project_removable(tx, created, &created_missions)?;
-        }
-    }
-    Ok(())
-}
-
-/// How many of the thread's rows the import did not create.
-fn extra_transcripts(tx: &Tx, thread_id: &str, created: &HashSet<&str>) -> Result<u64, Rejection> {
-    let ids = tx.transcripts().thread_item_ids(thread_id);
-    let ids = ids.map_err(crate::transcript::unreadable)?;
-    Ok(ids
-        .iter()
-        .filter(|id| !created.contains(id.as_str()))
-        .count() as u64)
-}
-
-fn verify_mission_removable(
-    tx: &Tx,
-    mission_ref: &v1::Ref,
-    created_transcripts: &HashSet<&str>,
-) -> Result<(), Rejection> {
-    let mission_id = &mission_ref.id;
-    let mission = tx
-        .get::<v1::Mission>(mission_id)
-        .ok_or_else(|| gate_blocked(mission_ref.clone(), 1))?;
-    let root_id = &mission.root_id;
-    let root_thread_id = format!("thread-{root_id}");
-
-    let child_agents = tx
-        .internal_ref()
-        .agents
-        .iter()
-        .filter(|(agent_id, meta)| meta.mission_id == *mission_id && *agent_id != root_id)
-        .count() as u64;
-    if child_agents > 0
-        || tx
-            .rows::<v1::Agent>()
-            .values()
-            .any(|agent| agent.parent_id.as_deref() == Some(root_id.as_str()))
-        || tx
-            .get::<v1::Agent>(root_id)
-            .is_some_and(|root| root.child_count > 0)
-    {
-        return Err(gate_blocked(mission_ref.clone(), child_agents.max(1)));
-    }
-
-    let mission_nodes = tx
-        .internal_ref()
-        .nodes
-        .node_ids_for_mission(mission_id)
-        .count() as u64;
-    if mission_nodes > 0
-        || tx
-            .rows::<v1::PlanNode>()
-            .values()
-            .any(|node| node.owner == *root_id)
-    {
-        return Err(gate_blocked(mission_ref.clone(), mission_nodes.max(1)));
-    }
-
-    if tx
-        .rows::<v1::Wave>()
-        .values()
-        .any(|wave| wave.parent_id == *root_id)
-    {
-        return Err(gate_blocked(mission_ref.clone(), 1));
-    }
-
-    if tx.rows::<v1::OwnerRequest>().values().any(|req| {
-        req.source_id == *root_id
-            || req.source_id == *mission_id
-            || req.source_mission_id.as_deref() == Some(mission_id.as_str())
-    }) {
-        return Err(gate_blocked(mission_ref.clone(), 1));
-    }
-
-    if tx.rows::<v1::PullRequest>().values().any(|pr| {
-        pr.lane_id == *root_id
-            || pr.lane_id == *mission_id
-            || tx
-                .internal_ref()
-                .nodes
-                .node_ids_for_mission(mission_id)
-                .any(|node_id| node_id == pr.lane_id)
-    }) {
-        return Err(gate_blocked(mission_ref.clone(), 1));
-    }
-
-    if tx
-        .rows::<v1::QueueItem>()
-        .values()
-        .any(|item| item.thread_id == root_thread_id)
-    {
-        return Err(gate_blocked(mission_ref.clone(), 1));
-    }
-
-    if tx
-        .rows::<v1::Todo>()
-        .values()
-        .any(|todo| todo.agent_id == *root_id)
-    {
-        return Err(gate_blocked(mission_ref.clone(), 1));
-    }
-
-    if tx
-        .rows::<v1::Watcher>()
-        .values()
-        .any(|watcher| watcher.root_id == *root_id)
-    {
-        return Err(gate_blocked(mission_ref.clone(), 1));
-    }
-
-    let extra = extra_transcripts(tx, &root_thread_id, created_transcripts)?;
-    if extra > 0 {
-        return Err(gate_blocked(mission_ref.clone(), extra));
-    }
-
-    if tx.internal_ref().agents.get(root_id).is_some_and(|meta| {
-        meta.active_attempt.is_some() || !meta.system_inbox.is_empty() || meta.wake_send.is_some()
-    }) {
-        return Err(gate_blocked(mission_ref.clone(), 1));
-    }
-
-    let pending_outbox: i64 = tx
-        .sql()
-        .query_row(
-            "SELECT COUNT(*) FROM outbox
-             WHERE state != 'done'
-               AND ((target_kind = 'agents' AND target_id = ?1)
-                 OR (target_kind = 'missions' AND target_id = ?2))",
-            rusqlite::params![root_id, mission_id],
-            |row| row.get(0),
-        )
-        .map_err(|_| unsupported())?;
-    if pending_outbox > 0 {
-        return Err(gate_blocked(mission_ref.clone(), pending_outbox as u64));
-    }
-
-    let live_sessions: i64 = tx
-        .sql()
-        .query_row(
-            "SELECT COUNT(*) FROM session_handles WHERE agent_id = ?1 AND state != 'closed'",
-            rusqlite::params![root_id],
-            |row| row.get(0),
-        )
-        .map_err(|_| unsupported())?;
-    if live_sessions > 0 {
-        return Err(gate_blocked(mission_ref.clone(), live_sessions as u64));
-    }
-
-    Ok(())
-}
-
-fn verify_project_removable(
-    tx: &Tx,
-    project_ref: &v1::Ref,
-    created_missions: &HashSet<&str>,
-) -> Result<(), Rejection> {
-    let project_id = &project_ref.id;
-    let project = tx
-        .get::<v1::Project>(project_id)
-        .ok_or_else(|| gate_blocked(project_ref.clone(), 1))?;
-    let extra_missions = tx
-        .rows::<v1::Mission>()
-        .iter()
-        .filter(|(mid, mission)| {
-            mission.project_id == *project_id && !created_missions.contains(mid.as_str())
-        })
-        .count() as u64;
-    if extra_missions > 0 {
-        return Err(gate_blocked(project_ref.clone(), extra_missions));
-    }
-    if tx
-        .rows::<v1::PullRequest>()
-        .values()
-        .any(|pr| pr.repo_id == *project_id)
-    {
-        return Err(gate_blocked(project_ref.clone(), 1));
-    }
-    let bound = bound_root(tx.sql(), project_id).map_err(|_| unsupported())?;
-    let expected_workspace = project.workspace_ref.as_ref();
-    let expects_binding = expected_workspace
-        .is_some_and(|w| matches!(w.kind.as_str(), REPO_BINDING_KIND | DIR_BINDING_KIND));
-    if expects_binding {
-        let expected_id = expected_workspace.map(|w| w.id.as_str());
-        if bound.as_deref().and_then(Path::to_str) != expected_id {
-            return Err(gate_blocked(project_ref.clone(), 1));
-        }
-    } else if bound.is_some() {
-        return Err(gate_blocked(project_ref.clone(), 1));
-    }
-    Ok(())
 }
 
 fn load_manifest(tx: &Tx, manifest: Option<&v1::Ref>) -> Result<ImportRow, Rejection> {
@@ -1902,7 +602,13 @@ fn advance(
 /// Root-identity fence for repos and dirs, content fence for sessions; live-safe root containment fence for snapshots.
 fn fence(row: &ImportRow, scan: Result<Scan, Rejection>) -> Result<Scan, Rejection> {
     let stale = || revision_conflict(row.record.revision().saturating_sub(1));
-    let scan = scan.map_err(|_| stale())?;
+    let scan = scan.map_err(|rejection| {
+        if rejection.issue().provider.is_some() {
+            rejection
+        } else {
+            stale()
+        }
+    })?;
     let Some(expected) = row.record.fingerprint.as_ref() else {
         return Err(stale());
     };
@@ -2090,37 +796,6 @@ fn create_transcript(
 pub mod test_support;
 
 #[cfg(test)]
-mod removal_tests;
-#[cfg(test)]
 mod worktree_direct_tests;
 #[cfg(test)]
 mod worktree_tests;
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn normalize_mcp_server_key_produces_valid_external_segments() {
-        let cases = [
-            "github",
-            "my/server name",
-            "a__b__c",
-            "_leading_and_trailing_",
-            "akort",
-            "AKORT",
-            "akort.tools",
-            "ext__nested",
-            "___",
-            "",
-            &"x".repeat(200),
-        ];
-        for raw in cases {
-            let normalized = normalize_mcp_server_key(raw);
-            assert!(
-                validate_external_segment("server_key", &normalized).is_ok(),
-                "{raw:?} -> {normalized:?} must be valid"
-            );
-        }
-    }
-}
