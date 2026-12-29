@@ -1355,6 +1355,9 @@ fn grant_popup_tab_for_answer(
     agent_id: &str,
     option_key: &str,
 ) -> Result<(), crate::error::Rejection> {
+    if !option_key.starts_with(BROWSER_POPUP_TAB_ACTION_PREFIX) {
+        return Ok(());
+    }
     let mut stmt = sql
         .prepare(
             "SELECT binding_id FROM browser_tab_policies
@@ -1387,54 +1390,32 @@ fn grant_popup_tab_for_answer(
         .into_iter()
         .filter(|id| !claimed_ids.contains(id.as_str()))
         .collect();
-    let chosen = if option_key.starts_with(BROWSER_POPUP_TAB_ACTION_PREFIX) {
-        let mut matches = unclaimed
-            .iter()
-            .filter(|id| browser_popup_tab_action_id(id) == option_key);
-        let first = matches.next();
-        if matches.next().is_some() {
-            tracing::warn!(
-                mission_id,
-                agent_id,
-                option_key,
-                "ambiguous popup tab action id; refusing to grant"
-            );
-            None
-        } else {
-            if first.is_none() {
-                tracing::warn!(
-                    mission_id,
-                    agent_id,
-                    option_key,
-                    "selected popup tab is no longer unclaimed or live"
-                );
-            }
-            first
-        }
-    } else if option_key == "retry" {
-        match unclaimed.as_slice() {
-            [only] => Some(only),
-            [] => None,
-            many => {
-                tracing::info!(
-                    mission_id,
-                    agent_id,
-                    unclaimed_count = many.len(),
-                    "multiple unclaimed popup tabs exist on retry; waiting for explicit tab selection"
-                );
-                None
-            }
-        }
-    } else {
-        None
+    let mut matches = unclaimed
+        .iter()
+        .filter(|id| browser_popup_tab_action_id(id) == option_key);
+    let Some(binding_id) = matches.next() else {
+        tracing::warn!(
+            mission_id,
+            agent_id,
+            option_key,
+            "selected popup tab is no longer unclaimed or live"
+        );
+        return Err(not_found());
     };
-    if let Some(binding_id) = chosen {
-        let key = browser_popup_grant_key(mission_id, agent_id, binding_id);
-        crate::storage::set_meta(sql, &key, "1").map_err(|error| {
-            tracing::error!(%error, "browser popup grant write failed");
-            issue(IssueCode::ProviderFailure)
-        })?;
+    if matches.next().is_some() {
+        tracing::warn!(
+            mission_id,
+            agent_id,
+            option_key,
+            "ambiguous popup tab action id; refusing to grant"
+        );
+        return Err(not_found());
     }
+    let key = browser_popup_grant_key(mission_id, agent_id, binding_id);
+    crate::storage::set_meta(sql, &key, "1").map_err(|error| {
+        tracing::error!(%error, "browser popup grant write failed");
+        issue(IssueCode::ProviderFailure)
+    })?;
     Ok(())
 }
 
@@ -1466,7 +1447,7 @@ pub fn answer_request(tx: &mut Tx, request: &v1::AnswerRequestRequest) -> Decisi
                     .map(|action| action.label.clone())
                     .or_else(|| Some(key.clone()));
                 if prompt.category == BROWSER_NO_TAB_ATTACHED_CATEGORY
-                    && (key == "retry" || key.starts_with(BROWSER_POPUP_TAB_ACTION_PREFIX))
+                    && key.starts_with(BROWSER_POPUP_TAB_ACTION_PREFIX)
                 {
                     popup_tab_answer_key = Some(key.clone());
                 }
@@ -1490,6 +1471,18 @@ pub fn answer_request(tx: &mut Tx, request: &v1::AnswerRequestRequest) -> Decisi
         (_, Some(_)) => {}
         (_, None) => return Err(invalid()),
     }
+    let source = owner_request.source_id.clone();
+    let source_mission_id = owner_request.source_mission_id.clone();
+    if let Some(option_key) = popup_tab_answer_key {
+        let Some(mission_id) = mission_of_agent(tx.state(), &source)
+            .filter(|m| !m.is_empty())
+            .or_else(|| source_mission_id.filter(|m| !m.is_empty()))
+        else {
+            tracing::warn!(source_id = %source, "cannot grant popup tabs: agent mission unknown");
+            return Err(not_found());
+        };
+        grant_popup_tab_for_answer(tx.sql, &mission_id, &source, &option_key)?;
+    }
     owner_request.resolution = Some(v1::RequestResolution {
         actor_id: tx.actor.to_owned(),
         device_id: tx.device.to_owned(),
@@ -1497,24 +1490,12 @@ pub fn answer_request(tx: &mut Tx, request: &v1::AnswerRequestRequest) -> Decisi
         answer: Some(answer),
     });
     let rev = bump(&mut owner_request.r#ref);
-    let source = owner_request.source_id.clone();
-    let source_mission_id = owner_request.source_mission_id.clone();
     let result = owner_request.r#ref.clone();
     let was_ask_parent = matches!(
         owner_request.body,
         Some(v1::owner_request::Body::Escalation(_))
     );
     tx.put(owner_request);
-    if let Some(option_key) = popup_tab_answer_key {
-        if let Some(mission_id) = mission_of_agent(tx.state(), &source)
-            .filter(|m| !m.is_empty())
-            .or_else(|| source_mission_id.filter(|m| !m.is_empty()))
-        {
-            grant_popup_tab_for_answer(tx.sql, &mission_id, &source, &option_key)?;
-        } else {
-            tracing::warn!(source_id = %source, "cannot grant popup tabs: agent mission unknown");
-        }
-    }
     let still_blocked = tx
         .rows::<v1::OwnerRequest>()
         .values()
@@ -5171,10 +5152,11 @@ mod tests {
                 .is_some()
         };
 
-        let pipe_key = browser_popup_grant_key("m|a.1", "a|1.x", "btb|pipe.1");
+        let special_id = "btb|pipe.1%_x";
+        let pipe_key = browser_popup_grant_key("m|a.1", "a|1.x", special_id);
         assert_eq!(
             browser_popup_grant_binding_id(&pipe_key).as_deref(),
-            Some("btb|pipe.1")
+            Some(special_id)
         );
         assert_eq!(browser_popup_grant_binding_id("browser.popup_grant.zz.00.00"), None);
         assert_eq!(browser_popup_grant_binding_id("browser.popup_grant.00.00"), None);
@@ -5183,21 +5165,23 @@ mod tests {
             None
         );
 
-        insert("btb|pipe.1", 110);
-        grant_popup_tab_for_answer(&sql, "m-a", "a-1", "retry").expect("retry A with 1 tab");
-        assert!(has_grant("m-a", "a-1", "btb|pipe.1"));
+        insert(special_id, 110);
+        grant_popup_tab_for_answer(&sql, "m-a", "a-1", "retry").expect("retry never grants");
+        assert!(!has_grant("m-a", "a-1", special_id));
 
-        grant_popup_tab_for_answer(&sql, "m-b", "b-1", "retry").expect("retry B with 0 unclaimed");
-        assert!(!has_grant("m-b", "b-1", "btb|pipe.1"));
+        let special_action = browser_popup_tab_action_id(special_id);
+        grant_popup_tab_for_answer(&sql, "m-a", "a-1", &special_action)
+            .expect("explicit selection grants special binding_id");
+        assert!(has_grant("m-a", "a-1", special_id));
 
-        insert("btb-000002", 130);
-        grant_popup_tab_for_answer(&sql, "m-b", "b-1", "retry").expect("retry B with 1 unclaimed");
-        assert!(has_grant("m-b", "b-1", "btb-000002"));
-        assert!(!has_grant("m-b", "b-1", "btb|pipe.1"));
+        let already_claimed = grant_popup_tab_for_answer(&sql, "m-b", "b-1", &special_action)
+            .expect_err("re-submitting already claimed tab fails with NotFound");
+        assert_eq!(already_claimed.code(), Some(v1::IssueCode::NotFound));
+        assert!(!has_grant("m-b", "b-1", special_id));
 
         insert("btb-000003", 210);
         insert("btb-000004", 230);
-        grant_popup_tab_for_answer(&sql, "m-a", "a-1", "retry").expect("retry A ambiguous");
+        grant_popup_tab_for_answer(&sql, "m-a", "a-1", "retry").expect("retry grants nothing");
         assert!(!has_grant("m-a", "a-1", "btb-000003"));
         assert!(!has_grant("m-a", "a-1", "btb-000004"));
 
@@ -5208,12 +5192,25 @@ mod tests {
         assert!(!has_grant("m-a", "a-1", "btb-000004"));
 
         grant_popup_tab_for_answer(&sql, "m-b", "b-1", "retry")
-            .expect("retry B claims remaining unique tab 4");
+            .expect("retry still grants nothing even with 1 remaining tab");
+        assert!(!has_grant("m-b", "b-1", "btb-000004"));
+
+        let tab4_action = browser_popup_tab_action_id("btb-000004");
+        grant_popup_tab_for_answer(&sql, "m-b", "b-1", &tab4_action)
+            .expect("explicit tab 4 selection");
         assert!(has_grant("m-b", "b-1", "btb-000004"));
         assert!(!has_grant("m-b", "b-1", "btb-000003"));
 
-        grant_popup_tab_for_answer(&sql, "m-c", "c-1", &tab3_action)
-            .expect("already claimed tab action grants nothing");
-        assert!(!has_grant("m-c", "c-1", "btb-000003"));
+        insert("btb-revoked", 250);
+        sql.execute(
+            "UPDATE browser_tab_policies SET revoked_at_ms = 300 WHERE binding_id = 'btb-revoked'",
+            [],
+        )
+        .expect("revoke");
+        let revoked_action = browser_popup_tab_action_id("btb-revoked");
+        let revoked_err = grant_popup_tab_for_answer(&sql, "m-c", "c-1", &revoked_action)
+            .expect_err("revoked tab selection fails with NotFound");
+        assert_eq!(revoked_err.code(), Some(v1::IssueCode::NotFound));
+        assert!(!has_grant("m-c", "c-1", "btb-revoked"));
     }
 }

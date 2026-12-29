@@ -1293,6 +1293,24 @@ fn local_meta(device_id: &str) -> Option<v1::CommandMeta> {
     })
 }
 
+async fn owner_answers_receipt(
+    daemon: &AkortDaemon,
+    request_id: &str,
+    option_key: &str,
+) -> v1::Receipt {
+    let request = v1::AnswerRequestRequest {
+        meta: local_meta("desktop-local"),
+        request_id: request_id.into(),
+        answer: Some(v1::RequestAnswer {
+            answer: Some(v1::request_answer::Answer::OptionKey(option_key.into())),
+        }),
+    };
+    daemon
+        .submit(&Actor::owner(), request)
+        .await
+        .expect("AnswerRequest")
+}
+
 async fn owner_answers(daemon: &AkortDaemon, request_id: &str, option_key: &str) {
     let answer = v1::request_answer::Answer::OptionKey(option_key.into());
     owner_resolves(daemon, request_id, answer).await;
@@ -1461,9 +1479,10 @@ async fn browser_call_without_a_tab_prompts_then_runs_once_bound() {
     daemon.shutdown();
 }
 
-/// Binds `tab` exactly as the extension popup does and returns the binding id.
-async fn popup_attach_with_approval(
+/// Binds `tab` in `profile_id` exactly as the extension popup does and returns the binding id.
+async fn popup_attach_in_profile(
     daemon: &AkortDaemon,
+    profile_id: &str,
     tab: &str,
     approval: v1::ExternalOriginApproval,
 ) -> String {
@@ -1473,7 +1492,7 @@ async fn popup_attach_with_approval(
             r#ref: None,
             actor_id: "owner".into(),
             mission_id: "user-attached".into(),
-            profile_id: "default".into(),
+            profile_id: profile_id.into(),
             tab_id: tab.into(),
             frame_id: "0".into(),
             document_id: "doc".into(),
@@ -1494,6 +1513,14 @@ async fn popup_attach_with_approval(
     receipt.result.expect("binding ref").id
 }
 
+async fn popup_attach_with_approval(
+    daemon: &AkortDaemon,
+    tab: &str,
+    approval: v1::ExternalOriginApproval,
+) -> String {
+    popup_attach_in_profile(daemon, "default", tab, approval).await
+}
+
 async fn popup_attach(daemon: &AkortDaemon, tab: &str) -> String {
     popup_attach_with_approval(daemon, tab, v1::ExternalOriginApproval::NotRequired).await
 }
@@ -1507,7 +1534,27 @@ async fn grant_popup_via_retry(daemon: &AkortDaemon, actor: &Actor) {
     let paused = call_browser(daemon, actor, json!({ "tool": "get_page_text" })).await;
     let (id, prompt) = raised_prompt(daemon, &paused);
     assert_eq!(prompt.category, "browser.no_tab_attached");
-    owner_answers(daemon, &id, "retry").await;
+    let tab_actions: Vec<&v1::PromptAction> = prompt
+        .actions
+        .iter()
+        .filter(|action| {
+            action
+                .action_id
+                .starts_with(crate::mission::BROWSER_POPUP_TAB_ACTION_PREFIX)
+        })
+        .collect();
+    for action in &tab_actions {
+        assert_eq!(
+            action.style,
+            Some(v1::PromptActionStyle::Secondary as i32),
+            "tab picker action must never be Primary: {action:?}"
+        );
+    }
+    match tab_actions.as_slice() {
+        [only] => owner_answers(daemon, &id, &only.action_id).await,
+        [] => owner_answers(daemon, &id, "retry").await,
+        many => panic!("expected 0 or 1 tab action, got {many:?}"),
+    }
 }
 
 async fn grant_popup_binding_directly(
@@ -1581,7 +1628,21 @@ async fn popup_attached_tab_serves_the_waiting_agent_after_retry() {
     let (id, prompt) = raised_prompt(&daemon, &call_browser(&daemon, &actor, unbound()).await);
     assert_ne!(id, early_id);
     assert_eq!(prompt.category, "browser.no_tab_attached");
-    owner_answers(&daemon, &id, "retry").await;
+    assert_eq!(prompt.title, "Choose a browser tab to attach");
+    let tab_action = crate::mission::browser_popup_tab_action_id(&attached);
+    assert_eq!(
+        prompt
+            .actions
+            .iter()
+            .map(|a| a.action_id.as_str())
+            .collect::<Vec<_>>(),
+        vec![tab_action.as_str(), "retry", "deny"]
+    );
+    assert_eq!(
+        prompt.actions[0].style,
+        Some(v1::PromptActionStyle::Secondary as i32)
+    );
+    owner_answers(&daemon, &id, &tab_action).await;
     let prompted = owner_request_count(&daemon);
     let retried = call_browser(&daemon, &actor, unbound()).await;
     assert_eq!(retried["error"]["code"], "binding_required", "{retried}");
@@ -2013,6 +2074,15 @@ async fn two_missions_retry_each_receive_only_their_own_attached_tab() {
     assert_eq!(body_a1.category, "browser.no_tab_attached");
     let tab1_id = popup_attach(&daemon, "21").await;
     owner_answers(&daemon, &prompt_a1, "retry").await;
+    assert!(
+        listed_bindings(&daemon, &agent_a).await.is_empty(),
+        "generic retry must never grant a popup tab implicitly"
+    );
+    let (choose_a1, choose_a1_body) =
+        raised_prompt(&daemon, &call_browser(&daemon, &agent_a, unbound()).await);
+    assert_eq!(choose_a1_body.title, "Choose a browser tab to attach");
+    let tab1_action = crate::mission::browser_popup_tab_action_id(&tab1_id);
+    owner_answers(&daemon, &choose_a1, &tab1_action).await;
 
     let a_bindings = listed_bindings(&daemon, &agent_a).await;
     assert_eq!(a_bindings.len(), 1, "{a_bindings:?}");
@@ -2037,6 +2107,15 @@ async fn two_missions_retry_each_receive_only_their_own_attached_tab() {
     assert_eq!(body_b1.category, "browser.no_tab_attached");
     let tab2_id = popup_attach(&daemon, "22").await;
     owner_answers(&daemon, &prompt_b1, "retry").await;
+    assert!(
+        listed_bindings(&daemon, &agent_b).await.is_empty(),
+        "generic retry must wake mission B to an explicit picker instead of granting"
+    );
+    let (choose_b1, choose_b1_body) =
+        raised_prompt(&daemon, &call_browser(&daemon, &agent_b, unbound()).await);
+    assert_eq!(choose_b1_body.title, "Choose a browser tab to attach");
+    let tab2_action = crate::mission::browser_popup_tab_action_id(&tab2_id);
+    owner_answers(&daemon, &choose_b1, &tab2_action).await;
 
     let b_bindings = listed_bindings(&daemon, &agent_b).await;
     assert_eq!(b_bindings.len(), 1, "{b_bindings:?}");
@@ -2110,6 +2189,22 @@ async fn two_missions_retry_each_receive_only_their_own_attached_tab() {
     assert_eq!(a_interleaved[0]["binding_id"], tab3_id.as_str());
 
     owner_answers(&daemon, &prompt_b2, "retry").await;
+    assert!(
+        listed_bindings(&daemon, &agent_b).await.is_empty(),
+        "retry must still require explicit choice even when 1 unclaimed tab remains"
+    );
+    let (choose_b2, choose_b2_body) =
+        raised_prompt(&daemon, &call_browser(&daemon, &agent_b, unbound()).await);
+    assert_eq!(choose_b2_body.title, "Choose a browser tab to attach");
+    assert_eq!(
+        choose_b2_body
+            .actions
+            .iter()
+            .map(|a| a.action_id.as_str())
+            .collect::<Vec<_>>(),
+        vec![tab4_action.as_str(), "retry", "deny"]
+    );
+    owner_answers(&daemon, &choose_b2, &tab4_action).await;
     let b_interleaved = listed_bindings(&daemon, &agent_b).await;
     assert_eq!(b_interleaved.len(), 1, "{b_interleaved:?}");
     assert_eq!(b_interleaved[0]["binding_id"], tab4_id.as_str());
@@ -2184,6 +2279,22 @@ async fn two_missions_retry_each_receive_only_their_own_attached_tab() {
     assert_eq!(b_second[0]["binding_id"], tab6_id.as_str());
 
     owner_answers(&daemon, &prompt_a3, "retry").await;
+    assert!(
+        listed_bindings(&daemon, &agent_a).await.is_empty(),
+        "retry on older prompt must still require explicit choice for the remaining tab"
+    );
+    let (choose_a3, choose_a3_body) =
+        raised_prompt(&daemon, &call_browser(&daemon, &agent_a, unbound()).await);
+    assert_eq!(choose_a3_body.title, "Choose a browser tab to attach");
+    assert_eq!(
+        choose_a3_body
+            .actions
+            .iter()
+            .map(|a| a.action_id.as_str())
+            .collect::<Vec<_>>(),
+        vec![tab5_action.as_str(), "retry", "deny"]
+    );
+    owner_answers(&daemon, &choose_a3, &tab5_action).await;
     let a_second = listed_bindings(&daemon, &agent_a).await;
     assert_eq!(a_second.len(), 1, "{a_second:?}");
     assert_eq!(a_second[0]["binding_id"], tab5_id.as_str());
@@ -2211,6 +2322,158 @@ async fn two_missions_retry_each_receive_only_their_own_attached_tab() {
             .expect_err("mission A cannot invoke tab 6")
             .code(),
         "PERMISSION_DENIED"
+    );
+    daemon.shutdown();
+}
+
+#[tokio::test]
+async fn single_tab_two_prompts_never_steals_on_retry_and_surfaces_stale_selection() {
+    let dir = TempDir::new("browser-popup-single-tab-two-prompts");
+    let daemon = open_seeded(&dir);
+    let _executor = crate::browser::register_browser_executor(&daemon, Arc::new(EchoBrowser));
+    let authority = McpTokenAuthority::new().expect("authority");
+    let agent_a = agent_actor(&daemon, &authority, ids::AGENT_MAP_VIEW, "lead").await;
+    let agent_b = agent_actor_in_mission(
+        &daemon,
+        &authority,
+        "agent-sr-root",
+        ids::MISSION_SEARCH,
+        "lead",
+    )
+    .await;
+    let unbound = || json!({ "tool": "get_page_text" });
+
+    let (prompt_a, _) = raised_prompt(&daemon, &call_browser(&daemon, &agent_a, unbound()).await);
+    let (prompt_b, _) = raised_prompt(&daemon, &call_browser(&daemon, &agent_b, unbound()).await);
+    let tab1_id = popup_attach(&daemon, "31").await;
+    let tab1_action = crate::mission::browser_popup_tab_action_id(&tab1_id);
+
+    owner_answers(&daemon, &prompt_b, "retry").await;
+    assert!(
+        listed_bindings(&daemon, &agent_b).await.is_empty(),
+        "generic retry on mission B must not steal the single unclaimed tab"
+    );
+    let (picker_b, picker_b_body) =
+        raised_prompt(&daemon, &call_browser(&daemon, &agent_b, unbound()).await);
+    assert_eq!(picker_b_body.title, "Choose a browser tab to attach");
+    assert_eq!(
+        picker_b_body
+            .actions
+            .iter()
+            .map(|a| a.action_id.as_str())
+            .collect::<Vec<_>>(),
+        vec![tab1_action.as_str(), "retry", "deny"]
+    );
+    assert_eq!(
+        picker_b_body.actions[0].style,
+        Some(v1::PromptActionStyle::Secondary as i32)
+    );
+
+    owner_answers(&daemon, &prompt_a, "retry").await;
+    let (picker_a, picker_a_body) =
+        raised_prompt(&daemon, &call_browser(&daemon, &agent_a, unbound()).await);
+    assert_eq!(picker_a_body.title, "Choose a browser tab to attach");
+    owner_answers(&daemon, &picker_a, &tab1_action).await;
+    let a_bindings = listed_bindings(&daemon, &agent_a).await;
+    assert_eq!(a_bindings.len(), 1, "{a_bindings:?}");
+    assert_eq!(a_bindings[0]["binding_id"], tab1_id.as_str());
+
+    let stale = owner_answers_receipt(&daemon, &picker_b, &tab1_action).await;
+    assert_eq!(
+        stale.phase,
+        Some(v1::ReceiptPhase::Rejected as i32),
+        "{stale:?}"
+    );
+    assert_eq!(
+        stale.issue.as_ref().and_then(|i| i.code),
+        Some(v1::IssueCode::NotFound as i32),
+        "{stale:?}"
+    );
+    let still_open = daemon
+        .read(|state| state.get::<v1::OwnerRequest>(&picker_b).cloned())
+        .expect("picker B row");
+    assert!(
+        still_open.resolution.is_none(),
+        "stale tab selection must leave picker prompt open"
+    );
+    assert!(listed_bindings(&daemon, &agent_b).await.is_empty());
+
+    owner_answers(&daemon, &picker_b, "retry").await;
+    let resolved = daemon
+        .read(|state| state.get::<v1::OwnerRequest>(&picker_b).cloned())
+        .expect("picker B resolved");
+    assert!(resolved.resolution.is_some());
+    daemon.shutdown();
+}
+
+#[tokio::test]
+async fn popup_picker_labels_and_details_distinguish_same_origin_and_tab_across_profiles() {
+    let dir = TempDir::new("browser-popup-profile-labels");
+    let daemon = open_seeded(&dir);
+    let _executor = crate::browser::register_browser_executor(&daemon, Arc::new(EchoBrowser));
+    let authority = McpTokenAuthority::new().expect("authority");
+    let agent = agent_actor(&daemon, &authority, ids::AGENT_MAP_VIEW, "lead").await;
+
+    let work_id = popup_attach_in_profile(
+        &daemon,
+        "work",
+        "12",
+        v1::ExternalOriginApproval::NotRequired,
+    )
+    .await;
+    let personal_id = popup_attach_in_profile(
+        &daemon,
+        "personal",
+        "12",
+        v1::ExternalOriginApproval::NotRequired,
+    )
+    .await;
+
+    let (_, picker) = raised_prompt(
+        &daemon,
+        &call_browser(&daemon, &agent, json!({ "tool": "get_page_text" })).await,
+    );
+    assert_eq!(picker.category, "browser.no_tab_attached");
+    assert_eq!(picker.title, "Choose a browser tab to attach");
+    let work_action_id = crate::mission::browser_popup_tab_action_id(&work_id);
+    let personal_action_id = crate::mission::browser_popup_tab_action_id(&personal_id);
+    let work_btn = picker
+        .actions
+        .iter()
+        .find(|a| a.action_id == work_action_id)
+        .expect("work button");
+    let personal_btn = picker
+        .actions
+        .iter()
+        .find(|a| a.action_id == personal_action_id)
+        .expect("personal button");
+
+    assert_ne!(work_btn.label, personal_btn.label);
+    assert!(work_btn.label.contains("work"), "{}", work_btn.label);
+    assert!(
+        personal_btn.label.contains("personal"),
+        "{}",
+        personal_btn.label
+    );
+    assert!(work_btn.label.len() <= akort_proto::MAX_ACTION_PROMPT_ACTION_LABEL_BYTES);
+    assert!(personal_btn.label.len() <= akort_proto::MAX_ACTION_PROMPT_ACTION_LABEL_BYTES);
+    assert_eq!(
+        work_btn.style,
+        Some(v1::PromptActionStyle::Secondary as i32)
+    );
+    assert_eq!(
+        personal_btn.style,
+        Some(v1::PromptActionStyle::Secondary as i32)
+    );
+    assert!(
+        picker.details.iter().any(|d| d.value.contains("work")),
+        "details should include work profile: {:?}",
+        picker.details
+    );
+    assert!(
+        picker.details.iter().any(|d| d.value.contains("personal")),
+        "details should include personal profile: {:?}",
+        picker.details
     );
     daemon.shutdown();
 }

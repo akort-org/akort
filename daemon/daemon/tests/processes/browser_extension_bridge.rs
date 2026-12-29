@@ -2090,6 +2090,32 @@ mod unix {
             .await
             .expect("owner retries");
         assert_eq!(phase(&receipt), v1::ReceiptPhase::Completed, "{receipt:?}");
+        assert!(
+            rig.list(Some(&agent), None)
+                .await
+                .expect("list after generic retry")
+                .rows
+                .is_empty(),
+            "generic retry never grants a popup tab implicitly"
+        );
+        let (picker_id, picker_prompt) = rig.action_prompt(&rig.invoke_unbound(&agent, tool).await);
+        assert_eq!(picker_prompt.category, "browser.no_tab_attached");
+        assert_eq!(picker_prompt.title, "Choose a browser tab to attach");
+        assert_eq!(picker_prompt.actions.len(), 3, "{:?}", picker_prompt.actions);
+        let tab_action = &picker_prompt.actions[0];
+        assert!(
+            tab_action.action_id.starts_with("tab-"),
+            "expected explicit tab action, got {tab_action:?}"
+        );
+        assert_eq!(
+            tab_action.style,
+            Some(v1::PromptActionStyle::Secondary as i32)
+        );
+        let receipt = rig
+            .answer_option(None, &picker_id, &tab_action.action_id)
+            .await
+            .expect("owner selects popup tab");
+        assert_eq!(phase(&receipt), v1::ReceiptPhase::Completed, "{receipt:?}");
         let retried = rig.invoke_unbound(&agent, tool).await;
         assert_eq!(error_code(&retried), "binding_required");
 

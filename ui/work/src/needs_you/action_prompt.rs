@@ -47,21 +47,26 @@ fn known_style(action: &v1::PromptAction) -> Option<v1::PromptActionStyle> {
     style
 }
 
-/// The action the keyboard confirms; never a link, a danger action or one of unknown style.
+/// The unambiguous action the keyboard confirms; never a link, danger, unknown style, or multi-choice.
 pub(super) fn primary_resolve_action(prompt: &v1::ActionPromptBody) -> Option<&v1::PromptAction> {
     use v1::PromptActionStyle::{Ghost, Primary, Secondary};
-    let mut first = None;
+    let mut primaries = Vec::new();
+    let mut others = Vec::new();
     for action in &prompt.actions {
         if !matches!(action.behavior, Some(Behavior::Resolve(true))) {
             continue;
         }
         match known_style(action) {
-            Some(Primary) => return Some(action),
-            Some(Secondary | Ghost) => first = first.or(Some(action)),
+            Some(Primary) => primaries.push(action),
+            Some(Secondary | Ghost) => others.push(action),
             _ => {}
         }
     }
-    first
+    match (primaries.as_slice(), others.as_slice()) {
+        ([only], _) => Some(*only),
+        ([], [only]) => Some(*only),
+        _ => None,
+    }
 }
 
 fn detail_row(detail: &v1::PromptDetail, bump: f32) -> AnyElement {

@@ -202,27 +202,84 @@ fn prompt_confirmation_skips_links_and_invalid_actions() {
 }
 
 #[test]
-fn prompt_confirmation_prefers_primary_over_earlier_resolve_actions() {
-    use v1::PromptActionStyle::{Primary, Secondary};
+fn prompt_confirmation_prefers_single_primary_and_rejects_multiple_primaries() {
+    use v1::PromptActionStyle::{Ghost, Primary, Secondary};
     let resolve = || Some(Behavior::Resolve(true));
-    let actions = vec![
+    let single_primary = vec![
+        prompt_action("later", Secondary, resolve()),
+        prompt_action("retry", Primary, resolve()),
+        prompt_action("deny", Ghost, resolve()),
+    ];
+    assert_eq!(confirmed_action_id(single_primary).as_deref(), Some("retry"));
+
+    let multi_primary = vec![
         prompt_action("later", Secondary, resolve()),
         prompt_action("retry", Primary, resolve()),
         prompt_action("again", Primary, resolve()),
     ];
-    assert_eq!(confirmed_action_id(actions).as_deref(), Some("retry"));
+    assert_eq!(confirmed_action_id(multi_primary), None);
 }
 
 #[test]
-fn prompt_confirmation_falls_back_to_the_first_resolve_action() {
-    use v1::PromptActionStyle::{Ghost, Secondary};
+fn prompt_confirmation_falls_back_only_to_a_sole_non_danger_resolve_action() {
+    use v1::PromptActionStyle::{Danger, Ghost, Secondary};
     let resolve = || Some(Behavior::Resolve(true));
-    let actions = vec![
+    let sole_secondary = vec![
+        prompt_action("deny", Danger, resolve()),
+        prompt_action("later", Secondary, resolve()),
+    ];
+    assert_eq!(confirmed_action_id(sole_secondary).as_deref(), Some("later"));
+
+    let ambiguous = vec![
         prompt_action("skip", Ghost, resolve()),
         prompt_action("later", Secondary, resolve()),
     ];
-    assert_eq!(confirmed_action_id(actions).as_deref(), Some("skip"));
+    assert_eq!(confirmed_action_id(ambiguous), None);
     assert_eq!(confirmed_action_id(Vec::new()), None);
+}
+
+#[test]
+fn prompt_confirmation_never_auto_grants_tab_picker_prompts() {
+    use v1::PromptActionStyle::{Danger, Ghost, Primary, Secondary};
+    let resolve = || Some(Behavior::Resolve(true));
+
+    let single_tab_picker = vec![
+        prompt_action("tab-1111111111111111", Secondary, resolve()),
+        prompt_action("retry", Secondary, resolve()),
+        prompt_action("deny", Ghost, resolve()),
+    ];
+    assert_eq!(confirmed_action_id(single_tab_picker), None);
+
+    let multi_tab_picker = vec![
+        prompt_action("tab-1111111111111111", Secondary, resolve()),
+        prompt_action("tab-2222222222222222", Secondary, resolve()),
+        prompt_action("retry", Secondary, resolve()),
+        prompt_action("deny", Ghost, resolve()),
+    ];
+    assert_eq!(confirmed_action_id(multi_tab_picker), None);
+
+    let extension_missing = vec![
+        prompt_action(
+            "setup_extension",
+            Primary,
+            Some(Behavior::NavigateRoute("settings:tools#browser".to_owned())),
+        ),
+        prompt_action("retry", Secondary, resolve()),
+        prompt_action("deny", Danger, resolve()),
+    ];
+    assert_eq!(
+        confirmed_action_id(extension_missing).as_deref(),
+        Some("retry")
+    );
+
+    let no_tab_attached = vec![
+        prompt_action("retry", Primary, resolve()),
+        prompt_action("deny", Ghost, resolve()),
+    ];
+    assert_eq!(
+        confirmed_action_id(no_tab_attached).as_deref(),
+        Some("retry")
+    );
 }
 
 #[test]

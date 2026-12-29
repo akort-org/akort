@@ -1184,14 +1184,21 @@ fn short_origin(origin: &str) -> String {
     sanitize_single_line(stripped, 36, "tab")
 }
 
-fn short_tab(tab_id: &str) -> String {
-    sanitize_single_line(tab_id, 12, "tab")
+fn short_profile(profile_id: &str) -> String {
+    sanitize_single_line(profile_id, 16, "default")
 }
 
-fn popup_tab_action_label(origin: &str, tab_id: &str) -> String {
+fn short_tab(tab_id: &str) -> String {
+    sanitize_single_line(tab_id, 10, "tab")
+}
+
+fn popup_tab_action_label(origin: &str, profile_id: &str, tab_id: &str) -> String {
+    let profile = short_profile(profile_id);
     let tab = short_tab(tab_id);
+    // "Use " (4) + " (" (2) + " · tab " (8 UTF-8 bytes) + ")" (1) = 15 fixed bytes.
+    let fixed_bytes = "Use ".len() + " (".len() + " · tab ".len() + ")".len();
     let origin_budget = akort_proto::MAX_ACTION_PROMPT_ACTION_LABEL_BYTES
-        .saturating_sub(7 + tab.len())
+        .saturating_sub(fixed_bytes + profile.len() + tab.len())
         .max(1);
     let mut origin_text = short_origin(origin);
     truncate_utf8(&mut origin_text, origin_budget);
@@ -1201,7 +1208,7 @@ fn popup_tab_action_label(origin: &str, tab_id: &str) -> String {
     } else {
         origin_text
     };
-    let mut label = format!("Use {origin_text} ({tab})");
+    let mut label = format!("Use {origin_text} ({profile} · tab {tab})");
     truncate_utf8(&mut label, akort_proto::MAX_ACTION_PROMPT_ACTION_LABEL_BYTES);
     label
 }
@@ -1307,7 +1314,7 @@ impl AgentPrompts {
                     .is_none_or(|connected| connected.contains(&row.profile_id))
             })
             .collect();
-        if all_unclaimed.len() >= 2 && !reachable_unclaimed.is_empty() {
+        if !reachable_unclaimed.is_empty() {
             const MAX_TAB_ACTIONS: usize = akort_proto::MAX_ACTION_PROMPT_ACTIONS - 2;
             let shown = if reachable_unclaimed.len() > MAX_TAB_ACTIONS {
                 &reachable_unclaimed[reachable_unclaimed.len() - MAX_TAB_ACTIONS..]
@@ -1328,27 +1335,35 @@ impl AgentPrompts {
                     akort_proto::MAX_ACTION_PROMPT_DETAIL_LABEL_BYTES,
                     "Tab",
                 );
-                let detail_value = sanitize_single_line(
+                let detail_profile = sanitize_single_line(&row.profile_id, 96, "default");
+                let detail_origin = sanitize_single_line(
                     &row.origin,
+                    akort_proto::MAX_ACTION_PROMPT_DETAIL_VALUE_BYTES
+                        .saturating_sub(detail_profile.len() + 3)
+                        .max(1),
+                    "(unknown origin)",
+                );
+                let detail_value = sanitize_single_line(
+                    &format!("{detail_origin} ({detail_profile})"),
                     akort_proto::MAX_ACTION_PROMPT_DETAIL_VALUE_BYTES,
                     "(unknown origin)",
                 );
                 details.push(prompt_detail(&detail_label, detail_value));
-                let style = if actions.is_empty() {
-                    Style::Primary
-                } else {
-                    Style::Secondary
-                };
                 actions.push(resolve_action(
                     &action_id,
-                    &popup_tab_action_label(&row.origin, &row.tab_id),
-                    style,
+                    &popup_tab_action_label(&row.origin, &row.profile_id, &row.tab_id),
+                    Style::Secondary,
                 ));
             }
             if !actions.is_empty() {
                 actions.push(resolve_action(RETRY_ACTION, "Retry", Style::Secondary));
                 actions.push(resolve_action(DENY_ACTION, "Deny", Style::Ghost));
-                let body = if reachable_unclaimed.len() > MAX_TAB_ACTIONS {
+                let body = if reachable_unclaimed.len() == 1 {
+                    format!(
+                        "An agent wants to run {}. An attached browser tab is available. Choose whether to share it with this mission, or attach another tab and click Retry.",
+                        self.tool
+                    )
+                } else if reachable_unclaimed.len() > MAX_TAB_ACTIONS {
                     format!(
                         "An agent wants to run {}. Multiple attached browser tabs are available ({} unclaimed; showing the {} newest). Choose which tab to share with this mission, or attach another tab and click Retry.",
                         self.tool,
@@ -2436,6 +2451,23 @@ mod tests {
                 "{denied}"
             );
         }
+    }
+
+    #[test]
+    fn popup_tab_action_label_distinguishes_profiles_within_byte_limit() {
+        let work = popup_tab_action_label("https://app.test", "work", "12");
+        let personal = popup_tab_action_label("https://app.test", "personal", "12");
+        assert_ne!(work, personal);
+        assert_eq!(work, "Use app.test (work · tab 12)");
+        assert_eq!(personal, "Use app.test (personal · tab 12)");
+
+        let long_origin = format!("https://{}.example.com", "ü".repeat(40));
+        let long_profile = "profile-very-long-name-123456";
+        let long_tab = "tab-123456789012345";
+        let truncated = popup_tab_action_label(&long_origin, long_profile, long_tab);
+        assert!(truncated.len() <= akort_proto::MAX_ACTION_PROMPT_ACTION_LABEL_BYTES);
+        assert!(truncated.contains("profile-very-lon"));
+        assert!(truncated.contains("tab tab-123456"));
     }
 
     #[test]
