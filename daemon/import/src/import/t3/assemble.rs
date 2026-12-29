@@ -17,9 +17,9 @@ use super::threads::Candidates;
 use crate::error::Rejection;
 use crate::import::commit::tree::tree_detail;
 use crate::import::snapshots::{LoadedThreadTurns, MigrationThread};
-use budget::share;
+use budget::{Shares, share};
 use load::Loader;
-use survey::survey;
+use survey::{Survey, survey};
 
 /// Shared evenly by the selected roots: 512 KiB for each of 250, eight turns of the largest size.
 const MAX_IMPORT_ROOT_BYTES: usize = 128 * 1024 * 1024;
@@ -39,58 +39,107 @@ pub(super) struct Listing {
     pub threads: Vec<MigrationThread>,
     /// At least this many threads were left out by a limit.
     pub left: usize,
+    /// A fork read of the survey failed; role lookups of a later load do not count.
+    pub fork_failed: bool,
+}
+
+/// The threads to load, and how much of each.
+pub(super) struct Selection<'a> {
+    pub ids: Vec<&'a str>,
+    pub max_messages: usize,
+}
+
+/// Every listed thread with its share, which ignores any selection.
+struct Surveyed {
+    survey: Survey,
+    shares: Shares,
+    fork_failed: bool,
 }
 
 /// Preview: the threads with something to import, each with the counts commit will write.
 pub(super) fn list(cx: &Source<'_>, candidates: Candidates) -> Listing {
-    let mut survey = survey(cx, candidates);
-    let shares = share(&mut survey.missions);
-    let missions = survey.missions.iter().zip(&shares.missions);
-    budget::report_cuts(cx.main.report(), missions);
-    let threads = survey.missions.into_iter().map(|mission| {
-        let mut thread = mission.thread;
-        if !thread.outline.is_empty() {
-            thread.detail = tree_detail(&thread.outline, thread.message_count, &thread);
-        }
-        thread
-    });
-    Listing {
-        threads: threads.collect(),
-        left: survey.left,
-    }
+    let surveyed = Surveyed::read(cx, candidates);
+    let missions = surveyed.survey.missions.iter();
+    budget::report_cuts(cx.main.report(), missions.zip(&surveyed.shares.missions));
+    surveyed.into_listing()
 }
 
-/// Commit: one entry per id, empty for a thread `list` would not show; shares ignore the selection.
+/// One entry per id, empty for a thread `list` would not show.
 pub(super) fn load_all(
     cx: &Source<'_>,
     candidates: Candidates,
-    ids: &[&str],
-    max_messages: usize,
+    selection: &Selection<'_>,
 ) -> Result<Vec<LoadedThreadTurns>, Rejection> {
-    let mut survey = survey(cx, candidates);
-    let shares = share(&mut survey.missions);
-    let index: HashMap<&str, usize> = survey
-        .missions
-        .iter()
-        .enumerate()
-        .map(|(at, mission)| (mission.thread.thread_id.as_str(), at))
-        .collect();
-    let selected = ids.iter().filter_map(|id| index.get(id));
-    let selected = selected.map(|&at| (&survey.missions[at], &shares.missions[at]));
-    budget::report_cuts(cx.main.report(), selected);
+    Surveyed::read(cx, candidates).load(cx, selection)
+}
 
-    let root = TurnShare {
-        turns: max_messages,
-        bytes: MAX_IMPORT_ROOT_BYTES / ids.len().max(1),
-    };
-    let mut loader = Loader::new(cx, shares.turns, root);
-    let loaded = ids
-        .iter()
-        .map(|id| match index.get(id) {
-            Some(&at) => loader.load(&survey.missions[at], &shares.missions[at]),
-            None => Ok(LoadedThreadTurns::default()),
-        })
-        .collect();
-    loader.warn();
-    loaded
+/// Commit: what `list` and `load_all` return, from one survey.
+pub(super) fn list_and_load(
+    cx: &Source<'_>,
+    candidates: Candidates,
+    selection: &Selection<'_>,
+) -> Result<(Listing, Vec<LoadedThreadTurns>), Rejection> {
+    let surveyed = Surveyed::read(cx, candidates);
+    let loaded = surveyed.load(cx, selection)?;
+    Ok((surveyed.into_listing(), loaded))
+}
+
+impl Surveyed {
+    fn read(cx: &Source<'_>, candidates: Candidates) -> Self {
+        let mut survey = survey(cx, candidates);
+        let shares = share(&mut survey.missions);
+        let fork = cx.fork.as_ref();
+        Self {
+            survey,
+            shares,
+            fork_failed: fork.is_some_and(|fork| fork.reader.failed_any()),
+        }
+    }
+
+    fn load(
+        &self,
+        cx: &Source<'_>,
+        selection: &Selection<'_>,
+    ) -> Result<Vec<LoadedThreadTurns>, Rejection> {
+        let Selection { ids, max_messages } = selection;
+        let missions = &self.survey.missions;
+        let index: HashMap<&str, usize> = missions
+            .iter()
+            .enumerate()
+            .map(|(at, mission)| (mission.thread.thread_id.as_str(), at))
+            .collect();
+        let selected = ids.iter().filter_map(|id| index.get(id));
+        let selected = selected.map(|&at| (&missions[at], &self.shares.missions[at]));
+        budget::report_cuts(cx.main.report(), selected);
+
+        let root = TurnShare {
+            turns: *max_messages,
+            bytes: MAX_IMPORT_ROOT_BYTES / ids.len().max(1),
+        };
+        let mut loader = Loader::new(cx, self.shares.turns, root);
+        let loaded = ids
+            .iter()
+            .map(|id| match index.get(id) {
+                Some(&at) => loader.load(&missions[at], &self.shares.missions[at]),
+                None => Ok(LoadedThreadTurns::default()),
+            })
+            .collect();
+        loader.warn();
+        loaded
+    }
+
+    fn into_listing(self) -> Listing {
+        let threads = self.survey.missions.into_iter().map(|mission| {
+            let mut thread = mission.thread;
+            if !thread.outline.is_empty() {
+                thread.detail = tree_detail(&thread.outline, thread.message_count, &thread);
+            }
+            thread
+        });
+        Listing {
+            threads: threads.collect(),
+            left: self.survey.left,
+            fork_failed: self.fork_failed,
+        }
+    }
 }

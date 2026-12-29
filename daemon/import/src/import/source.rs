@@ -23,7 +23,7 @@ use crate::error::{Rejection, invalid, issue, not_found};
 pub use super::snapshots::{
     ImportError, LoadedThreadTurns, MigrationItemMeta, MigrationMcpServer, MigrationMcpTransport,
     MigrationPlan, MigrationPreferences, MigrationProject, MigrationThread, MigrationTurn,
-    load_snapshot_threads_turns,
+    load_snapshot_threads_turns, scan_and_load_snapshot,
 };
 #[allow(unused_imports)]
 pub use super::umcode::{

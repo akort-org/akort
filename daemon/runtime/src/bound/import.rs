@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::path::Path;
 
 use akort_proto::v1;
 use akort_proto::v1::IssueCode;
@@ -80,10 +79,9 @@ pub(crate) async fn admit_commit(
     let path = row.path;
     let state_dir = daemon.state_dir().to_path_buf();
     let admitted = tokio::task::spawn_blocking(move || {
-        let scan = source::scan(kind, &path, &state_dir)?;
-        let thread_turns = source::load_snapshot_threads_turns(
+        let (scan, thread_turns) = source::scan_and_load_snapshot(
             kind,
-            Path::new(&scan.path),
+            &path,
             &state_dir,
             &selected_thread_paths,
             MAX_MIGRATED_THREAD_MESSAGES,

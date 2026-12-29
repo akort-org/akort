@@ -10,7 +10,7 @@ use crate::import::t3::tests::{add_threads, lineage};
 use crate::storage::Tx;
 
 /// A root with nested agents, a plan, findings, todos and PRs, its fork, and a side chat.
-fn full(name: &str) -> Umcode {
+pub(super) fn full(name: &str) -> Umcode {
     let source = Umcode::new(name);
     source.root("r");
     source.message("r", "m1", "user", "build it");

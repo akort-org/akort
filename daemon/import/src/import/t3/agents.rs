@@ -13,7 +13,7 @@ use super::roles::{Role, Roles};
 use super::schema::Schema;
 use super::threads::bounds::{TITLE_BYTES, window_sql};
 use super::threads::sql::{id_columns, payload_text};
-use super::turns::{Message, MessageSource, bounded_turn, message_sources};
+use super::turns::{bounded_turn, newest_messages};
 use crate::error::{Rejection, invalid};
 use crate::import::snapshots::MigrationTurn;
 use crate::import::umcode::LoadedAgent;
@@ -249,52 +249,22 @@ impl Loader<'_> {
         read.ok().flatten().unwrap_or(unread)
     }
 
-    /// The newest messages within the share, from the first table that has any.
     fn messages(&self, thread_id: &str) -> Result<Messages, Rejection> {
-        for source in message_sources(self.schema, self.turn_cap) {
-            let total = source.count(self.main, thread_id)?;
-            if total.rows > 0 {
-                let mut messages = self.newest(&source, thread_id, total.rows)?;
-                messages.more = total.more;
-                return Ok(messages);
-            }
-        }
-        Ok(Messages::default())
-    }
-
-    /// Keeps messages, newest first, until the first one that does not fit in the share.
-    fn newest(
-        &self,
-        source: &MessageSource,
-        thread_id: &str,
-        total: usize,
-    ) -> Result<Messages, Rejection> {
-        let mut out = Messages {
-            total,
-            ..Default::default()
-        };
-        let mut left = self.share.bytes;
-        let mut visited = 0;
-        let mut full = false;
-        source.each_newest(self.main, thread_id, self.share.turns, |message| {
-            match message {
-                _ if full => return,
-                Message::Turn(turn, _) if turn.text.len() > left => {
-                    full = true;
-                    return;
-                }
-                Message::Turn(turn, cut) => {
-                    left -= turn.text.len();
-                    out.turns.push((turn, cut));
-                }
-                Message::Blank => {}
-                Message::Unreadable => out.unreadable += 1,
-            }
-            visited += 1;
-        })?;
-        out.turns.reverse();
-        out.earlier = total.saturating_sub(visited);
-        Ok(out)
+        let newest = newest_messages(
+            self.main,
+            self.schema,
+            thread_id,
+            self.turn_cap,
+            &self.share,
+        )?;
+        Ok(newest.map_or_else(Messages::default, |newest| Messages {
+            total: newest.visited + newest.earlier,
+            turns: newest.turns,
+            earlier: newest.earlier,
+            more: newest.more,
+            shortened: 0,
+            unreadable: newest.unreadable,
+        }))
     }
 
     fn text_turn(

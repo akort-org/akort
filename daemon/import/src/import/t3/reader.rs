@@ -157,6 +157,16 @@ impl Reader<'_> {
         self.collect(&q, args, Access::Content, map)
     }
 
+    /// Feeds rows to `on_row` until it returns false, outside the outline budget: messages only.
+    pub(super) fn content_until(
+        &self,
+        q: Query<'_>,
+        args: &[&dyn ToSql],
+        on_row: impl FnMut(&Row<'_>) -> rusqlite::Result<bool>,
+    ) -> Result<(), ReadError> {
+        self.each(&q, args, Access::Content, on_row)
+    }
+
     /// Like `one`, outside the outline budget: messages, prompts and results only.
     pub(super) fn content_one<T>(
         &self,

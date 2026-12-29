@@ -29,7 +29,7 @@ use std::path::Path;
 
 use rusqlite::{Transaction, TransactionBehavior};
 
-use self::assemble::{Fork, Source, list, load_all};
+use self::assemble::{Fork, Selection, Source, list, list_and_load, load_all};
 use self::fork_db::{ForkDb, open_fork};
 use self::projects::read_projects;
 use self::reader::Reader;
@@ -69,16 +69,32 @@ const CORE_TABLES: [&str; 5] = [
     "orchestration_v2_projection_messages",
 ];
 
+pub(super) struct Scanned {
+    pub plan: MigrationPlan,
+    pub version: String,
+    /// One entry per selected path.
+    pub loaded: BTreeMap<String, LoadedThreadTurns>,
+}
+
+/// Lists every thread and loads the selected ones in one pass over the databases.
 pub(super) fn scan(
     root: &Path,
     is_dir: bool,
     state_dir: &Path,
-) -> Result<(MigrationPlan, String), Rejection> {
+    thread_source_paths: &[String],
+    max_messages_per_thread: usize,
+) -> Result<Scanned, Rejection> {
+    let selection = select(thread_source_paths, max_messages_per_thread);
     let read = read_source(root, is_dir, state_dir, |tx, cx| {
         let version = version(tx, cx.schema)?;
         let raw_projects = read_projects(tx, cx.schema)?;
         let (projects, project_remap, project_source_aliases) = collapse_t3_projects(raw_projects);
-        let listing = list(cx, read_candidates(cx.main, cx.schema, &project_remap)?);
+        let candidates = read_candidates(cx.main, cx.schema, &project_remap)?;
+        let (listing, loaded) = if selection.ids.is_empty() {
+            (list(cx, candidates), Vec::new())
+        } else {
+            list_and_load(cx, candidates, &selection)?
+        };
         let plan = MigrationPlan {
             flavor: SourceKind::T3Code,
             projects,
@@ -89,9 +105,9 @@ pub(super) fn scan(
             project_source_aliases,
             markers: Vec::new(),
         };
-        Ok((plan, listing.left, version))
+        Ok((plan, listing.left, listing.fork_failed, loaded, version))
     })?;
-    let (mut plan, left, version) = read.out;
+    let (mut plan, left, fork_failed, loaded, version) = read.out;
     let opened = read.opened;
     if left > 0 {
         let root = root.to_str().ok_or_else(invalid)?;
@@ -101,14 +117,47 @@ pub(super) fn scan(
             title: format!("{left} or more threads were over an import limit and left out"),
         });
     }
-    if read.fork_unread {
+    // The digest covers this marker, so a role lookup that failed in the load must not add it.
+    if read.fork_unopened || fork_failed {
         plan.markers.push(fork_marker());
     }
 
     if is_dir {
         settings::read_settings(&opened.dir, &mut plan);
     }
-    Ok((plan, version))
+    Ok(Scanned {
+        plan,
+        version,
+        loaded: by_path(thread_source_paths, loaded, read.fork_unread),
+    })
+}
+
+fn select(thread_source_paths: &[String], max_messages: usize) -> Selection<'_> {
+    let ids = thread_source_paths
+        .iter()
+        .map(|path| match path.strip_prefix("thread:") {
+            Some(id) => id,
+            None => path
+                .rsplit_once("#thread:")
+                .map_or(path.as_str(), |(_, id)| id),
+        })
+        .collect();
+    Selection { ids, max_messages }
+}
+
+/// The commit compares the notices with what the preview showed.
+fn by_path(
+    thread_source_paths: &[String],
+    mut loaded: Vec<LoadedThreadTurns>,
+    fork_unread: bool,
+) -> BTreeMap<String, LoadedThreadTurns> {
+    if fork_unread {
+        let snapshots = loaded
+            .iter_mut()
+            .filter_map(|turns| turns.snapshot.as_mut());
+        snapshots.for_each(|snapshot| snapshot.notices.push(fork_marker()));
+    }
+    thread_source_paths.iter().cloned().zip(loaded).collect()
 }
 
 fn fork_marker() -> SkippedMarker {
@@ -122,7 +171,9 @@ fn fork_marker() -> SkippedMarker {
 struct ReadSource<T> {
     opened: OpenedSqlite,
     out: T,
-    /// The fork database exists or may exist, but not all of it could be read.
+    /// The fork database exists or may exist, but could not be opened.
+    fork_unopened: bool,
+    /// Like `fork_unopened`, or a read of it failed.
     fork_unread: bool,
 }
 
@@ -165,9 +216,8 @@ fn read_source<T>(
     if no_state_dir {
         tracing::warn!(reason = "umcode_no_state_dir");
     }
-    let fork_unread = no_state_dir
-        || matches!(fork, ForkDb::Unreadable)
-        || fork_reader.is_some_and(|(reader, _)| reader.failed_any());
+    let fork_unopened = no_state_dir || matches!(fork, ForkDb::Unreadable);
+    let fork_unread = fork_unopened || fork_reader.is_some_and(|(reader, _)| reader.failed_any());
     drop(main);
     drop(tx);
     opened.verify_unchanged()?;
@@ -177,6 +227,7 @@ fn read_source<T>(
     Ok(ReadSource {
         opened,
         out,
+        fork_unopened,
         fork_unread,
     })
 }
@@ -188,28 +239,11 @@ pub(super) fn load_threads_turns(
     thread_source_paths: &[String],
     max_messages_per_thread: usize,
 ) -> Result<BTreeMap<String, LoadedThreadTurns>, Rejection> {
-    let ids: Vec<&str> = thread_source_paths
-        .iter()
-        .map(|path| match path.strip_prefix("thread:") {
-            Some(id) => id,
-            None => path
-                .rsplit_once("#thread:")
-                .map_or(path.as_str(), |(_, id)| id),
-        })
-        .collect();
-    let mut read = read_source(root, is_dir, state_dir, |tx, cx| {
+    let selection = select(thread_source_paths, max_messages_per_thread);
+    let read = read_source(root, is_dir, state_dir, |tx, cx| {
         let (_, project_remap, _) = collapse_t3_projects(read_projects(tx, cx.schema)?);
         let candidates = read_candidates(cx.main, cx.schema, &project_remap)?;
-        load_all(cx, candidates, &ids, max_messages_per_thread)
+        load_all(cx, candidates, &selection)
     })?;
-    if read.fork_unread {
-        // The commit compares this with what the preview showed.
-        let snapshots = read
-            .out
-            .iter_mut()
-            .filter_map(|turns| turns.snapshot.as_mut());
-        snapshots.for_each(|snapshot| snapshot.notices.push(fork_marker()));
-    }
-    let paths = thread_source_paths.iter().cloned();
-    Ok(paths.zip(read.out).collect())
+    Ok(by_path(thread_source_paths, read.out, read.fork_unread))
 }

@@ -9,6 +9,7 @@ use super::super::tests::logs::logged;
 use super::super::tests::{lineage, umcode_db};
 use super::super::turns::load_one_thread;
 use super::*;
+use crate::import::snapshots::LoadedThreadTurns;
 
 /// A JWT cut before its second dot no longer looks like one.
 fn token() -> String {
@@ -76,6 +77,134 @@ fn a_count_is_exact_up_to_the_limit_and_only_a_lower_bound_after_it() {
         assert_eq!(loaded.turns.len(), 3 + usize::from(note.is_some()));
         let last = loaded.turns.last().unwrap();
         assert_eq!((last.role == "system").then_some(last.text.as_str()), note);
+    }
+}
+
+fn add_row(conn: &Connection, at: usize, role: &str, streaming: bool, text: &str) {
+    conn.execute(
+        "INSERT INTO orchestration_v2_projection_messages
+           (message_id, thread_id, role, streaming, created_at, updated_at, payload_json)
+         VALUES ('r' || ?1, 't', ?2, ?3, printf('%06d', ?1), '1', json_object('text', ?4))",
+        (at as i64, role, streaming, text),
+    )
+    .unwrap();
+}
+
+fn root(conn: &Connection, share: &TurnShare) -> (LoadedThreadTurns, String) {
+    let schema = Schema::load(conn).unwrap();
+    logged(|| load_one_thread(&Reader::new(conn), &schema, "t", share).unwrap())
+}
+
+fn texts(loaded: &LoadedThreadTurns) -> Vec<&str> {
+    loaded.turns.iter().map(|turn| turn.text.as_str()).collect()
+}
+
+#[test]
+fn the_earlier_count_is_exact_around_the_turn_limit_and_without_any_turns() {
+    for (count, turns, earlier) in [(2, 3, 0), (3, 3, 0), (4, 3, 1), (5, 3, 2), (4, 0, 4)] {
+        let conn = umcode_db(&[("t", "1", &lineage("t", None, "", ""))]);
+        add_many_messages(&conn, count);
+        let (loaded, log) = root(&conn, &share(turns));
+        assert_eq!(loaded.truncated_earlier, earlier, "{count} of {turns}");
+        assert_eq!(loaded.turns.len(), count.min(turns));
+        assert_eq!(log.contains("umcode_root_messages_capped"), earlier > 0);
+    }
+}
+
+#[test]
+fn a_turn_over_the_byte_share_ends_the_read_even_if_an_older_one_would_fit() {
+    let conn = umcode_db(&[("t", "1", &lineage("t", None, "", ""))]);
+    for (at, text) in [(1, "a"), (2, "too long"), (3, "bb"), (4, "cc")] {
+        add_row(&conn, at, "user", false, text);
+    }
+    let share = TurnShare {
+        turns: 10,
+        bytes: 6,
+    };
+    let (loaded, log) = root(&conn, &share);
+    assert_eq!(texts(&loaded), ["bb", "cc"]);
+    assert_eq!(loaded.truncated_earlier, 2);
+    assert!(log.contains("umcode_root_bytes_capped"), "{log}");
+}
+
+#[test]
+fn hidden_rows_between_messages_take_no_turn_and_only_older_ones_are_counted() {
+    let conn = umcode_db(&[("t", "1", &lineage("t", None, "", ""))]);
+    for (at, role, streaming, text) in [
+        (1, "system", false, "s1"),
+        (2, "user", false, "one"),
+        (3, "system", false, "s2"),
+        (4, "assistant", false, "two"),
+        (5, "assistant", true, "live"),
+        (6, "user", false, "three"),
+        (7, "system", false, "s3"),
+    ] {
+        add_row(&conn, at, role, streaming, text);
+    }
+    let (all, log) = root(&conn, &share(3));
+    assert_eq!(texts(&all), ["one", "two", "three"]);
+    assert_eq!(all.truncated_earlier, 0);
+    assert!(!log.contains("umcode_"), "{log}");
+
+    let (cut, _) = root(&conn, &share(2));
+    assert_eq!(texts(&cut), ["two", "three"]);
+    assert_eq!(cut.truncated_earlier, 2, "\"one\" and the older system row");
+}
+
+#[test]
+fn the_preview_and_the_loader_agree_on_how_many_hidden_rows_are_read() {
+    let old = "INSERT INTO projection_thread_messages
+        (message_id, thread_id, role, text, is_streaming, created_at, updated_at)
+        VALUES ('old', 't', 'user', 'from v1', 0, '1', '1')";
+    for (hidden, oldest, listed, earlier) in [
+        (1_000, None, 0, 0),
+        (1_001, None, 1_001, 1),
+        (1_000, Some("first"), 1_001, 0),
+        (1_001, Some("first"), 1_002, 1),
+    ] {
+        let conn = umcode_db(&[("t", "1", &lineage("t", None, "", ""))]);
+        if let Some(text) = oldest {
+            add_row(&conn, 0, "user", false, text);
+        }
+        for at in 1..=hidden {
+            add_row(&conn, at, "system", false, "x");
+        }
+        assert_eq!(candidates(&conn).0[0].message_count, listed);
+        let (loaded, log) = root(&conn, &share(3));
+        assert_eq!(loaded.truncated_earlier, earlier, "{hidden} {oldest:?}");
+        let read = oldest.filter(|_| hidden == 1_000);
+        assert_eq!(texts(&loaded), Vec::from_iter(read));
+        let spent = "reason=\"umcode_hidden_messages_window\" query=\"messages_v2\" count=1";
+        assert_eq!(log.contains(spent), hidden == 1_001, "{log}");
+
+        conn.execute(old, []).unwrap();
+        let falls_back = listed == 0;
+        assert_eq!(candidates(&conn).0[0].message_count, listed.max(1));
+        let (loaded, _) = root(&conn, &share(3));
+        assert_eq!(texts(&loaded).contains(&"from v1"), falls_back);
+    }
+}
+
+#[test]
+fn the_text_of_a_message_past_the_limit_is_never_loaded_even_when_rows_are_sorted() {
+    let sorted = "DROP INDEX orchestration_v2_projection_messages_thread_created_idx;
+        CREATE INDEX by_thread ON orchestration_v2_projection_messages(thread_id);";
+    for index in ["", sorted] {
+        let conn = umcode_db(&[("t", "1", &lineage("t", None, "", ""))]);
+        conn.execute_batch(index).unwrap();
+        add_row(&conn, 1, "user", false, &"x".repeat(1024 * 1024));
+        add_row(&conn, 2, "assistant", false, "small");
+        add_row(&conn, 3, "user", false, "new");
+        // Loading a longer value than this fails the statement.
+        conn.set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH, 100_000)
+            .unwrap();
+        for (turns, kept) in [(2, vec!["small", "new"]), (0, vec![])] {
+            let (loaded, _) = root(&conn, &share(turns));
+            assert_eq!(texts(&loaded), kept);
+            assert_eq!(loaded.truncated_earlier, 3 - turns);
+        }
+        let schema = Schema::load(&conn).unwrap();
+        assert!(load_one_thread(&Reader::new(&conn), &schema, "t", &share(3)).is_err());
     }
 }
 

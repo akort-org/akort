@@ -342,6 +342,18 @@ fn latest_plan(
          WHERE plan.thread_id = ?1 AND plan.kind = ?2 AND +plan.run_id IS NULL
            AND plan.status = 'active' ORDER BY plan.plan_id DESC",
     );
+    // Without this check a thread that has no such plan would look up a plan for each of its runs.
+    let any = Query {
+        name: "umcode_plan_any",
+        sql: "SELECT 1 FROM orchestration_v2_projection_plans
+              WHERE thread_id = ?1 AND kind = ?2 AND status <> 'superseded' LIMIT 1",
+    };
+    match main.one(any, &[&thread_id, &kind], |_| Ok(())) {
+        Ok(None) => return Ok(None),
+        // Without a thread index the lookup by run may still work; the reader has warned.
+        Ok(Some(())) | Err(ReadError::NoIndex(_)) => {}
+        Err(err) => return Err(err),
+    }
     for (name, sql) in [
         ("umcode_plan_by_run", &by_run),
         ("umcode_plan_without_run", &without_run),
