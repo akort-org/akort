@@ -316,7 +316,7 @@ fn the_total_is_constant_and_the_bar_never_moves_back() {
     let progress = step(&run, 5);
     assert!(run.is_settled());
     assert_eq!(progress.checked_sources(), 4);
-    assert_eq!(progress.failed_labels(), ["T3 Code"]);
+    assert_eq!(progress.failed_labels(), ["T3 Code", "Saved imports"]);
     assert!((progress.fraction() - 1.0).abs() < f32::EPSILON);
     assert!(DiscoveryProgress::default().fraction().abs() < f32::EPSILON);
 }
@@ -350,6 +350,20 @@ fn results_of_an_older_run_are_ignored_but_its_previews_are_waited_for() {
     assert!(run.failed_items.is_empty());
     run.items_settled(1, "a".to_owned(), true);
     assert_eq!(run.saved, Done);
+}
+
+#[test]
+fn an_unreadable_import_of_no_known_source_is_named() {
+    let mut run = DiscoveryRun {
+        local: Done,
+        ..DiscoveryRun::default()
+    };
+    assert!(run.begin_saved_imports());
+    run.saved_imports_listed(0, ["folder".to_owned()].into());
+    run.items_settled(0, "folder".to_owned(), false);
+    run.plan_sources([Done, Done, Done].map(SourcePlan::Finished));
+    assert!(run.is_settled());
+    assert_eq!(run.progress().failed_labels(), ["Saved imports"]);
 }
 
 #[gpui::test]
@@ -403,11 +417,14 @@ fn no_source_is_previewed_while_the_saved_imports_are_unknown(cx: &mut TestAppCo
 
     live.refuse(&[ITEMS]);
     live.scan_finds(cx, found(&[T3Code], &[]), |cx| live.restart(cx));
-    assert_eq!(live.settle(cx).discovery.failed_labels(), ["T3 Code"]);
+    assert_eq!(
+        live.settle(cx).discovery.failed_labels(),
+        ["T3 Code", "Saved imports"]
+    );
     live.scan_finds(cx, found(&[], &[]), |cx| live.restart(cx));
     assert_eq!(
         live.settle(cx).discovery.failed_labels(),
-        ["T3 Code"],
+        ["T3 Code", "Saved imports"],
         "its folder is gone, but its import is not"
     );
     assert_eq!(live.count("t3_code"), 1);

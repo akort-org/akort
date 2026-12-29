@@ -56,7 +56,7 @@ pub struct DiscoveryProgress {
     pub completed_steps: usize,
     pub total_steps: usize,
     pub sources: Vec<DiscoverySource>,
-    /// The saved imports could not be listed; they are a step, not one of `sources`.
+    /// The saved imports, or the items of one, could not be read; they are a step, not one of `sources`.
     pub saved_imports_failed: bool,
 }
 
@@ -216,7 +216,8 @@ impl DiscoveryRun {
             completed_steps: self.steps().filter(|step| step.is_finished()).count(),
             total_steps: TOTAL_STEPS,
             sources,
-            saved_imports_failed: self.saved == DiscoveryStatus::Failed,
+            saved_imports_failed: self.saved == DiscoveryStatus::Failed
+                || !self.failed_items.is_empty(),
         }
     }
 }
