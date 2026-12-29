@@ -78,3 +78,12 @@ impl<F> Deref for OnDaemon<F> {
         &self.fixture
     }
 }
+
+#[test]
+fn the_mesh_of_this_test_binary_defaults_to_the_memory_vault() {
+    let state_dir = std::path::Path::new("/state");
+    assert_eq!(
+        crate::mesh::credentials::default_vault_mode(state_dir),
+        "memory"
+    );
+}

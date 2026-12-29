@@ -309,6 +309,7 @@ dependencies = [
  "akort-daemon-kernel",
  "akort-daemon-lanes",
  "akort-daemon-mcp",
+ "akort-daemon-mesh",
  "akort-daemon-mission",
  "akort-daemon-plan-engine",
  "akort-daemon-routing",
@@ -568,6 +569,49 @@ dependencies = [
 ]
 
 [[package]]
+name = "akort-daemon-mesh"
+version = "0.1.0"
+dependencies = [
+ "akort-daemon-containment",
+ "akort-daemon-kernel",
+ "akort-daemon-lanes",
+ "akort-daemon-mission",
+ "akort-mesh",
+ "akort-proto",
+ "akort-rpc",
+ "base64 0.22.1",
+ "bytes",
+ "chrono",
+ "ed25519-dalek",
+ "hex",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "parking_lot",
+ "prost",
+ "prost-types",
+ "rand 0.9.5",
+ "rusqlite",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "subtle",
+ "tokio",
+ "tokio-rustls",
+ "tokio-stream",
+ "tonic",
+ "tower",
+ "tracing",
+ "uuid",
+ "webpki-roots 1.0.12",
+ "windows-sys 0.61.2",
+ "x25519-dalek",
+ "zeroize",
+]
+
+[[package]]
 name = "akort-daemon-mission"
 version = "0.1.0"
 dependencies = [
@@ -676,7 +720,7 @@ dependencies = [
  "akort-daemon-containment",
  "akort-daemon-import",
  "akort-daemon-kernel",
- "akort-daemon-lanes",
+ "akort-daemon-mesh",
  "akort-daemon-mission",
  "akort-daemon-plan-engine",
  "akort-daemon-routing",
@@ -685,7 +729,6 @@ dependencies = [
  "akort-mesh",
  "akort-proto",
  "akort-rpc",
- "base64 0.22.1",
  "bytes",
  "chrono",
  "ed25519-dalek",
@@ -696,14 +739,12 @@ dependencies = [
  "hyper-util",
  "parking_lot",
  "prost",
- "prost-types",
  "rand 0.9.5",
  "rusqlite",
  "rustls",
  "serde",
  "serde_json",
  "sha2 0.11.3",
- "subtle",
  "tokio",
  "tokio-rustls",
  "tokio-stream",
@@ -712,9 +753,6 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
- "webpki-roots 1.0.12",
- "windows-sys 0.61.2",
- "x25519-dalek",
  "zeroize",
 ]
 

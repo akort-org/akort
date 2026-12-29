@@ -10,7 +10,6 @@ pub mod fixture;
 mod host;
 #[doc(hidden)]
 pub mod internal;
-pub mod mesh;
 pub mod mesh_rpc;
 pub mod plan_engine;
 #[doc(hidden)]
@@ -28,8 +27,8 @@ use akort_daemon_containment::{containment, process};
 #[cfg(any(test, feature = "test-support"))]
 use akort_daemon_kernel::test_support;
 use akort_daemon_kernel::{
-    clock, error, event_scope, failpoint_async, file_lock, identity, ledger, paging, session,
-    staging, state, storage, telemetry, transcript,
+    clock, error, event_scope, failpoint_async, file_lock, identity, paging, session, staging,
+    state, storage, telemetry, transcript,
 };
 #[cfg(test)]
 use akort_daemon_kernel::{tokens, transcript_work};
@@ -41,6 +40,11 @@ pub use akort_daemon_authz::authz::ActorKind;
 pub use akort_daemon_kernel::{Io, error::DaemonError, state::DaemonState};
 pub use akort_proto::v1;
 pub use daemon::{Actor, AkortDaemon, Command, DaemonConfig, PeerTransport};
+
+/// The mesh crate, under the path that this crate and its users name.
+pub mod mesh {
+    pub use akort_daemon_mesh::*;
+}
 
 /// The test [`mesh::lane_process::test_launcher`] re-enters this crate's test binary through.
 #[cfg(test)]

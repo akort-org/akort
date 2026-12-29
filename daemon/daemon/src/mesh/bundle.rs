@@ -6,6 +6,6 @@ pub use akort_daemon_lanes::mesh::bundle::{
     answer_negotiation, capture_wip, check_claims, check_digest, chunks, create_bundle,
     dispatch_in_ref, file_sha256, sign_manifest, stage_present_tip, verify_manifest,
 };
-pub use akort_daemon_runtime::mesh::bundle::{
+pub use akort_daemon_mesh::bundle::{
     collect_staged_attempts, negotiate_bundle_refs, stream_git_bundle,
 };
