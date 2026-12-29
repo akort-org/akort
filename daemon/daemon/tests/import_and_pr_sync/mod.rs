@@ -6,3 +6,4 @@ mod pr_rpcs;
 mod pr_sync;
 mod red_first;
 mod umcode_round_trip;
+mod umcode_continuation;
