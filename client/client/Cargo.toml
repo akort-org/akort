@@ -21,6 +21,8 @@ akort-client-shadow.workspace = true
 akort-proto.workspace = true
 
 [dev-dependencies]
+akort-accounts.workspace = true
+akort-chat-ux.workspace = true
 akort-daemon.workspace = true
 akort-mesh.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

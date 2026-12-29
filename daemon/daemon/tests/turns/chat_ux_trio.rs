@@ -454,7 +454,7 @@ async fn restart_active_with_fresh_context_stamps_marker_watermark_and_safe_rest
     // Fresh context clear is deferred until SafeRestart owns the next turn.
     assert!(!pending);
     assert_eq!(wm, None);
-    let is_clear = |i: &&v1::TranscriptItem| matches!(&i.body, Some(v1::transcript_item::Body::Marker(m)) if akort_proto::is_context_cleared_marker(m));
+    let is_clear = |i: &&v1::TranscriptItem| matches!(&i.body, Some(v1::transcript_item::Body::Marker(m)) if akort_chat_ux::is_context_cleared_marker(m));
     assert!(items.iter().find(is_clear).is_none());
     assert!(
         items

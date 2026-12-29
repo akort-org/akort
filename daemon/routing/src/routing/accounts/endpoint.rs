@@ -1,6 +1,6 @@
 //! The route endpoint an account is reached at: a `--route-endpoint` flag, else the address of an owner-added keyless local endpoint.
 
-use akort_proto::endpoint_uri::local_v1_uri;
+use akort_accounts::endpoint_uri::local_v1_uri;
 use rusqlite::Connection;
 
 use super::{AccountError, AccountSource, Binding, NewAccount, get, is_managed_source, list};

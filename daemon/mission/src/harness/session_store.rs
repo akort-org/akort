@@ -2449,7 +2449,7 @@ fn replay_message(
                 _ => segment.text.clone(),
             };
             let text = if role == ReplayRole::Owner && !item.citations.is_empty() {
-                let block = akort_proto::format_citations_block(&item.citations);
+                let block = akort_chat_ux::format_citations_block(&item.citations);
                 if text.trim().is_empty() {
                     block
                 } else {

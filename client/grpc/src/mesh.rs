@@ -528,7 +528,7 @@ async fn recover_rotation(
         }))
         .await
         .map_err(|_| MeshError::SpkiPinMismatch)?;
-    let pins = v1::environment_service_client::EnvironmentServiceClient::new(channel)
+    let pins = akort_rpc::v1::environment_service_client::EnvironmentServiceClient::new(channel)
         .get_host_pins(v1::GetHostPinsRequest::default())
         .await
         .ok()
@@ -1989,11 +1989,12 @@ mod tests {
 
         let mut errors = Vec::new();
         for _ in 0..3 {
-            let status =
-                v1::environment_service_client::EnvironmentServiceClient::new(channel.clone())
-                    .get_host_pins(v1::GetHostPinsRequest::default())
-                    .await
-                    .unwrap_err();
+            let status = akort_rpc::v1::environment_service_client::EnvironmentServiceClient::new(
+                channel.clone(),
+            )
+            .get_host_pins(v1::GetHostPinsRequest::default())
+            .await
+            .unwrap_err();
             errors.push(status_error(status));
         }
         assert!(errors.contains(&ClientError::SpkiPinMismatch), "{errors:?}");
@@ -2273,9 +2274,11 @@ mod tests {
             if link.current().unwrap().0 != first {
                 break;
             }
-            let _ = v1::environment_service_client::EnvironmentServiceClient::new(channel.clone())
-                .get_host_pins(v1::GetHostPinsRequest::default())
-                .await;
+            let _ = akort_rpc::v1::environment_service_client::EnvironmentServiceClient::new(
+                channel.clone(),
+            )
+            .get_host_pins(v1::GetHostPinsRequest::default())
+            .await;
         }
         let (second, _) = link.current().unwrap();
         assert_ne!(second, first, "tonic reconnected and the link moved on");
@@ -2453,7 +2456,7 @@ mod tests {
     struct Deltas(usize);
 
     #[tonic::async_trait]
-    impl v1::event_stream_service_server::EventStreamService for Deltas {
+    impl akort_rpc::v1::event_stream_service_server::EventStreamService for Deltas {
         type SyncEventsStream =
             tokio_stream::wrappers::ReceiverStream<Result<v1::ServerFrame, tonic::Status>>;
 
@@ -2497,11 +2500,12 @@ mod tests {
         const DELTAS: usize = 9;
         let (_fake, channel, _link) = deltas_over_coord(DELTAS).await;
         let (_outbound, rx) = mpsc::channel::<v1::ClientFrame>(1);
-        let mut inbound = v1::event_stream_service_client::EventStreamServiceClient::new(channel)
-            .sync_events(tokio_stream::wrappers::ReceiverStream::new(rx))
-            .await
-            .expect("stream opens")
-            .into_inner();
+        let mut inbound =
+            akort_rpc::v1::event_stream_service_client::EventStreamServiceClient::new(channel)
+                .sync_events(tokio_stream::wrappers::ReceiverStream::new(rx))
+                .await
+                .expect("stream opens")
+                .into_inner();
         for cursor in 1..=DELTAS as u64 {
             let frame = tokio::time::timeout(Duration::from_secs(10), inbound.message())
                 .await
@@ -2523,8 +2527,9 @@ mod tests {
         let (fake, channel, link) = deltas_over_coord(1).await;
         let transport =
             crate::GrpcTransport::from_channel(channel.clone(), "coord+test".into(), None, link);
-        let mut client =
-            v1::event_stream_service_client::EventStreamServiceClient::new(channel.clone());
+        let mut client = akort_rpc::v1::event_stream_service_client::EventStreamServiceClient::new(
+            channel.clone(),
+        );
         let (_outbound, rx) = mpsc::channel::<v1::ClientFrame>(1);
         let mut inbound = client
             .sync_events(tokio_stream::wrappers::ReceiverStream::new(rx))
@@ -2654,7 +2659,9 @@ mod tests {
             );
             tonic::transport::Server::builder()
                 .add_service(
-                    v1::event_stream_service_server::EventStreamServiceServer::new(Deltas(deltas)),
+                    akort_rpc::v1::event_stream_service_server::EventStreamServiceServer::new(
+                        Deltas(deltas),
+                    ),
                 )
                 .serve_with_incoming(incoming)
                 .await
@@ -2690,7 +2697,8 @@ mod tests {
         let (fake, channel, link) = deltas_over_coord_with(1, keepalive).await;
         let (_, first) = fake.next_ik().await;
         assert_eq!(link.handshake_hash(), Some(first.handshake_hash.0));
-        let mut client = v1::event_stream_service_client::EventStreamServiceClient::new(channel);
+        let mut client =
+            akort_rpc::v1::event_stream_service_client::EventStreamServiceClient::new(channel);
         let (_outbound, rx) = mpsc::channel::<v1::ClientFrame>(1);
         let mut inbound = client
             .sync_events(tokio_stream::wrappers::ReceiverStream::new(rx))

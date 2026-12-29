@@ -1,5 +1,5 @@
-use akort_proto::upstream_identity::IdentityStrength::{self, Account, ApiKey, Token};
-use akort_proto::upstream_identity::{is_derived_identity, is_placeholder_identity};
+use akort_accounts::upstream_identity::IdentityStrength::{self, Account, ApiKey, Token};
+use akort_accounts::upstream_identity::{is_derived_identity, is_placeholder_identity};
 use base64::Engine as _;
 use base64::engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD};
 

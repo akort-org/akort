@@ -3,8 +3,10 @@
 
 use std::path::{Path, PathBuf};
 
+use akort_accounts::upstream_identity::{
+    IdentityStrength, UpstreamIdentity, is_placeholder_identity,
+};
 use akort_daemon_kernel::login_files::LoginConflict;
-use akort_proto::upstream_identity::{IdentityStrength, UpstreamIdentity, is_placeholder_identity};
 use rusqlite::Connection;
 use tokio::sync::OwnedMutexGuard;
 

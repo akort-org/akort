@@ -1,7 +1,7 @@
 use std::path::Path;
 use std::time::Duration;
 
-use akort_proto::desktop_state::{BACKGROUND_FILE, quit_after};
+use akort_host_fs::desktop_state::{BACKGROUND_FILE, quit_after};
 use akort_proto::v1::{self, desktop_event::Event};
 use tokio::time::timeout;
 use tokio_stream::StreamExt;

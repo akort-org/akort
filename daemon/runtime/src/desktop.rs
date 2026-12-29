@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use akort_proto::v1;
 use akort_proto::v1::desktop_event::Event;
-use akort_proto::v1::desktop_service_server::DesktopService;
+use akort_rpc::v1::desktop_service_server::DesktopService;
 use parking_lot::Mutex;
 use tokio::sync::Notify;
 use tokio::time::Instant;

@@ -1,8 +1,8 @@
 use std::sync::mpsc;
 use std::time::Duration;
 
-use akort_proto::v1::mission_service_server::MissionService;
-use akort_proto::v1::plan_service_server::PlanService;
+use akort_rpc::v1::mission_service_server::MissionService;
+use akort_rpc::v1::plan_service_server::PlanService;
 use tokio::sync::oneshot;
 use tonic::{Code, Request};
 

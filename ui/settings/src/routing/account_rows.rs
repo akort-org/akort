@@ -1,6 +1,6 @@
 //! Account rows: quota bars, cooldown and labels built from the snapshot.
 
-use akort_proto::upstream_identity::{is_derived_identity, is_placeholder_identity};
+use akort_accounts::upstream_identity::{is_derived_identity, is_placeholder_identity};
 
 use super::*;
 

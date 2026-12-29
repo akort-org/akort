@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use akort_proto::chat_ux::resolve_regenerated_title;
+use akort_chat_ux::resolve_regenerated_title;
 use akort_proto::v1;
 
 use crate::daemon::{Actor, AkortDaemon, SettledHook};
@@ -63,12 +63,12 @@ pub(crate) async fn admit_regenerate_mission_title(
         .generate(prompts)
         .await
         .map(|raw| {
-            akort_proto::sanitize_mission_title(
+            akort_chat_ux::sanitize_mission_title(
                 &raw,
-                akort_proto::MAX_GENERATED_MISSION_TITLE_CHARS,
+                akort_chat_ux::MAX_GENERATED_MISSION_TITLE_CHARS,
             )
         })
-        .filter(|title| !title.is_empty() && !akort_proto::is_placeholder_title(title));
+        .filter(|title| !title.is_empty() && !akort_chat_ux::is_placeholder_title(title));
     Ok(AdmittedRegenerate {
         candidate,
         observed_max_ordinal: max_ordinal,
@@ -110,7 +110,7 @@ pub(crate) fn recover_pending_auto_titles(daemon: &Arc<AkortDaemon>) {
                 let pending = mmeta.auto_title_pending.as_ref()?;
                 let mission = state.get::<v1::Mission>(mission_id)?;
                 if mission.title_locked_by_user
-                    || !akort_proto::is_placeholder_title(&mission.title)
+                    || !akort_chat_ux::is_placeholder_title(&mission.title)
                 {
                     return None;
                 }
@@ -164,15 +164,15 @@ async fn run_auto_title(daemon: Arc<AkortDaemon>, mission_id: String, pending: P
         .generate(vec![pending.prompt.clone()])
         .await
         .map(|raw| {
-            akort_proto::sanitize_mission_title(
+            akort_chat_ux::sanitize_mission_title(
                 &raw,
-                akort_proto::MAX_GENERATED_MISSION_TITLE_CHARS,
+                akort_chat_ux::MAX_GENERATED_MISSION_TITLE_CHARS,
             )
         })
-        .filter(|title| !title.is_empty() && !akort_proto::is_placeholder_title(title))
+        .filter(|title| !title.is_empty() && !akort_chat_ux::is_placeholder_title(title))
         .or_else(|| {
             let fallback = resolve_regenerated_title(&[pending.prompt.as_str()], "");
-            (!fallback.is_empty() && !akort_proto::is_placeholder_title(&fallback))
+            (!fallback.is_empty() && !akort_chat_ux::is_placeholder_title(&fallback))
                 .then_some(fallback)
         });
     let _ = daemon

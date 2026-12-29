@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 
-use akort_proto::onboarding::{RecencyBucket, WorkspaceSourceKind};
+use akort_host_fs::discovery::{RecencyBucket, WorkspaceSourceKind};
 
 use super::detect::{
     DetectedLocalRepo, detect_local_git_repos_in_roots, detect_local_sources_under,

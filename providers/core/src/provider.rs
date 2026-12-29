@@ -5,6 +5,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use akort_accounts::upstream_identity::UpstreamIdentity;
 use akort_daemon_containment::containment::ContainmentPolicy;
 use akort_daemon_containment::process::ProcessHost;
 use akort_daemon_kernel::Io;
@@ -17,7 +18,6 @@ use akort_daemon_kernel::provider_catalog::{
 };
 use akort_daemon_kernel::session::{PoolError, SessionBinding, SessionKey};
 use akort_daemon_kernel::state::AccountEndpoint;
-use akort_proto::upstream_identity::UpstreamIdentity;
 
 use crate::pool::{RuntimeAdapter, TerminateOutcome, TurnObserver};
 use crate::shim::McpBridge;

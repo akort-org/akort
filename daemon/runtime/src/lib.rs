@@ -136,21 +136,21 @@ pub fn router_with(
     mut builder: tonic::transport::Server,
     daemon: Arc<AkortDaemon>,
 ) -> tonic::transport::server::Router {
-    use v1::artifact_service_server::ArtifactServiceServer;
-    use v1::browser_service_server::BrowserServiceServer;
-    use v1::desktop_service_server::DesktopServiceServer;
-    use v1::docs_service_server::DocsServiceServer;
-    use v1::environment_service_server::EnvironmentServiceServer;
-    use v1::event_stream_service_server::EventStreamServiceServer;
-    use v1::mission_service_server::MissionServiceServer;
-    use v1::plan_service_server::PlanServiceServer;
-    use v1::pr_service_server::PrServiceServer;
-    use v1::project_service_server::ProjectServiceServer;
-    use v1::routing_service_server::RoutingServiceServer;
-    use v1::schedule_service_server::ScheduleServiceServer;
-    use v1::search_service_server::SearchServiceServer;
-    use v1::tree_service_server::TreeServiceServer;
-    use v1::update_service_server::UpdateServiceServer;
+    use akort_rpc::v1::artifact_service_server::ArtifactServiceServer;
+    use akort_rpc::v1::browser_service_server::BrowserServiceServer;
+    use akort_rpc::v1::desktop_service_server::DesktopServiceServer;
+    use akort_rpc::v1::docs_service_server::DocsServiceServer;
+    use akort_rpc::v1::environment_service_server::EnvironmentServiceServer;
+    use akort_rpc::v1::event_stream_service_server::EventStreamServiceServer;
+    use akort_rpc::v1::mission_service_server::MissionServiceServer;
+    use akort_rpc::v1::plan_service_server::PlanServiceServer;
+    use akort_rpc::v1::pr_service_server::PrServiceServer;
+    use akort_rpc::v1::project_service_server::ProjectServiceServer;
+    use akort_rpc::v1::routing_service_server::RoutingServiceServer;
+    use akort_rpc::v1::schedule_service_server::ScheduleServiceServer;
+    use akort_rpc::v1::search_service_server::SearchServiceServer;
+    use akort_rpc::v1::tree_service_server::TreeServiceServer;
+    use akort_rpc::v1::update_service_server::UpdateServiceServer;
 
     let service = Arc::new(server::AkortService::new(daemon));
     let mesh = mesh_router(service.clone());
@@ -182,6 +182,6 @@ pub fn router_with(
 /// `PeerMeshService` over the shared handler; served on every listener, gated per call by S3 policy.
 pub fn mesh_router(
     service: Arc<server::AkortService>,
-) -> v1::peer_mesh_service_server::PeerMeshServiceServer<server::AkortService> {
-    v1::peer_mesh_service_server::PeerMeshServiceServer::from_arc(service)
+) -> akort_rpc::v1::peer_mesh_service_server::PeerMeshServiceServer<server::AkortService> {
+    akort_rpc::v1::peer_mesh_service_server::PeerMeshServiceServer::from_arc(service)
 }

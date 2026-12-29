@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
-use akort_proto::onboarding::{DiscoveredWorkspace, normalize_workspace_key};
+use akort_host_fs::discovery::{DiscoveredWorkspace, normalize_workspace_key};
 use gpui::{App, Context};
 
 use crate::v1;

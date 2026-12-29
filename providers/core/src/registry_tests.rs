@@ -1,5 +1,6 @@
 use std::path::Path;
 
+use akort_accounts::upstream_identity::UpstreamIdentity;
 use akort_daemon_containment::process::{Liveness, ProcessHost};
 use akort_daemon_kernel::Io;
 use akort_daemon_kernel::login_files::{
@@ -8,7 +9,6 @@ use akort_daemon_kernel::login_files::{
 };
 use akort_daemon_kernel::provider_catalog::{EndpointRules, ProviderBadge, ProviderMeta};
 use akort_daemon_kernel::session::{PoolError, SessionBinding, SessionKey, SessionLaunch};
-use akort_proto::upstream_identity::UpstreamIdentity;
 use akort_proto::v1::CapabilitySupport;
 
 use super::*;

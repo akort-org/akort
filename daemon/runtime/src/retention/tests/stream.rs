@@ -2,8 +2,8 @@ use std::collections::BTreeMap;
 
 use akort_proto::v1::client_frame::Frame as ClientFrame;
 use akort_proto::v1::event::Change;
-use akort_proto::v1::mission_service_server::MissionService;
 use akort_proto::v1::server_frame::Frame;
+use akort_rpc::v1::mission_service_server::MissionService;
 use tokio::sync::mpsc;
 use tokio_stream::{Stream, StreamExt};
 use tonic::metadata::MetadataValue;

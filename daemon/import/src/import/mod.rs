@@ -130,8 +130,8 @@ pub fn classify_workspace(root: &str, state_dir: &Path) -> WorkspaceClassificati
         );
         return WorkspaceClassification::Imported;
     }
-    let target = match akort_proto::worktree::inspect_git_checkout(path) {
-        Ok(akort_proto::worktree::GitCheckoutKind::LinkedWorktree {
+    let target = match akort_host_fs::worktree::inspect_git_checkout(path) {
+        Ok(akort_host_fs::worktree::GitCheckoutKind::LinkedWorktree {
             main_repo_root: Some(main),
         }) => {
             tracing::debug!(
@@ -142,10 +142,10 @@ pub fn classify_workspace(root: &str, state_dir: &Path) -> WorkspaceClassificati
             main
         }
         Ok(
-            akort_proto::worktree::GitCheckoutKind::LinkedWorktree {
+            akort_host_fs::worktree::GitCheckoutKind::LinkedWorktree {
                 main_repo_root: None,
             }
-            | akort_proto::worktree::GitCheckoutKind::DanglingLinkedWorktree,
+            | akort_host_fs::worktree::GitCheckoutKind::DanglingLinkedWorktree,
         ) => {
             tracing::debug!(
                 root,
@@ -154,8 +154,8 @@ pub fn classify_workspace(root: &str, state_dir: &Path) -> WorkspaceClassificati
             return WorkspaceClassification::Imported;
         }
         Ok(
-            akort_proto::worktree::GitCheckoutKind::None
-            | akort_proto::worktree::GitCheckoutKind::Standalone,
+            akort_host_fs::worktree::GitCheckoutKind::None
+            | akort_host_fs::worktree::GitCheckoutKind::Standalone,
         ) => root.to_owned(),
         Err(err) => {
             tracing::warn!(
@@ -381,8 +381,8 @@ fn workspace_roots_match(a: &str, b: &str) -> bool {
         return true;
     }
     if let (Some(na), Some(nb)) = (
-        akort_proto::onboarding::normalize_workspace_key(a),
-        akort_proto::onboarding::normalize_workspace_key(b),
+        akort_host_fs::discovery::normalize_workspace_key(a),
+        akort_host_fs::discovery::normalize_workspace_key(b),
     ) && na == nb
     {
         return true;
@@ -403,7 +403,7 @@ fn find_existing_project_for_root(
             .unwrap_or_else(|| tx.make_ref(PROJECTS, &project_id, 1));
         return Ok(Some((project_id, project_ref)));
     }
-    if let Some(norm) = akort_proto::onboarding::normalize_workspace_key(root)
+    if let Some(norm) = akort_host_fs::discovery::normalize_workspace_key(root)
         && norm != root
         && let Some(project_id) = project_bound_to(tx.sql(), &norm)?
         && let Some(project) = tx.get::<v1::Project>(&project_id)
@@ -461,13 +461,13 @@ fn rooted_plan_project_root<'a>(plan: &'a MigrationPlan, canonical_path: &str) -
 fn project_display_name(proj: &source::MigrationProject) -> String {
     let trimmed = proj.title.trim();
     if !trimmed.is_empty()
-        && !akort_proto::onboarding::is_raw_project_key_title(trimmed, Some(&proj.project_key))
+        && !akort_host_fs::discovery::is_raw_project_key_title(trimmed, Some(&proj.project_key))
     {
         return proj.title.clone();
     }
     proj.workspace_root
         .as_deref()
-        .and_then(akort_proto::worktree::workspace_basename)
+        .and_then(akort_host_fs::worktree::workspace_basename)
         .map(str::to_owned)
         .unwrap_or_else(|| snapshots::UNTITLED_PROJECT_TITLE.to_owned())
 }
@@ -2004,7 +2004,7 @@ fn create_project(
     binding_kind: &str,
 ) -> Result<(v1::Ref, Vec<v1::Ref>), Rejection> {
     let id = crate::projects::next_project_id(tx);
-    let name = akort_proto::worktree::workspace_basename(path)
+    let name = akort_host_fs::worktree::workspace_basename(path)
         .unwrap_or(path)
         .to_owned();
     let project_ref = tx.make_ref(PROJECTS, &id, 1);

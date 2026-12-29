@@ -155,6 +155,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "akort-accounts"
+version = "0.1.0"
+dependencies = [
+ "akort-proto",
+ "base64 0.22.1",
+ "chrono",
+ "http",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "uuid",
+]
+
+[[package]]
 name = "akort-browser-host"
 version = "0.1.0"
 dependencies = [
@@ -167,9 +181,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "akort-chat-ux"
+version = "0.1.0"
+dependencies = [
+ "akort-proto",
+]
+
+[[package]]
 name = "akort-client"
 version = "0.1.0"
 dependencies = [
+ "akort-accounts",
+ "akort-chat-ux",
  "akort-client-core",
  "akort-client-grpc",
  "akort-client-shadow",
@@ -191,8 +214,11 @@ dependencies = [
 name = "akort-client-core"
 version = "0.1.0"
 dependencies = [
+ "akort-accounts",
+ "akort-chat-ux",
  "akort-mesh",
  "akort-proto",
+ "akort-rpc",
  "ed25519-dalek",
  "parking_lot",
  "prost",
@@ -214,6 +240,7 @@ dependencies = [
  "akort-client-shadow",
  "akort-mesh",
  "akort-proto",
+ "akort-rpc",
  "base64 0.22.1",
  "chrono",
  "ed25519-dalek",
@@ -244,6 +271,8 @@ dependencies = [
 name = "akort-client-shadow"
 version = "0.1.0"
 dependencies = [
+ "akort-accounts",
+ "akort-chat-ux",
  "akort-client-core",
  "akort-daemon",
  "akort-mesh",
@@ -270,6 +299,8 @@ dependencies = [
 name = "akort-daemon"
 version = "0.1.0"
 dependencies = [
+ "akort-accounts",
+ "akort-chat-ux",
  "akort-client",
  "akort-daemon-authz",
  "akort-daemon-containment",
@@ -284,9 +315,11 @@ dependencies = [
  "akort-daemon-supervisor",
  "akort-daemon-updater",
  "akort-daemon-workspace",
+ "akort-host-fs",
  "akort-mesh",
  "akort-proto",
  "akort-providers",
+ "akort-rpc",
  "akort-shim",
  "akort-test-alloc",
  "akort-tray",
@@ -389,6 +422,7 @@ dependencies = [
  "akort-daemon-authz",
  "akort-daemon-kernel",
  "akort-daemon-workspace",
+ "akort-host-fs",
  "akort-proto",
  "chrono",
  "hex",
@@ -469,6 +503,7 @@ dependencies = [
  "akort-daemon-workspace",
  "akort-proto",
  "akort-provider-types",
+ "akort-rpc",
  "axum",
  "bytes",
  "hex",
@@ -498,6 +533,8 @@ dependencies = [
 name = "akort-daemon-mission"
 version = "0.1.0"
 dependencies = [
+ "akort-accounts",
+ "akort-chat-ux",
  "akort-daemon-authz",
  "akort-daemon-containment",
  "akort-daemon-kernel",
@@ -562,6 +599,7 @@ dependencies = [
 name = "akort-daemon-routing"
 version = "0.1.0"
 dependencies = [
+ "akort-accounts",
  "akort-daemon-authz",
  "akort-daemon-containment",
  "akort-daemon-kernel",
@@ -594,6 +632,8 @@ dependencies = [
 name = "akort-daemon-runtime"
 version = "0.1.0"
 dependencies = [
+ "akort-accounts",
+ "akort-chat-ux",
  "akort-client",
  "akort-daemon-authz",
  "akort-daemon-containment",
@@ -607,6 +647,7 @@ dependencies = [
  "akort-daemon-workspace",
  "akort-mesh",
  "akort-proto",
+ "akort-rpc",
  "base64 0.22.1",
  "bytes",
  "chrono",
@@ -644,6 +685,7 @@ dependencies = [
 name = "akort-daemon-supervisor"
 version = "0.1.0"
 dependencies = [
+ "akort-accounts",
  "akort-daemon-authz",
  "akort-daemon-containment",
  "akort-daemon-import",
@@ -664,6 +706,7 @@ dependencies = [
  "akort-provider-opencode",
  "akort-provider-types",
  "akort-providers",
+ "akort-rpc",
  "axum",
  "base64 0.22.1",
  "chrono",
@@ -750,7 +793,7 @@ version = "0.1.0"
 dependencies = [
  "akort-client",
  "akort-gpui",
- "akort-proto",
+ "akort-host-fs",
  "akort-ui-session",
  "gpui",
  "gpui_platform",
@@ -786,6 +829,8 @@ dependencies = [
 name = "akort-gpui"
 version = "0.1.0"
 dependencies = [
+ "akort-accounts",
+ "akort-chat-ux",
  "akort-client",
  "akort-client-core",
  "akort-proto",
@@ -806,6 +851,18 @@ dependencies = [
  "tokio-stream",
  "tracing",
  "uuid",
+]
+
+[[package]]
+name = "akort-host-fs"
+version = "0.1.0"
+dependencies = [
+ "akort-proto",
+ "rustix",
+ "sha2 0.11.3",
+ "thiserror 2.0.21",
+ "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -873,27 +930,19 @@ dependencies = [
 name = "akort-proto"
 version = "0.1.0"
 dependencies = [
- "base64 0.22.1",
  "chrono",
- "http",
  "prost",
+ "prost-build",
  "prost-types",
- "rustix",
- "serde",
- "serde_json",
- "sha2 0.11.3",
  "thiserror 2.0.21",
- "tonic",
- "tonic-prost",
- "tonic-prost-build",
  "uuid",
- "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "akort-provider-antigravity"
 version = "0.1.0"
 dependencies = [
+ "akort-accounts",
  "akort-daemon-containment",
  "akort-daemon-kernel",
  "akort-daemon-routing",
@@ -918,6 +967,7 @@ dependencies = [
 name = "akort-provider-claude"
 version = "0.1.0"
 dependencies = [
+ "akort-accounts",
  "akort-daemon-authz",
  "akort-daemon-containment",
  "akort-daemon-kernel",
@@ -940,6 +990,7 @@ dependencies = [
 name = "akort-provider-codex"
 version = "0.1.0"
 dependencies = [
+ "akort-accounts",
  "akort-daemon-authz",
  "akort-daemon-containment",
  "akort-daemon-kernel",
@@ -964,6 +1015,7 @@ dependencies = [
 name = "akort-provider-local-v1"
 version = "0.1.0"
 dependencies = [
+ "akort-accounts",
  "akort-daemon-containment",
  "akort-daemon-kernel",
  "akort-proto",
@@ -989,6 +1041,7 @@ dependencies = [
 name = "akort-provider-opencode"
 version = "0.1.0"
 dependencies = [
+ "akort-accounts",
  "akort-daemon-authz",
  "akort-daemon-containment",
  "akort-daemon-kernel",
@@ -1031,6 +1084,7 @@ dependencies = [
 name = "akort-providers"
 version = "0.1.0"
 dependencies = [
+ "akort-accounts",
  "akort-daemon-authz",
  "akort-daemon-containment",
  "akort-daemon-kernel",
@@ -1050,6 +1104,18 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+]
+
+[[package]]
+name = "akort-rpc"
+version = "0.1.0"
+dependencies = [
+ "akort-proto",
+ "prost",
+ "prost-types",
+ "tonic",
+ "tonic-prost",
+ "tonic-prost-build",
 ]
 
 [[package]]
@@ -1092,6 +1158,7 @@ dependencies = [
 name = "akort-ui-chat"
 version = "0.1.0"
 dependencies = [
+ "akort-chat-ux",
  "akort-client",
  "akort-proto",
  "akort-ui-design",
@@ -1145,8 +1212,10 @@ dependencies = [
 name = "akort-ui-onboarding"
 version = "0.1.0"
 dependencies = [
+ "akort-accounts",
  "akort-client",
  "akort-client-core",
+ "akort-host-fs",
  "akort-proto",
  "akort-ui-kit",
  "akort-ui-session",
@@ -1179,8 +1248,11 @@ dependencies = [
 name = "akort-ui-session"
 version = "0.1.0"
 dependencies = [
+ "akort-accounts",
+ "akort-chat-ux",
  "akort-client",
  "akort-client-core",
+ "akort-host-fs",
  "akort-proto",
  "akort-ui-kit",
  "chrono",
@@ -1197,6 +1269,7 @@ dependencies = [
 name = "akort-ui-settings"
 version = "0.1.0"
 dependencies = [
+ "akort-accounts",
  "akort-client",
  "akort-proto",
  "akort-ui-kit",

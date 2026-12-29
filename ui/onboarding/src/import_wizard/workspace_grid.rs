@@ -1,4 +1,4 @@
-use akort_proto::onboarding::{DiscoveredWorkspace, RecencyBucket};
+use akort_host_fs::discovery::{DiscoveredWorkspace, RecencyBucket};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, ClickEvent, Context, Div, FontWeight, InteractiveElement, IntoElement,

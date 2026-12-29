@@ -2,11 +2,11 @@
 
 use std::path::Path;
 
+use akort_accounts::upstream_identity::UpstreamIdentity;
 use akort_daemon_kernel::login_files::{
     CandidateFolder, LoginConflict, LoginFile, LoginFiles, LoginLayout, SideFile, UncopyableTrace,
 };
 use akort_daemon_kernel::login_shape::{LoginShape, NestedShape};
-use akort_proto::upstream_identity::UpstreamIdentity;
 use akort_providers::provider::{AuthImport, IdentityExtractor};
 
 use crate::identity::login_keys;

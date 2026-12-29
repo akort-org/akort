@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use akort_proto::account_name::NamedAccount;
+use akort_accounts::account_name::NamedAccount;
 use tokio::sync::oneshot;
 use zeroize::Zeroizing;
 

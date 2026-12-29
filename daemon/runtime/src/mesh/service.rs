@@ -3,7 +3,7 @@
 use std::pin::Pin;
 use std::sync::Arc;
 
-use akort_proto::v1::peer_mesh_service_server::PeerMeshService;
+use akort_rpc::v1::peer_mesh_service_server::PeerMeshService;
 use tokio_stream::Stream;
 use tonic::{Request, Response, Status, Streaming};
 

@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use akort_proto::account_name::named_account;
+use akort_accounts::account_name::named_account;
 use prost::Message;
 
 use super::wave4_plan::{StoredLaneWitness, StoredPairingCode, StoredScope, StoredWaveMeta};

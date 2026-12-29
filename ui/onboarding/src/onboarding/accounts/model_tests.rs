@@ -1,6 +1,6 @@
 use super::super::provider::tests::{demo_five, listing};
 use super::*;
-use akort_proto::upstream_identity::{IdentityStrength, UpstreamIdentity};
+use akort_accounts::upstream_identity::{IdentityStrength, UpstreamIdentity};
 use akort_ui_session::session::{AccountCopy, found_row_id};
 
 pub(in super::super) fn login(provider: &str, key: &str) -> DetectedLogin {

@@ -19,6 +19,7 @@ test-support = []
 akort-daemon-authz.workspace = true
 akort-daemon-kernel.workspace = true
 akort-daemon-workspace.workspace = true
+akort-host-fs.workspace = true
 akort-proto.workspace = true
 chrono.workspace = true
 hex.workspace = true

@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use akort_proto::v1::desktop_service_client::DesktopServiceClient;
+use akort_rpc::v1::desktop_service_client::DesktopServiceClient;
 
 use crate::{BackendMode, ClientError, GrpcTransport, v1};
 

@@ -11,6 +11,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+akort-accounts.workspace = true
 akort-daemon-containment.workspace = true
 akort-daemon-kernel.workspace = true
 akort-proto.workspace = true

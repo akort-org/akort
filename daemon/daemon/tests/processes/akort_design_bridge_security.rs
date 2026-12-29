@@ -11,9 +11,9 @@ use akort_daemon::design::akd_bridge::AkortDesignBridgeConfig;
 use akort_daemon::design::engine::{parse_design, render_png};
 use akort_daemon::fixture::ids;
 use akort_daemon::server::AkortService;
-use akort_daemon::v1::artifact_service_server::ArtifactService;
 use akort_daemon::v1::render_design_preview_request::Source;
 use akort_daemon::{AkortDaemon, DaemonConfig, v1};
+use akort_rpc::v1::artifact_service_server::ArtifactService;
 use tokio_stream::StreamExt;
 use tonic::Code;
 

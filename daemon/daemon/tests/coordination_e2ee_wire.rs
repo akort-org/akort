@@ -35,12 +35,12 @@ use akort_daemon::mesh::{
 };
 use akort_daemon::v1;
 use akort_daemon::v1::client_frame::Frame as Out;
-use akort_daemon::v1::environment_service_client::EnvironmentServiceClient;
 use akort_daemon::v1::server_frame::Frame as In;
 use akort_daemon::{Actor, AkortDaemon, DaemonConfig, PeerTransport};
 use akort_mesh::tunnel::{
     DeliveryCursor, SignalKind, TunnelClient, TunnelConfig, TunnelError, TunnelEvent,
 };
+use akort_rpc::v1::environment_service_client::EnvironmentServiceClient;
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE_NO_PAD};
 use parking_lot::Mutex;

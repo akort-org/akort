@@ -2,8 +2,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use akort_accounts::account_name::account_home_path;
 use akort_proto::ConversionError;
-use akort_proto::account_name::account_home_path;
 
 use super::providers::{self, ACCOUNTS_ROOT};
 use super::world::{World, bump, ts};

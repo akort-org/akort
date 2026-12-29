@@ -446,7 +446,8 @@ fn cached_claude_manifest_with_legacy_posix_windows_key_reconciles_to_canonical_
     let tmp = TempDir::new("claude-legacy-win-key");
     let state_dir = tmp.state_dir();
     let win_cwd = r"C:\Users\dev\horizonmc";
-    let legacy_key = akort_proto::worktree::legacy_posix_cwd_project_key(win_cwd).expect("legacy");
+    let legacy_key =
+        akort_host_fs::worktree::legacy_posix_cwd_project_key(win_cwd).expect("legacy");
     let (canon_key, canon_title) = snapshots::project_key_from_cwd(win_cwd);
     assert_eq!(canon_title, "horizonmc");
     assert_ne!(legacy_key, canon_key);

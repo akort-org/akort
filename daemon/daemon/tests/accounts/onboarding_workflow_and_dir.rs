@@ -9,8 +9,8 @@ use akort_daemon::harness::workspace::{
 };
 use akort_daemon::mission::control::{applicable_stages, mission_interaction_mode};
 use akort_daemon::server::AkortService;
-use akort_daemon::v1::mission_service_server::MissionService;
 use akort_daemon::{AkortDaemon, v1};
+use akort_rpc::v1::mission_service_server::MissionService;
 
 use crate::common::*;
 

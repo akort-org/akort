@@ -7,7 +7,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use akort_proto::account_name::{NamedAccount, named_account};
+use akort_accounts::account_name::{NamedAccount, named_account};
 use rusqlite::{Connection, params};
 use tokio::sync::OwnedMutexGuard;
 

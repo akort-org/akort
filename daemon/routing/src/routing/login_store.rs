@@ -13,8 +13,8 @@ mod write;
 
 use std::path::{Path, PathBuf};
 
+use akort_accounts::upstream_identity::UpstreamIdentity;
 use akort_daemon_kernel::login_files::{LoginConflict, LoginFiles, LoginLayout, SidePlace};
-use akort_proto::upstream_identity::UpstreamIdentity;
 
 use super::accounts::AccountError;
 #[cfg(unix)]

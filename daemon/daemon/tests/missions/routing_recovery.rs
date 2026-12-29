@@ -838,7 +838,7 @@ async fn delayed_turn_boundary_from_an_earlier_turn_or_pin_cannot_settle_the_cur
     use akort_daemon::Io;
     use akort_daemon::remote::{ToolCall, ToolExecutor, ToolOutcome};
     use akort_daemon::server::AkortService;
-    use akort_daemon::v1::tree_service_server::TreeService;
+    use akort_rpc::v1::tree_service_server::TreeService;
 
     #[derive(Default)]
     struct CountingExecutor(AtomicUsize);

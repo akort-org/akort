@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 
 use super::fs::canonical_or_norm;
 use super::{GitCheckoutKind, ResolvedWorkspace, inspect_git_checkout, is_standalone_git_repo_dir};
-use crate::onboarding::normalize_workspace_key;
+use crate::discovery::normalize_workspace_key;
 
 const STANDARD_REPO_DIRS: [&str; 4] = ["projects", "code", "dev", "src"];
 
@@ -47,7 +47,8 @@ impl RepoMatch {
 }
 
 pub fn workspace_basename(path: &str) -> Option<&str> {
-    let stripped = crate::strip_windows_verbatim_drive(path.trim()).trim_end_matches(['/', '\\']);
+    let stripped =
+        akort_proto::strip_windows_verbatim_drive(path.trim()).trim_end_matches(['/', '\\']);
     if stripped.is_empty() {
         return None;
     }

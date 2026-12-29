@@ -9,10 +9,10 @@ use std::sync::Arc;
 
 use akort_daemon::harness::providers::account_port;
 use akort_daemon::server::AkortService;
-use akort_daemon::v1::mission_service_server::MissionService;
 use akort_daemon::{AkortDaemon, v1};
 #[cfg(unix)]
 use akort_daemon_routing::routing::login_store::{stage_login, write_login};
+use akort_rpc::v1::mission_service_server::MissionService;
 
 use crate::common::*;
 

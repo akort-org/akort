@@ -2,7 +2,7 @@ use super::*;
 
 #[tokio::test]
 async fn completed_set_watcher_remove_remains_replayable_across_restart() {
-    use akort_proto::v1::tree_service_server::TreeService;
+    use akort_rpc::v1::tree_service_server::TreeService;
     use tonic::metadata::MetadataValue;
 
     let dir = TempDir::new("watcher-remove-replay");

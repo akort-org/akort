@@ -20,7 +20,7 @@ fn count_markers(s: &DesktopSession, tid: &str) -> usize {
         .values()
         .filter(|i| {
             i.thread_id == tid
-                && matches!(i.body.as_ref(), Some(v1::transcript_item::Body::Marker(n)) if akort_proto::is_context_cleared_marker(n))
+                && matches!(i.body.as_ref(), Some(v1::transcript_item::Body::Marker(n)) if akort_chat_ux::is_context_cleared_marker(n))
         })
         .count()
 }
@@ -274,7 +274,7 @@ fn slash_clear_parsing_popup_and_context_cleared_marker(cx: &mut TestAppContext)
             .find_map(|i| match i.body.as_ref() {
                 Some(v1::transcript_item::Body::Marker(n))
                     if i.thread_id == THREAD_COORDINATOR
-                        && akort_proto::is_context_cleared_marker(n) =>
+                        && akort_chat_ux::is_context_cleared_marker(n) =>
                 {
                     Some(n)
                 }
@@ -284,7 +284,7 @@ fn slash_clear_parsing_popup_and_context_cleared_marker(cx: &mut TestAppContext)
         assert!(
             marker
                 .marker_id
-                .starts_with(akort_proto::CONTEXT_CLEARED_MARKER_PREFIX)
+                .starts_with(akort_chat_ux::CONTEXT_CLEARED_MARKER_PREFIX)
         );
         let _ = delivery::render_context_cleared_divider(marker);
     });

@@ -2,7 +2,7 @@
 
 //! How the name typed for a new account becomes its label, id and home; shared by the host and the UI preview.
 
-use crate::onboarding::{
+use crate::account_slug::{
     MAX_ACCOUNT_SLUG_LEN, provider_account_id, slug_body, validate_account_slug,
 };
 

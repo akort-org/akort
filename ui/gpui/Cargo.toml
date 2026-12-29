@@ -10,8 +10,9 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+akort-accounts.workspace = true
+akort-chat-ux.workspace = true
 akort-client.workspace = true
-akort-proto.workspace = true
 akort-ui-chat.workspace = true
 akort-ui-design.workspace = true
 akort-ui-docs.workspace = true
@@ -28,6 +29,7 @@ tracing.workspace = true
 [dev-dependencies]
 akort-client = { workspace = true, features = ["test-support"] }
 akort-client-core.workspace = true
+akort-proto.workspace = true
 akort-ui-chat = { workspace = true, features = ["test-support"] }
 akort-ui-kit = { workspace = true, features = ["test-support"] }
 akort-ui-plan = { workspace = true, features = ["test-support"] }

@@ -36,7 +36,7 @@ fn cite(id: &str, quote: &str, comment: &str) -> v1::MessageCitation {
 fn is_cleared_marker(item: &v1::TranscriptItem) -> bool {
     matches!(
         &item.body,
-        Some(v1::transcript_item::Body::Marker(m)) if akort_proto::is_context_cleared_marker(m)
+        Some(v1::transcript_item::Body::Marker(m)) if akort_chat_ux::is_context_cleared_marker(m)
     )
 }
 
@@ -348,7 +348,7 @@ async fn auto_title_rename_and_regenerate_sync_cleanly() {
         "Also implement OAuth token rotation across regions"
     );
     assert!(
-        after.title.chars().count() <= akort_proto::MAX_GENERATED_MISSION_TITLE_CHARS
+        after.title.chars().count() <= akort_chat_ux::MAX_GENERATED_MISSION_TITLE_CHARS
             && !after.title.contains('\n')
     );
 
@@ -372,7 +372,10 @@ async fn auto_title_rename_and_regenerate_sync_cleanly() {
         &create_mission_raw(&store, "", Some("!!!")).await,
         v1::IssueCode::InvalidArgument,
     );
-    for invalid in ["---", &"a".repeat(akort_proto::MAX_MISSION_TITLE_BYTES + 1)] {
+    for invalid in [
+        "---",
+        &"a".repeat(akort_chat_ux::MAX_MISSION_TITLE_BYTES + 1),
+    ] {
         assert!(matches!(
             store.rename_mission(&norm_mid, invalid, None).await,
             Err(ClientError::InvalidArgument(_))
@@ -396,7 +399,7 @@ async fn auto_title_rename_and_regenerate_sync_cleanly() {
     })
     .await;
     assert!(
-        m.title.chars().count() <= akort_proto::MAX_GENERATED_MISSION_TITLE_CHARS
+        m.title.chars().count() <= akort_chat_ux::MAX_GENERATED_MISSION_TITLE_CHARS
             && !m.title.contains('\n')
     );
 }

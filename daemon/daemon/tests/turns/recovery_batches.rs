@@ -4,7 +4,7 @@ use akort_daemon::scheduler::{ErrorOutcome, Reaction};
 use akort_daemon::server::AkortService;
 use akort_daemon::v1;
 use akort_daemon::v1::RecoveryOutcomeStatus as S;
-use akort_daemon::v1::tree_service_server::TreeService;
+use akort_rpc::v1::tree_service_server::TreeService;
 use common::*;
 
 fn statuses(response: &v1::ResumeAllResponse) -> Vec<(String, S)> {

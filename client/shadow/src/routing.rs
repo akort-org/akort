@@ -1,4 +1,4 @@
-use akort_proto::account_health_admits;
+use akort_accounts::account_health_admits;
 use prost::Message;
 
 use super::world::{AccountRec, FallbackState, PendingRouteSwitch, World, bump, ref_id, ts};

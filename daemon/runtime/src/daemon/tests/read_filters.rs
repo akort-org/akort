@@ -2,8 +2,8 @@ use super::*;
 
 #[tokio::test]
 async fn fail_closed_reads_filter_leases_waiters_artifacts_and_chunks() {
-    use akort_proto::v1::environment_service_server::EnvironmentService;
-    use akort_proto::v1::mission_service_server::MissionService;
+    use akort_rpc::v1::environment_service_server::EnvironmentService;
+    use akort_rpc::v1::mission_service_server::MissionService;
     use tonic::metadata::MetadataValue;
 
     let dir = TempDir::new("fail-closed-reads");

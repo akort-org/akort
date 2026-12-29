@@ -1056,7 +1056,7 @@ fn fenced_request(mission_id: &str) -> v1::ListBlockersRequest {
 
 #[tokio::test]
 async fn uncertain_fenced_intent_is_listed_as_a_mission_blocker_across_restarts() {
-    use akort_daemon::v1::mission_service_server::MissionService;
+    use akort_rpc::v1::mission_service_server::MissionService;
     let dir = TestDir::new("gates-fenced");
     let daemon = open_seeded(&dir, clock());
     fence_send(&daemon, ids::AGENT_MAP_VIEW, "send:fenced-1").await;
@@ -1083,7 +1083,7 @@ async fn uncertain_fenced_intent_is_listed_as_a_mission_blocker_across_restarts(
 
 #[tokio::test]
 async fn mission_fenced_blockers_deny_a_caller_from_another_mission() {
-    use akort_daemon::v1::mission_service_server::MissionService;
+    use akort_rpc::v1::mission_service_server::MissionService;
     let dir = TestDir::new("gates-fenced-denied");
     let daemon = open_seeded(&dir, clock());
     fence_send(&daemon, ids::AGENT_MAP_VIEW, "send:fenced-2").await;

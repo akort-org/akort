@@ -4,9 +4,9 @@ use std::collections::HashSet;
 use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 use std::sync::Arc;
 
+use akort_accounts::account_name::{NamedAccount, named_account};
+use akort_accounts::upstream_identity::{IdentityStrength, UpstreamIdentity};
 use akort_client::{account_provider, v1};
-use akort_proto::account_name::{NamedAccount, named_account};
-use akort_proto::upstream_identity::{IdentityStrength, UpstreamIdentity};
 use akort_ui_session::session::found_row_id;
 
 pub(super) const DEFAULT_NAME: &str = "Personal";

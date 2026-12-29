@@ -22,8 +22,8 @@ use akort_daemon::mesh::{
 };
 use akort_daemon::server::AkortService;
 use akort_daemon::v1;
-use akort_daemon::v1::peer_mesh_service_server::PeerMeshService;
 use akort_daemon::{AkortDaemon, DaemonConfig, Io};
+use akort_rpc::v1::peer_mesh_service_server::PeerMeshService;
 use common::mesh::{FakeTokenEndpoint, MemoryVault};
 use common::{TestDir, clock, owner_request};
 use ed25519_dalek::SigningKey;

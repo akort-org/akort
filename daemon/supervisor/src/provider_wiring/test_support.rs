@@ -2,6 +2,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use akort_accounts::upstream_identity::UpstreamIdentity;
 use akort_daemon_kernel::Io;
 use akort_daemon_kernel::login_files::{
     CandidateFolder, LocalLoginCommand, LoginConflict, LoginFiles, LoginLayout, LoginStyle,
@@ -10,7 +11,6 @@ use akort_daemon_kernel::login_files::{
 use akort_daemon_kernel::provider_catalog::{
     AdapterFamily, HomeContract, ProviderBadge, ProviderMeta,
 };
-use akort_proto::upstream_identity::UpstreamIdentity;
 use akort_proto::v1::CapabilitySupport;
 use akort_providers::pool::{
     FakeAdapter, PoolError, RuntimeAdapter, RuntimeClass, SessionBinding, SessionKey,

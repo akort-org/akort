@@ -12,7 +12,7 @@ workspace = true
 [dependencies]
 akort-gpui.workspace = true
 akort-client.workspace = true
-akort-proto.workspace = true
+akort-host-fs.workspace = true
 gpui.workspace = true
 gpui_platform.workspace = true
 tokio.workspace = true

@@ -1,6 +1,6 @@
 //! The daemon's checks on an account source's address and on what an update may change.
 
-use akort_proto::endpoint_uri::local_v1_uri;
+use akort_accounts::endpoint_uri::local_v1_uri;
 
 use crate::v1::AccountSourceKind::{Cliproxy, Custom};
 use crate::{Rejection, issue, v1};

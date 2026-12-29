@@ -11,10 +11,10 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+akort-accounts.workspace = true
 akort-daemon-authz.workspace = true
 akort-daemon-containment.workspace = true
 akort-daemon-kernel.workspace = true
-akort-proto.workspace = true
 akort-provider-types.workspace = true
 bytes.workspace = true
 chrono.workspace = true
@@ -33,4 +33,5 @@ akort-shim.workspace = true
 rustix.workspace = true
 
 [dev-dependencies]
+akort-proto.workspace = true
 tracing-subscriber.workspace = true

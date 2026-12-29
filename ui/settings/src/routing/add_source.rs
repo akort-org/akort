@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use akort_proto::account_name::{NamedAccount, account_home_path, named_account};
+use akort_accounts::account_name::{NamedAccount, account_home_path, named_account};
 
 use super::*;
 use crate::settings::needs_subscription;

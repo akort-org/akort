@@ -15,6 +15,8 @@ workspace = true
 test-support = []
 
 [dependencies]
+akort-accounts.workspace = true
+akort-chat-ux.workspace = true
 akort-proto.workspace = true
 akort-mesh.workspace = true
 tonic.workspace = true
@@ -28,3 +30,6 @@ tracing.workspace = true
 zeroize.workspace = true
 rand.workspace = true
 ed25519-dalek.workspace = true
+
+[dev-dependencies]
+akort-rpc.workspace = true

@@ -1,8 +1,8 @@
 //! What the buttons of Step 01 do.
 
+use akort_accounts::account_name::NamedAccount;
+use akort_accounts::upstream_identity::IdentityStrength;
 use akort_client::v1;
-use akort_proto::account_name::NamedAccount;
-use akort_proto::upstream_identity::IdentityStrength;
 use gpui::{Context, Focusable as _};
 
 use akort_ui_session::session::{

@@ -10,7 +10,7 @@ use std::os::fd::OwnedFd;
 use std::path::{Component, Path, PathBuf};
 
 use super::WorktreeIoError;
-use crate::onboarding::normalize_workspace_key;
+use crate::discovery::normalize_workspace_key;
 
 pub(super) enum OpenErr {
     NotFound,
@@ -341,7 +341,7 @@ impl DirHandle {
     }
 
     pub(super) fn open_relative_dir(&self, raw_target: &str) -> Result<Self, OpenErr> {
-        let target = crate::strip_windows_verbatim_drive(raw_target.trim());
+        let target = akort_proto::strip_windows_verbatim_drive(raw_target.trim());
         if target.is_empty() || target.chars().any(char::is_control) {
             return Err(OpenErr::Io(WorktreeIoError::InvalidMetadata));
         }

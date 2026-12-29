@@ -350,7 +350,7 @@ pub fn render_slash_command_popup(
 
 pub fn render_context_cleared_divider(notice: &v1::MarkerNotice) -> Div {
     let label = if notice.label.trim().is_empty() {
-        akort_proto::CONTEXT_CLEARED_MARKER_LABEL
+        akort_chat_ux::CONTEXT_CLEARED_MARKER_LABEL
     } else {
         notice.label.trim()
     };

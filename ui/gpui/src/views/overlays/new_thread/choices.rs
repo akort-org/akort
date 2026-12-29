@@ -1,7 +1,7 @@
 //! Worktree, environment and route choices offered by the new-thread popover.
 
 use crate::v1;
-use akort_proto::{account_health_admits, default_model_rank};
+use akort_accounts::{account_health_admits, default_model_rank};
 use akort_ui_session::session::{DesktopSession, resolve_agent_route_view};
 
 #[derive(Clone, Debug, PartialEq, Eq)]

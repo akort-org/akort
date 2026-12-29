@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use akort_proto::account_name::NamedAccount;
+use akort_accounts::account_name::NamedAccount;
 use gpui::Context;
 
 use super::paste_code::{Failure, Stage, takes_pasted_code};

@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 
-use akort_proto::upstream_identity::LoginKeys;
+use akort_accounts::upstream_identity::LoginKeys;
 use serde::Deserialize;
 use serde::de::IgnoredAny;
 use uuid::Uuid;

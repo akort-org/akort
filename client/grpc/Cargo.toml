@@ -15,6 +15,7 @@ akort-client-core.workspace = true
 akort-client-shadow.workspace = true
 akort-proto.workspace = true
 akort-mesh.workspace = true
+akort-rpc.workspace = true
 tonic.workspace = true
 prost.workspace = true
 sha2.workspace = true

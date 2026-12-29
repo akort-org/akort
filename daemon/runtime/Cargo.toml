@@ -18,6 +18,8 @@ mesh-test-hooks = ["akort-daemon-kernel/mesh-test-hooks", "akort-daemon-lanes/me
 test-support = ["akort-daemon-kernel/test-support", "akort-daemon-mission/test-support", "akort-daemon-plan-engine/test-support"]
 
 [dependencies]
+akort-accounts.workspace = true
+akort-chat-ux.workspace = true
 akort-daemon-authz.workspace = true
 akort-daemon-containment.workspace = true
 akort-daemon-import.workspace = true
@@ -30,6 +32,7 @@ akort-daemon-updater.workspace = true
 akort-daemon-workspace.workspace = true
 akort-mesh.workspace = true
 akort-proto.workspace = true
+akort-rpc.workspace = true
 base64.workspace = true
 bytes.workspace = true
 chrono.workspace = true

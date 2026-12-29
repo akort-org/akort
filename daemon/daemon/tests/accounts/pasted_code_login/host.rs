@@ -6,15 +6,15 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use akort_accounts::account_name::named_account;
 use akort_daemon::harness::providers::{
     AccountPort, AntigravityProvider, KeyringIsolation, ProviderRegistry, ProviderSettings,
 };
 use akort_daemon::routing::accounts::{
     self, LocalLoginCommand, LocalLoginConfig, LocalLoginOutcome,
 };
-use akort_daemon::v1::environment_service_client::EnvironmentServiceClient;
 use akort_daemon::{Actor, AkortDaemon, DaemonConfig, v1};
-use akort_proto::account_name::named_account;
+use akort_rpc::v1::environment_service_client::EnvironmentServiceClient;
 use tonic::service::interceptor::InterceptedService;
 use tonic::transport::Channel;
 use tonic::{Code, Status};

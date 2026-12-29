@@ -1,10 +1,10 @@
 use std::collections::{HashMap, HashSet};
 
-use akort_proto::onboarding::{
+use akort_host_fs::discovery::{
     DiscoveredWorkspace, RecencyBucket, WorkspaceCandidate, WorkspaceSourceKind,
     is_raw_project_key_title, merge_and_deduplicate_workspaces, normalize_workspace_key,
 };
-use akort_proto::worktree::{
+use akort_host_fs::worktree::{
     ResolvedWorkspace, collect_known_workspace_roots, resolve_workspace_path, workspace_basename,
 };
 use gpui::{App, Context};

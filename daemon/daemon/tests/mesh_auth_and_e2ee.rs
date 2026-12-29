@@ -28,10 +28,10 @@ use akort_mesh::canon::{self, JoinerKind};
 use akort_mesh::noise::{self, StaticKeypair};
 use akort_mesh::pake::{self, PakeError, PakeKeys, Role, Spake2};
 use akort_mesh::tls::{self, ClockMs, LeafIdentity, RotationPolicy, SpkiPolicy};
-use akort_proto::v1::environment_service_client::EnvironmentServiceClient;
-use akort_proto::v1::event_stream_service_client::EventStreamServiceClient;
-use akort_proto::v1::mission_service_client::MissionServiceClient;
-use akort_proto::v1::peer_mesh_service_client::PeerMeshServiceClient;
+use akort_rpc::v1::environment_service_client::EnvironmentServiceClient;
+use akort_rpc::v1::event_stream_service_client::EventStreamServiceClient;
+use akort_rpc::v1::mission_service_client::MissionServiceClient;
+use akort_rpc::v1::peer_mesh_service_client::PeerMeshServiceClient;
 use common::TestDir;
 use ed25519_dalek::SigningKey;
 use hyper_util::rt::TokioIo;
@@ -755,7 +755,7 @@ impl Node {
 #[tokio::test]
 async fn pairing_over_uds_loopback_in_process_or_plaintext_is_refused_with_channel_binding_required()
  {
-    use akort_proto::v1::environment_service_server::EnvironmentService;
+    use akort_rpc::v1::environment_service_server::EnvironmentService;
     let b = Node::open(ENV_B, wall_now_ms()).await;
     let offer_id = offer(&b, &[]).await.qr.expect("qr").offer_id;
     let start = || v1::PairStartRequest {
@@ -1985,8 +1985,8 @@ fn uds_request<T>(body: T, device: &str, credential: &str) -> Request<T> {
 #[tokio::test]
 async fn local_agent_and_legacy_device_authz_is_unchanged() {
     use akort_daemon::fixture::ids;
-    use akort_proto::v1::mission_service_server::MissionService;
-    use akort_proto::v1::peer_mesh_service_server::PeerMeshService;
+    use akort_rpc::v1::mission_service_server::MissionService;
+    use akort_rpc::v1::peer_mesh_service_server::PeerMeshService;
     let dir = TestDir::new("t11-legacy");
     let daemon = common::open_seeded(&dir, common::clock());
     let service = AkortService::new(daemon.clone());

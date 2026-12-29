@@ -1,6 +1,6 @@
 //! The demo host's provider list and login scan; the texts equal each provider crate's `META`.
 
-use akort_proto::upstream_identity::{IdentityStrength, LoginKeys};
+use akort_accounts::upstream_identity::{IdentityStrength, LoginKeys};
 
 use crate::v1::CapabilitySupport::{self, Partial as P, Supported as S, Unavailable as U};
 use crate::world::World;
@@ -371,7 +371,7 @@ fn wire_strength(strength: IdentityStrength) -> v1::LoginKeyStrength {
 mod tests {
     use std::collections::BTreeSet;
 
-    use akort_proto::upstream_identity::is_derived_identity;
+    use akort_accounts::upstream_identity::is_derived_identity;
 
     use super::*;
     use crate::ShadowBackend;

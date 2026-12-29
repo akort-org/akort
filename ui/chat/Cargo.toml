@@ -15,6 +15,7 @@ workspace = true
 test-support = ["akort-ui-session/test-support"]
 
 [dependencies]
+akort-chat-ux.workspace = true
 akort-client.workspace = true
 akort-proto.workspace = true
 akort-ui-design.workspace = true

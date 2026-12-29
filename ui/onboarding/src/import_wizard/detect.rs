@@ -4,10 +4,9 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use akort_proto::{
-    onboarding::normalize_workspace_key, strip_windows_verbatim_drive,
-    worktree::is_linked_git_worktree_dir,
-};
+use akort_host_fs::discovery::normalize_workspace_key;
+use akort_host_fs::worktree::is_linked_git_worktree_dir;
+use akort_proto::strip_windows_verbatim_drive;
 
 use super::model::ImportSourceKind;
 pub use akort_ui_kit::format::shorten_home_path;

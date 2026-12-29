@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::common::{issue_code, meta, phase, scope, target, until, within};
+use akort_accounts::account_name::{account_home_path, named_account};
 use akort_client::{
     AkortClient, AkortStore, BackendMode, ClientError, Collection, GrpcAuth, InterestSpec,
     NamedLoginOutcome, StoreSnapshot, connect_with_auth, named_login_outcome, v1,
@@ -15,7 +16,6 @@ use akort_daemon::routing::accounts::{
     self, LocalLoginCommand, LocalLoginConfig, LocalLoginOutcome,
 };
 use akort_daemon::{AkortDaemon, DaemonConfig};
-use akort_proto::account_name::{account_home_path, named_account};
 use tokio::sync::oneshot;
 
 struct Live {

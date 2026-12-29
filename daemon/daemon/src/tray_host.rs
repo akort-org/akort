@@ -12,7 +12,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use akort_daemon_runtime::desktop::DesktopHub;
-use akort_proto::desktop_state::{QUIT_FILE, read_keep_running};
+use akort_host_fs::desktop_state::{QUIT_FILE, read_keep_running};
 use akort_proto::v1::DesktopTrayState;
 use akort_tray::{TrayActions, TrayCommand, TrayPort, TrayState, TrayView};
 use tokio::sync::{mpsc, watch};

@@ -421,14 +421,15 @@ async fn unauthenticated_grpc_is_rejected_and_actor_authorized_read_and_submit_s
         .connect()
         .await
         .expect("connect");
-    let mut missions = v1::mission_service_client::MissionServiceClient::new(channel.clone());
+    let mut missions =
+        akort_rpc::v1::mission_service_client::MissionServiceClient::new(channel.clone());
     let unary = missions
         .list_missions(v1::ListMissionsRequest::default())
         .await
         .expect_err("unauthenticated loopback call");
     assert_eq!(unary.code(), tonic::Code::Unauthenticated);
     let (_tx, rx) = tokio::sync::mpsc::channel::<v1::ClientFrame>(1);
-    let stream = v1::event_stream_service_client::EventStreamServiceClient::new(channel)
+    let stream = akort_rpc::v1::event_stream_service_client::EventStreamServiceClient::new(channel)
         .sync_events(tokio_stream::wrappers::ReceiverStream::new(rx))
         .await
         .expect_err("unauthenticated loopback stream");
@@ -457,7 +458,7 @@ async fn unauthenticated_grpc_is_rejected_and_actor_authorized_read_and_submit_s
         }))
         .await
         .expect("connect uds");
-    let mut missions = v1::mission_service_client::MissionServiceClient::new(uds);
+    let mut missions = akort_rpc::v1::mission_service_client::MissionServiceClient::new(uds);
     assert_eq!(
         missions
             .list_missions(v1::ListMissionsRequest::default())

@@ -65,6 +65,7 @@ akort-daemon-runtime.workspace = true
 akort-daemon-supervisor.workspace = true
 akort-daemon-updater.workspace = true
 akort-daemon-workspace.workspace = true
+akort-host-fs.workspace = true
 akort-mesh.workspace = true
 akort-proto.workspace = true
 akort-providers.workspace = true
@@ -83,9 +84,12 @@ zeroize.workspace = true
 rustix.workspace = true
 
 [dev-dependencies]
+akort-accounts.workspace = true
+akort-chat-ux.workspace = true
 # These features also keep tests off the OS keyring.
 akort-daemon-runtime = { workspace = true, features = ["mesh-test-hooks", "test-support"] }
 akort-client.workspace = true
+akort-rpc.workspace = true
 akort-test-alloc.workspace = true
 axum.workspace = true
 bytes.workspace = true

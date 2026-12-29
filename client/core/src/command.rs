@@ -1,4 +1,4 @@
-use akort_proto::account_name::named_account;
+use akort_accounts::account_name::named_account;
 use prost::Message;
 
 use crate::ClientError;
@@ -1235,19 +1235,19 @@ impl Command {
             meta,
             title: title.into(),
         };
-        akort_proto::validate_rename_mission_request(&request)?;
+        akort_chat_ux::validate_rename_mission_request(&request)?;
         Ok(Self::RenameMission(request))
     }
 
     pub fn regenerate_mission_title(meta: Option<v1::CommandMeta>) -> Result<Self, ClientError> {
         let request = v1::RegenerateMissionTitleRequest { meta };
-        akort_proto::validate_regenerate_mission_title_request(&request)?;
+        akort_chat_ux::validate_regenerate_mission_title_request(&request)?;
         Ok(Self::RegenerateMissionTitle(request))
     }
 
     pub fn clear_context(meta: Option<v1::CommandMeta>) -> Result<Self, ClientError> {
         let request = v1::ClearContextRequest { meta };
-        akort_proto::validate_clear_context_request(&request)?;
+        akort_chat_ux::validate_clear_context_request(&request)?;
         Ok(Self::ClearContext(request))
     }
 

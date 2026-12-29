@@ -7,8 +7,8 @@ mod tests;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
+use akort_accounts::upstream_identity::{UpstreamIdentity, is_derived_identity};
 use akort_daemon_kernel::login_files::{CandidateFolder, LoginLayout, UncopyableTrace};
-use akort_proto::upstream_identity::{UpstreamIdentity, is_derived_identity};
 use serde::de::{Deserializer, IgnoredAny, MapAccess, Visitor};
 
 use super::login_store::{CheckedDir, FolderRule, FoundLogin};

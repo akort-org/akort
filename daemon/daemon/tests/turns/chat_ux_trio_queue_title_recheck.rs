@@ -482,7 +482,7 @@ async fn p1_3_parked_flush_single_item_and_p1_4_unreadable_promotion_holds() {
             matches!(
                 &i.body,
                 Some(v1::transcript_item::Body::Marker(m))
-                    if akort_proto::is_context_cleared_marker(m)
+                    if akort_chat_ux::is_context_cleared_marker(m)
             )
         });
         (

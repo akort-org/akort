@@ -1,7 +1,6 @@
 use super::*;
 
 use akort_client::v1::event::Change;
-use akort_client::v1::event_stream_service_client::EventStreamServiceClient;
 use akort_daemon::Actor;
 use akort_daemon::harness::hibernation::Hibernator;
 use akort_daemon::harness::memory::FakeSampler;
@@ -12,6 +11,7 @@ use akort_daemon::harness::runner::PoolRunner;
 use akort_daemon::harness::settle::TurnLedger;
 use akort_daemon::harness::workspace::{LaunchSpecSource, WorkspaceError};
 use akort_daemon::mcp::{McpTokenAuthority, MintTokenSpec};
+use akort_rpc::v1::event_stream_service_client::EventStreamServiceClient;
 use tokio_stream::StreamExt;
 
 const FAILED: Option<i32> = Some(v1::ScheduledTaskRunStatus::Failed as i32);

@@ -16,6 +16,7 @@ default = []
 test-support = ["dep:uuid", "akort-daemon-kernel/test-support"]
 
 [dependencies]
+akort-accounts.workspace = true
 akort-daemon-authz.workspace = true
 akort-daemon-containment.workspace = true
 akort-daemon-kernel.workspace = true

@@ -1022,16 +1022,16 @@ mod tests {
     #[test]
     fn grpc_paths_name_the_generated_services() {
         for service in [
-            v1::mission_service_server::SERVICE_NAME,
-            v1::tree_service_server::SERVICE_NAME,
-            v1::plan_service_server::SERVICE_NAME,
-            v1::pr_service_server::SERVICE_NAME,
-            v1::routing_service_server::SERVICE_NAME,
-            v1::environment_service_server::SERVICE_NAME,
-            v1::search_service_server::SERVICE_NAME,
-            v1::browser_service_server::SERVICE_NAME,
-            v1::update_service_server::SERVICE_NAME,
-            v1::project_service_server::SERVICE_NAME,
+            akort_rpc::v1::mission_service_server::SERVICE_NAME,
+            akort_rpc::v1::tree_service_server::SERVICE_NAME,
+            akort_rpc::v1::plan_service_server::SERVICE_NAME,
+            akort_rpc::v1::pr_service_server::SERVICE_NAME,
+            akort_rpc::v1::routing_service_server::SERVICE_NAME,
+            akort_rpc::v1::environment_service_server::SERVICE_NAME,
+            akort_rpc::v1::search_service_server::SERVICE_NAME,
+            akort_rpc::v1::browser_service_server::SERVICE_NAME,
+            akort_rpc::v1::update_service_server::SERVICE_NAME,
+            akort_rpc::v1::project_service_server::SERVICE_NAME,
         ] {
             let rpcs_in_service = {
                 let mut n = 0;
@@ -1150,16 +1150,14 @@ mod tests {
             Some("/akort.v1.SearchService/Search")
         );
         assert_eq!(grpc_path("DocsIndex"), None);
-        assert!(
-            grpc_path("docs_index")
-                .unwrap()
-                .starts_with(&format!("/{}/", v1::docs_service_server::SERVICE_NAME))
-        );
-        assert!(
-            grpc_path("upload_artifact")
-                .unwrap()
-                .starts_with(&format!("/{}/", v1::artifact_service_server::SERVICE_NAME))
-        );
+        assert!(grpc_path("docs_index").unwrap().starts_with(&format!(
+            "/{}/",
+            akort_rpc::v1::docs_service_server::SERVICE_NAME
+        )));
+        assert!(grpc_path("upload_artifact").unwrap().starts_with(&format!(
+            "/{}/",
+            akort_rpc::v1::artifact_service_server::SERVICE_NAME
+        )));
     }
 
     #[test]

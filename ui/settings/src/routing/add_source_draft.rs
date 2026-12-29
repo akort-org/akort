@@ -140,7 +140,10 @@ pub(super) fn ensure_usable_endpoint(
     let keyless = hooks.endpoint && !hooks.endpoint_accepts_stored_key;
     let is_custom = source.kind == Some(v1::AccountSourceKind::Custom as i32);
     let address = source.base_url.as_deref().unwrap_or_default();
-    if keyless && is_custom && akort_proto::endpoint_uri::local_v1_uri(address, "models").is_err() {
+    if keyless
+        && is_custom
+        && akort_accounts::endpoint_uri::local_v1_uri(address, "models").is_err()
+    {
         return Err("Use an https address, or http on 127.0.0.1.".to_owned());
     }
     Ok(source)

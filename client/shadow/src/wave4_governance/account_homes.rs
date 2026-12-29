@@ -1,6 +1,6 @@
 //! Sign-in folders for the demo's accounts, on demand so `atlas()` starts without sources like a new daemon.
 
-use akort_proto::account_name::account_home_path;
+use akort_accounts::account_name::account_home_path;
 
 use super::{ACCOUNTS_ROOT, Binding, stored_source};
 use crate::v1;

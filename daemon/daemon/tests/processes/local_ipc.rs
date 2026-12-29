@@ -287,12 +287,16 @@ mod unix {
         assert_eq!(reached(result, what).map(|_| ()), Ok(()), "{what}");
     }
 
-    fn browser(channel: &Channel) -> v1::browser_service_client::BrowserServiceClient<Channel> {
-        v1::browser_service_client::BrowserServiceClient::new(channel.clone())
+    fn browser(
+        channel: &Channel,
+    ) -> akort_rpc::v1::browser_service_client::BrowserServiceClient<Channel> {
+        akort_rpc::v1::browser_service_client::BrowserServiceClient::new(channel.clone())
     }
 
-    fn missions(channel: &Channel) -> v1::mission_service_client::MissionServiceClient<Channel> {
-        v1::mission_service_client::MissionServiceClient::new(channel.clone())
+    fn missions(
+        channel: &Channel,
+    ) -> akort_rpc::v1::mission_service_client::MissionServiceClient<Channel> {
+        akort_rpc::v1::mission_service_client::MissionServiceClient::new(channel.clone())
     }
 
     /// An in-process daemon serving the owner UDS and a loopback TCP listener at once.
@@ -1038,19 +1042,19 @@ mod unix {
             "bridge ListTranscript",
         );
         denied(
-            v1::pr_service_client::PrServiceClient::new(uds.clone())
+            akort_rpc::v1::pr_service_client::PrServiceClient::new(uds.clone())
                 .list_threads(bearer(&token, v1::ListThreadsRequest::default()))
                 .await,
             "bridge ListThreads",
         );
         denied(
-            v1::plan_service_client::PlanServiceClient::new(uds.clone())
+            akort_rpc::v1::plan_service_client::PlanServiceClient::new(uds.clone())
                 .list_nodes(bearer(&token, v1::ListNodesRequest::default()))
                 .await,
             "bridge ListNodes",
         );
         denied(
-            v1::environment_service_client::EnvironmentServiceClient::new(uds.clone())
+            akort_rpc::v1::environment_service_client::EnvironmentServiceClient::new(uds.clone())
                 .list_devices(bearer(&token, v1::ListDevicesRequest::default()))
                 .await,
             "bridge ListDevices",
@@ -1082,7 +1086,7 @@ mod unix {
         );
         let (_frames, rx) = tokio::sync::mpsc::channel::<v1::ClientFrame>(1);
         denied(
-            v1::event_stream_service_client::EventStreamServiceClient::new(uds.clone())
+            akort_rpc::v1::event_stream_service_client::EventStreamServiceClient::new(uds.clone())
                 .sync_events(bearer(
                     &token,
                     tokio_stream::wrappers::ReceiverStream::new(rx),

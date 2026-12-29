@@ -1,6 +1,6 @@
 //! The demo host's named sign-in: a browser one succeeds at once, one with a pasted code waits in `account_login`.
 
-use akort_proto::account_name::{NamedAccount, account_home_path, named_account};
+use akort_accounts::account_name::{NamedAccount, account_home_path, named_account};
 
 use super::{
     ACCOUNTS_ROOT, Binding, SOURCE_REF_KIND, account_login, alias_conflict, stored_source,

@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
 
+use akort_accounts::upstream_identity::{IdentityStrength, UpstreamIdentity};
 use akort_daemon_kernel::login_files::{
     CandidateFolder, LocalLoginCommand, LoginConflict, LoginFile, LoginFiles, LoginLayout,
     LoginStyle, SideFile, SidePlace, UncopyableTrace,
@@ -14,7 +15,6 @@ use akort_daemon_kernel::provider_catalog::{
     ProviderCatalog, ProviderMeta,
 };
 use akort_daemon_kernel::test_support::TempDir;
-use akort_proto::upstream_identity::{IdentityStrength, UpstreamIdentity};
 use akort_proto::v1::CapabilitySupport;
 
 use crate::routing::provider_port::AccountProviders;
