@@ -374,6 +374,27 @@ fn composite_meta_keys_block() {
 }
 
 #[test]
+fn a_composite_key_names_a_pull_request_only_as_a_whole() {
+    let created = [named("prs", "pr-acme/app-13")];
+    let footprint = Footprint::new(&created);
+    for value in [
+        "pr-acme/app-13",
+        "project=p;entity=pr-acme/app-13",
+        "entity=pr-acme/app-13;turn=t",
+    ] {
+        assert!(footprint.names(value), "{value}");
+    }
+    for value in [
+        "entity=pr-acme/app-1",
+        "entity=pr-acme/app-130",
+        "entity=xpr-acme/app-13",
+        "acme/app",
+    ] {
+        assert!(!footprint.names(value), "{value}");
+    }
+}
+
+#[test]
 fn an_unreadable_table_refuses() {
     detached(|tx| {
         put_import(tx);

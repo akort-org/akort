@@ -19,10 +19,23 @@ use crate::storage::Tx;
 use state::{ENTITY_KINDS, STATE_FIELDS};
 use tables::{Class, Rows, SQL_TABLES};
 
+fn is_id_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '-' | '_')
+}
+
+/// True when `id` occurs in `value` and is not part of a longer id.
+fn has_whole(value: &str, id: &str) -> bool {
+    value.match_indices(id).any(|(at, _)| {
+        !value[..at].ends_with(is_id_char) && !value[at + id.len()..].starts_with(is_id_char)
+    })
+}
+
 /// Every id a removal would leave dangling, built from `record.created` alone.
 pub(super) struct Footprint<'a> {
     created: HashSet<(&'a str, &'a str)>,
     ids: HashSet<Cow<'a, str>>,
+    /// The ids that hold a `/` themselves (PRs), so splitting a composite key would cut them.
+    slashed: Vec<&'a str>,
     own_meta: HashSet<String>,
 }
 
@@ -31,6 +44,7 @@ impl<'a> Footprint<'a> {
         let mut footprint = Self {
             created: HashSet::with_capacity(created.len()),
             ids: HashSet::with_capacity(created.len()),
+            slashed: Vec::new(),
             own_meta: HashSet::new(),
         };
         for entity in created {
@@ -41,6 +55,9 @@ impl<'a> Footprint<'a> {
                 continue;
             }
             footprint.ids.insert(Cow::Borrowed(id));
+            if id.contains('/') {
+                footprint.slashed.push(id);
+            }
             if kind == AGENTS {
                 footprint.ids.insert(Cow::Owned(format!("thread-{id}")));
                 footprint
@@ -54,8 +71,9 @@ impl<'a> Footprint<'a> {
     /// True when `value` is a created id or a composite key with one as a part, plain or hex encoded.
     fn names(&self, value: &str) -> bool {
         self.ids.contains(value)
+            || (value.contains('/') && self.slashed.iter().any(|id| has_whole(value, id)))
             || value
-                .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_')))
+                .split(|c: char| !is_id_char(c))
                 .filter(|part| !part.is_empty())
                 .any(|part| self.ids.contains(part) || self.names_hex(part))
     }
