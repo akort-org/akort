@@ -41,8 +41,9 @@ pub(super) struct Listing {
     pub threads: Vec<Listed>,
 }
 
-/// Every conversation of both tables comes before any workflow step; each cut table warns.
-pub(super) fn merge(listings: [Listing; 2]) -> Vec<Listed> {
+/// Every conversation of both tables comes before any workflow step, with at least how many were left out.
+pub(super) fn merge(listings: [Listing; 2]) -> (Vec<Listed>, usize) {
+    let mut left = 0;
     let mut room = MAX_CANDIDATES;
     let mut conversations = Vec::new();
     let mut steps = Vec::new();
@@ -63,10 +64,11 @@ pub(super) fn merge(listings: [Listing; 2]) -> Vec<Listed> {
         room -= kept_steps;
         if found > MAX_CANDIDATES || kept + kept_steps < listed + steps.len() {
             warn_capped("umcode_threads_capped", query, found, kept + kept_steps);
+            left += (listed + steps.len() - kept - kept_steps).max(1);
         }
         conversations.extend(steps.into_iter().take(kept_steps));
     }
-    conversations
+    (conversations, left)
 }
 
 fn live_filters(schema: &Schema, table: &str) -> Vec<String> {

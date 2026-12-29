@@ -3,11 +3,16 @@
 
 use akort_proto::v1;
 
-use super::snapshots::MigrationTurn;
+use super::snapshots::{MigrationThread, MigrationTurn};
 use super::t3::shown_count;
 use crate::error::{Rejection, invalid};
 
 pub(super) const SYSTEM_ROLE: &str = "system";
+/// Part of the source path of the notice that counts what was over a limit.
+pub(super) const OVER_LIMIT: &str = "#skipped:over_limit:";
+const AGENTS_UNREAD: &str = "agents not read";
+const FINDINGS_UNREAD: &str = "findings not read";
+const WORK_UNREAD: &str = "some plan, todos or PRs not read";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Tally {
@@ -51,10 +56,21 @@ impl TreeOutline {
             }
     }
 
+    /// True when a part is unread here that the item detail `shown` does not call unread.
+    pub(super) fn is_unread_since(&self, shown: &str) -> bool {
+        let unread = [
+            (self.agents_unread, AGENTS_UNREAD),
+            (self.findings_unread, FINDINGS_UNREAD),
+            (self.work_unread, WORK_UNREAD),
+        ];
+        let mut unread = unread.into_iter().filter(|(is_unread, _)| *is_unread);
+        unread.any(|(_, text)| !shown.split(" · ").any(|part| part == text))
+    }
+
     pub(super) fn detail_parts(&self) -> Vec<String> {
         let mut parts = Vec::new();
         if self.agents_unread {
-            parts.push("agents not read".to_owned());
+            parts.push(AGENTS_UNREAD.to_owned());
         } else if self.agents.found > 0 {
             parts.push(counted(self.agents, "agent"));
         }
@@ -65,7 +81,7 @@ impl TreeOutline {
             parts.push("proposed plan".to_owned());
         }
         if self.findings_unread {
-            parts.push("findings not read".to_owned());
+            parts.push(FINDINGS_UNREAD.to_owned());
         }
         if self.todos.found > 0 {
             parts.push(counted(self.todos, "todo"));
@@ -74,7 +90,7 @@ impl TreeOutline {
             parts.push(counted(self.prs, "PR"));
         }
         if self.work_unread {
-            parts.push("some plan, todos or PRs not read".to_owned());
+            parts.push(WORK_UNREAD.to_owned());
         }
         if self.side_chats > 0 {
             let plural = if self.side_chats == 1 { "" } else { "s" };
@@ -235,6 +251,13 @@ impl LoadedTree {
     pub(super) fn state_entities(&self) -> usize {
         self.agents.len() + self.plan_nodes.len() + self.prs.len()
     }
+}
+
+/// The thread as the same read found it that loaded its turns, and what that read could not reach.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThreadSnapshot {
+    pub thread: MigrationThread,
+    pub notices: Vec<SkippedMarker>,
 }
 
 /// A source part that was not read: one always-skipped preview item with a readable title.

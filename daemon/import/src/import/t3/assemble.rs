@@ -10,15 +10,19 @@ mod tests;
 use std::collections::HashMap;
 
 use super::fork_db::ForkShape;
+use super::raw::TurnShare;
 use super::reader::Reader;
 use super::schema::Schema;
-use super::threads::Candidate;
+use super::threads::Candidates;
 use crate::error::Rejection;
 use crate::import::commit::tree::tree_detail;
 use crate::import::snapshots::{LoadedThreadTurns, MigrationThread};
 use budget::share;
 use load::Loader;
 use survey::survey;
+
+/// Shared evenly by the selected roots: 512 KiB for each of 250, eight turns of the largest size.
+const MAX_IMPORT_ROOT_BYTES: usize = 128 * 1024 * 1024;
 
 pub(super) struct Source<'c> {
     pub main: &'c Reader<'c>,
@@ -33,12 +37,12 @@ pub(super) struct Fork<'c> {
 
 pub(super) struct Listing {
     pub threads: Vec<MigrationThread>,
-    /// Candidates left when the thread limit was reached.
+    /// At least this many threads were left out by a limit.
     pub left: usize,
 }
 
 /// Preview: the threads with something to import, each with the counts commit will write.
-pub(super) fn list(cx: &Source<'_>, candidates: Vec<Candidate>) -> Listing {
+pub(super) fn list(cx: &Source<'_>, candidates: Candidates) -> Listing {
     let mut survey = survey(cx, candidates);
     let shares = share(&mut survey.missions);
     let missions = survey.missions.iter().zip(&shares.missions);
@@ -59,7 +63,7 @@ pub(super) fn list(cx: &Source<'_>, candidates: Vec<Candidate>) -> Listing {
 /// Commit: one entry per id, empty for a thread `list` would not show; shares ignore the selection.
 pub(super) fn load_all(
     cx: &Source<'_>,
-    candidates: Vec<Candidate>,
+    candidates: Candidates,
     ids: &[&str],
     max_messages: usize,
 ) -> Result<Vec<LoadedThreadTurns>, Rejection> {
@@ -75,7 +79,11 @@ pub(super) fn load_all(
     let selected = selected.map(|&at| (&survey.missions[at], &shares.missions[at]));
     budget::report_cuts(cx.main.report(), selected);
 
-    let mut loader = Loader::new(cx, shares.turns, max_messages);
+    let root = TurnShare {
+        turns: max_messages,
+        bytes: MAX_IMPORT_ROOT_BYTES / ids.len().max(1),
+    };
+    let mut loader = Loader::new(cx, shares.turns, root);
     let loaded = ids
         .iter()
         .map(|id| match index.get(id) {

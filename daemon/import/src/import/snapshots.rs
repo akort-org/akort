@@ -15,7 +15,7 @@ use super::source::{
     is_sensitive_key_name, rejected, scrub_session_text, strip_windows_verbatim,
 };
 use super::t3;
-use super::umcode::{LoadedTree, SkippedMarker, TreeOutline};
+use super::umcode::{LoadedTree, SkippedMarker, ThreadSnapshot, TreeOutline};
 use crate::error::{Rejection, invalid};
 
 pub type ImportError = Rejection;
@@ -140,6 +140,8 @@ pub struct LoadedThreadTurns {
     pub turns: Vec<MigrationTurn>,
     pub truncated_earlier: usize,
     pub tree: Option<Box<LoadedTree>>,
+    /// Set for Umcode threads, whose load is a later read than the scan.
+    pub snapshot: Option<Box<ThreadSnapshot>>,
 }
 
 /// A credential-bearing name: `secrets`, `.credentials.json`, `auth.json`, `.env`, `.env.*`, `*.key`, `*.pem`.
@@ -1860,6 +1862,7 @@ mod claude {
             turns,
             truncated_earlier,
             tree: None,
+            snapshot: None,
         })
     }
 }
@@ -2395,6 +2398,7 @@ mod codex {
             turns,
             truncated_earlier,
             tree: None,
+            snapshot: None,
         })
     }
 

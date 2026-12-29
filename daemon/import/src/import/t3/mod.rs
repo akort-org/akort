@@ -24,7 +24,7 @@ mod threads;
 mod todos;
 mod turns;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use rusqlite::{Transaction, TransactionBehavior};
@@ -39,9 +39,9 @@ pub(super) use self::threads::bounds::shown;
 use self::threads::read_candidates;
 use self::threads::sql::V2_THREADS;
 pub(super) use self::threads::{messages_text, shown_count};
-use super::snapshots::{LoadedThreadTurns, MAX_IMPORT_THREADS, MigrationPlan};
+use super::snapshots::{LoadedThreadTurns, MigrationPlan};
 use super::source::SourceKind;
-use super::umcode::SkippedMarker;
+use super::umcode::{OVER_LIMIT, SkippedMarker};
 use super::worktree_collapse::collapse_t3_projects;
 use crate::error::{Rejection, invalid};
 
@@ -96,25 +96,27 @@ pub(super) fn scan(
     if left > 0 {
         let root = root.to_str().ok_or_else(invalid)?;
         plan.markers.push(SkippedMarker {
-            source_path: format!("{root}#skipped:over_limit:{left}"),
+            source_path: format!("{root}{OVER_LIMIT}{left}"),
             item_kind: "notice",
-            title: format!(
-                "Only {MAX_IMPORT_THREADS} threads are listed; {left} or more were left out"
-            ),
+            title: format!("{left} or more threads were over an import limit and left out"),
         });
     }
     if read.fork_unread {
-        plan.markers.push(SkippedMarker {
-            source_path: "notice:umcode_fork".to_owned(),
-            item_kind: "notice",
-            title: "Umcode plan, todos and roles could not be read".to_owned(),
-        });
+        plan.markers.push(fork_marker());
     }
 
     if is_dir {
         settings::read_settings(&opened.dir, &mut plan);
     }
     Ok((plan, version))
+}
+
+fn fork_marker() -> SkippedMarker {
+    SkippedMarker {
+        source_path: "notice:umcode_fork".to_owned(),
+        item_kind: "notice",
+        title: "Umcode plan, todos and roles could not be read".to_owned(),
+    }
 }
 
 struct ReadSource<T> {
@@ -195,11 +197,19 @@ pub(super) fn load_threads_turns(
                 .map_or(path.as_str(), |(_, id)| id),
         })
         .collect();
-    let read = read_source(root, is_dir, state_dir, |_, cx| {
-        // Projects only change how a thread is listed, never what it holds.
-        let candidates = read_candidates(cx.main, cx.schema, &HashMap::new())?;
+    let mut read = read_source(root, is_dir, state_dir, |tx, cx| {
+        let (_, project_remap, _) = collapse_t3_projects(read_projects(tx, cx.schema)?);
+        let candidates = read_candidates(cx.main, cx.schema, &project_remap)?;
         load_all(cx, candidates, &ids, max_messages_per_thread)
     })?;
+    if read.fork_unread {
+        // The commit compares this with what the preview showed.
+        let snapshots = read
+            .out
+            .iter_mut()
+            .filter_map(|turns| turns.snapshot.as_mut());
+        snapshots.for_each(|snapshot| snapshot.notices.push(fork_marker()));
+    }
     let paths = thread_source_paths.iter().cloned();
     Ok(paths.zip(read.out).collect())
 }

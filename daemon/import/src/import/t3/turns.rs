@@ -3,6 +3,7 @@
 
 use rusqlite::Row;
 
+use super::raw::TurnShare;
 use super::reader::{Query, Reader, messages_unreadable};
 use super::schema::Schema;
 use super::threads::bounds::{Count, count_rows, excerpt, whole_sql, window_sql};
@@ -148,12 +149,12 @@ pub(super) fn bounded_turn(
     (turn, part.cut)
 }
 
-/// The newest messages, oldest first; a system turn follows when some were unreadable or too many to count.
+/// The newest messages within the share, oldest first; a system turn follows when some were unreadable or too many to count.
 pub(super) fn load_one_thread(
     reader: &Reader<'_>,
     schema: &Schema,
     thread_id: &str,
-    max_messages: usize,
+    share: &TurnShare,
 ) -> Result<LoadedThreadTurns, Rejection> {
     for source in message_sources(schema, MAX_TURN_BYTES) {
         let total = source.count(reader, thread_id)?;
@@ -162,23 +163,37 @@ pub(super) fn load_one_thread(
         }
         let mut turns = Vec::new();
         let (mut visited, mut unreadable, mut shortened) = (0, 0, 0);
-        if max_messages > 0 {
-            source.each_newest(reader, thread_id, max_messages, |message| {
-                visited += 1;
+        let mut left = share.bytes;
+        let mut full = false;
+        if share.turns > 0 {
+            source.each_newest(reader, thread_id, share.turns, |message| {
                 match message {
+                    _ if full => return,
+                    Message::Turn(turn, _) if turn.text.len() > left => {
+                        full = true;
+                        return;
+                    }
                     Message::Turn(turn, cut) => {
+                        left -= turn.text.len();
                         turns.push(turn);
                         shortened += usize::from(cut);
                     }
                     Message::Blank => {}
                     Message::Unreadable => unreadable += 1,
                 }
+                visited += 1;
             })?;
         }
         turns.reverse();
-        reader
-            .report()
-            .root_messages(unreadable, shortened, visited);
+        let report = reader.report();
+        report.root_messages(unreadable, shortened, visited);
+        report.lost("umcode_root_bytes_capped", None, usize::from(full));
+        const CAPPED: &str = "umcode_root_messages_capped";
+        if total.more {
+            report.cut_at_least(CAPPED, None, total.rows + 1, visited);
+        } else {
+            report.cut(CAPPED, None, total.rows, visited);
+        }
         let earlier = total.rows.saturating_sub(visited);
         turns.extend(gap_note(total.more.then_some(earlier), unreadable));
         return Ok(LoadedThreadTurns {
@@ -186,9 +201,26 @@ pub(super) fn load_one_thread(
             // The caller shows this as an exact number, so an uncounted rest is only in the note.
             truncated_earlier: if total.more { 0 } else { earlier },
             tree: None,
+            snapshot: None,
         });
     }
     Ok(LoadedThreadTurns::default())
+}
+
+/// What a root without a tree says about messages left out by its share.
+pub(super) fn earlier_note(earlier: usize) -> Option<MigrationTurn> {
+    let plural = if earlier == 1 { "" } else { "s" };
+    let text = format!("{earlier} earlier message{plural} not imported.");
+    (earlier > 0).then(|| system_turn(text))
+}
+
+fn system_turn(text: String) -> MigrationTurn {
+    MigrationTurn {
+        role: SYSTEM_ROLE.to_owned(),
+        text,
+        fully_scrubbed: true,
+        created_at: None,
+    }
 }
 
 fn gap_note(more_than: Option<usize>, unreadable: usize) -> Option<MigrationTurn> {
@@ -204,10 +236,5 @@ fn gap_note(more_than: Option<usize>, unreadable: usize) -> Option<MigrationTurn
             "{unreadable} message{plural} could not be read, so not imported."
         ));
     }
-    (!parts.is_empty()).then(|| MigrationTurn {
-        role: SYSTEM_ROLE.to_owned(),
-        text: parts.join(" "),
-        fully_scrubbed: true,
-        created_at: None,
-    })
+    (!parts.is_empty()).then(|| system_turn(parts.join(" ")))
 }

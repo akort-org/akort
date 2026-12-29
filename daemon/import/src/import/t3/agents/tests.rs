@@ -181,7 +181,7 @@ fn a_cut_transcript_is_prompt_then_newest_messages_then_note() {
         &Reader::new(&conn),
         &Schema::load(&conn).unwrap(),
         "child",
-        40,
+        &ROOMY,
     )
     .unwrap();
     assert_eq!(whole.turns[..6], root.turns[..]);

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Commits each eligible thread as a continuable mission with its agents, transcripts and plan.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use akort_proto::v1;
 
@@ -14,6 +14,7 @@ use super::{CommitItems, ensure_fallback_project};
 use crate::error::Rejection;
 use crate::harness::session_store::MigratedThreadMeta;
 use crate::import::MISSIONS;
+use crate::import::consistency::{is_thread, mark_vanished, warn_vanished};
 use crate::import::preview::find_existing_project_for_root;
 use crate::import::snapshots::{MigrationThread, MigrationTurn};
 use crate::import::source::{self, SourceKind};
@@ -49,14 +50,35 @@ pub(super) fn commit_threads(
     let mut stored_prs = StoredPrs::load(tx);
     let mut scrub = Scrubber::default();
     let mut left = Left::default();
+    if row.kind == SourceKind::T3Code {
+        let scanned: HashSet<&str> = items
+            .plan
+            .threads
+            .iter()
+            .map(|thread| thread.source_path.as_str())
+            .collect();
+        for (idx, item) in row.record.items.iter_mut().enumerate() {
+            let is_wanted = items.eligible_flags[idx] && is_thread(item);
+            if is_wanted && !scanned.contains(item.source_path.as_str()) {
+                mark_vanished(item);
+                left.vanished += 1;
+            }
+        }
+    }
     for (idx, thread) in items.eligible_threads() {
         let loaded = admitted_turns
             .get(&thread.source_path)
             .filter(|loaded| !loaded.turns.is_empty() || loaded.tree.is_some());
         let Some(loaded) = loaded else {
             left.vanished += 1;
+            if row.kind == SourceKind::T3Code {
+                mark_vanished(&mut row.record.items[idx]);
+            }
             continue;
         };
+        // The later read decides, so mission, transcript and tree come from one snapshot.
+        let snapshot = loaded.snapshot.as_deref();
+        let thread = snapshot.map_or(thread, |snapshot| &snapshot.thread);
         let part = loaded.tree.as_deref().map(|tree| {
             let prs = stored_prs.choose(tree);
             left.prs_taken += prs.already_linked;
@@ -118,6 +140,9 @@ pub(super) fn commit_threads(
         let item = &mut row.record.items[idx];
         item.copy_ref = Some(mission_ref);
         item.disposition = Some(v1::ImportItemDisposition::Imported as i32);
+        if snapshot.is_some() {
+            item.title = Some(thread.title.clone());
+        }
         if let Some(part) = &part {
             let messages = loaded.turns.iter().filter(|turn| turn.role != SYSTEM_ROLE);
             let messages = messages.count() as u32;
@@ -132,8 +157,8 @@ pub(super) fn commit_threads(
 }
 
 fn report(left: &Left, redacted: u32) {
+    warn_vanished(left.vanished);
     let counts = [
-        ("umcode_root_vanished", left.vanished),
         ("umcode_pr_taken", left.prs_taken),
         ("umcode_pr_invalid", left.prs_invalid),
         ("umcode_text_redacted", redacted),

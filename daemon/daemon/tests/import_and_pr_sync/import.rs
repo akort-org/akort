@@ -3216,7 +3216,10 @@ async fn t3_code_snapshot_imports_quiesced_threads_and_inert_mcp_without_touchin
         .expect("v2-bad mission");
     assert_eq!(
         mission_thread_texts(&daemon, &v2_bad_mission.id),
-        vec![UNSCRUBBED_PLACEHOLDER],
+        vec![
+            UNSCRUBBED_PLACEHOLDER,
+            "1 message could not be read, so not imported."
+        ],
         "unparseable sensitive text must fail closed to the redaction placeholder"
     );
 

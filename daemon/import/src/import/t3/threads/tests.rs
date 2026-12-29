@@ -4,6 +4,7 @@ use std::collections::HashMap;
 
 use rusqlite::Connection;
 
+use super::super::raw::TurnShare;
 use super::super::tests::logs::logged;
 use super::super::tests::{lineage, umcode_db};
 use super::super::turns::load_one_thread;
@@ -18,7 +19,14 @@ fn candidates(conn: &Connection) -> (Vec<MigrationThread>, String) {
     let schema = Schema::load(conn).unwrap();
     let (found, log) =
         logged(|| read_candidates(&Reader::new(conn), &schema, &HashMap::new()).unwrap());
-    (found.into_iter().map(|c| c.thread).collect(), log)
+    (found.threads.into_iter().map(|c| c.thread).collect(), log)
+}
+
+fn share(turns: usize) -> TurnShare {
+    TurnShare {
+        turns,
+        bytes: usize::MAX,
+    }
 }
 
 fn add_message(conn: &Connection, id: &str, payload: &str) {
@@ -63,7 +71,7 @@ fn a_count_is_exact_up_to_the_limit_and_only_a_lower_bound_after_it() {
         let (found, _) = candidates(&conn);
         assert_eq!(found[0].detail, format!("claude · {detail}"));
         let schema = Schema::load(&conn).unwrap();
-        let loaded = load_one_thread(&Reader::new(&conn), &schema, "t", 3).unwrap();
+        let loaded = load_one_thread(&Reader::new(&conn), &schema, "t", &share(3)).unwrap();
         assert_eq!(loaded.truncated_earlier, earlier, "{count}");
         assert_eq!(loaded.turns.len(), 3 + usize::from(note.is_some()));
         let last = loaded.turns.last().unwrap();
@@ -82,7 +90,8 @@ fn root_bodies_are_cut_in_sqlite_and_unreadable_ones_are_told_from_the_turn_limi
     add_message(&conn, "5", "not json");
     add_message(&conn, "6", "[1]");
     let schema = Schema::load(&conn).unwrap();
-    let (loaded, log) = logged(|| load_one_thread(&Reader::new(&conn), &schema, "t", 5).unwrap());
+    let (loaded, log) =
+        logged(|| load_one_thread(&Reader::new(&conn), &schema, "t", &share(5)).unwrap());
     assert_eq!(loaded.truncated_earlier, 1);
     let [cut, long, note] = loaded.turns.as_slice() else {
         panic!("{}", loaded.turns.len());

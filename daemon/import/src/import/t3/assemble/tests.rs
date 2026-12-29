@@ -2,6 +2,7 @@
 //! Both databases through preview, stage and commit.
 
 mod budgets;
+mod drift;
 mod end_to_end;
 mod gaps;
 mod support;

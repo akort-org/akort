@@ -69,7 +69,9 @@ pub(super) fn lineage(root: &str, parent: Option<&str>, relation: &str, extra: &
 
 fn candidates(conn: &Connection) -> Vec<Candidate> {
     let schema = Schema::load(conn).unwrap();
-    read_candidates(&Reader::new(conn), &schema, &HashMap::new()).unwrap()
+    read_candidates(&Reader::new(conn), &schema, &HashMap::new())
+        .unwrap()
+        .threads
 }
 
 fn candidate_ids(conn: &Connection) -> Vec<String> {
@@ -139,7 +141,9 @@ fn t3_preview_and_commit_loader_handle_malformed_and_bounded_turns() {
         10,
     )
     .unwrap();
-    assert_eq!(loaded["thread:big"].turns.len(), 10);
+    assert_eq!(loaded["thread:big"].turns.len(), 11);
+    let note = &loaded["thread:big"].turns[10].text;
+    assert_eq!(note, "31 earlier messages not imported.");
     assert_eq!(loaded["thread:big"].truncated_earlier, 31);
     assert_eq!(loaded["thread:big"].turns[0].text, "q31");
     assert_eq!(loaded["thread:big"].turns[9].text, "q40");
@@ -356,7 +360,7 @@ fn every_cut_thread_list_warns_with_its_counts() {
     )
     .unwrap();
     let (listing, log) = logged(|| listing(&conn));
-    assert_eq!((listing.threads.len(), listing.left), (250, 750));
+    assert_eq!((listing.threads.len(), listing.left), (250, 752));
     for cut in [
         "query=\"threads_v2\" found_at_least=1001 kept=1000",
         "query=\"threads_v1\" found_at_least=1 kept=0",

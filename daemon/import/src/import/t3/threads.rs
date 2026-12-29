@@ -106,12 +106,18 @@ pub(super) struct Candidate {
     pub v2: bool,
 }
 
+pub(super) struct Candidates {
+    pub threads: Vec<Candidate>,
+    /// At least this many more are over the candidate limit.
+    pub left: usize,
+}
+
 /// Top-level threads and forks, workflow steps last, whether or not they have messages.
 pub(super) fn read_candidates(
     reader: &Reader<'_>,
     schema: &Schema,
     project_remap: &HashMap<String, CollapsedT3Project>,
-) -> Result<Vec<Candidate>, Rejection> {
+) -> Result<Candidates, Rejection> {
     if !schema.has_table(V2_THREADS) && !schema.has_table(V1_THREADS) {
         return read_message_only_threads(reader, schema);
     }
@@ -125,13 +131,15 @@ pub(super) fn read_candidates(
     } else {
         Listing::default()
     };
-    merge([v2, v1])
-        .into_iter()
-        .map(|listed| {
-            let count = count_thread_messages(reader, schema, &listed.thread_id)?;
-            describe(reader, schema, project_remap, listed, count)
-        })
-        .collect()
+    let (listed, left) = merge([v2, v1]);
+    let threads = listed.into_iter().map(|listed| {
+        let count = count_thread_messages(reader, schema, &listed.thread_id)?;
+        describe(reader, schema, project_remap, listed, count)
+    });
+    Ok(Candidates {
+        threads: threads.collect::<Result<_, _>>()?,
+        left,
+    })
 }
 
 fn describe(
@@ -197,8 +205,9 @@ fn describe(
 fn read_message_only_threads(
     reader: &Reader<'_>,
     schema: &Schema,
-) -> Result<Vec<Candidate>, Rejection> {
+) -> Result<Candidates, Rejection> {
     let mut out = Vec::new();
+    let mut left = 0;
     let mut seen = HashSet::new();
     for (name, table) in [
         ("message_threads_v2", "orchestration_v2_projection_messages"),
@@ -207,7 +216,9 @@ fn read_message_only_threads(
         if !schema.has(table, "thread_id") {
             continue;
         }
-        for thread_id in message_thread_ids(reader, name, table)? {
+        let (ids, more) = message_thread_ids(reader, name, table)?;
+        left += usize::from(more);
+        for thread_id in ids {
             if !seen.insert(thread_id.clone()) {
                 continue;
             }
@@ -236,15 +247,15 @@ fn read_message_only_threads(
             });
         }
     }
-    Ok(out)
+    Ok(Candidates { threads: out, left })
 }
 
-/// Steps from one readable thread id to the next, one index seek each; SQLite passes over the others.
+/// Steps from one readable thread id to the next, one index seek each, and whether more follow.
 fn message_thread_ids(
     reader: &Reader<'_>,
     name: &'static str,
     table: &str,
-) -> Result<Vec<String>, Rejection> {
+) -> Result<(Vec<String>, bool), Rejection> {
     let long = id_too_long_sql(&["thread_id".to_owned()]);
     let next_sql = format!(
         "SELECT {} FROM \"{table}\" WHERE thread_id > ?1 AND typeof(thread_id) = 'text' AND NOT {long}
@@ -258,6 +269,7 @@ fn message_thread_ids(
     );
     let mut ids: Vec<String> = Vec::new();
     let mut skipped = 0;
+    let mut more = false;
     loop {
         let after = ids.last().map_or("", String::as_str);
         let next: Option<String> = reader
@@ -283,12 +295,13 @@ fn message_thread_ids(
         };
         if ids.len() == MAX_CANDIDATES {
             warn_capped("umcode_threads_capped", name, ids.len() + 1, ids.len());
+            more = true;
             break;
         }
         ids.push(id);
     }
     reader.ids_too_long(name, skipped);
-    Ok(ids)
+    Ok((ids, more))
 }
 
 fn thread_detail(provider: Option<&str>, model: Option<&str>, message_count: u32) -> String {

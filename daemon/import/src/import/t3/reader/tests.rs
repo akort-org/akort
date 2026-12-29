@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use rusqlite::Connection;
 
 use super::super::assemble::{Source, list};
+use super::super::raw::TurnShare;
 use super::super::schema::Schema;
 use super::super::sqlite::open_sqlite_readonly;
 use super::super::tests::logs::logged;
@@ -251,7 +252,11 @@ fn every_existing_read_is_indexed_on_the_real_schema() {
     let (loaded, log) = logged(|| {
         assert_eq!(listed(&conn).unwrap(), ["t"]);
         let schema = Schema::load(&conn).unwrap();
-        load_one_thread(&Reader::new(&conn), &schema, "t", 10).unwrap()
+        let share = TurnShare {
+            turns: 10,
+            bytes: usize::MAX,
+        };
+        load_one_thread(&Reader::new(&conn), &schema, "t", &share).unwrap()
     });
     assert_eq!(loaded.turns.len(), 1);
     assert!(!log.contains("umcode_"), "{log}");

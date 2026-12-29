@@ -130,6 +130,7 @@ pub(super) fn loaded(
         turns: turns.iter().map(|text| turn("user", text)).collect(),
         truncated_earlier: earlier,
         tree: tree.map(Box::new),
+        snapshot: None,
     }
 }
 

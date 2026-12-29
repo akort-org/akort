@@ -1,15 +1,17 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! A synthetic Umcode state directory and the import commands run against it.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 
 use akort_proto::v1;
 use rusqlite::Connection;
 
+use crate::error::Rejection;
 use crate::harness::session_store::test_support::TempDir;
 use crate::import::snapshots::{T3_DB, load_snapshot_threads_turns, scan};
-use crate::import::source::{LoadedThreadTurns, SourceKind};
+use crate::import::source::{LoadedThreadTurns, Scan, SourceKind};
 use crate::import::t3::tests::{add_threads, lineage};
 use crate::import::test_support::{UMCODE_FORK_SQL, UMCODE_MAIN_SQL};
 use crate::import::worktree_tests::{
@@ -160,18 +162,36 @@ impl Umcode {
             .unwrap();
     }
 
-    pub(super) fn scan(&self) -> Result<crate::import::source::Scan, crate::error::Rejection> {
+    pub(super) fn scan(&self) -> Result<Scan, Rejection> {
         scan(SourceKind::T3Code, self.path(), &self.state.0)
     }
 
     pub(super) fn load(&self, id: &str) -> LoadedThreadTurns {
         let path = format!("thread:{id}");
-        let paths = [path.clone()];
-        let kind = SourceKind::T3Code;
-        let max = MAX_MIGRATED_THREAD_MESSAGES;
-        let mut loaded =
-            load_snapshot_threads_turns(kind, &self.root, &self.state.0, &paths, max).unwrap();
+        let mut loaded = self.load_paths(std::slice::from_ref(&path)).unwrap();
         loaded.remove(&path).unwrap()
+    }
+
+    pub(super) fn load_paths(
+        &self,
+        paths: &[String],
+    ) -> Result<BTreeMap<String, LoadedThreadTurns>, Rejection> {
+        let max = MAX_MIGRATED_THREAD_MESSAGES;
+        load_snapshot_threads_turns(SourceKind::T3Code, &self.root, &self.state.0, paths, max)
+    }
+
+    /// The turns of the threads that are still to be imported, as the daemon loads them.
+    pub(super) fn load_selected(
+        &self,
+        items: &[v1::ImportItem],
+    ) -> Result<BTreeMap<String, LoadedThreadTurns>, Rejection> {
+        let skipped = Some(v1::ImportItemDisposition::Skipped as i32);
+        let paths: Vec<String> = items_of_kind(items, "thread")
+            .into_iter()
+            .filter(|item| item.selected != Some(false) && item.disposition != skipped)
+            .map(|item| item.source_path.clone())
+            .collect();
+        self.load_paths(&paths)
     }
 
     /// What commit is admitted with: a new scan and the turns of the selected threads only.
@@ -180,17 +200,8 @@ impl Umcode {
             Ok(scan) => scan,
             Err(rejection) => return Admitted::err(rejection),
         };
-        let paths: Vec<String> = items_of_kind(items, "thread")
-            .into_iter()
-            .filter(|item| item.selected != Some(false))
-            .map(|item| item.source_path.clone())
-            .collect();
-        let kind = SourceKind::T3Code;
-        let max = MAX_MIGRATED_THREAD_MESSAGES;
-        let thread_turns =
-            load_snapshot_threads_turns(kind, &self.root, &self.state.0, &paths, max);
         Admitted {
-            thread_turns: thread_turns.unwrap(),
+            thread_turns: self.load_selected(items).unwrap(),
             ..Admitted::from_scan(Ok(scan))
         }
     }
@@ -256,4 +267,11 @@ pub(super) fn transcript(tx: &Tx, agent: &v1::Agent) -> Vec<String> {
         other => panic!("{other:?}"),
     });
     texts.collect()
+}
+
+/// The root's texts of the mission with this title.
+pub(super) fn root_texts(tx: &Tx, title: &str) -> Vec<String> {
+    let missions = tx.rows::<v1::Mission>().values();
+    let mission = missions.clone().find(|m| m.title == title).unwrap();
+    transcript(tx, tx.get::<v1::Agent>(&mission.root_id).unwrap())
 }

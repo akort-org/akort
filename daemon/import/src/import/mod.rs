@@ -3,6 +3,7 @@
 //! Source IO runs at admission (`admit_*`, off the writer); decisions only re-fence the scanned identity.
 
 mod commit;
+mod consistency;
 mod preview;
 mod removal;
 mod snapshots;
@@ -377,6 +378,7 @@ pub fn stage_import(tx: &mut Tx, request: &v1::StageImportRequest, admitted: Adm
             .map(String::as_str)
             .collect();
         let mut extra_selected_ids: Vec<String> = Vec::new();
+        let mut vanished = 0;
         for item in &mut row.record.items {
             let disp = if let Some(scanned) = scanned_by_path.get(item.source_path.as_str()) {
                 snapshot_item_disposition(tx, scanned, plan, &copied)?
@@ -413,6 +415,16 @@ pub fn stage_import(tx: &mut Tx, request: &v1::StageImportRequest, admitted: Adm
                     snapshot_item_disposition(tx, scanned, plan, &copied)?
                 }
             } else {
+                let is_wanted = requested_selected.is_empty()
+                    || requested_selected.contains(item.source_path.as_str())
+                    || item
+                        .r#ref
+                        .as_ref()
+                        .is_some_and(|r| requested_selected.contains(r.id.as_str()));
+                if row.kind == SourceKind::T3Code && is_wanted && consistency::is_thread(item) {
+                    consistency::mark_vanished(item);
+                    vanished += 1;
+                }
                 v1::ImportItemDisposition::Skipped
             };
             item.disposition = Some(disp as i32);
@@ -437,6 +449,14 @@ pub fn stage_import(tx: &mut Tx, request: &v1::StageImportRequest, admitted: Adm
         } else {
             row.record.selected_item_ids.clear();
             row.record.apply_selection(&[]);
+        }
+        if row.kind == SourceKind::T3Code {
+            let skipped = Some(v1::ImportItemDisposition::Skipped as i32);
+            let selected = |_, item: &v1::ImportItem| {
+                item.selected != Some(false) && item.disposition != skipped
+            };
+            consistency::check_preview(&row.record.items, selected, plan, &BTreeMap::new())?;
+            consistency::warn_vanished(vanished);
         }
         if let Some(manifest) = row.record.manifest.as_mut() {
             manifest.duplicate_count = duplicate_count;

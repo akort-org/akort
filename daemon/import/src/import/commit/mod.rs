@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use akort_proto::v1;
 
+use super::consistency::check_preview;
 use super::preview::{
     committed_thread_identities, find_existing_project_for_root, find_prior_committed_project_id,
     project_display_name, project_lookup_workspace_id, resolve_aliased_source_path,
@@ -177,6 +178,10 @@ pub(super) fn commit_snapshot(
             Ok(!copied.contains(&item.source_path) && !copied.contains(canonical_path))
         })
         .collect::<Result<Vec<_>, Rejection>>()?;
+    if row.kind == SourceKind::T3Code {
+        let selected = |index: usize, _: &v1::ImportItem| eligible_flags[index];
+        check_preview(&row.record.items, selected, plan, admitted_turns)?;
+    }
     let items = CommitItems {
         plan,
         item_index_by_path: &item_index_by_path,

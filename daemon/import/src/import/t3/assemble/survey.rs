@@ -11,8 +11,8 @@ use crate::import::t3::group::Groups;
 use crate::import::t3::plan::{RawPlan, read_plan};
 use crate::import::t3::prs::{V1_PRS, read_prs};
 use crate::import::t3::raw::{AgentSource, KeptAgent, RawGroup, RawThread, Relation};
-use crate::import::t3::threads::Candidate;
 use crate::import::t3::threads::sql::warn_capped;
+use crate::import::t3::threads::{Candidate, Candidates};
 use crate::import::t3::todos::{read_proposed_plan, read_todos};
 use crate::import::umcode::{AgentSlot, LoadedPr, LoadedTodo};
 
@@ -41,8 +41,8 @@ pub(super) struct Survey {
 }
 
 /// Takes the candidates in order until the thread limit, and drops those with nothing to import.
-pub(super) fn survey(cx: &Source<'_>, candidates: Vec<Candidate>) -> Survey {
-    let found = candidates.len();
+pub(super) fn survey(cx: &Source<'_>, candidates: Candidates) -> Survey {
+    let found = candidates.threads.len();
     let mut surveyor = Surveyor {
         cx,
         groups: Groups::new(cx.main, cx.schema),
@@ -51,7 +51,7 @@ pub(super) fn survey(cx: &Source<'_>, candidates: Vec<Candidate>) -> Survey {
         unplaced: HashMap::new(),
     };
     let mut missions = Vec::new();
-    let mut rest = candidates.into_iter();
+    let mut rest = candidates.threads.into_iter();
     while missions.len() < MAX_IMPORT_THREADS
         && let Some(candidate) = rest.next()
     {
@@ -65,7 +65,10 @@ pub(super) fn survey(cx: &Source<'_>, candidates: Vec<Candidate>) -> Survey {
     if left > 0 {
         warn_capped("umcode_threads_capped", "threads", found, missions.len());
     }
-    Survey { missions, left }
+    Survey {
+        missions,
+        left: left + candidates.left,
+    }
 }
 
 struct Surveyor<'c> {

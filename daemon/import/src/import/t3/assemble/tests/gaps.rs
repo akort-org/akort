@@ -10,7 +10,6 @@ use crate::import::snapshots::{MAX_SNAPSHOT_DB_BYTES, T3_DB, scan};
 use crate::import::source::SourceKind;
 use crate::import::worktree_tests::{commit_req, list_manifest_items, preview_req, stage_req};
 use crate::import::{Admitted, commit_import, preview_import, stage_import};
-use crate::storage::Tx;
 use akort_proto::v1;
 
 const FORK_TITLE: &str = "Umcode plan, todos and roles could not be read";
@@ -193,12 +192,6 @@ fn a_tree_keeps_the_worktree_text_a_thread_without_one_shows() {
         let tree = format!("1 messages · 1 agent · {lost} · claude");
         assert_eq!(imported.details("tree"), (tree.as_str(), tree.as_str()));
     });
-}
-
-fn root_texts(tx: &Tx, title: &str) -> Vec<String> {
-    let missions = tx.rows::<v1::Mission>().values();
-    let mission = missions.clone().find(|m| m.title == title).unwrap();
-    transcript(tx, tx.get::<v1::Agent>(&mission.root_id).unwrap())
 }
 
 #[test]
