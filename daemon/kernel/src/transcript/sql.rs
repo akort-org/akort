@@ -72,9 +72,9 @@ macro_rules! walk {
     };
 }
 
-pub(super) const ROWS: Walk = walk!("id, body, codec", "");
+pub(super) const ROWS: Walk = walk!("id, body, codec, ordinal", "");
 pub(super) const POSITIONS: Walk = walk!("id, ordinal", "");
-pub(super) const MARKERS: Walk = walk!("id, body, codec", " AND marker_id <> ''");
+pub(super) const MARKERS: Walk = walk!("id, body, codec, ordinal", " AND marker_id <> ''");
 
 statements! {
     GET = "SELECT id, body, codec FROM transcript_items WHERE id = ?1";
