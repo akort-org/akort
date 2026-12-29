@@ -1,6 +1,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use akort_accounts::upstream_identity::UpstreamIdentity;
 use akort_daemon_kernel::login_files::{
     CandidateFolder, LocalLoginCommand, LoginConflict, LoginFiles, LoginLayout, LoginStyle,
     SideFile,
@@ -9,7 +10,6 @@ use akort_daemon_kernel::provider_catalog::{
     AdapterFamily, EndpointRules, HomeContract, ProviderBadge, ProviderCapabilities,
     ProviderCatalog,
 };
-use akort_proto::upstream_identity::UpstreamIdentity;
 use akort_proto::v1::CapabilitySupport;
 
 use super::*;

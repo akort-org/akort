@@ -2,8 +2,8 @@
 
 use std::sync::Arc;
 
+use akort_accounts::account_name::{NamedAccount, named_account};
 use akort_client::{ClientError, continue_account_login_request};
-use akort_proto::account_name::{NamedAccount, named_account};
 
 use super::paste_code::{SignInLink, Stage};
 use super::{Attempt, DesktopSession, NamedSignInPhase, Opened};

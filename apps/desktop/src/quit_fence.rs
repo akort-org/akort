@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use akort_client::BackendMode;
-use akort_proto::desktop_state;
+use akort_host_fs::desktop_state;
 
 use crate::ownership::Owner;
 

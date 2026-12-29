@@ -69,7 +69,7 @@ fn the_scarce_model_is_listed_but_never_preferred() {
 #[test]
 fn a_newer_flagship_is_the_default_before_older_small_and_scarce_models() {
     let default_of = |offered: &[&'static str]| {
-        let rank = |key: &&&str| akort_proto::default_model_rank(PREFERRED, key);
+        let rank = |key: &&&str| akort_accounts::default_model_rank(PREFERRED, key);
         *offered.iter().min_by_key(rank).unwrap()
     };
     let future = ["gpt-6-luna", "gpt-6-sol", "gpt-6.3-astra", "gpt-6.4-sol"];

@@ -18,7 +18,7 @@ pub fn format_turn_payload(
     if citations.is_empty() {
         return base;
     }
-    let block = akort_proto::format_citations_block(citations);
+    let block = akort_chat_ux::format_citations_block(citations);
     if base.trim().is_empty() {
         block
     } else {

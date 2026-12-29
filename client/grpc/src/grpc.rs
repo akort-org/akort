@@ -378,7 +378,7 @@ impl GrpcTransport {
         let before = link.connection();
         let started = self
             .call(true, start_request, |channel, request| async move {
-                v1::environment_service_client::EnvironmentServiceClient::new(channel)
+                akort_rpc::v1::environment_service_client::EnvironmentServiceClient::new(channel)
                     .pair_start(request)
                     .await
             })
@@ -397,9 +397,11 @@ impl GrpcTransport {
             Box::pin(async move {
                 let finished = this
                     .call(true, request, |channel, request| async move {
-                        v1::environment_service_client::EnvironmentServiceClient::new(channel)
-                            .pair_finish(request)
-                            .await
+                        akort_rpc::v1::environment_service_client::EnvironmentServiceClient::new(
+                            channel,
+                        )
+                        .pair_finish(request)
+                        .await
                     })
                     .await?;
                 if link.connection() != Some(seen) {
@@ -1464,7 +1466,7 @@ macro_rules! unary_stub {
         GuardedBrowserClient($channel)
     };
     ($method:ident, $module:ident :: $client:ident, $channel:expr) => {
-        v1::$module::$client::new($channel)
+        akort_rpc::v1::$module::$client::new($channel)
     };
 }
 
@@ -1590,7 +1592,7 @@ impl GrpcTransport {
         request: v1::CreatePairingOfferRequest,
     ) -> Rpc<v1::CreatePairingOfferResponse> {
         self.call(false, request, |channel, request| async move {
-            v1::environment_service_client::EnvironmentServiceClient::new(channel)
+            akort_rpc::v1::environment_service_client::EnvironmentServiceClient::new(channel)
                 .create_pairing_offer(request)
                 .await
         })
@@ -1601,7 +1603,7 @@ impl GrpcTransport {
         request: v1::IssueReadChallengeRequest,
     ) -> Rpc<v1::IssueReadChallengeResponse> {
         self.call(false, request, |channel, request| async move {
-            v1::environment_service_client::EnvironmentServiceClient::new(channel)
+            akort_rpc::v1::environment_service_client::EnvironmentServiceClient::new(channel)
                 .issue_read_challenge(request)
                 .await
         })
@@ -1612,7 +1614,7 @@ impl GrpcTransport {
         envelope: v1::ForwardedCommandEnvelope,
     ) -> Rpc<v1::Receipt> {
         self.call(false, envelope, |channel, request| async move {
-            v1::peer_mesh_service_client::PeerMeshServiceClient::new(channel)
+            akort_rpc::v1::peer_mesh_service_client::PeerMeshServiceClient::new(channel)
                 .forward_signed_command(request)
                 .await
         })
@@ -1629,7 +1631,7 @@ impl GrpcTransport {
             .as_ref()
             .and_then(|link| Some((link.origin()?.clone(), link.clone())));
         let fetch = self.call(false, request, |channel, request| async move {
-            v1::environment_service_client::EnvironmentServiceClient::new(channel)
+            akort_rpc::v1::environment_service_client::EnvironmentServiceClient::new(channel)
                 .get_host_pins(request)
                 .await
         });
@@ -1747,10 +1749,11 @@ impl GrpcTransport {
                 .filter(|a| a.token_path().is_some())
                 .map(|_| request.clone());
             let (req, sent_gen) = attach_auth(auth.as_ref(), request)?;
-            let mut stub = v1::artifact_service_client::ArtifactServiceClient::new(channel)
-                .max_decoding_message_size(
-                    max_chunk_bytes.saturating_add(ARTIFACT_CHUNK_PROTO_OVERHEAD_BYTES),
-                );
+            let mut stub =
+                akort_rpc::v1::artifact_service_client::ArtifactServiceClient::new(channel)
+                    .max_decoding_message_size(
+                        max_chunk_bytes.saturating_add(ARTIFACT_CHUNK_PROTO_OVERHEAD_BYTES),
+                    );
             let response = match stub.fetch_artifact(req).await {
                 Ok(response) => response,
                 Err(status)
@@ -1885,12 +1888,12 @@ fn plaintext_uri(endpoint: &str) -> Result<String, ClientError> {
 /// The extended RPCs' stub; `upload_artifact` raises the encode cap to the daemon's 16 MiB plus framing headroom.
 macro_rules! extended_stub {
     (upload_artifact, $module:ident :: $client:ident, $channel:expr) => {
-        v1::$module::$client::new($channel).max_encoding_message_size(
+        akort_rpc::v1::$module::$client::new($channel).max_encoding_message_size(
             crate::client::MAX_UPLOAD_ARTIFACT_BYTES + UPLOAD_FRAMING_HEADROOM_BYTES,
         )
     };
     ($method:ident, $module:ident :: $client:ident, $channel:expr) => {
-        v1::$module::$client::new($channel)
+        akort_rpc::v1::$module::$client::new($channel)
     };
 }
 
@@ -2301,7 +2304,7 @@ mod tests {
         use parking_lot::Mutex;
 
         use super::*;
-        use crate::v1::artifact_service_server::{ArtifactService, ArtifactServiceServer};
+        use akort_rpc::v1::artifact_service_server::{ArtifactService, ArtifactServiceServer};
 
         type Recorded = Arc<Mutex<Vec<ArtifactCall>>>;
 

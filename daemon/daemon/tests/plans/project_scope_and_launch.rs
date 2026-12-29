@@ -8,12 +8,6 @@ use std::time::Duration;
 
 use crate::common;
 use akort_client::v1;
-use akort_client::v1::event_stream_service_client::EventStreamServiceClient;
-use akort_client::v1::mission_service_server::MissionService;
-use akort_client::v1::plan_service_server::PlanService;
-use akort_client::v1::pr_service_server::PrService;
-use akort_client::v1::project_service_server::ProjectService;
-use akort_client::v1::routing_service_server::RoutingService;
 use akort_daemon::AkortDaemon;
 #[cfg(target_os = "linux")]
 use akort_daemon::containment::{
@@ -29,6 +23,12 @@ use akort_daemon::harness::workspace::{
     MAX_LAUNCH_FOLDERS_ENV_BYTES, WorkspaceResolver,
 };
 use akort_daemon::server::AkortService;
+use akort_rpc::v1::event_stream_service_client::EventStreamServiceClient;
+use akort_rpc::v1::mission_service_server::MissionService;
+use akort_rpc::v1::plan_service_server::PlanService;
+use akort_rpc::v1::pr_service_server::PrService;
+use akort_rpc::v1::project_service_server::ProjectService;
+use akort_rpc::v1::routing_service_server::RoutingService;
 use common::*;
 use tokio_stream::StreamExt;
 use tonic::Code;

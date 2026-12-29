@@ -11,7 +11,9 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+akort-accounts.workspace = true
 akort-client.workspace = true
+akort-host-fs.workspace = true
 akort-proto.workspace = true
 akort-ui-kit.workspace = true
 akort-ui-session.workspace = true

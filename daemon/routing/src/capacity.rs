@@ -73,7 +73,7 @@ pub fn now_ms(tx: &Tx) -> i64 {
 }
 
 #[doc(hidden)]
-pub use akort_proto::account_health_admits;
+pub use akort_accounts::account_health_admits;
 
 /// Only ACTIVE accounts with healthy or unverified health admit new pins, subject to AIMD and slot capacity.
 pub fn account_admits(

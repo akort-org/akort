@@ -1,20 +1,20 @@
 use std::sync::Arc;
 
 use akort_proto::v1;
-use akort_proto::v1::artifact_service_server::ArtifactService;
-use akort_proto::v1::browser_service_server::BrowserService;
-use akort_proto::v1::docs_service_server::DocsService;
-use akort_proto::v1::environment_service_server::EnvironmentService;
-use akort_proto::v1::event_stream_service_server::EventStreamService;
-use akort_proto::v1::mission_service_server::MissionService;
-use akort_proto::v1::plan_service_server::PlanService;
-use akort_proto::v1::pr_service_server::PrService;
-use akort_proto::v1::project_service_server::ProjectService;
-use akort_proto::v1::routing_service_server::RoutingService;
-use akort_proto::v1::schedule_service_server::ScheduleService;
-use akort_proto::v1::search_service_server::SearchService;
-use akort_proto::v1::tree_service_server::TreeService;
-use akort_proto::v1::update_service_server::UpdateService;
+use akort_rpc::v1::artifact_service_server::ArtifactService;
+use akort_rpc::v1::browser_service_server::BrowserService;
+use akort_rpc::v1::docs_service_server::DocsService;
+use akort_rpc::v1::environment_service_server::EnvironmentService;
+use akort_rpc::v1::event_stream_service_server::EventStreamService;
+use akort_rpc::v1::mission_service_server::MissionService;
+use akort_rpc::v1::plan_service_server::PlanService;
+use akort_rpc::v1::pr_service_server::PrService;
+use akort_rpc::v1::project_service_server::ProjectService;
+use akort_rpc::v1::routing_service_server::RoutingService;
+use akort_rpc::v1::schedule_service_server::ScheduleService;
+use akort_rpc::v1::search_service_server::SearchService;
+use akort_rpc::v1::tree_service_server::TreeService;
+use akort_rpc::v1::update_service_server::UpdateService;
 use tonic::{Request, Response, Status};
 
 use crate::authz::{self, ActorKind, ReadScope, UnknownBridge};
@@ -1950,10 +1950,12 @@ mod tests {
             .await
             .expect("connect uds");
 
-        let mut missions = v1::mission_service_client::MissionServiceClient::new(channel.clone());
-        let mut plan = v1::plan_service_client::PlanServiceClient::new(channel.clone());
-        let mut events =
-            v1::event_stream_service_client::EventStreamServiceClient::new(channel.clone());
+        let mut missions =
+            akort_rpc::v1::mission_service_client::MissionServiceClient::new(channel.clone());
+        let mut plan = akort_rpc::v1::plan_service_client::PlanServiceClient::new(channel.clone());
+        let mut events = akort_rpc::v1::event_stream_service_client::EventStreamServiceClient::new(
+            channel.clone(),
+        );
 
         let unauth = missions
             .list_missions(v1::ListMissionsRequest::default())

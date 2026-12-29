@@ -1,9 +1,9 @@
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
-use akort_proto::v1::{
-    self, mission_service_server::MissionService, plan_service_server::PlanService,
-};
+use akort_proto::v1;
+use akort_rpc::v1::mission_service_server::MissionService;
+use akort_rpc::v1::plan_service_server::PlanService;
 use serde_json::json;
 use tokio::sync::oneshot;
 use tonic::{Request, Status};

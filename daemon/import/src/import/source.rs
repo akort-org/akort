@@ -10,8 +10,8 @@ use std::os::fd::OwnedFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
+use akort_host_fs::worktree::{GitCheckoutKind, inspect_git_checkout};
 use akort_proto::v1::IssueCode;
-use akort_proto::worktree::{GitCheckoutKind, inspect_git_checkout};
 use prost::Message;
 #[cfg(unix)]
 use rustix::fs::{AtFlags, FileType, Mode, OFlags, Stat};

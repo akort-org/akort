@@ -4,9 +4,9 @@
 use std::io;
 use std::path::Path;
 
+use akort_accounts::upstream_identity::{IdentityStrength, UpstreamIdentity};
 use akort_daemon_routing::routing::login_scan::{LoginIssue, LoginScan, ScannedLogin, scan_logins};
 use akort_daemon_routing::routing::provider_port::AccountProviders;
-use akort_proto::upstream_identity::{IdentityStrength, UpstreamIdentity};
 use akort_proto::v1;
 
 /// Blocking. Only files owned by the owner of `state_dir` are read.

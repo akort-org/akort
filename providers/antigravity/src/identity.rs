@@ -2,8 +2,8 @@
 
 use std::borrow::Cow;
 
+use akort_accounts::upstream_identity::{JwtClaims, LoginKeys, UpstreamIdentity, jwt_claims};
 use akort_daemon_kernel::login_files::{LoginConflict, LoginFiles};
-use akort_proto::upstream_identity::{JwtClaims, LoginKeys, UpstreamIdentity, jwt_claims};
 use serde::Deserialize;
 use serde::de::IgnoredAny;
 

@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use akort_accounts::upstream_identity::{LoginKeys, UpstreamIdentity};
 use akort_daemon_containment::process::ProcessHost;
 use akort_daemon_kernel::Io;
 use akort_daemon_kernel::login_files::{
@@ -12,7 +13,6 @@ use akort_daemon_kernel::provider_catalog::{
     AdapterFamily, HomeContract, ProviderBadge, ProviderMeta,
 };
 use akort_daemon_kernel::session::{PoolError, SessionBinding, SessionKey};
-use akort_proto::upstream_identity::{LoginKeys, UpstreamIdentity};
 use akort_proto::v1::CapabilitySupport::Supported as S;
 use akort_providers::Observed;
 use akort_providers::cli_login::CliLogin;

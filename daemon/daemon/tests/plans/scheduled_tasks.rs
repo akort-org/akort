@@ -7,7 +7,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::common;
-use akort_client::v1::schedule_service_client::ScheduleServiceClient;
 use akort_client::{
     AkortStore, BackendMode, DeviceScope, GrpcAuth, InterestPhase, StoreSnapshot, connect_with_auth,
 };
@@ -17,6 +16,7 @@ use akort_daemon::mission::OUTBOX_KIND_SEND;
 use akort_daemon::scheduled_tasks::{self, run_due};
 use akort_daemon::state::{AgentMeta, MissionMeta};
 use akort_daemon::{AkortDaemon, DaemonConfig, v1};
+use akort_rpc::v1::schedule_service_client::ScheduleServiceClient;
 use chrono::{DateTime, TimeZone, Utc};
 use common::*;
 

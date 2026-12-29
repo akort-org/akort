@@ -10,7 +10,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use akort_client::{BackendMode, attach_desktop};
 use akort_daemon::daemon::UNIX_SOCKET_FILE;
 use akort_daemon::v1;
-use akort_proto::desktop_state::{BACKGROUND_FILE, background_text, quit_after};
+use akort_host_fs::desktop_state::{BACKGROUND_FILE, background_text, quit_after};
 use rustix::process::{Pid, Signal, kill_process};
 use tokio::io::{AsyncBufReadExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdout, Command};

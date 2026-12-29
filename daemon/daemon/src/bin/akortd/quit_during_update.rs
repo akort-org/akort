@@ -10,7 +10,7 @@ use akort_daemon::updater::manifest::{
     KNOWN_TARGETS, ReleaseManifest, TargetArtifact, canonical_unsigned_bytes,
 };
 use akort_daemon::v1;
-use akort_proto::desktop_state::{QUIT_FILE, quit_after};
+use akort_host_fs::desktop_state::{QUIT_FILE, quit_after};
 use akort_tray::{TrayActions, TrayCommand, TrayPort};
 use axum::routing::get;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;

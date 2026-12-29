@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use akort_proto::default_model_rank;
+use akort_accounts::default_model_rank;
 use akort_proto::v1;
 use akort_proto::v1::{AccountLifecycleStatus, AgentState, IssueCode};
 

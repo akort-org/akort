@@ -17,7 +17,7 @@ use std::ffi::OsStr;
 use std::path::Path;
 
 use self::fs::{DirHandle, DotGitKind, StartDir, canonical_or_norm, opt_open};
-use crate::onboarding::normalize_workspace_key;
+use crate::discovery::normalize_workspace_key;
 
 pub use self::ephemeral::{
     collect_known_workspace_roots, deterministic_cwd_project_key, is_ephemeral_worktree_path,
@@ -68,7 +68,7 @@ fn parse_git_file_target_str(content: &str) -> Result<&str, WorktreeIoError> {
         .and_then(|l| l.strip_prefix("gitdir:"))
         .ok_or(WorktreeIoError::InvalidMetadata)?
         .trim();
-    let target = crate::strip_windows_verbatim_drive(raw);
+    let target = akort_proto::strip_windows_verbatim_drive(raw);
     if target.is_empty() || target.chars().any(char::is_control) {
         return Err(WorktreeIoError::InvalidMetadata);
     }
@@ -89,7 +89,7 @@ fn is_dangling_worktree_target(target: &str) -> bool {
 }
 
 fn parse_gitdir_backlink_parent(raw: &str) -> Option<&str> {
-    let trimmed = crate::strip_windows_verbatim_drive(raw.trim());
+    let trimmed = akort_proto::strip_windows_verbatim_drive(raw.trim());
     if trimmed.is_empty() || trimmed.chars().any(char::is_control) || trimmed.ends_with(['/', '\\'])
     {
         return None;

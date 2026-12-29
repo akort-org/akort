@@ -2,8 +2,8 @@
 
 use std::sync::Arc;
 
+use akort_accounts::account_name::{NamedAccount, named_account};
 use akort_client::{NamedLoginOutcome, Rpc, StoreSnapshot, named_login_outcome};
-use akort_proto::account_name::{NamedAccount, named_account};
 use gpui::Context;
 
 use super::DesktopSession;

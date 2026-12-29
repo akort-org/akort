@@ -2,7 +2,7 @@ use super::*;
 
 #[tokio::test]
 async fn finding_evidence_ref_cannot_smuggle_or_grant_foreign_artifact_access() {
-    use akort_proto::v1::mission_service_server::MissionService;
+    use akort_rpc::v1::mission_service_server::MissionService;
     use tonic::metadata::MetadataValue;
 
     let dir = TempDir::new("artifact-ref-smuggling");

@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use akort_mesh::canon;
 use akort_mesh::tls::{RotationPolicy, SpkiPolicy};
-use akort_proto::v1::environment_service_client::EnvironmentServiceClient;
-use akort_proto::v1::peer_mesh_service_client::PeerMeshServiceClient;
+use akort_rpc::v1::environment_service_client::EnvironmentServiceClient;
+use akort_rpc::v1::peer_mesh_service_client::PeerMeshServiceClient;
 use prost::Message;
 use rusqlite::{OptionalExtension, params};
 use tonic::Status;
@@ -1770,7 +1770,7 @@ mod tests {
         ctx: ConnCtx,
         request: v1::ForwardSignedReadRequest,
     ) -> Result<v1::ForwardSignedReadResponse, Status> {
-        use akort_proto::v1::peer_mesh_service_server::PeerMeshService;
+        use akort_rpc::v1::peer_mesh_service_server::PeerMeshService;
         let mut request = tonic::Request::new(request);
         request.extensions_mut().insert(ctx);
         crate::server::AkortService::new(a.clone())
@@ -2209,7 +2209,7 @@ mod tests {
         device_id: &str,
         destination: &str,
     ) -> Result<Vec<u8>, Status> {
-        use akort_proto::v1::environment_service_server::EnvironmentService;
+        use akort_rpc::v1::environment_service_server::EnvironmentService;
         let mut request = tonic::Request::new(v1::IssueReadChallengeRequest {
             device_id: device_id.into(),
             destination_env_id: destination.into(),
@@ -2453,7 +2453,7 @@ mod tests {
         relay: &Arc<AkortDaemon>,
         request: v1::SubscribeRequest,
     ) -> Result<v1::ServerFrame, Status> {
-        use akort_proto::v1::event_stream_service_client::EventStreamServiceClient;
+        use akort_rpc::v1::event_stream_service_client::EventStreamServiceClient;
         let session = peer_session(relay, "env-b").await?;
         let (tx, rx) = tokio::sync::mpsc::channel(1);
         tx.send(v1::ClientFrame {

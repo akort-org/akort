@@ -2,9 +2,9 @@
 
 use akort_client::{BackendMode, ClientError, attach_desktop};
 use akort_daemon::daemon::UNIX_SOCKET_FILE;
+use akort_rpc::v1::desktop_service_client::DesktopServiceClient;
 use tokio_stream::StreamExt;
 use v1::desktop_event::Event;
-use v1::desktop_service_client::DesktopServiceClient;
 
 use super::*;
 

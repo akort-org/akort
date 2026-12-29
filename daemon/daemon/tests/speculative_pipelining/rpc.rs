@@ -3,7 +3,7 @@
 use akort_daemon::authz::agent_device_id;
 use akort_daemon::server::{ACTOR_HEADER, CREDENTIAL_HEADER, DEVICE_HEADER};
 use akort_daemon::v1;
-use akort_daemon::v1::plan_service_client::PlanServiceClient;
+use akort_rpc::v1::plan_service_client::PlanServiceClient;
 use tonic::service::interceptor::InterceptedService;
 use tonic::transport::{Channel, Endpoint};
 use tonic::{Code, Request, Status};

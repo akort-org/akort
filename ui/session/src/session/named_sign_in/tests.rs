@@ -1,9 +1,9 @@
 //! What a sign-in says after the host refused it or it failed.
 
+use akort_accounts::account_name::named_account;
 use akort_client::ProviderListing;
 use akort_client::shadow::atlas::HARNESS_ANTIGRAVITY;
 use akort_client::v1::{IssueCode, ReceiptPhase};
-use akort_proto::account_name::named_account;
 use gpui::TestAppContext;
 
 use super::{NamedSignInPhase as Phase, RefusedAt};

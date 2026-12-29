@@ -327,7 +327,7 @@ pub(crate) fn render_approval_item(
 }
 
 pub(crate) fn render_marker_item(notice: &v1::MarkerNotice, bump: f32) -> AnyElement {
-    if akort_proto::is_context_cleared_marker(notice) {
+    if akort_chat_ux::is_context_cleared_marker(notice) {
         return delivery::render_context_cleared_divider(notice).into_any_element();
     }
     let label = if notice.label.is_empty() {

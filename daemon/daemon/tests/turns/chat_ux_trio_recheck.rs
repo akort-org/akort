@@ -385,7 +385,7 @@ async fn p1_1_fresh_restart_defers_clear_until_ownership_and_places_divider_afte
         matches!(
             &i.body,
             Some(v1::transcript_item::Body::Marker(m))
-                if akort_proto::is_context_cleared_marker(m)
+                if akort_chat_ux::is_context_cleared_marker(m)
         )
     });
     let pending_1 = d.read(|s| s.internal.agents[&a1].pending_fresh_context);
@@ -471,7 +471,7 @@ async fn p1_1_fresh_restart_defers_clear_until_ownership_and_places_divider_afte
                 matches!(
                     &i.body,
                     Some(v1::transcript_item::Body::Marker(m))
-                        if akort_proto::is_context_cleared_marker(m)
+                        if akort_chat_ux::is_context_cleared_marker(m)
                 )
             })
             .expect("divider");

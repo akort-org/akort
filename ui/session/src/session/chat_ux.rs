@@ -207,7 +207,7 @@ impl DesktopSession {
         self.run_receipt_with_toast(
             "clear context",
             rpc,
-            Some(akort_proto::CONTEXT_CLEARED_MARKER_LABEL),
+            Some(akort_chat_ux::CONTEXT_CLEARED_MARKER_LABEL),
             cx,
             |_, _, _| {},
         );
@@ -228,7 +228,7 @@ impl DesktopSession {
             body: String::new(),
             delivery: Delivery::ClearContext,
             handoff: None,
-            accepted_notice: Some(akort_proto::CONTEXT_CLEARED_MARKER_LABEL),
+            accepted_notice: Some(akort_chat_ux::CONTEXT_CLEARED_MARKER_LABEL),
         };
         self.launch_submission(submission, outgoing, cx);
     }

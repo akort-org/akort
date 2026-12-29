@@ -5902,13 +5902,14 @@ mod tests {
             .unwrap();
         let (channel, ctx) = dial_peer_via_relay(&a.daemon, "env-b").await.unwrap();
         assert_eq!(ctx.mesh_peer.unwrap().env_id, "env-b");
-        let pins = v1::environment_service_client::EnvironmentServiceClient::new(channel)
-            .get_host_pins(v1::GetHostPinsRequest {})
-            .await
-            .unwrap()
-            .into_inner()
-            .pins
-            .unwrap();
+        let pins =
+            akort_rpc::v1::environment_service_client::EnvironmentServiceClient::new(channel)
+                .get_host_pins(v1::GetHostPinsRequest {})
+                .await
+                .unwrap()
+                .into_inner()
+                .pins
+                .unwrap();
         assert_eq!(pins.env_id, "env-b");
         let (_, back) = dial_peer_via_relay(&b.daemon, "env-a").await.unwrap();
         assert_eq!(back.mesh_peer.unwrap().env_id, "env-a");
@@ -5973,7 +5974,7 @@ mod tests {
         let (_, serving) = serve_pending(&mut l).await;
         let (channel, _) = dial.await.unwrap().unwrap();
         let call = tokio::spawn(async move {
-            v1::environment_service_client::EnvironmentServiceClient::new(channel)
+            akort_rpc::v1::environment_service_client::EnvironmentServiceClient::new(channel)
                 .get_host_pins(v1::GetHostPinsRequest {})
                 .await
         });
@@ -6005,7 +6006,7 @@ mod tests {
         let (_, serving) = serve_pending(&mut l).await;
         let (channel, _) = dial.await.unwrap().unwrap();
         let call = tokio::spawn(async move {
-            v1::environment_service_client::EnvironmentServiceClient::new(channel)
+            akort_rpc::v1::environment_service_client::EnvironmentServiceClient::new(channel)
                 .get_host_pins(v1::GetHostPinsRequest {})
                 .await
         });

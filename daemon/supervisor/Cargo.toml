@@ -11,6 +11,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+akort-accounts.workspace = true
 akort-daemon-authz.workspace = true
 akort-daemon-containment.workspace = true
 akort-daemon-kernel.workspace = true
@@ -61,6 +62,7 @@ akort-daemon-workspace = { workspace = true, features = ["test-support"] }
 akort-provider-claude = { workspace = true, features = ["test-support"] }
 akort-provider-codex = { workspace = true, features = ["test-support"] }
 akort-provider-opencode = { workspace = true, features = ["test-support"] }
+akort-rpc.workspace = true
 base64.workspace = true
 ed25519-dalek.workspace = true
 prost.workspace = true

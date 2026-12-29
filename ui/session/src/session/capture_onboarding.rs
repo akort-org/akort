@@ -2,8 +2,8 @@
 
 use std::sync::Arc;
 
+use akort_accounts::account_name::named_account;
 use akort_client::shadow::atlas::{HARNESS_ANTIGRAVITY, HARNESS_CLAUDE, HARNESS_CODEX};
-use akort_proto::account_name::named_account;
 
 use super::{
     AccountCopy, AccountCopyFailure, AccountCopyState, AccountsBatch, DesktopSession,

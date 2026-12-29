@@ -358,7 +358,7 @@ fn script(program: &Path, spawned: &Path) {
 
 fn write_quit_marker(dir: &TempDir, at: std::time::SystemTime) {
     let since = at.duration_since(std::time::UNIX_EPOCH).unwrap();
-    let marker = dir.path().join(akort_proto::desktop_state::QUIT_FILE);
+    let marker = dir.path().join(akort_host_fs::desktop_state::QUIT_FILE);
     std::fs::write(marker, since.as_millis().to_string()).unwrap();
 }
 

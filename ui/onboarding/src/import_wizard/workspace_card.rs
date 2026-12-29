@@ -1,4 +1,4 @@
-use akort_proto::onboarding::{
+use akort_host_fs::discovery::{
     DiscoveredWorkspace, RecencyBucket, WorkspaceSourceKind, format_relative_recency,
 };
 use gpui::prelude::FluentBuilder as _;

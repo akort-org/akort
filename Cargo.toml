@@ -2,6 +2,10 @@
 resolver = "3"
 members = [
     "core/proto",
+    "core/rpc",
+    "core/host-fs",
+    "core/accounts",
+    "core/chat-ux",
     "core/mesh",
     "client/client",
     "daemon/daemon",
@@ -57,6 +61,10 @@ publish = false
 
 [workspace.dependencies]
 akort-proto = { path = "core/proto" }
+akort-rpc = { path = "core/rpc" }
+akort-host-fs = { path = "core/host-fs" }
+akort-accounts = { path = "core/accounts" }
+akort-chat-ux = { path = "core/chat-ux" }
 akort-mesh = { path = "core/mesh" }
 akort-client = { path = "client/client" }
 akort-daemon = { path = "daemon/daemon" }
@@ -101,6 +109,7 @@ tonic = "0.14.10"
 tonic-prost = "0.14.10"
 tonic-prost-build = "0.14.10"
 prost = "0.14.6"
+prost-build = "0.14.6"
 prost-types = "0.14.6"
 
 tokio = { version = "1.54", features = ["full"] }

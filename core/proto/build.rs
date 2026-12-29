@@ -1,24 +1,6 @@
 use std::path::PathBuf;
 
-const PROTOS: [&str; 17] = [
-    "common",
-    "project",
-    "mission",
-    "tree",
-    "plan",
-    "pr",
-    "routing",
-    "environment",
-    "search",
-    "events",
-    "mesh",
-    "docs",
-    "artifact",
-    "browser",
-    "update",
-    "schedule",
-    "desktop",
-];
+include!("protos.rs");
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR")?);
@@ -34,14 +16,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for input in &inputs {
         println!("cargo:rerun-if-changed={}", input.display());
     }
+    println!("cargo:rerun-if-changed=protos.rs");
     println!("cargo:rerun-if-env-changed=PROTOC");
 
     let out_dir = PathBuf::from(std::env::var("OUT_DIR")?);
-    tonic_prost_build::configure()
-        .build_client(true)
-        .build_server(true)
+    prost_build::Config::new()
+        // Without it `clippy -D warnings` checks the generated types.
+        .type_attribute(".", "#[allow(clippy::all)]")
         // Sorted maps keep re-encoded command bytes, and so idempotency digests, deterministic.
-        .btree_map(".")
+        .btree_map(["."])
         // `account_login.rs` writes their `Debug`, which hides the code and the sign-in link.
         .skip_debug([
             "akort.v1.ContinueAccountLoginRequest",

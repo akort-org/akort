@@ -1,7 +1,7 @@
 //! Which address and bearer an account's requests use.
 
+use akort_accounts::endpoint_uri::local_v1_uri;
 use akort_daemon_kernel::state::SecretRef;
-use akort_proto::endpoint_uri::local_v1_uri;
 use akort_providers::pool::PoolError;
 use http::{HeaderValue, Uri};
 use zeroize::Zeroizing;

@@ -294,7 +294,7 @@ impl AkortStore {
     }
 
     /// Signs in a new account called `account_name`. It joins `account_sources` as
-    /// [`akort_proto::account_name::named_account`]'s id only after the provider's login succeeds.
+    /// [`akort_accounts::account_name::named_account`]'s id only after the provider's login succeeds.
     pub fn launch_named_account_login(
         &self,
         provider_key: &str,

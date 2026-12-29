@@ -3,6 +3,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use akort_accounts::upstream_identity::UpstreamIdentity;
 use akort_daemon_kernel::login_files::{
     CandidateFolder, LocalLoginCommand, LoginConflict, LoginFiles, LoginLayout, LoginStyle,
     SideFile,
@@ -11,7 +12,6 @@ use akort_daemon_kernel::provider_catalog::ProviderCatalog;
 use akort_daemon_routing::routing::live_homes::LIVE_CLI_DIRS;
 use akort_daemon_routing::routing::provider_port::AccountProviders;
 use akort_proto::ACCOUNT_PROVIDERS;
-use akort_proto::upstream_identity::UpstreamIdentity;
 use akort_provider_antigravity::provider::AntigravityProvider;
 use akort_provider_claude::provider::ClaudeProvider;
 use akort_provider_codex::provider::CodexProvider;

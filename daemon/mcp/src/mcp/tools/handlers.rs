@@ -2172,7 +2172,7 @@ pub(super) mod dispatch_tests {
     #[tokio::test]
     async fn wave_members_list_for_a_lead_narrowed_to_wave_manage_on_both_transports() {
         use crate::mcp::auth::{McpTokenAuthority, MintTokenSpec};
-        use akort_proto::v1::tree_service_server::TreeService;
+        use akort_rpc::v1::tree_service_server::TreeService;
         let (daemon, dir) = open_daemon("wave-members");
         let authority = McpTokenAuthority::new().expect("authority");
         let mut bearers = Vec::new();

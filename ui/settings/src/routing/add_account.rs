@@ -1,6 +1,6 @@
 //! Add account: pick a provider, name the account, then sign in or connect it another way.
 
-use akort_proto::account_name::{account_home_path, account_slug};
+use akort_accounts::account_name::{account_home_path, account_slug};
 
 use super::accounts_model::{ProviderRows, now_unix_secs, table_rows};
 use super::add_account_card::{held_provider_card, provider_card};

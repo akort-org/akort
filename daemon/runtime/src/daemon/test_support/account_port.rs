@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
 
+use akort_accounts::upstream_identity::{IdentityStrength, UpstreamIdentity};
 use akort_daemon_kernel::login_files::{
     CandidateFolder, LocalLoginCommand, LoginConflict, LoginFile, LoginFiles, LoginLayout,
     LoginStyle, SideFile,
@@ -13,7 +14,6 @@ use akort_daemon_kernel::provider_catalog::{
     ProviderCatalog, ProviderMeta,
 };
 use akort_daemon_routing::routing::provider_port::AccountProviders;
-use akort_proto::upstream_identity::{IdentityStrength, UpstreamIdentity};
 use akort_proto::v1::CapabilitySupport;
 
 /// Copied into `kept`; every word `key=<k>` in a file names an account, and two files that differ contradict.

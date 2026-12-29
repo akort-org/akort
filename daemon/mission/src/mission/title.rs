@@ -3,7 +3,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use akort_proto::chat_ux::{
+use akort_chat_ux::{
     normalize_explicit_mission_title, resolve_create_mission_title,
     resolve_regenerated_title_from_transcript, select_title_regeneration_prompts,
 };
@@ -30,7 +30,7 @@ impl TitleGenerator for LocalIntentTitleGenerator {
     fn generate(&self, prompts: Vec<String>) -> TitleFuture {
         Box::pin(async move {
             let refs: Vec<&str> = prompts.iter().map(String::as_str).collect();
-            akort_proto::extract_intent_title(&refs)
+            akort_chat_ux::extract_intent_title(&refs)
         })
     }
 }
@@ -60,7 +60,7 @@ pub(crate) fn resolve_initial_title(
 
 #[doc(hidden)]
 pub fn rename_mission(tx: &mut Tx, request: &v1::RenameMissionRequest) -> Decision {
-    akort_proto::validate_rename_mission_request(request).map_err(|_| invalid())?;
+    akort_chat_ux::validate_rename_mission_request(request).map_err(|_| invalid())?;
     let mission_id = required(target(&request.meta)?.mission_id.as_ref())?;
     let mut mission = tx
         .get::<v1::Mission>(&mission_id)
@@ -113,7 +113,7 @@ pub fn regenerate_mission_title_admitted(
     request: &v1::RegenerateMissionTitleRequest,
     admitted: Result<AdmittedRegenerate, Rejection>,
 ) -> Decision {
-    akort_proto::validate_regenerate_mission_title_request(request).map_err(|_| invalid())?;
+    akort_chat_ux::validate_regenerate_mission_title_request(request).map_err(|_| invalid())?;
     let mission_id = required(target(&request.meta)?.mission_id.as_ref())?;
     let mut mission = tx
         .get::<v1::Mission>(&mission_id)
@@ -228,7 +228,7 @@ pub(crate) fn reserve_auto_title_in_tx(
     let Some(mission) = tx.get::<v1::Mission>(&mission_id).cloned() else {
         return;
     };
-    if mission.title_locked_by_user || !akort_proto::is_placeholder_title(&mission.title) {
+    if mission.title_locked_by_user || !akort_chat_ux::is_placeholder_title(&mission.title) {
         return;
     }
     let mmeta = tx.internal().missions.entry(mission_id).or_default();
@@ -287,7 +287,7 @@ fn reserved_auto_title_of(
         .map(|agent| ref_id(&agent.r#ref))?;
     let mission_id = mission_of_agent(state, &agent_id)?;
     let mission = state.get::<v1::Mission>(&mission_id)?;
-    if mission.title_locked_by_user || !akort_proto::is_placeholder_title(&mission.title) {
+    if mission.title_locked_by_user || !akort_chat_ux::is_placeholder_title(&mission.title) {
         return None;
     }
     let mmeta = state.internal.missions.get(&mission_id)?;
@@ -328,7 +328,7 @@ pub fn finish_auto_generated_title(
         .map(|m| m.title_revision)
         .unwrap_or(0);
     if mission.title_locked_by_user
-        || !akort_proto::is_placeholder_title(&mission.title)
+        || !akort_chat_ux::is_placeholder_title(&mission.title)
         || mission.title != pending.observed_title
         || cur_title_rev != pending.observed_title_rev
     {

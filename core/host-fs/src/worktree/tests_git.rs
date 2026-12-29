@@ -187,7 +187,7 @@ fn independent_repo_inside_dot_worktrees_is_not_folded() {
         assert_eq!(inspect_git_checkout(sub), Ok(GitCheckoutKind::Standalone));
         assert_eq!(
             resolve_workspace_path(&pstr(sub), std::slice::from_ref(&outer_c)),
-            ResolvedWorkspace::Canonical(canonical_or_norm(sub))
+            ResolvedWorkspace::Canonical(canonical_or_norm(Path::new(&pstr(sub))))
         );
     }
 
@@ -344,7 +344,7 @@ fn collect_known_workspace_roots_filters_ephemeral_and_errors() {
     fs::create_dir_all(&archive_widget).unwrap();
 
     let deleted_t3 = format!("{}/.t3/worktrees/widget/t3-abc", pstr(&home));
-    let archive_str = pstr(&archive_widget);
+    let archive_str = canonical_or_norm(&archive_widget);
     let known = collect_known_workspace_roots([deleted_t3.as_str(), archive_str.as_str()]);
     assert_eq!(known, vec![archive_str.clone()]);
     assert_eq!(
@@ -355,10 +355,7 @@ fn collect_known_workspace_roots_filters_ephemeral_and_errors() {
     let wt = tmp.0.join("wt-proj");
     git(&proj_widget, &["worktree", "add", "-b", "w1", &pstr(&wt)]);
     let dangling = tmp.0.join("wt-dangling");
-    write_gitfile(
-        &dangling,
-        "gitdir: /nonexistent-akort-root/.git/worktrees/w1\n",
-    );
+    write_dangling_gitfile(&tmp, &dangling, ".git/worktrees/w1");
     let bad = tmp.0.join("wt-bad");
     write_gitfile(&bad, "not-a-gitdir\n");
     let (wt_s, dang_s, bad_s, proj_c) = (

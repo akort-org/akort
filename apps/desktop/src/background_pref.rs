@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use akort_gpui::session::{BackgroundMode, DesktopSession, SettingsPage};
-use akort_proto::desktop_state::{BACKGROUND_FILE, background_text, read_keep_running};
+use akort_host_fs::desktop_state::{BACKGROUND_FILE, background_text, read_keep_running};
 use gpui::{App, Context, Entity, Window};
 
 use crate::storage::write_private_atomic;

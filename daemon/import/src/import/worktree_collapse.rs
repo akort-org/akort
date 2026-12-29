@@ -4,8 +4,8 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
-use akort_proto::onboarding::{is_raw_project_key_title, normalize_workspace_key};
-use akort_proto::worktree::{
+use akort_host_fs::discovery::{is_raw_project_key_title, normalize_workspace_key};
+use akort_host_fs::worktree::{
     GitCheckoutKind, ResolvedWorkspace, collect_known_workspace_roots, inspect_git_checkout,
     is_ephemeral_worktree_path, legacy_posix_cwd_project_key, resolve_workspace_path,
     workspace_basename,

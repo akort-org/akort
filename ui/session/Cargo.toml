@@ -15,7 +15,10 @@ workspace = true
 test-support = ["akort-client/test-support", "akort-ui-kit/test-support", "gpui/test-support"]
 
 [dependencies]
+akort-accounts.workspace = true
+akort-chat-ux.workspace = true
 akort-client.workspace = true
+akort-host-fs.workspace = true
 akort-proto.workspace = true
 akort-ui-kit.workspace = true
 chrono.workspace = true

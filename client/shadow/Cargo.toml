@@ -11,6 +11,8 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+akort-accounts.workspace = true
+akort-chat-ux.workspace = true
 akort-client-core.workspace = true
 akort-proto.workspace = true
 akort-mesh.workspace = true

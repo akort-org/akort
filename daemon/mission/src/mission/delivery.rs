@@ -85,7 +85,7 @@ pub(crate) fn apply_fresh_context_in_tx(
         .get(&agent_id)
         .map(|m| m.turn_id.clone())
         .unwrap_or_default();
-    let marker_id = format!("{}{cmd_id}", akort_proto::CONTEXT_CLEARED_MARKER_PREFIX);
+    let marker_id = format!("{}{cmd_id}", akort_chat_ux::CONTEXT_CLEARED_MARKER_PREFIX);
     let marker_ref = tx.make_ref("transcript", &item_id, 1);
     tx.put(v1::TranscriptItem {
         r#ref: Some(marker_ref.clone()),
@@ -96,7 +96,7 @@ pub(crate) fn apply_fresh_context_in_tx(
         occurred_at: Some(ts(tx.now)),
         body: Some(v1::transcript_item::Body::Marker(v1::MarkerNotice {
             marker_id,
-            label: akort_proto::CONTEXT_CLEARED_MARKER_LABEL.to_owned(),
+            label: akort_chat_ux::CONTEXT_CLEARED_MARKER_LABEL.to_owned(),
         })),
         attachments: Vec::new(),
         citations: Vec::new(),
@@ -111,7 +111,7 @@ pub(crate) fn apply_fresh_context_in_tx(
 
 #[doc(hidden)]
 pub fn clear_context(tx: &mut Tx, request: &v1::ClearContextRequest) -> Decision {
-    akort_proto::validate_clear_context_request(request).map_err(|_| invalid())?;
+    akort_chat_ux::validate_clear_context_request(request).map_err(|_| invalid())?;
     let (agent, _) = thread_agent(tx, target(&request.meta)?)?;
     let agent_id = ref_id(&agent.r#ref);
     let active = tx

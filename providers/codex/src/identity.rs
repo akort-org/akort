@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 
-use akort_proto::upstream_identity::{LoginKeys, jwt_claims};
+use akort_accounts::upstream_identity::{LoginKeys, jwt_claims};
 use serde::Deserialize;
 use serde::de::IgnoredAny;
 

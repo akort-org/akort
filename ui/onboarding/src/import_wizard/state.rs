@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use akort_proto::onboarding::{DiscoveredWorkspace, RecencyBucket};
+use akort_host_fs::discovery::{DiscoveredWorkspace, RecencyBucket};
 use gpui::{App, Context, Entity, EntityId, Global};
 
 use crate::v1;

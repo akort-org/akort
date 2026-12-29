@@ -1,5 +1,5 @@
+use akort_accounts::upstream_identity::{IdentityStrength, LoginKeys, is_derived_identity};
 use akort_daemon_kernel::login_files::{CandidateFolder, LoginFiles};
-use akort_proto::upstream_identity::{IdentityStrength, LoginKeys, is_derived_identity};
 use akort_providers::provider::{AuthImport, IdentityExtractor};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;

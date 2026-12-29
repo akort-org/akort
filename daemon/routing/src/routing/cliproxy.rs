@@ -25,7 +25,7 @@ use crate::Io;
 use crate::harness::adapters::local_v1::tls_client_config;
 use crate::harness::pool::QuotaWindowSample;
 use crate::mesh::SecretVault;
-use akort_proto::endpoint_uri::route_uri;
+use akort_accounts::endpoint_uri::route_uri;
 
 /// The only path this client ever requests.
 pub const MANAGEMENT_AUTH_FILES_PATH: &str = "/v0/management/auth-files";

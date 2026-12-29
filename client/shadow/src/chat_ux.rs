@@ -15,7 +15,7 @@ pub(super) fn resolve_create_mission_title(
     goal: &str,
     now_ms: u64,
 ) -> Result<(String, bool, u64), Rejection> {
-    let resolved = akort_proto::chat_ux::resolve_create_mission_title(req_title, goal)
+    let resolved = akort_chat_ux::resolve_create_mission_title(req_title, goal)
         .map_err(|_| issue(v1::IssueCode::InvalidArgument))?;
     let regen_ms = if resolved.generated_from_goal {
         now_ms
@@ -27,12 +27,12 @@ pub(super) fn resolve_create_mission_title(
 
 pub(super) fn maybe_auto_title_mission(w: &mut World, mission_id: &str, body_text: &str) {
     let should_generate = w.missions.get(mission_id).is_some_and(|rec| {
-        !rec.mission.title_locked_by_user && akort_proto::is_placeholder_title(&rec.mission.title)
+        !rec.mission.title_locked_by_user && akort_chat_ux::is_placeholder_title(&rec.mission.title)
     });
     if !should_generate {
         return;
     }
-    let Some(generated) = akort_proto::extract_intent_title(&[body_text]) else {
+    let Some(generated) = akort_chat_ux::extract_intent_title(&[body_text]) else {
         return;
     };
     let ts_ms = now_ms(w);
@@ -75,8 +75,8 @@ pub(super) fn emit_context_cleared_marker(w: &mut World, agent_id: &str, cmd_id:
         ordinal,
         occurred_at: ts(w.now),
         body: Some(v1::transcript_item::Body::Marker(v1::MarkerNotice {
-            marker_id: format!("{}{cmd_id}", akort_proto::CONTEXT_CLEARED_MARKER_PREFIX),
-            label: akort_proto::CONTEXT_CLEARED_MARKER_LABEL.to_owned(),
+            marker_id: format!("{}{cmd_id}", akort_chat_ux::CONTEXT_CLEARED_MARKER_PREFIX),
+            label: akort_chat_ux::CONTEXT_CLEARED_MARKER_LABEL.to_owned(),
         })),
         attachments: Vec::new(),
         citations: Vec::new(),
@@ -447,9 +447,9 @@ fn resolve_mission_id(w: &World, ctx: &Ctx) -> Option<String> {
 impl Shared {
     pub(crate) fn rename_mission(&self, req: v1::RenameMissionRequest) -> R<v1::Receipt> {
         self.command("rename_mission", &req, req.meta.as_ref(), |w, ctx| {
-            akort_proto::validate_rename_mission_request(&req)
+            akort_chat_ux::validate_rename_mission_request(&req)
                 .map_err(|_| issue(v1::IssueCode::InvalidArgument))?;
-            let title = akort_proto::chat_ux::normalize_explicit_mission_title(&req.title)
+            let title = akort_chat_ux::normalize_explicit_mission_title(&req.title)
                 .map_err(|_| issue(v1::IssueCode::InvalidArgument))?;
             let id = resolve_mission_id(w, ctx).ok_or_else(|| issue(v1::IssueCode::NotFound))?;
             let rec = w
@@ -479,7 +479,7 @@ impl Shared {
             &req,
             req.meta.as_ref(),
             |w, ctx| {
-                akort_proto::validate_regenerate_mission_title_request(&req)
+                akort_chat_ux::validate_regenerate_mission_title_request(&req)
                     .map_err(|_| issue(v1::IssueCode::InvalidArgument))?;
                 let id =
                     resolve_mission_id(w, ctx).ok_or_else(|| issue(v1::IssueCode::NotFound))?;
@@ -526,7 +526,7 @@ impl Shared {
                     })
                     .unwrap_or_default();
                 rows.sort_by_key(|(ordinal, _, _)| *ordinal);
-                let new_title = akort_proto::chat_ux::resolve_regenerated_title_from_transcript(
+                let new_title = akort_chat_ux::resolve_regenerated_title_from_transcript(
                     rows.into_iter().map(|(_, is_owner, text)| (is_owner, text)),
                     &existing_title,
                 );
@@ -550,7 +550,7 @@ impl Shared {
 
     pub(crate) fn clear_context(&self, req: v1::ClearContextRequest) -> R<v1::Receipt> {
         self.command("clear_context", &req, req.meta.as_ref(), |w, ctx| {
-            akort_proto::validate_clear_context_request(&req)
+            akort_chat_ux::validate_clear_context_request(&req)
                 .map_err(|_| issue(v1::IssueCode::InvalidArgument))?;
             let agent_id = w.ctx_agent(ctx)?;
             if state_of(&w.agents[&agent_id].agent) == Some(v1::AgentState::Running)

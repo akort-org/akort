@@ -34,8 +34,8 @@ use std::sync::Arc;
 use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::time::Duration;
 
-use akort_proto::v1::mission_service_server::MissionService;
 use akort_proto::v1::transcript_item::Body;
+use akort_rpc::v1::mission_service_server::MissionService;
 use rusqlite::{Connection, params};
 use tonic::Request;
 use tonic::metadata::MetadataValue;

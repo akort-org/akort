@@ -1165,7 +1165,7 @@ mod tests {
     }
 
     mod route {
-        use akort_proto::v1::peer_mesh_service_server::PeerMeshService;
+        use akort_rpc::v1::peer_mesh_service_server::PeerMeshService;
 
         use super::*;
         use crate::server::AkortService;
@@ -1280,9 +1280,9 @@ mod tests {
     /// `SyncEvents` through a real tonic server, so the S3 gate runs before `stream.rs` admission.
     mod read_route {
         use akort_mesh::canon::{DestinationBinding, GatewayBinding, SYNC_EVENTS_METHOD};
-        use akort_proto::v1::event_stream_service_client::EventStreamServiceClient;
-        use akort_proto::v1::event_stream_service_server::EventStreamServiceServer;
         use akort_proto::v1::{client_frame, server_frame};
+        use akort_rpc::v1::event_stream_service_client::EventStreamServiceClient;
+        use akort_rpc::v1::event_stream_service_server::EventStreamServiceServer;
         use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
 
         use super::*;

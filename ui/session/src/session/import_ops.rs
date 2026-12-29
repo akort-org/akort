@@ -3,12 +3,10 @@
 use std::collections::{BTreeSet, HashSet};
 
 use akort_client::AkortStore;
-use akort_proto::{
-    onboarding::normalize_workspace_key,
-    worktree::{
-        ResolvedWorkspace, collect_known_workspace_roots, deterministic_cwd_project_key,
-        legacy_posix_cwd_project_key, resolve_workspace_path,
-    },
+use akort_host_fs::discovery::normalize_workspace_key;
+use akort_host_fs::worktree::{
+    ResolvedWorkspace, collect_known_workspace_roots, deterministic_cwd_project_key,
+    legacy_posix_cwd_project_key, resolve_workspace_path,
 };
 
 use super::{ReceiptOutcome, WorkspaceImportOp, classify_receipt};

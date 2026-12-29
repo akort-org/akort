@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use akort_accounts::upstream_identity::{LoginKeys, UpstreamIdentity};
 use akort_daemon_kernel::login_files::{
     CandidateFolder, LoginConflict, LoginFile, LoginFiles, LoginLayout, SideFile, SidePlace,
 };
@@ -9,7 +10,6 @@ use akort_daemon_kernel::login_shape::{LoginShape, NestedShape};
 use akort_daemon_kernel::provider_catalog::{
     AdapterFamily, HomeContract, ProviderBadge, ProviderMeta,
 };
-use akort_proto::upstream_identity::{LoginKeys, UpstreamIdentity};
 use akort_proto::v1::CapabilitySupport::{Supported as S, Unavailable as U};
 use akort_providers::Observed;
 use akort_providers::cli_login::CliLogin;

@@ -4,12 +4,12 @@
 use std::path::Path;
 use std::sync::{Arc, LazyLock};
 
+use akort_accounts::upstream_identity::UpstreamIdentity;
 use akort_daemon_kernel::login_files::{
     CandidateFolder, LocalLoginCommand, LoginConflict, LoginFiles, LoginLayout, LoginStyle,
     SideFile,
 };
 use akort_daemon_kernel::provider_catalog::ProviderCatalog;
-use akort_proto::upstream_identity::UpstreamIdentity;
 
 pub trait AccountProviders: Send + Sync + 'static {
     fn catalog(&self) -> &Arc<ProviderCatalog>;

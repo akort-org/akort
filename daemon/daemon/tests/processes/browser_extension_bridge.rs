@@ -136,8 +136,8 @@ mod unix {
             &self.dir.0
         }
 
-        fn browser(&self) -> v1::browser_service_client::BrowserServiceClient<Channel> {
-            v1::browser_service_client::BrowserServiceClient::new(self.uds.clone())
+        fn browser(&self) -> akort_rpc::v1::browser_service_client::BrowserServiceClient<Channel> {
+            akort_rpc::v1::browser_service_client::BrowserServiceClient::new(self.uds.clone())
         }
 
         async fn mint(&self, profile_id: &str) -> Bridge {
@@ -287,7 +287,7 @@ mod unix {
         }
 
         async fn answer(&self, request_id: &str, decision: v1::ApprovalDecision) -> v1::Receipt {
-            v1::mission_service_client::MissionServiceClient::new(self.uds.clone())
+            akort_rpc::v1::mission_service_client::MissionServiceClient::new(self.uds.clone())
                 .answer_request(owner_request(
                     &self.daemon,
                     v1::AnswerRequestRequest {
@@ -1309,7 +1309,7 @@ mod unix {
             let daemon = rig.daemon.clone();
             let wire = wire.clone();
             tokio::spawn(async move {
-                v1::browser_service_client::BrowserServiceClient::new(rig_uds)
+                akort_rpc::v1::browser_service_client::BrowserServiceClient::new(rig_uds)
                     .invoke_browser_tool(owner_request(
                         &daemon,
                         v1::BrowserToolRequest {

@@ -2,11 +2,11 @@
 
 use std::sync::Arc;
 
+use akort_accounts::account_name::named_account;
 use akort_client::shadow::atlas::{
     ACCOUNT_CODEX_TEAM, HARNESS_ANTIGRAVITY, HARNESS_CODEX, PROJECT_ATLAS,
 };
 use akort_client::{AkortStore, ClientError};
-use akort_proto::account_name::named_account;
 
 use super::capture_onboarding::PASTE_CODE_NAME;
 use super::{DesktopSession, NamedSignInPhase};

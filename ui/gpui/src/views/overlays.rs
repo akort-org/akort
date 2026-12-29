@@ -1328,7 +1328,7 @@ pub fn build_palette_sections(
                 status: None,
                 shortcut: None,
                 metric: "Thread".to_owned(),
-                breadcrumb: akort_proto::CONTEXT_CLEARED_MARKER_LABEL.to_owned(),
+                breadcrumb: akort_chat_ux::CONTEXT_CLEARED_MARKER_LABEL.to_owned(),
                 action: PaletteAction::ClearContext,
             });
         }

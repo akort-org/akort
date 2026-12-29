@@ -2,10 +2,10 @@
 
 use std::collections::BTreeMap;
 
+use akort_accounts::upstream_identity::{LoginKeys, UpstreamIdentity, jwt_claims};
 use akort_daemon_kernel::login_files::{
     CandidateFolder, LoginConflict, LoginFile, LoginFiles, LoginLayout, SideFile,
 };
-use akort_proto::upstream_identity::{LoginKeys, UpstreamIdentity, jwt_claims};
 use akort_providers::provider::{AuthImport, IdentityExtractor};
 use serde_json::{Map, Value};
 

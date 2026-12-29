@@ -7,15 +7,15 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use akort_accounts::account_name::named_account;
 use akort_daemon::harness::providers::{AccountProviders, account_port};
 use akort_daemon::routing::accounts::{
     self, LocalLoginCommand, LocalLoginConfig, LocalLoginOutcome,
 };
 use akort_daemon::v1::client_frame::Frame as Out;
-use akort_daemon::v1::event_stream_service_client::EventStreamServiceClient;
 use akort_daemon::v1::server_frame::Frame as In;
 use akort_daemon::{AkortDaemon, DaemonConfig, v1};
-use akort_proto::account_name::named_account;
+use akort_rpc::v1::event_stream_service_client::EventStreamServiceClient;
 use base64::Engine as _;
 use tokio_stream::StreamExt;
 

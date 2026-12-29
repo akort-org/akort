@@ -65,7 +65,7 @@ fn every_preferred_model_is_in_the_table() {
 }
 
 fn default_of<'a>(offered: &[&'a str]) -> &'a str {
-    let rank = |key: &&&str| akort_proto::default_model_rank(PREFERRED, key);
+    let rank = |key: &&&str| akort_accounts::default_model_rank(PREFERRED, key);
     offered.iter().min_by_key(rank).unwrap()
 }
 

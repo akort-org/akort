@@ -84,7 +84,7 @@ pub fn launch_local_account_login(
             "account_name names a new account, so source_id must be empty",
         ));
     }
-    akort_proto::account_name::named_account(&request.provider_key, name)
+    akort_accounts::account_name::named_account(&request.provider_key, name)
         .map(drop)
         .map_err(Status::invalid_argument)
 }
@@ -138,17 +138,17 @@ pub fn send_with_attachments(request: &v1::SendWithAttachmentsRequest) -> Result
 }
 
 pub fn rename_mission(request: &v1::RenameMissionRequest) -> Result<(), Status> {
-    admitted(akort_proto::validate_rename_mission_request(request))
+    admitted(akort_chat_ux::validate_rename_mission_request(request))
 }
 
 pub fn regenerate_mission_title(request: &v1::RegenerateMissionTitleRequest) -> Result<(), Status> {
-    admitted(akort_proto::validate_regenerate_mission_title_request(
+    admitted(akort_chat_ux::validate_regenerate_mission_title_request(
         request,
     ))
 }
 
 pub fn clear_context(request: &v1::ClearContextRequest) -> Result<(), Status> {
-    admitted(akort_proto::validate_clear_context_request(request))
+    admitted(akort_chat_ux::validate_clear_context_request(request))
 }
 
 #[cfg(test)]

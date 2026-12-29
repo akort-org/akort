@@ -7,9 +7,6 @@ use std::time::Duration;
 
 use crate::common;
 use akort_client::v1;
-use akort_client::v1::event_stream_service_client::EventStreamServiceClient;
-use akort_client::v1::mission_service_client::MissionServiceClient;
-use akort_client::v1::project_service_client::ProjectServiceClient;
 use akort_daemon::AkortDaemon;
 use akort_daemon::fixture::ids;
 use akort_daemon::harness::pool::SessionKey;
@@ -18,6 +15,9 @@ use akort_daemon::harness::workspace::{
 };
 use akort_daemon::mcp::{McpTokenAuthority, MintTokenSpec};
 use akort_proto::{MAX_FAVICON_BYTES, PROJECT_COLORS};
+use akort_rpc::v1::event_stream_service_client::EventStreamServiceClient;
+use akort_rpc::v1::mission_service_client::MissionServiceClient;
+use akort_rpc::v1::project_service_client::ProjectServiceClient;
 use common::*;
 use sha2::{Digest, Sha256};
 use tokio_stream::StreamExt;

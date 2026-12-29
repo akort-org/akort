@@ -650,7 +650,7 @@ fn canonical_or_trimmed_cwd(raw: &str) -> Option<String> {
 }
 
 pub(super) fn project_key_from_cwd(cwd: &str) -> (String, String) {
-    akort_proto::worktree::deterministic_cwd_project_key(cwd)
+    akort_host_fs::worktree::deterministic_cwd_project_key(cwd)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -3190,7 +3190,7 @@ mod t3 {
                 }
                 let clean = clip_clean(&scrub_title(trimmed), MAX_TITLE_BYTES);
                 (!clean.is_empty()
-                    && !akort_proto::onboarding::is_raw_project_key_title(
+                    && !akort_host_fs::discovery::is_raw_project_key_title(
                         &clean,
                         Some(&project_id),
                     ))
@@ -3201,7 +3201,7 @@ mod t3 {
                 .or_else(|| {
                     workspace_root
                         .as_deref()
-                        .and_then(akort_proto::worktree::workspace_basename)
+                        .and_then(akort_host_fs::worktree::workspace_basename)
                         .map(str::to_owned)
                 })
                 .unwrap_or_else(|| UNTITLED_PROJECT_TITLE.to_owned());

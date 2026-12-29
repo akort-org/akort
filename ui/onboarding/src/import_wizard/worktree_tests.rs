@@ -2,7 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use akort_proto::onboarding::{DiscoveredWorkspace, normalize_workspace_key};
+use akort_host_fs::discovery::{DiscoveredWorkspace, normalize_workspace_key};
 
 use super::detect::{DetectedLocalRepo, detect_local_git_repos_in_roots};
 use super::workspace_data::discover_workspaces_from_parts_with_aliases as discover_raw;

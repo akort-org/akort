@@ -1,7 +1,7 @@
-//! Generated `akort.v1` wire contracts plus checked ID, time and enum conversions.
+//! Generated `akort.v1` messages plus checked ID, time and enum conversions.
 
 pub mod v1 {
-    tonic::include_proto!("akort.v1");
+    include!(concat!(env!("OUT_DIR"), "/akort.v1.rs"));
 }
 
 use chrono::{DateTime, Utc};
@@ -43,20 +43,9 @@ pub enum ConversionError {
     },
 }
 
-pub mod chat_ux;
-pub use chat_ux::*;
-
-mod account_health;
-pub use account_health::account_health_admits;
 mod account_login;
-pub mod account_name;
-pub mod desktop_state;
-pub mod endpoint_uri;
-mod model_rank;
-pub use model_rank::{DefaultModelRank, default_model_rank};
-pub mod onboarding;
-pub mod upstream_identity;
-pub mod worktree;
+mod citations;
+pub use citations::*;
 
 mod limits;
 pub use limits::*;

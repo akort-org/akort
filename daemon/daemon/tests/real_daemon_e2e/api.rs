@@ -4,9 +4,9 @@
 use std::path::{Path, PathBuf};
 
 use akort_daemon::v1;
-use akort_daemon::v1::mission_service_client::MissionServiceClient;
-use akort_daemon::v1::routing_service_client::RoutingServiceClient;
-use akort_daemon::v1::tree_service_client::TreeServiceClient;
+use akort_rpc::v1::mission_service_client::MissionServiceClient;
+use akort_rpc::v1::routing_service_client::RoutingServiceClient;
+use akort_rpc::v1::tree_service_client::TreeServiceClient;
 use hyper_util::rt::TokioIo;
 use tonic::metadata::{Ascii, MetadataValue};
 use tonic::service::interceptor::InterceptedService;

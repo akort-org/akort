@@ -45,7 +45,7 @@ async fn continue_account_login_checks_the_owner_first_and_never_quotes_the_code
 #[tokio::test]
 async fn the_code_of_a_caller_who_is_not_let_in_is_wiped() {
     use crate::daemon::account_login::WIPED;
-    use crate::v1::environment_service_server::EnvironmentService as _;
+    use akort_rpc::v1::environment_service_server::EnvironmentService as _;
 
     let dir = TempDir::new("continue-login-wiped");
     let service = crate::server::AkortService::new(open_seeded(&dir));

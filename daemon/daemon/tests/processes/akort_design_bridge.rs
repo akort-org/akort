@@ -18,9 +18,9 @@ use akort_daemon::design::engine::{Layer, parse_design, render_png};
 use akort_daemon::fixture::ids;
 use akort_daemon::mcp::{McpTokenAuthority, MintTokenSpec};
 use akort_daemon::server::{ACTOR_HEADER, AkortService, CREDENTIAL_HEADER, DEVICE_HEADER};
-use akort_daemon::v1::artifact_service_server::ArtifactService;
 use akort_daemon::v1::render_design_preview_request::Source;
 use akort_daemon::{AkortDaemon, DaemonConfig, v1};
+use akort_rpc::v1::artifact_service_server::ArtifactService;
 use tokio_stream::StreamExt;
 use tonic::Code;
 

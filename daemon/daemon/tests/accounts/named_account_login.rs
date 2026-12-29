@@ -9,11 +9,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::{browser_sign_in_providers, common};
+use akort_accounts::account_name::account_home_path;
 use akort_daemon::routing::accounts::{
     self, LocalLoginCommand, LocalLoginConfig, LocalLoginOutcome, LocalLoginStatus,
 };
 use akort_daemon::{AkortDaemon, v1};
-use akort_proto::account_name::account_home_path;
 use common::{TestDir, assert_accepted, assert_rejected, clock, open_plain, owner, write_program};
 
 const LIMIT: Duration = Duration::from_secs(10);
@@ -684,7 +684,7 @@ mod opencode_printed_url {
             "got {}",
             row.upstream_identity
         );
-        assert!(akort_proto::upstream_identity::is_derived_identity(
+        assert!(akort_accounts::upstream_identity::is_derived_identity(
             &row.upstream_identity
         ));
 

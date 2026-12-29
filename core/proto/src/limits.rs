@@ -50,11 +50,11 @@ pub const MAX_SCHEDULE_TASK_RECORD_BYTES: usize = MAX_SCHEDULE_TITLE_BYTES
     + MAX_SCHEDULE_ERROR_BYTES
     + 2_048;
 
-fn invalid(field: &'static str, reason: &'static str) -> ConversionError {
+pub(crate) fn invalid(field: &'static str, reason: &'static str) -> ConversionError {
     ConversionError::Invalid { field, reason }
 }
 
-fn above(field: &'static str, value: usize, max: usize) -> Result<(), ConversionError> {
+pub(crate) fn above(field: &'static str, value: usize, max: usize) -> Result<(), ConversionError> {
     if value > max {
         return Err(ConversionError::AboveMaximum {
             field,
@@ -574,7 +574,7 @@ pub fn validate_stage_import(request: &v1::StageImportRequest) -> Result<(), Con
 
 pub fn validate_transcript_item(item: &v1::TranscriptItem) -> Result<(), ConversionError> {
     validate_attachments(&item.attachments)?;
-    crate::chat_ux::validate_citations(&item.citations)
+    crate::validate_citations(&item.citations)
 }
 
 pub fn validate_send_with_attachments_request(
@@ -584,7 +584,7 @@ pub fn validate_send_with_attachments_request(
         .send
         .as_ref()
         .ok_or(ConversionError::Missing { field: "send" })?;
-    crate::chat_ux::validate_send_request(send)?;
+    crate::validate_send_request(send)?;
     above(
         "attachment_refs",
         req.attachment_refs.len(),
