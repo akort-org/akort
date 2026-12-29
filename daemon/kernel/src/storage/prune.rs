@@ -8,7 +8,7 @@ use super::log_bounds;
 use super::writer::Writer;
 use crate::error::DaemonError;
 
-/// What the log may keep, and how much one transaction may delete.
+/// What the log may keep, and how much one transaction may delete; bytes are as stored, after compression.
 #[derive(Debug, Clone, Copy)]
 #[doc(hidden)]
 pub struct PruneLimits {

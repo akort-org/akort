@@ -5,6 +5,7 @@ use akort_proto::v1::event::Change;
 use prost::Message;
 use rusqlite::{Connection, params};
 
+use super::codec;
 use crate::error::DaemonError;
 use crate::state::Entity;
 use crate::stream::EventScope;
@@ -38,6 +39,9 @@ pub fn change_identity(change: &Change) -> (String, String) {
     (kind.to_owned(), id)
 }
 
+/// A page ends once its decoded bodies reach this, so it holds at most this plus one body.
+pub(super) const PAGE_BYTES: usize = 8 << 20;
+
 /// One logged event with its cursor; the scope is `None` on events older than migration 0003.
 pub type LoggedEvent = (u64, v1::Event, Option<EventScope>);
 
@@ -55,7 +59,7 @@ pub struct LogBounds {
 pub enum EventPage {
     /// Events past the asked cursor, up to this one, are gone: the reader must reload state instead.
     Pruned { pruned_through: u64 },
-    /// Every event still logged in the range, in cursor order; a cursor missing here was never logged.
+    /// The next events still logged, in cursor order; a skipped cursor was never logged, and only an empty page ends the range.
     Events(Vec<LoggedEvent>),
 }
 
@@ -96,7 +100,7 @@ pub fn with_coherent_snapshot<R>(
     }
 }
 
-/// Up to `limit` events in `(after, through]`, or [`EventPage::Pruned`] when some past `after` were deleted.
+/// Up to `limit` events in `(after, through]`, fewer when their bodies are large but never none while one is left, or [`EventPage::Pruned`] when some past `after` were deleted.
 pub fn read_events(
     conn: &Connection,
     env: &str,
@@ -123,7 +127,7 @@ fn logged_events(
     limit: usize,
 ) -> Result<Vec<LoggedEvent>, DaemonError> {
     let mut stmt = conn.prepare(
-        "SELECT cursor, body, scope FROM event_log WHERE environment_id = ?1 AND stream_epoch = ?2 AND cursor > ?3 AND cursor <= ?4 ORDER BY cursor LIMIT ?5",
+        "SELECT cursor, body, codec, scope FROM event_log WHERE environment_id = ?1 AND stream_epoch = ?2 AND cursor > ?3 AND cursor <= ?4 ORDER BY cursor LIMIT ?5",
     )?;
     let mut rows = stmt.query(params![
         env,
@@ -132,15 +136,19 @@ fn logged_events(
         through as i64,
         limit as i64
     ])?;
-    let mut events = Vec::new();
-    while let Some(row) = rows.next()? {
+    let (mut events, mut held) = (Vec::new(), 0);
+    while held < PAGE_BYTES
+        && let Some(row) = rows.next()?
+    {
         let cursor: i64 = row.get(0)?;
-        let body: Vec<u8> = row.get(1)?;
-        let scope: Option<Vec<u8>> = row.get(2)?;
+        let stored = row.get_ref(1)?.as_blob().map_err(rusqlite::Error::from)?;
+        let body = codec::decode(&format_args!("event {cursor}"), row.get(2)?, stored)?;
+        let scope: Option<Vec<u8>> = row.get(3)?;
         let scope = scope
             .map(|bytes| EventScope::decode(bytes.as_slice()))
             .transpose()?;
-        events.push((cursor as u64, v1::Event::decode(body.as_slice())?, scope));
+        held += body.len();
+        events.push((cursor as u64, v1::Event::decode(body.as_ref())?, scope));
     }
     Ok(events)
 }

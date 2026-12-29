@@ -7,6 +7,7 @@ use chrono::Utc;
 use rusqlite::{Connection, OptionalExtension, params};
 use tokio::sync::Notify;
 
+use super::codec;
 use super::flush::INTERNAL_SNAPSHOT_KEY;
 use super::migrations::LATEST_SCHEMA_VERSION;
 use super::scrub::schema_version_conn;
@@ -45,15 +46,16 @@ pub(super) fn load_state(conn: &Connection) -> Result<DaemonState, DaemonError> 
             state.tables.load_row("recovery_leads", &body)?;
         }
     }
-    let internal: Option<String> = conn
+    let internal: Option<(Vec<u8>, i64)> = conn
         .query_row(
-            "SELECT body FROM state_snapshots WHERE key = ?1",
+            "SELECT body, codec FROM state_snapshots WHERE key = ?1",
             params![INTERNAL_SNAPSHOT_KEY],
-            |row| row.get(0),
+            |row| Ok((row.get_ref(0)?.as_bytes()?.to_vec(), row.get(1)?)),
         )
         .optional()?;
-    if let Some(body) = internal {
-        state.internal = serde_json::from_str(&body)?;
+    if let Some((stored, codec)) = internal {
+        let row = format_args!("state snapshot {INTERNAL_SNAPSHOT_KEY}");
+        state.internal = serde_json::from_slice(&codec::decode(&row, codec, &stored)?)?;
     }
     state.internal.pipelining =
         std::sync::Arc::new(crate::plan_engine::pipelining::store::load(conn)?);
