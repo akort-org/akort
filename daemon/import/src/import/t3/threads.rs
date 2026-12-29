@@ -1,29 +1,27 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Thread projection reader.
 
+mod list;
+pub(super) mod sql;
+
 use std::collections::{HashMap, HashSet};
 
-use rusqlite::Row;
-use serde_json::Value;
-
-use super::provider::{extract_model_from_selection, resolve_provider_info};
-use super::reader::{
-    MAX_ID_BYTES, Query, ReadError, Reader, id_sql, id_too_long_sql, messages_unreadable,
-    warn_ids_too_long,
-};
+use self::list::{Listed, list_v1, list_v2};
+use self::sql::{V2_THREADS, warn_capped};
+use super::provider::resolve_provider_info;
+use super::reader::{MAX_ID_BYTES, Query, Reader, messages_unreadable, warn_ids_too_long};
 use super::schema::Schema;
-use crate::error::{Rejection, invalid};
+use crate::error::Rejection;
 use crate::import::snapshots::{
-    MAX_DETAIL_BYTES, MAX_IMPORT_THREADS, MAX_TITLE_BYTES, MigrationThread, clip_clean,
-    non_empty_str, scrub_title,
+    MAX_DETAIL_BYTES, MAX_IMPORT_THREADS, MAX_TITLE_BYTES, MigrationThread, clip_clean, scrub_title,
 };
 use crate::import::umcode::TreeOutline;
 use crate::import::worktree_collapse::{
     CollapsedT3Project, append_workspace_provenance, resolve_t3_thread_project,
 };
 
-const V2_THREADS: &str = "orchestration_v2_projection_threads";
 const V1_THREADS: &str = "projection_threads";
+const MAX_CANDIDATES: usize = MAX_IMPORT_THREADS * 4;
 
 pub(super) fn count_thread_messages(
     reader: &Reader<'_>,
@@ -75,238 +73,62 @@ pub(super) fn count_thread_messages(
     Ok(0)
 }
 
-/// One row of a thread table; the fallbacks apply where the provider tables name nothing.
-struct Listed {
-    thread_id: String,
-    project_id: Option<String>,
-    title: Option<String>,
-    provider_thread: Option<String>,
-    created_at: Option<String>,
-    updated_at: Option<String>,
-    fallback_provider: Option<String>,
-    fallback_model: Option<String>,
+/// A thread that may become a mission of its own; it may still hold nothing to import.
+pub(super) struct Candidate {
+    /// `outline.fork` is set; every other count is left to the caller.
+    pub thread: MigrationThread,
+    /// The thread whose group holds the agents of this one.
+    #[allow(dead_code)]
+    pub group_root: String,
 }
 
+/// Top-level threads and forks, workflow steps last, whether or not they have messages.
+pub(super) fn read_candidates(
+    reader: &Reader<'_>,
+    schema: &Schema,
+    project_remap: &HashMap<String, CollapsedT3Project>,
+) -> Result<Vec<Candidate>, Rejection> {
+    if !schema.has_table(V2_THREADS) && !schema.has_table(V1_THREADS) {
+        return read_message_only_threads(reader, schema);
+    }
+    let mut listed = Vec::new();
+    if schema.has(V2_THREADS, "thread_id") {
+        listed = list_v2(reader, schema, MAX_CANDIDATES)?;
+    }
+    if schema.has(V1_THREADS, "thread_id") {
+        listed.extend(list_v1(reader, schema, MAX_CANDIDATES - listed.len())?);
+    }
+    listed
+        .into_iter()
+        .map(|listed| {
+            let count = count_thread_messages(reader, schema, &listed.thread_id)?;
+            describe(reader, schema, project_remap, listed, count)
+        })
+        .collect()
+}
+
+/// The candidates imported without their trees: conversations with messages, no forks.
 pub(super) fn read_threads(
     reader: &Reader<'_>,
     schema: &Schema,
     project_remap: &HashMap<String, CollapsedT3Project>,
 ) -> Result<Vec<MigrationThread>, Rejection> {
-    if !schema.has_table(V2_THREADS) && !schema.has_table(V1_THREADS) {
-        return read_message_only_threads(reader, schema);
-    }
-    let mut out = Vec::new();
-    let mut seen = HashSet::new();
-    for (table, list) in [
-        (
-            V2_THREADS,
-            list_v2 as fn(&Reader<'_>, &Schema) -> Result<Vec<Listed>, Rejection>,
-        ),
-        (V1_THREADS, list_v1),
-    ] {
-        if out.len() >= MAX_IMPORT_THREADS || !schema.has(table, "thread_id") {
-            continue;
-        }
-        for listed in list(reader, schema)? {
-            if out.len() >= MAX_IMPORT_THREADS {
-                break;
-            }
-            if !seen.insert(listed.thread_id.clone()) {
-                continue;
-            }
-            let message_count = count_thread_messages(reader, schema, &listed.thread_id)?;
-            if message_count == 0 {
-                continue;
-            }
-            out.push(describe(
-                reader,
-                schema,
-                project_remap,
-                listed,
-                message_count,
-            )?);
-        }
-    }
-    Ok(out)
-}
-
-fn live_filters(schema: &Schema, table: &str) -> Vec<String> {
-    let mut filters = vec!["thread_id IS NOT NULL".to_owned()];
-    for column in ["deleted_at", "archived_at"] {
-        if schema.has(table, column) {
-            filters.push(format!(
-                "({column} IS NULL OR trim(CAST({column} AS TEXT)) = '')"
-            ));
-        }
-    }
-    filters
-}
-
-/// Id columns of `table`: one select expression each, and the check over all that exist.
-fn id_columns<const N: usize>(
-    schema: &Schema,
-    table: &str,
-    columns: [&str; N],
-) -> ([String; N], String) {
-    let present: Vec<String> = columns
-        .iter()
-        .filter(|column| schema.has(table, column))
-        .map(|column| format!("\"{column}\""))
+    let mut threads: Vec<MigrationThread> = read_candidates(reader, schema, project_remap)?
+        .into_iter()
+        .map(|candidate| candidate.thread)
+        .filter(|thread| thread.message_count > 0 && !thread.outline.fork)
         .collect();
-    let select = columns.map(|column| {
-        if schema.has(table, column) {
-            id_sql(&format!("\"{column}\""))
-        } else {
-            "NULL".to_owned()
-        }
-    });
-    (select, id_too_long_sql(&present))
-}
-
-fn order_by(schema: &Schema, table: &str) -> &'static str {
-    if schema.has(table, "updated_at") {
-        "updated_at DESC, thread_id ASC"
-    } else {
-        "thread_id ASC"
-    }
-}
-
-/// Lists threads whose first column is the over-long id flag; flagged rows are counted and skipped.
-fn list(
-    reader: &Reader<'_>,
-    query: Query<'_>,
-    mut map: impl FnMut(&Row<'_>) -> rusqlite::Result<Listed>,
-) -> Result<Vec<Listed>, ReadError> {
-    let name = query.name;
-    let rows = reader.list_threads(query, &[], |row| {
-        if row.get::<_, bool>(0)? {
-            return Ok(None);
-        }
-        map(row).map(Some)
-    })?;
-    let found = rows.len();
-    let listed: Vec<Listed> = rows.into_iter().flatten().collect();
-    warn_ids_too_long(name, found - listed.len());
-    Ok(listed)
-}
-
-fn list_v2(reader: &Reader<'_>, schema: &Schema) -> Result<Vec<Listed>, Rejection> {
-    const T: &str = V2_THREADS;
-    let mut filters = live_filters(schema, T);
-    if schema.has(T, "payload_json") {
-        filters.push(
-            "(payload_json IS NULL OR NOT json_valid(payload_json) OR json_extract(payload_json, '$.lineage.parentThreadId') IS NULL)".into(),
+    let found = threads.len();
+    if found > MAX_IMPORT_THREADS {
+        threads.truncate(MAX_IMPORT_THREADS);
+        warn_capped(
+            "umcode_threads_capped",
+            "threads",
+            found,
+            MAX_IMPORT_THREADS,
         );
     }
-    let ([id, project, provider_thread], too_long) = id_columns(
-        schema,
-        T,
-        ["thread_id", "project_id", "active_provider_thread_id"],
-    );
-    let sql_with = |filters: &[String]| {
-        format!(
-            "SELECT {too_long}, {id}, {project}, {title}, {provider}, {provider_thread}, {created}, {updated}, {payload}
-                 FROM \"{T}\" WHERE {where_clause} ORDER BY {order} LIMIT {limit}",
-            title = schema.text(T, "title"),
-            provider = schema.text(T, "default_provider"),
-            created = schema.text(T, "created_at"),
-            updated = schema.text(T, "updated_at"),
-            payload = schema.text(T, "payload_json"),
-            where_clause = filters.join(" AND "),
-            order = order_by(schema, T),
-            limit = MAX_IMPORT_THREADS * 4,
-        )
-    };
-    let map = |row: &Row<'_>| {
-        let default_provider: Option<String> = row.get(4)?;
-        let payload: Option<String> = row.get(8)?;
-        let (provider, model) = payload_selection(payload.as_deref());
-        Ok(Listed {
-            thread_id: row.get(1)?,
-            project_id: row.get(2)?,
-            title: row.get(3)?,
-            provider_thread: row.get(5)?,
-            created_at: row.get(6)?,
-            updated_at: row.get(7)?,
-            fallback_provider: provider
-                .or_else(|| default_provider.filter(|s| !s.trim().is_empty())),
-            fallback_model: model,
-        })
-    };
-    let without_children = sql_with(&filters);
-    if schema.has("orchestration_v2_projection_subagents", "child_thread_id") {
-        filters.push(
-            "NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_subagents s WHERE s.child_thread_id = orchestration_v2_projection_threads.thread_id)".into(),
-        );
-        let query = Query {
-            name: "threads_v2",
-            sql: &sql_with(&filters),
-        };
-        match list(reader, query, map) {
-            // The lineage filter alone still excludes children that record their parent.
-            Err(ReadError::NoIndex(_)) => {}
-            other => return other.map_err(|_| invalid()),
-        }
-    }
-    let query = Query {
-        name: "threads_v2_by_lineage",
-        sql: &without_children,
-    };
-    list(reader, query, map).map_err(|_| invalid())
-}
-
-fn list_v1(reader: &Reader<'_>, schema: &Schema) -> Result<Vec<Listed>, Rejection> {
-    const T: &str = V1_THREADS;
-    let model = if schema.has(T, "model_selection_json") {
-        schema.text(T, "model_selection_json")
-    } else {
-        schema.text(T, "model")
-    };
-    let ([id, project], too_long) = id_columns(schema, T, ["thread_id", "project_id"]);
-    let sql = format!(
-        "SELECT {too_long}, {id}, {project}, {title}, {model}, {created}, {updated}
-             FROM \"{T}\" WHERE {where_clause} ORDER BY {order} LIMIT {limit}",
-        title = schema.text(T, "title"),
-        created = schema.text(T, "created_at"),
-        updated = schema.text(T, "updated_at"),
-        where_clause = live_filters(schema, T).join(" AND "),
-        order = order_by(schema, T),
-        limit = MAX_IMPORT_THREADS * 4,
-    );
-    let query = Query {
-        name: "threads_v1",
-        sql: &sql,
-    };
-    list(reader, query, |row| {
-        let selection: Option<String> = row.get(4)?;
-        let (fallback_provider, fallback_model) =
-            extract_model_from_selection(selection.as_deref());
-        Ok(Listed {
-            thread_id: row.get(1)?,
-            project_id: row.get(2)?,
-            title: row.get(3)?,
-            provider_thread: None,
-            created_at: row.get(5)?,
-            updated_at: row.get(6)?,
-            fallback_provider,
-            fallback_model,
-        })
-    })
-    .map_err(|_| invalid())
-}
-
-fn payload_selection(payload: Option<&str>) -> (Option<String>, Option<String>) {
-    let Some(Ok(Value::Object(obj))) = payload.map(serde_json::from_str::<Value>) else {
-        return (None, None);
-    };
-    let selection = obj.get("modelSelection");
-    let provider = selection.and_then(|s| {
-        non_empty_str(s.get("instanceId")).or_else(|| non_empty_str(s.get("provider")))
-    });
-    let model = selection
-        .and_then(|s| non_empty_str(s.get("model")))
-        .or_else(|| non_empty_str(obj.get("model")));
-    (provider.map(str::to_owned), model.map(str::to_owned))
+    Ok(threads)
 }
 
 fn describe(
@@ -315,7 +137,7 @@ fn describe(
     project_remap: &HashMap<String, CollapsedT3Project>,
     listed: Listed,
     message_count: u32,
-) -> Result<MigrationThread, Rejection> {
+) -> Result<Candidate, Rejection> {
     let thread_id = listed.thread_id;
     let resolved = resolve_provider_info(
         reader,
@@ -338,7 +160,8 @@ fn describe(
     if let Some(ws) = dropped_ws.as_deref() {
         append_workspace_provenance(&mut detail, ws);
     }
-    Ok(MigrationThread {
+    let group_root = listed.root.unwrap_or_else(|| thread_id.clone());
+    let thread = MigrationThread {
         source_path: format!("thread:{thread_id}"),
         thread_id,
         title,
@@ -352,15 +175,19 @@ fn describe(
         updated_at: listed.updated_at,
         archived: false,
         detail,
-        outline: TreeOutline::default(),
-    })
+        outline: TreeOutline {
+            fork: listed.fork,
+            ..TreeOutline::default()
+        },
+    };
+    Ok(Candidate { thread, group_root })
 }
 
 /// Message-only schema: neither thread projection table exists.
 fn read_message_only_threads(
     reader: &Reader<'_>,
     schema: &Schema,
-) -> Result<Vec<MigrationThread>, Rejection> {
+) -> Result<Vec<Candidate>, Rejection> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     for (name, table) in [
@@ -371,17 +198,12 @@ fn read_message_only_threads(
             continue;
         }
         for thread_id in message_thread_ids(reader, name, table)? {
-            if out.len() >= MAX_IMPORT_THREADS {
-                break;
-            }
             if !seen.insert(thread_id.clone()) {
                 continue;
             }
             let message_count = count_thread_messages(reader, schema, &thread_id)?;
-            if message_count == 0 {
-                continue;
-            }
-            out.push(MigrationThread {
+            let group_root = thread_id.clone();
+            let thread = MigrationThread {
                 source_path: format!("thread:{thread_id}"),
                 title: thread_id.clone(),
                 thread_id,
@@ -396,7 +218,8 @@ fn read_message_only_threads(
                 archived: false,
                 detail: thread_detail(None, None, message_count),
                 outline: TreeOutline::default(),
-            });
+            };
+            out.push(Candidate { thread, group_root });
         }
     }
     Ok(out)
@@ -415,7 +238,7 @@ fn message_thread_ids(
     let mut ids = Vec::new();
     let mut too_long = 0;
     let mut after = String::new();
-    for _ in 0..MAX_IMPORT_THREADS {
+    for step in 0..=MAX_IMPORT_THREADS {
         let next: Option<String> = reader
             .content_one(Query { name, sql: &sql }, &[&after], |row| row.get(0))
             .map_err(messages_unreadable)?
@@ -423,6 +246,10 @@ fn message_thread_ids(
         let Some(id) = next else {
             break;
         };
+        if step == MAX_IMPORT_THREADS {
+            warn_capped("umcode_threads_capped", name, step + 1, ids.len());
+            break;
+        }
         after.clone_from(&id);
         if id.len() <= MAX_ID_BYTES {
             ids.push(id);

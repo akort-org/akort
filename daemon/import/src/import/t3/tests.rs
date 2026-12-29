@@ -4,18 +4,72 @@ pub(super) mod logs;
 mod settings;
 mod sqlite;
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
+use rusqlite::Connection;
+
+use self::logs::logged;
+use super::reader::Reader;
+use super::schema::Schema;
+use super::threads::{Candidate, read_candidates, read_threads};
 use crate::harness::session_store::test_support::TempDir;
 use crate::import::add_t3_lookup_indexes;
 use crate::import::snapshots::{T3_DB, load_snapshot_threads_turns, scan};
 use crate::import::source::SourceKind;
+use crate::import::test_support::UMCODE_MAIN_SQL;
 
 pub(in crate::import) fn t3_db(path: &Path, sql: &str) {
     let conn = rusqlite::Connection::open(path).unwrap();
     conn.execute_batch(sql).unwrap();
     add_t3_lookup_indexes(&conn).unwrap();
+}
+
+/// The real schema with threads given as (id, updated_at, payload).
+pub(super) fn umcode_db(threads: &[(&str, &str, &str)]) -> Connection {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(UMCODE_MAIN_SQL).unwrap();
+    for (id, updated_at, payload) in threads {
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_threads (thread_id, project_id, title,
+               default_provider, runtime_mode, interaction_mode, created_at, updated_at, payload_json)
+             VALUES (?1, 'p', 'Title ' || ?1, 'claude', 'full', 'default', '1', ?2, ?3)",
+            [id, updated_at, payload],
+        )
+        .unwrap();
+    }
+    conn
+}
+
+pub(super) fn add_sub(conn: &Connection, id: &str, parent: &str, child: Option<&str>) {
+    conn.execute(
+        "INSERT INTO orchestration_v2_projection_subagents (subagent_id, thread_id, parent_node_id,
+           provider, child_thread_id, origin, status, started_at, updated_at, payload_json)
+         VALUES (?1, ?2, 'n', 'claude', ?3, 'app', 'running', ?1, '9', '{}')",
+        rusqlite::params![id, parent, child],
+    )
+    .unwrap();
+}
+
+/// A payload with the lineage Umcode writes; `extra` adds lineage fields.
+pub(super) fn lineage(root: &str, parent: Option<&str>, relation: &str, extra: &str) -> String {
+    let quoted = |text: Option<&str>| text.map_or("null".to_owned(), |text| format!("\"{text}\""));
+    let relation = quoted(Some(relation).filter(|relation| !relation.is_empty()));
+    format!(
+        "{{\"lineage\":{{\"rootThreadId\":\"{root}\",\"parentThreadId\":{},\"relationshipToParent\":{relation}{extra}}}}}",
+        quoted(parent)
+    )
+}
+
+fn candidates(conn: &Connection) -> Vec<Candidate> {
+    let schema = Schema::load(conn).unwrap();
+    read_candidates(&Reader::new(conn), &schema, &HashMap::new()).unwrap()
+}
+
+fn candidate_ids(conn: &Connection) -> Vec<String> {
+    let ids = candidates(conn).into_iter().map(|c| c.thread.thread_id);
+    ids.collect()
 }
 
 const T3_BASE: &str = "CREATE TABLE projection_threads (thread_id TEXT PRIMARY KEY);
@@ -169,4 +223,143 @@ fn t3_preview_skips_threads_with_only_system_or_streaming_messages() {
         .map(|t| t.thread_id)
         .collect();
     assert_eq!(ids, vec!["real"]);
+}
+
+#[test]
+fn forks_and_empty_roots_are_candidates_and_workflow_steps_come_last() {
+    let conn = umcode_db(&[
+        ("root", "1", &lineage("root", None, "", "")),
+        ("fork", "2", &lineage("root", Some("root"), "fork", "")),
+        (
+            "side",
+            "3",
+            &lineage("root", Some("root"), "fork", ",\"sideChat\":true"),
+        ),
+        ("sub", "4", &lineage("root", Some("root"), "subagent", "")),
+        (
+            "step",
+            "5",
+            &lineage("step", None, "", ",\"workflowStep\":true"),
+        ),
+        (
+            "model",
+            "0",
+            r#"{"modelSelection":{"instanceId":" ","provider":"codex","model":5},"model":"gpt"}"#,
+        ),
+    ]);
+    let (found, log) = logged(|| candidates(&conn));
+    let rows: Vec<_> = found
+        .iter()
+        .map(|c| {
+            let t = &c.thread;
+            (
+                t.thread_id.as_str(),
+                c.group_root.as_str(),
+                t.outline.fork,
+                t.message_count,
+            )
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            ("fork", "root", true, 0),
+            ("root", "root", false, 0),
+            ("model", "model", false, 0),
+            ("step", "step", false, 0),
+        ]
+    );
+    assert_eq!(found[2].thread.provider.as_deref(), Some("codex"));
+    assert_eq!(found[2].thread.model.as_deref(), Some("gpt"));
+    assert!(!log.contains("umcode_"), "{log}");
+
+    let schema = Schema::load(&conn).unwrap();
+    let listed = read_threads(&Reader::new(&conn), &schema, &HashMap::new()).unwrap();
+    assert!(listed.is_empty(), "the wrapper keeps today's filter");
+}
+
+#[test]
+fn lineage_decides_before_a_subagent_row_that_names_the_thread() {
+    let named = [
+        ("top", lineage("top", None, "", ""), true),
+        ("fork", lineage("r", Some("r"), "fork", ""), true),
+        ("sub", lineage("r", Some("r"), "subagent", ""), false),
+        ("parentless", lineage("r", None, "subagent", ""), false),
+        ("odd", lineage("odd", None, "cousin", ""), false),
+        ("rootless", r#"{"lineage":{}}"#.to_owned(), false),
+        ("missing", "{}".to_owned(), false),
+        ("broken", "not json".to_owned(), false),
+    ];
+    for (id, payload, stays) in named {
+        let conn = umcode_db(&[(id, "1", &payload)]);
+        let by_lineage = !matches!(id, "sub" | "parentless");
+        assert_eq!(!candidate_ids(&conn).is_empty(), by_lineage, "{id} unnamed");
+        add_sub(&conn, "s", "r", Some(id));
+        assert_eq!(!candidate_ids(&conn).is_empty(), stays, "{id} named");
+    }
+}
+
+#[test]
+fn a_v1_row_never_brings_back_a_thread_v2_archived_deleted_or_nested() {
+    let conn = umcode_db(&[
+        ("archived", "1", &lineage("archived", None, "", "")),
+        ("deleted", "1", &lineage("deleted", None, "", "")),
+        ("nested", "1", &lineage("r", Some("r"), "subagent", "")),
+        ("both", "1", &lineage("both", None, "", "")),
+    ]);
+    conn.execute_batch(
+        "UPDATE orchestration_v2_projection_threads SET archived_at = '2' WHERE thread_id = 'archived';
+         UPDATE orchestration_v2_projection_threads SET deleted_at = '2' WHERE thread_id = 'deleted';
+         INSERT INTO projection_threads (thread_id, project_id, title, created_at, updated_at)
+           VALUES ('archived', 'p', 'A', '1', '1'), ('deleted', 'p', 'D', '1', '1'),
+             ('nested', 'p', 'N', '1', '1'), ('both', 'p', 'B', '1', '1'), ('old', 'p', 'O', '1', '1');",
+    )
+    .unwrap();
+    assert_eq!(candidate_ids(&conn), ["both", "old"]);
+}
+
+#[test]
+fn every_cut_thread_list_warns_with_its_counts() {
+    let conn = umcode_db(&[]);
+    conn.execute_batch(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1001)
+           INSERT INTO orchestration_v2_projection_threads (thread_id, project_id, title,
+             default_provider, runtime_mode, interaction_mode, created_at, updated_at, payload_json)
+           SELECT printf('t%04d', i), 'p', 'T', 'claude', 'full', 'default', '1', '1', '{}' FROM n;
+         INSERT INTO projection_thread_messages (message_id, thread_id, role, text, is_streaming, created_at, updated_at)
+           SELECT 'm' || thread_id, thread_id, 'user', 'q', 0, '1', '1' FROM orchestration_v2_projection_threads;
+         INSERT INTO projection_threads (thread_id, project_id, title, created_at, updated_at)
+           VALUES ('v1', 'p', 'V1', '1', '1');",
+    )
+    .unwrap();
+    let schema = Schema::load(&conn).unwrap();
+    let (listed, log) =
+        logged(|| read_threads(&Reader::new(&conn), &schema, &HashMap::new()).unwrap());
+    assert_eq!(listed.len(), 250);
+    for cut in [
+        "query=\"threads_v2\" found_at_least=1001 kept=1000",
+        "query=\"threads_v1\" found_at_least=1 kept=0",
+        "query=\"threads\" found_at_least=1000 kept=250",
+    ] {
+        assert!(log.contains(cut), "{cut}: {log}");
+    }
+}
+
+#[test]
+fn the_message_only_walk_warns_only_when_threads_are_left() {
+    for (threads, warns) in [(250, false), (251, true)] {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(&format!(
+            "CREATE TABLE projection_thread_messages (message_id TEXT PRIMARY KEY, thread_id TEXT, role TEXT);
+             CREATE INDEX by_thread ON projection_thread_messages(thread_id);
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {threads})
+               INSERT INTO projection_thread_messages SELECT 'm' || i, printf('t%03d', i), 'user' FROM n;"
+        ))
+        .unwrap();
+        let (ids, log) = logged(|| candidate_ids(&conn));
+        assert_eq!(ids.len(), 250);
+        let warned = log.contains("umcode_threads_capped")
+            && log.contains("query=\"message_threads_v1\" found_at_least=251 kept=250");
+        assert_eq!(warned, warns, "{log}");
+    }
 }
