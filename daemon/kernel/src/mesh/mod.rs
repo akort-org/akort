@@ -11,6 +11,8 @@ pub mod interlock;
 #[doc(hidden)]
 pub mod memory_vault;
 #[doc(hidden)]
+pub mod pairable;
+#[doc(hidden)]
 pub mod push;
 
 use std::collections::HashMap;

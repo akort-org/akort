@@ -16,6 +16,7 @@ pub use akort_daemon_routing::routing::accounts::{
 };
 
 pub use crate::cliproxy_refresh::{
-    record_cliproxy_snapshot, record_quota_windows, recover_moves_async, recover_moves_with_reader,
+    record_cliproxy_snapshot, recover_moves_async, recover_moves_with_reader,
     refresh_cliproxy_telemetry, spawn_cliproxy_refresh_loop,
 };
+pub use crate::observers::record_quota_windows;

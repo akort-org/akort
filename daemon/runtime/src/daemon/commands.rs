@@ -10,7 +10,10 @@ use super::{
 use crate::authz::CommandAction;
 use crate::error::unsupported;
 use crate::storage::{Decision, Tx};
-use crate::{docs, harness, mesh, mission, plan_engine, process, remote, scheduler, staging};
+use crate::{
+    docs, harness, mesh, mesh_rpc, mission, plan_engine, process, release_files, remote, scheduler,
+    staging,
+};
 
 fn requires_admission<R>(_tx: &mut Tx, _request: &R) -> Decision {
     Err(unsupported())
@@ -178,7 +181,7 @@ commands! {
         selection_ref: r.selection_ref.clone(),
     };
     GrantFilesRequest => plan_engine::grant_files, auth |_r, _id| CommandAction::GrantFiles;
-    ReleaseFilesRequest => mesh::interlock::guarded_release_files, auth |r, _id| CommandAction::ReleaseFiles {
+    ReleaseFilesRequest => release_files::guarded_release_files, auth |r, _id| CommandAction::ReleaseFiles {
         grant_id: r.grant_ref.as_ref().map(|g| g.id.clone()),
     };
     PublishContractRequest => plan_engine::contracts::publish_contract, auth |r, _id| CommandAction::PublishContract {
@@ -280,11 +283,11 @@ commands! {
 
     BeginPairingRequest => remote::begin_pairing, auth |_r, _id| CommandAction::OwnerOnly("BeginPairingRequest"), canonical identity;
     PairDeviceRequest => remote::pair_device, auth |_r, _id| CommandAction::OwnerOnly("PairDeviceRequest"), canonical identity;
-    RevokeDeviceRequest => remote::revoke_device, auth |_r, _id| CommandAction::OwnerOnly("RevokeDeviceRequest");
+    RevokeDeviceRequest => mesh::devices::revoke_device, auth |_r, _id| CommandAction::OwnerOnly("RevokeDeviceRequest");
     LaunchLocalAccountLoginRequest => requires_admission, auth |_r, _id| CommandAction::OwnerOnly("LaunchLocalAccountLoginRequest"), validate admit::launch_local_account_login, admit remediation::admit_local_account_login => remediation::launch_local_account_login, settled crate::routing::accounts::local_login_settled;
     LinkEnvironmentRequest => remote::link_environment;
     UnlinkEnvironmentRequest => remote::unlink_environment;
-    DispatchBranchRequest => mesh::service::dispatch_branch;
+    DispatchBranchRequest => mesh_rpc::service::dispatch_branch;
     RunRemoteCommandRequest => mesh::remote_command::reserve_exec;
     HandoffMissionRequest => remote::handoff_mission;
     PrepareTransferRequest => remote::prepare_transfer;

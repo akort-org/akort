@@ -10,7 +10,7 @@ pub mod fixture;
 mod host;
 #[doc(hidden)]
 pub mod internal;
-pub mod mesh;
+pub mod mesh_rpc;
 pub mod plan_engine;
 #[doc(hidden)]
 pub mod retention;
@@ -41,8 +41,13 @@ pub use akort_daemon_kernel::{Io, error::DaemonError, state::DaemonState};
 pub use akort_proto::v1;
 pub use daemon::{Actor, AkortDaemon, Command, DaemonConfig, PeerTransport};
 
+/// The mesh crate, under the path that this crate and its users name.
+pub mod mesh {
+    pub use akort_daemon_mesh::*;
+}
+
 /// The test [`mesh::lane_process::test_launcher`] re-enters this crate's test binary through.
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 const SHIM_ENTRY: &str = "shim_tests::shim_entry";
 
 // Paths that moved files still name: modules of lower crates, plus their items in `bound`.
@@ -110,7 +115,7 @@ mod projects {
     pub(crate) use akort_daemon_workspace::projects::*;
 }
 mod remote {
-    pub(crate) use crate::bound::remote::{deliver_peer_message, revoke_device};
+    pub(crate) use crate::bound::remote::deliver_peer_message;
     pub(crate) use akort_daemon_mission::remote::*;
 }
 mod updater {

@@ -21,9 +21,10 @@ use crate::authz::{self, ActorKind, ReadScope, UnknownBridge};
 use crate::daemon::{Actor, AkortDaemon, Command, PeerTransport};
 #[cfg(unix)]
 pub use crate::ipc::bind_uds;
+pub use crate::mesh::peer_addr;
 use crate::mesh::policy::{self, Rpc, Verdict};
-use crate::mesh::transport::MeshConnectInfo;
-use crate::mesh::{self, ConnCtx};
+use crate::mesh::{self, ConnCtx, conn_ctx};
+use crate::mesh_rpc;
 use crate::plan_engine::pipelining;
 use crate::state::{DaemonState, TableEntity, ref_id};
 use crate::{mission, paging, plan_engine, scheduler, stream};
@@ -38,43 +39,6 @@ pub const CREDENTIAL_HEADER: &str = "x-akort-credential";
 #[derive(Clone)]
 pub struct AkortService {
     pub(crate) daemon: Arc<AkortDaemon>,
-}
-
-/// Only for a request with no `ConnCtx`: listeners we serve insert one (TLS/Noise) or carry
-/// tonic's UDS/TCP connect info, so `InProcess` here means no socket at all.
-fn socket_transport<T>(request: &Request<T>) -> PeerTransport {
-    #[cfg(unix)]
-    if request
-        .extensions()
-        .get::<tonic::transport::server::UdsConnectInfo>()
-        .is_some()
-    {
-        return PeerTransport::UnixSocket;
-    }
-    match request.remote_addr() {
-        Some(addr) if addr.ip().to_canonical().is_loopback() => PeerTransport::LoopbackTcp,
-        Some(_) => PeerTransport::RemoteTcp,
-        None => PeerTransport::InProcess,
-    }
-}
-
-/// The transport-inserted `ConnCtx` extension, else one derived from the accepted socket (S1).
-pub(crate) fn conn_ctx<T>(request: &Request<T>) -> ConnCtx {
-    let extensions = request.extensions();
-    extensions
-        .get::<ConnCtx>()
-        .or_else(|| extensions.get::<MeshConnectInfo>().map(|info| &info.ctx))
-        .cloned()
-        .unwrap_or_else(|| ConnCtx::from_peer_transport(socket_transport(request)))
-}
-
-/// The caller's socket address, including TLS and Noise connections tonic's `remote_addr` misses.
-pub fn peer_addr<T>(request: &Request<T>) -> Option<std::net::SocketAddr> {
-    request
-        .extensions()
-        .get::<MeshConnectInfo>()
-        .and_then(|info| info.remote_addr)
-        .or_else(|| request.remote_addr())
 }
 
 /// Locality for credential checks, from the same `ConnCtx` policy sees: a TLS or Noise
@@ -1457,29 +1421,29 @@ service! {
             self.daemon.refuse_while_updating()?;
             let (actor, _) = self.authorize(&request, Rpc::CreatePairingOffer).await?;
             let ctx = conn_ctx(&request);
-            mesh::service::create_pairing_offer(&self.daemon, &actor, &ctx, request.into_inner()).await.map(Response::new)
+            mesh_rpc::service::create_pairing_offer(&self.daemon, &actor, &ctx, request.into_inner()).await.map(Response::new)
         }
         async fn pair_start(&self, request: Request<v1::PairStartRequest>) -> Result<Response<v1::PairStartResponse>, Status> {
             self.daemon.refuse_while_updating()?;
             let ctx = conn_ctx(&request);
             policy::pre_auth(Rpc::PairStart, &ctx).into_result()?;
-            mesh::service::pair_start(&self.daemon, &ctx, request.into_inner()).await.map(Response::new)
+            mesh_rpc::service::pair_start(&self.daemon, &ctx, request.into_inner()).await.map(Response::new)
         }
         async fn pair_finish(&self, request: Request<v1::PairFinishRequest>) -> Result<Response<v1::PairFinishResponse>, Status> {
             self.daemon.refuse_while_updating()?;
             let ctx = conn_ctx(&request);
             policy::pre_auth(Rpc::PairFinish, &ctx).into_result()?;
-            mesh::service::pair_finish(&self.daemon, &ctx, request.into_inner()).await.map(Response::new)
+            mesh_rpc::service::pair_finish(&self.daemon, &ctx, request.into_inner()).await.map(Response::new)
         }
         async fn get_host_pins(&self, request: Request<v1::GetHostPinsRequest>) -> Result<Response<v1::GetHostPinsResponse>, Status> {
             let ctx = conn_ctx(&request);
             policy::pre_auth(Rpc::GetHostPins, &ctx).into_result()?;
-            mesh::service::get_host_pins(&self.daemon, &ctx, request.into_inner()).await.map(Response::new)
+            mesh_rpc::service::get_host_pins(&self.daemon, &ctx, request.into_inner()).await.map(Response::new)
         }
         async fn issue_read_challenge(&self, request: Request<v1::IssueReadChallengeRequest>) -> Result<Response<v1::IssueReadChallengeResponse>, Status> {
             let (actor, verdict) = self.authorize(&request, Rpc::IssueReadChallenge).await?;
             let ctx = conn_ctx(&request);
-            mesh::service::issue_read_challenge(&self.daemon, &actor, &ctx, verdict, request.into_inner()).await.map(Response::new)
+            mesh_rpc::service::issue_read_challenge(&self.daemon, &actor, &ctx, verdict, request.into_inner()).await.map(Response::new)
         }
         async fn continue_account_login(&self, request: Request<v1::ContinueAccountLoginRequest>) -> Result<Response<v1::ContinueAccountLoginResponse>, Status> {
             self.finish_account_login(request).await
@@ -1488,7 +1452,7 @@ service! {
             self.daemon.refuse_while_updating()?;
             let (actor, _) = self.authorize(&request, Rpc::DeliverPeerMessage).await?;
             let ctx = conn_ctx(&request);
-            mesh::service::deliver_peer_message(&self.daemon, &actor, &ctx, request.into_inner()).await.map(Response::new)
+            mesh_rpc::service::deliver_peer_message(&self.daemon, &actor, &ctx, request.into_inner()).await.map(Response::new)
         }
     }
 }

@@ -14,7 +14,7 @@ pub use akort_daemon_kernel::mesh::{
 };
 pub use akort_daemon_lanes::lane::{LaneLaunch, RemoteLaneRunner};
 
-pub use akort_daemon_runtime::mesh::{conn_ctx, connection_actor};
+pub use akort_daemon_mesh::{DaemonCore, conn_ctx, connection_actor};
 
 pub mod clock {
     pub use akort_daemon_kernel::mesh::clock::{FakeBootClock, SystemBootClock};
@@ -54,24 +54,25 @@ pub mod worktree_pool {
 }
 
 pub mod coord_tunnel {
-    pub use akort_daemon_runtime::mesh::coord_tunnel::{
+    pub use akort_daemon_mesh::coord_tunnel::{
         CoordConfig, CoordHttp, CoordPushBridge, CoordTunnel, CursorCodec, HttpReply, HttpRequest,
         HyperHttp, META_DELIVERY_CURSOR, META_ENROLL_ISSUED_AT_MS, META_ENROLLED_AT_MS,
         META_OPERATOR_PUB, PushCommand, PushPlatform, RelayDialer, RevocationReport,
         TunnelConnector, TunnelLink, WakeKind, WakePrivacy, WssConnector, client_tls,
-        dial_peer_via_relay, seal_rendezvous_offer, start, start_with, tunnel_url, webpki_roots,
+        dial_peer_via_relay, seal_rendezvous_offer, tunnel_url, webpki_roots,
     };
+    pub use akort_daemon_runtime::mesh_rpc::coord::{start, start_with};
 
     #[cfg(feature = "mesh-test-hooks")]
     pub mod test_support {
-        pub use akort_daemon_runtime::mesh::coord_tunnel::test_support::{
+        pub use akort_daemon_runtime::mesh_rpc::coord_test_support::{
             NullHttp, RELAY_URL, RelayPair, relay_pair,
         };
     }
 }
 
 pub mod credentials {
-    pub use akort_daemon_runtime::mesh::credentials::{
+    pub use akort_daemon_mesh::credentials::{
         AccountRow, BROKERED_HARNESSES, CredentialConfig, CredentialError, CredentialHost,
         CredentialPeers, GrantRow, HostKeySource, LeaseGuard, LeaseStore, LeaseTokenSource,
         MeshPeers, VAULT_ENV, apply_owner_changed, class2_eligible, harness_of, install_at_boot,
@@ -83,13 +84,13 @@ pub mod credentials {
 }
 
 pub mod dialer {
-    pub use akort_daemon_runtime::mesh::dialer::{
+    pub use akort_daemon_mesh::dialer::{
         CONNECT_TIMEOUT, DialTarget, DialedPeer, Route, RouteKind, dial, is_unreachable,
     };
 }
 
 pub mod dispatch {
-    pub use akort_daemon_runtime::mesh::dispatch::{
+    pub use akort_daemon_mesh::dispatch::{
         Begin, Begun, BundleChunkStream, CUTOVER_LIST_CAP, CancelOrigin, CancelPlan,
         CutoverRefusal, DEFAULT_LEASE, DispatchHost, DispatchRow, Dispatcher, DispatcherConfig,
         LaneLayout, MAX_ACTIVE_DISPATCHES, META_CUTOVER, META_CUTOVER_PENDING_BOOT,
@@ -107,15 +108,17 @@ pub mod dispatch {
 }
 
 pub mod forward {
-    pub use akort_daemon_runtime::mesh::forward::{
-        MAX_PAYLOAD_BYTES, MAX_TTL_MS, WAVE4_COMMAND_FORWARDING, check_destination,
-        check_gateway_ingress, forward_signed_command, gateway_ingress_check, method_path,
-        relay_to_destination,
+    pub use akort_daemon_mesh::forward::{
+        MAX_PAYLOAD_BYTES, MAX_TTL_MS, check_destination, check_gateway_ingress,
+        gateway_ingress_check, relay_to_destination,
+    };
+    pub use akort_daemon_runtime::mesh_rpc::forward::{
+        WAVE4_COMMAND_FORWARDING, forward_signed_command, method_path,
     };
 }
 
 pub mod host_keys {
-    pub use akort_daemon_runtime::mesh::host_keys::{
+    pub use akort_daemon_mesh::host_keys::{
         HOST_KEYS_DIR, HOST_KEYS_FILE, HostKeys, LeafPhase, SWEEP_INTERVAL, TLS_SERVER_NAME,
         advance_leaf_rotation, converge_rotation, finalize_leaf_rotation,
         load_or_create_and_install, rotate_leaf, start,
@@ -123,7 +126,7 @@ pub mod host_keys {
 }
 
 pub mod pairing {
-    pub use akort_daemon_runtime::mesh::pairing::{
+    pub use akort_daemon_mesh::pairing::{
         CHANNEL_BINDING_REQUIRED, DEFAULT_TTL_SECS, LOCKOUT_BURNS, LOCKOUT_MS, LOCKOUT_WINDOW_MS,
         MAX_LIVE_OFFERS, MAX_TTL_SECS, MIN_PUBLISHED_TTL_SECS, MISS_BUDGET, MISS_REFILL_MS,
         OfferState, PairPath, PairSource, PairingTable, QrCoordination, RENDEZVOUS_PUBLISH_TIMEOUT,
@@ -136,8 +139,8 @@ pub mod pairing {
 
 pub mod peer_lane {
     #[cfg(feature = "mesh-test-hooks")]
-    pub use akort_daemon_runtime::mesh::peer_lane::TestHold;
-    pub use akort_daemon_runtime::mesh::peer_lane::{
+    pub use akort_daemon_mesh::peer_lane::TestHold;
+    pub use akort_daemon_mesh::peer_lane::{
         AcceptPolicy, ContainedAgentRunner, DEFAULT_LIMITS, ExitProof, HostFactory, LaneCommand,
         LaneExit, LaneReturn, MeshPeerLink, NO_LANE_COMMAND, OutReturn, PEER_LANES_DISABLED,
         PeerLanes, PeerLink, ReconcileReport, ReturnScope, ReturnUpload, boot_reconcile,
@@ -148,30 +151,31 @@ pub mod peer_lane {
 }
 
 pub mod peer_router {
-    pub use akort_daemon_runtime::mesh::peer_router::{
+    pub use akort_daemon_mesh::peer_router::{
         BOOTSTRAP_BACKOFF_BASE_MS, BOOTSTRAP_BACKOFF_MAX_MS, GET_RECEIPT_METHOD,
         MAX_MESSAGE_ID_LEN, PEER_PAYLOAD_KIND, PeerConnectedHook, PeerRouter, PeerSession,
-        dial_target, forward_signed_read, issue_read_challenge, on_peer_connected, peer_client,
-        peer_client_request_id, peer_session, receive_peer_message, relay_forward,
-        send_peer_message,
+        dial_target, issue_read_challenge, on_peer_connected, peer_client, peer_client_request_id,
+        peer_session, relay_forward, send_peer_message,
     };
+    pub use akort_daemon_runtime::mesh_rpc::peer_message::receive_peer_message;
+    pub use akort_daemon_runtime::mesh_rpc::signed_read::forward_signed_read;
 }
 
 pub mod policy {
-    pub use akort_daemon_runtime::mesh::policy::{
+    pub use akort_daemon_mesh::policy::{
         PeerCommand, PeerCommandKind, PeerCondition, PreReplay, Proof, Rpc, Verdict, check,
         fresh_peer, pre_auth, pre_replay,
     };
 }
 
 pub mod promotion {
-    pub use akort_daemon_runtime::mesh::promotion::{
+    pub use akort_daemon_mesh::promotion::{
         Promoter, PromotionOutcome, PromotionRequest, StagingRef, TARGET_MOVED, ZERO_SHA,
     };
 }
 
 pub mod read_auth {
-    pub use akort_daemon_runtime::mesh::read_auth::{
+    pub use akort_daemon_mesh::read_auth::{
         CHALLENGE_TTL_MS, CacheRow, GRANT_TTL_MS, GatewayRead, GatewayReadRequest,
         MAX_PROOF_TTL_MS, READ_STORE_TTL_MS, ReadAuthorized, ReadRequest, SWEEP_LIMIT,
         VerifiedGrant, authorize_gateway_read, evict_device, evict_peer, issue_read_challenge,
@@ -182,7 +186,7 @@ pub mod read_auth {
 }
 
 pub mod refresh {
-    pub use akort_daemon_runtime::mesh::refresh::{
+    pub use akort_daemon_mesh::refresh::{
         AccountLocks, TransferOutcome, access_token_key, activate, activate_credential_owner,
         authorize_account, decode_access, encode_access, recover_refreshes, refresh_account,
         refresh_locked, refresh_token_key, resume_activations, resume_pending_activations,
@@ -191,27 +195,33 @@ pub mod refresh {
 }
 
 pub mod remote_command {
-    pub use akort_daemon_runtime::mesh::remote_command::{
+    pub use akort_daemon_mesh::remote_command::{
         CommandReconcile, LOGS_METHOD, LogStream, MAX_ATTACHED_COMMANDS, STATE_EXEC_RESERVED,
         STATE_EXEC_UNCERTAIN, STATE_EXITED, STATE_FAILED, STATE_RUNNING, boot_reconcile,
         command_request_id, drain_attached, forget, has_unproven, logs_request_sha256,
-        notify_appended, recover_uncertain, run_remote_command, stream_remote_command_logs,
+        notify_appended, recover_uncertain,
+    };
+    pub use akort_daemon_runtime::mesh_rpc::remote_command::{
+        run_remote_command, stream_remote_command_logs,
     };
 }
 
 pub mod service {
-    pub use akort_daemon_runtime::mesh::service::{
+    pub use akort_daemon_runtime::mesh_rpc::service::{
         create_pairing_offer, deliver_peer_message, get_host_pins, issue_read_challenge,
         pair_finish, pair_start,
     };
 }
 
 pub mod transport {
-    pub use akort_daemon_runtime::mesh::transport::{
+    pub use akort_daemon_mesh::transport::{
         ALPN_H2, ALPN_MESH, HANDSHAKE_TIMEOUT, IkAdmission, ListenerConfig, MeshConnectInfo,
         MeshIo, MeshKeepalive, accept_connection, acceptor, admit, admit_ik, bind_ik,
         check_listener, mesh_endpoint, mesh_endpoint_with, mesh_server, mesh_server_with,
-        precheck_ik, serve, serve_tls_listener_with_shutdown, serve_with_shutdown,
+        precheck_ik,
+    };
+    pub use akort_daemon_runtime::mesh_rpc::serve::{
+        serve, serve_tls_listener_with_shutdown, serve_with_shutdown,
     };
 }
 

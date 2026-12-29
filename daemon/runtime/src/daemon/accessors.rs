@@ -5,11 +5,16 @@ use akort_daemon_routing::routing::provider_port::AccountProviders;
 use tokio::sync::Notify;
 
 use super::{AkortDaemon, DaemonInstance};
-use crate::error::DaemonError;
+use crate::mesh::DaemonCore;
 use crate::paging::ReadCut;
-use crate::{mesh, mission, plan_engine};
+use crate::{mission, plan_engine};
 
 impl AkortDaemon {
+    /// The host state this daemon shares with the mesh.
+    pub fn core(&self) -> &Arc<DaemonCore> {
+        &self.core
+    }
+
     pub fn title_generator(&self) -> Arc<dyn mission::title::TitleGenerator> {
         Arc::clone(&self.title_generator)
     }
@@ -44,10 +49,6 @@ impl AkortDaemon {
         &self.predecessors
     }
 
-    pub fn mesh(&self) -> &mesh::MeshHost {
-        &self.mesh
-    }
-
     pub fn desktop(&self) -> &Arc<crate::desktop::DesktopHub> {
         &self.desktop
     }
@@ -58,19 +59,6 @@ impl AkortDaemon {
 
     pub fn owner_session_token(&self) -> &str {
         self.owner_session_token.as_str()
-    }
-
-    pub fn state_dir(&self) -> &Path {
-        &self.state_dir
-    }
-
-    /// Pattern A work dirs; dispatch refuses with `Containment` when akortd has no `--mesh-work-root`.
-    pub fn mesh_work_root(&self) -> Result<&Path, DaemonError> {
-        self.mesh_work_root.as_deref().ok_or_else(|| {
-            DaemonError::Containment(
-                "mesh lanes need a work root: start akortd with --mesh-work-root".into(),
-            )
-        })
     }
 
     pub fn trusted_local_device(&self) -> Option<&str> {
@@ -91,26 +79,6 @@ impl AkortDaemon {
 
     pub fn idle_hibernate_secs(&self) -> u64 {
         self.idle_hibernate_secs
-    }
-
-    pub fn environment_id(&self) -> &str {
-        &self.store.env
-    }
-
-    pub fn stream_epoch(&self) -> &str {
-        &self.store.epoch
-    }
-
-    pub fn database_path(&self) -> &Path {
-        &self.store.path
-    }
-
-    pub fn head(&self) -> u64 {
-        self.store.head()
-    }
-
-    pub fn now(&self) -> chrono::DateTime<chrono::Utc> {
-        self.clock.now()
     }
 
     /// Fired after a commit that enqueues a `lease_revocation` or `kill_process` intent.

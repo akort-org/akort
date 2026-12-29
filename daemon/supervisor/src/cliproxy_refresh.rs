@@ -3,11 +3,9 @@ use std::time::Duration;
 
 use crate::bound::accounts::{daemon_pool, daemon_reader, read};
 use crate::error::DaemonError;
-use crate::harness::pool::QuotaWindowSample;
 use crate::routing::accounts::{
     AccountError, AccountPool, MoveFence, MoveOutcome, PendingRow, RecoverError,
     enabled_cliproxy_targets, load, pending_moves, proxy_targets, record_cliproxy_snapshot_in_tx,
-    record_quota_windows_in_tx,
 };
 use crate::routing::cliproxy::{AuthFileSnapshot, ProxyReader};
 
@@ -105,27 +103,6 @@ async fn recover_one(
         .map_err(|status| RecoverError::Fatal(status.to_string()))?
         .map_err(|rejection| RecoverError::Fatal(format!("{:?}", rejection.issue())))?
         .map_err(RecoverError::Move)
-}
-
-/// Records quota telemetry on the writer, so a later `daemon.host` call observes it committed.
-pub async fn record_quota_windows(
-    daemon: &crate::daemon::AkortDaemon,
-    account_key: &str,
-    windows: Vec<QuotaWindowSample>,
-) {
-    if windows.is_empty() {
-        return;
-    }
-    let key = account_key.to_owned();
-    if let Err(status) = daemon
-        .host(move |tx| {
-            record_quota_windows_in_tx(tx, &key, &windows);
-            Ok(())
-        })
-        .await
-    {
-        tracing::debug!(%status, "quota window telemetry was not recorded");
-    }
 }
 
 /// [`record_cliproxy_snapshot_in_tx`] for a snapshot fetched outside the writer.

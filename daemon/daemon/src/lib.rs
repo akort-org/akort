@@ -32,13 +32,14 @@ pub mod telemetry;
 pub mod tray_host;
 pub mod updater;
 
+use akort_daemon_harness::observers;
 pub use akort_daemon_kernel::{Io, failpoint, failpoint_async};
 use akort_daemon_mission::usage_record;
 use akort_daemon_runtime::bound;
 pub use akort_daemon_runtime::{mesh_router, router, router_with};
 use akort_daemon_supervisor::{
-    cliproxy_refresh, docs_watch, observers, pr_poller, process_effects, rotation_sink,
-    schedule_loop, update_check, watchers,
+    cliproxy_refresh, docs_watch, pr_poller, process_effects, rotation_sink, schedule_loop,
+    update_check, watchers,
 };
 pub use akort_proto::v1;
 pub use authz::ActorKind;

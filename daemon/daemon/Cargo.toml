@@ -13,7 +13,7 @@ workspace = true
 [features]
 default = []
 dev-insecure-plaintext = ["akort-daemon-runtime/dev-insecure-plaintext"]
-mesh-test-hooks = ["akort-daemon-kernel/mesh-test-hooks", "akort-daemon-lanes/mesh-test-hooks", "akort-daemon-mcp/mesh-test-hooks", "akort-daemon-runtime/mesh-test-hooks"]
+mesh-test-hooks = ["akort-daemon-kernel/mesh-test-hooks", "akort-daemon-lanes/mesh-test-hooks", "akort-daemon-mcp/mesh-test-hooks", "akort-daemon-mesh/mesh-test-hooks", "akort-daemon-runtime/mesh-test-hooks"]
 
 [lib]
 name = "akort_daemon"
@@ -54,10 +54,12 @@ required-features = ["mesh-test-hooks"]
 [dependencies]
 akort-daemon-authz.workspace = true
 akort-daemon-containment.workspace = true
+akort-daemon-harness.workspace = true
 akort-daemon-import.workspace = true
 akort-daemon-kernel.workspace = true
 akort-daemon-lanes.workspace = true
 akort-daemon-mcp.workspace = true
+akort-daemon-mesh.workspace = true
 akort-daemon-mission.workspace = true
 akort-daemon-plan-engine.workspace = true
 akort-daemon-routing.workspace = true

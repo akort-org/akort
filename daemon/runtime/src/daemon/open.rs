@@ -10,6 +10,7 @@ use super::{
     AkortDaemon, DaemonConfig, DaemonInstance, SESSION_TOKEN_FILE, acquire_state_lock,
     lock_state_dir_for_open, reconcile_bridge_files_at, record_store_owner,
 };
+use crate::bound::account_fence::RoutingAccountFence;
 use crate::error::DaemonError;
 use crate::storage::{self, OpenOptions, Store};
 use crate::{fixture, mesh, mission, plan_engine, remote};
@@ -148,12 +149,12 @@ impl AkortDaemon {
             );
         }
         tracing::info!(environment = %store.env, path = %store.path.display(), "akortd state opened");
+        let store = Arc::new(store);
         let daemon = Arc::new(Self {
-            store,
-            clock: config.clock,
+            store: Arc::clone(&store),
+            clock: Arc::clone(&config.clock),
             outbox_notify,
             outbox_parked: Arc::new(Notify::new()),
-            shutdown_tx,
             active_outbox_workers: Arc::new(AtomicUsize::new(0)),
             agent_runner: config.agent_runner,
             title_generator: config.title_generator,
@@ -161,8 +162,6 @@ impl AkortDaemon {
             user_home: config.user_home,
             active_title_jobs: Arc::new(parking_lot::Mutex::new(std::collections::HashSet::new())),
             self_weak: std::sync::OnceLock::new(),
-            state_dir,
-            state_lock: parking_lot::Mutex::new(state_lock),
             instance,
             predecessors,
             trusted_local_device: config.trusted_local_device,
@@ -173,8 +172,6 @@ impl AkortDaemon {
             idle_hibernate_secs: config.idle_hibernate_secs,
             #[cfg(any(test, feature = "dev-insecure-plaintext"))]
             allow_insecure_plaintext_remote: config.allow_insecure_plaintext_remote,
-            mesh,
-            mesh_work_root,
             workspaces: config.workspaces,
             verify: config.verify,
             akd_bridge: crate::design::akd_bridge::AkortDesignBridge::new(config.akd_bridge),
@@ -183,9 +180,19 @@ impl AkortDaemon {
             schedule_notify: Arc::new(Notify::new()),
             desktop: Arc::default(),
             draining_for_update: Arc::new(AtomicBool::new(false)),
-            _state_dir_pin: state_dir_pin,
             #[cfg(test)]
             enqueue_probe: parking_lot::Mutex::new(None),
+            core: Arc::new(mesh::DaemonCore::new(mesh::CoreParts {
+                store,
+                clock: config.clock,
+                shutdown_tx,
+                state_dir,
+                mesh,
+                mesh_work_root,
+                account_fence: Arc::new(RoutingAccountFence),
+                state_lock,
+                state_dir_pin,
+            })),
         });
         let _ = daemon.self_weak.set(Arc::downgrade(&daemon));
         mission::title::recover_pending_auto_titles(&daemon);
@@ -194,7 +201,7 @@ impl AkortDaemon {
 
     /// Tells every worker to stop; the writer and the state lock stay held so that they can finish what they began.
     pub fn signal_shutdown(&self) {
-        self.shutdown_tx.send_replace(true);
+        self.core.signal_shutdown();
         self.outbox_notify.notify_waiters();
         self.schedule_notify.notify_waiters();
     }
@@ -202,10 +209,6 @@ impl AkortDaemon {
     /// Closes the writer and lets a successor in; join whatever may still move a worktree first.
     pub fn shutdown(&self) {
         self.signal_shutdown();
-        if let Some(credentials) = self.mesh.credentials() {
-            credentials.drain();
-        }
-        self.store.shutdown();
-        self.state_lock.lock().take();
+        self.core.shutdown();
     }
 }

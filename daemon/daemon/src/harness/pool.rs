@@ -16,9 +16,9 @@ pub use super::adapters::{
 };
 pub use crate::observers::{AdvisoryBridge, UsageRecorder};
 pub use crate::usage_record::usage_event_id;
-pub use akort_daemon_supervisor::harness::adapters::claude::{
+pub use akort_daemon_harness::adapters::claude::{
     claude_disallowed_tools, claude_disallowed_tools_arg,
 };
-pub use akort_daemon_supervisor::harness::adapters::codex::codex_disabled_features;
-pub use akort_daemon_supervisor::harness::adapters::opencode::opencode_disabled_tools;
+pub use akort_daemon_harness::adapters::codex::codex_disabled_features;
+pub use akort_daemon_harness::adapters::opencode::opencode_disabled_tools;
 pub use akort_providers::registry::RuntimeTable;

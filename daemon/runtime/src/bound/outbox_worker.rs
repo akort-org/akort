@@ -439,7 +439,7 @@ impl AkortDaemon {
         )>,
     ) -> tokio::task::JoinHandle<()> {
         let daemon = Arc::clone(self);
-        let mut daemon_shutdown = self.shutdown_tx.subscribe();
+        let mut daemon_shutdown = self.shutdown_receiver();
         let guard = OutboxWorkerGuard {
             active: self.active_outbox_workers.clone(),
         };

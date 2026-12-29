@@ -8,31 +8,18 @@ use tonic::Status;
 
 use crate::daemon::AkortDaemon;
 use crate::error::{invalid, issue, issue_status as map_issue, not_found, revision_conflict};
+use crate::mesh::peer_envelope::{peer_message_key, peer_message_settled, verify_peer_envelope};
 use crate::mission::{bump, revision};
 use crate::remote::{
     PEER_ATTEMPTS, PeerError, RemotePeer, SlotLease, SlotReservation, ToolCall, ToolExecutor,
     ToolOutcome, TransferReceipt, accept_transfer, close_reservation, enqueue_slot_reservation,
-    mark_intent_done, peer_message_key, peer_message_settled, reserve_slot,
-    transfer_receipt_matches, verify_peer_envelope,
+    mark_intent_done, reserve_slot, transfer_receipt_matches,
 };
 use crate::state::TransferAck;
 use crate::storage::{Accepted, Decision, Tx};
 use crate::{Io, scheduler};
 
-pub(crate) fn revoke_device(tx: &mut Tx, request: &v1::RevokeDeviceRequest) -> Decision {
-    let mut device = tx
-        .get::<v1::Device>(&request.device_id)
-        .cloned()
-        .ok_or_else(not_found)?;
-    device.revoked = true;
-    crate::mesh::revoke_device_key(tx, &request.device_id)?;
-    let rev = bump(&mut device.r#ref);
-    let result = device.r#ref.clone();
-    tx.put(device);
-    Ok(Accepted::completed(rev, result))
-}
-
-/// Verified peer delivery into the inbox, pending until applied and [`complete_peer_message`] runs.
+/// Verified peer delivery into the inbox, pending until applied and `complete_peer_message` runs.
 pub fn deliver_peer_message(tx: &mut Tx, request: &v1::DeliverPeerMessageRequest) -> Decision {
     if request.origin_id.is_empty()
         || request.message_id.is_empty()
