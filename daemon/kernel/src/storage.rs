@@ -1,6 +1,8 @@
 //! SQLite WAL event store: one writer thread per state database, an atomic commit of projection
 //! rows + ordered events + receipt + outbox, and short read transactions on a separate connection.
 
+#[doc(hidden)]
+pub mod codec;
 mod event_usage;
 mod events;
 mod flush;

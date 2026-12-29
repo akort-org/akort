@@ -37,6 +37,7 @@ tracing.workspace = true
 uuid.workspace = true
 webpki-roots.workspace = true
 zeroize.workspace = true
+zstd.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true
