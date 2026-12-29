@@ -187,7 +187,7 @@ fn independent_repo_inside_dot_worktrees_is_not_folded() {
         assert_eq!(inspect_git_checkout(sub), Ok(GitCheckoutKind::Standalone));
         assert_eq!(
             resolve_workspace_path(&pstr(sub), std::slice::from_ref(&outer_c)),
-            ResolvedWorkspace::Canonical(canonical_or_norm(sub))
+            ResolvedWorkspace::Canonical(canonical_or_norm(Path::new(&pstr(sub))))
         );
     }
 

@@ -32,8 +32,10 @@ impl Drop for TempDir {
     }
 }
 
+/// The path as text, with the host's separators only: fixtures join parts such as `a/b`.
 pub(super) fn pstr(p: &Path) -> String {
-    p.to_str().unwrap().to_owned()
+    let native: PathBuf = p.components().collect();
+    native.to_str().unwrap().to_owned()
 }
 
 pub(super) fn git(cwd: &Path, args: &[&str]) {
