@@ -51,10 +51,10 @@ pub const MAX_SCHEDULE_TASK_RECORD_BYTES: usize = MAX_SCHEDULE_TITLE_BYTES
     + 2_048;
 
 pub const MAX_ACTION_PROMPT_REQUEST_ROW_BYTES: usize = 8 * 1024;
-/// Headroom an open prompt leaves so that recording its answer always fits the row cap.
-pub const ACTION_PROMPT_RESOLUTION_RESERVE_BYTES: usize = 512;
+/// Headroom an open prompt leaves for `ref.revision` varint growth when resolved.
+pub const ACTION_PROMPT_REVISION_RESERVE_BYTES: usize = 16;
 pub const MAX_ACTION_PROMPT_UNRESOLVED_ROW_BYTES: usize =
-    MAX_ACTION_PROMPT_REQUEST_ROW_BYTES - ACTION_PROMPT_RESOLUTION_RESERVE_BYTES;
+    MAX_ACTION_PROMPT_REQUEST_ROW_BYTES - ACTION_PROMPT_REVISION_RESERVE_BYTES;
 pub const MAX_ACTION_PROMPT_DEDUP_KEY_BYTES: usize = 160;
 pub const MAX_ACTION_PROMPT_CATEGORY_BYTES: usize = 64;
 pub const MAX_ACTION_PROMPT_TITLE_BYTES: usize = 160;
@@ -850,18 +850,6 @@ fn ref_text_bytes(r: Option<&v1::Ref>) -> usize {
     r.map_or(0, |r| r.kind.len() + r.id.len() + r.environment_id.len())
 }
 
-fn resolution_text_bytes(resolution: &v1::RequestResolution) -> usize {
-    use v1::request_answer::Answer;
-    let answer = resolution.answer.as_ref().and_then(|a| a.answer.as_ref());
-    resolution.actor_id.len()
-        + resolution.device_id.len()
-        + match answer {
-            Some(Answer::OptionKey(key)) => key.len(),
-            Some(Answer::CustomRef(r)) => ref_text_bytes(Some(r)),
-            Some(Answer::Approval(_)) | None => 0,
-        }
-}
-
 fn action_prompt_text_bytes(prompt: &v1::ActionPromptBody) -> usize {
     use v1::prompt_action::Behavior;
     let detail = |d: &v1::PromptDetail| {
@@ -882,7 +870,7 @@ fn action_prompt_text_bytes(prompt: &v1::ActionPromptBody) -> usize {
         + prompt.actions.iter().map(action).sum::<usize>()
 }
 
-/// Resident size of an `ActionPrompt` request row, shared by the daemon and its clients.
+/// Resident size of an `ActionPrompt` request row, excluding `resolution` (matching other request kinds).
 pub fn estimate_action_prompt_request_row_bytes(request: &v1::OwnerRequest) -> usize {
     let text = |s: &Option<String>| s.as_deref().map_or(0, str::len);
     let body = match &request.body {
@@ -897,16 +885,20 @@ pub fn estimate_action_prompt_request_row_bytes(request: &v1::OwnerRequest) -> u
         + text(&request.source_mission_title)
         + text(&request.source_agent_title)
         + text(&request.source_agent_role)
-        + request.resolution.as_ref().map_or(0, resolution_text_bytes)
         + body
 }
 
-/// The larger of the resident estimate and the wire size, so neither can exceed the cap.
+/// The larger of the resident estimate and the wire size, excluding field 12 (`resolution`).
 pub fn action_prompt_request_budget_bytes(request: &v1::OwnerRequest) -> usize {
-    estimate_action_prompt_request_row_bytes(request).max(request.encoded_len())
+    let resolution_wire_len = request
+        .resolution
+        .as_ref()
+        .map_or(0, |r| prost::encoding::message::encoded_len(12, r));
+    let payload_wire_len = request.encoded_len().saturating_sub(resolution_wire_len);
+    estimate_action_prompt_request_row_bytes(request).max(payload_wire_len)
 }
 
-/// Open prompts must leave [`ACTION_PROMPT_RESOLUTION_RESERVE_BYTES`] free; resolved ones may use the full cap.
+/// Open prompts must leave [`ACTION_PROMPT_REVISION_RESERVE_BYTES`] free; resolved ones may use the full cap.
 pub fn validate_action_prompt_owner_request_budget(
     request: &v1::OwnerRequest,
 ) -> Result<(), ConversionError> {

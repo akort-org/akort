@@ -1643,9 +1643,10 @@ fn pad_action_prompt_row(request: &mut v1::OwnerRequest, target: usize) {
 #[test]
 fn open_action_prompt_rows_reserve_room_for_their_resolution() {
     use akort_proto::{
-        ACTION_PROMPT_RESOLUTION_RESERVE_BYTES, MAX_ACTION_PROMPT_REQUEST_ROW_BYTES,
+        ACTION_PROMPT_REVISION_RESERVE_BYTES, MAX_ACTION_PROMPT_REQUEST_ROW_BYTES,
         MAX_ACTION_PROMPT_UNRESOLVED_ROW_BYTES, action_prompt_request_budget_bytes,
-        validate_action_prompt_answer, validate_action_prompt_owner_request_budget,
+        estimate_action_prompt_request_row_bytes, validate_action_prompt_answer,
+        validate_action_prompt_owner_request_budget,
     };
     let mut prompt = action_prompt();
     prompt.actions[0].action_id = "k".repeat(64);
@@ -1669,8 +1670,8 @@ fn open_action_prompt_rows_reserve_room_for_their_resolution() {
         ..Default::default()
     };
     let resolution = v1::RequestResolution {
-        actor_id: "a".repeat(64),
-        device_id: "d".repeat(64),
+        actor_id: "a".repeat(512),
+        device_id: "d".repeat(1_024),
         resolved_at: Some(prost_types::Timestamp {
             seconds: 1_800_000_000,
             nanos: 999_999_999,
@@ -1689,9 +1690,26 @@ fn open_action_prompt_rows_reserve_room_for_their_resolution() {
     assert_eq!(validate_action_prompt_answer(&prompt, answer), Ok(()));
     answered.resolution = Some(resolution.clone());
     answered.r#ref.as_mut().expect("ref").revision = u64::MAX;
-    let grown = action_prompt_request_budget_bytes(&answered);
-    assert!(grown > MAX_ACTION_PROMPT_UNRESOLVED_ROW_BYTES);
-    assert!(answered.encoded_len() - open.encoded_len() <= ACTION_PROMPT_RESOLUTION_RESERVE_BYTES);
+    let mut without_resolution = answered.clone();
+    without_resolution.resolution = None;
+    let resolution_wire_len = prost::encoding::message::encoded_len(12, &resolution);
+    assert_eq!(
+        answered.encoded_len().saturating_sub(resolution_wire_len),
+        without_resolution.encoded_len()
+    );
+    assert_eq!(
+        estimate_action_prompt_request_row_bytes(&answered),
+        estimate_action_prompt_request_row_bytes(&open)
+    );
+    assert_eq!(
+        action_prompt_request_budget_bytes(&answered),
+        action_prompt_request_budget_bytes(&without_resolution)
+    );
+    assert!(
+        without_resolution.encoded_len() - open.encoded_len()
+            <= ACTION_PROMPT_REVISION_RESERVE_BYTES
+    );
+    assert!(answered.encoded_len() > MAX_ACTION_PROMPT_REQUEST_ROW_BYTES);
     assert_eq!(
         validate_action_prompt_owner_request_budget(&answered),
         Ok(())
@@ -1717,6 +1735,7 @@ fn open_action_prompt_rows_reserve_room_for_their_resolution() {
     full.resolution = Some(resolution);
     let mut over = full.clone();
     pad_action_prompt_row(&mut full, MAX_ACTION_PROMPT_REQUEST_ROW_BYTES);
+    assert!(full.encoded_len() > MAX_ACTION_PROMPT_REQUEST_ROW_BYTES);
     assert_eq!(validate_action_prompt_owner_request_budget(&full), Ok(()));
     pad_action_prompt_row(&mut over, MAX_ACTION_PROMPT_REQUEST_ROW_BYTES + 1);
     assert!(validate_action_prompt_owner_request_budget(&over).is_err());

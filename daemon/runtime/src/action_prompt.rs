@@ -659,11 +659,29 @@ mod tests {
 
         let answer = answer_req(&emitted.id, option_answer(&option_key));
         host_tx(&daemon, move |tx| {
+            static LONG_ACTOR: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+            static LONG_DEVICE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+            tx.actor = LONG_ACTOR.get_or_init(|| "a".repeat(512)).as_str();
+            tx.device = LONG_DEVICE.get_or_init(|| "d".repeat(1_024)).as_str();
             mission::answer_request(tx, &answer).map(|_| ())
         })
         .await
         .expect("a prompt at the budget stays answerable");
-        assert!(budget_of(&emitted.id) > MAX);
+        daemon.read(|state| {
+            use prost::Message;
+            let row = state
+                .get::<v1::OwnerRequest>(&emitted.id)
+                .expect("answered prompt");
+            let res = row.resolution.as_ref().expect("resolution");
+            assert_eq!(res.actor_id.len(), 512);
+            assert_eq!(res.device_id.len(), 1_024);
+            assert!(row.encoded_len() > akort_proto::MAX_ACTION_PROMPT_REQUEST_ROW_BYTES);
+            assert_eq!(
+                akort_proto::validate_action_prompt_owner_request_budget(row),
+                Ok(())
+            );
+        });
+        assert!(budget_of(&emitted.id) <= akort_proto::MAX_ACTION_PROMPT_REQUEST_ROW_BYTES);
         assert_eq!(state_of(&daemon, AGENT), Some(v1::AgentState::Running));
     }
 }

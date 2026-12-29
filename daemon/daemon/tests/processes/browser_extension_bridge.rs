@@ -1946,6 +1946,10 @@ mod unix {
 
         /// Spawns the real native host for the minted `default` profile and waits for its hub session.
         async fn connect_host(&self, binary: &Path) -> Host {
+            self.connect_host_for_profile(binary, "default").await
+        }
+
+        async fn connect_host_for_profile(&self, binary: &Path, profile_id: &str) -> Host {
             let mut child = tokio::process::Command::new(binary)
                 .arg(format!("--endpoint=unix://{}", self.socket.display()))
                 .arg(format!("--state-dir={}", self.state_dir().display()))
@@ -1968,7 +1972,7 @@ mod unix {
             assert_eq!(hello["daemon_connected"], true, "{hello}");
             tokio::time::timeout(
                 std::time::Duration::from_secs(60),
-                akort_daemon::browser::bridge_session_connected(&self.daemon, "default"),
+                akort_daemon::browser::bridge_session_connected(&self.daemon, profile_id),
             )
             .await
             .expect("host dials the bridge hub");
@@ -2073,6 +2077,14 @@ mod unix {
             .as_str()
             .expect("binding_id")
             .to_owned();
+        assert!(
+            rig.list(Some(&agent), None)
+                .await
+                .expect("list before retry")
+                .rows
+                .is_empty(),
+            "popup tab is invisible before owner Retry"
+        );
         let receipt = rig
             .answer_option(None, &prompt_id, "retry")
             .await
@@ -2089,6 +2101,25 @@ mod unix {
         assert_eq!(
             listed[0].attachment,
             Some(v1::BrowserTabAttachment::UserAttached as i32)
+        );
+
+        let other = rig.agent(ids::AGENT_MAP_VIEW, "lead").await;
+        assert!(
+            rig.list(Some(&other), None)
+                .await
+                .expect("other list")
+                .rows
+                .is_empty(),
+            "another agent cannot see a popup tab granted to the first agent"
+        );
+        let other_denied = rig
+            .invoke(Some(&other), tool, &listed[0], json!({}))
+            .await
+            .expect_err("another agent cannot invoke the popup tab");
+        assert_eq!(
+            other_denied.code(),
+            Code::PermissionDenied,
+            "{other_denied:?}"
         );
 
         let refused = rig
@@ -2120,6 +2151,37 @@ mod unix {
         }
         let response = response.expect("agent invoke");
         assert_eq!(result_json(&response)["text"], "popup page");
+        drop(host);
+        rig.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn unbound_call_with_only_disconnected_profile_binding_prompts_no_tab_attached() {
+        let binary = host_binary();
+        let rig = Rig::without_executor().await;
+        let agent = rig.agent(ids::AGENT_EVENTS, "lead").await;
+        let _offline = rig
+            .bound(None, &binding(ids::AGENT_EVENTS, "offline-prof", "tab-off"))
+            .await;
+
+        let (missing_id, missing_prompt) = rig.action_prompt(
+            &rig.invoke_unbound(&agent, v1::BrowserTool::GetPageText)
+                .await,
+        );
+        assert_eq!(missing_prompt.category, "browser.extension_missing");
+        let retried = rig
+            .answer_option(None, &missing_id, "retry")
+            .await
+            .expect("retry extension missing");
+        assert_eq!(phase(&retried), v1::ReceiptPhase::Completed, "{retried:?}");
+
+        rig.mint("online-prof").await;
+        let host = rig.connect_host_for_profile(&binary, "online-prof").await;
+        let (_, no_tab_prompt) = rig.action_prompt(
+            &rig.invoke_unbound(&agent, v1::BrowserTool::GetPageText)
+                .await,
+        );
+        assert_eq!(no_tab_prompt.category, "browser.no_tab_attached");
         drop(host);
         rig.stop().await;
     }

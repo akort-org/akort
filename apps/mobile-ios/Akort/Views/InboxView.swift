@@ -248,9 +248,13 @@ public struct InboxView: View {
                                 onCopyUnsent: {
                                     copyUnsentReply(for: item)
                                 },
-                                onSend: { answer in
+                                onSend: { answer, optionKey in
                                     Task {
-                                        await store.submitNeedsYouAnswerAsync(requestId: item.requestId, answer: answer)
+                                        await store.submitNeedsYouAnswerAsync(
+                                            requestId: item.requestId,
+                                            answer: answer,
+                                            optionKey: optionKey
+                                        )
                                         if !store.needsYouItems.contains(where: { $0.requestId == item.requestId }) {
                                             recordRecentDecision(item: item, outcome: answer)
                                         }
@@ -376,14 +380,21 @@ private struct DecisionCardView: View {
     @Binding var customReply: String
     let copiedNotice: Bool
     let onCopyUnsent: () -> Void
-    let onSend: (String) -> Void
+    let onSend: (String, String?) -> Void
 
     private var acceptsCustomReply: Bool { item.kind != .actionPrompt }
+
+    private var resolvedOptionKey: String? {
+        let trimmed = customReply.trimmingCharacters(in: .whitespacesAndNewlines)
+        if acceptsCustomReply && !trimmed.isEmpty { return nil }
+        guard let id = selectedOptionId else { return nil }
+        return item.options.first(where: { $0.id == id })?.id
+    }
 
     private var resolvedAnswer: String {
         let trimmed = customReply.trimmingCharacters(in: .whitespacesAndNewlines)
         if acceptsCustomReply && !trimmed.isEmpty { return trimmed }
-        if let id = selectedOptionId,
+        if let id = resolvedOptionKey,
            let match = item.options.first(where: { $0.id == id }) {
             return match.label
         }
@@ -471,7 +482,7 @@ private struct DecisionCardView: View {
                 }
 
                 Button {
-                    onSend(resolvedAnswer)
+                    onSend(resolvedAnswer, resolvedOptionKey)
                 } label: {
                     Text("inbox.send_answer")
                         .font(AkortTypography.sectionTitle)

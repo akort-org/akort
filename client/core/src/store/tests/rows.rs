@@ -572,8 +572,8 @@ fn action_prompt_admission_matches_the_daemon_budget_at_both_boundaries() {
     }
     let mut resolved = open.clone();
     resolved.resolution = Some(v1::RequestResolution {
-        actor_id: "a".repeat(64),
-        device_id: "d".repeat(64),
+        actor_id: "a".repeat(512),
+        device_id: "d".repeat(1_024),
         resolved_at: Some(prost_types::Timestamp {
             seconds: 1_800_000_000,
             nanos: 999_999_999,
@@ -582,6 +582,10 @@ fn action_prompt_admission_matches_the_daemon_budget_at_both_boundaries() {
             answer: Some(v1::request_answer::Answer::OptionKey("k".repeat(64))),
         }),
     });
+    assert_eq!(
+        estimate_owner_request_row_bytes(&resolved),
+        estimate_owner_request_row_bytes(&open)
+    );
     for (base, size, admitted) in [
         (&open, open_max, true),
         (&open, open_max + 1, false),
@@ -596,6 +600,10 @@ fn action_prompt_admission_matches_the_daemon_budget_at_both_boundaries() {
             estimate_owner_request_row_bytes(&row),
             akort_proto::estimate_action_prompt_request_row_bytes(&row)
         );
+        if row.resolution.is_some() && size == MAX_ACTION_PROMPT_REQUEST_ROW_BYTES {
+            use prost::Message;
+            assert!(row.encoded_len() > MAX_ACTION_PROMPT_REQUEST_ROW_BYTES);
+        }
         let daemon = akort_proto::validate_action_prompt_owner_request_budget(&row);
         assert_eq!(daemon.is_ok(), admitted, "daemon budget at {size}");
         assert_eq!(

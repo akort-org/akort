@@ -80,7 +80,7 @@ private enum class InboxFilter(val labelRes: Int) {
 @Composable
 fun InboxScreen(
     state: AkortUiState,
-    onSubmitAnswer: (String, String) -> Unit,
+    onSubmitAnswer: (String, String, String?) -> Unit,
     actions: InboxActions = InboxActions()
 ) {
     var filter by rememberSaveable { mutableStateOf(InboxFilter.All) }
@@ -182,8 +182,13 @@ fun InboxScreen(
             val selectedOpt = selectedOptionByRequest[item.requestId]
             val acceptsCustomReply = item.kind != NeedsYouKind.ActionPrompt
             val customReply = if (acceptsCustomReply) customReplyByRequest[item.requestId].orEmpty() else ""
+            val resolvedOptionKey = if (customReply.trim().isNotEmpty()) {
+                null
+            } else {
+                item.options.firstOrNull { it.id == selectedOpt }?.id
+            }
             val resolvedAnswer = customReply.trim().ifEmpty {
-                item.options.firstOrNull { it.id == selectedOpt }?.label.orEmpty()
+                item.options.firstOrNull { it.id == resolvedOptionKey }?.label.orEmpty()
             }
             val isPrimaryHost = index == 0 && item.desktopOutcome == null
             val sendEnabled = resolvedAnswer.isNotEmpty() && !state.isEnvironmentDisconnected
@@ -373,7 +378,7 @@ fun InboxScreen(
                         }
 
                         Button(
-                            onClick = { onSubmitAnswer(item.requestId, resolvedAnswer) },
+                            onClick = { onSubmitAnswer(item.requestId, resolvedAnswer, resolvedOptionKey) },
                             enabled = sendEnabled,
                             modifier = Modifier
                                 .fillMaxWidth()

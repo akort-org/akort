@@ -1284,6 +1284,62 @@ pub fn steer(tx: &mut Tx, request: &v1::SteerRequest) -> Decision {
 }
 
 #[doc(hidden)]
+pub const BROWSER_NO_TAB_ATTACHED_CATEGORY: &str = "browser.no_tab_attached";
+#[doc(hidden)]
+pub const BROWSER_POPUP_GRANT_PREFIX: &str = "browser.popup_grant|";
+#[doc(hidden)]
+pub const BROWSER_USER_ATTACHED_ACTOR: &str = "owner";
+#[doc(hidden)]
+pub const BROWSER_USER_ATTACHED_MISSION: &str = "user-attached";
+#[doc(hidden)]
+pub const BROWSER_USER_ATTACHED_ATTACHMENT: &str = "user_attached";
+#[doc(hidden)]
+pub const BROWSER_TAB_GROUP_ATTACHMENT: &str = "akort_tab_group";
+
+#[doc(hidden)]
+pub fn browser_popup_grant_key(mission_id: &str, agent_id: &str, binding_id: &str) -> String {
+    format!("{BROWSER_POPUP_GRANT_PREFIX}{mission_id}|{agent_id}|{binding_id}")
+}
+
+fn grant_live_popup_tabs(
+    sql: &rusqlite::Connection,
+    mission_id: &str,
+    agent_id: &str,
+) -> Result<(), crate::error::Rejection> {
+    let mut stmt = sql
+        .prepare(
+            "SELECT binding_id FROM browser_tab_policies
+             WHERE revoked_at_ms IS NULL AND actor = ?1 AND mission_id = ?2 AND attachment = ?3",
+        )
+        .map_err(|error| {
+            tracing::error!(%error, "browser_tab_policies lookup failed");
+            issue(IssueCode::ProviderFailure)
+        })?;
+    let binding_ids = stmt
+        .query_map(
+            params![
+                BROWSER_USER_ATTACHED_ACTOR,
+                BROWSER_USER_ATTACHED_MISSION,
+                BROWSER_USER_ATTACHED_ATTACHMENT,
+            ],
+            |row| row.get::<_, String>(0),
+        )
+        .and_then(|rows| rows.collect::<Result<Vec<_>, _>>())
+        .map_err(|error| {
+            tracing::error!(%error, "browser_tab_policies scan failed");
+            issue(IssueCode::ProviderFailure)
+        })?;
+    for binding_id in binding_ids {
+        let key = browser_popup_grant_key(mission_id, agent_id, &binding_id);
+        crate::storage::set_meta(sql, &key, "1").map_err(|error| {
+            tracing::error!(%error, "browser popup grant write failed");
+            issue(IssueCode::ProviderFailure)
+        })?;
+    }
+    Ok(())
+}
+
+#[doc(hidden)]
 pub fn answer_request(tx: &mut Tx, request: &v1::AnswerRequestRequest) -> Decision {
     let mut owner_request = tx
         .get::<v1::OwnerRequest>(&request.request_id)
@@ -1299,6 +1355,7 @@ pub fn answer_request(tx: &mut Tx, request: &v1::AnswerRequestRequest) -> Decisi
     }
     let answer = request.answer.clone().ok_or_else(invalid)?;
     let mut action_prompt_label = None;
+    let mut grant_popup_tabs = false;
     match (&owner_request.body, &answer.answer) {
         (Some(v1::owner_request::Body::ActionPrompt(prompt)), _) => {
             akort_proto::validate_action_prompt_answer(prompt, &answer).map_err(|_| invalid())?;
@@ -1309,6 +1366,8 @@ pub fn answer_request(tx: &mut Tx, request: &v1::AnswerRequestRequest) -> Decisi
                     .find(|action| &action.action_id == key)
                     .map(|action| action.label.clone())
                     .or_else(|| Some(key.clone()));
+                grant_popup_tabs =
+                    prompt.category == BROWSER_NO_TAB_ATTACHED_CATEGORY && key == "retry";
             }
         }
         (
@@ -1337,12 +1396,23 @@ pub fn answer_request(tx: &mut Tx, request: &v1::AnswerRequestRequest) -> Decisi
     });
     let rev = bump(&mut owner_request.r#ref);
     let source = owner_request.source_id.clone();
+    let source_mission_id = owner_request.source_mission_id.clone();
     let result = owner_request.r#ref.clone();
     let was_ask_parent = matches!(
         owner_request.body,
         Some(v1::owner_request::Body::Escalation(_))
     );
     tx.put(owner_request);
+    if grant_popup_tabs {
+        if let Some(mission_id) = mission_of_agent(tx.state(), &source)
+            .filter(|m| !m.is_empty())
+            .or_else(|| source_mission_id.filter(|m| !m.is_empty()))
+        {
+            grant_live_popup_tabs(tx.sql, &mission_id, &source)?;
+        } else {
+            tracing::warn!(source_id = %source, "cannot grant popup tabs: agent mission unknown");
+        }
+    }
     let still_blocked = tx
         .rows::<v1::OwnerRequest>()
         .values()
