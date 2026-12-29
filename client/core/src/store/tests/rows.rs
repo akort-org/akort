@@ -5,8 +5,10 @@ use super::helpers::{
     update_status,
 };
 use crate::store::bounded::check_row;
+use crate::store::validate::check_owner_request;
 use crate::store::{
-    MAX_ACCOUNT_SOURCE_ROW_BYTES, MAX_BROWSER_ORIGIN_REQUEST_ROW_BYTES, MAX_DESIGN_GATE_ROW_BYTES,
+    MAX_ACCOUNT_SOURCE_ROW_BYTES, MAX_ACTION_PROMPT_REQUEST_ROW_BYTES,
+    MAX_BROWSER_ORIGIN_REQUEST_ROW_BYTES, MAX_DESIGN_GATE_ROW_BYTES,
     MAX_MODEL_APPROVAL_REQUEST_ROW_BYTES, MAX_PR_GUIDE_ENTRY_ROW_BYTES, MAX_REQUESTS_RESIDENCY,
     MAX_SCHEDULED_TASK_ROW_BYTES, MAX_TAB_BINDINGS, StoreSnapshot,
     estimate_account_source_row_bytes, estimate_design_gate_row_bytes,
@@ -399,4 +401,215 @@ fn scheduled_task_row_budget_matches_proto_limits_and_accounts_for_weekdays() {
     assert_eq!(with_weekdays - without_weekdays, 7 * 4);
     assert!(with_weekdays <= MAX_SCHEDULED_TASK_ROW_BYTES);
     check_row(&base).expect("max-size fixed-time task passes admission");
+}
+
+fn action_prompt_request(id: &str) -> v1::OwnerRequest {
+    v1::OwnerRequest {
+        r#ref: reference("owner_request", id, 1),
+        body: Some(v1::owner_request::Body::ActionPrompt(
+            v1::ActionPromptBody {
+                dedup_key: "browser.origin:example".into(),
+                category: "browser.origin".into(),
+                severity: Some(v1::PromptSeverity::ActionRequired as i32),
+                surface: Some(v1::PromptSurface::NeedsYou as i32),
+                title: "Browser setup".into(),
+                body: "Open settings or dismiss.".into(),
+                details: vec![v1::PromptDetail {
+                    label: "Origin".into(),
+                    value: "https://example.test".into(),
+                    monospace: true,
+                }],
+                actions: vec![
+                    v1::PromptAction {
+                        action_id: "dismiss".into(),
+                        label: "Dismiss".into(),
+                        style: Some(v1::PromptActionStyle::Secondary as i32),
+                        behavior: Some(v1::prompt_action::Behavior::Resolve(true)),
+                        keeps_open: false,
+                    },
+                    v1::PromptAction {
+                        action_id: "open_settings".into(),
+                        label: "Open settings".into(),
+                        style: Some(v1::PromptActionStyle::Primary as i32),
+                        behavior: Some(v1::prompt_action::Behavior::NavigateRoute(
+                            "settings:tools#browser".into(),
+                        )),
+                        keeps_open: true,
+                    },
+                    v1::PromptAction {
+                        action_id: "docs".into(),
+                        label: "Docs".into(),
+                        style: Some(v1::PromptActionStyle::Ghost as i32),
+                        behavior: Some(v1::prompt_action::Behavior::OpenDocUrl(
+                            "https://akort.dev/docs/browser".into(),
+                        )),
+                        keeps_open: true,
+                    },
+                ],
+            },
+        )),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn action_prompt_body_is_validated_and_budgeted() {
+    let valid = action_prompt_request("ap-ok");
+    let baseline = estimate_owner_request_row_bytes(&valid);
+    assert!(baseline <= MAX_ACTION_PROMPT_REQUEST_ROW_BYTES);
+    let mut view = StoreSnapshot::default();
+    view.try_apply_change(Change::OwnerRequest(valid.clone()))
+        .expect("valid action prompt is admitted");
+
+    let mut padded = valid.clone();
+    if let Some(v1::owner_request::Body::ActionPrompt(p)) = padded.body.as_mut() {
+        p.dedup_key.push_str("12");
+        p.category.push_str("ab");
+        p.title.push_str("!!");
+        p.body.push_str("xyz");
+        p.details[0].label.push('L');
+        p.details[0].value.push_str("VV");
+        p.actions[0].action_id.push('x');
+        p.actions[0].label.push_str("yy");
+        p.actions[1].behavior = Some(v1::prompt_action::Behavior::NavigateRoute(
+            "settings:tools#browser?extra".into(),
+        ));
+        p.actions[2].behavior = Some(v1::prompt_action::Behavior::OpenDocUrl(
+            "https://akort.dev/docs/browser/more".into(),
+        ));
+    }
+    let expected_delta = 2 + 2 + 2 + 3 + 1 + 2 + 1 + 2 + 6 + 5;
+    assert_eq!(
+        estimate_owner_request_row_bytes(&padded) - baseline,
+        expected_delta
+    );
+
+    let mut with_extra_detail = valid.clone();
+    if let Some(v1::owner_request::Body::ActionPrompt(p)) = with_extra_detail.body.as_mut() {
+        p.details.push(v1::PromptDetail {
+            label: "k".into(),
+            value: "v".into(),
+            monospace: false,
+        });
+    }
+    assert_eq!(
+        estimate_owner_request_row_bytes(&with_extra_detail) - baseline,
+        std::mem::size_of::<v1::PromptDetail>() + 2
+    );
+
+    let mut bad_url = action_prompt_request("ap-bad-url");
+    if let Some(v1::owner_request::Body::ActionPrompt(p)) = bad_url.body.as_mut() {
+        p.actions[2].behavior = Some(v1::prompt_action::Behavior::OpenDocUrl(
+            "http://akort.dev/docs".into(),
+        ));
+    }
+    let mut bad_resolve = action_prompt_request("ap-bad-resolve");
+    if let Some(v1::owner_request::Body::ActionPrompt(p)) = bad_resolve.body.as_mut() {
+        p.actions[0].keeps_open = true;
+    }
+    let mut oversized = action_prompt_request("ap-oversized");
+    if let Some(v1::owner_request::Body::ActionPrompt(p)) = oversized.body.as_mut() {
+        p.body = "b".repeat(akort_proto::MAX_ACTION_PROMPT_BODY_BYTES);
+        p.details = (0..akort_proto::MAX_ACTION_PROMPT_DETAILS)
+            .map(|i| v1::PromptDetail {
+                label: format!("l{i}").repeat(20),
+                value: "v".repeat(akort_proto::MAX_ACTION_PROMPT_DETAIL_VALUE_BYTES),
+                monospace: false,
+            })
+            .collect();
+        p.actions[2].behavior = Some(v1::prompt_action::Behavior::OpenDocUrl(format!(
+            "https://akort.dev/{}",
+            "a".repeat(akort_proto::MAX_ACTION_PROMPT_DOC_URL_BYTES - 20)
+        )));
+        akort_proto::validate_action_prompt_body(p).expect("fits per-field limits");
+    }
+    assert!(estimate_owner_request_row_bytes(&oversized) > MAX_ACTION_PROMPT_REQUEST_ROW_BYTES);
+
+    let before = view.requests.clone();
+    for (n, req) in [bad_url, bad_resolve, oversized].into_iter().enumerate() {
+        assert!(matches!(
+            view.try_apply_change(Change::OwnerRequest(req)),
+            Err(ClientError::InvalidArgument(_))
+        ));
+        assert_eq!(view.rejected_malformed_events, n as u64 + 1);
+    }
+    assert!(Arc::ptr_eq(&before, &view.requests));
+}
+
+fn pad_action_prompt_row(request: &mut v1::OwnerRequest, target: usize) {
+    let need = target
+        .checked_sub(akort_proto::action_prompt_request_budget_bytes(request))
+        .expect("row starts below the target");
+    let Some(v1::owner_request::Body::ActionPrompt(prompt)) = request.body.as_mut() else {
+        panic!("not an action prompt");
+    };
+    let in_body = need.min(akort_proto::MAX_ACTION_PROMPT_BODY_BYTES - prompt.body.len());
+    prompt.body.push_str(&"b".repeat(in_body));
+    let Some(v1::prompt_action::Behavior::OpenDocUrl(url)) = prompt.actions[2].behavior.as_mut()
+    else {
+        panic!("third action opens a doc url");
+    };
+    url.push_str(&"u".repeat(need - in_body));
+    akort_proto::validate_action_prompt_body(prompt).expect("fits per-field limits");
+    assert_eq!(
+        akort_proto::action_prompt_request_budget_bytes(request),
+        target
+    );
+}
+
+#[test]
+fn action_prompt_admission_matches_the_daemon_budget_at_both_boundaries() {
+    let open_max = akort_proto::MAX_ACTION_PROMPT_UNRESOLVED_ROW_BYTES;
+    let mut open = action_prompt_request("ap-boundary");
+    if let Some(v1::owner_request::Body::ActionPrompt(p)) = open.body.as_mut() {
+        p.details = (0..akort_proto::MAX_ACTION_PROMPT_DETAILS)
+            .map(|i| v1::PromptDetail {
+                label: format!("l{i}"),
+                value: "v".repeat(akort_proto::MAX_ACTION_PROMPT_DETAIL_VALUE_BYTES),
+                monospace: false,
+            })
+            .collect();
+    }
+    let mut resolved = open.clone();
+    resolved.resolution = Some(v1::RequestResolution {
+        actor_id: "a".repeat(512),
+        device_id: "d".repeat(1_024),
+        resolved_at: Some(prost_types::Timestamp {
+            seconds: 1_800_000_000,
+            nanos: 999_999_999,
+        }),
+        answer: Some(v1::RequestAnswer {
+            answer: Some(v1::request_answer::Answer::OptionKey("k".repeat(64))),
+        }),
+    });
+    assert_eq!(
+        estimate_owner_request_row_bytes(&resolved),
+        estimate_owner_request_row_bytes(&open)
+    );
+    for (base, size, admitted) in [
+        (&open, open_max, true),
+        (&open, open_max + 1, false),
+        (&open, MAX_ACTION_PROMPT_REQUEST_ROW_BYTES, false),
+        (&resolved, open_max + 1, true),
+        (&resolved, MAX_ACTION_PROMPT_REQUEST_ROW_BYTES, true),
+        (&resolved, MAX_ACTION_PROMPT_REQUEST_ROW_BYTES + 1, false),
+    ] {
+        let mut row = base.clone();
+        pad_action_prompt_row(&mut row, size);
+        assert_eq!(
+            estimate_owner_request_row_bytes(&row),
+            akort_proto::estimate_action_prompt_request_row_bytes(&row)
+        );
+        if row.resolution.is_some() && size == MAX_ACTION_PROMPT_REQUEST_ROW_BYTES {
+            use prost::Message;
+            assert!(row.encoded_len() > MAX_ACTION_PROMPT_REQUEST_ROW_BYTES);
+        }
+        let daemon = akort_proto::validate_action_prompt_owner_request_budget(&row);
+        assert_eq!(daemon.is_ok(), admitted, "daemon budget at {size}");
+        assert_eq!(
+            check_owner_request(&row).is_ok(),
+            admitted,
+            "client admission at {size}"
+        );
+    }
 }

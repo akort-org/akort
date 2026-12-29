@@ -13,8 +13,8 @@ use super::card::{
 use super::model::{approval_preview_lines, failed_ci_display};
 use super::selection::CardMark;
 use super::{
-    NeedsYouUiState, answering_actions, decision, format_browser_origin_card, model_approval,
-    render_answer_notice, request_id, send_again_button,
+    NeedsYouUiState, action_prompt, answering_actions, decision, format_browser_origin_card,
+    model_approval, render_answer_notice, request_id, send_again_button,
 };
 use crate::v1;
 use crate::v1::owner_request::Body;
@@ -43,6 +43,9 @@ pub(super) fn render_request(
             model_approval::model_approval_card(session, req, source, body, mark, bump, cx)
         }
         Body::BrowserOrigin(body) => browser_origin_card(req, source, body, mark, bump, cx),
+        Body::ActionPrompt(prompt) => {
+            action_prompt::action_prompt_card(req, source, prompt, mark, bump, cx)
+        }
     };
     let req_id = request_id(req);
     if session.is_answering(&req_id) {

@@ -554,7 +554,8 @@ enum class NeedsYouKind(val wireName: String) {
     Escalation("ESCALATION"),
     Grant("GRANT"),
     FailedCi("FAILED_CI"),
-    Other("OTHER")
+    Other("OTHER"),
+    ActionPrompt("ACTION_PROMPT")
 }
 
 enum class ApprovalDecision(val wireName: String) {
@@ -3539,27 +3540,30 @@ class AkortMobileViewModel(
         return if (current == null || current.trim() == submitted) drafts + (threadId to "") else drafts
     }
 
-    fun submitNeedsYouAnswer(requestId: String, answer: String) {
-        if (answer.isBlank()) return
+    fun submitNeedsYouAnswer(requestId: String, answer: String, optionKey: String? = null) {
+        val trimmed = answer.trim()
+        if (trimmed.isEmpty()) return
         if (rejectOfflineAnswer()) return
         val shadow = client as? ShadowAkortMobileClient
         if (shadow != null) {
-            applyShadowAnswer(shadow, requestId, answer)
+            applyShadowAnswer(shadow, requestId, trimmed, optionKey)
             return
         }
-        viewModelScope.launch { submitNeedsYouAnswerAsync(requestId, answer) }
+        viewModelScope.launch { submitNeedsYouAnswerAsync(requestId, trimmed, optionKey) }
     }
 
-    suspend fun submitNeedsYouAnswerAsync(requestId: String, answer: String) {
-        if (answer.isBlank()) return
+    suspend fun submitNeedsYouAnswerAsync(requestId: String, answer: String, optionKey: String? = null) {
+        val trimmed = answer.trim()
+        if (trimmed.isEmpty()) return
         if (rejectOfflineAnswer()) return
         val shadow = client as? ShadowAkortMobileClient
         if (shadow != null) {
-            applyShadowAnswer(shadow, requestId, answer)
+            applyShadowAnswer(shadow, requestId, trimmed, optionKey)
             return
         }
+        val resolvedOptionKey = resolveOptionKeyOrReportError(requestId, trimmed, optionKey) ?: return
         try {
-            val receipt = client.answerRequest(requestId, answer, optionKeyFor(requestId, answer))
+            val receipt = client.answerRequest(requestId, trimmed, resolvedOptionKey.value)
             if (!receipt.isConfirmed) throw BridgeReceiptException("answerRequest", receipt)
             val needsYou = client.fetchNeedsYou()
             _uiState.update { it.copy(needsYouItems = needsYou, lastBridgeError = null) }
@@ -3570,8 +3574,14 @@ class AkortMobileViewModel(
         }
     }
 
-    private fun applyShadowAnswer(shadow: ShadowAkortMobileClient, requestId: String, answer: String) {
-        val receipt = shadow.answerLocally(requestId, answer, optionKeyFor(requestId, answer))
+    private fun applyShadowAnswer(
+        shadow: ShadowAkortMobileClient,
+        requestId: String,
+        answer: String,
+        optionKey: String?
+    ) {
+        val resolvedOptionKey = resolveOptionKeyOrReportError(requestId, answer, optionKey) ?: return
+        val receipt = shadow.answerLocally(requestId, answer, resolvedOptionKey.value)
         if (!receipt.isConfirmed) {
             reportBridgeError(BridgeReceiptException("answerRequest", receipt))
             return
@@ -3584,14 +3594,38 @@ class AkortMobileViewModel(
         }
     }
 
+    private class ResolvedOptionKey(val value: String?)
+
+    private fun resolveOptionKeyOrReportError(
+        requestId: String,
+        answer: String,
+        optionKey: String?
+    ): ResolvedOptionKey? {
+        val item = _uiState.value.needsYouItems.firstOrNull { it.requestId == requestId }
+        val explicitKey = optionKey?.trim()?.takeIf { it.isNotEmpty() }
+        if (explicitKey != null) {
+            if (item == null || item.options.none { it.id == explicitKey }) {
+                _uiState.update { it.copy(lastBridgeError = "Selected option is no longer available") }
+                return null
+            }
+            return ResolvedOptionKey(explicitKey)
+        }
+        val matched = optionKeyFor(item, answer)
+        if (item?.kind == NeedsYouKind.ActionPrompt && matched == null) {
+            _uiState.update { it.copy(lastBridgeError = "Action prompts require selecting one of the listed options") }
+            return null
+        }
+        return ResolvedOptionKey(matched)
+    }
+
     private fun rejectOfflineAnswer(): Boolean {
         if (!_uiState.value.isEnvironmentDisconnected) return false
         _uiState.update { it.copy(lastBridgeError = "Answering requests is not allowed while offline") }
         return true
     }
 
-    private fun optionKeyFor(requestId: String, answer: String): String? =
-        _uiState.value.needsYouItems.firstOrNull { it.requestId == requestId }?.options?.firstOrNull { it.id == answer }?.id
+    private fun optionKeyFor(item: NeedsYouItem?, answer: String): String? =
+        item?.options?.firstOrNull { it.id == answer || it.label == answer }?.id
 
     private fun reportBridgeError(error: Throwable) {
         _uiState.update { it.copy(lastBridgeError = error.message ?: error::class.simpleName) }

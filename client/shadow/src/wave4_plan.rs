@@ -3392,15 +3392,15 @@ impl World {
                 None
             };
             if let Some(source) = source {
-                let still_open = self
+                let still_blocked = self
                     .requests
                     .values()
-                    .any(|r| r.source_id == source && r.resolution.is_none());
+                    .any(|r| r.source_id == source && r.blocking && r.resolution.is_none());
                 let needs_you = self
                     .agents
                     .get(&source)
                     .is_some_and(|a| a.agent.state == Some(v1::AgentState::NeedsYou as i32));
-                if needs_you && !still_open {
+                if needs_you && !still_blocked {
                     self.update_agent(&source, |rec| {
                         rec.agent.state = Some(v1::AgentState::Running as i32);
                     });

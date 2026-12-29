@@ -85,6 +85,7 @@ impl StoreSnapshot {
         match &req.body {
             Some(Body::ModelApproval(_)) => NeedsYouKind::ModelApproval,
             Some(Body::BrowserOrigin(_)) => NeedsYouKind::BrowserOrigin,
+            Some(Body::ActionPrompt(_)) => NeedsYouKind::ActionPrompt,
             Some(Body::Decision(_)) => NeedsYouKind::Decision,
             Some(Body::Approval(_)) => NeedsYouKind::Approval,
             Some(Body::Escalation(_)) => NeedsYouKind::Escalation,
@@ -111,6 +112,16 @@ impl StoreSnapshot {
             .into_iter()
             .filter_map(|req| match &req.body {
                 Some(v1::owner_request::Body::BrowserOrigin(body)) => Some((req, body)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub fn open_action_prompts(&self) -> Vec<(&v1::OwnerRequest, &v1::ActionPromptBody)> {
+        self.open_requests()
+            .into_iter()
+            .filter_map(|req| match &req.body {
+                Some(v1::owner_request::Body::ActionPrompt(body)) => Some((req, body)),
                 _ => None,
             })
             .collect()

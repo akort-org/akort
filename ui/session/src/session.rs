@@ -7,6 +7,7 @@ use akort_client::{AkortStore, ShadowControls, StoreSnapshot};
 use gpui::{Context, Task};
 
 mod accounts;
+mod action_prompt;
 mod agent;
 mod agent_actions;
 mod background;
@@ -59,6 +60,7 @@ mod updates;
 mod window_keys;
 mod workflow;
 
+pub use action_prompt::{ActionPromptRouteTarget, parse_action_prompt_route};
 pub use agent::{
     AgentAction, AgentPresentation, AgentRouteView, AgentTarget, GRID_PIN_LIMIT_ERROR,
     HandoffContextMode, HandoffTiming, MAX_GRID_PINS, MenuAnchor, OperationalStopKind,
@@ -243,6 +245,8 @@ pub struct DesktopSession {
     /// Bumped whenever the main window moves to another page, tab, thread or inline chat.
     navigation_gen: u64,
     request_answers: request_answers::RequestAnswers,
+    /// Requests whose banner or modal was closed here; they stay open in Needs you.
+    dismissed_action_prompt_overlays: HashSet<String>,
     /// Last failed mutation or window open, shown until the next success.
     pub last_error: Option<String>,
     pub status_notice: Option<String>,

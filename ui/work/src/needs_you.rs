@@ -1,5 +1,6 @@
 //! Needs you: cross-thread inbox, blocking first, explicit Send answer, approvals and failback.
 
+mod action_prompt;
 mod browser_tabs;
 mod card;
 mod decision;
@@ -313,6 +314,11 @@ pub fn confirm_focused_request(
         }
         Some(v1::owner_request::Body::BrowserOrigin(_)) => {
             session.answer_browser_origin_approval(&req_id, v1::ApprovalDecision::AllowOnce, cx);
+        }
+        Some(v1::owner_request::Body::ActionPrompt(prompt)) => {
+            if let Some(action) = action_prompt::primary_resolve_action(prompt) {
+                session.execute_action_prompt_action(&req_id, action, cx);
+            }
         }
         None => {}
     }

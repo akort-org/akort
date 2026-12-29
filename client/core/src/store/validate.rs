@@ -5,7 +5,7 @@ use super::{
 };
 use crate::{ClientError, v1};
 
-/// Admits model and browser-origin approval bodies: required fields, closed enums and their byte budgets.
+/// Admits model-approval, browser-origin and action-prompt bodies: required fields, closed enums and their byte budgets.
 pub(super) fn check_owner_request(req: &v1::OwnerRequest) -> Result<(), ClientError> {
     use v1::owner_request::Body;
     let max = match &req.body {
@@ -29,6 +29,11 @@ pub(super) fn check_owner_request(req: &v1::OwnerRequest) -> Result<(), ClientEr
             akort_proto::optional_enum::<v1::BrowserTool>("browser_origin.tool", body.tool)?;
             require_text("browser_origin.target_origin", &body.target_origin)?;
             MAX_BROWSER_ORIGIN_REQUEST_ROW_BYTES
+        }
+        Some(Body::ActionPrompt(prompt)) => {
+            akort_proto::validate_action_prompt_body(prompt)?;
+            akort_proto::validate_action_prompt_owner_request_budget(req)?;
+            return Ok(());
         }
         _ => return Ok(()),
     };

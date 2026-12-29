@@ -80,7 +80,7 @@ private enum class InboxFilter(val labelRes: Int) {
 @Composable
 fun InboxScreen(
     state: AkortUiState,
-    onSubmitAnswer: (String, String) -> Unit,
+    onSubmitAnswer: (String, String, String?) -> Unit,
     actions: InboxActions = InboxActions()
 ) {
     var filter by rememberSaveable { mutableStateOf(InboxFilter.All) }
@@ -180,9 +180,15 @@ fun InboxScreen(
 
         itemsIndexed(filtered, key = { _, item -> "needsyou-${item.requestId}" }) { index, item ->
             val selectedOpt = selectedOptionByRequest[item.requestId]
-            val customReply = customReplyByRequest[item.requestId].orEmpty()
+            val acceptsCustomReply = item.kind != NeedsYouKind.ActionPrompt
+            val customReply = if (acceptsCustomReply) customReplyByRequest[item.requestId].orEmpty() else ""
+            val resolvedOptionKey = if (customReply.trim().isNotEmpty()) {
+                null
+            } else {
+                item.options.firstOrNull { it.id == selectedOpt }?.id
+            }
             val resolvedAnswer = customReply.trim().ifEmpty {
-                item.options.firstOrNull { it.id == selectedOpt }?.label.orEmpty()
+                item.options.firstOrNull { it.id == resolvedOptionKey }?.label.orEmpty()
             }
             val isPrimaryHost = index == 0 && item.desktopOutcome == null
             val sendEnabled = resolvedAnswer.isNotEmpty() && !state.isEnvironmentDisconnected
@@ -350,27 +356,29 @@ fun InboxScreen(
                             }
                         }
 
-                        OutlinedTextField(
-                            value = customReply,
-                            onValueChange = { value ->
-                                customReplyByRequest[item.requestId] = value
-                                if (value.isNotEmpty()) selectedOptionByRequest.remove(item.requestId)
-                            },
-                            modifier = Modifier.fillMaxWidth(),
-                            shape = RoundedCornerShape(AkortDimens.ComposerRadius),
-                            placeholder = { Text(stringResource(R.string.inbox_custom_placeholder), color = AkortColors.Muted) },
-                            colors = OutlinedTextFieldDefaults.colors(
-                                focusedContainerColor = AkortColors.Composer,
-                                unfocusedContainerColor = AkortColors.Composer,
-                                focusedBorderColor = AkortColors.Focus,
-                                unfocusedBorderColor = AkortColors.InputEdge,
-                                focusedTextColor = AkortColors.Ink,
-                                unfocusedTextColor = AkortColors.Ink
+                        if (acceptsCustomReply) {
+                            OutlinedTextField(
+                                value = customReply,
+                                onValueChange = { value ->
+                                    customReplyByRequest[item.requestId] = value
+                                    if (value.isNotEmpty()) selectedOptionByRequest.remove(item.requestId)
+                                },
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(AkortDimens.ComposerRadius),
+                                placeholder = { Text(stringResource(R.string.inbox_custom_placeholder), color = AkortColors.Muted) },
+                                colors = OutlinedTextFieldDefaults.colors(
+                                    focusedContainerColor = AkortColors.Composer,
+                                    unfocusedContainerColor = AkortColors.Composer,
+                                    focusedBorderColor = AkortColors.Focus,
+                                    unfocusedBorderColor = AkortColors.InputEdge,
+                                    focusedTextColor = AkortColors.Ink,
+                                    unfocusedTextColor = AkortColors.Ink
+                                )
                             )
-                        )
+                        }
 
                         Button(
-                            onClick = { onSubmitAnswer(item.requestId, resolvedAnswer) },
+                            onClick = { onSubmitAnswer(item.requestId, resolvedAnswer, resolvedOptionKey) },
                             enabled = sendEnabled,
                             modifier = Modifier
                                 .fillMaxWidth()

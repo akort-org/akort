@@ -811,6 +811,7 @@ public enum NeedsYouKind: String, Codable, Sendable {
     case grant = "GRANT"
     case failedCi = "FAILED_CI"
     case other = "OTHER"
+    case actionPrompt = "ACTION_PROMPT"
 }
 
 public enum ApprovalDecision: String, Codable, Sendable {
@@ -4947,22 +4948,27 @@ public final class AkortMobileStore {
         }
     }
 
-    public func submitNeedsYouAnswer(requestId: String, answer: String) {
-        guard !answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+    public func submitNeedsYouAnswer(requestId: String, answer: String, optionKey: String? = nil) {
+        let trimmed = answer.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
         guard !isEnvironmentDisconnected else {
             lastBridgeError = Self.offlineAnswerMessage
             return
         }
         guard let shadow = client as? ShadowAkortMobileClient else {
-            Task { await submitNeedsYouAnswerAsync(requestId: requestId, answer: answer) }
+            Task { await submitNeedsYouAnswerAsync(requestId: requestId, answer: answer, optionKey: optionKey) }
             return
         }
-        guard needsYouItems.contains(where: { $0.requestId == requestId && $0.desktopOutcome == nil }) else { return }
+        guard let item = needsYouItems.first(where: { $0.requestId == requestId && $0.desktopOutcome == nil }) else { return }
+        if case let .rejected(message) = Self.resolveNeedsYouOptionKey(item: item, answer: trimmed, optionKey: optionKey) {
+            lastBridgeError = message
+            return
+        }
         needsYouItems.removeAll { $0.requestId == requestId && $0.desktopOutcome == nil }
         Task { await shadow.recordLocalAnswer(requestId: requestId) }
     }
 
-    public func submitNeedsYouAnswerAsync(requestId: String, answer: String) async {
+    public func submitNeedsYouAnswerAsync(requestId: String, answer: String, optionKey: String? = nil) async {
         let trimmed = answer.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         guard !isEnvironmentDisconnected else {
@@ -4970,9 +4976,16 @@ public final class AkortMobileStore {
             return
         }
         let item = needsYouItems.first(where: { $0.requestId == requestId })
-        let option = item?.options.first(where: { $0.id == trimmed || $0.label == trimmed })
+        let resolvedOptionKey: String?
+        switch Self.resolveNeedsYouOptionKey(item: item, answer: trimmed, optionKey: optionKey) {
+        case let .resolved(key):
+            resolvedOptionKey = key
+        case let .rejected(message):
+            lastBridgeError = message
+            return
+        }
         do {
-            let receipt = try await client.answerRequest(requestId: requestId, answer: trimmed, optionKey: option?.id)
+            let receipt = try await client.answerRequest(requestId: requestId, answer: trimmed, optionKey: resolvedOptionKey)
             guard receipt.phase.isSuccess else {
                 syncDiagnostics()
                 lastBridgeError = receipt.failureMessage
@@ -4984,6 +4997,29 @@ public final class AkortMobileStore {
             syncDiagnostics()
             lastBridgeError = error.localizedDescription
         }
+    }
+
+    private enum NeedsYouOptionResolution {
+        case resolved(String?)
+        case rejected(String)
+    }
+
+    private static func resolveNeedsYouOptionKey(
+        item: NeedsYouItem?,
+        answer: String,
+        optionKey: String?
+    ) -> NeedsYouOptionResolution {
+        if let explicitKey = optionKey?.trimmingCharacters(in: .whitespacesAndNewlines), !explicitKey.isEmpty {
+            guard let matchedId = item?.options.first(where: { $0.id == explicitKey })?.id else {
+                return .rejected(String(localized: "Selected option is no longer available."))
+            }
+            return .resolved(matchedId)
+        }
+        let matchedId = item?.options.first(where: { $0.id == answer || $0.label == answer })?.id
+        if item?.kind == .actionPrompt && matchedId == nil {
+            return .rejected(String(localized: "Action prompts require selecting one of the listed options."))
+        }
+        return .resolved(matchedId)
     }
 
     private static var offlineAnswerMessage: String {
@@ -6909,6 +6945,7 @@ public final class FfiAkortMobileClient: AkortMobileClient, @unchecked Sendable 
         case .grant: .grant
         case .failedCi: .failedCi
         case .other: .other
+        case .actionPrompt: .actionPrompt
         }
     }
 

@@ -199,6 +199,7 @@ pub struct AccountSourceStatus<'a> {
 pub enum NeedsYouKind {
     ModelApproval,
     BrowserOrigin,
+    ActionPrompt,
     Decision,
     Approval,
     Escalation,

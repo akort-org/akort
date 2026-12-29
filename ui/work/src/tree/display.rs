@@ -264,6 +264,11 @@ fn agent_task(
             Some(v1::owner_request::Body::Approval(a)) if !a.summary.is_empty() => {
                 a.summary.clone()
             }
+            Some(v1::owner_request::Body::ActionPrompt(prompt))
+                if !prompt.title.trim().is_empty() =>
+            {
+                prompt.title.clone()
+            }
             _ => "Waiting for your answer".to_owned(),
         });
     }

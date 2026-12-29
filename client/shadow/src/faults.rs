@@ -55,6 +55,7 @@ pub enum ScenarioInput {
         call_id: String,
     },
     BeaconCiFailed,
+    SeedActionPrompt(Box<v1::OwnerRequest>),
     CiCheck {
         pr_id: String,
         check_name: String,
@@ -603,6 +604,69 @@ impl Shared {
                     .insert(REQUEST_BEACON_CI.to_owned(), request.clone());
                 w.emit(Change::OwnerRequest(request));
                 w.refresh_mission(super::atlas::MISSION_USAGE);
+            }
+            ScenarioInput::SeedActionPrompt(request) => {
+                let mut request = *request;
+                let Some(v1::owner_request::Body::ActionPrompt(prompt)) = request.body.as_ref()
+                else {
+                    return Err(ClientError::InvalidArgument(
+                        "owner_request.body must be action_prompt".into(),
+                    ));
+                };
+                akort_proto::validate_action_prompt_body(prompt)?;
+                let request_id = request
+                    .r#ref
+                    .as_ref()
+                    .map(|r| r.id.clone())
+                    .filter(|id| !id.trim().is_empty())
+                    .ok_or_else(|| {
+                        ClientError::InvalidArgument("owner_request.ref.id is required".into())
+                    })?;
+                if w.requests.contains_key(&request_id) {
+                    return Err(ClientError::Conflict(format!(
+                        "request {request_id} exists"
+                    )));
+                }
+                let revision = request.r#ref.as_ref().map_or(1, |r| r.revision.max(1));
+                request.r#ref = Some(w.r("owner_request", &request_id, revision));
+                if request.origin.is_none() {
+                    request.origin = Some(v1::RequestOrigin::OwnerEscalation as i32);
+                }
+                if request.route_ref.is_none() {
+                    request.route_ref = Some(w.r("environments", &w.env_id, 1));
+                }
+                if request.created_at.is_none() {
+                    request.created_at = ts(w.now);
+                }
+                akort_proto::validate_action_prompt_owner_request_budget(&request)?;
+                let source_id = request.source_id.clone();
+                let source_mission = request
+                    .source_mission_id
+                    .clone()
+                    .or_else(|| w.agent_mission(&source_id));
+                w.requests.insert(request_id, request.clone());
+                w.emit(Change::OwnerRequest(request.clone()));
+                let can_park = request.blocking
+                    && request.resolution.is_none()
+                    && w.agents.get(&source_id).is_some_and(|rec| {
+                        !matches!(
+                            rec.agent
+                                .state
+                                .and_then(|s| v1::AgentState::try_from(s).ok()),
+                            Some(
+                                v1::AgentState::Done
+                                    | v1::AgentState::Failed
+                                    | v1::AgentState::Stopped
+                            )
+                        )
+                    });
+                if can_park {
+                    w.update_agent(&source_id, |rec| {
+                        rec.agent.state = Some(v1::AgentState::NeedsYou as i32)
+                    });
+                } else if let Some(mission_id) = source_mission {
+                    w.refresh_mission(&mission_id);
+                }
             }
             ScenarioInput::CiCheck {
                 pr_id,

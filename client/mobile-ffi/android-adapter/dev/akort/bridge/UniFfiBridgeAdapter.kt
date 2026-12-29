@@ -1353,6 +1353,7 @@ private fun mapNeedsYouKind(kind: MobileNeedsYouKind): NeedsYouKind = when (kind
     MobileNeedsYouKind.GRANT -> NeedsYouKind.Grant
     MobileNeedsYouKind.FAILED_CI -> NeedsYouKind.FailedCi
     MobileNeedsYouKind.OTHER -> NeedsYouKind.Other
+    MobileNeedsYouKind.ACTION_PROMPT -> NeedsYouKind.ActionPrompt
 }
 
 private fun mapModelApprovalBinding(binding: MobileModelApprovalBinding): ModelApprovalBindingRecord = ModelApprovalBindingRecord(

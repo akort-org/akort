@@ -5,6 +5,7 @@ mod executor;
 mod origin;
 mod redact;
 
+use std::collections::HashSet;
 use std::path::Path;
 
 use akort_proto::v1;
@@ -23,11 +24,23 @@ pub use executor::{
 pub use origin::canonical_origin;
 pub use redact::REDACTED_VALUE;
 
+use crate::action_prompt::{
+    ActionPromptSpec, emit_or_reuse_action_prompt, is_denied_for_dedup_keys,
+};
 use crate::authz::ActorKind;
 use crate::daemon::{Actor, AkortDaemon};
 use crate::error::{DaemonError, Rejection, conflict_with, invalid, issue, not_found};
 use crate::ipc::BridgeTokenRecord;
 use crate::mcp::catalog::{Access, McpTool};
+use crate::mission::{
+    BROWSER_NO_TAB_ATTACHED_CATEGORY as NO_TAB_ATTACHED_CATEGORY,
+    BROWSER_POPUP_GRANT_PREFIX as POPUP_GRANT_PREFIX,
+    BROWSER_TAB_GROUP_ATTACHMENT as TAB_GROUP_ATTACHMENT,
+    BROWSER_USER_ATTACHED_ACTOR as USER_ATTACHED_ACTOR,
+    BROWSER_USER_ATTACHED_ATTACHMENT as USER_ATTACHED_ATTACHMENT,
+    BROWSER_USER_ATTACHED_MISSION as USER_ATTACHED_MISSION, browser_popup_grant_binding_id,
+    browser_popup_grant_key, browser_popup_tab_action_id, claimed_popup_binding_ids,
+};
 use crate::storage::{Accepted, Decision, Tx};
 use v1::IssueCode;
 
@@ -44,6 +57,9 @@ const COLUMNS: &str = "binding_id, actor, mission_id, profile_id, tab_id, frame_
 const ORIGIN_CHANGED_PREFIX: &str = "browser.origin_changed.";
 const APPROVAL_CONSUMED_PREFIX: &str = "browser.approval.consumed.";
 const REQUESTS_KIND: &str = "requests";
+const EXTENSION_MISSING_CATEGORY: &str = "browser.extension_missing";
+const RETRY_ACTION: &str = "retry";
+const DENY_ACTION: &str = "deny";
 
 /// Tools that act on the page or run script: they pause behind `NeedsYou` for an external origin
 /// and are refused to read-only roles.
@@ -127,7 +143,7 @@ pub fn estimate_origin_request_row_bytes(request: &v1::OwnerRequest) -> usize {
         + body
 }
 
-/// Whether `actor` may act on a stored binding: a bridge only within its profile, an agent only on its own mission rows.
+/// Whether `actor` may manage a stored binding: a bridge only within its profile, an agent only on its own mission rows.
 fn caller_owns(actor: &Actor, row: &PolicyRow) -> bool {
     match &actor.kind {
         ActorKind::Bridge { profile_id, .. } => *profile_id == row.profile_id,
@@ -138,6 +154,91 @@ fn caller_owns(actor: &Actor, row: &PolicyRow) -> bool {
         } => *agent_id == row.actor && *mission_id == row.mission_id,
         ActorKind::Owner | ActorKind::Device => true,
     }
+}
+
+fn is_owner_shared_identity(actor: &str, mission: &str, attachment: &str) -> bool {
+    actor == USER_ATTACHED_ACTOR
+        && mission == USER_ATTACHED_MISSION
+        && matches!(attachment, USER_ATTACHED_ATTACHMENT | TAB_GROUP_ATTACHMENT)
+}
+
+fn is_owner_shared_tab(row: &PolicyRow) -> bool {
+    is_owner_shared_identity(&row.actor, &row.mission_id, &row.attachment)
+}
+
+fn is_owner_shared_wire(binding: &v1::BrowserTabBinding) -> bool {
+    binding
+        .attachment
+        .and_then(attachment_label)
+        .is_some_and(|attachment| {
+            is_owner_shared_identity(&binding.actor_id, &binding.mission_id, attachment)
+        })
+}
+
+fn has_popup_grant(
+    sql: &Connection,
+    mission_id: &str,
+    agent_id: &str,
+    binding_id: &str,
+) -> Result<bool, rusqlite::Error> {
+    let key = browser_popup_grant_key(mission_id, agent_id, binding_id);
+    sql.query_row(
+        "SELECT EXISTS(SELECT 1 FROM meta WHERE key = ?1)",
+        params![key],
+        |row| row.get(0),
+    )
+}
+
+/// Whether `actor` may run tools on a stored binding; using an owner-attached tab never grants managing it.
+fn caller_can_invoke(
+    sql: &Connection,
+    actor: &Actor,
+    row: &PolicyRow,
+) -> Result<bool, rusqlite::Error> {
+    if caller_owns(actor, row) {
+        return Ok(true);
+    }
+    match &actor.kind {
+        ActorKind::Agent {
+            agent_id,
+            mission_id,
+            ..
+        } if is_owner_shared_tab(row) => {
+            has_popup_grant(sql, mission_id, agent_id, &row.binding_id)
+        }
+        _ => Ok(false),
+    }
+}
+
+/// `caller_can_invoke` for an agent as a SQL predicate over `?1` = agent id and `?2` = mission id.
+fn agent_can_invoke_sql() -> String {
+    format!(
+        "((actor = ?1 AND mission_id = ?2)
+          OR (actor = '{USER_ATTACHED_ACTOR}' AND mission_id = '{USER_ATTACHED_MISSION}'
+              AND attachment IN ('{USER_ATTACHED_ATTACHMENT}', '{TAB_GROUP_ATTACHMENT}')
+              AND EXISTS (SELECT 1 FROM meta WHERE meta.key = '{POPUP_GRANT_PREFIX}' || lower(hex(?2)) || '.' || lower(hex(?1)) || '.' || lower(hex(browser_tab_policies.binding_id)))))"
+    )
+}
+
+fn has_reachable_live_binding_for_agent(
+    sql: &Connection,
+    agent_id: &str,
+    mission_id: &str,
+    connected_profiles: Option<&HashSet<String>>,
+) -> Result<bool, Rejection> {
+    let mut stmt = sql
+        .prepare(&format!(
+            "SELECT DISTINCT profile_id FROM browser_tab_policies WHERE revoked_at_ms IS NULL AND {}",
+            agent_can_invoke_sql()
+        ))
+        .map_err(store_failure)?;
+    let profiles = stmt
+        .query_map(params![agent_id, mission_id], |row| row.get::<_, String>(0))
+        .and_then(|rows| rows.collect::<Result<Vec<_>, _>>())
+        .map_err(store_failure)?;
+    Ok(profiles.iter().any(|profile_id| {
+        connected_profiles.is_none_or(|connected| connected.contains(profile_id))
+    }))
 }
 
 fn admit_binding(actor: &Actor, request: &v1::BindTabRequest) -> Result<(), Rejection> {
@@ -182,8 +283,8 @@ fn attachment_column(binding: &v1::BrowserTabBinding) -> Result<&'static str, Re
     )
     .map_err(|_| invalid())?
     {
-        v1::BrowserTabAttachment::AkortTabGroup => Ok("akort_tab_group"),
-        v1::BrowserTabAttachment::UserAttached => Ok("user_attached"),
+        v1::BrowserTabAttachment::AkortTabGroup => Ok(TAB_GROUP_ATTACHMENT),
+        v1::BrowserTabAttachment::UserAttached => Ok(USER_ATTACHED_ATTACHMENT),
     }
 }
 
@@ -363,6 +464,23 @@ pub(crate) fn unbind_tab(
     ))
 }
 
+fn revoke_popup_grants(sql: &Connection, binding_id: &str) -> Result<(), Rejection> {
+    let mut stmt = sql
+        .prepare("SELECT key FROM meta WHERE substr(key, 1, length(?1)) = ?1")
+        .map_err(store_failure)?;
+    let keys = stmt
+        .query_map(params![POPUP_GRANT_PREFIX], |row| row.get::<_, String>(0))
+        .and_then(|rows| rows.collect::<Result<Vec<_>, _>>())
+        .map_err(store_failure)?;
+    for key in keys {
+        if browser_popup_grant_binding_id(&key).as_deref() == Some(binding_id) {
+            sql.execute("DELETE FROM meta WHERE key = ?1", params![key])
+                .map_err(store_failure)?;
+        }
+    }
+    Ok(())
+}
+
 /// Revokes a live binding, settles approval requests that can no longer apply, and asks the host to stop.
 fn retire(tx: &mut Tx, row: &PolicyRow) -> Result<(), Rejection> {
     tx.sql
@@ -371,6 +489,7 @@ fn retire(tx: &mut Tx, row: &PolicyRow) -> Result<(), Rejection> {
             params![tx.now.timestamp_millis(), row.binding_id],
         )
         .map_err(store_failure)?;
+    revoke_popup_grants(tx.sql, &row.binding_id)?;
     settle_obsolete_requests(tx, &row.binding_id)?;
     if let Some(path) = tx.sql.path() {
         bridge_hub::send_stop(Path::new(path), &row.to_wire(tx.env));
@@ -489,7 +608,7 @@ impl PolicyRow {
 
     fn to_wire(&self, environment_id: &str) -> v1::BrowserTabBinding {
         let attachment = match self.attachment.as_str() {
-            "user_attached" => v1::BrowserTabAttachment::UserAttached,
+            USER_ATTACHED_ATTACHMENT => v1::BrowserTabAttachment::UserAttached,
             _ => v1::BrowserTabAttachment::AkortTabGroup,
         };
         v1::BrowserTabBinding {
@@ -542,8 +661,8 @@ fn attachment_label(raw: i32) -> Option<&'static str> {
     v1::BrowserTabAttachment::try_from(raw)
         .ok()
         .map(|value| match value {
-            v1::BrowserTabAttachment::AkortTabGroup => "akort_tab_group",
-            v1::BrowserTabAttachment::UserAttached => "user_attached",
+            v1::BrowserTabAttachment::AkortTabGroup => TAB_GROUP_ATTACHMENT,
+            v1::BrowserTabAttachment::UserAttached => USER_ATTACHED_ATTACHMENT,
         })
 }
 
@@ -662,24 +781,27 @@ pub fn list_tab_bindings(
         Some((created, id)) => (Some(*created), Some(id.as_str())),
         None => (None, None),
     };
+    let visible = match owner {
+        Some(_) => agent_can_invoke_sql(),
+        None => "(?2 IS NULL OR mission_id = ?2)".to_owned(),
+    };
     let mut stmt = sql.prepare(&format!(
         "SELECT {COLUMNS} FROM browser_tab_policies
          WHERE revoked_at_ms IS NULL
-           AND (?1 IS NULL OR mission_id = ?1)
-           AND (?2 IS NULL OR profile_id = ?2)
-           AND (?6 IS NULL OR actor = ?6)
-           AND (?3 IS NULL OR created_at_ms > ?3 OR (created_at_ms = ?3 AND binding_id > ?4))
-         ORDER BY created_at_ms ASC, binding_id ASC LIMIT ?5"
+           AND {visible}
+           AND (?3 IS NULL OR profile_id = ?3)
+           AND (?4 IS NULL OR created_at_ms > ?4 OR (created_at_ms = ?4 AND binding_id > ?5))
+         ORDER BY created_at_ms ASC, binding_id ASC LIMIT ?6"
     ))?;
     let rows = stmt
         .query_map(
             params![
+                owner,
                 mission,
                 profile,
                 after_created,
                 after_id,
-                (size + 1) as i64,
-                owner
+                (size + 1) as i64
             ],
             PolicyRow::read,
         )?
@@ -712,8 +834,8 @@ pub fn list_tab_bindings(
 struct ToolRequest {
     call_id: String,
     tool: v1::BrowserTool,
-    binding_id: String,
-    binding: v1::BrowserTabBinding,
+    /// `(binding_id, binding)`; only an agent's call may lack it, and the gate answers that with a prompt.
+    bound: Option<(String, v1::BrowserTabBinding)>,
     arguments: Map<String, Value>,
     target_origin: Option<String>,
 }
@@ -755,6 +877,16 @@ fn bare_target(arguments: &Map<String, Value>) -> Result<Option<String>, Status>
             })
         })
         .transpose()
+}
+
+/// An unbound call's first absolute destination origin, so only arguments no binding could satisfy are refused.
+fn assumed_origin(arguments: &Map<String, Value>) -> String {
+    ["target_origin", "url", "origin", "href"]
+        .into_iter()
+        .filter_map(|key| arguments.get(key)?.as_str())
+        .filter_map(|raw| origin::resolved_origin(raw.trim(), ""))
+        .find(|origin| !origin.is_empty())
+        .unwrap_or_default()
 }
 
 /// Validates the one destination each tool reads (`apps/browser-extension/src/core/tools.ts`), writes
@@ -824,21 +956,28 @@ fn normalize_destination(
     }
 }
 
-fn parse_tool_request(request: v1::BrowserToolRequest) -> Result<ToolRequest, Status> {
-    let bad = |message: String| Status::invalid_argument(message);
-    if request.call_id.trim().is_empty() {
-        return Err(bad("call_id is required".into()));
+/// The validated binding and its id; `Ok(None)` when `optional` and the identity is absent or incomplete.
+fn parse_binding(
+    binding: Option<v1::BrowserTabBinding>,
+    optional: bool,
+) -> Result<Option<(String, v1::BrowserTabBinding)>, Status> {
+    let incomplete = |message: String| match optional {
+        true => Ok(None),
+        false => Err(Status::invalid_argument(message)),
+    };
+    let Some(mut binding) = binding else {
+        return incomplete("binding is required".into());
+    };
+    let missing = missing_identity(&binding);
+    if let Some(field) = missing
+        && !optional
+    {
+        return incomplete(format!("binding.{field} is required"));
     }
-    let tool = akort_proto::require_enum::<v1::BrowserTool>("tool", request.tool)
-        .map_err(|e| bad(e.to_string()))?;
-    let mut binding = request
-        .binding
-        .ok_or_else(|| bad("binding is required".into()))?;
-    if let Some(field) = missing_identity(&binding) {
-        return Err(bad(format!("binding.{field} is required")));
+    if !binding.origin.trim().is_empty() {
+        akort_proto::validate_browser_origin("binding.origin", &binding.origin)
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
     }
-    akort_proto::validate_browser_origin("binding.origin", &binding.origin)
-        .map_err(|e| bad(e.to_string()))?;
     akort_proto::optional_enum::<v1::BrowserTabAttachment>(
         "binding.attachment",
         binding.attachment,
@@ -849,14 +988,33 @@ fn parse_tool_request(request: v1::BrowserToolRequest) -> Result<ToolRequest, St
             binding.external_origin_approval,
         )
     })
-    .map_err(|e| bad(e.to_string()))?;
-    let binding_id = binding
+    .map_err(|e| Status::invalid_argument(e.to_string()))?;
+    if missing.is_some() {
+        return Ok(None);
+    }
+    let Some(binding_id) = binding
         .r#ref
         .as_ref()
         .map(|r| r.id.trim().to_owned())
         .filter(|id| !id.is_empty())
-        .ok_or_else(|| bad("binding.ref.id is required".into()))?;
+    else {
+        return incomplete("binding.ref.id is required".into());
+    };
     binding.origin = canonical_origin(&binding.origin);
+    Ok(Some((binding_id, binding)))
+}
+
+fn parse_tool_request(
+    request: v1::BrowserToolRequest,
+    binding_optional: bool,
+) -> Result<ToolRequest, Status> {
+    let bad = |message: String| Status::invalid_argument(message);
+    if request.call_id.trim().is_empty() {
+        return Err(bad("call_id is required".into()));
+    }
+    let tool = akort_proto::require_enum::<v1::BrowserTool>("tool", request.tool)
+        .map_err(|e| bad(e.to_string()))?;
+    let bound = parse_binding(request.binding, binding_optional)?;
     let mut arguments = match request.arguments_json.trim() {
         "" => Map::new(),
         raw => match serde_json::from_str::<Value>(raw) {
@@ -864,12 +1022,15 @@ fn parse_tool_request(request: v1::BrowserToolRequest) -> Result<ToolRequest, St
             _ => return Err(bad("arguments_json must be a JSON object".into())),
         },
     };
-    let target_origin = normalize_destination(tool, &binding.origin, &mut arguments)?;
+    let binding_origin = match &bound {
+        Some((_, binding)) => binding.origin.clone(),
+        None => assumed_origin(&arguments),
+    };
+    let target_origin = normalize_destination(tool, &binding_origin, &mut arguments)?;
     Ok(ToolRequest {
         call_id: request.call_id,
         tool,
-        binding_id,
-        binding,
+        bound,
         arguments,
         target_origin,
     })
@@ -916,6 +1077,366 @@ enum Gate {
     Answer(v1::browser_tool_response::Outcome),
 }
 
+/// The native messaging host name and where `native-manifests.mjs` installs it on this platform.
+fn native_host_setup_hint() -> String {
+    let (chrome, firefox) = if cfg!(windows) {
+        (
+            r"HKCU\Software\Google\Chrome\NativeMessagingHosts\dev.akort.browser_host",
+            r"HKCU\Software\Mozilla\NativeMessagingHosts\dev.akort.browser_host",
+        )
+    } else if cfg!(target_os = "macos") {
+        (
+            "~/Library/Application Support/Google/Chrome/NativeMessagingHosts/dev.akort.browser_host.json",
+            "~/Library/Application Support/Mozilla/NativeMessagingHosts/dev.akort.browser_host.json",
+        )
+    } else {
+        (
+            "~/.config/google-chrome/NativeMessagingHosts/dev.akort.browser_host.json",
+            "~/.mozilla/native-messaging-hosts/dev.akort.browser_host.json",
+        )
+    };
+    format!("dev.akort.browser_host\nChrome: {chrome}\nFirefox: {firefox}")
+}
+
+fn prompt_detail(label: &str, value: String) -> v1::PromptDetail {
+    v1::PromptDetail {
+        label: label.into(),
+        value,
+        monospace: true,
+    }
+}
+
+fn resolve_action(action_id: &str, label: &str, style: v1::PromptActionStyle) -> v1::PromptAction {
+    v1::PromptAction {
+        action_id: action_id.into(),
+        label: label.into(),
+        style: Some(style as i32),
+        behavior: Some(v1::prompt_action::Behavior::Resolve(true)),
+        keeps_open: false,
+    }
+}
+
+struct UnclaimedPopupTab {
+    binding_id: String,
+    profile_id: String,
+    tab_id: String,
+    origin: String,
+}
+
+fn unclaimed_live_popup_tabs(sql: &Connection) -> Result<Vec<UnclaimedPopupTab>, Rejection> {
+    let mut stmt = sql
+        .prepare(
+            "SELECT binding_id, profile_id, tab_id, origin FROM browser_tab_policies
+             WHERE revoked_at_ms IS NULL AND actor = ?1 AND mission_id = ?2 AND attachment = ?3
+             ORDER BY created_at_ms ASC, binding_id ASC",
+        )
+        .map_err(store_failure)?;
+    let rows = stmt
+        .query_map(
+            params![
+                USER_ATTACHED_ACTOR,
+                USER_ATTACHED_MISSION,
+                USER_ATTACHED_ATTACHMENT,
+            ],
+            |row| {
+                Ok(UnclaimedPopupTab {
+                    binding_id: row.get(0)?,
+                    profile_id: row.get(1)?,
+                    tab_id: row.get(2)?,
+                    origin: row.get(3)?,
+                })
+            },
+        )
+        .and_then(|rows| rows.collect::<Result<Vec<_>, _>>())
+        .map_err(store_failure)?;
+    let claimed = claimed_popup_binding_ids(sql).map_err(store_failure)?;
+    Ok(rows
+        .into_iter()
+        .filter(|row| !claimed.contains(row.binding_id.as_str()))
+        .collect())
+}
+
+fn sanitize_single_line(raw: &str, max_bytes: usize, fallback: &str) -> String {
+    let mut clean: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    clean = clean.trim().to_owned();
+    if clean.is_empty() {
+        clean = fallback.to_owned();
+    }
+    truncate_utf8(&mut clean, max_bytes);
+    let trimmed = clean.trim();
+    if trimmed.is_empty() {
+        fallback.to_owned()
+    } else if trimmed.len() == clean.len() {
+        clean
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn short_origin(origin: &str) -> String {
+    let stripped = origin
+        .strip_prefix("https://")
+        .or_else(|| origin.strip_prefix("http://"))
+        .unwrap_or(origin);
+    sanitize_single_line(stripped, 36, "tab")
+}
+
+fn short_profile(profile_id: &str) -> String {
+    sanitize_single_line(profile_id, 16, "default")
+}
+
+fn short_tab(tab_id: &str) -> String {
+    sanitize_single_line(tab_id, 10, "tab")
+}
+
+fn popup_tab_action_label(origin: &str, profile_id: &str, tab_id: &str) -> String {
+    let profile = short_profile(profile_id);
+    let tab = short_tab(tab_id);
+    // "Use " (4) + " (" (2) + " · tab " (8 UTF-8 bytes) + ")" (1) = 15 fixed bytes.
+    let fixed_bytes = "Use ".len() + " (".len() + " · tab ".len() + ")".len();
+    let origin_budget = akort_proto::MAX_ACTION_PROMPT_ACTION_LABEL_BYTES
+        .saturating_sub(fixed_bytes + profile.len() + tab.len())
+        .max(1);
+    let mut origin_text = short_origin(origin);
+    truncate_utf8(&mut origin_text, origin_budget);
+    let origin_text = origin_text.trim();
+    let origin_text = if origin_text.is_empty() {
+        "tab"
+    } else {
+        origin_text
+    };
+    let mut label = format!("Use {origin_text} ({profile} · tab {tab})");
+    truncate_utf8(&mut label, akort_proto::MAX_ACTION_PROMPT_ACTION_LABEL_BYTES);
+    label
+}
+
+/// Owner prompts for one agent call, with host reachability sampled before the gate transaction.
+struct AgentPrompts {
+    source_id: String,
+    tool: String,
+    extension_key: String,
+    tab_key: String,
+    endpoint: String,
+    connected_profiles: Option<HashSet<String>>,
+    profile_reachable: bool,
+}
+
+impl AgentPrompts {
+    /// `None` for owner, device and bridge callers, which never raise a prompt.
+    fn for_call(daemon: &AkortDaemon, actor: &Actor, call: &ToolRequest) -> Option<Self> {
+        let ActorKind::Agent { mission_id, .. } = &actor.kind else {
+            return None;
+        };
+        let connected_profiles = match executor::executor_for(daemon) {
+            Some(_) => None,
+            None => Some(bridge_hub::connected_profiles(daemon)),
+        };
+        let profile_reachable = match &connected_profiles {
+            None => true,
+            Some(profiles) => call
+                .bound
+                .as_ref()
+                .is_some_and(|(_, binding)| profiles.contains(&binding.profile_id)),
+        };
+        let endpoint = bridge_endpoint(daemon.state_dir()).unwrap_or_else(|error| {
+            tracing::warn!(%error, "browser bridge endpoint unresolved; the prompt shows the socket name");
+            BRIDGE_SOCKET_FILE.into()
+        });
+        Some(Self {
+            source_id: actor.principal.clone(),
+            tool: tool_wire_name(call.tool),
+            extension_key: format!("{EXTENSION_MISSING_CATEGORY}:{mission_id}"),
+            tab_key: format!("{NO_TAB_ATTACHED_CATEGORY}:{mission_id}"),
+            endpoint,
+            connected_profiles,
+            profile_reachable,
+        })
+    }
+
+    fn host_reachable(&self) -> bool {
+        self.connected_profiles
+            .as_ref()
+            .is_none_or(|profiles| !profiles.is_empty())
+    }
+
+    fn denied(&self, tx: &Tx) -> bool {
+        is_denied_for_dedup_keys(
+            tx,
+            &[self.extension_key.clone(), self.tab_key.clone()],
+            DENY_ACTION,
+        )
+    }
+
+    fn extension_missing(&self, tx: &mut Tx) -> Result<Gate, Rejection> {
+        use v1::PromptActionStyle as Style;
+        let setup = v1::PromptAction {
+            action_id: "setup_extension".into(),
+            label: "Set up extension".into(),
+            style: Some(Style::Primary as i32),
+            behavior: Some(v1::prompt_action::Behavior::NavigateRoute(
+                "settings:tools#browser".into(),
+            )),
+            keeps_open: true,
+        };
+        self.emit(
+            tx,
+            &self.extension_key,
+            EXTENSION_MISSING_CATEGORY,
+            "Browser extension isn't connected",
+            format!(
+                "An agent wants to run {}. Akort has no built-in browser: it uses your own Chrome or Firefox through the Akort extension. Install and connect the extension in Settings -> Tools, then click Retry.",
+                self.tool
+            ),
+            vec![
+                prompt_detail("Tool", self.tool.clone()),
+                prompt_detail("Bridge endpoint", self.endpoint.clone()),
+                prompt_detail("Native host", native_host_setup_hint()),
+            ],
+            vec![
+                setup,
+                resolve_action(RETRY_ACTION, "Retry", Style::Secondary),
+                resolve_action(DENY_ACTION, "Deny", Style::Danger),
+            ],
+        )
+    }
+
+    fn no_tab_attached(&self, tx: &mut Tx) -> Result<Gate, Rejection> {
+        use v1::PromptActionStyle as Style;
+        let all_unclaimed = unclaimed_live_popup_tabs(tx.sql)?;
+        let reachable_unclaimed: Vec<&UnclaimedPopupTab> = all_unclaimed
+            .iter()
+            .filter(|row| {
+                self.connected_profiles
+                    .as_ref()
+                    .is_none_or(|connected| connected.contains(&row.profile_id))
+            })
+            .collect();
+        if !reachable_unclaimed.is_empty() {
+            const MAX_TAB_ACTIONS: usize = akort_proto::MAX_ACTION_PROMPT_ACTIONS - 2;
+            let shown = if reachable_unclaimed.len() > MAX_TAB_ACTIONS {
+                &reachable_unclaimed[reachable_unclaimed.len() - MAX_TAB_ACTIONS..]
+            } else {
+                &reachable_unclaimed[..]
+            };
+            let mut details = Vec::with_capacity(1 + shown.len());
+            details.push(prompt_detail("Tool", self.tool.clone()));
+            let mut actions = Vec::with_capacity(shown.len() + 2);
+            let mut seen_action_ids = HashSet::with_capacity(shown.len());
+            for row in shown {
+                let action_id = browser_popup_tab_action_id(&row.binding_id);
+                if !seen_action_ids.insert(action_id.clone()) {
+                    continue;
+                }
+                let detail_label = sanitize_single_line(
+                    &format!("Tab {}", row.tab_id),
+                    akort_proto::MAX_ACTION_PROMPT_DETAIL_LABEL_BYTES,
+                    "Tab",
+                );
+                let detail_profile = sanitize_single_line(&row.profile_id, 96, "default");
+                let detail_origin = sanitize_single_line(
+                    &row.origin,
+                    akort_proto::MAX_ACTION_PROMPT_DETAIL_VALUE_BYTES
+                        .saturating_sub(detail_profile.len() + 3)
+                        .max(1),
+                    "(unknown origin)",
+                );
+                let detail_value = sanitize_single_line(
+                    &format!("{detail_origin} ({detail_profile})"),
+                    akort_proto::MAX_ACTION_PROMPT_DETAIL_VALUE_BYTES,
+                    "(unknown origin)",
+                );
+                details.push(prompt_detail(&detail_label, detail_value));
+                actions.push(resolve_action(
+                    &action_id,
+                    &popup_tab_action_label(&row.origin, &row.profile_id, &row.tab_id),
+                    Style::Secondary,
+                ));
+            }
+            if !actions.is_empty() {
+                actions.push(resolve_action(RETRY_ACTION, "Retry", Style::Secondary));
+                actions.push(resolve_action(DENY_ACTION, "Deny", Style::Ghost));
+                let body = if reachable_unclaimed.len() == 1 {
+                    format!(
+                        "An agent wants to run {}. An attached browser tab is available. Choose whether to share it with this mission, or attach another tab and click Retry.",
+                        self.tool
+                    )
+                } else if reachable_unclaimed.len() > MAX_TAB_ACTIONS {
+                    format!(
+                        "An agent wants to run {}. Multiple attached browser tabs are available ({} unclaimed; showing the {} newest). Choose which tab to share with this mission, or attach another tab and click Retry.",
+                        self.tool,
+                        reachable_unclaimed.len(),
+                        MAX_TAB_ACTIONS
+                    )
+                } else {
+                    format!(
+                        "An agent wants to run {}. Multiple attached browser tabs are available. Choose which tab to share with this mission, or attach another tab and click Retry.",
+                        self.tool
+                    )
+                };
+                return self.emit(
+                    tx,
+                    &self.tab_key,
+                    NO_TAB_ATTACHED_CATEGORY,
+                    "Choose a browser tab to attach",
+                    body,
+                    details,
+                    actions,
+                );
+            }
+        }
+        self.emit(
+            tx,
+            &self.tab_key,
+            NO_TAB_ATTACHED_CATEGORY,
+            "No browser tab attached",
+            format!(
+                "An agent wants to run {}, but it has no attached tab. Open the Akort extension popup in your browser, attach a tab, then click Retry.",
+                self.tool
+            ),
+            vec![prompt_detail("Tool", self.tool.clone())],
+            vec![
+                resolve_action(RETRY_ACTION, "Retry", Style::Primary),
+                resolve_action(DENY_ACTION, "Deny", Style::Ghost),
+            ],
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit(
+        &self,
+        tx: &mut Tx,
+        dedup_key: &str,
+        category: &str,
+        title: &str,
+        body: String,
+        details: Vec<v1::PromptDetail>,
+        actions: Vec<v1::PromptAction>,
+    ) -> Result<Gate, Rejection> {
+        let reference = emit_or_reuse_action_prompt(
+            tx,
+            ActionPromptSpec {
+                dedup_key: dedup_key.into(),
+                category: category.into(),
+                severity: v1::PromptSeverity::ActionRequired,
+                surface: v1::PromptSurface::NeedsYou,
+                title: title.into(),
+                body,
+                details,
+                actions,
+                blocking: true,
+                source_id: self.source_id.clone(),
+                origin: v1::RequestOrigin::OwnerEscalation,
+            },
+        )?;
+        Ok(Gate::Answer(
+            v1::browser_tool_response::Outcome::ApprovalRequest(reference),
+        ))
+    }
+}
+
 enum OriginVerdict {
     Denied,
     Scope,
@@ -927,11 +1448,12 @@ fn consumed_key(request_id: &str) -> String {
     format!("{APPROVAL_CONSUMED_PREFIX}{request_id}")
 }
 
-/// `Deny` is final for `(binding, target)`, `AllowScope` covers every tool there, and `AllowOnce`
-/// covers one unconsumed call of the approved tool.
+/// `Deny` is final for `(source, binding, target)`, `AllowScope` covers every tool there, and
+/// `AllowOnce` covers one unconsumed call of the approved tool.
 fn origin_verdict(
     tx: &Tx,
     binding_id: &str,
+    source_id: &str,
     tool: v1::BrowserTool,
     target_origin: &str,
 ) -> Result<Option<OriginVerdict>, Rejection> {
@@ -940,7 +1462,8 @@ fn origin_verdict(
         let Some((body, id)) = browser_body_binding(request) else {
             continue;
         };
-        if id != binding_id || body.target_origin != target_origin {
+        if id != binding_id || request.source_id != source_id || body.target_origin != target_origin
+        {
             continue;
         }
         let Some(resolution) = &request.resolution else {
@@ -1003,20 +1526,35 @@ fn truncate_utf8(text: &mut String, max_bytes: usize) {
     }
 }
 
+/// Who a paused call belongs to: the invoking agent, else the binding's own actor.
+fn approval_source<'a>(actor: &'a Actor, row: &'a PolicyRow) -> (&'a str, &'a str) {
+    match &actor.kind {
+        ActorKind::Agent {
+            agent_id,
+            mission_id,
+            ..
+        } => (agent_id.as_str(), mission_id.as_str()),
+        ActorKind::Owner | ActorKind::Device | ActorKind::Bridge { .. } => {
+            (row.actor.as_str(), row.mission_id.as_str())
+        }
+    }
+}
+
 fn request_origin_approval(
     tx: &mut Tx,
     row: &PolicyRow,
+    (source_id, source_mission_id): (&str, &str),
     tool: v1::BrowserTool,
     target_origin: &str,
 ) -> Result<v1::Ref, Rejection> {
     let request_id = tx.next_id("browser-origin");
     let reference = tx.make_ref(REQUESTS_KIND, &request_id, 1);
     let role = tx
-        .get::<v1::Agent>(&row.actor)
+        .get::<v1::Agent>(source_id)
         .map(|agent| agent.role_key.clone());
     let mut request = v1::OwnerRequest {
         r#ref: Some(reference.clone()),
-        source_id: row.actor.clone(),
+        source_id: source_id.to_owned(),
         origin: Some(v1::RequestOrigin::OwnerEscalation as i32),
         route_ref: Some(tx.make_ref(BINDING_REF_KIND, &row.binding_id, BINDING_REVISION)),
         blocking: true,
@@ -1027,8 +1565,7 @@ fn request_origin_approval(
                 tool: Some(tool as i32),
                 target_origin: target_origin.to_owned(),
                 summary: format!(
-                    "{} wants to run {} against {target_origin} from tab {} ({})",
-                    row.actor,
+                    "{source_id} wants to run {} against {target_origin} from tab {} ({})",
                     tool_wire_name(tool),
                     row.tab_id,
                     row.origin
@@ -1036,7 +1573,7 @@ fn request_origin_approval(
             },
         )),
         resolution: None,
-        source_mission_id: Some(row.mission_id.clone()),
+        source_mission_id: Some(source_mission_id.to_owned()),
         source_mission_title: None,
         source_agent_title: None,
         source_agent_role: role,
@@ -1054,7 +1591,7 @@ fn request_origin_approval(
     }
     tx.put(request);
     let live = tx
-        .get::<v1::Agent>(&row.actor)
+        .get::<v1::Agent>(source_id)
         .and_then(crate::state::agent_state)
         .is_some_and(|state| {
             !matches!(
@@ -1063,17 +1600,61 @@ fn request_origin_approval(
             )
         });
     if live {
-        crate::mission::set_agent_state(tx, &row.actor, v1::AgentState::NeedsYou)?;
+        crate::mission::set_agent_state(tx, source_id, v1::AgentState::NeedsYou)?;
     }
-    if let Some(mission_id) = crate::mission::mission_of_agent(tx.state(), &row.actor) {
+    if let Some(mission_id) = crate::mission::mission_of_agent(tx.state(), source_id) {
         crate::mission::refresh_mission(tx, &mission_id);
     }
     Ok(reference)
 }
 
+/// Answers a call with no live binding; only an agent without any usable tab raises the prompt.
+fn answer_unbound(
+    tx: &mut Tx,
+    actor: &Actor,
+    call: &ToolRequest,
+    prompts: Option<&AgentPrompts>,
+) -> Result<Gate, Rejection> {
+    if let ActorKind::Agent {
+        agent_id,
+        mission_id,
+        ..
+    } = &actor.kind
+        && has_reachable_live_binding_for_agent(
+            tx.sql,
+            agent_id,
+            mission_id,
+            prompts.and_then(|p| p.connected_profiles.as_ref()),
+        )?
+    {
+        return Ok(Gate::Answer(match call.bound {
+            Some(_) => tool_error(
+                "not_bound",
+                "browser binding is not live; call list_bindings to select an attached tab",
+            ),
+            None => tool_error(
+                "binding_required",
+                "a browser tab is attached; call list_bindings and pass one of the live bindings",
+            ),
+        }));
+    }
+    match prompts {
+        Some(prompts) => prompts.no_tab_attached(tx),
+        None => Ok(Gate::Answer(tool_error(
+            "not_bound",
+            "browser binding is not live; bind the tab again",
+        ))),
+    }
+}
+
 /// Caller credential, role, stored-row ownership and the identity tuple are all checked before
-/// anything is written; only a call that passes them may revoke on an origin change.
-fn gate(tx: &mut Tx, actor: &Actor, call: &ToolRequest) -> Result<Result<Gate, Status>, Rejection> {
+/// anything is written; only a caller that also owns the binding may revoke it on an origin change.
+fn gate(
+    tx: &mut Tx,
+    actor: &Actor,
+    call: &ToolRequest,
+    prompts: Option<&AgentPrompts>,
+) -> Result<Result<Gate, Status>, Rejection> {
     match &actor.kind {
         ActorKind::Bridge { token_id, .. } => {
             if let Err(status) = live_bridge_record(tx.sql, token_id, tx.now.timestamp_millis()) {
@@ -1087,27 +1668,45 @@ fn gate(tx: &mut Tx, actor: &Actor, call: &ToolRequest) -> Result<Result<Gate, S
         }
         ActorKind::Owner | ActorKind::Device => {}
     }
-    let Some(row) = PolicyRow::load(tx.sql, &call.binding_id)
-        .map_err(store_failure)?
-        .filter(|row| row.revoked_at_ms.is_none())
-    else {
-        return Ok(Ok(Gate::Answer(tool_error(
-            "not_bound",
-            "browser binding is not live; bind the tab again",
-        ))));
+    if let Some(prompts) = prompts {
+        if prompts.denied(tx) {
+            return Ok(Ok(Gate::Answer(tool_error(
+                "approval_denied",
+                "the owner denied browser access for this mission",
+            ))));
+        }
+        if !prompts.host_reachable() {
+            return prompts.extension_missing(tx).map(Ok);
+        }
+    }
+    let live = match &call.bound {
+        Some((binding_id, binding)) => PolicyRow::load(tx.sql, binding_id)
+            .map_err(store_failure)?
+            .filter(|row| row.revoked_at_ms.is_none())
+            .map(|row| (row, binding)),
+        None => None,
     };
-    if !caller_owns(actor, &row) {
+    let Some((row, binding)) = live else {
+        return answer_unbound(tx, actor, call, prompts).map(Ok);
+    };
+    if !caller_can_invoke(tx.sql, actor, &row).map_err(store_failure)? {
         return Ok(Err(Status::permission_denied(
             "browser binding belongs to another browser profile, agent or mission",
         )));
     }
-    if let Some(field) = row.identity_mismatch(&call.binding) {
+    if let Some(field) = row.identity_mismatch(binding) {
         return Ok(Ok(Gate::Answer(tool_error(
             "identity_mismatch",
             format!("binding {field} does not match the bound tab"),
         ))));
     }
-    if call.binding.origin != row.origin {
+    if binding.origin != row.origin {
+        if !caller_owns(actor, &row) {
+            return Ok(Ok(Gate::Answer(tool_error(
+                "identity_mismatch",
+                "binding origin does not match the attached tab; call list_bindings again",
+            ))));
+        }
         retire(tx, &row)?;
         let marker = serde_json::json!({ "prior_origin": row.origin }).to_string();
         crate::storage::set_meta(
@@ -1121,10 +1720,20 @@ fn gate(tx: &mut Tx, actor: &Actor, call: &ToolRequest) -> Result<Result<Gate, S
             "binding origin changed; prior binding invalidated and fresh approval is required",
         ))));
     }
-    gate_origin(tx, row, call).map(Ok)
+    if let Some(prompts) = prompts
+        && !prompts.profile_reachable
+    {
+        return prompts.extension_missing(tx).map(Ok);
+    }
+    gate_origin(tx, actor, row, call).map(Ok)
 }
 
-fn gate_origin(tx: &mut Tx, row: PolicyRow, call: &ToolRequest) -> Result<Gate, Rejection> {
+fn gate_origin(
+    tx: &mut Tx,
+    actor: &Actor,
+    row: PolicyRow,
+    call: &ToolRequest,
+) -> Result<Gate, Rejection> {
     let approval = approval_from_column(&row.approval);
     if !is_mutating(call.tool) {
         return Ok(Gate::Execute(row.to_wire(tx.env)));
@@ -1143,13 +1752,14 @@ fn gate_origin(tx: &mut Tx, row: PolicyRow, call: &ToolRequest) -> Result<Gate, 
     if !external && approval != v1::ExternalOriginApproval::Pending {
         return Ok(Gate::Execute(row.to_wire(tx.env)));
     }
-    match origin_verdict(tx, &row.binding_id, call.tool, &target)? {
+    let source = approval_source(actor, &row);
+    match origin_verdict(tx, &row.binding_id, source.0, call.tool, &target)? {
         Some(verdict @ (OriginVerdict::Scope | OriginVerdict::Once(_))) => {
             if let OriginVerdict::Once(request_id) = &verdict {
                 crate::storage::set_meta(tx.sql, &consumed_key(request_id), "1")
                     .map_err(store_failure)?;
             }
-            if !external && matches!(verdict, OriginVerdict::Scope) {
+            if !external && matches!(verdict, OriginVerdict::Scope) && !is_owner_shared_tab(&row) {
                 settle_binding_approval(tx, &row, "approved")?;
                 clear_origin_changed(tx.sql, &row)?;
             }
@@ -1159,7 +1769,7 @@ fn gate_origin(tx: &mut Tx, row: PolicyRow, call: &ToolRequest) -> Result<Gate, 
             Ok(Gate::Execute(row.to_wire(tx.env)))
         }
         Some(OriginVerdict::Denied) => {
-            if !external {
+            if !external && !is_owner_shared_tab(&row) {
                 settle_binding_approval(tx, &row, "denied")?;
             }
             Ok(Gate::Answer(tool_error(
@@ -1174,7 +1784,7 @@ fn gate_origin(tx: &mut Tx, row: PolicyRow, call: &ToolRequest) -> Result<Gate, 
             v1::browser_tool_response::Outcome::ApprovalRequest(reference),
         )),
         None => {
-            let reference = request_origin_approval(tx, &row, call.tool, &target)?;
+            let reference = request_origin_approval(tx, &row, source, call.tool, &target)?;
             Ok(Gate::Answer(
                 v1::browser_tool_response::Outcome::ApprovalRequest(reference),
             ))
@@ -1225,22 +1835,62 @@ async fn execute(
     }
 }
 
+fn created_child_binding_id(raw: &str) -> Option<String> {
+    let parsed = serde_json::from_str::<Value>(raw).ok()?;
+    parsed
+        .get("binding_id")
+        .and_then(Value::as_str)
+        .or_else(|| parsed.get("binding")?.get("binding_id")?.as_str())
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
+}
+
+fn grant_created_child_binding(
+    sql: &Connection,
+    mission_id: &str,
+    agent_id: &str,
+    parent_profile_id: &str,
+    child_id: &str,
+) -> Result<bool, Rejection> {
+    let Some(child) = PolicyRow::load(sql, child_id).map_err(store_failure)? else {
+        return Ok(false);
+    };
+    if child.revoked_at_ms.is_none()
+        && child.actor == USER_ATTACHED_ACTOR
+        && child.mission_id == USER_ATTACHED_MISSION
+        && child.attachment == TAB_GROUP_ATTACHMENT
+        && child.profile_id == parent_profile_id
+    {
+        let key = browser_popup_grant_key(mission_id, agent_id, child_id);
+        crate::storage::set_meta(sql, &key, "1").map_err(store_failure)?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 pub async fn invoke_browser_tool(
     daemon: &AkortDaemon,
     actor: &Actor,
     request: v1::BrowserToolRequest,
 ) -> Result<v1::BrowserToolResponse, Status> {
     bridge_hub::ensure_ready(daemon).await;
-    let call = parse_tool_request(request)?;
+    let binding_optional = matches!(actor.kind, ActorKind::Agent { .. });
+    let call = parse_tool_request(request, binding_optional)?;
+    let prompts = AgentPrompts::for_call(daemon, actor, &call);
     let gate_actor = actor.clone();
     let (call, decided) = daemon
-        .host(move |tx| gate(tx, &gate_actor, &call).map(|decided| (call, decided)))
+        .host(move |tx| {
+            gate(tx, &gate_actor, &call, prompts.as_ref()).map(|decided| (call, decided))
+        })
         .await?
         .map_err(|_| Status::internal("browser binding store failed"))?;
     let (outcome, attachments) = match decided? {
         Gate::Answer(outcome) => (outcome, Vec::new()),
         Gate::Execute(binding) => {
-            execute(
+            let parent_shared = is_owner_shared_wire(&binding);
+            let parent_profile = binding.profile_id.clone();
+            let (mut outcome, mut attachments) = execute(
                 daemon,
                 BrowserToolCall {
                     call_id: call.call_id.clone(),
@@ -1249,7 +1899,55 @@ pub async fn invoke_browser_tool(
                     arguments: call.arguments,
                 },
             )
-            .await
+            .await;
+            let child_id = if call.tool == v1::BrowserTool::TabsCreate && parent_shared {
+                match &outcome {
+                    v1::browser_tool_response::Outcome::ResultJson(raw) => {
+                        created_child_binding_id(raw)
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            if let Some(child_id) = child_id
+                && let ActorKind::Agent {
+                    agent_id,
+                    mission_id,
+                    ..
+                } = &actor.kind
+            {
+                let (agent_id, mission_id) = (agent_id.clone(), mission_id.clone());
+                let granted_profile = parent_profile.clone();
+                let granted_child = child_id.clone();
+                let granted = daemon
+                    .host(move |tx| {
+                        grant_created_child_binding(
+                            tx.sql,
+                            &mission_id,
+                            &agent_id,
+                            &granted_profile,
+                            &granted_child,
+                        )
+                    })
+                    .await?
+                    .map_err(|_| Status::internal("browser popup grant store failed"))?;
+                if !granted {
+                    tracing::warn!(
+                        child_id = %child_id,
+                        parent_profile = %parent_profile,
+                        "created child browser binding missing or invalid before grant could be written"
+                    );
+                    outcome = tool_error(
+                        "binding_grant_failed",
+                        format!(
+                            "created child tab binding {child_id} is no longer live or failed validation"
+                        ),
+                    );
+                    attachments.clear();
+                }
+            }
+            (outcome, attachments)
         }
     };
     Ok(v1::BrowserToolResponse {
@@ -1396,6 +2094,380 @@ mod tests {
             None
         );
         assert_eq!(read["url"], "https://anything.test");
+    }
+
+    fn unbound(tool: v1::BrowserTool, arguments: &Value) -> Result<ToolRequest, Status> {
+        parse_tool_request(
+            v1::BrowserToolRequest {
+                call_id: "c".into(),
+                tool: Some(tool as i32),
+                arguments_json: arguments.to_string(),
+                ..Default::default()
+            },
+            true,
+        )
+    }
+
+    #[test]
+    fn unbound_calls_refuse_only_arguments_no_binding_could_satisfy() {
+        use v1::BrowserTool as T;
+        for (tool, bad) in [
+            (T::Navigate, json!({})),
+            (T::Navigate, json!({ "url": null })),
+            (T::Navigate, json!({ "url": "  " })),
+            (T::Navigate, json!({ "url": 7 })),
+            (T::Navigate, json!({ "url": "/relative" })),
+            (T::Navigate, json!({ "url": "javascript:alert(1)" })),
+            (T::Navigate, json!({ "url": "file:///etc/passwd" })),
+            (
+                T::Navigate,
+                json!({ "url": "https://a.test/", "href": "https://b.test/" }),
+            ),
+            (T::TabsCreate, json!({ "url": "javascript:alert(1)" })),
+            (T::TabsCreate, json!({ "origin": "https://a.test" })),
+            (T::JavascriptTool, json!({ "url": "file:///etc/passwd" })),
+            (
+                T::JavascriptTool,
+                json!({ "target_origin": "https://a.test/path" }),
+            ),
+            (
+                T::FormInput,
+                json!({ "url": "https://a.test/", "href": "https://b.test/" }),
+            ),
+            (T::UploadImage, json!({ "target_origin": 7 })),
+        ] {
+            let refused = unbound(tool, &bad).err().map(|status| status.code());
+            assert_eq!(
+                refused,
+                Some(tonic::Code::InvalidArgument),
+                "{tool:?} {bad}"
+            );
+        }
+        for (tool, good) in [
+            (T::Navigate, json!({ "url": "https://a.test/x" })),
+            (T::TabsCreate, json!({})),
+            (T::JavascriptTool, json!({ "url": "https://a.test/x" })),
+            (
+                T::JavascriptTool,
+                json!({ "target_origin": "https://a.test", "url": "/x" }),
+            ),
+            (T::FormInput, json!({ "url": "/same-doc", "ref": "q" })),
+            (T::TabsContext, json!({})),
+        ] {
+            assert!(unbound(tool, &good).is_ok(), "{tool:?} {good}");
+        }
+    }
+
+    fn memory_browser_db() -> Connection {
+        let sql = Connection::open_in_memory().expect("in-memory sqlite");
+        sql.execute_batch(
+            "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             CREATE TABLE browser_tab_policies (
+                 binding_id TEXT PRIMARY KEY,
+                 actor TEXT NOT NULL,
+                 mission_id TEXT NOT NULL,
+                 profile_id TEXT NOT NULL,
+                 tab_id TEXT NOT NULL,
+                 frame_id TEXT NOT NULL,
+                 document_id TEXT NOT NULL,
+                 origin TEXT NOT NULL,
+                 attachment TEXT NOT NULL,
+                 external_origin_approval TEXT NOT NULL,
+                 created_at_ms INTEGER NOT NULL,
+                 revoked_at_ms INTEGER
+             );",
+        )
+        .expect("create browser tables");
+        sql
+    }
+
+    #[test]
+    fn agents_use_owner_shared_tabs_only_when_granted_and_never_manage_them() {
+        let sql = memory_browser_db();
+        let agent_a = Actor::agent("tok-a", "agent-a", "lead", "mission-a", 1, 1);
+        let agent_b = Actor::agent("tok-b", "agent-b", "lead", "mission-a", 1, 1);
+        let other_mission = Actor::agent("tok-c", "agent-a", "lead", "mission-b", 1, 1);
+        let row = |id: &str, actor: &str, mission: &str, attachment: &str| PolicyRow {
+            binding_id: id.into(),
+            actor: actor.into(),
+            mission_id: mission.into(),
+            profile_id: "default".into(),
+            tab_id: "1".into(),
+            frame_id: "0".into(),
+            document_id: "doc".into(),
+            origin: "https://a.test".into(),
+            attachment: attachment.into(),
+            approval: "not_required".into(),
+            created_at_ms: 0,
+            revoked_at_ms: None,
+        };
+        let own = row("btb-own", "agent-a", "mission-a", TAB_GROUP_ATTACHMENT);
+        let popup = row(
+            "btb-1",
+            USER_ATTACHED_ACTOR,
+            USER_ATTACHED_MISSION,
+            USER_ATTACHED_ATTACHMENT,
+        );
+        let child = row(
+            "btb-1",
+            USER_ATTACHED_ACTOR,
+            USER_ATTACHED_MISSION,
+            TAB_GROUP_ATTACHMENT,
+        );
+        let wrong_mission = row(
+            "btb-1",
+            USER_ATTACHED_ACTOR,
+            "mission-a",
+            USER_ATTACHED_ATTACHMENT,
+        );
+        let wrong_actor = row(
+            "btb-1",
+            "agent-b",
+            USER_ATTACHED_MISSION,
+            USER_ATTACHED_ATTACHMENT,
+        );
+        let other_agent = row("btb-1", "agent-b", "mission-a", TAB_GROUP_ATTACHMENT);
+
+        assert!(caller_owns(&agent_a, &own));
+        assert!(caller_can_invoke(&sql, &agent_a, &own).expect("own"));
+        for stored in [&popup, &child, &wrong_mission, &wrong_actor, &other_agent] {
+            assert!(!caller_owns(&agent_a, stored), "{stored:?}");
+            assert!(
+                !caller_can_invoke(&sql, &agent_a, stored).expect("ungranted"),
+                "{stored:?}"
+            );
+        }
+
+        crate::storage::set_meta(
+            &sql,
+            &browser_popup_grant_key("mission-a", "agent-a", "btb-1"),
+            "1",
+        )
+        .expect("grant btb-1");
+        crate::storage::set_meta(
+            &sql,
+            &browser_popup_grant_key("mission-a", "agent-a", "btb-10"),
+            "1",
+        )
+        .expect("grant btb-10");
+        crate::storage::set_meta(
+            &sql,
+            &browser_popup_grant_key("mission-a", "agent-a", "btb-1_x"),
+            "1",
+        )
+        .expect("grant btb-1_x");
+
+        for shared in [&popup, &child] {
+            assert!(!caller_owns(&agent_a, shared), "{shared:?}");
+            assert!(
+                caller_can_invoke(&sql, &agent_a, shared).expect("granted"),
+                "{shared:?}"
+            );
+            assert!(
+                !caller_can_invoke(&sql, &agent_b, shared).expect("other agent"),
+                "{shared:?}"
+            );
+            assert!(
+                !caller_can_invoke(&sql, &other_mission, shared).expect("other mission"),
+                "{shared:?}"
+            );
+        }
+        for non_shared in [&wrong_mission, &wrong_actor, &other_agent] {
+            assert!(
+                !caller_can_invoke(&sql, &agent_a, non_shared).expect("non-shared"),
+                "{non_shared:?}"
+            );
+        }
+
+        revoke_popup_grants(&sql, "btb-1").expect("revoke btb-1");
+        assert!(!has_popup_grant(&sql, "mission-a", "agent-a", "btb-1").expect("revoked"));
+        assert!(has_popup_grant(&sql, "mission-a", "agent-a", "btb-10").expect("btb-10 kept"));
+        assert!(has_popup_grant(&sql, "mission-a", "agent-a", "btb-1_x").expect("btb-1_x kept"));
+
+        // Special characters (|, ., %, _) in binding_id work across SQL listing, invocation, and revocation.
+        let pipe_id = "btb|pipe.1";
+        let pipe_like_id = "btb|pipe.1%_x";
+        sql.execute(
+            "INSERT INTO browser_tab_policies VALUES (?1, 'owner', 'user-attached', 'p', '1', '0', 'd', 'https://a.test', 'user_attached', 'not_required', 10, NULL)",
+            params![pipe_id],
+        )
+        .expect("insert pipe binding");
+        sql.execute(
+            "INSERT INTO browser_tab_policies VALUES (?1, 'owner', 'user-attached', 'p', '2', '0', 'd', 'https://a.test', 'user_attached', 'not_required', 11, NULL)",
+            params![pipe_like_id],
+        )
+        .expect("insert pipe-like binding");
+        let pipe_row = row(
+            pipe_id,
+            USER_ATTACHED_ACTOR,
+            USER_ATTACHED_MISSION,
+            USER_ATTACHED_ATTACHMENT,
+        );
+        assert!(
+            !caller_can_invoke(&sql, &agent_a, &pipe_row).expect("ungranted pipe"),
+            "pipe binding must be denied before grant"
+        );
+        crate::storage::set_meta(
+            &sql,
+            &browser_popup_grant_key("mission-a", "agent-a", pipe_id),
+            "1",
+        )
+        .expect("grant pipe binding");
+        crate::storage::set_meta(
+            &sql,
+            &browser_popup_grant_key("mission-a", "agent-a", pipe_like_id),
+            "1",
+        )
+        .expect("grant pipe-like binding");
+        assert!(
+            caller_can_invoke(&sql, &agent_a, &pipe_row).expect("granted pipe"),
+            "pipe binding must be invocable once granted"
+        );
+        let listed_ids: Vec<String> = sql
+            .prepare(&format!(
+                "SELECT binding_id FROM browser_tab_policies WHERE revoked_at_ms IS NULL AND {} ORDER BY created_at_ms ASC, binding_id ASC",
+                agent_can_invoke_sql()
+            ))
+            .expect("prepare agent_can_invoke_sql")
+            .query_map(params!["agent-a", "mission-a"], |r| r.get::<_, String>(0))
+            .expect("query")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("collect");
+        assert_eq!(listed_ids, vec![pipe_id, pipe_like_id]);
+
+        revoke_popup_grants(&sql, pipe_id).expect("revoke pipe binding");
+        assert!(!caller_can_invoke(&sql, &agent_a, &pipe_row).expect("revoked pipe"));
+        assert!(
+            has_popup_grant(&sql, "mission-a", "agent-a", pipe_like_id)
+                .expect("sibling pipe-like grant kept")
+        );
+    }
+
+    #[test]
+    fn reachable_live_bindings_filter_by_connected_profiles() {
+        let sql = memory_browser_db();
+        sql.execute(
+            "INSERT INTO browser_tab_policies VALUES ('btb-off', 'agent-a', 'mission-a', 'offline-prof', '1', '0', 'd1', 'https://a.test', 'akort_tab_group', 'not_required', 1, NULL)",
+            [],
+        )
+        .expect("insert offline binding");
+        sql.execute(
+            "INSERT INTO browser_tab_policies VALUES ('btb-pop', 'owner', 'user-attached', 'online-prof', '2', '0', 'd2', 'https://a.test', 'user_attached', 'not_required', 2, NULL)",
+            [],
+        )
+        .expect("insert popup binding");
+
+        let online = HashSet::from(["online-prof".to_owned()]);
+        let offline = HashSet::from(["offline-prof".to_owned()]);
+        let empty = HashSet::new();
+
+        assert!(
+            has_reachable_live_binding_for_agent(&sql, "agent-a", "mission-a", None)
+                .expect("executor")
+        );
+        assert!(
+            !has_reachable_live_binding_for_agent(&sql, "agent-a", "mission-a", Some(&online))
+                .expect("offline only")
+        );
+        assert!(
+            !has_reachable_live_binding_for_agent(&sql, "agent-a", "mission-a", Some(&empty))
+                .expect("none connected")
+        );
+        assert!(
+            has_reachable_live_binding_for_agent(&sql, "agent-a", "mission-a", Some(&offline))
+                .expect("offline connected")
+        );
+
+        crate::storage::set_meta(
+            &sql,
+            &browser_popup_grant_key("mission-a", "agent-a", "btb-pop"),
+            "1",
+        )
+        .expect("grant popup");
+        assert!(
+            has_reachable_live_binding_for_agent(&sql, "agent-a", "mission-a", Some(&online))
+                .expect("granted online")
+        );
+    }
+
+    #[test]
+    fn created_child_binding_grant_checks_profile_and_attachment() {
+        assert_eq!(
+            created_child_binding_id(r#"{"binding_id":"btb-top"}"#).as_deref(),
+            Some("btb-top")
+        );
+        assert_eq!(
+            created_child_binding_id(r#"{"binding":{"binding_id":"btb-nested"}}"#).as_deref(),
+            Some("btb-nested")
+        );
+        assert_eq!(created_child_binding_id(r#"{"binding_id":" "}"#), None);
+        assert_eq!(created_child_binding_id("not-json"), None);
+
+        let sql = memory_browser_db();
+        assert!(
+            !grant_created_child_binding(&sql, "mission-a", "agent-a", "prof-a", "btb-missing")
+                .expect("missing")
+        );
+        for (id, profile, attachment, revoked, expected) in [
+            (
+                "btb-child",
+                "prof-a",
+                TAB_GROUP_ATTACHMENT,
+                None::<i64>,
+                true,
+            ),
+            (
+                "btb-other-prof",
+                "prof-b",
+                TAB_GROUP_ATTACHMENT,
+                None,
+                false,
+            ),
+            ("btb-popup", "prof-a", USER_ATTACHED_ATTACHMENT, None, false),
+            (
+                "btb-revoked",
+                "prof-a",
+                TAB_GROUP_ATTACHMENT,
+                Some(99),
+                false,
+            ),
+        ] {
+            sql.execute(
+                "INSERT INTO browser_tab_policies VALUES (?1, 'owner', 'user-attached', ?2, '1', '0', 'd', 'https://a.test', ?3, 'not_required', 1, ?4)",
+                params![id, profile, attachment, revoked],
+            )
+            .expect("insert");
+            assert_eq!(
+                grant_created_child_binding(&sql, "mission-a", "agent-a", "prof-a", id)
+                    .expect("grant"),
+                expected,
+                "{id}"
+            );
+        }
+        assert!(has_popup_grant(&sql, "mission-a", "agent-a", "btb-child").expect("child granted"));
+        for denied in ["btb-missing", "btb-other-prof", "btb-popup", "btb-revoked"] {
+            assert!(
+                !has_popup_grant(&sql, "mission-a", "agent-a", denied).expect("not granted"),
+                "{denied}"
+            );
+        }
+    }
+
+    #[test]
+    fn popup_tab_action_label_distinguishes_profiles_within_byte_limit() {
+        let work = popup_tab_action_label("https://app.test", "work", "12");
+        let personal = popup_tab_action_label("https://app.test", "personal", "12");
+        assert_ne!(work, personal);
+        assert_eq!(work, "Use app.test (work · tab 12)");
+        assert_eq!(personal, "Use app.test (personal · tab 12)");
+
+        let long_origin = format!("https://{}.example.com", "ü".repeat(40));
+        let long_profile = "profile-very-long-name-123456";
+        let long_tab = "tab-123456789012345";
+        let truncated = popup_tab_action_label(&long_origin, long_profile, long_tab);
+        assert!(truncated.len() <= akort_proto::MAX_ACTION_PROMPT_ACTION_LABEL_BYTES);
+        assert!(truncated.contains("profile-very-lon"));
+        assert!(truncated.contains("tab tab-123456"));
     }
 
     #[test]

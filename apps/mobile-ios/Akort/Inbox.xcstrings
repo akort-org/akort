@@ -116,6 +116,7 @@
     "inbox.grants.status_revoked" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Revoked" } } } },
     "inbox.grants.thread_placeholder" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Thread ID" } } } },
     "inbox.grants.title" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Thread read grants" } } } },
+    "inbox.kind.action_prompt" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Action prompt" } } } },
     "inbox.kind.approval" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Approval" } } } },
     "inbox.kind.browser_origin" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Browser origin" } } } },
     "inbox.kind.decision" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Decision" } } } },

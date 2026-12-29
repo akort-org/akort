@@ -682,6 +682,119 @@ fn agent_depth(agents: &BTreeMap<String, v1::Agent>, id: &str) -> u32 {
     depth
 }
 
+pub(crate) fn project_owner_request(
+    snap: &StoreSnapshot,
+    req: &v1::OwnerRequest,
+) -> MobileNeedsYouRequest {
+    let (kind, question, detail, options) = match req.body.as_ref() {
+        Some(v1::owner_request::Body::Decision(d)) => (
+            "Decision".to_owned(),
+            d.question.clone(),
+            String::new(),
+            d.options
+                .iter()
+                .map(|o| MobileDecisionOption {
+                    option_key: o.option_key.clone(),
+                    label: o.label.clone(),
+                    recommended: o.recommended,
+                })
+                .collect(),
+        ),
+        Some(v1::owner_request::Body::Escalation(e)) => (
+            "Escalation".to_owned(),
+            e.question.clone(),
+            e.from_agent_id.clone(),
+            Vec::new(),
+        ),
+        Some(v1::owner_request::Body::Grant(g)) => (
+            "Grant".to_owned(),
+            g.reason.clone(),
+            format!("{} ({} paths)", g.repo_id, g.path_count),
+            Vec::new(),
+        ),
+        Some(v1::owner_request::Body::Approval(a)) => (
+            "Approval".to_owned(),
+            a.summary.clone(),
+            a.kind
+                .and_then(|k| v1::ApprovalKind::try_from(k).ok())
+                .map_or_else(String::new, |k| format!("{k:?}")),
+            Vec::new(),
+        ),
+        Some(v1::owner_request::Body::FailedCi(f)) => (
+            "FailedCi".to_owned(),
+            format!("{} ({})", f.check_name, f.pr_id),
+            f.head_sha.clone(),
+            Vec::new(),
+        ),
+        Some(v1::owner_request::Body::ModelApproval(m)) => {
+            let binding = m.binding.clone().unwrap_or_default();
+            (
+                "ModelApproval".to_owned(),
+                format!("{} ({})", binding.selected_model, binding.reasoning_effort),
+                format!("{} → {}", m.role_key, m.primary_model),
+                Vec::new(),
+            )
+        }
+        Some(v1::owner_request::Body::BrowserOrigin(b)) => (
+            "BrowserOrigin".to_owned(),
+            b.summary.clone(),
+            b.target_origin.clone(),
+            Vec::new(),
+        ),
+        Some(v1::owner_request::Body::ActionPrompt(p)) => (
+            "ActionPrompt".to_owned(),
+            p.title.clone(),
+            p.body.clone(),
+            p.actions
+                .iter()
+                .filter(|a| {
+                    !a.keeps_open
+                        && matches!(
+                            a.behavior,
+                            Some(v1::prompt_action::Behavior::Resolve(true))
+                        )
+                })
+                .map(|a| MobileDecisionOption {
+                    option_key: a.action_id.clone(),
+                    label: a.label.clone(),
+                    recommended: a.style == Some(v1::PromptActionStyle::Primary as i32),
+                })
+                .collect(),
+        ),
+        None => (
+            "Unknown".to_owned(),
+            String::new(),
+            String::new(),
+            Vec::new(),
+        ),
+    };
+    let wave4 = project_needs_you(snap, req);
+    let origin = req
+        .origin
+        .and_then(|o| v1::RequestOrigin::try_from(o).ok())
+        .map_or_else(|| "Unknown".to_owned(), |o| format!("{o:?}"));
+    MobileNeedsYouRequest {
+        request_id: ref_id(&req.r#ref),
+        revision: ref_rev(&req.r#ref),
+        source_id: req.source_id.clone(),
+        origin,
+        blocking: req.blocking,
+        created_at_ms: ts_ms(req.created_at).unwrap_or(0),
+        kind,
+        question,
+        detail,
+        options,
+        resolved: req.resolution.is_some(),
+        typed_kind: wave4.typed_kind,
+        mission_id: wave4.mission_id,
+        mission_title: wave4.mission_title,
+        agent_title: wave4.agent_title,
+        agent_role: wave4.agent_role,
+        model_approval: wave4.model_approval,
+        browser_origin: wave4.browser_origin,
+    }
+}
+
 pub(crate) fn project_snapshot(
     snap: &StoreSnapshot,
     is_offline: bool,
@@ -791,93 +904,7 @@ pub(crate) fn project_snapshot(
             truncated = true;
             break;
         }
-        let (kind, question, detail, options) = match req.body.as_ref() {
-            Some(v1::owner_request::Body::Decision(d)) => (
-                "Decision".to_owned(),
-                d.question.clone(),
-                String::new(),
-                d.options
-                    .iter()
-                    .map(|o| MobileDecisionOption {
-                        option_key: o.option_key.clone(),
-                        label: o.label.clone(),
-                        recommended: o.recommended,
-                    })
-                    .collect(),
-            ),
-            Some(v1::owner_request::Body::Escalation(e)) => (
-                "Escalation".to_owned(),
-                e.question.clone(),
-                e.from_agent_id.clone(),
-                Vec::new(),
-            ),
-            Some(v1::owner_request::Body::Grant(g)) => (
-                "Grant".to_owned(),
-                g.reason.clone(),
-                format!("{} ({} paths)", g.repo_id, g.path_count),
-                Vec::new(),
-            ),
-            Some(v1::owner_request::Body::Approval(a)) => (
-                "Approval".to_owned(),
-                a.summary.clone(),
-                a.kind
-                    .and_then(|k| v1::ApprovalKind::try_from(k).ok())
-                    .map_or_else(String::new, |k| format!("{k:?}")),
-                Vec::new(),
-            ),
-            Some(v1::owner_request::Body::FailedCi(f)) => (
-                "FailedCi".to_owned(),
-                format!("{} ({})", f.check_name, f.pr_id),
-                f.head_sha.clone(),
-                Vec::new(),
-            ),
-            Some(v1::owner_request::Body::ModelApproval(m)) => {
-                let binding = m.binding.clone().unwrap_or_default();
-                (
-                    "ModelApproval".to_owned(),
-                    format!("{} ({})", binding.selected_model, binding.reasoning_effort),
-                    format!("{} → {}", m.role_key, m.primary_model),
-                    Vec::new(),
-                )
-            }
-            Some(v1::owner_request::Body::BrowserOrigin(b)) => (
-                "BrowserOrigin".to_owned(),
-                b.summary.clone(),
-                b.target_origin.clone(),
-                Vec::new(),
-            ),
-            None => (
-                "Unknown".to_owned(),
-                String::new(),
-                String::new(),
-                Vec::new(),
-            ),
-        };
-        let wave4 = project_needs_you(snap, req);
-        let origin = req
-            .origin
-            .and_then(|o| v1::RequestOrigin::try_from(o).ok())
-            .map_or_else(|| "Unknown".to_owned(), |o| format!("{o:?}"));
-        needs_you.push(MobileNeedsYouRequest {
-            request_id: ref_id(&req.r#ref),
-            revision: ref_rev(&req.r#ref),
-            source_id: req.source_id.clone(),
-            origin,
-            blocking: req.blocking,
-            created_at_ms: ts_ms(req.created_at).unwrap_or(0),
-            kind,
-            question,
-            detail,
-            options,
-            resolved: req.resolution.is_some(),
-            typed_kind: wave4.typed_kind,
-            mission_id: wave4.mission_id,
-            mission_title: wave4.mission_title,
-            agent_title: wave4.agent_title,
-            agent_role: wave4.agent_role,
-            model_approval: wave4.model_approval,
-            browser_origin: wave4.browser_origin,
-        });
+        needs_you.push(project_owner_request(snap, req));
     }
 
     // Merge store batches with monotonic local batches; revision strictly wins.

@@ -295,6 +295,8 @@ pub enum MobileNeedsYouKind {
     Grant,
     FailedCi,
     Other,
+    // Appended last: UniFFI encodes variants by position.
+    ActionPrompt,
 }
 
 impl From<NeedsYouKind> for MobileNeedsYouKind {
@@ -302,6 +304,7 @@ impl From<NeedsYouKind> for MobileNeedsYouKind {
         match kind {
             NeedsYouKind::ModelApproval => Self::ModelApproval,
             NeedsYouKind::BrowserOrigin => Self::BrowserOrigin,
+            NeedsYouKind::ActionPrompt => Self::ActionPrompt,
             NeedsYouKind::Decision => Self::Decision,
             NeedsYouKind::Approval => Self::Approval,
             NeedsYouKind::Escalation => Self::Escalation,

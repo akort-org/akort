@@ -102,6 +102,8 @@ internal enum InboxFormat {
             return String(localized: "inbox.kind.failed_ci", table: "Inbox")
         case .other:
             return String(localized: "inbox.kind.other", table: "Inbox")
+        case .actionPrompt:
+            return String(localized: "inbox.kind.action_prompt", table: "Inbox")
         }
     }
 

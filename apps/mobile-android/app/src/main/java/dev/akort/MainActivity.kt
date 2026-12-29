@@ -591,8 +591,8 @@ fun AkortAppShell(viewModel: AkortMobileViewModel) {
 
                         RootTab.NeedsYou -> InboxScreen(
                             state = state,
-                            onSubmitAnswer = { requestId, answer ->
-                                viewModel.submitNeedsYouAnswer(requestId, answer)
+                            onSubmitAnswer = { requestId, answer, optionKey ->
+                                viewModel.submitNeedsYouAnswer(requestId, answer, optionKey)
                             },
                             actions = InboxActions.from(viewModel)
                         )

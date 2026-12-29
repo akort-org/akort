@@ -1,7 +1,7 @@
 //! Local-IPC reverse-invoke hub: `akort-browser-host` dials in with its bridge token and the daemon
 //! pushes `PROTOCOL.md` v1 `invoke` / `stop` frames to the extension through it. No TCP port is opened.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
@@ -72,6 +72,13 @@ fn hub_for(db_path: &Path) -> Arc<Hub> {
 
 fn existing_hub(db_path: &Path) -> Option<Arc<Hub>> {
     HUBS.lock().get(&state_key(db_path)).cloned()
+}
+
+/// Currently connected browser profile ids on this daemon's bridge hub.
+pub fn connected_profiles(daemon: &AkortDaemon) -> HashSet<String> {
+    existing_hub(daemon.database_path())
+        .map(|hub| hub.sessions.lock().keys().cloned().collect())
+        .unwrap_or_default()
 }
 
 /// Starts the listener on the current runtime if it is not running; returns its readiness signal.

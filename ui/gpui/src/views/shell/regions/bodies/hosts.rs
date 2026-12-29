@@ -154,6 +154,8 @@ impl Overlays {
                 .is_some_and(|banner| banner.unresolved_count > 0);
         menu_in_window
             || recovery_banner
+            || session.active_action_prompt_banner().is_some()
+            || session.active_action_prompt_modal().is_some()
             || session.import_modal_open
             || session.command_palette_open
             || session.route_picker_open

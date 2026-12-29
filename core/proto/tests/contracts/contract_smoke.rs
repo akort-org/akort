@@ -2308,6 +2308,82 @@ fn wave4_browser_extension_contract() {
 }
 
 #[test]
+fn action_prompt_owner_request_contract() {
+    let request = message("OwnerRequest");
+    assert_field(
+        &request,
+        "action_prompt",
+        19,
+        Type::Message,
+        Some(".akort.v1.ActionPromptBody"),
+    );
+    assert_eq!(
+        field(&request, "action_prompt").oneof_index,
+        field(&request, "decision").oneof_index
+    );
+
+    let body = message("ActionPromptBody");
+    assert_field(&body, "dedup_key", 1, Type::String, None);
+    assert_field(&body, "category", 2, Type::String, None);
+    assert_field(
+        &body,
+        "severity",
+        3,
+        Type::Enum,
+        Some(".akort.v1.PromptSeverity"),
+    );
+    assert!(field(&body, "severity").proto3_optional());
+    assert_field(
+        &body,
+        "surface",
+        4,
+        Type::Enum,
+        Some(".akort.v1.PromptSurface"),
+    );
+    assert!(field(&body, "surface").proto3_optional());
+    assert_field(&body, "title", 5, Type::String, None);
+    assert_field(&body, "body", 6, Type::String, None);
+    assert_repeated(
+        &body,
+        "details",
+        7,
+        Type::Message,
+        Some(".akort.v1.PromptDetail"),
+    );
+    assert_repeated(
+        &body,
+        "actions",
+        8,
+        Type::Message,
+        Some(".akort.v1.PromptAction"),
+    );
+
+    let detail = message("PromptDetail");
+    assert_field(&detail, "label", 1, Type::String, None);
+    assert_field(&detail, "value", 2, Type::String, None);
+    assert_field(&detail, "monospace", 3, Type::Bool, None);
+
+    let action = message("PromptAction");
+    assert_field(&action, "action_id", 1, Type::String, None);
+    assert_field(&action, "label", 2, Type::String, None);
+    assert_field(
+        &action,
+        "style",
+        3,
+        Type::Enum,
+        Some(".akort.v1.PromptActionStyle"),
+    );
+    assert!(field(&action, "style").proto3_optional());
+    assert_field(&action, "resolve", 4, Type::Bool, None);
+    assert_field(&action, "navigate_route", 5, Type::String, None);
+    assert_field(&action, "open_doc_url", 6, Type::String, None);
+    assert_field(&action, "keeps_open", 7, Type::Bool, None);
+    let behavior_idx = field(&action, "resolve").oneof_index;
+    assert_eq!(field(&action, "navigate_route").oneof_index, behavior_idx);
+    assert_eq!(field(&action, "open_doc_url").oneof_index, behavior_idx);
+}
+
+#[test]
 fn wave4_not_served_commands_already_exist() {
     for (method, input) in [
         ("PreviewImport", "PreviewImportRequest"),

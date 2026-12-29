@@ -227,6 +227,9 @@ pub fn estimate_owner_request_row_bytes(req: &v1::OwnerRequest) -> usize {
                 + body.target_origin.len()
                 + body.summary.len()
         }
+        Some(Body::ActionPrompt(_)) => {
+            return akort_proto::estimate_action_prompt_request_row_bytes(req);
+        }
         _ => 0,
     };
     std::mem::size_of::<v1::OwnerRequest>()

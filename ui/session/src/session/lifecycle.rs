@@ -200,6 +200,7 @@ impl DesktopSession {
             unfinished_switch: None,
             navigation_gen: 0,
             request_answers: Default::default(),
+            dismissed_action_prompt_overlays: HashSet::new(),
             last_error: None,
             status_notice: None,
             _store_listener: store_listener,

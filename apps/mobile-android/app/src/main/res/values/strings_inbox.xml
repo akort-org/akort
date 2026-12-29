@@ -12,6 +12,7 @@
     <string name="inbox_kind_grant">Grant</string>
     <string name="inbox_kind_failed_ci">Failed CI</string>
     <string name="inbox_kind_other">Other</string>
+    <string name="inbox_kind_action_prompt">Action prompt</string>
 
     <string name="inbox_error_banner_title">Bridge error</string>
     <string name="inbox_offline_banner">Offline: answering and approving requests is disabled until the host reconnects.</string>

@@ -10849,7 +10849,8 @@ enum class MobileNeedsYouKind {
     ESCALATION,
     GRANT,
     FAILED_CI,
-    OTHER;
+    OTHER,
+    ACTION_PROMPT;
 
     
 
