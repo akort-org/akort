@@ -9,12 +9,12 @@ use akort_ui_kit::components;
 use akort_ui_kit::theme;
 use akort_ui_session::session::DesktopSession;
 
-use super::discovery::discovery_settled;
+use super::discovery::{manual_preview_refusal, preview_manually, read_items_manually};
 use super::history_detail::{preview_button, render_manifest_detail};
 use super::items::should_show_disabled_mcp_notice;
 use super::model::{
-    DISABLED_MCP_INERT_COPY_NOTICE, ImportSourceKind, build_import_source_ref,
-    import_status_presentation, resolve_selected_manifest_id,
+    DISABLED_MCP_INERT_COPY_NOTICE, ImportSourceKind, import_status_presentation,
+    resolve_selected_manifest_id,
 };
 use super::scan::cached_detected_sources;
 use super::state::{maybe_prefill_detected_path, source_input, ui_state};
@@ -31,7 +31,7 @@ fn render_preview_form(
     cx: &mut Context<DesktopSession>,
 ) -> Div {
     let detected = cached_detected_sources(cx);
-    let settled = discovery_settled(session, cx);
+    let refusal = manual_preview_refusal(session, source_kind, cx);
     let input = source_input(source_kind, cx);
     let selected_items = selected_manifest
         .and_then(|m| m.r#ref.as_ref())
@@ -163,22 +163,12 @@ fn render_preview_form(
                     preview_button(
                         "import-wizard-preview",
                         "Preview import",
-                        settled,
+                        refusal,
                         components::primary_button,
                         cx.listener(move |session, _: &ClickEvent, _, cx| {
                             let kind = ui_state(cx).source_kind;
                             let raw = source_input(kind, cx).read(cx).text().to_owned();
-                            let env_id = session.snapshot.environment_id.clone();
-                            match build_import_source_ref(kind, &raw, &env_id) {
-                                Ok(source_ref) => {
-                                    session.last_error = None;
-                                    session.preview_import(source_ref, cx);
-                                }
-                                Err(msg) => {
-                                    session.last_error = Some(msg);
-                                    cx.notify();
-                                }
-                            }
+                            preview_manually(session, kind, &raw, cx);
                         }),
                     )
                     .flex_shrink_0(),
@@ -286,7 +276,7 @@ fn render_manifest_rows(
                         st.duplicate_policy = v1::DuplicatePolicy::Skip;
                     }
                     if session.import_items(&id).is_empty() {
-                        session.refresh_import_items(m_ref.clone(), cx);
+                        read_items_manually(session, m_ref.clone(), cx);
                     }
                     cx.notify();
                 })),

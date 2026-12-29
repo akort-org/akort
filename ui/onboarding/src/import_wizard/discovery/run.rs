@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 
 use akort_client::Command;
+use akort_ui_session::session::PreviewEnd;
 
 use super::super::model::ImportSourceKind;
 use crate::v1;
@@ -98,18 +99,33 @@ pub(super) enum SourcePlan {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PreviewAnswer {
     Awaited,
+    /// The host answered in time; its import is being read.
+    Reading,
     /// Still running past its deadline: it may make a manifest at any time.
     Overdue,
     /// It ended without a receipt; only the same command can be sent again without risking a second manifest.
     Lost,
 }
 
-/// Holds a source while the outcome of its preview is unknown.
+/// The request that finds out what became of previews this session did not send.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Resolver {
+    #[default]
+    Idle,
+    Awaited,
+    Overdue,
+}
+
+/// Holds a source from its preview until its import is read, or its outcome is known.
 #[derive(Debug)]
 struct Reservation {
     generation: u64,
     command: Box<Command>,
     answer: PreviewAnswer,
+}
+
+fn request_id(command: &Command) -> Option<String> {
+    Some(command.meta()?.client_request_id.clone())
 }
 
 /// The transitions of one session's discovery, without its RPCs.
@@ -127,8 +143,17 @@ pub(super) struct DiscoveryRun {
     pub(super) sources: [DiscoveryStatus; SOURCES.len()],
     /// Kept across runs, until each preview's outcome is known.
     reservations: [Option<Reservation>; SOURCES.len()],
-    /// Sources whose preview was still running when this run began to list, so the list may lack its manifest.
+    /// Sources with an import that this run's list may lack.
     unlisted: [bool; SOURCES.len()],
+    /// Reads of this and older runs that could still store rows.
+    reads: usize,
+    resolver: Resolver,
+    /// This run has asked for the outcome of stray previews.
+    has_resolved: bool,
+    /// A preview nobody accounts for was unanswered when this run listed, or later.
+    has_strays: bool,
+    /// Request IDs of previews that make no import of any of `SOURCES`.
+    unrelated: HashSet<String>,
 }
 
 impl DiscoveryRun {
@@ -137,6 +162,9 @@ impl DiscoveryRun {
             generation: self.generation + 1,
             reload_items: true,
             reservations: std::mem::take(&mut self.reservations),
+            reads: self.reads,
+            resolver: self.resolver,
+            unrelated: std::mem::take(&mut self.unrelated),
             ..Self::default()
         };
     }
@@ -146,16 +174,71 @@ impl DiscoveryRun {
     }
 
     pub(super) fn is_preview_awaited(&self) -> bool {
-        (0..SOURCES.len()).any(|index| self.answer(index) == Some(PreviewAnswer::Awaited))
+        let on_time = [PreviewAnswer::Awaited, PreviewAnswer::Reading];
+        (0..SOURCES.len()).any(|index| self.answer(index).is_some_and(|a| on_time.contains(&a)))
+    }
+
+    /// Everything older that is bounded in time has ended, so nothing of it can show up after this run.
+    pub(super) fn can_list(&self) -> bool {
+        self.saved == DiscoveryStatus::Pending
+            && self.reads == 0
+            && self.resolver != Resolver::Awaited
+            && !self.is_preview_awaited()
+    }
+
+    /// Once per run, and never while an older resolver still runs.
+    pub(super) fn begin_resolving(&mut self) -> bool {
+        let ready = self.can_list() && !self.has_resolved && self.resolver == Resolver::Idle;
+        if ready {
+            self.has_resolved = true;
+            self.resolver = Resolver::Awaited;
+        }
+        ready
+    }
+
+    pub(super) fn resolver_ended(&mut self) {
+        self.resolver = Resolver::Idle;
+    }
+
+    /// Nobody waits for the resolver any longer, whether or not it is over.
+    pub(super) fn resolver_settled(&mut self) {
+        if self.resolver == Resolver::Awaited {
+            self.resolver = Resolver::Overdue;
+        }
+    }
+
+    pub(super) fn note_strays(&mut self, has_strays: bool) {
+        self.has_strays |= has_strays;
+    }
+
+    pub(super) fn note_unrelated(&mut self, command: &Command) {
+        self.unrelated.extend(request_id(command));
+    }
+
+    pub(super) fn accounts_for(&self, id: &String) -> bool {
+        let mut held = self.reservations.iter().flatten();
+        self.unrelated.contains(id)
+            || held.any(|held| request_id(&held.command).as_ref() == Some(id))
     }
 
     pub(super) fn begin_saved_imports(&mut self) -> bool {
-        let ready = self.saved == DiscoveryStatus::Pending && !self.is_preview_awaited();
+        let ready = self.can_list();
         if ready {
             self.saved = DiscoveryStatus::Scanning;
+            self.read_started();
             self.unlisted = std::array::from_fn(|i| self.answer(i) == Some(PreviewAnswer::Overdue));
         }
         ready
+    }
+
+    /// A bounded read outside the run's own steps begins, which the next run has to wait for.
+    pub(super) fn read_started(&mut self) {
+        self.reads += 1;
+    }
+
+    /// A read of any run is over: it cannot store rows any more.
+    pub(super) fn read_ended(&mut self) {
+        self.reads = self.reads.saturating_sub(1);
     }
 
     pub(super) fn saved_imports_failed(&mut self, generation: u64) {
@@ -172,6 +255,7 @@ impl DiscoveryRun {
     ) {
         if generation == self.generation {
             self.is_list_capped = !is_complete;
+            self.reads += loading.len();
             self.loading_items = loading;
             self.finish_items();
         }
@@ -204,12 +288,44 @@ impl DiscoveryRun {
         if self.saved == DiscoveryStatus::Failed {
             Some("the saved imports could not be read")
         } else if self.unlisted[index] || self.answer(index) == Some(PreviewAnswer::Overdue) {
-            Some("an earlier preview may still add its import")
+            Some("an earlier preview may have an import that is not listed")
+        } else if self.has_strays {
+            Some("an earlier preview has no answer yet")
         } else if self.is_list_capped {
             Some("the list of saved imports stopped early and may lack its import")
         } else {
             None
         }
+    }
+
+    /// Why the user cannot preview this source now.
+    pub(super) fn manual_refusal(&self, index: usize) -> Option<&'static str> {
+        match self.answer(index) {
+            Some(PreviewAnswer::Awaited | PreviewAnswer::Reading) => {
+                Some("A preview of this source is already running")
+            }
+            Some(PreviewAnswer::Overdue) => {
+                Some("An earlier preview of this source is still running")
+            }
+            _ if self.unlisted[index] => {
+                Some("An earlier preview of this source is not listed yet. Refresh first")
+            }
+            _ => None,
+        }
+    }
+
+    /// Only the same command may preview this source again.
+    pub(super) fn is_lost(&self, index: usize) -> bool {
+        self.answer(index) == Some(PreviewAnswer::Lost)
+    }
+
+    /// Every preview of a source holds it, whoever asked for it.
+    pub(super) fn reserve(&mut self, index: usize, command: Box<Command>) {
+        self.reservations[index] = Some(Reservation {
+            generation: self.generation,
+            command,
+            answer: PreviewAnswer::Awaited,
+        });
     }
 
     /// The command of an earlier preview of `source_ref` that ended without a receipt.
@@ -237,11 +353,7 @@ impl DiscoveryRun {
                 }
                 SourcePlan::Preview(command) => {
                     previews.push((index, (*command).clone()));
-                    self.reservations[index] = Some(Reservation {
-                        generation: self.generation,
-                        command,
-                        answer: PreviewAnswer::Awaited,
-                    });
+                    self.reserve(index, command);
                     DiscoveryStatus::Scanning
                 }
             };
@@ -254,41 +366,40 @@ impl DiscoveryRun {
         held.filter(|held| held.generation == generation)
     }
 
-    /// The preview itself is over, however late; a receipt frees its source.
-    pub(super) fn preview_ended(&mut self, generation: u64, index: usize, is_answered: bool) {
+    /// The preview itself is over, however late.
+    pub(super) fn preview_ended(&mut self, generation: u64, index: usize, end: PreviewEnd) {
         let Some(held) = self.reservation_of(generation, index) else {
             return;
         };
-        held.answer = PreviewAnswer::Lost;
-        if is_answered {
-            self.reservations[index] = None;
+        let was_overdue = held.answer == PreviewAnswer::Overdue;
+        match end {
+            PreviewEnd::Unanswered => held.answer = PreviewAnswer::Lost,
+            PreviewEnd::Imported if !was_overdue => held.answer = PreviewAnswer::Reading,
+            PreviewEnd::Imported | PreviewEnd::Refused => self.reservations[index] = None,
+        }
+        // Nobody reads the import of an overdue preview before the next run.
+        self.unlisted[index] |= was_overdue && end == PreviewEnd::Imported;
+    }
+
+    /// Nobody waits for the preview any longer: its import was read, a step failed, or its deadline passed.
+    pub(super) fn preview_settled(&mut self, generation: u64, index: usize, ok: bool) {
+        let Some(held) = self.reservation_of(generation, index) else {
+            return;
+        };
+        match held.answer {
+            PreviewAnswer::Awaited => held.answer = PreviewAnswer::Overdue,
+            PreviewAnswer::Reading => {
+                self.reservations[index] = None;
+                self.unlisted[index] |= !ok;
+            }
+            PreviewAnswer::Overdue | PreviewAnswer::Lost => {}
         }
     }
 
-    /// Nobody waits for the preview any longer, whether or not it is over.
-    pub(super) fn preview_settled(&mut self, generation: u64, index: usize, ok: bool) {
-        if let Some(held) = self.reservation_of(generation, index)
-            && held.answer == PreviewAnswer::Awaited
-        {
-            held.answer = PreviewAnswer::Overdue;
-        }
+    pub(super) fn source_settled(&mut self, generation: u64, index: usize, ok: bool) {
         if generation == self.generation {
             self.sources[index] = DiscoveryStatus::from_ok(ok);
         }
-    }
-
-    /// Its cards would appear on their own after the reveal; only an explicit retry reads it again.
-    pub(super) fn withholds(&self, manifest: &v1::ImportManifest) -> bool {
-        let id = manifest.r#ref.as_ref().map(|r| r.id.as_str());
-        let source_ref = manifest.source_ref.as_ref();
-        let kind = source_ref.and_then(|r| ImportSourceKind::from_ref_kind(&r.kind));
-        id.is_some_and(|id| self.failed_items.contains(id))
-            || SOURCES
-                .iter()
-                .zip(self.sources)
-                .any(|((source, _), status)| {
-                    status == DiscoveryStatus::Failed && kind == Some(*source)
-                })
     }
 
     fn steps(&self) -> impl Iterator<Item = DiscoveryStatus> {

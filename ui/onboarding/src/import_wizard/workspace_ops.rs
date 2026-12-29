@@ -4,10 +4,12 @@ use akort_host_fs::discovery::{DiscoveredWorkspace, normalize_workspace_key};
 use gpui::{App, Context};
 
 use crate::v1;
-use akort_ui_session::session::{DesktopSession, OnboardingStep, WorkspaceImportOp};
+use akort_ui_session::session::{
+    DesktopSession, OnboardingBatchPhase, OnboardingBatchState, OnboardingStep, WorkspaceImportOp,
+};
 
 use super::detect::DetectedImportSource;
-use super::discovery::discovery_settled;
+use super::discovery::{discovery_settled, restage_refusal};
 use super::items::item_id;
 use super::model::ImportSourceKind;
 use super::scan::{cached_detected_sources, cached_root_aliases};
@@ -232,6 +234,21 @@ pub fn build_workspace_import_ops(
     (ops, selected.len())
 }
 
+/// Changing a staged selection previews its source again, so it obeys the same rule as every preview.
+pub(super) fn refused_restage(
+    session: &DesktopSession,
+    ops: &[WorkspaceImportOp],
+    cx: &mut Context<DesktopSession>,
+) -> Option<&'static str> {
+    ops.iter().find_map(|op| {
+        let WorkspaceImportOp::RestageAndCommit { source_ref, .. } = op else {
+            return None;
+        };
+        let kind = ImportSourceKind::from_ref_kind(&source_ref.kind)?;
+        restage_refusal(session, kind, cx)
+    })
+}
+
 pub fn trigger_workspace_import_with_advance(
     session: &mut DesktopSession,
     advance_on_success: Option<OnboardingStep>,
@@ -242,6 +259,16 @@ pub fn trigger_workspace_import_with_advance(
         return 0;
     }
     let (ops, selected_count) = build_workspace_import_ops(session, cx);
+    if let Some(refusal) = refused_restage(session, &ops, cx) {
+        tracing::warn!(refusal, "ignored a workspace import");
+        session.onboarding_workspaces_batch = OnboardingBatchState {
+            phase: OnboardingBatchPhase::Failed,
+            errors: vec![refusal.to_owned()],
+            ..OnboardingBatchState::default()
+        };
+        cx.notify();
+        return 0;
+    }
     session.last_error = None;
     session.run_workspace_import_batch(ops, advance_on_success, cx);
     selected_count

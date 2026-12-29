@@ -10,7 +10,8 @@ fn a_ref(id: &str) -> v1::Ref {
 
 fn previews() -> [SourcePlan; 3] {
     ["t3", "claude", "codex"].map(|id| {
-        let command = Command::preview_import(None, a_ref(id)).expect("a source");
+        let mut command = Command::preview_import(None, a_ref(id)).expect("a source");
+        command.bind("env", "device");
         SourcePlan::Preview(Box::new(command))
     })
 }
@@ -50,7 +51,7 @@ fn the_total_is_constant_and_the_bar_never_moves_back() {
     step(&run, 2);
     for (index, completed) in [(2, 3), (0, 4), (1, 5)] {
         assert!(!run.is_settled());
-        run.preview_settled(0, index, index != 0);
+        run.source_settled(0, index, index != 0);
         step(&run, completed);
     }
     let progress = step(&run, 5);
@@ -76,8 +77,9 @@ fn results_of_an_older_run_are_ignored_but_its_previews_are_waited_for() {
         "older previews still make manifests"
     );
     for index in 0..3 {
-        run.preview_ended(0, index, true);
+        run.preview_ended(0, index, PreviewEnd::Refused);
         run.preview_settled(0, index, true);
+        run.source_settled(0, index, true);
     }
     assert_eq!(run.sources, [Pending; 3]);
     assert!(run.begin_saved_imports());
@@ -116,11 +118,12 @@ fn a_source_stays_reserved_until_its_own_preview_is_answered() {
     };
     run.plan_sources(previews());
     run.preview_settled(0, 0, false);
-    run.preview_ended(0, 1, false);
-    run.preview_ended(0, 2, true);
+    run.preview_ended(0, 1, PreviewEnd::Unanswered);
+    run.preview_ended(0, 2, PreviewEnd::Refused);
     run.restart();
     assert!(run.begin_saved_imports());
     run.saved_imports_listed(1, true, HashSet::new());
+    run.read_ended();
     assert!(run.preview_refusal(0).is_some(), "it still runs");
     assert!(run.lost_preview(0, &a_ref("t3")).is_none());
     assert_eq!(run.preview_refusal(1), None);
@@ -129,7 +132,7 @@ fn a_source_stays_reserved_until_its_own_preview_is_answered() {
     assert_eq!(run.preview_refusal(2), None);
     assert!(run.lost_preview(2, &a_ref("codex")).is_none());
 
-    run.preview_ended(0, 0, true);
+    run.preview_ended(0, 0, PreviewEnd::Refused);
     assert!(run.preview_refusal(0).is_some(), "it ended after the list");
     run.plan_sources([Failed, Done, Done].map(SourcePlan::Finished));
     assert!(
@@ -146,29 +149,47 @@ fn an_older_run_cannot_release_a_newer_preview() {
     let mut run = DiscoveryRun::default();
     run.restart();
     run.plan_sources(previews());
-    run.preview_ended(0, 0, true);
+    run.preview_ended(0, 0, PreviewEnd::Refused);
     run.preview_settled(0, 0, false);
     assert!(run.is_preview_awaited());
     assert_eq!(run.answer(0), Some(PreviewAnswer::Awaited));
 }
 
 #[test]
-fn imports_of_a_failed_source_and_unread_ones_are_withheld() {
-    let manifest = |id: &str, kind: &str| v1::ImportManifest {
-        r#ref: Some(a_ref(id)),
-        source_ref: Some(v1::Ref {
-            kind: kind.to_owned(),
-            ..a_ref("/src")
-        }),
-        ..Default::default()
+fn a_preview_holds_its_source_until_its_import_is_read() {
+    let mut run = DiscoveryRun::default();
+    let [SourcePlan::Preview(command), ..] = previews() else {
+        unreachable!("previews are planned");
     };
-    let run = DiscoveryRun {
-        sources: [Failed, Done, Done],
-        failed_items: ["unread".to_owned()].into(),
-        ..DiscoveryRun::default()
-    };
-    assert!(run.withholds(&manifest("new", "t3_code")));
-    assert!(run.withholds(&manifest("unread", "repo")));
-    assert!(!run.withholds(&manifest("new", "codex")));
-    assert!(!run.withholds(&manifest("new", "repo")));
+    for ok in [true, false] {
+        run.reserve(0, command.clone());
+        assert!(run.accounts_for(&request_id(&command).expect("an ID")));
+        run.preview_ended(0, 0, PreviewEnd::Imported);
+        assert!(run.is_preview_awaited() && run.manual_refusal(0).is_some());
+        run.preview_settled(0, 0, ok);
+        assert!(!run.is_preview_awaited());
+        assert_eq!(run.manual_refusal(0).is_none(), ok, "an unread import");
+        assert_eq!(run.preview_refusal(0).is_none(), ok);
+    }
+}
+
+#[test]
+fn a_run_lists_after_older_reads_and_one_bounded_resolver() {
+    let mut run = DiscoveryRun::default();
+    assert!(run.begin_saved_imports());
+    run.saved_imports_listed(0, true, ["a".to_owned()].into());
+    run.read_ended();
+    run.restart();
+    assert!(!run.can_list(), "an item read is left");
+    run.read_ended();
+    assert!(run.begin_resolving());
+    assert!(!run.can_list() && !run.begin_resolving());
+    run.resolver_settled();
+    run.restart();
+    assert!(run.can_list() && !run.begin_resolving(), "it still runs");
+    run.resolver_ended();
+    assert!(run.begin_resolving());
+    run.resolver_ended();
+    run.resolver_settled();
+    assert!(run.can_list() && !run.begin_resolving(), "once per run");
 }

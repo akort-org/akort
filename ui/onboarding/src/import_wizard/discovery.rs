@@ -1,12 +1,10 @@
 //! Workspace discovery of one session: the local scan and the saved imports, then a preview of each new source.
 
-use std::collections::HashSet;
-
-use akort_client::Command;
+use akort_client::{Command, PendingCommand, PendingPhase};
 use gpui::{App, Context, WeakEntity};
 
 use crate::v1;
-use akort_ui_session::session::{DesktopSession, OnboardingBatchPhase};
+use akort_ui_session::session::{DesktopSession, OnboardingBatchPhase, PreviewEnd};
 
 use super::model::{ImportSourceKind, build_import_source_ref};
 use super::scan::{
@@ -19,8 +17,12 @@ use super::workspace_data::is_active_import_status;
 use super::workspace_ops::{manifest_matches_source, unpreviewed_local_sources};
 use run::{DiscoveryRun, SOURCES, SourcePlan};
 
+mod manual;
 mod run;
 
+pub(super) use manual::{
+    manual_preview_refusal, preview_manually, read_items_manually, restage_refusal,
+};
 pub use run::{DiscoveryProgress, DiscoverySource, DiscoveryStatus};
 
 pub(super) struct SessionDiscovery {
@@ -76,7 +78,7 @@ pub(super) fn restart_discovery(session: &mut DesktopSession, cx: &mut Context<D
     invalidate_discovery_caches(session_id, cx);
     if session.is_shadow() {
         session.refresh_imports(cx);
-        for manifest_ref in take_unread_manifests(session, true, &HashSet::new(), cx) {
+        for manifest_ref in take_unread_manifests(session, true, cx) {
             session.refresh_import_items(manifest_ref, cx);
         }
     } else {
@@ -109,18 +111,18 @@ pub(super) fn resume_after_scan(cx: &mut App) {
 
 fn advance(session: &DesktopSession, cx: &mut Context<DesktopSession>) {
     advance_local_scan(cx);
-    if run_mut(cx).begin_saved_imports() {
-        read_saved_imports(cx);
+    if run_mut(cx).can_list() {
+        list_saved_imports(session, cx);
     }
     if run_mut(cx).can_plan_sources() {
+        let has_strays = !stray_previews(session, cx).is_empty();
+        run_mut(cx).note_strays(has_strays);
         let plans = plan_sources(session, cx);
         let previews = run_mut(cx).plan_sources(plans);
         start_previews(previews, cx);
     }
     if run_mut(cx).is_settled() {
         settle_session_selection(session, cx);
-        let withheld = withheld_manifests(session, cx);
-        hydrate_new_manifests(session, &withheld, cx);
     }
 }
 
@@ -142,14 +144,62 @@ fn advance_local_scan(cx: &mut Context<DesktopSession>) {
     run.local = DiscoveryStatus::from_ok(!is_scan_lost && !is_incomplete);
 }
 
+/// Previews without an answer that this session did not send, such as those of an earlier app run.
+fn stray_previews(
+    session: &DesktopSession,
+    cx: &mut Context<DesktopSession>,
+) -> Vec<PendingCommand> {
+    let run = run_mut(cx);
+    let snapshot = session.store.snapshot();
+    let previews = snapshot.pending.values().filter(|row| {
+        row.method == "preview_import"
+            && row.phase != PendingPhase::Accepted
+            && !run.accounts_for(&row.client_request_id)
+    });
+    previews.cloned().collect()
+}
+
+/// Lists only once the outcome of every stray preview is known, or cannot be learned in time.
+fn list_saved_imports(session: &DesktopSession, cx: &mut Context<DesktopSession>) {
+    let strays = stray_previews(session, cx);
+    let unanswered: Vec<_> = strays
+        .iter()
+        .filter(|row| row.phase == PendingPhase::Unknown)
+        .map(|row| row.client_request_id.clone())
+        .collect();
+    if !unanswered.is_empty() && run_mut(cx).begin_resolving() {
+        resolve_strays(unanswered, cx);
+        return;
+    }
+    let run = run_mut(cx);
+    run.note_strays(!strays.is_empty());
+    if run.begin_saved_imports() {
+        read_saved_imports(cx);
+    }
+}
+
+fn resolve_strays(ids: Vec<String>, cx: &mut Context<DesktopSession>) {
+    defer_on_session(cx, move |session, cx| {
+        let on_ended = |_: &mut DesktopSession, cx: &mut Context<_>| {
+            run_mut(cx).resolver_ended();
+        };
+        session.resolve_previews_then(ids, cx, on_ended, |session, cx| {
+            run_mut(cx).resolver_settled();
+            advance(session, cx);
+            cx.notify();
+        });
+    });
+}
+
 fn read_saved_imports(cx: &mut Context<DesktopSession>) {
     let generation = run_mut(cx).generation;
     defer_on_session(cx, move |session, cx| {
         session.refresh_imports_then(cx, move |session, result, cx| {
-            if generation != run_mut(cx).generation {
-                return;
-            }
+            let run = run_mut(cx);
+            run.read_ended();
+            let is_current = generation == run.generation;
             match result {
+                _ if !is_current => {}
                 Ok(is_complete) => read_manifest_items(session, is_complete, cx),
                 Err(error) => {
                     tracing::warn!(source = "saved imports", %error, "workspace discovery failed");
@@ -172,7 +222,7 @@ fn read_manifest_items(
     }
     let run = run_mut(cx);
     let (generation, reload) = (run.generation, run.reload_items);
-    let unread = take_unread_manifests(session, reload, &HashSet::new(), cx);
+    let unread = take_unread_manifests(session, reload, cx);
     let ids = unread.iter().map(|manifest| manifest.id.clone()).collect();
     run_mut(cx).saved_imports_listed(generation, is_complete, ids);
     for manifest_ref in unread {
@@ -181,6 +231,7 @@ fn read_manifest_items(
             if let Err(error) = &result {
                 tracing::warn!(source = %manifest_id, %error, "workspace discovery could not read an import's items");
             }
+            run_mut(cx).read_ended();
             run_mut(cx).items_settled(generation, manifest_id, result.is_ok());
             advance(session, cx);
             cx.notify();
@@ -257,15 +308,17 @@ fn start_previews(previews: Vec<(usize, Command)>, cx: &mut Context<DesktopSessi
     let generation = run_mut(cx).generation;
     defer_on_session(cx, move |session, cx| {
         for (index, command) in previews {
-            let on_ended = move |session: &mut DesktopSession, is_answered, cx: &mut Context<_>| {
-                run_mut(cx).preview_ended(generation, index, is_answered);
-                advance(session, cx);
-            };
+            let on_ended =
+                move |session: &mut DesktopSession, end: PreviewEnd, cx: &mut Context<_>| {
+                    run_mut(cx).preview_ended(generation, index, end);
+                    advance(session, cx);
+                };
             session.preview_import_then(command, cx, on_ended, move |session, result, cx| {
                 if let Err(error) = &result {
                     tracing::warn!(source = SOURCES[index].1, %error, "workspace discovery failed");
                 }
                 run_mut(cx).preview_settled(generation, index, result.is_ok());
+                run_mut(cx).source_settled(generation, index, result.is_ok());
                 advance(session, cx);
                 cx.notify();
             });
@@ -286,11 +339,10 @@ fn defer_on_session(
     });
 }
 
-/// The manifests whose items this session has not asked for yet, or all of them on `reload`, without the `withheld` ones.
+/// The manifests whose items this session has not asked for yet, or all of them on `reload`.
 fn take_unread_manifests(
     session: &DesktopSession,
     reload: bool,
-    withheld: &HashSet<String>,
     cx: &mut Context<DesktopSession>,
 ) -> Vec<v1::Ref> {
     let session_id = cx.entity_id();
@@ -299,7 +351,6 @@ fn take_unread_manifests(
         .import_manifests()
         .into_iter()
         .filter_map(|manifest| Some((manifest.r#ref.clone()?, manifest.item_count)))
-        .filter(|(manifest_ref, _)| !withheld.contains(&manifest_ref.id))
         .filter(|(manifest_ref, item_count)| {
             let unread = *item_count > 0 && session.import_items(&manifest_ref.id).is_empty();
             (reload || unread)
@@ -309,40 +360,17 @@ fn take_unread_manifests(
         .collect()
 }
 
-/// The manifests that only an explicit retry may read again.
-fn withheld_manifests(
-    session: &DesktopSession,
-    cx: &mut Context<DesktopSession>,
-) -> HashSet<String> {
-    let run = run_mut(cx);
-    let manifests = session.import_manifests().into_iter();
-    manifests
-        .filter(|manifest| run.withholds(manifest))
-        .filter_map(|manifest| Some(manifest.r#ref.as_ref()?.id.clone()))
-        .collect()
-}
-
-/// Reads the items of manifests that arrived on their own, such as from another device.
-fn hydrate_new_manifests(
-    session: &DesktopSession,
-    withheld: &HashSet<String>,
-    cx: &mut Context<DesktopSession>,
-) {
-    let unread = take_unread_manifests(session, false, withheld, cx);
-    if unread.is_empty() {
-        return;
-    }
-    defer_on_session(cx, move |session, cx| {
-        for manifest_ref in unread {
-            session.refresh_import_items(manifest_ref, cx);
-        }
-    });
-}
-
 fn hydrate_shadow_imports(session: &DesktopSession, cx: &mut Context<DesktopSession>) {
     let session_id = cx.entity_id();
     if !session.import_manifests().is_empty() {
-        hydrate_new_manifests(session, &HashSet::new(), cx);
+        let unread = take_unread_manifests(session, false, cx);
+        if !unread.is_empty() {
+            defer_on_session(cx, move |session, cx| {
+                for manifest_ref in unread {
+                    session.refresh_import_items(manifest_ref, cx);
+                }
+            });
+        }
     } else if ui_state(cx).initial_refreshed_sessions.insert(session_id) {
         defer_on_session(cx, |session, cx| session.refresh_imports(cx));
     }

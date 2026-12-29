@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use akort_client::{Command, Rpc};
+use akort_client::{AkortStore, Command, PendingCommand, PendingPhase, Rpc};
 use gpui::Context;
 
 use super::receipts::BackgroundCall;
@@ -12,6 +12,46 @@ use super::{
     sorted_import_manifests,
 };
 use crate::v1;
+
+/// How a preview request ended, as far as the host said.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreviewEnd {
+    /// The host made a manifest.
+    Imported,
+    /// The host made none and never will for this request.
+    Refused,
+    /// No receipt came, so a manifest may exist or still appear.
+    Unanswered,
+}
+
+impl PreviewEnd {
+    fn of(receipt: Option<&v1::Receipt>) -> Self {
+        match receipt.map(|receipt| classify_receipt("preview import", receipt)) {
+            Some(ReceiptOutcome::Accepted | ReceiptOutcome::Completed) => Self::Imported,
+            Some(ReceiptOutcome::Rejected(_) | ReceiptOutcome::Failed(_)) => Self::Refused,
+            None => Self::Unanswered,
+        }
+    }
+}
+
+/// A source kind no host knows: a preview of it is refused and its request ID is spent.
+const WITHDRAWN: &str = "withdrawn";
+
+/// Spends the request ID of `row`: the host then refuses the original request if it still arrives.
+fn withdrawal(store: &AkortStore, row: PendingCommand) -> Result<Command, String> {
+    let meta = v1::CommandMeta {
+        client_request_id: row.client_request_id,
+        target: row.target,
+        expected_revision: 0,
+        device_id: store.scope().device_id.clone(),
+    };
+    let nothing = v1::Ref {
+        kind: WITHDRAWN.to_owned(),
+        id: WITHDRAWN.to_owned(),
+        ..Default::default()
+    };
+    Command::preview_import(Some(meta), nothing).map_err(|error| error.to_string())
+}
 
 /// The manifest a receipt names, if it names one.
 fn receipt_manifest(receipt: v1::Receipt) -> Option<v1::Ref> {
@@ -106,12 +146,12 @@ impl DesktopSession {
         Ok(command)
     }
 
-    /// Previews a source, then reads the manifests and the new one's items. `on_settled` runs once, after the last step, the first failure or the preview's deadline. `on_ended` runs once when the preview itself ends, even after that deadline, told whether the host answered it.
+    /// Previews a source, then reads the manifests and the new one's items. `on_settled` runs once, after the last step, the first failure or the preview's deadline. `on_ended` runs once when the preview itself ends, even after that deadline, told how.
     pub fn preview_import_then(
         &mut self,
         preview: Command,
         cx: &mut Context<Self>,
-        on_ended: impl FnOnce(&mut Self, bool, &mut Context<Self>) + 'static,
+        on_ended: impl FnOnce(&mut Self, PreviewEnd, &mut Context<Self>) + 'static,
         on_settled: impl FnOnce(&mut Self, Result<(), String>, &mut Context<Self>) + 'static,
     ) {
         let source = match &preview {
@@ -129,12 +169,13 @@ impl DesktopSession {
         call: BackgroundCall,
         rpc: Rpc<v1::Receipt>,
         cx: &mut Context<Self>,
-        on_ended: impl FnOnce(&mut Self, bool, &mut Context<Self>) + 'static,
+        on_ended: impl FnOnce(&mut Self, PreviewEnd, &mut Context<Self>) + 'static,
         on_settled: impl FnOnce(&mut Self, Result<(), String>, &mut Context<Self>) + 'static,
     ) {
         let label = call.label;
         let accept = move |receipt| previewed_manifest(label, receipt);
-        self.run_background_command(call, rpc, cx, accept, on_ended, move |s, previewed, cx| {
+        let judges = (PreviewEnd::of, accept);
+        self.run_background_command(call, rpc, cx, judges, on_ended, move |s, previewed, cx| {
             let manifest_ref = match previewed {
                 Ok(manifest_ref) => manifest_ref,
                 Err(error) => return on_settled(s, Err(error), cx),
@@ -148,6 +189,47 @@ impl DesktopSession {
                 Err(error) => on_settled(s, Err(error), cx),
             });
         });
+    }
+
+    /// Finds out what became of the unanswered previews `ids`; those the host never got are withdrawn, so they cannot import later. `on_settled` runs once, at the end or at the deadline, and `on_ended` once at the end.
+    pub fn resolve_previews_then(
+        &mut self,
+        ids: Vec<String>,
+        cx: &mut Context<Self>,
+        on_ended: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
+        on_settled: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
+    ) {
+        let call = BackgroundCall::new("resolve previews", ids.join(", "));
+        let store = self.store.clone();
+        let rpc: Rpc<()> = Box::pin(async move {
+            if let Err(error) = store.reconcile_pending().await {
+                tracing::warn!(%error, "some unanswered requests remain unresolved");
+            }
+            for id in ids {
+                let row = store.snapshot().pending.get(&id).cloned();
+                let Some(row) = row.filter(|row| row.phase == PendingPhase::Unknown) else {
+                    continue;
+                };
+                tracing::warn!(request = %id, "withdrawing a preview the host has not answered");
+                let withdrawn = match withdrawal(&store, row) {
+                    Ok(command) => store.submit(command).await.map_err(|e| e.to_string()),
+                    Err(error) => Err(error),
+                };
+                if let Err(error) = withdrawn {
+                    tracing::warn!(%error, request = %id, "the preview could not be withdrawn");
+                }
+            }
+            Ok(())
+        });
+        let judges = (|_: Option<&()>| (), Ok);
+        self.run_background_command(
+            call,
+            rpc,
+            cx,
+            judges,
+            |s, (), cx| on_ended(s, cx),
+            |s, _, cx| on_settled(s, cx),
+        );
     }
 
     fn run_import_receipt(

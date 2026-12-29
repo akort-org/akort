@@ -11,8 +11,8 @@ use akort_client::{ClientError, Rpc, ScenarioInput};
 use gpui::{Context, Entity, TestAppContext};
 use tokio::runtime::Runtime;
 
-use super::DesktopSession;
 use super::receipts::BackgroundCall;
+use super::{DesktopSession, PreviewEnd};
 use crate::test_support::{shadow_session, wait_until};
 use crate::v1;
 
@@ -285,31 +285,34 @@ fn a_read_that_never_answers_ends_when_its_time_is_up(cx: &mut TestAppContext) {
 #[gpui::test]
 fn a_preview_past_its_deadline_runs_on_and_reports_its_end_once(cx: &mut TestAppContext) {
     let fixture = Fixture::new(cx);
-    for is_answered in [true, false] {
+    for end in [PreviewEnd::Refused, PreviewEnd::Unanswered] {
         let (send, answer) = tokio::sync::oneshot::channel::<v1::Receipt>();
         let rpc = Box::pin(async move { answer.await.map_err(|_| ClientError::Closed) });
         let ended = Rc::new(RefCell::new(Vec::new()));
         let seen = ended.clone();
         let read = fixture.settle_after(cx, DEADLINE, |s, done, cx| {
             let call = BackgroundCall::new("preview import", REPO);
-            let on_ended = move |_: &mut DesktopSession, answered, _: &mut Context<_>| {
-                seen.borrow_mut().push(answered);
+            let on_ended = move |_: &mut DesktopSession, end, _: &mut Context<_>| {
+                seen.borrow_mut().push(end);
             };
             s.settle_preview(call, rpc, cx, on_ended, done);
         });
         assert_eq!(error(&read), "preview import: timed out after 120s");
         assert!(ended.borrow().is_empty(), "its outcome is unknown");
 
-        if is_answered {
-            send.send(v1::Receipt::default())
-                .expect("the RPC still runs");
+        if end == PreviewEnd::Refused {
+            let refused = v1::Receipt {
+                phase: Some(v1::ReceiptPhase::Rejected as i32),
+                ..Default::default()
+            };
+            send.send(refused).expect("the RPC still runs");
         } else {
             drop(send);
         }
         wait_until(cx, &fixture.rt, &fixture.session, |_| {
             !ended.borrow().is_empty()
         });
-        assert_eq!(*ended.borrow(), [is_answered]);
+        assert_eq!(*ended.borrow(), [end]);
         assert!(fixture.calls.borrow().is_empty(), "the caller hears once");
     }
 }

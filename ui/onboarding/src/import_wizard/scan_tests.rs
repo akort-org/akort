@@ -189,6 +189,13 @@ fn only_an_absent_path_is_quietly_not_found() {
     assert!(scan.is_incomplete, "a root that cannot be looked up");
     assert_eq!(scan.repos.len(), 1, "the rest is still found");
 
+    let broken = home.join("broken");
+    std::fs::create_dir_all(broken.join("beta")).expect("made");
+    symlink(".git", broken.join("beta/.git")).expect("a link to itself");
+    let scan = scan_roots(&[broken, code.clone()]);
+    assert!(scan.is_incomplete, "a folder that may be a repo");
+    assert_eq!(scan.repos.len(), 1);
+
     let set_mode = |mode| {
         let mode = std::fs::Permissions::from_mode(mode);
         std::fs::set_permissions(&locked, mode).expect("mode set");

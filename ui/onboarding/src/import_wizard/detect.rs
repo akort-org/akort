@@ -104,10 +104,12 @@ pub fn detect_local_sources() -> Vec<DetectedImportSource> {
     scan_local_sources().found
 }
 
-/// A folder this user may not enter is skipped with a warning; the other repos of its root stay usable.
-fn has_git_entry(dir: &Path) -> bool {
+/// A folder that cannot be checked may be a repo, so it leaves the scan incomplete.
+fn has_git_entry(dir: &Path, is_incomplete: &mut bool) -> bool {
     let git = dir.join(".git");
-    matches!(present(&git, std::fs::metadata(&git)), Ok(Some(_)))
+    let found = present(&git, std::fs::metadata(&git));
+    *is_incomplete |= found.is_err();
+    matches!(found, Ok(Some(_)))
 }
 
 fn system_time_ms(ts: SystemTime) -> Option<i64> {
@@ -213,7 +215,10 @@ pub(super) fn detect_local_git_repos_with_aliases_in_roots(roots: &[PathBuf]) ->
             }
             let name = entry.file_name().to_string_lossy().into_owned();
             let path = entry.path();
-            if name.starts_with('.') || !has_git_entry(&path) || is_linked_git_worktree_dir(&path) {
+            if name.starts_with('.')
+                || !has_git_entry(&path, &mut is_incomplete)
+                || is_linked_git_worktree_dir(&path)
+            {
                 continue;
             }
             let Some(canonical_path) = normalize_workspace_key(&path.to_string_lossy()) else {

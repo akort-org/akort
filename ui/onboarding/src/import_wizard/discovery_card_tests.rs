@@ -282,6 +282,65 @@ fn skip_and_continue_wait_for_the_scan_and_back_does_not(cx: &mut TestAppContext
 }
 
 #[gpui::test]
+fn continue_works_after_a_source_failed(cx: &mut TestAppContext) {
+    let mut setup = Setup::open(cx, 1512.0, 960.0);
+    setup.live.seed_folder("dir", "/repos/a");
+    setup.settle_with(found(&[Codex], &["a"]));
+    assert!(setup.has(FAILED_CODEX));
+    setup.click("import-next");
+    for _ in 0..20 {
+        setup.answer();
+    }
+    let launch = Some(ManagementView::Onboarding(OnboardingStep::Launch));
+    let batch = setup
+        .live
+        .update(&mut setup.vcx, |s, _| s.onboarding_workspaces_batch.clone());
+    assert_eq!(setup.step(), launch, "{batch:?}");
+    assert_eq!(setup.manifests(), 1, "the repo is imported");
+}
+
+#[gpui::test]
+fn the_result_is_painted_without_being_asked_for(cx: &mut TestAppContext) {
+    let mut setup = Setup::open(cx, 1512.0, 960.0);
+    setup.hold = None;
+    setup
+        .live
+        .scan_finds(&mut setup.vcx, found(&[], &["a"]), |_| {});
+    for _ in 0..50 {
+        setup.live.pump(&mut setup.vcx);
+    }
+    assert!(!setup.has(CARD) && setup.has("workspace-card-0"));
+}
+
+#[gpui::test]
+fn a_held_source_disables_its_preview_button(cx: &mut TestAppContext) {
+    let mut setup = Setup::open_surface(cx, render_import_wizard, 1512.0, 2000.0);
+    setup.live.seed(Codex);
+    setup.settle_with(found(&[], &["a"]));
+    setup.live.update(&mut setup.vcx, |_, cx| {
+        ui_state(cx).source_kind = Codex;
+        source_input(Codex, cx).update(cx, |input, cx| input.set_text("/src/codex", cx));
+    });
+    setup.click(DRAWER);
+    setup.live.refuse(&["list items"]);
+    setup.click_and_answer(PREVIEW);
+    let error = |setup: &mut Setup| {
+        let live = &setup.live;
+        live.update(&mut setup.vcx, |s, _| s.last_error.take())
+    };
+    assert!(error(&mut setup).is_some_and(|e| e.contains("host down")));
+    setup.draw();
+    setup.click_and_answer(PREVIEW);
+    assert_eq!(error(&mut setup), None, "a disabled button does nothing");
+    assert_eq!(setup.manifests(), 1);
+
+    setup.live.refuse(&[]);
+    setup.settle_again(found(&[], &["a"]));
+    setup.click_and_answer(PREVIEW);
+    assert_eq!(setup.manifests(), 2, "the same click works again");
+}
+
+#[gpui::test]
 fn settling_moves_nothing_in_onboarding(cx: &mut TestAppContext) {
     let setup = Setup::open(cx, 1512.0, 960.0);
     assert_settling_moves_nothing(setup, Some(160.0));

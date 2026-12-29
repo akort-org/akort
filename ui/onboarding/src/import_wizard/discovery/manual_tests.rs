@@ -1,0 +1,244 @@
+//! Previews the user asks for obey the same rule: one source, at most one open preview.
+
+use super::previews::{DEADLINE, held_preview, on_disk, overdue_preview};
+use super::*;
+
+const RUNNING: &str = "An earlier preview of this source is still running";
+const UNLISTED: &str = "An earlier preview of this source is not listed yet. Refresh first";
+
+/// A settled session that found nothing on disk, with a source the user may preview.
+fn idle(cx: &mut TestAppContext) -> Live {
+    let live = Live::open(cx);
+    live.seed(Codex);
+    live.scan_finds(cx, found(&[], &["a"]), |cx| live.drive(cx));
+    live.settle(cx);
+    live
+}
+
+fn refresh(live: &Live, cx: &mut TestAppContext) -> DiscoveryStatus {
+    live.scan_finds(cx, on_disk(), |cx| live.restart(cx));
+    statuses(&live.settle(cx))[3]
+}
+
+#[gpui::test]
+fn a_refresh_waits_for_a_manual_preview(cx: &mut TestAppContext) {
+    let live = idle(cx);
+    let gate = live.hold("codex");
+    live.preview(cx, Codex);
+    live.wait_for(cx, "codex", 1);
+    assert!(!live.summary(cx).scanning, "the picker stays");
+    live.preview(cx, Codex);
+    assert_eq!(
+        live.error(cx).as_deref(),
+        Some("A preview of this source is already running")
+    );
+    live.scan_finds(cx, on_disk(), |cx| live.restart(cx));
+    live.pump(cx);
+    assert!(live.summary(cx).scanning);
+    gate.add_permits(1);
+    assert_eq!(statuses(&live.settle(cx))[3], Done);
+    assert_eq!((live.count("codex"), live.hosted()), (1, 1));
+}
+
+#[gpui::test]
+fn a_manual_preview_past_its_deadline_says_so_and_keeps_its_source(cx: &mut TestAppContext) {
+    let live = idle(cx);
+    let gate = live.hold("codex");
+    live.preview(cx, Codex);
+    live.wait_for(cx, "codex", 1);
+    cx.executor().advance_clock(DEADLINE);
+    live.pump(cx);
+    let error = live.error(cx).expect("an error");
+    assert_eq!(error, "preview import: timed out after 120s");
+
+    live.preview(cx, Codex);
+    assert_eq!(live.error(cx).as_deref(), Some(RUNNING));
+    assert_eq!(refresh(&live, cx), Failed);
+    live.preview(cx, Codex);
+    assert_eq!(live.error(cx).as_deref(), Some(RUNNING));
+
+    gate.add_permits(1);
+    live.pump(cx);
+    live.preview(cx, Codex);
+    assert_eq!(live.error(cx).as_deref(), Some(UNLISTED));
+    assert_eq!(refresh(&live, cx), Done);
+    assert_eq!((live.count("codex"), live.hosted()), (1, 1));
+}
+
+#[gpui::test]
+fn no_manual_preview_joins_an_overdue_automatic_one(cx: &mut TestAppContext) {
+    let (live, gate) = overdue_preview(cx);
+    live.preview(cx, Codex);
+    assert_eq!(live.error(cx).as_deref(), Some(RUNNING));
+    gate.add_permits(1);
+    live.pump(cx);
+    live.preview(cx, Codex);
+    assert_eq!(live.error(cx).as_deref(), Some(UNLISTED));
+    assert_eq!(refresh(&live, cx), Done);
+    assert_eq!((live.count("codex"), live.hosted()), (1, 1));
+}
+
+#[gpui::test]
+fn a_click_that_runs_during_discovery_is_refused(cx: &mut TestAppContext) {
+    let (live, gate) = held_preview(cx);
+    live.preview(cx, Codex);
+    assert_eq!(
+        live.error(cx).as_deref(),
+        Some("Wait for the workspace scan to finish")
+    );
+    gate.add_permits(1);
+    assert_eq!(statuses(&live.settle(cx))[3], Done);
+    assert_eq!((live.count("codex"), live.hosted()), (1, 1));
+}
+
+#[gpui::test]
+fn a_manual_preview_without_an_answer_is_repeated_not_replaced(cx: &mut TestAppContext) {
+    let live = idle(cx);
+    live.refuse(&["codex"]);
+    live.preview(cx, Codex);
+    live.pump(cx);
+    let error = live.error(cx).expect("an error");
+    assert!(error.starts_with("preview import: transport"), "{error}");
+
+    live.refuse(&[]);
+    live.preview(cx, Codex);
+    assert_eq!(live.error(cx), None);
+    live.pump(cx);
+    let sent = live.host.previews.lock().clone();
+    assert_eq!(sent[0], sent[1], "the same command");
+    let straggler = live.client.preview_import(sent[0].clone());
+    live.rt.block_on(straggler).expect("the host replays it");
+    assert_eq!(refresh(&live, cx), Done);
+    assert_eq!((live.count("codex"), live.hosted()), (2, 1));
+}
+
+#[gpui::test]
+fn a_manual_import_that_was_not_read_is_not_made_twice(cx: &mut TestAppContext) {
+    let live = idle(cx);
+    live.refuse(&[ITEMS]);
+    live.preview(cx, Codex);
+    live.wait_for(cx, ITEMS, 1);
+    live.pump(cx);
+    assert!(live.error(cx).is_some(), "the failed read is shown");
+    live.preview(cx, Codex);
+    assert_eq!(live.error(cx).as_deref(), Some(UNLISTED));
+    live.refuse(&[]);
+    assert_eq!(refresh(&live, cx), Done);
+    assert_eq!((live.count("codex"), live.hosted()), (1, 1));
+}
+
+#[gpui::test]
+fn a_refused_manual_preview_shows_why_and_can_be_tried_again(cx: &mut TestAppContext) {
+    let live = idle(cx);
+    for _ in 0..2 {
+        live.preview(cx, ClaudeCode);
+        assert_eq!(live.error(cx), None);
+        live.pump(cx);
+        let error = live.error(cx).expect("an error");
+        assert_eq!(error, "preview import: target not found");
+    }
+    live.update(cx, |s, cx| {
+        preview_manually(s, Codex, "/src/../codex", cx);
+        assert!(s.last_error.is_some(), "a bad path is named");
+    });
+    assert_eq!((live.count("codex"), live.hosted()), (0, 0));
+}
+
+#[gpui::test]
+fn a_folder_preview_never_holds_a_source_back(cx: &mut TestAppContext) {
+    let live = idle(cx);
+    live.seed_folder("repo", "/src/repo");
+    let gate = live.hold("repo");
+    live.preview(cx, ImportSourceKind::Repo);
+    live.wait_for(cx, "repo", 1);
+    live.scan_finds(cx, on_disk(), |cx| live.restart(cx));
+    live.pump(cx);
+    assert!(live.summary(cx).scanning, "its card could still come");
+    cx.executor().advance_clock(DEADLINE);
+    assert_eq!(statuses(&live.settle(cx))[3], Done);
+    assert_eq!((live.count("codex"), live.count("withdrawn")), (1, 0));
+    gate.add_permits(1);
+    live.pump(cx);
+    assert_eq!(live.hosted(), 2);
+}
+
+/// The user picks fewer items of a staged import, which previews its source again.
+#[gpui::test]
+fn an_import_batch_does_not_preview_a_held_source(cx: &mut TestAppContext) {
+    let live = idle(cx);
+    let ops = |live: &Live, cx: &mut TestAppContext, kind: ImportSourceKind| {
+        let source_ref = v1::Ref {
+            kind: kind.as_ref_kind().to_owned(),
+            ..a_ref("/src/x")
+        };
+        let ops = [WorkspaceImportOp::RestageAndCommit {
+            label: "x".to_owned(),
+            manifest_ref: a_ref("m"),
+            source_ref,
+            selected_source_paths: Vec::new(),
+            policy: v1::DuplicatePolicy::Skip,
+        }];
+        live.update(cx, |s, cx| refused_restage(s, &ops, cx))
+    };
+    assert_eq!(ops(&live, cx, Codex), None);
+    live.refuse(&["codex"]);
+    live.preview(cx, Codex);
+    live.pump(cx);
+    assert!(ops(&live, cx, Codex).is_some(), "an unanswered preview");
+    live.refuse(&[]);
+    live.hold("codex");
+    live.preview(cx, Codex);
+    live.wait_for(cx, "codex", 2);
+    assert!(ops(&live, cx, Codex).is_some(), "a running preview");
+    assert_eq!(ops(&live, cx, ClaudeCode), None);
+
+    live.update(cx, |s, _| {
+        s.onboarding_workspaces_batch.phase = OnboardingBatchPhase::Running;
+    });
+    live.preview(cx, ClaudeCode);
+    assert_eq!(
+        live.error(cx).as_deref(),
+        Some("Wait for the workspace import to finish")
+    );
+    assert_eq!(live.count("claude_code"), 0);
+}
+
+#[gpui::test]
+fn continue_says_why_a_changed_staged_import_cannot_go_on(cx: &mut TestAppContext) {
+    let live = idle(cx);
+    live.preview(cx, Codex);
+    live.wait_for(cx, ITEMS, 1);
+    live.pump(cx);
+    live.update(cx, |s, cx| {
+        let previewed = s.import_manifests()[0].r#ref.clone().expect("a ref");
+        s.stage_import(previewed, v1::DuplicatePolicy::Skip, cx);
+    });
+    live.wait_for(cx, ITEMS, 2);
+    live.pump(cx);
+    live.hold("codex");
+    live.preview(cx, Codex);
+    live.wait_for(cx, "codex", 2);
+    live.pump(cx);
+    live.update(cx, |s, cx| {
+        let snapshot = Arc::make_mut(&mut s.snapshot);
+        for item in Arc::make_mut(&mut snapshot.import_items).values_mut() {
+            item.workspace_root = Some("/repos/imported".to_owned());
+            item.selected = Some(false);
+        }
+        set_selected_workspace_paths(["/repos/imported".to_owned()], cx);
+        let (ops, _) = build_workspace_import_ops(s, cx);
+        assert!(matches!(
+            ops[..],
+            [WorkspaceImportOp::RestageAndCommit { .. }]
+        ));
+        assert_eq!(trigger_workspace_import(s, cx), 0);
+        let batch = &s.onboarding_workspaces_batch;
+        assert_eq!(batch.phase, OnboardingBatchPhase::Failed);
+        assert_eq!(
+            batch.errors,
+            ["A preview of this source is already running"]
+        );
+    });
+    live.pump(cx);
+    assert_eq!(live.count("codex"), 2, "no third preview");
+}

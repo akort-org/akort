@@ -11,14 +11,14 @@ use akort_ui_kit::components;
 use akort_ui_kit::theme::{self, AgentState};
 use akort_ui_session::session::DesktopSession;
 
-use super::discovery::discovery_settled;
+use super::discovery::{manual_preview_refusal, preview_manually};
 use super::items::{
     ImportItemGroup, classify_import_item_group, compute_selected_item_ids, is_item_selectable,
     is_mcp_definition_item, item_id, item_skip_reason_label, summarize_import_preview,
 };
 use super::model::{
-    ImportSourceKind, available_import_actions, build_import_source_ref,
-    import_item_disposition_label, import_status_presentation, openable_mission_id, policy_label,
+    ImportSourceKind, available_import_actions, import_item_disposition_label,
+    import_status_presentation, openable_mission_id, policy_label,
 };
 use super::state::ui_state;
 use super::workspace_data::display_item_label;
@@ -27,18 +27,17 @@ use super::{
     notice_banner,
 };
 
-/// Every preview makes a new manifest, so none starts while discovery may preview the same source.
+/// Every preview makes a new manifest, so none starts while another may still make one of the same source.
 pub(super) fn preview_button(
     id: &'static str,
     label: &'static str,
-    settled: bool,
+    refusal: Option<&'static str>,
     button: impl FnOnce(&'static str, &'static str) -> Stateful<Div>,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
-    let button = if settled {
-        button(id, label).on_click(on_click)
-    } else {
-        components::disabled_cta(id, label, "Wait for the workspace scan to finish")
+    let button = match refusal {
+        None => button(id, label).on_click(on_click),
+        Some(reason) => components::disabled_cta(id, label, reason),
     };
     button.debug_selector(move || id.to_owned())
 }
@@ -293,7 +292,9 @@ pub(super) fn render_manifest_detail(
         Some(v1::ImportStatus::Cancelled | v1::ImportStatus::Removed)
     );
 
-    let settled = discovery_settled(session, cx);
+    let source_kind =
+        ImportSourceKind::from_ref_kind(&source_ref.kind).unwrap_or(ImportSourceKind::Repo);
+    let refusal = manual_preview_refusal(session, source_kind, cx);
 
     let policy_row = div()
         .flex()
@@ -484,7 +485,7 @@ pub(super) fn render_manifest_detail(
             cx,
         ))
         .when(terminal, |d| {
-            let sr = source_ref.clone();
+            let path = source_ref.id.clone();
             d.child(action_banner(
                 "Manifest is cancelled or removed. Re-preview to start over.".to_owned(),
                 true,
@@ -493,15 +494,10 @@ pub(super) fn render_manifest_detail(
             .child(preview_button(
                 "import-wizard-repreview",
                 "Re-preview source",
-                settled,
+                refusal,
                 components::secondary_button,
                 cx.listener(move |s, _: &ClickEvent, _, cx| {
-                    let kind =
-                        ImportSourceKind::from_ref_kind(&sr.kind).unwrap_or(ImportSourceKind::Repo);
-                    let env_id = s.snapshot.environment_id.clone();
-                    if let Ok(next) = build_import_source_ref(kind, &sr.id, &env_id) {
-                        s.preview_import(next, cx);
-                    }
+                    preview_manually(s, source_kind, &path, cx);
                 }),
             ))
         })

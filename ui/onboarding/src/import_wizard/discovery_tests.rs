@@ -1,4 +1,5 @@
 use std::any::Any;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -6,11 +7,12 @@ use std::time::{Duration, Instant};
 use akort_client::shadow::atlas::ENV_LOCAL;
 use akort_client::shadow::{ScenarioInput, ShadowControls};
 use akort_client::{
-    AkortClient, AkortStore, BackendMode, ClientError, DeviceScope, Inbound, Rpc, connect,
+    AkortClient, AkortStore, BackendMode, ClientError, DeviceScope, Inbound, MemoryDeviceStorage,
+    Rpc, connect,
 };
 use akort_client_core::{for_each_extended_unary_rpc, for_each_unary_rpc};
 use akort_ui_session::session::{
-    ManagementView, OnboardingBatchPhase, OnboardingStep, bootstrap_store,
+    ManagementView, OnboardingBatchPhase, OnboardingStep, WorkspaceImportOp, bootstrap_store,
 };
 use akort_ui_session::test_support::test_session;
 use gpui::{AppContext as _, Entity, TestAppContext};
@@ -21,7 +23,9 @@ use tokio_stream::wrappers::ReceiverStream;
 use super::super::detect::{DetectedImportSource, DetectedLocalRepo};
 use super::super::scan::{LocalDiscovery, ensure_scan_with};
 use super::super::workspace_data::{try_add_folder_path, workspace_picker_summary};
-use super::super::workspace_ops::{build_workspace_import_ops, trigger_workspace_import};
+use super::super::workspace_ops::{
+    build_workspace_import_ops, refused_restage, trigger_workspace_import,
+};
 use super::super::{WorkspacePickerSummary, set_selected_workspace_paths};
 use super::*;
 
@@ -36,8 +40,8 @@ struct Host {
     asked: Mutex<Vec<String>>,
     /// Requests of this name fail once that many were answered.
     failing_after: Mutex<Option<(&'static str, usize)>>,
-    /// While set, previews reach the host only when the test opens the gate.
-    gate: Mutex<Option<Arc<Semaphore>>>,
+    /// Requests of these names reach the host only when the test opens their gate.
+    gates: Mutex<HashMap<&'static str, Arc<Semaphore>>>,
     /// The host acts on previews, but its answers never arrive.
     loses_answers: AtomicBool,
     caps_lists: AtomicBool,
@@ -73,7 +77,7 @@ impl Host {
         if is_worn || self.refused.lock().contains(&name) {
             return Box::pin(async move { Err(down()) });
         }
-        let gate = self.gate.lock().clone().filter(|_| preview.is_some());
+        let gate = self.gates.lock().get(name.as_str()).cloned();
         let is_lost = preview.is_some() && self.loses_answers.load(Ordering::SeqCst);
         let is_capped = self.caps_lists.load(Ordering::SeqCst);
         Box::pin(async move {
@@ -132,6 +136,7 @@ for_each_unary_rpc!(impl_scripted_client);
 /// A live session whose requests only move while a test pumps them.
 pub(in super::super) struct Live {
     client: Arc<dyn AkortClient>,
+    storage: Arc<MemoryDeviceStorage>,
     host: Arc<Host>,
     shadow: ShadowControls,
     rt: Arc<tokio::runtime::Runtime>,
@@ -146,32 +151,63 @@ impl Live {
             .build()
             .expect("tokio runtime");
         let rt = Arc::new(rt);
-        let host = Arc::new(Host::default());
-        let (client, store, shadow, mission_id) = rt.block_on(async {
-            let connected = connect(BackendMode::Shadow).await.expect("shadow connects");
-            let inner = connected.client;
-            let client = ScriptedClient {
-                inner: inner.clone(),
-                host: host.clone(),
-            };
-            let scope = DeviceScope {
-                environment_id: ENV_LOCAL.to_owned(),
-                principal_id: "owner-test".to_owned(),
-                device_id: "desktop-local".to_owned(),
-            };
-            let store = AkortStore::new(Arc::new(client), scope);
+        let connected = rt
+            .block_on(connect(BackendMode::Shadow))
+            .expect("shadow connects");
+        Self::launch(
+            cx,
+            rt,
+            connected.client,
+            connected.shadow.expect("shadow controls"),
+            Arc::default(),
+            Arc::new(MemoryDeviceStorage::new()),
+        )
+    }
+
+    /// The app again, on the same host and device storage; requests of the first one stay on their way.
+    fn relaunch(&self, cx: &mut TestAppContext) -> Self {
+        Self::launch(
+            cx,
+            self.rt.clone(),
+            self.client.clone(),
+            self.shadow.clone(),
+            self.host.clone(),
+            self.storage.clone(),
+        )
+    }
+
+    fn launch(
+        cx: &mut TestAppContext,
+        rt: Arc<tokio::runtime::Runtime>,
+        client: Arc<dyn AkortClient>,
+        shadow: ShadowControls,
+        host: Arc<Host>,
+        storage: Arc<MemoryDeviceStorage>,
+    ) -> Self {
+        let scripted = ScriptedClient {
+            inner: client.clone(),
+            host: host.clone(),
+        };
+        let scope = DeviceScope {
+            environment_id: ENV_LOCAL.to_owned(),
+            principal_id: "owner-test".to_owned(),
+            device_id: "desktop-local".to_owned(),
+        };
+        let store = AkortStore::with_storage(Arc::new(scripted), scope, storage.clone());
+        let mission_id = rt.block_on(async {
             let mission_id = bootstrap_store(&store).await.expect("store bootstraps");
-            (
-                inner,
-                store,
-                connected.shadow.expect("shadow controls"),
-                mission_id,
-            )
+            // Like the app: an outbox that cannot be resolved in time does not stop the launch.
+            let restored = store.restore_outbox();
+            tokio::time::timeout(Duration::from_millis(50), restored)
+                .await
+                .ok();
+            mission_id
         });
         let session = cx
             .new(|cx| DesktopSession::new(rt.clone(), store, None, "test", mission_id, false, cx));
         let live = Self {
             client,
+            storage,
             host,
             shadow,
             rt,
@@ -180,6 +216,33 @@ impl Live {
         live.pump(cx);
         live.host.asked.lock().clear();
         live
+    }
+
+    /// Holds requests of this name back until the gate gets permits.
+    fn hold(&self, name: &'static str) -> Arc<Semaphore> {
+        let gate = Arc::new(Semaphore::new(0));
+        self.host.gates.lock().insert(name, gate.clone());
+        gate
+    }
+
+    /// Lets later requests of this name pass; the ones already held stay held.
+    fn unhold(&self, name: &str) {
+        self.host.gates.lock().remove(name);
+    }
+
+    fn preview(&self, cx: &mut TestAppContext, kind: ImportSourceKind) {
+        let path = source(kind).full_path;
+        self.update(cx, |s, cx| preview_manually(s, kind, &path, cx));
+    }
+
+    fn error(&self, cx: &mut TestAppContext) -> Option<String> {
+        self.update(cx, |s, _| s.last_error.clone())
+    }
+
+    /// Manifests on the host, whatever the session knows.
+    fn hosted(&self) -> usize {
+        let list = self.client.list_imports(v1::ListImportsRequest::default());
+        self.rt.block_on(list).expect("listed").rows.len()
     }
 
     pub(in super::super) fn pump(&self, cx: &mut TestAppContext) {
@@ -237,15 +300,27 @@ impl Live {
 
     /// Lets the host preview a source.
     pub(in super::super) fn seed(&self, kind: ImportSourceKind) {
-        let source = source(kind);
         let item = r#"{"source_path":"/src/x#t1","turns":[{"assistant":false,"text":"hi"}]}"#;
+        self.seed_path(
+            kind.as_ref_kind(),
+            source(kind).full_path,
+            vec![item.to_owned()],
+        );
+    }
+
+    /// Lets the host import a folder; one that is not on this disk is asked for as a `dir`.
+    pub(in super::super) fn seed_folder(&self, kind: &str, path: &str) {
+        self.seed_path(kind, path.to_owned(), Vec::new());
+    }
+
+    fn seed_path(&self, kind: &str, path: String, item_ids: Vec<String>) {
         self.rt
             .block_on(self.shadow.inject(ScenarioInput::SeedImportSource {
-                kind: kind.as_ref_kind().to_owned(),
-                path: source.full_path,
+                kind: kind.to_owned(),
+                path,
                 fingerprint: "fp".to_owned(),
                 title: String::new(),
-                item_ids: vec![item.to_owned()],
+                item_ids,
             }))
             .expect("the source is seeded");
     }
@@ -311,6 +386,13 @@ pub(in super::super) fn found(kinds: &[ImportSourceKind], repos: &[&str]) -> Loc
             })
             .collect(),
         ..LocalDiscovery::default()
+    }
+}
+
+fn a_ref(id: &str) -> v1::Ref {
+    v1::Ref {
+        id: id.to_owned(),
+        ..Default::default()
     }
 }
 
@@ -596,5 +678,9 @@ fn the_last_step_alone_finishes_discovery(cx: &mut TestAppContext) {
 
 #[path = "discovery/failure_tests.rs"]
 mod failures;
+#[path = "discovery/manual_tests.rs"]
+mod manual;
 #[path = "discovery/preview_tests.rs"]
 mod previews;
+#[path = "discovery/relaunch_tests.rs"]
+mod relaunch;

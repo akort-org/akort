@@ -2,25 +2,24 @@
 
 use super::*;
 
-const DEADLINE: Duration = Duration::from_secs(120);
-const SECOND: Duration = Duration::from_secs(1);
+pub(super) const DEADLINE: Duration = Duration::from_secs(120);
+pub(super) const SECOND: Duration = Duration::from_secs(1);
 
-fn on_disk() -> LocalDiscovery {
+pub(super) fn on_disk() -> LocalDiscovery {
     found(&[Codex], &["a"])
 }
 
 /// A session whose preview of Codex is held on its way to the host.
-fn held_preview(cx: &mut TestAppContext) -> (Live, Arc<Semaphore>) {
+pub(super) fn held_preview(cx: &mut TestAppContext) -> (Live, Arc<Semaphore>) {
     let live = Live::open(cx);
     live.seed(Codex);
-    let gate = Arc::new(Semaphore::new(0));
-    *live.host.gate.lock() = Some(gate.clone());
+    let gate = live.hold("codex");
     live.scan_finds(cx, on_disk(), |cx| live.drive(cx));
     live.wait_for(cx, "codex", 1);
     (live, gate)
 }
 
-fn overdue_preview(cx: &mut TestAppContext) -> (Live, Arc<Semaphore>) {
+pub(super) fn overdue_preview(cx: &mut TestAppContext) -> (Live, Arc<Semaphore>) {
     let (live, gate) = held_preview(cx);
     cx.executor().advance_clock(DEADLINE - SECOND);
     live.pump(cx);
@@ -74,14 +73,17 @@ fn a_retry_past_the_deadline_neither_waits_nor_previews(cx: &mut TestAppContext)
     live.seed(ClaudeCode);
     let both = || found(&[Codex, ClaudeCode], &["b"]);
     for _ in 0..2 {
-        // Only Codex is held back, so the other source's preview may pass.
-        *live.host.gate.lock() = None;
         live.scan_finds(cx, both(), |cx| live.restart(cx));
         let summary = live.settle(cx);
         assert_eq!(statuses(&summary), [Done, NotFound, Done, Failed]);
         assert_eq!(live.selected(cx), ["/repos/b"]);
         assert_eq!((live.count("codex"), live.count("claude_code")), (1, 1));
     }
+    assert_eq!(
+        (live.count(RECEIPT), live.count("withdrawn")),
+        (0, 0),
+        "a preview of its own is no stray"
+    );
     gate.add_permits(1);
     live.pump(cx);
     live.scan_finds(cx, both(), |cx| live.restart(cx));

@@ -98,7 +98,13 @@ impl DesktopSession {
                 Ok(joined) => rpc_result(label, joined).and_then(accept),
                 Err(_) => {
                     handle.abort();
-                    Err(format!("{label}: timed out after {timeout:?}"))
+                    // Waits for the abort, so the read cannot store rows after its caller went on.
+                    match handle.await {
+                        Err(join) if join.is_cancelled() => {
+                            Err(format!("{label}: timed out after {timeout:?}"))
+                        }
+                        joined => rpc_result(label, joined).and_then(accept),
+                    }
                 }
             };
             if let Err(error) = &result {
@@ -114,14 +120,17 @@ impl DesktopSession {
         .detach();
     }
 
-    /// Like `run_background` for a command: the deadline settles the caller but never drops `rpc`, and `on_ended` runs once when it ends, told whether a receipt came.
-    pub(super) fn run_background_command<U: 'static>(
+    /// Like `run_background` for a command: the deadline settles the caller but never drops `rpc`, and `on_ended` runs once when it ends, with what `judge` made of its answer.
+    pub(super) fn run_background_command<T: Send + 'static, E: 'static, U: 'static>(
         &mut self,
         call: BackgroundCall,
-        rpc: Rpc<v1::Receipt>,
+        rpc: Rpc<T>,
         cx: &mut Context<Self>,
-        accept: impl FnOnce(v1::Receipt) -> Result<U, String> + 'static,
-        on_ended: impl FnOnce(&mut Self, bool, &mut Context<Self>) + 'static,
+        (judge, accept): (
+            impl FnOnce(Option<&T>) -> E + 'static,
+            impl FnOnce(T) -> Result<U, String> + 'static,
+        ),
+        on_ended: impl FnOnce(&mut Self, E, &mut Context<Self>) + 'static,
         on_settled: impl FnOnce(&mut Self, Result<U, String>, &mut Context<Self>) + 'static,
     ) {
         let BackgroundCall {
@@ -147,9 +156,9 @@ impl DesktopSession {
                     (handle.await, None)
                 }
             };
-            let receipt = rpc_result(label, joined);
-            let is_answered = receipt.is_ok();
-            let result = receipt.and_then(accept);
+            let answer = rpc_result(label, joined);
+            let end = judge(answer.as_ref().ok());
+            let result = answer.and_then(accept);
             let is_late = on_settled.is_none();
             match &result {
                 Err(error) => {
@@ -162,7 +171,7 @@ impl DesktopSession {
             }
             this.update(cx, |session, cx| {
                 session.receive_store_snapshot(session.store.snapshot(), cx);
-                on_ended(session, is_answered, cx);
+                on_ended(session, end, cx);
                 if let Some(on_settled) = on_settled {
                     on_settled(session, result, cx);
                 }
