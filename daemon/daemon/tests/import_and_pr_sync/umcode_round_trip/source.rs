@@ -17,6 +17,9 @@ pub const WIDE_MESSAGES: usize = 230;
 pub const WIDE_TODOS: usize = 60;
 pub const SETTINGS_PROVIDER: &str = "claude";
 
+/// The title of the plan node in the `fresh` project.
+pub const SIDE_STEP: &str = "Side step";
+
 pub struct Umcode {
     dir: TestDir,
     main: Connection,
@@ -51,6 +54,7 @@ impl Umcode {
         source.root("side", "p-fresh");
         source.message("side", 1, "user", "Look at the side work");
         source.prs("side", &[pull(31, "open")]);
+        source.side_plan();
         let settings = json!({
             "mcpServers": { "files": { "command": "npx", "args": ["-y", "@scope/server"] } },
             "defaultModelSelection": {
@@ -151,6 +155,18 @@ impl Umcode {
             self.todo("main", &format!("t{n}"), n, state, notes);
         }
         self.todo("lead", "l0", 0, ("in_progress", None), ["", "", ""]);
+    }
+
+    /// One unowned node, so a view of `shared` has a plan node to leave out.
+    fn side_plan(&self) {
+        self.fork
+            .execute_batch(&format!(
+                "INSERT INTO fork_orch_plans (plan_id, root_thread_id, title, state, revision, created_by, created_at, updated_at)
+                   VALUES ('plan_side', 'side', 'Side', 'active', 1, 'a', '1', '1');
+                 INSERT INTO fork_orch_plan_nodes (plan_id, node_id, title, kind, status, sort_key, revision, created_at, updated_at)
+                   VALUES ('plan_side', 's1', '{SIDE_STEP}', 'lane', 'pending', 1, 1, '1', '1')"
+            ))
+            .expect("side plan");
     }
 
     fn plan(&self) {

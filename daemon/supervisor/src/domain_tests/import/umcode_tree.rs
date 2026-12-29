@@ -175,6 +175,11 @@ async fn a_second_import_skips_the_tree_or_keeps_both() {
     // Nothing is left to select, so this import ends at its preview or commits nothing.
     let skipped = rig.stage_and_commit(&id, DuplicatePolicy::Skip, &[]).await;
     assert_eq!(missions(&rig), before, "{skipped:?}");
+    let issue = skipped.issue.as_ref().map(|issue| issue.code());
+    assert_eq!(
+        (skipped.phase(), issue),
+        (v1::ReceiptPhase::Completed, None)
+    );
 
     let both = rig.import(&source, DuplicatePolicy::KeepBoth, &["r"]).await;
     let copy = both.mission("r");

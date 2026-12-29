@@ -14,7 +14,7 @@ use self::host::{
     Host, PROJECT_VIEW, Rows, UI_PAGE, assert_sound, create_project, id, import, open_environment,
     open_project_view, open_thread, open_tree, remove, transcript, until, until_rows, within,
 };
-use self::source::{MAX_AGENTS, SETTINGS_PROVIDER, Umcode, WIDE_MESSAGES, WIDE_TODOS};
+use self::source::{MAX_AGENTS, SETTINGS_PROVIDER, SIDE_STEP, Umcode, WIDE_MESSAGES, WIDE_TODOS};
 use self::views::{
     SYSTEM, agent, assert_plan, assert_prs, assert_transcripts, assert_tree, mission,
 };
@@ -178,6 +178,13 @@ async fn an_umcode_import_reaches_live_and_late_stores_alike_and_leaves_both() {
     assert_transcripts(&s);
 
     let shared_rows = stored.in_project(&s, &project_id);
+    let side = |rows: &Rows| {
+        rows.nodes
+            .values()
+            .filter(|n| n.title() == SIDE_STEP)
+            .count()
+    };
+    assert_eq!((side(&stored), side(&shared_rows)), (1, 0));
     assert_eq!(shared_rows.missions.len(), 2);
     assert_eq!(shared_rows.prs.len(), 4);
     let late_view = host.store().await;
@@ -289,13 +296,19 @@ async fn a_wide_import_needs_second_pages_and_arrives_complete() {
     let messages = WIDE_MESSAGES + 1;
     for store in [&live, &late] {
         open_thread(store, &thread).await;
-        while transcript(&store.snapshot(), &thread).len() < messages {
+        loop {
+            let held = transcript(&store.snapshot(), &thread).len();
+            if held >= messages {
+                break;
+            }
             let older = within("older page", store.load_older(&thread)).await;
             let older = older.expect("older page");
             assert!(
                 matches!(older, LoadOlder::Loaded { rows } if rows > 0),
                 "{older:?}"
             );
+            let now = transcript(&store.snapshot(), &thread).len();
+            assert!(now > held, "an older page added nothing to {held} rows");
         }
         let texts = transcript(&store.snapshot(), &thread);
         assert_eq!(texts.len(), messages);

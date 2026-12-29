@@ -15,6 +15,7 @@ use akort_daemon::{AkortDaemon, DaemonConfig, v1};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
+use super::source::SIDE_STEP;
 use crate::common::{TestDir, assert_accepted, clock, shutdown};
 
 const LIMIT: Duration = Duration::from_secs(30);
@@ -247,9 +248,11 @@ impl Rows {
             mission.is_some_and(|id| missions.contains_key(&id))
         };
         rows.agents.retain(|id, _| ours(id));
-        // An unowned node is a plan node, and only the shared project has a plan.
-        rows.nodes
-            .retain(|_, node| node.owner.is_empty() || ours(&node.owner));
+        // A node without an owner names no mission on the wire; the other project has just one.
+        rows.nodes.retain(|_, node| {
+            let is_shared = node.owner.is_empty() && node.title.as_deref() != Some(SIDE_STEP);
+            is_shared || ours(&node.owner)
+        });
         let nodes = &rows.nodes;
         rows.edges
             .retain(|_, edge| nodes.contains_key(&edge.dependent_id));
