@@ -40,6 +40,7 @@ members = [
     "daemon/plan-engine",
     "daemon/runtime",
     "daemon/mcp",
+    "daemon/harness",
     "daemon/supervisor",
     "ui/kit",
     "ui/session",
@@ -94,6 +95,7 @@ akort-daemon-mission = { path = "daemon/mission" }
 akort-daemon-plan-engine = { path = "daemon/plan-engine" }
 akort-daemon-runtime = { path = "daemon/runtime" }
 akort-daemon-mcp = { path = "daemon/mcp" }
+akort-daemon-harness = { path = "daemon/harness" }
 akort-daemon-supervisor = { path = "daemon/supervisor" }
 akort-ui-kit = { path = "ui/kit" }
 akort-ui-session = { path = "ui/session" }

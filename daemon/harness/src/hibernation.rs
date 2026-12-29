@@ -3059,11 +3059,7 @@ impl Hibernator {
                         StoreError::Effect(format!("turn settle: {rejection:?}"))
                     })?;
                 }
-                crate::harness::restart::release_attempt_in_tx(
-                    tx,
-                    &target.agent_id,
-                    &attempt.intent_key,
-                );
+                crate::restart::release_attempt_in_tx(tx, &target.agent_id, &attempt.intent_key);
             }
             let closed = store::close_unreadable_restarts(tx, &target.agent_id)?;
             let outcome = match retiring {
@@ -3239,10 +3235,10 @@ mod tests {
 
     use super::*;
     use crate::daemon::test_support::*;
-    use crate::harness::memory::FakeSampler;
-    use crate::harness::pool::{FakeAdapter, FakeCall, Reattached, SessionBinding};
-    use crate::harness::workspace::WorkspaceError;
+    use crate::memory::FakeSampler;
+    use crate::pool::{FakeAdapter, FakeCall, Reattached, SessionBinding};
     use crate::state::DaemonState;
+    use crate::workspace::WorkspaceError;
 
     /// A fixed spec, standing in for akortd's workspace resolver.
     struct TestSpecs;
@@ -3280,7 +3276,7 @@ mod tests {
                 external_session_id: format!("ext-{}", k.account_key),
                 control_channel_uri: None,
                 session_bind_token: "bind".into(),
-                process_group_token: Some(crate::harness::pool::process_group_token(u32::MAX)),
+                process_group_token: Some(crate::pool::process_group_token(u32::MAX)),
             },
         );
         store::write(daemon, move |tx| {
@@ -3720,7 +3716,7 @@ mod tests {
     async fn reconcile_resuming_live_orphan_is_held_never_signalled_never_warm() {
         use std::os::unix::process::CommandExt;
 
-        use crate::harness::pool::process_group_token;
+        use crate::pool::process_group_token;
         use crate::process::ProcfsHost;
 
         let mut child = std::process::Command::new("sleep")
@@ -3979,7 +3975,7 @@ mod tests {
             hibernator.wake(&k).await,
             Ok(WakeOutcome::Resumed { .. })
         ));
-        let attempt = crate::harness::pool::TurnAttempt {
+        let attempt = crate::pool::TurnAttempt {
             intent_key: "i".into(),
             turn_id: "turn-next".into(),
             turn_generation: 1,
@@ -4063,7 +4059,7 @@ mod tests {
             })
             .await
             .unwrap();
-            let stray = PoolError::MayStillRun(Some(crate::harness::pool::StrayProcess {
+            let stray = PoolError::MayStillRun(Some(crate::pool::StrayProcess {
                 pid: 4242,
                 start_identity: "boot:1".into(),
             }));
@@ -4602,7 +4598,7 @@ mod tests {
             external_session_id: "e".into(),
             control_channel_uri: None,
             session_bind_token: "b".into(),
-            process_group_token: Some(crate::harness::pool::process_group_token(u32::MAX)),
+            process_group_token: Some(crate::pool::process_group_token(u32::MAX)),
         };
         let kk = k.clone();
         store::write(&rig.daemon, move |tx| {
@@ -5359,10 +5355,10 @@ mod tests {
             &'a self,
             _key: &'a SessionKey,
             _spec: &'a LaunchSpec,
-        ) -> crate::Io<'a, Result<crate::harness::pool::Prepared, PoolError>> {
+        ) -> crate::Io<'a, Result<crate::pool::Prepared, PoolError>> {
             let uri = self.control_uri.clone();
             Box::pin(async move {
-                Ok(crate::harness::pool::Prepared {
+                Ok(crate::pool::Prepared {
                     control_channel_uri: Some(uri),
                 })
             })
@@ -5430,7 +5426,7 @@ mod tests {
             external_session_id: "ext-claude-1".into(),
             control_channel_uri: Some(control_uri.to_owned()),
             session_bind_token: "bind-1".into(),
-            process_group_token: Some(crate::harness::pool::process_group_token(u32::MAX)),
+            process_group_token: Some(crate::pool::process_group_token(u32::MAX)),
         };
         let row = SessionHandle {
             key: k.clone(),
@@ -5591,7 +5587,7 @@ mod tests {
             attempt: turn.clone(),
             provider_turn_id: Some("pt-send".into()),
         }));
-        ledger.settled("a1", &turn, crate::harness::pool::TurnOutcome::Completed);
+        ledger.settled("a1", &turn, crate::pool::TurnOutcome::Completed);
         ledger.tick().await;
         assert_eq!(
             rig.daemon

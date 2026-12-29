@@ -11,7 +11,7 @@ use crate::clock::ts;
 use crate::error::Rejection;
 use crate::mcp::advisories::{CommandSample, UsageSample};
 use crate::storage::Tx;
-use crate::transcript::unreadable;
+use akort_daemon_kernel::transcript::unreadable;
 
 /// A text segment row is rewritten in place until it holds this many bytes.
 pub const SEGMENT_BYTES: usize = 8 * 1024;

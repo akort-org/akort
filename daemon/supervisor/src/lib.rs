@@ -1,4 +1,4 @@
-//! Agent session supervision, hibernation, background workers and the provider adapter registry.
+//! Background workers of akortd: watchers, pollers, schedules, plan verification and pipelining.
 
 #[doc(hidden)]
 pub mod cliproxy_refresh;
@@ -6,20 +6,14 @@ pub mod cliproxy_refresh;
 pub mod docs_watch;
 #[cfg(test)]
 mod domain_tests;
-pub mod harness;
 pub mod maintenance;
-#[doc(hidden)]
-pub mod observers;
 pub mod plan_engine;
 #[doc(hidden)]
 pub mod pr_poller;
 #[doc(hidden)]
 pub mod process_effects;
 #[doc(hidden)]
-pub mod provider_wiring;
-#[doc(hidden)]
 pub mod rotation_sink;
-pub mod routing;
 #[doc(hidden)]
 pub mod schedule_loop;
 #[doc(hidden)]
@@ -29,20 +23,20 @@ pub mod watchers;
 
 #[cfg(test)]
 use akort_daemon_authz::mcp_config;
-use akort_daemon_containment::containment;
 #[cfg(test)]
 use akort_daemon_import::import;
-#[cfg(any(test, windows))]
-use akort_daemon_kernel::ipc;
-use akort_daemon_kernel::{Io, clock, error, outbox, session, state, storage, transcript};
 #[cfg(test)]
 use akort_daemon_kernel::{
-    fsutil, ledger, pipelining, test_support, tokens, transcript_work, usage,
+    Io, clock, fsutil, ipc, ledger, pipelining, session, test_support, tokens, transcript,
+    transcript_work, usage,
 };
+use akort_daemon_kernel::{error, outbox, state, storage};
 use akort_daemon_mcp::mcp;
-use akort_daemon_mission::{dispatch_gate, handoff, restart_keys, turns, usage_record};
+#[cfg(test)]
+use akort_daemon_mission::handoff;
 #[cfg(test)]
 use akort_daemon_plan_engine::release_files;
+use akort_daemon_routing::routing;
 use akort_daemon_runtime::{bound, daemon, internal, retention};
 #[cfg(test)]
 use akort_daemon_runtime::{
@@ -67,12 +61,23 @@ mod docs {
     pub(crate) use crate::docs_watch::reconcile;
     pub(crate) use akort_daemon_workspace::docs::*;
 }
+#[cfg(test)]
+mod harness {
+    pub(crate) use akort_daemon_mission::harness::*;
+    pub(crate) use akort_providers::pool;
+    pub(crate) mod session_store {
+        pub(crate) use crate::session::require;
+        pub(crate) use akort_daemon_mission::harness::session_store::*;
+        pub(crate) use akort_daemon_runtime::bound::harness::write;
+    }
+}
 mod mesh {
     #[cfg(test)]
     pub(crate) use akort_daemon_kernel::mesh::{failpoint, interlock};
     pub(crate) use akort_daemon_runtime::mesh::*;
 }
 mod mission {
+    #[cfg(test)]
     pub(crate) use akort_daemon_mission::mission::*;
     #[cfg(test)]
     pub(crate) use akort_daemon_plan_engine::pr_links::{link_pr, unlink_pr};
@@ -112,9 +117,6 @@ mod process {
         pub(crate) use akort_daemon_containment::process::revocation::*;
     }
 }
-mod providers {
-    pub(crate) use {akort_provider_types as types, akort_providers as core};
-}
 mod scheduled_tasks {
     #[cfg(test)]
     pub(crate) use crate::schedule_loop::{
@@ -122,18 +124,14 @@ mod scheduled_tasks {
     };
     pub(crate) use akort_daemon_mission::scheduled_tasks::*;
 }
+#[cfg(test)]
 mod scheduler {
     pub(crate) use akort_daemon_mission::scheduler::*;
-    #[cfg(test)]
     pub(crate) use akort_daemon_routing::capacity::now_ms;
 }
 mod staging {
     pub(crate) use crate::maintenance::gc_staged;
     pub(crate) use akort_daemon_kernel::staging::*;
-}
-mod telemetry {
-    pub(crate) use crate::usage_record::usage_call_for;
-    pub(crate) use akort_daemon_kernel::telemetry::*;
 }
 mod updater {
     #[cfg(test)]

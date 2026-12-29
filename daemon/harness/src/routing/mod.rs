@@ -4,4 +4,4 @@
 pub mod endpoint_source;
 pub mod endpoints;
 
-pub(crate) use akort_daemon_routing::routing::{accounts, cliproxy, governance};
+pub(crate) use akort_daemon_routing::routing::{accounts, governance};

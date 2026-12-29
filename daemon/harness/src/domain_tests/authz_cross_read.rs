@@ -8,9 +8,9 @@ use crate::authz::cross_read::test_support::{
 };
 use crate::bound::transcripts::read_transcript_page;
 use crate::daemon::{Actor, AkortDaemon};
-use crate::harness::pool::TurnAttempt;
-use crate::harness::transcript::{Cursor as TranscriptCursor, Output, SEGMENT_BYTES, write_in_tx};
+use crate::pool::TurnAttempt;
 use crate::state::DaemonState;
+use crate::transcript::{Cursor as TranscriptCursor, Output, SEGMENT_BYTES, write_in_tx};
 
 #[tokio::test]
 async fn read_transcript_page_serves_imported_thread_rows() {

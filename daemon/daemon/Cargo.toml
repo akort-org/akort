@@ -54,6 +54,7 @@ required-features = ["mesh-test-hooks"]
 [dependencies]
 akort-daemon-authz.workspace = true
 akort-daemon-containment.workspace = true
+akort-daemon-harness.workspace = true
 akort-daemon-import.workspace = true
 akort-daemon-kernel.workspace = true
 akort-daemon-lanes.workspace = true

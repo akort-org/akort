@@ -6,12 +6,12 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
 
-use crate::harness::adapters::codex::test_support::{
+use crate::adapters::codex::test_support::{
     LegacyHost, accept_ws, channel_uri, holds_session, legacy_socket, read_stored_binding,
     read_text, server_frame, short_root, write_binding_record, write_legacy_record,
 };
-use crate::harness::adapters::codex::{CodexAppServer, CodexConfig};
-use crate::harness::pool::{SessionKey, TerminateOutcome};
+use crate::adapters::codex::{CodexAppServer, CodexConfig};
+use crate::pool::{SessionKey, TerminateOutcome};
 use crate::process::ProcfsHost;
 use crate::provider_wiring::production;
 use crate::providers::core::provider::ProviderSettings;
@@ -19,11 +19,11 @@ use crate::providers::core::provider::ProviderSettings;
 #[cfg(target_os = "linux")]
 /// The Owner's recovery request for `key`'s current hold, then its pass.
 async fn owner_recover(
-    hibernator: &crate::harness::hibernation::Hibernator,
+    hibernator: &crate::hibernation::Hibernator,
     daemon: &crate::daemon::AkortDaemon,
     key: &SessionKey,
-) -> crate::harness::hibernation::Reconciled {
-    use crate::harness::session_store as store;
+) -> crate::hibernation::Reconciled {
+    use crate::session_store as store;
     let probe = key.clone();
     let hold_id = store::write(daemon, move |tx| {
         let hold_id = store::session_hold_id(tx, &probe).expect("hold id");
@@ -48,7 +48,7 @@ async fn owner_recover(
         .reconcile_held(
             handle,
             process,
-            crate::harness::hibernation::HeldPass::OwnerRequested { hold_id },
+            crate::hibernation::HeldPass::OwnerRequested { hold_id },
         )
         .await
         .unwrap()
@@ -58,8 +58,8 @@ async fn owner_recover(
 #[tokio::test]
 async fn pre_upgrade_warm_session_recovers_from_hold_after_owner_retirement() {
     use crate::daemon::test_support as ts;
-    use crate::harness::hibernation::{Hibernator, Reconciled};
-    use crate::harness::session_store::{self as store, HandleState};
+    use crate::hibernation::{Hibernator, Reconciled};
+    use crate::session_store::{self as store, HandleState};
     let dir = ts::TempDir::new("codex-upgrade");
     let clock = ts::clock();
     let daemon = ts::open(&dir, clock.clone());
@@ -75,7 +75,7 @@ async fn pre_upgrade_warm_session_recovers_from_hold_after_owner_retirement() {
     ));
     let hibernator = Hibernator::new(
         daemon.clone(),
-        Arc::new(crate::harness::memory::FakeSampler::new(10.0)),
+        Arc::new(crate::memory::FakeSampler::new(10.0)),
         clock,
         Arc::new(ProcfsHost),
     )
@@ -160,8 +160,8 @@ async fn pre_upgrade_warm_session_recovers_from_hold_after_owner_retirement() {
 #[tokio::test]
 async fn ordinary_owner_recovery_retires_live_pre_upgrade_codex_host_and_refuses_mismatch() {
     use crate::daemon::test_support as ts;
-    use crate::harness::hibernation::{Hibernator, Reconciled};
-    use crate::harness::session_store::{self as store, HandleState};
+    use crate::hibernation::{Hibernator, Reconciled};
+    use crate::session_store::{self as store, HandleState};
     enum Skew {
         None,
         Gen,
@@ -192,7 +192,7 @@ async fn ordinary_owner_recovery_retires_live_pre_upgrade_codex_host_and_refuses
         ));
         let hibernator = Hibernator::new(
             daemon.clone(),
-            Arc::new(crate::harness::memory::FakeSampler::new(10.0)),
+            Arc::new(crate::memory::FakeSampler::new(10.0)),
             clock,
             Arc::new(ProcfsHost),
         )

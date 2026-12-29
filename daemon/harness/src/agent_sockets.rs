@@ -20,10 +20,10 @@ use crate::containment::ENV_MCP_SOCK;
 use crate::containment::egress::EgressPolicy;
 #[cfg(unix)]
 use crate::containment::egress::{EgressProxyHandle, SystemDnsResolver, spawn_egress_proxy};
-use crate::harness::pool::LaunchSpec;
 use crate::mcp::gateway::McpGateway;
 #[cfg(unix)]
 use crate::mcp::gateway::{bind_agent_mcp_uds, serve_mcp_uds_with_shutdown};
+use crate::pool::LaunchSpec;
 pub(crate) use crate::providers::core::agent_endpoint::socket_error;
 pub use crate::providers::core::agent_endpoint::{agent_mcp_endpoint, windows_agent_mcp_pipe_name};
 
@@ -478,19 +478,19 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::*;
+    #[cfg(target_os = "linux")]
+    use crate::adapters::claude::{ClaudeCli, ClaudeConfig, McpBridge};
     #[cfg(unix)]
     use crate::containment::egress::EgressPolicy;
     #[cfg(target_os = "linux")]
     use crate::containment::{ContainmentPolicy, ENV_AGENT_TOKEN};
     #[cfg(unix)]
     use crate::daemon::test_support::{self as ts, TempDir};
-    #[cfg(target_os = "linux")]
-    use crate::harness::adapters::claude::{ClaudeCli, ClaudeConfig, McpBridge};
     use crate::mcp::{ExternalMcpPool, McpTokenAuthority};
 
     #[cfg(target_os = "linux")]
     const FAKE_CLAUDE: &str =
-        include_str!("../../../daemon/tests/provider_adapters_e2e/fixtures/claude/fake-claude.sh");
+        include_str!("../../daemon/tests/provider_adapters_e2e/fixtures/claude/fake-claude.sh");
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
@@ -777,7 +777,7 @@ mod tests {
     async fn with_agent_sockets_hands_every_launch_step_the_agents_mcp_endpoint() {
         let id = uuid::Uuid::now_v7().to_string();
         // Short root keeps agent-sockets/<agent>/*.sock under SUN_LEN.
-        let dir = crate::harness::session_store::test_support::TempDir(
+        let dir = crate::session_store::test_support::TempDir(
             std::env::temp_dir().join(format!("ake-{}", &id[id.len() - 10..])),
         );
         std::fs::create_dir_all(&dir.0).unwrap();
@@ -795,7 +795,7 @@ mod tests {
         let sockets = AgentSockets::new(state_dir.clone(), gateway, None);
         let probe = Arc::new(EnvProbe::default());
         let adapter = WithAgentSockets::new(probe.clone(), sockets.clone());
-        let key = crate::harness::session_store::test_support::key("a1", "probe", "acct");
+        let key = crate::session_store::test_support::key("a1", "probe", "acct");
         let spec = LaunchSpec::default();
         let binding = SessionBinding::fresh(Prepared::default());
 
@@ -832,7 +832,7 @@ mod tests {
         );
         assert!(spec.env.is_empty(), "the caller's spec is left untouched");
 
-        let bad = crate::harness::session_store::test_support::key("..", "probe", "acct");
+        let bad = crate::session_store::test_support::key("..", "probe", "acct");
         assert!(matches!(
             adapter.spawn(&bad, &spec, &binding).await,
             Err(PoolError::Launch(message)) if message.starts_with("agent sockets:")
@@ -1002,7 +1002,7 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::windows::named_pipe::ClientOptions;
 
-        let dir = crate::harness::session_store::test_support::TempDir::new("agent-pipes");
+        let dir = crate::session_store::test_support::TempDir::new("agent-pipes");
         let daemon = crate::daemon::AkortDaemon::open(
             crate::daemon::DaemonConfig::new(dir.0.join("state"))
                 .with_clock(crate::daemon::test_support::clock()),
@@ -1062,7 +1062,7 @@ mod tests {
     #[cfg(not(any(unix, windows)))]
     #[tokio::test]
     async fn ensure_reports_unsupported_without_unix_or_windows() {
-        let dir = crate::harness::session_store::test_support::TempDir::new("agent-sockets");
+        let dir = crate::session_store::test_support::TempDir::new("agent-sockets");
         let daemon = crate::daemon::AkortDaemon::open(
             crate::daemon::DaemonConfig::new(dir.0.join("state"))
                 .with_clock(crate::daemon::test_support::clock()),
