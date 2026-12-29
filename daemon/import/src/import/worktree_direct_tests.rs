@@ -3,6 +3,7 @@
 use std::fs;
 use std::path::Path;
 
+use super::preview::verify_snapshot_existing_copy;
 use super::worktree_tests::{
     TempDir, admit_with_turns, commit_req, items_of_kind, list_manifest_items,
     make_bare_repo_worktree, make_live_worktree, preview_req, pstr, run_snapshot_wave, stage_req,

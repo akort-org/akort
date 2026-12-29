@@ -1,7 +1,12 @@
 //! Whether an import may be removed, against a count over every stored row.
 
+use std::collections::{BTreeMap, HashSet};
+
+use super::verify::extra_transcripts;
 use super::*;
-use crate::error::DaemonError;
+use crate::error::{DaemonError, Rejection, gate_blocked};
+use crate::import::source::SourceKind;
+use crate::import::store::{ImportRecord, ImportRow};
 use crate::state::{DaemonState, ref_id};
 use crate::storage::run_detached;
 use crate::transcript::test_support::{Rng, row};
