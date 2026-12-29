@@ -11,9 +11,10 @@ use std::path::Path;
 use rusqlite::Connection;
 
 use self::logs::logged;
+use super::assemble::{Listing, Source, list};
 use super::reader::Reader;
 use super::schema::Schema;
-use super::threads::{Candidate, read_candidates, read_threads};
+use super::threads::{Candidate, read_candidates};
 use crate::harness::session_store::test_support::TempDir;
 use crate::import::add_t3_lookup_indexes;
 use crate::import::snapshots::{T3_DB, load_snapshot_threads_turns, scan};
@@ -30,6 +31,11 @@ pub(in crate::import) fn t3_db(path: &Path, sql: &str) {
 pub(super) fn umcode_db(threads: &[(&str, &str, &str)]) -> Connection {
     let conn = Connection::open_in_memory().unwrap();
     conn.execute_batch(UMCODE_MAIN_SQL).unwrap();
+    add_threads(&conn, threads);
+    conn
+}
+
+pub(super) fn add_threads(conn: &Connection, threads: &[(&str, &str, &str)]) {
     for (id, updated_at, payload) in threads {
         conn.execute(
             "INSERT INTO orchestration_v2_projection_threads (thread_id, project_id, title,
@@ -39,7 +45,6 @@ pub(super) fn umcode_db(threads: &[(&str, &str, &str)]) -> Connection {
         )
         .unwrap();
     }
-    conn
 }
 
 pub(super) fn add_sub(conn: &Connection, id: &str, parent: &str, child: Option<&str>) {
@@ -70,6 +75,18 @@ fn candidates(conn: &Connection) -> Vec<Candidate> {
 fn candidate_ids(conn: &Connection) -> Vec<String> {
     let ids = candidates(conn).into_iter().map(|c| c.thread.thread_id);
     ids.collect()
+}
+
+pub(super) fn listing(conn: &Connection) -> Listing {
+    let schema = Schema::load(conn).unwrap();
+    let main = Reader::new(conn);
+    let cx = Source {
+        main: &main,
+        schema: &schema,
+        fork: None,
+    };
+    let candidates = read_candidates(&main, &schema, &HashMap::new()).unwrap();
+    list(&cx, candidates)
 }
 
 const T3_BASE: &str = "CREATE TABLE projection_threads (thread_id TEXT PRIMARY KEY);
@@ -275,9 +292,13 @@ fn forks_and_empty_roots_are_candidates_and_workflow_steps_come_last() {
     assert_eq!(found[2].thread.model.as_deref(), Some("gpt"));
     assert!(!log.contains("umcode_"), "{log}");
 
-    let schema = Schema::load(&conn).unwrap();
-    let listed = read_threads(&Reader::new(&conn), &schema, &HashMap::new()).unwrap();
-    assert!(listed.is_empty(), "the wrapper keeps today's filter");
+    let listed = listing(&conn).threads;
+    let ids: Vec<&str> = listed.iter().map(|t| t.thread_id.as_str()).collect();
+    assert_eq!(
+        ids,
+        ["fork", "root"],
+        "a fork always, an empty root for its agent"
+    );
 }
 
 #[test]
@@ -334,10 +355,8 @@ fn every_cut_thread_list_warns_with_its_counts() {
            VALUES ('v1', 'p', 'V1', '1', '1');",
     )
     .unwrap();
-    let schema = Schema::load(&conn).unwrap();
-    let (listed, log) =
-        logged(|| read_threads(&Reader::new(&conn), &schema, &HashMap::new()).unwrap());
-    assert_eq!(listed.len(), 250);
+    let (listing, log) = logged(|| listing(&conn));
+    assert_eq!((listing.threads.len(), listing.left), (250, 750));
     for cut in [
         "query=\"threads_v2\" found_at_least=1001 kept=1000",
         "query=\"threads_v1\" found_at_least=1 kept=0",
@@ -349,19 +368,19 @@ fn every_cut_thread_list_warns_with_its_counts() {
 
 #[test]
 fn the_message_only_walk_warns_only_when_threads_are_left() {
-    for (threads, warns) in [(250, false), (251, true)] {
+    for (threads, warns) in [(1_000, false), (1_001, true)] {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(&format!(
             "CREATE TABLE projection_thread_messages (message_id TEXT PRIMARY KEY, thread_id TEXT, role TEXT);
              CREATE INDEX by_thread ON projection_thread_messages(thread_id);
              WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {threads})
-               INSERT INTO projection_thread_messages SELECT 'm' || i, printf('t%03d', i), 'user' FROM n;"
+               INSERT INTO projection_thread_messages SELECT 'm' || i, printf('t%04d', i), 'user' FROM n;"
         ))
         .unwrap();
         let (ids, log) = logged(|| candidate_ids(&conn));
-        assert_eq!(ids.len(), 250);
+        assert_eq!(ids.len(), 1_000);
         let warned = log.contains("umcode_threads_capped")
-            && log.contains("query=\"message_threads_v1\" found_at_least=251 kept=250");
+            && log.contains("query=\"message_threads_v1\" found_at_least=1001 kept=1000");
         assert_eq!(warned, warns, "{log}");
     }
 }

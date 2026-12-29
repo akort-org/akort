@@ -385,10 +385,6 @@ fn more_v1_links_than_the_limit_are_cut_with_both_counts() {
     for number in 1..=70 {
         add_v1(&conn, "t", "o/r", number, "manual", "null");
     }
-    let (links, log) = read(&conn, &[("t", AgentSlot::Root)]);
-    assert_eq!(links.prs.len(), MAX_V1_LINKS);
-    assert!(
-        log.contains("umcode_prs_capped") && log.contains("70") && log.contains("kept=64"),
-        "{log}"
-    );
+    let (links, _) = read(&conn, &[("t", AgentSlot::Root)]);
+    assert_eq!((links.prs.len(), links.unread), (MAX_V1_LINKS, 6));
 }

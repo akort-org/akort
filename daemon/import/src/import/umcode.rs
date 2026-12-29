@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Result types of an Umcode thread import, shared by the reader, preview and commit.
-#![allow(dead_code)]
 
 use akort_proto::v1;
 
 use super::snapshots::MigrationTurn;
+use super::t3::shown_count;
 use crate::error::{Rejection, invalid};
 
 pub(super) const SYSTEM_ROLE: &str = "system";
@@ -30,11 +30,25 @@ pub struct TreeOutline {
     pub agents_unread: bool,
     /// Plan nodes were left out because of a cycle or an unknown prerequisite.
     pub plan_damaged: bool,
+    /// The newest proposed plan of the thread, still a draft or active, is imported.
+    pub proposed_plan: bool,
+    /// The plan was over the read limit, so its findings were neither read nor counted.
+    pub findings_unread: bool,
+    /// Plan, todos or pull requests could not be read, all or in part.
+    pub work_unread: bool,
+    /// The worktree the thread ran in, when no project could be kept for it.
+    pub worktree: Option<String>,
 }
 
 impl TreeOutline {
+    /// True when there is no tree to import; an old worktree alone makes none.
     pub(super) fn is_empty(&self) -> bool {
-        *self == Self::default()
+        let worktree = self.worktree.clone();
+        *self
+            == Self {
+                worktree,
+                ..Self::default()
+            }
     }
 
     pub(super) fn detail_parts(&self) -> Vec<String> {
@@ -47,11 +61,20 @@ impl TreeOutline {
         if self.plan_nodes.found > 0 {
             parts.push(format!("plan {}", counted(self.plan_nodes, "node")));
         }
+        if self.proposed_plan {
+            parts.push("proposed plan".to_owned());
+        }
+        if self.findings_unread {
+            parts.push("findings not read".to_owned());
+        }
         if self.todos.found > 0 {
             parts.push(counted(self.todos, "todo"));
         }
         if self.prs.found > 0 {
             parts.push(counted(self.prs, "PR"));
+        }
+        if self.work_unread {
+            parts.push("some plan, todos or PRs not read".to_owned());
         }
         if self.side_chats > 0 {
             let plural = if self.side_chats == 1 { "" } else { "s" };
@@ -71,7 +94,7 @@ fn counted(tally: Tally, noun: &str) -> String {
     } else {
         String::new()
     };
-    format!("{} {noun}{plural}{cut}", tally.found)
+    format!("{} {noun}{plural}{cut}", shown_count(tally.found))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -346,5 +369,19 @@ mod tests {
         assert!(!unread.is_empty());
         assert_eq!(unread.detail_parts(), ["agents not read"]);
         assert!(TreeOutline::default().is_empty());
+        let moved = TreeOutline {
+            worktree: Some("/gone".into()),
+            ..Default::default()
+        };
+        assert!(moved.is_empty());
+        let partial = TreeOutline {
+            findings_unread: true,
+            work_unread: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            partial.detail_parts(),
+            ["findings not read", "some plan, todos or PRs not read"]
+        );
     }
 }

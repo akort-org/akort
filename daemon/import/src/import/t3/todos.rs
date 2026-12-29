@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Reads fork todos, with the native todo list as the fallback, and the proposed plan of a root.
-#![allow(dead_code)]
 
 #[cfg(test)]
 mod tests;
@@ -10,8 +9,10 @@ use rusqlite::Row;
 use rusqlite::types::ValueRef;
 use serde_json::Value;
 
-use super::reader::{Query, ReadError, Reader, id_sql, warn_ids_too_long};
-use super::threads::bounds::{Count, Losses, TITLE_BYTES, count_rows, window_sql};
+use super::reader::{Query, ReadError, Reader, id_sql};
+use super::threads::bounds::{
+    Count, Losses, MAX_COUNTED_ROWS, TITLE_BYTES, count_rows, window_sql,
+};
 use super::threads::sql::clip_sql;
 use crate::import::UNSCRUBBED_MIGRATION_REDACTED;
 use crate::import::snapshots::{MigrationTurn, clip_clean, scrub_title, scrubbed_turn};
@@ -35,16 +36,27 @@ const FORK_TODO_READS: [(&str, &str); 3] = [
     ("status = 'dropped'", "id"),
 ];
 
-/// Todos of one V2 thread; `fork` is None when the fork database or its todo table is missing.
+#[derive(Debug, Default)]
+pub(super) struct ReadTodos {
+    pub todos: Vec<LoadedTodo>,
+    /// Rows beyond the read limit.
+    pub unread: usize,
+}
+
+/// Todos of one V2 thread; a source is None when its database or table is missing.
 pub(super) fn read_todos(
     fork: Option<&Reader<'_>>,
-    main: &Reader<'_>,
+    main: Option<&Reader<'_>>,
     thread_id: &str,
     agent: AgentSlot,
-) -> Result<Vec<LoadedTodo>, ReadError> {
-    let (rows, live) = match fork {
+) -> Result<ReadTodos, ReadError> {
+    let ForkRows {
+        rows,
+        live,
+        mut unread,
+    } = match fork {
         Some(fork) => fork_rows(fork, thread_id)?,
-        None => (Vec::new(), false),
+        None => ForkRows::default(),
     };
     let stored = rows.len();
     let mut todos: Vec<_> = rows
@@ -52,15 +64,16 @@ pub(super) fn read_todos(
         .filter_map(|row| row.into_todo(agent))
         .collect();
     let mut invalid = stored - todos.len();
-    if !live {
-        let (steps, bad) = native_todos(main, thread_id, agent)?;
-        todos.extend(steps);
-        invalid += bad;
+    if let Some(main) = main.filter(|_| !live) {
+        let steps = native_todos(main, thread_id, agent)?;
+        todos.extend(steps.todos);
+        invalid += steps.invalid;
+        unread += steps.unread;
     }
-    if invalid > 0 {
-        tracing::warn!(reason = "umcode_todo_invalid", count = invalid);
+    if let Some(reader) = main.or(fork) {
+        reader.report().lost("umcode_todo_invalid", None, invalid);
     }
-    Ok(todos)
+    Ok(ReadTodos { todos, unread })
 }
 
 /// The newest proposed plan of a V2 thread as one system turn, if it is still a draft or active.
@@ -75,7 +88,7 @@ pub(super) fn read_proposed_plan(
         return Ok(None);
     }
     let Some(markdown) = plan.payload.get("markdown").and_then(Value::as_str) else {
-        warn_json("umcode_proposed_plan", 1);
+        report_json(main, "umcode_proposed_plan", 1);
         return Ok(None);
     };
     let Some(mut turn) = scrubbed_turn(SYSTEM_ROLE, markdown, None) else {
@@ -83,16 +96,13 @@ pub(super) fn read_proposed_plan(
     };
     if !turn.fully_scrubbed {
         turn.text = UNSCRUBBED_MIGRATION_REDACTED.to_owned();
-        tracing::warn!(reason = "umcode_text_redacted", count = 1);
+        main.report().lost("umcode_text_redacted", None, 1);
     } else if turn.text.len() > MAX_PLAN_TEXT_BYTES {
         let found = markdown.len();
         let note = format!("\n\n[Plan cut on import; it had {found} bytes in Umcode.]");
         turn.text = clip(turn.text, MAX_PLAN_TEXT_BYTES - note.len()) + &note;
-        tracing::warn!(
-            reason = "umcode_plan_text_capped",
-            found,
-            kept = turn.text.len()
-        );
+        main.report()
+            .cut("umcode_plan_text_capped", None, found, turn.text.len());
     }
     Ok(Some(turn))
 }
@@ -108,8 +118,16 @@ struct ForkRow {
     close_reason: Option<String>,
 }
 
-/// The rows in display order, and whether any row that is not dropped exists.
-fn fork_rows(fork: &Reader<'_>, thread_id: &str) -> Result<(Vec<ForkRow>, bool), ReadError> {
+#[derive(Default)]
+struct ForkRows {
+    /// In display order.
+    rows: Vec<ForkRow>,
+    /// A row that is not dropped exists, readable or not.
+    live: bool,
+    unread: usize,
+}
+
+fn fork_rows(fork: &Reader<'_>, thread_id: &str) -> Result<ForkRows, ReadError> {
     const NAME: &str = "umcode_todos";
     let losses = Losses::default();
     let note = |column: &str| window_sql(column, NOTE_READ_BYTES);
@@ -143,21 +161,21 @@ fn fork_rows(fork: &Reader<'_>, thread_id: &str) -> Result<(Vec<ForkRow>, bool),
         found.truncate(room);
         rows.append(&mut found);
     }
+    let mut unread = 0;
     if cut {
         let Count { rows: found, more } = count_rows(fork, NAME, FORK_TODOS_FILTER, &[&thread_id])?;
-        tracing::warn!(
-            reason = "umcode_todos_capped",
-            found,
-            found_is_minimum = more,
-            kept = rows.len()
-        );
+        unread = found.saturating_sub(rows.len()) + usize::from(more);
+        if more {
+            fork.report()
+                .beyond("umcode_todos_not_counted", NAME, MAX_COUNTED_ROWS);
+        }
     }
     let read = rows.len();
     let mut rows: Vec<ForkRow> = rows.into_iter().flatten().collect();
-    warn_ids_too_long(NAME, read - rows.len());
-    losses.warn(NAME);
+    fork.ids_too_long(NAME, read - rows.len());
+    losses.report(fork, NAME);
     rows.sort_by(|a, b| (a.sort_key, &a.id).cmp(&(b.sort_key, &b.id)));
-    Ok((rows, live))
+    Ok(ForkRows { rows, live, unread })
 }
 
 /// None for a row whose id is over the limit.
@@ -210,18 +228,20 @@ impl ForkRow {
     }
 }
 
-/// The steps of the native list and the number of steps left out as invalid.
-fn native_todos(
-    main: &Reader<'_>,
-    thread_id: &str,
-    agent: AgentSlot,
-) -> Result<(Vec<LoadedTodo>, usize), ReadError> {
+#[derive(Default)]
+struct Steps {
+    todos: Vec<LoadedTodo>,
+    invalid: usize,
+    unread: usize,
+}
+
+fn native_todos(main: &Reader<'_>, thread_id: &str, agent: AgentSlot) -> Result<Steps, ReadError> {
     let Some(plan) = latest_plan(main, thread_id, "todo_list")? else {
-        return Ok((Vec::new(), 0));
+        return Ok(Steps::default());
     };
     let Some(steps) = plan.payload.get("steps").and_then(Value::as_array) else {
-        warn_json("umcode_native_todos", 1);
-        return Ok((Vec::new(), 0));
+        report_json(main, "umcode_native_todos", 1);
+        return Ok(Steps::default());
     };
     let mut todos: Vec<_> = steps
         .iter()
@@ -254,9 +274,12 @@ fn native_todos(
             });
             todos.reverse();
         }
-        tracing::warn!(reason = "umcode_todos_capped", found, kept = todos.len());
     }
-    Ok((todos, invalid))
+    Ok(Steps {
+        unread: found - todos.len(),
+        todos,
+        invalid,
+    })
 }
 
 struct NativePlan {
@@ -300,7 +323,7 @@ fn latest_plan(
         if let Some((status, payload)) = row {
             let payload = payload.and_then(|text| serde_json::from_str(&text).ok());
             if payload.is_none() {
-                warn_json(name, 1);
+                report_json(main, name, 1);
             }
             return Ok(payload.map(|payload| NativePlan { status, payload }));
         }
@@ -319,10 +342,9 @@ pub(super) fn text_at(row: &Row<'_>, index: usize) -> rusqlite::Result<Option<St
     })
 }
 
-pub(super) fn warn_json(source: &'static str, count: usize) {
-    if count > 0 {
-        tracing::warn!(reason = "umcode_json_unreadable", source, count);
-    }
+pub(super) fn report_json(main: &Reader<'_>, source: &'static str, count: usize) {
+    main.report()
+        .lost("umcode_json_unreadable", Some(source), count);
 }
 
 fn todo_title(raw: &str) -> String {

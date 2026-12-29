@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Pure shaping of a raw plan into importable nodes, edges, findings and a text record.
-#![allow(dead_code)]
 
 #[cfg(test)]
 mod tests;
@@ -11,6 +10,7 @@ use std::collections::{BinaryHeap, HashMap, HashSet};
 use akort_proto::v1::{FindingState, PlanNodeKind, Severity, TriageDisposition};
 
 use super::plan::{RawDecision, RawEdge, RawFinding, RawNode, RawPlan};
+use super::report::Report;
 use crate::import::UNSCRUBBED_MIGRATION_REDACTED;
 use crate::import::snapshots::{MAX_TITLE_BYTES, MigrationTurn, clip_clean, scrubbed_turn};
 use crate::import::source::{clip, scrub_session_text};
@@ -19,11 +19,25 @@ use crate::import::umcode::{AgentSlot, LoadedFinding, LoadedNode, SYSTEM_ROLE, T
 /// Plan nodes of one mission without the "Plan-wide findings" node.
 const MAX_PLAN_NODES: usize = 160;
 const MAX_PLAN_EDGES: usize = 1_024;
-const MAX_PLAN_FINDINGS: usize = 120;
+pub(super) const MAX_PLAN_FINDINGS: usize = 120;
 const MAX_RECORD_BYTES: usize = 32 * 1024;
 const MAX_SUMMARY_BYTES: usize = 512;
 const MAX_NOTE_BYTES: usize = 4_096;
 const DONE_SUFFIX: &str = " · done";
+
+/// The share of one mission; `nodes` counts the "Plan-wide findings" node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct PlanLimits {
+    pub nodes: usize,
+    pub findings: usize,
+}
+
+impl PlanLimits {
+    pub(super) const FULL: Self = Self {
+        nodes: MAX_PLAN_NODES + 1,
+        findings: MAX_PLAN_FINDINGS,
+    };
+}
 
 pub(super) struct ShapedPlan {
     pub title: String,
@@ -33,50 +47,61 @@ pub(super) struct ShapedPlan {
     pub edges: Vec<(usize, usize)>,
     /// The most important first, so a smaller share is a prefix.
     pub findings: Vec<LoadedFinding>,
-    /// Index of the synthetic "Plan-wide findings" node; `node_tally` leaves it out.
-    pub findings_node: Option<usize>,
+    /// Leaves out the "Plan-wide findings" node.
     pub node_tally: Tally,
     pub finding_tally: Tally,
     /// Nodes were left out because of a cycle, an unknown prerequisite or the read limits.
     pub damaged: bool,
     /// Resolved decisions and finished nodes as one system turn.
     pub record: Option<MigrationTurn>,
+    usable_nodes: usize,
+    found_edges: usize,
+    /// Lines found and kept.
+    record_lines: (usize, usize),
+    texts: Texts,
 }
 
-/// `limit` counts the "Plan-wide findings" node; `done_agent` knows only agents imported as Done.
+impl ShapedPlan {
+    pub(super) fn report(&self, to: &Report) {
+        let nodes = self.node_tally;
+        let kept = nodes.kept as usize;
+        if self.damaged {
+            let usable = self.usable_nodes;
+            to.cut("umcode_plan_damaged", None, nodes.found as usize, usable);
+        }
+        to.cut("umcode_plan_nodes_capped", None, self.usable_nodes, kept);
+        let findings = self.finding_tally;
+        let (found, kept) = (findings.found as usize, findings.kept as usize);
+        to.cut("umcode_findings_capped", None, found, kept);
+        let edges = self.edges.len();
+        to.cut("umcode_plan_edges_capped", None, self.found_edges, edges);
+        let (found, kept) = self.record_lines;
+        to.cut("umcode_plan_record_capped", None, found, kept);
+        to.lost("umcode_text_redacted", None, self.texts.redacted);
+        to.lost("umcode_plan_value_unknown", None, self.texts.unknown_values);
+    }
+}
+
+/// `done_agent` knows only agents imported as Done; it changes no count.
 pub(super) fn shape_plan(
-    raw: RawPlan,
+    raw: &RawPlan,
     done_agent: &dyn Fn(&str) -> Option<AgentSlot>,
-    limit: usize,
+    limits: PlanLimits,
 ) -> ShapedPlan {
     let mut texts = Texts::default();
     let title = texts.title("", &raw.title, "");
     let graph = Graph::new(&raw.nodes, &raw.edges);
     let damaged = raw.too_large || graph.order.len() < raw.nodes.len();
-    if damaged {
-        tracing::warn!(
-            reason = "umcode_plan_damaged",
-            found = raw.found_nodes,
-            kept = graph.order.len(),
-            too_large = raw.too_large
-        );
-    }
 
-    let mut found_findings = raw.findings;
-    found_findings.truncate(MAX_PLAN_FINDINGS);
+    let limit = limits.nodes;
+    let taken = limits.findings.min(MAX_PLAN_FINDINGS);
+    let taken_findings = &raw.findings[..raw.findings.len().min(taken)];
     let mut kept = graph.select(limit.min(MAX_PLAN_NODES));
-    let plan_wide = found_findings
+    let plan_wide = taken_findings
         .iter()
         .any(|finding| graph.position(&kept, finding).is_none());
     if plan_wide {
         kept = graph.select(limit.saturating_sub(1).min(MAX_PLAN_NODES));
-    }
-    if kept.len() < graph.order.len() {
-        tracing::warn!(
-            reason = "umcode_plan_nodes_capped",
-            found = graph.order.len(),
-            kept = kept.len()
-        );
     }
 
     let answers: HashMap<&str, &RawDecision> = raw
@@ -102,33 +127,29 @@ pub(super) fn shape_plan(
             owner: None,
         });
     }
-    let findings: Vec<LoadedFinding> = found_findings
+    let findings: Vec<LoadedFinding> = taken_findings
         .iter()
         .filter_map(|finding| {
             let node = graph.position(&kept, finding).or(findings_node)?;
             Some(shape_finding(finding, node, &mut texts))
         })
         .collect();
-    if findings.len() < raw.found_findings {
-        tracing::warn!(
-            reason = "umcode_findings_capped",
-            found = raw.found_findings,
-            kept = findings.len()
-        );
-    }
 
-    let record = record(&title, &raw.nodes, &raw.decisions, &answers, &mut texts);
-    texts.report();
+    let (record, record_lines) = record(&title, &raw.nodes, &raw.decisions, &answers, &mut texts);
+    let (edges, found_edges) = graph.edges(&kept);
     ShapedPlan {
         title,
-        edges: graph.edges(&kept),
+        edges,
         node_tally,
         finding_tally: tally(raw.found_findings, findings.len()),
         nodes,
         findings,
-        findings_node,
         damaged,
         record,
+        usable_nodes: graph.order.len(),
+        found_edges,
+        record_lines,
+        texts,
     }
 }
 
@@ -244,8 +265,8 @@ impl<'a> Graph<'a> {
         kept.iter().position(|kept| kept == at)
     }
 
-    /// Edges between kept nodes; over the limit only edges that block nothing are dropped.
-    fn edges(&self, kept: &[usize]) -> Vec<(usize, usize)> {
+    /// Edges between kept nodes, and how many there were; a cut drops only edges that block nothing.
+    fn edges(&self, kept: &[usize]) -> (Vec<(usize, usize)>, usize) {
         let position: HashMap<usize, usize> =
             kept.iter().enumerate().map(|(to, &at)| (at, to)).collect();
         let mut blocking = Vec::new();
@@ -267,15 +288,8 @@ impl<'a> Graph<'a> {
         history.truncate(MAX_PLAN_EDGES.saturating_sub(blocking.len()));
         let mut edges = blocking;
         edges.append(&mut history);
-        if edges.len() < found {
-            tracing::warn!(
-                reason = "umcode_plan_edges_capped",
-                found,
-                kept = edges.len()
-            );
-        }
         edges.sort_unstable_by_key(|&(from, to)| (to, from));
-        edges
+        (edges, found)
     }
 }
 
@@ -378,14 +392,14 @@ fn shape_finding(finding: &RawFinding, node: usize, texts: &mut Texts) -> Loaded
     }
 }
 
-/// Decisions, then finished nodes, both in plan order; over the limit the oldest lines go first.
+/// Decisions, then finished nodes, both in plan order, with the lines found and kept; the oldest go first.
 fn record(
     title: &str,
     nodes: &[RawNode],
     decisions: &[RawDecision],
     answers: &HashMap<&str, &RawDecision>,
     texts: &mut Texts,
-) -> Option<MigrationTurn> {
+) -> (Option<MigrationTurn>, (usize, usize)) {
     let mut decided: Vec<String> = decisions
         .iter()
         .filter(|decision| decision.resolved)
@@ -404,7 +418,7 @@ fn record(
         .collect();
     let found = decided.len() + finished.len();
     if found == 0 {
-        return None;
+        return (None, (0, 0));
     }
 
     let head = format!("Umcode plan record: {title}");
@@ -427,14 +441,13 @@ fn record(
     let kept = decided.len() + finished.len();
     let mut lines = vec![head];
     if kept < found {
-        tracing::warn!(reason = "umcode_plan_record_capped", found, kept);
         lines.push(format!("{} older lines not imported.", found - kept));
     }
     lines.append(&mut decided);
     lines.append(&mut finished);
-    let turn = scrubbed_turn(SYSTEM_ROLE, &lines.join("\n"), None)?;
-    texts.redacted += usize::from(!turn.fully_scrubbed);
-    Some(turn)
+    let turn = scrubbed_turn(SYSTEM_ROLE, &lines.join("\n"), None);
+    texts.redacted += usize::from(turn.as_ref().is_some_and(|turn| !turn.fully_scrubbed));
+    (turn, (found, kept))
 }
 
 /// Scrubs source text and counts what had to be replaced.
@@ -464,17 +477,5 @@ impl Texts {
         let clean = clip_clean(&self.scrub(raw), room);
         let title = if clean.is_empty() { "Untitled" } else { &clean };
         format!("{prefix}{title}{suffix}")
-    }
-
-    fn report(&self) {
-        if self.redacted > 0 {
-            tracing::warn!(reason = "umcode_text_redacted", count = self.redacted);
-        }
-        if self.unknown_values > 0 {
-            tracing::warn!(
-                reason = "umcode_plan_value_unknown",
-                count = self.unknown_values
-            );
-        }
     }
 }

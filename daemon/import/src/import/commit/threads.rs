@@ -18,7 +18,7 @@ use crate::import::preview::find_existing_project_for_root;
 use crate::import::snapshots::{MigrationThread, MigrationTurn};
 use crate::import::source::{self, SourceKind};
 use crate::import::store::ImportRow;
-use crate::import::umcode::{AgentSlot, LoadedTree, TreeOutline};
+use crate::import::umcode::{AgentSlot, LoadedTree, SYSTEM_ROLE, TreeOutline};
 use crate::storage::Tx;
 
 /// One thread's tree with the choices made before its first write.
@@ -119,7 +119,8 @@ pub(super) fn commit_threads(
         item.copy_ref = Some(mission_ref);
         item.disposition = Some(v1::ImportItemDisposition::Imported as i32);
         if let Some(part) = &part {
-            let messages = loaded.turns.len() as u32;
+            let messages = loaded.turns.iter().filter(|turn| turn.role != SYSTEM_ROLE);
+            let messages = messages.count() as u32;
             item.message_count = Some(messages);
             item.detail = Some(tree_detail(&part.outline, messages, thread));
         }

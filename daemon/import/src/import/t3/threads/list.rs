@@ -4,7 +4,7 @@
 use rusqlite::Row;
 
 use super::super::provider::name;
-use super::super::reader::{Query, ReadError, Reader, warn_ids_too_long};
+use super::super::reader::{Query, ReadError, Reader};
 use super::super::schema::Schema;
 use super::bounds::{Losses, TITLE_BYTES, whole_sql, window_sql};
 use super::sql::{
@@ -29,6 +29,7 @@ pub(super) struct Listed {
     pub root: Option<String>,
     pub fork: bool,
     pub workflow_step: bool,
+    pub v2: bool,
 }
 
 /// The rows of one thread table, read one past the candidate limit.
@@ -102,8 +103,8 @@ fn list(
     })?;
     let found = rows.len();
     let threads: Vec<Listed> = rows.into_iter().flatten().collect();
-    warn_ids_too_long(name, found - threads.len());
-    losses.warn(name);
+    reader.ids_too_long(name, found - threads.len());
+    losses.report(reader, name);
     Ok(Listing {
         query: name,
         found,
@@ -178,6 +179,7 @@ pub(super) fn list_v2(reader: &Reader<'_>, schema: &Schema) -> Result<Listing, R
                 .filter(|root| !root.trim().is_empty()),
             fork: relation.as_deref() == Some("fork"),
             workflow_step: row.get(14)?,
+            v2: true,
         })
     };
     if schema.has("orchestration_v2_projection_subagents", "child_thread_id") {
@@ -267,6 +269,7 @@ pub(super) fn list_v1(reader: &Reader<'_>, schema: &Schema) -> Result<Listing, R
             root: None,
             fork: false,
             workflow_step: false,
+            v2: false,
         })
     })
     .map_err(|_| invalid())?;

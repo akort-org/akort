@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Reads the active fork plan of a root thread.
-#![allow(dead_code)]
 
 #[cfg(test)]
 mod tests;
@@ -8,8 +7,9 @@ mod tests;
 use rusqlite::Row;
 use rusqlite::types::ValueRef;
 
-use super::reader::{Query, ReadError, Reader, id_sql, warn_ids_too_long};
-use super::threads::bounds::{Losses, TITLE_BYTES, count_rows, window_sql};
+use super::fork_db::ForkShape;
+use super::reader::{Query, ReadError, Reader, id_sql};
+use super::threads::bounds::{Losses, MAX_COUNTED_ROWS, TITLE_BYTES, count_rows, window_sql};
 use super::threads::sql::{clip_sql, id_columns};
 
 /// Four times Umcode's own limits; a larger plan is not read.
@@ -19,18 +19,6 @@ const MAX_READ_DECISIONS: usize = 1_000;
 const MAX_READ_FINDINGS: usize = 1_000;
 /// Holds every question, answer and note Umcode accepts, at four bytes a character.
 const TEXT_BYTES: usize = 8_192;
-
-/// What the opened fork version has; `tables` covers plans, nodes, edges, decisions and findings.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct PlanShape {
-    pub tables: bool,
-    /// `fork_orch_plan_nodes.compacted_into`, since version 24.
-    pub compacted_into: bool,
-    /// `fork_orch_plan_nodes.last_thread_id`, since version 7.
-    pub last_thread_id: bool,
-    /// `fork_orch_plan_nodes.attested_sha`, since version 10.
-    pub attested_sha: bool,
-}
 
 /// Plan rows as stored and not scrubbed yet; compacted nodes are already folded into their milestone.
 #[derive(Default)]
@@ -105,10 +93,10 @@ pub(super) struct RawFinding {
 
 pub(super) fn read_plan(
     fork: &Reader<'_>,
-    shape: &PlanShape,
+    shape: &ForkShape,
     top: &str,
 ) -> Result<Option<RawPlan>, ReadError> {
-    if !shape.tables {
+    if !shape.plans {
         return Ok(None);
     }
     let sql = format!(
@@ -128,13 +116,13 @@ pub(super) fn read_plan(
     else {
         return Ok(None);
     };
-    losses.warn("plan");
+    losses.report(fork, "plan");
     let Some(plan_id) = plan_id else {
-        warn_ids_too_long("plan", 1);
+        fork.ids_too_long("plan", 1);
         return Ok(None);
     };
 
-    let live = if shape.compacted_into {
+    let live = if shape.node_compacted_into {
         "compacted_into IS NULL"
     } else {
         "1"
@@ -178,16 +166,16 @@ pub(super) fn read_plan(
 /// Sort key and node of each row in index order, None for a row whose own id is over the limit.
 fn read_nodes(
     fork: &Reader<'_>,
-    shape: &PlanShape,
+    shape: &ForkShape,
     live: &str,
     plan_id: &str,
 ) -> Result<Vec<Option<(i64, RawNode)>>, ReadError> {
-    let thread = if shape.last_thread_id {
+    let thread = if shape.node_last_thread_id {
         "COALESCE(thread_id, last_thread_id)"
     } else {
         "thread_id"
     };
-    let sha = if shape.attested_sha {
+    let sha = if shape.node_attested_sha {
         "COALESCE(verified_head_sha, attested_sha)"
     } else {
         "verified_head_sha"
@@ -226,17 +214,17 @@ fn read_nodes(
         };
         Ok(Some((sort_key, node)))
     })?;
-    losses.warn("plan_nodes");
+    losses.report(fork, "plan_nodes");
     Ok(rows)
 }
 
 /// One entry per row, None when the dependent's own id is over the limit.
 fn read_edges(
     fork: &Reader<'_>,
-    shape: &PlanShape,
+    shape: &ForkShape,
     plan_id: &str,
 ) -> Result<Vec<Option<RawEdge>>, ReadError> {
-    let (target, live, folds_unfinished) = if shape.compacted_into {
+    let (target, live, folds_unfinished) = if shape.node_compacted_into {
         (
             "COALESCE(dep.compacted_into, e.depends_on)",
             "child.compacted_into IS NULL",
@@ -295,13 +283,15 @@ fn read_decisions(fork: &Reader<'_>, plan_id: &str) -> Result<Vec<RawDecision>, 
             answer: losses.text(row, 4, TEXT_BYTES)?.unwrap_or_default(),
         }))
     })?;
-    losses.warn("plan_decisions");
+    losses.report(fork, "plan_decisions");
     if decisions.len() > MAX_READ_DECISIONS {
         decisions.truncate(MAX_READ_DECISIONS);
-        tracing::warn!(
-            reason = "umcode_plan_decisions_capped",
-            found = count(fork, "fork_orch_plan_decisions", "1", plan_id)?,
-            kept = MAX_READ_DECISIONS
+        let found = count(fork, "fork_orch_plan_decisions", "1", plan_id)?;
+        fork.report().cut(
+            "umcode_plan_decisions_capped",
+            None,
+            found,
+            MAX_READ_DECISIONS,
         );
     }
     Ok(decisions.into_iter().flatten().collect())
@@ -310,10 +300,10 @@ fn read_decisions(fork: &Reader<'_>, plan_id: &str) -> Result<Vec<RawDecision>, 
 /// The findings in display order and how many the source has; open ones are read first.
 fn read_findings(
     fork: &Reader<'_>,
-    shape: &PlanShape,
+    shape: &ForkShape,
     plan_id: &str,
 ) -> Result<(Vec<RawFinding>, usize), ReadError> {
-    let (node, join) = if shape.compacted_into {
+    let (node, join) = if shape.node_compacted_into {
         (
             "COALESCE(n.compacted_into, f.node_id)",
             "LEFT JOIN fork_orch_plan_nodes n ON n.plan_id = f.plan_id AND n.node_id = f.node_id",
@@ -375,7 +365,7 @@ fn read_findings(
         found.truncate(room);
         rows.append(&mut found);
     }
-    losses.warn("plan_findings");
+    losses.report(fork, "plan_findings");
     let found = if cut {
         count(fork, "fork_orch_plan_findings", "1", plan_id)?
     } else {
@@ -399,11 +389,8 @@ fn count(
     let from = format!("FROM {table} WHERE plan_id = ?1 AND {filter}");
     let count = count_rows(fork, "plan_count", &from, &[&plan_id])?;
     if count.more {
-        tracing::warn!(
-            reason = "umcode_plan_not_counted",
-            table,
-            more_than = count.rows
-        );
+        fork.report()
+            .beyond("umcode_plan_not_counted", table, MAX_COUNTED_ROWS);
     }
     Ok(count.rows + usize::from(count.more))
 }

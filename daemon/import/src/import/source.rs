@@ -158,12 +158,8 @@ pub struct Scan {
     pub fingerprint: Fingerprint,
     pub turns: Vec<SessionTurn>,
     pub items: Vec<ScannedItem>,
-    #[allow(dead_code)]
     pub migration: Option<MigrationPlan>,
 }
-
-#[allow(dead_code)]
-pub type ScannedSource = Scan;
 
 pub(super) fn rejected(reason: Uncontained) -> Rejection {
     match reason {

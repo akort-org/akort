@@ -176,14 +176,9 @@ pub(super) fn load_one_thread(
             })?;
         }
         turns.reverse();
-        if unreadable > 0 || shortened > 0 {
-            tracing::warn!(
-                reason = "umcode_root_messages_cut",
-                unreadable,
-                shortened,
-                read = visited
-            );
-        }
+        reader
+            .report()
+            .root_messages(unreadable, shortened, visited);
         let earlier = total.rows.saturating_sub(visited);
         turns.extend(gap_note(total.more.then_some(earlier), unreadable));
         return Ok(LoadedThreadTurns {

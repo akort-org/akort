@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! The guarded reader: every statement on an Umcode thread table goes through it.
-#![allow(dead_code)]
 
 mod budget;
 #[cfg(test)]
@@ -8,6 +7,7 @@ mod tests;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use rusqlite::config::DbConfig;
 use rusqlite::types::ValueRef;
@@ -15,6 +15,7 @@ use rusqlite::{CachedStatement, Connection, ErrorCode, Row, StatementStatus, ToS
 
 pub(super) use self::budget::meter;
 use self::budget::{Allowance, Limits};
+use super::report::Report;
 use crate::error::{Rejection, invalid, unsupported};
 
 /// A longer id skips its row; it is never cut or looked up.
@@ -76,11 +77,20 @@ pub(super) struct Reader<'c> {
     shapes: RefCell<HashMap<String, Shape>>,
     reported: RefCell<HashSet<(&'static str, &'static str)>>,
     budget: ReadBudget,
+    report: Rc<Report>,
 }
 
 impl<'c> Reader<'c> {
     pub(super) fn new(conn: &'c Connection) -> Self {
         Self::with_limits(conn, Limits::DEFAULT)
+    }
+
+    /// A reader of the second database of a scan; both add to one report.
+    pub(super) fn beside(conn: &'c Connection, first: &Reader<'_>) -> Self {
+        Self {
+            report: Rc::clone(&first.report),
+            ..Self::new(conn)
+        }
     }
 
     fn with_limits(conn: &'c Connection, limits: Limits) -> Self {
@@ -95,11 +105,28 @@ impl<'c> Reader<'c> {
                 steps: Cell::new(0),
                 exhausted: Cell::new(false),
             },
+            report: Rc::default(),
         }
     }
 }
 
 impl Reader<'_> {
+    pub(super) fn report(&self) -> &Report {
+        &self.report
+    }
+
+    pub(super) fn ids_too_long(&self, query: &'static str, count: usize) {
+        self.report.lost("umcode_id_too_long", Some(query), count);
+    }
+
+    /// True once a statement was refused, failed or stopped; its warning is already out.
+    pub(super) fn failed_any(&self) -> bool {
+        let reported = self.reported.borrow();
+        reported
+            .iter()
+            .any(|(reason, _)| *reason != "umcode_reader_unmetered")
+    }
+
     /// Indexed rows, charged to the outline budget of this reader.
     pub(super) fn rows<T>(
         &self,
@@ -370,12 +397,6 @@ pub(super) fn id_too_long_sql(columns: &[String]) -> String {
         .map(|column| format!("COALESCE(length(CAST({column} AS BLOB)) > {MAX_ID_BYTES}, 0)"))
         .collect();
     format!("({})", checks.join(" OR "))
-}
-
-pub(super) fn warn_ids_too_long(query: &'static str, count: usize) {
-    if count > 0 {
-        tracing::warn!(reason = "umcode_id_too_long", query, count);
-    }
 }
 
 /// A thread without its messages would look empty, so an unreadable message table ends the import.

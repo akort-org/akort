@@ -96,7 +96,10 @@ fn load_with(
     }];
     let schema = Schema::load(conn).unwrap();
     let reader = Reader::new(conn);
-    let agents = load_agents(&reader, &schema, roles, &group, &kept, &share).unwrap();
+    let mut totals = AgentTotals::default();
+    let agents = load_agents(&reader, &schema, roles, &group, &kept, &share, &mut totals);
+    totals.warn();
+    let agents = agents.unwrap();
     let tree = LoadedTree {
         agents,
         ..Default::default()
@@ -234,6 +237,7 @@ fn message_reads_use_the_thread_index_without_a_sort_and_stay_off_the_budget() {
         &group,
         &kept,
         &ROOMY,
+        &mut AgentTotals::default(),
     );
     assert!(refused.is_err());
 }
@@ -479,8 +483,6 @@ fn the_note_keeps_the_original_role_and_worktree_and_unknown_roles_are_logged() 
     let reader = Reader::new(&fork);
     let roles = Roles::new(Some(RoleSource {
         reader: &reader,
-        members: true,
-        reservations: true,
         inheritance: true,
     }));
     let mut child = thread("child");

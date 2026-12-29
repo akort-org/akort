@@ -59,9 +59,11 @@ fn sub_ids(group: &RawGroup) -> Vec<&str> {
 fn an_indexed_group_holds_every_thread_and_is_read_once_for_all_forks() {
     let conn = family();
     let schema = Schema::load(&conn).unwrap();
-    let reader = Reader::new(&conn);
-    let mut groups = Groups::new(&reader, &schema);
-    let ((group, forked), log) = logged(|| (groups.read("r", "r"), groups.read("r", "f")));
+    let ((group, forked), log) = logged(|| {
+        let reader = Reader::new(&conn);
+        let mut groups = Groups::new(&reader, &schema);
+        (groups.read("r", "r"), groups.read("r", "f"))
+    });
     assert!(Rc::ptr_eq(&group, &forked));
     assert_eq!(
         relations(&group),
@@ -130,7 +132,6 @@ fn a_missing_subagent_index_or_a_spent_budget_marks_the_group_unread() {
     assert!(Rc::ptr_eq(&whole, &groups.read("r", "f")));
     let late = groups.read("x", "x");
     assert!(late.unread && late.threads.is_empty());
-    assert!(matches!(groups.find("r"), Err(ReadError::Budget)));
 }
 
 #[test]
@@ -198,12 +199,8 @@ fn thread_and_subagent_columns_are_mapped() {
          UPDATE orchestration_v2_projection_threads SET deleted_at = ' ' WHERE thread_id = 'linked';",
     )
     .unwrap();
-    let schema = Schema::load(&conn).unwrap();
-    let reader = Reader::new(&conn);
-    let groups = Groups::new(&reader, &schema);
-    let find = |id: &str| groups.find(id).unwrap().unwrap();
-    let (thread, root) = find("t");
-    assert_eq!(root, "t");
+    let find = |id: &str| read(&conn, id, id).threads.remove(0);
+    let thread = find("t");
     assert_eq!(
         thread,
         RawThread {
@@ -220,10 +217,10 @@ fn thread_and_subagent_columns_are_mapped() {
             has_pr_links: true,
         }
     );
-    let (linked, _) = find("linked");
+    let linked = find("linked");
     assert!(linked.has_pr_links && !linked.deleted);
-    assert!(!find("empty").0.has_pr_links && !find("broken").0.has_pr_links);
-    assert_eq!(groups.find("gone"), Ok(None));
+    assert!(!find("empty").has_pr_links && !find("broken").has_pr_links);
+    assert!(read(&conn, "gone", "gone").threads.is_empty());
 
     let family = family();
     let sub = read(&family, "r", "r").subs.remove(0);
@@ -254,10 +251,7 @@ fn a_path_or_title_cut_inside_a_word_never_shows_the_start_of_a_token() {
         [&token],
     )
     .unwrap();
-    let schema = Schema::load(&conn).unwrap();
-    let reader = Reader::new(&conn);
-    let (found, log) =
-        logged(|| ["t", "s"].map(|id| Groups::new(&reader, &schema).find(id).unwrap().unwrap().0));
+    let (found, log) = logged(|| ["t", "s"].map(|id| read(&conn, id, id).threads.remove(0)));
     assert_eq!(found[0].worktree.as_deref(), Some("[redacted]"));
     assert_eq!(found[1].worktree.as_deref(), Some("/w/my"));
     for thread in found {

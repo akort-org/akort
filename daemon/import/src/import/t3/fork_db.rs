@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Opener and shape probe for the fork orchestration database.
-#![allow(dead_code)]
 
 #[cfg(test)]
 pub(super) mod tests;
@@ -129,6 +128,17 @@ enum Fault {
     MissingColumn(&'static str, &'static str),
 }
 
+impl std::fmt::Display for Fault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Open(code) => write!(f, "Open({code:?})"),
+            Self::Sql(code) => write!(f, "Sql({code:?})"),
+            Self::MissingTable(table) => write!(f, "MissingTable({table:?})"),
+            Self::MissingColumn(table, column) => write!(f, "MissingColumn({table:?}, {column:?})"),
+        }
+    }
+}
+
 impl From<rusqlite::Error> for Fault {
     fn from(err: rusqlite::Error) -> Self {
         Self::Sql(err.sqlite_error_code())
@@ -166,7 +176,7 @@ fn is_absent(dir: &Dir, name: &str) -> bool {
 }
 
 fn unreadable(fault: &Fault) -> ForkDb {
-    tracing::warn!(reason = "umcode_fork_unreadable", ?fault);
+    tracing::warn!(reason = "umcode_fork_unreadable", %fault);
     ForkDb::Unreadable
 }
 

@@ -7,11 +7,13 @@ use super::super::tests::logs::logged;
 use super::*;
 use crate::import::test_support::UMCODE_FORK_SQL;
 
-const SHAPE: PlanShape = PlanShape {
-    tables: true,
-    compacted_into: true,
-    last_thread_id: true,
-    attested_sha: true,
+const SHAPE: ForkShape = ForkShape {
+    roles: true,
+    todos: true,
+    plans: true,
+    node_last_thread_id: true,
+    node_attested_sha: true,
+    node_compacted_into: true,
 };
 
 fn db() -> Connection {

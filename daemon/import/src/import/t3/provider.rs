@@ -3,7 +3,7 @@
 
 use serde_json::Value;
 
-use super::reader::{Query, ReadError, Reader, warn_ids_too_long};
+use super::reader::{Query, ReadError, Reader};
 use super::schema::Schema;
 use super::threads::sql::{id_columns, json_text};
 use crate::error::{Rejection, invalid};
@@ -84,7 +84,7 @@ fn names<const N: usize>(
     );
     match read {
         Ok(Some((too_long, values))) => {
-            warn_ids_too_long(query, usize::from(too_long));
+            reader.ids_too_long(query, usize::from(too_long));
             Ok(values)
         }
         // The reader has already warned about a refused lookup; the thread stays without provider.

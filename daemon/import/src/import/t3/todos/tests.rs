@@ -96,11 +96,19 @@ fn steps(texts: &[(&str, &str)]) -> String {
     json!({ "steps": steps }).to_string()
 }
 
+fn read_all(fork: Option<&Connection>, main: &Connection) -> (ReadTodos, String) {
+    let (read, log) = logged(|| {
+        let main = Reader::new(main);
+        let fork = fork.map(|fork| Reader::beside(fork, &main));
+        read_todos(fork.as_ref(), Some(&main), "t", AgentSlot::Child(3))
+    });
+    (read.unwrap(), log)
+}
+
 fn read(fork: Option<&Connection>, main: &Connection) -> (Vec<LoadedTodo>, String) {
-    let fork = fork.map(Reader::new);
-    let main = Reader::new(main);
-    let (todos, log) = logged(|| read_todos(fork.as_ref(), &main, "t", AgentSlot::Child(3)));
-    (todos.unwrap(), log)
+    let (read, log) = read_all(fork, main);
+    assert_eq!(read.unread, 0);
+    (read.todos, log)
 }
 
 fn titles(todos: &[LoadedTodo]) -> Vec<&str> {
@@ -381,7 +389,7 @@ fn text_is_scrubbed_and_clipped_and_a_cut_credential_does_not_leak() {
 }
 
 #[test]
-fn a_cut_keeps_open_todos_and_reports_both_counts() {
+fn a_cut_keeps_open_todos_and_counts_the_rest() {
     let (fork, main) = (db(UMCODE_FORK_SQL), db(UMCODE_MAIN_SQL));
     for index in 0..MAX_TODOS as i64 + 5 {
         let id = format!("d{index}");
@@ -404,29 +412,23 @@ fn a_cut_keeps_open_todos_and_reports_both_counts() {
             ..PLAIN
         },
     );
-    let (todos, log) = read(Some(&fork), &main);
+    let ReadTodos { todos, unread } = read_all(Some(&fork), &main).0;
     assert_eq!(todos.len(), MAX_TODOS);
     assert_eq!(todos.last().unwrap().title, "open");
-    assert!(
-        log.contains("umcode_todos_capped") && log.contains("1006"),
-        "{log}"
-    );
+    assert_eq!(unread, 6);
 
     let done = vec![("done", "completed"); MAX_TODOS];
     let mut list = vec![("open", "pending")];
     list.extend(done);
     list.push(("last", "running"));
     add_plan(&main, "p", None, "todo_list", "active", &steps(&list));
-    let (todos, log) = read(None, &main);
+    let ReadTodos { todos, unread } = read_all(None, &main).0;
     assert_eq!(todos.len(), MAX_TODOS);
     assert_eq!(
         (todos[0].title.as_str(), todos[999].title.as_str()),
         ("open", "last")
     );
-    assert!(
-        log.contains("umcode_todos_capped") && log.contains("1002"),
-        "{log}"
-    );
+    assert_eq!(unread, 2);
 }
 
 #[test]

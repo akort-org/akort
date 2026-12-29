@@ -13,6 +13,7 @@ mod provider;
 mod prs;
 mod raw;
 mod reader;
+mod report;
 mod roles;
 mod schema;
 mod settings;
@@ -23,23 +24,28 @@ mod threads;
 mod todos;
 mod turns;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 use rusqlite::{Transaction, TransactionBehavior};
 
+use self::assemble::{Fork, Source, list, load_all};
+use self::fork_db::{ForkDb, open_fork};
 use self::projects::read_projects;
 use self::reader::Reader;
 use self::schema::{Schema, version};
 use self::sqlite::{OpenedSqlite, open_sqlite_readonly, sql_failed};
-use self::threads::read_threads;
-use self::turns::load_one_thread;
-use super::snapshots::{LoadedThreadTurns, MigrationPlan};
+pub(super) use self::threads::bounds::shown;
+use self::threads::read_candidates;
+use self::threads::sql::V2_THREADS;
+pub(super) use self::threads::{messages_text, shown_count};
+use super::snapshots::{LoadedThreadTurns, MAX_IMPORT_THREADS, MigrationPlan};
 use super::source::SourceKind;
+use super::umcode::SkippedMarker;
 use super::worktree_collapse::collapse_t3_projects;
 use crate::error::{Rejection, invalid};
 
-const TABLES: [&str; 13] = [
+const TABLES: [&str; 14] = [
     "projection_projects",
     "projection_threads",
     "orchestration_v2_projection_threads",
@@ -53,6 +59,7 @@ const TABLES: [&str; 13] = [
     "projection_thread_pull_requests",
     "projection_turns",
     "orchestration_v2_projection_runs",
+    "orchestration_v2_projection_plans",
 ];
 const CORE_TABLES: [&str; 5] = [
     "projection_projects",
@@ -67,9 +74,42 @@ pub(super) fn scan(
     is_dir: bool,
     state_dir: &Path,
 ) -> Result<(MigrationPlan, String), Rejection> {
-    let opened = open_sqlite_readonly(root, is_dir, state_dir)?;
-    let (mut plan, version) = read_preview(&opened)?;
-    opened.verify_unchanged()?;
+    let read = read_source(root, is_dir, state_dir, |tx, cx| {
+        let version = version(tx, cx.schema)?;
+        let raw_projects = read_projects(tx, cx.schema)?;
+        let (projects, project_remap, project_source_aliases) = collapse_t3_projects(raw_projects);
+        let listing = list(cx, read_candidates(cx.main, cx.schema, &project_remap)?);
+        let plan = MigrationPlan {
+            flavor: SourceKind::T3Code,
+            projects,
+            threads: listing.threads,
+            mcp_servers: Vec::new(),
+            preferences: None,
+            item_meta: BTreeMap::new(),
+            project_source_aliases,
+            markers: Vec::new(),
+        };
+        Ok((plan, listing.left, version))
+    })?;
+    let (mut plan, left, version) = read.out;
+    let opened = read.opened;
+    if left > 0 {
+        let root = root.to_str().ok_or_else(invalid)?;
+        plan.markers.push(SkippedMarker {
+            source_path: format!("{root}#skipped:over_limit:{left}"),
+            item_kind: "notice",
+            title: format!(
+                "Only {MAX_IMPORT_THREADS} threads are listed; {left} or more were left out"
+            ),
+        });
+    }
+    if read.fork_unread {
+        plan.markers.push(SkippedMarker {
+            source_path: "notice:umcode_fork".to_owned(),
+            item_kind: "notice",
+            title: "Umcode plan, todos and roles could not be read".to_owned(),
+        });
+    }
 
     if is_dir {
         settings::read_settings(&opened.dir, &mut plan);
@@ -77,31 +117,68 @@ pub(super) fn scan(
     Ok((plan, version))
 }
 
-fn read_preview(opened: &OpenedSqlite) -> Result<(MigrationPlan, String), Rejection> {
+struct ReadSource<T> {
+    opened: OpenedSqlite,
+    out: T,
+    /// The fork database exists or may exist, but not all of it could be read.
+    fork_unread: bool,
+}
+
+/// Opens both databases and runs `read` inside one read transaction on each.
+fn read_source<T>(
+    root: &Path,
+    is_dir: bool,
+    state_dir: &Path,
+    read: impl FnOnce(&Transaction<'_>, &Source<'_>) -> Result<T, Rejection>,
+) -> Result<ReadSource<T>, Rejection> {
+    let opened = open_sqlite_readonly(root, is_dir, state_dir)?;
+    let fork = if is_dir {
+        open_fork(&opened.dir, state_dir)?
+    } else {
+        ForkDb::Absent
+    };
     let tx = Transaction::new_unchecked(&opened.conn, TransactionBehavior::Deferred)
         .map_err(sql_failed)?;
     let schema = Schema::load(&tx)?;
     if !CORE_TABLES.iter().any(|t| schema.has_table(t)) {
         return Err(invalid());
     }
-    let ver = version(&tx, &schema)?;
-    let raw_projects = read_projects(&tx, &schema)?;
-    let (projects, project_remap, project_source_aliases) = collapse_t3_projects(raw_projects);
-    let threads = read_threads(&Reader::new(&tx), &schema, &project_remap)?;
-    let plan = MigrationPlan {
-        flavor: SourceKind::T3Code,
-        projects,
-        threads,
-        mcp_servers: Vec::new(),
-        preferences: None,
-        item_meta: BTreeMap::new(),
-        project_source_aliases,
-        markers: Vec::new(),
+    let main = Reader::new(&tx);
+    // The fork connection is still in the read transaction that probed its shape.
+    let fork_reader = match &fork {
+        ForkDb::Ready(fork) => Some((Reader::beside(&fork.sqlite.conn, &main), fork.shape)),
+        ForkDb::Absent | ForkDb::Unreadable => None,
     };
-    Ok((plan, ver))
+    let cx = Source {
+        main: &main,
+        schema: &schema,
+        fork: fork_reader.as_ref().map(|(reader, shape)| Fork {
+            reader,
+            shape: *shape,
+        }),
+    };
+    let out = read(&tx, &cx)?;
+
+    let no_state_dir = !is_dir && schema.has_table(V2_THREADS);
+    if no_state_dir {
+        tracing::warn!(reason = "umcode_no_state_dir");
+    }
+    let fork_unread = no_state_dir
+        || matches!(fork, ForkDb::Unreadable)
+        || fork_reader.is_some_and(|(reader, _)| reader.failed_any());
+    drop(main);
+    drop(tx);
+    opened.verify_unchanged()?;
+    if let ForkDb::Ready(fork) = &fork {
+        fork.sqlite.verify_unchanged()?;
+    }
+    Ok(ReadSource {
+        opened,
+        out,
+        fork_unread,
+    })
 }
 
-#[allow(dead_code)]
 pub(super) fn load_threads_turns(
     root: &Path,
     is_dir: bool,
@@ -109,27 +186,20 @@ pub(super) fn load_threads_turns(
     thread_source_paths: &[String],
     max_messages_per_thread: usize,
 ) -> Result<BTreeMap<String, LoadedThreadTurns>, Rejection> {
-    let opened = open_sqlite_readonly(root, is_dir, state_dir)?;
-    let tx = Transaction::new_unchecked(&opened.conn, TransactionBehavior::Deferred)
-        .map_err(sql_failed)?;
-    let schema = Schema::load(&tx)?;
-    if !CORE_TABLES.iter().any(|t| schema.has_table(t)) {
-        return Err(invalid());
-    }
-    let reader = Reader::new(&tx);
-    let mut out = BTreeMap::new();
-    for source_path in thread_source_paths {
-        let thread_id = if let Some(id) = source_path.strip_prefix("thread:") {
-            id
-        } else if let Some((_, id)) = source_path.rsplit_once("#thread:") {
-            id
-        } else {
-            source_path.as_str()
-        };
-        let loaded = load_one_thread(&reader, &schema, thread_id, max_messages_per_thread)?;
-        out.insert(source_path.clone(), loaded);
-    }
-    drop(tx);
-    opened.verify_unchanged()?;
-    Ok(out)
+    let ids: Vec<&str> = thread_source_paths
+        .iter()
+        .map(|path| match path.strip_prefix("thread:") {
+            Some(id) => id,
+            None => path
+                .rsplit_once("#thread:")
+                .map_or(path.as_str(), |(_, id)| id),
+        })
+        .collect();
+    let read = read_source(root, is_dir, state_dir, |_, cx| {
+        // Projects only change how a thread is listed, never what it holds.
+        let candidates = read_candidates(cx.main, cx.schema, &HashMap::new())?;
+        load_all(cx, candidates, &ids, max_messages_per_thread)
+    })?;
+    let paths = thread_source_paths.iter().cloned();
+    Ok(paths.zip(read.out).collect())
 }

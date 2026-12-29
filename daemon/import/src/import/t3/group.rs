@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Reads the thread and subagent rows of one root group.
-#![allow(dead_code)]
 
 #[cfg(test)]
 mod tests;
@@ -11,11 +10,11 @@ use std::rc::Rc;
 use rusqlite::Row;
 
 use super::raw::{RawGroup, RawSub, RawThread, Relation, SourceStatus};
-use super::reader::{Query, ReadError, Reader, warn_ids_too_long};
+use super::reader::{Query, ReadError, Reader};
 use super::schema::Schema;
 use super::threads::bounds::{Losses, TITLE_BYTES, whole_sql, window_sql};
 use super::threads::sql::{
-    V2_THREADS, clip_sql, column, id_columns, payload_text, relation_sql, unset_sql, warn_capped,
+    V2_THREADS, clip_sql, column, id_columns, payload_text, relation_sql, unset_sql,
 };
 
 const SUBAGENTS: &str = "orchestration_v2_projection_subagents";
@@ -40,21 +39,6 @@ impl<'r> Groups<'r> {
             indexed: HashMap::new(),
             root_index_missing: false,
         }
-    }
-
-    /// One thread and the root of its group; None when V2 has no such row.
-    pub(super) fn find(&self, id: &str) -> Result<Option<(RawThread, String)>, ReadError> {
-        if !self.schema.has_table(V2_THREADS) {
-            return Ok(None);
-        }
-        let mut walk = Walk::new(self.main, self.schema, RawGroup::default());
-        let found = walk.fetch(id, None)?;
-        warn_ids_too_long("group_thread", walk.long_threads);
-        walk.losses.warn("group_thread");
-        Ok(found.map(|(thread, root)| {
-            let root = root.unwrap_or_else(|| thread.id.clone());
-            (thread, root)
-        }))
     }
 
     /// Every row needed for the tree of `top`; `unread` is set when some could not be read.
@@ -264,12 +248,13 @@ impl<'r> Walk<'r> {
             ("thread_subagents", self.dropped_subs, self.group.subs.len()),
         ] {
             if dropped > 0 {
-                warn_capped("umcode_tree_rows_capped", query, kept + dropped, kept);
+                let report = self.main.report();
+                report.cut_at_least("umcode_tree_rows_capped", Some(query), kept + dropped, kept);
             }
         }
-        warn_ids_too_long("group_threads", self.long_threads);
-        warn_ids_too_long("thread_subagents", self.long_subs);
-        self.losses.warn("group_threads");
+        self.main.ids_too_long("group_threads", self.long_threads);
+        self.main.ids_too_long("thread_subagents", self.long_subs);
+        self.losses.report(self.main, "group_threads");
         self.group
     }
 }

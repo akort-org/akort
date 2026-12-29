@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Rows and tree shapes passed between the Umcode reader modules.
-#![allow(dead_code)]
 
 use crate::import::umcode::AgentSlot;
 

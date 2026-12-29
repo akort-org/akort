@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Pure agent tree building, capping and budget allocation.
-#![allow(dead_code)]
 
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet, VecDeque};

@@ -13,9 +13,7 @@ use self::bounds::{MAX_COUNTED_ROWS, count_rows, shown};
 use self::list::{Listed, Listing, list_v1, list_v2, merge};
 use self::sql::{V2_THREADS, warn_capped};
 use super::provider::resolve_provider_info;
-use super::reader::{
-    Query, Reader, id_sql, id_too_long_sql, messages_unreadable, warn_ids_too_long,
-};
+use super::reader::{Query, Reader, id_sql, id_too_long_sql, messages_unreadable};
 use super::schema::Schema;
 use crate::error::Rejection;
 use crate::import::snapshots::{
@@ -33,11 +31,16 @@ const UNTITLED: &str = "Untitled thread";
 const UNCOUNTED: u32 = MAX_COUNTED_ROWS as u32 + 1;
 
 /// The count for an item text; past the counting limit it says so and is no exact number.
-pub(super) fn messages_text(count: u32) -> String {
+pub(in crate::import) fn messages_text(count: u32) -> String {
+    format!("{} messages", shown_count(count))
+}
+
+/// A count that is exact only up to the counting limit.
+pub(in crate::import) fn shown_count(count: u32) -> String {
     if count >= UNCOUNTED {
-        format!("more than {MAX_COUNTED_ROWS} messages")
+        format!("more than {MAX_COUNTED_ROWS}")
     } else {
-        format!("{count} messages")
+        count.to_string()
     }
 }
 
@@ -95,11 +98,12 @@ pub(super) fn count_thread_messages(
 
 /// A thread that may become a mission of its own; it may still hold nothing to import.
 pub(super) struct Candidate {
-    /// `outline.fork` is set; every other count is left to the caller.
+    /// Of the outline only `fork` and `worktree` are set.
     pub thread: MigrationThread,
     /// The thread whose group holds the agents of this one.
-    #[allow(dead_code)]
     pub group_root: String,
+    /// Read from the V2 thread table, the only one with agents, plans and todos.
+    pub v2: bool,
 }
 
 /// Top-level threads and forks, workflow steps last, whether or not they have messages.
@@ -130,30 +134,6 @@ pub(super) fn read_candidates(
         .collect()
 }
 
-/// The candidates imported without their trees: conversations with messages, no forks.
-pub(super) fn read_threads(
-    reader: &Reader<'_>,
-    schema: &Schema,
-    project_remap: &HashMap<String, CollapsedT3Project>,
-) -> Result<Vec<MigrationThread>, Rejection> {
-    let mut threads: Vec<MigrationThread> = read_candidates(reader, schema, project_remap)?
-        .into_iter()
-        .map(|candidate| candidate.thread)
-        .filter(|thread| thread.message_count > 0 && !thread.outline.fork)
-        .collect();
-    let found = threads.len();
-    if found > MAX_IMPORT_THREADS {
-        threads.truncate(MAX_IMPORT_THREADS);
-        warn_capped(
-            "umcode_threads_capped",
-            "threads",
-            found,
-            MAX_IMPORT_THREADS,
-        );
-    }
-    Ok(threads)
-}
-
 fn describe(
     reader: &Reader<'_>,
     schema: &Schema,
@@ -181,8 +161,9 @@ fn describe(
         .filter(|title| !title.is_empty())
         .unwrap_or_else(|| UNTITLED.to_owned());
     let mut detail = thread_detail(provider.as_deref(), model.as_deref(), message_count);
-    if let Some(ws) = dropped_ws.as_deref() {
-        append_workspace_provenance(&mut detail, &shown(ws, MAX_DETAIL_BYTES));
+    let worktree = dropped_ws.map(|ws| shown(&ws, MAX_DETAIL_BYTES));
+    if let Some(ws) = worktree.as_deref() {
+        append_workspace_provenance(&mut detail, ws);
     }
     let group_root = listed.root.unwrap_or_else(|| thread_id.clone());
     let thread = MigrationThread {
@@ -201,10 +182,15 @@ fn describe(
         detail,
         outline: TreeOutline {
             fork: listed.fork,
+            worktree,
             ..TreeOutline::default()
         },
     };
-    Ok(Candidate { thread, group_root })
+    Ok(Candidate {
+        thread,
+        group_root,
+        v2: listed.v2,
+    })
 }
 
 /// Message-only schema: neither thread projection table exists.
@@ -243,7 +229,11 @@ fn read_message_only_threads(
                 detail: thread_detail(None, None, message_count),
                 outline: TreeOutline::default(),
             };
-            out.push(Candidate { thread, group_root });
+            out.push(Candidate {
+                thread,
+                group_root,
+                v2: false,
+            });
         }
     }
     Ok(out)
@@ -291,13 +281,13 @@ fn message_thread_ids(
         let Some(id) = next else {
             break;
         };
-        if ids.len() == MAX_IMPORT_THREADS {
+        if ids.len() == MAX_CANDIDATES {
             warn_capped("umcode_threads_capped", name, ids.len() + 1, ids.len());
             break;
         }
         ids.push(id);
     }
-    warn_ids_too_long(name, skipped);
+    reader.ids_too_long(name, skipped);
     Ok(ids)
 }
 

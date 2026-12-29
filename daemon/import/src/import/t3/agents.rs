@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Loads the transcripts and identities of the kept child agents.
-#![allow(dead_code)]
 
 #[cfg(test)]
 mod tests;
@@ -9,7 +8,7 @@ mod text;
 use self::text::{Messages, SubText, non_blank, note, status_suffix, title};
 use super::provider::{ResolvedProvider, resolve_provider_info};
 use super::raw::{AgentSource, KeptAgent, RawGroup, RawSub, RawThread, SourceStatus, TurnShare};
-use super::reader::{Query, Reader, warn_ids_too_long};
+use super::reader::{Query, Reader};
 use super::roles::{Role, Roles};
 use super::schema::Schema;
 use super::threads::bounds::{TITLE_BYTES, window_sql};
@@ -29,6 +28,7 @@ pub(super) fn load_agents(
     group: &RawGroup,
     kept: &[KeptAgent],
     share: &TurnShare,
+    totals: &mut AgentTotals,
 ) -> Result<Vec<LoadedAgent>, Rejection> {
     let loader = Loader {
         main,
@@ -36,17 +36,19 @@ pub(super) fn load_agents(
         share: *share,
         turn_cap: MAX_CHILD_TURN_BYTES.min(share.bytes / 2),
     };
-    let mut totals = Totals::default();
     let mut agents = Vec::with_capacity(kept.len());
     for agent in kept {
         let (thread, sub) = resolve(group, agent.source)?;
-        let role = roles.of(thread
+        let id = thread
             .map(|thread| thread.id.as_str())
-            .or_else(|| sub.and_then(|sub| sub.child_thread.as_deref())));
-        totals.count_role(&role);
-        agents.push(loader.load(agent, thread, sub, &role, &mut totals)?);
+            .or_else(|| sub.and_then(|sub| sub.child_thread.as_deref()));
+        let role = roles.of(id);
+        // Only a thread can have a role, and only the fork database knows it.
+        if roles.known() && id.is_some() {
+            totals.count_role(&role);
+        }
+        agents.push(loader.load(agent, thread, sub, &role, totals)?);
     }
-    totals.warn();
     Ok(agents)
 }
 
@@ -69,9 +71,9 @@ fn resolve(
     Ok(found)
 }
 
-/// Sums over one call, so each reason is logged once.
+/// Sums over the missions of one import, so each reason is logged once.
 #[derive(Default)]
-struct Totals {
+pub(super) struct AgentTotals {
     messages_found: usize,
     messages_kept: usize,
     /// Some thread has more messages than were counted.
@@ -83,7 +85,7 @@ struct Totals {
     roles_missing: usize,
 }
 
-impl Totals {
+impl AgentTotals {
     fn count_role(&mut self, role: &Role) {
         match (role.mapped, &role.slug) {
             (true, _) => {}
@@ -92,7 +94,7 @@ impl Totals {
         }
     }
 
-    fn warn(&self) {
+    pub(super) fn warn(&self) {
         if self.messages_kept < self.messages_found || self.more || self.shortened > 0 {
             tracing::warn!(
                 reason = "umcode_child_turns_capped",
@@ -134,7 +136,7 @@ impl Loader<'_> {
         thread: Option<&RawThread>,
         sub: Option<&RawSub>,
         role: &Role,
-        totals: &mut Totals,
+        totals: &mut AgentTotals,
     ) -> Result<LoadedAgent, Rejection> {
         let source_id = match (thread, sub) {
             (Some(thread), _) => thread.id.clone(),
@@ -232,7 +234,8 @@ impl Loader<'_> {
             sql: &sql,
         };
         let read = self.main.content_one(query, &[&sub.id], |row| {
-            warn_ids_too_long("subagent_text", usize::from(row.get::<_, bool>(6)?));
+            self.main
+                .ids_too_long("subagent_text", usize::from(row.get::<_, bool>(6)?));
             Ok(SubText {
                 prompt: row.get(0)?,
                 result: row.get(1)?,

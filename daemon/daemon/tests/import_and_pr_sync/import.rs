@@ -4370,7 +4370,7 @@ async fn snapshot_cancel_remove_and_visibility_stay_scoped() {
 }
 
 #[tokio::test]
-async fn t3_code_live_wal_migration_excludes_subagents_and_imports_nested_https_mcp() {
+async fn t3_code_live_wal_migration_nests_subagents_and_imports_nested_https_mcp() {
     let (_dir, daemon) = seeded("import-t3-live-wal");
     let source = TestDir::new("import-t3-live-wal-src");
     let git_dir = TestDir::new("import-t3-proj-git");
@@ -4403,10 +4403,6 @@ async fn t3_code_live_wal_migration_excludes_subagents_and_imports_nested_https_
                deleted_at TEXT,
                payload_json TEXT
              );
-             CREATE TABLE orchestration_v2_projection_subagents (
-               child_thread_id TEXT PRIMARY KEY,
-               parent_thread_id TEXT NOT NULL
-             );
              CREATE TABLE orchestration_v2_projection_provider_threads (
                provider_thread_id TEXT PRIMARY KEY,
                driver TEXT,
@@ -4426,6 +4422,16 @@ async fn t3_code_live_wal_migration_excludes_subagents_and_imports_nested_https_
                ON orchestration_v2_projection_messages(thread_id, created_at, message_id);",
         )
         .expect("schema");
+    // The real table and its indexes, so this fixture cannot drift from Umcode.
+    let subagents = include_str!("../../../import/src/import/test_support/umcode_main.sql")
+        .split_inclusive(';')
+        .filter(|sql| {
+            sql.contains("ON orchestration_v2_projection_subagents")
+                || sql.contains("CREATE TABLE orchestration_v2_projection_subagents")
+        });
+    writer
+        .execute_batch(&subagents.collect::<String>())
+        .expect("subagents schema");
     writer
         .execute(
             "INSERT INTO projection_projects VALUES (?1, ?2, ?3, ?4, NULL)",
@@ -4454,7 +4460,10 @@ INSERT INTO orchestration_v2_projection_threads VALUES
   ('t-unselected', 'proj-dir', 'Skip this thread', 'codex', NULL, '2026-03-01T08:00:00Z', '2026-03-01T08:05:00Z', NULL, NULL, '{}'),
   ('t-sub-lineage', 'proj-git', 'Subagent via lineage', 'claude', NULL, '2026-03-01T10:01:00Z', '2026-03-01T10:02:00Z', NULL, NULL, '{"lineage":{"parentThreadId":"t-main-1"}}'),
   ('t-sub-table', 'proj-git', 'Subagent via table', 'claude', NULL, '2026-03-01T10:01:30Z', '2026-03-01T10:02:30Z', NULL, NULL, '{}');
-INSERT INTO orchestration_v2_projection_subagents VALUES ('t-sub-table', 't-main-1');
+INSERT INTO orchestration_v2_projection_subagents
+  (subagent_id, thread_id, parent_node_id, provider, child_thread_id, origin, status, started_at, updated_at, payload_json) VALUES
+  ('sub-1', 't-main-1', 'n', 'claude', 't-sub-lineage', 'app', 'completed', '1', '1', '{}'),
+  ('sub-2', 't-main-1', 'n', 'claude', 't-sub-table', 'app', 'failed', '2', '2', '{}');
 INSERT INTO orchestration_v2_projection_messages VALUES
   ('msg-1', 't-main-1', 'user', 0, '2026-03-01T10:00:01Z', '{"text":"Migrate with token sk-ant-api03-livewalsecret987654"}'),
   ('msg-2', 't-main-1', 'assistant', 0, '2026-03-01T10:00:02Z', '{"text":"Migration plan ready."}'),
@@ -4626,11 +4635,12 @@ INSERT INTO orchestration_v2_projection_messages VALUES
     let m1_agent = daemon.read(|s| s.get::<v1::Agent>(&m1.root_id).cloned().expect("m1 root"));
     assert_eq!(m1_agent.state, Some(v1::AgentState::Waiting as i32));
     let m1_texts = mission_thread_texts(&daemon, &m1_ref.id);
-    assert_eq!(m1_texts.len(), 3);
+    assert_eq!(m1_texts.len(), 4);
     assert!(m1_texts[0].contains("Migrate with token") && m1_texts[0].contains("[redacted]"));
     assert!(!m1_texts[0].contains("sk-ant-api03-livewalsecret987654"));
     assert_eq!(m1_texts[1], "Migration plan ready.");
     assert_eq!(m1_texts[2], UNSCRUBBED_PLACEHOLDER);
+    assert!(m1_texts[3].starts_with("Imported from Umcode; nothing was resumed. Agents: 2."));
     let mig_meta: akort_daemon::harness::session_store::MigratedThreadMeta = serde_json::from_str(
         &meta_value(&daemon, &format!("migrated_thread:{}", m1.root_id)).expect("mig meta"),
     )
@@ -4639,7 +4649,50 @@ INSERT INTO orchestration_v2_projection_messages VALUES
         mig_meta.native_session_id.as_deref(),
         Some("native-sess-42")
     );
-    assert_eq!(mig_meta.imported_through_ordinal, 3);
+    assert_eq!(mig_meta.imported_through_ordinal, 4);
+
+    // Its subagents are nested below the root, each with its own origin and transcript.
+    let mut children: Vec<v1::Agent> = daemon.read(|s| {
+        let agents = s.rows::<v1::Agent>().values();
+        let nested = agents.filter(|agent| agent.parent_id.as_ref() == Some(&m1.root_id));
+        nested.cloned().collect()
+    });
+    children.sort_by(|a, b| a.title.cmp(&b.title));
+    assert_eq!(children.len(), 2);
+    for (child, (title, state, source, text)) in children.iter().zip([
+        (
+            "Subagent via lineage",
+            v1::AgentState::Done,
+            "t-sub-lineage",
+            "Hidden lineage subagent work",
+        ),
+        (
+            "Subagent via table",
+            v1::AgentState::Failed,
+            "t-sub-table",
+            "Hidden table subagent work",
+        ),
+    ]) {
+        assert_eq!(child.title, title);
+        assert_eq!(child.state(), state);
+        assert_eq!(child.role_key, "researcher");
+        let texts = thread_texts(&daemon, &child.thread_id);
+        assert_eq!((texts.len(), texts[0].as_str()), (2, text));
+        let child_id = &child.r#ref.as_ref().expect("child ref").id;
+        let meta = meta_value(&daemon, &format!("migrated_thread:{child_id}")).expect("child meta");
+        let meta: akort_daemon::harness::session_store::MigratedThreadMeta =
+            serde_json::from_str(&meta).expect("parse child meta");
+        assert_eq!(meta.source_thread_id, source);
+        assert_eq!(meta.imported_through_ordinal, 2);
+    }
+    assert_eq!(m1_agent.child_count, 2);
+    let counts = v1::AgentCounts {
+        waiting: 1,
+        done: 1,
+        failed: 1,
+        ..Default::default()
+    };
+    assert_eq!(m1.counts, Some(counts));
 
     let m2_ref = by_path("thread:t-main-2").copy_ref.clone().expect("m2");
     let m2 = daemon.read(|s| s.get::<v1::Mission>(&m2_ref.id).cloned().expect("m2 row"));

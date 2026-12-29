@@ -10,6 +10,7 @@ use crate::import::snapshots::{
     MAX_DETAIL_BYTES, MAX_TITLE_BYTES, MigrationThread, MigrationTurn, clip_clean,
 };
 use crate::import::source::{SourceKind, scrub_session_text};
+use crate::import::t3::{messages_text, shown, shown_count};
 use crate::import::umcode::{AgentSlot, LoadedAgent, LoadedTree, SYSTEM_ROLE, Tally, TreeOutline};
 use crate::import::{AGENTS, TRANSCRIPT, UNSCRUBBED_MIGRATION_REDACTED};
 use crate::state::{AgentMeta, MissionMeta, NodeMeta};
@@ -288,22 +289,24 @@ pub(super) fn written_outline(tree: &LoadedTree, prs: usize) -> TreeOutline {
     outline
 }
 
-/// Item detail of a thread with a tree: counts first, so clipping only loses provider and model.
+/// Item detail of a thread with a tree: counts, then the lost worktree, so clipping first loses provider and model.
 pub(in crate::import) fn tree_detail(
     outline: &TreeOutline,
     messages: u32,
     thread: &MigrationThread,
 ) -> String {
-    let mut parts = vec![format!("{messages} messages")];
+    let mut parts = vec![messages_text(messages)];
     parts.extend(outline.detail_parts());
-    parts.extend(thread.provider.clone());
-    parts.extend(thread.model.clone());
+    parts.extend(thread.outline.worktree.clone());
+    let names = [&thread.provider, &thread.model].into_iter().flatten();
+    parts.extend(names.map(|name| shown(name, MAX_DETAIL_BYTES)));
     clip_clean(&parts.join(" · "), MAX_DETAIL_BYTES)
 }
 
 fn plural(count: u64, noun: &str) -> String {
     let ending = if count == 1 { "" } else { "s" };
-    format!("{count} {noun}{ending}")
+    let count = u32::try_from(count).unwrap_or(u32::MAX);
+    format!("{} {noun}{ending}", shown_count(count))
 }
 
 /// The closing system note of the root, or `None` when the import left nothing to explain.
@@ -325,7 +328,7 @@ pub(super) fn root_note(
         }
         format!("{found} ({})", notes.join(", "))
     };
-    let total = |tally: Tally, extra| counted(tally, tally.found.to_string(), extra);
+    let total = |tally: Tally, extra| counted(tally, shown_count(tally.found), extra);
     let mut parts = vec!["Imported from Umcode; nothing was resumed.".to_owned()];
     if outline.fork {
         parts.push("This thread is a fork; messages from before the fork are not here.".into());
@@ -347,8 +350,14 @@ pub(super) fn root_note(
         let nodes = counted(outline.plan_nodes, found, None);
         parts.push(format!("Plan{title}: {nodes}, {unfinished} unfinished."));
     }
+    if outline.proposed_plan {
+        parts.push("Its proposed plan is above.".into());
+    }
     if outline.plan_damaged {
         parts.push("The plan was damaged; nodes were left out.".into());
+    }
+    if outline.findings_unread {
+        parts.push("Its findings were neither read nor counted.".into());
     }
     if outline.findings.found > 0 {
         let open = tree
@@ -366,6 +375,9 @@ pub(super) fn root_note(
         let linked =
             (already_linked > 0).then(|| format!("{already_linked} already linked in Akort"));
         parts.push(format!("PRs: {}.", total(outline.prs, linked)));
+    }
+    if outline.work_unread {
+        parts.push("Some of its plan, todos or PRs could not be read.".into());
     }
     if outline.side_chats > 0 {
         parts.push(format!(

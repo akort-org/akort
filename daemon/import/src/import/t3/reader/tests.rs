@@ -4,10 +4,11 @@ use std::collections::HashMap;
 
 use rusqlite::Connection;
 
+use super::super::assemble::{Source, list};
 use super::super::schema::Schema;
 use super::super::sqlite::open_sqlite_readonly;
 use super::super::tests::logs::logged;
-use super::super::threads::{count_thread_messages, read_threads};
+use super::super::threads::{count_thread_messages, read_candidates};
 use super::super::turns::load_one_thread;
 use super::*;
 use crate::harness::session_store::test_support::TempDir;
@@ -53,8 +54,14 @@ fn add_v2_thread(conn: &Connection, id: &str) {
 
 fn listed(conn: &Connection) -> Result<Vec<String>, Rejection> {
     let schema = Schema::load(conn).unwrap();
-    let threads = read_threads(&Reader::new(conn), &schema, &HashMap::new())?;
-    Ok(threads.into_iter().map(|t| t.thread_id).collect())
+    let main = Reader::new(conn);
+    let cx = Source {
+        main: &main,
+        schema: &schema,
+        fork: None,
+    };
+    let listing = list(&cx, read_candidates(&main, &schema, &HashMap::new())?);
+    Ok(listing.threads.into_iter().map(|t| t.thread_id).collect())
 }
 
 fn text(row: &Row<'_>) -> rusqlite::Result<String> {

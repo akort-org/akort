@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Reads and deduplicates the pull request links of a thread tree.
-#![allow(dead_code)]
 
 #[cfg(test)]
 mod tests;
@@ -12,13 +11,15 @@ use serde_json::Value;
 
 use super::reader::{Query, ReadError, Reader};
 use super::schema::Schema;
-use super::threads::bounds::{Count, count_rows, whole_sql};
-use super::todos::{MAX_PAYLOAD_BYTES, text_at, warn_json};
+use super::threads::bounds::{Count, MAX_COUNTED_ROWS, count_rows, whole_sql};
+use super::todos::{MAX_PAYLOAD_BYTES, report_json, text_at};
 use crate::import::snapshots::{MAX_TITLE_BYTES, clip_clean, scrub_title};
 use crate::import::source::scrub_session_text;
 use crate::import::umcode::{AgentSlot, LoadedPr};
 
 const V2_THREADS: &str = "orchestration_v2_projection_threads";
+/// Added by a later V1 migration, so an old database has none.
+pub(super) const V1_PRS: &str = "projection_thread_pull_requests";
 const MAX_V1_LINKS: usize = 64;
 const MAX_NAME_BYTES: usize = 255;
 const MAX_URL_BYTES: usize = 2_048;
@@ -32,6 +33,8 @@ pub(super) struct PrLinks {
     pub prs: Vec<LoadedPr>,
     /// Links left out because their number, host, repository or URL is not usable.
     pub invalid: usize,
+    /// Links beyond the read limit.
+    pub unread: usize,
 }
 
 /// `threads` holds the ids of one tree in tree order, each with its kept agent.
@@ -42,13 +45,10 @@ pub(super) fn read_prs(
 ) -> Result<PrLinks, ReadError> {
     let mut found = Collector::default();
     let read = found.read(main, schema, threads);
-    if found.links.invalid > 0 {
-        tracing::warn!(reason = "umcode_pr_invalid", count = found.links.invalid);
-    }
-    if found.redacted > 0 {
-        tracing::warn!(reason = "umcode_text_redacted", count = found.redacted);
-    }
-    warn_json("umcode_pr_links", found.unreadable);
+    let report = main.report();
+    report.lost("umcode_pr_invalid", None, found.links.invalid);
+    report.lost("umcode_text_redacted", None, found.redacted);
+    report_json(main, "umcode_pr_links", found.unreadable);
     read.map(|()| found.links)
 }
 
@@ -82,7 +82,7 @@ impl Collector {
         for (thread_id, owner) in children.chain(root) {
             let is_v2 = schema.has_table(V2_THREADS) && self.v2_thread(main, thread_id, *owner)?;
             // An older inline link is reported once by the thread list.
-            if !is_v2 && schema.has_table("projection_thread_pull_requests") {
+            if !is_v2 && schema.has_table(V1_PRS) {
                 self.v1_thread(main, thread_id, *owner)?;
             }
         }
@@ -185,12 +185,11 @@ impl Collector {
         })?;
         if read > MAX_V1_LINKS {
             let Count { rows: found, more } = count_rows(main, NAME, V1_FILTER, &[&thread_id])?;
-            tracing::warn!(
-                reason = "umcode_prs_capped",
-                found,
-                found_is_minimum = more,
-                kept = MAX_V1_LINKS
-            );
+            self.links.unread += found.saturating_sub(MAX_V1_LINKS) + usize::from(more);
+            if more {
+                main.report()
+                    .beyond("umcode_prs_not_counted", NAME, MAX_COUNTED_ROWS);
+            }
         }
         Ok(())
     }

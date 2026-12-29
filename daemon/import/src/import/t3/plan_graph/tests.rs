@@ -2,18 +2,21 @@
 
 use rusqlite::Connection;
 
-use super::super::plan::{PlanShape, read_plan};
+use super::super::fork_db::ForkShape;
+use super::super::plan::read_plan;
 use super::super::reader::{MAX_ID_BYTES, ReadError, Reader};
 use super::super::tests::logs::logged;
 use super::*;
 use crate::import::test_support::UMCODE_FORK_SQL;
 use crate::import::umcode::LoadedTree;
 
-const LATEST: PlanShape = PlanShape {
-    tables: true,
-    compacted_into: true,
-    last_thread_id: true,
-    attested_sha: true,
+const LATEST: ForkShape = ForkShape {
+    roles: true,
+    todos: true,
+    plans: true,
+    node_last_thread_id: true,
+    node_attested_sha: true,
+    node_compacted_into: true,
 };
 const SECRET: &str = "sk-abcdefghijklmnop";
 
@@ -92,7 +95,12 @@ fn done_agent(id: &str) -> Option<AgentSlot> {
 
 /// Shapes the plan and checks what holds for every result.
 fn shape(conn: &Connection, limit: usize) -> ShapedPlan {
-    let plan = shape_plan(raw(conn), &done_agent, limit);
+    let limits = PlanLimits {
+        nodes: limit,
+        ..PlanLimits::FULL
+    };
+    let plan = shape_plan(&raw(conn), &done_agent, limits);
+    plan.report(&Report::default());
     assert!(plan.nodes.len() <= limit);
     for node in &plan.nodes {
         assert!(node.done || node.owner.is_none());
@@ -101,9 +109,14 @@ fn shape(conn: &Connection, limit: usize) -> ShapedPlan {
     assert!(plan.edges.iter().all(|&(from, to)| from < to));
     assert!(plan.edges.iter().all(|&(_, to)| to < plan.nodes.len()));
     assert!(plan.findings.iter().all(|f| f.node < plan.nodes.len()));
-    let synthetic = usize::from(plan.findings_node.is_some());
+    let synthetic = usize::from(plan_wide(&plan).is_some());
     assert_eq!(plan.node_tally.kept as usize + synthetic, plan.nodes.len());
     plan
+}
+
+fn plan_wide(plan: &ShapedPlan) -> Option<usize> {
+    let last = plan.nodes.len().checked_sub(1)?;
+    (plan.nodes[last].title == "Plan-wide findings").then_some(last)
 }
 
 fn titles(plan: &ShapedPlan) -> Vec<&str> {
@@ -132,15 +145,15 @@ fn only_the_active_plan_is_read_and_older_versions_lack_columns_or_tables() {
          ALTER TABLE fork_orch_plan_nodes RENAME COLUMN last_thread_id TO x1;",
     )
     .unwrap();
-    let oldest = PlanShape {
-        compacted_into: false,
-        last_thread_id: false,
-        attested_sha: false,
+    let oldest = ForkShape {
+        node_compacted_into: false,
+        node_last_thread_id: false,
+        node_attested_sha: false,
         ..LATEST
     };
     let reader = Reader::new(&conn);
     let old = read_plan(&reader, &oldest, "root").unwrap().unwrap();
-    let old = shape_plan(old, &done_agent, 161);
+    let old = shape_plan(&old, &done_agent, PlanLimits::FULL);
     assert_eq!(titles(&old), ["T a · done", "T b"]);
     assert_eq!((old.edges, old.findings[0].node), (vec![(0, 1)], 0));
     assert!(read_plan(&reader, &LATEST, "other").unwrap().is_none());
@@ -148,8 +161,8 @@ fn only_the_active_plan_is_read_and_older_versions_lack_columns_or_tables() {
         read_plan(&reader, &LATEST, "root").err(),
         Some(ReadError::Sql)
     );
-    let absent = PlanShape {
-        tables: false,
+    let absent = ForkShape {
+        plans: false,
         ..LATEST
     };
     assert!(read_plan(&reader, &absent, "root").unwrap().is_none());
@@ -204,7 +217,7 @@ fn status_and_kind_map_and_only_a_finished_node_has_an_owner() {
         ]
     );
     assert!(log.contains("umcode_plan_value_unknown"), "{log}");
-    assert!(!plan.damaged && plan.findings_node.is_none());
+    assert!(!plan.damaged && plan_wide(&plan).is_none());
 }
 
 #[test]
@@ -227,7 +240,7 @@ fn compacted_nodes_fold_into_their_milestone() {
         ["Compacted work · done", "T z · done", "T a"]
     );
     assert_eq!(plan.edges, [(0, 1), (0, 2), (1, 2)]);
-    assert_eq!((plan.findings[0].node, plan.findings_node), (0, None));
+    assert_eq!((plan.findings[0].node, plan_wide(&plan)), (0, None));
     assert!(plan.damaged, "b waits for a compacted but unfinished node");
 }
 
@@ -303,9 +316,10 @@ fn a_cut_keeps_unfinished_nodes_with_their_prerequisites_then_the_newest_done() 
 
     // The finding of a cut node needs the plan-wide node, which takes one place of the same budget.
     add_finding(&conn, 1, "P1", Some("d1"), "open");
-    assert_eq!(shape(&conn, 6).findings_node, None);
+    assert_eq!(shape(&conn, 6).nodes.len(), 6);
+    assert_eq!(shape(&conn, 6).node_tally.kept, 6);
     let plan = shape(&conn, 5);
-    assert_eq!(plan.findings_node, Some(4));
+    assert_eq!(plan.findings[0].node, 4);
     assert_eq!(titles(&plan)[3..], ["T d3 · done", "Plan-wide findings"]);
     assert_eq!(plan.node_tally, Tally { found: 6, kept: 4 });
     assert_eq!(titles(&shape(&conn, 1)), ["Plan-wide findings"]);
@@ -356,7 +370,7 @@ fn findings_map_by_status_and_go_to_the_plan_wide_node_without_their_own() {
     add_finding(&conn, 5, "P0", Some("a"), "open");
     add_finding(&conn, 4, "P2", None, "open");
     let plan = shape(&conn, 161);
-    assert_eq!(plan.findings_node, Some(1));
+    assert_eq!(plan_wide(&plan), Some(1));
     assert!(plan.nodes[1].done && plan.nodes[1].kind == PlanNodeKind::Review);
     let got: Vec<String> = plan.findings.iter().map(|f| format!("{f:?}")).collect();
     let expected = [
@@ -413,7 +427,7 @@ fn a_plan_over_the_read_limit_is_not_read_but_counted() {
                 kept: 0
             }
         );
-        assert!(log.contains("too_large=true"), "{log}");
+        assert!(log.contains("umcode_plan_damaged"), "{log}");
     }
 }
 

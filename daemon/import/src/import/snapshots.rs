@@ -11,23 +11,17 @@ use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
 use super::source::{
-    Fingerprint, MAX_SESSION_TURNS, MAX_TURN_BYTES, Scan, ScannedItem, SourceKind, clip,
-    contained_path, content_text, is_sensitive_key_name, rejected, scrub_session_text,
-    strip_windows_verbatim,
+    Fingerprint, MAX_TURN_BYTES, Scan, ScannedItem, SourceKind, clip, contained_path, content_text,
+    is_sensitive_key_name, rejected, scrub_session_text, strip_windows_verbatim,
 };
 use super::t3;
 use super::umcode::{LoadedTree, SkippedMarker, TreeOutline};
 use crate::error::{Rejection, invalid};
 
-#[allow(dead_code)]
 pub type ImportError = Rejection;
 
 pub(crate) const MAX_IMPORT_ITEMS: usize = 500;
 pub(crate) const MAX_RECORD_BYTES: usize = 4 * 1024 * 1024;
-#[allow(dead_code)]
-pub(crate) const MAX_PREVIEW_BYTES: usize = 2 * 1024 * 1024;
-#[allow(dead_code)]
-pub(crate) const MAX_SNAPSHOT_TURNS: usize = MAX_SESSION_TURNS;
 pub(crate) const MAX_ITEM_SOURCE_PATH_BYTES: usize = 1536;
 const MAX_DEPTH: usize = 32;
 const MAX_ENTRIES: usize = 20_000;
@@ -133,7 +127,6 @@ pub struct MigrationPlan {
     pub markers: Vec<SkippedMarker>,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MigrationTurn {
     pub role: String,
@@ -142,7 +135,6 @@ pub struct MigrationTurn {
     pub created_at: Option<String>,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct LoadedThreadTurns {
     pub turns: Vec<MigrationTurn>,
@@ -255,7 +247,6 @@ pub(super) fn unchanged(kind: SourceKind, path: &Path, expected: &Fingerprint) -
 }
 
 /// Commit-time bounded message reader for T3 Code, Claude Code, and Codex CLI snapshots.
-#[allow(dead_code)]
 pub fn load_snapshot_threads_turns(
     kind: SourceKind,
     source_root: &Path,
@@ -1361,7 +1352,6 @@ pub(super) fn push_mcp_server(out: &mut Vec<MigrationMcpServer>, server: Migrati
     }
 }
 
-#[allow(dead_code)]
 pub(super) fn scrubbed_turn(
     role: &str,
     text: &str,
@@ -1766,7 +1756,6 @@ mod claude {
         }))
     }
 
-    #[allow(dead_code)]
     pub(super) fn load_threads_turns(
         root: &Path,
         is_dir: bool,
@@ -1806,7 +1795,6 @@ mod claude {
         Ok(out)
     }
 
-    #[allow(dead_code)]
     fn stream_turns(
         file: fs::File,
         max_messages_per_thread: usize,
@@ -2264,7 +2252,6 @@ mod codex {
         }))
     }
 
-    #[allow(dead_code)]
     pub(super) fn load_threads_turns(
         root: &Path,
         is_dir: bool,
@@ -2304,7 +2291,6 @@ mod codex {
         Ok(out)
     }
 
-    #[allow(dead_code)]
     fn stream_turns(
         file: fs::File,
         max_messages_per_thread: usize,

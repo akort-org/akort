@@ -6,7 +6,7 @@ use std::cell::Cell;
 use rusqlite::types::ValueRef;
 use rusqlite::{Row, ToSql};
 
-use super::super::reader::{Query, ReadError, Reader, warn_ids_too_long};
+use super::super::reader::{Query, ReadError, Reader};
 use crate::import::snapshots::clip_clean;
 use crate::import::source::scrub_session_text;
 
@@ -81,7 +81,7 @@ pub(in super::super) fn excerpt(bytes: &[u8], limit: usize) -> Excerpt {
     }
 }
 
-/// Counts what the rows of one query lost, so each query warns once.
+/// Counts what the rows of one query lost, so the scan reports them per query.
 #[derive(Default)]
 pub(in super::super) struct Losses {
     long_names: Cell<usize>,
@@ -129,17 +129,15 @@ impl Losses {
         Ok(())
     }
 
-    pub fn warn(&self, query: &'static str) {
-        warn_ids_too_long(query, self.long_names.get());
-        let count = self.redacted.get();
-        if count > 0 {
-            tracing::warn!(reason = "umcode_text_redacted", query, count);
-        }
+    pub fn report(&self, reader: &Reader<'_>, query: &'static str) {
+        reader.ids_too_long(query, self.long_names.get());
+        let report = reader.report();
+        report.lost("umcode_text_redacted", Some(query), self.redacted.get());
     }
 }
 
 /// One value for a line of text, scrubbed on its own, so a bad one does not cost the whole line.
-pub(in super::super) fn shown(raw: &str, limit: usize) -> String {
+pub(in crate::import) fn shown(raw: &str, limit: usize) -> String {
     let scrubbed = scrub_session_text(raw);
     if scrubbed.fully_scrubbed {
         clip_clean(&scrubbed.text, limit)
