@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Live-safe, read-only, denylist-gated migrators for T3 Code, Claude Code, and Codex CLI.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::OsStr;
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
-use std::path::{Component, Path, PathBuf};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+use std::path::{Component, Path};
 
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
@@ -15,7 +15,8 @@ use super::source::{
     contained_path, content_text, is_sensitive_key_name, rejected, scrub_session_text,
     strip_windows_verbatim,
 };
-use crate::error::{Rejection, invalid, unsupported};
+use super::t3;
+use crate::error::{Rejection, invalid};
 
 #[allow(dead_code)]
 pub type ImportError = Rejection;
@@ -29,19 +30,19 @@ pub(crate) const MAX_SNAPSHOT_TURNS: usize = MAX_SESSION_TURNS;
 pub(crate) const MAX_ITEM_SOURCE_PATH_BYTES: usize = 1536;
 const MAX_DEPTH: usize = 32;
 const MAX_ENTRIES: usize = 20_000;
-const MAX_SNAPSHOT_DB_BYTES: u64 = 64 * 1024 * 1024;
-const MAX_IMPORT_THREADS: usize = 250;
+pub(super) const MAX_SNAPSHOT_DB_BYTES: u64 = 64 * 1024 * 1024;
+pub(super) const MAX_IMPORT_THREADS: usize = 250;
 const MAX_PREVIEW_CLAUDE_SESSIONS: usize = 150;
 const MAX_PREVIEW_CODEX_SESSIONS: usize = 150;
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_JSONL_LINE_BYTES: usize = 512 * 1024;
 const MAX_JSONL_TAIL_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_CODEX_INDEX_BYTES: usize = 8 * 1024 * 1024;
-const MAX_TITLE_BYTES: usize = 120;
+pub(super) const MAX_TITLE_BYTES: usize = 120;
 pub(super) const MAX_DETAIL_BYTES: usize = 160;
 pub(super) const UNTITLED_PROJECT_TITLE: &str = "Untitled project";
-const T3_DB: &str = "statev2.sqlite";
-const REDACTED: &str = "[redacted]";
+pub(super) const T3_DB: &str = "statev2.sqlite";
+pub(super) const REDACTED: &str = "[redacted]";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MigrationProject {
@@ -100,7 +101,7 @@ pub struct MigrationPreferences {
 }
 
 impl MigrationPreferences {
-    fn is_empty(&self) -> bool {
+    pub(super) fn is_empty(&self) -> bool {
         self.default_provider.is_none()
             && self.default_model.is_none()
             && self.default_effort.is_none()
@@ -634,7 +635,7 @@ fn validate_workspace_root(raw: &str) -> Option<String> {
     Some(raw.to_owned())
 }
 
-fn canonical_or_trimmed_cwd(raw: &str) -> Option<String> {
+pub(super) fn canonical_or_trimmed_cwd(raw: &str) -> Option<String> {
     if raw.chars().any(char::is_control) {
         return None;
     }
@@ -654,7 +655,7 @@ pub(super) fn project_key_from_cwd(cwd: &str) -> (String, String) {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Entry {
+pub(super) enum Entry {
     Dir,
     File,
     Other,
@@ -683,12 +684,12 @@ fn guard(path: &Path) -> Result<(), Rejection> {
     Ok(())
 }
 
-enum Loaded {
+pub(super) enum Loaded {
     Bytes(Vec<u8>),
     TooLarge,
 }
 
-fn load_bounded(file: fs::File, max_bytes: usize) -> Result<Loaded, Rejection> {
+pub(super) fn load_bounded(file: fs::File, max_bytes: usize) -> Result<Loaded, Rejection> {
     let mut bytes = Vec::new();
     file.take(max_bytes as u64 + 1)
         .read_to_end(&mut bytes)
@@ -754,7 +755,7 @@ mod dir {
     use super::{DirEntry, Entries, Entry, guard, is_denylisted_name};
     use crate::error::{Rejection, invalid};
 
-    pub(super) struct Dir {
+    pub(in crate::import) struct Dir {
         fd: OwnedFd,
         pub path: PathBuf,
     }
@@ -768,7 +769,7 @@ mod dir {
     }
 
     impl Dir {
-        pub(super) fn open(path: &Path) -> Result<Self, Rejection> {
+        pub(in crate::import) fn open(path: &Path) -> Result<Self, Rejection> {
             guard(path)?;
             let fd = crate::docs::open_root(path).map_err(|_| invalid())?;
             Ok(Self {
@@ -827,7 +828,7 @@ mod dir {
             Ok(Self { fd, path })
         }
 
-        pub(super) fn open_file(&self, name: &str) -> Result<fs::File, Rejection> {
+        pub(in crate::import) fn open_file(&self, name: &str) -> Result<fs::File, Rejection> {
             guard(&self.path.join(name))?;
             let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
             let fd =
@@ -839,7 +840,10 @@ mod dir {
             Ok(fs::File::from(fd))
         }
 
-        pub(super) fn open_file_ro(&self, name: &str) -> Result<Option<fs::File>, Rejection> {
+        pub(in crate::import) fn open_file_ro(
+            &self,
+            name: &str,
+        ) -> Result<Option<fs::File>, Rejection> {
             guard(&self.path.join(name))?;
             let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
             let fd = match rustix::fs::openat(&self.fd, name, flags, Mode::empty()) {
@@ -873,14 +877,14 @@ mod dir {
             cur.open_file(parts[parts.len() - 1])
         }
 
-        pub(super) fn stat(&self, name: &str) -> Option<(Entry, u64)> {
+        pub(in crate::import) fn stat(&self, name: &str) -> Option<(Entry, u64)> {
             rustix::fs::statat(&self.fd, name, AtFlags::SYMLINK_NOFOLLOW)
                 .ok()
                 .map(|stat| (kind(stat.st_mode), stat.st_size.max(0) as u64))
         }
     }
 
-    pub(super) fn same_file(file: &fs::File, path: &Path) -> bool {
+    pub(in crate::import) fn same_file(file: &fs::File, path: &Path) -> bool {
         use std::os::unix::fs::MetadataExt;
         match (file.metadata(), fs::symlink_metadata(path)) {
             (Ok(opened), Ok(named)) => {
@@ -900,7 +904,7 @@ mod dir {
     use super::{DirEntry, Entries, Entry, guard, is_denylisted_name, is_link};
     use crate::error::{Rejection, invalid};
 
-    pub(super) struct Dir {
+    pub(in crate::import) struct Dir {
         pub path: PathBuf,
     }
 
@@ -917,7 +921,7 @@ mod dir {
     }
 
     impl Dir {
-        pub(super) fn open(path: &Path) -> Result<Self, Rejection> {
+        pub(in crate::import) fn open(path: &Path) -> Result<Self, Rejection> {
             guard(path)?;
             let meta = fs::symlink_metadata(path).map_err(|_| invalid())?;
             if kind(&meta) != Entry::Dir {
@@ -969,7 +973,7 @@ mod dir {
             Self::open(&self.path.join(name))
         }
 
-        pub(super) fn open_file(&self, name: &str) -> Result<fs::File, Rejection> {
+        pub(in crate::import) fn open_file(&self, name: &str) -> Result<fs::File, Rejection> {
             let path = self.path.join(name);
             guard(&path)?;
             let meta = fs::symlink_metadata(&path).map_err(|_| invalid())?;
@@ -987,7 +991,10 @@ mod dir {
             Ok(file)
         }
 
-        pub(super) fn open_file_ro(&self, name: &str) -> Result<Option<fs::File>, Rejection> {
+        pub(in crate::import) fn open_file_ro(
+            &self,
+            name: &str,
+        ) -> Result<Option<fs::File>, Rejection> {
             let path = self.path.join(name);
             guard(&path)?;
             let meta = match fs::symlink_metadata(&path) {
@@ -1036,14 +1043,14 @@ mod dir {
             cur.open_file(parts[parts.len() - 1])
         }
 
-        pub(super) fn stat(&self, name: &str) -> Option<(Entry, u64)> {
+        pub(in crate::import) fn stat(&self, name: &str) -> Option<(Entry, u64)> {
             fs::symlink_metadata(self.path.join(name))
                 .ok()
                 .map(|meta| (kind(&meta), meta.len()))
         }
     }
 
-    pub(super) fn same_file(file: &fs::File, path: &Path) -> bool {
+    pub(in crate::import) fn same_file(file: &fs::File, path: &Path) -> bool {
         if !fs::symlink_metadata(path).is_ok_and(|meta| kind(&meta) == Entry::File) {
             return false;
         }
@@ -1062,9 +1069,9 @@ mod dir {
     }
 }
 
-use dir::{Dir, same_file};
+pub(super) use dir::{Dir, same_file};
 
-fn split(path: &Path) -> Result<(&Path, &str), Rejection> {
+pub(super) fn split(path: &Path) -> Result<(&Path, &str), Rejection> {
     match (
         path.parent(),
         path.file_name().and_then(|name| name.to_str()),
@@ -1091,7 +1098,7 @@ fn redact_flag_values(args: &[Value]) -> Vec<Value> {
     out
 }
 
-fn scrub_title(raw: &str) -> String {
+pub(super) fn scrub_title(raw: &str) -> String {
     let scrubbed = scrub_session_text(raw);
     if scrubbed.fully_scrubbed {
         scrubbed.text
@@ -1220,7 +1227,7 @@ fn extract_safe_stdio_env(env: Option<&Value>) -> BTreeMap<String, String> {
     out
 }
 
-fn parse_mcp_server(
+pub(super) fn parse_mcp_server(
     source_path: String,
     server_key: String,
     def: &Value,
@@ -1323,14 +1330,18 @@ fn parse_mcp_server(
     })
 }
 
-fn push_mcp_server(out: &mut Vec<MigrationMcpServer>, server: MigrationMcpServer) {
+pub(super) fn push_mcp_server(out: &mut Vec<MigrationMcpServer>, server: MigrationMcpServer) {
     if !out.iter().any(|s| s.source_path == server.source_path) {
         out.push(server);
     }
 }
 
 #[allow(dead_code)]
-fn scrubbed_turn(role: &str, text: &str, created_at: Option<String>) -> Option<MigrationTurn> {
+pub(super) fn scrubbed_turn(
+    role: &str,
+    text: &str,
+    created_at: Option<String>,
+) -> Option<MigrationTurn> {
     if text.trim().is_empty() {
         return None;
     }
@@ -1415,17 +1426,14 @@ fn file_stem_of(rel_path: &str) -> String {
         .to_owned()
 }
 
-fn non_empty_str(value: Option<&Value>) -> Option<&str> {
+pub(super) fn non_empty_str(value: Option<&Value>) -> Option<&str> {
     value
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
 }
 
-use super::worktree_collapse::{
-    CollapsedT3Project, append_workspace_provenance, collapse_t3_projects,
-    resolve_t3_thread_project, resolve_thread_workspaces,
-};
+use super::worktree_collapse::resolve_thread_workspaces;
 
 mod claude {
     use super::*;
@@ -2613,1266 +2621,11 @@ mod codex {
     }
 }
 
-mod t3 {
-    use std::time::Duration;
-
-    use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior};
-
-    use super::*;
-
-    const TABLES: [&str; 12] = [
-        "projection_projects",
-        "projection_threads",
-        "orchestration_v2_projection_threads",
-        "orchestration_v2_projection_subagents",
-        "orchestration_v2_projection_provider_threads",
-        "orchestration_v2_projection_provider_sessions",
-        "orchestration_v2_projection_messages",
-        "projection_thread_messages",
-        "projection_thread_sessions",
-        "provider_session_runtime",
-        "projection_turns",
-        "orchestration_v2_projection_runs",
-    ];
-    const CORE_TABLES: [&str; 5] = [
-        "projection_projects",
-        "projection_threads",
-        "orchestration_v2_projection_threads",
-        "projection_thread_messages",
-        "orchestration_v2_projection_messages",
-    ];
-    const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
-
-    fn sql_failed<E>(_: E) -> Rejection {
-        invalid()
-    }
-
-    pub(super) fn sqlite_uri(path: &Path, immutable: bool) -> Result<String, Rejection> {
-        let raw = path.to_str().ok_or_else(invalid)?;
-        let mut encoded = String::with_capacity(raw.len() + 32);
-        encoded.push_str("file:");
-        #[cfg(windows)]
-        let raw_owned = raw.replace('\\', "/");
-        #[cfg(windows)]
-        let raw = {
-            if !raw_owned.starts_with('/') {
-                encoded.push('/');
-            }
-            raw_owned.as_str()
-        };
-        for ch in raw.chars() {
-            match ch {
-                '%' => encoded.push_str("%25"),
-                '?' => encoded.push_str("%3F"),
-                '#' => encoded.push_str("%23"),
-                c => encoded.push(c),
-            }
-        }
-        if immutable {
-            encoded.push_str("?mode=ro&immutable=1");
-        } else {
-            encoded.push_str("?mode=ro");
-        }
-        Ok(encoded)
-    }
-
-    /// Private `0o700` temp directory under `state_dir` for crashed WAL without `-shm` (<= 64 MiB).
-    struct PrivateWalCopy {
-        dir: PathBuf,
-        db_path: PathBuf,
-    }
-
-    impl PrivateWalCopy {
-        fn new(
-            dir: &Dir,
-            db_name: &str,
-            db_file: &mut fs::File,
-            state_dir: &Path,
-        ) -> Result<Self, Rejection> {
-            let wal_name = format!("{db_name}-wal");
-            let mut wal_file = dir.open_file(&wal_name)?;
-            let db_len = db_file.metadata().map_err(|_| invalid())?.len();
-            let wal_len = wal_file.metadata().map_err(|_| invalid())?.len();
-            if db_len.saturating_add(wal_len) > MAX_SNAPSHOT_DB_BYTES {
-                return Err(invalid());
-            }
-            let temp_dir = state_dir.join(format!(".import-wal-{}", uuid::Uuid::now_v7()));
-            fs::create_dir(&temp_dir).map_err(|_| unsupported())?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(&temp_dir, fs::Permissions::from_mode(0o700));
-            }
-            let db_dest = temp_dir.join("copy.sqlite");
-            let wal_dest = temp_dir.join("copy.sqlite-wal");
-            let copy = Self {
-                dir: temp_dir,
-                db_path: db_dest.clone(),
-            };
-            let copied_db = copy_bounded_private(db_file, &db_dest, MAX_SNAPSHOT_DB_BYTES)?;
-            let remaining = MAX_SNAPSHOT_DB_BYTES.saturating_sub(copied_db);
-            let _ = copy_bounded_private(&mut wal_file, &wal_dest, remaining)?;
-            if !same_file(db_file, &dir.path.join(db_name))
-                || !same_file(&wal_file, &dir.path.join(&wal_name))
-            {
-                return Err(invalid());
-            }
-            Ok(copy)
-        }
-    }
-
-    impl Drop for PrivateWalCopy {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.dir);
-        }
-    }
-
-    fn copy_bounded_private(
-        src: &mut fs::File,
-        dest: &Path,
-        max_bytes: u64,
-    ) -> Result<u64, Rejection> {
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        let mut out = options.open(dest).map_err(|_| unsupported())?;
-        src.seek(SeekFrom::Start(0)).map_err(|_| invalid())?;
-        let copied =
-            std::io::copy(&mut Read::take(src, max_bytes + 1), &mut out).map_err(|_| invalid())?;
-        if copied > max_bytes {
-            return Err(invalid());
-        }
-        out.flush().map_err(|_| unsupported())?;
-        Ok(copied)
-    }
-
-    struct OpenedSqlite {
-        conn: Connection,
-        _shm_guard: Option<fs::File>,
-        _copy: Option<PrivateWalCopy>,
-        file: fs::File,
-        db_path: PathBuf,
-        dir: Dir,
-    }
-
-    impl OpenedSqlite {
-        fn verify_unchanged(&self) -> Result<(), Rejection> {
-            if self._copy.is_none() && !same_file(&self.file, &self.db_path) {
-                return Err(invalid());
-            }
-            Ok(())
-        }
-    }
-
-    fn header_of(file: &mut fs::File) -> Result<[u8; 100], Rejection> {
-        let mut header = [0u8; 100];
-        file.seek(SeekFrom::Start(0))
-            .and_then(|_| file.read_exact(&mut header))
-            .map_err(|_| invalid())?;
-        Ok(header)
-    }
-
-    /// Live-safe read-only SQLite opener: never writes or creates sidecars in the source directory.
-    fn open_sqlite_readonly(
-        root: &Path,
-        is_dir: bool,
-        state_dir: &Path,
-    ) -> Result<OpenedSqlite, Rejection> {
-        let (dir, db_name) = if is_dir {
-            (Dir::open(root)?, T3_DB)
-        } else {
-            let (parent, name) = split(root)?;
-            (Dir::open(parent)?, name)
-        };
-        let db_path = dir.path.join(db_name);
-        let mut file = dir.open_file(db_name)?;
-        let header = header_of(&mut file)?;
-        if &header[..16] != SQLITE_MAGIC {
-            return Err(invalid());
-        }
-        if !same_file(&file, &db_path) {
-            return Err(invalid());
-        }
-
-        let shm_name = format!("{db_name}-shm");
-        let wal_name = format!("{db_name}-wal");
-        let journal_name = format!("{db_name}-journal");
-        let shm_stat = dir.stat(&shm_name);
-        let wal_stat = dir.stat(&wal_name);
-        let journal_stat = dir.stat(&journal_name);
-        if let Some((kind, _)) = journal_stat
-            && kind != Entry::File
-        {
-            return Err(invalid());
-        }
-
-        enum OpenMode {
-            DirectRo,
-            DirectImmutable,
-            CrashedWalCopy,
-        }
-
-        let mut shm_guard: Option<fs::File> = None;
-        let mode = match (header[18], header[19]) {
-            (1, 1) => OpenMode::DirectRo,
-            (2, 2) => {
-                if let Some((kind, _)) = wal_stat
-                    && kind != Entry::File
-                {
-                    return Err(invalid());
-                }
-                if shm_stat.is_some_and(|(kind, _)| kind == Entry::File) {
-                    match dir.open_file_ro(&shm_name)? {
-                        Some(shm_file) => {
-                            if let Some((kind, _)) = dir.stat(&wal_name)
-                                && kind != Entry::File
-                            {
-                                return Err(invalid());
-                            }
-                            shm_guard = Some(shm_file);
-                            OpenMode::DirectRo
-                        }
-                        None => match dir.stat(&wal_name) {
-                            None | Some((Entry::File, 0)) => OpenMode::DirectImmutable,
-                            Some((Entry::File, _)) => OpenMode::CrashedWalCopy,
-                            Some(_) => return Err(invalid()),
-                        },
-                    }
-                } else if shm_stat.is_some() {
-                    return Err(invalid());
-                } else {
-                    match wal_stat {
-                        None | Some((Entry::File, 0)) => OpenMode::DirectImmutable,
-                        Some((Entry::File, _)) => OpenMode::CrashedWalCopy,
-                        Some(_) => return Err(invalid()),
-                    }
-                }
-            }
-            _ => return Err(invalid()),
-        };
-
-        let copy = match mode {
-            OpenMode::CrashedWalCopy => {
-                Some(PrivateWalCopy::new(&dir, db_name, &mut file, state_dir)?)
-            }
-            OpenMode::DirectRo | OpenMode::DirectImmutable => None,
-        };
-
-        #[cfg(any(test, feature = "test-support"))]
-        super::super::source::hooks::before_open();
-
-        let open_immutable = |db_path: &Path| -> Result<Connection, Rejection> {
-            let uri = sqlite_uri(db_path, true)?;
-            let conn = Connection::open_with_flags(
-                uri,
-                OpenFlags::SQLITE_OPEN_READ_ONLY
-                    | OpenFlags::SQLITE_OPEN_URI
-                    | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-            )
-            .map_err(sql_failed)?;
-            conn.pragma_update(None, "query_only", true)
-                .map_err(sql_failed)?;
-            Ok(conn)
-        };
-
-        let conn = match mode {
-            OpenMode::DirectRo => {
-                #[cfg(any(test, feature = "test-support"))]
-                super::super::source::hooks::record_opened_path(&db_path);
-                let uri = sqlite_uri(&db_path, false)?;
-                let conn = Connection::open_with_flags(
-                    uri,
-                    OpenFlags::SQLITE_OPEN_READ_ONLY
-                        | OpenFlags::SQLITE_OPEN_URI
-                        | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-                )
-                .map_err(sql_failed)?;
-                if !same_file(&file, &db_path) {
-                    return Err(invalid());
-                }
-                conn.busy_timeout(Duration::from_millis(5000))
-                    .map_err(sql_failed)?;
-                conn.pragma_update(None, "query_only", true)
-                    .map_err(sql_failed)?;
-                if shm_guard.is_some() {
-                    match conn.query_row("PRAGMA schema_version", [], |row| row.get::<_, i64>(0)) {
-                        Ok(_) => conn,
-                        Err(err) => {
-                            drop(conn);
-                            shm_guard = None;
-                            if dir.stat(&shm_name).is_none()
-                                && matches!(dir.stat(&wal_name), None | Some((Entry::File, 0)))
-                            {
-                                open_immutable(&db_path)?
-                            } else {
-                                return Err(sql_failed(err));
-                            }
-                        }
-                    }
-                } else {
-                    conn
-                }
-            }
-            OpenMode::DirectImmutable => {
-                #[cfg(any(test, feature = "test-support"))]
-                super::super::source::hooks::record_opened_path(&db_path);
-                open_immutable(&db_path)?
-            }
-            OpenMode::CrashedWalCopy => {
-                let target = &copy.as_ref().ok_or_else(invalid)?.db_path;
-                let conn = Connection::open_with_flags(
-                    target,
-                    OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-                )
-                .map_err(sql_failed)?;
-                // Trigger WAL recovery inside our private temp dir before locking down query_only.
-                let _: i64 = conn
-                    .query_row("PRAGMA schema_version", [], |row| row.get(0))
-                    .map_err(sql_failed)?;
-                conn.pragma_update(None, "query_only", true)
-                    .map_err(sql_failed)?;
-                conn
-            }
-        };
-
-        let opened = OpenedSqlite {
-            conn,
-            _shm_guard: shm_guard,
-            _copy: copy,
-            file,
-            db_path,
-            dir,
-        };
-        opened.verify_unchanged()?;
-        Ok(opened)
-    }
-
-    pub(super) fn scan(
-        root: &Path,
-        is_dir: bool,
-        state_dir: &Path,
-    ) -> Result<(MigrationPlan, String), Rejection> {
-        let opened = open_sqlite_readonly(root, is_dir, state_dir)?;
-        let (mut plan, version) = read_preview(&opened.conn)?;
-        opened.verify_unchanged()?;
-
-        if is_dir {
-            for config in ["settings.json", "mcp.json"] {
-                if opened
-                    .dir
-                    .stat(config)
-                    .is_some_and(|(kind, _)| kind == Entry::File)
-                {
-                    let file = opened.dir.open_file(config)?;
-                    if let Loaded::Bytes(bytes) = load_bounded(file, MAX_RECORD_BYTES)? {
-                        extract_t3_config(&bytes, config == "settings.json", &mut plan);
-                    }
-                }
-            }
-        }
-        Ok((plan, version))
-    }
-
-    fn extract_t3_config(bytes: &[u8], is_settings: bool, plan: &mut MigrationPlan) {
-        let Ok(value) = serde_json::from_slice::<Value>(bytes) else {
-            return;
-        };
-        for map in [
-            value.get("mcpServers"),
-            value.get("mcp").and_then(|m| m.get("servers")),
-            value.get("mcp.servers"),
-            value.get("servers"),
-        ] {
-            if let Some(servers) = map.and_then(Value::as_object) {
-                for (name, def) in servers {
-                    if let Some(server) = parse_mcp_server(format!("mcp:{name}"), name.clone(), def)
-                    {
-                        push_mcp_server(&mut plan.mcp_servers, server);
-                    }
-                }
-            }
-        }
-        if is_settings {
-            let mut prefs = plan.preferences.clone().unwrap_or_default();
-            if let Some(sel) = value
-                .get("defaultModelSelection")
-                .and_then(Value::as_object)
-            {
-                if prefs.default_provider.is_none() {
-                    prefs.default_provider = non_empty_str(sel.get("instanceId"))
-                        .or_else(|| non_empty_str(sel.get("provider")))
-                        .map(str::to_owned);
-                }
-                if prefs.default_model.is_none() {
-                    prefs.default_model = non_empty_str(sel.get("model")).map(str::to_owned);
-                }
-                if prefs.default_effort.is_none() {
-                    let options = sel.get("options").and_then(Value::as_object);
-                    prefs.default_effort = options
-                        .and_then(|o| {
-                            non_empty_str(o.get("reasoningEffort"))
-                                .or_else(|| non_empty_str(o.get("effort")))
-                        })
-                        .or_else(|| non_empty_str(sel.get("effort")))
-                        .map(str::to_owned);
-                }
-            }
-            if prefs.default_provider.is_none() {
-                prefs.default_provider =
-                    non_empty_str(value.get("defaultProvider")).map(str::to_owned);
-            }
-            if prefs.default_model.is_none() {
-                prefs.default_model = non_empty_str(value.get("defaultModel")).map(str::to_owned);
-            }
-            if prefs.default_effort.is_none() {
-                prefs.default_effort = non_empty_str(value.get("defaultEffort")).map(str::to_owned);
-            }
-            if !prefs.is_empty() {
-                plan.preferences = Some(prefs);
-            }
-        }
-    }
-
-    struct Schema(HashMap<&'static str, HashSet<String>>);
-
-    impl Schema {
-        fn load(sql: &Connection) -> Result<Self, Rejection> {
-            let mut tables = HashMap::new();
-            for table in TABLES {
-                let exists: bool = sql
-                    .query_row(
-                        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
-                        [table],
-                        |row| row.get(0),
-                    )
-                    .map_err(sql_failed)?;
-                if !exists {
-                    continue;
-                }
-                let mut stmt = sql
-                    .prepare(&format!("PRAGMA table_info(\"{table}\")"))
-                    .map_err(sql_failed)?;
-                let columns = stmt
-                    .query_map([], |row| row.get::<_, String>(1))
-                    .and_then(|rows| rows.collect::<Result<HashSet<_>, _>>())
-                    .map_err(sql_failed)?;
-                tables.insert(table, columns);
-            }
-            Ok(Self(tables))
-        }
-
-        fn has_table(&self, table: &str) -> bool {
-            self.0.contains_key(table)
-        }
-
-        fn has(&self, table: &str, column: &str) -> bool {
-            self.0
-                .get(table)
-                .is_some_and(|columns| columns.contains(column))
-        }
-
-        fn text(&self, table: &str, column: &str) -> String {
-            if self.has(table, column) {
-                format!("CAST(\"{column}\" AS TEXT)")
-            } else {
-                "NULL".into()
-            }
-        }
-    }
-
-    fn version(sql: &Connection, schema: &Schema) -> Result<String, Rejection> {
-        let user_version: i64 = sql
-            .query_row("PRAGMA user_version", [], |row| row.get(0))
-            .map_err(sql_failed)?;
-        let mut tables: Vec<&str> = schema.0.keys().copied().collect();
-        tables.sort_unstable();
-        Ok(format!("t3_code.v{user_version}:{}", tables.join(",")))
-    }
-
-    fn read_preview(conn: &Connection) -> Result<(MigrationPlan, String), Rejection> {
-        let tx =
-            Transaction::new_unchecked(conn, TransactionBehavior::Deferred).map_err(sql_failed)?;
-        let schema = Schema::load(&tx)?;
-        if !CORE_TABLES.iter().any(|t| schema.has_table(t)) {
-            return Err(invalid());
-        }
-        let ver = version(&tx, &schema)?;
-        let raw_projects = read_projects(&tx, &schema)?;
-        let (projects, project_remap, project_source_aliases) = collapse_t3_projects(raw_projects);
-        let threads = read_threads(&tx, &schema, &project_remap)?;
-        let plan = MigrationPlan {
-            flavor: SourceKind::T3Code,
-            projects,
-            threads,
-            mcp_servers: Vec::new(),
-            preferences: None,
-            item_meta: BTreeMap::new(),
-            project_source_aliases,
-        };
-        Ok((plan, ver))
-    }
-
-    fn extract_model_from_selection(raw: Option<&str>) -> (Option<String>, Option<String>) {
-        let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
-            return (None, None);
-        };
-        if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(raw) {
-            let provider = non_empty_str(obj.get("instanceId"))
-                .or_else(|| non_empty_str(obj.get("provider")))
-                .map(str::to_owned);
-            let model = non_empty_str(obj.get("model")).map(str::to_owned);
-            return (provider, model);
-        }
-        (None, Some(raw.to_owned()))
-    }
-
-    fn read_projects(
-        sql: &Connection,
-        schema: &Schema,
-    ) -> Result<Vec<MigrationProject>, Rejection> {
-        const TABLE: &str = "projection_projects";
-        if !schema.has(TABLE, "project_id") {
-            return Ok(Vec::new());
-        }
-        let mut filters = vec!["project_id IS NOT NULL".to_owned()];
-        if schema.has(TABLE, "deleted_at") {
-            filters.push("(deleted_at IS NULL OR trim(CAST(deleted_at AS TEXT)) = '')".into());
-        }
-        if schema.has(TABLE, "archived_at") {
-            filters.push("(archived_at IS NULL OR trim(CAST(archived_at AS TEXT)) = '')".into());
-        }
-        let model_col = if schema.has(TABLE, "default_model_selection_json") {
-            schema.text(TABLE, "default_model_selection_json")
-        } else {
-            schema.text(TABLE, "default_model")
-        };
-        let title_col = schema.text(TABLE, "title");
-        let name_col = schema.text(TABLE, "name");
-        let order = if schema.has(TABLE, "title") {
-            "title ASC, project_id ASC"
-        } else if schema.has(TABLE, "name") {
-            "name ASC, project_id ASC"
-        } else {
-            "project_id ASC"
-        };
-        let query = format!(
-            "SELECT CAST(project_id AS TEXT), {title_col}, {name_col}, {ws}, {model_col}, {updated}, {created}
-             FROM \"{TABLE}\" WHERE {where_clause} ORDER BY {order} LIMIT {MAX_IMPORT_ITEMS}",
-            ws = schema.text(TABLE, "workspace_root"),
-            updated = schema.text(TABLE, "updated_at"),
-            created = schema.text(TABLE, "created_at"),
-            where_clause = filters.join(" AND "),
-        );
-        let mut stmt = sql.prepare(&query).map_err(sql_failed)?;
-        let rows = stmt
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, Option<String>>(1)?,
-                    row.get::<_, Option<String>>(2)?,
-                    row.get::<_, Option<String>>(3)?,
-                    row.get::<_, Option<String>>(4)?,
-                    row.get::<_, Option<String>>(5)?,
-                    row.get::<_, Option<String>>(6)?,
-                ))
-            })
-            .map_err(sql_failed)?;
-        let mut out = Vec::new();
-        for row in rows {
-            let (project_id, title_raw, name_raw, ws, model_raw, updated_at, created_at) =
-                row.map_err(sql_failed)?;
-            let workspace_root = ws.as_deref().and_then(canonical_or_trimmed_cwd);
-            let usable = |raw: Option<&str>| {
-                let trimmed = raw?.trim();
-                if trimmed.is_empty() {
-                    return None;
-                }
-                let clean = clip_clean(&scrub_title(trimmed), MAX_TITLE_BYTES);
-                (!clean.is_empty()
-                    && !akort_host_fs::discovery::is_raw_project_key_title(
-                        &clean,
-                        Some(&project_id),
-                    ))
-                .then_some(clean)
-            };
-            let title = usable(title_raw.as_deref())
-                .or_else(|| usable(name_raw.as_deref()))
-                .or_else(|| {
-                    workspace_root
-                        .as_deref()
-                        .and_then(akort_host_fs::worktree::workspace_basename)
-                        .map(str::to_owned)
-                })
-                .unwrap_or_else(|| UNTITLED_PROJECT_TITLE.to_owned());
-            let (_, default_model) = extract_model_from_selection(model_raw.as_deref());
-            out.push(MigrationProject {
-                source_path: format!("project:{project_id}"),
-                project_key: project_id,
-                title,
-                workspace_root,
-                default_model,
-                updated_at: updated_at.or(created_at),
-            });
-        }
-        Ok(out)
-    }
-
-    fn count_thread_messages(
-        sql: &Connection,
-        schema: &Schema,
-        thread_id: &str,
-    ) -> Result<u32, Rejection> {
-        // Query `WHERE thread_id = ?1` directly (no CAST) so SQLite uses the thread_id index.
-        for (table, stream_col) in [
-            ("orchestration_v2_projection_messages", "streaming"),
-            ("projection_thread_messages", "is_streaming"),
-        ] {
-            if !schema.has(table, "thread_id") {
-                continue;
-            }
-            let count: i64 = sql
-                .query_row(
-                    &format!("SELECT COUNT(*) FROM \"{table}\" WHERE thread_id = ?1"),
-                    [thread_id],
-                    |row| row.get(0),
-                )
-                .map_err(sql_failed)?;
-            if count <= 0 {
-                continue;
-            }
-            if schema.has(table, "role") {
-                let stream_filter = if schema.has(table, stream_col) {
-                    format!(" AND COALESCE(\"{stream_col}\", 0) = 0")
-                } else {
-                    String::new()
-                };
-                let has_visible: bool = sql
-                    .query_row(
-                        &format!(
-                            "SELECT EXISTS(SELECT 1 FROM \"{table}\" WHERE thread_id = ?1 AND lower(role) IN ('user', 'assistant'){stream_filter} LIMIT 1)"
-                        ),
-                        [thread_id],
-                        |row| row.get(0),
-                    )
-                    .map_err(sql_failed)?;
-                if !has_visible {
-                    continue;
-                }
-            }
-            return Ok(u32::try_from(count).unwrap_or(u32::MAX));
-        }
-        Ok(0)
-    }
-
-    #[derive(Default)]
-    struct ResolvedProvider {
-        provider: Option<String>,
-        model: Option<String>,
-        native_session_id: Option<String>,
-    }
-
-    fn resolve_provider_info(
-        sql: &Connection,
-        schema: &Schema,
-        thread_id: &str,
-        active_provider_thread_id: Option<&str>,
-    ) -> Result<ResolvedProvider, Rejection> {
-        let mut info = ResolvedProvider::default();
-
-        if let Some(pt_id) = active_provider_thread_id
-            && !pt_id.is_empty()
-            && schema.has(
-                "orchestration_v2_projection_provider_threads",
-                "provider_thread_id",
-            )
-        {
-            const T: &str = "orchestration_v2_projection_provider_threads";
-            let query = format!(
-                "SELECT {driver}, {inst}, {prov}, {payload}
-                 FROM \"{T}\" WHERE provider_thread_id = ?1 LIMIT 1",
-                driver = schema.text(T, "driver"),
-                inst = schema.text(T, "provider_instance_id"),
-                prov = schema.text(T, "provider"),
-                payload = schema.text(T, "payload_json"),
-            );
-            if let Some((driver, inst, prov, payload)) = sql
-                .query_row(&query, [pt_id], |row| {
-                    Ok((
-                        row.get::<_, Option<String>>(0)?,
-                        row.get::<_, Option<String>>(1)?,
-                        row.get::<_, Option<String>>(2)?,
-                        row.get::<_, Option<String>>(3)?,
-                    ))
-                })
-                .optional()
-                .map_err(sql_failed)?
-            {
-                info.provider = driver.or(prov).or(inst).filter(|s| !s.trim().is_empty());
-                if let Some(payload) = payload
-                    && let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(&payload)
-                {
-                    info.native_session_id = obj
-                        .get("nativeThreadRef")
-                        .and_then(|r| non_empty_str(r.get("nativeId")))
-                        .or_else(|| non_empty_str(obj.get("nativeSessionId")))
-                        .map(str::to_owned);
-                    if info.model.is_none() {
-                        info.model = non_empty_str(obj.get("model")).map(str::to_owned);
-                    }
-                }
-            }
-        }
-
-        if (info.provider.is_none() || info.model.is_none() || info.native_session_id.is_none())
-            && schema.has("orchestration_v2_projection_provider_sessions", "thread_id")
-        {
-            const T: &str = "orchestration_v2_projection_provider_sessions";
-            let order = if schema.has(T, "updated_at") {
-                "ORDER BY updated_at DESC"
-            } else {
-                ""
-            };
-            let query = format!(
-                "SELECT {prov}, {model}, {payload}
-                 FROM \"{T}\" WHERE thread_id = ?1 {order} LIMIT 1",
-                prov = schema.text(T, "provider"),
-                model = schema.text(T, "model"),
-                payload = schema.text(T, "payload_json"),
-            );
-            if let Some((prov, model, payload)) = sql
-                .query_row(&query, [thread_id], |row| {
-                    Ok((
-                        row.get::<_, Option<String>>(0)?,
-                        row.get::<_, Option<String>>(1)?,
-                        row.get::<_, Option<String>>(2)?,
-                    ))
-                })
-                .optional()
-                .map_err(sql_failed)?
-            {
-                if info.provider.is_none() {
-                    info.provider = prov.filter(|s| !s.trim().is_empty());
-                }
-                if info.model.is_none() {
-                    info.model = model.filter(|s| !s.trim().is_empty());
-                }
-                if info.native_session_id.is_none()
-                    && let Some(payload) = payload
-                    && let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(&payload)
-                {
-                    info.native_session_id = non_empty_str(obj.get("nativeSessionId"))
-                        .or_else(|| non_empty_str(obj.get("resume")))
-                        .map(str::to_owned);
-                }
-            }
-        }
-
-        if (info.provider.is_none() || info.native_session_id.is_none())
-            && schema.has("projection_thread_sessions", "thread_id")
-        {
-            const T: &str = "projection_thread_sessions";
-            let query = format!(
-                "SELECT {prov}, {sid}, {ptid} FROM \"{T}\" WHERE thread_id = ?1 LIMIT 1",
-                prov = schema.text(T, "provider_name"),
-                sid = schema.text(T, "provider_session_id"),
-                ptid = schema.text(T, "provider_thread_id"),
-            );
-            if let Some((prov, sid, ptid)) = sql
-                .query_row(&query, [thread_id], |row| {
-                    Ok((
-                        row.get::<_, Option<String>>(0)?,
-                        row.get::<_, Option<String>>(1)?,
-                        row.get::<_, Option<String>>(2)?,
-                    ))
-                })
-                .optional()
-                .map_err(sql_failed)?
-            {
-                if info.provider.is_none() {
-                    info.provider = prov.filter(|s| !s.trim().is_empty());
-                }
-                if info.native_session_id.is_none() {
-                    info.native_session_id = sid
-                        .filter(|s| !s.trim().is_empty())
-                        .or_else(|| ptid.filter(|s| !s.trim().is_empty()));
-                }
-            }
-        }
-
-        if (info.provider.is_none() || info.native_session_id.is_none())
-            && schema.has("provider_session_runtime", "thread_id")
-        {
-            const T: &str = "provider_session_runtime";
-            let query = format!(
-                "SELECT {prov}, {cursor} FROM \"{T}\" WHERE thread_id = ?1 LIMIT 1",
-                prov = schema.text(T, "provider_name"),
-                cursor = schema.text(T, "resume_cursor_json"),
-            );
-            if let Some((prov, cursor)) = sql
-                .query_row(&query, [thread_id], |row| {
-                    Ok((
-                        row.get::<_, Option<String>>(0)?,
-                        row.get::<_, Option<String>>(1)?,
-                    ))
-                })
-                .optional()
-                .map_err(sql_failed)?
-            {
-                if info.provider.is_none() {
-                    info.provider = prov.filter(|s| !s.trim().is_empty());
-                }
-                if info.native_session_id.is_none()
-                    && let Some(cursor) = cursor
-                    && let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(&cursor)
-                {
-                    info.native_session_id = non_empty_str(obj.get("resume"))
-                        .or_else(|| non_empty_str(obj.get("sessionId")))
-                        .or_else(|| non_empty_str(obj.get("threadId")))
-                        .map(str::to_owned);
-                }
-            }
-        }
-
-        Ok(info)
-    }
-
-    fn read_threads(
-        sql: &Connection,
-        schema: &Schema,
-        project_remap: &HashMap<String, CollapsedT3Project>,
-    ) -> Result<Vec<MigrationThread>, Rejection> {
-        let mut out = Vec::new();
-        let mut seen = HashSet::new();
-
-        if schema.has("orchestration_v2_projection_threads", "thread_id") {
-            const T: &str = "orchestration_v2_projection_threads";
-            let mut filters = vec!["thread_id IS NOT NULL".to_owned()];
-            if schema.has(T, "deleted_at") {
-                filters.push("(deleted_at IS NULL OR trim(CAST(deleted_at AS TEXT)) = '')".into());
-            }
-            if schema.has(T, "archived_at") {
-                filters
-                    .push("(archived_at IS NULL OR trim(CAST(archived_at AS TEXT)) = '')".into());
-            }
-            if schema.has(T, "payload_json") {
-                filters.push(
-                    "(payload_json IS NULL OR NOT json_valid(payload_json) OR json_extract(payload_json, '$.lineage.parentThreadId') IS NULL)".into(),
-                );
-            }
-            if schema.has("orchestration_v2_projection_subagents", "child_thread_id") {
-                filters.push(
-                    "NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_subagents s WHERE s.child_thread_id = orchestration_v2_projection_threads.thread_id)".into(),
-                );
-            }
-            let order = if schema.has(T, "updated_at") {
-                "updated_at DESC, thread_id ASC"
-            } else {
-                "thread_id ASC"
-            };
-            let query = format!(
-                "SELECT CAST(thread_id AS TEXT), {proj}, {title}, {prov}, {apt}, {created}, {updated}, {payload}
-                 FROM \"{T}\" WHERE {where_clause} ORDER BY {order} LIMIT {limit}",
-                proj = schema.text(T, "project_id"),
-                title = schema.text(T, "title"),
-                prov = schema.text(T, "default_provider"),
-                apt = schema.text(T, "active_provider_thread_id"),
-                created = schema.text(T, "created_at"),
-                updated = schema.text(T, "updated_at"),
-                payload = schema.text(T, "payload_json"),
-                where_clause = filters.join(" AND "),
-                limit = MAX_IMPORT_THREADS * 4,
-            );
-            let mut stmt = sql.prepare(&query).map_err(sql_failed)?;
-            let mut rows = stmt.query([]).map_err(sql_failed)?;
-            while let Some(row) = rows.next().map_err(sql_failed)? {
-                if out.len() >= MAX_IMPORT_THREADS {
-                    break;
-                }
-                let thread_id: String = row.get(0).map_err(sql_failed)?;
-                if !seen.insert(thread_id.clone()) {
-                    continue;
-                }
-                let message_count = count_thread_messages(sql, schema, &thread_id)?;
-                if message_count == 0 {
-                    continue;
-                }
-                let project_id: Option<String> = row.get(1).map_err(sql_failed)?;
-                let title: Option<String> = row.get(2).map_err(sql_failed)?;
-                let default_provider: Option<String> = row.get(3).map_err(sql_failed)?;
-                let active_pt_id: Option<String> = row.get(4).map_err(sql_failed)?;
-                let created_at: Option<String> = row.get(5).map_err(sql_failed)?;
-                let updated_at: Option<String> = row.get(6).map_err(sql_failed)?;
-                let payload_json: Option<String> = row.get(7).map_err(sql_failed)?;
-
-                let mut resolved =
-                    resolve_provider_info(sql, schema, &thread_id, active_pt_id.as_deref())?;
-                if let Some(payload) = payload_json.as_deref()
-                    && let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(payload)
-                {
-                    if resolved.model.is_none() {
-                        resolved.model = obj
-                            .get("modelSelection")
-                            .and_then(|s| non_empty_str(s.get("model")))
-                            .or_else(|| non_empty_str(obj.get("model")))
-                            .map(str::to_owned);
-                    }
-                    if resolved.provider.is_none() {
-                        resolved.provider = obj
-                            .get("modelSelection")
-                            .and_then(|s| {
-                                non_empty_str(s.get("instanceId"))
-                                    .or_else(|| non_empty_str(s.get("provider")))
-                            })
-                            .map(str::to_owned);
-                    }
-                }
-                if resolved.provider.is_none() {
-                    resolved.provider = default_provider.filter(|s| !s.trim().is_empty());
-                }
-                let (project_key, workspace_root, default_model, dropped_ws) =
-                    resolve_t3_thread_project(project_id, project_remap);
-                if resolved.model.is_none() {
-                    resolved.model = default_model;
-                }
-                let title = title
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(|s| clip_clean(&scrub_title(s), MAX_TITLE_BYTES))
-                    .unwrap_or_else(|| thread_id.clone());
-                let mut detail = thread_detail(
-                    resolved.provider.as_deref(),
-                    resolved.model.as_deref(),
-                    message_count,
-                );
-                if let Some(ws) = dropped_ws.as_deref() {
-                    append_workspace_provenance(&mut detail, ws);
-                }
-                out.push(MigrationThread {
-                    source_path: format!("thread:{thread_id}"),
-                    thread_id,
-                    title,
-                    project_key,
-                    workspace_root,
-                    provider: resolved.provider,
-                    model: resolved.model,
-                    native_session_id: resolved.native_session_id,
-                    message_count,
-                    created_at,
-                    updated_at,
-                    archived: false,
-                    detail,
-                });
-            }
-        }
-
-        if out.len() < MAX_IMPORT_THREADS && schema.has("projection_threads", "thread_id") {
-            const T: &str = "projection_threads";
-            let mut filters = vec!["thread_id IS NOT NULL".to_owned()];
-            if schema.has(T, "deleted_at") {
-                filters.push("(deleted_at IS NULL OR trim(CAST(deleted_at AS TEXT)) = '')".into());
-            }
-            if schema.has(T, "archived_at") {
-                filters
-                    .push("(archived_at IS NULL OR trim(CAST(archived_at AS TEXT)) = '')".into());
-            }
-            let model_col = if schema.has(T, "model_selection_json") {
-                schema.text(T, "model_selection_json")
-            } else {
-                schema.text(T, "model")
-            };
-            let order = if schema.has(T, "updated_at") {
-                "updated_at DESC, thread_id ASC"
-            } else {
-                "thread_id ASC"
-            };
-            let query = format!(
-                "SELECT CAST(thread_id AS TEXT), {proj}, {title}, {model_col}, {created}, {updated}
-                 FROM \"{T}\" WHERE {where_clause} ORDER BY {order} LIMIT {limit}",
-                proj = schema.text(T, "project_id"),
-                title = schema.text(T, "title"),
-                created = schema.text(T, "created_at"),
-                updated = schema.text(T, "updated_at"),
-                where_clause = filters.join(" AND "),
-                limit = MAX_IMPORT_THREADS * 4,
-            );
-            let mut stmt = sql.prepare(&query).map_err(sql_failed)?;
-            let mut rows = stmt.query([]).map_err(sql_failed)?;
-            while let Some(row) = rows.next().map_err(sql_failed)? {
-                if out.len() >= MAX_IMPORT_THREADS {
-                    break;
-                }
-                let thread_id: String = row.get(0).map_err(sql_failed)?;
-                if !seen.insert(thread_id.clone()) {
-                    continue;
-                }
-                let message_count = count_thread_messages(sql, schema, &thread_id)?;
-                if message_count == 0 {
-                    continue;
-                }
-                let project_id: Option<String> = row.get(1).map_err(sql_failed)?;
-                let title: Option<String> = row.get(2).map_err(sql_failed)?;
-                let model_raw: Option<String> = row.get(3).map_err(sql_failed)?;
-                let created_at: Option<String> = row.get(4).map_err(sql_failed)?;
-                let updated_at: Option<String> = row.get(5).map_err(sql_failed)?;
-
-                let mut resolved = resolve_provider_info(sql, schema, &thread_id, None)?;
-                let (sel_prov, sel_model) = extract_model_from_selection(model_raw.as_deref());
-                if resolved.provider.is_none() {
-                    resolved.provider = sel_prov;
-                }
-                if resolved.model.is_none() {
-                    resolved.model = sel_model;
-                }
-                let (project_key, workspace_root, default_model, dropped_ws) =
-                    resolve_t3_thread_project(project_id, project_remap);
-                if resolved.model.is_none() {
-                    resolved.model = default_model;
-                }
-                let title = title
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(|s| clip_clean(&scrub_title(s), MAX_TITLE_BYTES))
-                    .unwrap_or_else(|| thread_id.clone());
-                let mut detail = thread_detail(
-                    resolved.provider.as_deref(),
-                    resolved.model.as_deref(),
-                    message_count,
-                );
-                if let Some(ws) = dropped_ws.as_deref() {
-                    append_workspace_provenance(&mut detail, ws);
-                }
-                out.push(MigrationThread {
-                    source_path: format!("thread:{thread_id}"),
-                    thread_id,
-                    title,
-                    project_key,
-                    workspace_root,
-                    provider: resolved.provider,
-                    model: resolved.model,
-                    native_session_id: resolved.native_session_id,
-                    message_count,
-                    created_at,
-                    updated_at,
-                    archived: false,
-                    detail,
-                });
-            }
-        }
-
-        // Message-only schema fallback when neither threads projection table exists.
-        if !schema.has_table("orchestration_v2_projection_threads")
-            && !schema.has_table("projection_threads")
-        {
-            for table in [
-                "orchestration_v2_projection_messages",
-                "projection_thread_messages",
-            ] {
-                if !schema.has(table, "thread_id") || out.len() >= MAX_IMPORT_THREADS {
-                    continue;
-                }
-                let query = format!(
-                    "SELECT DISTINCT CAST(thread_id AS TEXT) FROM \"{table}\"
-                     WHERE thread_id IS NOT NULL ORDER BY thread_id ASC LIMIT {MAX_IMPORT_THREADS}"
-                );
-                let mut stmt = sql.prepare(&query).map_err(sql_failed)?;
-                let mut rows = stmt.query([]).map_err(sql_failed)?;
-                while let Some(row) = rows.next().map_err(sql_failed)? {
-                    if out.len() >= MAX_IMPORT_THREADS {
-                        break;
-                    }
-                    let thread_id: String = row.get(0).map_err(sql_failed)?;
-                    if !seen.insert(thread_id.clone()) {
-                        continue;
-                    }
-                    let message_count = count_thread_messages(sql, schema, &thread_id)?;
-                    if message_count == 0 {
-                        continue;
-                    }
-                    out.push(MigrationThread {
-                        source_path: format!("thread:{thread_id}"),
-                        title: thread_id.clone(),
-                        thread_id,
-                        project_key: None,
-                        workspace_root: None,
-                        provider: None,
-                        model: None,
-                        native_session_id: None,
-                        message_count,
-                        created_at: None,
-                        updated_at: None,
-                        archived: false,
-                        detail: thread_detail(None, None, message_count),
-                    });
-                }
-            }
-        }
-
-        Ok(out)
-    }
-
-    fn thread_detail(provider: Option<&str>, model: Option<&str>, message_count: u32) -> String {
-        let mut parts = Vec::new();
-        if let Some(p) = provider {
-            parts.push(p.to_owned());
-        }
-        if let Some(m) = model {
-            parts.push(m.to_owned());
-        }
-        parts.push(format!("{message_count} messages"));
-        clip_clean(&parts.join(" · "), MAX_DETAIL_BYTES)
-    }
-
-    #[allow(dead_code)]
-    pub(super) fn load_threads_turns(
-        root: &Path,
-        is_dir: bool,
-        state_dir: &Path,
-        thread_source_paths: &[String],
-        max_messages_per_thread: usize,
-    ) -> Result<BTreeMap<String, LoadedThreadTurns>, Rejection> {
-        let opened = open_sqlite_readonly(root, is_dir, state_dir)?;
-        let tx = Transaction::new_unchecked(&opened.conn, TransactionBehavior::Deferred)
-            .map_err(sql_failed)?;
-        let schema = Schema::load(&tx)?;
-        if !CORE_TABLES.iter().any(|t| schema.has_table(t)) {
-            return Err(invalid());
-        }
-        let mut out = BTreeMap::new();
-        for source_path in thread_source_paths {
-            let thread_id = if let Some(id) = source_path.strip_prefix("thread:") {
-                id
-            } else if let Some((_, id)) = source_path.rsplit_once("#thread:") {
-                id
-            } else {
-                source_path.as_str()
-            };
-            let loaded = load_one_thread(&tx, &schema, thread_id, max_messages_per_thread)?;
-            out.insert(source_path.clone(), loaded);
-        }
-        drop(tx);
-        opened.verify_unchanged()?;
-        Ok(out)
-    }
-
-    #[allow(dead_code)]
-    fn load_one_thread(
-        sql: &Connection,
-        schema: &Schema,
-        thread_id: &str,
-        max_messages: usize,
-    ) -> Result<LoadedThreadTurns, Rejection> {
-        for (table, body_col, stream_col, is_payload) in [
-            (
-                "orchestration_v2_projection_messages",
-                "payload_json",
-                "streaming",
-                true,
-            ),
-            ("projection_thread_messages", "text", "is_streaming", false),
-        ] {
-            if !(schema.has(table, "thread_id")
-                && schema.has(table, "role")
-                && schema.has(table, body_col))
-            {
-                continue;
-            }
-            let stream_filter = if schema.has(table, stream_col) {
-                format!(" AND COALESCE(\"{stream_col}\", 0) = 0")
-            } else {
-                String::new()
-            };
-            let count_sql = format!(
-                "SELECT COUNT(*) FROM \"{table}\"
-                 WHERE thread_id = ?1 AND lower(role) IN ('user', 'assistant'){stream_filter}"
-            );
-            let total_i64: i64 = sql
-                .query_row(&count_sql, [thread_id], |row| row.get(0))
-                .map_err(sql_failed)?;
-            let total = usize::try_from(total_i64).unwrap_or(0);
-            if total == 0 {
-                continue;
-            }
-            if max_messages == 0 {
-                return Ok(LoadedThreadTurns {
-                    turns: Vec::new(),
-                    truncated_earlier: total,
-                });
-            }
-            let desc = total > max_messages;
-            let dir_kw = if desc { "DESC" } else { "ASC" };
-            let order = match (
-                schema.has(table, "created_at"),
-                schema.has(table, "message_id"),
-            ) {
-                (true, true) => format!("created_at {dir_kw}, message_id {dir_kw}"),
-                (true, false) => format!("created_at {dir_kw}, rowid {dir_kw}"),
-                (false, true) => format!("message_id {dir_kw}"),
-                (false, false) => format!("rowid {dir_kw}"),
-            };
-            let query = format!(
-                "SELECT CAST(role AS TEXT), {created},
-                        CASE WHEN length(CAST(\"{body_col}\" AS BLOB)) > {max_rec}
-                             THEN NULL ELSE CAST(\"{body_col}\" AS TEXT) END
-                 FROM \"{table}\"
-                 WHERE thread_id = ?1 AND lower(role) IN ('user', 'assistant'){stream_filter}
-                 ORDER BY {order}
-                 LIMIT ?2",
-                created = schema.text(table, "created_at"),
-                max_rec = MAX_RECORD_BYTES,
-            );
-            let mut stmt = sql.prepare(&query).map_err(sql_failed)?;
-            let limit = i64::try_from(max_messages).unwrap_or(i64::MAX);
-            let mut rows = stmt
-                .query(rusqlite::params![thread_id, limit])
-                .map_err(sql_failed)?;
-            let mut fetched = 0usize;
-            let mut turns = Vec::new();
-            while let Some(row) = rows.next().map_err(sql_failed)? {
-                fetched += 1;
-                let role: Option<String> = row.get(0).map_err(sql_failed)?;
-                let created_at: Option<String> = row.get(1).map_err(sql_failed)?;
-                let body: Option<String> = row.get(2).map_err(sql_failed)?;
-                let (Some(role), Some(body)) = (role, body) else {
-                    continue;
-                };
-                let text = if is_payload {
-                    match serde_json::from_str::<Value>(&body) {
-                        Ok(Value::Object(map)) => map
-                            .get("text")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default()
-                            .to_owned(),
-                        _ => continue,
-                    }
-                } else {
-                    body
-                };
-                let role = role.to_ascii_lowercase();
-                if let Some(turn) = scrubbed_turn(&role, &text, created_at) {
-                    turns.push(turn);
-                }
-            }
-            if desc {
-                turns.reverse();
-            }
-            let truncated_earlier = total.saturating_sub(fetched);
-            return Ok(LoadedThreadTurns {
-                turns,
-                truncated_earlier,
-            });
-        }
-        Ok(LoadedThreadTurns {
-            turns: Vec::new(),
-            truncated_earlier: 0,
-        })
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use std::io::Write;
+
+    use super::super::t3::tests::t3_db;
     use super::*;
     use crate::harness::session_store::test_support::TempDir;
 
@@ -4079,98 +2832,6 @@ mod tests {
         );
     }
 
-    fn t3_db(path: &Path, sql: &str) {
-        let conn = rusqlite::Connection::open(path).unwrap();
-        conn.execute_batch(sql).unwrap();
-    }
-
-    const T3_BASE: &str = "CREATE TABLE projection_threads (thread_id TEXT PRIMARY KEY);
-        CREATE TABLE projection_thread_messages (message_id TEXT PRIMARY KEY, thread_id TEXT, role TEXT,
-          text TEXT, created_at TEXT);
-        CREATE TABLE orchestration_v2_projection_messages (message_id TEXT PRIMARY KEY, thread_id TEXT,
-          role TEXT, streaming INTEGER, created_at TEXT, payload_json TEXT);";
-
-    #[test]
-    fn t3_preview_and_commit_loader_handle_malformed_and_bounded_turns() {
-        let state = TempDir::new("snap-t3-state");
-        let source = TempDir::new("snap-t3-src");
-        let root = fs::canonicalize(&source.0).unwrap();
-        let db = root.join(T3_DB);
-        t3_db(
-            &db,
-            &format!(
-                "{T3_BASE}
-                INSERT INTO projection_threads VALUES ('big'), ('bad'), ('ok'), ('sys'), ('empty');
-                WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 40)
-                  INSERT INTO projection_thread_messages SELECT 'b' || i, 'big', 'user', 'q' || i, printf('%06d', i) FROM n;
-                INSERT INTO projection_thread_messages VALUES ('s1', 'sys', 'system', 'tool output', '1');
-                INSERT INTO projection_thread_messages VALUES ('s2', 'sys', 'user', 'kept', '2');
-                INSERT INTO orchestration_v2_projection_messages VALUES
-                  ('x1', 'bad', 'user', 0, '1', 'not json'),
-                  ('x2', 'ok', 'user', 0, '1', '{{\"text\":\"fine\"}}'),
-                  ('x3', 'ok', 'assistant', 1, '2', '{{\"text\":\"still streaming\"}}');"
-            ),
-        );
-        let scanned = scan(SourceKind::T3Code, root.to_str().unwrap(), &state.0).unwrap();
-        let plan = scanned.migration.expect("migration plan");
-        let ids: Vec<&str> = plan.threads.iter().map(|t| t.thread_id.as_str()).collect();
-        assert!(!ids.contains(&"empty"), "0-message threads are skipped");
-        assert!(ids.contains(&"big") && ids.contains(&"ok") && ids.contains(&"sys"));
-
-        let loaded = load_snapshot_threads_turns(
-            SourceKind::T3Code,
-            &root,
-            &state.0,
-            &[
-                "thread:big".into(),
-                "thread:ok".into(),
-                "thread:sys".into(),
-                "thread:bad".into(),
-            ],
-            10,
-        )
-        .unwrap();
-        assert_eq!(loaded["thread:big"].turns.len(), 10);
-        assert_eq!(loaded["thread:big"].truncated_earlier, 31);
-        assert_eq!(loaded["thread:big"].turns[0].text, "q31");
-        assert_eq!(loaded["thread:big"].turns[9].text, "q40");
-        assert_eq!(loaded["thread:ok"].turns.len(), 1);
-        assert_eq!(loaded["thread:ok"].turns[0].text, "fine");
-        assert_eq!(loaded["thread:sys"].turns.len(), 1);
-        assert_eq!(loaded["thread:sys"].turns[0].text, "kept");
-        assert!(loaded["thread:bad"].turns.is_empty());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_t3_database_swapped_before_sqlite_opens_it_is_never_read() {
-        let state = TempDir::new("snap-t3-swap-state");
-        let source = TempDir::new("snap-t3-swap-src");
-        let root = fs::canonicalize(&source.0).unwrap();
-        let db = root.join(T3_DB);
-        let seed = |path: &Path, text: &str| {
-            t3_db(
-                path,
-                &format!(
-                    "{T3_BASE} INSERT INTO projection_threads VALUES ('t');
-                     INSERT INTO projection_thread_messages VALUES ('m', 't', 'user', '{text}', '1');"
-                ),
-            )
-        };
-        seed(&db, "checked");
-        let other = source.0.join("other.sqlite");
-        seed(&other, "swapped-in secret");
-        let (swapped, target) = (db.clone(), other.clone());
-        super::super::source::hooks::on_before_open(move || {
-            fs::rename(&target, &swapped).unwrap();
-        });
-        let scanned = scan(SourceKind::T3Code, root.to_str().unwrap(), &state.0);
-        assert!(
-            scanned.is_err(),
-            "a database replaced after its checks is refused"
-        );
-    }
-
     #[test]
     fn source_paths_past_the_row_budget_become_bounded_skipped_markers() {
         let long = format!("thread:/x/{}", "é".repeat(1_000));
@@ -4204,306 +2865,6 @@ mod tests {
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].source_path, clipped);
         assert!(items[0].skipped && items[0].turns.is_empty());
-    }
-
-    #[test]
-    fn t3_live_wal_cold_wal_and_crashed_wal_open_strictly_readonly() {
-        let state = TempDir::new("snap-wal-state");
-
-        // 1. Live WAL with active writer holding -shm and uncommitted/committed frames.
-        let live_src = TempDir::new("snap-wal-live");
-        let live_root = fs::canonicalize(&live_src.0).unwrap();
-        let live_db = live_root.join(T3_DB);
-        let writer = rusqlite::Connection::open(&live_db).unwrap();
-        writer
-            .execute_batch(&format!(
-                "PRAGMA journal_mode = WAL;
-                 PRAGMA wal_autocheckpoint = 0;
-                 {T3_BASE}
-                 INSERT INTO projection_threads VALUES ('t-live');
-                 INSERT INTO projection_thread_messages VALUES ('m1', 't-live', 'user', 'from wal', '1');"
-            ))
-            .unwrap();
-        assert!(live_root.join("statev2.sqlite-shm").exists());
-        assert!(
-            live_root
-                .join("statev2.sqlite-wal")
-                .metadata()
-                .unwrap()
-                .len()
-                > 0
-        );
-        let scanned = scan(SourceKind::T3Code, live_root.to_str().unwrap(), &state.0).unwrap();
-        assert_eq!(scanned.migration.as_ref().unwrap().threads.len(), 1);
-        assert!(unchanged(
-            SourceKind::T3Code,
-            &live_root,
-            &scanned.fingerprint
-        ));
-        let turns = load_snapshot_threads_turns(
-            SourceKind::T3Code,
-            &live_root,
-            &state.0,
-            &["thread:t-live".into()],
-            10,
-        )
-        .unwrap();
-        assert_eq!(turns["thread:t-live"].turns[0].text, "from wal");
-        drop(writer);
-
-        // 2. Cold quiesced WAL (no -shm, no -wal): opens via immutable=1 and creates zero sidecars.
-        let cold_src = TempDir::new("snap-wal-cold");
-        let cold_root = fs::canonicalize(&cold_src.0).unwrap();
-        let cold_db = cold_root.join(T3_DB);
-        {
-            let conn = rusqlite::Connection::open(&cold_db).unwrap();
-            conn.execute_batch(&format!(
-                "PRAGMA journal_mode = WAL;
-                 {T3_BASE}
-                 INSERT INTO projection_threads VALUES ('t-cold');
-                 INSERT INTO projection_thread_messages VALUES ('m1', 't-cold', 'user', 'cold wal', '1');
-                 PRAGMA wal_checkpoint(TRUNCATE);"
-            ))
-            .unwrap();
-        }
-        let _ = fs::remove_file(cold_root.join("statev2.sqlite-shm"));
-        let _ = fs::remove_file(cold_root.join("statev2.sqlite-wal"));
-        let scanned = scan(SourceKind::T3Code, cold_root.to_str().unwrap(), &state.0).unwrap();
-        assert_eq!(scanned.migration.as_ref().unwrap().threads.len(), 1);
-        assert!(!cold_root.join("statev2.sqlite-shm").exists());
-        assert!(!cold_root.join("statev2.sqlite-wal").exists());
-
-        // 3. Crashed WAL (non-empty -wal without -shm): reads private copy, leaves source dir untouched.
-        let crash_src = TempDir::new("snap-wal-crash");
-        let crash_root = fs::canonicalize(&crash_src.0).unwrap();
-        let crash_db = crash_root.join(T3_DB);
-        {
-            let conn = rusqlite::Connection::open(&crash_db).unwrap();
-            conn.execute_batch(&format!(
-                "PRAGMA journal_mode = WAL;
-                 PRAGMA wal_autocheckpoint = 0;
-                 {T3_BASE}
-                 INSERT INTO projection_threads VALUES ('t-crash');
-                 INSERT INTO projection_thread_messages VALUES ('m1', 't-crash', 'user', 'recovered wal', '1');"
-            ))
-            .unwrap();
-            // Copy raw files while writer holds WAL uncheckpointed to simulate crashed WAL without -shm.
-            fs::copy(&crash_db, crash_root.join("raw.sqlite")).unwrap();
-            fs::copy(
-                crash_root.join("statev2.sqlite-wal"),
-                crash_root.join("raw.sqlite-wal"),
-            )
-            .unwrap();
-        }
-        let _ = fs::remove_file(&crash_db);
-        let _ = fs::remove_file(crash_root.join("statev2.sqlite-wal"));
-        let _ = fs::remove_file(crash_root.join("statev2.sqlite-shm"));
-        fs::rename(crash_root.join("raw.sqlite"), &crash_db).unwrap();
-        fs::rename(
-            crash_root.join("raw.sqlite-wal"),
-            crash_root.join("statev2.sqlite-wal"),
-        )
-        .unwrap();
-        assert!(!crash_root.join("statev2.sqlite-shm").exists());
-        assert!(
-            crash_root
-                .join("statev2.sqlite-wal")
-                .metadata()
-                .unwrap()
-                .len()
-                > 0
-        );
-        let scanned = scan(SourceKind::T3Code, crash_root.to_str().unwrap(), &state.0).unwrap();
-        assert_eq!(scanned.migration.as_ref().unwrap().threads.len(), 1);
-        assert!(
-            !crash_root.join("statev2.sqlite-shm").exists(),
-            "crashed WAL recovery must never create -shm in source dir"
-        );
-        let turns = load_snapshot_threads_turns(
-            SourceKind::T3Code,
-            &crash_root,
-            &state.0,
-            &["thread:t-crash".into()],
-            10,
-        )
-        .unwrap();
-        assert_eq!(turns["thread:t-crash"].turns[0].text, "recovered wal");
-    }
-
-    #[test]
-    fn t3_subagents_archived_and_deleted_threads_are_excluded() {
-        let state = TempDir::new("snap-sub-state");
-        let source = TempDir::new("snap-sub-src");
-        let root = fs::canonicalize(&source.0).unwrap();
-        let db = root.join(T3_DB);
-        t3_db(
-            &db,
-            "CREATE TABLE projection_projects (
-                project_id TEXT PRIMARY KEY, title TEXT, workspace_root TEXT,
-                default_model_selection_json TEXT, deleted_at TEXT, archived_at TEXT
-             );
-             CREATE TABLE orchestration_v2_projection_threads (
-                thread_id TEXT PRIMARY KEY, project_id TEXT, title TEXT, default_provider TEXT,
-                active_provider_thread_id TEXT, created_at TEXT, updated_at TEXT,
-                archived_at TEXT, deleted_at TEXT, payload_json TEXT
-             );
-             CREATE TABLE orchestration_v2_projection_subagents (
-                subagent_id TEXT PRIMARY KEY, thread_id TEXT, child_thread_id TEXT
-             );
-             CREATE TABLE orchestration_v2_projection_provider_threads (
-                provider_thread_id TEXT PRIMARY KEY, thread_id TEXT, provider TEXT,
-                driver TEXT, provider_instance_id TEXT, payload_json TEXT
-             );
-             CREATE TABLE orchestration_v2_projection_messages (
-                message_id TEXT PRIMARY KEY, thread_id TEXT, role TEXT,
-                streaming INTEGER, created_at TEXT, payload_json TEXT
-             );
-             INSERT INTO projection_projects VALUES
-               ('p-active', 'Akort', '/projects/akort', '{\"model\":\"claude-opus-4-6\"}', NULL, NULL),
-               ('p-deleted', 'Old', '/projects/old', NULL, '2026-01-01', NULL),
-               ('p-arch', 'Arch', '/projects/arch', NULL, NULL, '2026-01-02');
-             INSERT INTO orchestration_v2_projection_threads VALUES
-               ('t-top', 'p-active', 'Top Thread', 'claudeAgent', 'pt-1', '2026-01-01', '2026-01-05', NULL, NULL, '{\"lineage\":{}}'),
-               ('t-sub-lineage', 'p-active', 'Child 1', 'claudeAgent', NULL, '2026-01-01', '2026-01-06', NULL, NULL, '{\"lineage\":{\"parentThreadId\":\"t-top\"}}'),
-               ('t-sub-table', 'p-active', 'Child 2', 'claudeAgent', NULL, '2026-01-01', '2026-01-07', NULL, NULL, NULL),
-               ('t-arch', 'p-active', 'Archived', 'claudeAgent', NULL, '2026-01-01', '2026-01-08', '2026-01-09', NULL, '{}'),
-               ('t-del', 'p-active', 'Deleted', 'claudeAgent', NULL, '2026-01-01', '2026-01-08', NULL, '2026-01-09', '{}');
-             INSERT INTO orchestration_v2_projection_subagents VALUES ('sub-1', 't-top', 't-sub-table');
-             INSERT INTO orchestration_v2_projection_provider_threads VALUES
-               ('pt-1', 't-top', 'claudeAgent', 'claude', 'inst-1', '{\"nativeThreadRef\":{\"nativeId\":\"sess-abc\"}}');
-             INSERT INTO orchestration_v2_projection_messages VALUES
-               ('m1', 't-top', 'user', 0, '2026-01-01', '{\"text\":\"hello top\"}'),
-               ('m2', 't-sub-lineage', 'user', 0, '2026-01-01', '{\"text\":\"child 1\"}'),
-               ('m3', 't-sub-table', 'user', 0, '2026-01-01', '{\"text\":\"child 2\"}'),
-               ('m4', 't-arch', 'user', 0, '2026-01-01', '{\"text\":\"arch\"}'),
-               ('m5', 't-del', 'user', 0, '2026-01-01', '{\"text\":\"del\"}');",
-        );
-        let scanned = scan(SourceKind::T3Code, root.to_str().unwrap(), &state.0).unwrap();
-        let plan = scanned.migration.expect("plan");
-        assert_eq!(plan.projects.len(), 1);
-        assert_eq!(plan.projects[0].project_key, "p-active");
-        assert_eq!(
-            plan.projects[0].default_model.as_deref(),
-            Some("claude-opus-4-6")
-        );
-        assert_eq!(plan.threads.len(), 1);
-        let thread = &plan.threads[0];
-        assert_eq!(thread.thread_id, "t-top");
-        assert_eq!(thread.source_path, "thread:t-top");
-        assert_eq!(thread.provider.as_deref(), Some("claude"));
-        assert_eq!(thread.native_session_id.as_deref(), Some("sess-abc"));
-        assert_eq!(thread.message_count, 1);
-    }
-
-    #[test]
-    fn t3_nested_mcp_transport_and_preferences_scrub_secrets() {
-        let state = TempDir::new("snap-mcp-state");
-        let source = TempDir::new("snap-mcp-src");
-        let root = fs::canonicalize(&source.0).unwrap();
-        t3_db(
-            &root.join(T3_DB),
-            &format!(
-                "{T3_BASE}
-                 INSERT INTO projection_threads VALUES ('t1');
-                 INSERT INTO projection_thread_messages VALUES ('m1', 't1', 'user', 'hi', '1');"
-            ),
-        );
-        fs::write(
-            root.join("settings.json"),
-            serde_json::json!({
-                "defaultModelSelection": {
-                    "instanceId": "anthropic-main",
-                    "model": "claude-opus-4-6",
-                    "options": { "reasoningEffort": "high" }
-                },
-                "mcpServers": {
-                    "local-tool": {
-                        "enabled": true,
-                        "transport": {
-                            "type": "stdio",
-                            "command": "npx",
-                            "args": ["-y", "@acme/mcp", "--api-key", "supersecret", "--token=ghp_1234567890abcdef"],
-                            "cwd": "/tmp",
-                            "env": [
-                                { "name": "NODE_ENV", "value": "production", "sensitive": false },
-                                { "name": "LC_ALL", "value": "C.UTF-8", "sensitive": false },
-                                { "name": "STRIPE_SECRET_KEY", "value": "sk-live-secret123456", "sensitive": true },
-                                { "name": "CUSTOM_TOKEN", "value": "tok_secret123456", "sensitive": false }
-                            ]
-                        }
-                    },
-                    "remote-api": {
-                        "enabled": false,
-                        "transport": {
-                            "type": "http",
-                            "url": "https://user:pass123@mcp.example.com/rpc",
-                            "headers": [
-                                { "name": "Authorization", "value": "Bearer eyJabc.def.ghi", "sensitive": true }
-                            ]
-                        }
-                    },
-                    "legacy-flat": {
-                        "command": "uvx",
-                        "args": ["mcp-server"],
-                        "env": {
-                            "RUST_LOG": "info",
-                            "API_KEY": "sk-secret12345678"
-                        }
-                    }
-                }
-            })
-            .to_string(),
-        )
-        .unwrap();
-
-        let scanned = scan(SourceKind::T3Code, root.to_str().unwrap(), &state.0).unwrap();
-        let plan = scanned.migration.expect("plan");
-        let prefs = plan.preferences.expect("preferences");
-        assert_eq!(prefs.default_provider.as_deref(), Some("anthropic-main"));
-        assert_eq!(prefs.default_model.as_deref(), Some("claude-opus-4-6"));
-        assert_eq!(prefs.default_effort.as_deref(), Some("high"));
-
-        let by_key: HashMap<&str, &MigrationMcpServer> = plan
-            .mcp_servers
-            .iter()
-            .map(|s| (s.server_key.as_str(), s))
-            .collect();
-        match &by_key["local-tool"].transport {
-            MigrationMcpTransport::Stdio {
-                command,
-                args,
-                cwd,
-                safe_env,
-            } => {
-                assert_eq!(command, "npx");
-                assert_eq!(cwd.as_deref(), Some("/tmp"));
-                assert_eq!(args[3], REDACTED);
-                assert!(!args[4].contains("ghp_"));
-                assert_eq!(
-                    safe_env.get("NODE_ENV").map(String::as_str),
-                    Some("production")
-                );
-                assert_eq!(safe_env.get("LC_ALL").map(String::as_str), Some("C.UTF-8"));
-                assert!(!safe_env.contains_key("STRIPE_SECRET_KEY"));
-                assert!(!safe_env.contains_key("CUSTOM_TOKEN"));
-            }
-            other => panic!("expected stdio, got {other:?}"),
-        }
-        assert!(!by_key["remote-api"].enabled_in_source);
-        match &by_key["remote-api"].transport {
-            MigrationMcpTransport::Http { url } => {
-                assert!(!url.contains("pass123"));
-                assert!(url.contains("mcp.example.com/rpc"));
-            }
-            other => panic!("expected http, got {other:?}"),
-        }
-        match &by_key["legacy-flat"].transport {
-            MigrationMcpTransport::Stdio { safe_env, .. } => {
-                assert_eq!(safe_env.get("RUST_LOG").map(String::as_str), Some("info"));
-                assert!(!safe_env.contains_key("API_KEY"));
-            }
-            other => panic!("expected stdio, got {other:?}"),
-        }
     }
 
     #[cfg(unix)]
@@ -4709,41 +3070,6 @@ mod tests {
         assert!(turns.turns[3].text.starts_with("turn-119"));
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn unchanged_rejects_root_swap_and_missing_db() {
-        let state = TempDir::new("snap-unchanged-state");
-        let parent = TempDir::new("snap-unchanged-src");
-        let root = fs::canonicalize(&parent.0).unwrap().join("t3");
-        fs::create_dir_all(&root).unwrap();
-        t3_db(
-            &root.join(T3_DB),
-            &format!(
-                "{T3_BASE}
-                 INSERT INTO projection_threads VALUES ('t1');
-                 INSERT INTO projection_thread_messages VALUES ('m1', 't1', 'user', 'hi', '1');"
-            ),
-        );
-        let scanned = scan(SourceKind::T3Code, root.to_str().unwrap(), &state.0).unwrap();
-        assert!(unchanged(SourceKind::T3Code, &root, &scanned.fingerprint));
-
-        let moved = fs::canonicalize(&parent.0).unwrap().join("moved");
-        fs::rename(&root, &moved).unwrap();
-        std::os::unix::fs::symlink(&moved, &root).unwrap();
-        assert!(!unchanged(SourceKind::T3Code, &root, &scanned.fingerprint));
-    }
-
-    #[test]
-    fn sqlite_uri_percent_encodes_reserved_chars_and_preserves_utf8() {
-        let uri = t3::sqlite_uri(Path::new("/home/ümit/a%b?c#d/statev2.sqlite"), true).unwrap();
-        assert_eq!(
-            uri,
-            "file:/home/ümit/a%25b%3Fc%23d/statev2.sqlite?mode=ro&immutable=1"
-        );
-        let ro = t3::sqlite_uri(Path::new("/tmp/db.sqlite"), false).unwrap();
-        assert_eq!(ro, "file:/tmp/db.sqlite?mode=ro");
-    }
-
     #[test]
     fn unparseable_yaml_secret_in_title_redacts_fail_closed_and_http_mcp_detail_strips_query_and_fragment()
      {
@@ -4872,55 +3198,6 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn t3_rejects_symlinked_wal_and_journal_sidecars() {
-        let state = TempDir::new("snap-sidecar-state");
-        let source = TempDir::new("snap-sidecar-src");
-        let root = fs::canonicalize(&source.0).unwrap();
-        let decoy = root.join("decoy");
-        fs::write(&decoy, "decoy").unwrap();
-
-        let wal_dir = root.join("wal-symlink");
-        fs::create_dir_all(&wal_dir).unwrap();
-        let wal_db = wal_dir.join(T3_DB);
-        {
-            let conn = rusqlite::Connection::open(&wal_db).unwrap();
-            conn.execute_batch(&format!(
-                "PRAGMA journal_mode = WAL;
-                 {T3_BASE}
-                 INSERT INTO projection_threads VALUES ('t1');
-                 INSERT INTO projection_thread_messages VALUES ('m1', 't1', 'user', 'hi', '1');"
-            ))
-            .unwrap();
-        }
-        let _ = fs::remove_file(wal_dir.join("statev2.sqlite-wal"));
-        fs::write(wal_dir.join("statev2.sqlite-shm"), "shm").unwrap();
-        std::os::unix::fs::symlink(&decoy, wal_dir.join("statev2.sqlite-wal")).unwrap();
-        let wal_err = scan(SourceKind::T3Code, wal_dir.to_str().unwrap(), &state.0)
-            .err()
-            .and_then(|r| r.code());
-        assert_eq!(wal_err, Some(akort_proto::v1::IssueCode::InvalidArgument));
-
-        let del_dir = root.join("journal-symlink");
-        fs::create_dir_all(&del_dir).unwrap();
-        let del_db = del_dir.join(T3_DB);
-        t3_db(
-            &del_db,
-            &format!(
-                "PRAGMA journal_mode = DELETE;
-                 {T3_BASE}
-                 INSERT INTO projection_threads VALUES ('t1');
-                 INSERT INTO projection_thread_messages VALUES ('m1', 't1', 'user', 'hi', '1');"
-            ),
-        );
-        std::os::unix::fs::symlink(&decoy, del_dir.join("statev2.sqlite-journal")).unwrap();
-        let del_err = scan(SourceKind::T3Code, del_dir.to_str().unwrap(), &state.0)
-            .err()
-            .and_then(|r| r.code());
-        assert_eq!(del_err, Some(akort_proto::v1::IssueCode::InvalidArgument));
-    }
-
     #[test]
     fn jsonl_stream_turns_seeks_last_16_mib_and_marks_truncated() {
         let state = TempDir::new("snap-tail-state");
@@ -5000,32 +3277,5 @@ mod tests {
             turns.turns.last().map(|t| t.text.as_str()),
             Some("final-codex-turn")
         );
-    }
-
-    #[test]
-    fn t3_preview_skips_threads_with_only_system_or_streaming_messages() {
-        let state = TempDir::new("snap-sys-only-state");
-        let source = TempDir::new("snap-sys-only-src");
-        let root = fs::canonicalize(&source.0).unwrap();
-        t3_db(
-            &root.join(T3_DB),
-            &format!(
-                "{T3_BASE}
-                 INSERT INTO projection_threads VALUES ('only-sys'), ('only-stream'), ('real');
-                 INSERT INTO projection_thread_messages VALUES ('m1', 'only-sys', 'system', 'sys only', '1');
-                 INSERT INTO orchestration_v2_projection_messages VALUES
-                   ('m2', 'only-stream', 'assistant', 1, '1', '{{\"text\":\"in flight\"}}'),
-                   ('m3', 'real', 'user', 0, '1', '{{\"text\":\"visible\"}}');"
-            ),
-        );
-        let scanned = scan(SourceKind::T3Code, root.to_str().unwrap(), &state.0).unwrap();
-        let ids: Vec<String> = scanned
-            .migration
-            .unwrap()
-            .threads
-            .into_iter()
-            .map(|t| t.thread_id)
-            .collect();
-        assert_eq!(ids, vec!["real"]);
     }
 }

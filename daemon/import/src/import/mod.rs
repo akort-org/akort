@@ -7,6 +7,7 @@ mod snapshots;
 pub mod source;
 #[doc(hidden)]
 pub mod store;
+mod t3;
 mod worktree_collapse;
 
 use std::borrow::Cow;
