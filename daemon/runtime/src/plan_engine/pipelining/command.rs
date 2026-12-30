@@ -20,8 +20,8 @@ use crate::error::{Rejection, gate_blocked, invalid, revision_conflict, unsuppor
 use crate::mission::{expect_revision, meta};
 #[doc(hidden)]
 pub use crate::plan_engine::pipelining::tip::TipAdmission;
-use crate::plan_engine::review_gates::requires_pr;
-use crate::plan_engine::{lane_pr, live_node, node_target, put_node};
+use crate::plan_engine::review_gates::{PR_ORDER_CORRUPT, requires_pr};
+use crate::plan_engine::{current_pr, live_node, node_target, put_node};
 use crate::state::DaemonState;
 use crate::storage::{Accepted, Decision, Tx};
 
@@ -38,6 +38,7 @@ pub const GIT_FAILED: &str = "code_ready_git_failed";
 pub const RECONCILE_RESULT: &str = "plan_reconciles";
 
 const NOT_BOUND: &str = "the node's project has no bound repository";
+const ORDER_CORRUPT: &str = "the recorded order of the node's linked PRs is corrupt";
 
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct MarkCodeReadyRequest {
@@ -141,8 +142,9 @@ struct CodeReadyAdmission {
 
 struct Inputs {
     repo: Option<RepoBinding>,
-    locator: Option<Locator>,
-    pr_branch: Option<String>,
+    /// An error if only a PR could name the branch and the lane's PR order is corrupt.
+    locator: Result<Option<Locator>, Rejection>,
+    pr_branch: Result<Option<String>, Rejection>,
 }
 
 /// An absent node reads as empty; `decide` then reports it.
@@ -163,10 +165,11 @@ async fn inputs(daemon: &AkortDaemon, node_id: &str) -> Result<Inputs, String> {
                 repo: RepoBinding::current(tx, &node_id)?,
                 locator: state
                     .get::<v1::PlanNode>(&node_id)
-                    .and_then(|node| locator(state, node)),
-                pr_branch: lane_pr(state, &node_id)
-                    .map(|pr| pr.branch.clone())
-                    .filter(|branch| !branch.is_empty()),
+                    .map_or(Ok(None), |node| locator(state, node)),
+                pr_branch: current_pr(state, &node_id).map(|pr| {
+                    pr.map(|pr| pr.branch.clone())
+                        .filter(|branch| !branch.is_empty())
+                }),
             })
         })
         .await
@@ -192,8 +195,11 @@ async fn admit_code_ready(
     let Some(repo) = inputs.repo else {
         return refused(None, COMMIT_MISSING, NOT_BOUND.to_owned());
     };
+    let Ok(pr_branch) = inputs.pr_branch else {
+        return refused(Some(repo), PR_ORDER_CORRUPT, ORDER_CORRUPT.to_owned());
+    };
     let branch = match RepoGit::open(&repo.repo_root).await {
-        Ok(git) => marked_branch(&git, request, inputs.pr_branch).await,
+        Ok(git) => marked_branch(&git, request, pr_branch).await,
         Err(error) => Err(error.into()),
     };
     CodeReadyAdmission {
@@ -275,6 +281,14 @@ fn open_node(
     Ok((node_id, node))
 }
 
+/// Judged in the writing transaction, since the order may have changed after admission.
+fn require_pr_order(tx: &Tx, node: &v1::PlanNode) -> Result<(), Rejection> {
+    current_pr(tx.state(), &node.id).map(drop).map_err(|_| {
+        let blocking = tx.make_ref(PR_ORDER_CORRUPT, &node.id, node.revision);
+        gate_blocked(blocking, 1)
+    })
+}
+
 fn decide_code_ready(
     tx: &mut Tx,
     request: &MarkCodeReadyRequest,
@@ -284,6 +298,7 @@ fn decide_code_ready(
     if akort_proto::validate_git_sha("head_sha", &request.head_sha).is_err() {
         return Err(invalid());
     }
+    require_pr_order(tx, &node)?;
     if RepoBinding::current(tx, &node_id)? != admission.repo {
         return Err(revision_conflict(node.revision));
     }
@@ -337,8 +352,9 @@ fn decide_reconcile(
     if admission == TipAdmission::NotNeeded {
         return Err(unsupported());
     }
+    require_pr_order(tx, &node)?;
     let repo = RepoBinding::current(tx, &node_id)?;
-    if !admission.is_current(repo.as_ref(), locator(tx.state(), &node).as_ref()) {
+    if !admission.is_current(repo.as_ref(), locator(tx.state(), &node)?.as_ref()) {
         return Err(revision_conflict(node.revision));
     }
     let tip = match admission {
@@ -374,6 +390,14 @@ pub(crate) async fn read_tip(daemon: &AkortDaemon, node_id: &str) -> TipAdmissio
                 needs: unresolved(&detail),
             };
         }
+    };
+    let Ok(locator) = locator else {
+        tracing::warn!(node = %node_id, "cannot locate the lane: {ORDER_CORRUPT}");
+        return TipAdmission::Unresolved {
+            repo,
+            locator: None,
+            needs: unresolved(ORDER_CORRUPT),
+        };
     };
     match lane_tip(repo.as_ref(), locator.as_ref()).await {
         Ok((repo, locator, tip)) => TipAdmission::Tip { repo, locator, tip },

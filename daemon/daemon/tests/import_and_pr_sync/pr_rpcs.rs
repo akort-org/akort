@@ -334,8 +334,9 @@ async fn unlink_detaches_the_pr_but_keeps_its_review_history_for_a_relink() {
         "unlink archives the review history under the lane it belonged to"
     );
     daemon.read(|s| {
-        assert!(
-            akort_daemon::plan_engine::review_gates::lane_pr(s, LANE).is_none(),
+        assert_eq!(
+            akort_daemon::plan_engine::review_gates::current_pr(s, LANE),
+            Ok(None),
             "the lane has no PR any more"
         );
     });

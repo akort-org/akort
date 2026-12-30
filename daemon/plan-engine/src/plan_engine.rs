@@ -53,8 +53,8 @@ use grants::unsettled_claims;
 use pipelining::launch::LaunchKind;
 use review_gates::prerequisite_blockers;
 pub use review_gates::{
-    blockers_for, context_window_for, family_of, lane_blockers, lane_gate, lane_gate_with_blockers,
-    lane_pr, untriaged,
+    blockers_for, context_window_for, current_pr, family_of, lane_blockers, lane_gate,
+    lane_gate_with_blockers, untriaged,
 };
 #[doc(hidden)]
 pub use review_gates::{

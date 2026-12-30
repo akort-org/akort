@@ -8,7 +8,7 @@ use crate::error::Rejection;
 use crate::plan_engine::pipelining::command::TipAdmission;
 use crate::plan_engine::pipelining::test_support::completion_head;
 use crate::plan_engine::review_gates::{
-    land_lane, lane_pr, mark_done, mark_done_admitted, mark_done_blockers,
+    current_pr, land_lane, mark_done, mark_done_admitted, mark_done_blockers,
 };
 use crate::plan_engine::test_support::link_pr;
 
@@ -59,7 +59,8 @@ async fn obligations_and_the_local_tip_follow_rows_edges_and_marks() {
 }
 
 fn pr_id(tx: &Tx) -> Option<String> {
-    lane_pr(tx.state(), LANE).map(|pr| crate::state::ref_id(&pr.r#ref))
+    let current = current_pr(tx.state(), LANE).ok().flatten();
+    current.map(|pr| crate::state::ref_id(&pr.r#ref))
 }
 
 fn link(tx: &mut Tx, number: u64) -> String {
@@ -140,10 +141,9 @@ fn corrupt_order_is_refused(tx: &mut Tx, obliged: bool, order: Option<&[&str]>) 
             orders.remove(LANE);
         }
     }
-    assert!(
-        reasons(tx, LANE).contains(&"lane_pr_order_corrupt".to_owned()),
-        "{case}"
-    );
+    let blocked = reasons(tx, LANE);
+    let corrupt = blocked.iter().filter(|r| *r == "lane_pr_order_corrupt");
+    assert_eq!(corrupt.count(), 1, "{case}: {blocked:?}");
     let refusals = [
         mark_done(tx, &mark_done_request(LANE)).map(drop),
         mark_done(tx, &tip::witnessed(&head())).map(drop),
@@ -180,7 +180,10 @@ async fn an_older_merged_pr_never_judges_the_lane_again() {
             for queue in [MergeQueueState::NotQueued, MergeQueueState::Merged] {
                 put_pr(tx, &next, &other(), queue);
                 assert_eq!(pr_id(tx).as_ref(), Some(&next));
-                assert_eq!(evidence_head(tx.state(), &node(tx, LANE)), Some(&*other()));
+                assert_eq!(
+                    evidence_head(tx.state(), &node(tx, LANE)),
+                    Ok(Some(&*other()))
+                );
                 assert!(mark_done(tx, &mark_done_request(LANE)).is_err());
                 let mut land = land_request();
                 assert!(land_lane(tx, &land).is_err(), "the old head");
@@ -208,7 +211,7 @@ async fn a_pr_not_observed_yet_has_no_head_to_judge_or_finish_on() {
     in_tx(|tx| {
         landable(tx, true);
         put_pr(tx, "pr-a", "", MergeQueueState::NotQueued);
-        assert_eq!(evidence_head(tx.state(), &node(tx, LANE)), None);
+        assert_eq!(evidence_head(tx.state(), &node(tx, LANE)), Ok(None));
         let f1 = completion_head(tx, &node(tx, LANE), &TipAdmission::NotNeeded);
         assert_eq!(f1.expect("no head"), None);
         assert!(land_lane(tx, &land_request()).is_err());

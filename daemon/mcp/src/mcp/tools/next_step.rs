@@ -265,7 +265,7 @@ fn rejection_step(
             // The PR head is plan data: without `plan_read` it stays out of the arguments.
             let head_sha = view
                 .can(BuiltInTool::PlanRead)
-                .then(|| plan_engine::lane_pr(state, node_id))
+                .then(|| plan_engine::current_pr(state, node_id).ok().flatten())
                 .flatten()
                 .map(|pr| pr.head_sha.clone())
                 .filter(|sha| !sha.is_empty());

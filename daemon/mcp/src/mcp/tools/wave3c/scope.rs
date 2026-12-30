@@ -359,7 +359,7 @@ fn lane_inspection_json(
         },
         "stage_checks": stage_checks,
         "file_locks": file_locks,
-        "pr": plan_engine::lane_pr(state, node_id).map(|pr| json!({
+        "pr": plan_engine::current_pr(state, node_id).ok().flatten().map(|pr| json!({
             "pr_id": ref_id(&pr.r#ref),
             "head_sha": pr.head_sha,
             "unresolved_count": pr.unresolved_count,

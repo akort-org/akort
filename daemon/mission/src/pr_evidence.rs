@@ -66,6 +66,9 @@ pub fn linked<'a>(
         .filter(move |pr| pr.lane_id == lane_id)
 }
 
+/// Kind and `reason_code` of the refusal of a lane whose linked PRs have no usable order.
+pub const PR_ORDER_CORRUPT: &str = "lane_pr_order_corrupt";
+
 /// The lane's linked PR ids, oldest link first. Several PRs need a recorded order naming each exactly once, fewer need none, else the lane is refused; a removed node has no order.
 #[doc(hidden)]
 pub fn link_order<'a>(state: &'a DaemonState, lane_id: &str) -> Result<Vec<&'a str>, Rejection> {

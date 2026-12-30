@@ -8,8 +8,8 @@ pub use akort_daemon_plan_engine::plan_engine::{
     AdoptEvidence, AdoptRequest, AdoptWorkspaceFenceGuard, Adoption, MAX_ADOPT_DIRTY_PATHS,
     MAX_ADOPT_TREE_ENTRIES, MAX_COMPACT_SELECTION, MAX_GRANT_PATHS, SettleOutcome,
     acquire_adopt_workspace_fence, adopt_agent, adopt_agent_fenced, adopt_fence_slot_present,
-    blockers_for, canonical_path, canonical_scope, context_window_for, current_adoption, family_of,
-    lane_blockers, lane_gate, lane_gate_with_blockers, lane_pr, node_launchable,
+    blockers_for, canonical_path, canonical_scope, context_window_for, current_adoption,
+    current_pr, family_of, lane_blockers, lane_gate, lane_gate_with_blockers, node_launchable,
     parse_adopt_status, read_adopt_evidence, read_milestone_range, replay_adoption, untriaged,
     verify_adopt_evidence_off_lock, wait_for_adopt_fence_waiter,
 };
@@ -36,8 +36,8 @@ pub mod review_gates {
         REVIEW_ROUND_ALREADY_ADMITTED, REVIEW_ROUND_CAP, STAGE_CHECK_UNMET, UNCERTAIN_FENCED,
         UNTRIAGED, USE_LAND_LANE, VERIFICATION_MISSING, WAITING_ON_CROSS_FAMILY_QUOTA,
         apply_round_override, blockers_for, blocking_findings, check_cross_family,
-        compute_review_and_finding_blockers, context_window_for, family_of, is_blocking,
-        lane_blockers, lane_gate, lane_gate_with_blockers, lane_pr, mark_done_blockers,
+        compute_review_and_finding_blockers, context_window_for, current_pr, family_of,
+        is_blocking, lane_blockers, lane_gate, lane_gate_with_blockers, mark_done_blockers,
         requires_pr, review_delta, rewrite_vs_patch_due, untriaged,
     };
 }

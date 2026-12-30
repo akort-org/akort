@@ -5,7 +5,7 @@ use std::sync::Arc;
 use crate::AkortDaemon;
 use crate::daemon::DaemonConfig;
 use crate::error::Rejection;
-use crate::plan_engine::lane_pr;
+use crate::plan_engine::current_pr;
 use crate::plan_engine::pipelining::{ReconcileState, SpeculativeDep, Upstream, store};
 use crate::plan_engine::test_support::link_pr;
 use crate::state::{DaemonState, NodeMeta};
@@ -103,7 +103,8 @@ impl Fixture {
     }
 
     fn current(&self) -> Option<u64> {
-        self.daemon.read(|s| lane_pr(s, LANE).map(|pr| pr.number))
+        let current = |s: &DaemonState| Some(current_pr(s, LANE).ok()??.number);
+        self.daemon.read(current)
     }
 
     fn recorded(&self) -> bool {

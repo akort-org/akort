@@ -1,7 +1,11 @@
-use super::super::Intent;
 use super::super::git::test_support::Repo;
+use super::super::{Intent, UnlockOn};
 use super::test_support::{Fixture, N, P};
 use super::*;
+use crate::fixture::ids::MISSION_LIVE;
+use crate::plan_engine::pipelining::test_support::put_edge_policy;
+use crate::plan_engine::{add_edge, node_launchable};
+use crate::state::ref_id;
 
 fn phase(receipt: &v1::Receipt) -> v1::ReceiptPhase {
     receipt.phase.expect("phase").try_into().expect("known")
@@ -104,6 +108,110 @@ async fn a_node_that_lands_by_pr_may_leave_its_branch_to_the_pr() {
     let receipt = fx.submit(fx.mark(&head, None)).await;
     assert_eq!(phase(&receipt), v1::ReceiptPhase::Completed, "{receipt:?}");
     assert_eq!(fx.stored().expect("mark").branch, None);
+}
+
+/// `P` lands by PR, has `pr-1` and `pr-2` on branch `lane-p`, and unlocks `N` when it is code-ready.
+/// Returns a commit two other branches are at, and the tip of `lane-p`.
+async fn pr_lane(fx: &Fixture) -> (String, String) {
+    let lane = fx.repo.worktree("lane-p");
+    let old = fx.repo.tip("main");
+    let head = fx.repo.commit(&lane, &[("p.txt", "p\n")]);
+    fx.repo.worktree("twin");
+    fx.run(|tx| {
+        let mut node = live_node(tx, P)?;
+        node.requires_pr = Some(true);
+        tx.put(node);
+        for id in ["pr-1", "pr-2"] {
+            tx.put(v1::PullRequest {
+                r#ref: Some(tx.make_ref("prs", id, 1)),
+                lane_id: P.into(),
+                branch: "lane-p".into(),
+                ..Default::default()
+            });
+        }
+        let edge = add_edge(tx, P, N, "")?;
+        put_edge_policy(tx, &ref_id(&edge.r#ref), UnlockOn::CodeReady)
+    })
+    .await;
+    set_order(fx, &["pr-1", "pr-2"]).await;
+    (old, head)
+}
+
+/// An empty `order` removes the record.
+async fn set_order(fx: &Fixture, order: &[&str]) {
+    let order: Vec<String> = order.iter().map(|id| (*id).to_owned()).collect();
+    fx.run(move |tx| {
+        let orders = &mut tx.internal().lane_pr_order;
+        if order.is_empty() {
+            orders.remove(P);
+        } else {
+            orders.insert(P.into(), order);
+        }
+        Ok(())
+    })
+    .await;
+}
+
+fn downstream_open(fx: &Fixture) -> bool {
+    fx.daemon.read(|state| {
+        let node = state.get::<v1::PlanNode>(N).expect("node");
+        node_launchable(state, MISSION_LIVE, node)
+    })
+}
+
+#[tokio::test]
+async fn a_lane_with_a_corrupt_pr_order_is_never_marked() {
+    let fx = Fixture::new().await;
+    let (old, head) = pr_lane(&fx).await;
+    let before = fx.revision(P);
+    let gate = v1::IssueCode::GateBlocked;
+    let moved = fx.submit(fx.mark(&old, None)).await;
+    assert_eq!(refused(&moved), (gate, BRANCH_MOVED.to_owned()));
+
+    let orders: [&[&str]; 4] = [&[], &["pr-1"], &["pr-1", "pr-1"], &["pr-1", "pr-3"]];
+    for order in orders {
+        set_order(&fx, order).await;
+        for (sha, branch) in [(&old, None), (&head, None), (&head, Some("lane-p"))] {
+            let receipt = fx.submit(fx.mark(sha, branch)).await;
+            let corrupt = (gate, PR_ORDER_CORRUPT.to_owned());
+            assert_eq!(refused(&receipt), corrupt, "{order:?} {branch:?}");
+        }
+        assert_eq!((fx.stored(), fx.revision(P)), (None, before), "{order:?}");
+        assert!(!downstream_open(&fx), "{order:?}");
+    }
+
+    set_order(&fx, &["pr-1", "pr-2"]).await;
+    let receipt = fx.submit(fx.mark(&head, None)).await;
+    assert_eq!(phase(&receipt), v1::ReceiptPhase::Completed, "{receipt:?}");
+    assert!(downstream_open(&fx), "a good order opens the edge");
+}
+
+#[tokio::test]
+async fn a_pr_order_corrupt_on_either_side_of_admission_refuses_the_mark() {
+    let fx = Fixture::new().await;
+    let (_, head) = pr_lane(&fx).await;
+    let before = fx.revision(P);
+    let good: &[&str] = &["pr-1", "pr-2"];
+    let corrupt: &[&str] = &["pr-1"];
+    for (admitted, written) in [(good, corrupt), (corrupt, good)] {
+        set_order(&fx, admitted).await;
+        let mark = fx.mark(&head, Some("lane-p"));
+        let admission = admit_code_ready(&fx.daemon, &mark).await;
+        assert_eq!(admission.branch.is_ok(), admitted == good);
+        set_order(&fx, written).await;
+        let decided = fx
+            .daemon
+            .host(move |tx| decide_code_ready(tx, &mark, admission).map(drop));
+        let refused = decided.await.expect("host").expect_err("corrupt order");
+        let kind = refused.issue().blockers.as_ref().map(|b| b.kind.as_str());
+        assert_eq!(kind, Some(PR_ORDER_CORRUPT), "{admitted:?}");
+        assert_eq!(
+            (fx.stored(), fx.revision(P)),
+            (None, before),
+            "{admitted:?}"
+        );
+        assert!(!downstream_open(&fx), "{admitted:?}");
+    }
 }
 
 #[tokio::test]

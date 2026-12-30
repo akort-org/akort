@@ -8,13 +8,13 @@ use super::{ContractBump, Locator, ReconcileState, RepoBinding, SpeculativeDep, 
 use crate::error::{Rejection, gate_blocked, revision_conflict};
 use crate::plan_engine::contracts::contract_id;
 use crate::plan_engine::review_gates::{
-    REVIEW_MISSING_OR_STALE, VERIFICATION_MISSING, blocker, current_attestation, lane_pr, node_ref,
-    requires_pr,
+    REVIEW_MISSING_OR_STALE, VERIFICATION_MISSING, blocker, current_attestation, current_pr,
+    node_ref, requires_pr,
 };
 use crate::plan_engine::verify::default_baseline;
+pub(crate) use crate::pr_evidence::{PR_ORDER_CORRUPT, live_incoming, unrecorded};
 #[doc(hidden)]
 pub use crate::pr_evidence::{has_deps, has_obligations, needs_local_tip};
-pub(crate) use crate::pr_evidence::{live_incoming, unrecorded};
 use crate::state::DaemonState;
 use crate::storage::Tx;
 
@@ -29,20 +29,19 @@ pub const LOCAL_TIP_MOVED: &str = "local_tip_moved";
 
 /// H: the linked PR's head for a PR node, `None` until the forge sync observes it; else the head of the passing attestation.
 #[doc(hidden)]
-pub fn evidence_head<'a>(state: &'a DaemonState, node: &v1::PlanNode) -> Option<&'a str> {
+pub fn evidence_head<'a>(
+    state: &'a DaemonState,
+    node: &v1::PlanNode,
+) -> Result<Option<&'a str>, Rejection> {
     if requires_pr(node) {
-        return lane_pr(state, &node.id)
-            .map(|pr| pr.head_sha.as_str())
-            .filter(|head| !head.is_empty());
+        let head = current_pr(state, &node.id)?.map(|pr| pr.head_sha.as_str());
+        return Ok(head.filter(|head| !head.is_empty()));
     }
-    state
-        .internal
-        .nodes
-        .get(&node.id)?
-        .attestation
-        .as_ref()
+    let meta = state.internal.nodes.get(&node.id);
+    Ok(meta
+        .and_then(|meta| meta.attestation.as_ref())
         .filter(|attestation| attestation.passed == Some(true))
-        .map(|attestation| attestation.head_sha.as_str())
+        .map(|attestation| attestation.head_sha.as_str()))
 }
 
 /// Consumed contracts published at a higher version than the lane took or last acknowledged.
@@ -117,7 +116,10 @@ pub fn blockers(state: &DaemonState, env: &str, node_id: &str) -> Vec<v1::Blocke
     if pipelining.moves.contains_key(node_id) {
         out.push(block(node_id, MOVE_IN_PROGRESS));
     }
-    let head = evidence_head(state, node);
+    let head = evidence_head(state, node).unwrap_or_else(|_| {
+        out.push(block(node_id, PR_ORDER_CORRUPT));
+        None
+    });
     for (prerequisite_id, dep) in pipelining.deps_of(node_id) {
         let done = state
             .internal
@@ -166,7 +168,7 @@ pub(crate) fn completion_head(
     if state.internal.pipelining.is_empty() {
         return Ok(None);
     }
-    let head = evidence_head(state, node);
+    let head = evidence_head(state, node)?;
     if requires_pr(node) {
         return Ok(head.map(str::to_owned));
     }
@@ -174,7 +176,7 @@ pub(crate) fn completion_head(
         return Ok(None);
     }
     let repo = RepoBinding::current(tx, &node.id)?;
-    let locator = locate::locator(state, node);
+    let locator = locate::locator(state, node)?;
     match bind_tip(tip, repo.as_ref(), locator.as_ref(), head) {
         Ok(sha) => Ok(Some(sha.to_owned())),
         Err(Unbound::Stale) => Err(revision_conflict(node.revision)),

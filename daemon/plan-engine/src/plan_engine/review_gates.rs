@@ -24,10 +24,9 @@ pub use crate::families::{
     WAITING_ON_CROSS_FAMILY_QUOTA, check_cross_family, context_window_for, family_of,
 };
 pub use crate::mission::control::STAGE_CHECK_UNMET;
+pub use crate::pr_evidence::{PR_ORDER_CORRUPT, requires_pr};
 #[doc(hidden)]
-pub use crate::pr_evidence::bound_pr;
-pub(crate) use crate::pr_evidence::current_pr;
-pub use crate::pr_evidence::requires_pr;
+pub use crate::pr_evidence::{bound_pr, current_pr};
 pub(crate) use crate::review_binding::binding_subject;
 #[doc(hidden)]
 pub use crate::review_binding::{BindingMismatch, binding_matches};
@@ -665,11 +664,6 @@ pub(crate) fn is_merged(pr: &v1::PullRequest) -> bool {
     pr.queue_state == Some(v1::MergeQueueState::Merged as i32)
 }
 
-/// `current_pr` for display and lookups, also `None` when the lane's PR order is corrupt; a decision must tell the two apart.
-pub fn lane_pr<'a>(state: &'a DaemonState, lane_id: &str) -> Option<&'a v1::PullRequest> {
-    current_pr(state, lane_id).ok().flatten()
-}
-
 /// The node's passing attestation, if it was taken at the current `evidence_revision`.
 pub(super) fn current_attestation<'a>(
     state: &'a DaemonState,
@@ -694,7 +688,7 @@ fn pr_blockers(
     let pr = match current_pr(state, lane_id) {
         Ok(Some(pr)) => pr,
         missing => {
-            let reason = missing.map_or("lane_pr_order_corrupt", |_| "no_linked_pr");
+            let reason = missing.map_or(PR_ORDER_CORRUPT, |_| "no_linked_pr");
             out.push(blocker(env, lane_id, lane_ref, reason));
             return out;
         }
@@ -763,7 +757,9 @@ pub fn lane_blockers(
     head_sha: Option<&str>,
 ) -> Result<Vec<v1::Blocker>, DaemonError> {
     let mut out = compute_review_and_finding_blockers(state, sql, env, lane_id)?;
-    if state.get::<v1::PlanNode>(lane_id).is_some_and(requires_pr) {
+    // The gate core of a speculative lane names a corrupt order already.
+    let corrupt = out.iter().any(|b| b.reason_code == PR_ORDER_CORRUPT);
+    if !corrupt && state.get::<v1::PlanNode>(lane_id).is_some_and(requires_pr) {
         out.extend(pr_blockers(state, env, lane_id, head_sha));
     }
     Ok(out)
@@ -783,7 +779,8 @@ pub fn mark_done_blockers(
         return compute_review_and_finding_blockers(state, sql, env, node_id);
     }
     let mut out = lane_blockers(state, sql, env, node_id, None)?;
-    let unmerged_pr = lane_pr(state, node_id).is_some_and(|pr| !is_merged(pr));
+    // A corrupt order is one of the lane blockers already.
+    let unmerged_pr = matches!(current_pr(state, node_id), Ok(Some(pr)) if !is_merged(pr));
     if unmerged_pr {
         out.push(blocker(env, node_id, node_ref(env, node_id), USE_LAND_LANE));
     }
@@ -893,9 +890,10 @@ pub fn lane_gate_with_blockers(
     let head = if gate::needs_local_tip(state, node) {
         gate::evidence_head(state, node)
     } else {
-        lane_pr(state, lane_id).map(|pr| pr.head_sha.as_str())
+        current_pr(state, lane_id).map(|pr| pr.map(|pr| pr.head_sha.as_str()))
     };
-    let head = head.unwrap_or_default().to_owned();
+    // A corrupt order is logged and one of the blockers; the gate then shows no head.
+    let head = head.ok().flatten().unwrap_or_default().to_owned();
     let gate = v1::LaneGate {
         target: Some(target.clone()),
         eligible: blockers.is_empty(),
