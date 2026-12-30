@@ -15,15 +15,16 @@ fn failed(reason: &str) -> InterestPhase {
 
 fn snapshot(interest_id: &str, generation: u64, phase: InterestPhase) -> StoreSnapshot {
     let applied_cursor = (phase == InterestPhase::Live).then_some(1);
-    let mut snapshot = StoreSnapshot::default();
-    snapshot.interests = Arc::new(vec![InterestStatus {
-        interest_id: interest_id.to_owned(),
-        generation,
-        phase,
-        applied_cursor,
-        caught_up: true,
-    }]);
-    snapshot
+    StoreSnapshot {
+        interests: Arc::new(vec![InterestStatus {
+            interest_id: interest_id.to_owned(),
+            generation,
+            phase,
+            applied_cursor,
+            caught_up: true,
+        }]),
+        ..Default::default()
+    }
 }
 
 fn phase(snapshot: &StoreSnapshot, thread_id: &str, has_rows: bool) -> ConversationPhase {
