@@ -66,8 +66,8 @@ The P2s: unreadable MCP drain rows have an explicit close path (`daemon/mcp/src/
    - Wire the **Import pipeline** (`PreviewImport`, `StageImport`, `CommitImport`, `CancelImport`, `RemoveImport` at `daemon.rs:343-347`) for importing existing local repos & sessions.
    - Wire **`UnlinkPr`**, **`WithdrawMerge`**, **`GenerateGuide`**, and **PR Forge Sync (`H4`)** (GitHub/forge PR watcher updating `PullRequest.queue_state = MERGED` and settling `landings` intents).
    - Wire the **live model eval driver (`H8`)** in `daemon/evals` alongside the existing CI structural suite.
-5. **Append-only SQLite migration (`0012_wave4_v1_completion.sql`):**
-   - Strictly after `0008` (Wave 3C) and `0009`–`0011` (Wave 3D-1: `0009_mesh_runtime.sql`, `0010_credential_fences.sql`, `0011_peer_lane.sql`), preserving all applied `0001..=0011` checksums untouched — adding `thread_read_grants`, `account_sources`, `model_approval_policies`, `update_resume_list`, `rotation_attempts`, and `import_sessions`.
+5. **SQLite tables (`daemon/kernel/migrations/0001_init.sql`):**
+   - `thread_read_grants`, `account_sources`, `model_approval_policies`, `update_resume_list`, `rotation_attempts`, and `import_sessions`.
 6. **Red-first TDD in the default role guidelines, with `red_before_green` evidence:**
    - The built-in guidelines for `lead`, `implementer`, `high-reasoning-implementer`, `tester` and `reviewer` make red-first the default, alongside the root-cause and review-convergence policy in [07](07-agent-tooling-and-mcp.md). The reproducing test is written and run **before** production code is edited, and it must fail for the exact target invariant. A test that is already green is caught at once instead of after the fix.
    - Test sensitivity is never proven afterwards by reverting or mutating production files or adding toggles. In a shared worktree that churn lands on sibling lanes, and locking the failing invariant first keeps the production fix minimal and scoped.
