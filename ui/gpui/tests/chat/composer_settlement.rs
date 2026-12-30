@@ -310,6 +310,14 @@ impl Chat {
         });
     }
 
+    fn stage_png(&mut self) {
+        let tid = self.tid();
+        self.h.vcx.update(|_, cx| {
+            let png = Image::from_bytes(ImageFormat::Png, PNG_1X1.to_vec());
+            stage_pasted_image(&tid, &png, cx).expect("stage png");
+        });
+    }
+
     fn quotes(&mut self) -> usize {
         let tid = self.tid();
         self.h.vcx.update(|_, cx| {
@@ -471,34 +479,61 @@ fn an_unanswered_send_survives_a_closed_chat_and_is_found_after_reconnecting(
 
 #[gpui::test]
 fn a_request_that_never_arrived_is_retried_under_its_own_id(cx: &mut TestAppContext) {
-    let mut chat = Chat::open(cx);
-    chat.plan([Fault::LoseRequest, Fault::Refuse]);
-    chat.submit("Lost on the way");
-    chat.wait_until_sent(1);
-    for _ in 0..50 {
-        if chat.shows_waiting() {
-            break;
-        }
-        chat.pump();
-    }
-    assert!(
-        chat.shows_waiting(),
-        "no minute needed once the link failed"
-    );
+    // The store itself repeats a lost queued message once the host says that it never got it.
+    for (mode, store_repeats) in [(Mode::Restart, 0), (Mode::Queue, 1)] {
+        for with_attachment in [false, true] {
+            let case = format!("{mode:?}, attachment: {with_attachment}");
+            let mut chat = Chat::open(cx);
+            let tid = chat.tid();
+            assert!(chat.select(mode));
+            if with_attachment {
+                chat.stage_png();
+            }
+            chat.plan([Fault::LoseRequest]);
+            chat.plan((0..=store_repeats).map(|_| Fault::Refuse));
+            chat.submit("Lost on the way");
+            let unattended = 1 + store_repeats;
+            chat.wait_until_sent(unattended);
+            for _ in 0..50 {
+                if chat.shows_waiting() {
+                    break;
+                }
+                chat.pump();
+            }
+            assert!(chat.shows_waiting(), "no minute needed: {case}");
+            assert!(
+                chat.is_submitting(),
+                "a refused repeat settles nothing: {case}"
+            );
+            assert_eq!(chat.sent().len(), unattended, "{case}");
+            chat.assert_waits_as_a_row("Lost on the way");
 
-    chat.click("agent-chat-queue");
-    chat.wait_until_sent(2);
-    chat.pump();
-    assert!(
-        chat.is_submitting(),
-        "a refused retry says nothing about the first request"
-    );
-    chat.click("agent-chat-queue");
-    chat.wait_until_settled();
-    let sent = chat.sent();
-    assert!(sent.len() == 3 && sent.iter().all(|id| *id == sent[0]));
-    assert_eq!(chat.count("send"), 1);
-    assert_eq!(chat.draft(), "");
+            chat.click("agent-chat-queue");
+            chat.wait_until_sent(unattended + 1);
+            chat.pump();
+            assert!(
+                chat.is_submitting(),
+                "a refused retry says nothing about the first request: {case}"
+            );
+            chat.click("agent-chat-queue");
+            chat.wait_until_settled();
+            let sent = chat.sent();
+            assert_eq!(sent.len(), unattended + 2, "{case}");
+            assert!(sent.iter().all(|id| *id == sent[0]), "{case}");
+            assert_eq!(chat.count("send") + chat.count("steer"), 1, "{case}");
+            let with_files = chat.faults.attachment_sends.load(Ordering::SeqCst);
+            assert_eq!(with_files, if with_attachment { sent.len() } else { 0 });
+            assert_eq!(chat.draft(), "");
+            if mode == Mode::Queue {
+                pump_until(&mut chat.h, |s| !s.snapshot.queue_view(&tid).is_empty());
+                assert_eq!(queued(&chat.h, &tid), ["Lost on the way"], "{case}");
+            }
+            // Staged chips are kept per thread for the whole app, so the next case would see this one's.
+            chat.h
+                .vcx
+                .update(|_, cx| clear_staged_attachments(&tid, cx));
+        }
+    }
 }
 
 #[gpui::test]
@@ -612,10 +647,7 @@ fn a_committed_route_switch_is_never_staged_again(cx: &mut TestAppContext) {
             });
             chat.plan(faults);
             if with_attachment {
-                chat.h.vcx.update(|_, cx| {
-                    let png = Image::from_bytes(ImageFormat::Png, PNG_1X1.to_vec());
-                    stage_pasted_image(&tid, &png, cx).expect("stage png");
-                });
+                chat.stage_png();
             }
             chat.submit("On the new route");
             chat.wait_until_settled();
