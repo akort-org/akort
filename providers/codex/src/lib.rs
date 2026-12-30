@@ -997,8 +997,7 @@ struct HostRecord {
     /// The one agent this host was started for.
     agent_id: String,
     contained: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    worktree: Option<PathBuf>,
+    worktree: PathBuf,
 }
 
 impl HostRecord {
@@ -1013,7 +1012,9 @@ struct BindingRecord {
     resume_attempt_id: String,
     session_gen: i64,
     session_bind_token: String,
+    #[serde(deserialize_with = "Option::deserialize")]
     control_channel_uri: Option<String>,
+    #[serde(deserialize_with = "Option::deserialize")]
     thread_id: Option<String>,
     /// Kept after an exact unbind as durable proof the binding was dropped.
     unbound: bool,
@@ -1851,6 +1852,12 @@ impl CodexLauncher {
                     .into(),
             ));
         }
+        let worktree = std::fs::canonicalize(&context.worktree).map_err(|error| {
+            PoolError::LaunchRefused(format!(
+                "codex: worktree {}: {error}",
+                context.worktree.display()
+            ))
+        })?;
         let account_key = context.account_key.as_str();
         let daemon_state = self.config.daemon_state();
         let socket_dir = ensure_agent_home_dir(&daemon_state, &context.agent_id)
@@ -1984,7 +1991,7 @@ impl CodexLauncher {
             codex_home: codex_home.clone(),
             agent_id: context.agent_id.clone(),
             contained: launched.mode == ContainmentMode::Contained,
-            worktree: std::fs::canonicalize(&context.worktree).ok(),
+            worktree,
         };
         tracing::info!(agent_id = %context.agent_id, pid, mode = ?launched.mode, "codex app-server launched");
         let pinned = {
@@ -2023,7 +2030,7 @@ impl CodexLauncher {
                     dirs,
                     conn,
                     contained: record.contained,
-                    worktree: record.worktree,
+                    worktree: Some(record.worktree),
                 },
                 control_channel_uri: uri,
             }),
@@ -2108,7 +2115,7 @@ impl HostLauncher for CodexLauncher {
                 dirs,
                 conn,
                 contained: record.contained,
-                worktree: record.worktree,
+                worktree: Some(record.worktree),
             })
         })
     }
@@ -4494,7 +4501,16 @@ mod tests {
         };
         let path = dirs.meta.join(HOST_FILE);
         let whole: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        for field in ["socket", "codex_home", "agent_id", "contained"] {
+        for field in [
+            "socket",
+            "pid",
+            "start_identity",
+            "account_key",
+            "codex_home",
+            "agent_id",
+            "contained",
+            "worktree",
+        ] {
             let mut partial = whole.clone();
             assert!(partial.as_object_mut().unwrap().remove(field).is_some());
             std::fs::write(&path, partial.to_string()).unwrap();
@@ -4513,25 +4529,49 @@ mod tests {
     }
 
     #[test]
-    fn a_binding_record_without_its_unbound_flag_is_refused() {
+    fn a_binding_record_missing_any_key_is_refused() {
         let dir = akort_daemon_kernel::test_support::TempDir::new("codex-binding");
         std::fs::create_dir_all(&dir.0).unwrap();
         let path = dir.0.join("tok.json");
-        let mut record = json!({
-            "resume_attempt_id": "resume",
-            "session_gen": 1,
-            "session_bind_token": "tok",
-            "control_channel_uri": null,
-            "thread_id": null,
-            "unbound": false,
-        });
-        std::fs::write(&path, record.to_string()).unwrap();
+        let whole = serde_json::to_value(BindingRecord {
+            resume_attempt_id: "resume".into(),
+            session_gen: 1,
+            session_bind_token: "tok".into(),
+            control_channel_uri: None,
+            thread_id: None,
+            unbound: false,
+        })
+        .unwrap();
+        std::fs::write(&path, whole.to_string()).unwrap();
         assert!(read_record(&path).unwrap().is_some());
-        record.as_object_mut().unwrap().remove("unbound");
-        std::fs::write(&path, record.to_string()).unwrap();
-        let refused = read_record(&path);
+        for field in whole.as_object().unwrap().keys() {
+            let mut partial = whole.clone();
+            partial.as_object_mut().unwrap().remove(field).unwrap();
+            std::fs::write(&path, partial.to_string()).unwrap();
+            let refused = read_record(&path);
+            assert!(
+                matches!(&refused, Err(PoolError::Launch(reason)) if reason.contains(field)),
+                "{field}: {refused:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_host_whose_worktree_does_not_resolve_is_never_started() {
+        let dir = akort_daemon_kernel::test_support::TempDir::new("codex-no-worktree");
+        let (app, _config) = codex_fixture(&dir, []);
+        let launcher = app.supervisor.launcher();
+        let key = akort_daemon_kernel::test_support::key("a1", "codex", "acct");
+        let missing = dir.0.join("gone");
+        let context = launcher
+            .host_context(&key, &worktree_spec(&missing, BTreeMap::new()))
+            .unwrap();
+        std::fs::remove_dir_all(&missing).unwrap();
+        let slot = host_slot("acct", "a1");
+        launcher.contexts.lock().insert(slot.clone(), context);
+        let refused = launcher.start(&slot, "inst").await.map(|_| ());
         assert!(
-            matches!(&refused, Err(PoolError::Launch(reason)) if reason.contains("unbound")),
+            matches!(&refused, Err(PoolError::LaunchRefused(reason)) if reason.contains("codex: worktree")),
             "{refused:?}"
         );
     }

@@ -84,7 +84,7 @@ pub(super) fn write_host_record(dirs: &HostDirs, pid: u32, codex_home: &Path, ag
         codex_home: codex_home.to_path_buf(),
         agent_id: agent_id.to_owned(),
         contained: false,
-        worktree: None,
+        worktree: "/".into(),
     };
     std::fs::write(
         instance.join(HOST_FILE),
