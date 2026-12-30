@@ -158,6 +158,24 @@ async fn artboards_over_the_limits_are_drawn_smaller() {
     }
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn a_picture_fits_the_tighter_limits_of_its_project() {
+    let source =
+        "design \"D\" version=1 {\nartboard \"A\" id=\"a\" w=101 h=10 fill=#ffffff {}\n}\n";
+    let manifest = "name = \"p\"\n\n[limits]\nmax_render_edge = 100\n";
+    let files = [("a.akd", source), ("akdesign.toml", manifest)]
+        .map(|(path, text)| (path.to_owned(), text.as_bytes().to_vec()));
+    let bundle = DesignBundle::new("a.akd", files.into()).unwrap();
+    let design = load_design(bundle.encode(), bundle.digest(), None)
+        .await
+        .unwrap();
+    assert_eq!(design.picture_limits().edge, 100);
+    let picture = design.first.as_ref().unwrap().result.as_ref().unwrap();
+    assert_eq!(picture.size, [100, 10]);
+    assert!(picture.scale < 1.0 && picture.origin.is_some());
+}
+
 /// Compares every point that is not within a pixel of an edge with what the engine finds there.
 #[cfg(unix)]
 #[tokio::test]

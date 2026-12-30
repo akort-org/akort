@@ -16,7 +16,7 @@ use super::{
     sharper_step, stepped_zoom,
 };
 use crate::design_inspector::fetch::Job;
-use crate::design_inspector::loader::{DesignLoadError, LoadedDesign, PictureLimits, PictureStep};
+use crate::design_inspector::loader::{DesignLoadError, LoadedDesign, PictureStep};
 use crate::design_inspector::presence::{OpenWindows, PaintedFrame};
 use crate::design_inspector::scene::Artboard;
 use crate::design_inspector::state::ArtifactCacheKey;
@@ -390,7 +390,7 @@ pub(super) fn ask_for_sharper(weak: &WeakEntity<DesktopSession>, window: &Window
         picture.step,
         density,
         map.page_size(),
-        PictureLimits::of_viewer(),
+        shown.design.picture_limits(),
         |step| state.refused.contains(&step),
     );
     let Some(step) = step else {

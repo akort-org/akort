@@ -5,7 +5,7 @@ use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use akort_design::ir::CapabilityDiagnostic;
-use akort_design::{ErrorCode, NodeId};
+use akort_design::{DesignLimits, ErrorCode, NodeId};
 use akort_design_host::{
     ArtboardPicture, DesignBundle, DesignHostError, DesignJobs, DesignStage, StageMode,
     StagedDocument, scratch_outside,
@@ -117,8 +117,13 @@ pub struct PictureLimits {
 }
 
 impl PictureLimits {
+    /// The limits of a design whose project file asks for nothing tighter.
+    #[cfg(test)]
     pub fn of_viewer() -> Self {
-        let limits = akort_design_host::engine_config().limits;
+        Self::within(&akort_design_host::engine_config().limits)
+    }
+
+    fn within(limits: &DesignLimits) -> Self {
         Self {
             edge: limits.max_render_edge.min(MAX_PICTURE_EDGE),
             pixels: limits.max_render_pixels,
@@ -136,7 +141,9 @@ impl PictureLimits {
         // Each side rounds up by less than a pixel: solves (width * s + 1) * (height * s + 1) = pixels.
         let (sides, area) = (width + height, width * height);
         let root = (sides * sides + 4.0 * area * (pixels - 1.0)).sqrt();
-        scale.min((root - sides) / (2.0 * area))
+        // A picture whose longer side is one pixel always fits.
+        let by_pixels = (root - sides) / (2.0 * area);
+        scale.min(by_pixels.max(1.0 / width.max(height)))
     }
 
     pub fn allow(self, page_size: [f64; 2], step: PictureStep) -> bool {
@@ -160,6 +167,12 @@ struct StagedDesign {
     sha256: String,
 }
 
+impl StagedDesign {
+    fn picture_limits(&self) -> PictureLimits {
+        PictureLimits::within(self.stage.engine().limits())
+    }
+}
+
 /// A design whose bytes matched the expected digest.
 pub struct LoadedDesign {
     pub scene: DesignScene,
@@ -180,6 +193,11 @@ impl fmt::Debug for LoadedDesign {
 }
 
 impl LoadedDesign {
+    /// The engine limits of this design, which its project file may tighten, within those of the viewer.
+    pub fn picture_limits(&self) -> PictureLimits {
+        self.staged.picture_limits()
+    }
+
     pub fn sha256(&self) -> &str {
         &self.staged.sha256
     }
@@ -294,6 +312,6 @@ fn picture(
     let (stage, document) = (&staged.stage, &staged.document);
     let artboard = NodeId::from(artboard);
     let extent = stage.picture_extent(document, &artboard)?.map(f64::from);
-    let scale = PictureLimits::of_viewer().fit(extent, f64::from(step.scale()));
+    let scale = staged.picture_limits().fit(extent, f64::from(step.scale()));
     stage.picture(document, &artboard, scale as f32)
 }

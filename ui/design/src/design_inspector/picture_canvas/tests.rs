@@ -256,6 +256,12 @@ fn the_limits_shrink_what_is_too_long_or_too_large() {
         assert!(scale < 1.0 && w * h <= limits.pixels as f64, "{page:?}");
         assert!(w.max(h) <= f64::from(limits.edge), "{page:?}");
     }
+    let one_pixel = PictureLimits {
+        edge: 100,
+        pixels: 1,
+    };
+    let scale = one_pixel.fit([300.0, 200.0], 1.0);
+    assert!(scale > 0.0 && 300.0 * scale <= 1.0);
     assert!(!limits.allow([9_000.0, 100.0], PictureStep::X1));
     assert!(limits.allow([2_048.0, 100.0], PictureStep::X2));
 }
