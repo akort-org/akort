@@ -70,6 +70,7 @@ struct ScanItem {
     detail: Option<String>,
     project_key: Option<String>,
     message_count: Option<u32>,
+    workspace_root: Option<String>,
 }
 
 const MAX_SESSION_TURNS: usize = 5_000;
@@ -273,6 +274,11 @@ fn structured_item(entry: &str) -> Option<ScanItem> {
         explicit_project_key,
         explicit_message_count,
     );
+    let workspace_root = value
+        .get("workspace_root")
+        .and_then(serde_json::Value::as_str)
+        .filter(|_| matches!(item_kind.as_deref(), Some("project" | "thread")))
+        .map(str::to_owned);
     let non_turn_entity = matches!(item_kind.as_deref(), Some("project" | "mcp_server"));
     let skipped = value
         .get("skipped")
@@ -287,6 +293,7 @@ fn structured_item(entry: &str) -> Option<ScanItem> {
         detail,
         project_key,
         message_count,
+        workspace_root,
     })
 }
 
@@ -319,6 +326,7 @@ fn snapshot_items(path: &str, source: &ImportSource) -> Result<Vec<ScanItem>, Re
             detail,
             project_key,
             message_count,
+            workspace_root: None,
         }]
     };
     let mut items = Vec::new();
@@ -348,6 +356,7 @@ fn snapshot_items(path: &str, source: &ImportSource) -> Result<Vec<ScanItem>, Re
                 detail: None,
                 project_key: None,
                 message_count: None,
+                workspace_root: None,
             };
         }
         if !item.skipped {
@@ -382,6 +391,7 @@ fn snapshot_items(path: &str, source: &ImportSource) -> Result<Vec<ScanItem>, Re
                 detail: None,
                 project_key: None,
                 message_count: None,
+                workspace_root: None,
             });
         }
     }
@@ -2144,7 +2154,7 @@ impl Shared {
                             project_key: item.project_key.clone(),
                             message_count: item.message_count,
                             selected: Some(disposition != v1::ImportItemDisposition::Skipped),
-                            workspace_root: None,
+                            workspace_root: item.workspace_root.clone(),
                             updated_at: None,
                             verified_existing_copy: None,
                         }
@@ -4641,6 +4651,54 @@ mod tests {
             }),
             Err(ClientError::NotFound(_))
         ));
+    }
+
+    #[test]
+    fn snapshot_preview_carries_only_the_workspace_root_an_entry_names() {
+        let (backend, _controls) = ShadowBackend::atlas();
+        let shared = &backend.shared;
+        let entry = |id: &str, kind: &str, root: Option<&str>| {
+            serde_json::json!({
+                "source_path": id,
+                "item_kind": kind,
+                "detail": "/repos/detail",
+                "workspace_root": root,
+                "turns": [{"assistant": false, "text": "hello"}],
+            })
+            .to_string()
+        };
+        inject_seed_import_source(
+            &mut shared.world.lock(),
+            "codex".into(),
+            "/src/codex-roots".into(),
+            "fp-roots".into(),
+            "Codex".into(),
+            vec![
+                entry("project", "project", Some("/repos/app")),
+                entry("thread", "thread", Some("/repos/app")),
+                entry("rootless", "thread", None),
+                entry("server", "mcp_server", Some("/repos/app")),
+            ],
+        )
+        .unwrap();
+        let preview = shared
+            .preview_import(v1::PreviewImportRequest {
+                meta: meta(v1::Target::default(), 0),
+                source_ref: Some(v1::Ref {
+                    kind: "codex".into(),
+                    id: "/src/codex-roots".into(),
+                    ..Default::default()
+                }),
+            })
+            .unwrap();
+        let world = shared.world.lock();
+        let roots: Vec<Option<&str>> = world.plan_w4.imports[&preview.result.unwrap().id]
+            .items
+            .iter()
+            .map(|item| item.workspace_root.as_deref())
+            .collect();
+        let app = Some("/repos/app");
+        assert_eq!(roots, [app, app, None, None]);
     }
 
     #[test]

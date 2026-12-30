@@ -407,7 +407,7 @@ fn t3_uuid_and_agent_slug_hash_project_keys_never_become_display_names() {
         Some("horizonmc"),
         Some(u),
     );
-    let t3_j = make_item("m-t3", "t-t3-join", "thread", None, None, Some(u));
+    let t3_j = make_item("m-t3", "t-t3-join", "thread", Some(h), None, Some(u));
     let t3_s = make_item(
         "m-t3",
         "t-t3-solo",

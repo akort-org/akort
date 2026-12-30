@@ -115,12 +115,6 @@ fn extract_item_workspace_path(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .or_else(|| {
-            (classify_import_item_group(item) == ImportItemGroup::Projects)
-                .then(|| item.detail.as_deref().map(str::trim))
-                .flatten()
-                .filter(|s| looks_like_folder_path(s))
-        })
-        .or_else(|| {
             (source_kind == ImportSourceKind::Repo)
                 .then(|| manifest.source_ref.as_ref().map(|r| r.id.trim()))
                 .flatten()
@@ -208,25 +202,6 @@ pub(super) fn display_item_label(item: &v1::ImportItem, group: ImportItemGroup) 
     }
 }
 
-fn resolve_item_raw_path(
-    manifest: &v1::ImportManifest,
-    item: &v1::ImportItem,
-    source_kind: ImportSourceKind,
-    project_roots: &HashMap<&str, String>,
-) -> Option<String> {
-    extract_item_workspace_path(manifest, item, source_kind).or_else(|| {
-        (classify_import_item_group(item) == ImportItemGroup::Threads)
-            .then(|| {
-                item.project_key
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .and_then(|pk| project_roots.get(pk).cloned())
-            })
-            .flatten()
-    })
-}
-
 pub(super) fn discover_workspaces_from_parts_with_aliases<'a>(
     manifests: &[&'a v1::ImportManifest],
     items_for: impl Fn(&str) -> Vec<&'a v1::ImportItem>,
@@ -251,26 +226,6 @@ pub(super) fn discover_workspaces_from_parts_with_aliases<'a>(
         let ws_source = source_kind_to_workspace_source(source_kind);
         let items = items_for(manifest_id);
 
-        // Join legacy thread rows lacking `workspace_root` onto their manifest project's root.
-        let mut project_roots: HashMap<&str, String> = HashMap::new();
-        for item in &items {
-            if item.disposition == Some(v1::ImportItemDisposition::Skipped as i32)
-                || parse_skipped_cap_summary(&item.source_path).is_some()
-                || classify_import_item_group(item) != ImportItemGroup::Projects
-            {
-                continue;
-            }
-            if let Some(project_key) = item
-                .project_key
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                && let Some(root) = extract_item_workspace_path(manifest, item, source_kind)
-            {
-                project_roots.entry(project_key).or_insert(root);
-            }
-        }
-
         // Scope known roots strictly to this manifest so onboarding matches daemon resolution.
         let mut raw_aliased: Vec<String> = Vec::new();
         let mut seen_raw: HashSet<String> = HashSet::new();
@@ -281,8 +236,7 @@ pub(super) fn discover_workspaces_from_parts_with_aliases<'a>(
             {
                 continue;
             }
-            let Some(raw_path) = resolve_item_raw_path(manifest, item, source_kind, &project_roots)
-            else {
+            let Some(raw_path) = extract_item_workspace_path(manifest, item, source_kind) else {
                 continue;
             };
             let aliased = apply_root_aliases(&raw_path, root_aliases);

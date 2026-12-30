@@ -107,6 +107,11 @@ fn detect_local_sources_under_finds_present_installations() {
     assert_eq!(detected[0].display_path, "~/.t3/userdata");
     assert_eq!(detected[1].kind, ImportSourceKind::ClaudeCode);
     assert_eq!(detected[1].display_path, "~/.claude");
+    for source in &detected {
+        assert!(source.kind.is_snapshot());
+        assert_eq!(source.display_path, source.kind.placeholder());
+        assert!(PathBuf::from(&source.full_path).exists());
+    }
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -222,7 +227,7 @@ fn workspace_dedup_and_active_default_selection_work(cx: &mut gpui::TestAppConte
 }
 
 #[test]
-fn legacy_thread_items_without_workspace_root_join_via_project_key() {
+fn a_thread_without_a_workspace_root_joins_no_workspace() {
     let now_ms: i64 = 1_800_000_000_000;
     let mk_ts = |ms: i64| {
         akort_proto::utc_to_timestamp(chrono::DateTime::from_timestamp_millis(ms).unwrap())
@@ -230,7 +235,7 @@ fn legacy_thread_items_without_workspace_root_join_via_project_key() {
     let manifest = v1::ImportManifest {
         r#ref: Some(v1::Ref {
             kind: "imports".to_owned(),
-            id: "imp-legacy".to_owned(),
+            id: "imp-1".to_owned(),
             revision: 1,
             environment_id: "env-local".to_owned(),
         }),
@@ -245,26 +250,26 @@ fn legacy_thread_items_without_workspace_root_join_via_project_key() {
         ..Default::default()
     };
     let mut project = make_item("proj-1", Some("project"), v1::ImportItemDisposition::New);
-    project.manifest_id = "imp-legacy".to_owned();
-    project.project_key = Some("key-legacy".to_owned());
-    project.title = Some("legacy-app".to_owned());
-    project.workspace_root = Some("/projects/legacy-app".to_owned());
+    project.manifest_id = "imp-1".to_owned();
+    project.project_key = Some("key-app".to_owned());
+    project.title = Some("app".to_owned());
+    project.workspace_root = Some("/projects/app".to_owned());
     project.updated_at = Some(mk_ts(now_ms - 60_000));
 
     let mut thread = make_item("thr-1", Some("thread"), v1::ImportItemDisposition::New);
-    thread.manifest_id = "imp-legacy".to_owned();
-    thread.project_key = Some("key-legacy".to_owned());
+    thread.manifest_id = "imp-1".to_owned();
+    thread.project_key = Some("key-app".to_owned());
     thread.workspace_root = None;
     thread.updated_at = Some(mk_ts(now_ms - 30_000));
 
     let workspaces =
         discover_workspaces_from_parts(&[&manifest], |_| vec![&project, &thread], &[], &[], now_ms);
     assert_eq!(workspaces.len(), 1);
-    assert_eq!(workspaces[0].canonical_path, "/projects/legacy-app");
-    assert_eq!(workspaces[0].thread_count, 1);
+    assert_eq!(workspaces[0].canonical_path, "/projects/app");
+    assert_eq!(workspaces[0].thread_count, 0);
     assert_eq!(
         workspaces[0].manifest_bindings[0].item_ids,
-        vec!["proj-1".to_owned(), "thr-1".to_owned()]
+        vec!["proj-1".to_owned()]
     );
 }
 
