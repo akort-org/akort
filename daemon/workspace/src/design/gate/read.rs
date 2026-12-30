@@ -5,7 +5,8 @@ use akort_proto::v1;
 use rusqlite::{OptionalExtension, params};
 
 use super::bound;
-use super::native::{NativeAttachment, verify_native_attachment_digest};
+use super::native::{NativeAttachment, NativeBindingMeta, SourceClaim, source_claim};
+use super::pass::WitnessPass;
 use super::revocation::read_waiver_revocation;
 use crate::authz::ReadScope;
 use crate::error::{DaemonError, not_found};
@@ -62,13 +63,55 @@ fn gate_revision_artifact(
     }
 }
 
+/// A gate as the ledger has it; an open one still depends on the design files.
+#[must_use]
+pub struct UncheckedDesignGate {
+    gate: v1::DesignGate,
+    source: Option<NativeBindingMeta>,
+}
+
+impl UncheckedDesignGate {
+    fn settled(gate: v1::DesignGate) -> Self {
+        Self { gate, source: None }
+    }
+
+    /// Hashes the design files, so call it on a blocking thread and without a lock on the projection.
+    pub fn verify(self) -> v1::DesignGate {
+        let Some(source) = self.source else {
+            return self.gate;
+        };
+        let target = self.gate.target.as_ref();
+        let node_id = target.map_or("", |target| target.node_id());
+        let check = WitnessPass::default().check(&source.root, &source.witness);
+        if check.opens_gate(node_id) {
+            self.gate
+        } else {
+            pending_gate(self.gate.target, self.gate.artifact)
+        }
+    }
+}
+
+fn pending_gate(
+    target: Option<v1::Target>,
+    artifact: Option<v1::DesignArtifact>,
+) -> v1::DesignGate {
+    v1::DesignGate {
+        target,
+        state: Some(v1::DesignGateState::Pending as i32),
+        artifact,
+        decided_by: None,
+        reason: None,
+        decided_at: None,
+    }
+}
+
+/// Reads the ledger only; [`UncheckedDesignGate::verify`] looks at the design files.
 pub fn get_design_gate(
     state: &DaemonState,
     sql: &rusqlite::Connection,
     target: &v1::Target,
-) -> Result<v1::DesignGate, DaemonError> {
-    // Require `entity_id` (matching `daemon.rs`'s `ReadScope::Plan { node_id: target.entity_id }`) so a
-    // `node_id`-only read can never bypass node-level mission authorization before `canonical_design_gate_target` is wired.
+) -> Result<UncheckedDesignGate, DaemonError> {
+    // `read_design_gate` passes a canonical target; a direct caller must name the authorized `entity_id` too.
     let entity_id_field = target.entity_id.as_deref().filter(|id| !id.is_empty());
     let node_id_field = target.node_id.as_deref().filter(|id| !id.is_empty());
     let node_id = match (entity_id_field, node_id_field) {
@@ -151,7 +194,7 @@ pub fn get_design_gate(
     {
         let decided_at =
             chrono::DateTime::from_timestamp_millis(revocation.decided_at_ms).map(crate::clock::ts);
-        return Ok(v1::DesignGate {
+        return Ok(UncheckedDesignGate::settled(v1::DesignGate {
             target: Some(resolved_target),
             state: Some(v1::DesignGateState::Revise as i32),
             artifact: Some(gate_revision_artifact(
@@ -163,7 +206,7 @@ pub fn get_design_gate(
             decided_by: Some(revocation.approver),
             reason: None,
             decided_at,
-        });
+        }));
     }
     let Some((
         _revision_raw,
@@ -176,14 +219,10 @@ pub fn get_design_gate(
         waiver_reason,
     )) = row
     else {
-        return Ok(v1::DesignGate {
-            target: Some(resolved_target),
-            state: Some(v1::DesignGateState::Pending as i32),
-            artifact: None,
-            decided_by: None,
-            reason: None,
-            decided_at: None,
-        });
+        return Ok(UncheckedDesignGate::settled(pending_gate(
+            Some(resolved_target),
+            None,
+        )));
     };
     let revision = sql_rev;
     let artifact = match (
@@ -242,35 +281,40 @@ pub fn get_design_gate(
             ));
         }
     };
-    let native_ok = verify_native_attachment_digest(
-        state,
-        sql,
-        &NativeAttachment {
-            plan_id: &meta.mission_id,
-            node_id,
-            revision,
-            artifact_kind: artifact_kind.as_deref(),
-            artifact_ref: artifact_ref.as_deref(),
-            expected_digest: content_digest.as_deref(),
-        },
-    )?;
-    let stale_open = matches!(decision, DesignDecision::Approved | DesignDecision::Waived)
-        && (!native_ok
-            || !bound(state, node_id).is_some_and(|binding| {
-                binding.revision == revision
-                    && binding.decision == decision
-                    && binding.content_digest == content_digest
-                    && binding.node_revision == node.structural_revision
-            }));
-    if stale_open {
-        return Ok(v1::DesignGate {
-            target: Some(resolved_target),
-            state: Some(v1::DesignGateState::Pending as i32),
-            artifact,
-            decided_by: None,
-            reason: None,
-            decided_at: None,
+    let mut source = None;
+    if matches!(decision, DesignDecision::Approved | DesignDecision::Waived) {
+        let is_mirrored = bound(state, node_id).is_some_and(|binding| {
+            binding.revision == revision
+                && binding.decision == decision
+                && binding.content_digest == content_digest
+                && binding.node_revision == node.structural_revision
         });
+        let claim = if is_mirrored {
+            source_claim(
+                state,
+                sql,
+                &NativeAttachment {
+                    plan_id: &meta.mission_id,
+                    node_id,
+                    revision,
+                    artifact_kind: artifact_kind.as_deref(),
+                    artifact_ref: artifact_ref.as_deref(),
+                    expected_digest: content_digest.as_deref(),
+                },
+            )?
+        } else {
+            SourceClaim::Broken
+        };
+        match claim {
+            SourceClaim::NoFiles => {}
+            SourceClaim::Unchecked(binding) => source = Some(binding),
+            SourceClaim::Broken => {
+                return Ok(UncheckedDesignGate::settled(pending_gate(
+                    Some(resolved_target),
+                    artifact,
+                )));
+            }
+        }
     }
     let proto_state = match decision {
         DesignDecision::Pending => v1::DesignGateState::Pending,
@@ -281,12 +325,15 @@ pub fn get_design_gate(
     let decided_at = decided_at_ms
         .and_then(chrono::DateTime::from_timestamp_millis)
         .map(crate::clock::ts);
-    Ok(v1::DesignGate {
-        target: Some(resolved_target),
-        state: Some(proto_state as i32),
-        artifact,
-        decided_by: approver,
-        reason: waiver_reason,
-        decided_at,
+    Ok(UncheckedDesignGate {
+        gate: v1::DesignGate {
+            target: Some(resolved_target),
+            state: Some(proto_state as i32),
+            artifact,
+            decided_by: approver,
+            reason: waiver_reason,
+            decided_at,
+        },
+        source,
     })
 }

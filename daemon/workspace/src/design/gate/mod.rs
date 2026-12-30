@@ -7,6 +7,7 @@ mod commands;
 mod decide;
 mod implement;
 mod native;
+mod pass;
 mod read;
 mod revocation;
 mod scope;
@@ -21,7 +22,9 @@ use crate::error::{Rejection, invalid, issue, not_found};
 use crate::state::{DaemonState, DesignBinding, DesignDecision, NodeMeta};
 use crate::storage::Tx;
 
-pub use self::check::{check_design_gate, check_design_gate_for_grant, design_gate_open};
+pub use self::check::{
+    check_design_gate, check_design_gate_for_grant, design_gate_open, verify_design_gate,
+};
 pub use self::cleanup::cleanup_compacted_node_meta;
 pub use self::commands::{
     AdmittedDesignAttachment, DesignSource, VerifiedDesign, approve_design_command, attach_design,
@@ -30,7 +33,12 @@ pub use self::commands::{
 };
 pub use self::decide::{approve_design, revise_design, waive_design_gate};
 pub use self::implement::check_design_gate_for_implement;
-pub use self::read::{canonical_design_gate_target, design_gate_read_scope, get_design_gate};
+#[doc(hidden)]
+pub use self::native::NativeBindingMeta;
+pub use self::pass::{WitnessCheck, WitnessPass};
+pub use self::read::{
+    UncheckedDesignGate, canonical_design_gate_target, design_gate_read_scope, get_design_gate,
+};
 pub use self::scope::{UI_GLOBS, is_ui_path, is_ui_scope, scope_covers};
 
 pub(crate) fn bound<'a>(state: &'a DaemonState, node_id: &str) -> Option<&'a DesignBinding> {

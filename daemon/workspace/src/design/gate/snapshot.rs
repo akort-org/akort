@@ -59,4 +59,4 @@ pub(super) fn carry_design_snapshot(
     Ok(())
 }
 
-const DESIGN_MEDIA_TYPE: &str = "application/vnd.akort.design+json";
+const DESIGN_MEDIA_TYPE: &str = "application/vnd.akort.design-bundle";

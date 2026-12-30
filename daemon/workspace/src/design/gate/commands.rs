@@ -1,24 +1,22 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Design attachment and the design command handlers.
 
-use std::path::PathBuf;
-
 use akort_proto::v1;
 use akort_proto::v1::IssueCode;
 use rusqlite::params;
 
 use super::decide::{decide_rev, waive_design_gate};
 use super::native::{NativeBindingMeta, write_native_binding};
+use super::pass::WitnessPass;
 use super::snapshot::register_design_snapshot;
 use super::{bind, next_revision, node_meta, sql_failed, sql_revision};
 use crate::daemon::Actor;
-use crate::design::engine::{artifact_sha256, read_artifact};
-use crate::error::{Rejection, invalid, issue, not_found, revision_conflict, unsupported};
+use crate::error::{Rejection, invalid, issue, not_found, revision_conflict};
 use crate::state::{DesignBinding, DesignDecision, NodeMeta};
 use crate::storage::{Accepted, Decision, Tx};
 
 pub enum DesignSource<'a> {
-    /// A repo-relative `*.akort.design.json`.
+    /// A repo-relative `.akd`, `.akdesign` or `.fig` file.
     Path(&'a str),
     /// A user-integrated reference such as a `.fig` file.
     External(&'a str),
@@ -34,7 +32,9 @@ pub fn attach_design(
     let (node, meta) = node_meta(tx, node_id)?;
     akort_proto::validate_sha256("content_digest", content_digest).map_err(|_| invalid())?;
     let (kind, reference) = match source {
-        DesignSource::Path(path) if path.ends_with(".akort.design.json") => ("akort_design", path),
+        DesignSource::Path(path) if akort_proto::design_path_stem(path).is_some() => {
+            ("akort_design", path)
+        }
         DesignSource::Path(_) => return Err(invalid()),
         DesignSource::External(reference) if !reference.is_empty() => ("external_fig", reference),
         DesignSource::External(_) => return Err(invalid()),
@@ -100,11 +100,10 @@ fn owner_actor_from_tx(tx: &Tx) -> Result<Actor, Rejection> {
 #[doc(hidden)]
 pub enum VerifiedDesign {
     External,
+    /// The bundle of `binding.witness` is stored and has the requested digest.
     Local {
-        project_id: String,
-        root: PathBuf,
-        workspace_id: Option<String>,
-        from_repo_binding: bool,
+        binding: NativeBindingMeta,
+        bundle_bytes: u64,
     },
 }
 
@@ -121,74 +120,43 @@ pub fn attach_design_command(
     admitted: AdmittedDesignAttachment,
 ) -> Decision {
     let (node_id, meta) = command_node_and_mission(tx, &request.meta)?;
-    let verified = admitted.result?;
-    let mut local_binding: Option<NativeBindingMeta> = None;
-    let mut snapshot_bytes: Option<u64> = None;
-    if let VerifiedDesign::Local {
-        project_id,
-        root,
-        workspace_id,
-        from_repo_binding,
-    } = verified
-    {
-        let current_project = tx
-            .get::<v1::Mission>(&meta.mission_id)
-            .map(|m| m.project_id.as_str());
-        if current_project != Some(project_id.as_str()) {
+    let (source, local) = match (request.source.as_ref(), admitted.result?) {
+        (
+            Some(v1::attach_design_request::Source::Path(path)),
+            VerifiedDesign::Local {
+                binding,
+                bundle_bytes,
+            },
+        ) => (DesignSource::Path(path), Some((binding, bundle_bytes))),
+        (
+            Some(v1::attach_design_request::Source::ExternalRef(reference)),
+            VerifiedDesign::External,
+        ) => (DesignSource::External(reference), None),
+        _ => return Err(invalid()),
+    };
+    if let Some((binding, _)) = &local {
+        let is_current = binding
+            .is_current(tx.state(), tx.sql, &meta.mission_id)
+            .map_err(sql_failed)?;
+        let mut pass = WitnessPass::default();
+        if !is_current
+            || !pass
+                .check(&binding.root, &binding.witness)
+                .opens_gate(&node_id)
+        {
             return Err(revision_conflict(0));
         }
-        let current_bound =
-            crate::docs::bound_root(tx.sql, &project_id).map_err(|_| unsupported())?;
-        if from_repo_binding {
-            if current_bound.as_deref() != Some(root.as_path()) {
-                return Err(revision_conflict(0));
-            }
-        } else {
-            if current_bound.is_some() {
-                return Err(revision_conflict(0));
-            }
-            let current_ws = tx
-                .get::<v1::Project>(&project_id)
-                .and_then(|p| p.workspace_ref.as_ref())
-                .map(|ws| ws.id.as_str())
-                .filter(|id| !id.trim().is_empty());
-            if current_ws != workspace_id.as_deref() {
-                return Err(revision_conflict(0));
-            }
-        }
-        if let Some(v1::attach_design_request::Source::Path(rel_path)) = request.source.as_ref() {
-            let bytes = read_artifact(&root, rel_path).map_err(|_| revision_conflict(0))?;
-            if artifact_sha256(&bytes) != request.content_digest {
-                return Err(revision_conflict(0));
-            }
-            snapshot_bytes = Some(bytes.len() as u64);
-        }
-        local_binding = Some(NativeBindingMeta {
-            project_id,
-            root: root.to_string_lossy().into_owned(),
-            workspace_id,
-            from_repo_binding,
-        });
     }
-    let source = match request.source.as_ref() {
-        Some(v1::attach_design_request::Source::Path(path)) => DesignSource::Path(path),
-        Some(v1::attach_design_request::Source::ExternalRef(reference)) => {
-            DesignSource::External(reference)
-        }
-        None => return Err(invalid()),
-    };
     let rev = attach_design(tx, &node_id, source, &request.content_digest)?;
-    if let Some(binding) = local_binding.as_ref() {
+    if let Some((binding, bundle_bytes)) = &local {
         write_native_binding(tx, &meta.mission_id, &node_id, rev, binding)?;
-    }
-    if let Some(size_bytes) = snapshot_bytes {
         register_design_snapshot(
             tx,
             &meta.mission_id,
             &node_id,
             rev,
             &request.content_digest,
-            size_bytes,
+            *bundle_bytes,
         );
     }
     Ok(Accepted::completed(

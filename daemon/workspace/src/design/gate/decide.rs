@@ -7,8 +7,9 @@ use rusqlite::{OptionalExtension, params};
 use sha2::Digest;
 
 use super::native::{
-    NativeAttachment, read_native_binding, verify_native_attachment_digest, write_native_binding,
+    NativeAttachment, check_native_source, read_native_binding, write_native_binding,
 };
+use super::pass::WitnessPass;
 use super::revocation::{WaiverRevocation, revocation_key};
 use super::snapshot::carry_design_snapshot;
 use super::{bind, bound, gate_state, next_revision, node_meta, sql_failed, sql_revision};
@@ -74,10 +75,9 @@ pub(super) fn decide_rev(
                 )
                 .optional()
                 .map_err(sql_failed)?;
-            let native_ok = match row {
-                Some((kind, reference, digest)) => verify_native_attachment_digest(
-                    tx.state(),
-                    tx.sql,
+            let is_unchanged = match row {
+                Some((kind, reference, digest)) => check_native_source(
+                    tx,
                     &NativeAttachment {
                         plan_id: &meta.mission_id,
                         node_id,
@@ -86,11 +86,12 @@ pub(super) fn decide_rev(
                         artifact_ref: reference.as_deref(),
                         expected_digest: digest.as_deref(),
                     },
-                )
-                .map_err(sql_failed)?,
+                    &mut WitnessPass::default(),
+                )?
+                .opens_gate(node_id),
                 None => false,
             };
-            if !native_ok {
+            if !is_unchanged {
                 return Err(revision_conflict(binding.revision));
             }
         }
@@ -203,9 +204,8 @@ pub(super) fn decide_rev(
     let carried_binding = read_native_binding(tx.sql, &meta.mission_id, node_id, source_rev_u64)
         .map_err(sql_failed)?;
     if decision == DesignDecision::Approved
-        && !verify_native_attachment_digest(
-            tx.state(),
-            tx.sql,
+        && !check_native_source(
+            tx,
             &NativeAttachment {
                 plan_id: &meta.mission_id,
                 node_id,
@@ -214,8 +214,9 @@ pub(super) fn decide_rev(
                 artifact_ref: Some(&reference),
                 expected_digest: Some(&digest),
             },
-        )
-        .map_err(sql_failed)?
+            &mut WitnessPass::default(),
+        )?
+        .opens_gate(node_id)
     {
         return Err(revision_conflict(binding.revision));
     }

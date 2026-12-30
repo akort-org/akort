@@ -9,6 +9,7 @@ use prost::Message;
 use rusqlite::{OptionalExtension, params};
 
 use crate::clock::ts;
+use crate::design::gate::{WitnessCheck, WitnessPass};
 use crate::error::{
     DaemonError, gate_blocked, invalid, issue, not_found, revision_conflict, unsupported,
 };
@@ -395,6 +396,14 @@ pub fn node_launchable(state: &DaemonState, mission_id: &str, node: &v1::PlanNod
 
 #[doc(hidden)]
 pub fn run_ready(tx: &mut Tx, request: &v1::RunReadyRequest) -> Decision {
+    launch_ready(tx, request).map(|(accepted, _over_budget)| accepted)
+}
+
+/// Launches what is ready; also names the nodes left alone because the request ran out of design check budget.
+pub fn launch_ready(
+    tx: &mut Tx,
+    request: &v1::RunReadyRequest,
+) -> Result<(Accepted, Vec<String>), crate::error::Rejection> {
     let consumer = target(&request.meta)?.clone();
     let mission_id = required(consumer.mission_id.as_ref())?;
     let mission = tx
@@ -424,18 +433,32 @@ pub fn run_ready(tx: &mut Tx, request: &v1::RunReadyRequest) -> Decision {
                 .as_ref()
                 .is_none_or(|filter| filter.contains(&node.id))
                 && node_launchable(tx.state(), &mission_id, node)
-                && crate::design::gate::check_design_gate(tx, node, &[]).is_ok()
         })
         .cloned()
         .collect();
     let mut launched_count = 0u64;
     let mut launched_owners: BTreeSet<String> = BTreeSet::new();
     let mut woke_agent = false;
+    let mut over_budget = Vec::new();
+    let mut pass = WitnessPass::default();
     for node in ready {
         let node_id = node.id.clone();
         let owner = node.owner.clone();
-        if !owner.is_empty() && !launched_owners.insert(owner.clone()) {
+        if launched_owners.contains(&owner) {
             continue;
+        }
+        match crate::design::gate::verify_design_gate(tx, &node, &[], &mut pass) {
+            Ok(WitnessCheck::Unchanged) => {}
+            Ok(WitnessCheck::OverBudget) => {
+                over_budget.push(node_id);
+                continue;
+            }
+            Ok(WitnessCheck::Changed) => continue,
+            Err(rejection) if rejection.code() == Some(IssueCode::GateBlocked) => continue,
+            Err(rejection) => return Err(rejection),
+        }
+        if !owner.is_empty() {
+            launched_owners.insert(owner.clone());
         }
         tx.internal()
             .nodes
@@ -460,11 +483,19 @@ pub fn run_ready(tx: &mut Tx, request: &v1::RunReadyRequest) -> Decision {
     if woke_agent {
         refresh_mission(tx, &mission_id);
     }
+    if !over_budget.is_empty() {
+        tracing::warn!(
+            code = "design_verification_budget",
+            %mission_id,
+            nodes = %over_budget.join(","),
+            "design verification budget reached; run these nodes again"
+        );
+    }
     let mission_ref = tx
         .get::<v1::Mission>(&mission_id)
         .and_then(|m| m.r#ref.clone())
         .or(mission.r#ref);
-    Ok(Accepted::intent(launched_count, mission_ref))
+    Ok((Accepted::intent(launched_count, mission_ref), over_budget))
 }
 
 pub struct AdoptRequest<'a> {

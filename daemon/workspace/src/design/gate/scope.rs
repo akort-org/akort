@@ -14,7 +14,10 @@ pub const UI_GLOBS: &[&str] = &[
     "**/*.css",
     "**/*.scss",
     "**/*.html",
-    "**/*.akort.design.json",
+    "**/*.akd",
+    "**/*.akdesign",
+    "**/*.fig",
+    "**/akdesign.toml",
     "**/ui/**",
     "**/components/**",
 ];

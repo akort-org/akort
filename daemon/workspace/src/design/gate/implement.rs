@@ -6,8 +6,9 @@ use std::collections::BTreeSet;
 use akort_proto::v1;
 use akort_proto::v1::IssueCode;
 
-use super::check::check_design_gate;
+use super::check::check_design_gate_within;
 use super::node_meta;
+use super::pass::WitnessPass;
 use super::scope::{is_ui_scope, node_covers_scope, scope_covers};
 use crate::error::{Rejection, gate_blocked, invalid, issue, not_found};
 use crate::state::DaemonState;
@@ -31,6 +32,7 @@ pub fn check_design_gate_for_implement(
     mission_id: &str,
     request: &v1::SpawnRequest,
 ) -> Result<(), Rejection> {
+    let mut pass = WitnessPass::default();
     let owned_scopes: Vec<String> = request
         .owned_files
         .iter()
@@ -67,7 +69,7 @@ pub fn check_design_gate_for_implement(
                 ));
             }
         }
-        return check_design_gate(tx, &node, &owned_scopes);
+        return check_design_gate_within(tx, &node, &owned_scopes, &mut pass);
     }
 
     if !ui_scopes.is_empty() {
@@ -93,7 +95,7 @@ pub fn check_design_gate_for_implement(
                 return Err(gate_blocked(tx.make_ref("design_gate", mission_id, 0), 1));
             }
             for node in covering {
-                check_design_gate(tx, node, &owned_scopes)?;
+                check_design_gate_within(tx, node, &owned_scopes, &mut pass)?;
             }
         }
         return Ok(());
@@ -119,7 +121,7 @@ pub fn check_design_gate_for_implement(
     if !matched_ids.is_empty() {
         for node_id in &matched_ids {
             if let Some(node) = tx.get::<v1::PlanNode>(node_id) {
-                check_design_gate(tx, node, &owned_scopes)?;
+                check_design_gate_within(tx, node, &owned_scopes, &mut pass)?;
             }
         }
     } else {
@@ -131,7 +133,7 @@ pub fn check_design_gate_for_implement(
                     .get(&node.id)
                     .is_some_and(|meta| meta.mission_id == mission_id && !meta.done)
         }) {
-            check_design_gate(tx, node, &owned_scopes)?;
+            check_design_gate_within(tx, node, &owned_scopes, &mut pass)?;
         }
     }
     Ok(())

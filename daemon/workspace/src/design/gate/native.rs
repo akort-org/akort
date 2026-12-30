@@ -1,26 +1,57 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Native design binding metadata and the artifact verification against it.
+//! Where a native design was read from, and whether that still holds.
 
 use std::path::PathBuf;
 
+use akort_design_host::SourceWitness;
 use akort_proto::v1;
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
+use super::pass::{WitnessCheck, WitnessPass};
 use super::sql_failed;
-use crate::design::engine::{artifact_sha256, read_artifact};
 use crate::error::{Rejection, unsupported};
 use crate::state::DaemonState;
 use crate::storage::Tx;
 
 const DESIGN_NATIVE_ROOT_PREFIX: &str = "design.native_root.";
 
+/// The project and folder a design was captured from, and what the capture saw there.
+#[doc(hidden)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct NativeBindingMeta {
-    pub(super) project_id: String,
-    pub(super) root: String,
-    pub(super) workspace_id: Option<String>,
-    pub(super) from_repo_binding: bool,
+pub struct NativeBindingMeta {
+    pub project_id: String,
+    pub root: PathBuf,
+    pub workspace_id: Option<String>,
+    pub from_repo_binding: bool,
+    pub witness: SourceWitness,
+}
+
+impl NativeBindingMeta {
+    /// Whether the mission still belongs to this project, and the project to this repo or workspace.
+    pub(super) fn is_current(
+        &self,
+        state: &DaemonState,
+        sql: &rusqlite::Connection,
+        mission_id: &str,
+    ) -> Result<bool, rusqlite::Error> {
+        let project_id = state
+            .get::<v1::Mission>(mission_id)
+            .map(|mission| mission.project_id.as_str());
+        if project_id != Some(self.project_id.as_str()) {
+            return Ok(false);
+        }
+        let bound_root = crate::docs::bound_root(sql, &self.project_id)?;
+        if self.from_repo_binding {
+            return Ok(bound_root.as_ref() == Some(&self.root));
+        }
+        let workspace_id = state
+            .get::<v1::Project>(&self.project_id)
+            .and_then(|project| project.workspace_ref.as_ref())
+            .map(|workspace| workspace.id.as_str())
+            .filter(|id| !id.trim().is_empty());
+        Ok(bound_root.is_none() && workspace_id == self.workspace_id.as_deref())
+    }
 }
 
 pub(super) fn native_root_key(plan_id: &str, node_id: &str, revision: u64) -> String {
@@ -33,6 +64,7 @@ pub(super) fn native_root_key(plan_id: &str, node_id: &str, revision: u64) -> St
     )
 }
 
+/// An unreadable binding counts as missing, which closes the gate.
 pub(super) fn read_native_binding(
     sql: &rusqlite::Connection,
     plan_id: &str,
@@ -46,12 +78,19 @@ pub(super) fn read_native_binding(
             |row| row.get(0),
         )
         .optional()?;
-    match stored {
-        Some(json) => serde_json::from_str(&json)
-            .map(Some)
-            .map_err(|_| rusqlite::Error::InvalidQuery),
-        None => Ok(None),
-    }
+    Ok(stored.and_then(|json| {
+        serde_json::from_str(&json)
+            .inspect_err(|error| {
+                tracing::warn!(
+                    code = "design_binding_unreadable",
+                    node_id,
+                    revision,
+                    %error,
+                    "the stored source of an attached design cannot be read"
+                );
+            })
+            .ok()
+    }))
 }
 
 pub(super) fn write_native_binding(
@@ -80,57 +119,53 @@ pub(super) struct NativeAttachment<'a> {
     pub(super) expected_digest: Option<&'a str>,
 }
 
-/// Verifies a native `.akort.design.json` attachment against BOTH its recorded project/repo/workspace binding
-/// AND the current file's SHA-256 on disk. Fails closed whenever metadata is missing, project binding moved,
-/// or file content changed.
-pub(super) fn verify_native_attachment_digest(
+/// What the ledger alone says about the files behind an attachment.
+pub(super) enum SourceClaim {
+    /// The attachment has no files in a workspace.
+    NoFiles,
+    /// The binding is missing, unreadable or no longer current.
+    Broken,
+    /// Everything but the files themselves has been checked.
+    Unchecked(NativeBindingMeta),
+}
+
+pub(super) fn source_claim(
     state: &DaemonState,
     sql: &rusqlite::Connection,
     attachment: &NativeAttachment<'_>,
-) -> Result<bool, rusqlite::Error> {
+) -> Result<SourceClaim, rusqlite::Error> {
     if attachment.artifact_kind != Some("akort_design") {
-        return Ok(true);
+        return Ok(SourceClaim::NoFiles);
     }
-    let (Some(rel_path), Some(expected)) = (attachment.artifact_ref, attachment.expected_digest)
-    else {
-        return Ok(false);
+    let (Some(path), Some(_)) = (attachment.artifact_ref, attachment.expected_digest) else {
+        return Ok(SourceClaim::Broken);
     };
-    let Some(stored) = read_native_binding(
+    let stored = read_native_binding(
         sql,
         attachment.plan_id,
         attachment.node_id,
         attachment.revision,
-    )?
-    else {
-        return Ok(false);
-    };
-    let current_project = state
-        .get::<v1::Mission>(attachment.plan_id)
-        .map(|m| m.project_id.as_str());
-    if current_project != Some(stored.project_id.as_str()) {
-        return Ok(false);
+    )?;
+    match stored {
+        Some(binding)
+            if binding.witness.files.contains_key(path)
+                && binding.is_current(state, sql, attachment.plan_id)? =>
+        {
+            Ok(SourceClaim::Unchecked(binding))
+        }
+        _ => Ok(SourceClaim::Broken),
     }
-    let current_bound = crate::docs::bound_root(sql, &stored.project_id)?;
-    let root = PathBuf::from(&stored.root);
-    if stored.from_repo_binding {
-        if current_bound.as_deref() != Some(root.as_path()) {
-            return Ok(false);
-        }
-    } else {
-        if current_bound.is_some() {
-            return Ok(false);
-        }
-        let current_ws = state
-            .get::<v1::Project>(&stored.project_id)
-            .and_then(|p| p.workspace_ref.as_ref())
-            .map(|ws| ws.id.as_str())
-            .filter(|id| !id.trim().is_empty());
-        if current_ws != stored.workspace_id.as_deref() {
-            return Ok(false);
-        }
+}
+
+/// Run it after every cheaper check: it may read the workspace.
+pub(super) fn check_native_source(
+    tx: &Tx,
+    attachment: &NativeAttachment<'_>,
+    pass: &mut WitnessPass,
+) -> Result<WitnessCheck, Rejection> {
+    match source_claim(tx.state(), tx.sql, attachment).map_err(sql_failed)? {
+        SourceClaim::NoFiles => Ok(WitnessCheck::Unchanged),
+        SourceClaim::Broken => Ok(WitnessCheck::Changed),
+        SourceClaim::Unchecked(binding) => Ok(pass.check(&binding.root, &binding.witness)),
     }
-    let Ok(bytes) = read_artifact(&root, rel_path) else {
-        return Ok(false);
-    };
-    Ok(artifact_sha256(&bytes) == expected)
 }

@@ -5,7 +5,8 @@ use akort_proto::v1;
 use akort_proto::v1::PlanNodeKind;
 use rusqlite::{OptionalExtension, params};
 
-use super::native::{NativeAttachment, verify_native_attachment_digest};
+use super::native::{NativeAttachment, check_native_source};
+use super::pass::{WitnessCheck, WitnessPass};
 use super::revocation::read_waiver_revocation;
 use super::scope::{in_ui_scope, is_ui_scope};
 use super::{bound, gate_state, sql_failed};
@@ -62,33 +63,69 @@ pub fn check_design_gate_for_grant(
             1,
         ));
     }
-    confirm_binding(tx, node)
+    let check = confirm_binding(tx, node, &mut WitnessPass::default())?;
+    require_unchanged(tx, node, check)
 }
 
-/// Admission check for every way into implementation; confirms the mirror against SQL and fails closed.
+/// Admission check for every way into implementation, for a request that checks one node.
 pub fn check_design_gate(
     tx: &Tx,
     node: &v1::PlanNode,
     extra_paths: &[String],
 ) -> Result<(), Rejection> {
+    check_design_gate_within(tx, node, extra_paths, &mut WitnessPass::default())
+}
+
+pub(super) fn check_design_gate_within(
+    tx: &Tx,
+    node: &v1::PlanNode,
+    extra_paths: &[String],
+    pass: &mut WitnessPass,
+) -> Result<(), Rejection> {
+    let check = verify_design_gate(tx, node, extra_paths, pass)?;
+    require_unchanged(tx, node, check)
+}
+
+fn require_unchanged(tx: &Tx, node: &v1::PlanNode, check: WitnessCheck) -> Result<(), Rejection> {
+    if check.opens_gate(&node.id) {
+        Ok(())
+    } else {
+        Err(gate_blocked(
+            tx.make_ref("design_gate", &node.id, node.revision),
+            1,
+        ))
+    }
+}
+
+/// `GATE_BLOCKED` when the ledger closes the gate; otherwise what the design files say, and only `Unchanged` opens it.
+pub fn verify_design_gate(
+    tx: &Tx,
+    node: &v1::PlanNode,
+    extra_paths: &[String],
+    pass: &mut WitnessPass,
+) -> Result<WitnessCheck, Rejection> {
     let blocked = || gate_blocked(tx.make_ref("design_gate", &node.id, node.revision), 1);
     if !design_gate_open(tx.state(), node, extra_paths) {
         return Err(blocked());
     }
     if is_hotfix(node) {
-        return Ok(());
+        return Ok(WitnessCheck::Unchanged);
     }
-    confirm_binding(tx, node)
+    confirm_binding(tx, node, pass)
 }
 
-/// Confirms the mirrored binding against the latest `design_approvals` row, revocation state, and native file digest; fails closed.
-fn confirm_binding(tx: &Tx, node: &v1::PlanNode) -> Result<(), Rejection> {
+/// Confirms the mirrored binding against revocation state, the latest `design_approvals` row and, last, the design files.
+fn confirm_binding(
+    tx: &Tx,
+    node: &v1::PlanNode,
+    pass: &mut WitnessPass,
+) -> Result<WitnessCheck, Rejection> {
     let blocked = || gate_blocked(tx.make_ref("design_gate", &node.id, node.revision), 1);
     let Some(meta) = tx.internal_ref().nodes.get(&node.id) else {
         return Err(blocked());
     };
     let Some(binding) = bound(tx.state(), &node.id) else {
-        return Ok(());
+        return Ok(WitnessCheck::Unchanged);
     };
     if let Some(revocation) =
         read_waiver_revocation(tx.sql, &meta.mission_id, &node.id).map_err(sql_failed)?
@@ -124,9 +161,8 @@ fn confirm_binding(tx: &Tx, node: &v1::PlanNode) -> Result<(), Rejection> {
     if !confirmed {
         return Err(blocked());
     }
-    let native_ok = verify_native_attachment_digest(
-        tx.state(),
-        tx.sql,
+    check_native_source(
+        tx,
         &NativeAttachment {
             plan_id: &meta.mission_id,
             node_id: &node.id,
@@ -135,7 +171,6 @@ fn confirm_binding(tx: &Tx, node: &v1::PlanNode) -> Result<(), Rejection> {
             artifact_ref: artifact_ref.as_deref(),
             expected_digest: digest.as_deref(),
         },
+        pass,
     )
-    .map_err(sql_failed)?;
-    if native_ok { Ok(()) } else { Err(blocked()) }
 }
