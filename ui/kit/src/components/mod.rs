@@ -12,7 +12,7 @@ mod tooltip;
 
 pub use badge::{
     Tone, count_pill, keycap, pill_chip, reconnecting_badge, role_tile, state_pill,
-    state_pill_scaled, status_badge, status_badge_animated, tone_pill,
+    state_pill_scaled, status_badge, tone_pill,
 };
 pub use button::{
     danger_button, disabled_cta, disabled_segment, ghost_button, icon_button, large_primary_button,

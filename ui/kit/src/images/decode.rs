@@ -540,18 +540,6 @@ pub fn validate_image_bytes_with_limits(
     })
 }
 
-pub fn decode_validated_image(
-    validated: ValidatedImage,
-    svg_renderer: SvgRenderer,
-) -> Result<(Arc<RenderImage>, u32, u32), DecodeError> {
-    decode_validated_image_with_limits(
-        validated,
-        svg_renderer,
-        MAX_IMAGE_DIMENSION,
-        MAX_IMAGE_PIXELS,
-    )
-}
-
 pub fn decode_validated_image_with_limits(
     validated: ValidatedImage,
     svg_renderer: SvgRenderer,
@@ -588,52 +576,21 @@ pub fn decode_validated_image_with_limits(
 }
 
 #[allow(clippy::type_complexity)]
-fn decode_image_off_thread_with_limits(
-    format: SupportedImageFormat,
-    bytes: Vec<u8>,
-    svg_renderer: SvgRenderer,
-    executor: &BackgroundExecutor,
-    max_dim: u32,
-    max_pixels: u64,
-) -> Task<Result<(Arc<RenderImage>, u32, u32), DecodeError>> {
-    executor.spawn(async move {
-        let validated = validate_image_bytes_with_limits(format, &bytes, max_dim, max_pixels)?;
-        decode_validated_image_with_limits(validated, svg_renderer, max_dim, max_pixels)
-    })
-}
-
-#[allow(clippy::type_complexity)]
 pub fn decode_image_off_thread(
     format: SupportedImageFormat,
     bytes: Vec<u8>,
     svg_renderer: SvgRenderer,
     executor: &BackgroundExecutor,
 ) -> Task<Result<(Arc<RenderImage>, u32, u32), DecodeError>> {
-    decode_image_off_thread_with_limits(
-        format,
-        bytes,
-        svg_renderer,
-        executor,
-        MAX_IMAGE_DIMENSION,
-        MAX_IMAGE_PIXELS,
-    )
-}
-
-#[allow(clippy::type_complexity)]
-pub fn decode_favicon_image_off_thread(
-    format: SupportedImageFormat,
-    bytes: Vec<u8>,
-    svg_renderer: SvgRenderer,
-    executor: &BackgroundExecutor,
-) -> Task<Result<(Arc<RenderImage>, u32, u32), DecodeError>> {
-    decode_image_off_thread_with_limits(
-        format,
-        bytes,
-        svg_renderer,
-        executor,
-        MAX_FAVICON_DIMENSION,
-        MAX_FAVICON_PIXELS,
-    )
+    executor.spawn(async move {
+        let validated = validate_image_bytes(format, &bytes)?;
+        decode_validated_image_with_limits(
+            validated,
+            svg_renderer,
+            MAX_IMAGE_DIMENSION,
+            MAX_IMAGE_PIXELS,
+        )
+    })
 }
 
 #[cfg(test)]

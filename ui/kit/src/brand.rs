@@ -1,8 +1,7 @@
 //! `05 · Pin Block`, painted natively from the 64-unit grid in `brand/mark-accent.svg`.
 
 use gpui::{
-    Bounds, FontWeight, IntoElement, ParentElement, Path, PathBuilder, Pixels, Point, Styled,
-    Window, canvas, div, point, px,
+    Bounds, IntoElement, Path, PathBuilder, Pixels, Point, Styled, Window, canvas, point, px,
 };
 
 use crate::theme::{self, Token};
@@ -104,26 +103,6 @@ pub fn pin_block_mark(side: f32) -> impl IntoElement {
         |bounds, (), window, _| paint_mark(bounds, window),
     )
     .size(px(side))
-}
-
-/// Mark + "Akort" wordmark at the lockup's 260×64 proportions, scaled so the lockup is `height` tall.
-pub fn pin_block_lockup(height: f32) -> impl IntoElement {
-    let unit = height / GRID;
-    div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .h(px(height))
-        .child(pin_block_mark(GRID * 0.75 * unit))
-        .child(
-            div()
-                .ml(px(7.0 * unit))
-                .font_family(theme::FONT_SANS)
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_size(px(37.0 * unit))
-                .text_color(theme::INK)
-                .child("Akort"),
-        )
 }
 
 #[cfg(test)]
