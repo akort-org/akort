@@ -123,7 +123,7 @@ async fn connect_then_send() {
     // (2) An imported thread is pinned by its first Send.
     let before = api.missions_list().await.len();
     let history = write_claude_history(&sandbox);
-    api.preview_stage_commit("claude", &history).await;
+    api.preview_stage_commit("claude_code", &history).await;
     let missions = api.missions_list().await;
     assert_eq!(missions.len(), before + 1, "{missions:?}");
     let known = [early.mission.as_str(), fresh.mission.as_str()];

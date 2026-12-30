@@ -182,14 +182,14 @@ async fn plain_non_git_folder_import_binds_dir_resolves_workspace_and_undoes_cle
             v1::PreviewImportRequest {
                 meta: cmd_meta(0),
                 source_ref: Some(v1::Ref {
-                    kind: "folder".into(),
+                    kind: "dir".into(),
                     id: plain.clone(),
                     ..Default::default()
                 }),
             },
         )
         .await
-        .expect("folder alias preview");
+        .expect("duplicate dir preview");
     assert_accepted(&dup_preview);
     let dup_items = AkortService::new(daemon.clone())
         .list_import_items(owner_request(
