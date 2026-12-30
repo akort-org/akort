@@ -90,3 +90,23 @@ async fn a_bundle_becomes_a_scene_and_pictures() {
     let error = design.draw("missing", PictureStep::X1).await.unwrap_err();
     assert_eq!(error.code(), "NOT_FOUND");
 }
+
+/// `1:2` is the id of a record in a `.fig` file, which may name library parts that it lacks.
+#[cfg(unix)]
+#[tokio::test]
+async fn document_notes_name_what_a_picture_is_silent_about() {
+    let source = concat!(
+        "design \"D\" version=1 {\n",
+        "artboard \"A\" id=\"a\" x=0 y=0 w=40 h=30 layout=none fill=#ffffff {\n",
+        "instance \"Box\" id=\"a.box\" component=\"1:2\" x=10 y=5 w=20 h=10\n}\n}\n",
+    );
+    let (bytes, sha256) = bundle(source);
+    let design = load_design(bytes, sha256, None).await.unwrap();
+    let drawn = design.first.as_ref().unwrap().result.as_ref().unwrap();
+    let is_lost = |note: &CapabilityDiagnostic| note.code == "ComponentNotInFile";
+    assert!(!drawn.diagnostics.iter().any(is_lost));
+
+    let notes = design.document_notes().await.unwrap();
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(is_lost(&notes[0]) && notes[0].node_id.as_deref() == Some("a.box"));
+}

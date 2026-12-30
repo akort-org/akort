@@ -4,20 +4,25 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use akort_client::StoreSnapshot;
-use gpui::{App, Context, Global, ListState, Subscription};
+use akort_design::ir::CapabilityDiagnostic;
+use gpui::{App, Context, Global, Subscription};
 
 use super::akdesign::{AkDesignPreviewState, AkDesignSource};
 use super::decision::PendingDecision;
-use super::model::{
-    self, Bounds, DesignDocument, FlatLayerList, FlatLayerRow, LayerKind,
-    MAX_INSPECTOR_ARTIFACT_BYTES, MAX_INSPECTOR_LAYERS, flatten_layer_tree, parse_design_document,
-};
+use super::fetch::{DesignProblem, fetch_design};
+use super::is_native;
+use super::loader::LoadedDesign;
+use super::picture_canvas::{PictureCanvasState, clear_design, retry_picture};
 use super::pin::SendingPin;
-use super::review::{DisplayedDesign, is_loaded};
-use super::steer::collect_artifact_bytes;
+use super::review::DisplayedDesign;
+use super::scene::{LayerKind, PageRect};
+use super::selection::active_artboard;
 use crate::v1;
 use akort_ui_kit::text_input;
 use akort_ui_session::session::DesktopSession;
+
+#[cfg(test)]
+mod tests;
 
 const DESIGN_INPUT_PREFIX: &str = "design-inspector-";
 
@@ -56,12 +61,21 @@ pub enum ArtifactFetchState {
     },
     Loaded {
         key: ArtifactCacheKey,
-        doc: Arc<DesignDocument>,
+        design: Arc<LoadedDesign>,
     },
     Error {
         key: ArtifactCacheKey,
-        message: String,
+        problem: DesignProblem,
     },
+}
+
+impl ArtifactFetchState {
+    pub fn design(&self) -> Option<&Arc<LoadedDesign>> {
+        match self {
+            Self::Loaded { design, .. } => Some(design),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,21 +92,19 @@ pub struct PendingPin {
     pub artboard_id: String,
     pub layer_id: Option<String>,
     pub layer_kind: Option<LayerKind>,
+    /// The page point of the note.
     pub x: f64,
     pub y: f64,
-    pub layer_bounds: Option<Bounds>,
+    pub layer_bounds: Option<PageRect>,
 }
 
+#[derive(Default)]
 pub struct DesignInspectorUiState {
     pub selected_node_id: Option<String>,
     pub selected_artboard_id: Option<String>,
     pub selected_layer_id: Option<String>,
     pub hovered_layer_id: Option<String>,
     pub collapsed_layers: BTreeSet<String>,
-    pub collapsed_revision: u64,
-    /// `None` keeps the artboard fitted to the canvas.
-    pub canvas_zoom: Option<f64>,
-    pub canvas_pan: (f64, f64),
     pub pin_mode: bool,
     pub pending_pin: Option<PendingPin>,
     /// Notes the backend has not answered yet, by node; leaving a node does not release its note.
@@ -105,52 +117,14 @@ pub struct DesignInspectorUiState {
     pub pending_decisions: HashMap<String, PendingDecision>,
     pub fetch_state: ArtifactFetchState,
     pub fetch_generation: u64,
-    pub cached_tree_flat: Option<((u64, String, u64), Arc<FlatLayerList>)>,
-    pub cached_canvas_flat: Option<((u64, String), Arc<FlatLayerList>)>,
-    pub layer_list_state: Option<ListState>,
-    pub layer_list_key: String,
-    pub layer_list_count: usize,
+    /// What the engine says about the whole design under review; `None` until it has answered.
+    pub document_notes: Option<Result<Vec<CapabilityDiagnostic>, DesignProblem>>,
     pub last_status: Option<String>,
     pub pin_input_sub: Option<Subscription>,
     pub gate_input_sub: Option<Subscription>,
     pub akdesign_state: AkDesignPreviewState,
     pub akdesign_target: Option<v1::Target>,
     pub akdesign_generation: u64,
-}
-
-impl Default for DesignInspectorUiState {
-    fn default() -> Self {
-        Self {
-            selected_node_id: None,
-            selected_artboard_id: None,
-            selected_layer_id: None,
-            hovered_layer_id: None,
-            collapsed_layers: BTreeSet::new(),
-            collapsed_revision: 0,
-            canvas_zoom: None,
-            canvas_pan: (0.0, 0.0),
-            pin_mode: false,
-            pending_pin: None,
-            sending_pins: HashMap::new(),
-            displayed: None,
-            feedback_mode: None,
-            feedback_artifact: None,
-            pending_decisions: HashMap::new(),
-            fetch_state: ArtifactFetchState::Idle,
-            fetch_generation: 0,
-            cached_tree_flat: None,
-            cached_canvas_flat: None,
-            layer_list_state: None,
-            layer_list_key: String::new(),
-            layer_list_count: 0,
-            last_status: None,
-            pin_input_sub: None,
-            gate_input_sub: None,
-            akdesign_state: AkDesignPreviewState::Idle,
-            akdesign_target: None,
-            akdesign_generation: 0,
-        }
-    }
 }
 
 impl DesignInspectorUiState {
@@ -169,38 +143,6 @@ impl Global for DesignInspectorUiState {}
 
 pub fn canonical_expected_sha256(digest: &str) -> &str {
     digest.strip_prefix("sha256:").unwrap_or(digest)
-}
-
-pub fn pending_pin_for_row(row: &FlatLayerRow, artifact: &ArtifactCacheKey) -> PendingPin {
-    let layer = row.kind != LayerKind::Artboard;
-    PendingPin {
-        artifact: artifact.clone(),
-        artboard_id: row.artboard_id.clone(),
-        layer_id: layer.then(|| row.id.clone()),
-        layer_kind: layer.then_some(row.kind),
-        x: row.bounds.center_x(),
-        y: row.bounds.center_y(),
-        layer_bounds: Some(row.bounds),
-    }
-}
-
-/// Selects a layer of the design in `artifact`, or of a standalone preview when `None`; a pin needs a design under review.
-pub(super) fn select_layer(
-    ui: &mut DesignInspectorUiState,
-    row: &FlatLayerRow,
-    selected: Option<String>,
-    artifact: Option<&ArtifactCacheKey>,
-) {
-    if artifact.is_some_and(|key| !is_loaded(ui, key)) {
-        return;
-    }
-    ui.selected_layer_id = selected;
-    if ui.pin_mode
-        && let Some(key) = artifact
-    {
-        ui.pending_pin = Some(pending_pin_for_row(row, key));
-    }
-    ui.last_status = None;
 }
 
 fn node_is_known(snapshot: &StoreSnapshot, node_id: &str) -> bool {
@@ -275,11 +217,11 @@ pub fn ensure_artifact_loaded(
     artifact: &v1::DesignArtifact,
     cx: &mut Context<DesktopSession>,
 ) {
-    if model::is_external_fig_artifact(artifact) || !model::is_native_design_artifact(artifact) {
+    if !is_native(artifact) {
         return;
     }
     let key = ArtifactCacheKey::new(node_id, artifact);
-    let generation = {
+    let (generation, preferred) = {
         let ui = cx.default_global::<DesignInspectorUiState>();
         let same_key = match &ui.fetch_state {
             ArtifactFetchState::Loading { key: current }
@@ -292,28 +234,22 @@ pub fn ensure_artifact_loaded(
         }
         ui.fetch_generation = ui.fetch_generation.wrapping_add(1);
         ui.fetch_state = ArtifactFetchState::Loading { key: key.clone() };
+        ui.document_notes = None;
         ui.selected_layer_id = None;
         ui.hovered_layer_id = None;
         ui.last_status = None;
-        ui.fetch_generation
+        (ui.fetch_generation, ui.selected_artboard_id.clone())
     };
+    clear_design(cx);
     let expected_sha256 = canonical_expected_sha256(&key.content_digest).to_owned();
-    let artifact_id = key.artifact_id.clone();
-    let rpc = session.fetch_design_artifact(node_id, &artifact_id, &expected_sha256);
-    let handle = session.rt.spawn(async move {
-        let stream = rpc.await.map_err(|error| error.to_string())?;
-        let bytes = collect_artifact_bytes(stream, MAX_INSPECTOR_ARTIFACT_BYTES)
-            .await
-            .map_err(|error| error.to_string())?;
-        parse_design_document(&bytes).map(Arc::new)
-    });
+    let rpc = session.fetch_design_artifact(node_id, &key.artifact_id, &expected_sha256);
+    let fetched = fetch_design(session, rpc, expected_sha256, preferred);
     cx.spawn(async move |this, cx| {
-        let result: Result<Arc<DesignDocument>, String> = match handle.await {
-            Ok(parsed) => parsed,
-            Err(join) => Err(format!("artifact fetch task failed: {join}")),
-        };
-        this.update(cx, |_, cx| {
-            apply_fetch_outcome(generation, key, result, cx);
+        let result = fetched.await;
+        this.update(cx, |session, cx| {
+            if let Some(design) = apply_fetch_outcome(generation, key, result, cx) {
+                read_document_notes(session, design, cx);
+            }
             cx.notify();
         })
         .ok();
@@ -321,22 +257,53 @@ pub fn ensure_artifact_loaded(
     .detach();
 }
 
-/// Clears a failed artifact fetch for `node_id` and starts a fresh authorized fetch if native.
+/// Asks the engine about the whole design under review, after its picture and off the UI thread.
+fn read_document_notes(
+    session: &DesktopSession,
+    design: Arc<LoadedDesign>,
+    cx: &mut Context<DesktopSession>,
+) {
+    let task = session.rt.spawn(design.document_notes());
+    cx.spawn(async move |this, cx| {
+        let notes = match task.await {
+            Ok(notes) => notes.map_err(|error| {
+                tracing::warn!(code = error.code(), %error, "design findings are incomplete");
+                DesignProblem::from(&error)
+            }),
+            Err(join) => Err(DesignProblem::failed("TASK_FAILED", join.to_string())),
+        };
+        this.update(cx, |_, cx| {
+            let ui = cx.default_global::<DesignInspectorUiState>();
+            let current = ui.fetch_state.design();
+            if current.is_some_and(|current| Arc::ptr_eq(current, &design)) {
+                ui.document_notes = Some(notes);
+                cx.notify();
+            }
+        })
+        .ok();
+    })
+    .detach();
+}
+
+/// Repeats what failed for `node_id`: the authorized fetch, the picture or the notes on the design.
 pub fn retry_artifact_fetch(
     session: &DesktopSession,
     node_id: &str,
     cx: &mut Context<DesktopSession>,
 ) {
-    let should_reset = matches!(
-        cx.default_global::<DesignInspectorUiState>().fetch_state,
-        ArtifactFetchState::Error { .. } | ArtifactFetchState::Idle
-    );
-    if should_reset {
-        let ui = cx.default_global::<DesignInspectorUiState>();
+    let ui = cx.default_global::<DesignInspectorUiState>();
+    if let Some(design) = ui.fetch_state.design().cloned() {
+        if matches!(ui.document_notes, Some(Err(_))) {
+            ui.document_notes = None;
+            read_document_notes(session, Arc::clone(&design), cx);
+        }
+        let canvas = cx.default_global::<PictureCanvasState>();
+        if canvas.is_showing(&design) && canvas.problem().is_some() {
+            retry_picture(session, cx);
+        }
+    } else if !matches!(ui.fetch_state, ArtifactFetchState::Loading { .. }) {
         ui.fetch_generation = ui.fetch_generation.wrapping_add(1);
         ui.fetch_state = ArtifactFetchState::Idle;
-        ui.cached_tree_flat = None;
-        ui.cached_canvas_flat = None;
     }
     let displayed = cx
         .default_global::<DesignInspectorUiState>()
@@ -350,99 +317,50 @@ pub fn retry_artifact_fetch(
     }
 }
 
-/// Cached flat layer rows for the virtualized tree pane, respecting `collapsed_layers`.
-pub fn cached_tree_layers(
-    doc: &DesignDocument,
-    artboard_id: &str,
-    cx: &mut App,
-) -> Arc<FlatLayerList> {
-    let ui = cx.default_global::<DesignInspectorUiState>();
-    let cache_key = (
-        ui.fetch_generation,
-        artboard_id.to_owned(),
-        ui.collapsed_revision,
-    );
-    if let Some((existing_key, flat)) = &ui.cached_tree_flat
-        && *existing_key == cache_key
-    {
-        return Arc::clone(flat);
-    }
-    let flat = Arc::new(flatten_layer_tree(
-        doc,
-        Some(artboard_id),
-        &ui.collapsed_layers,
-        MAX_INSPECTOR_LAYERS,
-    ));
-    ui.cached_tree_flat = Some((cache_key, Arc::clone(&flat)));
-    flat
-}
-
-/// Cached flat layer rows for the canvas preview and hit-testing: never affected by tree collapse.
-pub fn cached_canvas_layers(
-    doc: &DesignDocument,
-    artboard_id: &str,
-    cx: &mut App,
-) -> Arc<FlatLayerList> {
-    let ui = cx.default_global::<DesignInspectorUiState>();
-    let cache_key = (ui.fetch_generation, artboard_id.to_owned());
-    if let Some((existing_key, flat)) = &ui.cached_canvas_flat
-        && *existing_key == cache_key
-    {
-        return Arc::clone(flat);
-    }
-    let empty = BTreeSet::new();
-    let flat = Arc::new(flatten_layer_tree(
-        doc,
-        Some(artboard_id),
-        &empty,
-        MAX_INSPECTOR_LAYERS,
-    ));
-    ui.cached_canvas_flat = Some((cache_key, Arc::clone(&flat)));
-    flat
-}
-
+/// The design that is now on show, unless a newer request took over or it could not be loaded.
 fn apply_fetch_outcome(
     generation: u64,
     key: ArtifactCacheKey,
-    result: Result<Arc<DesignDocument>, String>,
+    result: Result<Arc<LoadedDesign>, DesignProblem>,
     cx: &mut App,
-) {
+) -> Option<Arc<LoadedDesign>> {
     let ui = cx.default_global::<DesignInspectorUiState>();
     if ui.fetch_generation != generation {
-        return;
+        return None;
     }
     match result {
-        Ok(doc) => {
-            let keep_artboard = ui
-                .selected_artboard_id
-                .as_deref()
-                .is_some_and(|id| doc.artboards.iter().any(|board| board.id == id));
-            if !keep_artboard {
-                ui.selected_artboard_id = doc.artboards.first().map(|board| board.id.clone());
-            }
+        Ok(design) => {
+            let shown = active_artboard(&design, ui.selected_artboard_id.as_deref());
+            ui.selected_artboard_id = shown.map(|board| board.id.clone());
             ui.selected_layer_id = None;
             ui.hovered_layer_id = None;
-            ui.fetch_state = ArtifactFetchState::Loaded { key, doc };
-            ui.cached_tree_flat = None;
-            ui.cached_canvas_flat = None;
-            ui.layer_list_state = None;
-            ui.layer_list_key.clear();
-            ui.layer_list_count = 0;
+            ui.fetch_state = ArtifactFetchState::Loaded {
+                key,
+                design: Arc::clone(&design),
+            };
+            Some(design)
         }
-        Err(message) => {
-            ui.fetch_state = ArtifactFetchState::Error { key, message };
+        Err(problem) => {
+            ui.fetch_state = ArtifactFetchState::Error { key, problem };
+            None
         }
     }
 }
 
-fn reset_node_fields(ui: &mut DesignInspectorUiState) {
+/// Lets go of what the owner looked at and of its picture; the design under review stays loaded.
+pub(super) fn reset_view(cx: &mut App) {
+    clear_design(cx);
+    let ui = cx.default_global::<DesignInspectorUiState>();
     ui.selected_artboard_id = None;
     ui.selected_layer_id = None;
     ui.hovered_layer_id = None;
-    ui.canvas_zoom = None;
-    ui.canvas_pan = (0.0, 0.0);
     ui.collapsed_layers.clear();
-    ui.collapsed_revision = ui.collapsed_revision.wrapping_add(1);
+    ui.last_status = None;
+}
+
+fn reset_node_fields(cx: &mut App) {
+    reset_view(cx);
+    let ui = cx.default_global::<DesignInspectorUiState>();
     ui.pin_mode = false;
     ui.pending_pin = None;
     ui.displayed = None;
@@ -450,12 +368,7 @@ fn reset_node_fields(ui: &mut DesignInspectorUiState) {
     ui.feedback_artifact = None;
     ui.fetch_state = ArtifactFetchState::Idle;
     ui.fetch_generation = ui.fetch_generation.wrapping_add(1);
-    ui.cached_tree_flat = None;
-    ui.cached_canvas_flat = None;
-    ui.layer_list_state = None;
-    ui.layer_list_key.clear();
-    ui.layer_list_count = 0;
-    ui.last_status = None;
+    ui.document_notes = None;
     ui.pin_input_sub = None;
     ui.gate_input_sub = None;
 }
@@ -479,7 +392,8 @@ pub fn select_node(node_id: Option<String>, cx: &mut Context<DesktopSession>) {
     text_input::prune_text_inputs(DESIGN_INPUT_PREFIX, None, cx);
     let ui = cx.default_global::<DesignInspectorUiState>();
     ui.selected_node_id = node_id;
-    reset_node_fields(ui);
+    reset_node_fields(cx);
+    let ui = cx.default_global::<DesignInspectorUiState>();
     if ui.selected_node_id.is_some() {
         ui.clear_akdesign();
     }
@@ -504,28 +418,14 @@ pub fn sync_selected_node(
         text_input::prune_text_inputs(DESIGN_INPUT_PREFIX, None, cx);
         let ui = cx.default_global::<DesignInspectorUiState>();
         ui.selected_node_id = resolved.clone();
-        reset_node_fields(ui);
+        reset_node_fields(cx);
     }
     resolved
 }
 
-pub fn toggle_layer_collapse_raw(layer_id: &str, cx: &mut App) -> bool {
-    let ui = cx.default_global::<DesignInspectorUiState>();
-    if !ui.collapsed_layers.remove(layer_id) {
-        ui.collapsed_layers.insert(layer_id.to_owned());
-    }
-    ui.collapsed_revision = ui.collapsed_revision.wrapping_add(1);
-    ui.cached_tree_flat = None;
-    true
-}
-
-pub fn toggle_layer_collapse(layer_id: &str, cx: &mut Context<DesktopSession>) {
-    toggle_layer_collapse_raw(layer_id, cx);
-    cx.notify();
-}
-
 pub fn reset_ui_state(cx: &mut Context<DesktopSession>) {
     text_input::prune_text_inputs(DESIGN_INPUT_PREFIX, None, cx);
+    clear_design(cx);
     let ui = cx.default_global::<DesignInspectorUiState>();
     let generation = ui.fetch_generation.wrapping_add(1);
     let akdesign_generation = ui.akdesign_generation.wrapping_add(1);
@@ -538,289 +438,4 @@ pub fn reset_ui_state(cx: &mut Context<DesktopSession>) {
         akdesign_generation,
         ..DesignInspectorUiState::default()
     };
-}
-
-#[cfg(test)]
-mod tests {
-    use akort_client::shadow::atlas::NODE_MAP_VIEW;
-    use akort_client::{BackendMode, connect, v1};
-    use gpui::{AppContext as _, TestAppContext};
-    use std::sync::Arc;
-
-    use super::*;
-    use akort_ui_session::session::bootstrap_store;
-
-    fn external_artifact(node_id: &str) -> v1::DesignArtifact {
-        v1::DesignArtifact {
-            r#ref: Some(v1::Ref {
-                kind: "design_artifacts".to_owned(),
-                id: format!("{node_id}@3"),
-                revision: 3,
-                ..Default::default()
-            }),
-            plan_id: "mission-live".to_owned(),
-            node_id: node_id.to_owned(),
-            source: Some(v1::design_artifact::Source::ExternalRef(
-                "figma:file/abc.fig".to_owned(),
-            )),
-            content_digest: "sha256:abc123".to_owned(),
-            revision: 3,
-        }
-    }
-
-    #[test]
-    fn canonical_expected_sha256_strips_only_the_prefix() {
-        assert_eq!(canonical_expected_sha256("sha256:abcd"), "abcd");
-        assert_eq!(canonical_expected_sha256("abcd"), "abcd");
-        assert_eq!(canonical_expected_sha256("sha512:abcd"), "sha512:abcd");
-    }
-
-    #[test]
-    fn cache_key_prefers_ref_id_and_preserves_digest() {
-        let artifact = external_artifact("node-1");
-        let key = ArtifactCacheKey::new("node-1", &artifact);
-        assert_eq!(key.artifact_id, "node-1@3");
-        assert_eq!(key.revision, 3);
-        assert_eq!(key.content_digest, "sha256:abc123");
-        let mut bare = artifact;
-        bare.r#ref = None;
-        assert_eq!(
-            ArtifactCacheKey::new("node-2", &bare).artifact_id,
-            "node-2@3"
-        );
-    }
-
-    #[gpui::test]
-    fn resolve_prefers_override_then_owned_node_then_gates_artifacts_then_plan(
-        cx: &mut TestAppContext,
-    ) {
-        let rt = Arc::new(
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .expect("tokio runtime"),
-        );
-        let (store, shadow, mission_id) = rt.block_on(async {
-            let connected = connect(BackendMode::Shadow).await.expect("shadow connects");
-            let store = akort_client::AkortStore::new(
-                connected.client,
-                akort_client::DeviceScope {
-                    environment_id: akort_client::shadow::atlas::ENV_LOCAL.to_owned(),
-                    principal_id: "owner-test".to_owned(),
-                    device_id: "desktop-local".to_owned(),
-                },
-            );
-            let mission_id = bootstrap_store(&store).await.expect("bootstraps");
-            (store, connected.shadow, mission_id)
-        });
-        let session = cx.new(|cx| {
-            DesktopSession::new(
-                rt.clone(),
-                store.clone(),
-                shadow,
-                "Shadow",
-                mission_id,
-                false,
-                cx,
-            )
-        });
-        session.read_with(cx, |s, _| {
-            assert_eq!(
-                resolve_inspector_node_id(s, Some(NODE_MAP_VIEW)),
-                Some(NODE_MAP_VIEW.to_owned())
-            );
-            assert!(resolve_inspector_node_id(s, None).is_some());
-        });
-        session.update(cx, |s, _| {
-            s.selected_agent_id = Some("agent-map-view".to_owned());
-            let first = resolve_inspector_node_id(s, None);
-            assert_eq!(first.as_deref(), Some(NODE_MAP_VIEW));
-            assert_eq!(resolve_inspector_node_id(s, Some("missing-node")), first);
-        });
-        session.update(cx, |s, _| {
-            s.snapshot = Arc::new(akort_client::StoreSnapshot {
-                design_gates: Arc::new(
-                    [(
-                        "gate-node".to_owned(),
-                        v1::DesignGate {
-                            state: Some(v1::DesignGateState::Pending as i32),
-                            ..Default::default()
-                        },
-                    )]
-                    .into_iter()
-                    .collect(),
-                ),
-                plan_nodes: Arc::new(Default::default()),
-                ..(*s.snapshot).clone()
-            });
-            assert_eq!(
-                resolve_inspector_node_id(s, None).as_deref(),
-                Some("gate-node")
-            );
-        });
-        store.close();
-    }
-
-    #[gpui::test]
-    fn external_fig_never_fetches_and_native_starts_loading(cx: &mut TestAppContext) {
-        let rt = Arc::new(
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .expect("tokio runtime"),
-        );
-        let (store, shadow, mission_id) = rt.block_on(async {
-            let connected = connect(BackendMode::Shadow).await.expect("shadow connects");
-            let store = akort_client::AkortStore::new(
-                connected.client,
-                akort_client::DeviceScope {
-                    environment_id: akort_client::shadow::atlas::ENV_LOCAL.to_owned(),
-                    principal_id: "owner-test".to_owned(),
-                    device_id: "desktop-local".to_owned(),
-                },
-            );
-            let mission_id = bootstrap_store(&store).await.expect("bootstraps");
-            (store, connected.shadow, mission_id)
-        });
-        let session = cx.new(|cx| {
-            DesktopSession::new(
-                rt.clone(),
-                store.clone(),
-                shadow,
-                "Shadow",
-                mission_id,
-                false,
-                cx,
-            )
-        });
-        session.update(cx, |s, cx| {
-            let external = external_artifact(NODE_MAP_VIEW);
-            ensure_artifact_loaded(s, NODE_MAP_VIEW, &external, cx);
-            assert!(matches!(
-                cx.default_global::<DesignInspectorUiState>().fetch_state,
-                ArtifactFetchState::Idle
-            ));
-            let native = v1::DesignArtifact {
-                source: Some(v1::design_artifact::Source::Path(
-                    "ui/map.akort.design.json".to_owned(),
-                )),
-                content_digest: "sha256:0123456789abcdef".to_owned(),
-                ..external.clone()
-            };
-            ensure_artifact_loaded(s, NODE_MAP_VIEW, &native, cx);
-            match &cx.default_global::<DesignInspectorUiState>().fetch_state {
-                ArtifactFetchState::Loading { key } => {
-                    assert_eq!(key.artifact_id, "node-map-view@3");
-                    assert_eq!(canonical_expected_sha256(&key.content_digest).len(), 16);
-                }
-                other => panic!("expected Loading, got {other:?}"),
-            }
-        });
-        store.close();
-    }
-
-    #[gpui::test]
-    fn stale_fetch_generation_never_overwrites_newer_selection(cx: &mut TestAppContext) {
-        let rt = Arc::new(
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .expect("tokio runtime"),
-        );
-        let (store, shadow, mission_id) = rt.block_on(async {
-            let connected = connect(BackendMode::Shadow).await.expect("shadow connects");
-            let store = akort_client::AkortStore::new(
-                connected.client,
-                akort_client::DeviceScope {
-                    environment_id: akort_client::shadow::atlas::ENV_LOCAL.to_owned(),
-                    principal_id: "owner-test".to_owned(),
-                    device_id: "desktop-local".to_owned(),
-                },
-            );
-            let mission_id = bootstrap_store(&store).await.expect("bootstraps");
-            (store, connected.shadow, mission_id)
-        });
-        let _session = cx.new(|cx| {
-            DesktopSession::new(
-                rt.clone(),
-                store.clone(),
-                shadow,
-                "Shadow",
-                mission_id,
-                false,
-                cx,
-            )
-        });
-        let artifact = external_artifact(NODE_MAP_VIEW);
-        let key = ArtifactCacheKey::new(NODE_MAP_VIEW, &artifact);
-        let doc = Arc::new(
-            parse_design_document(
-                &serde_json::to_vec(&serde_json::json!({
-                    "schema_version": 1,
-                    "artboards": [{"id": "b", "width": 10, "height": 10}]
-                }))
-                .expect("json"),
-            )
-            .expect("parses"),
-        );
-        cx.update(|cx| {
-            let ui = cx.default_global::<DesignInspectorUiState>();
-            ui.fetch_generation = 5;
-            ui.fetch_state = ArtifactFetchState::Loading { key: key.clone() };
-            apply_fetch_outcome(4, key.clone(), Ok(doc.clone()), cx);
-            assert!(matches!(
-                cx.default_global::<DesignInspectorUiState>().fetch_state,
-                ArtifactFetchState::Loading { .. }
-            ));
-            apply_fetch_outcome(5, key.clone(), Ok(doc), cx);
-            match &cx.default_global::<DesignInspectorUiState>().fetch_state {
-                ArtifactFetchState::Loaded { key: loaded, doc } => {
-                    assert_eq!(loaded, &key);
-                    assert_eq!(doc.artboards[0].id, "b");
-                }
-                other => panic!("expected Loaded, got {other:?}"),
-            }
-        });
-        store.close();
-    }
-
-    fn one_layer_design() -> Arc<DesignDocument> {
-        let doc = parse_design_document(
-            br#"{"schema_version":1,"artboards":[{"id":"b","width":10,"height":10,"children":[{"type":"rect","id":"title","width":5,"height":5}]}]}"#,
-        )
-        .expect("parses");
-        Arc::new(doc)
-    }
-
-    #[test]
-    fn a_layer_click_only_counts_for_the_design_it_was_made_on() {
-        let doc = one_layer_design();
-        let flat = flatten_layer_tree(&doc, Some("b"), &BTreeSet::new(), 10);
-        let row = flat.rows.last().expect("layer row").clone();
-        let select = |ui: &mut DesignInspectorUiState, key: Option<&ArtifactCacheKey>| {
-            select_layer(ui, &row, Some(row.id.clone()), key);
-        };
-        let first = ArtifactCacheKey::new("node-1", &external_artifact("node-1"));
-        let second = ArtifactCacheKey {
-            revision: 4,
-            ..first.clone()
-        };
-        let mut ui = DesignInspectorUiState {
-            pin_mode: true,
-            fetch_state: ArtifactFetchState::Loaded {
-                key: second.clone(),
-                doc,
-            },
-            ..Default::default()
-        };
-        select(&mut ui, Some(&first));
-        assert_eq!((&ui.selected_layer_id, &ui.pending_pin), (&None, &None));
-
-        select(&mut ui, None);
-        assert_eq!(ui.selected_layer_id.as_deref(), Some("title"));
-        assert_eq!(ui.pending_pin, None, "a standalone preview takes no notes");
-
-        select(&mut ui, Some(&second));
-        assert_eq!(ui.pending_pin.map(|pin| pin.artifact), Some(second));
-    }
 }

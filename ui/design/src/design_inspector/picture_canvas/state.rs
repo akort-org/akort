@@ -68,6 +68,20 @@ impl PictureCanvasState {
         self.picture.is_some()
     }
 
+    /// Whether the canvas belongs to `design`, not to one that was opened before.
+    pub fn is_showing(&self, design: &Arc<LoadedDesign>) -> bool {
+        self.shown
+            .as_ref()
+            .is_some_and(|shown| Arc::ptr_eq(&shown.design, design))
+    }
+
+    /// Whether the picture on show can take notes.
+    pub fn has_origin(&self) -> bool {
+        self.picture
+            .as_ref()
+            .is_some_and(|picture| picture.map.has_origin())
+    }
+
     /// Why the last picture could not be drawn.
     pub fn problem(&self) -> Option<&DesignLoadError> {
         self.problem.as_ref().map(|(_, error)| error)
@@ -125,7 +139,8 @@ fn reset_picture(state: &mut PictureCanvasState, cx: &mut App) {
     state.zoom = None;
     state.pan = [0.0, 0.0];
     if let Some(old) = state.picture.take() {
-        cx.drop_image(old.image, None);
+        // A window that is just drawing or handling a click would keep the image.
+        cx.defer(move |cx| cx.drop_image(old.image, None));
     }
 }
 

@@ -1,5 +1,7 @@
 //! Which design revision is on screen, and whether feedback about it may still be sent.
 
+use super::loader::LoadedDesign;
+use super::picture_canvas::PictureCanvasState;
 use super::*;
 
 pub(super) const OUTDATED: &str = "A newer version is out. Review it first";
@@ -112,7 +114,9 @@ pub fn review_newer_design(
     cx.notify();
 }
 
-/// Why `reviewed` cannot be decided on right now; `None` once it is the live, visible revision.
+/// Why nothing can be said about `reviewed` right now; `None` once it is the live revision and open.
+///
+/// A design that this platform cannot draw counts as open; only [`approve_block`] asks for the picture.
 pub fn review_block(
     session: &DesktopSession,
     reviewed: &ArtifactCacheKey,
@@ -133,13 +137,57 @@ pub fn review_block(
     let Some(ui) = ui else {
         return Some("Open this version first");
     };
-    if !is_native(&live.artifact) || is_loaded(ui, reviewed) {
+    match ArtifactSource::of(&live.artifact) {
+        Some(ArtifactSource::Native { .. }) => {}
+        Some(ArtifactSource::LinkedFigma { .. }) => return None,
+        None => return Some("This version has no design to review"),
+    }
+    match &ui.fetch_state {
+        ArtifactFetchState::Loaded { key, .. } if key == reviewed => None,
+        ArtifactFetchState::Error { key, problem } if key == reviewed => {
+            (!problem.is_unsupported()).then_some("The preview did not open. Refresh to try again")
+        }
+        _ => Some("Wait for the preview to open"),
+    }
+}
+
+/// Why `reviewed` cannot be approved right now; a native design must be on screen as a picture.
+pub fn approve_block(
+    session: &DesktopSession,
+    reviewed: &ArtifactCacheKey,
+    cx: &App,
+) -> Option<&'static str> {
+    if let Some(reason) = review_block(session, reviewed, cx) {
+        return Some(reason);
+    }
+    if live_design(session, &reviewed.node_id).is_some_and(|live| !is_native(&live.artifact)) {
         return None;
     }
-    Some(match ui.fetch_state {
-        ArtifactFetchState::Error { .. } => "The preview did not open. Refresh to try again",
-        _ => "Wait for the preview to open",
-    })
+    let ui = cx.try_global::<DesignInspectorUiState>();
+    match ui.map(|ui| &ui.fetch_state) {
+        Some(ArtifactFetchState::Loaded { design, .. }) => {
+            picture_block(design, cx.try_global::<PictureCanvasState>())
+        }
+        Some(ArtifactFetchState::Error { problem, .. }) => Some(problem.heading()),
+        _ => Some("Wait for the preview to open"),
+    }
+}
+
+/// A picture of another design does not count, whatever artboard it shows.
+fn picture_block(
+    design: &Arc<LoadedDesign>,
+    canvas: Option<&PictureCanvasState>,
+) -> Option<&'static str> {
+    if design.scene.artboards.is_empty() {
+        return Some("This design has no artboards to approve");
+    }
+    match canvas.filter(|canvas| canvas.is_showing(design)) {
+        Some(canvas) if canvas.has_picture() => None,
+        Some(canvas) if canvas.problem().is_some() => {
+            Some("This artboard could not be drawn. Refresh to try again")
+        }
+        _ => Some("Wait for the design to be drawn"),
+    }
 }
 
 fn bound_block(

@@ -1304,7 +1304,6 @@ dependencies = [
  "akort-ui-kit",
  "akort-ui-session",
  "gpui",
- "serde_json",
  "tokio",
  "tokio-stream",
  "tracing",

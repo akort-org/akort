@@ -147,13 +147,17 @@ fn render_actions(
         Some(shown) => review::review_block(session, shown, cx),
         None => Some(NO_DESIGN),
     };
+    let unapprovable = match shown {
+        Some(shown) => approve_block(session, shown, cx),
+        None => Some(NO_DESIGN),
+    };
     let outdated = unreviewed.filter(|reason| *reason == review::OUTDATED);
     let approve_blocked = sending.or(outdated).or(if waived {
         Some("Undo the skipped review to approve")
     } else if approved {
         Some("This design is already approved")
     } else {
-        unreviewed
+        unapprovable
     });
     let feedback = |id, label, mode, blocked, look: fn(&'static str, &'static str) -> _| {
         let shown = shown.cloned();

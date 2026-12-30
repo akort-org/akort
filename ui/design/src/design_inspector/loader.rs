@@ -19,6 +19,17 @@ mod tests;
 const SLOTS: usize = 1;
 const DEADLINE: Duration = Duration::from_secs(20);
 
+/// What a render reports about the whole document and a picture does not; all from akort-design 1.2.0.
+const DOCUMENT_CODES: [&str; 4] = [
+    "ComponentNotInFile",
+    "TokenNotInFile",
+    "StyleNotInFile",
+    "ReducedImagesNotImported",
+];
+
+/// The longest edge of the render that only asks for [`DOCUMENT_CODES`].
+const DOCUMENT_NOTES_EDGE: u32 = 16;
+
 /// One job at a time for the whole desktop process.
 static JOBS: LazyLock<DesignJobs> = LazyLock::new(|| DesignJobs::new(SLOTS, DEADLINE));
 
@@ -141,6 +152,34 @@ impl LoadedDesign {
         async move {
             let key = staged.sha256.clone();
             let job = move || picture(&staged, &artboard, step);
+            Ok(JOBS.run(key, job).await?)
+        }
+    }
+
+    /// Library parts, tokens, styles and reduced images that the design names but does not hold.
+    ///
+    /// They do not depend on the size, so a tiny render tells them. Must run on the session's tokio runtime.
+    pub fn document_notes(
+        &self,
+    ) -> impl Future<Output = Result<Vec<CapabilityDiagnostic>, DesignLoadError>> + Send + use<>
+    {
+        let staged = Arc::clone(&self.staged);
+        let artboard = self.scene.artboards.first().map(|board| board.id.clone());
+        async move {
+            let Some(artboard) = artboard else {
+                return Ok(Vec::new());
+            };
+            let key = staged.sha256.clone();
+            let job = move || {
+                let edge = Some(DOCUMENT_NOTES_EDGE);
+                let mut notes = staged
+                    .stage
+                    .render(Some(&artboard), 1.0, edge)?
+                    .output
+                    .diagnostics;
+                notes.retain(|note| DOCUMENT_CODES.contains(&note.code.as_str()));
+                Ok(notes)
+            };
             Ok(JOBS.run(key, job).await?)
         }
     }

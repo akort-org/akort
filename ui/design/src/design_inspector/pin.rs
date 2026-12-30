@@ -179,13 +179,18 @@ pub(super) fn render_pin_composer(
     };
     let input = pin_input(cx);
     let blocked = review::pin_block(session, cx);
+    let layer_name = pending_pin.as_ref().and_then(|pin| {
+        let ui = cx.try_global::<DesignInspectorUiState>()?;
+        let board = ui.fetch_state.design()?.scene.artboard(&pin.artboard_id)?;
+        Some(board.layer(pin.layer_id.as_deref()?)?.name.clone())
+    });
     let place = match &pending_pin {
         None => "Click the design to place your note".to_owned(),
         Some(pin) if review::newer_design(session, &pin.artifact).is_some() => format!(
             "Placed on version {}. Place it again on the latest version",
             pin.artifact.revision
         ),
-        Some(pin) => match pin.layer_id.as_deref() {
+        Some(pin) => match layer_name.or_else(|| pin.layer_id.clone()) {
             Some(layer) => format!("Note on {layer}"),
             None => "Note on the whole artboard".to_owned(),
         },
