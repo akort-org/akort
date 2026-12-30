@@ -49,6 +49,8 @@ mod no_source_tests;
 #[doc(hidden)]
 pub use login_process::open_login_url;
 mod register;
+#[cfg(all(test, unix))]
+mod unsupported_binding_tests;
 #[doc(hidden)]
 pub mod usable;
 #[cfg(any(windows, test))]
@@ -114,6 +116,14 @@ pub enum AccountError {
     InvalidMove(&'static str),
     #[error("no healthy {0} account")]
     Exhausted(String),
+    #[error(
+        "account {account_id} is reached through {kind}, which {provider} agents cannot use yet"
+    )]
+    UnsupportedBinding {
+        account_id: String,
+        kind: &'static str,
+        provider: String,
+    },
     #[error(transparent)]
     Sql(#[from] rusqlite::Error),
     #[error(transparent)]
@@ -717,7 +727,9 @@ fn resolve_and_verify_launch_home_with_case(
                 %provider,
                 "launch refused: the account has no source row"
             );
-            return Err(format!("account {account_key} is not registered"));
+            return Err(format!(
+                "account {account_key} is not registered; add it in Settings, Accounts"
+            ));
         };
         if row.provider != provider {
             return Err(format!(
@@ -730,6 +742,7 @@ fn resolve_and_verify_launch_home_with_case(
         }
         ensure_not_moving(db, &row)
             .and_then(|()| ensure_no_pending_move(db, &row.provider, &row.provider_account_id))
+            .and_then(|()| ensure_supported_binding(&row))
             .map_err(|error| error.to_string())?;
         return match &row.binding {
             Binding::Local { home_path } => {
@@ -847,7 +860,9 @@ fn verify_launch_account_home(
     };
     let account_id = account_key;
     let Some(row) = get(db, account_id).map_err(|error| error.to_string())? else {
-        return Err(format!("account {account_id} is not registered"));
+        return Err(format!(
+            "account {account_id} is not registered; add it in Settings, Accounts"
+        ));
     };
     let owns = row.provider == provider
         && matches!(&row.binding, Binding::Local { home_path }
@@ -1166,6 +1181,7 @@ impl AccountPool {
             ));
         }
         ensure_not_moving(sql, &current)?;
+        ensure_supported_binding(&current)?;
         let account = current;
         let home = match self.checked_row_binding(sql, &as_new(&account))? {
             Binding::Local { home_path } => Some(home_path),
@@ -3034,6 +3050,7 @@ pub fn rejection(error: AccountError) -> Rejection {
         | AccountError::OwnerNotQuiesced { .. }
         | AccountError::RemoteNotEnabled { .. }
         | AccountError::UpstreamReactivated { .. }
+        | AccountError::UnsupportedBinding { .. }
         | AccountError::Exhausted(_) => issue(IssueCode::GateBlocked),
         AccountError::Invalid { .. }
         | AccountError::LoginConflict { .. }
@@ -3134,6 +3151,8 @@ pub fn sync_routable_account_in_tx(tx: &mut Tx, row: &AccountSource) {
         row.label.clone()
     };
     let status = match account_status(&account) {
+        // Only Reconnect takes back the owner's Disconnect.
+        Some(Status::AccountStatusDisconnected) => Status::AccountStatusDisconnected,
         _ if !row.enabled => Status::AccountStatusDisabled,
         Some(held @ (Status::AccountStatusCooldown | Status::AccountStatusDraining)) => held,
         _ => Status::AccountStatusActive,
@@ -3288,6 +3307,27 @@ pub fn is_source_in_cliproxy_cooldown(
     )
 }
 
+/// What a CLI agent of this row's provider cannot run on; `None` when the row's binding works.
+pub fn unsupported_binding(row: &AccountSource) -> Option<&'static str> {
+    match &row.binding {
+        Binding::Local { .. } => None,
+        Binding::Custom { .. } if row.provider == "local_v1" => None,
+        Binding::Cliproxy { .. } => Some("CLIProxy"),
+        Binding::Custom { .. } => Some("a custom endpoint"),
+    }
+}
+
+fn ensure_supported_binding(row: &AccountSource) -> Result<(), AccountError> {
+    match unsupported_binding(row) {
+        None => Ok(()),
+        Some(kind) => Err(AccountError::UnsupportedBinding {
+            account_id: row.account_id.clone(),
+            kind,
+            provider: row.provider.clone(),
+        }),
+    }
+}
+
 /// Rechecks a picked source right before a fresh launch and returns its isolated home, if it has one.
 pub fn verify_fresh_launch(
     sql: &Connection,
@@ -3304,6 +3344,7 @@ pub fn verify_fresh_launch(
     if row.generation != account.generation {
         return Err(AccountError::MoveTokenMismatch("stale account generation"));
     }
+    ensure_supported_binding(&row)?;
     let user_home = env_user_home();
     let pool = AccountPool::open(
         state_dir,
@@ -3843,16 +3884,33 @@ mod tests {
 
         let mut conn = Connection::open(state.join(crate::storage::DATABASE_FILE)).unwrap();
         crate::storage::migrate_schema(&mut conn).unwrap();
-        let proxy = proxied("p", "org-p");
-        insert(&conn, &proxy, &proxy.binding, None, true, 1).unwrap();
+        let served = NewAccount {
+            provider: "local_v1".into(),
+            binding: Binding::Custom {
+                base_url: "https://gpu.example/v1".into(),
+                secret_ref: None,
+            },
+            ..proxied("p", "org-p")
+        };
+        insert(&conn, &served, &served.binding, None, true, 1).unwrap();
         assert!(!state.join("accounts").exists());
         for root in ["ACCOUNTS", "Accounts"] {
             let explicit = state.join(root).join("claude").join("a1");
-            let proxied_home = resolve(&explicit, "p", true).unwrap_err();
-            assert!(proxied_home.contains("no Local binding"), "{proxied_home}");
+            let resolve = |insensitive: bool| {
+                let home = Some(explicit.as_path());
+                resolve_and_verify_launch_home_with_case(
+                    &state,
+                    "local_v1",
+                    "p",
+                    home,
+                    &[&user],
+                    insensitive,
+                )
+            };
+            let served_home = resolve(true).unwrap_err();
+            assert!(served_home.contains("no Local binding"), "{served_home}");
             assert_eq!(
-                resolve_and_verify_launch_home(&state, "claude", "p", Some(&explicit), &[&user])
-                    .is_err(),
+                resolve(CASE_INSENSITIVE_PATHS).is_err(),
                 CASE_INSENSITIVE_PATHS
             );
         }
@@ -4547,13 +4605,10 @@ mod tests {
 
         let proxy = proxied("p", "org-p");
         insert(&conn, &proxy, &proxy.binding, None, true, 1).unwrap();
-        assert_eq!(resolve(Some(&cached), "p"), Ok(Some(cached.clone())));
-        assert_eq!(resolve(None, "p"), Ok(None));
-        assert!(
-            resolve(Some(&home_a), "p")
-                .unwrap_err()
-                .contains("no Local binding")
-        );
+        for explicit in [None, Some(cached.as_path()), Some(home_a.as_path())] {
+            let refused = resolve(explicit, "p").unwrap_err();
+            assert!(refused.contains("through CLIProxy"), "{refused}");
+        }
     }
 
     #[cfg(unix)]

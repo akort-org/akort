@@ -3,15 +3,41 @@
 use akort_proto::v1::{self, AccountHealth, AccountLifecycleStatus as Status, IssueCode};
 
 use super::{pool_error, report_missing_source};
-use crate::error::{invalid, issue, not_found};
+use crate::error::{Rejection, invalid, issue, not_found};
 use crate::mission::{blockers, bump};
 use crate::routing::accounts;
 use crate::storage::{Accepted, Decision, Tx};
 
+/// What the host found about the login of a Disconnected account before the transaction.
+#[doc(hidden)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReconnectEvidence {
+    /// The login, the proxy or the database could not be read; that proves nothing either way.
+    Unreadable,
+    /// `generation` is the account source the finding belongs to.
+    Read { generation: u64, sign_in: SignIn },
+}
+
+#[doc(hidden)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SignIn {
+    Found,
+    Missing,
+    /// This other account, which is on, holds the same login.
+    HeldBy(String),
+}
+
+const SIGN_IN_AGAIN_REASON: &str = "sign in to this account again";
 const SOURCE_OFF_REASON: &str = "turn this account on first";
 
-/// Makes the Disconnected `account` Active with unknown health, if its source is enabled and of the same harness.
-pub(super) fn reconnect(tx: &mut Tx, account_id: &str, mut account: v1::Account) -> Decision {
+/// Makes the Disconnected `account` Active with unknown health, if its source is enabled and of the same harness and
+/// `evidence` shows a login for the source as it is now.
+pub(super) fn reconnect(
+    tx: &mut Tx,
+    account_id: &str,
+    mut account: v1::Account,
+    evidence: Option<ReconnectEvidence>,
+) -> Decision {
     let Some(source) = accounts::get(tx.sql, account_id).map_err(pool_error)? else {
         report_missing_source(account_id);
         return Err(not_found());
@@ -34,6 +60,7 @@ pub(super) fn reconnect(tx: &mut Tx, account_id: &str, mut account: v1::Account)
         );
         return Err(issue(IssueCode::GateBlocked).with_reason(SOURCE_OFF_REASON));
     }
+    check_evidence(account_id, source.generation, evidence)?;
     match tx.internal().accounts.get_mut(account_id) {
         Some(meta) => {
             meta.outage_since_ms = None;
@@ -56,6 +83,48 @@ pub(super) fn reconnect(tx: &mut Tx, account_id: &str, mut account: v1::Account)
     Ok(Accepted::completed(rev, result))
 }
 
+/// Refuses unless `evidence` found a login for the account source at `current` generation.
+fn check_evidence(
+    account_id: &str,
+    current: u64,
+    evidence: Option<ReconnectEvidence>,
+) -> Result<(), Rejection> {
+    let sign_in = match evidence {
+        Some(ReconnectEvidence::Unreadable) => {
+            tracing::error!(
+                code = "reconnect_evidence_unreadable",
+                account_id,
+                "a reconnect is refused: its login could not be read"
+            );
+            return Err(issue(IssueCode::Unsupported));
+        }
+        Some(ReconnectEvidence::Read {
+            generation,
+            sign_in,
+        }) if generation == current => sign_in,
+        _ => {
+            tracing::warn!(
+                code = "reconnect_evidence_stale",
+                account_id,
+                "a reconnect is refused: the account changed after its login was looked for"
+            );
+            return Err(issue(IssueCode::RevisionConflict));
+        }
+    };
+    let sign_in_again = issue(IssueCode::GateBlocked).with_reason(SIGN_IN_AGAIN_REASON);
+    match sign_in {
+        SignIn::Found => Ok(()),
+        SignIn::Missing => Err(sign_in_again),
+        SignIn::HeldBy(holder) => Err(sign_in_again
+            .with_blockers(v1::Ref {
+                kind: "account_sources".into(),
+                id: holder,
+                ..Default::default()
+            })
+            .with_count(1)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use akort_proto::v1::AccountDrainPolicy;
@@ -63,7 +132,6 @@ mod tests {
 
     use super::super::set_account_status;
     use super::*;
-    use crate::error::Rejection;
     use crate::state::{AccountMeta, DaemonState};
     use crate::storage::run_detached;
 
@@ -122,6 +190,19 @@ mod tests {
     }
 
     fn set(state: &mut DaemonState, source: Option<(&str, bool)>, status: Status) -> Decision {
+        let found = ReconnectEvidence::Read {
+            generation: 1,
+            sign_in: SignIn::Found,
+        };
+        set_with(state, source, status, Some(found))
+    }
+
+    fn set_with(
+        state: &mut DaemonState,
+        source: Option<(&str, bool)>,
+        status: Status,
+        evidence: Option<ReconnectEvidence>,
+    ) -> Decision {
         let request = v1::SetAccountStatusRequest {
             harness_id: "codex".into(),
             account_id: ID.into(),
@@ -129,7 +210,9 @@ mod tests {
             drain_policy: Some(AccountDrainPolicy::AccountDrainKeepPins as i32),
             idempotency_key: "key".into(),
         };
-        decide(state, source, |tx| set_account_status(tx, &request))
+        decide(state, source, |tx| {
+            set_account_status(tx, &request, evidence)
+        })
     }
 
     fn reason(rejection: &Rejection) -> Option<&str> {
@@ -176,6 +259,63 @@ mod tests {
             let meta = &state.internal.accounts[ID];
             assert_eq!(meta.outage_since_ms, Some(1), "{source:?}");
             assert_eq!(meta.retry_after_until_ms, Some(i64::MAX), "{source:?}");
+        }
+    }
+
+    #[test]
+    fn a_reconnect_needs_a_login_found_for_the_source_as_it_is_now() {
+        let source = Some(("codex", true));
+        let read = |generation, sign_in| {
+            Some(ReconnectEvidence::Read {
+                generation,
+                sign_in,
+            })
+        };
+        let again = Some("sign in to this account again");
+        for (evidence, code, why, holder) in [
+            (None, IssueCode::RevisionConflict, None, None),
+            (
+                read(2, SignIn::Found),
+                IssueCode::RevisionConflict,
+                None,
+                None,
+            ),
+            (
+                read(2, SignIn::Missing),
+                IssueCode::RevisionConflict,
+                None,
+                None,
+            ),
+            (
+                Some(ReconnectEvidence::Unreadable),
+                IssueCode::Unsupported,
+                None,
+                None,
+            ),
+            (
+                read(1, SignIn::Missing),
+                IssueCode::GateBlocked,
+                again,
+                None,
+            ),
+            (
+                read(1, SignIn::HeldBy("other".into())),
+                IssueCode::GateBlocked,
+                again,
+                Some("other"),
+            ),
+        ] {
+            let case = format!("{evidence:?}");
+            let mut state = disconnected(source);
+            let before = state.get::<v1::Account>(ID).cloned();
+            let active = Status::AccountStatusActive;
+            let refused = set_with(&mut state, source, active, evidence).unwrap_err();
+            assert_eq!(refused.code(), Some(code), "{case}");
+            assert_eq!(reason(&refused), why, "{case}");
+            let blockers = refused.issue().blockers.as_ref();
+            assert_eq!(blockers.map(|by| by.id.as_str()), holder, "{case}");
+            assert_eq!(state.get::<v1::Account>(ID).cloned(), before, "{case}");
+            assert_eq!(state.internal.accounts[ID].outage_since_ms, Some(1));
         }
     }
 

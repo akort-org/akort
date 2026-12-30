@@ -167,13 +167,35 @@ fn report_missing_source(account_id: &str) {
     );
 }
 
-/// Whether the account's source is on; `None`, and reported, when it has none.
-fn source_enabled(tx: &Tx, account_id: &str) -> Result<Option<bool>, crate::error::Rejection> {
+/// The account's source; a missing one is reported.
+fn account_source(
+    tx: &Tx,
+    account_id: &str,
+) -> Result<Option<crate::routing::accounts::AccountSource>, crate::error::Rejection> {
     let source = crate::routing::accounts::get(tx.sql, account_id).map_err(pool_error)?;
     if source.is_none() {
         report_missing_source(account_id);
     }
-    Ok(source.map(|source| source.enabled))
+    Ok(source)
+}
+
+/// Whether the account's source is on; `None`, and reported, when it has none.
+fn source_enabled(tx: &Tx, account_id: &str) -> Result<Option<bool>, crate::error::Rejection> {
+    Ok(account_source(tx, account_id)?.map(|source| source.enabled))
+}
+
+/// Whether an agent of its harness can use `source`; one that cannot is reported as skipped.
+fn supports_binding(source: &crate::routing::accounts::AccountSource) -> bool {
+    let Some(kind) = crate::routing::accounts::unsupported_binding(source) else {
+        return true;
+    };
+    tracing::warn!(
+        code = "account_binding_unsupported",
+        account_id = %source.account_id,
+        kind,
+        "an account no agent of its harness can use yet is skipped"
+    );
+    false
 }
 
 /// Reports every account of `route`'s pool that has no row of `provider`, once per call.
@@ -200,7 +222,7 @@ fn report_pool_without_sources(
     Ok(())
 }
 
-/// [`ranked_accounts`] without those whose source is missing or disabled.
+/// [`ranked_accounts`] without those whose source is missing, disabled or unusable for a CLI agent.
 #[doc(hidden)]
 pub fn sourced_ranked_accounts(
     tx: &Tx,
@@ -209,12 +231,12 @@ pub fn sourced_ranked_accounts(
 ) -> Result<Vec<String>, crate::error::Rejection> {
     let mut accounts = Vec::new();
     for key in ranked_accounts(tx.state(), in_flight, pool_key, now_ms(tx)) {
-        match source_enabled(tx, &key)? {
-            Some(true) => accounts.push(key),
-            Some(false) => {
+        match account_source(tx, &key)? {
+            Some(source) if !source.enabled => {
                 tracing::debug!(account_id = %key, "a disabled account source is skipped")
             }
-            None => {}
+            Some(source) if supports_binding(&source) => accounts.push(key),
+            _ => {}
         }
     }
     Ok(accounts)
@@ -262,6 +284,7 @@ fn admitting_accounts(
                 .get(&source.account_id)
                 .is_some_and(|meta| meta.pool_key == route.pool_key)
             && account_admits(tx.state(), in_flight, &source.account_id, now)
+            && supports_binding(source)
             && !state_dir
                 .is_some_and(|dir| accounts::is_source_in_cliproxy_cooldown(dir, source, now_secs))
             && state_dir.is_none_or(|dir| {
@@ -729,15 +752,21 @@ fn resolve_route_account(
                 return Err(invalid());
             }
             let model = &target_route.model_key;
-            if source_enabled(tx, key)?.is_none() {
+            let Some(source) = account_source(tx, key)? else {
                 let reason = governance::RejectReason::AccountNotRegistered;
                 let why = account_wait_reason(tx, key, model, &reason);
                 return Err(reject_reason_rejection(reason).with_reason(&why));
-            }
+            };
             let admitted = admitting_accounts(tx, &in_flight, target_route, None, None)?
                 .iter()
                 .any(|admitted| admitted == key);
-            let why = if !admitted {
+            let why = if let Some(kind) = crate::routing::accounts::unsupported_binding(&source) {
+                let label = account_label(tx, key);
+                let harness = harness_label(tx, &target_route.harness_key);
+                format!(
+                    "account {label} is reached through {kind}, which {harness} agents cannot use yet. Choose another account for this agent."
+                )
+            } else if !admitted {
                 let reason = governance::RejectReason::AccountIneligible;
                 account_wait_reason(tx, key, model, &reason)
             } else if !crate::routing::accounts::usable::may_serve(tx.state(), key, target_route) {
@@ -921,6 +950,8 @@ fn supersede_pending_route(
     Ok(())
 }
 
+#[doc(hidden)]
+pub use initial_route::admitted_failover_account;
 pub(crate) use initial_route::pin_initial_route;
 
 #[doc(hidden)]
@@ -1617,6 +1648,13 @@ fn land_approved_route(
             Err(reject_reason_rejection(reason).with_reason(&why))
         }
     }
+}
+
+fn harness_label(tx: &Tx, harness_key: &str) -> String {
+    tx.get::<v1::Harness>(harness_key)
+        .map(|harness| harness.label.clone())
+        .filter(|label| !label.is_empty())
+        .unwrap_or_else(|| harness_key.to_owned())
 }
 
 fn account_label(tx: &Tx, account_key: &str) -> String {
@@ -3032,8 +3070,7 @@ pub(crate) fn clear_overlay(tx: &mut Tx, agent_id: &str) {
 
 /// The first of the ranked `accounts` whose switch from `pin` to `route` the handoff gate admits: a gated warm account
 /// never hides a lower-ranked eligible one.
-#[doc(hidden)]
-pub fn admitted_account(
+fn admitted_account(
     tx: &Tx,
     pin: &v1::Pin,
     route: &v1::RouteTarget,
@@ -4512,7 +4549,11 @@ fn force_migrate_pins(
 }
 
 #[doc(hidden)]
-pub fn set_account_status(tx: &mut Tx, request: &v1::SetAccountStatusRequest) -> Decision {
+pub fn set_account_status(
+    tx: &mut Tx,
+    request: &v1::SetAccountStatusRequest,
+    evidence: Option<ReconnectEvidence>,
+) -> Decision {
     let wanted: Status = enum_field("status", request.status)?;
     let drain: AccountDrainPolicy = enum_field("drain_policy", request.drain_policy)?;
     let entity = request.account_id.clone();
@@ -4531,7 +4572,7 @@ pub fn set_account_status(tx: &mut Tx, request: &v1::SetAccountStatusRequest) ->
     let healthy = account_health_admits(&account);
     match (current, wanted) {
         (Status::AccountStatusDisconnected, Status::AccountStatusActive) => {
-            return reconnect::reconnect(tx, &entity, account);
+            return reconnect::reconnect(tx, &entity, account, evidence);
         }
         (Status::AccountStatusDisconnected, _) => return Err(issue(IssueCode::GateBlocked)),
         (
@@ -4927,6 +4968,8 @@ pub fn load_attempt_remaining(
 
 pub(crate) mod initial_route;
 mod reconnect;
+#[doc(hidden)]
+pub use reconnect::{ReconnectEvidence, SignIn};
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub mod test_support;

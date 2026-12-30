@@ -21,6 +21,14 @@ pub(crate) fn admit_address(source: &v1::AccountSource) -> Result<(), Rejection>
     }
 }
 
+/// The daemon's `unsupported_binding`: what a CLI agent of the source's provider cannot run on, `None` when it can.
+pub(crate) fn unsupported_binding(source: &v1::AccountSource) -> Option<&'static str> {
+    if is(source, Cliproxy) {
+        return Some("CLIProxy");
+    }
+    (is(source, Custom) && source.harness_key != "local_v1").then_some("a custom endpoint")
+}
+
 /// An update keeps the source's kind and a CLIProxy base, and needs a usable local endpoint address.
 pub(crate) fn admit_update(
     wanted: &v1::AccountSource,

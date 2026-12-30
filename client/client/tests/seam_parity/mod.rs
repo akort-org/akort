@@ -3993,6 +3993,7 @@ async fn zero_stub_live_ui_commands_scenario(b: Backend) -> LiveUiCommandsObs {
         .expect("run_ready repeat");
 
     // 9. disconnect and reconnect an account
+    account_lifecycle::sign_in_max(&b);
     let disc = b
         .store
         .set_account_status(

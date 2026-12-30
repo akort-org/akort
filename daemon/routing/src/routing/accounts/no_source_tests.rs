@@ -42,7 +42,9 @@ fn a_launch_without_a_source_row_is_refused_once_there_is_a_database() {
     for (key, explicit, _) in launches {
         assert_eq!(
             resolve(explicit.map(|home| home.as_path()), key),
-            Err(format!("account {key} is not registered")),
+            Err(format!(
+                "account {key} is not registered; add it in Settings, Accounts"
+            )),
             "{explicit:?}"
         );
     }

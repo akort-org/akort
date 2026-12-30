@@ -8,6 +8,7 @@ use super::{
     send_auto_title_hook,
 };
 use crate::authz::CommandAction;
+use crate::bound::reconnect;
 use crate::error::unsupported;
 use crate::storage::{Decision, Tx};
 use crate::{
@@ -356,6 +357,25 @@ impl Command for v1::SetAccountStatusRequest {
     }
 
     fn decide(tx: &mut Tx, request: &Self) -> Decision {
-        scheduler::set_account_status(tx, request)
+        scheduler::set_account_status(tx, request, None)
+    }
+
+    fn admit<'a>(&'a self, daemon: &'a AkortDaemon, _actor: &'a Actor) -> Option<AdmitFuture<'a>> {
+        if !reconnect::needs_evidence(daemon, self) {
+            return None;
+        }
+        Some(Box::pin(async move {
+            Box::new(reconnect::admit(daemon, &self.account_id).await) as Admission
+        }))
+    }
+
+    /// Without evidence a reconnect is refused, so one that was not admitted never passes.
+    fn decide_admitted(tx: &mut Tx, request: &Self, admission: Option<Admission>) -> Decision {
+        let admitted = admission
+            .and_then(|admission| admission.downcast::<reconnect::AdmittedReconnect>().ok());
+        let evidence = admitted
+            .as_ref()
+            .and_then(|admitted| admitted.evidence.clone());
+        scheduler::set_account_status(tx, request, evidence)
     }
 }

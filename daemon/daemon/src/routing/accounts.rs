@@ -10,8 +10,8 @@ pub use akort_daemon_routing::routing::accounts::{
     list_account_sources, list_rotation_attempts, local_login_status, mint_account_secret, pick,
     provider_for_harness, record_cliproxy_snapshot_in_tx, record_quota_windows_in_tx,
     refresh_owner, register_source, resolve_and_verify_launch_home, set_label,
-    set_local_login_config, set_priority, sync_routable_account_in_tx, verify_failover_launch,
-    verify_fresh_launch, verify_isolated_cli_home, wait_local_login,
+    set_local_login_config, set_priority, sync_routable_account_in_tx, unsupported_binding,
+    verify_failover_launch, verify_fresh_launch, verify_isolated_cli_home, wait_local_login,
 };
 
 pub use crate::cliproxy_refresh::{

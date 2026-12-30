@@ -87,6 +87,9 @@ async fn a_refused_start_and_a_reconnect_leave_local_and_proxied_rows_alone() {
             Ok(())
         });
         disconnected.await.expect("host").expect("disconnected");
+        if is_local {
+            super::super::account_reconnect::sign_in(&host.daemon, "claude", id);
+        }
         let reconnected = host
             .set_status(ids::HARNESS_CLAUDE, id, Status::AccountStatusActive)
             .await;

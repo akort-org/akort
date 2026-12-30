@@ -314,19 +314,24 @@ async fn agent_account_failover_isolates_runtime_homes_and_db() {
 async fn launch_refuses_host_home_collision_and_swapped_account_pin() {
     let env = TestEnv::new("opencode-pin-check");
     let registered = env.register_local("oc-local").await;
-    let adapter = OpenCodeServe::with_backend(env.cfg(BTreeMap::new()), Arc::new(CapturingBackend::new(true)));
-    let fallback_key = session_key("agent-1", "oc-unbound");
+    let backend = Arc::new(CapturingBackend::new(true));
+    let adapter = OpenCodeServe::with_backend(env.cfg(BTreeMap::new()), backend.clone());
+    let key = session_key("agent-1", "oc-local");
     let spec = env.spec();
-    assert!(adapter.prepare(&fallback_key, &spec).await.is_err());
+    assert!(adapter.prepare(&key, &spec).await.is_err());
+    assert_eq!(backend.captured.lock().len(), 1, "without a collision the launch reaches the backend");
 
-    let expected_rt = ensure_agent_home_dir(&env.state, "agent-1").unwrap().join(AGENT_RUNTIME_SUBDIR).join(account_dir_hash("oc-unbound"));
+    let expected_rt = ensure_agent_home_dir(&env.state, "agent-1").unwrap().join(AGENT_RUNTIME_SUBDIR).join(account_dir_hash("oc-local"));
     let mut collision_spec = spec.clone();
     collision_spec.env.insert("HOME".into(), expected_rt.to_string_lossy().into_owned());
-    assert!(matches!(adapter.prepare(&fallback_key, &collision_spec).await.unwrap_err(), PoolError::LaunchRefused(_)));
+    let collision = adapter.prepare(&key, &collision_spec).await.unwrap_err();
+    let runtime_home = expected_rt.to_string_lossy();
+    assert!(matches!(&collision, PoolError::LaunchRefused(msg) if msg.contains(runtime_home.as_ref()) && msg.contains("overlaps")), "{collision:?}");
+    assert_eq!(backend.captured.lock().len(), 1);
 
     std::fs::remove_dir_all(&registered).unwrap();
     create_private_dir(&registered).unwrap();
-    let swapped = adapter.prepare(&session_key("agent-1", "oc-local"), &spec).await.unwrap_err();
+    let swapped = adapter.prepare(&key, &spec).await.unwrap_err();
     assert!(matches!(&swapped, PoolError::LaunchRefused(msg) if msg.contains("was replaced")), "{swapped:?}");
 }
 

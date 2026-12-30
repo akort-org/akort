@@ -217,3 +217,51 @@ fn a_reviewers_wait_outlives_a_green_report_while_only_an_account_without_a_sour
     .expect("no storage error")
     .expect("accepted");
 }
+
+#[test]
+fn an_account_behind_a_proxy_is_skipped_and_refused_by_name_for_good() {
+    with_pool(|tx| {
+        add_account(tx, "e-proxied", None);
+        tx.sql
+            .execute_batch(
+                "INSERT INTO account_sources (account_id, provider, provider_account_id, source_kind,
+                   priority, enabled, refresh_owner, base_url, secret_ref, generation, created_at_ms,
+                   updated_at_ms)
+                 VALUES ('e-proxied', 'codex', 'up', 'cliproxy', 0, 1, 'cliproxy',
+                   'https://proxy.example', 'vault:codex/e-proxied', 1, 0, 0)",
+            )
+            .expect("insert the source");
+        let in_flight = InFlight::read(tx, "").unwrap();
+        let picked = admitting_accounts(tx, &in_flight, &codex_route(), None, None).unwrap();
+        assert_eq!(picked, ["d-first", "c-last"]);
+        let remote = sourced_ranked_accounts(tx, &in_flight, POOL).unwrap();
+        assert_eq!(remote, ["c-last", "d-first"]);
+        fn refusal(tx: &Tx) -> String {
+            let named = resolve_route_account(tx, "agent", &codex_route(), Some("e-proxied"));
+            let refused = named.unwrap_err();
+            assert_eq!(refused.code(), Some(IssueCode::GateBlocked));
+            refused
+                .issue()
+                .provider
+                .clone()
+                .expect("a reason")
+                .reason_code
+        }
+        let text = |harness: &str| {
+            format!(
+                "account Label e-proxied is reached through CLIProxy, which {harness} agents cannot use yet. Choose another account for this agent."
+            )
+        };
+        assert_eq!(refusal(tx), text("codex"), "a harness without a label");
+        tx.put(v1::Harness {
+            r#ref: Some(tx.make_ref("harnesses", "codex", 1)),
+            harness_key: "codex".into(),
+            label: "Codex".into(),
+            ..Default::default()
+        });
+        let mut off = tx.get::<v1::Account>("e-proxied").cloned().unwrap();
+        off.status = Some(Status::AccountStatusDisabled as i32);
+        tx.put(off);
+        assert_eq!(refusal(tx), text("Codex"), "being off is not the reason");
+    });
+}

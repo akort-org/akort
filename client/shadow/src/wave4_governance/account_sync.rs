@@ -42,6 +42,12 @@ impl GovernanceState {
         found
     }
 
+    /// What the account is reached through when no agent of its harness can use that.
+    pub(crate) fn unsupported_binding(&self, account_id: &str) -> Option<&'static str> {
+        let source = self.sources.get(account_id)?;
+        crate::source_rules::unsupported_binding(source)
+    }
+
     /// The account's place in the sign-in order; `None` when its source is missing or off.
     pub(crate) fn sign_in_order(&self, account_id: &str) -> Option<(u32, &str)> {
         let Some(source) = self.sources.get(account_id) else {
@@ -57,6 +63,18 @@ impl ShadowControls {
     pub fn list_seeded_sources(&self, listed: bool) -> bool {
         let mut w = self.shared.world.lock();
         std::mem::replace(&mut w.governance.seeded_unlisted, !listed) == listed
+    }
+
+    /// Stores a source without the checks of `AddAccountSource`, to stand for a row made elsewhere; `false` when it lacks a field of its kind.
+    pub fn put_account_source(&self, source: v1::AccountSource) -> bool {
+        let id = source_id(&source).to_owned();
+        let Ok(binding) = Binding::from_wire(&source) else {
+            tracing::warn!(account_id = %id, "a source without its kind's fields is not stored");
+            return false;
+        };
+        let row = stored_source(&source, &binding, &id, 1);
+        store_source(&mut self.shared.world.lock(), row);
+        true
     }
 
     /// Removes an account's source but keeps the account, to stand for corruption; `false` when it had none.
@@ -165,6 +183,8 @@ fn sync_routable_account(w: &mut World, row: &v1::AccountSource) {
     rec.account.label = label.to_owned();
     let current = rec.account.status.and_then(|s| Status::try_from(s).ok());
     let status = match current {
+        // Only a reconnect leaves it: disconnecting was the owner's decision.
+        Some(Status::AccountStatusDisconnected) => Status::AccountStatusDisconnected,
         _ if !row.enabled => Status::AccountStatusDisabled,
         Some(held @ (Status::AccountStatusCooldown | Status::AccountStatusDraining)) => held,
         _ => Status::AccountStatusActive,
@@ -340,6 +360,28 @@ mod tests {
         assert_eq!(added(&w, "claude"), foreign);
         assert_eq!(added(&w, "codex"), Ok(()));
         assert_eq!(named(&mut w), conflict, "a sign-in's name must be free");
+    }
+
+    #[test]
+    fn a_disconnected_account_stays_so_whatever_its_source_does() {
+        let controls = atlas();
+        let mut w = controls.shared.world.lock();
+        let gone = Some(Status::AccountStatusDisconnected as i32);
+        let max = w.accounts.get_mut(ACCOUNT_CLAUDE_MAX).expect("max");
+        max.account.status = gone;
+        let mut row = source(&w, ACCOUNT_CLAUDE_MAX);
+        for enabled in [true, false, true] {
+            row.enabled = enabled;
+            row.label = format!("Max {enabled}");
+            store_source(&mut w, row.clone());
+            let account = &w.accounts[ACCOUNT_CLAUDE_MAX].account;
+            assert_eq!((account.status, &account.label), (gone, &row.label));
+            assert_eq!(w.best_account(POOL_CLAUDE, &[ACCOUNT_CLAUDE_TEAM]), None);
+        }
+        w.activate_account(ACCOUNT_CLAUDE_MAX).expect("reconnected");
+        store_source(&mut w, row);
+        let status = w.accounts[ACCOUNT_CLAUDE_MAX].account.status;
+        assert_eq!(status, Some(Status::AccountStatusActive as i32));
     }
 
     #[test]

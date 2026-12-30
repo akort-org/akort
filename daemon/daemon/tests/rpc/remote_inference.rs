@@ -1,13 +1,35 @@
+use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::common;
 use akort_daemon::fixture::ids;
 use akort_daemon::remote::{LoopbackPeer, ToolCall, ToolExecutor, ToolOutcome};
 use akort_daemon::routing::accounts::{SourceBinding, register_source};
+use akort_daemon::routing::endpoints::reconcile_route_endpoints;
 use akort_daemon::scheduler::ranked_accounts;
+use akort_daemon::state::AccountEndpoint;
 use akort_daemon::v1;
 use akort_daemon::{AkortDaemon, Io};
 use common::*;
+
+mod admission;
+
+/// A seeded origin started with a flag for its Local /v1 account, which has no endpoint of its own.
+async fn open_origin(
+    dir: &TestDir,
+    clock: Arc<akort_daemon::clock::ManualClock>,
+) -> Arc<AkortDaemon> {
+    let daemon = open_seeded(dir, clock);
+    let endpoint = AccountEndpoint {
+        url: "https://studio-flag.example/v1".into(),
+        secret: None,
+    };
+    let flags = BTreeMap::from([(ids::ACCOUNT_STUDIO_GPU.to_owned(), endpoint)]);
+    let routed = reconcile_route_endpoints(&daemon, &flags).await;
+    assert_eq!(routed.expect("route the studio account"), 1);
+    daemon
+}
 
 #[derive(Default)]
 struct CountingExecutor(AtomicUsize);
@@ -50,7 +72,7 @@ async fn remote_inference_fallback_keeps_execution_and_ledger_on_origin() {
     let local_dir = TestDir::new("origin");
     let studio_dir = TestDir::new("studio");
     let clock = clock();
-    let local = open_seeded(&local_dir, clock.clone());
+    let local = open_origin(&local_dir, clock.clone()).await;
     install_probe_policy(&local).await;
     let studio = open_plain(&studio_dir, ids::ENV_STUDIO, clock.clone());
     let linked = studio
@@ -513,7 +535,7 @@ async fn superseded_reservation_keeps_blocking_its_original_account_until_releas
     let local_dir = TestDir::new("res-origin");
     let studio_dir = TestDir::new("res-studio");
     let clock = clock();
-    let local = open_seeded(&local_dir, clock.clone());
+    let local = open_origin(&local_dir, clock.clone()).await;
     install_probe_policy(&local).await;
     let studio = linked_studio(&studio_dir, clock).await;
     let agent_id = spawn_researcher(&local).await;
@@ -620,7 +642,7 @@ async fn the_remote_fallback_skips_accounts_whose_source_is_missing_or_off() {
     let local_dir = TestDir::new("sourceless-origin");
     let studio_dir = TestDir::new("sourceless-studio");
     let clock = clock();
-    let local = open_seeded(&local_dir, clock.clone());
+    let local = open_origin(&local_dir, clock.clone()).await;
     install_probe_policy(&local).await;
     let studio = linked_studio(&studio_dir, clock).await;
     let agent_id = spawn_researcher(&local).await;
@@ -1000,7 +1022,7 @@ async fn a_reservation_with_an_unreadable_row_survives_boot_and_holds_its_slot_u
     let local_dir = TestDir::new("res-unreadable-origin");
     let studio_dir = TestDir::new("res-unreadable-studio");
     let clock = clock();
-    let local = open_seeded(&local_dir, clock.clone());
+    let local = open_origin(&local_dir, clock.clone()).await;
     install_probe_policy(&local).await;
     let studio = linked_studio(&studio_dir, clock.clone()).await;
     let agent_id = spawn_researcher(&local).await;

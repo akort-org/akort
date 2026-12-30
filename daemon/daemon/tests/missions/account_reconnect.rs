@@ -60,6 +60,32 @@ async fn disconnect(daemon: &AkortDaemon) {
     );
 }
 
+/// Writes a login its provider accepts into the home of a seeded or added account.
+pub(super) fn sign_in(daemon: &AkortDaemon, provider: &str, account_id: &str) {
+    let (file, login) = match provider {
+        "claude" => (
+            ".credentials.json",
+            format!(
+                r#"{{"claudeAiOauth":{{"accessToken":"a-{account_id}","refreshToken":"r-{account_id}"}}}}"#
+            ),
+        ),
+        "codex" => (
+            "auth.json",
+            format!(r#"{{"OPENAI_API_KEY":"sk-{account_id}"}}"#),
+        ),
+        other => panic!("no login known for {other}"),
+    };
+    let home = daemon.state_dir().join("accounts").join(provider);
+    let file = home.join(account_id).join(file);
+    std::fs::write(&file, login).expect("write the login");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let private = std::fs::Permissions::from_mode(0o600);
+        std::fs::set_permissions(&file, private).expect("private login");
+    }
+}
+
 /// Leaves the seeded account degraded, in an outage and in a retry hold far past the test clock.
 async fn degrade(daemon: &AkortDaemon) {
     let degraded = daemon.host(|tx| {
@@ -79,6 +105,7 @@ async fn degrade(daemon: &AkortDaemon) {
 async fn a_reconnect_clears_the_outage_the_retry_hold_and_the_health() {
     let dir = TestDir::new("reconnect-clears");
     let daemon = open_seeded(&dir, clock());
+    sign_in(&daemon, "claude", ACCOUNT);
     degrade(&daemon).await;
     disconnect(&daemon).await;
     let before = account(&daemon, ACCOUNT);
@@ -125,6 +152,24 @@ async fn a_reconnect_of_a_turned_off_source_is_refused_and_changes_nothing() {
 }
 
 #[tokio::test]
+async fn a_reconnect_without_a_login_is_refused_until_the_account_is_signed_in() {
+    let dir = TestDir::new("reconnect-no-login");
+    let daemon = open_seeded(&dir, clock());
+    degrade(&daemon).await;
+    disconnect(&daemon).await;
+    let before = (account(&daemon, ACCOUNT), holds(&daemon, ACCOUNT));
+    let refused = set_status(&daemon, &owner(), ACCOUNT, Status::AccountStatusActive).await;
+    assert_rejected(&refused, v1::IssueCode::GateBlocked);
+    assert_eq!(reason(&refused), "sign in to this account again");
+    assert_eq!((account(&daemon, ACCOUNT), holds(&daemon, ACCOUNT)), before);
+
+    sign_in(&daemon, "claude", ACCOUNT);
+    let receipt = set_status(&daemon, &owner(), ACCOUNT, Status::AccountStatusActive).await;
+    assert_eq!(phase(&receipt), v1::ReceiptPhase::Completed, "{receipt:?}");
+    shutdown(daemon);
+}
+
+#[tokio::test]
 async fn draining_a_disconnected_account_stays_blocked() {
     let dir = TestDir::new("reconnect-draining");
     let daemon = open_seeded(&dir, clock());
@@ -141,6 +186,7 @@ async fn an_account_in_a_second_pool_of_its_harness_reconnects_there() {
     const SECOND: &str = "claude-second";
     let dir = TestDir::new("reconnect-second-pool");
     let daemon = open_seeded(&dir, clock());
+    sign_in(&daemon, "claude", ACCOUNT);
     let moved = daemon.host(|tx| {
         tx.put(v1::Pool {
             r#ref: Some(tx.make_ref("pools", SECOND, 1)),
@@ -171,6 +217,7 @@ async fn an_account_in_a_second_pool_of_its_harness_reconnects_there() {
 async fn a_paired_device_may_reconnect_an_account() {
     let dir = TestDir::new("reconnect-device");
     let daemon = open_seeded(&dir, clock());
+    sign_in(&daemon, "claude", ACCOUNT);
     disconnect(&daemon).await;
     let phone = Actor::device("principal-owner", ids::DEVICE_PHONE);
     let receipt = set_status(&daemon, &phone, ACCOUNT, Status::AccountStatusActive).await;
@@ -387,6 +434,7 @@ async fn new_thread(daemon: &AkortDaemon) -> (String, v1::Target) {
 async fn an_agent_waiting_for_a_disconnected_account_goes_on_once_after_the_reconnect() {
     let dir = TestDir::new("reconnect-waiting");
     let daemon = open_seeded(&dir, clock());
+    sign_in(&daemon, "claude", ACCOUNT);
     leave_one_account(&daemon).await;
     disconnect(&daemon).await;
     let (agent, target) = new_thread(&daemon).await;

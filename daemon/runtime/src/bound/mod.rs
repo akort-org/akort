@@ -21,6 +21,7 @@ pub mod projects;
 pub(crate) mod provider_wire;
 #[doc(hidden)]
 pub mod reconcile_wait;
+pub(crate) mod reconnect;
 #[doc(hidden)]
 pub mod remote;
 pub(crate) mod title;

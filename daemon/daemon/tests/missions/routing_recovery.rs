@@ -641,6 +641,7 @@ async fn account_drain_and_disconnect_lifecycle() {
         daemon.read(|s| s.tables.route_events.len()) - events_before,
         8
     );
+    super::account_reconnect::sign_in(&daemon, "codex", ids::ACCOUNT_NORTH);
     let reconnect = daemon
         .submit(&owner(), set(AccountStatusActive, Keep, rid()))
         .await
@@ -1872,6 +1873,7 @@ async fn a_new_or_reconnected_account_keeps_unverified_health_until_probed() {
         .await
         .expect("disconnect claude-max");
     assert_eq!(phase(&disc), v1::ReceiptPhase::Completed);
+    super::account_reconnect::sign_in(&daemon, "claude", ids::ACCOUNT_CLAUDE_MAX);
     let reconnected = daemon
         .submit(
             &owner(),

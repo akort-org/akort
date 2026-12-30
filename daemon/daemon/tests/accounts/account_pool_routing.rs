@@ -25,7 +25,7 @@ use zeroize::Zeroizing;
 
 const MGMT_KEY: &str = "mgmt-key-r5-do-not-leak";
 
-fn wire_meta() -> Option<v1::CommandMeta> {
+pub(super) fn wire_meta() -> Option<v1::CommandMeta> {
     common::meta(common::local(), 0)
 }
 
@@ -41,7 +41,7 @@ fn managed_home(state: &Path, id: &str) -> PathBuf {
     state.join("accounts").join("claude").join(id)
 }
 
-fn wire_local(
+pub(super) fn wire_local(
     state: &Path,
     id: &str,
     upstream: &str,
@@ -88,7 +88,7 @@ fn wire_cliproxy(
     }
 }
 
-async fn add_source(daemon: &AkortDaemon, source: v1::AccountSource) -> v1::Receipt {
+pub(super) async fn add_source(daemon: &AkortDaemon, source: v1::AccountSource) -> v1::Receipt {
     daemon
         .submit(
             &owner(),
@@ -102,7 +102,7 @@ async fn add_source(daemon: &AkortDaemon, source: v1::AccountSource) -> v1::Rece
         .expect("submit add account source")
 }
 
-async fn list_sources(daemon: &AkortDaemon) -> Vec<v1::AccountSource> {
+pub(super) async fn list_sources(daemon: &AkortDaemon) -> Vec<v1::AccountSource> {
     daemon
         .read_account_sources(
             &owner(),
@@ -116,13 +116,13 @@ async fn list_sources(daemon: &AkortDaemon) -> Vec<v1::AccountSource> {
         .rows
 }
 
-fn listed<'a>(rows: &'a [v1::AccountSource], id: &str) -> &'a v1::AccountSource {
+pub(super) fn listed<'a>(rows: &'a [v1::AccountSource], id: &str) -> &'a v1::AccountSource {
     rows.iter()
         .find(|row| row.r#ref.as_ref().is_some_and(|r| r.id == id))
         .unwrap_or_else(|| panic!("account source {id} is not listed"))
 }
 
-fn account(daemon: &AkortDaemon, id: &str) -> Option<v1::Account> {
+pub(super) fn account(daemon: &AkortDaemon, id: &str) -> Option<v1::Account> {
     daemon.read(|state| state.get::<v1::Account>(id).cloned())
 }
 
@@ -275,7 +275,7 @@ async fn close_on_five_hour_quota(
     );
 }
 
-fn status_of(account: &v1::Account) -> Option<v1::AccountLifecycleStatus> {
+pub(super) fn status_of(account: &v1::Account) -> Option<v1::AccountLifecycleStatus> {
     akort_daemon::state::account_status(account)
 }
 
@@ -1064,7 +1064,9 @@ impl ProxyReader for StubReader {
 }
 
 #[tokio::test]
-async fn p1_5_cliproxy_quota_telemetry_and_0ms_all_in_cooldown_failover() {
+async fn p1_5_cliproxy_telemetry_is_recorded_but_a_cli_agent_gets_the_local_account_behind_it() {
+    #[cfg(unix)]
+    let log = crate::pasted_code_login::silence::log();
     let dir = TestDir::new("r5-p1-5-cliproxy");
     let state = dir.path().to_path_buf();
     let clock = clock();
@@ -1238,9 +1240,19 @@ async fn p1_5_cliproxy_quota_telemetry_and_0ms_all_in_cooldown_failover() {
     let recovered_agent = spawn_probe(&daemon).await;
     assert_eq!(
         pin(&daemon, &recovered_agent).account_key,
-        "src-cliproxy-1",
-        "the priority-1 CLIProxy source routes again once its cooldown expired"
+        "src-local-fallback",
+        "no CLI can use CLIProxy yet, so the healthy Local account behind it gets the work"
     );
+    #[cfg(unix)]
+    {
+        let log = String::from_utf8_lossy(&log.0.lock()).into_owned();
+        let skipped = |line: &&str| {
+            line.contains("WARN")
+                && line.contains("account_id=src-cliproxy-1")
+                && line.contains("is reached through CLIProxy")
+        };
+        assert!(log.lines().any(|line| skipped(&line)), "the skip is logged");
+    }
     daemon.shutdown();
 }
 

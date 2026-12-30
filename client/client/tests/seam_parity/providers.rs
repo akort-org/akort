@@ -185,7 +185,7 @@ async fn provider_without_a_browser_login_refuses_every_sign_in() {
 
 /// Writes `text` below `home` as an owner-only file in owner-only folders.
 #[cfg(unix)]
-fn write_private(home: &std::path::Path, file: &str, text: &str) {
+pub(super) fn write_private(home: &std::path::Path, file: &str, text: &str) {
     use std::io::Write;
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
     let path = home.join(file);

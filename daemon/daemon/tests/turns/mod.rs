@@ -14,4 +14,5 @@ mod recovery_batches;
 mod send_auto_pin;
 mod send_launch_window;
 mod send_route_waits;
+mod send_unsupported_account;
 mod wal_recovery;

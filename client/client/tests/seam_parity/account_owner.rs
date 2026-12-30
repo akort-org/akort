@@ -74,15 +74,15 @@ async fn answers(host: &Host) -> Vec<(&'static str, String)> {
         harness_key: "codex".into(),
         source_ids: Vec::new(),
     };
-    let move_main = |status: v1::AccountLifecycleStatus| v1::SetAccountStatusRequest {
-        harness_id: HARNESS_ANTIGRAVITY.into(),
-        account_id: ACCOUNT_ANTIGRAVITY_MAIN.into(),
+    let move_max = |status: v1::AccountLifecycleStatus| v1::SetAccountStatusRequest {
+        harness_id: HARNESS_CLAUDE.into(),
+        account_id: ACCOUNT_CLAUDE_MAX.into(),
         status: Some(status as i32),
         drain_policy: Some(v1::AccountDrainPolicy::AccountDrainKeepPins as i32),
         idempotency_key: akort_proto::new_request_id(),
     };
-    let disconnect = move_main(v1::AccountLifecycleStatus::AccountStatusDisconnected);
-    let reconnect = move_main(v1::AccountLifecycleStatus::AccountStatusActive);
+    let disconnect = move_max(v1::AccountLifecycleStatus::AccountStatusDisconnected);
+    let reconnect = move_max(v1::AccountLifecycleStatus::AccountStatusActive);
     let status = v1::SetAccountStatusRequest {
         harness_id: HARNESS_CODEX.into(),
         account_id: ACCOUNT_NORTH.into(),
@@ -125,7 +125,9 @@ async fn answers(host: &Host) -> Vec<(&'static str, String)> {
 async fn a_paired_device_gets_the_daemons_answer_to_every_account_call() {
     let (demo, _controls) = ShadowBackend::atlas();
     let demo = answers(&Host::Demo(demo.with_device_id(PHONE))).await;
-    let real = answers(&Host::Real(Live::start_with(None).await)).await;
+    let live = Live::start_with(None).await;
+    account_lifecycle::write_max_login(&live);
+    let real = answers(&Host::Real(live)).await;
     let differ: Vec<_> = demo.iter().zip(&real).filter(|(a, b)| a != b).collect();
     assert!(differ.is_empty(), "{differ:#?}");
     for (call, answer) in &real[..4] {

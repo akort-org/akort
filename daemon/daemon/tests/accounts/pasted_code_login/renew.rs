@@ -370,3 +370,61 @@ async fn an_account_with_the_login_of_another_cannot_be_enabled() {
     }
     assert!(row(&host, PRIVATE).await.enabled);
 }
+
+async fn set_status(host: &Host, status: Status) -> v1::Receipt {
+    let request = v1::SetAccountStatusRequest {
+        idempotency_key: crate::common::rid(),
+        harness_id: super::host::PROVIDER.into(),
+        account_id: WORK.into(),
+        status: Some(status as i32),
+        drain_policy: Some(v1::AccountDrainPolicy::AccountDrainKeepPins as i32),
+    };
+    host.daemon.submit(&owner(), request).await.unwrap()
+}
+
+/// Disconnect is the owner's decision: a sign-in makes a reconnect possible but does not do it.
+#[tokio::test]
+async fn a_disconnected_account_without_its_login_reconnects_only_after_a_renewal() {
+    let host = Host::new("renew-reconnect").await;
+    connected(&host, "Work", ME).await;
+    let hurt = host.daemon.host(|tx| {
+        let mut account = tx.get::<v1::Account>(WORK).cloned().expect("account");
+        account.health = Some(v1::AccountHealth::Degraded as i32);
+        tx.put(account);
+        let meta = tx.internal().accounts.get_mut(WORK).expect("meta");
+        meta.outage_since_ms = Some(1);
+        Ok(())
+    });
+    hurt.await.unwrap().unwrap();
+    assert_accepted(&set_status(&host, Status::AccountStatusDisconnected).await);
+    std::fs::remove_file(token_file(&host, "Work")).unwrap();
+    let stored = || {
+        host.daemon.read(|state| {
+            let account = state.get::<v1::Account>(WORK).cloned().expect("account");
+            (account, state.internal.accounts[WORK].outage_since_ms)
+        })
+    };
+    let before = stored();
+
+    let refused = set_status(&host, Status::AccountStatusActive).await;
+    assert_rejected(&refused, v1::IssueCode::GateBlocked);
+    let reason = refused.issue.unwrap().provider.expect("a reason");
+    assert_eq!(reason.reason_code, "sign in to this account again");
+    assert_eq!(stored(), before);
+
+    host.cli_runs(SIGNS_IN, ME, LIMIT);
+    let login = host.launch(renewal(WORK)).await;
+    host.paste(login.id(), CODE).await;
+    assert_eq!(host.ended(&login).await.0, LocalLoginOutcome::Succeeded);
+    assert_eq!(
+        status(&host.daemon, WORK),
+        Status::AccountStatusDisconnected
+    );
+
+    let back = set_status(&host, Status::AccountStatusActive).await;
+    assert_eq!(phase(&back), v1::ReceiptPhase::Completed, "{back:?}");
+    let (account, outage) = stored();
+    assert_eq!(account.status(), Status::AccountStatusActive);
+    assert_eq!(account.health(), v1::AccountHealth::Unknown);
+    assert_eq!(outage, None);
+}

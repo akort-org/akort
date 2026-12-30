@@ -3,9 +3,9 @@
 use akort_proto::v1::{self, RouteEventKind, RouteExecutionMode};
 
 use super::{
-    InFlight, cross_family_ok, dispatch_endpoint_fingerprint, governance_rejection, install_pin,
-    policy_id, resolve_policy, resolve_route_account, reviewer_author, route_accounts,
-    validate_route,
+    InFlight, admitted_account, cross_family_ok, dispatch_endpoint_fingerprint,
+    governance_rejection, install_pin, policy_id, resolve_policy, resolve_route_account,
+    reviewer_author, route_accounts, validate_route,
 };
 use crate::error::{Rejection, invalid};
 use crate::mission::mission_of_agent;
@@ -36,6 +36,103 @@ pub(crate) fn execution_env(tx: &Tx, agent_id: &str) -> String {
         .unwrap_or_else(|| tx.env.to_owned())
 }
 
+/// The agent and chain position a new pin is judged for.
+struct Candidate<'a> {
+    agent_id: &'a str,
+    mission_id: String,
+    role_key: String,
+    route: &'a v1::RouteTarget,
+    kind: DispatchKind,
+    chain_entry: ChainEntry,
+}
+
+impl<'a> Candidate<'a> {
+    fn new(
+        tx: &Tx,
+        agent_id: &'a str,
+        route: &'a v1::RouteTarget,
+        kind: DispatchKind,
+        chain_entry: ChainEntry,
+    ) -> Self {
+        let agent = tx.get::<v1::Agent>(agent_id);
+        Self {
+            agent_id,
+            mission_id: mission_of_agent(tx.state(), agent_id).unwrap_or_default(),
+            role_key: agent.map(|row| row.role_key.clone()).unwrap_or_default(),
+            route,
+            kind,
+            chain_entry,
+        }
+    }
+
+    /// Why model governance would refuse a new pin on `account_key` now, without writing; `Err` is a storage failure.
+    fn refusal(
+        &self,
+        tx: &Tx,
+        in_flight: &InFlight,
+        account_key: &str,
+    ) -> Result<Option<String>, Rejection> {
+        let fingerprint = dispatch_endpoint_fingerprint(tx.state(), self.route, account_key);
+        let input = GovernanceInput {
+            kind: self.kind,
+            requester: ApprovalRequester {
+                mission_id: &self.mission_id,
+                agent_id: self.agent_id,
+            },
+            role: &self.role_key,
+            route: self.route,
+            adapter_key: &self.route.harness_key,
+            dispatch_account_key: account_key,
+            endpoint_fingerprint: fingerprint.as_deref(),
+            chain_entry: self.chain_entry,
+            standard_primary_model: None,
+        };
+        let live = governance::DaemonLiveState {
+            state: tx.state(),
+            in_flight,
+            now_ms: tx.now.timestamp_millis(),
+        };
+        match governance::would_admit(tx.sql, &input, &live) {
+            Ok(true) => Ok(None),
+            Ok(false) => Ok(Some(
+                "model governance needs the owner or more quota".to_owned(),
+            )),
+            Err(error @ GovernanceError::Db(_)) => Err(governance_rejection(error)),
+            Err(error) => Ok(Some(error.to_string())),
+        }
+    }
+}
+
+/// The first of the ranked `accounts` that both the handoff gate and model governance let `pin` fail over to on
+/// `route`. Asks the owner nothing: an account that needs an approval is passed over like any other refused one.
+#[doc(hidden)]
+pub fn admitted_failover_account(
+    tx: &Tx,
+    in_flight: &InFlight,
+    pin: &v1::Pin,
+    route: &v1::RouteTarget,
+    accounts: impl IntoIterator<Item = String>,
+) -> Result<Option<String>, Rejection> {
+    let failover = ChainEntry::FallbackOnly {
+        failover_eligible: true,
+    };
+    let agent_id = pin.agent_id.as_str();
+    let candidate = Candidate::new(tx, agent_id, route, DispatchKind::Failover, failover);
+    for account_id in accounts {
+        let Some(account_id) = admitted_account(tx, pin, route, [account_id.clone()]) else {
+            tracing::info!(%agent_id, %account_id, "a failover passes over an account: the handoff gate refuses it");
+            continue;
+        };
+        match candidate.refusal(tx, in_flight, &account_id)? {
+            None => return Ok(Some(account_id)),
+            Some(why) => {
+                tracing::info!(%agent_id, %account_id, %why, "a failover passes over an account");
+            }
+        }
+    }
+    Ok(None)
+}
+
 /// Every check dispatch will make on `route` that can be made now, without writing; `Err` is a storage failure.
 pub(crate) fn assess(
     tx: &Tx,
@@ -60,16 +157,8 @@ pub(crate) fn assess(
     if cross_family_ok(tx.state(), author.as_deref(), route).is_err() {
         return refused("a reviewer may not share its author's model family");
     }
-    let role_key = tx
-        .get::<v1::Agent>(agent_id)
-        .map(|agent| agent.role_key.clone())
-        .unwrap_or_default();
-    let mission_id = mission_of_agent(tx.state(), agent_id).unwrap_or_default();
-    let live = governance::DaemonLiveState {
-        state: tx.state(),
-        in_flight,
-        now_ms: tx.now.timestamp_millis(),
-    };
+    let standard = ChainEntry::Standard;
+    let candidate = Candidate::new(tx, agent_id, route, DispatchKind::FreshLaunch, standard);
     let mut why = None;
     for account_key in route_accounts(tx, in_flight, route, None, None)? {
         let same_harness = tx
@@ -78,32 +167,15 @@ pub(crate) fn assess(
         if !same_harness {
             continue;
         }
-        let fingerprint = dispatch_endpoint_fingerprint(tx.state(), route, &account_key);
-        let input = GovernanceInput {
-            kind: DispatchKind::FreshLaunch,
-            requester: ApprovalRequester {
-                mission_id: &mission_id,
-                agent_id,
-            },
-            role: &role_key,
-            route,
-            adapter_key: &route.harness_key,
-            dispatch_account_key: &account_key,
-            endpoint_fingerprint: fingerprint.as_deref(),
-            chain_entry: ChainEntry::Standard,
-            standard_primary_model: None,
-        };
-        match governance::would_admit(tx.sql, &input, &live) {
-            Ok(true) => {
+        match candidate.refusal(tx, in_flight, &account_key)? {
+            None => {
                 return Ok(Assessed::Ready(InitialPin {
                     route: route.clone(),
                     account_key,
                     mode,
                 }));
             }
-            Ok(false) => why = Some("model governance needs the owner or more quota".to_owned()),
-            Err(error @ GovernanceError::Db(_)) => return Err(governance_rejection(error)),
-            Err(error) => why = Some(error.to_string()),
+            refused => why = refused,
         }
     }
     Ok(why.map_or(Assessed::NoAccount, Assessed::Refused))
