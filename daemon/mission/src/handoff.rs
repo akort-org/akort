@@ -179,6 +179,19 @@ fn needs_restart(
     Ok(load_handle(tx, &to_key)?.is_some_and(|handle| holds_native_session(&handle)))
 }
 
+/// Whether moving the agent from its installed `pin` to this target restarts it, which closes its open deliveries.
+pub(crate) fn switch_restarts(
+    tx: &Tx,
+    agent_id: &str,
+    pin: &v1::Pin,
+    route: &v1::RouteTarget,
+    account_key: &str,
+    policy: ContextPolicy,
+) -> Result<bool, Rejection> {
+    let (from, to) = (Route::of_pin(pin), Route::new(route, account_key));
+    needs_restart(tx, agent_id, from, to, policy, false)
+}
+
 /// True while an outbox intent of one of `kinds` for the agent is staged in this tx or written and not done.
 fn outbox_open(tx: &Tx, agent_id: &str, kinds: &[&str]) -> Result<bool, Rejection> {
     if tx.has_staged_outbox_for(("agents", agent_id), kinds) {
@@ -682,55 +695,17 @@ fn write_fresh_watermark(
     }
 }
 
-/// One session row as a context clear found it.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(crate) struct ClearedHandle {
-    harness_key: String,
-    provider_key: String,
-    account_key: String,
-    session_gen: i64,
-    /// The clear wrote this row; there was none.
-    inserted: bool,
-    checkpoint_ref: Option<String>,
-    /// What a hibernated row lost: its native session, resume attempt, channel, process group and bind token.
-    native: Option<[Option<String>; 5]>,
-}
-
-impl ClearedHandle {
-    fn of(handle: &SessionHandle) -> Self {
-        let native = (handle.state == HandleState::Hibernated).then(|| {
-            [
-                handle.external_session_id.clone(),
-                handle.resume_attempt_id.clone(),
-                handle.control_channel_uri.clone(),
-                handle.process_group_token.clone(),
-                handle.session_bind_token.clone(),
-            ]
-        });
-        Self {
-            harness_key: handle.key.harness_key.clone(),
-            provider_key: handle.key.provider_key.clone(),
-            account_key: handle.key.account_key.clone(),
-            session_gen: handle.session_gen,
-            inserted: false,
-            checkpoint_ref: handle.checkpoint_ref.clone(),
-            native,
-        }
-    }
-}
-
-/// Marks everything the agent's sessions hold through `committed` as discarded; returns the rows as they were.
 pub(crate) fn write_fresh_watermark_for_agent(
     tx: &Tx,
     agent_id: &str,
     committed: i64,
-) -> Result<Vec<ClearedHandle>, Rejection> {
+) -> Result<(), Rejection> {
     let handles = store::list_for_agent(tx.sql, agent_id).map_err(|_| unsupported())?;
     let marker = format!("{FRESH_CHECKPOINT_PREFIX}{committed}");
+    let mut covered_pin = false;
     let pin_key = tx
         .get::<v1::Pin>(agent_id)
         .map(|pin| Route::of_pin(pin).session_key(agent_id));
-    let mut cleared = Vec::with_capacity(handles.len() + 1);
     for handle in &handles {
         if handle
             .checkpoint_ref
@@ -739,7 +714,9 @@ pub(crate) fn write_fresh_watermark_for_agent(
         {
             return Err(issue(IssueCode::GateBlocked));
         }
-        cleared.push(ClearedHandle::of(handle));
+        if pin_key.as_ref() == Some(&handle.key) {
+            covered_pin = true;
+        }
         if handle.state == HandleState::Hibernated {
             tx.sql
                 .execute(
@@ -765,114 +742,11 @@ pub(crate) fn write_fresh_watermark_for_agent(
         }
     }
     if let Some(key) = pin_key
-        && !handles.iter().any(|handle| handle.key == key)
+        && !covered_pin
     {
         write_fresh_watermark(tx, &key, None, committed)?;
-        cleared.push(ClearedHandle {
-            harness_key: key.harness_key,
-            provider_key: key.provider_key,
-            account_key: key.account_key,
-            session_gen: 0,
-            inserted: true,
-            checkpoint_ref: None,
-            native: None,
-        });
-    }
-    Ok(cleared)
-}
-
-/// Puts back what [`write_fresh_watermark_for_agent`] overwrote through `committed`, after it is proven that nothing was
-/// delivered under it. `prior` is the clear that then holds again, if any. A session launched in between is empty: it
-/// was told to skip the history through `committed`, so its replay starts after `prior` again.
-pub(crate) fn restore_cleared_handles(
-    tx: &Tx,
-    agent_id: &str,
-    committed: i64,
-    prior: i64,
-    cleared: &[ClearedHandle],
-) -> Result<(), Rejection> {
-    let handles = store::list_for_agent(tx.sql, agent_id).map_err(|_| unsupported())?;
-    for handle in handles {
-        let was = cleared.iter().find(|row| {
-            row.harness_key == handle.key.harness_key
-                && row.provider_key == handle.key.provider_key
-                && row.account_key == handle.key.account_key
-        });
-        let mark = handle.checkpoint();
-        let marked = mark.fresh == Some(committed);
-        let untouched = was.filter(|row| {
-            marked
-                && row.session_gen == handle.session_gen
-                && mark.handoff.is_none()
-                && mark.retire.is_none()
-        });
-        if untouched.is_some_and(|row| row.inserted) && handle.state == HandleState::Closed {
-            tx.sql
-                .execute(
-                    "DELETE FROM session_handles
-                     WHERE agent_id = ?1 AND harness_key = ?2 AND provider_key = ?3 AND account_key = ?4",
-                    params![
-                        agent_id,
-                        handle.key.harness_key,
-                        handle.key.provider_key,
-                        handle.key.account_key
-                    ],
-                )
-                .map_err(sql_failed)?;
-            continue;
-        }
-        let mut restored = handle.clone();
-        if let Some(row) = untouched {
-            restored.checkpoint_ref.clone_from(&row.checkpoint_ref);
-            if let Some(native) = &row.native
-                && handle.state == HandleState::Hibernated
-            {
-                [
-                    restored.external_session_id,
-                    restored.resume_attempt_id,
-                    restored.control_channel_uri,
-                    restored.process_group_token,
-                    restored.session_bind_token,
-                ] = native.clone();
-            }
-        } else if marked {
-            restored.checkpoint_ref = store::CheckpointRef {
-                fresh: (prior > 0).then_some(prior),
-                ..mark
-            }
-            .encode();
-        }
-        if handle.last_delivered_ordinal == committed {
-            restored.last_delivered_ordinal = prior;
-        }
-        if restored != handle {
-            store::put_handle(tx, &restored).map_err(|_| unsupported())?;
-        }
-        // The packet of a session retired under the clear starts after it; extended, it covers the history again.
-        tx.sql
-            .execute(
-                "UPDATE handoff_packets SET covered_from = ?3
-                 WHERE substr(packet_id, 1, length(?1)) = ?1 AND covered_from = ?2
-                   AND substr(artifact_ref, 1, length(?4)) = ?4",
-                params![
-                    packet_prefix(&handle.key),
-                    committed.saturating_add(1),
-                    prior.saturating_add(1),
-                    TRANSCRIPT_ARTIFACT_PREFIX
-                ],
-            )
-            .map_err(sql_failed)?;
     }
     Ok(())
-}
-
-/// The newest context clear among `cleared` rows and the agent's own `watermark`, 0 without one.
-pub(crate) fn prior_clear(watermark: Option<u64>, cleared: &[ClearedHandle]) -> i64 {
-    let marks = cleared.iter().filter_map(|row| {
-        let raw = row.checkpoint_ref.as_deref()?;
-        store::CheckpointRef::parse(raw).fresh
-    });
-    marks.chain(watermark.map(ordinal)).max().unwrap_or(0)
 }
 
 fn is_retire_marker(checkpoint_ref: &str) -> bool {

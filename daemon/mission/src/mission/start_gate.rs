@@ -4,9 +4,12 @@ use akort_proto::v1;
 use akort_proto::v1::{AgentState, IssueCode};
 
 use super::auto_pin::missing_route;
-use super::{mission_of_agent, pause_phase, unsettled_send_or_restart};
+use super::{
+    mission_of_agent, pause_phase, unsettled_beside_waiting_items, unsettled_send_or_restart,
+};
 use crate::error::{ROUTES_BUSY_REASON, Rejection, issue};
 use crate::scheduler;
+use crate::session::DispatchBlock;
 use crate::state::{account_status, agent_state, ref_id};
 use crate::storage::Tx;
 
@@ -81,9 +84,13 @@ impl StartWait {
         issue(IssueCode::GateBlocked).with_reason(&self.reason())
     }
 
-    /// Whether work claimed before this reason arose goes back to the queue; a stopped or paused claim keeps its row.
-    pub(crate) fn returns_claim(&self) -> bool {
-        !matches!(self, Self::Stopped | Self::Paused)
+    /// How the outbox names this reason while an intent it holds stays pending.
+    pub(crate) fn dispatch_block(&self) -> DispatchBlock {
+        match self {
+            Self::Stopped => DispatchBlock::Stopped,
+            Self::Paused => DispatchBlock::Paused,
+            _ => DispatchBlock::FenceMoved,
+        }
     }
 }
 
@@ -140,7 +147,12 @@ pub(crate) fn start_waits(
     if !meta.turn_settled || other_attempt {
         return Ok(Some(StartWait::TurnOpen));
     }
-    if unsettled_send_or_restart(tx, agent_id)? {
+    // Only a route gets here while it is held, and the queued work it holds back cannot go before it.
+    let unsettled = match route_held {
+        true => unsettled_beside_waiting_items(tx, agent_id)?,
+        false => unsettled_send_or_restart(tx, agent_id)?,
+    };
+    if unsettled {
         return Ok(Some(StartWait::UnsettledSend));
     }
     if start != Start::NextTurn {

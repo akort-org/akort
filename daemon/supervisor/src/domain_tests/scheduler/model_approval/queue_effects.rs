@@ -1,40 +1,27 @@
-//! What promoting a queued message writes, and that taking it back leaves nothing of it behind.
+//! What a Send that fails leaves behind, and what becomes of a message that cannot be sent.
 
 use super::queued_work::{claim, marker_labels, owner_meta, queue, steer, target_of};
-use super::second_blocker::{ASK, answer, answer_card, close, open_question};
+use super::second_blocker::{ASK, answer_card, close, open_question};
 use super::start_gate::{Reason, assert_one_start, begin, end, host, idle_with_task, started};
 use super::*;
 use crate::daemon::Actor;
-use crate::mission::{IntentClaim, claim_intent, fail_dispatched, waves};
+use crate::mission::{fail_dispatched, waves};
 
 const TEXT: &str = "queued in detail";
 
-/// The thread's rows, the agent's cleared-context state and its session rows, as one comparable text.
-async fn footprint(daemon: &AkortDaemon, agent: &str) -> String {
+/// How often `TEXT` stands in the thread.
+pub(super) async fn messages(daemon: &AkortDaemon, agent: &str) -> usize {
     let id = agent.to_owned();
     host(daemon, move |tx| {
         let thread = tx.get::<v1::Agent>(&id).expect("agent").thread_id.clone();
-        let unreadable = crate::transcript::unreadable;
-        let rows = tx
-            .transcripts()
-            .thread_range(&thread, 0..=u64::MAX)
-            .map_err(unreadable)?;
-        let meta = &tx.internal_ref().agents[&id];
-        let clear = (meta.pending_fresh_context, meta.fresh_context_watermark);
-        let sql = "SELECT json_group_array(json_array(harness_key, account_key, state, session_gen,
-            external_session_id, control_channel_uri, session_bind_token, checkpoint_ref))
-            FROM session_handles WHERE agent_id = ?1";
-        let sessions: String = tx
-            .sql
-            .query_row(sql, [&id], |row| row.get(0))
-            .map_err(|_| issue(IssueCode::Unsupported))?;
-        Ok(format!("{rows:#?} {clear:?} {sessions}"))
+        let rows = tx.transcripts().thread_range(&thread, 0..=u64::MAX);
+        let rows = rows.map_err(crate::transcript::unreadable)?;
+        let shown = rows.iter().filter(|row| {
+            matches!(&row.body, Some(v1::transcript_item::Body::Text(text)) if text.text.contains(TEXT))
+        });
+        Ok(shown.count())
     })
     .await
-}
-
-pub(super) async fn messages(daemon: &AkortDaemon, agent: &str) -> usize {
-    footprint(daemon, agent).await.matches(TEXT).count()
 }
 
 /// Queues `TEXT` for a paused start: the agent's own turn is open, so nothing promotes it yet.
@@ -76,63 +63,8 @@ pub(super) async fn waiting_text(daemon: &AkortDaemon, fresh_context: bool) -> S
     agent
 }
 
-async fn claim_key(daemon: &AkortDaemon, agent: &str) -> String {
-    let claim = daemon.read(|s| {
-        let thread = &s.get::<v1::Agent>(agent).expect("agent").thread_id;
-        let mut items = s.rows::<v1::QueueItem>().values();
-        items.find_map(|item| item.claim_id.clone().filter(|_| &item.thread_id == thread))
-    });
-    claim.expect("a claimed item")
-}
-
 #[tokio::test]
-async fn a_withdrawn_message_leaves_no_transcript_row_and_no_cleared_context() {
-    for fresh_context in [false, true] {
-        for remove in [false, true] {
-            let what = format!("fresh={fresh_context} remove={remove}");
-            let (daemon, dir) = seeded_daemon("withdraw-effects");
-            let agent = waiting_text(&daemon, fresh_context).await;
-            let before = footprint(&daemon, &agent).await;
-            end(&daemon, &agent, Reason::OpenTurn).await;
-            assert_eq!(started(&daemon, &agent), 1, "{what}");
-            assert_ne!(footprint(&daemon, &agent).await, before, "{what}");
-
-            open_question(&daemon, &agent).await;
-            let key = claim_key(&daemon, &agent).await;
-            let claimed = host(&daemon, move |tx| claim_intent(tx, &key, true)).await;
-            assert!(matches!(claimed, IntentClaim::Stale), "{what}");
-            assert_eq!(footprint(&daemon, &agent).await, before, "{what}");
-
-            if remove {
-                let item = queue(&daemon, &agent)[0].0.clone();
-                let edit = v1::EditQueueRequest {
-                    meta: owner_meta(
-                        v1::Target {
-                            entity_id: Some(item.id.clone()),
-                            ..target_of(&daemon, &agent)
-                        },
-                        item.revision,
-                    ),
-                    item_id: item.id,
-                    edit: Some(v1::edit_queue_request::Edit::Remove(Default::default())),
-                    ..Default::default()
-                };
-                let removed = daemon.submit(&Actor::owner(), edit).await.expect("edit");
-                assert_eq!(rejected_with(&removed), None, "{removed:?}");
-            }
-            answer(&daemon).await;
-            assert_eq!(
-                messages(&daemon, &agent).await,
-                usize::from(!remove),
-                "{what}"
-            );
-            close(daemon, &dir);
-        }
-    }
-}
-
-#[tokio::test]
-async fn a_failed_message_is_only_in_the_queue_and_the_next_one_starts() {
+async fn a_failed_message_is_held_and_the_next_one_starts() {
     let (daemon, dir) = seeded_daemon("failed-send-effects");
     let agent = waiting_text(&daemon, true).await;
     let behind = {
@@ -146,7 +78,7 @@ async fn a_failed_message_is_only_in_the_queue_and_the_next_one_starts() {
         fail_dispatched(tx, settlement, "the runtime refused".into(), None)
     })
     .await;
-    assert_eq!(messages(&daemon, &agent).await, 0, "back in the queue only");
+    assert_eq!(messages(&daemon, &agent).await, 1, "the thread keeps it");
     let items = queue(&daemon, &agent);
     assert_eq!(
         (items[0].1, items[0].2),
@@ -164,7 +96,7 @@ async fn a_failed_message_is_only_in_the_queue_and_the_next_one_starts() {
 }
 
 #[tokio::test]
-async fn an_owners_steer_that_never_ran_is_only_in_the_queue() {
+async fn an_owners_steer_that_failed_is_queued_again_and_held() {
     let (daemon, dir) = seeded_daemon("failed-steer-effects");
     let agent = idle_with_task(&daemon).await;
     begin(&daemon, &agent, Reason::OpenTurn).await;
@@ -186,9 +118,9 @@ async fn an_owners_steer_that_never_ran_is_only_in_the_queue() {
         fail_dispatched(tx, settlement, "fenced".into(), None)
     })
     .await;
-    assert_eq!(messages(&daemon, &agent).await, 0);
     let returned = queue(&daemon, &agent);
     assert_eq!(returned.len(), 2);
+    assert_eq!((returned[0].1, returned[0].2), (true, false));
     let again = steer(
         &daemon,
         &agent,
@@ -197,7 +129,6 @@ async fn an_owners_steer_that_never_ran_is_only_in_the_queue() {
     )
     .await;
     assert_eq!(rejected_with(&again), None, "{again:?}");
-    assert_eq!(messages(&daemon, &agent).await, 1, "shown once, not twice");
     close(daemon, &dir);
 }
 

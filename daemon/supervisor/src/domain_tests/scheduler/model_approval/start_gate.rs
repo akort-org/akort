@@ -1,12 +1,12 @@
 use super::held_route::set_paused;
 use super::parked_switch::park_gated_route_switch;
-use super::queued_work::{claim, owner_meta, park_on_card, queue, request_round, steer, target_of};
+use super::queued_work::{owner_meta, park_on_card, queue, request_round, steer, target_of};
 use super::second_blocker::{
     ASK, answer, answer_card, assert_ran_once, close, env_target, is_parked, open_question, parked,
 };
 use super::*;
 use crate::daemon::Actor;
-use crate::mission::{IntentClaim, claim_intent, revalidate_for_dispatch, waves};
+use crate::mission::waves;
 use crate::scheduler::test_support::on_route_landed;
 
 pub(super) const WAVE: &str = "wave-gate";
@@ -359,52 +359,6 @@ async fn an_open_turn_holds_every_entry() {
 #[tokio::test]
 async fn an_unsettled_send_holds_every_entry() {
     no_entry_starts_work_until(Reason::UnsettledSend).await;
-}
-
-#[tokio::test]
-async fn a_reason_raised_after_the_claim_returns_the_item_and_its_end_starts_it_once() {
-    let reasons = [
-        Reason::Question,
-        Reason::ModelCard,
-        Reason::HeldRoute,
-        Reason::Barrier,
-    ];
-    for reason in reasons {
-        for already_claimed in [false, true] {
-            let what = format!("{reason:?}, claimed={already_claimed}");
-            let (daemon, dir) = seeded_daemon("start-gate-claim");
-            let agent = idle_with_task(&daemon).await;
-            fire(&daemon, &agent, Entry::EditQueue).await;
-            assert_eq!(started(&daemon, &agent), 1, "{what}");
-            if already_claimed {
-                let (_, item, auth) = claim(&daemon, &agent).await;
-                begin(&daemon, &agent, reason).await;
-                let checked =
-                    host(&daemon, move |tx| revalidate_for_dispatch(tx, item, &auth)).await;
-                assert!(matches!(checked, Ok(None)), "{what}");
-            } else {
-                let key = queue_claim(&daemon, &agent);
-                begin(&daemon, &agent, reason).await;
-                let claimed = host(&daemon, move |tx| claim_intent(tx, &key, true)).await;
-                assert!(matches!(claimed, IntentClaim::Stale), "{what}");
-            }
-            assert_eq!(started(&daemon, &agent), 0, "{what}");
-            assert_eq!(send_outbox_count(&daemon, &agent).await, 0, "{what}");
-            assert!(!queue(&daemon, &agent)[0].1, "{what}: back unheld");
-            end(&daemon, &agent, reason).await;
-            assert_one_start(&daemon, &agent, &what).await;
-            close(daemon, &dir);
-        }
-    }
-}
-
-/// The intent key that claimed the agent's first item.
-pub(super) fn queue_claim(daemon: &AkortDaemon, agent: &str) -> String {
-    let id = queue(daemon, agent)[0].0.id.clone();
-    daemon.read(|s| {
-        let item = s.get::<v1::QueueItem>(&id).expect("item");
-        item.claim_id.clone().expect("claimed")
-    })
 }
 
 #[tokio::test]

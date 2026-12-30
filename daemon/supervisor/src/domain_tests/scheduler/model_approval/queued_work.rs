@@ -1,10 +1,7 @@
 use super::*;
 use crate::daemon::Actor;
 use crate::harness::session_store::DispatchAuthorization;
-use crate::mission::{
-    ClaimedAgentIntent, IntentClaim, SteerFence, claim_intent, revalidate_for_dispatch,
-    steer_fence_in_tx,
-};
+use crate::mission::{ClaimedAgentIntent, IntentClaim, claim_intent, revalidate_for_dispatch};
 
 /// Requests review round `head` from the one reviewer of `slot-parked`; returns that reviewer.
 pub(super) async fn request_round(daemon: &AkortDaemon, head: &str) -> String {
@@ -262,59 +259,6 @@ async fn the_owners_own_text_still_steers_a_parked_reviewers_running_turn() {
     assert_eq!(queue(&daemon, &reviewer), before);
     daemon.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[tokio::test]
-async fn a_card_raised_after_the_claim_takes_the_queued_item_back() {
-    for by_steer in [true, false] {
-        let (daemon, dir) = seeded_daemon("card-after-claim");
-        let reviewer = request_round(&daemon, "sha-1").await;
-        let task = queue(&daemon, &reviewer)[0].0.id.clone();
-        if by_steer {
-            let method = v1::SteerMethod::SendNow;
-            let steered = steer(&daemon, &reviewer, method, Ok(&task)).await;
-            assert_eq!(rejected_with(&steered), None, "{steered:?}");
-        } else {
-            turn_end_hook(&daemon, &reviewer).await;
-        }
-        let (key, item, auth) = claim(&daemon, &reviewer).await;
-        assert!(queue(&daemon, &reviewer)[0].2, "claimed before the card");
-
-        park_on_card(&daemon, &reviewer).await;
-        let (claim_gen, pin_gen, turn_gen) =
-            (item.dispatch.claim_generation, auth.pin_gen, auth.turn_gen);
-        let fence = daemon
-            .host({
-                let reviewer = reviewer.clone();
-                move |tx| steer_fence_in_tx(tx, &reviewer, &key, claim_gen, pin_gen, turn_gen)
-            })
-            .await
-            .expect("host")
-            .expect("fence");
-        assert!(matches!(fence, Some(SteerFence::Wait(_))), "{fence:?}");
-        let checked = daemon
-            .host(move |tx| revalidate_for_dispatch(tx, item, &auth))
-            .await
-            .expect("host")
-            .expect("revalidate");
-        assert!(matches!(checked, Ok(None)), "by_steer={by_steer}");
-        let waiting: Vec<_> = queue(&daemon, &reviewer)
-            .into_iter()
-            .map(|(_, held, claimed)| (held, claimed))
-            .collect();
-        assert_eq!(waiting, [(false, false); 2], "by_steer={by_steer}");
-        assert_eq!(send_outbox_count(&daemon, &reviewer).await, 0);
-
-        decide(&daemon, &reviewer, true).await;
-        // The steered turn is still open; its end starts the item it gave back.
-        turn_end_hook(&daemon, &reviewer).await;
-        let started = queue(&daemon, &reviewer);
-        assert_eq!(started[0].0.id, task);
-        assert_eq!((started[0].2, started[1].2), (true, false));
-        assert_eq!(send_outbox_count(&daemon, &reviewer).await, 1);
-        daemon.shutdown();
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 }
 
 #[tokio::test]

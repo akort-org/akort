@@ -150,15 +150,3 @@ pub(super) fn put_owner_item(
     tx.put(item);
     Ok(res)
 }
-
-/// Takes an owner's message out of the transcript again, with its attachment rows.
-pub(super) fn remove_owner_item(tx: &mut Tx, id: &str) -> Result<(), Rejection> {
-    tx.sql
-        .execute(
-            "DELETE FROM transcript_attachments WHERE item_id = ?1",
-            params![id],
-        )
-        .map_err(|_| issue(IssueCode::Unsupported))?;
-    tx.remove::<v1::TranscriptItem>(id);
-    Ok(())
-}

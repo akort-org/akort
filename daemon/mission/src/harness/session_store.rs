@@ -742,7 +742,7 @@ pub fn reserve_delivery(
     let refused = match revalidate_delivery(tx, auth, key, session_gen, launch) {
         Err(block) => Some(block),
         Ok(()) if agent_has_recovery_hold(tx, &key.agent_id)? => Some(DispatchBlock::RecoveryHold),
-        // Requeued, not failed: the next claim puts the queued item back until it may start.
+        // Requeued, not failed: it waits in the outbox until it may start.
         Ok(()) if queued_work_waits(tx, &key.agent_id, &claim.intent_key)? => {
             Some(DispatchBlock::FenceMoved)
         }

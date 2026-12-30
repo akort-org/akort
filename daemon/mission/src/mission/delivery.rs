@@ -12,12 +12,12 @@ use super::citations::{
 use super::queueing::{claim_item, put_item, read_queued, read_sealed_text, send_meta};
 use super::start_gate::{Start, StartWait, start_waits, waits_for_wave};
 use super::{
-    AgentOutboxPayload, ENVELOPE_CLEARED_CONTEXT, ENVELOPE_DRAFT, ENVELOPE_DRAFT_META,
-    ENVELOPE_DRAFT_PREVIEW, ENVELOPE_FRESH_CONTEXT, ENVELOPE_PROMOTED_ITEM, MAX_QUEUE_PREVIEW,
-    OUTBOX_KIND_SEND, OUTBOX_KIND_STEER, close_unsettled_sends, encode_intent, expect_revision,
-    meta, mission_of_agent, refresh_mission, repin_after_stop, require_current_turn, revision,
+    AgentOutboxPayload, ENVELOPE_DRAFT, ENVELOPE_DRAFT_META, ENVELOPE_DRAFT_PREVIEW,
+    ENVELOPE_FRESH_CONTEXT, ENVELOPE_PROMOTED_ITEM, MAX_QUEUE_PREVIEW, OUTBOX_KIND_SEND,
+    OUTBOX_KIND_STEER, close_unsettled_sends, encode_intent, expect_revision, meta,
+    mission_of_agent, refresh_mission, repin_after_stop, require_current_turn, revision,
     send_intent_key, set_agent_state, steer_intent_key, target, thread_agent, truncate_utf8,
-    unsettled_send_or_restart, with_envelope,
+    unsettled_send, unsettled_send_or_restart, with_envelope,
 };
 use crate::clock::ts;
 use crate::error::{Rejection, invalid, issue, not_found, revision_conflict};
@@ -93,28 +93,11 @@ fn encode_meta(
     (tx.actor.to_owned(), device, target_bytes, result_bytes)
 }
 
-/// Everything a context clear changed, so an undelivered message that asked for it can take it back.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(crate) struct ClearedContext {
-    marker_item_id: String,
-    watermark: u64,
-    prior_watermark: Option<u64>,
-    prior_pending: bool,
-    handles: Vec<crate::handoff::ClearedHandle>,
-}
-
-#[cfg(any(test, feature = "test-support"))]
-impl ClearedContext {
-    pub(super) fn watermark(&self) -> u64 {
-        self.watermark
-    }
-}
-
 pub(crate) fn apply_fresh_context_in_tx(
     tx: &mut Tx,
     agent: &v1::Agent,
     cmd_id: &str,
-) -> Result<(v1::Ref, ClearedContext), Rejection> {
+) -> Result<v1::Ref, Rejection> {
     let agent_id = ref_id(&agent.r#ref);
     let ordinal = next_ordinal(tx, &agent.thread_id)?;
     let item_id = tx.next_id("transcript");
@@ -141,41 +124,11 @@ pub(crate) fn apply_fresh_context_in_tx(
         citations: Vec::new(),
     });
     let watermark = i64::try_from(ordinal).unwrap_or(i64::MAX);
-    let handles = crate::handoff::write_fresh_watermark_for_agent(tx, &agent_id, watermark)?;
+    crate::handoff::write_fresh_watermark_for_agent(tx, &agent_id, watermark)?;
     let meta = tx.internal().agents.entry(agent_id).or_default();
-    let cleared = ClearedContext {
-        marker_item_id: item_id,
-        watermark: ordinal,
-        prior_watermark: meta.fresh_context_watermark.replace(ordinal),
-        prior_pending: std::mem::replace(&mut meta.pending_fresh_context, true),
-        handles,
-    };
-    Ok((marker_ref, cleared))
-}
-
-/// Undoes exactly what [`apply_fresh_context_in_tx`] did, the replay position of a session launched under it included.
-/// A later clear stands and covers everything this one did, so then nothing is undone.
-pub(super) fn undo_fresh_context(
-    tx: &mut Tx,
-    agent_id: &str,
-    cleared: &ClearedContext,
-) -> Result<(), Rejection> {
-    let agents = &tx.internal_ref().agents;
-    let watermark = agents
-        .get(agent_id)
-        .and_then(|meta| meta.fresh_context_watermark);
-    if watermark != Some(cleared.watermark) {
-        return Ok(());
-    }
-    tx.remove::<v1::TranscriptItem>(&cleared.marker_item_id);
-    let committed = i64::try_from(cleared.watermark).unwrap_or(i64::MAX);
-    let prior = crate::handoff::prior_clear(cleared.prior_watermark, &cleared.handles);
-    crate::handoff::restore_cleared_handles(tx, agent_id, committed, prior, &cleared.handles)?;
-    if let Some(meta) = tx.internal().agents.get_mut(agent_id) {
-        meta.fresh_context_watermark = cleared.prior_watermark;
-        meta.pending_fresh_context = cleared.prior_pending;
-    }
-    Ok(())
+    meta.fresh_context_watermark = Some(ordinal);
+    meta.pending_fresh_context = true;
+    Ok(marker_ref)
 }
 
 #[doc(hidden)]
@@ -200,7 +153,7 @@ pub fn clear_context(tx: &mut Tx, request: &v1::ClearContextRequest) -> Decision
         .unwrap_or_else(|| tx.next_id("clear"));
     Ok(Accepted::completed(
         1,
-        Some(apply_fresh_context_in_tx(tx, &agent, &cmd_id)?.0),
+        Some(apply_fresh_context_in_tx(tx, &agent, &cmd_id)?),
     ))
 }
 
@@ -417,10 +370,9 @@ fn dispatch_send_body(
         SendOrigin::Promoted(_) => format!("promote-{}", tx.next_id("send")),
         SendOrigin::Goal => format!("create-{}", owner_id(tx)),
     };
-    let cleared = match request.fresh_context {
-        true => Some(apply_fresh_context_in_tx(tx, agent, &cmd_id)?.1),
-        false => None,
-    };
+    if request.fresh_context {
+        apply_fresh_context_in_tx(tx, agent, &cmd_id)?;
+    }
     let turn_id = format!("turn-{agent_id}-{}", next_ordinal(tx, &agent.thread_id)?);
     let payload_text = format_turn_payload(&full_text, &attachments, &request.citations);
     let result = put_owner_item(
@@ -463,9 +415,8 @@ fn dispatch_send_body(
         revision: turn_gen,
     };
     let mut bytes = encode_intent(tx, &agent_id, &payload)?;
-    if let Some(cleared) = &cleared {
+    if request.fresh_context {
         bytes = with_envelope(&bytes, ENVELOPE_FRESH_CONTEXT, &true)?;
-        bytes = with_envelope(&bytes, ENVELOPE_CLEARED_CONTEXT, cleared)?;
     }
     if let Some(item_id) = &promoted_item_id {
         bytes = with_envelope(&bytes, ENVELOPE_PROMOTED_ITEM, item_id)?;
@@ -852,6 +803,10 @@ pub(crate) fn start_queued_work(tx: &mut Tx, agent_id: &str) -> Result<bool, Rej
     let Some(agent) = tx.get::<v1::Agent>(agent_id).cloned() else {
         return Ok(false);
     };
+    // Work claimed earlier may have waited for the reason that just ended.
+    if unsettled_send(tx, agent_id)? {
+        tx.wake_outbox();
+    }
     let candidates = waiting_items(tx, &agent.thread_id);
     if candidates.is_empty() {
         return Ok(false);
