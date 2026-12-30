@@ -1,7 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
-use std::time::Duration;
 
 use akort_design_host::DesignJobs;
 use akort_proto::v1;
@@ -13,12 +12,10 @@ use super::{
     lock_state_dir_for_open, reconcile_bridge_files_at, record_store_owner,
 };
 use crate::bound::account_fence::RoutingAccountFence;
+use crate::design::preview::DesignPreviewer;
 use crate::error::DaemonError;
 use crate::storage::{self, OpenOptions, Store};
 use crate::{fixture, mesh, mission, plan_engine, remote};
-
-const DESIGN_SLOTS: usize = 2;
-const DESIGN_DEADLINE: Duration = Duration::from_secs(15);
 
 /// Contained git refuses sandbox paths that overlap the state dir, so the work root never may.
 fn check_mesh_work_root(state_dir: &Path, root: &Path) -> Result<PathBuf, DaemonError> {
@@ -46,6 +43,11 @@ fn mint_session_token() -> Result<Zeroizing<String>, DaemonError> {
 
 impl AkortDaemon {
     pub fn open(config: DaemonConfig) -> Result<Arc<Self>, DaemonError> {
+        if config.design_preview.slots == 0 {
+            return Err(DaemonError::Invalid(
+                "design_preview.slots must be at least 1".into(),
+            ));
+        }
         let owner_session_token = match config.owner_session_token {
             Some(token) => {
                 let trimmed = token.trim();
@@ -179,8 +181,11 @@ impl AkortDaemon {
             allow_insecure_plaintext_remote: config.allow_insecure_plaintext_remote,
             workspaces: config.workspaces,
             verify: config.verify,
-            akd_bridge: crate::design::akd_bridge::AkortDesignBridge::new(config.akd_bridge),
-            design_jobs: DesignJobs::new(DESIGN_SLOTS, DESIGN_DEADLINE),
+            design_previewer: DesignPreviewer::new(config.design_preview.cache_capacity),
+            design_jobs: DesignJobs::new(
+                config.design_preview.slots,
+                config.design_preview.timeout,
+            ),
             bridge_mint: Arc::new(tokio::sync::Mutex::new(())),
             activation_notify: Arc::new(Notify::new()),
             schedule_notify: Arc::new(Notify::new()),

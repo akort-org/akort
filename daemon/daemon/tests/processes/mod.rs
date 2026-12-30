@@ -1,10 +1,10 @@
-mod akort_design_bridge;
-mod akort_design_bridge_security;
 mod akort_design_mcp;
 mod akort_design_mcp_containment;
 mod browser_extension_bridge;
 mod contained_lane_launch;
 mod containment_exec;
+mod design_preview;
+mod design_preview_security;
 mod local_ipc;
 mod mcp_gateway;
 mod pipelining_shutdown;

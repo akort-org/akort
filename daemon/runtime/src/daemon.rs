@@ -97,7 +97,7 @@ pub struct AkortDaemon {
     allow_insecure_plaintext_remote: bool,
     workspaces: Option<Arc<crate::harness::workspace::WorkspaceResolver>>,
     verify: plan_engine::verify::VerifyConfig,
-    akd_bridge: crate::design::akd_bridge::AkortDesignBridge,
+    design_previewer: crate::design::preview::DesignPreviewer,
     design_jobs: akort_design_host::DesignJobs,
     /// Serializes bridge mints so `reconcile_bridge_token_files` never sweeps a concurrent mint's pending secret.
     bridge_mint: Arc<tokio::sync::Mutex<()>>,

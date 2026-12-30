@@ -195,6 +195,6 @@ impl AkortDaemon {
         actor: &Actor,
         request: v1::RenderDesignPreviewRequest,
     ) -> Result<v1::RenderDesignPreviewResponse, Status> {
-        self.akd_bridge.render_preview(self, actor, request).await
+        self.design_previewer.render(self, actor, request).await
     }
 }

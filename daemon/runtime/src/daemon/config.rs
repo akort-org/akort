@@ -8,6 +8,7 @@ use super::{
     DaemonInstance,
 };
 use crate::clock::{Clock, SystemClock};
+use crate::design::preview::DesignPreviewConfig;
 pub use crate::identity::PeerTransport;
 use crate::{fixture, maintenance, mesh, mission, plan_engine};
 use std::time::Duration;
@@ -40,7 +41,7 @@ pub struct DaemonConfig {
     /// Pattern A work dirs (quarantine, WIP, mirrors); must sit outside `state_dir`.
     pub mesh_work_root: Option<PathBuf>,
     pub workspaces: Option<Arc<crate::harness::workspace::WorkspaceResolver>>,
-    pub akd_bridge: crate::design::akd_bridge::AkortDesignBridgeConfig,
+    pub design_preview: DesignPreviewConfig,
 }
 
 impl DaemonConfig {
@@ -70,7 +71,7 @@ impl DaemonConfig {
             credentials: Default::default(),
             mesh_work_root: None,
             workspaces: None,
-            akd_bridge: crate::design::akd_bridge::AkortDesignBridgeConfig::default(),
+            design_preview: DesignPreviewConfig::default(),
         }
     }
 
@@ -168,11 +169,8 @@ impl DaemonConfig {
         self
     }
 
-    pub fn with_akd_bridge(
-        mut self,
-        config: crate::design::akd_bridge::AkortDesignBridgeConfig,
-    ) -> Self {
-        self.akd_bridge = config;
+    pub fn with_design_preview(mut self, config: DesignPreviewConfig) -> Self {
+        self.design_preview = config;
         self
     }
 
