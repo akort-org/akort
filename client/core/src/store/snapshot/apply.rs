@@ -5,6 +5,7 @@ use crate::store::bounded::{
     BoundedRow, check_row, collect_rows, guide_pr_id, keep_newer, remove_row, rid, rrev,
     stale_or_unchanged, unindex_item, upsert, upsert_admitted,
 };
+use crate::store::replay::receipt_phase;
 use crate::store::validate::check_owner_request;
 use crate::store::{
     MAX_IMPORT_ITEMS, MAX_REQUESTS_RESIDENCY, ROUTE_EVENT_RESIDENCY, StoreSnapshot,
@@ -138,7 +139,10 @@ impl StoreSnapshot {
                 remove_row(&mut self.lane_gates, pr.lane_id.as_str());
                 upsert(&mut self.prs, &id, rev, pr, |x| rrev(&x.r#ref));
             }
-            Change::Receipt(r) => self.reduce_receipt(r, seen),
+            Change::Receipt(r) => {
+                self.note_rejection(receipt_phase(&r))?;
+                self.reduce_receipt(r, seen);
+            }
             Change::RecoveryBatch(b) => self.apply_recovery_batch(b),
             Change::RecoveryLead(l) => {
                 Arc::make_mut(&mut self.recovery_leads)

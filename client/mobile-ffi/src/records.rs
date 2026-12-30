@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use akort_client::{
-    BackendMode, ClientError, ConnectionState, MAX_ATTACHMENT_METADATA_BYTES,
+    AkortStore, BackendMode, ClientError, ConnectionState, MAX_ATTACHMENT_METADATA_BYTES,
     MAX_ATTACHMENTS_PER_ITEM, MAX_TRANSCRIPT_ATTACHMENTS_BYTES, PairingFailure, StoreSnapshot, v1,
 };
 use serde::{Deserialize, Serialize};
@@ -563,29 +563,27 @@ fn error_class_name(raw: Option<i32>) -> String {
         .map_or_else(|| "UNKNOWN".to_owned(), |c| format!("{c:?}"))
 }
 
-pub(crate) fn project_receipt(receipt: &v1::Receipt) -> MobileReceipt {
-    let phase = receipt
-        .phase
-        .and_then(|p| v1::ReceiptPhase::try_from(p).ok())
-        .map_or(MobileReceiptPhase::Failed, |p| match p {
-            v1::ReceiptPhase::Accepted => MobileReceiptPhase::Accepted,
-            v1::ReceiptPhase::Completed => MobileReceiptPhase::Completed,
-            v1::ReceiptPhase::Rejected => MobileReceiptPhase::Rejected,
-            v1::ReceiptPhase::Failed => MobileReceiptPhase::Failed,
-        });
+/// An error, never an outcome, when the receipt does not say what became of the request.
+pub(crate) fn project_receipt(receipt: &v1::Receipt) -> Result<MobileReceipt, MobileError> {
+    let phase = match AkortStore::receipt_phase(receipt)? {
+        v1::ReceiptPhase::Accepted => MobileReceiptPhase::Accepted,
+        v1::ReceiptPhase::Completed => MobileReceiptPhase::Completed,
+        v1::ReceiptPhase::Rejected => MobileReceiptPhase::Rejected,
+        v1::ReceiptPhase::Failed => MobileReceiptPhase::Failed,
+    };
     let issue_code = receipt
         .issue
         .as_ref()
         .and_then(|i| i.code)
         .and_then(|c| v1::IssueCode::try_from(c).ok())
         .map(|c| format!("{c:?}"));
-    MobileReceipt {
+    Ok(MobileReceipt {
         client_request_id: receipt.client_request_id.clone(),
         phase,
         revision: receipt.revision,
         result_id: receipt.result.as_ref().map(|r| r.id.clone()),
         issue_code,
-    }
+    })
 }
 
 pub(crate) fn project_recovery_outcome(

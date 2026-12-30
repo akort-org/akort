@@ -18,7 +18,8 @@ use tokio::runtime::Runtime;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use crate::outbox::{MobileDeviceStorage, write_atomic_private};
+use crate::keyed_file::KeyedFile;
+use crate::outbox::MobileDeviceStorage;
 use crate::records::{MobileError, MobileOutboxEntry, MobilePairingFailure};
 use crate::session::{MobileSession, build_runtime};
 
@@ -577,7 +578,7 @@ pub struct MobileHosts {
     device_id: String,
     principal_id: String,
     label: String,
-    hosts_path: Option<PathBuf>,
+    hosts_file: Option<KeyedFile>,
     secret_store: Arc<dyn SecureSecretStore>,
     /// Shared per hosts file; a handle without a directory keeps its own.
     store: Arc<Store>,
@@ -1027,27 +1028,23 @@ impl MobileHosts {
                 fs::canonicalize(&dir).map_err(|e| storage_error("resolve", &dir, &e))
             })
             .transpose()?;
-        let hosts_path = dir.as_ref().map(|dir| {
-            dir.join(format!(
-                "hosts__{}__{}.json",
-                file_key(&principal_id),
-                file_key(&device_id)
-            ))
-        });
-        let hosts = match &hosts_path {
-            Some(path) => {
-                load_hosts_with_secrets(path, &principal_id, &device_id, secret_store.as_ref())?
+        let hosts_file = dir
+            .as_ref()
+            .map(|dir| hosts_file(dir, &principal_id, &device_id));
+        let hosts = match &hosts_file {
+            Some(file) => {
+                load_hosts_with_secrets(file, &principal_id, &device_id, secret_store.as_ref())?
             }
             None => BTreeMap::new(),
         };
-        let store = match (&hosts_path, dir) {
-            (Some(path), Some(dir)) => {
+        let store = match (&hosts_file, dir) {
+            (Some(file), Some(dir)) => {
                 let mut stores = STORE_LOCKS.lock();
-                match stores.get(path) {
+                match stores.get(file.path()) {
                     Some(store) => store.clone(),
                     None => {
                         let store = Store::new(MobileDeviceStorage::file_backed(dir)?);
-                        stores.insert(path.clone(), store.clone());
+                        stores.insert(file.path().to_owned(), store.clone());
                         store
                     }
                 }
@@ -1059,7 +1056,7 @@ impl MobileHosts {
             device_id,
             principal_id,
             label: device_label,
-            hosts_path,
+            hosts_file,
             secret_store,
             store,
             dialer,
@@ -1193,9 +1190,9 @@ impl MobileHosts {
         session: &MobileSession,
     ) -> Result<(), MobileError> {
         let mut inner = self.inner.lock();
-        if let Some(path) = &self.hosts_path {
+        if let Some(file) = &self.hosts_file {
             inner.hosts = load_hosts_with_secrets(
-                path,
+                file,
                 &self.principal_id,
                 &self.device_id,
                 self.secret_store.as_ref(),
@@ -1216,11 +1213,11 @@ impl MobileHosts {
 
     /// The hosts as the store has them: reloaded from disk so a change another handle made is seen.
     fn current(&self) -> Result<parking_lot::MutexGuard<'_, Inner>, MobileError> {
-        let _store = self.hosts_path.as_ref().map(|_| self.store.lock());
+        let _store = self.hosts_file.as_ref().map(|_| self.store.lock());
         let mut inner = self.inner.lock();
-        if let Some(path) = &self.hosts_path {
+        if let Some(file) = &self.hosts_file {
             inner.hosts = load_hosts_with_secrets(
-                path,
+                file,
                 &self.principal_id,
                 &self.device_id,
                 self.secret_store.as_ref(),
@@ -1487,9 +1484,9 @@ impl MobileHosts {
                 return Err(stale_generation());
             }
             let mut inner = self.inner.lock();
-            let previous = match &self.hosts_path {
-                Some(path) => load_hosts_with_secrets(
-                    path,
+            let previous = match &self.hosts_file {
+                Some(file) => load_hosts_with_secrets(
+                    file,
                     &self.principal_id,
                     &self.device_id,
                     self.secret_store.as_ref(),
@@ -1505,8 +1502,8 @@ impl MobileHosts {
                 &previous,
                 &hosts,
             )?;
-            if let Some(path) = &self.hosts_path
-                && let Err(error) = write_hosts_meta(path, &hosts)
+            if let Some(file) = &self.hosts_file
+                && let Err(error) = write_hosts_meta(file, &hosts)
             {
                 for key in written_keys {
                     let _ = self.secret_store.delete_secret(key);
@@ -1686,16 +1683,8 @@ fn validate_cidr_list(raw: &[String]) -> Result<Vec<String>, MobileError> {
     Ok(out)
 }
 
-fn file_key(raw: &str) -> String {
-    raw.chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect()
+fn hosts_file(dir: &Path, principal_id: &str, device_id: &str) -> KeyedFile {
+    KeyedFile::new(dir, "hosts", &[principal_id, device_id])
 }
 
 fn storage_error(action: &str, path: &Path, error: &std::io::Error) -> MobileError {
@@ -1877,39 +1866,33 @@ fn cleanup_obsolete_host_secrets(
     }
 }
 
-fn write_hosts_meta(path: &Path, hosts: &BTreeMap<String, StoredHost>) -> Result<(), MobileError> {
+fn write_hosts_meta(
+    file: &KeyedFile,
+    hosts: &BTreeMap<String, StoredHost>,
+) -> Result<(), MobileError> {
     let meta_map: BTreeMap<&str, StoredHostMeta> = hosts
         .iter()
         .map(|(k, v)| (k.as_str(), v.to_meta()))
         .collect();
-    let encoded = serde_json::to_vec(&meta_map).map_err(|e| MobileError::Storage {
-        message: format!("encode hosts: {e}"),
-    })?;
-    write_atomic_private(path, &encoded)
+    file.write(&meta_map)
 }
 
 fn load_hosts_with_secrets(
-    path: &Path,
+    file: &KeyedFile,
     principal_id: &str,
     base_device_id: &str,
     secret_store: &dyn SecureSecretStore,
 ) -> Result<BTreeMap<String, StoredHost>, MobileError> {
-    let raw = match fs::read(path) {
-        Ok(raw) => raw,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
-        Err(error) => return Err(storage_error("read", path, &error)),
+    let Some(disk) = file.read::<BTreeMap<String, StoredHostMeta>>()? else {
+        return Ok(BTreeMap::new());
     };
-    let disk: BTreeMap<String, StoredHostMeta> =
-        serde_json::from_slice(&raw).map_err(|e| MobileError::Storage {
-            message: format!("decode {}: {e}", path.display()),
-        })?;
     let mut hosts = BTreeMap::new();
     for (env_id, meta) in disk {
         if meta.device_ed25519_pub.len() != 32 {
             return Err(MobileError::Storage {
                 message: format!(
                     "decode {}: host {env_id} has a device_ed25519_pub of {} bytes, not 32",
-                    path.display(),
+                    file.path().display(),
                     meta.device_ed25519_pub.len()
                 ),
             });
@@ -1951,6 +1934,10 @@ mod tests {
     const PRINCIPAL: &str = "principal-owner";
     const DEVICE: &str = "device-ios-1";
     const ADDRESS: &str = "100.64.0.7:7443";
+
+    fn hosts_path(dir: &Path) -> PathBuf {
+        hosts_file(dir, PRINCIPAL, DEVICE).path().to_owned()
+    }
 
     struct TestDialer {
         shadow: Mutex<(ShadowBackend, ShadowControls)>,
@@ -2700,11 +2687,7 @@ mod tests {
                 assert_eq!(mode, 0o600, "{:?}", entry.file_name());
             }
         }
-        let hosts_file = dir.join(format!(
-            "hosts__{}__{}.json",
-            file_key(PRINCIPAL),
-            file_key(DEVICE)
-        ));
+        let hosts_file = hosts_path(&dir);
         fs::write(&hosts_file, b"garbage").unwrap();
         let corrupt = MobileHosts::open_with(
             Some(dir.to_string_lossy().into_owned()),
@@ -3677,11 +3660,7 @@ mod tests {
             })
             .unwrap();
 
-        let hosts_file = dir.join(format!(
-            "hosts__{}__{}.json",
-            file_key(PRINCIPAL),
-            file_key(DEVICE)
-        ));
+        let hosts_file = hosts_path(&dir);
         let raw_json = fs::read_to_string(&hosts_file).unwrap();
         assert!(
             !raw_json.contains(secret_bearer),
@@ -3761,11 +3740,7 @@ mod tests {
         let err = hosts.confirm_pairing(pending.pending_id).unwrap_err();
         assert!(matches!(err, MobileError::Storage { .. }));
         assert!(hosts.hosts().unwrap().is_empty());
-        let hosts_file = dir.join(format!(
-            "hosts__{}__{}.json",
-            file_key(PRINCIPAL),
-            file_key(DEVICE)
-        ));
+        let hosts_file = hosts_path(&dir);
         assert!(
             !hosts_file.exists(),
             "JSON must not be written when SecureSecretStore fails"
@@ -3778,16 +3753,12 @@ mod tests {
         let dir = temp_dir();
         let dialer = fixture().dialer;
         let env = pair_via(&open(Some(&dir), &dialer), &dialer).env_id;
-        let hosts_file = dir.join(format!(
-            "hosts__{}__{}.json",
-            file_key(PRINCIPAL),
-            file_key(DEVICE)
-        ));
+        let hosts_file = hosts_path(&dir);
         let written: serde_json::Value =
             serde_json::from_slice(&fs::read(&hosts_file).unwrap()).unwrap();
         let refusal = |change: &dyn Fn(&mut serde_json::Map<String, serde_json::Value>)| {
             let mut hosts = written.clone();
-            change(hosts[&env].as_object_mut().unwrap());
+            change(hosts["content"][&env].as_object_mut().unwrap());
             let bytes = serde_json::to_vec(&hosts).unwrap();
             fs::write(&hosts_file, &bytes).unwrap();
             let opened = MobileHosts::open_with(
@@ -3805,7 +3776,12 @@ mod tests {
             }
         };
 
-        let fields: Vec<String> = written[&env].as_object().unwrap().keys().cloned().collect();
+        let fields: Vec<String> = written["content"][&env]
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect();
         assert_eq!(fields.len(), 16);
         for field in &fields {
             let message = refusal(&|host| drop(host.remove(field)));
@@ -3852,11 +3828,7 @@ mod tests {
         let pending = hosts
             .begin_pairing_qr(qr_text(offer.qr.as_ref().unwrap()), ADDRESS.to_owned())
             .unwrap();
-        let hosts_file = dir.join(format!(
-            "hosts__{}__{}.json",
-            file_key(PRINCIPAL),
-            file_key(DEVICE)
-        ));
+        let hosts_file = hosts_path(&dir);
         let good = fs::read(&hosts_file).unwrap();
         fs::write(&hosts_file, b"{").unwrap();
 
@@ -3906,7 +3878,7 @@ mod tests {
                 device_id: first.device_id,
             },
         );
-        fs::write(&outbox, b"{").unwrap();
+        fs::write(outbox.path(), b"{").unwrap();
 
         assert_eq!(pair_via(&hosts, &dialer).retired_intent_count, None);
         assert_eq!(
@@ -3923,7 +3895,7 @@ mod tests {
             Err(MobileError::Storage { .. })
         ));
 
-        fs::remove_file(&outbox).unwrap();
+        fs::remove_file(outbox.path()).unwrap();
         assert_eq!(
             hosts.host(env).unwrap().unwrap().retired_intent_count,
             Some(0)

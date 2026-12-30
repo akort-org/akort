@@ -93,7 +93,7 @@ async fn send_draft(
             draft.owner_epoch,
         )
         .await?;
-    Ok(project_receipt(&receipt))
+    project_receipt(&receipt)
 }
 
 /// Follows every other request whose outcome was never read; one that stays unknown is kept with its error.
@@ -109,9 +109,13 @@ async fn settle_requests(
         if pending.is_some_and(|pending| pending.phase == PendingPhase::Sending) {
             continue;
         }
-        let error = match store.reconcile_request(&id).await {
+        let reconciled = store.reconcile_request(&id).await;
+        let error = match reconciled
+            .map_err(MobileError::from)
+            .and_then(|receipt| project_receipt(&receipt))
+        {
             Ok(receipt) => {
-                receipts.push(project_receipt(&receipt));
+                receipts.push(receipt);
                 None
             }
             Err(error) => Some(error.to_string()),
@@ -135,7 +139,7 @@ impl MobileSession {
         let receipt = self
             .runtime
             .block_on(self.store.send_message(&thread_id, &text))?;
-        Ok(project_receipt(&receipt))
+        project_receipt(&receipt)
     }
 
     /// Stores a message in the outbox, fenced on the mission's current owner; a call that fails stored nothing. The apps make these calls one at a time, in the order of the taps.
@@ -270,7 +274,7 @@ impl MobileSession {
         }
         // Another call settled this draft first, or the user discarded it.
         match self.store.find_receipt(id).await {
-            Ok(Some(receipt)) => Ok(project_receipt(&receipt)),
+            Ok(Some(receipt)) => project_receipt(&receipt),
             Ok(None) => Err(MobileError::NotFound {
                 message: format!("message {id} was discarded before it was sent"),
             }),

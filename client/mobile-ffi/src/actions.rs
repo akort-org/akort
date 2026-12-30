@@ -325,7 +325,7 @@ impl MobileSession {
             .runtime
             .block_on(self.store.submit(Command::RevokeDevice(request)))
             .map_err(MobileError::from)?;
-        Ok(project_receipt(&receipt))
+        project_receipt(&receipt)
     }
 
     pub fn register_push_token(
@@ -355,7 +355,7 @@ impl MobileSession {
                 false,
             ))
             .map_err(MobileError::from)?;
-        Ok(project_receipt(&receipt))
+        project_receipt(&receipt)
     }
 
     pub fn unregister_push_token(
@@ -374,7 +374,7 @@ impl MobileSession {
                 true,
             ))
             .map_err(MobileError::from)?;
-        Ok(project_receipt(&receipt))
+        project_receipt(&receipt)
     }
 
     /// Cursor-paged transcript read forwarding `page_size` and `page_token` plus optional bounds.
@@ -588,7 +588,7 @@ impl MobileSession {
                 promote_item_id,
             ))
             .map_err(MobileError::from)?;
-        Ok(project_receipt(&receipt))
+        project_receipt(&receipt)
     }
 
     pub fn stop_agent(
@@ -601,7 +601,7 @@ impl MobileSession {
             .runtime
             .block_on(self.store.stop_agent(&agent_id, &turn_id))
             .map_err(MobileError::from)?;
-        Ok(project_receipt(&receipt))
+        project_receipt(&receipt)
     }
 
     pub fn pause_tree(&self, mission_id: String) -> Result<MobileReceipt, MobileError> {
@@ -610,7 +610,7 @@ impl MobileSession {
             .runtime
             .block_on(self.store.pause_tree(&mission_id))
             .map_err(MobileError::from)?;
-        Ok(project_receipt(&receipt))
+        project_receipt(&receipt)
     }
 
     pub fn resume_tree(&self, mission_id: String) -> Result<MobileReceipt, MobileError> {
@@ -619,7 +619,7 @@ impl MobileSession {
             .runtime
             .block_on(self.store.resume_tree(&mission_id))
             .map_err(MobileError::from)?;
-        Ok(project_receipt(&receipt))
+        project_receipt(&receipt)
     }
 
     pub fn answer_request(
@@ -654,7 +654,7 @@ impl MobileSession {
                 store.answer_request(&request_id, wire_answer).await
             })
             .map_err(MobileError::from)?;
-        Ok(project_receipt(&receipt))
+        project_receipt(&receipt)
     }
 
     /// Resumes with a caller-held UUIDv7 idempotency key, so a retry after a lost reply is deduplicated.
@@ -751,7 +751,7 @@ impl MobileSession {
                 drain_policy.into(),
             ))
             .map_err(MobileError::from)?;
-        Ok(project_receipt(&receipt))
+        project_receipt(&receipt)
     }
 
     pub fn set_fallback_policy(
@@ -818,7 +818,7 @@ impl MobileSession {
             .runtime
             .block_on(self.store.set_fallback_policy(wire_policy, wire_entries))
             .map_err(MobileError::from)?;
-        Ok(project_receipt(&receipt))
+        project_receipt(&receipt)
     }
 }
 

@@ -4,6 +4,7 @@ pub mod actions;
 pub mod docs;
 pub mod drafts;
 pub mod hosts;
+mod keyed_file;
 pub mod outbox;
 pub mod records;
 pub mod session;

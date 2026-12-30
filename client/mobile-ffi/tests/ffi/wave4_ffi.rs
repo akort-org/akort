@@ -126,10 +126,32 @@ pub(super) struct FakeState {
     queue_accept_any_fence: Mutex<bool>,
     /// The host answers a receipt lookup with neither a receipt nor its absence.
     pub(super) empty_lookups: Mutex<bool>,
+    /// How the host spoils every receipt of a queued send, in replies and lookups.
+    pub(super) malformed_receipts: Mutex<Malformed>,
     /// The next queued sends reach the host, but their replies are lost.
     pub(super) lost_replies: Mutex<usize>,
     /// The mission's owner epoch after a change of owner; a queued send fenced on another one is refused.
     pub(super) moved_owner_epoch: Mutex<Option<u64>>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) enum Malformed {
+    #[default]
+    Sound,
+    NoPhase,
+    UnknownPhase,
+    OtherRequest,
+}
+
+impl Malformed {
+    fn spoil(self, receipt: &mut v1::Receipt) {
+        match self {
+            Self::Sound => {}
+            Self::NoPhase => receipt.phase = None,
+            Self::UnknownPhase => receipt.phase = Some(99),
+            Self::OtherRequest => receipt.client_request_id = "another-request".into(),
+        }
+    }
 }
 
 /// How the fake answers a queued `Send`: pass to Shadow, hold until released, or lose every send.
@@ -468,7 +490,15 @@ impl AkortClient for FakeClient {
         if *self.state.empty_lookups.lock() {
             return ready_rpc(Ok(v1::ReceiptLookup::default()));
         }
-        self.inner.get_receipt(query)
+        let malformed = *self.state.malformed_receipts.lock();
+        let lookup = self.inner.get_receipt(query);
+        Box::pin(async move {
+            let mut answer = lookup.await?;
+            if let Some(v1::receipt_lookup::Lookup::Receipt(receipt)) = &mut answer.lookup {
+                malformed.spoil(receipt);
+            }
+            Ok(answer)
+        })
     }
 
     fn send(&self, request: v1::SendRequest) -> Rpc<v1::Receipt> {
@@ -513,7 +543,8 @@ impl AkortClient for FakeClient {
         let state = self.state.clone();
         let deliver = move |call: Rpc<v1::Receipt>| -> Rpc<v1::Receipt> {
             Box::pin(async move {
-                let receipt = call.await?;
+                let mut receipt = call.await?;
+                state.malformed_receipts.lock().spoil(&mut receipt);
                 *state.delivered.lock() += 1;
                 let mut lost = state.lost_replies.lock();
                 if *lost > 0 {
@@ -2541,7 +2572,12 @@ fn discard_retired_intents_with_no_ids_keeps_the_warning_until_ids_are_passed() 
     let queued = storage
         .enqueue_offline_queue_fenced(&scope, "thread-1", "queued under the old enrollment", 0, 0)
         .unwrap();
-    let hosts_json = serde_json::json!({
+    let owner = ["principal-retired", "device-retired-current"];
+    let framed: Vec<u8> = owner
+        .iter()
+        .flat_map(|id| [&(id.len() as u64).to_be_bytes()[..], id.as_bytes()].concat())
+        .collect();
+    let hosts_json = serde_json::json!({ "owner": owner, "content": {
         env: {
             "env_id": env,
             "address": "100.64.0.7:7443",
@@ -2560,9 +2596,9 @@ fn discard_retired_intents_with_no_ids_keeps_the_warning_until_ids_are_passed() 
             "device_ed25519_pub": vec![0u8; 32],
             "retired_device_ids": ["device-retired-old"]
         }
-    });
+    }});
     std::fs::write(
-        dir.join("hosts__principal-retired__device-retired-current.json"),
+        dir.join(format!("hosts__{}.json", sha256_hex(&framed))),
         serde_json::to_vec(&hosts_json).unwrap(),
     )
     .unwrap();

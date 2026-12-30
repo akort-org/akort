@@ -78,6 +78,27 @@ fn held(id: &str) -> ClientError {
     ClientError::Transport(format!("outcome of {id} unknown; held for validation"))
 }
 
+/// What a receipt says became of its request; without a known phase the outcome is unknown.
+pub(super) fn receipt_phase(receipt: &v1::Receipt) -> Result<v1::ReceiptPhase, ClientError> {
+    akort_proto::require_enum("phase", receipt.phase)
+        .map_err(|error| malformed(&receipt.client_request_id, &error.to_string()))
+}
+
+/// Admits only a receipt that answers request `id` with a known phase.
+fn check_receipt(id: &str, receipt: v1::Receipt) -> Result<v1::Receipt, ClientError> {
+    if receipt.client_request_id != id {
+        let other = format!("it names request `{}`", receipt.client_request_id);
+        return Err(malformed(id, &other));
+    }
+    receipt_phase(&receipt)?;
+    Ok(receipt)
+}
+
+fn malformed(id: &str, reason: &str) -> ClientError {
+    tracing::warn!(client_request_id = %id, reason, "a malformed receipt is refused");
+    ClientError::Transport(format!("malformed receipt of {id}: {reason}"))
+}
+
 impl Inner {
     /// The host's receipt of this request; `None` only when the host says that it has none.
     pub(super) async fn find_receipt(&self, id: &str) -> Result<Option<v1::Receipt>, ClientError> {
@@ -87,12 +108,24 @@ impl Inner {
             client_request_id: id.to_owned(),
         };
         match self.client.get_receipt(query).await?.lookup {
-            Some(v1::receipt_lookup::Lookup::Receipt(receipt)) => Ok(Some(receipt)),
+            Some(v1::receipt_lookup::Lookup::Receipt(receipt)) => {
+                check_receipt(id, receipt).map(Some)
+            }
             Some(v1::receipt_lookup::Lookup::Absent(_)) => Ok(None),
             None => Err(ClientError::IncompatibleProtocol(
                 "empty receipt lookup".into(),
             )),
         }
+    }
+
+    /// Sends `command`; a reply that is no receipt of it leaves the outcome unknown, like a lost one.
+    pub(super) async fn dispatch_command(
+        &self,
+        id: &str,
+        command: Command,
+    ) -> Result<v1::Receipt, ClientError> {
+        let receipt = command.dispatch(self.client.as_ref()).await?;
+        check_receipt(id, receipt)
     }
 
     /// The command an earlier attempt recorded under this id, in this process or before a restart.
@@ -143,7 +176,7 @@ impl Inner {
                     let command = inner.recorded(&id).await?;
                     let command = command.filter(Command::resend_eligible);
                     let command = command.ok_or_else(|| held(&id))?;
-                    command.dispatch(inner.client.as_ref()).await?
+                    inner.dispatch_command(&id, command).await?
                 }
             };
             inner.settle(receipt.clone()).await?;
@@ -160,7 +193,7 @@ impl Inner {
         let sent = match self.find_receipt(id).await {
             Ok(Some(receipt)) => Ok(receipt),
             Ok(None) if command.resend_eligible() => {
-                match command.dispatch(self.client.as_ref()).await {
+                match self.dispatch_command(id, command).await {
                     Err(error) if !error.is_transport() => {
                         self.forget(id).await?;
                         return Err(error);

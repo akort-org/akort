@@ -118,7 +118,7 @@ impl Inner {
             .extend(identity.map(|identity| (id.clone(), identity)));
         inner.storage.commit(batch).await?;
         shown.set_recorded(command.clone());
-        match command.dispatch(inner.client.as_ref()).await {
+        match inner.dispatch_command(&id, command).await {
             Ok(receipt) => {
                 inner.settle(receipt.clone()).await?;
                 Ok(receipt)

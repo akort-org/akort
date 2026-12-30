@@ -2,6 +2,9 @@ use akort_client::v1;
 
 use super::*;
 
+mod receipts;
+mod scopes;
+
 fn test_scope() -> DeviceScope {
     DeviceScope {
         environment_id: "env-local".to_owned(),
@@ -52,7 +55,9 @@ fn atomic_outbox_persists_fences_and_enforces_0600_permissions() {
         .unwrap();
     rt.block_on(storage.commit(batch)).unwrap();
 
-    let path = MobileDeviceStorage::scope_file(&dir, &scope);
+    let path = MobileDeviceStorage::scope_file(&dir, &scope)
+        .path()
+        .to_owned();
     let raw_json = fs::read_to_string(&path).unwrap();
     assert!(raw_json.contains("\"expected_revision\":7"));
     assert!(raw_json.contains("\"owner_epoch\":3"));
@@ -132,7 +137,9 @@ fn an_outbox_that_cannot_be_read_is_an_error_not_an_empty_queue() {
     let scope = test_scope();
     assert!(storage.list_offline_queue(&scope).unwrap().is_empty());
 
-    let path = MobileDeviceStorage::scope_file(&dir, &scope);
+    let path = MobileDeviceStorage::scope_file(&dir, &scope)
+        .path()
+        .to_owned();
     std::os::unix::fs::symlink(&path, &path).unwrap();
     let reopened = MobileDeviceStorage::file_backed(dir.clone()).unwrap();
     assert!(matches!(
@@ -147,8 +154,12 @@ fn outbox_json_missing_a_fence_or_state_is_refused_and_left_untouched() {
     let dir = std::env::temp_dir().join(format!("akort-outbox-unfenced-{}", Uuid::now_v7()));
     fs::create_dir_all(&dir).unwrap();
     let scope = test_scope();
-    let path = MobileDeviceStorage::scope_file(&dir, &scope);
+    let path = MobileDeviceStorage::scope_file(&dir, &scope)
+        .path()
+        .to_owned();
     let complete = serde_json::json!({
+        "owner": ["env-local", "principal-1", "device-1"],
+        "content": {
         "cursors": {},
         "intents": {
             "intent-1": {
@@ -172,6 +183,7 @@ fn outbox_json_missing_a_fence_or_state_is_refused_and_left_untouched() {
             "owner_epoch": 3,
             "state": "Queued"
         }]
+        }
     });
     fs::write(&path, serde_json::to_vec(&complete).unwrap()).unwrap();
     let storage = MobileDeviceStorage::file_backed(dir.clone()).unwrap();
@@ -179,11 +191,11 @@ fn outbox_json_missing_a_fence_or_state_is_refused_and_left_untouched() {
 
     for (entry, fields) in [
         (
-            "/intents/intent-1",
+            "/content/intents/intent-1",
             &["expected_revision", "owner_epoch"][..],
         ),
         (
-            "/offline_queue/0",
+            "/content/offline_queue/0",
             &["expected_revision", "owner_epoch", "state"][..],
         ),
     ] {
