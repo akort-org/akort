@@ -7,7 +7,7 @@ use akort_daemon::error::DaemonError;
 use akort_daemon::storage::{EventPage, LoggedEvent, read_events};
 use akort_daemon_kernel::storage::codec::{self, MIN_SNAPSHOT_BYTES};
 use akort_daemon_kernel::storage::with_coherent_snapshot;
-use rusqlite::{Connection, OpenFlags, params};
+use rusqlite::{Connection, OpenFlags};
 
 /// The tables with a `codec` column, and what names one of their rows.
 pub const ENCODED: [(&str, &str); 3] = [
