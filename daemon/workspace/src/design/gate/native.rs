@@ -9,11 +9,16 @@ use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 use super::pass::{WitnessCheck, WitnessPass};
-use super::roots::configured_root;
+use super::roots::configured_folders;
 use super::sql_failed;
 use crate::error::{Rejection, unsupported};
+use crate::harness::workspace::launch_folder;
+use crate::import::strip_windows_verbatim;
 use crate::state::DaemonState;
 use crate::storage::Tx;
+
+#[cfg(test)]
+mod tests;
 
 const DESIGN_NATIVE_ROOT_PREFIX: &str = "design.native_root.";
 
@@ -22,14 +27,15 @@ const DESIGN_NATIVE_ROOT_PREFIX: &str = "design.native_root.";
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NativeBindingMeta {
     pub project_id: String,
+    /// The folder launch used for the mission.
     pub root: PathBuf,
-    pub workspace_id: Option<String>,
-    pub from_repo_binding: bool,
+    /// The project's repo binding, which may name another folder; any rebind closes the gate.
+    pub repo_root: Option<PathBuf>,
     pub witness: SourceWitness,
 }
 
 impl NativeBindingMeta {
-    /// Whether the mission still belongs to this project, and the project to this repo or configured folder.
+    /// Whether launch would still use `root` for the mission and the owner has not rebound the project's repo.
     pub(super) fn is_current(
         &self,
         state: &DaemonState,
@@ -39,23 +45,26 @@ impl NativeBindingMeta {
         let project_id = state
             .get::<v1::Mission>(mission_id)
             .map(|mission| mission.project_id.as_str());
-        if project_id != Some(self.project_id.as_str()) {
+        if project_id != Some(self.project_id.as_str())
+            || crate::docs::bound_root(sql, &self.project_id)? != self.repo_root
+        {
             return Ok(false);
         }
-        let bound_root = crate::docs::bound_root(sql, &self.project_id)?;
-        if self.from_repo_binding {
-            return Ok(bound_root.as_ref() == Some(&self.root));
-        }
-        let workspace_id = state
-            .get::<v1::Project>(&self.project_id)
-            .and_then(|project| project.workspace_ref.as_ref())
-            .map(|workspace| workspace.id.as_str())
-            .filter(|id| !id.trim().is_empty());
-        let (None, Some(workspace_id)) = (bound_root, workspace_id) else {
+        let Some(configured) = configured_folders(sql)? else {
             return Ok(false);
         };
-        Ok(self.workspace_id.as_deref() == Some(workspace_id)
-            && configured_root(sql, workspace_id)?.as_ref() == Some(&self.root))
+        match launch_folder(state, sql, &configured, &self.project_id, mission_id) {
+            Ok(folder) => Ok(folder == Some(strip_windows_verbatim(&self.root))),
+            Err(error) => {
+                tracing::warn!(
+                    code = "design_launch_folder_unknown",
+                    mission_id,
+                    %error,
+                    "design gate stays closed: launch has no folder for this mission"
+                );
+                Ok(false)
+            }
+        }
     }
 }
 

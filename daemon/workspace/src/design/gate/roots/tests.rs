@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
+use std::path::PathBuf;
+
 use super::*;
 use crate::test_support::TempDir;
 
@@ -16,7 +18,7 @@ fn resolver(dir: &TempDir) -> WorkspaceResolver {
 }
 
 fn root(sql: &Connection) -> Option<PathBuf> {
-    configured_root(sql, ID).expect("query")
+    configured_folders(sql).expect("query")?.remove(ID)?
 }
 
 #[test]
@@ -49,17 +51,27 @@ fn a_missing_or_unreadable_row_names_no_folder() {
 }
 
 #[test]
-fn a_folder_that_is_gone_at_start_is_left_out() {
+fn a_folder_that_is_gone_at_start_is_still_recorded() {
     let dir = TempDir::new("roots-gone");
-    let kept = TempDir::new("roots-kept");
-    let resolver = WorkspaceResolver::new([
-        (ID.to_owned(), dir.0.clone()),
-        ("kept".to_owned(), kept.0.clone()),
-    ])
-    .expect("resolver");
+    let resolver = resolver(&dir);
+    let expected = resolver.resolve(ID).expect("resolve");
     std::fs::remove_dir_all(&dir.0).expect("remove");
     let sql = ledger();
     record_workspace_roots(&sql, Some(&resolver)).expect("record");
-    assert_eq!(root(&sql), None);
-    assert!(configured_root(&sql, "kept").expect("query").is_some());
+    assert_eq!(root(&sql), Some(expected));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_folder_without_a_text_path_is_configured_but_has_no_name() {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let dir = TempDir::new("roots-not-utf8");
+    let folder = dir.0.join(std::ffi::OsStr::from_bytes(b"\xff"));
+    std::fs::create_dir(&folder).expect("folder");
+    let resolver = WorkspaceResolver::new([(ID.to_owned(), folder)]).expect("resolver");
+    let sql = ledger();
+    record_workspace_roots(&sql, Some(&resolver)).expect("record");
+    let folders = configured_folders(&sql).expect("query").expect("row");
+    assert_eq!(folders.get(ID), Some(&None));
 }

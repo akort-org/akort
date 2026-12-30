@@ -145,7 +145,19 @@ async fn assert_every_step_is_closed(
 
 #[tokio::test]
 async fn a_workspace_configured_elsewhere_closes_every_step_until_it_is_back() {
-    let mut workspace = Workspace::new("gate-moved", &FILES);
+    let workspace = Workspace::new("gate-moved", &FILES);
+    assert_a_move_closes_every_step(workspace, "moved").await;
+}
+
+/// Launch prefers the configured folder, so an unchanged repo binding to the old one must not keep the gate open.
+#[tokio::test]
+async fn a_repo_binding_does_not_hide_that_the_workspace_moved() {
+    let workspace = Workspace::new("gate-moved-bound", &FILES);
+    workspace.bind_repo(&workspace.root).await;
+    assert_a_move_closes_every_step(workspace, "moved beside a repo binding").await;
+}
+
+async fn assert_a_move_closes_every_step(mut workspace: Workspace, why: &str) {
     let captured = workspace.capture(PAGE);
     ui_lane(&workspace.daemon, "admitted").await;
     ui_lane(&workspace.daemon, "attached").await;
@@ -164,13 +176,26 @@ async fn a_workspace_configured_elsewhere_closes_every_step_until_it_is_back() {
     }
     workspace.restart(Some(&new));
     assert!(old.join(PAGE).exists());
-    assert_every_step_is_closed(&workspace, &captured, "moved").await;
-
-    workspace.restart(None);
-    assert_every_step_is_closed(&workspace, &captured, "removed").await;
+    assert_every_step_is_closed(&workspace, &captured, why).await;
 
     workspace.restart(Some(&old));
     assert_every_step_opens(&workspace, &captured).await;
+}
+
+#[tokio::test]
+async fn a_workspace_that_is_no_longer_configured_closes_every_step() {
+    let mut workspace = Workspace::new("gate-removed", &FILES);
+    let captured = workspace.capture(PAGE);
+    ui_lane(&workspace.daemon, "admitted").await;
+    ui_lane(&workspace.daemon, "attached").await;
+    workspace
+        .commit_attach("attached", PAGE, &captured)
+        .await
+        .expect("attach");
+    workspace.approved_lane("approved", PAGE, &captured).await;
+    workspace.restart(None);
+    assert_every_step_is_closed(&workspace, &captured, "removed").await;
+    workspace.daemon.shutdown();
 }
 
 #[tokio::test]

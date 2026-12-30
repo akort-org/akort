@@ -76,7 +76,7 @@ fn either_budget_part_alone_stops_a_check_and_charges_nothing() {
 fn a_design_at_every_capture_limit_fits_a_fresh_budget() {
     let stamp = |len| akort_design_host::FileStamp {
         len,
-        sha256: String::new(),
+        sha256: "0".repeat(64),
     };
     let largest = SourceWitness {
         files: (0..256)
@@ -221,6 +221,9 @@ fn an_impossible_witness_is_changed_and_never_over_budget() {
     for stamp in [
         "many".to_owned(),
         format!("x:{sha256}"),
+        format!("01:{sha256}"),
+        format!("+1:{sha256}"),
+        format!("1:{}", "A".repeat(64)),
         "1:abc".to_owned(),
         format!("9000:{sha256}"),
     ] {
@@ -231,4 +234,22 @@ fn an_impossible_witness_is_changed_and_never_over_budget() {
         assert_eq!(check, WitnessCheck::Changed, "{stamp}");
         assert_eq!(budget(&pass), (0, 0));
     }
+}
+
+#[test]
+fn a_malformed_file_digest_is_changed_and_never_over_budget() {
+    let workspace = Workspace::new(&["a.akd"]);
+    let valid = workspace.witness("a.akd");
+    for sha256 in [
+        String::new(),
+        "0".repeat(63),
+        valid.files["a.akd"].sha256.to_uppercase() + "g",
+    ] {
+        let mut witness = valid.clone();
+        witness.files.get_mut("a.akd").expect("file").sha256 = sha256.clone();
+        let check = pass(0, 0).check(&workspace.root, &witness);
+        assert_eq!(check, WitnessCheck::Changed, "{sha256:?}");
+    }
+    let check = pass(0, 0).check(&workspace.root, &valid);
+    assert_eq!(check, WitnessCheck::OverBudget, "a valid witness waits");
 }

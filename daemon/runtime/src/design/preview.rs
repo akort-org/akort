@@ -22,6 +22,7 @@ mod work;
 
 use cache::RenderCache;
 use rows::{NewRow, RowKind};
+pub(crate) use scope::WorkspaceSelectors;
 use work::{Outcome, PreviewJob};
 
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(15);

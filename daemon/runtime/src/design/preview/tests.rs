@@ -242,13 +242,19 @@ fn text_that_may_be_drawn_with_an_emoji_font_is_recognized() {
         "1\u{FE0F}\u{20E3}",
         "\u{2764}\u{FE0F}",
         "\u{2705}",
+        "\u{a9} 2026",
+        "\u{ae}",
+        "Akort\u{2122}",
+        "\u{2139}",
+        "\u{2714}",
+        "\u{3299}",
     ] {
         assert!(has_emoji(emoji), "{emoji:?}");
     }
     for plain in [
         "3 of 7 #1 *",
         "Phase 1 \u{b7} \u{15e}\u{131}k",
-        "\u{2713} \u{2192} \u{a9}",
+        "\u{2713} \u{2192} 0-9",
     ] {
         assert!(!has_emoji(plain), "{plain:?}");
     }

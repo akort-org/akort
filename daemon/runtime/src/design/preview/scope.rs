@@ -101,7 +101,7 @@ pub(super) async fn authorize_preview_scope(
 }
 
 /// What decides the folder a project or mission works in, copied so that no lock is held on a slow disk.
-pub(super) struct WorkspaceSelectors {
+pub(crate) struct WorkspaceSelectors {
     /// Only the rows of this project and mission.
     state: DaemonState,
     workspaces: Option<Arc<WorkspaceResolver>>,
@@ -112,7 +112,7 @@ pub(super) struct WorkspaceSelectors {
 
 impl WorkspaceSelectors {
     /// Reads memory only.
-    pub(super) fn collect(
+    pub(crate) fn collect(
         state: &DaemonState,
         workspaces: Option<Arc<WorkspaceResolver>>,
         state_dir: PathBuf,
@@ -143,7 +143,7 @@ impl WorkspaceSelectors {
     }
 
     /// Reads the disk and the ledger, through a connection of its own; worktree and multi-repo selection included.
-    pub(super) fn resolve(&self) -> Result<PathBuf, WorkspaceError> {
+    pub(crate) fn resolve(&self) -> Result<PathBuf, WorkspaceError> {
         resolve_mission_or_project_workspace(
             &self.state,
             None,

@@ -13,6 +13,7 @@ use akort_daemon_workspace::design::gate::{
     AdmittedDesignAttachment, NativeBindingMeta, VerifiedDesign, attach_design_command,
 };
 use akort_daemon_workspace::design::source::RootedFs;
+use akort_daemon_workspace::docs::{bind_repo, bound_root};
 use akort_design_host::{CapturedDesign, Companions, capture};
 
 use super::super::adopt_gate::{
@@ -53,6 +54,15 @@ impl Workspace {
         self.daemon = AkortDaemon::open(config).expect("reopen daemon");
     }
 
+    pub(super) async fn bind_repo(&self, root: &Path) {
+        let root = root.to_str().expect("utf-8").to_owned();
+        host(&self.daemon, move |tx| {
+            bind_repo(tx, ids::PROJECT_ATLAS, &root)
+        })
+        .await
+        .expect("bind repo");
+    }
+
     pub(super) fn write(&self, path: &str, content: &str) {
         let path = self.root.join(path);
         std::fs::create_dir_all(path.parent().expect("parent")).expect("folder");
@@ -72,19 +82,22 @@ impl Workspace {
         captured: &CapturedDesign,
     ) -> Result<(), Rejection> {
         let request = attach_request(lane, path, &captured.bundle.digest());
-        let admitted = AdmittedDesignAttachment {
-            result: Ok(VerifiedDesign::Local {
-                binding: NativeBindingMeta {
-                    project_id: ids::PROJECT_ATLAS.to_owned(),
-                    root: self.root.clone(),
-                    workspace_id: Some("atlas-app+atlas-api".to_owned()),
-                    from_repo_binding: false,
-                    witness: captured.witness.clone(),
-                },
-                bundle_bytes: captured.bundle.encode().len() as u64,
-            }),
-        };
+        let root = self.root.clone();
+        let witness = captured.witness.clone();
+        let bundle_bytes = captured.bundle.encode().len() as u64;
         host(&self.daemon, move |tx| {
+            let binding = NativeBindingMeta {
+                project_id: ids::PROJECT_ATLAS.to_owned(),
+                root,
+                repo_root: bound_root(tx.sql, ids::PROJECT_ATLAS).expect("bound root"),
+                witness,
+            };
+            let admitted = AdmittedDesignAttachment {
+                result: Ok(VerifiedDesign::Local {
+                    binding,
+                    bundle_bytes,
+                }),
+            };
             attach_design_command(tx, &request, admitted).map(|_| ())
         })
         .await

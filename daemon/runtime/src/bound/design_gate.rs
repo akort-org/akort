@@ -1,5 +1,3 @@
-use std::path::PathBuf;
-
 use akort_daemon_workspace::design::source::RootedFs;
 use akort_design::ErrorCode;
 use akort_design_host::{Companions, DesignHostError, capture};
@@ -7,8 +5,8 @@ use akort_proto::v1;
 
 use crate::adopt_command::AdmittedAdopt;
 use crate::design::gate::{AdmittedDesignAttachment, NativeBindingMeta, VerifiedDesign};
+use crate::design::preview::WorkspaceSelectors;
 use crate::error::{Rejection, gate_blocked, invalid, not_found, revision_conflict, unsupported};
-use crate::harness::workspace::WorkspaceResolver;
 
 pub(crate) async fn admit_adopt_agent(
     daemon: &crate::daemon::AkortDaemon,
@@ -118,7 +116,9 @@ async fn verify_attachment(
         .ok()
         .and_then(|t| t.mission_id.clone())
         .filter(|id| !id.is_empty());
-    let (project_id, workspace_id) = daemon.read(|state| {
+    let workspaces = daemon.workspaces().cloned();
+    let state_dir = daemon.state_dir().to_path_buf();
+    let selected = daemon.read(|state| {
         let Some(meta) = state.internal.nodes.get(&node_id) else {
             return Err(not_found());
         };
@@ -132,21 +132,24 @@ async fn verify_attachment(
             .get::<v1::Mission>(&meta.mission_id)
             .map(|m| m.project_id.clone())
             .filter(|id| !id.is_empty());
-        let workspace_id = project_id
-            .as_deref()
-            .and_then(|pid| state.get::<v1::Project>(pid))
-            .and_then(|p| p.workspace_ref.as_ref())
-            .map(|ws| ws.id.clone())
-            .filter(|id| !id.trim().is_empty());
-        Ok((project_id, workspace_id))
+        Ok(project_id.map(|project_id| {
+            let workspace = WorkspaceSelectors::collect(
+                state,
+                workspaces,
+                state_dir.clone(),
+                project_id.clone(),
+                Some(meta.mission_id.clone()),
+            );
+            (project_id, workspace)
+        }))
     })?;
     let path = match request.source.as_ref().ok_or_else(invalid)? {
         v1::attach_design_request::Source::ExternalRef(_) => return Ok(VerifiedDesign::External),
         v1::attach_design_request::Source::Path(path) => path.clone(),
     };
-    let project_id = project_id.ok_or_else(unsupported)?;
+    let (project_id, workspace) = selected.ok_or_else(unsupported)?;
     let bound_project = project_id.clone();
-    let bound_root = daemon
+    let repo_root = daemon
         .query_ledger(move |sql| Ok(crate::docs::bound_root(sql, &bound_project)?))
         .await
         .map_err(|error| {
@@ -154,20 +157,17 @@ async fn verify_attachment(
                 "cannot read the repo binding: {error}"
             )))
         })?;
-    let workspaces = daemon.workspaces().cloned();
     let expected_digest = request.content_digest.clone();
-    let state_dir = daemon.state_dir().to_path_buf();
     let source_key = format!("attach\0{project_id}\0{path}");
     let attached = daemon
         .design_jobs()
         .run(source_key, move || {
-            let from_repo_binding = bound_root.is_some();
-            let root = match bound_root {
-                Some(root) => root,
-                None => match workspace_root(workspaces.as_deref(), workspace_id.as_deref()) {
-                    Ok(root) => root,
-                    Err(rejection) => return Ok(Err(rejection)),
-                },
+            let root = match workspace.resolve() {
+                Ok(root) => root,
+                Err(error) => {
+                    tracing::warn!(code = "design_attach_failed", %error, "the mission has no usable folder");
+                    return Ok(Err(unsupported()));
+                }
             };
             let captured = capture(&RootedFs::open(&root)?, &path, Companions::default())?;
             if captured.bundle.digest() != expected_digest {
@@ -179,8 +179,7 @@ async fn verify_attachment(
                 binding: NativeBindingMeta {
                     project_id,
                     root,
-                    workspace_id,
-                    from_repo_binding,
+                    repo_root,
                     witness: captured.witness,
                 },
                 bundle_bytes: bundle.len() as u64,
@@ -188,19 +187,6 @@ async fn verify_attachment(
         })
         .await;
     attached.unwrap_or_else(|error| Err(refused(&error)))
-}
-
-fn workspace_root(
-    workspaces: Option<&WorkspaceResolver>,
-    workspace_id: Option<&str>,
-) -> Result<PathBuf, Rejection> {
-    let (Some(workspaces), Some(workspace_id)) = (workspaces, workspace_id) else {
-        return Err(unsupported());
-    };
-    workspaces.resolve(workspace_id).map_err(|error| {
-        tracing::warn!(code = "design_attach_failed", %error, "cannot open the project workspace");
-        unsupported()
-    })
 }
 
 /// `design_capture` blockers mean the host failed and a retry can work; the log keeps the reason.

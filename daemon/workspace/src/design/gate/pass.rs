@@ -106,12 +106,17 @@ impl WitnessPass {
 
 /// False for a malformed witness and for one that would not fit into any request, so neither reads as over budget.
 fn is_possible(witness: &SourceWitness) -> bool {
-    let has_digest = |stamp: &String| {
-        stamp
-            .split_once(':')
-            .is_some_and(|(_, sha256)| akort_proto::validate_sha256("listing", sha256).is_ok())
+    let is_digest = |sha256: &str| akort_proto::validate_sha256("sha256", sha256).is_ok();
+    let is_listing = |stamp: &String| {
+        stamp.split_once(':').is_some_and(|(count, sha256)| {
+            let is_canonical = count
+                .parse::<usize>()
+                .is_ok_and(|entries| entries.to_string() == count);
+            is_canonical && is_digest(sha256)
+        })
     };
     witness.hashed_bytes() <= MAX_HASHED_BYTES
         && witness.max_operations() <= MAX_OPERATIONS
-        && witness.listings.values().all(has_digest)
+        && witness.files.values().all(|stamp| is_digest(&stamp.sha256))
+        && witness.listings.values().all(is_listing)
 }
