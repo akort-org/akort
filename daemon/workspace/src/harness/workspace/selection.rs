@@ -38,7 +38,7 @@ pub(super) enum SelectionError {
     /// The ledger could not be read; `refused` is what launch reports.
     Ledger {
         refused: WorkspaceError,
-        cause: rusqlite::Error,
+        cause: Box<rusqlite::Error>,
     },
 }
 
@@ -59,7 +59,7 @@ impl From<SelectionError> for WorkspaceError {
 fn unreadable(id: &str, path: &Path, what: &str, cause: rusqlite::Error) -> SelectionError {
     SelectionError::Ledger {
         refused: invalid(id, path, &format!("{what} unreadable: {cause}")),
-        cause,
+        cause: Box::new(cause),
     }
 }
 
@@ -296,7 +296,7 @@ pub fn launch_folder(
         Ok(SelectedFolder::BoundRoot(root)) => Some(root),
         Ok(SelectedFolder::Tracked(folders)) => Some(normalized(&folders[0].path)),
         Ok(SelectedFolder::Unbound(_)) => None,
-        Err(SelectionError::Ledger { cause, .. }) => return Err(cause),
+        Err(SelectionError::Ledger { cause, .. }) => return Err(*cause),
         Err(SelectionError::Refused(error)) => {
             tracing::warn!(
                 code = "launch_folder_refused",

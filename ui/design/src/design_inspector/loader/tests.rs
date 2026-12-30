@@ -164,9 +164,9 @@ async fn a_picture_fits_the_tighter_limits_of_its_project() {
     let source =
         "design \"D\" version=1 {\nartboard \"A\" id=\"a\" w=101 h=10 fill=#ffffff {}\n}\n";
     let manifest = "name = \"p\"\n\n[limits]\nmax_render_edge = 100\n";
-    let files = [("a.akd", source), ("akdesign.toml", manifest)]
+    let files = [("screens/a.akd", source), ("akdesign.toml", manifest)]
         .map(|(path, text)| (path.to_owned(), text.as_bytes().to_vec()));
-    let bundle = DesignBundle::new("a.akd", files.into()).unwrap();
+    let bundle = DesignBundle::new("screens/a.akd", files.into()).unwrap();
     let design = load_design(bundle.encode(), bundle.digest(), None)
         .await
         .unwrap();
