@@ -15,7 +15,7 @@ use crate::error::{Rejection, invalid, not_found, unsupported};
 use crate::harness::workspace::{
     DIR_BINDING_KIND, WorkspaceResolver, target_candidates, target_workspace_id,
 };
-use crate::import::{Uncontained, contained_path, contained_repo, strip_windows_verbatim};
+use crate::import::{Uncontained, contained_path, contained_repo};
 use crate::mission::{bump, expect_revision, required, revision, target};
 use crate::state::DaemonState;
 use crate::storage::{Accepted, Decision, Tx};
@@ -496,6 +496,7 @@ pub fn project_tracked_folder_paths(project: &v1::Project) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::import::strip_windows_verbatim;
     use crate::test_support::TempDir;
 
     fn open_mem_db() -> Connection {
