@@ -841,8 +841,6 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_akort_mobile_ffi_checksum_method_mobilesession_pause_tree(
     ): Int
-    external fun uniffi_akort_mobile_ffi_checksum_method_mobilesession_queue_message(
-    ): Int
     external fun uniffi_akort_mobile_ffi_checksum_method_mobilesession_queue_message_fenced(
     ): Int
     external fun uniffi_akort_mobile_ffi_checksum_method_mobilesession_register_push_token(
@@ -1081,8 +1079,6 @@ internal object UniffiLib {
     external fun uniffi_akort_mobile_ffi_fn_method_mobilesession_list_transcript_page(`ptr`: Long,`threadId`: RustBuffer.ByValue,`pageSize`: Int,`pageToken`: RustBuffer.ByValue,`afterOrdinal`: RustBuffer.ByValue,`tail`: RustBuffer.ByValue,`maxTokens`: RustBuffer.ByValue,`maxItems`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_akort_mobile_ffi_fn_method_mobilesession_pause_tree(`ptr`: Long,`missionId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
-    ): RustBuffer.ByValue
-    external fun uniffi_akort_mobile_ffi_fn_method_mobilesession_queue_message(`ptr`: Long,`threadId`: RustBuffer.ByValue,`text`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_akort_mobile_ffi_fn_method_mobilesession_queue_message_fenced(`ptr`: Long,`threadId`: RustBuffer.ByValue,`text`: RustBuffer.ByValue,`expectedRevision`: Long,`ownerEpoch`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
@@ -1427,9 +1423,6 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_akort_mobile_ffi_checksum_method_mobilesession_pause_tree() and 0xFFFF) != 38012) {
-        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
-    }
-    if ((lib.uniffi_akort_mobile_ffi_checksum_method_mobilesession_queue_message() and 0xFFFF) != 17900) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_akort_mobile_ffi_checksum_method_mobilesession_queue_message_fenced() and 0xFFFF) != 40493) {
@@ -2839,8 +2832,6 @@ public interface MobileSessionInterface {
     
     fun `pauseTree`(`missionId`: kotlin.String): MobileReceipt
     
-    fun `queueMessage`(`threadId`: kotlin.String, `text`: kotlin.String): MobileReceipt
-    
     /**
      * Queues a message with explicit `expected_revision` and `owner_epoch` fences persisted in the outbox.
      */
@@ -3286,22 +3277,6 @@ open class MobileSession: Disposable, AutoCloseable, MobileSessionInterface
         it,
         
         FfiConverterString.lower(`missionId`),_status)
-}
-    }
-    )
-    }
-    
-
-    
-    @Throws(MobileException::class)override fun `queueMessage`(`threadId`: kotlin.String, `text`: kotlin.String): MobileReceipt {
-            return FfiConverterTypeMobileReceipt.lift(
-    callWithHandle {
-    uniffiRustCallWithError(MobileException) { _status ->
-    UniffiLib.uniffi_akort_mobile_ffi_fn_method_mobilesession_queue_message(
-        it,
-        
-        FfiConverterString.lower(`threadId`),
-        FfiConverterString.lower(`text`),_status)
 }
     }
     )
@@ -6764,6 +6739,11 @@ data class MobileMission (
     var `staleSinceMs`: kotlin.Long?
     , 
     var `archived`: kotlin.Boolean
+    , 
+    /**
+     * The mission's current owner generation; `queue_message_fenced` takes it so a change of owner refuses the draft.
+     */
+    var `ownerEpoch`: kotlin.ULong
     
 ){
     
@@ -6796,6 +6776,7 @@ public object FfiConverterTypeMobileMission: FfiConverterRustBuffer<MobileMissio
             FfiConverterULong.read(buf),
             FfiConverterOptionalLong.read(buf),
             FfiConverterBoolean.read(buf),
+            FfiConverterULong.read(buf),
         )
     }
 
@@ -6815,7 +6796,8 @@ public object FfiConverterTypeMobileMission: FfiConverterRustBuffer<MobileMissio
             FfiConverterULong.allocationSize(value.`stoppedCount`) +
             FfiConverterULong.allocationSize(value.`requestCount`) +
             FfiConverterOptionalLong.allocationSize(value.`staleSinceMs`) +
-            FfiConverterBoolean.allocationSize(value.`archived`)
+            FfiConverterBoolean.allocationSize(value.`archived`) +
+            FfiConverterULong.allocationSize(value.`ownerEpoch`)
     )
 
     override fun write(value: MobileMission, buf: ByteBuffer) {
@@ -6835,6 +6817,7 @@ public object FfiConverterTypeMobileMission: FfiConverterRustBuffer<MobileMissio
             FfiConverterULong.write(value.`requestCount`, buf)
             FfiConverterOptionalLong.write(value.`staleSinceMs`, buf)
             FfiConverterBoolean.write(value.`archived`, buf)
+            FfiConverterULong.write(value.`ownerEpoch`, buf)
     }
 }
 
@@ -7280,6 +7263,11 @@ data class MobileOutboxEntry (
     var `environmentId`: kotlin.String
     , 
     var `deviceId`: kotlin.String
+    , 
+    /**
+     * Why the host refused the message; it is never sent again and waits for the user to discard it.
+     */
+    var `refusedCode`: kotlin.String?
     
 ){
     
@@ -7302,6 +7290,7 @@ public object FfiConverterTypeMobileOutboxEntry: FfiConverterRustBuffer<MobileOu
             FfiConverterLong.read(buf),
             FfiConverterString.read(buf),
             FfiConverterString.read(buf),
+            FfiConverterOptionalString.read(buf),
         )
     }
 
@@ -7311,7 +7300,8 @@ public object FfiConverterTypeMobileOutboxEntry: FfiConverterRustBuffer<MobileOu
             FfiConverterString.allocationSize(value.`body`) +
             FfiConverterLong.allocationSize(value.`createdAtMs`) +
             FfiConverterString.allocationSize(value.`environmentId`) +
-            FfiConverterString.allocationSize(value.`deviceId`)
+            FfiConverterString.allocationSize(value.`deviceId`) +
+            FfiConverterOptionalString.allocationSize(value.`refusedCode`)
     )
 
     override fun write(value: MobileOutboxEntry, buf: ByteBuffer) {
@@ -7321,6 +7311,7 @@ public object FfiConverterTypeMobileOutboxEntry: FfiConverterRustBuffer<MobileOu
             FfiConverterLong.write(value.`createdAtMs`, buf)
             FfiConverterString.write(value.`environmentId`, buf)
             FfiConverterString.write(value.`deviceId`, buf)
+            FfiConverterOptionalString.write(value.`refusedCode`, buf)
     }
 }
 

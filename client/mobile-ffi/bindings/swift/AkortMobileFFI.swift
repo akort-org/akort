@@ -1109,8 +1109,6 @@ public protocol MobileSessionProtocol: AnyObject, Sendable {
     
     func pauseTree(missionId: String) throws  -> MobileReceipt
     
-    func queueMessage(threadId: String, text: String) throws  -> MobileReceipt
-    
     /**
      * Queues a message with explicit `expected_revision` and `owner_epoch` fences persisted in the outbox.
      */
@@ -1466,17 +1464,6 @@ open func pauseTree(missionId: String)throws  -> MobileReceipt  {
     uniffi_akort_mobile_ffi_fn_method_mobilesession_pause_tree(
             self.uniffiCloneHandle(),
         FfiConverterString.lower(missionId),uniffiCallStatus
-    )
-})
-}
-    
-open func queueMessage(threadId: String, text: String)throws  -> MobileReceipt  {
-    return try  FfiConverterTypeMobileReceipt_lift(try rustCallWithError(FfiConverterTypeMobileError_lift) {
-        uniffiCallStatus in
-    uniffi_akort_mobile_ffi_fn_method_mobilesession_queue_message(
-            self.uniffiCloneHandle(),
-        FfiConverterString.lower(threadId),
-        FfiConverterString.lower(text),uniffiCallStatus
     )
 })
 }
@@ -4919,10 +4906,17 @@ public struct MobileMission: Equatable, Hashable {
     public var requestCount: UInt64
     public var staleSinceMs: Int64?
     public var archived: Bool
+    /**
+     * The mission's current owner generation; `queue_message_fenced` takes it so a change of owner refuses the draft.
+     */
+    public var ownerEpoch: UInt64
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(id: String, revision: UInt64, projectId: String, rootId: String, title: String, pausePhase: String, runningCount: UInt64, waitingCount: UInt64, needsYouCount: UInt64, queuedCount: UInt64, doneCount: UInt64, failedCount: UInt64, stoppedCount: UInt64, requestCount: UInt64, staleSinceMs: Int64?, archived: Bool) {
+    public init(id: String, revision: UInt64, projectId: String, rootId: String, title: String, pausePhase: String, runningCount: UInt64, waitingCount: UInt64, needsYouCount: UInt64, queuedCount: UInt64, doneCount: UInt64, failedCount: UInt64, stoppedCount: UInt64, requestCount: UInt64, staleSinceMs: Int64?, archived: Bool, 
+        /**
+         * The mission's current owner generation; `queue_message_fenced` takes it so a change of owner refuses the draft.
+         */ownerEpoch: UInt64) {
         self.id = id
         self.revision = revision
         self.projectId = projectId
@@ -4939,6 +4933,7 @@ public struct MobileMission: Equatable, Hashable {
         self.requestCount = requestCount
         self.staleSinceMs = staleSinceMs
         self.archived = archived
+        self.ownerEpoch = ownerEpoch
     }
 
     
@@ -4972,7 +4967,8 @@ public struct FfiConverterTypeMobileMission: FfiConverterRustBuffer {
                 stoppedCount: FfiConverterUInt64.read(from: &buf), 
                 requestCount: FfiConverterUInt64.read(from: &buf), 
                 staleSinceMs: FfiConverterOptionInt64.read(from: &buf), 
-                archived: FfiConverterBool.read(from: &buf)
+                archived: FfiConverterBool.read(from: &buf), 
+                ownerEpoch: FfiConverterUInt64.read(from: &buf)
         )
     }
 
@@ -4993,6 +4989,7 @@ public struct FfiConverterTypeMobileMission: FfiConverterRustBuffer {
         FfiConverterUInt64.write(value.requestCount, into: &buf)
         FfiConverterOptionInt64.write(value.staleSinceMs, into: &buf)
         FfiConverterBool.write(value.archived, into: &buf)
+        FfiConverterUInt64.write(value.ownerEpoch, into: &buf)
     }
 }
 
@@ -5503,16 +5500,24 @@ public struct MobileOutboxEntry: Equatable, Hashable {
     public var createdAtMs: Int64
     public var environmentId: String
     public var deviceId: String
+    /**
+     * Why the host refused the message; it is never sent again and waits for the user to discard it.
+     */
+    public var refusedCode: String?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(clientRequestId: String, threadId: String, body: String, createdAtMs: Int64, environmentId: String, deviceId: String) {
+    public init(clientRequestId: String, threadId: String, body: String, createdAtMs: Int64, environmentId: String, deviceId: String, 
+        /**
+         * Why the host refused the message; it is never sent again and waits for the user to discard it.
+         */refusedCode: String?) {
         self.clientRequestId = clientRequestId
         self.threadId = threadId
         self.body = body
         self.createdAtMs = createdAtMs
         self.environmentId = environmentId
         self.deviceId = deviceId
+        self.refusedCode = refusedCode
     }
 
     
@@ -5536,7 +5541,8 @@ public struct FfiConverterTypeMobileOutboxEntry: FfiConverterRustBuffer {
                 body: FfiConverterString.read(from: &buf), 
                 createdAtMs: FfiConverterInt64.read(from: &buf), 
                 environmentId: FfiConverterString.read(from: &buf), 
-                deviceId: FfiConverterString.read(from: &buf)
+                deviceId: FfiConverterString.read(from: &buf), 
+                refusedCode: FfiConverterOptionString.read(from: &buf)
         )
     }
 
@@ -5547,6 +5553,7 @@ public struct FfiConverterTypeMobileOutboxEntry: FfiConverterRustBuffer {
         FfiConverterInt64.write(value.createdAtMs, into: &buf)
         FfiConverterString.write(value.environmentId, into: &buf)
         FfiConverterString.write(value.deviceId, into: &buf)
+        FfiConverterOptionString.write(value.refusedCode, into: &buf)
     }
 }
 
@@ -12810,9 +12817,6 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_akort_mobile_ffi_checksum_method_mobilesession_pause_tree() != 38012) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_akort_mobile_ffi_checksum_method_mobilesession_queue_message() != 17900) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_akort_mobile_ffi_checksum_method_mobilesession_queue_message_fenced() != 40493) {
