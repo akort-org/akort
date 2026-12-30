@@ -1,11 +1,16 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use akort_proto::v1;
 use tonic::Status;
 
+use crate::DaemonState;
 use crate::authz::{ActorKind, ReadScope};
 use crate::daemon::{Actor, AkortDaemon};
+use crate::harness::workspace::{
+    WorkspaceError, WorkspaceResolver, resolve_mission_or_project_workspace,
+};
 
 /// What a preview belongs to; a bound agent always gets its own mission.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -95,12 +100,67 @@ pub(super) async fn authorize_preview_scope(
         .await?
 }
 
-/// The folder the scope's project or mission works in: worktree and multi-repo selection included.
-pub(super) async fn resolve_workspace_root(
+/// What decides the folder a project or mission works in, copied so that no lock is held on a slow disk.
+pub(super) struct WorkspaceSelectors {
+    /// Only the rows of this project and mission.
+    state: DaemonState,
+    workspaces: Option<Arc<WorkspaceResolver>>,
+    state_dir: PathBuf,
+    project_id: String,
+    mission_id: Option<String>,
+}
+
+impl WorkspaceSelectors {
+    /// Reads memory only.
+    pub(super) fn collect(
+        state: &DaemonState,
+        workspaces: Option<Arc<WorkspaceResolver>>,
+        state_dir: PathBuf,
+        project_id: String,
+        mission_id: Option<String>,
+    ) -> Self {
+        let mut rows = DaemonState::default();
+        if let Some(project) = state.get::<v1::Project>(&project_id) {
+            rows.tables
+                .projects
+                .insert(project_id.clone(), project.clone());
+        }
+        if let Some(id) = &mission_id {
+            if let Some(mission) = state.get::<v1::Mission>(id) {
+                rows.tables.missions.insert(id.clone(), mission.clone());
+            }
+            if let Some(meta) = state.internal.missions.get(id) {
+                rows.internal.missions.insert(id.clone(), meta.clone());
+            }
+        }
+        Self {
+            state: rows,
+            workspaces,
+            state_dir,
+            project_id,
+            mission_id,
+        }
+    }
+
+    /// Reads the disk and the ledger, through a connection of its own; worktree and multi-repo selection included.
+    pub(super) fn resolve(&self) -> Result<PathBuf, WorkspaceError> {
+        resolve_mission_or_project_workspace(
+            &self.state,
+            None,
+            self.workspaces.as_deref(),
+            Some(&self.state_dir),
+            &self.project_id,
+            self.mission_id.as_deref(),
+        )
+        .map(|resolved| resolved.cwd)
+    }
+}
+
+pub(super) async fn select_workspace(
     daemon: &AkortDaemon,
     actor: &Actor,
     scope: &PreviewScope,
-) -> Result<PathBuf, Status> {
+) -> Result<WorkspaceSelectors, Status> {
     let project_id = match scope
         .project_id
         .as_deref()
@@ -120,20 +180,9 @@ pub(super) async fn resolve_workspace_root(
         artifact_id: None,
         mission_id: mission_id.clone(),
     };
-    let resolved = daemon
-        .read_state_and_sql_authorized(actor, read_scope, move |state, sql| {
-            Ok(
-                crate::harness::workspace::resolve_mission_or_project_workspace(
-                    state,
-                    Some(sql),
-                    workspaces.as_deref(),
-                    Some(state_dir.as_path()),
-                    &project_id,
-                    mission_id.as_deref(),
-                ),
-            )
+    daemon
+        .read_authorized(actor, read_scope, move |state| {
+            WorkspaceSelectors::collect(state, workspaces, state_dir, project_id, mission_id)
         })
-        .await?
-        .map_err(|error| Status::failed_precondition(error.to_string()))?;
-    Ok(resolved.cwd)
+        .await
 }

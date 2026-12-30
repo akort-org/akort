@@ -11,6 +11,7 @@ use tonic::Status;
 use crate::daemon::{Actor, AkortDaemon};
 
 mod cache;
+mod emoji;
 mod report;
 mod rows;
 mod scope;

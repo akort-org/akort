@@ -7,12 +7,16 @@ use akort_proto::v1;
 use tonic::Code;
 
 use super::cache::{Drawing, RenderCache, render_key};
+use super::emoji::has_emoji;
 use super::job_status;
 use super::report::{Failure, MAX_DIAGNOSTICS, Report, TRUNCATED_RULE};
 use super::rows::{NewRow, RowKind};
-use super::scope::PreviewScope;
+use super::scope::{PreviewScope, WorkspaceSelectors};
 use super::source::{PreviewSource, RenderOptions, checked_stem};
 use super::work::StoredBlob;
+use crate::DaemonState;
+use crate::harness::workspace::WorkspaceResolver;
+use crate::test_support::TempDir;
 
 fn blob(sha256: &str) -> StoredBlob {
     StoredBlob {
@@ -145,7 +149,13 @@ fn the_render_key_covers_every_option_and_the_fonts() {
 #[test]
 fn source_keys_keep_kind_scope_and_path_apart() {
     let at = |path: &str| PreviewSource::Workspace {
-        root: "/w".into(),
+        workspace: Box::new(WorkspaceSelectors::collect(
+            &DaemonState::default(),
+            None,
+            "/state".into(),
+            "p".to_owned(),
+            None,
+        )),
         path: path.to_owned(),
     };
     let base = scope(Some("m"), Some("p"));
@@ -191,4 +201,91 @@ fn job_failures_map_to_their_status() {
     ] {
         assert_eq!(job_status(error).code(), code);
     }
+}
+
+#[test]
+fn a_workspace_is_selected_from_memory_and_resolved_later() {
+    let dir = TempDir::new("preview-selectors");
+    let folder = std::fs::canonicalize(&dir.0).unwrap().join("ws");
+    std::fs::create_dir(&folder).unwrap();
+    let resolver = WorkspaceResolver::new([("ws".to_owned(), folder.clone())]).unwrap();
+    let mut state = DaemonState::default();
+    let project = v1::Project {
+        workspace_ref: Some(v1::Ref {
+            id: "ws".to_owned(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    state.tables.projects.insert("p".to_owned(), project);
+
+    std::fs::remove_dir(&folder).unwrap();
+    let state_dir = dir.0.join("state");
+    let selected = WorkspaceSelectors::collect(
+        &state,
+        Some(Arc::new(resolver)),
+        state_dir,
+        "p".to_owned(),
+        None,
+    );
+    drop(state);
+    assert!(selected.resolve().is_err(), "the folder is gone");
+    std::fs::create_dir(&folder).unwrap();
+    assert_eq!(selected.resolve().unwrap(), folder);
+}
+
+#[test]
+fn text_that_may_be_drawn_with_an_emoji_font_is_recognized() {
+    for emoji in [
+        "ok \u{1F600}",
+        "\u{1F1F9}\u{1F1F7}",
+        "1\u{FE0F}\u{20E3}",
+        "\u{2764}\u{FE0F}",
+        "\u{2705}",
+    ] {
+        assert!(has_emoji(emoji), "{emoji:?}");
+    }
+    for plain in [
+        "3 of 7 #1 *",
+        "Phase 1 \u{b7} \u{15e}\u{131}k",
+        "\u{2713} \u{2192} \u{a9}",
+    ] {
+        assert!(!has_emoji(plain), "{plain:?}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn only_a_render_without_emoji_is_cached() {
+    use super::work::{Outcome, PreviewJob};
+
+    let state = TempDir::new("preview-emoji");
+    let state_dir = std::fs::canonicalize(&state.0).unwrap();
+    let cache = Arc::new(RenderCache::new(4));
+    let is_cached_again = |label: &str| {
+        let run = || {
+            let source = format!(
+                "artboard \"Home\" id=\"home\" w=64 h=48 layout=none fill=#ffffff {{\n  \
+                 text \"{label}\" id=\"home.label\" x=4 y=4 font=\"Inter\"\n}}\n"
+            );
+            let job = PreviewJob {
+                state_dir: state_dir.clone(),
+                cache: Arc::clone(&cache),
+                options: RenderOptions {
+                    node: None,
+                    scale: 1.0,
+                    max_edge: 1200,
+                },
+                source: PreviewSource::Inline(source),
+            };
+            match job.run().unwrap() {
+                Outcome::Captured { drawn, .. } => drawn.unwrap().1,
+                _ => panic!("not captured"),
+            }
+        };
+        assert!(!run(), "nothing is cached yet");
+        run()
+    };
+    assert!(is_cached_again("plain"));
+    assert!(!is_cached_again("\u{1F600}"));
 }

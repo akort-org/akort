@@ -12,6 +12,7 @@ use akort_design_host::{
 use tonic::Code;
 
 use super::cache::{Drawing, RenderCache, render_key};
+use super::emoji::uses_emoji;
 use super::report::{Failure, Report};
 use super::source::{PreviewSource, RenderOptions};
 use crate::artifacts::{MAX_FETCH_ARTIFACT_BYTES, read_artifact_blob, store_artifact_blob};
@@ -58,8 +59,8 @@ pub(super) struct PreviewJob {
 impl PreviewJob {
     /// An error here means that the daemon could not store a blob, not that the design is bad.
     pub(super) fn run(self) -> Result<Outcome, DesignHostError> {
-        let bundle = match self.capture() {
-            Ok(bundle) => bundle,
+        let (bundle, root) = match self.capture() {
+            Ok(captured) => captured,
             Err(Stop::Refused(code, message)) => return Ok(Outcome::Refused { code, message }),
             Err(Stop::Design(error)) => {
                 tracing::warn!(code = error.code(), %error, "design preview could not be captured");
@@ -89,7 +90,7 @@ impl PreviewJob {
         let stored = self.store(&encoded)?;
         drop(encoded);
         let mut report = Report::default();
-        let drawn = match self.draw(&bundle, &mut report) {
+        let drawn = match self.draw(&bundle, root.as_deref(), &mut report) {
             Ok(picture) => Ok((self.keep(&digest, picture, report)?, false)),
             Err(error) => {
                 tracing::warn!(code = error.code(), %error, bundle = %digest, "design preview was not rendered");
@@ -102,14 +103,20 @@ impl PreviewJob {
         })
     }
 
-    fn capture(&self) -> Result<DesignBundle, Stop> {
-        let (root, path) = match &self.source {
+    /// The bundle, and the workspace root it was read from.
+    fn capture(&self) -> Result<(DesignBundle, Option<PathBuf>), Stop> {
+        let (workspace, path) = match &self.source {
             PreviewSource::Inline(text) => {
-                return DesignBundle::inline(text).map_err(|error| Stop::Design(error.into()));
+                return DesignBundle::inline(text)
+                    .map(|bundle| (bundle, None))
+                    .map_err(|error| Stop::Design(error.into()));
             }
-            PreviewSource::Workspace { root, path } => (root, path),
+            PreviewSource::Workspace { workspace, path } => (workspace, path),
         };
-        let fs = RootedFs::open(root).map_err(|error| {
+        let root = workspace
+            .resolve()
+            .map_err(|error| Stop::Refused(Code::FailedPrecondition, error.to_string()))?;
+        let fs = RootedFs::open(&root).map_err(|error| {
             Stop::Refused(
                 Code::FailedPrecondition,
                 format!("workspace root refused: {error}"),
@@ -126,13 +133,18 @@ impl PreviewJob {
             ),
         })?;
         capture(&fs, path, Companions::default())
-            .map(|captured| captured.bundle)
+            .map(|captured| (captured.bundle, Some(root)))
             .map_err(Stop::Design)
     }
 
     /// What was learned before a failure stays in `report`.
-    fn draw(&self, bundle: &DesignBundle, report: &mut Report) -> Result<Picture, DesignHostError> {
-        let scratch = scratch_outside(self.root())?;
+    fn draw(
+        &self,
+        bundle: &DesignBundle,
+        root: Option<&Path>,
+        report: &mut Report,
+    ) -> Result<Picture, DesignHostError> {
+        let scratch = scratch_outside(root)?;
         let stage = DesignStage::open(bundle, StageMode::Preview, &scratch)?;
         let has_check = match stage.check() {
             Ok(check) => {
@@ -170,11 +182,20 @@ impl PreviewJob {
             .into());
         }
         // Emoji come from installed fonts, which no key covers.
-        let has_emoji = output
+        let reports_emoji = output
             .diagnostics
             .iter()
             .chain(stage.notes())
             .any(|diagnostic| diagnostic.code.starts_with("Emoji"));
+        let is_repeatable = has_check
+            && !reports_emoji
+            && match stage.document() {
+                Ok(document) => !uses_emoji(&document),
+                Err(error) => {
+                    tracing::warn!(code = error.code(), %error, "design preview is not cached: its text could not be searched for emoji");
+                    false
+                }
+            };
         Ok(Picture {
             width: output.image.width,
             height: output.image.height,
@@ -184,7 +205,7 @@ impl PreviewJob {
                 .shaper()
                 .font_fingerprint()
                 .map(str::to_owned),
-            is_repeatable: has_check && !has_emoji,
+            is_repeatable,
         })
     }
 
@@ -207,13 +228,6 @@ impl PreviewJob {
             self.cache.put(key, Arc::clone(&drawing));
         }
         Ok(drawing)
-    }
-
-    fn root(&self) -> Option<&Path> {
-        match &self.source {
-            PreviewSource::Inline(_) => None,
-            PreviewSource::Workspace { root, .. } => Some(root),
-        }
     }
 
     fn store(&self, bytes: &[u8]) -> Result<StoredBlob, DesignHostError> {

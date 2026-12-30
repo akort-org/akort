@@ -1,13 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-use std::path::PathBuf;
-
 use akort_proto::design_path_stem;
 use akort_proto::v1::RenderDesignPreviewRequest;
 use akort_proto::v1::render_design_preview_request::Source as RequestSource;
 use sha2::{Digest, Sha256};
 use tonic::Status;
 
-use super::scope::{PreviewScope, resolve_workspace_root};
+use super::scope::{PreviewScope, WorkspaceSelectors, select_workspace};
 use crate::daemon::{Actor, AkortDaemon};
 
 const MAX_INLINE_BYTES: usize = 512 * 1024;
@@ -24,7 +22,10 @@ pub(super) struct RenderOptions {
 
 pub(super) enum PreviewSource {
     Inline(String),
-    Workspace { root: PathBuf, path: String },
+    Workspace {
+        workspace: Box<WorkspaceSelectors>,
+        path: String,
+    },
 }
 
 impl PreviewSource {
@@ -89,9 +90,9 @@ pub(super) async fn resolve(
         }
         Some(RequestSource::WorkspacePath(path)) => {
             let stem = checked_stem(path)?;
-            let root = resolve_workspace_root(daemon, actor, scope).await?;
+            let workspace = Box::new(select_workspace(daemon, actor, scope).await?);
             let path = path.clone();
-            Ok((PreviewSource::Workspace { root, path }, titled(stem)))
+            Ok((PreviewSource::Workspace { workspace, path }, titled(stem)))
         }
     }
 }
