@@ -54,6 +54,8 @@ enum SourceError {
     Special,
     #[error("name is not UTF-8")]
     NameNotUtf8,
+    #[error("entry disappeared while its folder was listed")]
+    Vanished,
     #[error("workspace root changed while it was opened")]
     RootChanged,
     #[error("file system or root kind is not supported")]
@@ -84,6 +86,7 @@ impl SourceError {
     fn at(self, path: &str) -> DesignError {
         match self {
             Self::NotFound => DesignError::NotFound(path.to_owned()),
+            Self::Vanished => DesignError::Merge(format!("{path}: {self}")),
             Self::Unsupported => DesignError::UnsupportedFeature(format!("{path}: {self}")),
             Self::Io { kind, message } => {
                 DesignError::Io(std::io::Error::new(kind, format!("{path}: {message}")))
@@ -112,7 +115,9 @@ pub enum Step {
     Folder(usize),
     /// The file is open and checked, and nothing has been read.
     FileOpened,
-    /// A listing reached its n-th entry, counted from 1, and has not looked at its kind.
+    /// The folder stream returned one more name.
+    Name,
+    /// A listing admitted its n-th entry, counted from 1, and has not looked at its kind.
     Entry(usize),
 }
 
@@ -223,7 +228,7 @@ impl WorkspaceFs for RootedFs {
             .map_err(in_folder)?;
         let mut visited = 0;
         let mut found = Vec::new();
-        while let Some(name) = entries.next().map_err(in_folder)? {
+        while let Some(name) = entries.next(&|step| self.step(step)).map_err(in_folder)? {
             if visited == max_entries {
                 return Err(DesignError::LimitExceeded {
                     limit: "MAX_PROJECT_FILES",
@@ -237,13 +242,14 @@ impl WorkspaceFs for RootedFs {
             if name.to_str().is_none() {
                 return Err(SourceError::NameNotUtf8.at(&rel_path));
             }
-            // `None` means the entry was deleted after the folder returned its name.
-            if let Some(kind) = entries.kind(&name).map_err(|error| error.at(&rel_path))? {
-                found.push(DirEntryMeta {
-                    rel_path,
-                    is_dir: kind == EntryKind::Dir,
-                });
-            }
+            let kind = entries
+                .kind(&name)
+                .and_then(|kind| kind.ok_or(SourceError::Vanished))
+                .map_err(|error| error.at(&rel_path))?;
+            found.push(DirEntryMeta {
+                rel_path,
+                is_dir: kind == EntryKind::Dir,
+            });
         }
         found.sort();
         Ok(found)

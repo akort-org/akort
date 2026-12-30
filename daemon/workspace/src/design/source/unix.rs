@@ -110,11 +110,12 @@ pub(super) struct Entries {
 }
 
 impl Entries {
-    pub(super) fn next(&mut self) -> Result<Option<OsString>, SourceError> {
+    pub(super) fn next(&mut self, step: &dyn Fn(Step)) -> Result<Option<OsString>, SourceError> {
         for entry in self.stream.by_ref() {
             let entry = entry.map_err(errno)?;
             let name = entry.file_name().to_bytes();
             if name != b"." && name != b".." {
+                step(Step::Name);
                 return Ok(Some(OsStr::from_bytes(name).to_owned()));
             }
         }

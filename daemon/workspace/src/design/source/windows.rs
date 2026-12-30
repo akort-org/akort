@@ -149,22 +149,31 @@ pub(super) struct Entries<'a> {
 }
 
 impl Entries<'_> {
-    pub(super) fn next(&mut self) -> Result<Option<OsString>, SourceError> {
-        match self.stream.next() {
-            Some(entry) => Ok(Some(entry.map_err(|e| io(&e))?.file_name())),
-            None => {
-                self.root.refuse_converted(&self.pins)?;
-                Ok(None)
-            }
-        }
+    /// The stream was opened by path, so the folders are checked again after every advance.
+    pub(super) fn next(&mut self, step: &dyn Fn(Step)) -> Result<Option<OsString>, SourceError> {
+        let entry = self.stream.next();
+        self.root.refuse_converted(&self.pins)?;
+        let Some(entry) = entry else {
+            return Ok(None);
+        };
+        let name = entry.map_err(|e| io(&e))?.file_name();
+        step(Step::Name);
+        Ok(Some(name))
     }
 
     pub(super) fn kind(&self, name: &OsStr) -> Result<Option<EntryKind>, SourceError> {
-        match open_unpinned(&verbatim_child(&self.folder, name)) {
-            Ok(file) => kind_of(&file).map(Some),
+        match self.verified_kind(name) {
+            Ok(kind) => Ok(Some(kind)),
             Err(SourceError::NotFound) => Ok(None),
             Err(error) => Err(error),
         }
+    }
+
+    fn verified_kind(&self, name: &OsStr) -> Result<EntryKind, SourceError> {
+        let child = open_unpinned(&verbatim_child(&self.folder, name))?;
+        let kind = kind_of(&child)?;
+        self.root.verify_beneath(&self.pins, &child)?;
+        Ok(kind)
     }
 }
 

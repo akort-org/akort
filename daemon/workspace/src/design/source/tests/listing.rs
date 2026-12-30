@@ -48,10 +48,10 @@ fn a_listing_stops_at_its_limit_instead_of_collecting_first() {
     for index in 0..50 {
         write(root.path(), &format!("assets/{index}.png"), b"x");
     }
-    let visited = Arc::new(AtomicUsize::new(0));
-    let seen = Arc::clone(&visited);
+    let fetched = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&fetched);
     let fs = RootedFs::open_with_hook(root.path(), move |step| {
-        if let Step::Entry(_) = step {
+        if step == Step::Name {
             seen.fetch_add(1, Ordering::SeqCst);
         }
     })
@@ -68,7 +68,7 @@ fn a_listing_stops_at_its_limit_instead_of_collecting_first() {
         ),
         "{error}"
     );
-    assert_eq!(visited.load(Ordering::SeqCst), 3);
+    assert_eq!(fetched.load(Ordering::SeqCst), 4);
     assert_eq!(fs.list_dir_with_limit("assets", 50).unwrap().len(), 50);
     refusal(fs.list_dir_with_limit("assets", 49));
 }
@@ -104,7 +104,7 @@ fn missing_folders_and_files_cannot_be_listed() {
 }
 
 #[test]
-fn an_entry_deleted_during_the_listing_is_left_out() {
+fn an_entry_deleted_during_the_listing_refuses_it() {
     let root = TempDir::new("list-vanish");
     write(root.path(), "assets/a.png", b"a");
     let path = root.path().join("assets/a.png");
@@ -112,8 +112,9 @@ fn an_entry_deleted_during_the_listing_is_left_out() {
         std::fs::remove_file(&path).expect("rm entry");
     });
     let fs = RootedFs::open_with_hook(root.path(), hook).expect("open root");
-    assert!(fs.list_dir("assets").unwrap().is_empty());
+    let listed = fs.list_dir("assets");
     assert!(ran.get(), "delete hook must run");
+    assert_refused(listed, &SourceError::Vanished, "assets/a.png");
 }
 
 #[cfg(unix)]
