@@ -316,37 +316,32 @@ internal struct BrowserOriginApprovalCard: View {
 }
 
 internal struct ModelApprovalPolicyEditorSheet: View {
+    @Bindable var store: AkortMobileStore
     let initialPolicy: ModelApprovalPolicyRecord
-    let onCancel: () -> Void
-    let onSave: (ModelApprovalPolicyRecord) -> Void
+    let onClose: () -> Void
 
     @State private var requireOwnerApproval: Bool
-    @State private var minQuotaText: String
 
-    init(
-        initialPolicy: ModelApprovalPolicyRecord,
-        onCancel: @escaping () -> Void,
-        onSave: @escaping (ModelApprovalPolicyRecord) -> Void
-    ) {
+    init(store: AkortMobileStore, initialPolicy: ModelApprovalPolicyRecord, onClose: @escaping () -> Void) {
+        self.store = store
         self.initialPolicy = initialPolicy
-        self.onCancel = onCancel
-        self.onSave = onSave
+        self.onClose = onClose
         _requireOwnerApproval = State(initialValue: initialPolicy.requireOwnerApproval)
-        _minQuotaText = State(initialValue: initialPolicy.minRemainingQuotaPct.map(String.init) ?? "")
     }
 
-    private var parsedQuota: UInt32? {
-        let trimmed = minQuotaText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, let value = UInt32(trimmed), value <= 100 else { return nil }
+    private var minQuota: ComposerDraft {
+        store.composerDraft(DraftKeys.modelQuota(roleKey: initialPolicy.roleKey, modelKey: initialPolicy.modelKey))
+    }
+
+    private static func quota(from text: String) -> UInt32? {
+        guard let value = UInt32(text), value <= 100 else { return nil }
         return value
     }
 
-    private var isQuotaValid: Bool {
-        let trimmed = minQuotaText.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty || parsedQuota != nil
-    }
-
     var body: some View {
+        let minQuota = minQuota
+        let isQuotaValid = minQuota.isBlank || Self.quota(from: minQuota.trimmedText) != nil
+
         VStack(alignment: .leading, spacing: 14) {
             Text(String(localized: "inbox.model_policy.sheet_title", table: "Inbox"))
                 .font(AkortTypography.navTitle)
@@ -370,7 +365,7 @@ internal struct ModelApprovalPolicyEditorSheet: View {
                     .foregroundStyle(AkortColor.muted)
                 TextField(
                     String(localized: "inbox.model_policy.min_quota_placeholder", table: "Inbox"),
-                    text: $minQuotaText
+                    text: store.draftBinding(minQuota.token)
                 )
                 .font(AkortTypography.editable)
                 .foregroundStyle(AkortColor.ink)
@@ -385,21 +380,30 @@ internal struct ModelApprovalPolicyEditorSheet: View {
             }
 
             HStack(spacing: 10) {
-                Button("common.cancel", action: onCancel)
+                Button("common.cancel") {
+                    store.discardDrafts([minQuota.token])
+                    onClose()
+                }
                     .font(AkortTypography.sectionTitle)
                     .foregroundStyle(AkortColor.ink)
                     .frame(maxWidth: .infinity, minHeight: AkortMetrics.minHitTarget)
                     .background(AkortColor.tray, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
 
                 Button("common.save") {
-                    let updated = ModelApprovalPolicyRecord(
-                        roleKey: initialPolicy.roleKey,
-                        modelKey: initialPolicy.modelKey,
-                        requireOwnerApproval: requireOwnerApproval,
-                        minRemainingQuotaPct: parsedQuota,
-                        policyRevision: initialPolicy.policyRevision
-                    )
-                    onSave(updated)
+                    let policy = initialPolicy
+                    let isApprovalRequired = requireOwnerApproval
+                    store.submitDrafts([minQuota.token]) { texts in
+                        await store.saveModelApprovalPolicy(
+                            ModelApprovalPolicyRecord(
+                                roleKey: policy.roleKey,
+                                modelKey: policy.modelKey,
+                                requireOwnerApproval: isApprovalRequired,
+                                minRemainingQuotaPct: Self.quota(from: texts[0]),
+                                policyRevision: policy.policyRevision
+                            )
+                        )
+                    }
+                    onClose()
                 }
                 .font(AkortTypography.sectionTitle)
                 .foregroundStyle(AkortColor.onPrimary)
@@ -414,6 +418,11 @@ internal struct ModelApprovalPolicyEditorSheet: View {
         .padding(AkortMetrics.sideGutter)
         .background(AkortColor.palette)
         .presentationDetents([.medium])
+        .onAppear {
+            if let quota = initialPolicy.minRemainingQuotaPct {
+                store.prefillDraft(minQuota, with: String(quota))
+            }
+        }
     }
 }
 
@@ -421,8 +430,6 @@ internal struct DesignGatesSection: View {
     @Bindable var store: AkortMobileStore
     @State private var reviseTarget: DesignGateRecord?
     @State private var waiveTarget: DesignGateRecord?
-    @State private var feedbackText: String = ""
-    @State private var waiveReasonText: String = ""
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -515,7 +522,7 @@ internal struct DesignGatesSection: View {
                                 }
 
                                 Button {
-                                    feedbackText = gate.reason ?? ""
+                                    store.prefillDraft(store.composerDraft(DraftKeys.reviseFeedback(gate.nodeId)), with: gate.reason ?? "")
                                     reviseTarget = gate
                                 } label: {
                                     Text(
@@ -535,7 +542,7 @@ internal struct DesignGatesSection: View {
 
                             if gate.canDecide, gate.state != .waived {
                                 Button {
-                                    waiveReasonText = gate.reason ?? ""
+                                    store.prefillDraft(store.composerDraft(DraftKeys.waiveReason(gate.nodeId)), with: gate.reason ?? "")
                                     waiveTarget = gate
                                 } label: {
                                     Text(String(localized: "inbox.design_gates.waive", table: "Inbox"))
@@ -572,14 +579,19 @@ internal struct DesignGatesSection: View {
                 }
             }
         }
+        .onChange(of: store.composerEnvironmentId) {
+            reviseTarget = nil
+            waiveTarget = nil
+        }
         .sheet(item: $reviseTarget) { gate in
+            let feedback = store.composerDraft(DraftKeys.reviseFeedback(gate.nodeId))
             VStack(alignment: .leading, spacing: 14) {
                 Text(String(localized: "inbox.design_gates.revise_sheet_title", table: "Inbox"))
                     .font(AkortTypography.navTitle)
                     .foregroundStyle(AkortColor.ink)
                 TextField(
                     String(localized: "inbox.design_gates.revise_placeholder", table: "Inbox"),
-                    text: $feedbackText
+                    text: store.draftBinding(feedback.token)
                 )
                 .font(AkortTypography.editable)
                 .foregroundStyle(AkortColor.ink)
@@ -593,6 +605,7 @@ internal struct DesignGatesSection: View {
 
                 HStack(spacing: 10) {
                     Button("common.cancel") {
+                        store.discardDrafts([feedback.token])
                         reviseTarget = nil
                     }
                     .frame(maxWidth: .infinity, minHeight: AkortMetrics.minHitTarget)
@@ -601,19 +614,18 @@ internal struct DesignGatesSection: View {
 
                     Button(String(localized: "inbox.design_gates.submit_revise", table: "Inbox")) {
                         if let rev = gate.nodeStructuralRevision, let artifact = gate.artifact {
-                            let feedback = feedbackText.trimmingCharacters(in: .whitespacesAndNewlines)
-                            Task {
+                            store.submitDrafts([feedback.token]) { texts in
                                 await store.reviseDesign(
                                     nodeId: gate.nodeId,
                                     reviewedStructuralRevision: rev,
                                     artifactRevision: artifact.revision,
-                                    feedback: feedback
+                                    feedback: texts[0]
                                 )
                             }
                         }
                         reviseTarget = nil
                     }
-                    .disabled(feedbackText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled(feedback.isBlank)
                     .frame(maxWidth: .infinity, minHeight: AkortMetrics.minHitTarget)
                     .background(AkortColor.primary, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                     .foregroundStyle(AkortColor.onPrimary)
@@ -626,13 +638,14 @@ internal struct DesignGatesSection: View {
             .presentationDetents([.medium])
         }
         .sheet(item: $waiveTarget) { gate in
+            let reason = store.composerDraft(DraftKeys.waiveReason(gate.nodeId))
             VStack(alignment: .leading, spacing: 14) {
                 Text(String(localized: "inbox.design_gates.waive_sheet_title", table: "Inbox"))
                     .font(AkortTypography.navTitle)
                     .foregroundStyle(AkortColor.ink)
                 TextField(
                     String(localized: "inbox.design_gates.waive_placeholder", table: "Inbox"),
-                    text: $waiveReasonText
+                    text: store.draftBinding(reason.token)
                 )
                 .font(AkortTypography.editable)
                 .foregroundStyle(AkortColor.ink)
@@ -646,6 +659,7 @@ internal struct DesignGatesSection: View {
 
                 HStack(spacing: 10) {
                     Button("common.cancel") {
+                        store.discardDrafts([reason.token])
                         waiveTarget = nil
                     }
                     .frame(maxWidth: .infinity, minHeight: AkortMetrics.minHitTarget)
@@ -654,18 +668,17 @@ internal struct DesignGatesSection: View {
 
                     Button(String(localized: "inbox.design_gates.submit_waive", table: "Inbox")) {
                         if let rev = gate.nodeStructuralRevision {
-                            let reason = waiveReasonText.trimmingCharacters(in: .whitespacesAndNewlines)
-                            Task {
+                            store.submitDrafts([reason.token]) { texts in
                                 await store.waiveDesignGate(
                                     nodeId: gate.nodeId,
                                     reviewedStructuralRevision: rev,
-                                    reason: reason
+                                    reason: texts[0]
                                 )
                             }
                         }
                         waiveTarget = nil
                     }
-                    .disabled(waiveReasonText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled(reason.isBlank)
                     .frame(maxWidth: .infinity, minHeight: AkortMetrics.minHitTarget)
                     .background(AkortColor.primary, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                     .foregroundStyle(AkortColor.onPrimary)
@@ -772,8 +785,6 @@ internal struct PlanGrantsReverseSection: View {
     let onEditModelPolicy: (ModelApprovalPolicyRecord) -> Void
 
     @State private var isNewGrantSheetPresented = false
-    @State private var newGrantThreadId: String = ""
-    @State private var newGrantGranteeId: String = ""
     @State private var newGrantKind: ThreadReadGranteeKind = .agent
     @State private var inspectionsByNode: [String: LaneInspectionRecord] = [:]
 
@@ -842,8 +853,7 @@ internal struct PlanGrantsReverseSection: View {
                         .foregroundStyle(AkortColor.ink)
                     Spacer()
                     Button {
-                        newGrantThreadId = store.missions.first?.rootThreadId ?? ""
-                        newGrantGranteeId = ""
+                        store.prefillDraft(store.composerDraft(DraftKeys.grantThread), with: store.missions.first?.rootThreadId ?? "")
                         newGrantKind = .agent
                         isNewGrantSheetPresented = true
                     } label: {
@@ -1023,6 +1033,8 @@ internal struct PlanGrantsReverseSection: View {
             }
         }
         .sheet(isPresented: $isNewGrantSheetPresented) {
+            let thread = store.composerDraft(DraftKeys.grantThread)
+            let grantee = store.composerDraft(DraftKeys.grantGrantee)
             VStack(alignment: .leading, spacing: 14) {
                 Text(String(localized: "inbox.grants.new_sheet_title", table: "Inbox"))
                     .font(AkortTypography.navTitle)
@@ -1030,7 +1042,7 @@ internal struct PlanGrantsReverseSection: View {
 
                 TextField(
                     String(localized: "inbox.grants.thread_placeholder", table: "Inbox"),
-                    text: $newGrantThreadId
+                    text: store.draftBinding(thread.token)
                 )
                 .font(AkortTypography.mono)
                 .foregroundStyle(AkortColor.ink)
@@ -1043,7 +1055,7 @@ internal struct PlanGrantsReverseSection: View {
 
                 TextField(
                     String(localized: "inbox.grants.grantee_placeholder", table: "Inbox"),
-                    text: $newGrantGranteeId
+                    text: store.draftBinding(grantee.token)
                 )
                 .font(AkortTypography.mono)
                 .foregroundStyle(AkortColor.ink)
@@ -1065,6 +1077,7 @@ internal struct PlanGrantsReverseSection: View {
 
                 HStack(spacing: 10) {
                     Button("common.cancel") {
+                        store.discardDrafts([thread.token, grantee.token])
                         isNewGrantSheetPresented = false
                     }
                     .frame(maxWidth: .infinity, minHeight: AkortMetrics.minHitTarget)
@@ -1072,18 +1085,13 @@ internal struct PlanGrantsReverseSection: View {
                     .foregroundStyle(AkortColor.ink)
 
                     Button(String(localized: "inbox.grants.create_confirm", table: "Inbox")) {
-                        let thread = newGrantThreadId.trimmingCharacters(in: .whitespacesAndNewlines)
-                        let grantee = newGrantGranteeId.trimmingCharacters(in: .whitespacesAndNewlines)
                         let kind = newGrantKind
-                        Task {
-                            await store.createThreadReadGrant(threadId: thread, granteeId: grantee, granteeKind: kind)
+                        store.submitDrafts([thread.token, grantee.token]) { texts in
+                            await store.createThreadReadGrant(threadId: texts[0], granteeId: texts[1], granteeKind: kind)
                         }
                         isNewGrantSheetPresented = false
                     }
-                    .disabled(
-                        newGrantThreadId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                            || newGrantGranteeId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                    )
+                    .disabled(thread.isBlank || grantee.isBlank)
                     .frame(maxWidth: .infinity, minHeight: AkortMetrics.minHitTarget)
                     .background(AkortColor.primary, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                     .foregroundStyle(AkortColor.onPrimary)

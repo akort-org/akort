@@ -150,7 +150,6 @@ internal struct OfflineOutboxSection: View {
     @State private var isReconciling = false
     @State private var outboxActionFailed = false
     @State private var editingItem: PendingOutboxItem?
-    @State private var editedBody: String = ""
     @State private var cancelTarget: PendingOutboxItem?
 
     private var hostsWithRetiredIntents: [PairedHostRecord] {
@@ -276,7 +275,7 @@ internal struct OfflineOutboxSection: View {
                         HStack(spacing: 8) {
                             if item.refusedCode == nil {
                                 Button {
-                                    editedBody = item.body
+                                    store.prefillDraft(store.outboxEdit(item), with: item.body)
                                     editingItem = item
                                 } label: {
                                     Text(String(localized: "inbox.outbox.edit", table: "Inbox"))
@@ -335,7 +334,12 @@ internal struct OfflineOutboxSection: View {
                 .stroke(store.isEnvironmentDisconnected ? AkortColor.reconnect : AkortColor.cardEdge, lineWidth: 1)
         )
         .accessibilityIdentifier("inbox.outbox.section")
+        .onChange(of: store.composerEnvironmentId) {
+            editingItem = nil
+            cancelTarget = nil
+        }
         .sheet(item: $editingItem) { item in
+            let edited = store.outboxEdit(item)
             VStack(alignment: .leading, spacing: 14) {
                 Text(String(localized: "inbox.outbox.edit_sheet_title", table: "Inbox"))
                     .font(AkortTypography.navTitle)
@@ -346,7 +350,7 @@ internal struct OfflineOutboxSection: View {
 
                 TextField(
                     String(localized: "inbox.outbox.edit_placeholder", table: "Inbox"),
-                    text: $editedBody
+                    text: store.draftBinding(edited.token)
                 )
                 .font(AkortTypography.editable)
                 .foregroundStyle(AkortColor.ink)
@@ -360,6 +364,7 @@ internal struct OfflineOutboxSection: View {
 
                 HStack(spacing: 10) {
                     Button("common.cancel") {
+                        store.discardDrafts([edited.token])
                         editingItem = nil
                     }
                     .frame(maxWidth: .infinity, minHeight: AkortMetrics.minHitTarget)
@@ -367,17 +372,16 @@ internal struct OfflineOutboxSection: View {
                     .foregroundStyle(AkortColor.ink)
 
                     Button("common.save") {
-                        let nextBody = editedBody.trimmingCharacters(in: .whitespacesAndNewlines)
                         let reqId = item.clientRequestId
-                        Task {
-                            outboxActionFailed = false
-                            store.lastBridgeError = nil
-                            await store.editOutboxEntry(clientRequestId: reqId, newBody: nextBody)
-                            outboxActionFailed = store.lastBridgeError != nil
+                        outboxActionFailed = false
+                        store.lastBridgeError = nil
+                        let edit = store.submitDrafts([edited.token]) { texts in
+                            await store.editOutboxEntry(clientRequestId: reqId, newBody: texts[0])
                         }
+                        Task { outboxActionFailed = !(await edit.value) }
                         editingItem = nil
                     }
-                    .disabled(editedBody.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled(edited.isBlank)
                     .frame(maxWidth: .infinity, minHeight: AkortMetrics.minHitTarget)
                     .background(AkortColor.primary, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                     .foregroundStyle(AkortColor.onPrimary)

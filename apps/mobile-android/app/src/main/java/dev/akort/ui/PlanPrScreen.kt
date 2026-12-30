@@ -48,6 +48,7 @@ import dev.akort.bridge.AkortUiState
 import dev.akort.bridge.DesignArtifactSource
 import dev.akort.bridge.DesignGateRecord
 import dev.akort.bridge.DesignGateState
+import dev.akort.bridge.DraftKeys
 import dev.akort.bridge.DraftToken
 import dev.akort.bridge.LaneInspectionRecord
 import dev.akort.bridge.MissionRoiSummaryRecord
@@ -77,16 +78,18 @@ enum class PlanPrFilter(val labelRes: Int) {
 
 data class PlanPrActions(
     val onApproveDesign: (String, Long, Long, String) -> Unit = { _, _, _, _ -> },
-    val onReviseDesign: (String, Long, Long, String) -> Unit = { _, _, _, _ -> },
-    val onWaiveDesignGate: (String, Long, String) -> Unit = { _, _, _ -> },
+    val onReviseDesign: (String, Long, Long, DraftToken) -> Unit = { _, _, _, _ -> },
+    val onWaiveDesignGate: (String, Long, DraftToken) -> Unit = { _, _, _ -> },
     val onRefreshDesignGate: (String) -> Unit = {},
-    val onAdoptAgent: (String, String) -> Unit = { _, _ -> },
+    val onAdoptAgent: (DraftToken, DraftToken) -> Unit = { _, _ -> },
     val onInspectLane: suspend (String) -> LaneInspectionRecord? = { null },
     val onRefreshMissionRoi: (String) -> Unit = {},
-    val onSendMessage: (DraftToken, String) -> Boolean = { _, _ -> false },
-    val onQueueMessage: (DraftToken, String) -> Boolean = { _, _ -> false },
+    val onDraftChange: (DraftToken, String) -> Unit = { _, _ -> },
+    val onDiscardDrafts: (List<DraftToken>) -> Unit = {},
+    val onSendNewMission: (threadId: String, title: DraftToken, prompt: DraftToken) -> Boolean = { _, _, _ -> false },
+    val onQueueNewMission: (threadId: String, title: DraftToken, prompt: DraftToken) -> Boolean = { _, _, _ -> false },
     val onConnectHost: (String) -> Unit = {},
-    val onEditOutboxEntry: (String, String) -> Unit = { _, _ -> },
+    val onEditOutboxEntry: (String, DraftToken) -> Unit = { _, _ -> },
     val onCancelOutboxEntry: (String) -> Unit = {},
     val onFlushOutbox: () -> Unit = {},
     val onOpenThreadQueue: (String) -> Unit = {},
@@ -106,11 +109,13 @@ data class PlanPrActions(
             onReviseDesign = viewModel::reviseDesign,
             onWaiveDesignGate = viewModel::waiveDesignGate,
             onRefreshDesignGate = viewModel::refreshDesignGate,
-            onAdoptAgent = viewModel::adoptAgent,
+            onAdoptAgent = viewModel::adoptTypedAgent,
             onInspectLane = viewModel::inspectLane,
             onRefreshMissionRoi = viewModel::refreshMissionRoi,
-            onSendMessage = viewModel::sendMessage,
-            onQueueMessage = viewModel::queueMessage,
+            onDraftChange = viewModel::updateDraft,
+            onDiscardDrafts = viewModel::discardDrafts,
+            onSendNewMission = viewModel::sendNewMission,
+            onQueueNewMission = viewModel::queueNewMission,
             onConnectHost = viewModel::connectHost,
             onEditOutboxEntry = viewModel::editOutboxEntry,
             onCancelOutboxEntry = viewModel::cancelOutboxEntry,
@@ -133,25 +138,22 @@ fun PlanPrScreen(
     val scope = rememberCoroutineScope()
     var filter by rememberSaveable { mutableStateOf(PlanPrFilter.All) }
 
-    var showAdoptDialog by rememberSaveable { mutableStateOf(false) }
-    var adoptNodeId by rememberSaveable { mutableStateOf("") }
-    var adoptAgentId by rememberSaveable { mutableStateOf("") }
-    val laneInspections = remember { mutableStateMapOf<String, LaneInspectionRecord>() }
+    // What a dialog or a selection points at belongs to one host; the typed texts are in the draft store.
+    val hostId = state.composerEnvironmentId
+    var showAdoptDialog by rememberSaveable(hostId) { mutableStateOf(false) }
+    val laneInspections = remember(hostId) { mutableStateMapOf<String, LaneInspectionRecord>() }
+    var reviseTarget by remember(hostId) { mutableStateOf<DesignGateRecord?>(null) }
+    var waiveTarget by remember(hostId) { mutableStateOf<DesignGateRecord?>(null) }
+    var selectedMissionId by rememberSaveable(hostId) { mutableStateOf<String?>(null) }
+    var lastSubmittedTarget by rememberSaveable(hostId) { mutableStateOf<String?>(null) }
+    var editingOutboxItem by remember(hostId) { mutableStateOf<PendingOutboxItem?>(null) }
+    var cancellingOutboxItem by remember(hostId) { mutableStateOf<PendingOutboxItem?>(null) }
 
-    var reviseTarget by remember { mutableStateOf<DesignGateRecord?>(null) }
-    var reviseFeedback by rememberSaveable { mutableStateOf("") }
-    var waiveTarget by remember { mutableStateOf<DesignGateRecord?>(null) }
-    var waiveReason by rememberSaveable { mutableStateOf("") }
-
-    var selectedMissionId by rememberSaveable { mutableStateOf<String?>(null) }
-    var manualThreadId by rememberSaveable { mutableStateOf("") }
-    var missionTitleInput by rememberSaveable { mutableStateOf("") }
-    var missionPromptInput by rememberSaveable { mutableStateOf("") }
-    var lastSubmittedTarget by rememberSaveable { mutableStateOf<String?>(null) }
-
-    var editingOutboxItem by remember { mutableStateOf<PendingOutboxItem?>(null) }
-    var editOutboxBody by rememberSaveable { mutableStateOf("") }
-    var cancellingOutboxItem by remember { mutableStateOf<PendingOutboxItem?>(null) }
+    val adoptNode = state.composerDraft(DraftKeys.ADOPT_NODE)
+    val adoptAgent = state.composerDraft(DraftKeys.ADOPT_AGENT)
+    val manualThread = state.composerDraft(DraftKeys.NEW_MISSION_THREAD)
+    val missionTitle = state.composerDraft(DraftKeys.NEW_MISSION_TITLE)
+    val missionPrompt = state.composerDraft(DraftKeys.NEW_MISSION_PROMPT)
 
     val missionsById = remember(state.missions) { state.missions.associateBy { it.id } }
     val prCiChecks = remember(state.needsYouItems) {
@@ -159,7 +161,7 @@ fun PlanPrScreen(
     }
     val retiredHosts = remember(state.pairedHosts) { state.pairedHosts.filter { it.hasRetiredIntents } }
     val selectedMission = state.missions.firstOrNull { it.id == selectedMissionId } ?: state.missions.firstOrNull()
-    val resolvedNewMissionThreadId = selectedMission?.rootThreadId ?: manualThreadId.trim()
+    val resolvedNewMissionThreadId = selectedMission?.rootThreadId ?: manualThread.text.trim()
 
     val showPlanPr = filter == PlanPrFilter.All || filter == PlanPrFilter.PlanPr
     val showNewMission = filter == PlanPrFilter.All || filter == PlanPrFilter.NewMission
@@ -348,8 +350,6 @@ fun PlanPrScreen(
                     }
                     OutlinedButton(
                         onClick = {
-                            adoptNodeId = ""
-                            adoptAgentId = ""
                             showAdoptDialog = true
                         },
                         enabled = !state.isEnvironmentDisconnected,
@@ -435,11 +435,9 @@ fun PlanPrScreen(
                             actions.onApproveDesign(gate.nodeId, structuralRev, artifactRev, digest)
                         },
                         onRequestRevise = {
-                            reviseFeedback = ""
                             reviseTarget = gate
                         },
                         onRequestWaive = {
-                            waiveReason = ""
                             waiveTarget = gate
                         }
                     )
@@ -548,8 +546,8 @@ fun PlanPrScreen(
                                 modifier = Modifier.testTag("plan_pr.new_mission.missions_empty")
                             )
                             OutlinedTextField(
-                                value = manualThreadId,
-                                onValueChange = { manualThreadId = it },
+                                value = manualThread.text,
+                                onValueChange = { actions.onDraftChange(manualThread.token, it) },
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .testTag("plan_pr.new_mission.thread_input"),
@@ -583,8 +581,8 @@ fun PlanPrScreen(
                         }
 
                         OutlinedTextField(
-                            value = missionTitleInput,
-                            onValueChange = { missionTitleInput = it },
+                            value = missionTitle.text,
+                            onValueChange = { actions.onDraftChange(missionTitle.token, it) },
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .testTag("plan_pr.new_mission.title_input"),
@@ -595,8 +593,8 @@ fun PlanPrScreen(
                         )
 
                         OutlinedTextField(
-                            value = missionPromptInput,
-                            onValueChange = { missionPromptInput = it },
+                            value = missionPrompt.text,
+                            onValueChange = { actions.onDraftChange(missionPrompt.token, it) },
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .testTag("plan_pr.new_mission.prompt_input"),
@@ -606,17 +604,7 @@ fun PlanPrScreen(
                             colors = planPrTextFieldColors()
                         )
 
-                        val formattedPayload = remember(missionTitleInput, missionPromptInput) {
-                            val title = missionTitleInput.trim()
-                            val prompt = missionPromptInput.trim()
-                            when {
-                                prompt.isEmpty() -> ""
-                                title.isEmpty() -> prompt
-                                else -> "$title: $prompt"
-                            }
-                        }
-                        val newMissionToken = state.composerDraft(resolvedNewMissionThreadId).token
-                        val canSubmit = resolvedNewMissionThreadId.isNotEmpty() && formattedPayload.isNotEmpty()
+                        val canSubmit = resolvedNewMissionThreadId.isNotEmpty() && missionPrompt.text.isNotBlank()
 
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -624,10 +612,8 @@ fun PlanPrScreen(
                         ) {
                             Button(
                                 onClick = {
-                                    if (actions.onSendMessage(newMissionToken, formattedPayload)) {
-                                        lastSubmittedTarget = newMissionToken.threadId
-                                        missionTitleInput = ""
-                                        missionPromptInput = ""
+                                    if (actions.onSendNewMission(resolvedNewMissionThreadId, missionTitle.token, missionPrompt.token)) {
+                                        lastSubmittedTarget = resolvedNewMissionThreadId
                                     }
                                 },
                                 enabled = canSubmit && !state.isEnvironmentDisconnected,
@@ -648,10 +634,8 @@ fun PlanPrScreen(
 
                             OutlinedButton(
                                 onClick = {
-                                    if (actions.onQueueMessage(newMissionToken, formattedPayload)) {
-                                        lastSubmittedTarget = newMissionToken.threadId
-                                        missionTitleInput = ""
-                                        missionPromptInput = ""
+                                    if (actions.onQueueNewMission(resolvedNewMissionThreadId, missionTitle.token, missionPrompt.token)) {
+                                        lastSubmittedTarget = resolvedNewMissionThreadId
                                     }
                                 },
                                 enabled = canSubmit,
@@ -815,7 +799,8 @@ fun PlanPrScreen(
                                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                             Button(
                                                 onClick = {
-                                                    editOutboxBody = item.body
+                                                    val edit = state.outboxEdit(item)
+                                                    if (edit.text.isBlank()) actions.onDraftChange(edit.token, item.body)
                                                     editingOutboxItem = item
                                                 },
                                                 enabled = item.refusedCode == null,
@@ -903,8 +888,8 @@ fun PlanPrScreen(
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedTextField(
-                        value = adoptNodeId,
-                        onValueChange = { adoptNodeId = it },
+                        value = adoptNode.text,
+                        onValueChange = { actions.onDraftChange(adoptNode.token, it) },
                         modifier = Modifier
                             .fillMaxWidth()
                             .testTag("plan_pr.adopt.node_input"),
@@ -914,8 +899,8 @@ fun PlanPrScreen(
                         colors = planPrTextFieldColors()
                     )
                     OutlinedTextField(
-                        value = adoptAgentId,
-                        onValueChange = { adoptAgentId = it },
+                        value = adoptAgent.text,
+                        onValueChange = { actions.onDraftChange(adoptAgent.token, it) },
                         modifier = Modifier
                             .fillMaxWidth()
                             .testTag("plan_pr.adopt.agent_input"),
@@ -934,10 +919,10 @@ fun PlanPrScreen(
             confirmButton = {
                 Button(
                     onClick = {
-                        actions.onAdoptAgent(adoptNodeId.trim(), adoptAgentId.trim())
+                        actions.onAdoptAgent(adoptNode.token, adoptAgent.token)
                         showAdoptDialog = false
                     },
-                    enabled = adoptNodeId.isNotBlank() && adoptAgentId.isNotBlank(),
+                    enabled = adoptNode.text.isNotBlank() && adoptAgent.text.isNotBlank(),
                     modifier = Modifier.testTag("plan_pr.adopt.submit"),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = AkortColors.Primary,
@@ -951,6 +936,7 @@ fun PlanPrScreen(
     }
 
     reviseTarget?.let { gate ->
+        val feedback = state.composerDraft(DraftKeys.reviseFeedback(gate.nodeId))
         val structuralRev = gate.nodeStructuralRevision
         val artifact = gate.artifact
         AlertDialog(
@@ -959,8 +945,8 @@ fun PlanPrScreen(
             title = { Text(stringResource(R.string.inbox_gate_revise_dialog_title), color = AkortColors.Ink) },
             text = {
                 OutlinedTextField(
-                    value = reviseFeedback,
-                    onValueChange = { reviseFeedback = it },
+                    value = feedback.text,
+                    onValueChange = { actions.onDraftChange(feedback.token, it) },
                     modifier = Modifier
                         .fillMaxWidth()
                         .testTag("plan_pr.gate.revise_input"),
@@ -978,11 +964,11 @@ fun PlanPrScreen(
                 Button(
                     onClick = {
                         if (structuralRev != null && artifact != null) {
-                            actions.onReviseDesign(gate.nodeId, structuralRev, artifact.revision, reviseFeedback.trim())
+                            actions.onReviseDesign(gate.nodeId, structuralRev, artifact.revision, feedback.token)
                         }
                         reviseTarget = null
                     },
-                    enabled = reviseFeedback.isNotBlank() && structuralRev != null && artifact != null,
+                    enabled = feedback.text.isNotBlank() && structuralRev != null && artifact != null,
                     modifier = Modifier.testTag("plan_pr.gate.revise_confirm"),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = AkortColors.Primary,
@@ -996,6 +982,7 @@ fun PlanPrScreen(
     }
 
     waiveTarget?.let { gate ->
+        val reason = state.composerDraft(DraftKeys.waiveReason(gate.nodeId))
         val structuralRev = gate.nodeStructuralRevision
         AlertDialog(
             onDismissRequest = { waiveTarget = null },
@@ -1003,8 +990,8 @@ fun PlanPrScreen(
             title = { Text(stringResource(R.string.inbox_gate_waive_dialog_title), color = AkortColors.Ink) },
             text = {
                 OutlinedTextField(
-                    value = waiveReason,
-                    onValueChange = { waiveReason = it },
+                    value = reason.text,
+                    onValueChange = { actions.onDraftChange(reason.token, it) },
                     modifier = Modifier
                         .fillMaxWidth()
                         .testTag("plan_pr.gate.waive_input"),
@@ -1022,11 +1009,11 @@ fun PlanPrScreen(
                 Button(
                     onClick = {
                         if (structuralRev != null) {
-                            actions.onWaiveDesignGate(gate.nodeId, structuralRev, waiveReason.trim())
+                            actions.onWaiveDesignGate(gate.nodeId, structuralRev, reason.token)
                         }
                         waiveTarget = null
                     },
-                    enabled = waiveReason.isNotBlank() && structuralRev != null,
+                    enabled = reason.text.isNotBlank() && structuralRev != null,
                     modifier = Modifier.testTag("plan_pr.gate.waive_confirm"),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = AkortColors.Danger,
@@ -1075,14 +1062,19 @@ fun PlanPrScreen(
     }
 
     editingOutboxItem?.let { item ->
+        val editedBody = state.outboxEdit(item)
+        val closeEditor = {
+            actions.onDiscardDrafts(listOf(editedBody.token))
+            editingOutboxItem = null
+        }
         AlertDialog(
-            onDismissRequest = { editingOutboxItem = null },
+            onDismissRequest = closeEditor,
             containerColor = AkortColors.Palette,
             title = { Text(stringResource(R.string.inbox_outbox_edit_dialog_title), color = AkortColors.Ink) },
             text = {
                 OutlinedTextField(
-                    value = editOutboxBody,
-                    onValueChange = { editOutboxBody = it },
+                    value = editedBody.text,
+                    onValueChange = { actions.onDraftChange(editedBody.token, it) },
                     modifier = Modifier
                         .fillMaxWidth()
                         .testTag("plan_pr.outbox.edit_input"),
@@ -1091,17 +1083,17 @@ fun PlanPrScreen(
                 )
             },
             dismissButton = {
-                TextButton(onClick = { editingOutboxItem = null }) {
+                TextButton(onClick = closeEditor) {
                     Text(stringResource(R.string.common_cancel), color = AkortColors.Muted)
                 }
             },
             confirmButton = {
                 Button(
                     onClick = {
-                        actions.onEditOutboxEntry(item.clientRequestId, editOutboxBody.trim())
+                        actions.onEditOutboxEntry(item.clientRequestId, editedBody.token)
                         editingOutboxItem = null
                     },
-                    enabled = editOutboxBody.isNotBlank(),
+                    enabled = editedBody.text.isNotBlank(),
                     modifier = Modifier.testTag("plan_pr.outbox.edit_save"),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = AkortColors.Primary,

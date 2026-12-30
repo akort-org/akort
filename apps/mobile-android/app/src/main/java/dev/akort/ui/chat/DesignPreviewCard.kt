@@ -30,9 +30,11 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import dev.akort.R
+import dev.akort.bridge.ComposerDraft
 import dev.akort.bridge.DesignArtifactSource
 import dev.akort.bridge.DesignGateRecord
 import dev.akort.bridge.DesignGateState
+import dev.akort.bridge.DraftToken
 import dev.akort.theme.AkortColors
 import dev.akort.theme.AkortDimens
 
@@ -40,9 +42,12 @@ import dev.akort.theme.AkortDimens
 fun DesignPreviewCard(
     gate: DesignGateRecord,
     isOffline: Boolean,
+    feedback: ComposerDraft,
+    waiveReason: ComposerDraft,
+    onDraftChange: (DraftToken, String) -> Unit,
     onApprove: ((nodeId: String, reviewedStructuralRevision: Long, artifactRevision: Long, contentDigest: String) -> Unit)? = null,
-    onRevise: ((nodeId: String, reviewedStructuralRevision: Long, artifactRevision: Long, feedback: String) -> Unit)? = null,
-    onWaive: ((nodeId: String, reviewedStructuralRevision: Long, reason: String) -> Unit)? = null,
+    onRevise: ((nodeId: String, reviewedStructuralRevision: Long, artifactRevision: Long, feedback: DraftToken) -> Unit)? = null,
+    onWaive: ((nodeId: String, reviewedStructuralRevision: Long, reason: DraftToken) -> Unit)? = null,
     onRefresh: ((nodeId: String) -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
@@ -55,8 +60,6 @@ fun DesignPreviewCard(
 
     var revising by rememberSaveable(gate.nodeId) { mutableStateOf(false) }
     var waiving by rememberSaveable(gate.nodeId) { mutableStateOf(false) }
-    var feedback by rememberSaveable(gate.nodeId) { mutableStateOf("") }
-    var waiveReason by rememberSaveable(gate.nodeId) { mutableStateOf("") }
 
     Surface(
         modifier = modifier
@@ -209,8 +212,8 @@ fun DesignPreviewCard(
 
             if (revising && onRevise != null) {
                 OutlinedTextField(
-                    value = feedback,
-                    onValueChange = { feedback = it },
+                    value = feedback.text,
+                    onValueChange = { onDraftChange(feedback.token, it) },
                     modifier = Modifier
                         .fillMaxWidth()
                         .testTag("design.preview.revise.input.${gate.nodeId}"),
@@ -228,14 +231,12 @@ fun DesignPreviewCard(
                 Button(
                     onClick = {
                         val revise = onRevise
-                        val trimmed = feedback.trim()
-                        if (artifact != null && structuralRevision != null && trimmed.isNotEmpty()) {
-                            revise(gate.nodeId, structuralRevision, artifact.revision, trimmed)
+                        if (artifact != null && structuralRevision != null) {
+                            revise(gate.nodeId, structuralRevision, artifact.revision, feedback.token)
                             revising = false
-                            feedback = ""
                         }
                     },
-                    enabled = canRevise && feedback.trim().isNotEmpty(),
+                    enabled = canRevise && feedback.text.isNotBlank(),
                     modifier = Modifier
                         .heightIn(min = AkortDimens.MinTarget)
                         .testTag("design.preview.revise.submit.${gate.nodeId}"),
@@ -251,8 +252,8 @@ fun DesignPreviewCard(
 
             if (waiving && onWaive != null) {
                 OutlinedTextField(
-                    value = waiveReason,
-                    onValueChange = { waiveReason = it },
+                    value = waiveReason.text,
+                    onValueChange = { onDraftChange(waiveReason.token, it) },
                     modifier = Modifier
                         .fillMaxWidth()
                         .testTag("design.preview.waive.input.${gate.nodeId}"),
@@ -270,14 +271,12 @@ fun DesignPreviewCard(
                 Button(
                     onClick = {
                         val waive = onWaive
-                        val trimmed = waiveReason.trim()
-                        if (structuralRevision != null && trimmed.isNotEmpty()) {
-                            waive(gate.nodeId, structuralRevision, trimmed)
+                        if (structuralRevision != null) {
+                            waive(gate.nodeId, structuralRevision, waiveReason.token)
                             waiving = false
-                            waiveReason = ""
                         }
                     },
-                    enabled = canWaive && waiveReason.trim().isNotEmpty(),
+                    enabled = canWaive && waiveReason.text.isNotBlank(),
                     modifier = Modifier
                         .heightIn(min = AkortDimens.MinTarget)
                         .testTag("design.preview.waive.submit.${gate.nodeId}"),

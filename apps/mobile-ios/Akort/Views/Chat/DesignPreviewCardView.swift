@@ -9,9 +9,7 @@ public struct DesignPreviewCardView: View {
     public let gate: DesignGateRecord
 
     @State private var isReviseComposerOpen: Bool = false
-    @State private var revisionFeedback: String = ""
     @State private var isWaiveComposerOpen: Bool = false
-    @State private var waiveReason: String = ""
     @State private var isSubmitting: Bool = false
     @State private var decisionError: String?
     @State private var previewState: InertArtifactLoadState = .idle
@@ -204,10 +202,11 @@ public struct DesignPreviewCardView: View {
             }
 
             if isReviseComposerOpen {
+                let feedback = store.composerDraft(DraftKeys.reviseFeedback(gate.nodeId))
                 VStack(alignment: .leading, spacing: 8) {
                     TextField(
                         String(localized: "chat.design.feedback_placeholder", table: "Chat"),
-                        text: $revisionFeedback,
+                        text: store.draftBinding(feedback.token),
                         axis: .vertical
                     )
                     .font(AkortTypography.editable)
@@ -223,7 +222,7 @@ public struct DesignPreviewCardView: View {
 
                     HStack(spacing: 8) {
                         Button {
-                            Task { await submitRevision() }
+                            Task { await submitRevision(feedback.token) }
                         } label: {
                             Text(String(localized: "chat.design.action.submit_revision", table: "Chat"))
                                 .font(AkortTypography.sectionTitle)
@@ -232,7 +231,7 @@ public struct DesignPreviewCardView: View {
                                 .frame(minHeight: AkortMetrics.minHitTarget)
                                 .background(AkortColor.primary, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                         }
-                        .disabled(!canApproveOrRevise || revisionFeedback.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .disabled(!canApproveOrRevise || feedback.isBlank)
                         .accessibilityIdentifier("design.preview.feedback.submit")
 
                         Button("common.cancel") {
@@ -246,10 +245,11 @@ public struct DesignPreviewCardView: View {
             }
 
             if isWaiveComposerOpen {
+                let reason = store.composerDraft(DraftKeys.waiveReason(gate.nodeId))
                 VStack(alignment: .leading, spacing: 8) {
                     TextField(
                         String(localized: "chat.design.waive_placeholder", table: "Chat"),
-                        text: $waiveReason,
+                        text: store.draftBinding(reason.token),
                         axis: .vertical
                     )
                     .font(AkortTypography.editable)
@@ -265,7 +265,7 @@ public struct DesignPreviewCardView: View {
 
                     HStack(spacing: 8) {
                         Button {
-                            Task { await submitWaive() }
+                            Task { await submitWaive(reason.token) }
                         } label: {
                             Text(String(localized: "chat.design.action.submit_waive", table: "Chat"))
                                 .font(AkortTypography.sectionTitle)
@@ -274,7 +274,7 @@ public struct DesignPreviewCardView: View {
                                 .frame(minHeight: AkortMetrics.minHitTarget)
                                 .background(AkortColor.primary, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                         }
-                        .disabled(!canMutate || waiveReason.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .disabled(!canMutate || reason.isBlank)
                         .accessibilityIdentifier("design.preview.waive.submit")
 
                         Button("common.cancel") {
@@ -502,44 +502,40 @@ public struct DesignPreviewCardView: View {
         await reconcileDecisionOutcome()
     }
 
-    private func submitRevision() async {
-        let trimmed = revisionFeedback.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty,
-              let structuralRev = gate.nodeStructuralRevision,
+    private func submitRevision(_ feedback: DraftToken) async {
+        guard let structuralRev = gate.nodeStructuralRevision,
               let artifact = gate.artifact else { return }
+        let nodeId = gate.nodeId
         isSubmitting = true
         decisionError = nil
         defer { isSubmitting = false }
-        await store.reviseDesign(
-            nodeId: gate.nodeId,
-            reviewedStructuralRevision: structuralRev,
-            artifactRevision: artifact.revision,
-            feedback: trimmed
-        )
+        let isAccepted = await store.submitDrafts([feedback]) { [store] texts in
+            await store.reviseDesign(
+                nodeId: nodeId,
+                reviewedStructuralRevision: structuralRev,
+                artifactRevision: artifact.revision,
+                feedback: texts[0]
+            )
+        }.value
         await reconcileDecisionOutcome()
-        if decisionError == nil {
-            revisionFeedback = ""
-            isReviseComposerOpen = false
-        }
+        if isAccepted { isReviseComposerOpen = false }
     }
 
-    private func submitWaive() async {
-        let trimmed = waiveReason.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty,
-              let structuralRev = gate.nodeStructuralRevision else { return }
+    private func submitWaive(_ reason: DraftToken) async {
+        guard let structuralRev = gate.nodeStructuralRevision else { return }
+        let nodeId = gate.nodeId
         isSubmitting = true
         decisionError = nil
         defer { isSubmitting = false }
-        await store.waiveDesignGate(
-            nodeId: gate.nodeId,
-            reviewedStructuralRevision: structuralRev,
-            reason: trimmed
-        )
+        let isAccepted = await store.submitDrafts([reason]) { [store] texts in
+            await store.waiveDesignGate(
+                nodeId: nodeId,
+                reviewedStructuralRevision: structuralRev,
+                reason: texts[0]
+            )
+        }.value
         await reconcileDecisionOutcome()
-        if decisionError == nil {
-            waiveReason = ""
-            isWaiveComposerOpen = false
-        }
+        if isAccepted { isWaiveComposerOpen = false }
     }
 
     private func reconcileDecisionOutcome() async {

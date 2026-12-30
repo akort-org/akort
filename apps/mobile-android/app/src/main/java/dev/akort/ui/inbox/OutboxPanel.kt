@@ -40,9 +40,8 @@ fun OutboxPanel(
     state: AkortUiState,
     actions: InboxActions
 ) {
-    var editingItem by remember { mutableStateOf<PendingOutboxItem?>(null) }
-    var editBody by remember { mutableStateOf("") }
-    var cancellingItem by remember { mutableStateOf<PendingOutboxItem?>(null) }
+    var editingItem by remember(state.composerEnvironmentId) { mutableStateOf<PendingOutboxItem?>(null) }
+    var cancellingItem by remember(state.composerEnvironmentId) { mutableStateOf<PendingOutboxItem?>(null) }
     val retiredHosts = state.pairedHosts.filter { it.hasRetiredIntents }
 
     Surface(
@@ -163,7 +162,8 @@ fun OutboxPanel(
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 Button(
                                     onClick = {
-                                        editBody = item.body
+                                        val edit = state.outboxEdit(item)
+                                        if (edit.text.isBlank()) actions.onDraftChange(edit.token, item.body)
                                         editingItem = item
                                     },
                                     enabled = item.refusedCode == null,
@@ -243,8 +243,13 @@ fun OutboxPanel(
     }
 
     editingItem?.let { item ->
+        val editedBody = state.outboxEdit(item)
+        val closeEditor = {
+            actions.onDiscardDrafts(listOf(editedBody.token))
+            editingItem = null
+        }
         AlertDialog(
-            onDismissRequest = { editingItem = null },
+            onDismissRequest = closeEditor,
             containerColor = AkortColors.Palette,
             title = {
                 Text(
@@ -254,8 +259,8 @@ fun OutboxPanel(
             },
             text = {
                 OutlinedTextField(
-                    value = editBody,
-                    onValueChange = { editBody = it },
+                    value = editedBody.text,
+                    onValueChange = { actions.onDraftChange(editedBody.token, it) },
                     modifier = Modifier
                         .fillMaxWidth()
                         .testTag("inbox.outbox.edit_input"),
@@ -271,17 +276,17 @@ fun OutboxPanel(
                 )
             },
             dismissButton = {
-                TextButton(onClick = { editingItem = null }) {
+                TextButton(onClick = closeEditor) {
                     Text(stringResource(R.string.common_cancel), color = AkortColors.Muted)
                 }
             },
             confirmButton = {
                 Button(
                     onClick = {
-                        actions.onEditOutboxEntry(item.clientRequestId, editBody.trim())
+                        actions.onEditOutboxEntry(item.clientRequestId, editedBody.token)
                         editingItem = null
                     },
-                    enabled = editBody.isNotBlank(),
+                    enabled = editedBody.text.isNotBlank(),
                     modifier = Modifier.testTag("inbox.outbox.edit_save"),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = AkortColors.Primary,

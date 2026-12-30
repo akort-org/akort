@@ -52,6 +52,7 @@ import dev.akort.bridge.ApprovalDecision
 import dev.akort.bridge.DesignArtifactSource
 import dev.akort.bridge.DesignGateRecord
 import dev.akort.bridge.DesignGateState
+import dev.akort.bridge.DraftKeys
 import dev.akort.bridge.NeedsYouItem
 import dev.akort.bridge.NeedsYouKind
 import dev.akort.bridge.ThreadReadGranteeKind
@@ -84,18 +85,17 @@ fun InboxScreen(
     actions: InboxActions = InboxActions()
 ) {
     var filter by rememberSaveable { mutableStateOf(InboxFilter.All) }
-    val selectedOptionByRequest = remember { mutableStateMapOf<String, String>() }
-    val customReplyByRequest = remember { mutableStateMapOf<String, String>() }
+    // What a dialog or a selection points at belongs to one host; the typed texts are in the draft store.
+    val hostId = state.composerEnvironmentId
+    val selectedOptionByRequest = remember(hostId) { mutableStateMapOf<String, String>() }
     var copiedRequestId by rememberSaveable { mutableStateOf<String?>(null) }
     val clipboard = LocalClipboardManager.current
-    var reviseTarget by remember { mutableStateOf<DesignGateRecord?>(null) }
-    var reviseFeedback by remember { mutableStateOf("") }
-    var waiveTarget by remember { mutableStateOf<DesignGateRecord?>(null) }
-    var waiveReason by remember { mutableStateOf("") }
-    var showGrantDialog by remember { mutableStateOf(false) }
-    var grantThreadId by remember { mutableStateOf("") }
-    var grantGranteeId by remember { mutableStateOf("") }
-    var grantKind by remember { mutableStateOf(ThreadReadGranteeKind.Agent) }
+    var reviseTarget by remember(hostId) { mutableStateOf<DesignGateRecord?>(null) }
+    var waiveTarget by remember(hostId) { mutableStateOf<DesignGateRecord?>(null) }
+    var showGrantDialog by remember(hostId) { mutableStateOf(false) }
+    val grantThread = state.composerDraft(DraftKeys.GRANT_THREAD)
+    val grantGrantee = state.composerDraft(DraftKeys.GRANT_GRANTEE)
+    var grantKind by remember(hostId) { mutableStateOf(ThreadReadGranteeKind.Agent) }
 
     val sorted = state.needsYouItems.sortedWith(
         compareByDescending<NeedsYouItem> { it.isBlocking }.thenBy { it.requestId }
@@ -181,17 +181,11 @@ fun InboxScreen(
         itemsIndexed(filtered, key = { _, item -> "needsyou-${item.requestId}" }) { index, item ->
             val selectedOpt = selectedOptionByRequest[item.requestId]
             val acceptsCustomReply = item.kind != NeedsYouKind.ActionPrompt
-            val customReply = if (acceptsCustomReply) customReplyByRequest[item.requestId].orEmpty() else ""
-            val resolvedOptionKey = if (customReply.trim().isNotEmpty()) {
-                null
-            } else {
-                item.options.firstOrNull { it.id == selectedOpt }?.id
-            }
-            val resolvedAnswer = customReply.trim().ifEmpty {
-                item.options.firstOrNull { it.id == resolvedOptionKey }?.label.orEmpty()
-            }
+            val reply = state.composerDraft(DraftKeys.reply(item.requestId))
+            val hasReply = acceptsCustomReply && reply.text.isNotBlank()
+            val chosenOption = item.options.firstOrNull { it.id == selectedOpt }
             val isPrimaryHost = index == 0 && item.desktopOutcome == null
-            val sendEnabled = resolvedAnswer.isNotEmpty() && !state.isEnvironmentDisconnected
+            val sendEnabled = (hasReply || chosenOption != null) && !state.isEnvironmentDisconnected
             val modelDetail = item.modelApproval
             val browserDetail = item.browserOrigin
 
@@ -358,9 +352,9 @@ fun InboxScreen(
 
                         if (acceptsCustomReply) {
                             OutlinedTextField(
-                                value = customReply,
+                                value = reply.text,
                                 onValueChange = { value ->
-                                    customReplyByRequest[item.requestId] = value
+                                    actions.onDraftChange(reply.token, value)
                                     if (value.isNotEmpty()) selectedOptionByRequest.remove(item.requestId)
                                 },
                                 modifier = Modifier.fillMaxWidth(),
@@ -378,7 +372,13 @@ fun InboxScreen(
                         }
 
                         Button(
-                            onClick = { onSubmitAnswer(item.requestId, resolvedAnswer, resolvedOptionKey) },
+                            onClick = {
+                                if (hasReply) {
+                                    actions.onSubmitReply(item.requestId, reply.token)
+                                } else if (chosenOption != null) {
+                                    onSubmitAnswer(item.requestId, chosenOption.label, chosenOption.id)
+                                }
+                            },
                             enabled = sendEnabled,
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -669,7 +669,6 @@ fun InboxScreen(
                             if (artifact != null) {
                                 Button(
                                     onClick = {
-                                        reviseFeedback = ""
                                         reviseTarget = gate
                                     },
                                     enabled = gateControlsEnabled,
@@ -687,7 +686,6 @@ fun InboxScreen(
                             if (gate.state != DesignGateState.Waived) {
                                 Button(
                                     onClick = {
-                                        waiveReason = ""
                                         waiveTarget = gate
                                     },
                                     enabled = gateControlsEnabled,
@@ -725,8 +723,6 @@ fun InboxScreen(
                         ) { Text(stringResource(R.string.inbox_grant_refresh)) }
                         Button(
                             onClick = {
-                                grantThreadId = ""
-                                grantGranteeId = ""
                                 grantKind = ThreadReadGranteeKind.Agent
                                 showGrantDialog = true
                             },
@@ -868,6 +864,7 @@ fun InboxScreen(
     }
 
     reviseTarget?.let { gate ->
+        val feedback = state.composerDraft(DraftKeys.reviseFeedback(gate.nodeId))
         val artifact = gate.artifact
         val structuralRev = gate.nodeStructuralRevision
         if (artifact != null && structuralRev != null) {
@@ -877,8 +874,8 @@ fun InboxScreen(
                 title = { Text(stringResource(R.string.inbox_gate_revise_dialog_title), color = AkortColors.Ink) },
                 text = {
                     OutlinedTextField(
-                        value = reviseFeedback,
-                        onValueChange = { reviseFeedback = it },
+                        value = feedback.text,
+                        onValueChange = { actions.onDraftChange(feedback.token, it) },
                         modifier = Modifier
                             .fillMaxWidth()
                             .testTag("inbox.design_gate.revise_input"),
@@ -901,10 +898,10 @@ fun InboxScreen(
                 confirmButton = {
                     Button(
                         onClick = {
-                            actions.onReviseDesign(gate.nodeId, structuralRev, artifact.revision, reviseFeedback.trim())
+                            actions.onReviseDesign(gate.nodeId, structuralRev, artifact.revision, feedback.token)
                             reviseTarget = null
                         },
-                        enabled = !state.isEnvironmentDisconnected && reviseFeedback.isNotBlank(),
+                        enabled = !state.isEnvironmentDisconnected && feedback.text.isNotBlank(),
                         modifier = Modifier.testTag("inbox.design_gate.revise_submit"),
                         colors = ButtonDefaults.buttonColors(containerColor = AkortColors.Primary, contentColor = AkortColors.OnPrimary)
                     ) { Text(stringResource(R.string.common_save)) }
@@ -914,6 +911,7 @@ fun InboxScreen(
     }
 
     waiveTarget?.let { gate ->
+        val reason = state.composerDraft(DraftKeys.waiveReason(gate.nodeId))
         val structuralRev = gate.nodeStructuralRevision
         if (structuralRev != null) {
             AlertDialog(
@@ -922,8 +920,8 @@ fun InboxScreen(
                 title = { Text(stringResource(R.string.inbox_gate_waive_dialog_title), color = AkortColors.Ink) },
                 text = {
                     OutlinedTextField(
-                        value = waiveReason,
-                        onValueChange = { waiveReason = it },
+                        value = reason.text,
+                        onValueChange = { actions.onDraftChange(reason.token, it) },
                         modifier = Modifier
                             .fillMaxWidth()
                             .testTag("inbox.design_gate.waive_input"),
@@ -946,10 +944,10 @@ fun InboxScreen(
                 confirmButton = {
                     Button(
                         onClick = {
-                            actions.onWaiveDesignGate(gate.nodeId, structuralRev, waiveReason.trim())
+                            actions.onWaiveDesignGate(gate.nodeId, structuralRev, reason.token)
                             waiveTarget = null
                         },
-                        enabled = !state.isEnvironmentDisconnected && waiveReason.isNotBlank(),
+                        enabled = !state.isEnvironmentDisconnected && reason.text.isNotBlank(),
                         modifier = Modifier.testTag("inbox.design_gate.waive_submit"),
                         colors = ButtonDefaults.buttonColors(containerColor = AkortColors.Primary, contentColor = AkortColors.OnPrimary)
                     ) { Text(stringResource(R.string.common_save)) }
@@ -966,8 +964,8 @@ fun InboxScreen(
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     OutlinedTextField(
-                        value = grantThreadId,
-                        onValueChange = { grantThreadId = it },
+                        value = grantThread.text,
+                        onValueChange = { actions.onDraftChange(grantThread.token, it) },
                         singleLine = true,
                         modifier = Modifier
                             .fillMaxWidth()
@@ -983,8 +981,8 @@ fun InboxScreen(
                         )
                     )
                     OutlinedTextField(
-                        value = grantGranteeId,
-                        onValueChange = { grantGranteeId = it },
+                        value = grantGrantee.text,
+                        onValueChange = { actions.onDraftChange(grantGrantee.token, it) },
                         singleLine = true,
                         modifier = Modifier
                             .fillMaxWidth()
@@ -1031,10 +1029,10 @@ fun InboxScreen(
             confirmButton = {
                 Button(
                     onClick = {
-                        actions.onCreateThreadReadGrant(grantThreadId.trim(), grantGranteeId.trim(), grantKind)
+                        actions.onCreateTypedThreadReadGrant(grantThread.token, grantGrantee.token, grantKind)
                         showGrantDialog = false
                     },
-                    enabled = !state.isEnvironmentDisconnected && grantThreadId.isNotBlank() && grantGranteeId.isNotBlank(),
+                    enabled = !state.isEnvironmentDisconnected && grantThread.text.isNotBlank() && grantGrantee.text.isNotBlank(),
                     modifier = Modifier.testTag("inbox.grant.create_submit"),
                     colors = ButtonDefaults.buttonColors(containerColor = AkortColors.Primary, contentColor = AkortColors.OnPrimary)
                 ) { Text(stringResource(R.string.inbox_grant_create_submit)) }

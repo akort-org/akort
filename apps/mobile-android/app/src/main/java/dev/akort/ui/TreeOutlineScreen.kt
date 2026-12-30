@@ -49,6 +49,8 @@ import dev.akort.R
 import dev.akort.bridge.AkortUiState
 import dev.akort.bridge.ContextPolicy
 import dev.akort.bridge.DesignGateState
+import dev.akort.bridge.DraftKeys
+import dev.akort.bridge.DraftToken
 import dev.akort.bridge.LaneInspectionRecord
 import dev.akort.bridge.TreeNodeRow
 import dev.akort.theme.AgentStateBadge
@@ -63,14 +65,15 @@ import kotlinx.coroutines.launch
 fun TreeOutlineScreen(
     state: AkortUiState,
     onOpenThread: () -> Unit,
+    onDraftChange: (DraftToken, String) -> Unit,
     onOpenNodeThread: ((TreeNodeRow) -> Unit)? = null,
     onInspectLane: (suspend (nodeId: String) -> LaneInspectionRecord?)? = null,
     onAdoptAgent: ((nodeId: String, agentId: String) -> Unit)? = null,
     onRestartAgent: ((agentId: String, contextPolicy: ContextPolicy) -> Unit)? = null,
     onFailbackAgent: ((agentId: String, pinGeneration: Long) -> Unit)? = null,
     onApproveDesign: ((nodeId: String, reviewedStructuralRevision: Long, artifactRevision: Long, contentDigest: String) -> Unit)? = null,
-    onReviseDesign: ((nodeId: String, reviewedStructuralRevision: Long, artifactRevision: Long, feedback: String) -> Unit)? = null,
-    onWaiveDesignGate: ((nodeId: String, reviewedStructuralRevision: Long, reason: String) -> Unit)? = null,
+    onReviseDesign: ((nodeId: String, reviewedStructuralRevision: Long, artifactRevision: Long, feedback: DraftToken) -> Unit)? = null,
+    onWaiveDesignGate: ((nodeId: String, reviewedStructuralRevision: Long, reason: DraftToken) -> Unit)? = null,
     onOpenMissionTree: ((missionId: String) -> Unit)? = null,
     onStopAgent: ((agentId: String) -> Unit)? = null,
     onSteerAgent: ((agentId: String) -> Unit)? = null,
@@ -536,6 +539,9 @@ fun TreeOutlineScreen(
                         DesignPreviewCard(
                             gate = selectedGate,
                             isOffline = state.isEnvironmentDisconnected,
+                            feedback = state.composerDraft(DraftKeys.reviseFeedback(selectedGate.nodeId)),
+                            waiveReason = state.composerDraft(DraftKeys.waiveReason(selectedGate.nodeId)),
+                            onDraftChange = onDraftChange,
                             onApprove = onApproveDesign,
                             onRevise = onReviseDesign,
                             onWaive = onWaiveDesignGate

@@ -59,7 +59,6 @@ public struct InboxView: View {
     @State private var filter: InboxFilter = .all
     @State private var categoryFilter: InboxCategoryFilter = .all
     @State private var selectedOptionByRequest: [String: String] = [:]
-    @State private var customReplyByRequest: [String: String] = [:]
     @State private var copiedNoticeRequestId: String?
     @State private var recentDecisions: [RecentInboxDecision] = []
     @State private var editingModelPolicy: ModelPolicySheetSelection?
@@ -227,6 +226,7 @@ public struct InboxView: View {
                                 }
                             )
                         } else {
+                            let reply = store.composerDraft(DraftKeys.reply(item.requestId))
                             DecisionCardView(
                                 item: item,
                                 isPrimaryCtaHost: isPrimaryHost,
@@ -236,9 +236,9 @@ public struct InboxView: View {
                                     set: { selectedOptionByRequest[item.requestId] = $0 }
                                 ),
                                 customReply: Binding(
-                                    get: { customReplyByRequest[item.requestId] ?? "" },
+                                    get: { store.drafts[reply.token.slot].text },
                                     set: { newValue in
-                                        customReplyByRequest[item.requestId] = newValue
+                                        store.updateDraft(reply.token, text: newValue)
                                         if !newValue.isEmpty {
                                             selectedOptionByRequest[item.requestId] = nil
                                         }
@@ -249,12 +249,15 @@ public struct InboxView: View {
                                     copyUnsentReply(for: item)
                                 },
                                 onSend: { answer, optionKey in
+                                    let requestId = item.requestId
+                                    // Without an option the answer is the text the card shows.
+                                    let sending = optionKey == nil
+                                        ? store.submitDrafts([reply.token]) { texts in
+                                            await store.submitNeedsYouAnswerAsync(requestId: requestId, answer: texts[0])
+                                        }
+                                        : Task { await store.submitNeedsYouAnswerAsync(requestId: requestId, answer: answer, optionKey: optionKey) }
                                     Task {
-                                        await store.submitNeedsYouAnswerAsync(
-                                            requestId: item.requestId,
-                                            answer: answer,
-                                            optionKey: optionKey
-                                        )
+                                        _ = await sending.value
                                         if !store.needsYouItems.contains(where: { $0.requestId == item.requestId }) {
                                             recordRecentDecision(item: item, outcome: answer)
                                         }
@@ -316,20 +319,22 @@ public struct InboxView: View {
         }
         .background(AkortColor.bg)
         .navigationTitle("tab.needs_you")
+        .onChange(of: store.composerEnvironmentId) {
+            selectedOptionByRequest = [:]
+            editingModelPolicy = nil
+        }
         .sheet(item: $editingModelPolicy) { selection in
             ModelApprovalPolicyEditorSheet(
+                store: store,
                 initialPolicy: selection.policy,
-                onCancel: { editingModelPolicy = nil },
-                onSave: { updated in
-                    Task { await store.saveModelApprovalPolicy(updated) }
-                    editingModelPolicy = nil
-                }
+                onClose: { editingModelPolicy = nil }
             )
         }
     }
 
     private func copyUnsentReply(for item: NeedsYouItem) {
-        let unsent = customReplyByRequest[item.requestId] ?? item.desktopOutcome ?? item.title
+        let typed = store.composerDraft(DraftKeys.reply(item.requestId)).text
+        let unsent = typed.isEmpty ? (item.desktopOutcome ?? item.title) : typed
         #if canImport(UIKit)
         UIPasteboard.general.string = unsent
         #endif

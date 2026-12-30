@@ -43,12 +43,10 @@ final class ChatTests: XCTestCase {
         let store = AkortMobileStore(client: ShadowAkortMobileClient(mode: .shadow))
         await store.bootstrap()
         store.isEnvironmentDisconnected = true
-        store.updateDraft(store.composerDraft(threadId: "thread-unknown").token, text: "Nobody owns this")
-
         await store.queueMessageAsync(threadId: "thread-unknown", text: "Nobody owns this")
         XCTAssertTrue(store.pendingOutbox.isEmpty)
         XCTAssertNotNil(store.lastBridgeError)
-        XCTAssertEqual(store.draftsByThread["thread-unknown"], "Nobody owns this")
+        XCTAssertEqual(store.composerDraft("thread-unknown").text, "Nobody owns this")
     }
 
     func testTwoTapsOnOneDraftQueueItOnce() async throws {
@@ -56,53 +54,50 @@ final class ChatTests: XCTestCase {
         await store.bootstrap()
         store.isEnvironmentDisconnected = true
         let threadId = try XCTUnwrap(store.missions.first?.rootThreadId)
-        store.updateDraft(store.composerDraft(threadId: threadId).token, text: "Only once")
+        let shown = store.type("Only once", into: threadId)
 
-        let shown = store.composerDraft(threadId: threadId)
-        let claim = try XCTUnwrap(store.claimDraft(shown.token, text: shown.text))
-        XCTAssertEqual(store.draftsByThread[threadId], "")
-        XCTAssertNil(store.claimDraft(shown.token, text: shown.text))
+        let claim = try XCTUnwrap(store.claimDraft(shown.token))
+        XCTAssertEqual(store.composerDraft(threadId).text, "")
+        XCTAssertNil(store.claimDraft(shown.token))
 
         let isTaken = await store.queueDraft(claim)
         XCTAssertTrue(isTaken)
         XCTAssertEqual(store.pendingOutbox.map(\.clientRequestId), [claim.requestId])
-        XCTAssertNil(store.claimDraft(shown.token, text: shown.text), "a settled claim does not revive its token")
-        XCTAssertEqual(store.draftsByThread[threadId], "")
+        XCTAssertNil(store.claimDraft(shown.token), "a settled claim does not revive its token")
+        XCTAssertEqual(store.composerDraft(threadId).text, "")
     }
 
     func testADraftStaysWithTheHostItWasWrittenFor() async throws {
         let store = AkortMobileStore(client: ShadowAkortMobileClient(mode: .shadow))
         await store.bootstrap()
-        store.updateDraft(store.composerDraft(threadId: "thread-unknown").token, text: "For the studio")
-        let shown = store.composerDraft(threadId: "thread-unknown")
-        let claim = try XCTUnwrap(store.claimDraft(shown.token, text: shown.text))
+        let shown = store.type("For the studio", into: "thread-unknown")
+        let claim = try XCTUnwrap(store.claimDraft(shown.token))
 
         await store.selectHost(envId: "env-north")
         let isTaken = await store.queueDraft(claim)
         XCTAssertFalse(isTaken)
-        XCTAssertNil(store.draftsByThread["thread-unknown"])
+        XCTAssertEqual(store.composerDraft("thread-unknown").text, "")
 
         await store.selectHost(envId: "env-studio")
-        XCTAssertEqual(store.draftsByThread["thread-unknown"], "For the studio")
+        XCTAssertEqual(store.composerDraft("thread-unknown").text, "For the studio")
     }
 
     func testAStaleTokenIsRefusedAndLateTypingGoesToItsOwnHost() async throws {
         let store = AkortMobileStore(client: ShadowAkortMobileClient(mode: .shadow))
         await store.bootstrap()
         let threadId = try XCTUnwrap(store.missions.first?.rootThreadId)
-        store.updateDraft(store.composerDraft(threadId: threadId).token, text: "For the studio")
-        let studio = store.composerDraft(threadId: threadId)
+        let studio = store.type("For the studio", into: threadId)
 
         await store.selectHost(envId: "env-north")
-        XCTAssertNil(store.claimDraft(studio.token, text: studio.text))
+        XCTAssertNil(store.claimDraft(studio.token))
         XCTAssertNotNil(store.lastBridgeError)
-        XCTAssertNil(store.draftsByThread[threadId])
+        XCTAssertEqual(store.composerDraft(threadId).text, "")
         store.updateDraft(studio.token, text: "Typed for the studio")
-        XCTAssertNil(store.draftsByThread[threadId])
+        XCTAssertEqual(store.composerDraft(threadId).text, "")
 
         await store.selectHost(envId: "env-studio")
-        XCTAssertEqual(store.draftsByThread[threadId], "Typed for the studio")
-        XCTAssertNil(store.claimDraft(studio.token, text: studio.text))
+        XCTAssertEqual(store.composerDraft(threadId).text, "Typed for the studio")
+        XCTAssertNil(store.claimDraft(studio.token))
     }
 
     func testDraftsAreStoredInTheOrderOfTheTaps() async throws {
@@ -112,8 +107,7 @@ final class ChatTests: XCTestCase {
         let threadId = try XCTUnwrap(store.missions.first?.rootThreadId)
         var deliveries: [Task<Bool, Never>] = []
         for (thread, text) in [("thread-unknown", "refused"), (threadId, "first"), (threadId, "second"), (threadId, "third")] {
-            let token = store.composerDraft(threadId: thread).token
-            let claim = try XCTUnwrap(store.claimDraft(token, text: text))
+            let claim = try XCTUnwrap(store.claimDraft(store.type(text, into: thread).token))
             deliveries.append(store.startQueueing(claim))
         }
         var taken: [Bool] = []

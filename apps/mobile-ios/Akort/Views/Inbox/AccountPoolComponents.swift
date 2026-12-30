@@ -238,44 +238,45 @@ internal struct AccountSourcePoolCard: View {
 }
 
 internal struct AccountSourceEditorSheet: View {
+    @Bindable var store: AkortMobileStore
     let existing: AccountSourceRecord?
     let nextPriority: UInt32
-    let onCancel: () -> Void
-    let onSubmit: (AccountSourceInput) -> Void
+    let onClose: () -> Void
 
-    @State private var harnessKey: String
-    @State private var label: String
     @State private var kind: AccountSourceKind
     @State private var refreshOwner: AccountRefreshOwner
-    @State private var baseUrl: String
-    @State private var upstreamIdentity: String
     @State private var enabled: Bool
 
-    init(
-        existing: AccountSourceRecord?,
-        nextPriority: UInt32,
-        onCancel: @escaping () -> Void,
-        onSubmit: @escaping (AccountSourceInput) -> Void
-    ) {
+    init(store: AkortMobileStore, existing: AccountSourceRecord?, nextPriority: UInt32, onClose: @escaping () -> Void) {
+        self.store = store
         self.existing = existing
         self.nextPriority = nextPriority
-        self.onCancel = onCancel
-        self.onSubmit = onSubmit
-        _harnessKey = State(initialValue: existing?.harnessKey ?? "claude")
-        _label = State(initialValue: existing?.label ?? "")
+        self.onClose = onClose
         _kind = State(initialValue: existing?.kind ?? .cliProxy)
         _refreshOwner = State(initialValue: existing?.refreshOwner ?? .cliProxy)
-        _baseUrl = State(initialValue: existing?.baseUrl ?? "")
-        _upstreamIdentity = State(initialValue: existing?.upstreamIdentity ?? "")
         _enabled = State(initialValue: existing?.enabled ?? true)
     }
 
-    private var canSubmit: Bool {
-        !harnessKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            && !label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    private func draft(_ field: String) -> ComposerDraft {
+        store.composerDraft(DraftKeys.accountSource(existing?.id, field))
+    }
+
+    private func prefill() {
+        let fields = ["harness_key", "label", "base_url", "upstream_identity"].map(draft)
+        guard fields.allSatisfy(\.isBlank) else { return }
+        let initial = [existing?.harnessKey ?? "claude", existing?.label ?? "", existing?.baseUrl ?? "", existing?.upstreamIdentity ?? ""]
+        for (field, text) in zip(fields, initial) {
+            store.updateDraft(field.token, text: text)
+        }
     }
 
     var body: some View {
+        let harnessKey = draft("harness_key")
+        let label = draft("label")
+        let baseUrl = draft("base_url")
+        let upstreamIdentity = draft("upstream_identity")
+        let tokens = [harnessKey, label, baseUrl, upstreamIdentity].map(\.token)
+
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
                 Text(
@@ -292,7 +293,7 @@ internal struct AccountSourceEditorSheet: View {
                         .foregroundStyle(AkortColor.muted)
                     TextField(
                         String(localized: "accounts.editor.harness_placeholder", table: "Inbox"),
-                        text: $harnessKey
+                        text: store.draftBinding(harnessKey.token)
                     )
                     .font(AkortTypography.editable)
                     .foregroundStyle(AkortColor.ink)
@@ -311,7 +312,7 @@ internal struct AccountSourceEditorSheet: View {
                         .foregroundStyle(AkortColor.muted)
                     TextField(
                         String(localized: "accounts.editor.label_placeholder", table: "Inbox"),
-                        text: $label
+                        text: store.draftBinding(label.token)
                     )
                     .font(AkortTypography.editable)
                     .foregroundStyle(AkortColor.ink)
@@ -354,7 +355,7 @@ internal struct AccountSourceEditorSheet: View {
                         .foregroundStyle(AkortColor.muted)
                     TextField(
                         String(localized: "accounts.editor.base_url_placeholder", table: "Inbox"),
-                        text: $baseUrl
+                        text: store.draftBinding(baseUrl.token)
                     )
                     .font(AkortTypography.mono)
                     .foregroundStyle(AkortColor.ink)
@@ -372,7 +373,7 @@ internal struct AccountSourceEditorSheet: View {
                         .foregroundStyle(AkortColor.muted)
                     TextField(
                         String(localized: "accounts.editor.upstream_placeholder", table: "Inbox"),
-                        text: $upstreamIdentity
+                        text: store.draftBinding(upstreamIdentity.token)
                     )
                     .font(AkortTypography.mono)
                     .foregroundStyle(AkortColor.ink)
@@ -392,32 +393,40 @@ internal struct AccountSourceEditorSheet: View {
                 .tint(AkortColor.primary)
 
                 HStack(spacing: 10) {
-                    Button("common.cancel", action: onCancel)
+                    Button("common.cancel") {
+                        store.discardDrafts(tokens)
+                        onClose()
+                    }
                         .font(AkortTypography.sectionTitle)
                         .foregroundStyle(AkortColor.ink)
                         .frame(maxWidth: .infinity, minHeight: AkortMetrics.minHitTarget)
                         .background(AkortColor.tray, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
 
                     Button("common.save") {
-                        let trimmedUrl = baseUrl.trimmingCharacters(in: .whitespacesAndNewlines)
-                        let input = AccountSourceInput(
-                            id: existing?.id,
-                            revision: existing?.revision ?? 0,
-                            kind: kind,
-                            harnessKey: harnessKey.trimmingCharacters(in: .whitespacesAndNewlines),
-                            label: label.trimmingCharacters(in: .whitespacesAndNewlines),
-                            priority: existing?.priority ?? nextPriority,
-                            enabled: enabled,
-                            baseUrl: trimmedUrl.isEmpty ? nil : trimmedUrl,
-                            secretRef: existing?.secretRef,
-                            upstreamIdentity: upstreamIdentity.trimmingCharacters(in: .whitespacesAndNewlines),
-                            refreshOwner: refreshOwner,
-                            homePath: existing?.homePath,
-                            generation: existing?.generation ?? 0
-                        )
-                        onSubmit(input)
+                        let source = existing
+                        let priority = source?.priority ?? nextPriority
+                        let (chosenKind, chosenOwner, isEnabled) = (kind, refreshOwner, enabled)
+                        store.submitDrafts(tokens) { texts in
+                            let input = AccountSourceInput(
+                                id: source?.id,
+                                revision: source?.revision ?? 0,
+                                kind: chosenKind,
+                                harnessKey: texts[0],
+                                label: texts[1],
+                                priority: priority,
+                                enabled: isEnabled,
+                                baseUrl: texts[2].isEmpty ? nil : texts[2],
+                                secretRef: source?.secretRef,
+                                upstreamIdentity: texts[3],
+                                refreshOwner: chosenOwner,
+                                homePath: source?.homePath,
+                                generation: source?.generation ?? 0
+                            )
+                            return source == nil ? await store.addAccountSource(input) : await store.updateAccountSource(input)
+                        }
+                        onClose()
                     }
-                    .disabled(!canSubmit)
+                    .disabled(harnessKey.isBlank || label.isBlank)
                     .font(AkortTypography.sectionTitle)
                     .foregroundStyle(AkortColor.onPrimary)
                     .frame(maxWidth: .infinity, minHeight: AkortMetrics.minHitTarget)
@@ -429,5 +438,6 @@ internal struct AccountSourceEditorSheet: View {
         }
         .background(AkortColor.palette)
         .presentationDetents([.large])
+        .onAppear { prefill() }
     }
 }

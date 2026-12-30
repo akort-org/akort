@@ -55,6 +55,9 @@ import dev.akort.bridge.AccountSourceInput
 import dev.akort.bridge.AccountSourceKind
 import dev.akort.bridge.AccountSourceRecord
 import dev.akort.bridge.AkortMobileViewModel
+import dev.akort.bridge.ComposerDraft
+import dev.akort.bridge.DraftToken
+import dev.akort.bridge.FallbackPolicy
 import dev.akort.bridge.ModelApprovalPolicyRecord
 import dev.akort.bridge.QuotaWindowRecord
 import dev.akort.theme.AkortColors
@@ -63,8 +66,10 @@ import java.util.Date
 
 data class AccountsActions(
     val onRefreshSources: () -> Unit = {},
-    val onAddSource: (AccountSourceInput) -> Unit = {},
-    val onUpdateSource: (AccountSourceInput) -> Unit = {},
+    val onDraftChange: (DraftToken, String) -> Unit = { _, _ -> },
+    val onDiscardDrafts: (List<DraftToken>) -> Unit = {},
+    val onSaveSource: (List<DraftToken>, (List<String>) -> AccountSourceInput) -> Unit = { _, _ -> },
+    val onSaveFallbackPolicy: (FallbackPolicy, DraftToken) -> Unit = { _, _ -> },
     val onSetSourceEnabled: (String, Boolean) -> Unit = { _, _ -> },
     val onRemoveSource: (String) -> Unit = {},
     val onReorderSources: (String, List<String>) -> Unit = { _, _ -> },
@@ -73,8 +78,10 @@ data class AccountsActions(
     companion object {
         fun from(viewModel: AkortMobileViewModel): AccountsActions = AccountsActions(
             onRefreshSources = viewModel::refreshAccountSources,
-            onAddSource = viewModel::addAccountSource,
-            onUpdateSource = viewModel::updateAccountSource,
+            onDraftChange = viewModel::updateDraft,
+            onDiscardDrafts = viewModel::discardDrafts,
+            onSaveSource = viewModel::saveAccountSource,
+            onSaveFallbackPolicy = { policy, outageSecs -> viewModel.saveFallbackPolicy(policy, outageSecs) },
             onSetSourceEnabled = viewModel::setAccountSourceEnabled,
             onRemoveSource = viewModel::removeAccountSource,
             onReorderSources = { harnessKey, ids -> viewModel.reorderAccountSources(harnessKey, ids) },
@@ -631,22 +638,34 @@ private fun AccountSourceField(
     )
 }
 
+/** The texts of the source editor, in the order the save reads them. */
+enum class AccountSourceText(val field: String, val initial: (AccountSourceRecord) -> String?) {
+    Label("label", { it.label }),
+    HarnessKey("harness_key", { it.harnessKey }),
+    UpstreamIdentity("upstream_identity", { it.upstreamIdentity }),
+    BaseUrl("base_url", { it.baseUrl }),
+    SecretRef("secret_ref", { it.secretRef }),
+    HomePath("home_path", { it.homePath })
+}
+
 @Composable
 fun AccountSourceEditorDialog(
     initial: AccountSourceRecord?,
+    texts: Map<AccountSourceText, ComposerDraft>,
+    onDraftChange: (DraftToken, String) -> Unit,
     onDismiss: () -> Unit,
-    onSave: (AccountSourceInput) -> Unit
+    onSave: (List<DraftToken>, (List<String>) -> AccountSourceInput) -> Unit
 ) {
-    var label by remember(initial?.id) { mutableStateOf(initial?.label.orEmpty()) }
-    var harnessKey by remember(initial?.id) { mutableStateOf(initial?.harnessKey.orEmpty()) }
+    val label = texts.getValue(AccountSourceText.Label)
+    val harnessKey = texts.getValue(AccountSourceText.HarnessKey)
+    val upstreamIdentity = texts.getValue(AccountSourceText.UpstreamIdentity)
+    val baseUrl = texts.getValue(AccountSourceText.BaseUrl)
+    val secretRef = texts.getValue(AccountSourceText.SecretRef)
+    val homePath = texts.getValue(AccountSourceText.HomePath)
     var kind by remember(initial?.id) { mutableStateOf(initial?.kind ?: AccountSourceKind.Local) }
     var refreshOwner by remember(initial?.id) {
         mutableStateOf(initial?.refreshOwner ?: AccountRefreshOwner.LocalHarness)
     }
-    var upstreamIdentity by remember(initial?.id) { mutableStateOf(initial?.upstreamIdentity.orEmpty()) }
-    var baseUrl by remember(initial?.id) { mutableStateOf(initial?.baseUrl.orEmpty()) }
-    var secretRef by remember(initial?.id) { mutableStateOf(initial?.secretRef.orEmpty()) }
-    var homePath by remember(initial?.id) { mutableStateOf(initial?.homePath.orEmpty()) }
     var enabled by remember(initial?.id) { mutableStateOf(initial?.enabled ?: true) }
 
     AlertDialog(
@@ -666,14 +685,14 @@ fun AccountSourceEditorDialog(
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 AccountSourceField(
-                    value = label,
-                    onValueChange = { label = it },
+                    value = label.text,
+                    onValueChange = { onDraftChange(label.token, it) },
                     labelRes = R.string.accounts_field_label,
                     tag = "account_source.dialog.label"
                 )
                 AccountSourceField(
-                    value = harnessKey,
-                    onValueChange = { harnessKey = it },
+                    value = harnessKey.text,
+                    onValueChange = { onDraftChange(harnessKey.token, it) },
                     labelRes = R.string.accounts_field_harness_key,
                     tag = "account_source.dialog.harness",
                     enabled = initial == null
@@ -727,26 +746,26 @@ fun AccountSourceEditorDialog(
                     }
                 }
                 AccountSourceField(
-                    value = upstreamIdentity,
-                    onValueChange = { upstreamIdentity = it },
+                    value = upstreamIdentity.text,
+                    onValueChange = { onDraftChange(upstreamIdentity.token, it) },
                     labelRes = R.string.accounts_field_upstream_identity,
                     tag = "account_source.dialog.identity"
                 )
                 AccountSourceField(
-                    value = baseUrl,
-                    onValueChange = { baseUrl = it },
+                    value = baseUrl.text,
+                    onValueChange = { onDraftChange(baseUrl.token, it) },
                     labelRes = R.string.accounts_field_base_url,
                     tag = "account_source.dialog.base_url"
                 )
                 AccountSourceField(
-                    value = secretRef,
-                    onValueChange = { secretRef = it },
+                    value = secretRef.text,
+                    onValueChange = { onDraftChange(secretRef.token, it) },
                     labelRes = R.string.accounts_field_secret_ref,
                     tag = "account_source.dialog.secret_ref"
                 )
                 AccountSourceField(
-                    value = homePath,
-                    onValueChange = { homePath = it },
+                    value = homePath.text,
+                    onValueChange = { onDraftChange(homePath.token, it) },
                     labelRes = R.string.accounts_field_home_path,
                     tag = "account_source.dialog.home_path"
                 )
@@ -781,25 +800,29 @@ fun AccountSourceEditorDialog(
         confirmButton = {
             Button(
                 onClick = {
-                    onSave(
+                    val chosenKind = kind
+                    val chosenOwner = refreshOwner
+                    val chosenEnabled = enabled
+                    onSave(AccountSourceText.entries.map { texts.getValue(it).token }) { saved ->
+                        fun text(field: AccountSourceText): String = saved[field.ordinal]
                         AccountSourceInput(
                             id = initial?.id,
                             revision = initial?.revision ?: 0L,
-                            kind = kind,
-                            harnessKey = harnessKey.trim(),
-                            label = label.trim(),
+                            kind = chosenKind,
+                            harnessKey = text(AccountSourceText.HarnessKey),
+                            label = text(AccountSourceText.Label),
                             priority = initial?.priority ?: 0,
-                            enabled = enabled,
-                            baseUrl = baseUrl.trim().takeIf { it.isNotEmpty() },
-                            secretRef = secretRef.trim().takeIf { it.isNotEmpty() },
-                            upstreamIdentity = upstreamIdentity.trim(),
-                            refreshOwner = refreshOwner,
-                            homePath = homePath.trim().takeIf { it.isNotEmpty() },
+                            enabled = chosenEnabled,
+                            baseUrl = text(AccountSourceText.BaseUrl).takeIf { it.isNotEmpty() },
+                            secretRef = text(AccountSourceText.SecretRef).takeIf { it.isNotEmpty() },
+                            upstreamIdentity = text(AccountSourceText.UpstreamIdentity),
+                            refreshOwner = chosenOwner,
+                            homePath = text(AccountSourceText.HomePath).takeIf { it.isNotEmpty() },
                             generation = initial?.generation ?: 0L
                         )
-                    )
+                    }
                 },
-                enabled = label.isNotBlank() && harnessKey.isNotBlank(),
+                enabled = label.text.isNotBlank() && harnessKey.text.isNotBlank(),
                 modifier = Modifier.testTag("account_source.dialog.save"),
                 colors = ButtonDefaults.buttonColors(
                     containerColor = AkortColors.Primary,
