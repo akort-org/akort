@@ -7,7 +7,8 @@ use std::path::Path;
 use akort_host_fs::discovery::{is_raw_project_key_title, normalize_workspace_key};
 use akort_host_fs::worktree::{
     GitCheckoutKind, ResolvedWorkspace, collect_known_workspace_roots, inspect_git_checkout,
-    is_agent_scratch_path, is_ephemeral_worktree_path, resolve_workspace_path, workspace_basename,
+    is_agent_scratch_path, is_agent_scratch_workspace, is_ephemeral_worktree_path,
+    resolve_workspace_path, workspace_basename,
 };
 
 use super::WorkspaceClassification;
@@ -55,12 +56,21 @@ pub(super) fn resolve_thread_workspaces(plan: &mut MigrationPlan) {
         .filter_map(|thread| thread.folder.clone())
         .collect();
     let mut projects_by_cwd: BTreeMap<String, MigrationProject> = BTreeMap::new();
+    let mut resolved_cache: HashMap<String, ResolvedWorkspace> = HashMap::new();
     for thread in &mut plan.threads {
         let Some(raw_ws) = thread.workspace_root.clone() else {
             thread.project_key = None;
             continue;
         };
-        match resolve_workspace_path(&raw_ws, &known_roots) {
+        let resolved = if thread.folder.as_deref().is_some_and(is_agent_scratch_path) {
+            ResolvedWorkspace::AgentScratch
+        } else {
+            resolved_cache
+                .entry(raw_ws.clone())
+                .or_insert_with(|| resolve_workspace_path(&raw_ws, &known_roots))
+                .clone()
+        };
+        match resolved {
             ResolvedWorkspace::Canonical(root) => {
                 let entry = projects_by_cwd.entry(root.clone()).or_insert_with(|| {
                     let (key, title) = project_key_from_cwd(&root);
@@ -124,7 +134,7 @@ fn dropped_workspace_reason(resolved: &ResolvedWorkspace) -> &'static str {
 
 /// The other T3 projects keep their folder as it is.
 fn is_worktree_candidate(ws: &str) -> bool {
-    is_agent_scratch_path(ws)
+    is_agent_scratch_workspace(ws)
         || is_ephemeral_worktree_path(ws)
         || matches!(
             inspect_git_checkout(Path::new(ws)),
@@ -169,6 +179,9 @@ impl<'a> Resolver<'a> {
 }
 
 fn destination(flavor: SourceKind, folder: &str, known_roots: &[String]) -> Option<String> {
+    if is_agent_scratch_path(folder) {
+        return None;
+    }
     let path = canonical_or_trimmed_cwd(folder)?;
     if flavor == SourceKind::T3Code && !is_worktree_candidate(&path) {
         return Some(path);
@@ -251,10 +264,11 @@ pub(super) fn collapse_t3_projects(
     let mut normal = Vec::new();
     let mut worktrees = Vec::new();
     for proj in raw_projects {
-        if proj
-            .workspace_root
-            .as_deref()
-            .is_some_and(is_worktree_candidate)
+        if proj.folders.iter().any(|f| is_agent_scratch_path(f))
+            || proj
+                .workspace_root
+                .as_deref()
+                .is_some_and(is_worktree_candidate)
         {
             worktrees.push(proj);
         } else {
@@ -296,7 +310,12 @@ pub(super) fn collapse_t3_projects(
             collapsed_projects.push(proj);
             continue;
         };
-        match resolve_workspace_path(&ws, &known_roots) {
+        let resolved = if proj.folders.iter().any(|f| is_agent_scratch_path(f)) {
+            ResolvedWorkspace::AgentScratch
+        } else {
+            resolve_workspace_path(&ws, &known_roots)
+        };
+        match resolved {
             ResolvedWorkspace::Canonical(resolved) => {
                 if resolved != ws {
                     if let Some(existing) = collapsed_projects.iter().find(|p| {

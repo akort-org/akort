@@ -9,7 +9,7 @@ use std::path::Path;
 
 use sha2::{Digest, Sha256};
 
-use super::fs::canonical_or_norm;
+use super::fs::{canonical_or_norm, resolve_real_path};
 use super::{GitCheckoutKind, ResolvedWorkspace, inspect_git_checkout, is_standalone_git_repo_dir};
 use crate::discovery::normalize_workspace_key;
 
@@ -37,16 +37,19 @@ enum RepoMatch {
 }
 
 impl RepoMatch {
-    fn into_workspace(self) -> ResolvedWorkspace {
+    fn into_workspace(self, temp_roots: &[&str]) -> ResolvedWorkspace {
         match self {
-            Self::Unique(p) => canonical_unless_scratch(p),
+            Self::Unique(p) => canonical_unless_scratch(p, temp_roots),
             Self::None | Self::Ambiguous => ResolvedWorkspace::UnresolvedEphemeral,
         }
     }
 }
 
-fn canonical_unless_scratch(path: String) -> ResolvedWorkspace {
-    if is_agent_scratch_path(&path) {
+fn canonical_unless_scratch(path: String, temp_roots: &[&str]) -> ResolvedWorkspace {
+    if normalize_workspace_key(&path)
+        .as_deref()
+        .is_some_and(|norm| is_agent_scratch_norm_or_real(norm, temp_roots))
+    {
         ResolvedWorkspace::AgentScratch
     } else {
         ResolvedWorkspace::Canonical(path)
@@ -148,30 +151,134 @@ pub fn is_ephemeral_worktree_path(raw: &str) -> bool {
         .is_some_and(|norm| parse_ephemeral_path(norm).is_some())
 }
 
-fn is_claude_uid_segment(seg: &str) -> bool {
-    seg.strip_prefix("claude-")
-        .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+fn seg_eq(seg: &str, want: &str, win: bool) -> bool {
+    if win {
+        seg.eq_ignore_ascii_case(want)
+    } else {
+        seg == want
+    }
 }
 
-fn is_agent_scratch_norm(norm: &str) -> bool {
-    let Some((_, _, segs)) = split_normalized_path(norm) else {
+fn root_eq(a: &str, b: &str, win: bool) -> bool {
+    if win {
+        a.as_bytes()
+            .first()
+            .zip(b.as_bytes().first())
+            .is_some_and(|(x, y)| x.eq_ignore_ascii_case(y))
+    } else {
+        a == b
+    }
+}
+
+fn is_claude_uid_segment(seg: &str, win: bool) -> bool {
+    let rest = if win {
+        (seg.len() > 7 && seg.is_char_boundary(7) && seg[..7].eq_ignore_ascii_case("claude-"))
+            .then(|| &seg[7..])
+    } else {
+        seg.strip_prefix("claude-")
+    };
+    rest.is_some_and(|r| !r.is_empty() && r.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn is_supported_temp_prefix(
+    root: &str,
+    prefix: &[&str],
+    win: bool,
+    extra_temp_roots: &[&str],
+) -> bool {
+    let builtin = if win {
+        prefix.len() >= 3
+            && prefix[prefix.len() - 3].eq_ignore_ascii_case("AppData")
+            && prefix[prefix.len() - 2].eq_ignore_ascii_case("Local")
+            && prefix[prefix.len() - 1].eq_ignore_ascii_case("Temp")
+    } else {
+        matches!(
+            prefix,
+            ["tmp"]
+                | ["private", "tmp"]
+                | ["var", "tmp"]
+                | ["private", "var", "tmp"]
+                | ["var", "folders", _, _, "T"]
+                | ["private", "var", "folders", _, _, "T"]
+        )
+    };
+    if builtin {
+        return true;
+    }
+    extra_temp_roots.iter().any(|extra| {
+        split_normalized_path(extra).is_some_and(|(eroot, _, esegs)| {
+            !esegs.is_empty()
+                && root_eq(root, eroot, win)
+                && prefix.len() == esegs.len()
+                && prefix
+                    .iter()
+                    .zip(esegs.iter())
+                    .all(|(a, b)| seg_eq(a, b, win))
+        })
+    })
+}
+
+pub(super) fn is_agent_scratch_norm_with_temp(norm: &str, extra_temp_roots: &[&str]) -> bool {
+    let Some((root, _, segs)) = split_normalized_path(norm) else {
         return false;
     };
+    let win = root != "/";
     for i in 0..segs.len() {
-        if segs[i] == ".t3" && segs.get(i + 1) == Some(&"scratch") {
+        if seg_eq(segs[i], ".t3", win) && segs.get(i + 1).is_some_and(|s| seg_eq(s, "scratch", win))
+        {
             return true;
         }
-        if i >= 1 && is_claude_uid_segment(segs[i]) && segs.get(i + 3) == Some(&"scratchpad") {
+        if i >= 1
+            && is_claude_uid_segment(segs[i], win)
+            && segs
+                .get(i + 3)
+                .is_some_and(|s| seg_eq(s, "scratchpad", win))
+            && is_supported_temp_prefix(root, &segs[..i], win, extra_temp_roots)
+        {
             return true;
         }
     }
     false
 }
 
+fn process_temp_roots() -> Vec<String> {
+    let mut out = Vec::new();
+    let tmp = std::env::temp_dir();
+    if let Some(norm) = tmp.to_str().and_then(normalize_workspace_key) {
+        out.push(norm);
+    }
+    if let Ok(canon) = std::fs::canonicalize(&tmp)
+        && let Some(norm) = canon.to_str().and_then(normalize_workspace_key)
+        && !out.contains(&norm)
+    {
+        out.push(norm);
+    }
+    out
+}
+
+fn is_agent_scratch_norm_or_real(norm: &str, extra_temp_roots: &[&str]) -> bool {
+    if is_agent_scratch_norm_with_temp(norm, extra_temp_roots) {
+        return true;
+    }
+    resolve_real_path(Path::new(norm))
+        .as_deref()
+        .is_some_and(|real| real != norm && is_agent_scratch_norm_with_temp(real, extra_temp_roots))
+}
+
 pub fn is_agent_scratch_path(raw: &str) -> bool {
     normalize_workspace_key(raw)
         .as_deref()
-        .is_some_and(is_agent_scratch_norm)
+        .is_some_and(|norm| is_agent_scratch_norm_with_temp(norm, &[]))
+}
+
+/// True when either `raw` or its resolved real path (or nearest existing ancestor) is agent scratch.
+pub fn is_agent_scratch_workspace(raw: &str) -> bool {
+    let Some(norm) = normalize_workspace_key(raw) else {
+        return false;
+    };
+    let temp_roots = process_temp_roots();
+    let refs: Vec<&str> = temp_roots.iter().map(String::as_str).collect();
+    is_agent_scratch_norm_or_real(&norm, &refs)
 }
 
 fn dir_identity(norm: &str) -> DirIdentity {
@@ -250,7 +357,9 @@ pub(super) fn resolve_workspace_path_inner(
     let Some(norm) = normalize_workspace_key(raw) else {
         return ResolvedWorkspace::Canonical(raw.trim().to_owned());
     };
-    if is_agent_scratch_norm(&norm) {
+    let temp_roots = process_temp_roots();
+    let temp_refs: Vec<&str> = temp_roots.iter().map(String::as_str).collect();
+    if is_agent_scratch_norm_or_real(&norm, &temp_refs) {
         return ResolvedWorkspace::AgentScratch;
     }
     let known: Vec<String> = known_roots
@@ -264,10 +373,13 @@ pub(super) fn resolve_workspace_path_inner(
         Ok(GitCheckoutKind::LinkedWorktree {
             main_repo_root: Some(main),
         }) => {
-            if is_agent_scratch_path(&main) {
+            if normalize_workspace_key(&main)
+                .as_deref()
+                .is_some_and(|m| is_agent_scratch_norm_or_real(m, &temp_refs))
+            {
                 return ResolvedWorkspace::AgentScratch;
             }
-            return canonical_unless_scratch(prefer(&main));
+            return canonical_unless_scratch(prefer(&main), &temp_refs);
         }
         Ok(
             GitCheckoutKind::LinkedWorktree {
@@ -285,12 +397,12 @@ pub(super) fn resolve_workspace_path_inner(
     let valid_prefix = !prefix.is_empty() && !is_filesystem_root(&prefix);
     match kind {
         EphemeralKind::Claude if valid_prefix && is_credible_repo(&prefix, &known) => {
-            canonical_unless_scratch(prefer(&prefix))
+            canonical_unless_scratch(prefer(&prefix), &temp_refs)
         }
         EphemeralKind::Claude => ResolvedWorkspace::UnresolvedEphemeral,
         EphemeralKind::DotWorktrees => {
             if valid_prefix && is_credible_repo(&prefix, &known) {
-                return canonical_unless_scratch(prefer(&prefix));
+                return canonical_unless_scratch(prefer(&prefix), &temp_refs);
             }
             if after.len() < 2 {
                 return ResolvedWorkspace::UnresolvedEphemeral;
@@ -300,7 +412,7 @@ pub(super) fn resolve_workspace_path_inner(
                 && let Some(cand) = normalize_workspace_key(&format!("{prefix}{sep}{repo}"))
                 && is_credible_repo(&cand, &known)
             {
-                return canonical_unless_scratch(prefer(&cand));
+                return canonical_unless_scratch(prefer(&cand), &temp_refs);
             }
             let mut hints = vec![prefix.as_str()];
             hints.extend(
@@ -309,12 +421,12 @@ pub(super) fn resolve_workspace_path_inner(
                     .map(String::as_str)
                     .filter(|h| *h != prefix.as_str()),
             );
-            match_repo_name(repo, &known, &hints, sep).into_workspace()
+            match_repo_name(repo, &known, &hints, sep).into_workspace(&temp_refs)
         }
         EphemeralKind::T3
             if after.len() >= 2 && after[1].starts_with("t3-") && after[1].len() > 3 =>
         {
-            match_repo_name(after[0], &known, &[prefix.as_str()], sep).into_workspace()
+            match_repo_name(after[0], &known, &[prefix.as_str()], sep).into_workspace(&temp_refs)
         }
         EphemeralKind::T3 => ResolvedWorkspace::UnresolvedEphemeral,
         EphemeralKind::Codex => {
@@ -332,13 +444,15 @@ pub(super) fn resolve_workspace_path_inner(
                 (RepoMatch::Unique(a), RepoMatch::Unique(b))
                     if dir_identity(&a) == dir_identity(&b) =>
                 {
-                    canonical_unless_scratch(a)
+                    canonical_unless_scratch(a, &temp_refs)
                 }
                 (RepoMatch::Unique(_), RepoMatch::Unique(_)) => {
                     ResolvedWorkspace::UnresolvedEphemeral
                 }
                 (RepoMatch::Unique(m), RepoMatch::None)
-                | (RepoMatch::None, RepoMatch::Unique(m)) => canonical_unless_scratch(m),
+                | (RepoMatch::None, RepoMatch::Unique(m)) => {
+                    canonical_unless_scratch(m, &temp_refs)
+                }
             }
         }
     }
@@ -346,23 +460,29 @@ pub(super) fn resolve_workspace_path_inner(
 
 /// Seeds canonical known roots from live linked worktrees, standalone repos, and non-ephemeral paths.
 pub fn collect_known_workspace_roots<'a>(roots: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let temp_roots = process_temp_roots();
+    let temp_refs: Vec<&str> = temp_roots.iter().map(String::as_str).collect();
     let (mut out, mut seen) = (Vec::new(), HashSet::new());
     for raw in roots {
         let Some(norm) = normalize_workspace_key(raw) else {
             continue;
         };
-        if is_agent_scratch_norm(&norm) {
+        if is_agent_scratch_norm_or_real(&norm, &temp_refs) {
             continue;
         }
         let candidate = match inspect_git_checkout(Path::new(&norm)) {
             Ok(GitCheckoutKind::LinkedWorktree {
                 main_repo_root: Some(main),
             }) => main,
-            Ok(GitCheckoutKind::Standalone) => norm,
-            Ok(GitCheckoutKind::None) if !is_ephemeral_worktree_path(&norm) => norm,
+            Ok(GitCheckoutKind::Standalone) => norm.clone(),
+            Ok(GitCheckoutKind::None) if !is_ephemeral_worktree_path(&norm) => norm.clone(),
             _ => continue,
         };
-        if is_agent_scratch_path(&candidate) {
+        if candidate != norm
+            && normalize_workspace_key(&candidate)
+                .as_deref()
+                .is_some_and(|c| is_agent_scratch_norm_or_real(c, &temp_refs))
+        {
             continue;
         }
         if seen.insert(candidate.clone()) {

@@ -23,7 +23,8 @@ use crate::discovery::normalize_workspace_key;
 
 pub use self::ephemeral::{
     collect_known_workspace_roots, deterministic_cwd_project_key, is_agent_scratch_path,
-    is_ephemeral_worktree_path, resolve_workspace_path, workspace_basename,
+    is_agent_scratch_workspace, is_ephemeral_worktree_path, resolve_workspace_path,
+    workspace_basename,
 };
 
 const MAX_GIT_META_BYTES: usize = 8 * 1024;

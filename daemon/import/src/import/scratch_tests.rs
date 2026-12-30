@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::worktree_tests::{
     TempDir, items_of_kind, make_live_worktree, preview_req, pstr, run_snapshot_wave,
@@ -9,6 +11,27 @@ use super::worktree_tests::{
 use super::*;
 use crate::state::DaemonState;
 use crate::storage::run_detached;
+
+static CLAUDE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct TempClaudeDir(PathBuf);
+
+impl TempClaudeDir {
+    fn new() -> Self {
+        let uid =
+            u64::from(std::process::id()) * 1000 + CLAUDE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!("claude-{uid}"));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("create claude tmp dir");
+        Self(root)
+    }
+}
+
+impl Drop for TempClaudeDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
 
 #[test]
 fn t3_snapshot_drops_scratch_projects_and_leaves_threads_unbound() {
@@ -106,9 +129,8 @@ fn claude_and_codex_snapshots_drop_scratch_cwds_and_create_no_projects() {
     let home = tmp.path().join("home");
     let plain_scratch = home.join(".t3/scratch/2026-12-28-plain");
     let git_scratch = home.join(".t3/scratch/2026-12-28-git");
-    let claude_pad = tmp
-        .path()
-        .join("tmp/claude-1000/-home-dev-proj/sess-1/scratchpad");
+    let claude_tmp = TempClaudeDir::new();
+    let claude_pad = claude_tmp.0.join("-home-dev-proj/sess-1/scratchpad");
     fs::create_dir_all(&plain_scratch).expect("plain");
     fs::create_dir_all(git_scratch.join(".git")).expect("git");
     fs::create_dir_all(&claude_pad).expect("claude pad");
@@ -213,8 +235,126 @@ fn direct_repo_and_dir_import_refuses_scratch_and_scratch_backed_worktree() {
             Ok((res, tx.rows::<v1::Project>().len()))
         })
         .expect("run")
-        .expect("decide");
+        .expect("inner");
         assert_eq!(res.unwrap_err(), expected);
         assert_eq!(project_count, 0);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn snapshots_drop_both_symlink_directions_to_and_from_scratch_through_commit() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new("symlink-scratch");
+    let state_dir = tmp.state_dir();
+    let home = tmp.path().join("home");
+    let scratch_root = home.join(".t3/scratch");
+    let scratch_repo = scratch_root.join("2026-12-28-git");
+    let real_repo = home.join("projects/real-repo");
+    fs::create_dir_all(scratch_repo.join(".git")).expect("scratch repo");
+    fs::create_dir_all(real_repo.join(".git")).expect("real repo");
+
+    // (a) Non-scratch symlink ancestor pointing into scratch.
+    let work_dir = tmp.path().join("work");
+    fs::create_dir_all(&work_dir).expect("work dir");
+    let alias_to_scratch = work_dir.join("alias");
+    symlink(&scratch_root, &alias_to_scratch).expect("alias symlink");
+    let aliased_scratch_repo = alias_to_scratch.join("2026-12-28-git");
+
+    // (b) Scratch-spelled symlink pointing to a real non-scratch repo.
+    let scratch_link_to_real = scratch_root.join("link-to-real");
+    symlink(&real_repo, &scratch_link_to_real).expect("scratch->real symlink");
+
+    let t3_dir = tmp.path().join("t3-sym");
+    let sql = format!(
+        "INSERT INTO projection_projects VALUES
+            ('p-a', 'alias-repo', '{}', 'claude', '2026-04-01T10:00:00Z', '2026-04-01T10:00:00Z'),
+            ('p-b', 'link-real', '{}', 'claude', '2026-04-01T10:00:00Z', '2026-04-01T10:00:00Z');
+         INSERT INTO projection_threads VALUES
+            ('t-a', 'p-a', 'Alias scratch thread', 'claude', '2026-04-01T10:00:00Z', '2026-04-01T10:00:00Z'),
+            ('t-b', 'p-b', 'Scratch link thread', 'claude', '2026-04-01T10:00:00Z', '2026-04-01T10:00:00Z');
+         INSERT INTO projection_thread_messages VALUES
+            ('m-a', 't-a', 'user', 'From alias', '2026-04-01T10:00:01Z'),
+            ('m-b', 't-b', 'user', 'From scratch link', '2026-04-01T10:00:01Z');",
+        pstr(&aliased_scratch_repo),
+        pstr(&scratch_link_to_real),
+    );
+    write_t3_db(&t3_dir, "title", &sql);
+
+    let claude_dir = tmp.path().join("claude-sym");
+    write_claude_session(
+        &claude_dir.join("projects/pa/s1.jsonl"),
+        "sa",
+        &pstr(&aliased_scratch_repo),
+        "Alias scratch claude",
+    );
+    write_claude_session(
+        &claude_dir.join("projects/pb/s2.jsonl"),
+        "sb",
+        &pstr(&scratch_link_to_real),
+        "Scratch link claude",
+    );
+
+    let codex_dir = tmp.path().join("codex-sym");
+    write_codex_rollout(
+        &codex_dir.join("sessions/2026/04/01/r1.jsonl"),
+        "ca",
+        &pstr(&aliased_scratch_repo),
+        "Alias scratch codex",
+    );
+    write_codex_rollout(
+        &codex_dir.join("sessions/2026/04/01/r2.jsonl"),
+        "cb",
+        &pstr(&scratch_link_to_real),
+        "Scratch link codex",
+    );
+
+    for (kind, dir) in [
+        (SourceKind::T3Code, &t3_dir),
+        (SourceKind::ClaudeCode, &claude_dir),
+        (SourceKind::Codex, &codex_dir),
+    ] {
+        let mut state = DaemonState::default();
+        let (preview_items, projects) = run_detached(&mut state, "env", chrono::Utc::now(), |tx| {
+            let (preview_items, _) = run_snapshot_wave(tx, kind, &pstr(dir), &state_dir)?;
+            let projects: Vec<v1::Project> = tx.rows::<v1::Project>().values().cloned().collect();
+            Ok((preview_items, projects))
+        })
+        .expect("run")
+        .expect("accepted");
+
+        assert!(
+            items_of_kind(&preview_items, "project").is_empty(),
+            "{kind:?} emitted scratch project for symlinked scratch"
+        );
+        let threads = items_of_kind(&preview_items, "thread");
+        assert_eq!(threads.len(), 2, "{kind:?} expected 2 threads");
+        for thread in threads {
+            assert_eq!(thread.project_key, None);
+            assert_eq!(thread.workspace_root, None);
+        }
+        assert!(
+            projects
+                .iter()
+                .all(|p| p.workspace_ref.as_ref().map(|w| w.kind.as_str())
+                    == Some(IMPORTED_WORKSPACE_KIND)),
+            "{kind:?} created a bound project for symlinked scratch: {projects:?}"
+        );
+    }
+
+    let expected =
+        invalid().with_reason("Agent scratch directories cannot be imported as workspaces.");
+    for kind in [SourceKind::Repo, SourceKind::Dir] {
+        assert_eq!(
+            source::scan(kind, &pstr(&aliased_scratch_repo), &state_dir).err(),
+            Some(expected.clone()),
+            "direct {kind:?} alias->scratch must fail with scratch reason"
+        );
+        assert_eq!(
+            source::scan(kind, &pstr(&scratch_link_to_real), &state_dir).err(),
+            Some(expected.clone()),
+            "direct {kind:?} scratch->real symlink must fail with scratch reason"
+        );
     }
 }

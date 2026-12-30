@@ -10,7 +10,7 @@ use std::os::fd::OwnedFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-use akort_host_fs::worktree::{GitCheckoutKind, inspect_git_checkout, is_agent_scratch_path};
+use akort_host_fs::worktree::{GitCheckoutKind, inspect_git_checkout, is_agent_scratch_workspace};
 use akort_proto::v1::IssueCode;
 use prost::Message;
 #[cfg(unix)]
@@ -138,7 +138,7 @@ fn linked_main_repo(path: &Path) -> Result<Option<String>, Rejection> {
         Ok(GitCheckoutKind::LinkedWorktree {
             main_repo_root: Some(main),
         }) => {
-            if is_agent_scratch_path(&main) {
+            if is_agent_scratch_workspace(&main) {
                 tracing::warn!(
                     raw = %path.display(),
                     main_root = %main,
@@ -178,7 +178,7 @@ fn linked_main_repo(path: &Path) -> Result<Option<String>, Rejection> {
 
 /// Resolves the import target `path` again: true when it still is bound to `dest`.
 pub(super) fn resolves_to(path: &str, dest: &str) -> bool {
-    if is_agent_scratch_path(path) || is_agent_scratch_path(dest) {
+    if is_agent_scratch_workspace(path) || is_agent_scratch_workspace(dest) {
         return false;
     }
     match linked_main_repo(Path::new(path)) {
@@ -195,6 +195,10 @@ fn contained_source(
 ) -> Result<(PathBuf, Option<String>), Rejection> {
     #[cfg(any(test, feature = "test-support"))]
     hooks::record_scan(raw);
+    if matches!(kind, SourceKind::Repo | SourceKind::Dir) && is_agent_scratch_workspace(raw) {
+        tracing::warn!(raw, "rejecting direct import of agent scratch directory");
+        return Err(invalid().with_reason(SCRATCH_WORKSPACE_REJECTED));
+    }
     let given = Path::new(raw);
     let path = match kind {
         SourceKind::Repo => contained_repo(given, state_dir),
@@ -206,7 +210,7 @@ fn contained_source(
         if !path.to_str().is_some_and(akort_proto::is_repo_root_path) {
             return Err(invalid());
         }
-        if is_agent_scratch_path(raw) || path.to_str().is_some_and(is_agent_scratch_path) {
+        if path.to_str().is_some_and(is_agent_scratch_workspace) {
             tracing::warn!(
                 raw,
                 path = %path.display(),
@@ -222,7 +226,7 @@ fn contained_source(
         if !akort_proto::is_repo_root_path(parent) {
             return Err(invalid());
         }
-        if is_agent_scratch_path(parent) {
+        if is_agent_scratch_workspace(parent) {
             tracing::warn!(
                 raw,
                 main_root = parent,

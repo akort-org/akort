@@ -6,7 +6,7 @@ use akort_host_fs::discovery::{
 };
 use akort_host_fs::worktree::{
     ResolvedWorkspace, collect_known_workspace_roots, is_agent_scratch_path,
-    resolve_workspace_path, workspace_basename,
+    is_agent_scratch_workspace, resolve_workspace_path, workspace_basename,
 };
 use gpui::{App, Context};
 
@@ -321,7 +321,7 @@ pub(super) fn discover_workspaces_from_parts_with_aliases<'a>(
                 }
                 ResolvedWorkspace::Canonical(path) => {
                     let out = apply_root_aliases(path, root_aliases);
-                    if is_agent_scratch_path(&out) {
+                    if out != *path && is_agent_scratch_workspace(&out) {
                         tracing::debug!(
                             path = %out,
                             manifest_id,
@@ -392,7 +392,7 @@ pub(super) fn discover_workspaces_from_parts_with_aliases<'a>(
             }
             ResolvedWorkspace::Canonical(path) => {
                 let out = apply_root_aliases(path, root_aliases);
-                if is_agent_scratch_path(&out) {
+                if out != *path && is_agent_scratch_workspace(&out) {
                     tracing::debug!(
                         path = %out,
                         reason = "agent_scratch",
@@ -428,7 +428,7 @@ pub(super) fn discover_workspaces_from_parts_with_aliases<'a>(
         let canonical_path = match resolve_workspace_path(&aliased, &[]) {
             ResolvedWorkspace::Canonical(resolved) => {
                 let out = apply_root_aliases(&resolved, root_aliases);
-                if is_agent_scratch_path(&out) {
+                if out != resolved && is_agent_scratch_workspace(&out) {
                     tracing::debug!(
                         path = %out,
                         reason = "agent_scratch",
@@ -588,7 +588,7 @@ pub(super) fn try_add_folder_path(
     let canonical = match resolve_workspace_path(&canonical, &[]) {
         ResolvedWorkspace::Canonical(resolved) => {
             let out = apply_root_aliases(&resolved, &root_aliases);
-            if is_agent_scratch_path(&out) {
+            if out != resolved && is_agent_scratch_workspace(&out) {
                 tracing::debug!(
                     path = %out,
                     reason = "agent_scratch",
