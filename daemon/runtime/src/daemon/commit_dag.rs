@@ -209,8 +209,15 @@ fn replayed_outcome(
         ))
     };
     let encoded = encoded.ok_or_else(|| corrupt("the row is missing".into()))?;
-    let mut outcome = serde_json::from_str::<CommitDagOutcome>(encoded)
-        .map_err(|error| corrupt(error.to_string()))?;
+    // Never the error's own text: it can quote stored values.
+    let mut outcome = serde_json::from_str::<CommitDagOutcome>(encoded).map_err(|error| {
+        corrupt(format!(
+            "malformed JSON ({:?}) at line {} column {}",
+            error.classify(),
+            error.line(),
+            error.column()
+        ))
+    })?;
     if let CommitDagOutcome::Accepted(committed) = &mut outcome {
         committed.replayed = true;
     }
@@ -221,9 +228,8 @@ fn replayed_outcome(
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_replay_without_a_readable_outcome_row_is_corrupt() {
-        let envelope = CommandEnvelope {
+    fn envelope() -> CommandEnvelope {
+        CommandEnvelope {
             method: plan_engine::commit_dag::COMMIT_DAG_METHOD,
             actor: "owner".into(),
             device: "device".into(),
@@ -231,13 +237,31 @@ mod tests {
             target: None,
             request: Vec::new(),
             redacted_request: None,
-        };
+        }
+    }
+
+    #[test]
+    fn a_replay_without_a_readable_outcome_row_is_corrupt() {
         for encoded in [None, Some("{}")] {
-            let refused = replayed_outcome(encoded, &envelope, "env");
+            let refused = replayed_outcome(encoded, &envelope(), "env");
             assert!(
                 matches!(&refused, Err(DaemonError::Corrupt(cause)) if cause.contains("req-lost")),
                 "{refused:?}"
             );
         }
+    }
+
+    #[test]
+    fn an_undecodable_outcome_error_never_quotes_the_stored_value() {
+        const SECRET: &str = "sk-ant-secret-0123456789";
+        let stored = format!(r#"{{"status":"{SECRET}"}}"#);
+        let raw = serde_json::from_str::<CommitDagOutcome>(&stored).expect_err("unknown status");
+        assert!(raw.to_string().contains(SECRET), "serde quotes the value");
+
+        let refused = replayed_outcome(Some(&stored), &envelope(), "env").expect_err("corrupt");
+        assert!(matches!(refused, DaemonError::Corrupt(_)), "{refused:?}");
+        let text = format!("{refused} {refused:?}");
+        assert!(text.contains("malformed JSON (Data) at line 1"), "{text}");
+        assert!(!text.contains(SECRET), "{text}");
     }
 }
