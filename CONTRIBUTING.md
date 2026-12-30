@@ -6,7 +6,7 @@ Thank you for your interest in contributing to Akort!
 
 - **Fix root causes, not symptoms:** When a bug points to a broken invariant or duplicated boundary, fix the underlying model instead of bolting on point patches.
 - **Contracts first:** Wire changes belong in `proto/akort/v1/` so `akort-daemon`, `akort-client`, `akort-gpui`, and `akort-mobile-ffi` stay in lockstep.
-- **Append-only migrations:** Never edit or rewrite shipped SQLite migrations (`daemon/kernel/migrations/`, `0001`–`0008`). Always append a new migration version with a verified FNV-64 checksum.
+- **Append-only migrations:** From 0.1.0 on, never edit a shipped SQLite migration in `daemon/kernel/migrations/`. Append a new numbered file (`0002_…`): the daemon refuses a database whose recorded checksum differs.
 - **Zero `unsafe` in workspace Rust:** `#![forbid(unsafe_code)]` is enforced at the workspace level.
 - **Keep PRs focused:** One problem or feature per pull request with regression tests that fail before the fix and pass after.
 
