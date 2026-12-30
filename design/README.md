@@ -22,7 +22,7 @@ Compares `akort-design` (primary) or OpenPencil (fallback) `.akd` (legacy `.akde
 - `spacing_grid` in `akdesign.toml` is 4 px and applies to literal values; off-grid spacing needs a `space` token.
 - The faint dot grid behind the tree and plan canvases is left out. The disabled Send label and the Start thread keycap are more contrasty than the app so that they meet WCAG AA.
 - To read an exported `.fig` back in, build a page from `design/pages/`. A `.fig` built directly from a screen needs `import --split`.
-- `line-height` needs a unit: `20px`, `140%` or `auto`. akort-design 1.1.0 and later reject a bare number.
+- `line-height` needs a unit: `20px`, `140%` or `auto`. akort-design rejects a bare number.
 - Check changes with `./scripts/design-parity validate`. It runs `akort-design --root design <step> akdesign.toml` for `check`, `lint` and `fmt --check`, which cover every `.akdesign` file under `tokens/`, `components/`, `screens/` and `pages/`, including files that no screen uses. To fix formatting, run `akort-design --root design fmt akdesign.toml`.
 
 ## Manifest Schema (`design/parity.toml`)
@@ -55,18 +55,16 @@ Compares `akort-design` (primary) or OpenPencil (fallback) `.akd` (legacy `.akde
 
 ### Reference Export Engines & Binary Resolution
 
-`akort-design` 1.1.0 is the minimum version. The harness runs `akort-design --version` before it uses the binary, with either engine, and fails if the version is older (`1.1.0-rc1` counts as older), unreadable, or not reported within 10 seconds. There is no fallback. OpenPencil exports of `.fig` sources do not use `akort-design` and skip this test.
+`akort-design` 1.2.0 is the minimum version. The harness runs `akort-design --version` before it uses the binary, with either engine, and fails if the version is older (`1.2.0-rc1` counts as older), unreadable, or not reported within 10 seconds. There is no fallback. OpenPencil exports of `.fig` sources do not use `akort-design` and skip this test.
 
 - **`akort-design` (default)**:
-  - `.akd` (primary) and `.akdesign` (legacy alias) sources run `akort-design --root <workspace> render <source> --direct -f png -s <scale> -o <out>` (plus `--node`, `--viewport`, `--mode`, `--theme` when configured). `<workspace>` is the nearest ancestor of the source that holds `akdesign.toml`, never above the repo root, or the repo root when there is none. Source and theme are passed relative to it.
+  - `.akd` (primary), `.akdesign` (its older alias) and `.fig` sources all run `akort-design --root <workspace> render <source> --direct -f png -s <scale> -o <out>` (plus `--node`, `--viewport`, `--mode`, `--theme` when configured). `<workspace>` is the nearest ancestor of the source that holds `akdesign.toml`, never above the repo root, or the repo root when there is none. Source and theme are passed relative to it.
   - Parity uses direct rendering, so it does not validate the `.fig` round trip. A binary without `render --direct` fails; the harness never falls back to compile-first rendering.
-  - When paired with an older `.akdesign`-only `akort-design` binary that rejects `.akd` paths (or `.akd` `theme` paths), the harness prints a warning, stages a bounded, symlink-jailed copy in a private temp directory with non-colliding `.akdesign` aliases and retries without modifying the repository.
-  - `.fig` sources run a 2-step headless flow in a private temp dir: `akort-design import <fig> -o <tmp>/source.akdesign` followed by `akort-design --root <tmp> render source.akdesign ...`.
   - Page-by-name (`page`) is not supported by `akort-design render`; use `node` / `page_id` or pass `--engine openpencil`.
   - Binary precedence: `--akort-design-bin` → `AKORT_DESIGN_BIN` → `akort-design` on `PATH` → `/projects/akort-design/target/release/akort-design` → `/projects/akort-design/target/debug/akort-design`.
 - **`openpencil` (fallback via `--engine openpencil` or `engine = "openpencil"`)**:
   - `.fig` sources run `openpencil export <fig> -f png -s <scale> --font-policy <policy> -o <out>`.
-  - `.akd` and legacy `.akdesign` sources compile in a private temp dir via `akort-design --root <workspace> build <source> -o <tmp>/source.fig` (forwarding `--viewport`, `--mode`, `--theme`, with the same transparent `.akdesign` staging fallback for legacy binaries), then invoke `openpencil export`.
+  - `.akd` and legacy `.akdesign` sources compile in a private temp dir via `akort-design --root <workspace> build <source> -o <tmp>/source.fig` (forwarding `--viewport`, `--mode`, `--theme`), then invoke `openpencil export`.
   - Binary precedence: `--openpencil-bin` → `OPENPENCIL_BIN` → `openpencil` on `PATH` → `~/.local/bin/openpencil`.
 
 ### Backend & Seeding
@@ -92,8 +90,7 @@ Run via `./scripts/design-parity`:
 
 `validate` runs `check`, `lint` and `fmt --check` on the sources of every screen in the manifest, disabled ones included. All three steps run even if one fails, and `--timeout` (default 60) limits each step.
 
-- Each design workspace is validated once, through its `akdesign.toml`. A source that this does not cover is validated on its own: one with no `akdesign.toml` above it, one outside the four module directories, or a `.akd` file.
-- `akort-design` 1.1.0 itself rejects the `.akd` extension, so a `.akd` source fails validation even though export can still stage it. Use `.akdesign`.
+- Each design workspace is validated once, through its `akdesign.toml`. A source that this does not cover is validated on its own: one with no `akdesign.toml` above it, or one outside the four module directories.
 - `.fig` sources have nothing to validate, and the output says so. A manifest with nothing to validate is an error (exit 2).
 - Errors and wrong formatting fail. Warnings do not: many of them describe the shipped app, such as desktop controls smaller than 44 px. Their count is always printed, and `akort-design --root design lint akdesign.toml` lists them. Do not relax `[rules]` in `akdesign.toml` to remove them.
 
@@ -152,7 +149,7 @@ Failed `export`, `capture`, or `check` runs clear stale outputs and publish atom
 ## Prerequisites
 
 - **Python 3** with `tomllib` (stdlib in 3.11+), `Pillow`, and `numpy`.
-- **`akort-design` CLI 1.1.0 or later** — primary headless reference engine (resolved from `--akort-design-bin`, `AKORT_DESIGN_BIN`, `PATH`, or `/projects/akort-design/target/{release,debug}/akort-design`). Install it with `cargo install --git https://github.com/akort-org/akort-design --tag v1.1.0 --locked --no-default-features --bin akort-design`.
+- **`akort-design` CLI 1.2.0 or later** — primary headless reference engine (resolved from `--akort-design-bin`, `AKORT_DESIGN_BIN`, `PATH`, or `/projects/akort-design/target/{release,debug}/akort-design`). Install it with `cargo install akort-design --version =1.2.0 --locked --no-default-features --bin akort-design`.
 - **`openpencil` CLI (`v0.18.0+`)** — optional fallback reference engine invoked headlessly with `--engine openpencil`.
 - **`akort-desktop`** binary.
 - **`Xvfb`** for headless X11 display hosting.

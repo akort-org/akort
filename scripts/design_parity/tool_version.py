@@ -9,7 +9,7 @@ from typing import NamedTuple
 
 from .tool_process import RunnerError, _format_output, run_bounded
 
-MIN_AKORT_DESIGN_VERSION = (1, 1, 0)
+MIN_AKORT_DESIGN_VERSION = (1, 2, 0)
 VERSION_PROBE_TIMEOUT_SECS = 10.0
 
 _NUM = r"(0|[1-9][0-9]{0,8})"
@@ -36,8 +36,8 @@ def _rejected(path: Path, reported: str) -> RunnerError:
     minimum = minimum_version_text()
     return RunnerError(
         f"akort-design binary {path} {reported}; akort-design >= {minimum} is required. "
-        "Install it with `cargo install --git https://github.com/akort-org/akort-design "
-        f"--tag v{minimum} --locked --no-default-features --bin akort-design`, "
+        f"Install it with `cargo install akort-design --version ={minimum} "
+        "--locked --no-default-features --bin akort-design`, "
         "or select another binary with --akort-design-bin or AKORT_DESIGN_BIN"
     )
 

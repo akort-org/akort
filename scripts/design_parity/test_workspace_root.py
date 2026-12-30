@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -19,7 +20,6 @@ from design_parity.test_akort_design import (  # noqa: E402
     _STUB_PROBE_SH,
     _make_exec,
     _make_stub_akort_design,
-    _make_stub_legacy_akort_design,
     _make_stub_openpencil,
     _read_log,
     _run_cli,
@@ -74,18 +74,6 @@ class WorkspaceRootTests(unittest.TestCase):
                 self.assertEqual(argv[argv.index("--theme") + 1], "themes/dark.json")
                 self.assertTrue(call["theme_exists"])
 
-    def test_legacy_alias_staging_uses_the_nested_workspace(self) -> None:
-        self._touch("design/akdesign.toml", 'name = "Nested"\n')
-        self._touch("design/tokens/theme.akd")
-        self._touch("design/screens/main.akd", 'use "tokens/theme.akd" as theme\n')
-        legacy = _make_stub_legacy_akort_design(self.tmp / "legacy", self.log)
-        rc, err = self._export("design/screens/main.akd", None, "--akort-design-bin", str(legacy))
-        self.assertEqual(rc, 0, err)
-        retry = _read_log(self.log)[-1]
-        self.assertEqual(retry["argv"][3], "screens/main.akdesign")
-        self.assertIn("akdesign.toml", retry["staged_files"])
-        self.assertIn("tokens/theme.akdesign", retry["staged_files"])
-
     def test_without_workspace_manifest_the_repo_root_is_kept(self) -> None:
         (self.tmp / "akdesign.toml").write_text('name = "Above repo"\n', encoding="utf-8")
         self._touch("design/screens/main.akdesign")
@@ -123,7 +111,7 @@ class WorkspaceRootTests(unittest.TestCase):
         self.assertIn("does not support render --direct; upgrade it", err)
         self.assertEqual(self.log.read_text(encoding="utf-8"), "call\n")
 
-    @unittest.skipUnless(_REAL_TOOL, "akort-design >= 1.1.0 is not available")
+    @unittest.skipUnless(_REAL_TOOL, "akort-design >= 1.2.0 is not available")
     def test_real_direct_render_honours_node_viewport_mode_and_theme(self) -> None:
         self._touch("design/akdesign.toml", 'name = "Nested"\n')
         self._touch(
@@ -149,6 +137,34 @@ class WorkspaceRootTests(unittest.TestCase):
                 with Image.open(out) as image:
                     self.assertEqual(image.size, (64, 48))
                     self.assertEqual(image.convert("RGB").getpixel((32, 24)), rgb)
+
+    @unittest.skipUnless(_REAL_TOOL, "akort-design >= 1.2.0 is not available")
+    def test_real_akd_imports_and_fig_theme_render_in_place(self) -> None:
+        self._touch("design/akdesign.toml", 'name = "Nested"\n')
+        self._touch("design/tokens/theme.akd", 'tokens "Theme" {\n  color bg = #102030\n}\n')
+        self._touch("design/tokens/alt.akd", 'theme "Theme" {\n  color bg = #405060\n}\n')
+        akd = self._touch(
+            "design/screens/main.akd",
+            'use "tokens/theme.akd" as theme\n\nartboard "Main" id="main" w=64 h=48 fill=$theme.bg\n',
+        )
+        design = self.repo / "design"
+        fig = design / "screens/main.fig"
+        screen = ScreenConfig(id="main", source="design/screens/main.akd", view="home")
+        build = engines.build_akort_design_build_command(_REAL_TOOL, design, "screens/main.akd", fig, screen)
+        subprocess.run(build, check=True, capture_output=True, timeout=30)
+        before = sorted(design.rglob("*"))
+        for source in (akd, fig):
+            for theme, rgb in ((None, (0x10, 0x20, 0x30)), ("design/tokens/alt.akd", (0x40, 0x50, 0x60))):
+                with self.subTest(source=source.name, theme=theme):
+                    rel = source.relative_to(self.repo).as_posix()
+                    out = self.tmp / "real.png"
+                    engines.export_with_engine(
+                        ScreenConfig(id="main", source=rel, view="home", theme=theme), self.repo, source, out,
+                        akort_design_bin=_REAL_TOOL,
+                    )
+                    with Image.open(out) as image:
+                        self.assertEqual(image.convert("RGB").getpixel((32, 24)), rgb)
+        self.assertEqual(sorted(design.rglob("*")), before)
 
     def test_theme_outside_the_workspace_fails_loudly(self) -> None:
         self._touch("design/akdesign.toml", 'name = "Nested"\n')

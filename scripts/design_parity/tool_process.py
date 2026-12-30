@@ -16,7 +16,7 @@ _MAX_OUTPUT_CHARS = 800
 _KILL_DRAIN_SECS = 2.0
 _STAGING_PNG_PATH_RE = re.compile(r"(?:[^\s'\"()]+/)?\.[A-Za-z0-9._-]+\.tmp\.png")
 _TEMP_PARITY_DIR_RE = re.compile(
-    r"(?:[^\s'\"()]+/)?akort-parity-(?:akd|op|state)-[A-Za-z0-9_.-]+"
+    r"(?:[^\s'\"()]+/)?akort-parity-(?:op|state)-[A-Za-z0-9_.-]+"
 )
 _STAGING_SEG_RE = re.compile(r"(?:[^\s'\"()]+/)?\.staging\.[A-Za-z0-9_.-]+")
 

@@ -63,12 +63,11 @@ jobs:
         run: scripts/test.sh
 
   design-parity:
-    name: Design parity (akort-design v1.1.0, tokens, live captures)
+    name: Design parity (akort-design v1.2.0, tokens, live captures)
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
-      AKORT_DESIGN_VERSION: "1.1.0"
-      AKORT_DESIGN_COMMIT: 0a52a98548ef43802ee6850de5543511823917ab
+      AKORT_DESIGN_VERSION: "1.2.0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -134,13 +133,13 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.akort-design-v${{ env.AKORT_DESIGN_VERSION }}
-          key: akort-design-${{ env.AKORT_DESIGN_COMMIT }}-no-default-features-${{ runner.os }}-${{ runner.arch }}
+          key: akort-design-crates-io-${{ env.AKORT_DESIGN_VERSION }}-no-default-features-${{ runner.os }}-${{ runner.arch }}
       - name: Install akort-design
         if: steps.akort-design-cache.outputs.cache-hit != 'true'
         run: |
-          cargo install --git https://github.com/akort-org/akort-design --tag "v$AKORT_DESIGN_VERSION" \
+          cargo install akort-design --version "=$AKORT_DESIGN_VERSION" \
             --locked --no-default-features --bin akort-design --root "$HOME/.akort-design-v$AKORT_DESIGN_VERSION"
-      - name: Verify akort-design version and source commit
+      - name: Verify akort-design version and source
         run: |
           root="$HOME/.akort-design-v$AKORT_DESIGN_VERSION"
           actual="$("$root/bin/akort-design" --version)"
@@ -148,8 +147,8 @@ jobs:
             echo "::error::expected 'akort-design $AKORT_DESIGN_VERSION', got '$actual'"
             exit 1
           fi
-          if ! grep -F "#$AKORT_DESIGN_COMMIT" "$root/.crates.toml"; then
-            echo "::error::akort-design was not built from $AKORT_DESIGN_COMMIT"
+          if ! grep -F "\"akort-design $AKORT_DESIGN_VERSION (registry+https://github.com/rust-lang/crates.io-index)\"" "$root/.crates.toml"; then
+            echo "::error::akort-design was not built from the crates.io release"
             cat "$root/.crates.toml"
             exit 1
           fi
