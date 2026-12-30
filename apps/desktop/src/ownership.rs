@@ -93,12 +93,6 @@ impl Owner {
         }
     }
 
-    /// An akortd too old to name its state directory is supervised as it always was.
-    pub fn too_old_to_say(&self) {
-        use Ownership::{Lost, Ours, Unknown, Untouched};
-        self.change(&[Untouched, Unknown, Lost], Ours);
-    }
-
     /// Takes the state directory akortd reports; an empty one says nothing.
     pub fn reported(&self, reported: &str) {
         if reported.is_empty() {
@@ -234,7 +228,6 @@ mod tests {
         }
         let elsewhere = at(dir.path(), other.path());
         elsewhere.answered(true);
-        elsewhere.too_old_to_say();
         elsewhere.reported(&name(&dir));
         assert_eq!(elsewhere.get(), Ownership::Foreign);
         assert_eq!(at(&new, dir.path()).get(), Ownership::Foreign);
@@ -267,7 +260,6 @@ mod tests {
         found.reported(&name(&other));
         found.reported("");
         found.answered(false);
-        found.too_old_to_say();
         found.stream_ended();
         assert_eq!(
             found.get(),
@@ -287,8 +279,6 @@ mod tests {
         assert!(found.get().may_start(), "ours is gone");
         found.answered(false);
         assert_eq!(found.get(), Ownership::Unknown, "whoever came next");
-        found.too_old_to_say();
-        assert_eq!(found.get(), Ownership::Ours);
     }
 
     #[test]

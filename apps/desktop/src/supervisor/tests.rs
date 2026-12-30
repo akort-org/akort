@@ -26,8 +26,6 @@ struct World {
     clock: Duration,
     probe_cost: Duration,
     quit: bool,
-    usage: Option<Result<String, String>>,
-    usage_reads: usize,
 }
 
 /// Of a pipe, which does not tell by itself whose akortd serves it.
@@ -151,12 +149,6 @@ impl SupervisorOps for Fake {
 
     fn answered(&self, own_child: bool) {
         self.fence.owner().answered(own_child);
-    }
-
-    async fn usage(&self, _program: &Path) -> Result<String, String> {
-        let mut world = self.world();
-        world.usage_reads += 1;
-        world.usage.clone().expect("only a refused start asks")
     }
 
     fn observe(&self, state: SupervisorState) {
@@ -363,49 +355,19 @@ fn write_quit_marker(dir: &TempDir, at: std::time::SystemTime) {
 }
 
 #[test]
-fn an_akortd_without_the_tray_flags_is_started_again_without_them() {
+fn a_refused_configuration_keeps_the_tray_flags() {
     let fake = Fake::new(
         |w| {
-            if w.spawns.last().unwrap().iter().any(|arg| arg == "--tray") {
+            if w.spawns.len() < 3 {
                 *w.children.last_mut().unwrap() = ChildStatus::Exited { code: Some(2) };
             }
         },
         |w| w.healthy = w.children.last() == Some(&ChildStatus::Running),
     );
-    fake.world().usage = Some(Ok("usage: akortd --state-dir <dir>".to_owned()));
     let args = DaemonArgs::plain(Path::new("/state"), false).with_tray(None);
-    let mut sup = fake.supervisor_with(args);
+    let mut sup = fake.supervisor_with(args.clone());
     assert_eq!(block_on(sup.ensure_ready()), Ok(Readiness::Attached));
-    let plain = os(&["--state-dir", "/state"]);
-    let flags = os(&["--state-dir", "/state", "--tray", "--desktop-managed"]);
-    assert_eq!(fake.world().spawns, [flags, plain.clone()]);
-
-    fake.world().healthy = false;
-    *fake.world().children.last_mut().unwrap() = ChildStatus::Exited { code: Some(1) };
-    block_on(sup.keep_alive());
-    assert_eq!(fake.world().spawns.last(), Some(&plain), "for good");
-    assert_eq!(fake.world().usage_reads, 1);
-}
-
-#[test]
-fn a_refused_configuration_or_an_unreadable_usage_keeps_the_tray_flags() {
-    let current = "usage: akortd --state-dir <dir> [--tray [--desktop-managed]]";
-    for usage in [Ok(current.to_owned()), Err("no answer".to_owned())] {
-        let fake = Fake::new(
-            |w| {
-                if w.spawns.len() < 3 {
-                    *w.children.last_mut().unwrap() = ChildStatus::Exited { code: Some(2) };
-                }
-            },
-            |w| w.healthy = w.children.last() == Some(&ChildStatus::Running),
-        );
-        fake.world().usage = Some(usage);
-        let args = DaemonArgs::plain(Path::new("/state"), false).with_tray(None);
-        let mut sup = fake.supervisor_with(args.clone());
-        assert_eq!(block_on(sup.ensure_ready()), Ok(Readiness::Attached));
-        assert_eq!(fake.world().spawns, vec![args.current(); 3]);
-        assert_eq!(fake.world().usage_reads, 2, "once for each refusal");
-    }
+    assert_eq!(fake.world().spawns, vec![args.current(); 3]);
 }
 
 #[test]
@@ -439,10 +401,12 @@ fn a_quit_before_akortd_is_up_ends_the_start_without_a_spawn() {
 
 #[test]
 fn an_akortd_we_only_found_is_not_replaced_until_it_is_known_to_be_ours() {
-    let fake = Fake::new(
+    let mut fake = Fake::new(
         |w| w.healthy = true,
         |w| assert!(w.sleeps.len() < 50, "waits for ever"),
     );
+    let dir = TempDir::new("found");
+    fake.fence = unsettled_fence(dir.path());
     fake.world().healthy = true;
     let mut sup = fake.supervisor(false);
     assert_eq!(block_on(sup.ensure_ready()), Ok(Readiness::Attached));
@@ -457,7 +421,10 @@ fn an_akortd_we_only_found_is_not_replaced_until_it_is_known_to_be_ours() {
     assert!(fake.world().clock < REEXEC_GRACE + 2 * WATCH_INTERVAL);
 
     let fence = fake.fence.clone();
-    *fake.on_sleep.lock().unwrap() = Box::new(move |_| fence.owner().too_old_to_say());
+    *fake.on_sleep.lock().unwrap() = Box::new(move |_| {
+        let own = fence.state_dir().display().to_string();
+        fence.owner().reported(&own);
+    });
     block_on(sup.keep_alive());
     assert_eq!(fake.world().spawns.len(), 1);
     assert_eq!(fake.fence.owner().get(), Ownership::Ours, "we started it");
@@ -760,7 +727,8 @@ fn installed_version_recovery_settles_through_update_status() {
     let updates = dir.path().join(handoff::UPDATES_DIR);
     std::fs::create_dir_all(&updates).unwrap();
     std::fs::write(updates.join(handoff::HANDOFF_FILE), b"{}").unwrap();
-    let fake = Fake::new(|_| {}, |_| {});
+    let mut fake = Fake::new(|_| {}, |_| {});
+    fake.fence = unsettled_fence(dir.path());
     fake.world().statuses = vec![
         applying(handoff::CURRENT_DESKTOP_VERSION),
         v1::UpdateStatus::default(),
@@ -771,7 +739,8 @@ fn installed_version_recovery_settles_through_update_status() {
     assert!(!block_on(sup.handoff_tick(dir.path(), &install)));
     assert_eq!(fake.world().status_calls, 0, "not known to be ours");
     assert!(updates.join(handoff::HANDOFF_FILE).exists());
-    fake.fence.owner().too_old_to_say();
+    let own = dir.path().display().to_string();
+    fake.fence.owner().reported(&own);
     let swapped = block_on(sup.handoff_tick(dir.path(), &dir.path().join("akort-desktop")));
     assert!(!swapped);
     assert_eq!(fake.world().status_calls, 2, "status read, then settle");
@@ -829,8 +798,5 @@ fn serving_host_comes_from_the_cursor_not_a_local_peer_row() {
         page: None,
         at: None,
     };
-    assert_eq!(
-        serving_environment_id(&rows_only).as_deref(),
-        Some("env-busy")
-    );
+    assert_eq!(serving_environment_id(&rows_only), None);
 }

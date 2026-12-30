@@ -146,17 +146,37 @@ async fn attaching_backs_off_to_five_seconds_and_starts_over_once_akortd_answere
     );
 }
 
+fn incompatible() -> Answer {
+    Err(ClientError::IncompatibleProtocol("unknown service".into()))
+}
+
 #[tokio::test(start_paused = true)]
-async fn an_older_akortd_is_external_and_asked_again_every_minute() {
-    let old = || Err(ClientError::IncompatibleProtocol("unknown service".into()));
-    let (_open, newer) = stream([supervised(true, Some(v1::DesktopTrayState::Visible as i32))]);
-    let host = Host::new([old(), old(), newer]);
-    let (pauses, seen) = host.pauses(Duration::from_secs(300)).await;
-    assert_eq!(pauses, [60_000, 60_000], "and an open stream is kept");
-    let external = PresenceEvent::Host(BackgroundHost::External);
-    let tray = TrayIcon::Visible;
-    let managed = PresenceEvent::Host(BackgroundHost::Managed { tray });
-    assert_eq!(seen, [external, external, managed]);
+async fn an_akortd_without_the_desktop_service_fails_the_startup() {
+    for host in [Host::new([incompatible()]), Host::found([incompatible()])] {
+        let owner = host.fence.owner().get();
+        let (settled, waited, seen) = host.settle().await;
+        let error = settled.unwrap_err();
+        assert!(error.contains("does not serve desktops"), "{error}");
+        assert_eq!(waited, Duration::ZERO);
+        assert_eq!(seen, [PresenceEvent::Host(BackgroundHost::Unknown)]);
+        assert_eq!(host.fence.owner().get(), owner, "it proves nothing");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_akortd_that_lost_the_desktop_service_locks_the_setting_until_one_serves_it() {
+    let (_open, back) = stream([supervised(true, None)]);
+    let host = Host::new([
+        ended([supervised(true, None)]),
+        incompatible(),
+        incompatible(),
+        back,
+    ]);
+    let (pauses, seen) = host.pauses(Duration::from_secs(20)).await;
+    assert_eq!(pauses, [250, 500, 1000]);
+    let unknown = PresenceEvent::Host(BackgroundHost::Unknown);
+    let managed = PresenceEvent::Host(PENDING);
+    assert_eq!(seen, [managed, unknown, managed]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -211,12 +231,6 @@ async fn the_startup_learns_whose_akortd_it_found_from_the_one_stream_it_keeps()
     let managed = vec![PresenceEvent::Host(PENDING)];
     assert_eq!(host.settle().await, (ATTACHED, Duration::ZERO, managed));
     assert_eq!(host.fence.owner().get(), Ownership::Ours);
-
-    let old = Err(ClientError::IncompatibleProtocol("unknown service".into()));
-    let host = Host::found([old]);
-    let external = vec![PresenceEvent::Host(BackgroundHost::External)];
-    assert_eq!(host.settle().await, (ATTACHED, Duration::ZERO, external));
-    assert!(host.fence.owner().get().may_start(), "supervised as before");
 }
 
 #[tokio::test(start_paused = true)]

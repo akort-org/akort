@@ -28,7 +28,6 @@ pub const DAEMON_BIN_ENV: &str = "AKORTD_BIN";
 mod daemon_args;
 
 pub use daemon_args::DaemonArgs;
-use daemon_args::read_usage;
 
 const START_POLL: Duration = Duration::from_millis(100);
 const UPDATE_POLL: Duration = Duration::from_millis(500);
@@ -138,18 +137,10 @@ pub fn detach(command: &mut Command) {
     }
 }
 
-/// The daemon stamps its own environment on every list cursor; peer rows are only consulted when that stamp is absent.
+/// The daemon stamps its own environment on every list cursor; rows may be of peers.
 pub fn serving_environment_id(response: &v1::ListEnvironmentsResponse) -> Option<String> {
-    if let Some(at) = response.at.as_ref() {
-        return Some(at.environment_id.clone()).filter(|id| !id.is_empty());
-    }
-    response
-        .rows
-        .iter()
-        .find(|e| e.stale_since.is_none() && e.active_roots > 0)
-        .or_else(|| response.rows.iter().find(|e| e.stale_since.is_none()))
-        .and_then(|e| e.r#ref.as_ref())
-        .map(|r| r.id.clone())
+    let at = response.at.as_ref()?;
+    Some(at.environment_id.clone()).filter(|id| !id.is_empty())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -207,8 +198,6 @@ pub trait SupervisorOps {
     fn ownership(&self) -> Ownership;
     /// akortd answered; `own_child` when the one we started is still running.
     fn answered(&self, own_child: bool);
-    /// What `program` prints as its usage; an error when it cannot be asked.
-    fn usage(&self, program: &Path) -> impl Future<Output = Result<String, String>> + Send;
     fn observe(&self, _state: SupervisorState) {}
 }
 
@@ -340,12 +329,12 @@ impl<O: SupervisorOps> Supervisor<O> {
                     ));
                 }
             }
-            let pause = self.next_pause(&mut grace, now).await;
+            let pause = self.next_pause(&mut grace, now);
             self.ops.sleep(pause).await;
         }
     }
 
-    async fn next_pause(&mut self, grace: &mut ReexecGrace, now: Instant) -> Duration {
+    fn next_pause(&mut self, grace: &mut ReexecGrace, now: Instant) -> Duration {
         // The update lock and our child belong to our state directory, so neither says anything here.
         let ownership = self.ops.ownership();
         if !ownership.may_start() {
@@ -393,10 +382,12 @@ impl<O: SupervisorOps> Supervisor<O> {
             }
             Some(ChildStatus::Exited { code }) => {
                 self.child = None;
-                if self.args.may_be_refused(code) {
-                    let usage = self.ops.usage(&self.program).await;
-                    self.args.refused(&self.program, usage);
-                }
+                tracing::warn!(
+                    code = "akortd_exited",
+                    exit_code = ?code,
+                    program = %self.program.display(),
+                    "akortd ended with a failure; starting it again after a pause"
+                );
                 self.set(SupervisorState::Backoff);
                 self.backoff.take()
             }
@@ -606,10 +597,6 @@ impl SupervisorOps for SystemSupervisorOps {
 
     fn answered(&self, own_child: bool) {
         self.fence.owner().answered(own_child);
-    }
-
-    async fn usage(&self, program: &Path) -> Result<String, String> {
-        read_usage(program).await
     }
 }
 
