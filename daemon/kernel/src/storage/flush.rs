@@ -1,11 +1,14 @@
 //! Writes one transaction's staged rows, events, receipts and intents to SQLite.
 
+use std::borrow::Cow;
+
 use akort_proto::v1;
 use akort_proto::v1::event::Change;
 use chrono::{DateTime, Utc};
 use prost::Message;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, ToSql, params};
 
+use super::codec::{self, MIN_ROW_BYTES, MIN_SNAPSHOT_BYTES};
 use super::event_usage;
 use super::events::change_identity;
 use super::staged::Staged;
@@ -80,10 +83,11 @@ pub(super) fn flush(
             client_request_id: event_request_id,
             change: Some(change),
         };
-        let (body, encoded_scope) = (event.encode_to_vec(), scope.encode_to_vec());
-        logged_bytes += event_usage::logged_bytes(&body, &encoded_scope);
-        sql.prepare_cached("INSERT INTO event_log (environment_id, stream_epoch, cursor, event_id, aggregate_kind, aggregate_id, client_request_id, body, scope, committed_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)")?.execute(params![
+        let (raw, encoded_scope) = (event.encode_to_vec(), scope.encode_to_vec());
+        let stored = codec::encode(&raw, MIN_ROW_BYTES)?;
+        logged_bytes += event_usage::logged_bytes(&stored.body, &encoded_scope);
+        sql.prepare_cached("INSERT INTO event_log (environment_id, stream_epoch, cursor, event_id, aggregate_kind, aggregate_id, client_request_id, body, codec, scope, committed_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)")?.execute(params![
                 env,
                 epoch,
                 cursor as i64,
@@ -91,7 +95,8 @@ pub(super) fn flush(
                 kind,
                 id,
                 event.client_request_id,
-                body,
+                stored.body.as_ref(),
+                stored.codec,
                 encoded_scope,
                 now.timestamp_millis(),
             ],
@@ -134,15 +139,18 @@ pub(super) fn persist_snapshot(
     cursor: u64,
     internal: &InternalState,
 ) -> Result<(), DaemonError> {
+    let json = serde_json::to_string(internal)?;
+    let stored = codec::encode(json.as_bytes(), MIN_SNAPSHOT_BYTES)?;
+    // A raw snapshot is TEXT; only a frame is a BLOB.
+    let body: &dyn ToSql = match &stored.body {
+        Cow::Borrowed(_) => &json,
+        Cow::Owned(frame) => frame,
+    };
     sql.prepare_cached(
-        "INSERT INTO state_snapshots (key, cursor, body) VALUES (?1, ?2, ?3)
-         ON CONFLICT (key) DO UPDATE SET cursor = excluded.cursor, body = excluded.body",
+        "INSERT INTO state_snapshots (key, cursor, body, codec) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT (key) DO UPDATE SET cursor = excluded.cursor, body = excluded.body, codec = excluded.codec",
     )?
-    .execute(params![
-        INTERNAL_SNAPSHOT_KEY,
-        cursor as i64,
-        serde_json::to_string(internal)?
-    ])?;
+    .execute(params![INTERNAL_SNAPSHOT_KEY, cursor as i64, body, stored.codec])?;
     Ok(())
 }
 

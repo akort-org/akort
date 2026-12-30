@@ -188,18 +188,9 @@ async fn a_reopened_account_stored_as_full_admits_again() {
     let path = d.database_path().to_owned();
     common::shutdown(d);
     let ledger = rusqlite::Connection::open(path).unwrap();
-    let (key, body): (String, String) = ledger
-        .query_row("SELECT key, body FROM state_snapshots", [], |row| {
-            Ok((row.get(0)?, row.get(1)?))
-        })
-        .unwrap();
-    let mut state: serde_json::Value = serde_json::from_str(&body).unwrap();
-    state["accounts"][ids::ACCOUNT_CLAUDE_TEAM]["launches_in_window"] = WINDOW.into();
-    let changed = ledger.execute(
-        "UPDATE state_snapshots SET body = ?2 WHERE key = ?1",
-        [key, state.to_string()],
-    );
-    assert_eq!(changed.unwrap(), 1);
+    common::stored::edit_snapshot(&ledger, |state| {
+        state["accounts"][ids::ACCOUNT_CLAUDE_TEAM]["launches_in_window"] = WINDOW.into();
+    });
     drop(ledger);
 
     let d = common::open_seeded(&dir, clock());

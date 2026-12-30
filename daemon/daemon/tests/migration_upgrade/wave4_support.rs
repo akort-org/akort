@@ -237,7 +237,7 @@ pub(crate) fn assert_wave4_upgrade(name: &str, last_version: i64) {
         shutdown(open_plain(&dir, ENV, clock()));
         let conn = db(&dir);
         let after = all_rows(&conn, CHECKSUMS);
-        assert_eq!(after.len(), 21, "{pass}: 1..=21 are applied");
+        assert_eq!(after.len(), 22, "{pass}: 1..=22 are applied");
         assert_eq!(
             &after[..12],
             released(12).as_slice(),

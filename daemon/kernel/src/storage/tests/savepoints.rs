@@ -549,6 +549,25 @@ async fn rolled_back_savepoints_never_publish_their_flushed_events() {
     let (ids, ..) = savepoint_outcome(&store).await;
     assert_eq!(ids, ["early", "late"]);
     assert!(!store.state.read().internal.agents.contains_key("snapfail"));
+
+    // The refused snapshot under a name of the same length: the LIKE triggers match only TEXT.
+    let kept = store.run(|w| {
+        w.internal(|tx| {
+            tx.internal()
+                .agents
+                .insert("snapkept".into(), Default::default());
+            Ok(())
+        })
+    });
+    kept.await.expect("run").expect("commit").expect("decided");
+    let stored: (String, i64, bool) = store
+        .read_sql(|conn| {
+            let read = "SELECT typeof(body), codec, body LIKE '%snapkept%' FROM state_snapshots";
+            Ok(conn.query_row(read, [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?)
+        })
+        .await
+        .expect("snapshot");
+    assert_eq!(stored, ("text".into(), 0, true));
     store.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
 }

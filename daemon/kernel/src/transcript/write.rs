@@ -3,13 +3,13 @@
 use akort_proto::v1;
 use akort_proto::v1::event::Change;
 use prost::Message;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, ToSql, params_from_iter};
 
 use super::derived::{Columns, stored_ordinal};
 use super::{corrupt, sql};
 use crate::error::DaemonError;
 use crate::state::{Entity, ref_id};
-use crate::storage::Tx;
+use crate::storage::{Tx, codec};
 
 impl Entity for v1::TranscriptItem {
     const KIND: &'static str = "transcript";
@@ -58,28 +58,42 @@ pub(super) fn replace(
     cursor: u64,
 ) -> Result<(), DaemonError> {
     conn.prepare_cached(sql::DELETE_REFS)?.execute([id])?;
-    insert(conn, id, item, &item.encode_to_vec(), cursor as i64)
+    let raw = item.encode_to_vec();
+    let stored = codec::encode(&raw, codec::MIN_ROW_BYTES)?;
+    insert(
+        conn,
+        id,
+        item,
+        &stored.body,
+        cursor as i64,
+        Some(stored.codec),
+    )
 }
 
-/// Stores a row whose references are not stored yet.
+/// Stores a row whose references are not stored yet; `None` is migration 20, whose table has no `codec`.
 pub(super) fn insert(
     conn: &Connection,
     id: &str,
     item: &v1::TranscriptItem,
     body: &[u8],
     updated_cursor: i64,
+    codec: Option<i64>,
 ) -> Result<(), DaemonError> {
     let columns = Columns::of(item).map_err(|reason| corrupt(id, reason))?;
-    conn.prepare_cached(sql::UPSERT)?.execute(params![
-        id,
-        item.thread_id,
-        columns.ordinal,
-        item.turn_id,
-        columns.marker_id,
-        columns.import_scope,
-        body,
-        updated_cursor,
-    ])?;
+    let row: [&dyn ToSql; 8] = [
+        &id,
+        &item.thread_id,
+        &columns.ordinal,
+        &item.turn_id,
+        &columns.marker_id,
+        &columns.import_scope,
+        &body,
+        &updated_cursor,
+    ];
+    let statement = codec.map_or(sql::INSERT_0020, |_| sql::UPSERT);
+    let codec = codec.iter().map(|codec| codec as &dyn ToSql);
+    conn.prepare_cached(statement)?
+        .execute(params_from_iter(row.into_iter().chain(codec)))?;
     let mut insert_ref = conn.prepare_cached(sql::INSERT_REF)?;
     for (role, ref_id) in &columns.refs {
         insert_ref.execute([role.as_str(), ref_id, id])?;

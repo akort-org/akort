@@ -1,6 +1,7 @@
 #![allow(dead_code)]
 
 pub mod mesh;
+pub mod stored;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

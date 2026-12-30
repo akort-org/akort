@@ -6,7 +6,7 @@ use super::peer_lane_support::{db, fresh_db};
 use super::released::{CHECKSUMS, all_rows, released};
 use super::rollbacks::{
     ROLLBACK_0012, ROLLBACK_0013, ROLLBACK_0015, ROLLBACK_0016, ROLLBACK_0017, ROLLBACK_0018,
-    ROLLBACK_0019, ROLLBACK_0020, ROLLBACK_0021, SCHEMA,
+    ROLLBACK_0019, ROLLBACK_0020, ROLLBACK_0021, SCHEMA, rollback_0022,
 };
 use super::rowid_0014::{rollback_0014, shipped_0014};
 use super::support::{ENV, MIGRATION_SQLS};
@@ -27,6 +27,7 @@ async fn wave4_0012_upgrade_keeps_receipts_the_daemon_wrote() {
     install_probe_policy(&daemon).await;
     shutdown(daemon);
     let conn = db(&dir);
+    rollback_0022(&conn);
     conn.execute_batch(ROLLBACK_0021).expect("0020 shape");
     conn.execute_batch(ROLLBACK_0020).expect("0019 shape");
     conn.execute_batch(ROLLBACK_0019).expect("0018 shape");
@@ -57,7 +58,7 @@ async fn wave4_0012_upgrade_keeps_receipts_the_daemon_wrote() {
             released(12).as_slice(),
             "{pass}: released checksums"
         );
-        assert_eq!(after.len(), 21, "{pass}: 0013 to 0021 applied once");
+        assert_eq!(after.len(), 22, "{pass}: 0013 to 0022 applied once");
         assert_eq!(
             after[12],
             vec![13.into(), shipped_0013.clone().into()],

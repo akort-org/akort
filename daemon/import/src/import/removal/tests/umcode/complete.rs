@@ -4,6 +4,7 @@ use super::*;
 use crate::harness::session_store::{MigratedThreadMeta, write_migrated_thread_meta};
 use crate::import::removal::verify::TRANSCRIPT_ROWS;
 use crate::import::store;
+use crate::storage::codec;
 
 /// Writes every staged row, and the internal state, which a savepoint stores only once it was borrowed.
 fn flush(tx: &mut Tx) {
@@ -14,7 +15,7 @@ fn flush(tx: &mut Tx) {
     flushed.expect("usable").expect("flushed");
 }
 
-/// Every table outside the history class, and the whole state in memory, with a value holding one of `ids`.
+/// Every table outside the history class, and the whole state in memory, with a decoded value holding one of `ids`.
 fn places_naming(tx: &mut Tx, ids: &[String]) -> BTreeSet<String> {
     flush(tx);
     let names = |text: &[u8]| {
@@ -40,13 +41,22 @@ fn places_naming(tx: &mut Tx, ids: &[String]) -> BTreeSet<String> {
             .prepare(&format!("SELECT * FROM {table}"))
             .expect("table");
         let columns = rows.column_count();
+        let encoded = rows
+            .column_index("codec")
+            .ok()
+            .map(|codec| (codec, rows.column_index("body").expect("an encoded body")));
         let mut rows = rows.query([]).expect("rows");
         while let Some(row) = rows.next().expect("row") {
             for column in 0..columns {
                 use rusqlite::types::ValueRef::{Blob, Text};
-                if let Text(value) | Blob(value) = row.get_ref(column).expect("value")
-                    && names(value)
-                {
+                let (Text(value) | Blob(value)) = row.get_ref(column).expect("value") else {
+                    continue;
+                };
+                let codec = match encoded {
+                    Some((codec, body)) if body == column => row.get(codec).expect("codec"),
+                    _ => 0,
+                };
+                if names(&codec::decode(&table, codec, value).expect("decoded")) {
                     places.insert(table.clone());
                 }
             }
@@ -59,6 +69,30 @@ fn places_naming(tx: &mut Tx, ids: &[String]) -> BTreeSet<String> {
 fn footprint_ids(created: &[v1::Ref]) -> Vec<String> {
     let ids = created.iter().filter(|entity| entity.kind != MCP_SERVERS);
     ids.map(|entity| entity.id.clone()).collect()
+}
+
+#[test]
+fn an_id_only_inside_a_compressed_body_is_found() {
+    with_tx(|tx| {
+        let id = "leftover-000099";
+        let words = "words of a long answer ".repeat(100);
+        let mut item = crate::transcript::test_support::row("holder", "elsewhere", 1);
+        item.body = Some(v1::transcript_item::Body::Text(v1::TextSegment {
+            text: format!("{words}{id} {words}"),
+            ..Default::default()
+        }));
+        tx.put(item);
+        flush(tx);
+        let query =
+            "SELECT codec, instr(body, CAST(?1 AS BLOB)) FROM transcript_items WHERE id = 'holder'";
+        let stored: (i64, i64) = tx
+            .sql()
+            .query_row(query, [id], |row| Ok((row.get(0)?, row.get(1)?)))
+            .expect("row");
+        assert_eq!(stored, (1, 0), "a raw search cannot see the id");
+        let expected = BTreeSet::from(["transcript_items".to_owned()]);
+        assert_eq!(places_naming(tx, &[id.to_owned()]), expected);
+    });
 }
 
 #[test]

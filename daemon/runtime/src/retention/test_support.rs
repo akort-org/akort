@@ -18,7 +18,9 @@ use crate::daemon::{AkortDaemon, DaemonConfig};
 use crate::error::DaemonError;
 use crate::fixture::at;
 use crate::mesh::clock::FakeBootClock;
+use crate::storage::codec::{self, MIN_ROW_BYTES};
 use crate::storage::{LogBounds, PruneLimits, PrunedBatch, log_bounds};
+use crate::transcript::test_support::Rng;
 
 #[doc(hidden)]
 pub const DAY_MS: i64 = super::DAY_MS;
@@ -68,6 +70,20 @@ pub(crate) fn row(id: &str, ordinal: u64, text: &str) -> v1::TranscriptItem {
             ..Default::default()
         })),
         ..Default::default()
+    }
+}
+
+/// Random printable text, the same for one `seed`, that still takes `stored_bytes` once compressed.
+fn text(seed: u64, stored_bytes: usize) -> String {
+    let mut rng = Rng((seed + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+    let mut text = String::new();
+    loop {
+        let stored = codec::encode(text.as_bytes(), MIN_ROW_BYTES).expect("encode");
+        let missing = stored_bytes.saturating_sub(stored.body.len());
+        if missing == 0 {
+            return text;
+        }
+        text.extend((0..missing).map(|_| char::from(b' ' + rng.below(95) as u8)));
     }
 }
 
@@ -144,20 +160,28 @@ impl Rig {
         done.expect("host").expect("accepted");
     }
 
-    /// Commits rows `ordinals` of the thread in one transaction, one event each.
+    /// Commits rows `ordinals` of the thread in one transaction, one event each of at least `text_bytes` stored.
     #[doc(hidden)]
     pub async fn say(&self, ordinals: std::ops::Range<u64>, text_bytes: usize) {
+        let head = self.daemon.head();
         self.host(move |tx| {
             for ordinal in ordinals {
                 tx.put(row(
                     &format!("row-{ordinal:06}"),
                     ordinal,
-                    &"x".repeat(text_bytes),
+                    &text(ordinal, text_bytes),
                 ));
             }
             Ok(())
         })
         .await;
+        // A running prune may have taken some already, but never the newest.
+        let smallest: i64 = self.sql(|sql| {
+            let smallest = "SELECT MIN(octet_length(body)) FROM event_log
+                 WHERE aggregate_kind = 'transcript' AND cursor > ?1";
+            Ok(sql.query_row(smallest, [head as i64], |row| row.get(0))?)
+        });
+        assert!(smallest >= text_bytes as i64, "{smallest} of {text_bytes}");
     }
 
     #[doc(hidden)]

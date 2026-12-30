@@ -86,6 +86,12 @@ impl Position {
     }
 }
 
+/// Where a walk past `after` enters `thread`: its start unless `after` lies in it.
+fn edge_in(after: Option<&Position>, thread: &str) -> Option<ThreadKey> {
+    let after = after.filter(|after| after.thread_id == thread)?;
+    Some(after.key.clone())
+}
+
 /// A validated window and the threads it may read, owned so that the projection can be released.
 struct Query {
     listed: Listed,
@@ -139,24 +145,8 @@ impl Entry for ThreadKey {
     }
 }
 
-impl Entry for v1::TranscriptItem {
-    fn step(
-        transcripts: Transcripts<'_>,
-        thread_id: &str,
-        after: Option<&ThreadKey>,
-        order: Order,
-        limit: usize,
-    ) -> Result<Vec<Self>, DaemonError> {
-        transcripts.page(Listed::Rows, thread_id, after, order, limit)
-    }
-
-    fn key(&self) -> ThreadKey {
-        (self.ordinal, ref_id(&self.r#ref))
-    }
-
-    fn label(&self, thread_id: &str) -> String {
-        label(thread_id, self.ordinal, &ref_id(&self.r#ref))
-    }
+fn item_key(item: &v1::TranscriptItem) -> ThreadKey {
+    (item.ordinal, ref_id(&item.r#ref))
 }
 
 struct MarkerRow {
@@ -185,7 +175,7 @@ impl Entry for MarkerRow {
     }
 
     fn key(&self) -> ThreadKey {
-        self.item.key()
+        item_key(&self.item)
     }
 
     fn label(&self, thread_id: &str) -> String {
@@ -268,7 +258,14 @@ impl Query {
             Some(self.total::<ThreadKey>(transcripts)?)
         };
         if !self.narrowed() {
-            return self.fill(total, self.next::<v1::TranscriptItem>(transcripts)?, Ok);
+            let mut unreadable = None;
+            let bodies = self.bodies(transcripts);
+            let bodies = bodies.map_while(|row| row.map_err(|error| unreadable = Some(error)).ok());
+            let page = self.fill(total, bodies, Ok);
+            return match unreadable {
+                Some(error) => Err(error.into()),
+                None => page,
+            };
         }
         self.fill(total, self.next::<ThreadKey>(transcripts)?, |(_, id)| {
             let item = transcripts.get(&id)?;
@@ -290,6 +287,36 @@ impl Query {
     fn narrowed(&self) -> bool {
         let (filter, anchor) = self.filter_and_anchor();
         !filter.is_empty() || (self.after.is_none() && !anchor.is_empty())
+    }
+
+    /// Every row past the token, in page order; each is read and decoded only when it is asked for.
+    fn bodies<'q>(
+        &'q self,
+        transcripts: Transcripts<'q>,
+    ) -> impl Iterator<Item = Result<(Position, v1::TranscriptItem), DaemonError>> + 'q {
+        let order = self.order();
+        let after = self.after.as_ref();
+        self.threads_from(after, order).flat_map(move |thread| {
+            let mut edge = edge_in(after, thread);
+            std::iter::from_fn(move || {
+                let read = transcripts.page(Listed::Rows, thread, edge.as_ref(), order, 1);
+                let item = read.map(|mut rows| rows.pop()).transpose()?;
+                Some(item.map(|item| {
+                    let key = item_key(&item);
+                    edge = Some(key.clone());
+                    let thread_id = thread.clone();
+                    (Position { thread_id, key }, item)
+                }))
+            })
+        })
+    }
+
+    fn order(&self) -> Order {
+        if self.page.backward() {
+            Order::Descending
+        } else {
+            Order::Ascending
+        }
     }
 
     /// The page's rows and the one that proves another follows.
@@ -335,16 +362,10 @@ impl Query {
         limit: usize,
         mut keep: impl FnMut(&str, &E) -> bool,
     ) -> Result<Vec<(Position, E)>, Status> {
-        let order = if self.page.backward() {
-            Order::Descending
-        } else {
-            Order::Ascending
-        };
+        let order = self.order();
         let mut kept = Vec::new();
         for thread in self.threads_from(after, order) {
-            let mut edge = after
-                .filter(|after| after.thread_id == *thread)
-                .map(|after| after.key.clone());
+            let mut edge = edge_in(after, thread);
             loop {
                 let want = if self.narrowed() {
                     WALK_STEP
@@ -397,7 +418,7 @@ impl Query {
     fn fill<E, T: prost::Message + Clone>(
         &self,
         total: Option<u64>,
-        rows: Vec<(Position, E)>,
+        rows: impl IntoIterator<Item = (Position, E)>,
         mut load: impl FnMut(E) -> Result<T, Status>,
     ) -> Result<Page<T>, Status> {
         let rows = rows.into_iter().map(|(at, row)| (at.encode(), row));

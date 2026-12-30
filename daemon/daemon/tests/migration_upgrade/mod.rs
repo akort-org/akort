@@ -1,5 +1,6 @@
 //! Upgrades of real older databases through every shipped migration, grouped by migration.
 
+mod body_codec_0022;
 mod credential_scrub;
 mod deferred_outbox;
 mod fences_0010;

@@ -21,6 +21,7 @@ use crate::state::DaemonState;
 mod account_fences;
 mod account_rows;
 mod bindings;
+mod body_codec;
 mod caps;
 mod event_reads;
 mod event_usage;
