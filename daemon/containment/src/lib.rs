@@ -18,11 +18,6 @@ use akort_daemon_kernel::{
 };
 
 // Paths that moved files still name; the modules of these names live in higher crates.
-mod design {
-    pub(crate) mod binary {
-        pub(crate) use crate::exec_path::canonical_executable_file;
-    }
-}
 mod harness {
     pub(crate) mod session_store {
         pub(crate) use akort_daemon_kernel::session::{HandleState, LaunchMarker, list_for_agent};

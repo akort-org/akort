@@ -6,7 +6,6 @@ pub mod adopt_evidence;
 #[doc(hidden)]
 pub mod artifacts;
 pub(crate) mod bridge_token;
-pub(crate) mod design;
 pub(crate) mod design_gate;
 #[doc(hidden)]
 pub mod forge_outbox;

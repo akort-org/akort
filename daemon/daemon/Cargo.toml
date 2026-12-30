@@ -91,6 +91,7 @@ akort-chat-ux.workspace = true
 # These features also keep tests off the OS keyring.
 akort-daemon-runtime = { workspace = true, features = ["mesh-test-hooks", "test-support"] }
 akort-client.workspace = true
+akort-design-host.workspace = true
 akort-rpc.workspace = true
 akort-test-alloc.workspace = true
 axum.workspace = true
@@ -105,12 +106,10 @@ hyper-util.workspace = true
 parking_lot.workspace = true
 prost.workspace = true
 rcgen.workspace = true
-resvg.workspace = true
 rusqlite.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 snow.workspace = true
-tiny-skia.workspace = true
 tokio-rustls.workspace = true
 tokio-stream = { workspace = true, features = ["net", "sync"] }
 tonic.workspace = true

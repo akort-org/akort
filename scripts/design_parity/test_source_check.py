@@ -83,7 +83,7 @@ class _Fixture(unittest.TestCase):
         self.addCleanup(cache.stop)
 
     def stub(
-        self, *, version: str = "akort-design 1.1.0", failing: tuple[str, ...] = (), hang: str = ""
+        self, *, version: str = "akort-design 1.2.0", failing: tuple[str, ...] = (), hang: str = ""
     ) -> Path:
         text = _STUB.format(
             python=sys.executable, log=str(self.log), version=version, failing=failing, hang=hang
@@ -134,7 +134,7 @@ class _Fixture(unittest.TestCase):
 
 class VersionGateTests(_Fixture):
     def test_accepts_the_minimum_and_newer(self) -> None:
-        for version in ("1.1.0", "1.1.1", "1.2.0", "2.0.0", "1.10.0", "1.1.0+build.5", "1.1.1-rc1"):
+        for version in ("1.2.0", "1.2.1", "1.3.0", "2.0.0", "1.10.0", "1.2.0+build.5", "1.2.1-rc1"):
             with self.subTest(version=version):
                 tool_version._verified.clear()
                 tool = engines.require_akort_design(self.stub(version=f"akort-design {version}"))
@@ -142,9 +142,9 @@ class VersionGateTests(_Fixture):
 
     def test_rejects_older_and_unparseable_versions(self) -> None:
         for reported in (
-            "akort-design 1.0.0", "akort-design 0.9.12", "akort-design 1.1.0-rc1",
-            "akort-design 1.1.0-rc1+build.5", "akort-design 1.1", "akort-design 01.1.0", "akort-design 1.2.0-01",
-            "akort-design v1.1.0", "akort-design 1.1.0 extra", "other-tool 9.9.9", "garbage", "",
+            "akort-design 1.1.0", "akort-design 1.1.9", "akort-design 0.9.12", "akort-design 1.2.0-rc1",
+            "akort-design 1.2.0-rc1+build.5", "akort-design 1.2", "akort-design 01.2.0", "akort-design 1.3.0-01",
+            "akort-design v1.2.0", "akort-design 1.2.0 extra", "other-tool 9.9.9", "garbage", "",
         ):
             with self.subTest(reported=reported):
                 binary = self.stub(version=reported)
@@ -152,19 +152,19 @@ class VersionGateTests(_Fixture):
                     engines.require_akort_design(binary)
                 message = str(ctx.exception)
                 for token in (
-                    str(binary), reported.removeprefix("akort-design "), "akort-design >= 1.1.0",
-                    "cargo install --git https://github.com/akort-org/akort-design --tag v1.1.0 "
+                    str(binary), reported.removeprefix("akort-design "), "akort-design >= 1.2.0",
+                    "cargo install akort-design --version =1.2.0 "
                     "--locked --no-default-features --bin akort-design",
                     "--akort-design-bin", "AKORT_DESIGN_BIN",
                 ):
                     self.assertIn(token, message)
 
     def test_rejects_nonzero_exit_and_exec_failure(self) -> None:
-        nonzero = _make_exec(self.tmp / "nonzero", "#!/bin/sh\necho 'akort-design 1.1.0'\nexit 4\n")
-        with self.assertRaisesRegex(RunnerError, r"exit 4 .*1\.1\.0 is required"):
+        nonzero = _make_exec(self.tmp / "nonzero", "#!/bin/sh\necho 'akort-design 1.2.0'\nexit 4\n")
+        with self.assertRaisesRegex(RunnerError, r"exit 4 .*1\.2\.0 is required"):
             engines.require_akort_design(nonzero)
         broken = _make_exec(self.tmp / "broken", "#!/nonexistent/interpreter\n")
-        with self.assertRaisesRegex(RunnerError, r"could not be executed.*1\.1\.0 is required"):
+        with self.assertRaisesRegex(RunnerError, r"could not be executed.*1\.2\.0 is required"):
             engines.require_akort_design(broken)
 
     def test_hang_is_bounded_even_when_a_child_holds_the_pipes(self) -> None:
@@ -179,9 +179,9 @@ class VersionGateTests(_Fixture):
         for _ in range(3):
             engines.require_akort_design(binary)
         self.assertEqual(self.argvs(), [["--version"]])
-        self.stub(version="akort-design 1.0.0")
+        self.stub(version="akort-design 1.1.0")
         for _ in range(2):
-            with self.assertRaisesRegex(RunnerError, "1.0.0"):
+            with self.assertRaisesRegex(RunnerError, "1.1.0"):
                 engines.require_akort_design(binary)
         self.assertEqual(len(self.argvs()), 3)
 
@@ -189,13 +189,13 @@ class VersionGateTests(_Fixture):
         def write(name: str, version: str) -> Path:
             return _make_exec(self.tmp / name, f"#!/bin/sh\necho akort-design {version}\n")
 
-        binary, older = write("tool", "1.1.0"), write("older", "1.0.0")
+        binary, older = write("tool", "1.2.0"), write("older", "1.1.0")
         engines.require_akort_design(binary)
         stat = binary.stat()
         os.utime(older, ns=(stat.st_atime_ns, stat.st_mtime_ns))
         os.replace(older, binary)
         self.assertEqual((binary.stat().st_size, binary.stat().st_mtime_ns), (stat.st_size, stat.st_mtime_ns))
-        with self.assertRaisesRegex(RunnerError, "reported version 1.0.0"):
+        with self.assertRaisesRegex(RunnerError, "reported version 1.1.0"):
             engines.require_akort_design(binary)
 
     def test_sigterm_ends_the_detached_tool(self) -> None:
@@ -241,7 +241,7 @@ class VersionGateTests(_Fixture):
 
     def test_every_akort_design_export_path_enforces_the_minimum(self) -> None:
         openpencil = _make_stub_openpencil(self.tmp / "openpencil", self.log)
-        old = self.stub(version="akort-design 1.0.0")
+        old = self.stub(version="akort-design 1.1.0")
         for engine, source in (
             ("akort-design", "design/screens/main.akdesign"),
             ("akort-design", "design/screens/main.fig"),
@@ -255,7 +255,7 @@ class VersionGateTests(_Fixture):
                     "--akort-design-bin", str(old), "--openpencil-bin", str(openpencil),
                 ])
                 self.assertEqual(rc, 1)
-                self.assertIn("akort-design >= 1.1.0 is required", err)
+                self.assertIn("akort-design >= 1.2.0 is required", err)
                 self.assertEqual(self.argvs(), [["--version"]])
 
     def test_openpencil_fig_export_needs_no_akort_design(self) -> None:
@@ -288,7 +288,7 @@ class ValidateCommandTests(_Fixture):
         self.assertEqual(report["validation"], {
             "status": "passed",
             "reason": None,
-            "tool_version": "1.1.0",
+            "tool_version": "1.2.0",
             "workspaces": [{
                 "root": "design",
                 "target": "akdesign.toml",
@@ -352,13 +352,14 @@ class ValidateCommandTests(_Fixture):
         manifest = self.manifest(
             ("std", "design/screens/one.akdesign", True),
             ("outside", "design/drafts/two.akdesign", True),
-            ("akd", "design/screens/three.akd", True),
+            ("akd", "design/drafts/three.akd", True),
+            ("std-akd", "design/screens/four.akd", True),
         )
         rc, _, err = self.validate(manifest, self.stub())
         self.assertEqual(rc, 0, err)
         self.assertEqual(
             [argv[-1] for argv in self.step_argvs()][::3],
-            ["akdesign.toml", "drafts/two.akdesign", "screens/three.akd"],
+            ["akdesign.toml", "drafts/two.akdesign", "drafts/three.akd"],
         )
 
     def test_missing_source_and_old_binary_fail(self) -> None:
@@ -369,9 +370,9 @@ class ValidateCommandTests(_Fixture):
         self.assertIn("source file not found: design/screens/gone.akdesign", err)
 
         manifest = self.manifest(("one", "design/screens/one.akdesign", True))
-        rc, _, err = self.validate(manifest, self.stub(version="akort-design 1.0.0"))
+        rc, _, err = self.validate(manifest, self.stub(version="akort-design 1.1.0"))
         self.assertEqual(rc, 1)
-        self.assertIn("akort-design >= 1.1.0 is required", err)
+        self.assertIn("akort-design >= 1.2.0 is required", err)
         self.assertEqual(self.step_argvs(), [])
         self.assertIsNone(self.report()["validation"]["tool_version"])
 
@@ -388,7 +389,7 @@ class ValidateCommandTests(_Fixture):
         self.assertEqual(self.validate(fig, self.stub(), "--timeout", "0")[0], 2)
         self.assertEqual(self.validate(self.repo / "none.toml", self.stub())[0], 2)
 
-    @unittest.skipUnless(_REAL_TOOL, "akort-design >= 1.1.0 is not available")
+    @unittest.skipUnless(_REAL_TOOL, "akort-design >= 1.2.0 is not available")
     def test_real_binary_passes_valid_and_rejects_broken_sources(self) -> None:
         self.workspace()
         manifest = self.manifest(("one", "design/screens/one.akdesign", True))
@@ -403,7 +404,7 @@ class ValidateCommandTests(_Fixture):
         self.assertEqual(rc, 1)
         self.assertIn("ParseError", err)
 
-    @unittest.skipUnless(_REAL_TOOL, "akort-design >= 1.1.0 is not available")
+    @unittest.skipUnless(_REAL_TOOL, "akort-design >= 1.2.0 is not available")
     def test_real_repo_sources_have_no_errors(self) -> None:
         loaded = load_manifest(Path(__file__).resolve().parents[2] / "design" / "parity.toml")
         result = source_check.validate_sources(

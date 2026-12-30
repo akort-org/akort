@@ -7,7 +7,7 @@ pub mod harness;
 pub mod projects;
 
 use akort_daemon_authz::authz;
-use akort_daemon_containment::{containment, exec_path};
+use akort_daemon_containment::containment;
 #[cfg(windows)]
 use akort_daemon_kernel::ipc;
 #[cfg(test)]

@@ -2,22 +2,17 @@
 
 use gpui::{
     AnyElement, ClickEvent, InteractiveElement, IntoElement, ParentElement,
-    StatefulInteractiveElement, Styled, div, prelude::FluentBuilder as _, px,
+    StatefulInteractiveElement, Styled, div, px,
 };
 
-use super::super::sections::{Inspected, render_inspector_pane};
-use super::super::state::{cached_canvas_layers, cached_tree_layers};
-use super::super::{
-    active_artboard_id, canvas, col, quiet, render_canvas_bar, render_split, render_status_line,
-    row, section_card_with,
-};
+use super::super::findings::{Finding, of_design, render_findings, sorted};
+use super::super::sections::render_inspector_pane;
+use super::super::selection::active_artboard;
+use super::super::viewer::{Viewed, render_no_artboards, render_problem, render_stage, show};
+use super::super::{col, render_split, render_status_line, row};
 use super::*;
-use akort_ui_kit::components::{
-    self, Tone, count_pill, empty_state, mono, state_pill, text, title,
-};
-use akort_ui_kit::theme::{self, radius, size};
-
-const MAX_DIAG: usize = 50;
+use akort_ui_kit::components::{self, Tone, empty_state, mono, state_pill, title};
+use akort_ui_kit::theme::{self, size};
 
 fn count(n: u32, noun: &str) -> String {
     let plural = if n == 1 { "" } else { "s" };
@@ -26,11 +21,21 @@ fn count(n: u32, noun: &str) -> String {
 
 fn status(state: &AkDesignPreviewState) -> (String, Tone) {
     match state {
-        AkDesignPreviewState::Idle | AkDesignPreviewState::Loading { .. } => {
-            ("Rendering".into(), Tone::Info)
-        }
+        AkDesignPreviewState::Idle
+        | AkDesignPreviewState::Released { .. }
+        | AkDesignPreviewState::Loading { .. } => ("Rendering".into(), Tone::Info),
         AkDesignPreviewState::Unavailable { .. } => ("Unavailable".into(), Tone::Warn),
         AkDesignPreviewState::Error { .. } => ("Failed".into(), Tone::Danger),
+        AkDesignPreviewState::Ready {
+            design: Err(problem),
+            ..
+        } => {
+            if problem.is_unsupported() {
+                ("Unavailable".into(), Tone::Warn)
+            } else {
+                ("Failed".into(), Tone::Danger)
+            }
+        }
         AkDesignPreviewState::Ready { response: r, .. } => {
             if r.error_count > 0 {
                 (count(r.error_count, "error"), Tone::Danger)
@@ -99,121 +104,25 @@ fn render_header(
         .into_any_element()
 }
 
-fn finding_row(item: &v1::DesignDiagnosticItem, bump: f32) -> AnyElement {
-    let (label, tone) = match item.severity.trim().to_ascii_lowercase().as_str() {
-        "error" | "err" => ("Error", Tone::Danger),
-        "warning" | "warn" => ("Warning", Tone::Warn),
-        _ => ("Note", Tone::Neutral),
-    };
-    let headline = if item.message.trim().is_empty() {
-        "This check gave no explanation".to_owned()
-    } else {
-        item.message.clone()
-    };
-    let mut origin = item.rule.clone();
-    if !item.node_id.is_empty() {
-        if !origin.is_empty() {
-            origin.push_str(" · ");
-        }
-        origin.push_str(&format!("#{}", item.node_id));
-    }
-    col(6.0)
-        .py(px(10.0))
-        .border_t_1()
-        .border_color(theme::HAIRLINE)
-        .child(text(size::NODE_TITLE + bump, theme::INK, headline).line_height(px(18.0 + bump)))
-        .child(
-            row(8.0)
-                .child(state_pill(label, tone.fg(), tone.fill()))
-                .when(!origin.is_empty(), |el| {
-                    el.child(mono(size::MONO_COUNTER + bump, theme::TERTIARY, origin).truncate())
-                }),
-        )
-        .into_any_element()
-}
-
-fn render_findings(resp: &RenderDesignPreviewResponse, bump: f32) -> AnyElement {
-    let total = resp.diagnostics.len();
-    let badge = (total > 0).then(|| count_pill(total, Tone::Neutral).into_any_element());
-    let card = section_card_with("Findings", badge, bump)
-        .debug_selector(|| "akdesign-diagnostics-card".into());
-    if total == 0 {
-        let message = if resp.check_passed {
-            "Every design check passed."
-        } else {
-            "The checks failed without listing a reason."
-        };
-        return card.child(quiet(message, bump)).into_any_element();
-    }
-    let rows = resp
-        .diagnostics
-        .iter()
-        .take(MAX_DIAG)
-        .map(|item| finding_row(item, bump));
-    card.gap(px(4.0))
-        .pb(px(4.0))
-        .children(rows)
-        .when(total > MAX_DIAG, |card| {
-            let more = format!("{} more not shown", total - MAX_DIAG);
-            card.child(quiet(more, bump).pb(px(8.0)))
-        })
-        .into_any_element()
-}
-
-fn render_stage(
+fn render_preview_findings(
     resp: &RenderDesignPreviewResponse,
-    image: Option<&Arc<RenderImage>>,
-    image_error: Option<&str>,
+    design: Option<&Arc<LoadedDesign>>,
     bump: f32,
-    cx: &mut Context<DesktopSession>,
+    cx: &App,
 ) -> AnyElement {
-    let dims = if resp.width > 0 && resp.height > 0 {
-        Some((resp.width, resp.height))
+    let reported = resp.diagnostics.iter().map(Finding::from);
+    let engine = design.into_iter().flat_map(|design| of_design(design, cx));
+    let findings = sorted(reported.chain(engine));
+    let remark = (!resp.unavailable_reason.is_empty()).then(|| {
+        let reason = &resp.unavailable_reason;
+        format!("The host could not draw this design: {reason}")
+    });
+    let empty = if resp.check_passed {
+        "Every design check passed."
     } else {
-        image.map(|image| {
-            let size = image.size(0);
-            (size.width.0.max(1) as u32, size.height.0.max(1) as u32)
-        })
+        "The checks failed without listing a reason."
     };
-    let mut stage = col(0.0)
-        .size_full()
-        .child(render_canvas_bar(None, bump, cx));
-    if let Some(error) = image_error {
-        stage = stage.child(
-            row(8.0)
-                .flex_none()
-                .m(px(12.0))
-                .p(px(12.0))
-                .rounded(px(radius::INPUT))
-                .bg(theme::STATUS_RED)
-                .child(components::icon("circle-x", 14.0, theme::DANGER))
-                .child(
-                    text(
-                        size::CHROME + bump,
-                        theme::DANGER,
-                        format!("The preview image could not be shown: {error}"),
-                    )
-                    .flex_1()
-                    .min_w_0(),
-                ),
-        );
-    }
-    let stage = match (image, dims) {
-        (Some(image), Some((w, h))) => stage.child(canvas::render_image_canvas(
-            "akdesign-artboard-img",
-            Arc::clone(image),
-            w,
-            h,
-            bump,
-            cx,
-        )),
-        _ => stage.child(empty_state(
-            "drafting-compass",
-            "No preview image",
-            "This design rendered without a picture. Its findings are on the right.",
-        )),
-    };
-    stage.into_any_element()
+    render_findings("akdesign-diagnostics-card", &findings, remark, empty, bump)
 }
 
 fn render_message(
@@ -239,13 +148,19 @@ pub fn render_akdesign_inspector(
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
+    let ui = cx.default_global::<DesignInspectorUiState>();
+    if matches!(ui.akdesign_state, AkDesignPreviewState::Released { .. }) {
+        refresh_akdesign_source(session, cx);
+    }
     let state = cx
         .default_global::<DesignInspectorUiState>()
         .akdesign_state
         .clone();
     let header = render_header(session, &state, bump, cx);
     let center = match &state {
-        AkDesignPreviewState::Idle | AkDesignPreviewState::Loading { .. } => {
+        AkDesignPreviewState::Idle
+        | AkDesignPreviewState::Released { .. }
+        | AkDesignPreviewState::Loading { .. } => {
             let name = state
                 .source()
                 .map_or_else(|| "the design".into(), AkDesignSource::display_title);
@@ -275,46 +190,38 @@ pub fn render_akdesign_inspector(
             cx,
         ),
         AkDesignPreviewState::Ready {
-            response,
-            parsed_doc,
-            image,
-            image_error,
-            ..
+            response, design, ..
         } => {
-            let stage = render_stage(response, image.as_ref(), image_error.as_deref(), bump, cx);
-            let findings = render_findings(response, bump);
-            let right = render_right(session, parsed_doc.as_ref(), findings, bump, cx);
-            return render_split(header, stage, Some(right));
+            let selected = cx
+                .default_global::<DesignInspectorUiState>()
+                .selected_artboard_id
+                .clone();
+            let loaded = design.as_ref().ok();
+            let viewed = loaded.and_then(|design| {
+                Some(Viewed {
+                    design,
+                    artboard: active_artboard(design, selected.as_deref())?,
+                    artifact: None,
+                })
+            });
+            let center = match (design, viewed) {
+                (Ok(_), Some(viewed)) => {
+                    show(session, viewed, cx);
+                    render_stage("akdesign-artboard-img", viewed, bump, cx).into_any_element()
+                }
+                (Ok(_), None) => render_no_artboards(),
+                (Err(problem), _) => render_problem(
+                    "akdesign-error-card",
+                    "akdesign-retry",
+                    problem,
+                    |session, cx| refresh_akdesign_source(session, cx),
+                    cx,
+                ),
+            };
+            let findings = render_preview_findings(response, loaded, bump, cx);
+            let right = render_inspector_pane(findings, viewed, bump, cx);
+            return render_split(header, center, Some(right));
         }
     };
     render_split(header, center, None)
-}
-
-fn render_right(
-    session: &DesktopSession,
-    doc: Option<&Arc<DesignDocument>>,
-    findings: AnyElement,
-    bump: f32,
-    cx: &mut Context<DesktopSession>,
-) -> AnyElement {
-    let selected = cx
-        .default_global::<DesignInspectorUiState>()
-        .selected_artboard_id
-        .clone();
-    let Some((doc, artboard_id)) =
-        doc.and_then(|doc| Some((doc, active_artboard_id(doc, selected.as_deref())?)))
-    else {
-        return render_inspector_pane(session, None, Some(findings), bump, cx);
-    };
-    let tree = cached_tree_layers(doc, &artboard_id, cx);
-    let canvas = cached_canvas_layers(doc, &artboard_id, cx);
-    let inspected = Inspected {
-        doc,
-        artifact: None,
-        key: None,
-        artboard_id: &artboard_id,
-        tree: &tree,
-        canvas: &canvas,
-    };
-    render_inspector_pane(session, Some(inspected), Some(findings), bump, cx)
 }

@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 
+use akort_design_host::DesignJobs;
 use akort_proto::v1;
 use tokio::sync::{Notify, watch};
 use zeroize::Zeroizing;
@@ -11,6 +12,7 @@ use super::{
     lock_state_dir_for_open, reconcile_bridge_files_at, record_store_owner,
 };
 use crate::bound::account_fence::RoutingAccountFence;
+use crate::design::preview::DesignPreviewer;
 use crate::error::DaemonError;
 use crate::storage::{self, OpenOptions, Store};
 use crate::{fixture, mesh, mission, plan_engine, remote};
@@ -41,6 +43,11 @@ fn mint_session_token() -> Result<Zeroizing<String>, DaemonError> {
 
 impl AkortDaemon {
     pub fn open(config: DaemonConfig) -> Result<Arc<Self>, DaemonError> {
+        if config.design_preview.slots == 0 {
+            return Err(DaemonError::Invalid(
+                "design_preview.slots must be at least 1".into(),
+            ));
+        }
         let owner_session_token = match config.owner_session_token {
             Some(token) => {
                 let trimmed = token.trim();
@@ -84,6 +91,7 @@ impl AkortDaemon {
             .map(|root| check_mesh_work_root(&state_dir, root))
             .transpose()?;
         let (boot_state_dir, boot_work_root) = (state_dir.clone(), mesh_work_root.clone());
+        let boot_workspaces = config.workspaces.clone();
         let catalog = Arc::clone(config.account_providers.catalog());
         mesh::host_keys::load_or_create_and_install(&state_dir, &mesh)?;
         mesh::credentials::install_at_boot(&state_dir, &mesh, &config.credentials)?;
@@ -109,6 +117,7 @@ impl AkortDaemon {
                         crate::routing::accounts::recover_moves_at_boot(tx)?;
                         mesh::credentials::settle_interrupted_refreshes(tx)?;
                         mesh::dispatch::record_roots(tx, &boot_state_dir, boot_work_root.as_deref())?;
+                        crate::design::gate::record_workspace_roots(tx.sql, boot_workspaces.as_deref())?;
                         tracing::info!(device_grants = report.device_grants, reserved_promotions = ?report.reserved_promotions, "mesh boot reconcile");
                         if allow_uncontained {
                             storage::set_meta(
@@ -174,7 +183,11 @@ impl AkortDaemon {
             allow_insecure_plaintext_remote: config.allow_insecure_plaintext_remote,
             workspaces: config.workspaces,
             verify: config.verify,
-            akd_bridge: crate::design::akd_bridge::AkortDesignBridge::new(config.akd_bridge),
+            design_previewer: DesignPreviewer::new(config.design_preview.cache_capacity),
+            design_jobs: DesignJobs::new(
+                config.design_preview.slots,
+                config.design_preview.timeout,
+            ),
             bridge_mint: Arc::new(tokio::sync::Mutex::new(())),
             activation_notify: Arc::new(Notify::new()),
             schedule_notify: Arc::new(Notify::new()),

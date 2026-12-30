@@ -1,6 +1,6 @@
 //! Maps a `workspace_ref` id to the directory a runtime may use as its cwd; unknown ids fail closed.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use akort_proto::v1;
@@ -8,12 +8,17 @@ use akort_proto::v1;
 use super::pool::{LaunchSpec, SessionKey};
 use crate::authz::CanonicalRole;
 pub use crate::containment::LAUNCH_CONTEXT_DIR;
-use crate::docs::REPO_BINDING_KIND;
 pub use crate::providers::types::launch_env::{
     ENV_FOLDERS_MANIFEST, ENV_TARGET_FOLDERS, ENV_TRACKED_FOLDERS, MAX_LAUNCH_FOLDERS_ENV_BYTES,
     launch_folder_env,
 };
 use crate::state::DaemonState;
+
+mod selection;
+
+pub use self::selection::{ConfiguredFolders, launch_folder};
+use self::selection::{SelectedFolder, ineligible_target, select_folder};
+pub(crate) use self::selection::{target_candidates, target_workspace_id};
 
 pub const DIR_BINDING_KIND: &str = "dir_binding";
 /// A project imported from another app whose folder could not be bound.
@@ -93,6 +98,13 @@ impl WorkspaceResolver {
             dirs,
             state_dir: None,
         })
+    }
+
+    /// The configured folders as they were at start, not checked again.
+    pub fn configured(&self) -> impl Iterator<Item = (&str, &Path)> {
+        self.dirs
+            .iter()
+            .map(|(id, dir)| (id.as_str(), dir.as_path()))
     }
 
     /// The configured directory, re-verified so a path that moved or stopped being a directory fails closed.
@@ -225,70 +237,52 @@ pub fn resolve_mission_or_project_workspace(
             .and_then(|w| w.state_dir.as_deref())
             .filter(|p| !p.as_os_str().is_empty())
     });
-    let project = state
-        .get::<v1::Project>(project_id)
-        .ok_or_else(|| WorkspaceError::NoWorkspace(project_id.to_owned()))?;
-
-    if let Some(mid) = mission_id.map(str::trim).filter(|s| !s.is_empty()) {
-        let mission = state
-            .get::<v1::Mission>(mid)
-            .ok_or_else(|| invalid(mid, Path::new(mid), "mission not found in canonical state"))?;
-        if mission.project_id.trim() != project_id {
-            return Err(invalid(
-                mid,
-                Path::new(mid),
-                "mission does not belong to project",
-            ));
-        }
-        let target_folders = mission_target_folders(state, mid);
-        if !target_folders.is_empty() {
-            return resolve_multirepo_folders(
-                project,
-                project_id,
-                target_folders,
-                sql,
-                workspaces,
-                state_dir,
-            );
-        }
-    }
-
-    if let Some(ws) = project
-        .workspace_ref
-        .as_ref()
-        .filter(|ws| !ws.id.trim().is_empty())
-    {
-        if let Some(resolver) = workspaces
-            && resolver.dirs.contains_key(&ws.id)
-        {
-            return Ok(ResolvedWorkspace::simple(
-                resolver.resolve(&ws.id)?,
-                WorkspaceOrigin::Configured(ws.id.clone()),
-            ));
-        }
-        return match ws.kind.as_str() {
-            REPO_BINDING_KIND => {
-                resolve_stored_binding(project_id, &ws.id, sql, state_dir, "repo", true)
-                    .map(|cwd| ResolvedWorkspace::simple(cwd, WorkspaceOrigin::LegacyBinding))
+    let selected = select_folder(
+        state,
+        sql,
+        |id| {
+            let dir = workspaces.and_then(|resolver| resolver.dirs.get(id))?;
+            Some(Some(dir.clone()))
+        },
+        state_dir,
+        project_id,
+        mission_id,
+    )?;
+    let legacy = |cwd| ResolvedWorkspace::simple(cwd, WorkspaceOrigin::LegacyBinding);
+    match selected {
+        SelectedFolder::MissionTargets {
+            folders,
+            tracked,
+            through_workspace,
+        } => {
+            if let Some((folder, id)) = through_workspace
+                && workspaces.is_none_or(|resolver| resolver.resolve(id).is_err())
+            {
+                return Err(ineligible_target(folder));
             }
-            DIR_BINDING_KIND => {
-                resolve_stored_binding(project_id, &ws.id, sql, state_dir, "dir", false)
-                    .map(|cwd| ResolvedWorkspace::simple(cwd, WorkspaceOrigin::LegacyBinding))
-            }
-            _ => resolve_bound_root_fallback(project_id, sql, state_dir)?
-                .map(|cwd| ResolvedWorkspace::simple(cwd, WorkspaceOrigin::LegacyBinding))
-                .ok_or_else(|| unbound_workspace(ws, state_dir)),
-        };
+            resolve_multirepo_folders(project_id, folders, &tracked, state_dir)
+        }
+        SelectedFolder::Configured(id, _) => {
+            let resolver = workspaces.ok_or_else(|| WorkspaceError::Unknown(id.to_owned()))?;
+            Ok(ResolvedWorkspace::simple(
+                resolver.resolve(id)?,
+                WorkspaceOrigin::Configured(id.to_owned()),
+            ))
+        }
+        SelectedFolder::RepoBinding(root) => {
+            resolve_stored_binding(project_id, root, state_dir, true).map(legacy)
+        }
+        SelectedFolder::DirBinding(root) => {
+            resolve_stored_binding(project_id, root, state_dir, false).map(legacy)
+        }
+        SelectedFolder::BoundRoot(root) => {
+            verify_bound_root(project_id, &root, state_dir).map(legacy)
+        }
+        SelectedFolder::Unbound(workspace) => Err(unbound_workspace(workspace, state_dir)),
+        SelectedFolder::Tracked(folders) => {
+            resolve_tracked_default_folder(project_id, &folders, state_dir)
+        }
     }
-
-    if let Some(cwd) = resolve_bound_root_fallback(project_id, sql, state_dir)? {
-        return Ok(ResolvedWorkspace::simple(
-            cwd,
-            WorkspaceOrigin::LegacyBinding,
-        ));
-    }
-
-    resolve_tracked_default_folder(project_id, sql, state_dir)
 }
 
 fn unbound_workspace(ws: &v1::Ref, state_dir: Option<&Path>) -> WorkspaceError {
@@ -306,35 +300,12 @@ fn unbound_workspace(ws: &v1::Ref, state_dir: Option<&Path>) -> WorkspaceError {
     }
 }
 
-fn read_persisted_tracked(
-    ledger: &rusqlite::Connection,
-    project_id: &str,
-    id: &str,
-    path: &Path,
-) -> Result<Vec<v1::TrackedFolder>, WorkspaceError> {
-    crate::projects::read_project_settings(ledger, project_id)
-        .map_err(|error| {
-            invalid(
-                id,
-                path,
-                &format!("project_tracked_folders unreadable: {error}"),
-            )
-        })
-        .map(|settings| settings.map(|s| s.tracked_folders).unwrap_or_default())
-}
-
 fn resolve_tracked_default_folder(
     project_id: &str,
-    sql: Option<&rusqlite::Connection>,
+    tracked: &[v1::TrackedFolder],
     state_dir: Option<&Path>,
 ) -> Result<ResolvedWorkspace, WorkspaceError> {
-    let Some(state_dir) = state_dir else {
-        return Err(WorkspaceError::NoWorkspace(project_id.to_owned()));
-    };
-    let ledger = open_ledger_ro(sql, state_dir, project_id, state_dir, "multirepo ledger")?;
-    let persisted_tracked =
-        read_persisted_tracked(ledger.conn(), project_id, project_id, state_dir)?;
-    let Some(first) = persisted_tracked.first() else {
+    let (Some(state_dir), Some(first)) = (state_dir, tracked.first()) else {
         return Err(WorkspaceError::NoWorkspace(project_id.to_owned()));
     };
     let norm = akort_proto::normalize_folder_path(&first.path);
@@ -343,46 +314,21 @@ fn resolve_tracked_default_folder(
         cwd,
         origin: WorkspaceOrigin::TrackedDefault,
         target_folders: Vec::new(),
-        tracked_folders: collect_tracked_folders(&persisted_tracked, state_dir),
+        tracked_folders: collect_tracked_folders(tracked, state_dir),
     })
 }
 
 fn resolve_multirepo_folders(
-    project: &v1::Project,
     project_id: &str,
     target_folders: &[String],
-    sql: Option<&rusqlite::Connection>,
-    workspaces: Option<&WorkspaceResolver>,
+    tracked: &[v1::TrackedFolder],
     state_dir: Option<&Path>,
 ) -> Result<ResolvedWorkspace, WorkspaceError> {
-    let primary = &target_folders[0];
-    let primary_path = Path::new(primary);
-    let state_dir = state_dir.ok_or_else(|| {
-        invalid(
-            primary,
-            primary_path,
-            "no daemon state dir to fence multirepo target folders",
-        )
-    })?;
-    let ledger = open_ledger_ro(sql, state_dir, primary, primary_path, "multirepo ledger")?;
-    let persisted_tracked =
-        read_persisted_tracked(ledger.conn(), project_id, primary, primary_path)?;
-    let allowed: HashSet<String> =
-        crate::projects::eligible_project_folders(ledger.conn(), workspaces, project)
-            .into_iter()
-            .collect();
-
+    let state_dir = state_dir.ok_or_else(|| WorkspaceError::NoWorkspace(project_id.to_owned()))?;
     let mut resolved_targets = Vec::with_capacity(target_folders.len());
     let mut primary_cwd = None;
     for raw in target_folders {
         let norm = akort_proto::normalize_folder_path(raw);
-        if !allowed.contains(&norm) {
-            return Err(invalid(
-                raw,
-                Path::new(raw),
-                "target folder is not in the project's persisted tracked folders, configured workspace, or bound root",
-            ));
-        }
         let canonical = verify_contained_dir(&norm, state_dir, "target folder")?;
         let path_str = canonical
             .to_str()
@@ -398,36 +344,18 @@ fn resolve_multirepo_folders(
         cwd: primary_cwd.expect("target_folders is non-empty"),
         origin: WorkspaceOrigin::MissionTarget,
         target_folders: resolved_targets,
-        tracked_folders: collect_tracked_folders(&persisted_tracked, state_dir),
+        tracked_folders: collect_tracked_folders(tracked, state_dir),
     })
 }
 
 fn resolve_stored_binding(
     project_id: &str,
     root: &str,
-    sql: Option<&rusqlite::Connection>,
     state_dir: Option<&Path>,
-    label: &str,
     require_git: bool,
 ) -> Result<PathBuf, WorkspaceError> {
     let path = Path::new(root);
-    let state_dir = state_dir.ok_or_else(|| {
-        invalid(
-            root,
-            path,
-            &format!("no daemon state dir to fence a {label} binding"),
-        )
-    })?;
-    let ledger = open_ledger_ro(sql, state_dir, root, path, &format!("{label} binding"))?;
-    let stored = crate::docs::bound_root(ledger.conn(), project_id)
-        .map_err(|error| invalid(root, path, &format!("{label} binding unreadable: {error}")))?;
-    if stored.as_deref() != Some(path) {
-        return Err(invalid(
-            root,
-            path,
-            &format!("not the project's stored {label} binding"),
-        ));
-    }
+    let state_dir = state_dir.ok_or_else(|| WorkspaceError::NoWorkspace(project_id.to_owned()))?;
     if require_git {
         crate::import::contained_repo(path, state_dir).map_err(|reason| {
             invalid(
@@ -444,33 +372,16 @@ fn resolve_stored_binding(
     }
 }
 
-fn resolve_bound_root_fallback(
+fn verify_bound_root(
     project_id: &str,
-    sql: Option<&rusqlite::Connection>,
+    root: &Path,
     state_dir: Option<&Path>,
-) -> Result<Option<PathBuf>, WorkspaceError> {
-    let Some(state_dir) = state_dir else {
-        return Ok(None);
-    };
-    let ledger = open_ledger_ro(sql, state_dir, project_id, state_dir, "bound root ledger")?;
-    let Some(bound_path) = crate::docs::bound_root(ledger.conn(), project_id).map_err(|error| {
-        invalid(
-            project_id,
-            state_dir,
-            &format!("bound root unreadable: {error}"),
-        )
-    })?
-    else {
-        return Ok(None);
-    };
-    let bound_str = bound_path.to_str().ok_or_else(|| {
-        invalid(
-            project_id,
-            &bound_path,
-            "bound root path is not valid UTF-8",
-        )
-    })?;
-    verify_contained_dir(bound_str, state_dir, "bound root").map(Some)
+) -> Result<PathBuf, WorkspaceError> {
+    let state_dir = state_dir.ok_or_else(|| WorkspaceError::NoWorkspace(project_id.to_owned()))?;
+    let root = root
+        .to_str()
+        .ok_or_else(|| invalid(project_id, root, "bound root path is not valid UTF-8"))?;
+    verify_contained_dir(root, state_dir, "bound root")
 }
 
 fn symlink_suffix(path: &Path) -> &'static str {
@@ -685,7 +596,11 @@ pub fn agent_workspace_id(state: &DaemonState, agent_id: &str) -> Option<String>
     agent_workspace(state, agent_id).map(|(_, workspace)| workspace.id.clone())
 }
 
-fn agent_mission_project<'s>(state: &'s DaemonState, agent_id: &str) -> Option<(&'s str, &'s str)> {
+/// The mission and project whose folder a session of `agent_id` starts in.
+pub(crate) fn agent_mission_project<'s>(
+    state: &'s DaemonState,
+    agent_id: &str,
+) -> Option<(&'s str, &'s str)> {
     let mission_id = state.internal.agents.get(agent_id)?.mission_id.as_str();
     let project_id = state.get::<v1::Mission>(mission_id)?.project_id.as_str();
     Some((mission_id, project_id))

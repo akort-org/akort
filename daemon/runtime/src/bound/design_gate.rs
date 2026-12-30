@@ -1,9 +1,12 @@
+use akort_daemon_workspace::design::source::RootedFs;
+use akort_design::ErrorCode;
+use akort_design_host::{Companions, DesignHostError, capture};
 use akort_proto::v1;
 
 use crate::adopt_command::AdmittedAdopt;
-use crate::design::engine::{ArtifactPathError, artifact_sha256, parse_design, read_artifact};
-use crate::design::gate::{AdmittedDesignAttachment, VerifiedDesign};
-use crate::error::{invalid, not_found, revision_conflict, unsupported};
+use crate::design::gate::{AdmittedDesignAttachment, NativeBindingMeta, VerifiedDesign};
+use crate::design::preview::WorkspaceSelectors;
+use crate::error::{Rejection, gate_blocked, invalid, not_found, revision_conflict, unsupported};
 
 pub(crate) async fn admit_adopt_agent(
     daemon: &crate::daemon::AkortDaemon,
@@ -99,19 +102,23 @@ pub(crate) async fn admit_attach_design(
     _actor: &crate::daemon::Actor,
     request: &v1::AttachDesignRequest,
 ) -> AdmittedDesignAttachment {
-    let node_id = match crate::plan_engine::node_target(&request.meta) {
-        Ok(id) => id,
-        Err(rejection) => {
-            return AdmittedDesignAttachment {
-                result: Err(rejection),
-            };
-        }
-    };
+    AdmittedDesignAttachment {
+        result: verify_attachment(daemon, request).await,
+    }
+}
+
+async fn verify_attachment(
+    daemon: &crate::daemon::AkortDaemon,
+    request: &v1::AttachDesignRequest,
+) -> Result<VerifiedDesign, Rejection> {
+    let node_id = crate::plan_engine::node_target(&request.meta)?;
     let target_mission = crate::mission::target(&request.meta)
         .ok()
         .and_then(|t| t.mission_id.clone())
         .filter(|id| !id.is_empty());
-    let lookup = daemon.read(|state| {
+    let workspaces = daemon.workspaces().cloned();
+    let state_dir = daemon.state_dir().to_path_buf();
+    let selected = daemon.read(|state| {
         let Some(meta) = state.internal.nodes.get(&node_id) else {
             return Err(not_found());
         };
@@ -125,85 +132,151 @@ pub(crate) async fn admit_attach_design(
             .get::<v1::Mission>(&meta.mission_id)
             .map(|m| m.project_id.clone())
             .filter(|id| !id.is_empty());
-        let workspace_id = project_id
-            .as_deref()
-            .and_then(|pid| state.get::<v1::Project>(pid))
-            .and_then(|p| p.workspace_ref.as_ref())
-            .map(|ws| ws.id.clone())
-            .filter(|id| !id.trim().is_empty());
-        Ok((project_id, workspace_id))
-    });
-    let (project_id, workspace_id) = match lookup {
-        Ok(found) => found,
-        Err(rejection) => {
-            return AdmittedDesignAttachment {
-                result: Err(rejection),
-            };
-        }
+        Ok(project_id.map(|project_id| {
+            let workspace = WorkspaceSelectors::collect(
+                state,
+                workspaces,
+                state_dir.clone(),
+                project_id.clone(),
+                Some(meta.mission_id.clone()),
+            );
+            (project_id, workspace)
+        }))
+    })?;
+    let path = match request.source.as_ref().ok_or_else(invalid)? {
+        v1::attach_design_request::Source::ExternalRef(_) => return Ok(VerifiedDesign::External),
+        v1::attach_design_request::Source::Path(path) => path.clone(),
     };
-    let Some(source) = &request.source else {
-        return AdmittedDesignAttachment {
-            result: Err(invalid()),
-        };
-    };
-    match source {
-        v1::attach_design_request::Source::ExternalRef(_) => AdmittedDesignAttachment {
-            result: Ok(VerifiedDesign::External),
-        },
-        v1::attach_design_request::Source::Path(rel_path) => {
-            let Some(project_id) = project_id else {
-                return AdmittedDesignAttachment {
-                    result: Err(unsupported()),
-                };
-            };
-            let pid_for_sql = project_id.clone();
-            let bound = daemon
-                .query_ledger(move |sql| Ok(crate::docs::bound_root(sql, &pid_for_sql)?))
-                .await
-                .ok()
-                .flatten();
-            let (root, from_repo_binding) = match bound {
-                Some(path) => (Some(path), true),
-                None => (
-                    workspace_id.as_deref().and_then(|ws_id| {
-                        daemon
-                            .workspaces()
-                            .and_then(|workspaces| workspaces.resolve(ws_id).ok())
-                    }),
-                    false,
-                ),
-            };
-            let Some(root) = root else {
-                return AdmittedDesignAttachment {
-                    result: Err(unsupported()),
-                };
-            };
-            let rel_path = rel_path.clone();
-            let expected_digest = request.content_digest.clone();
-            let root_for_read = root.clone();
-            let state_dir = daemon.state_dir().to_path_buf();
-            let verified = tokio::task::spawn_blocking(move || {
-                let bytes = read_artifact(&root_for_read, &rel_path).map_err(|err| match err {
-                    ArtifactPathError::NotFound => not_found(),
-                    _ => invalid(),
-                })?;
-                parse_design(&bytes).map_err(|_| invalid())?;
-                if artifact_sha256(&bytes) != expected_digest {
-                    return Err(revision_conflict(0));
+    let (project_id, workspace) = selected.ok_or_else(unsupported)?;
+    let bound_project = project_id.clone();
+    let repo_root = daemon
+        .query_ledger(move |sql| Ok(crate::docs::bound_root(sql, &bound_project)?))
+        .await
+        .map_err(|error| {
+            refused(&DesignHostError::Io(format!(
+                "cannot read the repo binding: {error}"
+            )))
+        })?;
+    let expected_digest = request.content_digest.clone();
+    let source_key = format!("attach\0{project_id}\0{path}");
+    let attached = daemon
+        .design_jobs()
+        .run(source_key, move || {
+            let root = match workspace.resolve() {
+                Ok(root) => root,
+                Err(error) => {
+                    tracing::warn!(code = "design_attach_failed", %error, "the mission has no usable folder");
+                    return Ok(Err(unsupported()));
                 }
-                crate::artifacts::store_artifact_blob(&state_dir, &bytes)
-                    .map_err(|_| unsupported())?;
-                Ok(VerifiedDesign::Local {
+            };
+            let captured = capture(&RootedFs::open(&root)?, &path, Companions::default())?;
+            if captured.bundle.digest() != expected_digest {
+                return Ok(Err(revision_conflict(0)));
+            }
+            let bundle = captured.bundle.encode();
+            crate::artifacts::store_artifact_blob(&state_dir, &bundle)?;
+            Ok(Ok(VerifiedDesign::Local {
+                binding: NativeBindingMeta {
                     project_id,
-                    root: root_for_read,
-                    workspace_id,
-                    from_repo_binding,
-                })
-            })
-            .await
-            .map_err(|_| unsupported())
-            .and_then(|inner| inner);
-            AdmittedDesignAttachment { result: verified }
+                    root,
+                    repo_root,
+                    witness: captured.witness,
+                },
+                bundle_bytes: bundle.len() as u64,
+            }))
+        })
+        .await;
+    attached.unwrap_or_else(|error| Err(refused(&error)))
+}
+
+/// `design_capture` blockers mean the host failed and a retry can work; the log keeps the reason.
+fn refused(error: &DesignHostError) -> Rejection {
+    tracing::warn!(code = error.code(), %error, "design attachment refused");
+    match error {
+        DesignHostError::Engine {
+            code: ErrorCode::NotFound,
+            ..
+        } => not_found(),
+        DesignHostError::Engine {
+            code:
+                ErrorCode::UnsupportedFeature
+                | ErrorCode::UnsupportedFilesystemAtomics
+                | ErrorCode::UnsupportedPlatformJail,
+            ..
+        } => unsupported(),
+        // A merge conflict is a file or folder that changed while it was read.
+        DesignHostError::Engine {
+            code: ErrorCode::IoError | ErrorCode::InternalError | ErrorCode::MergeConflict,
+            ..
+        }
+        | DesignHostError::Busy
+        | DesignHostError::DeadlineExceeded
+        | DesignHostError::Stalled
+        | DesignHostError::Panicked { .. }
+        | DesignHostError::Io(_) => gate_blocked(
+            v1::Ref {
+                kind: "design_capture".into(),
+                id: error.code().into(),
+                ..Default::default()
+            },
+            1,
+        ),
+        DesignHostError::Engine { .. }
+        | DesignHostError::Bundle(_)
+        | DesignHostError::Capture(_) => invalid(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_failures_are_blocked_with_their_code_and_bad_designs_are_not() {
+        let engine = |code| DesignHostError::Engine {
+            code,
+            message: "x".into(),
+        };
+        for (error, id) in [
+            (engine(ErrorCode::IoError), "IO_ERROR"),
+            (engine(ErrorCode::InternalError), "INTERNAL_ERROR"),
+            (engine(ErrorCode::MergeConflict), "MERGE_CONFLICT"),
+            (DesignHostError::Busy, "BUSY"),
+            (DesignHostError::DeadlineExceeded, "DEADLINE_EXCEEDED"),
+            (DesignHostError::Stalled, "STALLED"),
+            (
+                DesignHostError::Panicked {
+                    message: "x".into(),
+                },
+                "PANICKED",
+            ),
+            (DesignHostError::Io("x".into()), "IO_ERROR"),
+        ] {
+            let rejection = refused(&error);
+            assert_eq!(rejection.code(), Some(v1::IssueCode::GateBlocked));
+            let blockers = rejection.issue().blockers.as_ref().expect("blockers");
+            assert_eq!(
+                (blockers.kind.as_str(), blockers.id.as_str()),
+                ("design_capture", id)
+            );
+        }
+        for (code, expected) in [
+            (ErrorCode::NotFound, v1::IssueCode::NotFound),
+            (ErrorCode::ParseError, v1::IssueCode::InvalidArgument),
+            (ErrorCode::LimitExceeded, v1::IssueCode::InvalidArgument),
+            (ErrorCode::UnsupportedFeature, v1::IssueCode::Unsupported),
+            (
+                ErrorCode::UnsupportedFilesystemAtomics,
+                v1::IssueCode::Unsupported,
+            ),
+            (
+                ErrorCode::UnsupportedPlatformJail,
+                v1::IssueCode::Unsupported,
+            ),
+        ] {
+            let rejection = refused(&engine(code));
+            assert_eq!(rejection.code(), Some(expected));
+            assert_eq!(rejection.issue().blockers, None);
         }
     }
 }

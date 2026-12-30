@@ -1500,6 +1500,9 @@ fn main() -> ExitCode {
         )
         .with_writer(std::io::stderr)
         .init();
+    if std::env::args().nth(1).as_deref() == Some(akort_daemon_workspace::design::mcp::SUBCOMMAND) {
+        return akort_daemon_workspace::design::mcp::main(std::env::args_os().skip(2));
+    }
     // Read once, before any update can swap the binary: afterwards Linux reports the unlinked inode as "<path> (deleted)".
     let install_path = match std::env::current_exe() {
         Ok(path) => path,
@@ -2335,8 +2338,11 @@ async fn run(
         let recovered_moves = akort_daemon::routing::accounts::recover_moves_async(&daemon)
             .await
             .map_err(|error| format!("account move recovery failed: {error}"))?;
-        let design_mcp =
-            akort_daemon::mcp::presets::register_builtin_akort_design_mcp(&daemon).await;
+        let design_mcp = akort_daemon::mcp::presets::register_builtin_akort_design_mcp(
+            &daemon,
+            mcp_gateway.pool(),
+        )
+        .await;
         tracing::info!(
             server_key = akort_daemon::mcp::presets::AKORT_DESIGN_SERVER_KEY,
             outcome = ?design_mcp,

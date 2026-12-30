@@ -96,9 +96,7 @@ fn deletes_reach_every_wave4_collection() {
         artifact: Some(v1::DesignArtifact {
             r#ref: reference("design_artifact", "n@1", 1),
             node_id: "n".into(),
-            source: Some(v1::design_artifact::Source::Path(
-                "ui/a.akort.design.json".into(),
-            )),
+            source: Some(v1::design_artifact::Source::Path("ui/a.akd".into())),
             content_digest: "b".repeat(64),
             revision: 1,
             ..Default::default()

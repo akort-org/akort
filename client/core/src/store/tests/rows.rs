@@ -194,9 +194,7 @@ fn keyless_and_malformed_wave4_rows_are_refused() {
     let artifact = v1::DesignArtifact {
         r#ref: reference("design_artifact", "a", 1),
         node_id: "n".into(),
-        source: Some(v1::design_artifact::Source::Path(
-            "ui/a.akort.design.json".into(),
-        )),
+        source: Some(v1::design_artifact::Source::Path("ui/a.akd".into())),
         ..Default::default()
     };
     for broken in [
@@ -205,8 +203,16 @@ fn keyless_and_malformed_wave4_rows_are_refused() {
             ..artifact.clone()
         },
         v1::DesignArtifact {
+            source: Some(v1::design_artifact::Source::Path(".akd".into())),
+            ..artifact.clone()
+        },
+        v1::DesignArtifact {
+            source: Some(v1::design_artifact::Source::Path("ui/.akd".into())),
+            ..artifact.clone()
+        },
+        v1::DesignArtifact {
             source: Some(v1::design_artifact::Source::Path(
-                ".akort.design.json".into(),
+                "ui/a.akort.design.json".into(),
             )),
             ..artifact.clone()
         },

@@ -1261,7 +1261,7 @@ fn design_gate_attach_approve_revise_waive_against_shadow() {
     let session = shadow_session();
     let controls = session.shadow_controls().unwrap();
     let digest = "d".repeat(64);
-    let path = "web/map.akort.design.json";
+    let path = "web/map.akd";
     inject(
         &controls,
         ScenarioInput::SetProjectRoot {

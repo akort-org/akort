@@ -143,10 +143,15 @@ impl AkortDaemon {
         }
         let target = crate::design::gate::canonical_design_gate_target(&target)?;
         let scope = crate::design::gate::design_gate_read_scope(&target)?;
-        self.read_state_and_sql_authorized(actor, scope, move |state, sql| {
-            crate::design::gate::get_design_gate(state, sql, &target)
-        })
-        .await
+        let unchecked = self
+            .read_state_and_sql_authorized(actor, scope, move |state, sql| {
+                crate::design::gate::get_design_gate(state, sql, &target)
+            })
+            .await?;
+        // The projection is released by now, so slow files hold up no writer.
+        tokio::task::spawn_blocking(move || unchecked.verify())
+            .await
+            .map_err(|error| Status::internal(format!("design gate check failed: {error}")))
     }
 
     pub async fn read_model_approval_policy(

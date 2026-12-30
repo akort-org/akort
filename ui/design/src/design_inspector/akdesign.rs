@@ -3,15 +3,14 @@
 use std::fmt;
 use std::sync::Arc;
 
-use gpui::{App, Context, RenderImage};
+use gpui::{App, Context};
 
-use super::model::{self, DesignDocument};
-use super::state::{ArtifactFetchState, DesignInspectorUiState, canonical_expected_sha256};
-use super::steer::collect_artifact_bytes;
-use crate::v1::{self, RenderDesignPreviewRequest, RenderDesignPreviewResponse};
-use akort_ui_kit::images::decode::{
-    MAX_IMAGE_BYTES, SupportedImageFormat, decode_image_off_thread,
+use super::fetch::{DesignProblem, Job, fetch_design};
+use super::loader::LoadedDesign;
+use super::state::{
+    ArtifactFetchState, DesignInspectorUiState, canonical_expected_sha256, reset_view,
 };
+use crate::v1::{self, RenderDesignPreviewRequest, RenderDesignPreviewResponse};
 use akort_ui_session::session::DesktopSession;
 
 mod view;
@@ -113,6 +112,11 @@ impl AkDesignSource {
 pub enum AkDesignPreviewState {
     #[default]
     Idle,
+    /// The inspector was closed; the design is asked for again when it is back on screen.
+    Released {
+        scope: AkDesignScopeKey,
+        source: AkDesignSource,
+    },
     Loading {
         scope: AkDesignScopeKey,
         source: AkDesignSource,
@@ -122,9 +126,8 @@ pub enum AkDesignPreviewState {
         scope: AkDesignScopeKey,
         source: AkDesignSource,
         response: Box<RenderDesignPreviewResponse>,
-        parsed_doc: Option<Arc<DesignDocument>>,
-        image: Option<Arc<RenderImage>>,
-        image_error: Option<String>,
+        /// Drawn from the bundle that the response names, not from its picture.
+        design: Result<Arc<LoadedDesign>, DesignProblem>,
     },
     Unavailable {
         scope: AkDesignScopeKey,
@@ -142,6 +145,7 @@ impl fmt::Debug for AkDesignPreviewState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Idle => f.write_str("Idle"),
+            Self::Released { scope, source } => write!(f, "Released({scope:?}, {source:?})"),
             Self::Loading {
                 scope,
                 source,
@@ -150,16 +154,9 @@ impl fmt::Debug for AkDesignPreviewState {
             Self::Ready {
                 scope,
                 source,
-                parsed_doc,
-                image,
-                image_error,
+                design,
                 ..
-            } => write!(
-                f,
-                "Ready({scope:?}, {source:?}, doc={}, img={}, err={image_error:?})",
-                parsed_doc.is_some(),
-                image.is_some()
-            ),
+            } => write!(f, "Ready({scope:?}, {source:?}, {design:?})"),
             Self::Unavailable {
                 scope,
                 source,
@@ -175,10 +172,17 @@ impl fmt::Debug for AkDesignPreviewState {
 }
 
 impl AkDesignPreviewState {
+    pub(super) fn release(&mut self) {
+        if let (Some(scope), Some(source)) = (self.scope().cloned(), self.source().cloned()) {
+            *self = Self::Released { scope, source };
+        }
+    }
+
     pub fn source(&self) -> Option<&AkDesignSource> {
         match self {
             Self::Idle => None,
-            Self::Loading { source, .. }
+            Self::Released { source, .. }
+            | Self::Loading { source, .. }
             | Self::Ready { source, .. }
             | Self::Unavailable { source, .. }
             | Self::Error { source, .. } => Some(source),
@@ -188,28 +192,13 @@ impl AkDesignPreviewState {
     pub fn scope(&self) -> Option<&AkDesignScopeKey> {
         match self {
             Self::Idle => None,
-            Self::Loading { scope, .. }
+            Self::Released { scope, .. }
+            | Self::Loading { scope, .. }
             | Self::Ready { scope, .. }
             | Self::Unavailable { scope, .. }
             | Self::Error { scope, .. } => Some(scope),
         }
     }
-}
-
-fn reset_selection(ui: &mut DesignInspectorUiState) {
-    ui.selected_artboard_id = None;
-    ui.selected_layer_id = None;
-    ui.hovered_layer_id = None;
-    ui.canvas_zoom = None;
-    ui.canvas_pan = (0.0, 0.0);
-    ui.collapsed_layers.clear();
-    ui.collapsed_revision = ui.collapsed_revision.wrapping_add(1);
-    ui.cached_tree_flat = None;
-    ui.cached_canvas_flat = None;
-    ui.layer_list_state = None;
-    ui.layer_list_key.clear();
-    ui.layer_list_count = 0;
-    ui.last_status = None;
 }
 
 pub fn open_akdesign_source(
@@ -240,9 +229,11 @@ pub fn open_akdesign_source_with_target(
             AkDesignPreviewState::Ready {
                 scope: cur_scope,
                 source: cur_src,
+                design,
                 ..
             } => {
                 same_target
+                    && design.is_ok()
                     && matches!(source, AkDesignSource::Inline { .. })
                     && *cur_scope == scope
                     && *cur_src == source
@@ -266,9 +257,9 @@ pub fn refresh_akdesign_source(session: &DesktopSession, cx: &mut Context<Deskto
 }
 
 pub fn close_akdesign_source(cx: &mut Context<DesktopSession>) {
-    let ui = cx.default_global::<DesignInspectorUiState>();
-    ui.clear_akdesign();
-    reset_selection(ui);
+    reset_view(cx);
+    cx.default_global::<DesignInspectorUiState>()
+        .clear_akdesign();
     cx.notify();
 }
 
@@ -385,15 +376,13 @@ fn start_load(
     cx: &mut Context<DesktopSession>,
 ) {
     let (target, scope, req) = build_req(session, &source, target_override.as_ref());
+    reset_view(cx);
     let generation = {
         let ui = cx.default_global::<DesignInspectorUiState>();
         ui.akdesign_generation = ui.akdesign_generation.wrapping_add(1);
-        // Bump fetch_generation so stale gate fetches and cached layer trees cannot collide.
-        ui.fetch_generation = ui.fetch_generation.wrapping_add(1);
         if matches!(ui.fetch_state, ArtifactFetchState::Loading { .. }) {
-            ui.fetch_state = ArtifactFetchState::Idle;
+            ui.drop_review_design();
         }
-        reset_selection(ui);
         let g = ui.akdesign_generation;
         ui.akdesign_target = target_override;
         ui.akdesign_state = AkDesignPreviewState::Loading {
@@ -403,14 +392,9 @@ fn start_load(
         };
         g
     };
-    let (svg, bg, rt) = (
-        cx.svg_renderer(),
-        cx.background_executor().clone(),
-        session.rt.clone(),
-    );
-    let handle = rt.spawn(session.render_design_preview(req));
-    cx.spawn(async move |this, cx| {
-        let resp = match handle.await {
+    let job = Job::spawn(&session.rt, session.render_design_preview(req));
+    let previewing = cx.spawn(async move |this, cx| {
+        let resp = match job.join().await {
             Ok(Ok(r)) => r,
             Ok(Err(e)) => {
                 let s = AkDesignPreviewState::Error {
@@ -434,10 +418,7 @@ fn start_load(
                 );
             }
         };
-        if !resp.unavailable_reason.is_empty()
-            && resp.png_artifact_id.is_empty()
-            && resp.inspector_json.is_empty()
-        {
+        if resp.bundle_artifact_id.is_empty() && !resp.unavailable_reason.is_empty() {
             let s = AkDesignPreviewState::Unavailable {
                 scope,
                 source,
@@ -445,69 +426,36 @@ fn start_load(
             };
             return finish(&this, generation, s, cx);
         }
-        let parsed_doc = (!resp.inspector_json.is_empty())
-            .then(|| {
-                model::parse_design_document(resp.inspector_json.as_bytes())
-                    .ok()
-                    .map(Arc::new)
-            })
-            .flatten();
-        let (image, image_error) =
-            fetch_png(&this, &rt, &bg, svg, target, generation, &resp, cx).await;
+        let design = if resp.bundle_artifact_id.is_empty() || resp.content_sha256.is_empty() {
+            Err(DesignProblem::failed(
+                "BUNDLE_MISSING",
+                "The host sent a preview without the design it was made from",
+            ))
+        } else {
+            let fetched = this.update(cx, |session, cx| {
+                let ui = cx.default_global::<DesignInspectorUiState>();
+                (ui.akdesign_generation == generation).then(|| {
+                    let sha256 = canonical_expected_sha256(&resp.content_sha256).to_owned();
+                    let rpc = session.fetch_artifact(target, &resp.bundle_artifact_id, &sha256);
+                    fetch_design(session, rpc, sha256, None)
+                })
+            });
+            // The owner moved on, or the session is gone.
+            let Some(fetched) = fetched.ok().flatten() else {
+                return;
+            };
+            fetched.await
+        };
         let next = AkDesignPreviewState::Ready {
             scope,
             source,
             response: Box::new(resp),
-            parsed_doc,
-            image,
-            image_error,
+            design,
         };
         finish(&this, generation, next, cx);
-    })
-    .detach();
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn fetch_png(
-    this: &gpui::WeakEntity<DesktopSession>,
-    rt: &tokio::runtime::Runtime,
-    bg: &gpui::BackgroundExecutor,
-    svg: gpui::SvgRenderer,
-    target: v1::Target,
-    generation: u64,
-    resp: &RenderDesignPreviewResponse,
-    cx: &mut gpui::AsyncApp,
-) -> (Option<Arc<RenderImage>>, Option<String>) {
-    if resp.png_artifact_id.is_empty() {
-        return (None, None);
-    }
-    let sha = canonical_expected_sha256(&resp.png_sha256).to_owned();
-    let id = resp.png_artifact_id.clone();
-    let rpc = this.update(cx, |s, cx| {
-        (cx.default_global::<DesignInspectorUiState>()
-            .akdesign_generation
-            == generation)
-            .then(|| s.fetch_artifact(target, &id, &sha))
     });
-    let Some(rpc) = rpc.ok().flatten() else {
-        return (None, None);
-    };
-    let fetch = rt.spawn(async move {
-        let stream = rpc.await.map_err(|e| e.to_string())?;
-        collect_artifact_bytes(stream, MAX_IMAGE_BYTES)
-            .await
-            .map_err(|e| e.to_string())
-    });
-    match fetch.await {
-        Ok(Ok(bytes)) => {
-            match decode_image_off_thread(SupportedImageFormat::Png, bytes, svg, bg).await {
-                Ok((im, _, _)) => (Some(im), None),
-                Err(e) => (None, Some(e.to_string())),
-            }
-        }
-        Ok(Err(e)) => (None, Some(e)),
-        Err(j) => (None, Some(format!("artifact fetch task failed: {j}"))),
-    }
+    cx.default_global::<DesignInspectorUiState>().previewing = Some(previewing);
+    cx.notify();
 }
 
 fn finish(
@@ -526,14 +474,6 @@ fn commit_state(generation: u64, next: AkDesignPreviewState, cx: &mut App) {
     let ui = cx.default_global::<DesignInspectorUiState>();
     if ui.akdesign_generation != generation {
         return;
-    }
-    if let AkDesignPreviewState::Ready {
-        parsed_doc: Some(doc),
-        ..
-    } = &next
-    {
-        reset_selection(ui);
-        ui.selected_artboard_id = doc.artboards.first().map(|b| b.id.clone());
     }
     ui.akdesign_state = next;
 }

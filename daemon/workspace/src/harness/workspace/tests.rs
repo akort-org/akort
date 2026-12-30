@@ -133,3 +133,117 @@ fn any_other_unbound_imported_project_says_it_is_not_bound() {
         assert!(error.to_string().contains("not bound to a folder"));
     }
 }
+
+#[test]
+fn a_mission_may_target_the_configured_folder_only_while_it_is_there() {
+    let dir = TempDir::new("workspace-eligible");
+    let base = std::fs::canonicalize(&dir.0).unwrap();
+    let folders = ["bound", "configured", "tracked"].map(|name| base.join(name));
+    std::fs::create_dir(&folders[1]).unwrap();
+    let resolver = WorkspaceResolver::new([("ws".to_owned(), folders[1].clone())]).unwrap();
+    let [bound, configured, tracked] = folders.each_ref().map(|folder| {
+        let folder = crate::import::strip_windows_verbatim(folder);
+        folder.to_str().unwrap().to_owned()
+    });
+    let sql = rusqlite::Connection::open_in_memory().unwrap();
+    sql.execute_batch(
+        "CREATE TABLE project_repo_bindings (project_id TEXT PRIMARY KEY, repo_root TEXT NOT NULL);
+         CREATE TABLE project_settings (project_id TEXT, icon_kind, icon_value, icon_color, favicon_path, archived);
+         CREATE TABLE project_tracked_folders (project_id TEXT, ordinal INTEGER, folder_path TEXT, folder_name TEXT);",
+    )
+    .unwrap();
+    sql.execute(
+        "INSERT INTO project_repo_bindings VALUES ('p1', ?1)",
+        [&bound],
+    )
+    .unwrap();
+    for (ordinal, folder) in [&tracked, &configured].into_iter().enumerate() {
+        sql.execute(
+            "INSERT INTO project_tracked_folders VALUES ('p1', ?1, ?2, '')",
+            rusqlite::params![ordinal as i64, folder],
+        )
+        .unwrap();
+    }
+    let mut project = v1::Project {
+        r#ref: Some(v1::Ref {
+            id: "p1".into(),
+            ..Default::default()
+        }),
+        workspace_ref: Some(v1::Ref {
+            kind: crate::projects::WORKSPACE_REF_KIND.into(),
+            id: "ws".into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let eligible = |project: &v1::Project| {
+        crate::projects::eligible_project_folders(&sql, Some(&resolver), project)
+    };
+    let in_order = [bound.clone(), configured.clone(), tracked.clone()];
+    assert_eq!(eligible(&project), in_order, "each folder once");
+
+    sql.execute("DELETE FROM project_tracked_folders WHERE ordinal = 1", [])
+        .unwrap();
+    assert_eq!(eligible(&project), in_order);
+    std::fs::remove_dir(&folders[1]).unwrap();
+    assert_eq!(eligible(&project), [bound.clone(), tracked.clone()]);
+    std::fs::create_dir(&folders[1]).unwrap();
+    project.workspace_ref.as_mut().unwrap().kind = DIR_BINDING_KIND.into();
+    assert_eq!(eligible(&project), [bound, tracked]);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_vanished_configured_folder_does_not_vouch_for_its_unspaced_sibling() {
+    let dir = TempDir::new("workspace-spaced");
+    let base = std::fs::canonicalize(&dir.0).unwrap();
+    let [state_dir, spaced, sibling] = ["state", "ws ", "ws"].map(|name| base.join(name));
+    for folder in [&state_dir, &spaced, &sibling] {
+        std::fs::create_dir(folder).unwrap();
+    }
+    let resolver = WorkspaceResolver::new([("ws-1".to_owned(), spaced.clone())]).unwrap();
+    let sql = rusqlite::Connection::open_in_memory().unwrap();
+    sql.execute_batch(
+        "CREATE TABLE project_repo_bindings (project_id TEXT PRIMARY KEY, repo_root TEXT NOT NULL);
+         CREATE TABLE project_settings (project_id TEXT, icon_kind, icon_value, icon_color, favicon_path, archived);
+         CREATE TABLE project_tracked_folders (project_id TEXT, ordinal INTEGER, folder_path TEXT, folder_name TEXT);",
+    )
+    .unwrap();
+    let mut state = DaemonState::default();
+    let project = v1::Project {
+        workspace_ref: Some(v1::Ref {
+            kind: crate::projects::WORKSPACE_REF_KIND.into(),
+            id: "ws-1".into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    state.tables.projects.insert("p1".into(), project);
+    let target = sibling.to_str().unwrap().to_owned();
+    let mission = v1::Mission {
+        project_id: "p1".into(),
+        target_folders: vec![target.clone()],
+        ..Default::default()
+    };
+    state.tables.missions.insert("m1".into(), mission);
+    let resolve = || {
+        resolve_mission_or_project_workspace(
+            &state,
+            Some(&sql),
+            Some(&resolver),
+            Some(&state_dir),
+            "p1",
+            Some("m1"),
+        )
+    };
+    assert_eq!(resolve().unwrap().cwd, sibling);
+    std::fs::remove_dir(&spaced).unwrap();
+    assert_eq!(resolve().unwrap_err(), ineligible_target(&target));
+
+    sql.execute(
+        "INSERT INTO project_tracked_folders VALUES ('p1', 0, ?1, '')",
+        [&target],
+    )
+    .unwrap();
+    assert_eq!(resolve().unwrap().cwd, sibling, "tracked on its own");
+}

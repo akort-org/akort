@@ -92,7 +92,7 @@ async fn contained_stdio_resolves_bare_command_via_workspace_relative_path_env()
     assert!(matches!(err, McpError::PermissionDenied(_)), "{err:?}");
 
     #[cfg(target_os = "linux")]
-    if akort_daemon::containment::probe_containment_available(&policy).is_ok() {
+    if let Some(policy) = super::akort_design_mcp::containment_or_skip("contained_stdio_bare") {
         let resolver = Arc::new(WorkspaceResolver::new([("ws-path".into(), ws_dir)]).unwrap());
         let pool = ExternalMcpPool::with_config(
             ExternalPoolConfig::new()

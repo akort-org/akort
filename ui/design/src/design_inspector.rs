@@ -3,9 +3,9 @@
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, App, ClickEvent, ClipboardItem, Context, FontWeight, InteractiveElement,
-    IntoElement, ListAlignment, ListOffset, ListState, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, div, list, prelude::FluentBuilder as _, px,
+    AnyElement, App, ClickEvent, Context, FontWeight, InteractiveElement, IntoElement,
+    ParentElement, SharedString, StatefulInteractiveElement, Styled, div,
+    prelude::FluentBuilder as _, px,
 };
 
 use crate::v1;
@@ -14,23 +14,31 @@ use akort_ui_kit::layout::LayoutRects;
 use akort_ui_kit::text_input::{self, TextInput, TextInputConfig, TextInputEvent};
 use akort_ui_kit::theme::{self, AgentState, radius};
 use akort_ui_session::session::DesktopSession;
+use scene::ArtifactSource;
 
 pub mod akdesign;
-pub mod canvas;
 pub mod decision;
+pub mod fetch;
+mod findings;
 mod gate;
 mod layers;
-pub mod model;
+pub mod loader;
 #[doc(hidden)]
 pub mod open;
+pub mod picture_canvas;
 mod pin;
+mod presence;
 mod receipt;
-pub mod redline;
 pub mod review;
+pub mod scene;
 mod sections;
+mod selection;
 pub mod state;
 pub mod steer;
-pub mod tokens;
+#[cfg(test)]
+mod test_support;
+mod tokens;
+mod viewer;
 
 pub use akdesign::{
     AkDesignPreviewState, AkDesignSource, close_akdesign_source, open_akdesign_source,
@@ -41,21 +49,17 @@ pub use decision::{
     GateDecision, PendingDecision, trigger_approve, trigger_revise, trigger_revoke_waiver,
     trigger_waive,
 };
-pub use model::{
-    Bounds, DesignDocument, ExternalFigMeta, FigRef, FlatLayerList, FlatLayerRow, LaidOutLayer,
-    LayerKind, MAX_INSPECTOR_ARTBOARDS, MAX_INSPECTOR_ARTIFACT_BYTES, MAX_INSPECTOR_DEPTH,
-    MAX_INSPECTOR_LAYERS, SCHEMA_VERSION, Stack, Tokens,
-};
+pub use fetch::{DesignProblem, ProblemKind};
 pub use pin::trigger_pin_note;
 pub use review::{
-    DisplayedDesign, confirm_feedback, feedback_block, pin_block, review_block,
+    DisplayedDesign, approve_block, confirm_feedback, feedback_block, pin_block, review_block,
     review_newer_design, sync_displayed_design,
 };
+pub use selection::{select_artboard, toggle_layer_collapse};
 pub use state::{
     ArtifactCacheKey, ArtifactFetchState, DesignInspectorUiState, GateFeedbackMode, PendingPin,
-    active_design_artifact, cached_canvas_layers, cached_tree_layers, canonical_expected_sha256,
-    ensure_artifact_loaded, reset_ui_state, resolve_inspector_node_id, retry_artifact_fetch,
-    select_node, sync_selected_node, toggle_layer_collapse,
+    active_design_artifact, canonical_expected_sha256, ensure_artifact_loaded, reset_ui_state,
+    resolve_inspector_node_id, retry_artifact_fetch, select_node, sync_selected_node,
 };
 
 const PIN_INPUT_KEY: &str = "design-inspector-pin-note";
@@ -164,7 +168,9 @@ fn section_card_with(label: &'static str, action: Option<AnyElement>, bump: f32)
         )
 }
 
+/// At most two decimals, because the engine computes in `f32`.
 fn format_number(v: f64) -> String {
+    let v = (v * 100.0).round() / 100.0;
     let v = if v == 0.0 { 0.0 } else { v };
     format!("{v}")
 }
@@ -182,99 +188,107 @@ fn render_status_line(bump: f32, cx: &mut Context<DesktopSession>) -> Option<gpu
     )
 }
 
-/// The slim bar above the canvas; `modes` is empty for previews without notes.
-fn render_canvas_bar(
-    modes: Option<gpui::Div>,
-    bump: f32,
-    cx: &mut Context<DesktopSession>,
-) -> gpui::Div {
-    row(12.0)
-        .flex_none()
-        .h(px(44.0))
-        .px(px(12.0))
-        .border_b_1()
-        .border_color(theme::HAIRLINE)
-        .children(modes)
-        .child(div().flex_1())
-        .child(canvas::render_zoom_control(bump, cx))
+/// The design under review, once it is loaded.
+fn viewed_design<'a>(
+    shown: Option<&'a DisplayedDesign>,
+    fetch_state: &'a ArtifactFetchState,
+    selected_artboard: Option<&str>,
+) -> Option<viewer::Viewed<'a>> {
+    let shown = shown.filter(|shown| is_native(&shown.artifact))?;
+    let design = fetch_state.design()?;
+    Some(viewer::Viewed {
+        design,
+        artboard: selection::active_artboard(design, selected_artboard)?,
+        artifact: Some(&shown.key),
+    })
 }
 
 fn render_center_pane(
     session: &DesktopSession,
-    artifact: Option<&v1::DesignArtifact>,
-    artboard_id: Option<&str>,
+    shown: Option<&DisplayedDesign>,
     fetch_state: &ArtifactFetchState,
+    viewed: Option<viewer::Viewed<'_>>,
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
-    let empty = |icon, title: &'static str, body: String| {
-        components::empty_state(icon, title, body).into_any_element()
+    let empty = |title: &'static str, body: String| {
+        components::empty_state("drafting-compass", title, body).into_any_element()
     };
-    let Some(artifact) = artifact else {
+    let Some(DisplayedDesign { key, artifact }) = shown else {
         return empty(
-            "drafting-compass",
             "No design attached",
             "The agent has not attached a design to this step yet.".to_owned(),
         );
     };
-    if !is_native(artifact) {
-        return col(0.0)
-            .size_full()
-            .items_center()
-            .justify_center()
-            .p(px(24.0))
-            .child(
-                div()
-                    .w_full()
-                    .max_w(px(420.0))
-                    .child(sections::render_external_fig_card(
-                        Some(artifact),
-                        None,
-                        bump,
-                    )),
-            )
+    match ArtifactSource::of(artifact) {
+        Some(ArtifactSource::Native { .. }) => {}
+        Some(source @ ArtifactSource::LinkedFigma { reference }) => {
+            let card = sections::render_linked_figma_card(source, reference, bump, cx);
+            return col(0.0)
+                .size_full()
+                .items_center()
+                .justify_center()
+                .p(px(24.0))
+                .child(div().w_full().max_w(px(420.0)).child(card))
+                .into_any_element();
+        }
+        None => {
+            return empty(
+                "No design file",
+                "This version names neither a file nor a link.".to_owned(),
+            );
+        }
+    }
+    if let Some(viewed) = viewed {
+        return viewer::render_stage("design-inspector-canvas", viewed, bump, cx)
+            .children(pin::render_pin_composer(session, bump, cx))
             .into_any_element();
     }
-    let (key, doc) = match fetch_state {
-        ArtifactFetchState::Loaded { key, doc } => (key, doc),
-        ArtifactFetchState::Error { message, .. } => {
-            return empty(
-                "circle-x",
-                "This design could not be opened",
-                message.clone(),
-            );
+    match fetch_state {
+        ArtifactFetchState::Loaded { .. } => viewer::render_no_artboards(),
+        ArtifactFetchState::Error { problem, .. } => {
+            let node_id = key.node_id.clone();
+            viewer::render_problem(
+                "design-problem",
+                "design-open-retry",
+                problem,
+                move |session, cx| retry_artifact_fetch(session, &node_id, cx),
+                cx,
+            )
         }
-        ArtifactFetchState::Loading { .. } | ArtifactFetchState::Idle => {
-            return empty(
-                "drafting-compass",
-                "Opening the design",
-                format!("Fetching version {}.", artifact.revision),
-            );
-        }
-    };
-    let modes = pin::render_mode_switch(cx);
+        ArtifactFetchState::Loading { .. } | ArtifactFetchState::Idle => empty(
+            "Opening the design",
+            format!("Fetching version {}.", artifact.revision),
+        ),
+    }
+}
+
+/// Whether the design is a file that Akort can draw, not a linked Figma file.
+fn is_native(artifact: &v1::DesignArtifact) -> bool {
+    matches!(
+        ArtifactSource::of(artifact),
+        Some(ArtifactSource::Native { .. })
+    )
+}
+
+/// Renders the inspector body mounted by Details; its designs are let go once it leaves the screen.
+pub fn render_design_inspector_body(
+    session: &DesktopSession,
+    bump: f32,
+    cx: &mut Context<DesktopSession>,
+) -> AnyElement {
     col(0.0)
+        .relative()
+        .flex_1()
+        .min_h_0()
         .size_full()
-        .child(render_canvas_bar(Some(modes), bump, cx))
-        .child(canvas::render_canvas(doc, key, artboard_id, bump, cx))
-        .children(pin::render_pin_composer(session, bump, cx))
+        .child(render_body(session, bump, cx))
+        .child(presence::render_presence(cx.weak_entity()))
         .into_any_element()
 }
 
-fn is_native(artifact: &v1::DesignArtifact) -> bool {
-    !model::is_external_fig_artifact(artifact) && model::is_native_design_artifact(artifact)
-}
-
-/// The selected artboard, falling back to the document's first.
-fn active_artboard_id(doc: &DesignDocument, selected: Option<&str>) -> Option<String> {
-    selected
-        .filter(|id| doc.artboards.iter().any(|board| board.id == *id))
-        .or_else(|| doc.artboards.first().map(|board| board.id.as_str()))
-        .map(str::to_owned)
-}
-
-/// Renders the inspector body mounted by Details; returns the full gate header and panes.
-pub fn render_design_inspector_body(
+/// The gate header and panes, a preview, or what there is to say instead.
+fn render_body(
     session: &DesktopSession,
     bump: f32,
     cx: &mut Context<DesktopSession>,
@@ -304,40 +318,26 @@ pub fn render_design_inspector_body(
     };
 
     let shown = sync_displayed_design(session, &node_id, cx);
-    let artifact = shown.as_ref().map(|shown| &shown.artifact);
-    if let Some(artifact) = artifact.filter(|a| is_native(a)) {
-        ensure_artifact_loaded(session, &node_id, artifact, cx);
+    if let Some(shown) = shown.as_ref().filter(|shown| is_native(&shown.artifact)) {
+        ensure_artifact_loaded(session, &node_id, &shown.artifact, cx);
     }
-    let (fetch_state, selected_artboard) = {
-        let ui = cx.default_global::<DesignInspectorUiState>();
-        (ui.fetch_state.clone(), ui.selected_artboard_id.clone())
-    };
-    let loaded = match &fetch_state {
-        ArtifactFetchState::Loaded { doc, .. } if artifact.is_some_and(is_native) => {
-            active_artboard_id(doc, selected_artboard.as_deref()).map(|id| (doc.clone(), id))
-        }
-        _ => None,
-    };
-    let right = loaded.as_ref().map(|(doc, artboard_id)| {
-        let ui = cx.default_global::<DesignInspectorUiState>();
-        if ui.selected_artboard_id.is_none() {
-            ui.selected_artboard_id = Some(artboard_id.clone());
-        }
-        let tree = cached_tree_layers(doc, artboard_id, cx);
-        let canvas = cached_canvas_layers(doc, artboard_id, cx);
-        let inspected = sections::Inspected {
-            doc,
-            artifact,
-            key: shown.as_ref().map(|shown| &shown.key),
-            artboard_id,
-            tree: &tree,
-            canvas: &canvas,
-        };
-        sections::render_inspector_pane(session, Some(inspected), None, bump, cx)
-    });
-    let artboard_id = loaded.as_ref().map(|(_, id)| id.as_str());
+    let ui = cx.default_global::<DesignInspectorUiState>();
+    let (fetch_state, selected) = (ui.fetch_state.clone(), ui.selected_artboard_id.clone());
+    let document_notes = ui.document_notes.clone();
+    let viewed = viewed_design(shown.as_ref(), &fetch_state, selected.as_deref());
+    if let Some(viewed) = viewed {
+        viewer::show(session, viewed, cx);
+    }
     let header = gate::render_gate_header(session, &node_id, shown.as_ref(), bump, cx);
-    let center = render_center_pane(session, artifact, artboard_id, &fetch_state, bump, cx);
+    let center = render_center_pane(session, shown.as_ref(), &fetch_state, viewed, bump, cx);
+    let is_shown_native = shown
+        .as_ref()
+        .is_some_and(|shown| is_native(&shown.artifact));
+    let design = fetch_state.design().filter(|_| is_shown_native);
+    let right = design.map(|design| {
+        let findings = findings::render_review_findings(design, document_notes.as_ref(), bump, cx);
+        sections::render_inspector_pane(findings, viewed, bump, cx)
+    });
     render_split(header, center, right)
 }
 
@@ -409,6 +409,13 @@ mod tests {
     }
 
     #[test]
+    fn numbers_hide_the_noise_of_single_precision() {
+        assert_eq!(format_number(f64::from(33.3_f32)), "33.3");
+        assert_eq!(format_number(100.25), "100.25");
+        assert_eq!(format_number(-0.001), "0");
+    }
+
+    #[test]
     fn design_inspector_source_has_no_animations() {
         let with_animation = format!(".with_{}(", "animation");
         let animation_new = format!("{}::new(", "Animation");
@@ -418,8 +425,8 @@ mod tests {
             include_str!("design_inspector.rs"),
             include_str!("design_inspector/akdesign.rs"),
             include_str!("design_inspector/akdesign/view.rs"),
-            include_str!("design_inspector/canvas.rs"),
             include_str!("design_inspector/decision.rs"),
+            include_str!("design_inspector/findings.rs"),
             include_str!("design_inspector/gate.rs"),
             include_str!("design_inspector/layers.rs"),
             include_str!("design_inspector/open.rs"),
@@ -428,6 +435,8 @@ mod tests {
             include_str!("design_inspector/review.rs"),
             include_str!("design_inspector/sections.rs"),
             include_str!("design_inspector/state.rs"),
+            include_str!("design_inspector/tokens.rs"),
+            include_str!("design_inspector/viewer.rs"),
         ] {
             assert!(!source.contains(&with_animation), "animation found");
             assert!(!source.contains(&animation_new), "animation found");

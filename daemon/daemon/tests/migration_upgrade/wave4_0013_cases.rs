@@ -395,14 +395,14 @@ pub(crate) fn wave4_0013_cases() -> Vec<Case> {
             "F397 a design row for rowid checks",
             "INSERT INTO design_approvals (rowid, plan_id, node_id, revision, artifact_kind,
                artifact_ref, content_digest, gate_state, created_at_ms)
-             VALUES (5, 'f397-plan', 'f397-node', 1, 'external_fig', 'figma://f397', 'd', 'pending', 1)",
+             VALUES (50, 'f397-plan', 'f397-node', 1, 'external_fig', 'figma://f397', 'd', 'pending', 1)",
         ),
         refused(
             "F397 REPLACE colliding with an existing design rowid",
             "design_approvals rows are never replaced",
             "INSERT OR REPLACE INTO design_approvals (rowid, plan_id, node_id, revision,
                artifact_kind, artifact_ref, content_digest, gate_state, created_at_ms)
-             VALUES (5, 'f397-plan', 'f397-other', 1, 'external_fig', 'figma://f397', 'd', 'pending', 1)",
+             VALUES (50, 'f397-plan', 'f397-other', 1, 'external_fig', 'figma://f397', 'd', 'pending', 1)",
         ),
         refused(
             "F397 rewriting a design rowid",

@@ -101,7 +101,7 @@ def skipped_validation(reason: str) -> SourceValidation:
 def _workspace_target(root: Path, source_rel: str) -> tuple[Path, str]:
     workspace, ws_source, _ = resolve_akd_workspace(root, source_rel, None)
     pure = PurePosixPath(ws_source)
-    covered = pure.suffix == ".akdesign" and pure.parts[0] in _MODULE_DIRS
+    covered = pure.suffix in AKD_SUFFIXES and pure.parts[0] in _MODULE_DIRS
     if covered and os.path.lexists(workspace / WORKSPACE_MANIFEST):
         return workspace, WORKSPACE_MANIFEST
     return workspace, ws_source

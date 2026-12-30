@@ -5,12 +5,11 @@ use std::path::{Path, PathBuf};
 use akort_proto::v1;
 
 use crate::daemon::AkortDaemon;
-use crate::design::binary::{
-    AkortDesignBinaryResolution, canonical_executable_file, resolve_akort_design_binary,
-};
+use crate::design::mcp::{ROOT_FLAG, SUBCOMMAND};
 use crate::harness::MCP_SERVER_GENERATION_META_PREFIX;
 use crate::mcp::pool::{
-    ConfigValue, ExternalMcpServerConfig, ExternalMcpTransport, MCP_SERVER_CONFIG_META_PREFIX,
+    ConfigValue, ExternalMcpPool, ExternalMcpServerConfig, ExternalMcpTransport,
+    MCP_SERVER_CONFIG_META_PREFIX,
 };
 pub use crate::preset_provenance::{
     AKORT_DESIGN_SERVER_KEY, MCP_BUILTIN_PRESET_META_PREFIX, PRESET_PROVENANCE_OWNER_MANAGED,
@@ -34,7 +33,7 @@ pub const AKORT_DESIGN_RAW_SCHEMA_TOKEN_BUDGET: usize = 900;
 // 6 tools stay <= 900 raw tokens plus ~29 tokens for the ext__akort-design__ prefix.
 pub const AKORT_DESIGN_SCHEMA_TOKEN_BUDGET: usize = 950;
 
-pub const AKORT_DESIGN_WORKSPACE_ROOT_FLAG: &str = "--root";
+pub const AKORT_DESIGN_WORKSPACE_ROOT_FLAG: &str = ROOT_FLAG;
 
 pub const AKORT_DESIGN_ALLOWED_ROLES: [&str; 9] = [
     "root",
@@ -55,11 +54,12 @@ pub enum AkortDesignMcpStatus {
     Unavailable { reason: String },
 }
 
-pub fn akort_design_server_config(binary_path: &Path) -> ExternalMcpServerConfig {
+/// `akortd` is the path of the daemon's own binary, which also is the design MCP server.
+pub fn akort_design_server_config(akortd: &Path) -> ExternalMcpServerConfig {
     ExternalMcpServerConfig {
         transport: ExternalMcpTransport::Stdio {
-            command: binary_path.to_string_lossy().into_owned(),
-            args: vec![ConfigValue::Plain("mcp".into())],
+            command: akortd.to_string_lossy().into_owned(),
+            args: vec![ConfigValue::Plain(SUBCOMMAND.into())],
             env: BTreeMap::new(),
         },
         allowed_roles: Some(
@@ -82,19 +82,34 @@ pub fn akort_design_server_config(binary_path: &Path) -> ExternalMcpServerConfig
     }
 }
 
-pub async fn register_builtin_akort_design_mcp(daemon: &AkortDaemon) -> AkortDesignMcpStatus {
-    register_builtin_akort_design_mcp_with(daemon, resolve_akort_design_binary()).await
+/// Registers the binary that `pool` protects, so that the two cannot disagree about it.
+pub async fn register_builtin_akort_design_mcp(
+    daemon: &AkortDaemon,
+    pool: &ExternalMcpPool,
+) -> AkortDesignMcpStatus {
+    register_builtin_akort_design_mcp_with(daemon, served_binary(pool)).await
+}
+
+fn served_binary(pool: &ExternalMcpPool) -> Result<PathBuf, String> {
+    if cfg!(not(unix)) {
+        return Err(format!(
+            "designs are not supported on {} yet: the design engine cannot confine itself to a folder there (UNSUPPORTED_PLATFORM_JAIL)",
+            std::env::consts::OS
+        ));
+    }
+    pool.protected_executable()
 }
 
 fn prepare_preset_payload(
-    resolution: AkortDesignBinaryResolution,
+    akortd: Result<PathBuf, String>,
 ) -> Result<(PathBuf, String, String), String> {
-    let raw_binary = match resolution {
-        AkortDesignBinaryResolution::Available { path, .. } => path,
-        AkortDesignBinaryResolution::Unavailable { reason } => return Err(reason),
-    };
-    let binary = canonical_executable_file(&raw_binary)
-        .map_err(|reason| format!("built-in {AKORT_DESIGN_SERVER_KEY} binary invalid: {reason}"))?;
+    let binary = akortd?;
+    if binary.to_str().is_none() {
+        return Err(format!(
+            "the path of the akortd binary {} is not UTF-8",
+            binary.display()
+        ));
+    }
     let config = akort_design_server_config(&binary);
     let encoded = serde_json::to_string(&config)
         .map_err(|err| format!("serialize built-in {AKORT_DESIGN_SERVER_KEY} config: {err}"))?;
@@ -106,11 +121,11 @@ fn prepare_preset_payload(
 
 pub async fn register_builtin_akort_design_mcp_with(
     daemon: &AkortDaemon,
-    resolution: AkortDesignBinaryResolution,
+    akortd: Result<PathBuf, String>,
 ) -> AkortDesignMcpStatus {
-    let desired = prepare_preset_payload(resolution);
+    let desired = prepare_preset_payload(akortd);
     if let Err(reason) = &desired {
-        tracing::info!(
+        tracing::warn!(
             server_key = AKORT_DESIGN_SERVER_KEY,
             %reason,
             "built-in akort-design MCP preset unavailable"
@@ -237,3 +252,6 @@ pub async fn register_builtin_akort_design_mcp_with(
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

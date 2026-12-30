@@ -3,6 +3,7 @@
 
 mod adopt_gate;
 mod cross_read;
+mod design_gate;
 
 mod lane_inspect_adoption {
     use crate::common::*;

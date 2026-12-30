@@ -1,6 +1,11 @@
 //! Which design revision is on screen, and whether feedback about it may still be sent.
 
+use super::loader::LoadedDesign;
+use super::picture_canvas::PictureCanvasState;
+use super::presence::PaintedFrame;
+use super::selection::active_artboard;
 use super::*;
+use gpui::WindowId;
 
 pub(super) const OUTDATED: &str = "A newer version is out. Review it first";
 const PIN_OUTDATED: &str =
@@ -112,7 +117,9 @@ pub fn review_newer_design(
     cx.notify();
 }
 
-/// Why `reviewed` cannot be decided on right now; `None` once it is the live, visible revision.
+/// Why nothing can be said about `reviewed` right now; `None` once it is the live revision and open.
+///
+/// A design that this platform cannot draw counts as open; only [`approve_block`] asks for the picture.
 pub fn review_block(
     session: &DesktopSession,
     reviewed: &ArtifactCacheKey,
@@ -133,13 +140,79 @@ pub fn review_block(
     let Some(ui) = ui else {
         return Some("Open this version first");
     };
-    if !is_native(&live.artifact) || is_loaded(ui, reviewed) {
+    match ArtifactSource::of(&live.artifact) {
+        Some(ArtifactSource::Native { .. }) => {}
+        Some(ArtifactSource::LinkedFigma { .. }) => return None,
+        None => return Some("This version has no design to review"),
+    }
+    match &ui.fetch_state {
+        ArtifactFetchState::Loaded { key, .. } if key == reviewed => None,
+        ArtifactFetchState::Error { key, problem } if key == reviewed => {
+            (!problem.is_unsupported()).then_some("The preview did not open. Refresh to try again")
+        }
+        _ => Some("Wait for the preview to open"),
+    }
+}
+
+/// Why `reviewed` cannot be approved in any window right now.
+///
+/// The latest frame of a window must show exactly this revision, its bytes and the selected artboard.
+pub fn approve_block(
+    session: &DesktopSession,
+    reviewed: &ArtifactCacheKey,
+    cx: &App,
+) -> Option<&'static str> {
+    approve_block_in(session, reviewed, None, cx)
+}
+
+/// Like [`approve_block`], but only the frame of `window` counts if there is one.
+pub(super) fn approve_block_in(
+    session: &DesktopSession,
+    reviewed: &ArtifactCacheKey,
+    window: Option<WindowId>,
+    cx: &App,
+) -> Option<&'static str> {
+    if let Some(reason) = review_block(session, reviewed, cx) {
+        return Some(reason);
+    }
+    if live_design(session, &reviewed.node_id).is_some_and(|live| !is_native(&live.artifact)) {
         return None;
     }
-    Some(match ui.fetch_state {
-        ArtifactFetchState::Error { .. } => "The preview did not open. Refresh to try again",
-        _ => "Wait for the preview to open",
-    })
+    let ui = cx.try_global::<DesignInspectorUiState>();
+    let (ui, design) = match ui.map(|ui| (ui, &ui.fetch_state)) {
+        Some((ui, ArtifactFetchState::Loaded { design, .. })) => (ui, design),
+        Some((_, ArtifactFetchState::Error { problem, .. })) => return Some(problem.heading()),
+        _ => return Some("Wait for the preview to open"),
+    };
+    let Some(artboard) = active_artboard(design, ui.selected_artboard_id.as_deref()) else {
+        return Some("This design has no artboards to approve");
+    };
+    let wanted = PaintedFrame {
+        review: Some(reviewed.clone()),
+        sha256: canonical_expected_sha256(&reviewed.content_digest).to_owned(),
+        artboard: artboard.id.clone(),
+    };
+    let windows = cx
+        .try_global::<PictureCanvasState>()
+        .filter(|_| ui.akdesign_source().is_none())
+        .map(|canvas| &canvas.windows);
+    let is_anywhere = windows.is_some_and(|all| all.painted().any(|frame| *frame == wanted));
+    if !is_anywhere {
+        return Some(undrawn_reason(design, cx));
+    }
+    let is_here = |window| windows.and_then(|all| all.painted_in(window)) == Some(&wanted);
+    (!window.is_none_or(is_here)).then_some("Look at the design in this window first")
+}
+
+fn undrawn_reason(design: &Arc<LoadedDesign>, cx: &App) -> &'static str {
+    let failed = cx.try_global::<PictureCanvasState>().is_some_and(|canvas| {
+        canvas.is_showing(design) && !canvas.has_picture() && canvas.problem().is_some()
+    });
+    if failed {
+        "This artboard could not be drawn. Refresh to try again"
+    } else {
+        "Wait for the design to be drawn"
+    }
 }
 
 fn bound_block(

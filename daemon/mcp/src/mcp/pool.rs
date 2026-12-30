@@ -45,6 +45,8 @@ use crate::process::ProcfsHost;
 #[cfg(unix)]
 use crate::process::{Liveness, ProcessHost};
 
+mod protected;
+
 pub const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 pub const DEFAULT_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -513,6 +515,8 @@ pub struct ExternalPoolConfig {
     pub http_client: Arc<dyn ExternalHttpClient>,
     /// Maps a pool key's `workspace_scope` to the stdio worker's cwd; unknown scopes get none.
     pub workspaces: Arc<WorkspaceResolver>,
+    /// Never launched from a workspace, where agents could replace it.
+    protected_executable: Option<protected::ProtectedExecutable>,
 }
 
 impl Default for ExternalPoolConfig {
@@ -530,6 +534,7 @@ impl ExternalPoolConfig {
             state_dir: None,
             http_client: Arc::new(HyperStreamableHttpClient),
             workspaces: Arc::default(),
+            protected_executable: None,
         }
     }
 
@@ -546,6 +551,7 @@ impl ExternalPoolConfig {
             state_dir,
             http_client: Arc::new(HyperStreamableHttpClient),
             workspaces: Arc::default(),
+            protected_executable: Some(protected::ProtectedExecutable::own()),
         }
     }
 
@@ -572,6 +578,12 @@ impl ExternalPoolConfig {
 
     pub fn with_workspaces(mut self, workspaces: Arc<WorkspaceResolver>) -> Self {
         self.workspaces = workspaces;
+        self
+    }
+
+    /// Resolves `path` now, so that later changes to the file cannot lift the protection.
+    pub fn with_protected_executable(mut self, path: impl AsRef<Path>) -> Self {
+        self.protected_executable = Some(protected::ProtectedExecutable::at(path.as_ref()));
         self
     }
 }
@@ -1025,6 +1037,29 @@ pub fn prepare_contained_stdio_launch(
     state_dir: &Path,
     policy: &ContainmentPolicy,
 ) -> Result<ContainedStdioLaunch, McpError> {
+    let program = resolve_contained(command, env, workspace_path)?;
+    contain_program(key, program, env, workspace_path, state_dir, policy)
+}
+
+fn resolve_contained(
+    command: &str,
+    env: &BTreeMap<String, String>,
+    workspace_path: &Path,
+) -> Result<PathBuf, McpError> {
+    let env_path = env.get("PATH").map(String::as_str);
+    crate::containment::resolve_contained_executable(command, workspace_path, env_path)
+        .map_err(|err| McpError::PermissionDenied(err.to_string()))
+}
+
+/// `canonical_exe` is launched as it is, without another look at the command.
+fn contain_program(
+    key: &PoolKey,
+    canonical_exe: PathBuf,
+    env: &BTreeMap<String, String>,
+    workspace_path: &Path,
+    state_dir: &Path,
+    policy: &ContainmentPolicy,
+) -> Result<ContainedStdioLaunch, McpError> {
     let worker_id = format!(
         "ext-{}-{}",
         key.server_key,
@@ -1034,12 +1069,6 @@ pub fn prepare_contained_stdio_launch(
         .map_err(|err| McpError::PermissionDenied(err.to_string()))?;
     let workspace_canon = std::fs::canonicalize(workspace_path)
         .map_err(|err| McpError::PermissionDenied(format!("workspace_path invalid: {err}")))?;
-    let canonical_exe = crate::containment::resolve_contained_executable(
-        command,
-        &workspace_canon,
-        env.get("PATH").map(String::as_str),
-    )
-    .map_err(|err| McpError::PermissionDenied(err.to_string()))?;
     let state_dir_canon = std::fs::canonicalize(state_dir)
         .map_err(|err| McpError::PermissionDenied(format!("state_dir invalid: {err}")))?;
     if canonical_exe.starts_with(&state_dir_canon) || state_dir_canon.starts_with(&canonical_exe) {
@@ -1081,14 +1110,11 @@ fn spawn_stdio_child(
             ));
         };
         if let Some(state_dir) = &config.state_dir {
-            let launch = prepare_contained_stdio_launch(
-                key,
-                command,
-                env,
-                workspace_path,
-                state_dir,
-                policy,
-            )?;
+            let program = resolve_contained(command, env, workspace_path);
+            if let Some(protected) = &config.protected_executable {
+                protected.guard(command, program.as_deref().ok(), workspace_path)?;
+            }
+            let launch = contain_program(key, program?, env, workspace_path, state_dir, policy)?;
             let io = SpawnIo {
                 stdin: Stdio::piped(),
                 stdout: Stdio::piped(),
@@ -1108,6 +1134,11 @@ fn spawn_stdio_child(
     let mut cmd = Command::new(command);
     cmd.env_clear();
     let path_env = std::env::var("PATH").unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin".into());
+    if let (Some(protected), Some(workspace)) = (&config.protected_executable, workspace_path) {
+        let path = env.get("PATH").unwrap_or(&path_env);
+        let program = protected::find_uncontained(command, path, workspace);
+        protected.guard(command, program.as_deref(), workspace)?;
+    }
     cmd.env("PATH", path_env);
     cmd.envs(env);
     if let Some(workspace_path) = workspace_path {
@@ -1569,6 +1600,14 @@ impl ExternalMcpPool {
             reconciled: tokio::sync::watch::Sender::new(0),
             drained_generations: RwLock::new(HashMap::new()),
             claim_settlers: Arc::default(),
+        }
+    }
+
+    /// akortd's canonical path, resolved when the config was made; the preset registers this same value.
+    pub fn protected_executable(&self) -> Result<PathBuf, String> {
+        match &self.config.protected_executable {
+            Some(protected) => protected.path(),
+            None => Err("the MCP pool was set up without the akortd binary".to_owned()),
         }
     }
 

@@ -98,6 +98,13 @@ One Rust gateway inside `daemon/mcp/src/mcp/` replaces the `N agents × M stdio 
 
 Oversized tool responses (> 32 KiB) spill to immutable `Artifact` storage and return a bounded preview plus `Ref` (`ListChunks`). `SetMcpServer(DISABLE | REMOVE)` drains in-flight calls and terminates pooled stdio processes strictly via verified `OwnedProcess.start_identity` (`process.rs`).
 
+`presets.rs` registers one built-in server, `akort-design`: `akortd` runs its own binary as `akortd design-mcp --root <workspace>` over stdio, and the pool supplies `--root`.
+
+- It serves six read-only tools: `get_metadata`, `get_design_context`, `get_variable_defs`, `get_screenshot`, `get_code_connect_map` and `verify_design`. Their schemas stay within 900 raw tokens, or 950 with the `ext__akort-design__` prefix.
+- Each call captures the files the design uses through the symlink-safe workspace reader and runs the engine on a private copy outside the workspace, on a thread with a 64 MiB stack.
+- The pool refuses to start `akortd` from a binary inside the agent's workspace, because agents can write there. Other stdio servers may use programs in the workspace.
+- On Windows the preset reports `Unavailable` with the reason and registers nothing.
+
 ## Multiplexed harness pool and fenced LRU RAM-watermark hibernation
 
 Extend `providers/types/src/descriptor.rs` (which declares the 9th capability key `low_memory` in `CAPABILITY_KEYS`) with `providers/core/src/pool.rs` and `daemon/harness/src/hibernation.rs`:

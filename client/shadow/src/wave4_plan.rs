@@ -19,7 +19,10 @@ const UI_GLOBS: &[&str] = &[
     "**/*.css",
     "**/*.scss",
     "**/*.html",
-    "**/*.akort.design.json",
+    "**/*.akd",
+    "**/*.akdesign",
+    "**/*.fig",
+    "**/akdesign.toml",
     "**/ui/**",
     "**/components/**",
 ];
@@ -39,7 +42,7 @@ const IMPORTED_WORKSPACE_KIND: &str = "imported_workspace";
 const IMPORT_THREAD_PREFIX: &str = "import-";
 const IMPORT_AUTHOR_PREFIX: &str = "import:v1:";
 
-/// A simulated `*.akort.design.json` on disk.
+/// A simulated native design file on disk.
 #[derive(Debug, Clone)]
 pub(crate) struct DesignFile {
     pub content_digest: String,
@@ -4506,7 +4509,7 @@ mod tests {
         let (backend, _controls) = ShadowBackend::atlas();
         let shared = &backend.shared;
         let digest = "a".repeat(64);
-        let path = "web/map.akort.design.json".to_owned();
+        let path = "web/map.akd".to_owned();
         let structural = {
             let mut w = shared.world.lock();
             let project = w.missions[MISSION_LIVE].mission.project_id.clone();
@@ -4626,7 +4629,7 @@ mod tests {
         let (backend, _controls) = ShadowBackend::atlas();
         let shared = &backend.shared;
         let digest = "c".repeat(64);
-        let path = "design/map.akort.design.json".to_owned();
+        let path = "design/map.akd".to_owned();
         {
             let mut w = shared.world.lock();
             let project = w.missions[MISSION_LIVE].mission.project_id.clone();

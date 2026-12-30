@@ -866,6 +866,7 @@ pub(super) async fn dispatch_plan_edit(
                 .await?;
             let (mut payload, is_error) = receipt_to_json(&receipt);
             if !is_error {
+                attach_not_launched(&receipt, &mut payload);
                 super::pipelining::attach_speculative_lanes(
                     daemon,
                     actor,
@@ -1386,6 +1387,46 @@ pub(super) async fn dispatch_lane_verify(
             "unknown lane_verify action {other:?}"
         ))),
     }
+}
+
+/// Lists the nodes an accepted `run_ready` left alone for lack of design check budget.
+fn attach_not_launched(receipt: &v1::Receipt, payload: &mut Value) {
+    let Some(issue) = receipt.issue.as_ref() else {
+        return;
+    };
+    let Some(blockers) = issue
+        .blockers
+        .as_ref()
+        .filter(|blockers| blockers.kind == plan_engine::DESIGN_VERIFICATION_BUDGET)
+    else {
+        return;
+    };
+    let node_ids = match plan_engine::decode_node_ids(&blockers.id) {
+        Ok(node_ids) => node_ids,
+        Err(error) => {
+            tracing::warn!(
+                code = "not_launched_unreadable",
+                nodes = %blockers.id,
+                %error,
+                "the nodes that run_ready left alone cannot be read"
+            );
+            payload["not_launched_error"] = json!(format!(
+                "design verification budget reached, but the node list {:?} is unreadable: {error}",
+                blockers.id
+            ));
+            return;
+        }
+    };
+    let not_launched: Vec<Value> = node_ids
+        .into_iter()
+        .map(|node_id| {
+            json!({
+                "node_id": node_id,
+                "reason": "design verification budget reached; run these nodes again",
+            })
+        })
+        .collect();
+    payload["not_launched"] = json!(not_launched);
 }
 
 /// Names what `lane_verify` could not pick a default for.
@@ -2077,6 +2118,47 @@ pub(super) mod dispatch_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn an_accepted_run_ready_names_the_nodes_it_did_not_launch() {
+        let reply = |id: &str, count: u64| {
+            let blockers = v1::Ref {
+                kind: plan_engine::DESIGN_VERIFICATION_BUDGET.into(),
+                id: id.into(),
+                ..Default::default()
+            };
+            let receipt = v1::Receipt {
+                phase: Some(v1::ReceiptPhase::Accepted as i32),
+                revision: 1,
+                issue: Some(crate::error::gate_blocked(blockers, count).into_issue()),
+                ..Default::default()
+            };
+            let (mut payload, is_error) = receipt_to_json(&receipt);
+            assert!(!is_error);
+            attach_not_launched(&receipt, &mut payload);
+            payload
+        };
+        let reason = "design verification budget reached; run these nodes again";
+        assert_eq!(
+            reply(r#"["n1","n2"]"#, 2)["not_launched"],
+            json!([
+                { "node_id": "n1", "reason": reason },
+                { "node_id": "n2", "reason": reason },
+            ])
+        );
+        assert_eq!(
+            reply(r#"["a,b"]"#, 1)["not_launched"],
+            json!([{ "node_id": "a,b", "reason": reason }])
+        );
+        let unreadable = reply("n1,n2", 2);
+        assert_eq!(unreadable.get("not_launched"), None);
+        let error = unreadable["not_launched_error"].as_str().expect("error");
+        assert!(error.contains("n1,n2"), "{error}");
+
+        let mut plain = json!({});
+        attach_not_launched(&v1::Receipt::default(), &mut plain);
+        assert_eq!(plain, json!({}));
     }
 
     #[test]

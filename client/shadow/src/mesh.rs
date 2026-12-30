@@ -1685,7 +1685,7 @@ mod tests {
         use crate::atlas::NODE_MAP_VIEW;
         let client = paired().await;
         let (lead_id, mission_id, owner_epoch) = seed_adoptable(&client);
-        let path = "web/map.akort.design.json".to_owned();
+        let path = "web/map.akd".to_owned();
         let digest = "d".repeat(64);
         {
             let mut w = client.shared.world.lock();

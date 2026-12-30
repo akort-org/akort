@@ -175,12 +175,11 @@ impl BoundedRow for v1::DesignArtifact {
         match &self.source {
             None => Err(ClientError::InvalidArgument("source is required".into())),
             Some(Source::ExternalRef(external)) => require_text("external_ref", external),
-            Some(Source::Path(path)) => match path.strip_suffix(akort_proto::DESIGN_FILE_SUFFIX) {
-                Some(stem) if !stem.is_empty() => Ok(()),
-                _ => Err(ClientError::InvalidArgument(format!(
-                    "design path must name a file ending in {}",
-                    akort_proto::DESIGN_FILE_SUFFIX
-                ))),
+            Some(Source::Path(path)) => match akort_proto::design_path_stem(path) {
+                Some(_) => Ok(()),
+                None => Err(ClientError::InvalidArgument(
+                    "design path must be a named .akd, .akdesign or .fig file".into(),
+                )),
             },
         }
     }

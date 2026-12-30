@@ -197,6 +197,7 @@ dependencies = [
  "akort-client-grpc",
  "akort-client-shadow",
  "akort-daemon",
+ "akort-design-host",
  "akort-mesh",
  "akort-proto",
  "chrono",
@@ -317,6 +318,7 @@ dependencies = [
  "akort-daemon-supervisor",
  "akort-daemon-updater",
  "akort-daemon-workspace",
+ "akort-design-host",
  "akort-host-fs",
  "akort-mesh",
  "akort-proto",
@@ -340,7 +342,6 @@ dependencies = [
  "prost",
  "rand 0.9.5",
  "rcgen",
- "resvg 0.50.0",
  "rusqlite",
  "rustix",
  "rustls",
@@ -348,7 +349,6 @@ dependencies = [
  "serde_json",
  "sha2 0.11.3",
  "snow",
- "tiny-skia",
  "tokio",
  "tokio-rustls",
  "tokio-stream",
@@ -729,6 +729,8 @@ dependencies = [
  "akort-daemon-routing",
  "akort-daemon-updater",
  "akort-daemon-workspace",
+ "akort-design",
+ "akort-design-host",
  "akort-mesh",
  "akort-proto",
  "akort-rpc",
@@ -833,27 +835,76 @@ dependencies = [
  "akort-daemon-authz",
  "akort-daemon-containment",
  "akort-daemon-kernel",
+ "akort-design",
+ "akort-design-host",
  "akort-proto",
  "akort-provider-types",
  "chrono",
  "hex",
  "rand 0.9.5",
- "resvg 0.50.0",
  "rusqlite",
  "rustix",
  "serde",
  "serde_json",
  "sha2 0.11.3",
- "taffy",
  "thiserror 2.0.21",
- "tiny-skia",
- "tokio",
  "tokio-stream",
  "tonic",
  "tracing",
  "uuid",
  "winapi-util",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "akort-design"
+version = "1.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c92a3f30cadf92cce05bf8edfb0b07fbe384a281e8bb2029cca4868e6060ce42"
+dependencies = [
+ "base64 0.22.1",
+ "cosmic-text",
+ "crc32fast",
+ "flate2",
+ "hex",
+ "image",
+ "kurbo",
+ "png",
+ "quick-xml",
+ "regex",
+ "resvg 0.50.0",
+ "roxmltree",
+ "rustix",
+ "ruzstd",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "svgtypes",
+ "taffy",
+ "thiserror 2.0.21",
+ "tiny-skia",
+ "toml 0.8.23",
+ "usvg 0.50.0",
+]
+
+[[package]]
+name = "akort-design-host"
+version = "0.1.0"
+dependencies = [
+ "akort-design",
+ "akort-proto",
+ "hex",
+ "parking_lot",
+ "prost",
+ "rand 0.9.5",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]
@@ -902,6 +953,7 @@ dependencies = [
  "akort-chat-ux",
  "akort-client",
  "akort-client-core",
+ "akort-design-host",
  "akort-proto",
  "akort-ui-chat",
  "akort-ui-design",
@@ -1245,10 +1297,11 @@ name = "akort-ui-design"
 version = "0.1.0"
 dependencies = [
  "akort-client",
+ "akort-design",
+ "akort-design-host",
  "akort-ui-kit",
  "akort-ui-session",
  "gpui",
- "serde_json",
  "tokio",
  "tokio-stream",
  "tracing",
@@ -4266,6 +4319,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "harfrust"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "865dcc4105d51c323d8fedbb2d75b5e9c8ecddf5613f74c82f851d0afbc97114"
+dependencies = [
+ "bitflags",
+ "bytemuck",
+ "read-fonts 0.46.0",
+ "smallvec",
+ "yoke",
+]
+
+[[package]]
 name = "hash32"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6847,6 +6913,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "read-fonts"
+version = "0.46.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bdaa4fffe9ff3ca2c353fa9729792805b9b3e324695ff5a081f860612e81b330"
+dependencies = [
+ "bytemuck",
+ "foldhash 0.2.0",
+ "font-types 0.12.7",
+ "once_cell",
+ "smallvec",
+ "yoke",
+]
+
+[[package]]
 name = "redox_syscall"
 version = "0.5.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7107,6 +7187,15 @@ dependencies = [
  "quick-error 1.2.3",
  "tempfile",
  "wait-timeout",
+]
+
+[[package]]
+name = "ruzstd"
+version = "0.8.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a7c1c839d570d835527c9a5e4db7cb2198683a988cb9d7293fc8674e6bd58fc8"
+dependencies = [
+ "twox-hash",
 ]
 
 [[package]]
@@ -7512,6 +7601,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "skrifa"
+version = "0.49.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a7459fb60888ad9a5f367dd293fa2fb9df142cb451aa6bfd6cd66a7d6a9b739d"
+dependencies = [
+ "bytemuck",
+ "once_cell",
+ "read-fonts 0.46.0",
+ "smallvec",
+ "yoke",
+]
+
+[[package]]
 name = "slab"
 version = "0.4.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7780,7 +7882,10 @@ version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8eab9a99a024a169fe8a903cf9d4a3b3601109bcc13bd9e3c6fff259138626c4"
 dependencies = [
+ "js-sys",
  "libc",
+ "wasm-bindgen",
+ "web-sys",
 ]
 
 [[package]]
@@ -8387,6 +8492,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "twox-hash"
+version = "2.1.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "86a801b3cea342a06d468c8710662aa29e5e05e4f5c0d62f00bbb7f2ad7941c2"
+
+[[package]]
 name = "typenum"
 version = "1.20.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8665,7 +8776,10 @@ version = "0.50.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bdb896f04730b97805bbc3191fc57e4bf03face0f14577dd42e783c4d8c98802"
 dependencies = [
+ "base64 0.23.1",
  "data-url",
+ "fontdb 0.24.0",
+ "harfrust 0.15.0",
  "imagesize",
  "kurbo",
  "log",
@@ -8673,9 +8787,14 @@ dependencies = [
  "roxmltree",
  "simplecss",
  "siphasher",
+ "skrifa 0.49.0",
  "strict-num",
  "svgtypes",
  "tiny-skia-path",
+ "unicode-bidi",
+ "unicode-script",
+ "unicode-vo",
+ "xmlwriter",
 ]
 
 [[package]]

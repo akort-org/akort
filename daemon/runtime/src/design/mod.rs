@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! The preview bridge, beside the design modules of the workspace crate.
+//! Design previews, beside the design modules of the workspace crate.
 
-pub mod akd_bridge;
-
-pub(crate) use akort_daemon_workspace::design::{binary, engine};
+pub mod preview;
 
 pub(crate) mod gate {
     pub(crate) use crate::adopt_command::{AdmittedAdopt, adopt_agent_command};

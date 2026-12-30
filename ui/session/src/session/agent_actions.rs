@@ -10,6 +10,28 @@ use super::{
 };
 use crate::v1;
 
+/// How many nodes an accepted `run_ready` left alone for lack of design check budget; its `revision` counts the started ones.
+fn left_over_budget(receipt: &v1::Receipt) -> u64 {
+    receipt
+        .issue
+        .as_ref()
+        .filter(|issue| {
+            issue
+                .blockers
+                .as_ref()
+                .is_some_and(|blockers| blockers.kind == "design_verification_budget")
+        })
+        .and_then(|issue| issue.blocker_count)
+        .unwrap_or_default()
+}
+
+fn not_started_title(count: u64) -> String {
+    match count {
+        1 => "1 node not started".to_owned(),
+        _ => format!("{count} nodes not started"),
+    }
+}
+
 impl DesktopSession {
     pub fn stop_all_agents(&mut self, cx: &mut Context<Self>) {
         let mission_id = self.active_mission_id.clone();
@@ -38,13 +60,19 @@ impl DesktopSession {
     pub fn run_ready_lanes(&mut self, node_ids: Vec<String>, cx: &mut Context<Self>) {
         let mission_id = self.active_mission_id.clone();
         let rpc = self.store.run_ready(&mission_id, node_ids);
-        self.run_receipt_with_toast(
-            "run ready lanes",
-            rpc,
-            Some("Started ready lanes"),
-            cx,
-            |_, _, _| {},
-        );
+        self.run_receipt_with_toast("run ready lanes", rpc, None, cx, |session, receipt, cx| {
+            let left = left_over_budget(&receipt);
+            if left == 0 || receipt.revision > 0 {
+                session.push_info_toast("Started ready lanes", None, cx);
+            }
+            if left > 0 {
+                session.push_info_toast(
+                    not_started_title(left),
+                    Some("The design check limit was reached. Run again to continue.".into()),
+                    cx,
+                );
+            }
+        });
     }
 
     pub fn restart_agent_fresh(&mut self, target: &AgentTarget, cx: &mut Context<Self>) {
@@ -232,5 +260,33 @@ impl DesktopSession {
             return self.fail("scenario: Shadow controls unavailable on gRPC", cx);
         };
         self.run("scenario", shadow.inject(input), cx, |_, _, _| {});
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_budget_issue_counts_nodes_not_started() {
+        let receipt = |kind: &str| v1::Receipt {
+            phase: Some(v1::ReceiptPhase::Accepted as i32),
+            issue: Some(v1::Issue {
+                code: Some(v1::IssueCode::GateBlocked as i32),
+                blockers: Some(v1::Ref {
+                    kind: kind.to_owned(),
+                    id: "n1,n2".to_owned(),
+                    ..Default::default()
+                }),
+                blocker_count: Some(2),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(left_over_budget(&receipt("design_verification_budget")), 2);
+        assert_eq!(left_over_budget(&receipt("design_gate")), 0);
+        assert_eq!(left_over_budget(&v1::Receipt::default()), 0);
+        assert_eq!(not_started_title(1), "1 node not started");
+        assert_eq!(not_started_title(2), "2 nodes not started");
     }
 }

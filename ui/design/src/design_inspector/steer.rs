@@ -4,7 +4,8 @@ use akort_client::ClientError;
 use gpui::{App, Context};
 use tokio_stream::StreamExt;
 
-use super::model::{Bounds, LayerKind};
+use super::format_number;
+use super::scene::{LayerKind, PageRect};
 use crate::v1;
 use akort_ui_session::session::{AgentTarget, DesktopSession, Followed, Retry};
 
@@ -21,7 +22,7 @@ pub struct DesignPin {
     pub layer_kind: Option<LayerKind>,
     pub x: f64,
     pub y: f64,
-    pub layer_bounds: Option<Bounds>,
+    pub layer_bounds: Option<PageRect>,
     pub note: String,
 }
 
@@ -31,16 +32,11 @@ pub enum PinDispatchMode {
     QueueMessage,
 }
 
-fn format_number(v: f64) -> String {
-    let v = if v == 0.0 { 0.0 } else { v };
-    format!("{v}")
-}
-
 fn format_point(x: f64, y: f64) -> String {
     format!("({}, {})", format_number(x), format_number(y))
 }
 
-fn format_bounds(bounds: Bounds) -> String {
+fn format_bounds(bounds: PageRect) -> String {
     format!(
         "({}, {}, {}, {})",
         format_number(bounds.x),
@@ -223,7 +219,7 @@ mod tests {
             layer_kind: Some(LayerKind::Text),
             x: 12.5,
             y: -0.0,
-            layer_bounds: Some(Bounds {
+            layer_bounds: Some(PageRect {
                 x: 10.0,
                 y: 20.0,
                 width: 100.0,

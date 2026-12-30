@@ -1739,10 +1739,9 @@ pub fn resolve_contained_executable(
             ))
         })?;
         let candidate = workspace_canon.join(raw);
-        let canon =
-            crate::design::binary::canonical_executable_file(&candidate).map_err(|reason| {
-                ContainmentError::InvalidSpec(format!("contained executable invalid: {reason}"))
-            })?;
+        let canon = crate::exec_path::canonical_executable_file(&candidate).map_err(|reason| {
+            ContainmentError::InvalidSpec(format!("contained executable invalid: {reason}"))
+        })?;
         if !canon.starts_with(&workspace_canon) {
             return Err(ContainmentError::InvalidSpec(format!(
                 "workspace-relative contained executable {trimmed:?} escapes workspace {}",
@@ -1752,7 +1751,7 @@ pub fn resolve_contained_executable(
         return Ok(canon);
     }
     if raw.is_absolute() {
-        return crate::design::binary::canonical_executable_file(raw).map_err(|reason| {
+        return crate::exec_path::canonical_executable_file(raw).map_err(|reason| {
             ContainmentError::InvalidSpec(format!("contained executable invalid: {reason}"))
         });
     }
@@ -1771,12 +1770,12 @@ pub fn resolve_contained_executable(
         .map(PathBuf::from);
     for dir in env_dirs.into_iter().chain(fallback_dirs) {
         if dir.is_absolute() {
-            if let Ok(canon) = crate::design::binary::canonical_executable_file(&dir.join(raw)) {
+            if let Ok(canon) = crate::exec_path::canonical_executable_file(&dir.join(raw)) {
                 return Ok(canon);
             }
         } else if let Some(ws_canon) = &workspace_canon {
             let candidate = ws_canon.join(&dir).join(raw);
-            if let Ok(canon) = crate::design::binary::canonical_executable_file(&candidate)
+            if let Ok(canon) = crate::exec_path::canonical_executable_file(&candidate)
                 && canon.starts_with(ws_canon)
             {
                 return Ok(canon);
