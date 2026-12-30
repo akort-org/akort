@@ -2179,49 +2179,6 @@ fn plain_body_element(
         .into_any_element()
 }
 
-pub fn render_rich_message_body(
-    session: &DesktopSession,
-    message_key: &str,
-    text: &str,
-    body_color: theme::Token,
-    bump: f32,
-    cx: &mut Context<DesktopSession>,
-) -> AnyElement {
-    render_rich_message_body_for_target(
-        session,
-        None,
-        message_key,
-        text,
-        body_color,
-        bump,
-        None,
-        cx,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn render_rich_message_body_for_window(
-    session: &DesktopSession,
-    message_key: &str,
-    text: &str,
-    body_color: theme::Token,
-    bump: f32,
-    window_id: Option<WindowId>,
-    cx: &mut Context<DesktopSession>,
-) -> AnyElement {
-    render_rich_message_body_inner(
-        session,
-        None,
-        message_key,
-        text,
-        body_color,
-        bump,
-        window_id,
-        None,
-        cx,
-    )
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_body_in_row(
     session: &DesktopSession,

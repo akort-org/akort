@@ -289,14 +289,6 @@ impl DesktopSession {
         self.run_import_receipt("commit import", Some(manifest_ref), rpc, cx);
     }
 
-    pub fn orchestrate_workspace_imports(
-        &mut self,
-        plans: Vec<(v1::Ref, Vec<String>, v1::DuplicatePolicy)>,
-        cx: &mut Context<Self>,
-    ) {
-        self.run_workspace_import_step(plans, Vec::new(), cx);
-    }
-
     pub fn run_workspace_import_batch(
         &mut self,
         ops: Vec<WorkspaceImportOp>,
@@ -428,56 +420,6 @@ impl DesktopSession {
             .ok();
         })
         .detach();
-    }
-
-    fn finish_workspace_imports(&mut self, touched: Vec<v1::Ref>, cx: &mut Context<Self>) {
-        if touched.is_empty() {
-            return;
-        }
-        self.refresh_imports(cx);
-        for manifest_ref in touched {
-            self.refresh_import_items(manifest_ref, cx);
-        }
-        self.refresh_projects(cx);
-        crate::mcp_servers::invalidate_mcp_cache(cx.entity_id());
-    }
-
-    fn run_workspace_import_step(
-        &mut self,
-        mut remaining: Vec<(v1::Ref, Vec<String>, v1::DuplicatePolicy)>,
-        mut touched: Vec<v1::Ref>,
-        cx: &mut Context<Self>,
-    ) {
-        if remaining.is_empty() {
-            self.finish_workspace_imports(touched, cx);
-            return;
-        }
-        let (manifest_ref, selected_item_ids, duplicate_policy) = remaining.remove(0);
-        let stage_rpc = self.store.stage_import_selected(
-            manifest_ref.clone(),
-            duplicate_policy,
-            selected_item_ids,
-        );
-        self.run_receipt_with_result("stage import", stage_rpc, cx, move |s, res, cx| {
-            let Ok(staged) = res else {
-                s.finish_workspace_imports(touched, cx);
-                return;
-            };
-            let commit_ref = receipt_manifest(staged).unwrap_or_else(|| v1::Ref {
-                revision: manifest_ref.revision.saturating_add(1),
-                ..manifest_ref.clone()
-            });
-            let commit_rpc = s.store.commit_import(commit_ref.clone());
-            s.run_receipt_with_result("commit import", commit_rpc, cx, move |s, res, cx| {
-                let Ok(committed) = res else {
-                    s.finish_workspace_imports(touched, cx);
-                    return;
-                };
-                let final_ref = receipt_manifest(committed).unwrap_or(commit_ref);
-                touched.push(final_ref);
-                s.run_workspace_import_step(remaining, touched, cx);
-            });
-        });
     }
 
     pub fn cancel_import(&mut self, manifest_ref: v1::Ref, cx: &mut Context<Self>) {

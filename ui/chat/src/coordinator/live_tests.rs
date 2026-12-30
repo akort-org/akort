@@ -20,9 +20,9 @@ struct Host(Entity<DesktopSession>);
 impl Render for Host {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let layout = compute_layout(1512.0, 960.0, false, false);
-        let body = self
-            .0
-            .update(cx, |session, cx| render_coordinator(session, &layout, cx));
+        let body = self.0.update(cx, |session, cx| {
+            render_coordinator_with_state(session, &layout, None, cx)
+        });
         div().size_full().child(body)
     }
 }

@@ -9,10 +9,8 @@ use akort_client::{
 use akort_gpui::session::{AgentTarget, DesktopSession, bootstrap_store};
 use akort_gpui::theme;
 use akort_gpui::views::agent_chat::design_card::{AkDesignCardStatus, cached_card_status};
-use akort_gpui::views::agent_chat::media::render_item_attachments;
-use akort_gpui::views::agent_chat::rich_text::{
-    render_rich_message_body, render_rich_message_body_for_target,
-};
+use akort_gpui::views::agent_chat::media::render_item_attachments_for_window;
+use akort_gpui::views::agent_chat::rich_text::render_rich_message_body_for_target;
 use gpui::{
     AppContext as _, Context, Entity, IntoElement, ParentElement, Render, Styled, TestAppContext,
     VisualTestContext, Window, div,
@@ -208,18 +206,9 @@ impl Render for ChatBodyHost {
         let key = self.message_key.clone();
         let body = self.body.clone();
         let target = self.target.clone();
-        let el = self.session.update(cx, |s, cx| match target.as_ref() {
-            Some(t) => render_rich_message_body_for_target(
-                s,
-                Some(t),
-                &key,
-                &body,
-                theme::INK,
-                0.0,
-                None,
-                cx,
-            ),
-            None => render_rich_message_body(s, &key, &body, theme::INK, 0.0, cx),
+        let el = self.session.update(cx, |s, cx| {
+            let target = target.as_ref();
+            render_rich_message_body_for_target(s, target, &key, &body, theme::INK, 0.0, None, cx)
         });
         div().size_full().child(el)
     }
@@ -238,7 +227,7 @@ impl Render for AttachmentHost {
         let item = self.item.clone();
         let item_key = self.item_key.clone();
         let el = self.session.update(cx, |s, cx| {
-            render_item_attachments(s, &target, &item, &item_key, 0.0, cx)
+            render_item_attachments_for_window(s, &target, &item, &item_key, 0.0, None, cx)
                 .unwrap_or_else(|| div().into_any_element())
         });
         div().size_full().child(el)

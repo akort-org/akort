@@ -1,7 +1,6 @@
 //! Which mission, agent and thread the session points at, and the interests that follow a thread.
 
 use akort_client::StoreSnapshot;
-use gpui::Context;
 
 use super::{
     AgentTarget, DesktopSession, MAX_GRID_PINS, close_thread_interest_pair,
@@ -195,20 +194,5 @@ impl DesktopSession {
         thread_id: &str,
     ) -> Vec<(&v1::TranscriptItem, &v1::Attachment)> {
         transcript_attachments_for_thread(&self.snapshot, thread_id)
-    }
-
-    pub fn refresh_markers(&mut self, thread_id: &str, cx: &mut Context<Self>) {
-        let rpc = self.store.markers(thread_id);
-        self.run("refresh markers", rpc, cx, |_, _, _| {});
-    }
-
-    pub fn refresh_markers_from(
-        &mut self,
-        thread_id: &str,
-        page_token: &str,
-        cx: &mut Context<Self>,
-    ) {
-        let rpc = self.store.markers_from(thread_id, page_token);
-        self.run("refresh markers", rpc, cx, |_, _, _| {});
     }
 }

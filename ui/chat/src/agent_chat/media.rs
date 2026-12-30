@@ -1069,17 +1069,6 @@ fn render_attachment_chip(item_key: &str, attachment: &v1::Attachment, bump: f32
         .into_any_element()
 }
 
-pub fn render_item_attachments(
-    session: &DesktopSession,
-    target: &AgentTarget,
-    item: &v1::TranscriptItem,
-    item_key: &str,
-    bump: f32,
-    cx: &mut Context<DesktopSession>,
-) -> Option<AnyElement> {
-    render_item_attachments_for_window(session, target, item, item_key, bump, None, cx)
-}
-
 #[allow(clippy::too_many_arguments)]
 pub fn render_item_attachments_for_window(
     session: &DesktopSession,

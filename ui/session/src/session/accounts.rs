@@ -263,48 +263,6 @@ impl DesktopSession {
         self.run_account_source_receipt("add account source", rpc, cx);
     }
 
-    pub fn add_named_account_source(
-        &mut self,
-        mut source: v1::AccountSource,
-        import_source_path: Option<String>,
-        cx: &mut Context<Self>,
-    ) {
-        if self.is_shadow()
-            && source.kind == Some(v1::AccountSourceKind::Local as i32)
-            && source.home_path.as_deref().is_none_or(str::is_empty)
-        {
-            let existing_id = source
-                .r#ref
-                .as_ref()
-                .map(|r| r.id.as_str())
-                .filter(|id| !id.is_empty())
-                .map(str::to_owned);
-            let account_id = existing_id.unwrap_or_else(|| uuid::Uuid::now_v7().to_string());
-            if source.r#ref.as_ref().is_none_or(|r| r.id.is_empty()) {
-                source.r#ref = Some(v1::Ref {
-                    kind: "account_sources".to_owned(),
-                    id: account_id.clone(),
-                    ..Default::default()
-                });
-            }
-            let derived = format!(
-                "/shadow/akort/accounts/{}/{}",
-                source.harness_key, account_id
-            );
-            tracing::debug!(
-                harness = %source.harness_key,
-                account_id = %account_id,
-                home_path = %derived,
-                "deriving isolated shadow home_path for local account source"
-            );
-            source.home_path = Some(derived);
-        }
-        let rpc = self
-            .store
-            .add_account_source_with_import(source, import_source_path);
-        self.run_account_source_receipt("add account source", rpc, cx);
-    }
-
     pub fn update_account_source(&mut self, source: v1::AccountSource, cx: &mut Context<Self>) {
         let rpc = self.store.update_account_source(source);
         self.run_account_source_receipt("update account source", rpc, cx);

@@ -222,11 +222,6 @@ impl DesktopSession {
         session
     }
 
-    pub fn with_dev_mode(mut self, dev_mode: bool) -> Self {
-        self.dev_mode = dev_mode;
-        self
-    }
-
     pub fn set_dev_mode(&mut self, dev: bool, cx: &mut Context<Self>) {
         if self.dev_mode != dev {
             self.dev_mode = dev;

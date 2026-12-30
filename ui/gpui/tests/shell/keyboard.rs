@@ -15,7 +15,10 @@ use akort_gpui::session::{
 use akort_gpui::text_input::input_for;
 use akort_gpui::v1;
 use akort_gpui::views::agent_chat::overlays::{
-    MediaPreviewItem, is_media_overlay_open_for_window, open_lightbox,
+    MediaPreviewItem, is_media_overlay_open_for_window, open_lightbox_for_window,
+};
+use akort_gpui::views::agent_chat::{
+    StagedComposerAttachment, stage_pasted_image, staged_attachments,
 };
 use akort_gpui::views::coordinator::coordinator_composer_focus_handle;
 use akort_gpui::views::overlays::{MENU_H, is_lightbox_open_for_window, menu_rect};
@@ -25,9 +28,11 @@ use akort_gpui::views::shortcuts::{TogglePalette, register_keybindings};
 use akort_gpui::views::tree::{self, TreeViewState};
 use akort_gpui::{RootView, TextInput, TextInputConfig, TextInputEvent, WindowKey};
 use gpui::{
-    AppContext as _, Entity, FocusHandle, Modifiers, TestAppContext, VisualContext as _,
-    VisualTestContext, point, px, size,
+    AppContext as _, Entity, FocusHandle, Image, ImageFormat, Modifiers, TestAppContext,
+    VisualContext as _, VisualTestContext, point, px, size,
 };
+
+use crate::harness::PNG_1X1;
 
 struct Harness {
     session: Entity<DesktopSession>,
@@ -216,7 +221,7 @@ fn escape_unwinds_one_layer_per_press(cx: &mut TestAppContext) {
         s.route_picker_open = true;
         s.new_thread_popover_open = true;
         s.account_popover_open = true;
-        s.open_context_menu(AGENT_CLIENT.to_owned(), (100.0, 100.0), cx);
+        s.open_context_menu_in_window(AGENT_CLIENT.to_owned(), (100.0, 100.0), None, cx);
     });
     h.vcx.run_until_parked();
 
@@ -444,7 +449,7 @@ fn inline_composer_click_type_ctrl_k_escape_switch_tab_ctrl_k(cx: &mut TestAppCo
 fn context_menu_keyboard_nav_and_occlusion(cx: &mut TestAppContext) {
     let mut h = open_root(cx);
     h.session.update(&mut h.vcx, |s, cx| {
-        s.open_context_menu(AGENT_MAP_VIEW.to_owned(), (832.0, 468.0), cx);
+        s.open_context_menu_in_window(AGENT_MAP_VIEW.to_owned(), (832.0, 468.0), None, cx);
     });
     h.vcx.run_until_parked();
 
@@ -503,7 +508,7 @@ fn context_menu_keyboard_nav_and_occlusion(cx: &mut TestAppContext) {
     });
 
     h.session.update(&mut h.vcx, |s, cx| {
-        s.open_context_menu(AGENT_MAP_VIEW.to_owned(), (200.0, 200.0), cx);
+        s.open_context_menu_in_window(AGENT_MAP_VIEW.to_owned(), (200.0, 200.0), None, cx);
     });
     h.vcx.run_until_parked();
     h.vcx.simulate_click(pr_watch_center, Modifiers::none());
@@ -526,7 +531,7 @@ fn context_menu_keyboard_nav_and_occlusion(cx: &mut TestAppContext) {
     let menu_bounds = menu_rect(&layout, anchor, MENU_H);
     let card_padding_hit = point(px(menu_bounds.x + 2.0), px(menu_bounds.y + 2.0));
     h.session.update(&mut h.vcx, |s, cx| {
-        s.open_context_menu(AGENT_MAP_VIEW.to_owned(), anchor, cx);
+        s.open_context_menu_in_window(AGENT_MAP_VIEW.to_owned(), anchor, None, cx);
     });
     h.vcx.run_until_parked();
     h.vcx.simulate_click(card_padding_hit, Modifiers::none());
@@ -551,7 +556,7 @@ fn context_menu_keyboard_nav_and_occlusion(cx: &mut TestAppContext) {
 
     h.session.update(&mut h.vcx, |s, cx| {
         s.back_to_tree(cx);
-        s.open_context_menu(AGENT_MAP_VIEW.to_owned(), (200.0, 200.0), cx);
+        s.open_context_menu_in_window(AGENT_MAP_VIEW.to_owned(), (200.0, 200.0), None, cx);
     });
     h.vcx.run_until_parked();
     assert_eq!(selected_index(&mut h), Some(0));
@@ -1147,7 +1152,7 @@ fn ctrl_m_route_picker_searches_auto_selects_context_mode_and_dispatches_handoff
             .expect("coordinator target")
     });
     h.session.update(&mut h.vcx, |s, cx| {
-        s.send_or_queue_for_target(&coord_target, "Continue on Codex".to_owned(), cx);
+        StagedComposerAttachment::submit_for_target(s, &coord_target, "Continue on Codex", cx);
     });
     rt.block_on(async {
         tokio::time::timeout(
@@ -1545,7 +1550,8 @@ fn docs_import_modal_design_inspector_and_lightbox_reverse_states(cx: &mut TestA
         byte_size: 4096,
         image: None,
     };
-    h.vcx.update(|_, cx| open_lightbox(preview, cx));
+    h.vcx
+        .update(|_, cx| open_lightbox_for_window(None, preview, cx));
     h.vcx.refresh().expect("refresh after lightbox open");
     h.vcx.run_until_parked();
     assert!(
@@ -1666,22 +1672,18 @@ fn f904_attachment_send_trims_text_and_honors_staged_handoff(cx: &mut TestAppCon
         .session
         .read_with(&h.vcx, |s, _| (s.rt.clone(), s.store.clone()));
 
-    let thread_id = h.session.read_with(&h.vcx, |s, _| {
-        s.agent(AGENT_PR_WATCH)
+    let target = h.session.read_with(&h.vcx, |s, _| {
+        s.resolve_agent_target(AGENT_PR_WATCH)
             .expect("idle PR watch agent present")
-            .thread_id
-            .clone()
     });
-    let uploaded = rt
-        .block_on(store.upload_artifact(
-            "image/png",
-            "frame.png",
-            b"\x89PNG\r\n\x1a\nfake".to_vec(),
-            Some(thread_id.clone()),
-            Some(MISSION_LIVE.to_owned()),
-        ))
-        .expect("upload_artifact succeeds");
-    let artifact_ref = uploaded.artifact_ref.expect("artifact_ref present");
+    let thread_id = target.thread_id.clone();
+    let stage = |h: &mut Harness| {
+        h.vcx.update(|_, cx| {
+            let png = Image::from_bytes(ImageFormat::Png, PNG_1X1.to_vec());
+            stage_pasted_image(&thread_id, &png, cx).expect("stage png");
+        });
+    };
+    stage(&mut h);
 
     let handoff = StagedHandoff {
         target_route: v1::RouteTarget {
@@ -1702,26 +1704,22 @@ fn f904_attachment_send_trims_text_and_honors_staged_handoff(cx: &mut TestAppCon
         s.staged_handoffs
             .insert(AGENT_PR_WATCH.to_owned(), handoff.clone());
         s.set_thread_draft(&thread_id, "   inspect attached png   ".to_owned(), cx);
-        s.send_message_with_attachments(
-            &thread_id,
-            "   inspect attached png   ",
-            vec![artifact_ref],
-            cx,
+        StagedComposerAttachment::submit_for_target(s, &target, "   inspect attached png   ", cx);
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !store
+        .snapshot()
+        .pins
+        .get(AGENT_PR_WATCH)
+        .is_some_and(|p| p.account_key == ACCOUNT_CLAUDE_MAX)
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "staged handoff repins agent before attachment send"
         );
-    });
-    rt.block_on(async {
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            store.wait_for(|snap| {
-                snap.pins
-                    .get(AGENT_PR_WATCH)
-                    .is_some_and(|p| p.account_key == ACCOUNT_CLAUDE_MAX)
-            }),
-        )
-        .await
-        .expect("staged handoff repins agent before attachment send")
-        .expect("store stream alive");
-    });
+        rt.block_on(tokio::task::yield_now());
+        h.vcx.run_until_parked();
+    }
     for _ in 0..16 {
         rt.block_on(tokio::task::yield_now());
         h.vcx.run_until_parked();
@@ -1785,17 +1783,15 @@ fn f904_attachment_send_trims_text_and_honors_staged_handoff(cx: &mut TestAppCon
         "expected exact trimmed text in transcript, got {raw_bytes:?}"
     );
 
-    // Failure path: invalid attachment must restore staged handoff and keep draft intact.
-    let invalid_attachment = v1::Ref {
-        kind: "imports".to_owned(),
-        id: "imp-bad".to_owned(),
-        ..Default::default()
-    };
+    // Failure path: a refused route switch restores the handoff, the draft and the attachment.
+    let mut refused = handoff;
+    refused.target_route.model_key = "model-missing".to_owned();
+    refused.account_key = "account-missing".to_owned();
+    stage(&mut h);
     h.session.update(&mut h.vcx, |s, cx| {
-        s.staged_handoffs
-            .insert(AGENT_PR_WATCH.to_owned(), handoff.clone());
+        s.staged_handoffs.insert(AGENT_PR_WATCH.to_owned(), refused);
         s.set_thread_draft(&thread_id, "  keep me  ".to_owned(), cx);
-        s.send_message_with_attachments(&thread_id, "  keep me  ", vec![invalid_attachment], cx);
+        StagedComposerAttachment::submit_for_target(s, &target, "  keep me  ", cx);
     });
     for _ in 0..16 {
         rt.block_on(tokio::task::yield_now());
@@ -1805,7 +1801,7 @@ fn f904_attachment_send_trims_text_and_honors_staged_handoff(cx: &mut TestAppCon
         assert!(
             s.last_error
                 .as_deref()
-                .is_some_and(|e| e.starts_with("send with attachments:")),
+                .is_some_and(|e| e.starts_with("switch route:")),
             "unexpected error: {:?}",
             s.last_error
         );
@@ -1815,6 +1811,10 @@ fn f904_attachment_send_trims_text_and_honors_staged_handoff(cx: &mut TestAppCon
         );
         assert_eq!(s.thread_draft(&thread_id), "  keep me  ");
     });
+    let kept = h
+        .vcx
+        .update(|_, cx| staged_attachments(&thread_id, cx).len());
+    assert_eq!(kept, 1, "failed send must restore the attachment");
 
     store.close();
 }
