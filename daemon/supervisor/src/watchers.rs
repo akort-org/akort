@@ -1,54 +1,11 @@
-use akort_proto::v1;
 use akort_proto::v1::IssueCode;
 use chrono::{DateTime, Utc};
 use rusqlite::params;
 use tonic::Status;
 
 use crate::daemon::AkortDaemon;
-use crate::mission::watchers::{
-    DueCursor, expire_stranded, fingerprint, insert_cursor, run_trigger,
-};
+use crate::mission::watchers::{DueCursor, expire_stranded, fingerprint, run_trigger};
 use crate::mission::waves::wake_if_idle;
-use crate::state::ref_id;
-
-/// Inserts a cursor for each enabled watcher that has none, so `run_due` sees every enabled watcher.
-pub(crate) async fn bootstrap_cursors(daemon: &AkortDaemon) -> Result<(), Status> {
-    let enabled: Vec<(String, String, u64)> = daemon.read(|s| {
-        s.rows::<v1::Watcher>()
-            .iter()
-            .filter(|(_, w)| w.enabled)
-            .map(|(id, w)| (id.clone(), ref_id(&w.rule_ref), w.generation))
-            .collect()
-    });
-    if enabled.is_empty() {
-        return Ok(());
-    }
-    let known: std::collections::HashSet<String> = daemon
-        .query_ledger(|conn| {
-            let mut stmt = conn.prepare("SELECT watcher_id FROM watcher_cursors")?;
-            let ids = stmt
-                .query_map([], |row| row.get(0))?
-                .collect::<Result<_, _>>()?;
-            Ok(ids)
-        })
-        .await?;
-    let missing: Vec<_> = enabled
-        .into_iter()
-        .filter(|(id, _, _)| !known.contains(id))
-        .collect();
-    if missing.is_empty() {
-        return Ok(());
-    }
-    daemon
-        .host(move |tx| {
-            for (id, rule_id, generation) in &missing {
-                insert_cursor(tx, id, rule_id, *generation)?;
-            }
-            Ok(())
-        })
-        .await?
-        .map_err(crate::error::issue_status)
-}
 
 /// Expires `woken` runs whose wake settled or whose agent stopped without a notify.
 pub async fn recover_stranded(daemon: &AkortDaemon, now: DateTime<Utc>) -> Result<(), Status> {
@@ -90,7 +47,6 @@ pub(crate) async fn due_cursors(
 /// Claims due watcher runs and enqueues their wakes, one writer tx per trigger.
 /// A lost cursor CAS is retried once from a fresh read; other rejections are logged and surfaced.
 pub async fn run_due(daemon: &AkortDaemon, now: DateTime<Utc>) -> Result<(), Status> {
-    bootstrap_cursors(daemon).await?;
     let now_ms = now.timestamp_millis();
     let mut rejected = 0usize;
     for first in due_cursors(daemon, now_ms, None).await? {

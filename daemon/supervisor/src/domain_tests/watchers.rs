@@ -7,7 +7,7 @@ use crate::daemon::{AkortDaemon, DaemonConfig};
 use crate::error::issue;
 use crate::fixture::{at, ids};
 use crate::mission::watchers::*;
-use crate::watchers::{bootstrap_cursors, due_cursors};
+use crate::watchers::due_cursors;
 
 fn seeded(label: &str) -> (Arc<AkortDaemon>, std::path::PathBuf) {
     let dir = std::env::temp_dir().join(format!("akort-{label}-{}", uuid::Uuid::now_v7()));
@@ -22,7 +22,6 @@ fn seeded(label: &str) -> (Arc<AkortDaemon>, std::path::PathBuf) {
 
 /// The fixture watcher's cursor snapshot and fingerprint, as `run_due` reads them outside the writer.
 async fn snapshot(daemon: &AkortDaemon) -> (DueCursor, String) {
-    bootstrap_cursors(daemon).await.expect("bootstrap");
     let cursor = due_cursors(
         daemon,
         at(11, 0).timestamp_millis(),
@@ -153,6 +152,28 @@ async fn watching_a_pr_again_gives_its_watcher_a_cursor() {
         (count(&daemon, RUNS).await, count(&daemon, WAKES).await),
         (1, 1)
     );
+    daemon.shutdown();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn a_woken_run_without_its_wake_key_is_refused() {
+    let (daemon, dir) = seeded("watch-wake-key");
+    run_due(&daemon, at(11, 0)).await.expect("run due");
+    daemon
+        .host(|tx| {
+            tx.sql
+                .execute("UPDATE watcher_runs SET outcome = 'woken'", [])
+                .map_err(|_| issue(IssueCode::Unsupported))
+        })
+        .await
+        .expect("host")
+        .expect("overwrite wake key");
+    recover_stranded(&daemon, at(12, 0))
+        .await
+        .expect_err("the wake key is missing");
+    let woken = "SELECT COUNT(*) FROM watcher_runs WHERE state = 'woken'";
+    assert_eq!(count(&daemon, woken).await, 1);
     daemon.shutdown();
     let _ = std::fs::remove_dir_all(dir);
 }

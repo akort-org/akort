@@ -1094,7 +1094,7 @@ async fn stranded_claims_recover_from_the_outbox_outcome() {
             tx.sql
                 .execute(
                     "INSERT INTO watcher_runs (run_id, watcher_id, watcher_generation, trigger_key, state, started_at)
-                     VALUES ('legacy-claim', 'watcher-prs', 1, 'slot:legacy', 'claimed', '2026-01-01T00:00:00Z')",
+                     VALUES ('open-claim', 'watcher-prs', 1, 'slot:open', 'claimed', '2026-01-01T00:00:00Z')",
                     [],
                 )
                 .map_err(|_| akort_daemon::error::issue(v1::IssueCode::Unsupported))?;
@@ -1102,7 +1102,7 @@ async fn stranded_claims_recover_from_the_outbox_outcome() {
         })
         .await
         .expect("host")
-        .expect("legacy claim");
+        .expect("open claim");
 
     // Pending wake on a live agent: not stranded, even past the timeout.
     recover_stranded(&daemon, now0() + Duration::minutes(45))
@@ -1116,7 +1116,7 @@ async fn stranded_claims_recover_from_the_outbox_outcome() {
             .expect("run")
     };
     assert_eq!(state(&daemon, &run_id), "woken");
-    assert_eq!(state(&daemon, "legacy-claim"), "expired");
+    assert_eq!(state(&daemon, "open-claim"), "expired");
 
     deliver_watcher_wake(&daemon, &run_id).await;
     recover_stranded(&daemon, now0() + Duration::minutes(10))
