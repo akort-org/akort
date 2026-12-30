@@ -2972,11 +2972,7 @@ pub fn report_provider_error(
                 .and_then(|id| tx.get::<v1::FallbackPolicy>(&id).cloned())
                 .and_then(|policy| policy.trigger.and_then(|t| t.on_provider_outage_after_secs));
             if let Some(secs) = threshold {
-                let effective_secs = secs.clamp(
-                    akort_proto::MIN_OUTAGE_FAILOVER_SECS,
-                    akort_proto::MAX_OUTAGE_FAILOVER_SECS,
-                );
-                let threshold_ms = i64::try_from(effective_secs)
+                let threshold_ms = i64::try_from(secs)
                     .unwrap_or(i64::MAX)
                     .saturating_mul(1_000);
                 if now.saturating_sub(since) >= threshold_ms {

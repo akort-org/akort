@@ -325,11 +325,7 @@ impl World {
                     })
                     .and_then(|t| t.on_provider_outage_after_secs);
                 if let Some(secs) = threshold {
-                    let effective_secs = secs.clamp(
-                        akort_proto::MIN_OUTAGE_FAILOVER_SECS,
-                        akort_proto::MAX_OUTAGE_FAILOVER_SECS,
-                    );
-                    let threshold_secs = i64::try_from(effective_secs).unwrap_or(i64::MAX);
+                    let threshold_secs = i64::try_from(secs).unwrap_or(i64::MAX);
                     if (now - since).num_seconds() >= threshold_secs {
                         self.fall_back(&agent, MoveCause::SustainedOutage);
                     }
