@@ -12,7 +12,7 @@ use akort_daemon::clock::ManualClock;
 use akort_daemon::daemon::{Actor, AkortDaemon, DaemonConfig};
 use akort_daemon::error::DaemonError;
 use akort_daemon::fixture::{at, ids};
-use akort_daemon::storage::LATEST_SCHEMA_VERSION;
+use akort_daemon::storage::{DATABASE_FILE, LATEST_SCHEMA_VERSION};
 use akort_daemon::updater;
 use akort_daemon::updater::control::{
     DESKTOP_HANDOFF_CLAIM_PREFIX, DESKTOP_HANDOFF_CONSUMED_FILE, DESKTOP_HANDOFF_FAILED_FILE,
@@ -43,7 +43,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::Notify;
 
 const CURRENT_SCHEMA_VERSION: u32 = {
-    assert!(LATEST_SCHEMA_VERSION >= 2);
+    assert!(LATEST_SCHEMA_VERSION >= 1);
     assert!(LATEST_SCHEMA_VERSION <= u32::MAX as i64);
     LATEST_SCHEMA_VERSION as u32
 };
@@ -571,6 +571,19 @@ async fn downgrade_and_schema_below_current_are_rejected() {
         },
     );
 
+    let check = || async {
+        daemon
+            .submit(
+                &owner,
+                v1::CheckForUpdateRequest {
+                    meta: cmd_meta(&owner, daemon.environment_id()),
+                    manifest_url: Some(manifest_url.clone()),
+                },
+            )
+            .await
+            .expect("check receipt")
+    };
+
     // 1) Downgrade: 1.4.9 < 1.5.0.
     *server.state.manifest_bytes.lock() = build_signed_manifest(
         &signing_key,
@@ -580,16 +593,7 @@ async fn downgrade_and_schema_below_current_are_rejected() {
         &sha256_hex(&payload),
         payload.len() as u64,
     );
-    let downgrade = daemon
-        .submit(
-            &owner,
-            v1::CheckForUpdateRequest {
-                meta: cmd_meta(&owner, daemon.environment_id()),
-                manifest_url: Some(manifest_url.clone()),
-            },
-        )
-        .await
-        .expect("downgrade receipt");
+    let downgrade = check().await;
     assert_eq!(downgrade.phase, Some(v1::ReceiptPhase::Rejected as i32));
     assert_eq!(
         downgrade.issue.and_then(|i| i.code),
@@ -617,37 +621,27 @@ async fn downgrade_and_schema_below_current_are_rejected() {
         &sha256_hex(&payload),
         payload.len() as u64,
     );
-    let pre_downgrade = daemon
-        .submit(
-            &owner,
-            v1::CheckForUpdateRequest {
-                meta: cmd_meta(&owner, daemon.environment_id()),
-                manifest_url: Some(manifest_url.clone()),
-            },
-        )
-        .await
-        .expect("prerelease downgrade receipt");
+    let pre_downgrade = check().await;
     assert_eq!(pre_downgrade.phase, Some(v1::ReceiptPhase::Rejected as i32));
 
     // 3) Schema below current live SQLite migration version.
+    rusqlite::Connection::open(daemon.state_dir().join(DATABASE_FILE))
+        .expect("open db")
+        .execute(
+            "INSERT INTO schema_migrations (version, checksum, applied_at)
+             VALUES (?1, 'later-release', '2027-01-01T00:00:00Z')",
+            [CURRENT_SCHEMA_VERSION + 1],
+        )
+        .expect("a later schema is live");
     *server.state.manifest_bytes.lock() = build_signed_manifest(
         &signing_key,
         "1.6.0",
-        CURRENT_SCHEMA_VERSION - 1,
+        CURRENT_SCHEMA_VERSION,
         &artifact_url,
         &sha256_hex(&payload),
         payload.len() as u64,
     );
-    let bad_schema = daemon
-        .submit(
-            &owner,
-            v1::CheckForUpdateRequest {
-                meta: cmd_meta(&owner, daemon.environment_id()),
-                manifest_url: Some(manifest_url),
-            },
-        )
-        .await
-        .expect("schema mismatch receipt");
+    let bad_schema = check().await;
     assert_eq!(bad_schema.phase, Some(v1::ReceiptPhase::Rejected as i32));
     let status = daemon
         .read_update_status(&owner, v1::GetUpdateStatusRequest::default())
@@ -657,7 +651,7 @@ async fn downgrade_and_schema_below_current_are_rejected() {
         status
             .last_error
             .as_deref()
-            .is_some_and(|e| e.contains("min_schema_version")),
+            .is_some_and(|e| e.contains("is below current schema version")),
         "expected schema error, got {:?}",
         status.last_error
     );

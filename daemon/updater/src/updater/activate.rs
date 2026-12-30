@@ -539,7 +539,7 @@ pub trait ActivationRuntimeHooks: Send + Sync {
         mode: v1::UpdateDrainMode,
         grace: Duration,
     ) -> HookFuture<'_, Vec<ResumeHandoffEntry>>;
-    /// Records the resume list and its intents (`storage::put_update_resume_entries`) while the Store is live; a no-op before 0012.
+    /// Records the resume list and its intents (`storage::put_update_resume_entries`) while the Store is live.
     fn record_resume_list<'a>(
         &'a self,
         update_id: &'a str,
@@ -944,9 +944,7 @@ pub fn commit_activation_point(
     guard: &mut UpdateLockGuard,
 ) -> Result<(), DaemonError> {
     let conn = open_raw(&plan.state_dir.join(DATABASE_FILE))?;
-    if storage::has_update_activation_tables(&conn)? {
-        storage::ensure_update_activation_committed(&conn, &plan.update_id, hooks.now_ms())?;
-    }
+    storage::ensure_update_activation_committed(&conn, &plan.update_id, hooks.now_ms())?;
     drop(conn);
     guard.update(|state| {
         state.activation_committed = true;
@@ -1053,9 +1051,7 @@ fn record_rolled_back(state_dir: &Path, update_id: &str, reason: &str) -> Result
         return Ok(());
     }
     let conn = open_raw(&db)?;
-    if storage::has_update_activation_tables(&conn)? {
-        storage::abandon_update_resume_intents(&conn, update_id)?;
-    }
+    storage::abandon_update_resume_intents(&conn, update_id)?;
     control::record_daemon_activation_outcome(
         &conn,
         update_id,
@@ -1201,16 +1197,13 @@ pub async fn recover_forward_after_commit(
 
 fn committed_at_ms(state_dir: &Path, update_id: &str) -> Result<Option<i64>, DaemonError> {
     let conn = open_read_only(&state_dir.join(DATABASE_FILE))?;
-    if !storage::has_update_activation_tables(&conn)? {
-        return Ok(None);
-    }
     Ok(storage::get_update_activation(&conn, update_id)?
         .and_then(|activation| activation.activation_committed_at_ms))
 }
 
 /// After a rollback, resumes every agent the handoff still lists once and removes it.
 ///
-/// A 0012+ store imports the handoff first and supplies the resumes it already recorded; a 0011 store resumes from the file alone.
+/// The store imports the handoff first and supplies the resumes it already recorded.
 pub async fn resume_pending_handoff_after_rollback(
     state_dir: &Path,
     hooks: &dyn BootRecoveryHooks,
@@ -1225,23 +1218,17 @@ pub async fn resume_pending_handoff_after_rollback(
     };
     verify_handoff_binding(state_dir, &handoff, None)?;
     let update_id = handoff.update_id.clone();
-    let has_tables = {
+    hooks.import_handoff(&handoff, hooks.now_ms()).await?;
+    let in_store = {
         let conn = open_read_only(&state_dir.join(DATABASE_FILE))?;
-        storage::has_update_activation_tables(&conn)?
+        storage::resumed_update_agents(&conn, &update_id)?
     };
-    if has_tables {
-        hooks.import_handoff(&handoff, hooks.now_ms()).await?;
-        let in_store = {
-            let conn = open_read_only(&state_dir.join(DATABASE_FILE))?;
-            storage::resumed_update_agents(&conn, &update_id)?
-        };
-        reconcile_handoff_with_store(
-            state_dir,
-            &update_id,
-            |agent_id| in_store.contains(agent_id),
-            hooks.now_ms(),
-        )?;
-    }
+    reconcile_handoff_with_store(
+        state_dir,
+        &update_id,
+        |agent_id| in_store.contains(agent_id),
+        hooks.now_ms(),
+    )?;
     let pending: Vec<ResumeHandoffEntry> = read_resume_handoff(state_dir)?
         .filter(|current| current.update_id == update_id)
         .map(|current| current.pending().cloned().collect())
@@ -1249,11 +1236,9 @@ pub async fn resume_pending_handoff_after_rollback(
     let mut resumed = 0;
     for entry in &pending {
         hooks.resume_agent(entry).await?;
-        if has_tables {
-            hooks
-                .mark_resumed_in_store(&update_id, &entry.agent_id)
-                .await?;
-        }
+        hooks
+            .mark_resumed_in_store(&update_id, &entry.agent_id)
+            .await?;
         mark_handoff_agent_resumed(state_dir, &update_id, &entry.agent_id, hooks.now_ms())?;
         resumed += 1;
     }
@@ -2569,7 +2554,7 @@ mod tests {
                 .expect("resume"),
             1
         );
-        assert_eq!(*boot.imported.lock(), 1, "a 0012+ store imports first");
+        assert_eq!(*boot.imported.lock(), 1, "the store imports first");
         assert_eq!(boot.resumed.lock().as_slice(), ["agent-1"]);
         assert!(read_resume_handoff(&fx.state_dir).expect("read").is_none());
 
@@ -2602,28 +2587,6 @@ mod tests {
             Err(DaemonError::QuarantineRejected(_))
         ));
         assert!(boot.resumed.lock().is_empty());
-    }
-
-    #[tokio::test]
-    async fn a_0011_store_resumes_straight_from_the_handoff() {
-        let fx = fixture("pre-0012");
-        let conn = Connection::open(fx.state_dir.join(DATABASE_FILE)).expect("db");
-        conn.execute_batch(
-            "DROP TABLE IF EXISTS update_resume_list; DROP TABLE IF EXISTS update_activations;",
-        )
-        .expect("downgrade to 0011 shape");
-        drop(conn);
-        let handoff = UpdateResumeHandoff::new("upd-1", ENV, entries(), 3).expect("handoff");
-        write_resume_handoff(&fx.state_dir, &handoff).expect("write");
-        let boot = FakeBoot::default();
-        assert_eq!(
-            resume_pending_handoff_after_rollback(&fx.state_dir, &boot)
-                .await
-                .expect("resume"),
-            2
-        );
-        assert_eq!(*boot.imported.lock(), 0, "no 0012 tables to import into");
-        assert!(read_resume_handoff(&fx.state_dir).expect("read").is_none());
     }
 
     struct TarEntry<'a> {

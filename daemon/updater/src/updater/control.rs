@@ -11,7 +11,7 @@ use std::time::Duration;
 use akort_proto::v1;
 use akort_proto::v1::IssueCode;
 use parking_lot::Mutex;
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{oneshot, watch};
 
@@ -1378,15 +1378,6 @@ pub fn read_persisted_state(sql: &Connection) -> Result<PersistedUpdateState, Da
 }
 
 #[doc(hidden)]
-pub fn read_committed_state_from_path(db_path: &Path) -> Result<PersistedUpdateState, DaemonError> {
-    let conn = Connection::open_with_flags(
-        db_path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )?;
-    read_persisted_state(&conn)
-}
-
-#[doc(hidden)]
 pub fn write_persisted_state(
     sql: &Connection,
     state: &PersistedUpdateState,
@@ -2329,6 +2320,9 @@ pub fn recheck_candidate_policy(
     }
     Ok(())
 }
+
+mod saved_state;
+pub use saved_state::{check_saved_state, read_committed_state_from_path};
 
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]

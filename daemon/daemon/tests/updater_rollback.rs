@@ -2,13 +2,13 @@
 //! Rollback-safe daemon activation against real SQLite state, real migrations, real vaults and the real `akortd` preflight.
 #![cfg(unix)]
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use akort_daemon::clock::{ManualClock, digest_hex};
+use akort_daemon::clock::ManualClock;
 use akort_daemon::daemon::{
     Actor, AkortDaemon, DaemonConfig, SESSION_TOKEN_FILE, UNIX_SOCKET_FILE,
 };
@@ -23,8 +23,8 @@ use akort_daemon::pr_sync::{
 };
 use akort_daemon::state::SecretRef;
 use akort_daemon::storage::{
-    self, DATABASE_FILE, LATEST_SCHEMA_VERSION, RECEIPT_FORMAT_VERSION, UPDATE_RESUME_OUTBOX_KIND,
-    UpdateResumeEntry, migrate_through, sha256_file_hex,
+    self, DATABASE_FILE, LATEST_SCHEMA_VERSION, UPDATE_RESUME_OUTBOX_KIND, UpdateResumeEntry,
+    migrate_schema, sha256_file_hex,
 };
 use akort_daemon::updater::activate::{
     ActivationFaultPoint, ActivationPlan, ActivationRuntimeHooks, BootRecovery, BootRecoveryHooks,
@@ -52,14 +52,20 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use ed25519_dalek::{Signer, SigningKey};
 use parking_lot::Mutex;
-use prost::Message;
 use rusqlite::{Connection, OpenFlags, params};
 use sha2::{Digest, Sha256};
 use tokio::sync::Notify;
 
+#[path = "updater_rollback/hooks.rs"]
+mod hooks;
+#[path = "updater_rollback/predecessor.rs"]
+mod predecessor;
+
+use hooks::*;
+use predecessor::*;
+
 const AKORTD: &str = env!("CARGO_BIN_EXE_akortd");
 const ENV: &str = "env-rollback";
-const STREAM_EPOCH: &str = "epoch-0011-fixture";
 const MISSION_ID: &str = "mission-000001";
 const AGENT_1: &str = "agent-1";
 const AGENT_2: &str = "agent-2";
@@ -68,22 +74,6 @@ const BIND_TOKEN: &str = "bind-agent-2";
 const UPDATER_STATE_KEY: &str = "updater.state.v1";
 const CANDIDATE_WRITE_KEY: &str = "candidate.boot_write";
 const PREDECESSOR_BINARY: &[u8] = b"#!/bin/sh\n# akortd 1.0.0 predecessor\nexit 0\n";
-const CHECKSUMS: &str = "SELECT version, checksum FROM schema_migrations ORDER BY version";
-
-/// The digests released databases recorded for 0001..=0011.
-const RELEASED_CHECKSUMS: [(i64, &str); 11] = [
-    (1, "c1082fecc47670fc"),
-    (2, "939f899fd57b23e8"),
-    (3, "c0bbb985d0cb7b12"),
-    (4, "374ab8d935cfa784"),
-    (5, "e7657113b931d014"),
-    (6, "b28563215ef5a6e3"),
-    (7, "9754b06b2879adc5"),
-    (8, "2a08114eae3359ea"),
-    (9, "b43fd1a23fd7330b"),
-    (10, "014779fc37873220"),
-    (11, "beb71ead4b10831c"),
-];
 
 type Rows = Vec<Vec<rusqlite::types::Value>>;
 
@@ -304,23 +294,6 @@ fn count(db: &Path, sql: &str) -> i64 {
         .expect("count")
 }
 
-fn released(through: i64) -> Rows {
-    RELEASED_CHECKSUMS
-        .iter()
-        .filter(|(v, _)| *v <= through)
-        .map(|(v, sum)| vec![(*v).into(), (*sum).to_owned().into()])
-        .collect()
-}
-
-fn has_table(conn: &Connection, name: &str) -> bool {
-    conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
-        params![name],
-        |row| row.get(0),
-    )
-    .expect("sqlite_master")
-}
-
 fn updater_state_json(update_id: Option<&str>, phase: v1::UpdatePhase) -> String {
     serde_json::json!({
         "revision": 4,
@@ -427,155 +400,6 @@ fn fixed_entries() -> Vec<UpdateResumeEntry> {
     ]
 }
 
-/// A real 0011 database built by the shipped migrator, holding receipts, a mission, an agent and live sessions.
-fn seed_0011_predecessor(db: &Path, update_id: &str) -> Vec<Rows> {
-    let mut conn = raw(db);
-    conn.pragma_update(None, "journal_mode", "WAL")
-        .expect("wal");
-    migrate_through(&mut conn, 4).expect("0001..=0004");
-    let target = v1::Target {
-        environment_id: ENV.into(),
-        mission_id: Some(MISSION_ID.into()),
-        entity_id: Some(AGENT_1.into()),
-        owner_epoch: 1,
-        ..Default::default()
-    };
-    for (n, device) in ["device-a", "device-b"].into_iter().enumerate() {
-        let request_id = format!("req-0011-{n}");
-        let request = v1::QueueRequest {
-            meta: Some(v1::CommandMeta {
-                client_request_id: request_id.clone(),
-                target: Some(target.clone()),
-                expected_revision: 0,
-                device_id: device.into(),
-            }),
-            message_ref: Some(v1::Ref {
-                kind: "messages".into(),
-                id: format!("message-{n}"),
-                ..Default::default()
-            }),
-        }
-        .encode_to_vec();
-        let receipt = v1::Receipt {
-            client_request_id: request_id.clone(),
-            target: Some(target.clone()),
-            phase: Some(v1::ReceiptPhase::Completed as i32),
-            revision: 1,
-            committed_at: Some(v1::Cursor {
-                environment_id: ENV.into(),
-                stream_epoch: STREAM_EPOCH.into(),
-                cursor: n as u64 + 1,
-            }),
-            result: None,
-            issue: None,
-        }
-        .encode_to_vec();
-        conn.execute(
-            "INSERT INTO receipts (actor, environment_id, client_request_id, device_id, method, digest,
-               request, receipt, committed_cursor, format_version)
-             VALUES ('principal-shared', ?1, ?2, ?3, 'QueueMessage', ?4, ?5, ?6, ?7, ?8)",
-            params![
-                ENV,
-                request_id,
-                device,
-                digest_hex(&[b"QueueMessage", &request]),
-                request,
-                receipt,
-                n as i64 + 1,
-                RECEIPT_FORMAT_VERSION,
-            ],
-        )
-        .expect("0004 receipt");
-    }
-    migrate_through(&mut conn, 11).expect("0005..=0011");
-    conn.execute(
-        "INSERT INTO environment (singleton, environment_id, stream_epoch, created_at) VALUES (1, ?1, ?2, ?3)",
-        params![ENV, STREAM_EPOCH, "2026-11-01T00:00:00Z"],
-    )
-    .expect("environment");
-    let mission = v1::Mission {
-        r#ref: Some(v1::Ref {
-            kind: "missions".into(),
-            id: MISSION_ID.into(),
-            revision: 1,
-            environment_id: ENV.into(),
-        }),
-        ..Default::default()
-    };
-    let agent = v1::Agent {
-        r#ref: Some(v1::Ref {
-            kind: "agents".into(),
-            id: AGENT_1.into(),
-            revision: 1,
-            environment_id: ENV.into(),
-        }),
-        ..Default::default()
-    };
-    for (kind, id, body) in [
-        ("missions", MISSION_ID, mission.encode_to_vec()),
-        ("agents", AGENT_1, agent.encode_to_vec()),
-    ] {
-        conn.execute(
-            "INSERT INTO entities (kind, id, body, updated_cursor) VALUES (?1, ?2, ?3, 1)",
-            params![kind, id, body],
-        )
-        .expect("entity");
-    }
-    conn.execute(
-        "INSERT INTO mesh_roots_seen (kind, path, boot_id, first_seen_ms, last_seen_ms)
-         VALUES ('work_root', '/srv/akort/old-work', 'boot-0011', 1, 2)",
-        [],
-    )
-    .expect("0011-native row");
-    drop(conn);
-    seed_live_sessions(db);
-    put_meta(
-        db,
-        UPDATER_STATE_KEY,
-        &updater_state_json(Some(update_id), v1::UpdatePhase::Draining),
-    );
-    let conn = read_only(db);
-    assert_eq!(storage::schema_version(db).expect("schema"), 11);
-    assert_eq!(all_rows(&conn, CHECKSUMS), released(11));
-    assert!(!has_table(&conn, "update_activations"));
-    assert!(!has_table(&conn, "update_resume_list"));
-    predecessor_rows(&conn)
-}
-
-fn predecessor_rows(conn: &Connection) -> Vec<Rows> {
-    [
-        "SELECT * FROM environment",
-        "SELECT * FROM receipts ORDER BY actor, device_id, environment_id, client_request_id",
-        "SELECT * FROM entities ORDER BY kind, id",
-        "SELECT * FROM session_handles ORDER BY agent_id",
-        "SELECT * FROM mesh_roots_seen ORDER BY kind, path",
-    ]
-    .into_iter()
-    .map(|sql| all_rows(conn, sql))
-    .collect()
-}
-
-fn assert_0011_restored(fx: &Fixture, before: &[Rows]) {
-    let conn = read_only(&fx.db());
-    assert_eq!(storage::schema_version(&fx.db()).expect("schema"), 11);
-    assert_eq!(
-        all_rows(&conn, CHECKSUMS),
-        released(11),
-        "exact 0001..=0011 checksums"
-    );
-    assert!(
-        !has_table(&conn, "update_activations"),
-        "no 0012 tables survive"
-    );
-    assert!(!has_table(&conn, "update_resume_list"));
-    assert_eq!(predecessor_rows(&conn), before, "predecessor rows survive");
-    assert_eq!(
-        meta(&fx.db(), CANDIDATE_WRITE_KEY),
-        None,
-        "candidate writes are gone"
-    );
-}
-
 /// File names in the state directory other than SQLite's WAL sidecars.
 fn listing(state_dir: &Path) -> BTreeSet<String> {
     std::fs::read_dir(state_dir)
@@ -604,352 +428,6 @@ fn assert_no_runtime_artifacts(state_dir: &Path) {
         "bridge.token",
     ] {
         assert!(!state_dir.join(name).exists(), "{name} must not exist");
-    }
-}
-
-/// Writes as a booting candidate would and leaves its WAL frames on disk, as a crash would.
-fn leave_candidate_wal(state_dir: &Path) -> Result<(), DaemonError> {
-    let db = state_dir.join(DATABASE_FILE);
-    let parent = state_dir.parent().expect("parent");
-    let conn = Connection::open(&db)?;
-    conn.pragma_update(None, "wal_autocheckpoint", 0)?;
-    conn.execute(
-        "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, '1')",
-        params![CANDIDATE_WRITE_KEY],
-    )?;
-    for suffix in ["-wal", "-shm"] {
-        std::fs::copy(
-            state_dir.join(format!("{DATABASE_FILE}{suffix}")),
-            parent.join(format!("captured{suffix}")),
-        )?;
-    }
-    drop(conn);
-    for suffix in ["-wal", "-shm"] {
-        std::fs::rename(
-            parent.join(format!("captured{suffix}")),
-            state_dir.join(format!("{DATABASE_FILE}{suffix}")),
-        )?;
-    }
-    Ok(())
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Preflight {
-    Pass,
-    PassLeavingWal,
-    FailAfterMigration,
-}
-
-/// The predecessor's runtime: drains the real daemon when it has one, then runs the real `akortd --update-preflight`.
-struct LiveHooks {
-    daemon: Mutex<Option<Arc<AkortDaemon>>>,
-    binary: PathBuf,
-    preflight: Preflight,
-    faults: HashMap<ActivationFaultPoint, FaultAction>,
-    calls: Mutex<Vec<String>>,
-    snapshot_sha256: Mutex<Option<String>>,
-}
-
-impl LiveHooks {
-    fn new(fx: &Fixture, daemon: Option<Arc<AkortDaemon>>, preflight: Preflight) -> Self {
-        Self {
-            daemon: Mutex::new(daemon),
-            binary: fx.binary.clone(),
-            preflight,
-            faults: HashMap::new(),
-            calls: Mutex::new(Vec::new()),
-            snapshot_sha256: Mutex::new(None),
-        }
-    }
-
-    fn with_fault(mut self, point: ActivationFaultPoint, action: FaultAction) -> Self {
-        self.faults.insert(point, action);
-        self
-    }
-
-    fn call(&self, name: impl Into<String>) {
-        self.calls.lock().push(name.into());
-    }
-
-    fn calls(&self) -> Vec<String> {
-        self.calls.lock().clone()
-    }
-}
-
-impl ActivationRuntimeHooks for LiveHooks {
-    fn close_admission(&self) -> HookFuture<'_, ()> {
-        let daemon = self.daemon.lock().clone();
-        Box::pin(async move {
-            match daemon {
-                Some(daemon) => {
-                    daemon.set_draining_for_update(true);
-                    let refused = daemon
-                        .submit(&Actor::owner(), v1::CreateProjectRequest::default())
-                        .await
-                        .expect_err("a draining daemon admits no new work");
-                    assert_eq!(refused.code(), tonic::Code::Unavailable);
-                    self.call("close_admission:refusing");
-                }
-                None => self.call("close_admission"),
-            }
-            Ok(())
-        })
-    }
-
-    fn drain(
-        &self,
-        mode: v1::UpdateDrainMode,
-        _grace: Duration,
-    ) -> HookFuture<'_, Vec<UpdateResumeEntry>> {
-        self.call(format!("drain:{mode:?}"));
-        let daemon = self.daemon.lock().clone();
-        Box::pin(async move {
-            match daemon {
-                Some(daemon) => {
-                    let candidates = daemon.collect_update_resume_candidates().await?;
-                    assert!(
-                        !candidates.agent_ids().contains("agent-parked"),
-                        "a session parked before the update is not its to resume"
-                    );
-                    hibernate_per_session(&daemon.state_dir().join(DATABASE_FILE), &candidates);
-                    daemon.resume_entries_after_drain(&candidates).await
-                }
-                None => Ok(fixed_entries()),
-            }
-        })
-    }
-
-    fn record_resume_list<'a>(
-        &'a self,
-        update_id: &'a str,
-        entries: &'a [UpdateResumeEntry],
-    ) -> HookFuture<'a, ()> {
-        self.call(format!("record:{}", entries.len()));
-        let daemon = self.daemon.lock().clone();
-        Box::pin(async move {
-            match daemon {
-                Some(daemon) => {
-                    daemon
-                        .record_update_resume_entries(update_id, entries)
-                        .await
-                }
-                None => Ok(()),
-            }
-        })
-    }
-
-    fn release_runtime(&self) -> HookFuture<'_, ()> {
-        self.call("release");
-        if let Some(daemon) = self.daemon.lock().take() {
-            shutdown(daemon);
-        }
-        Box::pin(async { Ok(()) })
-    }
-
-    fn launch_committed_candidate<'a>(
-        &'a self,
-        binary: &'a Path,
-        state_dir: &'a Path,
-    ) -> HookFuture<'a, ()> {
-        self.call("launch");
-        Box::pin(async move {
-            let lock = read_update_lock_state(state_dir)?.expect("lock state");
-            assert!(
-                lock.activation_committed,
-                "launch only after the commit point"
-            );
-            assert_eq!(std::fs::read(binary)?, candidate_launcher().as_bytes());
-            Ok(())
-        })
-    }
-
-    fn resume_after_rollback(&self, runtime_released: bool) -> HookFuture<'_, ()> {
-        self.call(format!("resume_after_rollback:{runtime_released}"));
-        Box::pin(async { Ok(()) })
-    }
-
-    fn current_binary_path(&self) -> Result<PathBuf, DaemonError> {
-        Ok(self.binary.clone())
-    }
-
-    fn run_candidate_preflight<'a>(
-        &'a self,
-        candidate: &'a Path,
-        state_dir: &'a Path,
-        update_id: &'a str,
-    ) -> HookFuture<'a, ()> {
-        self.call("preflight");
-        Box::pin(async move {
-            let db = state_dir.join(DATABASE_FILE);
-            let lock = read_update_lock_state(state_dir)?.expect("lock held during preflight");
-            assert!(
-                !lock.activation_committed,
-                "preflight runs before the commit point"
-            );
-            assert_eq!(lock.phase, UpdateLockPhase::Preflight);
-            assert_eq!(lock.update_id, update_id);
-            assert!(lock.binary_swapped);
-            assert_eq!(
-                lock.prev_binary_sha256.as_deref(),
-                Some(sha256_file_hex(&lock.prev_binary_path)?.as_str())
-            );
-            let snapshot = lock.pre_update_db_sha256.clone().expect("snapshot first");
-            assert_eq!(
-                sha256_file_hex(&state_dir.join(PRE_UPDATE_DB_FILE))?,
-                snapshot
-            );
-            let handoff = read_resume_handoff(state_dir)?.expect("handoff before the swap");
-            assert_eq!(
-                handoff.pre_update_db_sha256.as_deref(),
-                Some(snapshot.as_str())
-            );
-            assert_eq!(
-                lock.handoff_sha256.as_deref(),
-                Some(handoff.integrity_sha256.as_str())
-            );
-            *self.snapshot_sha256.lock() = Some(snapshot);
-            let files = listing(state_dir);
-            let session_token = std::fs::read(state_dir.join(SESSION_TOKEN_FILE)).ok();
-            let receipts = count(&db, "SELECT COUNT(*) FROM receipts");
-            spawn_candidate_preflight(candidate, state_dir, update_id).await?;
-            assert_eq!(
-                listing(state_dir),
-                with_state_lock(files),
-                "preflight creates no file"
-            );
-            assert_eq!(
-                std::fs::read(state_dir.join(SESSION_TOKEN_FILE)).ok(),
-                session_token,
-                "preflight never writes session.token"
-            );
-            assert_no_runtime_artifacts(state_dir);
-            assert_eq!(
-                count(&db, "SELECT COUNT(*) FROM receipts"),
-                receipts,
-                "no receipt acks"
-            );
-            assert_eq!(
-                i64::from(storage::schema_version(&db)?),
-                LATEST_SCHEMA_VERSION
-            );
-            assert!(has_table(&read_only(&db), "update_activations"));
-            if self.preflight != Preflight::Pass {
-                leave_candidate_wal(state_dir)?;
-            }
-            if self.preflight == Preflight::FailAfterMigration {
-                return Err(DaemonError::Invalid(
-                    "candidate health check failed after migration".into(),
-                ));
-            }
-            Ok(())
-        })
-    }
-
-    fn fault(&self, point: ActivationFaultPoint) -> FaultAction {
-        self.faults
-            .get(&point)
-            .cloned()
-            .unwrap_or(FaultAction::Continue)
-    }
-}
-
-/// The booting daemon's side of recovery, backed by the real Store when it has one.
-struct BootHooks {
-    daemon: Option<Arc<AkortDaemon>>,
-    crash_on: Option<&'static str>,
-    resumed: Mutex<Vec<String>>,
-}
-
-impl BootHooks {
-    fn new(daemon: Option<Arc<AkortDaemon>>) -> Self {
-        Self {
-            daemon,
-            crash_on: None,
-            resumed: Mutex::new(Vec::new()),
-        }
-    }
-
-    fn crashing_on(agent_id: &'static str) -> Self {
-        Self {
-            crash_on: Some(agent_id),
-            ..Self::new(None)
-        }
-    }
-
-    fn resumed(&self) -> Vec<String> {
-        self.resumed.lock().clone()
-    }
-
-    fn store(&self) -> Result<&Arc<AkortDaemon>, DaemonError> {
-        self.daemon
-            .as_ref()
-            .ok_or_else(|| DaemonError::Unsupported("no Store before 0012".into()))
-    }
-}
-
-impl BootRecoveryHooks for BootHooks {
-    fn import_handoff<'a>(
-        &'a self,
-        handoff: &'a UpdateResumeHandoff,
-        activation_committed_at_ms: i64,
-    ) -> HookFuture<'a, usize> {
-        Box::pin(async move {
-            self.store()?
-                .import_update_resume_handoff(
-                    &handoff.update_id,
-                    &handoff.entries,
-                    Some(activation_committed_at_ms),
-                )
-                .await
-        })
-    }
-
-    fn pending_resumes<'a>(&'a self, update_id: &'a str) -> HookFuture<'a, Vec<UpdateResumeEntry>> {
-        Box::pin(async move {
-            self.store()?
-                .list_pending_update_resume_agents(update_id)
-                .await
-        })
-    }
-
-    fn resume_agent<'a>(&'a self, entry: &'a UpdateResumeEntry) -> HookFuture<'a, ()> {
-        Box::pin(async move {
-            if self.crash_on == Some(entry.agent_id.as_str()) {
-                return Err(DaemonError::Invalid(format!(
-                    "crashed while resuming {}",
-                    entry.agent_id
-                )));
-            }
-            self.resumed.lock().push(entry.agent_id.clone());
-            Ok(())
-        })
-    }
-
-    fn mark_resumed_in_store<'a>(
-        &'a self,
-        update_id: &'a str,
-        agent_id: &'a str,
-    ) -> HookFuture<'a, ()> {
-        Box::pin(async move {
-            self.store()?
-                .complete_update_agent_resume(update_id, agent_id)
-                .await
-                .map(drop)
-        })
-    }
-
-    fn record_outcome<'a>(
-        &'a self,
-        update_id: &'a str,
-        outcome: DaemonActivationOutcome,
-        error: Option<&'a str>,
-    ) -> HookFuture<'a, ()> {
-        Box::pin(async move {
-            self.store()?
-                .record_daemon_activation_outcome(update_id, outcome, error.map(str::to_owned))
-                .await
-                .map(drop)
-        })
     }
 }
 
@@ -1105,7 +583,7 @@ async fn a_committed_activation_drains_snapshots_swaps_preflights_and_recovers_f
     };
     assert!(!fx.state_dir.join(PRE_UPDATE_DB_FILE).exists());
     let candidate = open_daemon(&fx.state_dir, None);
-    let boot = BootHooks::new(Some(candidate.clone()));
+    let boot = BootHooks::new(candidate.clone());
     assert_eq!(
         recover_forward_after_commit(&fx.state_dir, &state, &boot)
             .await
@@ -1159,9 +637,10 @@ async fn a_post_migration_failure_before_commit_restores_db_binary_and_keeps_the
     let fx = Fixture::new("precommit", "upd-pre");
     let daemon = open_predecessor(&fx, None);
     let session_token = std::fs::read(fx.state_dir.join(SESSION_TOKEN_FILE)).expect("token");
-    let (checksums, receipts) = {
+    let (schema, checksums, receipts) = {
         let conn = read_only(&fx.db());
         (
+            all_rows(&conn, SCHEMA),
             all_rows(&conn, CHECKSUMS),
             all_rows(
                 &conn,
@@ -1211,6 +690,7 @@ async fn a_post_migration_failure_before_commit_restores_db_binary_and_keeps_the
         .expect("handoff")
         .expect("the resume journal survives a rollback");
     let conn = read_only(&fx.db());
+    assert_eq!(all_rows(&conn, SCHEMA), schema, "exact schema");
     assert_eq!(
         all_rows(&conn, CHECKSUMS),
         checksums,
@@ -1249,7 +729,7 @@ async fn a_post_migration_failure_before_commit_restores_db_binary_and_keeps_the
     );
 
     let restarted = open_daemon(&fx.state_dir, None);
-    let boot = BootHooks::new(Some(restarted.clone()));
+    let boot = BootHooks::new(restarted.clone());
     assert_eq!(
         resume_pending_handoff_after_rollback(&fx.state_dir, &boot)
             .await
@@ -1282,10 +762,10 @@ async fn a_post_migration_failure_before_commit_restores_db_binary_and_keeps_the
 }
 
 #[tokio::test]
-async fn a_crash_before_commit_rolls_a_real_0011_db_and_binary_back_on_boot() {
+async fn a_crash_before_commit_rolls_a_migrated_db_and_binary_back_on_boot() {
     let _serial = SERIAL.lock().await;
     let fx = Fixture::new("crash-precommit", "upd-crash-pre");
-    let before = seed_0011_predecessor(&fx.db(), "upd-crash-pre");
+    let before = seed_predecessor(&fx.db(), "upd-crash-pre");
     let hooks = LiveHooks::new(&fx, None, Preflight::PassLeavingWal)
         .with_fault(ActivationFaultPoint::AfterPreflight, FaultAction::Crash);
 
@@ -1301,10 +781,11 @@ async fn a_crash_before_commit_rolls_a_real_0011_db_and_binary_back_on_boot() {
     );
     assert_eq!(std::fs::read(fx.prev()).expect("prev"), PREDECESSOR_BINARY);
     assert_eq!(
-        i64::from(storage::schema_version(&fx.db()).expect("schema")),
-        LATEST_SCHEMA_VERSION,
+        schema_of(&fx.db()),
+        LATER_SCHEMA_VERSION,
         "the candidate migrated before it died"
     );
+    assert!(has_table(&read_only(&fx.db()), LATER_TABLE));
     assert!(fx.sidecar("-wal").exists() && fx.sidecar("-shm").exists());
     assert!(matches!(
         check_update_lock_for_launch(&fx.state_dir).expect("launch"),
@@ -1324,7 +805,7 @@ async fn a_crash_before_commit_rolls_a_real_0011_db_and_binary_back_on_boot() {
         }
         other => panic!("expected a rollback, got {other:?}"),
     }
-    assert_0011_restored(&fx, &before);
+    assert_predecessor_restored(&fx, &before);
     assert!(!fx.sidecar("-wal").exists() && !fx.sidecar("-shm").exists());
     assert_eq!(
         std::fs::read(&fx.binary).expect("binary"),
@@ -1387,7 +868,7 @@ async fn a_crash_after_commit_recovers_forward_and_never_re_resumes_an_agent() {
         [AGENT_1, AGENT_2],
         "the crash hit between the SQLite mark and the handoff write"
     );
-    let boot = BootHooks::new(Some(candidate.clone()));
+    let boot = BootHooks::new(candidate.clone());
     assert_eq!(
         recover_forward_after_commit(&fx.state_dir, &state, &boot)
             .await
@@ -1419,10 +900,10 @@ async fn a_crash_after_commit_recovers_forward_and_never_re_resumes_an_agent() {
 }
 
 #[tokio::test]
-async fn a_real_0011_snapshot_rolls_back_exactly_and_its_handoff_resumes_each_agent_once() {
+async fn a_migrated_snapshot_rolls_back_exactly_and_its_handoff_resumes_each_agent_once() {
     let _serial = SERIAL.lock().await;
     let fx = Fixture::new("f166", "upd-f166");
-    let before = seed_0011_predecessor(&fx.db(), "upd-f166");
+    let before = seed_predecessor(&fx.db(), "upd-f166");
     let hooks = LiveHooks::new(&fx, None, Preflight::FailAfterMigration);
 
     run_activation(&fx.plan, &hooks)
@@ -1439,7 +920,7 @@ async fn a_real_0011_snapshot_rolls_back_exactly_and_its_handoff_resumes_each_ag
             "resume_after_rollback:true",
         ]
     );
-    assert_0011_restored(&fx, &before);
+    assert_predecessor_restored(&fx, &before);
     assert!(!fx.sidecar("-wal").exists() && !fx.sidecar("-shm").exists());
     assert_eq!(
         std::fs::read(&fx.binary).expect("binary"),
@@ -1474,7 +955,8 @@ async fn a_real_0011_snapshot_rolls_back_exactly_and_its_handoff_resumes_each_ag
         "duplicate agents collapse"
     );
 
-    let crashing = BootHooks::crashing_on(AGENT_2);
+    let restored = open_daemon(&fx.state_dir, None);
+    let crashing = BootHooks::crashing_on(restored.clone(), AGENT_2);
     resume_pending_handoff_after_rollback(&fx.state_dir, &crashing)
         .await
         .expect_err("crash mid-resume");
@@ -1483,8 +965,11 @@ async fn a_real_0011_snapshot_rolls_back_exactly_and_its_handoff_resumes_each_ag
         .expect("read")
         .expect("kept");
     assert!(mid.entries[0].resumed_at_ms.is_some() && mid.entries[1].resumed_at_ms.is_none());
+    drop(crashing);
+    shutdown(restored);
 
-    let retry = BootHooks::new(None);
+    let restarted = open_daemon(&fx.state_dir, None);
+    let retry = BootHooks::new(restarted.clone());
     assert_eq!(
         resume_pending_handoff_after_rollback(&fx.state_dir, &retry)
             .await
@@ -1493,28 +978,32 @@ async fn a_real_0011_snapshot_rolls_back_exactly_and_its_handoff_resumes_each_ag
     );
     assert_eq!(retry.resumed(), [AGENT_2], "only the unresumed agent runs");
     assert!(read_resume_handoff(&fx.state_dir).expect("read").is_none());
-    assert_eq!(storage::schema_version(&fx.db()).expect("schema"), 11);
+    assert_eq!(resume_outbox(&fx.db(), "upd-f166"), both_agents("done"));
+    drop(retry);
+    shutdown(restarted);
+    assert_eq!(schema_of(&fx.db()), LATEST_SCHEMA_VERSION);
 }
 
 #[tokio::test]
-async fn a_handoff_partly_resumed_on_0011_imports_into_the_upgraded_store_and_resumes_the_rest() {
+async fn a_partly_resumed_handoff_imports_into_the_restored_store_and_resumes_the_rest() {
     let _serial = SERIAL.lock().await;
     let fx = Fixture::new("f166-import", "upd-import");
-    let before = seed_0011_predecessor(&fx.db(), "upd-import");
+    let before = seed_predecessor(&fx.db(), "upd-import");
     let hooks = LiveHooks::new(&fx, None, Preflight::FailAfterMigration);
     run_activation(&fx.plan, &hooks)
         .await
         .expect_err("candidate fails");
-    assert_0011_restored(&fx, &before);
-    resume_pending_handoff_after_rollback(&fx.state_dir, &BootHooks::crashing_on(AGENT_2))
-        .await
-        .expect_err("agent-2 crashes on 0011");
+    assert_predecessor_restored(&fx, &before);
+    let entities = all_rows(&read_only(&fx.db()), ENTITIES);
+    assert!(
+        mark_handoff_agent_resumed(&fx.state_dir, "upd-import", AGENT_1, 77)
+            .expect("agent-1 resumed, but this store never recorded it")
+    );
     let partial = read_resume_handoff(&fx.state_dir)
         .expect("read")
         .expect("kept");
-    let agent_1_resumed_at = partial.entries[0].resumed_at_ms.expect("agent-1 resumed");
+    assert_eq!(partial.entries[0].resumed_at_ms, Some(77));
     assert!(partial.entries[1].resumed_at_ms.is_none());
-    assert_eq!(storage::schema_version(&fx.db()).expect("schema"), 11);
 
     assert!(
         !fx.state_dir.join(UPDATE_LOCK_FILE).exists(),
@@ -1524,14 +1013,9 @@ async fn a_handoff_partly_resumed_on_0011_imports_into_the_upgraded_store_and_re
         recover_interrupted_update_on_boot(&fx.state_dir, "2.0.0").expect("boot"),
         BootRecovery::NormalBoot
     );
-    let upgraded = open_daemon(&fx.state_dir, None);
-    assert_eq!(
-        i64::from(storage::schema_version(&fx.db()).expect("schema")),
-        LATEST_SCHEMA_VERSION,
-        "the upgraded daemon migrated 0011 to latest"
-    );
+    let candidate = open_daemon(&fx.state_dir, None);
     assert!(!fx.state_dir.join(UPDATE_LOCK_FILE).exists());
-    let boot = BootHooks::new(Some(upgraded.clone()));
+    let boot = BootHooks::new(candidate.clone());
     assert_eq!(
         resume_pending_handoff_after_rollback(&fx.state_dir, &boot)
             .await
@@ -1543,12 +1027,8 @@ async fn a_handoff_partly_resumed_on_0011_imports_into_the_upgraded_store_and_re
         read_resume_handoff(&fx.state_dir).expect("read").is_none(),
         "the completed handoff is removed"
     );
-    let candidate = upgraded;
     let listed = resume_list(&fx.db(), "upd-import");
-    assert_eq!(
-        listed.agents[0],
-        (AGENT_1.to_owned(), Some(agent_1_resumed_at))
-    );
+    assert_eq!(listed.agents[0], (AGENT_1.to_owned(), Some(77)));
     assert!(listed.agents[1].1.is_some());
     assert_eq!(
         resume_outbox(&fx.db(), "upd-import"),
@@ -1574,19 +1054,13 @@ async fn a_handoff_partly_resumed_on_0011_imports_into_the_upgraded_store_and_re
             .expect("pending")
             .is_empty()
     );
-    let conn = read_only(&fx.db());
     assert_eq!(
         all_rows(
-            &conn,
+            &read_only(&fx.db()),
             "SELECT * FROM entities WHERE kind IN ('missions', 'agents') ORDER BY kind, id"
         ),
-        before[2]
+        entities
     );
-    assert_eq!(
-        all_rows(&conn, "SELECT * FROM mesh_roots_seen ORDER BY kind, path"),
-        before[4]
-    );
-    drop(conn);
     assert!(
         read_update_lock_state(&fx.state_dir)
             .expect("lock")
@@ -1667,7 +1141,7 @@ async fn a_tampered_or_foreign_handoff_fails_closed() {
         read_resume_handoff(&state_dir).expect("sealed and intact"),
         Some(foreign)
     );
-    let boot = BootHooks::new(Some(daemon.clone()));
+    let boot = BootHooks::new(daemon.clone());
     assert!(
         matches!(
             resume_pending_handoff_after_rollback(&state_dir, &boot).await,
@@ -1754,11 +1228,10 @@ async fn the_resume_list_and_its_outbox_commit_atomically_and_settle_idempotentl
         "no partial list"
     );
 
-    assert!(
-        daemon
-            .ensure_update_activation_committed("upd-f170")
-            .await
-            .expect("commit")
+    storage::ensure_update_activation_committed(&raw(&db), "upd-f170", 3).expect("commit");
+    assert_eq!(
+        resume_list(&db, "upd-f170").activation_committed_at_ms,
+        Some(3)
     );
     let pending = |daemon: Arc<AkortDaemon>| async move {
         daemon
@@ -1870,13 +1343,9 @@ async fn a_legacy_bare_forge_token_survives_rollback_and_is_upgraded_only_after_
         other => panic!("expected forward recovery, got {other:?}"),
     };
     let candidate = open_daemon(&fx.state_dir, Some(&vault));
-    recover_forward_after_commit(
-        &fx.state_dir,
-        &state,
-        &BootHooks::new(Some(candidate.clone())),
-    )
-    .await
-    .expect("forward");
+    recover_forward_after_commit(&fx.state_dir, &state, &BootHooks::new(candidate.clone()))
+        .await
+        .expect("forward");
     let token_file = fx.root.0.join("forge.token");
     std::fs::write(&token_file, "ghp_rotated").expect("token file");
     {
@@ -2324,7 +1793,7 @@ async fn the_auto_check_scheduler_runs_only_when_enabled_provisioned_idle_and_du
     let state_dir = root.0.join("raw");
     std::fs::create_dir_all(&state_dir).expect("dir");
     let db = state_dir.join(DATABASE_FILE);
-    migrate_through(&mut raw(&db), i64::MAX).expect("migrate");
+    migrate_schema(&mut raw(&db)).expect("migrate");
     let now = 10_000_000;
     let due = |interval: u64| {
         should_run_auto_check(&state_dir, &read_only(&db), interval, now).expect("decision")
@@ -2411,13 +1880,13 @@ async fn the_auto_check_scheduler_runs_only_when_enabled_provisioned_idle_and_du
 }
 
 #[test]
-fn the_akortd_update_preflight_migrates_a_real_0011_db_without_tokens_or_sockets() {
+fn the_akortd_update_preflight_passes_a_current_db_without_tokens_or_sockets() {
     let _serial = SERIAL.blocking_lock();
     let root = TempDir::new("preflight-bin");
     let state_dir = root.0.join("state");
     akort_daemon::ipc::ensure_private_dir(&state_dir).expect("state dir");
     let db = state_dir.join(DATABASE_FILE);
-    let before = seed_0011_predecessor(&db, "upd-bin");
+    let before = seed_predecessor(&db, "upd-bin");
     let files = listing(&state_dir);
 
     let status = std::process::Command::new(AKORTD)
@@ -2428,16 +1897,10 @@ fn the_akortd_update_preflight_migrates_a_real_0011_db_without_tokens_or_sockets
         .expect("run akortd");
     assert!(status.success(), "{status}");
     assert_eq!(
-        i64::from(storage::schema_version(&db).expect("schema")),
-        LATEST_SCHEMA_VERSION
+        predecessor_rows(&read_only(&db)),
+        before,
+        "schema, checksums and rows are untouched"
     );
-    let conn = read_only(&db);
-    assert_eq!(&all_rows(&conn, CHECKSUMS)[..11], released(11).as_slice());
-    assert_eq!(
-        all_rows(&conn, "SELECT * FROM entities ORDER BY kind, id"),
-        before[2]
-    );
-    drop(conn);
     assert_eq!(
         listing(&state_dir),
         with_state_lock(files),
@@ -2473,12 +1936,113 @@ fn the_akortd_update_preflight_migrates_a_real_0011_db_without_tokens_or_sockets
     );
 }
 
+#[test]
+fn an_undecodable_updater_state_fails_the_akortd_update_preflight() {
+    let _serial = SERIAL.blocking_lock();
+    let root = TempDir::new("preflight-state");
+    let state_dir = root.0.join("state");
+    akort_daemon::ipc::ensure_private_dir(&state_dir).expect("state dir");
+    let db = state_dir.join(DATABASE_FILE);
+    let before = seed_predecessor(&db, "upd-state");
+    let genuine = meta(&db, UPDATER_STATE_KEY).expect("state");
+    let preflight = || {
+        std::process::Command::new(AKORTD)
+            .args(["--update-preflight", "--state-dir"])
+            .arg(&state_dir)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("run akortd")
+    };
+
+    let undecodable = r#"{"revision":"quoted-secret"}"#;
+    put_meta(&db, UPDATER_STATE_KEY, undecodable);
+    let refused = preflight();
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert_eq!(refused.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains(UPDATER_STATE_KEY), "{stderr}");
+    assert!(!stderr.contains("quoted-secret"), "{stderr}");
+    assert_eq!(meta(&db, UPDATER_STATE_KEY).as_deref(), Some(undecodable));
+    assert_eq!(predecessor_rows(&read_only(&db)), before);
+
+    put_meta(&db, UPDATER_STATE_KEY, &genuine);
+    let passed = preflight();
+    assert!(
+        passed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&passed.stderr)
+    );
+}
+
+#[tokio::test]
+async fn a_pre_release_database_is_refused_by_the_candidate_and_rolled_back() {
+    let _serial = SERIAL.lock().await;
+    let fx = Fixture::new("pre-release", "upd-pre-release");
+    seed_predecessor(&fx.db(), "upd-pre-release");
+    record_pre_release_migrations(&fx.db());
+    let before = predecessor_rows(&read_only(&fx.db()));
+    let stderr_path = fx.root.0.join("preflight.err");
+    let artifact = fx.root.0.join("candidate.bin");
+    std::fs::write(
+        &artifact,
+        format!(
+            "#!/bin/sh\nexec '{AKORTD}' \"$@\" 2>'{}'\n",
+            stderr_path.display()
+        ),
+    )
+    .expect("artifact");
+    let hooks = LiveHooks::new(&fx, None, Preflight::Pass);
+
+    let error = run_activation(&fx.with_artifact(artifact), &hooks)
+        .await
+        .expect_err("the preflight refuses the database");
+    assert!(error.to_string().contains("exit status: 1"), "{error}");
+    let stderr = std::fs::read_to_string(&stderr_path).expect("stderr");
+    for part in ["pre-release", "reset", DATABASE_FILE] {
+        assert!(stderr.contains(part), "{part}: {stderr}");
+    }
+    assert_eq!(
+        hooks.calls(),
+        [
+            "close_admission",
+            "drain:HibernateNow",
+            "record:2",
+            "release",
+            "preflight",
+            "resume_after_rollback:true",
+        ],
+        "never launched"
+    );
+    assert_eq!(
+        predecessor_rows(&read_only(&fx.db())),
+        before,
+        "the pre-release database is back as it was"
+    );
+    assert_eq!(
+        updater_state(&fx.db())["phase"],
+        v1::UpdatePhase::RolledBack as i32
+    );
+    assert_eq!(
+        std::fs::read(&fx.binary).expect("binary"),
+        PREDECESSOR_BINARY
+    );
+    assert!(!fx.prev().exists());
+    assert!(
+        read_update_lock_state(&fx.state_dir)
+            .expect("lock")
+            .is_none()
+    );
+}
+
 #[tokio::test]
 async fn a_real_release_tar_gz_installs_its_extracted_akortd_and_preflights_it() {
     let _serial = SERIAL.lock().await;
     let fx = Fixture::new("f771-targz", "upd-targz");
-    seed_0011_predecessor(&fx.db(), "upd-targz");
-    let launcher = candidate_launcher();
+    seed_predecessor(&fx.db(), "upd-targz");
+    let args_path = fx.root.0.join("preflight.args");
+    let launcher = format!(
+        "#!/bin/sh\nprintf '%s\\n' \"$@\" >'{}'\nexec '{AKORTD}' \"$@\"\n",
+        args_path.display()
+    );
     let mut members = vec![("akortd", launcher.as_bytes())];
     members.extend(sibling_members());
     let archive = release_tar_gz(&fx.root.0, &members);
@@ -2487,7 +2051,7 @@ async fn a_real_release_tar_gz_installs_its_extracted_akortd_and_preflights_it()
         [0x1f, 0x8b],
         "the staged artifact is a gzip archive"
     );
-    let hooks = LiveHooks::new(&fx, None, Preflight::Pass);
+    let hooks = LiveHooks::new(&fx, None, Preflight::Pass).with_launcher(&launcher);
 
     run_activation(&fx.with_artifact(archive.clone()), &hooks)
         .await
@@ -2515,10 +2079,18 @@ async fn a_real_release_tar_gz_installs_its_extracted_akortd_and_preflights_it()
         assert_eq!(mode & 0o777, 0o755);
     }
     assert_eq!(std::fs::read(fx.prev()).expect("prev"), PREDECESSOR_BINARY);
+    assert_eq!(schema_of(&fx.db()), LATEST_SCHEMA_VERSION);
+    let args = std::fs::read_to_string(&args_path).expect("the extracted akortd ran");
+    let state_dir = fx.state_dir.display().to_string();
     assert_eq!(
-        i64::from(storage::schema_version(&fx.db()).expect("schema")),
-        LATEST_SCHEMA_VERSION,
-        "the extracted akortd ran the real --update-preflight"
+        args.lines().collect::<Vec<_>>(),
+        [
+            "--update-preflight",
+            "--state-dir",
+            state_dir.as_str(),
+            PREFLIGHT_UPDATE_ID_ARG,
+            "upd-targz",
+        ]
     );
     let lock = read_update_lock_state(&fx.state_dir)
         .expect("lock")
@@ -2530,7 +2102,7 @@ async fn a_real_release_tar_gz_installs_its_extracted_akortd_and_preflights_it()
 async fn a_candidate_that_cannot_use_its_shim_is_rolled_back_before_the_commit() {
     let _serial = SERIAL.lock().await;
     let fx = Fixture::new("bad-shim", "upd-shim");
-    let before = seed_0011_predecessor(&fx.db(), "upd-shim");
+    let before = seed_predecessor(&fx.db(), "upd-shim");
     let shim = fx.root.0.join("missing-shim");
     let artifact = fx.root.0.join("bad-shim.bin");
     let launcher = format!(
@@ -2567,7 +2139,7 @@ async fn a_candidate_that_cannot_use_its_shim_is_rolled_back_before_the_commit()
         PREDECESSOR_BINARY
     );
     assert!(!fx.prev().exists());
-    assert_0011_restored(&fx, &before);
+    assert_predecessor_restored(&fx, &before);
     assert!(
         read_update_lock_state(&fx.state_dir)
             .expect("lock")
@@ -2586,7 +2158,7 @@ async fn a_traversal_or_daemonless_tar_gz_fails_closed_before_the_swap() {
     ] {
         let update_id = format!("upd-{label}");
         let fx = Fixture::new(label, &update_id);
-        let before = seed_0011_predecessor(&fx.db(), &update_id);
+        let before = seed_predecessor(&fx.db(), &update_id);
         let archive = build(&fx.root.0);
         let hooks = LiveHooks::new(&fx, None, Preflight::Pass);
 
@@ -2613,7 +2185,7 @@ async fn a_traversal_or_daemonless_tar_gz_fails_closed_before_the_swap() {
             .filter(|name| name != "akortd")
             .collect();
         assert!(leftovers.is_empty(), "{label}: {leftovers:?}");
-        assert_0011_restored(&fx, &before);
+        assert_predecessor_restored(&fx, &before);
         assert!(
             read_update_lock_state(&fx.state_dir)
                 .expect("lock")
@@ -2626,7 +2198,7 @@ async fn a_traversal_or_daemonless_tar_gz_fails_closed_before_the_swap() {
 async fn a_crash_after_rollback_wrote_rolled_back_but_before_the_lock_cleared_finishes_on_boot() {
     let _serial = SERIAL.lock().await;
     let fx = Fixture::new("f772", "upd-f772");
-    let before = seed_0011_predecessor(&fx.db(), "upd-f772");
+    let before = seed_predecessor(&fx.db(), "upd-f772");
     let hooks = LiveHooks::new(&fx, None, Preflight::PassLeavingWal)
         .with_fault(ActivationFaultPoint::AfterPreflight, FaultAction::Crash);
     run_activation(&fx.plan, &hooks).await.expect_err("crashed");
@@ -2677,7 +2249,7 @@ async fn a_crash_after_rollback_wrote_rolled_back_but_before_the_lock_cleared_fi
         restored_sha,
         "the restored database is not touched again"
     );
-    assert_0011_restored(&fx, &before);
+    assert_predecessor_restored(&fx, &before);
     assert_eq!(
         updater_state(&fx.db())["phase"],
         v1::UpdatePhase::RolledBack as i32
@@ -2704,7 +2276,7 @@ async fn a_stale_akortd_prev_is_never_restored_unless_it_is_the_recorded_predece
     let _serial = SERIAL.lock().await;
     const STALE: &[u8] = b"#!/bin/sh\n# akortd 0.9.0 stale leftover\nexit 0\n";
     let fx = Fixture::new("f773", "upd-f773-a");
-    let before = seed_0011_predecessor(&fx.db(), "upd-f773-a");
+    let before = seed_predecessor(&fx.db(), "upd-f773-a");
     std::fs::write(fx.prev(), STALE).expect("stale prev");
 
     let crashed = LiveHooks::new(&fx, None, Preflight::Pass)
@@ -2743,7 +2315,7 @@ async fn a_stale_akortd_prev_is_never_restored_unless_it_is_the_recorded_predece
         "an unswapped in-process rollback never copies akortd.prev"
     );
     assert_eq!(std::fs::read(fx.prev()).expect("prev"), STALE);
-    assert_0011_restored(&fx, &before);
+    assert_predecessor_restored(&fx, &before);
 
     std::fs::remove_file(fx.prev()).expect("clear stale");
     reopen_journal_as_predecessor(&fx.db());
@@ -2792,7 +2364,7 @@ async fn a_stale_akortd_prev_is_never_restored_unless_it_is_the_recorded_predece
         PREDECESSOR_BINARY
     );
     assert!(!fx.prev().exists());
-    assert_0011_restored(&fx, &before);
+    assert_predecessor_restored(&fx, &before);
 }
 
 /// Runs the real `akortd --update-preflight` for `update_id` with its supervisor pipe held open until it exits.
@@ -2817,8 +2389,8 @@ fn run_fenced_preflight(state_dir: &Path, update_id: &str) -> std::process::Exit
 fn an_orphaned_or_fenced_update_preflight_refuses_and_never_migrates() {
     let _serial = SERIAL.blocking_lock();
     let fx = Fixture::new("f776", "upd-f776");
-    seed_0011_predecessor(&fx.db(), "upd-f776");
-    let schema = || storage::schema_version(&fx.db()).expect("schema");
+    std::fs::write(fx.db(), b"").expect("a database any admitted preflight migrates");
+    let schema = || schema_of(&fx.db());
     let hold = |phase: UpdateLockPhase| {
         let _ = std::fs::remove_file(fx.state_dir.join(UPDATE_LOCK_FILE));
         let mut guard =
@@ -2829,31 +2401,42 @@ fn an_orphaned_or_fenced_update_preflight_refuses_and_never_migrates() {
 
     let status = run_fenced_preflight(&fx.state_dir, "upd-f776");
     assert!(!status.success(), "no lock at all: {status}");
-    assert_eq!(schema(), 11);
+    assert_eq!(schema(), 0);
 
     drop(hold(UpdateLockPhase::Preflight));
     assert!(fx.state_dir.join(UPDATE_LOCK_FILE).exists());
     let status = run_fenced_preflight(&fx.state_dir, "upd-f776");
     assert!(!status.success(), "dead supervisor: {status}");
-    assert_eq!(schema(), 11);
+    assert_eq!(schema(), 0);
 
     let guard = hold(UpdateLockPhase::RecoveringRollback);
     let status = run_fenced_preflight(&fx.state_dir, "upd-f776");
     assert!(!status.success(), "recovery fenced it: {status}");
-    assert_eq!(schema(), 11);
+    assert_eq!(schema(), 0);
     drop(guard);
 
     let guard = hold(UpdateLockPhase::Preflight);
     let status = run_fenced_preflight(&fx.state_dir, "upd-other");
     assert!(!status.success(), "another update's preflight: {status}");
-    assert_eq!(schema(), 11);
+    assert_eq!(schema(), 0);
 
+    let status = run_fenced_preflight(&fx.state_dir, "upd-f776");
+    assert!(!status.success(), "it has no environment yet: {status}");
+    assert_eq!(
+        schema(),
+        LATEST_SCHEMA_VERSION,
+        "the same database migrates once the fence admits the preflight"
+    );
+
+    for path in [fx.db(), fx.sidecar("-wal"), fx.sidecar("-shm")] {
+        let _ = std::fs::remove_file(path);
+    }
+    seed_predecessor(&fx.db(), "upd-f776");
     let status = run_fenced_preflight(&fx.state_dir, "upd-f776");
     assert!(
         status.success(),
         "the live supervisor's preflight runs: {status}"
     );
-    assert_eq!(i64::from(schema()), LATEST_SCHEMA_VERSION);
     guard.clear().expect("clear");
 }
 
