@@ -359,6 +359,19 @@ fn check_shim_present(
     ))
 }
 
+/// Resolves the shim of a start or an update preflight; only a start logs the debug-build warning.
+#[cfg(unix)]
+fn require_shim(mut args: Args, exe: &std::path::Path, debug_build: bool) -> Result<Args, String> {
+    args.shim_binary = resolve_shim_binary(args.shim_binary.as_deref(), exe)?;
+    let warning = check_shim_present(args.shim_binary.as_deref(), exe, debug_build)?;
+    if let Some(warning) = warning
+        && !args.update_preflight
+    {
+        tracing::warn!(code = "shim_missing_debug_build", "{warning}");
+    }
+    Ok(args)
+}
+
 #[cfg(unix)]
 #[derive(Debug, PartialEq, Eq)]
 enum ShimCallError {
@@ -1487,7 +1500,18 @@ fn main() -> ExitCode {
         )
         .with_writer(std::io::stderr)
         .init();
+    // Read once, before any update can swap the binary: afterwards Linux reports the unlinked inode as "<path> (deleted)".
+    let install_path = match std::env::current_exe() {
+        Ok(path) => path,
+        Err(error) => {
+            eprintln!("akortd: cannot locate the akortd binary: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
     let parsed = parse(std::env::args().skip(1), |name| std::env::var_os(name));
+    // Ahead of the preflight, so an update to an akortd that could not start is never committed.
+    #[cfg(unix)]
+    let parsed = parsed.and_then(|args| require_shim(args, &install_path, cfg!(debug_assertions)));
     if let Ok(args) = &parsed
         && args.update_preflight
     {
@@ -1512,31 +1536,12 @@ fn main() -> ExitCode {
             }
         };
     }
-    // Read once, before any update can swap the binary: afterwards Linux reports the unlinked inode as "<path> (deleted)".
-    let install_path = match std::env::current_exe() {
-        Ok(path) => path,
-        Err(error) => {
-            eprintln!("akortd: cannot locate the akortd binary: {error}");
-            return ExitCode::FAILURE;
-        }
-    };
     let (args, providers) = match parsed
         .and_then(|mut args| {
             if args.mcp_bridge.is_none() {
                 args.mcp_bridge = sibling_bridge(&install_path);
             }
             args.mcp_bridge = args.mcp_bridge.take().map(normalize_bridge).transpose()?;
-            #[cfg(unix)]
-            {
-                args.shim_binary = resolve_shim_binary(args.shim_binary.as_deref(), &install_path)?;
-                if let Some(warning) = check_shim_present(
-                    args.shim_binary.as_deref(),
-                    &install_path,
-                    cfg!(debug_assertions),
-                )? {
-                    tracing::warn!(code = "shim_missing_debug_build", "{warning}");
-                }
-            }
             args.user_home =
                 absolute_user_home(akort_daemon_routing::routing::accounts::env_user_home());
             Ok(args)
@@ -4711,6 +4716,37 @@ mod tests {
                 Ok(None)
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_update_preflight_and_a_start_share_the_shim_rule() {
+        let dir = temp_state_dir("shim-rule");
+        let exe = dir.join("akortd");
+        let missing = dir.join("missing-shim");
+        for flags in [
+            &["--state-dir", S_DIR][..],
+            &["--state-dir", S_DIR, "--update-preflight"][..],
+        ] {
+            let parsed = || parse(args(flags), no_env).expect("parse");
+            let refusal = require_shim(parsed(), &exe, false)
+                .err()
+                .expect("a release build refuses a missing shim");
+            assert!(refusal.contains("AKORT_SHIM_BIN"), "{flags:?}: {refusal}");
+            assert!(require_shim(parsed(), &exe, true).is_ok(), "{flags:?}");
+
+            for debug_build in [false, true] {
+                let invalid = Args {
+                    shim_binary: Some(missing.clone()),
+                    ..parsed()
+                };
+                assert!(
+                    require_shim(invalid, &exe, debug_build).is_err(),
+                    "{flags:?}: an invalid AKORT_SHIM_BIN is refused in every build"
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]
