@@ -12,6 +12,8 @@ mod tests;
 mod tests_ephemeral;
 #[cfg(test)]
 mod tests_git;
+#[cfg(test)]
+mod tests_scratch;
 
 use std::ffi::OsStr;
 use std::path::Path;
@@ -20,8 +22,8 @@ use self::fs::{DirHandle, DotGitKind, StartDir, canonical_or_norm, opt_open};
 use crate::discovery::normalize_workspace_key;
 
 pub use self::ephemeral::{
-    collect_known_workspace_roots, deterministic_cwd_project_key, is_ephemeral_worktree_path,
-    resolve_workspace_path, workspace_basename,
+    collect_known_workspace_roots, deterministic_cwd_project_key, is_agent_scratch_path,
+    is_ephemeral_worktree_path, resolve_workspace_path, workspace_basename,
 };
 
 const MAX_GIT_META_BYTES: usize = 8 * 1024;
@@ -57,6 +59,8 @@ pub enum ResolvedWorkspace {
     LinkedWithoutParent,
     /// Deleted ephemeral worktree path that could not be uniquely resolved to a credible parent repo.
     UnresolvedEphemeral,
+    /// Agent scratch directory that must never resolve as a workspace.
+    AgentScratch,
     /// Filesystem inspection failed due to an unsafe symlink, non-regular file, depth overflow, or I/O/metadata error.
     InspectionError(WorktreeIoError),
 }

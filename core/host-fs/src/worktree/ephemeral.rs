@@ -39,9 +39,17 @@ enum RepoMatch {
 impl RepoMatch {
     fn into_workspace(self) -> ResolvedWorkspace {
         match self {
-            Self::Unique(p) => ResolvedWorkspace::Canonical(p),
+            Self::Unique(p) => canonical_unless_scratch(p),
             Self::None | Self::Ambiguous => ResolvedWorkspace::UnresolvedEphemeral,
         }
+    }
+}
+
+fn canonical_unless_scratch(path: String) -> ResolvedWorkspace {
+    if is_agent_scratch_path(&path) {
+        ResolvedWorkspace::AgentScratch
+    } else {
+        ResolvedWorkspace::Canonical(path)
     }
 }
 
@@ -140,6 +148,32 @@ pub fn is_ephemeral_worktree_path(raw: &str) -> bool {
         .is_some_and(|norm| parse_ephemeral_path(norm).is_some())
 }
 
+fn is_claude_uid_segment(seg: &str) -> bool {
+    seg.strip_prefix("claude-")
+        .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn is_agent_scratch_norm(norm: &str) -> bool {
+    let Some((_, _, segs)) = split_normalized_path(norm) else {
+        return false;
+    };
+    for i in 0..segs.len() {
+        if segs[i] == ".t3" && segs.get(i + 1) == Some(&"scratch") {
+            return true;
+        }
+        if i >= 1 && is_claude_uid_segment(segs[i]) && segs.get(i + 3) == Some(&"scratchpad") {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn is_agent_scratch_path(raw: &str) -> bool {
+    normalize_workspace_key(raw)
+        .as_deref()
+        .is_some_and(is_agent_scratch_norm)
+}
+
 fn dir_identity(norm: &str) -> DirIdentity {
     #[cfg(unix)]
     if let Ok(meta) = std::fs::metadata(norm)
@@ -216,6 +250,9 @@ pub(super) fn resolve_workspace_path_inner(
     let Some(norm) = normalize_workspace_key(raw) else {
         return ResolvedWorkspace::Canonical(raw.trim().to_owned());
     };
+    if is_agent_scratch_norm(&norm) {
+        return ResolvedWorkspace::AgentScratch;
+    }
     let known: Vec<String> = known_roots
         .iter()
         .filter_map(|r| normalize_workspace_key(r))
@@ -226,7 +263,12 @@ pub(super) fn resolve_workspace_path_inner(
     match inspect_git_checkout(Path::new(&norm)) {
         Ok(GitCheckoutKind::LinkedWorktree {
             main_repo_root: Some(main),
-        }) => return ResolvedWorkspace::Canonical(prefer(&main)),
+        }) => {
+            if is_agent_scratch_path(&main) {
+                return ResolvedWorkspace::AgentScratch;
+            }
+            return canonical_unless_scratch(prefer(&main));
+        }
         Ok(
             GitCheckoutKind::LinkedWorktree {
                 main_repo_root: None,
@@ -243,12 +285,12 @@ pub(super) fn resolve_workspace_path_inner(
     let valid_prefix = !prefix.is_empty() && !is_filesystem_root(&prefix);
     match kind {
         EphemeralKind::Claude if valid_prefix && is_credible_repo(&prefix, &known) => {
-            ResolvedWorkspace::Canonical(prefer(&prefix))
+            canonical_unless_scratch(prefer(&prefix))
         }
         EphemeralKind::Claude => ResolvedWorkspace::UnresolvedEphemeral,
         EphemeralKind::DotWorktrees => {
             if valid_prefix && is_credible_repo(&prefix, &known) {
-                return ResolvedWorkspace::Canonical(prefer(&prefix));
+                return canonical_unless_scratch(prefer(&prefix));
             }
             if after.len() < 2 {
                 return ResolvedWorkspace::UnresolvedEphemeral;
@@ -258,7 +300,7 @@ pub(super) fn resolve_workspace_path_inner(
                 && let Some(cand) = normalize_workspace_key(&format!("{prefix}{sep}{repo}"))
                 && is_credible_repo(&cand, &known)
             {
-                return ResolvedWorkspace::Canonical(prefer(&cand));
+                return canonical_unless_scratch(prefer(&cand));
             }
             let mut hints = vec![prefix.as_str()];
             hints.extend(
@@ -290,13 +332,13 @@ pub(super) fn resolve_workspace_path_inner(
                 (RepoMatch::Unique(a), RepoMatch::Unique(b))
                     if dir_identity(&a) == dir_identity(&b) =>
                 {
-                    ResolvedWorkspace::Canonical(a)
+                    canonical_unless_scratch(a)
                 }
                 (RepoMatch::Unique(_), RepoMatch::Unique(_)) => {
                     ResolvedWorkspace::UnresolvedEphemeral
                 }
                 (RepoMatch::Unique(m), RepoMatch::None)
-                | (RepoMatch::None, RepoMatch::Unique(m)) => ResolvedWorkspace::Canonical(m),
+                | (RepoMatch::None, RepoMatch::Unique(m)) => canonical_unless_scratch(m),
             }
         }
     }
@@ -309,6 +351,9 @@ pub fn collect_known_workspace_roots<'a>(roots: impl IntoIterator<Item = &'a str
         let Some(norm) = normalize_workspace_key(raw) else {
             continue;
         };
+        if is_agent_scratch_norm(&norm) {
+            continue;
+        }
         let candidate = match inspect_git_checkout(Path::new(&norm)) {
             Ok(GitCheckoutKind::LinkedWorktree {
                 main_repo_root: Some(main),
@@ -317,6 +362,9 @@ pub fn collect_known_workspace_roots<'a>(roots: impl IntoIterator<Item = &'a str
             Ok(GitCheckoutKind::None) if !is_ephemeral_worktree_path(&norm) => norm,
             _ => continue,
         };
+        if is_agent_scratch_path(&candidate) {
+            continue;
+        }
         if seen.insert(candidate.clone()) {
             out.push(candidate);
         }

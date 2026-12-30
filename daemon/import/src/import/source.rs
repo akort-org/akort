@@ -10,7 +10,7 @@ use std::os::fd::OwnedFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-use akort_host_fs::worktree::{GitCheckoutKind, inspect_git_checkout};
+use akort_host_fs::worktree::{GitCheckoutKind, inspect_git_checkout, is_agent_scratch_path};
 use akort_proto::v1::IssueCode;
 use prost::Message;
 #[cfg(unix)]
@@ -128,6 +128,9 @@ pub(super) fn rejected(reason: Uncontained) -> Rejection {
     }
 }
 
+const SCRATCH_WORKSPACE_REJECTED: &str =
+    "Agent scratch directories cannot be imported as workspaces.";
+
 /// The main repository of the linked worktree that holds `path`; a worktree without one is refused.
 fn linked_main_repo(path: &Path) -> Result<Option<String>, Rejection> {
     match inspect_git_checkout(path) {
@@ -135,6 +138,14 @@ fn linked_main_repo(path: &Path) -> Result<Option<String>, Rejection> {
         Ok(GitCheckoutKind::LinkedWorktree {
             main_repo_root: Some(main),
         }) => {
+            if is_agent_scratch_path(&main) {
+                tracing::warn!(
+                    raw = %path.display(),
+                    main_root = %main,
+                    "rejecting direct import whose main repository is an agent scratch directory"
+                );
+                return Err(invalid().with_reason(SCRATCH_WORKSPACE_REJECTED));
+            }
             tracing::debug!(
                 raw = %path.display(),
                 main_root = %main,
@@ -167,6 +178,9 @@ fn linked_main_repo(path: &Path) -> Result<Option<String>, Rejection> {
 
 /// Resolves the import target `path` again: true when it still is bound to `dest`.
 pub(super) fn resolves_to(path: &str, dest: &str) -> bool {
+    if is_agent_scratch_path(path) || is_agent_scratch_path(dest) {
+        return false;
+    }
     match linked_main_repo(Path::new(path)) {
         Ok(Some(main)) => strip_windows_verbatim(Path::new(&main)) == Path::new(dest),
         Ok(None) => path == dest,
@@ -192,6 +206,14 @@ fn contained_source(
         if !path.to_str().is_some_and(akort_proto::is_repo_root_path) {
             return Err(invalid());
         }
+        if is_agent_scratch_path(raw) || path.to_str().is_some_and(is_agent_scratch_path) {
+            tracing::warn!(
+                raw,
+                path = %path.display(),
+                "rejecting direct import of agent scratch directory"
+            );
+            return Err(invalid().with_reason(SCRATCH_WORKSPACE_REJECTED));
+        }
         let Some(main) = linked_main_repo(&path)? else {
             return Ok((path, None));
         };
@@ -199,6 +221,14 @@ fn contained_source(
         let parent = parent.to_str().ok_or_else(invalid)?;
         if !akort_proto::is_repo_root_path(parent) {
             return Err(invalid());
+        }
+        if is_agent_scratch_path(parent) {
+            tracing::warn!(
+                raw,
+                main_root = parent,
+                "rejecting direct import whose main repository is an agent scratch directory"
+            );
+            return Err(invalid().with_reason(SCRATCH_WORKSPACE_REJECTED));
         }
         let parent = parent.to_owned();
         return Ok((path, Some(parent)));

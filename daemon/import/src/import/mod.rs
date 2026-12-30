@@ -738,6 +738,10 @@ fn create_transcript(
 pub mod test_support;
 
 #[cfg(test)]
+mod open_then_history_tests;
+#[cfg(test)]
+mod scratch_tests;
+#[cfg(test)]
 mod worktree_change_tests;
 #[cfg(test)]
 mod worktree_direct_tests;

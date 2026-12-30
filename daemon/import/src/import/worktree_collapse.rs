@@ -7,7 +7,7 @@ use std::path::Path;
 use akort_host_fs::discovery::{is_raw_project_key_title, normalize_workspace_key};
 use akort_host_fs::worktree::{
     GitCheckoutKind, ResolvedWorkspace, collect_known_workspace_roots, inspect_git_checkout,
-    is_ephemeral_worktree_path, resolve_workspace_path, workspace_basename,
+    is_agent_scratch_path, is_ephemeral_worktree_path, resolve_workspace_path, workspace_basename,
 };
 
 use super::WorkspaceClassification;
@@ -78,20 +78,11 @@ pub(super) fn resolve_thread_workspaces(plan: &mut MigrationPlan) {
                 thread.project_key = Some(entry.project_key.clone());
                 thread.workspace_root = Some(root);
             }
-            ResolvedWorkspace::LinkedWithoutParent => {
+            resolved @ (ResolvedWorkspace::LinkedWithoutParent
+            | ResolvedWorkspace::UnresolvedEphemeral
+            | ResolvedWorkspace::AgentScratch) => {
                 tracing::debug!(
-                    reason = "linked_without_parent",
-                    cwd = %raw_ws,
-                    thread_id = %thread.thread_id,
-                    "dropping unresolvable worktree workspace root"
-                );
-                thread.project_key = None;
-                thread.workspace_root = None;
-                append_workspace_provenance(&mut thread.detail, &raw_ws);
-            }
-            ResolvedWorkspace::UnresolvedEphemeral => {
-                tracing::debug!(
-                    reason = "unresolved_ephemeral",
+                    reason = dropped_workspace_reason(&resolved),
                     cwd = %raw_ws,
                     thread_id = %thread.thread_id,
                     "dropping unresolvable worktree workspace root"
@@ -122,13 +113,24 @@ fn roots_match_normalized(a: &str, b: &str) -> bool {
             && normalize_workspace_key(a) == normalize_workspace_key(b))
 }
 
+fn dropped_workspace_reason(resolved: &ResolvedWorkspace) -> &'static str {
+    match resolved {
+        ResolvedWorkspace::LinkedWithoutParent => "linked_without_parent",
+        ResolvedWorkspace::UnresolvedEphemeral => "unresolved_ephemeral",
+        ResolvedWorkspace::AgentScratch => "agent_scratch",
+        ResolvedWorkspace::Canonical(_) | ResolvedWorkspace::InspectionError(_) => "",
+    }
+}
+
 /// The other T3 projects keep their folder as it is.
 fn is_worktree_candidate(ws: &str) -> bool {
-    matches!(
-        inspect_git_checkout(Path::new(ws)),
-        Ok(GitCheckoutKind::LinkedWorktree { .. } | GitCheckoutKind::DanglingLinkedWorktree)
-            | Err(_)
-    ) || is_ephemeral_worktree_path(ws)
+    is_agent_scratch_path(ws)
+        || is_ephemeral_worktree_path(ws)
+        || matches!(
+            inspect_git_checkout(Path::new(ws)),
+            Ok(GitCheckoutKind::LinkedWorktree { .. } | GitCheckoutKind::DanglingLinkedWorktree)
+                | Err(_)
+        )
 }
 
 /// Resolves the named folders again as the scan did, and remembers each answer.
@@ -175,6 +177,7 @@ fn destination(flavor: SourceKind, folder: &str, known_roots: &[String]) -> Opti
         ResolvedWorkspace::Canonical(root) => Some(root),
         ResolvedWorkspace::LinkedWithoutParent
         | ResolvedWorkspace::UnresolvedEphemeral
+        | ResolvedWorkspace::AgentScratch
         | ResolvedWorkspace::InspectionError(_) => None,
     }
 }
@@ -333,26 +336,11 @@ pub(super) fn collapse_t3_projects(
                 );
                 collapsed_projects.push(proj);
             }
-            ResolvedWorkspace::LinkedWithoutParent => {
+            resolved @ (ResolvedWorkspace::LinkedWithoutParent
+            | ResolvedWorkspace::UnresolvedEphemeral
+            | ResolvedWorkspace::AgentScratch) => {
                 tracing::debug!(
-                    reason = "linked_without_parent",
-                    workspace_root = %ws,
-                    project_id = %proj.project_key,
-                    "dropping unresolvable T3 worktree project"
-                );
-                project_remap.insert(
-                    old_id,
-                    CollapsedT3Project {
-                        target: None,
-                        source_default_model,
-                        original_workspace_root,
-                        folder,
-                    },
-                );
-            }
-            ResolvedWorkspace::UnresolvedEphemeral => {
-                tracing::debug!(
-                    reason = "unresolved_ephemeral",
+                    reason = dropped_workspace_reason(&resolved),
                     workspace_root = %ws,
                     project_id = %proj.project_key,
                     "dropping unresolvable T3 worktree project"
