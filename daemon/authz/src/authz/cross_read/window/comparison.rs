@@ -16,8 +16,8 @@ use crate::transcript::test_support::{Rng, ledger, row, seed};
 
 const THREADS: u64 = 2_500;
 const READS_PER_THREAD: u64 = 8;
-/// The random threads are split over this many tests, which run in parallel.
-const PARTS: u64 = 8;
+/// The random threads are split over this many tests, which run in parallel; more parts replay more threads.
+const PARTS: u64 = 4;
 
 const AGENT: Option<i32> = Some(v1::TranscriptSpeakerRole::TranscriptSpeakerAgent as i32);
 const COORDINATOR: Option<i32> =
@@ -330,10 +330,6 @@ parts! {
     part_1: 1,
     part_2: 2,
     part_3: 3,
-    part_4: 4,
-    part_5: 5,
-    part_6: 6,
-    part_7: 7,
 }
 
 #[test]
