@@ -260,24 +260,10 @@ impl EgressPolicy {
         self
     }
 
-    pub fn with_allowed_test_target(self, addr: SocketAddr) -> Self {
-        self.with_trusted_upstream(addr)
-    }
-
     pub fn with_connect_timeout(mut self, timeout: Duration) -> Self {
         self.connect_timeout = timeout;
         self
     }
-}
-
-// Diagnostic listing only; enforcement goes through `HostAddressProvider` and fails closed.
-pub fn enumerate_host_ips() -> BTreeSet<IpAddr> {
-    SystemHostAddresses.host_addresses().unwrap_or_default()
-}
-
-/// [`enumerate_host_ips`] without masking failures, e.g. `Unsupported` off Linux.
-pub fn try_enumerate_host_ips() -> std::io::Result<BTreeSet<IpAddr>> {
-    SystemHostAddresses.host_addresses()
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -1291,7 +1277,7 @@ fd7a115ca1e0000000000000ec3b4527 03 80 00 80 tailscale0\n";
         });
         let policy = EgressPolicy::new()
             .with_host_address_provider(provider.clone())
-            .with_allowed_test_target(refused_addr);
+            .with_trusted_upstream(refused_addr);
         assert!(validate_connect_target(fallback, &policy).is_ok());
 
         let result = connect_pinned(&[refused_addr, fallback], &policy).await;
@@ -1376,7 +1362,7 @@ fd7a115ca1e0000000000000ec3b4527 03 80 00 80 tailscale0\n";
             &sock,
             EgressPolicy::new()
                 .with_host_address_provider(Arc::new(MutableHostAddresses::default()))
-                .with_allowed_test_target(upstream_addr),
+                .with_trusted_upstream(upstream_addr),
             Arc::new(NoDns),
         )
         .await
