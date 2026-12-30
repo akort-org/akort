@@ -32,15 +32,49 @@ use std::sync::Arc;
 use crate::daemon::{AkortDaemon, DaemonConfig};
 use crate::error::DaemonError;
 
-/// Opens a daemon that checks every queue after every commit. Domain tests open theirs only here or below.
+/// Opens a daemon, on the run's database template, that checks every queue after every commit. Domain tests open theirs
+/// only here or below.
 fn open(config: DaemonConfig) -> Result<Arc<AkortDaemon>, DaemonError> {
     crate::mission::test_support::check_queues_on_commit();
-    AkortDaemon::open(config)
+    crate::daemon::test_support::template::open(config)
 }
 
 fn open_seeded(dir: &crate::daemon::test_support::TempDir) -> Arc<AkortDaemon> {
     crate::mission::test_support::check_queues_on_commit();
     crate::daemon::test_support::open_seeded(dir)
+}
+
+/// [`crate::daemon::test_support::open`], checked.
+fn open_at(
+    dir: &crate::daemon::test_support::TempDir,
+    clock: Arc<crate::clock::ManualClock>,
+) -> Arc<AkortDaemon> {
+    open(DaemonConfig::new(&dir.0).with_clock(clock)).expect("open daemon")
+}
+
+fn retention_rig(seeded: bool) -> crate::retention::test_support::Rig {
+    crate::mission::test_support::check_queues_on_commit();
+    crate::retention::test_support::Rig::open(seeded)
+}
+
+async fn command_fixture() -> crate::plan_engine::pipelining::command::test_support::Fixture {
+    crate::mission::test_support::check_queues_on_commit();
+    crate::plan_engine::pipelining::command::test_support::Fixture::new().await
+}
+
+/// What opens a daemon without the check. The glob brings an `open` of its own, which only `open_at` may replace.
+fn opens_unchecked(source: &str) -> bool {
+    [
+        concat!("AkortDaemon::", "open("),
+        concat!("template::", "open("),
+        concat!("Rig::", "open("),
+        concat!("command::test_support::{", "Fixture"),
+        concat!("test_support::", "open"),
+    ]
+    .iter()
+    .any(|call| source.contains(call))
+        || source.contains(concat!("daemon::test_support::", "*"))
+            && !source.contains("use crate::domain_tests::open_at as open;")
 }
 
 #[test]
@@ -57,7 +91,7 @@ fn every_domain_test_opens_a_checked_daemon() {
             }
             files += 1;
             let text = std::fs::read_to_string(&path).expect("source");
-            if text.contains(concat!("AkortDaemon::", "open(")) {
+            if opens_unchecked(&text) {
                 unchecked.push(path);
             }
         }

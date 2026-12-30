@@ -12,6 +12,7 @@ workspace = true
 
 [lib]
 path = "src/lib.rs"
+doctest = false
 
 [[bin]]
 name = "akort-browser-host"

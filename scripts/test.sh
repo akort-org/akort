@@ -15,8 +15,10 @@ usage() {
   cat <<'EOF'
 Usage: scripts/test.sh [--cargo] [arguments for `cargo nextest run`]
 
-Checks that all crates inherit their dependencies from the root Cargo.toml (needs Python 3.11 or newer).
+Checks that all crates inherit their dependencies from the root Cargo.toml and that no crate with
+`doctest = false` holds a doc test (needs Python 3.11 or newer).
 Builds the helper programs once, runs the workspace tests with cargo-nextest, then the doc tests.
+`--offline`, `--locked` and `--frozen` apply to every cargo call.
   scripts/test.sh                       all tests
   scripts/test.sh -E 'test(coord_)'     some tests; `-p <package>` skips the rest of the workspace and the doc tests
   scripts/test.sh --cargo [arguments]   plain `cargo test`, which needs no nextest and is slower
@@ -30,7 +32,7 @@ The tests get their own temp folder, in memory where that is possible. It is del
 
 Exit codes: that of the tests; 2 wrong use, 3 temp folder over its limit, 4 memory cap reached,
 5 the requested memory cap does not work, or a test program was found outside it,
-6 the check of the workspace dependencies failed.
+6 the check of the workspace dependencies or of the doc tests failed.
 Nextest itself also ends with 4 when no test matches; it says so.
 EOF
 }
@@ -461,40 +463,45 @@ cargo_test_in_cap() {
   cargo test "$@"
 }
 
-check_workspace_deps() {
+# Sets `doc_packages`: the crates with doc tests, one per line, or `--workspace` when they are not known.
+check_workspace() {
+  doc_packages=--workspace
   if ! python3 -c 'import tomllib' >/dev/null 2>&1; then
-    say 'WARNING: skipped the check of the workspace dependencies: it needs python3 3.11 or newer. CI enforces it.'
+    say 'WARNING: skipped the checks of the workspace dependencies and the doc tests: they need python3 3.11 or newer. CI enforces them. The doc test step runs for every crate, which is slower.'
     return
   fi
   python3 scripts/check_workspace_deps.py >&2 || die "$EXIT_WORKSPACE_DEPS" 'STOPPED: the check of the workspace dependencies failed'
+  doc_packages=$(python3 scripts/check_doc_tests.py --packages) || die "$EXIT_WORKSPACE_DEPS" 'STOPPED: the check of the doc tests failed'
 }
 
 # The part that runs inside the memory cap; its caller turns `set -e` off, so every step checks for errors.
 run_tests() {
-  local mode=$1 programs argument whole=--workspace nextest='' code=0 doc_code=0
-  shift
+  local mode=$1 packages=$2 programs argument whole=--workspace nextest='' code=0 doc_code=0
+  local cargo_options=() doc_options=()
+  shift 2
   if [ "$mode" = nextest ]; then nextest=$(find_nextest) || return; fi
   command -v cargo >/dev/null || die 2 'cargo is not installed'
+  # Cargo ignores `-p` beside `--workspace`.
+  for argument in "$@"; do
+    case $argument in
+      --) break ;;
+      -p* | --package | --package=*) whole='' ;;
+      --offline | --locked | --frozen) cargo_options+=("$argument") ;;
+    esac
+  done
   say 'building the helper programs'
-  programs=$(cargo build --message-format=json-render-diagnostics \
+  programs=$(cargo build ${cargo_options[@]+"${cargo_options[@]}"} --message-format=json-render-diagnostics \
     -p akort-mcp-bridge -p akort-shim -p akort-browser-host | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p') || return
   AKORT_MCP_BRIDGE_BIN=$(helper_program "$programs" akort-mcp-bridge) || return
   AKORT_SHIM_BIN=$(helper_program "$programs" akort-shim) || return
   AKORT_BROWSER_HOST_BIN=$(helper_program "$programs" akort-browser-host) || return
   export AKORT_MCP_BRIDGE_BIN AKORT_SHIM_BIN AKORT_BROWSER_HOST_BIN
 
-  # Cargo ignores `-p` beside `--workspace`.
-  for argument in "$@"; do
-    case $argument in
-      --) break ;;
-      -p* | --package | --package=*) whole='' ;;
-    esac
-  done
   if [ "$mode" = cargo ]; then
     cargo_test_in_cap ${whole:+"$whole"} --no-fail-fast "$@"
     return
   fi
-  if [ -z "${CARGO:-}" ] && ! cargo --color=auto metadata --no-deps --format-version 1 >/dev/null 2>&1; then
+  if [ -z "${CARGO:-}" ] && ! cargo --color=auto metadata ${cargo_options[@]+"${cargo_options[@]}"} --no-deps --format-version 1 >/dev/null 2>&1; then
     say "note: this 'cargo' refuses options before the subcommand, so nextest calls it through this script"
     export CARGO=$PWD/scripts/test.sh AKORT_TEST_AS_CARGO=1
   fi
@@ -502,15 +509,24 @@ run_tests() {
   "$nextest" nextest run ${whole:+"$whole"} "$@" || code=$?
   if [ -z "$whole" ]; then
     say 'doc tests skipped because of -p'
+  elif [ -z "$packages" ]; then
+    say 'no crate has doc tests'
   else
-    cargo_test_in_cap --workspace --doc || doc_code=$?
+    # An explicit `--doc` ignores `doctest = false`, so the crates are named.
+    for argument in $packages; do
+      case $argument in
+        --workspace) doc_options+=("$argument") ;;
+        *) doc_options+=(-p "$argument") ;;
+      esac
+    done
+    cargo_test_in_cap ${cargo_options[@]+"${cargo_options[@]}"} --doc "${doc_options[@]}" || doc_code=$?
   fi
   if [ "$code" -eq 0 ]; then code=$doc_code; fi
   return "$code"
 }
 
 main() {
-  local mode=nextest code=0
+  local mode=nextest code=0 doc_packages=''
   case ${1:-} in
     -h | --help)
       usage
@@ -531,7 +547,7 @@ or run the slower plain \`cargo test\` with scripts/test.sh --cargo"
   if is_linux && ! printf 'a\0b c\0' | grep -qzFx -- 'b c' 2>/dev/null; then
     die 2 "'grep -z' does not work here; install GNU grep"
   fi
-  check_workspace_deps
+  check_workspace
 
   tmp='' unit='' cap_bytes='' runner_variable='' run_pid='' run_pids='' watcher_pid='' scope=()
   tmp_limit_kb=$(megabytes_from AKORT_TEST_TMP_LIMIT 4096)
@@ -561,7 +577,7 @@ or run the slower plain \`cargo test\` with scripts/test.sh --cargo"
   # Job control gives both jobs their own process group and keeps Ctrl-C working in the tests.
   set -m
   AKORT_TEST_RUN=$tmp TMPDIR=$tmp ${scope[@]+"${scope[@]}"} "$BASH" "$PWD/scripts/test.sh" \
-    __run_tests "$unit" "$cap_bytes" "$runner_variable" "$mode" "$@" </dev/null &
+    __run_tests "$unit" "$cap_bytes" "$runner_variable" "$mode" "$doc_packages" "$@" </dev/null &
   run_pid=$!
   watch_run &
   watcher_pid=$!

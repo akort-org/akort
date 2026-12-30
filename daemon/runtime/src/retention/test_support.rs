@@ -115,7 +115,7 @@ impl Rig {
         if seeded {
             config = config.with_atlas_seed();
         }
-        let daemon = AkortDaemon::open(config).expect("open daemon");
+        let daemon = crate::daemon::test_support::template::open(config).expect("open daemon");
         Self {
             dir,
             wall,

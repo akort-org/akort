@@ -14,15 +14,25 @@ pub const POLL: Duration = Duration::from_millis(10);
 /// A state dir and a fake HOME under a path short enough for Unix sockets.
 pub struct Sandbox(PathBuf);
 
+/// The shim socket of a CLI session is the longest path akortd derives here; it is refused only once a turn starts.
+fn sockets_fit(sandbox: &Path) -> Result<PathBuf, akort_shim::ShimError> {
+    akort_shim::socket_path(&sandbox.join("state"), &akort_shim::ShimId::new())
+}
+
 impl Sandbox {
     pub fn new() -> Self {
-        let temp = std::env::temp_dir();
-        let short = temp.as_os_str().len() <= 40;
-        let base = if short { temp } else { "/tmp".into() };
-        let path = base.join(format!("akd-e2e-{}", uuid::Uuid::now_v7().simple()));
+        let id = uuid::Uuid::now_v7().simple().to_string();
+        let name = format!("akd-{}", &id[id.len() - 10..]);
+        let temp = fs::canonicalize(std::env::temp_dir()).expect("temp dir");
+        let mut path = temp.join(&name);
+        if let Err(error) = sockets_fit(&path) {
+            eprintln!("real_daemon_e2e: using /tmp instead of {temp:?}: {error}");
+            path = fs::canonicalize("/tmp").expect("/tmp").join(&name);
+        }
+        sockets_fit(&path).expect("a sandbox path short enough for every socket");
         fs::create_dir(&path).expect("sandbox");
         fs::create_dir(path.join("home")).expect("home");
-        Self(fs::canonicalize(path).expect("canonical sandbox"))
+        Self(path)
     }
 
     pub fn home(&self) -> PathBuf {

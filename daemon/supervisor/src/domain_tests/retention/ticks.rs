@@ -3,7 +3,7 @@ use crate::retention::test_support::DAY_MS;
 
 #[tokio::test]
 async fn the_maintenance_loop_prunes() {
-    let rig = Rig::open(false);
+    let rig = crate::domain_tests::retention_rig(false);
     rig.say(1..12, 10).await;
     let handle = crate::maintenance::spawn_maintenance(
         rig.daemon.clone(),

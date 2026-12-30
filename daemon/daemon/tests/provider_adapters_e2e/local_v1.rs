@@ -1970,7 +1970,7 @@ mod mcp {
             // Short root keeps agent-sockets/<agent>/mcp.sock under SUN_LEN.
             let dir = PathBuf::from(format!("/tmp/aklv-{}", &id[20..]));
             std::fs::create_dir_all(&dir).unwrap();
-            let daemon = AkortDaemon::open(
+            let daemon = akort_daemon_runtime::daemon::test_support::template::open(
                 DaemonConfig::new(dir.join("s"))
                     .with_clock(Arc::new(ManualClock::new(at(10, 50))))
                     .with_atlas_seed(),

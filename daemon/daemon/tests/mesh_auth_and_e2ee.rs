@@ -144,7 +144,7 @@ fn open_daemon(
     wall: &Arc<ManualClock>,
     boot: &Arc<FakeBootClock>,
 ) -> Arc<AkortDaemon> {
-    AkortDaemon::open(
+    akort_daemon_runtime::daemon::test_support::template::open(
         DaemonConfig::new(dir.path())
             .with_environment(env, env)
             .with_clock(wall.clone())

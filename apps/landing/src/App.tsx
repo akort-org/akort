@@ -3,47 +3,30 @@ import { Bento } from "./Bento";
 import { PinBlockMark } from "./Brand";
 import { MissionChapter, RoutingChapter } from "./Chapters";
 import { ArrowRightIcon, CloseIcon, GitHubIcon, MenuIcon } from "./components/Icons";
-import { GITHUB_URL } from "./content/en";
-import { SHELL_COPY } from "./content/shell";
+import { getPageShell, SHELL_COPY } from "./content/shell";
+import { DesignPage } from "./design/DesignPage";
+import { DocsPage } from "./docs/DocsPage";
+import { DOCS_HREF, findDocPage } from "./docs/pages";
 import { Hero } from "./Hero";
 import { Install } from "./Install";
+import { useRoute } from "./navigation";
 import { Economics } from "./routing/Economics";
+import type { RoutePath } from "./routes";
+import { useActiveSection } from "./useActiveSection";
 
 // Must equal the shell.css breakpoint that shows .desktop-nav and hides .menu-toggle/.mobile-nav-root.
 const DESKTOP_QUERY = "(min-width: 960px)";
-const SECTION_IDS = SHELL_COPY.nav.map((item) => item.href.slice(1));
 
-function useActiveSection() {
-  const [active, setActive] = useState<string | null>(null);
-
-  useEffect(() => {
-    const elements = SECTION_IDS.flatMap((id) => {
-      const element = document.getElementById(id);
-      return element ? [element] : [];
-    });
-    if (elements.length === 0 || typeof IntersectionObserver === "undefined") return;
-    const visible = new Set<string>();
-    const observer = new IntersectionObserver(
-      (entries) => {
-        for (const entry of entries) {
-          if (entry.isIntersecting) visible.add(entry.target.id);
-          else visible.delete(entry.target.id);
-        }
-        setActive(SECTION_IDS.find((id) => visible.has(id)) ?? null);
-      },
-      { rootMargin: "-40% 0px -55% 0px" },
-    );
-    for (const element of elements) observer.observe(element);
-    return () => observer.disconnect();
-  }, []);
-
-  return active;
-}
-
-export function App() {
+export function App({ initialRoute }: { initialRoute: RoutePath }) {
+  const { route, onLinkClick } = useRoute(initialRoute);
+  const shell = getPageShell(route);
+  const docPage = findDocPage(route);
+  const onDesign = route !== "/";
+  // "true" marks the area while one of its other pages is open.
+  const designCurrent = route === "/design" ? "page" : docPage ? "true" : undefined;
   const [menuOpen, setMenuOpen] = useState(false);
   const menuButtonRef = useRef<HTMLButtonElement | null>(null);
-  const active = useActiveSection();
+  const active = useActiveSection(shell.nav);
 
   useEffect(() => {
     if (!menuOpen) return;
@@ -87,15 +70,20 @@ export function App() {
     menuButtonRef.current?.focus({ preventScroll: true });
   };
 
+  const navCurrent = (href: string) => {
+    if (href === DOCS_HREF) return docPage ? "page" : undefined;
+    return href === `#${active}` ? "location" : undefined;
+  };
+
   return (
-    <div id="top" className="page-root">
+    <div id="top" className="page-root" onClick={onLinkClick}>
       <a className="skip-link" href="#main-content">
         {SHELL_COPY.skipToContent}
       </a>
 
       <header className="site-header">
         <div className="container header-inner">
-          <a href="#top" className="brand-link" aria-label={SHELL_COPY.brandHomeLabel}>
+          <a href={shell.brandHref} className="brand-link" aria-label={SHELL_COPY.brandHomeLabel}>
             <PinBlockMark size={24} decorative />
             <span className="brand-wordmark" aria-hidden="true">
               Akort
@@ -103,29 +91,37 @@ export function App() {
           </a>
 
           <nav className="desktop-nav" aria-label={SHELL_COPY.primaryNavLabel}>
-            {SHELL_COPY.nav.map((item) => (
+            {shell.nav.map((item) => (
               <a
                 key={item.href}
                 href={item.href}
                 className="nav-link"
-                aria-current={active === item.href.slice(1) ? "location" : undefined}
+                aria-current={navCurrent(item.href)}
               >
                 {item.label}
               </a>
             ))}
+            <span className="nav-divider" aria-hidden="true" />
+            <a
+              href={SHELL_COPY.design.href}
+              className="nav-link"
+              aria-current={designCurrent}
+            >
+              {SHELL_COPY.design.label}
+            </a>
           </nav>
 
           <div className="header-actions">
             <a
-              href={GITHUB_URL}
+              href={shell.github.href}
               className="header-github"
               rel="noopener noreferrer"
-              aria-label={SHELL_COPY.github.ariaLabel}
+              aria-label={shell.github.ariaLabel}
             >
-              <span className="header-github-label">{SHELL_COPY.github.label}</span>
+              <span className="header-github-label">{shell.github.label}</span>
             </a>
-            <a href={SHELL_COPY.cta.href} className="header-cta">
-              <span className="btn-primary header-cta-face">{SHELL_COPY.cta.label}</span>
+            <a href={shell.ctaHref} className="header-cta">
+              <span className={`${onDesign ? "btn-secondary" : "btn-primary"} header-cta-face`}>{SHELL_COPY.cta.label}</span>
             </a>
             <button
               ref={menuButtonRef}
@@ -146,55 +142,81 @@ export function App() {
         <div className="mobile-nav-scrim" aria-hidden="true" onClick={() => setMenuOpen(false)} />
         <nav id="mobile-nav-drawer" className="mobile-nav" aria-label={SHELL_COPY.mobileNavLabel}>
           <div className="container mobile-nav-inner">
-            {SHELL_COPY.nav.map((item) => (
+            {shell.nav.map((item) => (
               <a
                 key={item.href}
                 href={item.href}
                 className="mobile-nav-link"
-                aria-current={active === item.href.slice(1) ? "location" : undefined}
+                aria-current={navCurrent(item.href)}
                 onClick={closeMenuFromLink}
               >
                 <span>{item.label}</span>
                 <ArrowRightIcon size={16} />
               </a>
             ))}
+            <a
+              href={SHELL_COPY.design.href}
+              className="mobile-nav-link mobile-nav-link--page"
+              aria-current={designCurrent}
+              onClick={closeMenuFromLink}
+            >
+              <span>{SHELL_COPY.design.label}</span>
+              <ArrowRightIcon size={16} />
+            </a>
             <div className="mobile-nav-actions">
-              <a href={SHELL_COPY.cta.href} className="btn-primary mobile-nav-button" onClick={closeMenuFromLink}>
+              <a href={shell.ctaHref} className="btn-primary mobile-nav-button" onClick={closeMenuFromLink}>
                 {SHELL_COPY.cta.label}
               </a>
               <a
-                href={GITHUB_URL}
+                href={shell.github.href}
                 className="btn-secondary mobile-nav-button"
                 rel="noopener noreferrer"
                 onClick={closeMenuFromLink}
               >
                 <GitHubIcon size={18} />
-                {SHELL_COPY.github.label}
+                {shell.github.label}
               </a>
             </div>
           </div>
         </nav>
       </div>
 
-      <main id="main-content" inert={menuOpen}>
-        <Hero />
-        <MissionChapter />
-        <RoutingChapter />
-        <Economics />
-        <Bento />
-        <Install />
+      <main id="main-content" tabIndex={-1} inert={menuOpen}>
+        {docPage ? (
+          <DocsPage key={docPage.path} path={docPage.path} />
+        ) : onDesign ? (
+          <DesignPage />
+        ) : (
+          <>
+            <Hero />
+            <MissionChapter />
+            <RoutingChapter />
+            <Economics />
+            <Bento />
+            <Install />
+          </>
+        )}
       </main>
 
-      <footer className="site-footer" inert={menuOpen}>
+      <footer className={onDesign ? "site-footer site-footer--design" : "site-footer"} inert={menuOpen}>
         <div className="container footer-inner">
-          <p className="footer-note">
-            {SHELL_COPY.footer.label} ·{" "}
-            <a href={SHELL_COPY.footer.licenseHref} className="footer-link" rel="noopener noreferrer">
-              {SHELL_COPY.footer.license}
-            </a>
-          </p>
-          <nav className="footer-links" aria-label={SHELL_COPY.footer.navLabel}>
-            {SHELL_COPY.footer.links.map((item) => (
+          <div className="footer-notes">
+            {shell.footer.notes.map((note) => (
+              <p key={note.label} className="footer-note">
+                {note.label}
+                {note.license ? (
+                  <>
+                    {" · "}
+                    <a href={note.license.href} className="footer-link" rel="noopener noreferrer">
+                      {note.license.label}
+                    </a>
+                  </>
+                ) : null}
+              </p>
+            ))}
+          </div>
+          <nav className="footer-links" aria-label={SHELL_COPY.footerNavLabel}>
+            {shell.footer.links.map((item) => (
               <a key={item.href} href={item.href} className="footer-link" rel="noopener noreferrer">
                 {item.label}
               </a>

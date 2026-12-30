@@ -30,6 +30,13 @@ const BEARER: &str = "akort-test-bearer-0123456789abcdef";
 const CODEX_AGENT: &str = "agent-cx";
 const OPENCODE_AGENT: &str = "agent-oc";
 const OTHER_AGENT: &str = "other-agent";
+/// What the opencode adapter sets, and where each points below the agent's runtime home.
+const XDG_HOMES: [(&str, &str); 4] = [
+    ("XDG_CONFIG_HOME", ".xdg/config"),
+    ("XDG_DATA_HOME", ".xdg/data"),
+    ("XDG_STATE_HOME", ".xdg/state"),
+    ("XDG_CACHE_HOME", ".xdg/cache"),
+];
 const MOCK_CODEX: &str = include_str!("../provider_adapters_e2e/fixtures/codex/mock-app-server.py");
 const FAKE_OPENCODE: &str =
     include_str!("../provider_adapters_e2e/fixtures/opencode/fake-opencode.py");
@@ -75,6 +82,7 @@ def _probe():
         "self_mcp_exists": _os.path.exists(_os.environ["PROBE_SELF_MCP"]),
         "other_mcp_exists": _os.path.exists(_os.environ["PROBE_OTHER_MCP"]),
         "env_names": sorted(_os.environ),
+        "xdg": {n: v for n, v in _os.environ.items() if n.startswith("XDG_")},
         "leaked_host_env": [n for n in host_env if n in _os.environ and not n.startswith(skip)],
         "host_env_checked": len(host_env),
         "agent_id": _os.environ.get("AKORT_AGENT_ID"),
@@ -88,67 +96,42 @@ def _probe():
 _probe()
 "#;
 
-struct Tools {
-    bridge: PathBuf,
-    codex: PathBuf,
-    opencode: PathBuf,
-}
-
 fn canonical(path: PathBuf) -> PathBuf {
     std::fs::canonicalize(&path).unwrap_or_else(|error| panic!("canonicalize {path:?}: {error}"))
 }
 
-fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
-    let path = dir.join(name);
-    common::write_program(&path, body);
-    path
-}
-
-/// Built once, before any test forks a host, so no exec races a still-open script writer (ETXTBSY).
-fn tools() -> &'static Tools {
-    static TOOLS: OnceLock<Tools> = OnceLock::new();
-    TOOLS.get_or_init(|| {
-        let bridge = match std::env::var_os("AKORT_MCP_BRIDGE_BIN") {
-            Some(path) => {
-                let path = PathBuf::from(path);
-                assert!(
-                    path.is_file(),
-                    "AKORT_MCP_BRIDGE_BIN {path:?} is not a file"
-                );
-                canonical(path)
-            }
-            None => {
-                let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-                let output = std::process::Command::new(cargo)
-                    .args(["build", "-p", "akort-mcp-bridge", "--message-format=json"])
-                    .stderr(Stdio::inherit())
-                    .output()
-                    .expect("run cargo build for akort-mcp-bridge");
-                assert!(
-                    output.status.success(),
-                    "cargo build -p akort-mcp-bridge failed"
-                );
-                let built = String::from_utf8_lossy(&output.stdout)
-                    .lines()
-                    .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-                    .filter(|msg| msg["reason"] == "compiler-artifact")
-                    .filter(|msg| msg["target"]["name"] == "akort-mcp-bridge")
-                    .filter_map(|msg| msg["executable"].as_str().map(PathBuf::from))
-                    .next_back()
-                    .expect(
-                        "cargo reported no akort-mcp-bridge executable; set AKORT_MCP_BRIDGE_BIN",
-                    );
-                canonical(built)
-            }
-        };
-        let id = uuid::Uuid::now_v7().simple().to_string();
-        let dir = PathBuf::from(format!("/tmp/akce-bin-{}", &id[id.len() - 10..]));
-        std::fs::create_dir_all(&dir).expect("fake host dir");
-        let dir = canonical(dir);
-        Tools {
-            bridge,
-            codex: write_script(&dir, "codex", &format!("{PROBE}\n{MOCK_CODEX}")),
-            opencode: write_script(&dir, "opencode", &format!("{PROBE}\n{FAKE_OPENCODE}")),
+/// `AKORT_MCP_BRIDGE_BIN` wins; otherwise the executable path comes from cargo's own build artifact.
+fn bridge_binary() -> &'static Path {
+    static BRIDGE: OnceLock<PathBuf> = OnceLock::new();
+    BRIDGE.get_or_init(|| match std::env::var_os("AKORT_MCP_BRIDGE_BIN") {
+        Some(path) => {
+            let path = PathBuf::from(path);
+            assert!(
+                path.is_file(),
+                "AKORT_MCP_BRIDGE_BIN {path:?} is not a file"
+            );
+            canonical(path)
+        }
+        None => {
+            let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+            let output = std::process::Command::new(cargo)
+                .args(["build", "-p", "akort-mcp-bridge", "--message-format=json"])
+                .stderr(Stdio::inherit())
+                .output()
+                .expect("run cargo build for akort-mcp-bridge");
+            assert!(
+                output.status.success(),
+                "cargo build -p akort-mcp-bridge failed"
+            );
+            let built = String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .filter(|msg| msg["reason"] == "compiler-artifact")
+                .filter(|msg| msg["target"]["name"] == "akort-mcp-bridge")
+                .filter_map(|msg| msg["executable"].as_str().map(PathBuf::from))
+                .next_back()
+                .expect("cargo reported no akort-mcp-bridge executable; set AKORT_MCP_BRIDGE_BIN");
+            canonical(built)
         }
     })
 }
@@ -205,6 +188,13 @@ impl World {
         }
     }
 
+    /// The fake host behind the probe, outside any checkout because containment mounts no worker CLI from one.
+    fn host_program(&self, name: &str, fake: &str) -> PathBuf {
+        let path = self.root.join(name);
+        common::write_program(&path, format!("{PROBE}\n{fake}"));
+        path
+    }
+
     fn mcp_sock(&self, agent: &str) -> PathBuf {
         self.state
             .join("agent-sockets")
@@ -227,9 +217,14 @@ impl World {
         let skip = [
             "PATH", "HOME", "LANG", "LC_ALL", "TERM", "TZ", "PWD", "SHLVL", "OLDPWD", "_",
         ];
+        // The opencode adapter sets these itself; `assert_xdg_isolated` checks their values instead.
+        let minted = |name: &str| {
+            self.agent == OPENCODE_AGENT && XDG_HOMES.iter().any(|(var, _)| *var == name)
+        };
         let host_env: Vec<String> = std::env::vars_os()
             .filter_map(|(name, _)| name.into_string().ok())
             .filter(|name| !skip.contains(&name.as_str()) && !name.contains(','))
+            .filter(|name| !minted(name))
             .collect();
         assert!(
             host_env.iter().any(|name| name == "CARGO_MANIFEST_DIR"),
@@ -266,7 +261,7 @@ impl World {
 
     fn codex_config(&self, containment: ContainmentPolicy) -> CodexConfig {
         CodexConfig {
-            binary: tools().codex.clone(),
+            binary: self.host_program("codex", MOCK_CODEX),
             state_dir: self.state.join("codex"),
             env: self.probe_env(),
             startup_timeout: Duration::from_secs(20),
@@ -282,14 +277,14 @@ impl World {
         mcp_bridge: Option<McpBridge>,
     ) -> OpenCodeConfig {
         OpenCodeConfig {
-            binary: tools().opencode.clone(),
+            binary: self.host_program("opencode", FAKE_OPENCODE),
             state_dir: self.state.join("opencode"),
             env: self.probe_env(),
             startup_timeout: Duration::from_secs(20),
             request_timeout: Duration::from_secs(10),
             containment,
             mcp_bridge,
-            bridge_path: Some(tools().bridge.clone()),
+            bridge_path: Some(bridge_binary().to_path_buf()),
             ..OpenCodeConfig::default()
         }
     }
@@ -420,6 +415,28 @@ fn assert_isolated(report: &Value, agent: &str, worktree: &Path, sealed_bearer: 
     );
 }
 
+/// The only `XDG_*` variables are the adapter's own four, all inside one private runtime home of `agent`.
+fn assert_xdg_isolated(report: &Value, world: &World) {
+    let homes = world.state.join("agent-home").join(world.agent);
+    let runtime = homes.join("opencode-xdg");
+    let xdg = report["xdg"].as_object().expect("xdg env");
+    assert_eq!(xdg.len(), XDG_HOMES.len(), "{xdg:?}");
+    let roots: Vec<&Path> = XDG_HOMES
+        .iter()
+        .map(|(var, subdir)| {
+            let value = xdg.get(*var).and_then(Value::as_str);
+            let value = Path::new(value.unwrap_or_else(|| panic!("{var} is not set: {xdg:?}")));
+            assert!(value.ends_with(subdir), "{var}: {value:?}");
+            let root = value
+                .ancestors()
+                .nth(Path::new(subdir).components().count());
+            root.expect("a runtime home")
+        })
+        .collect();
+    assert_eq!(roots[0].parent(), Some(runtime.as_path()), "{xdg:?}");
+    assert!(roots.iter().all(|root| *root == roots[0]), "{xdg:?}");
+}
+
 const META_NAMES: [&str; 4] = ["host.json", "bindings", "bindings.json", "password"];
 
 fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -510,7 +527,6 @@ fn assert_bearer_absent_from_argv(sock: &Path) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn codex_fails_closed_without_bwrap_unless_explicitly_overridden() {
-    tools();
     let world = World::new(CODEX_AGENT);
     let k = key("codex", CODEX_AGENT);
     let closed = CodexAppServer::new(Arc::new(ProcfsHost), world.codex_config(missing_bwrap()));
@@ -547,7 +563,6 @@ async fn codex_fails_closed_without_bwrap_unless_explicitly_overridden() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn opencode_fails_closed_without_bwrap_unless_explicitly_overridden() {
-    tools();
     let world = World::new(OPENCODE_AGENT);
     let k = key("opencode", OPENCODE_AGENT);
     let closed = OpenCodeServe::new(
@@ -590,7 +605,6 @@ async fn opencode_fails_closed_without_bwrap_unless_explicitly_overridden() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn codex_host_runs_under_bwrap_without_daemon_secrets() {
     let Some(policy) = bwrap_policy() else { return };
-    tools();
     let world = World::new(CODEX_AGENT);
     let adapter = CodexAppServer::new(Arc::new(ProcfsHost), world.codex_config(policy));
     let k = key("codex", CODEX_AGENT);
@@ -647,7 +661,7 @@ async fn codex_host_runs_under_bwrap_without_daemon_secrets() {
 async fn opencode_host_runs_under_bwrap_behind_a_control_socket_without_daemon_secrets() {
     let Some(policy) = bwrap_policy() else { return };
     let bridge = McpBridge {
-        command: tools().bridge.display().to_string(),
+        command: bridge_binary().display().to_string(),
         args: vec!["stdio".into()],
     };
     let world = World::new(OPENCODE_AGENT);
@@ -669,6 +683,7 @@ async fn opencode_host_runs_under_bwrap_behind_a_control_socket_without_daemon_s
         .expect("contained spawn reaches the host over its control socket");
 
     assert_isolated(&world.report(), OPENCODE_AGENT, &world.worktree, false);
+    assert_xdg_isolated(&world.report(), &world);
     assert_metadata_private(
         &world,
         &world.state.join("opencode"),
@@ -683,7 +698,7 @@ async fn opencode_host_runs_under_bwrap_behind_a_control_socket_without_daemon_s
         .find(|entry| entry["started"] == true)
         .expect("host started");
     let server = &started["config"]["mcp"]["akort"];
-    assert_eq!(server["command"][0], tools().bridge.display().to_string());
+    assert_eq!(server["command"][0], bridge_binary().display().to_string());
     assert_eq!(server["command"][1], "stdio");
     assert_eq!(
         server["command"][2],

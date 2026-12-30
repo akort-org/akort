@@ -7,6 +7,7 @@ use akort_ui_kit::layout::compute_layout;
 use akort_ui_kit::scale_counters;
 use akort_ui_session::composer::delivery::{ActiveTurn, TurnState};
 use akort_ui_session::session::{TURN_ITEMS_READ, bootstrap_store};
+use akort_ui_session::test_support::test_runtime;
 
 const ITEMS: usize = 30_000;
 const WAVES: usize = 200;
@@ -96,7 +97,7 @@ fn take_counts() -> (usize, usize, usize) {
 fn long_conversation_is_indexed_once_and_builds_only_rows_near_the_viewport(
     cx: &mut TestAppContext,
 ) {
-    let rt = Arc::new(tokio::runtime::Runtime::new().expect("tokio runtime"));
+    let rt = test_runtime();
     let store = rt.block_on(async {
         let connected = connect(BackendMode::Shadow).await.expect("shadow connects");
         let scope = DeviceScope {

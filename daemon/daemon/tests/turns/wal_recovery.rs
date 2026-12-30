@@ -51,7 +51,7 @@ async fn keep_busy(daemon: &AkortDaemon, agent: &str) {
 async fn receipts_events_and_projection_survive_restart() {
     let dir = TestDir::new("wal");
     let clock = clock();
-    let daemon = open_plain(&dir, ENV, clock.clone());
+    let daemon = AkortDaemon::open(plain_config(&dir, ENV, clock.clone())).expect("open daemon");
     let epoch = daemon.stream_epoch().to_owned();
     let mode: String = rusqlite::Connection::open(daemon.database_path())
         .and_then(|c| c.query_row("PRAGMA journal_mode", [], |row| row.get(0)))
@@ -120,7 +120,7 @@ async fn receipts_events_and_projection_survive_restart() {
     let receipts_before = count(&daemon, "SELECT COUNT(*) FROM receipts");
     shutdown(daemon);
 
-    let daemon = open_plain(&dir, ENV, clock.clone());
+    let daemon = AkortDaemon::open(plain_config(&dir, ENV, clock.clone())).expect("open daemon");
     assert_eq!(
         daemon.stream_epoch(),
         epoch,
@@ -235,7 +235,7 @@ async fn receipts_events_and_projection_survive_restart() {
 async fn atlas_seed_is_durable_and_applied_once() {
     let dir = TestDir::new("seed");
     let clock = clock();
-    let daemon = open_seeded(&dir, clock.clone());
+    let daemon = AkortDaemon::open(seeded_config(&dir, clock.clone())).expect("open daemon");
     let counts = daemon.read(|s| s.agent_counts(ids::MISSION_LIVE));
     let total = counts.running
         + counts.waiting
@@ -259,7 +259,7 @@ async fn atlas_seed_is_durable_and_applied_once() {
     assert_eq!(archived, 18);
     shutdown(daemon);
 
-    let daemon = open_seeded(&dir, clock);
+    let daemon = AkortDaemon::open(seeded_config(&dir, clock)).expect("open daemon");
     assert_eq!(daemon.head(), head, "second open does not reseed");
     assert_eq!(
         count(&daemon, "SELECT COUNT(*) FROM archived_plan_nodes"),

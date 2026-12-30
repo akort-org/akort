@@ -1,0 +1,415 @@
+/* /design/docs. Breakpoint 960: below it the sidebar is a bar under the header that opens as a menu. */
+
+/* These pages are long: a jump to a section or back must not race through all the text between. */
+html:has(.docs) {
+  scroll-behavior: auto;
+}
+
+.docs {
+  --docs-bar: 48px;
+  max-width: calc(var(--container-max) + 2 * var(--gutter));
+  margin-inline: auto;
+}
+
+/* Menu */
+
+.docs-side {
+  position: sticky;
+  top: var(--header-h);
+  z-index: var(--z-sticky);
+}
+
+.docs-toggle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  height: var(--docs-bar);
+  padding: 0 var(--space-5);
+  border: 0;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--surface-raised);
+  color: var(--text-primary);
+  font-size: var(--text-small);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.docs-toggle:focus-visible {
+  outline-offset: -2px;
+}
+
+.docs-toggle-page {
+  font-weight: 400;
+  color: var(--text-muted);
+}
+
+.docs-menu {
+  display: none;
+  position: absolute;
+  inset: 100% 0 auto;
+  max-height: calc(100dvh - var(--header-h) - var(--docs-bar));
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: var(--space-3) var(--space-5) var(--space-6);
+  border-bottom: 1px solid var(--border-default);
+  background: var(--surface-raised);
+  box-shadow: var(--shadow-raised);
+}
+
+.docs-menu[data-open] {
+  display: block;
+}
+
+.docs-menu ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.docs-menu a {
+  display: flex;
+  align-items: center;
+  min-height: var(--hit-target);
+  font-size: var(--text-small);
+  line-height: 20px;
+  color: var(--text-muted);
+  border-radius: var(--radius-xs);
+  transition: color var(--dur-base) var(--ease-out);
+}
+
+.docs-menu a:hover,
+.docs-menu a[aria-current] {
+  color: var(--text-primary);
+}
+
+.docs-menu .docs-menu-page {
+  color: var(--text-secondary);
+  font-weight: 500;
+}
+
+.docs-menu .docs-menu-page[aria-current] {
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.docs-menu .docs-menu-sections {
+  margin-bottom: var(--space-3);
+  border-left: 1px solid var(--border-default);
+}
+
+.docs-menu-sections a {
+  margin-left: -1px;
+  padding-left: var(--space-4);
+  border-left: 1px solid transparent;
+  border-radius: 0;
+}
+
+.docs-menu-sections a[aria-current] {
+  border-left-color: var(--amber);
+}
+
+/* Article */
+
+.docs-article {
+  min-width: 0;
+  padding: var(--space-10) var(--space-5) var(--space-16);
+  font-size: var(--text-body);
+  line-height: 26px;
+  color: var(--text-secondary);
+}
+
+.docs-article [id] {
+  scroll-margin-top: var(--docs-bar);
+}
+
+.docs-article h1 {
+  font-size: 2.125rem;
+  font-weight: 600;
+  line-height: 1.09;
+  letter-spacing: -0.03em;
+}
+
+.docs-article h2 {
+  font-size: 1.625rem;
+  font-weight: 600;
+  line-height: 1.2;
+  letter-spacing: -0.025em;
+}
+
+.docs-article h3 {
+  margin-top: var(--space-10);
+  font-size: 1.125rem;
+  font-weight: 600;
+  line-height: 26px;
+  letter-spacing: -0.01em;
+  overflow-wrap: anywhere;
+}
+
+.docs-article section {
+  margin-top: var(--space-12);
+  padding-top: var(--space-10);
+  border-top: 1px solid var(--border-subtle);
+}
+
+.docs-article h2 + h3 {
+  margin-top: var(--space-6);
+}
+
+.docs-article :is(p, ul, .docs-table, .docs-code) {
+  margin: var(--space-4) 0 0;
+}
+
+.docs-article :is(p, ul) {
+  max-width: 72ch;
+}
+
+.docs-article h3 + * {
+  margin-top: var(--space-3);
+}
+
+.docs-article ul {
+  padding-left: 1.125em;
+}
+
+.docs-article li + li {
+  margin-top: 6px;
+}
+
+.docs-article li::marker {
+  color: var(--text-faint);
+}
+
+.docs-article strong {
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.docs-article :is(p, li, td) a {
+  color: var(--text-primary);
+  text-decoration: underline;
+  text-decoration-color: var(--border-input);
+  text-underline-offset: 0.2em;
+}
+
+.docs-article :is(p, li, td) a:hover {
+  color: var(--amber-text);
+  text-decoration-color: currentColor;
+}
+
+.docs-article :is(p, li, th, td) code {
+  padding: 0.1em 0.35em;
+  border-radius: var(--radius-xs);
+  -webkit-box-decoration-break: clone;
+  box-decoration-break: clone;
+  background: var(--surface-elevated);
+  color: var(--text-primary);
+  font-size: 0.875em;
+  overflow-wrap: anywhere;
+}
+
+.docs-article :is(p, li, td) a code {
+  color: inherit;
+}
+
+.docs-article :is(h2, h3) code {
+  font-size: 0.92em;
+}
+
+.docs-anchor {
+  border-radius: var(--radius-xs);
+}
+
+.docs-anchor::after {
+  content: "#" / "";
+  margin-left: 0.35em;
+  font-weight: 400;
+  color: var(--amber);
+  opacity: 0;
+  transition: opacity var(--dur-fast) var(--ease-out);
+}
+
+.docs-anchor:is(:hover, :focus-visible)::after {
+  opacity: 1;
+}
+
+.docs-article .docs-tip {
+  max-width: none;
+  margin-top: var(--space-5);
+  padding: var(--space-3) var(--space-4);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md);
+  background: var(--surface-card);
+  font-size: var(--text-small);
+  line-height: 22px;
+}
+
+/* Tables scroll on their own when they are wider than the page */
+
+.docs-table {
+  overflow-x: auto;
+}
+
+.docs-table table {
+  width: 100%;
+  min-width: 540px;
+  border-collapse: collapse;
+  font-size: var(--text-small);
+  line-height: 22px;
+}
+
+.docs-table :is(th, td) {
+  padding: 10px var(--space-5) 10px 0;
+  border-bottom: 1px solid var(--border-subtle);
+  text-align: left;
+  vertical-align: top;
+}
+
+.docs-table :is(th, td):last-child {
+  padding-right: 0;
+}
+
+.docs-table th {
+  border-bottom-color: var(--border-strong);
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.docs-table td:first-child {
+  min-width: 128px;
+}
+
+.docs-article .docs-table code {
+  overflow-wrap: normal;
+}
+
+/* Code */
+
+.docs-code {
+  overflow: hidden;
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md);
+  background: var(--surface-card);
+}
+
+.docs-code-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  height: 40px;
+  padding-inline: var(--space-4);
+  border-bottom: 1px solid var(--border-subtle);
+  font-size: var(--text-caption);
+  color: var(--text-muted);
+}
+
+.docs-code pre {
+  margin: 0;
+  padding: 14px var(--space-4);
+  overflow-x: auto;
+  font-size: 0.8125rem;
+  line-height: 21px;
+  tab-size: 2;
+}
+
+.docs-code pre:focus-visible {
+  outline-offset: -2px;
+}
+
+.docs-comment {
+  color: var(--text-faint);
+}
+
+/* Previous and next */
+
+.docs-pager {
+  display: flex;
+  justify-content: space-between;
+  gap: var(--space-4);
+  margin-top: var(--space-16);
+  padding-top: var(--space-5);
+  border-top: 1px solid var(--border-subtle);
+}
+
+.docs-pager a {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-height: var(--hit-target);
+  font-weight: 600;
+  color: var(--text-primary);
+  border-radius: var(--radius-xs);
+}
+
+.docs-pager a:hover {
+  color: var(--amber-text);
+}
+
+.docs-pager-previous svg {
+  rotate: 180deg;
+}
+
+.docs-pager-next {
+  margin-left: auto;
+}
+
+@media (min-width: 960px) {
+  .docs {
+    display: grid;
+    grid-template-columns: 208px minmax(0, 1fr);
+    gap: var(--space-16);
+    padding-inline: var(--gutter);
+  }
+
+  .docs-side {
+    top: calc(var(--header-h) + 1px);
+    align-self: start;
+    max-height: calc(100vh - var(--header-h) - 1px);
+    padding-block: var(--space-14) var(--space-8);
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    scrollbar-width: thin;
+    scrollbar-color: var(--border-strong) transparent;
+  }
+
+  .docs-toggle {
+    display: none;
+  }
+
+  .docs-menu {
+    display: block;
+    position: static;
+    max-height: none;
+    overflow: visible;
+    padding: 0;
+    border: 0;
+    background: none;
+    box-shadow: none;
+  }
+
+  .docs-menu a {
+    min-height: 32px;
+  }
+
+  .docs-menu-sections a {
+    min-height: 30px;
+    padding-block: 5px;
+  }
+
+  .docs-article {
+    max-width: 864px;
+    padding: var(--space-14) 0 var(--space-20);
+  }
+
+  .docs-article [id] {
+    scroll-margin-top: 0;
+  }
+
+  .docs-article h1 {
+    font-size: 2.75rem;
+  }
+
+  .docs-article h2 {
+    font-size: 2rem;
+  }
+}

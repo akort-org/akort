@@ -2090,7 +2090,7 @@ pub(super) mod dispatch_tests {
             uuid::Uuid::now_v7()
         ));
         std::fs::create_dir_all(&dir).expect("temp dir");
-        let daemon = AkortDaemon::open(
+        let daemon = crate::daemon::test_support::template::open(
             DaemonConfig::new(&dir)
                 .with_clock(Arc::new(ManualClock::new(at(10, 50))))
                 .with_atlas_seed(),

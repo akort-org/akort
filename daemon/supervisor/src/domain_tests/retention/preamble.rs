@@ -30,7 +30,7 @@ async fn expired(daemon: &AkortDaemon) -> Option<String> {
 
 #[tokio::test]
 async fn only_a_cursor_below_the_watermark_expires_the_snapshot() {
-    let rig = Rig::open(true);
+    let rig = crate::domain_tests::retention_rig(true);
     rig.say(1..11, 10).await;
     let head = rig.daemon.head();
     let floor = head - 4;
@@ -67,7 +67,7 @@ async fn only_a_cursor_below_the_watermark_expires_the_snapshot() {
 
 #[tokio::test]
 async fn a_prune_between_two_scan_pages_expires_the_snapshot() {
-    let rig = Rig::open(true);
+    let rig = crate::domain_tests::retention_rig(true);
     let start = rig.daemon.head();
     rig.say(1..1_201, 10).await;
     deliver_from(&rig, start).await;

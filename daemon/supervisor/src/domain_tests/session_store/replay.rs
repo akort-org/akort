@@ -4,6 +4,7 @@ use rusqlite::params;
 use super::{apply, delivery_rig};
 use crate::daemon::AkortDaemon;
 use crate::daemon::test_support::*;
+use crate::domain_tests::open_at as open;
 use crate::handoff::{self, TRANSCRIPT_ARTIFACT_PREFIX};
 use crate::harness::pool::{ReplayRole, SessionKey, TurnAttempt};
 use crate::harness::session_store::test_support::{

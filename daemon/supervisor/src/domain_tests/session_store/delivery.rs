@@ -5,6 +5,7 @@ use akort_proto::v1;
 use super::{RESTART, apply, delivery_rig};
 use crate::daemon::AkortDaemon;
 use crate::daemon::test_support::*;
+use crate::domain_tests::open_at as open;
 use crate::harness::pool::{SessionKey, SessionLaunch};
 use crate::harness::session_store::*;
 use crate::mission::{RestartPhase, RestartProgress};

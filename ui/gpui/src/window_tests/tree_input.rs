@@ -4,12 +4,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use akort_client::shadow::atlas::{
-    AGENT_COORDINATOR, AGENT_MAP_VIEW, AGENT_PR_WATCH, AGENT_ROUTE_REPLAY, ENV_LOCAL,
+    AGENT_COORDINATOR, AGENT_MAP_VIEW, AGENT_PR_WATCH, AGENT_ROUTE_REPLAY,
 };
-use akort_client::{AkortStore, BackendMode, DeviceScope, connect};
 use gpui::{
-    AppContext as _, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, MouseButton, PinchEvent,
-    ScrollDelta, ScrollEvent, VisualContext as _, point, px, size,
+    KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, MouseButton, PinchEvent, ScrollDelta,
+    ScrollEvent, VisualContext as _, point, px, size,
 };
 
 use crate::RootView;
@@ -18,7 +17,8 @@ use akort_ui_kit::layout::compute_layout_with_split;
 use akort_ui_kit::perf::{CAMERA_ZOOM_MAX, CAMERA_ZOOM_MIN, layout_tree};
 use akort_ui_kit::repaint;
 use akort_ui_kit::shortcuts::register_keybindings;
-use akort_ui_session::session::{DesktopSession, WindowKey, bootstrap_store};
+use akort_ui_session::session::WindowKey;
+use akort_ui_session::test_support::shadow_session;
 use akort_ui_work::tree::test_support::{
     card_facts, handle_surface_hover, main_camera, wave_status_label,
 };
@@ -30,21 +30,9 @@ use akort_ui_work::tree::{
 fn other_window_context_menu_never_freezes_hover_or_blocks_tree_keys(
     cx: &mut gpui::TestAppContext,
 ) {
-    let rt = Arc::new(tokio::runtime::Runtime::new().expect("tokio runtime"));
-    let (store, shadow, mission_id) = rt.block_on(async {
-        let connected = connect(BackendMode::Shadow).await.expect("shadow connects");
-        let scope = DeviceScope {
-            environment_id: ENV_LOCAL.to_owned(),
-            principal_id: "owner-test".to_owned(),
-            device_id: "desktop-local".to_owned(),
-        };
-        let store = AkortStore::new(connected.client.clone(), scope);
-        let mission_id = bootstrap_store(&store).await.expect("store bootstraps");
-        (store, connected.shadow, mission_id)
-    });
     cx.update(register_keybindings);
-    let session = cx
-        .new(|cx| DesktopSession::new(rt, store, shadow, "shadow", mission_id.clone(), false, cx));
+    let (.., session) = shadow_session(cx);
+    let mission_id = session.read_with(cx, |s, _| s.active_mission_id.clone());
 
     let (_root, main_vcx) =
         cx.add_window_view(|window, cx| RootView::new(session.clone(), window, cx));
@@ -157,21 +145,8 @@ fn other_window_context_menu_never_freezes_hover_or_blocks_tree_keys(
 
 #[gpui::test]
 fn figma_input_physics_and_reveal_tween_behave_smoothly(cx: &mut gpui::TestAppContext) {
-    let rt = Arc::new(tokio::runtime::Runtime::new().expect("tokio runtime"));
-    let (store, shadow, mission_id) = rt.block_on(async {
-        let connected = connect(BackendMode::Shadow).await.expect("shadow connects");
-        let scope = DeviceScope {
-            environment_id: ENV_LOCAL.to_owned(),
-            principal_id: "owner-test".to_owned(),
-            device_id: "desktop-local".to_owned(),
-        };
-        let store = AkortStore::new(connected.client.clone(), scope);
-        let mission_id = bootstrap_store(&store).await.expect("store bootstraps");
-        (store, connected.shadow, mission_id)
-    });
     cx.update(register_keybindings);
-    let session =
-        cx.new(|cx| DesktopSession::new(rt, store, shadow, "shadow", mission_id, false, cx));
+    let (.., session) = shadow_session(cx);
     let (_root, main_vcx) =
         cx.add_window_view(|window, cx| RootView::new(session.clone(), window, cx));
     let mut main_vcx = main_vcx.clone();

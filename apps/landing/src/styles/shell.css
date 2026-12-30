@@ -78,8 +78,20 @@
 }
 
 .nav-link:hover,
-.nav-link[aria-current="location"] {
+.nav-link[aria-current] {
   color: var(--text-primary);
+}
+
+.nav-divider {
+  flex: none;
+  width: 1px;
+  height: 16px;
+  margin-inline: var(--space-2);
+  background: var(--border-strong);
+}
+
+#main-content:focus {
+  outline: none;
 }
 
 .header-actions {
@@ -121,7 +133,7 @@
   border-radius: var(--radius-control);
 }
 
-.header-cta:hover .header-cta-face {
+.header-cta:hover .btn-primary {
   background: var(--amber-hover);
   border-color: var(--amber-hover);
   box-shadow:
@@ -192,8 +204,13 @@
   color: var(--text-muted);
 }
 
-.mobile-nav-link[aria-current="location"] {
+.mobile-nav-link[aria-current] {
   color: var(--amber-text);
+}
+
+/* Another page rather than a section: a stronger rule sets it apart, as the divider does on desktop */
+.mobile-nav-link--page {
+  border-top: 1px solid var(--border-strong);
 }
 
 .mobile-nav-actions {
@@ -222,6 +239,13 @@
   justify-content: space-between;
   gap: 0 var(--space-6);
   min-height: 56px;
+}
+
+.footer-notes {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0 var(--space-6);
 }
 
 .footer-note {

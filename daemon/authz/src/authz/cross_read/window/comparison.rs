@@ -16,6 +16,8 @@ use crate::transcript::test_support::{Rng, ledger, row, seed};
 
 const THREADS: u64 = 2_500;
 const READS_PER_THREAD: u64 = 8;
+/// The random threads are split over this many tests, which run in parallel; more parts replay more threads.
+const PARTS: u64 = 4;
 
 const AGENT: Option<i32> = Some(v1::TranscriptSpeakerRole::TranscriptSpeakerAgent as i32);
 const COORDINATOR: Option<i32> =
@@ -258,14 +260,16 @@ fn random_bounds(rng: &mut Rng, rows: &[v1::TranscriptItem]) -> v1::TranscriptRe
     bounds(start, max_items[rng.below(7) as usize])
 }
 
-#[test]
-fn random_threads_match_the_full_scan_at_every_start_and_bound() {
+/// Replays the whole seeded sequence and checks the reads of one of `PARTS` equal parts of the threads.
+/// Earlier threads stay in the ledger, so each read sees the same rows as in one long test.
+fn check_part(part: u64) {
+    let checked = part * THREADS / PARTS..(part + 1) * THREADS / PARTS;
     let mut sql = ledger();
     let tx = sql.transaction().expect("begin");
     let mut rng = Rng(0x00d3_b0d3_b0d3_b00d);
     let (mut rows, mut behind, mut ahead) = (0, 0, 0);
     let mut starts = [0; 3];
-    for n in 0..THREADS {
+    for n in 0..checked.end {
         let mut script = Script {
             rng: &mut rng,
             thread_id: format!("thread-{n}"),
@@ -281,6 +285,9 @@ fn random_threads_match_the_full_scan_at_every_start_and_bound() {
         }
         for _ in 0..READS_PER_THREAD {
             let bounds = random_bounds(&mut rng, &thread);
+            if !checked.contains(&n) {
+                continue;
+            }
             let window = assert_matches_full_scan(&tx, &thread_id, &bounds);
             behind += usize::from(window.groups.iter().any(|group| !group.before.is_empty()));
             ahead += usize::from(window.groups.iter().any(|group| !group.after.is_empty()));
@@ -293,10 +300,36 @@ fn random_threads_match_the_full_scan_at_every_start_and_bound() {
     }
     println!("{rows} rows, {behind} pages with text behind, {ahead} ahead, starts {starts:?}");
     assert!(
-        behind > 3_000 && ahead > 3_000,
+        behind > 3_000 / PARTS as usize && ahead > 3_000 / PARTS as usize,
         "{behind} behind, {ahead} ahead"
     );
-    assert!(starts.iter().all(|reads| *reads > 1_000), "{starts:?}");
+    assert!(
+        starts.iter().all(|reads| *reads > 1_000 / PARTS as usize),
+        "{starts:?}"
+    );
+}
+
+macro_rules! parts {
+    ($($name:ident: $part:literal,)*) => {
+        mod random_threads_match_the_full_scan_at_every_start_and_bound {
+            $(#[test]
+            fn $name() {
+                super::check_part($part);
+            })*
+
+            #[test]
+            fn every_part_has_a_test() {
+                assert!([$($part),*].into_iter().eq(0..super::PARTS));
+            }
+        }
+    };
+}
+
+parts! {
+    part_0: 0,
+    part_1: 1,
+    part_2: 2,
+    part_3: 3,
 }
 
 #[test]

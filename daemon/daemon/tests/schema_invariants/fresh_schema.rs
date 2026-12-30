@@ -111,7 +111,7 @@ async fn reopening_applies_no_migration_twice() {
     let (dir, conn) = fresh_db("schema-reopen");
     let before = contents(&conn);
     drop(conn);
-    shutdown(open_plain(&dir, ENV, clock()));
+    shutdown(AkortDaemon::open(plain_config(&dir, ENV, clock())).expect("open daemon"));
     assert_eq!(contents(&db(&dir)), before);
 }
 

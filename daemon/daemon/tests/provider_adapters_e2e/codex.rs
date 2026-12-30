@@ -1,4 +1,3 @@
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, OnceLock};
@@ -28,6 +27,8 @@ use akort_daemon::{AkortDaemon, DaemonConfig, Io, v1};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 use tokio::sync::Notify;
+
+use crate::common;
 
 const ACCOUNT: &str = "acct-codex";
 const MOCK_APP_SERVER: &str = include_str!("fixtures/codex/mock-app-server.py");
@@ -74,7 +75,14 @@ impl Scratch {
         let id = uuid::Uuid::now_v7().simple().to_string();
         let path = PathBuf::from(format!("/tmp/akx-{label}-{}", &id[id.len() - 10..]));
         std::fs::create_dir_all(path.join("w")).unwrap();
-        Self(path)
+        let scratch = Self(path);
+        common::write_program(&scratch.mock(), MOCK_APP_SERVER);
+        scratch
+    }
+
+    /// Outside any checkout, because containment refuses to mount a worker CLI from inside one.
+    fn mock(&self) -> PathBuf {
+        self.0.join("mock-app-server.py")
     }
 
     fn state_dir(&self) -> PathBuf {
@@ -83,9 +91,7 @@ impl Scratch {
 
     fn config(&self) -> CodexConfig {
         CodexConfig {
-            // Executed in place: writing a fresh executable races parallel tests' forks into ETXTBSY.
-            binary: Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("tests/provider_adapters_e2e/fixtures/codex/mock-app-server.py"),
+            binary: self.mock(),
             state_dir: self.state_dir().join("codex"),
             startup_timeout: Duration::from_secs(20),
             request_timeout: Duration::from_secs(10),
@@ -1709,15 +1715,12 @@ async fn reattached_usage_baseline_kept_without_a_replay() {
 async fn an_unreported_executed_model_is_empty_never_the_requested_model() {
     let scratch = Scratch::new("cx-unreported-model");
     let script = scratch.0.join("mock-without-model.py");
-    let temp = scratch.0.join("mock-without-model.tmp");
     let source = MOCK_APP_SERVER.replacen("\"model\": params.get(\"model\") or \"mock\", ", "", 1);
     assert_ne!(
         source, MOCK_APP_SERVER,
         "mock must report a model by default"
     );
-    std::fs::write(&temp, source).unwrap();
-    std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o755)).unwrap();
-    std::fs::rename(&temp, &script).unwrap();
+    common::write_program(&script, source);
     let recorder = Arc::new(Recorder::default());
     let adapter = scratch.adapter_with(&recorder, |config| config.binary = script);
     let a = key("agent-a");
@@ -2167,7 +2170,7 @@ impl McpRig {
         let scratch = Scratch::new(label);
         let state_dir = scratch.state_dir();
         std::fs::create_dir_all(&state_dir).unwrap();
-        let daemon = AkortDaemon::open(
+        let daemon = akort_daemon_runtime::daemon::test_support::template::open(
             DaemonConfig::new(&state_dir)
                 .with_clock(Arc::new(ManualClock::new(at(10, 50))))
                 .with_atlas_seed(),
