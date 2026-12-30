@@ -1640,7 +1640,7 @@ pub fn resume_agent(tx: &mut Tx, request: &v1::ResumeAgentRequest) -> Decision {
             release_hold(tx, &agent_id, hold)?;
         }
         request_session_recovery(tx, &agent_id)?;
-        waves::wake_if_idle(tx, &agent_id)?;
+        waves::continue_on_route(tx, &agent_id)?;
     }
     refresh_mission(tx, &mission_id);
     Ok(Accepted::intent(rev, agent.r#ref))

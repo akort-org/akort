@@ -7,6 +7,7 @@ mod returned_work;
 mod second_blocker;
 mod start_gate;
 mod start_retries;
+mod timed_inbox;
 
 use prost::Message;
 

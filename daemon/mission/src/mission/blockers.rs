@@ -143,7 +143,7 @@ pub(crate) fn retry_now(tx: &mut Tx, agent_id: &str) -> Result<bool, Rejection> 
         return Ok(false);
     }
     match settle_route(tx, agent_id)? {
-        Settled::Done => waves::wake_if_idle(tx, agent_id).map(|()| true),
+        Settled::Done => waves::continue_on_route(tx, agent_id).map(|()| true),
         Settled::Absent => Ok(false),
         Settled::Waits(wait) => Err(wait.refusal()),
         Settled::Refused(refusal) => Err(refusal),
@@ -205,6 +205,7 @@ fn release(
                 set_agent_state(tx, agent_id, state).map(drop)
             }
             Settled::Done if start_gate::has_open_request(tx, agent_id) => Ok(()),
+            Settled::Done | Settled::Absent if model_card => waves::continue_on_route(tx, agent_id),
             Settled::Done | Settled::Absent => waves::wake_if_idle(tx, agent_id),
         };
     }
@@ -218,8 +219,10 @@ fn release(
         set_agent_state(tx, agent_id, AgentState::Running)?;
         // The inbox holds the continuation through a pause; resume schedules it.
         waves::push_system_notice(tx, agent_id, &notice.key, notice.text, None)?;
+        waves::wake_if_idle(tx, agent_id)?;
+    } else {
+        waves::continue_on_route(tx, agent_id)?;
     }
-    waves::wake_if_idle(tx, agent_id)?;
     tx.wake_outbox();
     Ok(())
 }

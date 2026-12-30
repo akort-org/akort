@@ -1287,8 +1287,8 @@ fn store_pending_route(
     Ok(())
 }
 
-/// A first or re-installed route landed on an idle agent: a parked spawn's own task starts before anything the Owner
-/// queued behind it, otherwise the queue's next item does. The caller has finished its own writes.
+/// A route landed on an idle agent, or the owner kept the one it has: a parked spawn's own task starts before anything
+/// the Owner queued behind it, otherwise the queue's next item does. The caller has finished its own writes.
 pub(crate) fn on_route_landed(tx: &mut Tx, agent_id: &str) -> Result<(), crate::error::Rejection> {
     let queued = tx
         .get::<v1::Agent>(agent_id)
@@ -1301,7 +1301,7 @@ pub(crate) fn on_route_landed(tx: &mut Tx, agent_id: &str) -> Result<(), crate::
     if queued && turn_settled(tx, agent_id) {
         set_agent_state(tx, agent_id, AgentState::Waiting)?;
     }
-    crate::mission::waves::wake_if_idle(tx, agent_id)?;
+    crate::mission::waves::continue_on_route(tx, agent_id)?;
     if let Some(mission_id) = mission_of_agent(tx.state(), agent_id) {
         refresh_mission(tx, &mission_id);
     }

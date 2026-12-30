@@ -506,18 +506,30 @@ fn outbox_state(tx: &Tx, intent_key: &str) -> Result<Option<String>, Rejection> 
         .map_err(sql_err)
 }
 
-/// Goes on after a delivery that ended without a turn. The inbox keeps its backoff: a failure never wakes at once,
-/// unless a decided route lands now.
+/// Goes on after a delivery that ended without a turn. The inbox keeps its backoff: a failure never wakes at once.
 pub(super) fn continue_after_failure(tx: &mut Tx, agent_id: &str) -> Result<(), Rejection> {
     retry_waiting_work(tx, agent_id)?;
     super::delivery::hold_unroutable(tx, agent_id)
 }
 
-/// Retries the parked route and the queue, and the inbox only behind a route that lands.
+/// Retries the parked route and the queue; the inbox only behind a parked route, see [`continue_on_route`].
 pub(super) fn retry_waiting_work(tx: &mut Tx, agent_id: &str) -> Result<(), Rejection> {
     match super::blockers::retry_parked_route(tx, agent_id)? {
-        true => wake_if_idle(tx, agent_id),
+        true => continue_on_route(tx, agent_id),
         false => super::delivery::start_queued_work(tx, agent_id).map(drop),
+    }
+}
+
+/// Goes on once the agent's route is settled: its queue starts now, but an inbox with a retry time keeps it, and an
+/// open request keeps every inbox back. One without a retry time had only waited for the route.
+pub(crate) fn continue_on_route(tx: &mut Tx, agent_id: &str) -> Result<(), Rejection> {
+    if start_next_work(tx, agent_id)? || super::start_gate::has_open_request(tx, agent_id) {
+        return Ok(());
+    }
+    let meta = tx.internal_ref().agents.get(agent_id);
+    match meta.is_some_and(|meta| meta.wake_retry_at_ms.is_none()) {
+        true => wake_if_idle(tx, agent_id),
+        false => Ok(()),
     }
 }
 

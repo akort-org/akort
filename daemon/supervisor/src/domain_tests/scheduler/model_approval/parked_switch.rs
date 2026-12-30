@@ -5,6 +5,13 @@ use crate::scheduler::test_support::parked_route_for_approval;
 
 /// Parks an Immediate switch to gated `claude-sonnet` behind an owner card; returns (child, pin before, command id).
 pub(super) async fn park_gated_route_switch(daemon: &AkortDaemon) -> (String, v1::Pin, String) {
+    let (child, before) = idle_beside_a_gated_model(daemon).await;
+    let command_id = submit_gated_switch(daemon, &child, &before).await;
+    (child, before, command_id)
+}
+
+/// An idle implementer on Opus, with `claude-sonnet` behind owner approval.
+pub(super) async fn idle_beside_a_gated_model(daemon: &AkortDaemon) -> (String, v1::Pin) {
     put_implementer_primary(daemon, ids::MODEL_CLAUDE_OPUS).await;
     let child = spawn_implementer(daemon, None).await;
     let (turn, pin_generation) = daemon.active_turn(&child).expect("active turn");
@@ -30,8 +37,7 @@ pub(super) async fn park_gated_route_switch(daemon: &AkortDaemon) -> (String, v1
         .expect("host")
         .expect("gate sonnet");
     let before = daemon.read(|s| s.get::<v1::Pin>(&child).cloned().expect("pin"));
-    let command_id = submit_gated_switch(daemon, &child, &before).await;
-    (child, before, command_id)
+    (child, before)
 }
 
 /// Submits an Immediate switch of `child` to gated `claude-sonnet` and asserts it parks; returns its command id.
