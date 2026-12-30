@@ -1,4 +1,3 @@
-use super::grants::wave4_db;
 use super::*;
 
 fn resume_store(name: &str) -> (std::path::PathBuf, Store) {
@@ -221,26 +220,6 @@ async fn handoff_import_is_idempotent_and_honors_recorded_resumes() {
     assert!(refused.is_err(), "a resume before commit is refused");
     store.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn a_forward_migrated_database_fails_closed() {
-    let mut conn = wave4_db();
-    conn.execute(
-        "INSERT INTO schema_migrations (version, checksum, applied_at) VALUES (?1, 'x', 'now')",
-        params![LATEST_SCHEMA_VERSION + 1],
-    )
-    .expect("record a future migration");
-    let error = migrate(&mut conn).expect_err("newer schema");
-    assert!(
-        error
-            .to_string()
-            .contains("newer than this akortd supports"),
-        "{error}"
-    );
-    let mut older = Connection::open_in_memory().expect("open");
-    migrate_through(&mut older, 11).expect("an older target on a fresh db");
-    migrate(&mut older).expect("then upgrade");
 }
 
 #[tokio::test]

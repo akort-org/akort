@@ -141,8 +141,9 @@ fn wave4_text_keys_and_test_ids_refuse_blobs_and_empties() {
             &conn,
             &format!(
                 "INSERT INTO model_approval_bindings (approval_id, role, route_spec, selected_model,
-                   reasoning_effort, account_id, account_generation, policy_revision, state, requested_at_ms)
-                 VALUES ({key}, 'r', 's', 'm', 'high', 'acct', 1, 1, 'pending', 1)"
+                   reasoning_effort, account_id, account_generation, policy_revision, state, requested_at_ms,
+                   requester_mission_id, requester_agent_id)
+                 VALUES ({key}, 'r', 's', 'm', 'high', 'acct', 1, 1, 'pending', 1, 'm1', 'a1')"
             ),
         );
         refused_any(
@@ -167,12 +168,17 @@ fn wave4_text_keys_and_test_ids_refuse_blobs_and_empties() {
         &conn,
         "INSERT INTO update_resume_list (update_id, agent_id, listed_at_ms) VALUES ('u1', X'61', 1)",
     );
-    refused_any(
-        &conn,
-        "INSERT INTO model_approval_bindings (approval_id, role, route_spec, selected_model,
-           reasoning_effort, account_id, account_generation, policy_revision, state, requested_at_ms,
-           requester_mission_id) VALUES ('ap', 'r', 's', 'm', 'high', 'acct', 1, 1, 'pending', 1, X'6d')",
-    );
+    for (mission, agent) in [("X'6d'", "'a1'"), ("'m1'", "X'61'")] {
+        refused_any(
+            &conn,
+            &format!(
+                "INSERT INTO model_approval_bindings (approval_id, role, route_spec, selected_model,
+                   reasoning_effort, account_id, account_generation, policy_revision, state, requested_at_ms,
+                   requester_mission_id, requester_agent_id)
+                 VALUES ('ap', 'r', 's', 'm', 'high', 'acct', 1, 1, 'pending', 1, {mission}, {agent})"
+            ),
+        );
+    }
 
     let sha = "a".repeat(40);
     let witness = |plan: &str, node: &str, test_ids: &str| {

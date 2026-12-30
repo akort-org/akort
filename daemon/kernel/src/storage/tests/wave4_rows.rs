@@ -93,8 +93,9 @@ fn replace_cannot_reset_any_wave4_terminal_row() {
            target_thread_id, target_mission_id, created_at_ms) VALUES ('g1', 'o', 'agent', 'a', 't', 'm', 1);
          UPDATE thread_read_grants SET revoked_at_ms = 2, revoked_by = 'o';
          INSERT INTO model_approval_bindings (approval_id, role, route_spec, selected_model,
-           reasoning_effort, account_id, account_generation, policy_revision, state, requested_at_ms)
-           VALUES ('ap1', 'r', 's', 'm', 'high', 'acct', 1, 1, 'pending', 1);
+           reasoning_effort, account_id, account_generation, policy_revision, state, requested_at_ms,
+           requester_mission_id, requester_agent_id)
+           VALUES ('ap1', 'r', 's', 'm', 'high', 'acct', 1, 1, 'pending', 1, 'm1', 'a1');
          UPDATE model_approval_bindings SET state = 'denied', decided_at_ms = 2, decided_by = 'o';
          INSERT INTO update_activations (update_id, listed_at_ms) VALUES ('u1', 1);
          INSERT INTO update_resume_list (update_id, agent_id, listed_at_ms) VALUES ('u1', 'a', 1);
@@ -124,7 +125,7 @@ fn replace_cannot_reset_any_wave4_terminal_row() {
     let sha = "a".repeat(40);
     let replays = [
         ("thread_read_grants", "INSERT OR REPLACE INTO thread_read_grants (grant_id, grantor_principal, grantee_kind, grantee_id, target_thread_id, target_mission_id, created_at_ms) VALUES ('g1', 'o', 'agent', 'a', 't', 'm', 1)".to_owned()),
-        ("model_approval_bindings", "REPLACE INTO model_approval_bindings (approval_id, role, route_spec, selected_model, reasoning_effort, account_id, account_generation, policy_revision, state, requested_at_ms) VALUES ('ap1', 'r', 's', 'm', 'high', 'acct', 1, 1, 'pending', 1)".to_owned()),
+        ("model_approval_bindings", "REPLACE INTO model_approval_bindings (approval_id, role, route_spec, selected_model, reasoning_effort, account_id, account_generation, policy_revision, state, requested_at_ms, requester_mission_id, requester_agent_id) VALUES ('ap1', 'r', 's', 'm', 'high', 'acct', 1, 1, 'pending', 1, 'm1', 'a1')".to_owned()),
         ("update_activations", "REPLACE INTO update_activations (update_id, listed_at_ms) VALUES ('u1', 1)".to_owned()),
         ("update_resume_list", "REPLACE INTO update_resume_list (update_id, agent_id, listed_at_ms) VALUES ('u1', 'a', 1)".to_owned()),
         ("rotation_attempts", "REPLACE INTO rotation_attempts (attempt_id, agent_id, provider, reason, outcome, started_at_ms) VALUES ('r1', 'a', 'claude', 'x', 'pending', 1)".to_owned()),

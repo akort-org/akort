@@ -126,30 +126,22 @@ fn a_requester_mismatch_cannot_consume_another_requesters_approval() {
 }
 
 #[test]
-fn a_requesterless_legacy_binding_cannot_be_consumed() {
+fn a_spawn_without_a_requester_consumes_nothing() {
     let conn = approval_fixture();
-    conn.execute_batch(
-        "INSERT INTO model_approval_bindings (approval_id, role, route_spec, selected_model,
-           reasoning_effort, account_id, account_generation, policy_revision, state,
-           requested_at_ms)
-         VALUES ('legacy', 'implementer', 'implementer/primary', 'm', 'high', 'acct', 1, 2,
-                 'pending', 1);
-         UPDATE model_approval_bindings SET state = 'approved', decided_at_ms = 2,
-           decided_by = 'owner' WHERE approval_id = 'legacy';",
-    )
-    .expect("legacy approved binding");
-    assert!(!consume_model_approval(&conn, "legacy", &SPAWN, 3).expect("requester mismatch"));
-    let empty = ResolvedSpawn {
-        requester_mission_id: "",
-        requester_agent_id: "",
-        ..SPAWN
-    };
-    assert!(!consume_model_approval(&conn, "legacy", &empty, 3).expect("requester-less"));
-    let empty_agent = ResolvedSpawn {
-        requester_agent_id: "",
-        ..SPAWN
-    };
-    assert!(!consume_model_approval(&conn, "legacy", &empty_agent, 3).expect("empty agent"));
+    approved_binding(&conn, "ap1");
+    for (requester_mission_id, requester_agent_id) in [("", ""), ("mission-1", ""), ("", "agent-1")]
+    {
+        let spawn = ResolvedSpawn {
+            requester_mission_id,
+            requester_agent_id,
+            ..SPAWN
+        };
+        assert!(
+            !consume_model_approval(&conn, "ap1", &spawn, 3).expect("no requester"),
+            "{spawn:?}"
+        );
+    }
+    assert!(consume_model_approval(&conn, "ap1", &SPAWN, 3).expect("the requester"));
 }
 
 #[test]

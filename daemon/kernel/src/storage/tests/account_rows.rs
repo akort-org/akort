@@ -52,7 +52,7 @@ pub(super) fn daemon_configured_db(name: &str) -> (PathBuf, Connection) {
     std::fs::create_dir_all(&dir).expect("create temp dir");
     let mut conn = Connection::open(dir.join(DATABASE_FILE)).expect("open");
     configure(&conn).expect("configure");
-    migrate(&mut conn).expect("migrate");
+    migrate_schema(&mut conn).expect("migrate");
     let recursive: i64 = conn
         .query_row("PRAGMA recursive_triggers", [], |row| row.get(0))
         .expect("pragma");

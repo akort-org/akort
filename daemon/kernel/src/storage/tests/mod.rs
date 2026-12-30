@@ -9,8 +9,8 @@ use chrono::Utc;
 use rusqlite::{Connection, params};
 use tokio::sync::{Notify, oneshot};
 
+use super::meta::*;
 use super::migrations::*;
-use super::scrub::*;
 use super::store::*;
 use super::tx::*;
 use super::writer::*;
@@ -31,6 +31,7 @@ mod interlock;
 mod model_approval;
 mod readers;
 mod receipts;
+mod refusals;
 mod repo_roots;
 mod rowids;
 mod savepoints;
