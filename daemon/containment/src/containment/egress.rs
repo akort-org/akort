@@ -952,7 +952,7 @@ pub async fn spawn_egress_proxy(
         std::fs::create_dir_all(parent)?;
         std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
     }
-    let listener = crate::server::bind_uds(&socket_path).await?;
+    let listener = akort_daemon_kernel::ipc::bind_uds(&socket_path).await?;
     let ctx = Arc::new(ProxyContext {
         policy,
         resolver,

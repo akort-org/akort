@@ -1,10 +1,10 @@
+use akort_daemon_authz::authz::CommandAction;
 use akort_proto::v1;
 use prost::Message;
 use tonic::Status;
 
 use super::{Actor, AkortDaemon};
-use crate::authz::CommandAction;
-use crate::mission;
+use crate::bound::title;
 use crate::state::DaemonState;
 use crate::storage::{Decision, Tx};
 
@@ -85,7 +85,7 @@ pub(super) fn send_auto_title_hook(
     daemon: &AkortDaemon,
     _actor: &Actor,
 ) -> Option<SettledHook> {
-    mission::title::send_auto_title_settled(daemon)
+    title::send_auto_title_settled(daemon)
 }
 
 pub(super) fn receipt_accepted(receipt: &v1::Receipt) -> bool {

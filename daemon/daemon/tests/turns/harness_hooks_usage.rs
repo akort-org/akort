@@ -5,18 +5,24 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::common;
-use akort_daemon::fixture::ids;
-use akort_daemon::harness::ProviderSignal;
-use akort_daemon::harness::adapters::local_v1::LocalV1Config;
-use akort_daemon::harness::pool::{
-    AdvisoryBridge, LaunchSpec, LocalOpenAiV1, Prepared, RuntimeAdapter, SessionBinding,
-    SessionKey, SessionLaunch, TurnAttempt, TurnObserver, TurnOutcome, TurnRequest, UsageRecorder,
+use akort_daemon_harness::adapters::LocalOpenAiV1;
+use akort_daemon_harness::adapters::local_v1::LocalV1Config;
+use akort_daemon_harness::observers::{AdvisoryBridge, UsageRecorder};
+use akort_daemon_harness::settle::{FanOut, SettlementBridge, TurnLedger};
+use akort_daemon_kernel::Io;
+use akort_daemon_kernel::session::{
+    Prepared, ProviderSignal, SessionBinding, SessionKey, SessionLaunch,
 };
-use akort_daemon::harness::settle::{FanOut, SettlementBridge, TurnLedger};
-use akort_daemon::mcp::advisories::{AdvisoryTracker, CommandSample, UsageSample};
-use akort_daemon::mission::rotation::RotationSink;
-use akort_daemon::state::AgentMeta;
-use akort_daemon::{AkortDaemon, Io, v1};
+use akort_daemon_kernel::state::AgentMeta;
+use akort_daemon_kernel::usage::{CommandSample, UsageSample};
+use akort_daemon_mcp::mcp::advisories::AdvisoryTracker;
+use akort_daemon_runtime::daemon::AkortDaemon;
+use akort_daemon_runtime::fixture::ids;
+use akort_daemon_supervisor::rotation_sink::RotationSink;
+use akort_proto::v1;
+use akort_providers::pool::{
+    LaunchSpec, RuntimeAdapter, TurnAttempt, TurnObserver, TurnOutcome, TurnRequest,
+};
 use axum::Router;
 use axum::body::Body;
 use axum::extract::State;
@@ -261,7 +267,7 @@ async fn seed(daemon: &AkortDaemon) {
                      VALUES (?1, ?2, ?3, ?4, 'warm', ?5)",
                     rusqlite::params![key.agent_id, key.harness_key, key.provider_key, key.account_key, LIVE_GEN],
                 )
-                .map_err(|_| akort_daemon::error::issue(v1::IssueCode::Unsupported))?;
+                .map_err(|_| akort_daemon_kernel::error::issue(v1::IssueCode::Unsupported))?;
             Ok(())
         })
         .await
@@ -349,7 +355,7 @@ impl Rig {
         ticket.wait().await.expect("settled in this tick");
     }
 
-    fn rotation(&self) -> Option<akort_daemon::state::RotationIntent> {
+    fn rotation(&self) -> Option<akort_daemon_kernel::state::RotationIntent> {
         self.daemon.read(|s| {
             s.internal
                 .agents

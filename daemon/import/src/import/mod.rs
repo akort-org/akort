@@ -18,18 +18,18 @@ mod worktree_collapse;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
+use akort_daemon_kernel::ledger::expect_revision;
+use akort_daemon_workspace::harness::workspace::DIR_BINDING_KIND;
+#[cfg(any(test, feature = "test-support"))]
+use akort_daemon_workspace::harness::workspace::IMPORTED_WORKSPACE_KIND;
 use akort_proto::v1::{self};
 
 use crate::clock::ts;
 use crate::docs::{REPO_BINDING_KIND, bind_repo, project_bound_to};
 use crate::error::{Rejection, invalid, not_found, revision_conflict, unsupported};
-use crate::harness::workspace::DIR_BINDING_KIND;
-#[cfg(any(test, feature = "test-support"))]
-use crate::harness::workspace::IMPORTED_WORKSPACE_KIND;
 pub use crate::import_scope::{
     IMPORT_THREAD_PREFIX, ImportedThreadScope, encode_imported_author, parse_imported_author,
 };
-use crate::mission::expect_revision;
 use crate::storage::{Accepted, Decision, Tx};
 use commit::commit_snapshot;
 use preview::{duplicates, preview_snapshot, snapshot_item_disposition};
@@ -124,7 +124,7 @@ pub struct Admitted {
     #[doc(hidden)]
     pub scan: Result<Scan, Rejection>,
     #[doc(hidden)]
-    pub thread_turns: BTreeMap<String, source::LoadedThreadTurns>,
+    pub thread_turns: BTreeMap<String, snapshots::LoadedThreadTurns>,
     #[doc(hidden)]
     pub workspace_kinds: BTreeMap<String, WorkspaceClassification>,
 }

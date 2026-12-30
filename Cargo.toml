@@ -71,7 +71,6 @@ akort-chat-ux = { path = "core/chat-ux" }
 akort-design-host = { path = "core/design" }
 akort-mesh = { path = "core/mesh" }
 akort-client = { path = "client/client" }
-akort-daemon = { path = "daemon/daemon" }
 akort-shim = { path = "core/shim" }
 akort-tray = { path = "core/tray" }
 akort-gpui = { path = "ui/gpui" }

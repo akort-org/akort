@@ -7,7 +7,7 @@ fn grpc_paths_match_the_daemon_forwardable_methods() {
     macro_rules! check {
         ($( $module:ident :: $client:ident { $( $method:ident ( $req:ident ) -> $resp:ident ; )* } )*) => {
             $($(
-                if let Some(daemon) = akort_daemon::mesh::forward::method_path(stringify!($req)) {
+                if let Some(daemon) = akort_daemon_runtime::mesh_rpc::forward::method_path(stringify!($req)) {
                     assert_eq!(grpc_path(stringify!($method)).as_deref(), Some(daemon), "{}", stringify!($req));
                     forwardable += 1;
                 }

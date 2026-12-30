@@ -2,10 +2,10 @@
 
 use std::sync::Arc;
 
+use akort_daemon_authz::authz;
 use akort_mesh::canon;
 use tonic::{Request, Status};
 
-use crate::authz;
 use crate::daemon::{AkortDaemon, AuthorizeCheck, Command, CommandIdentity};
 use crate::identity::{Actor, PeerTransport};
 use crate::mesh::forward::{

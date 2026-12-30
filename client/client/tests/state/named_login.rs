@@ -12,10 +12,9 @@ use akort_client::{
     AkortClient, AkortStore, BackendMode, ClientError, Collection, GrpcAuth, InterestSpec,
     NamedLoginOutcome, StoreSnapshot, connect_with_auth, named_login_outcome, v1,
 };
-use akort_daemon::routing::accounts::{
-    self, LocalLoginCommand, LocalLoginConfig, LocalLoginOutcome,
-};
-use akort_daemon::{AkortDaemon, DaemonConfig};
+use akort_daemon_kernel::login_files::LocalLoginCommand;
+use akort_daemon_routing::routing::accounts::{self, LocalLoginConfig, LocalLoginOutcome};
+use akort_daemon_runtime::daemon::{AkortDaemon, DaemonConfig};
 use tokio::sync::oneshot;
 
 struct Live {
@@ -28,7 +27,7 @@ impl Live {
     async fn start() -> (Self, BackendMode, GrpcAuth) {
         let dir = std::env::temp_dir().join(format!("akort-named-{}", uuid::Uuid::now_v7()));
         let config = DaemonConfig::new(&dir)
-            .with_account_providers(akort_daemon::harness::providers::account_port())
+            .with_account_providers(akort_daemon_harness::test_support::account_port())
             .with_atlas_seed()
             .with_trusted_local_device(Some(common::DEVICE.to_owned()));
         let daemon = AkortDaemon::open(config).expect("open daemon");
@@ -48,7 +47,7 @@ impl Live {
             .expect("bind loopback");
         let endpoint = format!("grpc://{}", listener.local_addr().expect("local addr"));
         let (stop, stopped) = oneshot::channel::<()>();
-        tokio::spawn(akort_daemon::serve_with_shutdown(
+        tokio::spawn(akort_daemon_runtime::server::serve_with_shutdown(
             listener,
             daemon.clone(),
             async {

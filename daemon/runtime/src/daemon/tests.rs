@@ -1,5 +1,6 @@
 use std::path::Path;
 
+use akort_daemon_authz::authz::{self, ActorKind, ReadScope};
 use akort_proto::v1;
 use prost::Message;
 use tonic::Status;
@@ -10,7 +11,6 @@ use super::ledger::ledger_scrub;
 use super::reads::canonical_browser_read_scope;
 use super::test_support::{TempDir, live_target, open_seeded};
 use super::*;
-use crate::authz::{self, ActorKind, ReadScope};
 use crate::clock::ManualClock;
 use crate::error::DaemonError;
 use crate::fixture::{self, at, ids};
@@ -89,7 +89,8 @@ async fn auth_agent(
             if let Some(pin) = tx.get::<v1::Pin>(&pin_agent) {
                 return Ok(pin.generation);
             }
-            let generation = crate::mcp::auth::next_pin_generation(tx, &pin_agent, 1)?;
+            let generation =
+                akort_daemon_authz::agent_tokens::next_pin_generation(tx, &pin_agent, 1)?;
             let pin_ref = tx.make_ref("pins", &pin_agent, generation);
             tx.put(v1::Pin {
                 r#ref: Some(pin_ref.clone()),
@@ -232,7 +233,7 @@ fn pending_bridge_files(dir: &Path) -> Vec<String> {
 
 /// Simulates a crash after the mint committed but before its pending secret was renamed.
 fn strand_bridge_token(dir: &Path, token_id: &str) -> String {
-    let token_path = crate::ipc::bridge_token_path(dir);
+    let token_path = akort_daemon_kernel::ipc::bridge_token_path(dir);
     let bearer = std::fs::read_to_string(&token_path).expect("bridge.token");
     std::fs::rename(
         &token_path,
@@ -269,16 +270,16 @@ fn arm_enqueue_probe(daemon: &AkortDaemon) -> tokio::sync::oneshot::Receiver<()>
     rx
 }
 
-fn update_lock_state(dir: &Path) -> crate::updater::activate::UpdateLockState {
-    crate::updater::activate::UpdateLockState {
-        schema_version: crate::updater::activate::UPDATE_LOCK_SCHEMA_VERSION,
+fn update_lock_state(dir: &Path) -> akort_daemon_updater::updater::activate::UpdateLockState {
+    akort_daemon_updater::updater::activate::UpdateLockState {
+        schema_version: akort_daemon_updater::updater::activate::UPDATE_LOCK_SCHEMA_VERSION,
         update_id: "upd-race".into(),
         from_version: "1.0.0".into(),
         to_version: "2.0.0".into(),
         pid: std::process::id(),
         started_at_ms: 0,
         activation_committed: false,
-        phase: crate::updater::activate::UpdateLockPhase::Draining,
+        phase: akort_daemon_updater::updater::activate::UpdateLockPhase::Draining,
         preflight_pid: None,
         pre_update_db_path: dir.join("pre"),
         pre_update_db_sha256: None,

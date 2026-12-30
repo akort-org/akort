@@ -1,8 +1,8 @@
+use akort_daemon_authz::authz::{self, ReadScope};
 use akort_proto::v1;
 use tonic::Status;
 
 use super::{Actor, AkortDaemon};
-use crate::authz::{self, ReadScope};
 
 fn pr_change_kind(kind: &str) -> Option<v1::FileChangeKind> {
     match kind {
@@ -37,7 +37,7 @@ impl AkortDaemon {
         let actor_for_read = actor.clone();
         let (rows, page) = self
             .read_state_and_sql_authorized(actor, scope, move |state, sql| {
-                let viewer = crate::authz::Viewer::resolve(sql, &actor_for_read);
+                let viewer = akort_daemon_authz::authz::Viewer::resolve(sql, &actor_for_read);
                 let mut stmt = sql.prepare(
                     "SELECT file_id, pr_id, path, old_path, change_kind, additions, deletions, hunk_count, revision
                      FROM pr_changes WHERE (?1 = '' OR pr_id = ?1) ORDER BY pr_id, path, file_id",
@@ -93,7 +93,7 @@ impl AkortDaemon {
         let scope = ReadScope::PullRequests { pr_id: None };
         let (rows, page) = self
             .read_state_and_sql_authorized(actor, scope, move |state, sql| {
-                let viewer = crate::authz::Viewer::resolve(sql, &actor_for_read);
+                let viewer = akort_daemon_authz::authz::Viewer::resolve(sql, &actor_for_read);
                 let mut stmt = sql.prepare(
                     "SELECT hunk_id, file_id, pr_id, ordinal, old_start, old_lines, new_start, new_lines,
                             body_ref_kind, body_ref_id, revision

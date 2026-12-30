@@ -561,7 +561,7 @@ mod tests {
     fn bridge_actor() -> Actor {
         Actor {
             principal: "owner".into(),
-            device: crate::authz::bridge_device_id("tok"),
+            device: akort_daemon_kernel::identity::bridge_device_id("tok"),
             kind: ActorKind::Bridge {
                 token_id: "tok".into(),
                 profile_id: "default".into(),

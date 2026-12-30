@@ -1,16 +1,16 @@
 //! Deterministic `next_step` rail computed from Plan/Stage state (doc 07 "handholding" items 3-4).
 
+use akort_daemon_authz::authz::{self, ActorKind, BuiltInTool, CanonicalRole};
+use akort_daemon_plan_engine::plan_engine;
 use akort_proto::v1;
 use serde_json::{Value, json};
 
 use super::handlers::action_permitted;
-use crate::authz::{self, ActorKind, BuiltInTool, CanonicalRole};
 use crate::daemon::{Actor, AkortDaemon};
 use crate::mcp::McpError;
 use crate::mcp::advisories::LeadDelegationNudge;
 use crate::mcp::catalog::{McpTool, NextStep, SLICE_CAP_MAX_FILES, action_survives, tool_access};
 use crate::mcp::preamble::{DocHint, DocKind};
-use crate::plan_engine;
 use crate::state::{DaemonState, ref_id};
 
 const MAX_HINT_BYTES: usize = 280;
@@ -163,7 +163,7 @@ pub(crate) fn rail(
     }
     if let Ok(payload) = outcome
         && payload.pointer("/result/kind").and_then(Value::as_str)
-            == Some(crate::mission::control::STAGE_CHECK_UNMET)
+            == Some(akort_daemon_mission::mission::control::STAGE_CHECK_UNMET)
         && let Some((check_id, name, rev)) = open_stage_check(state, view.agent_id)
     {
         return view.step(
@@ -366,7 +366,9 @@ fn escalatable_request(
         .rows::<v1::OwnerRequest>()
         .iter()
         .find(|(_, r)| {
-            r.source_id == view.agent_id && crate::mission::control::escalatable(r) && tied(r)
+            r.source_id == view.agent_id
+                && akort_daemon_mission::mission::control::escalatable(r)
+                && tied(r)
         })
         .map(|(id, _)| id.clone())
 }
@@ -603,7 +605,7 @@ fn open_stage_check(state: &DaemonState, agent_id: &str) -> Option<(String, Stri
             (
                 ref_id(&check.r#ref),
                 check.name.clone(),
-                crate::mission::revision(&check.r#ref),
+                akort_daemon_mission::mission::revision(&check.r#ref),
             )
         })
 }
@@ -1297,7 +1299,10 @@ mod tests {
             .host(move |tx| {
                 crate::storage::set_meta(
                     tx.sql,
-                    &format!("{}lead", crate::harness::ROLE_CONFIG_META_PREFIX),
+                    &format!(
+                        "{}lead",
+                        akort_daemon_mission::harness::ROLE_CONFIG_META_PREFIX
+                    ),
                     &narrowed,
                 )
                 .map_err(|_| crate::error::issue(v1::IssueCode::Unsupported))?;
@@ -1621,7 +1626,10 @@ mod tests {
             .host(move |tx| {
                 crate::storage::set_meta(
                     tx.sql,
-                    &format!("{}lead", crate::harness::ROLE_CONFIG_META_PREFIX),
+                    &format!(
+                        "{}lead",
+                        akort_daemon_mission::harness::ROLE_CONFIG_META_PREFIX
+                    ),
                     &narrowed,
                 )
                 .map_err(|_| crate::error::issue(v1::IssueCode::Unsupported))?;
@@ -1753,7 +1761,7 @@ mod tests {
 
         let nudge_payload = json!({
             "phase": "completed",
-            "result": { "kind": crate::mission::control::STAGE_CHECK_UNMET, "id": "lane-ns-nudge" },
+            "result": { "kind": akort_daemon_mission::mission::control::STAGE_CHECK_UNMET, "id": "lane-ns-nudge" },
         });
         let view = RailView {
             agent_id: LEAD,

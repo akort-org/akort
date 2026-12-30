@@ -6,7 +6,8 @@ use rusqlite::Connection;
 use tokio::sync::{Notify, broadcast};
 use tonic::Status;
 
-use crate::authz::{ReadScope, UnknownBridge, Viewer};
+use akort_daemon_authz::authz::{ReadScope, UnknownBridge, Viewer};
+
 use crate::clock::Clock;
 use crate::daemon::{Actor, AkortDaemon};
 use crate::error::DaemonError;

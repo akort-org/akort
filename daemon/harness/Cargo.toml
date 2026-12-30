@@ -13,6 +13,11 @@ workspace = true
 [lib]
 doctest = false
 
+[features]
+default = []
+# Enable from [dev-dependencies] only; exposes test helpers to other crates' tests.
+test-support = []
+
 [dependencies]
 akort-accounts.workspace = true
 akort-daemon-authz.workspace = true

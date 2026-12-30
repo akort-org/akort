@@ -4,31 +4,36 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use akort_daemon::clock::ManualClock;
-use akort_daemon::containment::{
+use akort_daemon_containment::containment::{
     ContainmentMode, ContainmentPolicy, ENV_AGENT_TOKEN, ensure_agent_socket_dir,
     probe_containment_available,
 };
-use akort_daemon::fixture::at;
-use akort_daemon::harness::adapters::claude::McpBridge;
-use akort_daemon::harness::hibernation::{Hibernator, WakeOutcome};
-use akort_daemon::harness::memory::FakeSampler;
-use akort_daemon::harness::pool::{
-    CancelOutcome, ClaudeCli, ClaudeConfig, LaunchSpec, PoolError, Prepared, ReattachRefused,
-    Reattached, RuntimeAdapter, RuntimeClass, SessionBinding, SessionKey, SessionLaunch,
-    TerminateOutcome, ToolCallEvent, TurnAccepted, TurnAttempt, TurnObserver, TurnOutcome,
-    TurnReconcile, TurnRequest, terminate_verified,
+use akort_daemon_containment::process::{Liveness, ProcessHost, ProcfsHost};
+use akort_daemon_harness::adapters::claude::McpBridge;
+use akort_daemon_harness::adapters::{ClaudeCli, ClaudeConfig};
+use akort_daemon_harness::hibernation::{Hibernator, WakeOutcome};
+use akort_daemon_harness::memory::FakeSampler;
+use akort_daemon_harness::test_support::production_runtimes;
+use akort_daemon_kernel::Io;
+use akort_daemon_kernel::clock::ManualClock;
+use akort_daemon_kernel::session::{
+    HandleState, PoolError, Prepared, ProviderSignal, QuotaWindowKind, RuntimeClass,
+    SessionBinding, SessionKey, SessionLaunch,
 };
-use akort_daemon::harness::providers::production_runtimes;
-use akort_daemon::harness::session_store::{self as store, HandleState};
-use akort_daemon::harness::workspace::{LaunchSpecSource, WorkspaceError};
-use akort_daemon::harness::{ProviderSignal, QuotaWindowKind, classify};
-use akort_daemon::mcp::advisories::{CallUsage, CommandSample, UsageSample};
-use akort_daemon::process::{Liveness, ProcessHost, ProcfsHost};
-use akort_daemon::routing::accounts::{Binding, SourceBinding, register_source};
-use akort_daemon::state::DaemonState;
-use akort_daemon::v1::ErrorClass;
-use akort_daemon::{AkortDaemon, DaemonConfig, Io, v1};
+use akort_daemon_kernel::state::DaemonState;
+use akort_daemon_kernel::usage::{CallUsage, CommandSample, UsageSample};
+use akort_daemon_mission::harness::{classify, session_store as store};
+use akort_daemon_routing::routing::accounts::{Binding, SourceBinding, register_source};
+use akort_daemon_runtime::bound;
+use akort_daemon_runtime::daemon::{AkortDaemon, DaemonConfig};
+use akort_daemon_runtime::fixture::at;
+use akort_daemon_workspace::harness::workspace::{LaunchSpecSource, WorkspaceError};
+use akort_proto::v1::{self, ErrorClass};
+use akort_providers::pool::{
+    CancelOutcome, LaunchSpec, ReattachRefused, Reattached, RuntimeAdapter, TerminateOutcome,
+    ToolCallEvent, TurnAccepted, TurnAttempt, TurnObserver, TurnOutcome, TurnReconcile,
+    TurnRequest, terminate_verified,
+};
 use parking_lot::Mutex;
 use tokio::net::UnixListener;
 use tokio::sync::Notify;
@@ -44,7 +49,7 @@ fn registered_in_production() {
     assert_eq!(adapter.runtime_class(), RuntimeClass::PerSessionSubprocess);
     assert_eq!(
         super::low_memory_support("claude"),
-        akort_daemon::v1::CapabilitySupport::Unavailable
+        akort_proto::v1::CapabilitySupport::Unavailable
     );
     assert!(!adapter.reconnectable());
 }
@@ -614,7 +619,7 @@ async fn streams_turns_and_survives_hibernation_with_native_resume() {
         TurnReconcile::NotExecuted
     );
 
-    store::write(&rig.daemon, {
+    bound::harness::write(&rig.daemon, {
         let (k, recorded) = (k.clone(), launch.clone());
         move |tx| {
             tx.put(v1::Agent {

@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use akort_daemon::fixture::ids;
+use akort_daemon_runtime::fixture::ids;
 
 use super::support::*;
 

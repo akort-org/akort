@@ -11,15 +11,15 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 
-use akort_daemon::containment::{ContainedChild, ContainmentMode};
-use akort_daemon::mesh::MeshRuntime;
-use akort_daemon::mesh::clock::SystemBootClock;
-use akort_daemon::mesh::failpoint::Point;
-use akort_daemon::mesh::git::NoLedger;
-use akort_daemon::mesh::lane_process::{
+use akort_daemon_containment::containment::{ContainedChild, ContainmentMode};
+use akort_daemon_kernel::mesh::MeshRuntime;
+use akort_daemon_kernel::mesh::clock::SystemBootClock;
+use akort_daemon_kernel::mesh::failpoint::Point;
+use akort_daemon_lanes::mesh::git::NoLedger;
+use akort_daemon_lanes::mesh::lane_process::{
     self, CgroupRoot, LaneLauncher, RunCgroup, RunLimits, ShimSpawn,
 };
-use akort_daemon::v1;
+use akort_proto::v1;
 use lane_gate::{Gate, commit_script};
 
 /// A process parked in a run cgroup; killed on drop so a failed assertion never strands it in the test scope.
@@ -111,7 +111,7 @@ async fn a_ledgered_promotion_cgroup_survives_a_boot_whose_recovery_failed() {
                      WHERE dispatch_id = ?5",
                     rusqlite::params![path, pid, start, boot, id],
                 )
-                .map_err(|_| akort_daemon::error::issue(v1::IssueCode::InvalidArgument))?;
+                .map_err(|_| akort_daemon_kernel::error::issue(v1::IssueCode::InvalidArgument))?;
             Ok(())
         })
         .await

@@ -8,25 +8,27 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use akort_daemon::clock::ManualClock;
-use akort_daemon::daemon::{
-    Actor, AkortDaemon, DaemonConfig, SESSION_TOKEN_FILE, UNIX_SOCKET_FILE,
-};
-use akort_daemon::error::DaemonError;
-use akort_daemon::fixture::at;
-use akort_daemon::mesh::SecretVault;
-use akort_daemon::mesh::credentials::CredentialConfig;
-use akort_daemon::mesh::vault::MemoryVault;
-use akort_daemon::pr_sync::{
-    ForgeCredentialSource, ForgeCredentialStatus, GITHUB, forge_credential_status,
-    provision_forge_tokens, token_key, vault_record,
-};
-use akort_daemon::state::SecretRef;
-use akort_daemon::storage::{
+use akort_daemon_kernel::clock::ManualClock;
+use akort_daemon_kernel::error::DaemonError;
+use akort_daemon_kernel::identity::Actor;
+use akort_daemon_kernel::ipc::{SESSION_TOKEN_FILE, UNIX_SOCKET_FILE};
+use akort_daemon_kernel::mesh::SecretVault;
+use akort_daemon_kernel::mesh::memory_vault::MemoryVault;
+use akort_daemon_kernel::state::SecretRef;
+use akort_daemon_kernel::storage::{
     self, DATABASE_FILE, LATEST_SCHEMA_VERSION, UPDATE_RESUME_OUTBOX_KIND, UpdateResumeEntry,
     migrate_schema, sha256_file_hex,
 };
-use akort_daemon::updater::activate::{
+use akort_daemon_mesh::credentials::CredentialConfig;
+use akort_daemon_plan_engine::pr_sync::{
+    ForgeCredentialSource, ForgeCredentialStatus, GITHUB, token_key, vault_record,
+};
+use akort_daemon_runtime::bound::update_status::dispatch_pending_activation;
+use akort_daemon_runtime::daemon::{AkortDaemon, DaemonConfig};
+use akort_daemon_runtime::fixture::at;
+use akort_daemon_supervisor::pr_poller::{forge_credential_status, provision_forge_tokens};
+use akort_daemon_supervisor::update_check::{run_auto_check_once, spawn_auto_check};
+use akort_daemon_updater::updater::activate::{
     ActivationFaultPoint, ActivationPlan, ActivationRuntimeHooks, BootRecovery, BootRecoveryHooks,
     FaultAction, HookFuture, PRE_UPDATE_DB_FILE, PREFLIGHT_UPDATE_ID_ARG, UPDATE_LOCK_FILE,
     UPDATE_LOCK_GUARD_FILE, UPDATE_LOCK_SCHEMA_VERSION, UPDATE_RESUME_HANDOFF_FILE,
@@ -37,11 +39,11 @@ use akort_daemon::updater::activate::{
     resume_pending_handoff_after_rollback, run_activation, spawn_candidate_preflight,
     write_resume_handoff,
 };
-use akort_daemon::updater::control::{
-    DaemonActivationOutcome, UpdaterRuntimeOverrides, dispatch_pending_activation,
-    install_runtime_overrides, run_auto_check_once, should_run_auto_check, spawn_auto_check,
+use akort_daemon_updater::updater::control::{
+    DaemonActivationOutcome, UpdaterRuntimeOverrides, install_runtime_overrides,
+    should_run_auto_check,
 };
-use akort_daemon::updater::manifest::{
+use akort_daemon_updater::updater::manifest::{
     KNOWN_TARGETS, ReleaseManifest, TargetArtifact, canonical_unsigned_bytes,
 };
 use akort_proto::v1;
@@ -117,7 +119,7 @@ impl Fixture {
     fn new(label: &str, update_id: &str) -> Self {
         let root = TempDir::new(label);
         let state_dir = root.0.join("state");
-        akort_daemon::ipc::ensure_private_dir(&state_dir).expect("state dir");
+        akort_daemon_kernel::ipc::ensure_private_dir(&state_dir).expect("state dir");
         let bin_dir = root.0.join("bin");
         std::fs::create_dir_all(&bin_dir).expect("bin dir");
         let binary = bin_dir.join("akortd");
@@ -367,7 +369,10 @@ fn seed_live_sessions(db: &Path) {
 }
 
 /// Stands in for the per-session runtimes checkpointing as the real drain hibernates them.
-fn hibernate_per_session(db: &Path, candidates: &akort_daemon::daemon::UpdateResumeCandidates) {
+fn hibernate_per_session(
+    db: &Path,
+    candidates: &akort_daemon_runtime::daemon::UpdateResumeCandidates,
+) {
     let conn = raw(db);
     for key in &candidates.per_session {
         conn.execute(
@@ -424,14 +429,14 @@ fn listing(state_dir: &Path) -> BTreeSet<String> {
 
 /// `files` plus `akortd.lock`, which the predecessor always holds and a preflight takes to fence the state dir.
 fn with_state_lock(mut files: BTreeSet<String>) -> BTreeSet<String> {
-    files.insert(akort_daemon::daemon::LOCK_FILE.to_owned());
+    files.insert(akort_daemon_kernel::ipc::LOCK_FILE.to_owned());
     files
 }
 
 fn assert_no_runtime_artifacts(state_dir: &Path) {
     for name in [
         UNIX_SOCKET_FILE,
-        akort_daemon::mcp::MCP_SOCKET_FILE,
+        akort_daemon_mcp::mcp::MCP_SOCKET_FILE,
         "bridge.token",
     ] {
         assert!(!state_dir.join(name).exists(), "{name} must not exist");
@@ -1179,7 +1184,7 @@ async fn the_resume_list_and_its_outbox_commit_atomically_and_settle_idempotentl
     let state_dir = root.0.join("state");
     let daemon = open_daemon(&state_dir, None);
     let db = state_dir.join(DATABASE_FILE);
-    assert!(!akort_daemon::mission::is_agent_outbox_kind(
+    assert!(!akort_daemon_kernel::outbox::is_agent_outbox_kind(
         UPDATE_RESUME_OUTBOX_KIND
     ));
 
@@ -1893,7 +1898,7 @@ fn the_akortd_update_preflight_passes_a_current_db_without_tokens_or_sockets() {
     let _serial = SERIAL.blocking_lock();
     let root = TempDir::new("preflight-bin");
     let state_dir = root.0.join("state");
-    akort_daemon::ipc::ensure_private_dir(&state_dir).expect("state dir");
+    akort_daemon_kernel::ipc::ensure_private_dir(&state_dir).expect("state dir");
     let db = state_dir.join(DATABASE_FILE);
     let before = seed_predecessor(&db, "upd-bin");
     let files = listing(&state_dir);
@@ -1950,7 +1955,7 @@ fn an_undecodable_updater_state_fails_the_akortd_update_preflight() {
     let _serial = SERIAL.blocking_lock();
     let root = TempDir::new("preflight-state");
     let state_dir = root.0.join("state");
-    akort_daemon::ipc::ensure_private_dir(&state_dir).expect("state dir");
+    akort_daemon_kernel::ipc::ensure_private_dir(&state_dir).expect("state dir");
     let db = state_dir.join(DATABASE_FILE);
     let before = seed_predecessor(&db, "upd-state");
     let genuine = meta(&db, UPDATER_STATE_KEY).expect("state");

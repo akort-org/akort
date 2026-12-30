@@ -13,11 +13,11 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use akort_client::{AkortClient, BackendMode};
-use akort_daemon::containment::{ContainmentPolicy, probe_containment_available};
-use akort_daemon::fixture::ids;
-use akort_daemon::v1;
-use akort_daemon::v1::client_frame::Frame as Out;
-use akort_daemon::v1::server_frame::Frame as In;
+use akort_daemon_containment::containment::{ContainmentPolicy, probe_containment_available};
+use akort_daemon_runtime::fixture::ids;
+use akort_proto::v1;
+use akort_proto::v1::client_frame::Frame as Out;
+use akort_proto::v1::server_frame::Frame as In;
 use akort_shim::client::ShimClient;
 use rustix::process::{Pid, Signal, kill_process, test_kill_process};
 use tokio::sync::{mpsc, oneshot};
@@ -718,7 +718,7 @@ async fn akortd_sigkill_mid_turn_child_survives_and_streams_final_output() {
                 batch_id: rid(),
                 purpose: Some(v1::StagePurpose::MessageBody as i32),
                 ordinal: 0,
-                digest: akort_daemon::staging::digest(&body),
+                digest: akort_daemon_kernel::staging::digest(&body),
                 chunk: body,
                 final_chunk: true,
             })
@@ -1090,7 +1090,7 @@ async fn akortd_sigkill_mid_turn_child_survives_and_streams_final_output() {
 
         // Verify SQLite outbox settled once and usage recorded once.
         {
-            let db_path = state_dir.join(akort_daemon::storage::DATABASE_FILE);
+            let db_path = state_dir.join(akort_daemon_kernel::storage::DATABASE_FILE);
             let conn = rusqlite::Connection::open_with_flags(
                 &db_path,
                 rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY

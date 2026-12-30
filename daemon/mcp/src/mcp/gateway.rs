@@ -26,7 +26,9 @@ use serde_json::{Map, Value, json};
 use tokio::sync::{broadcast, mpsc, watch};
 use tokio_stream::wrappers::ReceiverStream;
 
-use crate::authz::ActorKind;
+use akort_daemon_authz::authz::ActorKind;
+pub use akort_provider_types::mcp::{MCP_PROTOCOL_VERSION, MCP_SESSION_HEADER, MCP_SOCKET_FILE};
+
 #[cfg(unix)]
 use crate::containment::ensure_agent_socket_dir;
 use crate::daemon::{Actor, AkortDaemon};
@@ -42,7 +44,6 @@ use crate::mcp::tools::{
     MCP_TOOL_PREFIX, ToolCallResult, dispatch_builtin_tool, list_configured_tools_for_actor,
     stamp_request_id,
 };
-pub use crate::providers::types::mcp::{MCP_PROTOCOL_VERSION, MCP_SESSION_HEADER, MCP_SOCKET_FILE};
 
 pub const MCP_PROTOCOL_VERSION_HEADER: &str = "mcp-protocol-version";
 pub const DEFAULT_MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
@@ -1146,7 +1147,7 @@ mod tests {
 
     #[tokio::test]
     async fn tools_list_applies_update_role_narrowing_and_mounts_delegate_custom() {
-        use crate::harness::ROLE_CONFIG_META_PREFIX;
+        use akort_daemon_mission::harness::ROLE_CONFIG_META_PREFIX;
 
         let h = harness().await;
         let lead_before = list_tool_names(&h.gateway, &h.lead).await;

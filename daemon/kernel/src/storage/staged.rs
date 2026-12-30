@@ -5,8 +5,8 @@ use akort_proto::v1::event::Change;
 
 use super::flush::CommitBatch;
 use super::tx::{OutboxIntent, RollbackHooks, RowWrite, Undo};
+use crate::event_scope::EventScope;
 use crate::state::{DaemonState, InternalState};
-use crate::stream::EventScope;
 
 /// What savepoints already wrote in this tx: their events, still unpublished, and their outbox kinds.
 #[derive(Default)]
@@ -72,10 +72,10 @@ impl Staged {
                 .chain(self.flushed.outbox_kinds.iter().map(String::as_str))
         };
         (
-            kinds().any(crate::mission::is_agent_outbox_kind)
+            kinds().any(crate::outbox::is_agent_outbox_kind)
                 || self.wake_outbox
                 || self.flushed.wakes > 0,
-            kinds().any(crate::process::revocation::is_process_effect_kind),
+            kinds().any(crate::outbox::is_process_effect_kind),
         )
     }
 

@@ -5,16 +5,16 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use akort_daemon::harness::hibernation::Hibernator;
-use akort_daemon::harness::memory::FakeSampler;
-use akort_daemon::harness::pool::{
-    FakeAdapter, ReplayRole, RuntimeAdapter, RuntimeClass, RuntimeTable,
-};
-use akort_daemon::harness::runner::PoolRunner;
-use akort_daemon::harness::session_store::read_migrated_thread_meta;
-use akort_daemon::harness::settle::TurnLedger;
-use akort_daemon::harness::workspace::WorkspaceResolver;
-use akort_daemon::{AkortDaemon, v1};
+use akort_daemon_harness::hibernation::Hibernator;
+use akort_daemon_harness::memory::FakeSampler;
+use akort_daemon_harness::runner::PoolRunner;
+use akort_daemon_harness::settle::TurnLedger;
+use akort_daemon_kernel::session::{RuntimeClass, read_migrated_thread_meta};
+use akort_daemon_runtime::daemon::AkortDaemon;
+use akort_daemon_workspace::harness::workspace::WorkspaceResolver;
+use akort_proto::v1;
+use akort_providers::pool::{FakeAdapter, ReplayRole, RuntimeAdapter};
+use akort_providers::registry::RuntimeTable;
 use akort_providers::replay::render_replay;
 use rusqlite::{Connection, params};
 
@@ -41,7 +41,7 @@ async fn within<T>(what: &str, step: impl Future<Output = T>) -> T {
 
 fn canonical(path: &Path) -> String {
     let path = std::fs::canonicalize(path).expect("canonical");
-    let path = akort_daemon::import::strip_windows_verbatim(&path);
+    let path = akort_daemon_kernel::fsutil::strip_windows_verbatim(&path);
     path.to_string_lossy().into_owned()
 }
 
@@ -103,7 +103,10 @@ fn write_source(dir: &Path, workspace: &str) {
     }
 }
 
-async fn submit<R: akort_daemon::Command + 'static>(d: &AkortDaemon, request: R) -> v1::Receipt {
+async fn submit<R: akort_daemon_runtime::daemon::Command + 'static>(
+    d: &AkortDaemon,
+    request: R,
+) -> v1::Receipt {
     let owner = owner();
     let submitted = within("submit", d.submit(&owner, request)).await;
     let receipt = submitted.expect("submit");
@@ -170,7 +173,7 @@ async fn send(d: &AkortDaemon, mission: &str, agent: &str) {
         batch_id: rid(),
         purpose: Some(v1::StagePurpose::MessageBody as i32),
         ordinal: 0,
-        digest: akort_daemon::staging::digest(INPUT.as_bytes()),
+        digest: akort_daemon_kernel::staging::digest(INPUT.as_bytes()),
         chunk: INPUT.as_bytes().to_vec(),
         final_chunk: true,
     };
@@ -207,7 +210,7 @@ async fn continues(thread: &'static str, state: v1::AgentState) {
         d.clone(),
         Arc::new(FakeSampler::new(10.0)),
         clock(),
-        Arc::new(akort_daemon::process::ProcfsHost),
+        Arc::new(akort_daemon_containment::process::ProcfsHost),
     )
     .with_registry(&registry)
     .with_launch_specs(Arc::new(resolver.with_state_dir(dir.path())));

@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-use akort_daemon::fixture::ids;
-use akort_daemon::v1::RenderDesignPreviewResponse;
+use akort_daemon_runtime::fixture::ids;
+use akort_proto::v1::RenderDesignPreviewResponse;
 use tokio::time::timeout;
 use tonic::{Code, Status};
 

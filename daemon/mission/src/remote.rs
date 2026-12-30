@@ -357,7 +357,7 @@ pub fn handoff_mission(tx: &mut Tx, request: &v1::HandoffMissionRequest) -> Deci
     if unsettled > 0 {
         return Err(issue(IssueCode::OwnershipUncertain).with_count(unsettled as u64));
     }
-    crate::mesh::interlock::ownership_settled(tx, &mission_id, None)?;
+    akort_daemon_kernel::mesh::interlock::ownership_settled(tx, &mission_id, None)?;
     let id = format!("handoff-{mission_id}-{}", request.handoff_fence);
     let mut handoff = tx
         .get::<v1::Handoff>(&id)

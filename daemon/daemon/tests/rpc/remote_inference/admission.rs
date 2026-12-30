@@ -1,8 +1,8 @@
 //! A remote fallback pins only an account that dispatch would take, and a refusal leaves no trace.
 
-use akort_daemon::routing::accounts::sync_routable_account_in_tx;
-use akort_daemon::routing::governance;
-use akort_daemon::storage::Tx;
+use akort_daemon_kernel::storage::Tx;
+use akort_daemon_routing::routing::accounts::sync_routable_account_in_tx;
+use akort_daemon_routing::routing::governance;
 
 use super::*;
 
@@ -94,8 +94,8 @@ impl Rig {
                 account_key: ids::ACCOUNT_STUDIO_GPU.into(),
                 window_key: "five_hour".into(),
                 used_fraction,
-                resets_at: Some(akort_daemon::clock::ts(resets_at)),
-                measured_at: Some(akort_daemon::clock::ts(tx.now)),
+                resets_at: Some(akort_daemon_kernel::clock::ts(resets_at)),
+                measured_at: Some(akort_daemon_kernel::clock::ts(tx.now)),
             });
         })
         .await;

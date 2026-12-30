@@ -1,4 +1,5 @@
-use crate::authz::CanonicalRole;
+use akort_daemon_authz::authz::CanonicalRole;
+
 use crate::mcp::catalog::{DELEGATE_CUSTOM_TOOL_NAME, McpTool};
 use crate::mcp::tools::{RoleSurface, project_tools_for_role};
 

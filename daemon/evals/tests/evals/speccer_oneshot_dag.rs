@@ -3,7 +3,7 @@
 
 use std::sync::Mutex;
 
-use akort_daemon::Io;
+use akort_daemon_kernel::Io;
 use akort_evals::behavioral::{
     BehavioralDriver, Case, CaseEnv, Outcome, ReplayDriver, TraceFixture, golden_run,
     load_required_cases, run_behavioral, with_isolated_daemon,
@@ -171,7 +171,7 @@ fn happy_path_commits_clean_dag_in_one_shot_and_passes_live_validate_plan() {
             &CaseEnv {
                 daemon,
                 state_dir,
-                role: akort_daemon::authz::CanonicalRole::Lead,
+                role: akort_daemon_authz::authz::CanonicalRole::Lead,
             },
             MODEL,
             &case,

@@ -1540,7 +1540,7 @@ async fn grant_popup_via_retry(daemon: &AkortDaemon, actor: &Actor) {
         .filter(|action| {
             action
                 .action_id
-                .starts_with(crate::mission::BROWSER_POPUP_TAB_ACTION_PREFIX)
+                .starts_with(akort_daemon_mission::mission::BROWSER_POPUP_TAB_ACTION_PREFIX)
         })
         .collect();
     for action in &tab_actions {
@@ -1563,7 +1563,8 @@ async fn grant_popup_binding_directly(
     agent_id: &str,
     binding_id: &str,
 ) {
-    let key = crate::mission::browser_popup_grant_key(mission_id, agent_id, binding_id);
+    let key =
+        akort_daemon_mission::mission::browser_popup_grant_key(mission_id, agent_id, binding_id);
     daemon
         .host(move |tx| {
             crate::storage::set_meta(tx.sql, &key, "1").expect("set popup grant");
@@ -1629,7 +1630,7 @@ async fn popup_attached_tab_serves_the_waiting_agent_after_retry() {
     assert_ne!(id, early_id);
     assert_eq!(prompt.category, "browser.no_tab_attached");
     assert_eq!(prompt.title, "Choose a browser tab to attach");
-    let tab_action = crate::mission::browser_popup_tab_action_id(&attached);
+    let tab_action = akort_daemon_mission::mission::browser_popup_tab_action_id(&attached);
     assert_eq!(
         prompt
             .actions
@@ -1715,7 +1716,8 @@ async fn popup_attached_tab_serves_the_waiting_agent_after_retry() {
         unbound_receipt.phase,
         Some(v1::ReceiptPhase::Completed as i32)
     );
-    let grant_key = crate::mission::browser_popup_grant_key(ids::MISSION_LIVE, me, &attached);
+    let grant_key =
+        akort_daemon_mission::mission::browser_popup_grant_key(ids::MISSION_LIVE, me, &attached);
     let remaining_grant = daemon
         .host(move |tx| Ok(crate::storage::read_meta(tx.sql, &grant_key).expect("read meta")))
         .await
@@ -2081,7 +2083,7 @@ async fn two_missions_retry_each_receive_only_their_own_attached_tab() {
     let (choose_a1, choose_a1_body) =
         raised_prompt(&daemon, &call_browser(&daemon, &agent_a, unbound()).await);
     assert_eq!(choose_a1_body.title, "Choose a browser tab to attach");
-    let tab1_action = crate::mission::browser_popup_tab_action_id(&tab1_id);
+    let tab1_action = akort_daemon_mission::mission::browser_popup_tab_action_id(&tab1_id);
     owner_answers(&daemon, &choose_a1, &tab1_action).await;
 
     let a_bindings = listed_bindings(&daemon, &agent_a).await;
@@ -2114,7 +2116,7 @@ async fn two_missions_retry_each_receive_only_their_own_attached_tab() {
     let (choose_b1, choose_b1_body) =
         raised_prompt(&daemon, &call_browser(&daemon, &agent_b, unbound()).await);
     assert_eq!(choose_b1_body.title, "Choose a browser tab to attach");
-    let tab2_action = crate::mission::browser_popup_tab_action_id(&tab2_id);
+    let tab2_action = akort_daemon_mission::mission::browser_popup_tab_action_id(&tab2_id);
     owner_answers(&daemon, &choose_b1, &tab2_action).await;
 
     let b_bindings = listed_bindings(&daemon, &agent_b).await;
@@ -2172,8 +2174,8 @@ async fn two_missions_retry_each_receive_only_their_own_attached_tab() {
         raised_prompt(&daemon, &call_browser(&daemon, &agent_a, unbound()).await);
     assert_eq!(choose_a2_body.category, "browser.no_tab_attached");
     assert_eq!(choose_a2_body.title, "Choose a browser tab to attach");
-    let tab3_action = crate::mission::browser_popup_tab_action_id(&tab3_id);
-    let tab4_action = crate::mission::browser_popup_tab_action_id(&tab4_id);
+    let tab3_action = akort_daemon_mission::mission::browser_popup_tab_action_id(&tab3_id);
+    let tab4_action = akort_daemon_mission::mission::browser_popup_tab_action_id(&tab4_id);
     let a2_action_ids: Vec<&str> = choose_a2_body
         .actions
         .iter()
@@ -2262,8 +2264,8 @@ async fn two_missions_retry_each_receive_only_their_own_attached_tab() {
         raised_prompt(&daemon, &call_browser(&daemon, &agent_b, unbound()).await);
     assert_eq!(choose_b3_body.category, "browser.no_tab_attached");
     assert_eq!(choose_b3_body.title, "Choose a browser tab to attach");
-    let tab5_action = crate::mission::browser_popup_tab_action_id(&tab5_id);
-    let tab6_action = crate::mission::browser_popup_tab_action_id(&tab6_id);
+    let tab5_action = akort_daemon_mission::mission::browser_popup_tab_action_id(&tab5_id);
+    let tab6_action = akort_daemon_mission::mission::browser_popup_tab_action_id(&tab6_id);
     let b3_action_ids: Vec<&str> = choose_b3_body
         .actions
         .iter()
@@ -2346,7 +2348,7 @@ async fn single_tab_two_prompts_never_steals_on_retry_and_surfaces_stale_selecti
     let (prompt_a, _) = raised_prompt(&daemon, &call_browser(&daemon, &agent_a, unbound()).await);
     let (prompt_b, _) = raised_prompt(&daemon, &call_browser(&daemon, &agent_b, unbound()).await);
     let tab1_id = popup_attach(&daemon, "31").await;
-    let tab1_action = crate::mission::browser_popup_tab_action_id(&tab1_id);
+    let tab1_action = akort_daemon_mission::mission::browser_popup_tab_action_id(&tab1_id);
 
     owner_answers(&daemon, &prompt_b, "retry").await;
     assert!(
@@ -2435,8 +2437,9 @@ async fn popup_picker_labels_and_details_distinguish_same_origin_and_tab_across_
     );
     assert_eq!(picker.category, "browser.no_tab_attached");
     assert_eq!(picker.title, "Choose a browser tab to attach");
-    let work_action_id = crate::mission::browser_popup_tab_action_id(&work_id);
-    let personal_action_id = crate::mission::browser_popup_tab_action_id(&personal_id);
+    let work_action_id = akort_daemon_mission::mission::browser_popup_tab_action_id(&work_id);
+    let personal_action_id =
+        akort_daemon_mission::mission::browser_popup_tab_action_id(&personal_id);
     let work_btn = picker
         .actions
         .iter()

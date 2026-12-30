@@ -4,20 +4,20 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::common;
-use akort_daemon::fixture::at;
-use akort_daemon::fixture::ids;
-use akort_daemon::harness::pool::{TurnAttempt, TurnObserver, TurnOutcome};
-use akort_daemon::harness::settle::{Settled, SettlementBridge, TurnLedger};
-use akort_daemon::mcp::advisories::{SampleSession, UsageSample};
-use akort_daemon::mission::rotation::{
+use akort_daemon_harness::settle::{Settled, SettlementBridge, TurnLedger};
+use akort_daemon_kernel::state::{
+    ActiveAttempt, AgentMeta, AttemptKey, AttemptKind, AttemptPhase, RotationIntent, RotationState,
+    SystemWake,
+};
+use akort_daemon_kernel::usage::{SampleSession, UsageSample};
+use akort_daemon_mission::mission::rotation::{
     ApplyOutcome, arm_on_settle_in_tx, observe_in_tx, seed_record_id, try_apply_in_tx,
 };
-use akort_daemon::plan_engine::verify::VerifyConfig;
-use akort_daemon::state::SystemWake;
-use akort_daemon::state::{
-    ActiveAttempt, AgentMeta, AttemptKey, AttemptKind, AttemptPhase, RotationIntent, RotationState,
-};
-use akort_daemon::{AkortDaemon, DaemonConfig, v1};
+use akort_daemon_plan_engine::plan_engine::verify::VerifyConfig;
+use akort_daemon_runtime::daemon::{AkortDaemon, DaemonConfig};
+use akort_daemon_runtime::fixture::{at, ids};
+use akort_proto::v1;
+use akort_providers::pool::{TurnAttempt, TurnObserver, TurnOutcome};
 use common::{TestDir, assert_accepted, clock, entity, meta, mission, open_seeded, owner};
 use rusqlite::params;
 
@@ -190,7 +190,10 @@ impl Rig {
             .await
     }
 
-    async fn edit(&self, edit: impl FnOnce(&mut akort_daemon::storage::Tx) + Send + 'static) {
+    async fn edit(
+        &self,
+        edit: impl FnOnce(&mut akort_daemon_kernel::storage::Tx) + Send + 'static,
+    ) {
         self.daemon
             .host(move |tx| {
                 edit(tx);
@@ -291,7 +294,7 @@ impl Rig {
     }
 
     async fn maintain(&self) {
-        akort_daemon::maintenance::run_maintenance(
+        akort_daemon_supervisor::maintenance::run_maintenance(
             &self.daemon,
             &VerifyConfig::default(),
             at(11, 0),

@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use akort_client::StoreSnapshot;
-use akort_daemon::v1;
+use akort_proto::v1;
 
 use super::host::{id, transcript};
 

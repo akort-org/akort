@@ -2316,7 +2316,10 @@ pub(super) mod dispatch_tests {
             .host(move |tx| {
                 crate::storage::set_meta(
                     tx.sql,
-                    &format!("{}lead", crate::harness::ROLE_CONFIG_META_PREFIX),
+                    &format!(
+                        "{}lead",
+                        akort_daemon_mission::harness::ROLE_CONFIG_META_PREFIX
+                    ),
                     &narrowed,
                 )
                 .map_err(|_| crate::error::issue(v1::IssueCode::Unsupported))?;
@@ -2897,7 +2900,10 @@ pub(super) mod dispatch_tests {
             .host(|tx| {
                 crate::storage::set_meta(
                     tx.sql,
-                    &format!("{}auditor", crate::harness::ROLE_CONFIG_META_PREFIX),
+                    &format!(
+                        "{}auditor",
+                        akort_daemon_mission::harness::ROLE_CONFIG_META_PREFIX
+                    ),
                     "{}",
                 )
                 .map_err(|_| crate::error::issue(v1::IssueCode::Unsupported))?;
@@ -2981,7 +2987,10 @@ pub(super) mod dispatch_tests {
             .host(move |tx| {
                 crate::storage::set_meta(
                     tx.sql,
-                    &format!("{}auditor", crate::harness::ROLE_CONFIG_META_PREFIX),
+                    &format!(
+                        "{}auditor",
+                        akort_daemon_mission::harness::ROLE_CONFIG_META_PREFIX
+                    ),
                     &narrowed,
                 )
                 .map_err(|_| crate::error::issue(v1::IssueCode::Unsupported))?;
@@ -3192,7 +3201,7 @@ pub(super) mod dispatch_tests {
 
     #[tokio::test]
     async fn read_transcript_validates_bounds_before_authorizing_the_read() {
-        use crate::authz::cross_read::MIN_TRANSCRIPT_READ_TOKENS;
+        use akort_daemon_authz::authz::cross_read::MIN_TRANSCRIPT_READ_TOKENS;
         use akort_proto::{MAX_TRANSCRIPT_READ_ITEMS, MAX_TRANSCRIPT_READ_TOKENS};
         let (daemon, dir) = open_daemon("read-transcript");
         let lead = Actor::agent(

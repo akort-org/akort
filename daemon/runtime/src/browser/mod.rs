@@ -8,6 +8,19 @@ mod redact;
 use std::collections::HashSet;
 use std::path::Path;
 
+use akort_daemon_authz::authz::ActorKind;
+use akort_daemon_authz::mcp::catalog::{Access, McpTool};
+use akort_daemon_kernel::ipc::BridgeTokenRecord;
+use akort_daemon_mission::mission::blockers::{Notice, close_request};
+use akort_daemon_mission::mission::{
+    BROWSER_NO_TAB_ATTACHED_CATEGORY as NO_TAB_ATTACHED_CATEGORY,
+    BROWSER_POPUP_GRANT_PREFIX as POPUP_GRANT_PREFIX,
+    BROWSER_TAB_GROUP_ATTACHMENT as TAB_GROUP_ATTACHMENT,
+    BROWSER_USER_ATTACHED_ACTOR as USER_ATTACHED_ACTOR,
+    BROWSER_USER_ATTACHED_ATTACHMENT as USER_ATTACHED_ATTACHMENT,
+    BROWSER_USER_ATTACHED_MISSION as USER_ATTACHED_MISSION, browser_popup_grant_binding_id,
+    browser_popup_grant_key, browser_popup_tab_action_id, claimed_popup_binding_ids,
+};
 use akort_proto::v1;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Map, Value};
@@ -27,21 +40,8 @@ pub use redact::REDACTED_VALUE;
 use crate::action_prompt::{
     ActionPromptSpec, emit_or_reuse_action_prompt, is_denied_for_dedup_keys,
 };
-use crate::authz::ActorKind;
 use crate::daemon::{Actor, AkortDaemon};
 use crate::error::{DaemonError, Rejection, conflict_with, invalid, issue, not_found};
-use crate::ipc::BridgeTokenRecord;
-use crate::mcp::catalog::{Access, McpTool};
-use crate::mission::blockers::{Notice, close_request};
-use crate::mission::{
-    BROWSER_NO_TAB_ATTACHED_CATEGORY as NO_TAB_ATTACHED_CATEGORY,
-    BROWSER_POPUP_GRANT_PREFIX as POPUP_GRANT_PREFIX,
-    BROWSER_TAB_GROUP_ATTACHMENT as TAB_GROUP_ATTACHMENT,
-    BROWSER_USER_ATTACHED_ACTOR as USER_ATTACHED_ACTOR,
-    BROWSER_USER_ATTACHED_ATTACHMENT as USER_ATTACHED_ATTACHMENT,
-    BROWSER_USER_ATTACHED_MISSION as USER_ATTACHED_MISSION, browser_popup_grant_binding_id,
-    browser_popup_grant_key, browser_popup_tab_action_id, claimed_popup_binding_ids,
-};
 use crate::storage::{Accepted, Decision, Tx};
 use v1::IssueCode;
 
@@ -1016,17 +1016,17 @@ pub(crate) fn live_bridge_record(
     token_id: &str,
     now_ms: i64,
 ) -> Result<BridgeTokenRecord, Status> {
-    let record = crate::ipc::lookup_bridge_token(sql, token_id)
+    let record = akort_daemon_kernel::ipc::lookup_bridge_token(sql, token_id)
         .map_err(|_| Status::internal("bridge token lookup failed"))?
         .ok_or_else(|| Status::unauthenticated("unknown bridge token"))?;
-    crate::authz::check_bridge_token_live(&record, now_ms)?;
+    akort_daemon_authz::authz::check_bridge_token_live(&record, now_ms)?;
     Ok(record)
 }
 
 /// Role policy at the service boundary, so gRPC and MCP agents get the same `akort.browser` access.
 fn authorize_role(sql: &Connection, role_key: &str, tool: v1::BrowserTool) -> Result<(), Status> {
-    let access = crate::authz::effective_role_class(sql, role_key)
-        .and_then(|role| crate::mcp::catalog::tool_access(role, McpTool::Browser));
+    let access = akort_daemon_authz::authz::effective_role_class(sql, role_key)
+        .and_then(|role| akort_daemon_authz::mcp::catalog::tool_access(role, McpTool::Browser));
     match access {
         None => Err(Status::permission_denied(
             "role cannot invoke browser tools",
@@ -1577,10 +1577,11 @@ fn request_origin_approval(
             )
         });
     if live {
-        crate::mission::set_agent_state(tx, source_id, v1::AgentState::NeedsYou)?;
+        akort_daemon_mission::mission::set_agent_state(tx, source_id, v1::AgentState::NeedsYou)?;
     }
-    if let Some(mission_id) = crate::mission::mission_of_agent(tx.state(), source_id) {
-        crate::mission::refresh_mission(tx, &mission_id);
+    if let Some(mission_id) = akort_daemon_mission::mission::mission_of_agent(tx.state(), source_id)
+    {
+        akort_daemon_mission::mission::refresh_mission(tx, &mission_id);
     }
     Ok(reference)
 }
@@ -2458,7 +2459,7 @@ mod tests {
             "read_network_requests"
         );
         let mutating: Vec<_> = MUTATING_TOOLS.iter().map(|t| tool_wire_name(*t)).collect();
-        for name in crate::mcp::catalog::BROWSER_READ_ONLY_TOOLS {
+        for name in akort_daemon_authz::mcp::catalog::BROWSER_READ_ONLY_TOOLS {
             assert!(!mutating.contains(&name.to_owned()), "{name}");
         }
     }

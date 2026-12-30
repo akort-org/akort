@@ -1,10 +1,10 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use akort_daemon_authz::authz::ReadScope;
 use akort_proto::v1;
 use tonic::{Code, Status};
 
-use crate::authz::ReadScope;
 use crate::daemon::{Actor, AkortDaemon, DaemonConfig};
 use crate::fixture::ids;
 

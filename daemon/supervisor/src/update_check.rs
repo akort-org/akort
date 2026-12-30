@@ -1,11 +1,13 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use akort_daemon_updater::updater::control::{
+    AutoCheckMark, should_run_auto_check, wait_for_shutdown,
+};
 use akort_proto::v1;
 
 use crate::daemon::{Actor, AkortDaemon};
 use crate::error::DaemonError;
-use crate::updater::control::{AutoCheckMark, should_run_auto_check, wait_for_shutdown};
 
 /// Submits one owner `CheckForUpdate` when [`should_run_auto_check`] says it is due; `None` when skipped.
 pub async fn run_auto_check_once(

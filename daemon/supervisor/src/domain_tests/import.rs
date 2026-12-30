@@ -1,12 +1,12 @@
 use std::path::Path;
 
+use akort_daemon_mission::harness::workspace::DIR_BINDING_KIND;
+use akort_daemon_workspace::docs::{REPO_BINDING_KIND, bind_repo, bound_root};
 use akort_proto::v1;
 use akort_proto::v1::IssueCode;
 
 use crate::clock::ts;
 use crate::daemon::{Actor, AkortDaemon, Command, DaemonConfig};
-use crate::docs::{REPO_BINDING_KIND, bind_repo, bound_root};
-use crate::harness::workspace::DIR_BINDING_KIND;
 use crate::import::test_support::{
     IMPORT_PREFERENCES_META_KEY, IMPORTED_WORKSPACE_KIND, MCP_SERVERS, MISSIONS, PROJECTS,
     UNSCRUBBED_MIGRATION_REDACTED,

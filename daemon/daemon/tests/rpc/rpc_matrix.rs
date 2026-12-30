@@ -11,11 +11,12 @@ use std::time::Duration;
 use crate::common;
 use akort_client::v1;
 use akort_client::{GrpcAuth, GrpcTransport};
-use akort_daemon::fixture::ids;
-use akort_daemon::mcp::{McpTokenAuthority, MintTokenSpec};
-use akort_daemon::plan_engine::verify::{MANIFEST_MEDIA_TYPE, VerifyConfig};
-use akort_daemon::routing::accounts::{self, LocalLoginCommand, LocalLoginConfig};
-use akort_daemon::{AkortDaemon, DaemonConfig};
+use akort_daemon_kernel::login_files::LocalLoginCommand;
+use akort_daemon_mcp::mcp::{McpTokenAuthority, MintTokenSpec};
+use akort_daemon_plan_engine::plan_engine::verify::{MANIFEST_MEDIA_TYPE, VerifyConfig};
+use akort_daemon_routing::routing::accounts::{self, LocalLoginConfig};
+use akort_daemon_runtime::daemon::{AkortDaemon, DaemonConfig};
+use akort_daemon_runtime::fixture::ids;
 use akort_rpc::v1::artifact_service_client::ArtifactServiceClient;
 use akort_rpc::v1::browser_service_client::BrowserServiceClient;
 use akort_rpc::v1::desktop_service_client::DesktopServiceClient;
@@ -59,16 +60,16 @@ impl tonic::service::Interceptor for Caller {
         let metadata = request.metadata_mut();
         if let Some(actor) = &self.actor {
             metadata.insert(
-                akort_daemon::server::ACTOR_HEADER,
+                akort_daemon_runtime::server::ACTOR_HEADER,
                 actor.parse().expect("actor header"),
             );
         }
         metadata.insert(
-            akort_daemon::server::DEVICE_HEADER,
+            akort_daemon_runtime::server::DEVICE_HEADER,
             self.device.parse().expect("device header"),
         );
         metadata.insert(
-            akort_daemon::server::CREDENTIAL_HEADER,
+            akort_daemon_runtime::server::CREDENTIAL_HEADER,
             self.credential.parse().expect("credential header"),
         );
         Ok(request)
@@ -158,7 +159,7 @@ impl Agent {
         Self {
             caller: Caller {
                 actor: Some(agent_id.into()),
-                device: akort_daemon::authz::agent_device_id(agent_id),
+                device: akort_daemon_kernel::identity::agent_device_id(agent_id),
                 credential: minted.bearer.to_string(),
             },
         }
@@ -179,7 +180,7 @@ struct Live {
     channel: Channel,
     endpoint: String,
     stop: tokio::sync::oneshot::Sender<()>,
-    server: tokio::task::JoinHandle<Result<(), akort_daemon::DaemonError>>,
+    server: tokio::task::JoinHandle<Result<(), akort_daemon_kernel::error::DaemonError>>,
 }
 
 impl Live {
@@ -189,7 +190,7 @@ impl Live {
             .expect("bind");
         let endpoint = format!("http://{}", listener.local_addr().expect("addr"));
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-        let server = tokio::spawn(akort_daemon::serve_with_shutdown(
+        let server = tokio::spawn(akort_daemon_runtime::server::serve_with_shutdown(
             listener,
             daemon.clone(),
             async {
@@ -957,7 +958,7 @@ async fn fetch_artifact_streams_from_the_configured_manifest_root_to_mission_age
         .expect("write manifest");
     let mut config = DaemonConfig::new(dir.path())
         .with_clock(clock())
-        .with_account_providers(akort_daemon::harness::providers::account_port())
+        .with_account_providers(akort_daemon_harness::test_support::account_port())
         .with_atlas_seed();
     config.verify = VerifyConfig {
         manifest_root: Some(manifest_root.path().to_path_buf()),
@@ -1193,7 +1194,7 @@ async fn a_login_scan_reads_no_file_for_a_device_or_an_agent() {
     .expect("planted login");
     let config = DaemonConfig::new(dir.path())
         .with_clock(clock())
-        .with_account_providers(akort_daemon::harness::providers::account_port())
+        .with_account_providers(akort_daemon_harness::test_support::account_port())
         .with_user_home(Some(user.path().to_path_buf()))
         .with_atlas_seed();
     let live = Live::start(AkortDaemon::open(config).expect("open daemon")).await;
@@ -1648,7 +1649,7 @@ async fn host_sql(daemon: &AkortDaemon, sql: &'static str) {
         .host(move |tx| {
             tx.sql()
                 .execute_batch(sql)
-                .map_err(|_| akort_daemon::error::invalid())
+                .map_err(|_| akort_daemon_kernel::error::invalid())
         })
         .await
         .expect("host")
@@ -1742,7 +1743,8 @@ async fn upload_artifact_round_trips_through_fetch_and_refuses_bad_input() {
             what,
         );
     }
-    let oversized = vec![0u8; akort_daemon::artifacts::MAX_FETCH_ARTIFACT_BYTES as usize + 1];
+    let oversized =
+        vec![0u8; akort_daemon_workspace::artifacts::MAX_FETCH_ARTIFACT_BYTES as usize + 1];
     assert_code(
         live.daemon
             .upload_artifact(
@@ -1802,7 +1804,7 @@ async fn stage_body(live: &Live, text: &str) -> v1::Ref {
                 batch_id: rid(),
                 purpose: Some(v1::StagePurpose::MessageBody as i32),
                 ordinal: 0,
-                digest: akort_daemon::staging::digest(text.as_bytes()),
+                digest: akort_daemon_kernel::staging::digest(text.as_bytes()),
                 chunk: text.as_bytes().to_vec(),
                 final_chunk: true,
             },
@@ -1935,13 +1937,15 @@ async fn send_with_attachments_populates_agent_outbox_payload_and_keeps_transcri
         let bytes: Vec<u8> = query_one(
             daemon,
             "SELECT payload FROM outbox WHERE kind = ?1 AND target_id = ?2 ORDER BY created_cursor DESC LIMIT 1",
-            rusqlite::params![akort_daemon::mission::OUTBOX_KIND_SEND, ids::AGENT_COORDINATOR],
+            rusqlite::params![akort_daemon_kernel::outbox::OUTBOX_KIND_SEND, ids::AGENT_COORDINATOR],
         )
         .expect("enqueued send outbox row");
-        match serde_json::from_slice::<akort_daemon::mission::AgentOutboxPayload>(&bytes)
+        match serde_json::from_slice::<akort_daemon_mission::mission::AgentOutboxPayload>(&bytes)
             .expect("decode AgentOutboxPayload")
         {
-            akort_daemon::mission::AgentOutboxPayload::Send { payload_text, .. } => payload_text,
+            akort_daemon_mission::mission::AgentOutboxPayload::Send { payload_text, .. } => {
+                payload_text
+            }
             other => panic!("expected AgentOutboxPayload::Send, got {other:?}"),
         }
     };
@@ -2038,7 +2042,7 @@ async fn send_with_attachments_populates_agent_outbox_payload_and_keeps_transcri
     assert_eq!(latest_send_payload(&live.daemon), plain_text);
 
     // 4. Direct helper check for ASCII control chars/newlines in attachment metadata.
-    let sanitized = akort_daemon::mission::format_send_payload_with_attachments(
+    let sanitized = akort_daemon_mission::mission::format_send_payload_with_attachments(
         "Review this",
         &[v1::Attachment {
             id: "art-ctrl".into(),
@@ -2600,7 +2604,7 @@ async fn agent_stage_body(live: &Live, agent: &Agent, text: &str) -> v1::Ref {
             batch_id: rid(),
             purpose: Some(v1::StagePurpose::MessageBody as i32),
             ordinal: 0,
-            digest: akort_daemon::staging::digest(text.as_bytes()),
+            digest: akort_daemon_kernel::staging::digest(text.as_bytes()),
             chunk: text.as_bytes().to_vec(),
             final_chunk: true,
         })
@@ -3106,7 +3110,7 @@ async fn project_service_rpcs_enforce_owner_phone_and_agent_authz() {
 
     // No caller names a folder binding, and a stored one that was never admitted serves no bytes.
     let unadmitted_dir = TestDir::new("rpc-matrix-unadmitted-fav");
-    let unadmitted_path = akort_daemon::import::strip_windows_verbatim(
+    let unadmitted_path = akort_daemon_kernel::fsutil::strip_windows_verbatim(
         &std::fs::canonicalize(unadmitted_dir.path()).unwrap(),
     );
     std::fs::write(unadmitted_path.join("favicon.svg"), b"<svg>secret</svg>").unwrap();

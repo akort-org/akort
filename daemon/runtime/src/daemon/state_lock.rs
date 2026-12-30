@@ -6,7 +6,7 @@ use crate::file_lock::HeldFileLock;
 use crate::process;
 
 pub(super) fn acquire_state_lock(state_dir: &Path) -> Result<HeldFileLock, DaemonError> {
-    let mut file = crate::ipc::open_private_lock_file(state_dir, LOCK_FILE)?;
+    let mut file = akort_daemon_kernel::ipc::open_private_lock_file(state_dir, LOCK_FILE)?;
     // A holder killed before it could unlock leaves the lock to any child it forked until that child execs.
     let deadline = std::time::Instant::now() + STATE_LOCK_WAIT;
     let mut backoff = std::time::Duration::from_millis(5);
@@ -34,12 +34,14 @@ pub(super) fn acquire_state_lock(state_dir: &Path) -> Result<HeldFileLock, Daemo
 
 /// Holds `akortd.lock` for `akortd --update-preflight`, so a preflight never shares the state directory with a daemon or a recovery.
 pub fn acquire_preflight_state_lock(state_dir: &Path) -> Result<HeldFileLock, DaemonError> {
-    crate::updater::activate::acquire_daemon_state_lock(state_dir)
+    akort_daemon_updater::updater::activate::acquire_daemon_state_lock(state_dir)
 }
 
 /// Refuses an open while an activation holds the update lock or an interrupted one still awaits rollback.
 fn check_update_admits_open(state_dir: &Path) -> Result<(), DaemonError> {
-    use crate::updater::activate::{UpdateLaunchAction, check_update_lock_for_launch};
+    use akort_daemon_updater::updater::activate::{
+        UpdateLaunchAction, check_update_lock_for_launch,
+    };
     match check_update_lock_for_launch(state_dir)? {
         UpdateLaunchAction::NormalBoot | UpdateLaunchAction::RecoverForward(_) => Ok(()),
         UpdateLaunchAction::RecoverRollback(_) => Err(DaemonError::Invalid(

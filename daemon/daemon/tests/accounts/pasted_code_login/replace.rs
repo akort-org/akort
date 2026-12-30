@@ -3,9 +3,9 @@
 
 use std::path::Path;
 
-use akort_daemon::routing::accounts::LocalLoginOutcome;
-use akort_daemon::v1::AccountLoginState as S;
-use akort_daemon::{Actor, v1};
+use akort_daemon_kernel::identity::Actor;
+use akort_daemon_routing::routing::accounts::LocalLoginOutcome;
+use akort_proto::v1::{self, AccountLoginState as S};
 
 use super::host::{ALREADY_ENDED, CODE, Host, LIMIT, Launched, SIGNS_IN};
 use super::{ME, early, refused};

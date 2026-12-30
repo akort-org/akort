@@ -1,4 +1,4 @@
-use akort_daemon::ipc;
+use akort_daemon_kernel::ipc;
 
 #[test]
 fn windows_pipe_name_and_sddl_bind_only_well_formed_sids() {
@@ -104,14 +104,20 @@ mod unix {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use akort_daemon::fixture::ids;
-    use akort_daemon::mcp::tools::list_configured_tools_for_actor;
-    use akort_daemon::mcp::{
-        ExternalMcpPool, McpError, McpGateway, McpTokenAuthority, bind_mcp_uds,
-        dispatch_builtin_tool, serve_mcp_uds_with_shutdown,
+    use akort_daemon_authz::authz;
+    use akort_daemon_authz::mcp_error::McpError;
+    use akort_daemon_kernel::error::DaemonError;
+    use akort_daemon_kernel::identity::Actor;
+    use akort_daemon_kernel::ipc;
+    use akort_daemon_mcp::mcp::tools::list_configured_tools_for_actor;
+    use akort_daemon_mcp::mcp::{
+        ExternalMcpPool, McpGateway, McpTokenAuthority, bind_mcp_uds, dispatch_builtin_tool,
+        serve_mcp_uds_with_shutdown,
     };
-    use akort_daemon::server::{ACTOR_HEADER, CREDENTIAL_HEADER, DEVICE_HEADER};
-    use akort_daemon::{Actor, AkortDaemon, DaemonConfig, DaemonError, authz, ipc, v1};
+    use akort_daemon_runtime::daemon::{AkortDaemon, DaemonConfig};
+    use akort_daemon_runtime::fixture::ids;
+    use akort_daemon_runtime::server::{ACTOR_HEADER, CREDENTIAL_HEADER, DEVICE_HEADER};
+    use akort_proto::v1;
     use bytes::Bytes;
     use http_body_util::{BodyExt, Full};
     use hyper_util::rt::TokioIo;
@@ -313,8 +319,8 @@ mod unix {
                     .with_atlas_seed(),
             )
             .expect("open daemon");
-            let socket = dir.path().join(akort_daemon::daemon::UNIX_SOCKET_FILE);
-            let listener = akort_daemon::server::bind_uds(&socket)
+            let socket = dir.path().join(akort_daemon_kernel::ipc::UNIX_SOCKET_FILE);
+            let listener = akort_daemon_kernel::ipc::bind_uds(&socket)
                 .await
                 .expect("bind uds");
             let tcp_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -324,14 +330,16 @@ mod unix {
             let (uds_stop, uds_stopped) = oneshot::channel::<()>();
             let (tcp_stop, tcp_stopped) = oneshot::channel::<()>();
             let servers = vec![
-                tokio::spawn(akort_daemon::server::serve_unix_listener_with_shutdown(
-                    listener,
-                    daemon.clone(),
-                    async move {
-                        let _ = uds_stopped.await;
-                    },
-                )),
-                tokio::spawn(akort_daemon::serve_with_shutdown(
+                tokio::spawn(
+                    akort_daemon_runtime::server::serve_unix_listener_with_shutdown(
+                        listener,
+                        daemon.clone(),
+                        async move {
+                            let _ = uds_stopped.await;
+                        },
+                    ),
+                ),
+                tokio::spawn(akort_daemon_runtime::server::serve_with_shutdown(
                     tcp_listener,
                     daemon.clone(),
                     async move {
@@ -373,7 +381,7 @@ mod unix {
                              VALUES ('tok-ipc-w1', ?1, 'implementer', ?2, 1, 1, ?3, 0)",
                             rusqlite::params![AGENT_ID, ids::MISSION_LIVE, digest],
                         )
-                        .map_err(|_| akort_daemon::error::issue(v1::IssueCode::Unsupported))?;
+                        .map_err(|_| akort_daemon_kernel::error::issue(v1::IssueCode::Unsupported))?;
                     Ok(())
                 })
                 .await
@@ -564,7 +572,9 @@ mod unix {
             );
         }
 
-        let token = dir.path().join(akort_daemon::daemon::SESSION_TOKEN_FILE);
+        let token = dir
+            .path()
+            .join(akort_daemon_kernel::ipc::SESSION_TOKEN_FILE);
         assert!(
             std::fs::symlink_metadata(&socket)
                 .expect("socket metadata")
@@ -1108,7 +1118,7 @@ mod unix {
             .await,
             Err(McpError::PermissionDenied(_))
         ));
-        let mcp_socket = rig.state_dir().join(akort_daemon::mcp::MCP_SOCKET_FILE);
+        let mcp_socket = rig.state_dir().join(akort_daemon_mcp::mcp::MCP_SOCKET_FILE);
         let gateway = McpGateway::new(
             rig.daemon.clone(),
             McpTokenAuthority::new().expect("mcp authority"),

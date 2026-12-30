@@ -16,21 +16,25 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
-use akort_daemon::daemon::Actor;
-use akort_daemon::mesh::DaemonCore;
-use akort_daemon::mesh::bundle::EditFence;
-use akort_daemon::mesh::clock::FakeBootClock;
-use akort_daemon::mesh::dispatch::{
+use akort_daemon_kernel::Io;
+use akort_daemon_kernel::error::DaemonError;
+use akort_daemon_kernel::identity::Actor;
+use akort_daemon_kernel::mesh::clock::FakeBootClock;
+use akort_daemon_kernel::mesh::{self, PeerPin};
+use akort_daemon_lanes::mesh::bundle::EditFence;
+use akort_daemon_lanes::mesh::lane_process::{self, CgroupRoot, RunLimits};
+use akort_daemon_mesh::dispatch::{
     self, BundleChunkStream, Dispatcher, DispatcherConfig, MeshLanesConfig, MeshOriginLink,
     OriginLink,
 };
-use akort_daemon::mesh::lane_process::{self, CgroupRoot, RunLimits};
-use akort_daemon::mesh::peer_lane::{
+use akort_daemon_mesh::peer_lane::{
     AcceptPolicy, ContainedAgentRunner, LaneCommand, MeshPeerLink, PeerLanes, PeerLink,
     ReturnUpload,
 };
-use akort_daemon::mesh::{self, PeerPin, host_keys, transport};
-use akort_daemon::{AkortDaemon, DaemonConfig, DaemonError, Io, v1};
+use akort_daemon_mesh::{DaemonCore, host_keys};
+use akort_daemon_runtime::daemon::{AkortDaemon, DaemonConfig};
+use akort_daemon_runtime::mesh_rpc;
+use akort_proto::v1;
 use parking_lot::Mutex;
 use tokio::net::TcpListener;
 use tokio::sync::{oneshot, watch};
@@ -416,7 +420,7 @@ impl Node {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("addr");
         let (stop, stopped) = oneshot::channel::<()>();
-        tokio::spawn(transport::serve_tls_listener_with_shutdown(
+        tokio::spawn(mesh_rpc::serve::serve_tls_listener_with_shutdown(
             daemon.clone(),
             listener,
             async move {
@@ -767,7 +771,7 @@ impl Gate {
                         rusqlite::params![B, expires_at_ms],
                     )
                     .map(drop)
-                    .map_err(|_| akort_daemon::error::issue(v1::IssueCode::InvalidArgument))
+                    .map_err(|_| akort_daemon_kernel::error::issue(v1::IssueCode::InvalidArgument))
             })
             .await
             .expect("host")

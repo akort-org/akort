@@ -1,5 +1,7 @@
 //! Every event that can end a reason to wait starts what waited, exactly once.
 
+use akort_daemon_mission::mission::{fail_dispatched, settle_dispatched, waves};
+
 use super::held_route::{choose_route, set_paused};
 use super::parked_switch::park_gated_route_switch;
 use super::queued_work::{claim, owner_meta, queue, target_of};
@@ -10,7 +12,6 @@ use super::start_gate::{
 };
 use super::*;
 use crate::daemon::Actor;
-use crate::mission::{fail_dispatched, settle_dispatched, waves};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Event {
@@ -75,7 +76,7 @@ async fn repair(daemon: &AkortDaemon, account: &str, status: v1::AccountLifecycl
 
 async fn member_ends(daemon: &AkortDaemon, state: AgentState) {
     host(daemon, move |tx| {
-        crate::mission::set_agent_state(tx, MEMBER, state).map(drop)
+        akort_daemon_mission::mission::set_agent_state(tx, MEMBER, state).map(drop)
     })
     .await;
 }

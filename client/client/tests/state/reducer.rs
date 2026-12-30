@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use prost::Message;
 
-use akort_client::mesh::{ChannelBinding, DeviceKeys};
+use akort_client::identity::{ChannelBinding, DeviceKeys};
 use akort_client::v1::client_frame::Frame as Out;
 use akort_client::v1::server_frame::Frame as In;
 use akort_client::{

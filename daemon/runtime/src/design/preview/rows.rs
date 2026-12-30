@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
+use akort_daemon_authz::authz::ActorKind;
 use akort_proto::v1;
 use tonic::Status;
 
 use super::cache::digest_fields;
 use super::scope::PreviewScope;
 use super::work::StoredBlob;
-use crate::authz::ActorKind;
 use crate::daemon::{Actor, AkortDaemon};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

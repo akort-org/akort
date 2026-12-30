@@ -12,22 +12,26 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use akort_daemon::clock::ManualClock;
-use akort_daemon::mesh::clock::FakeBootClock;
-use akort_daemon::mesh::failpoint::Point;
-use akort_daemon::mesh::host_keys::{self, HostKeys, LeafPhase, TLS_SERVER_NAME};
-use akort_daemon::mesh::pairing::{self, CHANNEL_BINDING_REQUIRED, OfferState};
-use akort_daemon::mesh::read_auth::{self, GatewayRead, GatewayReadRequest, ReadRequest};
-use akort_daemon::mesh::{
+use akort_daemon_kernel::clock::ManualClock;
+use akort_daemon_kernel::error::DaemonError;
+use akort_daemon_kernel::identity::{Actor, PeerTransport};
+use akort_daemon_kernel::mesh::clock::FakeBootClock;
+use akort_daemon_kernel::mesh::failpoint::Point;
+use akort_daemon_kernel::mesh::{
     self, ChannelBinding, ConnCtx, DeviceGrant, Locality, PeerPin, Scope, ScopeSet, Transport,
-    peer_router, transport,
 };
-use akort_daemon::server::{AkortService, CREDENTIAL_HEADER, DEVICE_HEADER};
-use akort_daemon::{Actor, AkortDaemon, DaemonConfig, DaemonError, PeerTransport, v1};
+use akort_daemon_mesh::host_keys::{self, HostKeys, LeafPhase, TLS_SERVER_NAME};
+use akort_daemon_mesh::pairing::{self, CHANNEL_BINDING_REQUIRED, OfferState};
+use akort_daemon_mesh::read_auth::{self, GatewayRead, GatewayReadRequest, ReadRequest};
+use akort_daemon_mesh::{credentials, peer_router, transport};
+use akort_daemon_runtime::daemon::{AkortDaemon, DaemonConfig};
+use akort_daemon_runtime::mesh_rpc;
+use akort_daemon_runtime::server::{AkortService, CREDENTIAL_HEADER, DEVICE_HEADER};
 use akort_mesh::canon::{self, JoinerKind};
 use akort_mesh::noise::{self, StaticKeypair};
 use akort_mesh::pake::{self, PakeError, PakeKeys, Role, Spake2};
 use akort_mesh::tls::{self, ClockMs, LeafIdentity, RotationPolicy, SpkiPolicy};
+use akort_proto::v1;
 use akort_rpc::v1::environment_service_client::EnvironmentServiceClient;
 use akort_rpc::v1::event_stream_service_client::EventStreamServiceClient;
 use akort_rpc::v1::mission_service_client::MissionServiceClient;
@@ -157,7 +161,7 @@ async fn serve(daemon: &Arc<AkortDaemon>) -> (SocketAddr, oneshot::Sender<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("addr");
     let (stop, stopped) = oneshot::channel::<()>();
-    tokio::spawn(transport::serve_tls_listener_with_shutdown(
+    tokio::spawn(mesh_rpc::serve::serve_tls_listener_with_shutdown(
         daemon.clone(),
         listener,
         async move {
@@ -795,7 +799,7 @@ async fn pairing_over_uds_loopback_in_process_or_plaintext_is_refused_with_chann
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let plain = listener.local_addr().expect("addr");
     let (stop, stopped) = oneshot::channel::<()>();
-    tokio::spawn(akort_daemon::serve_with_shutdown(
+    tokio::spawn(akort_daemon_runtime::server::serve_with_shutdown(
         listener,
         b.daemon.clone(),
         async move {
@@ -1345,7 +1349,7 @@ async fn mode3_plaintext_is_refused() {
         ));
         assert!(b.daemon.check_plaintext_listener(addr).is_err(), "{addr}");
     }
-    let served = transport::serve(
+    let served = mesh_rpc::serve::serve(
         b.daemon.clone(),
         transport::ListenerConfig {
             addr: "0.0.0.0:0".parse().expect("addr"),
@@ -1590,7 +1594,7 @@ async fn a_duplicate_peer_message_returns_the_original_ref_and_a_different_paylo
 async fn owner_changed(a: &Node, b: &Node) -> v1::PeerPayload {
     b.daemon
         .mesh()
-        .install_credentials(Arc::new(mesh::credentials::LeaseStore::new(None)))
+        .install_credentials(Arc::new(credentials::LeaseStore::new(None)))
         .ok();
     b.daemon
         .host(|tx| {
@@ -1804,8 +1808,8 @@ fn archive_envelope_at(
         canonical_command_sha256: canon::sha256(&payload).to_vec(),
         device_ed25519_sig: Vec::new(),
         command_payload: payload,
-        method: mesh::forward::method_path(
-            <v1::ArchiveMissionRequest as akort_daemon::Command>::METHOD,
+        method: mesh_rpc::forward::method_path(
+            <v1::ArchiveMissionRequest as akort_daemon_runtime::daemon::Command>::METHOD,
         )
         .expect("forwardable")
         .into(),
@@ -1894,10 +1898,11 @@ async fn forwarded_commands_are_checked_at_the_gateway_and_re_proved_at_the_dest
 
     // Method or digest mismatch.
     let mut wrong_method = good.clone();
-    wrong_method.method =
-        mesh::forward::method_path(<v1::SendRequest as akort_daemon::Command>::METHOD)
-            .expect("forwardable")
-            .into();
+    wrong_method.method = mesh_rpc::forward::method_path(
+        <v1::SendRequest as akort_daemon_runtime::daemon::Command>::METHOD,
+    )
+    .expect("forwardable")
+    .into();
     let wrong_method = sign_envelope(wrong_method, &m.phone.key);
     let mut wrong_digest =
         archive_envelope(&m.phone, ENV_B, &target, &common::rid(), true, expires);
@@ -1936,12 +1941,13 @@ async fn forwarded_commands_are_checked_at_the_gateway_and_re_proved_at_the_dest
 
 /// A running atlas agent with a fresh pin, as the MCP gateway tests set one up.
 async fn ensure_agent(daemon: &AkortDaemon, agent_id: &str, role: &str) -> u64 {
-    use akort_daemon::fixture::ids;
+    use akort_daemon_runtime::fixture::ids;
     let (agent_id, role) = (agent_id.to_owned(), role.to_owned());
     daemon
         .host(move |tx| {
             tx.remove::<v1::Pin>(&agent_id);
-            let generation = akort_daemon::mcp::auth::next_pin_generation(tx, &agent_id, 1)?;
+            let generation =
+                akort_daemon_authz::agent_tokens::next_pin_generation(tx, &agent_id, 1)?;
             tx.put(v1::Pin {
                 r#ref: Some(tx.make_ref("pins", &agent_id, generation)),
                 agent_id: agent_id.clone(),
@@ -1959,7 +1965,7 @@ async fn ensure_agent(daemon: &AkortDaemon, agent_id: &str, role: &str) -> u64 {
             };
             tx.internal().agents.insert(
                 agent_id.clone(),
-                akort_daemon::state::AgentMeta {
+                akort_daemon_kernel::state::AgentMeta {
                     mission_id: ids::MISSION_LIVE.to_owned(),
                     turn_id: format!("turn-{agent_id}"),
                     ..Default::default()
@@ -1986,7 +1992,7 @@ fn uds_request<T>(body: T, device: &str, credential: &str) -> Request<T> {
 
 #[tokio::test]
 async fn local_agent_and_legacy_device_authz_is_unchanged() {
-    use akort_daemon::fixture::ids;
+    use akort_daemon_runtime::fixture::ids;
     use akort_rpc::v1::mission_service_server::MissionService;
     use akort_rpc::v1::peer_mesh_service_server::PeerMeshService;
     let dir = TestDir::new("t11-legacy");
@@ -2052,10 +2058,10 @@ async fn local_agent_and_legacy_device_authz_is_unchanged() {
     assert_eq!(forward.code(), Code::PermissionDenied, "{forward}");
 
     // A local agent: its bearer still authenticates and reads as before.
-    let gateway = akort_daemon::mcp::McpGateway::new(
+    let gateway = akort_daemon_mcp::mcp::McpGateway::new(
         daemon.clone(),
-        akort_daemon::mcp::McpTokenAuthority::new().expect("authority"),
-        akort_daemon::mcp::ExternalMcpPool::new(),
+        akort_daemon_mcp::mcp::McpTokenAuthority::new().expect("authority"),
+        akort_daemon_mcp::mcp::ExternalMcpPool::new(),
     );
     let agent_id = "agent-t11";
     let pin_generation = ensure_agent(&daemon, agent_id, "implementer").await;
@@ -2071,7 +2077,7 @@ async fn local_agent_and_legacy_device_authz_is_unchanged() {
         .authority()
         .mint_agent_token(
             &daemon,
-            akort_daemon::mcp::MintTokenSpec {
+            akort_daemon_mcp::mcp::MintTokenSpec {
                 agent_id: agent_id.into(),
                 role_key: "implementer".into(),
                 mission_id: ids::MISSION_LIVE.into(),
@@ -2887,14 +2893,14 @@ fn queued_stream(
     exporter: [u8; 32],
 ) -> (
     mpsc::Sender<Result<v1::ClientFrame, Status>>,
-    akort_daemon::stream::Outbound,
+    akort_daemon_runtime::stream::Outbound,
 ) {
     let (tx, rx) = mpsc::channel(4);
     tx.try_send(Ok(v1::ClientFrame {
         frame: Some(v1::client_frame::Frame::Subscribe(request)),
     }))
     .expect("queue");
-    let frames = akort_daemon::stream::sync_events(
+    let frames = akort_daemon_runtime::stream::sync_events(
         b.daemon.clone(),
         Actor::device("owner", device.id.clone()),
         tls_ctx(exporter),

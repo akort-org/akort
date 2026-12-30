@@ -1,9 +1,12 @@
-use akort_daemon::fixture::ids;
-use akort_daemon::mission::{
+use akort_daemon_kernel::Io;
+use akort_daemon_kernel::identity::Actor;
+use akort_daemon_mission::mission::{
     AgentDispatch, AgentOutboxPayload, AgentOutboxReport, AgentRunner, DispatchAck, DispatchError,
     ReconcileOutcome, restart_intent_key,
 };
-use akort_daemon::{Actor, AkortDaemon, Io, v1};
+use akort_daemon_runtime::daemon::AkortDaemon;
+use akort_daemon_runtime::fixture::ids;
+use akort_proto::v1;
 use rusqlite::params;
 
 use super::support::{DEVICE_A, DEVICE_B, PRINCIPAL_SHARED, register_shared_devices};
@@ -103,7 +106,7 @@ async fn deferred_outbox_and_route_switch_settlement_are_device_scoped() {
             ordinal: 0,
             chunk: bytes.clone(),
             final_chunk: true,
-            digest: akort_daemon::staging::digest(&bytes),
+            digest: akort_daemon_kernel::staging::digest(&bytes),
         }
     };
 

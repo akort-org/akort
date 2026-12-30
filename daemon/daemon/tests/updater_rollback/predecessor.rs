@@ -1,6 +1,6 @@
 //! The state database a released predecessor leaves behind, and what a later or older release makes of it.
 
-use akort_daemon::clock::digest_hex;
+use akort_daemon_kernel::clock::digest_hex;
 use prost::Message;
 use rusqlite::types::Value;
 

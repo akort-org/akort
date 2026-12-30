@@ -1,16 +1,16 @@
 use super::*;
 
 use akort_client::v1::event::Change;
-use akort_daemon::Actor;
-use akort_daemon::harness::hibernation::Hibernator;
-use akort_daemon::harness::memory::FakeSampler;
-use akort_daemon::harness::pool::{
-    FakeAdapter, LaunchSpec, RuntimeClass, RuntimeTable, SessionKey,
-};
-use akort_daemon::harness::runner::PoolRunner;
-use akort_daemon::harness::settle::TurnLedger;
-use akort_daemon::harness::workspace::{LaunchSpecSource, WorkspaceError};
-use akort_daemon::mcp::{McpTokenAuthority, MintTokenSpec};
+use akort_daemon_harness::hibernation::Hibernator;
+use akort_daemon_harness::memory::FakeSampler;
+use akort_daemon_harness::runner::PoolRunner;
+use akort_daemon_harness::settle::TurnLedger;
+use akort_daemon_kernel::identity::Actor;
+use akort_daemon_kernel::session::{RuntimeClass, SessionKey};
+use akort_daemon_mcp::mcp::{McpTokenAuthority, MintTokenSpec};
+use akort_daemon_workspace::harness::workspace::{LaunchSpecSource, WorkspaceError};
+use akort_providers::pool::{FakeAdapter, LaunchSpec};
+use akort_providers::registry::RuntimeTable;
 use akort_rpc::v1::event_stream_service_client::EventStreamServiceClient;
 use tokio_stream::StreamExt;
 
@@ -21,7 +21,7 @@ struct TestLaunchSpecs;
 impl LaunchSpecSource for TestLaunchSpecs {
     fn launch_spec(
         &self,
-        _: &akort_daemon::state::DaemonState,
+        _: &akort_daemon_kernel::state::DaemonState,
         _: &SessionKey,
     ) -> Result<LaunchSpec, WorkspaceError> {
         Ok(LaunchSpec::default())
@@ -492,7 +492,7 @@ async fn routable_fresh_schedule_delivers_prompt_through_pool_runner() {
             daemon.clone(),
             Arc::new(FakeSampler::new(10.0)),
             clock,
-            Arc::new(akort_daemon::process::ProcfsHost),
+            Arc::new(akort_daemon_containment::process::ProcfsHost),
         )
         .with_registry(&registry)
         .with_launch_specs(Arc::new(TestLaunchSpecs)),
@@ -562,14 +562,14 @@ async fn start_grpc_server(
     std::net::SocketAddr,
     tonic::transport::Channel,
     tokio::sync::oneshot::Sender<()>,
-    tokio::task::JoinHandle<Result<(), akort_daemon::DaemonError>>,
+    tokio::task::JoinHandle<Result<(), akort_daemon_kernel::error::DaemonError>>,
 ) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind");
     let addr = listener.local_addr().expect("addr");
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-    let server = tokio::spawn(akort_daemon::serve_with_shutdown(
+    let server = tokio::spawn(akort_daemon_runtime::server::serve_with_shutdown(
         listener,
         daemon.clone(),
         async {
@@ -586,7 +586,7 @@ async fn start_grpc_server(
 
 async fn finish_grpc_test(
     stop: tokio::sync::oneshot::Sender<()>,
-    server: tokio::task::JoinHandle<Result<(), akort_daemon::DaemonError>>,
+    server: tokio::task::JoinHandle<Result<(), akort_daemon_kernel::error::DaemonError>>,
     daemon: Arc<AkortDaemon>,
 ) {
     let _ = stop.send(());
@@ -602,7 +602,7 @@ async fn live_grpc_max_size_schedule_and_canonical_weekdays_round_trip() {
         DaemonConfig::new(dir.path())
             .with_clock(clock())
             .with_atlas_seed()
-            .with_account_providers(akort_daemon::harness::providers::account_port())
+            .with_account_providers(akort_daemon_harness::test_support::account_port())
             .with_trusted_local_device(Some(device.clone())),
     )
     .expect("open daemon");
@@ -820,9 +820,9 @@ async fn stop_rx_blocks_due_once_tasks_before_daemon_shutdown() {
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     stop_tx.send(true).expect("signal stop");
 
-    let run = scheduled_tasks::run_due_with_stop;
+    let run = schedule_loop::run_due_with_stop;
     assert_eq!(run(&daemon, clock.now(), &stop_rx).await, 0);
-    let loop_handle = tokio::spawn(scheduled_tasks::run_scheduled_tasks_loop(
+    let loop_handle = tokio::spawn(schedule_loop::run_scheduled_tasks_loop(
         daemon.clone(),
         daemon.schedule_notify(),
         stop_rx.clone(),

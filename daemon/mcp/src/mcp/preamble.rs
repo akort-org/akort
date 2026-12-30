@@ -1,16 +1,16 @@
 use std::collections::BTreeSet;
 
+use akort_daemon_authz::authz::{self, CanonicalRole};
+use akort_daemon_mission::mission::rotation;
 use akort_proto::v1;
 use akort_proto::v1::event::Change;
 use rusqlite::{OptionalExtension, params};
 
-use crate::authz::{self, CanonicalRole};
 use crate::daemon::AkortDaemon;
 pub use crate::docs::hints::{DocHint, DocHintSource, DocKind, NoDocHints};
 use crate::mcp::McpError;
 use crate::mcp::advisories::ADVISORY_MARKER_PREFIX;
 use crate::mcp::catalog::{McpTool, tool_access};
-use crate::mission::rotation;
 use crate::state::{DaemonState, ref_id};
 use crate::storage::{EventPage, LogBounds, LoggedEvent, log_bounds, read_events};
 use crate::stream::EventScope;
@@ -1527,7 +1527,7 @@ impl DeltaPreambleBuilder {
             raw_events.extend(page);
             crate::failpoint_async!(
                 daemon.mesh(),
-                crate::mesh::failpoint::Point::PreambleBetweenEventPages
+                akort_daemon_kernel::mesh::failpoint::Point::PreambleBetweenEventPages
             )?;
         }
 

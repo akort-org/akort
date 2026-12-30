@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use crate::common::*;
-use akort_client::mesh::{ForwardOptions, sign_forwarded_command};
+use akort_client::identity::{ForwardOptions, sign_forwarded_command};
 use akort_client::shadow::atlas::*;
 use akort_client::{
     AkortClient, AkortStore, BackendMode, ClientError, Collection, Command, DeviceSigner, GrpcAuth,

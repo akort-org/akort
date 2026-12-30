@@ -1,12 +1,11 @@
 use crate::common;
-use akort_daemon::fixture::ids;
-use akort_daemon::plan_engine::SettleOutcome;
-use akort_daemon::v1;
-use akort_daemon::v1::IssueCode;
+use akort_daemon_mission::effects::SettleOutcome;
+use akort_daemon_runtime::fixture::ids;
+use akort_proto::v1::{self, IssueCode};
 use common::*;
 use prost::Message;
 
-async fn add_lane(daemon: &akort_daemon::AkortDaemon, id: &str) {
+async fn add_lane(daemon: &akort_daemon_runtime::daemon::AkortDaemon, id: &str) {
     daemon
         .plan_add_node(
             ids::MISSION_LIVE,
@@ -23,7 +22,7 @@ async fn add_lane(daemon: &akort_daemon::AkortDaemon, id: &str) {
         .expect("add node");
 }
 
-async fn mark_done(daemon: &akort_daemon::AkortDaemon, id: &str) {
+async fn mark_done(daemon: &akort_daemon_runtime::daemon::AkortDaemon, id: &str) {
     let receipt = daemon
         .submit(
             &owner(),
@@ -430,7 +429,7 @@ async fn plan_compact_rejects_live_claims_grants_and_leases_then_folds_atomicall
     // History stays readable by range.
     let range = daemon
         .query_ledger(|conn| {
-            akort_daemon::plan_engine::read_milestone_range(conn, "milestone-02", 0, 0)
+            akort_daemon_plan_engine::plan_engine::read_milestone_range(conn, "milestone-02", 0, 0)
         })
         .await
         .expect("range");
@@ -445,7 +444,7 @@ async fn plan_compact_rejects_live_claims_grants_and_leases_then_folds_atomicall
 }
 
 async fn stage_rows<M: prost::Message>(
-    daemon: &akort_daemon::AkortDaemon,
+    daemon: &akort_daemon_runtime::daemon::AkortDaemon,
     purpose: v1::StagePurpose,
     rows: &[M],
 ) -> v1::Ref {
@@ -461,7 +460,7 @@ async fn stage_rows<M: prost::Message>(
                 batch_id: rid(),
                 purpose: Some(purpose as i32),
                 ordinal: 0,
-                digest: akort_daemon::staging::digest(&body),
+                digest: akort_daemon_kernel::staging::digest(&body),
                 chunk: body,
                 final_chunk: true,
             },
@@ -781,9 +780,9 @@ async fn staged_batches_bind_principal_host_and_target_from_the_first_chunk() {
         .encode_length_delimited(&mut body)
         .expect("encode");
     }
-    let digest = akort_daemon::staging::digest(&body);
+    let digest = akort_daemon_kernel::staging::digest(&body);
     let (head, tail) = body.split_at(body.len() / 2);
-    let principal_b = akort_daemon::Actor::new("principal-b", owner().device);
+    let principal_b = akort_daemon_kernel::identity::Actor::new("principal-b", owner().device);
     let batch = rid();
 
     let first = daemon
@@ -872,7 +871,7 @@ async fn staged_batches_bind_principal_host_and_target_from_the_first_chunk() {
 async fn staged_compaction_selection_is_not_capped_like_inline_rows() {
     let dir = TestDir::new("compact-large");
     let daemon = open_seeded(&dir, clock());
-    let total = akort_daemon::plan_engine::MAX_COMPACT_SELECTION + 4;
+    let total = akort_daemon_authz::selection::MAX_COMPACT_SELECTION + 4;
     let ids: Vec<String> = (0..total).map(|i| format!("bulk-{i:05}")).collect();
     let seeded = ids.clone();
     daemon
@@ -880,7 +879,7 @@ async fn staged_compaction_selection_is_not_capped_like_inline_rows() {
             for id in seeded {
                 tx.internal().nodes.insert(
                     id.clone(),
-                    akort_daemon::state::NodeMeta {
+                    akort_daemon_kernel::state::NodeMeta {
                         mission_id: ids::MISSION_LIVE.into(),
                         done: true,
                         running: false,
@@ -941,7 +940,7 @@ async fn staged_compaction_selection_is_not_capped_like_inline_rows() {
                 batch_id: rid(),
                 purpose: Some(v1::StagePurpose::PlanCompactSelection as i32),
                 ordinal: 0,
-                digest: akort_daemon::staging::digest(&body),
+                digest: akort_daemon_kernel::staging::digest(&body),
                 chunk: body,
                 final_chunk: true,
             },
@@ -1063,7 +1062,7 @@ async fn run_ready_enforces_pause_and_prerequisite_gates() {
                 batch_id: rid(),
                 purpose: Some(v1::StagePurpose::RunSelection as i32),
                 ordinal: 0,
-                digest: akort_daemon::staging::digest(&selection_body),
+                digest: akort_daemon_kernel::staging::digest(&selection_body),
                 chunk: selection_body,
                 final_chunk: true,
             },

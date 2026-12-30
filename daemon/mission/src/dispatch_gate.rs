@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
-use crate::harness::pool::SessionKey;
+use akort_daemon_kernel::session::SessionKey;
+
 use crate::harness::session_store::DispatchBlock;
 
 #[derive(Debug, Clone, PartialEq, Eq)]

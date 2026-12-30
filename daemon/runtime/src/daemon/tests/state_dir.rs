@@ -16,9 +16,9 @@ fn plaintext_listeners_stay_on_loopback_unless_explicitly_allowed() {
 #[test]
 fn a_held_update_lock_keeps_every_other_open_out() {
     let dir = TempDir::new("update-lock");
-    let file = crate::ipc::open_private_lock_file(
+    let file = akort_daemon_kernel::ipc::open_private_lock_file(
         &dir.0,
-        crate::updater::activate::UPDATE_LOCK_GUARD_FILE,
+        akort_daemon_updater::updater::activate::UPDATE_LOCK_GUARD_FILE,
     )
     .unwrap();
     let lock = HeldFileLock::try_exclusive(file)
@@ -170,14 +170,16 @@ async fn state_dir_0700_and_exclusive_lock_blocks_second_daemon() {
 #[test]
 fn an_activation_that_starts_while_an_open_waits_for_akortd_lock_wins() {
     let dir = TempDir::new("open-race");
-    crate::ipc::open_verified_state_dir(&dir.0).expect("state dir");
+    akort_daemon_kernel::ipc::open_verified_state_dir(&dir.0).expect("state dir");
     let mut racing = None;
     let refused = lock_state_dir_for_open(&dir.0, |state_dir| {
         let lock = acquire_state_lock(state_dir)?;
-        racing = Some(crate::updater::activate::acquire_update_lock(
-            state_dir,
-            update_lock_state(state_dir),
-        )?);
+        racing = Some(
+            akort_daemon_updater::updater::activate::acquire_update_lock(
+                state_dir,
+                update_lock_state(state_dir),
+            )?,
+        );
         Ok(lock)
     })
     .expect_err("the post-lock check refuses");

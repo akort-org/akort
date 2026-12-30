@@ -2,10 +2,11 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use super::{TempDir, update_lock_state};
-use crate::updater::activate::{
+use akort_daemon_updater::updater::activate::{
     UpdateLaunchAction, acquire_update_lock, check_update_lock_for_launch,
 };
+
+use super::{TempDir, update_lock_state};
 
 struct StopOnDrop<'a>(&'a AtomicBool);
 
@@ -19,7 +20,7 @@ impl Drop for StopOnDrop<'_> {
 #[test]
 fn a_released_update_lock_is_free_at_once_while_children_are_forked() {
     let dir = TempDir::new("update-lock-fork");
-    crate::ipc::open_verified_state_dir(&dir.0).expect("state dir");
+    akort_daemon_kernel::ipc::open_verified_state_dir(&dir.0).expect("state dir");
     let stop = AtomicBool::new(false);
     let (mut rounds, mut refused) = (0u32, Vec::new());
     std::thread::scope(|scope| {

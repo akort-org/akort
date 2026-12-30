@@ -2,7 +2,7 @@
 
 use super::*;
 
-/// Key and name of every role the host gives agents, as in `CanonicalRole::parse` and `spawn_children` of akort-daemon's authz.rs.
+/// Key and name of every role the host gives agents, as in `CanonicalRole::parse` and `spawn_children` of `akort_daemon_authz::authz`.
 pub(super) const ROLES: [(&str, &str); 13] = [
     ("coordinator", "Coordinator"),
     ("sub_coordinator", "Sub-coordinator"),

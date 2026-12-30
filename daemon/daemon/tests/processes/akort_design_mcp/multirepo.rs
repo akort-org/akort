@@ -26,8 +26,10 @@ async fn tracked_folder_only_project_launches_akort_design_mcp() {
                 }],
                 ..Default::default()
             };
-            akort_daemon::projects::write_project_settings(tx.sql, &pid, &settings, tx.now)
-                .map_err(|_| akort_daemon::error::issue(v1::IssueCode::Unsupported))?;
+            akort_daemon_workspace::projects::write_project_settings(
+                tx.sql, &pid, &settings, tx.now,
+            )
+            .map_err(|_| akort_daemon_kernel::error::issue(v1::IssueCode::Unsupported))?;
             tx.put(v1::Project {
                 r#ref: Some(tx.make_ref("projects", &pid, 1)),
                 name: pid.clone(),
@@ -44,7 +46,7 @@ async fn tracked_folder_only_project_launches_akort_design_mcp() {
             });
             tx.internal().missions.insert(
                 mid.clone(),
-                akort_daemon::state::MissionMeta {
+                akort_daemon_kernel::state::MissionMeta {
                     owner_epoch: 1,
                     ..Default::default()
                 },
@@ -56,7 +58,7 @@ async fn tracked_folder_only_project_launches_akort_design_mcp() {
             });
             tx.internal().agents.insert(
                 aid,
-                akort_daemon::state::AgentMeta {
+                akort_daemon_kernel::state::AgentMeta {
                     mission_id: mid,
                     ..Default::default()
                 },
@@ -146,8 +148,8 @@ async fn mission_selected_repo_overrides_legacy_binding_and_isolates_pool_scopes
                 ],
                 ..Default::default()
             };
-            akort_daemon::projects::write_project_settings(tx.sql, &pid, &settings, tx.now)
-                .map_err(|_| akort_daemon::error::issue(v1::IssueCode::Unsupported))?;
+            akort_daemon_workspace::projects::write_project_settings(tx.sql, &pid, &settings, tx.now)
+                .map_err(|_| akort_daemon_kernel::error::issue(v1::IssueCode::Unsupported))?;
             tx.put(v1::Project {
                 r#ref: Some(tx.make_ref("projects", &pid, 1)),
                 name: pid.clone(),
@@ -160,7 +162,7 @@ async fn mission_selected_repo_overrides_legacy_binding_and_isolates_pool_scopes
                     "INSERT INTO project_repo_bindings (project_id, repo_root, updated_at) VALUES (?1, ?2, ?3)",
                     rusqlite::params![pid, legacy_str, "2026-12-21T00:00:00Z"],
                 )
-                .map_err(|_| akort_daemon::error::issue(v1::IssueCode::Unsupported))?;
+                .map_err(|_| akort_daemon_kernel::error::issue(v1::IssueCode::Unsupported))?;
             for (mid, aid, targets) in [
                 ("mission-legacy", "agent-legacy", Vec::new()),
                 ("mission-selected", "agent-selected", vec![selected_str]),
@@ -175,7 +177,7 @@ async fn mission_selected_repo_overrides_legacy_binding_and_isolates_pool_scopes
                 });
                 tx.internal().missions.insert(
                     mid.into(),
-                    akort_daemon::state::MissionMeta {
+                    akort_daemon_kernel::state::MissionMeta {
                         owner_epoch: 1,
                         target_folders: targets,
                         ..Default::default()
@@ -188,7 +190,7 @@ async fn mission_selected_repo_overrides_legacy_binding_and_isolates_pool_scopes
                 });
                 tx.internal().agents.insert(
                     aid.into(),
-                    akort_daemon::state::AgentMeta {
+                    akort_daemon_kernel::state::AgentMeta {
                         mission_id: mid.into(),
                         ..Default::default()
                     },
@@ -279,7 +281,7 @@ async fn seed_bound_project_agent(
                     "INSERT INTO project_repo_bindings (project_id, repo_root, updated_at) VALUES (?1, ?2, ?3)",
                     rusqlite::params![pid, canonical_str, "2026-12-21T00:00:00Z"],
                 )
-                .map_err(|_| akort_daemon::error::issue(v1::IssueCode::Unsupported))?;
+                .map_err(|_| akort_daemon_kernel::error::issue(v1::IssueCode::Unsupported))?;
             tx.put(v1::Mission {
                 r#ref: Some(tx.make_ref("missions", &mid, 1)),
                 project_id: pid.clone(),
@@ -289,7 +291,7 @@ async fn seed_bound_project_agent(
             });
             tx.internal().missions.insert(
                 mid.clone(),
-                akort_daemon::state::MissionMeta {
+                akort_daemon_kernel::state::MissionMeta {
                     owner_epoch: 1,
                     ..Default::default()
                 },
@@ -301,7 +303,7 @@ async fn seed_bound_project_agent(
             });
             tx.internal().agents.insert(
                 aid,
-                akort_daemon::state::AgentMeta {
+                akort_daemon_kernel::state::AgentMeta {
                     mission_id: mid,
                     ..Default::default()
                 },

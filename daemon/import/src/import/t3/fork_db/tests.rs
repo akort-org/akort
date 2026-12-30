@@ -3,10 +3,11 @@
 use std::fs;
 use std::path::PathBuf;
 
+use akort_daemon_kernel::test_support::TempDir;
+
 use super::super::sqlite::hooks::on_before_copy;
 use super::super::tests::logs::logged;
 use super::*;
-use crate::harness::session_store::test_support::TempDir;
 use crate::import::snapshots::MAX_SNAPSHOT_DB_BYTES;
 use crate::import::test_support::UMCODE_FORK_SQL;
 

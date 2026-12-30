@@ -8,7 +8,7 @@ use prost::Message;
 use rusqlite::{OptionalExtension, params};
 
 use crate::error::{Rejection, invalid, issue, not_found};
-use crate::mission::{enum_field, target};
+use crate::ledger::{enum_field, target};
 use crate::state::StagedBinding;
 use crate::storage::{Accepted, Decision, Tx};
 

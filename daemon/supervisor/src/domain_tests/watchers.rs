@@ -1,13 +1,13 @@
 use std::sync::Arc;
 
+use akort_daemon_mission::mission::watchers::*;
 use akort_proto::v1::{self, IssueCode};
 
 use crate::clock::ManualClock;
 use crate::daemon::{AkortDaemon, DaemonConfig};
 use crate::error::issue;
 use crate::fixture::{at, ids};
-use crate::mission::watchers::*;
-use crate::watchers::due_cursors;
+use crate::watchers::{due_cursors, recover_stranded, run_due};
 
 fn seeded(label: &str) -> (Arc<AkortDaemon>, std::path::PathBuf) {
     let dir = std::env::temp_dir().join(format!("akort-{label}-{}", uuid::Uuid::now_v7()));

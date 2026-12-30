@@ -25,7 +25,7 @@ async fn bridge_tokens_mint_owner_only_and_authenticate_only_over_local_ipc() {
         .await
         .expect("owner mints");
     assert!(!minted.token_id.is_empty());
-    let token_path = crate::ipc::bridge_token_path(&dir.0);
+    let token_path = akort_daemon_kernel::ipc::bridge_token_path(&dir.0);
     assert_eq!(minted.token_path, token_path.display().to_string());
     let expires_at = minted.expires_at.expect("expiry");
     assert_eq!(expires_at.seconds, at(10, 50).timestamp() + 60);
@@ -278,7 +278,8 @@ async fn a_rejected_mint_promotes_the_stranded_active_bridge_token() {
         .mint_bridge_token(&owner, mint_request(&owner, "bad:profile"))
         .await;
     assert_eq!(
-        std::fs::read_to_string(crate::ipc::bridge_token_path(&dir.0)).expect("promoted"),
+        std::fs::read_to_string(akort_daemon_kernel::ipc::bridge_token_path(&dir.0))
+            .expect("promoted"),
         bearer
     );
     assert!(pending_bridge_files(&dir.0).is_empty());
@@ -299,7 +300,8 @@ async fn open_promotes_a_bridge_token_stranded_by_a_crash() {
     drop(daemon);
     let reopened = open_seeded(&dir);
     assert_eq!(
-        std::fs::read_to_string(crate::ipc::bridge_token_path(&dir.0)).expect("promoted"),
+        std::fs::read_to_string(akort_daemon_kernel::ipc::bridge_token_path(&dir.0))
+            .expect("promoted"),
         bearer
     );
     assert!(pending_bridge_files(&dir.0).is_empty());

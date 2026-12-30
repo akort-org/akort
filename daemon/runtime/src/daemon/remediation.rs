@@ -68,8 +68,8 @@ pub(super) async fn admit_push_token(
     request: &v1::RegisterPushTokenRequest,
 ) -> Result<(), Rejection> {
     match actor.kind {
-        crate::authz::ActorKind::Owner => Ok(()),
-        crate::authz::ActorKind::Device if request.device_id == actor.device => Ok(()),
+        akort_daemon_authz::authz::ActorKind::Owner => Ok(()),
+        akort_daemon_authz::authz::ActorKind::Device if request.device_id == actor.device => Ok(()),
         _ => Err(issue(v1::IssueCode::PermissionDenied)),
     }
 }

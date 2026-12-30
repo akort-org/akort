@@ -1,5 +1,9 @@
 use std::sync::Arc;
 
+use akort_daemon_authz::authz::{self, ActorKind, ReadScope, UnknownBridge};
+#[cfg(unix)]
+pub use akort_daemon_kernel::ipc::bind_uds;
+use akort_daemon_mission::mission;
 use akort_proto::v1;
 use akort_rpc::v1::artifact_service_server::ArtifactService;
 use akort_rpc::v1::browser_service_server::BrowserService;
@@ -17,17 +21,13 @@ use akort_rpc::v1::tree_service_server::TreeService;
 use akort_rpc::v1::update_service_server::UpdateService;
 use tonic::{Request, Response, Status};
 
-use crate::authz::{self, ActorKind, ReadScope, UnknownBridge};
 use crate::daemon::{Actor, AkortDaemon, Command, PeerTransport};
-#[cfg(unix)]
-pub use crate::ipc::bind_uds;
 pub use crate::mesh::peer_addr;
 use crate::mesh::policy::{self, Rpc, Verdict};
 use crate::mesh::{self, ConnCtx, conn_ctx};
-use crate::mesh_rpc;
 use crate::plan_engine::pipelining;
 use crate::state::{DaemonState, TableEntity, ref_id};
-use crate::{mission, paging, plan_engine, scheduler, stream};
+use crate::{mesh_rpc, paging, plan_engine, scheduler, stream};
 
 mod incoming;
 mod transcript_page;
@@ -424,7 +424,7 @@ service! {
                         .filter(|p| project_id.is_empty() || ref_id(&p.r#ref) == project_id)
                         .cloned()
                         .collect();
-                    let filtered = crate::projects::filter_projects_by_archive(projects, filter);
+                    let filtered = akort_daemon_workspace::projects::filter_projects_by_archive(projects, filter);
                     let mut keyed: Vec<(String, v1::Project)> = filtered
                         .into_iter()
                         .map(|project| (ref_id(&project.r#ref), project))
@@ -584,11 +584,11 @@ service! {
                 self.serves_environment(target)?;
                 let selector = |id: Option<&String>| id.filter(|id| !id.is_empty()).cloned();
                 let target = match (selector(target.and_then(|t| t.thread_id.as_ref())), selector(target.and_then(|t| t.entity_id.as_ref()))) {
-                    (Some(thread), None) => crate::authz::cross_read::TranscriptTarget::Thread(thread),
-                    (None, Some(agent)) => crate::authz::cross_read::TranscriptTarget::Agent(agent),
+                    (Some(thread), None) => akort_daemon_authz::authz::cross_read::TranscriptTarget::Thread(thread),
+                    (None, Some(agent)) => akort_daemon_authz::authz::cross_read::TranscriptTarget::Agent(agent),
                     _ => return Err(Status::invalid_argument("exactly one non-empty window.target.thread_id or window.target.entity_id is required")),
                 };
-                let page = crate::authz::cross_read::read_transcript_page_for_window(&self.daemon, &actor, target, bounds, r.window.as_ref()).await?;
+                let page = crate::bound::transcripts::read_transcript_page_for_window(&self.daemon, &actor, target, bounds, r.window.as_ref()).await?;
                 return Ok(Response::new(v1::ListTranscriptResponse { rows: page.rows, page: None, at: Some(page.at), next_after_ordinal: page.next_after_ordinal }));
             }
             let cut = self.daemon.cut();
@@ -601,7 +601,7 @@ service! {
             self.gate(&request, &actor, Rpc::ExistingRead)?;
             let r = request.into_inner();
             let creator = import_creator(&actor);
-            let (owned, cut) = self.daemon.read_sql_authorized(&actor, ReadScope::HostAdmin, move |sql| crate::import::list_manifests_with_cut(sql, creator.as_deref())).await?;
+            let (owned, cut) = self.daemon.read_sql_authorized(&actor, ReadScope::HostAdmin, move |sql| akort_daemon_import::import::list_manifests_with_cut(sql, creator.as_deref())).await?;
             let rows = owned.iter().map(|(key, row)| (key.clone(), row)).collect();
             let (rows, page) = paging::page(&cut, r.window.as_ref(), "imports", rows)?;
             Ok(Response::new(v1::ListImportsResponse { rows, page: Some(page), at: Some(cut.cursor()) }))
@@ -614,7 +614,7 @@ service! {
             let manifest = r.manifest_ref.as_ref().filter(|m| m.kind == "imports" && !m.id.is_empty()).map(|m| m.id.clone()).ok_or_else(|| Status::invalid_argument("manifest_ref is required"))?;
             let creator = import_creator(&actor);
             let scope = format!("import_items:{manifest}");
-            let (owned, cut) = self.daemon.read_sql_authorized(&actor, ReadScope::HostAdmin, move |sql| crate::import::list_items_with_cut(sql, &manifest, creator.as_deref())).await?;
+            let (owned, cut) = self.daemon.read_sql_authorized(&actor, ReadScope::HostAdmin, move |sql| akort_daemon_import::import::list_items_with_cut(sql, &manifest, creator.as_deref())).await?;
             let rows = owned.iter().map(|(key, row)| (key.clone(), row)).collect();
             let (rows, page) = paging::page(&cut, r.window.as_ref(), &scope, rows)?;
             Ok(Response::new(v1::ListImportItemsResponse { rows, page: Some(page), at: Some(cut.cursor()) }))
@@ -737,7 +737,7 @@ service! {
                 .map(|(id, agent)| {
                     let finished = matches!(crate::state::agent_state(agent), Some(v1::AgentState::Done));
                     (id.clone(), v1::Member {
-                        r#ref: Some(v1::Ref { kind: "members".into(), id: format!("{}/{id}", r.wave_id), revision: crate::mission::revision(&agent.r#ref), environment_id: env.clone() }),
+                        r#ref: Some(v1::Ref { kind: "members".into(), id: format!("{}/{id}", r.wave_id), revision: akort_daemon_mission::mission::revision(&agent.r#ref), environment_id: env.clone() }),
                         wave_id: r.wave_id.clone(),
                         agent_id: id.clone(),
                         state: agent.state,
@@ -1136,7 +1136,7 @@ service! {
     }
     owned {
         list_capabilities(ListCapabilitiesRequest) -> ListCapabilitiesResponse |s, r, _env, _actor| (ReadScope::HostAdmin) [format!("capabilities:{}:{}", r.harness_key, opt(&r.model_key))] {
-            crate::harness::effective_capabilities(s, &r.harness_key, opt(&r.model_key))
+            akort_daemon_mission::harness::effective_capabilities(s, &r.harness_key, opt(&r.model_key))
                 .into_iter()
                 .map(|capability| (capability.key.clone(), capability))
                 .collect::<Vec<_>>()
@@ -1747,7 +1747,7 @@ pub async fn serve_unix_listener_with_shutdown(
 
 #[cfg(windows)]
 pub async fn serve_named_pipe_with_shutdown(
-    listener: crate::ipc::NamedPipeListener,
+    listener: akort_daemon_kernel::ipc::NamedPipeListener,
     daemon: Arc<AkortDaemon>,
     shutdown: impl std::future::Future<Output = ()> + Send,
 ) -> Result<(), crate::DaemonError> {

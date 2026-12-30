@@ -6,7 +6,8 @@ use super::*;
 use crate::file_lock::HeldFileLock;
 
 fn state_lock_is_free(dir: &Path) -> bool {
-    let file = crate::ipc::open_private_lock_file(dir, LOCK_FILE).expect("open lock file");
+    let file =
+        akort_daemon_kernel::ipc::open_private_lock_file(dir, LOCK_FILE).expect("open lock file");
     HeldFileLock::try_exclusive(file).expect("try lock").is_ok()
 }
 

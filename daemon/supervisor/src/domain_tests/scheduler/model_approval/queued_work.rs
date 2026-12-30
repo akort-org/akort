@@ -1,7 +1,10 @@
+use akort_daemon_mission::harness::session_store::DispatchAuthorization;
+use akort_daemon_mission::mission::{
+    ClaimedAgentIntent, IntentClaim, claim_intent, revalidate_for_dispatch,
+};
+
 use super::*;
 use crate::daemon::Actor;
-use crate::harness::session_store::DispatchAuthorization;
-use crate::mission::{ClaimedAgentIntent, IntentClaim, claim_intent, revalidate_for_dispatch};
 
 /// Requests review round `head` from the one reviewer of `slot-parked`; returns that reviewer.
 pub(super) async fn request_round(daemon: &AkortDaemon, head: &str) -> String {
@@ -140,7 +143,7 @@ pub(super) async fn turn_end_hook(daemon: &AkortDaemon, agent: &str) {
                 .get_mut(&agent)
                 .expect("meta")
                 .turn_settled = true;
-            crate::mission::waves::on_turn_settled(tx, &agent)
+            akort_daemon_mission::mission::waves::on_turn_settled(tx, &agent)
         })
         .await
         .expect("host")

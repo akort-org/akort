@@ -1,11 +1,11 @@
 use std::sync::Arc;
 
+use akort_daemon_mission::harness::valid_identifier_key;
+use akort_daemon_mission::mission::revision;
 use akort_proto::v1;
 use parking_lot::Mutex;
 
 use crate::daemon::AkortDaemon;
-use crate::harness::valid_identifier_key;
-use crate::mission::revision;
 use crate::role_config::{ROLE_CONFIG_META_PREFIX, RoleConfigOverride};
 use crate::session::StoreError;
 use crate::storage::{Tx, read_meta};

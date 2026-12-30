@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Which changes in a workspace close the gate, at each step that opens it.
 
-use akort_daemon::fixture::ids;
-use akort_daemon::v1::{self, DesignGateState, IssueCode};
+use akort_daemon_runtime::fixture::ids;
 use akort_daemon_workspace::design::gate::record_workspace_roots;
+use akort_proto::v1::{self, DesignGateState, IssueCode};
 
 use super::super::adopt_gate::{code, gate_check, host, ui_lane};
 use super::support::Workspace;

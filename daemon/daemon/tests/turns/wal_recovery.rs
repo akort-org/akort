@@ -1,7 +1,8 @@
 use crate::common;
-use akort_daemon::fixture::{ATLAS_AGENT_COUNT, ids};
-use akort_daemon::v1;
-use akort_daemon::{AkortDaemon, DaemonConfig, DaemonError};
+use akort_daemon_kernel::error::DaemonError;
+use akort_daemon_runtime::daemon::{AkortDaemon, DaemonConfig};
+use akort_daemon_runtime::fixture::{ATLAS_AGENT_COUNT, ids};
+use akort_proto::v1;
 use common::*;
 
 const ENV: &str = "env-wal";

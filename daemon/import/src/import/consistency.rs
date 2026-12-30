@@ -5,9 +5,10 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use akort_proto::v1::{self, IssueCode};
 
-use super::source::{LoadedThreadTurns, MigrationPlan, MigrationThread, SourceKind};
+use super::source::SourceKind;
 use super::umcode::{OVER_LIMIT, SkippedMarker};
 use crate::error::{Rejection, issue};
+use crate::import::snapshots::{LoadedThreadTurns, MigrationPlan, MigrationThread};
 
 fn preview_again(what: &str) -> Rejection {
     issue(IssueCode::SnapshotExpired).with_reason(&format!("{what} Preview the import again."))

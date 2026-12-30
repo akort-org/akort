@@ -18,8 +18,9 @@ use akort_client::{
     DelegationEfficiency, GrpcAuth, InterestPhase, InterestSpec, QueueEdit, ScenarioInput,
     ShadowControls, StoreSnapshot, connect, connect_with_auth, v1,
 };
-use akort_daemon::clock::{Clock, ManualClock};
-use akort_daemon::{AkortDaemon, DaemonConfig, DaemonError};
+use akort_daemon_kernel::clock::{Clock, ManualClock};
+use akort_daemon_kernel::error::DaemonError;
+use akort_daemon_runtime::daemon::{AkortDaemon, DaemonConfig};
 use common::{issue_code, phase, scope, until, within};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -35,21 +36,31 @@ enum Kind {
 /// Test-only execution adapter simulating runtime acknowledgment for parity tests.
 #[derive(Default)]
 struct TestExecutionAdapter {
-    delivered: std::sync::Mutex<std::collections::BTreeMap<String, akort_daemon::DispatchAck>>,
+    delivered: std::sync::Mutex<
+        std::collections::BTreeMap<String, akort_daemon_mission::mission::DispatchAck>,
+    >,
 }
 
-impl akort_daemon::AgentRunner for TestExecutionAdapter {
+impl akort_daemon_mission::mission::AgentRunner for TestExecutionAdapter {
     fn dispatch(
         &self,
-        intent: akort_daemon::mission::AgentDispatch,
-    ) -> akort_daemon::Io<'_, Result<akort_daemon::DispatchAck, akort_daemon::mission::DispatchError>>
-    {
+        intent: akort_daemon_mission::mission::AgentDispatch,
+    ) -> akort_daemon_kernel::Io<
+        '_,
+        Result<
+            akort_daemon_mission::mission::DispatchAck,
+            akort_daemon_mission::mission::DispatchError,
+        >,
+    > {
         Box::pin(async move {
             let mut guard = self.delivered.lock().expect("lock");
             if let Some(existing) = guard.get(&intent.intent_key) {
                 return Ok(existing.clone());
             }
-            let ack = akort_daemon::DispatchAck::new(format!("test-exec:{}", intent.intent_key));
+            let ack = akort_daemon_mission::mission::DispatchAck::new(format!(
+                "test-exec:{}",
+                intent.intent_key
+            ));
             guard.insert(intent.intent_key, ack.clone());
             Ok(ack)
         })
@@ -58,16 +69,21 @@ impl akort_daemon::AgentRunner for TestExecutionAdapter {
     fn reconcile(
         &self,
         intent_key: &str,
-    ) -> akort_daemon::Io<
+    ) -> akort_daemon_kernel::Io<
         '_,
-        Result<akort_daemon::ReconcileOutcome, akort_daemon::mission::DispatchError>,
+        Result<
+            akort_daemon_mission::mission::ReconcileOutcome,
+            akort_daemon_mission::mission::DispatchError,
+        >,
     > {
         let key = intent_key.to_owned();
         Box::pin(async move {
             let guard = self.delivered.lock().expect("lock");
             Ok(match guard.get(&key) {
-                Some(ack) => akort_daemon::ReconcileOutcome::Confirmed(ack.clone()),
-                None => akort_daemon::ReconcileOutcome::NotExecuted,
+                Some(ack) => {
+                    akort_daemon_mission::mission::ReconcileOutcome::Confirmed(ack.clone())
+                }
+                None => akort_daemon_mission::mission::ReconcileOutcome::NotExecuted,
             })
         })
     }
@@ -90,13 +106,13 @@ impl Live {
         let clock = Arc::new(ManualClock::new(epoch_time()));
         // The loopback client authenticates as the same device its store stamps on every command.
         let mut config = DaemonConfig::new(&dir)
-            .with_account_providers(akort_daemon::harness::providers::account_port())
+            .with_account_providers(akort_daemon_harness::test_support::account_port())
             .with_clock(clock.clone())
             .with_atlas_seed()
             .with_trusted_local_device(Some(common::DEVICE.to_owned()))
             .with_agent_runner(Arc::new(TestExecutionAdapter::default()));
         if let Some(root) = workspace {
-            let resolver = akort_daemon::harness::workspace::WorkspaceResolver::new([(
+            let resolver = akort_daemon_workspace::harness::workspace::WorkspaceResolver::new([(
                 ATLAS_WORKSPACE.to_owned(),
                 root.to_path_buf(),
             )])
@@ -109,7 +125,7 @@ impl Live {
             .expect("bind loopback");
         let endpoint = format!("grpc://{}", listener.local_addr().expect("local addr"));
         let (stop, stopped) = oneshot::channel::<()>();
-        let server = tokio::spawn(akort_daemon::serve_with_shutdown(
+        let server = tokio::spawn(akort_daemon_runtime::server::serve_with_shutdown(
             listener,
             daemon.clone(),
             async {
@@ -281,7 +297,7 @@ impl Backend {
             Driver::Shadow(controls) => controls.mission_checkpoint(mission_id),
             Driver::Live(live) => live
                 .daemon
-                .read(|s| akort_daemon::remote::mission_checkpoint(s, mission_id)),
+                .read(|s| akort_daemon_mission::remote::mission_checkpoint(s, mission_id)),
         }
     }
 
@@ -302,7 +318,7 @@ impl Backend {
                 .expect("open studio peer");
                 let linked = studio
                     .submit(
-                        &akort_daemon::Actor::owner(),
+                        &akort_daemon_kernel::identity::Actor::owner(),
                         v1::LinkEnvironmentRequest {
                             meta: Some(v1::CommandMeta {
                                 client_request_id: akort_proto::new_request_id(),
@@ -324,7 +340,7 @@ impl Backend {
                     .await
                     .expect("link origin on studio");
                 assert_ne!(phase(&linked), v1::ReceiptPhase::Rejected);
-                let peer = akort_daemon::remote::LoopbackPeer::new(studio.clone());
+                let peer = akort_daemon_runtime::bound::remote::LoopbackPeer::new(studio.clone());
                 live.daemon
                     .confirm_transfer(handoff_id, &peer)
                     .await
@@ -525,7 +541,7 @@ impl Backend {
                 let bound = live
                     .daemon
                     .submit(
-                        &akort_daemon::Actor::owner(),
+                        &akort_daemon_kernel::identity::Actor::owner(),
                         v1::SetProjectRepoRequest {
                             meta: Some(v1::CommandMeta {
                                 client_request_id: akort_proto::new_request_id(),
@@ -1856,7 +1872,7 @@ async fn store_compact_plan_stages_selections_over_the_inline_limit() {
             for id in seeded {
                 tx.internal().nodes.insert(
                     id.clone(),
-                    akort_daemon::state::NodeMeta {
+                    akort_daemon_kernel::state::NodeMeta {
                         mission_id: MISSION_LIVE.into(),
                         done: true,
                         running: false,
@@ -5211,7 +5227,7 @@ async fn empty_create_mission_and_execution_host_validation_parity() {
     assert_eq!(seen.seeded_map_handoff_stats, (0, 1800, 1800, 1));
     assert_eq!(
         seen.coord_summary_ts_secs,
-        akort_daemon::fixture::at(10, 43).timestamp()
+        akort_daemon_runtime::fixture::at(10, 43).timestamp()
     );
 }
 
@@ -5780,7 +5796,7 @@ async fn grpc_transport_and_store_reload_rotated_session_token_after_daemon_rest
     let daemon1 = AkortDaemon::open(
         DaemonConfig::new(&dir)
             .with_clock(clock.clone())
-            .with_account_providers(akort_daemon::harness::providers::account_port())
+            .with_account_providers(akort_daemon_harness::test_support::account_port())
             .with_atlas_seed()
             .with_trusted_local_device(Some("desktop-local".to_owned()))
             .with_agent_runner(Arc::new(TestExecutionAdapter::default())),
@@ -5792,14 +5808,15 @@ async fn grpc_transport_and_store_reload_rotated_session_token_after_daemon_rest
     let sock1 = socket_path.clone();
     let d1 = daemon1.clone();
     let _server1 = rt1.spawn(async move {
-        let listener1 = akort_daemon::server::bind_uds(&sock1)
+        let listener1 = akort_daemon_kernel::ipc::bind_uds(&sock1)
             .await
             .expect("bind uds 1");
         let _ = ready1_tx.send(());
-        let _ = akort_daemon::server::serve_unix_listener_with_shutdown(listener1, d1, async {
-            let _ = stopped1.await;
-        })
-        .await;
+        let _ =
+            akort_daemon_runtime::server::serve_unix_listener_with_shutdown(listener1, d1, async {
+                let _ = stopped1.await;
+            })
+            .await;
     });
     within(ready1_rx).await.expect("boot 1 ready");
 
@@ -5843,7 +5860,7 @@ async fn grpc_transport_and_store_reload_rotated_session_token_after_daemon_rest
     let daemon2 = AkortDaemon::open(
         DaemonConfig::new(&dir)
             .with_clock(clock)
-            .with_account_providers(akort_daemon::harness::providers::account_port())
+            .with_account_providers(akort_daemon_harness::test_support::account_port())
             .with_atlas_seed()
             .with_trusted_local_device(Some("desktop-local".to_owned()))
             .with_agent_runner(Arc::new(TestExecutionAdapter::default())),
@@ -5852,18 +5869,16 @@ async fn grpc_transport_and_store_reload_rotated_session_token_after_daemon_rest
     let token2 = daemon2.owner_session_token().to_owned();
     assert_ne!(token1, token2, "restart must rotate session.token");
 
-    let listener2 = akort_daemon::server::bind_uds(&socket_path)
+    let listener2 = akort_daemon_kernel::ipc::bind_uds(&socket_path)
         .await
         .expect("bind uds 2");
     let (stop2, stopped2) = oneshot::channel::<()>();
     let d2 = daemon2.clone();
-    let server2 = tokio::spawn(akort_daemon::server::serve_unix_listener_with_shutdown(
-        listener2,
-        d2,
-        async {
+    let server2 = tokio::spawn(
+        akort_daemon_runtime::server::serve_unix_listener_with_shutdown(listener2, d2, async {
             let _ = stopped2.await;
-        },
-    ));
+        }),
+    );
 
     // 1. Unary RPC on the existing GrpcTransport reloads the rotated token on Unauthenticated and succeeds.
     let envs2 = connected
@@ -6381,7 +6396,9 @@ async fn daemon_plan_verify_lane_rejects_non_full_lowercase_sha_pairs() {
 /// Shadow semantics of the mesh methods. The daemon side of each case lands with T5/T6/T8; until then
 /// these pin the observable contract (offer lifecycle, signed forwards, read challenges) the daemon must match.
 mod shadow_mesh {
-    use akort_client::mesh::{DeviceKeys, ForwardOptions, sign_forwarded_command, sign_read_proof};
+    use akort_client::identity::{
+        DeviceKeys, ForwardOptions, sign_forwarded_command, sign_read_proof,
+    };
     use akort_client::shadow::atlas::{ENV_LOCAL, MISSION_LIVE};
     use akort_client::{
         AkortClient, ClientError, Command, DeviceSigner, PairingFailure, PairingInput, RemoteRoute,
@@ -9659,7 +9676,7 @@ async fn t3_snapshot_scenario(b: Backend) -> SnapObs {
     let dir = SnapDir::new("t3");
     let root = dir.root();
     dir.write("mcp.json", T3_MCP);
-    akort_daemon::import::seed_t3_snapshot_db(&dir.source.join("statev2.sqlite"), T3_SQL)
+    akort_daemon_import::import::seed_t3_snapshot_db(&dir.source.join("statev2.sqlite"), T3_SQL)
         .expect("t3 db");
     let entries: Vec<String> = t3_snapshot_items().iter().map(SnapItem::entry).collect();
     seed_snapshot(&b, "t3_code", &root, 1, entries.clone()).await;

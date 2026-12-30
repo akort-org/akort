@@ -3,6 +3,7 @@
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BinaryHeap, HashMap};
 
+use akort_daemon_kernel::redact::is_bearer_char;
 use akort_proto::MAX_TRANSCRIPT_READ_ITEMS;
 use akort_proto::v1;
 use akort_proto::v1::transcript_read_bounds::Start;
@@ -16,7 +17,6 @@ use crate::authz::cross_read::groups::{
     lookup_attempt_before, stored_body,
 };
 use crate::authz::cross_read::{MAX_AGENT_BEARER_LEN, body_text};
-use crate::harness::pool::is_bearer_char;
 
 #[derive(Clone)]
 struct KeyedBlob {

@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Reconnect: `SetAccountStatus(ACTIVE)` on a disconnected account.
 
-use akort_daemon::fixture::ids;
-use akort_daemon::routing::accounts::get;
-use akort_daemon::state::AccountMeta;
-use akort_daemon::{Actor, AkortDaemon, scheduler, v1};
+use akort_daemon_kernel::identity::Actor;
+use akort_daemon_kernel::state::AccountMeta;
+use akort_daemon_mission::scheduler;
+use akort_daemon_routing::routing::accounts::get;
+use akort_daemon_runtime::daemon::AkortDaemon;
+use akort_daemon_runtime::fixture::ids;
+use akort_proto::v1;
 use v1::AccountLifecycleStatus as Status;
 
 use super::routing_recovery::spawn;
@@ -139,7 +142,7 @@ async fn a_reconnect_of_a_turned_off_source_is_refused_and_changes_nothing() {
                 "UPDATE account_sources SET enabled = 0 WHERE account_id = ?1",
                 [ACCOUNT],
             )
-            .map_err(|_| akort_daemon::error::issue(v1::IssueCode::Unsupported))
+            .map_err(|_| akort_daemon_kernel::error::issue(v1::IssueCode::Unsupported))
     });
     assert_eq!(turned_off.await.expect("host").expect("turn off"), 1);
     let before = (account(&daemon, ACCOUNT), holds(&daemon, ACCOUNT));

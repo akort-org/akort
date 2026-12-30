@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use akort_daemon::authz::cross_read::{
-    MIN_TRANSCRIPT_READ_TOKENS, TranscriptTarget, read_transcript, read_transcript_page,
-};
-use akort_daemon::fixture::ids;
-use akort_daemon::mcp::preamble::estimate_tokens;
-use akort_daemon::mcp::tools::dispatch_builtin_tool;
-use akort_daemon::storage::{ThreadReadGrant, insert_thread_read_grant};
-use akort_daemon::{Actor, AkortDaemon, v1};
+use akort_daemon_authz::authz::cross_read::{MIN_TRANSCRIPT_READ_TOKENS, TranscriptTarget};
+use akort_daemon_kernel::identity::Actor;
+use akort_daemon_kernel::storage::{ThreadReadGrant, insert_thread_read_grant};
+use akort_daemon_kernel::tokens::estimate_tokens;
+use akort_daemon_mcp::mcp::tools::dispatch_builtin_tool;
+use akort_daemon_runtime::bound::transcripts::{read_transcript, read_transcript_page};
+use akort_daemon_runtime::daemon::AkortDaemon;
+use akort_daemon_runtime::fixture::ids;
+use akort_proto::v1;
 use serde_json::{Value, json};
 
 use crate::common::*;
@@ -28,7 +29,8 @@ async fn agent_actor(daemon: &AkortDaemon, token: &str, agent: &str, role: &str)
             if let Some(pin) = tx.get::<v1::Pin>(&pin_agent) {
                 return Ok(pin.generation);
             }
-            let generation = akort_daemon::mcp::auth::next_pin_generation(tx, &pin_agent, 1)?;
+            let generation =
+                akort_daemon_authz::agent_tokens::next_pin_generation(tx, &pin_agent, 1)?;
             let pin_ref = tx.make_ref("pins", &pin_agent, generation);
             tx.put(v1::Pin {
                 r#ref: Some(pin_ref.clone()),
@@ -52,7 +54,7 @@ async fn agent_actor(daemon: &AkortDaemon, token: &str, agent: &str, role: &str)
             .map_or(1, |m| m.owner_epoch)
     });
     let bearer = format!("akort-agent:{token}:a1b2c3d4e5f60718293a4b5c6d7e8f90");
-    let digest = akort_daemon::authz::token_digest_hex(&bearer);
+    let digest = akort_daemon_kernel::identity::token_digest_hex(&bearer);
     let (token_id, agent_id, role_key, mission_id) = (
         token.to_owned(),
         agent.to_owned(),
@@ -184,7 +186,7 @@ fn assert_denied(result: Result<v1::Receipt, tonic::Status>, what: &str) {
 }
 
 async fn narrow_role(daemon: &AkortDaemon, role_key: &str, allowed: Vec<String>) {
-    let config = akort_daemon::harness::RoleConfigOverride {
+    let config = akort_daemon_authz::role_config::RoleConfigOverride {
         allowed_builtin_tools: Some(allowed),
         ..Default::default()
     };
@@ -197,7 +199,7 @@ async fn narrow_role(daemon: &AkortDaemon, role_key: &str, allowed: Vec<String>)
                 batch_id: rid(),
                 purpose: Some(v1::StagePurpose::Config as i32),
                 ordinal: 0,
-                digest: akort_daemon::staging::digest(&bytes),
+                digest: akort_daemon_kernel::staging::digest(&bytes),
                 chunk: bytes,
                 final_chunk: true,
             },
@@ -1283,8 +1285,8 @@ async fn list_thread_read_grants_scopes_by_actor_and_paginates() {
 
 #[tokio::test]
 async fn writer_backed_resumed_attempt_and_system_notices_redact_accurately() {
-    use akort_daemon::harness::pool::TurnAttempt;
-    use akort_daemon::harness::transcript::{Cursor as TranscriptCursor, Output, write_in_tx};
+    use akort_daemon_harness::transcript::{Cursor as TranscriptCursor, Output, write_in_tx};
+    use akort_providers::pool::TurnAttempt;
     use v1::transcript_item::Body;
 
     let dir = TestDir::new("cross-read-f438-writer");

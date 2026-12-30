@@ -1,11 +1,10 @@
 #![allow(unused_imports)]
 
 use crate::common::*;
-use akort_daemon::AkortDaemon;
-use akort_daemon::fixture::ids;
-use akort_daemon::plan_engine::review_gates;
-use akort_daemon::v1;
-use akort_daemon::v1::IssueCode;
+use akort_daemon_plan_engine::plan_engine::review_gates;
+use akort_daemon_runtime::daemon::AkortDaemon;
+use akort_daemon_runtime::fixture::ids;
+use akort_proto::v1::{self, IssueCode};
 
 async fn add(daemon: &AkortDaemon, id: &str, kind: v1::PlanNodeKind, requires_pr: Option<bool>) {
     daemon
@@ -26,7 +25,7 @@ async fn add(daemon: &AkortDaemon, id: &str, kind: v1::PlanNodeKind, requires_pr
 
 async fn host<R: Send + 'static>(
     daemon: &AkortDaemon,
-    f: impl FnOnce(&mut akort_daemon::storage::Tx) -> R + Send + 'static,
+    f: impl FnOnce(&mut akort_daemon_kernel::storage::Tx) -> R + Send + 'static,
 ) -> R {
     daemon
         .host(move |tx| Ok(f(tx)))
@@ -607,10 +606,15 @@ async fn lane_gate_and_mark_done_share_one_blocker_set() {
     daemon.plan_add_edge("pre-b", "same").await.expect("edge b");
     let sql = ledger(&daemon);
     let (gate, listed) = daemon.read(|s| {
-        let gate = akort_daemon::plan_engine::lane_gate(s, &sql, ids::ENV_LOCAL, &node("same"))
-            .expect("gate")
-            .expect("node");
-        let listed = akort_daemon::plan_engine::blockers_for(
+        let gate = akort_daemon_plan_engine::plan_engine::lane_gate(
+            s,
+            &sql,
+            ids::ENV_LOCAL,
+            &node("same"),
+        )
+        .expect("gate")
+        .expect("node");
+        let listed = akort_daemon_plan_engine::plan_engine::blockers_for(
             s,
             &sql,
             ids::ENV_LOCAL,
@@ -727,7 +731,7 @@ async fn landable_pr_node(daemon: &AkortDaemon, id: &str, queue_state: v1::Merge
             ..Default::default()
         });
         tx.internal().nodes.entry(id).or_default().attestation =
-            Some(akort_daemon::state::Attestation {
+            Some(akort_daemon_kernel::state::Attestation {
                 head_sha: "abc1234".into(),
                 passed: Some(true),
                 evidence_revision,
@@ -947,7 +951,7 @@ async fn spec_reviewer_binds_to_the_plan_id_and_structural_revision_not_head_sha
                 s.get::<v1::PlanNode>("spec-plan")
                     .map_or(0, |n| n.review_generation)
             });
-            let actor = akort_daemon::Actor::agent(
+            let actor = akort_daemon_kernel::identity::Actor::agent(
                 "tok-spec",
                 reviewer.as_str(),
                 "spec_reviewer",
@@ -1000,20 +1004,21 @@ async fn spec_reviewer_binds_to_the_plan_id_and_structural_revision_not_head_sha
 
 /// Fences one claimed Send intent of `agent` as uncertain, as recovery reconciliation does.
 async fn fence_send(daemon: &AkortDaemon, agent: &str, intent_key: &str) {
-    let mut payload = serde_json::to_value(akort_daemon::mission::AgentOutboxPayload::Send {
-        agent_id: agent.into(),
-        thread_id: format!("thread-{agent}"),
-        turn_id: "turn-1".into(),
-        turn_generation: 1,
-        payload_text: "hello".into(),
-        command_id: "cmd-1".into(),
-        actor: "owner".into(),
-        device_id: String::new(),
-        target_bytes: vec![],
-        result_ref_bytes: vec![],
-        revision: 1,
-    })
-    .expect("payload");
+    let mut payload =
+        serde_json::to_value(akort_daemon_mission::mission::AgentOutboxPayload::Send {
+            agent_id: agent.into(),
+            thread_id: format!("thread-{agent}"),
+            turn_id: "turn-1".into(),
+            turn_generation: 1,
+            payload_text: "hello".into(),
+            command_id: "cmd-1".into(),
+            actor: "owner".into(),
+            device_id: String::new(),
+            target_bytes: vec![],
+            result_ref_bytes: vec![],
+            revision: 1,
+        })
+        .expect("payload");
     payload["origin"] = serde_json::json!({ "turn_gen": 1, "pin_gen": 1 });
     let payload = payload.to_string().into_bytes();
     rusqlite::Connection::open(daemon.database_path())
@@ -1023,7 +1028,7 @@ async fn fence_send(daemon: &AkortDaemon, agent: &str, intent_key: &str) {
              VALUES (?1, ?2, 'agents', ?3, ?4, 'claimed', 1, 1)",
             rusqlite::params![
                 intent_key,
-                akort_daemon::mission::OUTBOX_KIND_SEND,
+                akort_daemon_kernel::outbox::OUTBOX_KIND_SEND,
                 agent,
                 payload
             ],
@@ -1064,7 +1069,7 @@ async fn uncertain_fenced_intent_is_listed_as_a_mission_blocker_across_restarts(
     fence_send(&daemon, ids::AGENT_MAP_VIEW, "send:fenced-1").await;
     drop(daemon);
     let daemon = open_seeded(&dir, clock());
-    let service = akort_daemon::server::AkortService::new(daemon.clone());
+    let service = akort_daemon_runtime::server::AkortService::new(daemon.clone());
     let rows = service
         .list_blockers(owner_request(&daemon, fenced_request(ids::MISSION_LIVE)))
         .await
@@ -1132,7 +1137,10 @@ async fn mission_fenced_blockers_deny_a_caller_from_another_mission() {
     } else {
         pin_generation
     };
-    let bearer = format!("{}tok-other:abcd", akort_daemon::authz::AGENT_TOKEN_PREFIX);
+    let bearer = format!(
+        "{}tok-other:abcd",
+        akort_daemon_kernel::identity::AGENT_TOKEN_PREFIX
+    );
     rusqlite::Connection::open(daemon.database_path())
         .expect("ledger")
         .execute(
@@ -1143,27 +1151,27 @@ async fn mission_fenced_blockers_deny_a_caller_from_another_mission() {
                 mission,
                 epoch as i64,
                 pin_generation as i64,
-                akort_daemon::authz::token_digest_hex(&bearer)
+                akort_daemon_kernel::identity::token_digest_hex(&bearer)
             ],
         )
         .expect("seed token");
     let mut request = tonic::Request::new(fenced_request(ids::MISSION_LIVE));
     let metadata = request.metadata_mut();
     metadata.insert(
-        akort_daemon::server::ACTOR_HEADER,
+        akort_daemon_runtime::server::ACTOR_HEADER,
         agent.parse().expect("actor header"),
     );
     metadata.insert(
-        akort_daemon::server::DEVICE_HEADER,
-        akort_daemon::authz::agent_device_id(&agent)
+        akort_daemon_runtime::server::DEVICE_HEADER,
+        akort_daemon_kernel::identity::agent_device_id(&agent)
             .parse()
             .expect("device header"),
     );
     metadata.insert(
-        akort_daemon::server::CREDENTIAL_HEADER,
+        akort_daemon_runtime::server::CREDENTIAL_HEADER,
         bearer.parse().expect("credential header"),
     );
-    let service = akort_daemon::server::AkortService::new(daemon.clone());
+    let service = akort_daemon_runtime::server::AkortService::new(daemon.clone());
     let mut own = tonic::Request::new(fenced_request(&mission));
     *own.metadata_mut() = request.metadata().clone();
     let own_rows = service

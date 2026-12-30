@@ -8,9 +8,10 @@ use std::path::PathBuf;
 use super::end_to_end::full;
 use super::logged;
 use super::support::*;
+use crate::import::snapshots::LoadedThreadTurns;
+use crate::import::source::Scan;
 #[cfg(unix)]
 use crate::import::source::hooks::{on_before_open, opened_paths};
-use crate::import::source::{LoadedThreadTurns, Scan};
 #[cfg(unix)]
 use crate::import::t3::read_source;
 

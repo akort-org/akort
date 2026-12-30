@@ -3,30 +3,33 @@
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::common;
-use akort_daemon::clock::{Clock, ManualClock};
-use akort_daemon::harness::hibernation::{
-    CheckpointManifest, DispatchBlock, HibernationError, Hibernator, Reconciled, Trigger,
-    WakeOutcome, read_checkpoint, write_checkpoint,
+use akort_daemon_containment::process::{Liveness, ProcessHost};
+use akort_daemon_harness::hibernation::{
+    CheckpointManifest, HibernationError, Hibernator, Reconciled, Trigger, WakeOutcome,
+    read_checkpoint, write_checkpoint,
 };
-use akort_daemon::harness::memory::FakeSampler;
-use akort_daemon::harness::pool::{
-    FakeAdapter, FakeCall, LaunchSpec, PoolError, ReattachRefused, Reattached, ReplayMessage,
-    ReplayRole, RuntimeAdapter, RuntimeClass, SessionBinding, SessionKey, SessionLaunch,
-    TerminateOutcome, TurnAttempt,
+use akort_daemon_harness::memory::FakeSampler;
+use akort_daemon_kernel::Io;
+use akort_daemon_kernel::clock::{Clock, ManualClock};
+use akort_daemon_kernel::session::{
+    Admission, Busy, DispatchBlock, HandleState, HoldReason, LaunchMarker, PoolError, RuntimeClass,
+    SessionBinding, SessionHandle, SessionKey, SessionLaunch, StoreError,
 };
-use akort_daemon::harness::session_store::{
-    self as store, Admission, Busy, HandleState, HoldReason, LaunchMarker, ResumeFence,
-    SessionHandle, StoreError,
+use akort_daemon_kernel::state::DaemonState;
+use akort_daemon_mission::harness::session_store::{self as store, ResumeFence};
+use akort_daemon_runtime::bound;
+use akort_daemon_runtime::daemon::{AkortDaemon, DaemonConfig};
+use akort_daemon_workspace::harness::workspace::{LaunchSpecSource, WorkspaceError};
+use akort_proto::v1;
+use akort_providers::pool::{
+    FakeAdapter, FakeCall, LaunchSpec, ReattachRefused, Reattached, ReplayMessage, ReplayRole,
+    RuntimeAdapter, TerminateOutcome, TurnAttempt,
 };
-use akort_daemon::harness::workspace::{LaunchSpecSource, WorkspaceError};
-use akort_daemon::process::{Liveness, ProcessHost};
-use akort_daemon::state::DaemonState;
-use akort_daemon::{AkortDaemon, DaemonConfig, Io, v1};
 use common::TestDir;
 
 /// A local-v1 adapter must name an address before it opens a session; these tests never call it.
-fn unused_endpoint() -> akort_daemon::harness::adapters::local_v1::LocalV1Config {
-    akort_daemon::harness::adapters::local_v1::LocalV1Config {
+fn unused_endpoint() -> akort_daemon_harness::adapters::local_v1::LocalV1Config {
+    akort_daemon_harness::adapters::local_v1::LocalV1Config {
         base_url: Some("http://127.0.0.1:9".into()),
         ..Default::default()
     }
@@ -78,7 +81,7 @@ fn key(agent: &str, account: &str) -> SessionKey {
 
 async fn seed_agent(daemon: &AkortDaemon, id: &str, state: v1::AgentState) {
     let id = id.to_owned();
-    store::write(daemon, move |tx| {
+    bound::harness::write(daemon, move |tx| {
         let agent = v1::Agent {
             r#ref: Some(tx.make_ref("agents", &id, 1)),
             state: Some(state as i32),
@@ -103,7 +106,7 @@ async fn get(daemon: &AkortDaemon, key: &SessionKey) -> SessionHandle {
 
 async fn admission(daemon: &AkortDaemon, agent: &str) -> Admission {
     let agent = agent.to_owned();
-    store::write(daemon, move |tx| Ok(store::admission(tx, &agent)))
+    bound::harness::write(daemon, move |tx| Ok(store::admission(tx, &agent)))
         .await
         .expect("admission")
 }
@@ -173,7 +176,7 @@ impl Rig {
     async fn warm(&self, key: &SessionKey, last_activity_ms: i64) -> SessionLaunch {
         let launch = spawn_fresh(&*self.claude, key).await;
         let (key, stored) = (key.clone(), launch.clone());
-        store::write(&self.daemon, move |tx| {
+        bound::harness::write(&self.daemon, move |tx| {
             store::put_live_pin(tx, &key);
             store::create_warm(tx, &key, &stored, last_activity_ms)
         })
@@ -184,7 +187,7 @@ impl Rig {
 
     async fn pin(&self, key: &SessionKey) {
         let key = key.clone();
-        store::write(&self.daemon, move |tx| {
+        bound::harness::write(&self.daemon, move |tx| {
             store::put_live_pin(tx, &key);
             Ok(())
         })
@@ -344,7 +347,7 @@ struct Probe {
 impl Probe {
     async fn observe(&self, phase: &'static str) {
         let (agent, session) = (self.key.agent_id.clone(), self.key.clone());
-        let (state, admission) = store::write(&self.daemon, move |tx| {
+        let (state, admission) = bound::harness::write(&self.daemon, move |tx| {
             let state = store::load(tx.sql, &session)?.map(|handle| handle.state);
             let admission = store::admission(tx, &agent);
             Ok((state, admission))
@@ -496,7 +499,7 @@ async fn unsettled_mcp_claim_blocks_hibernation_until_settled() {
     let session = key("busy", "acct");
     seed_agent(&rig.daemon, "busy", v1::AgentState::Waiting).await;
     rig.warm(&session, 0).await;
-    store::write(&rig.daemon, |tx| {
+    bound::harness::write(&rig.daemon, |tx| {
         tx.sql.execute(
             "INSERT INTO effect_ledger (effect_key, mission_id, target_kind, target_id, claim_generation, state, claimed_cursor) VALUES ('mcp-ext:t:c', 'm', 'agents', 'busy', 1, 'claimed', 1)",
             [],
@@ -519,7 +522,7 @@ async fn unsettled_mcp_claim_blocks_hibernation_until_settled() {
     assert_eq!(rig.claude.live_sessions(&session), 1);
     assert_eq!(admission(&rig.daemon, "busy").await, Admission::Admit);
 
-    store::write(&rig.daemon, |tx| {
+    bound::harness::write(&rig.daemon, |tx| {
         tx.sql
             .execute("UPDATE effect_ledger SET state = 'settled'", [])?;
         Ok(())
@@ -557,7 +560,7 @@ async fn crash_before_checkpoint_commit_enters_recovery_hold_never_silent_hibern
         let state_dir = daemon.state_dir().to_owned();
         let is_valid = session == valid;
         let is_corrupt = session == corrupt;
-        store::write(&daemon, move |tx| {
+        bound::harness::write(&daemon, move |tx| {
             let warm = store::create_warm(tx, &session, &launch, 0)?;
             let hibernating = store::begin_hibernate(
                 tx,
@@ -776,7 +779,7 @@ async fn file_locks_pause_stop_fences_and_agent_state_survive_hibernate_and_wake
         seed_agent(&rig.daemon, agent, state).await;
         rig.warm(&key(agent, "acct"), 0).await;
     }
-    store::write(&rig.daemon, |tx| {
+    bound::harness::write(&rig.daemon, |tx| {
         for (id, holder) in [("lock-w", "w"), ("lock-s", "s")] {
             let lock = v1::FileLock {
                 r#ref: Some(tx.make_ref("file_locks", id, 1)),
@@ -900,7 +903,7 @@ async fn sessions_keyed_by_agent_harness_provider_account_stay_separate() {
     assert_eq!(resume_calls(&rig.claude), 0);
     let mut closed = get(&rig.daemon, &other_provider).await;
     closed.state = HandleState::Closed;
-    store::write(&rig.daemon, move |tx| store::put_handle(tx, &closed))
+    bound::harness::write(&rig.daemon, move |tx| store::put_handle(tx, &closed))
         .await
         .unwrap();
     rig.hibernator.wake(&a).await.unwrap();
@@ -949,9 +952,10 @@ async fn sessions_keyed_by_agent_harness_provider_account_stay_separate() {
 
 mod gated_dispatch {
     use super::*;
-    use akort_daemon::fixture::ids;
-    use akort_daemon::harness::hibernation::{DispatchBlock, DispatchGate, DispatchGateDecision};
-    use akort_daemon::mission::{AgentDispatch, AgentRunner, DispatchAck, DispatchError};
+    use akort_daemon_kernel::session::DispatchBlock;
+    use akort_daemon_mission::dispatch_gate::{DispatchGate, DispatchGateDecision};
+    use akort_daemon_mission::mission::{AgentDispatch, AgentRunner, DispatchAck, DispatchError};
+    use akort_daemon_runtime::fixture::ids;
     use common::{assert_accepted, entity, meta, mission, open_seeded, owner, phase, rid};
 
     #[derive(Default)]
@@ -977,7 +981,7 @@ mod gated_dispatch {
 
     /// The seeded coordinator with no queue backlog or armed wave, so a `SendRequest` is admissible.
     async fn idle_coordinator(daemon: &AkortDaemon) {
-        store::write(daemon, |tx| {
+        bound::harness::write(daemon, |tx| {
             let thread = ids::THREAD_COORDINATOR;
             let backlog: Vec<String> = tx
                 .rows::<v1::QueueItem>()
@@ -1033,7 +1037,7 @@ mod gated_dispatch {
             let session = key(ids::AGENT_COORDINATOR, ids::ACCOUNT_CLAUDE_TEAM);
             let launch = spawn_fresh(&*claude, &session).await;
             let (stored_key, stored) = (session.clone(), launch);
-            store::write(&daemon, move |tx| {
+            bound::harness::write(&daemon, move |tx| {
                 store::create_warm(tx, &stored_key, &stored, 0)
             })
             .await
@@ -1070,7 +1074,7 @@ mod gated_dispatch {
                         batch_id: rid(),
                         purpose: Some(v1::StagePurpose::MessageBody as i32),
                         ordinal: 0,
-                        digest: akort_daemon::staging::digest(text.as_bytes()),
+                        digest: akort_daemon_kernel::staging::digest(text.as_bytes()),
                         chunk: text.as_bytes().to_vec(),
                         final_chunk: true,
                     },
@@ -1140,7 +1144,7 @@ mod gated_dispatch {
                         batch_id: rid(),
                         purpose: Some(v1::StagePurpose::MessageBody as i32),
                         ordinal: 0,
-                        digest: akort_daemon::staging::digest(text.as_bytes()),
+                        digest: akort_daemon_kernel::staging::digest(text.as_bytes()),
                         chunk: text.as_bytes().to_vec(),
                         final_chunk: true,
                     },
@@ -1241,7 +1245,7 @@ mod gated_dispatch {
         let other = key(ids::AGENT_COORDINATOR, "acct-warm");
         let launch = spawn_fresh(&*rig.claude, &other).await;
         let (stored_key, stored) = (other.clone(), launch);
-        store::write(&rig.daemon, move |tx| {
+        bound::harness::write(&rig.daemon, move |tx| {
             store::create_warm(tx, &stored_key, &stored, 0)
         })
         .await
@@ -1328,7 +1332,7 @@ mod gated_dispatch {
         let rig = SeededRig::hibernated("d1-recovery").await;
         let handle = get(&rig.daemon, &rig.session).await;
         let session = rig.session.clone();
-        store::write(&rig.daemon, move |tx| {
+        bound::harness::write(&rig.daemon, move |tx| {
             let resuming = store::reserve_resume(tx, &session, handle.fence(), false)?;
             store::hold_for_recovery(tx, &session, resuming.fence())?;
             Ok(())
@@ -1509,7 +1513,7 @@ mod gated_dispatch {
 
     async fn seed_pin(daemon: &AkortDaemon, agent_id: &str, account: &str) {
         let pinned = key(agent_id, account);
-        store::write(daemon, move |tx| {
+        bound::harness::write(daemon, move |tx| {
             store::put_live_pin(tx, &pinned);
             Ok(())
         })
@@ -1519,10 +1523,10 @@ mod gated_dispatch {
 
     async fn enqueue_steer(daemon: &AkortDaemon, agent_id: &str) {
         let agent_id = agent_id.to_owned();
-        store::write(daemon, move |tx| {
+        bound::harness::write(daemon, move |tx| {
             let command_id = format!("cmd-{agent_id}");
             let mut payload =
-                serde_json::to_value(akort_daemon::mission::AgentOutboxPayload::Steer {
+                serde_json::to_value(akort_daemon_mission::mission::AgentOutboxPayload::Steer {
                     agent_id: agent_id.clone(),
                     thread_id: format!("thread-{agent_id}"),
                     turn_id: format!("turn-{agent_id}-1"),
@@ -1541,8 +1545,8 @@ mod gated_dispatch {
             payload["origin"] =
                 serde_json::to_value(store::turn_fence(tx, &agent_id)).expect("origin");
             tx.enqueue(
-                akort_daemon::mission::steer_intent_key(&agent_id, "", "", &command_id),
-                akort_daemon::mission::OUTBOX_KIND_STEER,
+                akort_daemon_mission::mission::steer_intent_key(&agent_id, "", "", &command_id),
+                akort_daemon_kernel::outbox::OUTBOX_KIND_STEER,
                 ("agents", &agent_id),
                 serde_json::to_vec(&payload).expect("payload"),
             );
@@ -1680,7 +1684,7 @@ mod gated_dispatch {
             .spawn_gated_agent_outbox_worker(
                 runner.clone(),
                 hibernator.clone(),
-                akort_daemon::mission::OutboxRetry {
+                akort_daemon_mission::mission::OutboxRetry {
                     initial: hour,
                     max: hour,
                 },
@@ -1816,7 +1820,7 @@ mod gated_dispatch {
         assert_eq!(seen.len(), 1);
         assert!(matches!(
             &seen[0].action,
-            akort_daemon::mission::AgentDispatchAction::Send { payload_text } if payload_text == "cold hello"
+            akort_daemon_mission::mission::AgentDispatchAction::Send { payload_text } if payload_text == "cold hello"
         ));
         let after = rig.coordinator();
         assert_eq!(after.0, Some(v1::AgentState::Running as i32));
@@ -1839,7 +1843,7 @@ mod gated_dispatch {
             .spawn_gated_agent_outbox_worker(
                 runner.clone(),
                 rig.hibernator.clone(),
-                akort_daemon::mission::OutboxRetry {
+                akort_daemon_mission::mission::OutboxRetry {
                     initial: hour,
                     max: hour,
                 },
@@ -1864,10 +1868,10 @@ mod gated_dispatch {
     impl SeededRig {
         /// A crash after claim: the Send row is `claimed` with no runtime acknowledgment.
         async fn crash_send_claims(&self) {
-            store::write(&self.daemon, |tx| {
+            bound::harness::write(&self.daemon, |tx| {
                 tx.sql.execute(
                     "UPDATE outbox SET state = 'claimed', claim_generation = claim_generation + 1 WHERE kind = ?1 AND state = 'pending'",
-                    [akort_daemon::mission::OUTBOX_KIND_SEND],
+                    [akort_daemon_kernel::outbox::OUTBOX_KIND_SEND],
                 )?;
                 Ok(())
             })
@@ -1917,7 +1921,7 @@ mod gated_dispatch {
         }
 
         async fn set_coordinator_waiting(&self) {
-            store::write(&self.daemon, |tx| {
+            bound::harness::write(&self.daemon, |tx| {
                 let mut agent = tx
                     .get::<v1::Agent>(ids::AGENT_COORDINATOR)
                     .cloned()
@@ -2003,7 +2007,7 @@ mod gated_dispatch {
     struct ScriptedRunner {
         seen: Mutex<Vec<AgentDispatch>>,
         outcome: DispatchScript,
-        reconcile: Mutex<Option<akort_daemon::ReconcileOutcome>>,
+        reconcile: Mutex<Option<akort_daemon_mission::mission::ReconcileOutcome>>,
     }
 
     impl ScriptedRunner {
@@ -2033,12 +2037,15 @@ mod gated_dispatch {
         fn reconcile(
             &self,
             _intent_key: &str,
-        ) -> Io<'_, Result<akort_daemon::ReconcileOutcome, DispatchError>> {
+        ) -> Io<'_, Result<akort_daemon_mission::mission::ReconcileOutcome, DispatchError>>
+        {
             let answer = self.reconcile.lock().unwrap().clone();
             Box::pin(async move {
-                Ok(answer.unwrap_or(akort_daemon::ReconcileOutcome::Uncertain(
-                    "reconciliation unsupported".into(),
-                )))
+                Ok(
+                    answer.unwrap_or(akort_daemon_mission::mission::ReconcileOutcome::Uncertain(
+                        "reconciliation unsupported".into(),
+                    )),
+                )
             })
         }
     }
@@ -2053,7 +2060,7 @@ mod gated_dispatch {
         async fn drain_with(
             &self,
             runner: &dyn AgentRunner,
-        ) -> akort_daemon::mission::AgentOutboxReport {
+        ) -> akort_daemon_mission::mission::AgentOutboxReport {
             self.daemon
                 .drain_agent_outbox_gated(runner, self.hibernator.clone())
                 .await
@@ -2061,7 +2068,7 @@ mod gated_dispatch {
         }
 
         async fn set_coordinator_state(&self, state: v1::AgentState) {
-            store::write(&self.daemon, move |tx| {
+            bound::harness::write(&self.daemon, move |tx| {
                 let mut agent = tx
                     .get::<v1::Agent>(ids::AGENT_COORDINATOR)
                     .cloned()
@@ -2115,7 +2122,7 @@ mod gated_dispatch {
         assert_eq!(seen.len(), 1, "{seen:?}");
         assert!(matches!(
             seen[0].action,
-            akort_daemon::mission::AgentDispatchAction::Send { .. }
+            akort_daemon_mission::mission::AgentDispatchAction::Send { .. }
         ));
         assert_eq!(report.failed, 1, "{report:?}");
         assert_eq!(
@@ -2134,7 +2141,7 @@ mod gated_dispatch {
         let before = rig.coordinator();
         let send = rig.send("ambiguous").await;
         let runner = ScriptedRunner::new(Box::new(|intent| match intent.action {
-            akort_daemon::mission::AgentDispatchAction::Send { .. } => {
+            akort_daemon_mission::mission::AgentDispatchAction::Send { .. } => {
                 Err(DispatchError::Transient("response timed out".into()))
             }
             _ => Ok(()),
@@ -2154,9 +2161,10 @@ mod gated_dispatch {
             .await
             .expect("host")
             .expect("move the turn");
-        *runner.reconcile.lock().unwrap() = Some(akort_daemon::ReconcileOutcome::Confirmed(
-            DispatchAck::new("late-ack"),
-        ));
+        *runner.reconcile.lock().unwrap() =
+            Some(akort_daemon_mission::mission::ReconcileOutcome::Confirmed(
+                DispatchAck::new("late-ack"),
+            ));
         rig.drain_with(&runner).await;
         assert_eq!(
             rig.coordinator(),
@@ -2224,10 +2232,14 @@ mod gated_dispatch {
         let rig = SeededRig::warm("d1-no-turn-fence").await;
         enqueue_steer(&rig.daemon, ids::AGENT_COORDINATOR).await;
         let command_id = format!("cmd-{}", ids::AGENT_COORDINATOR);
-        let intent_key =
-            akort_daemon::mission::steer_intent_key(ids::AGENT_COORDINATOR, "", "", &command_id);
+        let intent_key = akort_daemon_mission::mission::steer_intent_key(
+            ids::AGENT_COORDINATOR,
+            "",
+            "",
+            &command_id,
+        );
         let unfenced = intent_key.clone();
-        store::write(&rig.daemon, move |tx| {
+        bound::harness::write(&rig.daemon, move |tx| {
             tx.sql.execute(
                 "UPDATE outbox SET payload = CAST(json_remove(CAST(payload AS TEXT), '$.origin') AS BLOB)
                  WHERE intent_key = ?1",
@@ -2252,7 +2264,7 @@ mod gated_dispatch {
     async fn assert_edited_steer_is_held(label: &str, edit: &'static str) {
         let rig = SeededRig::warm(label).await;
         rig.steer("keep my draft").await;
-        let intent_key = store::write(&rig.daemon, move |tx| {
+        let intent_key = bound::harness::write(&rig.daemon, move |tx| {
             Ok(tx.sql.query_row(
                 &format!(
                     "UPDATE outbox SET payload = CAST({edit} AS BLOB)
@@ -2260,7 +2272,7 @@ mod gated_dispatch {
                        AND json_type(CAST(payload AS TEXT), '$.draft_meta') = 'object'
                      RETURNING intent_key"
                 ),
-                [akort_daemon::mission::OUTBOX_KIND_STEER],
+                [akort_daemon_kernel::outbox::OUTBOX_KIND_STEER],
                 |row| row.get::<_, String>(0),
             )?)
         })
@@ -2313,13 +2325,13 @@ mod launch_fences {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use akort_daemon::harness::hibernation::{
-        DispatchBlock, DispatchGate, DispatchGateDecision, DispatchPoll, Hibernator, Reconciled,
-        ResumeStep, WakeOutcome, write_checkpoint,
+    use akort_daemon_harness::hibernation::{
+        Hibernator, Reconciled, ResumeStep, WakeOutcome, write_checkpoint,
     };
-    use akort_daemon::harness::session_store::{
-        self as store, DispatchCheck, HandleState, LaunchMarker, TurnFence,
-    };
+    use akort_daemon_kernel::session::{DispatchBlock, HandleState, LaunchMarker, TurnFence};
+    use akort_daemon_mission::dispatch_gate::{DispatchGate, DispatchGateDecision, DispatchPoll};
+    use akort_daemon_mission::harness::session_store::{self as store, DispatchCheck};
+    use akort_daemon_runtime::bound;
     use tokio::sync::Notify;
 
     use super::*;
@@ -2355,7 +2367,7 @@ mod launch_fences {
                     stop_agent(&daemon, agent).await;
                 }
                 if let Some(key) = repin {
-                    store::write(&daemon, move |tx| {
+                    bound::harness::write(&daemon, move |tx| {
                         store::put_live_pin(tx, &key);
                         Ok(())
                     })
@@ -2541,13 +2553,14 @@ mod launch_fences {
         let session = key("a1", "acct");
         seed_agent(&rig.daemon, "a1", v1::AgentState::Waiting).await;
         rig.pin(&session).await;
-        let auth = match store::write(&rig.daemon, |tx| Ok(store::check_dispatch(tx, "a1")))
-            .await
-            .unwrap()
-        {
-            store::DispatchCheck::Authorized(auth) => auth,
-            other => panic!("{other:?}"),
-        };
+        let auth =
+            match bound::harness::write(&rig.daemon, |tx| Ok(store::check_dispatch(tx, "a1")))
+                .await
+                .unwrap()
+            {
+                store::DispatchCheck::Authorized(auth) => auth,
+                other => panic!("{other:?}"),
+            };
         let turn = TurnFence {
             turn_gen: auth.turn_gen,
             pin_gen: auth.pin_gen,
@@ -2613,7 +2626,7 @@ mod launch_fences {
             "a parked refusal never re-wakes"
         );
 
-        store::write(&rig.daemon, |tx| {
+        bound::harness::write(&rig.daemon, |tx| {
             tx.internal()
                 .agents
                 .entry("a1".into())
@@ -2639,7 +2652,7 @@ mod launch_fences {
         let session = key("a1", "acct");
         seed_agent(&rig.daemon, "a1", v1::AgentState::Waiting).await;
         rig.pin(&session).await;
-        let turn = store::write(&rig.daemon, |tx| Ok(store::turn_fence(tx, "a1")))
+        let turn = bound::harness::write(&rig.daemon, |tx| Ok(store::turn_fence(tx, "a1")))
             .await
             .unwrap();
         let (reached, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
@@ -2729,10 +2742,10 @@ mod launch_fences {
 
         let mut held = get(&rig.daemon, &old).await;
         held.state = HandleState::RecoveryHold;
-        store::write(&rig.daemon, move |tx| store::put_handle(tx, &held))
+        bound::harness::write(&rig.daemon, move |tx| store::put_handle(tx, &held))
             .await
             .unwrap();
-        let checked = store::write(&rig.daemon, |tx| Ok(store::check_dispatch(tx, "a1")))
+        let checked = bound::harness::write(&rig.daemon, |tx| Ok(store::check_dispatch(tx, "a1")))
             .await
             .unwrap();
         assert!(
@@ -2751,7 +2764,7 @@ mod launch_fences {
 
         let mut hibernated = get(&rig.daemon, &old).await;
         hibernated.state = HandleState::Hibernated;
-        store::write(&rig.daemon, move |tx| store::put_handle(tx, &hibernated))
+        bound::harness::write(&rig.daemon, move |tx| store::put_handle(tx, &hibernated))
             .await
             .unwrap();
         rig.hibernator.hibernate(&live).await.unwrap();
@@ -2784,16 +2797,17 @@ mod launch_fences {
         let session = key("a1", "acct");
         seed_agent(&rig.daemon, "a1", v1::AgentState::Waiting).await;
         rig.warm(&session, 0).await;
-        let auth = match store::write(&rig.daemon, |tx| Ok(store::check_dispatch(tx, "a1")))
-            .await
-            .unwrap()
-        {
-            DispatchCheck::Authorized(auth) => auth,
-            other => panic!("{other:?}"),
-        };
+        let auth =
+            match bound::harness::write(&rig.daemon, |tx| Ok(store::check_dispatch(tx, "a1")))
+                .await
+                .unwrap()
+            {
+                DispatchCheck::Authorized(auth) => auth,
+                other => panic!("{other:?}"),
+            };
         let a = auth.clone();
         assert_eq!(
-            store::write(&rig.daemon, move |tx| Ok(store::revalidate_dispatch(
+            bound::harness::write(&rig.daemon, move |tx| Ok(store::revalidate_dispatch(
                 tx, &a
             )))
             .await
@@ -2803,7 +2817,7 @@ mod launch_fences {
         rig.pin(&session).await;
         let a = auth.clone();
         assert_eq!(
-            store::write(&rig.daemon, move |tx| Ok(store::revalidate_dispatch(
+            bound::harness::write(&rig.daemon, move |tx| Ok(store::revalidate_dispatch(
                 tx, &a
             )))
             .await
@@ -2812,7 +2826,7 @@ mod launch_fences {
         );
         stop_agent(&rig.daemon, "a1").await;
         assert_eq!(
-            store::write(&rig.daemon, move |tx| Ok(store::revalidate_dispatch(
+            bound::harness::write(&rig.daemon, move |tx| Ok(store::revalidate_dispatch(
                 tx, &auth
             )))
             .await
@@ -2854,7 +2868,7 @@ mod launch_fences {
             process_group_token: None,
         };
         let (session, state_dir) = (session.clone(), daemon.state_dir().to_owned());
-        store::write(daemon, move |tx| {
+        bound::harness::write(daemon, move |tx| {
             let mut row = row;
             row.checkpoint_ref = Some(
                 write_checkpoint(&state_dir, &CheckpointManifest::of(&row, TurnFence::default(), 0))
@@ -3177,7 +3191,7 @@ mod launch_fences {
 
     async fn seed_thread(daemon: &AkortDaemon, agent: &str, ordinals: u64) {
         let agent = agent.to_owned();
-        store::write(daemon, move |tx| {
+        bound::harness::write(daemon, move |tx| {
             let thread_id = format!("thread-{agent}");
             tx.put(v1::Agent {
                 r#ref: Some(tx.make_ref("agents", &agent, 1)),
@@ -3220,7 +3234,7 @@ mod launch_fences {
         row.checkpoint_ref = Some(format!("{path}#sha256:{}", "0".repeat(64)));
         let mut absent = get(&rig.daemon, &missing).await;
         absent.checkpoint_ref = None;
-        store::write(&rig.daemon, move |tx| {
+        bound::harness::write(&rig.daemon, move |tx| {
             store::put_handle(tx, &row)?;
             store::put_handle(tx, &absent)?;
             tx.sql
@@ -3287,7 +3301,7 @@ mod launch_fences {
         };
         let replay_for = |attempt: TurnAttempt| {
             let session = corrupt.clone();
-            store::write(&rig.daemon, move |tx| {
+            bound::harness::write(&rig.daemon, move |tx| {
                 store::pending_replay(tx, &session, &attempt)
             })
         };
@@ -3322,7 +3336,7 @@ mod launch_fences {
         );
 
         let (session, session_gen) = (corrupt.clone(), warm.session_gen);
-        let accepted = store::write(&rig.daemon, move |tx| {
+        let accepted = bound::harness::write(&rig.daemon, move |tx| {
             let through =
                 store::prepare_delivery(tx, &session, &attempt("turn-3"))?.delivered_through;
             store::commit_turn_accepted(tx, &session, session_gen, through)
@@ -3333,7 +3347,7 @@ mod launch_fences {
         assert_eq!(replay_for(attempt("turn-4")).await.unwrap(), None);
         let (session, stale_gen) = (corrupt.clone(), warm.session_gen - 1);
         assert!(matches!(
-            store::write(&rig.daemon, move |tx| {
+            bound::harness::write(&rig.daemon, move |tx| {
                 store::commit_turn_accepted(tx, &session, stale_gen, 4)
             })
             .await,
@@ -3348,7 +3362,7 @@ mod launch_fences {
             thread_id.to_owned(),
             turn_id.to_owned(),
         );
-        store::write(daemon, move |tx| {
+        bound::harness::write(daemon, move |tx| {
             tx.put(v1::TranscriptItem {
                 r#ref: Some(tx.make_ref("transcript", &id, 2)),
                 thread_id,
@@ -3412,7 +3426,7 @@ mod launch_fences {
             turn_generation: 1,
         };
         let (target, pending) = (session.clone(), attempt.clone());
-        let prepared = store::write(&rig.daemon, move |tx| {
+        let prepared = bound::harness::write(&rig.daemon, move |tx| {
             store::prepare_delivery(tx, &target, &pending)
         })
         .await
@@ -3420,7 +3434,7 @@ mod launch_fences {
         assert_eq!(prepared.delivered_through, 3);
         let replay = prepared.replay.expect("replay pending for the first turn");
         assert_eq!((replay.covered_from, replay.covered_to), (1, 3));
-        let turn = akort_daemon::harness::pool::TurnRequest {
+        let turn = akort_providers::pool::TurnRequest {
             attempt: attempt.clone(),
             thread_id: "thread-a1".into(),
             text: "next".into(),
@@ -3431,7 +3445,7 @@ mod launch_fences {
         assert_eq!(rig.claude.delivered_turns().len(), 1);
         set_turn(&rig.daemon, "thread-a1", 4, "turn-later").await;
         let (target, through) = (session.clone(), prepared.delivered_through);
-        let advanced = store::write(&rig.daemon, move |tx| {
+        let advanced = bound::harness::write(&rig.daemon, move |tx| {
             store::commit_turn_accepted(tx, &target, session_gen, through)
         })
         .await
@@ -3442,7 +3456,7 @@ mod launch_fences {
         );
         let target = session.clone();
         assert_eq!(
-            store::write(&rig.daemon, move |tx| {
+            bound::harness::write(&rig.daemon, move |tx| {
                 store::pending_replay(tx, &target, &attempt)
             })
             .await
@@ -3459,7 +3473,7 @@ mod launch_fences {
         seed_thread(&rig.daemon, "a1", 0).await;
         rig.pin(&session).await;
         held(&rig.daemon, &session).await;
-        store::write(&rig.daemon, move |tx| {
+        bound::harness::write(&rig.daemon, move |tx| {
             let thread_id = "thread-a1".to_owned();
             let bodies = [
                 (
@@ -3517,7 +3531,7 @@ mod launch_fences {
         .unwrap();
         let mut row = get(&rig.daemon, &session).await;
         row.checkpoint_ref = None;
-        store::write(&rig.daemon, move |tx| store::put_handle(tx, &row))
+        bound::harness::write(&rig.daemon, move |tx| store::put_handle(tx, &row))
             .await
             .unwrap();
         assert_eq!(
@@ -3529,7 +3543,7 @@ mod launch_fences {
             turn_id: "turn-next".into(),
             turn_generation: 1,
         };
-        let replay = store::write(&rig.daemon, move |tx| {
+        let replay = bound::harness::write(&rig.daemon, move |tx| {
             store::pending_replay(tx, &session, &attempt)
         })
         .await
@@ -3563,13 +3577,15 @@ mod dispatch_runner {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use akort_daemon::fixture::ids;
-    use akort_daemon::harness::hibernation::{DispatchGate, Hibernator};
-    use akort_daemon::harness::pool::RuntimeTable;
-    use akort_daemon::harness::runner::{self, PoolRunner};
-    use akort_daemon::harness::session_store as store;
-    use akort_daemon::harness::workspace::WorkspaceResolver;
-    use akort_daemon::mission::{AgentDispatch, AgentRunner, DispatchAck, DispatchError};
+    use akort_daemon_harness::hibernation::Hibernator;
+    use akort_daemon_harness::runner::{self, PoolRunner};
+    use akort_daemon_mission::dispatch_gate::DispatchGate;
+    use akort_daemon_mission::harness::session_store as store;
+    use akort_daemon_mission::mission::{AgentDispatch, AgentRunner, DispatchAck, DispatchError};
+    use akort_daemon_runtime::bound;
+    use akort_daemon_runtime::fixture::ids;
+    use akort_daemon_workspace::harness::workspace::WorkspaceResolver;
+    use akort_providers::registry::RuntimeTable;
     use common::{meta, open_seeded, owner, phase, rid};
     use tokio::sync::Notify;
 
@@ -3594,10 +3610,10 @@ mod dispatch_runner {
 
     async fn enqueue_steer(daemon: &AkortDaemon, agent_id: &str) {
         let agent_id = agent_id.to_owned();
-        store::write(daemon, move |tx| {
+        bound::harness::write(daemon, move |tx| {
             let command_id = format!("cmd-{agent_id}");
             let mut payload =
-                serde_json::to_value(akort_daemon::mission::AgentOutboxPayload::Steer {
+                serde_json::to_value(akort_daemon_mission::mission::AgentOutboxPayload::Steer {
                     agent_id: agent_id.clone(),
                     thread_id: format!("thread-{agent_id}"),
                     turn_id: format!("turn-{agent_id}-1"),
@@ -3616,8 +3632,8 @@ mod dispatch_runner {
             payload["origin"] =
                 serde_json::to_value(store::turn_fence(tx, &agent_id)).expect("origin");
             tx.enqueue(
-                akort_daemon::mission::steer_intent_key(&agent_id, "", "", &command_id),
-                akort_daemon::mission::OUTBOX_KIND_STEER,
+                akort_daemon_mission::mission::steer_intent_key(&agent_id, "", "", &command_id),
+                akort_daemon_kernel::outbox::OUTBOX_KIND_STEER,
                 ("agents", &agent_id),
                 serde_json::to_vec(&payload).expect("payload"),
             );
@@ -3670,7 +3686,7 @@ mod dispatch_runner {
     }
 
     async fn idle_coordinator(daemon: &AkortDaemon) {
-        store::write(daemon, |tx| {
+        bound::harness::write(daemon, |tx| {
             let backlog: Vec<String> = tx
                 .rows::<v1::QueueItem>()
                 .iter()
@@ -3713,7 +3729,7 @@ mod dispatch_runner {
                     batch_id: rid(),
                     purpose: Some(v1::StagePurpose::MessageBody as i32),
                     ordinal: 0,
-                    digest: akort_daemon::staging::digest(text.as_bytes()),
+                    digest: akort_daemon_kernel::staging::digest(text.as_bytes()),
                     chunk: text.as_bytes().to_vec(),
                     final_chunk: true,
                 },
@@ -3754,22 +3770,22 @@ mod dispatch_runner {
         }
     }
 
-    fn ledger(daemon: &Arc<AkortDaemon>) -> Arc<akort_daemon::harness::settle::TurnLedger> {
-        Arc::new(akort_daemon::harness::settle::TurnLedger::new(
+    fn ledger(daemon: &Arc<AkortDaemon>) -> Arc<akort_daemon_harness::settle::TurnLedger> {
+        Arc::new(akort_daemon_harness::settle::TurnLedger::new(
             daemon.clone(),
         ))
     }
 
     fn production(daemon: &Arc<AkortDaemon>) -> (RuntimeTable, Arc<Hibernator>) {
-        let registry = akort_daemon::harness::providers::production_runtimes(Arc::new(
-            akort_daemon::process::ProcfsHost,
+        let registry = akort_daemon_harness::test_support::production_runtimes(Arc::new(
+            akort_daemon_containment::process::ProcfsHost,
         ));
         let hibernator = Arc::new(
             Hibernator::new(
                 daemon.clone(),
                 Arc::new(FakeSampler::new(10.0)),
                 common::clock(),
-                Arc::new(akort_daemon::process::ProcfsHost),
+                Arc::new(akort_daemon_containment::process::ProcfsHost),
             )
             .with_launch_specs(test_specs())
             .with_registry(&registry)
@@ -3864,7 +3880,7 @@ async fn boot_does_not_resume_a_second_account_while_the_first_is_held() {
     let cold = rig.hibernator.hibernate(&resume).await.unwrap();
 
     let (held_key, resume_key) = (held.clone(), resume.clone());
-    store::write(&rig.daemon, move |tx| {
+    bound::harness::write(&rig.daemon, move |tx| {
         let pending = store::reserve_resume(tx, &resume_key, cold.fence(), false)?;
         assert_eq!(pending.launch_marker, LaunchMarker::PreSpawn);
         let previous = store::load(tx.sql, &held_key)?.expect("previous session");
@@ -3956,7 +3972,7 @@ impl RuntimeAdapter for AdvanceTurnOnTerminate {
     ) -> Io<'a, Result<TerminateOutcome, PoolError>> {
         Box::pin(async move {
             let terminated = self.adapter.terminate(launch).await?;
-            store::write(&self.daemon, |tx| {
+            bound::harness::write(&self.daemon, |tx| {
                 tx.internal().agents.get_mut("a1").unwrap().turn_generation += 1;
                 Ok(())
             })
@@ -3977,7 +3993,7 @@ async fn maintenance_does_not_resume_a_second_account_while_the_first_is_held() 
     rig.warm(&resume, 0).await;
 
     let held_key = held.clone();
-    store::write(&rig.daemon, move |tx| {
+    bound::harness::write(&rig.daemon, move |tx| {
         tx.internal()
             .agents
             .entry("a1".into())
@@ -4027,7 +4043,7 @@ async fn a_held_account_fences_every_launch_of_another_account_until_its_release
     rig.warm(&other, 0).await;
     let cold = rig.hibernator.hibernate(&other).await.unwrap().fence();
     let (held_key, other_key) = (held.clone(), other.clone());
-    let refused = store::write(&rig.daemon, move |tx| {
+    let refused = bound::harness::write(&rig.daemon, move |tx| {
         let previous = store::load(tx.sql, &held_key)?.expect("previous session");
         store::hold_for_recovery(tx, &held_key, previous.fence())?;
         assert!(store::agent_has_recovery_hold(tx, "a1")?);
@@ -4049,7 +4065,7 @@ async fn a_held_account_fences_every_launch_of_another_account_until_its_release
 
     // Stands in for the Owner's ResumeAgent release (L7b); after it the other account resumes as usual.
     let (held_key, other_key) = (held.clone(), other.clone());
-    let reserved = store::write(&rig.daemon, move |tx| {
+    let reserved = bound::harness::write(&rig.daemon, move |tx| {
         let mut previous = store::load(tx.sql, &held_key)?.expect("previous session");
         previous.state = HandleState::Hibernated;
         store::put_handle(tx, &previous)?;
@@ -4063,13 +4079,13 @@ async fn a_held_account_fences_every_launch_of_another_account_until_its_release
 
 /// Owner recovery of a held session (C scope): only an Owner pass acts, and it is always a proven cold transition.
 mod owner_live_release {
-    use akort_daemon::fixture::ids;
-    use akort_daemon::harness::hibernation::{DispatchGate, DispatchGateDecision, DispatchPoll};
-    use akort_daemon::harness::pool::RuntimeTable;
-    use akort_daemon::harness::runner::PoolRunner;
-    use akort_daemon::harness::settle::TurnLedger;
-    use akort_daemon::mission::{AgentRunner, HeldRecovery};
-    use akort_daemon::state::{ActiveAttempt, AttemptKey, AttemptKind, AttemptPhase};
+    use akort_daemon_harness::runner::PoolRunner;
+    use akort_daemon_harness::settle::TurnLedger;
+    use akort_daemon_kernel::state::{ActiveAttempt, AttemptKey, AttemptKind, AttemptPhase};
+    use akort_daemon_mission::dispatch_gate::{DispatchGate, DispatchGateDecision, DispatchPoll};
+    use akort_daemon_mission::mission::{AgentRunner, HeldRecovery};
+    use akort_daemon_runtime::fixture::ids;
+    use akort_providers::registry::RuntimeTable;
     use common::{assert_accepted, entity, meta, open_seeded, owner, rid};
 
     use super::*;
@@ -4119,7 +4135,7 @@ mod owner_live_release {
                 account_key: ids::ACCOUNT_CLAUDE_TEAM.into(),
             };
             let pinned = session.clone();
-            store::write(&daemon, move |tx| {
+            bound::harness::write(&daemon, move |tx| {
                 let backlog: Vec<String> = tx
                     .rows::<v1::QueueItem>()
                     .iter()
@@ -4175,7 +4191,7 @@ mod owner_live_release {
                 )
                 .with_registry(&registry)
                 .with_providers(
-                    akort_daemon::harness::providers::production(&Default::default())
+                    akort_daemon_harness::provider_wiring::production(&Default::default())
                         .expect("installed providers"),
                 )
                 .with_launch_specs(test_specs()),
@@ -4186,7 +4202,7 @@ mod owner_live_release {
                 hibernator.clone(),
                 Arc::new(TurnLedger::manual(daemon.clone())),
             );
-            let turn = store::write(&daemon, |tx| Ok(store::turn_fence(tx, AGENT)))
+            let turn = bound::harness::write(&daemon, |tx| Ok(store::turn_fence(tx, AGENT)))
                 .await
                 .unwrap();
             let launched = hibernator
@@ -4198,7 +4214,7 @@ mod owner_live_release {
                 "{launched:?}"
             );
             let held = session.clone();
-            store::write(&daemon, move |tx| {
+            bound::harness::write(&daemon, move |tx| {
                 let handle = store::load(tx.sql, &held)?.expect("session");
                 store::hold_for_recovery(tx, &held, handle.fence())?;
                 Ok(())
@@ -4243,7 +4259,7 @@ mod owner_live_release {
 
         async fn set_checkpoint(&self, raw: &str) {
             let (key, raw) = (self.session.clone(), raw.to_owned());
-            store::write(&self.daemon, move |tx| {
+            bound::harness::write(&self.daemon, move |tx| {
                 let mut handle = store::load(tx.sql, &key)?.expect("session");
                 handle.checkpoint_ref = Some(raw);
                 store::put_handle(tx, &handle)
@@ -4254,7 +4270,7 @@ mod owner_live_release {
 
         async fn open_attempt(&self) {
             let key = self.session.clone();
-            store::write(&self.daemon, move |tx| {
+            bound::harness::write(&self.daemon, move |tx| {
                 let handle = store::load(tx.sql, &key)?.expect("session");
                 tx.internal()
                     .agents
@@ -4291,7 +4307,7 @@ mod owner_live_release {
                     matches!(
                         &item.body,
                         Some(v1::transcript_item::Body::Marker(marker))
-                            if marker.label.starts_with(akort_daemon::mission::OWNER_RECOVERED_COLD)
+                            if marker.label.starts_with(akort_daemon_mission::mission::OWNER_RECOVERED_COLD)
                     )
                 })
         }
@@ -4306,7 +4322,7 @@ mod owner_live_release {
 
         async fn submit_owner<R>(&self, request: R) -> v1::Receipt
         where
-            R: akort_daemon::Command,
+            R: akort_daemon_runtime::daemon::Command,
         {
             self.daemon.submit(&owner(), request).await.expect("submit")
         }
@@ -4345,7 +4361,7 @@ mod owner_live_release {
                 batch_id: rid(),
                 purpose: Some(v1::StagePurpose::MessageBody as i32),
                 ordinal: 0,
-                digest: akort_daemon::staging::digest(b"queued while held"),
+                digest: akort_daemon_kernel::staging::digest(b"queued while held"),
                 chunk: b"queued while held".to_vec(),
                 final_chunk: true,
             })
@@ -4435,7 +4451,7 @@ mod owner_live_release {
         assert_eq!(rig.state().await, HandleState::Hibernated);
 
         let rig = LiveRig::held("olr-other-pin").await;
-        store::write(&rig.daemon, |tx| {
+        bound::harness::write(&rig.daemon, |tx| {
             store::put_live_pin(
                 tx,
                 &SessionKey {
@@ -4480,7 +4496,7 @@ mod owner_live_release {
             .await
             .expect("spawn");
         let (held, first) = (other.clone(), rig.session.clone());
-        store::write(&rig.daemon, move |tx| {
+        bound::harness::write(&rig.daemon, move |tx| {
             let warm = SessionHandle {
                 key: held.clone(),
                 external_session_id: Some(launched.external_session_id.clone()),
@@ -4679,7 +4695,7 @@ mod owner_live_release {
             "claude",
             RuntimeClass::PerSessionSubprocess,
         ));
-        let mut config = akort_daemon::harness::hibernation::HibernatorConfig::from_daemon(&daemon);
+        let mut config = akort_daemon_harness::hibernation::HibernatorConfig::from_daemon(&daemon);
         config.exit_timeout = std::time::Duration::from_millis(200);
         let hibernator = Hibernator::new(
             daemon.clone(),
@@ -4699,7 +4715,7 @@ mod owner_live_release {
         launch.pid = Some(child.id());
         launch.start_identity = Some("alive".into());
         let held = session.clone();
-        store::write(&daemon, move |tx| {
+        bound::harness::write(&daemon, move |tx| {
             store::put_live_pin(tx, &held);
             let warm = store::create_warm(tx, &held, &launch, 0)?;
             store::hold_for_recovery(tx, &held, warm.fence())?;
@@ -4735,7 +4751,7 @@ mod owner_live_release {
                 RuntimeClass::PerSessionSubprocess,
             ));
             let mut config =
-                akort_daemon::harness::hibernation::HibernatorConfig::from_daemon(&daemon);
+                akort_daemon_harness::hibernation::HibernatorConfig::from_daemon(&daemon);
             config.exit_timeout = std::time::Duration::from_millis(200);
             let hibernator = Hibernator::new(
                 daemon.clone(),
@@ -4755,7 +4771,7 @@ mod owner_live_release {
             launch.pid = Some(child.id());
             launch.start_identity = Some("alive".into());
             let row = session.clone();
-            store::write(&daemon, move |tx| {
+            bound::harness::write(&daemon, move |tx| {
                 store::put_live_pin(tx, &row);
                 let warm = store::create_warm(tx, &row, &launch, 0)?;
                 if state == HandleState::Hibernating {
@@ -4777,7 +4793,7 @@ mod owner_live_release {
 
     #[tokio::test]
     async fn h1_local_v1_terminate_checks_exact_binding_token() {
-        use akort_daemon::harness::adapters::local_v1::{LocalOpenAiV1, LocalV1Config};
+        use akort_daemon_harness::adapters::local_v1::{LocalOpenAiV1, LocalV1Config};
 
         let adapter = LocalOpenAiV1::new(unused_endpoint());
         let session = SessionKey {
@@ -4826,8 +4842,8 @@ mod owner_live_release {
 
     #[tokio::test]
     async fn h1_local_v1_terminate_fences_in_flight_post_and_waits_for_stream_exit() {
-        use akort_daemon::harness::adapters::local_v1::{LocalOpenAiV1, LocalV1Config};
-        use akort_daemon::harness::pool::{TurnObserver, TurnOutcome, TurnRequest};
+        use akort_daemon_harness::adapters::local_v1::{LocalOpenAiV1, LocalV1Config};
+        use akort_providers::pool::{TurnObserver, TurnOutcome, TurnRequest};
         use std::sync::atomic::{AtomicBool, Ordering};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
@@ -4903,7 +4919,7 @@ mod owner_live_release {
             fn on_usage<'a>(
                 &'a self,
                 _agent_id: &'a str,
-                _sample: akort_daemon::mcp::advisories::UsageSample,
+                _sample: akort_daemon_kernel::usage::UsageSample,
             ) -> Io<'a, ()> {
                 Box::pin(async {})
             }
@@ -4920,7 +4936,7 @@ mod owner_live_release {
             fn on_command<'a>(
                 &'a self,
                 _agent_id: &'a str,
-                _sample: akort_daemon::mcp::advisories::CommandSample,
+                _sample: akort_daemon_kernel::usage::CommandSample,
             ) -> Io<'a, ()> {
                 Box::pin(async {})
             }
@@ -5011,19 +5027,20 @@ mod owner_live_release {
     #[cfg(unix)]
     #[tokio::test]
     async fn h1_replacement_local_v1_not_running_never_proves_text_cancel_exit() {
-        use akort_daemon::harness::adapters::local_v1::{LocalOpenAiV1, LocalV1Config};
-        use akort_daemon::harness::runner::PoolRunner;
-        use akort_daemon::harness::settle::TurnLedger;
-        use akort_daemon::mission::{OUTBOX_KIND_CANCEL_TURN, cancel_intent_key};
-        use akort_daemon::state::{
+        use akort_daemon_harness::adapters::local_v1::{LocalOpenAiV1, LocalV1Config};
+        use akort_daemon_harness::runner::PoolRunner;
+        use akort_daemon_harness::settle::TurnLedger;
+        use akort_daemon_kernel::outbox::OUTBOX_KIND_CANCEL_TURN;
+        use akort_daemon_kernel::state::{
             ActiveAttempt, AttemptDaemon, AttemptKey, AttemptKind, AttemptPhase,
         };
+        use akort_daemon_mission::mission::cancel_intent_key;
 
         let dir = TestDir::new("h1-replacement-local-v1");
         let clock = common::clock();
         let daemon = AkortDaemon::open(
             DaemonConfig::new(dir.path())
-                .with_environment(akort_daemon::fixture::ids::ENV_LOCAL, "local")
+                .with_environment(akort_daemon_runtime::fixture::ids::ENV_LOCAL, "local")
                 .with_clock(clock.clone()),
         )
         .expect("open daemon");
@@ -5054,7 +5071,7 @@ mod owner_live_release {
             },
         };
         let cancel_key = cancel_intent_key(&attempt.intent_key);
-        let current_inst = akort_daemon::daemon::DaemonInstance::current()
+        let current_inst = akort_daemon_containment::daemon::instance::DaemonInstance::current()
             .expect("current daemon instance")
             .encode();
         let (s_clone, l_clone, a_clone, c_clone, inst) = (
@@ -5064,7 +5081,7 @@ mod owner_live_release {
             cancel_key.clone(),
             current_inst,
         );
-        store::write(&daemon, move |tx| {
+        bound::harness::write(&daemon, move |tx| {
             tx.put(v1::Agent {
                 r#ref: Some(tx.make_ref("agents", "a1", 1)),
                 thread_id: "th-a1".into(),
@@ -5114,13 +5131,13 @@ mod owner_live_release {
         // Replacement LocalOpenAiV1 does NOT own `launch`: its `NotRunning` must NEVER prove exit!
         let replacement = Arc::new(LocalOpenAiV1::new(LocalV1Config::default()));
         let rep_registry =
-            akort_daemon::harness::pool::RuntimeTable::empty().with(replacement.clone());
+            akort_providers::registry::RuntimeTable::empty().with(replacement.clone());
         let rep_hib = Arc::new(
             Hibernator::new(
                 daemon.clone(),
                 Arc::new(FakeSampler::new(10.0)),
                 clock.clone(),
-                Arc::new(akort_daemon::process::ProcfsHost),
+                Arc::new(akort_daemon_containment::process::ProcfsHost),
             )
             .with_launch_specs(test_specs())
             .with_adapter("local-v1", replacement),
@@ -5157,13 +5174,13 @@ mod owner_live_release {
 
         // Now run with the OWNING LocalOpenAiV1 adapter: it proves termination via `Unbound`!
         let own_registry =
-            akort_daemon::harness::pool::RuntimeTable::empty().with(owner_adapter.clone());
+            akort_providers::registry::RuntimeTable::empty().with(owner_adapter.clone());
         let own_hib = Arc::new(
             Hibernator::new(
                 daemon.clone(),
                 Arc::new(FakeSampler::new(10.0)),
                 clock,
-                Arc::new(akort_daemon::process::ProcfsHost),
+                Arc::new(akort_daemon_containment::process::ProcfsHost),
             )
             .with_launch_specs(test_specs())
             .with_adapter("local-v1", owner_adapter),
@@ -5202,11 +5219,12 @@ mod owner_live_release {
 
     #[tokio::test]
     async fn h1_text_cancel_stamped_by_live_other_daemon_never_settles() {
-        use akort_daemon::daemon::{DaemonInstance, instance_gone};
-        use akort_daemon::mission::{OUTBOX_KIND_CANCEL_TURN, cancel_intent_key};
-        use akort_daemon::state::{
+        use akort_daemon_containment::daemon::instance::{DaemonInstance, instance_gone};
+        use akort_daemon_kernel::outbox::OUTBOX_KIND_CANCEL_TURN;
+        use akort_daemon_kernel::state::{
             ActiveAttempt, AttemptDaemon, AttemptKey, AttemptKind, AttemptPhase,
         };
+        use akort_daemon_mission::mission::cancel_intent_key;
 
         let dir = TestDir::new("h1-live-other-daemon-cancel");
         let daemon = AkortDaemon::open(DaemonConfig::new(dir.path())).expect("open daemon");
@@ -5252,7 +5270,7 @@ mod owner_live_release {
         };
         let cancel_key = cancel_intent_key(&attempt.intent_key);
         let (a_clone, c_clone, other_enc) = (attempt.clone(), cancel_key.clone(), other.encode());
-        store::write(&daemon, move |tx| {
+        bound::harness::write(&daemon, move |tx| {
             let meta = tx.internal().agents.entry("a1".into()).or_default();
             meta.active_attempt = Some(a_clone.clone());
             meta.attempt_daemon = Some(AttemptDaemon {
@@ -5281,7 +5299,7 @@ mod owner_live_release {
         }
         .encode();
         let (s_probe, inst) = (session.clone(), current_inst.clone());
-        let while_alive = store::write(&daemon, move |tx| {
+        let while_alive = bound::harness::write(&daemon, move |tx| {
             store::owner_settles_on(tx, &s_probe, &inst, &|enc| instance_gone(enc, &host))
         })
         .await
@@ -5294,7 +5312,7 @@ mod owner_live_release {
         alive.store(false, std::sync::atomic::Ordering::SeqCst);
         let host_after = ToggleHost(alive);
         let (s_probe, inst) = (session.clone(), current_inst);
-        let after_exit = store::write(&daemon, move |tx| {
+        let after_exit = bound::harness::write(&daemon, move |tx| {
             store::owner_settles_on(tx, &s_probe, &inst, &|enc| instance_gone(enc, &host_after))
         })
         .await
@@ -5310,7 +5328,7 @@ mod owner_live_release {
     #[cfg(unix)]
     #[tokio::test]
     async fn h2_rebuilding_hibernator_in_original_daemon_never_settles_live_acked_seed() {
-        use akort_daemon::state::{
+        use akort_daemon_kernel::state::{
             ActiveAttempt, AttemptDaemon, AttemptKey, AttemptKind, AttemptPhase,
         };
 
@@ -5345,12 +5363,12 @@ mod owner_live_release {
                 provider_turn_id: Some("seed-ack-h2".into()),
             },
         };
-        let current_inst = akort_daemon::daemon::DaemonInstance::current()
+        let current_inst = akort_daemon_containment::daemon::instance::DaemonInstance::current()
             .expect("current daemon instance")
             .encode();
         let (s_clone, l_clone, seed_clone, inst) =
             (session.clone(), launch.clone(), seed.clone(), current_inst);
-        store::write(&daemon, move |tx| {
+        bound::harness::write(&daemon, move |tx| {
             tx.put(v1::Agent {
                 r#ref: Some(tx.make_ref("agents", "a1", 1)),
                 thread_id: "th-a1".into(),
@@ -5381,7 +5399,7 @@ mod owner_live_release {
             daemon.clone(),
             Arc::new(FakeSampler::new(10.0)),
             clock,
-            Arc::new(akort_daemon::process::ProcfsHost),
+            Arc::new(akort_daemon_containment::process::ProcfsHost),
         )
         .with_launch_specs(test_specs())
         .with_adapter("local-v1", local);
@@ -5400,8 +5418,8 @@ mod owner_live_release {
 
     #[tokio::test]
     async fn h2_ambiguous_effects_hold_without_consuming_boot_absence() {
-        use akort_daemon::daemon::DaemonInstance;
-        use akort_daemon::state::{
+        use akort_daemon_containment::daemon::instance::DaemonInstance;
+        use akort_daemon_kernel::state::{
             ActiveAttempt, AttemptDaemon, AttemptKey, AttemptKind, AttemptPhase,
         };
 
@@ -5453,7 +5471,7 @@ mod owner_live_release {
             seed.clone(),
             dead.encode(),
         );
-        store::write(&daemon, move |tx| {
+        bound::harness::write(&daemon, move |tx| {
             tx.put(v1::Agent {
                 r#ref: Some(tx.make_ref("agents", "a1", 1)),
                 thread_id: "th-a1".into(),
@@ -5514,8 +5532,8 @@ mod owner_live_release {
     #[cfg(unix)]
     #[tokio::test]
     async fn h3_procfs_less_flock_instance_recovers_across_real_restart() {
-        use akort_daemon::daemon::DaemonInstance;
-        use akort_daemon::state::{
+        use akort_daemon_containment::daemon::instance::DaemonInstance;
+        use akort_daemon_kernel::state::{
             ActiveAttempt, AttemptDaemon, AttemptKey, AttemptKind, AttemptPhase,
         };
 
@@ -5564,7 +5582,7 @@ mod owner_live_release {
                 seed.clone(),
                 flock_inst.encode(),
             );
-            store::write(&d1, move |tx| {
+            bound::harness::write(&d1, move |tx| {
                 tx.put(v1::Agent {
                     r#ref: Some(tx.make_ref("agents", "a1", 1)),
                     thread_id: "th-a1".into(),
@@ -5601,7 +5619,7 @@ mod owner_live_release {
                 d2.clone(),
                 Arc::new(FakeSampler::new(10.0)),
                 clock.clone(),
-                Arc::new(akort_daemon::process::ProcfsHost),
+                Arc::new(akort_daemon_containment::process::ProcfsHost),
             )
             .with_launch_specs(test_specs())
             .with_adapter("local-v1", local2);
@@ -5617,7 +5635,7 @@ mod owner_live_release {
             );
             // Reset handle back to Warm to simulate Daemon 3 opening after real process exit.
             let s_reset = session.clone();
-            store::write(&d2, move |tx| {
+            bound::harness::write(&d2, move |tx| {
                 let mut row = store::load(tx.sql, &s_reset)?.expect("handle");
                 row.state = HandleState::Warm;
                 store::put_handle(tx, &row)?;
@@ -5637,7 +5655,7 @@ mod owner_live_release {
             d3.clone(),
             Arc::new(FakeSampler::new(10.0)),
             clock,
-            Arc::new(akort_daemon::process::ProcfsHost),
+            Arc::new(akort_daemon_containment::process::ProcfsHost),
         )
         .with_launch_specs(test_specs())
         .with_adapter("local-v1", local3);
@@ -5656,9 +5674,9 @@ mod owner_live_release {
 
     #[tokio::test]
     async fn h3_clean_drain_handoff_lets_the_successor_settle_an_open_seed() {
-        use akort_daemon::daemon::DaemonInstance;
-        use akort_daemon::harness::adapters::local_v1::{LocalOpenAiV1, LocalV1Config};
-        use akort_daemon::state::{
+        use akort_daemon_containment::daemon::instance::DaemonInstance;
+        use akort_daemon_harness::adapters::local_v1::{LocalOpenAiV1, LocalV1Config};
+        use akort_daemon_kernel::state::{
             ActiveAttempt, AttemptDaemon, AttemptKey, AttemptKind, AttemptPhase,
         };
 
@@ -5711,7 +5729,7 @@ mod owner_live_release {
                 seed1.clone(),
                 owner_inst.encode(),
             );
-            store::write(&d1, move |tx| {
+            bound::harness::write(&d1, move |tx| {
                 tx.put(v1::Agent {
                     r#ref: Some(tx.make_ref("agents", "a1", 1)),
                     thread_id: "th-a1".into(),
@@ -5781,9 +5799,9 @@ mod owner_live_release {
 
     #[tokio::test]
     async fn h1_local_v1_terminate_waits_for_earlier_overlapping_observer_after_second_turn() {
-        use akort_daemon::Io;
-        use akort_daemon::harness::adapters::local_v1::{LocalOpenAiV1, LocalV1Config};
-        use akort_daemon::harness::pool::{TurnAttempt, TurnObserver, TurnOutcome, TurnRequest};
+        use akort_daemon_harness::adapters::local_v1::{LocalOpenAiV1, LocalV1Config};
+        use akort_daemon_kernel::Io;
+        use akort_providers::pool::{TurnAttempt, TurnObserver, TurnOutcome, TurnRequest};
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
@@ -5798,7 +5816,7 @@ mod owner_live_release {
             fn on_usage<'a>(
                 &'a self,
                 _agent_id: &'a str,
-                _sample: akort_daemon::mcp::advisories::UsageSample,
+                _sample: akort_daemon_kernel::usage::UsageSample,
             ) -> Io<'a, ()> {
                 Box::pin(async {})
             }
@@ -5813,7 +5831,7 @@ mod owner_live_release {
             fn on_command<'a>(
                 &'a self,
                 _agent_id: &'a str,
-                _sample: akort_daemon::mcp::advisories::CommandSample,
+                _sample: akort_daemon_kernel::usage::CommandSample,
             ) -> Io<'a, ()> {
                 Box::pin(async {})
             }
@@ -5968,10 +5986,10 @@ mod owner_live_release {
     #[cfg(unix)]
     #[tokio::test]
     async fn h1_owner_recovery_rejects_unbound_proof_for_mismatched_gen_or_bind_token() {
-        use akort_daemon::harness::adapters::local_v1::LocalOpenAiV1;
-        use akort_daemon::harness::runner::PoolRunner;
-        use akort_daemon::harness::settle::TurnLedger;
-        use akort_daemon::state::{
+        use akort_daemon_harness::adapters::local_v1::LocalOpenAiV1;
+        use akort_daemon_harness::runner::PoolRunner;
+        use akort_daemon_harness::settle::TurnLedger;
+        use akort_daemon_kernel::state::{
             ActiveAttempt, AttemptDaemon, AttemptKey, AttemptKind, AttemptPhase,
         };
 
@@ -5979,7 +5997,7 @@ mod owner_live_release {
         let clock = common::clock();
         let daemon = AkortDaemon::open(
             DaemonConfig::new(dir.path())
-                .with_environment(akort_daemon::fixture::ids::ENV_LOCAL, "local")
+                .with_environment(akort_daemon_runtime::fixture::ids::ENV_LOCAL, "local")
                 .with_clock(clock.clone()),
         )
         .expect("open daemon");
@@ -6016,11 +6034,11 @@ mod owner_live_release {
                 provider_turn_id: None,
             },
         };
-        let current_inst = akort_daemon::daemon::DaemonInstance::current()
+        let current_inst = akort_daemon_containment::daemon::instance::DaemonInstance::current()
             .expect("current daemon instance")
             .encode();
         let (s_clone, l_clone, a_clone) = (session.clone(), launch.clone(), mismatched.clone());
-        store::write(&daemon, move |tx| {
+        bound::harness::write(&daemon, move |tx| {
             tx.put(v1::Agent {
                 r#ref: Some(tx.make_ref("agents", "a1", 1)),
                 thread_id: "th-a1".into(),
@@ -6059,13 +6077,13 @@ mod owner_live_release {
             .expect("owner resume");
         common::assert_accepted(&resumed);
 
-        let registry = akort_daemon::harness::pool::RuntimeTable::empty().with(adapter.clone());
+        let registry = akort_providers::registry::RuntimeTable::empty().with(adapter.clone());
         let hib = Arc::new(
             Hibernator::new(
                 daemon.clone(),
                 Arc::new(FakeSampler::new(10.0)),
                 clock,
-                Arc::new(akort_daemon::process::ProcfsHost),
+                Arc::new(akort_daemon_containment::process::ProcfsHost),
             )
             .with_launch_specs(test_specs())
             .with_adapter("local-v1", adapter),
@@ -6098,7 +6116,7 @@ mod owner_live_release {
             ..mismatched
         };
         let gen_clone = mismatched_gen.clone();
-        store::write(&daemon, move |tx| {
+        bound::harness::write(&daemon, move |tx| {
             tx.internal()
                 .agents
                 .get_mut("a1")
@@ -6126,9 +6144,9 @@ mod owner_live_release {
 
     #[tokio::test]
     async fn h3_replacement_adapter_drain_never_writes_clean_drain_for_open_attempt() {
-        use akort_daemon::daemon::DaemonInstance;
-        use akort_daemon::harness::adapters::local_v1::{LocalOpenAiV1, LocalV1Config};
-        use akort_daemon::state::{
+        use akort_daemon_containment::daemon::instance::DaemonInstance;
+        use akort_daemon_harness::adapters::local_v1::{LocalOpenAiV1, LocalV1Config};
+        use akort_daemon_kernel::state::{
             ActiveAttempt, AttemptDaemon, AttemptKey, AttemptKind, AttemptPhase,
         };
 
@@ -6182,7 +6200,7 @@ mod owner_live_release {
                 seed1.clone(),
                 owner_inst.encode(),
             );
-            store::write(&d1, move |tx| {
+            bound::harness::write(&d1, move |tx| {
                 tx.put(v1::Agent {
                     r#ref: Some(tx.make_ref("agents", "a1", 1)),
                     thread_id: "th-a1".into(),
@@ -6259,8 +6277,8 @@ mod owner_live_release {
     #[cfg(unix)]
     #[tokio::test]
     async fn h3_dropping_hibernator_retains_process_flock_lease_while_process_alive() {
-        use akort_daemon::daemon::DaemonInstance;
-        use akort_daemon::state::{
+        use akort_daemon_containment::daemon::instance::DaemonInstance;
+        use akort_daemon_kernel::state::{
             ActiveAttempt, AttemptDaemon, AttemptKey, AttemptKind, AttemptPhase,
         };
 
@@ -6311,7 +6329,7 @@ mod owner_live_release {
                 seed1.clone(),
                 flock_inst.encode(),
             );
-            store::write(&d1, move |tx| {
+            bound::harness::write(&d1, move |tx| {
                 tx.put(v1::Agent {
                     r#ref: Some(tx.make_ref("agents", "a1", 1)),
                     thread_id: "th-a1".into(),
@@ -6340,7 +6358,7 @@ mod owner_live_release {
                 d1.clone(),
                 Arc::new(FakeSampler::new(10.0)),
                 clock.clone(),
-                Arc::new(akort_daemon::process::ProcfsHost),
+                Arc::new(akort_daemon_containment::process::ProcfsHost),
             )
             .with_launch_specs(test_specs())
             .with_adapter("local-v1", local1);
@@ -6351,7 +6369,7 @@ mod owner_live_release {
         };
 
         assert!(
-            !flock_inst.verifiably_gone(&akort_daemon::process::ProcfsHost),
+            !flock_inst.verifiably_gone(&akort_daemon_containment::process::ProcfsHost),
             "process-lifetime flock lease must stay locked after dropping Hibernator while process is alive"
         );
         let d2 = AkortDaemon::open(
@@ -6364,7 +6382,7 @@ mod owner_live_release {
             d2.clone(),
             Arc::new(FakeSampler::new(10.0)),
             clock,
-            Arc::new(akort_daemon::process::ProcfsHost),
+            Arc::new(akort_daemon_containment::process::ProcfsHost),
         )
         .with_launch_specs(test_specs())
         .with_adapter(
@@ -6385,13 +6403,13 @@ mod owner_live_release {
 
     #[tokio::test]
     async fn h3_drain_respects_late_deadline_when_in_process_terminate_stalls() {
-        use akort_daemon::Io;
-        use akort_daemon::daemon::DaemonInstance;
-        use akort_daemon::harness::adapters::local_v1::{LocalOpenAiV1, LocalV1Config};
-        use akort_daemon::harness::pool::{TurnAttempt, TurnObserver, TurnOutcome, TurnRequest};
-        use akort_daemon::state::{
+        use akort_daemon_containment::daemon::instance::DaemonInstance;
+        use akort_daemon_harness::adapters::local_v1::{LocalOpenAiV1, LocalV1Config};
+        use akort_daemon_kernel::Io;
+        use akort_daemon_kernel::state::{
             ActiveAttempt, AttemptDaemon, AttemptKey, AttemptKind, AttemptPhase,
         };
+        use akort_providers::pool::{TurnAttempt, TurnObserver, TurnOutcome, TurnRequest};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
 
@@ -6403,7 +6421,7 @@ mod owner_live_release {
             fn on_usage<'a>(
                 &'a self,
                 _agent_id: &'a str,
-                _sample: akort_daemon::mcp::advisories::UsageSample,
+                _sample: akort_daemon_kernel::usage::UsageSample,
             ) -> Io<'a, ()> {
                 Box::pin(async {})
             }
@@ -6418,7 +6436,7 @@ mod owner_live_release {
             fn on_command<'a>(
                 &'a self,
                 _agent_id: &'a str,
-                _sample: akort_daemon::mcp::advisories::CommandSample,
+                _sample: akort_daemon_kernel::usage::CommandSample,
             ) -> Io<'a, ()> {
                 Box::pin(async {})
             }
@@ -6526,7 +6544,7 @@ mod owner_live_release {
                 seed1.clone(),
                 owner_inst.encode(),
             );
-            store::write(&d1, move |tx| {
+            bound::harness::write(&d1, move |tx| {
                 tx.put(v1::Agent {
                     r#ref: Some(tx.make_ref("agents", "a1", 1)),
                     thread_id: "th-a1".into(),

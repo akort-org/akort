@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! `run_ready` over designs that together need more disk checks than one request may make.
 
-use akort_daemon::v1::{IssueCode, ReceiptPhase, Ref};
 use akort_daemon_plan_engine::plan_engine::launch_ready;
+use akort_proto::v1::{IssueCode, ReceiptPhase, Ref};
 
 use super::super::adopt_gate::host;
 use super::support::{Workspace, run_request};

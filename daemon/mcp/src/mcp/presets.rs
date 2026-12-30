@@ -2,11 +2,11 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use akort_daemon_mission::harness::MCP_SERVER_GENERATION_META_PREFIX;
 use akort_proto::v1;
 
 use crate::daemon::AkortDaemon;
 use crate::design::mcp::{ROOT_FLAG, SUBCOMMAND};
-use crate::harness::MCP_SERVER_GENERATION_META_PREFIX;
 use crate::mcp::pool::{
     ConfigValue, ExternalMcpPool, ExternalMcpServerConfig, ExternalMcpTransport,
     MCP_SERVER_CONFIG_META_PREFIX,

@@ -2,11 +2,10 @@
 
 use std::path::Path;
 
-use akort_daemon::AkortDaemon;
-use akort_daemon::error::DaemonError;
-use akort_daemon::storage::{EventPage, LoggedEvent, read_events};
+use akort_daemon_kernel::error::DaemonError;
 use akort_daemon_kernel::storage::codec::{self, MIN_SNAPSHOT_BYTES};
-use akort_daemon_kernel::storage::with_coherent_snapshot;
+use akort_daemon_kernel::storage::{EventPage, LoggedEvent, read_events, with_coherent_snapshot};
+use akort_daemon_runtime::daemon::AkortDaemon;
 use rusqlite::{Connection, OpenFlags};
 
 /// The tables with a `codec` column, and what names one of their rows.

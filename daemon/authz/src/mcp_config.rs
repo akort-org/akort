@@ -1,11 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use akort_daemon_kernel::identity::Actor;
 use akort_proto::v1;
 use http::Uri;
 use serde_json::json;
 
 use crate::authz::{ActorKind, CanonicalRole};
-use crate::daemon::Actor;
 use crate::mcp::catalog::MCP_TOOL_PREFIX;
 use crate::mcp_error::McpError;
 

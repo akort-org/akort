@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
-use akort_daemon::v1;
+use akort_proto::v1;
 use akort_rpc::v1::mission_service_client::MissionServiceClient;
 use akort_rpc::v1::project_service_client::ProjectServiceClient;
 use akort_rpc::v1::routing_service_client::RoutingServiceClient;
@@ -22,7 +22,7 @@ pub struct Auth(MetadataValue<Ascii>);
 
 impl tonic::service::Interceptor for Auth {
     fn call(&mut self, mut req: tonic::Request<()>) -> Result<tonic::Request<()>, tonic::Status> {
-        use akort_daemon::server::{ACTOR_HEADER, CREDENTIAL_HEADER, DEVICE_HEADER};
+        use akort_daemon_runtime::server::{ACTOR_HEADER, CREDENTIAL_HEADER, DEVICE_HEADER};
         let metadata = req.metadata_mut();
         metadata.insert(ACTOR_HEADER, MetadataValue::from_static("owner"));
         metadata.insert(DEVICE_HEADER, MetadataValue::from_static(DEVICE));
@@ -51,7 +51,9 @@ pub struct Thread {
 
 impl Api {
     pub async fn connect(sandbox: &Sandbox, daemon: &Akortd) -> Self {
-        let socket: PathBuf = sandbox.state().join(akort_daemon::daemon::UNIX_SOCKET_FILE);
+        let socket: PathBuf = sandbox
+            .state()
+            .join(akort_daemon_kernel::ipc::UNIX_SOCKET_FILE);
         let token = std::fs::read_to_string(token_file(&sandbox.state())).expect("session token");
         let auth = Auth(token.trim().parse().expect("token header"));
         let channel = Endpoint::try_from("http://[::1]:50051")
@@ -302,7 +304,7 @@ impl Api {
             batch_id: format!("batch-{}", uuid::Uuid::now_v7()),
             purpose: Some(v1::StagePurpose::MessageBody as i32),
             ordinal: 0,
-            digest: akort_daemon::staging::digest(text.as_bytes()),
+            digest: akort_daemon_kernel::staging::digest(text.as_bytes()),
             chunk: text.as_bytes().to_vec(),
             final_chunk: true,
         };
@@ -399,7 +401,7 @@ impl Api {
 }
 
 fn token_file(state: &Path) -> PathBuf {
-    state.join(akort_daemon::daemon::SESSION_TOKEN_FILE)
+    state.join(akort_daemon_kernel::ipc::SESSION_TOKEN_FILE)
 }
 
 pub fn reference(kind: &str, id: &str) -> v1::Ref {

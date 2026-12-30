@@ -1485,7 +1485,7 @@ mod tests {
         let rpcs = receipt_rpcs();
         let mut allowed = 0;
         for (path, request_type) in &rpcs {
-            let daemon = akort_daemon::mesh::forward::method_path(request_type);
+            let daemon = akort_daemon_runtime::mesh_rpc::forward::method_path(request_type);
             assert!(
                 daemon.is_none_or(|daemon| daemon == path),
                 "{request_type}: daemon path {daemon:?} differs from shadow {path}"

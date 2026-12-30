@@ -28,13 +28,8 @@ use tokio_rustls::client::TlsStream;
 use tonic::transport::{Channel, Endpoint, Uri};
 use zeroize::Zeroizing;
 
+use crate::identity::{ChannelBinding, DeviceKeys, MeshError, ObservedConnection};
 use crate::{ClientError, v1};
-
-pub use crate::identity::{
-    ChannelBinding, DEVICE_KEYS_LEN, DeviceKeys, ForwardOptions, MAX_SIGNED_TTL_MS, MeshError,
-    ObservedConnection, sign_forwarded_command, sign_read_proof,
-};
-pub use crate::pairing::{PendingContext, PendingPair};
 
 const TUNNEL_PIPE_BYTES: usize = 256 * 1024;
 const TUNNEL_CHUNK_BYTES: usize = 64 * 1024;
@@ -557,7 +552,7 @@ pub async fn connect_grpc_tls(
 }
 
 /// [`connect_grpc_tls`] checking SPKI coverage against `clock` instead of wall time.
-pub async fn connect_grpc_tls_with_clock(
+async fn connect_grpc_tls_with_clock(
     authority: &str,
     pins: &MeshPins,
     clock: ClockMs,
@@ -612,13 +607,6 @@ pub async fn dial_noise<S: AsyncRead + AsyncWrite + Unpin>(
 }
 
 /// Mode 2: a fresh tunnel connection, node key, `session_id` and IK every time.
-pub async fn coord_connect(
-    tunnel_url: &str,
-    peer: &CoordPeer,
-) -> Result<(NoiseStream<TunnelPipe>, ChannelBinding), MeshError> {
-    coord_dial(tunnel_url, peer, None).await
-}
-
 /// `tls: None` trusts the bundled web roots for the relay.
 pub(crate) async fn coord_dial(
     tunnel_url: &str,

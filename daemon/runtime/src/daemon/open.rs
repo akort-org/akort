@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 
+use akort_daemon_mission::remote;
 use akort_design_host::DesignJobs;
 use akort_proto::v1;
 use tokio::sync::{Notify, watch};
@@ -12,10 +13,11 @@ use super::{
     lock_state_dir_for_open, reconcile_bridge_files_at, record_store_owner,
 };
 use crate::bound::account_fence::RoutingAccountFence;
+use crate::bound::title;
 use crate::design::preview::DesignPreviewer;
 use crate::error::DaemonError;
 use crate::storage::{self, OpenOptions, Store};
-use crate::{fixture, mesh, mission, remote};
+use crate::{fixture, mesh};
 
 /// Contained git refuses sandbox paths that overlap the state dir, so the work root never may.
 fn check_mesh_work_root(state_dir: &Path, root: &Path) -> Result<PathBuf, DaemonError> {
@@ -69,7 +71,7 @@ impl AkortDaemon {
         let mesh = mesh::MeshHost::new(config.mesh_clock.clone());
         let mesh_boot = mesh.clone();
         let (state_dir_pin, state_lock) = if !state_dir.as_os_str().is_empty() {
-            let pin = crate::ipc::open_verified_state_dir(&state_dir)?;
+            let pin = akort_daemon_kernel::ipc::open_verified_state_dir(&state_dir)?;
             let lock = lock_state_dir_for_open(&state_dir, acquire_state_lock)?;
             // Before the owner record, host keys and credentials, so a refused directory gains nothing of ours.
             storage::refuse_foreign_database(&state_dir)?;
@@ -136,7 +138,7 @@ impl AkortDaemon {
             },
         )?;
         if !state_dir.as_os_str().is_empty() {
-            crate::ipc::write_private_file(
+            akort_daemon_kernel::ipc::write_private_file(
                 &state_dir,
                 SESSION_TOKEN_FILE,
                 owner_session_token.as_bytes(),
@@ -202,7 +204,7 @@ impl AkortDaemon {
             })),
         });
         let _ = daemon.self_weak.set(Arc::downgrade(&daemon));
-        mission::title::recover_pending_auto_titles(&daemon);
+        title::recover_pending_auto_titles(&daemon);
         Ok(daemon)
     }
 

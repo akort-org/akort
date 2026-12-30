@@ -1,25 +1,25 @@
-use akort_proto::v1;
-use akort_proto::v1::IssueCode;
-
-use crate::bound::update_status::{is_replayed_request, prepare_post_commit_dispatcher};
-use crate::daemon::{Actor, AkortDaemon};
-use crate::error::{invalid, issue, not_found};
-use crate::updater::control::{
+use akort_daemon_updater::updater::control::{
     AdmittedUpdateOp, AdmittedUpdateOpKind, DEFAULT_BETA_MANIFEST_URL, DEFAULT_STABLE_MANIFEST_URL,
     MAX_DRAIN_GRACE_SECS, PersistedCandidate, PersistedPolicy, check_expected_revision,
     current_target_for, current_version_for, effective_overrides, read_current_schema_version,
     read_persisted_state, recheck_candidate_policy, record_runtime_error, runtime_for,
     stage_policy_for, try_begin_stage, wait_for_post_commit,
 };
-use crate::updater::manifest::{
+use akort_daemon_updater::updater::manifest::{
     MAX_ARTIFACT_SIZE_BYTES, MAX_MANIFEST_BYTES, ManifestVerifyOptions,
     RELEASE_SIGNING_PUBLIC_KEY_B64URL, parse_verifying_key, validate_safe_version,
     validate_update_url, verify_manifest_with,
 };
-use crate::updater::stage::{
+use akort_daemon_updater::updater::stage::{
     DEFAULT_REQUEST_TIMEOUT, StagedUpdate, fetch_bytes_capped, stage_candidate,
     verify_staged_update,
 };
+use akort_proto::v1;
+use akort_proto::v1::IssueCode;
+
+use crate::bound::update_status::{is_replayed_request, prepare_post_commit_dispatcher};
+use crate::daemon::{Actor, AkortDaemon};
+use crate::error::{invalid, issue, not_found};
 
 pub(crate) async fn admit_check_for_update(
     daemon: &AkortDaemon,

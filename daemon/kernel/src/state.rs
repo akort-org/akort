@@ -647,7 +647,7 @@ pub enum HoldReason {
     SettleFailed {
         attempt: ActiveAttempt,
         /// The attempt's usage, never written to `usage_calls`; the Owner resume replays it.
-        usage: Vec<crate::mcp::advisories::UsageSample>,
+        usage: Vec<crate::usage::UsageSample>,
         /// The transcript tail that was never written.
         truncated_bytes: u64,
         truncated_rows: u32,
@@ -1033,7 +1033,7 @@ pub struct InternalState {
     pub lane_pr_order: BTreeMap<String, Vec<String>>,
     /// Mirror of the pipelining tables, loaded by `load_state`; never part of the JSON snapshot.
     #[serde(skip)]
-    pub pipelining: std::sync::Arc<crate::plan_engine::pipelining::PipeliningState>,
+    pub pipelining: std::sync::Arc<crate::pipelining::PipeliningState>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1200,7 +1200,7 @@ mod tests {
             },
             HoldReason::SettleFailed {
                 attempt,
-                usage: vec![crate::mcp::advisories::UsageSample {
+                usage: vec![crate::usage::UsageSample {
                     context_tokens: 3,
                     ..Default::default()
                 }],

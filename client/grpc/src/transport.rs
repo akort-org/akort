@@ -5,10 +5,9 @@ use crate::grpc::{
     GrpcAuth, UNIX_SOCKET_FILE, named_pipe_name, sibling_token_path, unix_socket_path,
     windows_pipe_name_for_sid,
 };
-use crate::identity::{DEFAULT_DESKTOP_DEVICE_ID, DEFAULT_OWNER_ACTOR};
+use crate::identity::{DEFAULT_DESKTOP_DEVICE_ID, DEFAULT_OWNER_ACTOR, MeshError};
 use crate::mesh::{
-    CoordPeer, MeshError, MeshPins, connect_coord, connect_coord_with_tls, connect_grpc_tls,
-    require_loopback,
+    CoordPeer, MeshPins, connect_coord, connect_coord_with_tls, connect_grpc_tls, require_loopback,
 };
 use crate::shadow::{ShadowBackend, ShadowControls};
 use crate::{AkortClient, ClientError, DeviceSigner, GrpcTransport};

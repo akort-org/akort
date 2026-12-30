@@ -6,23 +6,26 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::common;
-use akort_daemon::authz::CanonicalRole;
-use akort_daemon::docs::DocHints;
-use akort_daemon::error::Rejection;
-use akort_daemon::fixture::ids;
-use akort_daemon::mcp::advisories::{
-    AdvisoryTracker, CommandSample, DirectWorkThreshold, SampleSession, UsageSample,
-};
-use akort_daemon::mcp::auth::next_pin_generation;
-use akort_daemon::mcp::preamble::{
-    DocKind, RoleInstructionContext, build_role_instructions, estimate_tokens,
-};
-use akort_daemon::mcp::tools::list_tools_for_role;
-use akort_daemon::mcp::{McpError, McpTokenAuthority, MintTokenSpec, dispatch_builtin_tool};
-use akort_daemon::mission::rotation::{RotationSink, arm_rotation_in_tx, seed_line};
-use akort_daemon::plan_engine::scope::{check_scope_criteria, completion_gate};
-use akort_daemon::state::{AgentMeta, RotationState};
-use akort_daemon::{Actor, AkortDaemon, v1};
+use akort_daemon_authz::agent_tokens::next_pin_generation;
+use akort_daemon_authz::authz::CanonicalRole;
+use akort_daemon_authz::mcp_error::McpError;
+use akort_daemon_harness::doc_hints::DocHints;
+use akort_daemon_kernel::error::Rejection;
+use akort_daemon_kernel::identity::Actor;
+use akort_daemon_kernel::state::{AgentMeta, RotationState};
+use akort_daemon_kernel::tokens::estimate_tokens;
+use akort_daemon_kernel::usage::{CommandSample, DirectWorkThreshold, SampleSession, UsageSample};
+use akort_daemon_mcp::mcp::advisories::AdvisoryTracker;
+use akort_daemon_mcp::mcp::preamble::{RoleInstructionContext, build_role_instructions};
+use akort_daemon_mcp::mcp::tools::list_tools_for_role;
+use akort_daemon_mcp::mcp::{McpTokenAuthority, MintTokenSpec, dispatch_builtin_tool};
+use akort_daemon_mission::mission::rotation::{arm_rotation_in_tx, seed_line};
+use akort_daemon_plan_engine::plan_engine::scope::{check_scope_criteria, completion_gate};
+use akort_daemon_runtime::daemon::AkortDaemon;
+use akort_daemon_runtime::fixture::ids;
+use akort_daemon_supervisor::rotation_sink::RotationSink;
+use akort_daemon_workspace::docs::hints::DocKind;
+use akort_proto::v1;
 use common::{TestDir, clock, open_plain, open_seeded, owner};
 use serde_json::{Value, json};
 
@@ -236,7 +239,7 @@ fn upsert_args(id: &str, kind: &str, owns: &[&str], body: &str, head_sha: &str, 
 
 async fn docs_host<R: Send + 'static>(
     daemon: &AkortDaemon,
-    f: impl FnOnce(&mut akort_daemon::storage::Tx) -> Result<R, Rejection> + Send + 'static,
+    f: impl FnOnce(&mut akort_daemon_kernel::storage::Tx) -> Result<R, Rejection> + Send + 'static,
 ) -> Result<R, Rejection> {
     daemon.host(f).await.expect("host")
 }
@@ -448,7 +451,7 @@ async fn rotation_rig(role_key: &str, role: CanonicalRole) -> Rotation {
                      VALUES (?1, 'claude', 'anthropic', 'acct', 'warm', 2)",
                     rusqlite::params![rig_lead],
                 )
-                .map_err(|_| akort_daemon::error::issue(v1::IssueCode::Unsupported))?;
+                .map_err(|_| akort_daemon_kernel::error::issue(v1::IssueCode::Unsupported))?;
             Ok(())
         })
         .await
@@ -666,7 +669,7 @@ async fn a_stale_sample_from_before_a_fresh_restart_never_arms_the_new_session()
                     "UPDATE session_handles SET session_gen = 3 WHERE agent_id = 'agent-rot-lead'",
                     [],
                 )
-                .map_err(|_| akort_daemon::error::issue(v1::IssueCode::Unsupported))?;
+                .map_err(|_| akort_daemon_kernel::error::issue(v1::IssueCode::Unsupported))?;
             Ok(())
         })
         .await
@@ -1163,7 +1166,7 @@ async fn docs_over_mcp_end_to_end() {
     let c2 = commit_file(&root, "crates/stale/src/lib.rs", "fn s() { 1; }\n", "c2");
     let head = c2.clone();
     docs_host(&daemon, move |tx| {
-        akort_daemon::docs::stale::on_head_advanced(tx, ids::NODE_MAP_VIEW, &head)
+        akort_daemon_workspace::docs::stale::on_head_advanced(tx, ids::NODE_MAP_VIEW, &head)
     })
     .await
     .expect("head advanced");
@@ -1222,7 +1225,7 @@ async fn search_ids(daemon: &AkortDaemon, project: &str, query: &str) -> Vec<Str
         kind: None,
     };
     daemon
-        .query_ledger(move |sql| akort_daemon::docs::search(sql, &request))
+        .query_ledger(move |sql| akort_daemon_workspace::docs::search(sql, &request))
         .await
         .expect("search")
         .rows
@@ -1270,8 +1273,10 @@ async fn docs_upsert_crash_reconciles_disk_wins() {
         expected_revision: 1,
     };
     let rolled = docs_host(&daemon, move |tx| {
-        akort_daemon::docs::upsert(tx, &request)?;
-        Err::<(), _>(akort_daemon::error::issue(v1::IssueCode::Unsupported))
+        akort_daemon_workspace::docs::upsert(tx, &request)?;
+        Err::<(), _>(akort_daemon_kernel::error::issue(
+            v1::IssueCode::Unsupported,
+        ))
     })
     .await;
     assert!(rolled.is_err());
@@ -1298,7 +1303,7 @@ async fn docs_upsert_crash_reconciles_disk_wins() {
         std::fs::read_to_string(docs_dir.join("a.md")).expect("a"),
         new
     );
-    akort_daemon::docs::reconcile(&daemon)
+    akort_daemon_supervisor::docs_watch::reconcile(&daemon)
         .await
         .expect("reconcile window 1");
     assert_eq!(indexed_revision(&daemon, "a.md").await, 2);
@@ -1319,7 +1324,7 @@ async fn docs_upsert_crash_reconciles_disk_wins() {
         search_ids(&daemon, ids::PROJECT_ATLAS, "heron").await,
         ["b#b"]
     );
-    akort_daemon::docs::reconcile(&daemon)
+    akort_daemon_supervisor::docs_watch::reconcile(&daemon)
         .await
         .expect("reconcile window 2");
     assert_eq!(indexed_revision(&daemon, "b.md").await, 2);
@@ -1337,7 +1342,7 @@ async fn docs_upsert_crash_reconciles_disk_wins() {
         edited,
         "disk is never rewritten"
     );
-    akort_daemon::docs::reconcile(&daemon)
+    akort_daemon_supervisor::docs_watch::reconcile(&daemon)
         .await
         .expect("idempotent");
     assert_eq!(indexed_revision(&daemon, "a.md").await, 2);
@@ -1353,7 +1358,9 @@ async fn docs_upsert_crash_reconciles_disk_wins() {
     };
     age(".old.md.tmp-1", 61);
     age(".fresh.md.tmp-2", 59);
-    akort_daemon::docs::reconcile(&daemon).await.expect("gc");
+    akort_daemon_supervisor::docs_watch::reconcile(&daemon)
+        .await
+        .expect("gc");
     let left: Vec<_> = std::fs::read_dir(&sub)
         .expect("sub")
         .flatten()
@@ -1528,7 +1535,7 @@ async fn turn_one_preamble_includes_the_doc_hint() {
 
 // ---------------------------------------------------------------- 7. role isolation
 
-fn action_enum(tools: &[akort_daemon::mcp::ToolDefinition], name: &str) -> Option<Vec<String>> {
+fn action_enum(tools: &[akort_daemon_mcp::mcp::ToolDefinition], name: &str) -> Option<Vec<String>> {
     let tool = tools.iter().find(|tool| tool.name == name)?;
     Some(
         tool.input_schema["properties"]["action"]["enum"]
@@ -1757,7 +1764,7 @@ async fn docs_budget_bench_at_300_docs_by_8_sections() {
             daemon
                 .query_ledger(move |sql| {
                     let start = Instant::now();
-                    akort_daemon::docs::search(sql, &request)?;
+                    akort_daemon_workspace::docs::search(sql, &request)?;
                     Ok(start.elapsed())
                 })
                 .await
@@ -1774,7 +1781,7 @@ async fn docs_budget_bench_at_300_docs_by_8_sections() {
     let for_files = daemon
         .query_ledger(move |sql| {
             let start = Instant::now();
-            akort_daemon::docs::for_files(sql, &request)?;
+            akort_daemon_workspace::docs::for_files(sql, &request)?;
             Ok(start.elapsed())
         })
         .await
@@ -1799,7 +1806,7 @@ async fn docs_budget_bench_at_300_docs_by_8_sections() {
         holds.push(
             docs_host(&daemon, move |tx| {
                 let start = Instant::now();
-                akort_daemon::docs::upsert(tx, &request).map(|_| start.elapsed())
+                akort_daemon_workspace::docs::upsert(tx, &request).map(|_| start.elapsed())
             })
             .await
             .expect("upsert"),

@@ -1,6 +1,6 @@
 //! Acceptance group 4a: a lane the daemon cannot move is left exactly as it was, with the reason on record.
 
-use akort_daemon::plan_engine::pipelining::{NeedsReconcile, ReconcileReason};
+use akort_daemon_kernel::pipelining::{NeedsReconcile, ReconcileReason};
 
 use super::support::*;
 

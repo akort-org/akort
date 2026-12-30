@@ -1,7 +1,7 @@
 //! Wave 2 starts at C1 while Wave 1 is still in review; nothing about landing is relaxed.
 
-use akort_daemon::mcp::dispatch_builtin_tool;
-use akort_daemon::plan_engine::pipelining::{ReconcileState, Upstream};
+use akort_daemon_kernel::pipelining::{ReconcileState, Upstream};
+use akort_daemon_mcp::mcp::dispatch_builtin_tool;
 use serde_json::json;
 
 use super::support::*;

@@ -7,8 +7,8 @@ use serde_json::Value;
 use super::super::flush::persist_snapshot;
 use super::super::open::load_state;
 use super::*;
-use crate::mcp::advisories::UsageSample;
 use crate::state::*;
+use crate::usage::UsageSample;
 
 fn ledger() -> Connection {
     let mut sql = Connection::open_in_memory().expect("open");

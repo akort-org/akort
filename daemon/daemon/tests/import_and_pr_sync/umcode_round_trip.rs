@@ -8,7 +8,7 @@ mod views;
 use std::path::Path;
 
 use akort_client::{AkortStore, LoadOlder, StoreSnapshot};
-use akort_daemon::v1;
+use akort_proto::v1;
 
 use self::host::{
     Host, PROJECT_VIEW, Rows, UI_PAGE, assert_sound, create_project, id, import, open_environment,
@@ -24,7 +24,7 @@ const PREFERENCES: &str = "SELECT COUNT(*) FROM meta WHERE key = 'import.prefere
 
 fn canonical(path: &Path) -> String {
     let path = std::fs::canonicalize(path).expect("canonical");
-    akort_daemon::import::strip_windows_verbatim(&path)
+    akort_daemon_kernel::fsutil::strip_windows_verbatim(&path)
         .to_string_lossy()
         .into_owned()
 }

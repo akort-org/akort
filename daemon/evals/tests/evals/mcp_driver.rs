@@ -4,8 +4,8 @@
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use akort_daemon::Io;
-use akort_daemon::authz::CanonicalRole;
+use akort_daemon_authz::authz::CanonicalRole;
+use akort_daemon_kernel::Io;
 use akort_evals::behavioral::{
     BehavioralDriver, BehavioralRun, Call, Case, CaseEnv, Outcome, REQUIRED_CASES, run_behavioral,
     with_isolated_daemon,
@@ -419,9 +419,9 @@ fn every_id_a_case_names_resolves_in_the_daemon_the_driver_seeds() {
                     .expect("serve");
                 for id in referenced_ids(case) {
                     let found = daemon.read(|s| {
-                        s.get::<akort_daemon::v1::PlanNode>(&id).is_some()
-                            || s.get::<akort_daemon::v1::Agent>(&id).is_some()
-                            || s.rows::<akort_daemon::v1::Agent>()
+                        s.get::<akort_proto::v1::PlanNode>(&id).is_some()
+                            || s.get::<akort_proto::v1::Agent>(&id).is_some()
+                            || s.rows::<akort_proto::v1::Agent>()
                                 .values()
                                 .any(|a| a.thread_id == id)
                     });
@@ -687,9 +687,9 @@ impl Backends for CountingBackends<'_> {
             counts: self.counts,
             available: self.red_first_available.clone(),
             jail: Jail::with_probe(
-                akort_daemon::containment::ContainmentPolicy::new(),
+                akort_daemon_containment::containment::ContainmentPolicy::new(),
                 Err(
-                    akort_daemon::containment::ContainmentError::ContainmentUnavailable {
+                    akort_daemon_containment::containment::ContainmentError::ContainmentUnavailable {
                         reason: "injected".to_owned(),
                     },
                 ),

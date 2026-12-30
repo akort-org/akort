@@ -14,10 +14,11 @@
 //! layers may attach `next_step` guidance (or spill metadata) and wrap the result in the MCP
 //! `CallToolResult` / JSON-RPC envelope; those outer additions are outside `max_tokens`.
 
+use akort_daemon_authz::authz::cross_read::{TranscriptTarget, validate_transcript_bounds};
+use akort_daemon_runtime::bound::transcripts::read_transcript;
 use akort_proto::v1;
 
 use super::*;
-use crate::authz::cross_read::{TranscriptTarget, read_transcript, validate_transcript_bounds};
 
 pub(super) async fn dispatch_read_transcript(
     daemon: &AkortDaemon,

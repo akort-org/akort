@@ -6,11 +6,12 @@ pub mod stored;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use akort_daemon::clock::ManualClock;
-use akort_daemon::fixture::{at, ids};
-use akort_daemon::v1;
-use akort_daemon::{Actor, AkortDaemon, DaemonConfig};
+use akort_daemon_kernel::clock::ManualClock;
+use akort_daemon_kernel::identity::Actor;
 use akort_daemon_runtime::daemon::test_support::template;
+use akort_daemon_runtime::daemon::{AkortDaemon, DaemonConfig};
+use akort_daemon_runtime::fixture::{at, ids};
+use akort_proto::v1;
 
 /// `tools/list` size per role, in `CanonicalRole::ALL` order.
 pub const ROLE_TOOL_COUNTS: [usize; 11] = [23, 22, 27, 11, 11, 11, 8, 12, 9, 11, 7];
@@ -60,14 +61,14 @@ pub fn clock() -> Arc<ManualClock> {
 pub fn seeded_config(dir: &TestDir, clock: Arc<ManualClock>) -> DaemonConfig {
     DaemonConfig::new(dir.path())
         .with_clock(clock)
-        .with_account_providers(akort_daemon::harness::providers::account_port())
+        .with_account_providers(akort_daemon_harness::test_support::account_port())
         .with_atlas_seed()
 }
 
 pub fn plain_config(dir: &TestDir, env: &str, clock: Arc<ManualClock>) -> DaemonConfig {
     DaemonConfig::new(dir.path())
         .with_environment(env, env)
-        .with_account_providers(akort_daemon::harness::providers::account_port())
+        .with_account_providers(akort_daemon_harness::test_support::account_port())
         .with_clock(clock)
 }
 
@@ -114,15 +115,15 @@ impl tonic::service::Interceptor for OwnerAuth {
         mut request: tonic::Request<()>,
     ) -> Result<tonic::Request<()>, tonic::Status> {
         request.metadata_mut().insert(
-            akort_daemon::server::ACTOR_HEADER,
+            akort_daemon_runtime::server::ACTOR_HEADER,
             tonic::metadata::MetadataValue::from_static("owner"),
         );
         request.metadata_mut().insert(
-            akort_daemon::server::DEVICE_HEADER,
+            akort_daemon_runtime::server::DEVICE_HEADER,
             tonic::metadata::MetadataValue::from_static("desktop-local"),
         );
         request.metadata_mut().insert(
-            akort_daemon::server::CREDENTIAL_HEADER,
+            akort_daemon_runtime::server::CREDENTIAL_HEADER,
             self.credential.clone(),
         );
         Ok(request)
@@ -141,15 +142,15 @@ pub fn owner_auth(daemon: &AkortDaemon) -> OwnerAuth {
 pub fn owner_request<T>(daemon: &AkortDaemon, value: T) -> tonic::Request<T> {
     let mut request = tonic::Request::new(value);
     request.metadata_mut().insert(
-        akort_daemon::server::ACTOR_HEADER,
+        akort_daemon_runtime::server::ACTOR_HEADER,
         tonic::metadata::MetadataValue::from_static("owner"),
     );
     request.metadata_mut().insert(
-        akort_daemon::server::DEVICE_HEADER,
+        akort_daemon_runtime::server::DEVICE_HEADER,
         tonic::metadata::MetadataValue::from_static("desktop-local"),
     );
     request.metadata_mut().insert(
-        akort_daemon::server::CREDENTIAL_HEADER,
+        akort_daemon_runtime::server::CREDENTIAL_HEADER,
         daemon
             .owner_session_token()
             .parse()
@@ -210,7 +211,7 @@ pub fn stage_message(target: v1::Target, text: &str) -> v1::StageBatchRequest {
         batch_id: rid(),
         purpose: Some(v1::StagePurpose::MessageBody as i32),
         ordinal: 0,
-        digest: akort_daemon::staging::digest(text.as_bytes()),
+        digest: akort_daemon_kernel::staging::digest(text.as_bytes()),
         chunk: text.as_bytes().to_vec(),
         final_chunk: true,
     }
@@ -416,14 +417,19 @@ pub async fn end_turn(daemon: &AkortDaemon, agent: &str) -> Result<Option<v1::Pi
 /// Accepts whatever it is given, like a runtime that has started the turn.
 pub struct AckRunner;
 
-impl akort_daemon::AgentRunner for AckRunner {
+impl akort_daemon_mission::mission::AgentRunner for AckRunner {
     fn dispatch(
         &self,
-        intent: akort_daemon::mission::AgentDispatch,
-    ) -> akort_daemon::Io<'_, Result<akort_daemon::DispatchAck, akort_daemon::mission::DispatchError>>
-    {
+        intent: akort_daemon_mission::mission::AgentDispatch,
+    ) -> akort_daemon_kernel::Io<
+        '_,
+        Result<
+            akort_daemon_mission::mission::DispatchAck,
+            akort_daemon_mission::mission::DispatchError,
+        >,
+    > {
         Box::pin(async move {
-            Ok(akort_daemon::DispatchAck::new(format!(
+            Ok(akort_daemon_mission::mission::DispatchAck::new(format!(
                 "ack:{}",
                 intent.intent_key
             )))

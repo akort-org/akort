@@ -1,8 +1,8 @@
 use std::path::Path;
 
-use akort_daemon::fixture::ids;
-use akort_daemon::state::{AgentMeta, MissionMeta};
-use akort_daemon::v1;
+use akort_daemon_kernel::state::{AgentMeta, MissionMeta};
+use akort_daemon_runtime::fixture::ids;
+use akort_proto::v1;
 use tonic::Code;
 
 use super::support::*;
@@ -29,8 +29,10 @@ async fn a_project_with_only_a_tracked_folder_renders() {
     };
     env.daemon
         .host(move |tx| {
-            akort_daemon::projects::write_project_settings(tx.sql, PROJECT, &settings, tx.now)
-                .expect("write project settings");
+            akort_daemon_workspace::projects::write_project_settings(
+                tx.sql, PROJECT, &settings, tx.now,
+            )
+            .expect("write project settings");
             tx.put(v1::Project {
                 r#ref: Some(tx.make_ref("projects", PROJECT, 1)),
                 name: PROJECT.to_owned(),
@@ -98,7 +100,7 @@ async fn the_folder_a_mission_selected_wins_over_the_project_binding() {
     let target = vec![selected.root().to_string_lossy().into_owned()];
     env.daemon
         .host(move |tx| {
-            akort_daemon::projects::write_project_settings(
+            akort_daemon_workspace::projects::write_project_settings(
                 tx.sql,
                 ids::PROJECT_ATLAS,
                 &settings,

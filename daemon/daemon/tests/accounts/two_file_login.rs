@@ -6,11 +6,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use akort_daemon::harness::providers::{
-    AccountPort, AntigravityProvider, KeyringIsolation, ProviderRegistry, ProviderSettings,
-};
-use akort_daemon::routing::accounts::LocalLoginOutcome;
-use akort_daemon::v1;
+use akort_daemon_harness::adapters::acp::KeyringIsolation;
+use akort_daemon_harness::adapters::acp::provider::AntigravityProvider;
+use akort_daemon_harness::provider_wiring::AccountPort;
+use akort_daemon_routing::routing::accounts::LocalLoginOutcome;
+use akort_proto::v1;
+use akort_providers::provider::ProviderSettings;
+use akort_providers::registry::ProviderRegistry;
 
 use crate::account_identity::assert_blocked_by;
 use crate::account_identity::host::{Host, Login, Via, source_id};

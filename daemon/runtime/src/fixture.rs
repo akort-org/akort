@@ -1,5 +1,8 @@
 //! Atlas seed (`akortd --seed-atlas`): the Shadow `shadow::atlas` scene's IDs, records and counts, written once.
 
+use akort_daemon_mission::harness::{self, DiscoveredModel};
+use akort_daemon_mission::mission::refresh_mission;
+use akort_daemon_mission::remote::INFERENCE_SLOT_RESOURCE;
 use akort_proto::v1;
 use akort_proto::v1::{
     AccountHealth, AccountLifecycleStatus, AgentState, CheckStatus, ErrorClass, HarnessConnection,
@@ -10,9 +13,6 @@ use prost::Message;
 use rusqlite::params;
 
 use crate::clock::ts;
-use crate::harness::{self, DiscoveredModel};
-use crate::mission::refresh_mission;
-use crate::remote::INFERENCE_SLOT_RESOURCE;
 use crate::routing::accounts::{self, SourceBinding, register_source};
 use crate::scheduler::DEFAULT_ACCOUNT_CAPACITY;
 use crate::state::{
@@ -1161,7 +1161,7 @@ fn seed_coordinator(tx: &mut Tx) -> Result<(), crate::error::Rejection> {
         });
     }
     let rule_id = "rule-3-prs-every-30m";
-    crate::mission::watchers::insert_cursor(tx, WATCHER_PRS, rule_id, 1)?;
+    akort_daemon_mission::mission::watchers::insert_cursor(tx, WATCHER_PRS, rule_id, 1)?;
     tx.put(v1::Watcher {
         r#ref: r(tx, "watchers", WATCHER_PRS),
         rule_ref: r(tx, "watch_rules", rule_id),
@@ -1588,7 +1588,7 @@ fn seed_prs(tx: &mut Tx) -> Result<(), crate::error::Rejection> {
     }
     let check = |tx: &mut Tx, pr: &str, name: &str, head: &str, status: CheckStatus, log: &str| {
         let log_ref = (!log.is_empty()).then(|| tx.make_ref("logs", log, 1));
-        crate::pr_sync::observe_check_with(
+        akort_daemon_plan_engine::pr_sync::observe_check_with(
             tx,
             pr,
             name,

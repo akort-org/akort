@@ -63,7 +63,7 @@ pub fn checkpoint_and_snapshot_db(db_path: &Path, dest_path: &Path) -> Result<St
     drop(conn);
     match written {
         Ok(digest) => {
-            crate::updater::stage::fsync_dir(dest_dir)?;
+            crate::fsutil::fsync_dir(dest_dir)?;
             Ok(digest)
         }
         Err(error) => {

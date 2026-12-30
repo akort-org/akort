@@ -1,7 +1,7 @@
 use akort_proto::v1;
 use akort_proto::v1::transcript_item::Body;
+use akort_providers::pool::SessionKey;
 
-use crate::harness::pool::SessionKey;
 use crate::state::{AgentMeta, DaemonState};
 use crate::transcript::test_support::{detached, put_next};
 
@@ -28,7 +28,7 @@ fn a_cold_recovery_report_gives_its_two_rows_different_ordinals() {
     };
     detached(&mut state, |tx| {
         put_next(tx, "earlier");
-        crate::mission::report_cold_recovery(tx, &key)?;
+        akort_daemon_mission::mission::report_cold_recovery(tx, &key)?;
         let rows = tx.transcripts().thread_range("t", 0..=u64::MAX);
         let rows = rows.expect("rows");
         let ordinals: Vec<u64> = rows.iter().map(|row| row.ordinal).collect();

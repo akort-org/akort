@@ -7,13 +7,16 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use akort_accounts::account_name::named_account;
-use akort_daemon::harness::providers::{
-    AccountPort, AntigravityProvider, KeyringIsolation, ProviderRegistry, ProviderSettings,
-};
-use akort_daemon::routing::accounts::{
-    self, LocalLoginCommand, LocalLoginConfig, LocalLoginOutcome,
-};
-use akort_daemon::{Actor, AkortDaemon, DaemonConfig, v1};
+use akort_daemon_harness::adapters::acp::KeyringIsolation;
+use akort_daemon_harness::adapters::acp::provider::AntigravityProvider;
+use akort_daemon_harness::provider_wiring::AccountPort;
+use akort_daemon_kernel::identity::Actor;
+use akort_daemon_kernel::login_files::LocalLoginCommand;
+use akort_daemon_routing::routing::accounts::{self, LocalLoginConfig, LocalLoginOutcome};
+use akort_daemon_runtime::daemon::{AkortDaemon, DaemonConfig};
+use akort_proto::v1;
+use akort_providers::provider::ProviderSettings;
+use akort_providers::registry::ProviderRegistry;
 use akort_rpc::v1::environment_service_client::EnvironmentServiceClient;
 use tonic::service::interceptor::InterceptedService;
 use tonic::transport::Channel;
@@ -72,7 +75,7 @@ impl Host {
         let daemon = open(dir.path());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        tokio::spawn(akort_daemon::serve_with_shutdown(
+        tokio::spawn(akort_daemon_runtime::server::serve_with_shutdown(
             listener,
             daemon.clone(),
             std::future::pending(),

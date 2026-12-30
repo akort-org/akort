@@ -3,15 +3,24 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::common;
-use akort_daemon::fixture::ids;
-use akort_daemon::harness::{
-    hibernation::Hibernator, memory::FakeSampler, pool::*, runner::PoolRunner,
-    session_store as store, settle::*, workspace::*,
-};
-use akort_daemon::mcp::advisories::{CallUsage, UsageSample};
-use akort_daemon::mission::title::{TitleFuture, TitleGenerator};
-use akort_daemon::process::{Liveness, ProcessHost};
-use akort_daemon::{AkortDaemon, DaemonConfig, routing::governance, state::DaemonState, v1};
+use akort_daemon_containment::process::{Liveness, ProcessHost};
+use akort_daemon_harness::hibernation::Hibernator;
+use akort_daemon_harness::memory::FakeSampler;
+use akort_daemon_harness::runner::PoolRunner;
+use akort_daemon_harness::settle::{Settled, SettlementBridge, TurnLedger};
+use akort_daemon_kernel::session::{RuntimeClass, SessionKey};
+use akort_daemon_kernel::state::DaemonState;
+use akort_daemon_kernel::usage::{CallUsage, UsageSample};
+use akort_daemon_mission::harness::session_store as store;
+use akort_daemon_mission::mission::title::{TitleFuture, TitleGenerator};
+use akort_daemon_routing::routing::governance;
+use akort_daemon_runtime::bound;
+use akort_daemon_runtime::daemon::{AkortDaemon, DaemonConfig};
+use akort_daemon_runtime::fixture::ids;
+use akort_daemon_workspace::harness::workspace::{LaunchSpecSource, WorkspaceError};
+use akort_proto::v1;
+use akort_providers::pool::{FakeAdapter, FakeCall, LaunchSpec, TurnAttempt, TurnOutcome};
+use akort_providers::registry::RuntimeTable;
 use common::{TestDir, assert_accepted, clock, entity, local, meta, mission, owner, rid};
 use parking_lot::Mutex;
 use tokio::sync::Notify;
@@ -143,7 +152,10 @@ fn route(model: &str) -> v1::RouteTarget {
     r
 }
 
-async fn ok<R: akort_daemon::Command + 'static>(d: &AkortDaemon, req: R) -> v1::Receipt {
+async fn ok<R: akort_daemon_runtime::daemon::Command + 'static>(
+    d: &AkortDaemon,
+    req: R,
+) -> v1::Receipt {
     let r = d.submit(&owner(), req).await.unwrap();
     assert_accepted(&r);
     r
@@ -170,7 +182,7 @@ pub(crate) async fn stage(d: &AkortDaemon, t: &v1::Target, text: &str) -> v1::Re
     let mut req = v1::StageBatchRequest::default();
     (req.meta, req.batch_id) = (meta(t.clone(), 0), rid());
     req.purpose = Some(v1::StagePurpose::MessageBody as i32);
-    req.digest = akort_daemon::staging::digest(text.as_bytes());
+    req.digest = akort_daemon_kernel::staging::digest(text.as_bytes());
     (req.chunk, req.final_chunk) = (text.as_bytes().to_vec(), true);
     ok(d, req).await.result.unwrap()
 }
@@ -230,11 +242,11 @@ async fn r2_p0_1_parked_hibernated_account_never_resumes_pre_clear_native_sessio
     let ext_of = |k: SessionKey| {
         let d = d.clone();
         async move {
-            let f = move |tx: &mut akort_daemon::storage::Tx| {
+            let f = move |tx: &mut akort_daemon_kernel::storage::Tx| {
                 let row = store::load(tx.sql, &k)?.unwrap();
                 Ok(row.external_session_id.unwrap())
             };
-            store::write(&d, f).await.unwrap()
+            bound::harness::write(&d, f).await.unwrap()
         }
     };
     let ext_a1 = ext_of(key_a.clone()).await;

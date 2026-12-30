@@ -5,7 +5,7 @@ async fn a_cancelled_mint_holds_the_mint_lock_until_its_queued_commit_reconciles
     let dir = TempDir::new("bridge-mint-cancel");
     let daemon = open_seeded(&dir);
     let owner = Actor::owner();
-    let token_path = crate::ipc::bridge_token_path(&dir.0);
+    let token_path = akort_daemon_kernel::ipc::bridge_token_path(&dir.0);
     let (release, parked) = park_writer(&daemon).await;
     let queued = arm_enqueue_probe(&daemon);
     let first_request = mint_request(&owner, "default");
@@ -132,7 +132,7 @@ async fn a_historical_mint_replay_keeps_the_newer_active_bridge_token() {
         .await
         .expect("second mint");
     assert_ne!(first.token_id, second.token_id);
-    let token_path = crate::ipc::bridge_token_path(&dir.0);
+    let token_path = akort_daemon_kernel::ipc::bridge_token_path(&dir.0);
     let active = std::fs::read_to_string(&token_path).expect("bridge.token");
     assert!(active.contains(&second.token_id));
     let replayed = daemon

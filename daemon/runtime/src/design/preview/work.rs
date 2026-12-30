@@ -2,6 +2,9 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use akort_daemon_workspace::artifacts::{
+    MAX_FETCH_ARTIFACT_BYTES, read_artifact_blob, write_artifact_blob,
+};
 use akort_daemon_workspace::design::source::RootedFs;
 use akort_design::DesignError;
 use akort_design::fs::WorkspaceFs as _;
@@ -15,7 +18,6 @@ use super::cache::{Drawing, RenderCache, render_key};
 use super::emoji::uses_emoji;
 use super::report::{Failure, Report};
 use super::source::{PreviewSource, RenderOptions};
-use crate::artifacts::{MAX_FETCH_ARTIFACT_BYTES, read_artifact_blob, store_artifact_blob};
 
 #[derive(Debug, Clone)]
 pub(super) struct StoredBlob {
@@ -232,7 +234,7 @@ impl PreviewJob {
 
     fn store(&self, bytes: &[u8]) -> Result<StoredBlob, DesignHostError> {
         Ok(StoredBlob {
-            sha256: store_artifact_blob(&self.state_dir, bytes)?,
+            sha256: write_artifact_blob(&self.state_dir, bytes)?,
             size_bytes: bytes.len() as u64,
         })
     }

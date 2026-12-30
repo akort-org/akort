@@ -7,25 +7,26 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use akort_daemon::clock::ManualClock;
-use akort_daemon::containment::egress::{
+use akort_daemon_authz::agent_tokens::next_pin_generation;
+use akort_daemon_containment::containment::egress::{
     DnsResolver, EgressPolicy, HostAddressProvider, ResolveFuture, SystemHostAddresses,
     spawn_egress_proxy,
 };
-use akort_daemon::containment::{
+use akort_daemon_containment::containment::{
     ContainmentError, ContainmentMode, ContainmentPolicy, ENV_AGENT_ID, ENV_AGENT_TOKEN,
     ENV_EGRESS_SOCK, ENV_MCP_SOCK, ENV_WORKTREE, NetworkMode, SpawnIo, WorkerSandboxSpec,
     ensure_agent_socket_dir, launch_contained, probe_containment_available,
 };
-use akort_daemon::daemon::{SESSION_TOKEN_FILE, UNIX_SOCKET_FILE};
-use akort_daemon::fixture::{at, ids};
-use akort_daemon::mcp::auth::next_pin_generation;
-use akort_daemon::mcp::{
+use akort_daemon_kernel::clock::ManualClock;
+use akort_daemon_kernel::ipc::{SESSION_TOKEN_FILE, UNIX_SOCKET_FILE, bind_uds};
+use akort_daemon_kernel::storage::DATABASE_FILE;
+use akort_daemon_mcp::mcp::{
     McpGateway, MintTokenSpec, bind_agent_mcp_uds, serve_mcp_uds_with_shutdown,
 };
-use akort_daemon::server::{bind_uds, serve_unix_listener_with_shutdown};
-use akort_daemon::storage::DATABASE_FILE;
-use akort_daemon::{AkortDaemon, DaemonConfig, serve_with_shutdown, v1};
+use akort_daemon_runtime::daemon::{AkortDaemon, DaemonConfig};
+use akort_daemon_runtime::fixture::{at, ids};
+use akort_daemon_runtime::server::{serve_unix_listener_with_shutdown, serve_with_shutdown};
+use akort_proto::v1;
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper::client::conn::http1;
@@ -291,7 +292,7 @@ async fn ensure_agent(daemon: &AkortDaemon, agent_id: &str, role: &str) -> u64 {
             };
             tx.internal().agents.insert(
                 agent_id.clone(),
-                akort_daemon::state::AgentMeta {
+                akort_daemon_kernel::state::AgentMeta {
                     mission_id: ids::MISSION_LIVE.to_owned(),
                     turn_id: format!("turn-{agent_id}"),
                     ..Default::default()
@@ -431,8 +432,8 @@ async fn local_worker_owner_channel_denied() {
     let agent_id = "agent-w001";
     let gateway = McpGateway::new(
         daemon.clone(),
-        akort_daemon::mcp::McpTokenAuthority::new().expect("mcp token authority"),
-        akort_daemon::mcp::ExternalMcpPool::new(),
+        akort_daemon_mcp::mcp::McpTokenAuthority::new().expect("mcp token authority"),
+        akort_daemon_mcp::mcp::ExternalMcpPool::new(),
     );
     let pin_generation = ensure_agent(&daemon, agent_id, "implementer").await;
     ensure_agent(&daemon, OTHER_AGENT_ID, "implementer").await;

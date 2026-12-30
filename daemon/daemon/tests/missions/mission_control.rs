@@ -1,13 +1,15 @@
 use std::sync::Arc;
 
 use crate::common;
-use akort_daemon::fixture::ids;
-use akort_daemon::mcp::tools::dispatch_builtin_tool;
-use akort_daemon::mcp::{ExternalMcpServerSpec, ExternalMcpTransport};
-use akort_daemon::mission::control;
-use akort_daemon::mission::watchers::run_due;
-use akort_daemon::state::WaveMeta;
-use akort_daemon::{Actor, AkortDaemon, PeerTransport, v1};
+use akort_daemon_authz::mcp_config::{ExternalMcpServerSpec, ExternalMcpTransport};
+use akort_daemon_kernel::identity::{Actor, PeerTransport};
+use akort_daemon_kernel::state::WaveMeta;
+use akort_daemon_mcp::mcp::tools::dispatch_builtin_tool;
+use akort_daemon_mission::mission::control;
+use akort_daemon_runtime::daemon::AkortDaemon;
+use akort_daemon_runtime::fixture::ids;
+use akort_daemon_supervisor::watchers::run_due;
+use akort_proto::v1;
 use common::*;
 use serde_json::json;
 
@@ -35,7 +37,8 @@ async fn agent_actor(daemon: &AkortDaemon, token: &str, agent: &str, role: &str)
             if let Some(pin) = tx.get::<v1::Pin>(&pin_agent) {
                 return Ok(pin.generation);
             }
-            let generation = akort_daemon::mcp::auth::next_pin_generation(tx, &pin_agent, 1)?;
+            let generation =
+                akort_daemon_authz::agent_tokens::next_pin_generation(tx, &pin_agent, 1)?;
             let pin_ref = tx.make_ref("pins", &pin_agent, generation);
             tx.put(v1::Pin {
                 r#ref: Some(pin_ref.clone()),
@@ -59,7 +62,7 @@ async fn agent_actor(daemon: &AkortDaemon, token: &str, agent: &str, role: &str)
             .map_or(1, |m| m.owner_epoch)
     });
     let bearer = format!("akort-agent:{token}:a1b2c3d4e5f60718293a4b5c6d7e8f90");
-    let digest = akort_daemon::authz::token_digest_hex(&bearer);
+    let digest = akort_daemon_kernel::identity::token_digest_hex(&bearer);
     let (token, agent, role) = (token.to_owned(), agent.to_owned(), role.to_owned());
     daemon
         .host(move |tx| {
@@ -77,7 +80,7 @@ async fn agent_actor(daemon: &AkortDaemon, token: &str, agent: &str, role: &str)
                         digest
                     ],
                 )
-                .map_err(|_| akort_daemon::error::issue(v1::IssueCode::Unsupported))?;
+                .map_err(|_| akort_daemon_kernel::error::issue(v1::IssueCode::Unsupported))?;
             Ok(())
         })
         .await
@@ -330,7 +333,7 @@ async fn stage_evidence_binds_to_the_current_attempt_revision_and_kind() {
                 .nodes
                 .get_mut(ids::NODE_LOCATION_STREAM)
                 .expect("other lane")
-                .attestation = Some(akort_daemon::state::Attestation {
+                .attestation = Some(akort_daemon_kernel::state::Attestation {
                 artifact_ref: Some("art-same-author-elsewhere".into()),
                 ..Default::default()
             });
@@ -403,7 +406,7 @@ async fn a_lane_without_a_pr_verifies_against_its_own_attestation_tuple() {
                 .map(|node| node.evidence_revision)
                 .expect("node");
             tx.internal().nodes.get_mut(lane).expect("meta").attestation =
-                Some(akort_daemon::state::Attestation {
+                Some(akort_daemon_kernel::state::Attestation {
                     head_sha: "deadbeef".into(),
                     attempt_id: "attempt-no-pr".into(),
                     passed: Some(true),
@@ -464,8 +467,9 @@ async fn waivers_need_a_reason_and_a_coordinator_and_ownership_is_enforced() {
             )
         })
     };
-    let reject =
-        |result: Result<_, akort_daemon::error::Rejection>| result.expect_err("rejected").code();
+    let reject = |result: Result<_, akort_daemon_kernel::error::Rejection>| {
+        result.expect_err("rejected").code()
+    };
 
     // The reviewer owns the stage but may not waive; a lead outside its lineage may not touch it.
     assert_eq!(
@@ -654,8 +658,10 @@ fn agent_state(daemon: &AkortDaemon, id: &str) -> Option<v1::AgentState> {
 async fn as_agent(
     daemon: &AkortDaemon,
     agent: &'static str,
-    run: impl FnOnce(&mut akort_daemon::storage::Tx) -> akort_daemon::storage::Decision + Send + 'static,
-) -> akort_daemon::storage::Decision {
+    run: impl FnOnce(&mut akort_daemon_kernel::storage::Tx) -> akort_daemon_kernel::storage::Decision
+    + Send
+    + 'static,
+) -> akort_daemon_kernel::storage::Decision {
     daemon
         .host(move |tx| {
             tx.actor = agent;
@@ -860,7 +866,7 @@ async fn answer_over_mcp(
     actor: &Actor,
     tool: &str,
     args: serde_json::Value,
-) -> Result<akort_daemon::mcp::tools::ToolCallResult, akort_daemon::mcp::McpError> {
+) -> Result<akort_daemon_mcp::mcp::tools::ToolCallResult, akort_daemon_authz::mcp_error::McpError> {
     dispatch_builtin_tool(daemon, actor, tool, args).await
 }
 
@@ -1230,7 +1236,7 @@ async fn set_permissions_subtree_applies_to_descendants_only() {
 
 /// True when the external-tool call by `agent` stops at the runtime approval gate.
 async fn gated_by_runtime_mode(daemon: &Arc<AkortDaemon>, token: &str, agent: &str) -> bool {
-    let pool = akort_daemon::mcp::ExternalMcpPool::new();
+    let pool = akort_daemon_mcp::mcp::ExternalMcpPool::new();
     let spec = ExternalMcpServerSpec::new(
         "srv",
         ExternalMcpTransport::StreamableHttp {
@@ -1246,7 +1252,7 @@ async fn gated_by_runtime_mode(daemon: &Arc<AkortDaemon>, token: &str, agent: &s
         .call_tool_with_spec(daemon, &actor, &spec, "ext__srv__echo", json!({}))
         .await
         .expect_err("no live server behind the spec");
-    matches!(error, akort_daemon::mcp::McpError::GateBlocked(ref m) if m.contains("APPROVAL_KIND_TOOL"))
+    matches!(error, akort_daemon_authz::mcp_error::McpError::GateBlocked(ref m) if m.contains("APPROVAL_KIND_TOOL"))
 }
 
 #[tokio::test]
@@ -1326,7 +1332,7 @@ async fn mcp_watcher_notify_passes_the_actor_and_a_stale_generation_is_stale_tur
         .await
         .expect("enable");
     assert_accepted(&enable);
-    run_due(&daemon, akort_daemon::fixture::at(11, 0))
+    run_due(&daemon, akort_daemon_runtime::fixture::at(11, 0))
         .await
         .expect("run due");
     let trigger: String = rusqlite::Connection::open_with_flags(
@@ -1371,31 +1377,38 @@ mod stop_and_steer {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    use akort_daemon::daemon::DaemonInstance;
-    use akort_daemon::fixture::ids;
-    use akort_daemon::harness::hibernation::{Hibernator, WakeOutcome};
-    use akort_daemon::harness::memory::FakeSampler;
-    use akort_daemon::harness::pool::{
-        CancelOutcome, FakeAdapter, FakeCall, LaunchSpec, PoolError, Prepared, ReattachRefused,
-        Reattached, RuntimeAdapter, RuntimeClass, RuntimeTable, SessionBinding, SessionKey,
-        SessionLaunch, TerminateOutcome, TurnAccepted, TurnAttempt, TurnObserver as _, TurnOutcome,
-        TurnReconcile, TurnRequest,
+    use akort_daemon_containment::daemon::instance::DaemonInstance;
+    use akort_daemon_containment::process::{Liveness, ProcessHost, ProcfsHost};
+    use akort_daemon_harness::hibernation::{Hibernator, WakeOutcome};
+    use akort_daemon_harness::memory::FakeSampler;
+    use akort_daemon_harness::runner::PoolRunner;
+    use akort_daemon_harness::settle::{SettlementBridge, TurnLedger};
+    use akort_daemon_kernel::Io;
+    use akort_daemon_kernel::outbox::{OUTBOX_KIND_CANCEL_TURN, OUTBOX_KIND_SEND};
+    use akort_daemon_kernel::session::{
+        HandleState, PoolError, Prepared, RuntimeClass, SessionBinding, SessionKey, SessionLaunch,
     };
-    use akort_daemon::harness::runner::PoolRunner;
-    use akort_daemon::harness::session_store::{self as store, HandleState};
-    use akort_daemon::harness::settle::{SettlementBridge, TurnLedger};
-    use akort_daemon::harness::workspace::{LaunchSpecSource, WorkspaceError};
-    use akort_daemon::mission::{
-        AgentDispatch, AgentOutboxPayload, AgentRunner, DispatchAck, DispatchError,
-        OUTBOX_KIND_CANCEL_TURN, OUTBOX_KIND_SEND, cancel_intent_key, send_intent_key,
-    };
-    use akort_daemon::process::{Liveness, ProcessHost, ProcfsHost};
-    use akort_daemon::routing::accounts::{SourceBinding, register_source};
-    use akort_daemon::state::{
+    use akort_daemon_kernel::state::{
         AccountEndpoint, AccountMeta, ActiveAttempt, AgentMeta, AttemptKey, AttemptKind,
         AttemptPhase, DaemonState,
     };
-    use akort_daemon::{AkortDaemon, DaemonConfig, Io, v1};
+    use akort_daemon_mission::harness::session_store as store;
+    use akort_daemon_mission::mission::{
+        AgentDispatch, AgentOutboxPayload, AgentRunner, DispatchAck, DispatchError,
+        cancel_intent_key, send_intent_key,
+    };
+    use akort_daemon_routing::routing::accounts::{SourceBinding, register_source};
+    use akort_daemon_runtime::bound;
+    use akort_daemon_runtime::daemon::{AkortDaemon, DaemonConfig};
+    use akort_daemon_runtime::fixture::ids;
+    use akort_daemon_workspace::harness::workspace::{LaunchSpecSource, WorkspaceError};
+    use akort_proto::v1;
+    use akort_providers::pool::{
+        CancelOutcome, FakeAdapter, FakeCall, LaunchSpec, ReattachRefused, Reattached,
+        RuntimeAdapter, TerminateOutcome, TurnAccepted, TurnAttempt, TurnObserver as _,
+        TurnOutcome, TurnReconcile, TurnRequest,
+    };
+    use akort_providers::registry::RuntimeTable;
     use parking_lot::Mutex;
 
     use crate::common::{self, TestDir, assert_accepted, entity, meta, owner};
@@ -1655,7 +1668,7 @@ mod stop_and_steer {
         class: RuntimeClass,
         host: Arc<dyn ProcessHost>,
     ) -> Rig {
-        store::write(&daemon, move |tx| {
+        bound::harness::write(&daemon, move |tx| {
             tx.put(v1::Mission {
                 r#ref: Some(tx.make_ref("missions", MISSION, 1)),
                 pause_phase: Some(v1::PausePhase::Live as i32),
@@ -1742,7 +1755,7 @@ mod stop_and_steer {
             lose_delivery_ack: AtomicBool::new(false),
         });
         let (ledger, hibernator, runner) = runtime(&daemon, adapter.clone(), host.clone());
-        let turn = store::write(&daemon, |tx| Ok(store::turn_fence(tx, AGENT)))
+        let turn = bound::harness::write(&daemon, |tx| Ok(store::turn_fence(tx, AGENT)))
             .await
             .unwrap();
         let launched = hibernator
@@ -1821,7 +1834,7 @@ mod stop_and_steer {
             let intent_key = send_intent_key(AGENT, "", "", command_id);
             let (key, text, command_id) =
                 (intent_key.clone(), text.to_owned(), command_id.to_owned());
-            store::write(&self.daemon, move |tx| {
+            bound::harness::write(&self.daemon, move |tx| {
                 let turn_generation = tx.internal_ref().agents[AGENT].turn_generation + 1;
                 let mut payload = serde_json::to_value(AgentOutboxPayload::Send {
                     agent_id: AGENT.into(),
@@ -1851,7 +1864,7 @@ mod stop_and_steer {
             intent_key
         }
 
-        async fn drain(&self) -> akort_daemon::mission::AgentOutboxReport {
+        async fn drain(&self) -> akort_daemon_mission::mission::AgentOutboxReport {
             self.daemon
                 .drain_agent_outbox_gated(&self.runner, self.hibernator.clone())
                 .await
@@ -1872,7 +1885,7 @@ mod stop_and_steer {
 
         async fn row_state(&self, intent_key: &str) -> Option<String> {
             let intent_key = intent_key.to_owned();
-            store::write(&self.daemon, move |tx| {
+            bound::harness::write(&self.daemon, move |tx| {
                 Ok(tx
                     .sql
                     .query_row(
@@ -1887,7 +1900,7 @@ mod stop_and_steer {
         }
 
         async fn cancel_rows(&self) -> usize {
-            store::write(&self.daemon, |tx| {
+            bound::harness::write(&self.daemon, |tx| {
                 Ok(tx
                     .sql
                     .query_row(
@@ -1903,7 +1916,7 @@ mod stop_and_steer {
 
         async fn session_state(&self) -> HandleState {
             let key = key(self.harness);
-            store::write(&self.daemon, move |tx| store::load(tx.sql, &key))
+            bound::harness::write(&self.daemon, move |tx| store::load(tx.sql, &key))
                 .await
                 .unwrap()
                 .expect("session")
@@ -1914,7 +1927,7 @@ mod stop_and_steer {
         async fn open_attempt(&self, intent_key: &str, phase: AttemptPhase) -> ActiveAttempt {
             let key = key(self.harness);
             let attempt_key = intent_key.to_owned();
-            store::write(&self.daemon, move |tx| {
+            bound::harness::write(&self.daemon, move |tx| {
                 let handle = store::load(tx.sql, &key)?.expect("session");
                 let attempt = ActiveAttempt {
                     intent_key: attempt_key,
@@ -1948,7 +1961,7 @@ mod stop_and_steer {
         /// Hands `intent_key` straight to the provider, as a delivery that crashed before its accept commit would.
         async fn provider_accepts(&self, intent_key: &str) {
             let key = key(self.harness);
-            let launch = store::write(&self.daemon, move |tx| {
+            let launch = bound::harness::write(&self.daemon, move |tx| {
                 let handle = store::load(tx.sql, &key)?.expect("session");
                 Ok(store::launch_of(
                     &handle,
@@ -2035,7 +2048,7 @@ mod stop_and_steer {
                         batch_id: common::rid(),
                         purpose: Some(v1::StagePurpose::MessageBody as i32),
                         ordinal: 0,
-                        digest: akort_daemon::staging::digest(text.as_bytes()),
+                        digest: akort_daemon_kernel::staging::digest(text.as_bytes()),
                         chunk: text.as_bytes().to_vec(),
                         final_chunk: true,
                     },
@@ -2552,7 +2565,7 @@ mod stop_and_steer {
         rig.drain().await;
 
         assert_eq!(rig.active(), None, "resolved, never left open");
-        let open_cancels = store::write(&rig.daemon, |tx| {
+        let open_cancels = bound::harness::write(&rig.daemon, |tx| {
             Ok(tx
                 .sql
                 .query_row(
@@ -2628,7 +2641,7 @@ mod stop_and_steer {
                 matches!(
                     &item.body,
                     Some(v1::transcript_item::Body::Marker(marker))
-                        if marker.label.starts_with(akort_daemon::mission::OWNER_RECOVERED_COLD)
+                        if marker.label.starts_with(akort_daemon_mission::mission::OWNER_RECOVERED_COLD)
                 )
             })
             .count();
@@ -2724,7 +2737,7 @@ mod stop_and_steer {
         let rig = rig_in_dead_process("mc-r3-unstamped", "local-v1", RuntimeClass::InProcess).await;
         let sent = rig.send("unstamped", "open turn at the crash").await;
         rig.drain().await;
-        store::write(&rig.daemon, |tx| {
+        bound::harness::write(&rig.daemon, |tx| {
             tx.internal().agents.get_mut(AGENT).unwrap().attempt_daemon = None;
             Ok(())
         })
@@ -2774,7 +2787,7 @@ mod stop_and_steer {
     }
 
     async fn corrupt(rig: &Rig, intent_key: String, agent_id: &'static str, state: &'static str) {
-        store::write(&rig.daemon, move |tx| {
+        bound::harness::write(&rig.daemon, move |tx| {
             tx.sql
                 .execute(
                     "INSERT INTO outbox (intent_key, kind, target_kind, target_id, payload, state, claim_generation, created_cursor)
@@ -2795,7 +2808,7 @@ mod stop_and_steer {
         let rig = rig("mc-r3-uncertain-claim", "local-v1", RuntimeClass::InProcess).await;
         let intent = rig.send("uncertain", "keep for Owner review").await;
         let target = intent.clone();
-        store::write(&rig.daemon, move |tx| {
+        bound::harness::write(&rig.daemon, move |tx| {
             tx.sql.execute(
                 "UPDATE outbox SET state = 'claimed', claim_generation = 1 WHERE intent_key = ?1",
                 [target],
@@ -2907,7 +2920,7 @@ mod stop_and_steer {
 
     async fn store_payload_as_text(rig: &Rig, intent_key: &str) {
         let intent_key = intent_key.to_owned();
-        store::write(&rig.daemon, move |tx| {
+        bound::harness::write(&rig.daemon, move |tx| {
             tx.sql.execute(
                 "UPDATE outbox SET payload = 'unreadable' WHERE intent_key = ?1",
                 [intent_key],
@@ -3006,7 +3019,7 @@ mod stop_and_steer {
             .await
             .expect("owner resume");
         assert_accepted(&resumed);
-        let kept: (String, String) = store::write(&rig.daemon, |tx| {
+        let kept: (String, String) = bound::harness::write(&rig.daemon, |tx| {
             Ok(tx.sql.query_row(
                 "SELECT typeof(payload), state FROM outbox WHERE intent_key = 'text-pending'",
                 [],
@@ -3025,7 +3038,7 @@ mod stop_and_steer {
     /// A held Send whose payload no longer decodes still blocks its mission, resolved from the row's agent target.
     #[tokio::test]
     async fn an_unreadable_held_send_is_a_mission_blocker() {
-        use akort_daemon::plan_engine::review_gates::{MISSION_FENCED, blockers_for};
+        use akort_daemon_plan_engine::plan_engine::review_gates::{MISSION_FENCED, blockers_for};
 
         let rig = rig("mc-unreadable-blocker", "local-v1", RuntimeClass::InProcess).await;
         let intent = rig.send("unreadable", "must show up for the Owner").await;
@@ -3034,7 +3047,7 @@ mod stop_and_steer {
         assert_eq!(rig.row_state(&intent).await.as_deref(), Some("claimed"));
         assert!(rig.daemon.uncertain_outbox_intents().contains_key(&intent));
 
-        let blockers = store::write(&rig.daemon, |tx| {
+        let blockers = bound::harness::write(&rig.daemon, |tx| {
             let mission = tx.internal_ref().agents[AGENT].mission_id.clone();
             Ok(blockers_for(
                 tx.state(),
@@ -3238,7 +3251,7 @@ mod stop_and_steer {
     impl Rig {
         async fn cancel_phase(&self, attempt_intent_key: &str) -> Option<String> {
             let key = cancel_intent_key(attempt_intent_key);
-            store::write(&self.daemon, move |tx| {
+            bound::harness::write(&self.daemon, move |tx| {
                 Ok(tx
                     .sql
                     .query_row(
@@ -3324,7 +3337,7 @@ mod stop_and_steer {
         )
         .await;
         let session_key = key(rig.harness);
-        let process = store::write(&rig.daemon, move |tx| {
+        let process = bound::harness::write(&rig.daemon, move |tx| {
             Ok(store::session_process(tx, &session_key).unwrap())
         })
         .await
@@ -3464,7 +3477,7 @@ mod stop_and_steer {
     }
 
     impl Rig {
-        async fn restart_seeds(&self) -> akort_daemon::mission::AgentOutboxReport {
+        async fn restart_seeds(&self) -> akort_daemon_mission::mission::AgentOutboxReport {
             let receipt = self
                 .daemon
                 .submit(
@@ -3482,7 +3495,7 @@ mod stop_and_steer {
 
         async fn retiring(&self) -> bool {
             let session_key = key(self.harness);
-            store::write(&self.daemon, move |tx| {
+            bound::harness::write(&self.daemon, move |tx| {
                 let handle = store::load(tx.sql, &session_key)?.unwrap();
                 Ok(store::retiring_intent(&handle).is_some())
             })
@@ -3607,7 +3620,7 @@ mod stop_and_steer {
     #[tokio::test]
     async fn restart_on_another_account_waits_while_any_session_is_held() {
         let rig = rig("mc-boot-cancel-repin", "codex", RuntimeClass::Multiplexed).await;
-        store::write(&rig.daemon, |tx| {
+        bound::harness::write(&rig.daemon, |tx| {
             let alternate_pool = "pool-primary";
             let alternate_account = "acct-primary";
             let policy_id = "test-policy-primary";

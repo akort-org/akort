@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use akort_daemon_mission::mission;
 use akort_daemon_routing::routing::provider_port::{AccountProviders, NoAccountProviders};
 
 use super::{
@@ -10,7 +11,7 @@ use super::{
 use crate::clock::{Clock, SystemClock};
 use crate::design::preview::DesignPreviewConfig;
 pub use crate::identity::PeerTransport;
-use crate::{fixture, maintenance, mesh, mission, plan_engine};
+use crate::{fixture, mesh, plan_engine};
 use std::time::Duration;
 
 pub struct DaemonConfig {
@@ -40,7 +41,7 @@ pub struct DaemonConfig {
     pub credentials: mesh::credentials::CredentialConfig,
     /// Pattern A work dirs (quarantine, WIP, mirrors); must sit outside `state_dir`.
     pub mesh_work_root: Option<PathBuf>,
-    pub workspaces: Option<Arc<crate::harness::workspace::WorkspaceResolver>>,
+    pub workspaces: Option<Arc<akort_daemon_mission::harness::workspace::WorkspaceResolver>>,
     pub design_preview: DesignPreviewConfig,
 }
 
@@ -65,7 +66,7 @@ impl DaemonConfig {
             account_providers: Arc::new(NoAccountProviders),
             user_home: None,
             verify: plan_engine::verify::VerifyConfig::default(),
-            maintenance_interval: maintenance::DEFAULT_MAINTENANCE_INTERVAL,
+            maintenance_interval: DEFAULT_MAINTENANCE_INTERVAL,
             process: None,
             mesh_clock: Arc::new(mesh::clock::SystemBootClock),
             credentials: Default::default(),
@@ -163,7 +164,7 @@ impl DaemonConfig {
 
     pub fn with_workspaces(
         mut self,
-        workspaces: Arc<crate::harness::workspace::WorkspaceResolver>,
+        workspaces: Arc<akort_daemon_mission::harness::workspace::WorkspaceResolver>,
     ) -> Self {
         self.workspaces = Some(workspaces);
         self

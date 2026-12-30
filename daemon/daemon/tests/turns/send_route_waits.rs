@@ -2,9 +2,9 @@
 
 use std::sync::Arc;
 
-use akort_daemon::AkortDaemon;
-use akort_daemon::fixture::ids;
-use akort_daemon::v1::{self, SendDeliveryMode as Mode};
+use akort_daemon_runtime::daemon::AkortDaemon;
+use akort_daemon_runtime::fixture::ids;
+use akort_proto::v1::{self, SendDeliveryMode as Mode};
 
 use super::chat_ux_trio_r2_recheck::{Rig, tgt};
 use super::send_auto_pin::{

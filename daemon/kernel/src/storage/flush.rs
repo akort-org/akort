@@ -14,8 +14,8 @@ use super::events::change_identity;
 use super::staged::Staged;
 use super::tx::RowWrite;
 use crate::error::DaemonError;
+use crate::event_scope::{EventScope, receipt_scope};
 use crate::state::InternalState;
-use crate::stream::{EventScope, receipt_scope};
 
 pub(super) const INTERNAL_SNAPSHOT_KEY: &str = "internal";
 

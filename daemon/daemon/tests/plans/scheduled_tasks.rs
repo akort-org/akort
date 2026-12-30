@@ -10,12 +10,13 @@ use crate::common;
 use akort_client::{
     AkortStore, BackendMode, DeviceScope, GrpcAuth, InterestPhase, StoreSnapshot, connect_with_auth,
 };
-use akort_daemon::clock::{Clock, ManualClock};
-use akort_daemon::fixture::ids;
-use akort_daemon::mission::OUTBOX_KIND_SEND;
-use akort_daemon::scheduled_tasks::{self, run_due};
-use akort_daemon::state::{AgentMeta, MissionMeta};
-use akort_daemon::{AkortDaemon, DaemonConfig, v1};
+use akort_daemon_kernel::clock::{Clock, ManualClock};
+use akort_daemon_kernel::outbox::OUTBOX_KIND_SEND;
+use akort_daemon_kernel::state::{AgentMeta, MissionMeta};
+use akort_daemon_runtime::daemon::{AkortDaemon, DaemonConfig};
+use akort_daemon_runtime::fixture::ids;
+use akort_daemon_supervisor::schedule_loop::{self, run_due};
+use akort_proto::v1;
 use akort_rpc::v1::schedule_service_client::ScheduleServiceClient;
 use chrono::{DateTime, TimeZone, Utc};
 use common::*;
@@ -394,7 +395,7 @@ async fn restart_recovery_fires_once_without_missed_occurrence_storm() {
     let reopened = open_seeded(&dir, clock2.clone());
 
     assert_eq!(
-        scheduled_tasks::earliest_next_run_ms(&reopened),
+        schedule_loop::earliest_next_run_ms(&reopened),
         Some((t0 + chrono::Duration::minutes(5)).timestamp_millis())
     );
     assert_eq!(run_due(&reopened, clock2.now()).await, 1);
@@ -735,7 +736,7 @@ async fn live_grpc_schedule_service_and_store_sync_round_trip() {
         DaemonConfig::new(dir.path())
             .with_clock(clock())
             .with_atlas_seed()
-            .with_account_providers(akort_daemon::harness::providers::account_port())
+            .with_account_providers(akort_daemon_harness::test_support::account_port())
             .with_trusted_local_device(Some(device.clone())),
     )
     .expect("open daemon");
@@ -747,7 +748,7 @@ async fn live_grpc_schedule_service_and_store_sync_round_trip() {
     let http_endpoint = format!("http://{addr}");
     let grpc_endpoint = format!("grpc://{addr}");
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-    let server = tokio::spawn(akort_daemon::serve_with_shutdown(
+    let server = tokio::spawn(akort_daemon_runtime::server::serve_with_shutdown(
         listener,
         daemon.clone(),
         async {

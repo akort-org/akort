@@ -5,13 +5,13 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ops::ControlFlow;
 
+use akort_daemon_kernel::redact::is_bearer_char;
 use akort_proto::v1;
 use akort_proto::v1::transcript_item::Body;
 use prost::Message;
 
 use super::{MAX_AGENT_BEARER_LEN, body_text, free_text};
 use crate::DaemonError;
-use crate::harness::pool::is_bearer_char;
 use crate::state::ref_id;
 use crate::storage::codec;
 

@@ -4,17 +4,18 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use akort_daemon::error::Rejection;
-use akort_daemon::fixture::ids;
-use akort_daemon::harness::workspace::WorkspaceResolver;
-use akort_daemon::{AkortDaemon, v1};
+use akort_daemon_kernel::error::Rejection;
 use akort_daemon_plan_engine::plan_engine::launch_ready;
+use akort_daemon_runtime::daemon::AkortDaemon;
+use akort_daemon_runtime::fixture::ids;
 use akort_daemon_workspace::design::gate::{
     AdmittedDesignAttachment, NativeBindingMeta, VerifiedDesign, attach_design_command,
 };
 use akort_daemon_workspace::design::source::RootedFs;
 use akort_daemon_workspace::docs::{bind_repo, bound_root};
+use akort_daemon_workspace::harness::workspace::WorkspaceResolver;
 use akort_design_host::{CapturedDesign, Companions, capture};
+use akort_proto::v1;
 
 use super::super::adopt_gate::{
     approve, gate_target, host, open_seeded_with_workspace, snapshot, ui_lane,
@@ -48,7 +49,7 @@ impl Workspace {
         self.daemon.shutdown();
         let workspaces = root.map(|root| ("atlas-app+atlas-api".to_owned(), root.to_path_buf()));
         let resolver = WorkspaceResolver::new(workspaces).expect("resolver");
-        let config = akort_daemon::DaemonConfig::new(self.dir.path().join("state"))
+        let config = akort_daemon_runtime::daemon::DaemonConfig::new(self.dir.path().join("state"))
             .with_clock(clock())
             .with_workspaces(Arc::new(resolver));
         self.daemon = AkortDaemon::open(config).expect("reopen daemon");

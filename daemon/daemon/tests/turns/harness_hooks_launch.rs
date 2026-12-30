@@ -3,30 +3,35 @@
 use std::sync::Arc;
 
 use crate::common;
-use akort_daemon::authz::{CanonicalRole, custom_roles, effective_role_class};
-use akort_daemon::docs::{self, DocHints};
-use akort_daemon::harness::hibernation::Hibernator;
-use akort_daemon::harness::memory::FakeSampler;
-use akort_daemon::harness::pool::{
-    FakeAdapter, FakeCall, LaunchSpec, RuntimeAdapter, RuntimeClass, RuntimeTable, SessionBinding,
+use akort_daemon_authz::authz::{CanonicalRole, custom_roles, effective_role_class};
+use akort_daemon_harness::doc_hints::DocHints;
+use akort_daemon_harness::hibernation::Hibernator;
+use akort_daemon_harness::memory::FakeSampler;
+use akort_daemon_harness::runner::PoolRunner;
+use akort_daemon_harness::settle::TurnLedger;
+use akort_daemon_kernel::outbox::OUTBOX_KIND_SEND;
+use akort_daemon_kernel::session::{
+    DispatchBlock, HandleState, LaunchMarker, RuntimeClass, SessionBinding, SessionHandle,
     SessionKey,
 };
-use akort_daemon::harness::runner::PoolRunner;
-use akort_daemon::harness::session_store::{
-    self as store, DispatchAuthorization, DispatchBlock, DispatchCheck, HandleState, LaunchMarker,
-    SessionHandle,
+use akort_daemon_kernel::state::AgentMeta;
+use akort_daemon_kernel::tokens::estimate_tokens;
+use akort_daemon_mcp::mcp::preamble::MAX_DOC_HINT_TOKENS;
+use akort_daemon_mission::harness::session_store::{
+    self as store, DispatchAuthorization, DispatchCheck,
 };
-use akort_daemon::harness::settle::TurnLedger;
-use akort_daemon::harness::workspace::{LaunchSpecSource, WorkspaceError};
-use akort_daemon::mcp::preamble::{
-    DocHint, DocHintSource, DocKind, MAX_DOC_HINT_TOKENS, estimate_tokens,
-};
-use akort_daemon::mission::{
+use akort_daemon_mission::mission::{
     AgentDispatch, AgentDispatchAction, AgentOutboxPayload, AgentRunner, DispatchError,
-    OUTBOX_KIND_SEND, send_intent_key,
+    send_intent_key,
 };
-use akort_daemon::state::AgentMeta;
-use akort_daemon::{AkortDaemon, v1};
+use akort_daemon_runtime::bound;
+use akort_daemon_runtime::daemon::AkortDaemon;
+use akort_daemon_workspace::docs;
+use akort_daemon_workspace::docs::hints::{DocHint, DocHintSource, DocKind};
+use akort_daemon_workspace::harness::workspace::{LaunchSpecSource, WorkspaceError};
+use akort_proto::v1;
+use akort_providers::pool::{FakeAdapter, FakeCall, LaunchSpec, RuntimeAdapter};
+use akort_providers::registry::RuntimeTable;
 use common::{TestDir, entity, meta, owner};
 
 struct Specs;
@@ -34,7 +39,7 @@ struct Specs;
 impl LaunchSpecSource for Specs {
     fn launch_spec(
         &self,
-        _: &akort_daemon::state::DaemonState,
+        _: &akort_daemon_kernel::state::DaemonState,
         _: &SessionKey,
     ) -> Result<LaunchSpec, WorkspaceError> {
         Ok(LaunchSpec::default())
@@ -99,16 +104,17 @@ async fn rig_of(
     hints: impl FnOnce(Arc<AkortDaemon>) -> Arc<dyn DocHintSource>,
 ) -> Rig {
     let dir = TestDir::new(label);
-    let daemon =
-        AkortDaemon::open(akort_daemon::DaemonConfig::new(dir.path()).with_clock(common::clock()))
-            .expect("open daemon");
+    let daemon = AkortDaemon::open(
+        akort_daemon_runtime::daemon::DaemonConfig::new(dir.path()).with_clock(common::clock()),
+    )
+    .expect("open daemon");
     let key = SessionKey {
         agent_id: "a1".into(),
         harness_key: "claude".into(),
         provider_key: "claude".into(),
         account_key: "acct".into(),
     };
-    store::write(&daemon, |tx| {
+    bound::harness::write(&daemon, |tx| {
         tx.put(v1::Agent {
             r#ref: Some(tx.make_ref("agents", "a1", 1)),
             thread_id: "thread-a1".into(),
@@ -135,7 +141,7 @@ async fn rig_of(
             daemon.clone(),
             Arc::new(FakeSampler::new(10.0)),
             common::clock(),
-            Arc::new(akort_daemon::process::ProcfsHost),
+            Arc::new(akort_daemon_containment::process::ProcfsHost),
         )
         .with_registry(&registry)
         .with_launch_specs(Arc::new(Specs)),
@@ -163,7 +169,7 @@ impl Rig {
     /// Pins `a1` with the complete route identity the dispatch gate requires and a healthy account.
     async fn pin(&self) {
         let key = self.key.clone();
-        store::write(&self.daemon, move |tx| {
+        bound::harness::write(&self.daemon, move |tx| {
             store::put_live_pin(tx, &key);
             let mut pin = tx.get::<v1::Pin>(&key.agent_id).cloned().expect("pin");
             if let Some(route) = pin.route.as_mut() {
@@ -180,13 +186,13 @@ impl Rig {
                     health: Some(v1::AccountHealth::Healthy as i32),
                     ..Default::default()
                 });
-                akort_daemon::routing::accounts::register_source(
+                akort_daemon_routing::routing::accounts::register_source(
                     tx,
                     &key.harness_key,
                     &key.account_key,
                     &key.account_key,
                     0,
-                    akort_daemon::routing::accounts::SourceBinding::OwnHome,
+                    akort_daemon_routing::routing::accounts::SourceBinding::OwnHome,
                 )
                 .expect("source");
             }
@@ -210,7 +216,7 @@ impl Rig {
             .await
             .expect("spawn");
         let key = self.key.clone();
-        store::write(&self.daemon, move |tx| {
+        bound::harness::write(&self.daemon, move |tx| {
             store::create_warm(tx, &key, &launch, 0)
         })
         .await
@@ -224,7 +230,7 @@ impl Rig {
     /// The live pin's session, hibernated with a native session a wake would resume.
     async fn hibernated(&self) {
         let key = self.key.clone();
-        store::write(&self.daemon, move |tx| {
+        bound::harness::write(&self.daemon, move |tx| {
             store::put_handle(
                 tx,
                 &SessionHandle {
@@ -265,7 +271,7 @@ impl Rig {
             revision: 0,
         })
         .expect("payload");
-        store::write(&self.daemon, move |tx| {
+        bound::harness::write(&self.daemon, move |tx| {
             payload["origin"] = serde_json::to_value(store::turn_fence(tx, "a1")).expect("origin");
             tx.enqueue(
                 send_intent_key("a1", "", "", "cmd-1"),
@@ -279,7 +285,7 @@ impl Rig {
         .expect("enqueue send");
     }
 
-    async fn drain(&self) -> akort_daemon::mission::AgentOutboxReport {
+    async fn drain(&self) -> akort_daemon_mission::mission::AgentOutboxReport {
         let report = self
             .daemon
             .drain_agent_outbox_gated(&self.runner, self.hibernator.clone())
@@ -307,7 +313,7 @@ impl Rig {
     }
 
     async fn clear_leases(&self) {
-        store::write(&self.daemon, |tx| {
+        bound::harness::write(&self.daemon, |tx| {
             tx.remove::<v1::Lease>("lease-1");
             Ok(())
         })
@@ -316,7 +322,7 @@ impl Rig {
     }
 
     async fn transcript(&self, turn: u64) {
-        store::write(&self.daemon, move |tx| {
+        bound::harness::write(&self.daemon, move |tx| {
             tx.put(v1::TranscriptItem {
                 r#ref: Some(tx.make_ref("transcript", &format!("item-{turn}"), 1)),
                 thread_id: "thread-a1".into(),
@@ -331,7 +337,7 @@ impl Rig {
     }
 
     async fn authorize(&self) -> DispatchAuthorization {
-        store::write(&self.daemon, |tx| {
+        bound::harness::write(&self.daemon, |tx| {
             Ok(match store::check_dispatch(tx, "a1") {
                 DispatchCheck::Authorized(auth) => auth,
                 other => panic!("not authorized: {other:?}"),
@@ -418,7 +424,7 @@ impl Rig {
 
 async fn revoke_lease(daemon: &AkortDaemon, holder: &str) {
     let holder = holder.to_owned();
-    store::write(daemon, move |tx| {
+    bound::harness::write(daemon, move |tx| {
         tx.put(v1::Lease {
             r#ref: Some(tx.make_ref("leases", "lease-1", 1)),
             holder_id: holder,
@@ -442,7 +448,7 @@ async fn revoking_lease_refuses_launch_and_active_lease_allows_it() {
     rig.revoke_lease("a1").await;
     assert!(
         matches!(
-            store::write(&rig.daemon, |tx| Ok(store::check_dispatch(tx, "a1")))
+            bound::harness::write(&rig.daemon, |tx| Ok(store::check_dispatch(tx, "a1")))
                 .await
                 .expect("check"),
             DispatchCheck::Blocked(DispatchBlock::AdmissionFenced)
@@ -508,7 +514,7 @@ async fn revoking_lease_holds_a_cold_resume_at_the_real_outbox_gate() {
     assert_eq!(rig.launches(), 0, "no cold resume under a REVOKING lease");
     assert_eq!(rig.processes(), 0, "no process row");
     let key = rig.key.clone();
-    let handle = store::write(&rig.daemon, move |tx| store::load(tx.sql, &key))
+    let handle = bound::harness::write(&rig.daemon, move |tx| store::load(tx.sql, &key))
         .await
         .expect("load")
         .expect("handle");
@@ -559,7 +565,7 @@ async fn turn_one_hints_docs_for_the_spawned_owned_files_before_any_lane_lock() 
     let root = rig.dir.path().join("repo");
     std::fs::create_dir_all(&root).expect("repo dir");
     git(&root, &["init", "-q"]);
-    store::write(&rig.daemon, |tx| {
+    bound::harness::write(&rig.daemon, |tx| {
         tx.put(v1::Project {
             r#ref: Some(tx.make_ref("projects", "proj-h5", 1)),
             ..Default::default()
@@ -659,7 +665,7 @@ async fn turn_one_carries_bounded_tagged_doc_pointers_and_turn_two_does_not() {
 async fn update_role(
     daemon: &AkortDaemon,
     role_key: &str,
-    config: &akort_daemon::harness::RoleConfigOverride,
+    config: &akort_daemon_authz::role_config::RoleConfigOverride,
 ) -> v1::Receipt {
     let bytes = serde_json::to_vec(config).expect("config json");
     let staged = daemon
@@ -670,7 +676,7 @@ async fn update_role(
                 batch_id: common::rid(),
                 purpose: Some(v1::StagePurpose::Config as i32),
                 ordinal: 0,
-                digest: akort_daemon::staging::digest(&bytes),
+                digest: akort_daemon_kernel::staging::digest(&bytes),
                 chunk: bytes,
                 final_chunk: true,
             },
@@ -703,8 +709,8 @@ fn base_rows(daemon: &AkortDaemon) -> i64 {
     common::count(daemon, "SELECT COUNT(*) FROM custom_role_bases")
 }
 
-fn with_base(base: Option<&str>) -> akort_daemon::harness::RoleConfigOverride {
-    akort_daemon::harness::RoleConfigOverride {
+fn with_base(base: Option<&str>) -> akort_daemon_authz::role_config::RoleConfigOverride {
+    akort_daemon_authz::role_config::RoleConfigOverride {
         base_role: base.map(str::to_owned),
         ..Default::default()
     }

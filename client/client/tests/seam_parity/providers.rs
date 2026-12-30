@@ -200,7 +200,7 @@ pub(super) fn write_private(home: &std::path::Path, file: &str, text: &str) {
 /// What the daemon lists after it searched a made-up home that holds what the demo host claims to hold, and that home.
 #[cfg(unix)]
 async fn real_listing(
-    providers: Arc<dyn akort_daemon::harness::providers::AccountProviders>,
+    providers: Arc<dyn akort_daemon_routing::routing::provider_port::AccountProviders>,
 ) -> (v1::ListAccountSourcesResponse, String) {
     let root = std::env::temp_dir().join(format!("akort-seam-scan-{}", uuid::Uuid::now_v7()));
     let home = root.join("home");
@@ -229,7 +229,7 @@ async fn real_listing(
         .with_account_providers(providers)
         .with_user_home(Some(home.clone()));
     let daemon = AkortDaemon::open(config).expect("open daemon");
-    let owner = akort_daemon::Actor::owner();
+    let owner = akort_daemon_kernel::identity::Actor::owner();
     let real = within(daemon.read_account_sources(&owner, searching())).await;
     daemon.shutdown();
     std::fs::remove_dir_all(&root).expect("clean up");
@@ -271,7 +271,7 @@ fn seen_scan(
 #[cfg(unix)]
 #[tokio::test]
 async fn provider_scan_of_the_demo_equals_a_real_scan_of_the_same_logins() {
-    let (real, home) = real_listing(akort_daemon::harness::providers::account_port()).await;
+    let (real, home) = real_listing(akort_daemon_harness::test_support::account_port()).await;
     let (shadow, _controls) = common::shadow();
     let demo = within(shadow.list_account_sources(searching())).await;
     let real = seen_scan(real, &home);
@@ -283,10 +283,12 @@ async fn provider_scan_of_the_demo_equals_a_real_scan_of_the_same_logins() {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn provider_this_machine_cannot_use_looks_the_same_on_both_hosts() {
-    use akort_daemon::harness::providers::{AccountPort, ProviderSettings, production};
+    use akort_daemon_harness::provider_wiring::{AccountPort, production};
+    use akort_providers::provider::ProviderSettings;
     let missing = std::path::Path::new("/nonexistent/akort-seam-bwrap");
     let settings = ProviderSettings {
-        containment: akort_daemon::containment::ContainmentPolicy::new().with_bwrap_binary(missing),
+        containment: akort_daemon_containment::containment::ContainmentPolicy::new()
+            .with_bwrap_binary(missing),
         ..ProviderSettings::default()
     };
     let registry = production(&settings).expect("the other providers still work");

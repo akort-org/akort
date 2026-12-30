@@ -352,7 +352,7 @@ async fn agent_token_auth_scoping_and_revocation() {
 
 #[tokio::test]
 async fn agent_claim_is_unavailable_while_its_session_is_not_admitting() {
-    use crate::harness::session_store::HandleState;
+    use akort_daemon_mission::harness::session_store::HandleState;
     let dir = TempDir::new("agent-admission");
     let daemon = open_seeded(&dir);
     let (actor, _) = auth_agent(

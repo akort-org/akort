@@ -1,3 +1,6 @@
+use akort_daemon_authz::authz::CommandAction;
+use akort_daemon_mission::{harness, mission, remote};
+use akort_daemon_plan_engine::pr_links;
 use akort_proto::v1;
 use prost::Message;
 use tonic::Status;
@@ -7,14 +10,10 @@ use super::{
     SettledHook, admit, apply_update_settled, meta_identity, remediation, schedule_command_settled,
     send_auto_title_hook,
 };
-use crate::authz::CommandAction;
-use crate::bound::reconnect;
+use crate::bound::{reconnect, title};
 use crate::error::unsupported;
 use crate::storage::{Decision, Tx};
-use crate::{
-    docs, harness, mesh, mesh_rpc, mission, plan_engine, process, release_files, remote, scheduler,
-    staging,
-};
+use crate::{docs, mesh, mesh_rpc, plan_engine, process, release_files, scheduler, staging};
 
 fn requires_admission<R>(_tx: &mut Tx, _request: &R) -> Decision {
     Err(unsupported())
@@ -68,23 +67,23 @@ commands! {
         } else {
             CommandAction::OwnerOrDeviceOnly("UpsertProjectRequest")
         }
-    }, admit crate::projects::admit_upsert_project => crate::projects::upsert_project_admitted;
+    }, admit crate::bound::projects::admit_upsert_project => akort_daemon_workspace::projects::upsert_project_admitted;
     UpdateProjectRequest => requires_admission, auth |r, _id| {
         if r.set_tracked_folders || !r.tracked_folders.is_empty() {
             CommandAction::OwnerOnly("UpdateProjectRequest")
         } else {
             CommandAction::OwnerOrDeviceOnly("UpdateProjectRequest")
         }
-    }, admit crate::projects::admit_update_project => crate::projects::update_project_admitted;
-    PreviewImportRequest => requires_admission, admit crate::import::admit_preview => crate::import::preview_import;
-    StageImportRequest => requires_admission, admit crate::import::admit_stage => crate::import::stage_import;
-    CommitImportRequest => requires_admission, admit crate::import::admit_commit => crate::import::commit_import;
-    CancelImportRequest => crate::import::cancel_import;
-    RemoveImportRequest => crate::import::remove_import;
-    CreateMissionRequest => mission::create_mission, admit mission::admit_create_mission => mission::create_mission_admitted;
+    }, admit crate::bound::projects::admit_update_project => akort_daemon_workspace::projects::update_project_admitted;
+    PreviewImportRequest => requires_admission, admit crate::bound::import::admit_preview => akort_daemon_import::import::preview_import;
+    StageImportRequest => requires_admission, admit crate::bound::import::admit_stage => akort_daemon_import::import::stage_import;
+    CommitImportRequest => requires_admission, admit crate::bound::import::admit_commit => akort_daemon_import::import::commit_import;
+    CancelImportRequest => akort_daemon_import::import::cancel_import;
+    RemoveImportRequest => akort_daemon_import::import::remove_import;
+    CreateMissionRequest => mission::create_mission, admit crate::bound::mission::admit_create_mission => mission::create_mission_admitted;
     ArchiveMissionRequest => mission::archive_mission;
     RenameMissionRequest => mission::title::rename_mission, validate admit::rename_mission;
-    RegenerateMissionTitleRequest => mission::title::regenerate_mission_title, validate admit::regenerate_mission_title, admit mission::title::admit_regenerate_mission_title => mission::title::regenerate_mission_title_admitted;
+    RegenerateMissionTitleRequest => mission::title::regenerate_mission_title, validate admit::regenerate_mission_title, admit title::admit_regenerate_mission_title => mission::title::regenerate_mission_title_admitted;
     ClearContextRequest => mission::delivery::clear_context, auth |_r, _id| CommandAction::AgentControl {
         queue_item_id: None,
         allow_thread_fallback: true,
@@ -115,8 +114,8 @@ commands! {
     };
     EscalateRequest => mission::control::escalate, auth |_r, _id| CommandAction::Escalate;
     SetPermissionsRequest => mission::control::set_permissions, auth |_r, _id| CommandAction::SetPermissions;
-    CreateThreadReadGrantRequest => crate::authz::cross_read::create_thread_read_grant, auth |_r, _id| CommandAction::OwnerOnly("CreateThreadReadGrantRequest"), validate admit::create_thread_read_grant;
-    RevokeThreadReadGrantRequest => crate::authz::cross_read::revoke_thread_read_grant, auth |_r, _id| CommandAction::OwnerOnly("RevokeThreadReadGrantRequest");
+    CreateThreadReadGrantRequest => akort_daemon_authz::authz::cross_read::create_thread_read_grant, auth |_r, _id| CommandAction::OwnerOnly("CreateThreadReadGrantRequest"), validate admit::create_thread_read_grant;
+    RevokeThreadReadGrantRequest => akort_daemon_authz::authz::cross_read::revoke_thread_read_grant, auth |_r, _id| CommandAction::OwnerOnly("RevokeThreadReadGrantRequest");
 
     SpawnRequest => scheduler::spawn, auth |r, _id| CommandAction::Spawn {
         parent_id: r.parent_id.clone(),
@@ -218,8 +217,8 @@ commands! {
     DocsRebuildIndexRequest => docs::rebuild_index, auth |_r, _id| CommandAction::DocsWrite;
     SetProjectRepoRequest => docs::set_project_repo, auth |_r, _id| CommandAction::OwnerOnly("SetProjectRepoRequest");
 
-    LinkPrRequest => mission::link_pr;
-    UnlinkPrRequest => mission::unlink_pr, auth |r, _id| CommandAction::PrMutate {
+    LinkPrRequest => pr_links::link_pr;
+    UnlinkPrRequest => pr_links::unlink_pr, auth |r, _id| CommandAction::PrMutate {
         pr_id: r.meta.as_ref().and_then(|m| m.target.as_ref()).and_then(|t| t.entity_id.clone()),
         thread_id: None,
     };
@@ -237,7 +236,7 @@ commands! {
         thread_id: Some(r.thread_id.clone()),
     };
     ApprovePrRequest => plan_engine::approve_pr;
-    WithdrawMergeRequest => mission::withdraw_merge, auth |r, _id| CommandAction::PrMutate {
+    WithdrawMergeRequest => pr_links::withdraw_merge, auth |r, _id| CommandAction::PrMutate {
         pr_id: r.meta.as_ref().and_then(|m| m.target.as_ref()).and_then(|t| t.entity_id.clone()),
         thread_id: None,
     };
@@ -258,14 +257,14 @@ commands! {
     ReorderAccountSourcesRequest => crate::routing::accounts::reorder_account_sources, auth |_r, _id| CommandAction::OwnerOnly("ReorderAccountSourcesRequest");
     BindTabRequest => requires_admission, auth |_r, _id| CommandAction::BrowserBinding("BindTabRequest"), validate admit::bind_tab, admit crate::browser::admit_bind_tab => crate::browser::bind_tab;
     UnbindTabRequest => requires_admission, auth |_r, _id| CommandAction::BrowserBinding("UnbindTabRequest"), admit crate::browser::admit_unbind_tab => crate::browser::unbind_tab;
-    RevokeBridgeTokenRequest => crate::ipc::revoke_bridge_token, auth |_r, _id| CommandAction::OwnerOnly("RevokeBridgeTokenRequest");
-    MintBridgeTokenRequest => requires_admission, auth |_r, _id| CommandAction::OwnerOnly("MintBridgeTokenRequest"), validate crate::ipc::validate_mint_bridge_token, admit crate::ipc::admit_mint_bridge_token => crate::ipc::mint_bridge_token_tx;
+    RevokeBridgeTokenRequest => akort_daemon_kernel::ipc::revoke_bridge_token, auth |_r, _id| CommandAction::OwnerOnly("RevokeBridgeTokenRequest");
+    MintBridgeTokenRequest => requires_admission, auth |_r, _id| CommandAction::OwnerOnly("MintBridgeTokenRequest"), validate akort_daemon_kernel::ipc::validate_mint_bridge_token, admit crate::bound::bridge_token::admit_mint_bridge_token => akort_daemon_kernel::ipc::mint_bridge_token_tx;
 
-    CheckForUpdateRequest => requires_admission, auth |_r, _id| CommandAction::OwnerOnly("CheckForUpdateRequest"), redact manifest_url, admit crate::updater::control::admit_check_for_update => crate::updater::control::check_for_update;
-    StageUpdateRequest => requires_admission, auth |_r, _id| CommandAction::OwnerOnly("StageUpdateRequest"), admit crate::updater::control::admit_stage_update => crate::updater::control::stage_update;
-    ApplyUpdateRequest => requires_admission, auth |_r, _id| CommandAction::OwnerOnly("ApplyUpdateRequest"), admit crate::updater::control::admit_apply_update => crate::updater::control::apply_update, settled apply_update_settled;
-    CancelUpdateRequest => requires_admission, auth |_r, _id| CommandAction::OwnerOnly("CancelUpdateRequest"), admit crate::updater::control::admit_cancel_update => crate::updater::control::cancel_update;
-    SetUpdatePolicyRequest => requires_admission, auth |_r, _id| CommandAction::OwnerOnly("SetUpdatePolicyRequest"), redact policy, admit crate::updater::control::admit_set_update_policy => crate::updater::control::set_update_policy;
+    CheckForUpdateRequest => requires_admission, auth |_r, _id| CommandAction::OwnerOnly("CheckForUpdateRequest"), redact manifest_url, admit crate::bound::updates::admit_check_for_update => akort_daemon_updater::updater::control::check_for_update;
+    StageUpdateRequest => requires_admission, auth |_r, _id| CommandAction::OwnerOnly("StageUpdateRequest"), admit crate::bound::updates::admit_stage_update => akort_daemon_updater::updater::control::stage_update;
+    ApplyUpdateRequest => requires_admission, auth |_r, _id| CommandAction::OwnerOnly("ApplyUpdateRequest"), admit crate::bound::updates::admit_apply_update => akort_daemon_updater::updater::control::apply_update, settled apply_update_settled;
+    CancelUpdateRequest => requires_admission, auth |_r, _id| CommandAction::OwnerOnly("CancelUpdateRequest"), admit crate::bound::updates::admit_cancel_update => akort_daemon_updater::updater::control::cancel_update;
+    SetUpdatePolicyRequest => requires_admission, auth |_r, _id| CommandAction::OwnerOnly("SetUpdatePolicyRequest"), redact policy, admit crate::bound::updates::admit_set_update_policy => akort_daemon_updater::updater::control::set_update_policy;
 
     RevokeDeviceRequest => mesh::devices::revoke_device, auth |_r, _id| CommandAction::OwnerOnly("RevokeDeviceRequest");
     LaunchLocalAccountLoginRequest => requires_admission, auth |_r, _id| CommandAction::OwnerOnly("LaunchLocalAccountLoginRequest"), validate admit::launch_local_account_login, admit remediation::admit_local_account_login => remediation::launch_local_account_login, settled crate::routing::accounts::local_login_settled;
@@ -275,7 +274,7 @@ commands! {
     RunRemoteCommandRequest => mesh::remote_command::reserve_exec;
     HandoffMissionRequest => remote::handoff_mission;
     PrepareTransferRequest => remote::prepare_transfer;
-    DeliverPeerMessageRequest => remote::deliver_peer_message;
+    DeliverPeerMessageRequest => crate::bound::remote::deliver_peer_message;
     AcquireLeaseRequest => process::acquire_lease, auth |r, _id| CommandAction::LeaseAcquire {
         holder_id: r.holder_id.clone(),
     };

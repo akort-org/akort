@@ -1,14 +1,15 @@
 //! Host service methods for observations and supervisor edges. Adapters, the health supervisor, Root
 //! watchers and agents call these; every one commits through the same writer as client commands.
 
+use akort_daemon_mission::{harness, remote};
 use akort_proto::v1;
 use tonic::Status;
 
 use crate::daemon::AkortDaemon;
 use crate::error::issue_status;
 use crate::plan_engine::{self, SettleOutcome};
+use crate::process;
 use crate::scheduler::{self, ErrorOutcome};
-use crate::{harness, process, remote};
 
 impl AkortDaemon {
     async fn host_call<R: Send + 'static>(
@@ -64,7 +65,13 @@ impl AkortDaemon {
     ) -> Result<Option<v1::Pin>, Status> {
         let (agent, turn) = (agent_id.to_owned(), turn_id.to_owned());
         self.host_call(move |tx| {
-            crate::mission::settle_turn(tx, &agent, &turn, turn_generation, pin_generation)
+            akort_daemon_mission::mission::settle_turn(
+                tx,
+                &agent,
+                &turn,
+                turn_generation,
+                pin_generation,
+            )
         })
         .await
     }
@@ -188,8 +195,10 @@ impl AkortDaemon {
         status: v1::CheckStatus,
     ) -> Result<(), Status> {
         let (pr, check, head) = (pr_id.to_owned(), name.to_owned(), head_sha.to_owned());
-        self.host_call(move |tx| crate::pr_sync::observe_check(tx, &pr, &check, &head, status))
-            .await
+        self.host_call(move |tx| {
+            akort_daemon_plan_engine::pr_sync::observe_check(tx, &pr, &check, &head, status)
+        })
+        .await
     }
 
     pub async fn register_process(&self, process: v1::OwnedProcess) -> Result<(), Status> {

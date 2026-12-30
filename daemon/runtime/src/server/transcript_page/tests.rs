@@ -1,12 +1,12 @@
 use std::sync::mpsc::channel;
 use std::time::Duration;
 
+use akort_daemon_authz::authz::{ActorKind, ReadScope, UnknownBridge, Viewer};
 use akort_proto::v1;
 use rusqlite::Connection;
 use tonic::{Code, Status};
 
 use super::{Page, Query, WALK_STEP, label};
-use crate::authz::{ActorKind, ReadScope, UnknownBridge, Viewer};
 use crate::clock::fnv64;
 use crate::daemon::{Actor, AkortDaemon, DaemonConfig};
 use crate::paging::{self, ReadCut};
@@ -211,12 +211,14 @@ fn paging_survives_rows_appended_between_pages() {
 fn hidden_and_disagreeing_threads_look_like_missing_ones() {
     let mut fixture = fixture();
     let author = |creator: &str| {
-        crate::import::encode_imported_author(&crate::import::ImportedThreadScope {
-            import_id: "imp".into(),
-            creator: creator.into(),
-            mission_id: Some("m1".into()),
-            scrubbed: true,
-        })
+        akort_daemon_import::import::encode_imported_author(
+            &akort_daemon_import::import::ImportedThreadScope {
+                import_id: "imp".into(),
+                creator: creator.into(),
+                mission_id: Some("m1".into()),
+                scrubbed: true,
+            },
+        )
     };
     let imported = |id: &str, ordinal, author: String| {
         let mut item = row(id, "import-imp", ordinal);

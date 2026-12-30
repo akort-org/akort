@@ -1,10 +1,10 @@
 use std::path::{Path, PathBuf};
 
+use akort_daemon_authz::authz::ActorKind;
 use akort_proto::v1;
 use tonic::Status;
 
 use super::{Actor, AkortDaemon, PeerTransport};
-use crate::authz::ActorKind;
 use crate::error::DaemonError;
 use crate::mesh;
 
@@ -42,9 +42,9 @@ pub(super) fn reconcile_bridge_files_at(
         db_path,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
-    let active_token_id = crate::ipc::current_active_bridge_token_id(&reader)?;
+    let active_token_id = akort_daemon_kernel::ipc::current_active_bridge_token_id(&reader)?;
     drop(reader);
-    crate::ipc::reconcile_bridge_token_files(state_dir, active_token_id.as_deref())
+    akort_daemon_kernel::ipc::reconcile_bridge_token_files(state_dir, active_token_id.as_deref())
 }
 
 impl AkortDaemon {
@@ -97,7 +97,7 @@ impl AkortDaemon {
             chrono::DateTime::from_timestamp_millis(record.expires_at_ms).map(crate::clock::ts);
         Ok(v1::MintBridgeTokenResponse {
             token_id,
-            token_path: crate::ipc::bridge_token_path(state_dir)
+            token_path: akort_daemon_kernel::ipc::bridge_token_path(state_dir)
                 .display()
                 .to_string(),
             expires_at,

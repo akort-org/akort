@@ -12,17 +12,16 @@ use std::process::Stdio;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use akort_daemon::containment::{
+use akort_daemon_containment::containment::{
     ContainmentMode, ContainmentPolicy, ENV_AGENT_TOKEN, ensure_agent_socket_dir,
     probe_containment_available,
 };
-use akort_daemon::harness::adapters::claude::McpBridge;
-use akort_daemon::harness::adapters::opencode::{OpenCodeConfig, OpenCodeServe};
-use akort_daemon::harness::pool::{
-    CodexAppServer, CodexConfig, LaunchSpec, PoolError, RuntimeAdapter, SessionBinding, SessionKey,
-    TerminateOutcome,
-};
-use akort_daemon::process::ProcfsHost;
+use akort_daemon_containment::process::ProcfsHost;
+use akort_daemon_harness::adapters::claude::McpBridge;
+use akort_daemon_harness::adapters::opencode::{OpenCodeConfig, OpenCodeServe};
+use akort_daemon_harness::adapters::{CodexAppServer, CodexConfig};
+use akort_daemon_kernel::session::{PoolError, SessionBinding, SessionKey};
+use akort_providers::pool::{LaunchSpec, RuntimeAdapter, TerminateOutcome};
 use serde_json::Value;
 
 const SECRET: &str = "TOP-SECRET-SESSION-TOKEN";

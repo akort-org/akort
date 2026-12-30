@@ -3,6 +3,8 @@ mod sink;
 
 use std::sync::Arc;
 
+use akort_daemon_mission::mission::rotation::*;
+use akort_daemon_mission::mission::test_support::restart_in_tx;
 use akort_proto::v1::{self, IssueCode};
 use prost::Message;
 use rusqlite::params;
@@ -10,8 +12,6 @@ use rusqlite::params;
 use crate::clock::ManualClock;
 use crate::daemon::{AkortDaemon, DaemonConfig};
 use crate::fixture::at;
-use crate::mission::rotation::*;
-use crate::mission::test_support::restart_in_tx;
 use crate::state::{AgentMeta, RotationState, agent_state};
 use crate::test_support::TempDir;
 use crate::usage::{ADVISORY_MARKER_PREFIX, SampleSession};
@@ -329,7 +329,7 @@ async fn rotation_source_matches_full_identity_not_generation_alone() {
     let (_dir, daemon) = setup("ship").await;
     let intent = observe(&daemon, 195_000).await.recorded.unwrap();
     let rotation = restart_rotation(&intent, 0).unwrap();
-    let key = |account: &str| crate::harness::pool::SessionKey {
+    let key = |account: &str| akort_providers::pool::SessionKey {
         agent_id: LEAD.into(),
         harness_key: "claude".into(),
         provider_key: "anthropic".into(),

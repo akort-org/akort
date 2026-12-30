@@ -239,7 +239,7 @@ pub(super) fn open_pinned_dir(path: &Path) -> Result<File, SourceError> {
 fn file_identity(file: &File) -> Result<(u64, u64), SourceError> {
     let info = winapi_util::file::information(file).map_err(|e| io(&e))?;
     let (serial, index) = (info.volume_serial_number(), info.file_index());
-    if !crate::routing::accounts::is_unique_file_id(serial, index) {
+    if !akort_daemon_kernel::fsutil::is_unique_file_id(serial, index) {
         return Err(SourceError::Unsupported);
     }
     Ok((serial, index))

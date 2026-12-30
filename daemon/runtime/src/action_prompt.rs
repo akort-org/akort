@@ -1,10 +1,10 @@
 //! Daemon-internal helpers for owner-only `ActionPrompt` requests (no MCP tools or agent RPCs).
 
+use akort_daemon_mission::mission;
 use akort_proto::v1;
 
 use crate::clock::ts;
 use crate::error::{Rejection, invalid};
-use crate::mission;
 use crate::state::agent_state;
 use crate::storage::Tx;
 
@@ -167,9 +167,10 @@ pub fn emit_or_reuse_action_prompt(
 
 #[cfg(test)]
 mod tests {
+    use akort_daemon_authz::authz::{CommandAction, authorize_command_with_sql};
+
     use super::*;
     use crate::Actor;
-    use crate::authz::{CommandAction, authorize_command_with_sql};
     use crate::daemon::test_support::{TempDir, open_seeded};
     use crate::fixture::ids;
     use crate::state::Entity;

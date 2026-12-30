@@ -6,12 +6,14 @@ use tokio::sync::Notify;
 use zeroize::Zeroizing;
 
 use akort_daemon_containment::daemon::instance;
+pub use akort_daemon_kernel::ipc::{LOCK_FILE, SESSION_TOKEN_FILE, UNIX_SOCKET_FILE};
+use akort_daemon_mission::mission;
 use akort_daemon_routing::routing::provider_port::AccountProviders;
 
 use crate::clock::Clock;
 use crate::mesh::DaemonCore;
+use crate::plan_engine;
 use crate::storage::Store;
-use crate::{mission, plan_engine};
 
 mod accessors;
 mod account_login;
@@ -45,7 +47,6 @@ mod update_resume;
 mod uploads;
 
 pub use crate::identity::Actor;
-pub use crate::ipc::{LOCK_FILE, SESSION_TOKEN_FILE, UNIX_SOCKET_FILE};
 pub use auth::{credential_digest, validate_plaintext_listener};
 use bridge::reconcile_bridge_files_at;
 #[doc(hidden)]
@@ -91,7 +92,7 @@ pub struct AkortDaemon {
     idle_hibernate_secs: u64,
     #[cfg(any(test, feature = "dev-insecure-plaintext"))]
     allow_insecure_plaintext_remote: bool,
-    workspaces: Option<Arc<crate::harness::workspace::WorkspaceResolver>>,
+    workspaces: Option<Arc<akort_daemon_mission::harness::workspace::WorkspaceResolver>>,
     verify: plan_engine::verify::VerifyConfig,
     design_previewer: crate::design::preview::DesignPreviewer,
     design_jobs: akort_design_host::DesignJobs,

@@ -9,6 +9,8 @@ use serde::de::IgnoredAny;
 use serde_json::json;
 use serde_json::value::RawValue;
 
+use akort_daemon_authz::mcp_config::{ConfigValue, ExternalMcpTransport, validate_transport};
+
 use super::args::{plain_args, plain_command};
 use super::json::{is_string, pairs, text};
 use super::plain::plain_url;
@@ -16,7 +18,6 @@ use super::variables::{is_listed, plain_variable};
 use crate::import::snapshots::{
     MAX_DETAIL_BYTES, MigrationMcpServer, MigrationMcpTransport, clip_clean, parse_mcp_server,
 };
-use crate::mcp::pool::{ConfigValue, ExternalMcpTransport, validate_transport};
 
 /// Every text stays an undecoded slice of the file until a check has accepted it.
 #[derive(Deserialize)]

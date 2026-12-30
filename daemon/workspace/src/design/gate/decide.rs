@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Owner decisions on a design revision: approve, revise and waive.
 
+use akort_daemon_kernel::identity::Actor;
 use akort_proto::v1;
 use akort_proto::v1::IssueCode;
 use rusqlite::{OptionalExtension, params};
@@ -14,7 +15,6 @@ use super::revocation::{WaiverRevocation, revocation_key};
 use super::snapshot::carry_design_snapshot;
 use super::{bind, bound, gate_state, next_revision, node_meta, sql_failed, sql_revision};
 use crate::authz::ActorKind;
-use crate::daemon::Actor;
 use crate::error::{Rejection, invalid, issue, not_found, revision_conflict, unsupported};
 use crate::state::{DesignBinding, DesignDecision};
 use crate::storage::Tx;

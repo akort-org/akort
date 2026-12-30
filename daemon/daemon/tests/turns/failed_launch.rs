@@ -4,14 +4,13 @@ use std::io::{self, Write};
 use std::sync::Arc;
 use std::time::Duration;
 
-use akort_daemon::AkortDaemon;
-use akort_daemon::fixture::ids;
-use akort_daemon::harness::pool::{
-    FakeCall, NotRun, PoolError, SessionKey, StrayProcess, TurnAttempt, TurnObserver, TurnOutcome,
-};
-use akort_daemon::harness::session_store::{self as store, HandleState};
-use akort_daemon::harness::settle::{Settled, SettlementBridge};
-use akort_daemon::v1;
+use akort_daemon_harness::settle::{Settled, SettlementBridge};
+use akort_daemon_kernel::session::{HandleState, NotRun, PoolError, SessionKey, StrayProcess};
+use akort_daemon_mission::harness::session_store as store;
+use akort_daemon_runtime::daemon::AkortDaemon;
+use akort_daemon_runtime::fixture::ids;
+use akort_proto::v1;
+use akort_providers::pool::{FakeCall, TurnAttempt, TurnObserver, TurnOutcome};
 use parking_lot::Mutex;
 
 use super::chat_ux_trio_r2_recheck::Rig;

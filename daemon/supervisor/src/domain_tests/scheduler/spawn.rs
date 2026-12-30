@@ -1,6 +1,7 @@
+use akort_daemon_kernel::staging::target_key;
+use akort_daemon_mission::scheduler::test_support::mission_active_agent_count;
+
 use super::*;
-use crate::scheduler::test_support::mission_active_agent_count;
-use crate::staging::target_key;
 
 #[tokio::test]
 async fn implement_slice_cap_boundaries() {

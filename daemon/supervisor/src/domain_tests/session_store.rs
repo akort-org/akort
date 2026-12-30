@@ -3,14 +3,15 @@ mod replay;
 
 use std::sync::Arc;
 
+use akort_daemon_mission::harness::session_store::*;
+use akort_daemon_runtime::bound::harness::write;
 use akort_proto::v1;
+use akort_providers::pool::{SessionKey, SessionLaunch};
 use rusqlite::Connection;
 
 use crate::daemon::AkortDaemon;
 use crate::daemon::test_support::*;
 use crate::domain_tests::open_at as open;
-use crate::harness::pool::{SessionKey, SessionLaunch};
-use crate::harness::session_store::*;
 use crate::storage::Tx;
 
 async fn apply<R: Send + 'static>(
@@ -475,7 +476,7 @@ async fn delivery_rig(
         )?;
         tx.enqueue(
             RESTART,
-            crate::mission::OUTBOX_KIND_RESTART_AGENT,
+            akort_daemon_mission::mission::OUTBOX_KIND_RESTART_AGENT,
             ("agents", &kk.agent_id),
             br#"{"kind":"restart_agent","origin":{"turn_gen":1,"pin_gen":1}}"#.to_vec(),
         );

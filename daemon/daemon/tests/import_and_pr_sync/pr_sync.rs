@@ -5,20 +5,23 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::Write;
 use std::sync::{Arc, Mutex};
 
-use akort_daemon::clock::Clock;
-use akort_daemon::fixture::ids::{
+use akort_daemon_kernel::Io;
+use akort_daemon_kernel::clock::Clock;
+use akort_daemon_kernel::mesh::SecretVault;
+use akort_daemon_kernel::mesh::memory_vault::MemoryVault;
+use akort_daemon_kernel::state::SecretRef;
+use akort_daemon_kernel::storage::Tx;
+use akort_daemon_plan_engine::pr_sync::{
+    self, ForgeCheck, ForgeClient, ForgeCredentialSource, ForgeCredentialStatus, ForgeError,
+    ForgePr, ForgePrState, ForgeToken,
+};
+use akort_daemon_runtime::bound;
+use akort_daemon_runtime::daemon::AkortDaemon;
+use akort_daemon_runtime::fixture::ids::{
     HEAD_248, NODE_LOCATION_STREAM, NODE_MAP_VIEW, PR_92, PR_193, PR_248, PROJECT_ATLAS,
 };
-use akort_daemon::mesh::SecretVault;
-use akort_daemon::mesh::vault::MemoryVault;
-use akort_daemon::pr_sync::{
-    self, ForgeCheck, ForgeClient, ForgeCredentialSource, ForgeCredentialStatus, ForgeError,
-    ForgePr, ForgePrState, ForgeToken, PrSync,
-};
-use akort_daemon::state::SecretRef;
-use akort_daemon::storage::Tx;
-use akort_daemon::v1::{self, CheckStatus};
-use akort_daemon::{AkortDaemon, Io};
+use akort_daemon_supervisor::pr_poller::{self, PrSync};
+use akort_proto::v1::{self, CheckStatus};
 use chrono::{DateTime, Duration, Utc};
 
 use crate::common::{TestDir, clock, count, open_seeded};
@@ -109,7 +112,7 @@ impl ForgeClient for FakeForge {
 
 type Opened = (
     TestDir,
-    Arc<akort_daemon::clock::ManualClock>,
+    Arc<akort_daemon_kernel::clock::ManualClock>,
     Arc<AkortDaemon>,
 );
 
@@ -604,7 +607,7 @@ async fn pr_sync_reobserving_merged_is_a_no_op() {
         1,
         "a merged PR is terminal and no longer polled"
     );
-    let replay = pr_sync::observe(&daemon, PR_248, &merged())
+    let replay = pr_poller::observe(&daemon, PR_248, &merged())
         .await
         .expect("re-observe");
     assert_eq!(replay, pr_sync::Observed::Merged { newly: false });
@@ -730,7 +733,7 @@ async fn pr_sync_spawned_loop_stops_on_daemon_shutdown() {
     let (_dir, _clock, daemon) = open("pr-sync-spawn").await;
     let forge = Arc::new(FakeForge::default());
     let sync = Arc::new(PrSync::new(forge, vault_with_token().await));
-    let handle = pr_sync::spawn(daemon.clone(), sync, std::time::Duration::from_secs(3600));
+    let handle = pr_poller::spawn(daemon.clone(), sync, std::time::Duration::from_secs(3600));
     daemon.shutdown();
     tokio::time::timeout(std::time::Duration::from_secs(10), handle)
         .await
@@ -2030,10 +2033,10 @@ fn open_vaulted(name: &str) -> (TestDir, Arc<MemoryVault>, Arc<AkortDaemon>) {
     let dir = TestDir::new(name);
     let vault = Arc::new(MemoryVault::new());
     let daemon = AkortDaemon::open(
-        akort_daemon::DaemonConfig::new(dir.path())
+        akort_daemon_runtime::daemon::DaemonConfig::new(dir.path())
             .with_clock(clock())
             .with_atlas_seed()
-            .with_credentials(akort_daemon::mesh::credentials::CredentialConfig {
+            .with_credentials(akort_daemon_mesh::credentials::CredentialConfig {
                 vault: Some(vault.clone()),
                 ..Default::default()
             }),
@@ -2061,7 +2064,7 @@ fn github(secret: SecretRef) -> BTreeMap<String, SecretRef> {
 }
 
 async fn provision(daemon: &AkortDaemon, secret: SecretRef) -> Result<(), String> {
-    pr_sync::provision_forge_tokens(daemon, &github(secret)).await
+    pr_poller::provision_forge_tokens(daemon, &github(secret)).await
 }
 
 #[cfg(unix)]
@@ -2107,7 +2110,7 @@ async fn pr_sync_provisions_a_file_token_without_leaking_it() {
 
     let (dir, vault, daemon) = open_vaulted("pr-sync-f264-file");
     assert_eq!(
-        pr_sync::github::credential_status(&daemon).await,
+        pr_poller::credential_status(&daemon).await,
         ForgeCredentialStatus::NotProvisioned
     );
     let path = secret_file(
@@ -2120,7 +2123,7 @@ async fn pr_sync_provisions_a_file_token_without_leaking_it() {
         .await
         .unwrap();
 
-    let host = pr_sync::host_vault(&daemon).expect("host vault");
+    let host = bound::forge_outbox::host_vault(&daemon).expect("host vault");
     assert_eq!(
         poll_tokens(&daemon, host.clone()).await,
         vec![PROVISIONED.to_owned()]
@@ -2129,7 +2132,7 @@ async fn pr_sync_provisions_a_file_token_without_leaking_it() {
         forge: "github".to_owned(),
         source: ForgeCredentialSource::File(path.clone()),
     };
-    let status = pr_sync::github::credential_status(&daemon).await;
+    let status = pr_poller::credential_status(&daemon).await;
     assert_eq!(status, expected);
     assert!(status.is_provisioned());
     assert_eq!(status.source_ref(), Some(SecretRef::File(path.clone())));
@@ -2168,7 +2171,7 @@ async fn pr_sync_provisions_an_env_token() {
     provision(&daemon, SecretRef::Env(ENV_TOKEN_VAR.to_owned()))
         .await
         .unwrap();
-    let host = pr_sync::host_vault(&daemon).expect("host vault");
+    let host = bound::forge_outbox::host_vault(&daemon).expect("host vault");
     assert_eq!(poll_tokens(&daemon, host.clone()).await, vec![token]);
     let status = PrSync::new(Arc::new(FakeForge::default()), host)
         .credential_status()
@@ -2214,7 +2217,7 @@ async fn pr_sync_a_rejected_token_never_clobbers_or_echoes() {
             "{name}: the working credential stays"
         );
         assert_eq!(
-            pr_sync::github::credential_status(&daemon).await,
+            pr_poller::credential_status(&daemon).await,
             ForgeCredentialStatus::Provisioned {
                 forge: "github".to_owned(),
                 source: ForgeCredentialSource::File(good.clone()),
@@ -2295,7 +2298,7 @@ async fn pr_sync_a_rejected_reference_never_echoes_the_secret() {
         );
     }
     assert_eq!(
-        pr_sync::github::credential_status(&daemon).await,
+        pr_poller::credential_status(&daemon).await,
         ForgeCredentialStatus::NotProvisioned
     );
 }
@@ -2311,7 +2314,7 @@ async fn pr_sync_an_unsupported_forge_provisions_nothing() {
         ("github".to_owned(), good.clone()),
         ("ghp_forgekeysecret".to_owned(), good),
     ]);
-    let error = pr_sync::provision_forge_tokens(&daemon, &tokens)
+    let error = pr_poller::provision_forge_tokens(&daemon, &tokens)
         .await
         .expect_err("unsupported forge");
     assert!(!error.contains("ghp_forgekeysecret"), "{error}");
@@ -2320,7 +2323,7 @@ async fn pr_sync_an_unsupported_forge_provisions_nothing() {
         None
     );
     assert_eq!(
-        pr_sync::github::credential_status(&daemon).await,
+        pr_poller::credential_status(&daemon).await,
         ForgeCredentialStatus::NotProvisioned
     );
 }
@@ -2329,7 +2332,7 @@ async fn pr_sync_an_unsupported_forge_provisions_nothing() {
 async fn pr_sync_credential_status_tracks_the_vault() {
     let (_dir, vault, daemon) = open_vaulted("pr-sync-f264-status");
     assert_eq!(
-        pr_sync::github::credential_status(&daemon).await,
+        pr_poller::credential_status(&daemon).await,
         ForgeCredentialStatus::NotProvisioned
     );
     for corrupt in [&b""[..], b"has space", b"\xff\xfe", TOKEN.as_bytes()] {
@@ -2337,7 +2340,7 @@ async fn pr_sync_credential_status_tracks_the_vault() {
             .put(&pr_sync::token_key("github"), corrupt)
             .await
             .unwrap();
-        let status = pr_sync::github::credential_status(&daemon).await;
+        let status = pr_poller::credential_status(&daemon).await;
         let ForgeCredentialStatus::VaultError(message) = &status else {
             panic!("{corrupt:?} must be unusable, got {status:?}");
         };
@@ -2345,7 +2348,7 @@ async fn pr_sync_credential_status_tracks_the_vault() {
         assert!(!status.is_provisioned());
         assert_eq!(status.source_ref(), None);
     }
-    let host = pr_sync::host_vault(&daemon).expect("host vault");
+    let host = bound::forge_outbox::host_vault(&daemon).expect("host vault");
     add_pr(&daemon, "pr-f264", 264).await;
     let forge = Arc::new(FakeForge::default());
     let sync = PrSync::new(forge.clone(), host);
@@ -2396,7 +2399,7 @@ async fn pr_sync_an_unchanged_terminal_check_keeps_its_completion_time() {
     let failed = assert_single(&daemon, PR_248, "build", CheckStatus::Failure);
     assert_eq!(
         failed.completed_at,
-        Some(akort_daemon::clock::ts(clock.now())),
+        Some(akort_daemon_kernel::clock::ts(clock.now())),
         "a new outcome gets a new completion time"
     );
 }

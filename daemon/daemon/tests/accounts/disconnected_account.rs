@@ -1,8 +1,8 @@
 //! Disconnect is the owner's decision: no edit of the account source takes it back.
 
-use akort_daemon::AkortDaemon;
-use akort_daemon::fixture::ids;
-use akort_daemon::v1;
+use akort_daemon_runtime::daemon::AkortDaemon;
+use akort_daemon_runtime::fixture::ids;
+use akort_proto::v1;
 use v1::AccountLifecycleStatus as Status;
 
 use crate::account_pool_routing::{

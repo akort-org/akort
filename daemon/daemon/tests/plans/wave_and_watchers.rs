@@ -1,9 +1,12 @@
 use std::sync::Arc;
 
 use crate::common;
-use akort_daemon::fixture::ids;
-use akort_daemon::mission::watchers::{recover_stranded, run_due, run_intent_key};
-use akort_daemon::{Actor, AkortDaemon, PeerTransport, v1};
+use akort_daemon_kernel::identity::{Actor, PeerTransport};
+use akort_daemon_mission::mission::watchers::run_intent_key;
+use akort_daemon_runtime::daemon::AkortDaemon;
+use akort_daemon_runtime::fixture::ids;
+use akort_daemon_supervisor::watchers::{recover_stranded, run_due};
+use akort_proto::v1;
 use chrono::{DateTime, Duration, Utc};
 use common::*;
 
@@ -184,7 +187,8 @@ async fn settle_turn(daemon: &AkortDaemon, agent: &str) {
             if tx.get::<v1::Pin>(&pin_agent).is_some() {
                 return Ok(());
             }
-            let generation = akort_daemon::mcp::auth::next_pin_generation(tx, &pin_agent, 1)?;
+            let generation =
+                akort_daemon_authz::agent_tokens::next_pin_generation(tx, &pin_agent, 1)?;
             tx.put(v1::Pin {
                 r#ref: Some(tx.make_ref("pins", &pin_agent, generation)),
                 agent_id: pin_agent.clone(),
@@ -199,14 +203,19 @@ async fn settle_turn(daemon: &AkortDaemon, agent: &str) {
     end_turn(daemon, agent).await.expect("turn boundary");
 }
 
-impl akort_daemon::AgentRunner for Recorder {
+impl akort_daemon_mission::mission::AgentRunner for Recorder {
     fn dispatch(
         &self,
-        intent: akort_daemon::mission::AgentDispatch,
-    ) -> akort_daemon::Io<'_, Result<akort_daemon::DispatchAck, akort_daemon::mission::DispatchError>>
-    {
+        intent: akort_daemon_mission::mission::AgentDispatch,
+    ) -> akort_daemon_kernel::Io<
+        '_,
+        Result<
+            akort_daemon_mission::mission::DispatchAck,
+            akort_daemon_mission::mission::DispatchError,
+        >,
+    > {
         Box::pin(async move {
-            if let akort_daemon::mission::AgentDispatchAction::Send { payload_text } =
+            if let akort_daemon_mission::mission::AgentDispatchAction::Send { payload_text } =
                 &intent.action
             {
                 self.texts.lock().expect("texts").push(payload_text.clone());
@@ -216,7 +225,7 @@ impl akort_daemon::AgentRunner for Recorder {
             if let Some((daemon, agent)) = stop {
                 assert_accepted(&stop_agent(&daemon, &agent).await);
             }
-            Ok(akort_daemon::DispatchAck::new(format!(
+            Ok(akort_daemon_mission::mission::DispatchAck::new(format!(
                 "ack:{}",
                 intent.intent_key
             )))
@@ -268,7 +277,7 @@ async fn queue_user_send(daemon: &AkortDaemon, agent: &str, text: &'static str) 
         .host(move |tx| {
             let thread_id = tx.get::<v1::Agent>(&agent).expect("agent").thread_id.clone();
             let generation = tx.internal_ref().agents[&agent].turn_generation + 1;
-            let origin = akort_daemon::harness::session_store::turn_fence(tx, &agent);
+            let origin = akort_daemon_mission::harness::session_store::turn_fence(tx, &agent);
             let payload = serde_json::json!({
                 "kind": "send",
                 "origin": origin,
@@ -290,7 +299,7 @@ async fn queue_user_send(daemon: &AkortDaemon, agent: &str, text: &'static str) 
                      VALUES ('user-send-1', 'send_agent', 'agents', ?1, ?2, 'pending', 0)",
                     rusqlite::params![agent, payload.to_string().into_bytes()],
                 )
-                .map_err(|_| akort_daemon::error::issue(v1::IssueCode::Unsupported))?;
+                .map_err(|_| akort_daemon_kernel::error::issue(v1::IssueCode::Unsupported))?;
             Ok(())
         })
         .await
@@ -430,7 +439,7 @@ async fn two_waves_and_a_nudge_drain_in_one_turn() {
     let nudged = parent.clone();
     daemon
         .host(move |tx| {
-            akort_daemon::mission::waves::enqueue_system_wake(
+            akort_daemon_mission::mission::waves::enqueue_system_wake(
                 tx,
                 &nudged,
                 "stage_nudge:test",
@@ -712,7 +721,8 @@ async fn turn_boundary_keeps_a_queued_wave_wake_dispatchable() {
     let pin_agent = parent.clone();
     daemon
         .host(move |tx| {
-            let generation = akort_daemon::mcp::auth::next_pin_generation(tx, &pin_agent, 1)?;
+            let generation =
+                akort_daemon_authz::agent_tokens::next_pin_generation(tx, &pin_agent, 1)?;
             tx.put(v1::Pin {
                 r#ref: Some(tx.make_ref("pins", &pin_agent, generation)),
                 agent_id: pin_agent.clone(),
@@ -810,7 +820,8 @@ async fn agent_actor(daemon: &AkortDaemon, token: &str, agent: &str, role: &str)
             if let Some(pin) = tx.get::<v1::Pin>(&pin_agent) {
                 return Ok(pin.generation);
             }
-            let generation = akort_daemon::mcp::auth::next_pin_generation(tx, &pin_agent, 1)?;
+            let generation =
+                akort_daemon_authz::agent_tokens::next_pin_generation(tx, &pin_agent, 1)?;
             let pin_ref = tx.make_ref("pins", &pin_agent, generation);
             tx.put(v1::Pin {
                 r#ref: Some(pin_ref.clone()),
@@ -834,7 +845,7 @@ async fn agent_actor(daemon: &AkortDaemon, token: &str, agent: &str, role: &str)
             .map_or(1, |m| m.owner_epoch)
     });
     let bearer = format!("akort-agent:{token}:a1b2c3d4e5f60718293a4b5c6d7e8f90");
-    let digest = akort_daemon::authz::token_digest_hex(&bearer);
+    let digest = akort_daemon_kernel::identity::token_digest_hex(&bearer);
     let (token, agent, role) = (token.to_owned(), agent.to_owned(), role.to_owned());
     daemon
         .host(move |tx| {
@@ -852,7 +863,7 @@ async fn agent_actor(daemon: &AkortDaemon, token: &str, agent: &str, role: &str)
                         digest
                     ],
                 )
-                .map_err(|_| akort_daemon::error::issue(v1::IssueCode::Unsupported))?;
+                .map_err(|_| akort_daemon_kernel::error::issue(v1::IssueCode::Unsupported))?;
             Ok(())
         })
         .await
@@ -897,7 +908,7 @@ fn as_actor(actor: &Actor, target: v1::Target) -> Option<v1::CommandMeta> {
 }
 
 fn now0() -> DateTime<Utc> {
-    akort_daemon::fixture::at(11, 0)
+    akort_daemon_runtime::fixture::at(11, 0)
 }
 
 fn runs(daemon: &AkortDaemon, watcher_id: &str) -> Vec<(String, String, String)> {
@@ -1099,7 +1110,7 @@ async fn stranded_claims_recover_from_the_outbox_outcome() {
                      VALUES ('open-claim', 'watcher-prs', 1, 'slot:open', 'claimed', '2026-01-01T00:00:00Z')",
                     [],
                 )
-                .map_err(|_| akort_daemon::error::issue(v1::IssueCode::Unsupported))?;
+                .map_err(|_| akort_daemon_kernel::error::issue(v1::IssueCode::Unsupported))?;
             Ok(())
         })
         .await
@@ -1182,13 +1193,13 @@ async fn boot_pass_recovers_a_stranded_woken_claim_after_restart() {
     deliver_watcher_wake(&daemon, &run_id).await;
     shutdown(daemon);
 
-    let later = Arc::new(akort_daemon::clock::ManualClock::new(
+    let later = Arc::new(akort_daemon_kernel::clock::ManualClock::new(
         now0() + Duration::minutes(45),
     ));
     let reopened = open_seeded(&dir, later);
-    akort_daemon::maintenance::boot_pass(
+    akort_daemon_supervisor::maintenance::boot_pass(
         &reopened,
-        &akort_daemon::plan_engine::verify::VerifyConfig::default(),
+        &akort_daemon_plan_engine::plan_engine::verify::VerifyConfig::default(),
     )
     .await
     .expect("boot pass");
@@ -1300,21 +1311,26 @@ impl Scripted {
     }
 }
 
-impl akort_daemon::AgentRunner for Scripted {
+impl akort_daemon_mission::mission::AgentRunner for Scripted {
     fn dispatch(
         &self,
-        intent: akort_daemon::mission::AgentDispatch,
-    ) -> akort_daemon::Io<'_, Result<akort_daemon::DispatchAck, akort_daemon::mission::DispatchError>>
-    {
+        intent: akort_daemon_mission::mission::AgentDispatch,
+    ) -> akort_daemon_kernel::Io<
+        '_,
+        Result<
+            akort_daemon_mission::mission::DispatchAck,
+            akort_daemon_mission::mission::DispatchError,
+        >,
+    > {
         Box::pin(async move {
-            use akort_daemon::mission::DispatchError;
+            use akort_daemon_mission::mission::DispatchError;
             let answer = self
                 .script
                 .lock()
                 .expect("script")
                 .pop_front()
                 .unwrap_or(Answer::Ack);
-            if let akort_daemon::mission::AgentDispatchAction::Send { payload_text } =
+            if let akort_daemon_mission::mission::AgentDispatchAction::Send { payload_text } =
                 &intent.action
             {
                 self.sent.lock().expect("sent").push((
@@ -1335,7 +1351,7 @@ impl akort_daemon::AgentRunner for Scripted {
                 }
             }
             match answer {
-                Answer::Ack => Ok(akort_daemon::DispatchAck::new(format!(
+                Answer::Ack => Ok(akort_daemon_mission::mission::DispatchAck::new(format!(
                     "ack:{}",
                     intent.intent_key
                 ))),
@@ -1348,17 +1364,22 @@ impl akort_daemon::AgentRunner for Scripted {
     fn reconcile(
         &self,
         _intent_key: &str,
-    ) -> akort_daemon::Io<
+    ) -> akort_daemon_kernel::Io<
         '_,
-        Result<akort_daemon::ReconcileOutcome, akort_daemon::mission::DispatchError>,
+        Result<
+            akort_daemon_mission::mission::ReconcileOutcome,
+            akort_daemon_mission::mission::DispatchError,
+        >,
     > {
         let not_executed = self
             .reconcile_not_executed
             .load(std::sync::atomic::Ordering::Relaxed);
         Box::pin(async move {
             Ok(match not_executed {
-                true => akort_daemon::ReconcileOutcome::NotExecuted,
-                false => akort_daemon::ReconcileOutcome::Uncertain("unknown".into()),
+                true => akort_daemon_mission::mission::ReconcileOutcome::NotExecuted,
+                false => {
+                    akort_daemon_mission::mission::ReconcileOutcome::Uncertain("unknown".into())
+                }
             })
         })
     }
@@ -1376,7 +1397,7 @@ async fn push_wake(daemon: &AkortDaemon, agent: &str, key: &str, text: &str) {
     let (agent, key, text) = (agent.to_owned(), key.to_owned(), text.to_owned());
     daemon
         .host(move |tx| {
-            akort_daemon::mission::waves::enqueue_system_wake(tx, &agent, &key, text, None)
+            akort_daemon_mission::mission::waves::enqueue_system_wake(tx, &agent, &key, text, None)
         })
         .await
         .expect("host")
@@ -1469,7 +1490,10 @@ async fn duplicate_pushes_produce_one_send() {
     daemon.drain_agent_outbox(&rec).await.expect("drain");
     assert_eq!(rec.dispatches(), 1);
     assert_eq!((rec.delivered("Body A."), rec.delivered("Body B.")), (1, 1));
-    assert_eq!(rec.delivered(akort_daemon::mission::waves::WAKE_TEXT), 0);
+    assert_eq!(
+        rec.delivered(akort_daemon_mission::mission::waves::WAKE_TEXT),
+        0
+    );
     assert!(inbox(&daemon, &agent).is_empty());
     shutdown(daemon);
 }
@@ -1804,9 +1828,12 @@ async fn a_released_wake_is_rearmed_after_its_backoff_without_a_new_push() {
         "released, not lost"
     );
 
-    let t0 = akort_daemon::fixture::at(10, 50);
+    let t0 = akort_daemon_runtime::fixture::at(10, 50);
     let tick = |seconds| {
-        akort_daemon::mission::waves::rearm_released_wakes(&daemon, t0 + Duration::seconds(seconds))
+        akort_daemon_supervisor::watchers::rearm_released_wakes(
+            &daemon,
+            t0 + Duration::seconds(seconds),
+        )
     };
     tick(29).await.expect("tick before backoff");
     daemon.drain_agent_outbox(&runner).await.expect("drain");
@@ -1846,10 +1873,10 @@ async fn the_production_maintenance_tick_rearms_a_released_wake_once() {
             .filter(|(_, text, _)| text.contains("Tick body."))
             .count()
     };
-    let verify = akort_daemon::plan_engine::verify::VerifyConfig::default();
-    let t0 = akort_daemon::fixture::at(10, 50);
+    let verify = akort_daemon_plan_engine::plan_engine::verify::VerifyConfig::default();
+    let t0 = akort_daemon_runtime::fixture::at(10, 50);
     let tick = |seconds| {
-        akort_daemon::maintenance::run_maintenance(
+        akort_daemon_supervisor::maintenance::run_maintenance(
             &daemon,
             &verify,
             t0 + Duration::seconds(seconds),
@@ -1923,8 +1950,8 @@ async fn a_wake_held_behind_a_failed_owner_send_is_rearmed_by_maintenance() {
         "released with the failed Send"
     );
 
-    let t0 = akort_daemon::fixture::at(10, 50);
-    akort_daemon::mission::waves::rearm_released_wakes(&daemon, t0 + Duration::seconds(31))
+    let t0 = akort_daemon_runtime::fixture::at(10, 50);
+    akort_daemon_supervisor::watchers::rearm_released_wakes(&daemon, t0 + Duration::seconds(31))
         .await
         .expect("maintenance tick");
     daemon.drain_agent_outbox(&runner).await.expect("drain");

@@ -32,7 +32,7 @@ impl AkortDaemon {
     /// `Unavailable` while this daemon drains for an update or any activation owns its state directory.
     pub fn refuse_while_updating(&self) -> Result<(), Status> {
         let locked = !self.state_dir().as_os_str().is_empty()
-            && crate::updater::activate::is_activation_locked(self.state_dir());
+            && akort_daemon_updater::updater::activate::is_activation_locked(self.state_dir());
         if self.is_draining_for_update() || locked {
             return Err(Status::unavailable(DRAINING_FOR_UPDATE));
         }
@@ -51,7 +51,7 @@ impl AkortDaemon {
                 if *shutdown.borrow() {
                     return;
                 }
-                match crate::updater::control::dispatch_pending_activation(&daemon).await {
+                match crate::bound::update_status::dispatch_pending_activation(&daemon).await {
                     Ok(Some(update_id)) => {
                         tracing::info!(%update_id, "daemon activation dispatched")
                     }

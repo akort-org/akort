@@ -1,4 +1,9 @@
+use akort_daemon_mission::harness::session_store::test_support::{
+    MIGRATION_REPLAY_MAX_BYTES, MIGRATION_REPLAY_MAX_TOKENS,
+};
+use akort_daemon_mission::harness::session_store::*;
 use akort_proto::v1;
+use akort_providers::pool::{ReplayRole, SessionKey, TurnAttempt};
 use rusqlite::params;
 
 use super::{apply, delivery_rig};
@@ -6,11 +11,7 @@ use crate::daemon::AkortDaemon;
 use crate::daemon::test_support::*;
 use crate::domain_tests::open_at as open;
 use crate::handoff::{self, TRANSCRIPT_ARTIFACT_PREFIX};
-use crate::harness::pool::{ReplayRole, SessionKey, TurnAttempt};
-use crate::harness::session_store::test_support::{
-    MIGRATION_REPLAY_MAX_BYTES, MIGRATION_REPLAY_MAX_TOKENS,
-};
-use crate::harness::session_store::*;
+use crate::session::require;
 use crate::storage::Tx;
 
 /// Seeds an owner-staged long message the transcript truncated, plus a pending handoff packet for `k`.
@@ -32,7 +33,7 @@ async fn seed_long_owner_message(daemon: &AkortDaemon, k: &SessionKey, body: Str
         let staged = crate::state::StagedBinding {
             principal_id: "owner-device".into(),
             environment_id: tx.env.to_owned(),
-            target_key: crate::staging::target_key(&target),
+            target_key: akort_daemon_kernel::staging::target_key(&target),
         };
         tx.internal()
             .staged_bindings
@@ -41,11 +42,11 @@ async fn seed_long_owner_message(daemon: &AkortDaemon, k: &SessionKey, body: Str
             "INSERT INTO staged_batches (batch_id, purpose, digest, body, sealed_cursor, sealed_at_ms) VALUES ('batch-1', ?1, ?2, ?3, 1, 1)",
             params![
                 v1::StagePurpose::MessageBody as i32,
-                crate::staging::digest(body.as_bytes()),
+                akort_daemon_kernel::staging::digest(body.as_bytes()),
                 body.as_bytes()
             ],
         )?;
-        let continuation = tx.make_ref(crate::staging::STAGED_BATCH_KIND, "batch-1", 1);
+        let continuation = tx.make_ref(akort_daemon_kernel::staging::STAGED_BATCH_KIND, "batch-1", 1);
         tx.put(v1::TranscriptItem {
             r#ref: Some(tx.make_ref("transcript", "item-1", 1)),
             thread_id: thread_id.clone(),

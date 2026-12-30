@@ -7,11 +7,11 @@ mod tables;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 
+use akort_daemon_kernel::session::MIGRATED_THREAD_META_PREFIX;
 use akort_proto::v1;
 use rusqlite::Connection;
 
 use crate::error::{Rejection, unsupported};
-use crate::harness::session_store::MIGRATED_THREAD_META_PREFIX;
 use crate::import::{AGENTS, MCP_SERVERS};
 use crate::state::TableEntity;
 use crate::storage::Tx;

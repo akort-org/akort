@@ -4,14 +4,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
-use akort_daemon::daemon::Actor;
-use akort_daemon::error::Rejection;
-use akort_daemon::fixture::ids;
-use akort_daemon::mcp::tools::dispatch_builtin_tool;
-use akort_daemon::plan_engine::shape::validate_plan;
-use akort_daemon::state::{DaemonState, MissionMeta};
-use akort_daemon::storage::Tx;
-use akort_daemon::{AkortDaemon, DaemonConfig, v1};
+use akort_daemon_kernel::error::Rejection;
+use akort_daemon_kernel::identity::Actor;
+use akort_daemon_kernel::state::{DaemonState, MissionMeta};
+use akort_daemon_kernel::storage::Tx;
+use akort_daemon_mcp::mcp::tools::dispatch_builtin_tool;
+use akort_daemon_plan_engine::plan_engine::shape::validate_plan;
+use akort_daemon_runtime::daemon::{AkortDaemon, DaemonConfig};
+use akort_daemon_runtime::fixture::ids;
+use akort_proto::v1;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 

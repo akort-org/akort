@@ -1,27 +1,6 @@
 pub mod catalog_sync;
 pub mod session_store;
 
-// Paths that moved files still name; the modules of these names live in higher crates.
-pub(crate) mod pool {
-    pub(crate) use crate::usage_record::usage_event_id;
-    pub(crate) use akort_daemon_kernel::session::{
-        QuotaWindowSample, SessionBinding, SessionKey, SessionLaunch, new_bind_token,
-    };
-    pub(crate) use akort_provider_types::launch::{
-        HandoffReplay, ReplayMessage, ReplayRole, TurnAttempt,
-    };
-}
-pub(crate) mod restart {
-    pub(crate) use crate::restart_keys::{
-        release_attempt_in_tx, retry_index, retry_key, seed_in_flight,
-    };
-}
-pub(crate) mod settle {
-    pub(crate) use crate::turns::{
-        OutageClose, accept_attempt_in_tx, clear_attempt_in_tx, record_usage_in_tx,
-    };
-}
-
 use akort_proto::v1;
 use akort_proto::v1::event::Change;
 use akort_proto::v1::{CapabilitySupport, HarnessConnection, IssueCode};
@@ -31,9 +10,6 @@ use tonic::Status;
 use crate::authz::CanonicalRole;
 use crate::clock::ts;
 use crate::error::{invalid, issue, not_found, revision_conflict};
-use crate::mcp::pool::{ConfigFieldError, ExternalMcpServerConfig, MCP_SERVER_CONFIG_META_PREFIX};
-use crate::mcp::preamble::MAX_SECTION_BYTES;
-use crate::mcp::tools::{MCP_TOOL_PREFIX, builtin_tool_for_name};
 use crate::mission::{bump, enum_field, meta, required, revision, target};
 use crate::staging::STAGED_BATCH_KIND;
 use crate::state::{CapabilityRow, DaemonState, Entity};
@@ -41,13 +17,13 @@ use crate::storage::{Accepted, Decision, Tx, read_meta, set_meta};
 
 pub use crate::mcp_config::MCP_SERVER_GENERATION_META_PREFIX;
 pub use crate::outbox::{McpServerDrainAction, McpServerDrainEvent, OUTBOX_KIND_MCP_SERVER_DRAIN};
-pub use crate::providers::types::descriptor::{
-    AdapterDescriptor, AdapterFamily, CAPABILITY_KEYS, CUSTOM_ACP, UNUSABLE_RETRY_AFTER_MS,
-    classify, describe,
-};
 pub use crate::role_config::{ROLE_CONFIG_META_PREFIX, RoleConfigOverride};
 pub use crate::session::{ProviderSignal, QuotaWindowKind};
 pub use akort_daemon_workspace::harness::workspace;
+pub use akort_provider_types::descriptor::{
+    AdapterDescriptor, AdapterFamily, CAPABILITY_KEYS, CUSTOM_ACP, UNUSABLE_RETRY_AFTER_MS,
+    classify, describe,
+};
 
 #[doc(hidden)]
 pub fn new_harness(
@@ -282,7 +258,7 @@ pub fn set_mcp_server(tx: &mut Tx, request: &v1::SetMcpServerRequest) -> Decisio
     };
     match action {
         A::Add => {
-            crate::mcp::pool::validate_external_segment("server_key", &key)
+            akort_daemon_authz::mcp_config::validate_external_segment("server_key", &key)
                 .map_err(|_| invalid())?;
             if tx.get::<v1::McpServer>(&key).is_some() {
                 return Err(issue(IssueCode::RevisionConflict));
@@ -292,7 +268,7 @@ pub fn set_mcp_server(tx: &mut Tx, request: &v1::SetMcpServerRequest) -> Decisio
                 .and_then(|raw| raw.parse::<u64>().ok())
                 .unwrap_or(0);
             let (transport_key, config_ref) = commit_config(tx, generation_floor + 1)?;
-            crate::mcp::presets::record_builtin_preset_owner_action(tx.sql, &key, false)
+            crate::preset_provenance::record_builtin_preset_owner_action(tx.sql, &key, false)
                 .map_err(|_| issue(IssueCode::Unsupported))?;
             let server = v1::McpServer {
                 r#ref: Some(tx.make_ref("mcp_servers", &key, generation_floor + 1)),
@@ -313,7 +289,7 @@ pub fn set_mcp_server(tx: &mut Tx, request: &v1::SetMcpServerRequest) -> Decisio
                 .cloned()
                 .ok_or_else(not_found)?;
             let (transport_key, config_ref) = commit_config(tx, revision(&server.r#ref) + 1)?;
-            crate::mcp::presets::record_builtin_preset_owner_action(tx.sql, &key, false)
+            crate::preset_provenance::record_builtin_preset_owner_action(tx.sql, &key, false)
                 .map_err(|_| issue(IssueCode::Unsupported))?;
             server.transport_key = transport_key;
             server.config_ref = Some(config_ref);
@@ -335,7 +311,7 @@ pub fn set_mcp_server(tx: &mut Tx, request: &v1::SetMcpServerRequest) -> Decisio
             let rev = bump(&mut server.r#ref);
             let result = server.r#ref.clone();
             tx.put(server);
-            crate::mcp::presets::record_builtin_preset_owner_action(tx.sql, &key, false)
+            crate::preset_provenance::record_builtin_preset_owner_action(tx.sql, &key, false)
                 .map_err(|_| issue(IssueCode::Unsupported))?;
             if action == A::Disable {
                 close_unreadable_mcp_drains_for_server(tx, &key)?;
@@ -364,7 +340,7 @@ pub fn set_mcp_server(tx: &mut Tx, request: &v1::SetMcpServerRequest) -> Decisio
                 .map_err(|_| issue(IssueCode::Unsupported))?;
             set_meta(tx.sql, &generation_meta_key, &rev.to_string())
                 .map_err(|_| issue(IssueCode::Unsupported))?;
-            crate::mcp::presets::record_builtin_preset_owner_action(tx.sql, &key, true)
+            crate::preset_provenance::record_builtin_preset_owner_action(tx.sql, &key, true)
                 .map_err(|_| issue(IssueCode::Unsupported))?;
             close_unreadable_mcp_drains_for_server(tx, &key)?;
             let event = McpServerDrainEvent {
@@ -695,7 +671,12 @@ fn capability_row_key(harness_key: &str, model_key: &str, capability: &str) -> S
     format!("{harness_key}|{model_key}|{capability}")
 }
 
+use akort_daemon_authz::mcp::catalog::{MCP_TOOL_PREFIX, builtin_tool_for_name};
+use akort_daemon_authz::mcp_config::{
+    ConfigFieldError, ExternalMcpServerConfig, MCP_SERVER_CONFIG_META_PREFIX,
+};
 pub use akort_daemon_kernel::provider_catalog::DiscoveredModel;
+use akort_daemon_kernel::tokens::MAX_SECTION_BYTES;
 
 /// Adds or relabels models without pruning any.
 #[doc(hidden)]

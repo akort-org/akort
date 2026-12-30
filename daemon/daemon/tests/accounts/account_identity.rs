@@ -9,8 +9,8 @@ use std::os::unix::fs::PermissionsExt;
 use std::time::Duration;
 
 use crate::common;
-use akort_daemon::routing::accounts::{self, LocalLoginOutcome};
-use akort_daemon::v1::{IssueCode, ReceiptPhase};
+use akort_daemon_routing::routing::accounts::{self, LocalLoginOutcome};
+use akort_proto::v1::{IssueCode, ReceiptPhase};
 use common::{assert_accepted, assert_rejected, blocker_count, issue, phase};
 use host::{Host, LIMIT, Login, Via, source_id};
 
@@ -34,7 +34,7 @@ fn logins_of_one_person() -> [(Login, Login); 3] {
     ]
 }
 
-pub fn assert_blocked_by(receipt: &akort_daemon::v1::Receipt, account_id: &str) {
+pub fn assert_blocked_by(receipt: &akort_proto::v1::Receipt, account_id: &str) {
     assert_rejected(receipt, IssueCode::GateBlocked);
     assert_eq!(blocker_count(receipt), 1);
     let blocker = receipt.issue.as_ref().unwrap().blockers.as_ref().unwrap();
@@ -282,7 +282,7 @@ async fn a_duplicate_sign_in_says_which_account_it_is() {
 async fn a_sign_in_that_ends_without_an_account_fails_its_receipt() {
     let mut host = Host::new("identity-failed").await;
     let login = Login::claude("t1", Some(UUID_A));
-    let failed = |receipt: &akort_daemon::v1::Receipt| {
+    let failed = |receipt: &akort_proto::v1::Receipt| {
         assert_eq!(phase(receipt), ReceiptPhase::Failed, "{receipt:?}");
         assert_eq!(issue(receipt), Some(IssueCode::ProviderFailure));
         assert!(receipt.result.is_none());

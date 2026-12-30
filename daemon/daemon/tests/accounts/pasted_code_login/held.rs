@@ -3,13 +3,15 @@
 
 use std::sync::Arc;
 
-use akort_daemon::containment::ContainmentPolicy;
-use akort_daemon::harness::pool::{LaunchSpec, PoolError, SessionKey};
-use akort_daemon::harness::providers::{
-    AccountPort, AccountProviders, ProviderSettings, RuntimeWiring, production,
-};
-use akort_daemon::process::ProcfsHost;
-use akort_daemon::{AkortDaemon, DaemonConfig, v1};
+use akort_daemon_containment::containment::ContainmentPolicy;
+use akort_daemon_containment::process::ProcfsHost;
+use akort_daemon_harness::provider_wiring::{AccountPort, production};
+use akort_daemon_kernel::session::{PoolError, SessionKey};
+use akort_daemon_routing::routing::provider_port::AccountProviders;
+use akort_daemon_runtime::daemon::{AkortDaemon, DaemonConfig};
+use akort_proto::v1;
+use akort_providers::pool::LaunchSpec;
+use akort_providers::provider::{ProviderSettings, RuntimeWiring};
 
 use super::host::PROVIDER;
 use crate::common::{TestDir, assert_rejected, clock, local, meta, owner};

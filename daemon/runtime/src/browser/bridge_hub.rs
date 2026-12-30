@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
+use akort_daemon_kernel::ipc::BridgeTokenRecord;
 use akort_proto::v1;
 use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
@@ -17,7 +18,6 @@ use tonic::Status;
 
 use crate::clock::{Clock, SystemClock};
 use crate::daemon::AkortDaemon;
-use crate::ipc::BridgeTokenRecord;
 
 pub const BRIDGE_SOCKET_FILE: &str = "browser-bridge.sock";
 pub const MAX_FRAME_BYTES: usize = 1_048_576;
@@ -129,10 +129,10 @@ pub fn bridge_endpoint(state_dir: &Path) -> Result<String, crate::error::DaemonE
     #[cfg(windows)]
     {
         let _ = state_dir;
-        let sid = crate::ipc::current_user_sid()?;
+        let sid = akort_daemon_kernel::ipc::current_user_sid()?;
         Ok(format!(
             "{}-browser-bridge",
-            crate::ipc::windows_pipe_name_for_sid(&sid)?
+            akort_daemon_kernel::ipc::windows_pipe_name_for_sid(&sid)?
         ))
     }
     #[cfg(not(windows))]
@@ -155,7 +155,8 @@ async fn accept_loop(
     state_dir: &Path,
     ready: &watch::Sender<Option<bool>>,
 ) -> Result<(), crate::error::DaemonError> {
-    let listener = crate::ipc::bind_local_uds(&state_dir.join(BRIDGE_SOCKET_FILE)).await?;
+    let listener =
+        akort_daemon_kernel::ipc::bind_local_uds(&state_dir.join(BRIDGE_SOCKET_FILE)).await?;
     ready.send_replace(Some(true));
     loop {
         let (stream, _) = listener.accept().await?;
@@ -169,16 +170,16 @@ async fn accept_loop(
     state_dir: &Path,
     ready: &watch::Sender<Option<bool>>,
 ) -> Result<(), crate::error::DaemonError> {
-    let sid = crate::ipc::current_user_sid()?;
+    let sid = akort_daemon_kernel::ipc::current_user_sid()?;
     let name = bridge_endpoint(state_dir)?;
-    let sddl = crate::ipc::windows_pipe_sddl_for_sid(&sid)?;
-    let mut next = crate::ipc::create_pipe_instance(&name, &sddl, true)?;
+    let sddl = akort_daemon_kernel::ipc::windows_pipe_sddl_for_sid(&sid)?;
+    let mut next = akort_daemon_kernel::ipc::create_pipe_instance(&name, &sddl, true)?;
     ready.send_replace(Some(true));
     loop {
         let connected = next.connect().await;
         let current = std::mem::replace(
             &mut next,
-            crate::ipc::create_pipe_instance(&name, &sddl, false)?,
+            akort_daemon_kernel::ipc::create_pipe_instance(&name, &sddl, false)?,
         );
         if connected.is_ok() {
             tokio::spawn(serve(hub.clone(), current));
@@ -246,11 +247,11 @@ fn verify_bearer(
     bearer: &str,
     now_ms: i64,
 ) -> Result<BridgeTokenRecord, Status> {
-    let (token_id, _) = crate::authz::parse_bridge_bearer(bearer)
+    let (token_id, _) = akort_daemon_authz::authz::parse_bridge_bearer(bearer)
         .ok_or_else(|| Status::unauthenticated("malformed bridge bearer token"))?;
     let record = super::live_bridge_record(sql, token_id, now_ms)?;
-    if !crate::authz::constant_time_str_eq(
-        &crate::authz::token_digest_hex(bearer),
+    if !akort_daemon_authz::authz::constant_time_str_eq(
+        &akort_daemon_authz::authz::token_digest_hex(bearer),
         &record.digest_hex,
     ) {
         return Err(Status::unauthenticated("bridge token rejected"));

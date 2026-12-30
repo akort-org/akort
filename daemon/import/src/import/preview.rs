@@ -5,10 +5,11 @@ use std::borrow::Cow;
 use std::collections::HashSet;
 use std::path::Path;
 
+use akort_daemon_kernel::session::MigratedThreadMeta;
 use akort_proto::v1;
 
 use super::commit::mcp::normalize_mcp_server_key;
-use super::source::{self, MigrationPlan, Scan, ScannedItem, SourceKind};
+use super::source::{Scan, ScannedItem, SourceKind};
 use super::store::{self, ImportRecord, State};
 use super::{
     IMPORT_PREFERENCES_META_KEY, ITEMS, MANIFESTS, PROJECTS, disposition, insert_previewed,
@@ -17,7 +18,7 @@ use super::{
 use crate::clock::ts;
 use crate::docs::project_bound_to;
 use crate::error::{Rejection, invalid, unsupported};
-use crate::harness::session_store::MigratedThreadMeta;
+use crate::import::snapshots::{MigrationPlan, MigrationProject};
 use crate::storage::{Decision, Tx, read_meta};
 
 #[cfg(test)]
@@ -156,7 +157,7 @@ pub(super) fn rootless_workspace_id(kind: SourceKind, project_key: &str) -> Stri
 
 pub(super) fn project_lookup_workspace_id<'a>(
     kind: SourceKind,
-    proj: &'a source::MigrationProject,
+    proj: &'a MigrationProject,
 ) -> Cow<'a, str> {
     match proj.workspace_root.as_deref() {
         Some(root) => Cow::Borrowed(root),
@@ -174,7 +175,7 @@ pub(super) fn rooted_plan_project_root<'a>(
         .and_then(|p| p.workspace_root.as_deref())
 }
 
-pub(super) fn project_display_name(proj: &source::MigrationProject) -> String {
+pub(super) fn project_display_name(proj: &MigrationProject) -> String {
     let trimmed = proj.title.trim();
     if !trimmed.is_empty()
         && !akort_host_fs::discovery::is_raw_project_key_title(trimmed, Some(&proj.project_key))
@@ -192,7 +193,7 @@ pub(super) fn committed_thread_identities(
     tx: &Tx,
     source_flavor: &str,
 ) -> Result<(HashSet<String>, HashSet<String>), Rejection> {
-    let prefix = crate::harness::session_store::MIGRATED_THREAD_META_PREFIX;
+    let prefix = akort_daemon_kernel::session::MIGRATED_THREAD_META_PREFIX;
     let pattern = format!("{prefix}%");
     let mut stmt = tx
         .sql()

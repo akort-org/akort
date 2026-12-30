@@ -2,13 +2,14 @@
 
 use std::sync::Mutex;
 
+use akort_daemon_mission::mission::{AgentDispatch, AgentRunner, DispatchAck, DispatchError};
+
 use super::queue_effects::{messages, send_mode, waiting_text};
 use super::queued_work::{owner_meta, queue, target_of};
 use super::second_blocker::{close, is_parked};
 use super::start_gate::{Reason, begin, end, host, started, turn_boundary};
 use super::*;
 use crate::daemon::Actor;
-use crate::mission::{AgentDispatch, AgentRunner, DispatchAck, DispatchError};
 
 /// Accepts what the outbox hands over and keeps its keys in order.
 #[derive(Default)]

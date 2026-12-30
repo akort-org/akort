@@ -1,10 +1,14 @@
+use akort_daemon_mission::mission::mission_of_agent;
+use akort_daemon_mission::scheduler::test_support::{
+    apply_manual_route_switch, pin_initial_route, release_pin,
+};
+
 use super::*;
-use crate::mission::mission_of_agent;
-use crate::scheduler::test_support::{apply_manual_route_switch, pin_initial_route, release_pin};
 
 #[tokio::test]
 async fn rollover_walks_past_a_gated_first_candidate_to_an_eligible_cold_one() {
-    use crate::harness::session_store::{self as store, HandleState, test_support};
+    use akort_daemon_mission::harness::session_store as store;
+    use akort_daemon_mission::harness::session_store::{HandleState, test_support};
     let (daemon, dir) = seeded_daemon("rollover-gated-first");
     let receipt = submit_spawn(
         &daemon,

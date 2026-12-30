@@ -7,13 +7,13 @@ use std::time::Duration;
 
 use crate::common;
 use akort_client::v1;
-use akort_daemon::AkortDaemon;
-use akort_daemon::fixture::ids;
-use akort_daemon::harness::pool::SessionKey;
-use akort_daemon::harness::workspace::{
+use akort_daemon_kernel::session::SessionKey;
+use akort_daemon_mcp::mcp::{McpTokenAuthority, MintTokenSpec};
+use akort_daemon_runtime::daemon::AkortDaemon;
+use akort_daemon_runtime::fixture::ids;
+use akort_daemon_workspace::harness::workspace::{
     ENV_TARGET_FOLDERS, ENV_TRACKED_FOLDERS, LaunchSpecSource, WorkspaceError, WorkspaceResolver,
 };
-use akort_daemon::mcp::{McpTokenAuthority, MintTokenSpec};
 use akort_proto::{MAX_FAVICON_BYTES, PROJECT_COLORS};
 use akort_rpc::v1::event_stream_service_client::EventStreamServiceClient;
 use akort_rpc::v1::mission_service_client::MissionServiceClient;
@@ -36,11 +36,17 @@ impl tonic::service::Interceptor for Caller {
     fn call(&mut self, mut req: tonic::Request<()>) -> Result<tonic::Request<()>, tonic::Status> {
         let md = req.metadata_mut();
         if let Some(a) = &self.0 {
-            md.insert(akort_daemon::server::ACTOR_HEADER, a.parse().unwrap());
+            md.insert(
+                akort_daemon_runtime::server::ACTOR_HEADER,
+                a.parse().unwrap(),
+            );
         }
-        md.insert(akort_daemon::server::DEVICE_HEADER, self.1.parse().unwrap());
         md.insert(
-            akort_daemon::server::CREDENTIAL_HEADER,
+            akort_daemon_runtime::server::DEVICE_HEADER,
+            self.1.parse().unwrap(),
+        );
+        md.insert(
+            akort_daemon_runtime::server::CREDENTIAL_HEADER,
             self.2.parse().unwrap(),
         );
         Ok(req)
@@ -51,7 +57,7 @@ struct Live {
     daemon: Arc<AkortDaemon>,
     ch: Channel,
     stop: tokio::sync::oneshot::Sender<()>,
-    server: tokio::task::JoinHandle<Result<(), akort_daemon::DaemonError>>,
+    server: tokio::task::JoinHandle<Result<(), akort_daemon_kernel::error::DaemonError>>,
 }
 
 impl Live {
@@ -59,7 +65,7 @@ impl Live {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let (stop, rx) = tokio::sync::oneshot::channel();
-        let server = tokio::spawn(akort_daemon::serve_with_shutdown(
+        let server = tokio::spawn(akort_daemon_runtime::server::serve_with_shutdown(
             listener,
             daemon.clone(),
             async {
@@ -117,7 +123,9 @@ fn pt(id: &str) -> v1::Target {
 }
 fn workdir(prefix: &str) -> (TestDir, PathBuf) {
     let d = TestDir::new(prefix);
-    let p = akort_daemon::import::strip_windows_verbatim(&std::fs::canonicalize(d.path()).unwrap());
+    let p = akort_daemon_kernel::fsutil::strip_windows_verbatim(
+        &std::fs::canonicalize(d.path()).unwrap(),
+    );
     (d, p)
 }
 fn icon(kind: v1::project_icon::Kind) -> v1::ProjectIcon {
@@ -684,7 +692,7 @@ async fn project_authz_and_sync_events_project_filter() {
         .unwrap();
     let mut agent = live.projects(&Caller(
         Some(ids::AGENT_COORDINATOR.into()),
-        akort_daemon::authz::agent_device_id(ids::AGENT_COORDINATOR),
+        akort_daemon_kernel::identity::agent_device_id(ids::AGENT_COORDINATOR),
         minted.bearer.to_string(),
     ));
     assert_eq!(

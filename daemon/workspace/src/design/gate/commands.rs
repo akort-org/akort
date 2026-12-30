@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Design attachment and the design command handlers.
 
+use akort_daemon_kernel::identity::Actor;
 use akort_proto::v1;
 use akort_proto::v1::IssueCode;
 use rusqlite::params;
@@ -10,7 +11,6 @@ use super::native::{NativeBindingMeta, Runner, write_native_binding};
 use super::pass::WitnessPass;
 use super::snapshot::register_design_snapshot;
 use super::{bind, next_revision, node_meta, sql_failed, sql_revision};
-use crate::daemon::Actor;
 use crate::error::{Rejection, invalid, issue, not_found, revision_conflict};
 use crate::state::{DesignBinding, DesignDecision, NodeMeta};
 use crate::storage::{Accepted, Decision, Tx};
@@ -74,8 +74,8 @@ pub fn command_node_and_mission(
     tx: &Tx,
     meta_field: &Option<v1::CommandMeta>,
 ) -> Result<(String, NodeMeta), Rejection> {
-    let tgt = crate::mission::target(meta_field)?;
-    let node_id = crate::plan_engine::node_target(meta_field)?;
+    let tgt = akort_daemon_kernel::ledger::target(meta_field)?;
+    let node_id = akort_daemon_kernel::ledger::node_target(meta_field)?;
     let (_, meta) = node_meta(tx, &node_id)?;
     if tgt
         .mission_id
@@ -174,7 +174,7 @@ pub fn attach_design_command(
 pub fn approve_design_command(tx: &mut Tx, request: &v1::ApproveDesignRequest) -> Decision {
     let (node_id, _) = command_node_and_mission(tx, &request.meta)?;
     let decider = owner_actor_from_tx(tx)?;
-    let reviewed = crate::mission::meta(&request.meta)?.expected_revision;
+    let reviewed = akort_daemon_kernel::ledger::meta(&request.meta)?.expected_revision;
     let rev = decide_rev(
         tx,
         &decider,
@@ -194,7 +194,7 @@ pub fn approve_design_command(tx: &mut Tx, request: &v1::ApproveDesignRequest) -
 pub fn revise_design_command(tx: &mut Tx, request: &v1::ReviseDesignRequest) -> Decision {
     let (node_id, _) = command_node_and_mission(tx, &request.meta)?;
     let decider = owner_actor_from_tx(tx)?;
-    let reviewed = crate::mission::meta(&request.meta)?.expected_revision;
+    let reviewed = akort_daemon_kernel::ledger::meta(&request.meta)?.expected_revision;
     let rev = decide_rev(
         tx,
         &decider,
@@ -214,7 +214,7 @@ pub fn revise_design_command(tx: &mut Tx, request: &v1::ReviseDesignRequest) -> 
 pub fn waive_design_gate_command(tx: &mut Tx, request: &v1::WaiveDesignGateRequest) -> Decision {
     let (node_id, _) = command_node_and_mission(tx, &request.meta)?;
     let decider = owner_actor_from_tx(tx)?;
-    let reviewed = crate::mission::meta(&request.meta)?.expected_revision;
+    let reviewed = akort_daemon_kernel::ledger::meta(&request.meta)?.expected_revision;
     let rev = waive_design_gate(tx, &decider, &node_id, reviewed, &request.reason)?;
     Ok(Accepted::completed(
         rev,

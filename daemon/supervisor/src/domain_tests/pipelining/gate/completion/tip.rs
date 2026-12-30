@@ -50,7 +50,7 @@ fn stage_takes_the_attempt(tx: &Tx) -> Result<(), Rejection> {
     };
     let attempt = tx.internal_ref().nodes[LANE].attestation.as_ref();
     let evidence = tx.make_ref("attestations", &attempt.expect("minted").attempt_id, 1);
-    crate::mission::test_support::bind_evidence(tx, &check, &stage, &evidence)
+    akort_daemon_mission::mission::test_support::bind_evidence(tx, &check, &stage, &evidence)
 }
 
 pub(super) fn witnessed(at: &str) -> v1::MarkDoneRequest {

@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Wave 4B.6: red-first TDD in the built-in role guidelines and `red_before_green` evidence.
 
-use akort_daemon::authz::CanonicalRole;
-use akort_daemon::fixture::ids;
-use akort_daemon::mcp::{
+use akort_daemon_authz::authz::CanonicalRole;
+use akort_daemon_kernel::storage::{LaneCompletionWitness, read_lane_completion_witness};
+use akort_daemon_mcp::mcp::{
     MAX_COORDINATOR_SCHEMA_TOKENS, MAX_WORKER_SCHEMA_TOKENS, build_role_instructions,
     estimate_schema_tokens, list_tools_for_role,
 };
-use akort_daemon::storage::{LaneCompletionWitness, read_lane_completion_witness};
-use akort_daemon::v1;
+use akort_daemon_runtime::fixture::ids;
+use akort_proto::v1;
 use serde_json::json;
 
 use crate::common::{
@@ -107,7 +107,7 @@ fn guideline_text_leaves_every_tool_schema_budget_alone() {
     );
 }
 
-async fn add_lane(daemon: &akort_daemon::AkortDaemon, id: &str, requires_pr: bool) {
+async fn add_lane(daemon: &akort_daemon_runtime::daemon::AkortDaemon, id: &str, requires_pr: bool) {
     daemon
         .plan_add_node(
             ids::MISSION_LIVE,
@@ -150,7 +150,10 @@ fn attestation(red_before_green: Option<v1::RedBeforeGreen>) -> v1::LaneAttestat
     }
 }
 
-fn witness(daemon: &akort_daemon::AkortDaemon, lane: &str) -> Option<LaneCompletionWitness> {
+fn witness(
+    daemon: &akort_daemon_runtime::daemon::AkortDaemon,
+    lane: &str,
+) -> Option<LaneCompletionWitness> {
     let conn = rusqlite::Connection::open_with_flags(
         daemon.database_path(),
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
@@ -159,7 +162,7 @@ fn witness(daemon: &akort_daemon::AkortDaemon, lane: &str) -> Option<LaneComplet
     read_lane_completion_witness(&conn, ids::MISSION_LIVE, lane, 1).expect("read witness")
 }
 
-fn stored_requests(daemon: &akort_daemon::AkortDaemon) -> Vec<Vec<u8>> {
+fn stored_requests(daemon: &akort_daemon_runtime::daemon::AkortDaemon) -> Vec<Vec<u8>> {
     let conn = rusqlite::Connection::open_with_flags(
         daemon.database_path(),
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
@@ -182,7 +185,7 @@ fn contains(haystack: &[u8], needle: &str) -> bool {
 }
 
 async fn submit_mark_done(
-    daemon: &akort_daemon::AkortDaemon,
+    daemon: &akort_daemon_runtime::daemon::AkortDaemon,
     lane: &str,
     revision: u64,
     attestation: v1::LaneAttestation,
@@ -227,7 +230,7 @@ async fn lane_complete_tool_persists_the_witness_on_mark_done() {
     let daemon = open_seeded(&dir, clock());
     add_lane(&daemon, "rbg-tool-lane", false).await;
     let revision = node_revision(&daemon, "rbg-tool-lane");
-    akort_daemon::mcp::dispatch_builtin_tool(
+    akort_daemon_mcp::mcp::dispatch_builtin_tool(
         &daemon,
         &owner(),
         "akort.lane_complete",
@@ -330,7 +333,7 @@ async fn an_attestation_without_evidence_is_still_refused_not_dropped() {
 const PR_ID: &str = "pr-atlas-app-9";
 const PR_HEAD: &str = "cccccccccccccccccccccccccccccccccccccccc";
 
-async fn link_pr_at(daemon: &akort_daemon::AkortDaemon, lane: &str, head: &str) {
+async fn link_pr_at(daemon: &akort_daemon_runtime::daemon::AkortDaemon, lane: &str, head: &str) {
     let receipt = daemon
         .submit(
             &owner(),
@@ -420,7 +423,7 @@ async fn generate_guide_ignores_a_witness_whose_green_run_is_not_the_pr_head() {
     link_pr_at(&daemon, "guide-head", PR_HEAD).await;
     daemon
         .host(|tx| {
-            akort_daemon::storage::record_lane_completion_witness(
+            akort_daemon_kernel::storage::record_lane_completion_witness(
                 tx.sql(),
                 &LaneCompletionWitness {
                     plan_id: ids::MISSION_LIVE.into(),

@@ -1,7 +1,7 @@
 //! What a paired device may do with accounts: the demo host answers it like the daemon, word for word.
 
 use akort_client::ShadowBackend;
-use akort_daemon::Actor;
+use akort_daemon_kernel::identity::Actor;
 
 use super::*;
 

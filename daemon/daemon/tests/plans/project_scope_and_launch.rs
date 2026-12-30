@@ -8,21 +8,20 @@ use std::time::Duration;
 
 use crate::common;
 use akort_client::v1;
-use akort_daemon::AkortDaemon;
 #[cfg(target_os = "linux")]
-use akort_daemon::containment::{
-    ContainmentError, ContainmentPolicy, SpawnIo, WorkerSandboxSpec, ensure_agent_socket_dir,
-    planned_bwrap_mount_args, probe_containment_available, spawn_contained,
+use akort_daemon_containment::containment::{
+    ContainmentError, ContainmentPolicy, LAUNCH_CONTEXT_DIR, SpawnIo, WorkerSandboxSpec,
+    ensure_agent_socket_dir, planned_bwrap_mount_args, probe_containment_available,
+    spawn_contained,
 };
-use akort_daemon::fixture::ids::ENV_LOCAL;
-use akort_daemon::harness::pool::SessionKey;
-#[cfg(target_os = "linux")]
-use akort_daemon::harness::workspace::LAUNCH_CONTEXT_DIR;
-use akort_daemon::harness::workspace::{
+use akort_daemon_kernel::session::SessionKey;
+use akort_daemon_runtime::daemon::AkortDaemon;
+use akort_daemon_runtime::fixture::ids::ENV_LOCAL;
+use akort_daemon_runtime::server::AkortService;
+use akort_daemon_workspace::harness::workspace::{
     ENV_FOLDERS_MANIFEST, ENV_TARGET_FOLDERS, ENV_TRACKED_FOLDERS, LaunchSpecSource,
     MAX_LAUNCH_FOLDERS_ENV_BYTES, WorkspaceResolver,
 };
-use akort_daemon::server::AkortService;
 use akort_rpc::v1::event_stream_service_client::EventStreamServiceClient;
 use akort_rpc::v1::mission_service_server::MissionService;
 use akort_rpc::v1::plan_service_server::PlanService;
@@ -45,7 +44,7 @@ struct Live {
     ch: tonic::transport::Channel,
     auth: OwnerAuth,
     stop: tokio::sync::oneshot::Sender<()>,
-    server: tokio::task::JoinHandle<Result<(), akort_daemon::DaemonError>>,
+    server: tokio::task::JoinHandle<Result<(), akort_daemon_kernel::error::DaemonError>>,
 }
 
 impl Live {
@@ -56,9 +55,13 @@ impl Live {
         let url = format!("http://{}", listener.local_addr().unwrap());
         let (stop, rx) = tokio::sync::oneshot::channel();
         let d = daemon.clone();
-        let server = tokio::spawn(akort_daemon::serve_with_shutdown(listener, d, async {
-            let _ = rx.await;
-        }));
+        let server = tokio::spawn(akort_daemon_runtime::server::serve_with_shutdown(
+            listener,
+            d,
+            async {
+                let _ = rx.await;
+            },
+        ));
         let ep = tonic::transport::Endpoint::from_shared(url).unwrap();
         let ch = ep.connect().await.unwrap();
         let auth = owner_auth(&daemon);
@@ -74,7 +77,7 @@ impl Live {
     fn req<T>(&self, v: T) -> tonic::Request<T> {
         owner_request(&self.daemon, v)
     }
-    async fn submit_ok<C: akort_daemon::Command>(&self, cmd: C) -> v1::Receipt {
+    async fn submit_ok<C: akort_daemon_runtime::daemon::Command>(&self, cmd: C) -> v1::Receipt {
         let r = self.daemon.submit(&owner(), cmd).await.unwrap();
         assert_accepted(&r);
         r
@@ -188,7 +191,7 @@ fn pwin(id: &str, page_size: u32, page_token: &str) -> Option<v1::Window> {
     })
 }
 fn canon(d: &TestDir) -> PathBuf {
-    akort_daemon::import::strip_windows_verbatim(&std::fs::canonicalize(d.path()).unwrap())
+    akort_daemon_kernel::fsutil::strip_windows_verbatim(&std::fs::canonicalize(d.path()).unwrap())
 }
 fn rids<T>(rows: Vec<T>, pick: impl Fn(&T) -> &Option<v1::Ref>) -> Vec<String> {
     rows.iter()
@@ -232,7 +235,7 @@ async fn project_scoped_lists_filter_missions_and_owned_collections() {
             for (t, mid, root) in [("a", &ma, &ar), ("b", &mb, &br)] {
                 let (n1, n2) = (format!("n-{t}-1"), format!("n-{t}-2"));
                 for n in [&n1, &n2] {
-                    let meta = akort_daemon::state::NodeMeta {
+                    let meta = akort_daemon_kernel::state::NodeMeta {
                         mission_id: mid.clone(),
                         ..Default::default()
                     };
@@ -706,7 +709,7 @@ async fn contained_worker_reads_128_folder_manifest_and_blocks_state_dir() {
     let manifest = PathBuf::from(spec.env.get(ENV_FOLDERS_MANIFEST).expect("manifest env"));
     let sock_dir = ensure_agent_socket_dir(st.path(), &agent_id).unwrap();
     let state_canon = std::fs::canonicalize(st.path()).unwrap();
-    let ledger = state_canon.join(akort_daemon::storage::DATABASE_FILE);
+    let ledger = state_canon.join(akort_daemon_kernel::storage::DATABASE_FILE);
     assert!(ledger.is_file(), "daemon ledger must exist on host");
 
     let mut sandbox = WorkerSandboxSpec::new(&agent_id, &spec.cwd, &sock_dir);

@@ -26,9 +26,19 @@ akort-proto.workspace = true
 [dev-dependencies]
 akort-accounts.workspace = true
 akort-chat-ux.workspace = true
-akort-daemon.workspace = true
+akort-daemon-containment.workspace = true
+akort-daemon-harness = { workspace = true, features = ["test-support"] }
+akort-daemon-import.workspace = true
+akort-daemon-kernel.workspace = true
+akort-daemon-mesh.workspace = true
+akort-daemon-mission.workspace = true
+akort-daemon-routing.workspace = true
+# `test-support` holds the daemon methods these tests drive.
+akort-daemon-runtime = { workspace = true, features = ["test-support"] }
+akort-daemon-workspace.workspace = true
 akort-design-host.workspace = true
 akort-mesh.workspace = true
+akort-providers.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 tokio-stream.workspace = true
 parking_lot.workspace = true

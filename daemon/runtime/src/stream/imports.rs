@@ -2,10 +2,10 @@
 
 use std::collections::HashSet;
 
+use akort_daemon_authz::authz::{Viewer, imported_transcript_item_visible_to};
 use akort_proto::v1;
 use akort_proto::v1::event::Change;
 
-use crate::authz::{Viewer, imported_transcript_item_visible_to};
 use crate::daemon::{Actor, AkortDaemon};
 use crate::transcript::is_imported_thread;
 
@@ -51,9 +51,10 @@ pub(super) async fn hidden_imports(
 
 #[cfg(test)]
 mod tests {
+    use akort_daemon_import::import::{ImportedThreadScope, encode_imported_author};
+
     use super::*;
     use crate::DaemonConfig;
-    use crate::import::{ImportedThreadScope, encode_imported_author};
 
     fn event(thread_id: &str) -> v1::Event {
         let author_id = encode_imported_author(&ImportedThreadScope {

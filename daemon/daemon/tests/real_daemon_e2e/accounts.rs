@@ -3,7 +3,7 @@
 
 use std::fs;
 
-use akort_daemon::v1;
+use akort_proto::v1;
 
 use super::api::{Api, Thread, accepted, blocked_reason};
 use super::harness::{Akortd, Sandbox, until};

@@ -1,11 +1,11 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use akort_daemon_mission::harness::{set_mcp_server, update_role};
+use akort_daemon_runtime::bound::harness::test_support::*;
 use akort_proto::v1;
 
-use crate::bound::harness::test_support::*;
 use crate::daemon::{Actor, AkortDaemon};
-use crate::harness::{set_mcp_server, update_role};
 use crate::mcp::ExternalMcpPool;
 use crate::mcp::drain::spawn_mcp_drain_consumer;
 use crate::role_config::RoleConfigOverride;

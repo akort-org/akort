@@ -23,7 +23,7 @@ pub(crate) async fn admit_adopt_agent(
             };
         }
     };
-    let target_mission = crate::mission::target(&request.meta)
+    let target_mission = akort_daemon_mission::mission::target(&request.meta)
         .ok()
         .and_then(|t| t.mission_id.clone())
         .filter(|id| !id.is_empty());
@@ -112,7 +112,7 @@ async fn verify_attachment(
     request: &v1::AttachDesignRequest,
 ) -> Result<VerifiedDesign, Rejection> {
     let node_id = crate::plan_engine::node_target(&request.meta)?;
-    let target_mission = crate::mission::target(&request.meta)
+    let target_mission = akort_daemon_mission::mission::target(&request.meta)
         .ok()
         .and_then(|t| t.mission_id.clone())
         .filter(|id| !id.is_empty());
@@ -174,7 +174,7 @@ async fn verify_attachment(
                 return Ok(Err(revision_conflict(0)));
             }
             let bundle = captured.bundle.encode();
-            crate::artifacts::store_artifact_blob(&state_dir, &bundle)?;
+            akort_daemon_workspace::artifacts::write_artifact_blob(&state_dir, &bundle)?;
             Ok(Ok(VerifiedDesign::Local {
                 binding: NativeBindingMeta {
                     project_id,

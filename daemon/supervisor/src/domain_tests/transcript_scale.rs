@@ -34,21 +34,23 @@ use std::sync::Arc;
 use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::time::Duration;
 
+use akort_daemon_authz::authz::cross_read::TranscriptTarget;
+use akort_daemon_authz::authz::{Viewer, agent_can_see_thread, artifact_readable_by_mission};
+use akort_daemon_kernel::staging::STAGED_BATCH_KIND;
+use akort_daemon_runtime::bound::transcripts::read_transcript_page;
+use akort_daemon_runtime::mesh::ConnCtx;
 use akort_proto::v1::transcript_item::Body;
 use akort_rpc::v1::mission_service_server::MissionService;
 use rusqlite::{Connection, params};
 use tonic::Request;
 use tonic::metadata::MetadataValue;
 
-use crate::authz::cross_read::{TranscriptTarget, read_transcript_page};
-use crate::authz::{Viewer, agent_can_see_thread, artifact_readable_by_mission};
 use crate::clock::ManualClock;
 use crate::daemon::{Actor, AkortDaemon, DaemonConfig, PeerTransport};
 use crate::fixture::at;
 use crate::import::{IMPORT_THREAD_PREFIX, ImportedThreadScope, encode_imported_author};
-use crate::mesh::ConnCtx;
+use crate::maintenance::gc_staged;
 use crate::server::{AkortService, CREDENTIAL_HEADER};
-use crate::staging::{STAGED_BATCH_KIND, gc_staged};
 use crate::state::AgentMeta;
 use crate::storage::{DATABASE_FILE, Store};
 use crate::transcript::Transcripts;

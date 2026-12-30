@@ -9,16 +9,20 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use akort_daemon_plan_engine::pr_sync::test_support::{set_queue, update_pr};
+use akort_daemon_plan_engine::pr_sync::*;
+use akort_daemon_runtime::bound::forge_outbox::{drain_default_github_outbox, drain_forge_outbox};
+use akort_daemon_runtime::mesh::SecretVault;
+use akort_daemon_runtime::mesh::vault::MemoryVault;
 use akort_proto::v1::{self, CheckStatus};
 use rusqlite::{OptionalExtension, params};
 
 use crate::DaemonConfig;
 use crate::daemon::AkortDaemon;
 use crate::ledger::bump;
-use crate::mesh::SecretVault;
-use crate::mesh::vault::MemoryVault;
-use crate::pr_sync::test_support::{set_queue, update_pr};
-use crate::pr_sync::*;
+use crate::pr_poller::{
+    PrSync, forge_credential_status, observe_with_files, provision_forge_tokens,
+};
 use crate::storage::Tx;
 
 const TOKEN: &str = "ghp_UNITprovisioned0123456789";
@@ -93,7 +97,7 @@ async fn seeded(label: &str) -> (Scratch, Arc<AkortDaemon>, Arc<MemoryVault>) {
     vault
         .put(
             &token_key(GITHUB),
-            crate::pr_sync::vault_record("env:GH_TOKEN", TOKEN).as_bytes(),
+            akort_daemon_plan_engine::pr_sync::vault_record("env:GH_TOKEN", TOKEN).as_bytes(),
         )
         .await
         .unwrap();

@@ -3,8 +3,9 @@
 use tonic::{Request, Response, Status};
 use zeroize::{Zeroize, Zeroizing};
 
+use akort_daemon_authz::authz::ActorKind;
+
 use super::{Actor, AkortDaemon};
-use crate::authz::ActorKind;
 use crate::bound::login_code;
 use crate::mesh::policy::Rpc;
 use crate::routing::cliproxy::cache_dir_key;

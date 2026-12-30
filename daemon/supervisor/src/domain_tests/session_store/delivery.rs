@@ -1,14 +1,15 @@
 use std::sync::Arc;
 
+use akort_daemon_mission::harness::session_store::*;
+use akort_daemon_mission::mission::{RestartPhase, RestartProgress};
 use akort_proto::v1;
+use akort_providers::pool::{SessionKey, SessionLaunch};
 
 use super::{RESTART, apply, delivery_rig};
 use crate::daemon::AkortDaemon;
 use crate::daemon::test_support::*;
 use crate::domain_tests::open_at as open;
-use crate::harness::pool::{SessionKey, SessionLaunch};
-use crate::harness::session_store::*;
-use crate::mission::{RestartPhase, RestartProgress};
+use crate::session::require;
 use crate::state::{ActiveAttempt, AttemptPhase};
 
 fn seed_attempt(k: &SessionKey) -> ActiveAttempt {
@@ -31,7 +32,7 @@ fn seed_attempt(k: &SessionKey) -> ActiveAttempt {
 
 fn seeding(k: &SessionKey) -> RestartProgress {
     RestartProgress {
-        phase: RestartPhase::Seeding(crate::mission::SeedDelivery {
+        phase: RestartPhase::Seeding(akort_daemon_mission::mission::SeedDelivery {
             attempt: seed_attempt(k),
             delivered_through: 4,
         }),

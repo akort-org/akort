@@ -1,6 +1,7 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+use akort_daemon_authz::authz::{self, ActorKind};
 use akort_proto::v1;
 use tonic::Status;
 
@@ -8,7 +9,6 @@ use super::{
     AGENT_NOT_ADMITTING, Actor, Admission, AkortDaemon, AuthorizeCheck, Command,
     DRAINING_FOR_UPDATE, PeerTransport, admitted_while_draining,
 };
-use crate::authz::{self, ActorKind};
 use crate::error::DaemonError;
 use crate::mesh;
 use crate::storage::{self, CommandEnvelope, Tx};
@@ -105,8 +105,8 @@ impl AkortDaemon {
             )?;
             // Runs inside the writer's IMMEDIATE tx before replay: retryable, never recorded.
             if let ActorKind::Agent { agent_id, .. } = &actor_for_guard.kind
-                && crate::harness::session_store::admission_for(sql, agent_id)
-                    != crate::harness::session_store::Admission::Admit
+                && akort_daemon_mission::harness::session_store::admission_for(sql, agent_id)
+                    != akort_daemon_mission::harness::session_store::Admission::Admit
             {
                 return Err(Status::unavailable(AGENT_NOT_ADMITTING));
             }

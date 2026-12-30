@@ -1,8 +1,8 @@
+use akort_daemon_authz::authz::{self, ActorKind};
 use akort_proto::v1;
 use tonic::Status;
 
 use super::{Actor, AkortDaemon, PeerTransport};
-use crate::authz::{self, ActorKind};
 use crate::error::DaemonError;
 pub use crate::identity::credential_digest;
 
@@ -279,9 +279,9 @@ impl AkortDaemon {
     pub(super) async fn live_bridge_token(
         &self,
         token_id: String,
-    ) -> Result<crate::ipc::BridgeTokenRecord, Status> {
+    ) -> Result<akort_daemon_kernel::ipc::BridgeTokenRecord, Status> {
         self.store
-            .read_sql(move |conn| crate::ipc::lookup_bridge_token(conn, &token_id))
+            .read_sql(move |conn| akort_daemon_kernel::ipc::lookup_bridge_token(conn, &token_id))
             .await?
             .ok_or_else(|| Status::unauthenticated("unknown bridge token"))
     }

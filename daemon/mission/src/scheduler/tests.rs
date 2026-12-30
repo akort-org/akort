@@ -36,7 +36,7 @@ fn spawn_triggers_design_gate_covers_implement_and_ui_scoped_fanout() {
 #[test]
 fn stale_approvals_map_to_a_revision_conflict_in_scheduler_tests() {
     assert_eq!(
-        crate::mcp::tools::spawn::governance_rejection(
+        crate::spawn_admission::governance_rejection(
             crate::routing::governance::GovernanceError::Stale
         )
         .code(),
@@ -203,7 +203,7 @@ fn a_reviewers_wait_outlives_a_green_report_while_only_an_account_without_a_sour
         });
         let wait = v1::ProviderError {
             class: Some(ErrorClass::MacroQuotaExhausted as i32),
-            reason_code: review_gates::WAITING_ON_CROSS_FAMILY_QUOTA.to_owned(),
+            reason_code: families::WAITING_ON_CROSS_FAMILY_QUOTA.to_owned(),
             ..Default::default()
         };
         set_overlay(tx, "reviewer", &wait);

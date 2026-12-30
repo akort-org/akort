@@ -209,8 +209,11 @@ async fn the_desktop_attach_probe_and_resume_all_fail_closed_during_an_update() 
         .expect("update status stays readable while draining");
     daemon.set_draining_for_update(false);
 
-    let guard = crate::updater::activate::acquire_update_lock(&dir.0, update_lock_state(&dir.0))
-        .expect("activation holds the update lock");
+    let guard = akort_daemon_updater::updater::activate::acquire_update_lock(
+        &dir.0,
+        update_lock_state(&dir.0),
+    )
+    .expect("activation holds the update lock");
     let locked = daemon
         .list_environments(&owner, v1::ListEnvironmentsRequest::default())
         .await
@@ -256,7 +259,7 @@ async fn a_command_admitted_before_the_drain_cannot_commit_after_it() {
 #[tokio::test]
 async fn an_update_resumes_only_sessions_it_found_live_and_drained() {
     use crate::daemon::test_support::{handle, key, seed};
-    use crate::harness::session_store::HandleState;
+    use akort_daemon_mission::harness::session_store::HandleState;
     let dir = TempDir::new("resume-candidates");
     let daemon = open_seeded(&dir);
     let warm = key("agent-warm", "claude", "a");

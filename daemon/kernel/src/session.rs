@@ -4,7 +4,6 @@ use rusqlite::types::Value;
 use rusqlite::{Connection, params, params_from_iter};
 
 use crate::error::DaemonError;
-use crate::handoff;
 use crate::storage::Tx;
 use crate::usage::SampleSession;
 
@@ -716,7 +715,7 @@ impl CheckpointRef {
                 },
             };
         }
-        let (fresh, rest) = match raw.strip_prefix(handoff::FRESH_CHECKPOINT_PREFIX) {
+        let (fresh, rest) = match raw.strip_prefix(FRESH_CHECKPOINT_PREFIX) {
             Some(body) => {
                 let (watermark, rest) = match body.split_once('|') {
                     Some((watermark, rest)) => (watermark, Some(rest)),
@@ -756,13 +755,10 @@ impl CheckpointRef {
             (None, None) => None,
         };
         match (self.fresh, body) {
-            (Some(watermark), Some(body)) => Some(format!(
-                "{}{watermark}|{body}",
-                handoff::FRESH_CHECKPOINT_PREFIX
-            )),
-            (Some(watermark), None) => {
-                Some(format!("{}{watermark}", handoff::FRESH_CHECKPOINT_PREFIX))
+            (Some(watermark), Some(body)) => {
+                Some(format!("{FRESH_CHECKPOINT_PREFIX}{watermark}|{body}"))
             }
+            (Some(watermark), None) => Some(format!("{FRESH_CHECKPOINT_PREFIX}{watermark}")),
             (None, body) => body,
         }
     }

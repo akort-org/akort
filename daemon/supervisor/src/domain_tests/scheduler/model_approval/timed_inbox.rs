@@ -1,5 +1,7 @@
 //! An inbox whose delivery failed goes out at its retry time, whatever happens to the agent's route before that.
 
+use akort_daemon_mission::mission::{fail_dispatched, waves};
+
 use super::parked_switch::{idle_beside_a_gated_model, submit_gated_switch};
 use super::queue_effects::send_mode;
 use super::queued_work::{claim, owner_meta, target_of};
@@ -7,7 +9,7 @@ use super::second_blocker::{close, is_parked};
 use super::start_gate::host;
 use super::*;
 use crate::daemon::Actor;
-use crate::mission::{fail_dispatched, waves};
+use crate::watchers;
 
 fn retry_at(daemon: &AkortDaemon, agent: &str) -> Option<i64> {
     daemon.read(|s| s.internal.agents[agent].wake_retry_at_ms)
@@ -50,7 +52,7 @@ async fn assert_sent_at(daemon: &AkortDaemon, agent: &str, at: i64, what: &str) 
     assert_eq!(retry_at(daemon, agent), Some(at), "{what}");
     for (ms, sends) in [(at - 1, 0), (at, 1), (at, 1)] {
         let now = chrono::DateTime::from_timestamp_millis(ms).expect("time");
-        let armed = waves::rearm_released_wakes(daemon, now).await;
+        let armed = watchers::rearm_released_wakes(daemon, now).await;
         armed.expect("maintenance");
         assert_eq!(send_outbox_count(daemon, agent).await, sends, "{what}");
     }

@@ -4,12 +4,11 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use akort_daemon_kernel::session::read_migrated_thread_meta;
+use akort_daemon_kernel::session::{read_migrated_thread_meta, write_migrated_thread_meta};
 use akort_proto::v1::IssueCode;
 
 use super::*;
 use crate::error::{not_found, revision_conflict};
-use crate::harness::session_store::write_migrated_thread_meta;
 use crate::import::worktree_tests::{
     TempDir, admit_with_turns, commit_req, items_of_kind, list_manifest_items, preview_req, pstr,
     stage_req, write_claude_session, write_t3_db,

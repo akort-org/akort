@@ -1,14 +1,8 @@
-use akort_proto::v1;
-use akort_proto::v1::IssueCode;
-use tokio::sync::oneshot;
-use tonic::Status;
-
-use crate::authz::ReadScope;
-use crate::daemon::{Actor, AkortDaemon};
-use crate::error::{DaemonError, issue};
-use crate::updater::activate;
-use crate::updater::activate::{ActivationPlan, hook_registry, registry_key, run_activation};
-use crate::updater::control::{
+use akort_daemon_authz::authz::ReadScope;
+use akort_daemon_updater::updater::activate::{
+    self, ActivationPlan, hook_registry, registry_key, run_activation,
+};
+use akort_daemon_updater::updater::control::{
     ActivationClaim, CompletedBackgroundStage, DESKTOP_HANDOFF_FILE, DaemonActivationOutcome,
     DesktopHandoffRecord, PendingDispatchGuard, PersistedCandidate, PersistedUpdateState,
     PostCommitArm, PostCommitJob, ReconciledHandoff, acquire_desktop_handoff_lock,
@@ -21,15 +15,22 @@ use crate::updater::control::{
     try_acquire_desktop_handoff_lock, try_begin_stage, update_ref, wait_for_post_commit,
     wait_for_shutdown, write_persisted_state,
 };
-use crate::updater::manifest::{
+use akort_daemon_updater::updater::manifest::{
     MAX_ARTIFACT_SIZE_BYTES, ManifestVerifyOptions, RELEASE_SIGNING_PUBLIC_KEY_B64URL,
     verify_manifest_with,
 };
-use crate::updater::stage::{
+use akort_daemon_updater::updater::stage::{
     ARTIFACT_FILE_NAME, MAX_METADATA_BYTES, METADATA_FILE_NAME, PARTIAL_FILE_NAME, StageOutcome,
     StagedUpdate, UPDATES_DIR_NAME, read_file_bounded_nofollow, remove_staged_version,
     stage_background_if_enabled, verify_staged_update,
 };
+use akort_proto::v1;
+use akort_proto::v1::IssueCode;
+use tokio::sync::oneshot;
+use tonic::Status;
+
+use crate::daemon::{Actor, AkortDaemon};
+use crate::error::{DaemonError, issue};
 
 /// Runs a committed activation with the hooks installed for the daemon's state directory.
 pub async fn begin_daemon_activation(

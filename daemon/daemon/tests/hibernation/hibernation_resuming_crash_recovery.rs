@@ -3,21 +3,26 @@
 use std::sync::Arc;
 
 use crate::common;
-use akort_daemon::clock::ManualClock;
-use akort_daemon::daemon::DaemonInstance;
-use akort_daemon::harness::hibernation::{Hibernator, Reconciled, ResumeStep, WakeOutcome};
-use akort_daemon::harness::memory::FakeSampler;
-use akort_daemon::harness::pool::{
-    FakeAdapter, FakeCall, LaunchSpec, PoolError, Prepared, ReattachRefused, Reattached,
-    RuntimeAdapter, RuntimeClass, SessionBinding, SessionKey, SessionLaunch, TerminateOutcome,
+use akort_daemon_containment::daemon::instance::DaemonInstance;
+use akort_daemon_containment::process::ProcfsHost;
+use akort_daemon_harness::hibernation::{Hibernator, Reconciled, ResumeStep, WakeOutcome};
+use akort_daemon_harness::memory::FakeSampler;
+use akort_daemon_kernel::Io;
+use akort_daemon_kernel::clock::ManualClock;
+use akort_daemon_kernel::session::{
+    Admission, HandleState, HoldReason, LaunchMarker, PoolError, Prepared, RuntimeClass,
+    SessionBinding, SessionHandle, SessionKey, SessionLaunch,
 };
-use akort_daemon::harness::session_store::{
-    self as store, Admission, HandleState, HoldReason, LaunchMarker, SessionHandle,
+use akort_daemon_kernel::state::DaemonState;
+use akort_daemon_mission::harness::session_store as store;
+use akort_daemon_runtime::bound;
+use akort_daemon_runtime::daemon::{AkortDaemon, DaemonConfig};
+use akort_daemon_workspace::harness::workspace::{LaunchSpecSource, WorkspaceError};
+use akort_proto::v1;
+use akort_providers::pool::{
+    FakeAdapter, FakeCall, LaunchSpec, ReattachRefused, Reattached, RuntimeAdapter,
+    TerminateOutcome,
 };
-use akort_daemon::harness::workspace::{LaunchSpecSource, WorkspaceError};
-use akort_daemon::process::ProcfsHost;
-use akort_daemon::state::DaemonState;
-use akort_daemon::{AkortDaemon, DaemonConfig, Io, v1};
 use common::TestDir;
 
 /// A running child standing in for another daemon process; it exits once its stdin closes.
@@ -192,7 +197,7 @@ impl Env {
     ) -> Arc<AkortDaemon> {
         let daemon = self.open();
         let (agent_id, pinned) = (session.agent_id.clone(), session.clone());
-        store::write(&daemon, move |tx| {
+        bound::harness::write(&daemon, move |tx| {
             let agent = v1::Agent {
                 r#ref: Some(tx.make_ref("agents", &agent_id, 1)),
                 state: Some(v1::AgentState::Waiting as i32),
@@ -211,7 +216,7 @@ impl Env {
             .await
             .expect("first launch");
         let key = session.clone();
-        store::write(&daemon, move |tx| store::create_warm(tx, &key, &launch, 0))
+        bound::harness::write(&daemon, move |tx| store::create_warm(tx, &key, &launch, 0))
             .await
             .expect("warm");
         self.hibernator(&daemon, first.clone())
@@ -287,7 +292,7 @@ async fn get(daemon: &AkortDaemon, key: &SessionKey) -> SessionHandle {
 
 async fn admission(daemon: &AkortDaemon, agent: &str) -> Admission {
     let agent = agent.to_owned();
-    store::write(daemon, move |tx| Ok(store::admission(tx, &agent)))
+    bound::harness::write(daemon, move |tx| Ok(store::admission(tx, &agent)))
         .await
         .expect("admission")
 }
@@ -524,8 +529,8 @@ mod orphan {
     use std::os::unix::process::CommandExt;
     use std::process::{Child, Command};
 
-    use akort_daemon::harness::pool::process_group_token;
-    use akort_daemon::process::{Liveness, ProcessHost};
+    use akort_daemon_containment::process::{Liveness, ProcessHost};
+    use akort_daemon_kernel::session::process_group_token;
 
     use super::*;
 
@@ -685,7 +690,7 @@ async fn fresh_daemon_refuses_reattach_when_the_live_binding_does_not_match() {
     let (env, daemon, session, host) = crash_after_acceptance("resume-accepted-mismatch").await;
     let mut tampered = get(&daemon, &session).await;
     tampered.session_bind_token = Some("bind:someone-else".into());
-    store::write(&daemon, move |tx| store::put_handle(tx, &tampered))
+    bound::harness::write(&daemon, move |tx| store::put_handle(tx, &tampered))
         .await
         .unwrap();
     let outcomes = env
@@ -706,7 +711,7 @@ async fn a_shared_host_launch_claiming_a_pid_is_held_and_never_recorded_or_signa
     let session = key("a1", "codex");
     let daemon = env.open();
     let (agent_id, pinned) = (session.agent_id.clone(), session.clone());
-    store::write(&daemon, move |tx| {
+    bound::harness::write(&daemon, move |tx| {
         tx.put(v1::Agent {
             r#ref: Some(tx.make_ref("agents", &agent_id, 1)),
             state: Some(v1::AgentState::Waiting as i32),
@@ -750,7 +755,7 @@ async fn a_shared_host_launch_claiming_a_pid_is_held_and_never_recorded_or_signa
     assert!(
         matches!(
             woke,
-            Err(akort_daemon::harness::hibernation::HibernationError::Pool(
+            Err(akort_daemon_harness::hibernation::HibernationError::Pool(
                 PoolError::BindingMismatch(_)
             ))
         ),
@@ -774,7 +779,7 @@ async fn a_shared_host_launch_claiming_a_pid_is_held_and_never_recorded_or_signa
 async fn unlaunched(env: &Env, session: &SessionKey) -> Arc<AkortDaemon> {
     let daemon = env.open();
     let (agent_id, pinned) = (session.agent_id.clone(), session.clone());
-    store::write(&daemon, move |tx| {
+    bound::harness::write(&daemon, move |tx| {
         tx.put(v1::Agent {
             r#ref: Some(tx.make_ref("agents", &agent_id, 1)),
             state: Some(v1::AgentState::Waiting as i32),
@@ -790,7 +795,7 @@ async fn unlaunched(env: &Env, session: &SessionKey) -> Arc<AkortDaemon> {
 
 async fn turn_fence(daemon: &AkortDaemon, agent: &str) -> store::TurnFence {
     let agent = agent.to_owned();
-    store::write(daemon, move |tx| Ok(store::turn_fence(tx, &agent)))
+    bound::harness::write(daemon, move |tx| Ok(store::turn_fence(tx, &agent)))
         .await
         .unwrap()
 }
@@ -835,7 +840,7 @@ async fn launch_fresh_persists_its_binding_before_spawning_and_commits_warm() {
     );
     assert_eq!(
         hibernator.launch_fresh(&session, fence).await,
-        Err(akort_daemon::harness::hibernation::HibernationError::Store(
+        Err(akort_daemon_harness::hibernation::HibernationError::Store(
             store::StoreError::Exists(session.clone())
         ))
     );
@@ -934,7 +939,7 @@ async fn launch_refused_reverts_a_fresh_launch_and_surfaces_distinctly() {
         env.hibernator(&daemon, adapter)
             .launch_fresh(&session, fence)
             .await,
-        Err(akort_daemon::harness::hibernation::HibernationError::Pool(
+        Err(akort_daemon_harness::hibernation::HibernationError::Pool(
             PoolError::LaunchRefused("ENOENT: claude".into())
         ))
     );
@@ -1195,7 +1200,7 @@ async fn boot_never_reconnects_or_relaunches_a_resuming_row() {
             &launched.external_session_id,
         ),
     ];
-    store::write(&daemon, move |tx| {
+    bound::harness::write(&daemon, move |tx| {
         for row in &rows {
             tx.put(v1::Agent {
                 r#ref: Some(tx.make_ref("agents", &row.key.agent_id, 1)),
@@ -1237,7 +1242,7 @@ async fn boot_never_reconnects_or_relaunches_a_resuming_row() {
 
 #[cfg(target_os = "linux")]
 mod live_warm {
-    use akort_daemon::process::{Liveness, ProcessHost, ProcfsHost};
+    use akort_daemon_containment::process::{Liveness, ProcessHost, ProcfsHost};
 
     use super::*;
 
@@ -1284,7 +1289,7 @@ mod live_warm {
             process_group_token: None,
         };
         let stored = (session.clone(), launch);
-        store::write(&daemon, move |tx| {
+        bound::harness::write(&daemon, move |tx| {
             store::create_warm(tx, &stored.0, &stored.1, 0)
         })
         .await
@@ -1351,17 +1356,19 @@ mod live_warm {
 /// L4b: restart retire, its boot completion (H3b #3/#4), seed acks after a crash (#5) and open attempts at boot.
 mod retire {
     use super::*;
-    use akort_daemon::harness::hibernation::{RetireOutcome, RetirePlan};
-    use akort_daemon::harness::pool::{CancelOutcome, TurnAttempt, TurnOutcome};
-    use akort_daemon::harness::session_store::{DispatchBlock, OutboxClaim, TurnFence};
-    use akort_daemon::harness::settle::TurnLedger;
-    use akort_daemon::mission::rotation::session_source_tag;
-    use akort_daemon::mission::{OUTBOX_KIND_RESTART_AGENT, RestartPhase, RestartRotation};
-    use akort_daemon::process::{Liveness, ProcessHost};
-    use akort_daemon::state::{
+    use akort_daemon_containment::process::{Liveness, ProcessHost};
+    use akort_daemon_harness::hibernation::{RetireOutcome, RetirePlan};
+    use akort_daemon_harness::settle::TurnLedger;
+    use akort_daemon_kernel::outbox::OUTBOX_KIND_RESTART_AGENT;
+    use akort_daemon_kernel::session::{DispatchBlock, TurnFence};
+    use akort_daemon_kernel::state::{
         AccountMeta, ActiveAttempt, AttemptKey, AttemptKind, AttemptPhase, RotationIntent,
         RotationState,
     };
+    use akort_daemon_mission::harness::session_store::OutboxClaim;
+    use akort_daemon_mission::mission::rotation::session_source_tag;
+    use akort_daemon_mission::mission::{RestartPhase, RestartRotation};
+    use akort_providers::pool::{CancelOutcome, TurnAttempt, TurnOutcome};
 
     const INTENT: &str = "restart:test";
 
@@ -1387,7 +1394,7 @@ mod retire {
             .await
             .expect("launch");
         let (k, l, attempt_id) = (session.clone(), launch.clone(), binding.resume_attempt_id);
-        store::write(daemon, move |tx| {
+        bound::harness::write(daemon, move |tx| {
             tx.put(v1::Agent {
                 r#ref: Some(tx.make_ref("agents", &k.agent_id, 1)),
                 thread_id: format!("th-{}", k.agent_id),
@@ -1509,7 +1516,7 @@ mod retire {
         /// A restart row enqueued at the agent's current fence and claimed at generation 1: a rotation whose seed record names `source` at gen 1, or an Owner restart for `None`.
         async fn restart_from(&self, applied: bool, source: Option<SessionKey>) -> OutboxClaim {
             let agent = self.session.agent_id.clone();
-            store::write(&self.daemon, move |tx| {
+            bound::harness::write(&self.daemon, move |tx| {
                 let origin = store::turn_fence(tx, &agent);
                 let mut payload = serde_json::json!({
                     "kind": "restart_agent",
@@ -1551,7 +1558,7 @@ mod retire {
             })
             .await
             .expect("enqueue restart");
-            store::write(&self.daemon, |tx| {
+            bound::harness::write(&self.daemon, |tx| {
                 tx.sql.execute(
                     "UPDATE outbox SET state = 'claimed', claim_generation = 1 WHERE intent_key = ?1",
                     [INTENT],
@@ -1568,9 +1575,10 @@ mod retire {
 
         async fn plan(&self, claim: OutboxClaim) -> RetirePlan {
             let agent = self.session.agent_id.clone();
-            let origin = store::write(&self.daemon, move |tx| Ok(store::turn_fence(tx, &agent)))
-                .await
-                .unwrap();
+            let origin =
+                bound::harness::write(&self.daemon, move |tx| Ok(store::turn_fence(tx, &agent)))
+                    .await
+                    .unwrap();
             RetirePlan {
                 claim,
                 origin,
@@ -1579,7 +1587,7 @@ mod retire {
         }
 
         async fn phase(&self) -> RestartPhase {
-            store::write(&self.daemon, |tx| {
+            bound::harness::write(&self.daemon, |tx| {
                 Ok(store::restart_row(tx, INTENT)?
                     .and_then(|row| row.envelopes.progress)
                     .unwrap_or_default()
@@ -1616,7 +1624,7 @@ mod retire {
                 phase,
             };
             let (agent, recorded) = (self.session.agent_id.clone(), attempt.clone());
-            store::write(&self.daemon, move |tx| {
+            bound::harness::write(&self.daemon, move |tx| {
                 let meta = tx.internal().agents.get_mut(&agent).unwrap();
                 meta.turn_id = recorded.turn_id.clone();
                 meta.turn_generation = recorded.turn_generation;
@@ -1644,8 +1652,8 @@ mod retire {
         }
 
         /// The Owner's ResumeAgent, then the cold recovery pass the outbox worker runs for it.
-        async fn owner_recover(&self) -> akort_daemon::mission::HeldRecovery {
-            use akort_daemon::mission::AgentRunner;
+        async fn owner_recover(&self) -> akort_daemon_mission::mission::HeldRecovery {
+            use akort_daemon_mission::mission::AgentRunner;
             let resumed = self
                 .daemon
                 .submit(
@@ -1664,9 +1672,9 @@ mod retire {
                 .await
                 .expect("resume");
             common::assert_accepted(&resumed);
-            let registry = akort_daemon::harness::pool::RuntimeTable::empty()
+            let registry = akort_providers::registry::RuntimeTable::empty()
                 .with(self.adapter.clone() as Arc<dyn RuntimeAdapter>);
-            let runner = akort_daemon::harness::runner::PoolRunner::new(
+            let runner = akort_daemon_harness::runner::PoolRunner::new(
                 self.daemon.clone(),
                 &registry,
                 Arc::new(self.hibernator()),
@@ -1679,7 +1687,7 @@ mod retire {
         async fn crash_mid_retire(&self, claim: &OutboxClaim) {
             let plan = self.plan(claim.clone()).await;
             let (k, claim) = (self.session.clone(), claim.clone());
-            store::write(&self.daemon, move |tx| {
+            bound::harness::write(&self.daemon, move |tx| {
                 store::begin_retire(tx, &k, plan.source, plan.origin, &claim)
             })
             .await
@@ -1991,7 +1999,7 @@ mod retire {
         let mut rig = Rig::warm("retire-stale", claude()).await;
         let claim = rig.restart(true).await;
         rig.crash_mid_retire(&claim).await;
-        store::write(&rig.daemon, |tx| {
+        bound::harness::write(&rig.daemon, |tx| {
             tx.internal().agents.get_mut("a1").unwrap().turn_generation += 1;
             Ok(())
         })
@@ -2017,7 +2025,7 @@ mod retire {
         let mut rig = Rig::warm("retire-stopped", claude()).await;
         let claim = rig.restart(true).await;
         rig.crash_mid_retire(&claim).await;
-        store::write(&rig.daemon, |tx| {
+        bound::harness::write(&rig.daemon, |tx| {
             tx.internal().agents.get_mut("a1").unwrap().explicit_stop = true;
             Ok(())
         })
@@ -2088,7 +2096,7 @@ mod retire {
         );
         assert_eq!(
             rig.owner_recover().await,
-            akort_daemon::mission::HeldRecovery::Released
+            akort_daemon_mission::mission::HeldRecovery::Released
         );
         assert_eq!(rig.phase().await, RestartPhase::Retired);
     }
@@ -2111,7 +2119,7 @@ mod retire {
         assert!(!calls_terminate(&host), "boot never unbinds");
         assert_eq!(
             rig.owner_recover().await,
-            akort_daemon::mission::HeldRecovery::Released
+            akort_daemon_mission::mission::HeldRecovery::Released
         );
         assert!(
             calls_terminate(&host),
@@ -2144,7 +2152,7 @@ mod retire {
         );
         assert_eq!(
             rig.owner_recover().await,
-            akort_daemon::mission::HeldRecovery::Released
+            akort_daemon_mission::mission::HeldRecovery::Released
         );
         assert_eq!(rig.phase().await, RestartPhase::Retired);
     }
@@ -2298,7 +2306,7 @@ mod retire {
     }
 
     async fn bump_turn(rig: &Rig) {
-        store::write(&rig.daemon, |tx| {
+        bound::harness::write(&rig.daemon, |tx| {
             tx.internal().agents.get_mut("a1").unwrap().turn_generation += 1;
             Ok(())
         })
@@ -2332,7 +2340,7 @@ mod retire {
         hibernate_natively(&rig).await;
         let claim = rig.restart(true).await;
         let plan = rig.plan(claim).await;
-        store::write(&rig.daemon, |tx| {
+        bound::harness::write(&rig.daemon, |tx| {
             tx.internal().agents.get_mut("a1").unwrap().explicit_stop = true;
             Ok(())
         })
@@ -2456,12 +2464,12 @@ mod retire {
             attempt.clone(),
             process.encode(),
         );
-        store::write(&rig.daemon, move |tx| {
+        bound::harness::write(&rig.daemon, move |tx| {
             tx.internal()
                 .agents
                 .get_mut(&agent)
                 .expect("meta")
-                .attempt_daemon = Some(akort_daemon::state::AttemptDaemon {
+                .attempt_daemon = Some(akort_daemon_kernel::state::AttemptDaemon {
                 intent_key: stamped.intent_key,
                 turn_id: stamped.turn_id,
                 turn_generation: stamped.turn_generation,
@@ -2521,7 +2529,7 @@ mod retire {
 
     /// Rewrites the rig's restart row payload as TEXT, which no reader can decode.
     async fn make_restart_unreadable(rig: &Rig) {
-        store::write(&rig.daemon, |tx| {
+        bound::harness::write(&rig.daemon, |tx| {
             tx.sql.execute(
                 "UPDATE outbox SET payload = CAST(payload AS TEXT) WHERE intent_key = ?1",
                 [INTENT],
@@ -2534,7 +2542,7 @@ mod retire {
 
     async fn outbox_state(daemon: &AkortDaemon, intent_key: &str) -> String {
         let key = intent_key.to_owned();
-        store::write(daemon, move |tx| {
+        bound::harness::write(daemon, move |tx| {
             Ok(tx.sql.query_row(
                 "SELECT state FROM outbox WHERE intent_key = ?1",
                 [&key],
@@ -2576,7 +2584,7 @@ mod retire {
         rig.reboot(claude()).await;
         assert_eq!(
             rig.owner_recover().await,
-            akort_daemon::mission::HeldRecovery::Released
+            akort_daemon_mission::mission::HeldRecovery::Released
         );
         assert_eq!(outbox_state(&rig.daemon, INTENT).await, "done");
         assert!(rig.daemon.uncertain_outbox_intents().is_empty());
@@ -2696,7 +2704,7 @@ async fn commit_resumed_respects_admission_fence() {
     };
     let row = resuming_row(&session, LaunchMarker::Spawning, &binding, "ext-fenced");
     let fence = row.fence();
-    store::write(&daemon, move |tx| {
+    bound::harness::write(&daemon, move |tx| {
         store::put_handle(tx, &row)?;
         let lease = v1::Lease {
             r#ref: Some(tx.make_ref("leases", "lease-fenced", 1)),
@@ -2719,7 +2727,7 @@ async fn commit_resumed_respects_admission_fence() {
     };
     let commit = |launch: SessionLaunch| {
         let target = session.clone();
-        store::write(&daemon, move |tx| {
+        bound::harness::write(&daemon, move |tx| {
             store::commit_resumed(tx, &target, fence, &launch, 0)
         })
     };
@@ -2737,12 +2745,12 @@ async fn commit_resumed_respects_admission_fence() {
     let held = get(&daemon, &session).await;
     assert_eq!((held.state, held.fence()), (HandleState::Resuming, fence));
     let target = session.clone();
-    let process = store::write(&daemon, move |tx| Ok(store::session_process(tx, &target)))
+    let process = bound::harness::write(&daemon, move |tx| Ok(store::session_process(tx, &target)))
         .await
         .expect("read");
     assert!(process.is_none(), "no process registered past the fence");
 
-    store::write(&daemon, |tx| {
+    bound::harness::write(&daemon, |tx| {
         tx.remove::<v1::Lease>("lease-fenced");
         Ok(())
     })
@@ -2763,7 +2771,7 @@ async fn a_fenced_reattach_at_boot_holds_the_session_and_boot_continues() {
         .await;
     let persisted = get(&daemon, &session).await;
     let binding = persisted.binding().expect("binding persisted");
-    store::write(&daemon, |tx| {
+    bound::harness::write(&daemon, |tx| {
         let lease = v1::Lease {
             r#ref: Some(tx.make_ref("leases", "lease-boot-fenced", 1)),
             holder_id: "a1".into(),

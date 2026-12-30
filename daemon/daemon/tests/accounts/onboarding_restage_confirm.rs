@@ -5,8 +5,9 @@ use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 
-use akort_daemon::server::AkortService;
-use akort_daemon::{AkortDaemon, v1};
+use akort_daemon_runtime::daemon::AkortDaemon;
+use akort_daemon_runtime::server::AkortService;
+use akort_proto::v1;
 use akort_rpc::v1::mission_service_server::MissionService;
 
 use crate::common::*;

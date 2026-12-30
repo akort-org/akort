@@ -12,8 +12,8 @@ use sha2::{Digest, Sha256};
 
 use super::accounts::{self, AccountError};
 use crate::authz::CanonicalRole;
+use crate::capacity::InFlight;
 use crate::error::{GuardrailEvent, GuardrailKind, Rejection};
-use crate::scheduler::InFlight;
 use crate::state::{AccountEndpoint, DaemonState, SecretRef};
 use crate::storage::{ResolvedSpawn, consume_model_approval, verify_model_approval_grant};
 
@@ -376,8 +376,8 @@ fn live_account_from_state(
     new_pin: Option<&InFlight>,
 ) -> LiveAccount {
     let eligible = match new_pin {
-        None => crate::scheduler::account_dispatch_eligible(state, account_id, now_ms),
-        Some(in_flight) => crate::scheduler::account_admits(state, in_flight, account_id, now_ms),
+        None => crate::capacity::account_dispatch_eligible(state, account_id, now_ms),
+        Some(in_flight) => crate::capacity::account_admits(state, in_flight, account_id, now_ms),
     };
     let mut any_quota = false;
     let mut worst_used = 0.0_f64;

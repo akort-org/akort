@@ -3,19 +3,19 @@
 
 use std::collections::BTreeMap;
 
+use akort_daemon_authz::mcp::catalog::MCP_TOOL_PREFIX;
+use akort_daemon_authz::mcp_config::{
+    ConfigValue, EXTERNAL_TOOL_PREFIX, ExternalMcpServerConfig, ExternalMcpTransport,
+    MCP_SERVER_CONFIG_META_PREFIX, MCP_SERVER_GENERATION_META_PREFIX, validate_external_segment,
+    validate_transport,
+};
 use akort_proto::v1;
 
 use super::CommitItems;
 use crate::error::{Rejection, unsupported};
-use crate::harness::MCP_SERVER_GENERATION_META_PREFIX;
-use crate::import::source::MigrationMcpTransport;
+use crate::import::snapshots::MigrationMcpTransport;
 use crate::import::store::ImportRow;
 use crate::import::{IMPORT_PREFERENCES_META_KEY, MCP_SERVERS, manifest_ref};
-use crate::mcp::pool::{
-    ConfigValue, ExternalMcpServerConfig, ExternalMcpTransport, MCP_SERVER_CONFIG_META_PREFIX,
-    validate_external_segment, validate_transport,
-};
-use crate::mcp::{EXTERNAL_TOOL_PREFIX, MCP_TOOL_PREFIX};
 use crate::storage::{Tx, read_meta, set_meta};
 
 pub(in crate::import) fn normalize_mcp_server_key(raw: &str) -> String {

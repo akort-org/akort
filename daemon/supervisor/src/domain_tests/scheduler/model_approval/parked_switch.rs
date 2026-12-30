@@ -1,7 +1,8 @@
 use rusqlite::params;
 
+use akort_daemon_mission::scheduler::test_support::parked_route_for_approval;
+
 use super::*;
-use crate::scheduler::test_support::parked_route_for_approval;
 
 /// Parks an Immediate switch to gated `claude-sonnet` behind an owner card; returns (child, pin before, command id).
 pub(super) async fn park_gated_route_switch(daemon: &AkortDaemon) -> (String, v1::Pin, String) {

@@ -2,15 +2,18 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use akort_daemon::AkortDaemon;
-use akort_daemon::fixture::ids;
-use akort_daemon::process::revocation::{
-    DrainReport, Fence, Identity, Member, Phase, ProcessSignaler, Roster, drain_process_effects,
-    spawn_process_effects_worker,
+use akort_daemon_containment::process::revocation::{
+    DrainReport, Fence, Identity, Member, Phase, ProcessSignaler, Roster,
 };
-use akort_daemon::process::{Liveness, ProcessHost, SignalOutcome, Topology, require_phase_lease};
-use akort_daemon::v1;
-use akort_daemon::v1::IssueCode;
+use akort_daemon_containment::process::{
+    Liveness, ProcessHost, SignalOutcome, Topology, require_phase_lease,
+};
+use akort_daemon_runtime::daemon::AkortDaemon;
+use akort_daemon_runtime::fixture::ids;
+use akort_daemon_supervisor::process_effects::{
+    drain_process_effects, spawn_process_effects_worker,
+};
+use akort_proto::v1::{self, IssueCode};
 
 use crate::common::*;
 
@@ -735,7 +738,7 @@ async fn every_lease_bound_process_must_quiesce_before_promotion() {
 
 async fn force_as(
     daemon: &AkortDaemon,
-    actor: &akort_daemon::Actor,
+    actor: &akort_daemon_kernel::identity::Actor,
     lease_id: &str,
     fence: u64,
 ) -> tonic::Status {
@@ -781,7 +784,7 @@ async fn only_the_owner_may_release_an_orphaned_fence() {
     table.spawn(900_701, 300);
     drain(&daemon, &table, true).await;
 
-    let device = akort_daemon::Actor::device("principal-owner", ids::DEVICE_PHONE);
+    let device = akort_daemon_kernel::identity::Actor::device("principal-owner", ids::DEVICE_PHONE);
     let denied = force_as(&daemon, &device, &lease_id, fence).await;
     assert_eq!(denied.code(), tonic::Code::PermissionDenied, "{denied}");
     assert!(
@@ -809,7 +812,7 @@ async fn only_the_owner_may_release_an_orphaned_fence() {
             rusqlite::params![worker, role, ids::MISSION_LIVE, epoch as i64, pin as i64],
         )
         .expect("seed agent token");
-    let agent = akort_daemon::Actor::agent(
+    let agent = akort_daemon_kernel::identity::Actor::agent(
         "tok-rev",
         worker,
         role.as_str(),
@@ -1219,7 +1222,7 @@ async fn kill_process_commit_wakes_the_worker_without_a_timer() {
 fn signal_verified_refuses_a_mismatched_identity_and_kills_the_verified_process() {
     use std::os::unix::process::{CommandExt, ExitStatusExt};
 
-    use akort_daemon::process::{ProcfsHost, signal_verified};
+    use akort_daemon_containment::process::{ProcfsHost, signal_verified};
 
     let mut child = std::process::Command::new("sleep")
         .arg("60")
@@ -1261,7 +1264,7 @@ async fn mcp_lease_acquire_carries_phase_and_plan_node() {
     let daemon = open_seeded(&dir, clock());
     assert_accepted(&declare(&daemon, "ios-01", 1).await);
     let node = ids::NODE_MOBILE_BUNDLE;
-    let result = akort_daemon::mcp::dispatch_builtin_tool(
+    let result = akort_daemon_mcp::mcp::dispatch_builtin_tool(
         &daemon,
         &owner(),
         "akort.lease_manage",
@@ -1284,7 +1287,7 @@ async fn mcp_lease_acquire_carries_phase_and_plan_node() {
             .read(|s| require_phase_lease(s, ids::ENV_LOCAL, node, v1::LeasePhase::Verify))
             .is_ok()
     );
-    let bad = akort_daemon::mcp::dispatch_builtin_tool(
+    let bad = akort_daemon_mcp::mcp::dispatch_builtin_tool(
         &daemon,
         &owner(),
         "akort.lease_manage",
@@ -1304,7 +1307,7 @@ async fn mcp_lease_acquire_carries_phase_and_plan_node() {
 async fn mcp_contract_publish_is_served() {
     let dir = TestDir::new("lease-mcp-publish");
     let daemon = open_seeded(&dir, clock());
-    let result = akort_daemon::mcp::dispatch_builtin_tool(
+    let result = akort_daemon_mcp::mcp::dispatch_builtin_tool(
         &daemon,
         &owner(),
         "akort.contract_manage",
@@ -2011,7 +2014,7 @@ async fn a_rearm_recreates_a_missing_revocation_row() {
 
 async fn kill_as(
     daemon: &AkortDaemon,
-    actor: &akort_daemon::Actor,
+    actor: &akort_daemon_kernel::identity::Actor,
     id: &str,
     start: u64,
     request_id: &str,
@@ -2058,7 +2061,7 @@ async fn each_kill_command_runs_once_and_a_replay_runs_nothing() {
     let (one, two) = (rid(), rid());
     let desktop = owner();
     // The same Owner principal on its paired phone: only the device differs.
-    let phone = akort_daemon::Actor::owner_with("owner", ids::DEVICE_PHONE);
+    let phone = akort_daemon_kernel::identity::Actor::owner_with("owner", ids::DEVICE_PHONE);
     let first = kill_as(&daemon, &desktop, "proc-k", 6, &one).await;
     assert_eq!(phase(&first), v1::ReceiptPhase::Accepted, "{first:?}");
     drain(&daemon, &table, false).await;
@@ -2181,13 +2184,14 @@ mod scopes {
     use std::os::fd::OwnedFd;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-    use akort_daemon::harness::pool::SessionKey;
-    use akort_daemon::harness::session_store::{self, HandleState, LaunchMarker, SessionHandle};
-    use akort_daemon::process::cgroup::{
+    use akort_daemon_containment::process::cgroup::{
         self, Created, Removal, RemovalFuture, ScopeFs, Undelegated, member_key,
     };
-    use akort_daemon::process::revocation::{Effects, drain_effects};
-    use akort_daemon::state::{LeaseScope, LeaseScopeState, ScopeParent};
+    use akort_daemon_containment::process::revocation::Effects;
+    use akort_daemon_kernel::session::{HandleState, LaunchMarker, SessionHandle, SessionKey};
+    use akort_daemon_kernel::state::{LeaseScope, LeaseScopeState, ScopeParent};
+    use akort_daemon_mission::harness::session_store;
+    use akort_daemon_supervisor::process_effects::drain_effects;
 
     use super::*;
 
@@ -2385,7 +2389,8 @@ mod scopes {
         };
         daemon
             .host(move |tx| {
-                session_store::put_handle(tx, &handle).map_err(|_| akort_daemon::error::invalid())
+                session_store::put_handle(tx, &handle)
+                    .map_err(|_| akort_daemon_kernel::error::invalid())
             })
             .await
             .expect("host tx")
@@ -2418,8 +2423,8 @@ mod scopes {
 
     #[tokio::test]
     async fn revoke_real_holder_at_original_fence_auto_releases() {
-        use akort_daemon::process::ProcfsHost;
-        use akort_daemon::process::revocation::PidfdKill;
+        use akort_daemon_containment::process::ProcfsHost;
+        use akort_daemon_containment::process::revocation::PidfdKill;
         use std::io::BufRead;
 
         let Some(root) = cgroup::self_delegated_root() else {
@@ -2882,26 +2887,27 @@ mod scopes {
         use std::path::{Path, PathBuf};
         use std::pin::Pin;
 
-        use akort_daemon::Io;
-        use akort_daemon::containment::{
+        use akort_daemon_containment::containment::{
             ContainedChild, ContainmentError, ContainmentMode, ContainmentPolicy, SpawnIo,
             WorkerSandboxSpec, ensure_agent_socket_dir, launch_contained,
             probe_containment_available, spawn_contained,
         };
-        use akort_daemon::harness::hibernation::{
+        use akort_daemon_containment::process::ProcfsHost;
+        use akort_daemon_containment::process::revocation::PidfdKill;
+        use akort_daemon_harness::hibernation::{
             HibernationError, Hibernator, ResumeStep, WakeOutcome,
         };
-        use akort_daemon::harness::memory::FakeSampler;
-        use akort_daemon::harness::pool::{
-            FakeAdapter, LaunchContract, LaunchSpec, NotRun, PoolError, Prepared, ReattachRefused,
-            Reattached, RuntimeAdapter, RuntimeClass, SessionBinding, SessionLaunch,
+        use akort_daemon_harness::memory::FakeSampler;
+        use akort_daemon_kernel::Io;
+        use akort_daemon_kernel::session::{
+            NotRun, PoolError, Prepared, RuntimeClass, SessionBinding, SessionLaunch, TurnFence,
+        };
+        use akort_daemon_kernel::state::DaemonState;
+        use akort_daemon_workspace::harness::workspace::{LaunchSpecSource, WorkspaceError};
+        use akort_providers::pool::{
+            FakeAdapter, LaunchContract, LaunchSpec, ReattachRefused, Reattached, RuntimeAdapter,
             TerminateOutcome,
         };
-        use akort_daemon::harness::session_store::TurnFence;
-        use akort_daemon::harness::workspace::{LaunchSpecSource, WorkspaceError};
-        use akort_daemon::process::ProcfsHost;
-        use akort_daemon::process::revocation::PidfdKill;
-        use akort_daemon::state::DaemonState;
 
         use super::*;
 

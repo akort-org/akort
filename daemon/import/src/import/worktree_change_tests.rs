@@ -142,7 +142,7 @@ impl Fixture {
         let threads = items_of_kind(&items, "thread").into_iter();
         let paths: Vec<String> = threads.map(|item| item.source_path.clone()).collect();
         source::hooks::on_before_open(change);
-        let (scan, thread_turns) = source::scan_and_load_snapshot(
+        let (scan, thread_turns) = crate::import::snapshots::scan_and_load_snapshot(
             self.kind,
             &self.path,
             &self.tmp.state_dir(),

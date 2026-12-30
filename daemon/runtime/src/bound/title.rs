@@ -1,15 +1,15 @@
 use std::sync::Arc;
 
 use akort_chat_ux::resolve_regenerated_title;
+use akort_daemon_mission::mission::revision;
+use akort_daemon_mission::mission::title::{
+    ActiveTitleJobGuard, AdmittedRegenerate, ObservedMissionTitle, collect_root_prompts,
+    finish_auto_generated_title, reserved_auto_title_trigger,
+};
 use akort_proto::v1;
 
 use crate::daemon::{Actor, AkortDaemon, SettledHook};
 use crate::error::Rejection;
-use crate::mission::revision;
-use crate::mission::title::{
-    ActiveTitleJobGuard, AdmittedRegenerate, ObservedMissionTitle, collect_root_prompts,
-    finish_auto_generated_title, reserved_auto_title_trigger,
-};
 use crate::state::{DaemonState, PendingAutoTitle};
 use crate::transcript::{Transcripts, unreadable};
 

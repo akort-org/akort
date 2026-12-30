@@ -20,7 +20,16 @@ name = "live"
 path = "src/bin/live.rs"
 
 [dependencies]
-akort-daemon.workspace = true
+akort-daemon-authz.workspace = true
+akort-daemon-containment.workspace = true
+akort-daemon-harness.workspace = true
+akort-daemon-kernel.workspace = true
+akort-daemon-mcp.workspace = true
+akort-daemon-mission.workspace = true
+akort-daemon-plan-engine.workspace = true
+akort-daemon-runtime.workspace = true
+akort-daemon-workspace.workspace = true
+akort-proto.workspace = true
 axum.workspace = true
 bytes.workspace = true
 hex.workspace = true

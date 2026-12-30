@@ -1235,7 +1235,7 @@ mod tests {
         for (pr_id, name) in [("pr-a", "b-ci"), ("pr-a-b", "ci"), ("pr-92", "build")] {
             assert_eq!(
                 pr_check_id(pr_id, name),
-                akort_daemon::pr_sync::check_id(pr_id, name)
+                akort_daemon_plan_engine::pr_sync::check_id(pr_id, name)
             );
         }
         assert_ne!(pr_check_id("pr-a", "b-ci"), pr_check_id("pr-a-b", "ci"));

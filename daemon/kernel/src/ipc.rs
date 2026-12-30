@@ -28,9 +28,7 @@ pub enum LocalEndpoint {
 pub fn default_local_endpoint(state_dir: &Path) -> Result<LocalEndpoint, DaemonError> {
     #[cfg(unix)]
     {
-        Ok(LocalEndpoint::UnixSocket(
-            state_dir.join(crate::daemon::UNIX_SOCKET_FILE),
-        ))
+        Ok(LocalEndpoint::UnixSocket(state_dir.join(UNIX_SOCKET_FILE)))
     }
     #[cfg(windows)]
     {
@@ -1354,12 +1352,12 @@ mod named_pipe {
     }
 
     impl tonic::transport::server::Connected for NamedPipeIo {
-        type ConnectInfo = crate::mesh::transport::MeshConnectInfo;
+        type ConnectInfo = crate::mesh::MeshConnectInfo;
 
         fn connect_info(&self) -> Self::ConnectInfo {
-            crate::mesh::transport::MeshConnectInfo {
+            crate::mesh::MeshConnectInfo {
                 ctx: crate::mesh::ConnCtx::from_peer_transport(
-                    crate::daemon::PeerTransport::UnixSocket,
+                    crate::identity::PeerTransport::UnixSocket,
                 ),
                 remote_addr: None,
             }

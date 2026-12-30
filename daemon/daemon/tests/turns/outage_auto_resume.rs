@@ -5,32 +5,38 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use crate::common;
-use akort_daemon::clock::ManualClock;
-use akort_daemon::fixture::ids;
-use akort_daemon::harness::adapters::local_v1::{LocalOpenAiV1, LocalV1Config};
-use akort_daemon::harness::hibernation::{Hibernator, WakeOutcome};
-use akort_daemon::harness::memory::FakeSampler;
-use akort_daemon::harness::outage::{HealthBridge, Supervisor, due_set};
-use akort_daemon::harness::pool::{
-    FakeAdapter, LaunchSpec, ProbeOutcome, RuntimeAdapter, RuntimeClass, RuntimeTable, SessionKey,
-    TurnAttempt, TurnObserver, TurnOutcome,
+use akort_daemon_containment::process::ProcfsHost;
+use akort_daemon_harness::adapters::local_v1::{LocalOpenAiV1, LocalV1Config};
+use akort_daemon_harness::hibernation::{Hibernator, WakeOutcome};
+use akort_daemon_harness::memory::FakeSampler;
+use akort_daemon_harness::outage::{HealthBridge, Supervisor, due_set};
+use akort_daemon_harness::runner::PoolRunner;
+use akort_daemon_harness::settle::{FanOut, Settled, SettlementBridge, TurnLedger};
+use akort_daemon_kernel::Io;
+use akort_daemon_kernel::clock::ManualClock;
+use akort_daemon_kernel::outbox::OUTBOX_KIND_SEND;
+use akort_daemon_kernel::session::{
+    HandleState, ProviderSignal, QuotaWindowKind, RuntimeClass, SessionKey,
 };
-use akort_daemon::harness::runner::PoolRunner;
-use akort_daemon::harness::session_store::{self as store, HandleState};
-use akort_daemon::harness::settle::{FanOut, Settled, SettlementBridge, TurnLedger};
-use akort_daemon::harness::workspace::{LaunchSpecSource, WorkspaceError};
-use akort_daemon::harness::{ProviderSignal, QuotaWindowKind};
-use akort_daemon::mcp::advisories::{CallUsage, SampleSession, UsageSample};
-use akort_daemon::mission::{
-    AgentOutboxPayload, OUTBOX_KIND_SEND, OWNER_RECOVERED_COLD, OutboxRetry, send_intent_key,
-};
-use akort_daemon::process::ProcfsHost;
-use akort_daemon::routing::accounts::{SourceBinding, register_source};
-use akort_daemon::state::{
+use akort_daemon_kernel::state::{
     AccountEndpoint, ActiveAttempt, AgentHold, AgentMeta, AttemptKind, AttemptPhase, DaemonState,
     HoldReason, PendingRouteSwitch,
 };
-use akort_daemon::{AkortDaemon, Io, v1};
+use akort_daemon_kernel::usage::{CallUsage, SampleSession, UsageSample};
+use akort_daemon_mission::harness::session_store as store;
+use akort_daemon_mission::mission::{
+    AgentOutboxPayload, OWNER_RECOVERED_COLD, OutboxRetry, send_intent_key,
+};
+use akort_daemon_routing::routing::accounts::{SourceBinding, register_source};
+use akort_daemon_runtime::bound;
+use akort_daemon_runtime::daemon::AkortDaemon;
+use akort_daemon_runtime::fixture::ids;
+use akort_daemon_workspace::harness::workspace::{LaunchSpecSource, WorkspaceError};
+use akort_proto::v1;
+use akort_providers::pool::{
+    FakeAdapter, LaunchSpec, ProbeOutcome, RuntimeAdapter, TurnAttempt, TurnObserver, TurnOutcome,
+};
+use akort_providers::registry::RuntimeTable;
 use axum::Router;
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -184,7 +190,7 @@ impl TurnObserver for Settled1 {
     fn on_command<'a>(
         &'a self,
         _: &'a str,
-        _: akort_daemon::mcp::advisories::CommandSample,
+        _: akort_daemon_kernel::usage::CommandSample,
     ) -> Io<'a, ()> {
         Box::pin(async {})
     }
@@ -325,7 +331,7 @@ impl Rig {
             .expect("resume")
     }
 
-    fn due(&self, account: &str) -> Option<akort_daemon::harness::outage::DueAccount> {
+    fn due(&self, account: &str) -> Option<akort_daemon_harness::outage::DueAccount> {
         let now = self.daemon.now().timestamp_millis();
         self.daemon
             .read(|s| due_set(s, now))
@@ -344,7 +350,7 @@ impl Rig {
     }
 }
 
-fn seed_running(tx: &mut akort_daemon::storage::Tx, n: usize) {
+fn seed_running(tx: &mut akort_daemon_kernel::storage::Tx, n: usize) {
     let agent = agent_id(n);
     let attempt = attempt_of(&agent);
     tx.put(v1::Agent {
@@ -743,7 +749,7 @@ async fn settle_failed_hold_owner_resume() {
     let usage_rows = |daemon: &Arc<AkortDaemon>| {
         let daemon = daemon.clone();
         async move {
-            store::write(&daemon, |tx| {
+            bound::harness::write(&daemon, |tx| {
                 Ok(tx
                     .sql
                     .query_row("SELECT COUNT(*) FROM usage_calls", [], |row| {
@@ -874,7 +880,7 @@ async fn held_rig(label: &str, class: RuntimeClass) -> HeldRig {
         provider_key: HARNESS.into(),
         account_key: ACCOUNT.into(),
     };
-    let turn = store::write(&daemon, move |tx| Ok(store::turn_fence(tx, &agent)))
+    let turn = bound::harness::write(&daemon, move |tx| Ok(store::turn_fence(tx, &agent)))
         .await
         .unwrap();
     let launched = hibernator.launch_fresh(&key, turn).await.expect("launch");
@@ -896,7 +902,7 @@ async fn held_rig(label: &str, class: RuntimeClass) -> HeldRig {
 impl HeldRig {
     async fn hold_session(&self) {
         let key = self.key.clone();
-        store::write(&self.daemon, move |tx| {
+        bound::harness::write(&self.daemon, move |tx| {
             let handle = store::load(tx.sql, &key)?.expect("session");
             store::hold_for_recovery(tx, &key, handle.fence())?;
             Ok(())
@@ -908,7 +914,7 @@ impl HeldRig {
     /// The agent's turn may still run on the held session, so its exit and effects cannot be proven.
     async fn open_attempt_on_session(&self) {
         let (key, agent) = (self.key.clone(), agent_id(0));
-        store::write(&self.daemon, move |tx| {
+        bound::harness::write(&self.daemon, move |tx| {
             let handle = store::load(tx.sql, &key)?.expect("session");
             let attempt = attempt_of(&agent);
             tx.internal()
@@ -920,7 +926,7 @@ impl HeldRig {
                 turn_id: attempt.turn_id,
                 turn_generation: 1,
                 kind: AttemptKind::Send,
-                key: akort_daemon::state::AttemptKey {
+                key: akort_daemon_kernel::state::AttemptKey {
                     harness_key: key.harness_key.clone(),
                     provider_key: key.provider_key.clone(),
                     account_key: key.account_key.clone(),
@@ -941,13 +947,13 @@ impl HeldRig {
     /// Stamps the open attempt as reserved on the in-process runtime by this very daemon process.
     async fn stamp_attempt_in_this_process(&self) {
         let agent = agent_id(0);
-        let instance = akort_daemon::daemon::DaemonInstance::current()
+        let instance = akort_daemon_containment::daemon::instance::DaemonInstance::current()
             .expect("procfs identity")
             .encode();
-        store::write(&self.daemon, move |tx| {
+        bound::harness::write(&self.daemon, move |tx| {
             let meta = tx.internal().agents.get_mut(&agent).expect("meta");
             let open = meta.active_attempt.clone().expect("open attempt");
-            meta.attempt_daemon = Some(akort_daemon::state::AttemptDaemon {
+            meta.attempt_daemon = Some(akort_daemon_kernel::state::AttemptDaemon {
                 intent_key: open.intent_key,
                 turn_id: open.turn_id,
                 turn_generation: open.turn_generation,
@@ -997,7 +1003,7 @@ impl HeldRig {
 
     async fn session_state(&self) -> HandleState {
         let key = self.key.clone();
-        store::write(&self.daemon, move |tx| {
+        bound::harness::write(&self.daemon, move |tx| {
             Ok(store::load(tx.sql, &key)?.expect("session").state)
         })
         .await
@@ -1006,7 +1012,7 @@ impl HeldRig {
 
     async fn outbox_state(&self, intent_key: &str) -> String {
         let key = intent_key.to_owned();
-        store::write(&self.daemon, move |tx| {
+        bound::harness::write(&self.daemon, move |tx| {
             Ok(tx
                 .sql
                 .query_row(
@@ -1041,7 +1047,7 @@ impl HeldRig {
                     batch_id: common::rid(),
                     purpose: Some(v1::StagePurpose::MessageBody as i32),
                     ordinal: 0,
-                    digest: akort_daemon::staging::digest(text.as_bytes()),
+                    digest: akort_daemon_kernel::staging::digest(text.as_bytes()),
                     chunk: text.as_bytes().to_vec(),
                     final_chunk: true,
                 },
@@ -1063,7 +1069,7 @@ impl HeldRig {
             .await
             .expect("send");
         assert_accepted(&receipt);
-        store::write(&self.daemon, |tx| {
+        bound::harness::write(&self.daemon, |tx| {
             Ok(tx
                 .sql
                 .query_row(
@@ -1079,8 +1085,8 @@ impl HeldRig {
 
     /// The held session instances the Owner's requests still cover, as the worker samples them.
     async fn requested_sessions(&self) -> Vec<(SessionKey, u64)> {
-        store::write(&self.daemon, |tx| {
-            akort_daemon::mission::owner_recovery_sessions(tx, &agent_id(0))
+        bound::harness::write(&self.daemon, |tx| {
+            akort_daemon_mission::mission::owner_recovery_sessions(tx, &agent_id(0))
                 .map_err(|rejection| store::StoreError::Corrupt(format!("{rejection:?}")))
         })
         .await
@@ -1098,7 +1104,7 @@ impl HeldRig {
 
     async fn session_hold_id(&self) -> Option<u64> {
         let key = self.key.clone();
-        store::write(&self.daemon, move |tx| Ok(store::session_hold_id(tx, &key)))
+        bound::harness::write(&self.daemon, move |tx| Ok(store::session_hold_id(tx, &key)))
             .await
             .unwrap()
     }
@@ -1133,7 +1139,7 @@ impl HeldRig {
     }
 
     async fn set_health(&self, health: v1::AccountHealth) {
-        store::write(&self.daemon, move |tx| {
+        bound::harness::write(&self.daemon, move |tx| {
             let mut account = tx.get::<v1::Account>(ACCOUNT).cloned().expect("account");
             account.health = Some(health as i32);
             tx.put(account);
@@ -1181,7 +1187,7 @@ async fn enqueue_send(
     .unwrap();
     let intent_key = send_intent_key(agent, "", "", command);
     let (stored, agent) = (intent_key.clone(), agent.to_owned());
-    store::write(daemon, move |tx| {
+    bound::harness::write(daemon, move |tx| {
         payload["origin"] = serde_json::to_value(store::turn_fence(tx, &agent)).unwrap();
         tx.enqueue(
             stored,
@@ -1276,7 +1282,7 @@ async fn owner_recovery_terminates_an_in_process_session_through_its_adapter() {
         rig.adapter
             .calls()
             .iter()
-            .any(|call| matches!(call, akort_daemon::harness::pool::FakeCall::Terminate(_)))
+            .any(|call| matches!(call, akort_providers::pool::FakeCall::Terminate(_)))
     );
     assert_eq!(rig.cold_recovery_markers(), 1);
 }
@@ -1308,7 +1314,7 @@ async fn owner_recovery_settles_a_same_process_in_process_attempt() {
 async fn owner_resume_refuses_a_held_session_without_a_hold_id() {
     let rig = held_rig("oa-hold-without-id", RuntimeClass::InProcess).await;
     rig.hold_session().await;
-    store::write(&rig.daemon, |tx| {
+    bound::harness::write(&rig.daemon, |tx| {
         let meta = tx.internal().agents.get_mut(&agent_id(0)).expect("meta");
         meta.session_holds.clear();
         Ok(())
@@ -1339,9 +1345,10 @@ async fn owner_recovery_resolves_an_unreadable_cancel_by_attempt_identity() {
     rig.open_attempt_on_session().await;
     rig.stop().await;
     rig.hold_session().await;
-    let cancel = akort_daemon::mission::cancel_intent_key(&attempt_of(&agent_id(0)).intent_key);
+    let cancel =
+        akort_daemon_mission::mission::cancel_intent_key(&attempt_of(&agent_id(0)).intent_key);
     let text_key = cancel.clone();
-    store::write(&rig.daemon, move |tx| {
+    bound::harness::write(&rig.daemon, move |tx| {
         tx.sql
             .execute(
                 "UPDATE outbox SET payload = CAST(payload AS TEXT) WHERE intent_key = ?1",
@@ -1481,7 +1488,7 @@ async fn drop_hold_restore_auto_resume() {
         account_key: ACCOUNT.into(),
     };
     let fence_agent = agent.clone();
-    let turn = store::write(&daemon, move |tx| Ok(store::turn_fence(tx, &fence_agent)))
+    let turn = bound::harness::write(&daemon, move |tx| Ok(store::turn_fence(tx, &fence_agent)))
         .await
         .unwrap();
     hibernator.launch_fresh(&key, turn).await.expect("launch");
@@ -1491,7 +1498,7 @@ async fn drop_hold_restore_auto_resume() {
     let outbox_state = |intent_key: String| {
         let daemon = daemon.clone();
         async move {
-            store::write(&daemon, move |tx| {
+            bound::harness::write(&daemon, move |tx| {
                 Ok(tx
                     .sql
                     .query_row(
@@ -1564,7 +1571,10 @@ async fn drop_hold_restore_auto_resume() {
 }
 
 /// `target`'s command meta as the authenticated delegated caller `actor` sends it.
-fn agent_meta(actor: &akort_daemon::Actor, target: v1::Target) -> Option<v1::CommandMeta> {
+fn agent_meta(
+    actor: &akort_daemon_kernel::identity::Actor,
+    target: v1::Target,
+) -> Option<v1::CommandMeta> {
     let mut meta = meta(target, 0);
     if let Some(meta) = meta.as_mut() {
         meta.device_id = actor.device.clone();
@@ -1573,12 +1583,12 @@ fn agent_meta(actor: &akort_daemon::Actor, target: v1::Target) -> Option<v1::Com
 }
 
 /// The lead as an authenticated delegated caller, holding a real bearer for its own pin.
-async fn lead(daemon: &Arc<AkortDaemon>) -> akort_daemon::Actor {
-    let minted = akort_daemon::mcp::McpTokenAuthority::new()
+async fn lead(daemon: &Arc<AkortDaemon>) -> akort_daemon_kernel::identity::Actor {
+    let minted = akort_daemon_mcp::mcp::McpTokenAuthority::new()
         .expect("authority")
         .mint_agent_token(
             daemon,
-            akort_daemon::mcp::MintTokenSpec {
+            akort_daemon_mcp::mcp::MintTokenSpec {
                 agent_id: LEAD.into(),
                 role_key: "lead".into(),
                 mission_id: MISSION.into(),
@@ -1588,7 +1598,7 @@ async fn lead(daemon: &Arc<AkortDaemon>) -> akort_daemon::Actor {
         )
         .await
         .expect("mint");
-    akort_daemon::Actor::agent(minted.token_id, LEAD, "lead", MISSION, 1, 1)
+    akort_daemon_kernel::identity::Actor::agent(minted.token_id, LEAD, "lead", MISSION, 1, 1)
 }
 
 #[tokio::test]
@@ -1662,14 +1672,14 @@ async fn a_later_hold_with_the_same_generations_never_reuses_an_old_request() {
     );
     let before = {
         let key = rig.key.clone();
-        store::write(&rig.daemon, move |tx| {
+        bound::harness::write(&rig.daemon, move |tx| {
             Ok(store::load(tx.sql, &key)?.expect("row"))
         })
         .await
         .unwrap()
     };
     // Back to warm keeping both generations, then held again before any pass ran.
-    store::write(&rig.daemon, |tx| {
+    bound::harness::write(&rig.daemon, |tx| {
         tx.sql
             .execute(
                 "UPDATE session_handles SET state = 'warm' WHERE agent_id = ?1",
@@ -1687,7 +1697,7 @@ async fn a_later_hold_with_the_same_generations_never_reuses_an_old_request() {
         .expect("the new hold took an id");
     let after = {
         let key = rig.key.clone();
-        store::write(&rig.daemon, move |tx| {
+        bound::harness::write(&rig.daemon, move |tx| {
             Ok(store::load(tx.sql, &key)?.expect("row"))
         })
         .await
@@ -1765,7 +1775,7 @@ async fn owner_resume_wakes_a_parked_worker() {
         .await
         .expect("the Owner's resume drains the parked worker");
     assert_ne!(rig.session_state().await, HandleState::RecoveryHold);
-    let sends = store::write(&rig.daemon, |tx| {
+    let sends = bound::harness::write(&rig.daemon, |tx| {
         Ok(tx
             .sql
             .query_row(
@@ -1788,7 +1798,7 @@ async fn owner_resume_wakes_a_parked_worker() {
 /// The origin envelope a pending Send carries.
 async fn send_origin(daemon: &Arc<AkortDaemon>, intent_key: &str) -> (u64, u64, u64) {
     let key = intent_key.to_owned();
-    store::write(daemon, move |tx| {
+    bound::harness::write(daemon, move |tx| {
         let payload: Vec<u8> = tx
             .sql
             .query_row(
@@ -1910,7 +1920,7 @@ async fn an_ordinary_repin_keeps_the_stale_fence() {
     let rig = held_rig("oa-ordinary-repin", RuntimeClass::InProcess).await;
     let queued = rig.send("minted on the first pin").await;
     let (_, minted_on, _) = send_origin(&rig.daemon, &queued).await;
-    store::write(&rig.daemon, |tx| {
+    bound::harness::write(&rig.daemon, |tx| {
         tx.put(v1::Account {
             r#ref: Some(tx.make_ref("accounts", "acct-oa-2", 1)),
             harness_key: HARNESS.into(),
@@ -2077,7 +2087,7 @@ async fn awaiting_repin_route_change_writes_handoff_packet_and_gates_model_switc
     assert!(rig.agent_meta().awaiting_repin);
     assert_eq!(rig.outbox_state(&queued).await, "pending");
 
-    store::write(&rig.daemon, |tx| {
+    bound::harness::write(&rig.daemon, |tx| {
         tx.put(v1::Account {
             r#ref: Some(tx.make_ref("accounts", "acct-oa-2", 1)),
             harness_key: HARNESS.into(),
@@ -2135,7 +2145,7 @@ async fn awaiting_repin_route_change_writes_handoff_packet_and_gates_model_switc
         "hibernation:{}:{HARNESS}:{HARNESS}:acct-oa-2:pin{pin}",
         agent_id(0)
     );
-    let packet_exists: bool = store::write(&rig.daemon, move |tx| {
+    let packet_exists: bool = bound::harness::write(&rig.daemon, move |tx| {
         Ok(tx
             .sql
             .query_row(
@@ -2157,13 +2167,14 @@ async fn awaiting_repin_route_change_writes_handoff_packet_and_gates_model_switc
 /// non-execution survives a restart; a runner with no memory of the attempt never closes it as unknown.
 #[tokio::test]
 async fn a_late_hold_at_reservation_requeues_the_claim_durably() {
-    use akort_daemon::harness::session_store::{
-        DispatchBlock, DispatchCheck, OutboxClaim, check_dispatch, launch_of, reserve_delivery,
+    use akort_daemon_kernel::session::DispatchBlock;
+    use akort_daemon_mission::harness::session_store::{
+        DispatchCheck, OutboxClaim, check_dispatch, launch_of, reserve_delivery,
     };
     let rig = held_rig("oa-late-hold", RuntimeClass::InProcess).await;
     let queued = rig.send("claimed before the hold").await;
     let (key, intent) = (rig.key.clone(), queued.clone());
-    let refused = store::write(&rig.daemon, move |tx| {
+    let refused = bound::harness::write(&rig.daemon, move |tx| {
         let agent = agent_id(0);
         tx.sql
             .execute(
@@ -2190,7 +2201,7 @@ async fn a_late_hold_at_reservation_requeues_the_claim_durably() {
             turn_id: "turn-late".into(),
             turn_generation: auth.turn_gen,
             kind: AttemptKind::Send,
-            key: akort_daemon::state::AttemptKey {
+            key: akort_daemon_kernel::state::AttemptKey {
                 harness_key: key.harness_key.clone(),
                 provider_key: key.provider_key.clone(),
                 account_key: key.account_key.clone(),
@@ -2242,13 +2253,13 @@ async fn a_late_hold_at_reservation_requeues_the_claim_durably() {
 /// intact; boot never takes the generic release for it, and the Owner's pass commits it cold exactly once.
 #[tokio::test]
 async fn a_crash_after_owner_teardown_completes_the_cold_commit_once_after_reboot() {
-    use akort_daemon::harness::hibernation::Reconciled;
+    use akort_daemon_harness::hibernation::Reconciled;
     let rig = held_rig("oa-crash-after-teardown", RuntimeClass::InProcess).await;
     rig.hold_session().await;
     rig.resume().await;
     assert_eq!(rig.owner_requests(), 1);
     let key = rig.key.clone();
-    let launch = store::write(&rig.daemon, move |tx| {
+    let launch = bound::harness::write(&rig.daemon, move |tx| {
         let handle = store::load(tx.sql, &key)?.expect("held session");
         Ok(store::launch_of(&handle, None))
     })
@@ -2270,7 +2281,7 @@ async fn a_crash_after_owner_teardown_completes_the_cold_commit_once_after_reboo
     assert_eq!(rig.owner_requests(), 0, "consumed by its cold commit");
     assert_eq!(rig.cold_recovery_markers(), 1, "the discard is reported");
     let key = rig.key.clone();
-    let native = store::write(&rig.daemon, move |tx| {
+    let native = bound::harness::write(&rig.daemon, move |tx| {
         Ok(store::load(tx.sql, &key)?.expect("row").checkpoint().native)
     })
     .await
@@ -2433,14 +2444,14 @@ async fn stop_then_owner_resume_of_a_settle_failed_hold_settles_the_turn() {
 /// requeue) is proven unexecuted from disk: a fresh runner requeues it instead of closing it as unknown.
 #[tokio::test]
 async fn a_claim_refused_before_its_reservation_survives_a_restart_as_not_executed() {
-    use akort_daemon::harness::session_store::{
+    use akort_daemon_mission::harness::session_store::{
         DispatchCheck, OutboxClaim, check_dispatch, launch_of, reserve_delivery,
     };
     let rig = held_rig("oa-early-refusal", RuntimeClass::InProcess).await;
     let refused = rig.send("refused before reservation").await;
     let reserved = enqueue_send(&rig.daemon, &agent_id(0), "reserved", 1).await;
     let (key, early, late) = (rig.key.clone(), refused.clone(), reserved.clone());
-    store::write(&rig.daemon, move |tx| {
+    bound::harness::write(&rig.daemon, move |tx| {
         for intent in [&early, &late] {
             mint_claim(tx, intent, true);
         }
@@ -2453,7 +2464,7 @@ async fn a_claim_refused_before_its_reservation_survives_a_restart_as_not_execut
             turn_id: "turn-reserved".into(),
             turn_generation: auth.turn_gen,
             kind: AttemptKind::Send,
-            key: akort_daemon::state::AttemptKey {
+            key: akort_daemon_kernel::state::AttemptKey {
                 harness_key: key.harness_key.clone(),
                 provider_key: key.provider_key.clone(),
                 account_key: key.account_key.clone(),
@@ -2530,7 +2541,7 @@ async fn a_claim_refused_before_its_reservation_survives_a_restart_as_not_execut
 
 /// Claims `intent_key` at generation 1 as the drain would; `marked` adds the pre-reservation marker a current claim
 /// carries; without it nothing proves the claim never ran.
-fn mint_claim(tx: &mut akort_daemon::storage::Tx, intent_key: &str, marked: bool) {
+fn mint_claim(tx: &mut akort_daemon_kernel::storage::Tx, intent_key: &str, marked: bool) {
     let payload = match marked {
         true => "CAST(json_set(CAST(payload AS TEXT), '$.pre_reservation_claim', 1) AS BLOB)",
         false => "payload",
@@ -2549,8 +2560,8 @@ fn mint_claim(tx: &mut akort_daemon::storage::Tx, intent_key: &str, marked: bool
 async fn reconcile_unrecorded(
     rig: &HeldRig,
     intent_key: &str,
-) -> akort_daemon::mission::ReconcileOutcome {
-    use akort_daemon::mission::AgentRunner;
+) -> akort_daemon_mission::mission::ReconcileOutcome {
+    use akort_daemon_mission::mission::AgentRunner;
     let registry = RuntimeTable::empty().with(rig.adapter.clone() as Arc<dyn RuntimeAdapter>);
     let fresh = PoolRunner::new(
         rig.daemon.clone(),
@@ -2565,8 +2576,8 @@ async fn reconcile_unrecorded(
 /// whether or not its claim carries the pre-reservation marker.
 #[tokio::test]
 async fn a_send_with_a_durable_reserved_attempt_is_never_retried() {
-    use akort_daemon::harness::pool::TurnRequest;
-    use akort_daemon::mission::ReconcileOutcome;
+    use akort_daemon_mission::mission::ReconcileOutcome;
+    use akort_providers::pool::TurnRequest;
 
     for marked in [false, true] {
         let rig = held_rig(
@@ -2577,7 +2588,7 @@ async fn a_send_with_a_durable_reserved_attempt_is_never_retried() {
         let queued = rig.send("accepted before the daemon rebooted").await;
         rig.open_attempt_on_session().await;
         let (key, intent_key) = (rig.key.clone(), queued.clone());
-        let (launch, turn) = store::write(&rig.daemon, move |tx| {
+        let (launch, turn) = bound::harness::write(&rig.daemon, move |tx| {
             let handle = store::load(tx.sql, &key)?.expect("warm session");
             let launch = store::launch_of(&handle, None);
             mint_claim(tx, &intent_key, marked);
@@ -2629,7 +2640,7 @@ async fn a_drained_send_claim_carries_its_pre_reservation_marker() {
     let queued = rig.send("delivered once").await;
     rig.drain_gated().await;
     assert_eq!(rig.adapter.delivered_turns().len(), 1);
-    let (payload, generation): (Vec<u8>, i64) = store::write(&rig.daemon, move |tx| {
+    let (payload, generation): (Vec<u8>, i64) = bound::harness::write(&rig.daemon, move |tx| {
         Ok(tx
             .sql
             .query_row(
@@ -2652,7 +2663,7 @@ async fn a_drained_send_claim_carries_its_pre_reservation_marker() {
 /// retried; a claim without the marker stays uncertain.
 #[tokio::test]
 async fn only_a_marked_unreserved_claim_is_not_executed() {
-    use akort_daemon::mission::ReconcileOutcome;
+    use akort_daemon_mission::mission::ReconcileOutcome;
 
     for marked in [true, false] {
         let rig = held_rig(
@@ -2662,7 +2673,7 @@ async fn only_a_marked_unreserved_claim_is_not_executed() {
         .await;
         let queued = rig.send("claimed and never reserved").await;
         let intent_key = queued.clone();
-        store::write(&rig.daemon, move |tx| {
+        bound::harness::write(&rig.daemon, move |tx| {
             mint_claim(tx, &intent_key, marked);
             Ok(())
         })

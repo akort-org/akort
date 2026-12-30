@@ -270,7 +270,7 @@ pub fn escape_string(value: &str) -> String {
     out
 }
 
-/// Fields of `akort_daemon::updater::control::DesktopHandoffRecord`; unknown keys are ignored like serde does.
+/// Fields of `akort_daemon_updater::updater::control::DesktopHandoffRecord`; unknown keys are ignored like serde does.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DesktopHandoffRecord {
     pub schema_version: u32,

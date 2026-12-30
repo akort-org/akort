@@ -6,9 +6,13 @@ mod unix {
     use std::path::{Path, PathBuf};
     use std::sync::{Arc, OnceLock};
 
-    use akort_daemon::fixture::ids;
-    use akort_daemon::server::CREDENTIAL_HEADER;
-    use akort_daemon::{AkortDaemon, DaemonConfig, DaemonError, authz, ipc, v1};
+    use akort_daemon_authz::authz;
+    use akort_daemon_kernel::error::DaemonError;
+    use akort_daemon_kernel::ipc;
+    use akort_daemon_runtime::daemon::{AkortDaemon, DaemonConfig};
+    use akort_daemon_runtime::fixture::ids;
+    use akort_daemon_runtime::server::CREDENTIAL_HEADER;
+    use akort_proto::v1;
     use hyper_util::rt::TokioIo;
     use serde_json::{Value, json};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -48,7 +52,7 @@ mod unix {
         socket: PathBuf,
         stop: Option<oneshot::Sender<()>>,
         server: Option<JoinHandle<Result<(), DaemonError>>>,
-        executor: Option<akort_daemon::browser::BrowserExecutorGuard>,
+        executor: Option<akort_daemon_runtime::browser::BrowserExecutorGuard>,
         dir: ShortDir,
     }
 
@@ -62,11 +66,11 @@ mod unix {
     /// Test page executor: echoes the cleared call and replays argument-supplied network entries.
     struct EchoPage;
 
-    impl akort_daemon::browser::BrowserToolExecutor for EchoPage {
+    impl akort_daemon_runtime::browser::BrowserToolExecutor for EchoPage {
         fn execute(
             &self,
-            call: akort_daemon::browser::BrowserToolCall,
-        ) -> akort_daemon::browser::BrowserToolFuture {
+            call: akort_daemon_runtime::browser::BrowserToolCall,
+        ) -> akort_daemon_runtime::browser::BrowserToolFuture {
             let result = match call.tool {
                 v1::BrowserTool::ReadNetworkRequests => {
                     json!({ "requests": call.arguments.get("requests").cloned().unwrap_or(json!([])) })
@@ -84,7 +88,7 @@ mod unix {
     impl Rig {
         async fn start() -> Self {
             let mut rig = Self::without_executor().await;
-            rig.executor = Some(akort_daemon::browser::register_browser_executor(
+            rig.executor = Some(akort_daemon_runtime::browser::register_browser_executor(
                 &rig.daemon,
                 Arc::new(EchoPage),
             ));
@@ -99,18 +103,20 @@ mod unix {
                     .with_atlas_seed(),
             )
             .expect("open daemon");
-            let socket = dir.0.join(akort_daemon::daemon::UNIX_SOCKET_FILE);
-            let listener = akort_daemon::server::bind_uds(&socket)
+            let socket = dir.0.join(akort_daemon_kernel::ipc::UNIX_SOCKET_FILE);
+            let listener = akort_daemon_kernel::ipc::bind_uds(&socket)
                 .await
                 .expect("bind uds");
             let (stop, stopped) = oneshot::channel::<()>();
-            let server = tokio::spawn(akort_daemon::server::serve_unix_listener_with_shutdown(
-                listener,
-                daemon.clone(),
-                async move {
-                    let _ = stopped.await;
-                },
-            ));
+            let server = tokio::spawn(
+                akort_daemon_runtime::server::serve_unix_listener_with_shutdown(
+                    listener,
+                    daemon.clone(),
+                    async move {
+                        let _ = stopped.await;
+                    },
+                ),
+            );
             let uds = uds_channel(&socket).await;
             Self {
                 daemon,
@@ -177,11 +183,11 @@ mod unix {
                 .await
                 .expect("host")
                 .expect("agent setup");
-            let minted = akort_daemon::mcp::McpTokenAuthority::new()
+            let minted = akort_daemon_mcp::mcp::McpTokenAuthority::new()
                 .expect("authority")
                 .mint_agent_token(
                     &self.daemon,
-                    akort_daemon::mcp::MintTokenSpec {
+                    akort_daemon_mcp::mcp::MintTokenSpec {
                         agent_id: agent_id.into(),
                         role_key: role.into(),
                         mission_id: ids::MISSION_LIVE.into(),
@@ -222,7 +228,7 @@ mod unix {
             let receipt = self.bind(by, binding.clone()).await.expect("BindTab");
             assert_eq!(phase(&receipt), v1::ReceiptPhase::Completed, "{receipt:?}");
             let result = receipt.result.expect("binding ref");
-            assert_eq!(result.kind, akort_daemon::browser::BINDING_REF_KIND);
+            assert_eq!(result.kind, akort_daemon_runtime::browser::BINDING_REF_KIND);
             v1::BrowserTabBinding {
                 r#ref: Some(result),
                 ..binding.clone()
@@ -312,8 +318,11 @@ mod unix {
                     );
                     if let Some(actor) = &bridge.actor {
                         for (header, value) in [
-                            (akort_daemon::server::ACTOR_HEADER, actor.as_str()),
-                            (akort_daemon::server::DEVICE_HEADER, bridge.device.as_str()),
+                            (akort_daemon_runtime::server::ACTOR_HEADER, actor.as_str()),
+                            (
+                                akort_daemon_runtime::server::DEVICE_HEADER,
+                                bridge.device.as_str(),
+                            ),
                         ] {
                             request.metadata_mut().insert(
                                 header,
@@ -352,7 +361,7 @@ mod unix {
         fn agent_state(&self, agent_id: &str) -> Option<v1::AgentState> {
             self.daemon.read(|s| {
                 s.get::<v1::Agent>(agent_id)
-                    .and_then(akort_daemon::state::agent_state)
+                    .and_then(akort_daemon_kernel::state::agent_state)
             })
         }
 
@@ -1073,14 +1082,14 @@ mod unix {
         ] {
             assert_eq!(
                 entry["request_headers"][name],
-                akort_daemon::browser::REDACTED_VALUE,
+                akort_daemon_runtime::browser::REDACTED_VALUE,
                 "{name}"
             );
         }
         assert_eq!(entry["request_headers"]["Accept"], "application/json");
         assert_eq!(
             entry["response_headers"]["Set-Cookie"],
-            akort_daemon::browser::REDACTED_VALUE
+            akort_daemon_runtime::browser::REDACTED_VALUE
         );
         assert_eq!(
             entry["response_headers"]["Content-Type"],
@@ -1271,7 +1280,7 @@ mod unix {
         assert_eq!(rig.approval_column(&binding_id), "not_required");
         tokio::time::timeout(
             std::time::Duration::from_secs(60),
-            akort_daemon::browser::bridge_session_connected(&rig.daemon, "default"),
+            akort_daemon_runtime::browser::bridge_session_connected(&rig.daemon, "default"),
         )
         .await
         .expect("host dials the bridge hub");
@@ -1296,7 +1305,7 @@ mod unix {
 
         let wire = v1::BrowserTabBinding {
             r#ref: Some(v1::Ref {
-                kind: akort_daemon::browser::BINDING_REF_KIND.into(),
+                kind: akort_daemon_runtime::browser::BINDING_REF_KIND.into(),
                 id: binding_id.clone(),
                 ..Default::default()
             }),
@@ -1346,16 +1355,16 @@ mod unix {
         );
         assert_eq!(
             entry["request_headers"]["Authorization"],
-            akort_daemon::browser::REDACTED_VALUE
+            akort_daemon_runtime::browser::REDACTED_VALUE
         );
         assert_eq!(
             entry["request_headers"]["Cookie"],
-            akort_daemon::browser::REDACTED_VALUE
+            akort_daemon_runtime::browser::REDACTED_VALUE
         );
         assert_eq!(entry["request_headers"]["Accept"], "text/html");
         assert_eq!(
             entry["response_headers"][0]["value"],
-            akort_daemon::browser::REDACTED_VALUE
+            akort_daemon_runtime::browser::REDACTED_VALUE
         );
         let text = result.to_string();
         for secret in [
@@ -1377,9 +1386,9 @@ mod unix {
                 .expect("binding")
                 .remove("external_origin_approval");
             tokio::spawn(async move {
-                akort_daemon::mcp::dispatch_builtin_tool(
+                akort_daemon_mcp::mcp::dispatch_builtin_tool(
                     &daemon,
-                    &akort_daemon::daemon::Actor::owner(),
+                    &akort_daemon_kernel::identity::Actor::owner(),
                     "akort.browser",
                     json!({ "tool": "get_page_text", "call_id": "mcp-text", "binding": mcp_binding, "arguments": {} }),
                 )
@@ -1459,7 +1468,7 @@ mod unix {
         assert_eq!(error_code(&response), "tool_unavailable");
         assert!(
             rig.state_dir()
-                .join(akort_daemon::browser::BRIDGE_SOCKET_FILE)
+                .join(akort_daemon_runtime::browser::BRIDGE_SOCKET_FILE)
                 .exists(),
             "the bridge hub listens on the private local socket"
         );
@@ -1863,7 +1872,7 @@ mod unix {
     async fn oversized_bindings_are_refused_at_admission() {
         let rig = Rig::start().await;
         let oversized = v1::BrowserTabBinding {
-            document_id: "d".repeat(akort_daemon::browser::MAX_TAB_BINDING_ROW_BYTES),
+            document_id: "d".repeat(akort_daemon_runtime::browser::MAX_TAB_BINDING_ROW_BYTES),
             ..binding(ids::AGENT_MAP_VIEW, "default", "tab-1")
         };
         match rig.bind(None, oversized).await {
@@ -1963,7 +1972,7 @@ mod unix {
             assert_eq!(hello["daemon_connected"], true, "{hello}");
             tokio::time::timeout(
                 std::time::Duration::from_secs(60),
-                akort_daemon::browser::bridge_session_connected(&self.daemon, profile_id),
+                akort_daemon_runtime::browser::bridge_session_connected(&self.daemon, profile_id),
             )
             .await
             .expect("host dials the bridge hub");

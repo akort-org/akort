@@ -7,18 +7,22 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use akort_daemon::authz::CanonicalRole;
-use akort_daemon::docs;
-use akort_daemon::fixture::ids;
-use akort_daemon::harness::pool::claude_disallowed_tools_arg;
-use akort_daemon::mcp::{
+use akort_daemon_authz::authz::CanonicalRole;
+use akort_daemon_harness::adapters::claude::claude_disallowed_tools_arg;
+use akort_daemon_kernel::Io;
+use akort_daemon_kernel::state::{
+    AgentMeta, NodeDesignAdoption, NodeMeta, ResourceMeta, ReviewBinding,
+};
+use akort_daemon_kernel::storage::Tx;
+use akort_daemon_mcp::mcp::{
     ExternalMcpPool, McpGateway, McpTokenAuthority, MintTokenSpec, serve_mcp_tcp_with_shutdown,
 };
-use akort_daemon::mission::control::STAGE_CHECK_UNMET;
-use akort_daemon::plan_engine::scope;
-use akort_daemon::state::{AgentMeta, NodeDesignAdoption, NodeMeta, ResourceMeta, ReviewBinding};
-use akort_daemon::storage::Tx;
-use akort_daemon::{AkortDaemon, Io, v1};
+use akort_daemon_mission::mission::control::STAGE_CHECK_UNMET;
+use akort_daemon_plan_engine::plan_engine::scope;
+use akort_daemon_runtime::daemon::AkortDaemon;
+use akort_daemon_runtime::fixture::ids;
+use akort_daemon_workspace::docs;
+use akort_proto::v1;
 use axum::extract::{Request, State};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
@@ -363,8 +367,8 @@ fn evals_route() -> v1::RouteTarget {
     }
 }
 
-fn put_pin(tx: &mut Tx<'_>, agent_id: &str) -> Result<u64, akort_daemon::error::Rejection> {
-    let pin_generation = akort_daemon::mcp::auth::next_pin_generation(tx, agent_id, 1)?;
+fn put_pin(tx: &mut Tx<'_>, agent_id: &str) -> Result<u64, akort_daemon_kernel::error::Rejection> {
+    let pin_generation = akort_daemon_authz::agent_tokens::next_pin_generation(tx, agent_id, 1)?;
     let pin_ref = tx.make_ref("pins", agent_id, pin_generation);
     tx.put(v1::Pin {
         r#ref: Some(pin_ref.clone()),
@@ -407,7 +411,7 @@ fn seed_lead_scope(
     agent_id: &str,
     bind_lane: bool,
     with_open_criterion: bool,
-) -> Result<(), akort_daemon::error::Rejection> {
+) -> Result<(), akort_daemon_kernel::error::Rejection> {
     let target = v1::Target {
         environment_id: ids::ENV_LOCAL.to_owned(),
         mission_id: Some(ids::MISSION_LIVE.to_owned()),
@@ -454,7 +458,7 @@ fn seed_lead_scope(
 fn seed_project_docs(
     tx: &mut Tx<'_>,
     repo_root: &Path,
-) -> Result<(), akort_daemon::error::Rejection> {
+) -> Result<(), akort_daemon_kernel::error::Rejection> {
     let meta = Some(v1::CommandMeta {
         target: Some(v1::Target {
             project_id: Some(ids::PROJECT_ATLAS.to_owned()),
@@ -703,7 +707,7 @@ pub struct CaseServer {
     recorder: Arc<Recorder>,
     stop_gateway: oneshot::Sender<()>,
     stop_proxy: oneshot::Sender<()>,
-    gateway: JoinHandle<Result<(), akort_daemon::DaemonError>>,
+    gateway: JoinHandle<Result<(), akort_daemon_kernel::error::DaemonError>>,
     proxy: JoinHandle<std::io::Result<()>>,
 }
 

@@ -8,14 +8,16 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use akort_daemon::containment::ContainmentPolicy;
-use akort_daemon::daemon::Actor;
-use akort_daemon::harness::workspace::WorkspaceResolver;
-use akort_daemon::mcp::pool::{
-    ExternalMcpPool, ExternalMcpServerConfig, ExternalMcpTransport, ExternalPoolConfig, PoolKey,
-    prepare_contained_stdio_launch,
+use akort_daemon_authz::mcp_config::{
+    ConfigValue, ExternalMcpServerConfig, ExternalMcpTransport, PoolKey,
 };
-use akort_daemon::mcp::{ConfigValue, McpError};
+use akort_daemon_authz::mcp_error::McpError;
+use akort_daemon_containment::containment::ContainmentPolicy;
+use akort_daemon_kernel::identity::Actor;
+use akort_daemon_mcp::mcp::pool::{
+    ExternalMcpPool, ExternalPoolConfig, prepare_contained_stdio_launch,
+};
+use akort_daemon_workspace::harness::workspace::WorkspaceResolver;
 
 struct TempDir(PathBuf);
 

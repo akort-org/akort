@@ -15,7 +15,7 @@ pub(super) struct TempDir(PathBuf);
 impl TempDir {
     pub(super) fn new() -> Self {
         let path = std::env::temp_dir().join(format!("akortd-tray-{}", uuid::Uuid::now_v7()));
-        crate::ipc::ensure_private_dir(&path).expect("temp dir");
+        akort_daemon_kernel::ipc::ensure_private_dir(&path).expect("temp dir");
         Self(path)
     }
 

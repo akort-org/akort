@@ -13,7 +13,8 @@ use command_fds::{CommandFdExt, FdMapping};
 use tokio::process::{Child, Command};
 use zeroize::Zeroizing;
 
-use crate::daemon::{SESSION_TOKEN_FILE, UNIX_SOCKET_FILE};
+use akort_daemon_kernel::ipc::{SESSION_TOKEN_FILE, UNIX_SOCKET_FILE};
+
 use crate::process::cgroup::ProcsFd;
 
 #[cfg(unix)]
@@ -1114,7 +1115,7 @@ fn validate_ro_state_file(raw: &Path, state_dir: &Path) -> Result<PathBuf, Conta
             raw.display()
         )));
     }
-    let launch_context_dir = state_dir.join(crate::harness::workspace::LAUNCH_CONTEXT_DIR);
+    let launch_context_dir = state_dir.join(LAUNCH_CONTEXT_DIR);
     let dir_meta = std::fs::symlink_metadata(&launch_context_dir).map_err(|error| {
         ContainmentError::InvalidSpec(format!(
             "ro_state_files launch context dir {} is inaccessible: {error}",
@@ -2709,7 +2710,7 @@ mod tests {
     fn ro_state_files_allows_only_canonical_regular_files_in_launch_context() {
         let fx = Fixture::new();
         let state = std::fs::canonicalize(&fx.state_dir).expect("canon state");
-        let launch_dir = state.join(crate::harness::workspace::LAUNCH_CONTEXT_DIR);
+        let launch_dir = state.join(crate::containment::LAUNCH_CONTEXT_DIR);
         std::fs::create_dir_all(&launch_dir).expect("launch_context dir");
         let manifest = launch_dir.join("folders-agent-w1.json");
         std::fs::write(&manifest, br#"{"target_folders":[],"tracked_folders":[]}"#)

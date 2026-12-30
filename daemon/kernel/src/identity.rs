@@ -1,7 +1,5 @@
 use sha2::Digest;
 
-use crate::authz;
-
 pub const AGENT_TOKEN_PREFIX: &str = "akort-agent:";
 pub const BRIDGE_TOKEN_PREFIX: &str = "akort-bridge:";
 
@@ -82,7 +80,7 @@ impl Actor {
         pin_generation: u64,
     ) -> Self {
         let agent_id = agent_id.into();
-        let device = authz::agent_device_id(&agent_id);
+        let device = agent_device_id(&agent_id);
         Self {
             principal: agent_id.clone(),
             device,
@@ -99,7 +97,7 @@ impl Actor {
 
     pub fn bridge(token_id: impl Into<String>, profile_id: impl Into<String>) -> Self {
         let token_id = token_id.into();
-        let id = authz::bridge_device_id(&token_id);
+        let id = bridge_device_id(&token_id);
         Self {
             principal: id.clone(),
             device: id,

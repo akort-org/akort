@@ -1,5 +1,6 @@
-use akort_daemon::storage::DATABASE_FILE;
-use akort_daemon::{AkortDaemon, v1};
+use akort_daemon_kernel::storage::DATABASE_FILE;
+use akort_daemon_runtime::daemon::AkortDaemon;
+use akort_proto::v1;
 use rusqlite::types::Value;
 use rusqlite::{Connection, params};
 
@@ -58,7 +59,7 @@ pub(crate) fn all_rows(conn: &Connection, sql: &str) -> Rows {
 }
 
 /// Registers two devices of one principal; their secrets are `secret-<device id>`.
-pub(crate) async fn register_shared_devices(daemon: &akort_daemon::AkortDaemon) {
+pub(crate) async fn register_shared_devices(daemon: &akort_daemon_runtime::daemon::AkortDaemon) {
     daemon
         .host(|tx| {
             for device in [DEVICE_A, DEVICE_B] {
@@ -72,7 +73,10 @@ pub(crate) async fn register_shared_devices(daemon: &akort_daemon::AkortDaemon) 
                 });
                 tx.internal().device_credentials.insert(
                     device.to_owned(),
-                    akort_daemon::daemon::credential_digest(device, &format!("secret-{device}")),
+                    akort_daemon_kernel::identity::credential_digest(
+                        device,
+                        &format!("secret-{device}"),
+                    ),
                 );
             }
             Ok(())

@@ -97,9 +97,7 @@ async fn duplicate_resume_agents_list_once_with_one_intent_each() {
                 .collect::<Result<_, _>>()?;
             Ok((
                 agents,
-                kinds
-                    .iter()
-                    .any(|k| crate::mission::is_agent_outbox_kind(k)),
+                kinds.iter().any(|k| crate::outbox::is_agent_outbox_kind(k)),
             ))
         })
         .await

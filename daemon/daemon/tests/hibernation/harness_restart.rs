@@ -4,36 +4,40 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 use crate::common;
-use akort_daemon::fixture::ids;
-use akort_daemon::handoff;
-use akort_daemon::harness::hibernation::{
-    Hibernator, OpenGate, RetireOutcome, RetirePlan, WakeOutcome,
+use akort_daemon_containment::process::ProcfsHost;
+use akort_daemon_harness::hibernation::{Hibernator, RetireOutcome, RetirePlan, WakeOutcome};
+use akort_daemon_harness::memory::FakeSampler;
+use akort_daemon_harness::restart::MAX_SEED_ATTEMPTS;
+use akort_daemon_harness::runner::PoolRunner;
+use akort_daemon_harness::settle::TurnLedger;
+use akort_daemon_kernel::Io;
+use akort_daemon_kernel::outbox::{OUTBOX_KIND_RESTART_AGENT, OUTBOX_KIND_SEND};
+use akort_daemon_kernel::session::{
+    HandleState, PoolError, Prepared, RuntimeClass, SessionBinding, SessionHandle, SessionKey,
+    SessionLaunch,
 };
-use akort_daemon::harness::memory::FakeSampler;
-use akort_daemon::harness::pool::{
-    CancelOutcome, FakeAdapter, FakeCall, LaunchSpec, PoolError, Prepared, ReattachRefused,
-    Reattached, RuntimeAdapter, RuntimeClass, RuntimeTable, SessionBinding, SessionKey,
-    SessionLaunch, TerminateOutcome, TurnAccepted, TurnAttempt, TurnOutcome, TurnReconcile,
-    TurnRequest,
-};
-use akort_daemon::harness::restart::{MAX_SEED_ATTEMPTS, retry_key};
-use akort_daemon::harness::runner::PoolRunner;
-use akort_daemon::harness::session_store::{
-    self as store, HandleState, OutboxClaim, SessionHandle,
-};
-use akort_daemon::harness::settle::TurnLedger;
-use akort_daemon::harness::workspace::{LaunchSpecSource, WorkspaceError};
-use akort_daemon::mission::rotation::{arm_rotation_in_tx, live_session, try_apply_in_tx};
-use akort_daemon::mission::{
-    AgentDispatch, AgentOutboxPayload, AgentRunner, DispatchAck, DispatchError,
-    OUTBOX_KIND_RESTART_AGENT, OUTBOX_KIND_SEND, OutboxRetry, ReconcileOutcome, RestartEnvelopes,
-    RestartPhase, send_intent_key,
-};
-use akort_daemon::process::ProcfsHost;
-use akort_daemon::state::{
+use akort_daemon_kernel::state::{
     ActiveAttempt, AgentMeta, AttemptKey, AttemptKind, AttemptPhase, DaemonState, RotationState,
 };
-use akort_daemon::{AkortDaemon, Io, v1};
+use akort_daemon_mission::dispatch_gate::OpenGate;
+use akort_daemon_mission::handoff;
+use akort_daemon_mission::harness::session_store::{self as store, OutboxClaim};
+use akort_daemon_mission::mission::rotation::{arm_rotation_in_tx, live_session, try_apply_in_tx};
+use akort_daemon_mission::mission::{
+    AgentDispatch, AgentOutboxPayload, AgentRunner, DispatchAck, DispatchError, OutboxRetry,
+    ReconcileOutcome, RestartEnvelopes, RestartPhase, send_intent_key,
+};
+use akort_daemon_mission::restart_keys::retry_key;
+use akort_daemon_runtime::bound;
+use akort_daemon_runtime::daemon::AkortDaemon;
+use akort_daemon_runtime::fixture::ids;
+use akort_daemon_workspace::harness::workspace::{LaunchSpecSource, WorkspaceError};
+use akort_proto::v1;
+use akort_providers::pool::{
+    CancelOutcome, FakeAdapter, FakeCall, LaunchSpec, ReattachRefused, Reattached, RuntimeAdapter,
+    TerminateOutcome, TurnAccepted, TurnAttempt, TurnOutcome, TurnReconcile, TurnRequest,
+};
+use akort_providers::registry::RuntimeTable;
 use common::{TestDir, assert_accepted, entity, meta, owner};
 use parking_lot::Mutex;
 
@@ -255,7 +259,7 @@ fn runtime(daemon: &Arc<AkortDaemon>) -> (Arc<Scripted>, Arc<Hibernator>, PoolRu
 async fn rig(label: &str) -> Rig {
     let dir = TestDir::new(label);
     let daemon = open(&dir);
-    store::write(&daemon, |tx| {
+    bound::harness::write(&daemon, |tx| {
         tx.put(v1::Mission {
             r#ref: Some(tx.make_ref("missions", MISSION, 1)),
             pause_phase: Some(v1::PausePhase::Live as i32),
@@ -296,13 +300,13 @@ async fn rig(label: &str) -> Rig {
             health: Some(v1::AccountHealth::Healthy as i32),
             ..Default::default()
         });
-        akort_daemon::routing::accounts::register_source(
+        akort_daemon_routing::routing::accounts::register_source(
             tx,
             "claude",
             "acct",
             "acct",
             0,
-            akort_daemon::routing::accounts::SourceBinding::OwnHome,
+            akort_daemon_routing::routing::accounts::SourceBinding::OwnHome,
         )
         .expect("source");
         for (ordinal, (role, text)) in [
@@ -337,7 +341,7 @@ async fn rig(label: &str) -> Rig {
     .await
     .expect("seed agent");
     let (adapter, hibernator, runner) = runtime(&daemon);
-    let turn = store::write(&daemon, |tx| Ok(store::turn_fence(tx, AGENT)))
+    let turn = bound::harness::write(&daemon, |tx| Ok(store::turn_fence(tx, AGENT)))
         .await
         .unwrap();
     let launched = hibernator.launch_fresh(&key(), turn).await.expect("launch");
@@ -383,7 +387,7 @@ impl Rig {
                     .rotation_gen;
                 assert_eq!(
                     try_apply_in_tx(tx, AGENT, gen_)?,
-                    akort_daemon::mission::rotation::ApplyOutcome::Applied
+                    akort_daemon_mission::mission::rotation::ApplyOutcome::Applied
                 );
                 Ok(gen_)
             })
@@ -394,7 +398,7 @@ impl Rig {
 
     async fn chunk_text(&self, artifact_id: &str) -> Option<String> {
         let id = format!("{artifact_id}/0");
-        store::write(&self.daemon, move |tx| {
+        bound::harness::write(&self.daemon, move |tx| {
             Ok(tx
                 .get::<v1::Chunk>(&id)
                 .map(|chunk| String::from_utf8(chunk.data.clone()).expect("utf8 chunk")))
@@ -404,7 +408,7 @@ impl Rig {
     }
 
     async fn handoff_packet_rows(&self) -> i64 {
-        store::write(&self.daemon, |tx| {
+        bound::harness::write(&self.daemon, |tx| {
             Ok(tx
                 .sql
                 .query_row("SELECT COUNT(*) FROM handoff_packets", [], |row| row.get(0))
@@ -416,7 +420,7 @@ impl Rig {
 
     /// Appends one owner message after the newest transcript item of the agent's thread.
     async fn say(&self, text: &'static str) {
-        store::write(&self.daemon, move |tx| {
+        bound::harness::write(&self.daemon, move |tx| {
             let next = tx.transcripts().max_ordinal(THREAD).expect("newest") + 1;
             let id = format!("transcript-say-{next}");
             tx.put(v1::TranscriptItem {
@@ -437,7 +441,7 @@ impl Rig {
         .unwrap();
     }
 
-    async fn drain(&self) -> akort_daemon::mission::AgentOutboxReport {
+    async fn drain(&self) -> akort_daemon_mission::mission::AgentOutboxReport {
         self.daemon
             .drain_agent_outbox(&self.runner)
             .await
@@ -445,14 +449,14 @@ impl Rig {
     }
 
     async fn session(&self) -> SessionHandle {
-        store::write(&self.daemon, |tx| store::load(tx.sql, &key()))
+        bound::harness::write(&self.daemon, |tx| store::load(tx.sql, &key()))
             .await
             .unwrap()
             .expect("session")
     }
 
     async fn move_source_gen(&self) {
-        store::write(&self.daemon, |tx| {
+        bound::harness::write(&self.daemon, |tx| {
             tx.sql
                 .execute(
                     "UPDATE session_handles SET session_gen = 7 WHERE agent_id = ?1",
@@ -467,7 +471,7 @@ impl Rig {
 
     /// `(intent_key, state, envelopes)` of every restart row, oldest first.
     async fn restarts(&self) -> Vec<(String, String, RestartEnvelopes)> {
-        store::write(&self.daemon, |tx| {
+        bound::harness::write(&self.daemon, |tx| {
             let keys: Vec<String> = {
                 let mut stmt = tx
                     .sql
@@ -519,7 +523,7 @@ impl Rig {
 
     /// Records `attempt` as the agent's open attempt and moves the agent's turn to `turn_generation`.
     async fn hold_attempt(&self, attempt: ActiveAttempt, turn_generation: u64) {
-        store::write(&self.daemon, move |tx| {
+        bound::harness::write(&self.daemon, move |tx| {
             let meta = tx.internal().agents.get_mut(AGENT).unwrap();
             meta.active_attempt = Some(attempt);
             meta.turn_id = "turn-now".into();
@@ -548,7 +552,7 @@ impl Rig {
         let mut value = serde_json::to_value(&payload).unwrap();
         let key = send_intent_key(AGENT, "", "", command_id);
         let intent_key = key.clone();
-        store::write(&self.daemon, move |tx| {
+        bound::harness::write(&self.daemon, move |tx| {
             value["origin"] = serde_json::to_value(store::turn_fence(tx, AGENT)).unwrap();
             tx.enqueue(
                 intent_key,
@@ -777,7 +781,7 @@ async fn native_resume_to_gen_plus_1_never_counts_as_target() {
     let rig = rig("restart-native-resume").await;
     rig.rotate().await;
     let idle = |running: bool| {
-        store::write(&rig.daemon, move |tx| {
+        bound::harness::write(&rig.daemon, move |tx| {
             let state = match running {
                 true => v1::AgentState::Running,
                 false => v1::AgentState::Waiting,
@@ -895,7 +899,7 @@ async fn fenced_relaunch_then_cleared_completes(label: &str, fence: PreSpawnFenc
         (HandleState::Hibernated, 1),
         "the unstarted reservation consumed no generation"
     );
-    let (intent_key, restored) = store::write(&rig.daemon, move |tx| {
+    let (intent_key, restored) = bound::harness::write(&rig.daemon, move |tx| {
         let (intent_key,): (String,) = tx.sql.query_row(
             "SELECT intent_key FROM outbox WHERE kind = ?1",
             [OUTBOX_KIND_RESTART_AGENT],
@@ -1047,7 +1051,7 @@ async fn permanent_400_failed_settled_waiting() {
 fn refused(error: PoolError, status: u16) -> PoolError {
     PoolError::Refused {
         error: Box::new(error),
-        signal: Box::new(akort_daemon::harness::ProviderSignal {
+        signal: Box::new(akort_daemon_kernel::session::ProviderSignal {
             http_status: Some(status),
             ..Default::default()
         }),
@@ -1181,11 +1185,11 @@ impl AgentRunner for RelaunchThenHang<'_> {
                 intent_key: intent.intent_key.clone(),
                 claim_generation: intent.claim_generation,
             };
-            let source = store::write(self.daemon, |tx| store::load(tx.sql, &key()))
+            let source = bound::harness::write(self.daemon, |tx| store::load(tx.sql, &key()))
                 .await
                 .unwrap()
                 .expect("source");
-            let origin = store::write(self.daemon, |tx| Ok(store::turn_fence(tx, AGENT)))
+            let origin = bound::harness::write(self.daemon, |tx| Ok(store::turn_fence(tx, AGENT)))
                 .await
                 .unwrap();
             let plan = RetirePlan {
@@ -1405,7 +1409,7 @@ impl AgentRunner for AcceptThenMoveTurn<'_> {
     fn dispatch(&self, intent: AgentDispatch) -> Io<'_, Result<DispatchAck, DispatchError>> {
         Box::pin(async move {
             let ack = self.inner.dispatch(intent).await;
-            store::write(self.daemon, |tx| {
+            bound::harness::write(self.daemon, |tx| {
                 tx.internal().agents.get_mut(AGENT).unwrap().turn_generation += 5;
                 Ok(())
             })
@@ -1684,7 +1688,7 @@ async fn owner_request_id_ending_in_r1_still_gets_its_retry() {
     let rig = rig("restart-r1-provenance").await;
     rig.owner_restart(v1::ContextPolicy::Fresh).await;
     // A first enqueue whose key happens to end in `:r1`; only its envelope says whether it is a retry.
-    store::write(&rig.daemon, |tx| {
+    bound::harness::write(&rig.daemon, |tx| {
         tx.sql
             .execute(
                 "UPDATE outbox SET intent_key = intent_key || ':r1' WHERE kind = ?1",
@@ -1824,7 +1828,7 @@ async fn crash_after_third_failed_seed_never_redispatches() {
 async fn same_gen_handle_of_another_account_is_not_the_rotation_source() {
     let rig = rig("restart-source-account").await;
     rig.rotate().await;
-    store::write(&rig.daemon, |tx| {
+    bound::harness::write(&rig.daemon, |tx| {
         tx.sql
             .execute(
                 "UPDATE session_handles SET account_key = 'acct-new' WHERE agent_id = ?1",
@@ -1865,11 +1869,11 @@ impl AgentRunner for ReserveThenHang<'_> {
                 intent_key: intent.intent_key.clone(),
                 claim_generation: intent.claim_generation,
             };
-            let source = store::write(self.daemon, |tx| store::load(tx.sql, &key()))
+            let source = bound::harness::write(self.daemon, |tx| store::load(tx.sql, &key()))
                 .await
                 .unwrap()
                 .expect("source");
-            let origin = store::write(self.daemon, |tx| Ok(store::turn_fence(tx, AGENT)))
+            let origin = bound::harness::write(self.daemon, |tx| Ok(store::turn_fence(tx, AGENT)))
                 .await
                 .unwrap();
             let plan = RetirePlan {
@@ -1883,7 +1887,7 @@ impl AgentRunner for ReserveThenHang<'_> {
                 "{retired:?}"
             );
             let authorize_spawn = self.authorize_spawn;
-            store::write(self.daemon, move |tx| {
+            bound::harness::write(self.daemon, move |tx| {
                 let source = store::load(tx.sql, &key())?.expect("retired");
                 let target = store::reserve_relaunch(tx, &key(), source.fence(), origin, &claim)?;
                 assert_eq!(
@@ -2024,7 +2028,7 @@ async fn switch_model_to_sonnet(rig: &Rig) {
 }
 
 async fn record_delivered_through(rig: &Rig, ordinal: i64) {
-    store::write(&rig.daemon, move |tx| {
+    bound::harness::write(&rig.daemon, move |tx| {
         store::commit_turn_accepted(tx, &key(), 1, ordinal).map(drop)
     })
     .await
@@ -2078,7 +2082,7 @@ async fn model_switch_with_nothing_new_seeds_the_route_packet_never_an_owner_one
 async fn route_restart_with_missing_seed_chunk_holds_without_delivery() {
     let rig = rig("restart-route-chunk-missing").await;
     switch_model_to_sonnet(&rig).await;
-    store::write(&rig.daemon, |tx| {
+    bound::harness::write(&rig.daemon, |tx| {
         tx.remove::<v1::Chunk>(&format!("{}/0", handoff::artifact_id(AGENT, 2)));
         Ok(())
     })
@@ -2099,7 +2103,7 @@ async fn route_restart_with_missing_seed_chunk_holds_without_delivery() {
 #[tokio::test]
 async fn owner_compact_without_history_holds_the_session() {
     let rig = rig("restart-owner-compact-empty").await;
-    store::write(&rig.daemon, |tx| {
+    bound::harness::write(&rig.daemon, |tx| {
         for ordinal in 0..2 {
             tx.remove::<v1::TranscriptItem>(&format!("transcript-rs-{ordinal}"));
         }
@@ -2140,7 +2144,7 @@ async fn insert_text_restart_row(
     claim_generation: i64,
 ) {
     let (key, state) = (intent_key.to_owned(), state.to_owned());
-    store::write(daemon, move |tx| {
+    bound::harness::write(daemon, move |tx| {
         tx.sql.execute(
             "INSERT INTO outbox (intent_key, kind, target_kind, target_id, payload, state, claim_generation, created_cursor)
              VALUES (?1, ?2, 'agents', ?3, 'unreadable-restart', ?4, ?5, 0)",
@@ -2154,7 +2158,7 @@ async fn insert_text_restart_row(
 
 async fn restart_row_state(daemon: &AkortDaemon, intent_key: &str) -> String {
     let key = intent_key.to_owned();
-    store::write(daemon, move |tx| {
+    bound::harness::write(daemon, move |tx| {
         Ok(tx.sql.query_row(
             "SELECT state FROM outbox WHERE intent_key = ?1",
             [&key],
@@ -2189,7 +2193,7 @@ async fn owner_resume_closes_unstarted_text_restart_and_unfences_route_switch() 
     );
 
     let agent_actor =
-        akort_daemon::daemon::Actor::agent("t-h4", AGENT, "implementer", MISSION, 0, 1);
+        akort_daemon_kernel::identity::Actor::agent("t-h4", AGENT, "implementer", MISSION, 0, 1);
     let denied = rig
         .daemon
         .submit(

@@ -4,6 +4,8 @@ use std::collections::HashMap;
 
 use rusqlite::Connection;
 
+use akort_daemon_kernel::test_support::TempDir;
+
 use super::super::assemble::{Source, list};
 use super::super::raw::TurnShare;
 use super::super::schema::Schema;
@@ -12,7 +14,6 @@ use super::super::tests::logs::logged;
 use super::super::threads::{count_thread_messages, read_candidates};
 use super::super::turns::load_one_thread;
 use super::*;
-use crate::harness::session_store::test_support::TempDir;
 use crate::import::snapshots::T3_DB;
 use crate::import::test_support::{UMCODE_FORK_SQL, UMCODE_MAIN_SQL};
 

@@ -4238,7 +4238,7 @@ async fn update_service_commands_are_owner_only_live_and_replayable() {
 
 #[tokio::test]
 async fn signed_forwarding_refuses_owner_only_paths_without_recording_a_receipt() {
-    use akort_client::mesh::{ForwardOptions, sign_forwarded_command};
+    use akort_client::identity::{ForwardOptions, sign_forwarded_command};
     use akort_client::{Command, DeviceSigner, PairingInput, ShadowBackend};
 
     let (backend, controls) = ShadowBackend::atlas();

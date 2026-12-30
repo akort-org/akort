@@ -1,15 +1,15 @@
 use std::collections::BTreeMap;
 
+use akort_daemon_import::import::source::SourceKind;
+use akort_daemon_import::import::store::State;
+use akort_daemon_import::import::{
+    Admitted, MANIFESTS, MAX_MIGRATED_THREAD_MESSAGES, classify_workspace, source, store,
+};
 use akort_proto::v1;
 use akort_proto::v1::IssueCode;
 
 use crate::daemon::{Actor, AkortDaemon};
 use crate::error::{invalid, issue, not_found, revision_conflict, unsupported};
-use crate::import::source::SourceKind;
-use crate::import::store::State;
-use crate::import::{
-    Admitted, MANIFESTS, MAX_MIGRATED_THREAD_MESSAGES, classify_workspace, source, store,
-};
 
 pub(crate) async fn admit_preview(
     daemon: &AkortDaemon,
@@ -45,7 +45,10 @@ pub(crate) async fn admit_commit(
     else {
         return Admitted::err(invalid());
     };
-    if matches!(actor.kind, crate::authz::ActorKind::Agent { .. }) {
+    if matches!(
+        actor.kind,
+        akort_daemon_authz::authz::ActorKind::Agent { .. }
+    ) {
         return Admitted::err(issue(IssueCode::PermissionDenied));
     }
     let principal = actor.principal.clone();
@@ -145,7 +148,10 @@ async fn scan_off_writer(
     kind: SourceKind,
     raw: String,
 ) -> Admitted {
-    if matches!(actor.kind, crate::authz::ActorKind::Agent { .. }) {
+    if matches!(
+        actor.kind,
+        akort_daemon_authz::authz::ActorKind::Agent { .. }
+    ) {
         return Admitted::err(issue(IssueCode::PermissionDenied));
     }
     let state_dir = daemon.state_dir().to_path_buf();

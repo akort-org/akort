@@ -2731,9 +2731,10 @@ mod codex {
 mod tests {
     use std::io::Write;
 
+    use akort_daemon_kernel::test_support::TempDir;
+
     use super::super::t3::tests::t3_db;
     use super::*;
-    use crate::harness::session_store::test_support::TempDir;
 
     #[test]
     fn the_denylist_matches_every_credential_shape_case_insensitively() {
@@ -3322,8 +3323,8 @@ mod tests {
             match &srv.transport {
                 MigrationMcpTransport::Http { url } => {
                     assert!(
-                        crate::mcp::pool::validate_transport(
-                            &crate::mcp::pool::ExternalMcpTransport::StreamableHttp {
+                        akort_daemon_authz::mcp_config::validate_transport(
+                            &akort_daemon_authz::mcp_config::ExternalMcpTransport::StreamableHttp {
                                 url: url.clone(),
                                 headers: BTreeMap::new(),
                             },

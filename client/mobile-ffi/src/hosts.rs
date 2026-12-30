@@ -6,7 +6,8 @@ use std::net::{IpAddr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Weak};
 
-use akort_client::mesh::{CoordPeer, DeviceKeys, MeshPins};
+use akort_client::identity::DeviceKeys;
+use akort_client::mesh::{CoordPeer, MeshPins};
 use akort_client::{
     BackendMode, ClientError, DeviceScope, DeviceSigner, DeviceStorage, GrpcTransport,
     PairingInput, PendingPair, RouteHop, RouteKind, Rpc, v1,

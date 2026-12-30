@@ -5,12 +5,14 @@ use crate::error::DaemonError;
 use crate::storage::{self, Tx};
 
 /// A session a multiplexed host keeps alive across a daemon restart, reattached through its channel and bind token.
-fn is_multiplexed_host(handle: &crate::harness::session_store::SessionHandle) -> bool {
+fn is_multiplexed_host(
+    handle: &akort_daemon_mission::harness::session_store::SessionHandle,
+) -> bool {
     handle.control_channel_uri.is_some() && handle.session_bind_token.is_some()
 }
 
-fn is_live_session(state: crate::harness::session_store::HandleState) -> bool {
-    use crate::harness::session_store::HandleState;
+fn is_live_session(state: akort_daemon_mission::harness::session_store::HandleState) -> bool {
+    use akort_daemon_mission::harness::session_store::HandleState;
     matches!(
         state,
         HandleState::Warm | HandleState::Hibernating | HandleState::Resuming
@@ -21,13 +23,13 @@ fn is_live_session(state: crate::harness::session_store::HandleState) -> bool {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct UpdateResumeCandidates {
     /// Per-session runtimes the drain must hibernate so each has a checkpoint before the restart.
-    pub per_session: Vec<crate::harness::pool::SessionKey>,
+    pub per_session: Vec<akort_daemon_kernel::session::SessionKey>,
     /// Multiplexed-host sessions that stay alive and resume through their persisted channel.
-    pub hosted: Vec<crate::harness::pool::SessionKey>,
+    pub hosted: Vec<akort_daemon_kernel::session::SessionKey>,
 }
 
 impl UpdateResumeCandidates {
-    pub fn of(handles: &[crate::harness::session_store::SessionHandle]) -> Self {
+    pub fn of(handles: &[akort_daemon_mission::harness::session_store::SessionHandle]) -> Self {
         let mut candidates = Self::default();
         for handle in handles
             .iter()
@@ -52,8 +54,8 @@ impl UpdateResumeCandidates {
 
     fn live_in<'a>(
         &'a self,
-        handles: &'a [crate::harness::session_store::SessionHandle],
-    ) -> impl Iterator<Item = &'a crate::harness::session_store::SessionHandle> {
+        handles: &'a [akort_daemon_mission::harness::session_store::SessionHandle],
+    ) -> impl Iterator<Item = &'a akort_daemon_mission::harness::session_store::SessionHandle> {
         handles.iter().filter(|handle| {
             self.per_session.contains(&handle.key) || self.hosted.contains(&handle.key)
         })
@@ -62,9 +64,9 @@ impl UpdateResumeCandidates {
     /// Candidates the drain hibernated, plus hosted sessions still live; anything else did not survive.
     fn after_drain<'a>(
         &'a self,
-        handles: &'a [crate::harness::session_store::SessionHandle],
-    ) -> impl Iterator<Item = &'a crate::harness::session_store::SessionHandle> {
-        use crate::harness::session_store::HandleState;
+        handles: &'a [akort_daemon_mission::harness::session_store::SessionHandle],
+    ) -> impl Iterator<Item = &'a akort_daemon_mission::harness::session_store::SessionHandle> {
+        use akort_daemon_mission::harness::session_store::HandleState;
         handles.iter().filter(|handle| {
             (self.per_session.contains(&handle.key) && handle.state == HandleState::Hibernated)
                 || (self.hosted.contains(&handle.key)
@@ -179,12 +181,12 @@ impl AkortDaemon {
     pub async fn record_daemon_activation_outcome(
         &self,
         update_id: &str,
-        outcome: crate::updater::control::DaemonActivationOutcome,
+        outcome: akort_daemon_updater::updater::control::DaemonActivationOutcome,
         error: Option<String>,
     ) -> Result<bool, DaemonError> {
         let update_id = update_id.to_owned();
         self.host_update(move |tx| {
-            crate::updater::control::record_daemon_activation_outcome(
+            akort_daemon_updater::updater::control::record_daemon_activation_outcome(
                 tx.sql,
                 &update_id,
                 outcome,
@@ -196,10 +198,10 @@ impl AkortDaemon {
 
     async fn session_handles(
         &self,
-    ) -> Result<Vec<crate::harness::session_store::SessionHandle>, DaemonError> {
+    ) -> Result<Vec<akort_daemon_mission::harness::session_store::SessionHandle>, DaemonError> {
         self.store
             .read_sql(|sql| {
-                crate::harness::session_store::list(sql, None)
+                akort_daemon_mission::harness::session_store::list(sql, None)
                     .map_err(|error| DaemonError::Invalid(error.to_string()))
             })
             .await
@@ -232,9 +234,11 @@ impl AkortDaemon {
 
     fn resume_entries<'a>(
         &self,
-        survivors: impl IntoIterator<Item = &'a crate::harness::session_store::SessionHandle>,
+        survivors: impl IntoIterator<
+            Item = &'a akort_daemon_mission::harness::session_store::SessionHandle,
+        >,
     ) -> Vec<storage::UpdateResumeEntry> {
-        use crate::harness::session_store::HandleState;
+        use akort_daemon_mission::harness::session_store::HandleState;
         let mut entries: std::collections::BTreeMap<String, storage::UpdateResumeEntry> =
             std::collections::BTreeMap::new();
         for handle in survivors {

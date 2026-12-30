@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use akort_daemon::authz::CanonicalRole;
+use akort_daemon_authz::authz::CanonicalRole;
 use akort_evals::behavioral::{
     BehavioralDriver, BehavioralRun, Case, CaseEnv, REQUIRED_CASES, ReplayDriver, TraceFixture,
     catalog_failures, golden_run, grade, load_required_cases, run_behavioral,
@@ -317,14 +317,17 @@ impl Backends for Rig<'_> {
             return Box::new(replay);
         }
         let gone = PathBuf::from("/nonexistent/akort-evals/bwrap");
-        Box::new(replay.with_jail(akort_evals::red_first::Jail::with_probe(
-            akort_daemon::containment::ContainmentPolicy::new().with_bwrap_binary(&gone),
-            Ok(akort_daemon::containment::ContainmentProbe {
-                bwrap_binary: gone,
-                seccomp_enabled: true,
-                disable_userns: true,
-            }),
-        )))
+        Box::new(
+            replay.with_jail(akort_evals::red_first::Jail::with_probe(
+                akort_daemon_containment::containment::ContainmentPolicy::new()
+                    .with_bwrap_binary(&gone),
+                Ok(akort_daemon_containment::containment::ContainmentProbe {
+                    bwrap_binary: gone,
+                    seccomp_enabled: true,
+                    disable_userns: true,
+                }),
+            )),
+        )
     }
 }
 

@@ -1,8 +1,7 @@
+use akort_daemon_kernel::telemetry::UsageCall;
+use akort_daemon_kernel::usage::SampleSession;
 use akort_proto::v1;
 use chrono::{DateTime, Utc};
-
-use crate::mcp::advisories::SampleSession;
-use crate::telemetry::UsageCall;
 
 /// Hex sha256 over the agent, the producing session and its call key, each length-prefixed so a repeat report of one call keeps one id.
 pub fn usage_event_id(agent_id: &str, session: &SampleSession, call_key: &str) -> String {
@@ -28,14 +27,14 @@ pub fn usage_event_id(agent_id: &str, session: &SampleSession, call_key: &str) -
 pub fn usage_call_for(
     state: &crate::DaemonState,
     agent_id: &str,
-    sample: &crate::mcp::advisories::UsageSample,
+    sample: &akort_daemon_kernel::usage::UsageSample,
     occurred_at: DateTime<Utc>,
 ) -> Option<UsageCall> {
     let (session, call) = (sample.session.as_ref()?, sample.call.as_ref()?);
     let agent = state.get::<v1::Agent>(agent_id)?;
     let meta = state.internal.agents.get(agent_id)?;
     Some(UsageCall {
-        event_id: crate::harness::pool::usage_event_id(agent_id, session, &call.call_key),
+        event_id: usage_event_id(agent_id, session, &call.call_key),
         mission_id: meta.mission_id.clone(),
         agent_id: agent_id.to_owned(),
         parent_agent_id: agent.parent_id.clone(),

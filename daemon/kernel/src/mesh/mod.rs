@@ -31,21 +31,10 @@ use tokio_stream::wrappers::WatchStream;
 use tonic::Status;
 use zeroize::Zeroizing;
 
-use crate::daemon::PeerTransport;
 use crate::error::{DaemonError, Rejection, issue};
+use crate::identity::PeerTransport;
 use crate::storage::Tx;
 use crate::{Io, v1};
-
-mod coord_tunnel {
-    pub(super) use super::push::{CoordPushBridge, PushCommand, WakeKind};
-}
-mod read_auth {
-    pub(super) use super::{evict_device, evict_peer};
-}
-#[cfg(windows)]
-pub(crate) mod transport {
-    pub(crate) use super::MeshConnectInfo;
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Locality {
@@ -445,7 +434,7 @@ struct RuntimeInner {
     epochs: Mutex<HashMap<String, watch::Sender<u64>>>,
     clock: Arc<dyn BootClock>,
     /// The running Mode 2 tunnel's push worker inbox; weak, so it never outlives its `CoordTunnel`.
-    coord_push: RwLock<Option<std::sync::Weak<coord_tunnel::CoordPushBridge>>>,
+    coord_push: RwLock<Option<std::sync::Weak<push::CoordPushBridge>>>,
     #[cfg(any(test, feature = "mesh-test-hooks"))]
     failpoints: failpoint::Failpoints,
 }
@@ -481,24 +470,24 @@ impl MeshRuntime {
     }
 
     /// Set by a running Mode 2 tunnel, cleared when it stops.
-    pub fn set_coord_push(&self, push: Option<std::sync::Weak<coord_tunnel::CoordPushBridge>>) {
+    pub fn set_coord_push(&self, push: Option<std::sync::Weak<push::CoordPushBridge>>) {
         *self.inner.coord_push.write() = push;
     }
 
-    pub fn coord_push(&self) -> Option<Arc<coord_tunnel::CoordPushBridge>> {
+    pub fn coord_push(&self) -> Option<Arc<push::CoordPushBridge>> {
         self.inner.coord_push.read().as_ref()?.upgrade()
     }
 
     /// Asks the running tunnel to reconcile its push registrations; false when none is running.
     pub fn notify_push_tokens_changed(&self, force: bool) -> bool {
         self.coord_push()
-            .is_some_and(|push| push.send(coord_tunnel::PushCommand::SyncRegistrations { force }))
+            .is_some_and(|push| push.send(push::PushCommand::SyncRegistrations { force }))
     }
 
     /// Asks the running tunnel to send a wakeup; false when none is running.
-    pub fn trigger_push_wake(&self, kind: coord_tunnel::WakeKind) -> bool {
+    pub fn trigger_push_wake(&self, kind: push::WakeKind) -> bool {
         self.coord_push()
-            .is_some_and(|push| push.send(coord_tunnel::PushCommand::Wake(kind)))
+            .is_some_and(|push| push.send(push::PushCommand::Wake(kind)))
     }
 
     #[cfg(any(test, feature = "mesh-test-hooks"))]
@@ -715,7 +704,7 @@ pub fn revoke_device_key(tx: &mut Tx, device_id: &str) -> Result<(), Rejection> 
             params![device_id],
         )
         .map_err(sql_issue)?;
-    read_auth::evict_device(tx.sql(), device_id).map_err(sql_issue)?;
+    evict_device(tx.sql(), device_id).map_err(sql_issue)?;
     tx.after_commit(MeshEffect::DeviceRevoked(device_id.to_owned()));
     Ok(())
 }
@@ -751,7 +740,7 @@ pub fn revoke_peer_pin(tx: &mut Tx, env_id: &str) -> Result<(), Rejection> {
             params![env_id],
         )
         .map_err(sql_issue)?;
-    read_auth::evict_peer(tx.sql(), env_id).map_err(sql_issue)?;
+    evict_peer(tx.sql(), env_id).map_err(sql_issue)?;
     tx.after_commit(MeshEffect::PeerRevoked(env_id.to_owned()));
     Ok(())
 }

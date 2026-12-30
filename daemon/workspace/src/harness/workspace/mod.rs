@@ -4,14 +4,14 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use akort_proto::v1;
+pub use akort_provider_types::launch_env::{
+    ENV_FOLDERS_MANIFEST, ENV_TARGET_FOLDERS, ENV_TRACKED_FOLDERS, MAX_LAUNCH_FOLDERS_ENV_BYTES,
+    launch_folder_env,
+};
 
 use super::pool::{LaunchSpec, SessionKey};
 use crate::authz::CanonicalRole;
 pub use crate::containment::LAUNCH_CONTEXT_DIR;
-pub use crate::providers::types::launch_env::{
-    ENV_FOLDERS_MANIFEST, ENV_TARGET_FOLDERS, ENV_TRACKED_FOLDERS, MAX_LAUNCH_FOLDERS_ENV_BYTES,
-    launch_folder_env,
-};
 use crate::state::DaemonState;
 
 mod selection;
@@ -122,13 +122,6 @@ impl WorkspaceResolver {
             )),
             Err(reason) => Err(invalid(workspace_id, dir, &reason)),
         }
-    }
-
-    pub fn resolve_configured_workspace(
-        &self,
-        workspace_id: &str,
-    ) -> Result<PathBuf, WorkspaceError> {
-        self.resolve(workspace_id)
     }
 
     /// The directory of `agent_id`'s project workspace per [`agent_workspace_id`].
@@ -357,7 +350,7 @@ fn resolve_stored_binding(
     let path = Path::new(root);
     let state_dir = state_dir.ok_or_else(|| WorkspaceError::NoWorkspace(project_id.to_owned()))?;
     if require_git {
-        crate::import::contained_repo(path, state_dir).map_err(|reason| {
+        akort_daemon_kernel::fsutil::contained_repo(path, state_dir).map_err(|reason| {
             invalid(
                 root,
                 path,
@@ -399,16 +392,17 @@ fn verify_contained_dir(
     label: &str,
 ) -> Result<PathBuf, WorkspaceError> {
     let path = Path::new(root);
-    let canonical = crate::import::contained_path(path, state_dir).map_err(|reason| {
-        invalid(
-            root,
-            path,
-            &format!(
-                "{label} is not contained: {reason:?}{}",
-                symlink_suffix(path)
-            ),
-        )
-    })?;
+    let canonical =
+        akort_daemon_kernel::fsutil::contained_path(path, state_dir).map_err(|reason| {
+            invalid(
+                root,
+                path,
+                &format!(
+                    "{label} is not contained: {reason:?}{}",
+                    symlink_suffix(path)
+                ),
+            )
+        })?;
     if !std::fs::symlink_metadata(&canonical).is_ok_and(|meta| meta.is_dir()) {
         return Err(invalid(root, path, &format!("{label} is not a directory")));
     }
@@ -493,15 +487,17 @@ fn write_launch_folders_manifest(
     }
     let filename = format!("folders-{}.json", sanitize_agent_id_for_filename(agent_id));
     let manifest_path = state_dir.join(LAUNCH_CONTEXT_DIR).join(filename);
-    crate::updater::stage::atomic_write_secure_file(&manifest_path, &bytes).map_err(|err| {
-        invalid(
-            ENV_FOLDERS_MANIFEST,
-            &manifest_path,
-            &format!("failed to write launch folders manifest: {err}"),
-        )
-    })?;
+    akort_daemon_kernel::fsutil::atomic_write_secure_file(&manifest_path, &bytes).map_err(
+        |err| {
+            invalid(
+                ENV_FOLDERS_MANIFEST,
+                &manifest_path,
+                &format!("failed to write launch folders manifest: {err}"),
+            )
+        },
+    )?;
     let manifest_path = std::fs::canonicalize(&manifest_path)
-        .map(|p| crate::import::strip_windows_verbatim(&p))
+        .map(|p| akort_daemon_kernel::fsutil::strip_windows_verbatim(&p))
         .unwrap_or(manifest_path);
     manifest_path.to_str().map(str::to_owned).ok_or_else(|| {
         invalid(

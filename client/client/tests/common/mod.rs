@@ -267,34 +267,38 @@ pub fn project_row(id: &str, rev: u64, name: &str) -> v1::Project {
 }
 
 pub struct LiveDaemon {
-    pub daemon: Arc<akort_daemon::AkortDaemon>,
+    pub daemon: Arc<akort_daemon_runtime::daemon::AkortDaemon>,
     pub endpoint: String,
     stop: Option<tokio::sync::oneshot::Sender<()>>,
-    _server: tokio::task::JoinHandle<Result<(), akort_daemon::DaemonError>>,
+    _server: tokio::task::JoinHandle<Result<(), akort_daemon_kernel::error::DaemonError>>,
     _dir: TempDir,
 }
 
 impl LiveDaemon {
     pub async fn start_atlas() -> Self {
         let _dir = TempDir::new("live");
-        let clock = Arc::new(akort_daemon::clock::ManualClock::new(
+        let clock = Arc::new(akort_daemon_kernel::clock::ManualClock::new(
             akort_client::shadow::atlas::epoch_time(),
         ));
-        let cfg = akort_daemon::DaemonConfig::new(&_dir.0)
+        let cfg = akort_daemon_runtime::daemon::DaemonConfig::new(&_dir.0)
             .with_clock(clock)
             .with_atlas_seed()
-            .with_account_providers(akort_daemon::harness::providers::account_port())
+            .with_account_providers(akort_daemon_harness::test_support::account_port())
             .with_trusted_local_device(Some(DEVICE.to_owned()));
-        let daemon = akort_daemon::AkortDaemon::open(cfg).expect("open daemon");
+        let daemon = akort_daemon_runtime::daemon::AkortDaemon::open(cfg).expect("open daemon");
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind loopback");
         let endpoint = format!("grpc://{}", listener.local_addr().expect("addr"));
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
         let d = daemon.clone();
-        let _server = tokio::spawn(akort_daemon::serve_with_shutdown(listener, d, async {
-            let _ = stopped.await;
-        }));
+        let _server = tokio::spawn(akort_daemon_runtime::server::serve_with_shutdown(
+            listener,
+            d,
+            async {
+                let _ = stopped.await;
+            },
+        ));
         Self {
             daemon,
             endpoint,

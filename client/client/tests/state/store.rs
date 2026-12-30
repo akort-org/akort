@@ -5395,15 +5395,20 @@ mod real_daemon {
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
 
-    use akort_client::mesh::{DeviceKeys, MeshPins};
+    use akort_client::identity::DeviceKeys;
+    use akort_client::mesh::MeshPins;
     use akort_client::shadow::atlas::{ENV_LOCAL, NODE_MAP_VIEW, NODE_POSITION_EVENT};
     use akort_client::{
         AkortClient, AkortStore, BackendMode, ClientError, ConnectionState, DeviceScope,
         DeviceSigner, GrpcAuth, GrpcTransport, InterestPhase, PairingInput, StoreSnapshot,
         connect_with_auth, v1,
     };
-    use akort_daemon::mesh::{ConnCtx, pairing, transport};
-    use akort_daemon::{Actor, AkortDaemon, DaemonConfig, DaemonError, PeerTransport};
+    use akort_daemon_kernel::error::DaemonError;
+    use akort_daemon_kernel::identity::{Actor, PeerTransport};
+    use akort_daemon_kernel::mesh::ConnCtx;
+    use akort_daemon_mesh::pairing;
+    use akort_daemon_runtime::daemon::{AkortDaemon, DaemonConfig};
+    use akort_daemon_runtime::mesh_rpc;
     use tokio::sync::oneshot;
     use tokio::task::JoinHandle;
 
@@ -5441,7 +5446,7 @@ mod real_daemon {
             let dir = TempDir::new("store-live");
             let daemon = AkortDaemon::open(
                 DaemonConfig::new(&dir.0)
-                    .with_account_providers(akort_daemon::harness::providers::account_port())
+                    .with_account_providers(akort_daemon_harness::test_support::account_port())
                     .with_atlas_seed()
                     .with_trusted_local_device(Some(DEVICE.to_owned())),
             )
@@ -5451,7 +5456,7 @@ mod real_daemon {
                 .expect("bind loopback");
             let endpoint = format!("grpc://{}", listener.local_addr().expect("local addr"));
             let (stop, stopped) = oneshot::channel::<()>();
-            let server = tokio::spawn(akort_daemon::serve_with_shutdown(
+            let server = tokio::spawn(akort_daemon_runtime::server::serve_with_shutdown(
                 listener,
                 daemon.clone(),
                 async {
@@ -5484,7 +5489,7 @@ mod real_daemon {
                 .await
                 .expect("bind tls");
             let authority = listener.local_addr().expect("tls addr").to_string();
-            tokio::spawn(transport::serve_tls_listener_with_shutdown(
+            tokio::spawn(mesh_rpc::serve::serve_tls_listener_with_shutdown(
                 self.daemon.clone(),
                 listener,
                 std::future::pending(),

@@ -10,6 +10,9 @@ pub mod template;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use akort_daemon_kernel::session::SessionKey;
+pub use akort_daemon_mission::harness::session_store::test_support::handle;
+use akort_daemon_mission::harness::session_store::{put_handle, put_live_pin};
 use akort_proto::v1::{self, IssueCode};
 
 use crate::bound::harness::write;
@@ -17,9 +20,6 @@ use crate::clock::ManualClock;
 use crate::daemon::{AkortDaemon, DaemonConfig};
 use crate::error::issue;
 use crate::fixture::{at, ids};
-use crate::harness::pool::SessionKey;
-pub use crate::harness::session_store::test_support::handle;
-use crate::harness::session_store::{put_handle, put_live_pin};
 use crate::session::{HandleState, LaunchMarker, SessionHandle, load};
 pub use crate::test_support::{TempDir, key};
 

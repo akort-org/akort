@@ -1,6 +1,6 @@
 //! Acceptance group 2: an unchanged upstream costs its dependents nothing, and only exact evidence lands.
 
-use akort_daemon::plan_engine::pipelining::{ReconcileReason, ReconcileState};
+use akort_daemon_kernel::pipelining::{ReconcileReason, ReconcileState};
 
 use super::support::*;
 
@@ -49,7 +49,7 @@ async fn unchanged_upstream_lands_without_git() {
     assert_eq!(carried.attempt_id, attested.attempt_id);
     assert!(node.evidence_revision > reviewed.evidence_revision);
     assert_eq!(carried.evidence_revision, node.evidence_revision);
-    let verdict = |node: &akort_daemon::v1::PlanNode| {
+    let verdict = |node: &akort_proto::v1::PlanNode| {
         let reviews = (node.review_count, node.review_generation);
         (node.verdict, node.reviewed_sha.clone(), reviews)
     };

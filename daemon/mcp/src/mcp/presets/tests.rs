@@ -31,8 +31,8 @@ fn a_pool_without_akortd_leaves_the_preset_without_a_binary() {
 #[cfg(unix)]
 #[test]
 fn the_preset_takes_the_path_or_the_failure_that_the_pool_has() {
-    use crate::harness::session_store::test_support::TempDir;
     use crate::mcp::ExternalPoolConfig;
+    use akort_daemon_mission::harness::session_store::test_support::TempDir;
 
     let dir = TempDir::new("preset-shared-path");
     let (akortd, link) = (dir.0.join("akortd"), dir.0.join("link"));
@@ -58,8 +58,8 @@ fn the_preset_takes_the_path_or_the_failure_that_the_pool_has() {
 #[test]
 fn the_served_tools_are_the_allowed_ones_and_fit_the_budgets() {
     use crate::design::mcp::WorkspaceDesignService;
-    use crate::harness::session_store::test_support::TempDir;
     use crate::mcp::{ToolDefinition, estimate_schema_tokens, format_external_tool_name};
+    use akort_daemon_mission::harness::session_store::test_support::TempDir;
 
     let dir = TempDir::new("design-mcp-tools");
     let service = WorkspaceDesignService::open(&dir.0.canonicalize().unwrap()).unwrap();

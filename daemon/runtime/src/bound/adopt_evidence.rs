@@ -182,7 +182,9 @@ pub async fn collect_adopt_evidence(
     };
     let (workspace_id, worktree, project_id, observed_node_revision, observed_agent_stamp) = daemon
         .read(|state| {
-            let Some(ws_id) = crate::harness::workspace::agent_workspace_id(state, agent_id) else {
+            let Some(ws_id) =
+                akort_daemon_mission::harness::workspace::agent_workspace_id(state, agent_id)
+            else {
                 return Err(unsupported());
             };
             let path = workspaces

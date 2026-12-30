@@ -2,9 +2,10 @@ use std::collections::BTreeMap;
 
 use zeroize::Zeroizing;
 
+use akort_daemon_runtime::mesh::credentials::{CredentialConfig, LeaseStore};
+
 use super::*;
 use crate::error::DaemonError;
-use crate::mesh::credentials::{CredentialConfig, LeaseStore};
 use crate::state::SecretRef;
 
 /// A vault whose every write fails, so a provisioning put never lands.

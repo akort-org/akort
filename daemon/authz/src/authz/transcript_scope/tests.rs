@@ -1,3 +1,4 @@
+use akort_daemon_kernel::identity::Actor;
 use akort_proto::v1::transcript_item::Body;
 use rusqlite::Connection;
 
@@ -6,7 +7,6 @@ use crate::authz::{
     CanonicalRole, CommandAction, ReadScope, agent_can_see_artifact, agent_can_see_thread,
     authorize_command_with_sql, authorize_read,
 };
-use crate::daemon::Actor;
 use crate::import_scope::encode_imported_author;
 use crate::state::{AgentMeta, MissionMeta};
 use crate::transcript::test_support::{broken_ledger, ledger, seed};

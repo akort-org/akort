@@ -3,20 +3,22 @@
 use std::sync::Arc;
 
 use crate::common;
-use akort_daemon::fixture::ids;
-use akort_daemon::harness::hibernation::Hibernator;
-use akort_daemon::harness::memory::FakeSampler;
-use akort_daemon::harness::pool::{
-    FakeAdapter, LaunchSpec, PoolError, Prepared, RuntimeAdapter, RuntimeClass, RuntimeTable,
-    SessionBinding, SessionKey, SessionLaunch, TurnAttempt, TurnRequest,
+use akort_daemon_harness::hibernation::Hibernator;
+use akort_daemon_harness::memory::FakeSampler;
+use akort_daemon_harness::runner::PoolRunner;
+use akort_daemon_harness::settle::TurnLedger;
+use akort_daemon_kernel::session::{
+    HandleState, LaunchMarker, PoolError, Prepared, RuntimeClass, SessionBinding, SessionHandle,
+    SessionKey, SessionLaunch,
 };
-use akort_daemon::harness::runner::PoolRunner;
-use akort_daemon::harness::session_store::{
-    self as store, HandleState, LaunchMarker, PreparedDelivery, SessionHandle,
-};
-use akort_daemon::harness::settle::TurnLedger;
-use akort_daemon::harness::workspace::{LaunchSpecSource, WorkspaceError};
-use akort_daemon::{AkortDaemon, v1};
+use akort_daemon_mission::harness::session_store::{self as store, PreparedDelivery};
+use akort_daemon_runtime::bound;
+use akort_daemon_runtime::daemon::AkortDaemon;
+use akort_daemon_runtime::fixture::ids;
+use akort_daemon_workspace::harness::workspace::{LaunchSpecSource, WorkspaceError};
+use akort_proto::v1;
+use akort_providers::pool::{FakeAdapter, LaunchSpec, RuntimeAdapter, TurnAttempt, TurnRequest};
+use akort_providers::registry::RuntimeTable;
 use common::*;
 
 struct Specs;
@@ -24,7 +26,7 @@ struct Specs;
 impl LaunchSpecSource for Specs {
     fn launch_spec(
         &self,
-        _: &akort_daemon::state::DaemonState,
+        _: &akort_daemon_kernel::state::DaemonState,
         _: &SessionKey,
     ) -> Result<LaunchSpec, WorkspaceError> {
         Ok(LaunchSpec::default())
@@ -74,7 +76,7 @@ async fn rig(label: &str) -> Rig {
     let binding = SessionBinding::fresh(fake.prepare(&key, &spec).await.expect("prepare"));
     let launch = fake.spawn(&key, &spec, &binding).await.expect("spawn");
     let seeded = key.clone();
-    store::write(&daemon, move |tx| {
+    bound::harness::write(&daemon, move |tx| {
         let mut agent = tx
             .get::<v1::Agent>(&seeded.agent_id)
             .cloned()
@@ -98,13 +100,13 @@ async fn rig(label: &str) -> Rig {
                 health: Some(v1::AccountHealth::Healthy as i32),
                 ..Default::default()
             });
-            akort_daemon::routing::accounts::register_source(
+            akort_daemon_routing::routing::accounts::register_source(
                 tx,
                 &seeded.harness_key,
                 &seeded.account_key,
                 &seeded.account_key,
                 0,
-                akort_daemon::routing::accounts::SourceBinding::OwnHome,
+                akort_daemon_routing::routing::accounts::SourceBinding::OwnHome,
             )
             .expect("source");
         }
@@ -135,7 +137,7 @@ async fn rig(label: &str) -> Rig {
             daemon.clone(),
             Arc::new(FakeSampler::new(10.0)),
             clock(),
-            Arc::new(akort_daemon::process::ProcfsHost),
+            Arc::new(akort_daemon_containment::process::ProcfsHost),
         )
         .with_registry(&registry)
         .with_launch_specs(Arc::new(Specs)),
@@ -313,7 +315,7 @@ async fn an_attachment_free_wake_is_not_replayed_alongside_its_send() {
     let lead = rig.lead.clone();
     rig.daemon
         .host(move |tx| {
-            akort_daemon::mission::waves::enqueue_system_wake(
+            akort_daemon_mission::mission::waves::enqueue_system_wake(
                 tx,
                 &lead,
                 "stage_nudge:replay",
@@ -359,7 +361,7 @@ async fn a_delivered_notice_replays_its_attachment_as_a_reference() {
                 })),
                 ..Default::default()
             });
-            akort_daemon::mission::waves::enqueue_system_wake(
+            akort_daemon_mission::mission::waves::enqueue_system_wake(
                 tx,
                 &lead,
                 "stage_nudge:history",
@@ -406,10 +408,10 @@ async fn assert_delivered_staged_notice_replays_as_text(
                 entity_id: Some(bound_to),
                 ..Default::default()
             };
-            let staged = akort_daemon::state::StagedBinding {
+            let staged = akort_daemon_kernel::state::StagedBinding {
                 principal_id: "watcher-run".into(),
                 environment_id: tx.env.to_owned(),
-                target_key: akort_daemon::staging::target_key(&target),
+                target_key: akort_daemon_kernel::staging::target_key(&target),
             };
             tx.internal()
                 .staged_bindings
@@ -420,13 +422,13 @@ async fn assert_delivered_staged_notice_replays_as_text(
                     "INSERT INTO staged_batches (batch_id, purpose, digest, body, sealed_cursor, sealed_at_ms) VALUES ('watch-batch', ?1, ?2, ?3, 1, 1)",
                     rusqlite::params![
                         purpose as i32,
-                        akort_daemon::staging::digest(body),
+                        akort_daemon_kernel::staging::digest(body),
                         body.as_slice()
                     ],
                 )
-                .map_err(|_| akort_daemon::error::issue(v1::IssueCode::Unsupported))?;
-            let result = tx.make_ref(akort_daemon::staging::STAGED_BATCH_KIND, "watch-batch", 1);
-            akort_daemon::mission::waves::enqueue_system_wake(
+                .map_err(|_| akort_daemon_kernel::error::issue(v1::IssueCode::Unsupported))?;
+            let result = tx.make_ref(akort_daemon_kernel::staging::STAGED_BATCH_KIND, "watch-batch", 1);
+            akort_daemon_mission::mission::waves::enqueue_system_wake(
                 tx,
                 &lead,
                 "watch:staged",
@@ -443,7 +445,7 @@ async fn assert_delivered_staged_notice_replays_as_text(
                 .expect("notice");
             item.turn_id = "turn-earlier".into();
             tx.put(item);
-            akort_daemon::mission::waves::enqueue_system_wake(
+            akort_daemon_mission::mission::waves::enqueue_system_wake(
                 tx,
                 &lead,
                 "stage_nudge:staged",
@@ -517,7 +519,7 @@ async fn replayed(label: &str, items: u64) -> Replayed {
     let agent = spawn_ok(&daemon, ids::AGENT_COORDINATOR, None).await;
     let thread_id = format!("thread-{label}");
     let (pinned, thread) = (claude_key(&agent, "acct"), thread_id.clone());
-    let pin_generation = store::write(&daemon, move |tx| {
+    let pin_generation = bound::harness::write(&daemon, move |tx| {
         let mut row = tx
             .get::<v1::Agent>(&pinned.agent_id)
             .cloned()
@@ -558,12 +560,12 @@ async fn replayed(label: &str, items: u64) -> Replayed {
 
 impl Replayed {
     fn prefix(&self, account: &str) -> String {
-        akort_daemon::handoff::packet_prefix(&claude_key(&self.agent, account))
+        akort_daemon_mission::handoff::packet_prefix(&claude_key(&self.agent, account))
     }
 
     async fn row(&self, account: &str, last_delivered: i64) {
         let key = claude_key(&self.agent, account);
-        store::write(&self.daemon, move |tx| {
+        bound::harness::write(&self.daemon, move |tx| {
             store::put_handle(
                 tx,
                 &SessionHandle {
@@ -595,7 +597,7 @@ impl Replayed {
         artifact_ref: String,
     ) {
         let thread_id = self.thread_id.clone();
-        store::write(&self.daemon, move |tx| {
+        bound::harness::write(&self.daemon, move |tx| {
             tx.sql.execute(
                 "INSERT INTO handoff_packets (packet_id, thread_id, from_generation, to_generation, covered_from, covered_to, artifact_ref)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
@@ -632,7 +634,7 @@ impl Replayed {
             turn_id: turn_id.into(),
             turn_generation: 1,
         };
-        store::write(&self.daemon, move |tx| {
+        bound::harness::write(&self.daemon, move |tx| {
             store::prepare_delivery(tx, &key, &attempt)
         })
         .await
@@ -703,7 +705,8 @@ async fn replay_honors_packet_bounds() {
 async fn owner_packets_ignored_by_replay() {
     let t = replayed("hooks-replay-owner", 10).await;
     let pin = t.pin_generation as u64;
-    let owner_artifact = akort_daemon::handoff::owner_artifact_id(&t.agent, pin, "restart:k1");
+    let owner_artifact =
+        akort_daemon_mission::handoff::owner_artifact_id(&t.agent, pin, "restart:k1");
     for account in ["acct", "acct2", "acct3"] {
         t.row(account, 0).await;
         t.packet(
@@ -727,9 +730,9 @@ async fn owner_packets_ignored_by_replay() {
         "an owner packet alone selects nothing"
     );
 
-    let compact = akort_daemon::handoff::artifact_id(&t.agent, pin);
+    let compact = akort_daemon_mission::handoff::artifact_id(&t.agent, pin);
     let (chunk_id, text) = (format!("{compact}/0"), "compact packet text".to_owned());
-    store::write(&t.daemon, move |tx| {
+    bound::harness::write(&t.daemon, move |tx| {
         tx.put(v1::Chunk {
             r#ref: Some(tx.make_ref("chunks", &chunk_id, 1)),
             ordinal: 0,
@@ -766,7 +769,7 @@ async fn fresh_watermark_survives_reserve_and_retry() {
     let t = replayed("hooks-replay-fresh", 10).await;
     let key = claude_key(&t.agent, "acct");
     let seeded = key.clone();
-    store::write(&t.daemon, move |tx| {
+    bound::harness::write(&t.daemon, move |tx| {
         store::put_handle(
             tx,
             &SessionHandle {
@@ -793,7 +796,7 @@ async fn fresh_watermark_survives_reserve_and_retry() {
         let daemon = t.daemon.clone();
         async move {
             let binding = SessionBinding::fresh(Prepared::default());
-            store::write(&daemon, move |tx| {
+            bound::harness::write(&daemon, move |tx| {
                 let turn = store::turn_fence(tx, &key.agent_id);
                 store::reserve_fresh(tx, &key, &binding, turn)
             })
@@ -805,7 +808,7 @@ async fn fresh_watermark_survives_reserve_and_retry() {
     assert_eq!(reserved.checkpoint_ref.as_deref(), Some("fresh:7"));
 
     let (revert, fence) = (key.clone(), reserved.fence());
-    let reverted = store::write(&t.daemon, move |tx| {
+    let reverted = bound::harness::write(&t.daemon, move |tx| {
         store::revert_unstarted(tx, &revert, fence)
     })
     .await
@@ -816,7 +819,7 @@ async fn fresh_watermark_survives_reserve_and_retry() {
     let retried = reserve(key.clone()).await;
     assert_eq!(retried.checkpoint_ref.as_deref(), Some("fresh:7"));
     let (cancel, fence) = (key.clone(), retried.fence());
-    let cancelled = store::write(&t.daemon, move |tx| {
+    let cancelled = bound::harness::write(&t.daemon, move |tx| {
         store::cancel_reservation(tx, &cancel, fence)
     })
     .await
@@ -834,7 +837,7 @@ async fn fresh_watermark_survives_reserve_and_retry() {
         process_group_token: None,
     };
     let (launching, fence) = (key.clone(), reserved.fence());
-    let turn = store::write(&t.daemon, move |tx| {
+    let turn = bound::harness::write(&t.daemon, move |tx| {
         let turn = store::turn_fence(tx, &launching.agent_id);
         match store::mark_spawning(tx, &launching, fence, turn, None)? {
             store::Spawn::Authorized(spawning) => Ok(spawning),
@@ -844,7 +847,7 @@ async fn fresh_watermark_survives_reserve_and_retry() {
     .await
     .expect("spawning");
     let (recorded_key, recorded_launch, fence) = (key.clone(), launch.clone(), turn.fence());
-    let recorded = store::write(&t.daemon, move |tx| {
+    let recorded = bound::harness::write(&t.daemon, move |tx| {
         store::record_launch(tx, &recorded_key, fence, &recorded_launch)
     })
     .await
@@ -860,7 +863,7 @@ async fn fresh_watermark_survives_reserve_and_retry() {
     );
 
     let (committing, fence) = (key.clone(), recorded.fence());
-    let warm = store::write(&t.daemon, move |tx| {
+    let warm = bound::harness::write(&t.daemon, move |tx| {
         store::commit_resumed(tx, &committing, fence, &launch, 1)
     })
     .await
@@ -911,7 +914,7 @@ async fn held_fresh_retry_does_not_restore_discarded_history() {
     let key = claude_key(&t.agent, "acct");
     t.row("acct", 0).await;
     let recovery_key = key.clone();
-    let waiting = store::write(&t.daemon, move |tx| {
+    let waiting = bound::harness::write(&t.daemon, move |tx| {
         let mut row = store::load(tx.sql, &recovery_key)?.expect("handle");
         row.state = HandleState::Closed;
         row.external_session_id = None;
@@ -946,7 +949,7 @@ async fn held_fresh_retry_does_not_restore_discarded_history() {
     })
     .await
     .expect("release");
-    store::write(&t.daemon, move |tx| {
+    bound::harness::write(&t.daemon, move |tx| {
         let turn = store::turn_fence(tx, &key.agent_id);
         let reserved = store::reserve_resume(tx, &key, waiting.fence(), true)?;
         let store::Spawn::Authorized(spawning) =
@@ -989,14 +992,14 @@ async fn held_fresh_retry_does_not_restore_discarded_history() {
 async fn compact_text_honors_the_advertised_bounds() {
     let t = replayed("hooks-replay-compact-bounds", 10).await;
     let agent = t.agent.clone();
-    let prepared = store::write(&t.daemon, move |tx| {
+    let prepared = bound::harness::write(&t.daemon, move |tx| {
         let pin = tx.get::<v1::Pin>(&agent).cloned().expect("pin");
         let mut from = pin.clone();
         from.generation -= 1;
         from.account_key = "prior".into();
-        akort_daemon::handoff::commit(tx, Some(&from), &pin, v1::ContextPolicy::Compact)
+        akort_daemon_mission::handoff::commit(tx, Some(&from), &pin, v1::ContextPolicy::Compact)
             .expect("compact producer");
-        let key = akort_daemon::handoff::Route::of_pin(&pin).session_key(&agent);
+        let key = akort_daemon_mission::handoff::Route::of_pin(&pin).session_key(&agent);
         let mut row = store::load(tx.sql, &claude_key(&agent, "acct"))?.expect("handle");
         row.key = key.clone();
         row.last_delivered_ordinal = 3;
@@ -1028,7 +1031,7 @@ async fn boot_reconciles_a_held_session_after_stop_releases_its_pin() {
     t.row("acct", 0).await;
     let key = claude_key(&t.agent, "acct");
     let held_key = key.clone();
-    store::write(&t.daemon, move |tx| {
+    bound::harness::write(&t.daemon, move |tx| {
         let row = store::load(tx.sql, &held_key)?.expect("handle");
         store::hold_for_recovery(tx, &held_key, row.fence())?;
         tx.remove::<v1::Pin>(&held_key.agent_id);
@@ -1042,7 +1045,7 @@ async fn boot_reconciles_a_held_session_after_stop_releases_its_pin() {
         t.daemon.clone(),
         Arc::new(FakeSampler::new(10.0)),
         clock(),
-        Arc::new(akort_daemon::process::ProcfsHost),
+        Arc::new(akort_daemon_containment::process::ProcfsHost),
     )
     .with_registry(&registry);
     let reconciled = hibernator
@@ -1056,7 +1059,8 @@ async fn boot_reconciles_a_held_session_after_stop_releases_its_pin() {
 #[test]
 fn retire_marker_parses_command_id_verbatim() {
     let key = claude_key("a", "acct");
-    let intent = akort_daemon::mission::restart_intent_key("a", "owner", "device", "ref@fresh:7");
+    let intent =
+        akort_daemon_mission::mission::restart_intent_key("a", "owner", "device", "ref@fresh:7");
     let row = SessionHandle {
         key,
         state: HandleState::Hibernating,
@@ -1081,7 +1085,7 @@ async fn held_fresh_floor_applies_to_whichever_packet_wins() {
     let key = claude_key(&t.agent, "acct");
     t.row("acct", 0).await;
     let pinned = key.clone();
-    store::write(&t.daemon, move |tx| {
+    bound::harness::write(&t.daemon, move |tx| {
         for _ in 0..3 {
             store::put_live_pin(tx, &pinned);
         }
@@ -1092,7 +1096,7 @@ async fn held_fresh_floor_applies_to_whichever_packet_wins() {
     t.transcript_packet("acct", t.pin_generation + 2, (1, 7))
         .await;
     let recovery_key = key.clone();
-    let waiting = store::write(&t.daemon, move |tx| {
+    let waiting = bound::harness::write(&t.daemon, move |tx| {
         let mut row = store::load(tx.sql, &recovery_key)?.expect("handle");
         row.state = HandleState::Closed;
         row.external_session_id = None;
@@ -1127,7 +1131,7 @@ async fn held_fresh_floor_applies_to_whichever_packet_wins() {
     })
     .await
     .expect("release");
-    store::write(&t.daemon, move |tx| {
+    bound::harness::write(&t.daemon, move |tx| {
         let turn = store::turn_fence(tx, &key.agent_id);
         let reserved = store::reserve_resume(tx, &key, waiting.fence(), true)?;
         let store::Spawn::Authorized(spawning) =
@@ -1168,7 +1172,7 @@ async fn held_fresh_floor_applies_to_whichever_packet_wins() {
 
 #[tokio::test]
 async fn boot_reads_a_verified_native_checkpoint_with_a_pending_discard() {
-    use akort_daemon::harness::hibernation::{CheckpointManifest, Reconciled, write_checkpoint};
+    use akort_daemon_harness::hibernation::{CheckpointManifest, Reconciled, write_checkpoint};
 
     for carries_fresh in [false, true] {
         let t = replayed("hooks-replay-boot-checkpoint", 10).await;
@@ -1176,7 +1180,7 @@ async fn boot_reads_a_verified_native_checkpoint_with_a_pending_discard() {
         t.row("acct", 0).await;
         let hibernating_key = key.clone();
         let state_dir = t.daemon.state_dir().to_owned();
-        store::write(&t.daemon, move |tx| {
+        bound::harness::write(&t.daemon, move |tx| {
             let mut row = store::load(tx.sql, &hibernating_key)?.expect("handle");
             if carries_fresh {
                 row.checkpoint_ref = Some("fresh:7".into());
@@ -1209,7 +1213,7 @@ async fn boot_reads_a_verified_native_checkpoint_with_a_pending_discard() {
             t.daemon.clone(),
             Arc::new(FakeSampler::new(10.0)),
             clock(),
-            Arc::new(akort_daemon::process::ProcfsHost),
+            Arc::new(akort_daemon_containment::process::ProcfsHost),
         )
         .with_registry(&registry);
         let reconciled = hibernator.reconcile_on_boot().await.expect("boot");
@@ -1229,7 +1233,7 @@ async fn pending_discard_floor_clips_whichever_packet_is_selected() {
     t.transcript_packet("acct", pin, (1, 9)).await;
     let key = claude_key(&t.agent, "acct");
     t.row("acct", 0).await;
-    store::write(&t.daemon, move |tx| {
+    bound::harness::write(&t.daemon, move |tx| {
         let mut row = store::load(tx.sql, &key)?.expect("handle");
         row.checkpoint_ref = Some("fresh:7|handoff:unused".into());
         store::put_handle(tx, &row)

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Cases C and F: the catalogue survives a restart and follows the server's list.
 
-use akort_daemon::v1;
+use akort_proto::v1;
 
 use super::accounts::{MODEL, send_and_get_reply};
 use super::api::{Api, accepted};

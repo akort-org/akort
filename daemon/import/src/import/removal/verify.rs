@@ -4,6 +4,8 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
+use akort_daemon_kernel::session::{MIGRATED_THREAD_META_PREFIX, MigratedThreadMeta};
+use akort_daemon_workspace::harness::workspace::DIR_BINDING_KIND;
 use akort_proto::v1;
 use prost::Message;
 use rusqlite::{Connection, params};
@@ -11,8 +13,6 @@ use rusqlite::{Connection, params};
 use super::footprint::{Footprint, foreign_references};
 use crate::docs::{REPO_BINDING_KIND, bound_root};
 use crate::error::{DaemonError, Rejection, gate_blocked, unsupported};
-use crate::harness::session_store::{MIGRATED_THREAD_META_PREFIX, MigratedThreadMeta};
-use crate::harness::workspace::DIR_BINDING_KIND;
 use crate::import::commit::tree::{initial_agent_meta, initial_mission_meta, initial_node_meta};
 use crate::import::source::SourceKind;
 use crate::import::store::{ImportRecord, ImportRow};

@@ -4,7 +4,7 @@ use akort_client::{
     AkortClient, AkortStore, BackendMode, ClientError, Collection, GrpcAuth, InterestPhase,
     InterestSpec, ShadowBackend, connect_with_auth, v1,
 };
-use akort_daemon::fixture::ids::{DEVICE_PHONE, DEVICE_PHONE_CREDENTIAL};
+use akort_daemon_runtime::fixture::ids::{DEVICE_PHONE, DEVICE_PHONE_CREDENTIAL};
 use tokio_stream::StreamExt;
 
 use super::{

@@ -1,17 +1,18 @@
 use std::collections::BTreeSet;
 
+use akort_daemon_authz::authz::{self, ActorKind, CanonicalRole, ReadScope};
+use akort_daemon_mission::mission;
+use akort_daemon_plan_engine::plan_engine;
 use akort_proto::v1;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::Digest;
 
-use crate::authz::{self, ActorKind, CanonicalRole, ReadScope};
 use crate::daemon::{Actor, AkortDaemon};
 use crate::mcp::McpError;
 use crate::mcp::catalog::{self, Access, DELEGATE_CUSTOM_TOOL_NAME, McpTool};
 pub(crate) use crate::spawn_admission as spawn;
 use crate::state::{DaemonState, ref_id};
-use crate::{mission, plan_engine};
 
 mod actions;
 mod adopt;
@@ -175,7 +176,7 @@ fn list_all_tools() -> Vec<ToolDefinition> {
 }
 
 async fn read_custom_role_keys(daemon: &AkortDaemon) -> Result<Vec<String>, McpError> {
-    let prefix = crate::harness::ROLE_CONFIG_META_PREFIX;
+    let prefix = akort_daemon_mission::harness::ROLE_CONFIG_META_PREFIX;
     let keys = daemon
         .query_ledger(move |conn| {
             let mut stmt = conn.prepare(
@@ -1103,8 +1104,9 @@ pub async fn dispatch_builtin_tool(
 
 #[cfg(test)]
 mod narrowing_tests {
+    use akort_daemon_authz::authz::BuiltInTool;
+
     use super::*;
-    use crate::authz::BuiltInTool;
 
     fn surface(entries: Option<&[&str]>) -> RoleSurface {
         RoleSurface {

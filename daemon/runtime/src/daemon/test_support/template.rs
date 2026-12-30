@@ -38,7 +38,9 @@ pub(in crate::daemon) fn open_in(
     let database = config.state_dir.join(DATABASE_FILE);
     if !database.try_exists()? {
         let template = template_for(run, &config);
-        drop(crate::ipc::open_verified_state_dir(&config.state_dir)?);
+        drop(akort_daemon_kernel::ipc::open_verified_state_dir(
+            &config.state_dir,
+        )?);
         std::fs::copy(&template, &database)
             .unwrap_or_else(|error| panic!("copy {template:?} to {database:?}: {error}"));
     }
@@ -70,7 +72,10 @@ fn publish(run: &Path, template: &Path, build: impl FnOnce(&Path)) {
         return;
     }
     let scratch = TempDir(run.join(format!("akort-template-{}", uuid::Uuid::now_v7())));
-    drop(crate::ipc::open_verified_state_dir(&scratch.0).expect("create the template's folder"));
+    drop(
+        akort_daemon_kernel::ipc::open_verified_state_dir(&scratch.0)
+            .expect("create the template's folder"),
+    );
     build(&scratch.0);
     let built = scratch.0.join(DATABASE_FILE);
     let wal = scratch.0.join(format!("{DATABASE_FILE}-wal"));
