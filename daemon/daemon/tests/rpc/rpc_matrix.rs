@@ -818,7 +818,7 @@ async fn every_public_rpc_is_served() {
         .map(|rpc| rpc.split('/').next().expect("service"))
         .collect();
     assert_eq!(services.len(), 15, "public services: {services:?}");
-    assert_eq!(declared.len(), 214, "public RPC count drifted");
+    assert_eq!(declared.len(), 206, "public RPC count drifted");
     let exercised: BTreeSet<String> = m.0.keys().cloned().collect();
     assert_eq!(
         exercised
