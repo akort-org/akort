@@ -309,6 +309,7 @@ public struct ThreadView: View {
                                     VStack(alignment: .leading, spacing: 6) {
                                         HStack {
                                             Text(item.body)
+                                                .textSelection(.enabled)
                                                 .font(AkortTypography.body)
                                                 .foregroundStyle(AkortColor.body)
                                             Spacer()
@@ -316,19 +317,24 @@ public struct ThreadView: View {
                                                 .font(AkortTypography.badge)
                                                 .foregroundStyle(AkortColor.stateQueued)
                                         }
+                                        if let code = item.refusedCode {
+                                            RefusedOutboxNotice(code: code)
+                                        }
                                         HStack(spacing: 8) {
-                                            Button {
-                                                editingOutboxItem = item
-                                                editingOutboxText = item.body
-                                            } label: {
-                                                Text(String(localized: "chat.thread.outbox_edit", table: "Chat"))
-                                                    .font(AkortTypography.badge)
-                                                    .foregroundStyle(AkortColor.ink)
-                                                    .padding(.horizontal, 10)
-                                                    .frame(minHeight: AkortMetrics.minHitTarget)
-                                                    .background(AkortColor.raised, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                            if item.refusedCode == nil {
+                                                Button {
+                                                    editingOutboxItem = item
+                                                    editingOutboxText = item.body
+                                                } label: {
+                                                    Text(String(localized: "chat.thread.outbox_edit", table: "Chat"))
+                                                        .font(AkortTypography.badge)
+                                                        .foregroundStyle(AkortColor.ink)
+                                                        .padding(.horizontal, 10)
+                                                        .frame(minHeight: AkortMetrics.minHitTarget)
+                                                        .background(AkortColor.raised, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                                }
+                                                .accessibilityIdentifier("thread.outbox.edit.\(item.clientRequestId)")
                                             }
-                                            .accessibilityIdentifier("thread.outbox.edit.\(item.clientRequestId)")
 
                                             Button {
                                                 Task { await store.cancelOutboxEntry(clientRequestId: item.clientRequestId) }

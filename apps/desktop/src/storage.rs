@@ -554,7 +554,7 @@ mod tests {
         });
         b1.put_intents.push(PendingIntent {
             client_request_id: "req-1".to_owned(),
-            method: "queue".to_owned(),
+            method: "send".to_owned(),
             payload: payload.clone(),
         });
         block_on(storage.commit(b1)).unwrap();
@@ -574,7 +574,7 @@ mod tests {
         assert_eq!(loaded1.cursors["env"].cursor, 42);
         assert_eq!(loaded1.cursors["env"].stream_epoch, "epoch-7");
         assert_eq!(loaded1.intents.len(), 1);
-        assert_eq!(loaded1.intents["req-1"].method, "queue");
+        assert_eq!(loaded1.intents["req-1"].method, "send");
         assert_eq!(loaded1.intents["req-1"].payload, payload);
 
         let loaded2 = block_on(reopened.load(s2.clone())).unwrap();
@@ -646,7 +646,7 @@ mod tests {
         let mut batch = LocalBatch::new(scope("env-local", "desktop-local"));
         batch.put_intents.push(PendingIntent {
             client_request_id: "req-perm".to_owned(),
-            method: "queue".to_owned(),
+            method: "send".to_owned(),
             payload: vec![1, 2, 3, 4],
         });
         block_on(storage.commit(batch)).unwrap();
@@ -695,7 +695,7 @@ mod tests {
             let mut batch = LocalBatch::new(scope("e", "d"));
             batch.put_intents.push(PendingIntent {
                 client_request_id: "r2".to_owned(),
-                method: "queue".to_owned(),
+                method: "send".to_owned(),
                 payload: vec![9],
             });
             let commit_err = block_on(storage.commit(batch)).unwrap_err();
@@ -740,7 +740,7 @@ mod tests {
         let mut batch = LocalBatch::new(scope("e", "d"));
         batch.put_intents.push(PendingIntent {
             client_request_id: "r1".to_owned(),
-            method: "queue".to_owned(),
+            method: "send".to_owned(),
             payload: vec![1],
         });
         assert!(matches!(
@@ -768,7 +768,7 @@ mod tests {
                     let mut batch = LocalBatch::new(sc);
                     batch.put_intents.push(PendingIntent {
                         client_request_id: format!("req-{i:02}"),
-                        method: "queue".to_owned(),
+                        method: "send".to_owned(),
                         payload: vec![i as u8],
                     });
                     batch.put_cursors.push(AppliedCursor {
@@ -852,7 +852,7 @@ mod tests {
                 .await
                 .unwrap();
             let req_id = "01950000-0000-7000-8000-000000000001";
-            let pending_req = v1::QueueRequest {
+            let pending_req = v1::SendRequest {
                 meta: Some(v1::CommandMeta {
                     client_request_id: req_id.to_owned(),
                     target: Some(target),
@@ -860,12 +860,14 @@ mod tests {
                     device_id: "desktop-local".to_owned(),
                 }),
                 message_ref: Some(staged_ref),
+                delivery_mode: Some(v1::SendDeliveryMode::Queue as i32),
+                ..Default::default()
             };
             let mut batch = LocalBatch::new(dev_scope.clone());
             batch.put_intents.push(PendingIntent {
                 client_request_id: req_id.to_owned(),
-                method: "queue".to_owned(),
-                payload: akort_client::Command::Queue(pending_req).encode(),
+                method: "send".to_owned(),
+                payload: akort_client::Command::Send(pending_req).encode(),
             });
             storage1.commit(batch).await.unwrap();
             drop(store1);

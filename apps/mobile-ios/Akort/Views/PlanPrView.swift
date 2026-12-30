@@ -844,22 +844,28 @@ public struct PlanPrView: View {
                             .foregroundStyle(AkortColor.muted)
 
                         Text(item.body)
+                            .textSelection(.enabled)
                             .font(AkortTypography.body)
                             .foregroundStyle(AkortColor.ink)
 
+                        if let code = item.refusedCode {
+                            RefusedOutboxNotice(code: code)
+                        }
                         HStack(spacing: 8) {
-                            Button {
-                                editedOutboxBody = item.body
-                                editingOutboxItem = item
-                            } label: {
-                                Text("plan_pr.queue.edit")
-                                    .font(AkortTypography.badge)
-                                    .foregroundStyle(AkortColor.ink)
-                                    .padding(.horizontal, 12)
-                                    .frame(minHeight: AkortMetrics.minHitTarget)
-                                    .background(AkortColor.tray, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            if item.refusedCode == nil {
+                                Button {
+                                    editedOutboxBody = item.body
+                                    editingOutboxItem = item
+                                } label: {
+                                    Text("plan_pr.queue.edit")
+                                        .font(AkortTypography.badge)
+                                        .foregroundStyle(AkortColor.ink)
+                                        .padding(.horizontal, 12)
+                                        .frame(minHeight: AkortMetrics.minHitTarget)
+                                        .background(AkortColor.tray, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                }
+                                .accessibilityIdentifier("plan_pr.queue.edit.\(item.clientRequestId)")
                             }
-                            .accessibilityIdentifier("plan_pr.queue.edit.\(item.clientRequestId)")
 
                             Button {
                                 cancelOutboxTarget = item

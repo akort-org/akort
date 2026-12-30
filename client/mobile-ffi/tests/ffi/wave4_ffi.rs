@@ -99,7 +99,7 @@ struct FakeState {
     update_calls: Mutex<Vec<&'static str>>,
     routes: Mutex<Vec<v1::SetAgentRouteRequest>>,
     staged: Mutex<Vec<Vec<u8>>>,
-    queued: Mutex<Vec<v1::QueueRequest>>,
+    queued: Mutex<Vec<v1::SendRequest>>,
     queue_mode: Mutex<QueueMode>,
     delivered: Mutex<usize>,
     fail_ids: Mutex<std::collections::BTreeSet<String>>,
@@ -119,9 +119,11 @@ struct FakeState {
     push_token_requests: Mutex<Vec<v1::RegisterPushTokenRequest>>,
     sync_fail_next: Mutex<usize>,
     queue_accept_any_fence: Mutex<bool>,
+    /// The mission's owner epoch after a change of owner; a queued send fenced on another one is refused.
+    moved_owner_epoch: Mutex<Option<u64>>,
 }
 
-/// How the fake answers `Queue`: pass to Shadow, hold until released, or lose every send.
+/// How the fake answers a queued `Send`: pass to Shadow, hold until released, or lose every send.
 #[derive(Default)]
 enum QueueMode {
     #[default]
@@ -165,7 +167,6 @@ impl FakeClient {
 
 impl AkortClient for FakeClient {
     delegate! {
-        list_projects(ListProjectsRequest) -> ListProjectsResponse;
         list_imports(ListImportsRequest) -> ListImportsResponse;
         list_import_items(ListImportItemsRequest) -> ListImportItemsResponse;
         list_missions(ListMissionsRequest) -> ListMissionsResponse;
@@ -181,7 +182,6 @@ impl AkortClient for FakeClient {
         list_chunks(ListChunksRequest) -> ListChunksResponse;
         list_thread_read_grants(ListThreadReadGrantsRequest) -> ListThreadReadGrantsResponse;
         get_receipt(ReceiptQuery) -> ReceiptLookup;
-        create_project(CreateProjectRequest) -> Receipt;
         preview_import(PreviewImportRequest) -> Receipt;
         stage_import(StageImportRequest) -> Receipt;
         commit_import(CommitImportRequest) -> Receipt;
@@ -189,7 +189,6 @@ impl AkortClient for FakeClient {
         remove_import(RemoveImportRequest) -> Receipt;
         create_mission(CreateMissionRequest) -> Receipt;
         archive_mission(ArchiveMissionRequest) -> Receipt;
-        send(SendRequest) -> Receipt;
         edit_queue(EditQueueRequest) -> Receipt;
         steer(SteerRequest) -> Receipt;
         update_stage(UpdateStageRequest) -> Receipt;
@@ -201,7 +200,6 @@ impl AkortClient for FakeClient {
         revoke_thread_read_grant(RevokeThreadReadGrantRequest) -> Receipt;
         list_subtree(ListSubtreeRequest) -> ListSubtreeResponse;
         list_ancestors(ListAncestorsRequest) -> ListAncestorsResponse;
-        list_folded_milestones(ListFoldedMilestonesRequest) -> ListFoldedMilestonesResponse;
         list_wave_members(ListWaveMembersRequest) -> ListWaveMembersResponse;
         list_watchers(ListWatchersRequest) -> ListWatchersResponse;
         list_watcher_runs(ListWatcherRunsRequest) -> ListWatcherRunsResponse;
@@ -226,7 +224,6 @@ impl AkortClient for FakeClient {
         list_recovery_outcomes(ListRecoveryOutcomesRequest) -> ResumeAllResponse;
         list_nodes(ListNodesRequest) -> ListNodesResponse;
         list_edges(ListEdgesRequest) -> ListEdgesResponse;
-        list_delta(ListDeltaRequest) -> ListDeltaResponse;
         list_findings(ListFindingsRequest) -> ListFindingsResponse;
         list_milestones(ListMilestonesRequest) -> ListMilestonesResponse;
         list_milestone_range(ListMilestoneRangeRequest) -> ListMilestoneRangeResponse;
@@ -308,8 +305,6 @@ impl AkortClient for FakeClient {
         list_waiters(ListWaitersRequest) -> ListWaitersResponse;
         list_host_receipts(ListHostReceiptsRequest) -> ListHostReceiptsResponse;
         list_handoffs(ListHandoffsRequest) -> ListHandoffsResponse;
-        begin_pairing(BeginPairingRequest) -> Receipt;
-        pair_device(PairDeviceRequest) -> Receipt;
         revoke_device(RevokeDeviceRequest) -> Receipt;
         link_environment(LinkEnvironmentRequest) -> Receipt;
         unlink_environment(UnlinkEnvironmentRequest) -> Receipt;
@@ -438,7 +433,10 @@ impl AkortClient for FakeClient {
         self.inner.stage_batch(request)
     }
 
-    fn queue(&self, request: v1::QueueRequest) -> Rpc<v1::Receipt> {
+    fn send(&self, request: v1::SendRequest) -> Rpc<v1::Receipt> {
+        if request.delivery_mode != Some(v1::SendDeliveryMode::Queue as i32) {
+            return self.inner.send(request);
+        }
         self.state.queued.lock().push(request.clone());
         if *self.state.queue_accept_any_fence.lock() {
             *self.state.delivered.lock() += 1;
@@ -456,6 +454,23 @@ impl AkortClient for FakeClient {
         if self.state.fail_ids.lock().contains(&id) {
             return ready_rpc(Err(ClientError::Transport("reply lost".into())));
         }
+        if let Some(current) = *self.state.moved_owner_epoch.lock() {
+            let target = request.meta.as_ref().and_then(|m| m.target.clone());
+            if target.as_ref().map(|t| t.owner_epoch) != Some(current) {
+                return ready_rpc(Ok(v1::Receipt {
+                    client_request_id: id,
+                    target,
+                    phase: Some(v1::ReceiptPhase::Rejected as i32),
+                    revision: current,
+                    issue: Some(v1::Issue {
+                        code: Some(v1::IssueCode::RevisionConflict as i32),
+                        current_revision: Some(current),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }));
+            }
+        }
         let mode = std::mem::take(&mut *self.state.queue_mode.lock());
         let state = self.state.clone();
         let deliver = move |call: Rpc<v1::Receipt>| -> Rpc<v1::Receipt> {
@@ -466,7 +481,7 @@ impl AkortClient for FakeClient {
             })
         };
         match mode {
-            QueueMode::Delegate => deliver(self.inner.queue(request)),
+            QueueMode::Delegate => deliver(self.inner.send(request)),
             QueueMode::Fail => {
                 *self.state.queue_mode.lock() = QueueMode::Fail;
                 ready_rpc(Err(ClientError::Transport("reply lost".into())))
@@ -476,7 +491,7 @@ impl AkortClient for FakeClient {
                 Box::pin(async move {
                     let _ = entered.send(());
                     let _ = release.await;
-                    deliver(inner.queue(request)).await
+                    deliver(inner.send(request)).await
                 })
             }
         }
@@ -1874,7 +1889,12 @@ fn offline_outbox_entries_can_be_edited_and_cancelled() {
     let session = shadow_session();
     session.set_offline(true);
     let queued = session
-        .queue_message(THREAD_COORDINATOR.to_owned(), "first draft".to_owned())
+        .queue_message_fenced(
+            THREAD_COORDINATOR.to_owned(),
+            "first draft".to_owned(),
+            0,
+            1,
+        )
         .unwrap();
     assert_eq!(queued.phase, MobileReceiptPhase::PendingOffline);
     let id = queued.client_request_id;
@@ -2191,7 +2211,7 @@ fn route_execution_mode_round_trips_onto_the_wire() {
 fn queue_offline(session: &Arc<MobileSession>, body: &str) -> String {
     session.set_offline(true);
     let receipt = session
-        .queue_message(THREAD_COORDINATOR.to_owned(), body.to_owned())
+        .queue_message_fenced(THREAD_COORDINATOR.to_owned(), body.to_owned(), 0, 1)
         .unwrap();
     assert_eq!(receipt.phase, MobileReceiptPhase::PendingOffline);
     session.set_offline(false);
@@ -2220,7 +2240,7 @@ fn outbox_edit_and_cancel_are_refused_while_flush_owns_the_entry() {
     };
     entered_rx
         .recv_timeout(TIMEOUT)
-        .expect("flush reached Queue");
+        .expect("flush reached the queued send");
 
     assert!(is_conflict(
         session.edit_outbox_entry(id.clone(), "edited body".to_owned())
@@ -2720,7 +2740,7 @@ fn clearing_an_unclaimed_intent_retires_its_queued_row_in_the_same_write() {
     let mut put = LocalBatch::new(scope.clone());
     put.put_intents.push(PendingIntent {
         client_request_id: id.clone(),
-        method: "queue".to_owned(),
+        method: "send".to_owned(),
         payload: Vec::new(),
     });
     rt.block_on(storage.commit(put)).unwrap();
@@ -2768,7 +2788,7 @@ fn fetch_artifact_rejects_empty_non_final_chunks_but_serves_empty_artifacts() {
     assert_eq!((empty.total_bytes, empty.bytes.len()), (0, 0));
 }
 
-/// Leaves `client_request_id` exactly as an earlier flush whose reply was lost would: a persisted, unsettled Queue intent.
+/// Leaves `client_request_id` exactly as an earlier flush whose reply was lost would: a persisted, unsettled queued-send intent.
 fn uncertain_queue_send(session: &Arc<MobileSession>, client_request_id: &str, body: &str) {
     let store = session.store().clone();
     let scope = session.scope().clone();
@@ -2783,7 +2803,7 @@ fn uncertain_queue_send(session: &Arc<MobileSession>, client_request_id: &str, b
                 .snapshot()
                 .agent_by_thread(THREAD_COORDINATOR)
                 .and_then(|a| a.r#ref.as_ref().map(|r| r.id.clone()));
-            let request = v1::QueueRequest {
+            let request = v1::SendRequest {
                 meta: Some(v1::CommandMeta {
                     client_request_id: client_request_id.to_owned(),
                     target: Some(v1::Target {
@@ -2796,10 +2816,12 @@ fn uncertain_queue_send(session: &Arc<MobileSession>, client_request_id: &str, b
                     device_id: scope.device_id.clone(),
                 }),
                 message_ref: Some(message_ref),
+                delivery_mode: Some(v1::SendDeliveryMode::Queue as i32),
+                ..Default::default()
             };
             assert!(
                 store
-                    .submit(akort_client::Command::Queue(request))
+                    .submit(akort_client::Command::Send(request))
                     .await
                     .is_err()
             );
@@ -3088,6 +3110,118 @@ fn suspend_resume_and_fenced_outbox_auto_flush() {
     let meta = wire.meta.expect("meta");
     assert_eq!(meta.expected_revision, 42);
     assert_eq!(meta.target.expect("target").owner_epoch, 9);
+    session.close();
+}
+
+/// The refused draft is on screen with its reason, survives another flush unsent, and leaves only when discarded.
+fn assert_refused_until_discarded(
+    session: &Arc<MobileSession>,
+    state: &FakeState,
+    id: &str,
+    body: &str,
+) {
+    let sends = state.queued.lock().len();
+    let outbox = session.snapshot().outbox;
+    assert_eq!(outbox.len(), 1);
+    assert_eq!(
+        (
+            outbox[0].client_request_id.as_str(),
+            outbox[0].body.as_str(),
+            outbox[0].refused_code.as_deref(),
+        ),
+        (id, body, Some("RevisionConflict"))
+    );
+    assert!(session.flush_outbox().unwrap().is_empty());
+    assert_eq!(state.queued.lock().len(), sends, "never sent again");
+    assert_eq!(session.snapshot().outbox.len(), 1);
+    assert!(is_conflict(
+        session.edit_outbox_entry(id.to_owned(), "changed".to_owned())
+    ));
+    assert!(session.cancel_outbox_entry(id.to_owned()).unwrap());
+    assert!(session.snapshot().outbox.is_empty());
+}
+
+#[test]
+fn a_draft_from_before_a_change_of_owner_is_refused_on_reconnect_and_stays_visible() {
+    let state = Arc::new(FakeState::default());
+    let (session, _) = fake_session(state.clone());
+    let id = queue_offline(&session, "for the old owner");
+    *state.moved_owner_epoch.lock() = Some(2);
+
+    let receipts = session.flush_outbox().unwrap();
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(receipts[0].phase, MobileReceiptPhase::Rejected);
+    assert_eq!(*state.delivered.lock(), 0);
+    assert_refused_until_discarded(&session, &state, &id, "for the old owner");
+    session.close();
+}
+
+#[test]
+fn a_lost_send_refused_after_a_change_of_owner_stays_visible() {
+    let state = Arc::new(FakeState::default());
+    let (session, _) = fake_session(state.clone());
+    let id = queue_offline(&session, "sent into the void");
+    *state.queue_mode.lock() = QueueMode::Fail;
+    assert!(session.flush_outbox().is_err());
+    assert!(session.storage().has_pending_intent(session.scope(), &id));
+
+    *state.queue_mode.lock() = QueueMode::Delegate;
+    *state.moved_owner_epoch.lock() = Some(2);
+    session.flush_outbox().unwrap();
+    assert!(!session.storage().has_pending_intent(session.scope(), &id));
+    assert_eq!(*state.delivered.lock(), 0);
+    assert_refused_until_discarded(&session, &state, &id, "sent into the void");
+    session.close();
+}
+
+#[test]
+fn a_draft_with_the_same_owner_is_delivered_although_the_agent_moved() {
+    let state = Arc::new(FakeState::default());
+    let (session, controls) = fake_session(state.clone());
+    let snap = session.snapshot();
+    let mission = snap.missions.iter().find(|m| m.id == MISSION_LIVE).unwrap();
+    let owner_epoch = mission.owner_epoch;
+    assert_ne!(owner_epoch, 0, "a mission always has an owner epoch");
+    let revision = |snap: &MobileSnapshot| {
+        let mut agents = snap.agents.iter();
+        agents.find(|a| a.id == AGENT_COORDINATOR).unwrap().revision
+    };
+    let before = revision(&snap);
+
+    session.set_offline(true);
+    session
+        .queue_message_fenced(
+            THREAD_COORDINATOR.to_owned(),
+            "still yours".to_owned(),
+            0,
+            owner_epoch,
+        )
+        .unwrap();
+    inject(
+        &controls,
+        ScenarioInput::LinkDown {
+            agent_ids: vec![AGENT_COORDINATOR.to_owned()],
+        },
+    );
+    inject(
+        &controls,
+        ScenarioInput::LinkUp {
+            recovery_paused: Vec::new(),
+        },
+    );
+    session.set_offline(false);
+    session
+        .wait_until(|s| revision(s) > before, TIMEOUT)
+        .unwrap();
+
+    let receipts = session.flush_outbox().unwrap();
+    assert_eq!(receipts.len(), 1);
+    assert!(is_completed(&receipts[0]), "{:?}", receipts[0]);
+    let wire = state.queued.lock().pop().expect("wire send request");
+    let meta = wire.meta.expect("meta");
+    assert_eq!(meta.expected_revision, 0);
+    assert_eq!(meta.target.expect("target").owner_epoch, owner_epoch);
+    assert!(session.snapshot().outbox.is_empty());
     session.close();
 }
 

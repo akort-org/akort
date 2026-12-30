@@ -137,6 +137,7 @@ data class MissionRow(
     val activeAgentCount: Int,
     val updatedLabel: String,
     val rootThreadId: String,
+    val ownerEpoch: Long,
     val rootAgentId: String = "",
     val pausePhase: String = ""
 ) {
@@ -315,7 +316,8 @@ data class PendingOutboxItem(
     val body: String,
     val createdAtLabel: String,
     val environmentId: String = "env-studio",
-    val deviceId: String = "android-local"
+    val deviceId: String = "android-local",
+    val refusedCode: String? = null
 )
 
 data class TreeNodeRow(
@@ -1021,9 +1023,7 @@ interface AkortMobileClient {
     suspend fun refreshSnapshot() {}
     suspend fun sendMessage(threadId: String, text: String): ReceiptRecord =
         throw UnsupportedOperationException("sendMessage is not implemented by ${mode::class.simpleName}")
-    suspend fun queueMessage(threadId: String, text: String): ReceiptRecord
-    suspend fun queueMessageFenced(threadId: String, text: String, expectedRevision: Long, ownerEpoch: Long): ReceiptRecord =
-        throw UnsupportedOperationException("queueMessageFenced is not implemented by ${mode::class.simpleName}")
+    suspend fun queueMessageFenced(threadId: String, text: String, expectedRevision: Long, ownerEpoch: Long): ReceiptRecord
     suspend fun steerAgent(
         agentId: String,
         turnId: String = "",
@@ -1211,11 +1211,6 @@ class ShadowAkortMobileClient(override val mode: BackendMode = BackendMode.Shado
         isOffline = offline
     }
 
-    fun pendingOutboxSnapshot(): List<PendingOutboxItem> = pendingOutbox.toList()
-
-    fun queuedMessage(threadId: String, messageId: String): ThreadMessage? =
-        queuedMessagesByThread[threadId]?.firstOrNull { it.id == messageId }
-
     fun queueLocally(threadId: String, text: String): ReceiptRecord {
         val trimmed = text.trim()
         val clientRequestId = UUID.randomUUID().toString()
@@ -1285,8 +1280,6 @@ class ShadowAkortMobileClient(override val mode: BackendMode = BackendMode.Shado
         )
         return ReceiptRecord(clientRequestId, ReceiptPhase.Completed, receiptRevision, resultId = clientRequestId)
     }
-
-    override suspend fun queueMessage(threadId: String, text: String): ReceiptRecord = queueLocally(threadId, text)
 
     override suspend fun queueMessageFenced(threadId: String, text: String, expectedRevision: Long, ownerEpoch: Long): ReceiptRecord {
         require(expectedRevision >= 0L) { "expectedRevision must be non-negative" }
@@ -1845,6 +1838,7 @@ class ShadowAkortMobileClient(override val mode: BackendMode = BackendMode.Shado
             6,
             "14s",
             "thread-atlas-root",
+            ownerEpoch = 1L,
             rootAgentId = "node-root",
             pausePhase = if ("mission-atlas" in pausedMissionIds) "Paused" else "Live"
         ),
@@ -1858,6 +1852,7 @@ class ShadowAkortMobileClient(override val mode: BackendMode = BackendMode.Shado
             3,
             "2m",
             "thread-beacon-root",
+            ownerEpoch = 1L,
             rootAgentId = "node-root",
             pausePhase = if ("mission-beacon" in pausedMissionIds) "Paused" else "Live"
         ),
@@ -1871,6 +1866,7 @@ class ShadowAkortMobileClient(override val mode: BackendMode = BackendMode.Shado
             2,
             "9m",
             "thread-cedar-root",
+            ownerEpoch = 1L,
             rootAgentId = "node-root",
             pausePhase = if ("mission-cedar" in pausedMissionIds) "Paused" else "Live"
         )
@@ -3329,24 +3325,6 @@ class AkortMobileViewModel(
         }
     }
 
-    fun queueMessageFenced(threadId: String, text: String, expectedRevision: Long, ownerEpoch: Long) {
-        val trimmed = text.trim()
-        if (trimmed.isEmpty()) return
-        launchAction {
-            val receipt = client.queueMessageFenced(threadId, trimmed, expectedRevision, ownerEpoch)
-            if (!receipt.isConfirmed) throw BridgeReceiptException("queueMessageFenced", receipt)
-            val outbox = client.fetchPendingOutbox()
-            val messages = client.fetchThreadMessages(threadId)
-            _uiState.update { state ->
-                state.copy(
-                    pendingOutbox = outbox,
-                    messagesByThread = state.messagesByThread + (threadId to messages),
-                    draftsByThread = clearedDraft(state.draftsByThread, threadId, trimmed)
-                )
-            }
-        }
-    }
-
     fun steerAgent(
         agentId: String,
         text: String? = null,
@@ -3480,25 +3458,24 @@ class AkortMobileViewModel(
     fun queueMessage(threadId: String, text: String) {
         val trimmed = text.trim()
         if (trimmed.isEmpty()) return
-        val shadow = client as? ShadowAkortMobileClient
-        if (shadow != null) {
-            applyShadowQueue(shadow, threadId, trimmed)
-            return
-        }
         viewModelScope.launch { queueMessageAsync(threadId, trimmed) }
+    }
+
+    /** The owner epoch of the thread's mission; throws when the mission is unknown, so nothing is queued without a fence. */
+    private suspend fun missionOwnerEpoch(threadId: String): Long {
+        val missions = client.fetchMissions()
+        val mission = missions.firstOrNull { it.rootThreadId == threadId }
+            ?: missions.firstOrNull { row -> client.fetchTreeNodes(row.id).any { it.threadId == threadId } }
+        return mission?.ownerEpoch?.takeIf { it > 0L }
+            ?: throw IllegalStateException("The mission of thread $threadId is not loaded, so the message was not queued. Refresh and try again.")
     }
 
     suspend fun queueMessageAsync(threadId: String, text: String) {
         val trimmed = text.trim()
         if (trimmed.isEmpty()) return
-        val shadow = client as? ShadowAkortMobileClient
-        if (shadow != null) {
-            applyShadowQueue(shadow, threadId, trimmed)
-            return
-        }
         try {
-            val receipt = client.queueMessage(threadId, trimmed)
-            if (!receipt.isConfirmed) throw BridgeReceiptException("queueMessage", receipt)
+            val receipt = client.queueMessageFenced(threadId, trimmed, expectedRevision = 0L, ownerEpoch = missionOwnerEpoch(threadId))
+            if (!receipt.isConfirmed) throw BridgeReceiptException("queueMessageFenced", receipt)
             val outbox = client.fetchPendingOutbox()
             val messages = client.fetchThreadMessages(threadId)
             _uiState.update { state ->
@@ -3513,28 +3490,6 @@ class AkortMobileViewModel(
             throw cancelled
         } catch (error: Throwable) {
             reportBridgeError(error)
-        }
-    }
-
-    private fun applyShadowQueue(shadow: ShadowAkortMobileClient, threadId: String, trimmed: String) {
-        val receipt = shadow.queueLocally(threadId, trimmed)
-        if (!receipt.isConfirmed) {
-            reportBridgeError(BridgeReceiptException("queueMessage", receipt))
-            return
-        }
-        val queued = receipt.resultId?.let { shadow.queuedMessage(threadId, it) }
-        _uiState.update { state ->
-            val messages = if (queued != null) {
-                state.messagesByThread + (threadId to state.messagesByThread[threadId].orEmpty() + queued)
-            } else {
-                state.messagesByThread
-            }
-            state.copy(
-                pendingOutbox = shadow.pendingOutboxSnapshot(),
-                messagesByThread = messages,
-                draftsByThread = clearedDraft(state.draftsByThread, threadId, trimmed),
-                lastBridgeError = null
-            )
         }
     }
 
@@ -4513,7 +4468,7 @@ interface FfiSessionBridge {
 
     suspend fun snapshot(): FfiSnapshotRecord
     suspend fun refreshSnapshot()
-    suspend fun queueMessage(threadId: String, text: String): ReceiptRecord
+    suspend fun queueMessageFenced(threadId: String, text: String, expectedRevision: Long, ownerEpoch: Long): ReceiptRecord
     suspend fun answerRequest(requestId: String, answer: String, optionKey: String? = null): ReceiptRecord
     suspend fun fetchPendingOutbox(): List<PendingOutboxItem>
     suspend fun fetchDesignGates(): List<DesignGateRecord>
@@ -4609,8 +4564,6 @@ interface FfiSessionBridge {
         throw UnsupportedOperationException("pauseMission is not implemented")
     suspend fun resumeMission(missionId: String): ReceiptRecord =
         throw UnsupportedOperationException("resumeMission is not implemented")
-    suspend fun queueMessageFenced(threadId: String, text: String, expectedRevision: Long, ownerEpoch: Long): ReceiptRecord =
-        throw UnsupportedOperationException("queueMessageFenced is not implemented")
     suspend fun revokeDevice(deviceId: String): ReceiptRecord =
         throw UnsupportedOperationException("revokeDevice is not implemented")
     suspend fun registerPushToken(token: String, privacy: PushPrivacy = PushPrivacy.Generic): ReceiptRecord =
@@ -4676,7 +4629,6 @@ class FfiAkortMobileClient(
     override fun close() = bridge.close()
     override suspend fun refreshSnapshot() = bridge.refreshSnapshot()
     override suspend fun sendMessage(threadId: String, text: String): ReceiptRecord = bridge.sendMessage(threadId, text)
-    override suspend fun queueMessage(threadId: String, text: String): ReceiptRecord = bridge.queueMessage(threadId, text)
     override suspend fun queueMessageFenced(threadId: String, text: String, expectedRevision: Long, ownerEpoch: Long): ReceiptRecord =
         bridge.queueMessageFenced(threadId, text, expectedRevision, ownerEpoch)
     override suspend fun steerAgent(
@@ -4948,7 +4900,6 @@ class LazyUniFfiBridgeAdapter(
     override suspend fun snapshot(): FfiSnapshotRecord = ensureAdapter().snapshot()
     override suspend fun refreshSnapshot() = ensureAdapter().refreshSnapshot()
     override suspend fun sendMessage(threadId: String, text: String): ReceiptRecord = ensureAdapter().sendMessage(threadId, text)
-    override suspend fun queueMessage(threadId: String, text: String): ReceiptRecord = ensureAdapter().queueMessage(threadId, text)
     override suspend fun queueMessageFenced(threadId: String, text: String, expectedRevision: Long, ownerEpoch: Long): ReceiptRecord =
         ensureAdapter().queueMessageFenced(threadId, text, expectedRevision, ownerEpoch)
     override suspend fun steerAgent(agentId: String, turnId: String, method: SteerMethod, text: String?, promoteItemId: String?): ReceiptRecord =

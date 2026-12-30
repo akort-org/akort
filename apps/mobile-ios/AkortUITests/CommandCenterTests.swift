@@ -71,7 +71,7 @@ final class CommandCenterTests: XCTestCase {
         let beforeCount = store.messagesByThread[threadId]?.count ?? 0
 
         store.isEnvironmentDisconnected = true
-        store.queueMessage(threadId: threadId, text: "Run offline check when back")
+        await store.queueMessageAsync(threadId: threadId, text: "Run offline check when back")
 
         XCTAssertEqual(store.messagesByThread[threadId]?.count, beforeCount)
         XCTAssertEqual(store.pendingOutbox.count, 1)

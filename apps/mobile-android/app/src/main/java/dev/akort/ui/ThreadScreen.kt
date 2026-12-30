@@ -20,6 +20,7 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.Close
@@ -65,6 +66,7 @@ import dev.akort.ui.chat.DesignPreviewCard
 import dev.akort.ui.chat.HandoffNoticeCard
 import dev.akort.ui.chat.InertAttachmentList
 import dev.akort.ui.chat.TranscriptRichBody
+import dev.akort.ui.inbox.RefusedOutboxNotice
 import kotlinx.coroutines.launch
 
 private enum class ThreadFilter(val labelRes: Int) {
@@ -418,7 +420,7 @@ fun ThreadScreen(
                                 editingOutboxId = null
                             },
                             onCancelEntry = { onCancelOutboxEntry?.invoke(item.clientRequestId) },
-                            canEdit = onEditOutboxEntry != null,
+                            canEdit = onEditOutboxEntry != null && item.refusedCode == null,
                             canCancel = onCancelOutboxEntry != null
                         )
                     }
@@ -682,11 +684,15 @@ private fun OutboxCard(
             modifier = Modifier.padding(12.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Text(
-                text = stringResource(R.string.chat_outbox_pending),
-                style = MaterialTheme.typography.labelMedium,
-                color = AkortColors.StateQueued
-            )
+            if (item.refusedCode != null) {
+                RefusedOutboxNotice(item.refusedCode)
+            } else {
+                Text(
+                    text = stringResource(R.string.chat_outbox_pending),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = AkortColors.StateQueued
+                )
+            }
             if (editing) {
                 OutlinedTextField(
                     value = editingBody,
@@ -730,11 +736,13 @@ private fun OutboxCard(
                     }
                 }
             } else {
-                Text(
-                    text = item.body,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = AkortColors.Body
-                )
+                SelectionContainer {
+                    Text(
+                        text = item.body,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = AkortColors.Body
+                    )
+                }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),

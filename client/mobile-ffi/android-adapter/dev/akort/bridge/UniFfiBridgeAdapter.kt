@@ -183,12 +183,6 @@ class UniFfiBridgeAdapter private constructor(
         if (hasActiveSession()) refreshCached()
     }
 
-    override suspend fun queueMessage(threadId: String, text: String): ReceiptRecord {
-        val mapped = mapReceipt(io { it.queueMessage(threadId, text) })
-        refreshCached()
-        return mapped
-    }
-
     override suspend fun answerRequest(requestId: String, answer: String, optionKey: String?): ReceiptRecord {
         val wireAnswer = if (optionKey != null) MobileRequestAnswer.OptionKey(optionKey) else MobileRequestAnswer.CustomText(answer)
         val mapped = mapReceipt(io { it.answerRequest(requestId, wireAnswer) })
@@ -1090,6 +1084,7 @@ private fun mapMission(mission: MobileMission, snapshot: MobileSnapshot): Missio
         activeAgentCount = active.toSafeInt(),
         updatedLabel = mission.staleSinceMs?.let { "stale ${formatAge(it)}" } ?: "live",
         rootThreadId = root?.threadId ?: mission.rootId,
+        ownerEpoch = mission.ownerEpoch.toSafeLong(),
         rootAgentId = mission.rootId,
         pausePhase = mission.pausePhase
     )
@@ -1745,7 +1740,8 @@ private fun mapOutboxEntry(entry: MobileOutboxEntry): PendingOutboxItem = Pendin
     body = entry.body,
     createdAtLabel = "Queued ${formatClock(entry.createdAtMs)}",
     environmentId = entry.environmentId,
-    deviceId = entry.deviceId
+    deviceId = entry.deviceId,
+    refusedCode = entry.refusedCode
 )
 
 private fun mapRouteMode(mode: MobileRouteMode): RouteMode = when (mode) {

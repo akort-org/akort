@@ -71,9 +71,11 @@ fn offline_queue_persists_across_session_recreation_with_single_idempotent_deliv
 
     session1.set_offline(true);
     let pending_receipt = session1
-        .queue_message(
+        .queue_message_fenced(
             THREAD_COORDINATOR.to_owned(),
             "Verify offline queue survives restart".to_owned(),
+            0,
+            1,
         )
         .unwrap();
     assert_eq!(pending_receipt.phase, MobileReceiptPhase::PendingOffline);
@@ -83,7 +85,7 @@ fn offline_queue_persists_across_session_recreation_with_single_idempotent_deliv
         session1.storage().offline_pending_count(session1.scope()),
         1
     );
-    assert_eq!(controls.dispatch_count("queue"), 0);
+    assert_eq!(controls.dispatch_count("send"), 0);
 
     // Simulate process restart by closing and dropping Session 1.
     session1.close();
@@ -122,21 +124,26 @@ fn offline_queue_persists_across_session_recreation_with_single_idempotent_deliv
         session2.storage().offline_pending_count(session2.scope()),
         0
     );
-    assert_eq!(controls.dispatch_count("queue"), 1);
+    assert_eq!(controls.dispatch_count("send"), 1);
 
     // Flushing again produces zero duplicate receipts or dispatches.
     let second_flush = session2.flush_outbox().unwrap();
     assert!(second_flush.is_empty());
-    assert_eq!(controls.dispatch_count("queue"), 1);
+    assert_eq!(controls.dispatch_count("send"), 1);
 
     // Verify lost reply during online queue submission reconciles without duplicate dispatch.
     rt.block_on(controls.inject(ScenarioInput::LoseNextReply))
         .unwrap();
     let online_receipt = session2
-        .queue_message(THREAD_COORDINATOR.to_owned(), "Lost reply check".to_owned())
+        .queue_message_fenced(
+            THREAD_COORDINATOR.to_owned(),
+            "Lost reply check".to_owned(),
+            0,
+            1,
+        )
         .unwrap();
     assert_eq!(online_receipt.phase, MobileReceiptPhase::Completed);
-    assert_eq!(controls.dispatch_count("queue"), 2);
+    assert_eq!(controls.dispatch_count("send"), 2);
 
     session2.close();
 }
@@ -287,7 +294,7 @@ fn concurrent_outbox_and_storage_commits_preserve_every_entry_and_cursor() {
                     }],
                     put_intents: vec![PendingIntent {
                         client_request_id: format!("intent-{t}-{i}"),
-                        method: "queue".to_owned(),
+                        method: "send".to_owned(),
                         payload: vec![t as u8, i as u8],
                     }],
                     remove_intents: Vec::new(),
@@ -422,9 +429,11 @@ fn disconnected_grpc_connection_forbids_unsafe_mutations_without_explicit_offlin
     ));
 
     let receipt = session
-        .queue_message(
+        .queue_message_fenced(
             THREAD_COORDINATOR.to_owned(),
             "Queued while gRPC disconnected".to_owned(),
+            0,
+            1,
         )
         .unwrap();
     assert_eq!(receipt.phase, MobileReceiptPhase::PendingOffline);

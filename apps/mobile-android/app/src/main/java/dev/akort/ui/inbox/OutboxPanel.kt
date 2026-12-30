@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -139,7 +140,10 @@ fun OutboxPanel(
                         border = BorderStroke(1.dp, AkortColors.Hairline)
                     ) {
                         Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Text(item.body, style = MaterialTheme.typography.bodyMedium, color = AkortColors.Ink)
+                            SelectionContainer {
+                                Text(item.body, style = MaterialTheme.typography.bodyMedium, color = AkortColors.Ink)
+                            }
+                            item.refusedCode?.let { RefusedOutboxNotice(it) }
                             Text(
                                 text = stringResource(R.string.inbox_outbox_item_host, item.environmentId, item.deviceId),
                                 style = MaterialTheme.typography.labelSmall,
@@ -161,6 +165,7 @@ fun OutboxPanel(
                                         editBody = item.body
                                         editingItem = item
                                     },
+                                    enabled = item.refusedCode == null,
                                     modifier = Modifier
                                         .weight(1f)
                                         .heightIn(min = AkortDimens.MinTarget)
@@ -287,6 +292,16 @@ fun OutboxPanel(
             }
         )
     }
+}
+
+@Composable
+internal fun RefusedOutboxNotice(code: String) {
+    Text(
+        text = stringResource(R.string.inbox_outbox_refused, code),
+        style = MaterialTheme.typography.labelMedium,
+        color = AkortColors.Danger,
+        modifier = Modifier.testTag("outbox.refused")
+    )
 }
 
 @Composable

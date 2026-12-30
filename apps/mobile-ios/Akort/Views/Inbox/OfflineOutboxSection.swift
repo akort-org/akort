@@ -112,6 +112,22 @@ private struct RetiredIntentsDiscardPrompt: Identifiable {
     var id: String { envId }
 }
 
+internal struct RefusedOutboxNotice: View {
+    let code: String
+
+    var body: some View {
+        Text(
+            InboxFormat.render(
+                String(localized: "inbox.outbox.refused", table: "Inbox"),
+                ["code": code]
+            )
+        )
+        .font(AkortTypography.metadata)
+        .foregroundStyle(AkortColor.stateFailed)
+        .accessibilityIdentifier("outbox.refused")
+    }
+}
+
 internal struct OfflineOutboxSection: View {
     @Bindable var store: AkortMobileStore
 
@@ -227,22 +243,28 @@ internal struct OfflineOutboxSection: View {
                             .foregroundStyle(AkortColor.muted)
 
                         Text(item.body)
+                            .textSelection(.enabled)
                             .font(AkortTypography.body)
                             .foregroundStyle(AkortColor.ink)
 
+                        if let code = item.refusedCode {
+                            RefusedOutboxNotice(code: code)
+                        }
                         HStack(spacing: 8) {
-                            Button {
-                                editedBody = item.body
-                                editingItem = item
-                            } label: {
-                                Text(String(localized: "inbox.outbox.edit", table: "Inbox"))
-                                    .font(AkortTypography.badge)
-                                    .foregroundStyle(AkortColor.ink)
-                                    .padding(.horizontal, 12)
-                                    .frame(minHeight: AkortMetrics.minHitTarget)
-                                    .background(AkortColor.tray, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            if item.refusedCode == nil {
+                                Button {
+                                    editedBody = item.body
+                                    editingItem = item
+                                } label: {
+                                    Text(String(localized: "inbox.outbox.edit", table: "Inbox"))
+                                        .font(AkortTypography.badge)
+                                        .foregroundStyle(AkortColor.ink)
+                                        .padding(.horizontal, 12)
+                                        .frame(minHeight: AkortMetrics.minHitTarget)
+                                        .background(AkortColor.tray, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                }
+                                .accessibilityIdentifier("inbox.outbox.edit.\(item.clientRequestId)")
                             }
-                            .accessibilityIdentifier("inbox.outbox.edit.\(item.clientRequestId)")
 
                             Button {
                                 cancelTarget = item

@@ -10,6 +10,7 @@ import dev.akort.bridge.ShadowAkortMobileClient
 import dev.akort.theme.AkortDimens
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -61,6 +62,20 @@ class CommandCenterTest {
     }
 
     @Test
+    fun queueingForAnUnknownMissionShowsAnErrorAndKeepsTheDraft() = runBlocking {
+        val viewModel = AkortMobileViewModel(ShadowAkortMobileClient())
+        viewModel.bootstrap()
+        viewModel.setEnvironmentDisconnected(true)
+        viewModel.updateDraft("thread-unknown", "Nobody owns this")
+
+        viewModel.queueMessageAsync("thread-unknown", "Nobody owns this")
+
+        assertTrue(viewModel.uiState.value.pendingOutbox.isEmpty())
+        assertNotNull(viewModel.uiState.value.lastBridgeError)
+        assertEquals("Nobody owns this", viewModel.uiState.value.draftsByThread["thread-unknown"])
+    }
+
+    @Test
     fun offlineQueuePreservesServerTranscriptAndDraftIsClearedAfterPersist() = runBlocking {
         val viewModel = AkortMobileViewModel(ShadowAkortMobileClient())
         viewModel.bootstrap()
@@ -68,7 +83,7 @@ class CommandCenterTest {
         val beforeCount = viewModel.uiState.value.messagesByThread[threadId].orEmpty().size
 
         viewModel.setEnvironmentDisconnected(true)
-        viewModel.queueMessage(threadId, "Replay queued message on reconnect")
+        viewModel.queueMessageAsync(threadId, "Replay queued message on reconnect")
 
         assertEquals(beforeCount, viewModel.uiState.value.messagesByThread[threadId].orEmpty().size)
         assertEquals(1, viewModel.uiState.value.pendingOutbox.size)

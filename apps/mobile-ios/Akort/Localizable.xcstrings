@@ -72,6 +72,7 @@
     "error.ffi_unavailable" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "AkortMobileFFI native library is not linked in this build." } } } },
     "error.grpc_endpoint_missing" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "AKORT_GRPC_ENDPOINT is required when AKORT_BACKEND_MODE=grpc." } } } },
     "error.host_store_unavailable" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Unable to open host store: %@" } } } },
+    "error.queue_mission_unknown" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "This thread's mission is not loaded, so the message was not queued. Refresh and try again." } } } },
     "error.session_connect_failed" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Unable to connect to host: %@" } } } },
     "fresh" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "fresh" } } } },
     "inbox.copied" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Copied unsent reply" } } } },

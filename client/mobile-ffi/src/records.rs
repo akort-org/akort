@@ -194,6 +194,8 @@ pub struct MobileMission {
     pub request_count: u64,
     pub stale_since_ms: Option<i64>,
     pub archived: bool,
+    /// The mission's current owner generation; `queue_message_fenced` takes it so a change of owner refuses the draft.
+    pub owner_epoch: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
@@ -446,6 +448,8 @@ pub struct MobileOutboxEntry {
     pub created_at_ms: i64,
     pub environment_id: String,
     pub device_id: String,
+    /// Why the host refused the message; it is never sent again and waits for the user to discard it.
+    pub refused_code: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
@@ -744,6 +748,33 @@ pub(crate) fn project_owner_request(
     }
 }
 
+pub(crate) fn project_mission(m: &v1::Mission) -> MobileMission {
+    let counts = m.counts.unwrap_or_default();
+    let pause_phase = m
+        .pause_phase
+        .and_then(|p| v1::PausePhase::try_from(p).ok())
+        .map_or_else(|| "Live".to_owned(), |p| format!("{p:?}"));
+    MobileMission {
+        id: ref_id(&m.r#ref),
+        revision: ref_rev(&m.r#ref),
+        project_id: m.project_id.clone(),
+        root_id: m.root_id.clone(),
+        title: m.title.clone(),
+        pause_phase,
+        running_count: counts.running,
+        waiting_count: counts.waiting,
+        needs_you_count: counts.needs_you,
+        queued_count: counts.queued,
+        done_count: counts.done,
+        failed_count: counts.failed,
+        stopped_count: counts.stopped,
+        request_count: m.request_count,
+        stale_since_ms: ts_ms(m.stale_since),
+        archived: m.archived,
+        owner_epoch: m.owner_epoch,
+    }
+}
+
 pub(crate) fn project_snapshot(
     snap: &StoreSnapshot,
     is_offline: bool,
@@ -760,29 +791,7 @@ pub(crate) fn project_snapshot(
             truncated = true;
             break;
         }
-        let counts = m.counts.unwrap_or_default();
-        let pause_phase = m
-            .pause_phase
-            .and_then(|p| v1::PausePhase::try_from(p).ok())
-            .map_or_else(|| "Live".to_owned(), |p| format!("{p:?}"));
-        missions.push(MobileMission {
-            id: ref_id(&m.r#ref),
-            revision: ref_rev(&m.r#ref),
-            project_id: m.project_id.clone(),
-            root_id: m.root_id.clone(),
-            title: m.title.clone(),
-            pause_phase,
-            running_count: counts.running,
-            waiting_count: counts.waiting,
-            needs_you_count: counts.needs_you,
-            queued_count: counts.queued,
-            done_count: counts.done,
-            failed_count: counts.failed,
-            stopped_count: counts.stopped,
-            request_count: m.request_count,
-            stale_since_ms: ts_ms(m.stale_since),
-            archived: m.archived,
-        });
+        missions.push(project_mission(m));
     }
 
     let mut agent_plan_nodes: BTreeMap<&str, String> = BTreeMap::new();

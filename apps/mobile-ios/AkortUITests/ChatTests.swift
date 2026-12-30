@@ -39,6 +39,18 @@ final class ChatTests: XCTestCase {
         XCTAssertNil(store.focusedThreadId)
     }
 
+    func testQueueingForAnUnknownMissionShowsAnErrorAndKeepsTheDraft() async throws {
+        let store = AkortMobileStore(client: ShadowAkortMobileClient(mode: .shadow))
+        await store.bootstrap()
+        store.isEnvironmentDisconnected = true
+        store.draftsByThread["thread-unknown"] = "Nobody owns this"
+
+        await store.queueMessageAsync(threadId: "thread-unknown", text: "Nobody owns this")
+        XCTAssertTrue(store.pendingOutbox.isEmpty)
+        XCTAssertNotNil(store.lastBridgeError)
+        XCTAssertEqual(store.draftsByThread["thread-unknown"], "Nobody owns this")
+    }
+
     func testInertRichMediaBlocksHostileMarkupWhilePreservingRealTranscriptProse() {
         let mixedMarkdown = """
         # Release Check

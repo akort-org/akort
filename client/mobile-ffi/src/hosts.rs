@@ -1278,6 +1278,7 @@ impl MobileHosts {
                     created_at_ms: 0,
                     environment_id: env_id.to_owned(),
                     device_id: device_id.clone(),
+                    refused_code: None,
                 })
                 .collect::<Vec<_>>();
             entries.extend(queued);
@@ -3068,7 +3069,7 @@ mod tests {
         let old = hosts.connect_host(env.clone()).unwrap();
         old.set_offline(true);
         let receipt = old
-            .queue_message("thread-1".into(), "hello".into())
+            .queue_message_fenced("thread-1".into(), "hello".into(), 0, 1)
             .unwrap();
         assert_eq!(
             receipt.phase,
@@ -3250,12 +3251,12 @@ mod tests {
         let old = fx.hosts.connect_host(env.clone()).unwrap();
         old.set_offline(true);
         let queued = old
-            .queue_message("thread-1".into(), "hello".into())
+            .queue_message_fenced("thread-1".into(), "hello".into(), 0, 1)
             .unwrap();
         let mut batch = LocalBatch::new(old.scope().clone());
         batch.put_intents.push(akort_client::PendingIntent {
             client_request_id: queued.client_request_id.clone(),
-            method: "queue".into(),
+            method: "send".into(),
             payload: vec![1],
         });
         fx.rt
@@ -3381,7 +3382,7 @@ mod tests {
         let env = first.env_id.clone();
         let old = fx.hosts.connect_host(env.clone()).unwrap();
         old.set_offline(true);
-        old.queue_message("thread-1".into(), "hello".into())
+        old.queue_message_fenced("thread-1".into(), "hello".into(), 0, 1)
             .unwrap();
         let mut batch = LocalBatch::new(old.scope().clone());
         batch.put_intents.push(akort_client::PendingIntent {

@@ -15,6 +15,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -57,6 +58,7 @@ import dev.akort.theme.AkortColors
 import dev.akort.theme.AkortDimens
 import dev.akort.ui.inbox.InboxErrorBanner
 import dev.akort.ui.inbox.InboxOfflineBanner
+import dev.akort.ui.inbox.RefusedOutboxNotice
 import dev.akort.ui.inbox.RetiredIntentsDiscardControl
 import dev.akort.ui.inbox.designGateStateLabel
 import dev.akort.ui.inbox.formatMicrosUsd
@@ -777,11 +779,14 @@ fun PlanPrScreen(
                                         modifier = Modifier.padding(10.dp),
                                         verticalArrangement = Arrangement.spacedBy(4.dp)
                                     ) {
-                                        Text(
-                                            text = item.body,
-                                            style = MaterialTheme.typography.bodyMedium,
-                                            color = AkortColors.Ink
-                                        )
+                                        SelectionContainer {
+                                            Text(
+                                                text = item.body,
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                color = AkortColors.Ink
+                                            )
+                                        }
+                                        item.refusedCode?.let { RefusedOutboxNotice(it) }
                                         Text(
                                             text = stringResource(
                                                 R.string.inbox_outbox_item_host,
@@ -807,6 +812,7 @@ fun PlanPrScreen(
                                                     editOutboxBody = item.body
                                                     editingOutboxItem = item
                                                 },
+                                                enabled = item.refusedCode == null,
                                                 modifier = Modifier
                                                     .weight(1f)
                                                     .heightIn(min = AkortDimens.MinTarget)
