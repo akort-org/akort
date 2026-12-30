@@ -745,6 +745,7 @@ struct StoredBinding {
     resume_attempt_id: String,
     session_gen: i64,
     session_bind_token: String,
+    #[serde(deserialize_with = "Option::deserialize")]
     control_channel_uri: Option<String>,
     /// Kept after an exact unbind as durable proof the binding was dropped.
     unbound: bool,
@@ -816,9 +817,13 @@ struct HostRecord {
     control_channel_uri: String,
     account_key: String,
     /// The one agent a per-agent host serves; `None` for an account-shared host.
+    #[serde(deserialize_with = "Option::deserialize")]
     agent_id: Option<String>,
+    /// Always set for a per-agent host.
+    #[serde(deserialize_with = "Option::deserialize")]
     worktree: Option<PathBuf>,
     /// The sandbox launcher behind a control socket, since the sandboxed host reports a namespace-local pid.
+    #[serde(deserialize_with = "Option::deserialize")]
     launcher: Option<HostPid>,
     isolation_version: u32,
     runtime_home: PathBuf,
@@ -1725,6 +1730,9 @@ fn read_record(dir: &Path) -> Result<HostRecord, PoolError> {
     serde_json::from_slice::<HostRecord>(&bytes)
         .map_err(|err| err.to_string())
         .and_then(|record| match record.isolation_version {
+            HOST_ISOLATION_VERSION if record.agent_id.is_some() && record.worktree.is_none() => {
+                Err("per-agent host names no worktree".to_owned())
+            }
             HOST_ISOLATION_VERSION => Ok(record),
             found => Err(format!(
                 "isolation version {found}, expected {HOST_ISOLATION_VERSION}"
@@ -1737,7 +1745,10 @@ fn read_record(dir: &Path) -> Result<HostRecord, PoolError> {
                 %reason,
                 "refusing an opencode host whose record is not usable"
             );
-            PoolError::Launch(format!("unusable host record in {}: {reason}", dir.display()))
+            PoolError::Launch(format!(
+                "unusable host record in {}: {reason}",
+                dir.display()
+            ))
         })
 }
 
@@ -1824,9 +1835,7 @@ impl HostLauncher for OpenCodeLauncher {
             })?;
             let mut host = self.host(endpoint, dir.clone(), password.trim())?;
             host.worktree = record.worktree;
-            if record.agent_id.is_none()
-                && !record.runtime_home.starts_with(&dir)
-            {
+            if record.agent_id.is_none() && !record.runtime_home.starts_with(&dir) {
                 host.shared_runtime_home = Some(record.runtime_home.clone());
             }
             if let Endpoint::Unix(sock) = &host.endpoint {

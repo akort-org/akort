@@ -30,6 +30,7 @@ pub(crate) struct OAuthOwnerRecord {
     pub(crate) lease_id: String,
     pub(crate) slot: String,
     pub(crate) runtime_home: PathBuf,
+    #[serde(deserialize_with = "Option::deserialize")]
     pub(crate) pid: Option<HostPid>,
     pub(crate) account_auth_sha256: [u8; 32],
     pub(crate) host_instance_id: String,
@@ -71,8 +72,13 @@ impl OAuthLeaseTable {
 
     fn read_record(&self, key: &str) -> Result<Option<OAuthOwnerRecord>, PoolError> {
         match std::fs::read(self.dir.join(Self::file_name(key))) {
-            Ok(bytes) => serde_json::from_slice(&bytes)
-                .map(Some)
+            Ok(bytes) => serde_json::from_slice::<OAuthOwnerRecord>(&bytes)
+                .map_err(|e| e.to_string())
+                .and_then(|record| match (record.lease_id.is_empty(), record.host_instance_id.is_empty()) {
+                    (true, _) => Err("empty lease_id".to_owned()),
+                    (_, true) => Err("empty host_instance_id".to_owned()),
+                    _ => Ok(Some(record)),
+                })
                 .map_err(|e| PoolError::Launch(format!("opencode: corrupt OAuth lease: {e}"))),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(PoolError::Launch(format!("opencode: reading OAuth lease: {e}"))),
@@ -190,11 +196,18 @@ impl OAuthLeaseTable {
         if existing.runtime_home != runtime_home {
             return Ok(None);
         }
-        if let Some(expected_pid) = pid && existing.pid.as_ref() != Some(expected_pid) {
-            return Ok(None);
-        }
         if existing.host_instance_id != expected_instance_id {
             return Ok(None);
+        }
+        if let Some(expected_pid) = pid
+            && existing.pid.as_ref() != Some(expected_pid)
+        {
+            let recorded_pid = existing.pid.as_ref().map(|pid| pid.pid);
+            tracing::warn!(code = "opencode_oauth_lease_pid_unproven", owner_slot = %existing.slot, instance_id = %expected_instance_id, ?recorded_pid, host_pid = expected_pid.pid, "refusing a host whose OAuth lease does not name its process");
+            return Err(PoolError::Unverified(format!(
+                "opencode: OAuth lease of host instance {expected_instance_id} does not prove pid {}",
+                expected_pid.pid
+            )));
         }
         let lease = OAuthLease { lease_id: existing.lease_id, host_instance_id: expected_instance_id.to_owned(), account_home: account_home.to_path_buf(), runtime_home: runtime_home.to_path_buf(), slot: existing.slot, account_auth_sha256: existing.account_auth_sha256 };
         Ok(Some((lease, existing.pid)))

@@ -26,7 +26,7 @@ use crate::home::{
 use crate::oauth_lease::OAuthLeaseTable;
 use crate::{
     AgentServe, HOST_ISOLATION_VERSION, HostPid, HostRecord, OpenCodeConfig, OpenCodeServe,
-    ProcessServe, ServeBackend, ServeListener, create_private_dir, read_bindings_in_dir, write_record,
+    ProcessServe, ServeBackend, ServeListener, create_private_dir, write_record,
 };
 
 type CapturedLaunch = (Option<PathBuf>, BTreeMap<String, String>);
@@ -407,7 +407,7 @@ async fn reattach_refuses_a_host_record_naming_another_account_home() {
     let mismatch_dir = opencode_dir.join("mismatch-acct");
     create_private_dir(&mismatch_dir).unwrap();
     let mismatch_uri = "http://127.0.0.1:4101#mismatch-acct";
-    write_record(&mismatch_dir, &HostRecord { control_channel_uri: mismatch_uri.into(), account_key: "oc-acct".into(), agent_id: Some("agent-1".into()), worktree: None, launcher: None, isolation_version: HOST_ISOLATION_VERSION, runtime_home, account_home: Some(registered.with_file_name("other-account")) }).unwrap();
+    write_record(&mismatch_dir, &HostRecord { control_channel_uri: mismatch_uri.into(), account_key: "oc-acct".into(), agent_id: Some("agent-1".into()), worktree: Some(env.wt.clone()), launcher: None, isolation_version: HOST_ISOLATION_VERSION, runtime_home, account_home: Some(registered.with_file_name("other-account")) }).unwrap();
     assert_eq!(adapter.reattach(&key, &SessionBinding { control_channel_uri: Some(mismatch_uri.into()), ..binding }).await.unwrap_err(), ReattachRefused::Mismatch);
 }
 
@@ -448,7 +448,11 @@ async fn oauth_reattached_session_writes_back_and_hands_off_on_terminate() {
 #[tokio::test]
 async fn incomplete_or_old_host_record_is_refused_and_its_host_left_running() {
     let env = TestEnv::new("opencode-host-record-refused");
-    env.register_auth("acct-rec", br#"{"opencode":{"type":"oauth","access":"a1","refresh":"r1","expires":1000}}"#).await;
+    env.register_auth(
+        "acct-rec",
+        br#"{"opencode":{"type":"oauth","access":"a1","refresh":"r1","expires":1000}}"#,
+    )
+    .await;
     let backend = Arc::new(LiveMockBackend::new());
     let adapter = OpenCodeServe::with_backend(env.cfg(BTreeMap::new()), backend.clone());
     let (key, spec) = (session_key("agent-1", "acct-rec"), env.spec());
@@ -462,28 +466,51 @@ async fn incomplete_or_old_host_record_is_refused_and_its_host_left_running() {
 
     let without = |field: &str| {
         let mut record = record.clone();
-        assert!(record.as_object_mut().unwrap().remove(field).is_some(), "{field}");
+        assert!(
+            record.as_object_mut().unwrap().remove(field).is_some(),
+            "{field}"
+        );
         record
     };
     let mut old_version = record.clone();
     old_version["isolation_version"] = json!(HOST_ISOLATION_VERSION - 1);
+    let mut unscoped = record.clone();
+    unscoped["worktree"] = Value::Null;
     for (reason, bad) in [
         ("isolation_version", without("isolation_version")),
         ("runtime_home", without("runtime_home")),
         ("account_home", without("account_home")),
+        ("agent_id", without("agent_id")),
+        ("worktree", without("worktree")),
+        ("launcher", without("launcher")),
         ("isolation version 1", old_version),
+        ("names no worktree", unscoped),
     ] {
         let bytes = serde_json::to_vec(&bad).unwrap();
         std::fs::write(&host_file, &bytes).unwrap();
         let fresh = OpenCodeServe::with_backend(env.cfg(BTreeMap::new()), backend.clone());
-        assert_eq!(fresh.reattach(&key, &binding).await.unwrap_err(), ReattachRefused::Mismatch, "{reason}");
+        assert_eq!(
+            fresh.reattach(&key, &binding).await.unwrap_err(),
+            ReattachRefused::Mismatch,
+            "{reason}"
+        );
         let launcher = fresh.supervisor().launcher();
-        assert_eq!(launcher.lookup(&host, &binding).await.unwrap(), HostLookup::Unknown, "{reason}");
+        assert_eq!(
+            launcher.lookup(&host, &binding).await.unwrap(),
+            HostLookup::Unknown,
+            "{reason}"
+        );
         let Err(PoolError::Launch(refusal)) = launcher.connect(uri).await else {
             panic!("connect must refuse: {reason}");
         };
         assert!(refusal.contains(reason), "{refusal}");
-        assert!(matches!(fresh.terminate(&launch).await, Err(PoolError::BindingMismatch(_))), "{reason}");
+        assert!(
+            matches!(
+                fresh.terminate(&launch).await,
+                Err(PoolError::BindingMismatch(_))
+            ),
+            "{reason}"
+        );
         assert!(backend.is_alive(&host.pid), "{reason}");
         assert_eq!(std::fs::read(&host_file).unwrap(), bytes, "{reason}");
     }
@@ -493,13 +520,46 @@ async fn incomplete_or_old_host_record_is_refused_and_its_host_left_running() {
     fresh.reattach(&key, &binding).await.unwrap();
 }
 
-#[test]
-fn a_stored_binding_without_its_unbound_flag_is_refused() {
-    let dir = akort_daemon_kernel::test_support::TempDir::new("opencode-binding-unbound");
-    let mut binding = json!({"resume_attempt_id": "r1", "session_gen": 1, "session_bind_token": "bind:1", "control_channel_uri": null});
-    std::fs::write(dir.0.join("bindings.json"), json!([binding]).to_string()).unwrap();
-    assert!(read_bindings_in_dir(&dir.0).is_err());
-    binding["unbound"] = json!(false);
-    std::fs::write(dir.0.join("bindings.json"), json!([binding]).to_string()).unwrap();
-    assert_eq!(read_bindings_in_dir(&dir.0).unwrap().len(), 1);
+#[tokio::test]
+async fn a_stored_binding_missing_a_key_is_refused() {
+    let env = TestEnv::new("opencode-binding-keys");
+    env.register_auth(
+        "acct-bind",
+        br#"{"openai":{"type":"api","key":"sk-static"}}"#,
+    )
+    .await;
+    let adapter =
+        OpenCodeServe::with_backend(env.cfg(BTreeMap::new()), Arc::new(LiveMockBackend::new()));
+    let (key, spec) = (session_key("agent-1", "acct-bind"), env.spec());
+    let binding = SessionBinding::fresh(adapter.prepare(&key, &spec).await.unwrap());
+    let launch = adapter.spawn(&key, &spec, &binding).await.unwrap();
+    let launcher = adapter.supervisor().launcher();
+    let host = launcher
+        .connect(launch.control_channel_uri.as_deref().unwrap())
+        .await
+        .unwrap();
+    let path = host.dir.join("bindings.json");
+    let whole: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert!(matches!(
+        launcher.lookup(&host, &binding).await,
+        Ok(HostLookup::Held(_))
+    ));
+    for field in [
+        "resume_attempt_id",
+        "session_gen",
+        "session_bind_token",
+        "control_channel_uri",
+        "unbound",
+    ] {
+        let mut partial = whole.clone();
+        assert!(
+            partial[0].as_object_mut().unwrap().remove(field).is_some(),
+            "{field}"
+        );
+        std::fs::write(&path, partial.to_string()).unwrap();
+        let Err(PoolError::Launch(reason)) = launcher.lookup(&host, &binding).await else {
+            panic!("a binding without {field} must be refused");
+        };
+        assert!(reason.contains(field), "{reason}");
+    }
 }
