@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use akort_client::shadow::atlas::{
     ENV_LOCAL, HEAD_248, MISSION_LIVE, PR_248, PROJECT_ATLAS, THREAD_MAP_VIEW,
@@ -646,19 +646,24 @@ fn fresh_state_reaches_create_project_without_demo_seed(cx: &mut TestAppContext)
                 .is_some_and(|w| w.id == workspace_id)
         })
     };
-    let settle = |cx: &mut TestAppContext| {
-        for _ in 0..32 {
-            rt.block_on(tokio::task::yield_now());
-            cx.run_until_parked();
-        }
-    };
+    let wait_until =
+        |cx: &mut TestAppContext, what: &str, done: &dyn Fn(&DesktopSession) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !session.read_with(cx, |s, _| done(s)) {
+                assert!(Instant::now() < deadline, "timed out waiting for {what}");
+                rt.block_on(tokio::time::sleep(Duration::from_millis(1)));
+                cx.run_until_parked();
+            }
+        };
 
     session.update(cx, |s, cx| {
         s.create_project(workspace("repo_binding", "repo"), cx);
     });
-    settle(cx);
+    wait_until(cx, "the refusal of a reserved kind", &|s| {
+        s.last_error.is_some()
+    });
     session.update(cx, |s, _| {
-        assert!(s.last_error.take().is_some(), "a reserved kind is refused");
+        s.last_error = None;
         assert!(created(s, "repo").is_none());
     });
 
@@ -666,7 +671,9 @@ fn fresh_state_reaches_create_project_without_demo_seed(cx: &mut TestAppContext)
     session.update(cx, |s, cx| {
         s.create_project(workspace("workspace", &fresh_path), cx);
     });
-    settle(cx);
+    wait_until(cx, "the created project", &|s| {
+        s.last_error.is_some() || created(s, &fresh_path).is_some()
+    });
     session.read_with(cx, |s, _| {
         assert_eq!(s.last_error, None);
         let project = created(s, &fresh_path).expect("the created project is listed");
