@@ -300,12 +300,8 @@ impl AkortDaemon {
                 return Err(invalid());
             }
             let in_flight = scheduler::InFlight::read(tx, &agent)?;
-            let ranked = scheduler::ranked_accounts(
-                tx.state(),
-                &in_flight,
-                &candidate.route.pool_key,
-                tx.now.timestamp_millis(),
-            );
+            let ranked =
+                scheduler::sourced_ranked_accounts(tx, &in_flight, &candidate.route.pool_key)?;
             let account = scheduler::admitted_account(tx, &pin, &candidate.route, ranked)
                 .ok_or_else(|| issue(IssueCode::GateBlocked))?;
             let next = scheduler::install_pin(

@@ -22,7 +22,9 @@ use crate::common::{self, TestDir, assert_accepted, assert_rejected, owner};
 use v1::AccountLifecycleStatus as Status;
 
 mod delivery;
+mod held;
 mod owner_rows;
+mod reconcile;
 
 const ACCOUNT: &str = "gpu-own";
 const GPU: &str = "https://gpu.example/v1";
@@ -82,15 +84,6 @@ impl Host {
     }
 
     async fn submit_add(&self, url: &str, secret_ref: Option<String>) -> v1::Receipt {
-        self.submit_add_as("own-gpu", url, secret_ref).await
-    }
-
-    async fn submit_add_as(
-        &self,
-        identity: &str,
-        url: &str,
-        secret_ref: Option<String>,
-    ) -> v1::Receipt {
         let source = v1::AccountSource {
             r#ref: Some(v1::Ref {
                 kind: "account_sources".into(),
@@ -103,7 +96,7 @@ impl Host {
             enabled: true,
             base_url: Some(url.into()),
             secret_ref,
-            upstream_identity: identity.into(),
+            upstream_identity: "own-gpu".into(),
             refresh_owner: Some(v1::AccountRefreshOwner::None as i32),
             generation: 1,
             ..Default::default()
@@ -165,14 +158,14 @@ impl Host {
         })
     }
 
-    fn adapter_with(&self, flags: &Flags, ledger: Arc<TurnLedger>) -> LocalOpenAiV1 {
-        let source = RouteEndpoints::new(self.daemon.clone(), flags.clone(), ledger);
+    fn adapter_with(&self, ledger: Arc<TurnLedger>) -> LocalOpenAiV1 {
+        let source = RouteEndpoints::new(self.daemon.clone(), ledger);
         LocalOpenAiV1::new(LocalV1Config::default()).with_endpoints(Arc::new(source))
     }
 
     async fn refusal(&self) -> String {
         let ledger = Arc::new(TurnLedger::manual(self.daemon.clone()));
-        match open_session(&self.adapter_with(&Flags::new(), ledger)).await {
+        match open_session(&self.adapter_with(ledger)).await {
             Err(PoolError::LaunchRefused(message)) => message,
             other => panic!("expected a refused launch, got {other:?}"),
         }
@@ -323,7 +316,7 @@ async fn an_endpoint_added_in_the_app_is_dispatched_to_and_called() {
     });
     assert_eq!(pinned, ACCOUNT);
 
-    host.deliver(&Flags::new()).await;
+    host.deliver().await;
     assert_eq!(*calls.lock(), ["own"]);
     host.daemon.shutdown();
 }
@@ -334,12 +327,12 @@ async fn a_changed_address_moves_the_calls_and_the_probe_epoch() {
     let calls = Arc::default();
     let (first, second) = (serve("first", &calls).await, serve("second", &calls).await);
     host.add(&first, None).await;
-    host.deliver(&Flags::new()).await;
+    host.deliver().await;
     host.update(|row| row.label = "Renamed".into()).await;
     assert_eq!(host.stored(), (Some(first), 1), "a label moves nothing");
     host.update(|row| row.base_url = Some(second.clone())).await;
     assert_eq!(host.stored(), (Some(second), 2));
-    host.deliver(&Flags::new()).await;
+    host.deliver().await;
     assert_eq!(*calls.lock(), ["first", "second"]);
     host.daemon.shutdown();
 }
@@ -429,11 +422,11 @@ async fn a_flag_wins_and_the_owners_address_returns_without_it() {
     assert_eq!(row.generation, generation + 1, "old approvals are stale");
     host.update(|row| row.label = "Renamed".into()).await;
     assert_eq!(host.stored().0, Some(flagged), "a sync keeps the flag");
-    host.deliver(&flag).await;
+    host.deliver().await;
 
     let host = host.restarted(&Flags::new()).await;
     assert_eq!(host.stored().0, Some(own));
-    host.deliver(&Flags::new()).await;
+    host.deliver().await;
     assert_eq!(*calls.lock(), ["flag", "own"]);
     host.daemon.shutdown();
 }
@@ -474,17 +467,6 @@ async fn an_address_that_can_never_route_is_refused_when_added_or_updated() {
     assert_rejected(&moved.await, v1::IssueCode::InvalidArgument);
     assert_eq!(host.row().await.base_url.as_deref(), Some(GPU));
     assert_eq!(host.stored(), (Some(GPU.into()), 1));
-    host.daemon.shutdown();
-}
-
-/// Such a row would count as mirrored from a flag, which could then overwrite its address and key.
-#[tokio::test]
-async fn an_owners_endpoint_cannot_take_the_identity_of_a_flags_row() {
-    let host = Host::new("route-mirror");
-    let mirror = format!("legacy:{ACCOUNT}");
-    let refused = host.submit_add_as(&mirror, GPU, None).await;
-    assert_rejected(&refused, v1::IssueCode::InvalidArgument);
-    host.add(GPU, None).await;
     host.daemon.shutdown();
 }
 
@@ -533,6 +515,38 @@ async fn reconnecting_an_account_or_starting_never_writes_a_flag_into_an_owners_
     }
     assert_eq!(host.row().await, before);
     assert_eq!(host.stored().0.as_deref(), Some(FLAG));
+    host.daemon.shutdown();
+}
+
+#[tokio::test]
+async fn a_flag_is_never_served_for_an_unknown_or_a_disabled_account() {
+    let host = Host::new("route-flag-idle");
+    let calls = Arc::default();
+    let flag = flags(&serve("flag", &calls).await);
+    let flagged = flag[ACCOUNT].url.clone();
+    host.start_with(&flag).await;
+    assert!(host.refusal().await.contains("no route endpoint"));
+    let known = |state: &akort_daemon::state::DaemonState| {
+        state.internal.accounts.contains_key(ACCOUNT) || state.get::<v1::Account>(ACCOUNT).is_some()
+    };
+    assert!(!host.daemon.read(known), "a flag creates no account");
+
+    host.add(GPU, None).await;
+    assert_eq!(host.stored().0, Some(flagged.clone()), "added later");
+    host.deliver().await;
+    host.update(|row| row.enabled = false).await;
+    for start in [false, true] {
+        if start {
+            host.start_with(&flag).await;
+        }
+        assert_eq!(host.stored().0, None, "start={start}");
+        assert!(host.refusal().await.contains("no route endpoint"));
+    }
+    assert_eq!(*calls.lock(), ["flag"], "nothing was sent while it was off");
+    host.update(|row| row.enabled = true).await;
+    assert_eq!(host.stored().0, Some(flagged));
+    host.deliver().await;
+    assert_eq!(*calls.lock(), ["flag", "flag"]);
     host.daemon.shutdown();
 }
 

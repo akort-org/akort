@@ -3,6 +3,7 @@ mod common;
 
 mod account_identity;
 mod account_pool_routing;
+mod account_without_source;
 mod named_account_login;
 mod onboarding_accounts_import;
 mod onboarding_restage_confirm;

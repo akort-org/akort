@@ -110,8 +110,12 @@ impl World {
                 {
                     return Err(issue(v1::IssueCode::InvalidArgument));
                 }
+                let model = &target_route.model_key;
+                if !self.governance.has_source(key) {
+                    return Err(unregistered_account(&acc.account, key, model));
+                }
                 if !self.account_eligible(key) {
-                    return Err(refused_account(&acc.account, key, &target_route.model_key));
+                    return Err(refused_account(&acc.account, key, model));
                 }
                 Ok(key.to_owned())
             }
@@ -823,22 +827,35 @@ fn gate(world: &World, kind: &str, id: &str) -> Rejection {
     })
 }
 
-/// `GateBlocked` with the owner-facing text where the daemon's `with_reason` puts it.
-fn gate_with_reason(reason: String) -> Rejection {
-    let mut rejection = issue(v1::IssueCode::GateBlocked);
+/// `code` with the owner-facing text where the daemon's `with_reason` puts it.
+fn issue_with_reason(code: v1::IssueCode, reason: String) -> Rejection {
+    let mut rejection = issue(code);
     rejection.provider.get_or_insert_default().reason_code = reason;
     rejection
 }
 
-/// The daemon's text for a named account that takes no work now.
-fn refused_account(account: &v1::Account, key: &str, model: &str) -> Rejection {
+/// The daemon's `account_wait_reason`.
+fn account_wait_reason(account: &v1::Account, key: &str, model: &str, state: &str) -> String {
     let label = match account.label.as_str() {
         "" => key,
         label => label,
     };
-    gate_with_reason(format!(
-        "account {label} is disabled, busy or rate limited. When it is available again, choose {model} on {label} for this agent to start it."
-    ))
+    format!(
+        "account {label} {state}. When it is available again, choose {model} on {label} for this agent to start it."
+    )
+}
+
+/// The daemon's refusal of a named account that takes no work now.
+fn refused_account(account: &v1::Account, key: &str, model: &str) -> Rejection {
+    let state = "is disabled, busy or rate limited";
+    let reason = account_wait_reason(account, key, model, state);
+    issue_with_reason(v1::IssueCode::GateBlocked, reason)
+}
+
+/// The daemon's refusal of a named account without a source.
+fn unregistered_account(account: &v1::Account, key: &str, model: &str) -> Rejection {
+    let reason = account_wait_reason(account, key, model, "is not available");
+    issue_with_reason(v1::IssueCode::NotFound, reason)
 }
 
 /// The only class that may surface as "not accepted".
@@ -1277,7 +1294,10 @@ impl Shared {
 /// The daemon's reconnect: the owner's decision ends a disconnect, but only for an account whose source is on.
 fn reconnect(w: &mut World, account_id: &str) -> Outcome {
     if !w.reconnect_source_enabled(account_id)? {
-        return Err(gate_with_reason("turn this account on first".to_owned()));
+        return Err(issue_with_reason(
+            v1::IssueCode::GateBlocked,
+            "turn this account on first".to_owned(),
+        ));
     }
     Ok(Committed::completed(w.activate_account(account_id)?))
 }
@@ -1567,7 +1587,7 @@ mod tests {
 
     #[test]
     fn a_refused_named_account_says_why() {
-        let (backend, _controls) = ShadowBackend::atlas();
+        let (backend, controls) = ShadowBackend::atlas();
         let mut world = backend.shared.world.lock();
         let rec = world.accounts.get_mut(ACCOUNT_CLAUDE_MAX).expect("max");
         rec.account.status = Some(Status::AccountStatusDisabled as i32);
@@ -1581,6 +1601,14 @@ mod tests {
             refusal(&refused),
             (v1::IssueCode::GateBlocked, text.as_str())
         );
+        drop(world);
+        assert!(controls.drop_account_source(ACCOUNT_CLAUDE_MAX));
+        let world = backend.shared.world.lock();
+        let refused = world
+            .resolve_route_account(&claude_route(), Some(ACCOUNT_CLAUDE_MAX))
+            .expect_err("refused");
+        let text = text.replace("is disabled, busy or rate limited", "is not available");
+        assert_eq!(refusal(&refused), (v1::IssueCode::NotFound, text.as_str()));
     }
 
     #[test]

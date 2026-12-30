@@ -47,7 +47,8 @@ const USAGE: &str = "usage: akortd --state-dir <dir> [--listen 127.0.0.1:50051] 
 [--coord-url https://<relay>] [--coord-operator-pub <b64url>] [--coord-generic-wake] [--coord-ca <pem>] \
 [--mesh-lanes [--mesh-work-root <dir>]] [--update-check-interval-secs <secs>] [--update-preflight [--preflight-update-id <id>]] \
 [--tray [--desktop-bin <path>] [--desktop-managed]] [--allow-insecure-plaintext-remote]\n\
-The local API is always served over owner-only IPC (<state-dir>/akortd.sock, or \\\\.\\pipe\\akortd-<SID> on Windows); --listen adds TCP.";
+The local API is always served over owner-only IPC (<state-dir>/akortd.sock, or \\\\.\\pipe\\akortd-<SID> on Windows); --listen adds TCP.\n\
+--route-endpoint overrides the address of an account that already exists; it creates none.";
 
 #[cfg(not(feature = "dev-insecure-plaintext"))]
 const USAGE: &str = "usage: akortd --state-dir <dir> [--listen 127.0.0.1:50051] [--listen-tls 0.0.0.0:50443] [--seed-atlas] \
@@ -60,7 +61,8 @@ const USAGE: &str = "usage: akortd --state-dir <dir> [--listen 127.0.0.1:50051] 
 [--coord-url https://<relay>] [--coord-operator-pub <b64url>] [--coord-generic-wake] [--coord-ca <pem>] \
 [--mesh-lanes [--mesh-work-root <dir>]] [--update-check-interval-secs <secs>] [--update-preflight [--preflight-update-id <id>]] \
 [--tray [--desktop-bin <path>] [--desktop-managed]]\n\
-The local API is always served over owner-only IPC (<state-dir>/akortd.sock, or \\\\.\\pipe\\akortd-<SID> on Windows); --listen adds TCP.";
+The local API is always served over owner-only IPC (<state-dir>/akortd.sock, or \\\\.\\pipe\\akortd-<SID> on Windows); --listen adds TCP.\n\
+--route-endpoint overrides the address of an account that already exists; it creates none.";
 
 /// Path-list (`:`-separated on unix) of `<id>=<dir>` entries, merged with `--workspace`.
 const WORKSPACES_ENV: &str = "AKORT_WORKSPACES";
@@ -2270,7 +2272,6 @@ async fn run(
     );
     let endpoints = Arc::new(akort_daemon::routing::endpoints::RouteEndpoints::new(
         daemon.clone(),
-        args.route_endpoints.clone(),
         turn_ledger.clone(),
     ));
     let adapters = providers.runtimes(&RuntimeWiring {
@@ -2323,6 +2324,17 @@ async fn run(
         let recovered_moves = akort_daemon::routing::accounts::recover_moves_async(&daemon)
             .await
             .map_err(|error| format!("account move recovery failed: {error}"))?;
+        // After move recovery, which may turn an account off, and before anything can ask for an endpoint.
+        let reconciled = akort_daemon::routing::endpoints::reconcile_route_endpoints(
+            &daemon,
+            &args.route_endpoints,
+        )
+        .await
+        .map_err(|error| format!("route endpoints not reconciled: {error}"))?;
+        tracing::info!(
+            reconciled,
+            "route endpoints match the flags and the local endpoint rows"
+        );
         let design_mcp = akort_daemon::mcp::presets::register_builtin_akort_design_mcp(
             &daemon,
             mcp_gateway.pool(),
@@ -2347,16 +2359,6 @@ async fn run(
         akort_daemon::maintenance::boot_pass(&daemon, &verify_config)
             .await
             .map_err(|error| format!("maintenance boot pass failed: {error}"))?;
-        let reconciled = akort_daemon::routing::endpoints::reconcile_route_endpoints(
-            &daemon,
-            &args.route_endpoints,
-        )
-        .await
-        .map_err(|error| format!("route endpoints not reconciled: {error}"))?;
-        tracing::info!(
-            reconciled,
-            "route endpoints match the flags and the local endpoint rows"
-        );
         if !args.forge_tokens.is_empty() {
             akort_daemon::pr_sync::provision_forge_tokens(&daemon, &args.forge_tokens)
                 .await
@@ -3646,30 +3648,112 @@ mod tests {
         }
     }
 
+    /// Adds a Local /v1 account whose own row has no endpoint, so only a flag routes it.
+    fn register_keyed(
+        tx: &mut akort_daemon::storage::Tx,
+        account: &str,
+    ) -> Result<(), akort_daemon::error::Rejection> {
+        use akort_daemon_routing::routing::accounts::{
+            SourceBinding, register_source, rejection, sync_routable_account_in_tx,
+        };
+        let own = SourceBinding::KeyedEndpoint("https://own.example/v1");
+        let row = register_source(tx, "local_v1", account, "", 0, own).map_err(rejection)?;
+        sync_routable_account_in_tx(tx, &row);
+        Ok(())
+    }
+
+    /// The unresolvable forge token stops the boot after the steps under test; the state is then read from a reopened daemon.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_account_that_boot_recovery_turns_off_gets_no_flag_endpoint() {
+        let dir = PathBuf::from("/tmp").join(format!(
+            "akortd-recovery-{}",
+            &uuid::Uuid::now_v7().simple().to_string()[20..]
+        ));
+        let daemon = AkortDaemon::open(DaemonConfig::new(&dir)).unwrap();
+        daemon
+            .host(|tx| {
+                register_keyed(tx, "from")?;
+                register_keyed(tx, "to")?;
+                // Both ends on is no finished switch, so recovery rolls back and turns the target off.
+                tx.sql
+                    .execute(
+                        "INSERT INTO rotation_attempts (attempt_id, agent_id, provider,
+                           from_account_id, to_account_id, reason, outcome, started_at_ms)
+                         VALUES ('move', ?1, 'local_v1', 'from', 'to', ?2, 'pending', 1)",
+                        [
+                            akort_daemon::routing::accounts::MOVE_AGENT_ID,
+                            akort_daemon::routing::accounts::MOVE_REASON,
+                        ],
+                    )
+                    .expect("a pending move");
+                Ok(())
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        daemon.shutdown();
+        drop(daemon);
+
+        let state_dir = dir.to_string_lossy().into_owned();
+        let missing_token = format!("github=file:{state_dir}/no-token");
+        let parsed = parse(
+            args(&[
+                "--state-dir",
+                &state_dir,
+                "--route-endpoint",
+                "from=https://from.example",
+                "--route-endpoint",
+                "to=https://to.example",
+                "--forge-token",
+                &missing_token,
+            ]),
+            no_env,
+        )
+        .expect("parse");
+        let providers = providers_of(&parsed);
+        let failed = run(parsed, providers, test_install_path(), None).await;
+        assert!(
+            matches!(&failed, Err(StartupError::Failed(message)) if message.contains("forge token")),
+            "{failed:?}"
+        );
+
+        let reopened = AkortDaemon::open(DaemonConfig::new(&dir)).expect("state released");
+        let enabled = reopened
+            .query_ledger(|sql| Ok(akort_daemon::routing::accounts::get(sql, "to")))
+            .await
+            .unwrap()
+            .unwrap()
+            .expect("the row stays")
+            .enabled;
+        assert!(!enabled, "recovery turned the target off");
+        reopened.read(|state| {
+            let internal = &state.internal;
+            assert!(internal.route_endpoints.contains_key("to"), "reconciled");
+            assert_eq!(internal.accounts["to"].endpoint, None);
+            assert_eq!(
+                internal.accounts["from"].endpoint,
+                Some(endpoint("https://from.example"))
+            );
+        });
+        reopened.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test]
     async fn a_restart_without_a_route_flag_never_proves_a_hold_against_the_retired_endpoint() {
         let dir = std::env::temp_dir().join(format!("akortd-reconcile-{}", std::process::id()));
         let daemon = AkortDaemon::open(DaemonConfig::new(&dir)).unwrap();
         daemon
             .host(|tx| {
-                for (account, url) in [
-                    ("acct-a", "https://a-old.example"),
-                    ("acct-b", "https://b-old.example"),
-                ] {
-                    tx.internal()
-                        .accounts
-                        .entry(account.to_owned())
-                        .or_default()
-                        .endpoint = Some(endpoint(url));
+                for account in ["acct-a", "acct-b", "acct-c"] {
+                    register_keyed(tx, account)?;
+                }
+                for account in ["acct-a", "acct-b"] {
                     tx.internal()
                         .agents
                         .insert(format!("agent-{account}"), held_agent(account));
                 }
-                tx.internal()
-                    .accounts
-                    .entry("acct-c".to_owned())
-                    .or_default()
-                    .endpoint = Some(endpoint("https://c-old.example"));
                 Ok(())
             })
             .await
@@ -3683,6 +3767,13 @@ mod tests {
                     .collect::<BTreeMap<_, _>>()
             })
         };
+        let old = ["a", "b", "c"].map(|name| {
+            let url = format!("https://{name}-old.example");
+            (format!("acct-{name}"), endpoint(&url))
+        });
+        akort_daemon::routing::endpoints::reconcile_route_endpoints(&daemon, &old.into())
+            .await
+            .unwrap();
         assert_eq!(
             probed(&daemon)["acct-a"].as_deref(),
             Some("https://a-old.example")

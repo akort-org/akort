@@ -2364,6 +2364,7 @@ async fn f219_f228_pool_runner_gate_blocks_until_approved_and_verifies_dispatche
 
 #[tokio::test]
 async fn f244_reconcile_route_endpoints_bumps_source_generation_for_every_mutation() {
+    type Row = (String, i64, i64, Option<String>, Option<String>);
     let dir = common::TestDir::new("gov-f244");
     let daemon = AkortDaemon::open(
         DaemonConfig::new(dir.path())
@@ -2371,9 +2372,16 @@ async fn f244_reconcile_route_endpoints_bumps_source_generation_for_every_mutati
             .with_clock(common::clock()),
     )
     .expect("open daemon");
+    let own_b = "https://own-b.example/v1";
     daemon
-        .host(|tx| {
-            for account in ["acct-a", "acct-b"] {
+        .host(move |tx| {
+            for (account, binding) in [
+                (
+                    "acct-a",
+                    SourceBinding::KeyedEndpoint("https://own-a.example/v1"),
+                ),
+                ("acct-b", SourceBinding::Endpoint(own_b)),
+            ] {
                 tx.put(v1::Account {
                     r#ref: Some(tx.make_ref("accounts", account, 1)),
                     harness_key: ids::HARNESS_LOCAL_V1.into(),
@@ -2382,150 +2390,90 @@ async fn f244_reconcile_route_endpoints_bumps_source_generation_for_every_mutati
                     health: Some(v1::AccountHealth::Healthy as i32),
                     ..Default::default()
                 });
-                let meta = AccountMeta {
-                    endpoint: Some(AccountEndpoint {
-                        url: "https://old.example/v1".into(),
-                        secret: Some(SecretRef::Env("OLD_KEY".into())),
-                    }),
-                    ..Default::default()
-                };
-                tx.internal().accounts.insert(account.into(), meta);
+                let accounts = &mut tx.internal().accounts;
+                accounts.insert(account.into(), AccountMeta::default());
+                register_source(tx, "local_v1", account, account, 100, binding).expect("source");
             }
             Ok(())
         })
         .await
         .expect("host")
         .expect("seed accounts");
+    let rows = || async {
+        daemon
+            .query_ledger(|conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT account_id, generation, enabled, base_url, secret_ref FROM account_sources ORDER BY account_id",
+                )?;
+                let rows = stmt
+                    .query_map([], |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                        ))
+                    })?
+                    .collect::<Result<Vec<Row>, _>>()?;
+                Ok(rows)
+            })
+            .await
+            .expect("rows")
+    };
+    let registered = rows().await;
+    assert_eq!(registered.len(), 2);
+    let stored =
+        |account: &str| daemon.read(|state| state.internal.accounts[account].endpoint.clone());
     let endpoint = |url: &str, secret: Option<SecretRef>| AccountEndpoint {
         url: url.into(),
         secret,
     };
-    let first = BTreeMap::from([
-        (
-            "acct-a".to_owned(),
-            endpoint("https://a.example/v1", Some(SecretRef::Env("KEY_A".into()))),
-        ),
-        (
-            "acct-b".to_owned(),
-            endpoint(
-                "https://b.example/v1",
-                Some(SecretRef::File("/secret/key".into())),
-            ),
-        ),
-    ]);
-    assert_eq!(
-        reconcile_route_endpoints(&daemon, &first)
-            .await
-            .expect("reconcile"),
-        2
-    );
-    let rows: Vec<(String, String, Option<String>, i64, i64)> = daemon
-        .query_ledger(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT account_id, provider, secret_ref, generation, enabled FROM account_sources ORDER BY account_id",
-            )?;
-            let rows = stmt
-                .query_map([], |row| {
-                    Ok((
-                        row.get(0)?,
-                        row.get(1)?,
-                        row.get(2)?,
-                        row.get(3)?,
-                        row.get(4)?,
-                    ))
-                })?
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok(rows)
-        })
-        .await
-        .expect("rows");
-    assert_eq!(
-        rows,
-        vec![
-            (
-                "acct-a".into(),
-                "local_v1".into(),
-                Some("vault:env/KEY_A".into()),
-                1,
-                1
-            ),
-            (
-                "acct-b".into(),
-                "local_v1".into(),
-                Some("vault:file//secret/key".into()),
-                1,
-                1
-            ),
-        ],
-        "F219 legacy endpoints get generation 1 and vault secret refs"
-    );
-    assert_eq!(
-        reconcile_route_endpoints(&daemon, &first)
-            .await
-            .expect("noop"),
-        0
-    );
-    let generations = |daemon: Arc<AkortDaemon>| async move {
-        daemon
-            .query_ledger(|conn| {
-                let mut stmt = conn.prepare(
-                    "SELECT account_id, generation, enabled FROM account_sources ORDER BY account_id",
-                )?;
-                let rows = stmt
-                    .query_map([], |row| {
-                        Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?))
-                    })?
-                    .collect::<Result<Vec<_>, _>>()?;
-                Ok(rows)
-            })
-            .await
-            .expect("generations")
-    };
-    assert_eq!(
-        generations(daemon.clone()).await,
-        vec![("acct-a".into(), 1, 1), ("acct-b".into(), 1, 1)]
-    );
-    let changed = BTreeMap::from([(
-        "acct-a".to_owned(),
+    let key = |name: &str| Some(SecretRef::Env(name.into()));
+    let flag_a = |url: &str, name: &str| ("acct-a".to_owned(), endpoint(url, key(name)));
+    let flag_b = (
+        "acct-b".to_owned(),
         endpoint(
-            "https://a2.example/v1",
-            Some(SecretRef::Env("KEY_A".into())),
+            "https://b.example/v1",
+            Some(SecretRef::File("/secret/key".into())),
         ),
-    )]);
-    reconcile_route_endpoints(&daemon, &changed)
-        .await
-        .expect("update a");
-    assert_eq!(
-        generations(daemon.clone()).await,
-        vec![("acct-a".into(), 2, 1), ("acct-b".into(), 2, 1)],
-        "endpoint mutation and retirement both bump generation while enabled tracks owner disablement"
     );
-    let long_secret = format!("vault-ish-{}", "x".repeat(600));
-    let hashed = BTreeMap::from([(
-        "acct-a".to_owned(),
-        endpoint("https://a2.example/v1", Some(SecretRef::Env(long_secret))),
-    )]);
-    reconcile_route_endpoints(&daemon, &hashed)
-        .await
-        .expect("long secret");
-    let secret_ref: String = daemon
-        .query_ledger(|conn| {
-            Ok(conn.query_row(
-                "SELECT secret_ref FROM account_sources WHERE account_id = 'acct-a'",
-                [],
-                |row| row.get(0),
-            )?)
-        })
-        .await
-        .expect("secret_ref");
-    assert!(
-        secret_ref.starts_with("vault:sha256/"),
-        "F219 hashes an overlong secret ref: {secret_ref}"
-    );
-    assert_eq!(
-        generations(daemon.clone()).await,
-        vec![("acct-a".into(), 3, 1), ("acct-b".into(), 2, 1)]
-    );
+    for (what, flags, generations) in [
+        (
+            "both flags set",
+            BTreeMap::from([flag_a("https://a.example/v1", "KEY_A"), flag_b.clone()]),
+            (2, 2),
+        ),
+        (
+            "another address",
+            BTreeMap::from([flag_a("https://a2.example/v1", "KEY_A"), flag_b.clone()]),
+            (3, 2),
+        ),
+        (
+            "another secret only",
+            BTreeMap::from([flag_a("https://a2.example/v1", "KEY_A2"), flag_b]),
+            (4, 2),
+        ),
+        ("both flags removed", BTreeMap::new(), (5, 3)),
+    ] {
+        for pass in ["changed", "unchanged"] {
+            reconcile_route_endpoints(&daemon, &flags)
+                .await
+                .expect("reconcile");
+            let mut expected = registered.clone();
+            (expected[0].1, expected[1].1) = generations;
+            assert_eq!(
+                rows().await,
+                expected,
+                "{what}, {pass}: only the generation may move"
+            );
+        }
+        for account in ["acct-a", "acct-b"] {
+            let own = (account == "acct-b").then(|| endpoint(own_b, None));
+            let wanted = flags.get(account).cloned().or(own);
+            assert_eq!(stored(account), wanted, "{what}: {account}");
+        }
+    }
     daemon.shutdown();
 }
 
@@ -3363,6 +3311,8 @@ async fn f555_local_v1_route_retirement_preserves_enabled_and_restore_uses_new_g
         (6, 0),
         "owner disablement survives route restore"
     );
+    let stored = || daemon.read(|state| state.internal.accounts[account].endpoint.clone());
+    assert_eq!(stored(), None, "a source that is off has no endpoint");
     let queued = spawn_once(daemon.clone()).await;
     common::assert_accepted(&queued);
     let queued_child = queued.result.expect("child").id;
@@ -3379,6 +3329,26 @@ async fn f555_local_v1_route_retirement_preserves_enabled_and_restore_uses_new_g
         (Some(v1::AgentState::Queued as i32), false),
         "a disabled source is never picked, so the spawn waits without a pin"
     );
+
+    let listed = daemon
+        .read_account_sources(&Actor::owner(), v1::ListAccountSourcesRequest::default())
+        .await
+        .expect("list");
+    let mut source = listed
+        .rows
+        .into_iter()
+        .find(|row| row.r#ref.as_ref().is_some_and(|r| r.id == account))
+        .expect("studio source");
+    assert!(!source.enabled);
+    source.enabled = true;
+    let turned_on = v1::UpdateAccountSourceRequest {
+        meta: common::meta(common::local(), 0),
+        source: Some(source),
+    };
+    let turned_on = daemon.submit(&Actor::owner(), turned_on).await;
+    common::assert_accepted(&turned_on.expect("turn on"));
+    assert_eq!(read_source(daemon.clone()).await.1, 1);
+    assert_eq!(stored(), Some(a), "turning it on applies the flag");
     daemon.shutdown();
 }
 
@@ -3442,6 +3412,15 @@ async fn f561_retired_local_v1_endpoint_refuses_delivery_for_existing_pin() {
                     ..Default::default()
                 },
             );
+            register_source(
+                tx,
+                "local_v1",
+                account,
+                account,
+                100,
+                SourceBinding::KeyedEndpoint("https://own.example/v1"),
+            )
+            .expect("source");
             tx.put(v1::Pin {
                 r#ref: Some(tx.make_ref("pins", "a1", 1)),
                 agent_id: "a1".into(),
@@ -4003,7 +3982,7 @@ async fn f524_reconcile_preserves_disabled_and_unrelated_sources() {
 }
 
 #[tokio::test]
-async fn f536_reconcile_round_trip_stales_approval_and_failed_sync_rolls_back() {
+async fn f536_reconcile_round_trip_stales_approval() {
     let dir = common::TestDir::new("gov-f536");
     let daemon = AkortDaemon::open(
         DaemonConfig::new(dir.path())
@@ -4019,8 +3998,7 @@ async fn f536_reconcile_round_trip_stales_approval_and_failed_sync_rolls_back() 
     let b = endpoint("https://b.example/v1", "KEY_B");
     daemon
         .host({
-            let a = a.clone();
-            move |tx| {
+            |tx| {
                 tx.put(v1::Account {
                     r#ref: Some(tx.make_ref("accounts", "acct", 1)),
                     harness_key: ids::HARNESS_LOCAL_V1.into(),
@@ -4033,10 +4011,18 @@ async fn f536_reconcile_round_trip_stales_approval_and_failed_sync_rolls_back() 
                     "acct".into(),
                     AccountMeta {
                         pool_key: ids::POOL_STUDIO_GPU.into(),
-                        endpoint: Some(a),
                         ..Default::default()
                     },
                 );
+                register_source(
+                    tx,
+                    "local_v1",
+                    "acct",
+                    "acct",
+                    100,
+                    SourceBinding::KeyedEndpoint("https://own.example/v1"),
+                )
+                .expect("source");
                 Ok(())
             }
         })
@@ -4140,84 +4126,9 @@ async fn f536_reconcile_round_trip_stales_approval_and_failed_sync_rolls_back() 
         .await
         .expect("host")
         .expect("stale and fresh");
-    assert!(stale, "A -> B -> A leaves the generation-1 approval stale");
-    assert_eq!(fresh, 3);
-
-    let rollback_dir = common::TestDir::new("gov-f536-rollback");
-    let rollback = AkortDaemon::open(
-        DaemonConfig::new(rollback_dir.path())
-            .with_environment(ids::ENV_LOCAL, ids::ENV_LOCAL)
-            .with_clock(common::clock()),
-    )
-    .expect("open");
-    rollback
-        .host(|tx| {
-            for account in ["acct-a", "acct-b"] {
-                tx.sql
-                    .execute(
-                        "INSERT INTO account_sources (account_id, provider, provider_account_id,
-                           source_kind, priority, enabled, refresh_owner, home_path, base_url,
-                           secret_ref, generation, created_at_ms, updated_at_ms)
-                         VALUES (?1, 'local_v1', ?2, 'custom', 100, 1, 'none', NULL, ?3, NULL, 1, 0, 0)",
-                        params![account, format!("legacy:{account}"), format!("https://{account}.example/v1")],
-                    )
-                    .map_err(|_| akort_daemon::error::issue(v1::IssueCode::Unsupported))?;
-                tx.internal().accounts.insert(
-                    account.into(),
-                    AccountMeta {
-                        pool_key: ids::POOL_STUDIO_GPU.into(),
-                        endpoint: Some(AccountEndpoint {
-                            url: format!("https://{account}.example/v1"),
-                            secret: Some(SecretRef::Env(format!("KEY_{account}"))),
-                        }),
-                        ..Default::default()
-                    },
-                );
-            }
-            Ok(())
-        })
-        .await
-        .expect("host")
-        .expect("seed rollback");
-    let bad = BTreeMap::from([
-        (
-            "acct-a".to_owned(),
-            AccountEndpoint {
-                url: "https://a2.example/v1".into(),
-                secret: Some(SecretRef::Env("KEY_A2".into())),
-            },
-        ),
-        (
-            "acct-b".to_owned(),
-            AccountEndpoint {
-                url: "not-a-url".into(),
-                secret: None,
-            },
-        ),
-    ]);
-    assert!(reconcile_route_endpoints(&rollback, &bad).await.is_err());
-    let rows: Vec<(String, i64, Option<String>)> = rollback
-        .query_ledger(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT account_id, generation, base_url FROM account_sources ORDER BY account_id",
-            )?;
-            let rows = stmt
-                .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok(rows)
-        })
-        .await
-        .expect("rollback rows");
-    assert_eq!(
-        rows,
-        vec![
-            ("acct-a".into(), 1, Some("https://acct-a.example/v1".into())),
-            ("acct-b".into(), 1, Some("https://acct-b.example/v1".into())),
-        ],
-        "SQL rejection rolls back the earlier sibling mutation too"
-    );
+    assert!(stale, "A -> B -> A leaves the first A's approval stale");
+    assert_eq!(fresh, 4, "registered at 1, then one bump per flag change");
     daemon.shutdown();
-    rollback.shutdown();
 }
 
 async fn pending_model_request(

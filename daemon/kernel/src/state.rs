@@ -862,7 +862,7 @@ pub struct AccountMeta {
     pub outage_since_ms: Option<i64>,
     pub drain_request: Option<String>,
     pub in_flight_reservations: u32,
-    /// Where the account is reached: its `--route-endpoint` flag, else its enabled keyless owner-added local endpoint; rebuilt on every account sync and start.
+    /// The one resolved Local /v1 endpoint: an enabled source's `--route-endpoint` flag, else its own keyless address; written only by the account sync and the boot reconcile.
     pub endpoint: Option<AccountEndpoint>,
     /// Bumped whenever a hold is recorded for the account; a probe result carrying an older epoch is stale.
     pub probe_epoch: u64,
@@ -1025,7 +1025,7 @@ pub struct InternalState {
     pub wave_meta: BTreeMap<String, WaveMeta>,
     /// Lease id to its cgroup scope.
     pub lease_scopes: BTreeMap<String, LeaseScope>,
-    /// `--route-endpoint` routes as of this boot, keyed by account; an account connected later starts with its route.
+    /// The `--route-endpoint` flags as of this boot, keyed by account; read only to resolve `AccountMeta::endpoint` and to check an added account.
     pub route_endpoints: BTreeMap<String, AccountEndpoint>,
     pub queued_send_meta: BTreeMap<String, QueuedSendMeta>,
     pub node_specs: BTreeMap<String, NodeSpecMeta>,

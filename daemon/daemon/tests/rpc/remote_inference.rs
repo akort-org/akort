@@ -3,6 +3,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use crate::common;
 use akort_daemon::fixture::ids;
 use akort_daemon::remote::{LoopbackPeer, ToolCall, ToolExecutor, ToolOutcome};
+use akort_daemon::routing::accounts::{SourceBinding, register_source};
+use akort_daemon::scheduler::ranked_accounts;
 use akort_daemon::v1;
 use akort_daemon::{AkortDaemon, Io};
 use common::*;
@@ -597,6 +599,79 @@ async fn superseded_reservation_keeps_blocking_its_original_account_until_releas
         1
     );
     assert!(local.read(|s| s.internal.inference_reservations.is_empty()));
+}
+
+async fn turn_source(daemon: &AkortDaemon, account_id: &'static str, enabled: bool) {
+    let turned = daemon.host(move |tx| {
+        tx.sql
+            .execute(
+                "UPDATE account_sources SET enabled = ?2 WHERE account_id = ?1",
+                rusqlite::params![account_id, enabled],
+            )
+            .map_err(|_| akort_daemon::error::issue(v1::IssueCode::Unsupported))
+    });
+    assert_eq!(turned.await.expect("host").expect("turn the source"), 1);
+}
+
+#[tokio::test]
+async fn the_remote_fallback_skips_accounts_whose_source_is_missing_or_off() {
+    const BARE: &str = "a-bare";
+    const OFF: &str = "b-off";
+    let local_dir = TestDir::new("sourceless-origin");
+    let studio_dir = TestDir::new("sourceless-studio");
+    let clock = clock();
+    let local = open_seeded(&local_dir, clock.clone());
+    install_probe_policy(&local).await;
+    let studio = linked_studio(&studio_dir, clock).await;
+    let agent_id = spawn_researcher(&local).await;
+    local
+        .host(|tx| {
+            let seeded = tx.get::<v1::Account>(ids::ACCOUNT_STUDIO_GPU).cloned();
+            let seeded = seeded.expect("studio account");
+            let meta = tx.internal_ref().accounts[ids::ACCOUNT_STUDIO_GPU].clone();
+            for id in [BARE, OFF] {
+                let mut account = seeded.clone();
+                account.r#ref = Some(tx.make_ref("accounts", id, 1));
+                tx.put(account);
+                tx.internal().accounts.insert(id.into(), meta.clone());
+            }
+            let endpoint = SourceBinding::Endpoint("https://off.example/v1");
+            register_source(tx, "local_v1", OFF, "Off", 0, endpoint).expect("register");
+            Ok(())
+        })
+        .await
+        .expect("host")
+        .expect("add the accounts");
+    turn_source(&local, OFF, false).await;
+    turn_source(&local, ids::ACCOUNT_STUDIO_GPU, false).await;
+    let now_ms = chrono::DateTime::<chrono::Utc>::MAX_UTC.timestamp_millis();
+    let ranked =
+        local.read(|s| ranked_accounts(s, &Default::default(), ids::POOL_STUDIO_GPU, now_ms));
+    assert_eq!(ranked, [BARE, OFF, ids::ACCOUNT_STUDIO_GPU]);
+
+    let peer = LoopbackPeer::new(studio.clone());
+    let cause = Some(v1::ErrorClass::ProviderOutage);
+    let refused = local
+        .fallback_to_remote_inference(&agent_id, 3, cause, &peer)
+        .await
+        .expect_err("no account of the pool has a source that is on");
+    assert_eq!(refused.code(), tonic::Code::FailedPrecondition);
+    assert!(refused.message().contains("ISSUE_CODE_GATE_BLOCKED"));
+    let pin = local.read(|s| s.get::<v1::Pin>(&agent_id).cloned());
+    let pin = pin.expect("pin");
+    assert_eq!(
+        (pin.generation, pin.account_key.as_str()),
+        (1, ids::ACCOUNT_CLAUDE_MAX)
+    );
+    let reservations = "SELECT COUNT(*) FROM outbox WHERE kind = 'inference_slot_reserve'";
+    assert_eq!(count(&local, reservations), 0);
+
+    turn_source(&local, ids::ACCOUNT_STUDIO_GPU, true).await;
+    let remote = local
+        .fallback_to_remote_inference(&agent_id, 3, cause, &peer)
+        .await
+        .expect("remote fallback");
+    assert_eq!(remote.account_key, ids::ACCOUNT_STUDIO_GPU);
 }
 
 fn mission_revision(daemon: &AkortDaemon) -> u64 {

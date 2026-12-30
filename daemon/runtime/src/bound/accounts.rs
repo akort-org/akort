@@ -12,6 +12,8 @@ use rusqlite::Connection;
 use crate::bound::login_code::{LoginCode, LoginFlow, NO_SIGN_IN_LINK, check_saved};
 use crate::daemon::AkortDaemon;
 use crate::error::DaemonError;
+use crate::mission::blockers::AccountReach;
+use crate::routing::accounts::endpoint::ensure_flag_fits;
 use crate::routing::accounts::identity::{
     AdmittedImport, LoginIdentity, active_accounts, already_active, find_same_login, identify,
     lock_provider,
@@ -202,6 +204,7 @@ pub(crate) fn add_account_source(
             reason: "account_id belongs to another harness".into(),
         }));
     }
+    ensure_flag_fits(tx, &account.account_id, &account.provider).map_err(rejection)?;
     let (sql, now_ms) = (tx.sql, tx.now.timestamp_millis());
     let mut created_home = false;
     let mut written = None;
@@ -237,8 +240,10 @@ pub(crate) fn add_account_source(
         }
     };
     tx.on_rollback(undo);
+    let before = AccountReach::read(tx, &row.account_id);
     sync_routable_account_in_tx(tx, &row);
     record_admission_reads(tx, &state_dir, &reads);
+    before.retry_if_opened(tx, &row.account_id);
     Ok(Accepted::completed(row.generation, Some(source_ref(&row))))
 }
 
@@ -338,8 +343,10 @@ pub(crate) fn update_account_source(
         load(sql, &wanted.account_id)
     })
     .map_err(rejection)?;
+    let before = AccountReach::read(tx, &row.account_id);
     sync_routable_account_in_tx(tx, &row);
     record_admission_reads(tx, &state_dir, &reads);
+    before.retry_if_opened(tx, &row.account_id);
     Ok(Accepted::completed(row.generation, Some(source_ref(&row))))
 }
 
@@ -617,15 +624,15 @@ async fn finish_local_login(
     let flow = code.begin(style);
     let tracked = flow != LoginFlow::Background;
     let mut unnamed = prepared.unnamed;
-    if !tracked
-        && let Some(home) = unnamed.take()
-    {
+    if !tracked && let Some(home) = unnamed.take() {
         home.keep();
     }
     let talk: Option<LoginTalk<'_>> = match flow {
         LoginFlow::PasteCode(hosts) => {
             let code = &code;
-            Some(Box::new(move |to, from| Box::pin(code.talk(hosts, to, from))))
+            Some(Box::new(move |to, from| {
+                Box::pin(code.talk(hosts, to, from))
+            }))
         }
         LoginFlow::OpenPrintedUrl(url_hosts) => {
             let code = &code;

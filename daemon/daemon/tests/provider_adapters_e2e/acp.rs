@@ -22,6 +22,7 @@ use akort_daemon::mcp::advisories::{CommandSample, UsageSample};
 use akort_daemon::mcp::auth::next_pin_generation;
 use akort_daemon::mcp::{ExternalMcpPool, McpGateway, McpTokenAuthority, MintTokenSpec};
 use akort_daemon::process::{Liveness, ProcessHost, ProcfsHost};
+use akort_daemon::routing::accounts::{SourceBinding, register_source};
 use akort_daemon::{AkortDaemon, DaemonConfig, v1};
 use parking_lot::Mutex;
 use serde_json::Value;
@@ -1670,6 +1671,22 @@ impl McpRig {
                 .with_atlas_seed(),
         )
         .expect("open daemon");
+        daemon
+            .host(|tx| {
+                register_source(
+                    tx,
+                    "antigravity",
+                    ACCOUNT,
+                    ACCOUNT,
+                    100,
+                    SourceBinding::OwnHome,
+                )
+                .expect("source");
+                Ok(())
+            })
+            .await
+            .expect("host")
+            .expect("register the account");
         let gateway = McpGateway::new(
             daemon.clone(),
             McpTokenAuthority::new().expect("authority"),

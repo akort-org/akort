@@ -68,3 +68,112 @@ fn a_pending_route_command_without_a_device_is_refused() {
     );
     assert_eq!(device("", "", "").unwrap(), None);
 }
+
+const POOL: &str = "pool";
+
+fn codex_route() -> v1::RouteTarget {
+    v1::RouteTarget {
+        harness_key: "codex".into(),
+        model_key: "gpt".into(),
+        pool_key: POOL.into(),
+        execution_mode: Some(RouteExecutionMode::LocalExecution as i32),
+        ..Default::default()
+    }
+}
+
+/// Adds a healthy account of [`POOL`]; `source` is the priority of its row and whether that is enabled.
+fn add_account(tx: &mut Tx, id: &str, source: Option<(u32, bool)>) {
+    let account = v1::Account {
+        r#ref: Some(tx.make_ref("accounts", id, 1)),
+        harness_key: "codex".into(),
+        label: format!("Label {id}"),
+        status: Some(Status::AccountStatusActive as i32),
+        health: Some(AccountHealth::Healthy as i32),
+        ..Default::default()
+    };
+    tx.put(account);
+    let meta = AccountMeta {
+        pool_key: POOL.into(),
+        aimd_window: DEFAULT_ACCOUNT_CAPACITY,
+        aimd_capacity: DEFAULT_ACCOUNT_CAPACITY,
+        ..Default::default()
+    };
+    tx.internal().accounts.insert(id.to_owned(), meta);
+    if let Some((priority, enabled)) = source {
+        tx.sql
+            .execute(
+                "INSERT INTO account_sources (account_id, provider, provider_account_id, source_kind,
+                   priority, enabled, refresh_owner, home_path, generation, created_at_ms, updated_at_ms)
+                 VALUES (?1, 'codex', ?1, 'local', ?2, ?3, 'local_harness', '/home/' || ?1, 1, 0, 0)",
+                params![id, priority, enabled],
+            )
+            .expect("insert the source");
+    }
+}
+
+/// Runs `check` on a pool with one account per kind of source: missing, off, last and first in sign-in order.
+fn with_pool(check: impl FnOnce(&mut Tx)) {
+    let mut state = DaemonState::default();
+    crate::storage::run_detached(&mut state, "env", chrono::Utc::now(), |tx| {
+        add_account(tx, "a-bare", None);
+        add_account(tx, "b-off", Some((0, false)));
+        add_account(tx, "c-last", Some((2, true)));
+        add_account(tx, "d-first", Some((1, true)));
+        check(tx);
+        Ok(())
+    })
+    .expect("no storage error")
+    .expect("accepted");
+}
+
+#[test]
+fn only_accounts_with_an_enabled_source_are_picked() {
+    with_pool(|tx| {
+        let in_flight = InFlight::read(tx, "").unwrap();
+        let ranked = ranked_accounts(tx.state(), &in_flight, POOL, now_ms(tx));
+        assert_eq!(ranked, ["a-bare", "b-off", "c-last", "d-first"]);
+        let picked = admitting_accounts(tx, &in_flight, &codex_route(), None, None).unwrap();
+        assert_eq!(picked, ["d-first", "c-last"], "the sign-in order decides");
+        let remote = sourced_ranked_accounts(tx, &in_flight, POOL).unwrap();
+        assert_eq!(remote, ["c-last", "d-first"], "the ranked order stays");
+    });
+}
+
+#[test]
+fn a_pool_without_any_source_admits_nothing() {
+    let mut state = DaemonState::default();
+    crate::storage::run_detached(&mut state, "env", chrono::Utc::now(), |tx| {
+        add_account(tx, "a-bare", None);
+        let refused = resolve_route_account(tx, "agent", &codex_route(), None).unwrap_err();
+        assert_eq!(refused.code(), Some(IssueCode::GateBlocked));
+        Ok(())
+    })
+    .expect("no storage error")
+    .expect("accepted");
+}
+
+#[test]
+fn a_named_account_without_a_source_is_not_found_and_one_that_is_off_is_blocked() {
+    with_pool(|tx| {
+        for (id, code, state) in [
+            ("a-bare", IssueCode::NotFound, "is not available"),
+            (
+                "b-off",
+                IssueCode::GateBlocked,
+                "is disabled, busy or rate limited",
+            ),
+        ] {
+            let refused = resolve_route_account(tx, "agent", &codex_route(), Some(id)).unwrap_err();
+            assert_eq!(refused.code(), Some(code), "{id}");
+            let provider = refused.issue().provider.as_ref().expect("a reason");
+            assert_eq!(
+                provider.reason_code,
+                format!(
+                    "account Label {id} {state}. When it is available again, choose gpt on Label {id} for this agent to start it."
+                )
+            );
+        }
+        let named = resolve_route_account(tx, "agent", &codex_route(), Some("c-last"));
+        assert_eq!(named.unwrap(), "c-last");
+    });
+}

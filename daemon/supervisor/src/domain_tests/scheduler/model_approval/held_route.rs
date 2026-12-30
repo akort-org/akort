@@ -200,6 +200,46 @@ async fn a_route_held_by_a_disabled_account_starts_once_when_the_owner_chooses_i
     close(daemon, &dir);
 }
 
+/// Turns the account on or off the way Settings does.
+async fn switch_account(daemon: &AkortDaemon, enabled: bool) {
+    let owner = Actor::owner();
+    let listed = daemon
+        .read_account_sources(&owner, v1::ListAccountSourcesRequest::default())
+        .await
+        .expect("list accounts");
+    let mut source = listed
+        .rows
+        .into_iter()
+        .find(|row| ref_id(&row.r#ref) == ids::ACCOUNT_CLAUDE_MAX)
+        .expect("account source");
+    assert_eq!(source.enabled, !enabled);
+    source.enabled = enabled;
+    let request = v1::UpdateAccountSourceRequest {
+        meta: owner_meta(env_target(), 0),
+        source: Some(source),
+    };
+    let updated = daemon.submit(&owner, request).await.expect("update");
+    assert_eq!(rejected_with(&updated), None, "{updated:?}");
+}
+
+#[tokio::test]
+async fn a_route_held_by_a_disabled_account_starts_once_when_the_account_is_turned_on() {
+    let (daemon, dir) = seeded_daemon("held-turned-on");
+    let agent = parked(&daemon, false).await;
+    open_question(&daemon, &agent).await;
+    decide(&daemon, &agent, true).await;
+    switch_account(&daemon, false).await;
+    answer(&daemon).await;
+    assert!(is_parked(&daemon, &agent));
+    assert_eq!(holds(&daemon, &agent).await.len(), 1);
+    turn_end_hook(&daemon, &agent).await;
+    assert_eq!(send_outbox_count(&daemon, &agent).await, 0);
+
+    switch_account(&daemon, true).await;
+    assert_ran_once(&daemon, &agent).await;
+    close(daemon, &dir);
+}
+
 #[tokio::test]
 async fn a_route_held_by_a_full_or_unhealthy_account_starts_once_when_it_recovers() {
     for full in [true, false] {

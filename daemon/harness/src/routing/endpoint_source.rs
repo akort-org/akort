@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Where the local-v1 adapter looks up an account's address on every request.
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use crate::daemon::AkortDaemon;
@@ -9,34 +8,23 @@ use crate::providers::core::provider::{EndpointSource, RouteMoved};
 use crate::settle::TurnLedger;
 use crate::state::AccountEndpoint;
 
-/// The `--route-endpoint` flags first, then the endpoint stored for the account; an account with neither has no route.
+/// Reads only the resolved `AccountMeta.endpoint`; an account without one has no route.
 pub struct RouteEndpoints {
     daemon: Arc<AkortDaemon>,
-    flags: BTreeMap<String, AccountEndpoint>,
     ledger: Arc<TurnLedger>,
 }
 
 impl RouteEndpoints {
-    pub fn new(
-        daemon: Arc<AkortDaemon>,
-        flags: BTreeMap<String, AccountEndpoint>,
-        ledger: Arc<TurnLedger>,
-    ) -> Self {
-        Self {
-            daemon,
-            flags,
-            ledger,
-        }
+    pub fn new(daemon: Arc<AkortDaemon>, ledger: Arc<TurnLedger>) -> Self {
+        Self { daemon, ledger }
     }
 }
 
 impl EndpointSource for RouteEndpoints {
     fn endpoint(&self, account_key: &str) -> Option<AccountEndpoint> {
-        self.flags.get(account_key).cloned().or_else(|| {
-            self.daemon.read(|state| {
-                let meta = state.internal.accounts.get(account_key)?;
-                meta.endpoint.clone()
-            })
+        self.daemon.read(|state| {
+            let meta = state.internal.accounts.get(account_key)?;
+            meta.endpoint.clone()
         })
     }
 

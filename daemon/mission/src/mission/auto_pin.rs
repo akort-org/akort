@@ -168,7 +168,7 @@ fn cliproxy_cooling_down(tx: &Tx, account_id: &str) -> Result<bool, Rejection> {
         return Ok(false);
     };
     let source = accounts::get(tx.sql, account_id).map_err(scheduler::pool_error)?;
-    let Some(source) = source.filter(|row| row.enabled && accounts::is_managed_source(row)) else {
+    let Some(source) = source.filter(|row| row.enabled) else {
         return Ok(false);
     };
     Ok(accounts::is_source_in_cliproxy_cooldown(
@@ -184,7 +184,7 @@ fn home_failed(tx: &Tx, account_id: &str) -> Result<bool, Rejection> {
         return Ok(false);
     };
     let source = accounts::get(tx.sql, account_id).map_err(scheduler::pool_error)?;
-    let Some(source) = source.filter(|row| row.enabled && accounts::is_managed_source(row)) else {
+    let Some(source) = source.filter(|row| row.enabled) else {
         return Ok(false);
     };
     Ok(matches!(

@@ -166,7 +166,7 @@ fn an_unnamed_sign_in_shows_a_typed_identity_and_never_a_made_up_one() {
         "local:claude:work",
         "claude-acct:0f8fad5b-d9cb-469f-a165-70867728950e",
         "codex-email:0123456789abcdef0123456789abcdef",
-        "legacy:src-local",
+        "custom:src-local",
         "proxy:src-local",
     ] {
         assert_eq!(label_of(made_up), "Local", "{made_up}");

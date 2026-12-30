@@ -158,18 +158,55 @@ pub(crate) fn pool_error(error: crate::routing::accounts::AccountError) -> crate
     }
 }
 
-/// Every owner-added source of `provider`, routable or not: a disabled or moving one must never fall back to legacy.
-fn managed_account_ids(
-    sql: &rusqlite::Connection,
+/// Reports an account without a source, which nothing may use.
+fn report_missing_source(account_id: &str) {
+    tracing::error!(
+        code = "account_without_source",
+        account_id,
+        "an account has no account source; it is refused"
+    );
+}
+
+/// Reports every account of `route`'s pool that has no row of `provider`, once per call.
+fn report_pool_without_sources(
+    tx: &Tx,
+    route: &v1::RouteTarget,
     provider: &str,
-) -> Result<std::collections::HashSet<String>, crate::error::Rejection> {
-    use crate::routing::accounts;
-    Ok(accounts::list(sql, provider)
-        .map_err(pool_error)?
-        .into_iter()
-        .filter(accounts::is_managed_source)
-        .map(|source| source.account_id)
-        .collect())
+) -> Result<(), crate::error::Rejection> {
+    let sources: std::collections::HashSet<String> =
+        crate::routing::accounts::list(tx.sql, provider)
+            .map_err(pool_error)?
+            .into_iter()
+            .map(|source| source.account_id)
+            .collect();
+    for (key, meta) in &tx.internal_ref().accounts {
+        let of_route = meta.pool_key == route.pool_key
+            && tx
+                .get::<v1::Account>(key)
+                .is_some_and(|account| account.harness_key == route.harness_key);
+        if of_route && !sources.contains(key) {
+            report_missing_source(key);
+        }
+    }
+    Ok(())
+}
+
+/// [`ranked_accounts`] without those whose source is missing or disabled.
+#[doc(hidden)]
+pub fn sourced_ranked_accounts(
+    tx: &Tx,
+    in_flight: &InFlight,
+    pool_key: &str,
+) -> Result<Vec<String>, crate::error::Rejection> {
+    let mut accounts = Vec::new();
+    for key in ranked_accounts(tx.state(), in_flight, pool_key, now_ms(tx)) {
+        match crate::routing::accounts::get(tx.sql, &key).map_err(pool_error)? {
+            Some(source) if source.enabled => accounts.push(key),
+            Some(_) => tracing::debug!(account_id = %key, "a disabled account source is skipped"),
+            None => report_missing_source(&key),
+        }
+    }
+    Ok(accounts)
 }
 
 /// [`admitting_accounts`] without those known not to serve the route's model; those that listed it come first.
@@ -187,8 +224,8 @@ fn route_accounts(
     Ok(accounts)
 }
 
-/// Admitting accounts of `route`'s pool in dispatch order. With owner-added sources for its provider, eligible
-/// sources come first in `account_sources` pick order (F503-verified, CLIProxy cooldowns skipped), then legacy accounts.
+/// Admitting accounts of `route`'s pool in `account_sources` pick order (F503-verified, CLIProxy cooldowns skipped).
+/// An account without a source is reported and never picked.
 fn admitting_accounts(
     tx: &Tx,
     in_flight: &InFlight,
@@ -198,12 +235,8 @@ fn admitting_accounts(
 ) -> Result<Vec<String>, crate::error::Rejection> {
     use crate::routing::accounts::{self, AccountError, PoolDecision};
     let now = now_ms(tx);
-    let ranked = ranked_accounts(tx.state(), in_flight, &route.pool_key, now);
     let provider = accounts::provider_for_harness(&route.harness_key);
-    let managed = managed_account_ids(tx.sql, provider)?;
-    if managed.is_empty() {
-        return Ok(ranked);
-    }
+    report_pool_without_sources(tx, route, provider)?;
     let state_dir = tx_state_dir(tx);
     let now_secs = tx.now.timestamp();
     let verdicts = std::cell::RefCell::new(std::collections::HashMap::<String, bool>::new());
@@ -211,8 +244,7 @@ fn admitting_accounts(
         if let Some(&known) = verdicts.borrow().get(&source.account_id) {
             return known;
         }
-        let verdict = accounts::is_managed_source(source)
-            && leaving != Some(source.account_id.as_str())
+        let verdict = leaving != Some(source.account_id.as_str())
             && tx
                 .internal_ref()
                 .accounts
@@ -277,7 +309,6 @@ fn admitting_accounts(
             Err(error) => return Err(pool_error(error)),
         }
     }
-    ordered.extend(ranked.into_iter().filter(|key| !managed.contains(key)));
     Ok(ordered)
 }
 
@@ -683,6 +714,13 @@ fn resolve_route_account(
                 return Err(invalid());
             }
             let model = &target_route.model_key;
+            let source = crate::routing::accounts::get(tx.sql, key).map_err(pool_error)?;
+            if source.is_none() {
+                report_missing_source(key);
+                let reason = governance::RejectReason::AccountNotRegistered;
+                let why = account_wait_reason(tx, key, model, &reason);
+                return Err(reject_reason_rejection(reason).with_reason(&why));
+            }
             let admitted = admitting_accounts(tx, &in_flight, target_route, None, None)?
                 .iter()
                 .any(|admitted| admitted == key);
@@ -2141,7 +2179,6 @@ fn dispatch_endpoint_fingerprint(
         .accounts
         .get(account_key)
         .and_then(|meta| meta.endpoint.as_ref())
-        .or_else(|| state.internal.route_endpoints.get(account_key))
         .map(governance::endpoint_fingerprint)
 }
 
@@ -2159,8 +2196,6 @@ fn evaluate_dispatch_governance(
     existing_pin: bool,
 ) -> Result<GovernanceDecision, crate::error::Rejection> {
     let now = now_ms(tx);
-    governance::ensure_legacy_account_source(tx.sql, tx.state(), account_key, now)
-        .map_err(governance_rejection)?;
     let fingerprint = dispatch_endpoint_fingerprint(tx.state(), route, account_key);
     let input = GovernanceInput {
         kind,
@@ -3624,18 +3659,6 @@ pub fn outage_rejected_in_tx(
     Ok(true)
 }
 
-/// Whether the agent's pinned route is served by owner-added account sources (legacy pools keep timer holds).
-fn pinned_to_managed_pool(tx: &Tx, agent_id: &str) -> Result<bool, crate::error::Rejection> {
-    let Some(route) = tx
-        .get::<v1::Pin>(agent_id)
-        .and_then(|pin| pin.route.as_ref())
-    else {
-        return Ok(false);
-    };
-    let provider = crate::routing::accounts::provider_for_harness(&route.harness_key);
-    Ok(!managed_account_ids(tx.sql, provider)?.is_empty())
-}
-
 /// A rejected quota window is fully used until it resets.
 fn record_exhausted_window(tx: &mut Tx, account: &str, signal: &crate::harness::ProviderSignal) {
     use crate::harness::QuotaWindowKind;
@@ -3654,7 +3677,7 @@ fn record_exhausted_window(tx: &mut Tx, account: &str, signal: &crate::harness::
 }
 
 /// Records the class's account evidence, the durable hold with its deadline, the overlay, and a new probe epoch.
-/// A quota-exhausted agent on a managed pool with a known reset fails over at once when another source admits it.
+/// A quota-exhausted pinned agent with a known reset fails over at once when another source admits it.
 fn hold_for_outage_in_tx(
     tx: &mut Tx,
     agent_id: &str,
@@ -3679,7 +3702,7 @@ fn hold_for_outage_in_tx(
             }
             record_exhausted_window(tx, &account, signal);
             if signal.resets_at.is_some()
-                && pinned_to_managed_pool(tx, agent_id)?
+                && tx.get::<v1::Pin>(agent_id).is_some()
                 && try_rollover(tx, agent_id, Some(class), "macro_quota_failover")?.is_some()
             {
                 clear_overlay(tx, agent_id);

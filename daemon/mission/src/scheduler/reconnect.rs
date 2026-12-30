@@ -2,7 +2,7 @@
 
 use akort_proto::v1::{self, AccountHealth, AccountLifecycleStatus as Status, IssueCode};
 
-use super::pool_error;
+use super::{pool_error, report_missing_source};
 use crate::error::{invalid, issue, not_found};
 use crate::mission::{blockers, bump};
 use crate::routing::accounts;
@@ -13,11 +13,7 @@ const SOURCE_OFF_REASON: &str = "turn this account on first";
 /// Makes the Disconnected `account` Active with unknown health, if its source is enabled and of the same harness.
 pub(super) fn reconnect(tx: &mut Tx, account_id: &str, mut account: v1::Account) -> Decision {
     let Some(source) = accounts::get(tx.sql, account_id).map_err(pool_error)? else {
-        tracing::error!(
-            code = "account_without_source",
-            account_id,
-            "an account has no account source; its reconnect is refused"
-        );
+        report_missing_source(account_id);
         return Err(not_found());
     };
     if accounts::harness_for_provider(&source.provider) != account.harness_key {

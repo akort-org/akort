@@ -10,7 +10,6 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
-use super::accounts::harness_for_provider;
 use crate::authz::CanonicalRole;
 use crate::error::{GuardrailEvent, GuardrailKind, Rejection};
 use crate::scheduler::InFlight;
@@ -395,14 +394,7 @@ fn live_account_from_state(
     let endpoint_fingerprint = state
         .get::<v1::Account>(account_id)
         .filter(|account| account.harness_key == LOCAL_V1_ADAPTER)
-        .and_then(|_| {
-            state
-                .internal
-                .accounts
-                .get(account_id)
-                .and_then(|meta| meta.endpoint.as_ref())
-                .or_else(|| state.internal.route_endpoints.get(account_id))
-        })
+        .and_then(|_| state.internal.accounts.get(account_id)?.endpoint.as_ref())
         .map(endpoint_fingerprint);
     LiveAccount {
         eligible,
@@ -457,7 +449,7 @@ pub enum RejectReason {
     AccountIneligible,
     /// The live endpoint differs from the one the dispatch was resolved against.
     EndpointChanged,
-    /// Approval needs an enabled `account_sources` row to bind its generation.
+    /// The account has no `account_sources` row, so nothing says what it reaches.
     AccountNotRegistered,
 }
 
@@ -692,20 +684,27 @@ pub fn account_generation(
         .and_then(|generation| u64::try_from(generation).ok()))
 }
 
-/// Live eligibility, also refused when the account's `account_sources` row is disabled.
+/// Live eligibility, also refused when the account's `account_sources` row is disabled; `None` without a row.
 fn live_account(
     sql: &Connection,
     live: &dyn LiveDispatchState,
     account_id: &str,
-) -> Result<LiveAccount, GovernanceError> {
-    let disabled = sql
-        .prepare_cached("SELECT enabled = 0 FROM account_sources WHERE account_id = ?1")?
+) -> Result<Option<LiveAccount>, GovernanceError> {
+    let enabled = sql
+        .prepare_cached("SELECT enabled FROM account_sources WHERE account_id = ?1")?
         .query_row(params![account_id], |row| row.get::<_, bool>(0))
-        .optional()?
-        .unwrap_or(false);
+        .optional()?;
+    let Some(enabled) = enabled else {
+        tracing::error!(
+            code = "account_without_source",
+            %account_id,
+            "dispatch refused: the account has no source row"
+        );
+        return Ok(None);
+    };
     let mut account = live.account(account_id);
-    account.eligible &= !disabled;
-    Ok(account)
+    account.eligible &= enabled;
+    Ok(Some(account))
 }
 
 impl ApprovalScope {
@@ -828,9 +827,12 @@ fn assess(
     let requester_mission_id = exact_id("requester.mission_id", input.requester.mission_id)?;
     let requester_agent_id = exact_id("requester.agent_id", input.requester.agent_id)?;
     let account_id = exact_id("account_id", input.dispatch_account_key)?;
+    let Some(account) = live_account(sql, live, account_id)? else {
+        return Ok(Assessment::Reject(RejectReason::AccountNotRegistered));
+    };
     ApprovalTuple::for_input(input, 1, 1)?;
     let policy = load_policy(sql, role, model)?;
-    match approval_requirement(input, &policy, live_account(sql, live, account_id)?) {
+    match approval_requirement(input, &policy, account) {
         Err(reason) => return Ok(Assessment::Reject(reason)),
         Ok(false) => return Ok(Assessment::Admit),
         Ok(true) => {}
@@ -1225,9 +1227,14 @@ pub fn recheck_before_dispatch(
     let requester_mission_id = exact_id("requester.mission_id", input.requester.mission_id)?;
     let requester_agent_id = exact_id("requester.agent_id", input.requester.agent_id)?;
     let account_id = exact_id("account_id", input.dispatch_account_key)?;
+    let Some(account) = live_account(sql, live, account_id)? else {
+        return Err(GovernanceError::Rejected(
+            RejectReason::AccountNotRegistered,
+        ));
+    };
     ApprovalTuple::for_input(input, 1, 1)?;
     let policy = load_policy(sql, role, model)?;
-    match approval_requirement(input, &policy, live_account(sql, live, account_id)?) {
+    match approval_requirement(input, &policy, account) {
         Err(reason) => return Err(GovernanceError::Rejected(reason)),
         Ok(false) if approval.is_none() => return Ok(policy),
         _ => {}
@@ -1474,107 +1481,6 @@ pub fn check_spawn_args(
     }
 }
 
-/// F219: the deterministic `vault:` secret reference for an endpoint's optional secret, hashed if too long for the SQL CHECK.
-#[doc(hidden)]
-pub fn endpoint_secret_ref(secret: &Option<SecretRef>) -> Option<String> {
-    let raw = match secret {
-        None => return None,
-        Some(SecretRef::Env(name)) => format!("vault:env/{name}"),
-        Some(SecretRef::File(path)) => format!("vault:file/{path}"),
-    };
-    if raw.len() <= 512 && !raw.chars().any(char::is_control) {
-        return Some(raw);
-    }
-    let mut hasher = Sha256::new();
-    hasher.update(raw.as_bytes());
-    Some(format!("vault:sha256/{}", hex::encode(hasher.finalize())))
-}
-
-fn valid_legacy_base_url(url: &str) -> bool {
-    akort_proto::validate_account_source(&v1::AccountSource {
-        kind: Some(v1::AccountSourceKind::Custom as i32),
-        harness_key: "local_v1".into(),
-        priority: 0,
-        enabled: true,
-        base_url: Some(url.to_owned()),
-        upstream_identity: "legacy".into(),
-        refresh_owner: Some(v1::AccountRefreshOwner::None as i32),
-        generation: 1,
-        ..Default::default()
-    })
-    .is_ok()
-}
-
-/// F219: provisions an `account_sources` row with generation 1 for a legacy account, never re-enabling a disabled one.
-#[allow(dead_code, reason = "consumed by Wave 2 dispatch wiring")]
-#[doc(hidden)]
-pub fn ensure_legacy_account_source(
-    sql: &Connection,
-    state: &DaemonState,
-    account_id: &str,
-    now_ms: i64,
-) -> Result<Option<u64>, GovernanceError> {
-    let existing = sql
-        .prepare_cached("SELECT generation, enabled FROM account_sources WHERE account_id = ?1")?
-        .query_row(params![account_id], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
-        })
-        .optional()?;
-    if let Some((generation, enabled)) = existing {
-        return Ok((enabled != 0)
-            .then(|| u64::try_from(generation).unwrap_or(0))
-            .filter(|generation| *generation >= 1));
-    }
-    let Some(account) = state.get::<v1::Account>(account_id) else {
-        return Ok(None);
-    };
-    let meta = state.internal.accounts.get(account_id);
-    let mut providers = akort_proto::ACCOUNT_PROVIDERS.into_iter();
-    let Some(provider) = providers.find(|p| harness_for_provider(p) == account.harness_key) else {
-        return Ok(None);
-    };
-    if provider == "local_v1" {
-        let Some(endpoint) = meta
-            .and_then(|meta| meta.endpoint.as_ref())
-            .or_else(|| state.internal.route_endpoints.get(account_id))
-        else {
-            return Ok(None);
-        };
-        if !valid_legacy_base_url(&endpoint.url) {
-            return Ok(None);
-        }
-        let secret_ref = endpoint_secret_ref(&endpoint.secret);
-        sql.prepare_cached(
-            "INSERT INTO account_sources (account_id, provider, provider_account_id, source_kind,
-               priority, enabled, refresh_owner, home_path, base_url, secret_ref, generation,
-               created_at_ms, updated_at_ms)
-             VALUES (?1, 'local_v1', ?2, 'custom', 100, 1, 'none', NULL, ?3, ?4, 1, ?5, ?5)",
-        )?
-        .execute(params![
-            account_id,
-            format!("legacy:{account_id}"),
-            endpoint.url,
-            secret_ref,
-            now_ms,
-        ])?;
-    } else {
-        sql.prepare_cached(
-            "INSERT INTO account_sources (account_id, provider, provider_account_id, source_kind,
-               priority, enabled, refresh_owner, home_path, base_url, secret_ref, generation,
-               created_at_ms, updated_at_ms)
-             VALUES (?1, ?2, ?3, 'local', 100, 1, 'local_harness', ?4, NULL, NULL, 1, ?5, ?5)",
-        )?
-        .execute(params![
-            account_id,
-            provider,
-            format!("legacy:{account_id}"),
-            format!("/legacy/accounts/{account_id}"),
-            now_ms,
-        ])?;
-    }
-    Ok(Some(1))
-}
-
 #[doc(hidden)]
 pub fn write_rejection(error: GovernanceError) -> Rejection {
     match error {
@@ -1652,6 +1558,8 @@ pub fn get_model_approval_policy(
     })
 }
 
+#[cfg(test)]
+mod no_source_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1907,8 +1815,8 @@ mod tests {
             "INSERT INTO account_sources (account_id, provider, provider_account_id, source_kind,
                priority, enabled, refresh_owner, home_path, base_url, secret_ref, generation,
                created_at_ms, updated_at_ms)
-             VALUES ('acct', 'codex', 'legacy:acct', 'local', 100, 1, 'local_harness',
-                     '/legacy/accounts/acct', NULL, NULL, 1, 1, 1)",
+             VALUES ('acct', 'codex', 'local:codex:acct', 'local', 100, 1, 'local_harness',
+                     '/state/accounts/codex/acct', NULL, NULL, 1, 1, 1)",
             [],
         )
         .expect("seed account source");
@@ -1994,6 +1902,14 @@ mod tests {
     #[test]
     fn f561_a_retired_local_endpoint_refuses_the_existing_pin_recheck() {
         let conn = db();
+        conn.execute(
+            "INSERT INTO account_sources (account_id, provider, provider_account_id, source_kind,
+               priority, enabled, refresh_owner, base_url, created_at_ms, updated_at_ms)
+             VALUES ('acct', 'local_v1', 'custom:acct', 'custom', 100, 1, 'none',
+                     'https://gpu.example/v1', 1, 1)",
+            [],
+        )
+        .expect("seed account source");
         let r = route("gpt-6.2", None);
         let mut local = input(&r);
         local.adapter_key = LOCAL_V1_ADAPTER;

@@ -33,6 +33,15 @@ impl GovernanceState {
         !(self.seeded_unlisted && self.seeded.contains(account_id))
     }
 
+    /// Whether the account has a source, on or off; a missing one is reported.
+    pub(crate) fn has_source(&self, account_id: &str) -> bool {
+        let found = self.sources.contains_key(account_id);
+        if !found {
+            report_missing_source(account_id);
+        }
+        found
+    }
+
     /// The account's place in the sign-in order; `None` when its source is missing or off.
     pub(crate) fn sign_in_order(&self, account_id: &str) -> Option<(u32, &str)> {
         let Some(source) = self.sources.get(account_id) else {
@@ -267,10 +276,12 @@ mod tests {
         assert_eq!(best(&w).as_deref(), Some(ACCOUNT_CLAUDE_MAX));
         w.governance.sources.remove(ACCOUNT_CLAUDE_MAX);
         assert_eq!(best(&w), None);
-        for id in [ACCOUNT_CLAUDE_MAX, ACCOUNT_CLAUDE_TEAM] {
+        for (id, code) in [
+            (ACCOUNT_CLAUDE_MAX, v1::IssueCode::NotFound),
+            (ACCOUNT_CLAUDE_TEAM, v1::IssueCode::GateBlocked),
+        ] {
             let named = w.resolve_route_account(&claude_route(), Some(id));
-            let code = named.expect_err("refused").code;
-            assert_eq!(code, Some(v1::IssueCode::GateBlocked as i32));
+            assert_eq!(named.expect_err("refused").code(), code, "{id}");
         }
     }
 

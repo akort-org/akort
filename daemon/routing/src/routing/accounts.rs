@@ -44,6 +44,8 @@ mod home_pin;
 pub mod identity;
 #[doc(hidden)]
 pub mod login_process;
+#[cfg(all(test, unix))]
+mod no_source_tests;
 #[doc(hidden)]
 pub use login_process::open_login_url;
 mod register;
@@ -656,6 +658,7 @@ pub fn verify_isolated_cli_home(home: &Path, extra_user_homes: &[&Path]) -> Resu
 
 /// Launch-time resolution of `(provider, account_key)`'s isolated CLI home: the explicit one or the account's own Local home,
 /// held to live-home isolation, a strict private `O_NOFOLLOW` chain and its persisted F292 pin; `None` when it has no Local home.
+/// With an account database, an account without a source row is always refused.
 pub fn resolve_and_verify_launch_home(
     daemon_state_dir: &Path,
     provider: &str,
@@ -706,9 +709,16 @@ fn resolve_and_verify_launch_home_with_case(
     };
     let managed =
         |resolved: &Path| is_under_managed_accounts_with_case(resolved, &state, case_insensitive);
-    if let Some(db) = &db
-        && let Some(row) = get(db, account_key).map_err(|error| error.to_string())?
-    {
+    if let Some(db) = &db {
+        let Some(row) = get(db, account_key).map_err(|error| error.to_string())? else {
+            tracing::error!(
+                code = "account_without_source",
+                account_id = %account_key,
+                %provider,
+                "launch refused: the account has no source row"
+            );
+            return Err(format!("account {account_key} is not registered"));
+        };
         if row.provider != provider {
             return Err(format!(
                 "account {account_key} belongs to {}, not {provider}",
@@ -764,7 +774,7 @@ fn resolve_and_verify_launch_home_with_case(
         }
         verify_launch_account_home(
             &state,
-            db.as_ref(),
+            None,
             provider,
             account_key,
             &resolved,
@@ -780,9 +790,6 @@ fn resolve_and_verify_launch_home_with_case(
     let home = state.join("accounts").join(provider).join(account_key);
     if std::fs::symlink_metadata(&home).is_err() {
         return Ok(None);
-    }
-    if db.is_some() {
-        return Err(format!("account {account_key} is not registered"));
     }
     verify_isolated_cli_home(&home, extra_user_homes)?;
     verify_launch_account_home(&state, None, provider, account_key, &home, case_insensitive)?;
@@ -1095,7 +1102,6 @@ impl AccountPool {
     ) -> Result<(), AccountError> {
         ensure_insertable(sql, account, enabled)?;
         endpoint::ensure_usable_address(account)?;
-        endpoint::ensure_not_mirror_identity(account)?;
         let (binding, pin) = self.checked_binding(account)?;
         if enabled {
             let candidate = as_source(account, &binding);
@@ -3137,7 +3143,7 @@ pub fn sync_routable_account_in_tx(tx: &mut Tx, row: &AccountSource) {
     tx.put(account);
     usable::sync_account_count(tx, &harness_key);
     let flag = tx.internal_ref().route_endpoints.get(&row.account_id);
-    let endpoint = endpoint::route_endpoint(flag, row);
+    let endpoint = endpoint::resolve_endpoint(flag, row);
     let meta = tx
         .internal()
         .accounts
@@ -3280,23 +3286,6 @@ pub fn is_source_in_cliproxy_cooldown(
         Some(&source.account_id),
         now_secs,
     )
-}
-
-/// F503: false for the synthetic rows governance mirrors from legacy accounts, true for owner-added sources.
-pub fn is_managed_source(row: &AccountSource) -> bool {
-    let synthetic_binding = match &row.binding {
-        Binding::Local { home_path } => {
-            *home_path == Path::new("/legacy/accounts").join(&row.account_id)
-        }
-        Binding::Custom { .. } => row.provider == "local_v1",
-        Binding::Cliproxy { .. } => false,
-    };
-    !(synthetic_binding && row.provider_account_id == format!("legacy:{}", row.account_id))
-}
-
-/// Whether `provider` has a routable owner-added source, so the pool (not legacy accounts) routes it.
-pub fn has_managed_sources(sql: &Connection, provider: &str) -> Result<bool, AccountError> {
-    Ok(routable(sql, provider)?.iter().any(is_managed_source))
 }
 
 /// Rechecks a picked source right before a fresh launch and returns its isolated home, if it has one.
@@ -3861,8 +3850,6 @@ mod tests {
             let explicit = state.join(root).join("claude").join("a1");
             let proxied_home = resolve(&explicit, "p", true).unwrap_err();
             assert!(proxied_home.contains("no Local binding"), "{proxied_home}");
-            let unregistered = resolve(&explicit, "a1", true).unwrap_err();
-            assert!(unregistered.contains("account home"), "{unregistered}");
             assert_eq!(
                 resolve_and_verify_launch_home(&state, "claude", "p", Some(&explicit), &[&user])
                     .is_err(),
@@ -4490,19 +4477,6 @@ mod tests {
                 .contains("not the registered Local home")
         );
 
-        let orphan = pool.prepare_local_home("claude", "orphan").unwrap();
-        assert!(
-            resolve(None, "orphan")
-                .unwrap_err()
-                .contains("not registered")
-        );
-        assert!(
-            resolve(Some(&orphan), "orphan")
-                .unwrap_err()
-                .contains("not registered")
-        );
-        assert_eq!(resolve(None, "absent"), Ok(None));
-
         disable(&conn, "b", 2).unwrap();
         assert!(resolve(None, "b").unwrap_err().contains("disabled"));
         assert!(
@@ -4541,12 +4515,6 @@ mod tests {
         let home_a = pool.prepare_local_home("claude", "a").unwrap();
         let mut conn = Connection::open(state.join(crate::storage::DATABASE_FILE)).unwrap();
         crate::storage::migrate_schema(&mut conn).unwrap();
-        assert_eq!(
-            resolve(Some(&cached), "a"),
-            Ok(Some(cached.clone())),
-            "an unregistered account may still use its cached fallback"
-        );
-
         for id in ["a", "b", "c"] {
             pool.register(&conn, &local(&pool, id), 1).await.unwrap();
         }
@@ -4692,45 +4660,6 @@ mod tests {
         for key in ["claude", "codex", "antigravity", "opencode"] {
             assert_eq!(provider_for_harness(harness_for_provider(key)), key);
         }
-    }
-
-    #[test]
-    fn legacy_mirrors_are_not_managed_sources() {
-        let row = |provider_account_id: &str, home: &str| AccountSource {
-            account_id: "a".into(),
-            provider: "claude".into(),
-            provider_account_id: provider_account_id.into(),
-            priority: 0,
-            enabled: true,
-            binding: Binding::Local {
-                home_path: home.into(),
-            },
-            generation: 1,
-            label: String::new(),
-        };
-        assert!(is_managed_source(&row("acct", "/state/accounts/claude/a")));
-        assert!(!is_managed_source(&row("legacy:a", "/legacy/accounts/a")));
-        assert!(is_managed_source(&row(
-            "legacy:a",
-            "/state/accounts/claude/a"
-        )));
-        assert!(is_managed_source(&row(
-            "legacy:other",
-            "/legacy/accounts/a"
-        )));
-        assert!(is_managed_source(&row("acct", "/legacy/accounts/a")));
-        let custom = |provider: &str, provider_account_id: &str| AccountSource {
-            provider: provider.into(),
-            provider_account_id: provider_account_id.into(),
-            binding: Binding::Custom {
-                base_url: "https://legacy.test".into(),
-                secret_ref: None,
-            },
-            ..row("", "/")
-        };
-        assert!(!is_managed_source(&custom("local_v1", "legacy:a")));
-        assert!(is_managed_source(&custom("local_v1", "legacy:b")));
-        assert!(is_managed_source(&custom("claude", "legacy:a")));
     }
 
     #[cfg(unix)]

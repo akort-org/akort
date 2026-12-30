@@ -3907,7 +3907,7 @@ async fn selection_refuses_an_account_without_a_source() {
     let before = pin(&c, AGENT_MAP_VIEW).await.unwrap();
 
     let named = route_to(Some(SOURCELESS)).await.unwrap();
-    assert_eq!(issue_code(&named), Some(v1::IssueCode::GateBlocked));
+    assert_eq!(issue_code(&named), Some(v1::IssueCode::NotFound));
     let spawned = store(&c)
         .spawn(
             AGENT_COORDINATOR,

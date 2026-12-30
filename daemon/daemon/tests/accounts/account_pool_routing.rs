@@ -149,7 +149,7 @@ async fn spawn_probe(daemon: &AkortDaemon) -> String {
     receipt.result.expect("spawned agent").id
 }
 
-async fn spawn_probe_receipt(daemon: &AkortDaemon) -> v1::Receipt {
+pub(super) async fn spawn_probe_receipt(daemon: &AkortDaemon) -> v1::Receipt {
     daemon
         .submit(
             &owner(),
@@ -180,7 +180,7 @@ fn pin(daemon: &AkortDaemon, agent: &str) -> v1::Pin {
 }
 
 /// Drains the two seeded Claude accounts (no new pins, existing pins kept) so only synced account sources compete.
-async fn drain_seeded_claude(daemon: &AkortDaemon) {
+pub(super) async fn drain_seeded_claude(daemon: &AkortDaemon) {
     for key in [ids::ACCOUNT_CLAUDE_MAX, ids::ACCOUNT_CLAUDE_TEAM] {
         let receipt = daemon
             .submit(

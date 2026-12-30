@@ -1702,15 +1702,11 @@ mod stop_and_steer {
                     ..Default::default()
                 },
             );
-            // "acp" and the stub driver are no account providers, so their accounts can have no source.
-            let source = match harness {
-                "acp" | "mc-r3-driver" => None,
-                "local-v1" => Some(("local_v1", SourceBinding::Endpoint("http://127.0.0.1:9"))),
-                provider => Some((provider, SourceBinding::OwnHome)),
+            let (provider, binding) = match harness {
+                "local-v1" => ("local_v1", SourceBinding::Endpoint("http://127.0.0.1:9")),
+                provider => (provider, SourceBinding::OwnHome),
             };
-            if let Some((provider, binding)) = source {
-                register_source(tx, provider, "acct", "acct", 0, binding).expect("source");
-            }
+            register_source(tx, provider, "acct", "acct", 0, binding).expect("source");
             let route = v1::RouteTarget {
                 harness_key: harness.into(),
                 model_key: "model".into(),
@@ -2279,7 +2275,7 @@ mod stop_and_steer {
 
     #[tokio::test]
     async fn acp_reserved_cancel_across_reopen_holds() {
-        let rig = rig("mc-acp-reopen", "acp", RuntimeClass::Multiplexed).await;
+        let rig = rig("mc-acp-reopen", "antigravity", RuntimeClass::Multiplexed).await;
         rig.adapter.reconcile_unknown.store(true, Ordering::SeqCst);
         let attempt = rig.open_attempt("send-acp", AttemptPhase::Reserved).await;
         stop_agent(&rig.daemon).await;
@@ -2751,7 +2747,7 @@ mod stop_and_steer {
             RuntimeClass::PerSessionSubprocess,
             RuntimeClass::Multiplexed,
         ] {
-            let harness = "mc-r3-driver";
+            let harness = "opencode";
             let mut rig = rig_on("mc-r3-class", harness, class, Arc::new(AliveHost)).await;
             rig.send("live", "open turn on a runtime that can survive")
                 .await;

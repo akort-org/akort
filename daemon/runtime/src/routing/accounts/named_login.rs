@@ -11,6 +11,7 @@ use akort_accounts::account_name::{NamedAccount, named_account};
 use rusqlite::{Connection, params};
 use tokio::sync::OwnedMutexGuard;
 
+use super::endpoint::ensure_flag_fits;
 use super::identity::{self, LoginIdentity};
 use super::login_process::offers_login;
 use super::login_receipt::{LoginEnd, LoginReceipt, refused};
@@ -22,6 +23,7 @@ use super::{
 use crate::bound::login_code;
 use crate::daemon::{Actor, AkortDaemon, Command, admitted_while_draining};
 use crate::error::{Rejection, conflict_with, gate_blocked, invalid, issue};
+use crate::mission::blockers::AccountReach;
 use crate::routing::cliproxy::cache_dir_key;
 use crate::storage::{Tx, lookup_receipt};
 use crate::v1;
@@ -439,6 +441,7 @@ fn add_in_tx(
         return Err(rejection(identity::already_active(&account, active)));
     }
     ensure_id_free(tx, &account.account_id)?;
+    ensure_flag_fits(tx, &account.account_id, &account.provider).map_err(rejection)?;
     let (sql, now_ms) = (tx.sql, tx.now.timestamp_millis());
     let row = atomic(sql, || -> Result<AccountSource, AccountError> {
         account.priority = sql.query_row(
@@ -452,6 +455,8 @@ fn add_in_tx(
     })
     .map_err(rejection)?;
     receipt.complete_in_tx(tx, &row)?;
+    let before = AccountReach::read(tx, &row.account_id);
     sync_routable_account_in_tx(tx, &row);
+    before.retry_if_opened(tx, &row.account_id);
     Ok(())
 }
