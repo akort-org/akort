@@ -768,4 +768,3 @@ fn assert_repeated(
         message.name()
     );
 }
-

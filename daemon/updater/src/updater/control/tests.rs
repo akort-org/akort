@@ -1,8 +1,8 @@
-use crate::updater::stage::UPDATES_DIR_NAME;
 use super::test_support::{
     TempDir, candidate, draining_state, handoff_record, plant_handoff, test_verify_options,
 };
 use super::*;
+use crate::updater::stage::UPDATES_DIR_NAME;
 
 #[test]
 fn an_updater_state_missing_any_field_is_refused() {

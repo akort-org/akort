@@ -99,9 +99,7 @@ fn command_palette_text_input_handles_typing_tab_scope_and_enter_execution(
 }
 
 #[gpui::test]
-fn new_thread_popover_auto_focuses_dismisses_on_scrim_and_creates_thread(
-    cx: &mut TestAppContext,
-) {
+fn new_thread_popover_auto_focuses_dismisses_on_scrim_and_creates_thread(cx: &mut TestAppContext) {
     let (session, mut vcx) = open_test_session(cx);
     let initial_missions = session.read_with(&vcx, |s, _| s.snapshot.missions.len());
 
@@ -421,11 +419,7 @@ fn route_picker_lists_live_quotas_auto_selects_context_mode_and_dispatches_hando
     );
 
     let filtered = session.read_with(&vcx, |s, _| {
-        route_picker::build_route_candidates(
-            &s.snapshot,
-            Some(AGENT_MAP_VIEW),
-            "claude opus max",
-        )
+        route_picker::build_route_candidates(&s.snapshot, Some(AGENT_MAP_VIEW), "claude opus max")
     });
     assert_eq!(filtered.len(), 1);
     assert_eq!(filtered[0].harness_key, HARNESS_CLAUDE);

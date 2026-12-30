@@ -1,4 +1,3 @@
-
 use super::*;
 
 pub(super) const NOT_SERVED: &str = "is not served yet";
@@ -191,7 +190,10 @@ impl Live {
         ProjectServiceClient::with_interceptor(self.channel.clone(), caller.clone())
     }
 
-    pub(super) fn plan(&self, caller: &Caller) -> PlanServiceClient<InterceptedService<Channel, Caller>> {
+    pub(super) fn plan(
+        &self,
+        caller: &Caller,
+    ) -> PlanServiceClient<InterceptedService<Channel, Caller>> {
         PlanServiceClient::with_interceptor(self.channel.clone(), caller.clone())
     }
 
@@ -209,7 +211,10 @@ impl Live {
         BrowserServiceClient::with_interceptor(self.channel.clone(), caller.clone())
     }
 
-    pub(super) fn update(&self, caller: &Caller) -> UpdateServiceClient<InterceptedService<Channel, Caller>> {
+    pub(super) fn update(
+        &self,
+        caller: &Caller,
+    ) -> UpdateServiceClient<InterceptedService<Channel, Caller>> {
         UpdateServiceClient::with_interceptor(self.channel.clone(), caller.clone())
     }
 
@@ -262,4 +267,3 @@ pub(super) fn public_proto_rpcs() -> BTreeSet<String> {
     }
     rpcs
 }
-

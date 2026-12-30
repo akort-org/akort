@@ -295,4 +295,3 @@ impl World {
         self.sessions.retain(|s| !s.closed);
     }
 }
-

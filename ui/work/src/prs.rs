@@ -16,13 +16,13 @@ mod tests;
 mod threads;
 mod ui;
 
-pub use collections::{
-    cached_hunk_body_state, ensure_hunk_body_fetched, set_drawer_selection_for_tests,
-};
 use collections::{
     PrDrawerSelection, PrFetchState, file_hunks_fingerprint, pr_changes_fingerprint,
     pr_checks_fingerprint, pr_threads_fingerprint, request_manual_pr_collection_refresh,
     spawn_pr_collection_refresh,
+};
+pub use collections::{
+    cached_hunk_body_state, ensure_hunk_body_fetched, set_drawer_selection_for_tests,
 };
 use diff::ensure_pr_guide_fetched;
 pub use diff::{
@@ -304,7 +304,6 @@ impl CollectionRefreshCache {
             .is_some_and(|e| e.in_flight && !e.has_loaded)
     }
 }
-
 
 fn ensure_lane_inspection_fetched(
     session: &DesktopSession,

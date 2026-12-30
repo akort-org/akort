@@ -18,7 +18,11 @@ fn matrix_classifier_rejects_stub_answers() {
     assert!(matrix_violations("S/Live", &served).is_empty());
 }
 
-pub(super) fn assert_code<T: std::fmt::Debug>(result: Result<T, tonic::Status>, code: Code, what: &str) {
+pub(super) fn assert_code<T: std::fmt::Debug>(
+    result: Result<T, tonic::Status>,
+    code: Code,
+    what: &str,
+) {
     let status = result.expect_err(what);
     assert_eq!(status.code(), code, "{what}: {status:?}");
     assert!(!status.message().contains(NOT_SERVED), "{what}: {status:?}");

@@ -8,7 +8,7 @@ use tonic::transport::{Channel, Endpoint};
 
 use crate::ClientError;
 
-pub fn unix_socket_path(endpoint: &str) -> Result<Option<PathBuf>, ClientError> {
+pub(crate) fn unix_socket_path(endpoint: &str) -> Result<Option<PathBuf>, ClientError> {
     let trimmed = endpoint.trim();
     let Some(raw) = trimmed.strip_prefix("unix://") else {
         return Ok(None);
@@ -116,7 +116,7 @@ fn strip_prefix_ascii_ci<'a>(value: &'a str, prefix: &str) -> Option<&'a str> {
 }
 
 /// MS-DTYP §2.4.2.1 SID `S-1-<authority>-<sub>{1,15}`: authority is a canonical `u32` or `0x` + 12 hex digits >= 2^32.
-pub fn validate_windows_sid(sid: &str) -> Result<&str, ClientError> {
+pub(super) fn validate_windows_sid(sid: &str) -> Result<&str, ClientError> {
     fn canonical_u32(part: &str) -> bool {
         !part.is_empty()
             && part.bytes().all(|b| b.is_ascii_digit())
@@ -147,7 +147,7 @@ pub fn validate_windows_sid(sid: &str) -> Result<&str, ClientError> {
 }
 
 /// The per-user daemon pipe `\\.\pipe\akortd-<SID>` for a string SID such as `S-1-5-21-…`.
-pub fn windows_pipe_name_for_sid(sid: &str) -> Result<String, ClientError> {
+pub(crate) fn windows_pipe_name_for_sid(sid: &str) -> Result<String, ClientError> {
     Ok(format!(
         r"{LOCAL_PIPE_PREFIX}akortd-{}",
         validate_windows_sid(sid)?
@@ -156,7 +156,10 @@ pub fn windows_pipe_name_for_sid(sid: &str) -> Result<String, ClientError> {
 
 /// Owner credentials only ever go to the current user's pipe: an `akortd-<SID>` name must name `current_sid`.
 #[cfg(any(windows, test))]
-pub(super) fn check_pipe_names_current_user(pipe_name: &str, current_sid: &str) -> Result<(), ClientError> {
+pub(super) fn check_pipe_names_current_user(
+    pipe_name: &str,
+    current_sid: &str,
+) -> Result<(), ClientError> {
     let Some(name) = strip_prefix_ascii_ci(pipe_name, LOCAL_PIPE_PREFIX) else {
         return Err(ClientError::InvalidArgument(format!(
             "invalid named pipe endpoint: {pipe_name}"
@@ -175,7 +178,7 @@ pub(super) fn check_pipe_names_current_user(pipe_name: &str, current_sid: &str) 
 
 /// The current user's daemon pipe, from the process token's user SID.
 #[cfg(windows)]
-pub fn default_named_pipe_name() -> Result<String, ClientError> {
+pub(crate) fn default_named_pipe_name() -> Result<String, ClientError> {
     windows_pipe_name_for_sid(&current_user_sid()?)
 }
 

@@ -730,7 +730,6 @@ fn replace_file_durably(tmp: &Path, dest: &Path) -> Result<(), DaemonError> {
     }
 }
 
-
 mod archive;
 mod lock;
 mod rollback;
@@ -740,10 +739,11 @@ mod tests;
 pub use archive::extract_daemon_binary;
 #[cfg(test)]
 use archive::{crc32_update, tar_padding};
+#[cfg(test)]
+use lock::write_update_lock_state;
 pub use lock::{
     ActivationPlan, CANDIDATE_PREFLIGHT_ARG, DAEMON_BINARY_NAME, MAX_DAEMON_BINARY_BYTES,
-    PRE_UPDATE_DB_FILE,
-    PREFLIGHT_UPDATE_ID_ARG, RESUME_HANDOFF_SCHEMA_VERSION, UPDATE_LOCK_FILE,
+    PRE_UPDATE_DB_FILE, PREFLIGHT_UPDATE_ID_ARG, RESUME_HANDOFF_SCHEMA_VERSION, UPDATE_LOCK_FILE,
     UPDATE_LOCK_GUARD_FILE, UPDATE_LOCK_SCHEMA_VERSION, UPDATE_RESUME_HANDOFF_FILE,
     UpdateLaunchAction, UpdateLockGuard, UpdateLockPhase, UpdateLockState, acquire_update_lock,
     check_update_lock_for_launch, is_activation_locked, read_update_lock_state,
@@ -754,8 +754,6 @@ use lock::{
     MAX_DECOMPRESSED_ARCHIVE_BYTES, MAX_STATE_FILE_BYTES, MAX_ZIP_CENTRAL_DIRECTORY_BYTES,
     RECOVERY_STATE_LOCK_WAIT, reclaim_update_lock, record_preflight_pid,
 };
-#[cfg(test)]
-use lock::write_update_lock_state;
 pub use rollback::{
     BootRecovery, acquire_daemon_state_lock, commit_activation_point, recover_forward_after_commit,
     recover_interrupted_update_on_boot, resume_pending_handoff_after_rollback,

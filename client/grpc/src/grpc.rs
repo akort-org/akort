@@ -18,13 +18,6 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::metadata::MetadataValue;
 use tonic::transport::{Channel, Endpoint};
 
-use artifacts::{ArtifactStreamState, VerifiedArtifactStream};
-use auth::{ACTOR_HEADER, CREDENTIAL_HEADER, DEVICE_HEADER};
-pub use auth::{GrpcAuth, UNIX_SOCKET_FILE, sibling_token_path};
-#[cfg(windows)]
-pub(crate) use local_ipc::default_named_pipe_name;
-use local_ipc::{connect_named_pipe, connect_named_pipe_lazy, connect_unix, connect_unix_lazy};
-pub(crate) use local_ipc::{named_pipe_name, unix_socket_path, windows_pipe_name_for_sid};
 use crate::client::{ArtifactStream, PairingInput, RemoteRoute, Rpc};
 use crate::identity::DeviceSigner;
 use crate::mesh::{
@@ -36,6 +29,13 @@ use crate::pairing::{
 use crate::relay_pairing::{pair_mode2, pair_mode2_start, pairing_status};
 use crate::v1::client_frame::Frame as ClientFrameKind;
 use crate::{ClientError, v1};
+use artifacts::{ArtifactStreamState, VerifiedArtifactStream};
+use auth::{ACTOR_HEADER, CREDENTIAL_HEADER, DEVICE_HEADER};
+pub use auth::{GrpcAuth, UNIX_SOCKET_FILE, sibling_token_path};
+#[cfg(windows)]
+pub(crate) use local_ipc::default_named_pipe_name;
+use local_ipc::{connect_named_pipe, connect_named_pipe_lazy, connect_unix, connect_unix_lazy};
+pub(crate) use local_ipc::{named_pipe_name, unix_socket_path, windows_pipe_name_for_sid};
 
 const PROVED_OUTBOUND_CAPACITY: usize = 1024;
 pub const DEFAULT_MAX_ARTIFACT_CHUNK_BYTES: usize = akort_proto::MAX_ARTIFACT_CHUNK_BYTES;

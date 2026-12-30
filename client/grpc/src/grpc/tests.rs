@@ -255,6 +255,6 @@ fn grpc_auth_loads_trimmed_session_token_reloads_and_rejects_empty() {
 }
 
 mod artifacts;
-mod transcript_guard;
-mod remote;
 mod extended_rpcs;
+mod remote;
+mod transcript_guard;

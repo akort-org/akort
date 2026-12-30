@@ -36,8 +36,7 @@ fn hold_evidence_round_trips() {
             reason,
             since_ms: 5,
         };
-        let back: AgentHold =
-            serde_json::from_slice(&serde_json::to_vec(&hold).unwrap()).unwrap();
+        let back: AgentHold = serde_json::from_slice(&serde_json::to_vec(&hold).unwrap()).unwrap();
         assert_eq!(back, hold);
     }
 }

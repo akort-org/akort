@@ -225,8 +225,8 @@ component-set "DrawerEvent" id="cc.event" w=hug h=hug layout=column gap=$tok.spa
 }
 component "Drawer" id="cc.drawer" w=420 h=886 layout=column strokes-in-layout=true fill=$tok.bg.tonal stroke-weights=[0, 0, 0, 1] {
   stroke $tok.border.hover
-  shadow x=0 y=10 blur=15 spread=-3 color=$tok.bg.canvas/10%
-  shadow x=0 y=4 blur=6 spread=-4 color=$tok.bg.canvas/10%
+  shadow x=0 y=10 blur=15 spread=-3 color=#0000001a
+  shadow x=0 y=4 blur=6 spread=-4 color=#0000001a
   frame "Drawer Header" id="cc.drawer.header" w=fill h=44 layout=row justify=between items=center px=$tok.space.lg pb=$tok.space.line strokes-in-layout=true stroke-weights=[0, 0, 1, 0] {
     stroke $tok.border.hairline
     text "Command Center" id="cc.drawer.title" font="Inter" color=$tok.text.ink auto-resize=width-and-height text-style=@tok.app-heading

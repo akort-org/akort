@@ -353,9 +353,11 @@ async fn advisories_reach_only_the_parent_lead_on_the_normal_stream() {
     assert!(
         text.contains("[Advisory] Advisory: agent-adv-worker reached 151k context (31 calls).")
     );
-    assert!(text.contains(
-        "favor spawning fresh narrow slices instead of growing one monolithic worker."
-    ));
+    assert!(
+        text.contains(
+            "favor spawning fresh narrow slices instead of growing one monolithic worker."
+        )
+    );
 
     for other in [ids::AGENT_COORDINATOR, "agent-adv-worker"] {
         let res = builder

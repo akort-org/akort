@@ -43,8 +43,7 @@ async fn rig(name: &str) -> (Rig, TurnAttempt) {
             let route = pin.route.clone().expect("route");
             Ok(DispatchedGovernance {
                 policy: EffectivePolicy::default_for(&route.model_key),
-                mission_id: crate::mission::mission_of_agent(tx.state(), AGENT)
-                    .unwrap_or_default(),
+                mission_id: crate::mission::mission_of_agent(tx.state(), AGENT).unwrap_or_default(),
                 agent_id: AGENT.to_owned(),
                 plan_node_id: None,
                 role: "reviewer".into(),
@@ -152,8 +151,7 @@ impl Rig {
             }
         }
         assert!(
-            ticket.try_settled().is_some()
-                || !reports.last().expect("report").terminals.is_empty()
+            ticket.try_settled().is_some() || !reports.last().expect("report").terminals.is_empty()
         );
         reports
     }
@@ -385,8 +383,7 @@ async fn f564_a_strict_outage_without_model_evidence_closes_unwritten() {
 #[tokio::test]
 async fn f564_a_verified_strict_outage_writes_its_output_and_closes() {
     let model = rig("strict-outage-model").await.0.model.clone();
-    let (rig, attempt, settled, closes) =
-        outage_after("strict-outage-match", Some(&model)).await;
+    let (rig, attempt, settled, closes) = outage_after("strict-outage-match", Some(&model)).await;
     assert_eq!(settled, Settled::OutageClosed);
     assert_eq!(rig.text(&attempt), "partial");
     assert_eq!(rig.rows(&attempt).len(), 2, "the text and tool rows commit");

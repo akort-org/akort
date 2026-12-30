@@ -9,9 +9,8 @@ use tonic::codegen::{BoxFuture, Service, http};
 
 use super::*;
 use crate::sync::{
-    MAX_ATTACHMENT_METADATA_BYTES, MAX_ATTACHMENTS_PER_ITEM,
-    MAX_TRANSCRIPT_ATTACHMENTS_BYTES, decode_attachment_proto,
-    validate_transcript_attachments,
+    MAX_ATTACHMENT_METADATA_BYTES, MAX_ATTACHMENTS_PER_ITEM, MAX_TRANSCRIPT_ATTACHMENTS_BYTES,
+    decode_attachment_proto, validate_transcript_attachments,
 };
 
 struct RawCodec;
@@ -75,8 +74,7 @@ impl tonic::server::UnaryService<Vec<u8>> for Replay {
 
 impl tonic::server::StreamingService<Vec<u8>> for Replay {
     type Response = Vec<u8>;
-    type ResponseStream =
-        tokio_stream::Iter<std::vec::IntoIter<Result<Vec<u8>, tonic::Status>>>;
+    type ResponseStream = tokio_stream::Iter<std::vec::IntoIter<Result<Vec<u8>, tonic::Status>>>;
     type Future = BoxFuture<tonic::Response<Self::ResponseStream>, tonic::Status>;
 
     fn call(&mut self, _: tonic::Request<tonic::Streaming<Vec<u8>>>) -> Self::Future {
@@ -139,8 +137,7 @@ where
         .await
         .expect("bind");
     let addr = listener.local_addr().expect("addr");
-    let (conn_tx, conn_rx) =
-        mpsc::channel::<Result<tokio::net::TcpStream, std::io::Error>>(8);
+    let (conn_tx, conn_rx) = mpsc::channel::<Result<tokio::net::TcpStream, std::io::Error>>(8);
     let accept = tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
             if conn_tx.send(Ok(stream)).await.is_err() {
@@ -256,8 +253,7 @@ fn unknown_field_bloat_slips_past_prost_and_post_decode_checks() {
     assert!(raw.len() > 4_000);
     let decoded = v1::Attachment::decode(raw.as_slice()).expect("prost drops unknown");
     assert_eq!(decoded, attachment("att-0"));
-    let row =
-        v1::TranscriptItem::decode(item(std::slice::from_ref(&raw)).as_slice()).unwrap();
+    let row = v1::TranscriptItem::decode(item(std::slice::from_ref(&raw)).as_slice()).unwrap();
     assert!(validate_transcript_attachments(&row.attachments).is_ok());
 
     let refused = decode_attachment_proto(&raw).expect_err("raw cap");
@@ -303,8 +299,7 @@ async fn serve_browser(frames: Vec<Vec<u8>>) -> RawTestServer {
         .await
         .expect("bind");
     let addr = listener.local_addr().expect("addr");
-    let (conn_tx, conn_rx) =
-        mpsc::channel::<Result<tokio::net::TcpStream, std::io::Error>>(8);
+    let (conn_tx, conn_rx) = mpsc::channel::<Result<tokio::net::TcpStream, std::io::Error>>(8);
     let accept = tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
             if conn_tx.send(Ok(stream)).await.is_err() {

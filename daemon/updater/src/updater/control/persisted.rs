@@ -28,7 +28,10 @@ pub struct PendingUpdateReceipt {
     target_bytes: Vec<u8>,
 }
 
-pub(super) fn pending_update_receipt(tx: &Tx, meta: Option<&v1::CommandMeta>) -> PendingUpdateReceipt {
+pub(super) fn pending_update_receipt(
+    tx: &Tx,
+    meta: Option<&v1::CommandMeta>,
+) -> PendingUpdateReceipt {
     PendingUpdateReceipt {
         actor: tx.actor.to_owned(),
         device_id: (!tx.device.is_empty())

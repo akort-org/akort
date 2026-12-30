@@ -207,7 +207,11 @@ impl PrFetchState {
         }
     }
 
-    pub(super) fn cached_lane_attestation(&self, env_id: &str, lane_id: &str) -> Option<v1::LaneAttestation> {
+    pub(super) fn cached_lane_attestation(
+        &self,
+        env_id: &str,
+        lane_id: &str,
+    ) -> Option<v1::LaneAttestation> {
         self.lane_inspections
             .get(&(env_id.to_owned(), lane_id.to_owned()))
             .cloned()

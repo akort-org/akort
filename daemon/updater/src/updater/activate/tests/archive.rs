@@ -1,5 +1,6 @@
 //! Archive extraction tests for tar.gz, zip, and bare native daemon binaries.
 
+#[cfg(unix)]
 use std::io::Write;
 
 use super::*;

@@ -115,8 +115,7 @@ impl ArtifactService for FakeArtifact {
     async fn render_design_preview(
         &self,
         _request: tonic::Request<v1::RenderDesignPreviewRequest>,
-    ) -> Result<tonic::Response<v1::RenderDesignPreviewResponse>, tonic::Status>
-    {
+    ) -> Result<tonic::Response<v1::RenderDesignPreviewResponse>, tonic::Status> {
         Err(tonic::Status::unimplemented("fake"))
     }
 }
@@ -134,8 +133,7 @@ impl ArtifactTestServer {
             .await
             .expect("bind");
         let addr = listener.local_addr().expect("addr");
-        let (conn_tx, conn_rx) =
-            mpsc::channel::<Result<tokio::net::TcpStream, std::io::Error>>(8);
+        let (conn_tx, conn_rx) = mpsc::channel::<Result<tokio::net::TcpStream, std::io::Error>>(8);
         let accept = tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
                 if conn_tx.send(Ok(stream)).await.is_err() {
@@ -203,10 +201,7 @@ async fn drain(mut stream: ArtifactStream) -> Vec<Result<v1::ArtifactChunk, Clie
     items
 }
 
-fn assert_incompatible_after(
-    items: &[Result<v1::ArtifactChunk, ClientError>],
-    fragment: &str,
-) {
+fn assert_incompatible_after(items: &[Result<v1::ArtifactChunk, ClientError>], fragment: &str) {
     let Some((last, earlier)) = items.split_last() else {
         panic!("expected an error, got no items");
     };
@@ -225,8 +220,7 @@ fn assert_incompatible_after(
 
 #[tokio::test]
 async fn fetch_artifact_sends_auth_headers_and_retries_once_after_token_reload() {
-    let dir =
-        std::env::temp_dir().join(format!("akort-artifact-auth-{}", uuid::Uuid::now_v7()));
+    let dir = std::env::temp_dir().join(format!("akort-artifact-auth-{}", uuid::Uuid::now_v7()));
     std::fs::create_dir_all(&dir).unwrap();
     let token_path = dir.join(SESSION_TOKEN_FILE);
     std::fs::write(&token_path, "old-token").unwrap();
@@ -282,15 +276,13 @@ async fn fetch_artifact_sends_auth_headers_and_retries_once_after_token_reload()
 
 #[tokio::test]
 async fn fetch_artifact_retries_at_most_once() {
-    let dir =
-        std::env::temp_dir().join(format!("akort-artifact-auth-{}", uuid::Uuid::now_v7()));
+    let dir = std::env::temp_dir().join(format!("akort-artifact-auth-{}", uuid::Uuid::now_v7()));
     std::fs::create_dir_all(&dir).unwrap();
     let token_path = dir.join(SESSION_TOKEN_FILE);
     std::fs::write(&token_path, "old-token").unwrap();
     let fake = FakeArtifact::new(|_| Reply::Unauthenticated);
     let server = ArtifactTestServer::start(fake.clone()).await;
-    let auth =
-        GrpcAuth::from_token_file(&token_path, DEFAULT_OWNER_ACTOR, "device-1").unwrap();
+    let auth = GrpcAuth::from_token_file(&token_path, DEFAULT_OWNER_ACTOR, "device-1").unwrap();
     let transport = server.transport(Some(auth)).await;
     let result = transport.fetch_artifact(Default::default()).await;
     assert!(matches!(result, Err(ClientError::Unauthorized(_))));
@@ -475,8 +467,7 @@ fn validate_artifact_chunk_enforces_cumulative_cap() {
         final_seen: false,
     };
     let error =
-        validate_artifact_chunk(chunk(0, b"hi", true, 2, &sha), "", 8, 8, &mut state)
-            .unwrap_err();
+        validate_artifact_chunk(chunk(0, b"hi", true, 2, &sha), "", 8, 8, &mut state).unwrap_err();
     assert!(
         matches!(&error, ClientError::IncompatibleProtocol(message) if message.contains("received 9 bytes")),
         "{error:?}"
@@ -603,7 +594,7 @@ async fn corrupted_payload_with_matching_header_fails_closed_in_stream_and_bytes
 
 #[tokio::test]
 async fn trailing_chunk_and_trailing_status_after_final_chunk_fail_closed_without_releasing_final()
- {
+{
     let payload = b"abcd";
     let sha = sha256_hex(payload);
     let cases: Vec<(&str, Reply)> = vec![
@@ -633,8 +624,7 @@ async fn trailing_chunk_and_trailing_status_after_final_chunk_fail_closed_withou
         });
         let server = ArtifactTestServer::start(fake).await;
         let transport = server.transport(None).await;
-        let items =
-            drain(transport.fetch_artifact(Default::default()).await.unwrap()).await;
+        let items = drain(transport.fetch_artifact(Default::default()).await.unwrap()).await;
         assert_eq!(items.len(), 1, "{name}: no final chunk released: {items:?}");
         assert!(
             items[0].is_err(),
@@ -738,11 +728,7 @@ async fn resumed_fetch_rejects_offset_requires_prefix_and_verifies_full_digest()
     assert_eq!(joined, whole);
 
     let bytes = transport
-        .fetch_artifact_resumed_bytes(
-            resumed.clone(),
-            prefix,
-            DEFAULT_MAX_ARTIFACT_TOTAL_BYTES,
-        )
+        .fetch_artifact_resumed_bytes(resumed.clone(), prefix, DEFAULT_MAX_ARTIFACT_TOTAL_BYTES)
         .await
         .unwrap();
     assert_eq!(bytes, whole);

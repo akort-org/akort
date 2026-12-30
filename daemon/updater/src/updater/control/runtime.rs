@@ -226,7 +226,6 @@ pub fn publish_desktop_handoff(
     drop(lock);
 }
 
-
 #[doc(hidden)]
 pub fn stage_policy_for(
     overrides: &UpdaterRuntimeOverrides,

@@ -771,4 +771,3 @@ fn palette_entry_from_search_hit(
         action,
     })
 }
-

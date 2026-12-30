@@ -639,7 +639,6 @@ impl World {
     pub(crate) fn node_mission(&self, node_id: &str) -> Option<String> {
         self.nodes.get(node_id).map(|n| n.mission_id.clone())
     }
-
 }
 
 mod events;

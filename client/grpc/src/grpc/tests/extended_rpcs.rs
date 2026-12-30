@@ -193,8 +193,7 @@ impl Harness {
             .await
             .expect("bind");
         let addr = listener.local_addr().expect("addr");
-        let (conn_tx, conn_rx) =
-            mpsc::channel::<Result<tokio::net::TcpStream, std::io::Error>>(8);
+        let (conn_tx, conn_rx) = mpsc::channel::<Result<tokio::net::TcpStream, std::io::Error>>(8);
         let accept = tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
                 if conn_tx.send(Ok(stream)).await.is_err() {
@@ -336,8 +335,7 @@ async fn pairing_only_transport_refuses_every_extended_rpc() {
 
 #[tokio::test]
 async fn extended_rpc_retries_once_after_token_reload() {
-    let dir =
-        std::env::temp_dir().join(format!("akort-extended-auth-{}", uuid::Uuid::now_v7()));
+    let dir = std::env::temp_dir().join(format!("akort-extended-auth-{}", uuid::Uuid::now_v7()));
     std::fs::create_dir_all(&dir).unwrap();
     let token_path = dir.join(SESSION_TOKEN_FILE);
     std::fs::write(&token_path, "old-token").unwrap();

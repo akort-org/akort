@@ -3,8 +3,7 @@ use std::sync::Arc;
 use akort_client::shadow::atlas::{AGENT_MAP_VIEW, AGENT_PR_WATCH, ENV_LOCAL};
 use akort_client::{AkortStore, BackendMode, DeviceScope, connect};
 use gpui::{
-    AppContext as _, AssetSource, KeyDownEvent, Keystroke, Modifiers, TestAppContext,
-    VisualContext as _, point, size,
+    AppContext as _, AssetSource, KeyDownEvent, Keystroke, Modifiers, TestAppContext, point, size,
 };
 
 use super::context_menu::{context_menu_specs, step_context_menu_index};
@@ -17,9 +16,7 @@ use akort_ui_kit::shortcuts::register_keybindings;
 use akort_ui_session::session::{
     AgentAction, OperationalStopKind, bootstrap_store, is_watcher_paused, operational_stop_kind,
 };
-use akort_ui_work::tree::{
-    TreeViewState, build_topology, effective_camera, metrics_for_layout,
-};
+use akort_ui_work::tree::{TreeViewState, build_topology, effective_camera, metrics_for_layout};
 
 mod popovers;
 
@@ -56,8 +53,7 @@ fn open_test_session(
     cx.update(register_keybindings);
     let session =
         cx.new(|cx| DesktopSession::new(rt, store, shadow, "shadow", mission_id, false, cx));
-    let (_root, vcx) =
-        cx.add_window_view(|window, cx| RootView::new(session.clone(), window, cx));
+    let (_root, vcx) = cx.add_window_view(|window, cx| RootView::new(session.clone(), window, cx));
     let vcx = vcx.clone();
     vcx.simulate_resize(size(px(1440.0), px(900.0)));
     vcx.run_until_parked();
@@ -162,8 +158,7 @@ fn context_menu_adapts_pin_state_and_reversible_watcher_labels() {
         assert_eq!(paused[9].shortcut, Some("↵"));
     }
 
-    let lead_at_limit =
-        context_menu_specs(false, false, OperationalStopKind::Subtree, false, 0);
+    let lead_at_limit = context_menu_specs(false, false, OperationalStopKind::Subtree, false, 0);
     assert_eq!(lead_at_limit[2].label, "Pin to Grid");
     assert_eq!(lead_at_limit[2].shortcut, Some("4/4"));
     assert_eq!(lead_at_limit[9].label, "Stop subtree");
@@ -182,9 +177,7 @@ fn context_menu_index_stepping_wraps_cleanly() {
 }
 
 #[gpui::test]
-fn handle_context_menu_key_wraps_ignores_other_keys_and_executes_enter(
-    cx: &mut TestAppContext,
-) {
+fn handle_context_menu_key_wraps_ignores_other_keys_and_executes_enter(cx: &mut TestAppContext) {
     let (session, mut vcx) = open_test_session(cx);
 
     let handled_closed = vcx.update(|window, cx| {
@@ -331,11 +324,9 @@ fn overlay_backdrops_and_cards_occlude_mouse_down_over_tree_cards(cx: &mut TestA
                 .map(|m| m.root_id.clone())
                 .unwrap_or_default();
             let metrics = metrics_for_layout(&layout);
-            let topo =
-                build_topology(&s.snapshot.agents, &root_id, None, false, None, layout.mode);
+            let topo = build_topology(&s.snapshot.agents, &root_id, None, false, None, layout.mode);
             let tree_layout = layout_tree(&topo.nodes, metrics);
-            let camera =
-                effective_camera(&TreeViewState::default(), &layout, tree_layout.world);
+            let camera = effective_camera(&TreeViewState::default(), &layout, tree_layout.world);
             let card_center = |id: &str| {
                 let card = tree_layout.card(id).expect("tree card visible");
                 let (sx, sy) = camera.world_to_screen((card.rect.x, card.rect.y));
@@ -593,4 +584,3 @@ fn recovery_outcome_badges_use_plain_human_labels() {
     );
     assert_eq!(outcome_badge(None).0, "Paused");
 }
-

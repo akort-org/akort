@@ -722,6 +722,5 @@ for_each_unary_rpc!(impl_shutdown_probe);
 #[cfg(test)]
 pub(crate) mod idle;
 
-
 #[cfg(test)]
 mod tests;

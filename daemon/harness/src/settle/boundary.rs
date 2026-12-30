@@ -22,7 +22,11 @@ pub struct Watermark {
 }
 
 /// Writes the attempt's usage rows and raises its thread watermark in the settling tx, so neither commits without the other.
-pub(super) fn account_in_tx(tx: &mut Tx, agent_id: &str, terminal: &Terminal) -> Result<(), Rejection> {
+pub(super) fn account_in_tx(
+    tx: &mut Tx,
+    agent_id: &str,
+    terminal: &Terminal,
+) -> Result<(), Rejection> {
     record_usage_in_tx(tx, agent_id, &terminal.usage)?;
     if let Some(watermark) = &terminal.watermark {
         advance_watermark_in_tx(tx, watermark);

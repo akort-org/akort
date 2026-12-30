@@ -263,8 +263,7 @@ async fn bridge_actor_stream_is_refused_before_subscribing_or_delivering_events(
 async fn a_downgrade_drops_every_queued_frame() {
     let (dir, clock) = (TempDir::new(), Arc::new(FakeBootClock::new(T0)));
     let daemon = open(&dir, &clock).await;
-    let gate =
-        Gate::new(&daemon, &authorized(&daemon, T0 as u64 + 60_000), None).expect("gate");
+    let gate = Gate::new(&daemon, &authorized(&daemon, T0 as u64 + 60_000), None).expect("gate");
     let (_tx, mut frames) = queue(&gate, 3);
 
     assert!(next(&mut frames).await.expect("frame").is_ok());
@@ -318,8 +317,7 @@ async fn the_earlier_of_the_gateway_and_destination_proofs_ends_the_stream() {
         let (dir, clock) = (TempDir::new(), Arc::new(FakeBootClock::new(T0)));
         let daemon = open(&dir, &clock).await;
         let verified = authorized(&daemon, T0 as u64 + gateway_ms);
-        let gate =
-            Gate::new(&daemon, &verified, Some(T0 as u64 + destination_ms)).expect("gate");
+        let gate = Gate::new(&daemon, &verified, Some(T0 as u64 + destination_ms)).expect("gate");
         let (_tx, mut frames) = queue(&gate, 1);
         let lapse = lapsing(&gate, &clock);
 

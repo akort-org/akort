@@ -10,10 +10,10 @@ use zeroize::Zeroizing;
 use crate::ClientError;
 use crate::identity::{DEFAULT_DESKTOP_DEVICE_ID, DEFAULT_OWNER_ACTOR};
 
-pub const ACTOR_HEADER: &str = "x-akort-actor";
-pub const DEVICE_HEADER: &str = "x-akort-device";
-pub const CREDENTIAL_HEADER: &str = "x-akort-credential";
-pub const SESSION_TOKEN_FILE: &str = "session.token";
+pub(super) const ACTOR_HEADER: &str = "x-akort-actor";
+pub(super) const DEVICE_HEADER: &str = "x-akort-device";
+pub(super) const CREDENTIAL_HEADER: &str = "x-akort-credential";
+pub(super) const SESSION_TOKEN_FILE: &str = "session.token";
 pub const UNIX_SOCKET_FILE: &str = "akortd.sock";
 
 struct CredentialState {

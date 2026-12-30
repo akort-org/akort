@@ -16,7 +16,7 @@ use crate::error::DaemonError;
 use crate::updater::manifest::validate_update_url;
 
 /// Builds an HTTP(S) client enforcing HTTPS-only unless `allow_http_loopback` is explicitly set for tests.
-pub(crate) fn build_http_client(
+pub(super) fn build_http_client(
     allow_http_loopback: bool,
     extra_root_certs_der: &[Vec<u8>],
 ) -> HttpClient {

@@ -5,9 +5,7 @@ use std::sync::Arc;
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::ReceiverStream;
 
-use super::transcript_guard::{
-    GuardedBrowserClient, GuardedTranscriptClient, guarded_sync_events,
-};
+use super::transcript_guard::{GuardedBrowserClient, GuardedTranscriptClient, guarded_sync_events};
 use super::{
     ChallengeIssuer, DEFAULT_MAX_ARTIFACT_CHUNK_BYTES, DEFAULT_MAX_ARTIFACT_TOTAL_BYTES,
     GrpcTransport, attach_auth, pairing_only_refusal, prove_outbound,

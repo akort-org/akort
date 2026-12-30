@@ -4,8 +4,8 @@ struct TempDir(PathBuf);
 
 impl TempDir {
     fn new(label: &str) -> Self {
-        let path = std::env::temp_dir()
-            .join(format!("akort-activate-{label}-{}", uuid::Uuid::now_v7()));
+        let path =
+            std::env::temp_dir().join(format!("akort-activate-{label}-{}", uuid::Uuid::now_v7()));
         std::fs::create_dir_all(&path).expect("create temp dir");
         Self(path)
     }
@@ -630,8 +630,7 @@ async fn the_handoff_detects_tampering_and_resumes_after_rollback_once() {
 #[tokio::test]
 async fn a_foreign_environment_handoff_is_never_resumed() {
     let fx = fixture("foreign");
-    let handoff =
-        UpdateResumeHandoff::new("upd-1", "env-other", entries(), 3).expect("handoff");
+    let handoff = UpdateResumeHandoff::new("upd-1", "env-other", entries(), 3).expect("handoff");
     write_resume_handoff(&fx.state_dir, &handoff).expect("write");
     let boot = FakeBoot::default();
     assert!(matches!(
@@ -646,6 +645,5 @@ struct TarEntry<'a> {
     typeflag: u8,
     data: &'a [u8],
 }
-
 
 mod archive;

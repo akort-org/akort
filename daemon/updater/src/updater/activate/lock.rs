@@ -157,7 +157,10 @@ fn lock_held_elsewhere() -> DaemonError {
     )
 }
 
-pub(super) fn write_update_lock_state(state_dir: &Path, state: &UpdateLockState) -> Result<(), DaemonError> {
+pub(super) fn write_update_lock_state(
+    state_dir: &Path,
+    state: &UpdateLockState,
+) -> Result<(), DaemonError> {
     crate::ipc::write_private_file(
         state_dir,
         UPDATE_LOCK_FILE,
@@ -214,7 +217,9 @@ pub fn acquire_update_lock(
 }
 
 /// Holds the OS lock over an interrupted update's state file so recovery is exclusive.
-pub(super) fn reclaim_update_lock(state_dir: &Path) -> Result<Option<UpdateLockGuard>, DaemonError> {
+pub(super) fn reclaim_update_lock(
+    state_dir: &Path,
+) -> Result<Option<UpdateLockGuard>, DaemonError> {
     let lock = try_hold_update_lock(state_dir)?.ok_or_else(lock_held_elsewhere)?;
     Ok(
         read_update_lock_state(state_dir)?.map(|state| UpdateLockGuard {
@@ -281,7 +286,11 @@ pub fn verify_preflight_fence(
 }
 
 /// Records the spawned preflight's pid; only the supervisor holding the update lock calls it.
-pub(super) fn record_preflight_pid(state_dir: &Path, update_id: &str, pid: u32) -> Result<(), DaemonError> {
+pub(super) fn record_preflight_pid(
+    state_dir: &Path,
+    update_id: &str,
+    pid: u32,
+) -> Result<(), DaemonError> {
     let mut state = read_update_lock_state(state_dir)?
         .filter(|state| state.update_id == update_id && state.phase == UpdateLockPhase::Preflight)
         .ok_or_else(|| {

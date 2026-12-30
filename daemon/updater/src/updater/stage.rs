@@ -28,12 +28,11 @@ use crate::updater::manifest::{
 
 mod transfer;
 
-pub(crate) use transfer::build_http_client;
 #[doc(hidden)]
 pub use transfer::fetch_bytes_capped;
 use transfer::{
-    check_cancelled, next_frame_with_cancel, parse_content_length, send_with_redirects,
-    validate_content_range, validate_full_content_length,
+    build_http_client, check_cancelled, next_frame_with_cancel, parse_content_length,
+    send_with_redirects, validate_content_range, validate_full_content_length,
 };
 
 pub const UPDATES_DIR_NAME: &str = "updates";

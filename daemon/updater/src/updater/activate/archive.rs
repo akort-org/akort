@@ -628,4 +628,3 @@ fn inflate_zip_member(
     }
     Ok(())
 }
-

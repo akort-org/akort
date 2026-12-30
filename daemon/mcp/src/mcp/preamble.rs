@@ -17,7 +17,6 @@ use crate::stream::EventScope;
 pub use crate::tokens::{MAX_DELTA_PREAMBLE_TOKENS, MAX_SECTION_BYTES, estimate_tokens};
 pub(crate) use crate::tokens::{PROSE_BYTES_PER_TOKEN, TokenMeter};
 
-
 mod builder;
 mod delta;
 #[cfg(test)]

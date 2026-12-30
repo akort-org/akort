@@ -9,16 +9,13 @@ use parking_lot::Mutex;
 use tokio::sync::{Notify, oneshot};
 
 use super::ProviderSignal;
-use super::pool::{
-    NotRun, TurnAttempt, TurnOutcome,
-};
+use super::pool::{NotRun, TurnAttempt, TurnOutcome};
 use super::transcript::{Cursor, Output, RowWrites, SEGMENT_BYTES, write_in_tx};
 use crate::daemon::AkortDaemon;
 use crate::error::{DaemonError, Rejection};
 use crate::mcp::advisories::UsageSample;
 use crate::routing::governance::{
-    self, ApprovalRequester, ChainEntry, DispatchKind, EffectivePolicy,
-    GovernanceInput,
+    self, ApprovalRequester, ChainEntry, DispatchKind, EffectivePolicy, GovernanceInput,
 };
 use crate::storage::Tx;
 pub use crate::turns::OutageClose;

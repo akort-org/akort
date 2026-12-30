@@ -302,8 +302,7 @@ async fn a_mode_2_only_qr_is_not_dialed_over_direct_tls() {
         ..hybrid
     });
     for input in [qr([0; 32], Some("ABCDEFGH")), partial] {
-        let outcome =
-            GrpcTransport::pairing_channel("127.0.0.1:1", &input, device.clone()).await;
+        let outcome = GrpcTransport::pairing_channel("127.0.0.1:1", &input, device.clone()).await;
         assert!(matches!(outcome, Err(ClientError::InvalidArgument(_))));
     }
 }
@@ -368,9 +367,7 @@ fn home_subscribe_proof_follows_the_hosts_direct_binding_rule() {
     for (binding, expected) in [
         (
             ChannelBinding::TlsExporter([3; 32]),
-            akort_mesh::canon::h_cg(akort_mesh::canon::GatewayBinding::TlsExporter(
-                &[3; 32],
-            )),
+            akort_mesh::canon::h_cg(akort_mesh::canon::GatewayBinding::TlsExporter(&[3; 32])),
         ),
         (
             ChannelBinding::Noise([4; 32]),

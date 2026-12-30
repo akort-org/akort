@@ -543,4 +543,3 @@ async fn snapshot_expired_triggers_on_epoch_mismatch_pruned_log_and_ahead_cursor
 
     daemon.shutdown();
 }
-

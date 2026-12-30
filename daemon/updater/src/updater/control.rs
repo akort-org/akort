@@ -467,7 +467,12 @@ mod runtime;
 #[cfg(test)]
 mod tests;
 
-pub use commands::{apply_update, cancel_update, check_for_update, set_update_policy, stage_update};
+pub use commands::{
+    apply_update, cancel_update, check_for_update, set_update_policy, stage_update,
+};
+#[cfg(any(test, feature = "test-support"))]
+use handoff::DesktopHandoffFailure;
+use handoff::read_consumed_handoff_ids_locked;
 pub use handoff::{
     DesktopHandoffClaim, ReconciledHandoff, acquire_desktop_handoff_lock, claim_desktop_handoff,
     claim_desktop_handoff_with, complete_desktop_handoff_if_installed, handoff_artifacts_present,
@@ -475,9 +480,6 @@ pub use handoff::{
     recover_pending_desktop_handoff_locked, remove_handoff_file_locked,
     try_acquire_desktop_handoff_lock,
 };
-use handoff::read_consumed_handoff_ids_locked;
-#[cfg(any(test, feature = "test-support"))]
-use handoff::DesktopHandoffFailure;
 #[cfg(test)]
 use handoff::{HandoffClaim, parse_expected_handoff, sweep_handoff_claims_locked};
 pub use persisted::{

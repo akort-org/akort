@@ -801,4 +801,3 @@ fn capitalize_role(role: &str) -> String {
         None => "Agent".to_owned(),
     }
 }
-

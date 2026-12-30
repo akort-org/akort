@@ -7,10 +7,9 @@ use serde::{Deserialize, Serialize};
 use super::{
     DESKTOP_HANDOFF_CLAIM_PREFIX, DESKTOP_HANDOFF_CONSUMED_FILE, DESKTOP_HANDOFF_FAILED_FILE,
     DESKTOP_HANDOFF_FILE, DESKTOP_HANDOFF_LOCK_FILE, DesktopHandoffRecord,
-    DesktopHandoffVerifyOptions, MAX_CONSUMED_HANDOFF_IDS, current_target_for,
-    current_version_for, desktop_handoff_path, effective_overrides,
-    read_committed_state_from_path, runtime_for, verify_desktop_handoff_record_sync,
-    wait_for_post_commit,
+    DesktopHandoffVerifyOptions, MAX_CONSUMED_HANDOFF_IDS, current_target_for, current_version_for,
+    desktop_handoff_path, effective_overrides, read_committed_state_from_path, runtime_for,
+    verify_desktop_handoff_record_sync, wait_for_post_commit,
 };
 use crate::error::DaemonError;
 use crate::file_lock::HeldFileLock;
@@ -360,7 +359,9 @@ pub fn remove_handoff_file_locked(updates_dir: &Path, name: &str) -> Result<(), 
     }
 }
 
-pub(super) fn read_consumed_handoff_ids_locked(state_dir: &Path) -> Result<Vec<String>, DaemonError> {
+pub(super) fn read_consumed_handoff_ids_locked(
+    state_dir: &Path,
+) -> Result<Vec<String>, DaemonError> {
     Ok(read_handoff_marker_locked(
         &state_dir.join(UPDATES_DIR_NAME),
         DESKTOP_HANDOFF_CONSUMED_FILE,
@@ -452,7 +453,9 @@ fn open_claim_file(path: &Path) -> Result<std::fs::File, DaemonError> {
 }
 
 /// Removes claims whose consumer died and returns the update ids of claims still held (`None` if unreadable).
-pub(super) fn sweep_handoff_claims_locked(updates_dir: &Path) -> Result<Vec<Option<String>>, DaemonError> {
+pub(super) fn sweep_handoff_claims_locked(
+    updates_dir: &Path,
+) -> Result<Vec<Option<String>>, DaemonError> {
     let entries = match std::fs::read_dir(updates_dir) {
         Ok(entries) => entries,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
