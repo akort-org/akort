@@ -32,6 +32,7 @@ use crate::daemon::{Actor, AkortDaemon};
 use crate::error::{DaemonError, Rejection, conflict_with, invalid, issue, not_found};
 use crate::ipc::BridgeTokenRecord;
 use crate::mcp::catalog::{Access, McpTool};
+use crate::mission::blockers::{Notice, close_request};
 use crate::mission::{
     BROWSER_NO_TAB_ATTACHED_CATEGORY as NO_TAB_ATTACHED_CATEGORY,
     BROWSER_POPUP_GRANT_PREFIX as POPUP_GRANT_PREFIX,
@@ -516,47 +517,22 @@ fn settle_obsolete_requests(tx: &mut Tx, binding_id: &str) -> Result<(), Rejecti
         })
         .cloned()
         .collect();
-    for mut request in open {
-        let Some(current) = request.r#ref.clone() else {
+    for request in open {
+        let Some(request_id) = request.r#ref.as_ref().map(|current| current.id.clone()) else {
             continue;
         };
-        request.r#ref = Some(tx.make_ref(REQUESTS_KIND, &current.id, current.revision + 1));
-        request.resolution = Some(v1::RequestResolution {
-            actor_id: tx.actor.to_owned(),
-            device_id: tx.device.to_owned(),
-            resolved_at: Some(crate::clock::ts(tx.now)),
-            answer: Some(v1::RequestAnswer {
-                answer: Some(v1::request_answer::Answer::Approval(
-                    v1::ApprovalDecision::Deny as i32,
-                )),
-            }),
-        });
-        let source = request.source_id.clone();
-        tx.put(request);
-        let still_blocked = tx
-            .rows::<v1::OwnerRequest>()
-            .values()
-            .any(|other| other.source_id == source && other.blocking && other.resolution.is_none());
-        let needs_you = tx
-            .get::<v1::Agent>(&source)
-            .and_then(crate::state::agent_state)
-            == Some(v1::AgentState::NeedsYou);
-        if !still_blocked && needs_you {
-            crate::mission::set_agent_state(tx, &source, v1::AgentState::Running)?;
-            crate::mission::waves::enqueue_system_wake(
-                tx,
-                &source,
-                &format!("browser_binding_revoked:{}", current.id),
-                format!(
-                    "Browser approval {} was withdrawn: binding {binding_id} was revoked. Bind the tab again.",
-                    current.id
-                ),
-                None,
-            )?;
-        }
-        if let Some(mission_id) = crate::mission::mission_of_agent(tx.state(), &source) {
-            crate::mission::refresh_mission(tx, &mission_id);
-        }
+        let answer = v1::RequestAnswer {
+            answer: Some(v1::request_answer::Answer::Approval(
+                v1::ApprovalDecision::Deny as i32,
+            )),
+        };
+        let notice = Notice {
+            key: format!("browser_binding_revoked:{request_id}"),
+            text: format!(
+                "Browser approval {request_id} was withdrawn: binding {binding_id} was revoked. Bind the tab again."
+            ),
+        };
+        close_request(tx, request, answer, notice)?;
     }
     Ok(())
 }

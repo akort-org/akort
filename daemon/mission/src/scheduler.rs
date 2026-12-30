@@ -1191,25 +1191,29 @@ fn unbind_parked_switch_cards(tx: &mut Tx, agent_id: &str, keep: Option<&str>) {
     }
 }
 
-/// The model card the agent's parked switch was raised for, with its recorded decision (`None` while still open).
-fn ledger_decision_for_card(sql: &rusqlite::Connection, approval_id: &str) -> Option<bool> {
+fn ledger_state(sql: &rusqlite::Connection, approval_id: &str) -> Option<String> {
     use rusqlite::OptionalExtension as _;
-    let state: String = sql
-        .prepare_cached(
-            "SELECT state FROM model_approval_bindings
-             WHERE approval_id = ?1",
-        )
-        .ok()?
-        .query_row(rusqlite::params![approval_id], |row| row.get(0))
-        .optional()
-        .ok()??;
-    match state.as_str() {
-        "approved" => Some(true),
+    sql.prepare_cached("SELECT state FROM model_approval_bindings WHERE approval_id = ?1")
+        .and_then(|mut statement| {
+            statement
+                .query_row(rusqlite::params![approval_id], |row| row.get(0))
+                .optional()
+        })
+        .unwrap_or_else(|error| {
+            tracing::error!(%approval_id, %error, "model approval state cannot be read");
+            None
+        })
+}
+
+fn ledger_decision_for_card(sql: &rusqlite::Connection, approval_id: &str) -> Option<bool> {
+    match ledger_state(sql, approval_id)?.as_str() {
+        "approved" | "used" => Some(true),
         "denied" => Some(false),
         _ => None,
     }
 }
 
+/// The model card the agent's parked switch was raised for, with its recorded decision (`None` while still open).
 fn parked_switch_card(tx: &Tx, agent_id: &str) -> Option<(String, Option<bool>)> {
     let command_id = &tx
         .internal_ref()
@@ -1493,14 +1497,79 @@ fn resume_denied_primary(
     resume_parked_turn(tx, agent_id, was_settled)
 }
 
-/// Resumes a model-approval parked operation once the owner card `approval_id` closed the agent's last blocker.
-pub(crate) fn resume_after_model_approval(
+/// A parked dispatch whose approval was spent or no longer binds the live account, endpoint and policy: it is admitted
+/// as things stand now, or the owner is asked again.
+fn readmit_parked_dispatch(
     tx: &mut Tx,
     agent_id: &str,
-    approval_id: &str,
+    pending: PendingRouteSwitch,
+    agent: &v1::Agent,
+    mission_id: &str,
 ) -> Result<(), crate::error::Rejection> {
+    let route = v1::RouteTarget::decode(pending.route_bytes.as_slice())
+        .map_err(|_| issue(IssueCode::Unsupported))?;
+    let account_key = pending.account_key.clone().unwrap_or_default();
+    let standard_primary = resolve_policy(tx.state(), mission_id, &agent.role_key, &route.pool_key)
+        .and_then(|policy| policy.primary)
+        .map(|primary| primary.model_key);
+    let pinned = tx.get::<v1::Pin>(agent_id).is_some();
+    let kind = match pinned {
+        true => DispatchKind::WarmReviewer,
+        false => DispatchKind::FreshLaunch,
+    };
+    match evaluate_dispatch_governance(
+        tx,
+        kind,
+        mission_id,
+        agent_id,
+        &agent.role_key,
+        &route,
+        &account_key,
+        ChainEntry::Standard,
+        standard_primary.as_deref(),
+        pinned,
+    )? {
+        GovernanceDecision::Admit { .. } => resume_approved_pin(tx, agent_id, &pending, agent),
+        GovernanceDecision::NeedsOwnerApproval {
+            approval_id, tuple, ..
+        } => {
+            tracing::warn!(%agent_id, %approval_id, "the approval of a parked route no longer holds; the owner is asked again");
+            keep_parked(tx, agent_id, pending)?;
+            emit_model_approval_request(
+                tx,
+                agent_id,
+                mission_id,
+                &agent.role_key,
+                &approval_id,
+                &tuple,
+                standard_primary.as_deref().unwrap_or_default(),
+            );
+            Ok(())
+        }
+        GovernanceDecision::Reject(reason) => {
+            tracing::warn!(%agent_id, ?reason, "a parked route is refused after its approval; trying the policy primary");
+            resume_denied_primary(tx, agent_id, &pending, agent, mission_id)
+        }
+    }
+}
+
+/// What [`reconcile_parked_route`] found.
+pub(crate) enum ParkedRoute {
+    /// No route is parked.
+    Absent,
+    /// The parked route followed its card's decision.
+    Settled,
+    /// The agent is gone or stopped, or its card is undecided: nothing may start.
+    Held,
+}
+
+/// Applies the decision on the agent's parked route once no blocker is open; `mission::blockers` is its only caller.
+pub(crate) fn reconcile_parked_route(
+    tx: &mut Tx,
+    agent_id: &str,
+) -> Result<ParkedRoute, crate::error::Rejection> {
     let Some(agent) = tx.get::<v1::Agent>(agent_id).cloned() else {
-        return Ok(());
+        return Ok(ParkedRoute::Held);
     };
     let stopped = tx
         .internal_ref()
@@ -1525,11 +1594,14 @@ pub(crate) fn resume_after_model_approval(
         if let Some(mission_id) = mission_of_agent(tx.state(), agent_id) {
             refresh_mission(tx, &mission_id);
         }
-        return Ok(());
+        return Ok(ParkedRoute::Held);
     }
     // F571: the last blocker to close may be a superseded card; the parked switch follows its own card's decision.
     let parked = match parked_switch_card(tx, agent_id) {
-        Some((_, None)) => return Ok(()),
+        Some((card_id, None)) => {
+            tracing::error!(%agent_id, %card_id, "a closed model approval card has no recorded decision; its agent stays parked");
+            return Ok(ParkedRoute::Held);
+        }
         Some((card_id, Some(decided))) => {
             let current = parked_route_for_approval(tx, agent_id, &card_id, decided).is_some();
             unbind_parked_switch_cards(tx, agent_id, None);
@@ -1568,6 +1640,8 @@ pub(crate) fn resume_after_model_approval(
             })
         } else if approved && !stale {
             resume_approved_pin(tx, agent_id, &pending, &agent)
+        } else if approved && pending.command_id.is_empty() {
+            readmit_parked_dispatch(tx, agent_id, pending, &agent, &mission_id)
         } else if !pending.command_id.is_empty() {
             reject_parked_route(tx, agent_id, pending).and_then(|()| {
                 if tx.get::<v1::Pin>(agent_id).is_some() {
@@ -1583,29 +1657,9 @@ pub(crate) fn resume_after_model_approval(
         if !mission_id.is_empty() {
             refresh_mission(tx, &mission_id);
         }
-        return result;
+        return result.map(|()| ParkedRoute::Settled);
     }
-    let needs_you = tx.get::<v1::Agent>(agent_id).is_some_and(|agent| {
-        matches!(
-            agent_state(agent),
-            Some(AgentState::NeedsYou | AgentState::Waiting)
-        )
-    });
-    if needs_you {
-        set_agent_state(tx, agent_id, AgentState::Running)?;
-        crate::mission::waves::enqueue_system_wake(
-            tx,
-            agent_id,
-            &format!("model_approval:{approval_id}"),
-            format!("Your model approval request {approval_id} was decided."),
-            None,
-        )?;
-        tx.wake_outbox();
-        if let Some(mission_id) = mission_of_agent(tx.state(), agent_id) {
-            refresh_mission(tx, &mission_id);
-        }
-    }
-    Ok(())
+    Ok(ParkedRoute::Absent)
 }
 
 /// The agent's parked route when it is the one the owner card `approval_id` was raised for.
@@ -1622,6 +1676,10 @@ fn parked_route_for_approval(
     let Some(v1::owner_request::Body::ModelApproval(body)) = request.body.as_ref() else {
         return None;
     };
+    // Another turn may spend a `once` approval while a second blocker keeps this route parked.
+    if approved && ledger_state(tx.sql, approval_id).as_deref() == Some("used") {
+        return None;
+    }
     let binding = body.binding.as_ref()?;
     let role_key = &tx.get::<v1::Agent>(agent_id)?.role_key;
     if binding.role_key != *role_key {

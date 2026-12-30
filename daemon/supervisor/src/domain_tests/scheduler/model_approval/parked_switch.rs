@@ -454,7 +454,6 @@ async fn f572_generic_answer_request_never_installs_an_unapproved_parked_switch(
     let (daemon, dir) = seeded_daemon("f572-answer-request-pending");
     let (child, before, _, card_a, command_b, card_b) =
         park_switch_twice_across_rotation(&daemon).await;
-    // Generic AnswerRequest resolves card B in projections while leaving model_approval_bindings pending.
     let answer_receipt = daemon
         .submit(
             &crate::daemon::Actor::owner(),
@@ -479,8 +478,8 @@ async fn f572_generic_answer_request_never_installs_an_unapproved_parked_switch(
         )
         .await
         .expect("answer request");
-    assert_eq!(phase(&answer_receipt), Some(v1::ReceiptPhase::Completed));
-    // Denying obsolete card A clears the last blocking OwnerRequest; card B's binding is still pending in SQLite.
+    assert_eq!(rejected_with(&answer_receipt), Some(IssueCode::GateBlocked));
+    // Card B still blocks after obsolete card A is denied.
     decide_card(&daemon, &card_a, false).await;
     let (meta, pin) = daemon.read(|s| {
         (

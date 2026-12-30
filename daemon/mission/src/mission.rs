@@ -36,6 +36,7 @@ use crate::storage::{Accepted, Decision, Tx, blob_payload};
 
 mod attachments;
 mod auto_pin;
+pub mod blockers;
 pub mod citations;
 pub mod control;
 pub mod delivery;
@@ -1323,15 +1324,25 @@ fn grant_popup_tab_for_answer(
     Ok(())
 }
 
+const MODEL_CARD_ANSWER_REASON: &str =
+    "This request asks for a model approval. Approve or deny the model instead of answering it.";
+
 #[doc(hidden)]
 pub fn answer_request(tx: &mut Tx, request: &v1::AnswerRequestRequest) -> Decision {
-    let mut owner_request = tx
+    let owner_request = tx
         .get::<v1::OwnerRequest>(&request.request_id)
         .cloned()
         .ok_or_else(not_found)?;
     if owner_request.resolution.is_some() {
         let winner = owner_request.r#ref.clone().unwrap_or_default();
         return Err(conflict_with(IssueCode::RevisionConflict, winner));
+    }
+    // Only approve and deny record the decision dispatch checks; a plain answer would close the card undecided.
+    if matches!(
+        owner_request.body,
+        Some(v1::owner_request::Body::ModelApproval(_))
+    ) {
+        return Err(issue(IssueCode::GateBlocked).with_reason(MODEL_CARD_ANSWER_REASON));
     }
     // MCP retries send 0 for a stable digest: it skips only the CAS, never the resolved check above.
     if meta(&request.meta)?.expected_revision != 0 {
@@ -1387,62 +1398,22 @@ pub fn answer_request(tx: &mut Tx, request: &v1::AnswerRequestRequest) -> Decisi
         };
         grant_popup_tab_for_answer(tx.sql, &mission_id, &source, &option_key)?;
     }
-    owner_request.resolution = Some(v1::RequestResolution {
-        actor_id: tx.actor.to_owned(),
-        device_id: tx.device.to_owned(),
-        resolved_at: Some(ts(tx.now)),
-        answer: Some(answer),
-    });
-    let rev = bump(&mut owner_request.r#ref);
-    let result = owner_request.r#ref.clone();
-    let was_ask_parent = matches!(
-        owner_request.body,
-        Some(v1::owner_request::Body::Escalation(_))
-    );
-    tx.put(owner_request);
-    let still_blocked = tx
-        .rows::<v1::OwnerRequest>()
-        .values()
-        .any(|other| other.source_id == source && other.blocking && other.resolution.is_none());
-    if !still_blocked
-        && tx.get::<v1::Agent>(&source).is_some_and(|agent| {
-            match agent_state(agent) {
-                Some(AgentState::NeedsYou) => true,
-                // `ask_parent` parks the asker in Waiting until its parent answers.
-                Some(AgentState::Waiting) => was_ask_parent,
-                _ => false,
-            }
-        })
-    {
-        set_agent_state(tx, &source, AgentState::Running)?;
-        let summary = if let Some(label) = action_prompt_label {
-            label
-        } else {
-            match request.answer.as_ref().and_then(|a| a.answer.as_ref()) {
-                Some(v1::request_answer::Answer::OptionKey(key)) => format!("option {key}"),
-                Some(v1::request_answer::Answer::CustomRef(r)) => format!("{} {}", r.kind, r.id),
-                Some(v1::request_answer::Answer::Approval(raw)) => {
-                    format!("approval decision {raw}")
-                }
-                None => "no answer".to_owned(),
-            }
-        };
-        // The inbox holds the continuation through a pause; resume schedules it.
-        waves::enqueue_system_wake(
-            tx,
-            &source,
-            &format!("request_answer:{}", request.request_id),
-            format!(
-                "Your request {} was answered: {summary}.",
-                request.request_id
-            ),
-            None,
-        )?;
-    }
-    if let Some(mission_id) = mission_of_agent(tx.state(), &source) {
-        refresh_mission(tx, &mission_id);
-    }
-    Ok(Accepted::completed(rev, result))
+    let summary = match (action_prompt_label, &answer.answer) {
+        (Some(label), _) => label,
+        (None, Some(v1::request_answer::Answer::OptionKey(key))) => format!("option {key}"),
+        (None, Some(v1::request_answer::Answer::CustomRef(r))) => format!("{} {}", r.kind, r.id),
+        (None, Some(v1::request_answer::Answer::Approval(raw))) => {
+            format!("approval decision {raw}")
+        }
+        (None, None) => "no answer".to_owned(),
+    };
+    let request_id = &request.request_id;
+    let notice = blockers::Notice {
+        key: format!("request_answer:{request_id}"),
+        text: format!("Your request {request_id} was answered: {summary}."),
+    };
+    let result = blockers::close_request(tx, owner_request, answer, notice)?;
+    Ok(Accepted::completed(revision(&result), result))
 }
 
 #[doc(hidden)]

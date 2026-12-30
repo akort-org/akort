@@ -7,7 +7,7 @@ use crate::mission::{
 };
 
 /// Requests review round `head` from the one reviewer of `slot-parked`; returns that reviewer.
-async fn request_round(daemon: &AkortDaemon, head: &str) -> String {
+pub(super) async fn request_round(daemon: &AkortDaemon, head: &str) -> String {
     let mut request = fresh_spawn("reviewer", 0, v1::SpawnAction::RequestReview);
     request.lane_id = ids::NODE_MAP_VIEW.into();
     request.head_sha = head.into();
@@ -19,7 +19,7 @@ async fn request_round(daemon: &AkortDaemon, head: &str) -> String {
 }
 
 /// Puts the reviewer's own model behind owner approval, then requests a second round, which parks it mid-turn.
-async fn park_on_card(daemon: &AkortDaemon, reviewer: &str) {
+pub(super) async fn park_on_card(daemon: &AkortDaemon, reviewer: &str) {
     let model = daemon.read(|s| {
         let pin = s.get::<v1::Pin>(reviewer).expect("reviewer pin");
         pin.route.as_ref().expect("route").model_key.clone()
@@ -40,7 +40,7 @@ async fn park_on_card(daemon: &AkortDaemon, reviewer: &str) {
 }
 
 /// The reviewer's queue in order, as `(item ref, held, claimed)`.
-fn queue(daemon: &AkortDaemon, agent: &str) -> Vec<(v1::Ref, bool, bool)> {
+pub(super) fn queue(daemon: &AkortDaemon, agent: &str) -> Vec<(v1::Ref, bool, bool)> {
     daemon.read(|s| {
         let thread = &s.get::<v1::Agent>(agent).expect("agent").thread_id;
         let mut items: Vec<_> = s
@@ -69,7 +69,7 @@ fn target_of(daemon: &AkortDaemon, agent: &str) -> v1::Target {
     }
 }
 
-fn owner_meta(target: v1::Target, expected_revision: u64) -> Option<v1::CommandMeta> {
+pub(super) fn owner_meta(target: v1::Target, expected_revision: u64) -> Option<v1::CommandMeta> {
     Some(v1::CommandMeta {
         client_request_id: uuid::Uuid::now_v7().to_string(),
         device_id: "desktop-local".into(),
@@ -103,7 +103,7 @@ async fn steer(
         .expect("steer")
 }
 
-fn reason(receipt: &v1::Receipt) -> String {
+pub(super) fn reason(receipt: &v1::Receipt) -> String {
     let issue = receipt.issue.as_ref().expect("issue");
     issue
         .provider
@@ -113,7 +113,7 @@ fn reason(receipt: &v1::Receipt) -> String {
         .clone()
 }
 
-async fn turn_end_hook(daemon: &AkortDaemon, agent: &str) {
+pub(super) async fn turn_end_hook(daemon: &AkortDaemon, agent: &str) {
     let agent = agent.to_owned();
     daemon
         .host(move |tx| {
