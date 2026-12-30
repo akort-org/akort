@@ -645,7 +645,7 @@ pub enum DispatchBlock {
     },
 }
 
-/// What proves an earlier legacy UUID or procfs-less daemon instance has handed off and can no longer run in-process turns.
+/// What proves an earlier bare-UUID or procfs-less daemon instance has handed off and can no longer run in-process turns.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[doc(hidden)]
 pub enum HandoffProof {
@@ -655,12 +655,9 @@ pub enum HandoffProof {
     /// Recorded by the owning daemon itself inside `Hibernator::drain` after terminating its own in-process sessions;
     /// valid only on a fresh boot of a different daemon instance.
     CleanDrain,
-    /// Write-once OS boot id observed by a successor daemon when encountering a pre-upgrade legacy UUID stamp;
-    /// gone only once the machine has rebooted into a different readable boot id.
-    ObservedBoot(String),
 }
 
-/// Durable verified handoff attesting how an earlier daemon instance (such as a legacy UUID stamp) exited or drained.
+/// Durable verified handoff attesting how an earlier daemon instance (such as a bare-UUID stamp) exited or drained.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[doc(hidden)]
 pub struct VerifiedHandoff {
@@ -670,12 +667,7 @@ pub struct VerifiedHandoff {
 
 impl VerifiedHandoff {
     #[doc(hidden)]
-    pub fn verifiably_gone(
-        &self,
-        current_instance: &str,
-        gone: &dyn Fn(&str) -> bool,
-        current_boot_id: Option<&str>,
-    ) -> bool {
+    pub fn verifiably_gone(&self, current_instance: &str, gone: &dyn Fn(&str) -> bool) -> bool {
         if self.from_instance.is_empty() || self.from_instance == current_instance {
             return false;
         }
@@ -683,10 +675,6 @@ impl VerifiedHandoff {
             HandoffProof::Process(bound) => bound != current_instance && gone(bound),
             // Self-attested strictly inside `Hibernator::drain` after closing admission and terminating all in-process sessions.
             HandoffProof::CleanDrain => true,
-            HandoffProof::ObservedBoot(observed_boot) => {
-                !observed_boot.is_empty()
-                    && current_boot_id.is_some_and(|now| !now.is_empty() && now != observed_boot)
-            }
         }
     }
 }

@@ -839,7 +839,7 @@ pub fn boot_absent_attempt(tx: &Tx, agent_id: &str, instance: &str) -> Option<Ac
         && meta
             .attempt_daemon
             .as_ref()
-            .is_none_or(|stamp| stamp.names(open) && stamp.instance != instance))
+            .is_some_and(|stamp| stamp.names(open) && stamp.instance != instance))
     .then(|| open.clone())
 }
 
@@ -857,7 +857,7 @@ fn write_handoff_meta(tx: &mut Tx, handoff: &VerifiedHandoff) -> Result<(), Stor
     Ok(())
 }
 
-/// Authorized self-attestation: binds this live daemon's own legacy UUID instance to its own verified native `DaemonInstance`.
+/// Authorized self-attestation: binds this live daemon's own bare-UUID instance to its own verified native `DaemonInstance`.
 #[doc(hidden)]
 pub fn record_self_process_handoff(
     tx: &mut Tx,
@@ -868,7 +868,7 @@ pub fn record_self_process_handoff(
         || crate::daemon::DaemonInstance::parse(bound_process).is_none()
     {
         return Err(StoreError::Corrupt(
-            "process handoff requires a legacy UUID self_instance and parseable DaemonInstance"
+            "process handoff requires a bare-UUID self_instance and parseable DaemonInstance"
                 .into(),
         ));
     }
@@ -894,27 +894,6 @@ pub fn record_self_clean_drain(tx: &mut Tx, self_instance: &str) -> Result<(), S
         &VerifiedHandoff {
             from_instance: self_instance.to_owned(),
             proof: HandoffProof::CleanDrain,
-        },
-    )
-}
-
-/// Authorized boot observation: write-once `ObservedBoot` for a pre-upgrade legacy UUID stamp that has no handoff yet.
-fn observe_legacy_boot(
-    tx: &mut Tx,
-    legacy_instance: &str,
-    boot_id: &str,
-) -> Result<(), StoreError> {
-    if !crate::daemon::DaemonInstance::is_legacy_uuid(legacy_instance) || boot_id.is_empty() {
-        return Ok(());
-    }
-    if load_verified_handoff(tx, legacy_instance)?.is_some() {
-        return Ok(());
-    }
-    write_handoff_meta(
-        tx,
-        &VerifiedHandoff {
-            from_instance: legacy_instance.to_owned(),
-            proof: HandoffProof::ObservedBoot(boot_id.to_owned()),
         },
     )
 }
@@ -946,7 +925,6 @@ pub fn instance_or_handoff_gone(
     stamped: &str,
     current_instance: &str,
     gone: &dyn Fn(&str) -> bool,
-    current_boot_id: Option<&str>,
 ) -> bool {
     if stamped.is_empty() || stamped == current_instance {
         return false;
@@ -957,35 +935,24 @@ pub fn instance_or_handoff_gone(
     load_verified_handoff(tx, stamped)
         .ok()
         .flatten()
-        .is_some_and(|handoff| handoff.verifiably_gone(current_instance, gone, current_boot_id))
+        .is_some_and(|handoff| handoff.verifiably_gone(current_instance, gone))
 }
 
 /// The one absence rule: a stamp naming `open`, reserved on an in-process runtime by a daemon process verifiably
 /// gone (directly or via a verified handoff); a same-process stamp never, since only this process's runtime could say
-/// it holds no such turn. An unstamped (pre-upgrade) attempt counts only when `unstamped_gone`.
+/// it holds no such turn. An unstamped attempt is never proven gone.
 fn runtime_died_with_earlier_daemon(
     tx: &Tx,
     open: &ActiveAttempt,
     stamp: Option<&crate::state::AttemptDaemon>,
     current_instance: &str,
     gone: &dyn Fn(&str) -> bool,
-    current_boot_id: Option<&str>,
-    unstamped_gone: bool,
 ) -> bool {
-    match stamp {
-        Some(stamp) => {
-            stamp.names(open)
-                && stamp.in_process
-                && instance_or_handoff_gone(
-                    tx,
-                    &stamp.instance,
-                    current_instance,
-                    gone,
-                    current_boot_id,
-                )
-        }
-        None => unstamped_gone,
-    }
+    stamp.is_some_and(|stamp| {
+        stamp.names(open)
+            && stamp.in_process
+            && instance_or_handoff_gone(tx, &stamp.instance, current_instance, gone)
+    })
 }
 
 /// The boot-absent attempt when it is the only turn that may be open on `key`'s session (no Stop cancel unresolved).
@@ -1019,7 +986,6 @@ pub fn owner_settles_on(
     key: &SessionKey,
     instance: &str,
     gone: &dyn Fn(&str) -> bool,
-    current_boot_id: Option<&str>,
 ) -> Result<Option<OwnerSettles>, StoreError> {
     if let Some(absent) = boot_absent_turn_on(tx, key, instance)? {
         return Ok(Some(OwnerSettles {
@@ -1054,15 +1020,11 @@ pub fn owner_settles_on(
         }
         let process_exit_proven = match (&open, stamp) {
             (Some(attempt), Some(stamp)) if stamp.names(attempt) && stamp.in_process => {
-                let stamped_gone =
-                    instance_or_handoff_gone(tx, &stamp.instance, instance, gone, current_boot_id);
+                let stamped_gone = instance_or_handoff_gone(tx, &stamp.instance, instance, gone);
                 if stamp.instance != instance && !stamped_gone {
                     return Ok(None);
                 }
                 stamped_gone
-            }
-            (Some(attempt), None) => {
-                boot_absent_attempt(tx, &key.agent_id, instance).as_ref() == Some(attempt)
             }
             _ => false,
         };
@@ -1078,8 +1040,7 @@ pub fn owner_settles_on(
     Ok(stamp
         .filter(|stamp| stamp.names(&open) && stamp.in_process)
         .and_then(|stamp| {
-            let stamped_gone =
-                instance_or_handoff_gone(tx, &stamp.instance, instance, gone, current_boot_id);
+            let stamped_gone = instance_or_handoff_gone(tx, &stamp.instance, instance, gone);
             (stamp.instance == instance || stamped_gone).then_some(OwnerSettles {
                 attempt: Some(open),
                 held_cancels: Vec::new(),
@@ -1130,7 +1091,6 @@ pub fn idle_in_process_gone(
     current_instance: &str,
     gone: &dyn Fn(&str) -> bool,
     fresh_boot: bool,
-    current_boot_id: Option<&str>,
 ) -> bool {
     if !fresh_boot {
         return false;
@@ -1143,49 +1103,15 @@ pub fn idle_in_process_gone(
     {
         Some(stamp) => {
             stamp.in_process
-                && instance_or_handoff_gone(
-                    tx,
-                    &stamp.instance,
-                    current_instance,
-                    gone,
-                    current_boot_id,
-                )
+                && instance_or_handoff_gone(tx, &stamp.instance, current_instance, gone)
         }
         None => true,
     }
 }
 
 /// Boot: every open attempt reserved on an in-process runtime by a daemon process verifiably `gone` (directly or via a
-/// verified handoff) is proven absent; the registry's in-process harnesses (`harness_keys`) classify unstamped
-/// pre-upgrade attempts, only on a `fresh_boot`. Pre-upgrade legacy UUID stamps with no handoff record a write-once
-/// `ObservedBoot` so a later OS reboot proves them gone.
-pub fn record_boot_absence(
-    tx: &mut Tx,
-    harness_keys: &std::collections::BTreeSet<String>,
-    current_instance: &str,
-    gone: &dyn Fn(&str) -> bool,
-    fresh_boot: bool,
-    current_boot_id: Option<&str>,
-) {
-    if let Some(boot_id) = current_boot_id {
-        let legacy_stamps: Vec<String> = tx
-            .internal_ref()
-            .agents
-            .values()
-            .filter_map(|meta| {
-                let open = meta.active_attempt.as_ref()?;
-                let stamp = meta.attempt_daemon.as_ref()?;
-                (stamp.names(open)
-                    && stamp.in_process
-                    && stamp.instance != current_instance
-                    && crate::daemon::DaemonInstance::is_legacy_uuid(&stamp.instance))
-                .then(|| stamp.instance.clone())
-            })
-            .collect();
-        for legacy_instance in legacy_stamps {
-            let _ = observe_legacy_boot(tx, &legacy_instance, boot_id);
-        }
-    }
+/// verified handoff) is proven absent; an unstamped attempt never is.
+pub fn record_boot_absence(tx: &mut Tx, current_instance: &str, gone: &dyn Fn(&str) -> bool) {
     let updates: Vec<(String, Option<ActiveAttempt>)> = tx
         .internal_ref()
         .agents
@@ -1201,8 +1127,6 @@ pub fn record_boot_absence(
                         meta.attempt_daemon.as_ref(),
                         current_instance,
                         gone,
-                        current_boot_id,
-                        fresh_boot && harness_keys.contains(&open.key.harness_key),
                     )
                 })
                 .cloned();

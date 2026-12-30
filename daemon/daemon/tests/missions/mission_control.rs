@@ -2710,60 +2710,26 @@ mod stop_and_steer {
         assert_eq!(rig.adapter.fake.live_sessions(&key(rig.harness)), 1);
     }
 
-    async fn clear_attempt_stamp(rig: &Rig) {
+    /// An open attempt whose reserving daemon is unrecorded is never proven gone, even when that daemon is.
+    #[tokio::test]
+    async fn an_unstamped_open_attempt_stays_held_across_a_reboot() {
+        let rig = rig_in_dead_process("mc-r3-unstamped", "local-v1", RuntimeClass::InProcess).await;
+        let sent = rig.send("unstamped", "open turn at the crash").await;
+        rig.drain().await;
         store::write(&rig.daemon, |tx| {
             tx.internal().agents.get_mut(AGENT).unwrap().attempt_daemon = None;
             Ok(())
         })
         .await
         .unwrap();
-    }
 
-    /// Round-3 P1-2: an unstamped (pre-upgrade) in-process attempt cannot outlive any daemon restart.
-    #[tokio::test]
-    async fn a_pre_upgrade_unstamped_in_process_attempt_recovers_cold_then_launches_fresh() {
-        let rig =
-            rig_in_dead_process("mc-r3-legacy-attempt", "local-v1", RuntimeClass::InProcess).await;
-        rig.send("old", "open turn at upgrade").await;
-        rig.drain().await;
-        assert!(rig.active().is_some());
-        clear_attempt_stamp(&rig).await;
-
-        let rig = reboot_stop_and_owner_resume(rig, RuntimeClass::InProcess, true).await;
-        assert_eq!(rig.active(), None, "Stop and the Owner's resume ended it");
-        assert_ne!(rig.session_state().await, HandleState::RecoveryHold);
-
-        let next = rig.send("after-upgrade", "carry on").await;
-        rig.drain().await;
-        rig.hibernator.join_resumes().await;
-        rig.drain().await;
-        assert_eq!(
-            rig.delivered()
-                .iter()
-                .map(|turn| turn.attempt.intent_key.clone())
-                .collect::<Vec<_>>(),
-            [next],
-            "the next turn runs on a freshly launched runtime"
-        );
-    }
-
-    /// Round-3 P1-2: the unstamped rule never applies to a runtime that can outlive its daemon.
-    #[tokio::test]
-    async fn a_pre_upgrade_unstamped_subprocess_attempt_stays_held() {
-        let rig = rig_on(
-            "mc-r3-legacy-subprocess",
-            "claude",
-            RuntimeClass::PerSessionSubprocess,
-            Arc::new(AliveHost),
-        )
-        .await;
-        let sent = rig.send("old", "open turn at upgrade").await;
-        rig.drain().await;
-        clear_attempt_stamp(&rig).await;
-
-        let rig = reboot_stop_and_owner_resume(rig, RuntimeClass::PerSessionSubprocess, true).await;
+        let rig = reboot_stop_and_owner_resume(rig, RuntimeClass::InProcess, false).await;
         assert_eq!(rig.active().map(|open| open.intent_key), Some(sent));
         assert_eq!(rig.session_state().await, HandleState::RecoveryHold);
+        assert!(
+            rig.daemon
+                .read(|state| state.internal.agents[AGENT].boot_absence.is_none())
+        );
     }
 
     /// Round-3 P2: the reservation's runtime class, not boot's registry, decides absence.
