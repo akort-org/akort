@@ -187,6 +187,32 @@ async fn a_link_the_design_uses_is_refused() {
 }
 
 #[tokio::test]
+async fn an_unused_link_among_the_assets_of_an_image_design_has_a_reason() {
+    let env = Env::new("preview-asset-link");
+    let workspace = Workspace::new("preview-asset-link-ws");
+    let outside = Workspace::new("preview-asset-link-out");
+    outside.write("secret.png", BLUE_PNG);
+    let red = asset_path(RED_PNG);
+    workspace.write("akdesign.toml", "name = \"demo\"\n");
+    workspace.write(&red, RED_PNG);
+    workspace.write(HOME, image_board(&red));
+    let unused = workspace.root().join("assets/unused.png");
+    env.bind(ids::PROJECT_ATLAS, workspace.root()).await;
+    for target in [
+        outside.root().join("secret.png"),
+        workspace.root().join("nowhere"),
+    ] {
+        symlink(&target, &unused).expect("link");
+        let refused = preview(&env, HOME).await.expect("an answer, not a status");
+        assert_not_captured(&refused, "symlink");
+        let reason = &refused.unavailable_reason;
+        assert!(reason.contains("assets"), "{reason}");
+        fs::remove_file(&unused).expect("remove link");
+    }
+    assert_drawn(&preview(&env, HOME).await.expect("without the link"));
+}
+
+#[tokio::test]
 async fn a_design_cannot_use_files_outside_the_workspace() {
     let env = Env::new("preview-escape");
     let outer = Workspace::new("preview-escape-ws");
