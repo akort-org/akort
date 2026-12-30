@@ -425,12 +425,60 @@ pub(crate) fn wave4_cases() -> Vec<Case> {
         ),
         ok(
             "a pending design",
-            &design_row("n", "akort_design", "ui/home.akort.design.json", "pending"),
+            &design_row("n", "akort_design", "ui/home.akd", "pending"),
+        ),
+        ok(
+            "a pending .akdesign design",
+            &design_row("akdesign", "akort_design", "ui/home.akdesign", "pending"),
+        ),
+        ok(
+            "a pending .fig design at the repository root",
+            &design_row("fig", "akort_design", "home.fig", "pending"),
         ),
         refused(
             "a native design under another extension",
             "design_approvals_native_ext",
             &design_row("n2", "akort_design", "ui/home.json", "pending"),
+        ),
+        refused(
+            "a native design under the retired extension",
+            "design_approvals_native_ext",
+            &design_row("n2", "akort_design", "ui/home.akort.design.json", "pending"),
+        ),
+        refused(
+            "a native design under an upper-case extension",
+            "design_approvals_native_ext",
+            &design_row("n2", "akort_design", "ui/home.AKD", "pending"),
+        ),
+        refused(
+            "a .akd design without a file stem",
+            "design_approvals_native_ext",
+            &design_row("n2", "akort_design", "ui/.akd", "pending"),
+        ),
+        refused(
+            "a bare .akd design path",
+            "design_approvals_native_ext",
+            &design_row("n2", "akort_design", ".akd", "pending"),
+        ),
+        refused(
+            "a .akdesign design without a file stem",
+            "design_approvals_native_ext",
+            &design_row("n2", "akort_design", "ui/.akdesign", "pending"),
+        ),
+        refused(
+            "a bare .akdesign design path",
+            "design_approvals_native_ext",
+            &design_row("n2", "akort_design", ".akdesign", "pending"),
+        ),
+        refused(
+            "a .fig design without a file stem",
+            "design_approvals_native_ext",
+            &design_row("n2", "akort_design", "ui/.fig", "pending"),
+        ),
+        refused(
+            "a bare .fig design path",
+            "design_approvals_native_ext",
+            &design_row("n2", "akort_design", ".fig", "pending"),
         ),
         refused(
             "an unknown artifact kind",

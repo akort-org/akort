@@ -263,7 +263,8 @@ CREATE TABLE design_approvals (
   CONSTRAINT design_approvals_digest CHECK ((artifact_kind IS NULL) = (content_digest IS NULL)),
   CONSTRAINT design_approvals_needs_artifact CHECK (gate_state = 'waived' OR artifact_kind IS NOT NULL),
   CONSTRAINT design_approvals_native_ext
-    CHECK (artifact_kind IS NOT 'akort_design' OR artifact_ref GLOB '*.akort.design.json'),
+    CHECK (artifact_kind IS NOT 'akort_design' OR artifact_ref GLOB '*[^/].akd'
+      OR artifact_ref GLOB '*[^/].akdesign' OR artifact_ref GLOB '*[^/].fig'),
   CONSTRAINT design_approvals_approver CHECK ((gate_state = 'pending') = (approver IS NULL)),
   CONSTRAINT design_approvals_decided_at CHECK ((gate_state = 'pending') = (decided_at_ms IS NULL)),
   CONSTRAINT design_approvals_waiver CHECK ((gate_state = 'waived') = (waiver_reason IS NOT NULL))
