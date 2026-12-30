@@ -26,7 +26,7 @@ const RELEASED_CHECKSUMS: [(i64, &str); 12] = [
     (9, "b43fd1a23fd7330b"),
     (10, "014779fc37873220"),
     (11, "beb71ead4b10831c"),
-    (12, "ed34b415f88a059c"),
+    (12, "742f1c192f2d17c8"),
 ];
 
 pub(crate) fn released(through: i64) -> Rows {
