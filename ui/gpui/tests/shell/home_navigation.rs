@@ -301,7 +301,7 @@ fn capture_stems_present_state_without_touching_the_store(cx: &mut TestAppContex
         s.apply_initial_view("w2-thread-focus").unwrap();
         assert!(s.panel_collapsed && !s.full_page_open());
 
-        s.apply_initial_view("w2-settings").unwrap();
+        s.apply_initial_view("settings-app").unwrap();
         assert!(s.settings_open && !s.panel_collapsed);
 
         s.apply_initial_view("w2-schedules").unwrap();

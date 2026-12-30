@@ -66,7 +66,7 @@ impl DesktopSession {
                 self.selected_pr_id = PR_248.to_owned();
                 self.pr_sub_tab = PrSubTab::Overview;
             }
-            "109-needs-you" | "113-inbox" => tab = PanelTab::NeedsYou,
+            "109-needs-you" => tab = PanelTab::NeedsYou,
             "110-resources" => {
                 tab = PanelTab::Details;
                 self.active_details = DetailsSubView::Resources;
@@ -89,7 +89,6 @@ impl DesktopSession {
                 self.pr_sub_tab = PrSubTab::Changes;
                 self.pr_diff_open = true;
             }
-            "118-launch" => management = Some(Onboarding(OnboardingStep::Launch)),
             "123-findings" => {
                 tab = PanelTab::Plan;
                 self.plan_sub_view = PlanSubView::Findings;
@@ -174,7 +173,6 @@ impl DesktopSession {
                 self.active_mission_id.clear();
                 management = Some(Onboarding(OnboardingStep::Launch));
             }
-            "128-usage" => management = Some(ManagementView::Usage),
             "usage" => {
                 self.dev_mode = false;
                 management = Some(ManagementView::Usage);
@@ -192,7 +190,7 @@ impl DesktopSession {
             }
             _ => match settings_stem(view_stem) {
                 Some(page) => {
-                    self.dev_mode &= view_stem.starts_with('1');
+                    self.dev_mode = false;
                     self.capture_settings(page, "");
                     self.seed_settings_capture(view_stem);
                 }
@@ -206,11 +204,11 @@ impl DesktopSession {
     }
 }
 
-/// The Settings page a stem captures; the older stems open what replaced their page.
+/// The Settings page a stem captures.
 fn settings_stem(stem: &str) -> Option<SettingsPage> {
     Some(match stem {
         "settings-accounts" => SettingsPage::Accounts,
-        "settings-provider" | "105-pools" => SettingsPage::Provider(HARNESS_CODEX.to_owned()),
+        "settings-provider" => SettingsPage::Provider(HARNESS_CODEX.to_owned()),
         "settings-add-account" | "settings-add-account-held" | "settings-add-account-pending" => {
             SettingsPage::AddAccount(Some(HARNESS_CODEX.to_owned()))
         }
@@ -218,15 +216,12 @@ fn settings_stem(stem: &str) -> Option<SettingsPage> {
             SettingsPage::AddAccount(Some(HARNESS_ANTIGRAVITY.to_owned()))
         }
         "settings-renew-paste-code" => SettingsPage::Provider(HARNESS_ANTIGRAVITY.to_owned()),
-        "106-matrix" => SettingsPage::CompareProviders,
-        "124-registry" => SettingsPage::OtherProviders,
-        "126-role-routing" => SettingsPage::Models,
-        "settings-app" | "w2-settings" => SettingsPage::App,
+        "settings-compare-providers" => SettingsPage::CompareProviders,
+        "settings-other-providers" => SettingsPage::OtherProviders,
+        "settings-app" => SettingsPage::App,
         "settings-keyboard" => SettingsPage::Keyboard,
-        "settings-tools" | "116-mcp" => SettingsPage::Tools,
-        "settings-machines" | "117-machines" | "127-connect" | "w2-environments-3mode" => {
-            SettingsPage::Machines
-        }
+        "settings-tools" => SettingsPage::Tools,
+        "settings-machines" => SettingsPage::Machines,
         "settings-project" => SettingsPage::Project(PROJECT_ATLAS.to_owned()),
         _ => return None,
     })
