@@ -215,6 +215,13 @@ opt-level = 1
 [profile.dev.package.akort-daemon-authz]
 opt-level = 1
 
+# The rest of the CPU time of the daemon and client tests is mostly in these two.
+[profile.dev.package.akort-proto]
+opt-level = 1
+
+[profile.dev.package.akort-client-core]
+opt-level = 1
+
 # Keep opt-level=2 overrides mirrored in [profile.test] so dev/test share deps; named overrides do not inherit "*".
 # Limited to C code, crypto loops and SVG rasterization; every other dependency gets opt-level=1 from "*".
 
@@ -287,6 +294,12 @@ debug = 0
 opt-level = 1
 
 [profile.test.package.akort-daemon-authz]
+opt-level = 1
+
+[profile.test.package.akort-proto]
+opt-level = 1
+
+[profile.test.package.akort-client-core]
 opt-level = 1
 
 # Mirror [profile.dev.package.*] verbatim so dev and test share compiled dependencies.
