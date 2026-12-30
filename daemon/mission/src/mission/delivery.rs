@@ -5,11 +5,11 @@ use prost::Message;
 use super::attachments::resolve_attachments;
 use super::auto_pin::{SendRoute, ensure_send_route, missing_reason, no_route};
 use super::citations::{
-    decode_queued_attachments, encode_queued_attachments, format_turn_payload,
-    from_queued_citations, next_ordinal, put_owner_item, to_queued_citations,
+    UNREADABLE_ATTACHMENT_REASON, decode_queued_attachments, encode_queued_attachments,
+    format_turn_payload, from_queued_citations, next_ordinal, put_owner_item, to_queued_citations,
     validate_send_request_in_tx,
 };
-use super::queueing::{put_item, read_queued, read_sealed_text, send_meta};
+use super::queueing::{claim_item, put_item, read_queued, read_sealed_text, send_meta};
 use super::{
     AgentOutboxPayload, ENVELOPE_DRAFT, ENVELOPE_DRAFT_META, ENVELOPE_DRAFT_PREVIEW,
     ENVELOPE_FRESH_CONTEXT, ENVELOPE_PROMOTED_ITEM, MAX_QUEUE_PREVIEW, OUTBOX_KIND_SEND,
@@ -417,13 +417,8 @@ fn dispatch_send_body(
         ("agents", &agent_id),
         bytes,
     );
-    if let Some(item_id) = promoted_item_id
-        && let Some(mut item) = tx.get::<v1::QueueItem>(&item_id).cloned()
-    {
-        let next_rev = revision(&item.r#ref) + 1;
-        item.r#ref = Some(tx.make_ref("queue", &item_id, next_rev));
-        item.claim_id = Some(intent_key);
-        tx.put(item);
+    if let Some(item_id) = promoted_item_id {
+        claim_item(tx, &agent_id, &item_id, intent_key)?;
     }
     Ok(Accepted::intent(turn_gen, result))
 }
@@ -577,12 +572,10 @@ fn hold_queued_item(tx: &mut Tx, mut item: v1::QueueItem) {
     tx.put(item);
 }
 
-fn hold_unreadable_queued_item(tx: &mut Tx, agent: &v1::Agent, item: v1::QueueItem) {
-    let item_id = ref_id(&item.r#ref);
+fn hold_unreadable_queued_item(tx: &mut Tx, agent: &v1::Agent, item: v1::QueueItem, label: String) {
     hold_queued_item(tx, item);
     let marker_id = tx.next_id("marker");
     let turn_id = current_turn(tx, &ref_id(&agent.r#ref));
-    let label = format!("queue_promote_failed:unreadable_body:{item_id}");
     mark_queue_held(tx, agent, turn_id, marker_id, label);
 }
 
@@ -718,14 +711,23 @@ fn promote_one_queued_item(
     item: v1::QueueItem,
 ) -> Result<bool, Rejection> {
     let item_id = ref_id(&item.r#ref);
+    if scheduler::agent_parked(tx, &ref_id(&agent.r#ref)) {
+        return Ok(false);
+    }
     let qmeta = send_meta(tx, &item_id)?;
     let full_text = match read_queued(tx, agent, &item_id) {
         Ok(text) => text,
         Err(rejection) => {
             tracing::warn!(%item_id, ?rejection, "queued Send held: its body cannot be read");
-            hold_unreadable_queued_item(tx, agent, item);
+            let label = format!("queue_promote_failed:unreadable_body:{item_id}");
+            hold_unreadable_queued_item(tx, agent, item, label);
             return Ok(false);
         }
+    };
+    let Ok(attachments) = decode_queued_attachments(&item_id, &qmeta.attachments) else {
+        let label = format!("Not delivered: {UNREADABLE_ATTACHMENT_REASON}");
+        hold_unreadable_queued_item(tx, agent, item, label);
+        return Ok(false);
     };
     let synthetic = v1::SendRequest {
         meta: None,
@@ -736,7 +738,6 @@ fn promote_one_queued_item(
         expected_turn_id: None,
         attachment_refs: Vec::new(),
     };
-    let attachments = decode_queued_attachments(&qmeta.attachments);
     dispatch_send_body(
         tx,
         agent,

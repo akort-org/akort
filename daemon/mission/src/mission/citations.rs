@@ -70,9 +70,21 @@ pub fn encode_queued_attachments(attachments: &[v1::Attachment]) -> Vec<Vec<u8>>
     attachments.iter().map(Message::encode_to_vec).collect()
 }
 
-pub fn decode_queued_attachments(raw: &[Vec<u8>]) -> Vec<v1::Attachment> {
+pub(super) const UNREADABLE_ATTACHMENT_REASON: &str = "An attachment of the queued message cannot be read, so the message was not sent. Remove it and send it again with the file attached.";
+
+/// The attachments of queue item `item_id`; one that cannot be decoded refuses them all, so no message runs without its files.
+pub fn decode_queued_attachments(
+    item_id: &str,
+    raw: &[Vec<u8>],
+) -> Result<Vec<v1::Attachment>, Rejection> {
     raw.iter()
-        .filter_map(|bytes| v1::Attachment::decode(bytes.as_slice()).ok())
+        .enumerate()
+        .map(|(position, bytes)| {
+            v1::Attachment::decode(bytes.as_slice()).map_err(|error| {
+                tracing::error!(%item_id, position, %error, "queued attachment cannot be decoded");
+                issue(IssueCode::Unsupported).with_reason(UNREADABLE_ATTACHMENT_REASON)
+            })
+        })
         .collect()
 }
 

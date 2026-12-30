@@ -895,7 +895,10 @@ pub fn set_agent_route(tx: &mut Tx, request: &v1::SetAgentRouteRequest) -> Decis
         .as_ref()
         .filter(|pin| crate::handoff::keeps_pin(pin, &target_route, &account_key))
     {
-        supersede_pending_route(tx, &request.agent_id, pin)?;
+        // Asking for the pin a parked dispatch already has decides nothing: its card still stands.
+        if !agent_parked(tx, &request.agent_id) {
+            supersede_pending_route(tx, &request.agent_id, pin)?;
+        }
         return Ok(Accepted::completed(pin.generation, pin.r#ref.clone()));
     }
     match apply_timing {
@@ -1105,10 +1108,62 @@ fn parked_dispatch_pending(
     }
 }
 
+/// The route of a parked spawn or reviewer reuse, not a requested switch: a switch leaves the admitted pin to run queued work.
+fn awaits_dispatch_approval(pending: &PendingRouteSwitch) -> bool {
+    pending.command_id.is_empty()
+}
+
 /// A parked spawn or reviewer reuse: nothing queued may run before the owner decides, though a reused reviewer is pinned.
 pub(crate) fn parked_on_owner_card(meta: &AgentMeta) -> bool {
     let pending = meta.pending_route.as_ref();
-    pending.is_some_and(|pending| pending.command_id.is_empty())
+    pending.is_some_and(awaits_dispatch_approval)
+}
+
+pub(crate) fn agent_parked(tx: &Tx, agent_id: &str) -> bool {
+    let agents = &tx.internal_ref().agents;
+    agents.get(agent_id).is_some_and(parked_on_owner_card)
+}
+
+/// Refuses to start queued work of a parked agent, naming the owner card it waits on.
+pub(crate) fn refuse_while_parked(tx: &Tx, agent_id: &str) -> Result<(), crate::error::Rejection> {
+    if !agent_parked(tx, agent_id) {
+        return Ok(());
+    }
+    let card = parked_switch_card(tx, agent_id).map(|(card_id, _)| card_id);
+    let model = card
+        .as_deref()
+        .and_then(|card_id| tx.get::<v1::OwnerRequest>(card_id))
+        .and_then(|request| match request.body.as_ref() {
+            Some(v1::owner_request::Body::ModelApproval(body)) => body.binding.as_ref(),
+            _ => None,
+        })
+        .map(|binding| binding.selected_model.as_str());
+    let reason = match (card.as_deref(), model) {
+        (Some(card_id), Some(model)) => format!(
+            "This agent waits for your decision on {model} (model approval {card_id}). Its queued messages start after you decide."
+        ),
+        _ => {
+            tracing::error!(%agent_id, "a parked agent has no model approval card");
+            "This agent waits for a model approval, but its request is missing.".to_owned()
+        }
+    };
+    Err(issue(IssueCode::GateBlocked).with_reason(&reason))
+}
+
+/// Puts a parked dispatch back after a turn end that could not decide it; only the owner or an admitted route releases it.
+fn keep_parked(
+    tx: &mut Tx,
+    agent_id: &str,
+    pending: PendingRouteSwitch,
+) -> Result<(), crate::error::Rejection> {
+    if let Some(meta) = tx.internal().agents.get_mut(agent_id) {
+        meta.pending_route = Some(pending);
+    }
+    set_agent_state(tx, agent_id, AgentState::NeedsYou)?;
+    if let Some(mission_id) = mission_of_agent(tx.state(), agent_id) {
+        refresh_mission(tx, &mission_id);
+    }
+    Ok(())
 }
 
 /// `OwnerRequest.route_ref` kind binding a model-approval card to the parked switch it was raised for (id = `command_id`).
@@ -1190,6 +1245,10 @@ fn store_pending_route(
     agent_id: &str,
     pending: PendingRouteSwitch,
 ) -> Result<(), crate::error::Rejection> {
+    // Replacing a pinned agent's parked dispatch would let its queued work run on the route still awaiting approval.
+    if !awaits_dispatch_approval(&pending) && tx.get::<v1::Pin>(agent_id).is_some() {
+        refuse_while_parked(tx, agent_id)?;
+    }
     unbind_parked_switch_cards(tx, agent_id, None);
     let replaced = tx
         .internal()
@@ -1641,12 +1700,11 @@ pub(crate) fn release_pin(
     let Some(pin) = tx.remove::<v1::Pin>(agent_id) else {
         return Ok(());
     };
-    if let Some(pending) = tx
-        .internal()
-        .agents
-        .get_mut(agent_id)
-        .and_then(|meta| meta.pending_route.take())
-    {
+    if let Some(pending) = tx.internal().agents.get_mut(agent_id).and_then(|meta| {
+        // A Stop decides no owner card: a resumed agent is still parked on it.
+        meta.pending_route
+            .take_if(|pending| !awaits_dispatch_approval(pending))
+    }) {
         settle_pending_route_rejected(
             tx,
             agent_id,
@@ -3728,7 +3786,8 @@ fn settle_turn_boundary(
         .get_mut(agent_id)
         .and_then(|meta| meta.pending_route.take());
     if let Some(pending) = pending_route {
-        if pending.requested_generation != pin_generation {
+        let parked = awaits_dispatch_approval(&pending);
+        if !parked && pending.requested_generation != pin_generation {
             settle_pending_route_rejected(
                 tx,
                 agent_id,
@@ -3787,6 +3846,10 @@ fn settle_turn_boundary(
                     )? {
                         GovernanceDecision::Admit { .. } => {
                             settle_pending_route_completed(tx, agent_id, pending, pin)?;
+                            return Ok(None);
+                        }
+                        GovernanceDecision::Reject(_) if parked => {
+                            keep_parked(tx, agent_id, pending)?;
                             return Ok(None);
                         }
                         GovernanceDecision::Reject(_) => {
@@ -3865,6 +3928,10 @@ fn settle_turn_boundary(
                     existing_pin.is_some(),
                 )? {
                     GovernanceDecision::Admit { .. } => {}
+                    GovernanceDecision::Reject(_) if parked => {
+                        keep_parked(tx, agent_id, pending)?;
+                        return Ok(None);
+                    }
                     GovernanceDecision::Reject(_) => {
                         settle_pending_route_blocked(
                             tx,
@@ -3911,6 +3978,10 @@ fn settle_turn_boundary(
                 )?;
                 settle_pending_route_completed(tx, agent_id, pending, &next)?;
                 return Ok(Some(next));
+            }
+            if parked {
+                keep_parked(tx, agent_id, pending)?;
+                return Ok(None);
             }
             settle_pending_route_blocked(
                 tx,

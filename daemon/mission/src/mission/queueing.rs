@@ -2,9 +2,14 @@
 
 use akort_proto::v1;
 use akort_proto::v1::IssueCode;
+use rusqlite::{OptionalExtension, params};
 
-use super::{MAX_QUEUE_PREVIEW, mission_of_agent, thread_agent, truncate_utf8};
-use crate::error::{Rejection, invalid, issue};
+use super::{
+    ClaimSettlement, MAX_QUEUE_PREVIEW, bump, decode_claimed_intent, fail_claim, mission_of_agent,
+    thread_agent, truncate_utf8,
+};
+use crate::error::{Rejection, invalid, issue, not_found};
+use crate::scheduler;
 use crate::state::{QueuedSendMeta, ref_id};
 use crate::storage::Tx;
 
@@ -44,6 +49,57 @@ pub(super) fn put_item(
     tx.internal().queued_send_meta.insert(id, send_meta);
     tx.put(item);
     result
+}
+
+/// Claims a queue item for the intent that will deliver it; no other code sets a `claim_id`, so no path starts parked work.
+pub(super) fn claim_item(
+    tx: &mut Tx,
+    agent_id: &str,
+    item_id: &str,
+    claim: String,
+) -> Result<(), Rejection> {
+    scheduler::refuse_while_parked(tx, agent_id)?;
+    let mut item = tx
+        .get::<v1::QueueItem>(item_id)
+        .cloned()
+        .ok_or_else(not_found)?;
+    bump(&mut item.r#ref);
+    item.claim_id = Some(claim);
+    tx.put(item);
+    Ok(())
+}
+
+/// Whether outbox intent `intent_key` carries a queue item its agent may not start yet: the card may be raised after the claim.
+pub(crate) fn intent_parked(tx: &Tx, agent_id: &str, intent_key: &str) -> Result<bool, Rejection> {
+    if !scheduler::agent_parked(tx, agent_id) {
+        return Ok(false);
+    }
+    let payload: Option<Vec<u8>> = tx
+        .sql
+        .query_row(
+            "SELECT payload FROM outbox WHERE intent_key = ?1",
+            params![intent_key],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| {
+            tracing::error!(%intent_key, %error, "outbox payload cannot be read");
+            issue(IssueCode::Unsupported)
+        })?;
+    let Some(payload) = payload else {
+        return Ok(false);
+    };
+    let intent = decode_claimed_intent(intent_key.to_owned(), 0, &payload)?;
+    Ok(intent.settlement().promoted_item_id.is_some())
+}
+
+/// Ends a claimed, undelivered intent of a parked agent: its item is queued again, unheld, and the owner's decision starts it.
+pub(super) fn withdraw_parked(tx: &mut Tx, settlement: ClaimSettlement) -> Result<bool, Rejection> {
+    let Err(refusal) = scheduler::refuse_while_parked(tx, &settlement.agent_id) else {
+        return Ok(false);
+    };
+    tracing::info!(agent_id = %settlement.agent_id, intent_key = %settlement.intent_key, "queued work withdrawn: its agent waits on an owner card");
+    fail_claim(tx, settlement, refusal.into_issue(), None)
 }
 
 /// Queues a spawn's task on `child` without starting it: the scheduler, or the child's next turn end, does that.

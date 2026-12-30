@@ -1,4 +1,5 @@
 mod parked_switch;
+mod queued_work;
 
 use prost::Message;
 

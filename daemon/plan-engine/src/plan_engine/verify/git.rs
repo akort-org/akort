@@ -833,7 +833,8 @@ mod tests {
     }
 
     fn status_of(entry: &v1::VerificationEntry) -> (Status, Option<&str>) {
-        (entry.status(), entry.reason.as_deref())
+        let status = super::super::entry_status(entry).expect("a known status");
+        (status, entry.reason.as_deref())
     }
 
     fn numbered_lines(n: usize) -> String {
