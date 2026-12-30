@@ -134,21 +134,6 @@ pub trait BehavioralDriver {
     fn run(&self, env: &CaseEnv<'_>, model: &str, case: &Case) -> Result<BehavioralRun, String>;
 }
 
-/// Placeholder until the model-to-MCP driver lands; every case reports `Unavailable`, which fails certification.
-pub struct UnavailableDriver;
-
-const UNAVAILABLE: &str = "no model-to-MCP driver is wired yet: the behavioral suite needs real MCP traces from a driven model";
-
-impl BehavioralDriver for UnavailableDriver {
-    fn available(&self) -> Result<(), String> {
-        Err(UNAVAILABLE.to_owned())
-    }
-
-    fn run(&self, _: &CaseEnv<'_>, _: &str, _: &Case) -> Result<BehavioralRun, String> {
-        Err(UNAVAILABLE.to_owned())
-    }
-}
-
 #[derive(Debug, Clone, Serialize)]
 pub struct BehavioralResult {
     pub case_id: String,
@@ -198,39 +183,17 @@ pub fn catalog_failures(role: CanonicalRole, transcript: &Transcript) -> Vec<Str
     failures
 }
 
-pub fn trace_digest(case: &Case, transcript: &Transcript) -> String {
-    let turns = serde_json::to_string(&case.turns).unwrap_or_default();
-    let trace = serde_json::to_string(transcript).unwrap_or_default();
-    sha256_hex(&[&case.name, &turns, &trace])
-}
-
-pub fn trace_digest_with_prose(
-    case: &Case,
-    transcript: &Transcript,
-    assistant_texts: &[String],
-) -> String {
-    if assistant_texts.is_empty() {
-        return trace_digest(case, transcript);
-    }
-    let turns = serde_json::to_string(&case.turns).unwrap_or_default();
-    let trace = serde_json::to_string(transcript).unwrap_or_default();
-    let prose = serde_json::to_string(assistant_texts).unwrap_or_default();
-    sha256_hex(&[&case.name, &turns, &trace, &prose])
-}
-
-pub fn trace_digest_full(
+/// Digest of everything a recorded run is graded on, bound to the case it ran.
+pub fn trace_digest(
     case: &Case,
     transcript: &Transcript,
     assistant_texts: &[String],
     plan_validation: Option<&Value>,
 ) -> String {
-    let Some(pv) = plan_validation else {
-        return trace_digest_with_prose(case, transcript, assistant_texts);
-    };
     let turns = serde_json::to_string(&case.turns).unwrap_or_default();
     let trace = serde_json::to_string(transcript).unwrap_or_default();
     let prose = serde_json::to_string(assistant_texts).unwrap_or_default();
-    let plan = serde_json::to_string(pv).unwrap_or_default();
+    let plan = serde_json::to_string(&plan_validation).unwrap_or_default();
     sha256_hex(&[&case.name, &turns, &trace, &prose, &plan])
 }
 
@@ -367,7 +330,7 @@ pub fn golden_run(case: &Case, model: &str) -> BehavioralRun {
         latency_ms: 1,
         input_tokens: akort_daemon::mcp::estimate_tokens(&says).max(1) as u64,
         output_tokens: akort_daemon::mcp::estimate_tokens(&trace).max(1) as u64,
-        transcript_digest: trace_digest_full(case, &transcript, &[], plan_validation.as_ref()),
+        transcript_digest: trace_digest(case, &transcript, &[], plan_validation.as_ref()),
     };
     BehavioralRun {
         transcript,
@@ -404,9 +367,8 @@ pub struct TraceFixture {
     pub case_digest: String,
     pub system_digest: String,
     pub transcript: Transcript,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub assistant_texts: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "Option::deserialize")]
     pub plan_validation: Option<Value>,
     pub evidence: Evidence,
 }
@@ -482,7 +444,7 @@ impl BehavioralDriver for ReplayDriver {
             ));
         }
         if fixture.evidence.transcript_digest
-            != trace_digest_full(
+            != trace_digest(
                 case,
                 &fixture.transcript,
                 &fixture.assistant_texts,

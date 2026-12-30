@@ -34,7 +34,7 @@ use tokio::task::JoinHandle;
 
 use crate::behavioral::{
     BehavioralDriver, BehavioralRun, Call, Case, CaseEnv, Outcome, Transcript, system_prompt,
-    trace_digest_full,
+    trace_digest,
 };
 use crate::provider::{
     Evidence, ProviderRequest, claude_available, claude_print_args, parse_claude_output,
@@ -905,7 +905,7 @@ impl<A: McpAgent> McpDriver<A> {
         if let Some(e) = failure {
             return Err(e);
         }
-        let digest = trace_digest_full(
+        let digest = trace_digest(
             case,
             &transcript,
             &assistant_texts,

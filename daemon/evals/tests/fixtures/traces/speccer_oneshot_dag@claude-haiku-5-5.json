@@ -118,6 +118,7 @@
       ]
     ]
   },
+  "assistant_texts": [],
   "plan_validation": {
     "advisory": true,
     "diagnostics": [],
