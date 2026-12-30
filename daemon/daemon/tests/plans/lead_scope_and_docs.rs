@@ -1663,8 +1663,8 @@ async fn rebuild_index_baselines_the_real_architecture_docs_as_external() {
     );
     assert_eq!(
         (files, sections),
-        (10, 98),
-        "expected baseline 10 files / 98 H2-H3 sections"
+        (10, 99),
+        "expected baseline 10 files / 99 H2-H3 sections"
     );
     let hits = docs(
         &daemon,
