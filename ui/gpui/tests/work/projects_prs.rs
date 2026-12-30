@@ -17,8 +17,8 @@ use akort_gpui::session::{
 };
 use akort_gpui::theme::{self, AgentState};
 use akort_gpui::views::docs::{
-    DocsServiceStatus, build_docs_view_model, docs_initialize_disabled_reason, render_docs,
-    render_docs_with_meta, stale_reaudit_targets,
+    DocsServiceStatus, build_docs_view_model, render_docs, render_docs_with_meta,
+    stale_reaudit_targets,
 };
 use akort_gpui::views::import_wizard::{
     DISABLED_MCP_INERT_COPY_NOTICE, ImportCapReason, ImportItemGroup, ImportPreviewCounts,
@@ -36,15 +36,12 @@ use akort_gpui::views::onboarding::{
     reset_onboarding_ui_state, should_offer_create_project, submit_create_project,
 };
 use akort_gpui::views::plan::{
-    PLAN_SUMMARY_STRIP_H, PlanBadgeKind, compute_plan_summary, dag_card_border_color,
-    node_wave4_badges, plan_canvas_viewport, render_plan,
+    PLAN_SUMMARY_STRIP_H, PlanBadgeKind, dag_card_border_color, node_wave4_badges,
+    plan_canvas_viewport, render_plan,
 };
 use akort_gpui::views::prs::{
-    cached_lane_attestation_for_env, can_generate_guide, claim_lane_inspection_fetch,
-    claim_pr_guide_fetch, fallback_narrative_copy, pr_selector_items, project_pr_review_narrative,
-    record_lane_inspection_cache_for_tests, release_lane_inspection_fetch, release_pr_guide_fetch,
-    render_prs, reset_prs_fetch_caches_for_tests, should_fetch_lane_inspection,
-    should_fetch_pr_guide,
+    can_generate_guide, fallback_narrative_copy, pr_selector_items, project_pr_review_narrative,
+    render_prs,
 };
 use akort_gpui::{RootView, v1 as gv1};
 use gpui::{
@@ -398,83 +395,17 @@ fn render_prs_with_live_witness_snapshot_does_not_panic(cx: &mut TestAppContext)
 // ---------------------------------------------------------------------------
 
 #[test]
-fn compute_plan_summary_and_badges_cover_wave4_states() {
-    let nodes = BTreeMap::from([
-        (
-            "seam".to_owned(),
-            v1::PlanNode {
-                id: "seam".to_owned(),
-                kind: Some(v1::PlanNodeKind::Seam as i32),
-                verdict: Some(v1::Verdict::Approve as i32),
-                ..Default::default()
-            },
-        ),
-        (
-            "lane-a".to_owned(),
-            v1::PlanNode {
-                id: "lane-a".to_owned(),
-                kind: Some(v1::PlanNodeKind::Lane as i32),
-                owner: "agent-a".to_owned(),
-                requires_pr: Some(true),
-                evidence_revision: 3,
-                exclusive_resource: Some("ios-sim".to_owned()),
-                ..Default::default()
-            },
-        ),
-        (
-            "lane-b".to_owned(),
-            v1::PlanNode {
-                id: "lane-b".to_owned(),
-                kind: Some(v1::PlanNodeKind::Lane as i32),
-                ..Default::default()
-            },
-        ),
-        (
-            "review".to_owned(),
-            v1::PlanNode {
-                id: "review".to_owned(),
-                kind: Some(v1::PlanNodeKind::Review as i32),
-                ..Default::default()
-            },
-        ),
-    ]);
-    let edges = BTreeMap::from([
-        (
-            "e1".to_owned(),
-            v1::Edge {
-                prerequisite_id: "seam".to_owned(),
-                dependent_id: "lane-a".to_owned(),
-                ..Default::default()
-            },
-        ),
-        (
-            "e2".to_owned(),
-            v1::Edge {
-                prerequisite_id: "seam".to_owned(),
-                dependent_id: "lane-b".to_owned(),
-                ..Default::default()
-            },
-        ),
-        (
-            "e3".to_owned(),
-            v1::Edge {
-                prerequisite_id: "lane-a".to_owned(),
-                dependent_id: "review".to_owned(),
-                ..Default::default()
-            },
-        ),
-        (
-            "e4".to_owned(),
-            v1::Edge {
-                prerequisite_id: "lane-b".to_owned(),
-                dependent_id: "review".to_owned(),
-                ..Default::default()
-            },
-        ),
-    ]);
+fn node_badges_and_card_borders_cover_wave4_states() {
+    let lane_a = v1::PlanNode {
+        id: "lane-a".to_owned(),
+        kind: Some(v1::PlanNodeKind::Lane as i32),
+        owner: "agent-a".to_owned(),
+        requires_pr: Some(true),
+        evidence_revision: 3,
+        exclusive_resource: Some("ios-sim".to_owned()),
+        ..Default::default()
+    };
     let snapshot = StoreSnapshot {
-        plan_nodes: Arc::new(nodes.clone()),
-        plan_edges: Arc::new(edges),
         agents: Arc::new(BTreeMap::from([(
             "agent-a".to_owned(),
             v1::Agent {
@@ -483,32 +414,6 @@ fn compute_plan_summary_and_badges_cover_wave4_states() {
                 ..Default::default()
             },
         )])),
-        findings: Arc::new(BTreeMap::from([
-            (
-                "f-open".to_owned(),
-                v1::Finding {
-                    state: Some(v1::FindingState::Open as i32),
-                    disposition: None,
-                    ..Default::default()
-                },
-            ),
-            (
-                "f-triaged".to_owned(),
-                v1::Finding {
-                    state: Some(v1::FindingState::Open as i32),
-                    disposition: Some(v1::TriageDisposition::Deferred as i32),
-                    ..Default::default()
-                },
-            ),
-            (
-                "f-resolved".to_owned(),
-                v1::Finding {
-                    state: Some(v1::FindingState::Resolved as i32),
-                    disposition: None,
-                    ..Default::default()
-                },
-            ),
-        ])),
         plan_adoptions: Arc::new(BTreeMap::from([(
             "lane-a".to_owned(),
             v1::PlanAdoption {
@@ -553,24 +458,7 @@ fn compute_plan_summary_and_badges_cover_wave4_states() {
         ..Default::default()
     };
 
-    let summary = compute_plan_summary(&snapshot);
-    assert_eq!(summary.total_nodes, 4);
-    assert_eq!(summary.completed_nodes, 2);
-    assert_eq!(summary.progress_percent, 50);
-    assert_eq!(summary.phase_count, 3);
-    assert_eq!(summary.max_parallel_width, 2);
-    assert_eq!(summary.open_findings, 2);
-    assert_eq!(summary.untriaged_followups, 1);
-    assert_eq!(summary.live_adoptions, 1);
-    assert_eq!(summary.active_cross_read_grants, 1);
-    assert_eq!(summary.design_gates_pending, 1);
-    assert_eq!(summary.phase_groups.len(), 3);
-    assert_eq!(summary.phase_groups[0].label, "Phase 1 · Seams");
-    assert_eq!(summary.phase_groups[1].node_count, 2);
-    assert_eq!(summary.phase_groups[2].label, "Phase 3 · Review");
-
-    let lane_a = &nodes["lane-a"];
-    let badges = node_wave4_badges(&snapshot, lane_a);
+    let badges = node_wave4_badges(&snapshot, &lane_a);
     let kinds: Vec<PlanBadgeKind> = badges.iter().map(|b| b.kind).collect();
     assert!(kinds.contains(&PlanBadgeKind::AdoptAgent));
     assert!(kinds.contains(&PlanBadgeKind::CrossReadGrant));
@@ -614,7 +502,7 @@ fn compute_plan_summary_and_badges_cover_wave4_states() {
         )])),
         ..Default::default()
     };
-    let clean_badges = node_wave4_badges(&clean_snapshot, lane_a);
+    let clean_badges = node_wave4_badges(&clean_snapshot, &lane_a);
     let adopt = clean_badges
         .iter()
         .find(|b| b.kind == PlanBadgeKind::AdoptAgent)
@@ -2640,84 +2528,6 @@ fn apply_initial_view_imports_opens_import_modal_cleanly(cx: &mut TestAppContext
 }
 
 #[test]
-fn should_fetch_pr_guide_and_lane_inspection_do_not_loop_across_revisions() {
-    reset_prs_fetch_caches_for_tests();
-    assert!(should_fetch_pr_guide(
-        "env-1", "pr-1", "abc1234", false, false
-    ));
-    assert!(claim_pr_guide_fetch("env-1", "pr-1", "abc1234", false));
-    assert!(!claim_pr_guide_fetch("env-1", "pr-1", "abc1234", false));
-    assert!(
-        !should_fetch_pr_guide("env-1", "pr-1", "abc1234", false, false),
-        "repeated render checks at the same head/staleness must not loop"
-    );
-    assert!(should_fetch_pr_guide(
-        "env-1", "pr-1", "abc1234", false, true
-    ));
-    assert!(should_fetch_pr_guide(
-        "env-1", "pr-1", "deadbeef", false, false
-    ));
-    assert!(!should_fetch_pr_guide(
-        "env-1", "pr-1", "deadbeef", true, false
-    ));
-    assert!(!should_fetch_pr_guide("env-1", "", "deadbeef", false, true));
-    release_pr_guide_fetch("env-1", "pr-1", "abc1234", false);
-    assert!(should_fetch_pr_guide(
-        "env-1", "pr-1", "abc1234", false, false
-    ));
-
-    assert!(should_fetch_lane_inspection(
-        "env-a", "lane-1", "head1", 3, 2
-    ));
-    assert!(claim_lane_inspection_fetch(
-        "env-a", "lane-1", "head1", 3, 2
-    ));
-    assert!(!should_fetch_lane_inspection(
-        "env-a", "lane-1", "head1", 3, 2
-    ));
-    assert!(!claim_lane_inspection_fetch(
-        "env-a", "lane-1", "head1", 3, 2
-    ));
-    assert!(should_fetch_lane_inspection(
-        "env-b", "lane-1", "head1", 3, 2
-    ));
-    assert!(should_fetch_lane_inspection(
-        "env-a", "lane-1", "head2", 3, 2
-    ));
-    assert!(should_fetch_lane_inspection(
-        "env-a", "lane-1", "head1", 4, 2
-    ));
-    assert!(should_fetch_lane_inspection(
-        "env-a", "lane-1", "head1", 3, 3
-    ));
-    release_lane_inspection_fetch("env-a", "lane-1", "head1", 3, 2);
-    assert!(should_fetch_lane_inspection(
-        "env-a", "lane-1", "head1", 3, 2
-    ));
-    reset_prs_fetch_caches_for_tests();
-}
-
-#[test]
-fn lane_inspection_cache_is_env_scoped_and_none_clears_some() {
-    reset_prs_fetch_caches_for_tests();
-    let attestation = v1::LaneAttestation {
-        head_sha: "head-1".to_owned(),
-        tests_passed: 5,
-        tests_failed: 0,
-        ..Default::default()
-    };
-    record_lane_inspection_cache_for_tests("env-a", "lane-1", Some(attestation));
-    assert!(cached_lane_attestation_for_env("env-a", "lane-1").is_some());
-    assert!(cached_lane_attestation_for_env("env-b", "lane-1").is_none());
-    record_lane_inspection_cache_for_tests("env-a", "lane-1", None);
-    assert!(
-        cached_lane_attestation_for_env("env-a", "lane-1").is_none(),
-        "newer None attestation must clear a cached Some"
-    );
-    reset_prs_fetch_caches_for_tests();
-}
-
-#[test]
 fn witness_head_match_requires_exact_or_at_least_seven_char_prefix() {
     let pr = v1::PullRequest {
         head_sha: "abc1234567890".to_owned(),
@@ -2939,22 +2749,7 @@ fn import_wizard_manifest_fallback_and_step_pills_follow_status() {
 }
 
 #[test]
-fn docs_initialize_is_disabled_honestly_and_reaudit_targets_only_stale_rows_with_head() {
-    let unsupported = DocsServiceStatus::Unsupported {
-        reason: "DocsService is not wired into akort-client yet".to_owned(),
-    };
-    let empty = DocsServiceStatus::Empty;
-    let ready = DocsServiceStatus::Ready;
-    for status in [&unsupported, &empty, &ready] {
-        let reason = docs_initialize_disabled_reason(status);
-        assert!(
-            !reason.is_empty(),
-            "status {status:?} must explain why disabled"
-        );
-    }
-    assert!(docs_initialize_disabled_reason(&empty).contains("not wired"));
-    assert!(docs_initialize_disabled_reason(&ready).contains("not wired"));
-
+fn docs_reaudit_targets_only_stale_rows_with_head() {
     let model = akort_gpui::views::docs::DocsViewModel {
         service_status: DocsServiceStatus::Unsupported {
             reason: "DocsService is not wired into akort-client yet".to_owned(),

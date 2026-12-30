@@ -27,7 +27,7 @@ use akort_ui_session::project_index::active_docs_project_id;
 use data::*;
 pub use model::{
     DocSubsystemEntry, DocsServiceStatus, DocsViewModel, PrGuideSummaryRow, build_docs_view_model,
-    doc_kind_label, docs_initialize_disabled_reason, stale_reaudit_targets,
+    doc_kind_label, stale_reaudit_targets,
 };
 use model::{build_docs_view_model_from_snapshot, starter_overview_markdown, verification_commit};
 

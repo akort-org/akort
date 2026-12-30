@@ -19,7 +19,6 @@ pub use akort_ui_session::pr_summary::{
     summarize_pr_checks,
 };
 
-use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use akort_client::Command;
@@ -286,11 +285,6 @@ impl CollectionRefreshCache {
             .get(&key)
             .is_some_and(|e| e.in_flight && !e.has_loaded)
     }
-
-    fn clear(&mut self) {
-        self.entries.clear();
-        self.order.clear();
-    }
 }
 
 #[derive(Default)]
@@ -358,13 +352,6 @@ impl HunkBodyCache {
             .contains(&key)
             .then_some(HunkBodyState::Loading)
     }
-
-    fn clear(&mut self) {
-        self.entries.clear();
-        self.order.clear();
-        self.in_flight.clear();
-        self.total_bytes = 0;
-    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -381,14 +368,6 @@ struct PrUiLocalState {
     pending_thread_ops: HashSet<(String, String)>,
     /// Switcher scroll per window, with the PR it last revealed.
     switcher: HashMap<Option<gpui::EntityId>, (gpui::ScrollHandle, String)>,
-}
-
-impl PrUiLocalState {
-    fn clear(&mut self) {
-        self.drawer.clear();
-        self.replying_thread.clear();
-        self.pending_thread_ops.clear();
-    }
 }
 
 type PrGuideCache = HashMap<(String, String), (String, bool)>;
@@ -529,54 +508,6 @@ impl PrFetchState {
         self.lane_inspections
             .insert((env_id.to_owned(), lane_id.to_owned()), attestation);
     }
-
-    fn clear(&mut self) {
-        self.fetched_pr_guides.clear();
-        self.fetched_lane_inspections.clear();
-        self.fetched_lane_gates.clear();
-        self.lane_inspections.clear();
-        self.collections.clear();
-        self.hunk_bodies.clear();
-        self.ui_local.clear();
-    }
-}
-
-thread_local! {
-    static STANDALONE_PR_FETCH_STATE: RefCell<PrFetchState> = RefCell::new(PrFetchState::default());
-}
-
-pub fn claim_pr_collection_refresh(
-    env_id: &str,
-    kind: PrCollectionKind,
-    scope_id: &str,
-    fingerprint: &str,
-) -> bool {
-    STANDALONE_PR_FETCH_STATE
-        .with_borrow_mut(|state| state.collections.claim(env_id, kind, scope_id, fingerprint))
-}
-
-pub fn mark_pr_collection_dirty(env_id: &str, kind: PrCollectionKind, scope_id: &str) {
-    STANDALONE_PR_FETCH_STATE
-        .with_borrow_mut(|state| state.collections.mark_dirty(env_id, kind, scope_id));
-}
-
-pub fn complete_pr_collection_refresh(
-    env_id: &str,
-    kind: PrCollectionKind,
-    scope_id: &str,
-    fingerprint: &str,
-    succeeded: bool,
-) -> bool {
-    STANDALONE_PR_FETCH_STATE.with_borrow_mut(|state| {
-        state
-            .collections
-            .complete(env_id, kind, scope_id, fingerprint, succeeded)
-    })
-}
-
-pub fn is_pr_collection_loading(env_id: &str, kind: PrCollectionKind, scope_id: &str) -> bool {
-    STANDALONE_PR_FETCH_STATE
-        .with_borrow(|state| state.collections.is_loading(env_id, kind, scope_id))
 }
 
 fn hunk_body_key(env_id: &str, hunk: &v1::Hunk) -> Option<HunkBodyKey> {
@@ -621,99 +552,6 @@ pub fn set_drawer_selection_for_tests(
             line_range,
         },
     );
-}
-
-pub fn should_fetch_pr_guide(
-    env_id: &str,
-    pr_id: &str,
-    head_sha: &str,
-    has_guide: bool,
-    is_stale: bool,
-) -> bool {
-    STANDALONE_PR_FETCH_STATE.with_borrow(|state| {
-        state.should_fetch_pr_guide(env_id, pr_id, head_sha, has_guide, is_stale)
-    })
-}
-
-pub fn claim_pr_guide_fetch(env_id: &str, pr_id: &str, head_sha: &str, is_stale: bool) -> bool {
-    STANDALONE_PR_FETCH_STATE
-        .with_borrow_mut(|state| state.claim_pr_guide_fetch(env_id, pr_id, head_sha, is_stale))
-}
-
-pub fn release_pr_guide_fetch(env_id: &str, pr_id: &str, head_sha: &str, is_stale: bool) {
-    STANDALONE_PR_FETCH_STATE
-        .with_borrow_mut(|state| state.release_pr_guide_fetch(env_id, pr_id, head_sha, is_stale));
-}
-
-pub fn should_fetch_lane_inspection(
-    env_id: &str,
-    lane_id: &str,
-    head_sha: &str,
-    node_revision: u64,
-    evidence_revision: u64,
-) -> bool {
-    STANDALONE_PR_FETCH_STATE.with_borrow(|state| {
-        state.should_fetch_lane_inspection(
-            env_id,
-            lane_id,
-            head_sha,
-            node_revision,
-            evidence_revision,
-        )
-    })
-}
-
-pub fn claim_lane_inspection_fetch(
-    env_id: &str,
-    lane_id: &str,
-    head_sha: &str,
-    node_revision: u64,
-    evidence_revision: u64,
-) -> bool {
-    STANDALONE_PR_FETCH_STATE.with_borrow_mut(|state| {
-        state.claim_lane_inspection_fetch(
-            env_id,
-            lane_id,
-            head_sha,
-            node_revision,
-            evidence_revision,
-        )
-    })
-}
-
-pub fn release_lane_inspection_fetch(
-    env_id: &str,
-    lane_id: &str,
-    head_sha: &str,
-    node_revision: u64,
-    evidence_revision: u64,
-) {
-    STANDALONE_PR_FETCH_STATE.with_borrow_mut(|state| {
-        state.release_lane_inspection_fetch(
-            env_id,
-            lane_id,
-            head_sha,
-            node_revision,
-            evidence_revision,
-        );
-    });
-}
-
-pub fn cached_lane_attestation_for_env(env_id: &str, lane_id: &str) -> Option<v1::LaneAttestation> {
-    STANDALONE_PR_FETCH_STATE.with_borrow(|state| state.cached_lane_attestation(env_id, lane_id))
-}
-
-pub fn record_lane_inspection_cache_for_tests(
-    env_id: &str,
-    lane_id: &str,
-    attestation: Option<v1::LaneAttestation>,
-) {
-    STANDALONE_PR_FETCH_STATE
-        .with_borrow_mut(|state| state.record_lane_attestation(env_id, lane_id, attestation));
-}
-
-pub fn reset_prs_fetch_caches_for_tests() {
-    STANDALONE_PR_FETCH_STATE.with_borrow_mut(PrFetchState::clear);
 }
 
 fn pr_checks_fingerprint(pr: &v1::PullRequest) -> String {
