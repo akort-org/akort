@@ -2892,11 +2892,10 @@ pub fn put_handle(tx: &Tx, handle: &SessionHandle) -> Result<(), StoreError> {
     Ok(())
 }
 
-/// Test and seeding helper: makes `key` the agent's live pin, bumping the pin generation.
+/// Test and seeding helper: makes `key` the agent's live pin at the next issued generation.
 pub fn put_live_pin(tx: &mut Tx, key: &SessionKey) {
-    let generation = tx
-        .get::<v1::Pin>(&key.agent_id)
-        .map_or(1, |pin| pin.generation + 1);
+    let generation = crate::mcp::auth::next_pin_generation(tx, &key.agent_id, 1)
+        .expect("a seeded pin gets the next generation");
     let pin = v1::Pin {
         r#ref: Some(tx.make_ref("pins", &key.agent_id, generation)),
         agent_id: key.agent_id.clone(),
