@@ -651,7 +651,7 @@ fn fresh_state_reaches_create_project_without_demo_seed(cx: &mut TestAppContext)
             let deadline = Instant::now() + Duration::from_secs(5);
             while !session.read_with(cx, |s, _| done(s)) {
                 assert!(Instant::now() < deadline, "timed out waiting for {what}");
-                rt.block_on(tokio::time::sleep(Duration::from_millis(1)));
+                rt.block_on(async { tokio::time::sleep(Duration::from_millis(1)).await });
                 cx.run_until_parked();
             }
         };
