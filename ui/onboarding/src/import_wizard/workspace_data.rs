@@ -253,7 +253,7 @@ pub(super) fn discover_workspaces_from_parts_with_aliases<'a>(
                 tracing::warn!(
                     manifest_id,
                     source_path = %item.source_path,
-                    "refused a folder import whose row names no workspace root"
+                    "refused a folder import whose row names no usable workspace root"
                 );
                 continue;
             }
