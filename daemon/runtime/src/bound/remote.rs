@@ -30,10 +30,19 @@ enum PinSlot {
     Reserve(SlotReservation),
 }
 
-/// Reads the slot work of `agent_id`'s current pin. A reservation comes only from the open intent committed with exactly
-/// this pin, and only for the host its route infers on; without one nothing may be asked of `peer_env`.
-fn pin_slot(tx: &Tx, agent_id: &str, peer_env: &str) -> Result<PinSlot, Rejection> {
+/// Reads the slot work of `agent_id`'s pin `generation`, a conflict once another pin is current. A reservation comes only
+/// from the open intent committed with exactly this pin, and only for the host its route infers on; without one nothing
+/// may be asked of `peer_env`.
+fn pin_slot(
+    tx: &Tx,
+    agent_id: &str,
+    generation: u64,
+    peer_env: &str,
+) -> Result<PinSlot, Rejection> {
     let pin = tx.get::<v1::Pin>(agent_id).ok_or_else(not_found)?;
+    if pin.generation != generation {
+        return Err(revision_conflict(pin.generation));
+    }
     let route = pin.route.as_ref().ok_or_else(invalid)?;
     let mode = scheduler::validate_route(route, tx.env)?;
     if mode != RouteExecutionMode::RemoteInferenceLocalExecution || route.environment_id != peer_env
@@ -338,73 +347,77 @@ impl AkortDaemon {
     ) -> Result<v1::Pin, Status> {
         let agent = agent_id.to_owned();
         let peer_env = peer.environment_id().to_owned();
-        self.host(move |tx| {
-            let pin = tx.get::<v1::Pin>(&agent).cloned().ok_or_else(not_found)?;
-            let execution_env = tx
-                .get::<v1::Agent>(&agent)
-                .map(|a| a.execution_environment_id.clone())
-                .ok_or_else(not_found)?;
-            if execution_env != tx.env {
-                return Err(issue(IssueCode::OwnershipUncertain));
-            }
-            let meta = tx
-                .internal_ref()
-                .agents
-                .get(&agent)
-                .cloned()
-                .unwrap_or_default();
-            let policy = meta
-                .policy_id
-                .as_ref()
-                .and_then(|id| tx.get::<v1::FallbackPolicy>(id).cloned())
-                .ok_or_else(invalid)?;
-            let candidate = scheduler::policy_routes(tx.state(), &policy)
-                .into_iter()
-                .find(|candidate| candidate.ordinal == ordinal)
-                .ok_or_else(not_found)?;
-            let mode = scheduler::validate_route(&candidate.route, &execution_env)?;
-            if mode != RouteExecutionMode::RemoteInferenceLocalExecution
-                || candidate.route.environment_id != peer_env
-            {
-                return Err(invalid());
-            }
-            // A retry: the pin is committed, and only its own intent may still reserve.
-            if meta.route_ordinal == ordinal {
-                return Ok(pin);
-            }
-            if !governance::effort_enforceable(&candidate.route) {
-                return Err(issue(IssueCode::GateBlocked)
-                    .with_reason("its reasoning effort cannot be enforced"));
-            }
-            let in_flight = scheduler::InFlight::read(tx, &agent)?;
-            let ranked =
-                scheduler::sourced_ranked_accounts(tx, &in_flight, &candidate.route.pool_key)?;
-            let account = scheduler::admitted_failover_account(
-                tx,
-                &in_flight,
-                &pin,
-                &candidate.route,
-                ranked,
-            )?
-            .ok_or_else(|| issue(IssueCode::GateBlocked))?;
-            let next = scheduler::install_pin(
-                tx,
-                &agent,
-                candidate.route,
-                &account,
-                RouteEventKind::Rollover,
-                cause,
-                "remote_inference_fallback",
-            )?;
-            enqueue_slot_reservation(tx, &agent, &next);
-            if let Some(meta) = tx.internal().agents.get_mut(&agent) {
-                meta.route_ordinal = ordinal;
-            }
-            Ok(next)
-        })
-        .await?
-        .map_err(map_issue)?;
-        self.reserve_pending_inference(agent_id, peer).await
+        let selected = self
+            .host(move |tx| {
+                let pin = tx.get::<v1::Pin>(&agent).cloned().ok_or_else(not_found)?;
+                let execution_env = tx
+                    .get::<v1::Agent>(&agent)
+                    .map(|a| a.execution_environment_id.clone())
+                    .ok_or_else(not_found)?;
+                if execution_env != tx.env {
+                    return Err(issue(IssueCode::OwnershipUncertain));
+                }
+                let meta = tx
+                    .internal_ref()
+                    .agents
+                    .get(&agent)
+                    .cloned()
+                    .unwrap_or_default();
+                let policy = meta
+                    .policy_id
+                    .as_ref()
+                    .and_then(|id| tx.get::<v1::FallbackPolicy>(id).cloned())
+                    .ok_or_else(invalid)?;
+                let candidate = scheduler::policy_routes(tx.state(), &policy)
+                    .into_iter()
+                    .find(|candidate| candidate.ordinal == ordinal)
+                    .ok_or_else(not_found)?;
+                let mode = scheduler::validate_route(&candidate.route, &execution_env)?;
+                if mode != RouteExecutionMode::RemoteInferenceLocalExecution
+                    || candidate.route.environment_id != peer_env
+                {
+                    return Err(invalid());
+                }
+                // A retry: the pin of this very route is committed, and only its own intent may still reserve.
+                if meta.route_ordinal == ordinal {
+                    return match pin.route.as_ref() == Some(&candidate.route) {
+                        true => Ok(pin.generation),
+                        false => Err(revision_conflict(pin.generation)),
+                    };
+                }
+                if !governance::effort_enforceable(&candidate.route) {
+                    return Err(issue(IssueCode::GateBlocked)
+                        .with_reason("its reasoning effort cannot be enforced"));
+                }
+                let in_flight = scheduler::InFlight::read(tx, &agent)?;
+                let ranked =
+                    scheduler::sourced_ranked_accounts(tx, &in_flight, &candidate.route.pool_key)?;
+                let account = scheduler::admitted_failover_account(
+                    tx,
+                    &in_flight,
+                    &pin,
+                    &candidate.route,
+                    ranked,
+                )?
+                .ok_or_else(|| issue(IssueCode::GateBlocked))?;
+                let next = scheduler::install_pin(
+                    tx,
+                    &agent,
+                    candidate.route,
+                    &account,
+                    RouteEventKind::Rollover,
+                    cause,
+                    "remote_inference_fallback",
+                )?;
+                enqueue_slot_reservation(tx, &agent, &next);
+                if let Some(meta) = tx.internal().agents.get_mut(&agent) {
+                    meta.route_ordinal = ordinal;
+                }
+                Ok(next.generation)
+            })
+            .await?
+            .map_err(map_issue)?;
+        self.reserve_slot_of_pin(agent_id, selected, peer).await
     }
 
     /// Completes the slot-reservation intent committed with the agent's current pin; retries reuse the same key, so a
@@ -414,9 +427,23 @@ impl AkortDaemon {
         agent_id: &str,
         peer: &dyn RemotePeer,
     ) -> Result<v1::Pin, Status> {
+        let generation = self
+            .read(|state| state.get::<v1::Pin>(agent_id).map(|pin| pin.generation))
+            .ok_or_else(|| Status::not_found("agent has no pin"))?;
+        self.reserve_slot_of_pin(agent_id, generation, peer).await
+    }
+
+    /// Reserves for pin `generation` and no other: if another pin is current, the peer is not asked, and a slot it granted
+    /// meanwhile is released.
+    async fn reserve_slot_of_pin(
+        &self,
+        agent_id: &str,
+        generation: u64,
+        peer: &dyn RemotePeer,
+    ) -> Result<v1::Pin, Status> {
         let (agent, peer_env) = (agent_id.to_owned(), peer.environment_id().to_owned());
         let slot = self
-            .host(move |tx| pin_slot(tx, &agent, &peer_env))
+            .host(move |tx| pin_slot(tx, &agent, generation, &peer_env))
             .await?
             .map_err(map_issue)?;
         let reservation = match slot {
@@ -429,20 +456,20 @@ impl AkortDaemon {
                 Ok(lease) => {
                     let agent = agent_id.to_owned();
                     let key = reservation.intent_key();
-                    let generation = reservation.pin_generation;
                     let attached = self
                         .host(move |tx| {
-                            let mut pin =
-                                tx.get::<v1::Pin>(&agent).cloned().ok_or_else(not_found)?;
-                            if pin.generation != generation {
+                            let current = tx.get::<v1::Pin>(&agent).cloned();
+                            let moved_to = current.as_ref().map_or(0, |pin| pin.generation);
+                            let Some(mut pin) = current.filter(|pin| pin.generation == generation)
+                            else {
                                 // Superseded: keep the reservation on its original account until released.
                                 if let Some(held) =
                                     tx.internal().inference_reservations.get_mut(&key)
                                 {
                                     held.lease_id = Some(lease.lease_id);
                                 }
-                                return Ok(Err(pin.generation));
-                            }
+                                return Ok(Err(moved_to));
+                            };
                             pin.inference_slot_lease_id = Some(lease.lease_id);
                             tx.put(pin.clone());
                             if let Some(resolved) = close_reservation(tx, &key)? {
@@ -453,7 +480,23 @@ impl AkortDaemon {
                         })
                         .await?
                         .map_err(map_issue)?;
-                    return attached.map_err(|current| map_issue(revision_conflict(current)));
+                    let current = match attached {
+                        Ok(pin) => return Ok(pin),
+                        Err(current) => current,
+                    };
+                    if let Err(error) = self
+                        .release_inference_reservation(agent_id, generation, peer)
+                        .await
+                    {
+                        tracing::warn!(
+                            code = "inference_slot_not_released",
+                            agent_id,
+                            pin_generation = generation,
+                            %error,
+                            "the slot of a replaced pin stays held until its reservation is released"
+                        );
+                    }
+                    return Err(map_issue(revision_conflict(current)));
                 }
                 Err(error) => last_error = Some(error),
             }

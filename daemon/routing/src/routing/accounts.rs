@@ -3429,6 +3429,18 @@ pub struct LocalLogins {
     #[doc(hidden)]
     pub statuses: HashMap<LoginKey, LocalLoginStatus>,
     order: VecDeque<LoginKey>,
+    /// By state dir and provider: how many sign-ins were ever claimed, and whose the last one is.
+    claims: HashMap<(PathBuf, String), (u64, Option<String>)>,
+}
+
+/// The sign-ins of one provider so far; while `claimed` stays and none is running, no sign-in has written a login.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[doc(hidden)]
+pub struct ProviderSignIns {
+    pub claimed: u64,
+    pub running: bool,
+    /// The account of a running one, else of the last one; `None` for a sign-in that names no account.
+    pub account: Option<String>,
 }
 
 impl LocalLogins {
@@ -3450,10 +3462,41 @@ impl LocalLogins {
                 self.statuses.remove(&evicted);
             }
         }
+        let claim = (key.0.clone(), status.provider.clone());
+        let (claimed, last) = self.claims.entry(claim).or_default();
+        *claimed += 1;
+        *last = signing_in_account(&status);
         self.order.push_back(key.clone());
         self.statuses.insert(key, status);
         true
     }
+
+    /// A sign-in claimed without a provider may be of any, so it counts for each.
+    fn of_provider(&self, state_dir: &Path, provider: &str) -> ProviderSignIns {
+        let mut found = ProviderSignIns::default();
+        for of in ["", provider] {
+            let key = (state_dir.to_path_buf(), of.to_owned());
+            if let Some((claimed, last)) = self.claims.get(&key) {
+                found.claimed += claimed;
+                found.account = last.clone().or(found.account);
+            }
+        }
+        let running = self.statuses.iter().find(|((dir, _), status)| {
+            dir == state_dir
+                && status.outcome == LocalLoginOutcome::Running
+                && (status.provider.is_empty() || status.provider == provider)
+        });
+        if let Some((_, status)) = running {
+            found.running = true;
+            found.account = signing_in_account(status);
+        }
+        found
+    }
+}
+
+/// A sign-in that names no account stands under its session id.
+fn signing_in_account(status: &LocalLoginStatus) -> Option<String> {
+    (status.source_id != status.session_id).then(|| status.source_id.clone())
 }
 
 #[doc(hidden)]
@@ -3476,6 +3519,12 @@ pub fn login_pending(state_dir: &Path, account_id: &str) -> bool {
                 && status.outcome == LocalLoginOutcome::Running
                 && status.source_id.eq_ignore_ascii_case(account_id)
         })
+}
+
+/// Exact on the writer thread, which claims each sign-in right after the commit of its launch. `state_dir` is canonical.
+#[doc(hidden)]
+pub fn provider_sign_ins(state_dir: &Path, provider: &str) -> ProviderSignIns {
+    local_logins().0.lock().of_provider(state_dir, provider)
 }
 
 /// Overrides the login CLIs of the daemon at `state_dir`; without one, each provider's own browser login applies.
@@ -4738,6 +4787,46 @@ mod tests {
             local_login_status(&key, "c1").map(|status| status.outcome),
             Some(LocalLoginOutcome::Succeeded)
         );
+    }
+
+    #[test]
+    fn sign_ins_count_per_provider_and_state_dir_from_the_moment_they_are_claimed() {
+        let (here, there) = (PathBuf::from("/here"), PathBuf::from("/there"));
+        let mut logins = LocalLogins::default();
+        let mut claim = |dir: &Path, session: &str, account: &str, provider: &str| {
+            let status = LocalLoginStatus {
+                session_id: session.into(),
+                source_id: account.into(),
+                provider: provider.into(),
+                isolated_home: PathBuf::new(),
+                outcome: LocalLoginOutcome::Running,
+            };
+            let key = (dir.to_path_buf(), session.to_owned());
+            assert!(logins.claim(key.clone(), status));
+            let running = logins.of_provider(&here, "claude");
+            logins.statuses.get_mut(&key).unwrap().outcome = LocalLoginOutcome::Succeeded;
+            (running, logins.of_provider(&here, "claude"))
+        };
+        let seen = |claimed, running, account: Option<&str>| ProviderSignIns {
+            claimed,
+            running,
+            account: account.map(str::to_owned),
+        };
+        let none = seen(0, false, None);
+        assert_eq!(
+            claim(&there, "s1", "a", "claude"),
+            (none.clone(), none.clone())
+        );
+        assert_eq!(claim(&here, "s2", "b", "codex"), (none.clone(), none));
+        let ended = seen(1, false, Some("a"));
+        assert_eq!(
+            claim(&here, "s3", "a", "claude"),
+            (seen(1, true, Some("a")), ended)
+        );
+        // Of an unknown provider, so possibly of this one.
+        assert_eq!(claim(&here, "s4", "c", "").0, seen(2, true, Some("c")));
+        // A first sign-in without a name.
+        assert_eq!(claim(&here, "s5", "s5", "claude").0, seen(3, true, None));
     }
 
     #[test]

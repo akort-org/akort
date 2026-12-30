@@ -15,10 +15,14 @@ use crate::storage::{Accepted, Decision, Tx};
 pub enum ReconnectEvidence {
     /// The login, the proxy or the database could not be read; that proves nothing either way.
     Unreadable,
-    /// A sign-in into the account's home was running, so its login may still change.
-    SigningIn,
-    /// `generation` is the account source the finding belongs to.
-    Read { generation: u64, sign_in: SignIn },
+    /// A sign-in of the provider, into the home of `account` if it names one, may have changed which account holds which login.
+    SigningIn { account: Option<String> },
+    /// Holds for the account source at `generation`, while the provider has had only `sign_ins` sign-ins.
+    Read {
+        generation: u64,
+        sign_ins: u64,
+        sign_in: SignIn,
+    },
 }
 
 #[doc(hidden)]
@@ -63,13 +67,11 @@ pub(super) fn reconnect(
         );
         return Err(issue(IssueCode::GateBlocked).with_reason(SOURCE_OFF_REASON));
     }
-    let signing_in = tx_state_dir(tx)
-        .is_some_and(|dir| accounts::login_pending(&cache_dir_key(dir), account_id));
-    let evidence = match signing_in {
-        true => Some(ReconnectEvidence::SigningIn),
-        false => evidence,
-    };
-    check_evidence(account_id, source.generation, evidence)?;
+    check_evidence(
+        account_id,
+        source.generation,
+        sign_ins_since(tx, &source, evidence),
+    )?;
     match tx.internal().accounts.get_mut(account_id) {
         Some(meta) => {
             meta.outage_since_ms = None;
@@ -92,6 +94,30 @@ pub(super) fn reconnect(
     Ok(Accepted::completed(rev, result))
 }
 
+/// Replaces evidence about a login folder that a sign-in of the provider, still running or already over, may have outdated.
+fn sign_ins_since(
+    tx: &Tx,
+    source: &accounts::AccountSource,
+    evidence: Option<ReconnectEvidence>,
+) -> Option<ReconnectEvidence> {
+    if !matches!(source.binding, accounts::Binding::Local { .. }) {
+        return evidence;
+    }
+    let now = tx_state_dir(tx)
+        .map(|dir| accounts::provider_sign_ins(&cache_dir_key(dir), &source.provider))
+        .unwrap_or_default();
+    let outdated = match &evidence {
+        Some(ReconnectEvidence::Read { sign_ins, .. }) => *sign_ins != now.claimed,
+        _ => false,
+    };
+    match now.running || outdated {
+        true => Some(ReconnectEvidence::SigningIn {
+            account: now.account,
+        }),
+        false => evidence,
+    }
+}
+
 /// Refuses unless `evidence` found a login for the account source at `current` generation.
 fn check_evidence(
     account_id: &str,
@@ -107,17 +133,22 @@ fn check_evidence(
             );
             return Err(issue(IssueCode::Unsupported));
         }
-        Some(ReconnectEvidence::SigningIn) => {
+        Some(ReconnectEvidence::SigningIn { account }) => {
             tracing::warn!(
                 code = "reconnect_while_signing_in",
                 account_id,
-                "a reconnect is refused: a sign-in of the account is running"
+                signing_in = account.as_deref(),
+                "a reconnect is refused: a sign-in of its provider ran at the same time"
             );
-            return Err(gate_blocked(source_ref(account_id.to_owned()), 1));
+            return Err(match account {
+                Some(account) => gate_blocked(source_ref(account), 1),
+                None => issue(IssueCode::GateBlocked).with_count(1),
+            });
         }
         Some(ReconnectEvidence::Read {
             generation,
             sign_in,
+            ..
         }) if generation == current => sign_in,
         _ => {
             tracing::warn!(
@@ -213,6 +244,7 @@ mod tests {
     fn set(state: &mut DaemonState, source: Option<(&str, bool)>, status: Status) -> Decision {
         let found = ReconnectEvidence::Read {
             generation: 1,
+            sign_ins: 0,
             sign_in: SignIn::Found,
         };
         set_with(state, source, status, Some(found))
@@ -289,6 +321,7 @@ mod tests {
         let read = |generation, sign_in| {
             Some(ReconnectEvidence::Read {
                 generation,
+                sign_ins: 0,
                 sign_in,
             })
         };
@@ -314,10 +347,28 @@ mod tests {
                 None,
             ),
             (
-                Some(ReconnectEvidence::SigningIn),
+                Some(ReconnectEvidence::SigningIn {
+                    account: Some("other".into()),
+                }),
                 IssueCode::GateBlocked,
                 None,
-                Some(ID),
+                Some("other"),
+            ),
+            (
+                Some(ReconnectEvidence::SigningIn { account: None }),
+                IssueCode::GateBlocked,
+                None,
+                None,
+            ),
+            (
+                Some(ReconnectEvidence::Read {
+                    generation: 1,
+                    sign_ins: 1,
+                    sign_in: SignIn::Found,
+                }),
+                IssueCode::GateBlocked,
+                None,
+                None,
             ),
             (
                 read(1, SignIn::Missing),

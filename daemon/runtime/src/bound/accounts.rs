@@ -481,7 +481,7 @@ pub(crate) fn local_login_settled(
         Some(name) => Some(NamedLogin::new(daemon, &request.provider_key, name)?),
         None => None,
     };
-    let target = LoginTarget {
+    let mut target = LoginTarget {
         state_dir: daemon.state_dir().to_path_buf(),
         database: daemon.database_path().to_path_buf(),
         source_id: request.source_id.clone(),
@@ -490,7 +490,12 @@ pub(crate) fn local_login_settled(
         providers: Arc::clone(daemon.account_providers()),
         user_home: daemon.user_home().map(Path::to_path_buf),
     };
-    let style = expected_style(daemon, &target);
+    // The registry counts sign-ins by provider, so this one is claimed under its own.
+    if target.provider.is_empty() {
+        target.provider = stored_provider(daemon, &target.source_id).unwrap_or_default();
+    }
+    // How the sign-in will finish; `prepare_login` confirms it.
+    let style = target.providers.login_style(&target.provider);
     let actor = actor.clone();
     let (shutdown, this) = (daemon.shutdown_receiver(), daemon.self_weak());
     Some(Box::new(move |receipt| {
@@ -544,16 +549,13 @@ pub(crate) fn local_login_settled(
     }))
 }
 
-/// How the sign-in will finish; one by source alone does not name its provider. `prepare_login` confirms it.
-fn expected_style(daemon: &AkortDaemon, target: &LoginTarget) -> Option<LoginStyle> {
-    if !target.provider.is_empty() {
-        return target.providers.login_style(&target.provider);
-    }
+/// The provider of a sign-in that names only its account; it never changes.
+fn stored_provider(daemon: &AkortDaemon, account_id: &str) -> Option<String> {
     let row = daemon
         .store
-        .read_sql_blocking(|sql| Ok(get(sql, &target.source_id)));
+        .read_sql_blocking(|sql| Ok(get(sql, account_id)));
     match row {
-        Ok(Ok(row)) => target.providers.login_style(&row?.provider),
+        Ok(Ok(row)) => row.map(|row| row.provider),
         Ok(Err(error)) => {
             tracing::warn!(%error, "the account to sign in to again was not read");
             None
