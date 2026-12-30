@@ -362,6 +362,7 @@ mod tests {
     #[tokio::test]
     async fn quota_hold_waits_for_reset_not_probe() {
         let rig = OutageRig::new("outage-quota-supervisor", 1).await;
+        rig.disable_other_sources().await;
         let agent = rig.agents[0].clone();
         let reset = rig.daemon.now() + chrono::Duration::hours(1);
         rig.close(&agent, quota_signal(reset)).await.expect("close");

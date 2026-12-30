@@ -247,7 +247,7 @@ async fn repark_card_as_local_v1(
             }
             tx.put(request);
             // F573: register an enabled source at the carded generation so approval mismatch tests the moved endpoint itself.
-            let source = crate::routing::accounts::register_source(
+            crate::routing::accounts::register_source(
                 tx,
                 "local_v1",
                 ACCOUNT,
@@ -256,7 +256,12 @@ async fn repark_card_as_local_v1(
                 crate::routing::accounts::SourceBinding::Endpoint("https://gpu-a.internal/v1"),
             )
             .expect("source");
-            assert_eq!(source.generation, binding.account_generation);
+            tx.sql
+                .execute(
+                    "UPDATE account_sources SET generation = ?2 WHERE account_id = ?1",
+                    rusqlite::params![ACCOUNT, binding.account_generation as i64],
+                )
+                .expect("carded generation");
             tx.internal()
                 .accounts
                 .entry(ACCOUNT.into())

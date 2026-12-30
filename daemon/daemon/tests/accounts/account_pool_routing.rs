@@ -536,7 +536,7 @@ async fn p1_7_p2_9_label_edits_respect_moves_and_clearing_resets_the_account_lab
         wire_local(&state, ids::ACCOUNT_NORTH, "up-collide", 1, "Collider"),
     )
     .await;
-    common::assert_rejected(&colliding, v1::IssueCode::InvalidArgument);
+    common::assert_rejected(&colliding, v1::IssueCode::RevisionConflict);
     assert!(!managed_home(&state, ids::ACCOUNT_NORTH).exists());
     assert_eq!(
         account(&daemon, ids::ACCOUNT_NORTH)

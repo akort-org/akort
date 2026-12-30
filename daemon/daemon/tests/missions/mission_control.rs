@@ -1702,9 +1702,9 @@ mod stop_and_steer {
                     ..Default::default()
                 },
             );
-            // "acp" is no account provider, so its account can have no source.
+            // "acp" and the stub driver are no account providers, so their accounts can have no source.
             let source = match harness {
-                "acp" => None,
+                "acp" | "mc-r3-driver" => None,
                 "local-v1" => Some(("local_v1", SourceBinding::Endpoint("http://127.0.0.1:9"))),
                 provider => Some((provider, SourceBinding::OwnHome)),
             };

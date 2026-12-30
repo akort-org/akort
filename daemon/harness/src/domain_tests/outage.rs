@@ -304,6 +304,21 @@ impl OutageRig {
         rig
     }
 
+    /// Leaves the rig's account as the only enabled source, so a quota hold has nowhere to fail over to.
+    pub(crate) async fn disable_other_sources(&self) {
+        let account = self.account.clone();
+        self.daemon
+            .host(move |tx| {
+                crate::storage::commit_check::expect_silent_change(tx);
+                let sql = "UPDATE account_sources SET enabled = 0 WHERE account_id != ?1";
+                tx.sql.execute(sql, [&account]).expect("disable sources");
+                Ok(())
+            })
+            .await
+            .expect("host")
+            .expect("isolate the account");
+    }
+
     pub(crate) async fn close(
         &self,
         agent: &str,
@@ -472,6 +487,7 @@ async fn stale_probe_epoch_rejected_and_resume_wakes_once() {
 #[tokio::test]
 async fn quota_hold_waits_for_reset_not_probe() {
     let rig = OutageRig::new("outage-quota-reset", 1).await;
+    rig.disable_other_sources().await;
     let agent = rig.agents[0].clone();
     let reset = at(11, 50);
     rig.close(&agent, quota_signal(reset)).await.expect("close");
