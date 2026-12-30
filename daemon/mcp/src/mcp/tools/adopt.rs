@@ -1,22 +1,19 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Extension point for `akort.plan_manage` action `adopt`; the adopt lane replaces `adopt_agent`.
+//! `akort.plan_manage` action `adopt`: binds a running agent to a plan node.
 
 use super::*;
 
-#[allow(dead_code, reason = "read by the adopt lane")]
 pub(super) struct AdoptArgs<'a> {
     pub agent_id: &'a str,
     pub node_id: &'a str,
     pub plan_id: &'a str,
     pub mission_id: Option<&'a str>,
-    pub request_id: &'a str,
 }
 
 pub(super) async fn dispatch_adopt(
     daemon: &AkortDaemon,
     actor: &Actor,
     args: &Map<String, Value>,
-    request_id: &str,
 ) -> Result<(Value, bool), McpError> {
     reject_unknown_keys(
         args,
@@ -34,7 +31,6 @@ pub(super) async fn dispatch_adopt(
         node_id: req_str(args, "node_id")?,
         plan_id: req_str(args, "plan_id")?,
         mission_id: opt_str(args, "mission_id")?,
-        request_id,
     };
     adopt_agent(daemon, actor, adopt).await
 }
@@ -178,7 +174,6 @@ mod tests {
             node_id: ids::NODE_MAP_VIEW,
             plan_id: ids::MISSION_LIVE,
             mission_id: None,
-            request_id: "req-1",
         };
         let error = adopt_agent(&daemon, &Actor::owner(), args)
             .await
@@ -240,7 +235,6 @@ mod tests {
             node_id: "adopt-replay",
             plan_id: ids::MISSION_LIVE,
             mission_id: None,
-            request_id: "req-2",
         };
         let (payload, _) = adopt_agent(&daemon, &Actor::owner(), args)
             .await
@@ -306,7 +300,6 @@ mod tests {
             node_id: "adopt-real-ws",
             plan_id: ids::MISSION_LIVE,
             mission_id: None,
-            request_id: "req-ws",
         };
         let (payload, _) = adopt_agent(&daemon, &Actor::owner(), args)
             .await
@@ -357,7 +350,6 @@ mod tests {
                 node_id: "adopt-f456",
                 plan_id: ids::MISSION_LIVE,
                 mission_id: None,
-                request_id: "req-f456-1",
             },
         )
         .await
@@ -402,7 +394,6 @@ mod tests {
                 node_id: "adopt-f456",
                 plan_id: ids::MISSION_LIVE,
                 mission_id: None,
-                request_id: "req-f456-2",
             },
         )
         .await

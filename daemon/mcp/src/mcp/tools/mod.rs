@@ -34,7 +34,7 @@ pub use crate::mcp::catalog::{MCP_TOOL_PREFIX, builtin_tool_for_name};
 use handlers::*;
 use schema::tool_definition;
 
-/// The refusal every wave 4 extension point returns until its lane lands, the same issue as the RPC stubs.
+/// The refusal of a tool whose backing service this daemon runs without.
 fn not_served() -> McpError {
     McpError::from_issue(crate::error::issue(v1::IssueCode::Unsupported).issue())
 }
