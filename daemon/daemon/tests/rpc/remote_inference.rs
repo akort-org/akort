@@ -918,9 +918,8 @@ async fn confirm_transfer_rejects_mismatched_destination_transfer_receipt() {
     assert_eq!(owner_epoch(&daemon), Some((2, ids::ENV_STUDIO.to_owned())));
 }
 
-/// A reservation row whose payload SQLite does not store as decodable JSON never stops boot: an indexed one is
-/// skipped before decoding, and a legacy one is rebuilt from its row identity, held for the Owner and still fences its
-/// agent until an explicit release closes it.
+/// A reservation row whose payload SQLite does not store as decodable JSON never stops boot: its record keeps the
+/// peer's slot reserved across the restart until an explicit release closes that same slot.
 #[tokio::test]
 async fn a_reservation_with_an_unreadable_row_survives_boot_and_holds_its_slot_until_released() {
     let local_dir = TestDir::new("res-unreadable-origin");
@@ -950,6 +949,21 @@ async fn a_reservation_with_an_unreadable_row_survives_boot_and_holds_its_slot_u
         .await
         .expect("stop");
     assert_accepted(&stopped);
+    let leases = || -> Vec<(String, String)> {
+        rusqlite::Connection::open(studio.database_path())
+            .expect("peer ledger")
+            .prepare("SELECT lease_id, state FROM inference_slot_leases ORDER BY lease_id")
+            .expect("leases")
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .expect("query")
+            .collect::<Result<_, _>>()
+            .expect("rows")
+    };
+    let held = leases();
+    let [(lease_id, state)] = held.as_slice() else {
+        panic!("the peer holds one slot, got {held:?}");
+    };
+    assert_eq!(state, "reserved");
     let written = local.read(|s| s.internal.inference_reservations.clone());
     let key = written.keys().next().cloned().expect("reservation");
     let ledger = rusqlite::Connection::open(local.database_path()).expect("ledger");
@@ -976,14 +990,8 @@ async fn a_reservation_with_an_unreadable_row_survives_boot_and_holds_its_slot_u
             &format!("SELECT COUNT(*) FROM outbox WHERE intent_key = '{key}' AND {filter}"),
         )
     };
-    let released = || {
-        count(
-            &studio,
-            "SELECT COUNT(*) FROM inference_slot_leases WHERE state = 'released'",
-        )
-    };
     assert_eq!(rows("state != 'done'"), 1, "boot closes no reservation row");
-    assert_eq!(released(), 0, "the slot is still held");
+    assert_eq!(leases(), held, "the same slot is still reserved");
 
     let peer = LoopbackPeer::new(studio.clone());
     local
@@ -992,5 +1000,9 @@ async fn a_reservation_with_an_unreadable_row_survives_boot_and_holds_its_slot_u
         .expect("explicit release");
     assert!(local.read(|s| s.internal.inference_reservations.is_empty()));
     assert_eq!(rows("state = 'done'"), 1);
-    assert_eq!(released(), 1);
+    assert_eq!(
+        leases(),
+        [(lease_id.clone(), "released".to_owned())],
+        "the release closes that slot and creates no other"
+    );
 }
