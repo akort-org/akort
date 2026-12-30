@@ -13,6 +13,7 @@ use crate::design::gate::{WitnessCheck, WitnessPass};
 use crate::error::{
     DaemonError, gate_blocked, invalid, issue, not_found, revision_conflict, unsupported,
 };
+use crate::mission::watchers::insert_cursor;
 use crate::mission::{
     bump, enum_field, expect_revision, meta, mission_of_agent, pause_phase, refresh_mission,
     required, revision, set_agent_state, target,
@@ -2532,6 +2533,10 @@ pub fn watch_pr(tx: &mut Tx, request: &v1::WatchPrRequest) -> Decision {
         watcher.enabled = any_watched;
         let agent_id = watcher.root_id.clone();
         bump(&mut watcher.r#ref);
+        if any_watched {
+            let rule_id = ref_id(&watcher.rule_ref);
+            insert_cursor(tx, "watcher-prs", &rule_id, watcher.generation)?;
+        }
         tx.put(watcher);
         let next_state = if any_watched {
             v1::AgentState::Waiting

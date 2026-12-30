@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use akort_proto::v1::IssueCode;
+use akort_proto::v1::{self, IssueCode};
 
 use crate::clock::ManualClock;
 use crate::daemon::{AkortDaemon, DaemonConfig};
@@ -46,6 +46,8 @@ async fn count(daemon: &AkortDaemon, sql: &'static str) -> i64 {
 }
 
 const RUNS: &str = "SELECT COUNT(*) FROM watcher_runs WHERE watcher_id = 'watcher-prs'";
+
+const CURSORS: &str = "SELECT COUNT(*) FROM watcher_cursors WHERE watcher_id = 'watcher-prs'";
 
 const WAKES: &str =
     "SELECT COUNT(*) FROM outbox WHERE kind = 'send_agent' AND target_id = 'agent-pr-watch'";
@@ -98,6 +100,58 @@ async fn a_claim_and_its_wake_roll_back_together() {
         )
         .await,
         1
+    );
+    daemon.shutdown();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+async fn watch_pr(daemon: &AkortDaemon, enabled: bool) {
+    let request = v1::WatchPrRequest {
+        meta: Some(v1::CommandMeta {
+            target: Some(v1::Target {
+                entity_id: Some(ids::PR_248.into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+        enabled,
+    };
+    daemon
+        .host(move |tx| crate::plan_engine::watch_pr(tx, &request).map(drop))
+        .await
+        .expect("host")
+        .expect("watch pr");
+}
+
+#[tokio::test]
+async fn watching_a_pr_again_gives_its_watcher_a_cursor() {
+    let (daemon, dir) = seeded("watch-pr-cursor");
+    assert_eq!(count(&daemon, CURSORS).await, 1, "seeded cursor");
+    watch_pr(&daemon, true).await;
+    watch_pr(&daemon, false).await;
+    let enabled = |s: &crate::state::DaemonState| {
+        s.get::<v1::Watcher>(ids::WATCHER_PRS)
+            .map(|watcher| watcher.enabled)
+    };
+    assert_eq!(daemon.read(enabled), Some(false));
+    daemon
+        .host(|tx| {
+            tx.sql
+                .execute("DELETE FROM watcher_cursors", [])
+                .map_err(|_| issue(IssueCode::Unsupported))
+        })
+        .await
+        .expect("host")
+        .expect("delete cursor");
+    assert_eq!(count(&daemon, CURSORS).await, 0);
+
+    watch_pr(&daemon, true).await;
+    assert_eq!(daemon.read(enabled), Some(true));
+    assert_eq!(count(&daemon, CURSORS).await, 1, "cursor from watch_pr");
+    run_due(&daemon, at(11, 0)).await.expect("run due");
+    assert_eq!(
+        (count(&daemon, RUNS).await, count(&daemon, WAKES).await),
+        (1, 1)
     );
     daemon.shutdown();
     let _ = std::fs::remove_dir_all(dir);

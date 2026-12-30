@@ -1134,9 +1134,9 @@ async fn stranded_claims_recover_from_the_outbox_outcome() {
 }
 
 #[tokio::test]
-async fn watchers_enabled_before_upgrade_get_a_cursor_and_run() {
-    let (_dir, daemon) = seeded("watchers-bootstrap");
-    assert_eq!(count(&daemon, "SELECT COUNT(*) FROM watcher_cursors"), 0);
+async fn the_seeded_watcher_has_a_cursor_and_runs() {
+    let (_dir, daemon) = seeded("watchers-seeded-cursor");
+    assert_eq!(count(&daemon, "SELECT COUNT(*) FROM watcher_cursors"), 1);
     run_due(&daemon, now0()).await.expect("run due");
     let claims = runs(&daemon, ids::WATCHER_PRS);
     assert_eq!(claims.len(), 1);
