@@ -1121,27 +1121,25 @@ impl Phone {
         within("ListMissions", call).await
     }
 
-    fn queue_request(&self, env: &str) -> v1::QueueRequest {
-        v1::QueueRequest {
-            meta: Some(v1::CommandMeta {
-                client_request_id: common::rid(),
-                target: Some(v1::Target {
-                    entity_id: Some(ids::AGENT_COORDINATOR.into()),
-                    ..common::target(env)
-                }),
-                expected_revision: 0,
-                device_id: self.device_id.clone(),
-            }),
-            message_ref: Some(v1::Ref {
-                kind: "messages".into(),
-                id: SECRET_PROMPT.into(),
-                ..Default::default()
-            }),
-        }
+    /// Seals the prompt on `env` and returns the Send that parks it on the seeded coordinator.
+    async fn queue_request(&self, env: &str) -> v1::SendRequest {
+        let mut stage = common::stage_message(common::target(env), SECRET_PROMPT);
+        stage.meta.as_mut().expect("meta").device_id = self.device_id.clone();
+        let sealed = within("StageBatch", self.client.stage_batch(stage))
+            .await
+            .expect("stage over Mode 2");
+        common::assert_accepted(&sealed);
+        let target = v1::Target {
+            entity_id: Some(ids::AGENT_COORDINATOR.into()),
+            ..common::target(env)
+        };
+        let mut request = common::queue_send(target, sealed.result.expect("sealed ref"));
+        request.meta.as_mut().expect("meta").device_id = self.device_id.clone();
+        request
     }
 
-    async fn queue(&self, request: v1::QueueRequest) -> Result<v1::Receipt, ClientError> {
-        within("Queue", self.client.queue(request)).await
+    async fn send(&self, request: v1::SendRequest) -> Result<v1::Receipt, ClientError> {
+        within("Send", self.client.send(request)).await
     }
 
     async fn receipt(&self, env: &str, client_request_id: &str) -> v1::ReceiptLookup {
@@ -1296,7 +1294,7 @@ fn queue_delta_problem(delta: &v1::DeltaFrame, crid: &str, device_id: &str) -> O
     let Some(v1::event::Change::QueueItem(item)) = &event.change else {
         return Some(format!("expected the queued item, got {event:?}"));
     };
-    if item.message_ref.as_ref().map(|r| r.id.as_str()) != Some(SECRET_PROMPT) {
+    if item.text_preview != SECRET_PROMPT {
         return Some(format!("the queued message did not arrive: {item:?}"));
     }
     (item.origin_device != device_id).then(|| format!("wrong origin device: {item:?}"))
@@ -1336,10 +1334,7 @@ fn the_wake_and_delta_checks_reject_what_they_guard_against() {
     assert!(wake_body_problem(leaky, env, &[]).is_some());
 
     let item = |preview: &str| v1::QueueItem {
-        message_ref: Some(v1::Ref {
-            id: preview.into(),
-            ..Default::default()
-        }),
+        text_preview: preview.into(),
         origin_device: "k3-phone".into(),
         ..Default::default()
     };
@@ -1520,14 +1515,14 @@ async fn mode2_client_delivery_carries_no_plaintext_and_reconnects_with_a_fresh_
         "the seeded missions arrive through the relay"
     );
 
-    let request = phone.queue_request(&env);
+    let request = phone.queue_request(&env).await;
     let crid = request
         .meta
         .as_ref()
         .expect("meta")
         .client_request_id
         .clone();
-    let receipt = phone.queue(request).await.expect("write over Mode 2");
+    let receipt = phone.send(request).await.expect("write over Mode 2");
     common::assert_accepted(&receipt);
     assert_eq!(
         phone.receipt(&env, &crid).await.lookup,
@@ -1586,6 +1581,13 @@ async fn sync_events_delta_over_mode2() {
     node.http.wait(|log| enroll_then_fetch(log, 0)).await;
     let env = node.env();
     let phone = pair_phone(&node, &tap, "k3-phone").await;
+    let request = phone.queue_request(&env).await;
+    let crid = request
+        .meta
+        .as_ref()
+        .expect("meta")
+        .client_request_id
+        .clone();
     let subscribe = v1::SubscribeRequest {
         interest_id: "queue".into(),
         generation: 1,
@@ -1618,14 +1620,7 @@ async fn sync_events_delta_over_mode2() {
         other => panic!("expected SubscribeReady, got {other:?}"),
     };
     assert!(matches!(next_frame(&mut inbound).await, In::CaughtUp(c) if c.cursor == snapshot));
-    let request = phone.queue_request(&env);
-    let crid = request
-        .meta
-        .as_ref()
-        .expect("meta")
-        .client_request_id
-        .clone();
-    common::assert_accepted(&phone.queue(request).await.expect("write"));
+    common::assert_accepted(&phone.send(request).await.expect("write"));
     match next_frame(&mut inbound).await {
         In::Delta(delta) => {
             assert_eq!(delta.interest_id, "queue");
@@ -1660,6 +1655,13 @@ async fn flipped_byte_tears_the_session_down_with_no_side_effects() {
     let env = node.env();
     let phone = pair_phone(&node, &tap, "k3-phone").await;
     phone.list_missions(&env).await.expect("session is live");
+    let request = phone.queue_request(&env).await;
+    let crid = request
+        .meta
+        .as_ref()
+        .expect("meta")
+        .client_request_id
+        .clone();
     let before = node.side_effects().await;
     let origin = node.node_id();
     let sessions_before = tap.data_sessions(&origin);
@@ -1668,15 +1670,8 @@ async fn flipped_byte_tears_the_session_down_with_no_side_effects() {
     let frames_before = tap.data_frames(&origin).len();
 
     tap.arm_flip(origin.clone());
-    let request = phone.queue_request(&env);
-    let crid = request
-        .meta
-        .as_ref()
-        .expect("meta")
-        .client_request_id
-        .clone();
     let (queued, closed) = tokio::join!(
-        tokio::time::timeout(TEARDOWN_DEADLINE, phone.queue(request)),
+        tokio::time::timeout(TEARDOWN_DEADLINE, phone.send(request)),
         nth_close(&node.signals, closes_before, TEARDOWN_DEADLINE)
     );
     let failure = queued
@@ -1849,13 +1844,15 @@ async fn seed_mission(daemon: &AkortDaemon) -> (String, u64, u64) {
     let project = daemon
         .submit(
             &Actor::owner(),
-            v1::CreateProjectRequest {
+            v1::UpsertProjectRequest {
                 meta: common::meta(common::target(&env), 0),
+                name: "atlas".into(),
                 workspace_ref: Some(v1::Ref {
                     kind: "workspaces".into(),
                     id: "atlas".into(),
                     ..Default::default()
                 }),
+                settings: None,
             },
         )
         .await
@@ -2283,14 +2280,14 @@ async fn akortd_cli_mode2_startup_enrolls_pairs_and_serves_through_the_tap() {
             .is_empty(),
         "the seeded missions arrive through the relay"
     );
-    let request = phone.queue_request(&env);
+    let request = phone.queue_request(&env).await;
     let crid = request
         .meta
         .as_ref()
         .expect("meta")
         .client_request_id
         .clone();
-    let receipt = phone.queue(request).await.expect("write over Mode 2");
+    let receipt = phone.send(request).await.expect("write over Mode 2");
     common::assert_accepted(&receipt);
     assert_eq!(
         phone.receipt(&env, &crid).await.lookup,

@@ -10,23 +10,39 @@ fn queue_request(
     request_id: &str,
     device_id: &str,
     target: v1::Target,
-    message_id: &str,
-) -> v1::QueueRequest {
-    v1::QueueRequest {
+    message: &v1::Ref,
+) -> v1::SendRequest {
+    v1::SendRequest {
         meta: Some(v1::CommandMeta {
             client_request_id: request_id.to_owned(),
             target: Some(target),
             expected_revision: 0,
             device_id: device_id.to_owned(),
         }),
-        message_ref: Some(v1::Ref {
-            kind: "messages".into(),
-            id: message_id.to_owned(),
-            ..Default::default()
-        }),
+        message_ref: Some(message.clone()),
+        delivery_mode: Some(v1::SendDeliveryMode::Queue as i32),
+        ..Default::default()
     }
 }
 
+/// Moves the live mission to `epoch`, so a Send naming it passes the owner fence.
+async fn own_at(daemon: &AkortDaemon, epoch: u64) {
+    daemon
+        .host(move |tx| {
+            let id = ids::MISSION_LIVE;
+            let mut mission = tx.get::<v1::Mission>(id).cloned().expect("live mission");
+            mission.owner_epoch = epoch;
+            tx.put(mission);
+            let meta = tx.internal().missions.get_mut(id).expect("mission meta");
+            meta.owner_epoch = epoch;
+            Ok(())
+        })
+        .await
+        .expect("host")
+        .expect("move the owner epoch");
+}
+
+/// A pinned local agent of the live mission whose turn is open, so a queued message waits.
 fn running_agent(daemon: &AkortDaemon) -> String {
     daemon.read(|s| {
         s.tables
@@ -37,6 +53,10 @@ fn running_agent(daemon: &AkortDaemon) -> String {
                     && (agent.execution_environment_id.is_empty()
                         || agent.execution_environment_id == ids::ENV_LOCAL)
                     && s.get::<v1::Pin>(id).is_some()
+                    && s.internal
+                        .agents
+                        .get(*id)
+                        .is_some_and(|m| m.mission_id == ids::MISSION_LIVE && !m.turn_settled)
             })
             .map(|(id, _)| id.clone())
             .expect("a running agent")
@@ -85,10 +105,14 @@ async fn a_receipt_replays_only_for_its_device_epoch_and_command() {
         ..entity(&agent)
     };
 
+    let first = staged_message(&daemon, &device_a, local(), "message-1").await;
+    let second = staged_message(&daemon, &device_a, local(), "message-2").await;
+
     let mut stored = Vec::new();
     for (epoch, wrong_epochs) in [(2, [1, 0]), (1, [0, 2]), (0, [1, 2])] {
+        own_at(&daemon, epoch.max(1)).await;
         let request_id = rid();
-        let request = queue_request(&request_id, DEVICE_A, at_epoch(epoch), "message-1");
+        let request = queue_request(&request_id, DEVICE_A, at_epoch(epoch), &first);
         let before = footprint(&daemon);
         let receipt = daemon
             .submit(&device_a, request.clone())
@@ -106,7 +130,7 @@ async fn a_receipt_replays_only_for_its_device_epoch_and_command() {
         assert_eq!(replayed, receipt, "epoch {epoch}");
 
         for wrong in wrong_epochs {
-            let retry = queue_request(&request_id, DEVICE_A, at_epoch(wrong), "message-1");
+            let retry = queue_request(&request_id, DEVICE_A, at_epoch(wrong), &first);
             let rejected = daemon
                 .submit(&device_a, retry)
                 .await
@@ -119,7 +143,7 @@ async fn a_receipt_replays_only_for_its_device_epoch_and_command() {
             );
         }
 
-        let conflicting = queue_request(&request_id, DEVICE_A, at_epoch(epoch), "message-2");
+        let conflicting = queue_request(&request_id, DEVICE_A, at_epoch(epoch), &second);
         let rejected = daemon
             .submit(&device_a, conflicting)
             .await
@@ -183,7 +207,8 @@ async fn a_whitespace_device_id_is_stored_and_replayed_verbatim() {
     let actor = Actor::owner_with("owner", DEVICE);
     let request_id = rid();
     let target = entity(&running_agent(&daemon));
-    let request = queue_request(&request_id, DEVICE, target, "message-1");
+    let message = staged_message(&daemon, &actor, local(), "message-1").await;
+    let request = queue_request(&request_id, DEVICE, target, &message);
     let receipt = daemon
         .submit(&actor, request.clone())
         .await

@@ -233,6 +233,7 @@ impl Rig {
                 tx.put(v1::Mission {
                     r#ref: Some(tx.make_ref("missions", MISSION, 1)),
                     pause_phase: Some(v1::PausePhase::Live as i32),
+                    owner_epoch: 1,
                     ..Default::default()
                 });
                 tx.put(v1::Account {
@@ -792,6 +793,7 @@ async fn held_rig(label: &str, class: RuntimeClass) -> HeldRig {
             tx.put(v1::Mission {
                 r#ref: Some(tx.make_ref("missions", MISSION, 1)),
                 pause_phase: Some(v1::PausePhase::Live as i32),
+                owner_epoch: 1,
                 ..Default::default()
             });
             seed_running(tx, 0);
@@ -1414,6 +1416,7 @@ async fn drop_hold_restore_auto_resume() {
             tx.put(v1::Mission {
                 r#ref: Some(tx.make_ref("missions", MISSION, 1)),
                 pause_phase: Some(v1::PausePhase::Live as i32),
+                owner_epoch: 1,
                 ..Default::default()
             });
             tx.put(v1::Account {

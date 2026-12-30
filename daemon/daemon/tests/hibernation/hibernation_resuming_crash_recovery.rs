@@ -2699,7 +2699,7 @@ async fn commit_resumed_respects_admission_fence() {
         let lease = v1::Lease {
             r#ref: Some(tx.make_ref("leases", "lease-fenced", 1)),
             holder_id: "a1".into(),
-            revoking: true,
+            state: Some(v1::LeaseState::Revoking as i32),
             ..Default::default()
         };
         tx.put(lease);
@@ -2765,7 +2765,7 @@ async fn a_fenced_reattach_at_boot_holds_the_session_and_boot_continues() {
         let lease = v1::Lease {
             r#ref: Some(tx.make_ref("leases", "lease-boot-fenced", 1)),
             holder_id: "a1".into(),
-            revoking: true,
+            state: Some(v1::LeaseState::Revoking as i32),
             ..Default::default()
         };
         tx.put(lease);

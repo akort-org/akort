@@ -331,7 +331,7 @@ async fn r2_p1_2_idle_promotion_preserves_queue_and_edit_queue_receipts() {
 }
 
 #[tokio::test]
-async fn r2_p1_3_parked_route_recovery_drains_legacy_queue_followups() {
+async fn r2_p1_3_parked_route_recovery_drains_queued_followups() {
     let dir = TestDir::new("ux-r2-p1-3");
     let d = common::open_seeded(&dir, clock());
     let pol = d.host(|tx| {
@@ -362,15 +362,10 @@ async fn r2_p1_3_parked_route_recovery_drains_legacy_queue_followups() {
     let ctid = d.read(|s| s.get::<v1::Agent>(&cid).unwrap().thread_id.clone());
     let ctgt = tgt(ids::MISSION_LIVE, &ctid, &cid);
 
-    let m1 = stage(&d, &ctgt, "LEGACY_PARKED_1").await;
-    let mut m2 = v1::Ref::default();
-    (m2.kind, m2.id) = ("message".into(), "LEGACY_PARKED_2".into());
-    for msg in [m1, m2] {
-        let q = v1::QueueRequest {
-            meta: meta(ctgt.clone(), 0),
-            message_ref: Some(msg),
-        };
-        ok(&d, q).await;
+    for text in ["PARKED_1", "PARKED_2"] {
+        let queued = send(&d, &ctgt, text, true).await.result.unwrap();
+        let item = d.read(|s| s.get::<v1::QueueItem>(&queued.id).cloned().unwrap());
+        assert!(item.claim_id.is_none() && !item.held, "{text} waits");
     }
 
     let (req_id, binding) = d.read(|s| {
@@ -389,7 +384,7 @@ async fn r2_p1_3_parked_route_recovery_drains_legacy_queue_followups() {
     ok(&d, app).await;
 
     r.drain().await;
-    assert!(r.1.delivered_turns()[0].text.contains("LEGACY_PARKED_1"));
+    assert!(r.1.delivered_turns()[0].text.contains("PARKED_1"));
     // Turn 1 consumed the Once approval; ungate policy so warm reuse of the promoted follow-up dispatches cleanly.
     let ungate = d.host(|tx| {
         let now = tx.now.timestamp_millis();
@@ -399,7 +394,7 @@ async fn r2_p1_3_parked_route_recovery_drains_legacy_queue_followups() {
     ungate.await.unwrap().unwrap();
     r.settle(&cid).await;
     r.drain().await;
-    assert!(r.1.delivered_turns()[1].text.contains("LEGACY_PARKED_2"));
+    assert!(r.1.delivered_turns()[1].text.contains("PARKED_2"));
 }
 
 #[tokio::test]

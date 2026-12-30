@@ -2723,14 +2723,11 @@ async fn send_with_attachment(
         .result
         .expect("staged ref");
     let receipt = missions
-        .send_with_attachments(v1::SendWithAttachmentsRequest {
+        .send(v1::SendRequest {
             meta: meta_for(caller, coordinator_target()),
-            send: Some(v1::SendRequest {
-                meta: None,
-                message_ref: Some(staged),
-                ..Default::default()
-            }),
+            message_ref: Some(staged),
             attachment_refs: vec![uploaded.artifact_ref.clone().expect("artifact ref")],
+            ..Default::default()
         })
         .await
         .expect("send with attachments")

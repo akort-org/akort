@@ -166,6 +166,7 @@ async fn seed_live_mission(daemon: &AkortDaemon, project_id: &str) -> (String, S
                 project_id,
                 root_id: root_id.clone(),
                 title: "Bound Mission".to_owned(),
+                owner_epoch: 1,
                 archived: false,
                 stage_ref: Some(stages.clone()),
                 pause_phase: Some(v1::PausePhase::Live as i32),

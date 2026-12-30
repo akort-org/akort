@@ -640,18 +640,20 @@ async fn akortd_sigkill_mid_turn_child_survives_and_streams_final_output() {
         let client1 = connect_owner(&state_dir).await;
 
         let project_receipt = client1
-            .create_project(v1::CreateProjectRequest {
+            .upsert_project(v1::UpsertProjectRequest {
                 meta: command_meta(local_target()),
+                name: WORKSPACE_ID.into(),
                 workspace_ref: Some(v1::Ref {
                     kind: "workspace".into(),
                     id: WORKSPACE_ID.into(),
                     revision: 0,
                     environment_id: ids::ENV_LOCAL.into(),
                 }),
+                settings: None,
             })
             .await
-            .expect("create_project");
-        assert_completed(&project_receipt, "CreateProject");
+            .expect("upsert_project");
+        assert_completed(&project_receipt, "UpsertProject");
         let project_id = project_receipt.result.expect("project ref").id;
 
         let mission_receipt = client1

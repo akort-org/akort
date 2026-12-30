@@ -41,21 +41,18 @@ async fn next(inbound: &mut tonic::Streaming<v1::ServerFrame>) -> In {
         .expect("frame body")
 }
 
-fn queue(message: &str) -> v1::QueueRequest {
-    v1::QueueRequest {
-        meta: meta(entity(ids::AGENT_COORDINATOR), 0),
-        message_ref: Some(v1::Ref {
-            kind: "messages".into(),
-            id: message.into(),
-            ..Default::default()
-        }),
-    }
+/// Parks on the seeded coordinator, which waits behind an open wave.
+fn queue(message: &v1::Ref) -> v1::SendRequest {
+    queue_send(entity(ids::AGENT_COORDINATOR), message.clone())
 }
 
 #[tokio::test]
 async fn loopback_tonic_serves_unary_and_bidirectional_sync() {
     let dir = TestDir::new("grpc");
     let daemon = open_seeded(&dir, clock());
+    let first_message =
+        staged_message(&daemon, &owner(), local(), "Check the offline state too.").await;
+    let second_message = staged_message(&daemon, &owner(), local(), "Re-run replay").await;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind");
@@ -139,8 +136,6 @@ async fn loopback_tonic_serves_unary_and_bidirectional_sync() {
             window: window(50, ""),
             harness_key: ids::HARNESS_LOCAL_V1.into(),
             model_key: Some(ids::MODEL_QWEN.into()),
-            account_key: None,
-            host_environment_id: None,
         })
         .await
         .expect("capabilities")
@@ -191,8 +186,6 @@ async fn loopback_tonic_serves_unary_and_bidirectional_sync() {
                 window: window(50, ""),
                 harness_key: harness_key.into(),
                 model_key: None,
-                account_key: None,
-                host_environment_id: None,
             })
             .await
             .expect("harness capabilities")
@@ -328,15 +321,15 @@ async fn loopback_tonic_serves_unary_and_bidirectional_sync() {
 
     // Unary command over gRPC, its durable receipt replay and lookup.
     let mut mission_client = MissionServiceClient::with_interceptor(channel.clone(), auth.clone());
-    let request = queue("Check the offline state too.");
+    let request = queue(&first_message);
     let receipt = mission_client
-        .queue(request.clone())
+        .send(request.clone())
         .await
         .expect("queue")
         .into_inner();
     assert_accepted(&receipt);
     let replay = mission_client
-        .queue(request.clone())
+        .send(request.clone())
         .await
         .expect("replay")
         .into_inner();
@@ -406,7 +399,7 @@ async fn loopback_tonic_serves_unary_and_bidirectional_sync() {
         .await
         .expect("close");
     let second = mission_client
-        .queue(queue("Re-run replay"))
+        .send(queue(&second_message))
         .await
         .expect("queue 2")
         .into_inner();
@@ -601,23 +594,34 @@ async fn paired_devices_need_verified_credentials_on_unary_and_sync_events() {
         .list_missions(with_device(list_missions_request(), phone, valid))
         .await
         .expect("paired phone with credential allowed");
-    let mut own = queue("phone-own");
-    own.meta.as_mut().expect("meta").device_id = phone.into();
-    missions
-        .queue(with_device(own, phone, valid))
+    let mut stage = stage_message(local(), "phone-own");
+    stage.meta.as_mut().expect("meta").device_id = phone.into();
+    let sealed = missions
+        .stage_batch(with_device(stage, phone, valid))
         .await
-        .expect("command naming its own device");
-    let mut spoofed = queue("phone-spoof");
+        .expect("phone stages its message")
+        .into_inner();
+    assert_accepted(&sealed);
+    let message = sealed.result.expect("sealed ref");
+    let mut own = queue(&message);
+    own.meta.as_mut().expect("meta").device_id = phone.into();
+    let sent = missions
+        .send(with_device(own, phone, valid))
+        .await
+        .expect("command naming its own device")
+        .into_inner();
+    assert_accepted(&sent);
+    let mut spoofed = queue(&message);
     spoofed.meta.as_mut().expect("meta").device_id = "device-pixel".into();
     let spoof = missions
-        .queue(with_device(spoofed, phone, valid))
+        .send(with_device(spoofed, phone, valid))
         .await
         .expect_err("meta.device_id must match the authenticated device");
     assert_eq!(spoof.code(), tonic::Code::PermissionDenied);
-    let mut local_spoof = queue("local-spoof");
+    let mut local_spoof = queue(&message);
     local_spoof.meta.as_mut().expect("meta").device_id = phone.into();
     let local_spoofed = missions
-        .queue(owner_request(&daemon, local_spoof))
+        .send(owner_request(&daemon, local_spoof))
         .await
         .expect_err("owner cannot claim a paired device");
     assert_eq!(local_spoofed.code(), tonic::Code::PermissionDenied);
@@ -628,7 +632,13 @@ async fn paired_devices_need_verified_credentials_on_unary_and_sync_events() {
         .await
         .expect("paired phone stream")
         .into_inner();
-    phone_tx
+    let (unproven_tx, unproven_request) = phone_stream_request(phone, valid);
+    let mut unproven = streams
+        .sync_events(unproven_request)
+        .await
+        .expect("a stream opens before it reads")
+        .into_inner();
+    unproven_tx
         .send(v1::ClientFrame {
             frame: Some(Out::Subscribe(v1::SubscribeRequest {
                 interest_id: "phone-queue".into(),
@@ -644,8 +654,13 @@ async fn paired_devices_need_verified_credentials_on_unary_and_sync_events() {
         })
         .await
         .expect("subscribe");
-    assert!(matches!(next(&mut phone_stream).await, In::Ready(_)));
-    assert!(matches!(next(&mut phone_stream).await, In::CaughtUp(_)));
+    let refused = tokio::time::timeout(Duration::from_secs(5), unproven.next())
+        .await
+        .expect("refused promptly")
+        .expect("status frame")
+        .expect_err("a bearer alone reads no events");
+    assert_eq!(refused.code(), tonic::Code::Unauthenticated);
+    assert_eq!(refused.message(), "read_proof is required");
 
     // (d) revocation rejects unary calls and terminates the open stream at once.
     let revoked = EnvironmentServiceClient::with_interceptor(channel.clone(), owner_auth(&daemon))
@@ -672,10 +687,10 @@ async fn paired_devices_need_verified_credentials_on_unary_and_sync_events() {
         .expect_err("revoked device rejected on unary list");
     assert_eq!(unary_after.code(), tonic::Code::PermissionDenied);
 
-    let mut bad_cmd = queue("blocked");
+    let mut bad_cmd = queue(&message);
     bad_cmd.meta.as_mut().expect("meta").device_id = phone.into();
     let cmd_after = missions
-        .queue(with_device(bad_cmd, phone, valid))
+        .send(with_device(bad_cmd, phone, valid))
         .await
         .expect_err("revoked device rejected on unary command");
     assert_eq!(cmd_after.code(), tonic::Code::PermissionDenied);
@@ -780,15 +795,10 @@ async fn sync_events_filters_deltas_by_interest_target() {
         .expect("stop unrelated")
         .into_inner();
     assert_accepted(&unrelated_stop);
+    // A running agent with a pin and an open turn keeps the item queued on its own thread.
+    let message = staged_message(&daemon, &owner(), local(), "another thread").await;
     let unrelated_queue = mission_client
-        .queue(v1::QueueRequest {
-            meta: meta(entity("agent-sr-1"), 0),
-            message_ref: Some(v1::Ref {
-                kind: "messages".into(),
-                id: "other-mission".into(),
-                ..Default::default()
-            }),
-        })
+        .send(queue_send(entity("agent-w002"), message))
         .await
         .expect("queue unrelated")
         .into_inner();
@@ -803,8 +813,9 @@ async fn sync_events_filters_deltas_by_interest_target() {
         .expect("stop live")
         .into_inner();
     assert_accepted(&live_stop);
+    let message = staged_message(&daemon, &owner(), local(), "coord-message").await;
     let coord_queue = mission_client
-        .queue(queue("coord-message"))
+        .send(queue(&message))
         .await
         .expect("queue coord")
         .into_inner();
@@ -1188,135 +1199,15 @@ fn the_secret_scan_sees_inside_compressed_bodies() {
 }
 
 #[tokio::test]
-async fn pairing_persists_only_the_credential_verifier() {
-    pairing_persists_only_the_verifier_of("tablet-secret-key-7f3a9c").await;
-}
-
-#[tokio::test]
-async fn pairing_digests_a_secret_shaped_like_a_verifier() {
-    pairing_persists_only_the_verifier_of(
-        "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-    )
-    .await;
-}
-
-async fn pairing_persists_only_the_verifier_of(secret: &str) {
-    const DEVICE: &str = "device-tablet";
-    let dir = TestDir::new("pair-redact");
-    let daemon = open_seeded(&dir, clock());
-    let identity = |key: &str| v1::DeviceIdentity {
-        device_id: DEVICE.into(),
-        label: "Tablet".into(),
-        public_key: key.into(),
-        platform_key: "ipados".into(),
-        ..Default::default()
-    };
-    let begun = daemon
-        .submit(
-            &owner(),
-            v1::BeginPairingRequest {
-                meta: meta(local(), 0),
-                identity: Some(identity(secret)),
-            },
-        )
-        .await
-        .expect("begin pairing");
-    assert_accepted(&begun);
-    let pair = v1::PairDeviceRequest {
-        meta: meta(local(), 0),
-        code_ref: begun.result,
-        identity: Some(identity(secret)),
-    };
-    let paired = daemon
-        .submit(&owner(), pair.clone())
-        .await
-        .expect("pair device");
-    assert_accepted(&paired);
-    assert_eq!(
-        daemon.submit(&owner(), pair.clone()).await.expect("replay"),
-        paired,
-        "replay matches on the redacted ledger bytes"
-    );
-    let mut other_key = pair.clone();
-    other_key.identity = Some(identity("another-secret"));
-    assert_rejected(
-        &daemon.submit(&owner(), other_key).await.expect("conflict"),
-        v1::IssueCode::IdempotencyConflict,
-    );
-
-    let verifier = akort_daemon::daemon::credential_digest(DEVICE, secret);
-    let holding = |needle: &str| rows_holding(daemon.database_path(), needle);
-    assert!(holding(DEVICE) >= 2, "the scan can see pairing rows");
-    assert_eq!(holding(secret), 0, "no raw credential bytes persist");
-    assert_eq!(
-        count(
-            &daemon,
-            &format!(
-                "SELECT COUNT(*) FROM receipts WHERE method IN ('BeginPairingRequest', 'PairDeviceRequest')
-                 AND instr(request, CAST('{DEVICE}' AS BLOB)) > 0 AND instr(request, CAST('sha256:{verifier}' AS BLOB)) > 0"
-            )
-        ),
-        2,
-        "both stored requests carry the verifier"
-    );
-
-    let actor = daemon
-        .authenticate(None, Some(DEVICE), Some(secret), false)
-        .expect("paired credential authenticates");
-    assert_eq!(actor.device, DEVICE);
-    let stored = daemon
-        .read(|s| s.internal.device_credentials.get(DEVICE).cloned())
-        .expect("verifier");
-    assert_eq!(stored, verifier);
-    assert_eq!(
-        daemon
-            .authenticate(None, Some(DEVICE), Some(&stored), false)
-            .expect_err("the stored verifier is not itself a credential")
-            .code(),
-        tonic::Code::Unauthenticated
-    );
-    shutdown(daemon);
-
-    let reopened = open_seeded(&dir, clock());
-    assert_eq!(
-        reopened
-            .authenticate(None, Some(DEVICE), Some(secret), false)
-            .expect("the verifier survives a restart")
-            .device,
-        DEVICE
-    );
-    assert_eq!(
-        reopened
-            .submit(&owner(), pair)
-            .await
-            .expect("replay after a restart"),
-        paired
-    );
-    shutdown(reopened);
-}
-
-fn stage_message(target: v1::Target, text: &str) -> v1::StageBatchRequest {
-    v1::StageBatchRequest {
-        meta: meta(target, 0),
-        batch_id: rid(),
-        purpose: Some(v1::StagePurpose::MessageBody as i32),
-        ordinal: 0,
-        digest: akort_daemon::staging::digest(text.as_bytes()),
-        chunk: text.as_bytes().to_vec(),
-        final_chunk: true,
-    }
-}
-
-#[tokio::test]
 async fn queue_and_edit_queue_enforce_staged_targets_and_one_canonical_thread() {
     let dir = TestDir::new("queue-staged-target");
     let daemon = open_seeded(&dir, clock());
-    let client_thread = daemon
+    let stream_thread = daemon
         .read(|s| {
-            s.get::<v1::Agent>(ids::AGENT_CLIENT)
+            s.get::<v1::Agent>(ids::AGENT_LOCATION_STREAM)
                 .map(|a| a.thread_id.clone())
         })
-        .expect("client thread");
+        .expect("stream thread");
     let thread_target = |agent: &str, thread: &str| v1::Target {
         entity_id: Some(agent.into()),
         thread_id: Some(thread.into()),
@@ -1332,54 +1223,50 @@ async fn queue_and_edit_queue_enforce_staged_targets_and_one_canonical_thread() 
         ids::AGENT_COORDINATOR,
         ids::THREAD_COORDINATOR,
     );
-    let client = thread_target(ids::AGENT_CLIENT, &client_thread);
-    let canonical_client =
-        canonical_thread_target(ids::MISSION_LIVE, ids::AGENT_CLIENT, &client_thread);
+    let stream = thread_target(ids::AGENT_LOCATION_STREAM, &stream_thread);
+    let canonical_stream = canonical_thread_target(
+        ids::MISSION_LIVE,
+        ids::AGENT_LOCATION_STREAM,
+        &stream_thread,
+    );
     let wrong_mission_coord = canonical_thread_target(
         ids::MISSION_SEARCH,
         ids::AGENT_COORDINATOR,
         ids::THREAD_COORDINATOR,
     );
-    let stage = |target: v1::Target, text: &str| {
-        let daemon = daemon.clone();
-        let request = stage_message(target, text);
-        async move {
-            let sealed = daemon.submit(&owner(), request).await.expect("stage");
-            assert_accepted(&sealed);
-            sealed.result.expect("sealed ref")
-        }
-    };
-    let queue_to = |target: v1::Target, message: v1::Ref| v1::QueueRequest {
-        meta: meta(target, 0),
-        message_ref: Some(message),
-    };
+    let actor = owner();
+    let stage =
+        |target: v1::Target, text: &'static str| staged_message(&daemon, &actor, target, text);
     let for_coordinator = stage(canonical_coordinator, "for the coordinator").await;
-    let for_client = stage(canonical_client, "for the client").await;
+    let for_stream = stage(canonical_stream, "for the stream").await;
     let for_wrong_mission = stage(wrong_mission_coord.clone(), "for search mission").await;
 
     let cross_target = daemon
-        .submit(&owner(), queue_to(client.clone(), for_coordinator.clone()))
+        .submit(
+            &owner(),
+            queue_send(stream.clone(), for_coordinator.clone()),
+        )
         .await
         .expect("cross-target queue");
     assert_rejected(&cross_target, v1::IssueCode::PermissionDenied);
     let cross_mission = daemon
         .submit(
             &owner(),
-            queue_to(coordinator.clone(), for_wrong_mission.clone()),
+            queue_send(coordinator.clone(), for_wrong_mission.clone()),
         )
         .await
         .expect("cross-mission queue batch");
     assert_rejected(&cross_mission, v1::IssueCode::PermissionDenied);
     let contradictory_mission = daemon
-        .submit(&owner(), queue_to(wrong_mission_coord, for_wrong_mission))
+        .submit(&owner(), queue_send(wrong_mission_coord, for_wrong_mission))
         .await
         .expect("contradictory mission queue");
     assert_rejected(&contradictory_mission, v1::IssueCode::InvalidArgument);
     let inconsistent = daemon
         .submit(
             &owner(),
-            queue_to(
-                thread_target(ids::AGENT_COORDINATOR, &client_thread),
+            queue_send(
+                thread_target(ids::AGENT_COORDINATOR, &stream_thread),
                 for_coordinator.clone(),
             ),
         )
@@ -1387,7 +1274,7 @@ async fn queue_and_edit_queue_enforce_staged_targets_and_one_canonical_thread() 
         .expect("inconsistent queue target");
     assert_rejected(&inconsistent, v1::IssueCode::InvalidArgument);
     let queued = daemon
-        .submit(&owner(), queue_to(coordinator, for_coordinator))
+        .submit(&owner(), queue_send(coordinator, for_coordinator))
         .await
         .expect("queue");
     assert_accepted(&queued);
@@ -1416,7 +1303,7 @@ async fn queue_and_edit_queue_enforce_staged_targets_and_one_canonical_thread() 
     let cross_edit = daemon
         .submit(
             &owner(),
-            edit(item_target(ids::THREAD_COORDINATOR), for_client),
+            edit(item_target(ids::THREAD_COORDINATOR), for_stream),
         )
         .await
         .expect("cross-target edit");
@@ -1437,7 +1324,7 @@ async fn queue_and_edit_queue_enforce_staged_targets_and_one_canonical_thread() 
     let wrong_thread = daemon
         .submit(
             &owner(),
-            edit(item_target(&client_thread), environment_wide.clone()),
+            edit(item_target(&stream_thread), environment_wide.clone()),
         )
         .await
         .expect("edit naming another thread");
@@ -1711,10 +1598,10 @@ async fn create_mission_steer_restart_watcher_queue_mcp_and_typed_sync_events() 
         .into_inner();
     assert_accepted(&staged_1);
     let q1 = missions
-        .queue(v1::QueueRequest {
-            meta: meta(q_target.clone(), 0),
-            message_ref: staged_1.result.clone(),
-        })
+        .send(queue_send(
+            q_target.clone(),
+            staged_1.result.clone().expect("staged ref"),
+        ))
         .await
         .expect("queue 1")
         .into_inner();
@@ -1728,15 +1615,9 @@ async fn create_mission_steer_restart_watcher_queue_mcp_and_typed_sync_events() 
             .as_deref(),
         Some("Promote this follow-up instruction")
     );
+    let note = staged_message(&daemon, &owner(), q_target.clone(), "Second queued note").await;
     let q2 = missions
-        .queue(v1::QueueRequest {
-            meta: meta(q_target.clone(), 0),
-            message_ref: Some(v1::Ref {
-                kind: "messages".into(),
-                id: "Second queued note".into(),
-                ..Default::default()
-            }),
-        })
+        .send(queue_send(q_target.clone(), note))
         .await
         .expect("queue 2")
         .into_inner();
@@ -1944,11 +1825,6 @@ async fn create_mission_steer_restart_watcher_queue_mcp_and_typed_sync_events() 
     let disable_mcp = routing
         .set_mcp_server(v1::SetMcpServerRequest {
             meta: meta(entity("github"), 0),
-            config_ref: Some(v1::Ref {
-                kind: "mcp_config".into(),
-                id: "github".into(),
-                ..Default::default()
-            }),
             action: Some(v1::McpServerAction::Disable as i32),
             config: None,
         })
@@ -2237,13 +2113,7 @@ async fn steer_and_restart_agent_durable_actions_survive_daemon_restart() {
         .result
         .expect("queued ref");
     let queued = daemon
-        .submit(
-            &owner(),
-            v1::QueueRequest {
-                meta: meta(coord_target.clone(), 0),
-                message_ref: Some(queued_ref),
-            },
-        )
+        .submit(&owner(), queue_send(coord_target.clone(), queued_ref))
         .await
         .expect("queue item");
     assert_accepted(&queued);
@@ -2501,13 +2371,7 @@ async fn steer_and_restart_agent_durable_actions_survive_daemon_restart() {
         .result
         .expect("restore ref");
     let perm_q = reopened
-        .submit(
-            &owner(),
-            v1::QueueRequest {
-                meta: meta(coord_target.clone(), 0),
-                message_ref: Some(perm_q_ref),
-            },
-        )
+        .submit(&owner(), queue_send(coord_target.clone(), perm_q_ref))
         .await
         .expect("queue restore item");
     let perm_q_id = perm_q.result.expect("queue ref").id;
@@ -3105,10 +2969,10 @@ async fn background_outbox_worker_settles_grpc_steer_and_restart_without_manual_
         .expect("stage message")
         .into_inner();
     let queued = missions
-        .queue(v1::QueueRequest {
-            meta: meta(coord_target.clone(), 0),
-            message_ref: staged.result,
-        })
+        .send(queue_send(
+            coord_target.clone(),
+            staged.result.expect("staged ref"),
+        ))
         .await
         .expect("queue")
         .into_inner();
@@ -4078,11 +3942,7 @@ async fn colon_containing_actor_and_device_do_not_collide_in_outbox_keys() {
 mod t5_pairing {
     use super::*;
     use akort_daemon::daemon::{Actor, AkortDaemon};
-    use akort_daemon::mesh::policy::{self, Rpc, Verdict};
-    use akort_daemon::mesh::{
-        ChannelBinding, ConnCtx, DeviceGrant, Locality, MeshPeer, PeerPin, Scope, ScopeSet,
-        Transport,
-    };
+    use akort_daemon::mesh::{ChannelBinding, ConnCtx, Locality, MeshPeer, PeerPin, Transport};
     use akort_mesh::canon;
     use akort_mesh::pake;
     use ed25519_dalek::SigningKey;
@@ -4117,84 +3977,6 @@ mod t5_pairing {
     fn peer_actor(env: &str) -> Actor {
         let id = format!("peer:{env}");
         Actor::device(id.clone(), id)
-    }
-
-    fn begin(device_id: &str) -> v1::BeginPairingRequest {
-        v1::BeginPairingRequest {
-            meta: meta(local(), 0),
-            identity: Some(v1::DeviceIdentity {
-                device_id: device_id.into(),
-                public_key: "legacy-key".into(),
-                ..Default::default()
-            }),
-        }
-    }
-
-    #[tokio::test]
-    async fn legacy_pairing_is_local_owner_only_and_never_shadows_mesh_keys() {
-        let dir = TestDir::new("t5-legacy");
-        let daemon = open_seeded(&dir, clock());
-        let begin_rpc = Rpc::command("BeginPairingRequest");
-        for transport in [Transport::Tls, Transport::MeshNoise, Transport::CoordNoise] {
-            assert_eq!(
-                policy::check(begin_rpc, &owner(), &ctx(transport), None),
-                Verdict::Deny,
-                "owner legacy pairing over {transport:?}"
-            );
-            let legacy_read = policy::check(
-                Rpc::ExistingRead,
-                &Actor::device("owner", "legacy-phone"),
-                &ctx(transport),
-                None,
-            );
-            assert_eq!(
-                legacy_read == Verdict::Deny,
-                transport != Transport::Tls,
-                "legacy bearer over {transport:?}"
-            );
-        }
-
-        let not_owner = Actor::owner_with("delegate", owner().device);
-        assert_rejected(
-            &daemon
-                .submit(&not_owner, begin("tablet"))
-                .await
-                .expect("decision runs"),
-            v1::IssueCode::PermissionDenied,
-        );
-        assert_rejected(
-            &daemon
-                .submit(&owner(), begin("peer:env-x"))
-                .await
-                .expect("submit"),
-            v1::IssueCode::InvalidArgument,
-        );
-        let grant = DeviceGrant {
-            device_id: "mesh-phone".into(),
-            principal_id: "owner".into(),
-            ed25519_pub: [1; 32],
-            x25519_pub: [2; 32],
-            scopes: ScopeSet::of(&[Scope::Read]),
-            revoked: false,
-        };
-        daemon
-            .host(move |tx| akort_daemon::mesh::insert_device_key(tx, &grant, b"cert", 0))
-            .await
-            .expect("host")
-            .expect("insert");
-        assert_rejected(
-            &daemon
-                .submit(&owner(), begin("mesh-phone"))
-                .await
-                .expect("submit"),
-            v1::IssueCode::RevisionConflict,
-        );
-        assert_accepted(
-            &daemon
-                .submit(&owner(), begin("tablet"))
-                .await
-                .expect("submit"),
-        );
     }
 
     const OTHER_ENV: &str = "env-other";

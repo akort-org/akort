@@ -47,6 +47,7 @@ async fn seed_missions(d: &AkortDaemon, ids: &[&str]) {
                 project_id: format!("proj-{mid}"),
                 root_id: format!("root-{mid}"),
                 title: format!("Mission {mid}"),
+                owner_epoch: 1,
                 pause_phase: Some(v1::PausePhase::Live as i32),
                 ..Default::default()
             });

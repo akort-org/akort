@@ -1071,13 +1071,16 @@ mod unix {
             missions(uds).send(bearer(&token, send)).await,
             "bridge Send",
         );
-        let project = v1::CreateProjectRequest {
+        let project = v1::UpsertProjectRequest {
             meta: command_meta(&rid(), &device),
+            name: "bridge must not create projects".into(),
             ..Default::default()
         };
         denied(
-            missions(uds).create_project(bearer(&token, project)).await,
-            "bridge CreateProject",
+            akort_rpc::v1::project_service_client::ProjectServiceClient::new(uds.clone())
+                .upsert_project(bearer(&token, project))
+                .await,
+            "bridge UpsertProject",
         );
         let (_frames, rx) = tokio::sync::mpsc::channel::<v1::ClientFrame>(1);
         denied(

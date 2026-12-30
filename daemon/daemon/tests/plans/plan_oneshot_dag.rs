@@ -42,6 +42,7 @@ async fn seed_mission(daemon: &AkortDaemon, mission_id: &str) {
                 project_id: "proj-oneshot".to_owned(),
                 root_id: "root-oneshot".to_owned(),
                 title: "Oneshot DAG Mission".to_owned(),
+                owner_epoch: 1,
                 archived: false,
                 pause_phase: Some(v1::PausePhase::Live as i32),
                 ..Default::default()

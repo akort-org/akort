@@ -98,7 +98,7 @@ impl ActivationRuntimeHooks for LiveHooks {
                 Some(daemon) => {
                     daemon.set_draining_for_update(true);
                     let refused = daemon
-                        .submit(&Actor::owner(), v1::CreateProjectRequest::default())
+                        .submit(&Actor::owner(), v1::UpsertProjectRequest::default())
                         .await
                         .expect_err("a draining daemon admits no new work");
                     assert_eq!(refused.code(), tonic::Code::Unavailable);

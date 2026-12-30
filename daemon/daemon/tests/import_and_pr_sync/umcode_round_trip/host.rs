@@ -173,7 +173,9 @@ pub async fn create_project(store: &AkortStore, root: &str) -> String {
         id: root.to_owned(),
         ..Default::default()
     };
-    let created = within("create project", store.create_project(workspace)).await;
+    let settings = v1::ProjectSettings::default();
+    let upsert = store.upsert_project(None, "Shared folder", Some(workspace), settings, None);
+    let created = within("create project", upsert).await;
     result_of(created.expect("create project")).id
 }
 

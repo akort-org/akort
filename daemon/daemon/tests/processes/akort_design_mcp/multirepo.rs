@@ -39,6 +39,7 @@ async fn tracked_folder_only_project_launches_akort_design_mcp() {
                 r#ref: Some(tx.make_ref("missions", &mid, 1)),
                 project_id: pid,
                 title: mid.clone(),
+                owner_epoch: 1,
                 ..Default::default()
             });
             tx.internal().missions.insert(
@@ -169,6 +170,7 @@ async fn mission_selected_repo_overrides_legacy_binding_and_isolates_pool_scopes
                     project_id: pid.clone(),
                     title: mid.into(),
                     target_folders: targets.clone(),
+                    owner_epoch: 1,
                     ..Default::default()
                 });
                 tx.internal().missions.insert(
@@ -282,6 +284,7 @@ async fn seed_bound_project_agent(
                 r#ref: Some(tx.make_ref("missions", &mid, 1)),
                 project_id: pid.clone(),
                 title: mid.clone(),
+                owner_epoch: 1,
                 ..Default::default()
             });
             tx.internal().missions.insert(

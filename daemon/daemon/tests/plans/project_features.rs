@@ -256,28 +256,6 @@ async fn sub_ready(live: &Live, id: &str, pid: &str, collection: &str, cursor: u
     ));
     (tx, stream)
 }
-async fn legacy_create(
-    c: &mut MissionClient,
-    m: Option<v1::CommandMeta>,
-    kind: &str,
-    id: &str,
-) -> String {
-    let r = c
-        .create_project(v1::CreateProjectRequest {
-            meta: m,
-            workspace_ref: Some(v1::Ref {
-                kind: kind.into(),
-                id: id.into(),
-                ..Default::default()
-            }),
-        })
-        .await
-        .unwrap()
-        .into_inner();
-    assert_accepted(&r);
-    r.result.unwrap().id
-}
-
 fn row_ids(rows: Vec<v1::Project>) -> Vec<String> {
     rows.into_iter()
         .filter_map(|p| p.r#ref.map(|r| r.id))
@@ -768,10 +746,9 @@ async fn security_and_id_collision_regressions() {
     let live = Live::start(open_seeded(&state_dir, clock())).await;
     let (mut owner_proj, mut owner_m) =
         (live.projects(&live.owner()), live.missions(&live.owner()));
-    let (mut phone_proj, mut phone_m) =
-        (live.projects(&Live::phone()), live.missions(&Live::phone()));
+    let mut phone_proj = live.projects(&Live::phone());
 
-    // #3: Explicit "project-000001" and next sequence ID are never overwritten by UpsertProject or CreateProject.
+    // #3: Explicit "project-000001" and next sequence ID are never overwritten by an UpsertProject without an ID.
     let pinned = v1::ProjectSettings {
         icon: Some(emoji("🔥", "orange")),
         tracked_folders: vec![tf(a_s.clone())],
@@ -804,8 +781,23 @@ async fn security_and_id_collision_regressions() {
         live.daemon.read(|s| s.internal.sequence + 1)
     );
     assert_accepted(&upsert(&mut owner_proj, &next_id, "Pinned Next", None).await);
-    let auto_l_id = legacy_create(&mut owner_m, meta(local(), 0), "workspaces", "ws-auto").await;
-    assert!(auto_l_id != "project-000001" && auto_l_id != next_id && auto_l_id != auto_u_id);
+    let auto_w = owner_proj
+        .upsert_project(v1::UpsertProjectRequest {
+            meta: meta(local(), 0),
+            name: "Auto Workspace".into(),
+            workspace_ref: Some(v1::Ref {
+                kind: "workspaces".into(),
+                id: "ws-auto".into(),
+                ..Default::default()
+            }),
+            settings: None,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_accepted(&auto_w);
+    let auto_w_id = auto_w.result.unwrap().id;
+    assert!(auto_w_id != "project-000001" && auto_w_id != next_id && auto_w_id != auto_u_id);
     let intact = get_proj(&mut owner_proj, "project-000001")
         .await
         .project
@@ -823,14 +815,41 @@ async fn security_and_id_collision_regressions() {
         "Pinned Next"
     );
 
-    // #1: Paired device legacy CreateProject with unadmitted dir_binding never serves favicon or mission target.
+    // #1: A paired device cannot store a dir_binding, and a stored unadmitted one serves no favicon or mission target.
+    let binding = v1::Ref {
+        kind: "dir_binding".into(),
+        id: b_s.clone(),
+        ..Default::default()
+    };
     let mut lm = meta(local(), 0).unwrap();
     lm.device_id = ids::DEVICE_PHONE.into();
-    let legacy_pid = legacy_create(&mut phone_m, Some(lm), "dir_binding", &b_s).await;
-    let fav = get_fav(&mut phone_proj, &legacy_pid).await.unwrap();
+    let refused = phone_proj
+        .upsert_project(v1::UpsertProjectRequest {
+            meta: Some(lm),
+            name: "Unadmitted".into(),
+            workspace_ref: Some(binding.clone()),
+            settings: None,
+        })
+        .await;
+    assert_eq!(refused.unwrap_err().code(), Code::PermissionDenied);
+    let unadmitted = "proj-unadmitted";
+    live.daemon
+        .host(move |tx| {
+            tx.put(v1::Project {
+                r#ref: Some(tx.make_ref("projects", unadmitted, 1)),
+                name: "Unadmitted".into(),
+                workspace_ref: Some(binding),
+                ..Default::default()
+            });
+            Ok(())
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let fav = get_fav(&mut phone_proj, unadmitted).await.unwrap();
     assert!(!fav.found && fav.data.is_empty());
     assert_rejected(
-        &mk_mission(&mut owner_m, &legacy_pid, "Unadmitted", vec![b_s.clone()]).await,
+        &mk_mission(&mut owner_m, unadmitted, "Unadmitted", vec![b_s.clone()]).await,
         v1::IssueCode::InvalidArgument,
     );
 
@@ -919,22 +938,17 @@ async fn project_list_target_filter_and_wildcard_stream() {
     assert_accepted(&upsert(&mut projects, "proj-s1", "Scope 1", None).await);
     assert_accepted(&upsert(&mut projects, "proj-s2", "Scope 2", None).await);
 
-    // #7a: ListProjects honors window.target.project_id on both ProjectService and MissionService.
+    // #7a: ListProjects honors window.target.project_id.
     let win = Some(v1::Window {
         target: Some(pt("proj-s1")),
         ..Default::default()
     });
-    let r1 = projects.list_projects(v1::ListProjectRecordsRequest {
-        window: win.clone(),
+    let listed = projects.list_projects(v1::ListProjectRecordsRequest {
+        window: win,
         archive_filter: None,
     });
-    let r2 = missions.list_projects(v1::ListProjectsRequest { window: win });
     assert_eq!(
-        row_ids(r1.await.unwrap().into_inner().rows),
-        vec!["proj-s1"]
-    );
-    assert_eq!(
-        row_ids(r2.await.unwrap().into_inner().rows),
+        row_ids(listed.await.unwrap().into_inner().rows),
         vec!["proj-s1"]
     );
 

@@ -413,7 +413,7 @@ async fn revoke_lease(daemon: &AkortDaemon, holder: &str) {
         tx.put(v1::Lease {
             r#ref: Some(tx.make_ref("leases", "lease-1", 1)),
             holder_id: holder,
-            revoking: true,
+            state: Some(v1::LeaseState::Revoking as i32),
             ..Default::default()
         });
         Ok(())
