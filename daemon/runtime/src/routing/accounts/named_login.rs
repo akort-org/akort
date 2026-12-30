@@ -442,6 +442,7 @@ fn add_in_tx(
     }
     ensure_id_free(tx, &account.account_id)?;
     ensure_flag_fits(tx, &account.account_id, &account.provider).map_err(rejection)?;
+    let before = AccountReach::read(tx, &account.account_id)?;
     let (sql, now_ms) = (tx.sql, tx.now.timestamp_millis());
     let row = atomic(sql, || -> Result<AccountSource, AccountError> {
         account.priority = sql.query_row(
@@ -455,8 +456,7 @@ fn add_in_tx(
     })
     .map_err(rejection)?;
     receipt.complete_in_tx(tx, &row)?;
-    let before = AccountReach::read(tx, &row.account_id);
     sync_routable_account_in_tx(tx, &row);
-    before.retry_if_opened(tx, &row.account_id);
+    before.retry_if_opened(tx, &row.account_id)?;
     Ok(())
 }

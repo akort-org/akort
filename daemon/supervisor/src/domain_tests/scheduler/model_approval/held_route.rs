@@ -1,3 +1,5 @@
+use akort_proto::v1::AccountLifecycleStatus;
+
 use super::parked_switch::park_gated_route_switch;
 use super::queued_work::{marker_labels, owner_meta, queue, reason, target_of, turn_end_hook};
 use super::second_blocker::{
@@ -6,6 +8,7 @@ use super::second_blocker::{
 };
 use super::*;
 use crate::daemon::Actor;
+use crate::state::account_status;
 
 const HELD: &str = "Route not started yet: ";
 
@@ -200,18 +203,44 @@ async fn a_route_held_by_a_disabled_account_starts_once_when_the_owner_chooses_i
     close(daemon, &dir);
 }
 
+async fn claude_source(daemon: &AkortDaemon) -> v1::AccountSource {
+    let request = v1::ListAccountSourcesRequest::default();
+    let listed = daemon.read_account_sources(&Actor::owner(), request).await;
+    let rows = listed.expect("list accounts").rows;
+    rows.into_iter()
+        .find(|row| ref_id(&row.r#ref) == ids::ACCOUNT_CLAUDE_MAX)
+        .expect("account source")
+}
+
+fn claude_status(daemon: &AkortDaemon) -> Option<AccountLifecycleStatus> {
+    daemon.read(|s| {
+        let account = s.get::<v1::Account>(ids::ACCOUNT_CLAUDE_MAX);
+        account_status(account.expect("account"))
+    })
+}
+
+/// Makes the account Active, whatever its source says.
+async fn activate_account(daemon: &AkortDaemon) {
+    let harness_id = daemon.read(|s| {
+        let account = s.get::<v1::Account>(ids::ACCOUNT_CLAUDE_MAX);
+        account.expect("account").harness_key.clone()
+    });
+    let request = v1::SetAccountStatusRequest {
+        idempotency_key: uuid::Uuid::now_v7().to_string(),
+        harness_id,
+        account_id: ids::ACCOUNT_CLAUDE_MAX.into(),
+        status: Some(AccountLifecycleStatus::AccountStatusActive as i32),
+        drain_policy: Some(v1::AccountDrainPolicy::AccountDrainKeepPins as i32),
+    };
+    let active = daemon.submit(&Actor::owner(), request).await;
+    let active = active.expect("activate");
+    assert_eq!(rejected_with(&active), None, "{active:?}");
+}
+
 /// Turns the account on or off the way Settings does.
 async fn switch_account(daemon: &AkortDaemon, enabled: bool) {
     let owner = Actor::owner();
-    let listed = daemon
-        .read_account_sources(&owner, v1::ListAccountSourcesRequest::default())
-        .await
-        .expect("list accounts");
-    let mut source = listed
-        .rows
-        .into_iter()
-        .find(|row| ref_id(&row.r#ref) == ids::ACCOUNT_CLAUDE_MAX)
-        .expect("account source");
+    let mut source = claude_source(daemon).await;
     assert_eq!(source.enabled, !enabled);
     source.enabled = enabled;
     let request = v1::UpdateAccountSourceRequest {
@@ -224,18 +253,76 @@ async fn switch_account(daemon: &AkortDaemon, enabled: bool) {
 
 #[tokio::test]
 async fn a_route_held_by_a_disabled_account_starts_once_when_the_account_is_turned_on() {
-    let (daemon, dir) = seeded_daemon("held-turned-on");
+    for active_before in [false, true] {
+        let (daemon, dir) = seeded_daemon("held-turned-on");
+        let agent = parked(&daemon, false).await;
+        open_question(&daemon, &agent).await;
+        decide(&daemon, &agent, true).await;
+        switch_account(&daemon, false).await;
+        answer(&daemon).await;
+        assert!(is_parked(&daemon, &agent));
+        assert_eq!(holds(&daemon, &agent).await.len(), 1);
+        if active_before {
+            activate_account(&daemon).await;
+            let active = Some(AccountLifecycleStatus::AccountStatusActive);
+            assert_eq!(claude_status(&daemon), active);
+            assert!(!claude_source(&daemon).await.enabled);
+            assert!(is_parked(&daemon, &agent), "its source is still off");
+        }
+        turn_end_hook(&daemon, &agent).await;
+        assert_eq!(send_outbox_count(&daemon, &agent).await, 0);
+
+        switch_account(&daemon, true).await;
+        assert_ran_once(&daemon, &agent).await;
+        close(daemon, &dir);
+    }
+}
+
+/// Leaves the account without its source row, which no command does.
+async fn drop_source(daemon: &AkortDaemon) {
+    let dropped = daemon
+        .host(|tx| {
+            crate::storage::commit_check::expect_silent_change(tx);
+            let guard =
+                "SELECT sql FROM sqlite_master WHERE name = 'account_sources_never_deleted'";
+            let guard: String = tx
+                .sql
+                .query_row(guard, [], |row| row.get(0))
+                .map_err(|_| issue(IssueCode::Unsupported))?;
+            let id = ids::ACCOUNT_CLAUDE_MAX;
+            tx.sql
+                .execute_batch(&format!(
+                    "DROP TRIGGER account_sources_never_deleted;
+                     DELETE FROM account_sources WHERE account_id = '{id}'; {guard};"
+                ))
+                .map_err(|_| issue(IssueCode::Unsupported))
+        })
+        .await;
+    dropped.expect("host").expect("drop the source");
+}
+
+#[tokio::test]
+async fn a_route_held_by_an_active_account_starts_once_when_its_first_source_is_added() {
+    let (daemon, dir) = seeded_daemon("held-first-source");
     let agent = parked(&daemon, false).await;
     open_question(&daemon, &agent).await;
     decide(&daemon, &agent, true).await;
-    switch_account(&daemon, false).await;
+    let source = claude_source(&daemon).await;
+    drop_source(&daemon).await;
+    let active = Some(AccountLifecycleStatus::AccountStatusActive);
+    assert_eq!(claude_status(&daemon), active);
     answer(&daemon).await;
     assert!(is_parked(&daemon, &agent));
-    assert_eq!(holds(&daemon, &agent).await.len(), 1);
     turn_end_hook(&daemon, &agent).await;
     assert_eq!(send_outbox_count(&daemon, &agent).await, 0);
 
-    switch_account(&daemon, true).await;
+    let request = v1::AddAccountSourceRequest {
+        meta: owner_meta(env_target(), 0),
+        source: Some(source),
+        ..Default::default()
+    };
+    let added = daemon.submit(&Actor::owner(), request).await.expect("add");
+    assert_eq!(rejected_with(&added), None, "{added:?}");
     assert_ran_once(&daemon, &agent).await;
     close(daemon, &dir);
 }

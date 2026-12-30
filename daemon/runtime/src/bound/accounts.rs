@@ -205,6 +205,7 @@ pub(crate) fn add_account_source(
         }));
     }
     ensure_flag_fits(tx, &account.account_id, &account.provider).map_err(rejection)?;
+    let before = AccountReach::read(tx, &account.account_id)?;
     let (sql, now_ms) = (tx.sql, tx.now.timestamp_millis());
     let mut created_home = false;
     let mut written = None;
@@ -240,10 +241,9 @@ pub(crate) fn add_account_source(
         }
     };
     tx.on_rollback(undo);
-    let before = AccountReach::read(tx, &row.account_id);
     sync_routable_account_in_tx(tx, &row);
     record_admission_reads(tx, &state_dir, &reads);
-    before.retry_if_opened(tx, &row.account_id);
+    before.retry_if_opened(tx, &row.account_id)?;
     Ok(Accepted::completed(row.generation, Some(source_ref(&row))))
 }
 
@@ -301,10 +301,11 @@ pub(crate) fn update_account_source(
     else {
         return Err(crate::error::invalid());
     };
+    let source = wire_source(request.source.as_ref()).map_err(rejection)?;
+    let wanted = new_account_from_wire(source, false).map_err(rejection)?;
+    let before = AccountReach::read(tx, &wanted.account_id)?;
     let (sql, now_ms) = (tx.sql, tx.now.timestamp_millis());
     let row = atomic(sql, || {
-        let source = wire_source(request.source.as_ref())?;
-        let wanted = new_account_from_wire(source, false)?;
         let current = load(sql, &wanted.account_id)?;
         if source.generation != current.generation {
             return Err(AccountError::MoveTokenMismatch("stale account generation"));
@@ -343,10 +344,9 @@ pub(crate) fn update_account_source(
         load(sql, &wanted.account_id)
     })
     .map_err(rejection)?;
-    let before = AccountReach::read(tx, &row.account_id);
     sync_routable_account_in_tx(tx, &row);
     record_admission_reads(tx, &state_dir, &reads);
-    before.retry_if_opened(tx, &row.account_id);
+    before.retry_if_opened(tx, &row.account_id)?;
     Ok(Accepted::completed(row.generation, Some(source_ref(&row))))
 }
 

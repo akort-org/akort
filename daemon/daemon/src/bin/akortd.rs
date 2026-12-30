@@ -1039,8 +1039,9 @@ fn route_endpoint_entry(raw: &str) -> Result<(String, AccountEndpoint), String> 
     let bad = |why: &str| format!("--route-endpoint: {why} (value not shown)");
     let (account, rest) = raw
         .split_once('=')
-        .filter(|(account, _)| !account.trim().is_empty())
         .ok_or_else(|| bad("expected <account_key>=<https-url>[;secret=env:NAME|file:/abs]"))?;
+    let account = akort_daemon_harness::routing::endpoints::flag_account_id(account)
+        .map_err(|why| bad(&format!("the account key is not usable: {why}")))?;
     let (url, secret) = match rest.split_once(';') {
         Some((url, secret)) => (url, Some(secret)),
         None => (rest, None),
@@ -1057,12 +1058,23 @@ fn route_endpoint_entry(raw: &str) -> Result<(String, AccountEndpoint), String> 
         })
         .transpose()?;
     Ok((
-        account.to_owned(),
+        account,
         AccountEndpoint {
             url: url.to_owned(),
             secret,
         },
     ))
+}
+
+fn add_route_endpoint(
+    routes: &mut BTreeMap<String, AccountEndpoint>,
+    raw: &str,
+) -> Result<(), String> {
+    let (account, endpoint) = route_endpoint_entry(raw)?;
+    match routes.insert(account.clone(), endpoint) {
+        Some(_) => Err(format!("--route-endpoint: {account:?} is given twice")),
+        None => Ok(()),
+    }
 }
 
 /// Resolves a relative `--state-dir` once against the cwd, lexically, so symlinks and Win32-trimmed names stay visible to the verifier.
@@ -1359,10 +1371,13 @@ fn parse(
                 adapter_bins.push(workspace_entry(&value("--adapter-bin")?, "--adapter-bin")?)
             }
             "--route-endpoint" => {
-                let (account, endpoint) = route_endpoint_entry(&value("--route-endpoint")?)?;
-                if route_endpoints.insert(account.clone(), endpoint).is_some() {
-                    return Err(format!("--route-endpoint: {account:?} is given twice"));
-                }
+                add_route_endpoint(&mut route_endpoints, &value("--route-endpoint")?)?;
+            }
+            other if other.starts_with("--route-endpoint") => {
+                let raw = other.strip_prefix("--route-endpoint=").ok_or(
+                    "--route-endpoint: expected a space or = after the flag (value not shown)",
+                )?;
+                add_route_endpoint(&mut route_endpoints, raw)?;
             }
             "--forge-token" => {
                 let (forge, secret) = forge_token_entry(&value("--forge-token")?)?;
@@ -3870,6 +3885,48 @@ mod tests {
             );
         }
         assert!(route_endpoint_entry("acct=http://[::1]:8080").is_ok());
+    }
+
+    #[test]
+    fn a_route_flag_never_echoes_a_pasted_url_in_either_form() {
+        let pasted = [
+            "https://owner:hunter2@gpu.example/v1?x=https://other.example/v1",
+            "owner:hunter2@gpu.example?x=https://other.example/v1",
+            "hunter2@gpu.example?x=https://other.example/v1",
+            "gpu.example=https://other.example/v1",
+            "acct=https://owner:hunter2@gpu.example/v1",
+            "acct=https://gpu.example/v1;secret=hunter2",
+            "=https://owner:hunter2@gpu.example/v1",
+            "https://owner:hunter2@gpu.example/v1",
+        ];
+        let refused = |raw: &[&str]| {
+            let flags = [&["--state-dir", S_DIR][..], raw].concat();
+            let error = parse(args(&flags), no_env).err().expect("refused");
+            assert!(error.starts_with("--route-endpoint"), "{error}");
+            for leaked in ["example", "owner", "hunter2"] {
+                assert!(!error.contains(leaked), "{error}");
+            }
+        };
+        for raw in pasted {
+            refused(&["--route-endpoint", raw]);
+            refused(&[&format!("--route-endpoint={raw}")]);
+            refused(&[&format!("--route-endpoints={raw}")]);
+            refused(&[&format!("--route-endpoint:{raw}")]);
+        }
+    }
+
+    #[test]
+    fn a_route_flag_with_an_equals_sign_parses_like_the_spaced_one() {
+        let joined = "--route-endpoint=acct=https://gpu.example/v1;secret=env:GPU_KEY";
+        let parsed = parse(args(&["--state-dir", S_DIR, joined]), no_env).unwrap();
+        let expected = AccountEndpoint {
+            url: "https://gpu.example/v1".into(),
+            secret: Some(SecretRef::Env("GPU_KEY".into())),
+        };
+        assert_eq!(parsed.route_endpoints["acct"], expected);
+        let twice = ["--route-endpoint", "acct=https://x", joined];
+        let twice = [&["--state-dir", S_DIR][..], &twice[..]].concat();
+        assert!(parse(args(&twice), no_env).is_err());
     }
 
     #[cfg(unix)]

@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use akort_accounts::account_slug::validate_account_slug;
 use akort_proto::v1;
 use rusqlite::params;
 
@@ -17,6 +18,11 @@ use crate::storage::Tx;
 fn sql_rejection(error: rusqlite::Error) -> Rejection {
     tracing::error!(%error, "route endpoint account source sync failed");
     issue(v1::IssueCode::Unsupported)
+}
+
+/// The account id of a `--route-endpoint` value: it is logged, so it must be a slug and never a piece of a pasted URL.
+pub fn flag_account_id(raw: &str) -> Result<String, &'static str> {
+    validate_account_slug(raw)
 }
 
 /// Refuses a flag for another provider's account; one that names no account only warns, never with its URL or secret.
