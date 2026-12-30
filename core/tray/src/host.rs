@@ -25,16 +25,6 @@ pub(crate) fn beside<T>(
     worker: impl FnOnce() -> T,
     tray: impl FnOnce(Session) + Send + 'static,
 ) -> T {
-    beside_within(STOP_TIMEOUT, port, worker, tray)
-}
-
-#[cfg(any(not(target_os = "macos"), test))]
-fn beside_within<T>(
-    stop_timeout: Duration,
-    port: TrayPort,
-    worker: impl FnOnce() -> T,
-    tray: impl FnOnce(Session) + Send + 'static,
-) -> T {
     let (session, stop) = Session::new(port);
     let state = session.state();
     let (running, finished) = mpsc::channel::<()>();
@@ -54,10 +44,10 @@ fn beside_within<T>(
     };
     let outcome = catch_unwind(AssertUnwindSafe(worker));
     drop(stop);
-    if tray_runs && finished.recv_timeout(stop_timeout) == Err(mpsc::RecvTimeoutError::Timeout) {
+    if tray_runs && finished.recv_timeout(STOP_TIMEOUT) == Err(mpsc::RecvTimeoutError::Timeout) {
         tracing::warn!(
             code = "tray_stop_timeout",
-            timeout = ?stop_timeout,
+            timeout = ?STOP_TIMEOUT,
             "the tray icon did not go away in time; leaving it behind"
         );
     } else {
@@ -242,8 +232,6 @@ mod tests {
         let tray = Box::new(move |_| {
             let _ = hold.recv_timeout(LIMIT);
         });
-        let host: Host =
-            |port, worker, tray| beside_within(Duration::from_millis(200), port, worker, tray);
-        assert_eq!(bounded(host, port, Box::new(|| 7), tray).unwrap(), 7);
+        assert_eq!(bounded(HOSTS[0], port, Box::new(|| 7), tray).unwrap(), 7);
     }
 }
