@@ -1221,6 +1221,7 @@ pub async fn boot_mesh_lanes(
     config: MeshLanesConfig,
 ) -> Result<MeshLanes, MeshBootError> {
     step("cgroup delegation", CgroupRoot::ensure().map(drop))?;
+    step("unowned run check", refuse_unowned_runs(daemon).await)?;
     let peer_lanes = config
         .peer_lanes
         .unwrap_or_else(|| super::peer_lane::PeerLanes::default_for(daemon));
@@ -1229,7 +1230,7 @@ pub async fn boot_mesh_lanes(
         super::peer_lane::install(daemon, peer_lanes),
     )?;
     let dispatcher = step("dispatcher install", install(daemon, config.dispatcher))?;
-    step(
+    let commands = step(
         "remote command reconcile",
         super::remote_command::boot_reconcile(daemon)
             .await
@@ -1242,13 +1243,15 @@ pub async fn boot_mesh_lanes(
     step("origin reconcile", boot_reconcile(daemon).await)?;
     // Keyed on ledger membership alone, so a reconcile that failed or was skipped never loses its cgroup.
     step("orphan git runs", reap_orphan_git_runs(daemon).await)?;
+    // Last, so one bad row never keeps the other lanes from being recovered.
+    step("remote command binding", commands.require_bound())?;
     dispatcher.start();
     Ok(MeshLanes { dispatcher })
 }
 
-/// Reaps every git run cgroup that no ledger row names, in any state.
-async fn reap_orphan_git_runs(daemon: &Arc<DaemonCore>) -> Result<(), DaemonError> {
-    let ledgered = daemon
+/// Every run cgroup a ledger row names, in any state.
+async fn ledgered_runs(daemon: &DaemonCore) -> Result<HashSet<PathBuf>, DaemonError> {
+    daemon
         .query_ledger(|sql| {
             let mut statement = sql.prepare(
                 "SELECT promotion_cgroup_path FROM remote_dispatches WHERE promotion_cgroup_path IS NOT NULL
@@ -1258,12 +1261,33 @@ async fn reap_orphan_git_runs(daemon: &Arc<DaemonCore>) -> Result<(), DaemonErro
             let paths = statement
                 .query_map([], |row| row.get::<_, String>(0))?
                 .map(|path| path.map(PathBuf::from))
-                .collect::<Result<std::collections::HashSet<_>, _>>()?;
+                .collect::<Result<HashSet<_>, _>>()?;
             Ok(paths)
         })
         .await
-        .map_err(|status| DaemonError::Invalid(status.message().to_owned()))?;
-    LaneLauncher::reap_orphan_git_runs(&ledgered)
+        .map_err(|status| DaemonError::Invalid(status.message().to_owned()))
+}
+
+/// A ledger reset on the same boot leaves earlier lane runs alive with no row to recover them: refuse, never kill.
+async fn refuse_unowned_runs(daemon: &DaemonCore) -> Result<(), DaemonError> {
+    let unowned = LaneLauncher::unowned_populated_runs(&ledgered_runs(daemon).await?)?;
+    if unowned.is_empty() {
+        return Ok(());
+    }
+    let names: Vec<_> = unowned
+        .iter()
+        .map(|path| path.display().to_string())
+        .collect();
+    Err(DaemonError::Containment(format!(
+        "these cgroups still run processes that no ledger row owns (was the state dir reset?): {}. \
+         End each one by writing 1 to its cgroup.kill, or reboot the host, then start akortd again",
+        names.join(", ")
+    )))
+}
+
+/// Reaps every git run cgroup that no ledger row names, in any state.
+async fn reap_orphan_git_runs(daemon: &DaemonCore) -> Result<(), DaemonError> {
+    LaneLauncher::reap_orphan_git_runs(&ledgered_runs(daemon).await?)
         .await
         .map(drop)
 }
@@ -4379,6 +4403,85 @@ mod tests {
             })
             .await
             .expect("dump")
+    }
+
+    /// Tests that boot lanes or strand a run share one runs root under plain `cargo test`.
+    static RUNS_ROOT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    #[tokio::test]
+    #[ignore = "needs exclusive delegated cgroup; run via the systemd-run runner"]
+    async fn boot_mesh_lanes_refuses_a_populated_run_no_row_owns_and_leaves_it_alive() {
+        let _serial = RUNS_ROOT.lock().await;
+        let runs = CgroupRoot::ensure().expect("delegation").runs.clone();
+        let fx = Fixture::new().await;
+        let run = runs.join(format!("run-cmd-{}", uuid::Uuid::now_v7().simple()));
+        std::fs::create_dir(&run).expect("cgroup");
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("600")
+            .spawn()
+            .expect("sleep");
+        std::fs::write(run.join("cgroup.procs"), child.id().to_string()).expect("join");
+
+        let refused = boot_mesh_lanes(&fx.daemon, MeshLanesConfig::production())
+            .await
+            .err();
+        let ready =
+            crate::peer_lane::lanes_ready(&fx.daemon) || origin_ready(fx.daemon.environment_id());
+        let alive = child.try_wait().expect("try_wait").is_none();
+        exec(
+            &fx,
+            format!(
+                "INSERT INTO remote_commands (command_id, mission_id, lane_id, peer_env_id, owner_epoch,
+                   dispatch_fence, lease_id, lease_fence, state, updated_cursor, dispatch_id, sandbox_cgroup_path)
+                 VALUES ('c-owned', '', 'l1', 'env-o', 1, 1, 'lease', 1, 'running', 0, 'd1', '{}')",
+                run.display()
+            ),
+        )
+        .await;
+        let owned = refuse_unowned_runs(&fx.daemon).await;
+        exec(&fx, "DELETE FROM remote_commands".into()).await;
+        child.kill().expect("kill");
+        child.wait().expect("wait");
+        let cgroup = crate::lane_process::RunCgroup::at(&run).expect("run");
+        cgroup.exited().await.expect("exited");
+        let empty = refuse_unowned_runs(&fx.daemon).await;
+        cgroup.remove().expect("rmdir");
+
+        let refused = refused.expect("refused").to_string();
+        for part in [run.to_str().expect("utf-8"), "cgroup.kill", "reboot"] {
+            assert!(refused.contains(part), "{part}: {refused}");
+        }
+        assert!(!ready, "nothing was reconciled");
+        assert!(alive, "the run is left running");
+        for (case, result) in [("owned", owned), ("empty", empty)] {
+            let named = result
+                .err()
+                .is_some_and(|error| error.to_string().contains(run.to_str().expect("utf-8")));
+            assert!(!named, "an {case} run is accepted");
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "needs exclusive delegated cgroup; run via the systemd-run runner"]
+    async fn boot_mesh_lanes_reconciles_everything_before_refusing_a_command_without_a_dispatch() {
+        let _serial = RUNS_ROOT.lock().await;
+        let fx = Fixture::new().await;
+        exec(
+            &fx,
+            "INSERT INTO remote_commands (command_id, mission_id, lane_id, peer_env_id, owner_epoch,
+               dispatch_fence, lease_id, lease_fence, state, updated_cursor)
+             VALUES ('c-unbound', '', 'l1', 'env-o', 1, 1, 'lease', 1, 'exited', 0)"
+                .into(),
+        )
+        .await;
+        let refused = boot_mesh_lanes(&fx.daemon, MeshLanesConfig::production())
+            .await
+            .err()
+            .expect("refused");
+        assert_eq!(refused.step, "remote command binding");
+        assert!(refused.to_string().contains("c-unbound"), "{refused}");
+        assert!(crate::peer_lane::lanes_ready(&fx.daemon));
+        assert!(origin_ready(fx.daemon.environment_id()));
     }
 
     /// Installed and reconciled (ready) but with no worker running yet.

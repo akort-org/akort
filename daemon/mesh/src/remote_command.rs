@@ -675,15 +675,16 @@ fn launch_claimed(
 pub(crate) struct CommandLedger {
     daemon: Arc<DaemonCore>,
     command_id: String,
-    dispatch_id: String,
+    /// `None` only at boot, for a row without a dispatch: it can record an exit but never open a gate.
+    dispatch_id: Option<String>,
 }
 
 impl CommandLedger {
-    fn new(daemon: &Arc<DaemonCore>, command_id: &str, dispatch_id: &str) -> Self {
+    fn new(daemon: &Arc<DaemonCore>, command_id: &str, dispatch_id: Option<&str>) -> Self {
         Self {
             daemon: daemon.clone(),
             command_id: command_id.to_owned(),
-            dispatch_id: dispatch_id.to_owned(),
+            dispatch_id: dispatch_id.map(str::to_owned),
         }
     }
 
@@ -741,7 +742,8 @@ impl CommandLedger {
     fn closed(&self) -> DaemonError {
         DaemonError::Containment(format!(
             "command {} is no longer admitted: lane {} left running at its fence and slot",
-            self.command_id, self.dispatch_id
+            self.command_id,
+            self.dispatch_id.as_deref().unwrap_or("<none>")
         ))
     }
 }
@@ -762,7 +764,8 @@ impl ProcLedger for CommandLedger {
         running: &'a ProcIdentity,
     ) -> Io<'a, Result<GatePermit, DaemonError>> {
         Box::pin(async move {
-            let gate = peer_lane::dispatch_gate(&self.daemon, &self.dispatch_id)
+            let dispatch_id = self.dispatch_id.as_deref().ok_or_else(|| self.closed())?;
+            let gate = peer_lane::dispatch_gate(&self.daemon, dispatch_id)
                 .map_err(|status| DaemonError::Containment(status.message().to_owned()))?;
             let guard = gate.lock_owned().await;
             let lease = self.persist(running).await?.ok_or_else(|| self.closed())?;
@@ -868,7 +871,7 @@ pub(crate) async fn run_attached(
     request: v1::RunRemoteCommandRequest,
 ) -> Result<(), Status> {
     let command_id = request.command_id.clone();
-    let ledger = CommandLedger::new(daemon, &command_id, &request.dispatch_id);
+    let ledger = CommandLedger::new(daemon, &command_id, Some(&request.dispatch_id));
     let mut argv = request.argv.into_iter().map(std::ffi::OsString::from);
     let program = argv.next().unwrap_or_default();
     let spawn = lane_process::contained(
@@ -918,16 +921,16 @@ pub(crate) async fn run_attached(
 /// SQL: a recorded command run with no exit proof (`remote_commands_unproven_idx`, G4).
 const UNPROVEN: &str = "sandbox_cgroup_path IS NOT NULL AND sandbox_exited_at_ms IS NULL";
 
-/// Every recorded command run bound to a dispatch whose exit is not yet proven; [`unbound`] lists the rest.
+/// A recorded command run whose exit is not yet proven; its dispatch is `None` only for a row [`unbound`] lists.
 fn unproven(
     sql: &Connection,
     dispatch_id: Option<&str>,
-) -> rusqlite::Result<Vec<(String, String, ProcIdentity)>> {
+) -> rusqlite::Result<Vec<(String, Option<String>, ProcIdentity)>> {
     let mut statement = sql.prepare(&format!(
         "SELECT command_id, dispatch_id, sandbox_cgroup_path, sandbox_shim_pid,
            sandbox_start_identity, COALESCE(sandbox_boot_id, ''), sandbox_proc_state
          FROM remote_commands
-         WHERE {UNPROVEN} AND dispatch_id IS NOT NULL AND (?1 IS NULL OR dispatch_id = ?1)
+         WHERE {UNPROVEN} AND (?1 IS NULL OR dispatch_id = ?1)
          ORDER BY command_id"
     ))?;
     statement
@@ -952,11 +955,11 @@ fn unproven(
         .collect()
 }
 
-/// Unproven runs that name no dispatch: no lane can own or quarantine them.
+/// Every command that names no dispatch, in any state: no lane can own or quarantine it.
 fn unbound(sql: &Connection) -> rusqlite::Result<Vec<String>> {
-    sql.prepare(&format!(
-        "SELECT command_id FROM remote_commands WHERE {UNPROVEN} AND dispatch_id IS NULL ORDER BY command_id"
-    ))?
+    sql.prepare(
+        "SELECT command_id FROM remote_commands WHERE dispatch_id IS NULL ORDER BY command_id",
+    )?
     .query_map([], |row| row.get(0))?
     .collect()
 }
@@ -1059,7 +1062,7 @@ pub async fn drain_attached(
         .await
         .map_err(into_daemon)?;
     for (command_id, dispatch_id, mut identity) in leftovers {
-        let ledger = CommandLedger::new(daemon, &command_id, &dispatch_id);
+        let ledger = CommandLedger::new(daemon, &command_id, dispatch_id.as_deref());
         launcher.recover(&ledger, &mut identity, true).await?;
     }
     reap_proven(daemon, dispatch_id).await?;
@@ -1111,43 +1114,54 @@ pub struct CommandReconcile {
     pub uncertain: usize,
     /// Dispatches with a run whose recovery failed; each stays marked ([`has_unproven`]) for the next boot.
     pub unproven: Vec<String>,
+    /// Commands whose row names no dispatch, in any state.
+    pub unbound: Vec<String>,
+}
+
+impl CommandReconcile {
+    /// The error that refuses mesh lanes while a command names no dispatch.
+    pub fn require_bound(&self) -> Result<(), DaemonError> {
+        if self.unbound.is_empty() {
+            return Ok(());
+        }
+        Err(DaemonError::Invalid(format!(
+            "remote commands name no dispatch: {}",
+            self.unbound.join(", ")
+        )))
+    }
 }
 
 /// Boot, before lane recovery: kill and prove every recorded run, then mark unfinished rows
 /// `exec_uncertain`. A failed proof quarantines only its lane: the row keeps `sandbox_exited_at_ms` NULL.
-/// A run with no `dispatch_id` fails the boot, after every other row was recovered.
+/// A row without a dispatch is proven the same way and reported in `unbound`.
 pub async fn boot_reconcile(daemon: &Arc<DaemonCore>) -> Result<CommandReconcile, Status> {
     let runs = daemon.query_ledger(|sql| Ok(unproven(sql, None)?)).await?;
     if !runs.is_empty() {
         let launcher = LaneLauncher::new(daemon.mesh()).map_err(Status::from)?;
         for (command_id, dispatch_id, mut identity) in runs {
-            let ledger = CommandLedger::new(daemon, &command_id, &dispatch_id);
+            let ledger = CommandLedger::new(daemon, &command_id, dispatch_id.as_deref());
             if let Err(error) = launcher.recover(&ledger, &mut identity, true).await {
-                tracing::error!(%command_id, %dispatch_id, %error, "remote command exit unproven at boot; lane quarantined");
+                tracing::error!(%command_id, ?dispatch_id, %error, "remote command exit unproven at boot; lane quarantined");
             }
         }
     }
-    let (report, unbound) = write(daemon, |sql, _| {
+    let report = write(daemon, |sql, _| {
         let uncertain = recover_uncertain(sql)?;
         let mut lanes: Vec<String> = unproven(sql, None)?
             .into_iter()
-            .map(|(_, dispatch_id, _)| dispatch_id)
+            .filter_map(|(_, dispatch_id, _)| dispatch_id)
             .collect();
         lanes.sort();
         lanes.dedup();
-        let report = CommandReconcile {
+        Ok(CommandReconcile {
             uncertain,
             unproven: lanes,
-        };
-        Ok((report, unbound(sql)?))
+            unbound: unbound(sql)?,
+        })
     })
     .await?;
-    if !unbound.is_empty() {
-        tracing::error!(commands = ?unbound, "unproven remote commands name no dispatch");
-        return Err(Status::data_loss(format!(
-            "unproven remote commands name no dispatch: {}",
-            unbound.join(", ")
-        )));
+    if !report.unbound.is_empty() {
+        tracing::error!(commands = ?report.unbound, "remote commands name no dispatch");
     }
     Ok(report)
 }
@@ -1218,8 +1232,8 @@ mod tests {
                     tx.sql()
                         .execute(
                             "INSERT INTO remote_commands (command_id, mission_id, lane_id, peer_env_id, owner_epoch,
-                               dispatch_fence, lease_id, lease_fence, state, updated_cursor, sandbox_exited_at_ms)
-                             VALUES (?1, '', 'l1', 'env-a', 1, 3, 'x', 1, ?2, 0, CASE WHEN ?2 = 'exited' THEN 1 END)",
+                               dispatch_fence, lease_id, lease_fence, state, updated_cursor, dispatch_id, sandbox_exited_at_ms)
+                             VALUES (?1, '', 'l1', 'env-a', 1, 3, 'x', 1, ?2, 0, 'd1', CASE WHEN ?2 = 'exited' THEN 1 END)",
                             params![id, state],
                         )
                         .map_err(|_| issue(IssueCode::InvalidArgument))?;
@@ -1233,7 +1247,7 @@ mod tests {
             boot_reconcile(&fx.daemon).await.expect("reconcile"),
             CommandReconcile {
                 uncertain: 2,
-                unproven: Vec::new()
+                ..Default::default()
             }
         );
         let states: Vec<String> = fx
@@ -1257,28 +1271,29 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_run_without_a_dispatch_fails_the_boot_after_the_other_rows_recovered() {
+    async fn a_command_without_a_dispatch_or_cgroup_is_refused_after_the_other_rows_recovered() {
         let fx = fixture().await;
         fx.daemon
             .host(|tx| {
                 tx.sql()
                     .execute_batch(
                         "INSERT INTO remote_commands (command_id, mission_id, lane_id, peer_env_id, owner_epoch,
-                           dispatch_fence, lease_id, lease_fence, state, updated_cursor, dispatch_id, sandbox_cgroup_path)
-                         VALUES ('c-unbound', '', 'l1', 'env-a', 1, 3, 'x', 1, 'exited', 0, NULL, '/x'),
-                                ('c-bound', '', 'l1', 'env-a', 1, 3, 'x', 1, 'running', 0, 'd1', NULL);",
+                           dispatch_fence, lease_id, lease_fence, state, updated_cursor, dispatch_id)
+                         VALUES ('c-unbound', '', 'l1', 'env-a', 1, 3, 'x', 1, 'exited', 0, NULL),
+                                ('c-bound', '', 'l1', 'env-a', 1, 3, 'x', 1, 'running', 0, 'd1');",
                     )
                     .map_err(|_| issue(IssueCode::InvalidArgument))
             })
             .await
             .expect("host")
             .expect("seed");
-        let refused = boot_reconcile(&fx.daemon)
-            .await
-            .expect_err("a run no lane owns is an error");
-        assert_eq!(refused.code(), tonic::Code::DataLoss);
-        assert!(refused.message().contains("c-unbound"), "{refused:?}");
-        assert!(!refused.message().contains("c-bound"), "{refused:?}");
+        let report = boot_reconcile(&fx.daemon).await.expect("reconcile");
+        assert_eq!(report.unbound, ["c-unbound"]);
+        let refused = report
+            .require_bound()
+            .expect_err("a command no lane owns is refused")
+            .to_string();
+        assert!(refused.ends_with("dispatch: c-unbound"), "{refused}");
         assert_eq!(
             state(&fx, "c-bound").await.as_deref(),
             Some(STATE_EXEC_UNCERTAIN),
@@ -1568,6 +1583,99 @@ mod tests {
                 .await
                 .expect("marker");
             assert!(!marked, "the proof clears the lane");
+        }
+
+        /// A process parked in a fresh cgroup; killed and removed on drop.
+        struct Parked {
+            path: PathBuf,
+            child: std::process::Child,
+        }
+
+        impl Parked {
+            fn new(path: PathBuf) -> Self {
+                std::fs::create_dir_all(&path).expect("cgroup");
+                let child = std::process::Command::new("/bin/sleep")
+                    .arg("600")
+                    .spawn()
+                    .expect("sleep");
+                std::fs::write(path.join("cgroup.procs"), child.id().to_string()).expect("join");
+                Self { path, child }
+            }
+
+            fn alive(&mut self) -> bool {
+                self.child.try_wait().expect("try_wait").is_none()
+            }
+        }
+
+        impl Drop for Parked {
+            fn drop(&mut self) {
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+                let _ = std::fs::remove_dir(&self.path);
+            }
+        }
+
+        #[tokio::test]
+        #[ignore = "needs exclusive delegated cgroup; run via the systemd-run runner (see lane_process.rs)"]
+        async fn boot_kills_and_proves_a_run_without_a_dispatch_like_any_other() {
+            let fx = fixture().await;
+            let root = lane_process::CgroupRoot::ensure().expect("delegated cgroup v2");
+            let id = uuid::Uuid::now_v7().simple().to_string();
+            let run = |name: &str| root.runs.join(format!("run-cmd-{name}-{id}"));
+            let mut bound = Parked::new(run("bound"));
+            let mut unbound = Parked::new(run("unbound"));
+            let mut foreign = Parked::new(root.root.join(format!("run-foreign-{id}")));
+            let rows = [
+                ("c-bound", Some("d1"), &bound),
+                ("c-foreign", None, &foreign),
+                ("c-unbound", None, &unbound),
+            ]
+            .map(|(id, dispatch, parked)| {
+                (id, dispatch, parked.path.to_string_lossy().into_owned())
+            });
+            fx.daemon
+                .host(move |tx| {
+                    for (id, dispatch, path) in &rows {
+                        tx.sql()
+                            .execute(
+                                "INSERT INTO remote_commands (command_id, mission_id, lane_id, peer_env_id, owner_epoch,
+                                   dispatch_fence, lease_id, lease_fence, state, updated_cursor, dispatch_id,
+                                   sandbox_cgroup_path, sandbox_boot_id, sandbox_proc_state)
+                                 VALUES (?1, '', 'l1', ?2, 1, 3, 'lease-d1', 1, 'running', 0, ?3, ?4,
+                                   'fake-boot-0', 'running')",
+                                params![id, ORIGIN, dispatch, path],
+                            )
+                            .map_err(|_| issue(IssueCode::InvalidArgument))?;
+                    }
+                    Ok(())
+                })
+                .await
+                .expect("host")
+                .expect("live rows");
+
+            let report = boot_reconcile(&fx.daemon).await.expect("reconcile");
+            assert_eq!(report.unbound, ["c-foreign", "c-unbound"]);
+            assert!(report.unproven.is_empty(), "{report:?}");
+            for (id, parked) in [("c-bound", &mut bound), ("c-unbound", &mut unbound)] {
+                assert!(!parked.alive(), "{id} was killed");
+                assert!(!parked.path.exists(), "{id} left its cgroup");
+                let (state, exited_at) = exit_record(&fx, id).await;
+                assert_eq!(state, STATE_EXEC_UNCERTAIN, "{id}");
+                assert!(exited_at.is_some(), "{id} has its exit proof");
+            }
+            assert!(
+                foreign.alive(),
+                "a cgroup outside the runs root is never signalled"
+            );
+            assert_eq!(
+                exit_record(&fx, "c-foreign").await,
+                (STATE_EXEC_UNCERTAIN.to_owned(), None)
+            );
+            let refused = report.require_bound().expect_err("refused").to_string();
+            assert!(
+                refused.ends_with("dispatch: c-foreign, c-unbound"),
+                "{refused}"
+            );
         }
 
         #[tokio::test]

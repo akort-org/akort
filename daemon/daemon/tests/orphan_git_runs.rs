@@ -42,6 +42,9 @@ fn occupied(path: &Path) -> Occupant {
     Occupant(child)
 }
 
+/// Boots refuse a populated run without a row, so under plain `cargo test` these tests must not overlap.
+static RUNS_ROOT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 fn run(name: &str) -> PathBuf {
     let id = uuid::Uuid::now_v7().simple();
     CgroupRoot::ensure()
@@ -52,14 +55,15 @@ fn run(name: &str) -> PathBuf {
 
 #[tokio::test]
 #[ignore = "needs exclusive delegated cgroup; run via the systemd-run runner in tests/bundle_security_containment.rs"]
-async fn a_boot_after_cutover_reaps_unledgered_git_runs_and_nothing_else() {
+async fn a_boot_reaps_unledgered_git_runs_and_nothing_else() {
+    let _serial = RUNS_ROOT.lock().await;
     let mut gate = Gate::new("true").await;
     let live_git = run("git-");
     let mut live_child = occupied(&live_git);
     let empty_git = run("git-claim-");
     std::fs::create_dir(&empty_git).expect("cgroup");
     let control = run("ctl-");
-    let control_child = occupied(&control);
+    std::fs::create_dir(&control).expect("cgroup");
 
     gate.restart_peer().await;
 
@@ -68,13 +72,13 @@ async fn a_boot_after_cutover_reaps_unledgered_git_runs_and_nothing_else() {
     let status = live_child.0.try_wait().expect("try_wait");
     assert_eq!(status.and_then(|s| s.signal()), Some(9), "{status:?}");
     assert!(control.exists(), "boot reaped a run that is not git");
-    drop(control_child);
     std::fs::remove_dir(&control).expect("rmdir control");
 }
 
 #[tokio::test]
 #[ignore = "needs exclusive delegated cgroup; run via the systemd-run runner in tests/bundle_security_containment.rs"]
 async fn a_ledgered_promotion_cgroup_survives_a_boot_whose_recovery_failed() {
+    let _serial = RUNS_ROOT.lock().await;
     let mut gate = Gate::new(&commit_script("new.txt")).await;
     gate.a
         .daemon
@@ -140,6 +144,7 @@ async fn a_ledgered_promotion_cgroup_survives_a_boot_whose_recovery_failed() {
 /// F162: a same-process boot sweep reaps a cancelled unledgered git cgroup; skips (asserted) without delegated cgroup v2.
 #[tokio::test]
 async fn a_same_process_boot_reaps_a_cancelled_unledgered_git_cgroup_it_created() {
+    let _serial = RUNS_ROOT.lock().await;
     let root = match CgroupRoot::ensure() {
         Ok(root) => root,
         Err(error) => {

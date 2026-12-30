@@ -917,9 +917,36 @@ impl LaneLauncher {
         ledgered: &std::collections::HashSet<PathBuf>,
     ) -> Result<usize, DaemonError> {
         reap_runs(|path, name| {
-            name.starts_with("run-git-") && !ledgered.contains(path) && !live_runs().contains(path)
+            is_git_run(name) && !ledgered.contains(path) && !live_runs().contains(path)
         })
         .await
+    }
+
+    /// Boot only: each populated run of an earlier instance that no ledger row names in any state, left untouched.
+    /// Git runs are excluded: [`Self::reap_orphan_git_runs`] reaps those.
+    pub fn unowned_populated_runs(
+        ledgered: &std::collections::HashSet<PathBuf>,
+    ) -> Result<Vec<PathBuf>, DaemonError> {
+        let mut unowned = Vec::new();
+        for entry in std::fs::read_dir(&CgroupRoot::get()?.runs)? {
+            let path = entry?.path();
+            let lane_run = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("run-") && !is_git_run(name));
+            if !lane_run || ledgered.contains(&path) || live_runs().contains(&path) {
+                continue;
+            }
+            let cgroup = RunCgroup { path };
+            match cgroup.populated() {
+                Ok(true) => unowned.push(cgroup.path),
+                Ok(false) => {}
+                Err(_) if !cgroup.exists() => {}
+                Err(error) => return Err(error),
+            }
+        }
+        unowned.sort();
+        Ok(unowned)
     }
 }
 
@@ -947,6 +974,10 @@ async fn reap_runs(select: impl Fn(&Path, &str) -> bool) -> Result<usize, Daemon
         reaped += 1;
     }
     Ok(reaped)
+}
+
+fn is_git_run(name: &str) -> bool {
+    name.starts_with("run-git-")
 }
 
 fn git_run_prefix(prefix: &str) -> String {
@@ -1955,6 +1986,38 @@ mod tests {
         foreign.exited().await.expect("exited");
         foreign.remove().expect("rmdir");
         std::fs::remove_dir(&unprefixed).expect("rmdir");
+    }
+
+    #[tokio::test]
+    #[ignore = "needs exclusive delegated cgroup; run via the systemd-run runner in tests/bundle_security_containment.rs"]
+    async fn unowned_populated_runs_names_only_populated_lane_runs_without_a_row() {
+        let runs = &CgroupRoot::ensure().expect("delegated cgroup v2").runs;
+        let cgroup = |id: String| runs.join(format!("run-{id}"));
+        let (unowned, owned) = (cgroup(run_id()), cgroup(run_id()));
+        let (git, empty) = (cgroup(git_run_id(None)), cgroup(run_id()));
+        let mut children = [&unowned, &owned, &git].map(|path| occupied(path));
+        std::fs::create_dir(&empty).expect("empty");
+
+        let ledgered = std::collections::HashSet::from([owned.clone()]);
+        let found = LaneLauncher::unowned_populated_runs(&ledgered).expect("scan");
+        let alive = children
+            .iter_mut()
+            .all(|child| child.try_wait().expect("try_wait").is_none());
+        for child in &mut children {
+            child.kill().expect("kill");
+            child.wait().expect("wait");
+        }
+        assert!(alive, "the scan kills nothing");
+        assert!(empty.exists(), "the scan removes nothing");
+        assert!(found.contains(&unowned), "{found:?}");
+        for accepted in [&owned, &git, &empty] {
+            assert!(!found.contains(accepted), "{accepted:?} in {found:?}");
+        }
+        for path in [unowned, owned, git, empty] {
+            let cgroup = RunCgroup { path };
+            cgroup.exited().await.expect("exited");
+            cgroup.remove().expect("rmdir");
+        }
     }
 
     #[tokio::test]
