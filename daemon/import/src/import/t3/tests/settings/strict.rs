@@ -152,8 +152,8 @@ fn a_repeated_key_counts_even_when_one_value_is_null() {
 #[test]
 fn runner_options_with_a_sensitive_looking_name_are_known() {
     let read = read(&json!({"mcpServers": {
-        "py": stdio("python3", &["-E", "server.py"]),
         "dn": stdio("deno", &["run", "--allow-env", "npm:@acme/mcp"]),
+        "py": stdio("python3", &["-E", "server.py"]),
     }}));
     assert_eq!(read.paths(), ["mcp:dn", "mcp:py"]);
     for args in [

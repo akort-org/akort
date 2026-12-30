@@ -1,5 +1,5 @@
 use akort_daemon::storage::DATABASE_FILE;
-use akort_daemon::v1;
+use akort_daemon::{AkortDaemon, v1};
 use rusqlite::types::Value;
 use rusqlite::{Connection, params};
 
@@ -21,7 +21,7 @@ pub(crate) fn db(dir: &TestDir) -> Connection {
 
 pub(crate) fn fresh_db(name: &str) -> (TestDir, Connection) {
     let dir = TestDir::new(name);
-    shutdown(open_plain(&dir, ENV, clock()));
+    shutdown(AkortDaemon::open(plain_config(&dir, ENV, clock())).expect("open daemon"));
     let conn = db(&dir);
     conn.pragma_update(None, "foreign_keys", "ON")
         .expect("foreign_keys as the daemon runs");

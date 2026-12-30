@@ -699,7 +699,7 @@ mod tests {
             uuid::Uuid::now_v7()
         ));
         std::fs::create_dir_all(&dir).expect("temp dir");
-        let daemon = AkortDaemon::open(
+        let daemon = crate::daemon::test_support::template::open(
             crate::daemon::DaemonConfig::new(&dir)
                 .with_clock(std::sync::Arc::new(crate::clock::ManualClock::new(
                     crate::fixture::at(10, 50),

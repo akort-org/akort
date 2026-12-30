@@ -10,6 +10,7 @@ use akort_daemon::clock::ManualClock;
 use akort_daemon::fixture::{at, ids};
 use akort_daemon::v1;
 use akort_daemon::{Actor, AkortDaemon, DaemonConfig};
+use akort_daemon_runtime::daemon::test_support::template;
 
 /// `tools/list` size per role, in `CanonicalRole::ALL` order.
 pub const ROLE_TOOL_COUNTS: [usize; 11] = [23, 22, 27, 11, 11, 11, 8, 12, 9, 11, 7];
@@ -56,24 +57,28 @@ pub fn clock() -> Arc<ManualClock> {
     Arc::new(ManualClock::new(at(10, 50)))
 }
 
-pub fn open_seeded(dir: &TestDir, clock: Arc<ManualClock>) -> Arc<AkortDaemon> {
-    AkortDaemon::open(
-        DaemonConfig::new(dir.path())
-            .with_clock(clock)
-            .with_account_providers(akort_daemon::harness::providers::account_port())
-            .with_atlas_seed(),
-    )
-    .expect("open seeded daemon")
+pub fn seeded_config(dir: &TestDir, clock: Arc<ManualClock>) -> DaemonConfig {
+    DaemonConfig::new(dir.path())
+        .with_clock(clock)
+        .with_account_providers(akort_daemon::harness::providers::account_port())
+        .with_atlas_seed()
 }
 
+pub fn plain_config(dir: &TestDir, env: &str, clock: Arc<ManualClock>) -> DaemonConfig {
+    DaemonConfig::new(dir.path())
+        .with_environment(env, env)
+        .with_account_providers(akort_daemon::harness::providers::account_port())
+        .with_clock(clock)
+}
+
+/// On a template; a test of migration, seeding or recovery passes [`seeded_config`] to [`AkortDaemon::open`].
+pub fn open_seeded(dir: &TestDir, clock: Arc<ManualClock>) -> Arc<AkortDaemon> {
+    template::open(seeded_config(dir, clock)).expect("open seeded daemon")
+}
+
+/// On a template; a test of migration, seeding or recovery passes [`plain_config`] to [`AkortDaemon::open`].
 pub fn open_plain(dir: &TestDir, env: &str, clock: Arc<ManualClock>) -> Arc<AkortDaemon> {
-    AkortDaemon::open(
-        DaemonConfig::new(dir.path())
-            .with_environment(env, env)
-            .with_account_providers(akort_daemon::harness::providers::account_port())
-            .with_clock(clock),
-    )
-    .expect("open daemon")
+    template::open(plain_config(dir, env, clock)).expect("open daemon")
 }
 
 /// Every transcript row of every agent's thread.

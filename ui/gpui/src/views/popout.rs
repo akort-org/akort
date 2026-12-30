@@ -477,6 +477,7 @@ mod tests {
         PrSubTab, bootstrap_store, open_inline_interest_pair, open_thread_interest_pair,
         thread_interests_live,
     };
+    use akort_ui_session::test_support::{interests_live, shadow_session, wait_until};
 
     #[test]
     fn escape_dismisses_only_popout_local_layers_in_order() {
@@ -644,29 +645,14 @@ mod tests {
     fn detached_tree_popout_supports_context_menu_overlay_and_keyboard_navigation(
         cx: &mut gpui::TestAppContext,
     ) {
-        use std::sync::Arc;
-
         use akort_client::shadow::atlas::AGENT_PR_WATCH;
         use gpui::{Modifiers, MouseButton, VisualContext as _, point, size};
 
         use akort_ui_kit::perf::layout_tree;
         use akort_ui_work::tree::{build_topology, effective_camera, metrics_for_layout};
 
-        let rt = Arc::new(tokio::runtime::Runtime::new().expect("tokio runtime"));
-        let (store, shadow, mission_id) = rt.block_on(async {
-            let connected = connect(BackendMode::Shadow).await.expect("shadow connects");
-            let scope = DeviceScope {
-                environment_id: ENV_LOCAL.to_owned(),
-                principal_id: "owner-test".to_owned(),
-                device_id: "desktop-local".to_owned(),
-            };
-            let store = AkortStore::new(connected.client.clone(), scope);
-            let mission_id = bootstrap_store(&store).await.expect("store bootstraps");
-            (store, connected.shadow, mission_id)
-        });
-        let session = cx.new(|cx| {
-            DesktopSession::new(rt, store, shadow, "shadow", mission_id.clone(), false, cx)
-        });
+        let (rt, _, session) = shadow_session(cx);
+        let mission_id = session.read_with(cx, |s, _| s.active_mission_id.clone());
         let key = WindowKey::tree(mission_id);
         let (popout, vcx) =
             cx.add_window_view(|window, cx| PopoutView::new(session.clone(), key, window, cx));
@@ -719,6 +705,20 @@ mod tests {
             assert_eq!(s.context_menu.as_ref().map(|m| m.selected_index), Some(0));
         });
 
+        let focused = vcx.update(|window, cx| window.focused(cx));
+        assert!(!session.read_with(&vcx, |s, _| interests_live(s)));
+        wait_until(&mut vcx, &rt, &session, interests_live);
+        assert!(vcx.update(|window, cx| window.focused(cx)) == focused);
+        session.read_with(&vcx, |s, _| {
+            let menu = s
+                .context_menu
+                .as_ref()
+                .expect("loading keeps the menu open");
+            assert_eq!(menu.agent_id, AGENT_PR_WATCH);
+            assert_eq!(menu.window_id, Some(popout_win_id));
+            assert_eq!(menu.selected_index, 0);
+        });
+
         // Up wraps 0 -> 9, Down wraps 9 -> 0, and Escape dismisses the menu cleanly.
         vcx.simulate_keystrokes("up");
         assert_eq!(
@@ -755,8 +755,6 @@ mod tests {
     fn popout_never_renders_or_dismisses_main_or_sibling_window_overlays(
         cx: &mut gpui::TestAppContext,
     ) {
-        use std::sync::Arc;
-
         use akort_client::shadow::atlas::AGENT_PR_WATCH;
         use gpui::{Modifiers, MouseButton, VisualContext as _, point, size};
 
@@ -765,22 +763,9 @@ mod tests {
         use akort_ui_kit::shortcuts::register_keybindings;
         use akort_ui_work::tree::{build_topology, effective_camera, metrics_for_layout};
 
-        let rt = Arc::new(tokio::runtime::Runtime::new().expect("tokio runtime"));
-        let (store, shadow, mission_id) = rt.block_on(async {
-            let connected = connect(BackendMode::Shadow).await.expect("shadow connects");
-            let scope = DeviceScope {
-                environment_id: ENV_LOCAL.to_owned(),
-                principal_id: "owner-test".to_owned(),
-                device_id: "desktop-local".to_owned(),
-            };
-            let store = AkortStore::new(connected.client.clone(), scope);
-            let mission_id = bootstrap_store(&store).await.expect("store bootstraps");
-            (store, connected.shadow, mission_id)
-        });
         cx.update(register_keybindings);
-        let session = cx.new(|cx| {
-            DesktopSession::new(rt, store, shadow, "shadow", mission_id.clone(), false, cx)
-        });
+        let (rt, _, session) = shadow_session(cx);
+        let mission_id = session.read_with(cx, |s, _| s.active_mission_id.clone());
 
         let (_root, main_vcx) =
             cx.add_window_view(|window, cx| RootView::new(session.clone(), window, cx));
@@ -856,6 +841,30 @@ mod tests {
                 local.tree.selected_agent_id = Some(AGENT_MAP_VIEW.to_owned());
             });
         popout_a_vcx.run_until_parked();
+
+        let mut focused = || {
+            [&mut main_vcx, &mut popout_a_vcx, &mut popout_b_vcx]
+                .map(|vcx| vcx.update(|window, cx| window.focused(cx)))
+        };
+        let focused_before = focused();
+        assert!(!session.read_with(cx, |s, _| s.projects_loaded || interests_live(s)));
+        wait_until(cx, &rt, &session, |s| {
+            s.projects_loaded && interests_live(s)
+        });
+        assert!(focused() == focused_before, "loading moves no focus");
+        session.read_with(cx, |s, _| {
+            assert!(s.command_palette_open && s.route_picker_open);
+            let menu = s
+                .context_menu
+                .as_ref()
+                .expect("loading keeps the menu open");
+            assert_eq!(menu.window_id, Some(main_win_id));
+            assert_eq!(menu.selected_index, 0);
+        });
+        let local_sel = popout_a.read_with(cx, |view, cx| {
+            view.local_state().read(cx).tree.selected_agent_id.clone()
+        });
+        assert_eq!(local_sel.as_deref(), Some(AGENT_MAP_VIEW));
 
         popout_a_vcx.simulate_keystrokes("down");
         popout_a_vcx.simulate_keystrokes("escape");
@@ -937,25 +946,10 @@ mod tests {
 
     #[gpui::test]
     fn return_to_main_same_mission_preserves_camera_and_selection(cx: &mut gpui::TestAppContext) {
-        use std::sync::Arc;
-
         use akort_client::shadow::atlas::AGENT_MAP_VIEW;
 
-        let rt = Arc::new(tokio::runtime::Runtime::new().expect("tokio runtime"));
-        let (store, shadow, mission_id) = rt.block_on(async {
-            let connected = connect(BackendMode::Shadow).await.expect("shadow connects");
-            let scope = DeviceScope {
-                environment_id: ENV_LOCAL.to_owned(),
-                principal_id: "owner-test".to_owned(),
-                device_id: "desktop-local".to_owned(),
-            };
-            let store = AkortStore::new(connected.client.clone(), scope);
-            let mission_id = bootstrap_store(&store).await.expect("store bootstraps");
-            (store, connected.shadow, mission_id)
-        });
-        let session = cx.new(|cx| {
-            DesktopSession::new(rt, store, shadow, "shadow", mission_id.clone(), false, cx)
-        });
+        let (rt, _, session) = shadow_session(cx);
+        let mission_id = session.read_with(cx, |s, _| s.active_mission_id.clone());
         session.update(cx, |s, _| {
             s.tree_zoom = 1.42;
             s.tree_pan = (120.0, -45.0);
@@ -968,12 +962,25 @@ mod tests {
         });
         let mut vcx = vcx.clone();
         let local = popout.read_with(&vcx, |view, _| view.local_state().clone());
+        drop(popout);
+        assert!(!session.read_with(cx, |s, _| interests_live(s)));
+        wait_until(cx, &rt, &session, interests_live);
+        let interest = popout_interest_id(&key);
+        session.read_with(cx, |s, _| {
+            assert!(s.snapshot.interest(&interest).is_some());
+            assert_eq!((s.tree_zoom, s.tree_pan), (1.42, (120.0, -45.0)));
+            assert!(s.tree_camera_custom);
+            assert_eq!(s.selected_agent_id.as_deref(), Some(AGENT_MAP_VIEW));
+        });
         vcx.update(|window, cx| {
             session.update(cx, |s, cx| {
                 return_to_main(s, &key, None, &local, window, cx);
             });
         });
 
+        wait_until(cx, &rt, &session, |s| {
+            s.snapshot.interest(&interest).is_none() && interests_live(s)
+        });
         session.read_with(cx, |s, _| {
             assert_eq!(s.tree_zoom, 1.42);
             assert_eq!(s.tree_pan, (120.0, -45.0));

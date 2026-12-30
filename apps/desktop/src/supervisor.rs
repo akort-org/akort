@@ -591,8 +591,9 @@ impl SupervisorOps for SystemSupervisorOps {
         tokio::time::sleep(duration).await;
     }
 
+    /// The clock `sleep` runs on.
     fn now(&self) -> Instant {
-        Instant::now()
+        tokio::time::Instant::now().into_std()
     }
 
     fn quit_requested(&self) -> bool {

@@ -30,7 +30,7 @@ impl Drop for TempDir {
 }
 
 pub(crate) fn open_seeded(dir: &TempDir) -> Arc<AkortDaemon> {
-    AkortDaemon::open(
+    crate::daemon::test_support::template::open(
         DaemonConfig::new(&dir.0)
             .with_clock(Arc::new(ManualClock::new(at(10, 50))))
             .with_atlas_seed(),

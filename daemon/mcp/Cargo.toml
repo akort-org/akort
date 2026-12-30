@@ -10,6 +10,9 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[lib]
+doctest = false
+
 [features]
 default = []
 mesh-test-hooks = ["akort-daemon-kernel/mesh-test-hooks", "akort-daemon-runtime/mesh-test-hooks"]

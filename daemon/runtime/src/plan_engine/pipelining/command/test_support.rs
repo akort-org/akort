@@ -41,7 +41,7 @@ impl Fixture {
     pub async fn new() -> Self {
         let repo = Repo::new();
         let config = DaemonConfig::new(repo.dir().join("state")).with_atlas_seed();
-        let daemon = AkortDaemon::open(config).expect("open daemon");
+        let daemon = crate::daemon::test_support::template::open(config).expect("open daemon");
         let fixture = Self { daemon, repo };
         fixture
             .run(|tx| {

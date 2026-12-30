@@ -93,7 +93,7 @@ mod unix {
 
         async fn without_executor() -> Self {
             let dir = ShortDir::new();
-            let daemon = AkortDaemon::open(
+            let daemon = akort_daemon_runtime::daemon::test_support::template::open(
                 DaemonConfig::new(&dir.0)
                     .with_clock(clock())
                     .with_atlas_seed(),

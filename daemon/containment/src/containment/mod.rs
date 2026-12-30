@@ -144,6 +144,8 @@ pub struct ContainmentPolicy {
     pub enable_seccomp: bool,
     pub disable_userns: bool,
     pub extra_ro_paths: Vec<PathBuf>,
+    /// How long a launcher may take to acknowledge its lease scope join.
+    pub scope_join_timeout: std::time::Duration,
 }
 
 impl Default for ContainmentPolicy {
@@ -160,11 +162,17 @@ impl ContainmentPolicy {
             enable_seccomp: true,
             disable_userns: true,
             extra_ro_paths: Vec::new(),
+            scope_join_timeout: LAUNCH_READY_TIMEOUT,
         }
     }
 
     pub fn with_allow_uncontained_local_workers(mut self, allow: bool) -> Self {
         self.allow_uncontained_local_workers = allow;
+        self
+    }
+
+    pub fn with_scope_join_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.scope_join_timeout = timeout;
         self
     }
 
@@ -2280,7 +2288,7 @@ fn spawn_bwrap_contained(
 
     let status = LaunchStatus::watch(status);
     if let Some(join) = &spec.scope_join
-        && let Err(error) = status.await_join(join, LAUNCH_READY_TIMEOUT)
+        && let Err(error) = status.await_join(join, policy.scope_join_timeout)
     {
         kill_and_reap(child);
         return Err(error);

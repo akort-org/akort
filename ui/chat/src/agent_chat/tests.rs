@@ -98,26 +98,10 @@ fn role_aware_stop_spec_matches_worker_lead_and_watcher_states() {
 fn stop_spec_for_session_reflects_watcher_override_for_header_and_composer(
     cx: &mut gpui::TestAppContext,
 ) {
-    use akort_client::shadow::atlas::{AGENT_PR_WATCH, ENV_LOCAL};
-    use akort_client::{AkortStore, BackendMode, DeviceScope, connect};
-    use gpui::AppContext as _;
+    use akort_client::shadow::atlas::AGENT_PR_WATCH;
+    use akort_ui_session::test_support::shadow_session;
 
-    use akort_ui_session::session::bootstrap_store;
-
-    let rt = Arc::new(tokio::runtime::Runtime::new().expect("tokio runtime"));
-    let (store, shadow, mission_id) = rt.block_on(async {
-        let connected = connect(BackendMode::Shadow).await.expect("shadow connects");
-        let scope = DeviceScope {
-            environment_id: ENV_LOCAL.to_owned(),
-            principal_id: "owner-test".to_owned(),
-            device_id: "desktop-local".to_owned(),
-        };
-        let store = AkortStore::new(connected.client.clone(), scope).without_automatic_prefetch();
-        let mission_id = bootstrap_store(&store).await.expect("store bootstraps");
-        (store, connected.shadow, mission_id)
-    });
-    let session =
-        cx.new(|cx| DesktopSession::new(rt, store, shadow, "shadow", mission_id, false, cx));
+    let (.., session) = shadow_session(cx);
 
     session.update(cx, |s, _| {
         let raw = stop_spec(s.agent(AGENT_PR_WATCH));
