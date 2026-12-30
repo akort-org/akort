@@ -37,14 +37,12 @@ message Cursor {
 enum Direction {
   DIRECTION_FORWARD = 0;
   DIRECTION_BACKWARD = 1;
-  DIRECTION_AROUND = 2;
 }
 
 message Window {
   Target target = 1;
   PageRequest page = 2;
   Cursor at = 3;
-  optional string anchor_id = 4;
   optional Direction direction = 5;
   string filter = 6;
 }

@@ -8,7 +8,6 @@ import "google/protobuf/timestamp.proto";
 service TreeService {
   rpc ListSubtree(ListSubtreeRequest) returns (ListSubtreeResponse);
   rpc ListAncestors(ListAncestorsRequest) returns (ListAncestorsResponse);
-  rpc ListFoldedMilestones(ListFoldedMilestonesRequest) returns (ListFoldedMilestonesResponse);
   rpc ListWaveMembers(ListWaveMembersRequest) returns (ListWaveMembersResponse);
   rpc ListWatchers(ListWatchersRequest) returns (ListWatchersResponse);
   rpc ListWatcherRuns(ListWatcherRunsRequest) returns (ListWatcherRunsResponse);
@@ -96,15 +95,6 @@ message Agent {
   uint64 child_count = 10;
   optional string wave_id = 11;
   string execution_environment_id = 12;
-}
-
-message Milestone {
-  Ref ref = 1;
-  string root_agent_id = 2;
-  string title = 3;
-  uint64 folded_count = 4;
-  Ref evidence_ref = 5;
-  google.protobuf.Timestamp folded_at = 6;
 }
 
 message Member {
@@ -196,16 +186,6 @@ message ListAncestorsRequest {
 }
 message ListAncestorsResponse {
   repeated Agent rows = 1;
-  PageInfo page = 2;
-  Cursor at = 3;
-}
-
-message ListFoldedMilestonesRequest {
-  Window window = 1;
-  string root_id = 2;
-}
-message ListFoldedMilestonesResponse {
-  repeated Milestone rows = 1;
   PageInfo page = 2;
   Cursor at = 3;
 }
@@ -336,17 +316,16 @@ message SpawnRequest {
 }
 
 enum SpawnAction {
-  SPAWN_ACTION_UNSPECIFIED = 0;
-  SPAWN_ACTION_SPAWN_COORDINATOR = 1;
-  SPAWN_ACTION_SPAWN_LEAD = 2;
-  SPAWN_ACTION_IMPLEMENT = 3;
-  SPAWN_ACTION_FANOUT = 4;
-  SPAWN_ACTION_RESEARCH = 5;
-  SPAWN_ACTION_SPEC = 6;
-  SPAWN_ACTION_REQUEST_SPEC_REVIEW = 7;
-  SPAWN_ACTION_REQUEST_REVIEW = 8;
-  SPAWN_ACTION_RUN_TESTS = 9;
-  SPAWN_ACTION_DELEGATE_CUSTOM = 10;
+  SPAWN_ACTION_SPAWN_COORDINATOR = 0;
+  SPAWN_ACTION_SPAWN_LEAD = 1;
+  SPAWN_ACTION_IMPLEMENT = 2;
+  SPAWN_ACTION_FANOUT = 3;
+  SPAWN_ACTION_RESEARCH = 4;
+  SPAWN_ACTION_SPEC = 5;
+  SPAWN_ACTION_REQUEST_SPEC_REVIEW = 6;
+  SPAWN_ACTION_REQUEST_REVIEW = 7;
+  SPAWN_ACTION_RUN_TESTS = 8;
+  SPAWN_ACTION_DELEGATE_CUSTOM = 9;
 }
 
 message StopAgentRequest {

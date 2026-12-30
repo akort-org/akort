@@ -15,8 +15,6 @@ service EnvironmentService {
   rpc ListHostReceipts(ListHostReceiptsRequest) returns (ListHostReceiptsResponse);
   rpc ListHandoffs(ListHandoffsRequest) returns (ListHandoffsResponse);
 
-  rpc BeginPairing(BeginPairingRequest) returns (Receipt);
-  rpc PairDevice(PairDeviceRequest) returns (Receipt);
   rpc RevokeDevice(RevokeDeviceRequest) returns (Receipt);
   rpc LinkEnvironment(LinkEnvironmentRequest) returns (Receipt);
   rpc UnlinkEnvironment(UnlinkEnvironmentRequest) returns (Receipt);
@@ -59,9 +57,7 @@ enum PairingJoinerKind {
 enum HandoffState {
   HANDOFF_STATE_PREPARING = 0;
   HANDOFF_STATE_FENCED = 1;
-  HANDOFF_STATE_TRANSFERRED = 2;
   HANDOFF_STATE_FAILED = 3;
-  HANDOFF_STATE_RECONCILING = 4;
 }
 
 enum LeasePhase {
@@ -82,11 +78,8 @@ message Environment {
   Ref route_ref = 3;
   google.protobuf.Timestamp last_contact = 4;
   optional uint32 latency_ms = 5;
-  Ref load_ref = 6;
   uint64 active_roots = 7;
   google.protobuf.Timestamp stale_since = 8;
-  optional uint32 ram_high_watermark_pct = 9;
-  optional uint64 idle_hibernate_secs = 10;
 }
 
 message ConnectionRoute {
@@ -105,7 +98,6 @@ message ConnectionRoute {
 message DeviceIdentity {
   string device_id = 1;
   string label = 2;
-  string public_key = 3;
   string platform_key = 4;
   bytes ed25519_pub = 5;
   bytes x25519_pub = 6;
@@ -129,8 +121,6 @@ message Lease {
   string holder_id = 5;
   uint64 fence = 6;
   google.protobuf.Timestamp acquired_at = 7;
-  // Written in lock-step with state == LEASE_STATE_REVOKING.
-  bool revoking = 8;
   optional LeasePhase phase = 9;
   string plan_node_id = 10;
   optional LeaseState state = 11;
@@ -234,17 +224,6 @@ message ListHandoffsResponse {
   Cursor at = 3;
 }
 
-message BeginPairingRequest {
-  CommandMeta meta = 1;
-  DeviceIdentity identity = 2;
-}
-
-message PairDeviceRequest {
-  CommandMeta meta = 1;
-  Ref code_ref = 2;
-  DeviceIdentity identity = 3;
-}
-
 message RevokeDeviceRequest {
   CommandMeta meta = 1;
   string device_id = 2;
@@ -262,7 +241,6 @@ message UnlinkEnvironmentRequest {
 // Lane = meta.target (mission_id, node_id); the worktree comes from that lane's state.
 message DispatchBranchRequest {
   CommandMeta meta = 1;
-  Ref branch_ref = 2;
   string peer_env_id = 3;
   string repo_id = 4;
   string trust_profile = 5;

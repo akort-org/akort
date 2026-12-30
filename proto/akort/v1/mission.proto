@@ -11,7 +11,6 @@ import "akort/v1/tree.proto";
 import "google/protobuf/timestamp.proto";
 
 service MissionService {
-  rpc ListProjects(ListProjectsRequest) returns (ListProjectsResponse);
   rpc ListImports(ListImportsRequest) returns (ListImportsResponse);
   rpc ListImportItems(ListImportItemsRequest) returns (ListImportItemsResponse);
   rpc ListMissions(ListMissionsRequest) returns (ListMissionsResponse);
@@ -31,7 +30,6 @@ service MissionService {
   rpc StageBatch(StageBatchRequest) returns (Receipt);
   rpc GetReceipt(ReceiptQuery) returns (ReceiptLookup);
 
-  rpc CreateProject(CreateProjectRequest) returns (Receipt);
   rpc PreviewImport(PreviewImportRequest) returns (Receipt);
   rpc StageImport(StageImportRequest) returns (Receipt);
   rpc CommitImport(CommitImportRequest) returns (Receipt);
@@ -43,8 +41,6 @@ service MissionService {
   rpc RegenerateMissionTitle(RegenerateMissionTitleRequest) returns (Receipt);
   rpc ClearContext(ClearContextRequest) returns (Receipt);
   rpc Send(SendRequest) returns (Receipt);
-  rpc SendWithAttachments(SendWithAttachmentsRequest) returns (Receipt);
-  rpc Queue(QueueRequest) returns (Receipt);
   rpc EditQueue(EditQueueRequest) returns (Receipt);
   rpc Steer(SteerRequest) returns (Receipt);
   rpc AnswerRequest(AnswerRequestRequest) returns (Receipt);
@@ -64,9 +60,7 @@ enum StagePurpose {
   STAGE_PURPOSE_FILE_GRANT_PATHS = 3;
   STAGE_PURPOSE_FALLBACK_CHAIN = 4;
   STAGE_PURPOSE_RUN_SELECTION = 5;
-  STAGE_PURPOSE_NODE_PATCH = 6;
   STAGE_PURPOSE_CONFIG = 7;
-  STAGE_PURPOSE_STAGES_MANIFEST = 8;
 }
 
 enum ImportStatus {
@@ -221,6 +215,7 @@ message Mission {
   bool title_locked_by_user = 11;
   uint64 last_title_regeneration_at_ms = 12;
   repeated string target_folders = 13;
+  uint64 owner_epoch = 14;
 }
 
 message Wave {
@@ -407,7 +402,6 @@ message EscalationBody {
 message GrantBody {
   string repo_id = 1;
   uint64 path_count = 2;
-  Ref paths_ref = 3;
   string reason = 4;
 }
 
@@ -528,15 +522,6 @@ message Chunk {
   uint64 ordinal = 2;
   bytes data = 3;
   string digest = 4;
-}
-
-message ListProjectsRequest {
-  Window window = 1;
-}
-message ListProjectsResponse {
-  repeated Project rows = 1;
-  PageInfo page = 2;
-  Cursor at = 3;
 }
 
 message ListImportsRequest {
@@ -731,11 +716,6 @@ message StageBatchRequest {
   bool final_chunk = 7;
 }
 
-message CreateProjectRequest {
-  CommandMeta meta = 1;
-  Ref workspace_ref = 2;
-}
-
 message PreviewImportRequest {
   CommandMeta meta = 1;
   Ref source_ref = 2;
@@ -801,18 +781,7 @@ message SendRequest {
   bool fresh_context = 5;
   // Steer and Restart only: refused as STALE_TURN unless this is the agent's current turn; unset applies to the current turn.
   optional string expected_turn_id = 6;
-}
-
-// Wraps SendRequest + attachment refs without altering existing SendRequest struct literals.
-message SendWithAttachmentsRequest {
-  CommandMeta meta = 1;
-  SendRequest send = 2;
-  repeated Ref attachment_refs = 3;
-}
-
-message QueueRequest {
-  CommandMeta meta = 1;
-  Ref message_ref = 2;
+  repeated Ref attachment_refs = 7;
 }
 
 message QueueRemove {}

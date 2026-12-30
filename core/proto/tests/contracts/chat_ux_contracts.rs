@@ -4,7 +4,7 @@ use akort_proto::{
     ConversionError, FILE_DESCRIPTOR_SET, MAX_ATTACHMENTS_PER_ITEM, MAX_CITATION_COMMENT_BYTES,
     MAX_CITATION_CONTEXT_BYTES, MAX_CITATION_ID_BYTES, MAX_CITATION_QUOTED_TEXT_BYTES,
     MAX_CITATION_SOURCE_ITEM_ID_BYTES, MAX_CITATIONS_PER_MESSAGE, PACKAGE, v1, validate_citations,
-    validate_send_request, validate_send_with_attachments_request, validate_transcript_item,
+    validate_send_request, validate_transcript_item,
 };
 use prost::Message;
 use prost_types::field_descriptor_proto::{Label, Type};
@@ -95,6 +95,7 @@ fn proto_descriptor_matches_chat_ux_trio_contract() {
 
     let c_ty = Some(".akort.v1.MessageCitation");
     let m_ty = Some(".akort.v1.SendDeliveryMode");
+    let r_ty = Some(".akort.v1.Ref");
     for (mn, fnm, num, k, ty) in [
         ("TranscriptItem", "citations", 15, Type::Message, c_ty),
         ("Mission", "title_locked_by_user", 11, Type::Bool, None),
@@ -109,6 +110,8 @@ fn proto_descriptor_matches_chat_ux_trio_contract() {
         ("SendRequest", "delivery_mode", 4, Type::Enum, m_ty),
         ("SendRequest", "fresh_context", 5, Type::Bool, None),
         ("SendRequest", "expected_turn_id", 6, Type::String, None),
+        ("SendRequest", "attachment_refs", 7, Type::Message, r_ty),
+        ("Mission", "owner_epoch", 14, Type::Uint64, None),
         ("RenameMissionRequest", "title", 2, Type::String, None),
         ("MarkerNotice", "marker_id", 1, Type::String, None),
         ("MarkerNotice", "label", 2, Type::String, None),
@@ -121,6 +124,10 @@ fn proto_descriptor_matches_chat_ux_trio_contract() {
     );
     assert_eq!(
         fld(&msg("SendRequest"), "citations").label(),
+        Label::Repeated
+    );
+    assert_eq!(
+        fld(&msg("SendRequest"), "attachment_refs").label(),
         Label::Repeated
     );
     assert!(fld(&msg("SendRequest"), "delivery_mode").proto3_optional());
@@ -172,11 +179,13 @@ fn wire_round_trip() {
         delivery_mode: Some(v1::SendDeliveryMode::Restart as i32),
         fresh_context: true,
         expected_turn_id: None,
+        attachment_refs: vec![ref_of("artifacts", "a1"), ref_of("artifacts", "a2")],
     });
     round_trip(v1::Mission {
         title: "Wire seam".into(),
         title_locked_by_user: true,
         last_title_regeneration_at_ms: 1_765_620_000_000,
+        owner_epoch: 3,
         ..Default::default()
     });
     round_trip(v1::TranscriptItem {
@@ -238,7 +247,7 @@ fn validate_citations_enforces_bounds_and_invariants() {
 }
 
 #[test]
-fn validate_send_wrapped_and_transcript_item_invariants() {
+fn validate_send_request_and_transcript_item_invariants() {
     let mk = |mode, fresh| v1::SendRequest {
         citations: vec![citation("c1")],
         delivery_mode: mode,
@@ -264,24 +273,41 @@ fn validate_send_wrapped_and_transcript_item_invariants() {
     };
     assert_eq!(validate_send_request(&mk(Some(77), false)), Err(unk));
 
-    let wrap = |send, refs| {
-        validate_send_with_attachments_request(&v1::SendWithAttachmentsRequest {
-            meta: Some(meta()),
-            send,
+    let attach = |send: &v1::SendRequest, refs| {
+        validate_send_request(&v1::SendRequest {
             attachment_refs: refs,
+            ..send.clone()
         })
     };
-    let e_fresh = wrap(Some(steer_fresh), vec![ref_of("artifacts", "a1")]).unwrap_err();
+    let refs = |count: usize| -> Vec<_> {
+        (0..count)
+            .map(|i| ref_of("artifacts", &format!("a{i}")))
+            .collect()
+    };
+    let e_fresh = attach(&steer_fresh, refs(1)).unwrap_err();
     assert!(e_fresh.to_string().contains("fresh_context"));
-    assert_eq!(wrap(None, vec![]), miss("send"));
-    let refs = (0..=MAX_ATTACHMENTS_PER_ITEM)
-        .map(|i| ref_of("artifacts", &format!("a{i}")))
-        .collect();
-    assert!(
-        wrap(Some(steer_ok), refs)
-            .unwrap_err()
-            .to_string()
-            .contains("attachment_refs")
+    assert_eq!(attach(&steer_ok, refs(MAX_ATTACHMENTS_PER_ITEM)), Ok(()));
+    assert_eq!(
+        attach(&steer_ok, refs(MAX_ATTACHMENTS_PER_ITEM + 1)),
+        Err(ConversionError::AboveMaximum {
+            field: "attachment_refs",
+            value: MAX_ATTACHMENTS_PER_ITEM as u64 + 1,
+            max: MAX_ATTACHMENTS_PER_ITEM as u64,
+        })
+    );
+    assert_eq!(
+        attach(&steer_ok, vec![ref_of("artifacts", "")]),
+        miss("attachment_refs.id")
+    );
+    assert_eq!(
+        attach(
+            &steer_ok,
+            vec![ref_of("artifacts", "a1"), ref_of("artifacts", "a1")]
+        ),
+        Err(ConversionError::Invalid {
+            field: "attachment_refs.id",
+            reason: "duplicate attachment ref id",
+        })
     );
 
     let mut item = v1::TranscriptItem {
@@ -305,7 +331,7 @@ fn validate_send_wrapped_and_transcript_item_invariants() {
 }
 
 #[test]
-fn expected_turn_travels_with_a_restart_and_old_payloads_decode_without_it() {
+fn expected_turn_travels_with_a_restart_or_steer_only() {
     let restart = v1::SendRequest {
         message_ref: Some(ref_of("staged", "m1")),
         delivery_mode: Some(v1::SendDeliveryMode::Restart as i32),
@@ -322,14 +348,6 @@ fn expected_turn_travels_with_a_restart_and_old_payloads_decode_without_it() {
     };
     round_trip(steer.clone());
     assert_eq!(validate_send_request(&steer), Ok(()));
-
-    // delivery_mode = Restart, fresh_context = true: what a client without field 6 writes.
-    let mode = v1::SendDeliveryMode::Restart as u8;
-    let old = [0x20, mode, 0x28, 0x01];
-    let decoded = v1::SendRequest::decode(old.as_slice()).unwrap();
-    assert_eq!(decoded.expected_turn_id, None);
-    assert_eq!(decoded.encode_to_vec(), old, "unset adds no bytes");
-    assert_eq!(validate_send_request(&decoded), Ok(()));
 
     let refused = |request: v1::SendRequest| match validate_send_request(&request) {
         Err(ConversionError::Invalid { field, .. }) => field,

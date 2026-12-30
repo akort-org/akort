@@ -94,6 +94,14 @@ pub(crate) fn assert_enum(name: &str, expected: &[&str]) {
     assert_eq!(enum_values(name), expected, "{name} values");
 }
 
+fn assert_enum_numbers(name: &str, expected: &[(&str, i32)]) {
+    let expected: Vec<(String, i32)> = expected
+        .iter()
+        .map(|&(value, number)| (value.to_owned(), number))
+        .collect();
+    assert_eq!(enum_values(name), expected, "{name} values");
+}
+
 fn field<'a>(message: &'a DescriptorProto, name: &str) -> &'a FieldDescriptorProto {
     message
         .field
@@ -265,7 +273,7 @@ fn list_rpcs_follow_the_collection_rule() {
         assert_field(&response, "at", 3, Type::Message, Some(".akort.v1.Cursor"));
         checked += 1;
     }
-    assert_eq!(checked, 69, "windowed collection RPC inventory");
+    assert_eq!(checked, 66, "windowed collection RPC inventory");
 
     let page_request = message("PageRequest");
     assert_field(&page_request, "page_size", 1, Type::Uint32, None);
@@ -583,7 +591,6 @@ fn routing_uses_open_keys_and_typed_policies() {
 #[test]
 fn set_mcp_server_carries_a_typed_config_whose_values_are_plain_or_secret_refs() {
     let set = message("SetMcpServerRequest");
-    assert_field(&set, "config_ref", 2, Type::Message, Some(".akort.v1.Ref"));
     assert_field(
         &set,
         "config",
@@ -691,7 +698,7 @@ fn sync_events_frames_scope_by_interest_and_generation() {
     assert_eq!(client.field.len(), 3);
     let server = message("ServerFrame");
     assert_eq!(server.oneof_decl.len(), 1);
-    assert_eq!(server.field.len(), 5);
+    assert_eq!(server.field.len(), 4);
 }
 
 #[test]
@@ -1024,18 +1031,48 @@ fn wave3_contract_extensions() {
             "CONNECTION_ROUTE_KIND_DIRECT_PUBLIC",
         ],
     );
-    assert_enum(
+    assert_enum_numbers(
         "StagePurpose",
         &[
-            "STAGE_PURPOSE_MESSAGE_BODY",
-            "STAGE_PURPOSE_PLAN_COMPACT_SELECTION",
-            "STAGE_PURPOSE_REVIEW_VERDICT",
-            "STAGE_PURPOSE_FILE_GRANT_PATHS",
-            "STAGE_PURPOSE_FALLBACK_CHAIN",
-            "STAGE_PURPOSE_RUN_SELECTION",
-            "STAGE_PURPOSE_NODE_PATCH",
-            "STAGE_PURPOSE_CONFIG",
-            "STAGE_PURPOSE_STAGES_MANIFEST",
+            ("STAGE_PURPOSE_MESSAGE_BODY", 0),
+            ("STAGE_PURPOSE_PLAN_COMPACT_SELECTION", 1),
+            ("STAGE_PURPOSE_REVIEW_VERDICT", 2),
+            ("STAGE_PURPOSE_FILE_GRANT_PATHS", 3),
+            ("STAGE_PURPOSE_FALLBACK_CHAIN", 4),
+            ("STAGE_PURPOSE_RUN_SELECTION", 5),
+            ("STAGE_PURPOSE_CONFIG", 7),
+        ],
+    );
+    assert_enum_numbers(
+        "HandoffState",
+        &[
+            ("HANDOFF_STATE_PREPARING", 0),
+            ("HANDOFF_STATE_FENCED", 1),
+            ("HANDOFF_STATE_FAILED", 3),
+        ],
+    );
+    assert_enum_numbers(
+        "LandingStageKind",
+        &[
+            ("LANDING_STAGE_KIND_VERIFY", 0),
+            ("LANDING_STAGE_KIND_MERGE", 1),
+            ("LANDING_STAGE_KIND_CLEANUP", 3),
+        ],
+    );
+    assert_enum("Direction", &["DIRECTION_FORWARD", "DIRECTION_BACKWARD"]);
+    assert_enum(
+        "SpawnAction",
+        &[
+            "SPAWN_ACTION_SPAWN_COORDINATOR",
+            "SPAWN_ACTION_SPAWN_LEAD",
+            "SPAWN_ACTION_IMPLEMENT",
+            "SPAWN_ACTION_FANOUT",
+            "SPAWN_ACTION_RESEARCH",
+            "SPAWN_ACTION_SPEC",
+            "SPAWN_ACTION_REQUEST_SPEC_REVIEW",
+            "SPAWN_ACTION_REQUEST_REVIEW",
+            "SPAWN_ACTION_RUN_TESTS",
+            "SPAWN_ACTION_DELEGATE_CUSTOM",
         ],
     );
     assert_enum(
@@ -1049,7 +1086,6 @@ fn wave3_contract_extensions() {
     assert_enum(
         "VerificationEntryStatus",
         &[
-            "VERIFICATION_ENTRY_STATUS_UNSPECIFIED",
             "VERIFICATION_ENTRY_STATUS_PASSED",
             "VERIFICATION_ENTRY_STATUS_FAILED",
             "VERIFICATION_ENTRY_STATUS_DIFF_UNAVAILABLE",
@@ -1083,11 +1119,6 @@ fn wave3_contract_extensions() {
     let dev_id = message("DeviceIdentity");
     assert_field(&dev_id, "ed25519_pub", 5, Type::Bytes, None);
     assert_field(&dev_id, "x25519_pub", 6, Type::Bytes, None);
-
-    assert_field(&message("Lease"), "revoking", 8, Type::Bool, None);
-    let env = message("Environment");
-    assert_field(&env, "ram_high_watermark_pct", 9, Type::Uint32, None);
-    assert_field(&env, "idle_hibernate_secs", 10, Type::Uint64, None);
 
     let declare = message("DeclareResourceRequest");
     assert_field(
@@ -1181,10 +1212,6 @@ fn wave3_contract_extensions() {
         Type::Enum,
         Some(".akort.v1.VerificationEntryStatus"),
     );
-    let verify_att = message("VerificationAttestation");
-    assert_field(&verify_att, "attempt_id", 1, Type::String, None);
-    assert_field(&verify_att, "evidence_revision", 5, Type::Uint64, None);
-    assert_field(&verify_att, "claim_generation", 10, Type::Uint64, None);
 
     let spawn = message("SpawnRequest");
     assert_field(&spawn, "expected_wave_generation", 7, Type::Uint64, None);
@@ -1395,7 +1422,6 @@ fn wave3c_contract_extensions() {
         assert_field(&message, "plan_node_id", phase + 1, Type::String, None);
     }
     let lease = message("Lease");
-    assert_field(&lease, "revoking", 8, Type::Bool, None);
     assert_field(
         &lease,
         "state",
@@ -3194,8 +3220,6 @@ fn speculative_pipelining_contract() {
         "ReconcileUpstreamRequest",
         "Receipt",
     );
-    // Ledgers written before this RPC existed hold these requests as `meta = 1` alone.
-    assert_eq!(message("ReconcileUpstreamRequest").field.len(), 1);
     assert_enum(
         "ReconcileStateKind",
         &[

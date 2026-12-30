@@ -382,8 +382,6 @@ message ListCapabilitiesRequest {
   Window window = 1;
   string harness_key = 2;
   optional string model_key = 3;
-  optional string account_key = 4;
-  optional string host_environment_id = 5;
 }
 message ListCapabilitiesResponse {
   repeated Capability rows = 1;
@@ -470,8 +468,6 @@ message UpdateRoleRequest {
 
 message SetMcpServerRequest {
   CommandMeta meta = 1;
-  // Addresses the server only; MCP config never travels through a staged config_ref.
-  Ref config_ref = 2;
   optional McpServerAction action = 3;
   // Required for ADD and UPDATE.
   McpServerConfig config = 4;

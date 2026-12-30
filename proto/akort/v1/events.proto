@@ -12,7 +12,6 @@ import "akort/v1/project.proto";
 import "akort/v1/routing.proto";
 import "akort/v1/schedule.proto";
 import "akort/v1/tree.proto";
-import "google/protobuf/timestamp.proto";
 
 service EventStreamService {
   rpc SyncEvents(stream ClientFrame) returns (stream ServerFrame);
@@ -49,7 +48,6 @@ message ServerFrame {
     DeltaFrame delta = 2;
     GapFrame gap = 3;
     CaughtUpFrame caught_up = 4;
-    MetricBatch metrics = 5;
   }
 }
 
@@ -85,18 +83,6 @@ message AckFrame {
   uint64 cursor = 1;
   string interest_id = 2;
   uint64 generation = 3;
-}
-
-message Metric {
-  string key = 1;
-  double value = 2;
-  string unit = 3;
-}
-
-// Metrics never certify progress for any interest.
-message MetricBatch {
-  google.protobuf.Timestamp sampled_at = 1;
-  repeated Metric metrics = 2;
 }
 
 message Event {

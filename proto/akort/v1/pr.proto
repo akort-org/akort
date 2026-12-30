@@ -67,7 +67,6 @@ message PullRequest {
   string base = 6;
   string branch = 7;
   string head_sha = 8;
-  Ref checks_ref = 9;
   uint64 unresolved_count = 10;
   optional MergeQueueState queue_state = 11;
   Ref gate_ref = 12;

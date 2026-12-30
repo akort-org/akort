@@ -8,7 +8,6 @@ import "google/protobuf/timestamp.proto";
 service PlanService {
   rpc ListNodes(ListNodesRequest) returns (ListNodesResponse);
   rpc ListEdges(ListEdgesRequest) returns (ListEdgesResponse);
-  rpc ListDelta(ListDeltaRequest) returns (ListDeltaResponse);
   rpc ListFindings(ListFindingsRequest) returns (ListFindingsResponse);
   rpc ListMilestones(ListMilestonesRequest) returns (ListMilestonesResponse);
   rpc ListMilestoneRange(ListMilestoneRangeRequest) returns (ListMilestoneRangeResponse);
@@ -98,19 +97,9 @@ enum DeltaDecision {
   DELTA_DECISION_REJECT = 1;
 }
 
-enum StructuralChangeKind {
-  STRUCTURAL_CHANGE_KIND_NODE_ADDED = 0;
-  STRUCTURAL_CHANGE_KIND_NODE_REMOVED = 1;
-  STRUCTURAL_CHANGE_KIND_EDGE_ADDED = 2;
-  STRUCTURAL_CHANGE_KIND_EDGE_REMOVED = 3;
-  STRUCTURAL_CHANGE_KIND_KIND_CHANGED = 4;
-  STRUCTURAL_CHANGE_KIND_SCOPE_CHANGED = 5;
-}
-
 enum LandingStageKind {
   LANDING_STAGE_KIND_VERIFY = 0;
   LANDING_STAGE_KIND_MERGE = 1;
-  LANDING_STAGE_KIND_QUEUE = 2;
   LANDING_STAGE_KIND_CLEANUP = 3;
 }
 
@@ -123,13 +112,12 @@ enum LandingStageState {
 }
 
 enum VerificationEntryStatus {
-  VERIFICATION_ENTRY_STATUS_UNSPECIFIED = 0;
-  VERIFICATION_ENTRY_STATUS_PASSED = 1;
-  VERIFICATION_ENTRY_STATUS_FAILED = 2;
-  VERIFICATION_ENTRY_STATUS_DIFF_UNAVAILABLE = 3;
-  VERIFICATION_ENTRY_STATUS_DIFF_MEMORY_LIMIT_EXCEEDED = 4;
-  VERIFICATION_ENTRY_STATUS_OUT_OF_SCOPE = 5;
-  VERIFICATION_ENTRY_STATUS_METADATA_CHANGED = 6;
+  VERIFICATION_ENTRY_STATUS_PASSED = 0;
+  VERIFICATION_ENTRY_STATUS_FAILED = 1;
+  VERIFICATION_ENTRY_STATUS_DIFF_UNAVAILABLE = 2;
+  VERIFICATION_ENTRY_STATUS_DIFF_MEMORY_LIMIT_EXCEEDED = 3;
+  VERIFICATION_ENTRY_STATUS_OUT_OF_SCOPE = 4;
+  VERIFICATION_ENTRY_STATUS_METADATA_CHANGED = 5;
 }
 
 // UNSPECIFIED is treated as PRODUCTION.
@@ -162,7 +150,6 @@ message PlanNode {
   uint64 structural_revision = 4;
   uint64 review_generation = 5;
   string owner = 6;
-  Ref owned_files_ref = 7;
   Ref worktree_ref = 8;
   optional string exclusive_resource = 9;
   optional string reviewed_sha = 10;
@@ -181,15 +168,6 @@ message Edge {
   string prerequisite_id = 2;
   string dependent_id = 3;
   string required_output = 4;
-}
-
-message StructuralChange {
-  Ref ref = 1;
-  uint64 structural_revision = 2;
-  optional StructuralChangeKind kind = 3;
-  Ref subject = 4;
-  Ref before_ref = 5;
-  Ref after_ref = 6;
 }
 
 message Finding {
@@ -261,22 +239,6 @@ message VerificationEntry {
   string change_kind = 4;
   optional VerificationEntryStatus status = 5;
   optional string reason = 6;
-}
-
-message VerificationAttestation {
-  string attempt_id = 1;
-  string repo_id = 2;
-  string base_sha = 3;
-  string head_sha = 4;
-  uint64 evidence_revision = 5;
-  uint64 scope_grant_version = 6;
-  string policy_hash = 7;
-  string commands_hash = 8;
-  uint64 owner_epoch = 9;
-  uint64 claim_generation = 10;
-  bool passed = 11;
-  Ref manifest_ref = 12;
-  google.protobuf.Timestamp verified_at = 13;
 }
 
 message LandingStage {
@@ -535,17 +497,6 @@ message ListEdgesRequest {
 }
 message ListEdgesResponse {
   repeated Edge rows = 1;
-  PageInfo page = 2;
-  Cursor at = 3;
-}
-
-message ListDeltaRequest {
-  Window window = 1;
-  uint64 from_structural_revision = 2;
-  uint64 to_structural_revision = 3;
-}
-message ListDeltaResponse {
-  repeated StructuralChange rows = 1;
   PageInfo page = 2;
   Cursor at = 3;
 }
