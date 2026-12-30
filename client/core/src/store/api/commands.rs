@@ -4,6 +4,7 @@ use crate::client::Rpc;
 use crate::command::Command;
 use crate::store::bounded::{rid, rrev};
 use crate::store::listing::with_page;
+use crate::store::replay::receipt_phase;
 use crate::store::submit::ShownCommand;
 use crate::store::{
     AkortStore, Inner, MAX_STAGE_CHUNK, PendingCommand, PendingPhase, PendingPreview,
@@ -13,6 +14,11 @@ use crate::{ClientError, staging, v1};
 impl AkortStore {
     pub fn receipt(&self, query: v1::ReceiptQuery) -> Rpc<v1::ReceiptLookup> {
         self.inner.client.get_receipt(query)
+    }
+
+    /// The outcome a receipt names; an error when it names none, which settles nothing.
+    pub fn receipt_phase(receipt: &v1::Receipt) -> Result<v1::ReceiptPhase, ClientError> {
+        receipt_phase(receipt)
     }
 
     /// Submits any receipt-returning write through the outbox; its pending row is published before this returns.

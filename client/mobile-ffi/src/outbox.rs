@@ -1,6 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -13,6 +12,7 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::keyed_file::KeyedFile;
 use crate::records::{
     MobileError, MobileOutboxEntry, MobileReceipt, MobileReceiptPhase, project_receipt,
 };
@@ -229,33 +229,20 @@ impl MobileDeviceStorage {
             .clone()
     }
 
-    pub(crate) fn scope_file(dir: &Path, scope: &DeviceScope) -> PathBuf {
-        let key = format!(
-            "{}__{}__{}",
-            sanitize(&scope.environment_id),
-            sanitize(&scope.principal_id),
-            sanitize(&scope.device_id)
-        );
-        dir.join(format!("{key}.json"))
+    pub(crate) fn scope_file(dir: &Path, scope: &DeviceScope) -> KeyedFile {
+        let owner = [
+            scope.environment_id.as_str(),
+            scope.principal_id.as_str(),
+            scope.device_id.as_str(),
+        ];
+        KeyedFile::new(dir, "outbox", &owner)
     }
 
     fn read_scope_from_disk(&self, scope: &DeviceScope) -> Result<ScopedBlob, MobileError> {
         let Some(dir) = &self.dir else {
             return Ok(ScopedBlob::default());
         };
-        let path = Self::scope_file(dir, scope);
-        let raw = match fs::read(&path) {
-            Ok(raw) => raw,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(ScopedBlob::default()),
-            Err(e) => {
-                return Err(MobileError::Storage {
-                    message: format!("read {}: {e}", path.display()),
-                });
-            }
-        };
-        serde_json::from_slice(&raw).map_err(|e| MobileError::Storage {
-            message: format!("decode {}: {e}", path.display()),
-        })
+        Ok(Self::scope_file(dir, scope).read()?.unwrap_or_default())
     }
 
     fn read_blob<T>(
@@ -301,25 +288,22 @@ impl MobileDeviceStorage {
         self.scope_lock(scope).lock().errors.flush = error;
     }
 
-    /// What keeps this scope's outbox from settling apart from the drafts, which carry their own errors.
+    /// What keeps this scope's outbox from being read or settled, apart from the drafts, which carry their own errors.
     pub(crate) fn outbox_error(&self, scope: &DeviceScope) -> Option<String> {
-        let lock = self.scope_lock(scope);
-        let slot = lock.lock();
-        let blob = slot.blob.as_ref()?;
-        let unresolved = blob.intents.values().filter_map(|intent| {
-            let id = &intent.client_request_id;
-            let is_draft = blob.draft(id).is_some();
-            let error = slot.errors.by_request.get(id).filter(|_| !is_draft)?;
-            Some(format!("{} {id}: {error}", intent.method))
+        let messages = self.read_slot(scope, |blob, errors| {
+            let unresolved = blob.intents.values().filter_map(|intent| {
+                let id = &intent.client_request_id;
+                let is_draft = blob.draft(id).is_some();
+                let error = errors.by_request.get(id).filter(|_| !is_draft)?;
+                Some(format!("{} {id}: {error}", intent.method))
+            });
+            let flush = errors.flush.iter().cloned();
+            flush.chain(unresolved).collect::<Vec<String>>()
         });
-        let messages: Vec<String> = slot
-            .errors
-            .flush
-            .iter()
-            .cloned()
-            .chain(unresolved)
-            .collect();
-        (!messages.is_empty()).then(|| messages.join("; "))
+        match messages {
+            Ok(messages) => (!messages.is_empty()).then(|| messages.join("; ")),
+            Err(error) => Some(error.to_string()),
+        }
     }
 
     fn update_blob<T>(
@@ -354,11 +338,7 @@ impl MobileDeviceStorage {
         let Some(dir) = &self.dir else {
             return Ok(());
         };
-        let path = Self::scope_file(dir, scope);
-        let encoded = serde_json::to_vec(blob).map_err(|e| MobileError::Storage {
-            message: format!("encode outbox: {e}"),
-        })?;
-        write_atomic_private(&path, &encoded)
+        Self::scope_file(dir, scope).write(blob)
     }
 
     pub fn enqueue_offline_queue_fenced(
@@ -621,7 +601,16 @@ impl DeviceStorage for MobileDeviceStorage {
 
     fn commit(&self, batch: LocalBatch) -> Rpc<()> {
         let scope = batch.scope;
-        let settled: Vec<MobileReceipt> = batch.settled.iter().map(project_receipt).collect();
+        let projected: Result<Vec<MobileReceipt>, MobileError> =
+            batch.settled.iter().map(project_receipt).collect();
+        // A receipt that cannot be read settles nothing: the whole write is refused.
+        let settled = match projected {
+            Ok(settled) => settled,
+            Err(error) => {
+                let refused = ClientError::DeviceStorage(error.to_string());
+                return Box::pin(async move { Err(refused) });
+            }
+        };
         let result = self
             .update_blob(&scope, |blob| {
                 let mut dirty = !batch.put_cursors.is_empty()
@@ -685,45 +674,6 @@ fn extract_intent_fence(method: &str, payload: &[u8]) -> (u64, u64) {
     };
     let owner_epoch = meta.target.as_ref().map_or(0, |target| target.owner_epoch);
     (meta.expected_revision, owner_epoch)
-}
-
-/// Atomically writes `bytes` to `path` via a `0600` temp file, `sync_all`, rename, and parent dir sync.
-pub(crate) fn write_atomic_private(path: &Path, bytes: &[u8]) -> Result<(), MobileError> {
-    let parent = path.parent().ok_or_else(|| MobileError::Storage {
-        message: format!("path {} has no parent directory", path.display()),
-    })?;
-    let tmp = parent.join(format!(".tmp-{}.json", Uuid::now_v7()));
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let written = options
-        .open(&tmp)
-        .and_then(|mut file| file.write_all(bytes).and_then(|()| file.sync_all()));
-    if let Err(error) = written {
-        let _ = fs::remove_file(&tmp);
-        return Err(MobileError::Storage {
-            message: format!("write {}: {error}", tmp.display()),
-        });
-    }
-    if let Err(error) = fs::rename(&tmp, path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(MobileError::Storage {
-            message: format!("rename to {}: {error}", path.display()),
-        });
-    }
-    #[cfg(unix)]
-    {
-        if let Err(error) = fs::File::open(parent).and_then(|dir| dir.sync_all()) {
-            return Err(MobileError::Storage {
-                message: format!("sync dir {}: {error}", parent.display()),
-            });
-        }
-    }
-    Ok(())
 }
 
 fn ensure_unsent(
@@ -811,18 +761,6 @@ pub fn reject_offline_action(action: &str) -> MobileError {
     MobileError::OfflineActionForbidden {
         action: action.to_owned(),
     }
-}
-
-fn sanitize(raw: &str) -> String {
-    raw.chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect()
 }
 
 #[cfg(test)]

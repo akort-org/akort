@@ -310,7 +310,7 @@ impl MobileSession {
             .runtime
             .block_on(self.store.docs_mark_verified(&project_id, &doc_id, &commit))
             .map_err(MobileError::from)?;
-        Ok(project_receipt(&receipt))
+        project_receipt(&receipt)
     }
 
     pub fn upsert_doc(
@@ -331,7 +331,7 @@ impl MobileSession {
                 expected_revision,
             ))
             .map_err(MobileError::from)?;
-        Ok(project_receipt(&receipt))
+        project_receipt(&receipt)
     }
 
     pub fn rebuild_docs_index(&self, project_id: String) -> Result<MobileReceipt, MobileError> {
@@ -341,6 +341,6 @@ impl MobileSession {
             .runtime
             .block_on(self.store.docs_rebuild_index(&project_id))
             .map_err(MobileError::from)?;
-        Ok(project_receipt(&receipt))
+        project_receipt(&receipt)
     }
 }

@@ -555,7 +555,8 @@ impl MobileSession {
     }
 
     fn receipt(&self, rpc: Rpc<v1::Receipt>) -> Result<MobileReceipt, MobileError> {
-        self.block(rpc).map(|receipt| project_receipt(&receipt))
+        self.block(rpc)
+            .and_then(|receipt| project_receipt(&receipt))
     }
 }
 
