@@ -1,6 +1,5 @@
 use akort_proto::v1;
 
-use crate::AkortDaemon;
 use crate::daemon::DaemonConfig;
 use crate::error::issue;
 use crate::plan_engine::pipelining::RepoBinding;
@@ -13,7 +12,7 @@ const NODE: &str = "lane-n";
 async fn the_binding_follows_node_mission_and_project() {
     let repo = Repo::new();
     let config = DaemonConfig::new(repo.dir().join("state"));
-    let daemon = AkortDaemon::open(config).expect("open daemon");
+    let daemon = crate::domain_tests::open(config).expect("open daemon");
     let bindings = daemon
         .host(|tx| {
             for (node, mission) in [(NODE, "m-bound"), ("unbound", "m-unbound")] {

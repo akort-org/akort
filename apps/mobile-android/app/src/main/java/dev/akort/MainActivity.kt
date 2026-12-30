@@ -60,6 +60,7 @@ import dev.akort.bridge.AkortMobileViewModel
 import dev.akort.bridge.AkortPushTokenBridge
 import dev.akort.bridge.AndroidKeystoreSecretStore
 import dev.akort.bridge.BackendMode
+import dev.akort.bridge.DraftSlot
 import dev.akort.bridge.FfiAkortMobileClient
 import dev.akort.bridge.LazyUniFfiBridgeAdapter
 import dev.akort.bridge.PushPrivacy
@@ -173,6 +174,8 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         if (savedInstanceState == null) {
             handleIncomingIntent(intent)
+        } else {
+            savedInstanceState.getBundle(KEY_DRAFTS)?.let { viewModel.restoreSavedDrafts(readDrafts(it)) }
         }
         requestRuntimeFcmTokenIfAvailable()
         setContent {
@@ -180,6 +183,11 @@ class MainActivity : ComponentActivity() {
                 AkortAppShell(viewModel = viewModel)
             }
         }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putBundle(KEY_DRAFTS, writeDrafts(viewModel.savedDrafts()))
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -255,6 +263,22 @@ class MainActivity : ComponentActivity() {
         const val EXTRA_PRINCIPAL_ID = "AKORT_PRINCIPAL_ID"
         const val EXTRA_PUSH_TOKEN = "AKORT_PUSH_TOKEN"
         const val EXTRA_PUSH_PRIVACY = "AKORT_PUSH_PRIVACY"
+    }
+}
+
+private const val KEY_DRAFTS = "dev.akort.drafts"
+
+/** One inner bundle per host, so that a host id and a key never need a separator. */
+internal fun writeDrafts(texts: Map<DraftSlot, String>): Bundle = Bundle().apply {
+    texts.entries.groupBy { it.key.environmentId }.forEach { (environmentId, drafts) ->
+        putBundle(environmentId, Bundle().apply { drafts.forEach { (slot, text) -> putString(slot.key, text) } })
+    }
+}
+
+internal fun readDrafts(saved: Bundle): Map<DraftSlot, String> = buildMap {
+    for (environmentId in saved.keySet()) {
+        val drafts = saved.getBundle(environmentId) ?: continue
+        for (key in drafts.keySet()) drafts.getString(key)?.let { put(DraftSlot(environmentId, key), it) }
     }
 }
 
@@ -481,12 +505,11 @@ fun AkortAppShell(viewModel: AkortMobileViewModel) {
                             activeThreadMissionId = null
                             activeThreadId = null
                         },
-                        onDraftChange = { viewModel.updateDraft(resolvedThreadId, it) },
-                        onQueueMessage = { viewModel.queueMessage(resolvedThreadId, it) },
-                        onSendMessage = { viewModel.sendMessage(resolvedThreadId, it) },
-                        onSteerAgent = { agentId, text ->
-                            viewModel.steerAgent(agentId = agentId, text = text, threadId = resolvedThreadId)
-                        },
+                        onDraftChange = { token, text -> viewModel.updateDraft(token, text) },
+                        onQueueMessage = { token -> viewModel.queueMessage(token) },
+                        onDiscardDrafts = viewModel::discardDrafts,
+                        onSendMessage = { token -> viewModel.sendMessage(token) },
+                        onSteerAgent = { agentId, draft -> viewModel.steerAgent(agentId, draft) },
                         onStopAgent = { agentId -> viewModel.stopAgent(agentId) },
                         onPauseMission = { missionId -> viewModel.pauseMission(missionId) },
                         onResumeMission = { missionId -> viewModel.resumeMission(missionId) },
@@ -553,6 +576,7 @@ fun AkortAppShell(viewModel: AkortMobileViewModel) {
                                 activeThreadMissionId = mission?.id
                                 activeThreadId = mission?.rootThreadId
                             },
+                            onDraftChange = viewModel::updateDraft,
                             onOpenNodeThread = { node ->
                                 val mission = state.missions.firstOrNull { it.id == node.missionId }
                                     ?: state.missions.firstOrNull()

@@ -31,7 +31,7 @@ impl TestEnv {
         let cfg = DaemonConfig::new(dir.clone())
             .with_environment("env-sched", "Sched Test")
             .with_clock(clock.clone());
-        let daemon = AkortDaemon::open(cfg).unwrap();
+        let daemon = crate::domain_tests::open(cfg).unwrap();
         daemon
             .host(move |tx| {
                 tx.put(v1::Project {

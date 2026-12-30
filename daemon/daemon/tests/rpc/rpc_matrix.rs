@@ -408,7 +408,6 @@ async fn drive_missions(live: &Live, m: &mut Matrix) {
     let owner = live.owner();
     let mut missions = live.missions(&owner);
     drive!(m, "MissionService", missions {
-        list_projects(v1::ListProjectsRequest { window: win() }),
         list_imports(v1::ListImportsRequest { window: win() }),
         list_import_items(v1::ListImportItemsRequest::default()),
         list_missions(v1::ListMissionsRequest { window: win() }),
@@ -426,7 +425,6 @@ async fn drive_missions(live: &Live, m: &mut Matrix) {
         list_thread_read_grants(v1::ListThreadReadGrantsRequest { window: win() }),
         get_receipt(v1::ReceiptQuery::default()),
         stage_batch(cmd!(StageBatchRequest)),
-        create_project(cmd!(CreateProjectRequest)),
         preview_import(cmd!(PreviewImportRequest)),
         stage_import(cmd!(StageImportRequest)),
         commit_import(cmd!(CommitImportRequest)),
@@ -438,8 +436,6 @@ async fn drive_missions(live: &Live, m: &mut Matrix) {
         regenerate_mission_title(cmd!(RegenerateMissionTitleRequest)),
         clear_context(cmd!(ClearContextRequest)),
         send(cmd!(SendRequest)),
-        send_with_attachments(cmd!(SendWithAttachmentsRequest)),
-        queue(cmd!(QueueRequest)),
         edit_queue(cmd!(EditQueueRequest)),
         steer(cmd!(SteerRequest)),
         answer_request(cmd!(AnswerRequestRequest)),
@@ -460,7 +456,6 @@ async fn drive_tree(live: &Live, m: &mut Matrix) {
     drive!(m, "TreeService", tree {
         list_subtree(v1::ListSubtreeRequest { window: win(), ..Default::default() }),
         list_ancestors(v1::ListAncestorsRequest::default()),
-        list_folded_milestones(v1::ListFoldedMilestonesRequest::default()),
         list_wave_members(v1::ListWaveMembersRequest::default()),
         list_watchers(v1::ListWatchersRequest::default()),
         list_watcher_runs(v1::ListWatcherRunsRequest::default()),
@@ -492,7 +487,6 @@ async fn drive_plan(live: &Live, m: &mut Matrix) {
     drive!(m, "PlanService", plan {
         list_nodes(v1::ListNodesRequest::default()),
         list_edges(v1::ListEdgesRequest::default()),
-        list_delta(v1::ListDeltaRequest::default()),
         list_findings(v1::ListFindingsRequest::default()),
         list_milestones(v1::ListMilestonesRequest::default()),
         list_milestone_range(v1::ListMilestoneRangeRequest::default()),
@@ -614,8 +608,6 @@ async fn drive_environment(live: &Live, m: &mut Matrix) {
         list_waiters(v1::ListWaitersRequest::default()),
         list_host_receipts(v1::ListHostReceiptsRequest::default()),
         list_handoffs(v1::ListHandoffsRequest::default()),
-        begin_pairing(cmd!(BeginPairingRequest)),
-        pair_device(cmd!(PairDeviceRequest)),
         revoke_device(cmd!(RevokeDeviceRequest)),
         register_push_token(cmd!(RegisterPushTokenRequest)),
         launch_local_account_login(cmd!(LaunchLocalAccountLoginRequest)),
@@ -826,7 +818,7 @@ async fn every_public_rpc_is_served() {
         .map(|rpc| rpc.split('/').next().expect("service"))
         .collect();
     assert_eq!(services.len(), 15, "public services: {services:?}");
-    assert_eq!(declared.len(), 214, "public RPC count drifted");
+    assert_eq!(declared.len(), 206, "public RPC count drifted");
     let exercised: BTreeSet<String> = m.0.keys().cloned().collect();
     assert_eq!(
         exercised
@@ -1838,14 +1830,11 @@ async fn send_with_attachments_links_uploaded_artifacts_to_the_transcript_item()
         .artifact_ref
         .expect("artifact ref");
     let mut missions = live.missions(&live.owner());
-    let send = |message_ref: v1::Ref, refs: Vec<v1::Ref>| v1::SendWithAttachmentsRequest {
+    let send = |message_ref: v1::Ref, refs: Vec<v1::Ref>| v1::SendRequest {
         meta: meta(coordinator_target(), 0),
-        send: Some(v1::SendRequest {
-            meta: None,
-            message_ref: Some(message_ref),
-            ..Default::default()
-        }),
+        message_ref: Some(message_ref),
         attachment_refs: refs,
+        ..Default::default()
     };
 
     let before = thread_items(&live.daemon);
@@ -1856,9 +1845,7 @@ async fn send_with_attachments_links_uploaded_artifacts_to_the_transcript_item()
     };
     let body = stage_body(&live, "with a missing attachment").await;
     assert_refused(
-        missions
-            .send_with_attachments(send(body.clone(), vec![missing]))
-            .await,
+        missions.send(send(body.clone(), vec![missing])).await,
         v1::IssueCode::NotFound,
         "missing artifact ref",
     );
@@ -1867,20 +1854,9 @@ async fn send_with_attachments_links_uploaded_artifacts_to_the_transcript_item()
         ..artifact_ref.clone()
     };
     assert_refused(
-        missions
-            .send_with_attachments(send(body.clone(), vec![wrong_kind]))
-            .await,
+        missions.send(send(body.clone(), vec![wrong_kind])).await,
         v1::IssueCode::InvalidArgument,
         "non-artifact ref",
-    );
-    let mut mismatched = send(body.clone(), vec![artifact_ref.clone()]);
-    if let Some(inner) = mismatched.send.as_mut() {
-        inner.meta = meta(local(), 0);
-    }
-    assert_refused(
-        missions.send_with_attachments(mismatched).await,
-        v1::IssueCode::InvalidArgument,
-        "inner send target disagrees with meta.target",
     );
     assert_eq!(
         thread_items(&live.daemon),
@@ -1893,7 +1869,7 @@ async fn send_with_attachments_links_uploaded_artifacts_to_the_transcript_item()
     );
 
     let receipt = missions
-        .send_with_attachments(send(body, vec![artifact_ref.clone()]))
+        .send(send(body, vec![artifact_ref.clone()]))
         .await
         .expect("send with attachments")
         .into_inner();
@@ -1950,14 +1926,11 @@ async fn send_with_attachments_populates_agent_outbox_payload_and_keeps_transcri
         .expect("sep artifact ref");
 
     let mut missions = live.missions(&live.owner());
-    let send_req = |message_ref: v1::Ref, refs: Vec<v1::Ref>| v1::SendWithAttachmentsRequest {
+    let send_req = |message_ref: v1::Ref, refs: Vec<v1::Ref>| v1::SendRequest {
         meta: meta(coordinator_target(), 0),
-        send: Some(v1::SendRequest {
-            meta: None,
-            message_ref: Some(message_ref),
-            ..Default::default()
-        }),
+        message_ref: Some(message_ref),
         attachment_refs: refs,
+        ..Default::default()
     };
     let latest_send_payload = |daemon: &AkortDaemon| -> String {
         let bytes: Vec<u8> = query_one(
@@ -1985,7 +1958,7 @@ async fn send_with_attachments_populates_agent_outbox_payload_and_keeps_transcri
     let prompt = "Please inspect the attached screenshot.";
     let body = stage_body(&live, prompt).await;
     let receipt = missions
-        .send_with_attachments(send_req(body, vec![img_ref.clone(), sep_ref.clone()]))
+        .send(send_req(body, vec![img_ref.clone(), sep_ref.clone()]))
         .await
         .expect("send with attachments")
         .into_inner();
@@ -2026,7 +1999,7 @@ async fn send_with_attachments_populates_agent_outbox_payload_and_keeps_transcri
     .await;
     let empty_body = stage_body(&live, "   \n  ").await;
     let receipt = missions
-        .send_with_attachments(send_req(empty_body, vec![img_ref.clone()]))
+        .send(send_req(empty_body, vec![img_ref.clone()]))
         .await
         .expect("attachment-only send")
         .into_inner();
@@ -2669,17 +2642,13 @@ async fn send_with_attachments_refuses_unreadable_duplicate_and_offhost_refs() {
         .expect("owner artifact");
     let foreign_ref = put_artifact(&live.daemon, "artifact-foreign", SR_ROOT).await;
     let own_ref = put_artifact(&live.daemon, "artifact-own", ids::AGENT_COORDINATOR).await;
-    let send = |meta: Option<v1::CommandMeta>, message_ref: v1::Ref, refs: Vec<v1::Ref>| {
-        v1::SendWithAttachmentsRequest {
+    let send =
+        |meta: Option<v1::CommandMeta>, message_ref: v1::Ref, refs: Vec<v1::Ref>| v1::SendRequest {
             meta,
-            send: Some(v1::SendRequest {
-                meta: None,
-                message_ref: Some(message_ref),
-                ..Default::default()
-            }),
+            message_ref: Some(message_ref),
             attachment_refs: refs,
-        }
-    };
+            ..Default::default()
+        };
     let before = thread_items(&live.daemon);
 
     let coordinator = Agent::mint(&live.daemon, ids::AGENT_COORDINATOR, "coordinator").await;
@@ -2696,7 +2665,7 @@ async fn send_with_attachments_refuses_unreadable_duplicate_and_offhost_refs() {
     ] {
         let body = agent_stage_body(&live, &coordinator, what).await;
         let outcome = agent
-            .send_with_attachments(send(
+            .send(send(
                 coordinator.meta(coordinator_target()),
                 body,
                 vec![reference],
@@ -2739,7 +2708,7 @@ async fn send_with_attachments_refuses_unreadable_duplicate_and_offhost_refs() {
         let body = stage_body(&live, what).await;
         assert_refused(
             owner
-                .send_with_attachments(send(meta(coordinator_target(), 0), body, refs))
+                .send(send(meta(coordinator_target(), 0), body, refs))
                 .await,
             v1::IssueCode::InvalidArgument,
             what,
@@ -2753,7 +2722,7 @@ async fn send_with_attachments_refuses_unreadable_duplicate_and_offhost_refs() {
 
     let body = agent_stage_body(&live, &coordinator, "agent attaches its own artifact").await;
     let receipt = agent
-        .send_with_attachments(send(
+        .send(send(
             coordinator.meta(coordinator_target()),
             body,
             vec![own_ref],
@@ -3136,31 +3105,60 @@ async fn project_service_rpcs_enforce_owner_phone_and_agent_authz() {
         "phone UpsertProject with empty settings must be denied",
     );
 
-    // Phone legacy CreateProject with unadmitted dir_binding must not serve favicon bytes.
+    // No caller names a folder binding, and a stored one that was never admitted serves no bytes.
     let unadmitted_dir = TestDir::new("rpc-matrix-unadmitted-fav");
     let unadmitted_path = akort_daemon::import::strip_windows_verbatim(
         &std::fs::canonicalize(unadmitted_dir.path()).unwrap(),
     );
     std::fs::write(unadmitted_path.join("favicon.svg"), b"<svg>secret</svg>").unwrap();
-    let mut phone_missions = live.missions(&Caller::phone());
-    let created_legacy = phone_missions
-        .create_project(v1::CreateProjectRequest {
-            meta: phone_meta(local(), 0),
-            workspace_ref: Some(v1::Ref {
-                kind: "dir_binding".into(),
-                id: unadmitted_path.to_string_lossy().into_owned(),
+    let binding = v1::Ref {
+        kind: "dir_binding".into(),
+        id: unadmitted_path.to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    let bind = |meta: Option<v1::CommandMeta>| v1::UpsertProjectRequest {
+        meta,
+        name: "Unadmitted".into(),
+        workspace_ref: Some(binding.clone()),
+        settings: None,
+    };
+    let project_count = || live.daemon.read(|s| s.rows::<v1::Project>().len());
+    let before = project_count();
+    assert_code(
+        phone_proj
+            .upsert_project(bind(phone_meta(local(), 0)))
+            .await,
+        Code::PermissionDenied,
+        "phone UpsertProject with an unadmitted dir_binding",
+    );
+    assert_refused(
+        owner_proj.upsert_project(bind(meta(local(), 0))).await,
+        v1::IssueCode::InvalidArgument,
+        "owner UpsertProject with an unadmitted dir_binding",
+    );
+    assert_eq!(
+        project_count(),
+        before,
+        "a refused binding stores no project"
+    );
+    let stored = binding.clone();
+    live.daemon
+        .host(move |tx| {
+            tx.put(v1::Project {
+                r#ref: Some(tx.make_ref("projects", "project-unadmitted", 1)),
+                name: "Unadmitted".into(),
+                workspace_ref: Some(stored),
                 ..Default::default()
-            }),
+            });
+            Ok(())
         })
         .await
-        .expect("phone legacy CreateProject")
-        .into_inner();
-    assert_accepted(&created_legacy);
-    let legacy_pid = created_legacy.result.expect("legacy project ref").id;
-    let legacy_fav = phone_proj
+        .expect("host")
+        .expect("store the unadmitted binding");
+    let favicon = phone_proj
         .get_project_favicon(v1::GetProjectFaviconRequest {
             target: Some(v1::Target {
-                project_id: Some(legacy_pid),
+                project_id: Some("project-unadmitted".into()),
                 ..local()
             }),
         })
@@ -3168,7 +3166,7 @@ async fn project_service_rpcs_enforce_owner_phone_and_agent_authz() {
         .expect("phone GetProjectFavicon on unadmitted dir_binding")
         .into_inner();
     assert!(
-        !legacy_fav.found && legacy_fav.data.is_empty(),
+        !favicon.found && favicon.data.is_empty(),
         "unadmitted dir_binding must never serve favicon bytes"
     );
 

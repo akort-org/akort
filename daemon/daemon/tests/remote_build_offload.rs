@@ -183,7 +183,6 @@ impl Lane {
             dispatch_fence: self.fence,
             lease_id: self.lease.0.clone(),
             lease_fence: self.lease.1,
-            command_label: "build".into(),
             argv: vec!["/bin/sh".into(), "-c".into(), script.into()],
         }
     }

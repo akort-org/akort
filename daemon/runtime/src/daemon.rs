@@ -32,7 +32,7 @@ mod pinned;
 mod pr_reads;
 mod reads;
 mod receipts;
-/// Remediation v1 commands: attachment sends, push token registry and local account login launch.
+/// Remediation v1 commands: push token registry and local account login launch.
 mod remediation;
 mod state_lock;
 mod submit;
@@ -52,18 +52,14 @@ use bridge::reconcile_bridge_files_at;
 pub use command::AGENT_NOT_ADMITTING;
 pub use command::{Admission, AdmitFuture, Command, CommandIdentity, SettledHook};
 pub(crate) use command::{AuthorizeCheck, meta_identity};
-use command::{
-    apply_update_settled, schedule_command_settled, send_auto_title_hook,
-    send_with_attachments_auto_title_hook,
-};
+use command::{apply_update_settled, schedule_command_settled, send_auto_title_hook};
 pub use config::{DaemonConfig, PeerTransport};
 pub(crate) use draining::{DRAINING_FOR_UPDATE, admitted_while_draining};
 pub use instance::{DaemonInstance, instance_gone};
-use ledger::{LedgerRedact, canonicalize_identity};
+use ledger::LedgerRedact;
 pub use state_lock::acquire_preflight_state_lock;
 use state_lock::{acquire_state_lock, lock_state_dir_for_open, record_store_owner};
 pub use update_resume::UpdateResumeCandidates;
-use uploads::MAX_UPLOAD_FILENAME_BYTES;
 
 const STATE_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 pub const DEFAULT_RAM_HIGH_WATERMARK_PCT: u32 = 75;

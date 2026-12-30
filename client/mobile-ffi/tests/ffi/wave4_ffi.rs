@@ -10,12 +10,14 @@ use akort_mobile_ffi::*;
 use parking_lot::Mutex;
 use tokio_stream::wrappers::ReceiverStream;
 
-const TIMEOUT: Duration = Duration::from_secs(5);
+use super::support::QueueMessage;
+
+pub(super) const TIMEOUT: Duration = Duration::from_secs(5);
 const ROLE: &str = "builder";
 const SCARCE_MODEL: &str = "gpt-6.3-astra";
 const APPROVAL_ACCOUNT: &str = "acct-claude-1";
 
-fn test_scope() -> DeviceScope {
+pub(super) fn test_scope() -> DeviceScope {
     DeviceScope {
         environment_id: ENV_LOCAL.to_owned(),
         principal_id: "principal-mobile".to_owned(),
@@ -85,7 +87,7 @@ fn is_completed(receipt: &MobileReceipt) -> bool {
 
 /// Scripted responses for the RPCs the Shadow peer does not serve; everything else reaches Shadow.
 #[derive(Default)]
-struct FakeState {
+pub(super) struct FakeState {
     tab_bindings: Mutex<Vec<v1::BrowserTabBinding>>,
     lane: Mutex<Option<v1::LaneInspection>>,
     update_status: Mutex<Option<v1::UpdateStatus>>,
@@ -98,11 +100,11 @@ struct FakeState {
     policies: Mutex<Vec<v1::SetUpdatePolicyRequest>>,
     update_calls: Mutex<Vec<&'static str>>,
     routes: Mutex<Vec<v1::SetAgentRouteRequest>>,
-    staged: Mutex<Vec<Vec<u8>>>,
-    queued: Mutex<Vec<v1::QueueRequest>>,
-    queue_mode: Mutex<QueueMode>,
-    delivered: Mutex<usize>,
-    fail_ids: Mutex<std::collections::BTreeSet<String>>,
+    pub(super) staged: Mutex<Vec<Vec<u8>>>,
+    pub(super) queued: Mutex<Vec<v1::SendRequest>>,
+    pub(super) queue_mode: Mutex<QueueMode>,
+    pub(super) delivered: Mutex<usize>,
+    pub(super) fail_ids: Mutex<std::collections::BTreeSet<String>>,
     artifact_open_error: Mutex<Option<ClientError>>,
     docs_index_resp: Mutex<Option<v1::DocsIndexResponse>>,
     docs_index_requests: Mutex<Vec<v1::DocsIndexRequest>>,
@@ -117,13 +119,44 @@ struct FakeState {
     docs_upsert_requests: Mutex<Vec<v1::DocsUpsertRequest>>,
     docs_rebuild_requests: Mutex<Vec<v1::DocsRebuildIndexRequest>>,
     push_token_requests: Mutex<Vec<v1::RegisterPushTokenRequest>>,
-    sync_fail_next: Mutex<usize>,
+    pub(super) sync_fail_next: Mutex<usize>,
+    /// Once a message was sent, its receipt cannot be looked up.
+    pub(super) lookups_fail_after_send: Mutex<bool>,
+    no_updater: Mutex<bool>,
     queue_accept_any_fence: Mutex<bool>,
+    /// The host answers a receipt lookup with neither a receipt nor its absence.
+    pub(super) empty_lookups: Mutex<bool>,
+    /// How the host spoils every receipt of a queued send, in replies and lookups.
+    pub(super) malformed_receipts: Mutex<Malformed>,
+    /// The next queued sends reach the host, but their replies are lost.
+    pub(super) lost_replies: Mutex<usize>,
+    /// The mission's owner epoch after a change of owner; a queued send fenced on another one is refused.
+    pub(super) moved_owner_epoch: Mutex<Option<u64>>,
 }
 
-/// How the fake answers `Queue`: pass to Shadow, hold until released, or lose every send.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) enum Malformed {
+    #[default]
+    Sound,
+    NoPhase,
+    UnknownPhase,
+    OtherRequest,
+}
+
+impl Malformed {
+    fn spoil(self, receipt: &mut v1::Receipt) {
+        match self {
+            Self::Sound => {}
+            Self::NoPhase => receipt.phase = None,
+            Self::UnknownPhase => receipt.phase = Some(99),
+            Self::OtherRequest => receipt.client_request_id = "another-request".into(),
+        }
+    }
+}
+
+/// How the fake answers a queued `Send`: pass to Shadow, hold until released, or lose every send.
 #[derive(Default)]
-enum QueueMode {
+pub(super) enum QueueMode {
     #[default]
     Delegate,
     Gate {
@@ -165,7 +198,6 @@ impl FakeClient {
 
 impl AkortClient for FakeClient {
     delegate! {
-        list_projects(ListProjectsRequest) -> ListProjectsResponse;
         list_imports(ListImportsRequest) -> ListImportsResponse;
         list_import_items(ListImportItemsRequest) -> ListImportItemsResponse;
         list_missions(ListMissionsRequest) -> ListMissionsResponse;
@@ -180,8 +212,6 @@ impl AkortClient for FakeClient {
         list_artifacts(ListArtifactsRequest) -> ListArtifactsResponse;
         list_chunks(ListChunksRequest) -> ListChunksResponse;
         list_thread_read_grants(ListThreadReadGrantsRequest) -> ListThreadReadGrantsResponse;
-        get_receipt(ReceiptQuery) -> ReceiptLookup;
-        create_project(CreateProjectRequest) -> Receipt;
         preview_import(PreviewImportRequest) -> Receipt;
         stage_import(StageImportRequest) -> Receipt;
         commit_import(CommitImportRequest) -> Receipt;
@@ -189,7 +219,6 @@ impl AkortClient for FakeClient {
         remove_import(RemoveImportRequest) -> Receipt;
         create_mission(CreateMissionRequest) -> Receipt;
         archive_mission(ArchiveMissionRequest) -> Receipt;
-        send(SendRequest) -> Receipt;
         edit_queue(EditQueueRequest) -> Receipt;
         steer(SteerRequest) -> Receipt;
         update_stage(UpdateStageRequest) -> Receipt;
@@ -201,7 +230,6 @@ impl AkortClient for FakeClient {
         revoke_thread_read_grant(RevokeThreadReadGrantRequest) -> Receipt;
         list_subtree(ListSubtreeRequest) -> ListSubtreeResponse;
         list_ancestors(ListAncestorsRequest) -> ListAncestorsResponse;
-        list_folded_milestones(ListFoldedMilestonesRequest) -> ListFoldedMilestonesResponse;
         list_wave_members(ListWaveMembersRequest) -> ListWaveMembersResponse;
         list_watchers(ListWatchersRequest) -> ListWatchersResponse;
         list_watcher_runs(ListWatcherRunsRequest) -> ListWatcherRunsResponse;
@@ -226,7 +254,6 @@ impl AkortClient for FakeClient {
         list_recovery_outcomes(ListRecoveryOutcomesRequest) -> ResumeAllResponse;
         list_nodes(ListNodesRequest) -> ListNodesResponse;
         list_edges(ListEdgesRequest) -> ListEdgesResponse;
-        list_delta(ListDeltaRequest) -> ListDeltaResponse;
         list_findings(ListFindingsRequest) -> ListFindingsResponse;
         list_milestones(ListMilestonesRequest) -> ListMilestonesResponse;
         list_milestone_range(ListMilestoneRangeRequest) -> ListMilestoneRangeResponse;
@@ -308,8 +335,6 @@ impl AkortClient for FakeClient {
         list_waiters(ListWaitersRequest) -> ListWaitersResponse;
         list_host_receipts(ListHostReceiptsRequest) -> ListHostReceiptsResponse;
         list_handoffs(ListHandoffsRequest) -> ListHandoffsResponse;
-        begin_pairing(BeginPairingRequest) -> Receipt;
-        pair_device(PairDeviceRequest) -> Receipt;
         revoke_device(RevokeDeviceRequest) -> Receipt;
         link_environment(LinkEnvironmentRequest) -> Receipt;
         unlink_environment(UnlinkEnvironmentRequest) -> Receipt;
@@ -355,6 +380,20 @@ impl AkortClient for FakeClient {
         }
     }
 
+    fn list_project_records(
+        &self,
+        request: v1::ListProjectRecordsRequest,
+    ) -> Rpc<v1::ListProjectRecordsResponse> {
+        self.inner.list_project_records(request)
+    }
+
+    fn list_scheduled_tasks(
+        &self,
+        request: v1::ListScheduledTasksRequest,
+    ) -> Rpc<v1::ListScheduledTasksResponse> {
+        self.inner.list_scheduled_tasks(request)
+    }
+
     fn answer_request(&self, request: v1::AnswerRequestRequest) -> Rpc<v1::Receipt> {
         let receipt = completed(request.meta.as_ref(), "requests", &request.request_id);
         self.state.answered.lock().push(request);
@@ -394,14 +433,14 @@ impl AkortClient for FakeClient {
         }))
     }
 
-    fn get_update_status(&self, _request: v1::GetUpdateStatusRequest) -> Rpc<v1::UpdateStatus> {
-        ready_rpc(
-            self.state
-                .update_status
-                .lock()
-                .clone()
-                .ok_or_else(|| ClientError::IncompatibleProtocol("no updater".into())),
-        )
+    fn get_update_status(&self, request: v1::GetUpdateStatusRequest) -> Rpc<v1::UpdateStatus> {
+        if *self.state.no_updater.lock() {
+            return ready_rpc(Err(ClientError::IncompatibleProtocol("no updater".into())));
+        }
+        match self.state.update_status.lock().clone() {
+            Some(status) => ready_rpc(Ok(status)),
+            None => self.inner.get_update_status(request),
+        }
     }
 
     fn check_for_update(&self, request: v1::CheckForUpdateRequest) -> Rpc<v1::Receipt> {
@@ -438,7 +477,34 @@ impl AkortClient for FakeClient {
         self.inner.stage_batch(request)
     }
 
-    fn queue(&self, request: v1::QueueRequest) -> Rpc<v1::Receipt> {
+    fn get_receipt(&self, query: v1::ReceiptQuery) -> Rpc<v1::ReceiptLookup> {
+        let is_sent = |id: &str| {
+            let queued = self.state.queued.lock();
+            queued
+                .iter()
+                .any(|sent| sent.meta.as_ref().unwrap().client_request_id == id)
+        };
+        if *self.state.lookups_fail_after_send.lock() && is_sent(&query.client_request_id) {
+            return ready_rpc(Err(ClientError::Transport("link down".into())));
+        }
+        if *self.state.empty_lookups.lock() {
+            return ready_rpc(Ok(v1::ReceiptLookup::default()));
+        }
+        let malformed = *self.state.malformed_receipts.lock();
+        let lookup = self.inner.get_receipt(query);
+        Box::pin(async move {
+            let mut answer = lookup.await?;
+            if let Some(v1::receipt_lookup::Lookup::Receipt(receipt)) = &mut answer.lookup {
+                malformed.spoil(receipt);
+            }
+            Ok(answer)
+        })
+    }
+
+    fn send(&self, request: v1::SendRequest) -> Rpc<v1::Receipt> {
+        if request.delivery_mode != Some(v1::SendDeliveryMode::Queue as i32) {
+            return self.inner.send(request);
+        }
         self.state.queued.lock().push(request.clone());
         if *self.state.queue_accept_any_fence.lock() {
             *self.state.delivered.lock() += 1;
@@ -456,17 +522,40 @@ impl AkortClient for FakeClient {
         if self.state.fail_ids.lock().contains(&id) {
             return ready_rpc(Err(ClientError::Transport("reply lost".into())));
         }
+        if let Some(current) = *self.state.moved_owner_epoch.lock() {
+            let target = request.meta.as_ref().and_then(|m| m.target.clone());
+            if target.as_ref().map(|t| t.owner_epoch) != Some(current) {
+                return ready_rpc(Ok(v1::Receipt {
+                    client_request_id: id,
+                    target,
+                    phase: Some(v1::ReceiptPhase::Rejected as i32),
+                    revision: current,
+                    issue: Some(v1::Issue {
+                        code: Some(v1::IssueCode::RevisionConflict as i32),
+                        current_revision: Some(current),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }));
+            }
+        }
         let mode = std::mem::take(&mut *self.state.queue_mode.lock());
         let state = self.state.clone();
         let deliver = move |call: Rpc<v1::Receipt>| -> Rpc<v1::Receipt> {
             Box::pin(async move {
-                let receipt = call.await?;
+                let mut receipt = call.await?;
+                state.malformed_receipts.lock().spoil(&mut receipt);
                 *state.delivered.lock() += 1;
+                let mut lost = state.lost_replies.lock();
+                if *lost > 0 {
+                    *lost -= 1;
+                    return Err(ClientError::Transport("reply lost".into()));
+                }
                 Ok(receipt)
             })
         };
         match mode {
-            QueueMode::Delegate => deliver(self.inner.queue(request)),
+            QueueMode::Delegate => deliver(self.inner.send(request)),
             QueueMode::Fail => {
                 *self.state.queue_mode.lock() = QueueMode::Fail;
                 ready_rpc(Err(ClientError::Transport("reply lost".into())))
@@ -476,7 +565,7 @@ impl AkortClient for FakeClient {
                 Box::pin(async move {
                     let _ = entered.send(());
                     let _ = release.await;
-                    deliver(inner.queue(request)).await
+                    deliver(inner.send(request)).await
                 })
             }
         }
@@ -558,10 +647,27 @@ impl AkortClient for FakeClient {
 }
 
 /// A non-Shadow session (no `ShadowControls`) over a Shadow world with scripted Wave 4 RPCs.
-fn fake_session(state: Arc<FakeState>) -> (Arc<MobileSession>, akort_client::ShadowControls) {
-    let scope = test_scope();
+pub(super) fn fake_session(
+    state: Arc<FakeState>,
+) -> (Arc<MobileSession>, akort_client::ShadowControls) {
+    let (connected, controls) = fake_client(state);
+    let session = session_on(connected, Arc::new(MobileDeviceStorage::in_memory()));
+    ready(&session);
+    (session, controls)
+}
+
+pub(super) fn session_on(
+    host: ConnectedClient,
+    storage: Arc<MobileDeviceStorage>,
+) -> Arc<MobileSession> {
+    MobileSession::from_connected(host, test_scope(), storage, DEFAULT_MAX_ROWS).unwrap()
+}
+
+pub(super) fn fake_client(
+    state: Arc<FakeState>,
+) -> (ConnectedClient, akort_client::ShadowControls) {
     let (backend, controls) = ShadowBackend::atlas();
-    let backend = backend.with_device_id(scope.device_id.clone());
+    let backend = backend.with_device_id(test_scope().device_id);
     let connected = ConnectedClient {
         client: Arc::new(FakeClient {
             inner: Arc::new(backend),
@@ -571,15 +677,7 @@ fn fake_session(state: Arc<FakeState>) -> (Arc<MobileSession>, akort_client::Sha
         host_pins: None,
         mesh: None,
     };
-    let session = MobileSession::from_connected(
-        connected,
-        scope,
-        Arc::new(MobileDeviceStorage::in_memory()),
-        DEFAULT_MAX_ROWS,
-    )
-    .unwrap();
-    ready(&session);
-    (session, controls)
+    (connected, controls)
 }
 
 fn source_input(id: &str, identity: &str, priority: u32) -> MobileAccountSourceInput {
@@ -1807,7 +1905,9 @@ fn update_status_projects_and_every_update_action_reaches_the_wire() {
         ..Default::default()
     });
 
-    let (unsupported, _) = fake_session(Arc::new(FakeState::default()));
+    let old_host = Arc::new(FakeState::default());
+    let (unsupported, _) = fake_session(old_host.clone());
+    *old_host.no_updater.lock() = true;
     assert!(matches!(
         unsupported.refresh_update_status(),
         Err(MobileError::Unsupported { .. })
@@ -1872,9 +1972,15 @@ fn update_status_projects_and_every_update_action_reaches_the_wire() {
 #[test]
 fn offline_outbox_entries_can_be_edited_and_cancelled() {
     let session = shadow_session();
+    load_agents(&session);
     session.set_offline(true);
     let queued = session
-        .queue_message(THREAD_COORDINATOR.to_owned(), "first draft".to_owned())
+        .queue_message_fenced(
+            ENV_LOCAL.to_owned(),
+            THREAD_COORDINATOR.to_owned(),
+            "first draft".to_owned(),
+            new_request_id(),
+        )
         .unwrap();
     assert_eq!(queued.phase, MobileReceiptPhase::PendingOffline);
     let id = queued.client_request_id;
@@ -2189,13 +2295,47 @@ fn route_execution_mode_round_trips_onto_the_wire() {
 }
 
 fn queue_offline(session: &Arc<MobileSession>, body: &str) -> String {
+    queue_offline_in(session, THREAD_COORDINATOR, body)
+}
+
+pub(super) fn queue_offline_in(
+    session: &Arc<MobileSession>,
+    thread_id: &str,
+    body: &str,
+) -> String {
+    load_agents(session);
     session.set_offline(true);
     let receipt = session
-        .queue_message(THREAD_COORDINATOR.to_owned(), body.to_owned())
+        .queue_message_fenced(
+            ENV_LOCAL.to_owned(),
+            thread_id.to_owned(),
+            body.to_owned(),
+            new_request_id(),
+        )
         .unwrap();
     assert_eq!(receipt.phase, MobileReceiptPhase::PendingOffline);
     session.set_offline(false);
     receipt.client_request_id
+}
+
+/// A thread belongs to a mission only once the agents of its tree are loaded.
+pub(super) fn load_agents(session: &Arc<MobileSession>) {
+    session.open_mission_tree(MISSION_LIVE.to_owned(), AGENT_COORDINATOR.to_owned());
+    session
+        .wait_until(
+            |s| {
+                let loaded = |id: &str| s.agents.iter().any(|agent| agent.id == id);
+                loaded(AGENT_COORDINATOR) && loaded(AGENT_MAP_VIEW)
+            },
+            TIMEOUT,
+        )
+        .unwrap();
+}
+
+pub(super) fn send_error(session: &Arc<MobileSession>, id: &str) -> Option<String> {
+    let outbox = session.snapshot().outbox;
+    let draft = outbox.into_iter().find(|e| e.client_request_id == id);
+    draft.expect("the draft is in the outbox").send_error
 }
 
 fn is_conflict<T: std::fmt::Debug>(result: Result<T, MobileError>) -> bool {
@@ -2220,7 +2360,7 @@ fn outbox_edit_and_cancel_are_refused_while_flush_owns_the_entry() {
     };
     entered_rx
         .recv_timeout(TIMEOUT)
-        .expect("flush reached Queue");
+        .expect("flush reached the queued send");
 
     assert!(is_conflict(
         session.edit_outbox_entry(id.clone(), "edited body".to_owned())
@@ -2261,10 +2401,8 @@ fn outbox_edit_and_cancel_are_refused_while_an_uncertain_send_awaits_reconciliat
     let id = queue_offline(&session, "uncertain body");
     *state.queue_mode.lock() = QueueMode::Fail;
 
-    assert!(matches!(
-        session.flush_outbox(),
-        Err(MobileError::Transport { .. })
-    ));
+    assert!(session.flush_outbox().unwrap().is_empty());
+    assert!(send_error(&session, &id).unwrap().contains("reply lost"));
     let scope = session.scope().clone();
     assert!(session.storage().has_pending_intent(&scope, &id));
     assert!(session.store().snapshot().pending.contains_key(&id));
@@ -2434,7 +2572,12 @@ fn discard_retired_intents_with_no_ids_keeps_the_warning_until_ids_are_passed() 
     let queued = storage
         .enqueue_offline_queue_fenced(&scope, "thread-1", "queued under the old enrollment", 0, 0)
         .unwrap();
-    let hosts_json = serde_json::json!({
+    let owner = ["principal-retired", "device-retired-current"];
+    let framed: Vec<u8> = owner
+        .iter()
+        .flat_map(|id| [&(id.len() as u64).to_be_bytes()[..], id.as_bytes()].concat())
+        .collect();
+    let hosts_json = serde_json::json!({ "owner": owner, "content": {
         env: {
             "env_id": env,
             "address": "100.64.0.7:7443",
@@ -2453,9 +2596,9 @@ fn discard_retired_intents_with_no_ids_keeps_the_warning_until_ids_are_passed() 
             "device_ed25519_pub": vec![0u8; 32],
             "retired_device_ids": ["device-retired-old"]
         }
-    });
+    }});
     std::fs::write(
-        dir.join("hosts__principal-retired__device-retired-current.json"),
+        dir.join(format!("hosts__{}.json", sha256_hex(&framed))),
         serde_json::to_vec(&hosts_json).unwrap(),
     )
     .unwrap();
@@ -2665,7 +2808,8 @@ fn restore_settling_a_queued_send_never_leaves_an_editable_row() {
     let (session, _) = fake_session(state.clone());
     let id = queue_offline(&session, "settles on restore");
     *state.queue_mode.lock() = QueueMode::Fail;
-    assert!(session.flush_outbox().is_err());
+    assert!(session.flush_outbox().unwrap().is_empty());
+    assert!(send_error(&session, &id).unwrap().contains("reply lost"));
     let scope = session.scope().clone();
     assert!(session.storage().has_pending_intent(&scope, &id));
 
@@ -2708,7 +2852,7 @@ fn restore_settling_a_queued_send_never_leaves_an_editable_row() {
 }
 
 #[test]
-fn clearing_an_unclaimed_intent_retires_its_queued_row_in_the_same_write() {
+fn a_receipt_retires_the_queued_row_and_its_intent_in_the_same_write() {
     use akort_client::{DeviceStorage, LocalBatch, PendingIntent};
     let storage = MobileDeviceStorage::in_memory();
     let scope = test_scope();
@@ -2720,7 +2864,7 @@ fn clearing_an_unclaimed_intent_retires_its_queued_row_in_the_same_write() {
     let mut put = LocalBatch::new(scope.clone());
     put.put_intents.push(PendingIntent {
         client_request_id: id.clone(),
-        method: "queue".to_owned(),
+        method: "send".to_owned(),
         payload: Vec::new(),
     });
     rt.block_on(storage.commit(put)).unwrap();
@@ -2728,6 +2872,11 @@ fn clearing_an_unclaimed_intent_retires_its_queued_row_in_the_same_write() {
 
     let mut settle = LocalBatch::new(scope.clone());
     settle.remove_intents.push(id.clone());
+    settle.settled.push(v1::Receipt {
+        client_request_id: id.clone(),
+        phase: Some(v1::ReceiptPhase::Completed as i32),
+        ..Default::default()
+    });
     rt.block_on(storage.commit(settle)).unwrap();
     assert!(storage.list_offline_queue(&scope).unwrap().is_empty());
     assert_eq!(
@@ -2768,64 +2917,27 @@ fn fetch_artifact_rejects_empty_non_final_chunks_but_serves_empty_artifacts() {
     assert_eq!((empty.total_bytes, empty.bytes.len()), (0, 0));
 }
 
-/// Leaves `client_request_id` exactly as an earlier flush whose reply was lost would: a persisted, unsettled Queue intent.
-fn uncertain_queue_send(session: &Arc<MobileSession>, client_request_id: &str, body: &str) {
-    let store = session.store().clone();
-    let scope = session.scope().clone();
-    tokio::runtime::Runtime::new()
-        .unwrap()
-        .block_on(async move {
-            let message_ref = store
-                .stage(v1::StagePurpose::MessageBody, body.as_bytes().to_vec())
-                .await
-                .unwrap();
-            let entity_id = store
-                .snapshot()
-                .agent_by_thread(THREAD_COORDINATOR)
-                .and_then(|a| a.r#ref.as_ref().map(|r| r.id.clone()));
-            let request = v1::QueueRequest {
-                meta: Some(v1::CommandMeta {
-                    client_request_id: client_request_id.to_owned(),
-                    target: Some(v1::Target {
-                        environment_id: scope.environment_id.clone(),
-                        thread_id: Some(THREAD_COORDINATOR.to_owned()),
-                        entity_id,
-                        ..Default::default()
-                    }),
-                    expected_revision: 0,
-                    device_id: scope.device_id.clone(),
-                }),
-                message_ref: Some(message_ref),
-            };
-            assert!(
-                store
-                    .submit(akort_client::Command::Queue(request))
-                    .await
-                    .is_err()
-            );
-        });
-}
-
 #[test]
 fn partially_settled_restore_retires_the_delivered_row_and_guards_the_rest() {
     let state = Arc::new(FakeState::default());
     let (session, _) = fake_session(state.clone());
-    let a = queue_offline(&session, "first body");
-    let b = queue_offline(&session, "second body");
-    let (settled, failing) = if a < b { (a, b) } else { (b, a) };
+    let settled = queue_offline(&session, "first body");
+    let failing = queue_offline_in(&session, THREAD_MAP_VIEW, "second body");
     *state.fail_ids.lock() = [settled.clone(), failing.clone()].into();
-    for id in [&settled, &failing] {
-        uncertain_queue_send(&session, id, "body");
-    }
+    assert!(session.flush_outbox().unwrap().is_empty());
     let scope = session.scope().clone();
     assert!(session.storage().has_pending_intent(&scope, &settled));
     assert!(session.storage().has_pending_intent(&scope, &failing));
 
     *state.fail_ids.lock() = [failing.clone()].into();
-    assert!(matches!(
-        session.flush_outbox(),
-        Err(MobileError::Transport { .. })
-    ));
+    let receipts = session.flush_outbox().unwrap();
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(receipts[0].client_request_id, settled);
+    assert!(
+        send_error(&session, &failing)
+            .unwrap()
+            .contains("reply lost")
+    );
     assert_eq!(*state.delivered.lock(), 1);
     assert!(!session.storage().has_pending_intent(&scope, &settled));
     assert!(matches!(
@@ -3061,15 +3173,16 @@ fn suspend_resume_and_fenced_outbox_auto_flush() {
     assert!(session.is_suspended());
     assert!(session.is_offline());
 
-    let pending = session
-        .queue_message_fenced(
-            THREAD_COORDINATOR.to_owned(),
-            "queued while backgrounded".to_owned(),
+    session
+        .storage()
+        .enqueue_offline_queue_fenced(
+            session.scope(),
+            THREAD_COORDINATOR,
+            "queued while backgrounded",
             42,
             9,
         )
         .unwrap();
-    assert_eq!(pending.phase, MobileReceiptPhase::PendingOffline);
     assert_eq!(session.storage().offline_pending_count(session.scope()), 1);
 
     // Resuming re-establishes sync and automatically flushes the fenced outbox entry.
@@ -3088,6 +3201,119 @@ fn suspend_resume_and_fenced_outbox_auto_flush() {
     let meta = wire.meta.expect("meta");
     assert_eq!(meta.expected_revision, 42);
     assert_eq!(meta.target.expect("target").owner_epoch, 9);
+    session.close();
+}
+
+/// The refused draft is on screen with its reason, survives another flush unsent, and leaves only when discarded.
+fn assert_refused_until_discarded(
+    session: &Arc<MobileSession>,
+    state: &FakeState,
+    id: &str,
+    body: &str,
+) {
+    let sends = state.queued.lock().len();
+    let outbox = session.snapshot().outbox;
+    assert_eq!(outbox.len(), 1);
+    assert_eq!(
+        (
+            outbox[0].client_request_id.as_str(),
+            outbox[0].body.as_str(),
+            outbox[0].refused_code.as_deref(),
+        ),
+        (id, body, Some("RevisionConflict"))
+    );
+    assert!(session.flush_outbox().unwrap().is_empty());
+    assert_eq!(state.queued.lock().len(), sends, "never sent again");
+    assert_eq!(session.snapshot().outbox.len(), 1);
+    assert!(is_conflict(
+        session.edit_outbox_entry(id.to_owned(), "changed".to_owned())
+    ));
+    assert!(session.cancel_outbox_entry(id.to_owned()).unwrap());
+    assert!(session.snapshot().outbox.is_empty());
+}
+
+#[test]
+fn a_draft_from_before_a_change_of_owner_is_refused_on_reconnect_and_stays_visible() {
+    let state = Arc::new(FakeState::default());
+    let (session, _) = fake_session(state.clone());
+    let id = queue_offline(&session, "for the old owner");
+    *state.moved_owner_epoch.lock() = Some(2);
+
+    let receipts = session.flush_outbox().unwrap();
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(receipts[0].phase, MobileReceiptPhase::Rejected);
+    assert_eq!(*state.delivered.lock(), 0);
+    assert_refused_until_discarded(&session, &state, &id, "for the old owner");
+    session.close();
+}
+
+#[test]
+fn a_lost_send_refused_after_a_change_of_owner_stays_visible() {
+    let state = Arc::new(FakeState::default());
+    let (session, _) = fake_session(state.clone());
+    let id = queue_offline(&session, "sent into the void");
+    *state.queue_mode.lock() = QueueMode::Fail;
+    assert!(session.flush_outbox().unwrap().is_empty());
+    assert!(send_error(&session, &id).unwrap().contains("reply lost"));
+    assert!(session.storage().has_pending_intent(session.scope(), &id));
+
+    *state.queue_mode.lock() = QueueMode::Delegate;
+    *state.moved_owner_epoch.lock() = Some(2);
+    session.flush_outbox().unwrap();
+    assert!(!session.storage().has_pending_intent(session.scope(), &id));
+    assert_eq!(*state.delivered.lock(), 0);
+    assert_refused_until_discarded(&session, &state, &id, "sent into the void");
+    session.close();
+}
+
+#[test]
+fn a_draft_with_the_same_owner_is_delivered_although_the_agent_moved() {
+    let state = Arc::new(FakeState::default());
+    let (session, controls) = fake_session(state.clone());
+    load_agents(&session);
+    let snap = session.snapshot();
+    let owner_epoch = session.store().snapshot().missions[MISSION_LIVE].owner_epoch;
+    assert_ne!(owner_epoch, 0, "a mission always has an owner epoch");
+    let revision = |snap: &MobileSnapshot| {
+        let mut agents = snap.agents.iter();
+        agents.find(|a| a.id == AGENT_COORDINATOR).unwrap().revision
+    };
+    let before = revision(&snap);
+
+    session.set_offline(true);
+    session
+        .queue_message_fenced(
+            ENV_LOCAL.to_owned(),
+            THREAD_COORDINATOR.to_owned(),
+            "still yours".to_owned(),
+            new_request_id(),
+        )
+        .unwrap();
+    inject(
+        &controls,
+        ScenarioInput::LinkDown {
+            agent_ids: vec![AGENT_COORDINATOR.to_owned()],
+        },
+    );
+    inject(
+        &controls,
+        ScenarioInput::LinkUp {
+            recovery_paused: Vec::new(),
+        },
+    );
+    session.set_offline(false);
+    session
+        .wait_until(move |s| revision(s) > before, TIMEOUT)
+        .unwrap();
+
+    let receipts = session.flush_outbox().unwrap();
+    assert_eq!(receipts.len(), 1);
+    assert!(is_completed(&receipts[0]), "{:?}", receipts[0]);
+    let wire = state.queued.lock().pop().expect("wire send request");
+    let meta = wire.meta.expect("meta");
+    assert_eq!(meta.expected_revision, 0);
+    assert_eq!(meta.target.expect("target").owner_epoch, owner_epoch);
+    assert!(session.snapshot().outbox.is_empty());
     session.close();
 }
 

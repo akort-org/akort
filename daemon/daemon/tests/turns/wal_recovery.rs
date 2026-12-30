@@ -6,20 +6,45 @@ use common::*;
 
 const ENV: &str = "env-wal";
 
-fn create_project(daemon_env: &str, request_id: &str) -> v1::CreateProjectRequest {
-    v1::CreateProjectRequest {
+fn create_project(daemon_env: &str, request_id: &str) -> v1::UpsertProjectRequest {
+    v1::UpsertProjectRequest {
         meta: Some(v1::CommandMeta {
             client_request_id: request_id.to_owned(),
             target: Some(target(daemon_env)),
             expected_revision: 0,
             device_id: "desktop-local".into(),
         }),
+        name: "atlas".into(),
         workspace_ref: Some(v1::Ref {
             kind: "workspaces".into(),
             id: "atlas".into(),
             ..Default::default()
         }),
+        settings: None,
     }
+}
+
+/// Pins `agent` and leaves its turn open, so a queued message waits.
+async fn keep_busy(daemon: &AkortDaemon, agent: &str) {
+    let agent = agent.to_owned();
+    daemon
+        .host(move |tx| {
+            tx.put(v1::Pin {
+                r#ref: Some(tx.make_ref("pins", &agent, 1)),
+                agent_id: agent.clone(),
+                generation: 1,
+                ..Default::default()
+            });
+            let mut row = tx.get::<v1::Agent>(&agent).cloned().expect("agent");
+            row.state = Some(v1::AgentState::Running as i32);
+            tx.put(row);
+            let meta = tx.internal().agents.get_mut(&agent).expect("agent meta");
+            meta.turn_settled = false;
+            Ok(())
+        })
+        .await
+        .expect("host")
+        .expect("keep the agent busy");
 }
 
 #[tokio::test]
@@ -71,23 +96,16 @@ async fn receipts_events_and_projection_survive_restart() {
             .expect("mission")
     });
 
-    let queue_rid = rid();
-    let queue_request = v1::QueueRequest {
-        meta: Some(v1::CommandMeta {
-            client_request_id: queue_rid.clone(),
-            target: Some(v1::Target {
-                entity_id: Some(root_id.clone()),
-                ..target(ENV)
-            }),
-            expected_revision: 0,
-            device_id: "desktop-local".into(),
-        }),
-        message_ref: Some(v1::Ref {
-            kind: "messages".into(),
-            id: "Check the offline state too.".into(),
-            ..Default::default()
-        }),
+    keep_busy(&daemon, &root_id).await;
+    let text = "Check the offline state too.";
+    let message = staged_message(&daemon, &owner(), target(ENV), text).await;
+    let root = v1::Target {
+        entity_id: Some(root_id.clone()),
+        ..target(ENV)
     };
+    let queue_request = queue_send(root, message);
+    let queue_meta = queue_request.meta.as_ref().expect("meta");
+    let queue_rid = queue_meta.client_request_id.clone();
     let queued = daemon
         .submit(&owner(), queue_request.clone())
         .await

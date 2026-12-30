@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use akort_client::v1::AgentState;
-use akort_client::{AkortStore, StoreSnapshot, ThreadPin};
+use akort_client::{AkortStore, InterestPhase, StoreSnapshot, ThreadPin};
 
 use super::super::interest_live_at_least;
 use crate::composer::delivery::ActiveTurn;
@@ -170,6 +170,30 @@ impl ThreadTurns {
 
     pub(in crate::session) fn is_current(&self, snapshot: &StoreSnapshot, thread_id: &str) -> bool {
         self.interests.follow(snapshot, thread_id)
+    }
+
+    /// Why no interest can load the transcript of `thread_id`; `None` while one of them has it or still tries.
+    pub(super) fn load_failure(
+        &self,
+        snapshot: &StoreSnapshot,
+        thread_id: &str,
+    ) -> Option<Arc<str>> {
+        self.interests.with(|interests| {
+            let mut failure = None;
+            for (id, coverage) in interests {
+                if coverage.thread_id != thread_id {
+                    continue;
+                }
+                let status = snapshot.interest(id)?;
+                match &status.phase {
+                    InterestPhase::Failed(reason) if status.generation >= coverage.generation => {
+                        failure = Some(Arc::clone(reason));
+                    }
+                    _ => return None,
+                }
+            }
+            failure
+        })
     }
 
     /// The live interests in the queue of `thread_id`.

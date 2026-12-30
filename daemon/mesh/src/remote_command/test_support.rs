@@ -106,7 +106,6 @@ pub async fn fixture_on(host: &TestHost) -> Fx {
                 holder_id: "d1".into(),
                 fence: 1,
                 acquired_at: None,
-                revoking: false,
                 ..Default::default()
             };
             tx.put(lease);
@@ -137,7 +136,6 @@ pub fn command(
         dispatch_fence: fence,
         lease_id: fx.lease.0.clone(),
         lease_fence: fx.lease.1,
-        command_label: "build".into(),
         argv: vec!["/bin/true".into()],
     });
     request.extensions_mut().insert(peer_ctx(env));

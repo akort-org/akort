@@ -9,7 +9,7 @@ use crate::harness::{set_mcp_server, update_role};
 use crate::mcp::ExternalMcpPool;
 use crate::mcp::drain::spawn_mcp_drain_consumer;
 use crate::role_config::RoleConfigOverride;
-use crate::staging::{STAGED_BATCH_KIND, digest as staged_digest};
+use crate::staging::digest as staged_digest;
 use crate::storage::Decision;
 
 fn http_config(url: &str, roles: &[&str], approval: bool) -> v1::McpServerConfig {
@@ -263,14 +263,6 @@ async fn set_mcp_server_validates_typed_config_at_the_boundary_without_echo() {
         )),
         ..Default::default()
     };
-    let staged_ref = v1::SetMcpServerRequest {
-        config_ref: Some(v1::Ref {
-            kind: STAGED_BATCH_KIND.into(),
-            id: "mcp-gh-staged".into(),
-            ..Default::default()
-        }),
-        ..set_request(&env, "gh", A::Add, None)
-    };
     let cases = [
         (
             set_request(
@@ -320,7 +312,6 @@ async fn set_mcp_server_validates_typed_config_at_the_boundary_without_echo() {
             ),
             "config.stdio.args[0]",
         ),
-        (staged_ref, "config_ref"),
         (set_request(&env, "gh", A::Add, None), "config"),
     ];
     for (request, field) in cases {

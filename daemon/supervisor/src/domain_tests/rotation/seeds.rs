@@ -164,7 +164,7 @@ async fn seed_resolves_after_reopening_the_store() {
     daemon.shutdown();
     drop(daemon);
 
-    let reopened = AkortDaemon::open(
+    let reopened = crate::domain_tests::open(
         DaemonConfig::new(&dir.0).with_clock(Arc::new(ManualClock::new(at(11, 0)))),
     )
     .unwrap();

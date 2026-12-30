@@ -391,12 +391,26 @@ pub fn enqueue_system_wake(
     text: String,
     attachment: Option<v1::Ref>,
 ) -> Result<(), Rejection> {
+    match push_system_notice(tx, agent_id, key, text, attachment)? {
+        true => wake_if_idle(tx, agent_id),
+        false => Ok(()),
+    }
+}
+
+/// [`enqueue_system_wake`] without starting a turn; false when the inbox already holds `key`.
+pub(super) fn push_system_notice(
+    tx: &mut Tx,
+    agent_id: &str,
+    key: &str,
+    text: String,
+    attachment: Option<v1::Ref>,
+) -> Result<bool, Rejection> {
     let agent = tx
         .get::<v1::Agent>(agent_id)
         .cloned()
         .ok_or_else(not_found)?;
     if inbox_holds(tx, agent_id, key) {
-        return Ok(());
+        return Ok(false);
     }
     let ordinal = super::citations::next_ordinal(tx, &agent.thread_id)?;
     let id = tx.next_id("transcript");
@@ -426,7 +440,7 @@ pub fn enqueue_system_wake(
             transcript_id: id,
             claimed_by: None,
         });
-    wake_if_idle(tx, agent_id)
+    Ok(true)
 }
 
 /// Whether `key` is still waiting in the agent's inbox.
@@ -458,12 +472,17 @@ pub(crate) fn withdraw_system_wake(tx: &mut Tx, agent_id: &str, key: &str) {
     }
 }
 
-/// Turn-boundary hook: promotes queued Send items before waking system inbox.
+/// Turn-boundary hook: continues the agent, then whoever waits for the account its turn may have freed.
 pub fn on_turn_settled(tx: &mut Tx, agent_id: &str) -> Result<(), Rejection> {
-    if super::delivery::promote_next_queued_send(tx, agent_id, false)? {
-        return Ok(());
+    wake_if_idle(tx, agent_id)?;
+    super::delivery::hold_unroutable(tx, agent_id)?;
+    let account = tx
+        .get::<v1::Pin>(agent_id)
+        .map(|pin| pin.account_key.clone());
+    if let Some(account) = account {
+        super::blockers::account_freed(tx, &account, None);
     }
-    wake_if_idle(tx, agent_id)
+    Ok(())
 }
 
 /// Placeholder text of a wake Send; its claim carries the inbox instead.
@@ -487,9 +506,50 @@ fn outbox_state(tx: &Tx, intent_key: &str) -> Result<Option<String>, Rejection> 
         .map_err(sql_err)
 }
 
-/// Gives an idle agent with a non-empty inbox one ordinary Send; a queued or running turn drains it instead.
+/// Goes on after a delivery that ended without a turn. The inbox keeps its backoff: a failure never wakes at once.
+pub(super) fn continue_after_failure(tx: &mut Tx, agent_id: &str) -> Result<(), Rejection> {
+    retry_waiting_work(tx, agent_id)?;
+    super::delivery::hold_unroutable(tx, agent_id)
+}
+
+/// Retries the parked route and the queue; the inbox only behind a parked route, see [`continue_on_route`].
+pub(super) fn retry_waiting_work(tx: &mut Tx, agent_id: &str) -> Result<(), Rejection> {
+    match super::blockers::retry_parked_route(tx, agent_id)? {
+        true => continue_on_route(tx, agent_id),
+        false => super::delivery::start_queued_work(tx, agent_id).map(drop),
+    }
+}
+
+/// Goes on once the agent's route is settled: its queue starts now, but an inbox with a retry time keeps it, and an
+/// open request keeps every inbox back. One without a retry time had only waited for the route.
+pub(crate) fn continue_on_route(tx: &mut Tx, agent_id: &str) -> Result<(), Rejection> {
+    if start_next_work(tx, agent_id)? || super::start_gate::has_open_request(tx, agent_id) {
+        return Ok(());
+    }
+    let meta = tx.internal_ref().agents.get(agent_id);
+    match meta.is_some_and(|meta| meta.wake_retry_at_ms.is_none()) {
+        true => wake_if_idle(tx, agent_id),
+        false => Ok(()),
+    }
+}
+
+/// Settles the parked route if it may land, then starts the next queued message; `true` when one started.
+fn start_next_work(tx: &mut Tx, agent_id: &str) -> Result<bool, Rejection> {
+    super::blockers::retry_parked_route(tx, agent_id)?;
+    super::delivery::start_queued_work(tx, agent_id)
+}
+
+/// The one retry of everything an agent waits with: its parked route, then its queue, then its inbox. A queued or
+/// running turn drains the inbox itself; otherwise an idle agent gets one ordinary Send for it.
 #[doc(hidden)]
 pub fn wake_if_idle(tx: &mut Tx, agent_id: &str) -> Result<(), Rejection> {
+    if start_next_work(tx, agent_id)? {
+        return Ok(());
+    }
+    // A wake Send now would be the open work that keeps a decided route from landing; its landing wakes the agent.
+    if crate::scheduler::parked_decision(tx, agent_id)?.is_some() {
+        return Ok(());
+    }
     let Some(agent) = tx.get::<v1::Agent>(agent_id).cloned() else {
         return Ok(());
     };

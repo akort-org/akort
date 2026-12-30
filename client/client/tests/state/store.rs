@@ -180,18 +180,18 @@ async fn lost_queue_reply_reconciles_to_exactly_one_item() {
         .await
         .unwrap();
     inject(&controls, ScenarioInput::LoseNextReply).await;
-    let request = v1::QueueRequest {
-        meta: meta(
+    let request = queued_send(
+        meta(
             v1::Target {
                 thread_id: Some(THREAD_COORDINATOR.into()),
                 ..target()
             },
             0,
         ),
-        message_ref: Some(staged),
-    };
+        staged,
+    );
     let receipt = detached
-        .submit(akort_client::Command::Queue(request))
+        .submit(akort_client::Command::Send(request))
         .await
         .unwrap();
     assert_eq!(
@@ -200,7 +200,7 @@ async fn lost_queue_reply_reconciles_to_exactly_one_item() {
         "reconciled by GetReceipt"
     );
     assert_eq!(
-        controls.dispatch_count("queue"),
+        controls.dispatch_count("send"),
         1,
         "one dispatch, no resend"
     );
@@ -663,7 +663,7 @@ mod wave4 {
     use akort_client::{
         AkortClient, AkortStore, ArtifactStream, ClientError, Collection, Command, ConnectionState,
         DeviceScope, DeviceStorage, Inbound, InterestPhase, InterestSpec, LocalBatch, LocalState,
-        MemoryDeviceStorage, PendingIntent, Rpc, ShadowBackend, StoreSnapshot, v1,
+        MemoryDeviceStorage, PendingIntent, ProviderListing, Rpc, ShadowBackend, StoreSnapshot, v1,
     };
     use parking_lot::Mutex;
     use prost::Message;
@@ -671,7 +671,7 @@ mod wave4 {
     use tokio_stream::StreamExt;
     use tokio_stream::wrappers::ReceiverStream;
 
-    use crate::common::{DEVICE, phase, scope, target, until, within};
+    use crate::common::{DEVICE, phase, provider_descriptor, scope, target, until, within};
 
     fn live(snapshot: &StoreSnapshot, interest: &str) -> bool {
         snapshot
@@ -700,6 +700,7 @@ mod wave4 {
         list_hunks: Option<Result<v1::ListHunksResponse, ClientError>>,
         list_markers: Option<Result<v1::ListMarkersResponse, ClientError>>,
         list_scheduled_tasks: Option<Result<v1::ListScheduledTasksResponse, ClientError>>,
+        list_project_records: Option<Result<v1::ListProjectRecordsResponse, ClientError>>,
         docs_index: Option<Result<v1::DocsIndexResponse, ClientError>>,
         docs_for_files: Option<Result<v1::DocsForFilesResponse, ClientError>>,
         docs_search: Option<Result<v1::DocsSearchResponse, ClientError>>,
@@ -736,7 +737,10 @@ mod wave4 {
                 subscribe_count,
                 hold_next: Mutex::new(None),
                 silent_resubscribe: AtomicBool::new(false),
-                responses: Mutex::new(MockResponses::default()),
+                responses: Mutex::new(MockResponses {
+                    list_account_sources: Some(Ok(account_sources(Vec::new()))),
+                    ..Default::default()
+                }),
                 fetch_calls: AtomicUsize::new(0),
                 call_seq,
                 read_holds: Mutex::new(Vec::new()),
@@ -959,6 +963,14 @@ mod wave4 {
         }
     }
 
+    fn account_sources(rows: Vec<v1::AccountSource>) -> v1::ListAccountSourcesResponse {
+        v1::ListAccountSourcesResponse {
+            rows,
+            providers: vec![provider_descriptor()],
+            ..Default::default()
+        }
+    }
+
     fn model_policy(role: &str, model: &str) -> v1::ModelApprovalPolicy {
         v1::ModelApprovalPolicy {
             role_key: role.into(),
@@ -1168,19 +1180,19 @@ mod wave4 {
 
     impl AkortClient for MockClient {
         delegate_unary! {
-            list_projects(ListProjectsRequest) -> ListProjectsResponse; list_missions(ListMissionsRequest) -> ListMissionsResponse; list_waves(ListWavesRequest) -> ListWavesResponse;
+            list_missions(ListMissionsRequest) -> ListMissionsResponse; list_waves(ListWavesRequest) -> ListWavesResponse;
             list_queue(ListQueueRequest) -> ListQueueResponse; list_stages(ListStagesRequest) -> ListStagesResponse; list_checks(ListChecksRequest) -> ListChecksResponse; list_todos(ListTodosRequest) -> ListTodosResponse;
             list_requests(ListRequestsRequest) -> ListRequestsResponse; list_blockers(ListBlockersRequest) -> ListBlockersResponse; list_artifacts(ListArtifactsRequest) -> ListArtifactsResponse; list_chunks(ListChunksRequest) -> ListChunksResponse;
-            get_receipt(ReceiptQuery) -> ReceiptLookup; create_project(CreateProjectRequest) -> Receipt; create_mission(CreateMissionRequest) -> Receipt;
-            archive_mission(ArchiveMissionRequest) -> Receipt; send(SendRequest) -> Receipt; queue(QueueRequest) -> Receipt; edit_queue(EditQueueRequest) -> Receipt;
+            get_receipt(ReceiptQuery) -> ReceiptLookup; create_mission(CreateMissionRequest) -> Receipt;
+            archive_mission(ArchiveMissionRequest) -> Receipt; edit_queue(EditQueueRequest) -> Receipt;
             steer(SteerRequest) -> Receipt; update_stage(UpdateStageRequest) -> Receipt; update_todo(UpdateTodoRequest) -> Receipt; ask_parent(AskParentRequest) -> Receipt;
             escalate(EscalateRequest) -> Receipt; set_permissions(SetPermissionsRequest) -> Receipt; list_subtree(ListSubtreeRequest) -> ListSubtreeResponse; list_ancestors(ListAncestorsRequest) -> ListAncestorsResponse;
-            list_folded_milestones(ListFoldedMilestonesRequest) -> ListFoldedMilestonesResponse; list_wave_members(ListWaveMembersRequest) -> ListWaveMembersResponse; list_watchers(ListWatchersRequest) -> ListWatchersResponse; list_watcher_runs(ListWatcherRunsRequest) -> ListWatcherRunsResponse;
+            list_wave_members(ListWaveMembersRequest) -> ListWaveMembersResponse; list_watchers(ListWatchersRequest) -> ListWatchersResponse; list_watcher_runs(ListWatcherRunsRequest) -> ListWatcherRunsResponse;
             list_processes(ListProcessesRequest) -> ListProcessesResponse; list_logs(ListLogsRequest) -> ListLogsResponse; spawn(SpawnRequest) -> Receipt; stop_agent(StopAgentRequest) -> Receipt;
             stop_subtree(StopSubtreeRequest) -> Receipt; stop_all(StopAllRequest) -> Receipt; resume_agent(ResumeAgentRequest) -> Receipt; restart_agent(RestartAgentRequest) -> Receipt;
             pause_tree(PauseTreeRequest) -> Receipt; resume_tree(ResumeTreeRequest) -> Receipt; set_watcher(SetWatcherRequest) -> Receipt; kill_process(KillProcessRequest) -> Receipt;
             list_recovery_batches(ListRecoveryBatchesRequest) -> ListRecoveryBatchesResponse; list_recovery_leads(ListRecoveryLeadsRequest) -> ListRecoveryLeadsResponse; resume_all(ResumeAllRequest) -> ResumeAllResponse; list_recovery_outcomes(ListRecoveryOutcomesRequest) -> ResumeAllResponse;
-            list_nodes(ListNodesRequest) -> ListNodesResponse; list_edges(ListEdgesRequest) -> ListEdgesResponse; list_delta(ListDeltaRequest) -> ListDeltaResponse; list_findings(ListFindingsRequest) -> ListFindingsResponse;
+            list_nodes(ListNodesRequest) -> ListNodesResponse; list_edges(ListEdgesRequest) -> ListEdgesResponse; list_findings(ListFindingsRequest) -> ListFindingsResponse;
             list_milestones(ListMilestonesRequest) -> ListMilestonesResponse; list_milestone_range(ListMilestoneRangeRequest) -> ListMilestoneRangeResponse; list_file_locks(ListFileLocksRequest) -> ListFileLocksResponse; list_contracts(ListContractsRequest) -> ListContractsResponse;
             list_landing_stages(ListLandingStagesRequest) -> ListLandingStagesResponse; get_lane_gate(Target) -> LaneGate; get_scope(Target) -> LeadScope; check_scope_criteria(Target) -> ScopeCriteriaReport;
             edit_node(EditNodeRequest) -> Receipt; review_delta(ReviewDeltaRequest) -> Receipt; run_ready(RunReadyRequest) -> Receipt; grant_files(GrantFilesRequest) -> Receipt;
@@ -1196,8 +1208,8 @@ mod wave4 {
             discover_models(DiscoverModelsRequest) -> Receipt; connect_account(ConnectAccountRequest) -> Receipt; set_fallback_policy(SetFallbackPolicyRequest) -> Receipt; failback(FailbackRequest) -> Receipt;
             update_role(UpdateRoleRequest) -> Receipt; set_mcp_server(SetMcpServerRequest) -> Receipt; set_account_status(SetAccountStatusRequest) -> Receipt; set_agent_route(SetAgentRouteRequest) -> Receipt;
             list_environments(ListEnvironmentsRequest) -> ListEnvironmentsResponse; list_routes(ListRoutesRequest) -> ListRoutesResponse; list_devices(ListDevicesRequest) -> ListDevicesResponse; list_leases(ListLeasesRequest) -> ListLeasesResponse;
-            list_waiters(ListWaitersRequest) -> ListWaitersResponse; list_host_receipts(ListHostReceiptsRequest) -> ListHostReceiptsResponse; list_handoffs(ListHandoffsRequest) -> ListHandoffsResponse; begin_pairing(BeginPairingRequest) -> Receipt;
-            pair_device(PairDeviceRequest) -> Receipt; revoke_device(RevokeDeviceRequest) -> Receipt; link_environment(LinkEnvironmentRequest) -> Receipt; unlink_environment(UnlinkEnvironmentRequest) -> Receipt;
+            list_waiters(ListWaitersRequest) -> ListWaitersResponse; list_host_receipts(ListHostReceiptsRequest) -> ListHostReceiptsResponse; list_handoffs(ListHandoffsRequest) -> ListHandoffsResponse;
+            revoke_device(RevokeDeviceRequest) -> Receipt; link_environment(LinkEnvironmentRequest) -> Receipt; unlink_environment(UnlinkEnvironmentRequest) -> Receipt;
             dispatch_branch(DispatchBranchRequest) -> Receipt; handoff_mission(HandoffMissionRequest) -> Receipt; prepare_transfer(PrepareTransferRequest) -> Receipt; deliver_peer_message(DeliverPeerMessageRequest) -> Receipt;
             acquire_lease(AcquireLeaseRequest) -> Receipt; release_lease(ReleaseLeaseRequest) -> Receipt; cancel_wait(CancelWaitRequest) -> Receipt; force_release(ForceReleaseRequest) -> Receipt;
             search(SearchRequest) -> SearchResponse; invoke_browser_tool(BrowserToolRequest) -> BrowserToolResponse;
@@ -1244,7 +1256,7 @@ mod wave4 {
             docs_mark_verified(DocsMarkVerifiedRequest);
             docs_rebuild_index(DocsRebuildIndexRequest);
             set_project_repo(SetProjectRepoRequest);
-            send_with_attachments(SendWithAttachmentsRequest);
+            send(SendRequest);
             register_push_token(RegisterPushTokenRequest);
             launch_local_account_login(LaunchLocalAccountLoginRequest);
         }
@@ -1263,6 +1275,7 @@ mod wave4 {
             list_hunks(ListHunksRequest) -> ListHunksResponse;
             list_markers(ListMarkersRequest) -> ListMarkersResponse;
             list_scheduled_tasks(ListScheduledTasksRequest) -> ListScheduledTasksResponse;
+            list_project_records(ListProjectRecordsRequest) -> ListProjectRecordsResponse;
         }
 
         mock_response_methods! {
@@ -1384,10 +1397,10 @@ mod wave4 {
         let (client, state) = mock_with_state();
         {
             let mut r = state.responses.lock();
-            r.list_account_sources = Some(Ok(v1::ListAccountSourcesResponse {
-                rows: vec![account_source("src-1", 1, 0), account_source("src-2", 1, 1)],
-                ..Default::default()
-            }));
+            r.list_account_sources = Some(Ok(account_sources(vec![
+                account_source("src-1", 1, 0),
+                account_source("src-2", 1, 1),
+            ])));
             r.list_imports = Some(Ok(v1::ListImportsResponse {
                 rows: vec![manifest("imp-1")],
                 ..Default::default()
@@ -1444,21 +1457,22 @@ mod wave4 {
     }
 
     #[tokio::test]
-    async fn wave4_hydration_treats_incompatible_protocol_as_absent() {
+    async fn wave4_hydration_treats_owner_only_reads_as_absent() {
         let (client, state) = mock_with_state();
-        let incompatible = || ClientError::IncompatibleProtocol("not served".into());
+        let denied = || ClientError::Unauthorized("owner only".into());
         {
             let mut r = state.responses.lock();
-            r.list_account_sources = Some(Err(incompatible()));
-            r.list_imports = Some(Err(incompatible()));
-            r.list_thread_read_grants = Some(Err(incompatible()));
-            r.get_update_status = Some(Err(incompatible()));
-            r.list_tab_bindings = Some(Err(incompatible()));
+            r.list_account_sources = Some(Err(denied()));
+            r.list_imports = Some(Err(denied()));
+            r.list_thread_read_grants = Some(Err(denied()));
+            r.get_update_status = Some(Err(denied()));
+            r.list_tab_bindings = Some(Err(denied()));
         }
 
         let store = started(client).await;
         let s = store.snapshot();
         assert_eq!(s.connection, ConnectionState::Live);
+        assert_eq!(s.provider_listing, ProviderListing::Denied);
         assert!(s.account_sources.is_empty());
         assert!(s.import_manifests.is_empty());
         assert!(s.thread_read_grants.is_empty());
@@ -1468,28 +1482,100 @@ mod wave4 {
         store.close();
     }
 
+    /// The first load must fail and start over instead of going live without the rows.
+    async fn assert_hydration_rebases(
+        what: &str,
+        method: &str,
+        answer: impl FnOnce(&mut MockResponses),
+    ) {
+        let (client, state) = mock_with_state();
+        answer(&mut state.responses.lock());
+        state.silent_resubscribe.store(true, Ordering::SeqCst);
+        let store = AkortStore::new(client, scope());
+        store.open_environment_interest();
+        store.start();
+        state.wait_for_subscribes(2).await;
+        let subs = state.subscribes.lock().clone();
+        assert_eq!(subs.len(), 2, "{what}");
+        assert_eq!(subs[1].generation, subs[0].generation + 1, "{what}");
+        let s = store.snapshot();
+        assert!(!live(&s, "environment"), "{what} must not silently succeed");
+        assert_eq!(s.connection, ConnectionState::Live);
+        assert_eq!(state.call_count(method), 1, "{what}");
+        store.close();
+    }
+
     #[tokio::test]
     async fn wave4_hydration_rebases_on_real_errors() {
         for error in [
             ClientError::Transport("offline".into()),
             ClientError::NotFound("gone".into()),
         ] {
-            let (client, state) = mock_with_state();
-            state.responses.lock().list_imports = Some(Err(error.clone()));
-            state.silent_resubscribe.store(true, Ordering::SeqCst);
-            let store = AkortStore::new(client, scope());
-            store.open_environment_interest();
-            store.start();
-            state.wait_for_subscribes(2).await;
-            let subs = state.subscribes.lock().clone();
-            assert_eq!(subs.len(), 2, "{error:?}");
-            assert_eq!(subs[1].generation, subs[0].generation + 1, "{error:?}");
-            let s = store.snapshot();
-            assert!(!live(&s, "environment"), "must not silently succeed");
-            assert_eq!(s.connection, ConnectionState::Live);
-            assert_eq!(state.call_count("list_imports"), 1);
-            store.close();
+            assert_hydration_rebases(&format!("{error:?}"), "list_imports", |r| {
+                r.list_imports = Some(Err(error));
+            })
+            .await;
         }
+    }
+
+    /// The load must fail for good, name its reason, and not be asked for again on this stream.
+    async fn assert_hydration_fails(
+        what: &str,
+        method: &str,
+        reason: &str,
+        answer: impl FnOnce(&mut MockResponses),
+    ) {
+        let (client, state) = mock_with_state();
+        answer(&mut state.responses.lock());
+        let store = AkortStore::new(client, scope());
+        store.open_environment_interest();
+        store.start();
+        let s = until(&store, |s| {
+            s.interest("environment")
+                .is_some_and(|i| matches!(i.phase, InterestPhase::Failed(_)))
+        })
+        .await;
+        let InterestPhase::Failed(shown) = &s.interest("environment").unwrap().phase else {
+            unreachable!("just matched");
+        };
+        assert!(shown.contains(reason), "{what}: {shown}");
+        assert_eq!(s.connection, ConnectionState::Live, "{what}");
+        assert_eq!(state.subscribes.lock().len(), 1, "{what}");
+        assert_eq!(state.call_count(method), 1, "{what}");
+        store.close();
+    }
+
+    #[tokio::test]
+    async fn wave4_hydration_fails_on_a_read_the_host_does_not_serve() {
+        macro_rules! unserved {
+            ($( $method:ident ),*) => {
+                $(
+                    let method = stringify!($method);
+                    assert_hydration_fails(method, method, "not served", |r| {
+                        r.$method = Some(Err(ClientError::IncompatibleProtocol("not served".into())));
+                    })
+                    .await;
+                )*
+            };
+        }
+        unserved!(
+            list_project_records,
+            list_imports,
+            list_thread_read_grants,
+            list_account_sources,
+            get_update_status,
+            list_tab_bindings,
+            list_scheduled_tasks
+        );
+        assert_hydration_fails(
+            "no providers",
+            "list_account_sources",
+            "no providers",
+            |r| {
+                r.list_account_sources = Some(Ok(v1::ListAccountSourcesResponse::default()));
+            },
+        )
+        .await;
     }
 
     #[tokio::test]
@@ -1512,10 +1598,10 @@ mod wave4 {
         oversized_status.last_error = Some("e".repeat(20_000));
         {
             let mut r = state.responses.lock();
-            r.list_account_sources = Some(Ok(v1::ListAccountSourcesResponse {
-                rows: vec![account_source("src-ok", 1, 0), bad_source],
-                ..Default::default()
-            }));
+            r.list_account_sources = Some(Ok(account_sources(vec![
+                account_source("src-ok", 1, 0),
+                bad_source,
+            ])));
             r.list_imports = Some(Ok(v1::ListImportsResponse {
                 rows: vec![manifest("imp-ok"), oversized_manifest],
                 ..Default::default()
@@ -1570,9 +1656,11 @@ mod wave4 {
     async fn wave4_account_sources_reads_and_commands_round_trip() {
         let (client, state) = mock_with_state();
         state.responses.lock().list_account_sources = Some(Ok(v1::ListAccountSourcesResponse {
-            rows: vec![account_source("src-1", 1, 1), account_source("src-2", 1, 0)],
             accounts_root: Some("/srv/akort/accounts".into()),
-            ..Default::default()
+            ..account_sources(vec![
+                account_source("src-1", 1, 1),
+                account_source("src-2", 1, 0),
+            ])
         }));
         let store = AkortStore::new(client, scope());
         assert_eq!(store.snapshot().accounts_root, None);
@@ -1596,10 +1684,8 @@ mod wave4 {
             ENV_LOCAL
         );
 
-        state.responses.lock().list_account_sources = Some(Ok(v1::ListAccountSourcesResponse {
-            rows: vec![account_source("src-2", 1, 0)],
-            ..Default::default()
-        }));
+        state.responses.lock().list_account_sources =
+            Some(Ok(account_sources(vec![account_source("src-2", 1, 0)])));
         store.refresh_account_sources().await.unwrap();
         assert_eq!(
             store
@@ -2946,12 +3032,11 @@ mod wave4 {
         {
             let mut r = state.responses.lock();
             r.list_thread_read_grants = grants_response(grants.clone());
-            r.list_account_sources = Some(Ok(v1::ListAccountSourcesResponse {
-                rows: (0..ROWS)
+            r.list_account_sources = Some(Ok(account_sources(
+                (0..ROWS)
                     .map(|i| account_source(&format!("src-{i:03}"), 1, i as u32))
                     .collect(),
-                ..Default::default()
-            }));
+            )));
             r.list_imports = Some(Ok(v1::ListImportsResponse {
                 rows: (0..ROWS)
                     .map(|i| manifest(&format!("imp-{i:03}")))
@@ -3980,14 +4065,14 @@ mod wave4 {
             vec![artifact.clone()],
         ))
         .await;
-        let request: v1::SendWithAttachmentsRequest = last_decoded(&state, "send_with_attachments");
+        let request: v1::SendRequest = last_decoded(&state, "send");
         let meta = request.meta.clone().unwrap();
         assert_eq!(receipt.client_request_id, meta.client_request_id);
         assert_eq!(
             meta.target.unwrap().thread_id.as_deref(),
             Some(THREAD_COORDINATOR)
         );
-        assert_eq!(rid_of(&request.send.unwrap().message_ref), "msg-1");
+        assert_eq!(rid_of(&request.message_ref), "msg-1");
         assert_eq!(request.attachment_refs, vec![artifact.clone()]);
 
         assert!(
@@ -4006,7 +4091,7 @@ mod wave4 {
                 .await
                 .is_err()
         );
-        assert_eq!(state.call_count("send_with_attachments"), 1);
+        assert_eq!(state.call_count("send"), 1);
 
         done(store.send_message_with_attachments(
             THREAD_COORDINATOR,
@@ -4019,8 +4104,8 @@ mod wave4 {
             1,
             "the body is staged once"
         );
-        let request: v1::SendWithAttachmentsRequest = last_decoded(&state, "send_with_attachments");
-        assert!(!rid_of(&request.send.unwrap().message_ref).is_empty());
+        let request: v1::SendRequest = last_decoded(&state, "send");
+        assert!(!rid_of(&request.message_ref).is_empty());
         assert_eq!(request.attachment_refs, vec![artifact.clone()]);
 
         let imports = ref_of("imports", "imp-1", 1).unwrap();
@@ -4051,7 +4136,7 @@ mod wave4 {
             1,
             "bad refs never stage an orphan body"
         );
-        assert_eq!(state.call_count("send_with_attachments"), 2);
+        assert_eq!(state.call_count("send"), 2);
         assert!(store.snapshot().pending.is_empty());
         store.close();
     }
@@ -5310,17 +5395,19 @@ mod real_daemon {
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
 
+    use akort_client::mesh::{DeviceKeys, MeshPins};
     use akort_client::shadow::atlas::{ENV_LOCAL, NODE_MAP_VIEW, NODE_POSITION_EVENT};
     use akort_client::{
-        AkortClient, AkortStore, BackendMode, ClientError, ConnectionState, DeviceScope, GrpcAuth,
-        InterestPhase, StoreSnapshot, connect_with_auth, v1,
+        AkortClient, AkortStore, BackendMode, ClientError, ConnectionState, DeviceScope,
+        DeviceSigner, GrpcAuth, GrpcTransport, InterestPhase, PairingInput, StoreSnapshot,
+        connect_with_auth, v1,
     };
-    use akort_daemon::fixture::ids;
-    use akort_daemon::{AkortDaemon, DaemonConfig, DaemonError};
+    use akort_daemon::mesh::{ConnCtx, pairing, transport};
+    use akort_daemon::{Actor, AkortDaemon, DaemonConfig, DaemonError, PeerTransport};
     use tokio::sync::oneshot;
     use tokio::task::JoinHandle;
 
-    use crate::common::{DEVICE, issue_code, phase, scope, target, until};
+    use crate::common::{DEVICE, issue_code, phase, scope, target, until, within};
 
     const ROLE: &str = "implementer";
     const MODEL: &str = "gpt-6.3-astra";
@@ -5354,6 +5441,7 @@ mod real_daemon {
             let dir = TempDir::new("store-live");
             let daemon = AkortDaemon::open(
                 DaemonConfig::new(&dir.0)
+                    .with_account_providers(akort_daemon::harness::providers::account_port())
                     .with_atlas_seed()
                     .with_trusted_local_device(Some(DEVICE.to_owned())),
             )
@@ -5388,6 +5476,62 @@ mod real_daemon {
             .expect("connect");
             assert!(connected.shadow.is_none(), "gRPC never carries Shadow");
             connected.client
+        }
+
+        /// Pairs a phone over pinned TLS the way the mobile app does; its client proves every subscribe.
+        async fn paired_phone(&self) -> (Arc<dyn AkortClient>, DeviceScope) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind tls");
+            let authority = listener.local_addr().expect("tls addr").to_string();
+            tokio::spawn(transport::serve_tls_listener_with_shutdown(
+                self.daemon.clone(),
+                listener,
+                std::future::pending(),
+            ));
+            let offer = pairing::create_offer(
+                &self.daemon,
+                &Actor::owner(),
+                &ConnCtx::from_peer_transport(PeerTransport::UnixSocket),
+                v1::CreatePairingOfferRequest {
+                    joiner_kind: Some(v1::PairingJoinerKind::Device as i32),
+                    requested_scopes: vec!["read".to_owned(), "write".to_owned()],
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("pairing offer");
+            let scope = DeviceScope {
+                environment_id: ENV_LOCAL.to_owned(),
+                principal_id: "owner".to_owned(),
+                device_id: "phone-paired".to_owned(),
+            };
+            let signer = DeviceSigner::new(
+                Arc::new(DeviceKeys::generate().expect("device keys")),
+                scope.device_id.clone(),
+                scope.principal_id.clone(),
+                scope.environment_id.clone(),
+            );
+            let input = PairingInput::Qr(offer.qr.expect("qr"));
+            let mut pending = within(GrpcTransport::pair_start_at(
+                &authority,
+                input,
+                signer.clone(),
+            ))
+            .await
+            .expect("PairStart");
+            let paired = within(pending.finish()).await.expect("PairFinish");
+            let bearer = paired.bearer.clone().expect("a direct pairing's bearer");
+            let mode = BackendMode::GrpcTls {
+                authority,
+                pins: Some(MeshPins::from_pairing(&paired).expect("host pins")),
+                device: Some(signer),
+            };
+            let auth = GrpcAuth::new(&scope.principal_id, &scope.device_id, bearer);
+            let connected = within(connect_with_auth(mode, Some(auth)))
+                .await
+                .expect("connect over TLS");
+            (connected.client, scope)
         }
 
         fn node(&self, node_id: &str) -> v1::PlanNode {
@@ -5490,13 +5634,7 @@ mod real_daemon {
     #[tokio::test]
     async fn f707_paired_non_owner_device_reaches_live_against_a_real_daemon() {
         let live_daemon = Live::start().await;
-        let client = live_daemon
-            .client(GrpcAuth::new(
-                "principal-owner",
-                ids::DEVICE_PHONE,
-                ids::DEVICE_PHONE_CREDENTIAL,
-            ))
-            .await;
+        let (client, phone) = live_daemon.paired_phone().await;
         let window = || {
             Some(v1::Window {
                 target: Some(target()),
@@ -5523,15 +5661,7 @@ mod real_daemon {
             "the daemon keeps update status owner-only: {denied:?}"
         );
 
-        let store = environment_store(
-            client,
-            DeviceScope {
-                environment_id: ENV_LOCAL.to_owned(),
-                principal_id: "principal-owner".to_owned(),
-                device_id: ids::DEVICE_PHONE.to_owned(),
-            },
-        )
-        .await;
+        let store = environment_store(client, phone).await;
         let s = store.snapshot();
         assert_eq!(s.connection, ConnectionState::Live);
         assert!(!s.missions.is_empty(), "core collections hydrate");

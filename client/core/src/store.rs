@@ -27,6 +27,7 @@ mod prefetch;
 mod provider_rows;
 mod publish;
 mod reduce;
+mod replay;
 mod request_rows;
 mod row_bytes;
 mod scheduled;
@@ -55,6 +56,7 @@ use hot_tail::{Feeds, HotTails, PinnedThreads};
 use listing::ShortLists;
 use page_reads::PageReads;
 use prefetch::Prefetch;
+use replay::RequestTurns;
 use scheduled::ScheduledTasksWatermark;
 use state_cell::StateCell;
 use stream::Uplink;
@@ -190,6 +192,7 @@ struct Inner {
     uplink: Arc<Uplink>,
     /// Held for the whole of a cursor commit, so there is at most one in flight.
     cursor_write: tokio::sync::Mutex<()>,
+    turns: RequestTurns,
     setup: api::SetupChoice,
     flush_cursors_now: Arc<Notify>,
     pinned_threads: Arc<PinnedThreads>,

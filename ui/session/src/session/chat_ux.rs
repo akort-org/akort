@@ -8,6 +8,8 @@ mod submission;
 mod submission_tests;
 pub(crate) mod turns;
 
+use std::sync::Arc;
+
 use akort_client::{ClientError, QueueEdit, Rpc, StoreSnapshot};
 use gpui::{App, Context};
 
@@ -101,6 +103,12 @@ impl DesktopSession {
         self.is_transcript_current(thread_id)
             .then(|| self.current_turn(thread_id))
             .flatten()
+    }
+
+    /// Why the open chats of `thread_id` cannot load its messages.
+    #[doc(hidden)]
+    pub fn transcript_failure(&self, thread_id: &str) -> Option<Arc<str>> {
+        self.turns.load_failure(&self.snapshot, thread_id)
     }
 
     pub fn turn_state(&self, thread_id: &str) -> TurnState {

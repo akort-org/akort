@@ -645,10 +645,8 @@ fn add_account_shows_a_provider_this_machine_cannot_use_without_offering_it(
 fn add_account_and_accounts_say_why_no_provider_is_listed(cx: &mut TestAppContext) {
     let _ui = fresh_ui();
     let mut h = Harness::open(cx, true);
-    let too_old = "provider-listing:This host runs an older Akort that does not list its providers. Update it to add accounts.";
     let denied = "provider-listing:This device cannot manage accounts on this host.";
     for (missing, text) in [
-        (ProviderListing::HostTooOld, too_old),
         (ProviderListing::Denied, denied),
         (
             ProviderListing::Unloaded,

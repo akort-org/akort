@@ -42,7 +42,6 @@ async fn mk_mission(store: &AkortStore, id: &str, goal: &str, fs: Vec<String>) -
 #[derive(Debug, PartialEq)]
 pub struct ScopeParityReport {
     pub records_a: Vec<String>,
-    pub legacy_a: Vec<String>,
     pub hydrated_a_only: Vec<String>,
     pub hydrated_a_and_b: Vec<String>,
     pub stream_saw_a_mission_agent_transcript: (bool, bool, bool),
@@ -92,18 +91,8 @@ pub async fn run_scope_parity_scenario(use_grpc: bool) -> ScopeParityReport {
     };
     let records_a: Vec<String> = client
         .list_project_records(v1::ListProjectRecordsRequest {
-            window: Some(win_a.clone()),
-            archive_filter: None,
-        })
-        .await
-        .unwrap()
-        .rows
-        .iter()
-        .map(|p| pid(p).to_owned())
-        .collect();
-    let legacy_a: Vec<String> = client
-        .list_projects(v1::ListProjectsRequest {
             window: Some(win_a),
+            archive_filter: None,
         })
         .await
         .unwrap()
@@ -249,7 +238,6 @@ pub async fn run_scope_parity_scenario(use_grpc: bool) -> ScopeParityReport {
 
     ScopeParityReport {
         records_a,
-        legacy_a,
         hydrated_a_only,
         hydrated_a_and_b,
         stream_saw_a_mission_agent_transcript: (saw_m, saw_a, saw_t),
@@ -263,8 +251,9 @@ pub struct SecurityParityReport {
     pub phone_metadata_ok: bool,
     pub tracked_folder_preserved: bool,
     pub admission_rejects: (Rej, Rej, Rej, Rej),
-    pub legacy_dir_favicon_found: bool,
-    pub legacy_dir_mission_rejected: Rej,
+    /// Whether the phone was refused, and what the owner got.
+    pub unadmitted_dir_binding: (bool, Rej),
+    pub unadmitted_folder_mission: Rej,
     pub id_collision_safe: bool,
 }
 
@@ -463,41 +452,27 @@ pub async fn run_security_parity_scenario(use_grpc: bool) -> SecurityParityRepor
         assert_eq!(phase(&r), Completed);
     }
 
-    let legacy = phone
-        .create_project(v1::CreateProjectRequest {
-            meta: phone_meta(None, 0),
-            workspace_ref: Some(v1::Ref {
-                kind: "dir_binding".into(),
-                id: b_s.clone(),
-                ..Default::default()
-            }),
-        })
-        .await
-        .unwrap();
-    assert_eq!(phase(&legacy), Completed);
-    let legacy_pid = legacy.result.unwrap().id;
-    let legacy_dir_favicon_found = phone
-        .get_project_favicon(v1::GetProjectFaviconRequest {
-            target: Some(v1::Target {
-                project_id: Some(legacy_pid.clone()),
-                ..target()
-            }),
-        })
-        .await
-        .unwrap()
-        .found;
-    let legacy_dir_mission_rejected = rej(&owner
-        .create_mission(v1::CreateMissionRequest {
-            meta: owner_meta(Some(&legacy_pid), 0),
-            goal: "Unadmitted".into(),
-            target_folders: vec![b_s],
-            runtime_mode: Some(v1::RuntimeMode::FullAccess as i32),
-            interaction_mode: Some(v1::InteractionMode::Default as i32),
-            worktree_policy: Some(v1::WorktreePolicy::IsolatedPerLane as i32),
+    let bind_unadmitted_dir = |meta| v1::UpsertProjectRequest {
+        meta,
+        name: "Unadmitted".into(),
+        workspace_ref: Some(v1::Ref {
+            kind: "dir_binding".into(),
+            id: b_s.clone(),
             ..Default::default()
-        })
-        .await
-        .unwrap());
+        }),
+        settings: None,
+    };
+    let unadmitted_dir_binding = (
+        is_unauth(
+            phone
+                .upsert_project(bind_unadmitted_dir(phone_meta(None, 0)))
+                .await,
+        ),
+        rej(&owner
+            .upsert_project(bind_unadmitted_dir(owner_meta(None, 0)))
+            .await
+            .unwrap()),
+    );
 
     let auto_up = owner
         .upsert_project(v1::UpsertProjectRequest {
@@ -508,24 +483,34 @@ pub async fn run_security_parity_scenario(use_grpc: bool) -> SecurityParityRepor
         })
         .await
         .unwrap();
-    let auto_cp = owner
-        .create_project(v1::CreateProjectRequest {
+    let auto_ws = owner
+        .upsert_project(v1::UpsertProjectRequest {
             meta: owner_meta(None, 0),
+            name: "Auto Ws".into(),
             workspace_ref: Some(v1::Ref {
                 kind: "workspaces".into(),
                 id: "ws-auto".into(),
                 ..Default::default()
             }),
+            settings: None,
         })
         .await
         .unwrap();
-    assert_eq!((phase(&auto_up), phase(&auto_cp)), (Completed, Completed));
-    let (u_id, c_id) = (auto_up.result.unwrap().id, auto_cp.result.unwrap().id);
-    let mut intact = u_id != c_id
-        && u_id != legacy_pid
-        && c_id != legacy_pid
-        && !u_id.is_empty()
-        && !c_id.is_empty();
+    assert_eq!((phase(&auto_up), phase(&auto_ws)), (Completed, Completed));
+    let (u_id, w_id) = (auto_up.result.unwrap().id, auto_ws.result.unwrap().id);
+    let unadmitted_folder_mission = rej(&owner
+        .create_mission(v1::CreateMissionRequest {
+            meta: owner_meta(Some(&u_id), 0),
+            goal: "Unadmitted".into(),
+            target_folders: vec![b_s.clone()],
+            runtime_mode: Some(v1::RuntimeMode::FullAccess as i32),
+            interaction_mode: Some(v1::InteractionMode::Default as i32),
+            worktree_policy: Some(v1::WorktreePolicy::IsolatedPerLane as i32),
+            ..Default::default()
+        })
+        .await
+        .unwrap());
+    let mut intact = u_id != w_id && !u_id.is_empty() && !w_id.is_empty();
     for n in 1..=8 {
         let id = format!("project-{n:06}");
         let p = owner
@@ -540,8 +525,7 @@ pub async fn run_security_parity_scenario(use_grpc: bool) -> SecurityParityRepor
             .project
             .unwrap();
         if u_id == id
-            || c_id == id
-            || legacy_pid == id
+            || w_id == id
             || p.name != format!("Pinned {n}")
             || p.settings.unwrap().icon != pinned_icon
         {
@@ -557,8 +541,8 @@ pub async fn run_security_parity_scenario(use_grpc: bool) -> SecurityParityRepor
             && kept.tracked_folders.len() == 1
             && kept.tracked_folders[0].path == a_s,
         admission_rejects: (rej_missing, rej_file, rej_dup, rej_sym),
-        legacy_dir_favicon_found,
-        legacy_dir_mission_rejected,
+        unadmitted_dir_binding,
+        unadmitted_folder_mission,
         id_collision_safe: intact,
     }
 }

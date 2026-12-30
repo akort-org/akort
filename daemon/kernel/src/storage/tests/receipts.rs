@@ -6,11 +6,11 @@ use super::*;
 fn command_digest_matches_sha256_method_nul_request() {
     use sha2::Digest;
 
-    let got = command_digest("QueueRequest", b"payload-bytes");
+    let got = command_digest("SendRequest", b"payload-bytes");
     let mut hasher = sha2::Sha256::new();
-    hasher.update(b"QueueRequest\x00payload-bytes");
+    hasher.update(b"SendRequest\x00payload-bytes");
     assert_eq!(got, hasher.finalize().to_vec());
-    assert_ne!(got, command_digest("QueueReques", b"tpayload-bytes"));
+    assert_ne!(got, command_digest("SendReques", b"tpayload-bytes"));
 }
 
 #[test]
@@ -78,7 +78,7 @@ async fn a_replay_compares_the_command_digest_and_fails_on_an_epoch_past_u64() {
     store
         .run(|w| {
             let first = CommandEnvelope {
-                method: "QueueRequest",
+                method: "SendRequest",
                 actor: "principal-a".into(),
                 device: "device-a".into(),
                 request_id: akort_proto::new_request_id(),
@@ -151,7 +151,7 @@ async fn a_replay_compares_the_exact_owner_epoch() {
         ..Default::default()
     };
     let env_one = CommandEnvelope {
-        method: "QueueRequest",
+        method: "SendRequest",
         actor: "principal-a".into(),
         device: "device-a".into(),
         request_id: rid_one.clone(),
@@ -211,7 +211,7 @@ async fn a_replay_compares_the_exact_owner_epoch() {
         ..Default::default()
     };
     let env_zero = CommandEnvelope {
-        method: "QueueRequest",
+        method: "SendRequest",
         actor: "principal-a".into(),
         device: "device-a".into(),
         request_id: rid_zero.clone(),
@@ -267,7 +267,7 @@ async fn a_replay_compares_the_exact_owner_epoch() {
         ..Default::default()
     };
     let env_max = CommandEnvelope {
-        method: "QueueRequest",
+        method: "SendRequest",
         actor: "principal-a".into(),
         device: "device-a".into(),
         request_id: rid_max,
@@ -408,7 +408,7 @@ async fn settle_receipt_scopes_updates_to_device_pk() {
     };
     for dev in ["device-a", "device-b"] {
         let env = CommandEnvelope {
-            method: "QueueRequest",
+            method: "SendRequest",
             actor: "principal-shared".into(),
             device: dev.into(),
             request_id: req_id.clone(),
@@ -505,7 +505,7 @@ async fn command_with_guard_runs_before_replay_and_rolls_back_on_error() {
 
     let req_id = akort_proto::new_request_id();
     let env = CommandEnvelope {
-        method: "QueueRequest",
+        method: "SendRequest",
         actor: "agent-1".into(),
         device: "agent:agent-1".into(),
         request_id: req_id.clone(),

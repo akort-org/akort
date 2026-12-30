@@ -162,22 +162,13 @@ impl AkortStore {
                 ..list_account_sources_request(window)
             };
             let answer = inner.client.list_account_sources(request).await;
-            let (listing, scan) = match answer {
-                Ok(page) => (
-                    ProviderListing::of_first_page(Ok(page.providers)),
-                    Ok(page.local_logins),
-                ),
-                Err(error) => (ProviderListing::of_first_page(Err(&error)), Err(error)),
-            };
-            let is_refused = matches!(
-                listing,
-                Some(ProviderListing::HostTooOld | ProviderListing::Denied)
-            );
+            let (listing, answer) = ProviderListing::take_from_first_page(answer);
+            let is_denied = matches!(listing, Some(ProviderListing::Denied));
             inner.show_provider_listing(generation, listing);
-            if is_refused {
+            if is_denied {
                 return Ok(None);
             }
-            let scan = scan?;
+            let scan = answer?.local_logins;
             if scan.is_none() {
                 tracing::warn!(
                     event = "local_login_scan_missing",

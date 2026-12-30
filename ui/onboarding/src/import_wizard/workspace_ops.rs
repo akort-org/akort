@@ -73,7 +73,7 @@ fn manifest_label(manifest: &v1::ImportManifest, manifest_id: &str) -> String {
         if let Some(parsed) = ImportSourceKind::from_ref_kind(kind) {
             return parsed.label().to_owned();
         }
-        if matches!(kind, "dir" | "folder") {
+        if kind == "dir" {
             return "Local folder".to_owned();
         }
     }

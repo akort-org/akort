@@ -5,7 +5,6 @@ use akort_proto::{
     MAX_TRACKED_FOLDER_NAME_BYTES, MAX_TRACKED_FOLDER_PATH_BYTES, MAX_TRACKED_FOLDERS,
 };
 
-use super::lists::check_sql_direction;
 use super::wave4_plan::sha256_hex;
 use super::world::{Row, World, ref_id, ref_rev, ts};
 use super::{Committed, Rejection, Shared, check_revision, issue};
@@ -736,7 +735,6 @@ impl Shared {
         &self,
         req: v1::ListProjectRecordsRequest,
     ) -> R<v1::ListProjectRecordsResponse> {
-        check_sql_direction(req.window.as_ref())?;
         let filter = match req.archive_filter {
             None => v1::ProjectArchiveFilter::All,
             Some(raw) => v1::ProjectArchiveFilter::try_from(raw)

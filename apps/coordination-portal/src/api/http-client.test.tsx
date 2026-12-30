@@ -38,6 +38,7 @@ function recordingFetch(respond: (call: Call) => Response) {
   return { calls, impl };
 }
 
+const NS = "72cd6e8422c407fb6d098690f1130b7ded7ec2f7f5e1d30bd9d521f015363793";
 const HANDLE = "AbCdEfGhIjKlMnOpQrStUv";
 
 const OVERVIEW_BODY = {
@@ -58,13 +59,14 @@ const OVERVIEW_BODY = {
   connected_nodes: 0,
 };
 
-// A body that passes the client's response validator for each route.
-function fixtureFor(path: string): unknown {
-  if (path === "/v1/admin/overview") return OVERVIEW_BODY;
-  if (path === "/v1/admin/environments") return { environments: [] };
-  if (path === "/v1/admin/wake-policy") return { wake_policy: "generic" };
-  if (path === "/v1/revocations") return { accepted: true };
-  return { revocations: [] };
+// A response that passes the client's validator for each route.
+function fixtureFor(url: string): Response {
+  const path = new URL(url).pathname;
+  if (path === "/v1/admin/overview") return Response.json(OVERVIEW_BODY);
+  if (path === "/v1/admin/environments") return Response.json({ environments: [] });
+  if (path === "/v1/admin/wake-policy") return Response.json({ wake_policy: "generic" });
+  if (path === `/v2/ns/${NS}/revocations`) return Response.json({ accepted: true }, { status: 202 });
+  return Response.json({ error: "not_found" }, { status: 404 });
 }
 
 const ENVELOPE: RevocationEnvelope = {
@@ -78,13 +80,12 @@ const ENVELOPE: RevocationEnvelope = {
 
 describe("HttpCoordinationApi requests", () => {
   it("sends bearer only on /v1/admin/*", async () => {
-    const { calls, impl } = recordingFetch(({ url }) => Response.json(fixtureFor(new URL(url).pathname)));
+    const { calls, impl } = recordingFetch(({ url }) => fixtureFor(url));
     const api = new HttpCoordinationApi("https://coord.test", "secret", { fetch: impl });
     await api.getOverview();
     await api.getEnvironments();
     await api.setWakePolicy("generic");
-    await api.postRevocation(ENVELOPE);
-    await api.listRevocations("env-1");
+    await api.postRevocation(NS, ENVELOPE);
     for (const call of calls) {
       const path = new URL(call.url).pathname;
       if (path.startsWith("/v1/admin/")) expect(call.headers.Authorization).toBe("Bearer secret");
@@ -94,16 +95,15 @@ describe("HttpCoordinationApi requests", () => {
       "GET /v1/admin/overview",
       "GET /v1/admin/environments",
       "PUT /v1/admin/wake-policy",
-      "POST /v1/revocations",
-      "GET /v1/revocations/env-1",
+      `POST /v2/ns/${NS}/revocations`,
     ]);
   });
 
   it("sends exact bodies", async () => {
-    const { calls, impl } = recordingFetch(({ url }) => Response.json(fixtureFor(new URL(url).pathname)));
+    const { calls, impl } = recordingFetch(({ url }) => fixtureFor(url));
     const api = new HttpCoordinationApi("https://coord.test", "t", { fetch: impl });
     await api.setWakePolicy("typed");
-    await api.postRevocation(ENVELOPE);
+    await api.postRevocation(NS, ENVELOPE);
     expect(calls[0]!.body).toBe('{"mode":"typed"}');
     expect(calls[0]!.headers["Content-Type"]).toBe("application/json");
     const revocationBody = JSON.parse(calls[1]!.body!) as Record<string, unknown>;
@@ -117,21 +117,11 @@ describe("HttpCoordinationApi requests", () => {
     ]);
   });
 
-  it("sends no body on GET and encodes the since_ms query", async () => {
-    const { calls, impl } = recordingFetch(() => Response.json({ revocations: [] }));
+  it("sends no body on GET", async () => {
+    const { calls, impl } = recordingFetch(({ url }) => fixtureFor(url));
     const api = new HttpCoordinationApi("https://coord.test", "t", { fetch: impl });
-    await api.listRevocations("env/1", 0);
-    expect(calls[0]!.url).toBe("https://coord.test/v1/revocations/env%2F1?since_ms=0");
+    await api.getEnvironments();
     expect(calls[0]!.body).toBeUndefined();
-  });
-
-  it("filters revocations by signer in the query", async () => {
-    const { calls, impl } = recordingFetch(() => Response.json({ revocations: [] }));
-    const api = new HttpCoordinationApi("https://coord.test", "t", { fetch: impl });
-    await api.listRevocations("env-1", undefined, "pub+/=");
-    await api.listRevocations("env-1", 5, "k");
-    expect(calls[0]!.url).toBe("https://coord.test/v1/revocations/env-1?operator_pub_b64=pub%2B%2F%3D");
-    expect(calls[1]!.url).toBe("https://coord.test/v1/revocations/env-1?since_ms=5&operator_pub_b64=k");
   });
 
   it("maps errors including Retry-After", async () => {
@@ -139,12 +129,16 @@ describe("HttpCoordinationApi requests", () => {
       new Response(JSON.stringify({ error: "rate_limited" }), { status: 429, headers: { "Retry-After": "12" } }),
       new Response("<html>bad gateway</html>", { status: 502 }),
       new Response(JSON.stringify({ error: "replay" }), { status: 409, headers: { "Retry-After": "abc" } }),
+      Response.json({ error: "signer_not_enrolled" }, { status: 403 }),
+      Response.json({ error: "namespace_quota" }, { status: 429 }),
     ];
     const { impl } = recordingFetch(() => responses.shift()!);
     const api = new HttpCoordinationApi("https://coord.test", "t", { fetch: impl });
-    await expect(api.postRevocation(ENVELOPE)).rejects.toMatchObject({ code: "rate_limited", status: 429, retryAfterSecs: 12 });
-    await expect(api.postRevocation(ENVELOPE)).rejects.toMatchObject({ code: "http_502", status: 502, retryAfterSecs: null });
-    await expect(api.postRevocation(ENVELOPE)).rejects.toMatchObject({ code: "replay", status: 409, retryAfterSecs: null });
+    await expect(api.postRevocation(NS, ENVELOPE)).rejects.toMatchObject({ code: "rate_limited", status: 429, retryAfterSecs: 12 });
+    await expect(api.postRevocation(NS, ENVELOPE)).rejects.toMatchObject({ code: "http_502", status: 502, retryAfterSecs: null });
+    await expect(api.postRevocation(NS, ENVELOPE)).rejects.toMatchObject({ code: "replay", status: 409, retryAfterSecs: null });
+    await expect(api.postRevocation(NS, ENVELOPE)).rejects.toMatchObject({ code: "signer_not_enrolled", status: 403 });
+    await expect(api.postRevocation(NS, ENVELOPE)).rejects.toMatchObject({ code: "namespace_quota", status: 429, retryAfterSecs: null });
   });
 
   it("maps fetch failures to network_error", async () => {
@@ -237,27 +231,29 @@ describe("mock determinism", () => {
     expect(await a.getOverview()).toEqual(await b.getOverview());
     expect(await a.getEnvironments()).toEqual(await b.getEnvironments());
     expect(await a.probeTunnel()).toEqual(await b.probeTunnel());
-    expect(await a.listRevocations("env-workstation")).toEqual(await b.listRevocations("env-workstation"));
   });
 
-  it("keys replay by (environment, operator, nonce)", async () => {
+  it("keys replay by (namespace, operator, nonce) and counts per environment", async () => {
     const api = new MockCoordinationApi();
     const base = { ...ENVELOPE, environment_id: "env-workstation" };
-    await api.postRevocation(base);
-    await expect(api.postRevocation(base)).rejects.toMatchObject({ code: "replay", status: 409 });
-    await expect(api.postRevocation({ ...base, operator_pub_b64: "other-operator" })).resolves.toEqual({ accepted: true });
-    await expect(api.postRevocation({ ...base, environment_id: "env-laptop" })).resolves.toEqual({ accepted: true });
-    expect((await api.listRevocations("env-workstation")).revocations).toHaveLength(2);
-    expect((await api.listRevocations("env-workstation", 0, "other-operator")).revocations).toHaveLength(1);
+    await api.postRevocation(NS, base);
+    await expect(api.postRevocation(NS, base)).rejects.toMatchObject({ code: "replay", status: 409 });
+    await expect(api.postRevocation(NS, { ...base, operator_pub_b64: "other-operator" })).resolves.toEqual({ accepted: true });
+    await expect(api.postRevocation(NS, { ...base, environment_id: "env-laptop" })).rejects.toMatchObject({ code: "replay" });
+    await expect(api.postRevocation("0".repeat(64), base)).resolves.toEqual({ accepted: true });
+    await expect(api.postRevocation("env-workstation", base)).rejects.toMatchObject({ code: "invalid_namespace", status: 400 });
+    const counts = (await api.getEnvironments()).environments.map((env) => [env.environment_id, env.revocations]);
+    expect(counts).toEqual([["env-workstation", 3], ["env-laptop", 0], ["env-build-box", 0]]);
+    expect((await api.getOverview()).counters.revocations).toBe(3);
   });
 
   it("instances do not share mutable state", async () => {
     const a = new MockCoordinationApi();
     const b = new MockCoordinationApi();
     await a.setWakePolicy("generic");
-    await a.postRevocation({ ...ENVELOPE, environment_id: "env-workstation" });
+    await a.postRevocation(NS, { ...ENVELOPE, environment_id: "env-workstation" });
     expect((await b.getOverview()).wake_policy).toBe("typed");
-    expect((await b.listRevocations("env-workstation")).revocations).toEqual([]);
+    expect((await b.getOverview()).counters.revocations).toBe(0);
     const first = await b.getEnvironments();
     first.environments[0]!.nodes[0]!.sessions[0]!.path = "direct";
     expect(await b.getEnvironments()).toEqual(await new MockCoordinationApi().getEnvironments());

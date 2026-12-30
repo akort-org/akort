@@ -2,11 +2,12 @@ use akort_proto::v1;
 use rusqlite::params;
 
 use crate::error::Rejection;
+use crate::mission::blockers::{Notice, close_request};
 use crate::routing::governance::{
     ApprovalTuple, GovernanceError, decide_approval, exact_id, write_rejection,
 };
 
-/// F224: resolves the matching `OwnerRequest` if one exists, waking a parked source agent when no blocker remains.
+/// F224: closes the matching `OwnerRequest` if one exists.
 fn resolve_model_owner_request(
     tx: &mut crate::storage::Tx,
     request_id: &str,
@@ -37,29 +38,14 @@ fn resolve_model_owner_request(
             )));
         }
     }
-    let mut owner_request = owner_request;
-    owner_request.resolution = Some(v1::RequestResolution {
-        actor_id: tx.actor.to_owned(),
-        device_id: tx.device.to_owned(),
-        resolved_at: Some(crate::clock::ts(tx.now)),
-        answer: Some(v1::RequestAnswer {
-            answer: Some(v1::request_answer::Answer::Approval(decision as i32)),
-        }),
-    });
-    crate::mission::bump(&mut owner_request.r#ref);
-    let source = owner_request.source_id.clone();
-    tx.put(owner_request);
-    let still_blocked = tx
-        .rows::<v1::OwnerRequest>()
-        .values()
-        .any(|other| other.source_id == source && other.blocking && other.resolution.is_none());
-    if !still_blocked {
-        crate::scheduler::resume_after_model_approval(tx, &source, request_id)?;
-    }
-    if let Some(mission_id) = crate::mission::mission_of_agent(tx.state(), &source) {
-        crate::mission::refresh_mission(tx, &mission_id);
-    }
-    Ok(())
+    let answer = v1::RequestAnswer {
+        answer: Some(v1::request_answer::Answer::Approval(decision as i32)),
+    };
+    let notice = Notice {
+        key: format!("model_approval:{request_id}"),
+        text: format!("Your model approval request {request_id} was decided."),
+    };
+    close_request(tx, owner_request, answer, notice).map(drop)
 }
 
 #[doc(hidden)]

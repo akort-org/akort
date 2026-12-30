@@ -16,8 +16,10 @@ use crate::updater::control::*;
 use crate::updater::stage::UPDATES_DIR_NAME;
 
 fn open(dir: &TempDir) -> Arc<AkortDaemon> {
-    AkortDaemon::open(DaemonConfig::new(&dir.0).with_clock(Arc::new(ManualClock::new(at(10, 50)))))
-        .expect("open daemon")
+    crate::domain_tests::open(
+        DaemonConfig::new(&dir.0).with_clock(Arc::new(ManualClock::new(at(10, 50)))),
+    )
+    .expect("open daemon")
 }
 
 fn cmd_meta(actor: &Actor, target: v1::Target) -> Option<v1::CommandMeta> {

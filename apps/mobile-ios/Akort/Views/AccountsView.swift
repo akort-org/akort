@@ -222,26 +222,26 @@ public struct AccountsView: View {
         }
         .background(AkortColor.bg)
         .navigationTitle("accounts.title")
+        .onChange(of: store.composerEnvironmentId) {
+            stagedPolicy = nil
+            editingSource = nil
+            removeSourceTarget = nil
+            isAddSourceSheetPresented = false
+        }
         .sheet(isPresented: $isAddSourceSheetPresented) {
             AccountSourceEditorSheet(
+                store: store,
                 existing: nil,
                 nextPriority: UInt32(store.accountSources.count),
-                onCancel: { isAddSourceSheetPresented = false },
-                onSubmit: { input in
-                    Task { await store.addAccountSource(input) }
-                    isAddSourceSheetPresented = false
-                }
+                onClose: { isAddSourceSheetPresented = false }
             )
         }
         .sheet(item: $editingSource) { source in
             AccountSourceEditorSheet(
+                store: store,
                 existing: source,
                 nextPriority: source.priority,
-                onCancel: { editingSource = nil },
-                onSubmit: { input in
-                    Task { await store.updateAccountSource(input) }
-                    editingSource = nil
-                }
+                onClose: { editingSource = nil }
             )
         }
         .confirmationDialog(

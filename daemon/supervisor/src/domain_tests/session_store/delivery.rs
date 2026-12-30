@@ -5,6 +5,7 @@ use akort_proto::v1;
 use super::{RESTART, apply, delivery_rig};
 use crate::daemon::AkortDaemon;
 use crate::daemon::test_support::*;
+use crate::domain_tests::open_at as open;
 use crate::harness::pool::{SessionKey, SessionLaunch};
 use crate::harness::session_store::*;
 use crate::mission::{RestartPhase, RestartProgress};
@@ -111,7 +112,7 @@ async fn reserve_delivery_rejects_revoked_lease_and_stale_claim() {
         tx.put(v1::Lease {
             r#ref: Some(tx.make_ref("leases", "lease-1", 1)),
             holder_id: "a1".into(),
-            revoking: true,
+            state: Some(v1::LeaseState::Revoking as i32),
             ..Default::default()
         });
         Ok(())

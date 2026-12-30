@@ -41,7 +41,6 @@ public struct PlanPrView: View {
     @State private var isFlushingOutbox: Bool = false
     @State private var isTogglingMissionPause: Bool = false
     @State private var editingOutboxItem: PendingOutboxItem?
-    @State private var editedOutboxBody: String = ""
     @State private var cancelOutboxTarget: PendingOutboxItem?
 
     public init(
@@ -93,15 +92,6 @@ public struct PlanPrView: View {
         }
     }
 
-    public nonisolated static func nonEmptyDrafts(_ drafts: [String: String]) -> [PlanPrDraftItem] {
-        drafts.compactMap { threadId, rawBody in
-            let trimmed = rawBody.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else { return nil }
-            return PlanPrDraftItem(threadId: threadId, body: trimmed)
-        }
-        .sorted { $0.threadId < $1.threadId }
-    }
-
     private var activeMission: MissionRow? {
         store.missions.first { $0.id == store.selectedMissionId } ?? store.missions.first
     }
@@ -132,8 +122,8 @@ public struct PlanPrView: View {
         Self.reviewNeedsYouItems(store.needsYouItems, mission: activeMission)
     }
 
-    private var savedDrafts: [PlanPrDraftItem] {
-        Self.nonEmptyDrafts(store.draftsByThread)
+    private var savedDrafts: [ComposerDraft] {
+        store.drafts.threadDrafts(environmentId: store.composerEnvironmentId)
     }
 
     private var unresolvedNeedsYouCount: Int {
@@ -202,6 +192,10 @@ public struct PlanPrView: View {
             )
             .presentationDetents([.medium, .large])
             .presentationBackground(AkortColor.palette)
+        }
+        .onChange(of: store.composerEnvironmentId) {
+            editingOutboxItem = nil
+            cancelOutboxTarget = nil
         }
         .sheet(item: $editingOutboxItem) { item in
             outboxEditSheet(for: item)
@@ -844,22 +838,31 @@ public struct PlanPrView: View {
                             .foregroundStyle(AkortColor.muted)
 
                         Text(item.body)
+                            .textSelection(.enabled)
                             .font(AkortTypography.body)
                             .foregroundStyle(AkortColor.ink)
 
+                        if let code = item.refusedCode {
+                            RefusedOutboxNotice(code: code)
+                        }
+                        if let error = item.sendError {
+                            OutboxSendErrorNotice(error: error)
+                        }
                         HStack(spacing: 8) {
-                            Button {
-                                editedOutboxBody = item.body
-                                editingOutboxItem = item
-                            } label: {
-                                Text("plan_pr.queue.edit")
-                                    .font(AkortTypography.badge)
-                                    .foregroundStyle(AkortColor.ink)
-                                    .padding(.horizontal, 12)
-                                    .frame(minHeight: AkortMetrics.minHitTarget)
-                                    .background(AkortColor.tray, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            if item.refusedCode == nil {
+                                Button {
+                                    store.prefillDraft(store.outboxEdit(item), with: item.body)
+                                    editingOutboxItem = item
+                                } label: {
+                                    Text("plan_pr.queue.edit")
+                                        .font(AkortTypography.badge)
+                                        .foregroundStyle(AkortColor.ink)
+                                        .padding(.horizontal, 12)
+                                        .frame(minHeight: AkortMetrics.minHitTarget)
+                                        .background(AkortColor.tray, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                }
+                                .accessibilityIdentifier("plan_pr.queue.edit.\(item.clientRequestId)")
                             }
-                            .accessibilityIdentifier("plan_pr.queue.edit.\(item.clientRequestId)")
 
                             Button {
                                 cancelOutboxTarget = item
@@ -893,19 +896,19 @@ public struct PlanPrView: View {
                         .font(AkortTypography.metadata)
                         .foregroundStyle(AkortColor.muted)
 
-                    ForEach(savedDrafts) { draft in
+                    ForEach(savedDrafts, id: \.token.slot) { draft in
+                        let threadId = draft.token.slot.key
                         VStack(alignment: .leading, spacing: 8) {
-                            Text(draft.threadId)
+                            Text(threadId)
                                 .font(AkortTypography.mono)
                                 .foregroundStyle(AkortColor.accent)
-                            Text(draft.body)
+                            Text(draft.trimmedText)
                                 .font(AkortTypography.body)
                                 .foregroundStyle(AkortColor.ink)
                             HStack(spacing: 8) {
                                 Button {
-                                    Task {
-                                        await store.queueMessageAsync(threadId: draft.threadId, text: draft.body)
-                                    }
+                                    guard let claim = store.claimDraft(draft.token) else { return }
+                                    store.startQueueing(claim)
                                 } label: {
                                     Text(LocalizedStringKey(store.isEnvironmentDisconnected ? "composer.queue_offline" : "composer.queue"))
                                         .font(AkortTypography.badge)
@@ -914,10 +917,10 @@ public struct PlanPrView: View {
                                         .frame(minHeight: AkortMetrics.minHitTarget)
                                         .background(AkortColor.tray, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                                 }
-                                .accessibilityIdentifier("plan_pr.draft.queue.\(draft.threadId)")
+                                .accessibilityIdentifier("plan_pr.draft.queue.\(threadId)")
 
                                 Button {
-                                    store.draftsByThread[draft.threadId] = ""
+                                    store.discardDrafts([draft.token])
                                 } label: {
                                     Text("plan_pr.drafts.discard")
                                         .font(AkortTypography.badge)
@@ -926,7 +929,7 @@ public struct PlanPrView: View {
                                         .frame(minHeight: AkortMetrics.minHitTarget)
                                         .background(AkortColor.tray, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                                 }
-                                .accessibilityIdentifier("plan_pr.draft.discard.\(draft.threadId)")
+                                .accessibilityIdentifier("plan_pr.draft.discard.\(threadId)")
                             }
                         }
                         .padding(12)
@@ -935,7 +938,7 @@ public struct PlanPrView: View {
                             RoundedRectangle(cornerRadius: AkortMetrics.groupedPanelRadius, style: .continuous)
                                 .stroke(AkortColor.cardEdge, lineWidth: 1)
                         )
-                        .accessibilityIdentifier("plan_pr.draft.\(draft.threadId)")
+                        .accessibilityIdentifier("plan_pr.draft.\(threadId)")
                     }
                 }
             }
@@ -969,7 +972,8 @@ public struct PlanPrView: View {
     }
 
     private func outboxEditSheet(for item: PendingOutboxItem) -> some View {
-        VStack(alignment: .leading, spacing: 14) {
+        let edited = store.outboxEdit(item)
+        return VStack(alignment: .leading, spacing: 14) {
             Text("plan_pr.queue.edit_sheet_title")
                 .font(AkortTypography.navTitle)
                 .foregroundStyle(AkortColor.ink)
@@ -977,7 +981,7 @@ public struct PlanPrView: View {
                 .font(AkortTypography.mono)
                 .foregroundStyle(AkortColor.muted)
 
-            TextField("plan_pr.queue.edit_placeholder", text: $editedOutboxBody, axis: .vertical)
+            TextField("plan_pr.queue.edit_placeholder", text: store.draftBinding(edited.token), axis: .vertical)
                 .font(AkortTypography.editable)
                 .foregroundStyle(AkortColor.ink)
                 .lineLimit(2...5)
@@ -991,6 +995,7 @@ public struct PlanPrView: View {
 
             HStack(spacing: 10) {
                 Button("common.cancel") {
+                    store.discardDrafts([edited.token])
                     editingOutboxItem = nil
                 }
                 .frame(maxWidth: .infinity, minHeight: AkortMetrics.minHitTarget)
@@ -998,14 +1003,13 @@ public struct PlanPrView: View {
                 .foregroundStyle(AkortColor.ink)
 
                 Button("common.save") {
-                    let nextBody = editedOutboxBody.trimmingCharacters(in: .whitespacesAndNewlines)
                     let reqId = item.clientRequestId
-                    editingOutboxItem = nil
-                    Task {
-                        await store.editOutboxEntry(clientRequestId: reqId, newBody: nextBody)
+                    store.submitDrafts([edited.token]) { texts in
+                        await store.editOutboxEntry(clientRequestId: reqId, newBody: texts[0])
                     }
+                    editingOutboxItem = nil
                 }
-                .disabled(editedOutboxBody.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .disabled(edited.isBlank)
                 .frame(maxWidth: .infinity, minHeight: AkortMetrics.minHitTarget)
                 .background(AkortColor.primary, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                 .foregroundStyle(AkortColor.onPrimary)
@@ -1016,17 +1020,6 @@ public struct PlanPrView: View {
         .padding(AkortMetrics.sideGutter)
         .background(AkortColor.palette)
         .presentationDetents([.medium])
-    }
-}
-
-public struct PlanPrDraftItem: Equatable, Identifiable, Sendable {
-    public let threadId: String
-    public let body: String
-    public var id: String { threadId }
-
-    public init(threadId: String, body: String) {
-        self.threadId = threadId
-        self.body = body
     }
 }
 
@@ -1046,7 +1039,6 @@ private struct NewMissionWorkflowSheet: View {
     let onDismiss: () -> Void
 
     @State private var selectedMissionId: String = ""
-    @State private var objectivePrompt: String = ""
     @State private var isSubmitting: Bool = false
 
     private var targetMission: MissionRow? {
@@ -1055,11 +1047,9 @@ private struct NewMissionWorkflowSheet: View {
             ?? store.missions.first
     }
 
-    private var trimmedPrompt: String {
-        objectivePrompt.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
     var body: some View {
+        let prompt = store.composerDraft(DraftKeys.newMissionPrompt)
+
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
                 HStack {
@@ -1156,7 +1146,7 @@ private struct NewMissionWorkflowSheet: View {
                         }
                     }
 
-                    TextField("missions.prompt_placeholder", text: $objectivePrompt, axis: .vertical)
+                    TextField("missions.prompt_placeholder", text: store.draftBinding(prompt.token), axis: .vertical)
                         .font(AkortTypography.editable)
                         .foregroundStyle(AkortColor.ink)
                         .lineLimit(3...6)
@@ -1168,19 +1158,16 @@ private struct NewMissionWorkflowSheet: View {
                         )
                         .accessibilityIdentifier("plan_pr.new_mission.prompt")
 
+                    let target = targetMission
                     Button {
-                        guard let mission = targetMission, !trimmedPrompt.isEmpty else { return }
+                        guard !isSubmitting, let mission = target,
+                              let claim = store.claimDraft(prompt.token, threadId: mission.rootThreadId) else { return }
+                        isSubmitting = true
                         Task {
-                            isSubmitting = true
                             await store.selectMission(mission.id)
-                            if store.isEnvironmentDisconnected {
-                                await store.queueMessageAsync(threadId: mission.rootThreadId, text: trimmedPrompt)
-                            } else {
-                                _ = await store.sendMessage(threadId: mission.rootThreadId, text: trimmedPrompt)
-                            }
+                            let isTaken = await store.sendDraft(claim)
                             isSubmitting = false
-                            if store.lastBridgeError == nil {
-                                objectivePrompt = ""
+                            if isTaken {
                                 onDismiss()
                             }
                         }
@@ -1191,7 +1178,7 @@ private struct NewMissionWorkflowSheet: View {
                             .frame(maxWidth: .infinity, minHeight: AkortMetrics.minHitTarget)
                             .background(AkortColor.primary, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                     }
-                    .disabled(targetMission == nil || trimmedPrompt.isEmpty || isSubmitting)
+                    .disabled(target == nil || prompt.isBlank || isSubmitting)
                     .accessibilityIdentifier("plan_pr.new_mission.submit")
                 }
             }
@@ -1201,6 +1188,7 @@ private struct NewMissionWorkflowSheet: View {
         .onAppear {
             selectedMissionId = store.selectedMissionId ?? store.missions.first?.id ?? ""
         }
+        .onChange(of: store.composerEnvironmentId) { selectedMissionId = "" }
     }
 }
 
@@ -1208,18 +1196,12 @@ private struct AdoptLaneSheet: View {
     @Bindable var store: AkortMobileStore
     let onDismiss: () -> Void
 
-    @State private var nodeId: String = ""
-    @State private var agentId: String = ""
     @State private var isSubmitting: Bool = false
 
-    private var canSubmit: Bool {
-        !nodeId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            && !agentId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            && !store.isEnvironmentDisconnected
-            && !isSubmitting
-    }
-
     var body: some View {
+        let nodeId = store.composerDraft(DraftKeys.adoptNode)
+        let agentId = store.composerDraft(DraftKeys.adoptAgent)
+
         VStack(alignment: .leading, spacing: 14) {
             HStack {
                 Text("plan_pr.adopt_sheet.title")
@@ -1237,8 +1219,8 @@ private struct AdoptLaneSheet: View {
                     HStack(spacing: 8) {
                         ForEach(store.treeNodes) { node in
                             Button {
-                                agentId = node.id
-                                nodeId = node.planNodeId ?? node.id
+                                store.updateDraft(agentId.token, text: node.id)
+                                store.updateDraft(nodeId.token, text: node.planNodeId ?? node.id)
                             } label: {
                                 Text(node.title)
                                     .font(AkortTypography.badge)
@@ -1253,7 +1235,7 @@ private struct AdoptLaneSheet: View {
                 }
             }
 
-            TextField("plan_pr.adopt_sheet.node_placeholder", text: $nodeId)
+            TextField("plan_pr.adopt_sheet.node_placeholder", text: store.draftBinding(nodeId.token))
                 .font(AkortTypography.mono)
                 .foregroundStyle(AkortColor.ink)
                 .padding(12)
@@ -1264,7 +1246,7 @@ private struct AdoptLaneSheet: View {
                 )
                 .accessibilityIdentifier("plan_pr.adopt_sheet.node_input")
 
-            TextField("plan_pr.adopt_sheet.agent_placeholder", text: $agentId)
+            TextField("plan_pr.adopt_sheet.agent_placeholder", text: store.draftBinding(agentId.token))
                 .font(AkortTypography.mono)
                 .foregroundStyle(AkortColor.ink)
                 .padding(12)
@@ -1276,11 +1258,12 @@ private struct AdoptLaneSheet: View {
                 .accessibilityIdentifier("plan_pr.adopt_sheet.agent_input")
 
             Button {
-                let targetNode = nodeId.trimmingCharacters(in: .whitespacesAndNewlines)
-                let targetAgent = agentId.trimmingCharacters(in: .whitespacesAndNewlines)
+                isSubmitting = true
+                let adoption = store.submitDrafts([nodeId.token, agentId.token]) { texts in
+                    await store.adoptAgent(nodeId: texts[0], agentId: texts[1])
+                }
                 Task {
-                    isSubmitting = true
-                    await store.adoptAgent(nodeId: targetNode, agentId: targetAgent)
+                    _ = await adoption.value
                     isSubmitting = false
                     onDismiss()
                 }
@@ -1291,7 +1274,7 @@ private struct AdoptLaneSheet: View {
                     .frame(maxWidth: .infinity, minHeight: AkortMetrics.minHitTarget)
                     .background(AkortColor.primary, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             }
-            .disabled(!canSubmit)
+            .disabled(nodeId.isBlank || agentId.isBlank || store.isEnvironmentDisconnected || isSubmitting)
             .accessibilityIdentifier("plan_pr.adopt_sheet.submit")
 
             Spacer()

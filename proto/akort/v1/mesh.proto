@@ -190,8 +190,7 @@ message RunRemoteCommandRequest {
   uint64 dispatch_fence = 5;
   string lease_id = 6;
   uint64 lease_fence = 7;
-  string command_label = 8;
-  repeated string argv = 9;
+  repeated string argv = 8;
 }
 
 message CancelDispatchRequest {

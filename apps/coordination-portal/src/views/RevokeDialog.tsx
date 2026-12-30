@@ -1,17 +1,35 @@
 import { useEffect, useId, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import { isCoordinationApiError } from "../api/client";
 import { useCoordination } from "../api/context";
-import { SigningError, importOperatorSeed } from "../api/signing";
+import { SigningError, importOperatorSeed, resolveNamespace, type NamespaceSource } from "../api/signing";
 import { ID_PATTERN } from "../api/types";
 import "./views-a.css";
 
 const ERROR_HINTS: Record<string, string> = {
-  bad_signature: "The signature did not verify. Check the operator seed.",
-  replay: "This revocation nonce was already relayed.",
-  rate_limited: "Too many requests. Try again shortly.",
-  network_error: "The coordination server could not be reached.",
-  invalid_id: "The environment or device id is not valid.",
-  capacity: "The server is at capacity for revocation signers. Try again later.",
+  signer_not_enrolled:
+    "Not relayed: the device keeps its access. This operator key is not enrolled in that namespace. Check the environment key, and that akortd is connected to this server and was started with --coord-operator-pub set to this operator's public key.",
+  namespace_quota:
+    "Not relayed: the address that enrolled this environment already has its maximum number of namespaces with live revocations on this server. A slot frees when one of them expires (30 days).",
+  bad_signature: "Not relayed: the server could not verify the signature.",
+  replay: "Not relayed: this revocation nonce was already used. Sign again to get a new one.",
+  rate_limited: "Not relayed: too many requests. Try again shortly.",
+  network_error:
+    "No readable answer from the coordination server, so the revocation is not confirmed. Check the connection and that COORD_PORTAL_ORIGINS allows this portal, then try again.",
+  invalid_response: "The server did not confirm the revocation with a valid 202 answer. Treat the device as not revoked.",
+  invalid_id: "Not relayed: the environment or device id is not valid.",
+  invalid_namespace: "Not relayed: the namespace is not valid.",
+  capacity: "Not relayed: the server is out of space for revocations. Try again later.",
+};
+
+const NAMESPACE_FIELDS: Record<NamespaceSource, { label: string; hint: string }> = {
+  env_pub: {
+    label: "Environment public key",
+    hint: "32 bytes as 64 hex characters or base64url. On the environment's own machine, akortd logs it at startup as ed25519_pub in the line “mesh host identity loaded”.",
+  },
+  namespace: {
+    label: "Namespace",
+    hint: "64 hex characters: the SHA-256 of the environment public key.",
+  },
 };
 
 export interface RevokeDialogProps {
@@ -22,7 +40,9 @@ export interface RevokeDialogProps {
 }
 
 type Phase = "idle" | "signing" | "sending" | "done";
-type Outcome = { kind: "success"; deviceId: string; operatorPubB64: string } | { kind: "error"; message: string; code: string | null };
+type Outcome =
+  | { kind: "success"; deviceId: string; namespace: string; operatorPubB64: string }
+  | { kind: "error"; message: string; code: string | null };
 
 function describeError(error: unknown): Outcome {
   if (isCoordinationApiError(error)) {
@@ -41,12 +61,17 @@ export function RevokeDialog({ environmentId, onClose, onRevoked }: RevokeDialog
   const descriptionId = useId();
   const deviceFieldId = useId();
   const deviceErrorId = useId();
+  const sourceFieldId = useId();
+  const namespaceFieldId = useId();
+  const namespaceHintId = useId();
   const seedFieldId = useId();
   const seedHintId = useId();
   const dialogRef = useRef<HTMLDialogElement>(null);
   const deviceInputRef = useRef<HTMLInputElement>(null);
   const pending = useRef<AbortController | null>(null);
   const [deviceId, setDeviceId] = useState("");
+  const [namespaceSource, setNamespaceSource] = useState<NamespaceSource>("env_pub");
+  const [namespaceInput, setNamespaceInput] = useState("");
   const [seed, setSeed] = useState("");
   const [phase, setPhase] = useState<Phase>("idle");
   const [outcome, setOutcome] = useState<Outcome | null>(null);
@@ -55,7 +80,8 @@ export function RevokeDialog({ environmentId, onClose, onRevoked }: RevokeDialog
   const deviceIdValid = ID_PATTERN.test(deviceId);
   const showDeviceError = deviceId !== "" && !deviceIdValid;
   const busy = phase === "signing" || phase === "sending";
-  const canSubmit = deviceIdValid && seed.trim() !== "" && !busy && phase !== "done" && !stale;
+  const canSubmit =
+    deviceIdValid && namespaceInput.trim() !== "" && seed.trim() !== "" && !busy && phase !== "done" && !stale;
 
   // The native modal makes the rest of the page inert; focus handoff is DOM state outside React.
   useEffect(() => {
@@ -100,18 +126,19 @@ export function RevokeDialog({ environmentId, onClose, onRevoked }: RevokeDialog
     setPhase("signing");
     setOutcome(null);
     try {
+      const namespace = await resolveNamespace(namespaceSource, namespaceInput);
       const signer = await importOperatorSeed(seed);
-      const envelope = await signer.signRevocation({ environment_id: environmentId, device_id: deviceId });
+      const envelope = await signer.signRevocation({ namespace, environment_id: environmentId, device_id: deviceId });
       if (attempt.signal.aborted) {
         setPhase("idle");
         return;
       }
       pending.current = null;
       setPhase("sending");
-      await opened.api.postRevocation(envelope);
+      await opened.api.postRevocation(namespace, envelope);
       setSeed("");
       setPhase("done");
-      setOutcome({ kind: "success", deviceId, operatorPubB64: signer.operatorPubB64 });
+      setOutcome({ kind: "success", deviceId, namespace, operatorPubB64: signer.operatorPubB64 });
       onRevoked(opened.id);
     } catch (error) {
       setPhase("idle");
@@ -169,6 +196,41 @@ export function RevokeDialog({ environmentId, onClose, onRevoked }: RevokeDialog
           ) : null}
         </div>
         <div className="field">
+          <label className="field__label" htmlFor={sourceFieldId}>
+            Identify the environment by
+          </label>
+          <select
+            id={sourceFieldId}
+            className="input"
+            value={namespaceSource}
+            onChange={(event) => {
+              setNamespaceSource(event.target.value as NamespaceSource);
+              setNamespaceInput("");
+            }}
+          >
+            <option value="env_pub">Public key (ed25519_pub)</option>
+            <option value="namespace">Namespace (SHA-256 of the public key)</option>
+          </select>
+        </div>
+        <div className="field">
+          <label className="field__label" htmlFor={namespaceFieldId}>
+            {NAMESPACE_FIELDS[namespaceSource].label}
+          </label>
+          <input
+            id={namespaceFieldId}
+            className="input mono"
+            value={namespaceInput}
+            autoComplete="off"
+            spellCheck={false}
+            aria-describedby={namespaceHintId}
+            onChange={(event) => setNamespaceInput(event.target.value)}
+          />
+          <span id={namespaceHintId} className="field__hint">
+            {NAMESPACE_FIELDS[namespaceSource].hint} Do not copy a node id from this portal: any node can claim an
+            environment id, and a revocation sent to the wrong namespace never reaches your daemon.
+          </span>
+        </div>
+        <div className="field">
           <label className="field__label" htmlFor={seedFieldId}>
             Operator seed
           </label>
@@ -208,6 +270,9 @@ export function RevokeDialog({ environmentId, onClose, onRevoked }: RevokeDialog
             <p>
               Signed envelope for <span className="mono">{outcome.deviceId}</span> relayed. The origin daemon decides
               whether to honor it.
+            </p>
+            <p className="field__hint">
+              namespace: <span className="mono">{outcome.namespace}</span>
             </p>
             <p className="field__hint">
               operator_pub_b64: <span className="mono">{outcome.operatorPubB64}</span>

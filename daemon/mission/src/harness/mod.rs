@@ -210,17 +210,6 @@ fn typed_mcp_config(
     request: &v1::SetMcpServerRequest,
 ) -> Result<Option<ExternalMcpServerConfig>, ConfigFieldError> {
     use v1::McpServerAction as A;
-    if request
-        .config_ref
-        .as_ref()
-        .is_some_and(|r| r.kind == STAGED_BATCH_KIND)
-    {
-        return Err(ConfigFieldError {
-            field: "config_ref".into(),
-            reason: "MCP server config is not accepted as a staged batch; send it in the typed `config` field",
-            unsupported: false,
-        });
-    }
     let wants_config = match request.action.and_then(|raw| A::try_from(raw).ok()) {
         Some(A::Add | A::Update) => Some(true),
         Some(A::Enable | A::Disable | A::Remove) => Some(false),
@@ -276,13 +265,6 @@ pub fn set_mcp_server(tx: &mut Tx, request: &v1::SetMcpServerRequest) -> Decisio
         .ok()
         .and_then(|t| t.entity_id.as_deref())
         .filter(|id| !id.is_empty())
-        .or_else(|| {
-            request
-                .config_ref
-                .as_ref()
-                .map(|r| r.id.as_str())
-                .filter(|id| !id.is_empty())
-        })
         .ok_or_else(invalid)?
         .to_owned();
     let config_meta_key = format!("{MCP_SERVER_CONFIG_META_PREFIX}{key}");

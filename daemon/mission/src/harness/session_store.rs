@@ -608,6 +608,9 @@ pub fn close_unreadable_restarts(tx: &mut Tx, agent_id: &str) -> Result<Vec<Stri
         tracing::warn!(%intent_key, "owner closed an unreadable restart row");
         closed.push(intent_key);
     }
+    if !closed.is_empty() {
+        crate::mission::blockers::capacity_freed(tx, agent_id);
+    }
     Ok(closed)
 }
 

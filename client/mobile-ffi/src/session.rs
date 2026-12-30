@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use akort_client::{
     AkortClient, AkortStore, BackendMode, Collection, ConnectedClient, ConnectionState,
-    DeviceScope, GrpcAuth, InterestSpec, RemoteRoute, ShadowControls, connect as connect_client,
-    connect_with_auth, v1,
+    DeviceScope, GrpcAuth, InterestSpec, RemoteRoute, ShadowControls, StoreSnapshot,
+    connect as connect_client, connect_with_auth, v1,
 };
 use parking_lot::Mutex;
 use tokio::runtime::{Builder, Runtime};
@@ -16,7 +16,7 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use crate::hosts::MobileRouteHop;
-use crate::outbox::MobileDeviceStorage;
+use crate::outbox::{MobileDeviceStorage, StoredThreadMission};
 use crate::records::{
     DEFAULT_MAX_ROWS, MobileBackendMode, MobileError, MobileRecoveryBatch,
     MobileRecoveryLeadOutcome, MobileResumeAllResult, MobileSnapshot, project_snapshot,
@@ -342,7 +342,8 @@ impl MobileSession {
         let (local_tx, mut local_rx) = watch::channel(0u64);
         let offline = Arc::new(AtomicBool::new(false));
         let suspended = Arc::new(AtomicBool::new(false));
-        let flush_on_live = Arc::new(AtomicBool::new(false));
+        // What an earlier run left behind is reconciled at the first Live, like after a reconnect.
+        let flush_on_live = Arc::new(AtomicBool::new(true));
         let auto_flush_in_flight = Arc::new(AtomicBool::new(false));
         let closed = Arc::new(AtomicBool::new(false));
         let local = Arc::new(Mutex::new(LocalProjection::default()));
@@ -376,16 +377,21 @@ impl MobileSession {
             let mut last_live_env_gen = (initial.connection == ConnectionState::Live)
                 .then(|| initial.interest("environment").map(|i| i.generation))
                 .flatten();
+            let mut remembered = None;
+            // The session may be Live before this task runs, and then no change would tell.
+            let mut is_first_pass = true;
             loop {
-                tokio::select! {
-                    res = store_rx.changed() => {
-                        if res.is_err() {
-                            break;
+                if !std::mem::take(&mut is_first_pass) {
+                    tokio::select! {
+                        res = store_rx.changed() => {
+                            if res.is_err() {
+                                break;
+                            }
                         }
-                    }
-                    res = local_rx.changed() => {
-                        if res.is_err() {
-                            break;
+                        res = local_rx.changed() => {
+                            if res.is_err() {
+                                break;
+                            }
                         }
                     }
                 }
@@ -394,6 +400,20 @@ impl MobileSession {
                 }
                 let store_snap = fwd_store.snapshot();
                 let conn = store_snap.connection;
+                let rows = (store_snap.agents.clone(), store_snap.missions.clone());
+                let is_remembered = remembered.as_ref().is_some_and(|(agents, missions)| {
+                    Arc::ptr_eq(agents, &rows.0) && Arc::ptr_eq(missions, &rows.1)
+                });
+                if !is_remembered {
+                    let is_closed = || fwd_closed.load(Ordering::SeqCst);
+                    let shown = thread_missions(&store_snap);
+                    match fwd_storage.remember_thread_missions(&fwd_scope, shown, is_closed) {
+                        Ok(()) => remembered = Some(rows),
+                        Err(error) => {
+                            tracing::error!(%error, "the missions of the threads could not be stored");
+                        }
+                    }
+                }
                 if matches!(conn, ConnectionState::Reconnecting { .. }) {
                     fwd_flush_on_live.store(true, Ordering::SeqCst);
                 }
@@ -418,7 +438,8 @@ impl MobileSession {
                     && !fwd_auto_flush.swap(true, Ordering::SeqCst)
                 {
                     fwd_flush_on_live.store(false, Ordering::SeqCst);
-                    if fwd_storage.offline_pending_count(&fwd_scope) > 0 {
+                    // An outbox that cannot be read is flushed too, because the flush shows the error.
+                    if fwd_storage.has_unsettled(&fwd_scope).unwrap_or(true) {
                         let af_store = fwd_store.clone();
                         let af_scope = fwd_scope.clone();
                         let af_storage = fwd_storage.clone();
@@ -426,9 +447,10 @@ impl MobileSession {
                         let af_local = fwd_local.clone();
                         let af_local_tx = fwd_local_tx.clone();
                         tokio::spawn(async move {
-                            let _ =
-                                crate::actions::flush_outbox_async(af_store, af_scope, af_storage)
-                                    .await;
+                            // Its errors are in the storage, and the next snapshot shows them.
+                            crate::drafts::flush_outbox_async(&af_store, &af_scope, &af_storage)
+                                .await
+                                .ok();
                             af_flag.store(false, Ordering::SeqCst);
                             let bump = {
                                 let mut guard = af_local.lock();
@@ -680,6 +702,22 @@ pub(crate) fn thread_transcript_interest(thread_id: &str) -> String {
     format!("transcript-{thread_id}")
 }
 
+fn thread_missions(snapshot: &StoreSnapshot) -> Vec<StoredThreadMission> {
+    let agents = snapshot.agents.iter();
+    agents
+        .filter(|(_, agent)| !agent.thread_id.is_empty())
+        .filter_map(|(agent_id, agent)| {
+            let mission_id = snapshot.agent_mission(agent_id)?;
+            let owner_epoch = snapshot.missions.get(&mission_id)?.owner_epoch;
+            (owner_epoch != 0).then(|| StoredThreadMission {
+                thread_id: agent.thread_id.clone(),
+                mission_id,
+                owner_epoch,
+            })
+        })
+        .collect()
+}
+
 fn is_effectively_offline(
     explicit_offline: bool,
     suspended: bool,
@@ -707,9 +745,19 @@ fn build_snapshot_from(
         is_shadow,
         store_snap.connection,
     );
-    let outbox = storage.list_offline_queue(scope).unwrap_or_default();
+    let (outbox, outbox_error) = match storage.list_offline_queue(scope) {
+        Ok(outbox) => (outbox, storage.outbox_error(scope)),
+        Err(error) => (Vec::new(), Some(error.to_string())),
+    };
     let local_guard = local.lock();
-    project_snapshot(&store_snap, is_offline, max_rows, outbox, &local_guard)
+    project_snapshot(
+        &store_snap,
+        is_offline,
+        max_rows,
+        outbox,
+        outbox_error,
+        &local_guard,
+    )
 }
 
 fn deliver_one(

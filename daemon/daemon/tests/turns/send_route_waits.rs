@@ -259,8 +259,10 @@ async fn a_parked_spawn_runs_its_own_task_before_the_owners_sends() {
         thread: thread_id,
         agent,
     };
-    let refused = send_text(&d, &thread, "TOO_EARLY", Some(Mode::Auto), false).await;
-    assert_rejected(&refused, v1::IssueCode::GateBlocked);
+    // The spawn's own task is queued already, so this Auto queues behind it.
+    let queued = send_text(&d, &thread, "QUEUED_EARLY", Some(Mode::Auto), false).await;
+    assert_accepted(&queued);
+    assert_eq!(route_of(&d, &thread.agent), None);
 
     connect_only(&d, &[ids::HARNESS_CLAUDE]).await;
     claude_health(&d, v1::AccountHealth::Healthy).await;
@@ -268,5 +270,5 @@ async fn a_parked_spawn_runs_its_own_task_before_the_owners_sends() {
     assert_accepted(&sent);
     let rig = Rig::new(&d);
     let texts = run_all(&d, &rig, &thread.agent).await;
-    assert_delivered(&texts, &["SPAWN_TASK", "OWNER_SEND"]);
+    assert_delivered(&texts, &["SPAWN_TASK", "QUEUED_EARLY", "OWNER_SEND"]);
 }

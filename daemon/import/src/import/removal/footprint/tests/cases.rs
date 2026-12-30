@@ -194,19 +194,9 @@ pub(super) const KIND_CASES: &[Case] = &[
         }),
     ),
     (
-        "structural_changes",
-        put!(StructuralChange { subject: row(NODE) }),
-    ),
-    (
         "todos",
         put!(Todo {
             agent_id: AGENT.into()
-        }),
-    ),
-    (
-        "tree_milestones",
-        put!(Milestone {
-            root_agent_id: AGENT.into()
         }),
     ),
     (

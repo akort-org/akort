@@ -20,11 +20,6 @@ fn set_server_request(
 ) -> v1::SetMcpServerRequest {
     v1::SetMcpServerRequest {
         meta: cmd_meta(env, key, 0),
-        config_ref: Some(v1::Ref {
-            kind: "mcp_config".into(),
-            id: key.into(),
-            ..Default::default()
-        }),
         action: Some(action as i32),
         config: None,
     }

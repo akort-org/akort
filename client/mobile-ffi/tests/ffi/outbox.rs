@@ -13,9 +13,11 @@ use akort_client::{
 use akort_mobile_ffi::{
     MobileAccountDrainPolicy, MobileAccountLifecycleStatus, MobileApprovalDecision,
     MobileBackendMode, MobileConnectionState, MobileDeviceStorage, MobileError, MobileReceiptPhase,
-    MobileRequestAnswer, MobileSession, MobileSteerMethod,
+    MobileRequestAnswer, MobileSession, MobileSteerMethod, new_request_id,
 };
 use uuid::Uuid;
+
+use super::support::QueueMessage;
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -47,6 +49,17 @@ fn scope() -> DeviceScope {
     }
 }
 
+/// A thread belongs to a mission only once the agents of its tree are loaded.
+fn load_agents(session: &Arc<MobileSession>) {
+    session.open_mission_tree(MISSION_LIVE.to_owned(), AGENT_COORDINATOR.to_owned());
+    session
+        .wait_until(
+            |s| s.agents.iter().any(|agent| agent.id == AGENT_COORDINATOR),
+            TIMEOUT,
+        )
+        .unwrap();
+}
+
 #[test]
 fn offline_queue_persists_across_session_recreation_with_single_idempotent_delivery() {
     let dir = TempDir::new();
@@ -68,12 +81,15 @@ fn offline_queue_persists_across_session_recreation_with_single_idempotent_deliv
             TIMEOUT,
         )
         .unwrap();
+    load_agents(&session1);
 
     session1.set_offline(true);
     let pending_receipt = session1
-        .queue_message(
+        .queue_message_fenced(
+            ENV_LOCAL.to_owned(),
             THREAD_COORDINATOR.to_owned(),
             "Verify offline queue survives restart".to_owned(),
+            new_request_id(),
         )
         .unwrap();
     assert_eq!(pending_receipt.phase, MobileReceiptPhase::PendingOffline);
@@ -83,7 +99,7 @@ fn offline_queue_persists_across_session_recreation_with_single_idempotent_deliv
         session1.storage().offline_pending_count(session1.scope()),
         1
     );
-    assert_eq!(controls.dispatch_count("queue"), 0);
+    assert_eq!(controls.dispatch_count("send"), 0);
 
     // Simulate process restart by closing and dropping Session 1.
     session1.close();
@@ -99,44 +115,44 @@ fn offline_queue_persists_across_session_recreation_with_single_idempotent_deliv
             TIMEOUT,
         )
         .unwrap();
+    load_agents(&session2);
 
-    assert_eq!(
-        session2.storage().offline_pending_count(session2.scope()),
-        1
-    );
-    let snap2 = session2.snapshot();
-    assert_eq!(snap2.outbox.len(), 1);
-    assert_eq!(
-        snap2.outbox[0].client_request_id,
-        pending_receipt.client_request_id
-    );
-
-    let flushed = session2.flush_outbox().unwrap();
-    assert_eq!(flushed.len(), 1);
-    assert_eq!(
-        flushed[0].client_request_id,
-        pending_receipt.client_request_id
-    );
-    assert_eq!(flushed[0].phase, MobileReceiptPhase::Completed);
+    // The first Live delivers what the last run left behind.
+    session2
+        .wait_until(|s| s.outbox.is_empty(), TIMEOUT)
+        .unwrap();
     assert_eq!(
         session2.storage().offline_pending_count(session2.scope()),
         0
     );
-    assert_eq!(controls.dispatch_count("queue"), 1);
+    let receipt = rt
+        .block_on(
+            session2
+                .store()
+                .find_receipt(&pending_receipt.client_request_id),
+        )
+        .unwrap();
+    assert!(receipt.is_some());
+    assert_eq!(controls.dispatch_count("send"), 1);
 
     // Flushing again produces zero duplicate receipts or dispatches.
     let second_flush = session2.flush_outbox().unwrap();
     assert!(second_flush.is_empty());
-    assert_eq!(controls.dispatch_count("queue"), 1);
+    assert_eq!(controls.dispatch_count("send"), 1);
 
     // Verify lost reply during online queue submission reconciles without duplicate dispatch.
     rt.block_on(controls.inject(ScenarioInput::LoseNextReply))
         .unwrap();
     let online_receipt = session2
-        .queue_message(THREAD_COORDINATOR.to_owned(), "Lost reply check".to_owned())
+        .queue_message_fenced(
+            ENV_LOCAL.to_owned(),
+            THREAD_COORDINATOR.to_owned(),
+            "Lost reply check".to_owned(),
+            new_request_id(),
+        )
         .unwrap();
     assert_eq!(online_receipt.phase, MobileReceiptPhase::Completed);
-    assert_eq!(controls.dispatch_count("queue"), 2);
+    assert_eq!(controls.dispatch_count("send"), 2);
 
     session2.close();
 }
@@ -191,7 +207,11 @@ fn offline_approvals_steers_and_unsafe_mutations_are_explicitly_rejected() {
     ));
 
     let send_err = session
-        .send_message(THREAD_COORDINATOR.to_owned(), "send now".to_owned())
+        .send_message(
+            ENV_LOCAL.to_owned(),
+            THREAD_COORDINATOR.to_owned(),
+            "send now".to_owned(),
+        )
         .unwrap_err();
     assert!(matches!(
         send_err,
@@ -287,11 +307,10 @@ fn concurrent_outbox_and_storage_commits_preserve_every_entry_and_cursor() {
                     }],
                     put_intents: vec![PendingIntent {
                         client_request_id: format!("intent-{t}-{i}"),
-                        method: "queue".to_owned(),
+                        method: "send".to_owned(),
                         payload: vec![t as u8, i as u8],
                     }],
-                    remove_intents: Vec::new(),
-                    setup_skipped: None,
+                    ..LocalBatch::new(scope.clone())
                 };
                 rt.block_on(storage.commit(batch)).unwrap();
             }
@@ -381,7 +400,11 @@ fn disconnected_grpc_connection_forbids_unsafe_mutations_without_explicit_offlin
     ));
 
     let send_err = session
-        .send_message(THREAD_COORDINATOR.to_owned(), "send now".to_owned())
+        .send_message(
+            ENV_LOCAL.to_owned(),
+            THREAD_COORDINATOR.to_owned(),
+            "send now".to_owned(),
+        )
         .unwrap_err();
     assert!(matches!(
         send_err,
@@ -421,14 +444,14 @@ fn disconnected_grpc_connection_forbids_unsafe_mutations_without_explicit_offlin
         MobileError::OfflineActionForbidden { .. }
     ));
 
-    let receipt = session
-        .queue_message(
-            THREAD_COORDINATOR.to_owned(),
-            "Queued while gRPC disconnected".to_owned(),
-        )
-        .unwrap();
-    assert_eq!(receipt.phase, MobileReceiptPhase::PendingOffline);
-    assert_eq!(session.storage().offline_pending_count(session.scope()), 1);
+    let refused = session.queue_message_fenced(
+        ENV_LOCAL.to_owned(),
+        THREAD_COORDINATOR.to_owned(),
+        "Written before the mission was ever loaded".to_owned(),
+        new_request_id(),
+    );
+    assert!(matches!(refused, Err(MobileError::NotFound { .. })));
+    assert_eq!(session.storage().offline_pending_count(session.scope()), 0);
 
     session.close();
 }

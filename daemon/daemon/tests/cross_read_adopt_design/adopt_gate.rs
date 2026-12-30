@@ -2728,6 +2728,7 @@ async fn get_design_gate_requires_canonical_target_and_enforces_mission_authz() 
             project_id: ids::PROJECT_ATLAS.into(),
             root_id: "foreign-root".into(),
             title: "Foreign".into(),
+            owner_epoch: 1,
             pause_phase: Some(v1::PausePhase::Live as i32),
             ..Default::default()
         });

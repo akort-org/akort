@@ -9,7 +9,7 @@ use tokio::sync::oneshot;
 use tonic::{Request, Status};
 
 use crate::daemon::test_support::revoked_reads::*;
-use crate::daemon::test_support::{TempDir, live_target, open_seeded};
+use crate::daemon::test_support::{TempDir, live_target};
 use crate::daemon::{Actor, AkortDaemon};
 use crate::fixture::ids;
 use crate::server::{AkortService, CREDENTIAL_HEADER, DEVICE_HEADER};
@@ -189,7 +189,7 @@ async fn race(
 #[tokio::test]
 async fn a_read_racing_a_revocation_never_returns_what_was_committed_with_it() {
     let dir = TempDir::new("revoked-reads");
-    let daemon = open_seeded(&dir);
+    let daemon = crate::domain_tests::open_seeded(&dir);
     seed(&daemon).await;
     let mut leaks = Vec::new();
     let mut round = 0;

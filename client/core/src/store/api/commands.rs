@@ -4,6 +4,7 @@ use crate::client::Rpc;
 use crate::command::Command;
 use crate::store::bounded::{rid, rrev};
 use crate::store::listing::with_page;
+use crate::store::replay::receipt_phase;
 use crate::store::submit::ShownCommand;
 use crate::store::{
     AkortStore, Inner, MAX_STAGE_CHUNK, PendingCommand, PendingPhase, PendingPreview,
@@ -15,12 +16,28 @@ impl AkortStore {
         self.inner.client.get_receipt(query)
     }
 
+    /// The outcome a receipt names; an error when it names none, which settles nothing.
+    pub fn receipt_phase(receipt: &v1::Receipt) -> Result<v1::ReceiptPhase, ClientError> {
+        receipt_phase(receipt)
+    }
+
     /// Submits any receipt-returning write through the outbox; its pending row is published before this returns.
     pub fn submit(&self, command: Command) -> Rpc<v1::Receipt> {
         Inner::submit(self.inner.clone(), command, PendingPreview::None)
     }
 
-    /// Reconciles every intent whose outcome is unknown via `GetReceipt` on the same environment and device.
+    /// Follows one recorded request to its receipt; it is sent again only if the host never got it and that is safe.
+    pub fn reconcile_request(&self, id: &str) -> Rpc<v1::Receipt> {
+        Inner::reconcile(self.inner.clone(), id.to_owned())
+    }
+
+    /// The host's receipt of this device's request; `None` only when the host says that it has none.
+    pub fn find_receipt(&self, id: &str) -> Rpc<Option<v1::Receipt>> {
+        let (inner, id) = (self.inner.clone(), id.to_owned());
+        Box::pin(async move { inner.find_receipt(&id).await })
+    }
+
+    /// Reconciles every intent whose outcome is unknown; one that stays unknown does not hold up the others, and the first error is returned.
     pub fn reconcile_pending(&self) -> Rpc<Vec<v1::Receipt>> {
         let inner = self.inner.clone();
         Box::pin(async move {
@@ -35,10 +52,17 @@ impl AkortStore {
                     .collect()
             };
             let mut out = Vec::new();
+            let mut first_error = None;
             for id in ids {
-                out.push(Inner::reconcile(inner.clone(), id).await?);
+                match Inner::reconcile(inner.clone(), id.clone()).await {
+                    Ok(receipt) => out.push(receipt),
+                    Err(error) => {
+                        tracing::warn!(%error, client_request_id = %id, "a command stays unresolved");
+                        first_error.get_or_insert(error);
+                    }
+                }
             }
-            Ok(out)
+            first_error.map_or(Ok(out), Err)
         })
     }
 
@@ -53,6 +77,11 @@ impl AkortStore {
                 let mut state = inner.state.lock();
                 for intent in local.intents.values() {
                     let Some(command) = Command::decode(&intent.method, &intent.payload) else {
+                        tracing::error!(
+                            method = %intent.method,
+                            client_request_id = %intent.client_request_id,
+                            "a stored command cannot be read; it stays on the device and is not sent"
+                        );
                         continue;
                     };
                     let pending = PendingCommand {

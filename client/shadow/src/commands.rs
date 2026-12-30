@@ -3,10 +3,10 @@ use std::collections::BTreeSet;
 use akort_accounts::account_name::named_account;
 use prost::Message;
 
-use super::wave4_plan::{StoredLaneWitness, StoredPairingCode, StoredScope, StoredWaveMeta};
+use super::wave4_plan::{StoredLaneWitness, StoredScope, StoredWaveMeta};
 use super::world::{
-    AgentRec, CHECKPOINT_KIND, MissionCheckpoint, MissionRec, StagedBatch, TRANSFER_ACK_KIND,
-    TransferAck, World, bump, ref_id, ref_rev, rref, target_key, ts,
+    AgentRec, CHECKPOINT_KIND, MissionCheckpoint, MissionRec, QueuedSendRec, StagedBatch,
+    TRANSFER_ACK_KIND, TransferAck, World, bump, ref_id, ref_rev, rref, target_key, ts,
 };
 use super::{Committed, Ctx, Rejection, Shared, check_revision, issue, revision_conflict};
 use crate::v1::event::Change;
@@ -70,7 +70,6 @@ const ROUTE_KINDS: &[(&str, v1::ConnectionRouteKind)] = &[
         v1::ConnectionRouteKind::SelfHostedRelay,
     ),
 ];
-const PAIRING_CODE_TTL_MS: i64 = 10 * 60 * 1000;
 const MAX_SCOPE_LEDGER_BYTES: usize = 64 * 1024;
 const MAX_ID_BYTES: usize = 256;
 const MAX_ENDPOINT_BYTES: usize = 2048;
@@ -144,14 +143,6 @@ fn canonical_role_label(role_key: &str) -> Option<&'static str> {
         "watcher" => "Watcher",
         _ => return None,
     })
-}
-
-fn is_reserved_device_id(device_id: &str) -> bool {
-    let lower = device_id.to_ascii_lowercase();
-    matches!(lower.as_str(), "desktop-local" | "local" | "owner" | "host")
-        || lower.starts_with("agent-")
-        || lower.starts_with("agent:")
-        || lower.starts_with("peer:")
 }
 
 fn truncate_str(s: &str, max: usize) -> &str {
@@ -414,6 +405,56 @@ impl World {
             let item = item.clone();
             self.emit(Change::QueueItem(item));
         }
+    }
+
+    /// Every queue item is written with its send metadata, so a missing entry is a shadow bug.
+    pub(super) fn queued_send_mut(&mut self, item_id: &str) -> &mut QueuedSendRec {
+        self.queued_send_meta
+            .get_mut(item_id)
+            .unwrap_or_else(|| panic!("queue item {item_id} has no queued_send_meta"))
+    }
+
+    /// Resolves `Send.attachment_refs`, already bounded by `validate_send_request`, to stored artifacts.
+    pub(super) fn send_attachments(
+        &self,
+        refs: &[v1::Ref],
+    ) -> Result<Vec<v1::Attachment>, Rejection> {
+        let invalid = || issue(v1::IssueCode::InvalidArgument);
+        let mut attachments = Vec::with_capacity(refs.len());
+        for reference in refs {
+            if reference.kind != "artifacts"
+                || !bounded_id(&reference.id)
+                || (!reference.environment_id.is_empty() && reference.environment_id != self.env_id)
+            {
+                return Err(invalid());
+            }
+            let artifact = self
+                .artifacts
+                .get(&reference.id)
+                .ok_or_else(|| issue(v1::IssueCode::NotFound))?;
+            let sha256 = artifact
+                .digest
+                .strip_prefix("sha256:")
+                .unwrap_or(&artifact.digest);
+            akort_proto::validate_sha256("artifact.digest", sha256).map_err(|_| invalid())?;
+            if !bounded_id(&artifact.media_type)
+                || !bounded_text(&artifact.source_revision, MAX_UPLOAD_FILENAME_BYTES)
+            {
+                return Err(invalid());
+            }
+            let revision = ref_rev(&artifact.r#ref).max(1);
+            attachments.push(v1::Attachment {
+                id: reference.id.clone(),
+                media_type: artifact.media_type.clone(),
+                byte_size: artifact.size_bytes,
+                sha256: sha256.to_owned(),
+                name: artifact.source_revision.clone(),
+                artifact: Some(self.r("artifacts", &reference.id, revision)),
+                ..Default::default()
+            });
+        }
+        akort_proto::validate_attachments(&attachments).map_err(|_| invalid())?;
+        Ok(attachments)
     }
 
     pub(super) fn delete_queue(&mut self, id: &str) {
@@ -746,7 +787,6 @@ impl World {
                 holder_id: holder.to_owned(),
                 fence,
                 acquired_at: ts(self.now),
-                revoking: false,
                 phase: None,
                 plan_node_id: String::new(),
                 state: None,
@@ -969,6 +1009,7 @@ impl Shared {
                 title_locked_by_user,
                 last_title_regeneration_at_ms,
                 target_folders,
+                owner_epoch: 1,
             };
             let mission_ref = mission.r#ref.clone().unwrap_or_default();
             w.missions.insert(
@@ -1020,48 +1061,7 @@ impl Shared {
     /// Enter sends only to an idle agent without backlog; busy Enter must queue unless delivery_mode directs otherwise.
     pub(crate) fn send(&self, req: v1::SendRequest) -> R<v1::Receipt> {
         self.command("send", &req, req.meta.as_ref(), |w, ctx| {
-            super::chat_ux::execute_send(w, ctx, &req, Vec::new())
-        })
-    }
-
-    pub(crate) fn queue(&self, req: v1::QueueRequest) -> R<v1::Receipt> {
-        self.command("queue", &req, req.meta.as_ref(), |w, ctx| {
-            let agent_id = w.ctx_agent(ctx)?;
-            let stored_target = w.agent_stored_target(&agent_id);
-            check_revision(ctx.expected_revision, 0)?;
-            let body = w.body_of_scoped(
-                &req.message_ref,
-                v1::StagePurpose::MessageBody,
-                &stored_target,
-            )?;
-            let text =
-                String::from_utf8(body).map_err(|_| issue(v1::IssueCode::InvalidArgument))?;
-            let thread = w.agents[&agent_id].agent.thread_id.clone();
-            let id = w.next_id("queue");
-            let text_preview = truncate_preview(text.as_bytes());
-            let message_ref = match req.message_ref.clone() {
-                Some(r) if r.kind == "staged_batch" => Some(r),
-                _ => {
-                    let body_id = format!("body-{id}");
-                    w.bodies.insert(body_id.clone(), text.into_bytes());
-                    Some(w.r("message", &body_id, 1))
-                }
-            };
-            let order_key = format!("q{:08}", w.seq);
-            let item = v1::QueueItem {
-                r#ref: Some(w.r("queue_item", &id, 1)),
-                thread_id: thread,
-                order_key,
-                message_ref,
-                origin_device: ctx.device_id.clone(),
-                held: false,
-                claim_id: None,
-                text_preview,
-            };
-            let r = item.r#ref.clone().unwrap_or_default();
-            w.queue.insert(id, item.clone());
-            w.emit(Change::QueueItem(item));
-            Ok(Committed::completed(r))
+            super::chat_ux::execute_send(w, ctx, &req)
         })
     }
 
@@ -1106,9 +1106,7 @@ impl Shared {
                     let text = String::from_utf8(body)
                         .map_err(|_| issue(v1::IssueCode::InvalidArgument))?;
                     let text_preview = truncate_preview(text.as_bytes());
-                    if let Some(meta) = w.queued_send_meta.get_mut(&req.item_id) {
-                        meta.body = text.clone();
-                    }
+                    w.queued_send_mut(&req.item_id).body = text.clone();
                     let stored_ref = if r.kind == "staged_batch" {
                         r
                     } else {
@@ -1215,63 +1213,33 @@ impl Shared {
                         if item.claim_id.is_some() {
                             return Err(issue(v1::IssueCode::StaleTurn));
                         }
-                        let queued_meta = w.queued_send_meta.get(&item_id).cloned();
-                        if method == v1::SteerMethod::SendNow
-                            && queued_meta.as_ref().is_some_and(|m| m.fresh_context)
-                        {
+                        let queued = w.queued_send_mut(&item_id).clone();
+                        if method == v1::SteerMethod::SendNow && queued.fresh_context {
                             return Err(issue(v1::IssueCode::InvalidArgument));
                         }
-                        let text = match item.message_ref.as_ref() {
-                            Some(msg_ref) if msg_ref.kind == "staged_batch" => {
-                                let item_target = v1::Target {
-                                    entity_id: Some(item_id.clone()),
-                                    ..stored_target.clone()
-                                };
-                                let bytes = match w.body_of_scoped(
-                                    &item.message_ref,
-                                    v1::StagePurpose::MessageBody,
-                                    &item_target,
-                                ) {
-                                    Ok(bytes) => bytes,
-                                    Err(rej)
-                                        if rej.code
-                                            == Some(v1::IssueCode::PermissionDenied as i32) =>
-                                    {
-                                        w.body_of_scoped(
-                                            &item.message_ref,
-                                            v1::StagePurpose::MessageBody,
-                                            &stored_target,
-                                        )?
-                                    }
-                                    Err(rej) => return Err(rej),
-                                };
-                                String::from_utf8(bytes)
-                                    .map_err(|_| issue(v1::IssueCode::InvalidArgument))?
-                            }
-                            Some(_) => {
-                                let bytes = w.body_of_scoped(
-                                    &item.message_ref,
-                                    v1::StagePurpose::MessageBody,
-                                    &stored_target,
-                                )?;
-                                String::from_utf8(bytes)
-                                    .map_err(|_| issue(v1::IssueCode::InvalidArgument))?
-                            }
-                            None => queued_meta
-                                .as_ref()
-                                .map(|m| m.body.clone())
-                                .filter(|b| !b.is_empty())
-                                .or_else(|| {
-                                    (!item.text_preview.is_empty())
-                                        .then(|| item.text_preview.clone())
-                                })
-                                .ok_or_else(|| issue(v1::IssueCode::InvalidArgument))?,
+                        let item_target = v1::Target {
+                            entity_id: Some(item_id.clone()),
+                            ..stored_target.clone()
                         };
+                        let purpose = v1::StagePurpose::MessageBody;
+                        let bytes = match w.body_of_scoped(&item.message_ref, purpose, &item_target)
+                        {
+                            Err(rej)
+                                if rej.code == Some(v1::IssueCode::PermissionDenied as i32) =>
+                            {
+                                w.body_of_scoped(&item.message_ref, purpose, &stored_target)?
+                            }
+                            read => read?,
+                        };
+                        let text = String::from_utf8(bytes)
+                            .map_err(|_| issue(v1::IssueCode::InvalidArgument))?;
                         w.delete_queue(&item_id);
-                        let (citations, attachments, fresh_context) = queued_meta
-                            .map(|m| (m.citations, m.attachments, m.fresh_context))
-                            .unwrap_or_default();
-                        (text, citations, attachments, fresh_context)
+                        (
+                            text,
+                            queued.citations,
+                            queued.attachments,
+                            queued.fresh_context,
+                        )
                     }
                     (Some(msg_ref), None) => {
                         let bytes = w.body_of_scoped(
@@ -1748,10 +1716,10 @@ impl Shared {
         self.command("edit_node", &req, req.meta.as_ref(), |w, ctx| {
             let node_id = w.node_target(ctx)?;
             check_revision(ctx.expected_revision, w.nodes[&node_id].node.revision)?;
-            let body =
-                w.body_of_scoped(&req.patch_ref, v1::StagePurpose::NodePatch, &ctx.target)?;
-            let patch = v1::PlanNode::decode(body.as_slice())
-                .map_err(|_| issue(v1::IssueCode::InvalidArgument))?;
+            let patch = req
+                .patch_ref
+                .clone()
+                .ok_or_else(|| issue(v1::IssueCode::InvalidArgument))?;
             let rec = w
                 .nodes
                 .get_mut(&node_id)
@@ -1764,14 +1732,13 @@ impl Shared {
                 )
             };
             let before = structure(&rec.node);
-            if !patch.owner.is_empty() {
-                rec.node.owner = patch.owner;
-            }
-            if patch.exclusive_resource.is_some() {
-                rec.node.exclusive_resource = patch.exclusive_resource;
-            }
-            if patch.worktree_ref.is_some() {
-                rec.node.worktree_ref = patch.worktree_ref;
+            match patch.kind.as_str() {
+                "owner" => rec.node.owner = patch.id,
+                "exclusive_resource" => {
+                    rec.node.exclusive_resource = (!patch.id.is_empty()).then_some(patch.id);
+                }
+                "worktree" => rec.node.worktree_ref = Some(patch),
+                _ => return Err(issue(v1::IssueCode::Unsupported)),
             }
             if structure(&rec.node) != before {
                 rec.node.structural_revision += 1;
@@ -2201,7 +2168,6 @@ impl Shared {
             }
             for kind in [
                 v1::LandingStageKind::Verify,
-                v1::LandingStageKind::Queue,
                 v1::LandingStageKind::Merge,
                 v1::LandingStageKind::Cleanup,
             ] {
@@ -2834,6 +2800,7 @@ impl Shared {
                 .get_mut(&mission_id)
                 .ok_or_else(|| issue(v1::IssueCode::NotFound))?;
             rec.owner_epoch = req.handoff_fence;
+            rec.mission.owner_epoch = req.handoff_fence;
             rec.execution_environment_id = req.destination_id.clone();
             rec.checkpoint = None;
             bump(&mut rec.mission.r#ref);
@@ -3080,76 +3047,6 @@ impl Shared {
         })
     }
 
-    pub(crate) fn send_with_attachments(
-        &self,
-        req: v1::SendWithAttachmentsRequest,
-    ) -> R<v1::Receipt> {
-        self.command(
-            "send_with_attachments",
-            &req,
-            req.meta.as_ref(),
-            |w, ctx| {
-                let send = req
-                    .send
-                    .as_ref()
-                    .ok_or_else(|| issue(v1::IssueCode::InvalidArgument))?;
-                if let Some(inner) = send.meta.as_ref()
-                    && inner.target.is_some()
-                    && inner.target.as_ref() != Some(&ctx.target)
-                {
-                    return Err(issue(v1::IssueCode::InvalidArgument));
-                }
-                if req.attachment_refs.len() > akort_proto::MAX_ATTACHMENTS_PER_ITEM {
-                    return Err(issue(v1::IssueCode::InvalidArgument));
-                }
-                let mut seen = BTreeSet::new();
-                let mut attachments = Vec::with_capacity(req.attachment_refs.len());
-                for reference in &req.attachment_refs {
-                    if !seen.insert(reference.id.as_str())
-                        || reference.kind != "artifacts"
-                        || !bounded_id(&reference.id)
-                        || (!reference.environment_id.is_empty()
-                            && reference.environment_id != w.env_id)
-                    {
-                        return Err(issue(v1::IssueCode::InvalidArgument));
-                    }
-                    let artifact = w
-                        .artifacts
-                        .get(&reference.id)
-                        .ok_or_else(|| issue(v1::IssueCode::NotFound))?;
-                    let sha256 = artifact
-                        .digest
-                        .strip_prefix("sha256:")
-                        .unwrap_or(&artifact.digest);
-                    akort_proto::validate_sha256("artifact.digest", sha256)
-                        .map_err(|_| issue(v1::IssueCode::InvalidArgument))?;
-                    if !bounded_id(&artifact.media_type)
-                        || !bounded_text(&artifact.source_revision, MAX_UPLOAD_FILENAME_BYTES)
-                    {
-                        return Err(issue(v1::IssueCode::InvalidArgument));
-                    }
-                    attachments.push(v1::Attachment {
-                        id: reference.id.clone(),
-                        media_type: artifact.media_type.clone(),
-                        byte_size: artifact.size_bytes,
-                        sha256: sha256.to_owned(),
-                        name: artifact.source_revision.clone(),
-                        artifact: Some(w.r(
-                            "artifacts",
-                            &reference.id,
-                            ref_rev(&artifact.r#ref).max(1),
-                        )),
-                        ..Default::default()
-                    });
-                }
-                akort_proto::validate_attachments(&attachments)
-                    .map_err(|_| issue(v1::IssueCode::InvalidArgument))?;
-
-                super::chat_ux::execute_send(w, ctx, send, attachments)
-            },
-        )
-    }
-
     pub(crate) fn register_push_token(&self, req: v1::RegisterPushTokenRequest) -> R<v1::Receipt> {
         self.command("register_push_token", &req, req.meta.as_ref(), |w, _| {
             if !bounded_id(&req.device_id) {
@@ -3277,30 +3174,6 @@ impl Shared {
     }
 
     // --- Previously-Unsupported 20 Commands ---
-
-    pub(crate) fn create_project(&self, req: v1::CreateProjectRequest) -> R<v1::Receipt> {
-        self.command("create_project", &req, req.meta.as_ref(), |w, _| {
-            let workspace = req
-                .workspace_ref
-                .clone()
-                .ok_or_else(|| issue(v1::IssueCode::InvalidArgument))?;
-            if workspace.id.is_empty() || workspace.kind == "repo_binding" {
-                return Err(issue(v1::IssueCode::InvalidArgument));
-            }
-            let id = w.next_project_id();
-            let r = w.r("projects", &id, 1);
-            let project = v1::Project {
-                r#ref: Some(r.clone()),
-                name: workspace.id.clone(),
-                workspace_ref: Some(workspace),
-                created_at: ts(w.now),
-                settings: None,
-            };
-            w.projects.insert(id, project.clone());
-            w.emit(Change::Project(project));
-            Ok(Committed::completed(r))
-        })
-    }
 
     pub(crate) fn update_stage(&self, req: v1::UpdateStageRequest) -> R<v1::Receipt> {
         self.command("update_stage", &req, req.meta.as_ref(), |w, ctx| {
@@ -4078,72 +3951,6 @@ impl Shared {
         })
     }
 
-    pub(crate) fn begin_pairing(&self, req: v1::BeginPairingRequest) -> R<v1::Receipt> {
-        self.command("begin_pairing", &req, req.meta.as_ref(), |w, ctx| {
-            let identity = req
-                .identity
-                .clone()
-                .ok_or_else(|| issue(v1::IssueCode::InvalidArgument))?;
-            ensure_device_pairable(w, ctx, &identity.device_id)?;
-            let code = w.next_id("pair");
-            let expires_at_ms = w.now.timestamp_millis() + PAIRING_CODE_TTL_MS;
-            w.plan_w4.pairing_codes.insert(
-                code.clone(),
-                StoredPairingCode {
-                    device_id: identity.device_id,
-                    expires_at_ms,
-                },
-            );
-            Ok(Committed::completed(w.r("pairing_codes", &code, 1)))
-        })
-    }
-
-    pub(crate) fn pair_device(&self, req: v1::PairDeviceRequest) -> R<v1::Receipt> {
-        self.command("pair_device", &req, req.meta.as_ref(), |w, ctx| {
-            let code = req
-                .code_ref
-                .clone()
-                .ok_or_else(|| issue(v1::IssueCode::InvalidArgument))?;
-            let identity = req
-                .identity
-                .clone()
-                .ok_or_else(|| issue(v1::IssueCode::InvalidArgument))?;
-            ensure_device_pairable(w, ctx, &identity.device_id)?;
-            let pending = w
-                .plan_w4
-                .pairing_codes
-                .get(&code.id)
-                .ok_or_else(|| issue(v1::IssueCode::NotFound))?;
-            if pending.expires_at_ms < w.now.timestamp_millis()
-                || pending.device_id != identity.device_id
-            {
-                return Err(issue(v1::IssueCode::PermissionDenied));
-            }
-            if identity.public_key.is_empty() {
-                return Err(issue(v1::IssueCode::InvalidArgument));
-            }
-            w.plan_w4.pairing_codes.remove(&code.id);
-            let rev = w
-                .devices
-                .get(&identity.device_id)
-                .map_or(0, |d| ref_rev(&d.r#ref))
-                + 1;
-            let r = w.r("devices", &identity.device_id, rev);
-            let device = v1::Device {
-                r#ref: Some(r.clone()),
-                label: identity.label,
-                principal_id: "owner".to_owned(),
-                platform_key: identity.platform_key,
-                paired_at: ts(w.now),
-                last_seen: ts(w.now),
-                revoked: false,
-            };
-            w.devices.insert(identity.device_id, device);
-            w.emit(Change::Invalidated(r.clone()));
-            Ok(Committed::completed(r))
-        })
-    }
-
     pub(crate) fn link_environment(&self, req: v1::LinkEnvironmentRequest) -> R<v1::Receipt> {
         self.command("link_environment", &req, req.meta.as_ref(), |w, _| {
             let route = req
@@ -4290,7 +4097,7 @@ impl Shared {
                     result: lease.r#ref,
                 });
             }
-            if lease.revoking || lease.state == Some(v1::LeaseState::Revoking as i32) {
+            if lease.state == Some(v1::LeaseState::Revoking as i32) {
                 return Ok(Committed {
                     phase: v1::ReceiptPhase::Accepted,
                     revision: lease.fence,
@@ -4307,7 +4114,6 @@ impl Shared {
                 *entry
             };
             lease.fence = next_fence;
-            lease.revoking = true;
             lease.state = Some(v1::LeaseState::Revoking as i32);
             let lease_ref = rref("leases", &req.lease_id, next_fence, &lease.environment_id);
             lease.r#ref = Some(lease_ref.clone());
@@ -4316,21 +4122,6 @@ impl Shared {
             Ok(Committed::accepted(lease_ref))
         })
     }
-}
-
-fn ensure_device_pairable(w: &World, ctx: &Ctx, device_id: &str) -> Result<(), Rejection> {
-    if device_id.trim().is_empty() || device_id == ctx.device_id || is_reserved_device_id(device_id)
-    {
-        return Err(issue(v1::IssueCode::InvalidArgument));
-    }
-    if let Some(existing) = w.devices.get(device_id)
-        && !existing.revoked
-    {
-        let mut rej = issue(v1::IssueCode::RevisionConflict);
-        rej.winner = existing.r#ref.clone();
-        return Err(rej);
-    }
-    Ok(())
 }
 
 fn normalize_scope_criterion(

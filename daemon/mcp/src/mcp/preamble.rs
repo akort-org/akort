@@ -1064,7 +1064,7 @@ fn classify_event(
                 if !mine {
                     return None;
                 }
-                if lease.revoking {
+                if lease.state == Some(v1::LeaseState::Revoking as i32) {
                     Some(ClassifiedDelta::Critical(format_line(
                         cursor,
                         "Revoke",

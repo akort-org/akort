@@ -478,7 +478,7 @@ fn insert_intent(daemon: &AkortDaemon, key: &str, kind: &str, target: (&str, &st
 }
 
 fn revoking(lease: &v1::Lease) -> bool {
-    lease.revoking && lease.state == Some(v1::LeaseState::Revoking as i32)
+    lease.state == Some(v1::LeaseState::Revoking as i32)
 }
 
 /// `holder` holds `rig` (capacity 1) with a queued VERIFY waiter, then is forced REVOKING.

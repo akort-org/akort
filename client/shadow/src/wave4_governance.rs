@@ -810,26 +810,9 @@ impl Shared {
         {
             return Err(ClientError::InvalidPageCut("SNAPSHOT_EXPIRED".into()));
         }
-        let backward = match window
-            .and_then(|w| w.direction)
-            .map(v1::Direction::try_from)
-            .transpose()
-            .map_err(|_| ClientError::InvalidArgument("window.direction is unknown".into()))?
-        {
-            None | Some(v1::Direction::Forward) => false,
-            Some(v1::Direction::Backward) => true,
-            Some(v1::Direction::Around) => {
-                return Err(ClientError::IncompatibleProtocol(
-                    "DIRECTION_AROUND windows are not served yet; page forward from the anchor"
-                        .into(),
-                ));
-            }
-        };
+        let backward = super::lists::window_direction(window)? == v1::Direction::Backward;
         let target_mission = non_empty(target.and_then(|t| t.mission_id.as_ref()));
         let filter = window.map(|w| w.filter.as_str()).unwrap_or_default();
-        let anchor = window
-            .and_then(|w| w.anchor_id.as_deref())
-            .unwrap_or_default();
         let scope = format!(
             "thread_read_grants:owner:{}:{}",
             target_thread.unwrap_or(""),
@@ -841,7 +824,6 @@ impl Shared {
                 w.env_id.as_bytes(),
                 scope.as_bytes(),
                 filter.as_bytes(),
-                anchor.as_bytes(),
                 &[u8::from(backward)],
             ])
         );
@@ -876,13 +858,10 @@ impl Shared {
                     .ok_or_else(malformed)?,
             )
         };
-        let bound = after.as_deref().or((!anchor.is_empty()).then_some(anchor));
-        let in_window = |id: &str| match (backward, after.is_some(), bound) {
-            (_, _, None) => true,
-            (false, true, Some(b)) => id > b,
-            (false, false, Some(b)) => id >= b,
-            (true, true, Some(b)) => id < b,
-            (true, false, Some(b)) => id <= b,
+        let in_window = |id: &str| match (backward, after.as_deref()) {
+            (_, None) => true,
+            (false, Some(last)) => id > last,
+            (true, Some(last)) => id < last,
         };
         let mut matching: Vec<&v1::ThreadReadGrant> = w
             .governance
@@ -926,8 +905,7 @@ impl Shared {
             ),
             _ => String::new(),
         };
-        let total_count_hint =
-            (!has_more && after.is_none() && anchor.is_empty()).then_some(rows.len() as u64);
+        let total_count_hint = (!has_more && after.is_none()).then_some(rows.len() as u64);
         Ok(v1::ListThreadReadGrantsResponse {
             page: Some(v1::PageInfo {
                 next_page_token,
@@ -2686,41 +2664,29 @@ mod tests {
             .unwrap();
         assert_eq!(listed.rows.len(), 1);
         assert_eq!(listed.page.unwrap().total_count_hint, Some(1));
-        for (window, around) in [
-            (
-                v1::Window {
-                    target: Some(v1::Target {
-                        thread_id: Some("a".into()),
-                        entity_id: Some("b".into()),
-                        ..Default::default()
-                    }),
+        for window in [
+            v1::Window {
+                target: Some(v1::Target {
+                    thread_id: Some("a".into()),
+                    entity_id: Some("b".into()),
                     ..Default::default()
-                },
-                false,
-            ),
-            (
-                v1::Window {
-                    direction: Some(v1::Direction::Around as i32),
-                    ..Default::default()
-                },
-                true,
-            ),
+                }),
+                ..Default::default()
+            },
+            v1::Window {
+                direction: Some(99),
+                ..Default::default()
+            },
         ] {
             let refused = client
                 .list_thread_read_grants(v1::ListThreadReadGrantsRequest {
                     window: Some(window),
                 })
                 .await;
-            match around {
-                true => assert!(
-                    matches!(refused, Err(ClientError::IncompatibleProtocol(_))),
-                    "{refused:?}"
-                ),
-                false => assert!(
-                    matches!(refused, Err(ClientError::InvalidArgument(_))),
-                    "{refused:?}"
-                ),
-            }
+            assert!(
+                matches!(refused, Err(ClientError::InvalidArgument(_))),
+                "{refused:?}"
+            );
         }
 
         let revoke = |id: &str| v1::RevokeThreadReadGrantRequest {

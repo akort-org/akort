@@ -1,176 +1,25 @@
 use super::*;
 
 #[tokio::test]
-async fn pairing_requires_owner_protects_active_devices_and_rejects_reserved_ids() {
+async fn a_paired_device_cannot_revoke_devices() {
     let dir = TempDir::new("pairing-authz");
     let daemon = open_seeded(&dir);
-
-    let owner = Actor::owner();
     let phone = Actor::device("principal-owner", ids::DEVICE_PHONE);
-    let env_target = v1::Target {
+    let target = v1::Target {
         environment_id: ids::ENV_LOCAL.into(),
         ..Default::default()
     };
-    let identity = |device_id: &str, secret: &str| {
-        Some(v1::DeviceIdentity {
-            device_id: device_id.into(),
-            label: "Test Device".into(),
-            public_key: secret.into(),
-            platform_key: "ios".into(),
-            ..Default::default()
-        })
-    };
-
-    assert_eq!(
-        daemon
-            .submit(
-                &phone,
-                v1::BeginPairingRequest {
-                    meta: cmd_meta(&phone, env_target.clone(), 0),
-                    identity: identity("device-new", "sec-1"),
-                },
-            )
-            .await
-            .expect_err("paired device cannot BeginPairing")
-            .code(),
-        tonic::Code::PermissionDenied
-    );
-    assert_eq!(
-        daemon
-            .submit(
-                &phone,
-                v1::PairDeviceRequest {
-                    meta: cmd_meta(&phone, env_target.clone(), 0),
-                    code_ref: Some(v1::Ref {
-                        kind: "pairing_codes".into(),
-                        id: "pair-000001".into(),
-                        ..Default::default()
-                    }),
-                    identity: identity("device-new", "sec-1"),
-                },
-            )
-            .await
-            .expect_err("paired device cannot PairDevice")
-            .code(),
-        tonic::Code::PermissionDenied
-    );
-    assert_eq!(
-        daemon
-            .submit(
-                &phone,
-                v1::RevokeDeviceRequest {
-                    meta: cmd_meta(&phone, env_target.clone(), 0),
-                    device_id: "device-pixel".into(),
-                },
-            )
-            .await
-            .expect_err("paired device cannot RevokeDevice")
-            .code(),
-        tonic::Code::PermissionDenied
-    );
-
-    for reserved in [
-        "",
-        "   ",
-        "desktop-local",
-        "local",
-        "owner",
-        "host",
-        "agent-w001",
-        "agent:agent-w001",
-    ] {
-        let receipt = daemon
-            .submit(
-                &owner,
-                v1::BeginPairingRequest {
-                    meta: cmd_meta(&owner, env_target.clone(), 0),
-                    identity: identity(reserved, "sec-1"),
-                },
-            )
-            .await
-            .expect("owner submit reserved device_id");
-        assert_eq!(
-            receipt.phase,
-            Some(v1::ReceiptPhase::Rejected as i32),
-            "reserved device_id {reserved:?} must be rejected"
-        );
-        assert_eq!(
-            receipt.issue.and_then(|i| i.code),
-            Some(v1::IssueCode::InvalidArgument as i32)
-        );
-    }
-
-    let overwrite_active = daemon
+    let refused = daemon
         .submit(
-            &owner,
-            v1::BeginPairingRequest {
-                meta: cmd_meta(&owner, env_target.clone(), 0),
-                identity: identity(ids::DEVICE_PHONE, "hijack-secret"),
-            },
-        )
-        .await
-        .expect("owner overwrite attempt");
-    assert_eq!(
-        overwrite_active.phase,
-        Some(v1::ReceiptPhase::Rejected as i32)
-    );
-    assert_eq!(
-        overwrite_active.issue.and_then(|i| i.code),
-        Some(v1::IssueCode::RevisionConflict as i32)
-    );
-    daemon
-        .authenticate(
-            None,
-            Some(ids::DEVICE_PHONE),
-            Some(ids::DEVICE_PHONE_CREDENTIAL),
-            false,
-        )
-        .expect("original active device credential stays intact");
-
-    let revoked = daemon
-        .submit(
-            &owner,
+            &phone,
             v1::RevokeDeviceRequest {
-                meta: cmd_meta(&owner, env_target.clone(), 0),
-                device_id: ids::DEVICE_PHONE.into(),
+                meta: cmd_meta(&phone, target, 0),
+                device_id: "device-pixel".into(),
             },
         )
         .await
-        .expect("owner revokes device");
-    assert_eq!(revoked.phase, Some(v1::ReceiptPhase::Completed as i32));
-
-    let begun = daemon
-        .submit(
-            &owner,
-            v1::BeginPairingRequest {
-                meta: cmd_meta(&owner, env_target.clone(), 0),
-                identity: identity(ids::DEVICE_PHONE, "clean-repaired-secret"),
-            },
-        )
-        .await
-        .expect("owner begins clean re-pair after revoke");
-    assert_eq!(begun.phase, Some(v1::ReceiptPhase::Completed as i32));
-    let repaired = daemon
-        .submit(
-            &owner,
-            v1::PairDeviceRequest {
-                meta: cmd_meta(&owner, env_target, 0),
-                code_ref: begun.result,
-                identity: identity(ids::DEVICE_PHONE, "clean-repaired-secret"),
-            },
-        )
-        .await
-        .expect("owner completes clean re-pair");
-    assert_eq!(repaired.phase, Some(v1::ReceiptPhase::Completed as i32));
-    daemon
-        .authenticate(
-            None,
-            Some(ids::DEVICE_PHONE),
-            Some("clean-repaired-secret"),
-            false,
-        )
-        .expect("re-paired credential authenticates");
-
+        .expect_err("paired device cannot RevokeDevice");
+    assert_eq!(refused.code(), tonic::Code::PermissionDenied);
     daemon.shutdown();
 }
 

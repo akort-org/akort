@@ -43,3 +43,9 @@ pub fn bind_evidence(
 ) -> Result<(), Rejection> {
     super::control::bind_evidence(tx, check, stage, evidence)
 }
+
+/// Checks every queue after every transaction this process commits from now on; see `queue_invariant`.
+#[doc(hidden)]
+pub fn check_queues_on_commit() {
+    super::queue_invariant::install();
+}

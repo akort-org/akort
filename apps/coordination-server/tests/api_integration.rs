@@ -324,27 +324,42 @@ async fn forwarded_for_is_ignored_unless_proxy_is_trusted() {
 async fn revocation_post_verifies_dedupes_and_lists() {
     let h = new_harness(Config::default());
     let app = app!(h);
-    let operator = signing_key(5);
+    let (origin, operator) = (signing_key(4), signing_key(5));
+    let ns = node_id(&origin);
+    let revocations = format!("/v2/ns/{ns}/revocations");
+    let enrollment = enroll_json(&origin, &operator, "bm9uY2UtMQ", TEST_START_MS);
+    let (status, _, _) = send!(
+        app,
+        post(&format!("/v2/ns/{ns}/signers"), &enrollment, ip(1))
+    );
+    assert_eq!(status, StatusCode::OK);
     let nonce = crypto::b64_encode(b"nonce-0001");
-    let first = revocation_json(&operator, "env_1", "dev_a", 3_000, &nonce);
-    let (status, body, _) = send!(app, post("/v1/revocations", &first, ip(1)));
+    let first = revocation_json(&operator, &ns, "env_1", "dev_a", 3_000, &nonce);
+    let (status, body, _) = send!(app, post(&revocations, &first, ip(1)));
     assert_eq!(
         (status, body),
         (StatusCode::ACCEPTED, json!({ "accepted": true }))
     );
 
-    let (status, body, _) = send!(app, post("/v1/revocations", &first, ip(1)));
+    let (status, body, _) = send!(app, post(&revocations, &first, ip(1)));
     assert_eq!(
         (status, &body["error"]),
         (StatusCode::CONFLICT, &json!("replay"))
     );
 
     let forger = signing_key(6);
-    let mut forged = revocation_json(&forger, "env_1", "dev_b", 1_000, &crypto::b64_encode(b"n2"));
+    let mut forged = revocation_json(
+        &forger,
+        &ns,
+        "env_1",
+        "dev_b",
+        1_000,
+        &crypto::b64_encode(b"n2"),
+    );
     let (status, body, _) = send!(
         app,
         post(
-            "/v1/revocations",
+            &revocations,
             &{
                 forged["operator_pub_b64"] = json!(pub_b64(&operator));
                 forged.clone()
@@ -365,13 +380,14 @@ async fn revocation_post_verifies_dedupes_and_lists() {
     ] {
         let mut tampered = revocation_json(
             &operator,
+            &ns,
             "env_1",
             "dev_c",
             2_000,
             &crypto::b64_encode(b"n3"),
         );
         tampered[field] = value;
-        let (status, body, _) = send!(app, post("/v1/revocations", &tampered, ip(1)));
+        let (status, body, _) = send!(app, post(&revocations, &tampered, ip(1)));
         assert_eq!(
             (status, &body["error"]),
             (StatusCode::BAD_REQUEST, &json!("bad_signature")),
@@ -381,6 +397,7 @@ async fn revocation_post_verifies_dedupes_and_lists() {
 
     let second = revocation_json(
         &operator,
+        &ns,
         "env_1",
         "dev_c",
         1_000,
@@ -388,6 +405,7 @@ async fn revocation_post_verifies_dedupes_and_lists() {
     );
     let third = revocation_json(
         &operator,
+        &ns,
         "env_1",
         "dev_d",
         2_000,
@@ -395,40 +413,49 @@ async fn revocation_post_verifies_dedupes_and_lists() {
     );
     let other_env = revocation_json(
         &operator,
+        &ns,
         "env_2",
         "dev_e",
         500,
         &crypto::b64_encode(b"nonce-0004"),
     );
     for body in [&second, &third, &other_env] {
-        let (status, _, _) = send!(app, post("/v1/revocations", body, ip(1)));
+        let (status, _, _) = send!(app, post(&revocations, body, ip(1)));
         assert_eq!(status, StatusCode::ACCEPTED);
     }
 
-    let (status, body, _) = send!(app, get("/v1/revocations/env_1", ip(1)));
+    let (status, body, _) = send!(app, get(&revocations, ip(1)));
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
         body["revocations"],
-        json!([second, third, first]),
+        json!([other_env, second, third, first]),
         "ascending by issued_at_ms, envelopes exactly as posted"
     );
-    let (_, body, _) = send!(app, get("/v1/revocations/env_1?since_ms=2000", ip(1)));
+    let (_, body, _) = send!(app, get(&format!("{revocations}?since_ms=2000"), ip(1)));
     assert_eq!(
         body["revocations"],
         json!([third, first]),
         "since_ms is inclusive"
     );
-    let (_, body, _) = send!(app, get("/v1/revocations/env_1?since_ms=3001", ip(1)));
+    let (_, body, _) = send!(app, get(&format!("{revocations}?since_ms=3001"), ip(1)));
     assert_eq!(body["revocations"], json!([]));
-    let (_, body, _) = send!(app, get("/v1/revocations/never_seen", ip(1)));
-    assert_eq!(body, json!({ "revocations": [] }));
-    let (status, body, _) = send!(app, get("/v1/revocations/bad%20id", ip(1)));
-    assert_eq!(
-        (status, &body["error"]),
-        (StatusCode::BAD_REQUEST, &json!("invalid_id"))
-    );
-    let (status, _, _) = send!(app, get("/v1/revocations/env_1?since_ms=abc", ip(1)));
+    let (status, _, _) = send!(app, get(&format!("{revocations}?since_ms=abc"), ip(1)));
     assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[actix_web::test]
+async fn v1_revocation_routes_do_not_exist() {
+    let h = new_harness(Config::default());
+    let app = app!(h);
+    let body = revocation_json(&signing_key(5), "ns", "env_1", "dev", 1, "bm9uY2UtMQ");
+    for request in [
+        post("/v1/revocations", &body, ip(1)),
+        get("/v1/revocations", ip(1)),
+        get("/v1/revocations/env_1", ip(1)),
+    ] {
+        let (status, _, _) = send!(app, request);
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
 }
 
 #[actix_web::test]
@@ -885,13 +912,16 @@ async fn admin_views_reflect_activity() {
                 TEST_START_MS
             ))
     );
+    let ns = node_id(&sender);
+    let enrollment = enroll_json(&sender, &sender, "bm9uY2UtMQ", TEST_START_MS);
     send!(
         app,
-        post(
-            "/v1/revocations",
-            &revocation_json(&sender, "env_1", "dev", 1, &crypto::b64_encode(b"n")),
-            ip(1)
-        )
+        post(&format!("/v2/ns/{ns}/signers"), &enrollment, ip(1))
+    );
+    let revocation = revocation_json(&sender, &ns, "env_1", "dev", 1, "bm9uY2UtMg");
+    send!(
+        app,
+        post(&format!("/v2/ns/{ns}/revocations"), &revocation, ip(1))
     );
 
     let (_, body, _) = send!(app, bearer(get("/v1/admin/overview", ip(1))));
@@ -987,6 +1017,8 @@ async fn unknown_field_on_every_body_is_400_unknown_field() {
     let app = app!(h);
     let operator = signing_key(1);
     let node = node_id(&operator);
+    let signers = format!("/v2/ns/{node}/signers");
+    let revocations = format!("/v2/ns/{node}/revocations");
     let mut cases: Vec<(&str, &str, Value)> = vec![
         ("POST", "/v1/rendezvous", offer(&handle(1), 60)),
         (
@@ -1006,8 +1038,13 @@ async fn unknown_field_on_every_body_is_400_unknown_field() {
         ),
         (
             "POST",
-            "/v1/revocations",
-            revocation_json(&operator, "env_1", "dev", 1, &crypto::b64_encode(b"n")),
+            &signers,
+            enroll_json(&operator, &operator, "bm9uY2UtMQ", TEST_START_MS),
+        ),
+        (
+            "POST",
+            &revocations,
+            revocation_json(&operator, &node, "env_1", "dev", 1, "bm9uY2UtMg"),
         ),
         (
             "PUT",
@@ -1038,106 +1075,6 @@ async fn unknown_field_on_every_body_is_400_unknown_field() {
         );
     }
     assert!(h.sink.deliveries().is_empty());
-}
-
-#[actix_web::test]
-async fn revocations_are_isolated_per_signer() {
-    use coordination_server::revocation::{MAX_PER_SIGNER, MAX_SIGNERS_PER_ENVIRONMENT};
-
-    let h = new_harness(Config::default());
-    let app = app!(h);
-    let genuine_key = signing_key(5);
-    let foreign_key = signing_key(6);
-    let nonce = |n: usize| crypto::b64_encode(format!("nonce-{n:08}").as_bytes());
-
-    let genuine = revocation_json(&genuine_key, "env_1", "dev_real", 10, &nonce(0));
-    let (status, _, _) = send!(app, post("/v1/revocations", &genuine, ip(1)));
-    assert_eq!(status, StatusCode::ACCEPTED);
-
-    let flood = MAX_PER_SIGNER + 44;
-    for n in 0..flood {
-        let env = revocation_json(
-            &foreign_key,
-            "env_1",
-            "dev_x",
-            100 + n as u64,
-            &nonce(1000 + n),
-        );
-        // Spread across source IPs so the shared per-IP bucket is not the thing under test.
-        let source = ip(2 + (n / 25) as u8);
-        let (status, _, _) = send!(app, post("/v1/revocations", &env, source));
-        assert_eq!(status, StatusCode::ACCEPTED, "flood {n}");
-    }
-
-    let operator = |key: &_| format!("/v1/revocations/env_1?operator_pub_b64={}", pub_b64(key));
-    let (_, body, _) = send!(app, get(&operator(&genuine_key), ip(1)));
-    assert_eq!(
-        body["revocations"],
-        json!([genuine]),
-        "a foreign flood cannot evict the genuine envelope"
-    );
-    let (_, body, _) = send!(app, get(&operator(&foreign_key), ip(1)));
-    let foreign = body["revocations"].as_array().unwrap();
-    assert_eq!(foreign.len(), MAX_PER_SIGNER);
-    assert_eq!(
-        foreign[0]["issued_at_ms"],
-        100 + 44,
-        "the foreign signer's oldest were evicted"
-    );
-    let (_, body, _) = send!(app, get(&operator(&signing_key(7)), ip(1)));
-    assert_eq!(
-        body["revocations"],
-        json!([]),
-        "an unknown signer filter is empty"
-    );
-    let (_, body, _) = send!(app, get("/v1/revocations/env_1", ip(1)));
-    assert_eq!(
-        body["revocations"].as_array().unwrap().len(),
-        MAX_PER_SIGNER + 1,
-        "no filter returns every signer"
-    );
-    let (_, body, _) = send!(
-        app,
-        get(&format!("{}&since_ms=11", operator(&genuine_key)), ip(1))
-    );
-    assert_eq!(
-        body["revocations"],
-        json!([]),
-        "operator and since_ms filters combine"
-    );
-
-    let evicted = revocation_json(&foreign_key, "env_1", "dev_x", 100, &nonce(1000));
-    let (status, body, _) = send!(app, post("/v1/revocations", &evicted, ip(1)));
-    assert_eq!(
-        (status, &body["error"]),
-        (StatusCode::CONFLICT, &json!("replay")),
-        "replaying an evicted envelope is still a replay"
-    );
-
-    for seed in 100..(100 + MAX_SIGNERS_PER_ENVIRONMENT as u8 - 2) {
-        let env = revocation_json(&signing_key(seed), "env_1", "dev", 1, &nonce(seed as usize));
-        let (status, _, _) = send!(app, post("/v1/revocations", &env, ip(1)));
-        assert_eq!(status, StatusCode::ACCEPTED, "signer {seed}");
-    }
-    let extra = revocation_json(&signing_key(200), "env_1", "dev", 1, &nonce(1));
-    let (status, body, _) = send!(app, post("/v1/revocations", &extra, ip(1)));
-    assert_eq!(
-        (status, &body["error"]),
-        (StatusCode::SERVICE_UNAVAILABLE, &json!("capacity"))
-    );
-    let (_, body, _) = send!(app, get(&operator(&genuine_key), ip(1)));
-    assert_eq!(
-        body["revocations"],
-        json!([genuine]),
-        "a full signer table never evicts an existing signer"
-    );
-    let again = revocation_json(&genuine_key, "env_1", "dev_two", 20, &nonce(77));
-    let (status, _, _) = send!(app, post("/v1/revocations", &again, ip(1)));
-    assert_eq!(
-        status,
-        StatusCode::ACCEPTED,
-        "existing signers keep posting"
-    );
 }
 
 macro_rules! allow_origin {
@@ -1172,7 +1109,15 @@ async fn revocation_routes_follow_the_portal_origin_allowlist() {
         ..Config::default()
     });
     let app = app!(h);
-    let operator = signing_key(5);
+    let (env_key, operator) = (signing_key(4), signing_key(5));
+    let ns = node_id(&env_key);
+    let revocations = format!("/v2/ns/{ns}/revocations");
+    let signers = format!("/v2/ns/{ns}/signers");
+    let enrollment = enroll_json(&env_key, &operator, "bm9uY2UtMQ", TEST_START_MS);
+    let enroll = post(&signers, &enrollment, ip(1)).insert_header(("Origin", ALLOWED));
+    let (status, origin) = allow_origin!(app, enroll);
+    assert_eq!((status, origin), (StatusCode::OK, None));
+
     let preflight = |origin: &str, method: &str, path: &str| {
         TestRequest::default()
             .method(actix_web::http::Method::OPTIONS)
@@ -1181,33 +1126,23 @@ async fn revocation_routes_follow_the_portal_origin_allowlist() {
             .insert_header(("Access-Control-Request-Method", method.to_owned()))
             .insert_header(("Access-Control-Request-Headers", "content-type"))
     };
-
-    for (method, path) in [
-        ("POST", "/v1/revocations"),
-        ("GET", "/v1/revocations/env_1"),
+    let (status, origin) = allow_origin!(app, preflight(ALLOWED, "POST", &revocations));
+    assert!(status.is_success(), "preflight: {status}");
+    assert_eq!(origin.as_deref(), Some(ALLOWED));
+    for (origin, method, path) in [
+        (DENIED, "POST", &revocations),
+        (ALLOWED, "GET", &revocations),
+        (ALLOWED, "POST", &signers),
     ] {
-        let (status, origin) = allow_origin!(app, preflight(ALLOWED, method, path));
-        assert!(status.is_success(), "preflight {method} {path}: {status}");
-        assert_eq!(
-            origin.as_deref(),
-            Some(ALLOWED),
-            "preflight {method} {path}"
-        );
-        let (_, origin) = allow_origin!(app, preflight(DENIED, method, path));
-        assert_eq!(origin, None, "denied preflight {method} {path}");
+        let (status, granted) = allow_origin!(app, preflight(origin, method, path));
+        assert!(!status.is_success(), "{origin} {method} {path}: {status}");
+        assert_eq!(granted, None, "{origin} {method} {path}");
     }
 
     let post_with = |origin: &str, nonce: &[u8]| {
-        TestRequest::post()
-            .uri("/v1/revocations")
-            .insert_header(("Origin", origin.to_owned()))
-            .set_json(revocation_json(
-                &operator,
-                "env_1",
-                "dev",
-                1,
-                &crypto::b64_encode(nonce),
-            ))
+        let nonce = crypto::b64_encode(nonce);
+        let envelope = revocation_json(&operator, &ns, "env_1", "dev", 1, &nonce);
+        post(&revocations, &envelope, ip(1)).insert_header(("Origin", origin.to_owned()))
     };
     let (status, origin) = allow_origin!(app, post_with(ALLOWED, b"n-allowed"));
     assert_eq!(
@@ -1219,15 +1154,6 @@ async fn revocation_routes_follow_the_portal_origin_allowlist() {
         origin, None,
         "no CORS grant for {status}; the browser enforces it"
     );
-    let list = |origin: &'static str| {
-        TestRequest::get()
-            .uri("/v1/revocations/env_1")
-            .insert_header(("Origin", origin))
-    };
-    let (status, origin) = allow_origin!(app, list(ALLOWED));
-    assert_eq!((status, origin.as_deref()), (StatusCode::OK, Some(ALLOWED)));
-    let (_, origin) = allow_origin!(app, list(DENIED));
-    assert_eq!(origin, None);
 
     for path in [
         "/healthz",

@@ -2671,14 +2671,9 @@ impl Hibernator {
                     "seed boot absence proof vanished before commit".into(),
                 ));
             }
-            if let Some(meta) = tx.internal().agents.get_mut(&target.agent_id)
-                && meta
-                    .active_attempt
-                    .as_ref()
-                    .is_some_and(|open| open.intent_key == attempt.intent_key)
-            {
-                meta.active_attempt = None;
-            }
+            crate::turns::clear_attempt_in_tx(tx, &target.agent_id, |open| {
+                open.intent_key == attempt.intent_key
+            });
             Ok(true)
         })
         .await;

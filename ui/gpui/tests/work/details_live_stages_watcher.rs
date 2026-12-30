@@ -301,7 +301,7 @@ fn waiving_needs_a_reason_and_a_confirm_and_shows_a_rejection() {
         vec![stage("stage-a", "Live parent", 1, mission_ref(&h))],
     );
     set_checks(&h, vec![check("check-open", "Backoff tuned", 1)]);
-    h.scripts.update_stage.reply(rejected());
+    h.scripts.update_stage.settle(rejected());
     h.open_tab(STAGES);
     h.click(WAIVE);
     assert!(h.shown("will count as met without evidence"));
@@ -421,7 +421,7 @@ fn pausing_sends_the_shown_watchers_rule_and_shows_a_rejection() {
         vec![watcher("watcher-1", "rule-live-prs", AGENT_PR_WATCH)],
     );
     set_runs(&h, Vec::new());
-    h.scripts.set_watcher.reply(rejected());
+    h.scripts.set_watcher.settle(rejected());
     h.open_tab(WATCHER);
     h.click(TOGGLE);
     let sent = h.scripts.set_watcher.calls();

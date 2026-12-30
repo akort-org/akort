@@ -1,15 +1,21 @@
 #![allow(dead_code)]
 
+use std::any::Any;
 use std::sync::Arc;
 use std::time::Duration;
 
 use akort_client::shadow::atlas::ENV_LOCAL;
-use akort_client::{AkortStore, BackendMode, DeviceScope, MemoryDeviceStorage, connect, v1};
+use akort_client::{
+    AkortClient, AkortStore, BackendMode, DeviceScope, Inbound, MemoryDeviceStorage, Rpc, connect,
+    v1,
+};
+use akort_client_core::{for_each_extended_unary_rpc, for_each_unary_rpc};
 use akort_gpui::RootView;
 use akort_gpui::session::{DesktopSession, ManagementView, bootstrap_store};
 use akort_gpui::views::home::composer_input;
 use akort_gpui::views::shortcuts::register_keybindings;
 use gpui::{AppContext as _, Entity, Modifiers, TestAppContext, VisualTestContext, px, size};
+use tokio_stream::wrappers::ReceiverStream;
 
 pub const HOME: Option<ManagementView> = Some(ManagementView::Home);
 
@@ -109,7 +115,74 @@ pub fn composer_focused(vcx: &mut VisualTestContext) -> bool {
     vcx.update(|window, cx| composer_input(cx).read(cx).is_focused(window))
 }
 
+/// The shadow host with a project list of its own.
+struct ListingClient {
+    inner: Arc<dyn AkortClient>,
+    rows: Vec<v1::Project>,
+}
+
+impl ListingClient {
+    /// The own project list, if that is what an `R` is.
+    fn listed<R: Any>(&self) -> Option<R> {
+        let listed: Box<dyn Any> = Box::new(v1::ListProjectRecordsResponse {
+            rows: self.rows.clone(),
+            page: Some(v1::PageInfo::default()),
+            at: None,
+        });
+        listed.downcast::<R>().ok().map(|listed| *listed)
+    }
+}
+
+macro_rules! impl_extended {
+    ($( $module:ident :: $client:ident { $( $method:ident => $rpc:ident ( $req:ident ) -> $resp:ident ; )* } )*) => {
+        $($(
+            fn $method(&self, request: v1::$req) -> Rpc<v1::$resp> {
+                match self.listed::<v1::$resp>() {
+                    Some(listed) => Box::pin(async move { Ok(listed) }),
+                    None => self.inner.$method(request),
+                }
+            }
+        )*)*
+    };
+}
+
+macro_rules! impl_listing_client {
+    ($( $module:ident :: $client:ident { $( $method:ident ( $req:ident ) -> $resp:ident ; )* } )*) => {
+        impl AkortClient for ListingClient {
+            $($(
+                fn $method(&self, request: v1::$req) -> Rpc<v1::$resp> {
+                    self.inner.$method(request)
+                }
+            )*)*
+
+            for_each_extended_unary_rpc!(impl_extended);
+
+            fn sync_events(&self, outbound: ReceiverStream<v1::ClientFrame>) -> Rpc<Inbound> {
+                self.inner.sync_events(outbound)
+            }
+        }
+    };
+}
+for_each_unary_rpc!(impl_listing_client);
+
+/// Swaps in a store that lists exactly these projects, none of which the backend knows.
+pub fn list_ghosts(session: &mut DesktopSession, projects: &[(&str, &str)]) {
+    let client = Arc::new(ListingClient {
+        inner: session.store.client(),
+        rows: projects
+            .iter()
+            .map(|&(id, name)| project(id, name))
+            .collect(),
+    });
+    let scope = session.store.scope().clone();
+    let store = AkortStore::with_storage(client, scope, Arc::new(MemoryDeviceStorage::new()));
+    let listed = session.rt.block_on(store.refresh_projects());
+    assert_eq!(listed.expect("projects").rows.len(), projects.len());
+    session.snapshot = store.snapshot();
+    session.store = store;
+}
+
 /// A project the backend does not know, so every launch into it is rejected.
 pub fn ghost(session: &mut DesktopSession) {
-    Arc::make_mut(&mut session.projects).push(project("project-ghost", "Ghost"));
+    list_ghosts(session, &[("project-ghost", "Ghost")]);
 }

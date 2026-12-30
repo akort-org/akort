@@ -181,7 +181,7 @@ impl Inner {
     }
 }
 
-fn backoff(attempt: u32) -> Duration {
+pub(super) fn backoff(attempt: u32) -> Duration {
     if attempt <= 1 {
         return Duration::ZERO;
     }

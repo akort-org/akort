@@ -835,7 +835,6 @@ fn absolute_link_uses_transcript_target_workspace_root_not_foreground(cx: &mut T
     // ONLY in `session.store.snapshot()`.
     let detached_mission_id = session.update(cx, |s, cx| {
         let store_mission_id = s.active_mission_id.clone();
-        let env_id = s.store.scope().environment_id.clone();
         let snap = Arc::make_mut(&mut s.snapshot);
         Arc::make_mut(&mut snap.missions).remove(&store_mission_id);
         Arc::make_mut(&mut snap.missions).insert(
@@ -850,34 +849,20 @@ fn absolute_link_uses_transcript_target_workspace_root_not_foreground(cx: &mut T
             },
         );
         s.active_mission_id = "mission-fg".into();
-        akort_gpui::views::agent_chat::links::cache_project_roots(
-            &env_id,
-            &[
-                v1::Project {
-                    r#ref: Some(v1::Ref {
-                        id: "proj-fg".into(),
-                        ..Default::default()
-                    }),
-                    workspace_ref: Some(v1::Ref {
-                        id: fg_ws.to_string_lossy().into_owned(),
-                        ..Default::default()
-                    }),
+        for (id, workspace) in [("proj-fg", &fg_ws), (PROJECT_ATLAS, &store_only_ws)] {
+            let row_ref = |id: String| {
+                Some(v1::Ref {
+                    id,
                     ..Default::default()
-                },
-                v1::Project {
-                    r#ref: Some(v1::Ref {
-                        id: PROJECT_ATLAS.into(),
-                        ..Default::default()
-                    }),
-                    workspace_ref: Some(v1::Ref {
-                        id: store_only_ws.to_string_lossy().into_owned(),
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                },
-            ],
-            cx,
-        );
+                })
+            };
+            let project = v1::Project {
+                r#ref: row_ref(id.into()),
+                workspace_ref: row_ref(workspace.to_string_lossy().into_owned()),
+                ..Default::default()
+            };
+            Arc::make_mut(&mut snap.projects).insert(id.into(), project);
+        }
         set_workspace_root_for_test(None, cx);
         clear_design_card_cache(cx);
         store_mission_id

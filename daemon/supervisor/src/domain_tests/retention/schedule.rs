@@ -8,7 +8,7 @@ use crate::retention::test_support::fast_retention;
 async fn a_log_growing_faster_than_one_pass_deletes_comes_back_under_its_cap_and_stays() {
     const PASS_ROWS: u64 = 8;
     const BURST: u64 = 25;
-    let rig = Rig::open(false);
+    let rig = crate::domain_tests::retention_rig(false);
     rig.say(0..BURST, 100).await;
     let cap = rig.logged_bytes();
     rig.say(BURST..400, 100).await;

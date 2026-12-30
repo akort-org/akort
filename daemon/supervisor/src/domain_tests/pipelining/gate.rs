@@ -44,8 +44,7 @@ async fn in_txs<R: Send + 'static>(
 ) -> R {
     let dir = std::env::temp_dir().join(format!("akort-gate-{}", uuid::Uuid::now_v7()));
     std::fs::create_dir_all(&dir).expect("temp dir");
-    let daemon =
-        crate::daemon::test_support::template::open(DaemonConfig::new(&dir)).expect("open daemon");
+    let daemon = crate::domain_tests::open(DaemonConfig::new(&dir)).expect("open daemon");
     let began = daemon
         .host(move |tx| {
             first(tx);

@@ -52,11 +52,11 @@ impl SourceKind {
     pub fn parse(kind: &str) -> Option<Self> {
         match kind {
             "repo" => Some(Self::Repo),
-            "dir" | "folder" => Some(Self::Dir),
+            "dir" => Some(Self::Dir),
             "session" => Some(Self::Session),
-            "t3_code" | "umcode" | "t3" => Some(Self::T3Code),
-            "claude_code" | "claude" => Some(Self::ClaudeCode),
-            "codex" | "codex_cli" => Some(Self::Codex),
+            "t3_code" => Some(Self::T3Code),
+            "claude_code" => Some(Self::ClaudeCode),
+            "codex" => Some(Self::Codex),
             _ => None,
         }
     }

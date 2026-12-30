@@ -15,7 +15,8 @@ use crate::paste_code_host::{App, LANDING};
 const CLAUDE: &str = "found-claude";
 const CODEX: &str = "found-codex";
 const ANTIGRAVITY: &str = "found-antigravity";
-const TOO_OLD: &str = "accounts-notice:This host runs an older Akort that does not list its providers. Update it to add accounts.";
+const FAILED: &str =
+    "accounts-notice:The search for accounts failed: incompatible protocol: unimplemented.";
 const DENIED: &str = "accounts-notice:This device cannot manage accounts on this host.";
 const BLOCKER: &str = "No browser can be opened on this machine.";
 
@@ -112,27 +113,40 @@ fn a_second_profile_appears_after_a_new_search_and_ticks_and_names_stay(cx: &mut
 }
 
 #[gpui::test]
-fn a_host_that_lists_no_providers_says_why_and_offers_nothing(cx: &mut TestAppContext) {
-    for (listing, notice) in [(Listing::HostTooOld, TOO_OLD), (Listing::Denied, DENIED)] {
-        let host = Host::with(two_logins());
-        *host.listing.lock() = listing;
-        let mut setup = Setup::on(cx, host);
-        assert!(setup.has(notice), "{notice}");
-        assert!(setup.has("onboarding-title:No account can be added here"));
-        assert!(offers_nothing(&mut setup), "{notice}");
-        assert!(!setup.has("accounts-notes"));
+fn a_device_that_may_not_list_providers_is_told_why_and_offered_nothing(cx: &mut TestAppContext) {
+    let host = Host::with(two_logins());
+    *host.listing.lock() = Listing::Denied;
+    let mut setup = Setup::on(cx, host);
+    assert!(setup.has(DENIED));
+    assert!(setup.has("onboarding-title:No account can be added here"));
+    assert!(offers_nothing(&mut setup));
+    assert!(!setup.has("accounts-notes"));
 
-        *setup.host.listing.lock() = Listing::Ready;
-        setup.check_again(two_logins());
-        assert!(!setup.has(notice));
-        assert!(setup.has("accounts-continue:Use 2 accounts"));
+    *setup.host.listing.lock() = Listing::Ready;
+    setup.check_again(two_logins());
+    assert!(!setup.has(DENIED));
+    assert!(setup.has("accounts-continue:Use 2 accounts"));
 
-        *setup.host.listing.lock() = Listing::Denied;
-        setup.refresh();
-        setup.click("accounts-continue:Continue without an account");
-        assert_eq!(setup.step(), Some(Step::Project), "setup goes on");
-        assert!(setup.host.copies.lock().is_empty());
-    }
+    *setup.host.listing.lock() = Listing::Denied;
+    setup.refresh();
+    setup.click("accounts-continue:Continue without an account");
+    assert_eq!(setup.step(), Some(Step::Project), "setup goes on");
+    assert!(setup.host.copies.lock().is_empty());
+}
+
+#[gpui::test]
+fn an_unimplemented_listing_is_a_failed_search_with_a_retry(cx: &mut TestAppContext) {
+    let mut setup = Setup::open(cx, Vec::new());
+    *setup.host.listing.lock() = Listing::Unimplemented;
+    setup.check_again(two_logins());
+    assert!(setup.has(FAILED));
+    assert!(setup.has("onboarding-title:Akort could not look for accounts"));
+    assert!(!setup.has(format!("accounts-row-{CLAUDE}")));
+
+    *setup.host.listing.lock() = Listing::Ready;
+    setup.check_again(two_logins());
+    assert!(!setup.has(FAILED));
+    assert!(setup.has("accounts-continue:Use 2 accounts"));
 }
 
 #[gpui::test]

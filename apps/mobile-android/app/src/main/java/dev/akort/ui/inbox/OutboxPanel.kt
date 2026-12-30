@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -39,9 +40,8 @@ fun OutboxPanel(
     state: AkortUiState,
     actions: InboxActions
 ) {
-    var editingItem by remember { mutableStateOf<PendingOutboxItem?>(null) }
-    var editBody by remember { mutableStateOf("") }
-    var cancellingItem by remember { mutableStateOf<PendingOutboxItem?>(null) }
+    var editingItem by remember(state.composerEnvironmentId) { mutableStateOf<PendingOutboxItem?>(null) }
+    var cancellingItem by remember(state.composerEnvironmentId) { mutableStateOf<PendingOutboxItem?>(null) }
     val retiredHosts = state.pairedHosts.filter { it.hasRetiredIntents }
 
     Surface(
@@ -139,7 +139,11 @@ fun OutboxPanel(
                         border = BorderStroke(1.dp, AkortColors.Hairline)
                     ) {
                         Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Text(item.body, style = MaterialTheme.typography.bodyMedium, color = AkortColors.Ink)
+                            SelectionContainer {
+                                Text(item.body, style = MaterialTheme.typography.bodyMedium, color = AkortColors.Ink)
+                            }
+                            item.refusedCode?.let { RefusedOutboxNotice(it) }
+                            item.sendError?.let { OutboxSendErrorNotice(it) }
                             Text(
                                 text = stringResource(R.string.inbox_outbox_item_host, item.environmentId, item.deviceId),
                                 style = MaterialTheme.typography.labelSmall,
@@ -158,9 +162,11 @@ fun OutboxPanel(
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 Button(
                                     onClick = {
-                                        editBody = item.body
+                                        val edit = state.outboxEdit(item)
+                                        if (edit.text.isBlank()) actions.onDraftChange(edit.token, item.body)
                                         editingItem = item
                                     },
+                                    enabled = item.refusedCode == null,
                                     modifier = Modifier
                                         .weight(1f)
                                         .heightIn(min = AkortDimens.MinTarget)
@@ -237,8 +243,13 @@ fun OutboxPanel(
     }
 
     editingItem?.let { item ->
+        val editedBody = state.outboxEdit(item)
+        val closeEditor = {
+            actions.onDiscardDrafts(listOf(editedBody.token))
+            editingItem = null
+        }
         AlertDialog(
-            onDismissRequest = { editingItem = null },
+            onDismissRequest = closeEditor,
             containerColor = AkortColors.Palette,
             title = {
                 Text(
@@ -248,8 +259,8 @@ fun OutboxPanel(
             },
             text = {
                 OutlinedTextField(
-                    value = editBody,
-                    onValueChange = { editBody = it },
+                    value = editedBody.text,
+                    onValueChange = { actions.onDraftChange(editedBody.token, it) },
                     modifier = Modifier
                         .fillMaxWidth()
                         .testTag("inbox.outbox.edit_input"),
@@ -265,17 +276,17 @@ fun OutboxPanel(
                 )
             },
             dismissButton = {
-                TextButton(onClick = { editingItem = null }) {
+                TextButton(onClick = closeEditor) {
                     Text(stringResource(R.string.common_cancel), color = AkortColors.Muted)
                 }
             },
             confirmButton = {
                 Button(
                     onClick = {
-                        actions.onEditOutboxEntry(item.clientRequestId, editBody.trim())
+                        actions.onEditOutboxEntry(item.clientRequestId, editedBody.token)
                         editingItem = null
                     },
-                    enabled = editBody.isNotBlank(),
+                    enabled = editedBody.text.isNotBlank(),
                     modifier = Modifier.testTag("inbox.outbox.edit_save"),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = AkortColors.Primary,
@@ -287,6 +298,26 @@ fun OutboxPanel(
             }
         )
     }
+}
+
+@Composable
+internal fun RefusedOutboxNotice(code: String) {
+    Text(
+        text = stringResource(R.string.inbox_outbox_refused, code),
+        style = MaterialTheme.typography.labelMedium,
+        color = AkortColors.Danger,
+        modifier = Modifier.testTag("outbox.refused")
+    )
+}
+
+@Composable
+internal fun OutboxSendErrorNotice(error: String) {
+    Text(
+        text = stringResource(R.string.inbox_outbox_send_error, error),
+        style = MaterialTheme.typography.labelMedium,
+        color = AkortColors.Danger,
+        modifier = Modifier.testTag("outbox.send_error")
+    )
 }
 
 @Composable

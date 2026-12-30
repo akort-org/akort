@@ -257,13 +257,6 @@ fn live_deltas_dedupe_and_caught_up_certifies_progress() {
         "sparse filtered positions are valid"
     );
     assert!(t.on_frame(caught_up("A", 1, 20)).is_empty());
-    let metrics = v1::ServerFrame {
-        frame: Some(In::Metrics(v1::MetricBatch::default())),
-    };
-    assert!(
-        t.on_frame(metrics).is_empty(),
-        "metrics never certify progress"
-    );
 }
 
 #[test]

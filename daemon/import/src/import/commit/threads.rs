@@ -181,6 +181,7 @@ fn put_mission(
     };
 
     let meta = initial_mission_meta(tx.env);
+    let owner_epoch = meta.owner_epoch;
     tx.internal().missions.insert(at.mission_id.clone(), meta);
     let title = scrub.title(&thread.title);
     let mission_ref = tx.make_ref(MISSIONS, &at.mission_id, 1);
@@ -197,6 +198,7 @@ fn put_mission(
         pause_phase: Some(v1::PausePhase::Live as i32),
         counts: Some(agent_counts(tree)),
         request_count: 0,
+        owner_epoch,
         ..Default::default()
     });
 

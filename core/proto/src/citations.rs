@@ -4,8 +4,8 @@
 
 use std::collections::HashSet;
 
-use crate::limits::{above, invalid};
-use crate::{ConversionError, optional_enum, v1};
+use crate::limits::{MAX_ATTACHMENTS_PER_ITEM, above, invalid};
+use crate::{ConversionError, optional_enum, require_id, v1};
 
 pub const MAX_CITATIONS_PER_MESSAGE: usize = 16;
 pub const MAX_CITATION_ID_BYTES: usize = 64;
@@ -105,6 +105,18 @@ pub fn validate_send_request(req: &v1::SendRequest) -> Result<(), ConversionErro
                 "expected_turn_id",
                 "expected_turn_id needs Steer or Restart delivery mode",
             ));
+        }
+    }
+    above(
+        "attachment_refs",
+        req.attachment_refs.len(),
+        MAX_ATTACHMENTS_PER_ITEM,
+    )?;
+    let mut seen_ids = HashSet::with_capacity(req.attachment_refs.len());
+    for reference in &req.attachment_refs {
+        require_id("attachment_refs.id", &reference.id)?;
+        if !seen_ids.insert(reference.id.as_str()) {
+            return Err(invalid("attachment_refs.id", "duplicate attachment ref id"));
         }
     }
     Ok(())

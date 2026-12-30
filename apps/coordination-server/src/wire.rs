@@ -432,15 +432,6 @@ pub struct RevocationAccepted {
     pub accepted: bool,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RevocationListQuery {
-    #[serde(default)]
-    pub since_ms: Option<u64>,
-    #[serde(default)]
-    pub operator_pub_b64: Option<String>,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RevocationListResponse {
     pub revocations: Vec<RevocationEnvelope>,

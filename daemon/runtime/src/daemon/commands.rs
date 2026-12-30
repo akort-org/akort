@@ -4,8 +4,8 @@ use tonic::Status;
 
 use super::{
     Actor, Admission, AdmitFuture, AkortDaemon, Command, CommandIdentity, LedgerRedact,
-    SettledHook, admit, apply_update_settled, canonicalize_identity, meta_identity, remediation,
-    schedule_command_settled, send_auto_title_hook, send_with_attachments_auto_title_hook,
+    SettledHook, admit, apply_update_settled, meta_identity, remediation, schedule_command_settled,
+    send_auto_title_hook,
 };
 use crate::authz::CommandAction;
 use crate::error::unsupported;
@@ -20,7 +20,7 @@ fn requires_admission<R>(_tx: &mut Tx, _request: &R) -> Decision {
 }
 
 macro_rules! commands {
-    ($($ty:ident => $decide:path $(, auth |$req:ident, $id:ident| $auth:expr)? $(, canonical $canon:ident)? $(, redact $secret:ident)? $(, validate $check:path)? $(, admit $admit:path => $admitted:path)? $(, settled $settled:path)?;)*) => {
+    ($($ty:ident => $decide:path $(, auth |$req:ident, $id:ident| $auth:expr)? $(, redact $secret:ident)? $(, validate $check:path)? $(, admit $admit:path => $admitted:path)? $(, settled $settled:path)?;)*) => {
         $(
             impl Command for v1::$ty {
                 const METHOD: &'static str = stringify!($ty);
@@ -33,11 +33,6 @@ macro_rules! commands {
                 $(fn auth_action(&self, $id: &CommandIdentity) -> CommandAction {
                     let $req = self;
                     $auth
-                })?
-                $(fn idempotency_bytes(&self) -> Vec<u8> {
-                    let mut canonical = self.clone();
-                    canonicalize_identity(&mut canonical.$canon);
-                    canonical.encode_to_vec()
                 })?
                 $(fn ledger_bytes(&self) -> Option<Vec<u8>> {
                     let mut redacted = self.clone();
@@ -66,7 +61,6 @@ macro_rules! commands {
 
 commands! {
     StageBatchRequest => staging::stage_batch, auth |_r, _id| CommandAction::StageBatch, redact chunk;
-    CreateProjectRequest => mission::create_project;
     UpsertProjectRequest => requires_admission, auth |r, _id| {
         if r.workspace_ref.is_some() || r.settings.is_some() {
             CommandAction::OwnerOnly("UpsertProjectRequest")
@@ -98,14 +92,6 @@ commands! {
         queue_item_id: None,
         allow_thread_fallback: true,
     }, validate admit::send, settled send_auto_title_hook;
-    SendWithAttachmentsRequest => remediation::send_with_attachments, auth |_r, _id| CommandAction::AgentControl {
-        queue_item_id: None,
-        allow_thread_fallback: true,
-    }, validate admit::send_with_attachments, settled send_with_attachments_auto_title_hook;
-    QueueRequest => mission::queue, auth |_r, _id| CommandAction::AgentControl {
-        queue_item_id: None,
-        allow_thread_fallback: true,
-    };
     EditQueueRequest => mission::edit_queue, auth |r, _id| CommandAction::AgentControl {
         queue_item_id: Some(r.item_id.clone()),
         allow_thread_fallback: false,
@@ -281,8 +267,6 @@ commands! {
     CancelUpdateRequest => requires_admission, auth |_r, _id| CommandAction::OwnerOnly("CancelUpdateRequest"), admit crate::updater::control::admit_cancel_update => crate::updater::control::cancel_update;
     SetUpdatePolicyRequest => requires_admission, auth |_r, _id| CommandAction::OwnerOnly("SetUpdatePolicyRequest"), redact policy, admit crate::updater::control::admit_set_update_policy => crate::updater::control::set_update_policy;
 
-    BeginPairingRequest => remote::begin_pairing, auth |_r, _id| CommandAction::OwnerOnly("BeginPairingRequest"), canonical identity;
-    PairDeviceRequest => remote::pair_device, auth |_r, _id| CommandAction::OwnerOnly("PairDeviceRequest"), canonical identity;
     RevokeDeviceRequest => mesh::devices::revoke_device, auth |_r, _id| CommandAction::OwnerOnly("RevokeDeviceRequest");
     LaunchLocalAccountLoginRequest => requires_admission, auth |_r, _id| CommandAction::OwnerOnly("LaunchLocalAccountLoginRequest"), validate admit::launch_local_account_login, admit remediation::admit_local_account_login => remediation::launch_local_account_login, settled crate::routing::accounts::local_login_settled;
     LinkEnvironmentRequest => remote::link_environment;

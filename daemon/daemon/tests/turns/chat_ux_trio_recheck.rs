@@ -128,6 +128,7 @@ async fn send(
             delivery_mode: mode.map(|m| m as i32),
             fresh_context: fresh,
             expected_turn_id: None,
+            attachment_refs: Vec::new(),
         },
     )
     .await
@@ -559,7 +560,7 @@ async fn stage(d: &AkortDaemon, target: &v1::Target, text: &str) -> Option<v1::R
     staged.result
 }
 
-/// A fresh Restart for `expected`, plain and through the attachments wrapper.
+/// A fresh Restart for `expected`, plain and with an attachment.
 async fn restart_both_ways(
     d: &AkortDaemon,
     target: &v1::Target,
@@ -573,17 +574,23 @@ async fn restart_both_ways(
         expected_turn_id: Some(expected.to_owned()),
         ..Default::default()
     };
-    let wrapped = v1::SendWithAttachmentsRequest {
+    let upload = v1::UploadArtifactRequest {
+        target: Some(local()),
+        media_type: "text/plain".into(),
+        filename: "note.txt".into(),
+        data: b"restart note".to_vec(),
+        thread_id: None,
+        mission_id: None,
+    };
+    let uploaded = d.upload_artifact(&owner(), upload).await.expect("upload");
+    let attached = v1::SendRequest {
         meta: meta(target.clone(), 0),
-        send: Some(v1::SendRequest {
-            meta: None,
-            ..send.clone()
-        }),
-        attachment_refs: Vec::new(),
+        attachment_refs: vec![uploaded.artifact_ref.expect("artifact ref")],
+        ..send.clone()
     };
     [
         d.submit(&owner(), send).await.expect("send"),
-        d.submit(&owner(), wrapped).await.expect("wrapped send"),
+        d.submit(&owner(), attached).await.expect("attached send"),
     ]
 }
 
@@ -678,7 +685,7 @@ async fn a_restart_for_the_current_turn_or_without_one_still_runs() {
         assert!(turns[1].text.contains("RESTART_BODY"));
     }
 
-    let (mid, aid, tid) = mk_mission(&d, Some("Through the wrapper"), "").await;
+    let (mid, aid, tid) = mk_mission(&d, Some("With an attachment"), "").await;
     let target = tgt(&mid, &tid, &aid);
     pin_claude(&d, &aid, ids::MODEL_CLAUDE_OPUS).await;
     let (_, hib, _, runner) = rig(&d);
@@ -686,8 +693,8 @@ async fn a_restart_for_the_current_turn_or_without_one_still_runs() {
     assert_accepted(&first.unwrap());
     drain_one(&d, &runner, &hib).await;
     let turn = turn_of(&d, &aid);
-    let [_, wrapped] = restart_both_ways(&d, &target, &turn).await;
-    assert_accepted(&wrapped);
+    let [_, attached] = restart_both_ways(&d, &target, &turn).await;
+    assert_accepted(&attached);
 }
 
 #[tokio::test]

@@ -14,13 +14,13 @@ async fn agent_workspace_follows_mission_project_ref() {
     use std::sync::Arc;
 
     use crate::clock::ManualClock;
-    use crate::daemon::{AkortDaemon, DaemonConfig};
+    use crate::daemon::DaemonConfig;
     use crate::fixture::at;
 
     let dir = TempDir::new("workspace-agent");
     let ws = dir.0.join("ws");
     std::fs::create_dir(&ws).unwrap();
-    let daemon = AkortDaemon::open(
+    let daemon = crate::domain_tests::open(
         DaemonConfig::new(dir.0.join("state"))
             .with_clock(Arc::new(ManualClock::new(at(10, 50))))
             .with_atlas_seed(),
@@ -71,13 +71,13 @@ async fn launch_spec_populates_role_from_canonical_agent_row() {
     use std::sync::Arc;
 
     use crate::clock::ManualClock;
-    use crate::daemon::{AkortDaemon, DaemonConfig};
+    use crate::daemon::DaemonConfig;
     use crate::fixture::at;
 
     let dir = TempDir::new("workspace-role");
     let ws = dir.0.join("ws");
     std::fs::create_dir(&ws).unwrap();
-    let daemon = AkortDaemon::open(
+    let daemon = crate::domain_tests::open(
         DaemonConfig::new(dir.0.join("state"))
             .with_clock(Arc::new(ManualClock::new(at(10, 50))))
             .with_atlas_seed(),
@@ -124,7 +124,7 @@ async fn dir_binding_resolves_non_git_dir_and_enforces_containment() {
     use std::sync::Arc;
 
     use crate::clock::ManualClock;
-    use crate::daemon::{AkortDaemon, DaemonConfig};
+    use crate::daemon::DaemonConfig;
     use crate::fixture::at;
 
     let dir = TempDir::new("workspace-dir-binding");
@@ -134,7 +134,7 @@ async fn dir_binding_resolves_non_git_dir_and_enforces_containment() {
     std::fs::create_dir(&plain_dir).unwrap();
     let plain_str = plain_dir.to_str().unwrap().to_owned();
 
-    let daemon = AkortDaemon::open(
+    let daemon = crate::domain_tests::open(
         DaemonConfig::new(&state_dir)
             .with_clock(Arc::new(ManualClock::new(at(10, 50))))
             .with_atlas_seed(),
@@ -254,7 +254,7 @@ async fn launch_spec_spills_oversized_folder_lists_to_secure_manifest() {
     use std::sync::Arc;
 
     use crate::clock::ManualClock;
-    use crate::daemon::{AkortDaemon, DaemonConfig};
+    use crate::daemon::DaemonConfig;
     use crate::fixture::at;
 
     let dir = TempDir::new("workspace-env-budget");
@@ -274,7 +274,7 @@ async fn launch_spec_spills_oversized_folder_lists_to_secure_manifest() {
     let target_paths: Vec<String> = folders.iter().map(|f| f.path.clone()).collect();
     assert!(serde_json::to_string(&target_paths).unwrap().len() > MAX_LAUNCH_FOLDERS_ENV_BYTES);
 
-    let daemon = AkortDaemon::open(
+    let daemon = crate::domain_tests::open(
         DaemonConfig::new(&state_dir)
             .with_clock(Arc::new(ManualClock::new(at(10, 50))))
             .with_atlas_seed(),

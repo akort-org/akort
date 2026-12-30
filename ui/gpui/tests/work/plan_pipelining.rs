@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::plan_pipelining_support::{Harness, Host};
+use crate::receipts::echoed;
 use akort_client::shadow::atlas::{
     MISSION_LIVE, MISSION_SEARCH, NODE_LOCATION_STREAM, NODE_MAP_VIEW,
 };
@@ -70,10 +71,7 @@ fn receipt(phase: v1::ReceiptPhase) -> v1::Receipt {
 /// Answers with `receipt` under the id of the request, as a host does.
 fn answer(host: &Host, receipt: v1::Receipt) {
     host.reconcile_upstream.with(move |request| {
-        let receipt = v1::Receipt {
-            client_request_id: request.meta.unwrap_or_default().client_request_id,
-            ..receipt.clone()
-        };
+        let receipt = echoed(request.meta, receipt.clone());
         Box::pin(async move { Ok(receipt) })
     });
 }
@@ -317,15 +315,15 @@ fn a_rejection_is_shown_and_the_button_comes_back() {
 }
 
 #[test]
-fn an_unsupported_daemon_is_reported() {
+fn an_unimplemented_rpc_is_a_failure_with_a_retry() {
     let mut h = open(|host| {
         host.list_node_pipelining.with(|_| {
             Box::pin(async { Err(ClientError::IncompatibleProtocol("unimplemented".into())) })
         });
     });
     h.redraw();
-    assert!(h.shown("Pipelining state is unavailable"));
-    assert!(!h.has(RETRY));
+    assert!(h.shown("Couldn't load pipelining state") && h.shown("unimplemented"));
+    assert!(h.has(RETRY));
     h.close();
 }
 

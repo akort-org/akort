@@ -44,7 +44,7 @@ async fn every_flush_dates_its_events_and_adds_their_bytes() {
     .expect("open store");
     assert_eq!(usage(&store), (0, 0, vec![]));
     let envelope = CommandEnvelope {
-        method: "QueueRequest",
+        method: "SendRequest",
         actor: "owner".into(),
         device: "desktop-local".into(),
         request_id: akort_proto::new_request_id(),

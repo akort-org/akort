@@ -6,7 +6,7 @@ pub use akort_daemon_kernel::state::{
     DesignBinding, DesignDecision, DiffCounts, Entity, FailedEntry, HoldReason, IndexedAgentTable,
     IndexedEdgeTable, IndexedFileLockTable, InferenceReservation, InternalState, LeaseScope,
     LeaseScopeState, MissionCheckpoint, MissionMeta, NodeDesignAdoption, NodeMeta, NodeMetaEntry,
-    NodeMetaGuard, NodeMetaTable, NodeSpecMeta, OwnerRecovery, PairingCode, PendingAutoTitle,
+    NodeMetaGuard, NodeMetaTable, NodeSpecMeta, OwnerRecovery, PendingAutoTitle,
     PendingRouteSwitch, QueuedCitation, QueuedSendMeta, RemovedWatcherTarget, ResourceMeta,
     ReviewBinding, RotationIntent, RotationState, ScopeParent, ScopedMode, SecretRef,
     StagedBinding, SystemWake, TableEntity, TableMut, Tables, TransferAck, WakeRecord, WaveMeta,

@@ -10,7 +10,7 @@ use gpui::{
 
 use super::project_row::{render_empty_project, render_project_header};
 use super::rows::{MissionRow, RailContent, RailRow};
-use super::truncated_notice::render_truncated_notice;
+use super::truncated_notice::{render_load_failed_notice, render_truncated_notice};
 use super::{ProjectsModel, ThreadStatus, col, hrow, icon_btn, rail_favicon};
 use crate::views::shell::ShellUiState;
 use akort_ui_kit::components;
@@ -106,6 +106,7 @@ fn render_row(
         RailRow::ArchivedToggle { count, expanded } => {
             render_archived_toggle(view, *count, *expanded, cx)
         }
+        RailRow::LoadFailed { reason } => render_load_failed_notice(reason, view.bump, cx),
         RailRow::Truncated => render_truncated_notice(view.bump),
     }
 }

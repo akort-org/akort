@@ -791,6 +791,8 @@ internal object IntegrityCheckingUniffiLib {
     internal fun ensureInitialized() = Unit
     external fun uniffi_akort_mobile_ffi_checksum_func_parse_deep_link(
     ): Int
+    external fun uniffi_akort_mobile_ffi_checksum_func_new_request_id(
+    ): Int
     external fun uniffi_akort_mobile_ffi_checksum_method_mobilehosts_begin_pairing_qr(
     ): Int
     external fun uniffi_akort_mobile_ffi_checksum_method_mobilehosts_begin_pairing_typed(
@@ -823,8 +825,6 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_akort_mobile_ffi_checksum_method_mobilesession_answer_request(
     ): Int
-    external fun uniffi_akort_mobile_ffi_checksum_method_mobilesession_flush_outbox(
-    ): Int
     external fun uniffi_akort_mobile_ffi_checksum_method_mobilesession_list_devices_page(
     ): Int
     external fun uniffi_akort_mobile_ffi_checksum_method_mobilesession_list_markers_page(
@@ -841,10 +841,6 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_akort_mobile_ffi_checksum_method_mobilesession_pause_tree(
     ): Int
-    external fun uniffi_akort_mobile_ffi_checksum_method_mobilesession_queue_message(
-    ): Int
-    external fun uniffi_akort_mobile_ffi_checksum_method_mobilesession_queue_message_fenced(
-    ): Int
     external fun uniffi_akort_mobile_ffi_checksum_method_mobilesession_register_push_token(
     ): Int
     external fun uniffi_akort_mobile_ffi_checksum_method_mobilesession_resume_all_with_key(
@@ -852,8 +848,6 @@ internal object IntegrityCheckingUniffiLib {
     external fun uniffi_akort_mobile_ffi_checksum_method_mobilesession_resume_tree(
     ): Int
     external fun uniffi_akort_mobile_ffi_checksum_method_mobilesession_revoke_device(
-    ): Int
-    external fun uniffi_akort_mobile_ffi_checksum_method_mobilesession_send_message(
     ): Int
     external fun uniffi_akort_mobile_ffi_checksum_method_mobilesession_set_account_status(
     ): Int
@@ -880,6 +874,14 @@ internal object IntegrityCheckingUniffiLib {
     external fun uniffi_akort_mobile_ffi_checksum_method_mobilesession_search_docs(
     ): Int
     external fun uniffi_akort_mobile_ffi_checksum_method_mobilesession_upsert_doc(
+    ): Int
+    external fun uniffi_akort_mobile_ffi_checksum_method_mobilesession_deliver_draft(
+    ): Int
+    external fun uniffi_akort_mobile_ffi_checksum_method_mobilesession_flush_outbox(
+    ): Int
+    external fun uniffi_akort_mobile_ffi_checksum_method_mobilesession_queue_draft(
+    ): Int
+    external fun uniffi_akort_mobile_ffi_checksum_method_mobilesession_send_message(
     ): Int
     external fun uniffi_akort_mobile_ffi_checksum_method_mobilesession_close(
     ): Int
@@ -1064,8 +1066,6 @@ internal object UniffiLib {
     ): Long
     external fun uniffi_akort_mobile_ffi_fn_method_mobilesession_answer_request(`ptr`: Long,`requestId`: RustBuffer.ByValue,`answer`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_akort_mobile_ffi_fn_method_mobilesession_flush_outbox(`ptr`: Long,uniffi_out_err: Pointer, 
-    ): RustBuffer.ByValue
     external fun uniffi_akort_mobile_ffi_fn_method_mobilesession_list_devices_page(`ptr`: Long,`pageSize`: Int,`pageToken`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_akort_mobile_ffi_fn_method_mobilesession_list_markers_page(`ptr`: Long,`threadId`: RustBuffer.ByValue,`pageToken`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
@@ -1082,10 +1082,6 @@ internal object UniffiLib {
     ): RustBuffer.ByValue
     external fun uniffi_akort_mobile_ffi_fn_method_mobilesession_pause_tree(`ptr`: Long,`missionId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_akort_mobile_ffi_fn_method_mobilesession_queue_message(`ptr`: Long,`threadId`: RustBuffer.ByValue,`text`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
-    ): RustBuffer.ByValue
-    external fun uniffi_akort_mobile_ffi_fn_method_mobilesession_queue_message_fenced(`ptr`: Long,`threadId`: RustBuffer.ByValue,`text`: RustBuffer.ByValue,`expectedRevision`: Long,`ownerEpoch`: Long,uniffi_out_err: Pointer, 
-    ): RustBuffer.ByValue
     external fun uniffi_akort_mobile_ffi_fn_method_mobilesession_register_push_token(`ptr`: Long,`platform`: RustBuffer.ByValue,`token`: RustBuffer.ByValue,`privacy`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_akort_mobile_ffi_fn_method_mobilesession_resume_all_with_key(`ptr`: Long,`recoveryId`: RustBuffer.ByValue,`leadIds`: RustBuffer.ByValue,`idempotencyKey`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
@@ -1093,8 +1089,6 @@ internal object UniffiLib {
     external fun uniffi_akort_mobile_ffi_fn_method_mobilesession_resume_tree(`ptr`: Long,`missionId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_akort_mobile_ffi_fn_method_mobilesession_revoke_device(`ptr`: Long,`deviceId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
-    ): RustBuffer.ByValue
-    external fun uniffi_akort_mobile_ffi_fn_method_mobilesession_send_message(`ptr`: Long,`threadId`: RustBuffer.ByValue,`text`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_akort_mobile_ffi_fn_method_mobilesession_set_account_status(`ptr`: Long,`harnessId`: RustBuffer.ByValue,`accountId`: RustBuffer.ByValue,`status`: RustBuffer.ByValue,`drainPolicy`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
@@ -1121,6 +1115,14 @@ internal object UniffiLib {
     external fun uniffi_akort_mobile_ffi_fn_method_mobilesession_search_docs(`ptr`: Long,`projectId`: RustBuffer.ByValue,`query`: RustBuffer.ByValue,`kind`: RustBuffer.ByValue,`pageSize`: Int,`pageToken`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_akort_mobile_ffi_fn_method_mobilesession_upsert_doc(`ptr`: Long,`projectId`: RustBuffer.ByValue,`relPath`: RustBuffer.ByValue,`markdown`: RustBuffer.ByValue,`expectedRevision`: Long,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_akort_mobile_ffi_fn_method_mobilesession_deliver_draft(`ptr`: Long,`environmentId`: RustBuffer.ByValue,`clientRequestId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_akort_mobile_ffi_fn_method_mobilesession_flush_outbox(`ptr`: Long,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_akort_mobile_ffi_fn_method_mobilesession_queue_draft(`ptr`: Long,`environmentId`: RustBuffer.ByValue,`threadId`: RustBuffer.ByValue,`text`: RustBuffer.ByValue,`clientRequestId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): Unit
+    external fun uniffi_akort_mobile_ffi_fn_method_mobilesession_send_message(`ptr`: Long,`environmentId`: RustBuffer.ByValue,`threadId`: RustBuffer.ByValue,`text`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_akort_mobile_ffi_fn_method_mobilesession_close(`ptr`: Long,uniffi_out_err: Pointer, 
     ): Unit
@@ -1231,6 +1233,8 @@ internal object UniffiLib {
     external fun uniffi_akort_mobile_ffi_fn_init_callback_vtable_mobileobserver(`vtable`: UniffiVTableCallbackInterfaceMobileObserver,
     ): Unit
     external fun uniffi_akort_mobile_ffi_fn_func_parse_deep_link(`url`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_akort_mobile_ffi_fn_func_new_request_id(uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun ffi_akort_mobile_ffi_rustbuffer_alloc(`size`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
@@ -1354,6 +1358,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_akort_mobile_ffi_checksum_func_parse_deep_link() and 0xFFFF) != 64835) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_akort_mobile_ffi_checksum_func_new_request_id() and 0xFFFF) != 16387) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_akort_mobile_ffi_checksum_method_mobilehosts_begin_pairing_qr() and 0xFFFF) != 31734) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1402,9 +1409,6 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_akort_mobile_ffi_checksum_method_mobilesession_answer_request() and 0xFFFF) != 19656) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_akort_mobile_ffi_checksum_method_mobilesession_flush_outbox() and 0xFFFF) != 32612) {
-        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
-    }
     if ((lib.uniffi_akort_mobile_ffi_checksum_method_mobilesession_list_devices_page() and 0xFFFF) != 21510) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1429,12 +1433,6 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_akort_mobile_ffi_checksum_method_mobilesession_pause_tree() and 0xFFFF) != 38012) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_akort_mobile_ffi_checksum_method_mobilesession_queue_message() and 0xFFFF) != 17900) {
-        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
-    }
-    if ((lib.uniffi_akort_mobile_ffi_checksum_method_mobilesession_queue_message_fenced() and 0xFFFF) != 40493) {
-        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
-    }
     if ((lib.uniffi_akort_mobile_ffi_checksum_method_mobilesession_register_push_token() and 0xFFFF) != 63044) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1445,9 +1443,6 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_akort_mobile_ffi_checksum_method_mobilesession_revoke_device() and 0xFFFF) != 34843) {
-        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
-    }
-    if ((lib.uniffi_akort_mobile_ffi_checksum_method_mobilesession_send_message() and 0xFFFF) != 18118) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_akort_mobile_ffi_checksum_method_mobilesession_set_account_status() and 0xFFFF) != 56855) {
@@ -1487,6 +1482,18 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_akort_mobile_ffi_checksum_method_mobilesession_upsert_doc() and 0xFFFF) != 50176) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_akort_mobile_ffi_checksum_method_mobilesession_deliver_draft() and 0xFFFF) != 11025) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_akort_mobile_ffi_checksum_method_mobilesession_flush_outbox() and 0xFFFF) != 48804) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_akort_mobile_ffi_checksum_method_mobilesession_queue_draft() and 0xFFFF) != 20069) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_akort_mobile_ffi_checksum_method_mobilesession_send_message() and 0xFFFF) != 34970) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_akort_mobile_ffi_checksum_method_mobilesession_close() and 0xFFFF) != 36599) {
@@ -2818,8 +2825,6 @@ public interface MobileSessionInterface {
     
     fun `answerRequest`(`requestId`: kotlin.String, `answer`: MobileRequestAnswer): MobileReceipt
     
-    fun `flushOutbox`(): List<MobileReceipt>
-    
     fun `listDevicesPage`(`pageSize`: kotlin.UInt, `pageToken`: kotlin.String): MobileDevicesPage
     
     fun `listMarkersPage`(`threadId`: kotlin.String, `pageToken`: kotlin.String?): MobileMarkersPage
@@ -2839,13 +2844,6 @@ public interface MobileSessionInterface {
     
     fun `pauseTree`(`missionId`: kotlin.String): MobileReceipt
     
-    fun `queueMessage`(`threadId`: kotlin.String, `text`: kotlin.String): MobileReceipt
-    
-    /**
-     * Queues a message with explicit `expected_revision` and `owner_epoch` fences persisted in the outbox.
-     */
-    fun `queueMessageFenced`(`threadId`: kotlin.String, `text`: kotlin.String, `expectedRevision`: kotlin.ULong, `ownerEpoch`: kotlin.ULong): MobileReceipt
-    
     fun `registerPushToken`(`platform`: MobilePushPlatform, `token`: kotlin.String, `privacy`: MobilePushPrivacy): MobileReceipt
     
     /**
@@ -2856,8 +2854,6 @@ public interface MobileSessionInterface {
     fun `resumeTree`(`missionId`: kotlin.String): MobileReceipt
     
     fun `revokeDevice`(`deviceId`: kotlin.String): MobileReceipt
-    
-    fun `sendMessage`(`threadId`: kotlin.String, `text`: kotlin.String): MobileReceipt
     
     fun `setAccountStatus`(`harnessId`: kotlin.String, `accountId`: kotlin.String, `status`: MobileAccountLifecycleStatus, `drainPolicy`: MobileAccountDrainPolicy): MobileReceipt
     
@@ -2884,6 +2880,26 @@ public interface MobileSessionInterface {
     fun `searchDocs`(`projectId`: kotlin.String, `query`: kotlin.String, `kind`: MobileDocKind?, `pageSize`: kotlin.UInt, `pageToken`: kotlin.String): MobileDocsSearchPage
     
     fun `upsertDoc`(`projectId`: kotlin.String, `relPath`: kotlin.String, `markdown`: kotlin.String, `expectedRevision`: kotlin.ULong): MobileReceipt
+    
+    /**
+     * Sends the drafts of this one's thread up to now, in order, and says what became of this one; an error never means that a stored text is gone.
+     */
+    fun `deliverDraft`(`environmentId`: kotlin.String, `clientRequestId`: kotlin.String): MobileReceipt
+    
+    /**
+     * Sends what the outbox holds and returns the receipts; what stays behind carries its error in the snapshot.
+     */
+    fun `flushOutbox`(): List<MobileReceipt>
+    
+    /**
+     * Stores a message in the outbox, fenced on the mission's current owner; a call that fails stored nothing. The apps make these calls one at a time, in the order of the taps.
+     */
+    fun `queueDraft`(`environmentId`: kotlin.String, `threadId`: kotlin.String, `text`: kotlin.String, `clientRequestId`: kotlin.String)
+    
+    /**
+     * Sends a message now; `environment_id` is the host it was written for, and any other host refuses it.
+     */
+    fun `sendMessage`(`environmentId`: kotlin.String, `threadId`: kotlin.String, `text`: kotlin.String): MobileReceipt
     
     fun `closeSession`()
     
@@ -3139,20 +3155,6 @@ open class MobileSession: Disposable, AutoCloseable, MobileSessionInterface
     
 
     
-    @Throws(MobileException::class)override fun `flushOutbox`(): List<MobileReceipt> {
-            return FfiConverterSequenceTypeMobileReceipt.lift(
-    callWithHandle {
-    uniffiRustCallWithError(MobileException) { _status ->
-    UniffiLib.uniffi_akort_mobile_ffi_fn_method_mobilesession_flush_outbox(
-        it,
-        _status)
-}
-    }
-    )
-    }
-    
-
-    
     @Throws(MobileException::class)override fun `listDevicesPage`(`pageSize`: kotlin.UInt, `pageToken`: kotlin.String): MobileDevicesPage {
             return FfiConverterTypeMobileDevicesPage.lift(
     callWithHandle {
@@ -3293,43 +3295,6 @@ open class MobileSession: Disposable, AutoCloseable, MobileSessionInterface
     
 
     
-    @Throws(MobileException::class)override fun `queueMessage`(`threadId`: kotlin.String, `text`: kotlin.String): MobileReceipt {
-            return FfiConverterTypeMobileReceipt.lift(
-    callWithHandle {
-    uniffiRustCallWithError(MobileException) { _status ->
-    UniffiLib.uniffi_akort_mobile_ffi_fn_method_mobilesession_queue_message(
-        it,
-        
-        FfiConverterString.lower(`threadId`),
-        FfiConverterString.lower(`text`),_status)
-}
-    }
-    )
-    }
-    
-
-    
-    /**
-     * Queues a message with explicit `expected_revision` and `owner_epoch` fences persisted in the outbox.
-     */
-    @Throws(MobileException::class)override fun `queueMessageFenced`(`threadId`: kotlin.String, `text`: kotlin.String, `expectedRevision`: kotlin.ULong, `ownerEpoch`: kotlin.ULong): MobileReceipt {
-            return FfiConverterTypeMobileReceipt.lift(
-    callWithHandle {
-    uniffiRustCallWithError(MobileException) { _status ->
-    UniffiLib.uniffi_akort_mobile_ffi_fn_method_mobilesession_queue_message_fenced(
-        it,
-        
-        FfiConverterString.lower(`threadId`),
-        FfiConverterString.lower(`text`),
-        FfiConverterULong.lower(`expectedRevision`),
-        FfiConverterULong.lower(`ownerEpoch`),_status)
-}
-    }
-    )
-    }
-    
-
-    
     @Throws(MobileException::class)override fun `registerPushToken`(`platform`: MobilePushPlatform, `token`: kotlin.String, `privacy`: MobilePushPrivacy): MobileReceipt {
             return FfiConverterTypeMobileReceipt.lift(
     callWithHandle {
@@ -3390,22 +3355,6 @@ open class MobileSession: Disposable, AutoCloseable, MobileSessionInterface
         it,
         
         FfiConverterString.lower(`deviceId`),_status)
-}
-    }
-    )
-    }
-    
-
-    
-    @Throws(MobileException::class)override fun `sendMessage`(`threadId`: kotlin.String, `text`: kotlin.String): MobileReceipt {
-            return FfiConverterTypeMobileReceipt.lift(
-    callWithHandle {
-    uniffiRustCallWithError(MobileException) { _status ->
-    UniffiLib.uniffi_akort_mobile_ffi_fn_method_mobilesession_send_message(
-        it,
-        
-        FfiConverterString.lower(`threadId`),
-        FfiConverterString.lower(`text`),_status)
 }
     }
     )
@@ -3627,6 +3576,82 @@ open class MobileSession: Disposable, AutoCloseable, MobileSessionInterface
         FfiConverterString.lower(`relPath`),
         FfiConverterString.lower(`markdown`),
         FfiConverterULong.lower(`expectedRevision`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Sends the drafts of this one's thread up to now, in order, and says what became of this one; an error never means that a stored text is gone.
+     */
+    @Throws(MobileException::class)override fun `deliverDraft`(`environmentId`: kotlin.String, `clientRequestId`: kotlin.String): MobileReceipt {
+            return FfiConverterTypeMobileReceipt.lift(
+    callWithHandle {
+    uniffiRustCallWithError(MobileException) { _status ->
+    UniffiLib.uniffi_akort_mobile_ffi_fn_method_mobilesession_deliver_draft(
+        it,
+        
+        FfiConverterString.lower(`environmentId`),
+        FfiConverterString.lower(`clientRequestId`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Sends what the outbox holds and returns the receipts; what stays behind carries its error in the snapshot.
+     */
+    @Throws(MobileException::class)override fun `flushOutbox`(): List<MobileReceipt> {
+            return FfiConverterSequenceTypeMobileReceipt.lift(
+    callWithHandle {
+    uniffiRustCallWithError(MobileException) { _status ->
+    UniffiLib.uniffi_akort_mobile_ffi_fn_method_mobilesession_flush_outbox(
+        it,
+        _status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Stores a message in the outbox, fenced on the mission's current owner; a call that fails stored nothing. The apps make these calls one at a time, in the order of the taps.
+     */
+    @Throws(MobileException::class)override fun `queueDraft`(`environmentId`: kotlin.String, `threadId`: kotlin.String, `text`: kotlin.String, `clientRequestId`: kotlin.String)
+        = 
+    callWithHandle {
+    uniffiRustCallWithError(MobileException) { _status ->
+    UniffiLib.uniffi_akort_mobile_ffi_fn_method_mobilesession_queue_draft(
+        it,
+        
+        FfiConverterString.lower(`environmentId`),
+        FfiConverterString.lower(`threadId`),
+        FfiConverterString.lower(`text`),
+        FfiConverterString.lower(`clientRequestId`),_status)
+}
+    }
+    
+    
+
+    
+    /**
+     * Sends a message now; `environment_id` is the host it was written for, and any other host refuses it.
+     */
+    @Throws(MobileException::class)override fun `sendMessage`(`environmentId`: kotlin.String, `threadId`: kotlin.String, `text`: kotlin.String): MobileReceipt {
+            return FfiConverterTypeMobileReceipt.lift(
+    callWithHandle {
+    uniffiRustCallWithError(MobileException) { _status ->
+    UniffiLib.uniffi_akort_mobile_ffi_fn_method_mobilesession_send_message(
+        it,
+        
+        FfiConverterString.lower(`environmentId`),
+        FfiConverterString.lower(`threadId`),
+        FfiConverterString.lower(`text`),_status)
 }
     }
     )
@@ -7280,6 +7305,16 @@ data class MobileOutboxEntry (
     var `environmentId`: kotlin.String
     , 
     var `deviceId`: kotlin.String
+    , 
+    /**
+     * Why the host refused the message; it is never sent again and waits for the user to discard it.
+     */
+    var `refusedCode`: kotlin.String?
+    , 
+    /**
+     * Why the last attempt did not settle the message; the next flush tries again.
+     */
+    var `sendError`: kotlin.String?
     
 ){
     
@@ -7302,6 +7337,8 @@ public object FfiConverterTypeMobileOutboxEntry: FfiConverterRustBuffer<MobileOu
             FfiConverterLong.read(buf),
             FfiConverterString.read(buf),
             FfiConverterString.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalString.read(buf),
         )
     }
 
@@ -7311,7 +7348,9 @@ public object FfiConverterTypeMobileOutboxEntry: FfiConverterRustBuffer<MobileOu
             FfiConverterString.allocationSize(value.`body`) +
             FfiConverterLong.allocationSize(value.`createdAtMs`) +
             FfiConverterString.allocationSize(value.`environmentId`) +
-            FfiConverterString.allocationSize(value.`deviceId`)
+            FfiConverterString.allocationSize(value.`deviceId`) +
+            FfiConverterOptionalString.allocationSize(value.`refusedCode`) +
+            FfiConverterOptionalString.allocationSize(value.`sendError`)
     )
 
     override fun write(value: MobileOutboxEntry, buf: ByteBuffer) {
@@ -7321,6 +7360,8 @@ public object FfiConverterTypeMobileOutboxEntry: FfiConverterRustBuffer<MobileOu
             FfiConverterLong.write(value.`createdAtMs`, buf)
             FfiConverterString.write(value.`environmentId`, buf)
             FfiConverterString.write(value.`deviceId`, buf)
+            FfiConverterOptionalString.write(value.`refusedCode`, buf)
+            FfiConverterOptionalString.write(value.`sendError`, buf)
     }
 }
 
@@ -8181,6 +8222,11 @@ data class MobileSnapshot (
     , 
     var `outbox`: List<MobileOutboxEntry>
     , 
+    /**
+     * Why the outbox as a whole, or a request in it that is not a draft, could not be settled.
+     */
+    var `outboxError`: kotlin.String?
+    , 
     var `accountSources`: List<MobileAccountSourceRow>
     , 
     var `modelApprovalPolicies`: List<MobileModelApprovalPolicy>
@@ -8238,6 +8284,7 @@ public object FfiConverterTypeMobileSnapshot: FfiConverterRustBuffer<MobileSnaps
             FfiConverterSequenceTypeMobileFallbackPolicy.read(buf),
             FfiConverterSequenceTypeMobileEnvironmentRow.read(buf),
             FfiConverterSequenceTypeMobileOutboxEntry.read(buf),
+            FfiConverterOptionalString.read(buf),
             FfiConverterSequenceTypeMobileAccountSourceRow.read(buf),
             FfiConverterSequenceTypeMobileModelApprovalPolicy.read(buf),
             FfiConverterSequenceTypeMobileDesignGate.read(buf),
@@ -8268,6 +8315,7 @@ public object FfiConverterTypeMobileSnapshot: FfiConverterRustBuffer<MobileSnaps
             FfiConverterSequenceTypeMobileFallbackPolicy.allocationSize(value.`fallbackPolicies`) +
             FfiConverterSequenceTypeMobileEnvironmentRow.allocationSize(value.`environments`) +
             FfiConverterSequenceTypeMobileOutboxEntry.allocationSize(value.`outbox`) +
+            FfiConverterOptionalString.allocationSize(value.`outboxError`) +
             FfiConverterSequenceTypeMobileAccountSourceRow.allocationSize(value.`accountSources`) +
             FfiConverterSequenceTypeMobileModelApprovalPolicy.allocationSize(value.`modelApprovalPolicies`) +
             FfiConverterSequenceTypeMobileDesignGate.allocationSize(value.`designGates`) +
@@ -8297,6 +8345,7 @@ public object FfiConverterTypeMobileSnapshot: FfiConverterRustBuffer<MobileSnaps
             FfiConverterSequenceTypeMobileFallbackPolicy.write(value.`fallbackPolicies`, buf)
             FfiConverterSequenceTypeMobileEnvironmentRow.write(value.`environments`, buf)
             FfiConverterSequenceTypeMobileOutboxEntry.write(value.`outbox`, buf)
+            FfiConverterOptionalString.write(value.`outboxError`, buf)
             FfiConverterSequenceTypeMobileAccountSourceRow.write(value.`accountSources`, buf)
             FfiConverterSequenceTypeMobileModelApprovalPolicy.write(value.`modelApprovalPolicies`, buf)
             FfiConverterSequenceTypeMobileDesignGate.write(value.`designGates`, buf)
@@ -13386,6 +13435,19 @@ public object FfiConverterSequenceTypeMobileRouteMode: FfiConverterRustBuffer<Li
     
         
         FfiConverterString.lower(`url`),_status)
+}
+    )
+    }
+    
+
+        /**
+         * A request id for one message; the apps make it at the tap and keep it until the message settles.
+         */ fun `newRequestId`(): kotlin.String {
+            return FfiConverterString.lift(
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_akort_mobile_ffi_fn_func_new_request_id(
+    
+        _status)
 }
     )
     }

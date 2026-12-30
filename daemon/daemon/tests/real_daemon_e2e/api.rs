@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use akort_daemon::v1;
 use akort_rpc::v1::mission_service_client::MissionServiceClient;
+use akort_rpc::v1::project_service_client::ProjectServiceClient;
 use akort_rpc::v1::routing_service_client::RoutingServiceClient;
 use akort_rpc::v1::tree_service_client::TreeServiceClient;
 use hyper_util::rt::TokioIo;
@@ -37,6 +38,7 @@ type Service = InterceptedService<Channel, Auth>;
 pub struct Api {
     pub env: String,
     pub missions: MissionServiceClient<Service>,
+    pub projects: ProjectServiceClient<Service>,
     pub routing: RoutingServiceClient<Service>,
     pub tree: TreeServiceClient<Service>,
 }
@@ -67,6 +69,7 @@ impl Api {
         Self {
             env: daemon.environment_id.clone(),
             missions: MissionServiceClient::with_interceptor(channel.clone(), auth.clone()),
+            projects: ProjectServiceClient::with_interceptor(channel.clone(), auth.clone()),
             routing: RoutingServiceClient::with_interceptor(channel.clone(), auth.clone()),
             tree: TreeServiceClient::with_interceptor(channel, auth),
         }
@@ -215,10 +218,11 @@ impl Api {
         std::fs::create_dir_all(&folder).expect("work folder");
         std::fs::write(folder.join("README.md"), "work\n").expect("readme");
         self.preview_stage_commit("dir", &folder).await;
-        let request = v1::ListProjectsRequest {
+        let request = v1::ListProjectRecordsRequest {
             window: self.window(None),
+            archive_filter: None,
         };
-        let rows = self.missions.list_projects(request).await;
+        let rows = self.projects.list_projects(request).await;
         let rows = rows.expect("ListProjects").into_inner().rows;
         rows.first()
             .expect("a project")

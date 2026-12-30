@@ -113,8 +113,12 @@ fn more(mut page: Page) -> Page {
     page
 }
 
-fn too_old() -> ClientError {
+fn not_served() -> ClientError {
     ClientError::IncompatibleProtocol("not served".into())
+}
+
+fn no_providers() -> ClientError {
+    ClientError::IncompatibleProtocol("the host listed no providers".into())
 }
 
 fn denied() -> ClientError {
@@ -184,19 +188,19 @@ async fn a_provider_listing_is_unloaded_until_a_refresh_brings_it() {
 }
 
 #[tokio::test]
-async fn a_host_without_a_provider_catalog_is_too_old_and_keeps_its_accounts() {
+async fn a_first_page_without_providers_fails_the_refresh() {
     let (store, host) = store();
     host.answer(Ok(page(vec![])));
-    store.refresh_account_sources().await.unwrap();
+    assert_eq!(store.refresh_account_sources().await, Err(no_providers()));
     let snapshot = store.snapshot();
-    assert_eq!(snapshot.provider_listing, ProviderListing::HostTooOld);
-    assert_eq!(snapshot.account_sources.len(), 1);
+    assert_eq!(snapshot.provider_listing, ProviderListing::Unloaded);
+    assert!(snapshot.account_sources.is_empty());
 }
 
 #[tokio::test]
 async fn refused_provider_refreshes_show_why_and_still_fail() {
     for (error, shown) in [
-        (too_old(), ProviderListing::HostTooOld),
+        (not_served(), ProviderListing::Unloaded),
         (denied(), ProviderListing::Denied),
         (ClientError::Closed, ProviderListing::Unloaded),
     ] {
@@ -215,8 +219,8 @@ async fn the_provider_listing_comes_with_the_snapshot_load() {
     };
     for (answer, shown, accounts) in [
         (Ok(page(vec![provider("claude")])), ready, 1),
-        (Ok(page(vec![])), ProviderListing::HostTooOld, 1),
-        (Err(too_old()), ProviderListing::HostTooOld, 0),
+        (Ok(page(vec![])), ProviderListing::Unloaded, 0),
+        (Err(not_served()), ProviderListing::Unloaded, 0),
         (Err(denied()), ProviderListing::Denied, 0),
         (Err(ClientError::Closed), ProviderListing::Unloaded, 0),
     ] {
@@ -230,7 +234,7 @@ async fn the_provider_listing_comes_with_the_snapshot_load() {
 }
 
 #[tokio::test]
-async fn malformed_providers_are_counted_and_never_look_like_an_old_host() {
+async fn malformed_providers_are_counted_and_never_look_like_a_missing_list() {
     let with = |change: fn(&mut v1::ProviderDescriptor)| {
         let mut row = provider("claude");
         change(&mut row);
@@ -318,7 +322,7 @@ async fn a_provider_is_found_by_either_key_and_either_local_spelling() {
         "its own key wins"
     );
     assert_eq!(found("other"), None);
-    assert_eq!(ProviderListing::HostTooOld.find("served"), None);
+    assert_eq!(ProviderListing::Denied.find("served"), None);
 
     let listing = listing_of(vec![provider("local-v1")]).await;
     assert!(listing.find("local_v1").is_some() && listing.find("local-v1").is_some());
@@ -332,7 +336,7 @@ async fn a_later_page_never_clears_the_providers() {
     store.refresh_account_sources().await.unwrap();
     assert_eq!(keys(&store), ["claude"]);
 
-    for answer in [Ok(page(vec![])), Err(too_old()), Err(denied())] {
+    for answer in [Ok(page(vec![])), Err(not_served()), Err(denied())] {
         host.answer(answer.clone());
         let listed = store.refresh_account_sources_from("next").await;
         assert_eq!(listed.is_ok(), answer.is_ok());
@@ -347,10 +351,10 @@ async fn a_later_page_never_clears_the_providers() {
 
 #[tokio::test]
 async fn a_stale_reply_never_replaces_newer_providers() {
-    for stale in [
-        Ok(page(vec![provider("old")])),
-        Ok(page(vec![])),
-        Err(denied()),
+    for (stale, is_accepted) in [
+        (Ok(page(vec![provider("old")])), true),
+        (Ok(page(vec![])), false),
+        (Err(denied()), false),
     ] {
         let (store, host) = store();
         let held = host.hold();
@@ -359,15 +363,11 @@ async fn a_stale_reply_never_replaces_newer_providers() {
         assert_eq!(host.asked.lock().len(), 1, "the older call is in flight");
         host.answer(Ok(page(vec![provider("new")])));
         store.scan_local_logins().await.unwrap();
-        held.send(stale.clone()).unwrap();
-        assert_eq!(older.await.unwrap().is_ok(), stale.is_ok());
+        held.send(stale).unwrap();
+        assert_eq!(older.await.unwrap().is_ok(), is_accepted);
         assert_eq!(keys(&store), ["new"]);
         let accounts = store.snapshot().account_sources.len();
-        assert_eq!(
-            accounts,
-            usize::from(stale.is_ok()),
-            "a scan outdates no row"
-        );
+        assert_eq!(accounts, usize::from(is_accepted), "a scan outdates no row");
     }
 }
 
@@ -414,12 +414,8 @@ async fn a_provider_scan_brings_logins_and_descriptors_but_no_account_rows() {
 #[tokio::test]
 async fn a_provider_scan_the_host_did_not_run_is_none() {
     let ready = Ok(page(vec![provider("claude")]));
-    let mut old = page(vec![]);
-    old.local_logins = Some(v1::LocalLoginScan::default());
     for (answer, expected) in [
         (ready, None),
-        (Ok(old), Some(ProviderListing::HostTooOld)),
-        (Err(too_old()), Some(ProviderListing::HostTooOld)),
         (Err(denied()), Some(ProviderListing::Denied)),
     ] {
         let (store, host) = store();
@@ -430,9 +426,18 @@ async fn a_provider_scan_the_host_did_not_run_is_none() {
             None => assert_eq!(keys(&store), ["claude"]),
         }
     }
-    let (store, host) = store();
-    host.answer(Err(ClientError::Closed));
-    assert_eq!(store.scan_local_logins().await, Err(ClientError::Closed));
+    let mut empty = page(vec![]);
+    empty.local_logins = Some(v1::LocalLoginScan::default());
+    for (answer, error) in [
+        (Ok(empty), no_providers()),
+        (Err(not_served()), not_served()),
+        (Err(ClientError::Closed), ClientError::Closed),
+    ] {
+        let (store, host) = store();
+        host.answer(answer);
+        assert_eq!(store.scan_local_logins().await, Err(error));
+        assert_eq!(store.snapshot().provider_listing, ProviderListing::Unloaded);
+    }
 }
 
 #[test]

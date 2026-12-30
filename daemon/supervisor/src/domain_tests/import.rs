@@ -32,7 +32,7 @@ async fn the_writer_entry_never_scans_a_preview_source() {
     let state = TempDir::new("import-writer-state");
     let source = TempDir::new("import-writer-src");
     std::fs::create_dir_all(source.0.join(".git")).expect("git dir");
-    let daemon = AkortDaemon::open(DaemonConfig::new(&state.0)).expect("open daemon");
+    let daemon = crate::domain_tests::open(DaemonConfig::new(&state.0)).expect("open daemon");
     let request = v1::PreviewImportRequest {
         source_ref: Some(v1::Ref {
             kind: "repo".into(),

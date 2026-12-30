@@ -844,7 +844,7 @@ async fn set_lease(daemon: &Arc<AkortDaemon>, revoking: bool) {
             tx.put(v1::Lease {
                 r#ref: Some(tx.make_ref("leases", "lease-rs", 1)),
                 holder_id: AGENT.into(),
-                revoking,
+                state: revoking.then_some(v1::LeaseState::Revoking as i32),
                 ..Default::default()
             });
             Ok(())

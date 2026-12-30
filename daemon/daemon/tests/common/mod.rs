@@ -203,6 +203,43 @@ pub fn mission(id: &str) -> v1::Target {
     }
 }
 
+/// One sealed message body for `target`; an environment-wide `target` serves any thread.
+pub fn stage_message(target: v1::Target, text: &str) -> v1::StageBatchRequest {
+    v1::StageBatchRequest {
+        meta: meta(target, 0),
+        batch_id: rid(),
+        purpose: Some(v1::StagePurpose::MessageBody as i32),
+        ordinal: 0,
+        digest: akort_daemon::staging::digest(text.as_bytes()),
+        chunk: text.as_bytes().to_vec(),
+        final_chunk: true,
+    }
+}
+
+/// Seals `text` as `actor`, the only principal that may then send it.
+pub async fn staged_message(
+    daemon: &AkortDaemon,
+    actor: &Actor,
+    target: v1::Target,
+    text: &str,
+) -> v1::Ref {
+    let mut request = stage_message(target, text);
+    request.meta.as_mut().expect("meta").device_id = actor.device.clone();
+    let sealed = daemon.submit(actor, request).await.expect("stage message");
+    assert_accepted(&sealed);
+    sealed.result.expect("sealed ref")
+}
+
+/// A Send that joins the queue; it stays there while the agent is busy or behind a wave.
+pub fn queue_send(target: v1::Target, message: v1::Ref) -> v1::SendRequest {
+    v1::SendRequest {
+        meta: meta(target, 0),
+        message_ref: Some(message),
+        delivery_mode: Some(v1::SendDeliveryMode::Queue as i32),
+        ..Default::default()
+    }
+}
+
 pub fn phase(receipt: &v1::Receipt) -> v1::ReceiptPhase {
     v1::ReceiptPhase::try_from(receipt.phase.expect("phase")).expect("known phase")
 }

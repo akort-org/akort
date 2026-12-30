@@ -43,7 +43,7 @@ pub(super) fn seed_predecessor(db: &Path, update_id: &str) -> Vec<Rows> {
     };
     for (n, device) in ["device-a", "device-b"].into_iter().enumerate() {
         let request_id = format!("req-predecessor-{n}");
-        let request = v1::QueueRequest {
+        let request = v1::SendRequest {
             meta: Some(v1::CommandMeta {
                 client_request_id: request_id.clone(),
                 target: Some(target.clone()),
@@ -51,10 +51,12 @@ pub(super) fn seed_predecessor(db: &Path, update_id: &str) -> Vec<Rows> {
                 device_id: device.into(),
             }),
             message_ref: Some(v1::Ref {
-                kind: "messages".into(),
+                kind: "staged_batch".into(),
                 id: format!("message-{n}"),
                 ..Default::default()
             }),
+            delivery_mode: Some(v1::SendDeliveryMode::Queue as i32),
+            ..Default::default()
         }
         .encode_to_vec();
         let receipt = v1::Receipt {
@@ -74,7 +76,7 @@ pub(super) fn seed_predecessor(db: &Path, update_id: &str) -> Vec<Rows> {
         conn.execute(
             "INSERT INTO receipts (actor, device_id, environment_id, client_request_id, method,
                request, receipt, committed_cursor, owner_epoch, command_digest)
-             VALUES ('principal-shared', ?1, ?2, ?3, 'QueueMessage', ?4, ?5, ?6, '1', ?7)",
+             VALUES ('principal-shared', ?1, ?2, ?3, 'SendRequest', ?4, ?5, ?6, '1', ?7)",
             params![
                 device,
                 ENV,
@@ -82,7 +84,7 @@ pub(super) fn seed_predecessor(db: &Path, update_id: &str) -> Vec<Rows> {
                 request,
                 receipt,
                 n as i64 + 1,
-                storage::command_digest("QueueMessage", &request),
+                storage::command_digest("SendRequest", &request),
             ],
         )
         .expect("receipt");

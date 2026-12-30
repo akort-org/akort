@@ -47,6 +47,7 @@ impl Host {
             DaemonConfig::new(dir.path())
                 .with_environment(ids::ENV_LOCAL, ids::ENV_LOCAL)
                 .with_clock(clock())
+                .with_account_providers(akort_daemon::harness::providers::account_port())
                 .with_trusted_local_device(Some(DEVICE.to_owned())),
         )
         .expect("open daemon");
@@ -173,7 +174,9 @@ pub async fn create_project(store: &AkortStore, root: &str) -> String {
         id: root.to_owned(),
         ..Default::default()
     };
-    let created = within("create project", store.create_project(workspace)).await;
+    let settings = v1::ProjectSettings::default();
+    let upsert = store.upsert_project(None, "Shared folder", Some(workspace), settings, None);
+    let created = within("create project", upsert).await;
     result_of(created.expect("create project")).id
 }
 

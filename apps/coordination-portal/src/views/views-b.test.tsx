@@ -189,6 +189,7 @@ describe("SelfHost", () => {
     expect(yaml).toMatch(/limits:\n\s+memory: 512Mi/);
     expect(yaml).toContain("replicas: 1");
     expect(yaml).not.toContain("<you>");
-    expect(document.body.textContent).toContain("/v1/revocations*");
+    expect(document.body.textContent).toContain("/v2/ns/{ns}/revocations");
+    expect(document.body.textContent).not.toContain("/v1/revocations");
   });
 });

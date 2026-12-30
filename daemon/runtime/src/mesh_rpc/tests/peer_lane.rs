@@ -55,7 +55,6 @@ async fn a_failed_command_recovery_closes_admission_and_the_tick_settles_once_pr
         dispatch_fence: 1,
         lease_id: "lease-d1".into(),
         lease_fence: 1,
-        command_label: "build".into(),
         argv: vec!["/bin/true".into()],
     });
     command.extensions_mut().insert(peer_ctx(ORIGIN));

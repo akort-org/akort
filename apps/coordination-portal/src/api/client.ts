@@ -1,15 +1,15 @@
 import { normalizeCoordinationUrl } from "./connection";
-import type {
-  AdminEnvironments,
-  AdminOverview,
-  ErrorBody,
-  RevocationAccepted,
-  RevocationEnvelope,
-  RevocationList,
-  TunnelProbeResult,
-  WakePolicy,
-  WakePolicyRequest,
-  WakePolicyResponse,
+import {
+  NAMESPACE_PATTERN,
+  type AdminEnvironments,
+  type AdminOverview,
+  type ErrorBody,
+  type RevocationAccepted,
+  type RevocationEnvelope,
+  type TunnelProbeResult,
+  type WakePolicy,
+  type WakePolicyRequest,
+  type WakePolicyResponse,
 } from "./types";
 
 export { normalizeCoordinationUrl } from "./connection";
@@ -19,9 +19,8 @@ export interface CoordinationApi {
   getOverview(): Promise<AdminOverview>;
   getEnvironments(): Promise<AdminEnvironments>;
   setWakePolicy(mode: WakePolicy): Promise<WakePolicyResponse>;
-  postRevocation(envelope: RevocationEnvelope): Promise<RevocationAccepted>;
-  // `operatorPubB64` filters to one signer's envelopes.
-  listRevocations(environmentId: string, sinceMs?: number, operatorPubB64?: string): Promise<RevocationList>;
+  // Resolves only on 202: the envelope is stored in the namespace that the origin daemon reads.
+  postRevocation(namespace: string, envelope: RevocationEnvelope): Promise<RevocationAccepted>;
   // Rejects with `signal.reason` when aborted.
   probeTunnel(signal?: AbortSignal): Promise<TunnelProbeResult>;
 }
@@ -107,18 +106,6 @@ const isWakePolicyResponse = ((value) => hasFields(value, { wake_policy: isWakeP
 
 const isAccepted = ((value) => hasFields(value, { accepted: (field) => field === true })) as Guard<RevocationAccepted>;
 
-const isEnvelope = (value: unknown) =>
-  hasFields(value, {
-    environment_id: isString,
-    device_id: isString,
-    operator_pub_b64: isString,
-    issued_at_ms: isCount,
-    nonce_b64: isString,
-    signature_b64: isString,
-  });
-
-const isRevocationList = ((value) => hasFields(value, { revocations: arrayOf(isEnvelope) })) as Guard<RevocationList>;
-
 const NONCE_PATTERN = /^[A-Za-z0-9+/_-]+={0,2}$/;
 
 function isChallengeFrame(frame: unknown): boolean {
@@ -170,7 +157,8 @@ export class HttpCoordinationApi implements CoordinationApi {
     return this.request("PUT", "/v1/admin/wake-policy", { admin: true, body }, isWakePolicyResponse);
   }
 
-  postRevocation(envelope: RevocationEnvelope): Promise<RevocationAccepted> {
+  async postRevocation(namespace: string, envelope: RevocationEnvelope): Promise<RevocationAccepted> {
+    if (!NAMESPACE_PATTERN.test(namespace)) throw new CoordinationApiError("invalid_namespace", 0);
     const body: RevocationEnvelope = {
       environment_id: envelope.environment_id,
       device_id: envelope.device_id,
@@ -179,20 +167,7 @@ export class HttpCoordinationApi implements CoordinationApi {
       nonce_b64: envelope.nonce_b64,
       signature_b64: envelope.signature_b64,
     };
-    return this.request("POST", "/v1/revocations", { admin: false, body }, isAccepted);
-  }
-
-  listRevocations(environmentId: string, sinceMs?: number, operatorPubB64?: string): Promise<RevocationList> {
-    const params = new URLSearchParams();
-    if (sinceMs !== undefined) params.set("since_ms", String(sinceMs));
-    if (operatorPubB64 !== undefined) params.set("operator_pub_b64", operatorPubB64);
-    const query = params.size === 0 ? "" : `?${params.toString()}`;
-    return this.request(
-      "GET",
-      `/v1/revocations/${encodeURIComponent(environmentId)}${query}`,
-      { admin: false },
-      isRevocationList,
-    );
+    return this.request("POST", `/v2/ns/${namespace}/revocations`, { admin: false, body, expectStatus: 202 }, isAccepted);
   }
 
   probeTunnel(signal?: AbortSignal): Promise<TunnelProbeResult> {
@@ -251,7 +226,7 @@ export class HttpCoordinationApi implements CoordinationApi {
   private async request<T>(
     method: "GET" | "PUT" | "POST",
     path: string,
-    options: { admin: boolean; body?: unknown },
+    options: { admin: boolean; body?: unknown; expectStatus?: number },
     guard: Guard<T>,
   ): Promise<T> {
     if (path.startsWith("/v1/rendezvous")) {
@@ -274,6 +249,9 @@ export class HttpCoordinationApi implements CoordinationApi {
       throw new CoordinationApiError("network_error", 0);
     }
     if (!response.ok) throw await toApiError(response);
+    if (options.expectStatus !== undefined && response.status !== options.expectStatus) {
+      throw new CoordinationApiError("invalid_response", response.status);
+    }
     let parsed: unknown;
     try {
       parsed = await response.json();

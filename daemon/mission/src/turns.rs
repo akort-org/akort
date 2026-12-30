@@ -40,10 +40,15 @@ pub fn clear_attempt_in_tx(
     owns: impl FnOnce(&ActiveAttempt) -> bool,
 ) -> Option<ActiveAttempt> {
     let meta = tx.internal().agents.get_mut(agent_id)?;
-    match meta.active_attempt.as_ref().is_some_and(owns) {
+    let cleared = match meta.active_attempt.as_ref().is_some_and(owns) {
         true => meta.active_attempt.take(),
         false => None,
+    };
+    // A turn settles before its attempt is cleared, so its account has room only now.
+    if cleared.is_some() {
+        crate::mission::blockers::capacity_freed(tx, agent_id);
     }
+    cleared
 }
 
 /// Stamps a runtime's acceptance on the reservation it answers; any other attempt, or none, is left as is.

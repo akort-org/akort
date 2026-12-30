@@ -61,7 +61,7 @@ pub(super) struct Host {
     /// The next listing waits until the sender is used.
     held: Mutex<Option<oneshot::Receiver<()>>>,
     pub(super) listings: Mutex<usize>,
-    /// Receipt of an earlier command that the next answer carries.
+    /// Receipt of an earlier command, for the next query that names it.
     late: Mutex<Option<v1::Receipt>>,
 }
 
@@ -87,9 +87,13 @@ impl Host {
             });
             return Box::pin(async { told.map(|told| as_answer(told).expect("a state")) });
         }
-        if let Some(late) = self.late.lock().take() {
-            let late = as_answer(late).expect("a command that gets a receipt");
-            return Box::pin(async { Ok(late) });
+        if let Some(query) = request.downcast_ref::<v1::ReceiptQuery>() {
+            let asked = |late: &mut v1::Receipt| late.client_request_id == query.client_request_id;
+            if let Some(late) = self.late.lock().take_if(asked) {
+                let lookup = Some(v1::receipt_lookup::Lookup::Receipt(late));
+                let found = as_answer(v1::ReceiptLookup { lookup }).expect("a receipt lookup");
+                return Box::pin(async { Ok(found) });
+            }
         }
         if let Some(sign_in) = request.downcast_ref::<v1::LaunchLocalAccountLoginRequest>() {
             let meta = sign_in.meta.as_ref().expect("a bound command");
@@ -271,11 +275,12 @@ impl Page {
         self.deliver(cx, late);
     }
 
-    /// The host's next answer carries `late`.
+    /// The store asks for the receipt of the command that `late` settles, and gets it.
     pub(super) fn deliver(&self, cx: &mut TestAppContext, late: v1::Receipt) {
+        let request_id = late.client_request_id.clone();
         *self.host.late.lock() = Some(late);
         self.rt
-            .block_on(self.store.remove_account_source("codex-nobody"))
+            .block_on(self.store.reconcile_request(&request_id))
             .expect("settled");
         cx.run_until_parked();
     }

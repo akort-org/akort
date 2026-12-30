@@ -54,6 +54,14 @@ impl StoreSnapshot {
         self.agents.values().find(|a| a.thread_id == thread_id)
     }
 
+    /// The mission whose tree holds this thread's agent, if both are loaded.
+    pub fn thread_mission(&self, thread_id: &str) -> Option<&v1::Mission> {
+        let agent = self.agent_by_thread(thread_id)?;
+        let agent_id = agent.r#ref.as_ref()?.id.as_str();
+        self.agent_mission_entry(agent_id)
+            .map(|(_, mission)| mission)
+    }
+
     pub(super) fn agent_mission_entry(&self, agent_id: &str) -> Option<(&str, &v1::Mission)> {
         let mut cursor = agent_id;
         for _ in 0..=self.agents.len() {

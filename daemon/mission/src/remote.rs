@@ -1,5 +1,5 @@
 //! Sovereign federation: environment registry over Local/LAN/Tailscale/SSH/self-hosted relay routes,
-//! device pairing, peer receipts, fenced `HandoffMission`, and remote-inference slot leases that never
+//! peer receipts, fenced `HandoffMission`, and remote-inference slot leases that never
 //! move execution authority off the origin host.
 
 use akort_proto::v1;
@@ -9,9 +9,8 @@ use rusqlite::{OptionalExtension, params};
 use crate::Io;
 use crate::clock::ts;
 use crate::error::{invalid, issue, not_found, revision_conflict};
-use crate::mesh::pairable::ensure_device_pairable;
 use crate::mission::{bump, pause_phase, required, revision, target};
-use crate::state::{InferenceReservation, MissionMeta, PairingCode, TransferAck, agent_state};
+use crate::state::{InferenceReservation, MissionMeta, TransferAck, agent_state};
 use crate::storage::{Accepted, Decision, Tx};
 
 pub const ROUTE_KINDS: &[(&str, v1::ConnectionRouteKind)] = &[
@@ -24,7 +23,6 @@ pub const ROUTE_KINDS: &[(&str, v1::ConnectionRouteKind)] = &[
         v1::ConnectionRouteKind::SelfHostedRelay,
     ),
 ];
-pub const PAIRING_CODE_TTL_MS: i64 = 10 * 60 * 1000;
 pub const INFERENCE_SLOT_RESOURCE: &str = "inference-slots";
 const DEFAULT_INFERENCE_SLOTS: u32 = 4;
 #[doc(hidden)]
@@ -182,75 +180,6 @@ pub fn unlink_environment(tx: &mut Tx, request: &v1::UnlinkEnvironmentRequest) -
     ))
 }
 
-/// Legacy bearer pairing is local-owner only; remote devices pair through S2 (`mesh::pairing`).
-fn ensure_local_owner(tx: &Tx) -> Result<(), crate::error::Rejection> {
-    match tx.actor == "owner" {
-        true => Ok(()),
-        false => Err(issue(IssueCode::PermissionDenied)),
-    }
-}
-
-#[doc(hidden)]
-pub fn begin_pairing(tx: &mut Tx, request: &v1::BeginPairingRequest) -> Decision {
-    ensure_local_owner(tx)?;
-    let identity = request.identity.clone().ok_or_else(invalid)?;
-    ensure_device_pairable(tx, &identity.device_id)?;
-    let code = tx.next_id("pair");
-    let expires = tx.now.timestamp_millis() + PAIRING_CODE_TTL_MS;
-    tx.internal().pairing_codes.insert(
-        code.clone(),
-        PairingCode {
-            device_id: identity.device_id,
-            expires_at_ms: expires,
-        },
-    );
-    Ok(Accepted::completed(
-        1,
-        Some(tx.make_ref("pairing_codes", &code, 1)),
-    ))
-}
-
-#[doc(hidden)]
-pub fn pair_device(tx: &mut Tx, request: &v1::PairDeviceRequest) -> Decision {
-    ensure_local_owner(tx)?;
-    let code = request.code_ref.clone().ok_or_else(invalid)?;
-    let identity = request.identity.clone().ok_or_else(invalid)?;
-    ensure_device_pairable(tx, &identity.device_id)?;
-    let now = tx.now.timestamp_millis();
-    let pending = tx
-        .internal()
-        .pairing_codes
-        .remove(&code.id)
-        .ok_or_else(not_found)?;
-    if pending.expires_at_ms < now || pending.device_id != identity.device_id {
-        return Err(issue(IssueCode::PermissionDenied));
-    }
-    if identity.public_key.is_empty() {
-        return Err(invalid());
-    }
-    let rev = tx
-        .get::<v1::Device>(&identity.device_id)
-        .map(|existing| revision(&existing.r#ref))
-        .unwrap_or(0)
-        + 1;
-    let credential = crate::daemon::credential_digest(&identity.device_id, &identity.public_key);
-    tx.internal()
-        .device_credentials
-        .insert(identity.device_id.clone(), credential);
-    let device = v1::Device {
-        r#ref: Some(tx.make_ref("devices", &identity.device_id, rev)),
-        label: identity.label,
-        principal_id: tx.actor.to_owned(),
-        platform_key: identity.platform_key,
-        paired_at: Some(ts(tx.now)),
-        last_seen: Some(ts(tx.now)),
-        revoked: false,
-    };
-    let result = device.r#ref.clone();
-    tx.put(device);
-    Ok(Accepted::completed(rev, result))
-}
-
 pub const CHECKPOINT_KIND: &str = "checkpoints";
 /// Blocker kind naming the destination acknowledgment a handoff still needs before source retirement.
 pub const TRANSFER_ACK_KIND: &str = "transfer_acknowledgment";
@@ -358,6 +287,28 @@ pub fn prepare_transfer(tx: &mut Tx, request: &v1::PrepareTransferRequest) -> De
     Ok(Accepted::intent(rev, result))
 }
 
+/// The only writer of an ownership move: `MissionMeta` and the public row change together, and subscribers get the row.
+fn move_mission_owner(
+    tx: &mut Tx,
+    mut mission: v1::Mission,
+    owner_epoch: u64,
+    owner_environment_id: String,
+) -> Result<(), crate::error::Rejection> {
+    let mission_id = crate::state::ref_id(&mission.r#ref);
+    let meta = tx
+        .internal()
+        .missions
+        .get_mut(&mission_id)
+        .ok_or_else(|| issue(IssueCode::OwnershipUncertain))?;
+    meta.owner_epoch = owner_epoch;
+    meta.owner_environment_id = owner_environment_id;
+    meta.checkpoint = None;
+    mission.owner_epoch = owner_epoch;
+    bump(&mut mission.r#ref);
+    tx.put(mission);
+    Ok(())
+}
+
 #[doc(hidden)]
 pub fn handoff_mission(tx: &mut Tx, request: &v1::HandoffMissionRequest) -> Decision {
     let tgt = target(&request.meta)?;
@@ -443,11 +394,7 @@ pub fn handoff_mission(tx: &mut Tx, request: &v1::HandoffMissionRequest) -> Deci
     tx.put(handoff);
     let destination_id = request.destination_id.clone();
     let fence = request.handoff_fence;
-    if let Some(meta) = tx.internal().missions.get_mut(&mission_id) {
-        meta.owner_epoch = fence;
-        meta.owner_environment_id = destination_id;
-        meta.checkpoint = None;
-    }
+    move_mission_owner(tx, mission, fence, destination_id)?;
     mark_intent_done(tx, &format!("prepare-transfer:{mission_id}:{fence}"))?;
     tx.enqueue(
         format!("handoff-grant:{mission_id}:{fence}"),

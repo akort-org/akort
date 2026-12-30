@@ -301,7 +301,7 @@ fn tokens_of_another_query_or_an_earlier_release_are_refused() {
     }
     for (scope, listed) in [("transcript", Listed::Rows), ("markers", Listed::Markers)] {
         let scope = format!("{scope}:{THREAD}");
-        let hash = fnv64(&[b"env", scope.as_bytes(), b"", b"", &[0]]);
+        let hash = fnv64(&[b"env", scope.as_bytes(), b"", &[0]]);
         let earlier = with_key(&format!("{hash:016x}"), &last);
         let status = query(&fixture, &owner, listed, 5, &earlier).err();
         assert_eq!(status.expect("refused").message(), foreign);
@@ -311,7 +311,9 @@ fn tokens_of_another_query_or_an_earlier_release_are_refused() {
     assert_eq!(status.message(), "page_token is from the future");
     let mut elsewhere = first.clone();
     elsewhere.target.as_mut().unwrap().environment_id = "elsewhere".into();
-    for bad in [window(THREAD, v1::Direction::Around, 4, ""), elsewhere] {
+    let mut unknown_direction = first.clone();
+    unknown_direction.direction = Some(2);
+    for bad in [unknown_direction, elsewhere] {
         assert!(rows(&fixture, &owner, 5, &bad).is_err(), "{bad:?}");
     }
 }
@@ -430,17 +432,9 @@ fn every_window_shape_pages_like_a_sorted_list_of_all_rows() {
         let notices = shown.iter().filter(|(_, row)| row.body.is_some());
         assert_eq!(noted.len(), notices.count());
         for direction in [FORWARD, BACKWARD] {
-            for (filter, anchor) in [
-                ("", ""),
-                ("t-1", ""),
-                ("", "thread-sub/000000000004"),
-                ("7", "thread-sibling/000000000011/"),
-                ("nothing", ""),
-                ("", "z"),
-            ] {
+            for filter in ["", "t-1", "7", "thread-sub/000000000004", "nothing"] {
                 let mut window = window(thread, direction, 7, "");
                 window.filter = filter.into();
-                window.anchor_id = Some(anchor.into());
                 let mut expected = follow(window.clone(), |window| {
                     paging::page(&cut(5), Some(window), "oracle", shown.clone())
                 });

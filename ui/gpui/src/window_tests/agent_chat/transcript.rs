@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use akort_client::StoreSnapshot;
+use akort_client::{InterestPhase, StoreSnapshot};
 use gpui::{App, TestAppContext, px};
 
 use super::test_chat::{Chat, Screen};
@@ -42,6 +42,53 @@ fn messages_stand_in_order_and_other_threads_stay_out(cx: &mut TestAppContext) {
     assert_eq!(order, [1, 2, 3]);
     assert!(drawn.is_sorted_by(|(_, a), (_, b)| a < b));
     assert_eq!(chat.inline.y_in(1, 1), None);
+}
+
+/// Publishes what the store knows about its interests, each in `phase`.
+fn publish_phase(chat: &mut Chat, phase: InterestPhase) {
+    let store = chat
+        .app
+        .session
+        .read_with(&chat.app.vcx, |s, _| s.store.snapshot());
+    chat.app.publish(|snapshot| {
+        let mut interests = (*store.interests).clone();
+        for interest in &mut interests {
+            interest.phase = phase.clone();
+            interest.applied_cursor = (phase == InterestPhase::Live).then_some(1);
+        }
+        snapshot.interests = Arc::new(interests);
+    });
+}
+
+#[gpui::test]
+fn a_chat_whose_messages_cannot_load_says_why_inline_and_popped_out(cx: &mut TestAppContext) {
+    for rows in [0, 3] {
+        let mut chat = Chat::open(rows, cx);
+        let mut popout = chat.pop_out(cx);
+        let (notice, retry) = if rows == 0 {
+            ("conversation-failed", "conversation-retry")
+        } else {
+            ("conversation-outdated", "conversation-outdated-retry")
+        };
+        for screen in [&mut chat.inline, &mut popout] {
+            assert!(screen.bounds(notice).is_none(), "{rows} rows");
+        }
+
+        publish_phase(&mut chat, InterestPhase::Failed("not served".into()));
+        popout.vcx.run_until_parked();
+        for screen in [&mut chat.inline, &mut popout] {
+            assert!(screen.bounds(notice).is_some(), "{rows} rows");
+            assert!(screen.bounds(retry).is_some(), "{rows} rows");
+            assert!(screen.bounds("agent-chat-empty").is_none());
+            assert_eq!(screen.y(0).is_some(), rows > 0, "loaded rows stay");
+        }
+
+        publish_phase(&mut chat, InterestPhase::Live);
+        popout.vcx.run_until_parked();
+        for screen in [&mut chat.inline, &mut popout] {
+            assert!(screen.bounds(notice).is_none(), "{rows} rows");
+        }
+    }
 }
 
 #[gpui::test]

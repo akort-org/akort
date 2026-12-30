@@ -178,7 +178,7 @@ fn release_needs_a_second_click_and_sends_the_shown_grant_and_the_lanes_version(
     let version = h.session.read_with(&h.vcx, |s, _| {
         s.snapshot.plan_nodes[NODE_MAP_VIEW].ownership_version
     });
-    h.scripts.release_files.reply(receipt(
+    h.scripts.release_files.settle(receipt(
         v1::ReceiptPhase::Rejected,
         Some(v1::IssueCode::OwnershipUncertain),
     ));
@@ -205,7 +205,7 @@ fn release_needs_a_second_click_and_sends_the_shown_grant_and_the_lanes_version(
 
     h.scripts
         .release_files
-        .reply(receipt(v1::ReceiptPhase::Completed, None));
+        .settle(receipt(v1::ReceiptPhase::Completed, None));
     h.click(RELEASE);
     set_locks(&h, Vec::new());
     h.click(CONFIRM);
@@ -240,7 +240,7 @@ fn a_grant_made_while_the_files_are_read_leaves_the_older_version_to_send() {
     });
     h.scripts
         .release_files
-        .reply(receipt(v1::ReceiptPhase::Completed, None));
+        .settle(receipt(v1::ReceiptPhase::Completed, None));
     h.open_tab("details-tab-Ownership");
     h.redraw();
     h.click(RELEASE);
@@ -296,7 +296,7 @@ fn adding_a_file_sends_the_lanes_repo_and_current_version_and_shows_a_rejection(
     let version = h.session.read_with(&h.vcx, |s, _| {
         s.snapshot.plan_nodes[NODE_MAP_VIEW].ownership_version
     });
-    h.scripts.grant_files.reply(receipt(
+    h.scripts.grant_files.settle(receipt(
         v1::ReceiptPhase::Rejected,
         Some(v1::IssueCode::GateBlocked),
     ));

@@ -92,14 +92,33 @@ pub fn wakeup_json(environment_id: &str, kind: WakeKind, opaque_nonce: &str) -> 
     })
 }
 
+pub fn enroll_json(
+    env: &SigningKey,
+    operator: &SigningKey,
+    nonce_b64: &str,
+    issued_at_ms: u64,
+) -> Value {
+    let (ns, operator_pub) = (node_id(env), pub_b64(operator));
+    let message = crypto::enroll_message_v2(&ns, &operator_pub, issued_at_ms, nonce_b64);
+    json!({
+        "env_pub_b64": pub_b64(env),
+        "operator_pub_b64": operator_pub,
+        "issued_at_ms": issued_at_ms,
+        "nonce_b64": nonce_b64,
+        "sig_b64": sign(env, &message),
+    })
+}
+
 pub fn revocation_json(
     key: &SigningKey,
+    ns: &str,
     environment_id: &str,
     device_id: &str,
     issued_at_ms: u64,
     nonce_b64: &str,
 ) -> Value {
-    let message = crypto::revocation_message(environment_id, device_id, issued_at_ms, nonce_b64);
+    let message =
+        crypto::revocation_message_v2(ns, environment_id, device_id, issued_at_ms, nonce_b64);
     json!({
         "environment_id": environment_id,
         "device_id": device_id,

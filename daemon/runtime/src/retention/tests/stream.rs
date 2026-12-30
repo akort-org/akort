@@ -71,7 +71,6 @@ impl Subscription {
                 Frame::Delta(delta) => deltas.push(delta.cursor),
                 Frame::CaughtUp(_) => return (deltas, None),
                 Frame::Gap(gap) => return (deltas, Some(gap)),
-                other => panic!("unexpected frame {other:?}"),
             }
         }
     }
@@ -227,7 +226,6 @@ impl Client {
                     self.gaps += 1;
                     return false;
                 }
-                other => panic!("unexpected frame {other:?}"),
             }
         }
     }

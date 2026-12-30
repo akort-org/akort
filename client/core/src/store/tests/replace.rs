@@ -242,14 +242,11 @@ fn hydration_counts_malformed_rows_and_keeps_the_rest() {
 }
 
 #[test]
-fn optional_wave4_reads_skip_incompatible_and_owner_only_reads() {
+fn optional_reads_skip_only_owner_only_reads() {
+    let denied = ClientError::Unauthorized("owner only".into());
+    assert_eq!(optional::<()>(Err(denied)), Ok(None));
     for error in [
         ClientError::IncompatibleProtocol("x".into()),
-        ClientError::Unauthorized("owner only".into()),
-    ] {
-        assert_eq!(optional::<()>(Err(error)), Ok(None));
-    }
-    for error in [
         ClientError::Transport("x".into()),
         ClientError::InvalidArgument("x".into()),
         ClientError::InvalidPageCut("x".into()),

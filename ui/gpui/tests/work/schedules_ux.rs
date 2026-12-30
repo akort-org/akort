@@ -3,8 +3,8 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use akort_client::v1;
 use akort_client::v1::scheduled_task_trigger::Kind;
+use akort_client::{ClientError, v1};
 use akort_gpui::session::DesktopSession;
 use akort_gpui::views::schedules::{build_upsert_request, form_errors, submit_schedule_form};
 use akort_ui_session::schedule_form::{
@@ -293,7 +293,7 @@ fn run_now_reports_the_recorded_outcome(cx: &mut TestAppContext) {
     *ctrl.failed_dispatch.lock() = Some("no eligible route".into());
     assert_eq!(run(&mut vcx), ["“Triage” did not start: no eligible route"]);
     *ctrl.failed_dispatch.lock() = None;
-    *ctrl.fail_list.lock() = Some("offline".into());
+    *ctrl.fail_list.lock() = Some(ClientError::Transport("offline".into()));
     let unknown = run(&mut vcx);
     assert!(
         unknown.len() == 1 && unknown[0].starts_with("Could not confirm that the run started"),
@@ -303,25 +303,34 @@ fn run_now_reports_the_recorded_outcome(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn a_failed_first_list_request_stays_visible_until_a_retry_succeeds(cx: &mut TestAppContext) {
-    let (rt, ctrl, session, _root, mut vcx) = open_intercept_root(cx);
-    *ctrl.fail_list.lock() = Some("offline".into());
-    session.update(&mut vcx, |s, _| {
-        let snapshot = Arc::make_mut(&mut s.snapshot);
-        Arc::make_mut(&mut snapshot.scheduled_tasks).clear();
-        Arc::make_mut(&mut snapshot.stale).insert("scheduled_tasks".into());
-    });
-    show_only(&session, &mut vcx, None);
-    pump_until("list fails", &rt, &session, &vcx, |s| {
-        s.schedules_ui.list_error.is_some()
-    });
-    vcx.run_until_parked();
+    for error in [
+        ClientError::Transport("offline".into()),
+        ClientError::IncompatibleProtocol("schedules are not served".into()),
+    ] {
+        let (rt, ctrl, session, _root, mut vcx) = open_intercept_root_on(cx, Some(error.clone()));
+        session.update(&mut vcx, |s, cx| s.open_schedules(cx));
+        pump_until("list fails", &rt, &session, &vcx, |s| {
+            s.schedules_ui.list_error.is_some() && s.projects_loaded
+        });
+        vcx.run_until_parked();
+        session.read_with(&vcx, |s, _| {
+            let shown = s.schedules_ui.list_error.as_deref();
+            assert_eq!(shown, Some(error.to_string().as_str()));
+            assert_eq!(s.snapshot.revision, s.store.snapshot().revision);
+        });
+        assert!(vcx.debug_bounds("schedules-empty").is_none(), "{error}");
 
-    *ctrl.fail_list.lock() = None;
-    let before = ctrl.list_calls.load(Ordering::SeqCst);
-    click(&mut vcx, "schedules-retry");
-    pump_until("retry succeeds", &rt, &session, &vcx, |s| {
-        s.schedules_ui.list_error.is_none() && ctrl.list_calls.load(Ordering::SeqCst) > before
-    });
-    vcx.run_until_parked();
-    assert!(vcx.debug_bounds("schedules-retry").is_none());
+        *ctrl.fail_list.lock() = None;
+        let before = ctrl.list_calls.load(Ordering::SeqCst);
+        click(&mut vcx, "schedules-retry");
+        pump_until("retry succeeds", &rt, &session, &vcx, |s| {
+            s.schedules_ui.is_listed && ctrl.list_calls.load(Ordering::SeqCst) > before
+        });
+        vcx.run_until_parked();
+        assert!(vcx.debug_bounds("schedules-retry").is_none());
+        assert!(
+            vcx.debug_bounds("schedules-empty").is_some(),
+            "an answered empty list is not still loading: {error}"
+        );
+    }
 }

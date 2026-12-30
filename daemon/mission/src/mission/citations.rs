@@ -3,10 +3,10 @@ use akort_proto::v1::IssueCode;
 use prost::Message;
 use rusqlite::params;
 
-use super::{MAX_INLINE_EXCERPT, mission_of_agent, truncate_utf8};
+use super::{MAX_INLINE_EXCERPT, truncate_utf8};
 use crate::clock::ts;
 use crate::error::{Rejection, invalid, issue};
-use crate::state::{QueuedCitation, ref_id};
+use crate::state::QueuedCitation;
 use crate::storage::Tx;
 
 pub fn format_turn_payload(
@@ -70,68 +70,27 @@ pub fn encode_queued_attachments(attachments: &[v1::Attachment]) -> Vec<Vec<u8>>
     attachments.iter().map(Message::encode_to_vec).collect()
 }
 
-pub fn decode_queued_attachments(raw: &[Vec<u8>]) -> Vec<v1::Attachment> {
+pub(super) const UNREADABLE_ATTACHMENT_REASON: &str = "An attachment of the queued message cannot be read, so the message was not sent. Remove it and send it again with the file attached.";
+
+/// The attachments of queue item `item_id`; one that cannot be decoded refuses them all, so no message runs without its files.
+pub fn decode_queued_attachments(
+    item_id: &str,
+    raw: &[Vec<u8>],
+) -> Result<Vec<v1::Attachment>, Rejection> {
     raw.iter()
-        .filter_map(|bytes| v1::Attachment::decode(bytes.as_slice()).ok())
+        .enumerate()
+        .map(|(position, bytes)| {
+            v1::Attachment::decode(bytes.as_slice()).map_err(|error| {
+                tracing::error!(%item_id, position, %error, "queued attachment cannot be decoded");
+                issue(IssueCode::Unsupported).with_reason(UNREADABLE_ATTACHMENT_REASON)
+            })
+        })
         .collect()
 }
 
 pub(super) fn next_ordinal(tx: &Tx, thread_id: &str) -> Result<u64, Rejection> {
     let newest = tx.transcripts().max_ordinal(thread_id);
     Ok(newest.map_err(crate::transcript::unreadable)? + 1)
-}
-
-fn read_sealed_for_targets(
-    tx: &Tx,
-    msg: &v1::Ref,
-    primary: &v1::Target,
-    secondary: &v1::Target,
-) -> Result<Vec<u8>, Rejection> {
-    let reader = if tx.actor == "host" {
-        crate::staging::read_sealed_as_host
-    } else {
-        crate::staging::read_sealed
-    };
-    match reader(tx, msg, v1::StagePurpose::MessageBody, primary) {
-        Ok(bytes) => Ok(bytes),
-        Err(rej) if rej.code() == Some(IssueCode::PermissionDenied) => {
-            reader(tx, msg, v1::StagePurpose::MessageBody, secondary)
-        }
-        Err(rej) => Err(rej),
-    }
-}
-
-pub(super) fn read_queued_item_body(
-    tx: &Tx,
-    agent: &v1::Agent,
-    item: &v1::QueueItem,
-    strict: bool,
-) -> Result<String, Rejection> {
-    let agent_id = ref_id(&agent.r#ref);
-    let mission_id = mission_of_agent(tx.state(), &agent_id).filter(|m| !m.is_empty());
-    let thread_target = v1::Target {
-        environment_id: tx.env.to_owned(),
-        mission_id: mission_id.clone(),
-        thread_id: Some(agent.thread_id.clone()),
-        entity_id: Some(agent_id),
-        ..Default::default()
-    };
-    let item_target = v1::Target {
-        environment_id: tx.env.to_owned(),
-        mission_id,
-        thread_id: Some(agent.thread_id.clone()),
-        entity_id: Some(ref_id(&item.r#ref)),
-        ..Default::default()
-    };
-    match item.message_ref.as_ref() {
-        Some(msg) if strict || msg.kind == crate::staging::STAGED_BATCH_KIND => {
-            let bytes = read_sealed_for_targets(tx, msg, &thread_target, &item_target)?;
-            String::from_utf8(bytes).map_err(|_| invalid())
-        }
-        _ if !item.text_preview.is_empty() => Ok(item.text_preview.clone()),
-        Some(msg) if !msg.id.is_empty() => Ok(msg.id.clone()),
-        _ => Err(invalid()),
-    }
 }
 
 fn persist_attachments(tx: &Tx, item_id: &str, list: &[v1::Attachment]) -> Result<(), Rejection> {

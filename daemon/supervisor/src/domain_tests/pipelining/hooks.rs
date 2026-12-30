@@ -46,8 +46,7 @@ impl Fixture {
     /// `P` marked at C1, and `N` launched on it.
     async fn new() -> Self {
         let dir = std::env::temp_dir().join(format!("akort-hooks-{}", uuid::Uuid::now_v7()));
-        let daemon = crate::daemon::test_support::template::open(DaemonConfig::new(&dir))
-            .expect("open daemon");
+        let daemon = crate::domain_tests::open(DaemonConfig::new(&dir)).expect("open daemon");
         let fixture = Self { dir, daemon };
         fixture
             .run(|tx| {

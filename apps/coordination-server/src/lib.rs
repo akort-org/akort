@@ -65,17 +65,18 @@ pub async fn read_body(mut payload: web::Payload, limit: usize) -> Result<web::B
     Ok(body.freeze())
 }
 
-fn portal_cors(origins: &[String], methods: [&str; 2], headers: &[header::HeaderName]) -> Cors {
+fn portal_cors(origins: &[String], methods: &[&str], headers: &[header::HeaderName]) -> Cors {
     origins
         .iter()
         .fold(Cors::default(), |cors, origin| cors.allowed_origin(origin))
-        .allowed_methods(methods)
+        .allowed_methods(methods.iter().copied())
         .allowed_headers(headers.to_vec())
         .max_age(600)
 }
 
-/// Registers every contract route. CORS (from `COORD_PORTAL_ORIGINS`) covers `/v1/admin` and
-/// `/v1/revocations`; rendezvous responses are `Cache-Control: no-store`.
+/// Registers every contract route. CORS (from `COORD_PORTAL_ORIGINS`) covers `/v1/admin`
+/// and `/v2/ns/{ns}/revocations`, but never `/v2/ns/{ns}/signers`, which only daemons call;
+/// rendezvous responses are `Cache-Control: no-store`.
 pub fn configure(cfg: &mut web::ServiceConfig, config: &Config) {
     let origins = &config.portal_origins;
     cfg.app_data(
@@ -101,26 +102,23 @@ pub fn configure(cfg: &mut web::ServiceConfig, config: &Config) {
     .route("/v1/push/registrations", web::delete().to(push::unregister))
     .route("/v1/wakeups", web::post().to(wakeup::post))
     .service(
-        web::scope("/v1/revocations")
-            .wrap(portal_cors(
-                origins,
-                ["GET", "POST"],
-                &[header::CONTENT_TYPE],
-            ))
-            .route("", web::post().to(revocation::post))
-            .route("/{environment_id}", web::get().to(revocation::list)),
-    )
-    .service(
         web::scope("/v2/ns/{ns}")
             .route("/signers", web::post().to(revocation::enroll_v2))
-            .route("/revocations", web::post().to(revocation::post_v2))
-            .route("/revocations", web::get().to(revocation::list_v2)),
+            .service(
+                web::resource("/revocations")
+                    .wrap(
+                        portal_cors(origins, &["POST"], &[header::CONTENT_TYPE])
+                            .expose_headers([header::RETRY_AFTER]),
+                    )
+                    .route(web::post().to(revocation::post_v2))
+                    .route(web::get().to(revocation::list_v2)),
+            ),
     )
     .service(
         web::scope("/v1/admin")
             .wrap(portal_cors(
                 origins,
-                ["GET", "PUT"],
+                &["GET", "PUT"],
                 &[header::AUTHORIZATION, header::CONTENT_TYPE],
             ))
             .route("/overview", web::get().to(admin::overview))
@@ -195,8 +193,6 @@ mod tests {
             ("PUT", "/v1/push/registrations"),
             ("DELETE", "/v1/push/registrations"),
             ("POST", "/v1/wakeups"),
-            ("POST", "/v1/revocations"),
-            ("GET", "/v1/revocations/env"),
             ("POST", "/v2/ns/ns/signers"),
             ("POST", "/v2/ns/ns/revocations"),
             ("GET", "/v2/ns/ns/revocations"),
@@ -303,6 +299,9 @@ mod tests {
         };
         let h = testing::harness(config);
         let app = test::init_service(build_app(h.state.clone())).await;
+        let ns = crypto::namespace_of(&[1; 32]);
+        let revocations = format!("/v2/ns/{ns}/revocations");
+        let signers = format!("/v2/ns/{ns}/signers");
         let preflight = |origin: &'static str, method: &'static str, path: &str| {
             test::TestRequest::default()
                 .method(actix_web::http::Method::OPTIONS)
@@ -312,71 +311,74 @@ mod tests {
                 .insert_header((header::ACCESS_CONTROL_REQUEST_HEADERS, "content-type"))
                 .to_request()
         };
-        for (method, path) in [
-            ("POST", "/v1/revocations"),
-            ("GET", "/v1/revocations/env-1"),
+        let ok = test::call_service(
+            &app,
+            preflight("https://portal.example", "POST", &revocations),
+        )
+        .await;
+        assert_eq!(ok.status(), StatusCode::OK);
+        for (name, value) in [
+            (
+                header::ACCESS_CONTROL_ALLOW_ORIGIN,
+                "https://portal.example",
+            ),
+            (header::ACCESS_CONTROL_ALLOW_METHODS, "POST"),
+            (header::ACCESS_CONTROL_ALLOW_HEADERS, "content-type"),
         ] {
-            let ok =
-                test::call_service(&app, preflight("https://portal.example", method, path)).await;
-            let headers = ok.headers();
-            assert_eq!(
-                headers.get(header::ACCESS_CONTROL_ALLOW_ORIGIN).unwrap(),
-                "https://portal.example"
-            );
-            let allowed_methods = headers
-                .get(header::ACCESS_CONTROL_ALLOW_METHODS)
-                .unwrap()
-                .to_str()
-                .unwrap();
-            assert!(allowed_methods.contains(method), "{allowed_methods}");
-            let allowed_headers = headers
-                .get(header::ACCESS_CONTROL_ALLOW_HEADERS)
-                .unwrap()
-                .to_str()
-                .unwrap()
-                .to_ascii_lowercase();
-            assert!(
-                allowed_headers.contains("content-type"),
-                "{allowed_headers}"
-            );
-
-            let denied =
-                test::try_call_service(&app, preflight("https://evil.example", method, path)).await;
+            assert_eq!(ok.headers().get(&name).unwrap(), value, "{name}");
+        }
+        for (origin, method, path) in [
+            ("https://evil.example", "POST", &revocations),
+            ("https://portal.example", "GET", &revocations),
+            ("https://portal.example", "POST", &signers),
+        ] {
+            let denied = test::call_service(&app, preflight(origin, method, path)).await;
+            assert!(!denied.status().is_success(), "{origin} {method} {path}");
             assert!(
                 denied
-                    .ok()
-                    .and_then(|r| r
-                        .headers()
-                        .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
-                        .cloned())
-                    .is_none()
+                    .headers()
+                    .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                    .is_none(),
+                "{origin} {method} {path}"
             );
         }
 
-        let get = |origin: &'static str| {
-            test::TestRequest::get()
-                .uri("/v1/revocations/env-1")
+        let post = |origin: &'static str, path: &str| {
+            test::TestRequest::post()
+                .uri(path)
                 .insert_header((header::ORIGIN, origin))
+                .set_payload("{}")
                 .to_request()
         };
-        let ok = test::call_service(&app, get("https://portal.example")).await;
-        assert_eq!(ok.status(), StatusCode::OK);
+        let readable = test::call_service(&app, post("https://portal.example", &revocations)).await;
+        assert_eq!(readable.status(), StatusCode::BAD_REQUEST);
         assert_eq!(
-            ok.headers()
+            readable
+                .headers()
                 .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
                 .unwrap(),
             "https://portal.example"
         );
-        let denied = test::try_call_service(&app, get("https://evil.example")).await;
-        assert!(
-            denied
-                .ok()
-                .and_then(|r| r
+        assert_eq!(
+            readable
+                .headers()
+                .get(header::ACCESS_CONTROL_EXPOSE_HEADERS)
+                .unwrap(),
+            "retry-after"
+        );
+        for (origin, path) in [
+            ("https://evil.example", &revocations),
+            ("https://portal.example", &signers),
+        ] {
+            let unreadable = test::call_service(&app, post(origin, path)).await;
+            assert!(
+                unreadable
                     .headers()
                     .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
-                    .cloned())
-                .is_none()
-        );
+                    .is_none(),
+                "{origin} {path}"
+            );
+        }
     }
 
     #[actix_web::test]

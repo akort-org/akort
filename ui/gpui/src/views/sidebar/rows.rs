@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use akort_client::InterestPhase;
 use gpui::SharedString;
 
 use super::{ThreadStatus, host_label, is_local_env, route_kind_label};
@@ -43,6 +44,10 @@ pub(crate) enum RailRow {
         count: usize,
         expanded: bool,
     },
+    /// The host cannot serve the projects and threads, for this reason.
+    LoadFailed {
+        reason: SharedString,
+    },
     Truncated,
 }
 
@@ -66,6 +71,7 @@ impl RailRow {
             Self::Mission(row) => (5, &row.id),
             Self::ArchivedToggle { .. } => (6, ""),
             Self::Truncated => (7, ""),
+            Self::LoadFailed { reason } => (8, reason),
         }
     }
 
@@ -78,6 +84,7 @@ impl RailRow {
             Self::NewProject
             | Self::Project { .. }
             | Self::ArchivedToggle { .. }
+            | Self::LoadFailed { .. }
             | Self::Truncated => 8.0,
         }
     }
@@ -114,6 +121,7 @@ struct Inputs {
     routes: Arc<std::collections::BTreeMap<String, v1::ConnectionRoute>>,
     active_id: String,
     is_truncated: bool,
+    load_failure: Option<Arc<str>>,
     folded: bool,
     filter_active: bool,
     archived_expanded: bool,
@@ -130,6 +138,12 @@ impl Inputs {
             routes: Arc::clone(&snapshot.connection_routes),
             active_id: session.active_mission_id.clone(),
             is_truncated: !snapshot.truncated_lists.is_empty(),
+            load_failure: snapshot.interest("environment").and_then(|interest| {
+                match &interest.phase {
+                    InterestPhase::Failed(reason) => Some(Arc::clone(reason)),
+                    _ => None,
+                }
+            }),
             folded,
             filter_active: ui.is_some_and(|ui| ui.filter_active_missions),
             archived_expanded: ui.is_some_and(|ui| ui.archived_projects_expanded),
@@ -181,6 +195,11 @@ impl Inputs {
                     self.push_group(&mut rows, group, session);
                 }
             }
+        }
+        if let Some(reason) = &self.load_failure {
+            rows.push(RailRow::LoadFailed {
+                reason: reason.to_string().into(),
+            });
         }
         if self.is_truncated {
             rows.push(RailRow::Truncated);
@@ -242,6 +261,7 @@ impl PartialEq for Inputs {
             routes,
             active_id,
             is_truncated,
+            load_failure,
             folded,
             filter_active,
             archived_expanded,
@@ -253,6 +273,7 @@ impl PartialEq for Inputs {
             && *environment_id == other.environment_id
             && *active_id == other.active_id
             && *is_truncated == other.is_truncated
+            && *load_failure == other.load_failure
             && *folded == other.folded
             && *filter_active == other.filter_active
             && *archived_expanded == other.archived_expanded

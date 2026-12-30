@@ -14,7 +14,6 @@ public struct ThreadView: View {
     @State private var isGrantsSheetPresented: Bool = false
     @State private var inspectedSpawnTarget: SpawnInspectionTarget?
     @State private var editingOutboxItem: PendingOutboxItem?
-    @State private var editingOutboxText: String = ""
     @State private var cachedHandoff: HandoffNoticeRecord?
 
     public init(
@@ -87,17 +86,12 @@ public struct ThreadView: View {
         }
     }
 
-    private var draftBinding: Binding<String> {
-        Binding(
-            get: { store.draftsByThread[activeThreadId] ?? "" },
-            set: { store.draftsByThread[activeThreadId] = $0 }
-        )
-    }
-
     public var body: some View {
         let visibleMessages = computeSortedMessages()
         let latestHandoff = visibleMessages.last(where: { $0.handoff != nil })?.handoff ?? cachedHandoff
         let lastMessageId = visibleMessages.last?.id
+        // Read once, so that a control hands back the text it showed with the token of that text.
+        let draft = store.composerDraft(activeThreadId)
 
         VStack(spacing: 0) {
             if store.confirmedRecoveryBannerCount > 0 {
@@ -309,6 +303,7 @@ public struct ThreadView: View {
                                     VStack(alignment: .leading, spacing: 6) {
                                         HStack {
                                             Text(item.body)
+                                                .textSelection(.enabled)
                                                 .font(AkortTypography.body)
                                                 .foregroundStyle(AkortColor.body)
                                             Spacer()
@@ -316,19 +311,27 @@ public struct ThreadView: View {
                                                 .font(AkortTypography.badge)
                                                 .foregroundStyle(AkortColor.stateQueued)
                                         }
+                                        if let code = item.refusedCode {
+                                            RefusedOutboxNotice(code: code)
+                                        }
+                                        if let error = item.sendError {
+                                            OutboxSendErrorNotice(error: error)
+                                        }
                                         HStack(spacing: 8) {
-                                            Button {
-                                                editingOutboxItem = item
-                                                editingOutboxText = item.body
-                                            } label: {
-                                                Text(String(localized: "chat.thread.outbox_edit", table: "Chat"))
-                                                    .font(AkortTypography.badge)
-                                                    .foregroundStyle(AkortColor.ink)
-                                                    .padding(.horizontal, 10)
-                                                    .frame(minHeight: AkortMetrics.minHitTarget)
-                                                    .background(AkortColor.raised, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                            if item.refusedCode == nil {
+                                                Button {
+                                                    store.prefillDraft(store.outboxEdit(item), with: item.body)
+                                                    editingOutboxItem = item
+                                                } label: {
+                                                    Text(String(localized: "chat.thread.outbox_edit", table: "Chat"))
+                                                        .font(AkortTypography.badge)
+                                                        .foregroundStyle(AkortColor.ink)
+                                                        .padding(.horizontal, 10)
+                                                        .frame(minHeight: AkortMetrics.minHitTarget)
+                                                        .background(AkortColor.raised, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                                }
+                                                .accessibilityIdentifier("thread.outbox.edit.\(item.clientRequestId)")
                                             }
-                                            .accessibilityIdentifier("thread.outbox.edit.\(item.clientRequestId)")
 
                                             Button {
                                                 Task { await store.cancelOutboxEntry(clientRequestId: item.clientRequestId) }
@@ -363,18 +366,18 @@ public struct ThreadView: View {
 
             // 358x106 r20 composer aligned to board 302
             VStack(spacing: 8) {
-                TextField("composer.placeholder", text: draftBinding, axis: .vertical)
+                TextField("composer.placeholder", text: store.draftBinding(draft.token), axis: .vertical)
                     .font(AkortTypography.editable)
                     .foregroundStyle(AkortColor.ink)
                     .lineLimit(1...3)
                     .accessibilityIdentifier("thread.composer.input")
 
                 HStack(spacing: 8) {
-                    let hasDraft = !draftBinding.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    let hasDraft = !draft.isBlank
                     if store.isEnvironmentDisconnected {
                         Button {
-                            let text = draftBinding.wrappedValue
-                            Task { await store.queueMessageAsync(threadId: activeThreadId, text: text) }
+                            guard let claim = store.claimDraft(draft.token) else { return }
+                            store.startQueueing(claim)
                         } label: {
                             Text("composer.queue_offline")
                                 .font(AkortTypography.sectionTitle)
@@ -387,8 +390,8 @@ public struct ThreadView: View {
                         .accessibilityIdentifier("thread.composer.queue")
                     } else {
                         Button {
-                            let text = draftBinding.wrappedValue
-                            Task { await store.sendMessage(threadId: activeThreadId, text: text) }
+                            guard let claim = store.claimDraft(draft.token) else { return }
+                            Task { await store.sendDraft(claim) }
                         } label: {
                             Text("composer.send")
                                 .font(AkortTypography.sectionTitle)
@@ -461,11 +464,10 @@ public struct ThreadView: View {
                     store.lastBridgeError = String(localized: "error.agent_not_bound")
                     return
                 }
-                let text = draftBinding.wrappedValue
                 let turnId = activeTurnId
                 let thread = activeThreadId
-                Task {
-                    await store.steerAgent(agentId: agentId, turnId: turnId, method: .sendNow, text: text, threadId: thread)
+                store.submitDrafts([draft.token]) { texts in
+                    await store.steerAgent(agentId: agentId, turnId: turnId, method: .sendNow, text: texts[0], threadId: thread)
                 }
             }
             Button("composer.steer_safe_restart") {
@@ -473,11 +475,10 @@ public struct ThreadView: View {
                     store.lastBridgeError = String(localized: "error.agent_not_bound")
                     return
                 }
-                let text = draftBinding.wrappedValue
                 let turnId = activeTurnId
                 let thread = activeThreadId
-                Task {
-                    await store.steerAgent(agentId: agentId, turnId: turnId, method: .safeRestart, text: text, threadId: thread)
+                store.submitDrafts([draft.token]) { texts in
+                    await store.steerAgent(agentId: agentId, turnId: turnId, method: .safeRestart, text: texts[0], threadId: thread)
                 }
             }
             Button("common.cancel", role: .cancel) {}
@@ -527,7 +528,9 @@ public struct ThreadView: View {
             .presentationDetents([.medium, .large])
             .presentationBackground(AkortColor.palette)
         }
+        .onChange(of: store.composerEnvironmentId) { editingOutboxItem = nil }
         .sheet(item: $editingOutboxItem) { item in
+            let edited = store.outboxEdit(item)
             VStack(alignment: .leading, spacing: 12) {
                 HStack {
                     Text(String(localized: "chat.thread.outbox_edit_title", table: "Chat"))
@@ -535,13 +538,14 @@ public struct ThreadView: View {
                         .foregroundStyle(AkortColor.ink)
                     Spacer()
                     Button("common.cancel") {
+                        store.discardDrafts([edited.token])
                         editingOutboxItem = nil
                     }
                     .foregroundStyle(AkortColor.muted)
                     .frame(minWidth: AkortMetrics.minHitTarget, minHeight: AkortMetrics.minHitTarget)
                 }
 
-                TextField("composer.placeholder", text: $editingOutboxText, axis: .vertical)
+                TextField("composer.placeholder", text: store.draftBinding(edited.token), axis: .vertical)
                     .font(AkortTypography.editable)
                     .foregroundStyle(AkortColor.ink)
                     .lineLimit(2...5)
@@ -555,10 +559,11 @@ public struct ThreadView: View {
                 Spacer()
 
                 Button {
-                    let body = editingOutboxText
                     let requestId = item.clientRequestId
+                    store.submitDrafts([edited.token]) { texts in
+                        await store.editOutboxEntry(clientRequestId: requestId, newBody: texts[0])
+                    }
                     editingOutboxItem = nil
-                    Task { await store.editOutboxEntry(clientRequestId: requestId, newBody: body) }
                 } label: {
                     Text("common.save")
                         .font(AkortTypography.sectionTitle)
@@ -566,7 +571,7 @@ public struct ThreadView: View {
                         .frame(maxWidth: .infinity, minHeight: AkortMetrics.minHitTarget)
                         .background(AkortColor.primary, in: RoundedRectangle(cornerRadius: AkortMetrics.groupedPanelRadius, style: .continuous))
                 }
-                .disabled(editingOutboxText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .disabled(edited.isBlank)
             }
             .padding(AkortMetrics.sideGutter)
             .background(AkortColor.palette)
@@ -680,7 +685,6 @@ private struct ThreadReadGrantsSheet: View {
     let threadId: String
     let onDismiss: () -> Void
 
-    @State private var granteeId: String = ""
     @State private var granteeKind: ThreadReadGranteeKind = .agent
 
     private var grants: [ThreadReadGrantRecord] {
@@ -688,6 +692,8 @@ private struct ThreadReadGrantsSheet: View {
     }
 
     var body: some View {
+        let grantee = store.composerDraft(DraftKeys.threadGrantee(threadId))
+
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
                 HStack {
@@ -704,7 +710,7 @@ private struct ThreadReadGrantsSheet: View {
                 VStack(alignment: .leading, spacing: 8) {
                     TextField(
                         String(localized: "chat.thread.grants_grantee_placeholder", table: "Chat"),
-                        text: $granteeId
+                        text: store.draftBinding(grantee.token)
                     )
                     .font(AkortTypography.editable)
                     .foregroundStyle(AkortColor.ink)
@@ -720,15 +726,9 @@ private struct ThreadReadGrantsSheet: View {
                         kindChip(.principal, label: String(localized: "chat.thread.grants_principal", table: "Chat"))
                         Spacer()
                         Button {
-                            let target = granteeId.trimmingCharacters(in: .whitespacesAndNewlines)
-                            guard !target.isEmpty else { return }
-                            granteeId = ""
-                            Task {
-                                await store.createThreadReadGrant(
-                                    threadId: threadId,
-                                    granteeId: target,
-                                    granteeKind: granteeKind
-                                )
+                            let kind = granteeKind
+                            store.submitDrafts([grantee.token]) { texts in
+                                await store.createThreadReadGrant(threadId: threadId, granteeId: texts[0], granteeKind: kind)
                             }
                         } label: {
                             Text(String(localized: "chat.thread.grants_add", table: "Chat"))
@@ -738,7 +738,7 @@ private struct ThreadReadGrantsSheet: View {
                                 .frame(minHeight: AkortMetrics.minHitTarget)
                                 .background(AkortColor.primary, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                         }
-                        .disabled(store.isEnvironmentDisconnected || granteeId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .disabled(store.isEnvironmentDisconnected || grantee.isBlank)
                     }
                 }
 

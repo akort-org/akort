@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use akort_client::shadow::atlas::{AGENT_CLIENT, ENV_LOCAL};
-use akort_client::{AkortStore, BackendMode, DeviceScope, MemoryDeviceStorage, connect, v1};
+use akort_client::{AkortStore, BackendMode, DeviceScope, MemoryDeviceStorage, connect};
 use akort_gpui::RootView;
 use akort_gpui::layout::{
     LayoutMode, PORTRAIT_TOP_FRACTION, READING_MAX, compute_layout, compute_layout_full,
@@ -58,19 +58,6 @@ fn open_root(
     vcx.simulate_resize(size(px(1440.0), px(900.0)));
     vcx.run_until_parked();
     (session, vcx)
-}
-
-fn project(id: &str) -> v1::Project {
-    v1::Project {
-        r#ref: Some(v1::Ref {
-            kind: "projects".to_owned(),
-            id: id.to_owned(),
-            revision: 1,
-            environment_id: "env-fresh-test".to_owned(),
-        }),
-        name: "Acme".to_owned(),
-        ..Default::default()
-    }
 }
 
 #[gpui::test]
@@ -154,7 +141,7 @@ fn missing_thread_lands_on_home_and_a_real_one_leaves_it(cx: &mut TestAppContext
 #[gpui::test]
 fn boot_and_closed_pages_without_a_thread_show_home(cx: &mut TestAppContext) {
     let (session, mut vcx) = open_root(cx, false, |s| {
-        Arc::make_mut(&mut s.projects).push(project("project-acme"))
+        crate::home_support::list_ghosts(s, &[("project-acme", "Acme")]);
     });
     session.read_with(&vcx, |s, _| {
         assert_eq!(s.active_management, None);
@@ -181,7 +168,7 @@ fn boot_and_closed_pages_without_a_thread_show_home(cx: &mut TestAppContext) {
 #[gpui::test]
 fn cross_thread_tabs_stay_reachable_without_a_thread(cx: &mut TestAppContext) {
     let (session, mut vcx) = open_root(cx, false, |s| {
-        Arc::make_mut(&mut s.projects).push(project("project-acme"))
+        crate::home_support::list_ghosts(s, &[("project-acme", "Acme")]);
     });
     session.update(&mut vcx, |s, cx| s.set_tab(PanelTab::NeedsYou, cx));
     vcx.run_until_parked();

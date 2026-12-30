@@ -166,6 +166,7 @@ async fn seed_live_mission(daemon: &AkortDaemon, project_id: &str) -> (String, S
                 project_id,
                 root_id: root_id.clone(),
                 title: "Bound Mission".to_owned(),
+                owner_epoch: 1,
                 archived: false,
                 stage_ref: Some(stages.clone()),
                 pause_phase: Some(v1::PausePhase::Live as i32),
@@ -734,6 +735,7 @@ async fn live_grpc_schedule_service_and_store_sync_round_trip() {
         DaemonConfig::new(dir.path())
             .with_clock(clock())
             .with_atlas_seed()
+            .with_account_providers(akort_daemon::harness::providers::account_port())
             .with_trusted_local_device(Some(device.clone())),
     )
     .expect("open daemon");

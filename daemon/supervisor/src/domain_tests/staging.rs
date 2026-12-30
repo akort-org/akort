@@ -32,8 +32,8 @@ impl Drop for Harness {
 fn open(label: &str) -> Harness {
     let dir = std::env::temp_dir().join(format!("akort-staging-{label}-{}", uuid::Uuid::now_v7()));
     let clock = Arc::new(ManualClock::new(at(10, 0)));
-    let daemon =
-        AkortDaemon::open(DaemonConfig::new(&dir).with_clock(clock.clone())).expect("open daemon");
+    let daemon = crate::domain_tests::open(DaemonConfig::new(&dir).with_clock(clock.clone()))
+        .expect("open daemon");
     Harness { daemon, clock, dir }
 }
 

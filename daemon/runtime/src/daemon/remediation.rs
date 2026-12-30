@@ -2,7 +2,7 @@ use akort_proto::v1;
 use rusqlite::params;
 
 use super::{Actor, AkortDaemon, Command as _};
-use crate::error::{Rejection, invalid, issue, not_found};
+use crate::error::{Rejection, invalid, issue};
 use crate::routing::accounts::{
     LoginAdmission, admit_login, admit_named_login, admit_renewal, ensure_login_offered,
 };
@@ -59,93 +59,6 @@ fn require(ok: bool) -> Result<(), Rejection> {
 fn sql_failed(error: rusqlite::Error) -> Rejection {
     tracing::warn!(%error, "remediation sql failed");
     issue(v1::IssueCode::Unsupported)
-}
-
-/// The `Attachment` for one artifact ref, refused unless the stored artifact carries a verifiable digest.
-fn resolve_attachment(tx: &Tx, reference: &v1::Ref) -> Result<v1::Attachment, Rejection> {
-    require(
-        reference.kind == "artifacts"
-            && bounded_id(&reference.id)
-            && (reference.environment_id.is_empty() || reference.environment_id == tx.env),
-    )?;
-    let artifact = tx.get::<v1::Artifact>(&reference.id);
-    // Agents get one answer for missing and unreadable so the attach path is no existence oracle.
-    if tx.device == crate::authz::agent_device_id(tx.actor) {
-        let readable = crate::authz::canonical_agent_mission(tx.state(), tx.actor)
-            .zip(artifact)
-            .is_some_and(|(mission_id, artifact)| {
-                crate::authz::artifact_readable_by_mission(
-                    tx.state(),
-                    Some(tx.transcripts()),
-                    mission_id,
-                    tx.actor,
-                    artifact,
-                )
-            });
-        if !readable {
-            return Err(issue(v1::IssueCode::PermissionDenied));
-        }
-    }
-    let artifact = artifact.ok_or_else(not_found)?;
-    let sha256 = artifact
-        .digest
-        .strip_prefix("sha256:")
-        .unwrap_or(&artifact.digest);
-    akort_proto::validate_sha256("artifact.digest", sha256).map_err(|_| invalid())?;
-    require(
-        bounded_id(&artifact.media_type)
-            && bounded_text(&artifact.source_revision, super::MAX_UPLOAD_FILENAME_BYTES),
-    )?;
-    Ok(v1::Attachment {
-        id: reference.id.clone(),
-        media_type: artifact.media_type.clone(),
-        byte_size: artifact.size_bytes,
-        sha256: sha256.to_owned(),
-        name: artifact.source_revision.clone(),
-        artifact: Some(tx.make_ref(
-            "artifacts",
-            &reference.id,
-            artifact.r#ref.as_ref().map_or(1, |r| r.revision.max(1)),
-        )),
-        ..Default::default()
-    })
-}
-
-pub(super) fn send_with_attachments(
-    tx: &mut Tx,
-    request: &v1::SendWithAttachmentsRequest,
-) -> Decision {
-    let send = request.send.as_ref().ok_or_else(invalid)?;
-    let outer_target = request.meta.as_ref().and_then(|m| m.target.clone());
-    if let Some(inner) = send.meta.as_ref()
-        && inner.target.is_some()
-        && inner.target != outer_target
-    {
-        return Err(invalid());
-    }
-    require(request.attachment_refs.len() <= akort_proto::MAX_ATTACHMENTS_PER_ITEM)?;
-    let mut seen = std::collections::HashSet::new();
-    require(
-        request
-            .attachment_refs
-            .iter()
-            .all(|reference| seen.insert(reference.id.as_str())),
-    )?;
-    let attachments = request
-        .attachment_refs
-        .iter()
-        .map(|reference| resolve_attachment(tx, reference))
-        .collect::<Result<Vec<_>, _>>()?;
-    akort_proto::validate_attachments(&attachments).map_err(|_| invalid())?;
-    let effective = v1::SendRequest {
-        meta: request.meta.clone(),
-        message_ref: send.message_ref.clone(),
-        citations: send.citations.clone(),
-        delivery_mode: send.delivery_mode,
-        fresh_context: send.fresh_context,
-        expected_turn_id: send.expected_turn_id.clone(),
-    };
-    crate::mission::send_with_attachments(tx, &effective, attachments)
 }
 
 /// The owner may register any device's slot; a paired device only its own authenticated `device_id`.

@@ -583,11 +583,11 @@ impl SourceKind {
     fn parse(kind: &str) -> Option<Self> {
         match kind {
             "repo" => Some(Self::Repo),
-            "dir" | "folder" => Some(Self::Dir),
+            "dir" => Some(Self::Dir),
             "session" => Some(Self::Session),
-            "t3_code" | "umcode" | "t3" => Some(Self::T3Code),
-            "claude_code" | "claude" => Some(Self::ClaudeCode),
-            "codex" | "codex_cli" => Some(Self::Codex),
+            "t3_code" => Some(Self::T3Code),
+            "claude_code" => Some(Self::ClaudeCode),
+            "codex" => Some(Self::Codex),
             _ => None,
         }
     }
@@ -733,12 +733,6 @@ pub(crate) struct StoredWaveMeta {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct StoredPairingCode {
-    pub device_id: String,
-    pub expires_at_ms: i64,
-}
-
-#[derive(Debug, Clone)]
 pub(crate) struct StoredLaneWitness {
     pub head_sha: String,
     pub diffstat: String,
@@ -749,7 +743,7 @@ pub(crate) struct StoredLaneWitness {
 
 #[derive(Debug, Default)]
 pub(crate) struct PlanWave4State {
-    /// Keyed by `root/normalized_path`; a relative key is a legacy seed visible under every root.
+    /// Keyed by `root/normalized_path`.
     pub design_files: BTreeMap<String, DesignFile>,
     pub import_sources: BTreeMap<(String, String), ImportSource>,
     /// Project → bound repo root, as `project_repo_bindings`.
@@ -771,7 +765,6 @@ pub(crate) struct PlanWave4State {
     pub(crate) wave_meta: BTreeMap<String, StoredWaveMeta>,
     pub(crate) removed_watchers: BTreeMap<String, String>,
     pub(crate) push_tokens: BTreeSet<String>,
-    pub(crate) pairing_codes: BTreeMap<String, StoredPairingCode>,
     pub(crate) resource_fences: BTreeMap<String, u64>,
     pub(crate) lane_witnesses: BTreeMap<String, Vec<StoredLaneWitness>>,
     pub(crate) archived_pr_threads: BTreeMap<(String, String), Vec<v1::ReviewThread>>,
@@ -822,12 +815,10 @@ fn normalize_root(root: &str) -> String {
 }
 
 impl PlanWave4State {
-    /// The design file at `rel` under `root`; a root-less legacy seed matches any root.
+    /// The design file at `rel` under `root`.
     fn design_file(&self, root: &str, rel: &str) -> Option<&DesignFile> {
-        let rel = normalize_design_path(rel);
         self.design_files
             .get(&normalize_root(&format!("{root}/{rel}")))
-            .or_else(|| self.design_files.get(&rel))
     }
 }
 
@@ -1711,6 +1702,7 @@ impl World {
             title_locked_by_user: false,
             last_title_regeneration_at_ms: 0,
             target_folders: Vec::new(),
+            owner_epoch: 1,
         };
         self.missions.insert(
             mission_id.clone(),
@@ -2637,13 +2629,13 @@ pub(crate) fn inject_seed_design_file(
     content_digest: String,
     valid_json: bool,
 ) -> Result<(), ClientError> {
-    let key = if path.starts_with('/') {
-        normalize_root(&path)
-    } else {
-        normalize_design_path(&path)
-    };
+    if !path.starts_with('/') {
+        return Err(ClientError::InvalidArgument(format!(
+            "design file path must be absolute: {path}"
+        )));
+    }
     w.plan_w4.design_files.insert(
-        key,
+        normalize_root(&path),
         DesignFile {
             content_digest,
             valid_json,
@@ -4514,7 +4506,7 @@ mod tests {
             let mut w = shared.world.lock();
             let project = w.missions[MISSION_LIVE].mission.project_id.clone();
             inject_set_project_root(&mut w, project, "/repo".into()).unwrap();
-            inject_seed_design_file(&mut w, path.clone(), digest.clone(), true).unwrap();
+            inject_seed_design_file(&mut w, format!("/repo/{path}"), digest.clone(), true).unwrap();
             let lock = w.file_locks.values().next().cloned().unwrap();
             w.file_locks.insert(
                 "lock-ui".into(),
@@ -4643,6 +4635,7 @@ mod tests {
                     .is_some()
             );
             assert!(w.plan_w4.design_file("/repo-b", &path).is_none());
+            assert!(inject_seed_design_file(&mut w, path.clone(), digest.clone(), true).is_err());
         }
         let attach = shared
             .attach_design(v1::AttachDesignRequest {
@@ -4869,7 +4862,7 @@ mod tests {
         let shared = &backend.shared;
         inject_seed_import_source(
             &mut shared.world.lock(),
-            "folder".into(),
+            "dir".into(),
             "/src/plain-notes".into(),
             "fp-dir-1".into(),
             "Plain notes".into(),
@@ -4946,6 +4939,31 @@ mod tests {
             .unwrap()
     }
 
+    #[test]
+    fn import_kind_aliases_are_refused() {
+        let (backend, _controls) = ShadowBackend::atlas();
+        for alias in ["folder", "umcode", "t3", "claude", "codex_cli"] {
+            let seeded = inject_seed_import_source(
+                &mut backend.shared.world.lock(),
+                alias.into(),
+                "/snap/alias".into(),
+                "fp".into(),
+                String::new(),
+                Vec::new(),
+            );
+            assert!(
+                matches!(seeded, Err(ClientError::InvalidArgument(_))),
+                "{alias}"
+            );
+            let preview = preview_kind(&backend.shared, alias, "/snap/alias");
+            assert_eq!(
+                outcome(&preview),
+                (REJECTED, Some(v1::IssueCode::InvalidArgument as i32), 0),
+                "{alias}"
+            );
+        }
+    }
+
     fn import_items(shared: &Shared, manifest: &v1::Receipt) -> Vec<v1::ImportItem> {
         let id = ref_id(&manifest.result);
         shared
@@ -4975,8 +4993,8 @@ mod tests {
             )
             .unwrap();
         };
-        seed("umcode", "/snap/many", many);
-        let preview = preview_kind(shared, "t3", "/snap/many");
+        seed("t3_code", "/snap/many", many);
+        let preview = preview_kind(shared, "t3_code", "/snap/many");
         let items = import_items(shared, &preview);
         assert_eq!(items.len(), MAX_IMPORT_ITEMS + 1);
         let summary = items.last().unwrap();
@@ -4999,7 +5017,7 @@ mod tests {
 
         let one = vec![snapshot_entry("/snap/one#t", "hi")];
         seed("t3_code", "/snap/one", one.clone());
-        seed("claude", "/snap/one", one);
+        seed("claude_code", "/snap/one", one);
         let commit = |kind: &str| {
             let preview = preview_kind(shared, kind, "/snap/one");
             let stage = shared
@@ -5021,7 +5039,7 @@ mod tests {
         let t3 = commit("t3_code");
         let claude = commit("claude_code");
         assert_ne!(t3.result, claude.result);
-        let again = preview_kind(shared, "umcode", "/snap/one");
+        let again = preview_kind(shared, "t3_code", "/snap/one");
         assert_eq!(
             import_items(shared, &again)[0].disposition,
             Some(v1::ImportItemDisposition::Duplicate as i32)
@@ -5032,7 +5050,7 @@ mod tests {
                 "/snap/one",
                 vec![snapshot_entry("/snap/one#t", "hi")],
             );
-            preview_kind(shared, "codex_cli", "/snap/one")
+            preview_kind(shared, "codex", "/snap/one")
         };
         assert_eq!(
             import_items(shared, &codex)[0].disposition,
@@ -5127,7 +5145,7 @@ mod tests {
             serde_json::json!({"source_path": "/snap/wide#late", "skipped": true}).to_string(),
         );
         assert_eq!(
-            previewed_paths(shared, "claude", "/snap/wide", wide),
+            previewed_paths(shared, "claude_code", "/snap/wide", wide),
             vec![
                 "/snap/wide#w0",
                 "/snap/wide#w1",
@@ -5139,7 +5157,7 @@ mod tests {
         let long = format!("/snap/long#{}", "p".repeat(2_000));
         let paths = previewed_paths(
             shared,
-            "t3",
+            "t3_code",
             "/snap/long",
             vec![snapshot_entry(&long, "hi")],
         );

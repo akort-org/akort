@@ -133,6 +133,7 @@ impl World {
                     project_id: PROJECT.to_owned(),
                     root_id: "root".to_owned(),
                     title: "Pipelining".to_owned(),
+                    owner_epoch: 1,
                     pause_phase: Some(v1::PausePhase::Live as i32),
                     ..Default::default()
                 });

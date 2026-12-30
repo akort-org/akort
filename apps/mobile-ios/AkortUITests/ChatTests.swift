@@ -39,6 +39,85 @@ final class ChatTests: XCTestCase {
         XCTAssertNil(store.focusedThreadId)
     }
 
+    func testQueueingForAnUnknownMissionShowsAnErrorAndKeepsTheDraft() async throws {
+        let store = AkortMobileStore(client: ShadowAkortMobileClient(mode: .shadow))
+        await store.bootstrap()
+        store.isEnvironmentDisconnected = true
+        await store.queueMessageAsync(threadId: "thread-unknown", text: "Nobody owns this")
+        XCTAssertTrue(store.pendingOutbox.isEmpty)
+        XCTAssertNotNil(store.lastBridgeError)
+        XCTAssertEqual(store.composerDraft("thread-unknown").text, "Nobody owns this")
+    }
+
+    func testTwoTapsOnOneDraftQueueItOnce() async throws {
+        let store = AkortMobileStore(client: ShadowAkortMobileClient(mode: .shadow))
+        await store.bootstrap()
+        store.isEnvironmentDisconnected = true
+        let threadId = try XCTUnwrap(store.missions.first?.rootThreadId)
+        let shown = store.type("Only once", into: threadId)
+
+        let claim = try XCTUnwrap(store.claimDraft(shown.token))
+        XCTAssertEqual(store.composerDraft(threadId).text, "")
+        XCTAssertNil(store.claimDraft(shown.token))
+
+        let isTaken = await store.queueDraft(claim)
+        XCTAssertTrue(isTaken)
+        XCTAssertEqual(store.pendingOutbox.map(\.clientRequestId), [claim.requestId])
+        XCTAssertNil(store.claimDraft(shown.token), "a settled claim does not revive its token")
+        XCTAssertEqual(store.composerDraft(threadId).text, "")
+    }
+
+    func testADraftStaysWithTheHostItWasWrittenFor() async throws {
+        let store = AkortMobileStore(client: ShadowAkortMobileClient(mode: .shadow))
+        await store.bootstrap()
+        let shown = store.type("For the studio", into: "thread-unknown")
+        let claim = try XCTUnwrap(store.claimDraft(shown.token))
+
+        await store.selectHost(envId: "env-north")
+        let isTaken = await store.queueDraft(claim)
+        XCTAssertFalse(isTaken)
+        XCTAssertEqual(store.composerDraft("thread-unknown").text, "")
+
+        await store.selectHost(envId: "env-studio")
+        XCTAssertEqual(store.composerDraft("thread-unknown").text, "For the studio")
+    }
+
+    func testAStaleTokenIsRefusedAndLateTypingGoesToItsOwnHost() async throws {
+        let store = AkortMobileStore(client: ShadowAkortMobileClient(mode: .shadow))
+        await store.bootstrap()
+        let threadId = try XCTUnwrap(store.missions.first?.rootThreadId)
+        let studio = store.type("For the studio", into: threadId)
+
+        await store.selectHost(envId: "env-north")
+        XCTAssertNil(store.claimDraft(studio.token))
+        XCTAssertNotNil(store.lastBridgeError)
+        XCTAssertEqual(store.composerDraft(threadId).text, "")
+        store.updateDraft(studio.token, text: "Typed for the studio")
+        XCTAssertEqual(store.composerDraft(threadId).text, "")
+
+        await store.selectHost(envId: "env-studio")
+        XCTAssertEqual(store.composerDraft(threadId).text, "Typed for the studio")
+        XCTAssertNil(store.claimDraft(studio.token))
+    }
+
+    func testDraftsAreStoredInTheOrderOfTheTaps() async throws {
+        let store = AkortMobileStore(client: ShadowAkortMobileClient(mode: .shadow))
+        await store.bootstrap()
+        store.isEnvironmentDisconnected = true
+        let threadId = try XCTUnwrap(store.missions.first?.rootThreadId)
+        var deliveries: [Task<Bool, Never>] = []
+        for (thread, text) in [("thread-unknown", "refused"), (threadId, "first"), (threadId, "second"), (threadId, "third")] {
+            let claim = try XCTUnwrap(store.claimDraft(store.type(text, into: thread).token))
+            deliveries.append(store.startQueueing(claim))
+        }
+        var taken: [Bool] = []
+        for delivery in deliveries {
+            taken.append(await delivery.value)
+        }
+        XCTAssertEqual(taken, [false, true, true, true])
+        XCTAssertEqual(store.pendingOutbox.map(\.body), ["first", "second", "third"])
+    }
+
     func testInertRichMediaBlocksHostileMarkupWhilePreservingRealTranscriptProse() {
         let mixedMarkdown = """
         # Release Check

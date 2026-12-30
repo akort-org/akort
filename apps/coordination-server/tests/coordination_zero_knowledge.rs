@@ -337,6 +337,31 @@ async fn server_observes_no_plaintext_marker_anywhere() {
     }
     assert_eq!(scene.sink().deliveries().len(), 2);
 
+    // Revocations: served back verbatim; an extra field is refused without echoing it.
+    let ns = namespace(&sender);
+    let enroll = enroll_json(&sender, &sender, "bm9uY2UtMQ", ts);
+    let (status, text) = call(
+        scene.srv.post(format!("/v2/ns/{ns}/signers")),
+        Some(&enroll),
+    )
+    .await;
+    assert_eq!(status, 200, "{text}");
+    seen.record("revocation_enroll", text);
+    let revocations = format!("/v2/ns/{ns}/revocations");
+    let good = revocation_v2_json(&sender, &ns, "dev-1", "bm9uY2UtMg");
+    let mut bad = revocation_v2_json(&sender, &ns, "dev-1", "bm9uY2UtMw");
+    bad["reason"] = json!(MARKERS[1]);
+    for (body, expected) in [(&good, 202), (&bad, 400)] {
+        let (status, text) = call(scene.srv.post(revocations.as_str()), Some(body)).await;
+        assert_eq!(status, expected, "{text}");
+        seen.record("revocation_post", text);
+    }
+    let (status, text) = call(scene.srv.get(revocations.as_str()), None).await;
+    assert_eq!(status, 200, "{text}");
+    let listed: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(listed, json!({ "revocations": [good] }));
+    seen.record("revocation_list", text);
+
     // Operator surfaces, after all traffic.
     let (status, text) = call(scene.srv.get("/metrics"), None).await;
     assert_eq!(status, 200);
@@ -534,27 +559,6 @@ fn namespace(env: &SigningKey) -> String {
     crypto::namespace_of(env.verifying_key().as_bytes())
 }
 
-fn enroll_json(env: &SigningKey, ns: &str, operator: &SigningKey, nonce: &str) -> Value {
-    enroll_json_at(env, ns, operator, nonce, TEST_START_MS)
-}
-
-fn enroll_json_at(
-    env: &SigningKey,
-    ns: &str,
-    operator: &SigningKey,
-    nonce: &str,
-    issued_at_ms: u64,
-) -> Value {
-    let operator_pub = pub_b64(operator);
-    json!({
-        "env_pub_b64": pub_b64(env),
-        "operator_pub_b64": operator_pub,
-        "issued_at_ms": issued_at_ms,
-        "nonce_b64": nonce,
-        "sig_b64": sign(env, &crypto::enroll_message_v2(ns, &operator_pub, issued_at_ms, nonce)),
-    })
-}
-
 /// A validly signed enrollment outside the freshness window (zero, ancient, far future) is
 /// rejected before any namespace exists, so the daemon keeps getting 403 and re-enrolls.
 #[actix_web::test]
@@ -574,7 +578,7 @@ async fn v2_enrollment_outside_the_freshness_window_creates_nothing() {
         TEST_START_MS + 30_000 + 1,
         TEST_START_MS + 5 * 60 * 1000,
     ] {
-        let body = enroll_json_at(&origin, &ns, &operator, "bm9uY2UtMQ", issued_at_ms);
+        let body = enroll_json(&origin, &operator, "bm9uY2UtMQ", issued_at_ms);
         let (status, text) = call(srv.post(enroll_path.as_str()), Some(&body)).await;
         assert_eq!(
             (status, text.as_str()),
@@ -584,13 +588,7 @@ async fn v2_enrollment_outside_the_freshness_window_creates_nothing() {
         assert_eq!(call(srv.get(list_path.as_str()), None).await, forbidden);
     }
 
-    let skewed = enroll_json_at(
-        &origin,
-        &ns,
-        &operator,
-        "bm9uY2UtMw",
-        TEST_START_MS + 30_000,
-    );
+    let skewed = enroll_json(&origin, &operator, "bm9uY2UtMw", TEST_START_MS + 30_000);
     assert_eq!(
         call(srv.post(enroll_path.as_str()), Some(&skewed)).await.0,
         200,
@@ -608,7 +606,7 @@ async fn v2_seventeenth_live_namespace_from_one_source_is_a_namespace_quota() {
     for i in 0..16u8 {
         let origin = signing_key(50 + i);
         let ns = namespace(&origin);
-        let enroll = enroll_json(&origin, &ns, &operator, "bm9uY2UtMQ");
+        let enroll = enroll_json(&origin, &operator, "bm9uY2UtMQ", TEST_START_MS);
         let (status, text) = call(srv.post(format!("/v2/ns/{ns}/signers")), Some(&enroll)).await;
         assert_eq!(status, 200, "{i}: {text}");
         let revocation = revocation_v2_json(&operator, &ns, "dev-1", "bm9uY2UtMg");
@@ -625,7 +623,7 @@ async fn v2_seventeenth_live_namespace_from_one_source_is_a_namespace_quota() {
     // Enrolling is free: only a namespace's first live envelope is charged to its source.
     let origin = signing_key(70);
     let ns = namespace(&origin);
-    let enroll = enroll_json(&origin, &ns, &operator, "bm9uY2UtMQ");
+    let enroll = enroll_json(&origin, &operator, "bm9uY2UtMQ", TEST_START_MS);
     let (status, text) = call(srv.post(format!("/v2/ns/{ns}/signers")), Some(&enroll)).await;
     assert_eq!(status, 200, "{text}");
     let revocation = revocation_v2_json(&operator, &ns, "dev-1", "bm9uY2UtMg");
@@ -651,14 +649,14 @@ async fn v2_abandoned_enrollments_do_not_consume_the_namespace_quota() {
     for i in 0..17u8 {
         let origin = signing_key(80 + i);
         let ns = namespace(&origin);
-        let enroll = enroll_json(&origin, &ns, &operator, "bm9uY2UtMQ");
+        let enroll = enroll_json(&origin, &operator, "bm9uY2UtMQ", TEST_START_MS);
         let (status, text) = call(srv.post(format!("/v2/ns/{ns}/signers")), Some(&enroll)).await;
         assert_eq!(status, 200, "{i}: {text}");
         scene.h.clock.advance(4_000);
     }
     let origin = signing_key(99);
     let ns = namespace(&origin);
-    let enroll = enroll_json(&origin, &ns, &operator, "bm9uY2UtMQ");
+    let enroll = enroll_json(&origin, &operator, "bm9uY2UtMQ", TEST_START_MS);
     assert_eq!(
         call(srv.post(format!("/v2/ns/{ns}/signers")), Some(&enroll))
             .await
@@ -675,19 +673,11 @@ async fn v2_abandoned_enrollments_do_not_consume_the_namespace_quota() {
 }
 
 fn revocation_v2_json(operator: &SigningKey, ns: &str, device_id: &str, nonce: &str) -> Value {
-    let message = crypto::revocation_message_v2(ns, ENV, device_id, TEST_START_MS, nonce);
-    json!({
-        "environment_id": ENV,
-        "device_id": device_id,
-        "operator_pub_b64": pub_b64(operator),
-        "issued_at_ms": TEST_START_MS,
-        "nonce_b64": nonce,
-        "signature_b64": sign(operator, &message),
-    })
+    revocation_json(operator, ns, ENV, device_id, TEST_START_MS, nonce)
 }
 
 /// The attacker controls its own namespace and uses the victim's `environment_id`; nothing it
-/// does reaches the victim's namespace, and legacy v1 neither sees nor feeds v2.
+/// does reaches the victim's namespace.
 #[actix_web::test]
 async fn v2_namespaces_isolate_an_attacker_using_the_same_environment_id() {
     let scene = Scene::start(Config::default());
@@ -699,12 +689,12 @@ async fn v2_namespaces_isolate_an_attacker_using_the_same_environment_id() {
 
     let enroll = post(
         format!("/v2/ns/{ns}/signers"),
-        enroll_json(&origin, &ns, &operator, "bm9uY2UtMQ"),
+        enroll_json(&origin, &operator, "bm9uY2UtMQ", TEST_START_MS),
     );
     assert_eq!(enroll.await, (200, r#"{"enrolled":true}"#.to_owned()));
     let squat = post(
         format!("/v2/ns/{ns}/signers"),
-        enroll_json(&attacker, &ns, &attacker, "bm9uY2UtMg"),
+        enroll_json(&attacker, &attacker, "bm9uY2UtMg", TEST_START_MS),
     );
     assert_eq!(
         squat.await,
@@ -712,7 +702,7 @@ async fn v2_namespaces_isolate_an_attacker_using_the_same_environment_id() {
     );
     let own = post(
         format!("/v2/ns/{ns_x}/signers"),
-        enroll_json(&attacker, &ns_x, &attacker, "bm9uY2UtMw"),
+        enroll_json(&attacker, &attacker, "bm9uY2UtMw", TEST_START_MS),
     );
     assert_eq!(own.await.0, 200);
 
@@ -742,11 +732,6 @@ async fn v2_namespaces_isolate_an_attacker_using_the_same_environment_id() {
             .0,
         202
     );
-    let legacy = revocation_json(&attacker, ENV, "dev-victim", TEST_START_MS, "bm9uY2UtNw");
-    assert_eq!(
-        post("/v1/revocations".to_owned(), legacy.clone()).await.0,
-        202
-    );
 
     let list = |path: String| async move {
         let (status, text) = call(srv.get(path.as_str()), None).await;
@@ -760,10 +745,6 @@ async fn v2_namespaces_isolate_an_attacker_using_the_same_environment_id() {
     let attacker_view = list(format!("/v2/ns/{ns_x}/revocations")).await;
     assert_eq!(attacker_view.as_array().unwrap().len(), 1);
     assert_ne!(attacker_view[0], genuine);
-    assert_eq!(
-        list(format!("/v1/revocations/{ENV}")).await,
-        json!([legacy])
-    );
 
     let unknown = namespace(&signing_key(23));
     let (status, text) = call(srv.get(format!("/v2/ns/{unknown}/revocations")), None).await;

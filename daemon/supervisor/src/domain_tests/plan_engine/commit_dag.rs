@@ -29,6 +29,7 @@ async fn seed_clean_mission(daemon: &AkortDaemon, mission_id: &str) {
                 r#ref: Some(tx.make_ref("missions", &mid, 1)),
                 project_id: format!("proj-{mid}"),
                 pause_phase: Some(v1::PausePhase::Live as i32),
+                owner_epoch: 1,
                 ..Default::default()
             });
             Ok(())
@@ -43,7 +44,7 @@ async fn atomic_commit_handoff_and_durable_outcome_replay_across_reopen() {
     let dir = std::env::temp_dir().join(format!("akort-commit-dag-{}", uuid::Uuid::now_v7()));
     std::fs::create_dir_all(&dir).expect("temp dir");
     let open = || {
-        AkortDaemon::open(
+        crate::domain_tests::open(
             DaemonConfig::new(&dir).with_clock(Arc::new(ManualClock::new(at(10, 50)))),
         )
         .expect("open")
@@ -195,7 +196,7 @@ async fn edge_policies_are_written_only_by_an_accepted_commit() {
     let dir = std::env::temp_dir().join(format!("akort-dag-policy-{}", uuid::Uuid::now_v7()));
     std::fs::create_dir_all(&dir).expect("temp dir");
     let open = || {
-        AkortDaemon::open(
+        crate::domain_tests::open(
             DaemonConfig::new(&dir).with_clock(Arc::new(ManualClock::new(at(10, 50)))),
         )
         .expect("open")

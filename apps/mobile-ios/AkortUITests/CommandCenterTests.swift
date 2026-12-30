@@ -9,9 +9,9 @@ final class CommandCenterTests: XCTestCase {
 
         XCTAssertEqual(store.missions.map(\.project), ["Atlas", "Beacon", "Cedar"])
         let threadId = try XCTUnwrap(store.missions.first?.rootThreadId)
-        store.draftsByThread[threadId] = "Keep 2s refresh on LAN"
+        store.type("Keep 2s refresh on LAN", into: threadId)
 
-        XCTAssertEqual(store.draftsByThread[threadId], "Keep 2s refresh on LAN")
+        XCTAssertEqual(store.composerDraft(threadId).text, "Keep 2s refresh on LAN")
         XCTAssertGreaterThanOrEqual(AkortMetrics.minHitTarget, 44)
         XCTAssertEqual(AkortMetrics.topBarHeight, 88)
         XCTAssertEqual(AkortMetrics.tabBarHeight, 83)
@@ -71,7 +71,7 @@ final class CommandCenterTests: XCTestCase {
         let beforeCount = store.messagesByThread[threadId]?.count ?? 0
 
         store.isEnvironmentDisconnected = true
-        store.queueMessage(threadId: threadId, text: "Run offline check when back")
+        await store.queueMessageAsync(threadId: threadId, text: "Run offline check when back")
 
         XCTAssertEqual(store.messagesByThread[threadId]?.count, beforeCount)
         XCTAssertEqual(store.pendingOutbox.count, 1)

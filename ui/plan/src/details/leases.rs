@@ -159,7 +159,7 @@ fn lease_row(
         lease,
         shown,
         holder: holder_name(session, &lease.holder_id),
-        releasing: lease.revoking || lease.state == Some(v1::LeaseState::Revoking as i32),
+        releasing: lease.state == Some(v1::LeaseState::Revoking as i32),
     };
     let status = if row.releasing {
         badge("Releasing", components::Tone::Warn, bump)

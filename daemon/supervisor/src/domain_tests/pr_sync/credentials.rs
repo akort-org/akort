@@ -78,7 +78,7 @@ fn github(secret: SecretRef) -> BTreeMap<String, SecretRef> {
 #[tokio::test]
 async fn without_a_vault_nothing_provisions_and_status_says_so() {
     let scratch = Scratch::new("no-vault");
-    let daemon = AkortDaemon::open(DaemonConfig::new(scratch.0.join("state"))).unwrap();
+    let daemon = crate::domain_tests::open(DaemonConfig::new(scratch.0.join("state"))).unwrap();
     daemon
         .mesh()
         .replace_credentials(Arc::new(LeaseStore::new(None)));
@@ -111,7 +111,7 @@ async fn a_failed_put_leaves_the_prior_record_untouched() {
                 .await
                 .unwrap();
         }
-        let daemon = AkortDaemon::open(
+        let daemon = crate::domain_tests::open(
             DaemonConfig::new(scratch.0.join("state")).with_credentials(CredentialConfig {
                 vault: Some(vault.clone()),
                 ..Default::default()
@@ -148,12 +148,12 @@ async fn a_failed_vault_read_never_echoes_the_backend_detail() {
 
     let scratch = Scratch::new("get-fails");
     let vault = Arc::new(GetFails(MemoryVault::new()));
-    let daemon = AkortDaemon::open(DaemonConfig::new(scratch.0.join("state")).with_credentials(
-        CredentialConfig {
+    let daemon = crate::domain_tests::open(
+        DaemonConfig::new(scratch.0.join("state")).with_credentials(CredentialConfig {
             vault: Some(vault.clone()),
             ..Default::default()
-        },
-    ))
+        }),
+    )
     .unwrap();
 
     for status in [
@@ -184,12 +184,12 @@ async fn a_failed_vault_read_never_echoes_the_backend_detail() {
 async fn provisioning_writes_one_versioned_record() {
     let scratch = Scratch::new("one-record");
     let vault = Arc::new(MemoryVault::new());
-    let daemon = AkortDaemon::open(DaemonConfig::new(scratch.0.join("state")).with_credentials(
-        CredentialConfig {
+    let daemon = crate::domain_tests::open(
+        DaemonConfig::new(scratch.0.join("state")).with_credentials(CredentialConfig {
             vault: Some(vault.clone()),
             ..Default::default()
-        },
-    ))
+        }),
+    )
     .unwrap();
     let path = scratch.token_file(&format!("{TOKEN}\n"));
     github::provision_token(&daemon, &SecretRef::File(path.clone()))

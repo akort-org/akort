@@ -170,13 +170,6 @@ fn linked_through(
             return false;
         }
     }
-    for ms in state.tables.tree_milestones.values() {
-        if matches_ref(&ms.evidence_ref)
-            && !record(canonical_agent_mission(state, &ms.root_agent_id))
-        {
-            return false;
-        }
-    }
     for item in items {
         let body_linked = match item.body.as_ref() {
             Some(v1::transcript_item::Body::Text(text)) => matches_ref(&text.continuation_ref),

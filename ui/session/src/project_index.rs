@@ -352,29 +352,16 @@ impl ProjectThreads {
     }
 }
 
-/// Where the project list came from. Holding the lists keeps their addresses from being reused.
-enum ProjectSource {
-    Store(Arc<BTreeMap<String, v1::Project>>),
-    /// Before the store has the list, from every place that may know a project.
-    Merged(Vec<v1::Project>),
-}
-
+/// Holding the project list keeps its address from being reused.
 struct Memo {
-    source: ProjectSource,
+    projects: Arc<BTreeMap<String, v1::Project>>,
     index: Arc<ProjectIndex>,
 }
 
 impl Memo {
     fn is_current(&self, session: &DesktopSession) -> bool {
-        let same_projects = match &self.source {
-            ProjectSource::Store(projects) => {
-                session.projects_hydrated && Arc::ptr_eq(projects, &session.snapshot.projects)
-            }
-            ProjectSource::Merged(projects) => {
-                !session.projects_hydrated && *projects == session.all_projects()
-            }
-        };
-        same_projects && Arc::ptr_eq(&self.index.missions, &session.snapshot.missions)
+        Arc::ptr_eq(&self.projects, &session.snapshot.projects)
+            && Arc::ptr_eq(&self.index.missions, &session.snapshot.missions)
     }
 }
 
@@ -390,13 +377,8 @@ pub fn project_index(session: &DesktopSession) -> Arc<ProjectIndex> {
             return Arc::clone(&memo.index);
         }
         let index = Arc::new(ProjectIndex::build(session));
-        let source = if session.projects_hydrated {
-            ProjectSource::Store(Arc::clone(&session.snapshot.projects))
-        } else {
-            ProjectSource::Merged(session.all_projects())
-        };
         *latest = Some(Memo {
-            source,
+            projects: Arc::clone(&session.snapshot.projects),
             index: Arc::clone(&index),
         });
         index

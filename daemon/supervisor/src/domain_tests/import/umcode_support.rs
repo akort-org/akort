@@ -59,7 +59,7 @@ impl Imported {
 }
 
 fn open(state: &TempDir) -> Arc<AkortDaemon> {
-    AkortDaemon::open(DaemonConfig::new(&state.0).with_clock(clock())).expect("open daemon")
+    crate::domain_tests::open(DaemonConfig::new(&state.0).with_clock(clock())).expect("open daemon")
 }
 
 fn put_route(tx: &mut Tx) {

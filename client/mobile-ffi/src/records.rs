@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use akort_client::{
-    BackendMode, ClientError, ConnectionState, MAX_ATTACHMENT_METADATA_BYTES,
+    AkortStore, BackendMode, ClientError, ConnectionState, MAX_ATTACHMENT_METADATA_BYTES,
     MAX_ATTACHMENTS_PER_ITEM, MAX_TRANSCRIPT_ATTACHMENTS_BYTES, PairingFailure, StoreSnapshot, v1,
 };
 use serde::{Deserialize, Serialize};
@@ -446,6 +446,10 @@ pub struct MobileOutboxEntry {
     pub created_at_ms: i64,
     pub environment_id: String,
     pub device_id: String,
+    /// Why the host refused the message; it is never sent again and waits for the user to discard it.
+    pub refused_code: Option<String>,
+    /// Why the last attempt did not settle the message; the next flush tries again.
+    pub send_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
@@ -520,6 +524,8 @@ pub struct MobileSnapshot {
     pub fallback_policies: Vec<MobileFallbackPolicy>,
     pub environments: Vec<MobileEnvironmentRow>,
     pub outbox: Vec<MobileOutboxEntry>,
+    /// Why the outbox as a whole, or a request in it that is not a draft, could not be settled.
+    pub outbox_error: Option<String>,
     pub account_sources: Vec<MobileAccountSourceRow>,
     pub model_approval_policies: Vec<MobileModelApprovalPolicy>,
     pub design_gates: Vec<MobileDesignGate>,
@@ -557,29 +563,27 @@ fn error_class_name(raw: Option<i32>) -> String {
         .map_or_else(|| "UNKNOWN".to_owned(), |c| format!("{c:?}"))
 }
 
-pub(crate) fn project_receipt(receipt: &v1::Receipt) -> MobileReceipt {
-    let phase = receipt
-        .phase
-        .and_then(|p| v1::ReceiptPhase::try_from(p).ok())
-        .map_or(MobileReceiptPhase::Failed, |p| match p {
-            v1::ReceiptPhase::Accepted => MobileReceiptPhase::Accepted,
-            v1::ReceiptPhase::Completed => MobileReceiptPhase::Completed,
-            v1::ReceiptPhase::Rejected => MobileReceiptPhase::Rejected,
-            v1::ReceiptPhase::Failed => MobileReceiptPhase::Failed,
-        });
+/// An error, never an outcome, when the receipt does not say what became of the request.
+pub(crate) fn project_receipt(receipt: &v1::Receipt) -> Result<MobileReceipt, MobileError> {
+    let phase = match AkortStore::receipt_phase(receipt)? {
+        v1::ReceiptPhase::Accepted => MobileReceiptPhase::Accepted,
+        v1::ReceiptPhase::Completed => MobileReceiptPhase::Completed,
+        v1::ReceiptPhase::Rejected => MobileReceiptPhase::Rejected,
+        v1::ReceiptPhase::Failed => MobileReceiptPhase::Failed,
+    };
     let issue_code = receipt
         .issue
         .as_ref()
         .and_then(|i| i.code)
         .and_then(|c| v1::IssueCode::try_from(c).ok())
         .map(|c| format!("{c:?}"));
-    MobileReceipt {
+    Ok(MobileReceipt {
         client_request_id: receipt.client_request_id.clone(),
         phase,
         revision: receipt.revision,
         result_id: receipt.result.as_ref().map(|r| r.id.clone()),
         issue_code,
-    }
+    })
 }
 
 pub(crate) fn project_recovery_outcome(
@@ -744,11 +748,38 @@ pub(crate) fn project_owner_request(
     }
 }
 
+pub(crate) fn project_mission(m: &v1::Mission) -> MobileMission {
+    let counts = m.counts.unwrap_or_default();
+    let pause_phase = m
+        .pause_phase
+        .and_then(|p| v1::PausePhase::try_from(p).ok())
+        .map_or_else(|| "Live".to_owned(), |p| format!("{p:?}"));
+    MobileMission {
+        id: ref_id(&m.r#ref),
+        revision: ref_rev(&m.r#ref),
+        project_id: m.project_id.clone(),
+        root_id: m.root_id.clone(),
+        title: m.title.clone(),
+        pause_phase,
+        running_count: counts.running,
+        waiting_count: counts.waiting,
+        needs_you_count: counts.needs_you,
+        queued_count: counts.queued,
+        done_count: counts.done,
+        failed_count: counts.failed,
+        stopped_count: counts.stopped,
+        request_count: m.request_count,
+        stale_since_ms: ts_ms(m.stale_since),
+        archived: m.archived,
+    }
+}
+
 pub(crate) fn project_snapshot(
     snap: &StoreSnapshot,
     is_offline: bool,
     max_rows: usize,
     outbox: Vec<MobileOutboxEntry>,
+    outbox_error: Option<String>,
     local: &LocalProjection,
 ) -> MobileSnapshot {
     let limit = max_rows.max(1);
@@ -760,29 +791,7 @@ pub(crate) fn project_snapshot(
             truncated = true;
             break;
         }
-        let counts = m.counts.unwrap_or_default();
-        let pause_phase = m
-            .pause_phase
-            .and_then(|p| v1::PausePhase::try_from(p).ok())
-            .map_or_else(|| "Live".to_owned(), |p| format!("{p:?}"));
-        missions.push(MobileMission {
-            id: ref_id(&m.r#ref),
-            revision: ref_rev(&m.r#ref),
-            project_id: m.project_id.clone(),
-            root_id: m.root_id.clone(),
-            title: m.title.clone(),
-            pause_phase,
-            running_count: counts.running,
-            waiting_count: counts.waiting,
-            needs_you_count: counts.needs_you,
-            queued_count: counts.queued,
-            done_count: counts.done,
-            failed_count: counts.failed,
-            stopped_count: counts.stopped,
-            request_count: m.request_count,
-            stale_since_ms: ts_ms(m.stale_since),
-            archived: m.archived,
-        });
+        missions.push(project_mission(m));
     }
 
     let mut agent_plan_nodes: BTreeMap<&str, String> = BTreeMap::new();
@@ -1021,6 +1030,7 @@ pub(crate) fn project_snapshot(
         fallback_policies,
         environments,
         outbox: outbox_bounded,
+        outbox_error,
         account_sources: wave4.account_sources,
         model_approval_policies: wave4.model_approval_policies,
         design_gates: wave4.design_gates,
@@ -1048,6 +1058,7 @@ pub fn project_store_snapshot(
         is_offline,
         max_rows,
         Vec::new(),
+        None,
         &LocalProjection::default(),
     )
 }

@@ -14,7 +14,7 @@ async fn duplicate_projects_and_mcp_reuse_under_skip_and_disambiguate_under_keep
     let missing_root = workspaces.0.join("missing").to_string_lossy().into_owned();
     let root = seed_t3_dir(&source.0, &repo_root, &plain_root, &missing_root);
 
-    let daemon = AkortDaemon::open(DaemonConfig::new(&state.0)).expect("open");
+    let daemon = crate::domain_tests::open(DaemonConfig::new(&state.0)).expect("open");
     // Pre-create an Akort project bound to repo_root and an existing MCP server `linear`.
     let existing_project_id = {
         let repo_root_c = repo_root.clone();
@@ -216,7 +216,7 @@ async fn remote_harness_commit_leaves_routes_unpinned_and_preserves_existing_pre
     let missing_root = workspaces.0.join("missing").to_string_lossy().into_owned();
     let root = seed_t3_dir(&source.0, &repo_root, &plain_root, &missing_root);
 
-    let daemon = AkortDaemon::open(DaemonConfig::new(&state.0)).expect("open");
+    let daemon = crate::domain_tests::open(DaemonConfig::new(&state.0)).expect("open");
     let existing_prefs = "{\"import_id\":\"import-earlier\",\"default_model\":\"keep-me\"}";
     daemon
         .host(move |tx| {

@@ -14,7 +14,7 @@ async fn remove_import_gate_blocks_on_local_work_without_mutating() {
     let missing_root = workspaces.0.join("missing").to_string_lossy().into_owned();
     let root = seed_t3_dir(&source.0, &repo_root, &plain_root, &missing_root);
 
-    let daemon = AkortDaemon::open(DaemonConfig::new(&state.0)).expect("open");
+    let daemon = crate::domain_tests::open(DaemonConfig::new(&state.0)).expect("open");
     let id = daemon
         .submit(
             &owner(),

@@ -911,7 +911,7 @@ async fn another_actors_import_is_indistinguishable_from_a_missing_one() {
 }
 
 #[tokio::test]
-async fn create_project_refuses_the_import_only_repo_binding_kind() {
+async fn upsert_project_refuses_the_import_only_repo_binding_kind() {
     let (_dir, daemon) = seeded("import-forge-create");
     let forged = TestDir::new("import-forge-create-src");
     let path = repo(&forged);
@@ -919,17 +919,19 @@ async fn create_project_refuses_the_import_only_repo_binding_kind() {
     let receipt = daemon
         .submit(
             &owner(),
-            v1::CreateProjectRequest {
+            v1::UpsertProjectRequest {
                 meta: meta_as(&owner(), 0),
+                name: "forged".into(),
                 workspace_ref: Some(v1::Ref {
                     kind: "repo_binding".into(),
                     id: path.clone(),
                     ..Default::default()
                 }),
+                settings: None,
             },
         )
         .await
-        .expect("create project transport");
+        .expect("upsert project transport");
     assert_rejected(&receipt, IssueCode::InvalidArgument);
     assert_eq!(project_count(&daemon), projects);
     assert!(projects_at(&daemon, &path).is_empty());
@@ -3312,16 +3314,20 @@ async fn import_t3_snapshot(has_turns_table: bool) {
 }
 
 #[tokio::test]
-async fn t3_code_aliases_and_a_direct_db_path_resolve_to_the_same_flavor() {
+async fn t3_code_reads_a_root_or_a_direct_db_path_and_refuses_kind_aliases() {
     let (_dir, daemon) = seeded("import-t3-alias");
     let source = TestDir::new("import-t3-alias-src");
     let root = t3_snapshot(source.path(), false);
-    for alias in ["umcode", "t3"] {
-        let id = import_id(&preview_as(&daemon, &owner(), alias, &root).await);
-        let manifest = manifest_of(&daemon, &id).await;
-        assert_eq!(manifest.source_ref.expect("source").kind, "t3_code");
-        assert_accepted(&stage(&daemon, &id).await);
+    for alias in ["umcode", "t3", "folder"] {
+        assert_rejected(
+            &preview_as(&daemon, &owner(), alias, &root).await,
+            IssueCode::InvalidArgument,
+        );
     }
+    let id = import_id(&preview_as(&daemon, &owner(), "t3_code", &root).await);
+    let manifest = manifest_of(&daemon, &id).await;
+    assert_eq!(manifest.source_ref.expect("source").kind, "t3_code");
+    assert_accepted(&stage(&daemon, &id).await);
     let db = under(&root, "statev2.sqlite");
     let id = import_id(&preview_as(&daemon, &owner(), "t3_code", &db).await);
     let items = dispositions(&daemon, &id);
@@ -3630,7 +3636,11 @@ async fn claude_code_snapshot_dir_and_single_file_import_inert_scrubbed_transcri
     assert_eq!(tree_state(source.path()), before);
 
     let single = under(&p1, "a.jsonl");
-    let single_id = import_id(&preview_as(&daemon, &owner(), "claude", &single).await);
+    assert_rejected(
+        &preview_as(&daemon, &owner(), "claude", &single).await,
+        IssueCode::InvalidArgument,
+    );
+    let single_id = import_id(&preview_as(&daemon, &owner(), "claude_code", &single).await);
     let manifest = manifest_of(&daemon, &single_id).await;
     assert_eq!(manifest.source_ref.expect("source").kind, "claude_code");
     assert_eq!(
@@ -3847,28 +3857,21 @@ async fn codex_snapshot_dir_and_single_rollout_import_every_format_and_skip_exec
     assert!(prefs.contains("\"default_model\":\"o3\""), "{prefs}");
     assert_eq!(tree_state(source.path()), before);
 
-    // A turn_context-only rollout with zero messages is refused; aliases resolve to `codex`.
+    // A turn_context-only rollout with zero messages is refused, and so is a kind alias.
     let empty_single = under(&day, "rollout-d.jsonl");
     assert_rejected(
-        &preview_as(&daemon, &owner(), "codex_cli", &empty_single).await,
+        &preview_as(&daemon, &owner(), "codex", &empty_single).await,
         IssueCode::InvalidArgument,
     );
     let valid_single = under(&day, "rollout-b.jsonl");
-    for alias in ["codex_cli", "codex"] {
-        let single_id = import_id(&preview_as(&daemon, &owner(), alias, &valid_single).await);
-        assert_eq!(
-            manifest_of(&daemon, &single_id)
-                .await
-                .source_ref
-                .expect("source")
-                .kind,
-            "codex"
-        );
-        assert!(
-            dispositions(&daemon, &single_id).contains_key("thread:rollout-b.jsonl"),
-            "{alias} single rollout preview"
-        );
-    }
+    assert_rejected(
+        &preview_as(&daemon, &owner(), "codex_cli", &valid_single).await,
+        IssueCode::InvalidArgument,
+    );
+    let single_id = import_id(&preview_as(&daemon, &owner(), "codex", &valid_single).await);
+    let manifest = manifest_of(&daemon, &single_id).await;
+    assert_eq!(manifest.source_ref.expect("source").kind, "codex");
+    assert!(dispositions(&daemon, &single_id).contains_key("thread:rollout-b.jsonl"));
     shutdown(daemon);
 }
 
@@ -3938,8 +3941,8 @@ async fn credential_files_and_secrets_dirs_are_never_opened_or_imported() {
         ("claude_code", source.path().join("auth.json")),
         ("t3_code", source.path().join(".credentials.json")),
         ("codex", source.path().join("private.key")),
-        ("claude", source.path().join("cert.pem")),
-        ("t3", source.path().join(".env")),
+        ("claude_code", source.path().join("cert.pem")),
+        ("t3_code", source.path().join(".env")),
     ] {
         assert_rejected(
             &preview_as(&daemon, &owner(), kind, &canonical(&path)).await,

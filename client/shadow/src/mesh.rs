@@ -857,9 +857,9 @@ struct MetaProbe {
 }
 
 /// The daemon's `mesh::forward` allowlist; Owner-only, wave/scope and tab-binding commands stay local.
-const FORWARDABLE_METHODS: [&str; 38] = [
+const FORWARDABLE_METHODS: [&str; 37] = [
     "/akort.v1.MissionService/StageBatch",
-    "/akort.v1.MissionService/CreateProject",
+    "/akort.v1.ProjectService/UpsertProject",
     "/akort.v1.MissionService/PreviewImport",
     "/akort.v1.MissionService/StageImport",
     "/akort.v1.MissionService/CommitImport",
@@ -871,7 +871,6 @@ const FORWARDABLE_METHODS: [&str; 38] = [
     "/akort.v1.MissionService/RegenerateMissionTitle",
     "/akort.v1.MissionService/ClearContext",
     "/akort.v1.MissionService/Send",
-    "/akort.v1.MissionService/Queue",
     "/akort.v1.MissionService/EditQueue",
     "/akort.v1.MissionService/Steer",
     "/akort.v1.MissionService/AnswerRequest",
@@ -1498,7 +1497,7 @@ mod tests {
             );
             allowed += usize::from(daemon.is_some());
         }
-        assert_eq!((rpcs.len(), allowed), (116, 38));
+        assert_eq!((rpcs.len(), allowed), (111, 37));
         assert!(
             FORWARDABLE_METHODS
                 .iter()
@@ -1689,8 +1688,13 @@ mod tests {
         let digest = "d".repeat(64);
         {
             let mut w = client.shared.world.lock();
-            crate::wave4_plan::inject_seed_design_file(&mut w, path.clone(), digest.clone(), true)
-                .unwrap();
+            crate::wave4_plan::inject_seed_design_file(
+                &mut w,
+                format!("/repo/{path}"),
+                digest.clone(),
+                true,
+            )
+            .unwrap();
             crate::wave4_plan::inject_seed_import_source(
                 &mut w,
                 "repo".into(),

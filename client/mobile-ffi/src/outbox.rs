@@ -1,6 +1,5 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -13,7 +12,15 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::records::{MobileError, MobileOutboxEntry};
+use crate::keyed_file::KeyedFile;
+use crate::records::{
+    MobileError, MobileOutboxEntry, MobileReceipt, MobileReceiptPhase, project_receipt,
+};
+
+/// Settled request ids whose first use is remembered; an older one that returns is refused, not answered.
+const MAX_SETTLED_IDENTITIES: usize = 1024;
+/// Threads whose mission is remembered for a start without a connection; the longest unchanged go first.
+const MAX_THREAD_MISSIONS: usize = 2048;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct StoredCursor {
@@ -31,6 +38,13 @@ struct StoredIntent {
     owner_epoch: u64,
 }
 
+/// Where a queued draft stands; a refused one is never sent again and waits for the user to discard it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum OutboxState {
+    Queued,
+    Refused { issue_code: String },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct StoredOutboxEntry {
     pub client_request_id: String,
@@ -41,10 +55,11 @@ pub(crate) struct StoredOutboxEntry {
     pub device_id: String,
     pub expected_revision: u64,
     pub owner_epoch: u64,
+    pub state: OutboxState,
 }
 
 impl StoredOutboxEntry {
-    pub(crate) fn to_public(&self) -> MobileOutboxEntry {
+    pub(crate) fn to_public(&self, send_error: Option<String>) -> MobileOutboxEntry {
         MobileOutboxEntry {
             client_request_id: self.client_request_id.clone(),
             thread_id: self.thread_id.clone(),
@@ -52,21 +67,83 @@ impl StoredOutboxEntry {
             created_at_ms: self.created_at_ms,
             environment_id: self.environment_id.clone(),
             device_id: self.device_id.clone(),
+            refused_code: match &self.state {
+                OutboxState::Queued => None,
+                OutboxState::Refused { issue_code } => Some(issue_code.clone()),
+            },
+            send_error,
         }
     }
+}
+
+/// The mission of a thread and its owner, as the host last showed them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct StoredThreadMission {
+    pub thread_id: String,
+    pub mission_id: String,
+    pub owner_epoch: u64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct ScopedBlob {
     cursors: BTreeMap<String, StoredCursor>,
     intents: BTreeMap<String, StoredIntent>,
+    identities: BTreeMap<String, String>,
     offline_queue: Vec<StoredOutboxEntry>,
+    thread_missions: Vec<StoredThreadMission>,
 }
 
 impl ScopedBlob {
+    fn draft(&self, client_request_id: &str) -> Option<&StoredOutboxEntry> {
+        self.offline_queue
+            .iter()
+            .find(|entry| entry.client_request_id == client_request_id)
+    }
+
+    /// Gives a queued draft its outcome: a taken message leaves the queue, a refused one stays with the reason.
+    fn settle_draft(&mut self, receipt: &MobileReceipt) -> bool {
+        let is_settled = |entry: &StoredOutboxEntry| {
+            entry.client_request_id == receipt.client_request_id
+                && entry.state == OutboxState::Queued
+        };
+        let Some(at) = self.offline_queue.iter().position(is_settled) else {
+            return false;
+        };
+        match receipt.phase {
+            MobileReceiptPhase::PendingOffline => return false,
+            MobileReceiptPhase::Accepted | MobileReceiptPhase::Completed => {
+                self.offline_queue.remove(at);
+            }
+            MobileReceiptPhase::Rejected | MobileReceiptPhase::Failed => {
+                let issue_code = receipt.issue_code.clone();
+                self.offline_queue[at].state = OutboxState::Refused {
+                    issue_code: issue_code.unwrap_or_else(|| format!("{:?}", receipt.phase)),
+                };
+            }
+        }
+        true
+    }
+
+    fn drop_oldest_identities(&mut self) {
+        let settled = |id: &&String| !self.intents.contains_key(*id);
+        let count = self.identities.keys().filter(settled).count();
+        let excess = count.saturating_sub(MAX_SETTLED_IDENTITIES);
+        let oldest: Vec<String> = self
+            .identities
+            .keys()
+            .filter(settled)
+            .take(excess)
+            .cloned()
+            .collect();
+        for id in oldest {
+            self.identities.remove(&id);
+        }
+    }
+
     fn to_local_state(&self) -> LocalState {
         LocalState {
             setup_skipped: false,
+            identities: self.identities.clone(),
             cursors: self
                 .cursors
                 .iter()
@@ -103,19 +180,21 @@ impl ScopedBlob {
 #[derive(Default)]
 struct ScopeSlot {
     blob: Option<ScopedBlob>,
-    claims: BTreeMap<String, ClaimKind>,
+    claims: Claims,
+    errors: SendErrors,
+    /// Held by a flush from its first draft to its last, so that drafts leave in the order they were written.
+    flush_turn: Arc<tokio::sync::Mutex<()>>,
 }
 
-/// Why a flush holds a queued entry; both kinds refuse edit and cancel.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ClaimKind {
-    /// Held across `restore_outbox`: a settled intent retires the row in the same write.
-    Reconciling,
-    /// Held across `submit`: the flush settles the row itself, so a definitive rejection keeps it.
-    Submitting,
+/// What the last flush could not do; kept in memory because the next flush finds out again.
+#[derive(Default)]
+struct SendErrors {
+    by_request: BTreeMap<String, String>,
+    flush: Option<String>,
 }
 
-type Claims = BTreeMap<String, ClaimKind>;
+/// Entries a flush holds across a send or restore: edit and cancel are refused and only the flush settles the row.
+type Claims = BTreeSet<String>;
 
 type ScopeLock = Arc<Mutex<ScopeSlot>>;
 
@@ -150,39 +229,34 @@ impl MobileDeviceStorage {
             .clone()
     }
 
-    pub(crate) fn scope_file(dir: &Path, scope: &DeviceScope) -> PathBuf {
-        let key = format!(
-            "{}__{}__{}",
-            sanitize(&scope.environment_id),
-            sanitize(&scope.principal_id),
-            sanitize(&scope.device_id)
-        );
-        dir.join(format!("{key}.json"))
+    pub(crate) fn scope_file(dir: &Path, scope: &DeviceScope) -> KeyedFile {
+        let owner = [
+            scope.environment_id.as_str(),
+            scope.principal_id.as_str(),
+            scope.device_id.as_str(),
+        ];
+        KeyedFile::new(dir, "outbox", &owner)
     }
 
     fn read_scope_from_disk(&self, scope: &DeviceScope) -> Result<ScopedBlob, MobileError> {
         let Some(dir) = &self.dir else {
             return Ok(ScopedBlob::default());
         };
-        let path = Self::scope_file(dir, scope);
-        let raw = match fs::read(&path) {
-            Ok(raw) => raw,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(ScopedBlob::default()),
-            Err(e) => {
-                return Err(MobileError::Storage {
-                    message: format!("read {}: {e}", path.display()),
-                });
-            }
-        };
-        serde_json::from_slice(&raw).map_err(|e| MobileError::Storage {
-            message: format!("decode {}: {e}", path.display()),
-        })
+        Ok(Self::scope_file(dir, scope).read()?.unwrap_or_default())
     }
 
     fn read_blob<T>(
         &self,
         scope: &DeviceScope,
         f: impl FnOnce(&ScopedBlob) -> T,
+    ) -> Result<T, MobileError> {
+        self.read_slot(scope, |blob, _| f(blob))
+    }
+
+    fn read_slot<T>(
+        &self,
+        scope: &DeviceScope,
+        f: impl FnOnce(&ScopedBlob, &SendErrors) -> T,
     ) -> Result<T, MobileError> {
         let lock = self.scope_lock(scope);
         let mut slot = lock.lock();
@@ -192,7 +266,44 @@ impl MobileDeviceStorage {
         let blob = slot.blob.as_ref().ok_or_else(|| MobileError::Internal {
             message: "scope slot unexpectedly empty".to_owned(),
         })?;
-        Ok(f(blob))
+        Ok(f(blob, &slot.errors))
+    }
+
+    pub(crate) fn flush_turn(&self, scope: &DeviceScope) -> Arc<tokio::sync::Mutex<()>> {
+        self.scope_lock(scope).lock().flush_turn.clone()
+    }
+
+    /// Records why a request is still unsent or unresolved, or with `None` that it no longer is.
+    pub(crate) fn note_send_error(&self, scope: &DeviceScope, id: &str, error: Option<String>) {
+        let lock = self.scope_lock(scope);
+        let errors = &mut lock.lock().errors.by_request;
+        match error {
+            Some(error) => errors.insert(id.to_owned(), error),
+            None => errors.remove(id),
+        };
+    }
+
+    /// Records why a whole flush stopped, or with `None` that the last one did not.
+    pub(crate) fn note_flush_error(&self, scope: &DeviceScope, error: Option<String>) {
+        self.scope_lock(scope).lock().errors.flush = error;
+    }
+
+    /// What keeps this scope's outbox from being read or settled, apart from the drafts, which carry their own errors.
+    pub(crate) fn outbox_error(&self, scope: &DeviceScope) -> Option<String> {
+        let messages = self.read_slot(scope, |blob, errors| {
+            let unresolved = blob.intents.values().filter_map(|intent| {
+                let id = &intent.client_request_id;
+                let is_draft = blob.draft(id).is_some();
+                let error = errors.by_request.get(id).filter(|_| !is_draft)?;
+                Some(format!("{} {id}: {error}", intent.method))
+            });
+            let flush = errors.flush.iter().cloned();
+            flush.chain(unresolved).collect::<Vec<String>>()
+        });
+        match messages {
+            Ok(messages) => (!messages.is_empty()).then(|| messages.join("; ")),
+            Err(error) => Some(error.to_string()),
+        }
     }
 
     fn update_blob<T>(
@@ -227,16 +338,26 @@ impl MobileDeviceStorage {
         let Some(dir) = &self.dir else {
             return Ok(());
         };
-        let path = Self::scope_file(dir, scope);
-        let encoded = serde_json::to_vec(blob).map_err(|e| MobileError::Storage {
-            message: format!("encode outbox: {e}"),
-        })?;
-        write_atomic_private(&path, &encoded)
+        Self::scope_file(dir, scope).write(blob)
     }
 
     pub fn enqueue_offline_queue_fenced(
         &self,
         scope: &DeviceScope,
+        thread_id: &str,
+        body: &str,
+        expected_revision: u64,
+        owner_epoch: u64,
+    ) -> Result<MobileOutboxEntry, MobileError> {
+        let id = Uuid::now_v7().to_string();
+        self.enqueue_draft(scope, &id, thread_id, body, expected_revision, owner_epoch)
+    }
+
+    /// Stores a draft under the id its sender chose; the same draft again changes nothing.
+    pub(crate) fn enqueue_draft(
+        &self,
+        scope: &DeviceScope,
+        client_request_id: &str,
         thread_id: &str,
         body: &str,
         expected_revision: u64,
@@ -253,7 +374,7 @@ impl MobileDeviceStorage {
             });
         }
         let entry = StoredOutboxEntry {
-            client_request_id: Uuid::now_v7().to_string(),
+            client_request_id: client_request_id.to_owned(),
             thread_id: thread_id.to_owned(),
             body: body.to_owned(),
             created_at_ms: Utc::now().timestamp_millis(),
@@ -261,10 +382,21 @@ impl MobileDeviceStorage {
             device_id: scope.device_id.clone(),
             expected_revision,
             owner_epoch,
+            state: OutboxState::Queued,
         };
-        self.update_blob(scope, |blob| {
+        self.update_slot(scope, |blob, _| {
+            if let Some(known) = blob.draft(client_request_id) {
+                if known.thread_id != thread_id || known.body != body {
+                    return Err(MobileError::Conflict {
+                        message: format!(
+                            "outbox entry {client_request_id} already holds another message"
+                        ),
+                    });
+                }
+                return Ok((false, known.to_public(None)));
+            }
             blob.offline_queue.push(entry.clone());
-            (true, entry.to_public())
+            Ok((true, entry.to_public(None)))
         })
     }
 
@@ -274,9 +406,7 @@ impl MobileDeviceStorage {
         client_request_id: &str,
     ) -> Result<Option<(u64, u64)>, MobileError> {
         self.read_blob(scope, |blob| {
-            blob.offline_queue
-                .iter()
-                .find(|entry| entry.client_request_id == client_request_id)
+            blob.draft(client_request_id)
                 .map(|entry| (entry.expected_revision, entry.owner_epoch))
         })
     }
@@ -297,28 +427,15 @@ impl MobileDeviceStorage {
         &self,
         scope: &DeviceScope,
     ) -> Result<Vec<MobileOutboxEntry>, MobileError> {
-        self.read_blob(scope, |blob| {
-            blob.offline_queue
-                .iter()
-                .map(StoredOutboxEntry::to_public)
-                .collect()
+        self.read_slot(scope, |blob, errors| {
+            let public = |entry: &StoredOutboxEntry| {
+                entry.to_public(errors.by_request.get(&entry.client_request_id).cloned())
+            };
+            blob.offline_queue.iter().map(public).collect()
         })
     }
 
-    pub fn remove_offline_queue(
-        &self,
-        scope: &DeviceScope,
-        client_request_id: &str,
-    ) -> Result<(), MobileError> {
-        self.update_blob(scope, |blob| {
-            let before = blob.offline_queue.len();
-            blob.offline_queue
-                .retain(|entry| entry.client_request_id != client_request_id);
-            (blob.offline_queue.len() != before, ())
-        })
-    }
-
-    /// Rewrites a queued message's body in place; refused while a send owns or awaits the request.
+    /// Rewrites a queued message's body in place; an error once a send owns, awaits or was refused the request.
     pub fn edit_offline_queue(
         &self,
         scope: &DeviceScope,
@@ -338,9 +455,19 @@ impl MobileDeviceStorage {
                     .iter_mut()
                     .find(|entry| entry.client_request_id == client_request_id)
                 {
+                    Some(StoredOutboxEntry {
+                        state: OutboxState::Refused { issue_code },
+                        ..
+                    }) => {
+                        return Err(MobileError::Conflict {
+                            message: format!(
+                                "outbox entry {client_request_id} was refused ({issue_code}); discard it and queue a new message"
+                            ),
+                        });
+                    }
                     Some(entry) => {
                         entry.body = body.to_owned();
-                        (true, Some(entry.to_public()))
+                        (true, Some(entry.to_public(None)))
                     }
                     None => (false, None),
                 },
@@ -348,7 +475,7 @@ impl MobileDeviceStorage {
         })
     }
 
-    /// Drops a queued message that was never sent; refused while a send owns or awaits the request.
+    /// Drops a queued message that was never delivered; an error while a send owns or awaits the request.
     pub fn cancel_offline_queue(
         &self,
         scope: &DeviceScope,
@@ -364,14 +491,72 @@ impl MobileDeviceStorage {
         })
     }
 
-    /// Queued messages whose earlier send left a persisted intent for the SDK to reconcile.
-    pub fn queued_with_intents(&self, scope: &DeviceScope) -> Result<Vec<String>, MobileError> {
+    /// Requests other than queued drafts whose outcome was never read, oldest id first.
+    pub(crate) fn unresolved_requests(
+        &self,
+        scope: &DeviceScope,
+    ) -> Result<Vec<String>, MobileError> {
         self.read_blob(scope, |blob| {
-            blob.offline_queue
-                .iter()
-                .filter(|entry| blob.intents.contains_key(&entry.client_request_id))
-                .map(|entry| entry.client_request_id.clone())
-                .collect()
+            let is_queued = |id: &&String| {
+                blob.draft(id)
+                    .is_some_and(|draft| draft.state == OutboxState::Queued)
+            };
+            let ids = blob.intents.keys();
+            ids.filter(|id| !is_queued(id)).cloned().collect()
+        })
+    }
+
+    /// Whether a flush has work: a queued draft, or a request whose outcome was never read.
+    pub(crate) fn has_unsettled(&self, scope: &DeviceScope) -> Result<bool, MobileError> {
+        self.read_blob(scope, |blob| {
+            let mut drafts = blob.offline_queue.iter();
+            !blob.intents.is_empty() || drafts.any(|draft| draft.state == OutboxState::Queued)
+        })
+    }
+
+    pub(crate) fn thread_mission(
+        &self,
+        scope: &DeviceScope,
+        thread_id: &str,
+    ) -> Result<Option<StoredThreadMission>, MobileError> {
+        self.read_blob(scope, |blob| {
+            let mut known = blob.thread_missions.iter();
+            known.find(|known| known.thread_id == thread_id).cloned()
+        })
+    }
+
+    /// Remembers what the host shows now; a session that `is_closed` writes nothing, so it cannot undo a forgotten host.
+    pub(crate) fn remember_thread_missions(
+        &self,
+        scope: &DeviceScope,
+        shown: Vec<StoredThreadMission>,
+        is_closed: impl Fn() -> bool,
+    ) -> Result<(), MobileError> {
+        self.update_blob(scope, |blob| {
+            if is_closed() {
+                return (false, ());
+            }
+            let known = &mut blob.thread_missions;
+            let changed: Vec<StoredThreadMission> = shown
+                .into_iter()
+                .filter(|mission| !known.contains(mission))
+                .collect();
+            if changed.is_empty() {
+                return (false, ());
+            }
+            known.retain(|old| changed.iter().all(|new| new.thread_id != old.thread_id));
+            known.extend(changed);
+            let excess = known.len().saturating_sub(MAX_THREAD_MISSIONS);
+            known.drain(..excess);
+            (true, ())
+        })
+    }
+
+    pub(crate) fn forget_thread_missions(&self, scope: &DeviceScope) -> Result<(), MobileError> {
+        self.update_blob(scope, |blob| {
+            let had_any = !blob.thread_missions.is_empty();
+            blob.thread_missions.clear();
+            (had_any, ())
         })
     }
 
@@ -393,6 +578,7 @@ impl MobileDeviceStorage {
             blob.offline_queue
                 .retain(|entry| entry.client_request_id != client_request_id);
             let intent = blob.intents.remove(client_request_id).is_some();
+            blob.identities.remove(client_request_id);
             let found = blob.offline_queue.len() != queued || intent;
             (found, found)
         })
@@ -414,11 +600,23 @@ impl DeviceStorage for MobileDeviceStorage {
     }
 
     fn commit(&self, batch: LocalBatch) -> Rpc<()> {
+        let scope = batch.scope;
+        let projected: Result<Vec<MobileReceipt>, MobileError> =
+            batch.settled.iter().map(project_receipt).collect();
+        // A receipt that cannot be read settles nothing: the whole write is refused.
+        let settled = match projected {
+            Ok(settled) => settled,
+            Err(error) => {
+                let refused = ClientError::DeviceStorage(error.to_string());
+                return Box::pin(async move { Err(refused) });
+            }
+        };
         let result = self
-            .update_slot(&batch.scope, |blob, claims| {
-                let dirty = !batch.put_cursors.is_empty()
+            .update_blob(&scope, |blob| {
+                let mut dirty = !batch.put_cursors.is_empty()
                     || !batch.put_intents.is_empty()
-                    || !batch.remove_intents.is_empty();
+                    || !batch.remove_intents.is_empty()
+                    || !batch.put_identities.is_empty();
                 for cursor in batch.put_cursors {
                     blob.cursors.insert(
                         cursor.interest_id.clone(),
@@ -443,16 +641,24 @@ impl DeviceStorage for MobileDeviceStorage {
                         },
                     );
                 }
+                blob.identities.extend(batch.put_identities);
                 for id in batch.remove_intents {
-                    // A cleared intent retires its queued message in the same write, unless a submit owns it.
-                    if blob.intents.remove(&id).is_some()
-                        && claims.get(&id) != Some(&ClaimKind::Submitting)
-                    {
-                        blob.offline_queue
-                            .retain(|entry| entry.client_request_id != id);
+                    blob.intents.remove(&id);
+                    if !settled.iter().any(|r| r.client_request_id == id) {
+                        blob.identities.remove(&id);
                     }
                 }
-                Ok((dirty, ()))
+                // The draft and its intent settle in this one write, so no restart finds one without the other.
+                for receipt in &settled {
+                    dirty |= blob.settle_draft(receipt);
+                }
+                blob.drop_oldest_identities();
+                (dirty, ())
+            })
+            .inspect(|()| {
+                for receipt in &settled {
+                    self.note_send_error(&scope, &receipt.client_request_id, None);
+                }
             })
             .map_err(|e| ClientError::DeviceStorage(e.to_string()));
         Box::pin(async move { result })
@@ -470,51 +676,12 @@ fn extract_intent_fence(method: &str, payload: &[u8]) -> (u64, u64) {
     (meta.expected_revision, owner_epoch)
 }
 
-/// Atomically writes `bytes` to `path` via a `0600` temp file, `sync_all`, rename, and parent dir sync.
-pub(crate) fn write_atomic_private(path: &Path, bytes: &[u8]) -> Result<(), MobileError> {
-    let parent = path.parent().ok_or_else(|| MobileError::Storage {
-        message: format!("path {} has no parent directory", path.display()),
-    })?;
-    let tmp = parent.join(format!(".tmp-{}.json", Uuid::now_v7()));
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let written = options
-        .open(&tmp)
-        .and_then(|mut file| file.write_all(bytes).and_then(|()| file.sync_all()));
-    if let Err(error) = written {
-        let _ = fs::remove_file(&tmp);
-        return Err(MobileError::Storage {
-            message: format!("write {}: {error}", tmp.display()),
-        });
-    }
-    if let Err(error) = fs::rename(&tmp, path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(MobileError::Storage {
-            message: format!("rename to {}: {error}", path.display()),
-        });
-    }
-    #[cfg(unix)]
-    {
-        if let Err(error) = fs::File::open(parent).and_then(|dir| dir.sync_all()) {
-            return Err(MobileError::Storage {
-                message: format!("sync dir {}: {error}", parent.display()),
-            });
-        }
-    }
-    Ok(())
-}
-
 fn ensure_unsent(
     blob: &ScopedBlob,
     claims: &Claims,
     client_request_id: &str,
 ) -> Result<(), MobileError> {
-    if claims.contains_key(client_request_id) {
+    if claims.contains(client_request_id) {
         return Err(MobileError::Conflict {
             message: format!("outbox entry {client_request_id} is being sent"),
         });
@@ -527,7 +694,7 @@ fn ensure_unsent(
     Ok(())
 }
 
-/// Exclusive ownership of one queued entry for a send; dropping it without `complete` leaves the entry queued.
+/// Exclusive ownership of one queued entry for a send; dropping it without `settle` leaves the entry queued.
 pub(crate) struct OutboxClaim {
     storage: Arc<MobileDeviceStorage>,
     scope: DeviceScope,
@@ -535,24 +702,22 @@ pub(crate) struct OutboxClaim {
 }
 
 impl OutboxClaim {
-    /// Claims the entry's latest row, or `None` when it is gone or another flush already owns it.
+    /// Claims the entry's latest row, or `None` when it is gone, refused or owned by another flush.
     pub(crate) fn take(
         storage: &Arc<MobileDeviceStorage>,
         scope: &DeviceScope,
         client_request_id: &str,
-        kind: ClaimKind,
     ) -> Result<Option<Self>, MobileError> {
         let entry = storage.update_slot(scope, |blob, claims| {
-            if claims.contains_key(client_request_id) {
+            if claims.contains(client_request_id) {
                 return Ok((false, None));
             }
             let entry = blob
-                .offline_queue
-                .iter()
-                .find(|entry| entry.client_request_id == client_request_id)
+                .draft(client_request_id)
+                .filter(|entry| entry.state == OutboxState::Queued)
                 .cloned();
             if entry.is_some() {
-                claims.insert(client_request_id.to_owned(), kind);
+                claims.insert(client_request_id.to_owned());
             }
             Ok((false, entry))
         })?;
@@ -567,10 +732,17 @@ impl OutboxClaim {
         &self.entry
     }
 
-    /// The send settled with a receipt: drop the queued row, then release the claim.
-    pub(crate) fn complete(self) -> Result<(), MobileError> {
+    /// Records the receipt, then releases the claim; the store has settled the host's own receipts already, with their intents.
+    pub(crate) fn settle(self, receipt: &MobileReceipt) -> Result<(), MobileError> {
+        let id = &self.entry.client_request_id;
+        if receipt.phase == MobileReceiptPhase::PendingOffline {
+            return Err(MobileError::Internal {
+                message: format!("outbox entry {id} settled by a receipt no host issued"),
+            });
+        }
+        self.storage.note_send_error(&self.scope, id, None);
         self.storage
-            .remove_offline_queue(&self.scope, &self.entry.client_request_id)
+            .update_blob(&self.scope, |blob| (blob.settle_draft(receipt), ()))
     }
 }
 
@@ -591,188 +763,5 @@ pub fn reject_offline_action(action: &str) -> MobileError {
     }
 }
 
-fn sanitize(raw: &str) -> String {
-    raw.chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect()
-}
-
 #[cfg(test)]
-mod tests {
-    use akort_client::v1;
-
-    use super::*;
-
-    fn test_scope() -> DeviceScope {
-        DeviceScope {
-            environment_id: "env-local".to_owned(),
-            principal_id: "principal-1".to_owned(),
-            device_id: "device-1".to_owned(),
-        }
-    }
-
-    #[test]
-    fn atomic_outbox_persists_fences_and_enforces_0600_permissions() {
-        let dir = std::env::temp_dir().join(format!("akort-outbox-atomic-{}", Uuid::now_v7()));
-        let storage = MobileDeviceStorage::file_backed(dir.clone()).unwrap();
-        let scope = test_scope();
-
-        let entry = storage
-            .enqueue_offline_queue_fenced(&scope, "thread-1", "fenced message", 7, 3)
-            .unwrap();
-        assert_eq!(
-            storage
-                .outbox_entry_fence(&scope, &entry.client_request_id)
-                .unwrap(),
-            Some((7, 3))
-        );
-
-        let cmd = Command::Queue(v1::QueueRequest {
-            meta: Some(v1::CommandMeta {
-                client_request_id: "req-fenced-1".to_owned(),
-                target: Some(v1::Target {
-                    environment_id: scope.environment_id.clone(),
-                    thread_id: Some("thread-1".to_owned()),
-                    owner_epoch: 11,
-                    ..Default::default()
-                }),
-                expected_revision: 19,
-                device_id: scope.device_id.clone(),
-            }),
-            message_ref: None,
-        });
-        let mut batch = LocalBatch::new(scope.clone());
-        batch.put_intents.push(PendingIntent {
-            client_request_id: "req-fenced-1".to_owned(),
-            method: cmd.method().to_owned(),
-            payload: cmd.encode(),
-        });
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap();
-        rt.block_on(storage.commit(batch)).unwrap();
-
-        let path = MobileDeviceStorage::scope_file(&dir, &scope);
-        let raw_json = fs::read_to_string(&path).unwrap();
-        assert!(raw_json.contains("\"expected_revision\":7"));
-        assert!(raw_json.contains("\"owner_epoch\":3"));
-        assert!(raw_json.contains("\"expected_revision\":19"));
-        assert!(raw_json.contains("\"owner_epoch\":11"));
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let entries: Vec<_> = fs::read_dir(&dir).unwrap().map(Result::unwrap).collect();
-            assert_eq!(entries.len(), 1, "no temporary files left behind");
-            let mode = entries[0].metadata().unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode, 0o600);
-        }
-
-        let reloaded = MobileDeviceStorage::file_backed(dir.clone()).unwrap();
-        assert_eq!(
-            reloaded
-                .outbox_entry_fence(&scope, &entry.client_request_id)
-                .unwrap(),
-            Some((7, 3))
-        );
-        assert_eq!(
-            reloaded.intent_fence(&scope, "req-fenced-1").unwrap(),
-            Some((19, 11))
-        );
-
-        let _ = fs::remove_dir_all(dir);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn an_outbox_that_cannot_be_read_is_an_error_not_an_empty_queue() {
-        let dir = std::env::temp_dir().join(format!("akort-outbox-loop-{}", Uuid::now_v7()));
-        let storage = MobileDeviceStorage::file_backed(dir.clone()).unwrap();
-        let scope = test_scope();
-        assert!(storage.list_offline_queue(&scope).unwrap().is_empty());
-
-        let path = MobileDeviceStorage::scope_file(&dir, &scope);
-        std::os::unix::fs::symlink(&path, &path).unwrap();
-        let reopened = MobileDeviceStorage::file_backed(dir.clone()).unwrap();
-        assert!(matches!(
-            reopened.list_offline_queue(&scope),
-            Err(MobileError::Storage { .. })
-        ));
-        let _ = fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn outbox_json_missing_a_fence_is_refused_and_left_untouched() {
-        let dir = std::env::temp_dir().join(format!("akort-outbox-unfenced-{}", Uuid::now_v7()));
-        fs::create_dir_all(&dir).unwrap();
-        let scope = test_scope();
-        let path = MobileDeviceStorage::scope_file(&dir, &scope);
-        let complete = serde_json::json!({
-            "cursors": {},
-            "intents": {
-                "intent-1": {
-                    "client_request_id": "intent-1",
-                    "method": "queue",
-                    "payload": [1, 2, 3],
-                    "expected_revision": 19,
-                    "owner_epoch": 11
-                }
-            },
-            "offline_queue": [{
-                "client_request_id": "req-1",
-                "thread_id": "thread-1",
-                "body": "queued body",
-                "created_at_ms": 123,
-                "environment_id": "env-local",
-                "device_id": "device-1",
-                "expected_revision": 7,
-                "owner_epoch": 3
-            }]
-        });
-        fs::write(&path, serde_json::to_vec(&complete).unwrap()).unwrap();
-        let storage = MobileDeviceStorage::file_backed(dir.clone()).unwrap();
-        assert_eq!(storage.list_offline_queue(&scope).unwrap().len(), 1);
-
-        for entry in ["/intents/intent-1", "/offline_queue/0"] {
-            for field in ["expected_revision", "owner_epoch"] {
-                let mut partial = complete.clone();
-                partial
-                    .pointer_mut(entry)
-                    .and_then(serde_json::Value::as_object_mut)
-                    .and_then(|object| object.remove(field))
-                    .expect("field was present");
-                let bytes = serde_json::to_vec(&partial).unwrap();
-                fs::write(&path, &bytes).unwrap();
-                let storage = Arc::new(MobileDeviceStorage::file_backed(dir.clone()).unwrap());
-                for refused in [
-                    storage.list_offline_queue(&scope).map(drop),
-                    storage
-                        .enqueue_offline_queue_fenced(&scope, "thread-1", "new", 1, 1)
-                        .map(drop),
-                    crate::session::MobileSession::connect_backend_with(
-                        akort_client::BackendMode::Shadow,
-                        None,
-                        scope.environment_id.clone(),
-                        scope.principal_id.clone(),
-                        scope.device_id.clone(),
-                        storage.clone(),
-                    )
-                    .map(drop),
-                ] {
-                    assert!(
-                        matches!(&refused, Err(MobileError::Storage { message }) if message.contains(field)),
-                        "{entry} without {field}: {refused:?}"
-                    );
-                }
-                assert_eq!(fs::read(&path).unwrap(), bytes);
-            }
-        }
-        let _ = fs::remove_dir_all(dir);
-    }
-}
+mod tests;

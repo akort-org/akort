@@ -68,6 +68,9 @@ macro_rules! walk {
     }};
 }
 
+/// A `Window.direction` no protocol version defines.
+const UNKNOWN_DIRECTION: i32 = 99;
+
 fn rid(r: &Option<v1::Ref>) -> String {
     r.as_ref().map(|r| r.id.clone()).unwrap_or_default()
 }
@@ -82,9 +85,12 @@ async fn cursor_pagination_covers_every_collection() {
         w
     };
     assert_eq!(
-        walk!(c, list_projects, v1::ListProjectsRequest::default(), |r| {
-            rid(&r.r#ref)
-        })
+        walk!(
+            c,
+            list_project_records,
+            v1::ListProjectRecordsRequest::default(),
+            |r| rid(&r.r#ref)
+        )
         .len(),
         2
     );
@@ -122,23 +128,23 @@ async fn cursor_pagination_covers_every_collection() {
             Err(ClientError::InvalidArgument(_))
         ));
     }
-    let around = || {
+    let sideways = || {
         let mut w = window(3, "").unwrap();
-        w.direction = Some(v1::Direction::Around as i32);
+        w.direction = Some(UNKNOWN_DIRECTION);
         Some(w)
     };
     assert!(matches!(
-        c.list_imports(v1::ListImportsRequest { window: around() })
+        c.list_imports(v1::ListImportsRequest { window: sideways() })
             .await,
-        Err(ClientError::IncompatibleProtocol(_))
+        Err(ClientError::InvalidArgument(_))
     ));
     assert!(matches!(
         c.list_import_items(v1::ListImportItemsRequest {
-            window: around(),
+            window: sideways(),
             manifest_ref,
         })
         .await,
-        Err(ClientError::IncompatibleProtocol(_))
+        Err(ClientError::InvalidArgument(_))
     ));
     assert_eq!(
         walk!(c, list_missions, v1::ListMissionsRequest::default(), |r| {
@@ -286,19 +292,6 @@ async fn cursor_pagination_covers_every_collection() {
     assert_eq!(
         walk!(
             c,
-            list_folded_milestones,
-            v1::ListFoldedMilestonesRequest {
-                window: None,
-                root_id: AGENT_COORDINATOR.into()
-            },
-            |r| rid(&r.r#ref)
-        )
-        .len(),
-        2
-    );
-    assert_eq!(
-        walk!(
-            c,
             list_wave_members,
             v1::ListWaveMembersRequest {
                 window: None,
@@ -371,13 +364,6 @@ async fn cursor_pagination_covers_every_collection() {
         ))
         .len(),
         6
-    );
-    assert_eq!(
-        walk!(c, list_delta, v1::ListDeltaRequest::default(), |r| rid(
-            &r.r#ref
-        ))
-        .len(),
-        1
     );
     assert_eq!(
         walk!(c, list_findings, v1::ListFindingsRequest::default(), |r| {
@@ -703,7 +689,7 @@ async fn cursor_pagination_covers_every_collection() {
 }
 
 #[tokio::test]
-async fn transcript_reads_backward_and_around_an_anchor() {
+async fn transcript_reads_backward() {
     let (c, _controls) = shadow();
     let mut w = window(10, "").unwrap();
     w.target.as_mut().unwrap().thread_id = Some(THREAD_COORDINATOR.into());
@@ -728,26 +714,13 @@ async fn transcript_reads_backward_and_around_an_anchor() {
                     page_size: 10,
                     page_token: latest.page.unwrap().next_page_token,
                 }),
-                ..w.clone()
+                ..w
             }),
             bounds: None,
         })
         .await
         .unwrap();
     assert_eq!(older.rows.last().unwrap().ordinal + 1, ordinals[0]);
-
-    let mut around = w;
-    around.direction = Some(v1::Direction::Around as i32);
-    around.anchor_id = Some("ti-00050".into());
-    let middle = c
-        .list_transcript(v1::ListTranscriptRequest {
-            window: Some(around),
-            bounds: None,
-        })
-        .await
-        .unwrap();
-    let ordinals: Vec<u64> = middle.rows.iter().map(|r| r.ordinal).collect();
-    assert_eq!(ordinals, (45..55).collect::<Vec<_>>());
 }
 
 #[tokio::test]
@@ -3347,7 +3320,7 @@ async fn live_ui_commands_execute_without_stubs() {
 }
 
 #[tokio::test]
-async fn bounded_transcript_reads_are_refused_until_served() {
+async fn bounded_transcript_reads_are_refused_by_the_shadow() {
     let (c, _controls) = shadow();
     let mut w = window(10, "").unwrap();
     w.target.as_mut().unwrap().thread_id = Some(THREAD_COORDINATOR.into());
@@ -3362,7 +3335,7 @@ async fn bounded_transcript_reads_are_refused_until_served() {
         .await;
     match refused {
         Err(ClientError::IncompatibleProtocol(message)) => {
-            assert_eq!(message, akort_proto::LIST_TRANSCRIPT_BOUNDS_NOT_SERVED);
+            assert!(message.contains("ListTranscript bounds"), "{message}");
         }
         other => panic!("bounded ListTranscript must be refused, got {other:?}"),
     }

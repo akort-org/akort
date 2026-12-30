@@ -438,7 +438,6 @@ tables! {
     requests: v1::OwnerRequest => "requests", |v| ref_id(&v.r#ref), change OwnerRequest, admit admit_owner_request;
     todos: v1::Todo => "todos", |v| ref_id(&v.r#ref);
     projects: v1::Project => "projects", |v| ref_id(&v.r#ref), change Project, admit admit_project;
-    tree_milestones: v1::Milestone => "tree_milestones", |v| ref_id(&v.r#ref);
     watchers: v1::Watcher => "watchers", |v| ref_id(&v.r#ref);
     plan_nodes: v1::PlanNode => "plan_nodes", |v| v.id.clone(), change PlanNode;
     edges: v1::Edge => "edges", |v| ref_id(&v.r#ref), change Edge, indexed IndexedEdgeTable;
@@ -446,7 +445,6 @@ tables! {
     milestones: v1::MilestoneSummary => "milestones", |v| ref_id(&v.r#ref);
     file_locks: v1::FileLock => "file_locks", |v| ref_id(&v.r#ref), indexed IndexedFileLockTable;
     landing_stages: v1::LandingStage => "landing_stages", |v| ref_id(&v.r#ref);
-    structural_changes: v1::StructuralChange => "structural_changes", |v| ref_id(&v.r#ref);
     prs: v1::PullRequest => "prs", |v| ref_id(&v.r#ref), change PullRequest;
     pr_checks: v1::PrCheck => "pr_checks", |v| ref_id(&v.r#ref);
     review_threads: v1::ReviewThread => "review_threads", |v| ref_id(&v.r#ref);
@@ -1012,7 +1010,6 @@ pub struct InternalState {
     pub review_slots: BTreeMap<String, u32>,
     pub policy_active_ordinal: BTreeMap<String, u64>,
     pub resources: BTreeMap<String, ResourceMeta>,
-    pub pairing_codes: BTreeMap<String, PairingCode>,
     pub staged_bindings: BTreeMap<String, StagedBinding>,
     /// Device ID to the SHA-256 hex digest of its paired credential.
     pub device_credentials: BTreeMap<String, String>,
@@ -1056,7 +1053,6 @@ pub struct QueuedSendMeta {
     pub citations: Vec<QueuedCitation>,
     pub fresh_context: bool,
     pub attachments: Vec<Vec<u8>>,
-    pub legacy_parked: bool,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1114,12 +1110,6 @@ pub struct InferenceReservation {
     pub account_key: String,
     pub pin_generation: u64,
     pub lease_id: Option<String>,
-}
-
-#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PairingCode {
-    pub device_id: String,
-    pub expires_at_ms: i64,
 }
 
 #[derive(Debug, Default, Clone)]

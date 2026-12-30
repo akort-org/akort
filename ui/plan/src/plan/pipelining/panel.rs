@@ -66,7 +66,6 @@ fn notices(
     };
     let load = state.slot.load.clone();
     let has_rows = state.slot.rows.is_some();
-    let unsupported = state.unsupported;
     let cut = state.slot.rows.as_ref().and_then(|rows| rows.cut);
     let refused = state
         .refused
@@ -74,10 +73,6 @@ fn notices(
         .filter(|(node_id, _)| open != Some(node_id.as_str()));
     let mut strips = Vec::new();
     match load {
-        Load::Failed(_) if unsupported => {
-            let text = "Pipelining state is unavailable: this host's daemon doesn't support it.";
-            strips.push(notice(Tone::Info, text, bump).into_any_element());
-        }
         Load::Failed(message) => {
             let text = if has_rows {
                 format!(

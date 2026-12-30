@@ -1,8 +1,12 @@
 use akort_proto::v1;
 
-use crate::daemon::{AkortDaemon, DaemonConfig};
+use crate::daemon::DaemonConfig;
+use crate::docs::REPO_BINDING_KIND;
 use crate::fsutil::strip_windows_verbatim;
-use crate::projects::{resolve_project_root_with_workspaces, update_project, upsert_project};
+use crate::harness::workspace::DIR_BINDING_KIND;
+use crate::projects::{
+    WORKSPACE_REF_KIND, resolve_project_root_with_workspaces, update_project, upsert_project,
+};
 use crate::test_support::TempDir;
 
 fn meta(project_id: Option<&str>, expected_revision: u64) -> Option<v1::CommandMeta> {
@@ -18,13 +22,58 @@ fn meta(project_id: Option<&str>, expected_revision: u64) -> Option<v1::CommandM
 }
 
 #[tokio::test]
+async fn upsert_refuses_import_only_bindings_and_blank_workspaces() {
+    let state_dir = TempDir::new("proj-refuse");
+    let daemon = crate::domain_tests::open(DaemonConfig::new(&state_dir.0)).unwrap();
+    daemon
+        .host(|tx| {
+            for (device, kind, id) in [
+                ("desktop-local", REPO_BINDING_KIND, "/repo"),
+                ("device-phone", REPO_BINDING_KIND, "/repo"),
+                ("desktop-local", DIR_BINDING_KIND, "/unadmitted"),
+                ("device-phone", DIR_BINDING_KIND, "/unadmitted"),
+                ("desktop-local", WORKSPACE_REF_KIND, ""),
+                ("desktop-local", WORKSPACE_REF_KIND, "  "),
+            ] {
+                let mut command = meta(None, 0);
+                command.as_mut().unwrap().device_id = device.into();
+                let refused = upsert_project(
+                    tx,
+                    &v1::UpsertProjectRequest {
+                        meta: command,
+                        name: "Refused".into(),
+                        workspace_ref: Some(v1::Ref {
+                            kind: kind.into(),
+                            id: id.into(),
+                            ..Default::default()
+                        }),
+                        settings: None,
+                    },
+                    None,
+                )
+                .expect_err(kind);
+                assert_eq!(
+                    refused.code(),
+                    Some(v1::IssueCode::InvalidArgument),
+                    "{device} {kind} {id:?}"
+                );
+            }
+            assert!(tx.rows::<v1::Project>().is_empty());
+            Ok(())
+        })
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
 async fn upsert_update_archive_and_root_resolution() {
     let state_dir = TempDir::new("proj-cmd");
     let alpha_dir = TempDir::new("proj-alpha-dir");
     let alpha = strip_windows_verbatim(&std::fs::canonicalize(&alpha_dir.0).unwrap());
     let alpha_str = alpha.to_string_lossy().into_owned();
     let state_root = state_dir.0.clone();
-    let daemon = AkortDaemon::open(DaemonConfig::new(&state_dir.0)).unwrap();
+    let daemon = crate::domain_tests::open(DaemonConfig::new(&state_dir.0)).unwrap();
     daemon
         .host(move |tx| {
             let created = upsert_project(

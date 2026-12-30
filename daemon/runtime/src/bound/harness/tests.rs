@@ -4,7 +4,7 @@ use super::test_support::*;
 use super::*;
 use crate::daemon::Actor;
 use crate::harness::update_role;
-use crate::staging::{STAGED_BATCH_KIND, digest as staged_digest};
+use crate::staging::digest as staged_digest;
 use crate::storage::Accepted;
 use crate::tokens::MAX_SECTION_BYTES;
 
@@ -301,21 +301,14 @@ async fn update_role_accepts_a_multi_chunk_staged_config() {
 }
 
 #[tokio::test]
-async fn pre_upgrade_set_mcp_server_receipt_replays_on_identical_retry() {
+async fn a_committed_set_mcp_server_receipt_replays_before_config_validation() {
     use crate::daemon::Command;
     use v1::McpServerAction as A;
 
     let (daemon, dir) = temp_daemon();
     let env = daemon.environment_id().to_owned();
-    let legacy = v1::SetMcpServerRequest {
-        config_ref: Some(v1::Ref {
-            kind: STAGED_BATCH_KIND.into(),
-            id: "mcp-legacy-batch".into(),
-            ..Default::default()
-        }),
-        ..set_request(&env, "legacy", A::Add, None)
-    };
-    let meta = legacy.meta.clone().expect("meta");
+    let refusable = set_request(&env, "docs", A::Add, None);
+    let meta = refusable.meta.clone().expect("meta");
     let owner = Actor::owner();
     let envelope = crate::storage::CommandEnvelope {
         method: v1::SetMcpServerRequest::METHOD,
@@ -323,37 +316,37 @@ async fn pre_upgrade_set_mcp_server_receipt_replays_on_identical_retry() {
         device: owner.device.clone(),
         request_id: meta.client_request_id.clone(),
         target: meta.target.clone(),
-        request: legacy.idempotency_bytes(),
+        request: refusable.idempotency_bytes(),
         redacted_request: None,
     };
     let committed = daemon
         .store
         .run(move |writer| {
             writer.command(&envelope, |tx| {
-                let result = Some(tx.make_ref("mcp_servers", "legacy", 1));
+                let result = Some(tx.make_ref("mcp_servers", "docs", 1));
                 Ok(Accepted::completed(1, result))
             })
         })
         .await
         .expect("run")
-        .expect("pre-upgrade commit");
+        .expect("commit");
     assert_eq!(committed.phase, Some(v1::ReceiptPhase::Completed as i32));
 
     let retried = daemon
-        .submit(&owner, legacy.clone())
+        .submit(&owner, refusable.clone())
         .await
-        .expect("a pre-upgrade retry returns its stored receipt, not INVALID_ARGUMENT");
+        .expect("a retry returns its stored receipt, not INVALID_ARGUMENT");
     assert_eq!(retried, committed);
 
     let fresh = v1::SetMcpServerRequest {
-        meta: cmd_meta(&env, "legacy", 0),
-        ..legacy
+        meta: cmd_meta(&env, "docs", 0),
+        ..refusable
     };
     let refused = daemon
         .submit(&owner, fresh)
         .await
-        .expect_err("a fresh config_ref mutation is still refused");
-    assert!(refused.message().starts_with("config_ref:"), "{refused:?}");
+        .expect_err("a fresh ADD without config is refused");
+    assert!(refused.message().starts_with("config:"), "{refused:?}");
 
     daemon.shutdown();
     let _ = std::fs::remove_dir_all(dir);

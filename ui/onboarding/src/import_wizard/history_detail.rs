@@ -27,6 +27,14 @@ use super::{
     notice_banner,
 };
 
+/// What a manifest's source is previewed again as; a plain folder goes through the repository preview.
+pub(super) fn preview_kind(ref_kind: &str) -> Option<ImportSourceKind> {
+    match ref_kind {
+        "dir" => Some(ImportSourceKind::Repo),
+        _ => ImportSourceKind::from_ref_kind(ref_kind),
+    }
+}
+
 /// Every preview makes a new manifest, so none starts while another may still make one of the same source.
 pub(super) fn preview_button(
     id: &'static str,
@@ -292,9 +300,16 @@ pub(super) fn render_manifest_detail(
         Some(v1::ImportStatus::Cancelled | v1::ImportStatus::Removed)
     );
 
-    let source_kind =
-        ImportSourceKind::from_ref_kind(&source_ref.kind).unwrap_or(ImportSourceKind::Repo);
-    let refusal = manual_preview_refusal(session, source_kind, cx);
+    let source_kind = preview_kind(&source_ref.kind);
+    let refusal = match source_kind {
+        Some(kind) => manual_preview_refusal(session, kind, cx),
+        None => {
+            if ui_state(cx).warned_sources.insert(manifest_id.clone()) {
+                tracing::warn!(import = %manifest_id, kind = %source_ref.kind, "unknown import source");
+            }
+            Some("Unknown import source")
+        }
+    };
 
     let policy_row = div()
         .flex()
@@ -497,7 +512,9 @@ pub(super) fn render_manifest_detail(
                 refusal,
                 components::secondary_button,
                 cx.listener(move |s, _: &ClickEvent, _, cx| {
-                    preview_manually(s, source_kind, &path, cx);
+                    if let Some(kind) = source_kind {
+                        preview_manually(s, kind, &path, cx);
+                    }
                 }),
             ))
         })

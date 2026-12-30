@@ -3761,26 +3761,6 @@ pub fn agent_can_see_edge(state: &DaemonState, viewer: &Viewer<'_>, edge: &v1::E
         || agent_can_see_node(state, viewer, &edge.prerequisite_id)
 }
 
-pub fn agent_can_see_structural_change(
-    state: &DaemonState,
-    viewer: &Viewer<'_>,
-    change: &v1::StructuralChange,
-) -> bool {
-    let mission_id = match row_mission(viewer.actor) {
-        Ok(mission_id) => mission_id,
-        Err(all) => return all,
-    };
-    let Some(sub) = change.subject.as_ref() else {
-        return false;
-    };
-    match sub.kind.as_str() {
-        "plan_nodes" => agent_can_see_node(state, viewer, &sub.id),
-        "missions" => sub.id == mission_id,
-        "agents" => agent_can_see_agent(state, viewer, &sub.id),
-        _ => false,
-    }
-}
-
 pub fn agent_can_see_search_hit(
     state: &DaemonState,
     viewer: &Viewer<'_>,
@@ -4120,7 +4100,7 @@ mod tests {
         let state = spawn_tree(&[("leaf", "researcher", "lead")]);
         let mut seen = 0;
         for caller in CanonicalRole::ALL {
-            for raw in 0..=10 {
+            for raw in 0..=9 {
                 let action = A::try_from(raw).expect("spawn action");
                 for child in CHILD_KEYS {
                     let expected = allowed.contains(&(caller, action, child));
@@ -4164,10 +4144,8 @@ mod tests {
     fn spawn_requires_a_typed_action() {
         let state = spawn_tree(&[]);
         let root = ("root", CanonicalRole::Root);
-        for action in [None, Some(v1::SpawnAction::Unspecified)] {
-            let denied = authorize_spawn(&state, root, "root", "lead", action, None).unwrap_err();
-            assert_eq!(denied.code(), tonic::Code::PermissionDenied);
-        }
+        let denied = authorize_spawn(&state, root, "root", "lead", None, None).unwrap_err();
+        assert_eq!(denied.code(), tonic::Code::PermissionDenied);
         assert!(
             authorize_spawn(
                 &state,

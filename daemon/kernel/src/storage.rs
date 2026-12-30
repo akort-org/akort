@@ -3,6 +3,9 @@
 
 #[doc(hidden)]
 pub mod codec;
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub mod commit_check;
 mod event_usage;
 mod events;
 mod flush;

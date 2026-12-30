@@ -33,6 +33,7 @@ import dev.akort.bridge.ApprovalDecision
 import dev.akort.bridge.BrowserTabAttachment
 import dev.akort.bridge.DesignGateState
 import dev.akort.bridge.ExternalOriginApproval
+import dev.akort.bridge.DraftToken
 import dev.akort.bridge.ModelApprovalBindingRecord
 import dev.akort.bridge.ModelApprovalPolicyRecord
 import dev.akort.bridge.NeedsYouKind
@@ -42,20 +43,24 @@ import dev.akort.theme.AkortColors
 import dev.akort.theme.AkortDimens
 
 data class InboxActions(
+    val onDraftChange: (DraftToken, String) -> Unit = { _, _ -> },
+    val onDiscardDrafts: (List<DraftToken>) -> Unit = {},
+    val onSubmitReply: (String, DraftToken) -> Unit = { _, _ -> },
     val onApproveModel: (String, ModelApprovalBindingRecord) -> Unit = { _, _ -> },
     val onDenyModel: (String) -> Unit = {},
     val onSaveModelApprovalPolicy: (ModelApprovalPolicyRecord) -> Unit = {},
     val onAnswerBrowserOrigin: (String, ApprovalDecision) -> Unit = { _, _ -> },
     val onRefreshTabBindings: () -> Unit = {},
     val onApproveDesign: (String, Long, Long, String) -> Unit = { _, _, _, _ -> },
-    val onReviseDesign: (String, Long, Long, String) -> Unit = { _, _, _, _ -> },
-    val onWaiveDesignGate: (String, Long, String) -> Unit = { _, _, _ -> },
+    val onReviseDesign: (String, Long, Long, DraftToken) -> Unit = { _, _, _, _ -> },
+    val onWaiveDesignGate: (String, Long, DraftToken) -> Unit = { _, _, _ -> },
     val onRefreshDesignGate: (String) -> Unit = {},
     val onAdoptAgent: (String, String) -> Unit = { _, _ -> },
     val onCreateThreadReadGrant: (String, String, ThreadReadGranteeKind) -> Unit = { _, _, _ -> },
+    val onCreateTypedThreadReadGrant: (DraftToken, DraftToken, ThreadReadGranteeKind) -> Unit = { _, _, _ -> },
     val onRevokeThreadReadGrant: (String) -> Unit = {},
     val onRefreshThreadReadGrants: () -> Unit = {},
-    val onEditOutboxEntry: (String, String) -> Unit = { _, _ -> },
+    val onEditOutboxEntry: (String, DraftToken) -> Unit = { _, _ -> },
     val onCancelOutboxEntry: (String) -> Unit = {},
     val onFlushOutbox: () -> Unit = {},
     val onFetchRetiredIntents: suspend (String) -> Result<List<PendingOutboxItem>> = { Result.success(emptyList()) },
@@ -63,6 +68,9 @@ data class InboxActions(
 ) {
     companion object {
         fun from(viewModel: AkortMobileViewModel): InboxActions = InboxActions(
+            onDraftChange = viewModel::updateDraft,
+            onDiscardDrafts = viewModel::discardDrafts,
+            onSubmitReply = viewModel::submitNeedsYouReply,
             onApproveModel = viewModel::approveModel,
             onDenyModel = viewModel::denyModel,
             onSaveModelApprovalPolicy = viewModel::saveModelApprovalPolicy,
@@ -74,6 +82,7 @@ data class InboxActions(
             onRefreshDesignGate = viewModel::refreshDesignGate,
             onAdoptAgent = viewModel::adoptAgent,
             onCreateThreadReadGrant = viewModel::createThreadReadGrant,
+            onCreateTypedThreadReadGrant = viewModel::createTypedThreadReadGrant,
             onRevokeThreadReadGrant = viewModel::revokeThreadReadGrant,
             onRefreshThreadReadGrants = viewModel::refreshThreadReadGrants,
             onEditOutboxEntry = viewModel::editOutboxEntry,

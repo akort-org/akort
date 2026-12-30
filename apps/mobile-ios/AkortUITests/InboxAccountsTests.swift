@@ -459,12 +459,12 @@ final class InboxAccountsTests: XCTestCase {
         XCTAssertTrue(resumed)
 
         // Edit queue & saved drafts lifecycle.
-        store.draftsByThread[mission.rootThreadId] = "  Check PR checks before merge  "
-        store.draftsByThread["thread-empty"] = "   "
-        let drafts = PlanPrView.nonEmptyDrafts(store.draftsByThread)
-        XCTAssertEqual(drafts.count, 1)
-        XCTAssertEqual(drafts.first?.threadId, mission.rootThreadId)
-        XCTAssertEqual(drafts.first?.body, "Check PR checks before merge")
+        store.type("  Check PR checks before merge  ", into: mission.rootThreadId)
+        store.type("   ", into: "thread-empty")
+        store.type("A form is not a thread", into: DraftKeys.newMissionPrompt)
+        let drafts = store.drafts.threadDrafts(environmentId: store.composerEnvironmentId)
+        XCTAssertEqual(drafts.map(\.token.slot.key), [mission.rootThreadId])
+        XCTAssertEqual(drafts.first?.trimmedText, "Check PR checks before merge")
 
         store.isEnvironmentDisconnected = true
         await store.queueMessageAsync(threadId: mission.rootThreadId, text: "Queued from PlanPrView")

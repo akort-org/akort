@@ -83,7 +83,6 @@ macro_rules! define_commands {
 define_commands! {
     meta {
         StageBatch(StageBatchRequest) => stage_batch,
-        CreateProject(CreateProjectRequest) => create_project,
         PreviewImport(PreviewImportRequest) => preview_import,
         StageImport(StageImportRequest) => stage_import,
         CommitImport(CommitImportRequest) => commit_import,
@@ -92,7 +91,6 @@ define_commands! {
         CreateMission(CreateMissionRequest) => create_mission,
         ArchiveMission(ArchiveMissionRequest) => archive_mission,
         Send(SendRequest) => send,
-        Queue(QueueRequest) => queue,
         EditQueue(EditQueueRequest) => edit_queue,
         Steer(SteerRequest) => steer,
         AnswerRequest(AnswerRequestRequest) => answer_request,
@@ -141,8 +139,6 @@ define_commands! {
         UpdateRole(UpdateRoleRequest) => update_role,
         SetMcpServer(SetMcpServerRequest) => set_mcp_server,
         SetAgentRoute(SetAgentRouteRequest) => set_agent_route,
-        BeginPairing(BeginPairingRequest) => begin_pairing,
-        PairDevice(PairDeviceRequest) => pair_device,
         RevokeDevice(RevokeDeviceRequest) => revoke_device,
         LinkEnvironment(LinkEnvironmentRequest) => link_environment,
         UnlinkEnvironment(UnlinkEnvironmentRequest) => unlink_environment,
@@ -185,7 +181,6 @@ define_commands! {
         DocsMarkVerified(DocsMarkVerifiedRequest) => docs_mark_verified,
         DocsRebuildIndex(DocsRebuildIndexRequest) => docs_rebuild_index,
         SetProjectRepo(SetProjectRepoRequest) => set_project_repo,
-        SendWithAttachments(SendWithAttachmentsRequest) => send_with_attachments,
         RenameMission(RenameMissionRequest) => rename_mission,
         RegenerateMissionTitle(RegenerateMissionTitleRequest) => regenerate_mission_title,
         ClearContext(ClearContextRequest) => clear_context,
@@ -824,16 +819,6 @@ impl Command {
         })
     }
 
-    pub fn create_project(
-        meta: Option<v1::CommandMeta>,
-        workspace_ref: v1::Ref,
-    ) -> Result<Self, ClientError> {
-        Ok(Self::CreateProject(v1::CreateProjectRequest {
-            meta,
-            workspace_ref: Some(require_ref_id("workspace_ref", workspace_ref)?),
-        }))
-    }
-
     pub fn preview_import(
         meta: Option<v1::CommandMeta>,
         source_ref: v1::Ref,
@@ -1007,7 +992,7 @@ impl Command {
     }
 
     pub fn send(meta: Option<v1::CommandMeta>, message_ref: v1::Ref) -> Result<Self, ClientError> {
-        Self::send_with_options(meta, message_ref, Vec::new(), None, false)
+        Self::send_with_options(meta, message_ref, Vec::new(), None, false, Vec::new())
     }
 
     pub fn send_with_options(
@@ -1016,8 +1001,13 @@ impl Command {
         citations: Vec<v1::MessageCitation>,
         delivery_mode: Option<v1::SendDeliveryMode>,
         fresh_context: bool,
+        attachment_refs: Vec<v1::Ref>,
     ) -> Result<Self, ClientError> {
         let message_ref = require_ref_id("message_ref", message_ref)?;
+        let attachment_refs = attachment_refs
+            .into_iter()
+            .map(|reference| require_ref_kind("attachment_refs", reference, &["artifacts"]))
+            .collect::<Result<Vec<_>, _>>()?;
         let request = v1::SendRequest {
             meta,
             message_ref: Some(message_ref),
@@ -1025,6 +1015,7 @@ impl Command {
             delivery_mode: delivery_mode.map(|mode| mode as i32),
             fresh_context,
             expected_turn_id: None,
+            attachment_refs,
         };
         akort_proto::validate_send_request(&request)?;
         Ok(Self::Send(request))
@@ -1032,13 +1023,11 @@ impl Command {
 
     /// Makes a Steer or Restart apply only while `turn_id` is still the agent's current turn.
     pub fn expecting_turn(mut self, turn_id: String) -> Result<Self, ClientError> {
-        let send = match &mut self {
-            Self::Send(send) => Some(send),
-            Self::SendWithAttachments(request) => request.send.as_mut(),
-            _ => None,
+        let Self::Send(send) = &mut self else {
+            return Err(ClientError::InvalidArgument(
+                "only a send can expect a turn".into(),
+            ));
         };
-        let send = send
-            .ok_or_else(|| ClientError::InvalidArgument("only a send can expect a turn".into()))?;
         send.expected_turn_id = Some(turn_id);
         akort_proto::validate_send_request(send)?;
         Ok(self)
@@ -1165,65 +1154,6 @@ impl Command {
             title,
             initial_route,
             target_folders,
-        }))
-    }
-
-    /// The inner `SendRequest` carries no meta: the daemon sends with the outer meta, and an inner target
-    /// that `bind` has not also filled in would make the daemon refuse the request.
-    pub fn send_with_attachments(
-        meta: Option<v1::CommandMeta>,
-        message_ref: v1::Ref,
-        attachment_refs: Vec<v1::Ref>,
-    ) -> Result<Self, ClientError> {
-        Self::send_with_attachments_and_options(
-            meta,
-            message_ref,
-            attachment_refs,
-            Vec::new(),
-            None,
-            false,
-        )
-    }
-
-    pub fn send_with_attachments_and_options(
-        meta: Option<v1::CommandMeta>,
-        message_ref: v1::Ref,
-        attachment_refs: Vec<v1::Ref>,
-        citations: Vec<v1::MessageCitation>,
-        delivery_mode: Option<v1::SendDeliveryMode>,
-        fresh_context: bool,
-    ) -> Result<Self, ClientError> {
-        let message_ref = require_ref_id("message_ref", message_ref)?;
-        if attachment_refs.len() > akort_proto::MAX_ATTACHMENTS_PER_ITEM {
-            return Err(ClientError::InvalidArgument(format!(
-                "attachment_refs has {} entries; maximum is {}",
-                attachment_refs.len(),
-                akort_proto::MAX_ATTACHMENTS_PER_ITEM
-            )));
-        }
-        let mut seen = std::collections::HashSet::with_capacity(attachment_refs.len());
-        for reference in &attachment_refs {
-            require_ref_kind("attachment_refs", reference.clone(), &["artifacts"])?;
-            if !seen.insert(reference.id.as_str()) {
-                return Err(ClientError::InvalidArgument(format!(
-                    "attachment_refs names {} twice",
-                    reference.id
-                )));
-            }
-        }
-        let send = v1::SendRequest {
-            meta: None,
-            message_ref: Some(message_ref),
-            citations,
-            delivery_mode: delivery_mode.map(|mode| mode as i32),
-            fresh_context,
-            expected_turn_id: None,
-        };
-        akort_proto::validate_send_request(&send)?;
-        Ok(Self::SendWithAttachments(v1::SendWithAttachmentsRequest {
-            meta,
-            send: Some(send),
-            attachment_refs,
         }))
     }
 
@@ -1420,19 +1350,19 @@ impl Command {
 
     /// Whether explicit receipt absence permits resending the identical intent under the same ID.
     pub fn resend_eligible(&self) -> bool {
-        matches!(
-            self,
+        match self {
+            Self::Send(send) => send.delivery_mode() == v1::SendDeliveryMode::Queue,
             Self::StageBatch(_)
-                | Self::Queue(_)
-                | Self::EditQueue(_)
-                | Self::UpdateTodo(_)
-                | Self::TriageFinding(_)
-                | Self::UpdateFinding(_)
-                | Self::Reply(_)
-                | Self::ResolveThread(_)
-                | Self::WatchPr(_)
-                | Self::ArchiveMission(_)
-        )
+            | Self::EditQueue(_)
+            | Self::UpdateTodo(_)
+            | Self::TriageFinding(_)
+            | Self::UpdateFinding(_)
+            | Self::Reply(_)
+            | Self::ResolveThread(_)
+            | Self::WatchPr(_)
+            | Self::ArchiveMission(_) => true,
+            _ => false,
+        }
     }
 }
 
@@ -1588,7 +1518,7 @@ mod tests {
             };
         }
         crate::client::for_each_unary_rpc!(check);
-        assert_eq!(receipts, 100);
+        assert_eq!(receipts, 96);
     }
 
     #[test]
@@ -1694,7 +1624,6 @@ mod tests {
         assert_round_trip(Command::remove_import(meta(), copy_ref("imports")).unwrap());
         assert_round_trip(Command::unlink_pr(entity_meta("pr-1")).unwrap());
         assert_round_trip(Command::withdraw_merge(entity_meta("pr-1"), git_sha()).unwrap());
-        assert_round_trip(Command::create_project(meta(), workspace_ref()).unwrap());
         assert_round_trip(Command::generate_guide(meta(), git_sha()).unwrap());
         assert!(Command::generate_guide(meta(), "").is_err());
         assert!(Command::generate_guide(meta(), "   ").is_err());
@@ -1901,29 +1830,16 @@ mod tests {
         assert!(Command::generate_guide(meta(), "").is_err());
         assert!(Command::generate_guide(meta(), "   ").is_err());
         assert!(Command::generate_guide(meta(), git_sha().to_uppercase()).is_err());
-        assert!(Command::create_project(meta(), workspace_ref()).is_ok());
-        assert!(
-            Command::create_project(
-                meta(),
-                v1::Ref {
-                    kind: "workspace".into(),
-                    id: String::new(),
-                    ..Default::default()
-                }
-            )
-            .is_err()
-        );
-        assert!(
-            Command::create_project(
-                meta(),
-                v1::Ref {
-                    kind: "workspace".into(),
-                    id: "   ".into(),
-                    ..Default::default()
-                }
-            )
-            .is_err()
-        );
+        for id in ["", "   "] {
+            let workspace_ref = v1::Ref {
+                id: id.into(),
+                ..workspace_ref()
+            };
+            let settings = v1::ProjectSettings::default();
+            assert!(
+                Command::upsert_project(meta(), "Atlas", Some(workspace_ref), settings).is_err()
+            );
+        }
         let mut patch = v1::LeadScopePatch {
             clear_plan_node_id: true,
             plan_node_id: Some("node-1".into()),
@@ -1946,13 +1862,21 @@ mod tests {
         }
     }
 
+    fn send_attached(
+        meta: Option<v1::CommandMeta>,
+        message_ref: v1::Ref,
+        attachment_refs: Vec<v1::Ref>,
+    ) -> Result<Command, ClientError> {
+        Command::send_with_options(meta, message_ref, Vec::new(), None, false, attachment_refs)
+    }
+
     fn remediation_commands() -> Vec<Command> {
         vec![
             Command::docs_upsert(meta(), "domain/overview.md", b"---\n".to_vec(), 2).unwrap(),
             Command::docs_mark_verified(meta(), "doc-1", "ABCDEF1").unwrap(),
             Command::docs_rebuild_index(meta()),
             Command::set_project_repo(meta(), "project-1", "/srv/repo").unwrap(),
-            Command::send_with_attachments(
+            send_attached(
                 meta(),
                 import_ref(),
                 vec![artifact_ref("a-1"), artifact_ref("a-2")],
@@ -2013,7 +1937,7 @@ mod tests {
             };
         }
         crate::client::for_each_extended_unary_rpc!(check);
-        assert_eq!(receipts, 16);
+        assert_eq!(receipts, 15);
     }
 
     #[test]
@@ -2027,36 +1951,45 @@ mod tests {
     }
 
     #[test]
-    fn send_with_attachments_keeps_the_target_only_on_the_outer_meta() {
-        let command = Command::send_with_attachments(
+    fn an_attached_send_carries_its_refs_and_keeps_its_target_when_bound() {
+        let mut command = send_attached(
             entity_meta("entity-1"),
             import_ref(),
             vec![artifact_ref("a-1")],
         )
         .unwrap();
-        let Command::SendWithAttachments(request) = &command else {
+        command.bind("env-9", "dev-1");
+        let Command::Send(request) = &command else {
             panic!("wrong variant");
         };
-        let send = request.send.as_ref().unwrap();
-        assert!(send.meta.is_none());
-        assert_eq!(send.message_ref, Some(import_ref()));
-        let mut bound = command.clone();
-        bound.bind("env-9", "dev-1");
-        let Command::SendWithAttachments(request) = &bound else {
-            panic!("wrong variant");
-        };
-        assert!(request.send.as_ref().unwrap().meta.is_none());
-        assert_eq!(
-            request
-                .meta
-                .as_ref()
-                .unwrap()
-                .target
-                .as_ref()
-                .unwrap()
-                .environment_id,
-            "env-1"
-        );
+        assert_eq!(request.message_ref, Some(import_ref()));
+        assert_eq!(request.attachment_refs, [artifact_ref("a-1")]);
+        let target = request.meta.as_ref().unwrap().target.as_ref().unwrap();
+        assert_eq!(target.environment_id, "env-1");
+        assert_eq!(target.entity_id.as_deref(), Some("entity-1"));
+    }
+
+    #[test]
+    fn only_a_queued_send_is_resend_eligible() {
+        use v1::SendDeliveryMode::{Auto, Queue, Restart, Steer};
+        for (mode, eligible) in [
+            (None, false),
+            (Some(Auto), false),
+            (Some(Queue), true),
+            (Some(Steer), false),
+            (Some(Restart), false),
+        ] {
+            let send = Command::send_with_options(
+                meta(),
+                import_ref(),
+                Vec::new(),
+                mode,
+                false,
+                Vec::new(),
+            )
+            .unwrap();
+            assert_eq!(send.resend_eligible(), eligible, "{mode:?}");
+        }
     }
 
     #[test]
@@ -2085,27 +2018,22 @@ mod tests {
         assert!(Command::set_project_repo(meta(), "project-1", " ").is_err());
 
         let message = import_ref();
-        assert!(Command::send_with_attachments(meta(), v1::Ref::default(), vec![]).is_err());
-        assert!(Command::send_with_attachments(meta(), message.clone(), vec![]).is_ok());
+        assert!(send_attached(meta(), v1::Ref::default(), vec![]).is_err());
+        assert!(send_attached(meta(), message.clone(), vec![]).is_ok());
+        assert!(send_attached(meta(), message.clone(), vec![artifact_ref(" ")]).is_err());
         assert!(
-            Command::send_with_attachments(meta(), message.clone(), vec![artifact_ref(" ")])
-                .is_err()
-        );
-        assert!(
-            Command::send_with_attachments(
+            send_attached(
                 meta(),
                 message.clone(),
                 vec![artifact_ref("a-1"), artifact_ref("a-1")]
             )
             .is_err()
         );
-        assert!(
-            Command::send_with_attachments(meta(), message.clone(), vec![import_ref()]).is_err()
-        );
+        assert!(send_attached(meta(), message.clone(), vec![import_ref()]).is_err());
         let max = akort_proto::MAX_ATTACHMENTS_PER_ITEM;
         let refs = |n: usize| (0..n).map(|i| artifact_ref(&format!("a-{i}"))).collect();
-        assert!(Command::send_with_attachments(meta(), message.clone(), refs(max)).is_ok());
-        assert!(Command::send_with_attachments(meta(), message, refs(max + 1)).is_err());
+        assert!(send_attached(meta(), message.clone(), refs(max)).is_ok());
+        assert!(send_attached(meta(), message, refs(max + 1)).is_err());
 
         let push = |platform: &str, token: &str, unregister: bool| {
             Command::register_push_token(
@@ -2260,23 +2188,31 @@ mod tests {
                 vec![cite.clone()],
                 Some(v1::SendDeliveryMode::Auto),
                 true,
+                Vec::new(),
             )
             .unwrap(),
         );
         assert_round_trip(
-            Command::send_with_attachments_and_options(
+            Command::send_with_options(
                 meta(),
                 import_ref(),
-                vec![artifact_ref("a-1")],
                 vec![cite.clone()],
                 Some(v1::SendDeliveryMode::Restart),
                 true,
+                vec![artifact_ref("a-1")],
             )
             .unwrap(),
         );
         let restart = |mode| {
-            Command::send_with_options(meta(), import_ref(), vec![cite.clone()], Some(mode), true)
-                .and_then(|command| command.expecting_turn("turn-7".into()))
+            Command::send_with_options(
+                meta(),
+                import_ref(),
+                vec![cite.clone()],
+                Some(mode),
+                true,
+                Vec::new(),
+            )
+            .and_then(|command| command.expecting_turn("turn-7".into()))
         };
         assert_round_trip(restart(v1::SendDeliveryMode::Restart).unwrap());
         assert!(restart(v1::SendDeliveryMode::Queue).is_err());
@@ -2297,6 +2233,7 @@ mod tests {
                 vec![cite],
                 Some(v1::SendDeliveryMode::Steer),
                 true,
+                Vec::new(),
             )
             .is_err()
         );

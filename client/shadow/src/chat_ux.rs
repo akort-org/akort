@@ -183,18 +183,12 @@ pub(super) fn promote_next_queued_send(
     let next_id = w
         .thread_queue(&thread)
         .into_iter()
-        .find(|item| {
-            !item.held
-                && item.claim_id.is_none()
-                && w.queued_send_meta.contains_key(ref_id(&item.r#ref))
-        })
+        .find(|item| !item.held && item.claim_id.is_none())
         .map(|item| ref_id(&item.r#ref).to_owned());
     let Some(item_id) = next_id else {
         return false;
     };
-    let Some(rec) = w.queued_send_meta.remove(&item_id) else {
-        return false;
-    };
+    let rec = w.queued_send_mut(&item_id).clone();
     w.delete_queue(&item_id);
     if rec.fresh_context {
         emit_context_cleared_marker(w, agent_id, &item_id);
@@ -261,18 +255,28 @@ pub(super) fn dispatch_goal(w: &mut World, agent_id: &str, goal: &str) {
     w.ack_authorized_send(agent_id);
 }
 
-pub(super) fn execute_send(
-    w: &mut World,
-    ctx: &Ctx,
-    req: &v1::SendRequest,
-    attachments: Vec<v1::Attachment>,
-) -> Outcome {
+/// The fences of every Send mode: the mission's owner epoch and the agent's revision, each unset at 0.
+fn check_send_fences(w: &World, ctx: &Ctx, agent_id: &str) -> Result<(), Rejection> {
+    let rec = &w.agents[agent_id];
+    if ctx.target.owner_epoch != 0 {
+        let current = w.missions.get(&rec.mission_id).map_or(0, |m| m.owner_epoch);
+        check_revision(ctx.target.owner_epoch, current)?;
+    }
+    if ctx.expected_revision != 0 {
+        check_revision(ctx.expected_revision, ref_rev(&rec.agent.r#ref))?;
+    }
+    Ok(())
+}
+
+pub(super) fn execute_send(w: &mut World, ctx: &Ctx, req: &v1::SendRequest) -> Outcome {
     akort_proto::validate_send_request(req).map_err(|_| issue(v1::IssueCode::InvalidArgument))?;
     let delivery_mode =
         akort_proto::optional_enum::<v1::SendDeliveryMode>("delivery_mode", req.delivery_mode)
             .map_err(|_| issue(v1::IssueCode::InvalidArgument))?;
 
     let agent_id = w.ctx_agent(ctx)?;
+    check_send_fences(w, ctx, &agent_id)?;
+    let attachments = w.send_attachments(&req.attachment_refs)?;
     let stored_target = w.agent_stored_target(&agent_id);
     let (thread, mission_id, state) = {
         let rec = &w.agents[&agent_id];
@@ -563,3 +567,6 @@ impl Shared {
         })
     }
 }
+
+#[cfg(test)]
+mod tests;

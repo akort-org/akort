@@ -664,8 +664,11 @@ fn fresh_state_reaches_create_project_without_demo_seed(cx: &mut TestAppContext)
             }
         };
 
+    let create = |name: &str, workspace: v1::Ref| {
+        store.upsert_project(None, name, Some(workspace), Default::default(), Some(0))
+    };
     let refused = rt
-        .block_on(store.create_project(workspace("repo_binding", "repo")))
+        .block_on(create("repo", workspace("repo_binding", "repo")))
         .expect("the host answers");
     assert_eq!(
         refused.phase,
@@ -674,7 +677,7 @@ fn fresh_state_reaches_create_project_without_demo_seed(cx: &mut TestAppContext)
     );
     let fresh_path = temp.path_str();
     let accepted = rt
-        .block_on(store.create_project(workspace("workspace", &fresh_path)))
+        .block_on(create("fresh", workspace("workspace", &fresh_path)))
         .expect("the host answers");
     assert_eq!(
         accepted.phase,
@@ -1284,7 +1287,7 @@ fn snapshot_manifest(kind: &str, item_count: u64, duplicate_count: u64) -> v1::I
 }
 
 #[test]
-fn import_source_kind_covers_all_five_flavors_and_backend_aliases() {
+fn import_source_kind_covers_all_five_flavors_and_refuses_aliases() {
     use ImportSourceKind::{ClaudeCode, Codex, Repo, Session, T3Code};
     assert_eq!(
         ImportSourceKind::ALL,
@@ -1343,15 +1346,18 @@ fn import_source_kind_covers_all_five_flavors_and_backend_aliases() {
         assert_eq!(built.environment_id, ENV_LOCAL);
     }
 
-    for (alias, expected) in [
-        ("umcode", T3Code),
-        ("t3", T3Code),
-        ("claude", ClaudeCode),
-        ("codex_cli", Codex),
+    for unknown in [
+        "",
+        "git",
+        "REPO",
+        "imports",
+        "codex-cli",
+        "folder",
+        "umcode",
+        "t3",
+        "claude",
+        "codex_cli",
     ] {
-        assert_eq!(ImportSourceKind::from_ref_kind(alias), Some(expected));
-    }
-    for unknown in ["", "git", "REPO", "imports", "codex-cli"] {
         assert_eq!(ImportSourceKind::from_ref_kind(unknown), None, "{unknown}");
     }
 
@@ -1585,10 +1591,18 @@ fn disabled_mcp_notice_covers_snapshots_manifests_and_mcp_items() {
         Some(&session_manifest),
         &[]
     ));
-    for backend_kind in ["t3_code", "umcode", "claude", "claude_code", "codex_cli"] {
+    for (backend_kind, shown) in [
+        ("t3_code", true),
+        ("claude_code", true),
+        ("codex", true),
+        ("umcode", false),
+        ("claude", false),
+        ("codex_cli", false),
+    ] {
         let manifest = snapshot_manifest(backend_kind, 1, 0);
-        assert!(
+        assert_eq!(
             should_show_disabled_mcp_notice(ImportSourceKind::Repo, Some(&manifest), &[]),
+            shown,
             "{backend_kind}"
         );
     }

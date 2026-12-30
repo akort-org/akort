@@ -1,16 +1,11 @@
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
-use akort_client::{
-    AkortStore, Command, DeviceScope, list_transcript_bounded_request, v1,
-    validate_transcript_attachments,
-};
+use akort_client::{Command, list_transcript_bounded_request, v1, validate_transcript_attachments};
 
-use crate::outbox::{ClaimKind, MobileDeviceStorage, OutboxClaim};
 use crate::records::{
     MobileAccountDrainPolicy, MobileAccountLifecycleStatus, MobileError, MobileFallbackPolicy,
-    MobileMission, MobileNeedsYouRequest, MobileReceipt, MobileReceiptPhase,
-    MobileRecoveryLeadsPage, MobileRequestAnswer, MobileResumeAllResult, MobileSteerMethod,
+    MobileMission, MobileNeedsYouRequest, MobileReceipt, MobileRecoveryLeadsPage,
+    MobileRequestAnswer, MobileResumeAllResult, MobileSteerMethod, project_mission,
     project_owner_request, project_receipt, project_recovery_lead, project_resume_all, ref_id,
     ref_rev, ts_ms,
 };
@@ -280,32 +275,6 @@ fn validate_deep_link_segment(segment: &str) -> Result<(), MobileError> {
     Ok(())
 }
 
-fn project_mission(m: &v1::Mission) -> MobileMission {
-    let counts = m.counts.unwrap_or_default();
-    let pause_phase = m
-        .pause_phase
-        .and_then(|p| v1::PausePhase::try_from(p).ok())
-        .map_or_else(|| "Live".to_owned(), |p| format!("{p:?}"));
-    MobileMission {
-        id: ref_id(&m.r#ref),
-        revision: ref_rev(&m.r#ref),
-        project_id: m.project_id.clone(),
-        root_id: m.root_id.clone(),
-        title: m.title.clone(),
-        pause_phase,
-        running_count: counts.running,
-        waiting_count: counts.waiting,
-        needs_you_count: counts.needs_you,
-        queued_count: counts.queued,
-        done_count: counts.done,
-        failed_count: counts.failed,
-        stopped_count: counts.stopped,
-        request_count: m.request_count,
-        stale_since_ms: ts_ms(m.stale_since),
-        archived: m.archived,
-    }
-}
-
 fn project_device(device: &v1::Device) -> MobilePairedDevice {
     MobilePairedDevice {
         id: ref_id(&device.r#ref),
@@ -331,178 +300,8 @@ fn project_marker(marker: &v1::Marker) -> MobileMarker {
     }
 }
 
-/// Shared outbox flush runner used by both explicit `flush_outbox` and automatic reconnect/resume flush.
-pub(crate) async fn flush_outbox_async(
-    store: AkortStore,
-    scope: DeviceScope,
-    storage: Arc<MobileDeviceStorage>,
-) -> Result<Vec<MobileReceipt>, MobileError> {
-    let mut out = Vec::new();
-    // Rows awaiting reconciliation stay claimed through restore; each settled intent retires its row as it commits.
-    let mut reconciling = Vec::new();
-    for id in storage.queued_with_intents(&scope)? {
-        reconciling.extend(OutboxClaim::take(
-            &storage,
-            &scope,
-            &id,
-            ClaimKind::Reconciling,
-        )?);
-    }
-    let restored = store.restore_outbox().await.map_err(MobileError::from);
-    drop(reconciling);
-    let restored = restored?;
-    out.extend(restored.iter().map(project_receipt));
-
-    let ids: Vec<String> = storage
-        .list_offline_queue(&scope)?
-        .into_iter()
-        .map(|entry| entry.client_request_id)
-        .collect();
-    for id in ids {
-        // The claim pins the entry's latest body until the send settles; edit and cancel refuse it meanwhile.
-        let Some(claim) = OutboxClaim::take(&storage, &scope, &id, ClaimKind::Submitting)? else {
-            continue;
-        };
-        let entry = claim.entry().clone();
-        let lookup = store
-            .receipt(v1::ReceiptQuery {
-                environment_id: scope.environment_id.clone(),
-                device_id: scope.device_id.clone(),
-                client_request_id: entry.client_request_id.clone(),
-            })
-            .await
-            .map_err(MobileError::from)?;
-        if let Some(v1::receipt_lookup::Lookup::Receipt(existing)) = lookup.lookup {
-            claim.complete()?;
-            out.push(project_receipt(&existing));
-            continue;
-        }
-
-        let message_ref = store
-            .stage(
-                v1::StagePurpose::MessageBody,
-                entry.body.clone().into_bytes(),
-            )
-            .await
-            .map_err(MobileError::from)?;
-        let agent_id = store
-            .snapshot()
-            .agent_by_thread(&entry.thread_id)
-            .and_then(|a| a.r#ref.as_ref().map(|r| r.id.clone()));
-        let request = v1::QueueRequest {
-            meta: Some(v1::CommandMeta {
-                client_request_id: entry.client_request_id.clone(),
-                target: Some(v1::Target {
-                    environment_id: scope.environment_id.clone(),
-                    thread_id: Some(entry.thread_id.clone()),
-                    entity_id: agent_id,
-                    owner_epoch: entry.owner_epoch,
-                    ..Default::default()
-                }),
-                expected_revision: entry.expected_revision,
-                device_id: scope.device_id.clone(),
-            }),
-            message_ref: Some(message_ref),
-        };
-        let receipt = store
-            .submit(Command::Queue(request))
-            .await
-            .map_err(MobileError::from)?;
-        claim.complete()?;
-        out.push(project_receipt(&receipt));
-    }
-    Ok(out)
-}
-
 #[uniffi::export]
 impl MobileSession {
-    pub fn send_message(
-        &self,
-        thread_id: String,
-        text: String,
-    ) -> Result<MobileReceipt, MobileError> {
-        self.ensure_online("send_message")?;
-        let receipt = self
-            .runtime
-            .block_on(self.store.send_message(&thread_id, &text))
-            .map_err(MobileError::from)?;
-        Ok(project_receipt(&receipt))
-    }
-
-    pub fn queue_message(
-        &self,
-        thread_id: String,
-        text: String,
-    ) -> Result<MobileReceipt, MobileError> {
-        self.queue_message_fenced(thread_id, text, 0, 0)
-    }
-
-    /// Queues a message with explicit `expected_revision` and `owner_epoch` fences persisted in the outbox.
-    pub fn queue_message_fenced(
-        &self,
-        thread_id: String,
-        text: String,
-        expected_revision: u64,
-        owner_epoch: u64,
-    ) -> Result<MobileReceipt, MobileError> {
-        self.ensure_open()?;
-        if self.is_offline() {
-            let entry = self.storage.enqueue_offline_queue_fenced(
-                &self.scope,
-                &thread_id,
-                &text,
-                expected_revision,
-                owner_epoch,
-            )?;
-            self.notify_local_change();
-            return Ok(MobileReceipt {
-                client_request_id: entry.client_request_id,
-                phase: MobileReceiptPhase::PendingOffline,
-                revision: 0,
-                result_id: None,
-                issue_code: None,
-            });
-        }
-        if expected_revision == 0 && owner_epoch == 0 {
-            let receipt = self
-                .runtime
-                .block_on(self.store.queue_message(&thread_id, &text))
-                .map_err(MobileError::from)?;
-            return Ok(project_receipt(&receipt));
-        }
-        let store = self.store.clone();
-        let scope = self.scope.clone();
-        let receipt = self
-            .runtime
-            .block_on(async move {
-                let message_ref = store
-                    .stage(v1::StagePurpose::MessageBody, text.into_bytes())
-                    .await?;
-                let agent_id = store
-                    .snapshot()
-                    .agent_by_thread(&thread_id)
-                    .and_then(|a| a.r#ref.as_ref().map(|r| r.id.clone()));
-                let request = v1::QueueRequest {
-                    meta: Some(v1::CommandMeta {
-                        client_request_id: String::new(),
-                        target: Some(v1::Target {
-                            environment_id: scope.environment_id,
-                            thread_id: Some(thread_id),
-                            entity_id: agent_id,
-                            owner_epoch,
-                            ..Default::default()
-                        }),
-                        expected_revision,
-                        device_id: scope.device_id,
-                    }),
-                    message_ref: Some(message_ref),
-                };
-                store.submit(Command::Queue(request)).await
-            })
-            .map_err(MobileError::from)?;
-        Ok(project_receipt(&receipt))
-    }
-
     pub fn revoke_device(&self, device_id: String) -> Result<MobileReceipt, MobileError> {
         self.ensure_online("revoke_device")?;
         if device_id.trim().is_empty() || device_id.chars().any(char::is_control) {
@@ -526,7 +325,7 @@ impl MobileSession {
             .runtime
             .block_on(self.store.submit(Command::RevokeDevice(request)))
             .map_err(MobileError::from)?;
-        Ok(project_receipt(&receipt))
+        project_receipt(&receipt)
     }
 
     pub fn register_push_token(
@@ -556,7 +355,7 @@ impl MobileSession {
                 false,
             ))
             .map_err(MobileError::from)?;
-        Ok(project_receipt(&receipt))
+        project_receipt(&receipt)
     }
 
     pub fn unregister_push_token(
@@ -575,7 +374,7 @@ impl MobileSession {
                 true,
             ))
             .map_err(MobileError::from)?;
-        Ok(project_receipt(&receipt))
+        project_receipt(&receipt)
     }
 
     /// Cursor-paged transcript read forwarding `page_size` and `page_token` plus optional bounds.
@@ -789,7 +588,7 @@ impl MobileSession {
                 promote_item_id,
             ))
             .map_err(MobileError::from)?;
-        Ok(project_receipt(&receipt))
+        project_receipt(&receipt)
     }
 
     pub fn stop_agent(
@@ -802,7 +601,7 @@ impl MobileSession {
             .runtime
             .block_on(self.store.stop_agent(&agent_id, &turn_id))
             .map_err(MobileError::from)?;
-        Ok(project_receipt(&receipt))
+        project_receipt(&receipt)
     }
 
     pub fn pause_tree(&self, mission_id: String) -> Result<MobileReceipt, MobileError> {
@@ -811,7 +610,7 @@ impl MobileSession {
             .runtime
             .block_on(self.store.pause_tree(&mission_id))
             .map_err(MobileError::from)?;
-        Ok(project_receipt(&receipt))
+        project_receipt(&receipt)
     }
 
     pub fn resume_tree(&self, mission_id: String) -> Result<MobileReceipt, MobileError> {
@@ -820,7 +619,7 @@ impl MobileSession {
             .runtime
             .block_on(self.store.resume_tree(&mission_id))
             .map_err(MobileError::from)?;
-        Ok(project_receipt(&receipt))
+        project_receipt(&receipt)
     }
 
     pub fn answer_request(
@@ -855,7 +654,7 @@ impl MobileSession {
                 store.answer_request(&request_id, wire_answer).await
             })
             .map_err(MobileError::from)?;
-        Ok(project_receipt(&receipt))
+        project_receipt(&receipt)
     }
 
     /// Resumes with a caller-held UUIDv7 idempotency key, so a retry after a lost reply is deduplicated.
@@ -952,7 +751,7 @@ impl MobileSession {
                 drain_policy.into(),
             ))
             .map_err(MobileError::from)?;
-        Ok(project_receipt(&receipt))
+        project_receipt(&receipt)
     }
 
     pub fn set_fallback_policy(
@@ -1019,18 +818,7 @@ impl MobileSession {
             .runtime
             .block_on(self.store.set_fallback_policy(wire_policy, wire_entries))
             .map_err(MobileError::from)?;
-        Ok(project_receipt(&receipt))
-    }
-
-    pub fn flush_outbox(&self) -> Result<Vec<MobileReceipt>, MobileError> {
-        self.ensure_online("flush_outbox")?;
-        let receipts = self.runtime.block_on(flush_outbox_async(
-            self.store.clone(),
-            self.scope.clone(),
-            self.storage.clone(),
-        ))?;
-        self.notify_local_change();
-        Ok(receipts)
+        project_receipt(&receipt)
     }
 }
 

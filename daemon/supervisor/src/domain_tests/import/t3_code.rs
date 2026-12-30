@@ -18,7 +18,7 @@ async fn t3_code_migration_creates_real_entities_and_removes_atomically() {
         .into_owned();
     let root = seed_t3_dir(&source.0, &repo_root, &plain_root, &missing_root);
 
-    let daemon = AkortDaemon::open(DaemonConfig::new(&state.0)).expect("open daemon");
+    let daemon = crate::domain_tests::open(DaemonConfig::new(&state.0)).expect("open daemon");
     daemon
         .host(move |tx| {
             tx.put(v1::Harness {

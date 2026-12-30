@@ -753,7 +753,7 @@ async fn t8e_revoking_lease_defers_apply() {
         tx.put(v1::Lease {
             r#ref: Some(tx.make_ref("leases", "lease-h3", 1)),
             holder_id: LEAD.into(),
-            revoking: true,
+            state: Some(v1::LeaseState::Revoking as i32),
             ..Default::default()
         });
     })

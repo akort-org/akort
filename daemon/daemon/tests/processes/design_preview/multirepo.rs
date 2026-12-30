@@ -42,6 +42,7 @@ async fn a_project_with_only_a_tracked_folder_renders() {
                 r#ref: Some(tx.make_ref("missions", MISSION, 1)),
                 project_id: PROJECT.to_owned(),
                 title: MISSION.to_owned(),
+                owner_epoch: 1,
                 ..Default::default()
             });
             let mission = MissionMeta {

@@ -1,4 +1,4 @@
-import type { RevocationEnvelope } from "./types";
+import { NAMESPACE_PATTERN, type RevocationEnvelope } from "./types";
 
 const encoder = new TextEncoder();
 // DER PKCS#8 prefix for a raw 32-byte Ed25519 private seed.
@@ -14,12 +14,13 @@ export class SigningError extends Error {
 }
 
 export function revocationCanonicalString(
+  namespace: string,
   environmentId: string,
   deviceId: string,
   issuedAtMs: number,
   nonceB64: string,
 ): string {
-  return `akort-revocation-v1\n${environmentId}\n${deviceId}\n${issuedAtMs}\n${nonceB64}`;
+  return `akort-revocation-v2\n${namespace}\n${environmentId}\n${deviceId}\n${issuedAtMs}\n${nonceB64}`;
 }
 
 export function base64UrlEncode(bytes: Uint8Array): string {
@@ -34,8 +35,12 @@ export function base64UrlDecode(text: string): Uint8Array<ArrayBuffer> {
   try {
     return Uint8Array.from(atob(padded), (char) => char.charCodeAt(0));
   } catch {
-    throw new SigningError("seed is not valid base64url");
+    throw new SigningError("value is not valid base64url");
   }
+}
+
+function hexEncode(bytes: Uint8Array): string {
+  return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
 function hexDecode(text: string): Uint8Array<ArrayBuffer> {
@@ -44,14 +49,34 @@ function hexDecode(text: string): Uint8Array<ArrayBuffer> {
   return bytes;
 }
 
-export function parseSeed(input: string): Uint8Array<ArrayBuffer> {
+function parseKey32(input: string, label: string): Uint8Array<ArrayBuffer> {
   const trimmed = input.trim();
-  const seed = /^[0-9a-fA-F]{64}$/.test(trimmed) ? hexDecode(trimmed) : base64UrlDecode(trimmed);
-  if (seed.length !== 32) throw new SigningError("seed must be exactly 32 bytes (64 hex chars or base64url)");
-  return seed;
+  const isHex = /^[0-9a-fA-F]{64}$/.test(trimmed);
+  if (!isHex && !/^[A-Za-z0-9+/_-]{43}=?$/.test(trimmed)) {
+    throw new SigningError(`${label} must be exactly 32 bytes (64 hex characters or base64url)`);
+  }
+  return isHex ? hexDecode(trimmed) : base64UrlDecode(trimmed);
+}
+
+export function parseSeed(input: string): Uint8Array<ArrayBuffer> {
+  return parseKey32(input, "seed");
+}
+
+// A hex public key and a namespace look alike, so the caller must say which one it holds.
+export type NamespaceSource = "env_pub" | "namespace";
+
+export async function resolveNamespace(source: NamespaceSource, input: string): Promise<string> {
+  if (source === "env_pub") {
+    const digest = await crypto.subtle.digest("SHA-256", parseKey32(input, "environment public key"));
+    return hexEncode(new Uint8Array(digest));
+  }
+  const namespace = input.trim().toLowerCase();
+  if (!NAMESPACE_PATTERN.test(namespace)) throw new SigningError("namespace must be exactly 64 hex characters");
+  return namespace;
 }
 
 export interface SignRevocationInput {
+  namespace: string;
   environment_id: string;
   device_id: string;
   issued_at_ms?: number;
@@ -77,9 +102,9 @@ export async function importOperatorSeed(input: string): Promise<OperatorSigner>
     const operatorPubB64 = jwk.x;
     return {
       operatorPubB64,
-      async signRevocation({ environment_id, device_id, issued_at_ms = Date.now() }) {
+      async signRevocation({ namespace, environment_id, device_id, issued_at_ms = Date.now() }) {
         const nonce_b64 = base64UrlEncode(crypto.getRandomValues(new Uint8Array(16)));
-        const canonical = revocationCanonicalString(environment_id, device_id, issued_at_ms, nonce_b64);
+        const canonical = revocationCanonicalString(namespace, environment_id, device_id, issued_at_ms, nonce_b64);
         const signature = await crypto.subtle.sign({ name: "Ed25519" }, privateKey, encoder.encode(canonical));
         return {
           environment_id,

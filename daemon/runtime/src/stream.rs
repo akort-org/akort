@@ -203,13 +203,7 @@ fn collection_matches(collection: &str, kind: &str) -> bool {
     match collection {
         "plan" => matches!(
             kind,
-            "plan_nodes"
-                | "findings"
-                | "edges"
-                | "file_locks"
-                | "milestones"
-                | "landing_stages"
-                | "structural_changes"
+            "plan_nodes" | "findings" | "edges" | "file_locks" | "milestones" | "landing_stages"
         ),
         "routing" => matches!(
             kind,
@@ -307,12 +301,9 @@ enum Served {
     Peer,
 }
 
-/// Whether the caller must prove each read: a paired device or a relaying peer. Owner, agent and
-/// legacy-device callers carry no proof and are served as before.
-fn proof_required(daemon: &AkortDaemon, ctx: &ConnCtx, actor: &Actor) -> bool {
-    ctx.mesh_peer.is_some()
-        || (matches!(actor.kind, ActorKind::Device)
-            && daemon.mesh().device_grant(&actor.device).is_some())
+/// Whether the caller must prove each read: every device and every relaying peer. Owner and agent callers do not.
+fn proof_required(ctx: &ConnCtx, actor: &Actor) -> bool {
+    ctx.mesh_peer.is_some() || matches!(actor.kind, ActorKind::Device)
 }
 
 const NOT_SERVED: &str = "stream environment is not served by this host";
@@ -331,7 +322,7 @@ async fn route(
     if ctx.mesh_peer.is_some() {
         return Err(Status::not_found(NOT_SERVED));
     }
-    if !proof_required(daemon, ctx, actor) {
+    if !proof_required(ctx, actor) {
         return Err(Status::not_found(NO_LOCAL_PEER_STREAMS));
     }
     pinned_peer(daemon, environment)
@@ -419,7 +410,7 @@ async fn admit(
         scope_digest: &subscribe_request_scope_digest(request),
     };
     let authorized = match served {
-        Served::Here if !proof_required(daemon, ctx, actor) => return Ok((None, actor.clone())),
+        Served::Here if !proof_required(ctx, actor) => return Ok((None, actor.clone())),
         Served::Here => {
             let proof = request
                 .read_proof
@@ -1073,6 +1064,29 @@ mod tests {
                 ended: false,
             },
         )
+    }
+
+    #[tokio::test]
+    async fn a_device_without_a_grant_cannot_stream_with_or_without_a_proof() {
+        let (dir, clock) = (TempDir::new(), Arc::new(FakeBootClock::new(T0)));
+        let daemon = open(&dir, &clock).await;
+        let ungranted = || Actor::device("owner", "tablet");
+        let tls = || ConnCtx {
+            transport: Transport::Tls,
+            device_static: None,
+            ..direct()
+        };
+        for (request, code) in [
+            (subscribe("env-a", 1), tonic::Code::Unauthenticated),
+            (
+                proved(subscribe("env-a", 1), 1, 60_000),
+                tonic::Code::PermissionDenied,
+            ),
+        ] {
+            let (_tx, mut frames) = open_stream(&daemon, ungranted(), tls(), request);
+            let refused = first_error(&mut frames).await;
+            assert_eq!(refused.code(), code, "{refused:?}");
+        }
     }
 
     #[tokio::test]

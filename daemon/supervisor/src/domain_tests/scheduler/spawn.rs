@@ -5,7 +5,7 @@ use crate::staging::target_key;
 #[tokio::test]
 async fn implement_slice_cap_boundaries() {
     let dir = std::env::temp_dir().join(format!("akort-slice-cap-{}", uuid::Uuid::now_v7()));
-    let daemon = AkortDaemon::open(
+    let daemon = crate::domain_tests::open(
         DaemonConfig::new(&dir)
             .with_clock(Arc::new(ManualClock::new(at(10, 50))))
             .with_atlas_seed(),
@@ -51,7 +51,7 @@ async fn implement_slice_cap_boundaries() {
 #[tokio::test]
 async fn delegate_custom_requires_a_configured_non_canonical_role() {
     let dir = std::env::temp_dir().join(format!("akort-custom-role-{}", uuid::Uuid::now_v7()));
-    let daemon = AkortDaemon::open(
+    let daemon = crate::domain_tests::open(
         DaemonConfig::new(&dir)
             .with_clock(Arc::new(ManualClock::new(at(10, 50))))
             .with_atlas_seed(),
@@ -195,7 +195,7 @@ async fn inline_task_text_is_staged_and_queued_to_the_child() {
 async fn spawn_task_ref_queues_one_initial_message_and_never_orphans() {
     use crate::daemon::Actor;
     let dir = std::env::temp_dir().join(format!("akort-task-ref-{}", uuid::Uuid::now_v7()));
-    let daemon = AkortDaemon::open(
+    let daemon = crate::domain_tests::open(
         DaemonConfig::new(&dir)
             .with_clock(Arc::new(ManualClock::new(at(10, 50))))
             .with_atlas_seed(),

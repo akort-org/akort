@@ -505,10 +505,10 @@ fn mode_string(mode: u32) -> String {
 }
 
 fn severity(entry: &v1::VerificationEntry) -> u8 {
-    match entry.status() {
-        Status::Passed | Status::Unspecified => 0,
-        Status::MetadataChanged => 1,
-        Status::Failed => 2,
+    match super::entry_status(entry) {
+        Ok(Status::Passed) => 0,
+        Ok(Status::MetadataChanged) => 1,
+        Ok(Status::Failed) => 2,
         _ => 3,
     }
 }
@@ -833,7 +833,8 @@ mod tests {
     }
 
     fn status_of(entry: &v1::VerificationEntry) -> (Status, Option<&str>) {
-        (entry.status(), entry.reason.as_deref())
+        let status = super::super::entry_status(entry).expect("a known status");
+        (status, entry.reason.as_deref())
     }
 
     fn numbered_lines(n: usize) -> String {

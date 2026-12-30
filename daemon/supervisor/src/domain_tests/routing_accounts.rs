@@ -3,7 +3,7 @@ use std::sync::Arc;
 use rusqlite::params;
 
 use crate::cliproxy_refresh::recover_moves_with_reader;
-use crate::daemon::{AkortDaemon, DaemonConfig};
+use crate::daemon::DaemonConfig;
 use crate::routing::accounts::test_support::{Dir, PROXY, Shown, insert, local};
 use crate::routing::accounts::{
     Binding, MOVE_AGENT_ID, MOVE_REASON, MoveOutcome, NewAccount, SecretScheme, account_secret_ref,
@@ -14,7 +14,7 @@ use crate::routing::accounts::{
 #[tokio::test]
 async fn f210_async_recovery_reads_upstream_then_rolls_a_pending_move_back() {
     let dir = Dir::new();
-    let daemon = AkortDaemon::open(DaemonConfig::new(dir.0.join("state"))).unwrap();
+    let daemon = crate::domain_tests::open(DaemonConfig::new(dir.0.join("state"))).unwrap();
     let shown = Arc::new(Shown::default());
     assert!(
         recover_moves_with_reader(&daemon, shown.clone())

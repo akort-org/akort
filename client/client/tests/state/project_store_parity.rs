@@ -503,7 +503,6 @@ async fn project_scoped_list_and_sync_events_parity() {
     );
     assert_eq!(s, g);
     assert_eq!(s.records_a, vec!["proj-scope-a"]);
-    assert_eq!(s.legacy_a, vec!["proj-scope-a"]);
     assert_eq!(s.hydrated_a_only, vec!["proj-scope-a"]);
     assert_eq!(s.hydrated_a_and_b, vec!["proj-scope-a", "proj-scope-b"]);
     assert_eq!(s.stream_saw_a_mission_agent_transcript, (true, true, true));
@@ -521,7 +520,7 @@ async fn shadow_and_live_daemon_project_security_and_admission_parity() {
     assert!(s.phone_metadata_ok && s.tracked_folder_preserved);
     let bad = (Rejected, Some(InvalidArgument));
     assert_eq!(s.admission_rejects, (bad, bad, bad, bad));
-    assert!(!s.legacy_dir_favicon_found);
-    assert_eq!(s.legacy_dir_mission_rejected, bad);
+    assert_eq!(s.unadmitted_dir_binding, (true, bad));
+    assert_eq!(s.unadmitted_folder_mission, bad);
     assert!(s.id_collision_safe);
 }

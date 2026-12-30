@@ -1,5 +1,6 @@
 mod chat;
 mod paste_code_host;
+mod receipts;
 mod settings;
 mod shell;
 mod ui_sources;

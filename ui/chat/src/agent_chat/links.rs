@@ -1,13 +1,11 @@
 //! Workspace-scoped `file:line` link resolution and token extraction.
 
-use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
 
-use gpui::{App, Context, Global};
+use gpui::{App, Global};
 
-use crate::v1;
 use akort_ui_session::session::DesktopSession;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,9 +48,6 @@ impl std::error::Error for LinkError {}
 #[derive(Debug, Default)]
 pub struct FileLinkState {
     pub workspace_root_override: Option<PathBuf>,
-    pub project_roots: HashMap<(String, String), PathBuf>,
-    checked_project_keys: HashSet<(String, String)>,
-    in_flight_project_keys: HashSet<(String, String)>,
     pub last_activated: Option<WorkspaceFileLink>,
     pub activation_history: Vec<WorkspaceFileLink>,
 }
@@ -71,14 +66,6 @@ fn valid_workspace_path(raw: &str) -> Option<PathBuf> {
     (path.is_absolute() && path.parent().is_some()).then(|| path.to_path_buf())
 }
 
-fn session_environment_id(session: &DesktopSession) -> &str {
-    if !session.snapshot.environment_id.is_empty() {
-        session.snapshot.environment_id.as_str()
-    } else {
-        session.store.scope().environment_id.as_str()
-    }
-}
-
 fn active_mission_id_for_session(session: &DesktopSession) -> Option<String> {
     let inline = session.inline_agent.as_ref().map(|t| t.mission_id.as_str());
     if let Some(id) = inline.filter(|id| !id.is_empty()) {
@@ -95,67 +82,6 @@ fn active_project_id_for_session(session: &DesktopSession) -> Option<String> {
     let mid = active_mission_id_for_session(session)?;
     let pid = &session.snapshot.missions.get(&mid)?.project_id;
     (!pid.is_empty()).then(|| pid.clone())
-}
-
-pub fn cache_project_roots(env_id: &str, projects: &[v1::Project], cx: &mut App) {
-    let state = cx.default_global::<FileLinkState>();
-    state.project_roots.retain(|(env, _), _| env != env_id);
-    for project in projects {
-        let Some(project_id) = project
-            .r#ref
-            .as_ref()
-            .map(|r| r.id.as_str())
-            .filter(|id| !id.is_empty())
-        else {
-            continue;
-        };
-        let key = (env_id.to_owned(), project_id.to_owned());
-        state.checked_project_keys.insert(key.clone());
-        if let Some(path) = project
-            .workspace_ref
-            .as_ref()
-            .and_then(|workspace| valid_workspace_path(&workspace.id))
-        {
-            state.project_roots.insert(key, path);
-        }
-    }
-}
-
-pub fn ensure_project_roots_loaded(session: &DesktopSession, cx: &mut Context<DesktopSession>) {
-    let env_id = session_environment_id(session).to_owned();
-    let Some(project_id) = active_project_id_for_session(session) else {
-        return;
-    };
-    if env_id.is_empty() {
-        return;
-    }
-    let key = (env_id.clone(), project_id);
-    {
-        let state = cx.default_global::<FileLinkState>();
-        if state.checked_project_keys.contains(&key) || state.in_flight_project_keys.contains(&key)
-        {
-            return;
-        }
-        state.in_flight_project_keys.insert(key.clone());
-    }
-    let rpc = session
-        .store
-        .client()
-        .list_projects(v1::ListProjectsRequest { window: None });
-    let handle = session.rt.spawn(rpc);
-    cx.spawn(async move |this, cx| {
-        let outcome = handle.await;
-        let _ = this.update(cx, |_, cx| {
-            let state = cx.default_global::<FileLinkState>();
-            state.in_flight_project_keys.remove(&key);
-            state.checked_project_keys.insert(key.clone());
-            if let Ok(Ok(response)) = outcome {
-                cache_project_roots(&env_id, &response.rows, cx);
-                cx.notify();
-            }
-        });
-    })
-    .detach();
 }
 
 pub fn workspace_root(cx: &App) -> PathBuf {
@@ -212,26 +138,19 @@ pub fn workspace_root_for_target(
             return valid_workspace_path(first);
         }
     }
-    if let Some(pid) = target_project_id.as_deref() {
-        let env_id = session_environment_id(session);
-        if let Some(root) = cx
-            .try_global::<FileLinkState>()
-            .and_then(|s| s.project_roots.get(&(env_id.to_owned(), pid.to_owned())))
-        {
-            return Some(root.clone());
+    if let Some(project) = target_project_id
+        .as_deref()
+        .and_then(|pid| session.snapshot.projects.get(pid))
+    {
+        let workspace = project.workspace_ref.as_ref().map_or("", |w| w.id.trim());
+        if let Some(root) = valid_workspace_path(workspace) {
+            return Some(root);
         }
-        let proj = session.snapshot.projects.get(pid).cloned().or_else(|| {
-            (!session.projects_hydrated)
-                .then(|| session.all_projects())?
-                .into_iter()
-                .find(|p| p.r#ref.as_ref().is_some_and(|r| r.id == pid))
-        });
-        if let Some(p) = proj
-            && p.workspace_ref
-                .as_ref()
-                .is_none_or(|w| w.id.trim().is_empty())
-            && let Some(first) = p.settings.as_ref().and_then(|s| s.tracked_folders.first())
-        {
+        let tracked = project
+            .settings
+            .as_ref()
+            .and_then(|s| s.tracked_folders.first());
+        if let (true, Some(first)) = (workspace.is_empty(), tracked) {
             return valid_workspace_path(&first.path);
         }
     }

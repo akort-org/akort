@@ -1,6 +1,8 @@
 // Mirrors /projects/.hz-tmp/akort-coord-wire-contract.md (frozen). All JSON is snake_case.
 
 export const ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
+// v2 revocation namespace: lowercase hex(SHA-256(env_pub)).
+export const NAMESPACE_PATTERN = /^[0-9a-f]{64}$/;
 
 export type PrivacyMode = "typed" | "generic";
 export type WakePolicy = PrivacyMode;
@@ -70,10 +72,6 @@ export interface RevocationEnvelope {
 
 export interface RevocationAccepted {
   accepted: true;
-}
-
-export interface RevocationList {
-  revocations: RevocationEnvelope[];
 }
 
 export interface TunnelProbeResult {

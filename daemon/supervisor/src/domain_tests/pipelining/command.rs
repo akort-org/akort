@@ -6,11 +6,11 @@ use akort_proto::v1;
 use crate::daemon::Actor;
 use crate::fixture::ids as seeded;
 use crate::mcp::{McpTokenAuthority, MintTokenSpec};
-use crate::plan_engine::pipelining::command::test_support::{Fixture, N, P};
+use crate::plan_engine::pipelining::command::test_support::{N, P};
 
 #[tokio::test]
 async fn a_caller_outside_the_subtree_is_denied_before_any_git() {
-    let fx = Fixture::new().await;
+    let fx = crate::domain_tests::command_fixture().await;
     // Reading this repository's config blocks, so a call that returns has run no git in it.
     let blocked = fx.repo.dir().join("blocked");
     std::fs::create_dir_all(blocked.join(".git")).expect("dir");

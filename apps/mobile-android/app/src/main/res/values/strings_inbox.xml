@@ -128,6 +128,8 @@
     <string name="inbox_outbox_cancel_dialog_message">Discard this queued offline message? It will not be sent when the host reconnects.</string>
     <string name="inbox_outbox_cancel_confirm">Discard message</string>
     <string name="inbox_outbox_edit_dialog_title">Edit queued message</string>
+    <string name="inbox_outbox_refused">Not sent: the host refused this message (%1$s). Copy the text into a new message or discard this one.</string>
+    <string name="inbox_outbox_send_error">Not sent yet: %1$s. The next sync tries again.</string>
     <string name="inbox_outbox_retired">%1$d retired intents on %2$s</string>
     <string name="inbox_outbox_retired_mobile_note">Queued on this device from a previous pairing; they will never be sent. Clearing them from mobile is coming soon.</string>
 

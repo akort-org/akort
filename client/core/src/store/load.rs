@@ -1,21 +1,23 @@
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
+use std::time::Duration;
 
 use super::bounded::{admit_rows, rid, rrev, upsert};
 use super::listing::{ListReport, ListSource};
 use super::page_reads::PageRead;
 use super::reduce::ProjectReadGuard;
 use super::scheduled::{ScheduledTasksFilter, covers_scheduled_tasks};
+use super::stream::backoff;
 use super::transcript_tail::{TranscriptTail, whole_thread};
 use super::{Inner, PagedList, ProviderListing, State};
-use crate::sync::{Collection, SyncAction};
+use crate::sync::{Collection, LoadFailure, SyncAction};
 use crate::v1::event::Change;
 use crate::{ClientError, v1};
 
-/// An optional Wave 4 read the peer does not serve, or keeps owner-only for this viewer, hydrates nothing.
+/// A read the host keeps owner-only for this viewer hydrates nothing; any other error fails the load.
 pub(super) fn optional<T>(result: Result<T, ClientError>) -> Result<Option<T>, ClientError> {
     match result {
         Ok(value) => Ok(Some(value)),
-        Err(ClientError::IncompatibleProtocol(_) | ClientError::Unauthorized(_)) => Ok(None),
+        Err(ClientError::Unauthorized(_)) => Ok(None),
         Err(error) => Err(error),
     }
 }
@@ -76,7 +78,46 @@ pub(super) fn scope_of(id: Option<&str>) -> Option<String> {
     id.filter(|id| !id.is_empty()).map(str::to_owned)
 }
 
+/// Holds the store only once `delay` is over, and leaves an interest that has started over since then alone.
+async fn load_again(weak: Weak<Inner>, interest_id: String, generation: u64, delay: Duration) {
+    if !delay.is_zero() {
+        tokio::time::sleep(delay).await;
+    }
+    let Some(inner) = weak.upgrade() else { return };
+    let mut state = inner.state.lock();
+    if state.table.is_current(&interest_id, generation)
+        && let Some(frame) = state.table.rebase(&interest_id)
+    {
+        state.follow_feeds();
+        state.send(frame);
+    }
+}
+
 impl Inner {
+    /// Publishes a permanent failure, and starts any other load over after a growing delay.
+    fn end_failed_load(
+        self: &Arc<Self>,
+        interest_id: String,
+        generation: u64,
+        error: &ClientError,
+    ) {
+        let mut state = self.state.lock();
+        match state.table.load_failed(&interest_id, generation, error) {
+            None => {}
+            Some(LoadFailure::Stop(frame)) => {
+                tracing::error!(%error, interest = %interest_id, "snapshot load failed for good; the next connection tries again");
+                state.send(*frame);
+                self.publish(&mut state);
+            }
+            Some(LoadFailure::Retry { attempt }) => {
+                let delay = backoff(attempt);
+                tracing::warn!(%error, interest = %interest_id, attempt, ?delay, "snapshot load failed; starting over");
+                let weak = Arc::downgrade(self);
+                tokio::spawn(load_again(weak, interest_id, generation, delay));
+            }
+        }
+    }
+
     pub(super) async fn load_snapshot(
         self: Arc<Self>,
         interest_id: String,
@@ -101,15 +142,7 @@ impl Inner {
             Ok(loaded) => loaded,
             Err(error) => {
                 drop(read_guard);
-                let mut state = self.state.lock();
-                // A superseded load must not restart the one that replaced it.
-                if state.table.is_current(&interest_id, generation)
-                    && let Some(frame) = state.table.rebase(&interest_id)
-                {
-                    tracing::warn!(%error, interest = %interest_id, "snapshot load failed; starting over");
-                    state.follow_feeds();
-                    state.send(frame);
-                }
+                self.end_failed_load(interest_id, generation, &error);
                 return;
             }
         };

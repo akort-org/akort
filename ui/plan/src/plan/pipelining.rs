@@ -46,8 +46,6 @@ struct State {
     /// Tells this state from an earlier one of the same mission, whose fetch may still answer.
     number: u64,
     slot: Slot<Rows>,
-    /// The host has no such RPC.
-    unsupported: bool,
     asked: HashMap<String, Asked>,
     /// Node and message of the last reconcile that was refused.
     refused: Option<(String, String)>,
@@ -224,13 +222,10 @@ pub(super) fn watch(session: &DesktopSession, mission_id: &str, cx: &mut Context
             ));
             state.slot.running(task.abort_handle());
             cx.spawn(async move |this, cx| {
-                let (unsupported, result) = match task.await {
-                    Ok(Ok(rows)) => (false, Ok(rows)),
-                    Ok(Err(error)) => (
-                        matches!(error, ClientError::IncompatibleProtocol(_)),
-                        Err(error.to_string()),
-                    ),
-                    Err(error) => (false, Err(error.to_string())),
+                let result = match task.await {
+                    Ok(Ok(rows)) => Ok(rows),
+                    Ok(Err(error)) => Err(error.to_string()),
+                    Err(error) => Err(error.to_string()),
                 };
                 this.update(cx, |_, cx| {
                     let now = cx.background_executor().now();
@@ -243,10 +238,9 @@ pub(super) fn watch(session: &DesktopSession, mission_id: &str, cx: &mut Context
                     if !state.slot.settle(ticket, result, now) {
                         return;
                     }
-                    state.unsupported = unsupported;
                     state.settled(ticket, failure.is_none());
                     if let Some(reason) = failure {
-                        tracing::warn!(%reason, unsupported, "node pipelining fetch failed");
+                        tracing::warn!(%reason, "node pipelining fetch failed");
                     }
                     cx.notify();
                 })

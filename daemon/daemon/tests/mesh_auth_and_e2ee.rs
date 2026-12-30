@@ -1702,13 +1702,15 @@ async fn mission(node: &Node) -> (String, u64) {
         .daemon
         .submit(
             &Actor::owner(),
-            v1::CreateProjectRequest {
+            v1::UpsertProjectRequest {
                 meta: common::meta(common::target(&node.env), 0),
+                name: "atlas".into(),
                 workspace_ref: Some(v1::Ref {
                     kind: "workspaces".into(),
                     id: "atlas".into(),
                     ..Default::default()
                 }),
+                settings: None,
             },
         )
         .await

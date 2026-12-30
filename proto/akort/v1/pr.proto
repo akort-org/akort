@@ -67,12 +67,11 @@ message PullRequest {
   string base = 6;
   string branch = 7;
   string head_sha = 8;
-  Ref checks_ref = 9;
-  uint64 unresolved_count = 10;
-  optional MergeQueueState queue_state = 11;
-  Ref gate_ref = 12;
-  bool watched = 13;
-  optional string approved_head_sha = 14;
+  uint64 unresolved_count = 9;
+  optional MergeQueueState queue_state = 10;
+  Ref gate_ref = 11;
+  bool watched = 12;
+  optional string approved_head_sha = 13;
 }
 
 message PrCheck {

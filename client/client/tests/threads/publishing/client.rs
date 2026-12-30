@@ -108,19 +108,19 @@ impl AkortClient for ScriptedClient {
     forward! {
         list_missions(ListMissionsRequest)->ListMissionsResponse; list_subtree(ListSubtreeRequest)->ListSubtreeResponse;
         list_transcript(ListTranscriptRequest)->ListTranscriptResponse; stage_batch(StageBatchRequest)->Receipt; send(SendRequest)->Receipt;
-        list_projects(ListProjectsRequest)->ListProjectsResponse; list_imports(ListImportsRequest)->ListImportsResponse;
+        list_imports(ListImportsRequest)->ListImportsResponse;
         list_import_items(ListImportItemsRequest)->ListImportItemsResponse; list_waves(ListWavesRequest)->ListWavesResponse; list_markers(ListMarkersRequest)->ListMarkersResponse;
         list_queue(ListQueueRequest)->ListQueueResponse; list_stages(ListStagesRequest)->ListStagesResponse; list_checks(ListChecksRequest)->ListChecksResponse;
         list_todos(ListTodosRequest)->ListTodosResponse; list_requests(ListRequestsRequest)->ListRequestsResponse; list_blockers(ListBlockersRequest)->ListBlockersResponse;
         list_artifacts(ListArtifactsRequest)->ListArtifactsResponse; list_chunks(ListChunksRequest)->ListChunksResponse;
-        list_thread_read_grants(ListThreadReadGrantsRequest)->ListThreadReadGrantsResponse; get_receipt(ReceiptQuery)->ReceiptLookup; create_project(CreateProjectRequest)->Receipt;
+        list_thread_read_grants(ListThreadReadGrantsRequest)->ListThreadReadGrantsResponse; get_receipt(ReceiptQuery)->ReceiptLookup;
         preview_import(PreviewImportRequest)->Receipt; stage_import(StageImportRequest)->Receipt; commit_import(CommitImportRequest)->Receipt;
         cancel_import(CancelImportRequest)->Receipt; remove_import(RemoveImportRequest)->Receipt; create_mission(CreateMissionRequest)->Receipt;
-        archive_mission(ArchiveMissionRequest)->Receipt; queue(QueueRequest)->Receipt; edit_queue(EditQueueRequest)->Receipt; steer(SteerRequest)->Receipt;
+        archive_mission(ArchiveMissionRequest)->Receipt; edit_queue(EditQueueRequest)->Receipt; steer(SteerRequest)->Receipt;
         answer_request(AnswerRequestRequest)->Receipt; update_stage(UpdateStageRequest)->Receipt; update_todo(UpdateTodoRequest)->Receipt; ask_parent(AskParentRequest)->Receipt;
         escalate(EscalateRequest)->Receipt; set_permissions(SetPermissionsRequest)->Receipt; create_thread_read_grant(CreateThreadReadGrantRequest)->Receipt;
         revoke_thread_read_grant(RevokeThreadReadGrantRequest)->Receipt; list_ancestors(ListAncestorsRequest)->ListAncestorsResponse;
-        list_folded_milestones(ListFoldedMilestonesRequest)->ListFoldedMilestonesResponse; list_wave_members(ListWaveMembersRequest)->ListWaveMembersResponse;
+        list_wave_members(ListWaveMembersRequest)->ListWaveMembersResponse;
         list_watchers(ListWatchersRequest)->ListWatchersResponse; list_watcher_runs(ListWatcherRunsRequest)->ListWatcherRunsResponse;
         list_processes(ListProcessesRequest)->ListProcessesResponse; list_logs(ListLogsRequest)->ListLogsResponse; spawn(SpawnRequest)->Receipt;
         stop_agent(StopAgentRequest)->Receipt; stop_subtree(StopSubtreeRequest)->Receipt; stop_all(StopAllRequest)->Receipt; resume_agent(ResumeAgentRequest)->Receipt;
@@ -129,7 +129,7 @@ impl AkortClient for ScriptedClient {
         notify_watcher_parent(NotifyWatcherParentRequest)->Receipt; list_recovery_batches(ListRecoveryBatchesRequest)->ListRecoveryBatchesResponse;
         list_recovery_leads(ListRecoveryLeadsRequest)->ListRecoveryLeadsResponse; resume_all(ResumeAllRequest)->ResumeAllResponse;
         list_recovery_outcomes(ListRecoveryOutcomesRequest)->ResumeAllResponse; list_nodes(ListNodesRequest)->ListNodesResponse; list_edges(ListEdgesRequest)->ListEdgesResponse;
-        list_delta(ListDeltaRequest)->ListDeltaResponse; list_findings(ListFindingsRequest)->ListFindingsResponse; list_milestones(ListMilestonesRequest)->ListMilestonesResponse;
+        list_findings(ListFindingsRequest)->ListFindingsResponse; list_milestones(ListMilestonesRequest)->ListMilestonesResponse;
         list_milestone_range(ListMilestoneRangeRequest)->ListMilestoneRangeResponse; list_file_locks(ListFileLocksRequest)->ListFileLocksResponse;
         list_contracts(ListContractsRequest)->ListContractsResponse; list_landing_stages(ListLandingStagesRequest)->ListLandingStagesResponse; get_lane_gate(Target)->LaneGate;
         lane_inspect(Target)->LaneInspection; get_scope(Target)->LeadScope; check_scope_criteria(Target)->ScopeCriteriaReport; edit_node(EditNodeRequest)->Receipt;
@@ -158,7 +158,7 @@ impl AkortClient for ScriptedClient {
         reorder_account_sources(ReorderAccountSourcesRequest)->Receipt; list_environments(ListEnvironmentsRequest)->ListEnvironmentsResponse;
         list_routes(ListRoutesRequest)->ListRoutesResponse; list_devices(ListDevicesRequest)->ListDevicesResponse; list_leases(ListLeasesRequest)->ListLeasesResponse;
         list_waiters(ListWaitersRequest)->ListWaitersResponse; list_host_receipts(ListHostReceiptsRequest)->ListHostReceiptsResponse;
-        list_handoffs(ListHandoffsRequest)->ListHandoffsResponse; begin_pairing(BeginPairingRequest)->Receipt; pair_device(PairDeviceRequest)->Receipt;
+        list_handoffs(ListHandoffsRequest)->ListHandoffsResponse;
         revoke_device(RevokeDeviceRequest)->Receipt; link_environment(LinkEnvironmentRequest)->Receipt; unlink_environment(UnlinkEnvironmentRequest)->Receipt;
         dispatch_branch(DispatchBranchRequest)->Receipt; handoff_mission(HandoffMissionRequest)->Receipt; prepare_transfer(PrepareTransferRequest)->Receipt;
         deliver_peer_message(DeliverPeerMessageRequest)->Receipt; acquire_lease(AcquireLeaseRequest)->Receipt; release_lease(ReleaseLeaseRequest)->Receipt;
@@ -169,7 +169,7 @@ impl AkortClient for ScriptedClient {
         stage_update(StageUpdateRequest)->Receipt; apply_update(ApplyUpdateRequest)->Receipt; cancel_update(CancelUpdateRequest)->Receipt;
         set_update_policy(SetUpdatePolicyRequest)->Receipt; upsert_project(UpsertProjectRequest)->Receipt; update_project(UpdateProjectRequest)->Receipt;
         get_project_favicon(GetProjectFaviconRequest)->GetProjectFaviconResponse; get_project(GetProjectRequest)->GetProjectResponse;
-        list_project_records(ListProjectRecordsRequest)->ListProjectRecordsResponse;
+        list_project_records(ListProjectRecordsRequest)->ListProjectRecordsResponse; list_scheduled_tasks(ListScheduledTasksRequest)->ListScheduledTasksResponse;
     }
 
     fn sync_events(&self, mut outbound: ReceiverStream<v1::ClientFrame>) -> Rpc<Inbound> {

@@ -214,20 +214,8 @@ pub(super) const ENTITY_KINDS: &[(&str, Class<Foreign>)] = &[
         Blocks(|f, s| f.foreign(&s.tables.stages, |row| f.names_ref(&row.owner))),
     ),
     (
-        "structural_changes",
-        Blocks(|f, s| {
-            f.foreign(&s.tables.structural_changes, |row| {
-                f.names_ref(&row.subject)
-            })
-        }),
-    ),
-    (
         "todos",
         Blocks(|f, s| f.foreign(&s.tables.todos, |row| f.names(&row.agent_id))),
-    ),
-    (
-        "tree_milestones",
-        Blocks(|f, s| f.foreign(&s.tables.tree_milestones, |row| f.names(&row.root_agent_id))),
     ),
     (
         "usage",
@@ -319,7 +307,6 @@ pub(super) const STATE_FIELDS: &[(&str, Class<Foreign>)] = &[
             })
         }),
     ),
-    ("pairing_codes", Unrelated),
     (
         "pipelining",
         Blocks(|f, s| {

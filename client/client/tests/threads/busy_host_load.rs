@@ -105,7 +105,7 @@ async fn a_disconnect_after_the_hand_over_resumes_without_another_load() {
     let shown = store.snapshot();
     let shown = status(&shown);
     assert_eq!(
-        (shown.phase, shown.applied_cursor, shown.caught_up),
+        (shown.phase.clone(), shown.applied_cursor, shown.caught_up),
         (InterestPhase::Subscribing, Some(kept), false)
     );
     assert_eq!(

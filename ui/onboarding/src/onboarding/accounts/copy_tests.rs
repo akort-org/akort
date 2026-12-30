@@ -430,38 +430,28 @@ fn a_found_login_without_a_way_to_copy_it_is_named() {
 }
 
 #[test]
-fn a_host_without_a_provider_list_says_so_and_keeps_its_accounts() {
-    for (state, text) in [
-        (
-            ProviderListing::HostTooOld,
-            "This host runs an older Akort that does not list its providers. Update it to add accounts.",
-        ),
-        (
-            ProviderListing::Denied,
-            "This device cannot manage accounts on this host.",
-        ),
-    ] {
-        let mut case = Case::new(Vec::new());
-        case.saved.provider_listing = state.clone();
-        let view = case.view();
-        assert_eq!(view.stage, Stage::Blocked);
-        assert_eq!(view.notice.as_deref(), Some(text));
-        assert!(!view.can_add());
-        assert_eq!(view.button.kind, ButtonKind::Quiet);
+fn a_device_that_may_not_list_providers_is_told_so_and_keeps_its_accounts() {
+    let text = "This device cannot manage accounts on this host.";
+    let mut case = Case::new(Vec::new());
+    case.saved.provider_listing = ProviderListing::Denied;
+    let view = case.view();
+    assert_eq!(view.stage, Stage::Blocked);
+    assert_eq!(view.notice.as_deref(), Some(text));
+    assert!(!view.can_add());
+    assert_eq!(view.button.kind, ButtonKind::Quiet);
 
-        case.saved = saved(&[("claude-work", "Work", "claude-acct:7", true)]);
-        case.saved.provider_listing = state;
-        case.checking = true;
-        assert_eq!(
-            (case.view().stage, case.view().notice),
-            (Stage::Checking, None)
-        );
-        case.checking = false;
-        let view = case.view();
-        assert_eq!(view.notice.as_deref(), Some(text));
-        assert_eq!(view.summary(), "1 account ready: claude");
-        assert_eq!(button(&view), ("Continue", ButtonKind::Primary));
-    }
+    case.saved = saved(&[("claude-work", "Work", "claude-acct:7", true)]);
+    case.saved.provider_listing = ProviderListing::Denied;
+    case.checking = true;
+    assert_eq!(
+        (case.view().stage, case.view().notice),
+        (Stage::Checking, None)
+    );
+    case.checking = false;
+    let view = case.view();
+    assert_eq!(view.notice.as_deref(), Some(text));
+    assert_eq!(view.summary(), "1 account ready: claude");
+    assert_eq!(button(&view), ("Continue", ButtonKind::Primary));
 }
 
 #[test]
@@ -506,7 +496,10 @@ fn a_provider_nobody_has_heard_of_reads_like_the_others() {
     case.saved = listing(five);
     let view = case.view();
     let keys: Vec<&str> = view.sign_ins.iter().map(|p| &*p.key).collect();
-    assert_eq!(keys, ["claude", "sixth", "codex", "antigravity", "opencode"]);
+    assert_eq!(
+        keys,
+        ["claude", "sixth", "codex", "antigravity", "opencode"]
+    );
     assert_eq!(
         command_text(&view.commands),
         "the claude, sixth, codex, antigravity or opencode command"

@@ -169,6 +169,21 @@ pub fn read_sealed_as_host(
     read_bound(tx, reference, expected_purpose, consumer, false)
 }
 
+/// Reads the body of a queue item already admitted, for its promotion only: whoever queued it proved the same
+/// principal then, and another one (an owner decision, a turn end) may start it. Takes the item, never a request's ref.
+#[doc(hidden)]
+pub fn read_committed(
+    tx: &Tx,
+    queue_item_id: &str,
+    consumer: &v1::Target,
+) -> Result<Vec<u8>, Rejection> {
+    let item = tx
+        .get::<v1::QueueItem>(queue_item_id)
+        .ok_or_else(not_found)?;
+    let message = item.message_ref.as_ref().ok_or_else(invalid)?;
+    read_bound(tx, message, StagePurpose::MessageBody, consumer, false)
+}
+
 const HOST_ACTOR: &str = "host";
 
 fn read_bound(

@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use akort_client::shadow::atlas::{
@@ -21,6 +22,7 @@ use gpui::{
 };
 
 use crate::harness::*;
+use crate::refusing_client::{Faults, RefusingClient};
 
 const PASTE_KEY: &str = if cfg!(target_os = "macos") {
     "cmd-v"
@@ -165,7 +167,14 @@ fn click_after(h: &mut Harness, selector: &'static str, change: impl FnOnce(&mut
 
 #[gpui::test]
 fn an_image_pasted_into_the_coordinator_is_staged_and_sent(cx: &mut TestAppContext) {
-    let mut h = open_harness(cx);
+    let faults = Arc::new(Faults::default());
+    let shared = faults.clone();
+    let mut h = open_harness_with(cx, |inner| {
+        Arc::new(RefusingClient {
+            inner,
+            faults: shared,
+        })
+    });
     focus_coordinator(&mut h);
     paste_image(&mut h);
     assert_eq!(staged(&mut h, THREAD_COORDINATOR).len(), 1);
@@ -181,11 +190,12 @@ fn an_image_pasted_into_the_coordinator_is_staged_and_sent(cx: &mut TestAppConte
     });
     assert_eq!(shown, [1]);
     let deadline = Instant::now() + Duration::from_secs(5);
-    while dispatched(&h, "send_with_attachments") == 0 {
+    while dispatched(&h, "send") == 0 {
         assert!(Instant::now() < deadline, "the message never left");
         pump_once(&h);
         h.vcx.run_until_parked();
     }
+    assert_eq!(faults.attachment_sends.load(Ordering::SeqCst), 1);
 
     h.vcx.update(|_, cx| {
         cx.write_to_clipboard(ClipboardItem::new_string("plain".to_owned()));

@@ -222,9 +222,7 @@ pub struct DesktopSession {
     palette_search_in_flight: bool,
     palette_search_pending: Option<String>,
     palette_search_last_query: Option<String>,
-    pub projects: Arc<Vec<v1::Project>>,
     pub projects_loaded: bool,
-    pub projects_hydrated: bool,
     projects_fetch_in_flight: bool,
     /// Why no project list has arrived yet; cleared while a new read runs.
     pub projects_error: Option<String>,

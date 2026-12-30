@@ -131,15 +131,6 @@ pub fn wakeup_message(environment_id: &str, wake_kind: WakeKind, opaque_nonce: &
     )
 }
 
-pub fn revocation_message(
-    environment_id: &str,
-    device_id: &str,
-    issued_at_ms: u64,
-    nonce_b64: &str,
-) -> String {
-    format!("akort-revocation-v1\n{environment_id}\n{device_id}\n{issued_at_ms}\n{nonce_b64}")
-}
-
 /// `ns = hex(SHA-256(env_pub))`.
 pub fn namespace_of(env_pub: &[u8; 32]) -> String {
     sha256_hex(env_pub)
@@ -212,8 +203,12 @@ mod tests {
             "akort-relay-v2\na\nb\ns\n-\n9\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
         );
         assert_eq!(
-            revocation_message("e", "d", 4, "n"),
-            "akort-revocation-v1\ne\nd\n4\nn"
+            enroll_message_v2("ns", "op", 4, "n"),
+            "akort-enroll-v2\nns\nop\n4\nn"
+        );
+        assert_eq!(
+            revocation_message_v2("ns", "e", "d", 4, "n"),
+            "akort-revocation-v2\nns\ne\nd\n4\nn"
         );
     }
 

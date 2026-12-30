@@ -134,7 +134,6 @@ fn populated() -> InternalState {
         review_slots: one(1),
         policy_active_ordinal: one(1),
         resources: one(ResourceMeta::default()),
-        pairing_codes: one(PairingCode::default()),
         staged_bindings: one(StagedBinding::default()),
         device_credentials: one("digest".to_owned()),
         inference_reservations: one(InferenceReservation::default()),

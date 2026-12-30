@@ -482,7 +482,7 @@ fn fresh_empty_shell_opens_step_01_and_surfaces_real_projects(cx: &mut TestAppCo
 
     // Real projects appear dynamically in the rail without any Atlas/Beacon hardcoding.
     session.update(&mut vcx, |s, cx| {
-        Arc::make_mut(&mut s.projects).push(v1::Project {
+        let project = v1::Project {
             r#ref: Some(v1::Ref {
                 kind: "projects".to_owned(),
                 id: "project-acme-core".to_owned(),
@@ -493,7 +493,9 @@ fn fresh_empty_shell_opens_step_01_and_surfaces_real_projects(cx: &mut TestAppCo
             workspace_ref: None,
             created_at: None,
             settings: None,
-        });
+        };
+        let snapshot = Arc::make_mut(&mut s.snapshot);
+        Arc::make_mut(&mut snapshot.projects).insert("project-acme-core".to_owned(), project);
         cx.notify();
     });
     vcx.run_until_parked();
@@ -619,16 +621,16 @@ macro_rules! forward_projects_client {
                 self.inner.fetch_artifact(request)
             }
 
-            fn list_projects(
+            fn list_project_records(
                 &self,
-                _request: v1::ListProjectsRequest,
-            ) -> Rpc<v1::ListProjectsResponse> {
+                _request: v1::ListProjectRecordsRequest,
+            ) -> Rpc<v1::ListProjectRecordsResponse> {
                 let rows = self.rows.lock().clone();
                 Box::pin(async move {
                     let rows = rows.ok_or_else(|| {
                         akort_client::ClientError::Transport("host is asleep".to_owned())
                     })?;
-                    Ok(v1::ListProjectsResponse {
+                    Ok(v1::ListProjectRecordsResponse {
                         rows,
                         page: Some(v1::PageInfo::default()),
                         at: None,
@@ -658,7 +660,6 @@ forward_projects_client! {
     list_blockers(ListBlockersRequest) -> ListBlockersResponse;
     list_thread_read_grants(ListThreadReadGrantsRequest) -> ListThreadReadGrantsResponse;
     get_receipt(ReceiptQuery) -> ReceiptLookup;
-    create_project(CreateProjectRequest) -> Receipt;
     preview_import(PreviewImportRequest) -> Receipt;
     stage_import(StageImportRequest) -> Receipt;
     commit_import(CommitImportRequest) -> Receipt;
@@ -667,7 +668,6 @@ forward_projects_client! {
     create_mission(CreateMissionRequest) -> Receipt;
     archive_mission(ArchiveMissionRequest) -> Receipt;
     send(SendRequest) -> Receipt;
-    queue(QueueRequest) -> Receipt;
     edit_queue(EditQueueRequest) -> Receipt;
     steer(SteerRequest) -> Receipt;
     answer_request(AnswerRequestRequest) -> Receipt;
@@ -680,7 +680,6 @@ forward_projects_client! {
     revoke_thread_read_grant(RevokeThreadReadGrantRequest) -> Receipt;
     list_subtree(ListSubtreeRequest) -> ListSubtreeResponse;
     list_ancestors(ListAncestorsRequest) -> ListAncestorsResponse;
-    list_folded_milestones(ListFoldedMilestonesRequest) -> ListFoldedMilestonesResponse;
     list_wave_members(ListWaveMembersRequest) -> ListWaveMembersResponse;
     list_watchers(ListWatchersRequest) -> ListWatchersResponse;
     list_watcher_runs(ListWatcherRunsRequest) -> ListWatcherRunsResponse;
@@ -705,7 +704,6 @@ forward_projects_client! {
     list_recovery_outcomes(ListRecoveryOutcomesRequest) -> ResumeAllResponse;
     list_nodes(ListNodesRequest) -> ListNodesResponse;
     list_edges(ListEdgesRequest) -> ListEdgesResponse;
-    list_delta(ListDeltaRequest) -> ListDeltaResponse;
     list_findings(ListFindingsRequest) -> ListFindingsResponse;
     list_milestones(ListMilestonesRequest) -> ListMilestonesResponse;
     list_milestone_range(ListMilestoneRangeRequest) -> ListMilestoneRangeResponse;
@@ -793,8 +791,6 @@ forward_projects_client! {
     list_waiters(ListWaitersRequest) -> ListWaitersResponse;
     list_host_receipts(ListHostReceiptsRequest) -> ListHostReceiptsResponse;
     list_handoffs(ListHandoffsRequest) -> ListHandoffsResponse;
-    begin_pairing(BeginPairingRequest) -> Receipt;
-    pair_device(PairDeviceRequest) -> Receipt;
     revoke_device(RevokeDeviceRequest) -> Receipt;
     link_environment(LinkEnvironmentRequest) -> Receipt;
     unlink_environment(UnlinkEnvironmentRequest) -> Receipt;
@@ -889,7 +885,7 @@ fn f972_async_projects_load_with_existing_project_never_traps_dense_user_in_onbo
     };
     let (rt, session, _root, vcx) = open_unloaded_root_with_projects(cx, vec![real_project]);
 
-    // Before async list_projects completes, RootView must NOT dump the user into Create Project.
+    // Before the async project list completes, RootView must NOT dump the user into Create Project.
     session.read_with(&vcx, |s, _| {
         assert!(!s.projects_loaded);
         assert_eq!(s.active_management, None);
@@ -901,10 +897,10 @@ fn f972_async_projects_load_with_existing_project_never_traps_dense_user_in_onbo
         vcx.run_until_parked();
     }
 
-    // After async list_projects resolves with a real project and 0 threads, active_management stays None.
+    // After the async project list resolves with a real project and 0 threads, active_management stays None.
     session.read_with(&vcx, |s, _| {
         assert!(s.projects_loaded);
-        assert_eq!(s.projects.len(), 1);
+        assert_eq!(s.snapshot.projects.len(), 1);
         assert!(s.snapshot.missions.is_empty());
         assert_eq!(
             s.active_management, None,
@@ -957,7 +953,7 @@ fn home_says_why_projects_did_not_load_and_retries(cx: &mut TestAppContext) {
     );
     settle(&mut vcx);
     session.read_with(&vcx, |s, _| {
-        assert!(s.projects_loaded && s.projects.len() == 1);
+        assert!(s.projects_loaded && s.snapshot.projects.len() == 1);
     });
     assert!(vcx.debug_bounds("home-start-thread").is_some());
     assert!(vcx.debug_bounds("home-projects-error").is_none());
@@ -969,7 +965,7 @@ fn f972_async_projects_load_with_zero_projects_auto_enters_onboarding_once(
 ) {
     let (rt, session, _root, mut vcx) = open_unloaded_root_with_projects(cx, vec![]);
 
-    // Before list_projects resolves, onboarding waits for projects_loaded.
+    // Before the project list resolves, onboarding waits for projects_loaded.
     session.read_with(&vcx, |s, _| {
         assert!(!s.projects_loaded);
         assert_eq!(s.active_management, None);
@@ -980,10 +976,10 @@ fn f972_async_projects_load_with_zero_projects_auto_enters_onboarding_once(
         vcx.run_until_parked();
     }
 
-    // Once list_projects resolves empty (0 projects + 0 missions), RootView opens Step 01.
+    // Once the project list resolves empty (0 projects + 0 missions), RootView opens Step 01.
     session.read_with(&vcx, |s, _| {
         assert!(s.projects_loaded);
-        assert!(s.projects.is_empty());
+        assert!(s.snapshot.projects.is_empty());
         assert!(s.snapshot.missions.is_empty());
         assert_eq!(
             s.active_management,

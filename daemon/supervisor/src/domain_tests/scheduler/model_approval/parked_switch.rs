@@ -4,7 +4,14 @@ use super::*;
 use crate::scheduler::test_support::parked_route_for_approval;
 
 /// Parks an Immediate switch to gated `claude-sonnet` behind an owner card; returns (child, pin before, command id).
-async fn park_gated_route_switch(daemon: &AkortDaemon) -> (String, v1::Pin, String) {
+pub(super) async fn park_gated_route_switch(daemon: &AkortDaemon) -> (String, v1::Pin, String) {
+    let (child, before) = idle_beside_a_gated_model(daemon).await;
+    let command_id = submit_gated_switch(daemon, &child, &before).await;
+    (child, before, command_id)
+}
+
+/// An idle implementer on Opus, with `claude-sonnet` behind owner approval.
+pub(super) async fn idle_beside_a_gated_model(daemon: &AkortDaemon) -> (String, v1::Pin) {
     put_implementer_primary(daemon, ids::MODEL_CLAUDE_OPUS).await;
     let child = spawn_implementer(daemon, None).await;
     let (turn, pin_generation) = daemon.active_turn(&child).expect("active turn");
@@ -30,12 +37,15 @@ async fn park_gated_route_switch(daemon: &AkortDaemon) -> (String, v1::Pin, Stri
         .expect("host")
         .expect("gate sonnet");
     let before = daemon.read(|s| s.get::<v1::Pin>(&child).cloned().expect("pin"));
-    let command_id = submit_gated_switch(daemon, &child, &before).await;
-    (child, before, command_id)
+    (child, before)
 }
 
 /// Submits an Immediate switch of `child` to gated `claude-sonnet` and asserts it parks; returns its command id.
-async fn submit_gated_switch(daemon: &AkortDaemon, child: &str, before: &v1::Pin) -> String {
+pub(super) async fn submit_gated_switch(
+    daemon: &AkortDaemon,
+    child: &str,
+    before: &v1::Pin,
+) -> String {
     let command_id = uuid::Uuid::now_v7().to_string();
     let switched = daemon
         .submit(
@@ -454,7 +464,6 @@ async fn f572_generic_answer_request_never_installs_an_unapproved_parked_switch(
     let (daemon, dir) = seeded_daemon("f572-answer-request-pending");
     let (child, before, _, card_a, command_b, card_b) =
         park_switch_twice_across_rotation(&daemon).await;
-    // Generic AnswerRequest resolves card B in projections while leaving model_approval_bindings pending.
     let answer_receipt = daemon
         .submit(
             &crate::daemon::Actor::owner(),
@@ -479,8 +488,8 @@ async fn f572_generic_answer_request_never_installs_an_unapproved_parked_switch(
         )
         .await
         .expect("answer request");
-    assert_eq!(phase(&answer_receipt), Some(v1::ReceiptPhase::Completed));
-    // Denying obsolete card A clears the last blocking OwnerRequest; card B's binding is still pending in SQLite.
+    assert_eq!(rejected_with(&answer_receipt), Some(IssueCode::GateBlocked));
+    // Card B still blocks after obsolete card A is denied.
     decide_card(&daemon, &card_a, false).await;
     let (meta, pin) = daemon.read(|s| {
         (

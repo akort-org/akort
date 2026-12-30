@@ -22,8 +22,6 @@ const LINK: &str = "https://accounts.google.com/o/oauth2/auth?state=l1nk-secret"
 const CODE: &str = "4/c0de-secret";
 const NOT_FINISHED: &str = "The sign-in to Antigravity did not finish, so no account was added. Start again to get a new page.";
 
-const TOO_OLD: &str =
-    "This machine cannot finish a sign-in with a pasted code yet. Update Akort on it.";
 const BAD_PAGE: &str = "This machine sent an unusable sign-in page.";
 
 impl Page {
@@ -142,15 +140,15 @@ fn paste_code_refused_here_keeps_the_sign_in(cx: &mut TestAppContext) {
 #[gpui::test]
 fn paste_code_refused_by_the_host_ends_the_sign_in(cx: &mut TestAppContext) {
     let page = Page::open(cx);
-    for (error, text) in [
-        (ClientError::InvalidArgument(CODE.into()), NOT_FINISHED),
-        (ClientError::IncompatibleProtocol(CODE.into()), TOO_OLD),
+    for error in [
+        ClientError::InvalidArgument(CODE.into()),
+        ClientError::IncompatibleProtocol(CODE.into()),
     ] {
         page.launch_to_code(cx);
         page.tell_error(error);
         assert_eq!(page.finish(cx, CODE), Ok(()));
         page.settle(cx);
-        assert_eq!(page.phase(cx), failure(text));
+        assert_eq!(page.phase(cx), failure(NOT_FINISHED));
         assert!(page.finish(cx, CODE).is_err());
     }
     assert_eq!(page.sent().len(), 2);
@@ -223,13 +221,6 @@ fn sign_in_blocker_does_not_replace_a_specific_failure(cx: &mut TestAppContext) 
     page.end(cx, 0, FAILED);
     page.settle(cx);
     assert_eq!(page.phase(cx), failure(BAD_PAGE));
-
-    page.launch(cx);
-    page.tell_error(ClientError::IncompatibleProtocol("old".into()));
-    page.tick(cx);
-    page.end(cx, 1, FAILED);
-    page.settle(cx);
-    assert_eq!(page.phase(cx), failure(TOO_OLD));
 }
 
 #[gpui::test]
@@ -432,6 +423,7 @@ fn paste_code_and_link_are_never_logged_or_kept(cx: &mut TestAppContext) {
     for line in [
         "no sign-in page yet",
         "no answer to a pasted code",
+        "incompatible protocol",
         "its page is unusable",
     ] {
         assert!(log.contains(line), "{line} is missing in {log}");
