@@ -262,44 +262,25 @@ fn a_withdrawn_plan_leaves_no_trace_in_the_committed_item() {
 }
 
 #[test]
-fn a_selected_root_that_is_gone_at_commit_is_counted_and_shown_in_its_item() {
-    let source = source("gone");
-    source.root("stays");
-    source.message("stays", "m9", "user", "here");
-    with_tx(|tx| {
-        let manifest = preview(tx, &source);
-        let staged = stage(tx, &source, &manifest).unwrap();
-        set(&source, "archived_at = '9'");
-        let (items, log) = logged(|| commit(tx, &source, staged).unwrap());
-        assert_eq!(
-            detail(&items, "r"),
-            "No longer among the listed Umcode threads, so not imported"
-        );
-        assert!(
-            log.contains("reason=\"umcode_root_vanished\" count=1"),
-            "{log}"
-        );
-        assert_eq!(tx.rows::<v1::Mission>().len(), 1);
-    });
-}
-
-#[test]
-fn a_selected_root_that_is_gone_at_stage_is_shown_in_its_item() {
-    let source = source("gone-at-stage");
-    with_tx(|tx| {
-        let manifest = preview(tx, &source);
-        set(&source, "archived_at = '9'");
-        let (staged, log) = logged(|| stage(tx, &source, &manifest).unwrap());
-        let items = list_manifest_items(tx, &staged.id);
-        assert_eq!(
-            detail(&items, "r"),
-            "No longer among the listed Umcode threads, so not imported"
-        );
-        assert!(
-            log.contains("reason=\"umcode_root_vanished\" count=1"),
-            "{log}"
-        );
-    });
+fn a_selected_root_that_is_gone_refuses_stage_and_commit() {
+    for at_stage in [true, false] {
+        let source = source("gone");
+        source.root("stays");
+        source.message("stays", "m9", "user", "here");
+        with_tx(|tx| {
+            let manifest = preview(tx, &source);
+            let gone = "archived_at = '9'";
+            if at_stage {
+                set(&source, gone);
+                let result = stage(tx, &source, &manifest);
+                return assert_refused(tx, result, IssueCode::RevisionConflict, "is gone");
+            }
+            let staged = stage(tx, &source, &manifest).unwrap();
+            set(&source, gone);
+            let result = commit(tx, &source, staged);
+            assert_refused(tx, result, IssueCode::RevisionConflict, "is gone");
+        });
+    }
 }
 
 #[test]

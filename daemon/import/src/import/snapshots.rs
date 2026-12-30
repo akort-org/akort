@@ -202,6 +202,8 @@ pub fn scan_and_load_snapshot(
         return Err(invalid());
     }
     if kind != SourceKind::T3Code {
+        #[cfg(any(test, feature = "test-support"))]
+        super::source::hooks::before_open();
         loaded = load_snapshot_threads_turns(
             kind,
             Path::new(&path),

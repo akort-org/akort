@@ -216,7 +216,7 @@ fn without_a_tree_the_rows_are_those_of_a_plain_thread() {
 }
 
 #[test]
-fn an_empty_root_needs_a_tree_and_a_vanished_one_is_reported() {
+fn an_empty_root_needs_a_tree_and_is_reported() {
     let fork = LoadedTree {
         outline: TreeOutline {
             fork: true,
@@ -232,7 +232,6 @@ fn an_empty_root_needs_a_tree_and_a_vanished_one_is_reported() {
         ("fork", Some(loaded(&[], 0, Some(fork)))),
         ("children", Some(loaded(&[], 0, Some(children)))),
         ("empty", Some(LoadedThreadTurns::default())),
-        ("missing", None),
     ];
     let (record, seen) = warnings(|| {
         with_tx(|tx| {
@@ -252,12 +251,40 @@ fn an_empty_root_needs_a_tree_and_a_vanished_one_is_reported() {
         })
     });
     let copied: Vec<bool> = record.items.iter().map(|i| i.copy_ref.is_some()).collect();
-    assert_eq!(copied, [true, true, true, false, false]);
+    assert_eq!(copied, [true, true, true, false]);
     assert_eq!(
         record.items[3].disposition(),
         v1::ImportItemDisposition::Skipped
     );
-    assert_eq!(seen, ["reason=\"umcode_root_vanished\" count=2 "]);
+    assert_eq!(
+        record.items[3].detail(),
+        "Has no message that can be imported, so not imported"
+    );
+    assert_eq!(seen, ["reason=\"import_thread_empty\" count=1 "]);
+}
+
+#[test]
+fn a_thread_that_is_gone_at_its_load_refuses_the_whole_commit() {
+    for kind in [
+        SourceKind::T3Code,
+        SourceKind::ClaudeCode,
+        SourceKind::Codex,
+    ] {
+        with_tx(|tx| {
+            let threads = vec![("kept", Some(loaded(&["hi"], 0, None))), ("missing", None)];
+            let refused = commit(tx, kind, threads).expect_err("a refusal");
+            assert_eq!(refused.code(), Some(v1::IssueCode::RevisionConflict));
+            let reason = &refused
+                .issue()
+                .provider
+                .as_ref()
+                .expect("reason")
+                .reason_code;
+            assert_eq!(reason, crate::import::ITEM_DRIFTED);
+            assert!(tx.rows::<v1::Project>().is_empty() && tx.rows::<v1::Mission>().is_empty());
+            assert!(tx.rows::<v1::Agent>().is_empty());
+        });
+    }
 }
 
 #[test]

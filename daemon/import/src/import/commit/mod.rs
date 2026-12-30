@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use akort_proto::v1;
 
-use super::consistency::{check_preview, has_moved};
+use super::consistency::{check_preview, has_drifted, has_drifted_since_scan};
 use super::preview::{
     committed_thread_identities, find_existing_project_for_root, project_display_name,
     project_lookup_workspace_id, rooted_plan_project_root, rootless_workspace_id,
@@ -20,7 +20,7 @@ use super::preview::{
 };
 use super::source::{self, MigrationPlan, MigrationThread, Scan, ScannedItem, SourceKind};
 use super::store::{self, ImportRow, State};
-use super::{PROJECTS, WorkspaceClassification, manifest_ref, moved, save};
+use super::{PROJECTS, WorkspaceClassification, drifted, manifest_ref, save};
 use crate::clock::ts;
 use crate::docs::{REPO_BINDING_KIND, bind_repo};
 use crate::error::{Rejection, invalid};
@@ -162,9 +162,9 @@ pub(super) fn commit_snapshot(
         let selected = |index: usize, _: &v1::ImportItem| eligible_flags[index];
         check_preview(&row.record.items, selected, plan, admitted_turns)?;
     }
-    let is_written = |item: &v1::ImportItem| !is_left_out(item);
-    if has_moved(&row.record.items, is_written, plan) {
-        return Err(moved(&row));
+    let selected = || row.record.items.iter().filter(|item| !is_left_out(item));
+    if has_drifted(selected(), plan) || has_drifted_since_scan(selected(), plan, admitted_turns) {
+        return Err(drifted(&row));
     }
     let items = CommitItems {
         plan,

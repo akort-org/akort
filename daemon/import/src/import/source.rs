@@ -166,6 +166,60 @@ pub(super) fn rejected(reason: Uncontained) -> Rejection {
     }
 }
 
+/// The main repository of the linked worktree that holds `path`; a worktree without one is refused.
+fn linked_main_repo(path: &Path) -> Result<Option<String>, Rejection> {
+    match inspect_git_checkout(path) {
+        Ok(GitCheckoutKind::Standalone | GitCheckoutKind::None) => Ok(None),
+        Ok(GitCheckoutKind::LinkedWorktree {
+            main_repo_root: Some(main),
+        }) => {
+            tracing::debug!(
+                raw = %path.display(),
+                main_root = %main,
+                "resolving direct linked worktree import target"
+            );
+            Ok(Some(main))
+        }
+        Ok(
+            GitCheckoutKind::LinkedWorktree {
+                main_repo_root: None,
+            }
+            | GitCheckoutKind::DanglingLinkedWorktree,
+        ) => {
+            tracing::warn!(
+                raw = %path.display(),
+                "rejecting direct import of parentless or dangling linked worktree"
+            );
+            Err(invalid())
+        }
+        Err(err) => {
+            tracing::warn!(
+                raw = %path.display(),
+                ?err,
+                "rejecting direct import after git checkout inspection error"
+            );
+            Err(invalid())
+        }
+    }
+}
+
+/// Resolves the import target `path` again: true when it still is bound to `dest`.
+pub(super) fn resolves_to(path: &str, dest: &str) -> bool {
+    match linked_main_repo(Path::new(path)) {
+        Ok(Some(main)) => strip_windows_verbatim(Path::new(&main)) == Path::new(dest),
+        Ok(None) => path == dest,
+        Err(_) => false,
+    }
+}
+
+/// A scanned workspace root is never in a linked worktree, so one that is changed after the scan.
+pub(super) fn is_in_linked_worktree(root: &str) -> bool {
+    matches!(
+        inspect_git_checkout(Path::new(root)),
+        Ok(GitCheckoutKind::LinkedWorktree { .. } | GitCheckoutKind::DanglingLinkedWorktree)
+    )
+}
+
 fn contained_source(
     kind: SourceKind,
     raw: &str,
@@ -184,46 +238,16 @@ fn contained_source(
         if !path.to_str().is_some_and(akort_proto::is_repo_root_path) {
             return Err(invalid());
         }
-        let resolved_workspace_root = match inspect_git_checkout(&path) {
-            Ok(GitCheckoutKind::LinkedWorktree {
-                main_repo_root: Some(main),
-            }) => {
-                tracing::debug!(
-                    raw = %path.display(),
-                    main_root = %main,
-                    "resolving direct linked worktree import target during admission"
-                );
-                let main_path = Path::new(&main);
-                let parent = contained_repo(main_path, state_dir).map_err(rejected)?;
-                let parent_str = parent.to_str().ok_or_else(invalid)?;
-                if !akort_proto::is_repo_root_path(parent_str) {
-                    return Err(invalid());
-                }
-                Some(parent_str.to_owned())
-            }
-            Ok(
-                GitCheckoutKind::LinkedWorktree {
-                    main_repo_root: None,
-                }
-                | GitCheckoutKind::DanglingLinkedWorktree,
-            ) => {
-                tracing::warn!(
-                    raw = %path.display(),
-                    "rejecting direct import of parentless or dangling linked worktree"
-                );
-                return Err(invalid());
-            }
-            Err(err) => {
-                tracing::warn!(
-                    raw = %path.display(),
-                    ?err,
-                    "rejecting direct import after git checkout inspection error"
-                );
-                return Err(invalid());
-            }
-            Ok(GitCheckoutKind::Standalone | GitCheckoutKind::None) => None,
+        let Some(main) = linked_main_repo(&path)? else {
+            return Ok((path, None));
         };
-        return Ok((path, resolved_workspace_root));
+        let parent = contained_repo(Path::new(&main), state_dir).map_err(rejected)?;
+        let parent = parent.to_str().ok_or_else(invalid)?;
+        if !akort_proto::is_repo_root_path(parent) {
+            return Err(invalid());
+        }
+        let parent = parent.to_owned();
+        return Ok((path, Some(parent)));
     }
     Ok((path, None))
 }

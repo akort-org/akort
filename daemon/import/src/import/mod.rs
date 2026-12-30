@@ -95,6 +95,10 @@ fn add_t3_lookup_indexes(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
 pub const MAX_MIGRATED_THREAD_MESSAGES: usize = 500;
 const UNSCRUBBED_MIGRATION_REDACTED: &str =
     "[Content redacted during migration due to unparsed sensitive text]";
+const SOURCE_CHANGED: &str =
+    "The import source changed after its preview. Preview the import again.";
+const ITEM_DRIFTED: &str =
+    "A selected item is gone or was moved to another project or folder. Preview the import again.";
 const IMPORT_PREFERENCES_META_KEY: &str = "import.preferences";
 
 #[doc(hidden)]
@@ -371,26 +375,18 @@ pub fn stage_import(tx: &mut Tx, request: &v1::StageImportRequest, admitted: Adm
                     .as_ref()
                     .is_some_and(|r| requested_selected.contains(r.id.as_str()))
         };
-        let mut vanished = 0;
+        let skipped = Some(v1::ImportItemDisposition::Skipped as i32);
+        // Before the dispositions below, which would hide an item whose new place is a duplicate.
+        let previewed = row.record.items.iter();
+        let selected = previewed.filter(|item| is_wanted(item) && item.disposition != skipped);
+        let has_drifted = consistency::has_drifted(selected, plan);
         for item in &mut row.record.items {
-            let disp = if let Some(scanned) = scanned_by_path.get(item.source_path.as_str()) {
-                snapshot_item_disposition(tx, scanned, plan, &copied)?
-            } else {
-                if row.kind == SourceKind::T3Code && is_wanted(item) && consistency::is_thread(item)
-                {
-                    consistency::mark_vanished(item);
-                    vanished += 1;
-                }
-                v1::ImportItemDisposition::Skipped
+            let disp = match scanned_by_path.get(item.source_path.as_str()) {
+                Some(scanned) => snapshot_item_disposition(tx, scanned, plan, &copied)?,
+                None => v1::ImportItemDisposition::Skipped,
             };
             item.disposition = Some(disp as i32);
         }
-        let is_written = |item: &v1::ImportItem| {
-            is_wanted(item)
-                && (policy == v1::DuplicatePolicy::KeepBoth
-                    || item.disposition != Some(v1::ImportItemDisposition::Duplicate as i32))
-        };
-        let has_moved = consistency::has_moved(&row.record.items, is_written, plan);
         let duplicate_count = duplicates(&row.record.items);
         if policy == v1::DuplicatePolicy::Skip {
             for item in &mut row.record.items {
@@ -407,15 +403,13 @@ pub fn stage_import(tx: &mut Tx, request: &v1::StageImportRequest, admitted: Adm
             row.record.apply_selection(&[]);
         }
         if row.kind == SourceKind::T3Code {
-            let skipped = Some(v1::ImportItemDisposition::Skipped as i32);
             let selected = |_, item: &v1::ImportItem| {
                 item.selected != Some(false) && item.disposition != skipped
             };
             consistency::check_preview(&row.record.items, selected, plan, &BTreeMap::new())?;
-            consistency::warn_vanished(vanished);
         }
-        if has_moved {
-            return Err(moved(&row));
+        if has_drifted {
+            return Err(drifted(&row));
         }
         if let Some(manifest) = row.record.manifest.as_mut() {
             manifest.duplicate_count = duplicate_count;
@@ -560,14 +554,12 @@ fn advance(
 
 /// The source is no longer the one that `row`, already advanced, was previewed from.
 fn stale(row: &ImportRow) -> Rejection {
-    revision_conflict(row.record.revision().saturating_sub(1))
+    revision_conflict(row.record.revision().saturating_sub(1)).with_reason(SOURCE_CHANGED)
 }
 
-/// Like `stale`, for a source that now belongs to another project or folder than its preview showed.
-fn moved(row: &ImportRow) -> Rejection {
-    stale(row).with_reason(
-        "A selected item was moved to another project or folder. Preview the import again.",
-    )
+/// Like `stale`, for a selected item that is not there any more or has another project or folder.
+fn drifted(row: &ImportRow) -> Rejection {
+    stale(row).with_reason(ITEM_DRIFTED)
 }
 
 /// Root-identity fence for repos and dirs, content fence for sessions; live-safe root containment fence for snapshots.
@@ -614,8 +606,8 @@ fn fence(row: &ImportRow, scan: Result<Scan, Rejection>) -> Result<Scan, Rejecti
         ) else {
             return Err(stale(row));
         };
-        if actual_dest != exp_dest {
-            return Err(moved(row));
+        if actual_dest != exp_dest || !source::resolves_to(&row.path, exp_dest) {
+            return Err(drifted(row));
         }
         if !exp_fp.same_source(dest_kind, actual_fp)
             || !source::unchanged(dest_kind, exp_dest, actual_fp)

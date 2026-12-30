@@ -533,6 +533,30 @@ mod tests {
     }
 
     #[test]
+    fn a_record_keeps_its_selection_and_item_place_and_time() {
+        let record = ImportRecord {
+            items: vec![v1::ImportItem {
+                source_path: "project:p1".into(),
+                workspace_root: Some("/workspaces/akort".into()),
+                updated_at: Some(prost_types::Timestamp {
+                    seconds: 1_777_636_800,
+                    nanos: 5,
+                }),
+                ..Default::default()
+            }],
+            selected_item_ids: vec!["project:p1".into(), "thread:t1".into()],
+            ..Default::default()
+        };
+        let decoded = ImportRecord::decode(record.encode_to_vec().as_slice()).expect("decode");
+        assert_eq!(decoded.selected_item_ids, ["project:p1", "thread:t1"]);
+        let item = &decoded.items[0];
+        assert_eq!(item.workspace_root(), "/workspaces/akort");
+        let updated = item.updated_at.as_ref().expect("updated_at");
+        assert_eq!((updated.seconds, updated.nanos), (1_777_636_800, 5));
+        assert_eq!(decoded, record);
+    }
+
+    #[test]
     fn find_by_copy_and_load_committed_handle_all_kinds_and_ignore_reused_refs() {
         let sql = Connection::open_in_memory().expect("mem db");
         sql.execute_batch(

@@ -8,6 +8,7 @@ use prost::Message;
 use super::*;
 use crate::error::DaemonError;
 use crate::harness::session_store::MIGRATED_THREAD_META_PREFIX;
+use crate::import::snapshots::MigrationItemMeta;
 use crate::import::source::{
     Fingerprint, LoadedAgent, LoadedFinding, LoadedNode, LoadedPr, LoadedTodo, MigrationProject,
     Tally,
@@ -182,6 +183,21 @@ pub(super) fn commit(
         }
         plan.threads.push(thread);
     }
+    let kinds = plan.threads.iter().map(|t| (&t.source_path, "thread"));
+    let kinds = kinds.chain(plan.projects.iter().map(|p| (&p.source_path, "project")));
+    let metas = kinds.map(|(path, kind)| {
+        let meta = MigrationItemMeta {
+            item_kind: kind.into(),
+            title: String::new(),
+            detail: String::new(),
+            project_key: Some("p".into()),
+            message_count: None,
+            workspace_root: None,
+            updated_at_ms: None,
+        };
+        (path.clone(), meta)
+    });
+    plan.item_meta = metas.collect();
     let paths = plan.threads.iter().map(|t| t.source_path.clone());
     let paths: Vec<String> = std::iter::once("project:p".to_owned())
         .chain(paths)
@@ -201,6 +217,7 @@ pub(super) fn commit(
                     source_path: path.clone(),
                     detail: Some("from preview".into()),
                     message_count: Some(9),
+                    project_key: Some("p".into()),
                     ..Default::default()
                 })
                 .collect(),

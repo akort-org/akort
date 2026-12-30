@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! A plain folder that becomes a linked worktree after its import was previewed.
+//! Folders that become a linked worktree and threads that vanish after their import was previewed.
 
 use std::fs;
 use std::path::PathBuf;
@@ -124,20 +124,29 @@ impl Fixture {
         stage_import(tx, &stage_req(manifest, selected), self.admit())
     }
 
+    /// Stages everything and returns the manifest to commit.
+    fn commit_ready(&self, tx: &mut Tx, manifest: v1::Ref) -> Result<v1::Ref, Rejection> {
+        let staged = stage_import(tx, &stage_req(manifest, Vec::new()), self.admit())?;
+        Ok(staged.result.expect("staged"))
+    }
+
     fn commit(&self, tx: &mut Tx, staged: v1::Ref) -> Decision {
         commit_import(tx, &commit_req(staged), self.admit())
     }
 }
 
 fn assert_refused(tx: &Tx, result: Decision, before: &v1::Ref, state: State, case: &str) {
+    assert!(tx.rows::<v1::Project>().is_empty(), "{case}");
+    assert_drifted(tx, result, before, state, case);
+}
+
+fn assert_drifted(tx: &Tx, result: Decision, before: &v1::Ref, state: State, case: &str) {
     let rejection = result.expect_err(case);
-    let expected = revision_conflict(before.revision).with_reason(
-        "A selected item was moved to another project or folder. Preview the import again.",
-    );
+    let expected = revision_conflict(before.revision).with_reason(ITEM_DRIFTED);
     assert_eq!(rejection.code(), Some(IssueCode::RevisionConflict));
     assert_eq!(rejection, expected, "{case}");
-    assert!(tx.rows::<v1::Project>().is_empty(), "{case}");
     assert!(tx.rows::<v1::Mission>().is_empty(), "{case}");
+    assert!(tx.rows::<v1::Agent>().is_empty(), "{case}");
     let row = store::load(tx.sql(), &before.id, tx.actor).expect("row");
     assert_eq!(row.state, state, "{case}");
     assert_eq!(row.record.revision(), before.revision, "{case}");
@@ -224,4 +233,165 @@ fn a_moved_item_that_is_not_selected_does_not_block_the_others() {
     })
     .expect("run")
     .expect("accepted");
+}
+
+#[test]
+fn a_folder_that_becomes_a_worktree_after_the_admission_is_refused() {
+    let snapshots = [Source::Claude, Source::Codex, Source::T3];
+    for source in [Source::Dir].into_iter().chain(snapshots) {
+        for at_stage in [true, false] {
+            // The stage of a snapshot binds nothing, and its commit scans again.
+            if at_stage && source != Source::Dir {
+                continue;
+            }
+            let case = format!("{source:?} at_stage={at_stage}");
+            let fixture = Fixture::new(source);
+            let mut state = DaemonState::default();
+            run_detached(&mut state, "env", chrono::Utc::now(), |tx| {
+                let manifest = fixture.preview(tx);
+                if at_stage {
+                    let admitted = fixture.admit();
+                    fixture.become_worktree();
+                    let request = stage_req(manifest.clone(), Vec::new());
+                    let result = stage_import(tx, &request, admitted);
+                    assert_refused(tx, result, &manifest, State::Previewed, &case);
+                    return Ok(());
+                }
+                let staged = fixture.stage(tx, manifest, Selected::All)?;
+                let staged = staged.result.expect("staged");
+                let admitted = fixture.admit();
+                fixture.become_worktree();
+                let result = commit_import(tx, &commit_req(staged.clone()), admitted);
+                assert_refused(tx, result, &staged, State::Staged, &case);
+                Ok(())
+            })
+            .expect("run")
+            .expect("accepted");
+        }
+    }
+}
+
+#[test]
+fn a_move_into_an_already_imported_project_is_refused_and_not_a_duplicate() {
+    for selected in [Selected::All, Selected::ProjectOnly] {
+        let case = format!("{selected:?}");
+        let fixture = Fixture::new(Source::T3);
+        let mut state = DaemonState::default();
+        run_detached(&mut state, "env", chrono::Utc::now(), |tx| {
+            create_project(tx, &pstr(&fixture.main_repo), REPO_BINDING_KIND)?;
+            let manifest = fixture.preview(tx);
+            fixture.become_worktree();
+            let result = fixture.stage(tx, manifest.clone(), selected);
+            assert_drifted(tx, result, &manifest, State::Previewed, &case);
+            assert_eq!(tx.rows::<v1::Project>().len(), 1, "{case}");
+            Ok(())
+        })
+        .expect("run")
+        .expect("accepted");
+    }
+}
+
+/// Adds a second thread to the folder of `fixture`; the returned closure takes it away again.
+fn add_second_thread(fixture: &Fixture, source: Source) -> impl Fn() + 'static {
+    let root = PathBuf::from(&fixture.path);
+    let cwd = pstr(&fixture.folder);
+    let file = match source {
+        Source::Claude => {
+            let file = root.join("projects/p/second.jsonl");
+            write_claude_session(&file, "second", &cwd, "Second");
+            file
+        }
+        Source::Codex => {
+            let file = root.join("sessions/2026/04/01/second.jsonl");
+            write_codex_rollout(&file, "second", &cwd, "Second");
+            file
+        }
+        _ => {
+            let db = root.join("statev2.sqlite");
+            let sql = "INSERT INTO projection_threads VALUES ('second', 'p', 'Second', NULL, '1', '1');
+                       INSERT INTO projection_thread_messages VALUES ('m2', 'second', 'user', 'hi', '1');";
+            let conn = rusqlite::Connection::open(&db).expect("open");
+            conn.execute_batch(sql).expect("second thread");
+            db
+        }
+    };
+    move || {
+        if file.extension().is_some_and(|ext| ext == "sqlite") {
+            let conn = rusqlite::Connection::open(&file).expect("open");
+            let sql = "DELETE FROM projection_threads WHERE thread_id = 'second'";
+            assert_eq!(conn.execute(sql, []).expect("delete"), 1);
+        } else {
+            fs::remove_file(&file).expect("remove thread file");
+        }
+    }
+}
+
+#[test]
+fn a_selected_thread_that_vanished_refuses_the_whole_import() {
+    for source in [Source::Claude, Source::Codex, Source::T3] {
+        for after_stage in [false, true] {
+            let case = format!("{source:?} after_stage={after_stage}");
+            let fixture = Fixture::new(source);
+            let remove = add_second_thread(&fixture, source);
+            let mut state = DaemonState::default();
+            run_detached(&mut state, "env", chrono::Utc::now(), |tx| {
+                let manifest = fixture.preview(tx);
+                if after_stage {
+                    let staged = fixture.commit_ready(tx, manifest)?;
+                    remove();
+                    let result = fixture.commit(tx, staged.clone());
+                    assert_refused(tx, result, &staged, State::Staged, &case);
+                } else {
+                    remove();
+                    let request = stage_req(manifest.clone(), Vec::new());
+                    let result = stage_import(tx, &request, fixture.admit());
+                    assert_refused(tx, result, &manifest, State::Previewed, &case);
+                }
+                let manifest = fixture.preview(tx);
+                let staged = fixture.commit_ready(tx, manifest)?;
+                fixture.commit(tx, staged)?;
+                assert_eq!(tx.rows::<v1::Mission>().len(), 1, "{case}");
+                Ok(())
+            })
+            .expect("run")
+            .expect("accepted");
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_thread_file_that_vanishes_between_the_two_reads_of_a_commit_refuses_it() {
+    for source in [Source::Claude, Source::Codex] {
+        let case = format!("{source:?}");
+        let fixture = Fixture::new(source);
+        let remove = add_second_thread(&fixture, source);
+        let mut state = DaemonState::default();
+        run_detached(&mut state, "env", chrono::Utc::now(), |tx| {
+            let manifest = fixture.preview(tx);
+            let staged = fixture.commit_ready(tx, manifest)?;
+            let items = list_manifest_items(tx, &staged.id);
+            let threads = items_of_kind(&items, "thread").into_iter();
+            let paths: Vec<String> = threads.map(|item| item.source_path.clone()).collect();
+            source::hooks::on_before_open(remove);
+            let (scan, thread_turns) = source::scan_and_load_snapshot(
+                fixture.kind,
+                &fixture.path,
+                &fixture.tmp.state_dir(),
+                &paths,
+                MAX_MIGRATED_THREAD_MESSAGES,
+            )?;
+            let listed = scan.migration.as_ref().expect("plan").threads.len();
+            assert_eq!((listed, thread_turns.len()), (2, 1), "{case}");
+            let admitted = Admitted {
+                thread_turns,
+                ..Admitted::from_scan(Ok(scan))
+            };
+            let result = commit_import(tx, &commit_req(staged.clone()), admitted);
+            assert_refused(tx, result, &staged, State::Staged, &case);
+            Ok(())
+        })
+        .expect("run")
+        .expect("accepted");
+    }
 }

@@ -1,15 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Refuses to stage or commit an Umcode source that no longer is what its preview showed.
+//! Refuses to stage or commit a source that no longer is what its preview showed.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use akort_proto::v1::{self, IssueCode};
 
-use super::source::{LoadedThreadTurns, MigrationPlan, MigrationThread};
+use super::source::{self, LoadedThreadTurns, MigrationPlan, MigrationThread};
 use super::umcode::{OVER_LIMIT, SkippedMarker};
 use crate::error::{Rejection, issue};
-
-const VANISHED: &str = "No longer among the listed Umcode threads, so not imported";
 
 fn preview_again(what: &str) -> Rejection {
     issue(IssueCode::SnapshotExpired).with_reason(&format!("{what} Preview the import again."))
@@ -60,39 +58,34 @@ fn has_new_notice<'a>(
     })
 }
 
-/// True when a written thread or project is not where its preview showed it.
-pub(super) fn has_moved(
-    items: &[v1::ImportItem],
-    is_written: impl Fn(&v1::ImportItem) -> bool,
+/// True when a selected item is not in the scan or has another project or folder than its preview showed.
+pub(super) fn has_drifted<'a>(
+    mut selected: impl Iterator<Item = &'a v1::ImportItem>,
     plan: &MigrationPlan,
 ) -> bool {
-    let is_misplaced = |item: &v1::ImportItem| match plan.item_meta.get(&item.source_path) {
-        Some(now) => {
+    selected.any(|item| {
+        plan.item_meta.get(&item.source_path).is_none_or(|now| {
             (&now.project_key, &now.workspace_root) != (&item.project_key, &item.workspace_root)
-        }
-        // A folder that joined another repository takes its project item away.
-        None => item.item_kind.as_deref() == Some("project"),
-    };
-    items
-        .iter()
-        .any(|item| is_written(item) && is_misplaced(item))
+        })
+    })
 }
 
-/// Shows in the item of a selected thread that it is gone.
-pub(super) fn mark_vanished(item: &mut v1::ImportItem) {
-    item.detail = Some(VANISHED.to_owned());
-}
-
-pub(super) fn is_thread(item: &v1::ImportItem) -> bool {
-    item.item_kind.as_deref() == Some("thread")
-}
-
-pub(super) fn warn_vanished(count: u32) {
-    if count > 0 {
-        tracing::warn!(
-            reason = "umcode_root_vanished",
-            count,
-            "part of an Umcode import was left out"
-        );
+/// True when a selected thread was gone at its load, or a folder became a linked worktree after the scan.
+pub(super) fn has_drifted_since_scan<'a>(
+    selected: impl Iterator<Item = &'a v1::ImportItem>,
+    plan: &MigrationPlan,
+    loaded: &BTreeMap<String, LoadedThreadTurns>,
+) -> bool {
+    let paths: HashSet<&str> = selected.map(|item| item.source_path.as_str()).collect();
+    let mut threads = plan.threads.iter();
+    if threads.any(|thread| {
+        paths.contains(thread.source_path.as_str()) && !loaded.contains_key(&thread.source_path)
+    }) {
+        return true;
     }
+    let metas = paths.iter().filter_map(|path| plan.item_meta.get(*path));
+    let roots: HashSet<&str> = metas
+        .filter_map(|meta| meta.workspace_root.as_deref())
+        .collect();
+    roots.into_iter().any(source::is_in_linked_worktree)
 }

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Commits each eligible thread as a continuable mission with its agents, transcripts and plan.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 
 use akort_proto::v1;
 
@@ -14,13 +14,14 @@ use super::{CommitItems, ensure_fallback_project};
 use crate::error::Rejection;
 use crate::harness::session_store::MigratedThreadMeta;
 use crate::import::MISSIONS;
-use crate::import::consistency::{is_thread, mark_vanished, warn_vanished};
 use crate::import::preview::find_existing_project_for_root;
 use crate::import::snapshots::{MigrationThread, MigrationTurn};
 use crate::import::source::{self, SourceKind};
 use crate::import::store::ImportRow;
 use crate::import::umcode::{AgentSlot, LoadedTree, SYSTEM_ROLE, TreeOutline};
 use crate::storage::Tx;
+
+const EMPTY: &str = "Has no message that can be imported, so not imported";
 
 /// One thread's tree with the choices made before its first write.
 struct TreePart<'a> {
@@ -32,7 +33,7 @@ struct TreePart<'a> {
 /// What an import left out, reported once per reason.
 #[derive(Default)]
 struct Left {
-    vanished: u32,
+    empty: u32,
     prs_taken: u32,
     prs_invalid: u32,
 }
@@ -50,30 +51,13 @@ pub(super) fn commit_threads(
     let mut stored_prs = StoredPrs::load(tx);
     let mut scrub = Scrubber::default();
     let mut left = Left::default();
-    if row.kind == SourceKind::T3Code {
-        let scanned: HashSet<&str> = items
-            .plan
-            .threads
-            .iter()
-            .map(|thread| thread.source_path.as_str())
-            .collect();
-        for (idx, item) in row.record.items.iter_mut().enumerate() {
-            let is_wanted = items.eligible_flags[idx] && is_thread(item);
-            if is_wanted && !scanned.contains(item.source_path.as_str()) {
-                mark_vanished(item);
-                left.vanished += 1;
-            }
-        }
-    }
     for (idx, thread) in items.eligible_threads() {
         let loaded = admitted_turns
             .get(&thread.source_path)
             .filter(|loaded| !loaded.turns.is_empty() || loaded.tree.is_some());
         let Some(loaded) = loaded else {
-            left.vanished += 1;
-            if row.kind == SourceKind::T3Code {
-                mark_vanished(&mut row.record.items[idx]);
-            }
+            left.empty += 1;
+            row.record.items[idx].detail = Some(EMPTY.to_owned());
             continue;
         };
         let part = loaded.tree.as_deref().map(|tree| {
@@ -149,6 +133,14 @@ pub(super) fn commit_threads(
             item.detail = Some(tree_detail(&part.outline, messages, thread));
         }
     }
+    if left.empty > 0 {
+        let count = left.empty;
+        tracing::warn!(
+            reason = "import_thread_empty",
+            count,
+            "threads without a message to import were left out"
+        );
+    }
     if row.kind == SourceKind::T3Code {
         report(&left, scrub.redacted);
     }
@@ -156,7 +148,6 @@ pub(super) fn commit_threads(
 }
 
 fn report(left: &Left, redacted: u32) {
-    warn_vanished(left.vanished);
     let counts = [
         ("umcode_pr_taken", left.prs_taken),
         ("umcode_pr_invalid", left.prs_invalid),
