@@ -167,19 +167,14 @@ impl DesktopSession {
     }
 
     pub fn active_recovery_banner(&self) -> Option<akort_client::RecoveryBanner> {
-        self.snapshot.recovery_banner().filter(|banner| {
-            banner.unresolved_count > 0
-                && !self.center.seen_recoveries.contains(&banner.recovery_id)
-        })
+        self.snapshot
+            .recovery_banner_except(&self.center.seen_recoveries)
     }
 
-    pub fn dismiss_recovery_banner(&mut self, cx: &mut Context<Self>) {
-        if let Some(banner) = self.snapshot.recovery_banner() {
-            self.center
-                .seen_recoveries
-                .insert(banner.recovery_id.clone());
-            self.store.dismiss_recovery(&banner.recovery_id);
-        }
+    /// Dismisses the batch the banner showed, even if a newer one has arrived since.
+    pub fn dismiss_recovery_banner(&mut self, recovery_id: &str, cx: &mut Context<Self>) {
+        self.center.seen_recoveries.insert(recovery_id.to_owned());
+        self.store.dismiss_recovery(recovery_id);
         cx.notify();
     }
 }

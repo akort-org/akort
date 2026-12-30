@@ -28,6 +28,8 @@ pub struct OngoingItem {
     pub title: String,
     pub detail: Option<String>,
     pub progress: Progress,
+    /// Someone in this thread waits for the owner: its dot is amber.
+    pub needs_you: bool,
     pub actions: Vec<Action>,
     pub jump: Jump,
 }
@@ -110,7 +112,7 @@ pub enum Action {
     Pause(String),
     Resume(String),
     Stop(String),
-    ResumeRecovery,
+    ResumeRecovery(String),
     RunSchedule(String),
 }
 

@@ -246,11 +246,8 @@ impl DesktopSession {
     }
 
     /// Resume all: resolves the full unresolved set by cursor and submits bounded groups with fresh keys.
-    pub fn resume_all_recovery(&mut self, cx: &mut Context<Self>) {
-        let Some(banner) = self.snapshot.recovery_banner() else {
-            return;
-        };
-        let rpc = self.store.retry_unresolved(&banner.recovery_id);
+    pub fn resume_all_recovery(&mut self, recovery_id: &str, cx: &mut Context<Self>) {
+        let rpc = self.store.retry_unresolved(recovery_id);
         self.run("resume all", rpc, cx, |_, _, _| {});
     }
 
