@@ -12,7 +12,9 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::clock::ts;
 use crate::docs::{REPO_BINDING_KIND, bound_root};
 use crate::error::{Rejection, invalid, not_found, unsupported};
-use crate::harness::workspace::{DIR_BINDING_KIND, WorkspaceResolver};
+use crate::harness::workspace::{
+    DIR_BINDING_KIND, WorkspaceResolver, target_candidates, target_workspace_id,
+};
 use crate::import::{Uncontained, contained_path, contained_repo, strip_windows_verbatim};
 use crate::mission::{bump, expect_revision, required, revision, target};
 use crate::state::DaemonState;
@@ -410,43 +412,19 @@ pub fn eligible_project_folders(
     workspaces: Option<&WorkspaceResolver>,
     project: &v1::Project,
 ) -> Vec<String> {
-    let mut folders = Vec::new();
-    let mut seen = HashSet::new();
-    let mut push_path = |raw: &str| {
-        let norm = akort_proto::normalize_folder_path(raw);
-        if !norm.is_empty() && seen.insert(norm.clone()) {
-            folders.push(norm);
-        }
-    };
     let project_id = project.r#ref.as_ref().map(|r| r.id.as_str()).unwrap_or("");
-    if !project_id.is_empty()
-        && let Ok(Some(root)) = bound_root(sql, project_id)
-    {
-        let clean = strip_windows_verbatim(&root);
-        if let Some(root_str) = clean.to_str() {
-            push_path(root_str);
-        }
-    }
-    if let Some(ws) = project
-        .workspace_ref
-        .as_ref()
-        .filter(|w| w.kind == WORKSPACE_REF_KIND && !w.id.trim().is_empty())
-        && let Some(resolver) = workspaces
-        && let Ok(path) = resolver.resolve_configured_workspace(&ws.id)
-    {
-        let clean = strip_windows_verbatim(&path);
-        if let Some(ws_str) = clean.to_str() {
-            push_path(ws_str);
-        }
-    }
-    if !project_id.is_empty()
-        && let Ok(Some(settings)) = read_project_settings(sql, project_id)
-    {
-        for folder in settings.tracked_folders {
-            push_path(&folder.path);
-        }
-    }
-    folders
+    let is_known = !project_id.is_empty();
+    let bound = is_known.then(|| bound_root(sql, project_id).ok()).flatten();
+    let configured = target_workspace_id(project)
+        .zip(workspaces)
+        .and_then(|(id, resolver)| resolver.resolve_configured_workspace(id).ok());
+    let settings = is_known.then(|| read_project_settings(sql, project_id).ok());
+    let tracked = settings
+        .flatten()
+        .flatten()
+        .map(|settings| settings.tracked_folders)
+        .unwrap_or_default();
+    target_candidates(bound.flatten().as_deref(), configured.as_deref(), &tracked)
 }
 
 pub fn resolve_project_root(

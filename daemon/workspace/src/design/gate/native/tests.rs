@@ -18,14 +18,23 @@ const B: Option<usize> = Some(1);
 struct Setup {
     configured: Option<usize>,
     bound: Option<usize>,
-    target: Option<usize>,
+    targets: &'static [usize],
+    tracked: &'static [usize],
 }
 
-fn setup(configured: Option<usize>, bound: Option<usize>, target: Option<usize>) -> Setup {
+/// Tracks both folders.
+fn setup(configured: Option<usize>, bound: Option<usize>, targets: &'static [usize]) -> Setup {
     Setup {
         configured,
         bound,
-        target,
+        targets,
+        tracked: &[0, 1],
+    }
+}
+
+impl Setup {
+    fn tracking(self, tracked: &'static [usize]) -> Self {
+        Self { tracked, ..self }
     }
 }
 
@@ -75,7 +84,7 @@ impl World {
         )
         .expect("tables");
         record_workspace_roots(&sql, Some(&resolver)).expect("record");
-        for folder in 0..self.folders.len() {
+        for &folder in setup.tracked {
             sql.execute(
                 "INSERT INTO project_tracked_folders VALUES (?1, ?2, ?3, '')",
                 params![PROJECT, folder as i64, self.text(folder)],
@@ -107,9 +116,9 @@ impl World {
         let mission = v1::Mission {
             project_id: PROJECT.into(),
             target_folders: setup
-                .target
-                .map(|folder| self.text(folder).to_owned())
-                .into_iter()
+                .targets
+                .iter()
+                .map(|&folder| self.text(folder).to_owned())
                 .collect(),
             ..Default::default()
         };
@@ -156,95 +165,150 @@ fn a_design_stays_open_only_while_launch_uses_its_folder_and_the_repo_binding_is
     let cases = [
         (
             "repo only, rebound",
-            (None, A, None),
-            (None, B, None),
+            setup(None, A, &[]),
+            setup(None, B, &[]),
             false,
         ),
         (
             "repo only, unbound",
-            (None, A, None),
-            (None, None, None),
+            setup(None, A, &[]),
+            setup(None, None, &[]),
             false,
         ),
         (
             "repo only, now configured alike",
-            (None, A, None),
-            (A, A, None),
+            setup(None, A, &[]),
+            setup(A, A, &[]),
             true,
         ),
         (
             "repo only, now configured elsewhere",
-            (None, A, None),
-            (B, A, None),
+            setup(None, A, &[]),
+            setup(B, A, &[]),
             false,
         ),
         (
             "configured only, moved",
-            (A, None, None),
-            (B, None, None),
+            setup(A, None, &[]),
+            setup(B, None, &[]),
             false,
         ),
         (
             "configured only, removed",
-            (A, None, None),
-            (None, None, None),
+            setup(A, None, &[]),
+            setup(None, None, &[]),
             false,
         ),
         (
             "configured only, bound later",
-            (A, None, None),
-            (A, A, None),
+            setup(A, None, &[]),
+            setup(A, A, &[]),
             false,
         ),
-        ("both, configured moved", (A, A, None), (B, A, None), false),
+        (
+            "both, configured moved",
+            setup(A, A, &[]),
+            setup(B, A, &[]),
+            false,
+        ),
         (
             "both, configured removed",
-            (A, A, None),
-            (None, A, None),
+            setup(A, A, &[]),
+            setup(None, A, &[]),
             true,
         ),
-        ("both, repo rebound", (A, A, None), (A, B, None), false),
-        ("both, repo unbound", (A, A, None), (A, None, None), false),
+        (
+            "both, repo rebound",
+            setup(A, A, &[]),
+            setup(A, B, &[]),
+            false,
+        ),
+        (
+            "both, repo unbound",
+            setup(A, A, &[]),
+            setup(A, None, &[]),
+            false,
+        ),
         (
             "both apart, configured removed",
-            (A, B, None),
-            (None, B, None),
+            setup(A, B, &[]),
+            setup(None, B, &[]),
             false,
         ),
         (
             "mission folder, configured moved",
-            (A, None, B),
-            (B, None, B),
+            setup(A, None, &[1]),
+            setup(B, None, &[1]),
             true,
         ),
         (
             "mission folder, configured removed",
-            (A, None, B),
-            (None, None, B),
+            setup(A, None, &[1]),
+            setup(None, None, &[1]),
             true,
         ),
         (
             "mission folder, repo rebound",
-            (None, A, B),
-            (None, B, B),
+            setup(None, A, &[1]),
+            setup(None, B, &[1]),
             false,
         ),
-        ("mission folder changed", (A, None, B), (A, None, A), false),
+        (
+            "mission folder changed",
+            setup(A, None, &[1]),
+            setup(A, None, &[0]),
+            false,
+        ),
         (
             "mission folder removed",
-            (A, None, B),
-            (A, None, None),
+            setup(A, None, &[1]),
+            setup(A, None, &[]),
             false,
         ),
-        ("mission folder added", (A, None, None), (A, None, B), false),
+        (
+            "mission folder added",
+            setup(A, None, &[]),
+            setup(A, None, &[1]),
+            false,
+        ),
+        (
+            "first of two targets untracked",
+            setup(None, None, &[0, 1]),
+            setup(None, None, &[0, 1]).tracking(&[1]),
+            false,
+        ),
+        (
+            "second of two targets untracked",
+            setup(None, None, &[0, 1]),
+            setup(None, None, &[0, 1]).tracking(&[0]),
+            false,
+        ),
+        (
+            "untracked target still configured",
+            setup(A, None, &[0, 1]),
+            setup(A, None, &[0, 1]).tracking(&[1]),
+            true,
+        ),
+        (
+            "untracked target configured elsewhere",
+            setup(A, None, &[0, 1]),
+            setup(B, None, &[0, 1]).tracking(&[1]),
+            false,
+        ),
+        (
+            "untracked target still bound",
+            setup(None, A, &[0, 1]),
+            setup(None, A, &[0, 1]).tracking(&[1]),
+            true,
+        ),
     ];
     for (name, before, after, stays_open) in cases {
-        let before = world.start(setup(before.0, before.1, before.2));
+        let before = world.start(before);
         let root = world.launch(&before).expect(name);
         let binding = attached(&root, &before);
         assert!(is_open(&binding, &before), "{name}: unchanged");
 
-        let after = world.start(setup(after.0, after.1, after.2));
+        let after = world.start(after);
         assert_eq!(is_open(&binding, &after), stays_open, "{name}");
         if stays_open {
             assert_eq!(world.launch(&after), Some(root), "{name}: launch");
@@ -256,7 +320,7 @@ fn a_design_stays_open_only_while_launch_uses_its_folder_and_the_repo_binding_is
 fn an_unknown_configuration_closes_every_project() {
     let world = World::new();
     for (configured, bound) in [(A, None), (None, A), (A, A)] {
-        let host = world.start(setup(configured, bound, None));
+        let host = world.start(setup(configured, bound, &[]));
         let binding = attached(&world.launch(&host).expect("launch"), &host);
         assert!(is_open(&binding, &host));
         host.sql.execute("DELETE FROM meta", []).expect("delete");
@@ -267,7 +331,7 @@ fn an_unknown_configuration_closes_every_project() {
 #[test]
 fn a_configured_folder_that_is_briefly_gone_at_start_opens_again_without_a_restart() {
     let world = World::new();
-    let host = world.start(setup(A, None, None));
+    let host = world.start(setup(A, None, &[]));
     let binding = attached(&world.launch(&host).expect("launch"), &host);
     std::fs::remove_dir(&world.folders[0]).expect("unmount");
     record_workspace_roots(&host.sql, Some(&host.resolver)).expect("start");
@@ -275,4 +339,54 @@ fn a_configured_folder_that_is_briefly_gone_at_start_opens_again_without_a_resta
     std::fs::create_dir(&world.folders[0]).expect("mount");
     assert!(is_open(&binding, &host));
     assert!(world.launch(&host).is_some());
+}
+
+#[test]
+fn a_ledger_that_cannot_be_read_is_an_error_and_not_a_closed_gate() {
+    let world = World::new();
+    let host = world.start(setup(None, None, &[0]));
+    let binding = attached(&world.launch(&host).expect("launch"), &host);
+    assert!(is_open(&binding, &host));
+    host.sql
+        .execute_batch("DROP TABLE project_tracked_folders")
+        .expect("drop");
+    let check = binding.is_current(&host.state, &host.sql, MISSION);
+    assert!(check.is_err(), "{check:?}");
+    assert_eq!(world.launch(&host), None);
+}
+
+#[test]
+fn only_a_complete_binding_of_the_current_format_is_read() {
+    let sql = rusqlite::Connection::open_in_memory().expect("open");
+    sql.execute_batch("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        .expect("meta table");
+    let binding = NativeBindingMeta {
+        project_id: PROJECT.into(),
+        root: PathBuf::from("/work"),
+        repo_root: None,
+        witness: SourceWitness::default(),
+    };
+    let current = serde_json::to_value(&binding).expect("encode");
+    assert_eq!(current.get("repo_root"), Some(&serde_json::Value::Null));
+    let mut without_repo = current.clone();
+    without_repo
+        .as_object_mut()
+        .expect("object")
+        .remove("repo_root");
+    let mut previous = current.clone();
+    previous["workspace_id"] = WORKSPACE.into();
+    previous["from_repo_binding"] = false.into();
+    for (stored, expected) in [
+        (current, Some(binding)),
+        (without_repo, None),
+        (previous, None),
+    ] {
+        sql.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+            params![native_root_key(MISSION, "n1", 1), stored.to_string()],
+        )
+        .expect("store");
+        let read = read_native_binding(&sql, MISSION, "n1", 1).expect("query");
+        assert_eq!(read, expected, "{stored}");
+    }
 }

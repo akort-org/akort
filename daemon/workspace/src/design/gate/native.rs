@@ -25,11 +25,13 @@ const DESIGN_NATIVE_ROOT_PREFIX: &str = "design.native_root.";
 /// The project and folder a design was captured from, and what the capture saw there.
 #[doc(hidden)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NativeBindingMeta {
     pub project_id: String,
     /// The folder launch used for the mission.
     pub root: PathBuf,
-    /// The project's repo binding, which may name another folder; any rebind closes the gate.
+    /// The project's repo binding, which may name another folder; any rebind closes the gate. Never left out, so `null` is a statement.
+    #[serde(deserialize_with = "Option::deserialize")]
     pub repo_root: Option<PathBuf>,
     pub witness: SourceWitness,
 }
@@ -53,18 +55,8 @@ impl NativeBindingMeta {
         let Some(configured) = configured_folders(sql)? else {
             return Ok(false);
         };
-        match launch_folder(state, sql, &configured, &self.project_id, mission_id) {
-            Ok(folder) => Ok(folder == Some(strip_windows_verbatim(&self.root))),
-            Err(error) => {
-                tracing::warn!(
-                    code = "design_launch_folder_unknown",
-                    mission_id,
-                    %error,
-                    "design gate stays closed: launch has no folder for this mission"
-                );
-                Ok(false)
-            }
-        }
+        let folder = launch_folder(state, sql, &configured, &self.project_id, mission_id)?;
+        Ok(folder == Some(strip_windows_verbatim(&self.root)))
     }
 }
 
