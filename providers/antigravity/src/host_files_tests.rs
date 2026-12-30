@@ -139,7 +139,7 @@ async fn a_host_uri_with_anything_extra_is_neither_adopted_nor_retired() {
     let (old, session) = world.start(&runtime, &key("a")).await.unwrap();
     let real = dir_of(&old);
     let root = HostRoot::open(&world.state_dir(), "antigravity");
-    let hosts = AbandonedHosts::new(vec![root.clone()], Duration::from_secs(1));
+    let hosts = AbandonedHosts::new(root.clone(), Duration::from_secs(1));
     let slot = root.path().join("extra").join(shared_slot(ACCOUNT));
     std::fs::create_dir_all(&slot).unwrap();
     let nested = slot.join("i1");

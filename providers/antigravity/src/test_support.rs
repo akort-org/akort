@@ -154,7 +154,7 @@ impl World {
         AcpRuntime::managed(Arc::new(ProcfsHost), self.config(), launch)
     }
 
-    /// What an older build ran: the same agent on the user's own login.
+    /// The same agent on the user's own login, as the generic ACP runtime starts it.
     pub(crate) fn unisolated(&self, binary: PathBuf) -> AcpRuntime {
         let config = AcpConfig {
             binary,

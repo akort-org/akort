@@ -69,7 +69,11 @@ fn meta_keeps_its_published_values() {
 #[test]
 fn hooks_follow_the_keyring_proof() {
     for (keyring, isolated) in [(held(), false), (isolated(), true)] {
-        let provider = AntigravityProvider::new(&ProviderSettings::default(), keyring);
+        let settings = ProviderSettings {
+            state_dir: Some("/state".into()),
+            ..ProviderSettings::default()
+        };
+        let provider = AntigravityProvider::new(&settings, keyring);
         assert_eq!(provider.held().is_none(), isolated);
         let runtime = provider.runtime(&wiring());
         assert_eq!(runtime.adapter_key(), META.harness_key);
@@ -83,7 +87,7 @@ fn hooks_follow_the_keyring_proof() {
         assert_eq!(entry.capabilities.browser_login(), isolated);
         assert!(!entry.capabilities.endpoint());
         let provider = registry.by_harness("antigravity").unwrap();
-        assert!(provider.lifecycle().is_some());
+        assert_eq!(provider.lifecycle().is_none(), isolated);
     }
 }
 
@@ -215,14 +219,12 @@ async fn a_held_provider_adopts_no_host_but_lets_the_owner_free_it() {
     let adopted = runtime.reattach(&key("a"), &binding).await;
     assert!(adopted.is_ok(), "the host itself is fine");
 
-    let retire = async |provider: &AntigravityProvider| {
-        let hook = provider.lifecycle().unwrap();
-        hook.retire_for_owner(&ProcfsHost, &key("a"), &binding, &session)
-            .await
-    };
-    let in_use = retire(&usable).await;
-    assert!(matches!(in_use, Err(PoolError::BindingMismatch(_))));
-    let freed = retire(&provider).await.unwrap();
+    assert!(usable.lifecycle().is_none(), "its hosts are in use");
+    let hook = provider.lifecycle().unwrap();
+    let freed = hook
+        .retire_for_owner(&ProcfsHost, &key("a"), &binding, &session)
+        .await
+        .unwrap();
     assert_eq!(freed, TerminateOutcome::NotRunning);
 }
 

@@ -6,7 +6,7 @@ use akort_daemon_containment::process::ProcfsHost;
 
 fn old_hosts(world: &World) -> AbandonedHosts {
     let root = HostRoot::open(&world.state_dir(), "antigravity");
-    AbandonedHosts::new(vec![root], Duration::from_secs(1))
+    AbandonedHosts::new(root, Duration::from_secs(1))
 }
 
 fn alive(record: &HostRecord) -> bool {
