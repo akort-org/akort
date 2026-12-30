@@ -10,9 +10,9 @@ use crate::outbox::{ClaimKind, MobileDeviceStorage, OutboxClaim};
 use crate::records::{
     MobileAccountDrainPolicy, MobileAccountLifecycleStatus, MobileError, MobileFallbackPolicy,
     MobileMission, MobileNeedsYouRequest, MobileReceipt, MobileReceiptPhase,
-    MobileRecoveryLeadEntry, MobileRecoveryLeadsPage, MobileRequestAnswer, MobileResumeAllResult,
-    MobileSearchResult, MobileSteerMethod, project_owner_request, project_receipt,
-    project_recovery_lead, project_resume_all, project_search, ref_id, ref_rev, ts_ms,
+    MobileRecoveryLeadsPage, MobileRequestAnswer, MobileResumeAllResult, MobileSteerMethod,
+    project_owner_request, project_receipt, project_recovery_lead, project_resume_all, ref_id,
+    ref_rev, ts_ms,
 };
 use crate::session::MobileSession;
 use crate::wave4::{MobileTranscriptPage, project_transcript_item};
@@ -858,19 +858,6 @@ impl MobileSession {
         Ok(project_receipt(&receipt))
     }
 
-    pub fn resume_all(
-        &self,
-        recovery_id: String,
-        lead_ids: Vec<String>,
-    ) -> Result<MobileResumeAllResult, MobileError> {
-        self.ensure_online("resume_all")?;
-        let resp = self
-            .runtime
-            .block_on(self.store.resume_all(&recovery_id, lead_ids))
-            .map_err(MobileError::from)?;
-        Ok(project_resume_all(&resp))
-    }
-
     /// Resumes with a caller-held UUIDv7 idempotency key, so a retry after a lost reply is deduplicated.
     pub fn resume_all_with_key(
         &self,
@@ -893,49 +880,6 @@ impl MobileSession {
             }))
             .map_err(MobileError::from)?;
         Ok(project_resume_all(&resp))
-    }
-
-    pub fn retry_unresolved(
-        &self,
-        recovery_id: String,
-    ) -> Result<Vec<MobileResumeAllResult>, MobileError> {
-        self.ensure_online("retry_unresolved")?;
-        let responses = self
-            .runtime
-            .block_on(self.store.retry_unresolved(&recovery_id))
-            .map_err(MobileError::from)?;
-        Ok(responses.iter().map(project_resume_all).collect())
-    }
-
-    pub fn dismiss_recovery(&self, recovery_id: String) -> Result<(), MobileError> {
-        self.ensure_open()?;
-        self.store.dismiss_recovery(&recovery_id);
-        self.local.lock().dismissed.insert(recovery_id);
-        self.notify_local_change();
-        Ok(())
-    }
-
-    pub fn list_recovery_leads(
-        &self,
-        recovery_id: String,
-        page_size: u32,
-        page_token: String,
-    ) -> Result<Vec<MobileRecoveryLeadEntry>, MobileError> {
-        self.ensure_online("list_recovery_leads")?;
-        let resp = self
-            .runtime
-            .block_on(
-                self.store
-                    .list_recovery_leads(v1::ListRecoveryLeadsRequest {
-                        recovery_id,
-                        page: Some(v1::PageRequest {
-                            page_size,
-                            page_token,
-                        }),
-                    }),
-            )
-            .map_err(MobileError::from)?;
-        Ok(resp.leads.iter().map(project_recovery_lead).collect())
     }
 
     pub fn list_recovery_leads_page(
@@ -1076,30 +1020,6 @@ impl MobileSession {
             .block_on(self.store.set_fallback_policy(wire_policy, wire_entries))
             .map_err(MobileError::from)?;
         Ok(project_receipt(&receipt))
-    }
-
-    pub fn search(
-        &self,
-        query: String,
-        page_size: u32,
-        page_token: String,
-    ) -> Result<MobileSearchResult, MobileError> {
-        self.ensure_online("search")?;
-        let resp = self
-            .runtime
-            .block_on(self.store.search(
-                &query,
-                v1::PageRequest {
-                    page_size,
-                    page_token,
-                },
-            ))
-            .map_err(MobileError::from)?;
-        Ok(project_search(&resp))
-    }
-
-    pub fn outbox_pending_count(&self) -> u64 {
-        self.storage.offline_pending_count(&self.scope) as u64
     }
 
     pub fn flush_outbox(&self) -> Result<Vec<MobileReceipt>, MobileError> {

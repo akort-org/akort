@@ -505,25 +505,6 @@ pub enum MobileRequestAnswer {
     Approval { decision: MobileApprovalDecision },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
-pub struct MobileSearchHit {
-    pub id: String,
-    pub kind: String,
-    pub label: String,
-    pub breadcrumb: String,
-    pub host_id: String,
-    pub role_key: Option<String>,
-    pub state: Option<MobileAgentState>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
-pub struct MobileSearchResult {
-    pub hits: Vec<MobileSearchHit>,
-    pub next_page_token: String,
-    pub has_more: bool,
-    pub total_count_hint: Option<u64>,
-}
-
 #[derive(Debug, Clone, PartialEq, uniffi::Record)]
 pub struct MobileSnapshot {
     pub revision: u64,
@@ -640,35 +621,6 @@ pub(crate) fn project_resume_all(resp: &v1::ResumeAllResponse) -> MobileResumeAl
     }
 }
 
-pub(crate) fn project_search(resp: &v1::SearchResponse) -> MobileSearchResult {
-    let page = resp.page.clone().unwrap_or_default();
-    let hits = resp
-        .rows
-        .iter()
-        .map(|hit| MobileSearchHit {
-            id: ref_id(&hit.r#ref),
-            kind: hit
-                .kind
-                .and_then(|k| v1::SearchKind::try_from(k).ok())
-                .map_or_else(|| "Unknown".to_owned(), |k| format!("{k:?}")),
-            label: hit.label.clone(),
-            breadcrumb: hit.breadcrumb.clone(),
-            host_id: hit.host_id.clone(),
-            role_key: hit.role_key.clone(),
-            state: hit
-                .state
-                .and_then(|s| v1::AgentState::try_from(s).ok())
-                .map(Into::into),
-        })
-        .collect();
-    MobileSearchResult {
-        hits,
-        next_page_token: page.next_page_token,
-        has_more: page.has_more,
-        total_count_hint: page.total_count_hint,
-    }
-}
-
 fn agent_depth(agents: &BTreeMap<String, v1::Agent>, id: &str) -> u32 {
     let mut depth = 0u32;
     let mut cursor = agents.get(id).and_then(|a| a.parent_id.as_deref());
@@ -749,10 +701,7 @@ pub(crate) fn project_owner_request(
                 .iter()
                 .filter(|a| {
                     !a.keeps_open
-                        && matches!(
-                            a.behavior,
-                            Some(v1::prompt_action::Behavior::Resolve(true))
-                        )
+                        && matches!(a.behavior, Some(v1::prompt_action::Behavior::Resolve(true)))
                 })
                 .map(|a| MobileDecisionOption {
                     option_key: a.action_id.clone(),
@@ -934,11 +883,7 @@ pub(crate) fn project_snapshot(
     }
     let recovery_banner = merged_batches
         .values()
-        .filter(|b| {
-            b.unresolved_count > 0
-                && !snap.dismissed_recoveries.contains(&b.recovery_id)
-                && !local.dismissed.contains(&b.recovery_id)
-        })
+        .filter(|b| b.unresolved_count > 0 && !snap.dismissed_recoveries.contains(&b.recovery_id))
         .max_by(|a, b| {
             a.created_at_ms
                 .cmp(&b.created_at_ms)

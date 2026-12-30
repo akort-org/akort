@@ -79,7 +79,10 @@ fn offline_queue_persists_across_session_recreation_with_single_idempotent_deliv
     assert_eq!(pending_receipt.phase, MobileReceiptPhase::PendingOffline);
     let parsed = Uuid::parse_str(&pending_receipt.client_request_id).unwrap();
     assert_eq!(parsed.get_version_num(), 7);
-    assert_eq!(session1.outbox_pending_count(), 1);
+    assert_eq!(
+        session1.storage().offline_pending_count(session1.scope()),
+        1
+    );
     assert_eq!(controls.dispatch_count("queue"), 0);
 
     // Simulate process restart by closing and dropping Session 1.
@@ -97,7 +100,10 @@ fn offline_queue_persists_across_session_recreation_with_single_idempotent_deliv
         )
         .unwrap();
 
-    assert_eq!(session2.outbox_pending_count(), 1);
+    assert_eq!(
+        session2.storage().offline_pending_count(session2.scope()),
+        1
+    );
     let snap2 = session2.snapshot();
     assert_eq!(snap2.outbox.len(), 1);
     assert_eq!(
@@ -112,7 +118,10 @@ fn offline_queue_persists_across_session_recreation_with_single_idempotent_deliv
         pending_receipt.client_request_id
     );
     assert_eq!(flushed[0].phase, MobileReceiptPhase::Completed);
-    assert_eq!(session2.outbox_pending_count(), 0);
+    assert_eq!(
+        session2.storage().offline_pending_count(session2.scope()),
+        0
+    );
     assert_eq!(controls.dispatch_count("queue"), 1);
 
     // Flushing again produces zero duplicate receipts or dispatches.
@@ -222,7 +231,7 @@ fn offline_approvals_steers_and_unsafe_mutations_are_explicitly_rejected() {
         MobileError::OfflineActionForbidden { .. }
     ));
 
-    assert_eq!(session.outbox_pending_count(), 0);
+    assert_eq!(session.storage().offline_pending_count(session.scope()), 0);
     session.close();
 }
 
@@ -247,7 +256,13 @@ fn concurrent_outbox_and_storage_commits_preserve_every_entry_and_cursor() {
             barrier.wait();
             for i in 0..queue_per_thread {
                 storage
-                    .enqueue_offline_queue(&scope, THREAD_COORDINATOR, &format!("queued-{t}-{i}"))
+                    .enqueue_offline_queue_fenced(
+                        &scope,
+                        THREAD_COORDINATOR,
+                        &format!("queued-{t}-{i}"),
+                        0,
+                        0,
+                    )
                     .unwrap();
             }
         }));
@@ -413,7 +428,7 @@ fn disconnected_grpc_connection_forbids_unsafe_mutations_without_explicit_offlin
         )
         .unwrap();
     assert_eq!(receipt.phase, MobileReceiptPhase::PendingOffline);
-    assert_eq!(session.outbox_pending_count(), 1);
+    assert_eq!(session.storage().offline_pending_count(session.scope()), 1);
 
     session.close();
 }

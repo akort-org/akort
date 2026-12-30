@@ -34,8 +34,7 @@ pub use records::{
     MobileOutboxEntry, MobilePairingFailure, MobileReceipt, MobileReceiptPhase,
     MobileReconnectingOverlay, MobileRecoveryBatch, MobileRecoveryLeadEntry,
     MobileRecoveryLeadOutcome, MobileRecoveryOutcomeStatus, MobileRequestAnswer,
-    MobileResumeAllResult, MobileSearchHit, MobileSearchResult, MobileSnapshot, MobileSteerMethod,
-    project_store_snapshot,
+    MobileResumeAllResult, MobileSnapshot, MobileSteerMethod, project_store_snapshot,
 };
 pub use session::{MobileObserver, MobileSession};
 pub use wave4::*;

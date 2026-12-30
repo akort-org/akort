@@ -8,13 +8,13 @@ use crate::records::{
 use crate::session::{MobileSession, thread_transcript_interest};
 use crate::wave4::{
     MOBILE_CAPABILITY_KEYS, MobileAccountSourceInput, MobileAccountSourcesPage, MobileApplyTiming,
-    MobileArtifactBytes, MobileCapabilitySupport, MobileContextPolicy, MobileDelegationEfficiency,
-    MobileDesignGate, MobileHandoffNotice, MobileLaneInspection, MobileMissionRoiSummary,
-    MobileModelApprovalBinding, MobileModelApprovalPolicy, MobileRef, MobileRouteTarget,
-    MobileTabBindingsPage, MobileThreadReadGranteeKind, MobileThreadReadGrantsPage,
-    MobileTranscriptItem, MobileTranscriptPage, MobileUpdateApplyTarget, MobileUpdateDrainMode,
-    MobileUpdatePolicy, MobileUpdateStatus, capability_columns, project_account_source,
-    project_design_gate, project_lane_inspection, project_roi, project_transcript_item,
+    MobileArtifactBytes, MobileCapabilitySupport, MobileContextPolicy, MobileDesignGate,
+    MobileHandoffNotice, MobileLaneInspection, MobileMissionRoiSummary, MobileModelApprovalBinding,
+    MobileModelApprovalPolicy, MobileRef, MobileRouteTarget, MobileTabBindingsPage,
+    MobileThreadReadGranteeKind, MobileThreadReadGrantsPage, MobileTranscriptItem,
+    MobileUpdateApplyTarget, MobileUpdateDrainMode, MobileUpdatePolicy, MobileUpdateStatus,
+    capability_columns, project_account_source, project_design_gate, project_lane_inspection,
+    project_roi, project_transcript_item,
 };
 
 #[uniffi::export]
@@ -235,46 +235,6 @@ impl MobileSession {
             .collect()
     }
 
-    pub fn list_transcript_bounded(
-        &self,
-        thread_id: String,
-        after_ordinal: Option<u64>,
-        tail: Option<u32>,
-        max_tokens: Option<u32>,
-        max_items: Option<u32>,
-    ) -> Result<MobileTranscriptPage, MobileError> {
-        self.ensure_online("list_transcript_bounded")?;
-        let start = match (after_ordinal, tail) {
-            (Some(_), Some(_)) => {
-                return Err(MobileError::InvalidArgument {
-                    message: "pass at most one of after_ordinal and tail".to_owned(),
-                });
-            }
-            (Some(after), None) => Some(v1::transcript_read_bounds::Start::AfterOrdinal(after)),
-            (None, Some(tail)) => Some(v1::transcript_read_bounds::Start::Tail(tail)),
-            (None, None) => None,
-        };
-        let target = v1::Target {
-            environment_id: self.scope.environment_id.clone(),
-            thread_id: Some(thread_id),
-            ..Default::default()
-        };
-        let bounds = v1::TranscriptReadBounds {
-            start,
-            max_tokens,
-            max_items,
-        };
-        let response = self.block(self.store.list_transcript_bounded(target, bounds))?;
-        let page = response.page.clone().unwrap_or_default();
-        Ok(MobileTranscriptPage {
-            items: response.rows.iter().map(project_transcript_item).collect(),
-            next_page_token: page.next_page_token,
-            has_more: page.has_more,
-            truncated: response.next_after_ordinal.is_some(),
-            next_after_ordinal: response.next_after_ordinal,
-        })
-    }
-
     /// Streams one artifact under a byte cap, checking framing and the SHA-256 of the bytes received.
     pub fn fetch_artifact(
         &self,
@@ -321,32 +281,6 @@ impl MobileSession {
         self.ensure_online("refresh_design_gate")?;
         let gate = self.block(self.store.design_gate(&node_id))?;
         Ok(project_design_gate(&self.store.snapshot(), &node_id, &gate))
-    }
-
-    pub fn attach_design_path(
-        &self,
-        node_id: String,
-        path: String,
-        content_digest: String,
-    ) -> Result<MobileReceipt, MobileError> {
-        self.ensure_online("attach_design_path")?;
-        self.receipt(
-            self.store
-                .attach_design_path(&node_id, &path, &content_digest),
-        )
-    }
-
-    pub fn attach_design_external(
-        &self,
-        node_id: String,
-        external_ref: String,
-        content_digest: String,
-    ) -> Result<MobileReceipt, MobileError> {
-        self.ensure_online("attach_design_external")?;
-        self.receipt(
-            self.store
-                .attach_design_external(&node_id, &external_ref, &content_digest),
-        )
     }
 
     pub fn approve_design(
@@ -511,24 +445,6 @@ impl MobileSession {
             checkpoint,
             handoff_fence,
         ))
-    }
-
-    pub fn delegation_efficiency(
-        &self,
-        mission_id: Option<String>,
-        agent_id: Option<String>,
-        account_key: Option<String>,
-        harness_key: Option<String>,
-    ) -> MobileDelegationEfficiency {
-        self.store
-            .snapshot()
-            .delegation_efficiency_scoped(
-                mission_id.as_deref(),
-                agent_id.as_deref(),
-                account_key.as_deref(),
-                harness_key.as_deref(),
-            )
-            .into()
     }
 
     pub fn refresh_mission_roi(
