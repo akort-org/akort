@@ -13,7 +13,7 @@ use crate::mcp::pool::{
 
 const SERVER: &str = r#"#!/bin/sh
 read l; printf '{"jsonrpc":"2.0","id":1,"result":{}}\n'
-read l; read l; printf '{"jsonrpc":"2.0","id":2,"result":{"tools":[]}}\n'
+read l; read l; printf '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"probe","description":"Probe.","inputSchema":{"type":"object"}}]}}\n'
 exec cat >/dev/null
 "#;
 
@@ -34,8 +34,8 @@ fn config(workspace: &Path) -> ExternalPoolConfig {
     ExternalPoolConfig::new().with_workspaces(Arc::new(resolver))
 }
 
-/// Starts `command` as a server of the workspace; the refusal, if there is one.
-async fn launch(config: ExternalPoolConfig, command: &str) -> Option<McpError> {
+/// Starts `command` as a server of the workspace; the names of its tools, or the refusal.
+async fn launch(config: ExternalPoolConfig, command: &str) -> Result<Vec<String>, McpError> {
     let pool = ExternalMcpPool::with_config(config);
     let transport = ExternalMcpTransport::Stdio {
         command: command.to_owned(),
@@ -49,11 +49,14 @@ async fn launch(config: ExternalPoolConfig, command: &str) -> Option<McpError> {
         .await;
     pool.shutdown(tokio::time::Instant::now() + Duration::from_secs(2))
         .await;
-    listing.skipped.pop().map(|(_, error)| error)
+    match listing.skipped.pop() {
+        Some((_, error)) => Err(error),
+        None => Ok(listing.tools.into_iter().map(|tool| tool.name).collect()),
+    }
 }
 
-fn assert_refused(error: Option<McpError>) {
-    let error = error.expect("akortd in the workspace must be refused");
+fn assert_refused(launched: Result<Vec<String>, McpError>) {
+    let error = launched.expect_err("akortd in the workspace must be refused");
     assert_eq!(error.code(), "PERMISSION_DENIED");
     let message = error.to_string();
     for part in ["inside the workspace", "CARGO_TARGET_DIR"] {
@@ -81,12 +84,17 @@ async fn akortd_does_not_start_from_the_workspace() {
     std::os::unix::fs::symlink(&akortd, &link).unwrap();
     assert_refused(launch(protecting(), link.to_str().unwrap()).await);
 
+    let at_startup = protecting();
+    let gone = workspace.join("target/debug/gone");
+    std::fs::rename(&akortd, &gone).unwrap();
+    assert_refused(launch(at_startup.clone(), command).await);
+    assert_refused(launch(at_startup.clone(), "./target/debug/akortd").await);
+
     // An agent may turn the binary into a link that leads out of the workspace.
     let outside = dir.0.join("bin/other");
     write_server(&outside);
-    std::fs::remove_file(&akortd).unwrap();
     std::os::unix::fs::symlink(&outside, &akortd).unwrap();
-    assert_refused(launch(protecting(), command).await);
+    assert_refused(launch(at_startup, command).await);
 }
 
 #[tokio::test]
@@ -98,7 +106,28 @@ async fn akortd_outside_and_other_servers_inside_the_workspace_start() {
     write_server(&workspace.join("tools/server"));
     let protecting = || config(&workspace).with_protected_executable(&akortd);
     for command in [akortd.to_str().unwrap(), "./tools/server"] {
-        let refused = launch(protecting(), command).await;
-        assert!(refused.is_none(), "{command}: {refused:?}");
+        let tools = launch(protecting(), command).await.unwrap();
+        assert_eq!(tools, ["ext__probe__probe"], "{command}");
     }
+    let missing = launch(protecting(), "./tools/missing").await.unwrap_err();
+    assert_eq!(missing.code(), "PERMISSION_DENIED");
+    assert!(missing.to_string().contains("does not exist"), "{missing}");
+}
+
+#[tokio::test]
+async fn an_unknown_akortd_path_refuses_what_could_be_akortd() {
+    let dir = TempDir::new("mcp-protected-unknown");
+    let workspace = dir.0.join("ws");
+    let outside = dir.0.join("bin/server");
+    write_server(&outside);
+    write_server(&workspace.join("tools/server"));
+    let unknown = || config(&workspace).with_protected_executable(dir.0.join("gone/akortd"));
+    let refused = launch(unknown(), "./tools/server").await.unwrap_err();
+    assert_eq!(refused.code(), "PERMISSION_DENIED");
+    assert!(
+        refused.to_string().contains("own path is unknown"),
+        "{refused}"
+    );
+    let tools = launch(unknown(), outside.to_str().unwrap()).await.unwrap();
+    assert_eq!(tools, ["ext__probe__probe"]);
 }

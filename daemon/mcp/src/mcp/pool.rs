@@ -516,7 +516,7 @@ pub struct ExternalPoolConfig {
     /// Maps a pool key's `workspace_scope` to the stdio worker's cwd; unknown scopes get none.
     pub workspaces: Arc<WorkspaceResolver>,
     /// Never launched from a workspace, where agents could replace it.
-    pub protected_executable: Option<PathBuf>,
+    protected_executable: Option<protected::ProtectedExecutable>,
 }
 
 impl Default for ExternalPoolConfig {
@@ -551,7 +551,7 @@ impl ExternalPoolConfig {
             state_dir,
             http_client: Arc::new(HyperStreamableHttpClient),
             workspaces: Arc::default(),
-            protected_executable: protected::own_executable(),
+            protected_executable: Some(protected::ProtectedExecutable::own()),
         }
     }
 
@@ -581,8 +581,9 @@ impl ExternalPoolConfig {
         self
     }
 
-    pub fn with_protected_executable(mut self, path: impl Into<PathBuf>) -> Self {
-        self.protected_executable = Some(path.into());
+    /// Resolves `path` now, so that later changes to the file cannot lift the protection.
+    pub fn with_protected_executable(mut self, path: impl AsRef<Path>) -> Self {
+        self.protected_executable = Some(protected::ProtectedExecutable::at(path.as_ref()));
         self
     }
 }
@@ -1036,6 +1037,19 @@ pub fn prepare_contained_stdio_launch(
     state_dir: &Path,
     policy: &ContainmentPolicy,
 ) -> Result<ContainedStdioLaunch, McpError> {
+    let program = protected::resolve_program(None, command, env, workspace_path)?;
+    contain_program(key, program, env, workspace_path, state_dir, policy)
+}
+
+/// `canonical_exe` is launched as it is, without another look at the command.
+fn contain_program(
+    key: &PoolKey,
+    canonical_exe: PathBuf,
+    env: &BTreeMap<String, String>,
+    workspace_path: &Path,
+    state_dir: &Path,
+    policy: &ContainmentPolicy,
+) -> Result<ContainedStdioLaunch, McpError> {
     let worker_id = format!(
         "ext-{}-{}",
         key.server_key,
@@ -1045,12 +1059,6 @@ pub fn prepare_contained_stdio_launch(
         .map_err(|err| McpError::PermissionDenied(err.to_string()))?;
     let workspace_canon = std::fs::canonicalize(workspace_path)
         .map_err(|err| McpError::PermissionDenied(format!("workspace_path invalid: {err}")))?;
-    let canonical_exe = crate::containment::resolve_contained_executable(
-        command,
-        &workspace_canon,
-        env.get("PATH").map(String::as_str),
-    )
-    .map_err(|err| McpError::PermissionDenied(err.to_string()))?;
     let state_dir_canon = std::fs::canonicalize(state_dir)
         .map_err(|err| McpError::PermissionDenied(format!("state_dir invalid: {err}")))?;
     if canonical_exe.starts_with(&state_dir_canon) || state_dir_canon.starts_with(&canonical_exe) {
@@ -1084,9 +1092,13 @@ fn spawn_stdio_child(
     workspace_path: Option<&Path>,
     config: &ExternalPoolConfig,
 ) -> Result<Child, McpError> {
-    if let (Some(protected), Some(workspace)) = (&config.protected_executable, workspace_path) {
-        protected::refuse_in_workspace(protected, command, env, workspace)?;
-    }
+    let program = match workspace_path {
+        Some(workspace) => {
+            let protected = config.protected_executable.as_ref();
+            protected::resolve_program(protected, command, env, workspace)?
+        }
+        None => PathBuf::from(command),
+    };
     if let Some(policy) = &config.containment {
         let Some(workspace_path) = workspace_path else {
             tracing::error!(server_key = %key.server_key, workspace_scope = %key.workspace_scope, "contained stdio MCP worker refused: workspace path not resolvable from canonical state");
@@ -1095,14 +1107,7 @@ fn spawn_stdio_child(
             ));
         };
         if let Some(state_dir) = &config.state_dir {
-            let launch = prepare_contained_stdio_launch(
-                key,
-                command,
-                env,
-                workspace_path,
-                state_dir,
-                policy,
-            )?;
+            let launch = contain_program(key, program, env, workspace_path, state_dir, policy)?;
             let io = SpawnIo {
                 stdin: Stdio::piped(),
                 stdout: Stdio::piped(),
@@ -1119,7 +1124,10 @@ fn spawn_stdio_child(
         }
     }
 
-    let mut cmd = Command::new(command);
+    let mut cmd = Command::new(program);
+    // Programs such as busybox choose what to do by the name they were called with.
+    #[cfg(unix)]
+    cmd.arg0(command);
     cmd.env_clear();
     let path_env = std::env::var("PATH").unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin".into());
     cmd.env("PATH", path_env);

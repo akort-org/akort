@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
+use akort_design::ir::{LintIssue, McpOverlapAnalysis, McpVerifyLintContent};
+
 use super::*;
 
 #[test]
@@ -41,6 +43,7 @@ fn answers_name_files_as_the_workspace_does() {
 #[test]
 fn a_screenshot_and_a_pixel_diff_against_a_picture_of_the_project() {
     let rig = Rig::new();
+    let before = rig.workspace.snapshot();
     let look = BlurLook::default();
     let shot = rig
         .service
@@ -55,6 +58,7 @@ fn a_screenshot_and_a_pixel_diff_against_a_picture_of_the_project() {
     );
     assert!(text(&shot).starts_with(&format!("Screenshot of `{PAGE}`")));
     assert!(matches!(shot.content()[1], McpContentBlock::Image { .. }));
+    assert_untouched(&rig, &before);
 
     // The picture comes from the staged engine, so that the diff must find no change.
     let captured = capture(
@@ -82,6 +86,61 @@ fn a_screenshot_and_a_pixel_diff_against_a_picture_of_the_project() {
     assert_eq!(content.total_pixels, 1200);
     assert_eq!(content.changed_pixels, 0);
     assert_untouched(&rig, &before);
+}
+
+#[test]
+fn only_paths_are_renamed_and_not_node_ids_that_look_like_one() {
+    let rig = Rig::new();
+    let workspace = RootedFs::open(&rig.workspace.0).unwrap();
+    let captured = capture(&workspace, PAGE, Companions::default()).unwrap();
+    let project = StagedProject::new(PAGE, captured, Vec::new()).unwrap();
+    let staged = "pages/home.akd";
+    let issue = LintIssue {
+        node_id: Some(staged.to_owned()),
+        file: Some(staged.to_owned()),
+        message: format!("Node `{staged}`"),
+        ..LintIssue::default()
+    };
+    let content = McpVerifyLintContent {
+        mode: "lint".to_owned(),
+        file: staged.to_owned(),
+        node_id: Some(staged.to_owned()),
+        passed: false,
+        error_count: 1,
+        warning_count: 0,
+        info_count: 0,
+        issues: vec![issue],
+        overlaps: McpOverlapAnalysis::default(),
+    };
+    for (summary, expected) in [
+        (
+            format!("Lint `{staged}`: `{staged}`"),
+            format!("Lint `{PAGE}`: `{staged}`"),
+        ),
+        (format!("New `{staged}`"), format!("New `{staged}`")),
+    ] {
+        let answer = McpToolResult::ok(summary, McpStructuredContent::VerifyLint(content.clone()));
+        let answer = project.in_workspace(answer).unwrap();
+        assert_eq!(text(&answer), expected);
+        let McpStructuredContent::VerifyLint(lint) = answer.structured_content() else {
+            panic!("{answer:?}");
+        };
+        assert_eq!((&*lint.file, lint.node_id.as_deref()), (PAGE, Some(staged)));
+        let issue = &lint.issues[0];
+        assert_eq!(issue.file.as_deref(), Some(PAGE));
+        assert_eq!(issue.node_id.as_deref(), Some(staged));
+        assert_eq!(issue.message, format!("Node `{staged}`"));
+    }
+}
+
+#[test]
+fn a_file_name_with_a_backtick_is_renamed() {
+    let rig = Rig::new();
+    let page = "design/pages/a`b.akd";
+    rig.workspace.write(page, HOME);
+    let diff = rig.service.verify_design(page, &diff_design(PAGE)).unwrap();
+    let head = format!("Design diff `{PAGE}` -> `{page}`: ");
+    assert!(text(&diff).starts_with(&head), "{diff:?}");
 }
 
 #[test]
@@ -158,6 +217,12 @@ fn failures_keep_their_code_and_say_what_paths_are_relative_to() {
     let (code, message) = refusal(rig.service.get_metadata(PAGE, Some("nope"), None));
     assert_eq!(code, ErrorCode::NotFound);
     assert!(message.contains("nope") && message.contains("project `design`"));
+
+    let error = rig.service.get_code_connect_map(broken, None).unwrap_err();
+    assert!(
+        error.to_string().contains("PARSE_ERROR: parse error: "),
+        "{error}"
+    );
 
     let gone = "design/pages/gone.akd";
     let (code, message) = refusal(rig.service.get_metadata(gone, None, None));

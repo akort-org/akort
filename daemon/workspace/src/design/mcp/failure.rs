@@ -53,7 +53,7 @@ impl Failure {
         McpToolResult::err(self.code, self.message)
     }
 
-    /// For the one tool whose answer cannot carry a failure; a code without a plain text form becomes `Validation`.
+    /// For the one tool whose answer cannot carry a failure; a code without a plain text form moves into the message.
     pub(super) fn into_error(self) -> DesignError {
         let Self { code, message } = self;
         let detail = |prefix: &str| message.strip_prefix(prefix).unwrap_or(&message).to_owned();
@@ -69,7 +69,13 @@ impl Failure {
             ErrorCode::MergeConflict => DesignError::Merge(detail("merge conflict: ")),
             ErrorCode::IoError => DesignError::Io(std::io::Error::other(detail("io error: "))),
             ErrorCode::InternalError => DesignError::Internal(detail("internal error: ")),
-            _ => DesignError::Validation(detail("validation error: ")),
+            ErrorCode::ValidationError => DesignError::Validation(detail("validation error: ")),
+            _ => {
+                let code = serde_json::json!(code);
+                let code = code.as_str().unwrap_or("UNKNOWN");
+                tracing::warn!(code, %message, "a design error is answered as VALIDATION_ERROR");
+                DesignError::Validation(format!("{code}: {message}"))
+            }
         }
     }
 }

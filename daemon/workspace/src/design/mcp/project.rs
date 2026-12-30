@@ -71,10 +71,14 @@ impl StagedProject {
             ));
         };
         let mut content = answer.structured_content().clone();
-        let text = if self.rename(&mut content) {
-            self.in_summary(text)
-        } else {
-            text.clone()
+        let staged = summary_head(&content);
+        self.rename(&mut content);
+        let text = match (staged, summary_head(&content)) {
+            (Some(staged), Some(asked)) => match text.strip_prefix(&staged) {
+                Some(rest) => format!("{asked}{rest}"),
+                None => text.clone(),
+            },
+            _ => text.clone(),
         };
         let renamed = McpToolResult::ok_with_blocks(text, blocks.to_vec(), content);
         Ok(match answer.response_limit_bytes() {
@@ -83,8 +87,8 @@ impl StagedProject {
         })
     }
 
-    /// Whether the text of the answer is a summary that quotes paths, rather than the content itself.
-    fn rename(&self, content: &mut McpStructuredContent) -> bool {
+    /// Changes the fields that hold a path, and no others: a node id may look like one.
+    fn rename(&self, content: &mut McpStructuredContent) {
         match content {
             McpStructuredContent::VerifyLint(lint) => {
                 self.rename_path(&mut lint.file);
@@ -124,18 +128,14 @@ impl StagedProject {
                     .for_each(|path| self.rename_path(path));
                 shot.diagnostics.extend_from_slice(&self.notes);
             }
-            McpStructuredContent::Metadata(metadata) => {
-                self.rename_path(&mut metadata.file);
-                return false;
-            }
+            McpStructuredContent::Metadata(metadata) => self.rename_path(&mut metadata.file),
             McpStructuredContent::Empty(_)
             | McpStructuredContent::Error(_)
             | McpStructuredContent::DesignContext(_)
             | McpStructuredContent::VariableDefs(_)
             | McpStructuredContent::CodeConnectMap(_)
-            | McpStructuredContent::Custom(_) => return false,
+            | McpStructuredContent::Custom(_) => {}
         }
-        true
     }
 
     fn rename_issues(&self, issues: &mut [LintIssue]) {
@@ -149,14 +149,30 @@ impl StagedProject {
             path.insert_str(0, &self.prefix);
         }
     }
+}
 
-    /// Summaries quote paths in backticks; one pass, so that no path is renamed twice.
-    fn in_summary(&self, text: &str) -> String {
-        let parts = text.split('`').map(|part| {
-            let mut part = part.to_owned();
-            self.rename_path(&mut part);
-            part
-        });
-        parts.collect::<Vec<_>>().join("`")
-    }
+/// How the crate starts the summary of `content`, up to its last path; `None` if it names no file there.
+fn summary_head(content: &McpStructuredContent) -> Option<String> {
+    Some(match content {
+        McpStructuredContent::VerifyLint(lint) => format!("Lint `{}`: ", lint.file),
+        McpStructuredContent::VerifyLintMatrix(matrix) => {
+            format!("Lint matrix sweep on `{}` (", matrix.file)
+        }
+        McpStructuredContent::VerifyOverlaps(overlaps) => {
+            format!("Overlaps in `{}`: ", overlaps.file)
+        }
+        McpStructuredContent::VerifyOverlapsMatrix(matrix) => {
+            format!("Overlap sweep on `{}` (", matrix.file)
+        }
+        McpStructuredContent::VerifyDiffPixels(diff) => {
+            format!("Pixel diff `{}` vs `{}` (", diff.file, diff.target)
+        }
+        McpStructuredContent::VerifyDiffDesign(diff) => {
+            format!("Design diff `{}` -> `{}`: ", diff.base, diff.head)
+        }
+        McpStructuredContent::Screenshot(shot) if shot.node_id.is_none() => {
+            format!("Screenshot of `{}` (", shot.file)
+        }
+        _ => return None,
+    })
 }

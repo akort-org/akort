@@ -213,7 +213,10 @@ fn a_failure_keeps_its_text_when_it_turns_into_an_error() {
     };
     let message = limit.to_string();
     let kept = Failure::from(limit).into_error().to_string();
-    assert!(kept.contains(&message), "{kept}");
+    assert!(
+        kept.contains(&format!("LIMIT_EXCEEDED: {message}")),
+        "{kept}"
+    );
 }
 
 /// The stage must have cleaned up, and the workspace must look as before.
