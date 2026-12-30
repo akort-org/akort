@@ -13,12 +13,6 @@ impl StoreSnapshot {
         upsert_bounded(&mut self.projects, project)
     }
 
-    pub fn replace_projects(&mut self, rows: Vec<v1::Project>) -> Result<(), ClientError> {
-        rows.iter().try_for_each(check_row)?;
-        replace_admitted(&mut self.projects, rows);
-        Ok(())
-    }
-
     pub fn apply_account_source(&mut self, source: v1::AccountSource) -> Result<(), ClientError> {
         upsert_bounded(&mut self.account_sources, source)
     }

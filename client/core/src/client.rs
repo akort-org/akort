@@ -661,24 +661,6 @@ pub fn mint_bridge_token_request(
     })
 }
 
-pub fn invoke_browser_tool_request(
-    target: v1::Target,
-    call_id: impl Into<String>,
-    tool: v1::BrowserTool,
-    binding: v1::BrowserTabBinding,
-    arguments_json: impl Into<String>,
-) -> Result<v1::BrowserToolRequest, ClientError> {
-    let call_id = crate::command::require_nonempty("call_id", call_id)?;
-    akort_proto::validate_tab_binding(&binding)?;
-    Ok(v1::BrowserToolRequest {
-        target: Some(target),
-        call_id,
-        tool: Some(tool as i32),
-        binding: Some(binding),
-        arguments_json: arguments_json.into(),
-    })
-}
-
 pub fn get_update_status_request(target: v1::Target) -> v1::GetUpdateStatusRequest {
     v1::GetUpdateStatusRequest {
         target: Some(target),
@@ -1299,15 +1281,6 @@ mod tests {
         }
     }
 
-    fn valid_binding() -> v1::BrowserTabBinding {
-        v1::BrowserTabBinding {
-            origin: "https://example.test".into(),
-            attachment: Some(v1::BrowserTabAttachment::AkortTabGroup as i32),
-            external_origin_approval: Some(v1::ExternalOriginApproval::NotRequired as i32),
-            ..Default::default()
-        }
-    }
-
     fn import_ref() -> v1::Ref {
         v1::Ref {
             kind: "imports".into(),
@@ -1414,38 +1387,6 @@ mod tests {
         assert_eq!(minted.ttl_secs, Some(60));
         assert!(mint_bridge_token_request(None, " ", None).is_err());
         assert!(mint_bridge_token_request(None, "profile-1", Some(0)).is_err());
-
-        let tool = invoke_browser_tool_request(
-            target(),
-            "call-1",
-            v1::BrowserTool::ReadPage,
-            valid_binding(),
-            "{}",
-        )
-        .unwrap();
-        assert_eq!(tool.call_id, "call-1");
-        assert_eq!(tool.tool, Some(v1::BrowserTool::ReadPage as i32));
-        assert!(tool.binding.is_some());
-        assert!(
-            invoke_browser_tool_request(
-                target(),
-                "",
-                v1::BrowserTool::ReadPage,
-                valid_binding(),
-                "{}"
-            )
-            .is_err()
-        );
-        assert!(
-            invoke_browser_tool_request(
-                target(),
-                "call-1",
-                v1::BrowserTool::ReadPage,
-                v1::BrowserTabBinding::default(),
-                "{}"
-            )
-            .is_err()
-        );
 
         assert_eq!(get_update_status_request(target()).target, Some(target()));
         assert!(get_model_approval_policy_request(target(), "role", "model").is_ok());
