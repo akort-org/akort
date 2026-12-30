@@ -72,12 +72,12 @@ component-set "Trigger" id="cc.trigger" w=hug h=hug layout=column gap=$tok.space
     rect "Trigger Open Div 1" id="cc.trigger.open.div-1" w=1 h=14 fill=$tok.border.card
     frame "Trigger Open Fail" id="cc.trigger.open.fail" w=hug h=20 layout=row items=center gap=$tok.space.xs px=$tok.space.snug fill=$tok.status.rose radius=$tok.radius.chip {
       icon "circle-x" id="cc.trigger.open.fail.icon" size=13 color=$tok.state.rose
-      text "1" id="cc.trigger.open.fail.count" font="JetBrains Mono" color=$tok.state.rose auto-resize=width-and-height text-style=@tok.app-counter
+      text "4" id="cc.trigger.open.fail.count" font="JetBrains Mono" color=$tok.state.rose auto-resize=width-and-height text-style=@tok.app-counter
     }
     rect "Trigger Open Div 2" id="cc.trigger.open.div-2" w=1 h=14 fill=$tok.border.card
     frame "Trigger Open Work" id="cc.trigger.open.work" w=hug h=20 layout=row items=center gap=$tok.space.xs px=$tok.space.xs {
-      ellipse "Trigger Open Work Dot" id="cc.trigger.open.work.dot" w=7 h=7 fill=$tok.state.running
-      text "3" id="cc.trigger.open.work.count" font="JetBrains Mono" color=$tok.state.running auto-resize=width-and-height text-style=@tok.app-counter
+      icon "loader" id="cc.trigger.open.work.icon" size=13 color=$tok.state.running
+      text "4" id="cc.trigger.open.work.count" font="JetBrains Mono" color=$tok.state.running auto-resize=width-and-height text-style=@tok.app-counter
     }
   }
 }
@@ -117,31 +117,22 @@ component-set "DrawerRequest" id="cc.request" w=hug h=hug layout=column gap=$tok
   }
 }
 component-set "DrawerJob" id="cc.job" w=hug h=hug layout=column gap=$tok.space.md fill=$tok.bg.tonal {
-  component "DrawerJobBusy" id="cc.job.busy" w=388 h=hug layout=row justify=between items=center gap=$tok.space.sm px=$tok.space.sm py=$tok.space.snug radius=$tok.radius.btn {
-    frame "Job Busy Lead" id="cc.job.busy.lead" w=fill h=hug layout=row items=center gap=$tok.space.sm {
-      icon "loader" id="cc.job.busy.icon" size=13 color=$tok.state.running
-      frame "Job Busy Copy" id="cc.job.busy.copy" w=fill h=hug layout=column gap=$tok.space.hair {
-        text "Importing Codex" id="cc.job.busy.title" w=fill h=hug font="Inter" color=$tok.text.ink auto-resize=height text-style=@tok.app-title
-        text "Reading workspace history" id="cc.job.busy.detail" w=fill h=hug font="Inter" color=$tok.text.muted auto-resize=height text-style=@tok.app-meta
-      }
-    }
-    frame "Job Busy Action" id="cc.job.busy.action" w=hug h=24 layout=row justify=center items=center px=$tok.space.sm strokes-in-layout=true fill=$tok.bg.elevated radius=$tok.radius.btn {
-      stroke $tok.border.card
-      text "Cancel" id="cc.job.busy.action.label" font="Inter" color=$tok.text.body auto-resize=width-and-height text-style=@tok.app-meta
-    }
+  component "DrawerJobBusy" id="cc.job.busy" w=388 h=36 layout=row items=center gap=$tok.space.sm px=$tok.space.sm radius=$tok.radius.btn {
+    icon "loader" id="cc.job.busy.icon" size=13 color=$tok.state.running
+    text "Importing Codex" id="cc.job.busy.title" w=fill h=hug font="Inter" color=$tok.text.ink auto-resize=height text-style=@tok.app-title
   }
   component "DrawerJobProgress" id="cc.job.progress" w=388 h=hug layout=column gap=$tok.space.snug px=$tok.space.sm py=$tok.space.snug radius=$tok.radius.btn {
     frame "Job Progress Top" id="cc.job.progress.top" w=fill h=hug layout=row justify=between items=center gap=$tok.space.sm {
       frame "Job Progress Lead" id="cc.job.progress.lead" w=fill h=hug layout=row items=center gap=$tok.space.sm {
         icon "loader" id="cc.job.progress.icon" size=13 color=$tok.state.running
         frame "Job Progress Copy" id="cc.job.progress.copy" w=fill h=hug layout=column gap=$tok.space.hair {
-          text "Importing Codex" id="cc.job.progress.title" w=fill h=hug font="Inter" color=$tok.text.ink auto-resize=height text-style=@tok.app-title
-          text "42 of 120 sessions" id="cc.job.progress.detail" w=fill h=hug font="Inter" color=$tok.text.muted auto-resize=height text-style=@tok.app-meta
+          text "Downloading update" id="cc.job.progress.title" w=fill h=hug font="Inter" color=$tok.text.ink auto-resize=height text-style=@tok.app-title
+          text "42 of 120 MB" id="cc.job.progress.detail" w=fill h=hug font="Inter" color=$tok.text.muted auto-resize=height text-style=@tok.app-meta
         }
       }
       frame "Job Progress Action" id="cc.job.progress.action" w=hug h=24 layout=row justify=center items=center px=$tok.space.sm strokes-in-layout=true fill=$tok.bg.elevated radius=$tok.radius.btn {
         stroke $tok.border.card
-        text "Settings" id="cc.job.progress.action.label" font="Inter" color=$tok.text.body auto-resize=width-and-height text-style=@tok.app-meta
+        text "Cancel" id="cc.job.progress.action.label" font="Inter" color=$tok.text.body auto-resize=width-and-height text-style=@tok.app-meta
       }
     }
     frame "Job Progress Track" id="cc.job.progress.track" w=fill h=2 layout=row items=center fill=$tok.border.line radius=$tok.radius.pill {
@@ -260,6 +251,7 @@ component "Drawer" id="cc.drawer" w=420 h=886 layout=column strokes-in-layout=tr
         text "View all" id="cc.drawer.needs.all" font="Inter" color=$tok.text.muted auto-resize=width-and-height text-style=@tok.app-meta
       }
       instance "cc.request.blocking" id="cc.drawer.needs.card"
+      instance "cc.request.approval" id="cc.drawer.needs.approval"
     }
     frame "Drawer Ongoing Section" id="cc.drawer.ongoing" w=fill h=hug layout=column gap=$tok.space.xs {
       frame "Drawer Ongoing Head" id="cc.drawer.ongoing.head" w=fill h=28 layout=row justify=between items=center {
@@ -271,7 +263,12 @@ component "Drawer" id="cc.drawer" w=420 h=886 layout=column strokes-in-layout=tr
         }
         text "View all" id="cc.drawer.ongoing.all" font="Inter" color=$tok.text.muted auto-resize=width-and-height text-style=@tok.app-meta
       }
-      instance "cc.job.progress" id="cc.drawer.ongoing.import"
+      instance "cc.job.busy" id="cc.drawer.ongoing.import"
+      instance "cc.thread.idle" id="cc.drawer.ongoing.live" {
+        override "cc.thread.idle.dot" fill=$tok.state.needs-you
+        override "cc.thread.idle.title" text="Live courier tracking"
+        override "cc.thread.idle.summary" text="18 agents working, 6 waiting, 1 waiting for you"
+      }
       instance "cc.thread.hover" id="cc.drawer.ongoing.search"
       instance "cc.thread.idle" id="cc.drawer.ongoing.usage" {
         override "cc.thread.idle.title" text="Usage export"

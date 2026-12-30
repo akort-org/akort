@@ -298,7 +298,7 @@ component-set "PageTabs" id="chrome.page-tabs" w=hug h=hug layout=column gap=$to
     frame "Page Tabs Overview Ongoing" id="chrome.page-tabs.overview.ongoing" w=hug h=24 layout=row items=center gap=$tok.space.snug px=$tok.space.compact radius=$tok.radius.btn {
       text "Ongoing" id="chrome.page-tabs.overview.ongoing.label" font="Inter" color=$tok.text.muted auto-resize=width-and-height text-style=@tok.app-chrome
       frame "Page Tabs Overview Ongoing Count" id="chrome.page-tabs.overview.ongoing.count" w=20 h=16 layout=row justify=center items=center px=$tok.space.snug fill=$tok.bg.elevated radius=$tok.radius.pill {
-        text "5" id="chrome.page-tabs.overview.ongoing.count.label" font="JetBrains Mono" color=$tok.text.muted align=center auto-resize=width-and-height text-style=@tok.app-counter-tight
+        text "3" id="chrome.page-tabs.overview.ongoing.count.label" font="JetBrains Mono" color=$tok.text.muted align=center auto-resize=width-and-height text-style=@tok.app-counter-tight
       }
     }
     frame "Page Tabs Overview Recent" id="chrome.page-tabs.overview.recent" w=hug h=24 layout=row items=center gap=$tok.space.snug px=$tok.space.compact radius=$tok.radius.btn {
@@ -319,7 +319,7 @@ component-set "PageTabs" id="chrome.page-tabs" w=hug h=hug layout=column gap=$to
     frame "Page Tabs Zero Ongoing" id="chrome.page-tabs.overview-zero.ongoing" w=hug h=24 layout=row items=center gap=$tok.space.snug px=$tok.space.compact radius=$tok.radius.btn {
       text "Ongoing" id="chrome.page-tabs.overview-zero.ongoing.label" font="Inter" color=$tok.text.muted auto-resize=width-and-height text-style=@tok.app-chrome
       frame "Page Tabs Zero Ongoing Count" id="chrome.page-tabs.overview-zero.ongoing.count" w=20 h=16 layout=row justify=center items=center px=$tok.space.snug fill=$tok.bg.elevated radius=$tok.radius.pill {
-        text "4" id="chrome.page-tabs.overview-zero.ongoing.count.label" font="JetBrains Mono" color=$tok.text.muted align=center auto-resize=width-and-height text-style=@tok.app-counter-tight
+        text "3" id="chrome.page-tabs.overview-zero.ongoing.count.label" font="JetBrains Mono" color=$tok.text.muted align=center auto-resize=width-and-height text-style=@tok.app-counter-tight
       }
     }
     instance "prim::SegmentIdle" id="chrome.page-tabs.overview-zero.recent" {
