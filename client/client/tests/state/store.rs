@@ -4794,7 +4794,7 @@ mod wave4 {
 
         state
             .emit(v1::event::Change::Deleted(v1::Ref {
-                kind: "scheduled_task".into(),
+                kind: "scheduled_tasks".into(),
                 id: "task-a".into(),
                 revision: 2,
                 environment_id: ENV_LOCAL.into(),
@@ -4894,7 +4894,7 @@ mod wave4 {
             .emit_for(
                 "sched-filtered",
                 v1::event::Change::Deleted(v1::Ref {
-                    kind: "scheduled_task".into(),
+                    kind: "scheduled_tasks".into(),
                     id: "task-old".into(),
                     revision: 2,
                     environment_id: ENV_LOCAL.into(),
@@ -6210,7 +6210,10 @@ async fn scheduled_tasks_project_filtered_subscription_isolates_live_and_replay(
             Some(v1::server_frame::Frame::Delta(delta)) => match delta.event.and_then(|e| e.change)
             {
                 Some(v1::event::Change::ScheduledTask(t)) => replayed_upserts.push(t.id),
-                Some(v1::event::Change::Deleted(r)) => replayed_deletes.push(r.id),
+                Some(v1::event::Change::Deleted(r)) => {
+                    assert_eq!(r.kind, "scheduled_tasks");
+                    replayed_deletes.push(r.id);
+                }
                 _ => {}
             },
             Some(v1::server_frame::Frame::CaughtUp(_)) => break,

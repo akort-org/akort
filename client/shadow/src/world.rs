@@ -753,7 +753,7 @@ impl World {
             ),
             Change::Deleted(r) | Change::Invalidated(r) => {
                 let (proj, miss, thread) = match r.kind.as_str() {
-                    "project" | "projects" => (non_empty(&r.id), None, None),
+                    "projects" => (non_empty(&r.id), None, None),
                     "mission" | "missions" => (self.mission_project(&r.id), non_empty(&r.id), None),
                     "agent" | "agents" => (
                         None,
@@ -820,7 +820,7 @@ impl World {
                             .and_then(|pr| self.node_mission(&pr.lane_id)),
                         None,
                     ),
-                    "scheduled_task" | "scheduled_tasks" => (
+                    "scheduled_tasks" => (
                         self.scheduled_tasks
                             .get(&r.id)
                             .and_then(|task| non_empty(&task.project_id)),
@@ -1231,7 +1231,7 @@ pub(crate) fn frame_gap(
 
 pub(crate) fn collection_of_kind(kind: &str) -> Collection {
     match kind {
-        "project" | "projects" => Collection::Projects,
+        "projects" => Collection::Projects,
         "agent" => Collection::Agents,
         "mission" => Collection::Missions,
         "wave" => Collection::Waves,
@@ -1243,7 +1243,7 @@ pub(crate) fn collection_of_kind(kind: &str) -> Collection {
         "environment" | "lease" => Collection::Environments,
         "recovery_batch" | "recovery_lead" => Collection::Recovery,
         "pull_request" => Collection::Prs,
-        "scheduled_task" | "scheduled_tasks" => Collection::ScheduledTasks,
+        "scheduled_tasks" => Collection::ScheduledTasks,
         _ => Collection::All,
     }
 }

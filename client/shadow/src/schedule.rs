@@ -595,7 +595,7 @@ impl Shared {
                     let rev = task.revision;
                     w.scheduled_tasks.insert(id.clone(), task.clone());
                     w.emit(Change::ScheduledTask(task));
-                    return Ok(Committed::completed(w.r("scheduled_task", &id, rev)));
+                    return Ok(Committed::completed(w.r("scheduled_tasks", &id, rev)));
                 }
 
                 let Some(title) = req.title.filter(|t| !t.trim().is_empty()) else {
@@ -648,7 +648,7 @@ impl Shared {
                 };
                 w.scheduled_tasks.insert(id.clone(), task.clone());
                 w.emit(Change::ScheduledTask(task));
-                Ok(Committed::completed(w.r("scheduled_task", &id, 1)))
+                Ok(Committed::completed(w.r("scheduled_tasks", &id, 1)))
             },
         )
     }
@@ -704,7 +704,7 @@ impl Shared {
                     (!current.project_id.is_empty()).then(|| current.project_id.clone());
                 let rev = current.revision + 1;
                 w.scheduled_tasks.remove(&id);
-                let change = Change::Deleted(w.r("scheduled_task", &id, rev));
+                let change = Change::Deleted(w.r("scheduled_tasks", &id, rev));
                 let mut scope = w.scope_of(&change);
                 scope.project_id = project_id;
                 w.emit_with_scope(change, scope);
@@ -764,7 +764,7 @@ impl Shared {
                 let rev = task.revision;
                 w.scheduled_tasks.insert(id.clone(), task.clone());
                 w.emit(Change::ScheduledTask(task));
-                Ok(Committed::completed(w.r("scheduled_task", &id, rev)))
+                Ok(Committed::completed(w.r("scheduled_tasks", &id, rev)))
             },
         )
     }

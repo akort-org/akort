@@ -189,18 +189,12 @@ impl State {
         }
         let sched_event = match &change {
             Change::ScheduledTask(task) => Some((true, task.id.clone())),
-            Change::Deleted(r)
-                if matches!(r.kind.as_str(), "scheduled_task" | "scheduled_tasks") =>
-            {
-                Some((false, r.id.clone()))
-            }
+            Change::Deleted(r) if r.kind == "scheduled_tasks" => Some((false, r.id.clone())),
             _ => None,
         };
         let project_delta = match &change {
             Change::Project(project) => Some((rid(&project.r#ref).to_owned(), true)),
-            Change::Deleted(r) if matches!(r.kind.as_str(), "project" | "projects") => {
-                Some((r.id.clone(), false))
-            }
+            Change::Deleted(r) if r.kind == "projects" => Some((r.id.clone(), false)),
             _ => None,
         };
         if let Some((ref id, _)) = project_delta
