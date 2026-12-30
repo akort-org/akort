@@ -6,6 +6,8 @@ use akort_client::{AkortClient, ArtifactStream, ClientError, Inbound, Rpc, v1};
 use parking_lot::Mutex;
 use tokio_stream::wrappers::ReceiverStream;
 
+use crate::receipts::echoed;
+
 type Answer<Req, Resp> = Box<dyn Fn(Req) -> Rpc<Resp> + Send + Sync>;
 
 /// One RPC: every request it got, and its scripted answer. Unscripted, the shadow host answers.
@@ -49,6 +51,34 @@ impl<Req: Clone + 'static, Resp: Clone + Send + Sync + 'static> Script<Req, Resp
             Some(answer) => answer(request),
             None => host(request),
         }
+    }
+}
+
+/// A request that the host answers with a receipt.
+pub trait CommandRequest {
+    fn into_meta(self) -> Option<v1::CommandMeta>;
+}
+
+macro_rules! command_requests {
+    ($( $req:ident )*) => {
+        $(
+            impl CommandRequest for v1::$req {
+                fn into_meta(self) -> Option<v1::CommandMeta> {
+                    self.meta
+                }
+            }
+        )*
+    };
+}
+command_requests! { ForceReleaseRequest GrantFilesRequest ReleaseFilesRequest UpdateStageRequest SetWatcherRequest }
+
+impl<Req: CommandRequest + Clone + 'static> Script<Req, v1::Receipt> {
+    /// Answers every request with `receipt` under that request's id.
+    pub fn settle(&self, receipt: v1::Receipt) {
+        self.with(move |request| {
+            let receipt = echoed(request.into_meta(), receipt.clone());
+            Box::pin(async move { Ok(receipt) })
+        });
     }
 }
 

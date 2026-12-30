@@ -119,7 +119,7 @@ fn release_needs_a_second_click_and_sends_the_shown_lease_and_fence() {
     let mut h = open(vec![lease("rig-7", AGENT_MAP_VIEW, 41)]);
     h.scripts
         .force_release
-        .reply(receipt(v1::ReceiptPhase::Accepted, None));
+        .settle(receipt(v1::ReceiptPhase::Accepted, None));
     h.click(RELEASE);
     assert!(h.shown("unsaved work in them is lost"));
     assert!(h.scripts.force_release.calls().is_empty());
@@ -138,7 +138,7 @@ fn release_needs_a_second_click_and_sends_the_shown_lease_and_fence() {
 
     h.redraw();
     assert!(h.shown("Releasing"), "refetched right after the action");
-    h.scripts.force_release.reply(receipt(
+    h.scripts.force_release.settle(receipt(
         v1::ReceiptPhase::Rejected,
         Some(v1::IssueCode::GateBlocked),
     ));
@@ -191,7 +191,7 @@ fn a_reassigned_lane_disarms_the_confirmation_and_the_shown_lane_is_sent() {
     let mut h = open(vec![lease("rig-7", NODE_MAP_VIEW, 41)]);
     h.scripts
         .force_release
-        .reply(receipt(v1::ReceiptPhase::Accepted, None));
+        .settle(receipt(v1::ReceiptPhase::Accepted, None));
     reassign(&mut h, AGENT_MAP_VIEW, 5);
     for (owner, revision) in [
         (AGENT_PR_WATCH, 6),

@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::plan_pipelining_support::{Harness, Host};
+use crate::receipts::echoed;
 use akort_client::shadow::atlas::{
     MISSION_LIVE, MISSION_SEARCH, NODE_LOCATION_STREAM, NODE_MAP_VIEW,
 };
@@ -70,10 +71,7 @@ fn receipt(phase: v1::ReceiptPhase) -> v1::Receipt {
 /// Answers with `receipt` under the id of the request, as a host does.
 fn answer(host: &Host, receipt: v1::Receipt) {
     host.reconcile_upstream.with(move |request| {
-        let receipt = v1::Receipt {
-            client_request_id: request.meta.unwrap_or_default().client_request_id,
-            ..receipt.clone()
-        };
+        let receipt = echoed(request.meta, receipt.clone());
         Box::pin(async move { Ok(receipt) })
     });
 }

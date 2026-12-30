@@ -17,6 +17,8 @@ use parking_lot::Mutex;
 use tokio::sync::Notify;
 use tokio_stream::wrappers::ReceiverStream;
 
+use crate::receipts::echoed;
+
 pub fn device_scope() -> DeviceScope {
     DeviceScope {
         environment_id: ENV_LOCAL.to_owned(),
@@ -169,7 +171,7 @@ macro_rules! forward_schedule_client {
                         notify.notified().await;
                     }
                     if let Some(reason) = reject {
-                        return Ok(v1::Receipt {
+                        let rejected = v1::Receipt {
                             phase: Some(v1::ReceiptPhase::Rejected as i32),
                             issue: Some(v1::Issue {
                                 code: Some(v1::IssueCode::InvalidArgument as i32),
@@ -180,7 +182,8 @@ macro_rules! forward_schedule_client {
                                 ..Default::default()
                             }),
                             ..Default::default()
-                        });
+                        };
+                        return Ok(echoed(request.meta, rejected));
                     }
                     inner.upsert_scheduled_task(request).await
                 })

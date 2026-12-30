@@ -35,6 +35,15 @@ pub(super) struct LiveDocsTestClient {
     pub(super) state: Arc<Mutex<LiveDocsTestState>>,
 }
 
+/// The receipt of a completed command, under the id of its request.
+fn completed(meta: Option<v1::CommandMeta>) -> v1::Receipt {
+    v1::Receipt {
+        client_request_id: meta.expect("a bound command").client_request_id,
+        phase: Some(v1::ReceiptPhase::Completed as i32),
+        ..Default::default()
+    }
+}
+
 macro_rules! forward_docs_test_client {
     ($( $method:ident ( $req:ident ) -> $resp:ident ; )*) => {
         impl AkortClient for LiveDocsTestClient {
@@ -186,10 +195,7 @@ macro_rules! forward_docs_test_client {
                     .upserts
                     .push((request.rel_path, request.body));
                 Box::pin(async move {
-                    Ok(v1::Receipt {
-                        phase: Some(v1::ReceiptPhase::Completed as i32),
-                        ..Default::default()
-                    })
+                    Ok(completed(request.meta))
                 })
             }
 
@@ -209,23 +215,17 @@ macro_rules! forward_docs_test_client {
                     if let Some(reason) = failure {
                         return Err(akort_client::ClientError::Transport(reason));
                     }
-                    Ok(v1::Receipt {
-                        phase: Some(v1::ReceiptPhase::Completed as i32),
-                        ..Default::default()
-                    })
+                    Ok(completed(request.meta))
                 })
             }
 
             fn docs_rebuild_index(
                 &self,
-                _request: v1::DocsRebuildIndexRequest,
+                request: v1::DocsRebuildIndexRequest,
             ) -> Rpc<v1::Receipt> {
                 self.state.lock().rebuilt += 1;
                 Box::pin(async move {
-                    Ok(v1::Receipt {
-                        phase: Some(v1::ReceiptPhase::Completed as i32),
-                        ..Default::default()
-                    })
+                    Ok(completed(request.meta))
                 })
             }
 
@@ -235,10 +235,7 @@ macro_rules! forward_docs_test_client {
                     .repo_bindings
                     .push((request.project_id, request.repo_root));
                 Box::pin(async move {
-                    Ok(v1::Receipt {
-                        phase: Some(v1::ReceiptPhase::Completed as i32),
-                        ..Default::default()
-                    })
+                    Ok(completed(request.meta))
                 })
             }
         }

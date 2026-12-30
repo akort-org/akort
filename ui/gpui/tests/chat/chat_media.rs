@@ -27,6 +27,8 @@ use gpui::{
 use parking_lot::Mutex;
 use tokio_stream::wrappers::ReceiverStream;
 
+use crate::receipts::echoed;
+
 const PNG_1X1: &[u8] = &[
     137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0,
     0, 0, 31, 21, 196, 137, 0, 0, 0, 13, 73, 68, 65, 84, 120, 156, 99, 248, 207, 192, 240, 31, 0,
@@ -1805,6 +1807,7 @@ macro_rules! delegate_media_client {
                 if request.attachment_refs.is_empty() {
                     return self.inner.send(request);
                 }
+                let meta = request.meta.clone();
                 self.state.sends.lock().push(request);
                 let outcome = self
                     .state
@@ -1813,8 +1816,8 @@ macro_rules! delegate_media_client {
                     .pop_front()
                     .unwrap_or(SendOutcome::Accepted);
                 Box::pin(async move {
-                    match outcome {
-                        SendOutcome::Accepted => Ok(wire_v1::Receipt {
+                    let receipt = match outcome {
+                        SendOutcome::Accepted => wire_v1::Receipt {
                             phase: Some(wire_v1::ReceiptPhase::Accepted as i32),
                             result: Some(wire_v1::Ref {
                                 kind: "transcript".to_owned(),
@@ -1823,17 +1826,18 @@ macro_rules! delegate_media_client {
                                 environment_id: ENV_LOCAL.to_owned(),
                             }),
                             ..Default::default()
-                        }),
-                        SendOutcome::Rejected => Ok(wire_v1::Receipt {
+                        },
+                        SendOutcome::Rejected => wire_v1::Receipt {
                             phase: Some(wire_v1::ReceiptPhase::Rejected as i32),
                             issue: Some(wire_v1::Issue {
                                 code: Some(wire_v1::IssueCode::GateBlocked as i32),
                                 ..Default::default()
                             }),
                             ..Default::default()
-                        }),
-                        SendOutcome::Error(err) => Err(err),
-                    }
+                        },
+                        SendOutcome::Error(err) => return Err(err),
+                    };
+                    Ok(echoed(meta, receipt))
                 })
             }
 
