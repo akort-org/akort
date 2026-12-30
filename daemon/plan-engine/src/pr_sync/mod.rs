@@ -23,7 +23,7 @@ use crate::error::{Rejection, issue, not_found};
 use crate::mesh::SecretVault;
 use crate::mission::bump;
 use crate::plan_engine::pipelining::{gate, hooks};
-use crate::plan_engine::review_gates::{is_merged, lane_blockers, lane_pr};
+use crate::plan_engine::review_gates::{current_pr, is_merged, lane_blockers};
 use crate::state::ref_id;
 use crate::storage::Tx;
 
@@ -1435,16 +1435,17 @@ fn landing_blockers(tx: &Tx, landing: &Landing) -> Result<Vec<v1::Blocker>, Reje
     .map_err(|_| issue(IssueCode::Unsupported))
 }
 
-/// The PR the landing key names, at the landing head; without obligations it must still be the lane's PR as well.
+/// The PR the landing key names, at the landing head; without obligations it must still be the lane's PR as well, unless that is unreadable.
 fn landing_pr(tx: &Tx, landing: &Landing) -> Option<v1::PullRequest> {
     let named = |pr: &&v1::PullRequest| {
         pr.lane_id == landing.lane_id
             && landing.key == format!("land:{}:{}:{}", pr.repo_id, pr.number, landing.head)
     };
-    let pr = if gate::has_obligations(tx.state(), &landing.lane_id) {
-        tx.rows::<v1::PullRequest>().values().find(named)
-    } else {
-        lane_pr(tx.state(), &landing.lane_id).filter(named)
+    let obliged = gate::has_obligations(tx.state(), &landing.lane_id);
+    let pr = match current_pr(tx.state(), &landing.lane_id) {
+        Ok(current) if !obliged => current.filter(named),
+        // A corrupt order still finds the named PR, so a merge already sent is recorded; `superseded` blocks the rest.
+        _ => tx.rows::<v1::PullRequest>().values().find(named),
     };
     pr.filter(|pr| {
         !landing.head.is_empty()
@@ -1454,10 +1455,12 @@ fn landing_pr(tx: &Tx, landing: &Landing) -> Option<v1::PullRequest> {
     .cloned()
 }
 
-/// Whether a lane with obligations lands through another PR than `pr_id`, even one at the same head, or through none that is known.
+/// Whether a lane with obligations lands through another PR than `pr_id`, even one at the same head, or any lane's PR order is corrupt.
 fn superseded(tx: &Tx, landing: &Landing, pr_id: &str) -> bool {
-    gate::has_obligations(tx.state(), &landing.lane_id)
-        && lane_pr(tx.state(), &landing.lane_id).is_none_or(|pr| ref_id(&pr.r#ref) != pr_id)
+    current_pr(tx.state(), &landing.lane_id).map_or(true, |current| {
+        gate::has_obligations(tx.state(), &landing.lane_id)
+            && current.is_none_or(|pr| ref_id(&pr.r#ref) != pr_id)
+    })
 }
 
 fn fail_open_stages(tx: &mut Tx, landing: &Landing) {
@@ -1468,11 +1471,11 @@ fn fail_open_stages(tx: &mut Tx, landing: &Landing) {
     }
 }
 
-/// Finishes a merged landing. A lane with obligations must still land through this PR and pass its full gate, else it stays open.
+/// Finishes a merged landing. A superseded one leaves the lane open, and a lane with obligations must also pass its full gate.
 fn finish_landing(tx: &mut Tx, landing: &Landing, pr_id: &str) -> Result<Step, Rejection> {
-    if gate::has_obligations(tx.state(), &landing.lane_id) {
+    let superseded = superseded(tx, landing, pr_id);
+    if superseded || gate::has_obligations(tx.state(), &landing.lane_id) {
         let blockers = landing_blockers(tx, landing)?;
-        let superseded = superseded(tx, landing, pr_id);
         if superseded || !blockers.is_empty() {
             tracing::warn!(
                 lane = %landing.lane_id, landing = %landing.key, superseded, blockers = blockers.len(),

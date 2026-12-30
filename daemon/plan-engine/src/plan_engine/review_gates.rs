@@ -1096,7 +1096,7 @@ pub fn land_lane(tx: &mut Tx, request: &v1::LandLaneRequest) -> Decision {
     if let Some(nudged) = completion_rejection(tx, &node, &blockers)? {
         return Ok(nudged);
     }
-    let pr = lane_pr(tx.state(), &lane_id)
+    let pr = current_pr(tx.state(), &lane_id)?
         .cloned()
         .ok_or_else(not_found)?;
     let landing_key = format!("land:{}:{}:{}", pr.repo_id, pr.number, request.head_sha);

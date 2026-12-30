@@ -66,23 +66,28 @@ pub fn linked<'a>(
         .filter(move |pr| pr.lane_id == lane_id)
 }
 
-/// The last linked PR; several PRs without a recorded order are corrupt state, refused rather than guessed.
-fn last_linked<'a>(
-    state: &'a DaemonState,
-    lane_id: &str,
-) -> Result<Option<&'a v1::PullRequest>, Rejection> {
+/// The lane's linked PR ids, oldest link first. Several PRs need a recorded order naming each exactly once, fewer need none, else the lane is refused; a removed node has no order.
+#[doc(hidden)]
+pub fn link_order<'a>(state: &'a DaemonState, lane_id: &str) -> Result<Vec<&'a str>, Rejection> {
+    let prs = state.tables.prs.iter();
+    let held: Vec<&str> = prs
+        .filter(|(_, pr)| pr.lane_id == lane_id)
+        .map(|(id, _)| id.as_str())
+        .collect();
     let order = state.internal.lane_pr_order.get(lane_id);
-    if let Some(last) = order.and_then(|order| order.iter().rev().find_map(|id| state.get(id))) {
-        return Ok(Some(last));
-    }
-    let mut linked = linked(state, lane_id);
-    match (linked.next(), linked.next()) {
-        (Some(_), Some(_)) => {
-            tracing::error!(lane = %lane_id, "the lane has several linked PRs and no recorded order; it is blocked");
-            Err(issue(IssueCode::GateBlocked))
+    let intact = match order {
+        None => held.len() < 2 || state.get::<v1::PlanNode>(lane_id).is_none(),
+        Some(order) => {
+            held.len() > 1
+                && order.len() == held.len()
+                && held.iter().all(|id| order.iter().any(|named| named == id))
         }
-        (only, _) => Ok(only),
+    };
+    if !intact {
+        tracing::error!(lane = %lane_id, ?held, ?order, "the recorded order of the lane's linked PRs is corrupt; the lane is blocked");
+        return Err(issue(IssueCode::GateBlocked));
     }
+    Ok(order.map_or(held, |order| order.iter().map(String::as_str).collect()))
 }
 
 /// PR/CI/attestation gating applies to `requires_pr == Some(true)`, or unset on LANE and HOTFIX nodes.
@@ -101,10 +106,13 @@ pub fn current_pr<'a>(
     state: &'a DaemonState,
     lane_id: &str,
 ) -> Result<Option<&'a v1::PullRequest>, Rejection> {
-    if gate::has_obligations(state, lane_id) {
-        return last_linked(state, lane_id);
-    }
-    Ok(state.tables.prs.values().find(|pr| pr.lane_id == lane_id))
+    let order = link_order(state, lane_id)?;
+    let current = if gate::has_obligations(state, lane_id) {
+        order.last()
+    } else {
+        order.iter().min()
+    };
+    Ok(current.and_then(|id| state.get(id)))
 }
 
 /// The linked PR whose head the node's evidence must name; `Ok(None)` only for a node judged at its local tip or without a PR.

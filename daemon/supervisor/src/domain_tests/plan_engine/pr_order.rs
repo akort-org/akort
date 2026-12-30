@@ -8,7 +8,7 @@ use crate::error::Rejection;
 use crate::plan_engine::lane_pr;
 use crate::plan_engine::pipelining::{ReconcileState, SpeculativeDep, Upstream, store};
 use crate::plan_engine::test_support::link_pr;
-use crate::state::NodeMeta;
+use crate::state::{DaemonState, NodeMeta};
 use crate::storage::Tx;
 
 const LANE: &str = "n";
@@ -60,6 +60,23 @@ impl Fixture {
         decided.expect("accepted");
     }
 
+    async fn set_order(&self, order: Option<Vec<String>>) {
+        self.run(move |tx| {
+            let orders = &mut tx.internal().lane_pr_order;
+            match order {
+                Some(order) => orders.insert(LANE.into(), order),
+                None => orders.remove(LANE),
+            };
+            Ok(())
+        })
+        .await;
+    }
+
+    fn order(&self) -> Vec<String> {
+        let stored = |s: &DaemonState| s.internal.lane_pr_order.get(LANE).cloned();
+        self.daemon.read(stored).unwrap_or_default()
+    }
+
     fn reopen(&mut self) {
         self.daemon.shutdown();
         self.daemon = AkortDaemon::open(DaemonConfig::new(&self.dir)).expect("reopen");
@@ -70,20 +87,7 @@ impl Fixture {
     }
 
     async fn unlink(&self, number: u64) {
-        self.run(move |tx| {
-            let pr = tx.get::<v1::PullRequest>(&pr_id(number)).expect("linked");
-            let request = v1::UnlinkPrRequest {
-                meta: meta(
-                    v1::Target {
-                        entity_id: Some(pr_id(number)),
-                        ..Default::default()
-                    },
-                    pr.r#ref.as_ref().expect("ref").revision,
-                ),
-            };
-            crate::mission::unlink_pr(tx, &request).map(drop)
-        })
-        .await;
+        self.run(move |tx| unlink(tx, number)).await;
     }
 
     async fn merge(&self, number: u64) {
@@ -133,6 +137,18 @@ fn link(tx: &mut Tx, number: u64) -> Result<(), Rejection> {
         number,
     };
     link_pr(tx, &request).map(drop)
+}
+
+fn unlink(tx: &mut Tx, number: u64) -> Result<(), Rejection> {
+    let pr = tx.get::<v1::PullRequest>(&pr_id(number)).expect("linked");
+    let target = v1::Target {
+        entity_id: Some(pr_id(number)),
+        ..Default::default()
+    };
+    let request = v1::UnlinkPrRequest {
+        meta: meta(target, pr.r#ref.as_ref().expect("ref").revision),
+    };
+    crate::mission::unlink_pr(tx, &request).map(drop)
 }
 
 #[tokio::test]
@@ -185,4 +201,71 @@ async fn a_lane_without_obligations_keeps_its_first_pr() {
     assert_eq!(f.current(), Some(10), "the first storage key");
     f.link(3).await;
     assert_eq!(f.current(), Some(10));
+}
+
+#[tokio::test]
+async fn links_and_unlinks_keep_an_order_of_exactly_the_linked_prs() {
+    for obliged in [true, false] {
+        let f = Fixture::new(obliged).await;
+        for (number, order) in [(5, vec![]), (9, vec![5, 9]), (3, vec![5, 9, 3])] {
+            f.link(number).await;
+            let order: Vec<String> = order.into_iter().map(pr_id).collect();
+            assert_eq!(f.order(), order);
+        }
+        f.unlink(9).await;
+        assert_eq!(f.order(), [pr_id(5), pr_id(3)]);
+        f.unlink(5).await;
+        assert!(!f.recorded());
+        assert_eq!(f.current(), Some(3));
+    }
+}
+
+#[tokio::test]
+async fn a_corrupt_order_refuses_every_link_and_unlink_and_changes_nothing() {
+    for obliged in [true, false] {
+        for order in [
+            None,
+            Some(vec![pr_id(5)]),
+            Some(vec![pr_id(5), pr_id(5)]),
+            Some(vec![pr_id(5), pr_id(7)]),
+        ] {
+            let f = Fixture::new(obliged).await;
+            f.link(5).await;
+            f.link(9).await;
+            f.set_order(order.clone()).await;
+            let stored = |s: &DaemonState| (s.tables.prs.clone(), s.internal.lane_pr_order.clone());
+            let before = f.daemon.read(stored);
+            assert_eq!(f.current(), None, "{order:?}");
+            let refused = [
+                f.daemon.host(|tx| link(tx, 3)).await,
+                f.daemon.host(|tx| link(tx, 9)).await,
+                f.daemon.host(|tx| unlink(tx, 9)).await,
+            ];
+            for decided in refused {
+                let refused = decided.expect("host").expect_err("corrupt order");
+                assert_eq!(refused.code(), Some(v1::IssueCode::GateBlocked));
+            }
+            assert!(f.daemon.read(stored) == before, "{order:?}");
+        }
+    }
+}
+
+/// Compaction drops the order with the node but keeps the PR rows.
+#[tokio::test]
+async fn the_prs_of_a_removed_node_can_still_be_unlinked() {
+    let f = Fixture::new(false).await;
+    for number in [5, 9, 3] {
+        f.link(number).await;
+    }
+    f.set_order(None).await;
+    f.run(|tx| {
+        tx.remove::<v1::PlanNode>(LANE);
+        tx.internal().nodes.remove(LANE);
+        Ok(())
+    })
+    .await;
+    for number in [9, 5, 3] {
+        f.unlink(number).await;
+        assert!(!f.recorded());
+    }
 }

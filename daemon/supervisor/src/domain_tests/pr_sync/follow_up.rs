@@ -335,3 +335,74 @@ async fn a_landing_of_a_removed_node_is_never_merged() {
         assert_eq!(stage_states(&daemon, HEAD), [Some(expected); 3]);
     }
 }
+
+/// `#248` is current when its merge is sent; the order then loses `#249` before the forge's answer is recorded.
+#[tokio::test]
+async fn a_merge_already_sent_is_recorded_but_never_finishes_a_lane_with_a_corrupt_order() {
+    use crate::plan_engine::pipelining::{Upstream, store};
+    for obliged in [true, false] {
+        for answered in [true, false] {
+            let case = format!("obliged {obliged}, answered {answered}");
+            let (_s, daemon, vault) = seeded("land-corrupt-order").await;
+            edit(&daemon, move |tx| {
+                unlinked_lane(tx);
+                if !obliged {
+                    store::put_upstream(tx, LANE, UPSTREAM, Upstream::AfterDone).unwrap();
+                }
+                link(tx, 249, "c0ffee9", v1::MergeQueueState::NotQueued);
+                link(tx, 248, HEAD, v1::MergeQueueState::NotQueued);
+                check(tx, 248, HEAD, CheckStatus::Success);
+                stage_landing(tx, 248, HEAD);
+            })
+            .await;
+            let forge = Recorder::default();
+            let mut call = None;
+            if answered {
+                let open = |sql: &rusqlite::Connection| open_forge_rows(sql).map_err(Into::into);
+                let row = daemon.query_ledger(open).await.unwrap().remove(0);
+                let prepared = daemon.host(move |tx| prepare_landing(tx, &row));
+                let Prep::Run(job) = prepared.await.unwrap().unwrap() else {
+                    panic!("the landing should reach the forge");
+                };
+                call = Some(job);
+            } else {
+                let lost = Err(ForgeError::Transient("HTTP 502".into()));
+                forge.merge_answers.lock().unwrap().push(lost);
+                drain(&daemon, &forge, &vault).await;
+            }
+            let sent = forge.merges.lock().unwrap().len();
+            edit(&daemon, |tx| {
+                let orders = &mut tx.internal().lane_pr_order;
+                orders.insert(LANE.to_owned(), vec![pr_id(248)]);
+            })
+            .await;
+            *forge.pull_answer.lock().unwrap() = Some(ForgePr {
+                state: ForgePrState::Merged,
+                head_sha: HEAD.to_owned(),
+                checks: Ok(Vec::new()),
+            });
+            if let Some(job) = call {
+                let merged = Ok(ForgeMergeOutcome::Merged);
+                let settled = daemon.host(move |tx| settle_merge(tx, &job, merged));
+                assert_eq!(settled.await.unwrap().unwrap(), Step::Failed, "{case}");
+            }
+            drain(&daemon, &forge, &vault).await;
+            let recorded = [Some(OK), Some(OK), Some(FAILED)];
+            assert_eq!(stages(&daemon, 248, HEAD), recorded, "{case}");
+            retry_stage(&daemon, format!("{}:2", key(248, HEAD))).await;
+            drain(&daemon, &forge, &vault).await;
+            assert_eq!(stages(&daemon, 248, HEAD), recorded, "{case}");
+
+            let queue = |number| {
+                let state = |s: &crate::state::DaemonState| {
+                    s.get::<v1::PullRequest>(&pr_id(number))?.queue_state
+                };
+                daemon.read(state)
+            };
+            assert_eq!(queue(248), Some(v1::MergeQueueState::Merged as i32));
+            assert_eq!(queue(249), Some(v1::MergeQueueState::NotQueued as i32));
+            assert_eq!(forge.merges.lock().unwrap().len(), sent, "{case}");
+            assert!(!lane_done(&daemon), "{case}");
+        }
+    }
+}

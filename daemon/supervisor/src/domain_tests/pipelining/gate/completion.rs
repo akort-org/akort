@@ -81,51 +81,86 @@ fn verify_at(tx: &mut Tx, head_sha: String) -> Result<(), Rejection> {
     crate::plan_engine::verify::plan_verify_lane(tx, &request).map(drop)
 }
 
-#[tokio::test]
-async fn a_lane_whose_pr_order_is_lost_is_refused_by_every_judgement() {
-    in_tx(|tx| {
-        landable(tx, true);
-        tx.remove::<v1::PullRequest>("pr-a");
-        let (old, next) = (link(tx, 249), link(tx, 248));
-        for id in [&old, &next] {
-            put_pr(tx, id, &head(), MergeQueueState::Merged);
-        }
-        edit_meta(tx, LANE, |meta| {
-            meta.attestation.as_mut().expect("attested").attempt_id = "attempt".to_owned();
-        });
-        let stage = v1::Stage {
-            owner: Some(tx.make_ref("plan_nodes", LANE, 0)),
-            ..Default::default()
-        };
-        let check = v1::StageCheck {
-            expected_kind: "verification".to_owned(),
-            ..Default::default()
-        };
-        let evidence = tx.make_ref("attestations", "attempt", 0);
-        let stage_check =
-            |tx: &Tx| crate::mission::test_support::bind_evidence(tx, &check, &stage, &evidence);
-        stage_check(tx).expect("248 binds the evidence");
+/// `None` removes the order; every other one names the two linked PRs wrongly.
+const CORRUPT_ORDERS: [Option<&[&str]>; 6] = [
+    None,
+    Some(&[]),
+    Some(&["pr-repo-248"]),
+    Some(&["pr-repo-249", "pr-other-1"]),
+    Some(&["pr-repo-248", "pr-repo-248"]),
+    Some(&["pr-repo-249", "pr-repo-248", "pr-other-1"]),
+];
 
-        tx.internal().lane_pr_order.clear();
-        assert_eq!(
-            reasons(tx, LANE),
-            ["lane_pr_order_corrupt", LINEAGE_UNPROVEN]
-        );
-        let refusals = [
-            mark_done(tx, &mark_done_request(LANE)).map(drop),
-            mark_done(tx, &tip::witnessed(&head())).map(drop),
-            land_lane(tx, &land_request()).map(drop),
-            verify_at(tx, head()),
-            stage_check(tx),
-        ];
-        for (index, refused) in refusals.into_iter().enumerate() {
-            let refused = refused.expect_err("no order");
-            assert_eq!(refused.code(), Some(IssueCode::GateBlocked), "{index}");
+/// All the evidence is at `head()`, where both PRs merged, so either PR would finish the lane.
+#[tokio::test]
+async fn a_lane_with_a_corrupt_pr_order_is_refused_by_every_judgement() {
+    for obliged in [true, false] {
+        for order in CORRUPT_ORDERS {
+            in_tx(move |tx| corrupt_order_is_refused(tx, obliged, order)).await;
         }
-        assert_eq!(pr_id(tx), None);
-        assert!(!is_done(tx, LANE));
-    })
-    .await;
+    }
+}
+
+fn corrupt_order_is_refused(tx: &mut Tx, obliged: bool, order: Option<&[&str]>) {
+    let case = format!("obliged {obliged}, {order:?}");
+    landable(tx, true);
+    if !obliged {
+        put_upstream(tx, LANE, UPSTREAM, Upstream::AfterDone).expect("upstream");
+    }
+    assert_eq!(has_obligations(tx.state(), LANE), obliged);
+    tx.remove::<v1::PullRequest>("pr-a");
+    for number in [249, 248] {
+        let id = link(tx, number);
+        put_pr(tx, &id, &head(), MergeQueueState::Merged);
+    }
+    edit_meta(tx, LANE, |meta| {
+        meta.attestation.as_mut().expect("attested").attempt_id = "attempt".to_owned();
+    });
+    let stage = v1::Stage {
+        owner: Some(tx.make_ref("plan_nodes", LANE, 0)),
+        ..Default::default()
+    };
+    let check = v1::StageCheck {
+        expected_kind: "verification".to_owned(),
+        ..Default::default()
+    };
+    let evidence = tx.make_ref("attestations", "attempt", 0);
+    let stage_check =
+        |tx: &Tx| crate::mission::test_support::bind_evidence(tx, &check, &stage, &evidence);
+    stage_check(tx).expect("248 binds the evidence");
+    assert_eq!(reasons(tx, LANE), [""; 0], "{case}");
+
+    let orders = &mut tx.internal().lane_pr_order;
+    match order {
+        Some(ids) => {
+            let ids = ids.iter().map(|id| (*id).to_owned()).collect();
+            orders.insert(LANE.to_owned(), ids);
+        }
+        None => {
+            orders.remove(LANE);
+        }
+    }
+    assert!(
+        reasons(tx, LANE).contains(&"lane_pr_order_corrupt".to_owned()),
+        "{case}"
+    );
+    let refusals = [
+        mark_done(tx, &mark_done_request(LANE)).map(drop),
+        mark_done(tx, &tip::witnessed(&head())).map(drop),
+        land_lane(tx, &land_request()).map(drop),
+        verify_at(tx, head()),
+        stage_check(tx),
+    ];
+    for (index, refused) in refusals.into_iter().enumerate() {
+        let refused = refused.expect_err("corrupt order");
+        assert_eq!(
+            refused.code(),
+            Some(IssueCode::GateBlocked),
+            "{case}, {index}"
+        );
+    }
+    assert_eq!(pr_id(tx), None, "{case}");
+    assert!(!is_done(tx, LANE), "{case}");
 }
 
 /// The old PR merged at `head()`, where all the evidence is; its follow-up merged outside akort, unverified, at `other()`.
