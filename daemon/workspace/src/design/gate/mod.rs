@@ -10,6 +10,7 @@ mod native;
 mod pass;
 mod read;
 mod revocation;
+mod roots;
 mod scope;
 mod snapshot;
 
@@ -39,6 +40,7 @@ pub use self::pass::{WitnessCheck, WitnessPass};
 pub use self::read::{
     UncheckedDesignGate, canonical_design_gate_target, design_gate_read_scope, get_design_gate,
 };
+pub use self::roots::record_workspace_roots;
 pub use self::scope::{UI_GLOBS, is_ui_path, is_ui_scope, scope_covers};
 
 pub(crate) fn bound<'a>(state: &'a DaemonState, node_id: &str) -> Option<&'a DesignBinding> {
@@ -49,7 +51,9 @@ pub(crate) fn bound<'a>(state: &'a DaemonState, node_id: &str) -> Option<&'a Des
         .and_then(|entry| entry.design_bound.as_ref())
 }
 
-fn sql_failed(_: rusqlite::Error) -> Rejection {
+/// The rejection carries only a code, so the log keeps the cause.
+fn sql_failed(error: rusqlite::Error) -> Rejection {
+    tracing::warn!(code = "design_ledger", %error, "design gate query failed");
     issue(IssueCode::Unsupported)
 }
 

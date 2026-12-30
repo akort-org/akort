@@ -69,7 +69,7 @@ fn either_budget_part_alone_stops_a_check_and_charges_nothing() {
     let check = exact.check(&workspace.root, &witness);
     assert_eq!(check, WitnessCheck::Unchanged);
     assert!(check.opens_gate("n"));
-    assert_eq!(budget(&exact), (0, 0));
+    assert_eq!(budget(&exact), (0, witness.listings.len() as u64));
 }
 
 #[test]
@@ -86,7 +86,7 @@ fn a_design_at_every_capture_limit_fits_a_fresh_budget() {
             .map(|i| (format!("p{i}"), ProbedKind::Absent))
             .collect(),
         listings: (0..64)
-            .map(|i| (format!("d{i}"), "64:x".to_owned()))
+            .map(|i| (format!("d{i}"), format!("64:{}", "0".repeat(64))))
             .collect(),
     };
     let workspace = Workspace::new(&[]);
@@ -97,7 +97,15 @@ fn a_design_at_every_capture_limit_fits_a_fresh_budget() {
         WitnessCheck::Changed,
         "checked, and nothing is there"
     );
-    assert_eq!(budget(&pass), (16 * 1024 * 1024, 8_192 - 6_784));
+    let largest_need = (largest.hashed_bytes(), largest.max_operations());
+    assert_eq!(largest_need, (16 * 1024 * 1024, 6_784));
+    let (bytes_left, operations_left) = budget(&pass);
+    assert_eq!(bytes_left, MAX_HASHED_BYTES, "nothing was hashed");
+    assert_eq!(
+        operations_left,
+        MAX_OPERATIONS - 2_049,
+        "every probe and the first folder"
+    );
 }
 
 #[test]
@@ -156,4 +164,71 @@ fn a_missing_root_reads_as_changed() {
     let gone = workspace.root.join("gone");
     let check = WitnessPass::default().check(&gone, &witness);
     assert_eq!(check, WitnessCheck::Changed);
+}
+
+#[test]
+fn a_check_is_charged_for_what_it_did_and_not_for_its_maximum() {
+    let workspace = Workspace::new(&["a.akd"]);
+    let folder = workspace.root.join("assets");
+    std::fs::create_dir(&folder).expect("folder");
+    for name in ["one.png", "two.png"] {
+        std::fs::write(folder.join(name), name).expect("entry");
+    }
+    let page = "frame \"Home\" id=\"home\" w=100 h=100 {\n  image \"one\" id=\"i\" w=1 h=1\n}\n";
+    std::fs::write(workspace.root.join("a.akd"), page).expect("page");
+    let witness = workspace.witness("a.akd");
+    let listings = witness.listings.len() as u64;
+    assert!(listings > 0, "{witness:?}");
+    let (bytes, operations) = (witness.hashed_bytes(), witness.max_operations());
+
+    let mut unchanged = pass(bytes, operations);
+    let check = unchanged.check(&workspace.root, &witness);
+    assert_eq!(check, WitnessCheck::Unchanged);
+    let unused = "each folder ended before the one entry past its count";
+    assert_eq!(budget(&unchanged), (0, listings), "{unused}");
+
+    std::fs::write(workspace.root.join("a.akd"), format!("{page}\n")).expect("longer page");
+    let mut stale = pass(bytes, operations);
+    let check = stale.check(&workspace.root, &witness);
+    assert_eq!(check, WitnessCheck::Changed);
+    let (bytes_left, operations_left) = budget(&stale);
+    assert_eq!(bytes_left, bytes, "a wrong length stops before hashing");
+    assert!(operations_left > listings);
+}
+
+#[test]
+fn stale_designs_leave_the_budget_to_later_ones() {
+    let workspace = Workspace::new(&["a.akd", "b.akd", "c.akd"]);
+    let [a, b, c] = ["a.akd", "b.akd", "c.akd"].map(|name| workspace.witness(name));
+    for name in ["a.akd", "b.akd"] {
+        workspace.write(name, "a longer title");
+    }
+    let mut pass = pass(c.hashed_bytes(), MAX_OPERATIONS);
+    for (witness, expected) in [
+        (&a, WitnessCheck::Changed),
+        (&b, WitnessCheck::Changed),
+        (&c, WitnessCheck::Unchanged),
+    ] {
+        assert_eq!(pass.check(&workspace.root, witness), expected);
+    }
+}
+
+#[test]
+fn an_impossible_witness_is_changed_and_never_over_budget() {
+    let workspace = Workspace::new(&["a.akd"]);
+    let valid = workspace.witness("a.akd");
+    let sha256 = "0".repeat(64);
+    for stamp in [
+        "many".to_owned(),
+        format!("x:{sha256}"),
+        "1:abc".to_owned(),
+        format!("9000:{sha256}"),
+    ] {
+        let mut witness = valid.clone();
+        witness.listings.insert("assets".to_owned(), stamp.clone());
+        let mut pass = pass(0, 0);
+        let check = pass.check(&workspace.root, &witness);
+        assert_eq!(check, WitnessCheck::Changed, "{stamp}");
+        assert_eq!(budget(&pass), (0, 0));
+    }
 }

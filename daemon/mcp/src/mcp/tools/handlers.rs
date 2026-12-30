@@ -1401,16 +1401,22 @@ fn attach_not_launched(receipt: &v1::Receipt, payload: &mut Value) {
     else {
         return;
     };
-    let mut node_ids: Vec<&str> = blockers.id.split(',').collect();
-    if issue.blocker_count != Some(node_ids.len() as u64) {
-        tracing::warn!(
-            code = "not_launched_ids_ambiguous",
-            nodes = %blockers.id,
-            count = ?issue.blocker_count,
-            "a node id contains a comma; the list is reported unsplit"
-        );
-        node_ids = vec![&blockers.id];
-    }
+    let node_ids = match plan_engine::decode_node_ids(&blockers.id) {
+        Ok(node_ids) => node_ids,
+        Err(error) => {
+            tracing::warn!(
+                code = "not_launched_unreadable",
+                nodes = %blockers.id,
+                %error,
+                "the nodes that run_ready left alone cannot be read"
+            );
+            payload["not_launched_error"] = json!(format!(
+                "design verification budget reached, but the node list {:?} is unreadable: {error}",
+                blockers.id
+            ));
+            return;
+        }
+    };
     let not_launched: Vec<Value> = node_ids
         .into_iter()
         .map(|node_id| {
@@ -2135,16 +2141,20 @@ pub(super) mod dispatch_tests {
         };
         let reason = "design verification budget reached; run these nodes again";
         assert_eq!(
-            reply("n1,n2", 2)["not_launched"],
+            reply(r#"["n1","n2"]"#, 2)["not_launched"],
             json!([
                 { "node_id": "n1", "reason": reason },
                 { "node_id": "n2", "reason": reason },
             ])
         );
         assert_eq!(
-            reply("a,b", 1)["not_launched"],
+            reply(r#"["a,b"]"#, 1)["not_launched"],
             json!([{ "node_id": "a,b", "reason": reason }])
         );
+        let unreadable = reply("n1,n2", 2);
+        assert_eq!(unreadable.get("not_launched"), None);
+        let error = unreadable["not_launched_error"].as_str().expect("error");
+        assert!(error.contains("n1,n2"), "{error}");
 
         let mut plain = json!({});
         attach_not_launched(&v1::Receipt::default(), &mut plain);

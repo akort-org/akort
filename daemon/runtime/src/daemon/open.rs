@@ -91,6 +91,7 @@ impl AkortDaemon {
             .map(|root| check_mesh_work_root(&state_dir, root))
             .transpose()?;
         let (boot_state_dir, boot_work_root) = (state_dir.clone(), mesh_work_root.clone());
+        let boot_workspaces = config.workspaces.clone();
         let catalog = Arc::clone(config.account_providers.catalog());
         mesh::host_keys::load_or_create_and_install(&state_dir, &mesh)?;
         mesh::credentials::install_at_boot(&state_dir, &mesh, &config.credentials)?;
@@ -116,6 +117,7 @@ impl AkortDaemon {
                         crate::routing::accounts::recover_moves_at_boot(tx)?;
                         mesh::credentials::settle_interrupted_refreshes(tx)?;
                         mesh::dispatch::record_roots(tx, &boot_state_dir, boot_work_root.as_deref())?;
+                        crate::design::gate::record_workspace_roots(tx.sql, boot_workspaces.as_deref())?;
                         tracing::info!(device_grants = report.device_grants, reserved_promotions = ?report.reserved_promotions, "mesh boot reconcile");
                         if allow_uncontained {
                             storage::set_meta(

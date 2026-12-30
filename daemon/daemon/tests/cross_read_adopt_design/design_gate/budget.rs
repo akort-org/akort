@@ -2,7 +2,9 @@
 //! `run_ready` over designs that together need more disk checks than one request may make.
 
 use akort_daemon::v1::{IssueCode, ReceiptPhase, Ref};
+use akort_daemon_plan_engine::plan_engine::launch_ready;
 
+use super::super::adopt_gate::host;
 use super::support::{Workspace, run_request};
 use crate::common::*;
 
@@ -120,6 +122,45 @@ async fn a_selected_node_launches_past_changed_designs_that_use_up_the_budget() 
 }
 
 #[tokio::test]
+async fn stale_designs_that_stop_before_hashing_leave_the_budget_to_later_nodes() {
+    let workspace = Workspace::new("gate-budget-stale", &[]);
+    share_big_image(&workspace);
+    approve_lanes(&workspace).await;
+    for index in 0..3 {
+        workspace.write(&design(index), &page("Another length"));
+    }
+    assert!(workspace.launch(None).await.is_empty());
+    for index in 0..LANES {
+        assert_eq!(workspace.is_running(&lane(index)), index == 3);
+    }
+    workspace.daemon.shutdown();
+}
+
+#[tokio::test]
+async fn a_run_that_cannot_read_the_ledger_fails_and_launches_nothing() {
+    let workspace = Workspace::new("gate-ledger-error", &[]);
+    share_big_image(&workspace);
+    approve_lanes(&workspace).await;
+    let request = run_request(Some(&lane(0)));
+    let rejection = host(&workspace.daemon, move |tx| {
+        tx.sql
+            .execute_batch("DROP TABLE design_approvals")
+            .expect("drop");
+        launch_ready(tx, &request).map(|_| ())
+    })
+    .await
+    .expect_err("ledger error");
+    assert_eq!(rejection.code(), Some(IssueCode::GateBlocked));
+    let blockers = rejection.issue().blockers.as_ref().expect("blockers");
+    assert_eq!(
+        (blockers.kind.as_str(), &blockers.id),
+        ("design_ledger", &lane(0))
+    );
+    assert_running(&workspace, 0);
+    workspace.daemon.shutdown();
+}
+
+#[tokio::test]
 async fn lanes_with_the_same_design_share_one_check() {
     let workspace = Workspace::new("gate-budget-shared", &[]);
     share_big_image(&workspace);
@@ -163,7 +204,8 @@ async fn the_run_receipt_names_the_nodes_over_budget() {
     let blockers: Option<Ref> = first.issue.and_then(|issue| issue.blockers);
     let blockers = blockers.expect("blockers");
     assert_eq!(blockers.kind, "design_verification_budget");
-    assert_eq!(blockers.id, lanes(2..4).join(","));
+    let named: Vec<String> = serde_json::from_str(&blockers.id).expect("JSON array");
+    assert_eq!(named, lanes(2..4));
 
     let second = workspace
         .daemon

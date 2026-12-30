@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Durable waiver revocations kept in `meta`.
 
+use rusqlite::types::Type;
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
@@ -38,9 +39,9 @@ pub(super) fn read_waiver_revocation(
         )
         .optional()?;
     match raw {
-        Some(json) => serde_json::from_str(&json)
-            .map(Some)
-            .map_err(|_| rusqlite::Error::InvalidQuery),
+        Some(json) => serde_json::from_str(&json).map(Some).map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(0, Type::Text, Box::new(error))
+        }),
         None => Ok(None),
     }
 }

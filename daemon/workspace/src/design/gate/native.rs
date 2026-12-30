@@ -9,6 +9,7 @@ use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 use super::pass::{WitnessCheck, WitnessPass};
+use super::roots::configured_root;
 use super::sql_failed;
 use crate::error::{Rejection, unsupported};
 use crate::state::DaemonState;
@@ -28,7 +29,7 @@ pub struct NativeBindingMeta {
 }
 
 impl NativeBindingMeta {
-    /// Whether the mission still belongs to this project, and the project to this repo or workspace.
+    /// Whether the mission still belongs to this project, and the project to this repo or configured folder.
     pub(super) fn is_current(
         &self,
         state: &DaemonState,
@@ -50,7 +51,11 @@ impl NativeBindingMeta {
             .and_then(|project| project.workspace_ref.as_ref())
             .map(|workspace| workspace.id.as_str())
             .filter(|id| !id.trim().is_empty());
-        Ok(bound_root.is_none() && workspace_id == self.workspace_id.as_deref())
+        let (None, Some(workspace_id)) = (bound_root, workspace_id) else {
+            return Ok(false);
+        };
+        Ok(self.workspace_id.as_deref() == Some(workspace_id)
+            && configured_root(sql, workspace_id)?.as_ref() == Some(&self.root))
     }
 }
 

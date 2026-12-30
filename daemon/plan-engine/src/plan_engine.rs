@@ -397,7 +397,11 @@ pub fn node_launchable(state: &DaemonState, mission_id: &str, node: &v1::PlanNod
 #[doc(hidden)]
 pub fn run_ready(tx: &mut Tx, request: &v1::RunReadyRequest) -> Decision {
     let (accepted, over_budget) = launch_ready(tx, request)?;
-    let blockers = tx.make_ref(DESIGN_VERIFICATION_BUDGET, &over_budget.join(","), 0);
+    let blockers = tx.make_ref(
+        DESIGN_VERIFICATION_BUDGET,
+        &encode_node_ids(&over_budget),
+        0,
+    );
     Ok(name_over_budget(
         accepted,
         blockers,
@@ -405,8 +409,19 @@ pub fn run_ready(tx: &mut Tx, request: &v1::RunReadyRequest) -> Decision {
     ))
 }
 
-/// Blocker kind of an accepted `run_ready` receipt; its id lists the nodes left alone, comma separated.
+/// Blocker kind of an accepted `run_ready` receipt; [`decode_node_ids`] reads the nodes left alone from its id.
 pub const DESIGN_VERIFICATION_BUDGET: &str = "design_verification_budget";
+
+fn encode_node_ids(node_ids: &[String]) -> String {
+    serde_json::json!(node_ids).to_string()
+}
+
+pub fn decode_node_ids(blocker_id: &str) -> serde_json::Result<Vec<String>> {
+    serde_json::from_str(blocker_id)
+}
+
+/// Blocker kind of a `run_ready` that failed because the design ledger could not be read.
+pub const DESIGN_LEDGER: &str = "design_ledger";
 
 fn name_over_budget(accepted: Accepted, blockers: v1::Ref, count: u64) -> Accepted {
     if count == 0 {
@@ -471,7 +486,7 @@ pub fn launch_ready(
             }
             Ok(WitnessCheck::Changed) => continue,
             Err(rejection) if rejection.code() == Some(IssueCode::GateBlocked) => continue,
-            Err(rejection) => return Err(rejection),
+            Err(_) => return Err(gate_blocked(tx.make_ref(DESIGN_LEDGER, &node_id, 0), 1)),
         }
         if !owner.is_empty() {
             launched_owners.insert(owner.clone());
@@ -503,7 +518,7 @@ pub fn launch_ready(
         tracing::warn!(
             code = DESIGN_VERIFICATION_BUDGET,
             %mission_id,
-            nodes = %over_budget.join(","),
+            nodes = ?over_budget,
             "design verification budget reached; run these nodes again"
         );
     }

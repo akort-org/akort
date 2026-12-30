@@ -211,10 +211,19 @@ fn refused(error: &DesignHostError) -> Rejection {
             code: ErrorCode::NotFound,
             ..
         } => not_found(),
-        DesignHostError::Engine { .. }
-        | DesignHostError::Bundle(_)
-        | DesignHostError::Capture(_) => invalid(),
-        DesignHostError::Busy
+        DesignHostError::Engine {
+            code:
+                ErrorCode::UnsupportedFeature
+                | ErrorCode::UnsupportedFilesystemAtomics
+                | ErrorCode::UnsupportedPlatformJail,
+            ..
+        } => unsupported(),
+        // A merge conflict is a file or folder that changed while it was read.
+        DesignHostError::Engine {
+            code: ErrorCode::IoError | ErrorCode::InternalError | ErrorCode::MergeConflict,
+            ..
+        }
+        | DesignHostError::Busy
         | DesignHostError::DeadlineExceeded
         | DesignHostError::Stalled
         | DesignHostError::Panicked { .. }
@@ -226,6 +235,9 @@ fn refused(error: &DesignHostError) -> Rejection {
             },
             1,
         ),
+        DesignHostError::Engine { .. }
+        | DesignHostError::Bundle(_)
+        | DesignHostError::Capture(_) => invalid(),
     }
 }
 
@@ -235,7 +247,14 @@ mod tests {
 
     #[test]
     fn host_failures_are_blocked_with_their_code_and_bad_designs_are_not() {
+        let engine = |code| DesignHostError::Engine {
+            code,
+            message: "x".into(),
+        };
         for (error, id) in [
+            (engine(ErrorCode::IoError), "IO_ERROR"),
+            (engine(ErrorCode::InternalError), "INTERNAL_ERROR"),
+            (engine(ErrorCode::MergeConflict), "MERGE_CONFLICT"),
             (DesignHostError::Busy, "BUSY"),
             (DesignHostError::DeadlineExceeded, "DEADLINE_EXCEEDED"),
             (DesignHostError::Stalled, "STALLED"),
@@ -258,9 +277,18 @@ mod tests {
         for (code, expected) in [
             (ErrorCode::NotFound, v1::IssueCode::NotFound),
             (ErrorCode::ParseError, v1::IssueCode::InvalidArgument),
+            (ErrorCode::LimitExceeded, v1::IssueCode::InvalidArgument),
+            (ErrorCode::UnsupportedFeature, v1::IssueCode::Unsupported),
+            (
+                ErrorCode::UnsupportedFilesystemAtomics,
+                v1::IssueCode::Unsupported,
+            ),
+            (
+                ErrorCode::UnsupportedPlatformJail,
+                v1::IssueCode::Unsupported,
+            ),
         ] {
-            let message = "x".into();
-            let rejection = refused(&DesignHostError::Engine { code, message });
+            let rejection = refused(&engine(code));
             assert_eq!(rejection.code(), Some(expected));
             assert_eq!(rejection.issue().blockers, None);
         }

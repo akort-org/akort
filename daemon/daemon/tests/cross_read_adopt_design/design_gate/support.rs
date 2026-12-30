@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! A daemon over a workspace with designs, and the gate steps the tests take one by one.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use akort_daemon::error::Rejection;
 use akort_daemon::fixture::ids;
+use akort_daemon::harness::workspace::WorkspaceResolver;
 use akort_daemon::{AkortDaemon, v1};
 use akort_daemon_plan_engine::plan_engine::launch_ready;
 use akort_daemon_workspace::design::gate::{
@@ -39,6 +40,17 @@ impl Workspace {
             workspace.write(path, content);
         }
         workspace
+    }
+
+    /// Restarts the daemon on the same state, with the project's workspace at `root` or not configured.
+    pub(super) fn restart(&mut self, root: Option<&Path>) {
+        self.daemon.shutdown();
+        let workspaces = root.map(|root| ("atlas-app+atlas-api".to_owned(), root.to_path_buf()));
+        let resolver = WorkspaceResolver::new(workspaces).expect("resolver");
+        let config = akort_daemon::DaemonConfig::new(self.dir.path().join("state"))
+            .with_clock(clock())
+            .with_workspaces(Arc::new(resolver));
+        self.daemon = AkortDaemon::open(config).expect("reopen daemon");
     }
 
     pub(super) fn write(&self, path: &str, content: &str) {

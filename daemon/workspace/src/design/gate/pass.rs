@@ -6,8 +6,10 @@ use std::path::{Path, PathBuf};
 
 use akort_design_host::SourceWitness;
 
+use self::metered::Metered;
 use crate::design::source::RootedFs;
 
+mod metered;
 #[cfg(test)]
 mod tests;
 
@@ -58,32 +60,58 @@ impl Default for WitnessPass {
 }
 
 impl WitnessPass {
-    /// Charges the most the check can need before it starts; an equal witness under `root` is free.
+    /// Starts only if the most the check can need is left, then charges what it used; an equal witness under `root` is free.
     pub(super) fn check(&mut self, root: &Path, witness: &SourceWitness) -> WitnessCheck {
         let key = (root.to_path_buf(), witness.digest());
         if let Some(known) = self.checked.get(&key) {
             return *known;
         }
-        let bytes_left = self.bytes_left.checked_sub(witness.hashed_bytes());
-        let operations_left = self.operations_left.checked_sub(witness.max_operations());
-        let (Some(bytes_left), Some(operations_left)) = (bytes_left, operations_left) else {
+        let check = if !is_possible(witness) {
+            tracing::warn!(
+                code = "design_witness_invalid",
+                "an attached design stays closed: no capture could have recorded its files"
+            );
+            WitnessCheck::Changed
+        } else if witness.hashed_bytes() > self.bytes_left
+            || witness.max_operations() > self.operations_left
+        {
             return WitnessCheck::OverBudget;
+        } else {
+            self.verify(root, witness)
         };
-        self.bytes_left = bytes_left;
-        self.operations_left = operations_left;
-        let check = match verify(root, witness) {
+        self.checked.insert(key, check);
+        check
+    }
+
+    fn verify(&mut self, root: &Path, witness: &SourceWitness) -> WitnessCheck {
+        let result = RootedFs::open(root)
+            .map_err(|error| error.to_string())
+            .and_then(|fs| {
+                let metered = Metered::new(&fs);
+                let result = witness.verify(&metered);
+                let (bytes, operations) = metered.used();
+                self.bytes_left = self.bytes_left.saturating_sub(bytes);
+                self.operations_left = self.operations_left.saturating_sub(operations);
+                result.map_err(|error| error.to_string())
+            });
+        match result {
             Ok(()) => WitnessCheck::Unchanged,
             Err(reason) => {
                 tracing::info!(%reason, "an attached design no longer matches its files");
                 WitnessCheck::Changed
             }
-        };
-        self.checked.insert(key, check);
-        check
+        }
     }
 }
 
-fn verify(root: &Path, witness: &SourceWitness) -> Result<(), String> {
-    let fs = RootedFs::open(root).map_err(|error| error.to_string())?;
-    witness.verify(&fs).map_err(|error| error.to_string())
+/// False for a malformed witness and for one that would not fit into any request, so neither reads as over budget.
+fn is_possible(witness: &SourceWitness) -> bool {
+    let has_digest = |stamp: &String| {
+        stamp
+            .split_once(':')
+            .is_some_and(|(_, sha256)| akort_proto::validate_sha256("listing", sha256).is_ok())
+    };
+    witness.hashed_bytes() <= MAX_HASHED_BYTES
+        && witness.max_operations() <= MAX_OPERATIONS
+        && witness.listings.values().all(has_digest)
 }

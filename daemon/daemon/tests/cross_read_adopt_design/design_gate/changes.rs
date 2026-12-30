@@ -2,8 +2,9 @@
 //! Which changes in a workspace close the gate, at each step that opens it.
 
 use akort_daemon::v1::{DesignGateState, IssueCode};
+use akort_daemon_workspace::design::gate::record_workspace_roots;
 
-use super::super::adopt_gate::{code, gate_check, ui_lane};
+use super::super::adopt_gate::{code, gate_check, host, ui_lane};
 use super::support::Workspace;
 
 const PAGE: &str = "design/pages/home.akd";
@@ -91,29 +92,7 @@ async fn a_change_that_affects_the_design_closes_every_step() {
             "before {name}"
         );
         let undo = apply(&workspace, change);
-
-        let attach = workspace
-            .commit_attach("admitted", PAGE, &captured)
-            .await
-            .expect_err(name);
-        assert_eq!(code(&attach), Some(IssueCode::RevisionConflict), "{name}");
-        let approval = workspace
-            .approve("attached", &captured)
-            .await
-            .expect_err(name);
-        assert_eq!(code(&approval), Some(IssueCode::RevisionConflict), "{name}");
-        let over_budget = workspace.launch(Some("approved")).await;
-        assert!(over_budget.is_empty(), "{name}: {over_budget:?}");
-        assert!(!workspace.is_running("approved"), "{name}");
-        let admission = gate_check(&workspace.daemon, "approved")
-            .await
-            .expect_err(name);
-        assert_eq!(code(&admission), Some(IssueCode::GateBlocked), "{name}");
-        assert_eq!(
-            workspace.gate_state("approved").await,
-            DesignGateState::Pending,
-            "{name}"
-        );
+        assert_every_step_is_closed(&workspace, &captured, name).await;
         undo();
     }
     assert_every_step_opens(&workspace, &captured).await;
@@ -136,6 +115,99 @@ async fn an_unrelated_change_closes_nothing() {
             .await
             .expect(change.0);
     }
+    assert_every_step_opens(&workspace, &captured).await;
+}
+
+async fn assert_every_step_is_closed(
+    workspace: &Workspace,
+    captured: &akort_design_host::CapturedDesign,
+    why: &str,
+) {
+    let attach = workspace
+        .commit_attach("admitted", PAGE, captured)
+        .await
+        .expect_err(why);
+    assert_eq!(code(&attach), Some(IssueCode::RevisionConflict), "{why}");
+    let approval = workspace
+        .approve("attached", captured)
+        .await
+        .expect_err(why);
+    assert_eq!(code(&approval), Some(IssueCode::RevisionConflict), "{why}");
+    assert!(workspace.launch(Some("approved")).await.is_empty(), "{why}");
+    assert!(!workspace.is_running("approved"), "{why}");
+    let admission = gate_check(&workspace.daemon, "approved")
+        .await
+        .expect_err(why);
+    assert_eq!(code(&admission), Some(IssueCode::GateBlocked), "{why}");
+    let state = workspace.gate_state("approved").await;
+    assert_eq!(state, DesignGateState::Pending, "{why}");
+}
+
+#[tokio::test]
+async fn a_workspace_configured_elsewhere_closes_every_step_until_it_is_back() {
+    let mut workspace = Workspace::new("gate-moved", &FILES);
+    let captured = workspace.capture(PAGE);
+    ui_lane(&workspace.daemon, "admitted").await;
+    ui_lane(&workspace.daemon, "attached").await;
+    workspace
+        .commit_attach("attached", PAGE, &captured)
+        .await
+        .expect("attach");
+    workspace.approved_lane("approved", PAGE, &captured).await;
+
+    let old = workspace.root.clone();
+    let new = workspace.dir.path().join("moved");
+    for (path, content) in FILES {
+        let path = new.join(path);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("folder");
+        std::fs::write(path, content).expect("copy");
+    }
+    workspace.restart(Some(&new));
+    assert!(old.join(PAGE).exists());
+    assert_every_step_is_closed(&workspace, &captured, "moved").await;
+
+    workspace.restart(None);
+    assert_every_step_is_closed(&workspace, &captured, "removed").await;
+
+    workspace.restart(Some(&old));
+    assert_every_step_opens(&workspace, &captured).await;
+}
+
+#[tokio::test]
+async fn a_missing_or_unreadable_record_of_the_workspaces_closes_every_step() {
+    let workspace = Workspace::new("gate-roots-row", &FILES);
+    let captured = workspace.capture(PAGE);
+    ui_lane(&workspace.daemon, "admitted").await;
+    ui_lane(&workspace.daemon, "attached").await;
+    workspace
+        .commit_attach("attached", PAGE, &captured)
+        .await
+        .expect("attach");
+    workspace.approved_lane("approved", PAGE, &captured).await;
+
+    for (why, change) in [
+        (
+            "unreadable",
+            "UPDATE meta SET value = '{' WHERE key = 'design.workspace_roots'",
+        ),
+        (
+            "missing",
+            "DELETE FROM meta WHERE key = 'design.workspace_roots'",
+        ),
+    ] {
+        let changed = host(&workspace.daemon, move |tx| {
+            Ok(tx.sql.execute(change, []).expect("change row"))
+        })
+        .await;
+        assert_eq!(changed.expect("host"), 1, "{why}");
+        assert_every_step_is_closed(&workspace, &captured, why).await;
+    }
+    let workspaces = workspace.daemon.workspaces().cloned();
+    host(&workspace.daemon, move |tx| {
+        record_workspace_roots(tx.sql, workspaces.as_deref())
+    })
+    .await
+    .expect("record again");
     assert_every_step_opens(&workspace, &captured).await;
 }
 

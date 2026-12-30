@@ -95,6 +95,11 @@ impl WorkspaceResolver {
         })
     }
 
+    /// The ids of the configured workspaces.
+    pub fn ids(&self) -> impl Iterator<Item = &str> {
+        self.dirs.keys().map(String::as_str)
+    }
+
     /// The configured directory, re-verified so a path that moved or stopped being a directory fails closed.
     pub fn resolve(&self, workspace_id: &str) -> Result<PathBuf, WorkspaceError> {
         let dir = self
