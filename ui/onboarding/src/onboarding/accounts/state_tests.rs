@@ -141,28 +141,34 @@ fn an_open_rename_survives_check_again(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn a_host_that_lists_no_providers_offers_nothing(cx: &mut TestAppContext) {
+fn an_empty_provider_list_is_a_failed_search_that_can_be_retried(cx: &mut TestAppContext) {
     let page = Page::open(cx, Host::default());
-    page.answers([Answer::HostTooOld]);
+    page.answers([Answer::Empty, scan(&[("claude", "/a", "k1")])]);
+    let view = page.searched(cx);
+    assert_eq!((view.stage, view.can_add()), (Stage::NotSearched, true));
+    let notice = view.notice.expect("a notice");
+    assert!(
+        notice.starts_with("The search for accounts failed: "),
+        "{notice}"
+    );
+    let view = page.check_again(cx);
+    assert_eq!((view.stage, view.notice), (Stage::Found, None));
+}
+
+#[gpui::test]
+fn a_device_that_may_not_list_providers_is_offered_nothing(cx: &mut TestAppContext) {
+    let page = Page::open(cx, Host::default());
+    page.answers([Answer::Denied]);
     let view = page.searched(cx);
     assert_eq!((view.stage, view.can_add()), (Stage::Blocked, false));
-    assert!(
-        view.notice
-            .unwrap()
-            .starts_with("This host runs an older Akort")
-    );
+    let text = "This device cannot manage accounts on this host.";
+    assert_eq!(view.notice.as_deref(), Some(text));
 
     page.update(cx, |_, cx| step(cx).page = StepPage::AddAccount);
     assert!(
         !page.view(cx).is_adding(),
         "Add account is not there either"
     );
-
-    page.answers([Answer::Denied]);
-    let view = page.check_again(cx);
-    assert_eq!(view.stage, Stage::Blocked);
-    let text = "This device cannot manage accounts on this host.";
-    assert_eq!(view.notice.as_deref(), Some(text));
 }
 
 #[gpui::test]

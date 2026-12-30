@@ -96,7 +96,6 @@ fn live_leases_render_their_real_values() {
     assert!(!h.shown(EMPTY));
 
     let mut revoking = lease("rig-8", "lane-unknown", 42);
-    revoking.revoking = true;
     revoking.state = Some(v1::LeaseState::Revoking as i32);
     h.scripts.list_leases.reply(rows(vec![revoking]));
     bump(&mut h);
@@ -126,7 +125,7 @@ fn release_needs_a_second_click_and_sends_the_shown_lease_and_fence() {
     assert!(h.scripts.force_release.calls().is_empty());
 
     let mut revoking = lease("rig-7", AGENT_MAP_VIEW, 42);
-    revoking.revoking = true;
+    revoking.state = Some(v1::LeaseState::Revoking as i32);
     h.scripts.list_leases.reply(rows(vec![revoking]));
     h.click(CONFIRM);
     let sent = h.scripts.force_release.calls();

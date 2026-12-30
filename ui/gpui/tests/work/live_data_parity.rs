@@ -343,7 +343,8 @@ macro_rules! forward_client {
 }
 
 forward_client! {
-    list_projects(ListProjectsRequest) -> ListProjectsResponse;
+    list_project_records(ListProjectRecordsRequest) -> ListProjectRecordsResponse;
+    list_scheduled_tasks(ListScheduledTasksRequest) -> ListScheduledTasksResponse;
     list_imports(ListImportsRequest) -> ListImportsResponse;
     list_import_items(ListImportItemsRequest) -> ListImportItemsResponse;
     list_missions(ListMissionsRequest) -> ListMissionsResponse;
@@ -358,7 +359,6 @@ forward_client! {
     list_blockers(ListBlockersRequest) -> ListBlockersResponse;
     list_thread_read_grants(ListThreadReadGrantsRequest) -> ListThreadReadGrantsResponse;
     get_receipt(ReceiptQuery) -> ReceiptLookup;
-    create_project(CreateProjectRequest) -> Receipt;
     preview_import(PreviewImportRequest) -> Receipt;
     stage_import(StageImportRequest) -> Receipt;
     commit_import(CommitImportRequest) -> Receipt;
@@ -367,7 +367,6 @@ forward_client! {
     create_mission(CreateMissionRequest) -> Receipt;
     archive_mission(ArchiveMissionRequest) -> Receipt;
     send(SendRequest) -> Receipt;
-    queue(QueueRequest) -> Receipt;
     edit_queue(EditQueueRequest) -> Receipt;
     steer(SteerRequest) -> Receipt;
     answer_request(AnswerRequestRequest) -> Receipt;
@@ -380,7 +379,6 @@ forward_client! {
     revoke_thread_read_grant(RevokeThreadReadGrantRequest) -> Receipt;
     list_subtree(ListSubtreeRequest) -> ListSubtreeResponse;
     list_ancestors(ListAncestorsRequest) -> ListAncestorsResponse;
-    list_folded_milestones(ListFoldedMilestonesRequest) -> ListFoldedMilestonesResponse;
     list_wave_members(ListWaveMembersRequest) -> ListWaveMembersResponse;
     list_watchers(ListWatchersRequest) -> ListWatchersResponse;
     list_watcher_runs(ListWatcherRunsRequest) -> ListWatcherRunsResponse;
@@ -405,7 +403,6 @@ forward_client! {
     list_recovery_outcomes(ListRecoveryOutcomesRequest) -> ResumeAllResponse;
     list_nodes(ListNodesRequest) -> ListNodesResponse;
     list_edges(ListEdgesRequest) -> ListEdgesResponse;
-    list_delta(ListDeltaRequest) -> ListDeltaResponse;
     list_findings(ListFindingsRequest) -> ListFindingsResponse;
     list_milestones(ListMilestonesRequest) -> ListMilestonesResponse;
     list_milestone_range(ListMilestoneRangeRequest) -> ListMilestoneRangeResponse;
@@ -484,8 +481,6 @@ forward_client! {
     list_waiters(ListWaitersRequest) -> ListWaitersResponse;
     list_host_receipts(ListHostReceiptsRequest) -> ListHostReceiptsResponse;
     list_handoffs(ListHandoffsRequest) -> ListHandoffsResponse;
-    begin_pairing(BeginPairingRequest) -> Receipt;
-    pair_device(PairDeviceRequest) -> Receipt;
     revoke_device(RevokeDeviceRequest) -> Receipt;
     link_environment(LinkEnvironmentRequest) -> Receipt;
     unlink_environment(UnlinkEnvironmentRequest) -> Receipt;
@@ -578,7 +573,6 @@ fn seed_non_atlas_pr_fixture(state: &mut PrInterceptState) -> (v1::PullRequest, 
         base: "main".to_owned(),
         branch: "feat/invoice-tax".to_owned(),
         head_sha: TEST_HEAD_SHA.to_owned(),
-        checks_ref: Some(make_ref("pr_checks", TEST_PR_ID, 1)),
         unresolved_count: 1,
         queue_state: Some(v1::MergeQueueState::NotQueued as i32),
         gate_ref: None,

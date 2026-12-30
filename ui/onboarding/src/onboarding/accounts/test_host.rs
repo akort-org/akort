@@ -21,7 +21,8 @@ pub(super) enum Answer {
     Scan(v1::LocalLoginScan),
     /// The host lists its providers but did not search.
     NoScan,
-    HostTooOld,
+    /// The host lists no providers and did not search.
+    Empty,
     Denied,
     Down,
 }
@@ -62,7 +63,7 @@ impl Host {
                 None => {}
                 Some(Answer::Scan(scan)) => page_of.local_logins = Some(scan),
                 Some(Answer::NoScan) => page_of.local_logins = None,
-                Some(Answer::HostTooOld) => {
+                Some(Answer::Empty) => {
                     page_of.providers.clear();
                     page_of.local_logins = None;
                 }

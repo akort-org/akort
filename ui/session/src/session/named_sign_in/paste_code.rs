@@ -21,8 +21,6 @@ pub(super) const RECEIPT_GRACE: Duration = Duration::from_secs(5);
 const MAX_LINK_BYTES: usize = 4_096;
 
 const BAD_PAGE: &str = "This machine sent an unusable sign-in page.";
-const TOO_OLD: &str =
-    "This machine cannot finish a sign-in with a pasted code yet. Update Akort on it.";
 const NO_CODE: &str = "Paste the code from the sign-in page first.";
 const BAD_CODE: &str =
     "That is not a usable code. Copy the code, or the page's whole address, as one line.";
@@ -38,7 +36,6 @@ pub(super) fn takes_pasted_code(snapshot: &StoreSnapshot, provider: &str) -> boo
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Failure {
     NotFinished,
-    HostTooOld,
     BadPage,
 }
 
@@ -51,7 +48,6 @@ impl Failure {
             Self::NotFinished => format!(
                 "The sign-in to {title} did not finish, so no account was added. Start again to get a new page."
             ),
-            Self::HostTooOld => TOO_OLD.to_owned(),
             Self::BadPage => BAD_PAGE.to_owned(),
         }
     }
@@ -107,7 +103,6 @@ enum Answer {
     State(v1::AccountLoginState, String),
     /// It is unknown whether the host got the call.
     Lost(&'static str),
-    TooOld,
     Refused(&'static str),
 }
 
@@ -128,7 +123,7 @@ impl Answer {
         };
         match error {
             error if error.is_transport() => Self::Lost("transport"),
-            ClientError::IncompatibleProtocol(_) => Self::TooOld,
+            ClientError::IncompatibleProtocol(_) => Self::Refused("incompatible protocol"),
             ClientError::Unauthorized(_) => Self::Refused("unauthorized"),
             ClientError::InvalidArgument(_) => Self::Refused("invalid argument"),
             ClientError::NotFound(_) => Self::Refused("not found"),
@@ -284,7 +279,6 @@ impl DesktopSession {
                 self.set_stage(attempt_id, Stage::EndedEarly, cx);
                 self.await_receipt(attempt_id, cx);
             }
-            Answer::TooOld => self.host_too_old(attempt_id, cx),
             Answer::Refused(reason) => {
                 self.fail_sign_in(attempt_id, reason, Failure::NotFinished, cx);
             }
@@ -303,7 +297,6 @@ impl DesktopSession {
                 reason,
                 "no answer to a pasted code; the receipt decides"
             ),
-            Answer::TooOld => self.host_too_old(attempt_id, cx),
             Answer::Refused(reason) => {
                 self.fail_sign_in(attempt_id, reason, Failure::NotFinished, cx);
             }
@@ -314,11 +307,6 @@ impl DesktopSession {
     fn await_receipt(&self, attempt_id: u64, cx: &mut Context<Self>) {
         let waits = |stage: &Stage| matches!(stage, Stage::EndedEarly | Stage::Finishing);
         self.fail_after(RECEIPT_GRACE, attempt_id, waits, cx);
-    }
-
-    fn host_too_old(&mut self, attempt_id: u64, cx: &mut Context<Self>) {
-        let why = Failure::HostTooOld;
-        self.fail_sign_in(attempt_id, "the host is too old", why, cx);
     }
 
     /// Fails the sign-in when `waits` still holds after `time`.

@@ -381,19 +381,24 @@ fn an_open_sign_in_cannot_start_again_while_the_provider_is_blocked(cx: &mut Tes
 }
 
 #[gpui::test]
-fn a_host_that_lists_no_providers_says_so_and_adds_nothing(cx: &mut TestAppContext) {
+fn an_empty_provider_list_is_reported_as_a_failed_read_and_keeps_the_last_one(
+    cx: &mut TestAppContext,
+) {
     let mut page = open(cx, Some("codex"));
     page.write(NAME, "Client work");
     page.list_providers(Vec::clear);
-    assert!(page.has("provider-listing:This host runs an older Akort that does not list its providers. Update it to add accounts."));
+    let failed = |page: &Page| {
+        page.session
+            .read_with(&page.vcx, |s, _| s.last_error.clone())
+    };
+    let error = failed(&page).expect("the read failed");
+    assert!(error.starts_with("refresh account sources: "), "{error}");
     for key in ["claude", "codex", "antigravity", "opencode", "local_v1"] {
-        assert!(!page.has(format!("add-account-provider-{key}")), "{key}");
+        assert!(page.has(format!("add-account-provider-{key}")), "{key}");
     }
-    page.click(SIGN_IN);
-    page.settle();
-    assert!(page.host.sign_ins.lock().is_empty());
 
     page.list_providers(|_| {});
+    assert_eq!(failed(&page), None);
     assert!(page.has("add-account-provider-codex"));
     page.click(SIGN_IN);
     page.settle();

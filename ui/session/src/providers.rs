@@ -82,7 +82,6 @@ pub fn account_providers(
 #[doc(hidden)]
 pub enum ListingNotice {
     Loading,
-    HostTooOld,
     Denied,
 }
 
@@ -91,7 +90,6 @@ pub enum ListingNotice {
 pub fn listing_notice(listing: &ProviderListing) -> Option<ListingNotice> {
     match listing {
         ProviderListing::Unloaded => Some(ListingNotice::Loading),
-        ProviderListing::HostTooOld => Some(ListingNotice::HostTooOld),
         ProviderListing::Denied => Some(ListingNotice::Denied),
         ProviderListing::Ready { .. } => None,
     }
@@ -102,9 +100,6 @@ impl ListingNotice {
     pub fn text(self) -> &'static str {
         match self {
             Self::Loading => "Loading providers…",
-            Self::HostTooOld => {
-                "This host runs an older Akort that does not list its providers. Update it to add accounts."
-            }
             Self::Denied => "This device cannot manage accounts on this host.",
         }
     }
@@ -238,12 +233,6 @@ mod tests {
     fn every_missing_provider_list_has_its_own_notice() {
         let text = |listing| listing_notice(&listing).map(ListingNotice::text);
         assert_eq!(text(ProviderListing::Unloaded), Some("Loading providers…"));
-        assert_eq!(
-            text(ProviderListing::HostTooOld),
-            Some(
-                "This host runs an older Akort that does not list its providers. Update it to add accounts."
-            )
-        );
         assert_eq!(
             text(ProviderListing::Denied),
             Some("This device cannot manage accounts on this host.")

@@ -348,7 +348,6 @@ pub fn toggle_mcp_server_state(
             ..Default::default()
         }),
         action: Some(action as i32),
-        config_ref: None,
         config: None,
     };
     let rpc = session.store.submit(Command::SetMcpServer(req));

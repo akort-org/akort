@@ -129,11 +129,7 @@ fn matrix_live_answer_wins_over_the_descriptor() {
 fn matrix_without_a_descriptor_says_not_reported_by_this_host() {
     assert!(NOT_REPORTED.contains("not reported by this host"));
     let mut unlisted = snapshot(vec![harness("claude", "claude")], Vec::new());
-    for listing in [
-        unlisted.provider_listing.clone(),
-        ProviderListing::HostTooOld,
-        ProviderListing::Denied,
-    ] {
+    for listing in [unlisted.provider_listing.clone(), ProviderListing::Denied] {
         unlisted.provider_listing = listing;
         for column in 0..MATRIX_COLS.len() {
             assert_eq!(
@@ -319,12 +315,10 @@ fn matrix_claims_nothing_while_the_provider_list_loads() {
     let live = [capability("tools", Supported, "Live.")];
     assert_eq!(cell(&loading, &live, 0), is(CapLevel::Full, "Live."));
     assert_eq!(notice(&loading), None);
-    for listing in [ProviderListing::HostTooOld, ProviderListing::Denied] {
-        loading.provider_listing = listing;
-        assert_eq!(
-            cell(&loading, &[], 0),
-            is(CapLevel::Unverified, NOT_REPORTED)
-        );
-        assert!(notice(&loading).is_some());
-    }
+    loading.provider_listing = ProviderListing::Denied;
+    assert_eq!(
+        cell(&loading, &[], 0),
+        is(CapLevel::Unverified, NOT_REPORTED)
+    );
+    assert!(notice(&loading).is_some());
 }

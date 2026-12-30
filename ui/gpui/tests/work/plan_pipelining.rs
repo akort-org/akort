@@ -317,15 +317,15 @@ fn a_rejection_is_shown_and_the_button_comes_back() {
 }
 
 #[test]
-fn an_unsupported_daemon_is_reported() {
+fn an_unimplemented_rpc_is_a_failure_with_a_retry() {
     let mut h = open(|host| {
         host.list_node_pipelining.with(|_| {
             Box::pin(async { Err(ClientError::IncompatibleProtocol("unimplemented".into())) })
         });
     });
     h.redraw();
-    assert!(h.shown("Pipelining state is unavailable"));
-    assert!(!h.has(RETRY));
+    assert!(h.shown("Couldn't load pipelining state") && h.shown("unimplemented"));
+    assert!(h.has(RETRY));
     h.close();
 }
 

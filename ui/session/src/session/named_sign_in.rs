@@ -197,7 +197,7 @@ impl NamedSignIn {
             NamedLoginOutcome::Refused | NamedLoginOutcome::Failed => {
                 let title = provider_title(snapshot, &self.provider);
                 let message = match (&opened.stage, &opened.blocker) {
-                    (Some(Stage::Failed(why @ (Failure::HostTooOld | Failure::BadPage))), _) => {
+                    (Some(Stage::Failed(why @ Failure::BadPage)), _) => {
                         self.failure_text(*why, &title)
                     }
                     (_, Some(blocker)) => self.with_account(blocker.clone()),

@@ -556,8 +556,7 @@ pub fn set_drawer_selection_for_tests(
 
 fn pr_checks_fingerprint(pr: &v1::PullRequest) -> String {
     let pr_rev = pr.r#ref.as_ref().map_or(0, |r| r.revision);
-    let checks_rev = pr.checks_ref.as_ref().map_or(0, |r| r.revision);
-    format!("{}:{pr_rev}:{checks_rev}", pr.head_sha)
+    format!("{}:{pr_rev}", pr.head_sha)
 }
 
 fn pr_threads_fingerprint(pr: &v1::PullRequest) -> String {

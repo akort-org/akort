@@ -212,7 +212,7 @@ fn an_earlier_sign_in_that_fails_shows_what_blocked_it(cx: &mut TestAppContext) 
 fn a_sign_in_of_a_provider_the_host_does_not_list_is_named_by_its_key(cx: &mut TestAppContext) {
     let page = Page::open(cx);
     page.edit(cx, |snapshot| {
-        snapshot.provider_listing = ProviderListing::HostTooOld;
+        snapshot.provider_listing = ProviderListing::Denied;
     });
     page.start(cx, "codex", refused(IssueCode::Unsupported));
     page.settle(cx);

@@ -173,9 +173,7 @@ fn outcome_title(rows: &[AccountRow]) -> String {
 /// `end` counts once the host's list of providers is there or cannot be had.
 fn notice_of(listing: Option<ListingNotice>, end: &SearchEnd) -> Option<String> {
     match (listing, end) {
-        (Some(blocked @ (ListingNotice::HostTooOld | ListingNotice::Denied)), _) => {
-            Some(blocked.text().to_owned())
-        }
+        (Some(ListingNotice::Denied), _) => Some(ListingNotice::Denied.text().to_owned()),
         (_, SearchEnd::Failed(error)) => {
             Some(format!("The search for accounts failed: {}", sentence(error)))
         }
@@ -393,10 +391,7 @@ impl StepView {
         let listing = listing_notice(&snapshot.provider_listing);
         let notice = notice_of(listing, sources.end);
         progress.checking |= listing == Some(ListingNotice::Loading) && notice.is_none();
-        let blocked = matches!(
-            listing,
-            Some(ListingNotice::HostTooOld | ListingNotice::Denied)
-        );
+        let blocked = listing == Some(ListingNotice::Denied);
         let stage = stage_of(&rows, progress, blocked, notice.is_some());
         let sign_ins = sign_in_providers(snapshot);
         let commands = terminal_commands(snapshot);

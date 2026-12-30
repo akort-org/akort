@@ -347,11 +347,11 @@ fn rows_follow_the_hosts_order_and_unlisted_providers_come_last_by_key() {
         names(&snapshot),
         ["Codex", "Claude", "Local endpoint", "alpha", "zeta"]
     );
-    snapshot.provider_listing = akort_client::ProviderListing::HostTooOld;
+    snapshot.provider_listing = akort_client::ProviderListing::Denied;
     assert_eq!(
         names(&snapshot),
         ["alpha", "claude", "codex", "local_v1", "zeta"],
-        "an old host's accounts stay, under their keys"
+        "accounts stay without a provider list, under their keys"
     );
 }
 
