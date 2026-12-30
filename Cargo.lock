@@ -728,6 +728,8 @@ dependencies = [
  "akort-daemon-routing",
  "akort-daemon-updater",
  "akort-daemon-workspace",
+ "akort-design",
+ "akort-design-host",
  "akort-mesh",
  "akort-proto",
  "akort-rpc",
@@ -833,6 +835,7 @@ dependencies = [
  "akort-daemon-containment",
  "akort-daemon-kernel",
  "akort-design",
+ "akort-design-host",
  "akort-proto",
  "akort-provider-types",
  "chrono",
@@ -885,6 +888,26 @@ dependencies = [
  "tiny-skia",
  "toml 0.8.23",
  "usvg 0.50.0",
+]
+
+[[package]]
+name = "akort-design-host"
+version = "0.1.0"
+dependencies = [
+ "akort-design",
+ "akort-proto",
+ "hex",
+ "parking_lot",
+ "prost",
+ "rand 0.9.5",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]
@@ -1277,6 +1300,7 @@ version = "0.1.0"
 dependencies = [
  "akort-client",
  "akort-design",
+ "akort-design-host",
  "akort-ui-kit",
  "akort-ui-session",
  "gpui",

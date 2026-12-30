@@ -98,6 +98,7 @@ pub struct AkortDaemon {
     workspaces: Option<Arc<crate::harness::workspace::WorkspaceResolver>>,
     verify: plan_engine::verify::VerifyConfig,
     akd_bridge: crate::design::akd_bridge::AkortDesignBridge,
+    design_jobs: akort_design_host::DesignJobs,
     /// Serializes bridge mints so `reconcile_bridge_token_files` never sweeps a concurrent mint's pending secret.
     bridge_mint: Arc<tokio::sync::Mutex<()>>,
     /// Signalled after an `ApplyUpdate(Daemon)` intent commits; the activation dispatcher waits on it.
@@ -112,6 +113,13 @@ pub struct AkortDaemon {
     enqueue_probe: parking_lot::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
     /// Last on purpose: it owns the state lock, which must outlive this struct's own handle on `store`.
     core: Arc<DaemonCore>,
+}
+
+impl AkortDaemon {
+    /// The slots shared by every design preview and attach of this daemon.
+    pub fn design_jobs(&self) -> &akort_design_host::DesignJobs {
+        &self.design_jobs
+    }
 }
 
 /// `Arc<DaemonCore>` rather than `DaemonCore`, so `&Arc<AkortDaemon>` coerces to `&Arc<DaemonCore>`.

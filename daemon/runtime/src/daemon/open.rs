@@ -1,7 +1,9 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
+use std::time::Duration;
 
+use akort_design_host::DesignJobs;
 use akort_proto::v1;
 use tokio::sync::{Notify, watch};
 use zeroize::Zeroizing;
@@ -14,6 +16,9 @@ use crate::bound::account_fence::RoutingAccountFence;
 use crate::error::DaemonError;
 use crate::storage::{self, OpenOptions, Store};
 use crate::{fixture, mesh, mission, plan_engine, remote};
+
+const DESIGN_SLOTS: usize = 2;
+const DESIGN_DEADLINE: Duration = Duration::from_secs(15);
 
 /// Contained git refuses sandbox paths that overlap the state dir, so the work root never may.
 fn check_mesh_work_root(state_dir: &Path, root: &Path) -> Result<PathBuf, DaemonError> {
@@ -175,6 +180,7 @@ impl AkortDaemon {
             workspaces: config.workspaces,
             verify: config.verify,
             akd_bridge: crate::design::akd_bridge::AkortDesignBridge::new(config.akd_bridge),
+            design_jobs: DesignJobs::new(DESIGN_SLOTS, DESIGN_DEADLINE),
             bridge_mint: Arc::new(tokio::sync::Mutex::new(())),
             activation_notify: Arc::new(Notify::new()),
             schedule_notify: Arc::new(Notify::new()),

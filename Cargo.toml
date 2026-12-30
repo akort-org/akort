@@ -6,6 +6,7 @@ members = [
     "core/host-fs",
     "core/accounts",
     "core/chat-ux",
+    "core/design",
     "core/mesh",
     "client/client",
     "daemon/daemon",
@@ -67,6 +68,7 @@ akort-rpc = { path = "core/rpc" }
 akort-host-fs = { path = "core/host-fs" }
 akort-accounts = { path = "core/accounts" }
 akort-chat-ux = { path = "core/chat-ux" }
+akort-design-host = { path = "core/design" }
 akort-mesh = { path = "core/mesh" }
 akort-client = { path = "client/client" }
 akort-daemon = { path = "daemon/daemon" }

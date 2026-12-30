@@ -20,13 +20,16 @@ pub mod canvas;
 pub mod decision;
 mod gate;
 mod layers;
+pub mod loader;
 pub mod model;
 #[doc(hidden)]
 pub mod open;
+pub mod picture_canvas;
 mod pin;
 mod receipt;
 pub mod redline;
 pub mod review;
+pub mod scene;
 mod sections;
 pub mod state;
 pub mod steer;

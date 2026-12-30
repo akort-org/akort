@@ -5,3 +5,5 @@ pub mod akd_bridge;
 pub mod binary;
 pub mod engine;
 pub mod gate;
+pub mod mcp;
+pub mod source;

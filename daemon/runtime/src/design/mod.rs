@@ -2,6 +2,7 @@
 //! The preview bridge, beside the design modules of the workspace crate.
 
 pub mod akd_bridge;
+pub mod preview;
 
 pub(crate) use akort_daemon_workspace::design::{binary, engine};
 
