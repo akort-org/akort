@@ -2263,7 +2263,9 @@ mod mcp {
     use akort_daemon::{AkortDaemon, DaemonConfig, v1};
 
     use super::*;
+    use crate::common;
 
+    const FAKE_OPENCODE: &str = include_str!("fixtures/opencode/fake-opencode.py");
     const AGENT: &str = "agent-oc-mcp";
     const ROLE: &str = "reviewer";
     const ROLE_TOOLS: [&str; 4] = [
@@ -2302,11 +2304,6 @@ mod mcp {
                 std::fs::canonicalize(built).unwrap()
             })
             .clone()
-    }
-
-    fn fake_opencode() -> PathBuf {
-        Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/provider_adapters_e2e/fixtures/opencode/fake-opencode.py")
     }
 
     fn bridge() -> McpBridge {
@@ -2422,6 +2419,13 @@ mod mcp {
 
         fn workspace(&self) -> PathBuf {
             self.root.join("ws")
+        }
+
+        /// Outside any checkout, because containment refuses to mount a worker CLI from inside one.
+        fn fake_opencode(&self) -> PathBuf {
+            let path = self.root.join("fake-opencode.py");
+            common::write_program(&path, FAKE_OPENCODE);
+            path
         }
 
         fn spec(&self, bearer: Option<&str>) -> LaunchSpec {
@@ -2621,7 +2625,7 @@ mod mcp {
         let adapter = OpenCodeServe::new(
             Arc::new(ProcfsHost),
             OpenCodeConfig {
-                binary: fake_opencode(),
+                binary: rig.fake_opencode(),
                 containment: ContainmentPolicy::new().with_bwrap_binary("/nonexistent/bwrap"),
                 ..rig.config(None)
             },
@@ -2663,7 +2667,7 @@ mod mcp {
             OpenCodeServe::new(
                 Arc::new(ProcfsHost),
                 OpenCodeConfig {
-                    binary: fake_opencode(),
+                    binary: rig.fake_opencode(),
                     containment: ContainmentPolicy::new()
                         .with_allow_uncontained_local_workers(!contained),
                     bridge_path: Some(bridge_binary()),
@@ -2763,7 +2767,7 @@ mod mcp {
     #[tokio::test]
     async fn an_uncontained_host_reattaches_only_for_its_own_agent_and_account() {
         let rig = Rig::new().await;
-        let config = uncontained(&rig, fake_opencode());
+        let config = uncontained(&rig, rig.fake_opencode());
         let recorder = Arc::new(Recorder::default());
         let first = OpenCodeServe::new(Arc::new(ProcfsHost), config.clone())
             .with_observer(recorder.clone());
@@ -2870,16 +2874,12 @@ mod mcp {
             return rig.finish().await;
         }
         let serve_line = "    ThreadingHTTPServer((\"127.0.0.1\", port), Handler).serve_forever()";
-        let source = std::fs::read_to_string(fake_opencode()).unwrap();
-        assert!(source.contains(serve_line));
+        assert!(FAKE_OPENCODE.contains(serve_line));
         let probe = rig.root.join("probe-opencode.py");
-        std::fs::write(
+        common::write_program(
             &probe,
-            source.replace(serve_line, &format!("{SANDBOX_PROBE}{serve_line}")),
-        )
-        .unwrap();
-        std::fs::set_permissions(&probe, std::os::unix::fs::PermissionsExt::from_mode(0o755))
-            .unwrap();
+            FAKE_OPENCODE.replace(serve_line, &format!("{SANDBOX_PROBE}{serve_line}")),
+        );
         let private = rig.state().join("opencode");
         let homes = rig.state().join("agent-home");
         let recorder = Arc::new(Recorder::default());
