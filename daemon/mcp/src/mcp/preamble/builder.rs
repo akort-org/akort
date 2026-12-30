@@ -31,14 +31,14 @@ fn snapshot_expired_result(
     }
 }
 
-struct RenderedDelta {
-    text: String,
-    rendered_crit: usize,
-    rendered_norm: usize,
-    deferred_crit: usize,
-    deferred_norm: usize,
-    next_critical: u64,
-    next_normal: u64,
+pub(super) struct RenderedDelta {
+    pub(super) text: String,
+    pub(super) rendered_crit: usize,
+    pub(super) rendered_norm: usize,
+    pub(super) deferred_crit: usize,
+    pub(super) deferred_norm: usize,
+    pub(super) next_critical: u64,
+    pub(super) next_normal: u64,
 }
 
 /// Accumulates whole entries under a token budget; entries are never clipped.

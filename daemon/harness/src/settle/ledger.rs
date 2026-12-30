@@ -8,7 +8,7 @@ use tokio::sync::{Notify, oneshot};
 
 use super::{
     ATTEMPT_CAP, AkortDaemon, Cursor, DispatchedGovernance, Entry, Inner, Ledger, OutageTerminal,
-    Output, Phase, ProviderSignal, SettleTicket, Settled, TICK, TOOL_COST, TOTAL_CAP, Tally,
+    Output, Phase, ProviderSignal, SettleTicket, TICK, TOOL_COST, TOTAL_CAP, Tally,
     TickReport, TurnAttempt, TurnOutcome, UsageSample, Watermark, cost, governance,
     is_strict_governance, matching,
 };

@@ -1,6 +1,6 @@
 use super::super::*;
 use super::*;
-use crate::fixture::{at, ids};
+use crate::fixture::ids;
 
 fn lines(range: std::ops::RangeInclusive<u64>, body: &str) -> Vec<(u64, String)> {
     range
