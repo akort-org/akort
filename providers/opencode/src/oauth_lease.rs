@@ -27,21 +27,12 @@ pub(crate) enum WriteBackOutcome {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct OAuthOwnerRecord {
-    #[serde(default)]
     pub(crate) lease_id: String,
     pub(crate) slot: String,
     pub(crate) runtime_home: PathBuf,
     pub(crate) pid: Option<HostPid>,
-    #[serde(default)]
-    pub(crate) account_auth_sha256: Option<[u8; 32]>,
-    #[serde(default)]
-    pub(crate) host_instance_id: Option<String>,
-}
-
-impl OAuthOwnerRecord {
-    fn is_legacy_v1(&self) -> bool {
-        self.lease_id.is_empty() || self.account_auth_sha256.is_none()
-    }
+    pub(crate) account_auth_sha256: [u8; 32],
+    pub(crate) host_instance_id: String,
 }
 
 /// Active OAuth refresh ownership held by a live or starting host instance.
@@ -142,16 +133,11 @@ impl OAuthLeaseTable {
                     return Err(PoolError::LaunchRefused("opencode: cannot prove whether prior OAuth refresh owner exited".into()));
                 }
                 Liveness::Exited | Liveness::Reused => {
-                    if existing.is_legacy_v1() {
-                        tracing::warn!(code = "opencode_oauth_legacy_lease_cleared", owner_slot = %existing.slot, requester_slot = %slot, "clearing dead legacy v1 OAuth lease without unpinned write-back");
-                        self.remove_record(&key);
-                    } else if let Some(account_auth_sha256) = existing.account_auth_sha256 {
-                        let prev = OAuthLease { lease_id: existing.lease_id, host_instance_id: existing.host_instance_id.unwrap_or_default(), account_home: account_home.to_path_buf(), runtime_home: existing.runtime_home, slot: existing.slot, account_auth_sha256 };
-                        if self.sync_and_release_locked(&key, &prev)? == WriteBackOutcome::DeferredReloginActive {
-                            return Err(PoolError::LaunchRefused(
-                                "opencode: relogin is currently in progress for this account".into(),
-                            ));
-                        }
+                    let prev = OAuthLease { lease_id: existing.lease_id, host_instance_id: existing.host_instance_id, account_home: account_home.to_path_buf(), runtime_home: existing.runtime_home, slot: existing.slot, account_auth_sha256: existing.account_auth_sha256 };
+                    if self.sync_and_release_locked(&key, &prev)? == WriteBackOutcome::DeferredReloginActive {
+                        return Err(PoolError::LaunchRefused(
+                            "opencode: relogin is currently in progress for this account".into(),
+                        ));
                     }
                 }
             }
@@ -160,7 +146,7 @@ impl OAuthLeaseTable {
             .ok_or_else(|| PoolError::LaunchRefused("opencode: OAuth credentials missing during lease acquisition".into()))?;
         let account_auth_sha256 = sha256_bytes(&current_bytes);
         let lease_id = uuid::Uuid::now_v7().to_string();
-        self.write_record(&key, &OAuthOwnerRecord { lease_id: lease_id.clone(), slot: slot.to_owned(), runtime_home: runtime_home.to_path_buf(), pid: None, account_auth_sha256: Some(account_auth_sha256), host_instance_id: Some(instance_id.to_owned()) })?;
+        self.write_record(&key, &OAuthOwnerRecord { lease_id: lease_id.clone(), slot: slot.to_owned(), runtime_home: runtime_home.to_path_buf(), pid: None, account_auth_sha256, host_instance_id: instance_id.to_owned() })?;
         Ok(OAuthLease { lease_id, host_instance_id: instance_id.to_owned(), account_home: account_home.to_path_buf(), runtime_home: runtime_home.to_path_buf(), slot: slot.to_owned(), account_auth_sha256 })
     }
 
@@ -170,7 +156,7 @@ impl OAuthLeaseTable {
         if self.read_record(&key)?.as_ref().map(|r| r.lease_id.as_str()) != Some(lease.lease_id.as_str()) {
             return Err(PoolError::LaunchRefused("opencode: OAuth refresh lease ownership was lost before host PID binding".into()));
         }
-        self.write_record(&key, &OAuthOwnerRecord { lease_id: lease.lease_id.clone(), slot: lease.slot.clone(), runtime_home: lease.runtime_home.clone(), pid: Some(pid.clone()), account_auth_sha256: Some(lease.account_auth_sha256), host_instance_id: Some(lease.host_instance_id.clone()) })
+        self.write_record(&key, &OAuthOwnerRecord { lease_id: lease.lease_id.clone(), slot: lease.slot.clone(), runtime_home: lease.runtime_home.clone(), pid: Some(pid.clone()), account_auth_sha256: lease.account_auth_sha256, host_instance_id: lease.host_instance_id.clone() })
     }
 
     pub(crate) fn abort_lease(&self, lease: &OAuthLease) {
@@ -185,23 +171,6 @@ impl OAuthLeaseTable {
         let _guard = OAUTH_LEASE_LOCK.lock();
         let key = Self::lease_key(&lease.account_home);
         self.sync_and_release_locked(&key, lease)
-    }
-
-    pub(crate) fn clear_dead_legacy_lease_for_account(&self, account_home: &Path, runtime_home: Option<&Path>, pid: Option<&HostPid>) {
-        let _guard = OAUTH_LEASE_LOCK.lock();
-        let key = Self::lease_key(account_home);
-        let Ok(Some(existing)) = self.read_record(&key) else { return; };
-        if !existing.lease_id.is_empty() || !existing.is_legacy_v1() { return; }
-        let rt_matches = runtime_home.is_none_or(|rt| existing.runtime_home == rt);
-        let pid_matches = match (&existing.pid, pid) {
-            (Some(ep), Some(rp)) => ep == rp,
-            (None, _) => runtime_home.is_some(),
-            (Some(_), None) => false,
-        };
-        if rt_matches && pid_matches {
-            tracing::warn!(code = "opencode_oauth_legacy_lease_cleared", owner_slot = %existing.slot, "cleared dead legacy v1 OAuth lease after legacy host retirement");
-            self.remove_record(&key);
-        }
     }
 
     pub(crate) fn lease_record_for_runtime(
@@ -224,24 +193,10 @@ impl OAuthLeaseTable {
         if let Some(expected_pid) = pid && existing.pid.as_ref() != Some(expected_pid) {
             return Ok(None);
         }
-        let Some(account_auth_sha256) = existing.account_auth_sha256.filter(|_| !existing.lease_id.is_empty()) else {
-            tracing::warn!(code = "opencode_oauth_lease_read_failed", account_home = %account_home.display(), "cannot reattach legacy v1 OAuth lease without lease_id and auth digest");
-            return Err(PoolError::Launch("opencode: legacy v1 OAuth lease cannot be reattached".into()));
-        };
-        match existing.host_instance_id.as_deref() {
-            Some(found) if found == expected_instance_id => {}
-            None => {
-                // Backfill predecessor v2 leases lacking host_instance_id only when caller-provided PID matches.
-                if pid.is_none() || existing.pid.is_none() {
-                    return Ok(None);
-                }
-                let mut backfilled = existing.clone();
-                backfilled.host_instance_id = Some(expected_instance_id.to_owned());
-                self.write_record(&key, &backfilled)?;
-            }
-            Some(_) => return Ok(None),
+        if existing.host_instance_id != expected_instance_id {
+            return Ok(None);
         }
-        let lease = OAuthLease { lease_id: existing.lease_id, host_instance_id: expected_instance_id.to_owned(), account_home: account_home.to_path_buf(), runtime_home: runtime_home.to_path_buf(), slot: existing.slot, account_auth_sha256 };
+        let lease = OAuthLease { lease_id: existing.lease_id, host_instance_id: expected_instance_id.to_owned(), account_home: account_home.to_path_buf(), runtime_home: runtime_home.to_path_buf(), slot: existing.slot, account_auth_sha256: existing.account_auth_sha256 };
         Ok(Some((lease, existing.pid)))
     }
 
