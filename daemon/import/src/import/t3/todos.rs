@@ -331,12 +331,16 @@ fn latest_plan(
         )
     };
     let by_run = plan(
-        "SELECT (SELECT max(+plan.plan_id) FROM orchestration_v2_projection_plans AS plan
-             WHERE plan.run_id = owner.run_id AND plan.thread_id = owner.thread_id
-               AND plan.kind = ?2 AND plan.status <> 'superseded') AS newest
-         FROM orchestration_v2_projection_runs AS owner
-         WHERE owner.thread_id = ?1 AND newest IS NOT NULL
-         ORDER BY owner.ordinal DESC LIMIT 1",
+        "SELECT max(+plan.plan_id) FROM orchestration_v2_projection_runs AS owner
+           CROSS JOIN orchestration_v2_projection_plans AS plan
+           ON plan.run_id = owner.run_id AND plan.thread_id = owner.thread_id
+         WHERE owner.thread_id = ?1 AND plan.kind = ?2 AND plan.status <> 'superseded'
+           AND owner.ordinal IS (
+             SELECT max(latest.ordinal) FROM orchestration_v2_projection_runs AS latest
+             WHERE latest.thread_id = ?1 AND EXISTS (
+               SELECT 1 FROM orchestration_v2_projection_plans AS plan
+               WHERE plan.run_id = latest.run_id AND plan.thread_id = latest.thread_id
+                 AND plan.kind = ?2 AND plan.status <> 'superseded'))",
     );
     let without_run = plan(
         "SELECT max(+plan.plan_id) FROM orchestration_v2_projection_plans AS plan

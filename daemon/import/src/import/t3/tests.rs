@@ -91,7 +91,7 @@ pub(super) fn listing(conn: &Connection) -> Listing {
         fork: None,
     };
     let candidates = read_candidates(&main, &schema, &HashMap::new()).unwrap();
-    list(&cx, candidates)
+    list(&cx, candidates).unwrap()
 }
 
 const T3_BASE: &str = "CREATE TABLE projection_threads (thread_id TEXT PRIMARY KEY);

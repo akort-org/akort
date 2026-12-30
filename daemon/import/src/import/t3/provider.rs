@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Provider, model, and native session resolution for T3 Code threads.
 
+#[cfg(test)]
+mod tests;
+
 use serde_json::Value;
 
 use super::reader::{Query, ReadError, Reader};
-use super::schema::Schema;
+use super::schema::{IndexColumn, Schema};
 use super::threads::sql::{id_columns, json_text};
 use crate::error::{Rejection, invalid};
 use crate::import::snapshots::non_empty_str;
@@ -127,11 +130,14 @@ pub(super) fn resolve_provider_info(
     if (info.provider.is_none() || info.model.is_none() || info.native_session_id.is_none())
         && schema.has(SESSIONS, "thread_id")
     {
-        // Beside a lone `max` SQLite takes the other columns from the row that holds it, so nothing is sorted.
-        let newest = if schema.has(SESSIONS, "updated_at") {
-            ", max(updated_at) "
+        let by_time = |index: &Vec<IndexColumn>| matches!(index.as_slice(), [thread, at, ..] if thread.is("thread_id") && at.is("updated_at"));
+        // Beside a lone `max` SQLite takes the other columns from the first row that holds it; NULL sorts below any time.
+        let (newest, order) = if !schema.has(SESSIONS, "updated_at") {
+            ("", "")
+        } else if schema.indexes(SESSIONS).iter().any(by_time) {
+            ("", " ORDER BY updated_at DESC")
         } else {
-            ""
+            (", max(ifnull(updated_at, -9e999)) ", "")
         };
         let payload = schema.text(SESSIONS, "payload_json");
         let [provider, model, session, resume] = names(
@@ -143,7 +149,7 @@ pub(super) fn resolve_provider_info(
                 json_text(&payload, "$.nativeSessionId"),
                 json_text(&payload, "$.resume"),
             ],
-            &format!("{newest}FROM \"{SESSIONS}\" WHERE thread_id = ?1"),
+            &format!("{newest}FROM \"{SESSIONS}\" WHERE thread_id = ?1{order}"),
             thread_id,
         )?;
         info.fill([provider], [model], [session, resume]);

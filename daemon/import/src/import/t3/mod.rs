@@ -92,7 +92,7 @@ pub(super) fn scan(
         let (projects, project_remap) = collapse_t3_projects(raw_projects);
         let candidates = read_candidates(cx.main, cx.schema, &project_remap)?;
         let (listing, loaded) = if selection.ids.is_empty() {
-            (list(cx, candidates), Vec::new())
+            (list(cx, candidates)?, Vec::new())
         } else {
             list_and_load(cx, candidates, &selection)?
         };

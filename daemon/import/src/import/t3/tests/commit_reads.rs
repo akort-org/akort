@@ -217,7 +217,7 @@ fn commit_reads_neither_scan_nor_sort_beyond_the_named_statements() {
             "octet_length(payload_json)",
             "max(+plan.plan_id)",
             "+plan.run_id IS NULL",
-            "max(updated_at)",
+            "max(ifnull(updated_at",
             "WHERE subagent_id = ?1",
             "WHERE provider_thread_id = ?1",
             "'$.lineage.rootThreadId') END = ?1",

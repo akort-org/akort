@@ -62,7 +62,7 @@ fn listed(conn: &Connection) -> Result<Vec<String>, Rejection> {
         schema: &schema,
         fork: None,
     };
-    let listing = list(&cx, read_candidates(&main, &schema, &HashMap::new())?);
+    let listing = list(&cx, read_candidates(&main, &schema, &HashMap::new())?)?;
     Ok(listing.threads.into_iter().map(|t| t.thread_id).collect())
 }
 

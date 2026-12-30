@@ -242,3 +242,26 @@ fn read_bounds_of_hidden_rows_end_at_the_window() {
         }
     }
 }
+
+#[test]
+fn read_bounds_of_the_latest_plan_do_not_walk_older_runs() {
+    let steps = [10, 2_000].map(|count| {
+        let mut conn = umcode_db(&[("t", "1", &lineage("t", None, "", ""))]);
+        conn.execute_batch(&format!(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {count})
+             INSERT INTO orchestration_v2_projection_runs
+               (run_id, thread_id, ordinal, provider, status, requested_at, payload_json)
+             SELECT 'r' || i, 't', i, 'claude', 'completed', '1', '{{}}' FROM n;
+             INSERT INTO orchestration_v2_projection_plans
+               (plan_id, thread_id, run_id, node_id, kind, status, payload_json)
+             VALUES ('p', 't', 'r{count}', 'n', 'proposed_plan', 'active', '{{\"markdown\":\"go\"}}');"
+        ))
+        .unwrap();
+        let (plan, runs) = traced(&mut conn, |conn| {
+            read_proposed_plan(&Reader::new(conn), "t").unwrap()
+        });
+        assert_eq!(plan.turn.unwrap().text, "go");
+        runs.iter().map(|run| run.steps).sum::<i32>()
+    });
+    assert_eq!(steps[0], steps[1]);
+}

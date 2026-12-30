@@ -15,7 +15,7 @@ use self::sql::{V2_THREADS, warn_capped};
 use super::provider::resolve_provider_info;
 use super::reader::{Query, Reader, id_sql, id_too_long_sql, messages_unreadable};
 use super::schema::Schema;
-use super::turns::{MAX_HIDDEN_ROWS, message_order, visible_sql};
+use super::turns::choose_source;
 use crate::error::Rejection;
 use crate::import::snapshots::{
     MAX_DETAIL_BYTES, MAX_IMPORT_THREADS, MAX_TITLE_BYTES, MigrationThread, clip_clean, scrub_title,
@@ -54,60 +54,23 @@ pub(super) fn count_thread_messages(
     schema: &Schema,
     thread_id: &str,
 ) -> Result<u32, Rejection> {
-    // Query `WHERE thread_id = ?1` directly (no CAST) so SQLite uses the thread_id index.
-    for (name, table, stream_col) in [
-        (
-            "message_count_v2",
-            "orchestration_v2_projection_messages",
-            "streaming",
-        ),
-        (
-            "message_count_v1",
-            "projection_thread_messages",
-            "is_streaming",
-        ),
-    ] {
-        if !schema.has(table, "thread_id") {
-            continue;
-        }
-        let from = format!("FROM \"{table}\" WHERE thread_id = ?1");
-        let count = count_rows(reader, name, &from, &[&thread_id]).map_err(messages_unreadable)?;
-        if count.rows == 0 {
-            continue;
-        }
-        // The loader could not tell which messages are the newest, so the preview refuses too.
-        if message_order(schema, table).is_none() {
-            return Err(messages_unreadable(reader.refused(name)));
-        }
-        if schema.has(table, "role") {
-            let sql = format!(
-                "SELECT {} {from} LIMIT {}",
-                visible_sql(schema, table, stream_col),
-                MAX_HIDDEN_ROWS + 1
-            );
-            let (mut hidden, mut visible) = (0, false);
-            reader
-                .content_until(Query { name, sql: &sql }, &[&thread_id], |row| {
-                    visible = row.get(0)?;
-                    hidden += usize::from(!visible);
-                    Ok(!visible)
-                })
-                .map_err(messages_unreadable)?;
-            // With more hidden rows than that, the loader stops too and writes a note.
-            if !visible && hidden <= MAX_HIDDEN_ROWS {
-                continue;
-            }
-            let unsure = usize::from(!visible);
-            let report = reader.report();
-            report.lost("umcode_hidden_messages_window", Some(name), unsure);
-        }
-        return Ok(if count.more {
-            UNCOUNTED
-        } else {
-            count.rows as u32
-        });
-    }
-    Ok(0)
+    let Some(chosen) = choose_source(reader, schema, thread_id, 0)? else {
+        return Ok(0);
+    };
+    let name = chosen.source.count_name;
+    let report = reader.report();
+    report.lost(
+        "umcode_hidden_messages_window",
+        Some(name),
+        usize::from(chosen.unsure),
+    );
+    let count = count_rows(reader, name, &chosen.source.from, &[&thread_id])
+        .map_err(messages_unreadable)?;
+    Ok(if count.more {
+        UNCOUNTED
+    } else {
+        count.rows as u32
+    })
 }
 
 /// A thread that may become a mission of its own; it may still hold nothing to import.

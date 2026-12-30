@@ -2,7 +2,11 @@
 
 use rusqlite::Connection;
 
+mod choice;
+
+use super::order::message_order;
 use super::*;
+use crate::import::snapshots::MAX_RECORD_BYTES;
 use crate::import::t3::tests::logs::logged;
 use crate::import::t3::tests::{lineage, umcode_db};
 
