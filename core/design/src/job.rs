@@ -58,13 +58,15 @@ impl DesignJobs {
             .name(THREAD_NAME.to_owned())
             .stack_size(STACK_BYTES)
             .spawn(move || {
-                let _held = (permit, reservation);
+                let held = (permit, reservation);
                 let _span = span.enter();
                 let result = catch_unwind(AssertUnwindSafe(job))
                     .unwrap_or_else(|payload| Err(panicked(payload.as_ref())));
                 if let Err(DesignHostError::Panicked { message }) = &result {
                     tracing::error!(%message, "design job panicked");
                 }
+                // Released first, so a caller that asks again at once finds the slot and key free.
+                drop(held);
                 if let Err(Err(error)) = sender.send(result) {
                     tracing::warn!(code = error.code(), %error, "design job failed after its caller left");
                 }

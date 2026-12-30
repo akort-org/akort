@@ -231,6 +231,16 @@ async fn a_panic_is_an_error_and_the_next_equal_request_runs() {
 }
 
 #[tokio::test]
+async fn slot_and_key_are_free_as_soon_as_the_answer_arrives() {
+    let jobs = DesignJobs::new(1, DEADLINE);
+    for _ in 0..200 {
+        bounded(jobs.run(key("again"), || Ok(1))).await.unwrap();
+        assert!(jobs.keys.table.lock().holders.is_empty());
+        assert_eq!(jobs.slots.available_permits(), 1);
+    }
+}
+
+#[tokio::test]
 async fn a_job_runs_on_its_own_named_thread_and_its_error_comes_back() {
     let jobs = DesignJobs::new(1, PATIENCE);
     let name = bounded(jobs.run(key("a"), || {
