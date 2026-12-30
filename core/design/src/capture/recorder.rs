@@ -4,6 +4,7 @@ use akort_design::error::{DesignError, DesignResult};
 use akort_design::fs::{DirEntryMeta, FileDigest, FileSection, WorkspaceFs};
 use akort_design::linker::sha256_hex;
 use parking_lot::Mutex;
+use prost::encoding::encoded_len_varint;
 
 use super::witness::{listing_stamp, probe_kind};
 use super::{FileStamp, ProbedKind, SourceWitness};
@@ -29,7 +30,10 @@ struct State {
     files: BTreeMap<String, RecordedFile>,
     probes: BTreeMap<String, ProbedKind>,
     listings: BTreeMap<String, Vec<DirEntryMeta>>,
-    bytes: usize,
+    /// Folder that becomes the root of the bundle.
+    root: String,
+    /// Size of the encoded bundle with the files read so far.
+    encoded: u64,
     entries: usize,
     path_text: usize,
     exceeded: Option<CaptureLimit>,
@@ -82,13 +86,13 @@ impl State {
     ) -> DesignResult<()> {
         self.check_path(path)?;
         self.check(limit, count as u64 + 1, max)?;
-        let text = self.path_text + path.len();
-        self.check(
-            "MAX_CAPTURE_PATH_TEXT_BYTES",
-            text as u64,
-            MAX_PATH_TEXT_BYTES,
-        )?;
-        self.path_text = text;
+        self.charge_text(path.len() as u64)
+    }
+
+    fn charge_text(&mut self, bytes: u64) -> DesignResult<()> {
+        let text = bytes.saturating_add(self.path_text as u64);
+        self.check("MAX_CAPTURE_PATH_TEXT_BYTES", text, MAX_PATH_TEXT_BYTES)?;
+        self.path_text = text as usize;
         Ok(())
     }
 }
@@ -108,6 +112,14 @@ impl<'a> Recorder<'a> {
 
     pub(super) fn check_path(&self, path: &str) -> DesignResult<()> {
         self.state.lock().check_path(path)
+    }
+
+    /// Sets the bundle's root and entry, which the byte limit counts; call it before the first read.
+    pub(super) fn place(&self, root: &str, entry: &str) -> DesignResult<()> {
+        let mut state = self.state.lock();
+        state.encoded = VERSION_FIELD_BYTES + field_len(relative_to(root, entry)?.len() as u64);
+        state.root = root.to_owned();
+        Ok(())
     }
 
     pub(super) fn probe(&self, path: &str) -> DesignResult<ProbedKind> {
@@ -144,19 +156,26 @@ impl<'a> Recorder<'a> {
         if !state.files.contains_key(path) {
             let count = state.files.len();
             state.admit(path, "MAX_CAPTURE_FILES", count, MAX_BUNDLE_FILES)?;
-            let cap = max.min(MAX_BUNDLE_BYTES - state.bytes);
+            let name = relative_to(&state.root, path)?.len() as u64;
+            let encoded = state.encoded;
+            let with_file = |data: u64| encoded.saturating_add(file_field_len(name, data));
+            state.check("MAX_CAPTURE_BYTES", with_file(0), MAX_BUNDLE_BYTES)?;
+            let mut room = MAX_BUNDLE_BYTES as u64 - with_file(0);
+            while with_file(room) > MAX_BUNDLE_BYTES as u64 {
+                room -= 1;
+            }
+            let cap = max.min(room as usize);
             let data = match self.fs.read_bytes(path, cap) {
                 Err(DesignError::LimitExceeded { actual, .. }) => {
                     if cap < max {
-                        let actual = actual.saturating_add(state.bytes as u64);
-                        state.check("MAX_CAPTURE_BYTES", actual, MAX_BUNDLE_BYTES)?;
+                        state.check("MAX_CAPTURE_BYTES", with_file(actual), MAX_BUNDLE_BYTES)?;
                     }
                     let max = max as u64;
                     return Err(DesignError::LimitExceeded { limit, actual, max });
                 }
                 read => read?,
             };
-            state.bytes += data.len();
+            state.encoded = with_file(data.len() as u64);
             let stamp = FileStamp {
                 len: data.len() as u64,
                 sha256: sha256_hex(&data),
@@ -181,15 +200,26 @@ impl<'a> Recorder<'a> {
         if !state.listings.contains_key(folder) {
             let count = state.listings.len();
             state.admit(folder, "MAX_CAPTURE_FOLDERS", count, MAX_FOLDERS)?;
-            let cap = max.min(MAX_ENTRIES - state.entries);
+            // Each entry adds at least the folder, a slash and one byte to the path text.
+            let least_text = folder.len() + 2;
+            let cap = max
+                .min(MAX_ENTRIES - state.entries)
+                .min((MAX_PATH_TEXT_BYTES - state.path_text) / least_text);
             let entries = match self.fs.list_dir_with_limit(folder, cap) {
                 Err(DesignError::LimitExceeded { actual, .. }) if cap < max => {
-                    let actual = actual.saturating_add(state.entries as u64);
-                    state.check("MAX_CAPTURE_ENTRIES", actual, MAX_ENTRIES)?;
+                    let entries = actual.saturating_add(state.entries as u64);
+                    state.check("MAX_CAPTURE_ENTRIES", entries, MAX_ENTRIES)?;
+                    let text = actual.saturating_mul(least_text as u64);
+                    state.charge_text(text)?;
                     return Err(too_many_entries(actual, max));
                 }
                 listed => listed?,
             };
+            let text = entries
+                .iter()
+                .map(|entry| entry.rel_path.len() as u64)
+                .sum();
+            state.charge_text(text)?;
             state.entries += entries.len();
             state.listings.insert(folder.to_owned(), entries);
         }
@@ -217,6 +247,19 @@ impl<'a> Recorder<'a> {
         }
         (files, witness)
     }
+}
+
+const VERSION_FIELD_BYTES: u64 = 2;
+
+/// Encoded size of a length-delimited field with a one-byte key, as all fields of a bundle have.
+fn field_len(bytes: u64) -> u64 {
+    bytes.saturating_add(1 + encoded_len_varint(bytes) as u64)
+}
+
+/// What one file adds to the encoded bundle; an empty content is left out of the encoding.
+fn file_field_len(name: u64, data: u64) -> u64 {
+    let content = if data == 0 { 0 } else { field_len(data) };
+    field_len(field_len(name).saturating_add(content))
 }
 
 fn too_many_entries(actual: u64, max: usize) -> DesignError {

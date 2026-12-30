@@ -6,8 +6,9 @@ use akort_design::linker::sha256_hex;
 use parking_lot::Mutex;
 
 use super::*;
-use crate::bundle::{MAX_BUNDLE_BYTES, MAX_BUNDLE_FILES};
-use crate::error::CaptureLimit;
+
+mod companions;
+mod limits;
 
 pub(super) const PAGE: &str = "design/pages/home.akd";
 
@@ -195,13 +196,6 @@ fn paths(captured: &CapturedDesign) -> Vec<&str> {
     captured.bundle.files().keys().map(String::as_str).collect()
 }
 
-fn limit_of(fs: &MemFs, entry: &str) -> CaptureLimit {
-    match alone(fs, entry) {
-        Err(DesignHostError::Capture(limit)) => limit,
-        other => panic!("{other:?}"),
-    }
-}
-
 fn numbered(count: usize, name: impl Fn(usize) -> String) -> Vec<String> {
     (0..count).map(name).collect()
 }
@@ -319,60 +313,6 @@ fn a_fig_on_its_own_is_one_file_without_probes() {
 }
 
 #[test]
-fn companions_share_the_project_root_of_the_entry() {
-    let fs = project();
-    fs.write("design/old.fig", b"fig");
-    fs.write("design/shot.png", b"png");
-    for compare in ["design/old.fig", "design/shot.png", PAGE] {
-        let with = Companions {
-            theme: Some("design/themes/dark.akd"),
-            compare: Some(compare),
-        };
-        let captured = capture(&fs, PAGE, with).unwrap();
-        assert_eq!(captured.theme.as_deref(), Some("themes/dark.akd"));
-        assert_eq!(captured.compare.as_deref(), compare.strip_prefix("design/"));
-        for path in [&captured.theme, &captured.compare].into_iter().flatten() {
-            assert!(captured.bundle.files().contains_key(path), "{path}");
-        }
-        let twin = "design/themes/dark.akdesign";
-        assert_eq!(captured.witness.probes[twin], ProbedKind::Absent);
-        captured.witness.verify(&fs).unwrap();
-    }
-}
-
-#[test]
-fn a_companion_of_another_project_is_refused_with_both_roots() {
-    let fs = project();
-    fs.write("loose.akd", b"");
-    fs.write("design/themes/near/akdesign.toml", b"");
-    fs.write("design/themes/near/dark.akd", b"");
-    for (path, root) in [
-        ("other/pages/home.akd", "\"other\""),
-        ("loose.akd", "\".\""),
-        ("design/themes/near/dark.akd", "\"design/themes/near\""),
-    ] {
-        for with in [theme(path), compare(path)] {
-            let error = capture(&fs, PAGE, with).unwrap_err();
-            assert_eq!(error.code(), "INVALID_PARAMS");
-            let text = error.to_string();
-            assert!(text.contains(root) && text.contains("\"design\""), "{text}");
-        }
-    }
-}
-
-#[test]
-fn a_theme_with_a_twin_is_refused() {
-    let fs = project();
-    fs.write("design/themes/dark.akdesign", b"");
-    let with = theme("design/themes/dark.akd");
-    let error = capture(&fs, PAGE, with).unwrap_err();
-    assert_eq!(error.code(), "VALIDATION_ERROR");
-    assert!(error.to_string().contains("name the same source"));
-    fs.remove("design/themes/dark.akd");
-    assert_eq!(capture(&fs, PAGE, with).unwrap_err().code(), "NOT_FOUND");
-}
-
-#[test]
 fn bad_paths_are_refused_before_the_workspace_is_touched() {
     for (path, code) in [
         ("../a.akd", "PATH_OUTSIDE_ROOT"),
@@ -392,67 +332,6 @@ fn bad_paths_are_refused_before_the_workspace_is_touched() {
             assert_eq!(*fs.operations.lock(), 0, "{path:?}");
         }
     }
-}
-
-#[test]
-fn each_capture_limit_fails_by_name() {
-    let missing = |images: &[String]| limit_of(&gallery(images, &[]), "a.akd").limit;
-    let probes = numbered(recorder::MAX_PROBES, |i| format!("assets/{i}"));
-    assert_eq!(missing(&probes), "MAX_CAPTURE_PROBES");
-    let text = numbered(1_500, |i| format!("assets/{i:0200}"));
-    assert_eq!(missing(&text), "MAX_CAPTURE_PATH_TEXT_BYTES");
-    let long = format!("assets/{}", "a".repeat(1_024));
-    assert_eq!(missing(&[long]), "MAX_CAPTURE_PATH_BYTES");
-    let deep = format!("assets{}", "/a".repeat(recorder::MAX_PATH_SEGMENTS));
-    assert_eq!(missing(&[deep]), "MAX_CAPTURE_PATH_SEGMENTS");
-
-    let image = ["assets/none".to_owned()];
-    let folders = numbered(recorder::MAX_FOLDERS, |i| format!("assets/{i}/x"));
-    let limit = limit_of(&gallery(&image, &folders), "a.akd");
-    assert_eq!(limit.limit, "MAX_CAPTURE_FOLDERS");
-    assert_eq!((limit.actual, limit.max), (65, 64));
-
-    let entries = numbered(20 * 250, |i| format!("assets/{}/{i}", i % 20));
-    let limit = limit_of(&gallery(&image, &entries), "a.akd");
-    assert_eq!(limit.limit, "MAX_CAPTURE_ENTRIES");
-    assert_eq!((limit.actual, limit.max), (4_097, 4_096));
-
-    let big = numbered(2, |i| format!("assets/{i}.png"));
-    let fs = gallery(&big, &[]);
-    for path in &big {
-        fs.write(path, &vec![0; 9 * 1024 * 1024]);
-    }
-    let CaptureLimit { limit, max, .. } = limit_of(&fs, "a.akd");
-    assert_eq!((limit, max), ("MAX_CAPTURE_BYTES", MAX_BUNDLE_BYTES as u64));
-}
-
-#[test]
-fn the_file_limit_counts_the_entry_and_its_comparison_together() {
-    let images = numbered(300, |i| format!("assets/{}/{i}.png", i % 2));
-    let fs = gallery(&images[..150], &images);
-    fs.write("b.akd", page(images[150..].iter().cloned()).as_bytes());
-    let error = capture(&fs, "a.akd", compare("b.akd")).unwrap_err();
-    let limit = CaptureLimit {
-        limit: "MAX_CAPTURE_FILES",
-        actual: MAX_BUNDLE_FILES as u64 + 1,
-        max: MAX_BUNDLE_FILES as u64,
-    };
-    assert_eq!(error, limit.into());
-    let reads = fs
-        .log
-        .lock()
-        .iter()
-        .filter(|line| line.starts_with("read "))
-        .count();
-    assert_eq!(reads, MAX_BUNDLE_FILES);
-}
-
-#[test]
-fn a_huge_asset_folder_stops_at_the_limit() {
-    let present = numbered(20_000, |i| format!("assets/{i}.png"));
-    let fs = gallery(&["none".to_owned()], &present);
-    assert_eq!(alone(&fs, "a.akd").unwrap_err().code(), "LIMIT_EXCEEDED");
-    assert!(*fs.operations.lock() < 300);
 }
 
 #[test]
@@ -497,4 +376,36 @@ fn verify_hashes_last_and_stays_within_its_announced_operations() {
     let error = witness.verify(&fs).unwrap_err();
     assert_eq!(error.path, "design/assets");
     assert!(*fs.operations.lock() <= witness.max_operations());
+}
+
+#[test]
+fn a_thumbnail_that_only_the_envelope_names_is_part_of_the_design() {
+    let [image, thumbnail, unused] = ["a", "b", "c"].map(|hex| hex.repeat(64));
+    let asset = |hash: &str| format!("design/assets/{hash}.png");
+    let envelope = format!(r#"{{"image_thumbnails":{{"{image}":"{thumbnail}"}}}}"#);
+    let sidecar = "design/preservation/fig-envelope.json";
+    let fs = project();
+    fs.write(PAGE, page([format!("assets/{image}.png")]).as_bytes());
+    fs.write(sidecar, envelope.as_bytes());
+    let absent = alone(&fs, PAGE).unwrap().witness;
+    fs.write(&asset(&thumbnail), b"pixels");
+    assert_eq!(absent.verify(&fs).unwrap_err().path, "design/assets");
+    fs.write(&asset(&image), b"pixels");
+    fs.write(&asset(&unused), b"pixels");
+
+    let captured = alone(&fs, PAGE).unwrap();
+    let recorded: Vec<_> = captured.witness.files.keys().cloned().collect();
+    let used = [
+        "design/akdesign.toml",
+        &asset(&image),
+        &asset(&thumbnail),
+        PAGE,
+        sidecar,
+    ];
+    assert_eq!(recorded, used);
+    assert_eq!(captured.bundle.files().len(), used.len());
+    captured.witness.verify(&fs).unwrap();
+    fs.write(&asset(&thumbnail), b"PIXELS");
+    let error = captured.witness.verify(&fs).unwrap_err();
+    assert_eq!(error.path, asset(&thumbnail));
 }

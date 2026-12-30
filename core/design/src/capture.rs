@@ -1,9 +1,13 @@
 use std::collections::BTreeMap;
 
+use akort_design::assets::{collect_referenced_asset_hashes, find_orphan_assets};
 use akort_design::error::DesignResult;
 use akort_design::fs::WorkspaceFs;
+use akort_design::ir::AkDesignDocument;
 use akort_design::limits::RequestMemoryBudget;
-use akort_design::linker::{MANIFEST_FILE, load_project_graph_with_limits, parse_manifest_toml};
+use akort_design::linker::{
+    MANIFEST_FILE, link_project_with_limits, load_project_graph_with_limits, parse_manifest_toml,
+};
 use akort_design::source_path::{is_source_path, twin_path};
 use akort_design::{AkDesignParser, DesignError, DesignLimits, ParseMode};
 use akort_proto::design_path_stem;
@@ -125,8 +129,10 @@ fn record(
         recorder.check_path(path)?;
     }
     if with.theme.is_none() && with.compare.is_none() && !is_source_path(entry) {
+        let root = parent(entry);
+        recorder.place(root, entry)?;
         recorder.read(entry, "read_bytes", usize::MAX)?;
-        return Ok(parent(entry).to_owned());
+        return Ok(root.to_owned());
     }
 
     let (root, has_manifest) = project_root(recorder, entry)?;
@@ -142,6 +148,7 @@ fn record(
         }
     }
 
+    recorder.place(root, entry)?;
     let project = ProjectFs { recorder, root };
     let max_manifest_bytes = engine_config().limits.max_source_bytes;
     let manifest = has_manifest
@@ -162,18 +169,41 @@ fn record(
 }
 
 fn record_design(project: &ProjectFs<'_>, path: &str, limits: &DesignLimits) -> DesignResult<()> {
+    if path.ends_with(".fig") {
+        let max = limits.max_fig_container_bytes.unwrap_or(u64::MAX);
+        let max = usize::try_from(max).unwrap_or(usize::MAX);
+        return project.recorder.read(path, "MAX_FIG_CONTAINER_BYTES", max);
+    }
     if !is_source_path(path) {
         return project.recorder.read(path, "read_bytes", usize::MAX);
     }
-    load_project_graph_with_limits(
+    let budget = RequestMemoryBudget::new(limits.max_peak_request_bytes);
+    let graph = load_project_graph_with_limits(
         project,
         &AkDesignParser::new(),
         &relative_to(project.root, path)?,
         ParseMode::LosslessImport,
-        Some(&RequestMemoryBudget::new(limits.max_peak_request_bytes)),
+        Some(&budget),
         limits,
         None,
     )?;
+    let linked = link_project_with_limits(graph, limits)?;
+    record_stored_assets(project, &linked.document)
+}
+
+/// Reads what the engine's asset store loads for `document`; the graph does not know the thumbnails.
+fn record_stored_assets(project: &ProjectFs<'_>, document: &AkDesignDocument) -> DesignResult<()> {
+    if collect_referenced_asset_hashes(document).is_empty() || !project.exists("assets")? {
+        return Ok(());
+    }
+    // The store loads each file that is no orphan here: both use one name parser and one set of hashes.
+    let orphans = find_orphan_assets(project, document)?;
+    for entry in project.list_dir("assets")? {
+        if !entry.is_dir && orphans.binary_search(&entry.rel_path).is_err() {
+            let path = project.workspace_path(&entry.rel_path);
+            project.recorder.read(&path, "read_bytes", usize::MAX)?;
+        }
+    }
     Ok(())
 }
 
