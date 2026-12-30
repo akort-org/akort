@@ -3,6 +3,7 @@
 mod actions;
 mod handoff_receipts;
 mod handoff_undo;
+mod history_import;
 mod interests;
 mod keys;
 mod pins;

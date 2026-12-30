@@ -4,7 +4,7 @@ use akort_client::{Command, PendingCommand, PendingPhase};
 use gpui::{App, Context, WeakEntity};
 
 use crate::v1;
-use akort_ui_session::session::{DesktopSession, OnboardingBatchPhase, PreviewEnd};
+use akort_ui_session::session::{DesktopSession, PreviewEnd};
 
 use super::model::{ImportSourceKind, build_import_source_ref};
 use super::scan::{
@@ -21,7 +21,8 @@ mod manual;
 mod run;
 
 pub(super) use manual::{
-    manual_preview_refusal, preview_manually, read_items_manually, restage_refusal,
+    manual_preview_refusal, non_busy_restage_refusal, preview_manually, read_items_manually,
+    restage_refusal,
 };
 pub use run::{DiscoveryProgress, DiscoverySource, DiscoveryStatus};
 
@@ -72,7 +73,7 @@ pub(crate) fn drive_discovery(session: &DesktopSession, cx: &mut Context<Desktop
 
 /// Runs discovery again: rescans, rereads every manifest's items and retries failed sources.
 pub(super) fn restart_discovery(session: &mut DesktopSession, cx: &mut Context<DesktopSession>) {
-    if session.onboarding_workspaces_batch.phase == OnboardingBatchPhase::Running {
+    if session.is_workspace_import_busy() {
         tracing::warn!("ignored a workspace rescan while an import runs");
         return;
     }

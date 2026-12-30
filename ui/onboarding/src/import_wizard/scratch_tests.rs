@@ -1,0 +1,179 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use akort_host_fs::discovery::normalize_workspace_key;
+
+use super::detect::DetectedLocalRepo;
+use super::workspace_data::{discover_workspaces_from_parts_with_aliases, try_add_folder_path};
+use crate::v1;
+
+static SEQ: AtomicU64 = AtomicU64::new(0);
+const NOW_MS: i64 = 1_800_000_000_000;
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        let p = std::env::temp_dir().join(format!(
+            "akort-onboarding-scratch-{tag}-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&p);
+        fs::create_dir_all(&p).unwrap();
+        Self(p)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn canon_str(path: &Path) -> String {
+    let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    normalize_workspace_key(&resolved.to_string_lossy())
+        .unwrap_or_else(|| resolved.to_string_lossy().into_owned())
+}
+
+fn make_manifest(id: &str, source_kind: &str) -> v1::ImportManifest {
+    v1::ImportManifest {
+        r#ref: Some(v1::Ref {
+            kind: "imports".to_owned(),
+            id: id.to_owned(),
+            revision: 1,
+            environment_id: "env-local".to_owned(),
+        }),
+        source_ref: Some(v1::Ref {
+            kind: source_kind.to_owned(),
+            id: format!("/src/{id}"),
+            revision: 1,
+            environment_id: "env-local".to_owned(),
+        }),
+        status: Some(v1::ImportStatus::Previewed as i32),
+        ..Default::default()
+    }
+}
+
+fn make_item(manifest_id: &str, id: &str, item_kind: &str, workspace_root: &str) -> v1::ImportItem {
+    v1::ImportItem {
+        r#ref: Some(v1::Ref {
+            kind: "import_items".to_owned(),
+            id: id.to_owned(),
+            revision: 1,
+            environment_id: "env-local".to_owned(),
+        }),
+        manifest_id: manifest_id.to_owned(),
+        source_path: format!("/src/{id}"),
+        disposition: Some(v1::ImportItemDisposition::New as i32),
+        item_kind: Some(item_kind.to_owned()),
+        workspace_root: Some(workspace_root.to_owned()),
+        updated_at: Some(akort_proto::utc_to_timestamp(
+            chrono::DateTime::from_timestamp_millis(NOW_MS).unwrap(),
+        )),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn onboarding_discovery_hides_scratch_manifest_local_and_manual_while_keeping_real_repo() {
+    let tmp = TempDir::new("discover");
+    let home = tmp.0.join("home");
+    let real_repo = home.join("projects/akort");
+    let plain_scratch = home.join(".t3/scratch/2026-12-28-plain");
+    let git_scratch = home.join(".t3/scratch/2026-12-28-git");
+    let claude_pad = tmp
+        .0
+        .join("tmp/claude-1000/-home-dev-proj/sess-1/scratchpad");
+    fs::create_dir_all(real_repo.join(".git")).unwrap();
+    fs::create_dir_all(&plain_scratch).unwrap();
+    fs::create_dir_all(git_scratch.join(".git")).unwrap();
+    fs::create_dir_all(&claude_pad).unwrap();
+
+    let (real_c, plain_c, git_c, claude_c) = (
+        canon_str(&real_repo),
+        canon_str(&plain_scratch),
+        canon_str(&git_scratch),
+        canon_str(&claude_pad),
+    );
+
+    let manifest = make_manifest("m-old-daemon", "t3_code");
+    let items = [
+        make_item("m-old-daemon", "p-real", "project", &real_c),
+        make_item("m-old-daemon", "p-plain", "project", &plain_c),
+        make_item("m-old-daemon", "p-git", "project", &git_c),
+        make_item("m-old-daemon", "t-claude", "thread", &claude_c),
+    ];
+    let local_repos = vec![
+        DetectedLocalRepo {
+            canonical_path: git_c.clone(),
+            display_name: "2026-12-28-git".to_owned(),
+            modified_at_ms: Some(NOW_MS),
+        },
+        DetectedLocalRepo {
+            canonical_path: real_c.clone(),
+            display_name: "akort".to_owned(),
+            modified_at_ms: Some(NOW_MS),
+        },
+    ];
+    let manual_folders = vec![plain_c.clone(), git_c.clone(), claude_c.clone()];
+    let aliases = vec![(
+        plain_c.clone(),
+        format!("{}/projects/aliased", canon_str(&home)),
+    )];
+
+    let cards = discover_workspaces_from_parts_with_aliases(
+        &[&manifest],
+        |_| items.iter().collect(),
+        &local_repos,
+        &manual_folders,
+        &aliases,
+        NOW_MS,
+    );
+    let paths: Vec<&str> = cards.iter().map(|c| c.canonical_path.as_str()).collect();
+    assert_eq!(paths, vec![real_c.as_str()]);
+}
+
+#[gpui::test]
+fn try_add_folder_path_rejects_agent_scratch_with_clear_error(cx: &mut gpui::TestAppContext) {
+    let tmp = TempDir::new("manual-reject");
+    let home = tmp.0.join("home");
+    let plain_scratch = home.join(".t3/scratch/2026-12-28-plain");
+    let git_scratch = home.join(".t3/scratch/2026-12-28-git");
+    let claude_pad = tmp
+        .0
+        .join("tmp/claude-1000/-home-dev-proj/sess-1/scratchpad");
+    fs::create_dir_all(&plain_scratch).unwrap();
+    fs::create_dir_all(git_scratch.join(".git")).unwrap();
+    fs::create_dir_all(&claude_pad).unwrap();
+
+    let session = akort_ui_session::test_support::test_session(cx, false);
+    for path in [
+        canon_str(&plain_scratch),
+        canon_str(&git_scratch),
+        canon_str(&claude_pad),
+    ] {
+        let res = session.update(cx, |s, cx| {
+            (try_add_folder_path(s, &path, cx), s.last_error.clone())
+        });
+        assert_eq!(
+            res,
+            (
+                false,
+                Some("That folder is an agent scratch directory, not a workspace.".to_owned())
+            ),
+            "expected scratch rejection for {path}"
+        );
+        cx.update(|cx| {
+            let st = super::state::ui_state(cx);
+            assert!(
+                !st.manual_folders.contains(&path) && !st.selected_paths.contains(&path),
+                "kept scratch path {path}"
+            );
+        });
+    }
+}

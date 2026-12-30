@@ -13,14 +13,16 @@ mod workspace_grid;
 mod workspace_ops;
 
 #[cfg(test)]
+mod scratch_tests;
+#[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod worktree_tests;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, Context, Div, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, div, px,
+    AnyElement, ClickEvent, Context, Div, FontWeight, InteractiveElement, IntoElement,
+    ParentElement, SharedString, StatefulInteractiveElement, Styled, div, px,
 };
 
 use akort_ui_kit::components;
@@ -50,7 +52,8 @@ pub use workspace_data::{
 };
 pub use workspace_grid::render_workspace_picker;
 pub use workspace_ops::{
-    build_workspace_import_ops, trigger_workspace_import, trigger_workspace_import_with_advance,
+    build_workspace_import_plan, history_failure_messages, history_import_status_copy,
+    opening_workspaces_copy, trigger_workspace_import, trigger_workspace_import_with_advance,
 };
 
 pub(super) const BG_SIDEBAR: Token = Token(0x0D0E12);
@@ -213,44 +216,96 @@ pub fn render_import_wizard(
         );
 
     let batch = &session.onboarding_workspaces_batch;
-    let error_banner: Option<AnyElement> = if batch.phase == OnboardingBatchPhase::Failed {
-        let msg = if batch.errors.is_empty() {
-            "Workspace import failed.".to_owned()
+    let history_failures = history_failure_messages(&session.history_import);
+    let history_failed_ids: Vec<String> =
+        history_failures.iter().map(|(id, _)| id.clone()).collect();
+    let mut error_parts = Vec::new();
+    if batch.phase == OnboardingBatchPhase::Failed {
+        if batch.errors.is_empty() {
+            error_parts.push("Workspace open failed.".to_owned());
         } else {
-            batch.errors.join(" · ")
-        };
-        Some(action_banner(msg, false, bump).into_any_element())
+            error_parts.extend(batch.errors.iter().cloned());
+        }
+    }
+    error_parts.extend(history_failures.into_iter().map(|(_, msg)| msg));
+    let error_msg = if !error_parts.is_empty() {
+        Some(error_parts.join(" · "))
     } else {
-        session
-            .last_error
-            .as_ref()
-            .map(|msg| action_banner(msg.clone(), false, bump).into_any_element())
+        session.last_error.clone()
     };
-    let status_banner: Option<AnyElement> = match batch.phase {
-        OnboardingBatchPhase::Running => Some(
+    let error_banner: Option<AnyElement> = error_msg.map(|msg| {
+        let selector = format!("import-wizard-errors:{msg}");
+        action_banner(msg, false, bump)
+            .debug_selector(move || selector)
+            .when(!history_failed_ids.is_empty(), |el| {
+                let retry_ids = history_failed_ids.clone();
+                el.child(
+                    div()
+                        .id("import-wizard-history-retry")
+                        .debug_selector(|| "import-wizard-history-retry".to_owned())
+                        .flex_none()
+                        .px(px(6.0))
+                        .rounded(px(4.0))
+                        .hover(|s| s.bg(BG_TONAL))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                            for id in &retry_ids {
+                                s.retry_history_import(id, cx);
+                            }
+                        }))
+                        .child(
+                            components::text(theme::size::CHROME_SMALL + bump, TEXT_INK, "Retry")
+                                .font_weight(FontWeight::MEDIUM),
+                        ),
+                )
+            })
+            .into_any_element()
+    });
+    let status_banner: Option<AnyElement> = if batch.phase == OnboardingBatchPhase::Running {
+        Some(
             notice_banner(
-                format!(
-                    "Importing workspaces ({}/{})…",
-                    batch.completed, batch.total
-                ),
+                opening_workspaces_copy(batch.completed, batch.total),
                 false,
                 bump,
             )
             .into_any_element(),
-        ),
-        OnboardingBatchPhase::Succeeded if batch.succeeded > 0 => Some(
-            action_banner(
-                format!(
-                    "Imported {} workspace operation{} cleanly.",
-                    batch.succeeded,
-                    if batch.succeeded == 1 { "" } else { "s" }
-                ),
-                true,
-                bump,
-            )
-            .into_any_element(),
-        ),
-        _ => None,
+        )
+    } else if let Some(history_status) = history_import_status_copy(&session.history_import) {
+        let selector = format!("import-wizard-history-status:{history_status}");
+        Some(
+            notice_banner(history_status, false, bump)
+                .debug_selector(move || selector)
+                .into_any_element(),
+        )
+    } else {
+        let opened = if batch.phase == OnboardingBatchPhase::Succeeded {
+            batch.succeeded
+        } else {
+            0
+        };
+        let history_summary = session.history_import.summary();
+        let history_ok = if history_summary.failed == 0 {
+            history_summary.succeeded
+        } else {
+            0
+        };
+        let msg = match (opened, history_ok) {
+            (o, h) if o > 0 && h > 0 => Some(format!(
+                "Opened {o} workspace{} and imported {h} history source{}.",
+                if o == 1 { "" } else { "s" },
+                if h == 1 { "" } else { "s" }
+            )),
+            (o, _) if o > 0 => Some(format!(
+                "Opened {o} workspace{}.",
+                if o == 1 { "" } else { "s" }
+            )),
+            (_, h) if h > 0 => Some(format!(
+                "Imported {h} history source{}.",
+                if h == 1 { "" } else { "s" }
+            )),
+            _ => None,
+        };
+        msg.map(|text| action_banner(text, true, bump).into_any_element())
     };
 
     div()

@@ -456,7 +456,15 @@ pub(super) async fn execute_workspace_import_op(
         WorkspaceImportOp::ImportLocalRepo {
             label,
             canonical_path,
+            has_history: _,
         } => {
+            match std::fs::metadata(&canonical_path) {
+                Ok(meta) if meta.is_dir() => {}
+                Ok(_) => return Err(format!("{label}: {canonical_path} is not a folder")),
+                Err(error) => {
+                    return Err(format!("{label}: {canonical_path} cannot be read: {error}"));
+                }
+            }
             let source_kind = if std::path::Path::new(&canonical_path).join(".git").exists() {
                 "repo"
             } else {

@@ -10,9 +10,10 @@ use akort_client::{AkortStore, ShadowControls, StoreSnapshot};
 use gpui::{App, Context};
 
 use super::{
-    AccountsBatch, COORDINATOR_TRANSCRIPT, DesktopSession, DetailsSubView, OnboardingBatchState,
-    PanelTab, PlanSubView, PrSubTab, SchedulesUi, SessionEvent, SettingsPage, WindowSlot, chat_ux,
-    default_workflow_stages, interests::COORDINATOR_QUEUE, pr_guides,
+    AccountsBatch, COORDINATOR_TRANSCRIPT, DesktopSession, DetailsSubView, HistoryImportState,
+    OnboardingBatchState, PanelTab, PlanSubView, PrSubTab, SchedulesUi, SessionEvent, SettingsPage,
+    WindowSlot, chat_ux, default_workflow_stages, history_import::HistoryRunner,
+    interests::COORDINATOR_QUEUE, pr_guides,
 };
 use crate::v1;
 
@@ -98,6 +99,8 @@ impl DesktopSession {
             onboarding_accounts_batch: AccountsBatch::default(),
             onboarding_capture: None,
             onboarding_workspaces_batch: OnboardingBatchState::default(),
+            history_import: HistoryImportState::default(),
+            history_runner: HistoryRunner::default(),
             onboarding_accounts_batch_seq: 0,
             named_sign_ins: Vec::new(),
             renewals: Vec::new(),

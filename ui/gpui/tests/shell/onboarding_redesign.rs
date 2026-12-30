@@ -11,7 +11,7 @@ use akort_gpui::RootView;
 use akort_gpui::session::{
     AccountCopyRequest, AccountCopyState, DesktopSession, ManagementView::Onboarding as Onb,
     OnboardingBatchPhase as Phase, OnboardingStep as Step, WorkspaceImportOp as Op,
-    bootstrap_store,
+    WorkspaceImportPlan, bootstrap_store,
 };
 use akort_gpui::views::import_wizard::*;
 use akort_gpui::views::onboarding::*;
@@ -250,11 +250,12 @@ fn step_02_restage_guard_dir_import_and_batch_advance(cx: &mut TestAppContext) {
         }
         (all, solo)
     });
-    let ops =
-        |vcx: &mut VisualTestContext| sess.update(vcx, |s, cx| build_workspace_import_ops(s, cx).0);
+    let plan = |vcx: &mut VisualTestContext| {
+        sess.update(vcx, |s, cx| build_workspace_import_plan(s, cx).0)
+    };
     vcx.update(|_, cx| set_selected_workspace_paths(t3_paths, cx));
     assert!(
-        ops(&mut vcx).iter().any(
+        plan(&mut vcx).history.iter().any(
             |o| matches!(o, Op::CommitStaged { manifest_ref: r, .. } if r.id == "imp-shadow-t3")
         )
     );
@@ -265,48 +266,56 @@ fn step_02_restage_guard_dir_import_and_batch_advance(cx: &mut TestAppContext) {
     sess.update(&mut vcx, |s, cx| {
         assert!(add_manual_folder_path(s, "/tmp/akort-manual-repo", cx))
     });
-    let sub = ops(&mut vcx);
-    assert!(sub.iter().any(|o| matches!(o, Op::RestageAndCommit { manifest_ref: r, selected_source_paths: p, .. } if r.id == "imp-shadow-t3" && !p.is_empty())));
+    let sub = plan(&mut vcx);
+    assert!(sub.history.iter().any(|o| matches!(o, Op::RestageAndCommit { manifest_ref: r, selected_source_paths: p, .. } if r.id == "imp-shadow-t3" && !p.is_empty())));
     assert!(
-        sub.iter()
+        sub.history
+            .iter()
             .any(|o| matches!(o, Op::CancelUnselectedManifest { .. }))
     );
+    assert!(sub.open.iter().any(|o| matches!(
+        o,
+        Op::ImportLocalRepo { canonical_path, has_history: false, .. }
+        if canonical_path == "/tmp/akort-manual-repo"
+    )));
     vcx.update(|_, cx| set_selected_workspace_paths(["/tmp/akort-manual-repo".to_owned()], cx));
-    assert!(!ops(&mut vcx).iter().any(|o| matches!(o, Op::CancelUnselectedManifest { manifest_ref: r, .. } if r.id == "imp-shadow-t3")));
+    assert!(!plan(&mut vcx).history.iter().any(|o| matches!(o, Op::CancelUnselectedManifest { manifest_ref: r, .. } if r.id == "imp-shadow-t3")));
 
-    let run_ws = |vcx: &mut VisualTestContext, op: Op, want: Phase| {
-        sess.update(vcx, |s, cx| {
-            s.run_workspace_import_batch(vec![op], Some(Step::Launch), cx)
-        });
-        pump_until(&rt, vcx, |v| {
-            sess.read_with(v, |s, _| s.onboarding_workspaces_batch.phase == want)
-        });
-    };
     let kept = serde_json::json!({"source_path":"/src/other#t1","turns":[{"assistant":false,"text":"hi"}]}).to_string();
     seed_src(&rt, &sh, &t3_src.kind, &t3_src.id, "fp-shrunk", vec![kept]);
     let staged_ref = store.snapshot().import_manifests["imp-shadow-t3"]
         .r#ref
         .clone()
         .unwrap();
-    run_ws(
-        &mut vcx,
-        Op::RestageAndCommit {
-            label: "T3 Code".into(),
-            manifest_ref: staged_ref,
-            source_ref: t3_src,
-            selected_source_paths: vec!["/src/other#t1".into(), "/src/dropped#t2".into()],
-            policy: v1::DuplicatePolicy::Skip,
-        },
-        Phase::Failed,
-    );
+    sess.update(&mut vcx, |s, cx| {
+        s.run_workspace_import_plan(
+            WorkspaceImportPlan {
+                open: Vec::new(),
+                history: vec![Op::RestageAndCommit {
+                    label: "T3 Code".into(),
+                    manifest_ref: staged_ref,
+                    source_ref: t3_src,
+                    selected_source_paths: vec!["/src/other#t1".into(), "/src/dropped#t2".into()],
+                    policy: v1::DuplicatePolicy::Skip,
+                }],
+            },
+            None,
+            cx,
+        )
+    });
+    pump_until(&rt, &mut vcx, |v| {
+        sess.read_with(v, |s, _| {
+            !s.history_import.is_active()
+                && s.history_import.failures().into_iter().next().is_some()
+        })
+    });
     sess.read_with(&vcx, |s, _| {
         assert_eq!(s.active_management, Some(Onb(Step::Project)));
-        assert!(
-            s.onboarding_workspaces_batch
-                .errors
-                .iter()
-                .any(|e| e.contains("original staged import was preserved"))
-        );
+        assert!(s.history_import.failures().into_iter().any(|f| {
+            f.error
+                .as_deref()
+                .is_some_and(|e| e.contains("original staged import was preserved"))
+        }));
     });
     assert_eq!(
         store.snapshot().import_manifests["imp-shadow-t3"].status,
@@ -317,14 +326,25 @@ fn step_02_restage_guard_dir_import_and_batch_advance(cx: &mut TestAppContext) {
     fs::create_dir_all(&plain_dir).unwrap();
     let plain = plain_dir.to_string_lossy().into_owned();
     seed_src(&rt, &sh, "dir", &plain, "fp-plain", Vec::new());
-    run_ws(
-        &mut vcx,
-        Op::ImportLocalRepo {
-            label: "plain".into(),
-            canonical_path: plain.clone(),
-        },
-        Phase::Succeeded,
-    );
+    sess.update(&mut vcx, |s, cx| {
+        s.run_workspace_import_plan(
+            WorkspaceImportPlan {
+                open: vec![Op::ImportLocalRepo {
+                    label: "plain".into(),
+                    canonical_path: plain.clone(),
+                    has_history: false,
+                }],
+                history: Vec::new(),
+            },
+            Some(Step::Launch),
+            cx,
+        )
+    });
+    pump_until(&rt, &mut vcx, |v| {
+        sess.read_with(v, |s, _| {
+            s.onboarding_workspaces_batch.phase == Phase::Succeeded
+        })
+    });
     let _ = fs::remove_dir_all(&plain_dir);
     let snap = store.snapshot();
     assert!(snap.projects.values().any(|p| {

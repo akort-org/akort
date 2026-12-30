@@ -24,7 +24,8 @@ use super::super::detect::{DetectedImportSource, DetectedLocalRepo};
 use super::super::scan::{LocalDiscovery, ensure_scan_with};
 use super::super::workspace_data::{try_add_folder_path, workspace_picker_summary};
 use super::super::workspace_ops::{
-    build_workspace_import_ops, refused_restage, trigger_workspace_import,
+    build_workspace_import_plan, refused_restage, trigger_workspace_import,
+    trigger_workspace_import_with_advance,
 };
 use super::super::{WorkspacePickerSummary, set_selected_workspace_paths};
 use super::*;
@@ -32,6 +33,8 @@ use super::*;
 const LISTS: &str = "list imports";
 const ITEMS: &str = "list items";
 const RECEIPT: &str = "receipt";
+const STAGE: &str = "stage import";
+const COMMIT: &str = "commit import";
 
 /// Counts the import requests of a session and answers the ones a test names in its own way.
 #[derive(Default)]
@@ -61,6 +64,10 @@ impl Host {
             ITEMS.to_owned()
         } else if request.is::<v1::ReceiptQuery>() {
             RECEIPT.to_owned()
+        } else if request.is::<v1::StageImportRequest>() {
+            STAGE.to_owned()
+        } else if request.is::<v1::CommitImportRequest>() {
+            COMMIT.to_owned()
         } else if let Some(preview) = preview {
             self.previews.lock().push(preview.clone());
             preview.source_ref.as_ref().expect("a source").kind.clone()
@@ -219,14 +226,14 @@ impl Live {
     }
 
     /// Holds requests of this name back until the gate gets permits.
-    fn hold(&self, name: &'static str) -> Arc<Semaphore> {
+    pub(in super::super) fn hold(&self, name: &'static str) -> Arc<Semaphore> {
         let gate = Arc::new(Semaphore::new(0));
         self.host.gates.lock().insert(name, gate.clone());
         gate
     }
 
     /// Lets later requests of this name pass; the ones already held stay held.
-    fn unhold(&self, name: &str) {
+    pub(in super::super) fn unhold(&self, name: &str) {
         self.host.gates.lock().remove(name);
     }
 
@@ -289,7 +296,7 @@ impl Live {
         }
     }
 
-    fn count(&self, name: &str) -> usize {
+    pub(in super::super) fn count(&self, name: &str) -> usize {
         let asked = self.host.asked.lock();
         asked.iter().filter(|asked| *asked == name).count()
     }
@@ -306,6 +313,17 @@ impl Live {
             source(kind).full_path,
             vec![item.to_owned()],
         );
+    }
+
+    pub(in super::super) fn seed_for_workspace(
+        &self,
+        kind: ImportSourceKind,
+        workspace_root: &str,
+    ) {
+        let item = format!(
+            r#"{{"source_path":"/src/x#t1","workspace_root":"{workspace_root}","turns":[{{"assistant":false,"text":"hi"}}]}}"#
+        );
+        self.seed_path(kind.as_ref_kind(), source(kind).full_path, vec![item]);
     }
 
     /// Lets the host import a folder; one that is not on this disk is asked for as a `dir`.
@@ -370,6 +388,50 @@ fn source(kind: ImportSourceKind) -> DetectedImportSource {
         kind,
         display_path: path.clone(),
         full_path: path,
+    }
+}
+
+pub(in super::super) struct TempRepoDir {
+    root: std::path::PathBuf,
+    path: String,
+}
+
+impl TempRepoDir {
+    pub(in super::super) fn new(name: &str) -> Self {
+        let root = std::env::temp_dir().join(format!("akort-onb-test-{}", uuid::Uuid::now_v7()));
+        let dir = root.join(name);
+        std::fs::create_dir_all(&dir).expect("temp repo dir");
+        let path = dir.to_string_lossy().into_owned();
+        Self { root, path }
+    }
+
+    pub(in super::super) fn path(&self) -> &str {
+        &self.path
+    }
+}
+
+impl Drop for TempRepoDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+pub(in super::super) fn found_paths(
+    kinds: &[ImportSourceKind],
+    repos: &[(&str, &str)],
+) -> LocalDiscovery {
+    let now = chrono::Utc::now().timestamp_millis();
+    LocalDiscovery {
+        sources: kinds.iter().copied().map(source).collect(),
+        repos: repos
+            .iter()
+            .map(|(name, path)| DetectedLocalRepo {
+                canonical_path: (*path).to_owned(),
+                display_name: (*name).to_owned(),
+                modified_at_ms: Some(now),
+            })
+            .collect(),
+        ..LocalDiscovery::default()
     }
 }
 
@@ -555,8 +617,8 @@ fn the_default_selection_is_applied_once_and_keeps_an_added_folder(cx: &mut Test
     assert!(live.update(cx, |s, cx| try_add_folder_path(s, "/tmp/akort-added", cx)));
     assert_eq!(live.selected(cx), ["/tmp/akort-added"]);
     live.update(cx, |s, cx| {
-        let (ops, selected) = build_workspace_import_ops(s, cx);
-        assert!(ops.is_empty() && selected == 0);
+        let (plan, selected) = build_workspace_import_plan(s, cx);
+        assert!(plan.open.is_empty() && plan.history.is_empty() && selected == 0);
         assert_eq!(trigger_workspace_import(s, cx), 0);
         assert_eq!(
             s.onboarding_workspaces_batch.phase,
@@ -566,7 +628,7 @@ fn the_default_selection_is_applied_once_and_keeps_an_added_folder(cx: &mut Test
     live.settle(cx);
     assert_eq!(live.selected(cx), ["/repos/a", "/tmp/akort-added"]);
     assert_eq!(
-        live.update(cx, |s, cx| build_workspace_import_ops(s, cx).1),
+        live.update(cx, |s, cx| build_workspace_import_plan(s, cx).1),
         2
     );
 

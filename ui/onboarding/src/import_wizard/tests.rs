@@ -564,3 +564,163 @@ fn windows_folder_paths_are_recognised_and_normalized() {
         assert_eq!(canonical_source_path(raw), None, "{raw}");
     }
 }
+
+#[gpui::test]
+fn build_workspace_import_plan_splits_open_and_history_with_has_history(
+    cx: &mut gpui::TestAppContext,
+) {
+    use akort_ui_session::session::WorkspaceImportOp;
+    use std::sync::Arc;
+
+    let session = akort_ui_session::test_support::test_session(cx, false);
+    let mk_manifest =
+        |id: &str, kind: &str, path: &str, status: v1::ImportStatus| v1::ImportManifest {
+            r#ref: Some(v1::Ref {
+                kind: "imports".to_owned(),
+                id: id.to_owned(),
+                revision: 1,
+                environment_id: "env-local".to_owned(),
+            }),
+            source_ref: Some(v1::Ref {
+                kind: kind.to_owned(),
+                id: path.to_owned(),
+                revision: 0,
+                environment_id: "env-local".to_owned(),
+            }),
+            status: Some(status as i32),
+            item_count: 1,
+            ..Default::default()
+        };
+    let mk_ws_item = |id: &str, manifest_id: &str, root: &str, selected: bool| {
+        let mut item = make_item(id, Some("thread"), v1::ImportItemDisposition::New);
+        item.manifest_id = manifest_id.to_owned();
+        item.workspace_root = Some(root.to_owned());
+        item.selected = Some(selected);
+        item
+    };
+
+    session.update(cx, |s, cx| {
+        let snap = Arc::make_mut(&mut s.snapshot);
+        let manifests = Arc::make_mut(&mut snap.import_manifests);
+        manifests.clear();
+        manifests.insert(
+            "m-prev".to_owned(),
+            mk_manifest("m-prev", "t3_code", "/src/t3", v1::ImportStatus::Previewed),
+        );
+        manifests.insert(
+            "m-staged".to_owned(),
+            mk_manifest("m-staged", "claude_code", "/src/cl", v1::ImportStatus::Staged),
+        );
+        manifests.insert(
+            "m-codex".to_owned(),
+            mk_manifest("m-codex", "codex", "/src/codex-live", v1::ImportStatus::Previewed),
+        );
+        manifests.insert(
+            "m-comm".to_owned(),
+            mk_manifest("m-comm", "codex", "/src/cx", v1::ImportStatus::Committed),
+        );
+        manifests.insert(
+            "m-unused".to_owned(),
+            mk_manifest("m-unused", "codex", "/src/old", v1::ImportStatus::Previewed),
+        );
+
+        for item in [
+            mk_ws_item("i-prev", "m-prev", "/repos/with-history", false),
+            mk_ws_item("i-staged", "m-staged", "/repos/staged", true),
+            mk_ws_item("i-codex", "m-codex", "/repos/codex-ws", false),
+            mk_ws_item("i-comm", "m-comm", "/repos/committed-only", false),
+            mk_ws_item("i-existing", "m-prev", "/repos/already-open", false),
+        ] {
+            snap.apply_import_item(item).unwrap();
+        }
+
+        let projects = Arc::make_mut(&mut snap.projects);
+        projects.clear();
+        projects.insert(
+            "proj-existing".to_owned(),
+            v1::Project {
+                r#ref: Some(v1::Ref {
+                    kind: "projects".to_owned(),
+                    id: "proj-existing".to_owned(),
+                    revision: 1,
+                    environment_id: "env-local".to_owned(),
+                }),
+                name: "already-open".to_owned(),
+                workspace_ref: Some(v1::Ref {
+                    kind: "dir_binding".to_owned(),
+                    id: "/repos/already-open".to_owned(),
+                    revision: 0,
+                    environment_id: "env-local".to_owned(),
+                }),
+                ..Default::default()
+            },
+        );
+
+        assert!(add_manual_folder_path(s, "/repos/plain", cx));
+        set_keep_older_history_background(false, cx);
+        set_selected_workspace_paths(
+            [
+                "/repos/plain".to_owned(),
+                "/repos/with-history".to_owned(),
+                "/repos/staged".to_owned(),
+                "/repos/codex-ws".to_owned(),
+                "/repos/committed-only".to_owned(),
+                "/repos/already-open".to_owned(),
+            ],
+            cx,
+        );
+
+        let (plan, selected) = build_workspace_import_plan(s, cx);
+        assert_eq!(selected, 6);
+        assert!(plan.open.iter().any(|op| matches!(
+            op,
+            WorkspaceImportOp::ImportLocalRepo { canonical_path, has_history: false, .. }
+            if canonical_path == "/repos/plain"
+        )));
+        assert!(plan.open.iter().any(|op| matches!(
+            op,
+            WorkspaceImportOp::ImportLocalRepo { canonical_path, has_history: true, .. }
+            if canonical_path == "/repos/with-history"
+        )));
+        assert!(plan.open.iter().any(|op| matches!(
+            op,
+            WorkspaceImportOp::ImportLocalRepo { canonical_path, has_history: true, .. }
+            if canonical_path == "/repos/staged"
+        )));
+        assert!(plan.open.iter().any(|op| matches!(
+            op,
+            WorkspaceImportOp::ImportLocalRepo { canonical_path, has_history: true, .. }
+            if canonical_path == "/repos/codex-ws"
+        )));
+        assert!(
+            !plan.open.iter().any(|op| matches!(
+                op,
+                WorkspaceImportOp::ImportLocalRepo { canonical_path, .. }
+                if canonical_path == "/repos/committed-only" || canonical_path == "/repos/already-open"
+            )),
+            "committed-only and existing projects get no open op: {:?}",
+            plan.open
+        );
+        assert_eq!(plan.open.len(), 4);
+        assert!(matches!(
+            plan.history.last(),
+            Some(WorkspaceImportOp::CancelUnselectedManifest { label, manifest_ref })
+            if manifest_ref.id == "m-unused" && label == "Codex"
+        ));
+        assert!(plan.history.iter().any(|op| matches!(
+            op,
+            WorkspaceImportOp::StageAndCommit { label, manifest_ref, .. }
+            if manifest_ref.id == "m-prev" && label == "T3 Code"
+        )));
+        assert!(plan.history.iter().any(|op| matches!(
+            op,
+            WorkspaceImportOp::CommitStaged { label, manifest_ref }
+            if manifest_ref.id == "m-staged" && label == "Claude Code"
+        )));
+        assert!(plan.history.iter().any(|op| matches!(
+            op,
+            WorkspaceImportOp::StageAndCommit { label, manifest_ref, .. }
+            if manifest_ref.id == "m-codex" && label == "Codex"
+        )));
+    });
+}

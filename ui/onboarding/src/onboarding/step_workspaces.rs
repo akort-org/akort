@@ -5,7 +5,8 @@ use gpui::{
 };
 
 use crate::import_wizard::{
-    WorkspacePickerOptions, render_workspace_picker, trigger_workspace_import_with_advance,
+    WorkspacePickerOptions, history_import_status_copy, opening_workspaces_copy,
+    render_workspace_picker, trigger_workspace_import_with_advance,
 };
 use akort_ui_kit::components;
 use akort_ui_kit::layout::LayoutRects;
@@ -46,7 +47,10 @@ pub(super) fn render_step_workspaces(
             batch.errors.join(" · ")
         }
     });
-    let notice = session.status_notice.clone();
+    let notice = session
+        .status_notice
+        .clone()
+        .or_else(|| history_import_status_copy(&session.history_import));
 
     let header = step_head(
         "Choose your workspaces",
@@ -58,10 +62,7 @@ pub(super) fn render_step_workspaces(
     let can_skip = !summary.scanning;
     let ready = !running && can_skip;
     let cta_label = if running {
-        format!(
-            "Importing workspaces ({}/{})…",
-            batch.completed, batch.total
-        )
+        opening_workspaces_copy(batch.completed, batch.total)
     } else if summary.scanning {
         "Scanning…".to_owned()
     } else if count > 0 {
