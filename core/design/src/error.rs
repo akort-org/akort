@@ -44,13 +44,6 @@ impl DesignHostError {
             Self::Io(_) => "IO_ERROR",
         }
     }
-
-    pub(crate) fn not_implemented(what: &str) -> Self {
-        Self::Engine {
-            code: ErrorCode::InternalError,
-            message: format!("{what} is not implemented"),
-        }
-    }
 }
 
 impl From<DesignError> for DesignHostError {
