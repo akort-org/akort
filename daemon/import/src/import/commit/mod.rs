@@ -12,15 +12,16 @@ use std::collections::{BTreeMap, HashMap};
 
 use akort_proto::v1;
 
-use super::consistency::check_preview;
+use super::consistency::{check_preview, has_drifted, is_reloaded_otherwise};
 use super::preview::{
-    committed_thread_identities, find_existing_project_for_root, find_prior_committed_project_id,
-    project_display_name, project_lookup_workspace_id, resolve_aliased_source_path,
-    rooted_plan_project_root, rootless_workspace_id, verify_snapshot_existing_copy,
+    committed_thread_identities, find_existing_project_for_root, project_display_name,
+    project_lookup_workspace_id, rooted_plan_project_root, rootless_workspace_id,
+    verify_snapshot_existing_copy,
 };
 use super::source::{self, MigrationPlan, MigrationThread, Scan, ScannedItem, SourceKind};
 use super::store::{self, ImportRow, State};
-use super::{PROJECTS, WorkspaceClassification, manifest_ref, save};
+use super::worktree_collapse::{is_classified_elsewhere, leads_elsewhere};
+use super::{PROJECTS, WorkspaceClassification, drifted, manifest_ref, save};
 use crate::clock::ts;
 use crate::docs::{REPO_BINDING_KIND, bind_repo};
 use crate::error::{Rejection, invalid};
@@ -95,6 +96,12 @@ fn ensure_fallback_project(
     id
 }
 
+/// Deselected or skipped by the stage.
+fn is_left_out(item: &v1::ImportItem) -> bool {
+    item.selected == Some(false)
+        || item.disposition == Some(v1::ImportItemDisposition::Skipped as i32)
+}
+
 /// Materializes real projects, continuable missions, external MCP servers, and preferences atomically.
 pub(super) fn commit_snapshot(
     tx: &mut Tx,
@@ -126,21 +133,13 @@ pub(super) fn commit_snapshot(
         .items
         .iter()
         .map(|item| {
-            let canonical_path = resolve_aliased_source_path(plan, item.source_path.as_str());
-            let Some(scanned) = scanned_by_path.get(canonical_path) else {
+            let Some(scanned) = scanned_by_path.get(item.source_path.as_str()) else {
                 return Ok(false);
             };
             if scanned.skipped {
                 return Ok(false);
             }
-            verify_snapshot_existing_copy(
-                tx,
-                &row.path,
-                item,
-                plan,
-                &same_source_copied,
-                &committed_threads,
-            )
+            verify_snapshot_existing_copy(tx, item, plan, &same_source_copied, &committed_threads)
         })
         .collect::<Result<Vec<_>, Rejection>>()?;
     let eligible_flags: Vec<bool> = row
@@ -148,39 +147,30 @@ pub(super) fn commit_snapshot(
         .items
         .iter()
         .map(|item| {
-            let canonical_path = resolve_aliased_source_path(plan, item.source_path.as_str());
-            let rooted_project = rooted_plan_project_root(plan, canonical_path);
-            let explicitly_deselected = !row.record.selected_item_ids.is_empty()
-                && !item
-                    .r#ref
-                    .as_ref()
-                    .is_some_and(|r| row.record.selected_item_ids.contains(&r.id))
-                && !row.record.selected_item_ids.contains(&item.source_path);
-            let stale_worktree_duplicate = rooted_project.is_some()
-                && !explicitly_deselected
-                && item.disposition == Some(v1::ImportItemDisposition::Skipped as i32)
-                && scanned_by_path
-                    .get(canonical_path)
-                    .is_some_and(|scanned| !scanned.skipped)
-                && (copied.contains(&item.source_path) || copied.contains(canonical_path));
-            if !stale_worktree_duplicate
-                && (item.selected == Some(false)
-                    || item.disposition == Some(v1::ImportItemDisposition::Skipped as i32))
-            {
+            if is_left_out(item) {
                 return Ok(false);
             }
             if keep_both {
                 return Ok(true);
             }
-            if let Some(root) = rooted_project {
+            if let Some(root) = rooted_plan_project_root(plan, &item.source_path) {
                 return Ok(find_existing_project_for_root(tx, root)?.is_none());
             }
-            Ok(!copied.contains(&item.source_path) && !copied.contains(canonical_path))
+            Ok(!copied.contains(&item.source_path))
         })
         .collect::<Result<Vec<_>, Rejection>>()?;
     if row.kind == SourceKind::T3Code {
         let selected = |index: usize, _: &v1::ImportItem| eligible_flags[index];
         check_preview(&row.record.items, selected, plan, admitted_turns)?;
+    }
+    let selected = || row.record.items.iter().filter(|item| !is_left_out(item));
+    let paths = selected().map(|item| item.source_path.as_str()).collect();
+    if has_drifted(selected(), plan)
+        || is_reloaded_otherwise(&paths, plan, admitted_turns)
+        || is_classified_elsewhere(&paths, plan, workspace_kinds)
+        || leads_elsewhere(&paths, plan, admitted_turns)
+    {
+        return Err(drifted(&row));
     }
     let items = CommitItems {
         plan,
@@ -193,21 +183,6 @@ pub(super) fn commit_snapshot(
         .filter_map(|(_, thread)| admitted_turns.get(&thread.source_path)?.tree.as_deref());
     tree::check_trees(trees)?;
 
-    let mut aliased_indices_by_canonical: HashMap<&str, Vec<usize>> = HashMap::new();
-    for (index, item) in row.record.items.iter().enumerate() {
-        if let Some(canonical_path) = plan.project_source_aliases.get(&item.source_path) {
-            aliased_indices_by_canonical
-                .entry(canonical_path.as_str())
-                .or_default()
-                .push(index);
-        }
-    }
-    let prior_copy_refs: Vec<Option<v1::Ref>> = row
-        .record
-        .items
-        .iter()
-        .map(|item| item.copy_ref.clone())
-        .collect();
     for item in &mut row.record.items {
         item.disposition = Some(v1::ImportItemDisposition::Skipped as i32);
         item.copy_ref = None;
@@ -218,22 +193,7 @@ pub(super) fn commit_snapshot(
     let mut created_projects: Vec<v1::Ref> = Vec::new();
 
     for proj in &plan.projects {
-        let direct_idx = item_index_by_path.get(&proj.source_path).copied();
-        let aliased = aliased_indices_by_canonical
-            .get(proj.source_path.as_str())
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
-        let idx = if let Some(d) = direct_idx
-            && eligible_flags[d]
-        {
-            d
-        } else if let Some(&a) = aliased.iter().find(|&&i| eligible_flags[i]) {
-            a
-        } else if let Some(d) = direct_idx {
-            d
-        } else if let Some(&a) = aliased.first() {
-            a
-        } else {
+        let Some(&idx) = item_index_by_path.get(&proj.source_path) else {
             continue;
         };
         if eligible_flags[idx] {
@@ -295,16 +255,7 @@ pub(super) fn commit_snapshot(
             project_ids.insert(proj.project_key.clone(), existing_id);
         } else if proj.workspace_root.is_none() {
             let ws_id = rootless_workspace_id(row.kind, &proj.project_key);
-            if let Some(copy_ref) = prior_copy_refs[idx].as_ref()
-                && copy_ref.kind == PROJECTS
-                && tx.get::<v1::Project>(&copy_ref.id).is_some()
-            {
-                project_ids.insert(proj.project_key.clone(), copy_ref.id.clone());
-            } else if let Some(existing_id) =
-                find_prior_committed_project_id(tx, row.kind, &row.path, &proj.source_path)?
-            {
-                project_ids.insert(proj.project_key.clone(), existing_id);
-            } else if let Some((existing_id, _)) = find_existing_project_for_root(tx, &ws_id)? {
+            if let Some((existing_id, _)) = find_existing_project_for_root(tx, &ws_id)? {
                 project_ids.insert(proj.project_key.clone(), existing_id);
             }
         }

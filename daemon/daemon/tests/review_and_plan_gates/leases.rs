@@ -5,7 +5,8 @@ use std::time::Duration;
 use akort_daemon::AkortDaemon;
 use akort_daemon::fixture::ids;
 use akort_daemon::process::revocation::{
-    DrainReport, ProcessSignaler, drain_process_effects, spawn_process_effects_worker,
+    DrainReport, Fence, Identity, Member, Phase, ProcessSignaler, Roster, drain_process_effects,
+    spawn_process_effects_worker,
 };
 use akort_daemon::process::{Liveness, ProcessHost, SignalOutcome, Topology, require_phase_lease};
 use akort_daemon::v1;
@@ -66,10 +67,6 @@ impl Table {
         if let Some(script) = self.script.lock().unwrap().as_mut() {
             script(event, procs);
         }
-    }
-
-    fn alive(&self) -> Vec<u32> {
-        self.procs.lock().unwrap().keys().copied().collect()
     }
 
     fn killed(&self) -> Vec<u32> {
@@ -477,7 +474,7 @@ fn insert_intent(daemon: &AkortDaemon, key: &str, kind: &str, target: (&str, &st
              VALUES (?1, ?2, ?3, ?4, ?5, 'pending', 0)",
             rusqlite::params![key, kind, target.0, target.1, body],
         )
-        .expect("queue a legacy intent");
+        .expect("queue an intent");
 }
 
 fn revoking(lease: &v1::Lease) -> bool {
@@ -1013,18 +1010,6 @@ async fn no_local_process_waits_for_confirm_quiesced_at_current_fence() {
         )
         .await;
         drain(&daemon, &table, false).await;
-        let mut legacy = payload(&daemon, &key);
-        legacy.as_object_mut().expect("payload").remove("parked");
-        set_payload(&daemon, &key, &legacy);
-        confirm_blocked(
-            &daemon,
-            &lease_id,
-            fence,
-            "a legacy roster starts unobserved",
-        )
-        .await;
-        assert_accepted(&force(&daemon, &lease_id, fence, false).await);
-        drain(&daemon, &table, false).await;
 
         assert_rejected(
             &force(&daemon, &lease_id, fence - 1, true).await,
@@ -1451,47 +1436,8 @@ async fn a_captured_unknown_blocks_confirm_after_reassignment_and_a_moved_lane_o
 }
 
 #[tokio::test]
-async fn a_legacy_pre_pid_kill_key_still_decodes_and_drains() {
-    let dir = TestDir::new("kill-legacy-key");
-    let daemon = open_seeded(&dir, clock());
-    let table = Table::default();
-    table.spawn(903_000, 120);
-    register(
-        &daemon,
-        "proc-legacy",
-        "agent-rev-z",
-        903_000,
-        120,
-        ids::ENV_LOCAL,
-    )
-    .await;
-    let legacy_key = "kill:proc-legacy:procfs:120";
-    rusqlite::Connection::open(daemon.database_path())
-        .expect("ledger")
-        .execute(
-            "INSERT INTO outbox (intent_key, kind, target_kind, target_id, payload, state, created_cursor)
-             VALUES (?1, 'kill_process', 'processes', 'proc-legacy', ?2, 'pending', 0)",
-            rusqlite::params![
-                legacy_key,
-                br#"{"pid":903000,"start_identity":"procfs:120","origin":{"Request":{"attempt":0}}}"#.to_vec()
-            ],
-        )
-        .expect("queue a legacy kill intent");
-
-    drain(&daemon, &table, false).await;
-    assert_eq!(table.killed(), vec![903_000]);
-    drain(&daemon, &table, true).await;
-    assert_eq!(
-        ledger(&daemon, legacy_key),
-        Some(("settled".into(), Some("signalled".into())))
-    );
-    assert_eq!(outbox_state(&daemon, legacy_key).as_deref(), Some("done"));
-    shutdown(daemon);
-}
-
-#[tokio::test]
 async fn confirm_reads_the_numerically_latest_attempt_past_nine() {
-    // Fences written before in-place retries kept one row per attempt; `:9` sorts after `:10` as text.
+    // `:9` sorts after `:10` as text.
     for (exited_at, unknown_at, accepted) in [(10, 9, true), (9, 10, false)] {
         let dir = TestDir::new(&format!("lease-attempt-order-{exited_at}"));
         let daemon = open_seeded(&dir, clock());
@@ -1507,19 +1453,13 @@ async fn confirm_reads_the_numerically_latest_attempt_past_nine() {
         let (lease_id, fence) = forced_rig(&daemon, "agent-rev-a").await;
         let base = format!("lease_revocation:{lease_id}:{fence}");
         let row = |attempt: u64, phase: serde_json::Value| {
-            let body = serde_json::json!({
-                "lease_id": lease_id, "fence": fence, "holder_id": "agent-rev-a", "holder_owner": "",
-                "attempt": attempt,
-                "roster": [{
-                    "identity": {
-                        "process_ref": "proc-n", "environment_id": ids::ENV_LOCAL, "pid": 905_000,
-                        "start_identity": "procfs:50", "pgid": 905_000,
-                    },
-                    "phase": phase,
-                    "observed": { "ownership_revision": 0, "fence": fence, "attempt": attempt },
-                }],
-                "parked": { "ownership_revision": 0, "fence": fence, "attempt": attempt },
-            });
+            let observed =
+                serde_json::json!({ "ownership_revision": 0, "fence": fence, "attempt": attempt });
+            let mut body = payload(&daemon, &base);
+            body["attempt"] = attempt.into();
+            body["roster"][0]["phase"] = phase;
+            body["roster"][0]["observed"] = observed.clone();
+            body["parked"] = observed;
             serde_json::to_vec(&body).expect("encode")
         };
         let conn = rusqlite::Connection::open(daemon.database_path()).expect("ledger");
@@ -1537,7 +1477,7 @@ async fn confirm_reads_the_numerically_latest_attempt_past_nine() {
                  VALUES (?1, 'lease_revocation', 'leases', ?2, ?3, 'done', 0)",
                 rusqlite::params![format!("{base}:{attempt}"), lease_id, row(attempt, phase)],
             )
-            .expect("legacy attempt row");
+            .expect("attempt row");
         }
         let confirmed = force(&daemon, &lease_id, fence, true).await;
         if accepted {
@@ -1552,31 +1492,12 @@ async fn confirm_reads_the_numerically_latest_attempt_past_nine() {
 }
 
 #[tokio::test]
-async fn legacy_binary_kill_and_json_revocation_payloads_decode_and_drain() {
-    let dir = TestDir::new("legacy-payloads");
+async fn a_payload_of_another_shape_signals_nothing_and_keeps_its_fence_blocked() {
+    let dir = TestDir::new("foreign-payloads");
     let daemon = open_seeded(&dir, clock());
     let table = Table::default();
     table.spawn(906_000, 60);
     table.spawn(906_100, 61);
-    table.spawn(906_101, 62);
-    register(
-        &daemon,
-        "proc-bin",
-        "agent-rev-z",
-        906_000,
-        60,
-        ids::ENV_LOCAL,
-    )
-    .await;
-    let binary_key = "kill:proc-bin:procfs:60";
-    insert_intent(
-        &daemon,
-        binary_key,
-        "kill_process",
-        ("processes", "proc-bin"),
-        &906_000u32.to_le_bytes(),
-    );
-
     register(
         &daemon,
         "proc-r2",
@@ -1586,90 +1507,49 @@ async fn legacy_binary_kill_and_json_revocation_payloads_decode_and_drain() {
         ids::ENV_LOCAL,
     )
     .await;
+    let json_kill = br#"{"pid":906000,"start_identity":"procfs:60"}"#.as_slice();
+    let kills = [
+        ("kill:proc-bin:procfs:60", 906_000u32.to_le_bytes().to_vec()),
+        ("kill:proc-bin:906000:procfs:60", json_kill.to_vec()),
+    ];
+    for (key, body) in &kills {
+        insert_intent(
+            &daemon,
+            key,
+            "kill_process",
+            ("processes", "proc-bin"),
+            body,
+        );
+    }
     let (lease_id, fence) = forced_rig(&daemon, "agent-rev-a").await;
-    let base = format!("lease_revocation:{lease_id}:{fence}");
-    let legacy = serde_json::json!({
+    let key = format!("lease_revocation:{lease_id}:{fence}");
+    let foreign = serde_json::json!({
         "lease_id": lease_id, "fence": fence, "attempt": 0, "holder_id": "agent-rev-a",
-        "holder_owner": "",
         "processes": [{
             "process_ref": "proc-r2", "environment_id": ids::ENV_LOCAL, "pid": 906_100,
-            "start_identity": "procfs:61", "known_members": [[906_101, "procfs:62"]],
+            "start_identity": "procfs:61",
         }],
     });
-    rusqlite::Connection::open(daemon.database_path())
-        .expect("ledger")
-        .execute(
-            "UPDATE outbox SET payload = ?2 WHERE intent_key = ?1",
-            rusqlite::params![base, serde_json::to_vec(&legacy).expect("encode")],
-        )
-        .expect("rewrite as a legacy payload");
+    set_payload(&daemon, &key, &foreign);
 
-    drain(&daemon, &table, false).await;
-    assert_eq!(table.killed(), vec![906_000, 906_100, 906_101]);
     drain(&daemon, &table, true).await;
-    assert_eq!(
-        ledger(&daemon, binary_key),
-        Some(("settled".into(), Some("signalled".into())))
-    );
-    assert!(revoking(
-        &lease(&daemon, &lease_id).expect("leader and member await the Owner")
-    ));
-    assert_accepted(&force(&daemon, &lease_id, fence, true).await);
-    assert!(lease(&daemon, &lease_id).is_none());
-    assert_promoted(&daemon);
-    shutdown(daemon);
-}
+    assert!(table.killed().is_empty());
+    for key in kills.iter().map(|(key, _)| *key).chain([key.as_str()]) {
+        assert_eq!(
+            ledger(&daemon, key),
+            Some(("settled".into(), Some("undecodable".into()))),
+            "{key}"
+        );
+    }
+    assert_eq!(payload(&daemon, &key), foreign, "bytes kept");
+    confirm_blocked(&daemon, &lease_id, fence, "an undecodable fence").await;
+    assert!(holder_lease(&daemon, RIG, "agent-rev-next").is_none());
 
-#[tokio::test]
-async fn a_legacy_member_kill_signals_exactly_its_target_within_its_fence() {
-    let dir = TestDir::new("legacy-member-kill");
-    let daemon = open_seeded(&dir, clock());
-    let (lease_id, fence) = forced_rig(&daemon, "agent-rev-a").await;
-    let table = Table::default();
-    // The member has a peer it must not reach; a second member's fence has moved on.
-    table.spawn(913_000, 3);
-    table.spawn(913_001, 4);
-    table.spawn(913_100, 5);
-    let member = |pid: u32, start: u64, at: u64| {
-        let body = serde_json::json!({
-            "pid": pid, "start_identity": format!("procfs:{start}"),
-            "origin": { "Revocation": { "lease_id": lease_id, "fence": at, "attempt": 0 } },
-        });
-        serde_json::to_vec(&body).expect("encode")
-    };
-    let live = format!("kill:proc-m:913000:procfs:3@{lease_id}:{fence}:0");
-    let stale = format!("kill:proc-s:913100:procfs:5@{lease_id}:{}:0", fence - 1);
-    insert_intent(
-        &daemon,
-        &live,
-        "kill_process",
-        ("processes", "proc-m"),
-        &member(913_000, 3, fence),
-    );
-    insert_intent(
-        &daemon,
-        &stale,
-        "kill_process",
-        ("processes", "proc-s"),
-        &member(913_100, 5, fence - 1),
-    );
-
-    drain(&daemon, &table, false).await;
+    assert_accepted(&force(&daemon, &lease_id, fence, false).await);
+    let recovered = format!("{key}:recovered:1");
+    assert_eq!(payload(&daemon, &recovered)["degraded"], true);
     drain(&daemon, &table, true).await;
-    assert_eq!(
-        table.killed(),
-        vec![913_000],
-        "never the target's new group"
-    );
-    assert_eq!(table.alive(), vec![913_001, 913_100]);
-    assert_eq!(
-        ledger(&daemon, &live),
-        Some(("settled".into(), Some("signalled".into())))
-    );
-    assert_eq!(
-        ledger(&daemon, &stale),
-        Some(("settled".into(), Some("superseded".into())))
-    );
+    assert_eq!(table.killed(), vec![906_100], "the rearm binds the holder");
     shutdown(daemon);
 }
 
@@ -1884,38 +1764,6 @@ async fn exited_or_reused_never_releases_until_the_owner_confirms() {
         ledger(&daemon, &key),
         Some(("settled".into(), Some("operator_quiesced".into())))
     );
-    shutdown(daemon);
-}
-
-#[tokio::test]
-async fn a_legacy_singleton_blocks_confirm_until_re_observed() {
-    let dir = TestDir::new("lease-legacy-singleton");
-    let daemon = open_seeded(&dir, clock());
-    let (lease_id, fence) = forced_rig(&daemon, "agent-rev-a").await;
-    let key = format!("lease_revocation:{lease_id}:{fence}");
-    // The r1 shape: one identity keyed by holder_process_ref/pid, never a complete roster observation.
-    let r1 = serde_json::json!({
-        "lease_id": lease_id, "fence": fence, "attempt": 0, "holder_id": "agent-rev-a", "holder_owner": "",
-        "holder_environment_id": "env-studio", "holder_process_ref": "proc-r1", "pid": 920_000,
-        "start_identity": "procfs:1",
-    });
-    set_payload(&daemon, &key, &r1);
-    assert_rejected(
-        &force(&daemon, &lease_id, fence, true).await,
-        IssueCode::GateBlocked,
-    );
-    assert!(revoking(&lease(&daemon, &lease_id).expect("still fenced")));
-
-    assert_eq!(
-        drain(&daemon, &Table::default(), true)
-            .await
-            .retries_pending,
-        0
-    );
-    assert_eq!(payload(&daemon, &key)["parked"]["attempt"], 0);
-    assert_accepted(&force(&daemon, &lease_id, fence, true).await);
-    assert!(lease(&daemon, &lease_id).is_none());
-    assert_promoted(&daemon);
     shutdown(daemon);
 }
 
@@ -2272,18 +2120,30 @@ async fn a_claim_decodes_the_payload_it_claims_not_the_listed_copy() {
     let table = Arc::new(Table::default());
     table.spawn(927_000, 7);
     table.spawn(927_100, 8);
-    let kill = |pid: u32, start: u64| {
-        serde_json::to_vec(
-            &serde_json::json!({ "pid": pid, "start_identity": format!("procfs:{start}") }),
-        )
-        .expect("encode")
+    let kill = |process_ref: &str, pid: u32, start: u64| {
+        let member = Member {
+            identity: Identity {
+                process_ref: process_ref.into(),
+                environment_id: ids::ENV_LOCAL.into(),
+                pid,
+                start_identity: format!("procfs:{start}"),
+            },
+            phase: Phase::Bound,
+            observed: None,
+        };
+        let fence = Fence {
+            command_id: "command-1".into(),
+            roster: Roster(vec![member]),
+            ..Default::default()
+        };
+        serde_json::to_vec(&fence).expect("encode")
     };
     insert_intent(
         &daemon,
         "kill:a",
         "kill_process",
         ("processes", "proc-a"),
-        &kill(927_000, 7),
+        &kill("proc-a", 927_000, 7),
     );
     insert_intent(
         &daemon,
@@ -2294,7 +2154,7 @@ async fn a_claim_decodes_the_payload_it_claims_not_the_listed_copy() {
     );
     // While the pass works on `kill:a`, the already-listed `kill:b` is rewritten readable.
     let path = daemon.database_path().to_owned();
-    let repaired = kill(927_100, 8);
+    let repaired = kill("proc-b", 927_100, 8);
     table.script(move |event, _| {
         if event == Event::Inspect(927_000) {
             rusqlite::Connection::open(&path)

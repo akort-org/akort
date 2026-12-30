@@ -10,7 +10,6 @@ use gpui::{
 use crate::v1;
 use crate::views::shell::ShellUiState;
 use akort_ui_kit::components;
-pub use akort_ui_kit::project_icon::project_monogram;
 use akort_ui_kit::project_icon::project_wants_favicon;
 use akort_ui_kit::theme::{self, AgentState};
 use akort_ui_session::favicon_cache::{FaviconCache, FaviconSurface, favicon_cache_key};

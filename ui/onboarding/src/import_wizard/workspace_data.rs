@@ -104,29 +104,42 @@ pub(super) fn manifest_covers_local_source(
     }
 }
 
-fn extract_item_workspace_path(
-    manifest: &v1::ImportManifest,
-    item: &v1::ImportItem,
-    source_kind: ImportSourceKind,
-) -> Option<String> {
-    let raw = item
-        .workspace_root
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            (classify_import_item_group(item) == ImportItemGroup::Projects)
-                .then(|| item.detail.as_deref().map(str::trim))
-                .flatten()
-                .filter(|s| looks_like_folder_path(s))
-        })
-        .or_else(|| {
-            (source_kind == ImportSourceKind::Repo)
-                .then(|| manifest.source_ref.as_ref().map(|r| r.id.trim()))
-                .flatten()
-                .filter(|s| !s.is_empty())
-        })?;
+fn manifest_source_kind(manifest: &v1::ImportManifest) -> ImportSourceKind {
+    manifest
+        .source_ref
+        .as_ref()
+        .and_then(|r| ImportSourceKind::from_ref_kind(&r.kind))
+        .unwrap_or(ImportSourceKind::Repo)
+}
+
+fn is_skipped_item(item: &v1::ImportItem) -> bool {
+    item.disposition == Some(v1::ImportItemDisposition::Skipped as i32)
+        || parse_skipped_cap_summary(&item.source_path).is_some()
+}
+
+fn item_workspace_path(item: &v1::ImportItem) -> Option<String> {
+    let raw = item.workspace_root.as_deref()?;
     canonical_source_path(raw)
+}
+
+/// A Repo or Dir import always names its folder, so a row without one is refused rather than guessed.
+fn is_refused_folder_row(source_kind: ImportSourceKind, item: &v1::ImportItem) -> bool {
+    source_kind == ImportSourceKind::Repo
+        && !is_skipped_item(item)
+        && item_workspace_path(item).is_none()
+}
+
+/// Whether a saved Repo or Dir import has a row that discovery refuses to list.
+pub(super) fn has_refused_folder_import(session: &DesktopSession) -> bool {
+    session.import_manifests().into_iter().any(|manifest| {
+        let source_kind = manifest_source_kind(manifest);
+        source_kind == ImportSourceKind::Repo
+            && is_active_import_status(manifest.status)
+            && manifest.r#ref.as_ref().is_some_and(|r| {
+                let mut items = session.import_items(&r.id).into_iter();
+                items.any(|item| is_refused_folder_row(source_kind, item))
+            })
+    })
 }
 
 pub(super) fn reference_now_ms(session: &DesktopSession) -> i64 {
@@ -208,25 +221,6 @@ pub(super) fn display_item_label(item: &v1::ImportItem, group: ImportItemGroup) 
     }
 }
 
-fn resolve_item_raw_path(
-    manifest: &v1::ImportManifest,
-    item: &v1::ImportItem,
-    source_kind: ImportSourceKind,
-    project_roots: &HashMap<&str, String>,
-) -> Option<String> {
-    extract_item_workspace_path(manifest, item, source_kind).or_else(|| {
-        (classify_import_item_group(item) == ImportItemGroup::Threads)
-            .then(|| {
-                item.project_key
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .and_then(|pk| project_roots.get(pk).cloned())
-            })
-            .flatten()
-    })
-}
-
 pub(super) fn discover_workspaces_from_parts_with_aliases<'a>(
     manifests: &[&'a v1::ImportManifest],
     items_for: impl Fn(&str) -> Vec<&'a v1::ImportItem>,
@@ -243,46 +237,27 @@ pub(super) fn discover_workspaces_from_parts_with_aliases<'a>(
         let Some(manifest_id) = manifest.r#ref.as_ref().map(|r| r.id.as_str()) else {
             continue;
         };
-        let source_kind = manifest
-            .source_ref
-            .as_ref()
-            .and_then(|r| ImportSourceKind::from_ref_kind(&r.kind))
-            .unwrap_or(ImportSourceKind::Repo);
+        let source_kind = manifest_source_kind(manifest);
         let ws_source = source_kind_to_workspace_source(source_kind);
         let items = items_for(manifest_id);
-
-        // Join legacy thread rows lacking `workspace_root` onto their manifest project's root.
-        let mut project_roots: HashMap<&str, String> = HashMap::new();
-        for item in &items {
-            if item.disposition == Some(v1::ImportItemDisposition::Skipped as i32)
-                || parse_skipped_cap_summary(&item.source_path).is_some()
-                || classify_import_item_group(item) != ImportItemGroup::Projects
-            {
-                continue;
-            }
-            if let Some(project_key) = item
-                .project_key
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                && let Some(root) = extract_item_workspace_path(manifest, item, source_kind)
-            {
-                project_roots.entry(project_key).or_insert(root);
-            }
-        }
 
         // Scope known roots strictly to this manifest so onboarding matches daemon resolution.
         let mut raw_aliased: Vec<String> = Vec::new();
         let mut seen_raw: HashSet<String> = HashSet::new();
         let mut item_paths = Vec::with_capacity(items.len());
         for item in items {
-            if item.disposition == Some(v1::ImportItemDisposition::Skipped as i32)
-                || parse_skipped_cap_summary(&item.source_path).is_some()
-            {
+            if is_skipped_item(item) {
                 continue;
             }
-            let Some(raw_path) = resolve_item_raw_path(manifest, item, source_kind, &project_roots)
-            else {
+            if is_refused_folder_row(source_kind, item) {
+                tracing::warn!(
+                    manifest_id,
+                    source_path = %item.source_path,
+                    "refused a folder import whose row names no usable workspace root"
+                );
+                continue;
+            }
+            let Some(raw_path) = item_workspace_path(item) else {
                 continue;
             };
             let aliased = apply_root_aliases(&raw_path, root_aliases);

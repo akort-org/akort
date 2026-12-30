@@ -8,13 +8,15 @@ use akort_daemon_kernel::session::read_migrated_thread_meta;
 use akort_proto::v1::IssueCode;
 
 use super::*;
-use crate::error::not_found;
+use crate::error::{not_found, revision_conflict};
 use crate::harness::session_store::write_migrated_thread_meta;
 use crate::import::worktree_tests::{
     TempDir, admit_with_turns, commit_req, items_of_kind, list_manifest_items, preview_req, pstr,
     stage_req, write_claude_session, write_t3_db,
 };
-use crate::import::{AGENTS, Admitted, commit_import, preview_import, stage_import};
+use crate::import::{
+    AGENTS, Admitted, SOURCE_CHANGED, commit_import, preview_import, stage_import,
+};
 use crate::state::DaemonState;
 use crate::storage::run_detached;
 
@@ -242,7 +244,8 @@ fn stage_and_commit_keep_a_scan_reason_and_hide_every_other_rejection() {
         let assert_conflict = |rejected: Rejection, revision: u64| {
             assert_eq!(rejected.code(), Some(IssueCode::RevisionConflict));
             assert_eq!(rejected.issue().current_revision, Some(revision));
-            assert!(rejected.issue().provider.is_none());
+            let shown = revision_conflict(revision).with_reason(SOURCE_CHANGED);
+            assert_eq!(rejected, shown);
         };
 
         let manifest = preview_import(tx, &preview_req(kind, &path), admit())?

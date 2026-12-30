@@ -4,9 +4,10 @@ use rusqlite::{Connection, params};
 
 use crate::error::DaemonError;
 
-/// One event's share of `event_log_usage.logged_bytes`, over its stored row; [`logged_bytes`] is the same sum before the insert.
+/// One event's share of `event_log_usage.logged_bytes`, over its row as stored, after compression; [`logged_bytes`] is the same sum before the insert.
 pub(super) const LOGGED_BYTES: &str = "octet_length(body) + COALESCE(octet_length(scope), 0)";
 
+/// `body` as stored, after compression.
 pub(super) fn logged_bytes(body: &[u8], scope: &[u8]) -> i64 {
     (body.len() + scope.len()) as i64
 }

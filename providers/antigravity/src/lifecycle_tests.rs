@@ -6,7 +6,7 @@ use akort_daemon_containment::process::ProcfsHost;
 
 fn old_hosts(world: &World) -> AbandonedHosts {
     let root = HostRoot::open(&world.state_dir(), "antigravity");
-    AbandonedHosts::new(vec![root], Duration::from_secs(1))
+    AbandonedHosts::new(root, Duration::from_secs(1))
 }
 
 fn alive(record: &HostRecord) -> bool {
@@ -212,4 +212,38 @@ async fn a_retirement_cut_off_before_the_stop_is_finished_by_the_next_one() {
     assert!(alive(&host_record(&held.0)));
     let outcome = retire(&old_hosts(&world), "a", &held).await.unwrap();
     assert_eq!(outcome, TerminateOutcome::NotRunning);
+}
+
+#[tokio::test]
+async fn a_host_or_binding_record_missing_a_key_is_neither_adopted_nor_retired() {
+    let world = World::new();
+    let agent = world.agent(true);
+    let first = world.unisolated(agent.clone());
+    let held = world.start(&first, &key("a")).await.unwrap();
+    let host = host_record(&held.0);
+    drop(first);
+    let host_file = dir_of(&held.0).join(HOST_FILE);
+    let bindings_file = dir_of(&held.0).join(BINDINGS_FILE);
+    for (path, pointer) in [(&host_file, ""), (&bindings_file, "/0")] {
+        let good = std::fs::read(path).unwrap();
+        let whole: serde_json::Value = serde_json::from_slice(&good).unwrap();
+        for field in whole.pointer(pointer).unwrap().as_object().unwrap().keys() {
+            let mut partial = whole.clone();
+            let record = partial.pointer_mut(pointer).unwrap();
+            record.as_object_mut().unwrap().remove(field).unwrap();
+            std::fs::write(path, partial.to_string()).unwrap();
+            let adopted = world.unisolated(agent.clone());
+            let adopted = adopted.reattach(&key("a"), &held.0).await;
+            assert!(adopted.is_err(), "{field}");
+            let refused = retire(&old_hosts(&world), "a", &held).await;
+            assert!(
+                matches!(&refused, Err(PoolError::Launch(reason)) if reason.contains(field)),
+                "{field}: {refused:?}"
+            );
+            assert!(alive(&host), "{field}");
+        }
+        std::fs::write(path, &good).unwrap();
+    }
+    let last = world.unisolated(agent);
+    assert!(last.reattach(&key("a"), &held.0).await.is_ok());
 }

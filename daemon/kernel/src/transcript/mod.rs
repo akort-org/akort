@@ -1,5 +1,6 @@
 //! The only code that reads or writes transcript rows: owned results, in `(ordinal, id)` order within a thread.
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::ops::RangeInclusive;
 
@@ -10,6 +11,8 @@ use rusqlite::{Connection, Params, Row, params};
 
 use crate::error::{DaemonError, Rejection, issue};
 use crate::import::ImportedThreadScope;
+use crate::state::ref_id;
+use crate::storage::codec;
 
 pub(crate) mod backfill;
 mod derived;
@@ -116,6 +119,7 @@ impl<'a> Transcripts<'a> {
     }
 
     /// Up to `limit` of the thread's `listed` rows past `after`, in `order`; it visits no other row.
+    /// Each row's own key is the one it is stored under, so a caller may go on from it.
     pub fn page(
         &self,
         listed: Listed,
@@ -124,7 +128,13 @@ impl<'a> Transcripts<'a> {
         order: Order,
         limit: usize,
     ) -> Result<Vec<v1::TranscriptItem>, DaemonError> {
-        self.step(listed.walk().steps(order), thread_id, after, limit, item)
+        self.step(
+            listed.walk().steps(order),
+            thread_id,
+            after,
+            limit,
+            keyed_item,
+        )
     }
 
     /// The keys [`Self::page`] would list for [`Listed::Rows`], from the index alone.
@@ -313,13 +323,33 @@ impl Walk {
     }
 }
 
-/// Decodes a row selected as `id, body`.
+/// The id and decoded body of a row selected as `id, body, codec, ..`.
+fn stored_body<'r>(row: &'r Row<'_>) -> Result<(&'r str, Cow<'r, [u8]>), DaemonError> {
+    let id = row.get_ref(0)?.as_str();
+    let id = id.map_err(|error| corrupt("", error))?;
+    let stored = row.get_ref(1)?.as_blob();
+    let stored = stored.map_err(|error| corrupt(id, error))?;
+    let codec = row.get(2).map_err(|error| corrupt(id, error))?;
+    let body = codec::decode(&format_args!("transcript {id}"), codec, stored)?;
+    Ok((id, body))
+}
+
+/// Decodes a row selected as `id, body, codec`.
 fn item(row: &Row<'_>) -> Result<v1::TranscriptItem, DaemonError> {
-    let body = row.get_ref(1)?.as_blob().map_err(|error| {
-        let id = row.get::<_, String>(0).unwrap_or_default();
-        corrupt(&id, error)
-    })?;
-    decode(body).map_err(|error| corrupt(&row.get::<_, String>(0).unwrap_or_default(), error))
+    let (id, body) = stored_body(row)?;
+    decode(&body).map_err(|error| corrupt(id, error))
+}
+
+/// [`item`] of a row selected as `id, body, codec, ordinal`, refused unless it names the key it is stored under.
+fn keyed_item(row: &Row<'_>) -> Result<v1::TranscriptItem, DaemonError> {
+    let item = item(row)?;
+    let stored: ThreadKey = (ordinal(row.get(3)?)?, row.get(0)?);
+    let named = (item.ordinal, ref_id(&item.r#ref));
+    if named != stored {
+        let reason = format!("its body names {named:?}, not ordinal {}", stored.0);
+        return Err(corrupt(&stored.1, reason));
+    }
+    Ok(item)
 }
 
 fn decode(body: &[u8]) -> Result<v1::TranscriptItem, prost::DecodeError> {
@@ -367,6 +397,8 @@ pub fn saturated_range(from: i64, to: i64) -> RangeInclusive<u64> {
     }
 }
 
+#[cfg(test)]
+mod codec_tests;
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub mod test_support;

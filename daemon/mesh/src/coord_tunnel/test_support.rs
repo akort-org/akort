@@ -171,12 +171,10 @@ pub enum Sent {
 /// How the fake relay treats `session_close`, and whether its replies to us are held back.
 #[derive(Default)]
 pub struct RelayMode {
-    /// Predates `session_close`: every signal draws `invalid_body`.
-    pub old: bool,
+    /// Every signal is refused with this error.
+    pub refuse_controls: Option<&'static str>,
     /// The next this many signals are refused for capacity.
     pub reject_controls: u32,
-    /// The next this many in-band fallback closes are refused for capacity.
-    pub reject_fallbacks: u32,
     /// Every write blocks forever, like a WebSocket whose peer stopped reading.
     pub stall: bool,
     /// Self-addressed frames and errors wait in `held` until [`Relay::release`].
@@ -266,15 +264,6 @@ impl TunnelLink for FakeLink {
                 seq: self.seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst),
                 ciphertext: ciphertext.to_vec(),
             });
-        } else if ciphertext == IK_TEARDOWN && self.mode.lock().reject_fallbacks > 0 {
-            self.mode.lock().reject_fallbacks -= 1;
-            let _ = self.sent.send(Sent::Rejected {
-                session_id: session_id.to_owned(),
-                error: RELAY_CAPACITY,
-            });
-            self.reply(TunnelEvent::RelayError {
-                error: RELAY_CAPACITY.into(),
-            });
         } else {
             assert_eq!(dest_node, JOINER);
             let _ = self.sent.send(Sent::Data {
@@ -303,8 +292,8 @@ impl TunnelLink for FakeLink {
             let mut mode = self.mode.lock();
             if stall {
                 None
-            } else if mode.old {
-                Some(RELAY_UNKNOWN_FRAME)
+            } else if mode.refuse_controls.is_some() {
+                mode.refuse_controls
             } else if mode.reject_controls > 0 {
                 mode.reject_controls -= 1;
                 Some(RELAY_CAPACITY)

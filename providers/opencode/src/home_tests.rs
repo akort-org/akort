@@ -25,8 +25,8 @@ use crate::home::{
 };
 use crate::oauth_lease::OAuthLeaseTable;
 use crate::{
-    AgentServe, HOST_ISOLATION_VERSION, HostPid, HostRecord, OpenCodeConfig, OpenCodeLauncher,
-    OpenCodeServe, ProcessServe, ServeBackend, ServeListener, create_private_dir, write_record,
+    AgentServe, HOST_ISOLATION_VERSION, HostPid, HostRecord, OpenCodeConfig, OpenCodeServe,
+    ProcessServe, ServeBackend, ServeListener, create_private_dir, write_record,
 };
 
 type CapturedLaunch = (Option<PathBuf>, BTreeMap<String, String>);
@@ -77,7 +77,6 @@ impl LiveMockBackend {
     pub(crate) fn kill_pid(&self, pid: u32) { self.live.lock().remove(&pid); }
     pub(crate) fn mark_unknown(&self, pid: u32) { self.live.lock().remove(&pid); self.unknown.lock().insert(pid); }
     pub(crate) fn fail_next_stops(&self, count: u32) { *self.fail_stops.lock() = count; }
-    pub(crate) fn insert_live(&self, pid: u32) { self.live.lock().insert(pid); }
 }
 
 async fn read_http_req(sock: &mut tokio::net::TcpStream) -> Option<(String, Vec<u8>)> {
@@ -393,7 +392,7 @@ async fn shared_backend_isolates_runtime_home_and_strips_config_overrides() {
 }
 
 #[tokio::test]
-async fn reattach_and_lookup_refuse_legacy_or_mismatched_host_records() {
+async fn reattach_refuses_a_host_record_naming_another_account_home() {
     let env = TestEnv::new("opencode-reattach-ver");
     let opencode_dir = env.state.join("opencode");
     std::fs::create_dir_all(&opencode_dir).unwrap();
@@ -401,68 +400,166 @@ async fn reattach_and_lookup_refuse_legacy_or_mismatched_host_records() {
     let runtime_home = prepare_agent_runtime_home(&env.state, "agent-1", "oc-acct", &[]).unwrap();
 
     let cfg = env.cfg(BTreeMap::new());
-    let adapter = OpenCodeServe::with_backend(cfg.clone(), Arc::new(CapturingBackend::new(true)));
+    let adapter = OpenCodeServe::with_backend(cfg, Arc::new(CapturingBackend::new(true)));
     let key = session_key("agent-1", "oc-acct");
-    let legacy_dir = opencode_dir.join("legacy-inst");
-    create_private_dir(&legacy_dir).unwrap();
-    let legacy_uri = "http://127.0.0.1:4100#legacy-inst";
-    std::fs::write(legacy_dir.join("host.json"), json!({"control_channel_uri": legacy_uri, "account_key": "oc-acct", "agent_id": "agent-1", "worktree": null, "launcher": null}).to_string()).unwrap();
-    let binding = SessionBinding { resume_attempt_id: "r1".into(), session_gen: 1, session_bind_token: "bind:1".into(), control_channel_uri: Some(legacy_uri.into()) };
-    assert_eq!(adapter.reattach(&key, &binding).await.unwrap_err(), ReattachRefused::Mismatch);
-    let launcher = OpenCodeLauncher::new(cfg, Arc::new(CapturingBackend::new(true)));
-    let legacy_handle = Arc::new(launcher.host(crate::Endpoint::Tcp("http://127.0.0.1:4100".into()), legacy_dir, "pw").unwrap());
-    assert_eq!(launcher.lookup(&legacy_handle, &binding).await.unwrap(), HostLookup::Unknown);
+    let binding = SessionBinding { resume_attempt_id: "r1".into(), session_gen: 1, session_bind_token: "bind:1".into(), control_channel_uri: None };
 
     let mismatch_dir = opencode_dir.join("mismatch-acct");
     create_private_dir(&mismatch_dir).unwrap();
     let mismatch_uri = "http://127.0.0.1:4101#mismatch-acct";
-    write_record(&mismatch_dir, &HostRecord { control_channel_uri: mismatch_uri.into(), account_key: "oc-acct".into(), agent_id: Some("agent-1".into()), worktree: None, launcher: None, isolation_version: HOST_ISOLATION_VERSION, runtime_home: Some(runtime_home), account_home: Some(registered.with_file_name("other-account")) }).unwrap();
+    write_record(&mismatch_dir, &HostRecord { control_channel_uri: mismatch_uri.into(), account_key: "oc-acct".into(), agent_id: Some("agent-1".into()), worktree: Some(env.wt.clone()), launcher: None, isolation_version: HOST_ISOLATION_VERSION, runtime_home, account_home: Some(registered.with_file_name("other-account")) }).unwrap();
     assert_eq!(adapter.reattach(&key, &SessionBinding { control_channel_uri: Some(mismatch_uri.into()), ..binding }).await.unwrap_err(), ReattachRefused::Mismatch);
 }
 
 #[tokio::test]
-async fn oauth_predecessor_lease_without_instance_id_reattaches_writes_back_and_hands_off() {
-    let env = TestEnv::new("opencode-oauth-predecessor-v2");
+async fn oauth_reattached_session_writes_back_and_hands_off_on_terminate() {
+    let env = TestEnv::new("opencode-oauth-reattach-handoff");
     let oauth_home = env.register_auth(
-        "acct-predec",
+        "acct-handoff",
         br#"{"opencode":{"type":"oauth","access":"access_1","refresh":"refresh_1","expires":1000}}"#,
     ).await;
     let backend = Arc::new(LiveMockBackend::new());
     let adapter = OpenCodeServe::with_backend(env.cfg(BTreeMap::new()), backend.clone());
     let spec = env.spec();
-    let key1 = session_key("agent-1", "acct-predec");
+    let key1 = session_key("agent-1", "acct-handoff");
     let binding1 = SessionBinding::fresh(adapter.prepare(&key1, &spec).await.unwrap());
     let launch1 = adapter.spawn(&key1, &spec, &binding1).await.unwrap();
     let uri1 = launch1.control_channel_uri.as_deref().unwrap();
-    let (_, inst_id) = uri1.rsplit_once('#').unwrap();
     let host1 = adapter.supervisor().launcher().connect(uri1).await.unwrap();
-    let rt1 = prepare_agent_runtime_home(&env.state, "agent-1", "acct-predec", &[]).unwrap();
+    let rt1 = prepare_agent_runtime_home(&env.state, "agent-1", "acct-handoff", &[]).unwrap();
 
     let lease_path = env.state.join("opencode/oauth-owners").join(format!("{}.json", OAuthLeaseTable::lease_key(&oauth_home)));
-    let mut lease_json: Value = serde_json::from_slice(&std::fs::read(&lease_path).unwrap()).unwrap();
-    assert!(lease_json.as_object_mut().unwrap().remove("host_instance_id").is_some());
-    std::fs::write(&lease_path, serde_json::to_vec(&lease_json).unwrap()).unwrap();
-
-    let table = OAuthLeaseTable::new(&env.state.join("opencode"));
-    assert!(table.lease_record_for_runtime(&oauth_home, &rt1, inst_id, None).unwrap().is_none());
-    let after_none: Value = serde_json::from_slice(&std::fs::read(&lease_path).unwrap()).unwrap();
-    assert!(after_none.get("host_instance_id").is_none());
-
     write_auth(&rt1, br#"{"opencode":{"type":"oauth","access":"access_2","refresh":"refresh_2","expires":2000}}"#);
 
     let restarted = OpenCodeServe::with_backend(env.cfg(BTreeMap::new()), backend.clone());
     let reattached = restarted.reattach(&key1, &binding1).await.unwrap();
-    let backfilled: Value = serde_json::from_slice(&std::fs::read(&lease_path).unwrap()).unwrap();
-    assert_eq!(backfilled["host_instance_id"], json!(inst_id));
-
     restarted.terminate(&reattached.launch).await.unwrap();
     assert!(!backend.is_alive(&host1.pid));
     assert!(!lease_path.exists());
     let synced = read_auth(&oauth_home);
     assert_eq!((synced["opencode"]["access"].as_str(), synced["opencode"]["refresh"].as_str(), synced["opencode"]["expires"].as_i64()), (Some("access_2"), Some("refresh_2"), Some(2000)));
 
-    launch_session(&restarted, &session_key("agent-2", "acct-predec"), &spec).await.unwrap();
-    let rt2 = prepare_agent_runtime_home(&env.state, "agent-2", "acct-predec", &[]).unwrap();
+    launch_session(&restarted, &session_key("agent-2", "acct-handoff"), &spec).await.unwrap();
+    let rt2 = prepare_agent_runtime_home(&env.state, "agent-2", "acct-handoff", &[]).unwrap();
     let seeded = read_auth(&rt2);
     assert_eq!((seeded["opencode"]["access"].as_str(), seeded["opencode"]["refresh"].as_str(), seeded["opencode"]["expires"].as_i64()), (Some("access_2"), Some("refresh_2"), Some(2000)));
+}
+
+#[tokio::test]
+async fn incomplete_or_old_host_record_is_refused_and_its_host_left_running() {
+    let env = TestEnv::new("opencode-host-record-refused");
+    env.register_auth(
+        "acct-rec",
+        br#"{"opencode":{"type":"oauth","access":"a1","refresh":"r1","expires":1000}}"#,
+    )
+    .await;
+    let backend = Arc::new(LiveMockBackend::new());
+    let adapter = OpenCodeServe::with_backend(env.cfg(BTreeMap::new()), backend.clone());
+    let (key, spec) = (session_key("agent-1", "acct-rec"), env.spec());
+    let binding = SessionBinding::fresh(adapter.prepare(&key, &spec).await.unwrap());
+    let launch = adapter.spawn(&key, &spec, &binding).await.unwrap();
+    let uri = launch.control_channel_uri.as_deref().unwrap();
+    let host = adapter.supervisor().launcher().connect(uri).await.unwrap();
+    let host_file = host.dir.join("host.json");
+    let good = std::fs::read(&host_file).unwrap();
+    let record: Value = serde_json::from_slice(&good).unwrap();
+
+    let without = |field: &str| {
+        let mut record = record.clone();
+        assert!(
+            record.as_object_mut().unwrap().remove(field).is_some(),
+            "{field}"
+        );
+        record
+    };
+    let mut old_version = record.clone();
+    old_version["isolation_version"] = json!(HOST_ISOLATION_VERSION - 1);
+    let mut unscoped = record.clone();
+    unscoped["worktree"] = Value::Null;
+    for (reason, bad) in [
+        ("isolation_version", without("isolation_version")),
+        ("runtime_home", without("runtime_home")),
+        ("account_home", without("account_home")),
+        ("agent_id", without("agent_id")),
+        ("worktree", without("worktree")),
+        ("launcher", without("launcher")),
+        ("isolation version 1", old_version),
+        ("names no worktree", unscoped),
+    ] {
+        let bytes = serde_json::to_vec(&bad).unwrap();
+        std::fs::write(&host_file, &bytes).unwrap();
+        let fresh = OpenCodeServe::with_backend(env.cfg(BTreeMap::new()), backend.clone());
+        assert_eq!(
+            fresh.reattach(&key, &binding).await.unwrap_err(),
+            ReattachRefused::Mismatch,
+            "{reason}"
+        );
+        let launcher = fresh.supervisor().launcher();
+        assert_eq!(
+            launcher.lookup(&host, &binding).await.unwrap(),
+            HostLookup::Unknown,
+            "{reason}"
+        );
+        let Err(PoolError::Launch(refusal)) = launcher.connect(uri).await else {
+            panic!("connect must refuse: {reason}");
+        };
+        assert!(refusal.contains(reason), "{refusal}");
+        assert!(
+            matches!(
+                fresh.terminate(&launch).await,
+                Err(PoolError::BindingMismatch(_))
+            ),
+            "{reason}"
+        );
+        assert!(backend.is_alive(&host.pid), "{reason}");
+        assert_eq!(std::fs::read(&host_file).unwrap(), bytes, "{reason}");
+    }
+
+    std::fs::write(&host_file, &good).unwrap();
+    let fresh = OpenCodeServe::with_backend(env.cfg(BTreeMap::new()), backend);
+    fresh.reattach(&key, &binding).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_stored_binding_missing_a_key_is_refused() {
+    let env = TestEnv::new("opencode-binding-keys");
+    env.register_auth(
+        "acct-bind",
+        br#"{"openai":{"type":"api","key":"sk-static"}}"#,
+    )
+    .await;
+    let adapter =
+        OpenCodeServe::with_backend(env.cfg(BTreeMap::new()), Arc::new(LiveMockBackend::new()));
+    let (key, spec) = (session_key("agent-1", "acct-bind"), env.spec());
+    let binding = SessionBinding::fresh(adapter.prepare(&key, &spec).await.unwrap());
+    let launch = adapter.spawn(&key, &spec, &binding).await.unwrap();
+    let launcher = adapter.supervisor().launcher();
+    let host = launcher
+        .connect(launch.control_channel_uri.as_deref().unwrap())
+        .await
+        .unwrap();
+    let path = host.dir.join("bindings.json");
+    let whole: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert!(matches!(
+        launcher.lookup(&host, &binding).await,
+        Ok(HostLookup::Held(_))
+    ));
+    for field in [
+        "resume_attempt_id",
+        "session_gen",
+        "session_bind_token",
+        "control_channel_uri",
+        "unbound",
+    ] {
+        let mut partial = whole.clone();
+        assert!(
+            partial[0].as_object_mut().unwrap().remove(field).is_some(),
+            "{field}"
+        );
+        std::fs::write(&path, partial.to_string()).unwrap();
+        let Err(PoolError::Launch(reason)) = launcher.lookup(&host, &binding).await else {
+            panic!("a binding without {field} must be refused");
+        };
+        assert!(reason.contains(field), "{reason}");
+    }
 }

@@ -251,10 +251,9 @@ pub struct AttemptBinding {
     pub repo_root: Option<String>,
     pub owner_epoch: u64,
     /// The baseline enforced on a live adoption; a reconcile, re-adoption or owner reassignment that changes it stales the attempt.
-    #[serde(default)]
+    #[serde(deserialize_with = "Option::deserialize")]
     pub adopted_at_sha: Option<String>,
     /// Paths already dirty in a shared workspace at adoption; they are not the lane's own edits.
-    #[serde(default)]
     pub adopted_dirty: Vec<String>,
 }
 
@@ -684,5 +683,23 @@ impl VerifyConfig {
         let previous = DIR_SYNCS.replace(Some(Vec::new()));
         let value = work();
         (value, DIR_SYNCS.replace(previous).unwrap_or_default())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::AttemptBinding;
+
+    #[test]
+    fn a_binding_missing_an_adoption_field_is_refused() {
+        let whole = serde_json::to_value(AttemptBinding::default()).unwrap();
+        let decoded = serde_json::from_value::<AttemptBinding>(whole.clone()).unwrap();
+        assert_eq!(decoded, AttemptBinding::default());
+        for field in ["adopted_at_sha", "adopted_dirty"] {
+            let mut partial = whole.clone();
+            partial.as_object_mut().unwrap().remove(field).unwrap();
+            let refused = serde_json::from_value::<AttemptBinding>(partial).unwrap_err();
+            assert!(refused.to_string().contains(field), "{refused}");
+        }
     }
 }

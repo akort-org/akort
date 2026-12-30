@@ -183,14 +183,6 @@ fn ensure_input(tid: &str, idx: usize, cx: &mut App) -> (String, String, Entity<
     (id, quoted, entity)
 }
 
-pub fn render_composer_citation_strip(
-    thread_id: &str,
-    _window: &mut Window,
-    cx: &mut App,
-) -> Option<Div> {
-    render_composer_citation_strip_for_app(thread_id, cx)
-}
-
 pub fn render_composer_citation_strip_for_app(thread_id: &str, cx: &mut App) -> Option<Div> {
     let n = cx
         .try_global::<ComposerCitationsState>()

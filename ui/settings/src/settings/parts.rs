@@ -102,7 +102,6 @@ pub(crate) fn link_row(
 }
 
 /// A closed section that still shows its value; `body` is built only while it is open.
-#[allow(dead_code, reason = "the page lanes build on it")]
 pub(crate) fn disclosure_row(
     key: impl Into<SharedString>,
     title: impl Into<SharedString>,
@@ -147,7 +146,6 @@ pub(crate) fn disclosure_row(
 }
 
 /// A menu of choices; `value` is the text shown while it is closed, also when no option has it.
-#[allow(dead_code, reason = "the page lanes build on it")]
 pub(crate) fn select<T: Clone + 'static>(
     session: &DesktopSession,
     id: impl Into<SharedString>,
@@ -354,7 +352,6 @@ pub(crate) fn anchor_target(
 }
 
 /// Opens the disclosure `key` once when a deep link names `anchor`; the owner can close it again.
-#[allow(dead_code, reason = "the page lanes build on it")]
 pub(crate) fn open_at_anchor(
     session: &DesktopSession,
     anchor: &SettingsAnchor,

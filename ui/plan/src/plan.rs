@@ -41,7 +41,7 @@ use toolbar::{render_plan_summary_strip, render_toolbar};
 pub use badges::{PlanBadgeKind, PlanNodeBadge, node_wave4_badges};
 pub use camera::plan_canvas_viewport;
 pub use card::dag_card_border_color;
-pub use summary::{PLAN_SUMMARY_STRIP_H, PlanPhaseGroup, PlanSummaryStrip, compute_plan_summary};
+pub use summary::PLAN_SUMMARY_STRIP_H;
 
 const PLAN_CARD_W: f32 = 220.0;
 const PLAN_CARD_H: f32 = 112.0;

@@ -45,21 +45,10 @@ fn workspace_basename_and_deterministic_project_keys() {
     assert_eq!(k_sym, format!("workspace-{}", hash8("/home/dev/!!!")));
     assert_eq!(t_sym, "!!!");
 
-    assert_eq!(legacy_posix_cwd_project_key("/home/dev/horizonmc"), None);
-    assert_eq!(legacy_posix_cwd_project_key("/"), None);
-
     let win = r"C:\Users\dev\horizonmc";
     let (wk, wt) = deterministic_cwd_project_key(win);
     assert_eq!(wk, format!("horizonmc-{}", hash8(win)));
     assert_eq!(wt, "horizonmc");
-
-    #[cfg(unix)]
-    assert_eq!(
-        legacy_posix_cwd_project_key(win),
-        Some(format!("c--users-dev-horizonmc-{}", hash8(win)))
-    );
-    #[cfg(windows)]
-    assert_eq!(legacy_posix_cwd_project_key(win), None);
 }
 
 #[test]

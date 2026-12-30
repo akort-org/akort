@@ -107,10 +107,6 @@ impl DesktopSession {
         });
     }
 
-    pub fn disable_watcher(&mut self, target: &AgentTarget, cx: &mut Context<Self>) {
-        self.set_watcher_enabled(target, false, cx);
-    }
-
     pub fn pin_to_grid(&mut self, agent_id: &str, cx: &mut Context<Self>) -> PinGridOutcome {
         let outcome = pin_or_toggle_grid_agent(&mut self.pinned_grid_ids, agent_id);
         match outcome {

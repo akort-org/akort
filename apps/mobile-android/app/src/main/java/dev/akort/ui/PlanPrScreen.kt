@@ -153,7 +153,7 @@ fun PlanPrScreen(
     val prCiChecks = remember(state.needsYouItems) {
         state.needsYouItems.filter { it.kind == NeedsYouKind.FailedCi && it.desktopOutcome == null }
     }
-    val retiredHosts = remember(state.pairedHosts) { state.pairedHosts.filter { it.retiredIntentCount > 0L } }
+    val retiredHosts = remember(state.pairedHosts) { state.pairedHosts.filter { it.hasRetiredIntents } }
     val selectedMission = state.missions.firstOrNull { it.id == selectedMissionId } ?: state.missions.firstOrNull()
     val resolvedNewMissionThreadId = selectedMission?.rootThreadId ?: manualThreadId.trim()
 
@@ -853,12 +853,16 @@ fun PlanPrScreen(
                                     verticalArrangement = Arrangement.spacedBy(4.dp)
                                 ) {
                                     Text(
-                                        text = pluralStringResource(
-                                            R.plurals.retired_intents_count,
-                                            host.retiredIntentCount.toInt(),
-                                            host.retiredIntentCount.toInt(),
-                                            host.envId
-                                        ),
+                                        text = if (host.retiredIntentsUnreadable) {
+                                            stringResource(R.string.inbox_retired_unreadable, host.envId)
+                                        } else {
+                                            pluralStringResource(
+                                                R.plurals.retired_intents_count,
+                                                host.retiredIntentCount.toInt(),
+                                                host.retiredIntentCount.toInt(),
+                                                host.envId
+                                            )
+                                        },
                                         style = MaterialTheme.typography.labelMedium,
                                         color = AkortColors.Reconnect
                                     )

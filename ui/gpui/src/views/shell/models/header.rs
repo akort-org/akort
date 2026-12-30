@@ -13,7 +13,7 @@ use crate::views::sidebar::thread_state;
 use akort_ui_kit::project_icon::project_wants_favicon;
 use akort_ui_kit::theme::AgentState;
 use akort_ui_session::favicon_cache::{FaviconCache, FaviconState, favicon_cache_key};
-use akort_ui_session::project_index::project_label_from_id;
+use akort_ui_session::project_index::project_display_name;
 use akort_ui_session::session::{DesktopSession, PanelTab};
 
 #[derive(Clone, PartialEq)]
@@ -130,7 +130,7 @@ impl ThreadProject {
             .as_ref()
             .map(|p| p.name.trim())
             .filter(|name| !name.is_empty())
-            .map_or_else(|| project_label_from_id(id), str::to_owned);
+            .map_or_else(|| project_display_name(id), str::to_owned);
         Some(Self {
             id: id.to_owned(),
             name,

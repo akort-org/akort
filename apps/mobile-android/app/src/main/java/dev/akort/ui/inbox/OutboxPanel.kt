@@ -42,7 +42,7 @@ fun OutboxPanel(
     var editingItem by remember { mutableStateOf<PendingOutboxItem?>(null) }
     var editBody by remember { mutableStateOf("") }
     var cancellingItem by remember { mutableStateOf<PendingOutboxItem?>(null) }
-    val retiredHosts = state.pairedHosts.filter { it.retiredIntentCount > 0 }
+    val retiredHosts = state.pairedHosts.filter { it.hasRetiredIntents }
 
     Surface(
         modifier = Modifier
@@ -307,7 +307,11 @@ private fun RetiredIntentsRow(
             verticalArrangement = Arrangement.spacedBy(4.dp)
         ) {
             Text(
-                text = stringResource(R.string.inbox_outbox_retired, host.retiredIntentCount, host.envId),
+                text = if (host.retiredIntentsUnreadable) {
+                    stringResource(R.string.inbox_retired_unreadable, host.envId)
+                } else {
+                    stringResource(R.string.inbox_outbox_retired, host.retiredIntentCount, host.envId)
+                },
                 style = MaterialTheme.typography.labelMedium,
                 color = AkortColors.Reconnect
             )

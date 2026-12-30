@@ -20,20 +20,10 @@ use akort_ui_session::session::{
 pub use accounts::found_row_id_at;
 #[doc(hidden)]
 pub use accounts::{awaits_account_search, dismiss_inside_step};
-pub use akort_ui_session::projects_cache::{
-    RESERVED_WORKSPACE_KIND, apply_create_project_receipt, build_create_project_command,
-    cached_projects_for_env, cached_projects_snapshot, last_created_project_id,
-    last_created_project_id_for_env, merge_projects_page_for_tests, open_create_project_flow,
-    should_offer_create_project, submit_create_project,
-};
 pub use shell::{OnboardingStageGeometry, onboarding_stage_geometry};
 pub use step_start::{PICK_WORKSPACE_NOTICE, launch_first_thread_from_onboarding};
 
 use step_start::{DIRECT_DESCRIPTION, START_AS_LABEL, WORKFLOW_FIRST_DESCRIPTION};
-
-pub fn reset_onboarding_ui_state() {
-    akort_ui_session::projects_cache::reset();
-}
 
 pub fn all_onboarding_user_facing_copy() -> Vec<&'static str> {
     let mut copy = vec![

@@ -9,14 +9,14 @@ use super::umcode_support::{Imported, Rig, within};
 use crate::import::MANIFESTS;
 use crate::plan_engine::commit_dag::CommitDagOutcome;
 use crate::plan_engine::verify::{StopAt, VerifyConfig, run_one};
+use crate::storage::codec;
 
-/// Every entity, transcript and meta row and the internal state, without the counters and the docs index a removal keeps.
+/// Every entity, decoded transcript and meta row and the internal state, without the counters and the docs index a removal keeps.
 async fn everything(rig: &Rig) -> BTreeMap<String, String> {
     let read = rig.daemon.query_ledger(|sql| {
         let mut found = BTreeMap::new();
         for query in [
             "SELECT 'entity ' || kind || ' ' || id, hex(body) FROM entities",
-            "SELECT 'transcript ' || id, hex(body) FROM transcript_items",
             "SELECT 'binding ' || project_id, repo_root FROM project_repo_bindings",
             "SELECT 'meta ' || key, value FROM meta
              WHERE key NOT LIKE 'docs!_rev:%' ESCAPE '!' AND key NOT LIKE 'docs!_invalid:%' ESCAPE '!'",
@@ -27,6 +27,15 @@ async fn everything(rig: &Rig) -> BTreeMap<String, String> {
                 let (key, value): (String, String) = row?;
                 found.insert(key, value);
             }
+        }
+        let mut rows = sql.prepare("SELECT id, codec, body FROM transcript_items")?;
+        let mut rows = rows.query([])?;
+        while let Some(row) = rows.next()? {
+            let key = format!("transcript {}", row.get::<_, String>(0)?);
+            let stored: Vec<u8> = row.get(2)?;
+            let body = codec::decode(&key, row.get(1)?, &stored)?;
+            let body = format!("{body:x?}");
+            found.insert(key, body);
         }
         Ok(found)
     });

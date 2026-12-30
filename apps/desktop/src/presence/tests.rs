@@ -26,7 +26,10 @@ struct Host {
 impl Host {
     /// At a socket of its own state directory, so its akortd is ours from the start.
     fn new(answers: impl IntoIterator<Item = Answer>) -> Self {
-        let dir = TempDir::new("presence");
+        Self::ours(answers, TempDir::new("presence"))
+    }
+
+    fn ours(answers: impl IntoIterator<Item = Answer>, dir: TempDir) -> Self {
         let path = dir.path().join("akortd.sock");
         Self::at(dir, BackendMode::Unix { path }, answers)
     }
@@ -102,10 +105,22 @@ fn event(event: Event) -> Reply {
     Ok(v1::DesktopEvent { event: Some(event) })
 }
 
-fn supervised(managed: bool, tray: Option<i32>) -> Reply {
+fn supervised(dir: &TempDir, managed: bool) -> Reply {
     event(Event::Supervision(v1::DesktopSupervision {
         managed,
-        tray,
+        state_dir: canonical(dir),
+        ..Default::default()
+    }))
+}
+
+fn canonical(dir: &TempDir) -> String {
+    let path = std::fs::canonicalize(dir.path()).unwrap();
+    path.display().to_string()
+}
+
+fn nameless() -> Reply {
+    event(Event::Supervision(v1::DesktopSupervision {
+        managed: true,
         ..Default::default()
     }))
 }
@@ -130,13 +145,15 @@ async fn attaching_backs_off_to_five_seconds_and_starts_over_once_akortd_answere
     assert_eq!(pauses, [250, 500, 1000, 2000, 4000, 5000, 5000]);
     assert!(seen.is_empty());
 
-    let host = Host::new([
+    let dir = TempDir::new("presence");
+    let answers = [
         refused(),
         refused(),
-        ended([supervised(true, None)]),
+        ended([supervised(&dir, true)]),
         ended([Err("reset".into())]),
         ended([]),
-    ]);
+    ];
+    let host = Host::ours(answers, dir);
     let (pauses, seen) = host.pauses(Duration::from_millis(4000)).await;
     assert_eq!(pauses, [250, 500, 250, 500, 1000]);
     let tray = TrayIcon::Pending;
@@ -146,29 +163,52 @@ async fn attaching_backs_off_to_five_seconds_and_starts_over_once_akortd_answere
     );
 }
 
+fn incompatible() -> Answer {
+    Err(ClientError::IncompatibleProtocol("unknown service".into()))
+}
+
 #[tokio::test(start_paused = true)]
-async fn an_older_akortd_is_external_and_asked_again_every_minute() {
-    let old = || Err(ClientError::IncompatibleProtocol("unknown service".into()));
-    let (_open, newer) = stream([supervised(true, Some(v1::DesktopTrayState::Visible as i32))]);
-    let host = Host::new([old(), old(), newer]);
-    let (pauses, seen) = host.pauses(Duration::from_secs(300)).await;
-    assert_eq!(pauses, [60_000, 60_000], "and an open stream is kept");
-    let external = PresenceEvent::Host(BackgroundHost::External);
-    let tray = TrayIcon::Visible;
-    let managed = PresenceEvent::Host(BackgroundHost::Managed { tray });
-    assert_eq!(seen, [external, external, managed]);
+async fn an_akortd_without_the_desktop_service_fails_the_startup() {
+    for host in [Host::new([incompatible()]), Host::found([incompatible()])] {
+        let owner = host.fence.owner().get();
+        let (settled, waited, seen) = host.settle().await;
+        let error = settled.unwrap_err();
+        assert!(error.contains("cannot serve desktops"), "{error}");
+        assert_eq!(waited, Duration::ZERO);
+        assert_eq!(seen, [PresenceEvent::Host(BackgroundHost::Unknown)]);
+        assert_eq!(host.fence.owner().get(), owner, "it proves nothing");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_akortd_that_lost_the_desktop_service_locks_the_setting_until_one_serves_it() {
+    let dir = TempDir::new("presence");
+    let (_open, back) = stream([supervised(&dir, true)]);
+    let answers = [
+        ended([supervised(&dir, true)]),
+        incompatible(),
+        incompatible(),
+        back,
+    ];
+    let host = Host::ours(answers, dir);
+    let (pauses, seen) = host.pauses(Duration::from_secs(20)).await;
+    assert_eq!(pauses, [250, 500, 1000]);
+    let unknown = PresenceEvent::Host(BackgroundHost::Unknown);
+    let managed = PresenceEvent::Host(PENDING);
+    assert_eq!(seen, [managed, unknown, managed]);
 }
 
 #[tokio::test(start_paused = true)]
 async fn raise_and_quit_reach_the_window_and_quit_ends_the_presence() {
+    let dir = TempDir::new("presence");
     let (_open, answer) = stream([
-        supervised(false, None),
+        supervised(&dir, false),
         event(Event::Raise(v1::RaiseDesktop {})),
         Ok(v1::DesktopEvent { event: None }),
         event(Event::Quit(v1::QuitDesktop {})),
         event(Event::Raise(v1::RaiseDesktop {})),
     ]);
-    let host = Host::new([answer]);
+    let host = Host::ours([answer], dir);
     let (events, mut seen) = unbounded_channel();
     host.run(&events).await;
     let expected = [
@@ -181,15 +221,6 @@ async fn raise_and_quit_reach_the_window_and_quit_ends_the_presence() {
     assert!(host.fence.quit_requested(), "latched without a marker");
 }
 
-fn serving(dir: &TempDir) -> Reply {
-    let state_dir = std::fs::canonicalize(dir.path()).unwrap();
-    event(Event::Supervision(v1::DesktopSupervision {
-        managed: true,
-        state_dir: state_dir.display().to_string(),
-        ..Default::default()
-    }))
-}
-
 const ATTACHED: Result<Readiness, String> = Ok(Readiness::Attached);
 const PENDING: BackgroundHost = BackgroundHost::Managed {
     tray: TrayIcon::Pending,
@@ -198,7 +229,7 @@ const PENDING: BackgroundHost = BackgroundHost::Managed {
 #[tokio::test(start_paused = true)]
 async fn the_startup_learns_whose_akortd_it_found_from_the_one_stream_it_keeps() {
     let other = TempDir::new("presence-other");
-    let (_open, answer) = stream([serving(&other)]);
+    let (_open, answer) = stream([supervised(&other, true)]);
     let host = Host::found([answer]);
     let external = vec![PresenceEvent::Host(BackgroundHost::External)];
     assert_eq!(host.settle().await, (ATTACHED, Duration::ZERO, external));
@@ -206,17 +237,11 @@ async fn the_startup_learns_whose_akortd_it_found_from_the_one_stream_it_keeps()
     assert_eq!(host.attached.lock().unwrap().len(), 1);
 
     let host = Host::found([]);
-    let (_open, answer) = stream([serving(&host.dir)]);
+    let (_open, answer) = stream([supervised(&host.dir, true)]);
     host.answers.lock().unwrap().push_back(answer);
     let managed = vec![PresenceEvent::Host(PENDING)];
     assert_eq!(host.settle().await, (ATTACHED, Duration::ZERO, managed));
     assert_eq!(host.fence.owner().get(), Ownership::Ours);
-
-    let old = Err(ClientError::IncompatibleProtocol("unknown service".into()));
-    let host = Host::found([old]);
-    let external = vec![PresenceEvent::Host(BackgroundHost::External)];
-    assert_eq!(host.settle().await, (ATTACHED, Duration::ZERO, external));
-    assert!(host.fence.owner().get().may_start(), "supervised as before");
 }
 
 #[tokio::test(start_paused = true)]
@@ -265,20 +290,37 @@ async fn a_quit_ends_the_startup() {
 #[tokio::test(start_paused = true)]
 async fn a_known_mismatch_outlives_its_stream_and_a_silent_successor() {
     let other = TempDir::new("presence-other");
-    let host = Host::found([ended([serving(&other)]), ended([supervised(true, None)])]);
+    let host = Host::found([ended([supervised(&other, true)]), ended([nameless()])]);
     let (_, seen) = host.pauses(Duration::from_secs(2)).await;
-    assert_eq!(seen, [PresenceEvent::Host(BackgroundHost::External); 2]);
+    let hosts = [BackgroundHost::External, BackgroundHost::Unknown];
+    assert_eq!(seen, hosts.map(PresenceEvent::Host));
     assert_eq!(host.fence.owner().get(), Ownership::Foreign);
+}
 
-    let host = Host::found([ended([supervised(true, None)])]);
-    let (_, seen) = host.pauses(Duration::from_secs(1)).await;
-    assert_eq!(seen, [PresenceEvent::Host(BackgroundHost::Unknown)]);
+#[tokio::test(start_paused = true)]
+async fn a_supervision_report_without_a_state_dir_fails_the_startup() {
+    for found in [true, false] {
+        let (_open, answer) = stream([nameless()]);
+        let host = if found {
+            Host::found([answer])
+        } else {
+            Host::new([answer])
+        };
+        let owner = host.fence.owner().get();
+        let (settled, waited, seen) = host.settle().await;
+        let error = settled.unwrap_err();
+        assert!(error.contains("names no state directory"), "{error}");
+        assert_eq!(waited, Duration::ZERO);
+        assert_eq!(seen, [PresenceEvent::Host(BackgroundHost::Unknown)]);
+        assert_eq!(host.fence.owner().get(), owner, "it proves nothing");
+    }
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_quit_missed_while_detached_still_quits_without_attaching_again() {
-    let (open, answer) = stream([supervised(true, None)]);
-    let host = Host::new([answer]);
+    let dir = TempDir::new("presence");
+    let (open, answer) = stream([supervised(&dir, true)]);
+    let host = Host::ours([answer], dir);
     let (events, mut seen) = unbounded_channel();
     let quit_while_detached = async {
         tokio::time::sleep(Duration::from_secs(1)).await;

@@ -20,7 +20,7 @@ use crate::import::{
     AGENTS, IMPORT_THREAD_PREFIX, MCP_SERVERS, MISSIONS, PINS, PROJECTS, TRANSCRIPT,
 };
 use crate::state::Entity;
-use crate::storage::Tx;
+use crate::storage::{Tx, codec};
 
 /// The stored revision of every created transcript row, `None` while it was not found.
 pub(super) type StoredRows<'a> = HashMap<&'a str, Option<u64>>;
@@ -147,7 +147,7 @@ fn each_row(
     Ok(())
 }
 
-pub(super) const TRANSCRIPT_ROWS: &str = "SELECT id, body FROM transcript_items
+pub(super) const TRANSCRIPT_ROWS: &str = "SELECT id, codec, body FROM transcript_items
      WHERE thread_id IN (SELECT value FROM json_each(?1))
         OR id IN (SELECT value FROM json_each(?2))";
 
@@ -170,8 +170,9 @@ pub(super) fn extra_transcripts(
                 extra += 1;
                 return Ok(());
             };
-            let body = row.get_ref(1)?.as_blob().map_err(rusqlite::Error::from)?;
-            let item = v1::TranscriptItem::decode(body)?;
+            let stored = row.get_ref(2)?.as_blob().map_err(rusqlite::Error::from)?;
+            let body = codec::decode(&format_args!("transcript {id}"), row.get(1)?, stored)?;
+            let item = v1::TranscriptItem::decode(&*body)?;
             *revision = item.r#ref.map(|current| current.revision);
             Ok(())
         })?;

@@ -1,5 +1,4 @@
 //! Streaming unified-diff parser: added-line scanning over `git diff -p -U0` with bounded memory.
-#![allow(dead_code)]
 
 use std::io::{BufRead, ErrorKind};
 use std::ops::Range;

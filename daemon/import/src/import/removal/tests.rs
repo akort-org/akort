@@ -1,5 +1,6 @@
 //! Whether an import may be removed, against a count over every stored row.
 
+mod compressed;
 mod umcode;
 
 use std::collections::{BTreeMap, HashSet};

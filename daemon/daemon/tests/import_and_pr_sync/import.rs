@@ -2770,11 +2770,8 @@ fn disposition_of(item: &v1::ImportItem) -> v1::ImportItemDisposition {
 fn import_items(daemon: &AkortDaemon, id: &str) -> Vec<v1::ImportItem> {
     let conn = rusqlite::Connection::open_with_flags(daemon.database_path(), ledger())
         .expect("open ledger");
-    akort_daemon::import::list_items(&conn, id, None)
-        .expect("items")
-        .into_iter()
-        .map(|(_, item)| item)
-        .collect()
+    let (items, _) = akort_daemon::import::list_items_with_cut(&conn, id, None).expect("items");
+    items.into_iter().map(|(_, item)| item).collect()
 }
 
 fn dispositions(
@@ -2906,7 +2903,6 @@ CREATE TABLE projection_threads (thread_id TEXT PRIMARY KEY, project_id TEXT, ti
 CREATE TABLE projection_thread_messages (message_id TEXT PRIMARY KEY, thread_id TEXT, turn_id TEXT, role TEXT, text TEXT,
   is_streaming INTEGER, created_at TEXT, updated_at TEXT);
 CREATE TABLE projection_thread_sessions (thread_id TEXT PRIMARY KEY, status TEXT, active_turn_id TEXT);
-CREATE TABLE projection_turns (thread_id TEXT, turn_id TEXT, state TEXT);
 CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, project_id TEXT, title TEXT,
   default_provider TEXT, created_at TEXT, updated_at TEXT, archived_at TEXT, deleted_at TEXT, payload_json TEXT);
 CREATE TABLE orchestration_v2_projection_messages (message_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, run_id TEXT,
@@ -3064,7 +3060,6 @@ INSERT INTO projection_thread_messages VALUES
   ('m5', 't-deleted', 'u4', 'user', 'deleted question', 0, '2026-01-01T00:00:01Z', '2026-01-01'),
   ('m6', 't-sys', 'u5', 'system', 'system only', 0, '2026-01-01T00:00:01Z', '2026-01-01');
 INSERT INTO projection_thread_sessions VALUES ('t-ok', 'stopped', NULL), ('t-live', 'running', 'u2');
-INSERT INTO projection_turns VALUES ('t-ok', 'u1', 'completed'), ('t-turn', 'u3', 'pending');
 INSERT INTO orchestration_v2_projection_threads (thread_id, project_id, title, created_at, updated_at, payload_json) VALUES
   ('v2-ok', 'p1', 'v2', '2026-01-01', '2026-01-01', '{{}}'),
   ('v2-run', 'p1', 'run', '2026-01-01', '2026-01-01', '{{}}'),
@@ -3086,6 +3081,15 @@ INSERT INTO orchestration_v2_projection_provider_sessions VALUES ('v2-ok', 'stop
     ))
     .expect("rows");
     drop(conn);
+}
+
+fn add_t3_turns(dir: &Path) {
+    let conn = rusqlite::Connection::open(dir.join("statev2.sqlite")).expect("open t3 db");
+    conn.execute_batch(
+        "CREATE TABLE projection_turns (thread_id TEXT, turn_id TEXT, state TEXT);
+         INSERT INTO projection_turns VALUES ('t-ok', 'u1', 'completed'), ('t-turn', 'u3', 'pending');",
+    )
+    .expect("turns");
 }
 
 /// A T3 snapshot directory: `statev2.sqlite` plus MCP definitions in `settings.json` and `mcp.json`.
@@ -3116,9 +3120,21 @@ fn sidecars(dir: &Path) -> Vec<String> {
 
 #[tokio::test]
 async fn t3_code_snapshot_imports_quiesced_threads_and_inert_mcp_without_touching_the_source() {
+    import_t3_snapshot(false).await;
+}
+
+#[tokio::test]
+async fn t3_code_snapshot_with_a_turns_table_imports_the_same() {
+    import_t3_snapshot(true).await;
+}
+
+async fn import_t3_snapshot(has_turns_table: bool) {
     let (_dir, daemon) = seeded("import-t3");
     let source = TestDir::new("import-t3-src");
     let root = t3_snapshot(source.path(), false);
+    if has_turns_table {
+        add_t3_turns(source.path());
+    }
     let before = tree_state(source.path());
 
     let id = import_id(&preview_as(&daemon, &owner(), "t3_code", &root).await);

@@ -8,7 +8,7 @@ mod submission;
 mod submission_tests;
 pub(crate) mod turns;
 
-use akort_client::{ClientError, QueueEdit, Rpc, SendOptions, StoreSnapshot};
+use akort_client::{ClientError, QueueEdit, Rpc, StoreSnapshot};
 use gpui::{App, Context};
 
 use super::DesktopSession;
@@ -174,32 +174,6 @@ impl DesktopSession {
             cx.notify();
         }
         self.reconcile_outgoing(cx);
-    }
-
-    pub fn send_message_with_ux(
-        &mut self,
-        thread_id: String,
-        body: String,
-        options: SendOptions,
-        cx: &mut Context<Self>,
-    ) {
-        let trimmed = body.trim().to_owned();
-        if trimmed.is_empty() {
-            return;
-        }
-        let mode = options.delivery_mode;
-        if mode.is_some_and(|mode| self.refuse_blocked_mode(&thread_id, mode, cx)) {
-            return;
-        }
-        let draft = self.expected_draft_snapshot(&thread_id, &body);
-        if let Some(mut submission) = self.begin_submission(&thread_id, draft, cx) {
-            let extras = OutgoingExtras {
-                citations: options.citations.clone(),
-                ..Default::default()
-            };
-            self.publish_outgoing(&mut submission, trimmed.clone(), extras, cx);
-            self.dispatch_submission(submission, trimmed, options, cx);
-        }
     }
 
     pub fn clear_context_for_thread(&mut self, thread_id: String, cx: &mut Context<Self>) {

@@ -444,10 +444,6 @@ pub struct ApnsSink {
     inner: Option<Arc<ApnsInner>>,
 }
 
-/// Keeps `Arc::new(ApnsSink)` meaning "unconfigured", as it did when the sink was a unit stub.
-#[allow(non_upper_case_globals)]
-pub const ApnsSink: ApnsSink = ApnsSink::unconfigured();
-
 impl fmt::Debug for ApnsSink {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ApnsSink")
@@ -662,10 +658,6 @@ pub struct FcmSink {
     inner: Option<Arc<FcmInner>>,
 }
 
-/// Keeps `Arc::new(FcmSink)` meaning "unconfigured", as it did when the sink was a unit stub.
-#[allow(non_upper_case_globals)]
-pub const FcmSink: FcmSink = FcmSink::unconfigured();
-
 impl fmt::Debug for FcmSink {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("FcmSink")
@@ -715,15 +707,6 @@ impl PushSink for FcmSink {
 
     fn ready(&self) -> bool {
         self.inner.is_some()
-    }
-}
-
-/// Unconfigured provider sinks: kept for callers that only know the kind.
-pub fn sink_for(kind: PushSinkKind) -> Arc<dyn PushSink> {
-    match kind {
-        PushSinkKind::Memory => Arc::new(MemorySink::new()),
-        PushSinkKind::Apns => Arc::new(ApnsSink::unconfigured()),
-        PushSinkKind::Fcm => Arc::new(FcmSink::unconfigured()),
     }
 }
 
@@ -2211,10 +2194,8 @@ mod tests {
     async fn unconfigured_sinks_are_not_ready_and_fail_closed() {
         let apns_target = wake_target(Platform::Apns, "secret-token");
         let fcm_target = wake_target(Platform::Fcm, "secret-token");
-        let sinks: [(Arc<dyn PushSink>, &PushTarget); 4] = [
-            (sink_for(PushSinkKind::Apns), &apns_target),
-            (sink_for(PushSinkKind::Fcm), &fcm_target),
-            (Arc::new(ApnsSink), &apns_target),
+        let sinks: [(Arc<dyn PushSink>, &PushTarget); 2] = [
+            (Arc::new(ApnsSink::unconfigured()), &apns_target),
             (Arc::new(FcmSink::unconfigured()), &fcm_target),
         ];
         for (sink, target) in sinks {
@@ -2224,7 +2205,6 @@ mod tests {
                 Err(PushError::Unavailable)
             );
         }
-        assert!(sink_for(PushSinkKind::Memory).ready());
     }
 
     #[test]

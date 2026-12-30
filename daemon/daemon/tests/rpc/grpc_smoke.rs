@@ -5,6 +5,7 @@ use akort_daemon::fixture::ids;
 use akort_daemon::v1;
 use akort_daemon::v1::client_frame::Frame as Out;
 use akort_daemon::v1::server_frame::Frame as In;
+use akort_daemon_kernel::storage::codec;
 use akort_rpc::v1::artifact_service_client::ArtifactServiceClient;
 use akort_rpc::v1::browser_service_client::BrowserServiceClient;
 use akort_rpc::v1::environment_service_client::EnvironmentServiceClient;
@@ -15,6 +16,7 @@ use akort_rpc::v1::pr_service_client::PrServiceClient;
 use akort_rpc::v1::routing_service_client::RoutingServiceClient;
 use akort_rpc::v1::search_service_client::SearchServiceClient;
 use akort_rpc::v1::tree_service_client::TreeServiceClient;
+use common::stored::*;
 use common::*;
 use tokio_stream::StreamExt;
 
@@ -1147,6 +1149,44 @@ async fn unauthenticated_loopback_grpc_calls_are_rejected() {
     shutdown(daemon);
 }
 
+#[test]
+fn the_secret_scan_sees_inside_compressed_bodies() {
+    const SENTINEL: &str = "sentinel-secret-5d1e";
+    let dir = TestDir::new("scan-control");
+    let daemon = open_seeded(&dir, clock());
+    let path = daemon.database_path().to_owned();
+    shutdown(daemon);
+    assert_eq!(rows_holding(&path, SENTINEL), 0);
+
+    let filler: String = (0..200).map(|n| format!("filler line {n}; ")).collect();
+    let raw = format!("{filler}{SENTINEL}{filler}");
+    let stored = codec::encode(raw.as_bytes(), codec::MIN_ROW_BYTES).expect("encode");
+    assert_eq!(stored.codec, 1);
+    let conn = rusqlite::Connection::open(&path).expect("open sqlite");
+    for (row, insert) in [
+        "event_log (environment_id, stream_epoch, cursor, event_id, aggregate_kind, aggregate_id, body, codec) VALUES ('e', 's', 1, 'control', 'k', 'a', ?1, 1)",
+        "state_snapshots (key, cursor, body, codec) VALUES ('control', 1, ?1, 1)",
+        "transcript_items (id, thread_id, ordinal, body, updated_cursor, codec) VALUES ('control', 't', 1, ?1, 1, 1)",
+    ]
+    .iter()
+    .enumerate()
+    {
+        conn.execute(&format!("INSERT INTO {insert}"), [&stored.body[..]])
+            .expect("insert control row");
+        assert_eq!(raw_rows_holding(&conn, SENTINEL), 0, "a raw scan is blind");
+        assert_eq!(rows_holding(&path, SENTINEL), row as i64 + 1, "{insert}");
+    }
+    for (table, _) in ENCODED {
+        conn.execute_batch(&format!(
+            "SAVEPOINT s; UPDATE {table} SET body = x'ff' WHERE codec = 1"
+        ))
+        .expect("corrupt the control row");
+        compressed_rows_holding(&conn, SENTINEL).expect_err("an undecodable body fails the scan");
+        conn.execute_batch("ROLLBACK TO s; RELEASE s")
+            .expect("restore");
+    }
+}
+
 #[tokio::test]
 async fn pairing_persists_only_the_credential_verifier() {
     const DEVICE: &str = "device-tablet";
@@ -1193,18 +1233,7 @@ async fn pairing_persists_only_the_credential_verifier() {
         v1::IssueCode::IdempotencyConflict,
     );
 
-    let holding = |needle: &str| {
-        let blob = format!("CAST('{needle}' AS BLOB)");
-        count(
-            &daemon,
-            &format!(
-                "SELECT (SELECT COUNT(*) FROM receipts WHERE instr(request, {blob}) > 0 OR instr(receipt, {blob}) > 0)
-                      + (SELECT COUNT(*) FROM event_log WHERE instr(body, {blob}) > 0)
-                      + (SELECT COUNT(*) FROM entities WHERE instr(body, {blob}) > 0)
-                      + (SELECT COUNT(*) FROM state_snapshots WHERE instr(CAST(body AS BLOB), {blob}) > 0)"
-            ),
-        )
-    };
+    let holding = |needle: &str| rows_holding(daemon.database_path(), needle);
     assert!(holding(DEVICE) >= 2, "the scan can see pairing rows");
     assert_eq!(holding(SECRET), 0, "no raw credential bytes persist");
     assert_eq!(
@@ -1374,35 +1403,17 @@ async fn legacy_pairing_credentials_are_upgraded_and_scrubbed_on_open() {
             )
             .expect("seed legacy device entity");
         }
-        let raw_snapshot: String = conn
-            .query_row(
-                "SELECT body FROM state_snapshots WHERE key = 'internal'",
-                [],
-                |row| row.get(0),
-            )
-            .expect("read internal snapshot");
-        let mut snapshot: serde_json::Value =
-            serde_json::from_str(&raw_snapshot).expect("parse snapshot");
-        let obj = snapshot.as_object_mut().expect("snapshot object");
-        obj.remove("credential_verifier_version");
-        obj.remove("devices_requiring_repair");
-        let creds = obj
-            .get_mut("device_credentials")
-            .and_then(|v| v.as_object_mut())
-            .expect("device_credentials map");
-        creds.insert(
-            DEVICE.into(),
-            serde_json::Value::String(legacy_sha256(SECRET)),
-        );
-        creds.insert(
-            ORPHAN.into(),
-            serde_json::Value::String(legacy_sha256(ORPHAN_SECRET)),
-        );
-        conn.execute(
-            "UPDATE state_snapshots SET body = ?1 WHERE key = 'internal'",
-            rusqlite::params![serde_json::to_string(&snapshot).expect("serialize snapshot")],
-        )
-        .expect("write legacy snapshot");
+        edit_snapshot(&conn, |snapshot| {
+            let obj = snapshot.as_object_mut().expect("snapshot object");
+            obj.remove("credential_verifier_version");
+            obj.remove("devices_requiring_repair");
+            let creds = obj
+                .get_mut("device_credentials")
+                .and_then(|v| v.as_object_mut())
+                .expect("device_credentials map");
+            creds.insert(DEVICE.into(), legacy_sha256(SECRET).into());
+            creds.insert(ORPHAN.into(), legacy_sha256(ORPHAN_SECRET).into());
+        });
         let seeded_raw: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM receipts WHERE instr(request, CAST(?1 AS BLOB)) > 0",
@@ -1418,16 +1429,7 @@ async fn legacy_pairing_credentials_are_upgraded_and_scrubbed_on_open() {
 
     let daemon = open_seeded(&dir, clock());
     let holding = |daemon: &akort_daemon::AkortDaemon, needle: &str| {
-        let blob = format!("CAST('{needle}' AS BLOB)");
-        count(
-            daemon,
-            &format!(
-                "SELECT (SELECT COUNT(*) FROM receipts WHERE instr(request, {blob}) > 0 OR instr(receipt, {blob}) > 0)
-                      + (SELECT COUNT(*) FROM event_log WHERE instr(body, {blob}) > 0)
-                      + (SELECT COUNT(*) FROM entities WHERE instr(body, {blob}) > 0)
-                      + (SELECT COUNT(*) FROM state_snapshots WHERE instr(CAST(body AS BLOB), {blob}) > 0)"
-            ),
-        )
+        rows_holding(daemon.database_path(), needle)
     };
     assert!(holding(&daemon, DEVICE) >= 2, "scan can see device rows");
     assert_eq!(
@@ -1974,29 +1976,14 @@ async fn legacy_sha256_shaped_secret_is_unconditionally_scrubbed_by_format_versi
             rusqlite::params![DEVICE, device.encode_to_vec(), (head + 2) as i64],
         )
         .expect("seed device entity");
-        let raw_snapshot: String = conn
-            .query_row(
-                "SELECT body FROM state_snapshots WHERE key = 'internal'",
-                [],
-                |row| row.get(0),
-            )
-            .expect("read snapshot");
-        let mut snapshot: serde_json::Value =
-            serde_json::from_str(&raw_snapshot).expect("parse snapshot");
-        let obj = snapshot.as_object_mut().expect("snapshot object");
-        obj.remove("credential_verifier_version");
-        obj.get_mut("device_credentials")
-            .and_then(|v| v.as_object_mut())
-            .expect("device_credentials")
-            .insert(
-                DEVICE.into(),
-                serde_json::Value::String(legacy_sha256(SECRET)),
-            );
-        conn.execute(
-            "UPDATE state_snapshots SET body = ?1 WHERE key = 'internal'",
-            rusqlite::params![serde_json::to_string(&snapshot).expect("serialize")],
-        )
-        .expect("write snapshot");
+        edit_snapshot(&conn, |snapshot| {
+            let obj = snapshot.as_object_mut().expect("snapshot object");
+            obj.remove("credential_verifier_version");
+            obj.get_mut("device_credentials")
+                .and_then(|v| v.as_object_mut())
+                .expect("device_credentials")
+                .insert(DEVICE.into(), legacy_sha256(SECRET).into());
+        });
     }
 
     let daemon = open_seeded(&dir, clock());
@@ -2022,17 +2009,8 @@ async fn legacy_sha256_shaped_secret_is_unconditionally_scrubbed_by_format_versi
         ),
         1
     );
-    let blob = format!("CAST('{SECRET}' AS BLOB)");
     assert_eq!(
-        count(
-            &daemon,
-            &format!(
-                "SELECT (SELECT COUNT(*) FROM receipts WHERE instr(request, {blob}) > 0 OR instr(receipt, {blob}) > 0)
-                      + (SELECT COUNT(*) FROM event_log WHERE instr(body, {blob}) > 0)
-                      + (SELECT COUNT(*) FROM entities WHERE instr(body, {blob}) > 0)
-                      + (SELECT COUNT(*) FROM state_snapshots WHERE instr(CAST(body AS BLOB), {blob}) > 0)"
-            )
-        ),
+        rows_holding(daemon.database_path(), SECRET),
         0,
         "zero raw sha256-shaped secret bytes in SQL"
     );
@@ -5807,6 +5785,7 @@ async fn pasted_account_credentials_never_reach_sqlite() {
 
     let _ = stop.send(());
     server.await.expect("join").expect("serve");
+    let database = daemon.database_path().to_owned();
     shutdown(daemon);
     for needle in [
         PASTED_KEY,
@@ -5822,6 +5801,7 @@ async fn pasted_account_credentials_never_reach_sqlite() {
             Vec::<std::path::PathBuf>::new(),
             "{needle} persisted"
         );
+        assert_eq!(rows_holding(&database, needle), 0, "{needle} persisted");
     }
 }
 

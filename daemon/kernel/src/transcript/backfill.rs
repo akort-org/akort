@@ -106,7 +106,7 @@ fn copy(tx: &Transaction<'_>) -> Result<i64, DaemonError> {
             if named != *id {
                 return Err(corrupt(id, format!("its body names {named:?}")));
             }
-            write::insert(tx, id, &item, body, *updated_cursor)?;
+            write::insert(tx, id, &item, body, *updated_cursor, None)?;
         }
         copied += batch.len() as i64;
         let Some((id, ..)) = batch.into_iter().next_back() else {

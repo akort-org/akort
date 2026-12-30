@@ -18,7 +18,6 @@ pub const FOLDED_RAIL_W: f32 = 60.0;
 pub const FOLDED_COORDINATOR_W: f32 = 512.0;
 pub const MANAGEMENT_LIST_W: f32 = 280.0;
 pub const PORTRAIT_NARROW_MAX: f32 = 900.0;
-pub const LAPTOP_MIN: f32 = 1280.0;
 pub const EXPANDED_MIN: f32 = 1680.0;
 pub const WIDE_MIN: f32 = 2400.0;
 pub const WIDE_COORDINATOR_W: f32 = 800.0;
@@ -110,8 +109,6 @@ pub struct LayoutRects {
     pub type_bump: f32,
     pub composer_radius: f32,
 }
-
-pub type ShellLayout = LayoutRects;
 
 impl LayoutRects {
     /// False only while a landscape window has the Control Panel collapsed.

@@ -165,7 +165,6 @@ fn check_transport(outer: Definition<'_>) -> Option<Checked> {
             MigrationMcpTransport::Stdio {
                 command: command.to_owned(),
                 args: args.into_iter().map(str::to_owned).collect(),
-                cwd: None,
                 safe_env,
             }
         }

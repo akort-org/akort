@@ -27,7 +27,6 @@ use akort_ui_kit::layout::{LayoutMode, LayoutRects};
 use akort_ui_kit::theme;
 use akort_ui_session::favicon_cache::{FaviconCache, FaviconSurface};
 use akort_ui_session::project_index::{ProjectIndex, project_index};
-use akort_ui_session::projects_cache;
 use akort_ui_session::session::DesktopSession;
 use akort_ui_work::needs_you;
 
@@ -37,7 +36,7 @@ pub use pulse::{HostPulse, ProviderQuota, host_pulse, provider_quotas};
 use rows::{Head, HomeList, Row, Rows, page_row};
 pub use threads::{MAX_THREADS_PER_PROJECT, ThreadState, thread_state, thread_summary};
 use triage::HomeRequests;
-pub use triage::{MAX_TRIAGE_CARDS, relative_age, requests_for_project};
+pub use triage::{MAX_TRIAGE_CARDS, requests_for_project};
 
 const PAGE_W: f32 = 1080.0;
 const PAGE_PAD: f32 = 24.0;
@@ -356,7 +355,7 @@ fn render_no_projects(session: &DesktopSession, cx: &mut Context<DesktopSession>
                 components::primary_button("home-add-project", "Add project")
                     .debug_selector(|| "home-add-project".to_owned())
                     .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
-                        projects_cache::open_create_project_flow(s, cx);
+                        s.open_create_project_flow(cx);
                     })),
             )
             .child(

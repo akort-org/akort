@@ -43,7 +43,7 @@ pub use source::{
     Uncontained, contained_dir, contained_path, contained_repo, strip_windows_verbatim,
 };
 use store::{ImportRecord, ImportRow, State};
-pub use store::{list_items, list_items_with_cut, list_manifests, list_manifests_with_cut};
+pub use store::{list_items_with_cut, list_manifests_with_cut};
 
 /// Writes a quiesced rollback-mode SQLite database at `path` for cross-crate parity fixtures.
 #[doc(hidden)]
@@ -95,6 +95,10 @@ fn add_t3_lookup_indexes(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
 pub const MAX_MIGRATED_THREAD_MESSAGES: usize = 500;
 const UNSCRUBBED_MIGRATION_REDACTED: &str =
     "[Content redacted during migration due to unparsed sensitive text]";
+const SOURCE_CHANGED: &str =
+    "The import source changed after its preview. Preview the import again.";
+const ITEM_DRIFTED: &str =
+    "A selected item is gone or was moved to another project or folder. Preview the import again.";
 const IMPORT_PREFERENCES_META_KEY: &str = "import.preferences";
 
 #[doc(hidden)]
@@ -358,74 +362,30 @@ pub fn stage_import(tx: &mut Tx, request: &v1::StageImportRequest, admitted: Adm
             .iter()
             .map(|item| (item.source_path.as_str(), item))
             .collect();
-        let mut canonical_owners: HashMap<String, String> = row
-            .record
-            .items
-            .iter()
-            .filter(|item| scanned_by_path.contains_key(item.source_path.as_str()))
-            .map(|item| {
-                let owner_id = item
-                    .r#ref
-                    .as_ref()
-                    .map(|r| r.id.clone())
-                    .unwrap_or_else(|| item.source_path.clone());
-                (item.source_path.clone(), owner_id)
-            })
-            .collect();
         let requested_selected: HashSet<&str> = request
             .selected_item_ids
             .iter()
             .map(String::as_str)
             .collect();
-        let mut extra_selected_ids: Vec<String> = Vec::new();
-        let mut vanished = 0;
+        let is_wanted = |item: &v1::ImportItem| {
+            requested_selected.is_empty()
+                || requested_selected.contains(item.source_path.as_str())
+                || item
+                    .r#ref
+                    .as_ref()
+                    .is_some_and(|r| requested_selected.contains(r.id.as_str()))
+        };
+        let skipped = Some(v1::ImportItemDisposition::Skipped as i32);
+        // Before the dispositions below, which would hide an item whose new place is a duplicate.
+        let previewed = row.record.items.iter();
+        let selected = previewed.filter(|item| is_wanted(item) && item.disposition != skipped);
+        let paths = selected.clone().map(|item| item.source_path.as_str());
+        let has_drifted = consistency::has_drifted(selected.clone(), plan)
+            || worktree_collapse::leads_elsewhere(&paths.collect(), plan, &BTreeMap::new());
         for item in &mut row.record.items {
-            let disp = if let Some(scanned) = scanned_by_path.get(item.source_path.as_str()) {
-                snapshot_item_disposition(tx, scanned, plan, &copied)?
-            } else if let Some(canonical_path) = plan.project_source_aliases.get(&item.source_path)
-                && let Some(scanned) = scanned_by_path.get(canonical_path.as_str())
-            {
-                let was_selected = requested_selected.contains(item.source_path.as_str())
-                    || item
-                        .r#ref
-                        .as_ref()
-                        .is_some_and(|r| requested_selected.contains(r.id.as_str()));
-                if let Some(owner_id) = canonical_owners.get(canonical_path) {
-                    if was_selected {
-                        extra_selected_ids.push(owner_id.clone());
-                    }
-                    v1::ImportItemDisposition::Skipped
-                } else {
-                    let owner_id = item
-                        .r#ref
-                        .as_ref()
-                        .map(|r| r.id.clone())
-                        .unwrap_or_else(|| canonical_path.clone());
-                    canonical_owners.insert(canonical_path.clone(), owner_id);
-                    if was_selected {
-                        extra_selected_ids.push(canonical_path.clone());
-                    }
-                    item.source_path = canonical_path.clone();
-                    if let Some(meta) = plan.item_meta.get(canonical_path) {
-                        item.project_key = meta.project_key.clone();
-                        item.workspace_root = meta.workspace_root.clone();
-                        item.title = Some(meta.title.clone());
-                        item.detail = Some(meta.detail.clone());
-                    }
-                    snapshot_item_disposition(tx, scanned, plan, &copied)?
-                }
-            } else {
-                let is_wanted = requested_selected.is_empty()
-                    || requested_selected.contains(item.source_path.as_str())
-                    || item
-                        .r#ref
-                        .as_ref()
-                        .is_some_and(|r| requested_selected.contains(r.id.as_str()));
-                if row.kind == SourceKind::T3Code && is_wanted && consistency::is_thread(item) {
-                    consistency::mark_vanished(item);
-                    vanished += 1;
-                }
-                v1::ImportItemDisposition::Skipped
+            let disp = match scanned_by_path.get(item.source_path.as_str()) {
+                Some(scanned) => snapshot_item_disposition(tx, scanned, plan, &copied)?,
+                None => v1::ImportItemDisposition::Skipped,
             };
             item.disposition = Some(disp as i32);
         }
@@ -438,25 +398,20 @@ pub fn stage_import(tx: &mut Tx, request: &v1::StageImportRequest, admitted: Adm
             }
         }
         if !request.selected_item_ids.is_empty() {
-            let mut effective_selected = request.selected_item_ids.clone();
-            for extra in extra_selected_ids {
-                if !effective_selected.contains(&extra) {
-                    effective_selected.push(extra);
-                }
-            }
-            row.record.apply_selection(&effective_selected);
-            row.record.selected_item_ids = effective_selected;
+            row.record.apply_selection(&request.selected_item_ids);
+            row.record.selected_item_ids = request.selected_item_ids.clone();
         } else {
             row.record.selected_item_ids.clear();
             row.record.apply_selection(&[]);
         }
         if row.kind == SourceKind::T3Code {
-            let skipped = Some(v1::ImportItemDisposition::Skipped as i32);
             let selected = |_, item: &v1::ImportItem| {
                 item.selected != Some(false) && item.disposition != skipped
             };
             consistency::check_preview(&row.record.items, selected, plan, &BTreeMap::new())?;
-            consistency::warn_vanished(vanished);
+        }
+        if has_drifted {
+            return Err(drifted(&row));
         }
         if let Some(manifest) = row.record.manifest.as_mut() {
             manifest.duplicate_count = duplicate_count;
@@ -599,22 +554,31 @@ fn advance(
     Ok(from)
 }
 
+/// The source is no longer the one that `row`, already advanced, was previewed from.
+fn stale(row: &ImportRow) -> Rejection {
+    revision_conflict(row.record.revision().saturating_sub(1)).with_reason(SOURCE_CHANGED)
+}
+
+/// Like `stale`, for a selected item that is not there any more or has another project or folder.
+fn drifted(row: &ImportRow) -> Rejection {
+    stale(row).with_reason(ITEM_DRIFTED)
+}
+
 /// Root-identity fence for repos and dirs, content fence for sessions; live-safe root containment fence for snapshots.
 fn fence(row: &ImportRow, scan: Result<Scan, Rejection>) -> Result<Scan, Rejection> {
-    let stale = || revision_conflict(row.record.revision().saturating_sub(1));
     let scan = scan.map_err(|rejection| {
         if rejection.issue().provider.is_some() {
             rejection
         } else {
-            stale()
+            stale(row)
         }
     })?;
     let Some(expected) = row.record.fingerprint.as_ref() else {
-        return Err(stale());
+        return Err(stale(row));
     };
     if row.kind.is_snapshot() {
         if scan.path != row.path || !source::unchanged(row.kind, &scan.path, expected) {
-            return Err(stale());
+            return Err(stale(row));
         }
         return Ok(scan);
     }
@@ -622,7 +586,7 @@ fn fence(row: &ImportRow, scan: Result<Scan, Rejection>) -> Result<Scan, Rejecti
         || !expected.same_source(row.kind, &scan.fingerprint)
         || !source::unchanged(row.kind, &scan.path, &scan.fingerprint)
     {
-        return Err(stale());
+        return Err(stale(row));
     }
     if matches!(row.kind, SourceKind::Repo | SourceKind::Dir) {
         let actual_dest = scan
@@ -638,39 +602,19 @@ fn fence(row: &ImportRow, scan: Result<Scan, Rejection>) -> Result<Scan, Rejecti
         } else {
             row.kind
         };
-        match (
+        let (Some(exp_dest), Some(exp_fp)) = (
             row.record.resolved_workspace_root.as_deref(),
             row.record.resolved_fingerprint.as_ref(),
-        ) {
-            (Some(exp_dest), Some(exp_fp)) => {
-                if actual_dest != exp_dest
-                    || !exp_fp.same_source(dest_kind, actual_fp)
-                    || !source::unchanged(dest_kind, exp_dest, actual_fp)
-                {
-                    return Err(stale());
-                }
-            }
-            (None, None) => {
-                let recorded_dest = row
-                    .record
-                    .items
-                    .first()
-                    .and_then(|i| i.workspace_root.as_deref());
-                if let Some(prev_dest) = recorded_dest
-                    && prev_dest != row.path
-                    && scan.resolved_workspace_root.as_deref() != Some(prev_dest)
-                {
-                    return Err(stale());
-                }
-                if let (Some(dest), Some(resolved_fp)) = (
-                    scan.resolved_workspace_root.as_deref(),
-                    scan.resolved_fingerprint.as_ref(),
-                ) && !source::unchanged(SourceKind::Repo, dest, resolved_fp)
-                {
-                    return Err(stale());
-                }
-            }
-            (Some(_), None) | (None, Some(_)) => return Err(stale()),
+        ) else {
+            return Err(stale(row));
+        };
+        if actual_dest != exp_dest || !source::resolves_to(&row.path, exp_dest) {
+            return Err(drifted(row));
+        }
+        if !exp_fp.same_source(dest_kind, actual_fp)
+            || !source::unchanged(dest_kind, exp_dest, actual_fp)
+        {
+            return Err(stale(row));
         }
     }
     Ok(scan)
@@ -795,6 +739,8 @@ fn create_transcript(
 #[doc(hidden)]
 pub mod test_support;
 
+#[cfg(test)]
+mod worktree_change_tests;
 #[cfg(test)]
 mod worktree_direct_tests;
 #[cfg(test)]

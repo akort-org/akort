@@ -9,7 +9,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use akort_daemon::clock::ManualClock;
 use akort_daemon::containment::egress::{
-    DnsResolver, EgressPolicy, ResolveFuture, enumerate_host_ips, spawn_egress_proxy,
+    DnsResolver, EgressPolicy, HostAddressProvider, ResolveFuture, SystemHostAddresses,
+    spawn_egress_proxy,
 };
 use akort_daemon::containment::{
     ContainmentError, ContainmentMode, ContainmentPolicy, ENV_AGENT_ID, ENV_AGENT_TOKEN,
@@ -508,7 +509,9 @@ async fn local_worker_owner_channel_denied() {
         spawn_mock_http_server(trap_listener, trap_hits.clone(), "akort-blocked-trap");
 
     let synthetic_host_ip: IpAddr = "93.184.216.34".parse().expect("synthetic host ip");
-    let enumerated_host_ips: Vec<String> = enumerate_host_ips()
+    let enumerated_host_ips: Vec<String> = SystemHostAddresses
+        .host_addresses()
+        .expect("host addresses")
         .into_iter()
         .filter(|ip| !ip.is_loopback())
         .take(4)
@@ -525,7 +528,7 @@ async fn local_worker_owner_channel_denied() {
     });
     let egress_policy = EgressPolicy::new()
         .with_host_ip(synthetic_host_ip)
-        .with_allowed_test_target(allowed_addr);
+        .with_trusted_upstream(allowed_addr);
     let egress_sock_path = agent_sock_dir.join("egress.sock");
     let egress_proxy = spawn_egress_proxy(&egress_sock_path, egress_policy, resolver)
         .await

@@ -375,17 +375,9 @@ private struct PairedHostConnectCard: View {
                 }
             }
 
-            if host.retiredIntentCount > 0 {
+            if host.hasRetiredIntents {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(
-                        InboxFormat.render(
-                            String(localized: "inbox.outbox.retired_intents_summary", table: "Inbox"),
-                            [
-                                "host": host.envId,
-                                "count": "\(host.retiredIntentCount)"
-                            ]
-                        )
-                    )
+                    Text(InboxFormat.retiredIntentsSummary(host))
                     .font(AkortTypography.metadata)
                     .foregroundStyle(AkortColor.reconnect)
                     Text(String(localized: "inbox.outbox.retired_intents_note", table: "Inbox"))

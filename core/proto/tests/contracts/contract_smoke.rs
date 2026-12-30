@@ -745,7 +745,6 @@ fn checked_id_and_time_conversions() {
         nanos: 1_000_000_000,
     };
     assert!(akort_proto::timestamp_to_utc("at", &invalid).is_err());
-    assert!(akort_proto::require_timestamp("at", None).is_err());
 }
 
 #[test]

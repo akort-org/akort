@@ -13,7 +13,6 @@ use akort_ui_kit::components;
 use akort_ui_kit::project_icon::render_project_icon;
 use akort_ui_kit::theme::{self, radius};
 use akort_ui_session::favicon_cache::{FaviconCache, FaviconSurface};
-use akort_ui_session::projects_cache;
 use akort_ui_session::session::DesktopSession;
 
 const TILE_GAP: f32 = 4.0;
@@ -71,7 +70,7 @@ fn render_new_project_tile(cx: &mut Context<DesktopSession>) -> AnyElement {
     .border_color(theme::CARD_EDGE)
     .hover(|s| s.border_color(theme::HOVER_EDGE))
     .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
-        projects_cache::open_create_project_flow(s, cx);
+        s.open_create_project_flow(cx);
     }))
     .into_any_element()
 }

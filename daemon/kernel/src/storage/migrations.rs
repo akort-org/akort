@@ -83,6 +83,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
         21,
         include_str!("../../migrations/0021_windows_repo_root_paths.sql"),
     ),
+    (22, include_str!("../../migrations/0022_body_codec.sql")),
 ];
 
 /// The newest schema version this binary ships; a database recording anything newer fails closed.

@@ -71,26 +71,27 @@ pub(crate) type Stored = (
 pub(crate) fn recounted(sql: &Connection) -> Stored {
     let mut stmt = sql
         .prepare(
-            "SELECT id, thread_id, ordinal, turn_id, marker_id, import_scope, updated_cursor, body
+            "SELECT id, body, codec, thread_id, ordinal, turn_id, marker_id, import_scope, updated_cursor
              FROM transcript_items ORDER BY id",
         )
         .expect("rows");
-    let read = stmt.query_map([], |row| {
-        let columns = (
+    let mut stored = stmt.query([]).expect("rows");
+    type Row = (String, String, i64, String, String, String, i64);
+    let columns = |row: &rusqlite::Row<'_>| -> rusqlite::Result<Row> {
+        Ok((
             row.get(0)?,
-            row.get(1)?,
-            row.get(2)?,
             row.get(3)?,
             row.get(4)?,
             row.get(5)?,
             row.get(6)?,
-        );
-        Ok((columns, row.get::<_, Vec<u8>>(7)?))
-    });
+            row.get(7)?,
+            row.get(8)?,
+        ))
+    };
     let (mut rows, mut expected_refs) = (Vec::new(), BTreeSet::new());
-    for read in read.expect("rows") {
-        let (row, body): ((String, String, i64, String, String, String, i64), _) =
-            read.expect("row");
+    while let Some(read) = stored.next().expect("row") {
+        let (_, body) = super::stored_body(read).expect("stored body");
+        let row = columns(read).expect("columns");
         let item = super::decode(&body).expect("body");
         let columns = super::derived::Columns::of(&item).expect("columns");
         let expected = (

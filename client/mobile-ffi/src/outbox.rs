@@ -27,9 +27,7 @@ struct StoredIntent {
     client_request_id: String,
     method: String,
     payload: Vec<u8>,
-    #[serde(default)]
     expected_revision: u64,
-    #[serde(default)]
     owner_epoch: u64,
 }
 
@@ -41,9 +39,7 @@ pub(crate) struct StoredOutboxEntry {
     pub created_at_ms: i64,
     pub environment_id: String,
     pub device_id: String,
-    #[serde(default)]
     pub expected_revision: u64,
-    #[serde(default)]
     pub owner_epoch: u64,
 }
 
@@ -154,7 +150,7 @@ impl MobileDeviceStorage {
             .clone()
     }
 
-    fn scope_file(dir: &Path, scope: &DeviceScope) -> PathBuf {
+    pub(crate) fn scope_file(dir: &Path, scope: &DeviceScope) -> PathBuf {
         let key = format!(
             "{}__{}__{}",
             sanitize(&scope.environment_id),
@@ -169,12 +165,15 @@ impl MobileDeviceStorage {
             return Ok(ScopedBlob::default());
         };
         let path = Self::scope_file(dir, scope);
-        if !path.exists() {
-            return Ok(ScopedBlob::default());
-        }
-        let raw = fs::read(&path).map_err(|e| MobileError::Storage {
-            message: format!("read {}: {e}", path.display()),
-        })?;
+        let raw = match fs::read(&path) {
+            Ok(raw) => raw,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(ScopedBlob::default()),
+            Err(e) => {
+                return Err(MobileError::Storage {
+                    message: format!("read {}: {e}", path.display()),
+                });
+            }
+        };
         serde_json::from_slice(&raw).map_err(|e| MobileError::Storage {
             message: format!("decode {}: {e}", path.display()),
         })
@@ -233,15 +232,6 @@ impl MobileDeviceStorage {
             message: format!("encode outbox: {e}"),
         })?;
         write_atomic_private(&path, &encoded)
-    }
-
-    pub fn enqueue_offline_queue(
-        &self,
-        scope: &DeviceScope,
-        thread_id: &str,
-        body: &str,
-    ) -> Result<MobileOutboxEntry, MobileError> {
-        self.enqueue_offline_queue_fenced(scope, thread_id, body, 0, 0)
     }
 
     pub fn enqueue_offline_queue_fenced(
@@ -699,41 +689,90 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
+    #[cfg(unix)]
     #[test]
-    fn legacy_outbox_json_without_fences_defaults_to_zero() {
-        let dir = std::env::temp_dir().join(format!("akort-outbox-legacy-{}", Uuid::now_v7()));
+    fn an_outbox_that_cannot_be_read_is_an_error_not_an_empty_queue() {
+        let dir = std::env::temp_dir().join(format!("akort-outbox-loop-{}", Uuid::now_v7()));
+        let storage = MobileDeviceStorage::file_backed(dir.clone()).unwrap();
+        let scope = test_scope();
+        assert!(storage.list_offline_queue(&scope).unwrap().is_empty());
+
+        let path = MobileDeviceStorage::scope_file(&dir, &scope);
+        std::os::unix::fs::symlink(&path, &path).unwrap();
+        let reopened = MobileDeviceStorage::file_backed(dir.clone()).unwrap();
+        assert!(matches!(
+            reopened.list_offline_queue(&scope),
+            Err(MobileError::Storage { .. })
+        ));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn outbox_json_missing_a_fence_is_refused_and_left_untouched() {
+        let dir = std::env::temp_dir().join(format!("akort-outbox-unfenced-{}", Uuid::now_v7()));
         fs::create_dir_all(&dir).unwrap();
         let scope = test_scope();
         let path = MobileDeviceStorage::scope_file(&dir, &scope);
-        let legacy = serde_json::json!({
+        let complete = serde_json::json!({
             "cursors": {},
             "intents": {
-                "old-intent": {
-                    "client_request_id": "old-intent",
+                "intent-1": {
+                    "client_request_id": "intent-1",
                     "method": "queue",
-                    "payload": [1, 2, 3]
+                    "payload": [1, 2, 3],
+                    "expected_revision": 19,
+                    "owner_epoch": 11
                 }
             },
             "offline_queue": [{
-                "client_request_id": "old-req",
+                "client_request_id": "req-1",
                 "thread_id": "thread-1",
-                "body": "legacy body",
+                "body": "queued body",
                 "created_at_ms": 123,
                 "environment_id": "env-local",
-                "device_id": "device-1"
+                "device_id": "device-1",
+                "expected_revision": 7,
+                "owner_epoch": 3
             }]
         });
-        fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
-
+        fs::write(&path, serde_json::to_vec(&complete).unwrap()).unwrap();
         let storage = MobileDeviceStorage::file_backed(dir.clone()).unwrap();
-        assert_eq!(
-            storage.outbox_entry_fence(&scope, "old-req").unwrap(),
-            Some((0, 0))
-        );
-        assert_eq!(
-            storage.intent_fence(&scope, "old-intent").unwrap(),
-            Some((0, 0))
-        );
+        assert_eq!(storage.list_offline_queue(&scope).unwrap().len(), 1);
+
+        for entry in ["/intents/intent-1", "/offline_queue/0"] {
+            for field in ["expected_revision", "owner_epoch"] {
+                let mut partial = complete.clone();
+                partial
+                    .pointer_mut(entry)
+                    .and_then(serde_json::Value::as_object_mut)
+                    .and_then(|object| object.remove(field))
+                    .expect("field was present");
+                let bytes = serde_json::to_vec(&partial).unwrap();
+                fs::write(&path, &bytes).unwrap();
+                let storage = Arc::new(MobileDeviceStorage::file_backed(dir.clone()).unwrap());
+                for refused in [
+                    storage.list_offline_queue(&scope).map(drop),
+                    storage
+                        .enqueue_offline_queue_fenced(&scope, "thread-1", "new", 1, 1)
+                        .map(drop),
+                    crate::session::MobileSession::connect_backend_with(
+                        akort_client::BackendMode::Shadow,
+                        None,
+                        scope.environment_id.clone(),
+                        scope.principal_id.clone(),
+                        scope.device_id.clone(),
+                        storage.clone(),
+                    )
+                    .map(drop),
+                ] {
+                    assert!(
+                        matches!(&refused, Err(MobileError::Storage { message }) if message.contains(field)),
+                        "{entry} without {field}: {refused:?}"
+                    );
+                }
+                assert_eq!(fs::read(&path).unwrap(), bytes);
+            }
+        }
         let _ = fs::remove_dir_all(dir);
     }
 }

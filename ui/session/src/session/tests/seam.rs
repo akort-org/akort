@@ -273,15 +273,6 @@ fn remediation_seam_hydrates_pr_details_and_markers_against_shadow(cx: &mut gpui
         });
         cx.run_until_parked();
     };
-    let drain = |cx: &mut gpui::TestAppContext| {
-        rt.block_on(async {
-            for _ in 0..8 {
-                tokio::task::yield_now().await;
-            }
-        });
-        cx.run_until_parked();
-    };
-
     session.read_with(cx, |s, _| {
         assert!(s.pr_checks(PR_248).is_empty());
         assert!(s.pr_threads(PR_248).is_empty());
@@ -290,12 +281,12 @@ fn remediation_seam_hydrates_pr_details_and_markers_against_shadow(cx: &mut gpui
         assert!(s.thread_markers(THREAD_COORDINATOR).is_empty());
     });
 
-    session.update(cx, |s, cx| {
-        s.refresh_pr_checks(PR_248, cx);
-        s.refresh_pr_threads(PR_248, cx);
-        s.refresh_pr_changes(PR_248, cx);
-        s.refresh_pr_hunks("change-248-map", cx);
-        s.refresh_markers(THREAD_COORDINATOR, cx);
+    rt.block_on(async {
+        store.pr_checks(PR_248).await.expect("PR checks");
+        store.pr_threads(PR_248).await.expect("PR threads");
+        store.pr_changes(PR_248).await.expect("PR changes");
+        store.pr_hunks("change-248-map").await.expect("PR hunks");
+        store.markers(THREAD_COORDINATOR).await.expect("markers");
     });
     settle(
         cx,
@@ -315,35 +306,6 @@ fn remediation_seam_hydrates_pr_details_and_markers_against_shadow(cx: &mut gpui
         assert!(!s.pr_changes(PR_248).is_empty());
         assert!(!s.pr_hunks("change-248-map").is_empty());
         assert!(!s.thread_markers(THREAD_COORDINATOR).is_empty());
-    });
-
-    session.update(cx, |s, cx| {
-        s.refresh_pr_checks_from(PR_248, "", cx);
-        s.refresh_pr_threads_from(PR_248, "", cx);
-        s.refresh_pr_changes_from(PR_248, "", cx);
-        s.refresh_pr_hunks_from("change-248-map", "", cx);
-        s.refresh_markers_from(THREAD_COORDINATOR, "", cx);
-    });
-    drain(cx);
-    session.read_with(cx, |s, _| {
-        assert_eq!(s.last_error, None);
-        assert!(!s.pr_checks(PR_248).is_empty());
-        assert!(!s.pr_threads(PR_248).is_empty());
-        assert!(!s.pr_changes(PR_248).is_empty());
-        assert!(!s.pr_hunks("change-248-map").is_empty());
-        assert!(!s.thread_markers(THREAD_COORDINATOR).is_empty());
-    });
-
-    session.update(cx, |s, cx| s.refresh_pr_checks("", cx));
-    drain(cx);
-    session.read_with(cx, |s, _| {
-        assert!(
-            s.last_error
-                .as_deref()
-                .is_some_and(|e| e.starts_with("refresh PR checks:")),
-            "unexpected error: {:?}",
-            s.last_error
-        );
     });
 
     store.close();
@@ -530,46 +492,6 @@ fn remediation_seam_routes_docs_upload_bridge_and_login_accessors(cx: &mut gpui:
             "unexpected error: {:?}",
             s.last_error
         );
-    });
-
-    session.update(cx, |s, cx| {
-        s.send_with_attachments("", v1::Ref::default(), vec![], cx)
-    });
-    drain(cx);
-    session.read_with(cx, |s, _| {
-        assert!(
-            s.last_error
-                .as_deref()
-                .is_some_and(|e| e.starts_with("send with attachments:")),
-            "unexpected error: {:?}",
-            s.last_error
-        );
-    });
-
-    let invalid_attachment = v1::Ref {
-        kind: "imports".to_owned(),
-        id: "imp-1".to_owned(),
-        ..Default::default()
-    };
-    session.update(cx, |s, cx| {
-        s.set_thread_draft(THREAD_COORDINATOR, "keep draft".to_owned(), cx);
-        s.send_message_with_attachments(
-            THREAD_COORDINATOR,
-            "keep draft",
-            vec![invalid_attachment],
-            cx,
-        );
-    });
-    drain(cx);
-    session.read_with(cx, |s, _| {
-        assert!(
-            s.last_error
-                .as_deref()
-                .is_some_and(|e| e.starts_with("send with attachments:")),
-            "unexpected error: {:?}",
-            s.last_error
-        );
-        assert_eq!(s.thread_draft(THREAD_COORDINATOR), "keep draft");
     });
 
     session.update(cx, |s, cx| {

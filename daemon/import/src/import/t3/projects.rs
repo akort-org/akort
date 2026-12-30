@@ -87,6 +87,8 @@ pub(super) fn read_projects(
                     .map(str::to_owned)
             })
             .unwrap_or_else(|| UNTITLED_PROJECT_TITLE.to_owned());
+        let folders = ws.filter(|_| workspace_root.is_some());
+        let folders = folders.into_iter().collect();
         let (_, default_model) = extract_model_from_selection(model_raw.as_deref());
         out.push(MigrationProject {
             source_path: format!("project:{project_id}"),
@@ -95,6 +97,7 @@ pub(super) fn read_projects(
             workspace_root,
             default_model,
             updated_at: updated_at.or(created_at),
+            folders,
         });
     }
     Ok(out)

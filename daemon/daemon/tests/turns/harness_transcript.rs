@@ -30,6 +30,18 @@ fn rig(name: &str) -> Rig {
     with_daemon(dir, daemon)
 }
 
+/// The seed's 136 agents make a snapshot that is stored compressed, which no trigger on its text can match.
+async fn text_snapshot_rig(name: &str) -> Rig {
+    let rig = rig(name);
+    let kept = rig.daemon.host(|tx| {
+        let agents = &mut tx.internal().agents;
+        agents.retain(|id, _| [AGENT, ids::AGENT_QUALITY].contains(&id.as_str()));
+        Ok(agents.len())
+    });
+    assert_eq!(kept.await.expect("host").expect("trimmed"), 2);
+    rig
+}
+
 fn with_daemon(dir: TestDir, daemon: Arc<AkortDaemon>) -> Rig {
     let ledger = Arc::new(TurnLedger::manual(daemon.clone()));
     Rig {
@@ -534,14 +546,14 @@ async fn wal_reopen_and_sync_events_frames() {
 
 #[tokio::test]
 async fn failed_tick_rolls_back_and_replays_buffers() {
-    let rig = rig("tr-rollback");
+    let rig = text_snapshot_rig("tr-rollback").await;
     let attempt = rig.started("intent-rollback").await;
     let frames = rig.transcript_frames();
     rig.text.on_text(AGENT, &attempt, "replayed").await;
     let mut ticket = rig.finish(&attempt).await;
 
     // Only the final flush rewrites an unchanged snapshot, so this fails the tick after every savepoint succeeded.
-    rig.exec("CREATE TRIGGER fail_commit BEFORE UPDATE ON state_snapshots WHEN OLD.body = NEW.body BEGIN SELECT RAISE(ABORT, 'io'); END");
+    rig.exec_on_snapshot("CREATE TRIGGER fail_commit BEFORE UPDATE ON state_snapshots WHEN OLD.body = NEW.body BEGIN SELECT RAISE(ABORT, 'io'); END");
     for _ in 0..2 * POISON_AFTER + 1 {
         let failed = rig.ledger.tick().await;
         assert_eq!((failed.transactions, failed.failed), (1, true));
@@ -557,7 +569,7 @@ async fn failed_tick_rolls_back_and_replays_buffers() {
     assert_eq!(rig.transcript_frames(), frames);
     assert_eq!(rig.state(), (Some(v1::AgentState::Running), false));
 
-    rig.exec("DROP TRIGGER fail_commit");
+    rig.exec_on_snapshot("DROP TRIGGER fail_commit");
     let replay = rig.ledger.tick().await;
     assert_eq!(
         ticket.try_settled(),
@@ -623,16 +635,26 @@ impl Rig {
         self.text.on_text(AGENT, attempt, "tail").await;
     }
 
-    fn exec(&self, sql: &str) {
+    fn connect(&self) -> rusqlite::Connection {
         let conn = rusqlite::Connection::open(self.daemon.database_path()).expect("open db");
         conn.busy_timeout(std::time::Duration::from_secs(5))
             .expect("busy timeout");
-        conn.execute_batch(sql).expect("trigger");
+        conn
+    }
+
+    fn exec(&self, sql: &str) {
+        self.connect().execute_batch(sql).expect("trigger");
+    }
+
+    /// Adds or drops triggers that match the snapshot, which must be text both times.
+    fn exec_on_snapshot(&self, sql: &str) {
+        stored::assert_snapshot_is_text(&self.connect());
+        self.exec(sql);
     }
 
     /// Every hold write fails in its own savepoint; nothing else touches a snapshot carrying `SettleFailed`.
     fn hold_writes_fail(&self, fail: bool) {
-        self.exec(if fail {
+        self.exec_on_snapshot(if fail {
             "CREATE TRIGGER fail_hold_insert BEFORE INSERT ON state_snapshots WHEN NEW.body LIKE '%SettleFailed%' BEGIN SELECT RAISE(ABORT, 'hold'); END;
              CREATE TRIGGER fail_hold_update BEFORE UPDATE ON state_snapshots WHEN NEW.body LIKE '%SettleFailed%' BEGIN SELECT RAISE(ABORT, 'hold'); END;"
         } else {
@@ -642,7 +664,7 @@ impl Rig {
 
     /// The hold's own savepoint succeeds, then the tick's final snapshot write fails, so the whole tx rolls back.
     fn commit_after_hold_fails(&self, fail: bool) {
-        self.exec(if fail {
+        self.exec_on_snapshot(if fail {
             "CREATE TRIGGER fail_after_hold BEFORE UPDATE ON state_snapshots WHEN OLD.body LIKE '%SettleFailed%' BEGIN SELECT RAISE(ABORT, 'commit'); END;"
         } else {
             "DROP TRIGGER fail_after_hold;"
@@ -730,7 +752,7 @@ async fn poisoned_attempt_is_held_never_settled_and_its_tail_is_counted() {
 
 #[tokio::test]
 async fn ticket_is_never_held_before_the_hold_commits() {
-    let rig = rig("tr-poison-ticket");
+    let rig = text_snapshot_rig("tr-poison-ticket").await;
     let attempt = rig.started("intent-poison").await;
     let mut ticket = rig.finish(&attempt).await;
     rig.fail_settles(true);
@@ -860,7 +882,7 @@ async fn held_usage_never_advances_the_watermark() {
 
 #[tokio::test]
 async fn quarantined_attempt_leaves_the_turn_open() {
-    let rig = rig("tr-quarantine-open");
+    let rig = text_snapshot_rig("tr-quarantine-open").await;
     let attempt = rig.started("intent-quarantine").await;
     let mut ticket = rig.finish(&attempt).await;
     rig.fail_settles(true);
@@ -1038,7 +1060,7 @@ async fn poisons_are_held_within_the_bound_under_sustained_healthy_load() {
 
 #[tokio::test]
 async fn failing_hold_is_quarantined_and_never_blocks_the_queue() {
-    let rig = rig("tr-quarantine");
+    let rig = text_snapshot_rig("tr-quarantine").await;
     let attempt = rig.started("intent-quarantine").await;
     let quarantined = rig.finish(&attempt).await;
     rig.fail_settles(true);
@@ -1587,7 +1609,7 @@ async fn persistent_output_failure_never_blocks_its_producer_and_holds_with_coun
 #[tokio::test]
 async fn poisoning_and_quarantine_release_the_shared_budget() {
     const FILLERS: usize = 34;
-    let rig = rig("tr-budget");
+    let rig = text_snapshot_rig("tr-budget").await;
     let filler = "f".repeat(ATTEMPT_CAP);
     for n in 0..FILLERS {
         let attempt = TurnAttempt {

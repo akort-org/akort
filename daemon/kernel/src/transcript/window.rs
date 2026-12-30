@@ -6,7 +6,7 @@ use akort_proto::v1;
 use rusqlite::params;
 
 use super::derived::stored_ordinal;
-use super::{Order, ThreadKey, Transcripts, corrupt, item, ordinal, sql};
+use super::{Order, ThreadKey, Transcripts, corrupt, item, ordinal, sql, stored_body};
 use crate::error::DaemonError;
 
 /// Whether a walk goes on past the row just shown.
@@ -16,11 +16,11 @@ pub(crate) type Step = Result<ControlFlow<()>, prost::DecodeError>;
 #[doc(hidden)]
 pub const WALK_CHUNK: usize = 32;
 
-const PAST_ORDINAL: &str = "SELECT id, body FROM transcript_items
+const PAST_ORDINAL: &str = "SELECT id, body, codec FROM transcript_items
      WHERE thread_id = ?1 AND ordinal > ?2 ORDER BY ordinal, id LIMIT ?3";
-const BODIES_AFTER: &str = "SELECT id, ordinal, body FROM transcript_items
+const BODIES_AFTER: &str = "SELECT id, body, codec, ordinal FROM transcript_items
      WHERE thread_id = ?1 AND (ordinal, id) > (?2, ?3) ORDER BY ordinal, id LIMIT ?4";
-const BODIES_BEFORE: &str = "SELECT id, ordinal, body FROM transcript_items
+const BODIES_BEFORE: &str = "SELECT id, body, codec, ordinal FROM transcript_items
      WHERE thread_id = ?1 AND (ordinal, id) < (?2, ?3) ORDER BY ordinal DESC, id DESC LIMIT ?4";
 
 impl Transcripts<'_> {
@@ -45,7 +45,7 @@ impl Transcripts<'_> {
         self.rows(PAST_ORDINAL, params![thread_id, after, limit], item)
     }
 
-    /// Shows `visit` each stored body past `from`, outwards in `order`, until it breaks; keeps none of them.
+    /// Shows `visit` each decoded body past `from`, outwards in `order`, until it breaks; keeps none of them.
     #[doc(hidden)]
     pub fn walk_bodies(
         &self,
@@ -65,15 +65,13 @@ impl Transcripts<'_> {
             let mut read = 0;
             while let Some(row) = rows.next()? {
                 crate::transcript_work::visited();
-                let id: String = row.get(0)?;
-                let body = row.get_ref(2)?.as_blob();
-                let body = body.map_err(|error| corrupt(&id, error))?;
-                if visit(body).map_err(|error| corrupt(&id, error))?.is_break() {
+                let (id, body) = stored_body(row)?;
+                if visit(&body).map_err(|error| corrupt(id, error))?.is_break() {
                     return Ok(());
                 }
                 read += 1;
                 if read == WALK_CHUNK {
-                    next = Some((ordinal(row.get(1)?)?, id));
+                    next = Some((ordinal(row.get(3)?)?, id.to_owned()));
                 }
             }
         }

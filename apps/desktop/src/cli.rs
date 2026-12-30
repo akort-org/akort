@@ -552,14 +552,13 @@ mod tests {
     fn accepts_inline_agent_chat_and_all_view_stems() {
         let inline = args(&["--view", "131-inline-agent-chat"]).unwrap();
         assert_eq!(inline.view.as_deref(), Some("131-inline-agent-chat"));
-        assert_eq!(VIEW_STEMS.len(), 72);
+        assert_eq!(VIEW_STEMS.len(), 62);
         assert!(VIEW_STEMS.contains(&"imports"));
         for w2 in [
             "w2-tree",
             "w2-new-thread-popover",
             "w2-context-handoff",
             "w2-account-popover",
-            "w2-environments-3mode",
             "w2-portrait",
             "w2-4k",
             "w2-onboarding-connect",
@@ -579,7 +578,10 @@ mod tests {
             "w2-home",
             "w2-home-zero",
             "w2-thread-focus",
-            "w2-settings",
+            "settings-app",
+            "settings-machines",
+            "settings-compare-providers",
+            "settings-other-providers",
             "w2-schedules",
             "w2-docs",
             "w2-inspector",

@@ -14,11 +14,12 @@ use akort_client::{
 use akort_gpui::session::{AgentPresentation, AgentTarget, DesktopSession, bootstrap_store};
 use akort_gpui::v1 as wire_v1;
 use akort_gpui::views::agent_chat::{
-    self, IncomingAttachment, StagedComposerAttachment, decode, links, media, overlays,
-    prune_unmounted_composers, rich_text, sanitize, stage_in_background, stage_pasted_image,
+    self, IncomingAttachment, StagedComposerAttachment, links, media, overlays,
+    prune_unmounted_composers, rich_text, stage_in_background, stage_pasted_image,
     staged_attachments,
 };
 use akort_gpui::views::coordinator::resolve_composer_target;
+use akort_ui_kit::images::{decode, sanitize};
 use gpui::{
     AppContext as _, ClipboardEntry, ClipboardItem, ExternalPaths, Image, ImageFormat,
     TestAppContext,
@@ -2513,7 +2514,16 @@ fn real_daemon_transcript_item_attachments_fetch_decode_and_render_in_media(
         let listed = media::thread_attachments(s, THREAD_COORDINATOR);
         assert_eq!(listed.len(), 4);
         assert!(
-            media::render_item_attachments(s, &target, &item, "tr-real-att-1", 0.0, cx).is_some()
+            media::render_item_attachments_for_window(
+                s,
+                &target,
+                &item,
+                "tr-real-att-1",
+                0.0,
+                None,
+                cx
+            )
+            .is_some()
         );
     });
     drain_async(&rt, cx);
@@ -2562,7 +2572,16 @@ fn real_daemon_transcript_item_attachments_fetch_decode_and_render_in_media(
 
         // Rendering with two ready images + inert html + failed card produces a clean element tree.
         assert!(
-            media::render_item_attachments(s, &target, &item, "tr-real-att-1", 0.0, cx).is_some()
+            media::render_item_attachments_for_window(
+                s,
+                &target,
+                &item,
+                "tr-real-att-1",
+                0.0,
+                None,
+                cx
+            )
+            .is_some()
         );
     });
     store.close();

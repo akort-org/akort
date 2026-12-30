@@ -8,7 +8,7 @@ use prost::Message;
 
 use super::MAX_AGENT_BEARER_LEN;
 use super::groups::{
-    Lookaround, RedactionGroup, SelectStats, Side, SpokenRow, group_needs_after,
+    Lookaround, POINT_ROW, RedactionGroup, SelectStats, Side, SpokenRow, group_needs_after,
     group_needs_before, group_rows, lookup_attempt_after, lookup_attempt_before,
 };
 use crate::DaemonError;
@@ -72,8 +72,7 @@ pub(super) fn select_transcript_window_sql_with_stats(
     }
 
     if !grouping.attempts.is_empty() {
-        let mut point_stmt =
-            sql.prepare_cached("SELECT body FROM transcript_items WHERE id = ?1")?;
+        let mut point_stmt = sql.prepare_cached(POINT_ROW)?;
         for meta in grouping.attempts {
             let group = &mut grouping.groups[meta.group_idx];
             if meta.first_seq > 1 && group_needs_before(&rows, &group.members) {
@@ -138,6 +137,8 @@ fn page_rows(
 
 #[cfg(test)]
 mod comparison;
+#[cfg(test)]
+mod compressed;
 #[cfg(test)]
 mod reference;
 #[cfg(test)]

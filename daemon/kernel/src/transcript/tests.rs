@@ -322,6 +322,25 @@ fn a_damaged_row_is_an_error_naming_it_never_a_skip() {
 }
 
 #[test]
+fn a_page_refuses_a_row_whose_body_names_another_key() {
+    for (column, value) in [("ordinal", "7"), ("id", "'moved'")] {
+        let sql = ledger();
+        for n in 1..=3 {
+            seed(&sql, row(&format!("r-{n}"), "t", n));
+        }
+        let moved = format!("UPDATE transcript_items SET {column} = {value} WHERE id = 'r-2'");
+        assert_eq!(sql.execute(&moved, []).expect("move"), 1);
+        let id = if column == "id" { "moved" } else { "r-2" };
+        for order in [Order::Ascending, Order::Descending] {
+            let page = Transcripts::new(&sql).page(Listed::Rows, "t", None, order, 9);
+            let error = page.expect_err("moved");
+            assert!(matches!(error, DaemonError::Corrupt(_)), "{error:?}");
+            assert!(error.to_string().contains(id), "{error}");
+        }
+    }
+}
+
+#[test]
 fn every_read_of_a_broken_ledger_fails() {
     let sql = broken_ledger();
     let transcripts = Transcripts::new(&sql);

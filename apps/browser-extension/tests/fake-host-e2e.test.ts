@@ -1517,39 +1517,6 @@ describe("Suite B: ExtensionCoreRuntime wired to the real stdio fake host", () =
     }
   });
 
-  it("extracts the assigned binding id from receipt.result.id replies (proto common Receipt.result Ref)", async () => {
-    const ports: StdioNativePort[] = [];
-    const platform = createTestPlatform(() => {
-      const port = new StdioNativePort({ args: ["--bind-receipt-result-id"] });
-      ports.push(port);
-      return port;
-    });
-    const runtime = createExtensionRuntime(platform);
-    try {
-      runtime.start();
-      await waitUntil(() => ports.length === 1);
-      const port = ports[0];
-      if (!port) throw new Error("runtime did not connect");
-      await waitForHello(port);
-      const boot = await bootstrapTab(runtime, platform, port, "https://example.com/receipt", "receipt-bootstrap-1");
-      expect(boot.binding.binding_id).toBe("bind-1");
-      const snapshot = await port.control({ action: "snapshot" });
-      expect(snapshot.snapshot?.bind_mode).toBe("receipt_result_id");
-      const transcript = await waitForTranscript(port, (entry) => entry.type === "bind" && entry.binding_id === "bind-1");
-      expect(transcript).toMatchObject({ type: "bind", binding_id: "bind-1" });
-      const reply = await invokeHost(port, {
-        tool: "read_page",
-        arguments: {},
-        call_id: "receipt-call-1",
-        binding: boot.binding,
-      });
-      expect(reply.outcome).toBe("ok");
-    } finally {
-      runtime.stop();
-      for (const p of ports) p.disconnect();
-    }
-  });
-
   it("runs hello, bind, host-invoked tools and approval-request end to end", async () => {
     const ports: StdioNativePort[] = [];
     const platform = createTestPlatform(() => {

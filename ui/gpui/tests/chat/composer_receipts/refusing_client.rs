@@ -1,7 +1,7 @@
 //! Shadow client whose commands can be refused, delayed or lost on the way in or out.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use akort_client::{AkortClient, ClientError, Inbound, Rpc};
@@ -55,6 +55,8 @@ pub struct Faults {
     pub next_create: Mutex<VecDeque<Fault>>,
     /// Client request ID of every send, steer and route switch, in order.
     pub sent: Mutex<Vec<String>>,
+    /// Sends with attachments that got this far, whatever fault met them.
+    pub attachment_sends: AtomicUsize,
 }
 
 #[derive(Clone, Copy)]
@@ -212,6 +214,7 @@ macro_rules! delegate_client {
             fn send_with_attachments(&self, r: v1::SendWithAttachmentsRequest) -> Rpc<v1::Receipt> {
                 let inner = self.inner.clone();
                 let meta = r.meta.clone().or_else(|| r.send.as_ref()?.meta.clone());
+                self.faults.attachment_sends.fetch_add(1, Ordering::SeqCst);
                 self.faults.apply(meta.as_ref(), move || inner.send_with_attachments(r))
             }
             fn steer(&self, r: v1::SteerRequest) -> Rpc<v1::Receipt> {

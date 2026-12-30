@@ -3,7 +3,7 @@
 
 use akort_proto::v1;
 
-use super::snapshots::{MigrationThread, MigrationTurn};
+use super::snapshots::MigrationTurn;
 use super::t3::shown_count;
 use crate::error::{Rejection, invalid};
 
@@ -261,13 +261,6 @@ impl LoadedTree {
     pub(super) fn state_entities(&self) -> usize {
         self.agents.len() + self.plan_nodes.len() + self.prs.len()
     }
-}
-
-/// The thread as the same read found it that loaded its turns, and what that read could not reach.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ThreadSnapshot {
-    pub thread: MigrationThread,
-    pub notices: Vec<SkippedMarker>,
 }
 
 /// A source part that was not read: one always-skipped preview item with a readable title.

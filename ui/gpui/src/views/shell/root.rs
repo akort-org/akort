@@ -155,11 +155,6 @@ impl RootView {
         &self.palette_focus
     }
 
-    /// Focus of the open overlay, except the palette, which has its own.
-    pub fn overlay_focus_handle(&self) -> &FocusHandle {
-        &self.overlay_focus
-    }
-
     pub fn focused_region(&self) -> ShellRegion {
         self.focused_region
     }

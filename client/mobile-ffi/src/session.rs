@@ -1,5 +1,5 @@
 use std::cell::Cell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -36,7 +36,6 @@ pub trait MobileObserver: Send + Sync {
 pub(crate) struct LocalProjection {
     pub(crate) batches: BTreeMap<String, MobileRecoveryBatch>,
     pub(crate) outcomes: BTreeMap<(String, String), MobileRecoveryLeadOutcome>,
-    pub(crate) dismissed: BTreeSet<String>,
     pub(crate) harness_capabilities: BTreeMap<String, Vec<MobileCapabilitySupport>>,
     pub(crate) bump: u64,
 }
@@ -115,27 +114,6 @@ impl MobileSession {
         if !IN_OBSERVER_CALLBACK.with(Cell::get) {
             let _drain = self.emit_gate.lock();
         }
-    }
-
-    /// Hands the connected client the operator's route order for a host (see `MobileHosts` modes).
-    pub fn set_remote_route(
-        &self,
-        env_id: String,
-        hops: Vec<MobileRouteHop>,
-    ) -> Result<(), MobileError> {
-        self.ensure_open()?;
-        let route = RemoteRoute {
-            env_id,
-            hops: hops.into_iter().map(Into::into).collect(),
-        };
-        self.runtime
-            .block_on(self.client.set_remote_route(route))
-            .map_err(MobileError::from)
-    }
-
-    pub fn set_offline(&self, offline: bool) {
-        self.offline.store(offline, Ordering::SeqCst);
-        self.notify_local_change();
     }
 
     pub fn is_offline(&self) -> bool {
@@ -232,12 +210,6 @@ impl MobileSession {
 
     pub fn close_thread_queue(&self, thread_id: String) {
         self.close_interest(&thread_queue_interest(&thread_id));
-    }
-
-    pub fn set_draft(&self, thread_id: String, text: String) {
-        if !self.closed.load(Ordering::SeqCst) {
-            self.store.set_draft(&thread_id, &text);
-        }
     }
 
     pub fn close(&self) {
@@ -363,6 +335,8 @@ impl MobileSession {
         storage: Arc<MobileDeviceStorage>,
         max_rows: usize,
     ) -> Result<Arc<Self>, MobileError> {
+        // Later snapshots read the outbox infallibly, so an undecodable file must refuse the session here.
+        storage.list_offline_queue(&scope)?;
         let client = connected.client.clone();
         let store = AkortStore::with_storage(connected.client, scope.clone(), storage.clone());
         let (local_tx, mut local_rx) = watch::channel(0u64);
@@ -524,6 +498,28 @@ impl MobileSession {
         self.host_pins.clone()
     }
 
+    /// Hands the connected client the operator's route order for a host (see `MobileHosts` modes).
+    pub(crate) fn set_remote_route(
+        &self,
+        env_id: String,
+        hops: Vec<MobileRouteHop>,
+    ) -> Result<(), MobileError> {
+        self.ensure_open()?;
+        let route = RemoteRoute {
+            env_id,
+            hops: hops.into_iter().map(Into::into).collect(),
+        };
+        self.runtime
+            .block_on(self.client.set_remote_route(route))
+            .map_err(MobileError::from)
+    }
+
+    /// Forces the session offline; a seam for Rust tests, never exported to the apps.
+    pub fn set_offline(&self, offline: bool) {
+        self.offline.store(offline, Ordering::SeqCst);
+        self.notify_local_change();
+    }
+
     pub fn shadow_controls(&self) -> Option<ShadowControls> {
         self.shadow.clone()
     }
@@ -552,9 +548,6 @@ impl MobileSession {
             .is_none_or(|cur| batch.revision >= cur.revision);
         if !accept {
             return;
-        }
-        if batch.unresolved_count == 0 {
-            local.dismissed.remove(&batch.recovery_id);
         }
         local.batches.insert(batch.recovery_id.clone(), batch);
         local.bump = local.bump.wrapping_add(1);

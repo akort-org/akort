@@ -1,3 +1,51 @@
+use akort_daemon_kernel::storage::codec;
+use rusqlite::{Connection, params};
+
+/// Everything 0022 adds, with every compressed body back in its raw form; run it before [`ROLLBACK_0021`].
+pub(crate) fn rollback_0022(conn: &Connection) {
+    let tx = conn.unchecked_transaction().expect("begin");
+    for table in ["transcript_items", "event_log", "state_snapshots"] {
+        let encoded: Vec<i64> = tx
+            .prepare(&format!("SELECT rowid FROM {table} WHERE codec <> 0"))
+            .expect("prepare")
+            .query_map([], |row| row.get(0))
+            .expect("encoded rows")
+            .collect::<Result<_, _>>()
+            .expect("rowids");
+        // The snapshot body is TEXT when raw, and its column's affinity does not convert a BLOB.
+        let raw = match table {
+            "state_snapshots" => "CAST(?1 AS TEXT)",
+            _ => "?1",
+        };
+        for rowid in encoded {
+            let (id, stored): (i64, Vec<u8>) = tx
+                .query_row(
+                    &format!("SELECT codec, body FROM {table} WHERE rowid = ?1"),
+                    [rowid],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .expect("encoded row");
+            let body = codec::decode(&format_args!("{table} rowid {rowid}"), id, &stored)
+                .expect("a body the codec wrote");
+            tx.execute(
+                &format!("UPDATE {table} SET body = {raw}, codec = 0 WHERE rowid = ?2"),
+                params![body.as_ref(), rowid],
+            )
+            .expect("raw body");
+        }
+    }
+    tx.execute_batch(
+        "UPDATE event_log_usage SET logged_bytes =
+           (SELECT COALESCE(SUM(octet_length(body) + COALESCE(octet_length(scope), 0)), 0) FROM event_log);
+         ALTER TABLE transcript_items DROP COLUMN codec;
+         ALTER TABLE event_log DROP COLUMN codec;
+         ALTER TABLE state_snapshots DROP COLUMN codec;
+         DELETE FROM schema_migrations WHERE version = 22;",
+    )
+    .expect("0021 shape");
+    tx.commit().expect("commit");
+}
+
 /// The 0008 bindings table 0021 rebuilt, with its rows.
 pub(crate) const ROLLBACK_0021: &str = "
     CREATE TABLE project_repo_bindings_keep AS SELECT * FROM project_repo_bindings;

@@ -64,7 +64,6 @@ pub use add_source_submit::{
     AddSourceSubmissionState, add_source_submission_state, reset_add_source_submission_state,
     submit_add_account_source,
 };
-pub use akort_ui_session::mcp_servers::invalidate_mcp_cache;
 pub use cooldown::{
     COOLDOWN_TICK_INTERVAL, cooldown_remaining_secs, ensure_cooldown_ticker,
     format_cooldown_countdown, reset_cooldown_ticker_for_test, rows_have_active_countdown,
@@ -85,7 +84,6 @@ pub(crate) use role_draft::has_unsaved_roles;
 pub use role_draft::hydrate_role_fallback_chain;
 pub use roles::{MODELS_COLUMNS, ModelsRow, models_rows};
 pub use search_facts::UsageBy;
-pub use state::set_selected_harness;
 
 use std::collections::{HashMap, HashSet};
 use std::path::Component;

@@ -29,7 +29,7 @@ use std::path::Path;
 
 use rusqlite::{Transaction, TransactionBehavior};
 
-use self::assemble::{Fork, Selection, Source, list, list_and_load, load_all};
+use self::assemble::{Fork, Selection, Source, list, list_and_load};
 use self::fork_db::{ForkDb, open_fork};
 use self::projects::read_projects;
 use self::reader::Reader;
@@ -39,13 +39,13 @@ pub(super) use self::threads::bounds::shown;
 use self::threads::read_candidates;
 use self::threads::sql::V2_THREADS;
 pub(super) use self::threads::{messages_text, shown_count};
-use super::snapshots::{LoadedThreadTurns, MigrationPlan};
+use super::snapshots::{LoadedThreadTurns, MigrationPlan, thread_key};
 use super::source::SourceKind;
 use super::umcode::{OVER_LIMIT, SkippedMarker};
 use super::worktree_collapse::collapse_t3_projects;
 use crate::error::{Rejection, invalid};
 
-const TABLES: [&str; 14] = [
+const TABLES: [&str; 13] = [
     "projection_projects",
     "projection_threads",
     "orchestration_v2_projection_threads",
@@ -57,7 +57,6 @@ const TABLES: [&str; 14] = [
     "projection_thread_sessions",
     "provider_session_runtime",
     "projection_thread_pull_requests",
-    "projection_turns",
     "orchestration_v2_projection_runs",
     "orchestration_v2_projection_plans",
 ];
@@ -84,11 +83,13 @@ pub(super) fn scan(
     thread_source_paths: &[String],
     max_messages_per_thread: usize,
 ) -> Result<Scanned, Rejection> {
-    let selection = select(thread_source_paths, max_messages_per_thread);
+    let selection = select(thread_source_paths, max_messages_per_thread)?;
     let read = read_source(root, is_dir, state_dir, |tx, cx| {
         let version = version(tx, cx.schema)?;
         let raw_projects = read_projects(tx, cx.schema)?;
-        let (projects, project_remap, project_source_aliases) = collapse_t3_projects(raw_projects);
+        let named = raw_projects.iter().flat_map(|project| &project.folders);
+        let folders = named.cloned().collect();
+        let (projects, project_remap) = collapse_t3_projects(raw_projects);
         let candidates = read_candidates(cx.main, cx.schema, &project_remap)?;
         let (listing, loaded) = if selection.ids.is_empty() {
             (list(cx, candidates), Vec::new())
@@ -102,12 +103,13 @@ pub(super) fn scan(
             mcp_servers: Vec::new(),
             preferences: None,
             item_meta: BTreeMap::new(),
-            project_source_aliases,
             markers: Vec::new(),
+            folders,
         };
-        Ok((plan, listing.left, listing.fork_failed, loaded, version))
+        let left = (listing.left, listing.fork_failed);
+        Ok((plan, project_remap, left, loaded, version))
     })?;
-    let (mut plan, left, fork_failed, loaded, version) = read.out;
+    let (mut plan, project_remap, (left, fork_failed), loaded, version) = read.out;
     let opened = read.opened;
     if left > 0 {
         let root = root.to_str().ok_or_else(invalid)?;
@@ -123,7 +125,7 @@ pub(super) fn scan(
     }
 
     if is_dir {
-        settings::read_settings(&opened.dir, &mut plan);
+        settings::read_settings(&opened.dir, &project_remap, &mut plan);
     }
     Ok(Scanned {
         plan,
@@ -132,17 +134,12 @@ pub(super) fn scan(
     })
 }
 
-fn select(thread_source_paths: &[String], max_messages: usize) -> Selection<'_> {
-    let ids = thread_source_paths
-        .iter()
-        .map(|path| match path.strip_prefix("thread:") {
-            Some(id) => id,
-            None => path
-                .rsplit_once("#thread:")
-                .map_or(path.as_str(), |(_, id)| id),
-        })
-        .collect();
-    Selection { ids, max_messages }
+fn select(thread_source_paths: &[String], max_messages: usize) -> Result<Selection<'_>, Rejection> {
+    let ids = thread_source_paths.iter().map(|path| thread_key(path));
+    Ok(Selection {
+        ids: ids.collect::<Result<_, _>>()?,
+        max_messages,
+    })
 }
 
 /// The commit compares the notices with what the preview showed.
@@ -152,10 +149,9 @@ fn by_path(
     fork_unread: bool,
 ) -> BTreeMap<String, LoadedThreadTurns> {
     if fork_unread {
-        let snapshots = loaded
-            .iter_mut()
-            .filter_map(|turns| turns.snapshot.as_mut());
-        snapshots.for_each(|snapshot| snapshot.notices.push(fork_marker()));
+        for turns in &mut loaded {
+            turns.notices.push(fork_marker());
+        }
     }
     thread_source_paths.iter().cloned().zip(loaded).collect()
 }
@@ -230,20 +226,4 @@ fn read_source<T>(
         fork_unopened,
         fork_unread,
     })
-}
-
-pub(super) fn load_threads_turns(
-    root: &Path,
-    is_dir: bool,
-    state_dir: &Path,
-    thread_source_paths: &[String],
-    max_messages_per_thread: usize,
-) -> Result<BTreeMap<String, LoadedThreadTurns>, Rejection> {
-    let selection = select(thread_source_paths, max_messages_per_thread);
-    let read = read_source(root, is_dir, state_dir, |tx, cx| {
-        let (_, project_remap, _) = collapse_t3_projects(read_projects(tx, cx.schema)?);
-        let candidates = read_candidates(cx.main, cx.schema, &project_remap)?;
-        load_all(cx, candidates, &selection)
-    })?;
-    Ok(by_path(thread_source_paths, read.out, read.fork_unread))
 }

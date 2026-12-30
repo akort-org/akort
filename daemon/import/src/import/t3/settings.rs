@@ -22,6 +22,9 @@ use crate::import::snapshots::{
     Dir, Entry, Loaded, MAX_RECORD_BYTES, MigrationMcpServer, MigrationPlan, load_bounded,
 };
 use crate::import::umcode::SkippedMarker;
+use crate::import::worktree_collapse::CollapsedT3Project;
+
+type CollapsedProjects = HashMap<String, CollapsedT3Project>;
 
 const SETTINGS: &str = "settings.json";
 const FILES: [&str; 2] = [SETTINGS, "mcp.json"];
@@ -61,7 +64,7 @@ struct Found<'a> {
     unreadable: bool,
 }
 
-pub(super) fn read_settings(dir: &Dir, plan: &mut MigrationPlan) {
+pub(super) fn read_settings(dir: &Dir, collapsed: &CollapsedProjects, plan: &mut MigrationPlan) {
     let mut unreadable = false;
     let mut files = Vec::new();
     for name in FILES {
@@ -83,10 +86,15 @@ pub(super) fn read_settings(dir: &Dir, plan: &mut MigrationPlan) {
         tracing::warn!(reason = "umcode_settings_unreadable", file = name, cause);
         unreadable = true;
     }
-    read_files(files, unreadable, plan);
+    read_files(files, unreadable, collapsed, plan);
 }
 
-fn read_files(mut files: Vec<File>, mut unreadable: bool, plan: &mut MigrationPlan) {
+fn read_files(
+    mut files: Vec<File>,
+    mut unreadable: bool,
+    collapsed: &CollapsedProjects,
+    plan: &mut MigrationPlan,
+) {
     for file in &mut files {
         lenient(&mut file.bytes);
     }
@@ -125,7 +133,7 @@ fn read_files(mut files: Vec<File>, mut unreadable: bool, plan: &mut MigrationPl
         }
     }
 
-    let manual = import_servers(&found, plan);
+    let manual = import_servers(&found, collapsed, plan);
     if manual > 0 {
         tracing::warn!(reason = "umcode_mcp_manual", count = manual);
         let title = if manual == 1 {
@@ -241,7 +249,11 @@ fn repeated<'a>(names: impl Iterator<Item = &'a str>) -> HashSet<&'a str> {
 }
 
 /// Adds every proven server to `plan` and returns how many need manual setup.
-fn import_servers(found: &Found<'_>, plan: &mut MigrationPlan) -> usize {
+fn import_servers(
+    found: &Found<'_>,
+    collapsed: &CollapsedProjects,
+    plan: &mut MigrationPlan,
+) -> usize {
     let mut manual = 0;
     let mut candidates: Vec<MigrationMcpServer> = Vec::new();
     let mut global: HashMap<&str, (&RawValue, Option<Checked>)> = HashMap::new();
@@ -270,7 +282,7 @@ fn import_servers(found: &Found<'_>, plan: &mut MigrationPlan) -> usize {
         }
     }
 
-    let projects = known_projects(plan);
+    let projects = known_projects(collapsed);
     for scope in &found.overrides {
         let place = scope.project.as_deref().and_then(|id| place(id, &projects));
         let twice = repeated(names(&scope.servers));
@@ -350,26 +362,17 @@ fn finish(
 }
 
 /// Project id to title, for the imported projects and the worktree projects folded into them.
-fn known_projects(plan: &MigrationPlan) -> HashMap<String, String> {
-    let title_of: HashMap<&str, &str> = plan
-        .projects
+fn known_projects(collapsed: &CollapsedProjects) -> HashMap<&str, &str> {
+    let targets = collapsed
         .iter()
-        .map(|p| (p.source_path.as_str(), p.title.as_str()))
-        .collect();
-    let folded = plan
-        .project_source_aliases
-        .iter()
-        .filter_map(|(old, new)| Some((old.strip_prefix("project:")?, title_of.get(new.as_str())?)))
-        .map(|(id, title)| (id.to_owned(), (*title).to_owned()));
-    plan.projects
-        .iter()
-        .map(|p| (p.project_key.clone(), p.title.clone()))
-        .chain(folded)
+        .filter_map(|(id, project)| Some((id, project.target.as_ref()?)));
+    targets
+        .map(|(id, target)| (id.as_str(), target.title.as_str()))
         .collect()
 }
 
 /// Path segment and title slug of a known project; `None` when either could hold a secret.
-fn place(id: &str, projects: &HashMap<String, String>) -> Option<(String, String)> {
+fn place(id: &str, projects: &HashMap<&str, &str>) -> Option<(String, String)> {
     let slug = slug(projects.get(id)?)?;
     if is_canonical_uuid(id) {
         let letters: String = Sha256::digest(id.as_bytes())

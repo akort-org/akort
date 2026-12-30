@@ -19,8 +19,6 @@ use crate::supervisor::{DEFAULT_DEVICE_ID, DEFAULT_OWNER_PRINCIPAL, Readiness};
 
 const RETRY_INITIAL: Duration = Duration::from_millis(250);
 const RETRY_MAX: Duration = Duration::from_secs(5);
-/// An akortd without the service only gains it through an update.
-const RETRY_INCOMPATIBLE: Duration = Duration::from_secs(60);
 const ATTACH_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long the window waits for akortd to say whose it is.
 const SETTLE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -37,7 +35,9 @@ pub enum PresenceEvent {
 enum Contact {
     Waiting,
     Failing(String),
-    /// akortd described itself, or is too old to.
+    /// The akortd that answered cannot serve desktops.
+    Incompatible(String),
+    /// akortd described itself.
     Settled,
     Quit,
 }
@@ -49,12 +49,12 @@ pub struct Presence {
 }
 
 impl Presence {
-    /// Waits, for a bounded time, until it is known whose akortd this is; an error when it was lost before that.
+    /// Waits, for a bounded time, until it is known whose akortd this is; an error when it was lost before that or cannot serve a desktop.
     pub async fn settled(&self, fence: &QuitFence) -> Result<Readiness, String> {
         let unknown = || fence.owner().get() == Ownership::Unknown;
         let mut contact = self.contact.clone();
         let settled = contact.wait_for(|contact| match contact {
-            Contact::Settled | Contact::Quit => true,
+            Contact::Settled | Contact::Quit | Contact::Incompatible(_) => true,
             Contact::Failing(_) => !unknown(),
             Contact::Waiting => false,
         });
@@ -65,6 +65,11 @@ impl Presence {
         };
         match last {
             Contact::Quit => return Ok(Readiness::QuitRequested),
+            Contact::Incompatible(error) => {
+                return Err(format!(
+                    "the akortd at this endpoint cannot serve desktops ({error}); run the akortd of this release"
+                ));
+            }
             Contact::Failing(error) if unknown() => {
                 return Err(format!(
                     "akortd went away before it said which state directory it serves ({error}); not starting another one"
@@ -165,7 +170,13 @@ async fn stay_attached<A, S, E>(
                     (failure_reported, incompatible_reported) = (false, false);
                     match event {
                         Some(Event::Supervision(supervision)) => {
-                            fence.owner().reported(&supervision.state_dir);
+                            if !fence.owner().reported(&supervision.state_dir) {
+                                let error = "its supervision report names no state directory";
+                                tracing::error!(code = "akortd_state_dir_missing", "{error}");
+                                tell(PresenceEvent::Host(BackgroundHost::Unknown));
+                                contact.send_replace(Contact::Incompatible(error.to_owned()));
+                                continue;
+                            }
                             let host = host_of(&supervision, fence.owner().get());
                             tell(PresenceEvent::Host(host));
                             contact.send_replace(Contact::Settled);
@@ -187,17 +198,14 @@ async fn stay_attached<A, S, E>(
             }
             Err(ClientError::IncompatibleProtocol(error)) => {
                 if !std::mem::replace(&mut incompatible_reported, true) {
-                    tracing::warn!(
+                    tracing::error!(
                         code = "akortd_without_desktop_service",
                         %error,
-                        "this akortd cannot tell whether windows are open; it keeps running after the last one"
+                        "this akortd does not serve desktops; its background setting is locked"
                     );
+                    tell(PresenceEvent::Host(BackgroundHost::Unknown));
                 }
-                fence.owner().too_old_to_say();
-                tell(PresenceEvent::Host(BackgroundHost::External));
-                contact.send_replace(Contact::Settled);
-                tokio::time::sleep(RETRY_INCOMPATIBLE).await;
-                continue;
+                contact.send_replace(Contact::Incompatible(error));
             }
             Err(error) => {
                 contact.send_replace(Contact::Failing(error.to_string()));

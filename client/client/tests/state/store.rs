@@ -943,13 +943,6 @@ mod wave4 {
         "a".repeat(64)
     }
 
-    fn thread_target() -> v1::Target {
-        v1::Target {
-            thread_id: Some(THREAD_COORDINATOR.into()),
-            ..target()
-        }
-    }
-
     fn account_source(id: &str, generation: u64, priority: u32) -> v1::AccountSource {
         v1::AccountSource {
             r#ref: ref_of("account_source", id, generation),
@@ -1089,17 +1082,6 @@ mod wave4 {
                 changelog: "notes".into(),
                 url: "https://updates.example.com/1.1.0".into(),
             }),
-            ..Default::default()
-        }
-    }
-
-    fn attachment(id: &str) -> v1::Attachment {
-        v1::Attachment {
-            id: id.into(),
-            media_type: "image/png".into(),
-            byte_size: 10,
-            sha256: digest(),
-            artifact: ref_of("artifact", id, 1),
             ..Default::default()
         }
     }
@@ -2274,115 +2256,6 @@ mod wave4 {
         store.close();
     }
 
-    #[tokio::test]
-    async fn bounded_transcript_rejects_bad_bounds_and_attachments() {
-        let (client, state) = mock_with_state();
-        let store = AkortStore::new(client, scope());
-        let valid_bounds = || v1::TranscriptReadBounds {
-            start: Some(v1::transcript_read_bounds::Start::Tail(2)),
-            max_tokens: Some(100),
-            max_items: Some(10),
-        };
-        for bounds in [
-            v1::TranscriptReadBounds {
-                max_tokens: Some(2_001),
-                ..Default::default()
-            },
-            v1::TranscriptReadBounds {
-                max_items: Some(65),
-                ..Default::default()
-            },
-        ] {
-            assert!(matches!(
-                store.list_transcript_bounded(thread_target(), bounds).await,
-                Err(ClientError::InvalidArgument(_))
-            ));
-        }
-        for selector in [
-            target(),
-            v1::Target {
-                entity_id: Some("agent-a".into()),
-                ..thread_target()
-            },
-            v1::Target {
-                thread_id: Some(" ".into()),
-                ..target()
-            },
-        ] {
-            assert!(
-                matches!(
-                    store
-                        .list_transcript_bounded(selector.clone(), valid_bounds())
-                        .await,
-                    Err(ClientError::InvalidArgument(_))
-                ),
-                "exactly one non-empty thread_id or entity_id: {selector:?}"
-            );
-        }
-        assert_eq!(
-            state.call_count("list_transcript"),
-            0,
-            "invalid bounds reject before transport"
-        );
-
-        let item = |attachments| v1::TranscriptItem {
-            r#ref: ref_of("transcript_item", "ti-1", 1),
-            thread_id: THREAD_COORDINATOR.into(),
-            ordinal: 1,
-            attachments,
-            ..Default::default()
-        };
-        let too_many: Vec<v1::Attachment> = (0..17).map(|i| attachment(&format!("a{i}"))).collect();
-        state.responses.lock().list_transcript = Some(Ok(v1::ListTranscriptResponse {
-            rows: vec![item(too_many)],
-            ..Default::default()
-        }));
-        assert!(matches!(
-            store
-                .list_transcript_bounded(thread_target(), valid_bounds())
-                .await,
-            Err(ClientError::InvalidArgument(_))
-        ));
-        assert!(store.snapshot().transcript.is_empty());
-        assert_eq!(store.snapshot().rejected_malformed_events, 1);
-        assert_eq!(state.call_count("list_transcript"), 1);
-
-        let mut oversized = attachment("oversized");
-        oversized.name = "n".repeat(1_100);
-        state.responses.lock().list_transcript = Some(Ok(v1::ListTranscriptResponse {
-            rows: vec![item(vec![oversized])],
-            ..Default::default()
-        }));
-        assert!(matches!(
-            store
-                .list_transcript_bounded(thread_target(), valid_bounds())
-                .await,
-            Err(ClientError::InvalidArgument(_))
-        ));
-        assert!(store.snapshot().transcript.is_empty());
-        assert_eq!(store.snapshot().rejected_malformed_events, 2);
-        assert_eq!(state.call_count("list_transcript"), 2);
-
-        state.responses.lock().list_transcript = Some(Ok(v1::ListTranscriptResponse {
-            rows: vec![item(vec![attachment("ok")])],
-            ..Default::default()
-        }));
-        let response = store
-            .list_transcript_bounded(thread_target(), valid_bounds())
-            .await
-            .unwrap();
-        assert_eq!(response.rows.len(), 1);
-        assert_eq!(response.rows[0].attachments.len(), 1);
-        assert!(
-            store.snapshot().transcript.is_empty(),
-            "bounded transcript reads are never cached"
-        );
-        assert_eq!(store.snapshot().rejected_malformed_events, 2);
-        let request: v1::ListTranscriptRequest = last_decoded(&state, "list_transcript");
-        assert_eq!(request.bounds.unwrap().max_items, Some(10));
-        store.close();
-    }
-
     #[derive(Clone, Default)]
     struct RecordingStorage {
         inner: MemoryDeviceStorage,
@@ -2730,18 +2603,6 @@ mod wave4 {
         ));
         assert!(matches!(
             store.generate_guide(PR_248, "bad").await,
-            Err(ClientError::InvalidArgument(_))
-        ));
-        assert!(matches!(
-            store
-                .list_transcript_bounded(
-                    target(),
-                    v1::TranscriptReadBounds {
-                        max_items: Some(0),
-                        ..Default::default()
-                    },
-                )
-                .await,
             Err(ClientError::InvalidArgument(_))
         ));
 

@@ -23,11 +23,11 @@ use akort_ui_kit::layout::LayoutRects;
 use akort_ui_kit::theme::{self, radius, size};
 use akort_ui_session::session::{DesktopSession, GuideLoad};
 
-pub use akort_ui_session::project_index::active_docs_project_id;
+use akort_ui_session::project_index::active_docs_project_id;
 use data::*;
 pub use model::{
     DocSubsystemEntry, DocsServiceStatus, DocsViewModel, PrGuideSummaryRow, build_docs_view_model,
-    doc_kind_label, docs_initialize_disabled_reason, stale_reaudit_targets,
+    doc_kind_label, stale_reaudit_targets,
 };
 use model::{build_docs_view_model_from_snapshot, starter_overview_markdown, verification_commit};
 

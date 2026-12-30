@@ -295,19 +295,6 @@ impl AgentState {
         self.glyph()
     }
 
-    /// Static text glyph used until vector icons land in `assets/icons/`.
-    pub const fn symbol(self) -> &'static str {
-        match self {
-            Self::Running => "◉",
-            Self::Waiting => "⇄",
-            Self::NeedsYou => "◆",
-            Self::Queued => "‖",
-            Self::Done => "✓",
-            Self::Failed => "×",
-            Self::Stopped => "■",
-        }
-    }
-
     /// Accessible state name.
     pub const fn label(self) -> &'static str {
         match self {
@@ -333,7 +320,6 @@ pub struct ReconnectingStyle {
     pub fill: Token,
     pub text: Token,
     pub glyph: &'static str,
-    pub symbol: &'static str,
     pub label: &'static str,
 }
 
@@ -341,7 +327,6 @@ pub const RECONNECTING: ReconnectingStyle = ReconnectingStyle {
     fill: STATUS_WARN,
     text: RECONNECT,
     glyph: "rotate-cw",
-    symbol: "↻",
     label: "Reconnecting",
 };
 
@@ -365,25 +350,6 @@ pub fn role_icon_name(role_key: &str) -> &'static str {
         "speccer" | "planner" | "architect" => "drafting-compass",
         "researcher" | "explorer" | "research" => "telescope",
         _ => "workflow",
-    }
-}
-
-/// Neutral role glyphs; roles never borrow state colors.
-pub fn role_symbol(role_key: &str) -> &'static str {
-    match role_key {
-        "coordinator" | "root" => "◆",
-        "lead" => "▲",
-        "build" | "builder" | "implementer" => "■",
-        "review" | "reviewer" => "◎",
-        "verify" | "tester" | "test" => "✓",
-        "watcher" => "●",
-        "probe" => "▸",
-        "research" => "◇",
-        "architect" => "◈",
-        "release" => "↑",
-        "docs" => "≡",
-        "security" => "❖",
-        _ => "●",
     }
 }
 

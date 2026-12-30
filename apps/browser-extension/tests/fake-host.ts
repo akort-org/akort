@@ -26,7 +26,6 @@ export interface ControlError {
 export interface ControlSnapshot {
   hello_received: boolean;
   bind_counter: number;
-  bind_mode: "binding" | "receipt_result_id";
   held_bind: { id: string; binding_id: string } | null;
   invalid_replies: Array<{ type: string; id: unknown; code: string; message: string; response: Record<string, unknown> }>;
   bindings: Array<{ state: string; binding: Record<string, unknown> }>;

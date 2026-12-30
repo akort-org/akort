@@ -275,13 +275,17 @@ pub struct RunCgroup {
 impl RunCgroup {
     /// Accepts only `run-*` directly under the delegated `akortd-runs`, so a ledger row can't aim elsewhere.
     pub fn at(path: &Path) -> Result<Self, DaemonError> {
-        let root = CgroupRoot::get()?;
+        Self::within(&CgroupRoot::get()?.runs, path)
+    }
+
+    /// Checks the path alone, before anything is read from or written to it.
+    fn within(runs: &Path, path: &Path) -> Result<Self, DaemonError> {
         let valid_name = path
             .file_name()
             .and_then(|name| name.to_str())
             .and_then(|name| name.strip_prefix("run-"))
             .is_some_and(valid_run_id);
-        if path.parent() != Some(root.runs.as_path()) || !valid_name {
+        if path.parent() != Some(runs) || !valid_name {
             return Err(containment(format!(
                 "{} is not a run cgroup",
                 path.display()
@@ -917,73 +921,44 @@ impl LaneLauncher {
         ledgered: &std::collections::HashSet<PathBuf>,
     ) -> Result<usize, DaemonError> {
         reap_runs(|path, name| {
-            name.starts_with("run-git-") && !ledgered.contains(path) && !live_runs().contains(path)
+            is_git_run(name) && !ledgered.contains(path) && !live_runs().contains(path)
         })
         .await
     }
 
-    /// G4: removes each `run-*` under `runs_root` proven empty and returns the populated ones; `Err` is uninspectable.
-    #[cfg(target_os = "linux")]
-    pub fn populated_runs_at(runs_root: &Path) -> std::io::Result<RunsRoot> {
-        let entries = match std::fs::read_dir(runs_root) {
-            Ok(entries) => entries,
-            Err(error)
-                if error.kind() == std::io::ErrorKind::NotFound
-                    && Path::new(CGROUP_FS).join("cgroup.controllers").is_file() =>
-            {
-                return Ok(RunsRoot::Retired);
-            }
-            Err(error) => return Err(error),
-        };
-        let mut populated = Vec::new();
-        for entry in entries {
-            let entry = entry?;
-            let is_run = entry
+    /// Boot only: each populated run of an earlier instance that no ledger row names in any state, left untouched.
+    /// Git runs are excluded: [`Self::reap_orphan_git_runs`] reaps those.
+    pub fn unowned_populated_runs(
+        ledgered: &std::collections::HashSet<PathBuf>,
+    ) -> Result<Vec<PathBuf>, DaemonError> {
+        Self::unowned_populated_runs_in(&CgroupRoot::get()?.runs, ledgered)
+    }
+
+    fn unowned_populated_runs_in(
+        runs: &Path,
+        ledgered: &std::collections::HashSet<PathBuf>,
+    ) -> Result<Vec<PathBuf>, DaemonError> {
+        let mut unowned = Vec::new();
+        for entry in std::fs::read_dir(runs)? {
+            let path = entry?.path();
+            let lane_run = path
                 .file_name()
-                .to_str()
-                .is_some_and(|name| name.starts_with("run-"));
-            if !is_run || !entry.file_type()?.is_dir() {
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("run-") && !is_git_run(name));
+            if !lane_run || ledgered.contains(&path) || live_runs().contains(&path) {
                 continue;
             }
-            let cgroup = RunCgroup { path: entry.path() };
-            let live = cgroup.populated().map_err(std::io::Error::other)?;
-            if live {
-                populated.push(cgroup.path);
-            } else {
-                // The kernel refuses rmdir of a populated cgroup, so a run that joined since the read stays.
-                match std::fs::remove_dir(&cgroup.path) {
-                    Err(error)
-                        if error.raw_os_error() == Some(rustix::io::Errno::BUSY.raw_os_error()) =>
-                    {
-                        populated.push(cgroup.path);
-                    }
-                    Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-                        return Err(error);
-                    }
-                    _ => {}
-                }
+            let cgroup = RunCgroup { path };
+            match cgroup.populated() {
+                Ok(true) => unowned.push(cgroup.path),
+                Ok(false) => {}
+                Err(_) if !cgroup.exists() => {}
+                Err(error) => return Err(error),
             }
         }
-        Ok(RunsRoot::Inspected { populated })
+        unowned.sort();
+        Ok(unowned)
     }
-
-    #[cfg(not(target_os = "linux"))]
-    pub fn populated_runs_at(runs_root: &Path) -> std::io::Result<RunsRoot> {
-        let _ = runs_root;
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "cgroup runs inspection requires Linux",
-        ))
-    }
-}
-
-/// What [`LaneLauncher::populated_runs_at`] found at a runs root.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum RunsRoot {
-    /// Gone while cgroup v2 is mounted: no process can still be in it.
-    Retired,
-    /// Every unpopulated `run-*` was removed; these still hold processes.
-    Inspected { populated: Vec<PathBuf> },
 }
 
 /// Kills each run cgroup `select` picks by path and name, proves it empty, then removes it.
@@ -1010,6 +985,10 @@ async fn reap_runs(select: impl Fn(&Path, &str) -> bool) -> Result<usize, Daemon
         reaped += 1;
     }
     Ok(reaped)
+}
+
+fn is_git_run(name: &str) -> bool {
+    name.starts_with("run-git-")
 }
 
 fn git_run_prefix(prefix: &str) -> String {
@@ -1509,6 +1488,80 @@ mod tests {
 
     fn run_id() -> String {
         uuid::Uuid::now_v7().simple().to_string()
+    }
+
+    /// A plain directory standing in for the runs root; removed on drop.
+    struct FakeRuns(PathBuf);
+
+    impl FakeRuns {
+        fn new() -> Self {
+            let root = std::env::temp_dir().join(format!("akort-runs-{}", run_id()));
+            std::fs::create_dir(&root).expect("runs root");
+            Self(root)
+        }
+
+        fn add(&self, name: &str, events: Option<&str>) -> PathBuf {
+            let path = self.0.join(name);
+            std::fs::create_dir(&path).expect("run");
+            if let Some(events) = events {
+                std::fs::write(path.join("cgroup.events"), events).expect("events");
+            }
+            path
+        }
+    }
+
+    impl Drop for FakeRuns {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    const POPULATED: Option<&str> = Some("populated 1\nfrozen 0\n");
+    const EMPTY: Option<&str> = Some("populated 0\nfrozen 0\n");
+
+    #[test]
+    fn the_unowned_run_scan_picks_only_populated_lane_runs_without_a_row() {
+        let runs = FakeRuns::new();
+        let owned = runs.add("run-owned", POPULATED);
+        let second = runs.add("run-cmd-b", POPULATED);
+        let first = runs.add("run-cmd-a", POPULATED);
+        runs.add("run-empty", EMPTY);
+        runs.add("run-git-claim-1", POPULATED);
+        runs.add("other", POPULATED);
+        let ledgered = std::collections::HashSet::from([owned]);
+        assert_eq!(
+            LaneLauncher::unowned_populated_runs_in(&runs.0, &ledgered).expect("scan"),
+            [first, second]
+        );
+    }
+
+    #[test]
+    fn the_unowned_run_scan_refuses_a_run_it_cannot_read() {
+        let runs = FakeRuns::new();
+        runs.add("run-unreadable", None);
+        let none = std::collections::HashSet::new();
+        assert!(LaneLauncher::unowned_populated_runs_in(&runs.0, &none).is_err());
+        assert!(LaneLauncher::unowned_populated_runs_in(&runs.0.join("absent"), &none).is_err());
+    }
+
+    #[test]
+    fn a_run_cgroup_is_accepted_only_directly_under_the_runs_root() {
+        let runs = Path::new("/sys/fs/cgroup/unit/akortd-runs");
+        assert!(RunCgroup::within(runs, &runs.join("run-cmd-c1")).is_ok());
+        for refused in [
+            "/sys/fs/cgroup/unit/run-cmd-c1",
+            "/sys/fs/cgroup/unit/akortd-runs",
+            "/sys/fs/cgroup/unit/akortd-runs/cmd-c1",
+            "/sys/fs/cgroup/unit/akortd-runs/run-",
+            "/sys/fs/cgroup/unit/akortd-runs/run-a/run-b",
+            "/sys/fs/cgroup/unit/akortd-runs/run-../run-b",
+            "/sys/fs/cgroup/other/akortd-runs/run-cmd-c1",
+        ] {
+            assert!(
+                RunCgroup::within(runs, Path::new(refused)).is_err(),
+                "{refused}"
+            );
+        }
     }
 
     const LIMITS: RunLimits = RunLimits {
@@ -2022,45 +2075,34 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "needs exclusive delegated cgroup; run via the systemd-run runner in tests/bundle_security_containment.rs"]
-    async fn populated_runs_at_removes_empty_runs_and_reports_live_ones() {
+    async fn unowned_populated_runs_names_only_populated_lane_runs_without_a_row() {
         let runs = &CgroupRoot::ensure().expect("delegated cgroup v2").runs;
-        let recorded = runs.join(format!("run-{}", run_id()));
-        std::fs::create_dir(&recorded).expect("a stand-in runs root");
-        let (live, empty, other) = (
-            recorded.join("run-live"),
-            recorded.join("run-empty"),
-            recorded.join("other"),
-        );
-        let mut child = occupied(&live);
+        let cgroup = |id: String| runs.join(format!("run-{id}"));
+        let (unowned, owned) = (cgroup(run_id()), cgroup(run_id()));
+        let (git, empty) = (cgroup(git_run_id(None)), cgroup(run_id()));
+        let mut children = [&unowned, &owned, &git].map(|path| occupied(path));
         std::fs::create_dir(&empty).expect("empty");
-        std::fs::create_dir(&other).expect("other");
 
-        assert_eq!(
-            LaneLauncher::populated_runs_at(&recorded).expect("inspect"),
-            RunsRoot::Inspected {
-                populated: vec![live.clone()]
-            }
-        );
-        assert!(!empty.exists(), "an empty run is removed");
-        assert!(live.exists() && other.exists());
-        assert_eq!(
-            LaneLauncher::populated_runs_at(&recorded.join("absent")).expect("absent"),
-            RunsRoot::Retired
-        );
-
-        child.kill().expect("kill");
-        child.wait().expect("wait");
-        RunCgroup { path: live.clone() }
-            .exited()
-            .await
-            .expect("exited");
-        assert_eq!(
-            LaneLauncher::populated_runs_at(&recorded).expect("inspect"),
-            RunsRoot::Inspected { populated: vec![] }
-        );
-        assert!(!live.exists());
-        std::fs::remove_dir(&other).expect("rmdir");
-        std::fs::remove_dir(&recorded).expect("rmdir");
+        let ledgered = std::collections::HashSet::from([owned.clone()]);
+        let found = LaneLauncher::unowned_populated_runs(&ledgered).expect("scan");
+        let alive = children
+            .iter_mut()
+            .all(|child| child.try_wait().expect("try_wait").is_none());
+        for child in &mut children {
+            child.kill().expect("kill");
+            child.wait().expect("wait");
+        }
+        assert!(alive, "the scan kills nothing");
+        assert!(empty.exists(), "the scan removes nothing");
+        assert!(found.contains(&unowned), "{found:?}");
+        for accepted in [&owned, &git, &empty] {
+            assert!(!found.contains(accepted), "{accepted:?} in {found:?}");
+        }
+        for path in [unowned, owned, git, empty] {
+            let cgroup = RunCgroup { path };
+            cgroup.exited().await.expect("exited");
+            cgroup.remove().expect("rmdir");
+        }
     }
 
     #[tokio::test]

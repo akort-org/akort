@@ -15,10 +15,8 @@ use super::source::{
     is_sensitive_key_name, rejected, scrub_session_text, strip_windows_verbatim,
 };
 use super::t3;
-use super::umcode::{LoadedTree, SkippedMarker, ThreadSnapshot, TreeOutline};
+use super::umcode::{LoadedTree, SkippedMarker, TreeOutline};
 use crate::error::{Rejection, invalid};
-
-pub type ImportError = Rejection;
 
 pub(crate) const MAX_IMPORT_ITEMS: usize = 500;
 pub(crate) const MAX_RECORD_BYTES: usize = 4 * 1024 * 1024;
@@ -47,6 +45,8 @@ pub struct MigrationProject {
     pub workspace_root: Option<String>,
     pub default_model: Option<String>,
     pub updated_at: Option<String>,
+    /// The folders the source names for this project, before any link or worktree is resolved.
+    pub folders: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,9 +62,10 @@ pub struct MigrationThread {
     pub message_count: u32,
     pub created_at: Option<String>,
     pub updated_at: Option<String>,
-    pub archived: bool,
     pub detail: String,
     pub outline: TreeOutline,
+    /// The folder the source names, before any link or worktree is resolved.
+    pub folder: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -72,7 +73,6 @@ pub enum MigrationMcpTransport {
     Stdio {
         command: String,
         args: Vec<String>,
-        cwd: Option<String>,
         safe_env: BTreeMap<String, String>,
     },
     Http {
@@ -123,8 +123,9 @@ pub struct MigrationPlan {
     pub mcp_servers: Vec<MigrationMcpServer>,
     pub preferences: Option<MigrationPreferences>,
     pub item_meta: BTreeMap<String, MigrationItemMeta>,
-    pub project_source_aliases: BTreeMap<String, String>,
     pub markers: Vec<SkippedMarker>,
+    /// Every folder the source names, also of what is not importable; they decide where a deleted worktree leads.
+    pub folders: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -140,8 +141,31 @@ pub struct LoadedThreadTurns {
     pub turns: Vec<MigrationTurn>,
     pub truncated_earlier: usize,
     pub tree: Option<Box<LoadedTree>>,
-    /// Set for Umcode threads, whose load is a later read than the scan.
-    pub snapshot: Option<Box<ThreadSnapshot>>,
+    /// What the read that loaded an Umcode thread could not reach.
+    pub notices: Vec<SkippedMarker>,
+    /// Claude Code and Codex only: the header of the file the turns came from, `None` when it is no thread any more.
+    pub session: Option<SessionHeader>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionHeader {
+    pub thread_id: String,
+    pub folder: Option<String>,
+}
+
+impl From<MigrationThread> for SessionHeader {
+    fn from(thread: MigrationThread) -> Self {
+        Self {
+            thread_id: thread.thread_id,
+            folder: thread.folder,
+        }
+    }
+}
+
+/// The folder as the source names it, with its canonical path.
+fn named_folder(raw: Option<&Value>) -> Option<(String, String)> {
+    let raw = non_empty_str(raw)?;
+    Some((raw.to_owned(), canonical_or_trimmed_cwd(raw)?))
 }
 
 /// A credential-bearing name: `secrets`, `.credentials.json`, `auth.json`, `.env`, `.env.*`, `*.key`, `*.pem`.
@@ -207,6 +231,8 @@ pub fn scan_and_load_snapshot(
         return Err(invalid());
     }
     if kind != SourceKind::T3Code {
+        #[cfg(any(test, feature = "test-support"))]
+        super::source::hooks::before_open();
         loaded = load_snapshot_threads_turns(
             kind,
             Path::new(&path),
@@ -275,14 +301,19 @@ pub(super) fn unchanged(kind: SourceKind, path: &Path, expected: &Fingerprint) -
     fs::symlink_metadata(&db).is_ok_and(|m| !is_link(&m) && m.is_file())
 }
 
-/// Commit-time bounded message reader for T3 Code, Claude Code, and Codex CLI snapshots.
-pub fn load_snapshot_threads_turns(
+/// The id or relative file of a thread in its source.
+pub(super) fn thread_key(source_path: &str) -> Result<&str, Rejection> {
+    source_path.strip_prefix("thread:").ok_or_else(invalid)
+}
+
+/// Bounded message reader for Claude Code and Codex, which read their files again after the scan.
+fn load_snapshot_threads_turns(
     kind: SourceKind,
     source_root: &Path,
     state_dir: &Path,
     thread_source_paths: &[String],
     max_messages_per_thread: usize,
-) -> Result<BTreeMap<String, LoadedThreadTurns>, ImportError> {
+) -> Result<BTreeMap<String, LoadedThreadTurns>, Rejection> {
     if thread_source_paths.is_empty() {
         return Ok(BTreeMap::new());
     }
@@ -295,13 +326,6 @@ pub fn load_snapshot_threads_turns(
         return Err(invalid());
     }
     match kind {
-        SourceKind::T3Code => t3::load_threads_turns(
-            &root,
-            meta.is_dir(),
-            state_dir,
-            thread_source_paths,
-            max_messages_per_thread,
-        ),
         SourceKind::ClaudeCode => claude::load_threads_turns(
             &root,
             meta.is_dir(),
@@ -314,7 +338,9 @@ pub fn load_snapshot_threads_turns(
             thread_source_paths,
             max_messages_per_thread,
         ),
-        SourceKind::Repo | SourceKind::Dir | SourceKind::Session => Err(invalid()),
+        SourceKind::T3Code | SourceKind::Repo | SourceKind::Dir | SourceKind::Session => {
+            Err(invalid())
+        }
     }
 }
 
@@ -443,7 +469,6 @@ fn finalize_plan(
             items.push(ScannedItem {
                 source_path: clipped,
                 skipped: true,
-                turns: Vec::new(),
             });
             return false;
         }
@@ -451,7 +476,6 @@ fn finalize_plan(
         items.push(ScannedItem {
             source_path,
             skipped: false,
-            turns: Vec::new(),
         });
         true
     };
@@ -553,7 +577,6 @@ fn finalize_plan(
         items.push(ScannedItem {
             source_path: bounded(root, &format!("#skipped:over_limit:{over_limit}")),
             skipped: true,
-            turns: Vec::new(),
         });
     }
 
@@ -574,7 +597,6 @@ fn finalize_plan(
         items.push(ScannedItem {
             source_path,
             skipped: true,
-            turns: Vec::new(),
         });
     }
 
@@ -1126,7 +1148,7 @@ pub(super) fn split(path: &Path) -> Result<(&Path, &str), Rejection> {
     }
 }
 
-const MCP_FIELDS: [&str; 6] = ["command", "args", "url", "type", "transport", "cwd"];
+const MCP_FIELDS: [&str; 5] = ["command", "args", "url", "type", "transport"];
 
 fn redact_flag_values(args: &[Value]) -> Vec<Value> {
     let mut out = Vec::with_capacity(args.len());
@@ -1298,12 +1320,6 @@ pub(super) fn parse_mcp_server(
             MigrationMcpTransport::Stdio {
                 command: command.to_owned(),
                 args: scrub_mcp_args(t.get("args")),
-                cwd: t
-                    .get("cwd")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned),
                 safe_env: extract_safe_stdio_env(t.get("env")),
             }
         } else if matches!(
@@ -1330,12 +1346,6 @@ pub(super) fn parse_mcp_server(
         MigrationMcpTransport::Stdio {
             command: command.to_owned(),
             args: scrub_mcp_args(obj.get("args")),
-            cwd: obj
-                .get("cwd")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned),
             safe_env: extract_safe_stdio_env(obj.get("env")),
         }
     } else {
@@ -1497,8 +1507,8 @@ mod claude {
             mcp_servers: Vec::new(),
             preferences: None,
             item_meta: BTreeMap::new(),
-            project_source_aliases: BTreeMap::new(),
             markers: Vec::new(),
+            folders: Vec::new(),
         };
 
         if !is_dir {
@@ -1670,12 +1680,22 @@ mod claude {
         let Ok(file) = dir.open_relative_file(rel_path) else {
             return Ok(None);
         };
-        let file_mtime = super::file_mtime_ms(&file)
-            .or_else(|| mtime_ns.and_then(super::checked_mtime_ns_to_ms));
-        let mut reader = BufReader::new(file.take(MAX_HEADER_BYTES as u64));
+        Ok(session_thread(&file, rel_path, file_size, mtime_ns))
+    }
+
+    /// The thread as the bounded start of its opened file tells it.
+    fn session_thread(
+        file: &fs::File,
+        rel_path: &str,
+        file_size: u64,
+        mtime_ns: Option<i64>,
+    ) -> Option<MigrationThread> {
+        let file_mtime =
+            super::file_mtime_ms(file).or_else(|| mtime_ns.and_then(super::checked_mtime_ns_to_ms));
+        let mut reader = BufReader::new(Read::take(file, MAX_HEADER_BYTES as u64));
         let mut line_buf = Vec::new();
         let mut session_id: Option<String> = None;
-        let mut cwd: Option<String> = None;
+        let mut cwd: Option<(String, String)> = None;
         let mut model: Option<String> = None;
         let mut first_user: Option<String> = None;
         let mut created_at: Option<String> = None;
@@ -1707,7 +1727,7 @@ mod claude {
                 session_id = non_empty_str(value.get("sessionId")).map(str::to_owned);
             }
             if cwd.is_none() {
-                cwd = non_empty_str(value.get("cwd")).and_then(canonical_or_trimmed_cwd);
+                cwd = named_folder(value.get("cwd"));
             }
             if let Some(ts) = non_empty_str(value.get("timestamp")) {
                 if created_at.is_none() {
@@ -1742,16 +1762,17 @@ mod claude {
         }
 
         if !saw_valid_json {
-            return Ok(None);
+            return None;
         }
         if message_count == 0 {
             if file_size > MAX_HEADER_BYTES as u64 && (session_id.is_some() || cwd.is_some()) {
                 message_count = 1;
             } else {
-                return Ok(None);
+                return None;
             }
         }
 
+        let (folder, cwd) = cwd.unzip();
         let stem = file_stem_of(rel_path);
         let thread_id = session_id.clone().unwrap_or_else(|| stem.clone());
         let header_ms = updated_at
@@ -1767,7 +1788,7 @@ mod claude {
             (None, None) => "claude".into(),
         };
 
-        Ok(Some(MigrationThread {
+        Some(MigrationThread {
             source_path: format!("thread:{rel_path}"),
             thread_id,
             title,
@@ -1779,10 +1800,10 @@ mod claude {
             message_count,
             created_at,
             updated_at,
-            archived: false,
             detail: clip_clean(&detail, MAX_DETAIL_BYTES),
             outline: TreeOutline::default(),
-        }))
+            folder,
+        })
     }
 
     pub(super) fn load_threads_turns(
@@ -1795,14 +1816,12 @@ mod claude {
         if !is_dir {
             let (parent, name) = split(root)?;
             let dir = Dir::open(parent)?;
-            let stem = file_stem_of(name);
             for requested in thread_source_paths {
-                let key = requested.strip_prefix("thread:").unwrap_or(requested);
-                if key == name || key == stem {
+                if thread_key(requested)? == name {
                     let file = dir.open_file(name)?;
                     out.insert(
                         requested.clone(),
-                        stream_turns(file, max_messages_per_thread)?,
+                        load_session(file, name, max_messages_per_thread)?,
                     );
                 }
             }
@@ -1811,17 +1830,30 @@ mod claude {
 
         let dir = Dir::open(root)?;
         for requested in thread_source_paths {
-            let Some(rel) = requested.strip_prefix("thread:") else {
-                continue;
-            };
+            let rel = thread_key(requested)?;
             if let Ok(file) = dir.open_relative_file(rel) {
                 out.insert(
                     requested.clone(),
-                    stream_turns(file, max_messages_per_thread)?,
+                    load_session(file, rel, max_messages_per_thread)?,
                 );
             }
         }
         Ok(out)
+    }
+
+    /// Header and turns of one opened file, so that the folder belongs to the turns.
+    fn load_session(
+        mut file: fs::File,
+        rel_path: &str,
+        max_messages_per_thread: usize,
+    ) -> Result<LoadedThreadTurns, Rejection> {
+        let size = file.metadata().map_err(|_| invalid())?.len();
+        let session = session_thread(&file, rel_path, size, None).map(SessionHeader::from);
+        file.rewind().map_err(|_| invalid())?;
+        Ok(LoadedThreadTurns {
+            session,
+            ..stream_turns(file, max_messages_per_thread)?
+        })
     }
 
     fn stream_turns(
@@ -1889,7 +1921,8 @@ mod claude {
             turns,
             truncated_earlier,
             tree: None,
-            snapshot: None,
+            notices: Vec::new(),
+            session: None,
         })
     }
 }
@@ -1911,8 +1944,8 @@ mod codex {
             mcp_servers: Vec::new(),
             preferences: None,
             item_meta: BTreeMap::new(),
-            project_source_aliases: BTreeMap::new(),
             markers: Vec::new(),
+            folders: Vec::new(),
         };
 
         if !is_dir {
@@ -2107,12 +2140,23 @@ mod codex {
         let Ok(file) = dir.open_relative_file(rel_path) else {
             return Ok(None);
         };
-        let file_mtime = super::file_mtime_ms(&file)
-            .or_else(|| mtime_ns.and_then(super::checked_mtime_ns_to_ms));
-        let mut reader = BufReader::new(file.take(MAX_HEADER_BYTES as u64));
+        Ok(rollout_thread(&file, rel_path, file_size, mtime_ns, index))
+    }
+
+    /// The thread as the bounded start of its opened file tells it.
+    fn rollout_thread(
+        file: &fs::File,
+        rel_path: &str,
+        file_size: u64,
+        mtime_ns: Option<i64>,
+        index: &HashMap<String, (String, Option<String>)>,
+    ) -> Option<MigrationThread> {
+        let file_mtime =
+            super::file_mtime_ms(file).or_else(|| mtime_ns.and_then(super::checked_mtime_ns_to_ms));
+        let mut reader = BufReader::new(Read::take(file, MAX_HEADER_BYTES as u64));
         let mut line_buf = Vec::new();
         let mut session_id: Option<String> = None;
-        let mut cwd: Option<String> = None;
+        let mut cwd: Option<(String, String)> = None;
         let mut model: Option<String> = None;
         let mut created_at: Option<String> = None;
         let mut updated_at: Option<String> = None;
@@ -2163,7 +2207,7 @@ mod codex {
                         session_id = non_empty_str(payload.get("id")).map(str::to_owned);
                     }
                     if cwd.is_none() {
-                        cwd = non_empty_str(payload.get("cwd")).and_then(canonical_or_trimmed_cwd);
+                        cwd = named_folder(payload.get("cwd"));
                     }
                     if model.is_none() {
                         model = non_empty_str(payload.get("model")).map(str::to_owned);
@@ -2174,7 +2218,7 @@ mod codex {
                 }
                 Some("turn_context") => {
                     if cwd.is_none() {
-                        cwd = non_empty_str(payload.get("cwd")).and_then(canonical_or_trimmed_cwd);
+                        cwd = named_folder(payload.get("cwd"));
                     }
                     if model.is_none() {
                         model = non_empty_str(payload.get("model")).map(str::to_owned);
@@ -2225,7 +2269,7 @@ mod codex {
         }
 
         if !saw_valid_json {
-            return Ok(None);
+            return None;
         }
         let mut message_count = [resp_count, legacy_count, event_count]
             .into_iter()
@@ -2235,10 +2279,11 @@ mod codex {
             if file_size > MAX_HEADER_BYTES as u64 && (session_id.is_some() || cwd.is_some()) {
                 message_count = 1;
             } else {
-                return Ok(None);
+                return None;
             }
         }
 
+        let (folder, cwd) = cwd.unzip();
         let stem = file_stem_of(rel_path);
         let thread_id = session_id.clone().unwrap_or_else(|| stem.clone());
         let indexed = session_id
@@ -2264,7 +2309,7 @@ mod codex {
             (None, None) => "codex".into(),
         };
 
-        Ok(Some(MigrationThread {
+        Some(MigrationThread {
             source_path: format!("thread:{rel_path}"),
             thread_id,
             title,
@@ -2276,10 +2321,10 @@ mod codex {
             message_count,
             created_at,
             updated_at,
-            archived: false,
             detail: clip_clean(&detail, MAX_DETAIL_BYTES),
             outline: TreeOutline::default(),
-        }))
+            folder,
+        })
     }
 
     pub(super) fn load_threads_turns(
@@ -2292,14 +2337,12 @@ mod codex {
         if !is_dir {
             let (parent, name) = split(root)?;
             let dir = Dir::open(parent)?;
-            let stem = file_stem_of(name);
             for requested in thread_source_paths {
-                let key = requested.strip_prefix("thread:").unwrap_or(requested);
-                if key == name || key == stem {
+                if thread_key(requested)? == name {
                     let file = dir.open_file(name)?;
                     out.insert(
                         requested.clone(),
-                        stream_turns(file, max_messages_per_thread)?,
+                        load_session(file, name, max_messages_per_thread)?,
                     );
                 }
             }
@@ -2308,17 +2351,31 @@ mod codex {
 
         let dir = Dir::open(root)?;
         for requested in thread_source_paths {
-            let Some(rel) = requested.strip_prefix("thread:") else {
-                continue;
-            };
+            let rel = thread_key(requested)?;
             if let Ok(file) = dir.open_relative_file(rel) {
                 out.insert(
                     requested.clone(),
-                    stream_turns(file, max_messages_per_thread)?,
+                    load_session(file, rel, max_messages_per_thread)?,
                 );
             }
         }
         Ok(out)
+    }
+
+    /// Header and turns of one opened file, so that the folder belongs to the turns.
+    fn load_session(
+        mut file: fs::File,
+        rel_path: &str,
+        max_messages_per_thread: usize,
+    ) -> Result<LoadedThreadTurns, Rejection> {
+        let size = file.metadata().map_err(|_| invalid())?.len();
+        let session =
+            rollout_thread(&file, rel_path, size, None, &HashMap::new()).map(SessionHeader::from);
+        file.rewind().map_err(|_| invalid())?;
+        Ok(LoadedThreadTurns {
+            session,
+            ..stream_turns(file, max_messages_per_thread)?
+        })
     }
 
     fn stream_turns(
@@ -2425,7 +2482,8 @@ mod codex {
             turns,
             truncated_earlier,
             tree: None,
-            snapshot: None,
+            notices: Vec::new(),
+            session: None,
         })
     }
 
@@ -2794,10 +2852,6 @@ mod tests {
         let plan = scanned.migration.expect("migration plan");
         assert_eq!(plan.threads.len(), MAX_PREVIEW_CLAUDE_SESSIONS);
         assert!(
-            scanned.items.iter().all(|i| i.turns.is_empty()),
-            "preview must never buffer full transcripts"
-        );
-        assert!(
             plan.threads
                 .iter()
                 .all(|t| t.source_path.starts_with("thread:projects/p/"))
@@ -2881,6 +2935,47 @@ mod tests {
     }
 
     #[test]
+    fn a_selected_path_without_the_thread_prefix_is_refused() {
+        let state = TempDir::new("snap-prefix-state");
+        let source = TempDir::new("snap-prefix-src");
+        let root = fs::canonicalize(&source.0).unwrap();
+        let file = root.join("s.jsonl");
+        fs::write(&file, claude_line("hello")).unwrap();
+        t3_db(
+            &root.join(T3_DB),
+            "CREATE TABLE projection_thread_messages (message_id TEXT PRIMARY KEY, thread_id TEXT, role TEXT, text TEXT, created_at TEXT);
+             INSERT INTO projection_thread_messages VALUES ('m', 's', 'user', 'hello', '1');",
+        );
+        for (kind, path, id) in [
+            (SourceKind::ClaudeCode, &root, "s.jsonl"),
+            (SourceKind::ClaudeCode, &file, "s.jsonl"),
+            (SourceKind::Codex, &root, "s.jsonl"),
+            (SourceKind::Codex, &file, "s.jsonl"),
+            (SourceKind::T3Code, &root, "s"),
+        ] {
+            let load = |selected: String| {
+                let raw = path.to_str().unwrap();
+                scan_and_load_snapshot(kind, raw, &state.0, &[selected], 5)
+            };
+            let good = format!("thread:{id}");
+            let (_, loaded) = load(good.clone()).expect("the current form loads");
+            assert_eq!(loaded[&good].turns[0].text, "hello", "{kind:?}");
+            for old in ["s".to_owned(), id.to_owned(), format!("/db#thread:{id}")] {
+                assert!(load(old.clone()).is_err(), "{kind:?} {old}");
+            }
+        }
+        let (_, loaded) = scan_and_load_snapshot(
+            SourceKind::ClaudeCode,
+            file.to_str().unwrap(),
+            &state.0,
+            &["thread:s".into()],
+            5,
+        )
+        .unwrap();
+        assert!(loaded.is_empty(), "a bare stem names no file");
+    }
+
+    #[test]
     fn source_paths_past_the_row_budget_become_bounded_skipped_markers() {
         let long = format!("thread:/x/{}", "é".repeat(1_000));
         let clipped = bounded(&long, "#skipped:path_too_long");
@@ -2901,20 +2996,20 @@ mod tests {
                 message_count: 1,
                 created_at: None,
                 updated_at: None,
-                archived: false,
                 detail: String::new(),
                 outline: TreeOutline::default(),
+                folder: None,
             }],
             mcp_servers: Vec::new(),
             preferences: None,
             item_meta: BTreeMap::new(),
-            project_source_aliases: BTreeMap::new(),
             markers: Vec::new(),
+            folders: Vec::new(),
         };
         let (_, items, _) = finalize_plan("/root", plan, "v");
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].source_path, clipped);
-        assert!(items[0].skipped && items[0].turns.is_empty());
+        assert!(items[0].skipped);
     }
 
     #[test]
@@ -2935,12 +3030,12 @@ mod tests {
             mcp_servers,
             preferences: None,
             item_meta: BTreeMap::new(),
-            project_source_aliases: BTreeMap::new(),
             markers: vec![SkippedMarker {
                 source_path: "notice:fork".into(),
                 item_kind: "notice",
                 title: "Plan could not be read".into(),
             }],
+            folders: Vec::new(),
         };
         let (plan, items, _) = finalize_plan("/root", plan, "v");
         assert_eq!(items.len(), MAX_IMPORT_ITEMS + 2);

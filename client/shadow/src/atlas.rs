@@ -2608,6 +2608,7 @@ pub(crate) fn seed_onboarding_imports(world: &mut World) {
                     "item_kind": "project",
                     "title": repo.name,
                     "detail": repo.path,
+                    "workspace_root": repo.path,
                     "project_key": repo.name,
                 })
                 .to_string(),
@@ -2642,6 +2643,7 @@ pub(crate) fn seed_onboarding_imports(world: &mut World) {
                         "item_kind": "thread",
                         "title": title,
                         "detail": repo.path,
+                        "workspace_root": repo.path,
                         "project_key": repo.name,
                         "message_count": msg_count,
                         "turns": [

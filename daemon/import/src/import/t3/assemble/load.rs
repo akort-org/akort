@@ -13,7 +13,7 @@ use crate::import::t3::plan_graph::shape_plan;
 use crate::import::t3::raw::TurnShare;
 use crate::import::t3::roles::{RoleSource, Roles};
 use crate::import::t3::turns::{earlier_note, load_one_thread};
-use crate::import::umcode::{AgentSlot, LoadedTree, ThreadSnapshot};
+use crate::import::umcode::{AgentSlot, LoadedTree};
 
 pub(super) struct Loader<'c> {
     cx: &'c Source<'c>,
@@ -50,10 +50,6 @@ impl<'c> Loader<'c> {
         let (main, schema) = (self.cx.main, self.cx.schema);
         let top = &mission.thread.thread_id;
         let mut loaded = load_one_thread(main, schema, top, &self.root)?;
-        loaded.snapshot = Some(Box::new(ThreadSnapshot {
-            thread: mission.thread.clone(),
-            notices: Vec::new(),
-        }));
         if mission.thread.outline.is_empty() {
             // Without a tree there is no root note to tell this.
             loaded.turns.extend(earlier_note(loaded.truncated_earlier));

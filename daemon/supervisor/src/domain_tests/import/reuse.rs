@@ -59,10 +59,10 @@ async fn duplicate_projects_and_mcp_reuse_under_skip_and_disambiguate_under_keep
         .expect("ref")
         .id;
 
-    let items = crate::internal::store(&daemon)
+    let (items, _) = crate::internal::store(&daemon)
         .read_sql({
             let p1 = p1.clone();
-            move |sql| list_items(sql, &p1, Some("owner"))
+            move |sql| list_items_with_cut(sql, &p1, Some("owner"))
         })
         .await
         .expect("items");

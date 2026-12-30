@@ -698,9 +698,10 @@ class UniFfiBridgeAdapter private constructor(
 
     override suspend fun connectHost(envId: String): Boolean {
         withContext(Dispatchers.IO) {
+            val address = hosts.host(envId)?.address
             val next = hosts.connectHost(envId)
             attach(next)
-            currentMode = BackendMode.Grpc(hosts.host(envId)?.address ?: envId)
+            currentMode = BackendMode.Grpc(address ?: envId)
         }
         return true
     }
@@ -1796,7 +1797,8 @@ private fun mapHost(host: MobileHost): PairedHostRecord = PairedHostRecord(
         MobileHostStatus.RECONFIRM_REQUIRED -> HostStatus.ReconfirmRequired
     },
     modes = mapHostModes(host.modes),
-    retiredIntentCount = host.retiredIntentCount.toSafeLong()
+    retiredIntentCount = host.retiredIntentCount?.toSafeLong() ?: 0L,
+    retiredIntentsUnreadable = host.retiredIntentCount == null
 )
 
 private fun mapPendingPairing(pending: MobilePendingPairing): PendingPairingRecord = PendingPairingRecord(

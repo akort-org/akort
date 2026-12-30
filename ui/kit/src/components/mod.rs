@@ -12,7 +12,7 @@ mod tooltip;
 
 pub use badge::{
     Tone, count_pill, keycap, pill_chip, reconnecting_badge, role_tile, state_pill,
-    state_pill_scaled, status_badge, status_badge_animated, tone_pill,
+    state_pill_scaled, status_badge, tone_pill,
 };
 pub use button::{
     danger_button, disabled_cta, disabled_segment, ghost_button, icon_button, large_primary_button,
@@ -28,7 +28,6 @@ pub use tooltip::{text_tooltip, tooltip_with_shortcut};
 
 use gpui::{Div, Styled, div, px};
 
-pub use crate::form::{rows_card, setting_row};
 use crate::theme;
 
 fn sans(size: f32) -> Div {

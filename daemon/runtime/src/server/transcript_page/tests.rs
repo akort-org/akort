@@ -341,6 +341,56 @@ fn the_byte_budget_cuts_a_page_and_refuses_an_oversized_row() {
     assert_eq!(refused.code(), Code::ResourceExhausted);
 }
 
+#[test]
+fn a_page_decodes_no_row_past_its_byte_budget() {
+    const ROWS: u64 = 12;
+    let fixture = (DaemonState::default(), ledger());
+    let sized = |id: &str, thread: &str, ordinal, bytes: usize| {
+        let mut item = row(id, thread, ordinal);
+        item.turn_id = "x".repeat(bytes);
+        item
+    };
+    for n in 1..=ROWS {
+        seed(&fixture.1, sized(&format!("t-{n}"), THREAD, n, 900 << 10));
+    }
+    let read = |window: &v1::Window| {
+        transcript_work::reset();
+        let page = rows(&fixture, &Actor::owner(), 5, window);
+        (page, transcript_work::take().rows_decoded)
+    };
+    for thread in [THREAD, ""] {
+        for direction in [FORWARD, BACKWARD] {
+            let (mut token, mut seen, mut decoded) = (String::new(), Vec::new(), Vec::new());
+            loop {
+                let (page, work) = read(&window(thread, direction, 500, &token));
+                let (page, info) = page.expect("page");
+                assert_eq!(page.len(), 1);
+                seen.extend(page);
+                decoded.push(work);
+                token = info.next_page_token;
+                if token.is_empty() {
+                    break;
+                }
+            }
+            println!("{thread:?} {direction:?}: {decoded:?} rows decoded per page");
+            if direction == BACKWARD {
+                seen.reverse();
+            }
+            assert!(seen == thread_rows(&fixture.1, THREAD), "a row changed");
+            let mut expected = vec![2; ROWS as usize];
+            expected[ROWS as usize - 1] = 1;
+            assert_eq!(decoded, expected);
+        }
+    }
+
+    for n in 1..=ROWS {
+        seed(&fixture.1, sized(&format!("h-{n}"), "huge", n, 3 << 20));
+    }
+    let (refused, decoded) = read(&window("huge", FORWARD, 500, ""));
+    assert_eq!(refused.unwrap_err().code(), Code::ResourceExhausted);
+    assert_eq!(decoded, 1);
+}
+
 /// Follows `page` to its end: every page's rows, `has_more` and total.
 fn follow<T>(
     mut window: v1::Window,
@@ -453,6 +503,24 @@ fn an_unreadable_transcript_fails_the_page_instead_of_shortening_it() {
         assert_eq!(failed.code(), Code::Internal);
         let failed = markers(&broken, &window).expect_err("markers");
         assert_eq!(failed.code(), Code::Internal);
+    }
+}
+
+#[test]
+fn an_unreadable_row_that_only_proves_another_page_fails_this_one() {
+    let fixture = (DaemonState::default(), ledger());
+    for n in 1..=5 {
+        seed(&fixture.1, row(&format!("t-{n}"), THREAD, n));
+    }
+    let corrupt = "UPDATE transcript_items SET body = x'ff' WHERE id = 't-5'";
+    assert_eq!(fixture.1.execute(corrupt, []).expect("corrupt"), 1);
+    for thread in [THREAD, ""] {
+        let read = |size| {
+            let window = window(thread, FORWARD, size, "");
+            rows(&fixture, &Actor::owner(), 5, &window)
+        };
+        assert_eq!(read(3).expect("page").0.len(), 3);
+        assert_eq!(read(4).expect_err("page").code(), Code::Internal);
     }
 }
 

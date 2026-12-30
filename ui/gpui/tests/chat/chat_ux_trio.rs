@@ -1,6 +1,5 @@
 //! Chat UX flows through the real window: quotes, delivery modes, `/clear`, titles and attachments.
 
-use akort_client::SendOptions;
 use akort_client::shadow::atlas::{
     AGENT_EVENTS, AGENT_MAP_VIEW, AGENT_PR_WATCH, MISSION_LIVE, THREAD_COORDINATOR,
 };
@@ -324,13 +323,11 @@ fn regenerate_title_and_clear_context_via_session_and_command_palette(cx: &mut T
     pump_until(&mut h, |s| count_markers(s, THREAD_COORDINATOR) > before);
 
     let prompt = "Fix websocket reconnect backoff under packet loss";
-    h.session.update(&mut h.vcx, |s, cx| {
-        let opts = SendOptions {
-            delivery_mode: Some(Mode::Restart),
-            ..Default::default()
-        };
-        s.send_message_with_ux(THREAD_COORDINATOR.into(), prompt.into(), opts, cx);
+    h.session.update(&mut h.vcx, |s, _| {
+        s.composer_steer_native = false;
+        assert_eq!(s.steer_delivery_mode(), Mode::Restart);
     });
+    send_inline(&mut h, &coord_target(), prompt, true);
     pump_text(&mut h, THREAD_COORDINATOR, prompt);
     h.session.update(&mut h.vcx, |s, cx| {
         s.rename_mission(MISSION_LIVE.into(), "Manual custom title".into(), cx)

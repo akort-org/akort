@@ -335,61 +335,77 @@ fn resolve_pr_owner_agent_never_falls_back_to_fixture_map_view() {
 
 #[test]
 fn collection_refresh_is_single_flight_and_coalesces_dirty_updates() {
-    reset_prs_fetch_caches_for_tests();
-    assert!(claim_pr_collection_refresh(
-        "env-1",
-        PrCollectionKind::Checks,
-        "pr-10",
-        "sha1:1:0"
-    ));
-    assert!(is_pr_collection_loading(
-        "env-1",
-        PrCollectionKind::Checks,
-        "pr-10"
-    ));
+    let mut cache = CollectionRefreshCache::default();
+    assert!(cache.claim("env-1", PrCollectionKind::Checks, "pr-10", "sha1:1:0"));
+    assert!(cache.is_loading("env-1", PrCollectionKind::Checks, "pr-10"));
     assert!(
-        !claim_pr_collection_refresh("env-1", PrCollectionKind::Checks, "pr-10", "sha1:1:0"),
+        !cache.claim("env-1", PrCollectionKind::Checks, "pr-10", "sha1:1:0"),
         "second concurrent claim for same fingerprint must be deduplicated"
     );
     assert!(
-        !claim_pr_collection_refresh("env-1", PrCollectionKind::Checks, "pr-10", "sha2:2:0"),
+        !cache.claim("env-1", PrCollectionKind::Checks, "pr-10", "sha2:2:0"),
         "fingerprint change while in flight sets dirty without spawning a second concurrent RPC"
     );
     assert!(
-        complete_pr_collection_refresh(
-            "env-1",
-            PrCollectionKind::Checks,
-            "pr-10",
-            "sha1:1:0",
-            true
-        ),
+        cache.complete("env-1", PrCollectionKind::Checks, "pr-10", "sha1:1:0", true),
         "completion reports dirty flag so caller runs one coalesced follow-up"
     );
-    assert!(claim_pr_collection_refresh(
-        "env-1",
-        PrCollectionKind::Checks,
-        "pr-10",
-        "sha2:2:0"
-    ));
-    assert!(!complete_pr_collection_refresh(
-        "env-1",
-        PrCollectionKind::Checks,
-        "pr-10",
-        "sha2:2:0",
-        true
-    ));
+    assert!(cache.claim("env-1", PrCollectionKind::Checks, "pr-10", "sha2:2:0"));
+    assert!(!cache.complete("env-1", PrCollectionKind::Checks, "pr-10", "sha2:2:0", true));
     assert!(
-        !claim_pr_collection_refresh("env-1", PrCollectionKind::Checks, "pr-10", "sha2:2:0"),
+        !cache.claim("env-1", PrCollectionKind::Checks, "pr-10", "sha2:2:0"),
         "unchanged fingerprint must not re-fetch on snapshot ticks"
     );
-    mark_pr_collection_dirty("env-1", PrCollectionKind::Checks, "pr-10");
-    assert!(claim_pr_collection_refresh(
-        "env-1",
-        PrCollectionKind::Checks,
-        "pr-10",
-        "sha2:2:0"
-    ));
-    reset_prs_fetch_caches_for_tests();
+    cache.mark_dirty("env-1", PrCollectionKind::Checks, "pr-10");
+    assert!(cache.claim("env-1", PrCollectionKind::Checks, "pr-10", "sha2:2:0"));
+}
+
+#[test]
+fn should_fetch_pr_guide_and_lane_inspection_do_not_loop_across_revisions() {
+    let mut state = PrFetchState::default();
+    assert!(state.should_fetch_pr_guide("env-1", "pr-1", "abc1234", false, false));
+    assert!(state.claim_pr_guide_fetch("env-1", "pr-1", "abc1234", false));
+    assert!(!state.claim_pr_guide_fetch("env-1", "pr-1", "abc1234", false));
+    assert!(
+        !state.should_fetch_pr_guide("env-1", "pr-1", "abc1234", false, false),
+        "repeated render checks at the same head/staleness must not loop"
+    );
+    assert!(state.should_fetch_pr_guide("env-1", "pr-1", "abc1234", false, true));
+    assert!(state.should_fetch_pr_guide("env-1", "pr-1", "deadbeef", false, false));
+    assert!(!state.should_fetch_pr_guide("env-1", "pr-1", "deadbeef", true, false));
+    assert!(!state.should_fetch_pr_guide("env-1", "", "deadbeef", false, true));
+    state.release_pr_guide_fetch("env-1", "pr-1", "abc1234", false);
+    assert!(state.should_fetch_pr_guide("env-1", "pr-1", "abc1234", false, false));
+
+    assert!(state.should_fetch_lane_inspection("env-a", "lane-1", "head1", 3, 2));
+    assert!(state.claim_lane_inspection_fetch("env-a", "lane-1", "head1", 3, 2));
+    assert!(!state.should_fetch_lane_inspection("env-a", "lane-1", "head1", 3, 2));
+    assert!(!state.claim_lane_inspection_fetch("env-a", "lane-1", "head1", 3, 2));
+    assert!(state.should_fetch_lane_inspection("env-b", "lane-1", "head1", 3, 2));
+    assert!(state.should_fetch_lane_inspection("env-a", "lane-1", "head2", 3, 2));
+    assert!(state.should_fetch_lane_inspection("env-a", "lane-1", "head1", 4, 2));
+    assert!(state.should_fetch_lane_inspection("env-a", "lane-1", "head1", 3, 3));
+    state.release_lane_inspection_fetch("env-a", "lane-1", "head1", 3, 2);
+    assert!(state.should_fetch_lane_inspection("env-a", "lane-1", "head1", 3, 2));
+}
+
+#[test]
+fn lane_inspection_cache_is_env_scoped_and_none_clears_some() {
+    let mut state = PrFetchState::default();
+    let attestation = v1::LaneAttestation {
+        head_sha: "head-1".to_owned(),
+        tests_passed: 5,
+        tests_failed: 0,
+        ..Default::default()
+    };
+    state.record_lane_attestation("env-a", "lane-1", Some(attestation));
+    assert!(state.cached_lane_attestation("env-a", "lane-1").is_some());
+    assert!(state.cached_lane_attestation("env-b", "lane-1").is_none());
+    state.record_lane_attestation("env-a", "lane-1", None);
+    assert!(
+        state.cached_lane_attestation("env-a", "lane-1").is_none(),
+        "newer None attestation must clear a cached Some"
+    );
 }
 
 #[test]

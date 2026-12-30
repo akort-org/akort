@@ -4,7 +4,6 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use crate::projects_cache::cached_projects_for_env;
 use crate::session::DesktopSession;
 use crate::v1;
 use akort_ui_kit::theme::AgentState;
@@ -20,42 +19,13 @@ pub fn active_docs_project_id(session: &DesktopSession) -> Option<String> {
     {
         return Some(id.to_owned());
     }
-    if let Some(id) = session
+    session
         .snapshot
         .missions
         .values()
         .map(|m| m.project_id.trim())
         .find(|id| !id.is_empty())
-    {
-        return Some(id.to_owned());
-    }
-    cached_projects_for_env(&session.snapshot.environment_id)
-        .into_iter()
-        .filter_map(|p| p.r#ref.map(|r| r.id))
-        .find(|id| !id.trim().is_empty())
-}
-
-#[doc(hidden)]
-pub fn project_label_from_id(project_id: &str) -> String {
-    let trimmed = project_id
-        .trim()
-        .strip_prefix("proj-")
-        .or_else(|| project_id.trim().strip_prefix("project-"))
-        .unwrap_or(project_id.trim());
-    if trimmed.is_empty() {
-        return "Workspace".to_owned();
-    }
-    trimmed
-        .split(['-', '_'])
-        .filter(|part| !part.is_empty())
-        .map(|part| {
-            let mut chars = part.chars();
-            chars.next().map_or_else(String::new, |c| {
-                format!("{}{}", c.to_ascii_uppercase(), chars.as_str())
-            })
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
+        .map(str::to_owned)
 }
 
 #[doc(hidden)]
@@ -232,7 +202,7 @@ impl ProjectIndex {
             };
             let id = r.id.trim().to_owned();
             let name = match project.name.trim() {
-                "" => project_label_from_id(&id),
+                "" => project_display_name(&id),
                 name => name.to_owned(),
             };
             let face = ProjectFace {
@@ -255,7 +225,7 @@ impl ProjectIndex {
             if !groups.contains_key(project_id) {
                 let face = ProjectFace {
                     id: project_id.to_owned(),
-                    name: project_label_from_id(project_id),
+                    name: project_display_name(project_id),
                     settings: None,
                     archived: false,
                     revision: 0,

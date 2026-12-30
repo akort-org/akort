@@ -407,7 +407,7 @@ fn t3_uuid_and_agent_slug_hash_project_keys_never_become_display_names() {
         Some("horizonmc"),
         Some(u),
     );
-    let t3_j = make_item("m-t3", "t-t3-join", "thread", None, None, Some(u));
+    let t3_j = make_item("m-t3", "t-t3-join", "thread", Some(h), None, Some(u));
     let t3_s = make_item(
         "m-t3",
         "t-t3-solo",
@@ -573,7 +573,6 @@ fn dir_and_repo_manifests_inside_live_worktree_subdir_resolve_to_main_repo() {
         for (case, ws_root, title) in [
             ("admitted", Some(main_canon.as_str()), Some("horizonmc")),
             ("cached", Some(subdir_canon.as_str()), Some("subdir")),
-            ("fallback", None, Some("subdir")),
         ] {
             let mut manifest = make_manifest(&format!("m-{kind}-{case}-{idx}"), kind);
             manifest.source_ref.as_mut().unwrap().id = subdir_canon.clone();
@@ -589,6 +588,39 @@ fn dir_and_repo_manifests_inside_live_worktree_subdir_resolve_to_main_repo() {
             assert_eq!(out.len(), 1, "{kind}/{case}");
             assert_eq!(out[0].canonical_path, main_canon, "{kind}/{case}");
             assert_eq!(out[0].display_name, "horizonmc", "{kind}/{case}");
+        }
+    }
+}
+
+#[gpui::test]
+fn a_dir_or_repo_row_without_a_root_is_refused_and_reported(cx: &mut gpui::TestAppContext) {
+    let tmp = TempDir::new("rootless-direct");
+    let folder = canon_str(&tmp.0);
+    for (kind, root) in [("dir", None), ("repo", None), ("repo", Some(" "))] {
+        let id = format!("m-rootless-{kind}");
+        let mut manifest = make_manifest(&id, kind);
+        manifest.source_ref.as_mut().unwrap().id = folder.clone();
+        let item = make_item(&id, "p-rootless", "project", root, Some("app"), None);
+        let out = discover(&[&manifest], |_| vec![&item], &[], &[]);
+        assert!(out.is_empty(), "{kind}: {out:?}");
+
+        let session = akort_ui_session::test_support::test_session(cx, false);
+        let failed = |cx: &mut gpui::TestAppContext| {
+            session.update(cx, |s, cx| {
+                let summary = super::workspace_data::workspace_picker_summary(s, cx);
+                summary.discovery.failed_labels()
+            })
+        };
+        assert!(failed(cx).is_empty());
+        let mut rooted = item.clone();
+        rooted.workspace_root = Some(folder.clone());
+        for (row, labels) in [(item, vec!["Saved imports"]), (rooted, Vec::new())] {
+            session.update(cx, |s, _| {
+                let snapshot = std::sync::Arc::make_mut(&mut s.snapshot);
+                snapshot.apply_import_manifest(manifest.clone()).unwrap();
+                snapshot.apply_import_item(row).unwrap();
+            });
+            assert_eq!(failed(cx), labels, "{kind}");
         }
     }
 }

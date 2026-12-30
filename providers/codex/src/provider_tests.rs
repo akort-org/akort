@@ -3,6 +3,7 @@ use std::path::PathBuf;
 
 use akort_daemon_containment::containment::ContainmentPolicy;
 use akort_daemon_containment::process::ProcfsHost;
+use akort_daemon_kernel::Io;
 use akort_daemon_kernel::usage::{CommandSample, UsageSample};
 use akort_providers::pool::TurnObserver;
 use akort_providers::registry::ProviderRegistry;
@@ -83,7 +84,7 @@ fn the_registry_derives_the_account_hooks() {
     assert!(!entry.capabilities.endpoint());
     assert_eq!(entry.home, HomeContract::Env("CODEX_HOME"));
     let provider = registry.by_harness("codex").unwrap();
-    assert!(provider.lifecycle().is_some());
+    assert!(provider.lifecycle().is_none());
 }
 
 #[test]
@@ -123,47 +124,6 @@ fn the_login_check_keeps_its_verdicts() {
     let empty = LoginFiles::new(Vec::new());
     assert_eq!(LoginAccount.check(&empty), Err(SHAPE.missing));
     assert_eq!(LoginAccount.identify(&empty, None), Ok(Vec::new()));
-}
-
-#[cfg(target_os = "linux")]
-#[tokio::test]
-async fn the_owner_retires_one_exact_binding_of_an_old_host() {
-    use crate::test_support as ts;
-
-    let root = ts::short_root();
-    let instance = root.0.join("old");
-    let mut old = ts::LegacyHost::spawn();
-    ts::write_legacy_record(&instance, old.pid(), None);
-    let binding = SessionBinding {
-        resume_attempt_id: "attempt".into(),
-        session_gen: 1,
-        session_bind_token: "bind".into(),
-        control_channel_uri: Some(ts::channel_uri(&ts::legacy_socket(&instance))),
-    };
-    ts::write_binding_record(&instance, &binding, "thread");
-    old.0.kill().unwrap();
-    old.reap();
-
-    let provider = CodexProvider::new(&settings());
-    let retire = async |account: &str, thread: &str| {
-        let key = akort_daemon_kernel::test_support::key("a1", "codex", account);
-        let lifecycle = provider.lifecycle().unwrap();
-        lifecycle
-            .retire_for_owner(&ProcfsHost, &key, &binding, thread)
-            .await
-    };
-    for (account, thread) in [("other", "thread"), ("acct", "other")] {
-        let refused = retire(account, thread).await;
-        assert!(
-            matches!(refused, Err(PoolError::BindingMismatch(_))),
-            "{refused:?}"
-        );
-    }
-    let retired = retire("acct", "thread").await;
-    assert!(
-        matches!(retired, Ok(TerminateOutcome::NotRunning)),
-        "{retired:?}"
-    );
 }
 
 #[test]

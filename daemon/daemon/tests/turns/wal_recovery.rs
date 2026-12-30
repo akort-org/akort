@@ -173,17 +173,7 @@ async fn receipts_events_and_projection_survive_restart() {
     ));
 
     // Ordered event replay from the durable log, including the receipt event at its cursor.
-    let env = ENV.to_owned();
-    let epoch_copy = epoch.clone();
-    let events = daemon
-        .query_ledger(move |conn| {
-            akort_daemon::storage::read_events(conn, &env, &epoch_copy, 0, u64::MAX >> 1, 10_000)
-        })
-        .await
-        .expect("replay events");
-    let akort_daemon::storage::EventPage::Events(events) = events else {
-        panic!("nothing was pruned: {events:?}");
-    };
+    let events = stored::all_events(&daemon, 10_000).await;
     assert_eq!(events.len() as i64, events_before);
     assert!(
         events.windows(2).all(|pair| pair[0].0 + 1 == pair[1].0),

@@ -2,7 +2,7 @@
 
 use akort_client::StoreSnapshot;
 
-use super::dag::{PlanDagLayout, layout_plan_dag_from_snapshot};
+use super::dag::PlanDagLayout;
 use crate::v1;
 use akort_ui_kit::theme::AgentState;
 
@@ -39,11 +39,6 @@ fn plan_node_done(snapshot: &StoreSnapshot, node: &v1::PlanNode) -> bool {
 }
 
 pub const PLAN_SUMMARY_STRIP_H: f32 = 28.0;
-
-pub fn compute_plan_summary(snapshot: &StoreSnapshot) -> PlanSummaryStrip {
-    let dag = layout_plan_dag_from_snapshot(&snapshot.plan_nodes, &snapshot.plan_edges);
-    compute_plan_summary_with_dag(snapshot, &dag)
-}
 
 pub(super) fn compute_plan_summary_with_dag(
     snapshot: &StoreSnapshot,
@@ -169,8 +164,14 @@ pub(super) fn plan_revision(snapshot: &StoreSnapshot) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::plan::dag::layout_plan_dag_from_snapshot;
     use std::collections::BTreeMap;
     use std::sync::Arc;
+
+    fn summarize(snapshot: &StoreSnapshot) -> PlanSummaryStrip {
+        let dag = layout_plan_dag_from_snapshot(&snapshot.plan_nodes, &snapshot.plan_edges);
+        compute_plan_summary_with_dag(snapshot, &dag)
+    }
 
     #[test]
     fn compute_plan_summary_reports_progress_layers_and_wave4_counts() {
@@ -226,7 +227,7 @@ mod tests {
             )])),
             ..Default::default()
         };
-        let summary = compute_plan_summary(&snapshot);
+        let summary = summarize(&snapshot);
         assert_eq!(summary.total_nodes, 3);
         assert_eq!(summary.completed_nodes, 2);
         assert_eq!(summary.progress_percent, 67);
@@ -275,9 +276,182 @@ mod tests {
             ])),
             ..Default::default()
         };
-        let summary = compute_plan_summary(&snapshot);
+        let summary = summarize(&snapshot);
         assert_eq!(summary.open_findings, 1);
         assert_eq!(summary.untriaged_followups, 1);
         assert_eq!(summary.design_gates_pending, 1);
+    }
+
+    #[test]
+    fn compute_plan_summary_covers_wave4_states() {
+        let nodes = BTreeMap::from([
+            (
+                "seam".to_owned(),
+                v1::PlanNode {
+                    id: "seam".to_owned(),
+                    kind: Some(v1::PlanNodeKind::Seam as i32),
+                    verdict: Some(v1::Verdict::Approve as i32),
+                    ..Default::default()
+                },
+            ),
+            (
+                "lane-a".to_owned(),
+                v1::PlanNode {
+                    id: "lane-a".to_owned(),
+                    kind: Some(v1::PlanNodeKind::Lane as i32),
+                    owner: "agent-a".to_owned(),
+                    requires_pr: Some(true),
+                    evidence_revision: 3,
+                    exclusive_resource: Some("ios-sim".to_owned()),
+                    ..Default::default()
+                },
+            ),
+            (
+                "lane-b".to_owned(),
+                v1::PlanNode {
+                    id: "lane-b".to_owned(),
+                    kind: Some(v1::PlanNodeKind::Lane as i32),
+                    ..Default::default()
+                },
+            ),
+            (
+                "review".to_owned(),
+                v1::PlanNode {
+                    id: "review".to_owned(),
+                    kind: Some(v1::PlanNodeKind::Review as i32),
+                    ..Default::default()
+                },
+            ),
+        ]);
+        let edges = BTreeMap::from([
+            (
+                "e1".to_owned(),
+                v1::Edge {
+                    prerequisite_id: "seam".to_owned(),
+                    dependent_id: "lane-a".to_owned(),
+                    ..Default::default()
+                },
+            ),
+            (
+                "e2".to_owned(),
+                v1::Edge {
+                    prerequisite_id: "seam".to_owned(),
+                    dependent_id: "lane-b".to_owned(),
+                    ..Default::default()
+                },
+            ),
+            (
+                "e3".to_owned(),
+                v1::Edge {
+                    prerequisite_id: "lane-a".to_owned(),
+                    dependent_id: "review".to_owned(),
+                    ..Default::default()
+                },
+            ),
+            (
+                "e4".to_owned(),
+                v1::Edge {
+                    prerequisite_id: "lane-b".to_owned(),
+                    dependent_id: "review".to_owned(),
+                    ..Default::default()
+                },
+            ),
+        ]);
+        let snapshot = StoreSnapshot {
+            plan_nodes: Arc::new(nodes),
+            plan_edges: Arc::new(edges),
+            agents: Arc::new(BTreeMap::from([(
+                "agent-a".to_owned(),
+                v1::Agent {
+                    thread_id: "thread-a".to_owned(),
+                    state: Some(v1::AgentState::Done as i32),
+                    ..Default::default()
+                },
+            )])),
+            findings: Arc::new(BTreeMap::from([
+                (
+                    "f-open".to_owned(),
+                    v1::Finding {
+                        state: Some(v1::FindingState::Open as i32),
+                        disposition: None,
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "f-triaged".to_owned(),
+                    v1::Finding {
+                        state: Some(v1::FindingState::Open as i32),
+                        disposition: Some(v1::TriageDisposition::Deferred as i32),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "f-resolved".to_owned(),
+                    v1::Finding {
+                        state: Some(v1::FindingState::Resolved as i32),
+                        disposition: None,
+                        ..Default::default()
+                    },
+                ),
+            ])),
+            plan_adoptions: Arc::new(BTreeMap::from([(
+                "lane-a".to_owned(),
+                v1::PlanAdoption {
+                    agent_id: "agent-a".to_owned(),
+                    node_id: "lane-a".to_owned(),
+                    adopted_at_sha: "abcdef1234".to_owned(),
+                    dirty_snapshot_ref: Some(v1::Ref {
+                        kind: "snapshot".to_owned(),
+                        id: "snap-1".to_owned(),
+                        revision: 1,
+                        environment_id: "env-local".to_owned(),
+                    }),
+                    ..Default::default()
+                },
+            )])),
+            thread_read_grants: Arc::new(BTreeMap::from([
+                (
+                    "grant-active".to_owned(),
+                    v1::ThreadReadGrant {
+                        grantee_id: "agent-a".to_owned(),
+                        thread_id: "thread-a".to_owned(),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "grant-revoked".to_owned(),
+                    v1::ThreadReadGrant {
+                        grantee_id: "agent-a".to_owned(),
+                        thread_id: "thread-other".to_owned(),
+                        revoked_at: Some(Default::default()),
+                        ..Default::default()
+                    },
+                ),
+            ])),
+            design_gates: Arc::new(BTreeMap::from([(
+                "lane-a".to_owned(),
+                v1::DesignGate {
+                    state: Some(v1::DesignGateState::Pending as i32),
+                    ..Default::default()
+                },
+            )])),
+            ..Default::default()
+        };
+
+        let summary = summarize(&snapshot);
+        assert_eq!(summary.total_nodes, 4);
+        assert_eq!(summary.completed_nodes, 2);
+        assert_eq!(summary.progress_percent, 50);
+        assert_eq!(summary.phase_count, 3);
+        assert_eq!(summary.max_parallel_width, 2);
+        assert_eq!(summary.open_findings, 2);
+        assert_eq!(summary.untriaged_followups, 1);
+        assert_eq!(summary.live_adoptions, 1);
+        assert_eq!(summary.active_cross_read_grants, 1);
+        assert_eq!(summary.design_gates_pending, 1);
+        assert_eq!(summary.phase_groups.len(), 3);
+        assert_eq!(summary.phase_groups[0].label, "Phase 1 · Seams");
+        assert_eq!(summary.phase_groups[1].node_count, 2);
+        assert_eq!(summary.phase_groups[2].label, "Phase 3 · Review");
     }
 }

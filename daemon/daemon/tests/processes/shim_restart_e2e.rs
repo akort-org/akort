@@ -549,6 +549,44 @@ fn verify_shim_and_child_alive(shim_pid: u32, expected_child_pid: u32) {
     );
 }
 
+async fn assert_refused_before_state(akortd: &Path, shim_env: Option<&Path>, sibling: &Path) {
+    let state_dir = sibling.with_file_name("state");
+    let mut cmd = tokio::process::Command::new(akortd);
+    cmd.env_remove("AKORT_COORD_URL")
+        .env_remove(akort_shim::ENV_SHIM_BIN)
+        .arg("--state-dir")
+        .arg(&state_dir)
+        .stdin(Stdio::null())
+        .kill_on_drop(true);
+    if let Some(path) = shim_env {
+        cmd.env(akort_shim::ENV_SHIM_BIN, path);
+    }
+    let output = timeout(STEP_TIMEOUT, cmd.output())
+        .await
+        .expect("akortd must refuse, not serve")
+        .expect("run akortd");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains(akort_shim::ENV_SHIM_BIN), "{stderr}");
+    assert!(stderr.contains(&sibling.display().to_string()), "{stderr}");
+    assert!(!state_dir.exists(), "refused before any state is created");
+}
+
+#[tokio::test]
+async fn akortd_refuses_an_unusable_shim_before_it_creates_state() {
+    let dir = ShortDir::new("refuse");
+    let sibling = dir.path().join(akort_shim::BINARY_NAME);
+    let akortd = Path::new(env!("CARGO_BIN_EXE_akortd"));
+    assert_refused_before_state(akortd, Some(&sibling), &sibling).await;
+
+    // Only a release build refuses a merely absent shim.
+    if !cfg!(debug_assertions) {
+        let alone = dir.path().join("akortd");
+        std::fs::copy(akortd, &alone).expect("copy akortd away from its siblings");
+        assert_refused_before_state(&alone, None, &sibling).await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn akortd_sigkill_mid_turn_child_survives_and_streams_final_output() {
     let shim_bin = shim_binary();
