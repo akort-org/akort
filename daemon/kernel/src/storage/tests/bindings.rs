@@ -103,7 +103,8 @@ fn once_bindings_are_scoped_to_their_requester() {
         .expect("query")
         .collect::<Result<_, _>>()
         .expect("rows");
-    let row = |id: &str, scope: &str, state: &str| (id.into(), scope.into(), state.into());
+    let row =
+        |id: &str, scope: &str, state: &str| (id.to_owned(), scope.to_owned(), state.to_owned());
     assert_eq!(
         kept,
         [
