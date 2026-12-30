@@ -1,16 +1,10 @@
-//! Import manifests and the workspace import batch.
-
-use std::collections::HashMap;
+//! Import manifests: listing, previewing, staging, committing and removing them.
 
 use akort_client::{AkortStore, Command, PendingCommand, PendingPhase, Rpc};
 use gpui::Context;
 
 use super::receipts::BackgroundCall;
-use super::{
-    DesktopSession, ManagementView, OnboardingBatchPhase, OnboardingBatchState, OnboardingStep,
-    ReceiptOutcome, WorkspaceImportOp, classify_receipt, execute_workspace_import_op,
-    sorted_import_manifests,
-};
+use super::{DesktopSession, ReceiptOutcome, classify_receipt, sorted_import_manifests};
 use crate::v1;
 
 /// How a preview request ended, as far as the host said.
@@ -146,6 +140,13 @@ impl DesktopSession {
         Ok(command)
     }
 
+    /// True while a preview of this folder runs or its outcome is unknown: it can still make a manifest.
+    pub(super) fn has_open_preview(&self, source_ref: &v1::Ref) -> bool {
+        let folder = |r: &v1::Ref| std::path::PathBuf::from(&r.id);
+        let mut open = self.open_previews.values();
+        open.any(|sent| sent.kind == source_ref.kind && folder(sent) == folder(source_ref))
+    }
+
     /// Previews a source, then reads the manifests and the new one's items. `on_settled` runs once, after the last step, the first failure or the preview's deadline. `on_ended` runs once when the preview itself ends, even after that deadline, told how.
     pub fn preview_import_then(
         &mut self,
@@ -159,6 +160,16 @@ impl DesktopSession {
             _ => None,
         };
         let subject = source.map(|r| r.id.clone()).unwrap_or_default();
+        let request = preview.meta().map(|meta| meta.client_request_id.clone());
+        if let Some((id, source)) = request.clone().zip(source.cloned()) {
+            self.open_previews.insert(id, source);
+        }
+        let on_ended = move |s: &mut Self, end: PreviewEnd, cx: &mut Context<Self>| {
+            if let Some(id) = request.filter(|_| end != PreviewEnd::Unanswered) {
+                s.open_previews.remove(&id);
+            }
+            on_ended(s, end, cx);
+        };
         let call = BackgroundCall::new("preview import", subject);
         let rpc = self.store.submit(preview);
         self.settle_preview(call, rpc, cx, on_ended, on_settled);
@@ -287,139 +298,6 @@ impl DesktopSession {
     pub fn commit_import(&mut self, manifest_ref: v1::Ref, cx: &mut Context<Self>) {
         let rpc = self.store.commit_import(manifest_ref.clone());
         self.run_import_receipt("commit import", Some(manifest_ref), rpc, cx);
-    }
-
-    pub fn run_workspace_import_batch(
-        &mut self,
-        ops: Vec<WorkspaceImportOp>,
-        advance_on_success: Option<OnboardingStep>,
-        cx: &mut Context<Self>,
-    ) {
-        if self.onboarding_workspaces_batch.phase == OnboardingBatchPhase::Running {
-            return;
-        }
-        let origin_step = match self.active_management {
-            Some(ManagementView::Onboarding(step)) => Some(step),
-            _ => None,
-        };
-        self.onboarding_workspaces_batch_seq = self.onboarding_workspaces_batch_seq.wrapping_add(1);
-        let batch_seq = self.onboarding_workspaces_batch_seq;
-        if ops.is_empty() {
-            self.onboarding_workspaces_batch = OnboardingBatchState {
-                phase: OnboardingBatchPhase::Succeeded,
-                total: 0,
-                completed: 0,
-                succeeded: 0,
-                failed: 0,
-                errors: Vec::new(),
-            };
-            if let (Some(origin), Some(step)) = (origin_step, advance_on_success)
-                && self.active_management == Some(ManagementView::Onboarding(origin))
-            {
-                self.active_management = Some(ManagementView::Onboarding(step));
-            }
-            cx.notify();
-            return;
-        }
-        self.onboarding_workspaces_batch = OnboardingBatchState {
-            phase: OnboardingBatchPhase::Running,
-            total: ops.len(),
-            completed: 0,
-            succeeded: 0,
-            failed: 0,
-            errors: Vec::new(),
-        };
-        cx.notify();
-
-        let store = self.store.clone();
-        let rt = self.rt.clone();
-        let env_id = self.snapshot.environment_id.clone();
-        cx.spawn(async move |this, cx| {
-            let mut touched: HashMap<String, v1::Ref> = HashMap::new();
-            for op in ops {
-                let op_store = store.clone();
-                let op_env = env_id.clone();
-                let outcome = rt
-                    .spawn(async move {
-                        let mut op_touched = Vec::new();
-                        let res =
-                            execute_workspace_import_op(&op_store, &op_env, op, &mut op_touched)
-                                .await;
-                        (res, op_touched)
-                    })
-                    .await;
-                let step_result = match outcome {
-                    Ok((res, op_touched)) => {
-                        for r in op_touched {
-                            touched.insert(r.id.clone(), r);
-                        }
-                        res
-                    }
-                    Err(join) => Err(format!("workspace import task failed: {join}")),
-                };
-                let alive = this.update(cx, |session, cx| {
-                    if session.onboarding_workspaces_batch_seq != batch_seq {
-                        return false;
-                    }
-                    session.onboarding_workspaces_batch.completed += 1;
-                    match step_result {
-                        Ok(()) => session.onboarding_workspaces_batch.succeeded += 1,
-                        Err(reason) => {
-                            tracing::warn!(%reason, "onboarding workspace batch op failed");
-                            session.onboarding_workspaces_batch.failed += 1;
-                            session.onboarding_workspaces_batch.errors.push(reason);
-                        }
-                    }
-                    cx.notify();
-                    true
-                });
-                if !matches!(alive, Ok(true)) {
-                    return;
-                }
-            }
-
-            let refresh_store = store.clone();
-            let touched_refs: Vec<v1::Ref> = touched.into_values().collect();
-            let _ = rt
-                .spawn(async move {
-                    if let Err(error) = refresh_store.refresh_imports().await {
-                        tracing::warn!(%error, "workspace batch refresh_imports failed");
-                    }
-                    for manifest_ref in touched_refs {
-                        if let Err(error) = refresh_store.import_items(manifest_ref).await {
-                            tracing::warn!(%error, "workspace batch import_items refresh failed");
-                        }
-                    }
-                    if let Err(error) = refresh_store.refresh_projects().await {
-                        tracing::warn!(%error, "workspace batch refresh_projects failed");
-                    }
-                })
-                .await;
-
-            this.update(cx, |session, cx| {
-                if session.onboarding_workspaces_batch_seq != batch_seq {
-                    return;
-                }
-                session.apply_store_snapshot(session.store.snapshot(), cx);
-                session.refresh_projects(cx);
-                crate::mcp_servers::invalidate_mcp_cache(cx.entity_id());
-                let ok = session.onboarding_workspaces_batch.failed == 0;
-                session.onboarding_workspaces_batch.phase = if ok {
-                    OnboardingBatchPhase::Succeeded
-                } else {
-                    OnboardingBatchPhase::Failed
-                };
-                if ok
-                    && let (Some(origin), Some(step)) = (origin_step, advance_on_success)
-                    && session.active_management == Some(ManagementView::Onboarding(origin))
-                {
-                    session.active_management = Some(ManagementView::Onboarding(step));
-                }
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
     }
 
     pub fn cancel_import(&mut self, manifest_ref: v1::Ref, cx: &mut Context<Self>) {

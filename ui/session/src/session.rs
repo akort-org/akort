@@ -21,8 +21,11 @@ mod docs;
 mod drafts;
 mod events;
 mod grants;
+mod history_import;
+mod history_reconcile;
 mod home;
 mod import_ops;
+mod import_plan;
 #[cfg(test)]
 mod import_settle_tests;
 mod imports;
@@ -88,6 +91,10 @@ pub use chat_ux::{Followed, OutgoingExtras, QueueItemBase, Retry, SubmissionStat
 pub use chat_ux::{OutgoingMessage, OutgoingPhase};
 use drafts::coordinator_thread_id_in_snapshot;
 pub use events::SessionEvent;
+pub use history_import::{
+    HistoryImportPhase, HistoryImportSource, HistoryImportState, HistoryImportSummary,
+    WorkspaceImportPlan,
+};
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub use home::OWNER_REQUEST_READS;
@@ -141,7 +148,13 @@ pub struct DesktopSession {
     pub active_management: Option<ManagementView>,
     pub onboarding_accounts_batch: AccountsBatch,
     onboarding_capture: Option<OnboardingCapture>,
+    /// Opening the workspaces picked in setup.
     pub onboarding_workspaces_batch: OnboardingBatchState,
+    /// Their history, imported in the background; it outlives setup.
+    pub history_import: HistoryImportState,
+    history_runner: history_import::HistoryRunner,
+    /// Previews sent and not answered yet, by request id.
+    open_previews: HashMap<String, v1::Ref>,
     onboarding_accounts_batch_seq: u64,
     named_sign_ins: Vec<NamedSignIn>,
     /// New sign-ins to accounts that are there already.

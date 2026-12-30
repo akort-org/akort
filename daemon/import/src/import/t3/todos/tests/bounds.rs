@@ -92,3 +92,50 @@ fn a_plan_of_a_run_is_found_without_the_thread_index() {
     assert_eq!(titles(&todos), ["one"]);
     assert!(log.contains("umcode_query_refused"), "{log}");
 }
+
+#[test]
+fn runs_with_equal_or_missing_ordinals_still_choose_the_greatest_plan_id() {
+    const SORTED: &str = "SELECT plan.plan_id FROM orchestration_v2_projection_runs AS owner
+        CROSS JOIN orchestration_v2_projection_plans AS plan
+        ON plan.run_id = owner.run_id AND plan.thread_id = owner.thread_id
+        WHERE owner.thread_id = 't' ORDER BY owner.ordinal DESC, plan.plan_id DESC LIMIT 1";
+    // Either end of the insertion order would be right by chance in one of the two.
+    let indexes = ["thread_id, ordinal", "thread_id, ordinal DESC", "thread_id"];
+    for (index, descending) in indexes
+        .into_iter()
+        .flat_map(|index| [(index, false), (index, true)])
+    {
+        for (ordinals, expected) in [
+            (["2", "2", "1"], "b"),
+            (["1", "2", "2"], "c"),
+            (["NULL", "NULL", "NULL"], "c"),
+            (["1", "NULL", "NULL"], "a"),
+        ] {
+            let main = db(UMCODE_MAIN_SQL);
+            main.execute_batch(&format!(
+                "DROP TABLE orchestration_v2_projection_runs;
+                 CREATE TABLE orchestration_v2_projection_runs (run_id TEXT PRIMARY KEY, thread_id TEXT, ordinal);
+                 CREATE INDEX by_thread ON orchestration_v2_projection_runs({index});"
+            ))
+            .unwrap();
+            let mut rows: Vec<_> = ["a", "b", "c"].into_iter().zip(ordinals).collect();
+            if descending {
+                rows.reverse();
+            }
+            for (id, ordinal) in rows {
+                main.execute_batch(&format!(
+                    "INSERT INTO orchestration_v2_projection_runs VALUES ('r{id}', 't', {ordinal});"
+                ))
+                .unwrap();
+                let run = format!("r{id}");
+                let text = steps(&[(id, "pending")]);
+                add_plan(&main, id, Some(&run), "todo_list", "active", &text);
+            }
+            let sorted: String = main.query_row(SORTED, [], |row| row.get(0)).unwrap();
+            assert_eq!(sorted, expected);
+            let (todos, log) = read(None, &main);
+            assert_eq!(titles(&todos), [expected], "{index}: {ordinals:?}");
+            assert_eq!(log, "");
+        }
+    }
+}

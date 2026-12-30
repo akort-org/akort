@@ -5,7 +5,8 @@ use gpui::{App, Context};
 
 use crate::v1;
 use akort_ui_session::session::{
-    DesktopSession, OnboardingBatchPhase, OnboardingBatchState, OnboardingStep, WorkspaceImportOp,
+    DesktopSession, HistoryImportState, OnboardingBatchPhase, OnboardingBatchState, OnboardingStep,
+    WorkspaceImportOp, WorkspaceImportPlan,
 };
 
 use super::detect::DetectedImportSource;
@@ -71,7 +72,12 @@ pub(super) fn unpreviewed_local_sources(
 fn manifest_label(manifest: &v1::ImportManifest, manifest_id: &str) -> String {
     if let Some(kind) = manifest.source_ref.as_ref().map(|r| r.kind.as_str()) {
         if let Some(parsed) = ImportSourceKind::from_ref_kind(kind) {
-            return parsed.label().to_owned();
+            return match parsed {
+                ImportSourceKind::T3Code => "T3 Code".to_owned(),
+                ImportSourceKind::ClaudeCode => "Claude Code".to_owned(),
+                ImportSourceKind::Codex => "Codex".to_owned(),
+                other => other.label().to_owned(),
+            };
         }
         if kind == "dir" {
             return "Local folder".to_owned();
@@ -80,13 +86,51 @@ fn manifest_label(manifest: &v1::ImportManifest, manifest_id: &str) -> String {
     manifest_id.to_owned()
 }
 
-pub fn build_workspace_import_ops(
+pub fn opening_workspaces_copy(completed: usize, total: usize) -> String {
+    format!("Opening workspaces ({completed}/{total})…")
+}
+
+pub fn history_import_status_copy(history: &HistoryImportState) -> Option<String> {
+    if !history.is_active() {
+        return None;
+    }
+    let summary = history.summary();
+    if summary.total == 0 {
+        return None;
+    }
+    let finished = summary.succeeded + summary.failed + summary.cancelled;
+    match history.current() {
+        Some(current) => Some(format!(
+            "Importing {} history in the background ({finished}/{})",
+            current.label, summary.total
+        )),
+        None => Some(format!(
+            "Importing history in the background ({finished}/{})",
+            summary.total
+        )),
+    }
+}
+
+pub fn history_failure_messages(history: &HistoryImportState) -> Vec<(String, String)> {
+    history
+        .failures()
+        .map(|source| {
+            let err = source.error.as_deref().unwrap_or("import failed");
+            (
+                source.id.clone(),
+                format!("{} history: {err}", source.label),
+            )
+        })
+        .collect()
+}
+
+pub fn build_workspace_import_plan(
     session: &DesktopSession,
     cx: &mut Context<DesktopSession>,
-) -> (Vec<WorkspaceImportOp>, usize) {
+) -> (WorkspaceImportPlan, usize) {
     if !discovery_settled(session, cx) {
         tracing::warn!("no workspace import before discovery settles");
-        return (Vec::new(), 0);
+        return (WorkspaceImportPlan::default(), 0);
     }
     let workspaces = discover_workspaces_from_session(session, cx);
     ensure_session_selection(session, &workspaces, cx);
@@ -100,7 +144,7 @@ pub fn build_workspace_import_ops(
         .collect();
 
     let mut manifest_selected: BTreeMap<String, (v1::Ref, BTreeSet<String>)> = BTreeMap::new();
-    let mut local_repos: Vec<(String, String)> = Vec::new();
+    let mut open = Vec::new();
     let root_aliases = cached_root_aliases(cx);
     let existing_projects: HashSet<String> = session
         .all_projects()
@@ -113,7 +157,8 @@ pub fn build_workspace_import_ops(
         .collect();
 
     for ws in &selected {
-        let mut had_manifest = false;
+        let mut has_pending_history = false;
+        let mut has_committed = false;
         for binding in &ws.manifest_bindings {
             let Some(manifest) = session.import_manifest(&binding.manifest_id) else {
                 continue;
@@ -126,7 +171,7 @@ pub fn build_workspace_import_ops(
                 .and_then(|raw| v1::ImportStatus::try_from(raw).ok())
             {
                 Some(v1::ImportStatus::Previewed | v1::ImportStatus::Staged) => {
-                    had_manifest = true;
+                    has_pending_history = true;
                     manifest_selected
                         .entry(m_ref.id.clone())
                         .or_insert_with(|| (m_ref, BTreeSet::new()))
@@ -134,17 +179,22 @@ pub fn build_workspace_import_ops(
                         .extend(binding.item_ids.iter().cloned());
                 }
                 Some(v1::ImportStatus::Committed) => {
-                    had_manifest = true;
+                    has_committed = true;
                 }
                 _ => {}
             }
         }
-        if !had_manifest && !existing_projects.contains(&ws.canonical_path) {
-            local_repos.push((ws.display_name.clone(), ws.canonical_path.clone()));
+        let committed_only = has_committed && !has_pending_history;
+        if !committed_only && !existing_projects.contains(&ws.canonical_path) {
+            open.push(WorkspaceImportOp::ImportLocalRepo {
+                label: ws.display_name.clone(),
+                canonical_path: ws.canonical_path.clone(),
+                has_history: has_pending_history,
+            });
         }
     }
 
-    let mut ops = Vec::new();
+    let mut history = Vec::new();
     for (manifest_id, (manifest_ref, selected_ids)) in &manifest_selected {
         let Some(manifest) = session.import_manifest(manifest_id) else {
             continue;
@@ -155,7 +205,7 @@ pub fn build_workspace_import_ops(
             .and_then(|raw| v1::ImportStatus::try_from(raw).ok())
         {
             Some(v1::ImportStatus::Previewed) => {
-                ops.push(WorkspaceImportOp::StageAndCommit {
+                history.push(WorkspaceImportOp::StageAndCommit {
                     label,
                     manifest_ref: manifest_ref.clone(),
                     selected_item_ids: selected_ids.iter().cloned().collect(),
@@ -171,7 +221,7 @@ pub fn build_workspace_import_ops(
                     .filter(|id| !id.is_empty())
                     .collect();
                 if currently_staged == *selected_ids {
-                    ops.push(WorkspaceImportOp::CommitStaged {
+                    history.push(WorkspaceImportOp::CommitStaged {
                         label,
                         manifest_ref: manifest_ref.clone(),
                     });
@@ -184,7 +234,7 @@ pub fn build_workspace_import_ops(
                         .collect::<BTreeSet<_>>()
                         .into_iter()
                         .collect();
-                    ops.push(WorkspaceImportOp::RestageAndCommit {
+                    history.push(WorkspaceImportOp::RestageAndCommit {
                         label,
                         manifest_ref: manifest_ref.clone(),
                         source_ref,
@@ -216,7 +266,7 @@ pub fn build_workspace_import_ops(
                     .and_then(|raw| v1::ImportStatus::try_from(raw).ok())
                     == Some(v1::ImportStatus::Previewed)
             {
-                ops.push(WorkspaceImportOp::CancelUnselectedManifest {
+                history.push(WorkspaceImportOp::CancelUnselectedManifest {
                     label: manifest_label(manifest, &m_ref.id),
                     manifest_ref: m_ref,
                 });
@@ -224,17 +274,11 @@ pub fn build_workspace_import_ops(
         }
     }
 
-    for (label, canonical_path) in local_repos {
-        ops.push(WorkspaceImportOp::ImportLocalRepo {
-            label,
-            canonical_path,
-        });
-    }
-
-    (ops, selected.len())
+    (WorkspaceImportPlan { open, history }, selected.len())
 }
 
 /// Changing a staged selection previews its source again, so it obeys the same rule as every preview.
+/// A history import in progress is no refusal: the session queues the restage behind it.
 pub(super) fn refused_restage(
     session: &DesktopSession,
     ops: &[WorkspaceImportOp],
@@ -261,8 +305,8 @@ pub fn trigger_workspace_import_with_advance(
         tracing::warn!("ignored a workspace import before discovery settled");
         return 0;
     }
-    let (ops, selected_count) = build_workspace_import_ops(session, cx);
-    if let Some(refusal) = refused_restage(session, &ops, cx) {
+    let (plan, selected_count) = build_workspace_import_plan(session, cx);
+    if let Some(refusal) = refused_restage(session, &plan.history, cx) {
         tracing::warn!(refusal, "ignored a workspace import");
         session.onboarding_workspaces_batch = OnboardingBatchState {
             phase: OnboardingBatchPhase::Failed,
@@ -273,7 +317,7 @@ pub fn trigger_workspace_import_with_advance(
         return 0;
     }
     session.last_error = None;
-    session.run_workspace_import_batch(ops, advance_on_success, cx);
+    session.run_workspace_import_plan(plan, advance_on_success, cx);
     selected_count
 }
 

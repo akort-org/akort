@@ -80,6 +80,27 @@ pub(super) fn canonical_or_norm(path: &Path) -> String {
         .unwrap_or_else(|| path.to_string_lossy().into_owned())
 }
 
+pub(super) fn resolve_real_path(path: &Path) -> Option<String> {
+    if let Ok(canon) = fs::canonicalize(path) {
+        return canon.to_str().and_then(normalize_workspace_key);
+    }
+    let mut cur = path;
+    let mut missing = Vec::new();
+    for _ in 0..super::MAX_ANCESTOR_LEVELS {
+        let name = cur.file_name()?;
+        let parent = cur.parent().filter(|p| *p != cur)?;
+        missing.push(name);
+        if let Ok(mut base) = fs::canonicalize(parent) {
+            for seg in missing.into_iter().rev() {
+                base.push(seg);
+            }
+            return base.to_str().and_then(normalize_workspace_key);
+        }
+        cur = parent;
+    }
+    None
+}
+
 pub(super) struct DirHandle {
     #[cfg(unix)]
     fd: OwnedFd,

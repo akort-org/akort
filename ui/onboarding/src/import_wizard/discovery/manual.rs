@@ -3,7 +3,7 @@
 use gpui::Context;
 
 use crate::v1;
-use akort_ui_session::session::{DesktopSession, OnboardingBatchPhase, PreviewEnd};
+use akort_ui_session::session::{DesktopSession, PreviewEnd};
 
 use super::super::model::{ImportSourceKind, build_import_source_ref};
 use super::run::SOURCES;
@@ -11,6 +11,25 @@ use super::{advance, discovery_settled, run_mut, stray_previews};
 
 fn source_index(kind: ImportSourceKind) -> Option<usize> {
     SOURCES.iter().position(|(source, _)| *source == kind)
+}
+
+fn unanswered_preview_refusal(
+    session: &DesktopSession,
+    kind: ImportSourceKind,
+    cx: &mut Context<DesktopSession>,
+) -> Option<&'static str> {
+    if session.is_shadow() {
+        return None;
+    }
+    if !discovery_settled(session, cx) {
+        return Some("Wait for the workspace scan to finish");
+    }
+    let index = source_index(kind)?;
+    if let Some(refusal) = run_mut(cx).manual_refusal(index) {
+        return Some(refusal);
+    }
+    let has_strays = !stray_previews(session, cx).is_empty();
+    has_strays.then_some("An earlier preview has no answer yet. Refresh first")
 }
 
 /// Why a source of this kind cannot be previewed right now.
@@ -25,25 +44,21 @@ pub(in super::super) fn manual_preview_refusal(
     if !discovery_settled(session, cx) {
         return Some("Wait for the workspace scan to finish");
     }
-    let index = source_index(kind)?;
-    if session.onboarding_workspaces_batch.phase == OnboardingBatchPhase::Running {
+    let _ = source_index(kind)?;
+    if session.is_workspace_import_busy() {
         return Some("Wait for the workspace import to finish");
     }
-    if let Some(refusal) = run_mut(cx).manual_refusal(index) {
-        return Some(refusal);
-    }
-    let has_strays = !stray_previews(session, cx).is_empty();
-    has_strays.then_some("An earlier preview has no answer yet. Refresh first")
+    unanswered_preview_refusal(session, kind, cx)
 }
 
-/// Why an import batch cannot preview this source anew.
+/// Why an import batch cannot preview this source anew; a running history import only delays it.
 pub(in super::super) fn restage_refusal(
     session: &DesktopSession,
     source_ref: &v1::Ref,
     cx: &mut Context<DesktopSession>,
 ) -> Option<&'static str> {
     let kind = ImportSourceKind::from_ref_kind(&source_ref.kind)?;
-    manual_preview_refusal(session, kind, cx).or_else(|| {
+    unanswered_preview_refusal(session, kind, cx).or_else(|| {
         let is_lost = !session.is_shadow() && run_mut(cx).lost_preview(source_ref).is_some();
         is_lost.then_some(
             "An earlier preview of this source has no answer yet. Refresh, or preview it again",

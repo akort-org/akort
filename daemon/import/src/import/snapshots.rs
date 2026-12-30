@@ -709,6 +709,9 @@ pub(super) fn canonical_or_trimmed_cwd(raw: &str) -> Option<String> {
     let trimmed = akort_proto::normalize_folder_path(raw);
     let trimmed = Some(trimmed.as_str()).filter(|path| *path != "/")?;
     validate_workspace_root(trimmed)?;
+    if akort_host_fs::worktree::is_agent_scratch_spelling(trimmed) {
+        return Some(trimmed.to_owned());
+    }
     if let Ok(canon) = fs::canonicalize(trimmed)
         && let Some(s) = canon.to_str()
     {

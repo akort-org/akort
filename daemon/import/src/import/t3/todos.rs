@@ -322,25 +322,30 @@ fn latest_plan(
     thread_id: &str,
     kind: &'static str,
 ) -> Result<Option<NativePlan>, ReadError> {
-    // The inner query sorts ids only, so at most one payload is read.
+    // The inner query reads ids only, so at most one payload is read; `+` keeps `max` off the id index.
     let plan = |newest: &str| {
         format!(
             "SELECT CAST(chosen.status AS TEXT),
-               CASE WHEN length(CAST(chosen.payload_json AS BLOB)) <= {MAX_PAYLOAD_BYTES} THEN CAST(chosen.payload_json AS TEXT) END
-             FROM orchestration_v2_projection_plans AS chosen WHERE chosen.plan_id = ({newest} LIMIT 1)"
+               CASE WHEN octet_length(chosen.payload_json) <= {MAX_PAYLOAD_BYTES} THEN CAST(chosen.payload_json AS TEXT) END
+             FROM orchestration_v2_projection_plans AS chosen WHERE chosen.plan_id = ({newest})"
         )
     };
     let by_run = plan(
-        "SELECT plan.plan_id FROM orchestration_v2_projection_runs AS owner
+        "SELECT max(+plan.plan_id) FROM orchestration_v2_projection_runs AS owner
            CROSS JOIN orchestration_v2_projection_plans AS plan
            ON plan.run_id = owner.run_id AND plan.thread_id = owner.thread_id
          WHERE owner.thread_id = ?1 AND plan.kind = ?2 AND plan.status <> 'superseded'
-         ORDER BY owner.ordinal DESC, plan.plan_id DESC",
+           AND owner.ordinal IS (
+             SELECT max(latest.ordinal) FROM orchestration_v2_projection_runs AS latest
+             WHERE latest.thread_id = ?1 AND EXISTS (
+               SELECT 1 FROM orchestration_v2_projection_plans AS plan
+               WHERE plan.run_id = latest.run_id AND plan.thread_id = latest.thread_id
+                 AND plan.kind = ?2 AND plan.status <> 'superseded'))",
     );
     let without_run = plan(
-        "SELECT plan.plan_id FROM orchestration_v2_projection_plans AS plan
+        "SELECT max(+plan.plan_id) FROM orchestration_v2_projection_plans AS plan
          WHERE plan.thread_id = ?1 AND plan.kind = ?2 AND +plan.run_id IS NULL
-           AND plan.status = 'active' ORDER BY plan.plan_id DESC",
+           AND plan.status = 'active'",
     );
     // Without this check a thread that has no such plan would look up a plan for each of its runs.
     let any = Query {

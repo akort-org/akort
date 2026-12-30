@@ -57,11 +57,11 @@ struct Surveyed {
 }
 
 /// Preview: the threads with something to import, each with the counts commit will write.
-pub(super) fn list(cx: &Source<'_>, candidates: Candidates) -> Listing {
-    let surveyed = Surveyed::read(cx, candidates);
+pub(super) fn list(cx: &Source<'_>, candidates: Candidates) -> Result<Listing, Rejection> {
+    let surveyed = Surveyed::read(cx, candidates)?;
     let missions = surveyed.survey.missions.iter();
     budget::report_cuts(cx.main.report(), missions.zip(&surveyed.shares.missions));
-    surveyed.into_listing()
+    Ok(surveyed.into_listing())
 }
 
 /// Commit: what `list` returns and one entry per selected id, empty for a thread not listed.
@@ -70,21 +70,21 @@ pub(super) fn list_and_load(
     candidates: Candidates,
     selection: &Selection<'_>,
 ) -> Result<(Listing, Vec<LoadedThreadTurns>), Rejection> {
-    let surveyed = Surveyed::read(cx, candidates);
+    let surveyed = Surveyed::read(cx, candidates)?;
     let loaded = surveyed.load(cx, selection)?;
     Ok((surveyed.into_listing(), loaded))
 }
 
 impl Surveyed {
-    fn read(cx: &Source<'_>, candidates: Candidates) -> Self {
-        let mut survey = survey(cx, candidates);
+    fn read(cx: &Source<'_>, candidates: Candidates) -> Result<Self, Rejection> {
+        let mut survey = survey(cx, candidates)?;
         let shares = share(&mut survey.missions);
         let fork = cx.fork.as_ref();
-        Self {
+        Ok(Self {
             survey,
             shares,
             fork_failed: fork.is_some_and(|fork| fork.reader.failed_any()),
-        }
+        })
     }
 
     fn load(

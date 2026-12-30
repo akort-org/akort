@@ -7,7 +7,8 @@ use std::path::Path;
 use akort_host_fs::discovery::{is_raw_project_key_title, normalize_workspace_key};
 use akort_host_fs::worktree::{
     GitCheckoutKind, ResolvedWorkspace, collect_known_workspace_roots, inspect_git_checkout,
-    is_ephemeral_worktree_path, resolve_workspace_path, workspace_basename,
+    is_agent_scratch_spelling, is_agent_scratch_workspace, is_ephemeral_worktree_path,
+    resolve_workspace_path, workspace_basename,
 };
 
 use super::WorkspaceClassification;
@@ -55,12 +56,25 @@ pub(super) fn resolve_thread_workspaces(plan: &mut MigrationPlan) {
         .filter_map(|thread| thread.folder.clone())
         .collect();
     let mut projects_by_cwd: BTreeMap<String, MigrationProject> = BTreeMap::new();
+    let mut resolved_cache: HashMap<String, ResolvedWorkspace> = HashMap::new();
     for thread in &mut plan.threads {
         let Some(raw_ws) = thread.workspace_root.clone() else {
             thread.project_key = None;
             continue;
         };
-        match resolve_workspace_path(&raw_ws, &known_roots) {
+        let resolved = if thread
+            .folder
+            .as_deref()
+            .is_some_and(is_agent_scratch_spelling)
+        {
+            ResolvedWorkspace::AgentScratch
+        } else {
+            resolved_cache
+                .entry(raw_ws.clone())
+                .or_insert_with(|| resolve_workspace_path(&raw_ws, &known_roots))
+                .clone()
+        };
+        match resolved {
             ResolvedWorkspace::Canonical(root) => {
                 let entry = projects_by_cwd.entry(root.clone()).or_insert_with(|| {
                     let (key, title) = project_key_from_cwd(&root);
@@ -78,20 +92,11 @@ pub(super) fn resolve_thread_workspaces(plan: &mut MigrationPlan) {
                 thread.project_key = Some(entry.project_key.clone());
                 thread.workspace_root = Some(root);
             }
-            ResolvedWorkspace::LinkedWithoutParent => {
+            resolved @ (ResolvedWorkspace::LinkedWithoutParent
+            | ResolvedWorkspace::UnresolvedEphemeral
+            | ResolvedWorkspace::AgentScratch) => {
                 tracing::debug!(
-                    reason = "linked_without_parent",
-                    cwd = %raw_ws,
-                    thread_id = %thread.thread_id,
-                    "dropping unresolvable worktree workspace root"
-                );
-                thread.project_key = None;
-                thread.workspace_root = None;
-                append_workspace_provenance(&mut thread.detail, &raw_ws);
-            }
-            ResolvedWorkspace::UnresolvedEphemeral => {
-                tracing::debug!(
-                    reason = "unresolved_ephemeral",
+                    reason = dropped_workspace_reason(&resolved),
                     cwd = %raw_ws,
                     thread_id = %thread.thread_id,
                     "dropping unresolvable worktree workspace root"
@@ -122,13 +127,24 @@ fn roots_match_normalized(a: &str, b: &str) -> bool {
             && normalize_workspace_key(a) == normalize_workspace_key(b))
 }
 
+fn dropped_workspace_reason(resolved: &ResolvedWorkspace) -> &'static str {
+    match resolved {
+        ResolvedWorkspace::LinkedWithoutParent => "linked_without_parent",
+        ResolvedWorkspace::UnresolvedEphemeral => "unresolved_ephemeral",
+        ResolvedWorkspace::AgentScratch => "agent_scratch",
+        ResolvedWorkspace::Canonical(_) | ResolvedWorkspace::InspectionError(_) => "",
+    }
+}
+
 /// The other T3 projects keep their folder as it is.
 fn is_worktree_candidate(ws: &str) -> bool {
-    matches!(
-        inspect_git_checkout(Path::new(ws)),
-        Ok(GitCheckoutKind::LinkedWorktree { .. } | GitCheckoutKind::DanglingLinkedWorktree)
-            | Err(_)
-    ) || is_ephemeral_worktree_path(ws)
+    is_agent_scratch_workspace(ws)
+        || is_ephemeral_worktree_path(ws)
+        || matches!(
+            inspect_git_checkout(Path::new(ws)),
+            Ok(GitCheckoutKind::LinkedWorktree { .. } | GitCheckoutKind::DanglingLinkedWorktree)
+                | Err(_)
+        )
 }
 
 /// Resolves the named folders again as the scan did, and remembers each answer.
@@ -167,6 +183,9 @@ impl<'a> Resolver<'a> {
 }
 
 fn destination(flavor: SourceKind, folder: &str, known_roots: &[String]) -> Option<String> {
+    if is_agent_scratch_spelling(folder) {
+        return None;
+    }
     let path = canonical_or_trimmed_cwd(folder)?;
     if flavor == SourceKind::T3Code && !is_worktree_candidate(&path) {
         return Some(path);
@@ -175,6 +194,7 @@ fn destination(flavor: SourceKind, folder: &str, known_roots: &[String]) -> Opti
         ResolvedWorkspace::Canonical(root) => Some(root),
         ResolvedWorkspace::LinkedWithoutParent
         | ResolvedWorkspace::UnresolvedEphemeral
+        | ResolvedWorkspace::AgentScratch
         | ResolvedWorkspace::InspectionError(_) => None,
     }
 }
@@ -248,10 +268,11 @@ pub(super) fn collapse_t3_projects(
     let mut normal = Vec::new();
     let mut worktrees = Vec::new();
     for proj in raw_projects {
-        if proj
-            .workspace_root
-            .as_deref()
-            .is_some_and(is_worktree_candidate)
+        if proj.folders.iter().any(|f| is_agent_scratch_spelling(f))
+            || proj
+                .workspace_root
+                .as_deref()
+                .is_some_and(is_worktree_candidate)
         {
             worktrees.push(proj);
         } else {
@@ -293,7 +314,12 @@ pub(super) fn collapse_t3_projects(
             collapsed_projects.push(proj);
             continue;
         };
-        match resolve_workspace_path(&ws, &known_roots) {
+        let resolved = if proj.folders.iter().any(|f| is_agent_scratch_spelling(f)) {
+            ResolvedWorkspace::AgentScratch
+        } else {
+            resolve_workspace_path(&ws, &known_roots)
+        };
+        match resolved {
             ResolvedWorkspace::Canonical(resolved) => {
                 if resolved != ws {
                     if let Some(existing) = collapsed_projects.iter().find(|p| {
@@ -333,26 +359,11 @@ pub(super) fn collapse_t3_projects(
                 );
                 collapsed_projects.push(proj);
             }
-            ResolvedWorkspace::LinkedWithoutParent => {
+            resolved @ (ResolvedWorkspace::LinkedWithoutParent
+            | ResolvedWorkspace::UnresolvedEphemeral
+            | ResolvedWorkspace::AgentScratch) => {
                 tracing::debug!(
-                    reason = "linked_without_parent",
-                    workspace_root = %ws,
-                    project_id = %proj.project_key,
-                    "dropping unresolvable T3 worktree project"
-                );
-                project_remap.insert(
-                    old_id,
-                    CollapsedT3Project {
-                        target: None,
-                        source_default_model,
-                        original_workspace_root,
-                        folder,
-                    },
-                );
-            }
-            ResolvedWorkspace::UnresolvedEphemeral => {
-                tracing::debug!(
-                    reason = "unresolved_ephemeral",
+                    reason = dropped_workspace_reason(&resolved),
                     workspace_root = %ws,
                     project_id = %proj.project_key,
                     "dropping unresolvable T3 worktree project"

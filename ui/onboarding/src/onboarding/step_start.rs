@@ -5,7 +5,10 @@ use gpui::{
     StatefulInteractiveElement, Styled, div, px,
 };
 
-use crate::import_wizard::{WorkspacePickerSummary, drive_discovery, workspace_picker_summary};
+use crate::import_wizard::{
+    WorkspacePickerSummary, drive_discovery, history_failure_messages, history_import_status_copy,
+    opening_workspaces_copy, workspace_picker_summary,
+};
 use akort_ui_kit::components;
 use akort_ui_kit::theme;
 use akort_ui_session::session::{
@@ -183,21 +186,28 @@ fn workspaces_summary_value(session: &DesktopSession, picker: &WorkspacePickerSu
     let selected_count = picker.selected_count;
     let all_projects = session.all_projects();
     let batch = &session.onboarding_workspaces_batch;
+    let history_status = history_import_status_copy(&session.history_import);
+    let deferred_note = (history_status.is_some() && !batch.deferred.is_empty()).then(|| {
+        format!(
+            "{} will open when their history is imported",
+            batch.deferred.len()
+        )
+    });
+    if batch.phase == OnboardingBatchPhase::Running {
+        return opening_workspaces_copy(batch.completed, batch.total);
+    }
     if batch.phase == OnboardingBatchPhase::Failed {
-        return format!(
-            "Import incomplete ({}/{} succeeded, {} failed) · {} workspace{} ready",
+        let mut parts = vec![format!(
+            "Open incomplete ({}/{} succeeded, {} failed) · {} workspace{} ready",
             batch.succeeded,
             batch.total,
             batch.failed,
             all_projects.len(),
             if all_projects.len() == 1 { "" } else { "s" }
-        );
-    }
-    if batch.phase == OnboardingBatchPhase::Running {
-        return format!(
-            "Importing workspaces ({}/{})…",
-            batch.completed, batch.total
-        );
+        )];
+        parts.extend(history_status);
+        parts.extend(deferred_note);
+        return parts.join(" · ");
     }
     if !all_projects.is_empty() {
         let names: Vec<String> = all_projects
@@ -205,12 +215,22 @@ fn workspaces_summary_value(session: &DesktopSession, picker: &WorkspacePickerSu
             .take(3)
             .map(|p| p.name.clone())
             .collect();
-        return format!(
+        let mut parts = vec![format!(
             "{} workspace{} ready · {}",
             all_projects.len(),
             if all_projects.len() == 1 { "" } else { "s" },
             names.join(", ")
-        );
+        )];
+        parts.extend(history_status);
+        parts.extend(deferred_note);
+        return parts.join(" · ");
+    }
+    if history_status.is_some() || deferred_note.is_some() {
+        return history_status
+            .into_iter()
+            .chain(deferred_note)
+            .collect::<Vec<_>>()
+            .join(" · ");
     }
     if picker.scanning {
         return "Scanning for local repos…".to_owned();
@@ -234,11 +254,20 @@ pub(super) fn render_step_start(
     drive_discovery(session, cx);
     let ws_summary = workspace_picker_summary(session, cx);
     let workspaces_value = workspaces_summary_value(session, &ws_summary);
+    let history_failures = history_failure_messages(&session.history_import);
+    let history_failed_ids: Vec<String> =
+        history_failures.iter().map(|(id, _)| id.clone()).collect();
+    let history_active = session.history_import.is_active();
 
     let any_failed = accounts.has_failed()
-        || session.onboarding_workspaces_batch.phase == OnboardingBatchPhase::Failed;
-    let subtitle = if any_failed {
+        || session.onboarding_workspaces_batch.phase == OnboardingBatchPhase::Failed
+        || !history_failures.is_empty();
+    let subtitle = if any_failed && history_active {
+        "Some imports failed while others are still running — review the details below or retry."
+    } else if any_failed {
         "Some imports did not finish cleanly — review the rows below or retry before starting."
+    } else if history_active {
+        "Your accounts and workspaces are ready while conversation history imports in the background."
     } else {
         "Your isolated accounts and workspaces are configured."
     };
@@ -247,6 +276,7 @@ pub(super) fn render_step_start(
     if session.onboarding_workspaces_batch.phase == OnboardingBatchPhase::Failed {
         failed_msgs.extend(session.onboarding_workspaces_batch.errors.iter().cloned());
     }
+    failed_msgs.extend(history_failures.into_iter().map(|(_, msg)| msg));
     let failure_banner = any_failed.then(|| {
         if failed_msgs.is_empty() {
             "One or more onboarding imports failed.".to_owned()
@@ -259,6 +289,7 @@ pub(super) fn render_step_start(
 
     let accounts_summary = accounts.summary();
     let accounts_selector = format!("onboard-summary-accounts:{accounts_summary}");
+    let workspaces_selector = format!("onboard-summary-workspaces:{workspaces_value}");
     let summary_card = div()
         .flex()
         .flex_col()
@@ -281,15 +312,18 @@ pub(super) fn render_step_start(
             .debug_selector(move || accounts_selector),
         )
         .child(div().w_full().h(px(1.0)).bg(BORDER_HAIRLINE))
-        .child(summary_row(
-            "folder-git-2",
-            "Workspaces",
-            workspaces_value,
-            "onboard-summary-edit-project",
-            OnboardingStep::Project,
-            bump,
-            cx,
-        ))
+        .child(
+            summary_row(
+                "folder-git-2",
+                "Workspaces",
+                workspaces_value,
+                "onboard-summary-edit-project",
+                OnboardingStep::Project,
+                bump,
+                cx,
+            )
+            .debug_selector(move || workspaces_selector),
+        )
         .child(div().w_full().h(px(1.0)).bg(BORDER_HAIRLINE))
         .child(start_as_row(session.onboarding_start_mode, bump, cx));
 
@@ -381,7 +415,33 @@ pub(super) fn render_step_start(
                         components::text(11.5 + bump, STATUS_ERROR_FG, msg)
                             .flex_1()
                             .min_w_0(),
-                    ),
+                    )
+                    .when(!history_failed_ids.is_empty(), |el| {
+                        let retry_ids = history_failed_ids.clone();
+                        el.child(
+                            div()
+                                .id("onboard-start-history-retry")
+                                .debug_selector(|| "onboard-start-history-retry".to_owned())
+                                .flex_none()
+                                .px(px(6.0))
+                                .rounded(px(4.0))
+                                .hover(|s| s.bg(BG_TONAL))
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                                    for id in &retry_ids {
+                                        s.retry_history_import(id, cx);
+                                    }
+                                }))
+                                .child(
+                                    components::text(
+                                        theme::size::CHROME_SMALL + bump,
+                                        TEXT_INK,
+                                        "Retry",
+                                    )
+                                    .font_weight(FontWeight::MEDIUM),
+                                ),
+                        )
+                    }),
             )
         })
         .child(summary_card)

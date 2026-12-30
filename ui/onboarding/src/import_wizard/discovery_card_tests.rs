@@ -11,7 +11,7 @@ use akort_ui_kit::scan_slot::ScanTicket;
 use akort_ui_session::session::{ManagementView, OnboardingBatchPhase, OnboardingStep};
 use akort_ui_session::test_support::test_session;
 
-use super::super::discovery::tests::{Live, found};
+use super::super::discovery::tests::{Live, TempRepoDir, found, found_paths};
 use super::super::model::ImportSourceKind::{ClaudeCode, Codex};
 use super::super::scan::{LocalDiscovery, ensure_scan_with};
 use super::super::state::{source_input, ui_state};
@@ -284,8 +284,9 @@ fn skip_and_continue_wait_for_the_scan_and_back_does_not(cx: &mut TestAppContext
 #[gpui::test]
 fn continue_works_after_a_source_failed(cx: &mut TestAppContext) {
     let mut setup = Setup::open(cx, 1512.0, 960.0);
-    setup.live.seed_folder("dir", "/repos/a");
-    setup.settle_with(found(&[Codex], &["a"]));
+    let repo_a = TempRepoDir::new("a");
+    setup.live.seed_folder("dir", repo_a.path());
+    setup.settle_with(found_paths(&[Codex], &[("a", repo_a.path())]));
     assert!(setup.has(FAILED_CODEX));
     setup.click("import-next");
     for _ in 0..20 {
@@ -534,4 +535,269 @@ fn every_status_has_its_own_word_and_a_real_icon() {
     );
     assert_eq!(join_labels(&["A"]), "A");
     assert_eq!(join_labels(&["A", "B", "C"]), "A, B and C");
+}
+
+#[gpui::test]
+fn step_3_is_reached_while_history_runs_and_shows_status(cx: &mut TestAppContext) {
+    let mut setup = Setup::open(cx, 1512.0, 960.0);
+    let repo_a = TempRepoDir::new("a");
+    setup.live.seed_for_workspace(Codex, repo_a.path());
+    setup.live.seed_folder("dir", repo_a.path());
+    setup.settle_with(found_paths(&[Codex], &[("a", repo_a.path())]));
+    setup.draw();
+
+    let gate = setup.live.hold("commit import");
+    gate.add_permits(1);
+    setup.click("import-next");
+    let launch = Some(ManagementView::Onboarding(OnboardingStep::Launch));
+    for _ in 0..40 {
+        setup.answer();
+        if setup.step() == launch {
+            break;
+        }
+    }
+    setup.live.unhold("commit import");
+    assert_eq!(
+        setup.step(),
+        launch,
+        "Step 3 reached before history finishes"
+    );
+    let active = setup
+        .live
+        .update(&mut setup.vcx, |s, _| s.history_import.is_active());
+    assert!(active, "history import is still running");
+    let status = setup.live.update(&mut setup.vcx, |s, _| {
+        super::super::history_import_status_copy(&s.history_import)
+    });
+    assert_eq!(
+        status.as_deref(),
+        Some("Importing Codex history in the background (0/1)")
+    );
+    let (opened_a, expected_row) = setup.live.update(&mut setup.vcx, |s, _| {
+        let projects = s.all_projects();
+        let opened_a = projects.iter().any(|p| {
+            p.workspace_ref
+                .as_ref()
+                .is_some_and(|w| w.id == repo_a.path())
+        });
+        let names: Vec<String> = projects.iter().take(3).map(|p| p.name.clone()).collect();
+        let expected = format!(
+            "onboard-summary-workspaces:{} workspace{} ready · {} · Importing Codex history in the background (0/1)",
+            projects.len(),
+            if projects.len() == 1 { "" } else { "s" },
+            names.join(", "),
+        );
+        (opened_a, expected)
+    });
+    assert!(opened_a, "selected repo opened before history finished");
+    let expected_row: &'static str = expected_row.leak();
+    assert!(
+        setup.has(expected_row),
+        "Step 3 Workspaces row shows ready workspaces and background history status: {expected_row}"
+    );
+
+    gate.add_permits(1);
+    for _ in 0..30 {
+        setup.answer();
+        if !setup
+            .live
+            .update(&mut setup.vcx, |s, _| s.history_import.is_active())
+        {
+            break;
+        }
+    }
+    assert!(
+        !setup
+            .live
+            .update(&mut setup.vcx, |s, _| s.history_import.is_active())
+    );
+}
+
+#[gpui::test]
+fn history_failure_is_visible_in_step_3_and_wizard_and_retry_calls_through(
+    cx: &mut TestAppContext,
+) {
+    let mut setup = Setup::open(cx, 1512.0, 960.0);
+    let repo_a = TempRepoDir::new("a");
+    setup.live.seed_for_workspace(Codex, repo_a.path());
+    setup.live.seed_folder("dir", repo_a.path());
+    setup.settle_with(found_paths(&[Codex], &[("a", repo_a.path())]));
+    setup.live.refuse(&["commit import"]);
+    setup.click("import-next");
+    for _ in 0..40 {
+        setup.answer();
+        let failed = setup.live.update(&mut setup.vcx, |s, _| {
+            !s.history_import.is_active() && s.history_import.failures().next().is_some()
+        });
+        if failed {
+            break;
+        }
+    }
+    let failure_msg = setup.live.update(&mut setup.vcx, |s, _| {
+        super::super::history_failure_messages(&s.history_import)
+            .into_iter()
+            .map(|(_, msg)| msg)
+            .collect::<Vec<_>>()
+            .join(" · ")
+    });
+    assert!(failure_msg.contains("Codex history:"), "{failure_msg}");
+    assert!(setup.has(format!("onboard-start-failures:{failure_msg}").leak()));
+    assert!(setup.has("onboard-start-history-retry"));
+
+    let before_retry = setup.live.count("commit import");
+    setup.live.refuse(&[]);
+    setup.click("onboard-start-history-retry");
+    for _ in 0..40 {
+        setup.answer();
+        let done = setup.live.update(&mut setup.vcx, |s, _| {
+            !s.history_import.is_active() && s.history_import.failures().next().is_none()
+        });
+        if done {
+            break;
+        }
+    }
+    assert!(setup.live.count("commit import") > before_retry);
+    assert!(!setup.has("onboard-start-history-retry"));
+
+    let mut wiz = Setup::open_surface(cx, render_import_wizard, 1512.0, 960.0);
+    let repo_w = TempRepoDir::new("w");
+    wiz.live.seed_for_workspace(Codex, repo_w.path());
+    wiz.live.seed_folder("dir", repo_w.path());
+    wiz.settle_with(found_paths(&[Codex], &[("w", repo_w.path())]));
+    wiz.live.refuse(&["commit import"]);
+    wiz.click("workspace-picker-import-cta");
+    for _ in 0..40 {
+        wiz.answer();
+        let failed = wiz.live.update(&mut wiz.vcx, |s, _| {
+            !s.history_import.is_active() && s.history_import.failures().next().is_some()
+        });
+        if failed {
+            break;
+        }
+    }
+    let wiz_msg = wiz.live.update(&mut wiz.vcx, |s, _| {
+        super::super::history_failure_messages(&s.history_import)
+            .into_iter()
+            .map(|(_, msg)| msg)
+            .collect::<Vec<_>>()
+            .join(" · ")
+    });
+    assert!(wiz.has(format!("import-wizard-errors:{wiz_msg}").leak()));
+    assert!(wiz.has("import-wizard-history-retry"));
+
+    let before_wiz_retry = wiz.live.count("commit import");
+    wiz.live.refuse(&[]);
+    wiz.click("import-wizard-history-retry");
+    for _ in 0..40 {
+        wiz.answer();
+        let done = wiz.live.update(&mut wiz.vcx, |s, _| {
+            !s.history_import.is_active() && s.history_import.failures().next().is_none()
+        });
+        if done {
+            break;
+        }
+    }
+    assert!(wiz.live.count("commit import") > before_wiz_retry);
+    assert!(!wiz.has("import-wizard-history-retry"));
+}
+
+#[gpui::test]
+fn cta_is_enabled_during_history_and_locked_during_open(cx: &mut TestAppContext) {
+    let here = Some(ManagementView::Onboarding(OnboardingStep::Project));
+    let launch = Some(ManagementView::Onboarding(OnboardingStep::Launch));
+    let mut setup = Setup::open(cx, 1512.0, 960.0);
+    let repo_a = TempRepoDir::new("a");
+    setup.live.seed_for_workspace(Codex, repo_a.path());
+    setup.live.seed_folder("dir", repo_a.path());
+    setup.settle_with(found_paths(&[Codex], &[("a", repo_a.path())]));
+
+    setup.set_batch(OnboardingBatchPhase::Running);
+    setup.click("import-next");
+    assert_eq!(setup.step(), here, "Step 2 CTA locked during open phase");
+
+    setup.set_batch(OnboardingBatchPhase::Idle);
+    let gate = setup.live.hold("commit import");
+    gate.add_permits(1);
+    setup.click("import-next");
+    for _ in 0..40 {
+        setup.answer();
+        if setup.step() == launch {
+            break;
+        }
+    }
+    setup.live.unhold("commit import");
+    assert_eq!(setup.step(), launch);
+    assert!(
+        setup
+            .live
+            .update(&mut setup.vcx, |s, _| s.history_import.is_active())
+    );
+
+    setup.click("launch-back");
+    assert_eq!(setup.step(), here);
+    setup.click("import-next");
+    for _ in 0..40 {
+        setup.answer();
+        if setup.step() == launch {
+            break;
+        }
+    }
+    assert_eq!(setup.step(), launch, "Step 2 CTA works while history runs");
+
+    gate.add_permits(1);
+    setup.answer();
+
+    let mut wiz = Setup::open_surface(cx, render_import_wizard, 1512.0, 960.0);
+    let repo_wa = TempRepoDir::new("wa");
+    let repo_wb = TempRepoDir::new("wb");
+    wiz.live.seed_for_workspace(Codex, repo_wa.path());
+    wiz.live.seed_folder("dir", repo_wa.path());
+    wiz.live.seed_folder("dir", repo_wb.path());
+    wiz.settle_with(found_paths(&[Codex], &[("wa", repo_wa.path())]));
+    wiz.set_batch(OnboardingBatchPhase::Running);
+    let before = wiz.live.count("commit import");
+    wiz.click("workspace-picker-import-cta");
+    wiz.answer();
+    assert_eq!(
+        wiz.live.count("commit import"),
+        before,
+        "picker CTA locked during open"
+    );
+
+    wiz.set_batch(OnboardingBatchPhase::Idle);
+    let gate = wiz.live.hold("commit import");
+    gate.add_permits(1);
+    wiz.click("workspace-picker-import-cta");
+    for _ in 0..40 {
+        wiz.answer();
+        if wiz
+            .live
+            .update(&mut wiz.vcx, |s, _| s.history_import.is_active())
+        {
+            break;
+        }
+    }
+    wiz.live.unhold("commit import");
+    assert!(
+        wiz.live
+            .update(&mut wiz.vcx, |s, _| s.history_import.is_active())
+    );
+    wiz.live.update(&mut wiz.vcx, |s, cx| {
+        assert!(super::super::add_manual_folder_path(s, repo_wb.path(), cx));
+        super::super::set_selected_workspace_paths([repo_wb.path().to_owned()], cx);
+    });
+    wiz.draw();
+    wiz.click("workspace-picker-import-cta");
+    for _ in 0..20 {
+        wiz.answer();
+    }
+    assert!(wiz.live.update(&mut wiz.vcx, |s, _| {
+        s.all_projects().iter().any(|p| {
+            p.workspace_ref
+                .as_ref()
+                .is_some_and(|w| w.id == repo_wb.path())
+        })
+    }));
+    gate.add_permits(1);
+    wiz.answer();
 }

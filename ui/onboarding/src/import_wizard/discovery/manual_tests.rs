@@ -226,9 +226,9 @@ fn continue_says_why_a_changed_staged_import_cannot_go_on(cx: &mut TestAppContex
             item.selected = Some(false);
         }
         set_selected_workspace_paths(["/repos/imported".to_owned()], cx);
-        let (ops, _) = build_workspace_import_ops(s, cx);
+        let (plan, _) = build_workspace_import_plan(s, cx);
         assert!(matches!(
-            ops[..],
+            plan.history[..],
             [WorkspaceImportOp::RestageAndCommit { .. }]
         ));
         assert_eq!(trigger_workspace_import(s, cx), 0);
@@ -346,6 +346,157 @@ fn a_refresh_repeats_an_unanswered_preview_whatever_is_listed(cx: &mut TestAppCo
         assert_eq!(refresh(&live, cx), Done);
         assert_eq!(live.count("codex"), 3, "an answered request is settled");
     }
+}
+
+#[gpui::test]
+fn refresh_and_manual_preview_are_locked_while_history_imports(cx: &mut TestAppContext) {
+    let live = idle(cx);
+    live.seed(ClaudeCode);
+    live.seed_folder("dir", "/repos/a");
+    live.preview(cx, Codex);
+    live.wait_for(cx, ITEMS, 1);
+    live.pump(cx);
+    live.update(cx, |s, cx| {
+        let snapshot = Arc::make_mut(&mut s.snapshot);
+        for item in Arc::make_mut(&mut snapshot.import_items).values_mut() {
+            item.workspace_root = Some("/repos/a".to_owned());
+        }
+        set_selected_workspace_paths(["/repos/a".to_owned()], cx);
+    });
+
+    let gate = live.hold(COMMIT);
+    live.update(cx, |s, cx| {
+        assert_eq!(trigger_workspace_import(s, cx), 1);
+    });
+    live.wait_for(cx, COMMIT, 1);
+    live.pump(cx);
+    assert!(live.update(cx, |s, _| s.history_import.is_active()));
+    assert!(live.update(cx, |s, _| s.is_workspace_import_busy()));
+
+    let listed = live.count(LISTS);
+    live.restart(cx);
+    assert!(!live.summary(cx).scanning, "refresh locked during history");
+    assert_eq!(live.count(LISTS), listed);
+
+    live.preview(cx, ClaudeCode);
+    assert_eq!(
+        live.error(cx).as_deref(),
+        Some("Wait for the workspace import to finish")
+    );
+    assert_eq!(live.count("claude_code"), 0);
+
+    gate.add_permits(1);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while live.update(cx, |s, _| s.history_import.is_active()) {
+        assert!(Instant::now() < deadline, "history import stuck");
+        live.pump(cx);
+    }
+    live.restart(cx);
+    assert!(live.summary(cx).scanning, "refresh unlocks after history");
+}
+
+#[gpui::test]
+fn a_restage_during_active_history_runs_after_it(cx: &mut TestAppContext) {
+    let live = idle(cx);
+    let repo_a = TempRepoDir::new("a");
+    let repo_fresh = TempRepoDir::new("fresh");
+    let repo_codex = TempRepoDir::new("codex");
+    live.seed_for_workspace(ClaudeCode, repo_a.path());
+    live.seed_for_workspace(Codex, repo_codex.path());
+    live.seed_folder("dir", repo_a.path());
+    live.seed_folder("dir", repo_fresh.path());
+    live.seed_folder("dir", repo_codex.path());
+    live.preview(cx, ClaudeCode);
+    live.wait_for(cx, ITEMS, 1);
+    live.pump(cx);
+    live.preview(cx, Codex);
+    live.wait_for(cx, ITEMS, 2);
+    live.pump(cx);
+    live.update(cx, |s, cx| {
+        let codex_ref = s
+            .import_manifests()
+            .into_iter()
+            .find(|m| m.source_ref.as_ref().is_some_and(|r| r.kind == "codex"))
+            .and_then(|m| m.r#ref.clone())
+            .expect("codex manifest");
+        s.stage_import(codex_ref, v1::DuplicatePolicy::Skip, cx);
+    });
+    live.wait_for(cx, ITEMS, 3);
+    live.pump(cx);
+
+    let codex_id = live.update(cx, |s, _| {
+        s.import_manifests()
+            .into_iter()
+            .find(|m| m.source_ref.as_ref().is_some_and(|r| r.kind == "codex"))
+            .and_then(|m| m.r#ref.as_ref().map(|r| r.id.clone()))
+            .expect("codex id")
+    });
+    live.update(cx, |_, cx| {
+        set_selected_workspace_paths([repo_a.path().to_owned()], cx);
+    });
+
+    let gate = live.hold(COMMIT);
+    gate.add_permits(1);
+    live.update(cx, |s, cx| {
+        assert_eq!(trigger_workspace_import(s, cx), 1);
+    });
+    live.wait_for(cx, COMMIT, 2);
+    live.unhold(COMMIT);
+    live.pump(cx);
+    assert!(live.update(cx, |s, _| s.history_import.is_active()));
+
+    live.update(cx, |s, cx| {
+        let snapshot = Arc::make_mut(&mut s.snapshot);
+        for item in Arc::make_mut(&mut snapshot.import_items).values_mut() {
+            if item.manifest_id == codex_id {
+                item.selected = Some(false);
+            }
+        }
+        assert!(try_add_folder_path(s, repo_fresh.path(), cx));
+        set_selected_workspace_paths(
+            [repo_fresh.path().to_owned(), repo_codex.path().to_owned()],
+            cx,
+        );
+        s.open_management(
+            Some(ManagementView::Onboarding(OnboardingStep::Project)),
+            cx,
+        );
+        let started = trigger_workspace_import_with_advance(s, Some(OnboardingStep::Launch), cx);
+        assert_eq!(started, 2);
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while live.update(cx, |s, _| {
+        s.onboarding_workspaces_batch.phase == OnboardingBatchPhase::Running
+    }) {
+        assert!(Instant::now() < deadline, "open batch stuck");
+        live.pump(cx);
+    }
+    live.update(cx, |s, _| {
+        assert_eq!(
+            s.onboarding_workspaces_batch.phase,
+            OnboardingBatchPhase::Succeeded
+        );
+        assert_eq!(
+            s.active_management,
+            Some(ManagementView::Onboarding(OnboardingStep::Launch))
+        );
+        assert_eq!(s.history_import.summary().queued, 1, "behind the first");
+    });
+    assert_eq!(live.count("codex"), 1, "not previewed again yet");
+    gate.add_permits(1);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while live.update(cx, |s, _| s.history_import.is_active()) {
+        assert!(Instant::now() < deadline, "the restage never ran");
+        live.pump(cx);
+    }
+    live.update(cx, |s, _| {
+        let failed: Vec<_> = s.history_import.failures().collect();
+        assert!(failed.is_empty(), "{failed:?}");
+        assert_eq!(s.history_import.summary().succeeded, 2);
+        let old = s.import_manifest(&codex_id).expect("the staged import");
+        assert_eq!(old.status(), v1::ImportStatus::Cancelled, "replaced");
+    });
+    assert_eq!(live.count("codex"), 2);
 }
 
 /// Leaves the only import committed without its second item, so its source is previewed again.

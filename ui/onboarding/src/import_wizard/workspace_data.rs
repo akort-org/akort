@@ -5,12 +5,15 @@ use akort_host_fs::discovery::{
     is_raw_project_key_title, merge_and_deduplicate_workspaces, normalize_workspace_key,
 };
 use akort_host_fs::worktree::{
-    ResolvedWorkspace, collect_known_workspace_roots, resolve_workspace_path, workspace_basename,
+    ResolvedWorkspace, collect_known_workspace_roots, is_agent_scratch_spelling,
+    is_agent_scratch_workspace, resolve_workspace_path, workspace_basename,
 };
 use gpui::{App, Context};
 
 use crate::v1;
-use akort_ui_session::session::{DesktopSession, OnboardingBatchPhase};
+use akort_ui_session::session::DesktopSession;
+
+const AGENT_SCRATCH_ERROR: &str = "That folder is an agent scratch directory, not a workspace.";
 
 use super::detect::{DetectedLocalRepo, looks_like_folder_path};
 use super::discovery::{DiscoveryProgress, discovery_progress, discovery_settled};
@@ -262,6 +265,15 @@ pub(super) fn discover_workspaces_from_parts_with_aliases<'a>(
             let Some(raw_path) = item_workspace_path(item) else {
                 continue;
             };
+            if is_agent_scratch_spelling(&raw_path) {
+                tracing::debug!(
+                    path = %raw_path,
+                    manifest_id,
+                    reason = "agent_scratch",
+                    "hiding agent scratch item from onboarding"
+                );
+                continue;
+            }
             let aliased = apply_root_aliases(&raw_path, root_aliases);
             if seen_raw.insert(aliased.clone()) {
                 raw_aliased.push(aliased.clone());
@@ -273,7 +285,7 @@ pub(super) fn discover_workspaces_from_parts_with_aliases<'a>(
             collect_known_workspace_roots(raw_aliased.iter().map(String::as_str))
                 .into_iter()
                 .map(|root| apply_root_aliases(&root, root_aliases))
-                .filter(|root| seen_known.insert(root.clone()))
+                .filter(|root| !is_agent_scratch_spelling(root) && seen_known.insert(root.clone()))
                 .collect();
 
         let mut resolved_cache: HashMap<String, ResolvedWorkspace> = HashMap::new();
@@ -290,6 +302,15 @@ pub(super) fn discover_workspaces_from_parts_with_aliases<'a>(
                     );
                     continue;
                 }
+                ResolvedWorkspace::AgentScratch => {
+                    tracing::debug!(
+                        path = %aliased,
+                        manifest_id,
+                        reason = "agent_scratch",
+                        "hiding agent scratch item from onboarding"
+                    );
+                    continue;
+                }
                 ResolvedWorkspace::InspectionError(err) => {
                     tracing::warn!(
                         path = %aliased,
@@ -298,7 +319,19 @@ pub(super) fn discover_workspaces_from_parts_with_aliases<'a>(
                     );
                     continue;
                 }
-                ResolvedWorkspace::Canonical(path) => apply_root_aliases(path, root_aliases),
+                ResolvedWorkspace::Canonical(path) => {
+                    let out = apply_root_aliases(path, root_aliases);
+                    if out != *path && is_agent_scratch_workspace(&out) {
+                        tracing::debug!(
+                            path = %out,
+                            manifest_id,
+                            reason = "agent_scratch",
+                            "hiding agent scratch item from onboarding"
+                        );
+                        continue;
+                    }
+                    out
+                }
             };
             let remapped_from_worktree = canonical_path != aliased;
             let group = classify_import_item_group(item);
@@ -325,12 +358,28 @@ pub(super) fn discover_workspaces_from_parts_with_aliases<'a>(
     }
     let mut repo_resolved_cache: HashMap<String, ResolvedWorkspace> = HashMap::new();
     for repo in local_repos {
+        if is_agent_scratch_spelling(&repo.canonical_path) {
+            tracing::debug!(
+                path = %repo.canonical_path,
+                reason = "agent_scratch",
+                "hiding agent scratch local repo from onboarding"
+            );
+            continue;
+        }
         let aliased = apply_root_aliases(&repo.canonical_path, root_aliases);
         let resolved = repo_resolved_cache
             .entry(aliased.clone())
             .or_insert_with(|| resolve_workspace_path(&aliased, &[]));
         let canonical_path = match resolved {
             ResolvedWorkspace::LinkedWithoutParent | ResolvedWorkspace::UnresolvedEphemeral => {
+                continue;
+            }
+            ResolvedWorkspace::AgentScratch => {
+                tracing::debug!(
+                    path = %aliased,
+                    reason = "agent_scratch",
+                    "hiding agent scratch local repo from onboarding"
+                );
                 continue;
             }
             ResolvedWorkspace::InspectionError(err) => {
@@ -341,7 +390,18 @@ pub(super) fn discover_workspaces_from_parts_with_aliases<'a>(
                 );
                 continue;
             }
-            ResolvedWorkspace::Canonical(path) => apply_root_aliases(path, root_aliases),
+            ResolvedWorkspace::Canonical(path) => {
+                let out = apply_root_aliases(path, root_aliases);
+                if out != *path && is_agent_scratch_workspace(&out) {
+                    tracing::debug!(
+                        path = %out,
+                        reason = "agent_scratch",
+                        "hiding agent scratch local repo from onboarding"
+                    );
+                    continue;
+                }
+                out
+            }
         };
         let remapped = canonical_path != aliased;
         candidates.push(WorkspaceCandidate {
@@ -356,11 +416,38 @@ pub(super) fn discover_workspaces_from_parts_with_aliases<'a>(
         });
     }
     for folder in manual_folders {
+        if is_agent_scratch_spelling(folder) {
+            tracing::debug!(
+                path = %folder,
+                reason = "agent_scratch",
+                "hiding agent scratch manual folder from onboarding"
+            );
+            continue;
+        }
         let aliased = apply_root_aliases(folder, root_aliases);
         let canonical_path = match resolve_workspace_path(&aliased, &[]) {
-            ResolvedWorkspace::Canonical(resolved) => apply_root_aliases(&resolved, root_aliases),
+            ResolvedWorkspace::Canonical(resolved) => {
+                let out = apply_root_aliases(&resolved, root_aliases);
+                if out != resolved && is_agent_scratch_workspace(&out) {
+                    tracing::debug!(
+                        path = %out,
+                        reason = "agent_scratch",
+                        "hiding agent scratch manual folder from onboarding"
+                    );
+                    continue;
+                }
+                out
+            }
             ResolvedWorkspace::LinkedWithoutParent | ResolvedWorkspace::UnresolvedEphemeral => {
                 tracing::debug!(path = %aliased, "hiding unresolved manual worktree folder from onboarding");
+                continue;
+            }
+            ResolvedWorkspace::AgentScratch => {
+                tracing::debug!(
+                    path = %aliased,
+                    reason = "agent_scratch",
+                    "hiding agent scratch manual folder from onboarding"
+                );
                 continue;
             }
             ResolvedWorkspace::InspectionError(err) => {
@@ -428,8 +515,7 @@ pub(super) fn summarize_workspaces(
     let mut summary = WorkspacePickerSummary {
         total_discovered: workspaces.len(),
         keep_older_history_background: st.keep_older_history_background,
-        import_in_progress: session.onboarding_workspaces_batch.phase
-            == OnboardingBatchPhase::Running,
+        import_in_progress: session.is_workspace_import_busy(),
         scanning,
         discovery,
         ..WorkspacePickerSummary::default()
@@ -488,9 +574,32 @@ pub(super) fn try_add_folder_path(
         return false;
     };
     let root_aliases = cached_root_aliases(cx);
+    if is_agent_scratch_spelling(&canonical) {
+        tracing::debug!(
+            path = %canonical,
+            reason = "agent_scratch",
+            "rejecting agent scratch manual folder in onboarding"
+        );
+        session.last_error = Some(AGENT_SCRATCH_ERROR.to_owned());
+        cx.notify();
+        return false;
+    }
     let canonical = apply_root_aliases(&canonical, &root_aliases);
     let canonical = match resolve_workspace_path(&canonical, &[]) {
-        ResolvedWorkspace::Canonical(resolved) => apply_root_aliases(&resolved, &root_aliases),
+        ResolvedWorkspace::Canonical(resolved) => {
+            let out = apply_root_aliases(&resolved, &root_aliases);
+            if out != resolved && is_agent_scratch_workspace(&out) {
+                tracing::debug!(
+                    path = %out,
+                    reason = "agent_scratch",
+                    "rejecting agent scratch manual folder in onboarding"
+                );
+                session.last_error = Some(AGENT_SCRATCH_ERROR.to_owned());
+                cx.notify();
+                return false;
+            }
+            out
+        }
         ResolvedWorkspace::LinkedWithoutParent => {
             session.last_error = Some(
                 "That folder is a linked git worktree without a resolvable main repository checkout."
@@ -504,6 +613,16 @@ pub(super) fn try_add_folder_path(
                 "That folder is an ephemeral worktree path whose parent repository could not be resolved."
                     .to_owned(),
             );
+            cx.notify();
+            return false;
+        }
+        ResolvedWorkspace::AgentScratch => {
+            tracing::debug!(
+                path = %canonical,
+                reason = "agent_scratch",
+                "rejecting agent scratch manual folder in onboarding"
+            );
+            session.last_error = Some(AGENT_SCRATCH_ERROR.to_owned());
             cx.notify();
             return false;
         }

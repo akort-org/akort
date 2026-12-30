@@ -66,6 +66,7 @@ pub enum OnboardingBatchPhase {
     Failed,
 }
 
+/// How opening the selected workspaces stands; their history is `HistoryImportState`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OnboardingBatchState {
     pub phase: OnboardingBatchPhase,
@@ -74,6 +75,8 @@ pub struct OnboardingBatchState {
     pub succeeded: usize,
     pub failed: usize,
     pub errors: Vec<String>,
+    /// Labels of folders that could not be opened now; their history import creates the project. Completed, but neither succeeded nor failed.
+    pub deferred: Vec<String>,
 }
 
 /// One found login to copy into a new account.
@@ -176,6 +179,8 @@ pub enum WorkspaceImportOp {
     ImportLocalRepo {
         label: String,
         canonical_path: String,
+        /// A history manifest covers this folder too, so its import creates the project if this cannot.
+        has_history: bool,
     },
     /// Cancel an unselected manifest when background history retention is disabled.
     CancelUnselectedManifest {

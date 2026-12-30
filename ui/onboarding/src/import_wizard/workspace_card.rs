@@ -15,7 +15,7 @@ use super::detect::shorten_home_path;
 use super::scan::SCANNING_COPY;
 use super::state::ui_state;
 use super::workspace_data::WorkspacePickerSummary;
-use super::workspace_ops::trigger_workspace_import;
+use super::workspace_ops::{opening_workspaces_copy, trigger_workspace_import};
 use super::{
     BG_ELEVATED, BG_SELECTED_TINT, BG_TONAL, BORDER_CARD, BORDER_PRIMARY, BRAND_PRIMARY,
     STATE_RUNNING, STATUS_BLUE, STATUS_POSITIVE, STATUS_WARN, TEXT_BODY, TEXT_INK, TEXT_MUTED,
@@ -349,10 +349,7 @@ pub(super) fn render_primary_footer(
     let running = batch.phase == OnboardingBatchPhase::Running;
     let enabled = count > 0 && !running && !summary.scanning;
     let cta_label = if running {
-        format!(
-            "Importing workspaces ({}/{})…",
-            batch.completed, batch.total
-        )
+        opening_workspaces_copy(batch.completed, batch.total)
     } else if summary.scanning {
         SCANNING_COPY.to_owned()
     } else if count > 0 {
@@ -362,6 +359,7 @@ pub(super) fn render_primary_footer(
     };
     let cta = div()
         .id("workspace-picker-import-cta")
+        .debug_selector(|| "workspace-picker-import-cta".to_owned())
         .flex()
         .flex_row()
         .items_center()

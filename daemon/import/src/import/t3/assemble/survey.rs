@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use super::Source;
+use crate::error::Rejection;
 use crate::import::snapshots::{MAX_IMPORT_THREADS, MigrationThread, MigrationTurn};
 use crate::import::t3::graph::{Forest, ForestCounts, build};
 use crate::import::t3::group::Groups;
@@ -14,6 +15,7 @@ use crate::import::t3::raw::{AgentSource, KeptAgent, RawGroup, RawThread, Relati
 use crate::import::t3::threads::sql::warn_capped;
 use crate::import::t3::threads::{Candidate, Candidates};
 use crate::import::t3::todos::{read_proposed_plan, read_todos};
+use crate::import::t3::turns::{choose_source, refuses_threads};
 use crate::import::umcode::{AgentSlot, LoadedPr, LoadedTodo};
 
 const PLANS: &str = "orchestration_v2_projection_plans";
@@ -41,12 +43,13 @@ pub(super) struct Survey {
 }
 
 /// Takes the candidates in order until the thread limit, and drops those with nothing to import.
-pub(super) fn survey(cx: &Source<'_>, candidates: Candidates) -> Survey {
+pub(super) fn survey(cx: &Source<'_>, candidates: Candidates) -> Result<Survey, Rejection> {
     let found = candidates.threads.len();
     let mut surveyor = Surveyor {
         cx,
         groups: Groups::new(cx.main, cx.schema),
         plans: cx.schema.has_table(PLANS) && cx.schema.has_table(RUNS),
+        check_agents: refuses_threads(cx.schema),
         counts: ForestCounts::default(),
         unplaced: HashMap::new(),
     };
@@ -55,7 +58,7 @@ pub(super) fn survey(cx: &Source<'_>, candidates: Candidates) -> Survey {
     while missions.len() < MAX_IMPORT_THREADS
         && let Some(candidate) = rest.next()
     {
-        let mission = surveyor.read(candidate);
+        let mission = surveyor.read(candidate)?;
         if mission.thread.message_count > 0 || !mission.thread.outline.is_empty() {
             missions.push(mission);
         }
@@ -65,23 +68,25 @@ pub(super) fn survey(cx: &Source<'_>, candidates: Candidates) -> Survey {
     if left > 0 {
         warn_capped("umcode_threads_capped", "threads", found, missions.len());
     }
-    Survey {
+    Ok(Survey {
         missions,
         left: left + candidates.left,
-    }
+    })
 }
 
 struct Surveyor<'c> {
     cx: &'c Source<'c>,
     groups: Groups<'c>,
     plans: bool,
+    /// The load of an agent may be refused, so the preview must find out.
+    check_agents: bool,
     counts: ForestCounts,
     /// Rows a fork leaves to the tree of its group root, by that root.
     unplaced: HashMap<String, u32>,
 }
 
 impl Surveyor<'_> {
-    fn read(&mut self, candidate: Candidate) -> Mission {
+    fn read(&mut self, candidate: Candidate) -> Result<Mission, Rejection> {
         let Candidate {
             mut thread,
             group_root,
@@ -102,6 +107,11 @@ impl Surveyor<'_> {
             thread.outline.side_chats = side_chats(&top, &group_root, &group);
         }
         thread.outline.agents.found = forest.found();
+        if self.check_agents {
+            for (_, agent) in agent_threads(&group, &forest.agents) {
+                choose_source(self.cx.main, self.cx.schema, &agent.id, 0)?;
+            }
+        }
 
         let mut mission = Mission {
             thread,
@@ -118,7 +128,7 @@ impl Surveyor<'_> {
             self.read_todos(&mut mission);
         }
         self.read_prs(&mut mission, v2);
-        mission
+        Ok(mission)
     }
 
     fn read_plan(&self, mission: &mut Mission) {

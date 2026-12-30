@@ -12,6 +12,57 @@ use akort_host_fs::worktree::{
 use super::{ReceiptOutcome, WorkspaceImportOp, classify_receipt};
 use crate::v1;
 
+/// How far an op got, whether or not it failed; a retry goes on from here.
+#[derive(Debug, Clone, Default)]
+pub(super) struct ImportProgress {
+    /// Manifests that may have moved.
+    pub(super) touched: Vec<v1::Ref>,
+    /// The op's own manifest as this import's stage left it, so a retry never commits another one's selection.
+    pub(super) own_stage: Option<v1::Ref>,
+    /// What a restage staged in place of its old manifest.
+    pub(super) replacement: Option<Replacement>,
+    /// The manifest whose commit the host completed.
+    pub(super) committed: Option<String>,
+    /// For an import of everything: the source paths that were not skipped at preview, which no later listing tells.
+    pub(super) everything: Option<BTreeSet<String>>,
+}
+
+/// True when a committed manifest's item is in Akort. The host deselects duplicates itself, so a verified copy counts anyway.
+pub(super) fn is_imported(item: &v1::ImportItem) -> bool {
+    let disposition = item
+        .disposition
+        .and_then(|raw| v1::ImportItemDisposition::try_from(raw).ok());
+    match disposition {
+        Some(v1::ImportItemDisposition::Imported | v1::ImportItemDisposition::Duplicate) => {
+            item.selected != Some(false)
+        }
+        Some(v1::ImportItemDisposition::Skipped) => item.verified_existing_copy == Some(true),
+        _ => false,
+    }
+}
+
+/// All items of a committed manifest; a part of them proves nothing.
+pub(super) async fn committed_items(
+    store: &AkortStore,
+    manifest_ref: v1::Ref,
+) -> Result<Vec<v1::ImportItem>, String> {
+    let listed = store
+        .import_items(manifest_ref)
+        .await
+        .map_err(|error| format!("the imported items could not be read: {error}"))?;
+    match listed.complete {
+        true => Ok(listed.rows),
+        false => Err("the list of imported items ended early".to_owned()),
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct Replacement {
+    pub(super) staged: v1::Ref,
+    /// Source paths its commit has to hold before the old manifest is cancelled.
+    confirm_paths: BTreeSet<String>,
+}
+
 pub(super) fn require_completed_receipt(label: &str, receipt: &v1::Receipt) -> Result<(), String> {
     match classify_receipt(label, receipt) {
         ReceiptOutcome::Completed => Ok(()),
@@ -227,11 +278,96 @@ fn reconcile_project_source_paths<'a>(
     }
 }
 
+async fn stage_selected(
+    store: &AkortStore,
+    label: &str,
+    manifest_ref: v1::Ref,
+    policy: v1::DuplicatePolicy,
+    selected_item_ids: Vec<String>,
+    progress: &mut ImportProgress,
+) -> Result<v1::Ref, String> {
+    let staged = store
+        .stage_import_selected(manifest_ref.clone(), policy, selected_item_ids)
+        .await
+        .map_err(|e| format!("{label}: {e}"))?;
+    require_completed_receipt(label, &staged)?;
+    let staged_ref = manifest_ref_from_receipt(label, "stage", &staged, Some(&manifest_ref))?;
+    progress.touched.push(staged_ref.clone());
+    progress.own_stage = Some(staged_ref.clone());
+    Ok(staged_ref)
+}
+
+async fn commit_staged(
+    store: &AkortStore,
+    label: &str,
+    staged_ref: v1::Ref,
+    progress: &mut ImportProgress,
+) -> Result<(), String> {
+    let committed = store
+        .commit_import(staged_ref.clone())
+        .await
+        .map_err(|e| format!("{label}: {e}"))?;
+    require_completed_receipt(label, &committed)?;
+    progress.committed = Some(staged_ref.id.clone());
+    let committed_ref = manifest_ref_from_receipt(label, "commit", &committed, Some(&staged_ref))?;
+    progress.touched.push(committed_ref);
+    Ok(())
+}
+
+/// Commits the replacement unless that is done, checks it and cancels `old`, unless that one is gone.
+pub(super) async fn finish_restage(
+    store: &AkortStore,
+    label: &str,
+    old: Option<v1::Ref>,
+    progress: &mut ImportProgress,
+) -> Result<(), String> {
+    let Some(Replacement {
+        staged,
+        confirm_paths,
+    }) = progress.replacement.clone()
+    else {
+        return Err(format!(
+            "{label}: nothing was staged in place of the import"
+        ));
+    };
+    if progress.committed.as_ref() != Some(&staged.id)
+        && let Err(reason) = commit_staged(store, label, staged.clone(), progress).await
+    {
+        if progress.committed.as_ref() != Some(&staged.id) {
+            cancel_temp_import(store, label, staged, &mut progress.touched).await;
+        }
+        return Err(reason);
+    }
+    let items = committed_items(store, staged)
+        .await
+        .map_err(|error| format!("{label}: {error}; original staged import was preserved"))?;
+    let confirmed = items.iter().filter(|item| is_imported(item));
+    let confirmed: BTreeSet<&str> = confirmed.map(|item| item.source_path.as_str()).collect();
+    let is_missing = |path: &&String| !confirmed.contains(path.as_str());
+    let unconfirmed = confirm_paths.iter().filter(is_missing).count();
+    if unconfirmed > 0 {
+        return Err(format!(
+            "{label}: committed replacement skipped or omitted {unconfirmed} selected item(s); original staged import was preserved"
+        ));
+    }
+    let Some(old) = old else {
+        return Ok(());
+    };
+    let cancelled = store
+        .cancel_import(old.clone())
+        .await
+        .map_err(|e| format!("{label}: {e}"))?;
+    require_completed_receipt(label, &cancelled)?;
+    let cancelled_ref = manifest_ref_from_receipt(label, "cancel", &cancelled, Some(&old))?;
+    progress.touched.push(cancelled_ref);
+    Ok(())
+}
+
 pub(super) async fn execute_workspace_import_op(
     store: &AkortStore,
     env_id: &str,
     op: WorkspaceImportOp,
-    touched: &mut Vec<v1::Ref>,
+    progress: &mut ImportProgress,
 ) -> Result<(), String> {
     match op {
         WorkspaceImportOp::StageAndCommit {
@@ -240,44 +376,21 @@ pub(super) async fn execute_workspace_import_op(
             selected_item_ids,
             policy,
         } => {
-            let staged = store
-                .stage_import_selected(manifest_ref.clone(), policy, selected_item_ids)
-                .await
-                .map_err(|e| format!("{label}: {e}"))?;
-            require_completed_receipt(&label, &staged)?;
-            let staged_ref =
-                manifest_ref_from_receipt(&label, "stage", &staged, Some(&manifest_ref))?;
-            touched.push(staged_ref.clone());
-            let committed = store
-                .commit_import(staged_ref.clone())
-                .await
-                .map_err(|e| format!("{label}: {e}"))?;
-            require_completed_receipt(&label, &committed)?;
-            touched.push(manifest_ref_from_receipt(
+            let staged_ref = stage_selected(
+                store,
                 &label,
-                "commit",
-                &committed,
-                Some(&staged_ref),
-            )?);
-            Ok(())
+                manifest_ref,
+                policy,
+                selected_item_ids,
+                progress,
+            )
+            .await?;
+            commit_staged(store, &label, staged_ref, progress).await
         }
         WorkspaceImportOp::CommitStaged {
             label,
             manifest_ref,
-        } => {
-            let committed = store
-                .commit_import(manifest_ref.clone())
-                .await
-                .map_err(|e| format!("{label}: {e}"))?;
-            require_completed_receipt(&label, &committed)?;
-            touched.push(manifest_ref_from_receipt(
-                &label,
-                "commit",
-                &committed,
-                Some(&manifest_ref),
-            )?);
-            Ok(())
-        }
+        } => commit_staged(store, &label, manifest_ref, progress).await,
         WorkspaceImportOp::RestageAndCommit {
             label,
             manifest_ref,
@@ -300,11 +413,12 @@ pub(super) async fn execute_workspace_import_op(
                 .map_err(|e| format!("{label}: {e}"))?;
             require_completed_receipt(&label, &previewed)?;
             let new_manifest_ref = manifest_ref_from_receipt(&label, "preview", &previewed, None)?;
-            touched.push(new_manifest_ref.clone());
+            progress.touched.push(new_manifest_ref.clone());
             let listed = match store.import_items(new_manifest_ref.clone()).await {
                 Ok(listed) => listed,
                 Err(e) => {
-                    cancel_temp_import(store, &label, new_manifest_ref, touched).await;
+                    cancel_temp_import(store, &label, new_manifest_ref, &mut progress.touched)
+                        .await;
                     return Err(format!("{label}: {e}"));
                 }
             };
@@ -357,7 +471,7 @@ pub(super) async fn execute_workspace_import_op(
             }
             if matched_paths.len() < expected_paths.len() {
                 let missing = expected_paths.len() - matched_paths.len();
-                cancel_temp_import(store, &label, new_manifest_ref, touched).await;
+                cancel_temp_import(store, &label, new_manifest_ref, &mut progress.touched).await;
                 return Err(format!(
                     "{label}: Refreshed source is missing {missing} selected item(s); original staged import was preserved"
                 ));
@@ -369,94 +483,38 @@ pub(super) async fn execute_workspace_import_op(
                 Ok(receipt) => match require_completed_receipt(&label, &receipt) {
                     Ok(()) => receipt,
                     Err(err) => {
-                        cancel_temp_import(store, &label, new_manifest_ref, touched).await;
+                        cancel_temp_import(store, &label, new_manifest_ref, &mut progress.touched)
+                            .await;
                         return Err(err);
                     }
                 },
                 Err(e) => {
-                    cancel_temp_import(store, &label, new_manifest_ref, touched).await;
+                    cancel_temp_import(store, &label, new_manifest_ref, &mut progress.touched)
+                        .await;
                     return Err(format!("{label}: {e}"));
                 }
             };
             let staged_ref =
                 manifest_ref_from_receipt(&label, "stage", &staged, Some(&new_manifest_ref))?;
-            touched.push(staged_ref.clone());
-            let committed = match store.commit_import(staged_ref.clone()).await {
-                Ok(receipt) => match require_completed_receipt(&label, &receipt) {
-                    Ok(()) => receipt,
-                    Err(err) => {
-                        cancel_temp_import(store, &label, staged_ref, touched).await;
-                        return Err(err);
-                    }
-                },
-                Err(e) => {
-                    cancel_temp_import(store, &label, staged_ref, touched).await;
-                    return Err(format!("{label}: {e}"));
-                }
-            };
-            let committed_ref =
-                manifest_ref_from_receipt(&label, "commit", &committed, Some(&staged_ref))?;
-            touched.push(committed_ref.clone());
-            let committed_items = store
-                .import_items(committed_ref.clone())
-                .await
-                .map_err(|e| {
-                    format!(
-                        "{label}: failed to verify committed items ({e}); original staged import was preserved"
-                    )
-                })?;
-            if !committed_items.complete {
-                return Err(format!(
-                    "{label}: committed item list was truncated; original staged import was preserved"
-                ));
-            }
-            let confirmed_paths: std::collections::BTreeSet<&str> = committed_items
-                .rows
-                .iter()
-                .filter(|item| {
-                    item.selected != Some(false)
-                        && match item
-                            .disposition
-                            .and_then(|raw| v1::ImportItemDisposition::try_from(raw).ok())
-                        {
-                            Some(
-                                v1::ImportItemDisposition::Imported
-                                | v1::ImportItemDisposition::Duplicate,
-                            ) => true,
-                            Some(v1::ImportItemDisposition::Skipped) => {
-                                item.verified_existing_copy == Some(true)
-                            }
-                            _ => false,
-                        }
-                })
-                .map(|item| item.source_path.as_str())
-                .collect();
-            let unconfirmed = confirm_paths
-                .iter()
-                .filter(|p| !confirmed_paths.contains(*p))
-                .count();
-            if unconfirmed > 0 {
-                return Err(format!(
-                    "{label}: committed replacement skipped or omitted {unconfirmed} selected item(s); original staged import was preserved"
-                ));
-            }
-            let cancelled = store
-                .cancel_import(manifest_ref.clone())
-                .await
-                .map_err(|e| format!("{label}: {e}"))?;
-            require_completed_receipt(&label, &cancelled)?;
-            touched.push(manifest_ref_from_receipt(
-                &label,
-                "cancel",
-                &cancelled,
-                Some(&manifest_ref),
-            )?);
-            Ok(())
+            progress.touched.push(staged_ref.clone());
+            progress.replacement = Some(Replacement {
+                staged: staged_ref,
+                confirm_paths: confirm_paths.into_iter().map(str::to_owned).collect(),
+            });
+            finish_restage(store, &label, Some(manifest_ref), progress).await
         }
         WorkspaceImportOp::ImportLocalRepo {
             label,
             canonical_path,
+            has_history: _,
         } => {
+            match std::fs::metadata(&canonical_path) {
+                Ok(meta) if meta.is_dir() => {}
+                Ok(_) => return Err(format!("{label}: {canonical_path} is not a folder")),
+                Err(error) => {
+                    return Err(format!("{label}: {canonical_path} cannot be read: {error}"));
+                }
+            }
             let source_kind = if std::path::Path::new(&canonical_path).join(".git").exists() {
                 "repo"
             } else {
@@ -474,7 +532,7 @@ pub(super) async fn execute_workspace_import_op(
                 .map_err(|e| format!("{label}: {e}"))?;
             require_completed_receipt(&label, &previewed)?;
             let manifest_ref = manifest_ref_from_receipt(&label, "preview", &previewed, None)?;
-            touched.push(manifest_ref.clone());
+            progress.touched.push(manifest_ref.clone());
             let staged = store
                 .stage_import(manifest_ref.clone(), v1::DuplicatePolicy::Skip)
                 .await
@@ -482,13 +540,13 @@ pub(super) async fn execute_workspace_import_op(
             require_completed_receipt(&label, &staged)?;
             let staged_ref =
                 manifest_ref_from_receipt(&label, "stage", &staged, Some(&manifest_ref))?;
-            touched.push(staged_ref.clone());
+            progress.touched.push(staged_ref.clone());
             let committed = store
                 .commit_import(staged_ref.clone())
                 .await
                 .map_err(|e| format!("{label}: {e}"))?;
             require_completed_receipt(&label, &committed)?;
-            touched.push(manifest_ref_from_receipt(
+            progress.touched.push(manifest_ref_from_receipt(
                 &label,
                 "commit",
                 &committed,
@@ -505,7 +563,7 @@ pub(super) async fn execute_workspace_import_op(
                 .await
                 .map_err(|e| format!("{label}: {e}"))?;
             require_completed_receipt(&label, &cancelled)?;
-            touched.push(manifest_ref_from_receipt(
+            progress.touched.push(manifest_ref_from_receipt(
                 &label,
                 "cancel",
                 &cancelled,
