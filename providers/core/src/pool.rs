@@ -221,8 +221,6 @@ pub struct ProbeTarget {
 pub enum ReattachRefused {
     #[error("adapter has no reconnectable control channel")]
     NotReconnectable,
-    #[error("{0}: reattach is not wired yet")]
-    NotWired(&'static str),
     #[error("live session does not match the resume attempt")]
     Mismatch,
     /// The host durably recorded the unbind of this exact binding; host listings never prove it.

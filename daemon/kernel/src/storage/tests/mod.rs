@@ -35,6 +35,7 @@ mod refusals;
 mod repo_roots;
 mod rowids;
 mod savepoints;
+mod snapshot_keys;
 mod transcript_rows;
 mod update_resume;
 mod wal;

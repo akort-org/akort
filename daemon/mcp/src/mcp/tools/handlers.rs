@@ -373,7 +373,7 @@ async fn dispatch_plan_manage(
         "compact_plan" => {
             dispatch_plan_compact(daemon, actor, &without(args, &["action"]), request_id).await
         }
-        "adopt" => super::adopt::dispatch_adopt(daemon, actor, args, request_id).await,
+        "adopt" => super::adopt::dispatch_adopt(daemon, actor, args).await,
         "commit_dag" => {
             super::commit_dag::dispatch_commit_dag(daemon, actor, args, request_id).await
         }
@@ -1325,7 +1325,7 @@ pub(super) async fn dispatch_lane_verify(
                             .get::<v1::PlanNode>(node_id)
                             .and_then(|node| node.reviewed_sha.as_deref())
                             .filter(|s| valid_sha(s));
-                        // `plan_verify_lane` refuses an unknown PR itself.
+                        // `plan_verify_lane` refuses a corrupt PR order itself.
                         let bound = plan_engine::review_gates::bound_pr(state, node_id);
                         let pr_head = bound
                             .unwrap_or_default()

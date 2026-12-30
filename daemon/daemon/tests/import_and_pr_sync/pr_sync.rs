@@ -215,7 +215,10 @@ async fn stage_landing(daemon: &AkortDaemon) {
 async fn vault_with_token() -> Arc<MemoryVault> {
     let vault = Arc::new(MemoryVault::new());
     vault
-        .put(&pr_sync::token_key("github"), TOKEN.as_bytes())
+        .put(
+            &pr_sync::token_key("github"),
+            pr_sync::vault_record("env:GH_TOKEN", TOKEN).as_bytes(),
+        )
         .await
         .unwrap();
     vault
@@ -1916,26 +1919,6 @@ fn revision_of(check: &v1::PrCheck) -> u64 {
     check.r#ref.as_ref().map_or(0, |r| r.revision)
 }
 
-fn seed_legacy(
-    tx: &mut Tx,
-    pr_id: &str,
-    name: &str,
-    status: CheckStatus,
-    revision: u64,
-    log: Option<&str>,
-) {
-    let key = pr_sync::legacy_check_id(pr_id, name);
-    tx.put(v1::PrCheck {
-        r#ref: Some(tx.make_ref("pr_checks", &key, revision)),
-        pr_id: pr_id.to_owned(),
-        name: name.to_owned(),
-        status: Some(status as i32),
-        head_sha: HEAD_248.to_owned(),
-        log_ref: log.map(|log| tx.make_ref("logs", log, 1)),
-        ..Default::default()
-    });
-}
-
 fn assert_single(
     daemon: &AkortDaemon,
     pr_id: &str,
@@ -1959,20 +1942,15 @@ fn assert_single(
 }
 
 #[test]
-fn pr_sync_check_ids_are_injective_where_legacy_ids_collide() {
-    assert_eq!(
-        pr_sync::legacy_check_id(PR_A, "b-ci"),
-        pr_sync::legacy_check_id(PR_AB, "ci")
-    );
+fn pr_sync_check_ids_are_injective() {
     assert_ne!(
         pr_sync::check_id(PR_A, "b-ci"),
         pr_sync::check_id(PR_AB, "ci")
     );
-    assert!(!pr_sync::check_id(PR_A, "b-ci").starts_with("check-"));
 }
 
 #[tokio::test]
-async fn pr_sync_observe_check_keeps_legacy_colliding_checks_apart() {
+async fn pr_sync_observe_check_keeps_ambiguously_named_checks_apart() {
     let (_dir, _clock, daemon) = open("pr-sync-f330-observe-collision").await;
     add_pr(&daemon, PR_A, 901).await;
     add_pr(&daemon, PR_AB, 902).await;
@@ -1989,7 +1967,7 @@ async fn pr_sync_observe_check_keeps_legacy_colliding_checks_apart() {
 }
 
 #[tokio::test]
-async fn pr_sync_run_once_keeps_legacy_colliding_checks_apart() {
+async fn pr_sync_run_once_keeps_ambiguously_named_checks_apart() {
     let (_dir, _clock, daemon) = open("pr-sync-f330-poll-collision").await;
     add_pr(&daemon, PR_A, 901).await;
     add_pr(&daemon, PR_AB, 902).await;
@@ -2040,143 +2018,6 @@ async fn pr_sync_observe_check_never_overwrites_a_foreign_row_at_its_canonical_k
     assert_eq!(row.pr_id, PR_193);
     assert_eq!(row.status, Some(CheckStatus::Failure as i32));
     assert_eq!(revision_of(&row), 1);
-}
-
-/// Drops the fixture's own `(PR_248, build)` row and seeds the pre-F330 legacy row in its place.
-async fn legacy_build(daemon: &AkortDaemon, status: CheckStatus) {
-    edit(daemon, move |tx| {
-        let keys: Vec<String> = tx
-            .rows::<v1::PrCheck>()
-            .iter()
-            .filter(|(_, c)| c.pr_id == PR_248 && c.name == "build")
-            .map(|(k, _)| k.clone())
-            .collect();
-        for key in keys {
-            tx.remove::<v1::PrCheck>(&key);
-        }
-        seed_legacy(tx, PR_248, "build", status, 4, Some("logs/build-1"));
-    })
-    .await;
-}
-
-#[tokio::test]
-async fn pr_sync_observe_check_rekeys_a_legacy_row_in_one_transaction() {
-    let (_dir, _clock, daemon) = open("pr-sync-f330-rekey-observe").await;
-    legacy_build(&daemon, CheckStatus::Running).await;
-    let legacy = pr_sync::legacy_check_id(PR_248, "build");
-    let log_ref = stored(&daemon, &legacy).unwrap().log_ref;
-    assert!(log_ref.is_some());
-
-    daemon
-        .observe_check(PR_248, "build", HEAD_248, CheckStatus::Failure)
-        .await
-        .unwrap();
-    assert!(stored(&daemon, &legacy).is_none(), "the legacy key is gone");
-    let row = assert_single(&daemon, PR_248, "build", CheckStatus::Failure);
-    assert_eq!(row.log_ref, log_ref, "the legacy log survives the re-key");
-    assert_eq!(revision_of(&row), 5, "the legacy revision is the base");
-    assert_eq!(
-        row.r#ref.as_ref().map(|r| r.id.as_str()),
-        Some(pr_sync::check_id(PR_248, "build").as_str())
-    );
-}
-
-#[tokio::test]
-async fn pr_sync_an_unchanged_poll_rekeys_a_legacy_row_once() {
-    let (_dir, _clock, daemon) = open("pr-sync-f330-rekey-poll").await;
-    watch(&daemon, PR_248).await;
-    legacy_build(&daemon, CheckStatus::Success).await;
-    let legacy = pr_sync::legacy_check_id(PR_248, "build");
-    let log_ref = stored(&daemon, &legacy).unwrap().log_ref;
-    let forge = Arc::new(FakeForge::default());
-    forge.answer(
-        248,
-        Ok(open_at(
-            HEAD_248,
-            vec![check("build", CheckStatus::Success)],
-        )),
-    );
-    let sync = PrSync::new(forge.clone(), vault_with_token().await);
-
-    sync.run_once(&daemon).await.unwrap();
-    assert!(stored(&daemon, &legacy).is_none(), "the legacy key is gone");
-    let row = assert_single(&daemon, PR_248, "build", CheckStatus::Success);
-    assert_eq!(row.log_ref, log_ref);
-    assert_eq!(revision_of(&row), 5);
-
-    sync.run_once(&daemon).await.unwrap();
-    let again = assert_single(&daemon, PR_248, "build", CheckStatus::Success);
-    assert_eq!(revision_of(&again), 5, "an identical poll is a no-op");
-}
-
-#[tokio::test]
-async fn pr_sync_a_legacy_duplicate_of_a_canonical_row_is_folded_in() {
-    let (_dir, _clock, daemon) = open("pr-sync-f330-rekey-duplicate").await;
-    edit(&daemon, |tx| {
-        let canonical = pr_sync::check_id(PR_248, "lint");
-        seed_check(
-            tx,
-            &canonical,
-            PR_248,
-            "lint",
-            HEAD_248,
-            CheckStatus::Running,
-        );
-        seed_legacy(
-            tx,
-            PR_248,
-            "lint",
-            CheckStatus::Pending,
-            7,
-            Some("logs/lint-1"),
-        );
-    })
-    .await;
-    let log_ref = stored(&daemon, &pr_sync::legacy_check_id(PR_248, "lint"))
-        .unwrap()
-        .log_ref;
-
-    daemon
-        .observe_check(PR_248, "lint", HEAD_248, CheckStatus::Success)
-        .await
-        .unwrap();
-    let row = assert_single(&daemon, PR_248, "lint", CheckStatus::Success);
-    assert_eq!(
-        row.log_ref, log_ref,
-        "the canonical row adopts the legacy log"
-    );
-    assert_eq!(revision_of(&row), 8, "the newer revision is the base");
-}
-
-#[tokio::test]
-async fn pr_sync_a_rekey_never_touches_another_checks_legacy_row() {
-    let (_dir, _clock, daemon) = open("pr-sync-f330-rekey-collision").await;
-    add_pr(&daemon, PR_A, 901).await;
-    add_pr(&daemon, PR_AB, 902).await;
-    edit(&daemon, |tx| {
-        seed_legacy(tx, PR_A, "b-ci", CheckStatus::Failure, 2, None);
-    })
-    .await;
-    let legacy = pr_sync::legacy_check_id(PR_A, "b-ci");
-
-    daemon
-        .observe_check(PR_AB, "ci", HEAD_248, CheckStatus::Success)
-        .await
-        .unwrap();
-    assert_single(&daemon, PR_AB, "ci", CheckStatus::Success);
-    let untouched = stored(&daemon, &legacy).expect("pr-a's legacy row is kept");
-    assert_eq!(untouched.pr_id, PR_A);
-    assert_eq!(untouched.status, Some(CheckStatus::Failure as i32));
-    assert_eq!(revision_of(&untouched), 2);
-
-    daemon
-        .observe_check(PR_A, "b-ci", HEAD_248, CheckStatus::Running)
-        .await
-        .unwrap();
-    assert!(stored(&daemon, &legacy).is_none(), "its owner re-keys it");
-    let row = assert_single(&daemon, PR_A, "b-ci", CheckStatus::Running);
-    assert_eq!(revision_of(&row), 3);
-    assert_single(&daemon, PR_AB, "ci", CheckStatus::Success);
 }
 
 #[cfg(unix)]
@@ -2491,30 +2332,18 @@ async fn pr_sync_credential_status_tracks_the_vault() {
         pr_sync::github::credential_status(&daemon).await,
         ForgeCredentialStatus::NotProvisioned
     );
-    vault
-        .put(&pr_sync::token_key("github"), TOKEN.as_bytes())
-        .await
-        .unwrap();
-    let status = pr_sync::github::credential_status(&daemon).await;
-    assert_eq!(
-        status,
-        ForgeCredentialStatus::Provisioned {
-            forge: "github".to_owned(),
-            source: ForgeCredentialSource::Vault,
-        }
-    );
-    assert_eq!(status.source_ref(), None);
-
-    for corrupt in [&b""[..], b"has space", b"\xff\xfe"] {
+    for corrupt in [&b""[..], b"has space", b"\xff\xfe", TOKEN.as_bytes()] {
         vault
             .put(&pr_sync::token_key("github"), corrupt)
             .await
             .unwrap();
-        assert_eq!(
-            pr_sync::github::credential_status(&daemon).await,
-            ForgeCredentialStatus::NotProvisioned,
-            "{corrupt:?}"
-        );
+        let status = pr_sync::github::credential_status(&daemon).await;
+        let ForgeCredentialStatus::VaultError(message) = &status else {
+            panic!("{corrupt:?} must be unusable, got {status:?}");
+        };
+        assert!(!message.contains(TOKEN), "{message}");
+        assert!(!status.is_provisioned());
+        assert_eq!(status.source_ref(), None);
     }
     let host = pr_sync::host_vault(&daemon).expect("host vault");
     add_pr(&daemon, "pr-f264", 264).await;
@@ -2530,19 +2359,15 @@ async fn pr_sync_credential_status_tracks_the_vault() {
 }
 
 #[tokio::test]
-async fn pr_sync_rekeying_an_unchanged_terminal_check_keeps_its_completion_time() {
+async fn pr_sync_an_unchanged_terminal_check_keeps_its_completion_time() {
     let (_dir, clock, daemon) = open("pr-sync-f418-completed-at").await;
     watch(&daemon, PR_248).await;
-    legacy_build(&daemon, CheckStatus::Success).await;
-    let legacy = pr_sync::legacy_check_id(PR_248, "build");
-    let completed = Some(akort_daemon::clock::ts(clock.now()));
-    let (key, stamp) = (legacy.clone(), completed);
-    edit(&daemon, move |tx| {
-        let mut row = tx.get::<v1::PrCheck>(&key).cloned().unwrap();
-        row.completed_at = stamp;
-        tx.put(row);
-    })
-    .await;
+    daemon
+        .observe_check(PR_248, "build", HEAD_248, CheckStatus::Success)
+        .await
+        .unwrap();
+    let completed = assert_single(&daemon, PR_248, "build", CheckStatus::Success).completed_at;
+    assert!(completed.is_some());
     clock.advance(Duration::minutes(10));
     let forge = Arc::new(FakeForge::default());
     forge.answer(
@@ -2554,7 +2379,10 @@ async fn pr_sync_rekeying_an_unchanged_terminal_check_keeps_its_completion_time(
     );
     let sync = PrSync::new(forge.clone(), vault_with_token().await);
     sync.run_once(&daemon).await.unwrap();
-    assert!(stored(&daemon, &legacy).is_none(), "re-keyed");
+    daemon
+        .observe_check(PR_248, "build", HEAD_248, CheckStatus::Success)
+        .await
+        .unwrap();
     let row = assert_single(&daemon, PR_248, "build", CheckStatus::Success);
     assert_eq!(
         row.completed_at, completed,

@@ -83,31 +83,22 @@ impl HomePin {
     }
 }
 
-/// The live home must still be the pinned one; a legacy unpinned Local row records its first pin, all three columns at once.
-pub(super) fn reconcile_pin(
+/// The live home must still be the one its row pinned; a Local row without a pin is refused.
+pub(super) fn verify_pin(
     sql: &Connection,
     account_id: &str,
     home: &Path,
     live: &HomePin,
 ) -> Result<(), AccountError> {
-    let replaced = || AccountError::HomeContainment {
-        home: home.to_path_buf(),
-        reason: "was replaced after it was created",
+    let reason = match HomePin::load(sql, account_id)? {
+        Some(pinned) if pinned.matches_live(live, account_id) => return Ok(()),
+        Some(_) => "was replaced after it was created",
+        None => "has no recorded home pin",
     };
-    let same = |pinned: HomePin| pinned.matches_live(live, account_id);
-    if let Some(pinned) = HomePin::load(sql, account_id)? {
-        return same(pinned).then_some(()).ok_or_else(replaced);
-    }
-    let updated = sql.execute(
-        "UPDATE account_sources SET home_dev = ?2, home_ino = ?3, home_chain_pins = ?4
-         WHERE account_id = ?1 AND source_kind = 'local' AND home_dev IS NULL",
-        params![account_id, live.dev, live.ino, live.chain_json()],
-    )?;
-    // Zero rows: another writer pinned it first, so its pin must be this one.
-    if updated == 0 && !HomePin::load(sql, account_id)?.is_some_and(same) {
-        return Err(replaced());
-    }
-    Ok(())
+    Err(AccountError::HomeContainment {
+        home: home.to_path_buf(),
+        reason,
+    })
 }
 
 #[cfg(all(test, unix))]
@@ -149,11 +140,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reconcile_pin_accepts_only_a_uniform_renumbering() {
+    async fn verify_pin_accepts_only_a_uniform_renumbering() {
         let (_dir, _pool, sql) = registered().await;
-        let reconcile = |pinned: &[(i64, i64)], live: &[(i64, i64)]| {
+        let verify = |pinned: &[(i64, i64)], live: &[(i64, i64)]| {
             store(&sql, &pin(pinned));
-            reconcile_pin(&sql, "a1", Path::new("/home/a1"), &pin(live))
+            verify_pin(&sql, "a1", Path::new("/home/a1"), &pin(live))
         };
         let with_dev = |devs: [i64; 4]| {
             let mut chain = LIVE;
@@ -163,10 +154,10 @@ mod tests {
             chain
         };
         let booted = with_dev([61; 4]);
-        reconcile(&LIVE, &LIVE).unwrap();
-        reconcile(&booted, &LIVE).unwrap();
+        verify(&LIVE, &LIVE).unwrap();
+        verify(&booted, &LIVE).unwrap();
         assert!(
-            reconcile(&with_dev([61, 61, 70, 70]), &with_dev([59, 59, 61, 61])).is_err(),
+            verify(&with_dev([61, 61, 70, 70]), &with_dev([59, 59, 61, 61])).is_err(),
             "cross-mount child chain is refused across a device shift"
         );
 
@@ -176,22 +167,22 @@ mod tests {
             ("child mount along with a reboot", [59, 59, 59, 58]),
             ("state dir alone", [59, 61, 61, 61]),
         ] {
-            let refused = reconcile(&booted, &with_dev(devs));
+            let refused = verify(&booted, &with_dev(devs));
             assert!(
                 matches!(refused, Err(AccountError::HomeContainment { .. })),
                 "{case}"
             );
         }
         let split = with_dev([61, 61, 61, 70]);
-        assert!(reconcile(&split, &LIVE).is_err(), "a mount went away");
+        assert!(verify(&split, &LIVE).is_err(), "a mount went away");
         for level in 0..LIVE.len() {
             for mut live in [LIVE, booted] {
                 live[level].1 += 1;
-                assert!(reconcile(&booted, &live).is_err(), "inode {level}");
+                assert!(verify(&booted, &live).is_err(), "inode {level}");
             }
         }
-        assert!(reconcile(&booted, &LIVE[1..]).is_err(), "a shorter chain");
-        assert!(reconcile(&booted[1..], &LIVE).is_err(), "a longer chain");
+        assert!(verify(&booted, &LIVE[1..]).is_err(), "a shorter chain");
+        assert!(verify(&booted[1..], &LIVE).is_err(), "a longer chain");
     }
 
     #[test]
@@ -215,7 +206,6 @@ mod tests {
             let row = load(&sql, "a1").unwrap();
             [
                 pool.verify_local_home(&sql, "a1").is_ok(),
-                pool.verify_pinned_local_home(&sql, &row).is_ok(),
                 verify_fresh_launch(&sql, &state, &row).is_ok(),
                 resolve_and_verify_launch_home(&state, "claude", "a1", None, &[&user]).is_ok(),
             ]
@@ -226,19 +216,19 @@ mod tests {
         let renumbered = pin(&renumbered);
         store(&sql, &renumbered);
         let generation = get(&sql, "a1").unwrap().unwrap().generation;
-        assert_eq!(checks(), [true; 4]);
+        assert_eq!(checks(), [true; 3]);
         assert_eq!(HomePin::load(&sql, "a1").unwrap(), Some(renumbered.clone()));
         assert_eq!(get(&sql, "a1").unwrap().unwrap().generation, generation);
 
         let mut child = live.chain.clone();
         child[3].0 ^= 1;
         store(&sql, &pin(&child));
-        assert_eq!(checks(), [false; 4], "only the home changed filesystem");
+        assert_eq!(checks(), [false; 3], "only the home changed filesystem");
 
         store(&sql, &renumbered);
         std::fs::rename(&home, home.with_file_name("moved")).unwrap();
         let fresh = dir.pool(Arc::new(Shown::default()));
         fresh.prepare_local_home("claude", "a1").unwrap();
-        assert_eq!(checks(), [false; 4], "another inode");
+        assert_eq!(checks(), [false; 3], "another inode");
     }
 }

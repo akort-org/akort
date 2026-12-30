@@ -521,8 +521,8 @@ impl Rig {
         .unwrap();
     }
 
-    /// A pending Send, as `SendRequest` writes one; `origin` stamps the turn fence it was created for.
-    async fn enqueue_send(&self, command_id: &str, origin: Option<(u64, u64)>) -> String {
+    /// A pending Send, as `SendRequest` writes one, stamped with the agent's live turn fence.
+    async fn enqueue_send(&self, command_id: &str) -> String {
         let payload = AgentOutboxPayload::Send {
             agent_id: AGENT.into(),
             thread_id: THREAD.into(),
@@ -537,12 +537,10 @@ impl Rig {
             revision: 0,
         };
         let mut value = serde_json::to_value(&payload).unwrap();
-        if let Some((turn_gen, pin_gen)) = origin {
-            value["origin"] = serde_json::json!({ "turn_gen": turn_gen, "pin_gen": pin_gen });
-        }
         let key = send_intent_key(AGENT, "", "", command_id);
         let intent_key = key.clone();
         store::write(&self.daemon, move |tx| {
+            value["origin"] = serde_json::to_value(store::turn_fence(tx, AGENT)).unwrap();
             tx.enqueue(
                 intent_key,
                 OUTBOX_KIND_SEND,
@@ -1414,12 +1412,7 @@ async fn send_records_accepted_attempt(label: &str, stale: bool) {
     rig.adapter
         .fake
         .script_turn_identity(Some("pt-send".into()));
-    let fence = store::write(&rig.daemon, |tx| Ok(store::turn_fence(tx, AGENT)))
-        .await
-        .unwrap();
-    let intent_key = rig
-        .enqueue_send("cmd-send", Some((fence.turn_gen, fence.pin_gen)))
-        .await;
+    let intent_key = rig.enqueue_send("cmd-send").await;
 
     let report = match stale {
         true => rig
@@ -1511,12 +1504,7 @@ async fn owner_restart_between_handoff_and_ack_keeps_the_send_accepted() {
         ),
         restarted: Mutex::new(false),
     };
-    let fence = store::write(&rig.daemon, |tx| Ok(store::turn_fence(tx, AGENT)))
-        .await
-        .unwrap();
-    let intent_key = rig
-        .enqueue_send("cmd-late", Some((fence.turn_gen, fence.pin_gen)))
-        .await;
+    let intent_key = rig.enqueue_send("cmd-late").await;
 
     rig.daemon
         .drain_agent_outbox(&runner)
@@ -1642,7 +1630,7 @@ async fn cleared_attempt_wakes_queued_send_before_backoff() {
         )
         .expect("worker");
     rig.daemon.outbox_worker_parked().await;
-    rig.enqueue_send("cmd-queued", None).await;
+    rig.enqueue_send("cmd-queued").await;
     blocked.notified().await;
     // Blocked in its hour-long backoff with no wake pending: only the terminal's settle notify can run the Send.
     rig.daemon.outbox_worker_parked().await;

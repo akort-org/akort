@@ -476,7 +476,7 @@ async fn delivery_rig(
             RESTART,
             crate::mission::OUTBOX_KIND_RESTART_AGENT,
             ("agents", &kk.agent_id),
-            b"{\"kind\":\"restart_agent\"}".to_vec(),
+            br#"{"kind":"restart_agent","origin":{"turn_gen":1,"pin_gen":1}}"#.to_vec(),
         );
         Ok(())
     })

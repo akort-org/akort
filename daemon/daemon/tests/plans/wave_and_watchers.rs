@@ -268,8 +268,10 @@ async fn queue_user_send(daemon: &AkortDaemon, agent: &str, text: &'static str) 
         .host(move |tx| {
             let thread_id = tx.get::<v1::Agent>(&agent).expect("agent").thread_id.clone();
             let generation = tx.internal_ref().agents[&agent].turn_generation + 1;
+            let origin = akort_daemon::harness::session_store::turn_fence(tx, &agent);
             let payload = serde_json::json!({
                 "kind": "send",
+                "origin": origin,
                 "agent_id": agent,
                 "thread_id": thread_id,
                 "turn_id": format!("turn-{agent}-user"),
@@ -1094,7 +1096,7 @@ async fn stranded_claims_recover_from_the_outbox_outcome() {
             tx.sql
                 .execute(
                     "INSERT INTO watcher_runs (run_id, watcher_id, watcher_generation, trigger_key, state, started_at)
-                     VALUES ('legacy-claim', 'watcher-prs', 1, 'slot:legacy', 'claimed', '2026-01-01T00:00:00Z')",
+                     VALUES ('open-claim', 'watcher-prs', 1, 'slot:open', 'claimed', '2026-01-01T00:00:00Z')",
                     [],
                 )
                 .map_err(|_| akort_daemon::error::issue(v1::IssueCode::Unsupported))?;
@@ -1102,7 +1104,7 @@ async fn stranded_claims_recover_from_the_outbox_outcome() {
         })
         .await
         .expect("host")
-        .expect("legacy claim");
+        .expect("open claim");
 
     // Pending wake on a live agent: not stranded, even past the timeout.
     recover_stranded(&daemon, now0() + Duration::minutes(45))
@@ -1116,7 +1118,7 @@ async fn stranded_claims_recover_from_the_outbox_outcome() {
             .expect("run")
     };
     assert_eq!(state(&daemon, &run_id), "woken");
-    assert_eq!(state(&daemon, "legacy-claim"), "expired");
+    assert_eq!(state(&daemon, "open-claim"), "expired");
 
     deliver_watcher_wake(&daemon, &run_id).await;
     recover_stranded(&daemon, now0() + Duration::minutes(10))
@@ -1134,9 +1136,9 @@ async fn stranded_claims_recover_from_the_outbox_outcome() {
 }
 
 #[tokio::test]
-async fn watchers_enabled_before_upgrade_get_a_cursor_and_run() {
-    let (_dir, daemon) = seeded("watchers-bootstrap");
-    assert_eq!(count(&daemon, "SELECT COUNT(*) FROM watcher_cursors"), 0);
+async fn the_seeded_watcher_has_a_cursor_and_runs() {
+    let (_dir, daemon) = seeded("watchers-seeded-cursor");
+    assert_eq!(count(&daemon, "SELECT COUNT(*) FROM watcher_cursors"), 1);
     run_due(&daemon, now0()).await.expect("run due");
     let claims = runs(&daemon, ids::WATCHER_PRS);
     assert_eq!(claims.len(), 1);

@@ -265,7 +265,7 @@ fn rejection_step(
             // The PR head is plan data: without `plan_read` it stays out of the arguments.
             let head_sha = view
                 .can(BuiltInTool::PlanRead)
-                .then(|| plan_engine::lane_pr(state, node_id))
+                .then(|| plan_engine::current_pr(state, node_id).ok().flatten())
                 .flatten()
                 .map(|pr| pr.head_sha.clone())
                 .filter(|sha| !sha.is_empty());
@@ -294,9 +294,6 @@ fn rejection_step(
                     None,
                     None,
                 )),
-                Some(plan_engine::review_gates::CURRENT_PR_UNKNOWN) => {
-                    Some(view.step(current_pr_unknown_hint(node_id), None, None))
-                }
                 Some(LOCAL_TIP_MOVED) => Some(view.step(
                     format!("local_tip_moved: the branch of {node_id} is not at its attested head; verify and approve the tip, or reset the branch to the evidence"),
                     None,
@@ -312,13 +309,6 @@ fn rejection_step(
         }
         _ => None,
     }
-}
-
-/// Only the owner links PRs, so the hint names no call.
-pub(super) fn current_pr_unknown_hint(node_id: &str) -> String {
-    format!(
-        "current_pr_unknown: node {node_id} has several linked PRs and no record of the last one; ask the owner to link the PR that lands it again"
-    )
 }
 
 const NO_LINKED_PR: &str = "no_linked_pr";

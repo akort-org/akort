@@ -2,66 +2,15 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use akort_proto::v1::IssueCode;
-use rusqlite::OptionalExtension;
 use tokio::sync::broadcast::error::RecvError;
-use tonic::Status;
 
 use crate::bound::harness::committed_mcp_server;
 use crate::daemon::AkortDaemon;
 use crate::error::issue;
-use crate::harness::{
-    close_unreadable_mcp_drain_in_tx, is_readable_mcp_drain, mcp_server_key_changed,
-};
+use crate::harness::mcp_server_key_changed;
 use crate::mcp::ExternalMcpPool;
 use crate::outbox::{McpServerDrainEvent, OUTBOX_KIND_MCP_SERVER_DRAIN};
 use crate::storage::CommitBatch;
-
-/// Drains any live worker for an unreadable `mcp_server_drain` row's `target_id` and then marks the row `done`.
-/// Never closes a readable drain row.
-pub async fn close_unreadable_mcp_drain(
-    daemon: &Arc<AkortDaemon>,
-    pool: &ExternalMcpPool,
-    intent_key: &str,
-) -> Result<bool, Status> {
-    let key = intent_key.to_owned();
-    let row: Option<(String, Option<Vec<u8>>)> = daemon
-        .query_ledger(move |conn| {
-            Ok(conn
-                .query_row(
-                    "SELECT target_id, payload FROM outbox
-                     WHERE intent_key = ?1 AND kind = ?2 AND state != 'done'",
-                    rusqlite::params![key, OUTBOX_KIND_MCP_SERVER_DRAIN],
-                    |row| Ok((row.get(0)?, crate::storage::blob_payload(row, 1)?)),
-                )
-                .optional()?)
-        })
-        .await
-        .map_err(|err| Status::internal(err.to_string()))?;
-    let Some((server_key, payload)) = row else {
-        return Ok(false);
-    };
-    if is_readable_mcp_drain(payload.as_deref()) {
-        return Ok(false);
-    }
-    let through = match committed_mcp_server(daemon, &server_key) {
-        // Never drain or fence the live enabled generation; always drain any strictly older coexisting workers.
-        Some((true, committed)) => (committed > 0).then(|| committed - 1),
-        Some((false, committed)) => Some(
-            pool.pooled_generation(&server_key)
-                .map_or(committed, |pooled| committed.max(pooled)),
-        ),
-        None => pool.pooled_generation(&server_key),
-    };
-    if let Some(through) = through {
-        pool.drain_and_terminate(&server_key, through).await;
-    }
-    let key = intent_key.to_owned();
-    daemon
-        .host(move |tx| close_unreadable_mcp_drain_in_tx(tx, &key))
-        .await
-        .map_err(|err| Status::internal(err.to_string()))?
-        .map_err(|rej| Status::failed_precondition(format!("{rej:?}")))
-}
 
 async fn pending_mcp_drain_intents(daemon: &AkortDaemon) -> Vec<(String, McpServerDrainEvent)> {
     let rows = daemon

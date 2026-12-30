@@ -334,8 +334,9 @@ async fn unlink_detaches_the_pr_but_keeps_its_review_history_for_a_relink() {
         "unlink archives the review history under the lane it belonged to"
     );
     daemon.read(|s| {
-        assert!(
-            akort_daemon::plan_engine::review_gates::lane_pr(s, LANE).is_none(),
+        assert_eq!(
+            akort_daemon::plan_engine::review_gates::current_pr(s, LANE),
+            Ok(None),
             "the lane has no PR any more"
         );
     });
@@ -1451,7 +1452,10 @@ fn checks_json() -> String {
 async fn vault_with_forge_token() -> Arc<MemoryVault> {
     let vault = Arc::new(MemoryVault::new());
     vault
-        .put(&pr_sync::token_key("github"), FORGE_TOKEN.as_bytes())
+        .put(
+            &pr_sync::token_key("github"),
+            pr_sync::vault_record("env:GH_TOKEN", FORGE_TOKEN).as_bytes(),
+        )
         .await
         .expect("provision token");
     vault

@@ -8,7 +8,7 @@ use super::{
 };
 use crate::authz::ActorKind;
 use crate::error::DaemonError;
-use crate::plan_engine;
+use crate::plan_engine::{self, commit_dag::CommitDagOutcome};
 use crate::storage::{self, CommandEnvelope};
 
 impl AkortDaemon {
@@ -19,8 +19,8 @@ impl AkortDaemon {
         input: plan_engine::commit_dag::CommitDagInput,
     ) -> Result<plan_engine::commit_dag::CommitDagOutcome, DaemonError> {
         use plan_engine::commit_dag::{
-            COMMIT_DAG_METHOD, CommitDagCommitted, CommitDagOutcome, CommitDagRejected,
-            authorize_commit_dag, canonical_request_bytes, evaluate_dry_run, execute_commit_dag,
+            COMMIT_DAG_METHOD, CommitDagRejected, authorize_commit_dag, canonical_request_bytes,
+            evaluate_dry_run, execute_commit_dag,
         };
         if input.dry_run {
             let actor = actor.clone();
@@ -172,37 +172,96 @@ impl AkortDaemon {
                                 CommitDagRejected::from_replayed_receipt(&input, &receipt),
                             ));
                         }
-                        if let Some(encoded) = storage::read_commit_dag_outcome(
+                        let encoded = storage::read_commit_dag_outcome(
                             writer.conn(),
                             &envelope.actor,
                             writer.env(),
                             &envelope.request_id,
                             &envelope.device,
-                        )? && let Ok(stored) = serde_json::from_str::<CommitDagOutcome>(&encoded)
-                        {
-                            return Ok(match stored {
-                                CommitDagOutcome::Accepted(mut committed) => {
-                                    committed.replayed = true;
-                                    CommitDagOutcome::Accepted(committed)
-                                }
-                                CommitDagOutcome::Rejected(rejected) => {
-                                    CommitDagOutcome::Rejected(rejected)
-                                }
-                            });
-                        }
-                        let rejected_phase =
-                            receipt.phase == Some(v1::ReceiptPhase::Rejected as i32);
-                        if rejected_phase || receipt.issue.is_some() {
-                            return Ok(CommitDagOutcome::Rejected(
-                                CommitDagRejected::from_replayed_receipt(&input, &receipt),
-                            ));
-                        }
-                        Ok(CommitDagOutcome::Accepted(
-                            CommitDagCommitted::fallback_replay(&input, receipt.revision),
-                        ))
+                        )?;
+                        replayed_outcome(encoded.as_deref(), &envelope, writer.env())
                     }
                 }
             })
             .await?
+    }
+}
+
+/// Every committed receipt has an outcome row from its own transaction, so a missing or undecodable one is corruption.
+fn replayed_outcome(
+    encoded: Option<&str>,
+    envelope: &CommandEnvelope,
+    environment_id: &str,
+) -> Result<CommitDagOutcome, DaemonError> {
+    let corrupt = |cause: String| {
+        tracing::error!(
+            code = "commit_dag_outcome_corrupt",
+            actor = %envelope.actor,
+            device = %envelope.device,
+            environment_id,
+            request_id = %envelope.request_id,
+            %cause,
+            "a committed commit_dag receipt has no readable outcome; its replay is refused"
+        );
+        DaemonError::Corrupt(format!(
+            "commit_dag outcome of request {}: {cause}",
+            envelope.request_id
+        ))
+    };
+    let encoded = encoded.ok_or_else(|| corrupt("the row is missing".into()))?;
+    // Never the error's own text: it can quote stored values.
+    let mut outcome = serde_json::from_str::<CommitDagOutcome>(encoded).map_err(|error| {
+        corrupt(format!(
+            "malformed JSON ({:?}) at line {} column {}",
+            error.classify(),
+            error.line(),
+            error.column()
+        ))
+    })?;
+    if let CommitDagOutcome::Accepted(committed) = &mut outcome {
+        committed.replayed = true;
+    }
+    Ok(outcome)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn envelope() -> CommandEnvelope {
+        CommandEnvelope {
+            method: plan_engine::commit_dag::COMMIT_DAG_METHOD,
+            actor: "owner".into(),
+            device: "device".into(),
+            request_id: "req-lost".into(),
+            target: None,
+            request: Vec::new(),
+            redacted_request: None,
+        }
+    }
+
+    #[test]
+    fn a_replay_without_a_readable_outcome_row_is_corrupt() {
+        for encoded in [None, Some("{}")] {
+            let refused = replayed_outcome(encoded, &envelope(), "env");
+            assert!(
+                matches!(&refused, Err(DaemonError::Corrupt(cause)) if cause.contains("req-lost")),
+                "{refused:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_undecodable_outcome_error_never_quotes_the_stored_value() {
+        const SECRET: &str = "sk-ant-secret-0123456789";
+        let stored = format!(r#"{{"status":"{SECRET}"}}"#);
+        let raw = serde_json::from_str::<CommitDagOutcome>(&stored).expect_err("unknown status");
+        assert!(raw.to_string().contains(SECRET), "serde quotes the value");
+
+        let refused = replayed_outcome(Some(&stored), &envelope(), "env").expect_err("corrupt");
+        assert!(matches!(refused, DaemonError::Corrupt(_)), "{refused:?}");
+        let text = format!("{refused} {refused:?}");
+        assert!(text.contains("malformed JSON (Data) at line 1"), "{text}");
+        assert!(!text.contains(SECRET), "{text}");
     }
 }

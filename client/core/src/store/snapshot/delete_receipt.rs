@@ -11,7 +11,7 @@ impl StoreSnapshot {
             remove_row(map, id);
         }
         match r.kind.as_str() {
-            "project" | "projects" => remove(&mut self.projects, &r.id),
+            "projects" => remove(&mut self.projects, &r.id),
             "agent" | "agents" => remove(&mut self.agents, &r.id),
             "mission" | "missions" => remove(&mut self.missions, &r.id),
             "wave" | "waves" => remove(&mut self.waves, &r.id),
@@ -101,7 +101,7 @@ impl StoreSnapshot {
             }
             "pr_hunk" | "pr_hunks" | "hunk" | "hunks" => remove(&mut self.pr_hunks, &r.id),
             "marker" | "markers" => remove(&mut self.markers, &r.id),
-            "scheduled_task" | "scheduled_tasks" => remove(&mut self.scheduled_tasks, &r.id),
+            "scheduled_tasks" => remove(&mut self.scheduled_tasks, &r.id),
             "update_status" | "update" => {
                 if self.update_status.is_some() {
                     self.update_status = None;
@@ -163,7 +163,7 @@ impl StoreSnapshot {
         let Some(r) = result else { return true };
         let at_least = |rev: Option<u64>| rev.is_some_and(|rev| rev >= r.revision);
         match r.kind.as_str() {
-            "project" | "projects" => at_least(self.projects.get(&r.id).map(|x| rrev(&x.r#ref))),
+            "projects" => at_least(self.projects.get(&r.id).map(|x| rrev(&x.r#ref))),
             "agent" | "agents" => at_least(self.agents.get(&r.id).map(|x| rrev(&x.r#ref))),
             "mission" | "missions" => at_least(self.missions.get(&r.id).map(|x| rrev(&x.r#ref))),
             "wave" | "waves" => at_least(self.waves.get(&r.id).map(|x| rrev(&x.r#ref))),
@@ -208,9 +208,7 @@ impl StoreSnapshot {
             "connection_route" | "routes" => {
                 at_least(self.connection_routes.get(&r.id).map(|x| rrev(&x.r#ref)))
             }
-            "scheduled_task" | "scheduled_tasks" => {
-                at_least(self.scheduled_tasks.get(&r.id).map(|x| x.revision))
-            }
+            "scheduled_tasks" => at_least(self.scheduled_tasks.get(&r.id).map(|x| x.revision)),
             // SQL-only Wave 4 entities (account sources, read grants, design gates/artifacts, tab bindings, update status,
             // imports, guides, model approval policies) emit no SyncEvents delta, so they settle on Completed here.
             _ => true,

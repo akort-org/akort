@@ -4,9 +4,7 @@ pub mod providers;
 pub mod session_store;
 
 pub use crate::bound::harness::read_role_config;
-pub use akort_daemon_mcp::mcp::drain::{
-    McpDrainConsumer, close_unreadable_mcp_drain, spawn_mcp_drain_consumer,
-};
+pub use akort_daemon_mcp::mcp::drain::{McpDrainConsumer, spawn_mcp_drain_consumer};
 pub use akort_daemon_mission::harness::{
     AdapterDescriptor, AdapterFamily, CAPABILITY_KEYS, CUSTOM_ACP, DiscoveredModel,
     MCP_SERVER_GENERATION_META_PREFIX, McpServerDrainAction, McpServerDrainEvent,

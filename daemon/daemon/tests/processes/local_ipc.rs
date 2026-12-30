@@ -1,11 +1,6 @@
 use akort_daemon::ipc;
 
 #[test]
-fn no_local_ipc_rpc_is_pending() {
-    assert!(ipc::PENDING_RPCS.is_empty(), "{:?}", ipc::PENDING_RPCS);
-}
-
-#[test]
 fn windows_pipe_name_and_sddl_bind_only_well_formed_sids() {
     let sid = "S-1-5-21-1004336348-1177238915-682003330-1001";
     assert_eq!(

@@ -11,7 +11,7 @@ use super::settle;
 pub(crate) use crate::bound::reconcile_wait::Answered;
 use crate::error::{Rejection, issue};
 use crate::mesh::interlock;
-use crate::plan_engine::{current_adoption, has_live_adoption_with_stamp, live_node};
+use crate::plan_engine::{current_adoption, current_pr, has_live_adoption_with_stamp, live_node};
 use crate::state::DaemonState;
 use crate::storage::{Tx, blob_payload};
 
@@ -54,6 +54,9 @@ pub(super) fn retired(state: &DaemonState, node_id: &str) -> Option<&'static str
     }
     if state.internal.pipelining.deps_of(node_id).next().is_none() {
         return Some("the node has no speculative upstream");
+    }
+    if current_pr(state, node_id).is_err() {
+        return Some("the order of the node's linked PRs is corrupt");
     }
     state
         .get::<v1::Mission>(&meta.mission_id)
@@ -99,8 +102,8 @@ pub(super) fn gather(
         explicit,
         remote: dispatched || !(owner.1.is_empty() || owner.1 == tx.env),
         repo: RepoBinding::current(tx, node_id)?,
-        locator: locate::locator(state, &node),
-        evidence_head: gate::evidence_head(state, &node).map(str::to_owned),
+        locator: locate::locator(state, &node)?,
+        evidence_head: gate::evidence_head(state, &node)?.map(str::to_owned),
         adopted_at: current_adoption(state, node_id)
             .filter(|_| adopted)
             .and_then(|record| record.adopted_at_sha.clone()),

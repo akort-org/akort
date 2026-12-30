@@ -38,7 +38,6 @@ async fn updater_rpcs_are_wired_and_fail_closed_without_stubs() {
         environment_id: daemon.environment_id().to_owned(),
         ..Default::default()
     };
-    assert!(PENDING_RPCS.is_empty());
 
     // Explicitly bind an empty verifying key so F430 provisioning never breaks this test.
     let _guard = install_runtime_overrides(

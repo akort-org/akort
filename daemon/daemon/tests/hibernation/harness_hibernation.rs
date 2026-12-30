@@ -1519,21 +1519,25 @@ mod gated_dispatch {
         let agent_id = agent_id.to_owned();
         store::write(daemon, move |tx| {
             let command_id = format!("cmd-{agent_id}");
-            let payload = akort_daemon::mission::AgentOutboxPayload::Steer {
-                agent_id: agent_id.clone(),
-                thread_id: format!("thread-{agent_id}"),
-                turn_id: format!("turn-{agent_id}-1"),
-                turn_generation: 1,
-                method: v1::SteerMethod::SendNow as i32,
-                payload_text: "go".into(),
-                promoted_item_id: None,
-                command_id: command_id.clone(),
-                actor: String::new(),
-                device_id: String::new(),
-                target_bytes: Vec::new(),
-                result_ref_bytes: Vec::new(),
-                revision: 0,
-            };
+            let mut payload =
+                serde_json::to_value(akort_daemon::mission::AgentOutboxPayload::Steer {
+                    agent_id: agent_id.clone(),
+                    thread_id: format!("thread-{agent_id}"),
+                    turn_id: format!("turn-{agent_id}-1"),
+                    turn_generation: 1,
+                    method: v1::SteerMethod::SendNow as i32,
+                    payload_text: "go".into(),
+                    promoted_item_id: None,
+                    command_id: command_id.clone(),
+                    actor: String::new(),
+                    device_id: String::new(),
+                    target_bytes: Vec::new(),
+                    result_ref_bytes: Vec::new(),
+                    revision: 0,
+                })
+                .expect("payload");
+            payload["origin"] =
+                serde_json::to_value(store::turn_fence(tx, &agent_id)).expect("origin");
             tx.enqueue(
                 akort_daemon::mission::steer_intent_key(&agent_id, "", "", &command_id),
                 akort_daemon::mission::OUTBOX_KIND_STEER,
@@ -2214,31 +2218,79 @@ mod gated_dispatch {
     }
 
     #[tokio::test]
-    async fn legacy_intent_without_a_recorded_fence_is_unbound_and_still_dispatches() {
-        let rig = SeededRig::warm("d1-legacy-unbound").await;
+    async fn an_intent_without_a_turn_fence_is_held_and_never_dispatched() {
+        let rig = SeededRig::warm("d1-no-turn-fence").await;
         enqueue_steer(&rig.daemon, ids::AGENT_COORDINATOR).await;
-        let restarted = rig
-            .daemon
-            .submit(
-                &owner(),
-                v1::RestartAgentRequest {
-                    meta: meta(entity(ids::AGENT_COORDINATOR), 0),
-                    context_policy: Some(v1::ContextPolicy::Keep as i32),
-                },
-            )
-            .await
-            .expect("restart moves the turn");
-        assert_accepted(&restarted);
+        let command_id = format!("cmd-{}", ids::AGENT_COORDINATOR);
+        let intent_key =
+            akort_daemon::mission::steer_intent_key(ids::AGENT_COORDINATOR, "", "", &command_id);
+        let unfenced = intent_key.clone();
+        store::write(&rig.daemon, move |tx| {
+            tx.sql.execute(
+                "UPDATE outbox SET payload = CAST(json_remove(CAST(payload AS TEXT), '$.origin') AS BLOB)
+                 WHERE intent_key = ?1",
+                [&unfenced],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("drop the fence");
         let runner = CountingRunner::default();
         let report = rig.drain_with(&runner).await;
-        let actions: Vec<_> = runner.seen().into_iter().map(|d| d.action).collect();
-        assert_eq!(report.failed, 0, "{report:?}");
+        assert_eq!(report.claimed, 0, "{report:?}");
+        assert!(runner.seen().is_empty());
         assert!(
-            actions
-                .iter()
-                .any(|a| matches!(a, akort_daemon::mission::AgentDispatchAction::Steer { .. })),
-            "the pre-upgrade Steer is not settled stale: {actions:?}"
+            rig.daemon
+                .uncertain_outbox_intents()
+                .contains_key(&intent_key)
         );
+    }
+
+    /// Rewrites a real Steer's stored payload with the SQL expression `edit`, then proves it is held undispatched.
+    async fn assert_edited_steer_is_held(label: &str, edit: &'static str) {
+        let rig = SeededRig::warm(label).await;
+        rig.steer("keep my draft").await;
+        let intent_key = store::write(&rig.daemon, move |tx| {
+            Ok(tx.sql.query_row(
+                &format!(
+                    "UPDATE outbox SET payload = CAST({edit} AS BLOB)
+                     WHERE kind = ?1 AND state = 'pending'
+                       AND json_type(CAST(payload AS TEXT), '$.draft_meta') = 'object'
+                     RETURNING intent_key"
+                ),
+                [akort_daemon::mission::OUTBOX_KIND_STEER],
+                |row| row.get::<_, String>(0),
+            )?)
+        })
+        .await
+        .expect("the Steer was written with draft metadata");
+        let runner = CountingRunner::default();
+        let report = rig.drain_with(&runner).await;
+        assert_eq!(report.claimed, 0, "{report:?}");
+        assert!(runner.seen().is_empty());
+        assert!(
+            rig.daemon
+                .uncertain_outbox_intents()
+                .contains_key(&intent_key)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_steer_draft_without_metadata_is_held_and_never_dispatched() {
+        assert_edited_steer_is_held(
+            "d1-draft-meta-missing",
+            "json_remove(CAST(payload AS TEXT), '$.draft_meta')",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_steer_draft_with_malformed_metadata_is_held_and_never_dispatched() {
+        assert_edited_steer_is_held(
+            "d1-draft-meta-malformed",
+            "json_set(CAST(payload AS TEXT), '$.draft_meta', 'unreadable')",
+        )
+        .await;
     }
 
     #[tokio::test]
@@ -3542,21 +3594,25 @@ mod dispatch_runner {
         let agent_id = agent_id.to_owned();
         store::write(daemon, move |tx| {
             let command_id = format!("cmd-{agent_id}");
-            let payload = akort_daemon::mission::AgentOutboxPayload::Steer {
-                agent_id: agent_id.clone(),
-                thread_id: format!("thread-{agent_id}"),
-                turn_id: format!("turn-{agent_id}-1"),
-                turn_generation: 1,
-                method: v1::SteerMethod::SendNow as i32,
-                payload_text: "go".into(),
-                promoted_item_id: None,
-                command_id: command_id.clone(),
-                actor: String::new(),
-                device_id: String::new(),
-                target_bytes: Vec::new(),
-                result_ref_bytes: Vec::new(),
-                revision: 0,
-            };
+            let mut payload =
+                serde_json::to_value(akort_daemon::mission::AgentOutboxPayload::Steer {
+                    agent_id: agent_id.clone(),
+                    thread_id: format!("thread-{agent_id}"),
+                    turn_id: format!("turn-{agent_id}-1"),
+                    turn_generation: 1,
+                    method: v1::SteerMethod::SendNow as i32,
+                    payload_text: "go".into(),
+                    promoted_item_id: None,
+                    command_id: command_id.clone(),
+                    actor: String::new(),
+                    device_id: String::new(),
+                    target_bytes: Vec::new(),
+                    result_ref_bytes: Vec::new(),
+                    revision: 0,
+                })
+                .expect("payload");
+            payload["origin"] =
+                serde_json::to_value(store::turn_fence(tx, &agent_id)).expect("origin");
             tx.enqueue(
                 akort_daemon::mission::steer_intent_key(&agent_id, "", "", &command_id),
                 akort_daemon::mission::OUTBOX_KIND_STEER,
@@ -5224,7 +5280,7 @@ mod owner_live_release {
         .encode();
         let (s_probe, inst) = (session.clone(), current_inst.clone());
         let while_alive = store::write(&daemon, move |tx| {
-            store::owner_settles_on(tx, &s_probe, &inst, &|enc| instance_gone(enc, &host), None)
+            store::owner_settles_on(tx, &s_probe, &inst, &|enc| instance_gone(enc, &host))
         })
         .await
         .expect("check while alive");
@@ -5237,13 +5293,7 @@ mod owner_live_release {
         let host_after = ToggleHost(alive);
         let (s_probe, inst) = (session.clone(), current_inst);
         let after_exit = store::write(&daemon, move |tx| {
-            store::owner_settles_on(
-                tx,
-                &s_probe,
-                &inst,
-                &|enc| instance_gone(enc, &host_after),
-                None,
-            )
+            store::owner_settles_on(tx, &s_probe, &inst, &|enc| instance_gone(enc, &host_after))
         })
         .await
         .expect("check after exit");
@@ -5603,142 +5653,22 @@ mod owner_live_release {
     }
 
     #[tokio::test]
-    async fn h3_legacy_uuid_recovers_via_observed_boot_reboot_and_clean_drain() {
+    async fn h3_clean_drain_handoff_lets_the_successor_settle_an_open_seed() {
         use akort_daemon::daemon::DaemonInstance;
         use akort_daemon::harness::adapters::local_v1::{LocalOpenAiV1, LocalV1Config};
         use akort_daemon::state::{
             ActiveAttempt, AttemptDaemon, AttemptKey, AttemptKind, AttemptPhase,
         };
 
-        // Part A: pre-upgrade bare legacy UUID without handoff holds on boot #1 and same-boot restart, then recovers after OS reboot.
-        let dir = TestDir::new("h3-legacy-observed-boot");
         let clock = common::clock();
-        let daemon = AkortDaemon::open(DaemonConfig::new(dir.path()).with_clock(clock.clone()))
-            .expect("open daemon");
-        let local = Arc::new(FakeAdapter::new("local-v1", RuntimeClass::InProcess));
         let session = SessionKey {
             agent_id: "a1".into(),
             harness_key: "local-v1".into(),
             provider_key: "local".into(),
             account_key: "acct".into(),
         };
-        let launch = spawn_fresh(&*local, &session).await;
-        let legacy_uuid = uuid::Uuid::now_v7().to_string();
-        assert!(DaemonInstance::is_legacy_uuid(&legacy_uuid));
-        let seed = ActiveAttempt {
-            intent_key: "restart:h3:legacy".into(),
-            turn_id: "turn-h3-legacy".into(),
-            turn_generation: 1,
-            pin_generation: 1,
-            session_gen: 1,
-            session_bind_token: launch.session_bind_token.clone(),
-            key: AttemptKey {
-                harness_key: session.harness_key.clone(),
-                provider_key: session.provider_key.clone(),
-                account_key: session.account_key.clone(),
-            },
-            kind: AttemptKind::Seed,
-            phase: AttemptPhase::Accepted {
-                provider_turn_id: Some("seed-ack-h3".into()),
-            },
-        };
-        let (s_clone, l_clone, seed_clone, legacy_clone) = (
-            session.clone(),
-            launch.clone(),
-            seed.clone(),
-            legacy_uuid.clone(),
-        );
-        store::write(&daemon, move |tx| {
-            tx.put(v1::Agent {
-                r#ref: Some(tx.make_ref("agents", "a1", 1)),
-                thread_id: "th-a1".into(),
-                state: Some(v1::AgentState::Running as i32),
-                ..Default::default()
-            });
-            store::put_live_pin(tx, &s_clone);
-            store::create_warm(tx, &s_clone, &l_clone, 0)?;
-            let meta = tx.internal().agents.entry("a1".into()).or_default();
-            meta.turn_id = seed_clone.turn_id.clone();
-            meta.turn_generation = seed_clone.turn_generation;
-            meta.turn_settled = false;
-            meta.active_attempt = Some(seed_clone.clone());
-            meta.attempt_daemon = Some(AttemptDaemon {
-                intent_key: seed_clone.intent_key.clone(),
-                turn_id: seed_clone.turn_id.clone(),
-                turn_generation: seed_clone.turn_generation,
-                instance: legacy_clone,
-                in_process: true,
-            });
-            Ok(())
-        })
-        .await
-        .expect("seed legacy UUID attempt");
-
-        // Boot 1 on boot-A: observes legacy UUID and stays held.
-        let hib_boot1 = Hibernator::new(
-            daemon.clone(),
-            Arc::new(FakeSampler::new(10.0)),
-            clock.clone(),
-            Arc::new(akort_daemon::process::ProcfsHost),
-        )
-        .with_boot_id(Some("boot-A".into()))
-        .with_launch_specs(test_specs())
-        .with_adapter("local-v1", local.clone());
-        assert_eq!(
-            hib_boot1.reconcile_on_boot().await.expect("boot 1"),
-            vec![(session.clone(), Reconciled::RecoveryHold)]
-        );
-        assert_eq!(
-            daemon.read(|s| s.internal.agents["a1"].active_attempt.clone()),
-            Some(seed.clone())
-        );
-
-        // Same-boot restart (still boot-A): MUST still hold.
-        let s_reset = session.clone();
-        store::write(&daemon, move |tx| {
-            let mut row = store::load(tx.sql, &s_reset)?.expect("handle");
-            row.state = HandleState::Warm;
-            store::put_handle(tx, &row)?;
-            Ok(())
-        })
-        .await
-        .expect("reset warm");
-        assert_eq!(
-            hib_boot1.reconcile_on_boot().await.expect("same boot"),
-            vec![(session.clone(), Reconciled::RecoveryHold)]
-        );
-
-        // Real OS reboot (boot-B != boot-A): boot proves legacy UUID process died with boot-A and recovers!
-        let s_reset = session.clone();
-        store::write(&daemon, move |tx| {
-            let mut row = store::load(tx.sql, &s_reset)?.expect("handle");
-            row.state = HandleState::Warm;
-            store::put_handle(tx, &row)?;
-            Ok(())
-        })
-        .await
-        .expect("reset warm");
-        let hib_boot2 = Hibernator::new(
-            daemon.clone(),
-            Arc::new(FakeSampler::new(10.0)),
-            clock.clone(),
-            Arc::new(akort_daemon::process::ProcfsHost),
-        )
-        .with_boot_id(Some("boot-B".into()))
-        .with_launch_specs(test_specs())
-        .with_adapter("local-v1", local);
-        assert_eq!(
-            hib_boot2.reconcile_on_boot().await.expect("after reboot"),
-            vec![(session.clone(), Reconciled::SeedSettledInterrupted)]
-        );
-        assert_eq!(
-            daemon.read(|s| s.internal.agents["a1"].active_attempt.clone()),
-            None
-        );
-        daemon.shutdown();
-
-        // Part B: authorized shutdown lifecycle (`Hibernator::drain`) terminates live LocalOpenAiV1 sessions and writes self CleanDrain for successor recovery.
-        let dir_b = TestDir::new("h3-clean-drain-handoff");
+        // The authorized shutdown lifecycle (`Hibernator::drain`) terminates live LocalOpenAiV1 sessions and writes self CleanDrain for successor recovery.
+        let dir = TestDir::new("h3-clean-drain-handoff");
         let owner_inst = DaemonInstance {
             pid: 555555,
             start_identity: "procfs:boot-drain:55".into(),
@@ -5747,9 +5677,9 @@ mod owner_live_release {
             pid: 666666,
             start_identity: "procfs:boot-drain:66".into(),
         };
-        let seed_b = {
+        let seed = {
             let d1 = AkortDaemon::open(
-                DaemonConfig::new(dir_b.path())
+                DaemonConfig::new(dir.path())
                     .with_clock(clock.clone())
                     .with_process(owner_inst.clone()),
             )
@@ -5819,7 +5749,7 @@ mod owner_live_release {
         };
 
         let d2 = AkortDaemon::open(
-            DaemonConfig::new(dir_b.path())
+            DaemonConfig::new(dir.path())
                 .with_clock(clock.clone())
                 .with_process(successor_inst),
         )
@@ -5838,7 +5768,7 @@ mod owner_live_release {
         assert_eq!(
             hib2.reconcile_on_boot().await.expect("successor boot"),
             vec![(session.clone(), Reconciled::SeedSettledInterrupted)],
-            "authorized drain handoff lets successor settle cleanly: {seed_b:?}"
+            "authorized drain handoff lets successor settle cleanly: {seed:?}"
         );
         assert_eq!(
             d2.read(|s| s.internal.agents["a1"].active_attempt.clone()),

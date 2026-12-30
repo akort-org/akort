@@ -724,7 +724,7 @@ fn turn_one_header_has_no_doc_bodies_and_every_section_is_under_the_limit() {
     };
     const { assert!(MAX_SECTION_BYTES < HARD_SECTION_LIMIT_BYTES && HARD_SECTION_LIMIT_BYTES == 4_000) };
     for role in CanonicalRole::ALL {
-        let instructions = build_role_instructions(role, &[])
+        let instructions = build_role_instructions(role)
             .with_session_context(&ctx)
             .with_doc_hints(&hints);
         instructions.verify_bounds().expect("bounds");

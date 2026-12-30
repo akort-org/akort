@@ -1230,6 +1230,39 @@ async fn set_agent_route_generation_conflict_next_turn_and_immediate() {
 }
 
 #[tokio::test]
+async fn a_stored_outage_threshold_out_of_range_never_fails_over() {
+    let dir = TestDir::new("outage-invalid-threshold");
+    let clock = clock();
+    let daemon = open_seeded(&dir, clock.clone());
+    install_probe_policy(&daemon).await;
+    let agent = spawn(&daemon, ids::ROLE_PROBE, None).await;
+    let first = pin(&daemon, &agent).account_key;
+    let above = akort_proto::MAX_OUTAGE_FAILOVER_SECS + 1;
+    for (secs, moves) in [(0, false), (44, false), (above, false), (45, true)] {
+        daemon
+            .host(move |tx| {
+                let mut policy = tx
+                    .get::<v1::FallbackPolicy>(POLICY_PROBE)
+                    .cloned()
+                    .expect("policy");
+                let trigger = policy.trigger.as_mut().expect("trigger");
+                trigger.on_provider_outage_after_secs = Some(secs);
+                tx.put(policy);
+                Ok(())
+            })
+            .await
+            .expect("host")
+            .expect("store the threshold");
+        let outage = || error(ErrorClass::ProviderOutage, None, None);
+        report(&daemon, &agent, outage()).await;
+        clock.advance(Duration::seconds(60));
+        report(&daemon, &agent, outage()).await;
+        let moved = pin(&daemon, &agent).account_key != first;
+        assert_eq!(moved, moves, "{secs}s");
+    }
+}
+
+#[tokio::test]
 async fn outage_failover_enforces_45s_minimum_and_emits_all_four_handoff_reasons() {
     let dir = TestDir::new("outage-45s-handoffs");
     let clock = clock();
@@ -1280,24 +1313,6 @@ async fn outage_failover_enforces_45s_minimum_and_emits_all_four_handoff_reasons
         .expect("accept 45s outage");
     assert_accepted(&accepted_45);
 
-    daemon
-        .host(|tx| {
-            let mut policy = tx
-                .get::<v1::FallbackPolicy>(POLICY_PROBE)
-                .cloned()
-                .expect("policy");
-            policy
-                .trigger
-                .as_mut()
-                .expect("trigger")
-                .on_provider_outage_after_secs = Some(10);
-            tx.put(policy);
-            Ok(())
-        })
-        .await
-        .expect("host")
-        .expect("inject legacy <45s policy");
-
     let agent = spawn(&daemon, ids::ROLE_PROBE, None).await;
     let thread_id = daemon.read(|s| s.get::<v1::Agent>(&agent).expect("agent").thread_id.clone());
     assert_eq!(pin(&daemon, &agent).account_key, ids::ACCOUNT_CLAUDE_MAX);
@@ -1324,7 +1339,7 @@ async fn outage_failover_enforces_45s_minimum_and_emits_all_four_handoff_reasons
     .await;
     assert!(
         matches!(still_waiting, ErrorOutcome::Applied { pin: None, .. }),
-        "45s floor blocks outage rollover at 30s even if stored threshold is 10s"
+        "a 45s threshold holds the outage rollover back at 30s"
     );
     assert_eq!(pin(&daemon, &agent).account_key, ids::ACCOUNT_CLAUDE_MAX);
     clock.advance(Duration::seconds(15));
@@ -1336,7 +1351,7 @@ async fn outage_failover_enforces_45s_minimum_and_emits_all_four_handoff_reasons
     .await;
     assert!(
         matches!(rolled_outage, ErrorOutcome::Applied { pin: Some(_), .. }),
-        "outage rolls over once the 45s floor is reached"
+        "outage rolls over once the 45s threshold is reached"
     );
     assert_eq!(pin(&daemon, &agent).account_key, ids::ACCOUNT_CLAUDE_TEAM);
 

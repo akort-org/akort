@@ -72,6 +72,16 @@ fn account_health_rank(account: &v1::Account) -> u8 {
     }
 }
 
+/// The daemon's `outage_threshold_secs`: a stored value no write accepts never fails over.
+pub(crate) fn outage_threshold_secs(policy_id: &str, trigger: &v1::FallbackTrigger) -> Option<u64> {
+    let secs = trigger.on_provider_outage_after_secs;
+    if let Err(error) = akort_proto::validate_outage_failover_secs(secs) {
+        tracing::error!(%policy_id, %error, "a fallback policy has an invalid outage threshold; it causes no failover");
+        return None;
+    }
+    secs
+}
+
 impl World {
     fn account_eligible(&self, key: &str) -> bool {
         self.accounts.get(key).is_some_and(|a| {
@@ -517,7 +527,7 @@ impl World {
         let trigger = self.effective_trigger(&policy, state.as_ref().and_then(|s| s.chain_index));
         let allowed = match cause {
             MoveCause::MacroQuota => trigger.on_macro_quota,
-            MoveCause::SustainedOutage => trigger.on_provider_outage_after_secs.is_some(),
+            MoveCause::SustainedOutage => outage_threshold_secs(&policy, &trigger).is_some(),
             MoveCause::ModelError => trigger.on_model_error,
             MoveCause::ForcedDrain => true,
         };

@@ -44,8 +44,6 @@ use crate::mission::{
 use crate::storage::{Accepted, Decision, Tx};
 use v1::IssueCode;
 
-pub const PENDING_RPCS: &[&str] = &[];
-
 pub const BINDING_REF_KIND: &str = "tab_binding";
 /// Mirrors `akort_client::MAX_TAB_BINDING_ROW_BYTES` so the daemon never admits a row clients refuse.
 pub const MAX_TAB_BINDING_ROW_BYTES: usize = 2 * 1024;
@@ -1209,7 +1207,10 @@ fn popup_tab_action_label(origin: &str, profile_id: &str, tab_id: &str) -> Strin
         origin_text
     };
     let mut label = format!("Use {origin_text} ({profile} · tab {tab})");
-    truncate_utf8(&mut label, akort_proto::MAX_ACTION_PROMPT_ACTION_LABEL_BYTES);
+    truncate_utf8(
+        &mut label,
+        akort_proto::MAX_ACTION_PROMPT_ACTION_LABEL_BYTES,
+    );
     label
 }
 

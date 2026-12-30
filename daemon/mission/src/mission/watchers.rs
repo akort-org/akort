@@ -326,12 +326,15 @@ fn interval_of(spec: &str) -> i64 {
         .unwrap_or(DEFAULT_INTERVAL_MS)
 }
 
-/// The wake key persisted on a `woken` claim; runs claimed before it was stored fall back to the derived key.
-fn claim_wake_key(run_id: &str, outcome: Option<&str>) -> String {
-    match outcome {
-        Some(key) if key != "woken" && !key.is_empty() => key.to_owned(),
-        _ => run_intent_key(run_id),
+/// An open run's wake key; a `woken` run must have stored that key in `outcome`, a `claimed` one has no outcome yet.
+fn claim_wake_key(run_id: &str, state: &str, outcome: Option<&str>) -> Result<String, Rejection> {
+    let key = run_intent_key(run_id);
+    let stored = (state == "woken").then_some(key.as_str());
+    if outcome != stored {
+        tracing::error!(%run_id, %state, ?outcome, "watcher run does not hold its wake key");
+        return Err(issue(IssueCode::Unsupported));
     }
+    Ok(key)
 }
 
 #[doc(hidden)]
@@ -360,7 +363,7 @@ pub fn expire_stranded(tx: &mut Tx, now: DateTime<Utc>) -> Result<(), Rejection>
     };
     let now_ms = now.timestamp_millis();
     for (run_id, watcher_id, generation, state, started_at, outcome) in rows {
-        let key = claim_wake_key(&run_id, outcome.as_deref());
+        let key = claim_wake_key(&run_id, &state, outcome.as_deref())?;
         let root = watcher_root(tx, &watcher_id);
         if state == "woken" {
             let started_ms =
@@ -429,24 +432,24 @@ fn expire_run(
 
 /// Disable/remove fence: every open run of an older generation expires, so its wake is never delivered.
 fn expire_superseded_runs(tx: &mut Tx, watcher_id: &str, generation: u64) -> Result<(), Rejection> {
-    let rows: Vec<(String, i64, Option<String>)> = {
+    let rows: Vec<(String, i64, String, Option<String>)> = {
         let mut stmt = tx
             .sql
             .prepare(
-                "SELECT run_id, watcher_generation, outcome FROM watcher_runs
+                "SELECT run_id, watcher_generation, state, outcome FROM watcher_runs
                  WHERE watcher_id = ?1 AND watcher_generation < ?2 AND state IN ('claimed', 'woken')",
             )
             .map_err(sql_err)?;
         stmt.query_map(params![watcher_id, generation as i64], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
         })
         .and_then(|rows| rows.collect::<Result<Vec<_>, _>>())
         .map_err(sql_err)?
     };
     let root = watcher_root(tx, watcher_id);
     let now = tx.now;
-    for (run_id, run_generation, outcome) in rows {
-        let key = claim_wake_key(&run_id, outcome.as_deref());
+    for (run_id, run_generation, state, outcome) in rows {
+        let key = claim_wake_key(&run_id, &state, outcome.as_deref())?;
         expire_run(tx, &run_id, watcher_id, run_generation, &root, &key, now)?;
     }
     Ok(())

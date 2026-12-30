@@ -1,12 +1,10 @@
 use akort_proto::v1;
-use akort_proto::v1::PlanNodeKind;
+use akort_proto::v1::{IssueCode, PlanNodeKind};
 
-use crate::error::{Rejection, gate_blocked};
+use crate::error::{Rejection, issue};
 use crate::pipelining::UnlockOn;
 use crate::plan_engine::pipelining::gate;
-use crate::plan_engine::pr_order;
 use crate::state::DaemonState;
-use crate::storage::Tx;
 
 /// Incoming edges whose prerequisite still exists, with their storage keys; a compacted one owes nothing.
 #[doc(hidden)]
@@ -56,11 +54,6 @@ pub fn needs_local_tip(state: &DaemonState, node: &v1::PlanNode) -> bool {
         && (state.internal.pipelining.mark(&node.id).is_some() || has_obligations(state, &node.id))
 }
 
-/// The lane has several PRs and no record of which was linked last.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[doc(hidden)]
-pub struct PrUnknown;
-
 #[doc(hidden)]
 pub fn linked<'a>(
     state: &'a DaemonState,
@@ -73,24 +66,32 @@ pub fn linked<'a>(
         .filter(move |pr| pr.lane_id == lane_id)
 }
 
-#[doc(hidden)]
-pub fn current<'a>(
-    state: &'a DaemonState,
-    lane_id: &str,
-) -> Result<Option<&'a v1::PullRequest>, PrUnknown> {
-    let order = state.internal.lane_pr_order.get(lane_id);
-    if let Some(last) = order.and_then(|order| order.iter().rev().find_map(|id| state.get(id))) {
-        return Ok(Some(last));
-    }
-    let mut linked = linked(state, lane_id);
-    match (linked.next(), linked.next()) {
-        (Some(_), Some(_)) => Err(PrUnknown),
-        (only, _) => Ok(only),
-    }
-}
+/// Kind and `reason_code` of the refusal of a lane whose linked PRs have no usable order.
+pub const PR_ORDER_CORRUPT: &str = "lane_pr_order_corrupt";
 
-/// Several PRs were linked before their order was recorded; linking one again makes it current.
-pub const CURRENT_PR_UNKNOWN: &str = "current_pr_unknown";
+/// The lane's linked PR ids, oldest link first. Several PRs need a recorded order naming each exactly once, fewer need none, else the lane is refused; a removed node has no order.
+#[doc(hidden)]
+pub fn link_order<'a>(state: &'a DaemonState, lane_id: &str) -> Result<Vec<&'a str>, Rejection> {
+    let prs = state.tables.prs.iter();
+    let held: Vec<&str> = prs
+        .filter(|(_, pr)| pr.lane_id == lane_id)
+        .map(|(id, _)| id.as_str())
+        .collect();
+    let order = state.internal.lane_pr_order.get(lane_id);
+    let intact = match order {
+        None => held.len() < 2 || state.get::<v1::PlanNode>(lane_id).is_none(),
+        Some(order) => {
+            held.len() > 1
+                && order.len() == held.len()
+                && held.iter().all(|id| order.iter().any(|named| named == id))
+        }
+    };
+    if !intact {
+        tracing::error!(lane = %lane_id, ?held, ?order, "the recorded order of the lane's linked PRs is corrupt; the lane is blocked");
+        return Err(issue(IssueCode::GateBlocked));
+    }
+    Ok(order.map_or(held, |order| order.iter().map(String::as_str).collect()))
+}
 
 /// PR/CI/attestation gating applies to `requires_pr == Some(true)`, or unset on LANE and HOTFIX nodes.
 pub fn requires_pr(node: &v1::PlanNode) -> bool {
@@ -107,19 +108,22 @@ pub fn requires_pr(node: &v1::PlanNode) -> bool {
 pub fn current_pr<'a>(
     state: &'a DaemonState,
     lane_id: &str,
-) -> Result<Option<&'a v1::PullRequest>, PrUnknown> {
-    if gate::has_obligations(state, lane_id) {
-        return pr_order::current(state, lane_id);
-    }
-    Ok(state.tables.prs.values().find(|pr| pr.lane_id == lane_id))
+) -> Result<Option<&'a v1::PullRequest>, Rejection> {
+    let order = link_order(state, lane_id)?;
+    let current = if gate::has_obligations(state, lane_id) {
+        order.last()
+    } else {
+        order.iter().min()
+    };
+    Ok(current.and_then(|id| state.get(id)))
 }
 
-/// The linked PR whose head the node's evidence must name; `Ok(None)` for a node judged at its local tip or without a PR.
+/// The linked PR whose head the node's evidence must name; `Ok(None)` only for a node judged at its local tip or without a PR.
 #[doc(hidden)]
 pub fn bound_pr<'a>(
     state: &'a DaemonState,
     node_id: &str,
-) -> Result<Option<&'a v1::PullRequest>, PrUnknown> {
+) -> Result<Option<&'a v1::PullRequest>, Rejection> {
     let at_local_tip = state
         .get::<v1::PlanNode>(node_id)
         .is_some_and(|node| gate::needs_local_tip(state, node));
@@ -128,9 +132,4 @@ pub fn bound_pr<'a>(
     } else {
         current_pr(state, node_id)
     }
-}
-
-#[doc(hidden)]
-pub fn current_pr_unknown(tx: &Tx, node_id: &str) -> Rejection {
-    gate_blocked(tx.make_ref(CURRENT_PR_UNKNOWN, node_id, 0), 1)
 }

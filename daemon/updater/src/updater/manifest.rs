@@ -73,24 +73,6 @@ pub struct ManifestVerifyOptions<'a> {
     pub max_artifact_bytes: u64,
 }
 
-impl<'a> ManifestVerifyOptions<'a> {
-    pub fn production(
-        current_version: &'a str,
-        current_schema_version: u32,
-        target: &'a str,
-    ) -> Self {
-        Self {
-            public_key_b64url: RELEASE_SIGNING_PUBLIC_KEY_B64URL,
-            current_version,
-            current_schema_version,
-            target,
-            allow_http_loopback: false,
-            allow_same_version: false,
-            max_artifact_bytes: MAX_ARTIFACT_SIZE_BYTES,
-        }
-    }
-}
-
 /// A cryptographically verified release manifest bound to a concrete target artifact.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedManifest {
@@ -453,14 +435,6 @@ pub fn canonical_unsigned_bytes(manifest: &ReleaseManifest) -> Result<Vec<u8>, D
         version: manifest.version.as_str(),
     };
     serde_json::to_vec(&canonical).map_err(DaemonError::from)
-}
-
-/// Verifies `release-manifest.json` fail-closed against the embedded release verifying key
-/// for the current binary version and host target.
-pub fn verify_manifest_json(raw: &[u8]) -> Result<ReleaseManifest, DaemonError> {
-    let target = current_target()?;
-    let options = ManifestVerifyOptions::production(env!("CARGO_PKG_VERSION"), 1, target);
-    verify_manifest_with(raw, &options).map(|verified| verified.manifest)
 }
 
 /// Verifies `release-manifest.json` fail-closed with explicit policy options.

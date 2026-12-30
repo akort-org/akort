@@ -90,7 +90,10 @@ async fn a_linked_pr_does_not_bind_a_node_judged_at_its_local_tip() {
     };
     in_txs(mint, |tx| {
         settle(tx);
-        assert_eq!(evidence_head(tx.state(), &node(tx, LANE)), Some(&*head()));
+        assert_eq!(
+            evidence_head(tx.state(), &node(tx, LANE)),
+            Ok(Some(&*head()))
+        );
         assert_eq!(gate_head(tx), head());
         assert!(stage_takes_the_attempt(tx).is_ok());
         let foreign = mark_done_admitted(tx, &witnessed(&other()), admitted(&head()));

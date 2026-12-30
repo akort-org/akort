@@ -189,12 +189,13 @@ impl Line {
         let intent_key = self.intent_key(turn);
         let (claimed, agent) = (intent_key.clone(), self.agent.clone());
         let claim = self.daemon.host(move |tx| {
+            let payload = serde_json::json!({ "origin": store::turn_fence(tx, &agent) });
             let generation = tx.sql.query_row(
                 "INSERT INTO outbox (intent_key, kind, payload, state, claim_generation, created_cursor, target_kind, target_id)
-                 VALUES (?1, 'send_agent', x'7B7D', 'claimed', 1, 0, 'agents', ?2)
+                 VALUES (?1, 'send_agent', ?3, 'claimed', 1, 0, 'agents', ?2)
                  ON CONFLICT(intent_key) DO UPDATE SET state = 'claimed', claim_generation = claim_generation + 1
                  RETURNING claim_generation",
-                [&claimed, &agent],
+                rusqlite::params![claimed, agent, payload.to_string().into_bytes()],
                 |row| row.get::<_, u32>(0),
             );
             let meta = tx.internal().agents.get_mut(&agent).expect("courier");
@@ -212,6 +213,7 @@ impl Line {
                 other => panic!("not authorized: {other:?}"),
             })
         });
+        let authorization = authorization.await.expect("authorize");
         let intent = AgentDispatch {
             intent_key,
             claim_generation,
@@ -223,8 +225,11 @@ impl Line {
             action: AgentDispatchAction::Send {
                 payload_text: "hello".into(),
             },
-            origin: None,
-            authorization: Some(authorization.await.expect("authorize")),
+            origin: store::TurnFence {
+                turn_gen: authorization.turn_gen,
+                pin_gen: authorization.pin_gen,
+            },
+            authorization: Some(authorization),
         };
         self.runner.dispatch(intent).await.map(drop)
     }

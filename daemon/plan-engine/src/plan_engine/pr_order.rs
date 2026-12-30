@@ -1,56 +1,46 @@
-//! Which of a lane's linked PRs is current: the last one linked. An order that was not recorded is unknown, never guessed.
+//! Which of a lane's linked PRs is current: the last one linked.
 
-use super::pipelining::gate;
-pub(crate) use crate::pr_evidence::{PrUnknown, current, linked};
-use crate::state::{DaemonState, ref_id};
+use crate::error::Rejection;
+use crate::pr_evidence::{link_order, linked};
+use crate::state::DaemonState;
 use crate::storage::Tx;
 
 pub(super) fn any_linked(state: &DaemonState, lane_id: &str) -> bool {
     linked(state, lane_id).next().is_some()
 }
 
+fn owned_order(tx: &Tx, lane_id: &str) -> Result<Vec<String>, Rejection> {
+    let order = link_order(tx.state(), lane_id)?;
+    Ok(order.into_iter().map(str::to_owned).collect())
+}
+
 /// An order says nothing about a lane with a single PR, so none is kept there.
 fn store(tx: &mut Tx, lane_id: &str, order: Vec<String>) {
-    let several = linked(tx.state(), lane_id).nth(1).is_some();
     let orders = &mut tx.internal().lane_pr_order;
-    if several && !order.is_empty() {
+    if order.len() > 1 {
         orders.insert(lane_id.to_owned(), order);
     } else {
         orders.remove(lane_id);
     }
 }
 
-/// Call once the row of a newly linked PR is stored.
-pub(super) fn on_linked(tx: &mut Tx, lane_id: &str, pr_id: &str) {
-    let state = tx.state();
-    let recorded = state.internal.lane_pr_order.get(lane_id).cloned();
-    let mut order = recorded.unwrap_or_else(|| {
-        let ids = linked(state, lane_id).map(|pr| ref_id(&pr.r#ref));
-        let earlier: Vec<String> = ids.filter(|id| id != pr_id).collect();
-        // The order among several earlier PRs is unknown, so only the new one is recorded.
-        if earlier.len() == 1 {
-            earlier
-        } else {
-            Vec::new()
-        }
-    });
-    order.push(pr_id.to_owned());
-    store(tx, lane_id, order);
-}
-
-/// Linking a PR again is the explicit choice of a lane whose current PR is unknown; else it changes nothing.
-pub(super) fn on_relinked(tx: &mut Tx, lane_id: &str, pr_id: &str) {
-    let state = tx.state();
-    if gate::has_obligations(state, lane_id) && current(state, lane_id).is_err() {
-        store(tx, lane_id, vec![pr_id.to_owned()]);
+/// Call before the row of a linked PR is stored; linking one again keeps its place.
+pub(super) fn on_linked(tx: &mut Tx, lane_id: &str, pr_id: &str) -> Result<(), Rejection> {
+    let mut order = owned_order(tx, lane_id)?;
+    if !order.iter().any(|id| id == pr_id) {
+        order.push(pr_id.to_owned());
+        store(tx, lane_id, order);
     }
+    Ok(())
 }
 
-/// Call once the row of an unlinked PR is gone.
-pub(crate) fn on_unlinked(tx: &mut Tx, lane_id: &str, pr_id: &str) {
-    let Some(mut order) = tx.internal_ref().lane_pr_order.get(lane_id).cloned() else {
-        return;
-    };
-    order.retain(|id| id != pr_id);
-    store(tx, lane_id, order);
+/// Call before the row of an unlinked PR is removed.
+pub(crate) fn on_unlinked(tx: &mut Tx, lane_id: &str, pr_id: &str) -> Result<(), Rejection> {
+    let mut order = owned_order(tx, lane_id)?;
+    // Nothing is recorded for a lone PR or a removed node.
+    if tx.internal_ref().lane_pr_order.contains_key(lane_id) {
+        order.retain(|id| id != pr_id);
+        store(tx, lane_id, order);
+    }
+    Ok(())
 }

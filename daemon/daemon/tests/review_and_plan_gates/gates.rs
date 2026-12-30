@@ -1000,7 +1000,7 @@ async fn spec_reviewer_binds_to_the_plan_id_and_structural_revision_not_head_sha
 
 /// Fences one claimed Send intent of `agent` as uncertain, as recovery reconciliation does.
 async fn fence_send(daemon: &AkortDaemon, agent: &str, intent_key: &str) {
-    let payload = serde_json::to_vec(&akort_daemon::mission::AgentOutboxPayload::Send {
+    let mut payload = serde_json::to_value(akort_daemon::mission::AgentOutboxPayload::Send {
         agent_id: agent.into(),
         thread_id: format!("thread-{agent}"),
         turn_id: "turn-1".into(),
@@ -1014,6 +1014,8 @@ async fn fence_send(daemon: &AkortDaemon, agent: &str, intent_key: &str) {
         revision: 1,
     })
     .expect("payload");
+    payload["origin"] = serde_json::json!({ "turn_gen": 1, "pin_gen": 1 });
+    let payload = payload.to_string().into_bytes();
     rusqlite::Connection::open(daemon.database_path())
         .expect("ledger")
         .execute(

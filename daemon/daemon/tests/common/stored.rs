@@ -7,7 +7,7 @@ use akort_daemon::error::DaemonError;
 use akort_daemon::storage::{EventPage, LoggedEvent, read_events};
 use akort_daemon_kernel::storage::codec::{self, MIN_SNAPSHOT_BYTES};
 use akort_daemon_kernel::storage::with_coherent_snapshot;
-use rusqlite::{Connection, OpenFlags, params};
+use rusqlite::{Connection, OpenFlags};
 
 /// The tables with a `codec` column, and what names one of their rows.
 pub const ENCODED: [(&str, &str); 3] = [
@@ -62,25 +62,6 @@ pub fn compressed_rows_holding(conn: &Connection, needle: &str) -> Result<i64, D
         }
     }
     Ok(found)
-}
-
-/// Rewrites the one stored snapshot through `edit`, as uncompressed text.
-pub fn edit_snapshot(conn: &Connection, edit: impl FnOnce(&mut serde_json::Value)) {
-    let (key, codec, stored): (String, i64, Vec<u8>) = conn
-        .query_row(
-            "SELECT key, codec, CAST(body AS BLOB) FROM state_snapshots",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
-        .expect("read snapshot");
-    let body = codec::decode(&"the snapshot", codec, &stored).expect("snapshot decodes");
-    let mut state = serde_json::from_slice(&body).expect("parse snapshot");
-    edit(&mut state);
-    let changed = conn.execute(
-        "UPDATE state_snapshots SET body = ?2, codec = 0 WHERE key = ?1",
-        params![key, state.to_string()],
-    );
-    assert_eq!(changed.expect("write snapshot"), 1);
 }
 
 /// A trigger that matches the snapshot's text would silently never fire on a compressed one.

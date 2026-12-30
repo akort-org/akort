@@ -10,7 +10,7 @@ use super::{NeedsReconcile, ReconcileReason};
 use crate::error::{Rejection, issue};
 #[doc(hidden)]
 pub use crate::pipelining::Locator;
-use crate::plan_engine::lane_pr;
+use crate::plan_engine::current_pr;
 use crate::state::DaemonState;
 use crate::storage::Tx;
 
@@ -65,16 +65,16 @@ pub struct Lane {
     pub worktree: Option<PathBuf>,
 }
 
-/// The first input that is present decides, even if `resolve` then fails on it.
+/// The first input that is present decides, even if `resolve` then fails on it; the PR is read only when it is the last one.
 #[doc(hidden)]
-pub fn locator(state: &DaemonState, node: &v1::PlanNode) -> Option<Locator> {
+pub fn locator(state: &DaemonState, node: &v1::PlanNode) -> Result<Option<Locator>, Rejection> {
     let worktree = node
         .worktree_ref
         .as_ref()
         .map(|worktree| Path::new(&worktree.id))
         .filter(|path| path.is_absolute());
     if let Some(path) = worktree {
-        return Some(Locator::Worktree(path.to_owned()));
+        return Ok(Some(Locator::Worktree(path.to_owned())));
     }
     let marked = state
         .internal
@@ -82,12 +82,13 @@ pub fn locator(state: &DaemonState, node: &v1::PlanNode) -> Option<Locator> {
         .mark(&node.id)
         .and_then(|mark| mark.branch.as_deref())
         .filter(|branch| !branch.is_empty());
-    let branch = marked.or_else(|| {
-        lane_pr(state, &node.id)
+    let branch = match marked {
+        Some(branch) => Some(branch),
+        None => current_pr(state, &node.id)?
             .map(|pr| pr.branch.as_str())
-            .filter(|branch| !branch.is_empty())
-    })?;
-    Some(Locator::Branch(short_branch(branch).to_owned()))
+            .filter(|branch| !branch.is_empty()),
+    };
+    Ok(branch.map(|branch| Locator::Branch(short_branch(branch).to_owned())))
 }
 
 fn unresolved(detail: &str) -> NeedsReconcile {
@@ -252,6 +253,10 @@ mod tests {
             state.tables.prs.insert("pr-1".into(), pr);
         }
         state
+    }
+
+    fn locator(state: &DaemonState, node: &v1::PlanNode) -> Option<Locator> {
+        super::locator(state, node).expect("a lane with at most one PR")
     }
 
     fn branch(name: &str) -> Option<Locator> {

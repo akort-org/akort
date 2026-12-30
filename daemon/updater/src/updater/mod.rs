@@ -1,8 +1,6 @@
-//! 1-click zero-disruption updater stubs; filled by `w4c-updater-download` and follow-on lanes.
+//! 1-click zero-disruption updater: signed manifests, staged downloads, update state and activation.
 
 pub mod activate;
 pub mod control;
 pub mod manifest;
 pub mod stage;
-
-pub use control::PENDING_RPCS;

@@ -3,14 +3,12 @@
 pub mod activate;
 pub mod control;
 
-pub use akort_daemon_updater::updater::PENDING_RPCS;
-
 pub mod manifest {
     pub use akort_daemon_updater::updater::manifest::{
         KNOWN_TARGETS, MAX_ARTIFACT_SIZE_BYTES, MAX_MANIFEST_BYTES, ManifestVerifyOptions,
         RELEASE_SIGNING_PUBLIC_KEY_B64URL, ReleaseManifest, SemVer, TargetArtifact,
         VerifiedManifest, canonical_unsigned_bytes, current_target, parse_verifying_key,
-        validate_safe_version, validate_update_url, verify_manifest_json, verify_manifest_with,
+        validate_safe_version, validate_update_url, verify_manifest_with,
     };
 }
 

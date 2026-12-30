@@ -112,7 +112,7 @@ fn plan(tx: &mut Tx, agent_id: &str, claim: &OutboxClaim) -> Result<Step, StoreE
         None => {}
     }
     let turn = store::turn_fence(tx, agent_id);
-    if envelopes.origin.is_some_and(|origin| origin != turn) {
+    if envelopes.origin != turn {
         return Ok(Step::NotExecuted("restart origin fence moved".into()));
     }
     if let Err(refusal) = probe_in_tx(tx, agent_id, DispatchKind::FreshLaunch)? {
@@ -545,9 +545,7 @@ impl Restarter<'_> {
             v1::ContextPolicy::Fresh => CONTINUE_FRESH,
         };
         let text = match input.first {
-            Some(first) => {
-                turn_one_text(self.docs, first, &key.harness_key, continue_text.to_owned()).await?
-            }
+            Some(first) => turn_one_text(self.docs, first, continue_text.to_owned()).await?,
             None => continue_text.to_owned(),
         };
         let reserved = ActiveAttempt {

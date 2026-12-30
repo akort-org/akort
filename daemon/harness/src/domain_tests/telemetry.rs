@@ -1,28 +1,26 @@
-use std::sync::Arc;
-
 use akort_proto::v1;
 
 use crate::daemon::{AkortDaemon, DaemonConfig};
-use crate::observers::UsageCallWriter;
-use crate::telemetry::UsageCallSink;
-use crate::telemetry::test_support::call;
+use akort_daemon_kernel::telemetry::record_usage_call;
+use akort_daemon_kernel::telemetry::test_support::call;
 
 #[tokio::test]
-async fn usage_writer_inserts_idempotently_and_never_panics() {
+async fn a_repeated_usage_call_is_recorded_once_and_consumes_no_ordinal() {
     let dir = std::env::temp_dir().join(format!("akort-telemetry-usage-{}", uuid::Uuid::now_v7()));
     std::fs::create_dir_all(&dir).expect("create temp dir");
     let daemon = AkortDaemon::open(DaemonConfig::new(&dir)).expect("open daemon");
     let head = daemon.head();
-    let writer = UsageCallWriter::new(Arc::clone(&daemon));
-    let one = call(1, "m1", false, 100, Some(150));
-    for _ in 0..2 {
-        writer.dispatch(&one).expect("runtime").await.expect("join");
+    for usage in [
+        call(1, "m1", false, 100, Some(150)),
+        call(1, "m1", false, 100, Some(150)),
+        call(2, "m1", true, 50, None),
+    ] {
+        daemon
+            .host(move |tx| record_usage_call(tx, &usage))
+            .await
+            .expect("host")
+            .expect("record");
     }
-    writer
-        .dispatch(&call(2, "m1", true, 50, None))
-        .expect("runtime")
-        .await
-        .expect("join");
     let ordinals = daemon
         .query_ledger(|sql| {
             let mut stmt = sql
@@ -65,16 +63,5 @@ async fn usage_writer_inserts_idempotently_and_never_panics() {
         head + 2,
         "only new calls advance the event log"
     );
-    let _ = std::fs::remove_dir_all(dir);
-}
-
-#[test]
-fn usage_write_without_runtime_is_dropped_not_panicked() {
-    let dir = std::env::temp_dir().join(format!("akort-telemetry-rt-{}", uuid::Uuid::now_v7()));
-    std::fs::create_dir_all(&dir).expect("create temp dir");
-    let daemon = AkortDaemon::open(DaemonConfig::new(&dir)).expect("open daemon");
-    let writer = UsageCallWriter::new(daemon);
-    writer.record_usage_call(&call(1, "m1", false, 1, None));
-    assert!(writer.dispatch(&call(2, "m1", false, 1, None)).is_none());
     let _ = std::fs::remove_dir_all(dir);
 }

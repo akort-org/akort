@@ -74,64 +74,55 @@ async fn rollover_walks_past_a_gated_first_candidate_to_an_eligible_cold_one() {
 
 #[tokio::test]
 async fn automatic_rollover_stop_and_repin_never_reuse_a_generation_without_a_bearer() {
-    for legacy_unmarked in [false, true] {
-        let (daemon, dir) = seeded_daemon("rollover-stop-repin");
-        let receipt = submit_spawn(
-            &daemon,
-            fresh_spawn("implementer", 1, v1::SpawnAction::Implement),
-        )
-        .await;
-        let child = receipt.result.expect("child ref").id;
-        let pin_of =
-            |child: String| daemon.read(move |s| s.tables.pins.get(&child).cloned().expect("pin"));
-        let first = pin_of(child.clone());
-        let agent = child.clone();
-        let rolled = daemon
-            .host(move |tx| rollover(tx, &agent, None, "test"))
-            .await
-            .expect("host")
-            .expect("rollover")
-            .expect("tier one account");
-        assert!(rolled.generation > first.generation, "{rolled:?}");
-        let agent = child.clone();
-        let repinned = daemon
-            .host(move |tx| {
-                if legacy_unmarked {
-                    tx.internal()
-                        .agents
-                        .get_mut(&agent)
-                        .expect("meta")
-                        .pin_high_water = 0;
-                }
-                release_pin(tx, &agent, RouteEventKind::Stopped, "explicit_stop")?;
-                let route = first.route.clone().expect("route");
-                pin_initial_route(tx, &agent, &route)
-            })
-            .await
-            .expect("host")
-            .expect("repin");
-        assert!(
-            repinned.generation > rolled.generation,
-            "unmarked={legacy_unmarked}: {} reissued after {}",
-            repinned.generation,
-            rolled.generation
-        );
-        let agent = child.clone();
-        let minted: i64 = daemon
-            .query_ledger(move |conn| {
-                conn.query_row(
-                    "SELECT COUNT(*) FROM agent_tokens WHERE agent_id = ?1",
-                    [agent],
-                    |row| row.get(0),
-                )
-                .map_err(Into::into)
-            })
-            .await
-            .expect("count");
-        assert_eq!(minted, 0, "the guarantee must not come from a bearer");
-        drop(daemon);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
+    let (daemon, dir) = seeded_daemon("rollover-stop-repin");
+    let receipt = submit_spawn(
+        &daemon,
+        fresh_spawn("implementer", 1, v1::SpawnAction::Implement),
+    )
+    .await;
+    let child = receipt.result.expect("child ref").id;
+    let pin_of =
+        |child: String| daemon.read(move |s| s.tables.pins.get(&child).cloned().expect("pin"));
+    let first = pin_of(child.clone());
+    let agent = child.clone();
+    let rolled = daemon
+        .host(move |tx| rollover(tx, &agent, None, "test"))
+        .await
+        .expect("host")
+        .expect("rollover")
+        .expect("tier one account");
+    assert!(rolled.generation > first.generation, "{rolled:?}");
+    let agent = child.clone();
+    let repinned = daemon
+        .host(move |tx| {
+            release_pin(tx, &agent, RouteEventKind::Stopped, "explicit_stop")?;
+            let route = first.route.clone().expect("route");
+            pin_initial_route(tx, &agent, &route)
+        })
+        .await
+        .expect("host")
+        .expect("repin");
+    assert!(
+        repinned.generation > rolled.generation,
+        "{} reissued after {}",
+        repinned.generation,
+        rolled.generation
+    );
+    let agent = child.clone();
+    let minted: i64 = daemon
+        .query_ledger(move |conn| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM agent_tokens WHERE agent_id = ?1",
+                [agent],
+                |row| row.get(0),
+            )
+            .map_err(Into::into)
+        })
+        .await
+        .expect("count");
+    assert_eq!(minted, 0, "the guarantee must not come from a bearer");
+    drop(daemon);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]

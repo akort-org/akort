@@ -439,7 +439,7 @@ async fn pr_less_lane_without_a_passing_attestation_has_no_evidence_head() {
             edit_meta(tx, LANE, |meta| {
                 meta.attestation.as_mut().expect("attestation").passed = passed;
             });
-            assert_eq!(evidence_head(tx.state(), &node(tx, LANE)), None);
+            assert_eq!(evidence_head(tx.state(), &node(tx, LANE)), Ok(None));
             assert_eq!(
                 reasons(tx, LANE),
                 [

@@ -11,7 +11,7 @@ use crate::state::{Attestation, DaemonState};
 use crate::storage::Tx;
 
 #[doc(hidden)]
-pub fn locator(state: &DaemonState, node: &v1::PlanNode) -> Option<Locator> {
+pub fn locator(state: &DaemonState, node: &v1::PlanNode) -> Result<Option<Locator>, Rejection> {
     super::locate::locator(state, node)
 }
 

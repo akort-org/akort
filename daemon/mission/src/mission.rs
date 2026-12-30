@@ -102,7 +102,6 @@ pub enum AgentOutboxPayload {
         promoted_item_id: Option<String>,
         command_id: String,
         actor: String,
-        #[serde(default)]
         device_id: String,
         target_bytes: Vec<u8>,
         result_ref_bytes: Vec<u8>,
@@ -116,7 +115,6 @@ pub enum AgentOutboxPayload {
         payload_text: String,
         command_id: String,
         actor: String,
-        #[serde(default)]
         device_id: String,
         target_bytes: Vec<u8>,
         result_ref_bytes: Vec<u8>,
@@ -130,7 +128,6 @@ pub enum AgentOutboxPayload {
         context_policy: i32,
         command_id: String,
         actor: String,
-        #[serde(default)]
         device_id: String,
         target_bytes: Vec<u8>,
         result_ref_bytes: Vec<u8>,
@@ -178,8 +175,8 @@ pub struct AgentDispatch {
     pub turn_generation: u64,
     pub command_id: String,
     pub action: AgentDispatchAction,
-    /// The `(turn_gen, pin_gen)` the intent was created for; `None` for intents written before it was recorded.
-    pub origin: Option<TurnFence>,
+    /// The `(turn_gen, pin_gen)` the intent was created for.
+    pub origin: TurnFence,
     /// The claim transaction's gate authorization; set only on intents handed to the runner.
     pub authorization: Option<DispatchAuthorization>,
 }
@@ -267,19 +264,18 @@ pub struct RestartProgress {
     pub seed_attempts: u32,
 }
 
-/// The restart payload's fields stored beside the tagged `AgentOutboxPayload`; rows without them decode to `None`.
-#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+/// The restart payload's fields stored beside the tagged `AgentOutboxPayload`; a row without `origin` does not decode.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RestartEnvelopes {
     #[serde(default)]
     pub rotation: Option<RestartRotation>,
-    #[serde(default)]
-    pub origin: Option<TurnFence>,
+    pub origin: TurnFence,
     #[serde(default)]
     pub progress: Option<RestartProgress>,
     /// T10 retry index stamped by the re-enqueue; 0 on the first enqueue.
     #[serde(default)]
     pub retry: u32,
-    /// A Compact restart's seed source and identity, fixed at enqueue; `None` on rotation and legacy rows.
+    /// A Compact restart's seed source and identity, fixed at enqueue; `None` on rotation rows.
     #[serde(default)]
     pub seed: Option<crate::handoff::RestartSeed>,
 }
@@ -410,10 +406,16 @@ pub struct ClaimedAgentIntent {
     target: Option<v1::Target>,
     result_ref: Option<v1::Ref>,
     revision: u64,
-    draft: Option<v1::Ref>,
-    draft_meta: Option<crate::state::QueuedSendMeta>,
-    draft_preview: Option<String>,
+    draft: Option<SteerDraft>,
     promoted_send_item_id: Option<String>,
+}
+
+/// A Steer's own message, restored to the queue if it never executes (OD1).
+#[derive(Clone)]
+struct SteerDraft {
+    message: v1::Ref,
+    meta: crate::state::QueuedSendMeta,
+    preview: String,
 }
 
 pub(crate) fn agent_target(
@@ -1824,8 +1826,9 @@ pub(crate) fn continue_pending_sends(
 }
 
 /// Records one Owner request per held session instance of the agent, on `AgentMeta` by hold id, and wakes the worker.
+/// A held session without a hold id is refused: no request could name it.
 fn request_session_recovery(tx: &mut Tx, agent_id: &str) -> Result<(), crate::error::Rejection> {
-    use crate::harness::session_store::{HandleState, hold_slot, list_for_agent, mint_hold_id};
+    use crate::harness::session_store::{HandleState, hold_slot, list_for_agent};
     let held = list_for_agent(tx.sql, agent_id).map_err(|_| issue(IssueCode::Unsupported))?;
     let Some(meta) = tx.internal().agents.get_mut(agent_id) else {
         return Ok(());
@@ -1836,14 +1839,9 @@ fn request_session_recovery(tx: &mut Tx, agent_id: &str) -> Result<(), crate::er
         .filter(|handle| handle.state == HandleState::RecoveryHold)
     {
         let slot = hold_slot(&handle.key);
-        // A hold recorded before hold ids existed takes its id now, without a migration.
-        let hold_id = match meta.session_holds.get(&slot) {
-            Some(hold_id) => *hold_id,
-            None => {
-                let hold_id = mint_hold_id(meta);
-                meta.session_holds.insert(slot, hold_id);
-                hold_id
-            }
+        let Some(hold_id) = meta.session_holds.get(&slot).copied() else {
+            tracing::error!(%agent_id, key = ?handle.key, "held session has no hold id; its recovery is refused");
+            return Err(issue(IssueCode::OwnershipUncertain));
         };
         if !meta
             .owner_recovery
@@ -2489,7 +2487,7 @@ pub(crate) fn stamp_delivery_reserved(
 }
 
 /// A claimed Send provably never reached a runtime only when its current claim was minted with pre-reservation
-/// evidence, never had its delivery reserved, and no durable attempt names it; legacy or undecodable claims stay uncertain.
+/// evidence, never had its delivery reserved, and no durable attempt names it; unmarked or undecodable claims stay uncertain.
 #[doc(hidden)]
 pub fn send_never_reserved(tx: &Tx, intent_key: &str) -> Result<bool, crate::error::Rejection> {
     let row: Option<(Vec<u8>, i64, String)> = tx
@@ -2629,23 +2627,37 @@ fn decode_claimed_intent(
     payload_bytes: &[u8],
 ) -> Result<ClaimedAgentIntent, crate::error::Rejection> {
     let mut intent = decode_outbox_payload(intent_key, claim_generation, payload_bytes)?;
-    intent.dispatch.origin = envelope::<TurnFence>(payload_bytes, ENVELOPE_ORIGIN);
-    intent.draft = envelope::<Vec<u8>>(payload_bytes, ENVELOPE_DRAFT)
-        .and_then(|bytes| v1::Ref::decode(bytes.as_slice()).ok());
-    intent.draft_meta =
-        envelope::<crate::state::QueuedSendMeta>(payload_bytes, ENVELOPE_DRAFT_META).or_else(
-            || {
-                (envelope::<bool>(payload_bytes, ENVELOPE_FRESH_CONTEXT) == Some(true)).then(|| {
-                    crate::state::QueuedSendMeta {
-                        fresh_context: true,
-                        ..Default::default()
-                    }
-                })
-            },
-        );
-    intent.draft_preview = envelope::<String>(payload_bytes, ENVELOPE_DRAFT_PREVIEW);
+    intent.draft = decode_steer_draft(&intent.dispatch.intent_key, payload_bytes)?;
     intent.promoted_send_item_id = envelope::<String>(payload_bytes, ENVELOPE_PROMOTED_ITEM);
     Ok(intent)
+}
+
+/// The draft fields are written together: all absent is no draft, and any one missing or unreadable refuses the row.
+fn decode_steer_draft(
+    intent_key: &str,
+    payload_bytes: &[u8],
+) -> Result<Option<SteerDraft>, crate::error::Rejection> {
+    let payload: serde_json::Value =
+        serde_json::from_slice(payload_bytes).map_err(|_| invalid())?;
+    if [ENVELOPE_DRAFT, ENVELOPE_DRAFT_META, ENVELOPE_DRAFT_PREVIEW]
+        .iter()
+        .all(|field| payload.get(field).is_none())
+    {
+        return Ok(None);
+    }
+    let refused = |field: &str| {
+        tracing::error!(%intent_key, field, "outbox draft field is missing or unreadable; the intent is never dispatched");
+        invalid()
+    };
+    Ok(Some(SteerDraft {
+        message: envelope::<Vec<u8>>(payload_bytes, ENVELOPE_DRAFT)
+            .and_then(|bytes| v1::Ref::decode(bytes.as_slice()).ok())
+            .ok_or_else(|| refused(ENVELOPE_DRAFT))?,
+        meta: envelope(payload_bytes, ENVELOPE_DRAFT_META)
+            .ok_or_else(|| refused(ENVELOPE_DRAFT_META))?,
+        preview: envelope(payload_bytes, ENVELOPE_DRAFT_PREVIEW)
+            .ok_or_else(|| refused(ENVELOPE_DRAFT_PREVIEW))?,
+    }))
 }
 
 const ENVELOPE_ORIGIN: &str = "origin";
@@ -2662,7 +2674,7 @@ pub const ENVELOPE_FRESH_CONTEXT: &str = "fresh_context";
 pub(crate) const ENVELOPE_SAFE_RESTART: &str = "safe_restart_gen";
 /// The claim generation whose delivery was reserved; nothing reaches a runtime before it is stamped.
 const ENVELOPE_RESERVED: &str = "reserved_claim";
-/// The claim generation minted with explicit pre-reservation evidence; claims without it (legacy) are never replayed.
+/// The claim generation minted with explicit pre-reservation evidence; claims without it are never replayed.
 const ENVELOPE_PRE_RESERVATION: &str = "pre_reservation_claim";
 /// A Stop cancel's resolution phase, on its own `cancel:` row.
 const ENVELOPE_CANCEL: &str = "cancel_progress";
@@ -2904,7 +2916,10 @@ fn decode_outbox_payload(
                     thread_id: String::new(),
                     turn_id: attempt.turn_id.clone(),
                     turn_generation: attempt.turn_generation,
-                    origin: None,
+                    origin: TurnFence {
+                        turn_gen: attempt.turn_generation,
+                        pin_gen: attempt.pin_generation,
+                    },
                     authorization: None,
                     action: AgentDispatchAction::CancelTurn { attempt },
                 },
@@ -2914,8 +2929,6 @@ fn decode_outbox_payload(
                 result_ref: None,
                 revision: 0,
                 draft: None,
-                draft_meta: None,
-                draft_preview: None,
                 promoted_send_item_id: None,
             });
         }
@@ -2933,6 +2946,10 @@ fn decode_outbox_payload(
         tracing::error!(%intent_key, %actor, "outbox payload names an actor but no device; its receipt cannot be settled");
         return Err(invalid());
     }
+    let Some(origin) = envelope::<TurnFence>(payload_bytes, ENVELOPE_ORIGIN) else {
+        tracing::error!(%intent_key, "outbox payload names no turn fence; it is never dispatched");
+        return Err(invalid());
+    };
     let decode_target = |bytes: &[u8]| {
         (!bytes.is_empty())
             .then(|| v1::Target::decode(bytes).ok())
@@ -2969,7 +2986,7 @@ fn decode_outbox_payload(
                     turn_id,
                     turn_generation,
                     command_id,
-                    origin: None,
+                    origin,
                     authorization: None,
                     action: AgentDispatchAction::Steer {
                         method,
@@ -2983,8 +3000,6 @@ fn decode_outbox_payload(
                 result_ref: decode_ref(&result_ref_bytes),
                 revision,
                 draft: None,
-                draft_meta: None,
-                draft_preview: None,
                 promoted_send_item_id: None,
             })
         }
@@ -3009,7 +3024,7 @@ fn decode_outbox_payload(
                 turn_id,
                 turn_generation,
                 command_id,
-                origin: None,
+                origin,
                 authorization: None,
                 action: AgentDispatchAction::Send { payload_text },
             },
@@ -3019,8 +3034,6 @@ fn decode_outbox_payload(
             result_ref: decode_ref(&result_ref_bytes),
             revision,
             draft: None,
-            draft_meta: None,
-            draft_preview: None,
             promoted_send_item_id: None,
         }),
         AgentOutboxPayload::RestartAgent {
@@ -3047,7 +3060,7 @@ fn decode_outbox_payload(
                     turn_id,
                     turn_generation,
                     command_id,
-                    origin: None,
+                    origin,
                     authorization: None,
                     action: AgentDispatchAction::RestartAgent { context_policy },
                 },
@@ -3057,8 +3070,6 @@ fn decode_outbox_payload(
                 result_ref: decode_ref(&result_ref_bytes),
                 revision,
                 draft: None,
-                draft_meta: None,
-                draft_preview: None,
                 promoted_send_item_id: None,
             })
         }
@@ -3232,10 +3243,7 @@ pub fn claim_intent(
         .map_err(|_| issue(IssueCode::Unsupported))?;
     let created_for = intent.dispatch.origin;
     let owns_turn = envelope::<u64>(&payload, ENVELOPE_SAFE_RESTART) == Some(auth.turn_gen);
-    if !owns_turn
-        && created_for.is_some_and(|origin| {
-            origin.turn_gen != auth.turn_gen || origin.pin_gen != auth.pin_gen
-        })
+    if !owns_turn && (created_for.turn_gen != auth.turn_gen || created_for.pin_gen != auth.pin_gen)
     {
         fail_claim(
             tx,
@@ -3360,15 +3368,14 @@ pub struct ClaimSettlement {
     /// A Stop's cancel: idempotent, so an interrupted claim is simply run again.
     #[doc(hidden)]
     pub cancel: bool,
-    /// A Steer's own message `(thread_id, ref, preview)`, restored to the queue if it never executes (OD1).
-    draft: Option<(String, v1::Ref, String)>,
-    draft_meta: Option<crate::state::QueuedSendMeta>,
+    /// A Steer's own draft and the thread it returns to.
+    draft: Option<(String, SteerDraft)>,
     /// A SendNow's promoted item comes back held: it was meant for a turn that is gone.
     hold_promoted: bool,
     /// A SafeRestart owns the generation it began: an uncertain delivery keeps its claim for reconcile.
     #[doc(hidden)]
     pub safe_restart: bool,
-    origin: Option<TurnFence>,
+    origin: TurnFence,
     actor: String,
     device_id: String,
     target: Option<v1::Target>,
@@ -3409,19 +3416,10 @@ impl ClaimedAgentIntent {
             started_turn,
             restart_turn,
             cancel: matches!(dispatch.action, AgentDispatchAction::CancelTurn { .. }),
-            draft: self.draft.clone().map(|draft| {
-                let preview =
-                    self.draft_preview
-                        .clone()
-                        .unwrap_or_else(|| match &dispatch.action {
-                            AgentDispatchAction::Steer { payload_text, .. } => {
-                                truncate_utf8(payload_text, MAX_QUEUE_PREVIEW).to_owned()
-                            }
-                            _ => String::new(),
-                        });
-                (dispatch.thread_id.clone(), draft, preview)
-            }),
-            draft_meta: self.draft_meta.clone(),
+            draft: self
+                .draft
+                .clone()
+                .map(|draft| (dispatch.thread_id.clone(), draft)),
             hold_promoted: matches!(
                 dispatch.action,
                 AgentDispatchAction::Steer {
@@ -3545,10 +3543,12 @@ pub fn fail_restart(
     let Some((agent_id, turn_id, turn_generation)) = s.restart_turn.clone() else {
         return fail_dispatched(tx, s, reason, None).map(finished);
     };
-    let envelopes = crate::harness::session_store::restart_row(tx, &s.intent_key)
+    let Some(envelopes) = crate::harness::session_store::restart_row(tx, &s.intent_key)
         .map_err(|_| issue(IssueCode::Unsupported))?
         .map(|row| row.envelopes)
-        .unwrap_or_default();
+    else {
+        return Ok(RestartEnd::Moved);
+    };
     let stopped = crate::harness::session_store::resume_fence(tx, &agent_id)
         == Some(crate::harness::session_store::ResumeFence::Stopped);
     if retryable
@@ -3689,8 +3689,7 @@ pub fn settle_dispatched(
         return Ok(Dispatched::Closed);
     }
     if let Some((agent_id, _)) = &s.started_turn
-        && s.origin
-            .is_some_and(|origin| origin != turn_fence(tx, agent_id))
+        && s.origin != turn_fence(tx, agent_id)
     {
         close_send(tx, &s.intent_key, true, "stale")?;
         return Ok(Dispatched::Settled);
@@ -3768,8 +3767,8 @@ fn fail_claim(
         q.held |= s.hold_promoted || hold_send_failure;
         tx.put(q);
     }
-    if let Some((thread_id, message, preview)) = s.draft {
-        restore_draft(tx, thread_id, message, preview, s.draft_meta);
+    if let Some((thread_id, draft)) = s.draft {
+        restore_draft(tx, thread_id, draft);
     }
     if s.safe_restart {
         end_unexecuted_safe_restart(tx, &s.agent_id, &s.intent_key)?;
@@ -3799,28 +3798,20 @@ fn fail_claim(
 }
 
 /// OD1: a Steer that never ran comes back as the thread's first queued item, held so it is not sent unasked.
-fn restore_draft(
-    tx: &mut Tx,
-    thread_id: String,
-    message: v1::Ref,
-    text_preview: String,
-    meta: Option<crate::state::QueuedSendMeta>,
-) {
+fn restore_draft(tx: &mut Tx, thread_id: String, draft: SteerDraft) {
     let id = tx.next_id("queue");
     let order_key = format!("a{:012}", tx.internal_ref().sequence);
     tx.put(v1::QueueItem {
         r#ref: Some(tx.make_ref("queue", &id, 1)),
         thread_id,
         order_key,
-        message_ref: Some(message),
+        message_ref: Some(draft.message),
         origin_device: tx.device.to_owned(),
         held: true,
         claim_id: None,
-        text_preview,
+        text_preview: draft.preview,
     });
-    if let Some(meta) = meta {
-        tx.internal().queued_send_meta.insert(id, meta);
-    }
+    tx.internal().queued_send_meta.insert(id, draft.meta);
 }
 
 /// Holds a still-claimed intent whose runtime outcome is unknowable for the Owner; never retried or closed unasked.
@@ -4947,32 +4938,57 @@ pub fn build_guide(
 #[cfg(test)]
 mod tests {
     use super::{
-        AgentOutboxPayload, ENVELOPE_ROTATION, RestartEnvelopes, RestartPhase, RestartProgress,
-        RestartRotation, SeedAck, SeedDelivery, browser_popup_grant_binding_id,
-        browser_popup_grant_key, browser_popup_tab_action_id, format_send_payload_with_attachments,
-        grant_popup_tab_for_answer, params, restart_intent_key, steer_intent_key, with_envelope,
+        AgentOutboxPayload, ENVELOPE_ORIGIN, ENVELOPE_ROTATION, RestartEnvelopes, RestartPhase,
+        RestartProgress, RestartRotation, SeedAck, SeedDelivery, TurnFence,
+        browser_popup_grant_binding_id, browser_popup_grant_key, browser_popup_tab_action_id,
+        format_send_payload_with_attachments, grant_popup_tab_for_answer, params,
+        restart_intent_key, steer_intent_key, with_envelope,
     };
     use crate::state::{ActiveAttempt, AttemptKey, AttemptKind, AttemptPhase};
     use akort_proto::v1;
 
-    const LEGACY_RESTART: &str = r#"{"kind":"restart_agent","agent_id":"a1","thread_id":"t1","turn_id":"turn-1","turn_generation":1,"context_policy":0,"command_id":"cid-1","actor":"principal-shared","target_bytes":[],"result_ref_bytes":[],"revision":1}"#;
+    fn restart_payload(device_id: &str) -> Vec<u8> {
+        serde_json::to_vec(&AgentOutboxPayload::RestartAgent {
+            agent_id: "a1".into(),
+            thread_id: "t1".into(),
+            turn_id: "turn-1".into(),
+            turn_generation: 1,
+            context_policy: 0,
+            command_id: "cid-1".into(),
+            actor: "principal-shared".into(),
+            device_id: device_id.into(),
+            target_bytes: Vec::new(),
+            result_ref_bytes: Vec::new(),
+            revision: 1,
+        })
+        .expect("payload")
+    }
+
+    fn stamped(payload: &[u8]) -> Vec<u8> {
+        with_envelope(payload, ENVELOPE_ORIGIN, &ORIGIN).expect("stamped")
+    }
+
+    const ORIGIN: TurnFence = TurnFence {
+        turn_gen: 4,
+        pin_gen: 2,
+    };
 
     #[test]
-    fn restart_payload_without_envelopes_decodes() {
-        let payload: AgentOutboxPayload = serde_json::from_str(LEGACY_RESTART).expect("payload");
-        assert!(matches!(
-            payload,
-            AgentOutboxPayload::RestartAgent { ref agent_id, .. } if agent_id == "a1"
-        ));
-        let envelopes: RestartEnvelopes = serde_json::from_str(LEGACY_RESTART).expect("envelopes");
-        assert_eq!(envelopes, RestartEnvelopes::default());
+    fn an_intent_without_its_turn_fence_is_refused_at_decode() {
+        let bare = restart_payload("device-1");
+        assert!(super::decode_outbox_payload("k".into(), 1, &bare).is_err());
+        assert!(serde_json::from_slice::<RestartEnvelopes>(&bare).is_err());
+        let intent = super::decode_outbox_payload("k".into(), 1, &stamped(&bare)).expect("intent");
+        assert_eq!(intent.dispatch.origin, ORIGIN);
     }
 
     #[test]
     fn an_actor_without_a_device_is_refused_at_decode() {
-        let decode = |json: &str| super::decode_outbox_payload("k".into(), 1, json.as_bytes());
-        assert!(decode(LEGACY_RESTART).is_err());
-        assert!(decode(&LEGACY_RESTART.replace("principal-shared", "")).is_ok());
+        let decode = |device: &str| {
+            super::decode_outbox_payload("k".into(), 1, &stamped(&restart_payload(device)))
+        };
+        assert!(decode("").is_err());
+        assert!(decode("device-1").is_ok());
     }
 
     #[test]
@@ -5017,8 +5033,12 @@ mod tests {
             seed_ref: "rotation-seed:a1:2".into(),
             retry: 1,
         };
-        let stamped = with_envelope(LEGACY_RESTART.as_bytes(), ENVELOPE_ROTATION, &rotation)
-            .expect("stamped");
+        let stamped = with_envelope(
+            &stamped(&restart_payload("device-1")),
+            ENVELOPE_ROTATION,
+            &rotation,
+        )
+        .expect("stamped");
         let stamped = with_envelope(
             &stamped,
             "progress",
@@ -5031,7 +5051,7 @@ mod tests {
         serde_json::from_slice::<AgentOutboxPayload>(&stamped).expect("payload ignores envelopes");
         let envelopes: RestartEnvelopes = serde_json::from_slice(&stamped).expect("envelopes");
         assert_eq!(envelopes.rotation, Some(rotation));
-        assert_eq!(envelopes.origin, None);
+        assert_eq!(envelopes.origin, ORIGIN);
         assert_eq!(
             envelopes.progress,
             Some(RestartProgress {
@@ -5151,8 +5171,14 @@ mod tests {
             browser_popup_grant_binding_id(&pipe_key).as_deref(),
             Some(special_id)
         );
-        assert_eq!(browser_popup_grant_binding_id("browser.popup_grant.zz.00.00"), None);
-        assert_eq!(browser_popup_grant_binding_id("browser.popup_grant.00.00"), None);
+        assert_eq!(
+            browser_popup_grant_binding_id("browser.popup_grant.zz.00.00"),
+            None
+        );
+        assert_eq!(
+            browser_popup_grant_binding_id("browser.popup_grant.00.00"),
+            None
+        );
         assert_eq!(
             browser_popup_grant_binding_id("browser.popup_grant.00.00.00.00"),
             None

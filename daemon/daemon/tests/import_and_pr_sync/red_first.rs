@@ -28,7 +28,7 @@ const RED_FIRST_ROLES: [CanonicalRole; 5] = [
 ];
 
 fn contract(role: CanonicalRole) -> String {
-    let instructions = build_role_instructions(role, &[]);
+    let instructions = build_role_instructions(role);
     instructions.verify_bounds().expect("sections stay bounded");
     instructions
         .sections

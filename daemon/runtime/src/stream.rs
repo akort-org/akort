@@ -27,8 +27,8 @@ use crate::storage::{EventPage, change_identity, read_events};
 
 mod imports;
 
+pub(crate) use crate::event_scope::non_empty;
 pub use crate::event_scope::{EventScope, receipt_scope};
-pub(crate) use crate::event_scope::{is_scheduled_task_kind, non_empty};
 use imports::hidden_imports;
 
 const OUTBOUND_DEPTH: usize = 256;
@@ -229,7 +229,6 @@ fn collection_matches(collection: &str, kind: &str) -> bool {
         "environments" => matches!(kind, "environments" | "routes" | "devices" | "handoffs"),
         "prs" => matches!(kind, "prs" | "pr_checks" | "review_threads"),
         "recovery" => matches!(kind, "recovery_batches" | "recovery_leads"),
-        "scheduled_tasks" => is_scheduled_task_kind(kind),
         _ => false,
     }
 }

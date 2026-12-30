@@ -1120,7 +1120,7 @@ async fn docs_over_mcp_end_to_end() {
         interaction_mode: None,
         stages: vec![],
     };
-    let instructions = build_role_instructions(CanonicalRole::Lead, &[]).for_turn_one(&ctx, &hints);
+    let instructions = build_role_instructions(CanonicalRole::Lead).for_turn_one(&ctx, &hints);
     let section = instructions
         .sections
         .iter()
@@ -1507,7 +1507,7 @@ async fn turn_one_preamble_includes_the_doc_hint() {
         interaction_mode: None,
         stages: vec![],
     };
-    let with = build_role_instructions(CanonicalRole::Lead, &[])
+    let with = build_role_instructions(CanonicalRole::Lead)
         .for_turn_one(&ctx, &DocHints::new(daemon.clone()));
     with.verify_bounds().expect("bounded");
     let rendered = with.render();
@@ -1517,7 +1517,7 @@ async fn turn_one_preamble_includes_the_doc_hint() {
         owned_files: vec!["elsewhere/x.rs".into()],
         ..ctx
     };
-    let without = build_role_instructions(CanonicalRole::Lead, &[])
+    let without = build_role_instructions(CanonicalRole::Lead)
         .for_turn_one(&unmatched, &DocHints::new(daemon.clone()));
     assert!(
         without.sections.iter().all(|s| s.id != "matching_doc_ids"),

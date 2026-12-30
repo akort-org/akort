@@ -7,7 +7,6 @@ use rusqlite::{Connection, OptionalExtension};
 
 use super::pipelining::tip::TipAdmission;
 use super::pipelining::{gate, hooks, launch};
-use super::pr_order::PrUnknown;
 use super::{add_edge, add_node, check_evidence_ref, live_node, node_target, put_node};
 use super::{contracts, scope};
 use crate::error::{
@@ -25,10 +24,9 @@ pub use crate::families::{
     WAITING_ON_CROSS_FAMILY_QUOTA, check_cross_family, context_window_for, family_of,
 };
 pub use crate::mission::control::STAGE_CHECK_UNMET;
+pub use crate::pr_evidence::{PR_ORDER_CORRUPT, requires_pr};
 #[doc(hidden)]
-pub use crate::pr_evidence::bound_pr;
-pub use crate::pr_evidence::{CURRENT_PR_UNKNOWN, requires_pr};
-pub(crate) use crate::pr_evidence::{current_pr, current_pr_unknown};
+pub use crate::pr_evidence::{bound_pr, current_pr};
 pub(crate) use crate::review_binding::binding_subject;
 #[doc(hidden)]
 pub use crate::review_binding::{BindingMismatch, binding_matches};
@@ -125,7 +123,7 @@ pub fn review_submit(tx: &mut Tx, request: &v1::ReviewSubmitRequest) -> Decision
     // Only bound reviewer submits spend the round budget; an exempt Owner submit records a review without one.
     let round = match &binding {
         Some(_) => admit_review_round(tx, &node)?,
-        None => seed_review_rounds(tx, &node).saturating_add(1),
+        None => review_rounds(tx.state(), &lane_id).saturating_add(1),
     };
     let baseline_review_id = (round > 1 && node.review_count > 0)
         .then(|| format!("review-{lane_id}-{}", node.review_count));
@@ -273,21 +271,16 @@ fn check_submit_binding(
     Ok(Some(binding))
 }
 
-/// Rounds already spent on the node, seeding a node that predates `review_rounds` from its review history once.
-fn seed_review_rounds(tx: &mut Tx, node: &v1::PlanNode) -> u32 {
-    let mut meta = tx.internal().nodes.entry(node.id.clone()).or_default();
-    if !meta.review_rounds_seeded {
-        meta.review_rounds_seeded = true;
-        let history = u32::try_from(node.review_count).unwrap_or(u32::MAX);
-        meta.review_rounds = meta.review_rounds.max(history);
-    }
-    meta.review_rounds
+/// Rounds bound reviewers already spent on the node.
+fn review_rounds(state: &DaemonState, node_id: &str) -> u32 {
+    let meta = state.internal.nodes.get(node_id);
+    meta.map_or(0, |meta| meta.review_rounds)
 }
 
 /// Rounds 1 and 2 are free; a later round needs an open explicitly-PRODUCTION P0/P1 on the node and a one-shot override.
 fn admit_review_round(tx: &mut Tx, node: &v1::PlanNode) -> Result<u32, Rejection> {
     let node_id = node.id.as_str();
-    let round = seed_review_rounds(tx, node).saturating_add(1);
+    let round = review_rounds(tx.state(), node_id).saturating_add(1);
     if round >= 3 {
         let production_blocker = tx.state().tables.findings.values().any(|finding| {
             concerns(finding, node_id)
@@ -671,11 +664,6 @@ pub(crate) fn is_merged(pr: &v1::PullRequest) -> bool {
     pr.queue_state == Some(v1::MergeQueueState::Merged as i32)
 }
 
-/// `current_pr` for display and lookups, also `None` when it is unknown; a decision must tell the two apart.
-pub fn lane_pr<'a>(state: &'a DaemonState, lane_id: &str) -> Option<&'a v1::PullRequest> {
-    current_pr(state, lane_id).ok().flatten()
-}
-
 /// The node's passing attestation, if it was taken at the current `evidence_revision`.
 pub(super) fn current_attestation<'a>(
     state: &'a DaemonState,
@@ -700,7 +688,7 @@ fn pr_blockers(
     let pr = match current_pr(state, lane_id) {
         Ok(Some(pr)) => pr,
         missing => {
-            let reason = missing.map_or(CURRENT_PR_UNKNOWN, |_| "no_linked_pr");
+            let reason = missing.map_or(PR_ORDER_CORRUPT, |_| "no_linked_pr");
             out.push(blocker(env, lane_id, lane_ref, reason));
             return out;
         }
@@ -769,7 +757,9 @@ pub fn lane_blockers(
     head_sha: Option<&str>,
 ) -> Result<Vec<v1::Blocker>, DaemonError> {
     let mut out = compute_review_and_finding_blockers(state, sql, env, lane_id)?;
-    if state.get::<v1::PlanNode>(lane_id).is_some_and(requires_pr) {
+    // The gate core of a speculative lane names a corrupt order already.
+    let corrupt = out.iter().any(|b| b.reason_code == PR_ORDER_CORRUPT);
+    if !corrupt && state.get::<v1::PlanNode>(lane_id).is_some_and(requires_pr) {
         out.extend(pr_blockers(state, env, lane_id, head_sha));
     }
     Ok(out)
@@ -789,7 +779,8 @@ pub fn mark_done_blockers(
         return compute_review_and_finding_blockers(state, sql, env, node_id);
     }
     let mut out = lane_blockers(state, sql, env, node_id, None)?;
-    let unmerged_pr = lane_pr(state, node_id).is_some_and(|pr| !is_merged(pr));
+    // A corrupt order is one of the lane blockers already.
+    let unmerged_pr = matches!(current_pr(state, node_id), Ok(Some(pr)) if !is_merged(pr));
     if unmerged_pr {
         out.push(blocker(env, node_id, node_ref(env, node_id), USE_LAND_LANE));
     }
@@ -814,9 +805,7 @@ pub fn blockers_for(
                 )
             })
             .collect(),
-        "lane_blockers" | CURRENT_PR_UNKNOWN => {
-            lane_blockers(state, sql, env, &reference.id, None)?
-        }
+        "lane_blockers" => lane_blockers(state, sql, env, &reference.id, None)?,
         USE_LAND_LANE => mark_done_blockers(state, sql, env, &reference.id)?,
         MISSION_FENCED => mission_fenced_blockers(state, sql, env, &reference.id)?,
         _ => Vec::new(),
@@ -901,9 +890,10 @@ pub fn lane_gate_with_blockers(
     let head = if gate::needs_local_tip(state, node) {
         gate::evidence_head(state, node)
     } else {
-        lane_pr(state, lane_id).map(|pr| pr.head_sha.as_str())
+        current_pr(state, lane_id).map(|pr| pr.map(|pr| pr.head_sha.as_str()))
     };
-    let head = head.unwrap_or_default().to_owned();
+    // A corrupt order is logged and one of the blockers; the gate then shows no head.
+    let head = head.ok().flatten().unwrap_or_default().to_owned();
     let gate = v1::LaneGate {
         target: Some(target.clone()),
         eligible: blockers.is_empty(),
@@ -951,10 +941,12 @@ fn completion_rejection(
     if blockers.is_empty() {
         return Ok(None);
     }
-    let kind = [CURRENT_PR_UNKNOWN, USE_LAND_LANE]
-        .into_iter()
-        .find(|kind| blockers.iter().any(|b| b.reason_code == *kind))
-        .unwrap_or("lane_blockers");
+    let use_land_lane = blockers.iter().any(|b| b.reason_code == USE_LAND_LANE);
+    let kind = if use_land_lane {
+        USE_LAND_LANE
+    } else {
+        "lane_blockers"
+    };
     Err(gate_blocked(
         tx.make_ref(kind, &node.id, node.revision),
         blockers.len() as u64,
@@ -983,8 +975,7 @@ fn evidence_binds_to_head(
     attestation: &v1::LaneAttestation,
     record: &v1::RedBeforeGreen,
 ) -> Result<(), Rejection> {
-    let bound = bound_pr(tx.state(), node_id);
-    let bound = bound.map_err(|PrUnknown| current_pr_unknown(tx, node_id))?;
+    let bound = bound_pr(tx.state(), node_id)?;
     let on_pr_head = bound.is_none_or(|pr| pr.head_sha == attestation.head_sha);
     if record.green_at_sha == attestation.head_sha && on_pr_head {
         Ok(())
@@ -1103,7 +1094,7 @@ pub fn land_lane(tx: &mut Tx, request: &v1::LandLaneRequest) -> Decision {
     if let Some(nudged) = completion_rejection(tx, &node, &blockers)? {
         return Ok(nudged);
     }
-    let pr = lane_pr(tx.state(), &lane_id)
+    let pr = current_pr(tx.state(), &lane_id)?
         .cloned()
         .ok_or_else(not_found)?;
     let landing_key = format!("land:{}:{}:{}", pr.repo_id, pr.number, request.head_sha);

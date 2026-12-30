@@ -21,7 +21,7 @@ mod requests;
 pub use models::is_offered;
 use models::{ModelEdit, account_model_edits, model_edits, remember_accounts};
 pub(super) use requests::enqueue_listing;
-pub use requests::{ListingIntent, pending_listings, settle_listing};
+pub use requests::{ListingIntent, UNREADABLE_LISTING, pending_listings, settle_listing};
 
 /// The usable accounts of a harness, each with its probe epoch: a listing is only true for the set it was made with.
 pub type AccountSet = Vec<(String, u64)>;

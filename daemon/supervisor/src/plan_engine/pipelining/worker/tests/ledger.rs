@@ -51,6 +51,26 @@ async fn a_done_or_archived_lane_is_left_alone() {
 }
 
 #[tokio::test]
+async fn a_lane_with_a_corrupt_pr_order_is_retired_and_left_alone() {
+    let lane = Lane::disjoint().await;
+    lane.tx(|tx| {
+        for id in ["pr-1", "pr-2"] {
+            tx.put(v1::PullRequest {
+                r#ref: Some(tx.make_ref("prs", id, 1)),
+                lane_id: N.to_owned(),
+                ..Default::default()
+            });
+        }
+        Ok(())
+    })
+    .await;
+    lane.ask(None).await;
+    assert_eq!(lane.run(StopAt::Settled).await, None);
+    assert_eq!(unfinished(&lane).await, 0);
+    lane.assert_untouched();
+}
+
+#[tokio::test]
 async fn retiring_the_last_row_wakes_its_waiter() {
     let lane = Lane::disjoint().await;
     let key = lane.ask(None).await;

@@ -511,8 +511,6 @@ pub struct Hibernator {
     token_authority: Option<Arc<McpTokenAuthority>>,
     /// The delegated cgroup v2 subtree contained launches join their lease scope in; `Undelegated` joins none.
     scopes: Arc<dyn ScopeFs>,
-    /// Optional boot id override for deterministic reboot tests; production reads `ProcfsHost::boot_id()`.
-    boot_id_override: Option<Option<String>>,
 }
 
 pub use super::session_store::DispatchBlock;
@@ -716,25 +714,11 @@ impl Hibernator {
             ledger: None,
             token_authority: None,
             scopes: Arc::new(Undelegated),
-            boot_id_override: None,
-        }
-    }
-
-    /// Overrides the OS boot id used for reboot-proof verification (tests only).
-    pub fn with_boot_id(mut self, boot_id: Option<String>) -> Self {
-        self.boot_id_override = Some(boot_id);
-        self
-    }
-
-    fn current_boot_id(&self) -> Option<String> {
-        match &self.boot_id_override {
-            Some(overridden) => overridden.clone(),
-            None => crate::process::ProcfsHost::boot_id(),
         }
     }
 
     /// Ensures this OS process holds a process-lifetime verified `flock:v1:` lease inside `state_dir/instances`
-    /// when its daemon fell back to a legacy UUID instance id.
+    /// when its daemon fell back to a bare-UUID instance id.
     fn ensure_self_flock_binding(&self) -> Option<String> {
         let state_dir = self.daemon.state_dir();
         if state_dir.as_os_str().is_empty() {
@@ -2317,25 +2301,10 @@ impl Hibernator {
     pub async fn reconcile_on_boot(
         &self,
     ) -> Result<Vec<(SessionKey, Reconciled)>, HibernationError> {
-        let in_process: std::collections::BTreeSet<String> = self
-            .adapters
-            .iter()
-            .filter(|(_, adapter)| adapter.runtime_class() == RuntimeClass::InProcess)
-            .map(|(harness_key, _)| harness_key.clone())
-            .collect();
-        let fresh_boot = self.fresh_boot();
         let instance = self.instance().to_owned();
-        let boot_id = self.current_boot_id();
         let gone = self.instance_gone();
         store::write(&self.daemon, move |tx| {
-            store::record_boot_absence(
-                tx,
-                &in_process,
-                &instance,
-                &gone,
-                fresh_boot,
-                boot_id.as_deref(),
-            );
+            store::record_boot_absence(tx, &instance, &gone);
             Ok(())
         })
         .await?;
@@ -2922,7 +2891,6 @@ impl Hibernator {
         let probe = key.clone();
         let instance = self.instance().to_owned();
         let fresh_boot = self.fresh_boot();
-        let boot_id = self.current_boot_id();
         let gone = self.instance_gone();
         let claimed = store::write(&self.daemon, move |tx| {
             let Some(row) = store::load(tx.sql, &probe)? else {
@@ -2931,8 +2899,7 @@ impl Hibernator {
             if row.fence() != fence {
                 return Ok(None);
             }
-            let settles =
-                store::owner_settles_on(tx, &probe, &instance, &gone, boot_id.as_deref())?;
+            let settles = store::owner_settles_on(tx, &probe, &instance, &gone)?;
             let turn_open = store::turn_open_on(tx, &probe)?;
             if turn_open && settles.is_none() {
                 return Ok(None);
@@ -2949,14 +2916,7 @@ impl Hibernator {
                         == Some(attempt.session_bind_token.as_str())
             });
             let idle_boot_gone = !turn_open
-                && store::idle_in_process_gone(
-                    tx,
-                    &probe.agent_id,
-                    &instance,
-                    &gone,
-                    fresh_boot,
-                    boot_id.as_deref(),
-                );
+                && store::idle_in_process_gone(tx, &probe.agent_id, &instance, &gone, fresh_boot);
             let epoch = crate::mission::claim_owner_recovery(tx, &probe, hold_id)
                 .map_err(|rejection| StoreError::Corrupt(format!("{rejection:?}")))?;
             Ok(epoch.map(|epoch| {
@@ -3013,14 +2973,12 @@ impl Hibernator {
         let observation_id = Self::observation_id(&handle);
         let target = key.clone();
         let instance = self.instance().to_owned();
-        let boot_id = self.current_boot_id();
         let gone = self.instance_gone();
         let decided = store::write(&self.daemon, move |tx| {
             if !owner_claim_current(tx, &target, claim)? {
                 return Ok(None);
             }
-            let settles =
-                store::owner_settles_on(tx, &target, &instance, &gone, boot_id.as_deref())?;
+            let settles = store::owner_settles_on(tx, &target, &instance, &gone)?;
             if (settles.is_none() && store::turn_open_on(tx, &target)?)
                 || store::settle_interrupted_effects(tx, &target, &observation_id)?.is_none()
             {

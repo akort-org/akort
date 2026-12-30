@@ -11,7 +11,6 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::pipelining::{ReconcileBaseline, gate, hooks};
-use super::pr_order::PrUnknown;
 use super::{contracts, live_node, node_target, review_gates};
 use crate::error::{Rejection, gate_blocked, invalid, issue, not_found};
 use crate::state::{Attestation, DaemonState, FailedEntry};
@@ -443,7 +442,7 @@ pub fn current_attempt(
 }
 
 /// False when a linked PR with a different head binds the lane; decide and every recheck share it.
-fn pr_head_matches(state: &DaemonState, lane_id: &str, head_sha: &str) -> Result<bool, PrUnknown> {
+fn pr_head_matches(state: &DaemonState, lane_id: &str, head_sha: &str) -> Result<bool, Rejection> {
     Ok(review_gates::bound_pr(state, lane_id)?
         .map(|pr| pr.head_sha.as_str())
         .filter(|head| !head.is_empty())
@@ -470,9 +469,7 @@ pub fn plan_verify_lane(tx: &mut Tx, request: &v1::PlanVerifyLaneRequest) -> Dec
     {
         return Err(invalid());
     }
-    if !pr_head_matches(tx.state(), &lane_id, &request.head_sha)
-        .map_err(|PrUnknown| review_gates::current_pr_unknown(tx, &lane_id))?
-    {
+    if !pr_head_matches(tx.state(), &lane_id, &request.head_sha)? {
         return Err(stale());
     }
     let unmet = contracts::required_outputs_blockers(tx.state(), tx.env, &lane_id);

@@ -2609,10 +2609,10 @@ fn authorize_agent_command(
                             v1::StagePurpose::RunSelection,
                             target,
                         )?;
-                        let (ids, _) = decode_run_selection_bytes(&bytes).map_err(|_| {
+                        let rows = decode_run_selection_bytes(&bytes).map_err(|_| {
                             Status::permission_denied("invalid staged run_ready selection")
                         })?;
-                        ids
+                        rows.into_iter().map(|row| row.node_id).collect()
                     } else if !sel.id.is_empty() {
                         if !sel.environment_id.is_empty()
                             && sel.environment_id != target.environment_id

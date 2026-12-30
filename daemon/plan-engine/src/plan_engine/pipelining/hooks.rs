@@ -259,7 +259,6 @@ pub fn drop_stale_evidence(
         review_gates::invalidate_review(tx, node_id)?;
         // The daemon caused this re-review, so it must not run the lane into the review-round cap.
         tx.internal().nodes.modify(node_id, |meta| {
-            meta.review_rounds_seeded = true;
             meta.review_rounds = meta.review_rounds.min(1);
         });
     }

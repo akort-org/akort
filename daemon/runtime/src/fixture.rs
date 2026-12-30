@@ -208,6 +208,8 @@ fn pin(tx: &mut Tx, agent_id: &str, route: v1::RouteTarget, account_key: &str, g
         inference_slot_lease_id: None,
     };
     let pin_ref = record.r#ref.clone();
+    akort_daemon_authz::agent_tokens::record_issued_pin(tx, agent_id, generation)
+        .expect("a seeded pin records its issued generation");
     tx.put(record);
     if let Some(mut agent) = tx.get::<v1::Agent>(agent_id).cloned() {
         agent.pin_ref = pin_ref;
@@ -223,7 +225,7 @@ pub fn seed(tx: &mut Tx) -> Result<(), crate::error::Rejection> {
     seed_environments(tx);
     seed_projects_and_agents(tx);
     seed_missions(tx);
-    seed_coordinator(tx);
+    seed_coordinator(tx)?;
     seed_requests(tx);
     seed_plan(tx)?;
     seed_prs(tx)?;
@@ -648,7 +650,7 @@ fn seed_missions(tx: &mut Tx) {
     }
 }
 
-fn seed_coordinator(tx: &mut Tx) {
+fn seed_coordinator(tx: &mut Tx) -> Result<(), crate::error::Rejection> {
     let waves = [
         (WAVE_01, 1u64, 3u64, 3u64, true),
         (WAVE_02, 2, 4, 4, true),
@@ -1045,9 +1047,11 @@ fn seed_coordinator(tx: &mut Tx) {
             folded_at: Some(ts(folded)),
         });
     }
+    let rule_id = "rule-3-prs-every-30m";
+    crate::mission::watchers::insert_cursor(tx, WATCHER_PRS, rule_id, 1)?;
     tx.put(v1::Watcher {
         r#ref: r(tx, "watchers", WATCHER_PRS),
-        rule_ref: r(tx, "watch_rules", "rule-3-prs-every-30m"),
+        rule_ref: r(tx, "watch_rules", rule_id),
         root_id: AGENT_PR_WATCH.to_owned(),
         enabled: true,
         last_run_at: Some(ts(at(10, 30))),
@@ -1077,6 +1081,7 @@ fn seed_coordinator(tx: &mut Tx) {
             started_at: Some(ts(at(10, 40))),
         });
     }
+    Ok(())
 }
 
 fn seed_requests(tx: &mut Tx) {
@@ -1187,7 +1192,6 @@ fn plan_node(tx: &mut Tx, seed: &NodeSeed<'_>, attestation: Option<Attestation>)
             ownership_version,
             attestation,
             review_rounds: 0,
-            review_rounds_seeded: false,
             review_round_override: None,
             rereview_after_generation: None,
             last_approve_generation: None,

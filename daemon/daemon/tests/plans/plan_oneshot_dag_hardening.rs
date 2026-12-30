@@ -14,6 +14,7 @@ use akort_daemon::mesh::SecretVault;
 use akort_daemon::plan_engine::shape::validate_plan;
 use akort_daemon::pr_sync::{
     GITHUB, OUTBOX_KIND_LAND_LANE, drain_forge_outbox, github::GithubClient, token_key,
+    vault_record,
 };
 use akort_daemon::state::{AgentMeta, MissionMeta};
 use akort_daemon::v1;
@@ -953,7 +954,10 @@ async fn r2_p1_4_pr_landing_cleanup_hands_off_planned_locks_to_dependent() {
     .expect("seed landing");
     let vault = MemoryVault::new();
     vault
-        .put(&token_key(GITHUB), b"tok-test")
+        .put(
+            &token_key(GITHUB),
+            vault_record("env:GH_TOKEN", "tok-test").as_bytes(),
+        )
         .await
         .expect("vault put");
     let report = drain_forge_outbox(&d, &GithubClient::new(), vault.as_ref())

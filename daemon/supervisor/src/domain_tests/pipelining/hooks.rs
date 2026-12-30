@@ -334,7 +334,7 @@ async fn mark_done(f: &Fixture, admitted: bool) -> Result<(), Rejection> {
         let tip = if admitted {
             TipAdmission::Tip {
                 repo: RepoBinding::current(tx, P)?.expect("bound repository"),
-                locator: locator(tx.state(), &node).expect("marked branch"),
+                locator: locator(tx.state(), &node)?.expect("marked branch"),
                 tip: sha('3'),
             }
         } else {

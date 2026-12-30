@@ -13,6 +13,7 @@ use crate::design::gate::{WitnessCheck, WitnessPass};
 use crate::error::{
     DaemonError, gate_blocked, invalid, issue, not_found, revision_conflict, unsupported,
 };
+use crate::mission::watchers::insert_cursor;
 use crate::mission::{
     bump, enum_field, expect_revision, meta, mission_of_agent, pause_phase, refresh_mission,
     required, revision, set_agent_state, target,
@@ -52,8 +53,8 @@ use grants::unsettled_claims;
 use pipelining::launch::LaunchKind;
 use review_gates::prerequisite_blockers;
 pub use review_gates::{
-    blockers_for, context_window_for, family_of, lane_blockers, lane_gate, lane_gate_with_blockers,
-    lane_pr, untriaged,
+    blockers_for, context_window_for, current_pr, family_of, lane_blockers, lane_gate,
+    lane_gate_with_blockers, untriaged,
 };
 #[doc(hidden)]
 pub use review_gates::{
@@ -320,32 +321,30 @@ fn decode_run_selection(
 ) -> Result<BTreeSet<String>, crate::error::Rejection> {
     if selection_ref.kind == STAGED_BATCH_KIND {
         let bytes = read_sealed(tx, selection_ref, v1::StagePurpose::RunSelection, consumer)?;
-        let (ids, preconditions) = decode_run_selection_bytes(&bytes)?;
-        for id in &ids {
+        let preconditions = decode_run_selection_bytes(&bytes)?;
+        for item in &preconditions {
             if tx
                 .internal_ref()
                 .nodes
-                .get(id)
+                .get(&item.node_id)
                 .is_some_and(|meta| !meta.mission_id.is_empty() && meta.mission_id != mission_id)
             {
                 return Err(issue(IssueCode::PermissionDenied));
             }
         }
-        if let Some(preconditions) = preconditions {
-            for item in preconditions {
-                if item.expected_revision != 0
-                    && let Some(node) = tx.get::<v1::PlanNode>(&item.node_id)
-                    && node.revision != item.expected_revision
-                {
-                    return Err(revision_conflict(node.revision).with_winner(tx.make_ref(
-                        "plan_nodes",
-                        &node.id,
-                        node.revision,
-                    )));
-                }
+        for item in &preconditions {
+            if item.expected_revision != 0
+                && let Some(node) = tx.get::<v1::PlanNode>(&item.node_id)
+                && node.revision != item.expected_revision
+            {
+                return Err(revision_conflict(node.revision).with_winner(tx.make_ref(
+                    "plan_nodes",
+                    &node.id,
+                    node.revision,
+                )));
             }
         }
-        return Ok(ids);
+        return Ok(preconditions.into_iter().map(|item| item.node_id).collect());
     }
     if selection_ref.id.is_empty() {
         return Err(invalid());
@@ -2480,8 +2479,8 @@ pub(crate) fn link_pr(tx: &mut Tx, request: &v1::LinkPrRequest) -> Decision {
             existing.r#ref.clone().unwrap_or_default(),
         ));
     }
+    pr_order::on_linked(tx, &lane_id, &id)?;
     let linked = tx.get::<v1::PullRequest>(&id).cloned();
-    let relinked = linked.is_some();
     let mut pr = linked.unwrap_or_else(|| v1::PullRequest {
         r#ref: Some(tx.make_ref("prs", &id, 0)),
         forge_key: "github".to_owned(),
@@ -2495,11 +2494,6 @@ pub(crate) fn link_pr(tx: &mut Tx, request: &v1::LinkPrRequest) -> Decision {
     let rev = bump(&mut pr.r#ref);
     let result = pr.r#ref.clone();
     tx.put(pr);
-    if relinked {
-        pr_order::on_relinked(tx, &lane_id, &id);
-    } else {
-        pr_order::on_linked(tx, &lane_id, &id);
-    }
     Ok(Accepted::completed(rev, result))
 }
 
@@ -2532,6 +2526,10 @@ pub fn watch_pr(tx: &mut Tx, request: &v1::WatchPrRequest) -> Decision {
         watcher.enabled = any_watched;
         let agent_id = watcher.root_id.clone();
         bump(&mut watcher.r#ref);
+        if any_watched {
+            let rule_id = ref_id(&watcher.rule_ref);
+            insert_cursor(tx, "watcher-prs", &rule_id, watcher.generation)?;
+        }
         tx.put(watcher);
         let next_state = if any_watched {
             v1::AgentState::Waiting

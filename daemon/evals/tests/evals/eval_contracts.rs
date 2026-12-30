@@ -13,7 +13,7 @@ use akort_daemon::mcp::{
 };
 use akort_daemon::{AkortDaemon, DaemonConfig, v1};
 use akort_evals::{
-    EXPECTED_COUNTS, adapters, is_coordinator, listed_tool_names, listed_tools, role_tools_case,
+    EXPECTED_COUNTS, is_coordinator, listed_tool_names, listed_tools, role_tools_case,
     schema_token_cap, schema_tokens,
 };
 
@@ -22,31 +22,29 @@ const COORDINATOR_SCHEMA_CAP: usize = 2_800;
 const DOC_BODY_SENTINEL: &str = "ARCHITECTURE-DOC-BODY-SENTINEL-";
 
 #[test]
-fn tools_list_matches_the_hand_transcribed_list_for_every_role_and_adapter() {
+fn tools_list_matches_the_hand_transcribed_list_for_every_role() {
     let expected = role_tools_case();
     assert_eq!(expected.len(), CanonicalRole::ALL.len());
-    for adapter in adapters() {
-        for (role, count) in CanonicalRole::ALL.into_iter().zip(EXPECTED_COUNTS) {
-            let want: BTreeSet<String> = expected
-                .get(role.as_str())
-                .unwrap_or_else(|| panic!("role_tools.json lacks {}", role.as_str()))
-                .iter()
-                .cloned()
-                .collect();
-            let instructions = build_role_instructions(role, &[adapter]);
-            instructions.verify_bounds().expect("bounds");
-            let got = listed_tool_names(role);
-            assert_eq!(
-                got,
-                want,
-                "{adapter}/{}: missing {:?}, extra {:?}",
-                role.as_str(),
-                want.difference(&got).collect::<Vec<_>>(),
-                got.difference(&want).collect::<Vec<_>>()
-            );
-            assert_eq!(got.len(), count, "{adapter}/{}", role.as_str());
-            assert_eq!(listed_tools(role).len(), count, "{}", role.as_str());
-        }
+    for (role, count) in CanonicalRole::ALL.into_iter().zip(EXPECTED_COUNTS) {
+        let want: BTreeSet<String> = expected
+            .get(role.as_str())
+            .unwrap_or_else(|| panic!("role_tools.json lacks {}", role.as_str()))
+            .iter()
+            .cloned()
+            .collect();
+        let instructions = build_role_instructions(role);
+        instructions.verify_bounds().expect("bounds");
+        let got = listed_tool_names(role);
+        assert_eq!(
+            got,
+            want,
+            "{}: missing {:?}, extra {:?}",
+            role.as_str(),
+            want.difference(&got).collect::<Vec<_>>(),
+            got.difference(&want).collect::<Vec<_>>()
+        );
+        assert_eq!(got.len(), count, "{}", role.as_str());
+        assert_eq!(listed_tools(role).len(), count, "{}", role.as_str());
     }
 }
 
@@ -65,19 +63,17 @@ fn every_instruction_section_is_under_the_hard_byte_limit() {
         interaction_mode: None,
         stages: vec![],
     };
-    for adapter in adapters() {
-        for role in CanonicalRole::ALL {
-            let instructions = build_role_instructions(role, &[adapter]).with_session_context(&ctx);
-            instructions.verify_bounds().expect("bounds");
-            for section in &instructions.sections {
-                assert!(
-                    section.byte_len() < 4_000 && section.byte_len() <= MAX_SECTION_BYTES,
-                    "{adapter}/{}/{} is {} bytes",
-                    role.as_str(),
-                    section.id,
-                    section.byte_len()
-                );
-            }
+    for role in CanonicalRole::ALL {
+        let instructions = build_role_instructions(role).with_session_context(&ctx);
+        instructions.verify_bounds().expect("bounds");
+        for section in &instructions.sections {
+            assert!(
+                section.byte_len() < 4_000 && section.byte_len() <= MAX_SECTION_BYTES,
+                "{}/{} is {} bytes",
+                role.as_str(),
+                section.id,
+                section.byte_len()
+            );
         }
     }
 }
@@ -200,32 +196,30 @@ fn turn_one_header_carries_no_doc_bodies() {
         interaction_mode: None,
         stages: vec![],
     };
-    for adapter in adapters() {
-        for role in CanonicalRole::ALL {
-            let instructions = build_role_instructions(role, &[adapter])
-                .with_session_context(&ctx)
-                .with_doc_hints(&hints);
-            let rendered = instructions.render();
-            assert!(
-                !rendered.contains("<roles>"),
-                "{} dumps a role catalog",
-                role.as_str()
-            );
-            let pointer = instructions
-                .sections
-                .iter()
-                .find(|s| s.id == "matching_doc_ids")
-                .expect("doc pointer section");
-            assert!(
-                estimate_tokens(&pointer.body) <= MAX_DOC_HINT_TOKENS,
-                "{}: {} tokens",
-                role.as_str(),
-                estimate_tokens(&pointer.body)
-            );
-            assert!(pointer.body.contains("[kind=invariant] doc-invariants"));
-            assert!(!instructions.static_prefix().contains("doc-invariants"));
-            assert!(!instructions.static_prefix().contains("Matching Docs"));
-        }
+    for role in CanonicalRole::ALL {
+        let instructions = build_role_instructions(role)
+            .with_session_context(&ctx)
+            .with_doc_hints(&hints);
+        let rendered = instructions.render();
+        assert!(
+            !rendered.contains("<roles>"),
+            "{} dumps a role catalog",
+            role.as_str()
+        );
+        let pointer = instructions
+            .sections
+            .iter()
+            .find(|s| s.id == "matching_doc_ids")
+            .expect("doc pointer section");
+        assert!(
+            estimate_tokens(&pointer.body) <= MAX_DOC_HINT_TOKENS,
+            "{}: {} tokens",
+            role.as_str(),
+            estimate_tokens(&pointer.body)
+        );
+        assert!(pointer.body.contains("[kind=invariant] doc-invariants"));
+        assert!(!instructions.static_prefix().contains("doc-invariants"));
+        assert!(!instructions.static_prefix().contains("Matching Docs"));
     }
 }
 
@@ -307,28 +301,25 @@ async fn turn_one_launch_prompt_points_at_seeded_docs_without_their_bodies() {
         interaction_mode: None,
         stages: vec![],
     };
-    for adapter in adapters() {
-        for role in CanonicalRole::ALL {
-            let instructions =
-                build_role_instructions(role, &[adapter]).for_turn_one(&ctx, &source);
-            let rendered = instructions.render();
-            assert!(
-                !rendered.contains(DOC_BODY_SENTINEL),
-                "{}: doc body leaked",
-                role.as_str()
-            );
-            let pointer = instructions
-                .sections
-                .iter()
-                .find(|s| s.id == "matching_doc_ids")
-                .unwrap_or_else(|| panic!("{}: seeded doc produced no hint", role.as_str()));
-            assert!(
-                pointer.body.contains("stream.inv"),
-                "{}: {}",
-                role.as_str(),
-                pointer.body
-            );
-        }
+    for role in CanonicalRole::ALL {
+        let instructions = build_role_instructions(role).for_turn_one(&ctx, &source);
+        let rendered = instructions.render();
+        assert!(
+            !rendered.contains(DOC_BODY_SENTINEL),
+            "{}: doc body leaked",
+            role.as_str()
+        );
+        let pointer = instructions
+            .sections
+            .iter()
+            .find(|s| s.id == "matching_doc_ids")
+            .unwrap_or_else(|| panic!("{}: seeded doc produced no hint", role.as_str()));
+        assert!(
+            pointer.body.contains("stream.inv"),
+            "{}: {}",
+            role.as_str(),
+            pointer.body
+        );
     }
     daemon.shutdown();
     let _ = std::fs::remove_dir_all(&dir);

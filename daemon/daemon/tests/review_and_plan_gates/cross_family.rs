@@ -1099,29 +1099,6 @@ async fn a_spec_review_recheck_passes_authz_and_submit_alike() {
 }
 
 #[tokio::test]
-async fn an_upgraded_node_seeds_its_rounds_from_review_history() {
-    let dir = TestDir::new("rounds-seed");
-    let daemon = open_seeded(&dir, clock());
-    assert_eq!(plan_node(&daemon, ids::NODE_MAP_VIEW).review_count, 2);
-    assert_eq!(review_rounds(&daemon, ids::NODE_MAP_VIEW), 0);
-    let reviewer = bound_reviewer(&daemon, ids::NODE_MAP_VIEW, None, false).await;
-    let third = bound_submit(
-        &daemon,
-        &reviewer,
-        ids::NODE_MAP_VIEW,
-        v1::Verdict::Approve,
-        vec![],
-    )
-    .await
-    .expect("submit");
-    assert_rejected(&third, IssueCode::GateBlocked);
-    assert_eq!(
-        blocker_kind(&third).as_deref(),
-        Some(review_gates::REVIEW_ROUND_CAP)
-    );
-}
-
-#[tokio::test]
 async fn an_owner_review_spends_no_reviewer_round() {
     let dir = TestDir::new("rounds-owner");
     let daemon = open_seeded(&dir, clock());

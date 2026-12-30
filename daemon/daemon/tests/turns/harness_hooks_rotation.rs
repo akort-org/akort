@@ -617,7 +617,7 @@ async fn t8b_blocked_apply_keeps_settle_and_pending() {
         tx.sql
             .execute(
                 "INSERT INTO outbox (intent_key, kind, target_kind, target_id, payload, state, created_cursor)
-                 VALUES ('send:queued', 'send_agent', 'agents', ?1, X'7B7D', 'pending', 0)",
+                 VALUES ('send:queued', 'send_agent', 'agents', ?1, CAST(json_object('origin', json_object('turn_gen', 1, 'pin_gen', 1)) AS BLOB), 'pending', 0)",
                 params![LEAD],
             )
             .unwrap();

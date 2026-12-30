@@ -9,13 +9,9 @@ fn is(source: &v1::AccountSource, kind: v1::AccountSourceKind) -> bool {
     source.kind == Some(kind as i32)
 }
 
-/// The daemon's `ensure_usable_address`: a new or changed local endpoint must be one that can route.
-pub(crate) fn admit_address(
-    source: &v1::AccountSource,
-    current: Option<&v1::AccountSource>,
-) -> Result<(), Rejection> {
-    let unchanged = current.is_some_and(|current| current.base_url == source.base_url);
-    if source.harness_key != "local_v1" || !is(source, Custom) || unchanged {
+/// The daemon's `ensure_usable_address`: a local endpoint must be one that can route.
+pub(crate) fn admit_address(source: &v1::AccountSource) -> Result<(), Rejection> {
+    if source.harness_key != "local_v1" || !is(source, Custom) {
         return Ok(());
     }
     let address = source.base_url.as_deref().unwrap_or_default();
@@ -36,7 +32,7 @@ pub(crate) fn admit_identity(source: &v1::AccountSource) -> Result<(), Rejection
     }
 }
 
-/// An update keeps the source's kind and a CLIProxy base, and only moves a local endpoint to a usable address.
+/// An update keeps the source's kind and a CLIProxy base, and needs a usable local endpoint address.
 pub(crate) fn admit_update(
     wanted: &v1::AccountSource,
     current: &v1::AccountSource,
@@ -45,7 +41,7 @@ pub(crate) fn admit_update(
     if wanted.kind != current.kind || moves_proxy {
         return Err(issue(v1::IssueCode::InvalidArgument));
     }
-    admit_address(wanted, Some(current))
+    admit_address(wanted)
 }
 
 #[cfg(test)]

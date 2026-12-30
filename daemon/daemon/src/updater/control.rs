@@ -10,7 +10,7 @@ pub use akort_daemon_updater::updater::control::{
     DEFAULT_STABLE_MANIFEST_URL, DESKTOP_HANDOFF_CLAIM_PREFIX, DESKTOP_HANDOFF_CONSUMED_FILE,
     DESKTOP_HANDOFF_FAILED_FILE, DESKTOP_HANDOFF_FILE, DESKTOP_HANDOFF_LOCK_FILE,
     DESKTOP_HANDOFF_SCHEMA_VERSION, DaemonActivationOutcome, DesktopHandoffClaim,
-    DesktopHandoffRecord, DesktopHandoffVerifyOptions, MAX_DRAIN_GRACE_SECS, PENDING_RPCS,
+    DesktopHandoffRecord, DesktopHandoffVerifyOptions, MAX_DRAIN_GRACE_SECS,
     PendingDaemonActivation, UpdaterOverrideGuard, UpdaterRuntimeOverrides, check_saved_state,
     claim_desktop_handoff, claim_desktop_handoff_with, complete_desktop_handoff_if_installed,
     install_runtime_overrides, read_desktop_handoff, read_desktop_handoff_with,

@@ -1000,15 +1000,8 @@ fn egress_policy(trusted: &[SocketAddr]) -> EgressPolicy {
 
 /// Parses a secret source (`env:NAME` or `file:/abs`); errors never echo the value.
 fn parse_secret_ref(spec: &str, flag: &str) -> Result<SecretRef, String> {
-    let valid_env = |name: &str| {
-        if flag == "--route-endpoint" {
-            is_legacy_env_ref(name)
-        } else {
-            is_env_name(name)
-        }
-    };
     match spec.split_once(':') {
-        Some(("env", name)) if valid_env(name) => Ok(SecretRef::Env(name.to_owned())),
+        Some(("env", name)) if is_env_name(name) => Ok(SecretRef::Env(name.to_owned())),
         Some(("file", path)) if akort_proto::is_valid_secret_path(path) => {
             Ok(SecretRef::File(path.to_owned()))
         }
@@ -1024,10 +1017,6 @@ fn is_env_name(name: &str) -> bool {
         .next()
         .is_some_and(|byte| byte.is_ascii_alphabetic() || byte == b'_')
         && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
-}
-
-fn is_legacy_env_ref(name: &str) -> bool {
-    !name.is_empty() && !name.chars().any(|c| c == '=' || c.is_control())
 }
 
 /// Parses one `--forge-token`; errors never echo the value, which may be a pasted token.
@@ -2272,9 +2261,6 @@ async fn run(
             )),
             std::sync::Arc::new(akort_daemon::harness::pool::UsageRecorder::new(
                 daemon.clone(),
-                std::sync::Arc::new(akort_daemon::telemetry::UsageCallWriter::new(
-                    daemon.clone(),
-                )),
             )),
         ]));
     let agent_sockets = akort_daemon::harness::agent_sockets::AgentSockets::new(
@@ -2997,14 +2983,10 @@ mod tests {
     }
 
     #[test]
-    fn route_endpoint_secret_keeps_legacy_hyphenated_env_names_but_rejects_assignments_and_blanks()
-    {
+    fn secret_env_names_refuse_hyphens_assignments_and_blanks_without_echoing_them() {
         let hyphenated =
-            route_endpoint_entry("acct=https://example.com;secret=env:ROUTE-API-KEY").unwrap();
-        assert_eq!(
-            hyphenated.1.secret,
-            Some(SecretRef::Env("ROUTE-API-KEY".into()))
-        );
+            route_endpoint_entry("acct=https://example.com;secret=env:ROUTE-API-KEY").unwrap_err();
+        assert!(!hyphenated.contains("ROUTE-API-KEY"), "{hyphenated}");
 
         let assigned =
             route_endpoint_entry("acct=https://example.com;secret=env:KEY=hunter2").unwrap_err();
@@ -3157,11 +3139,12 @@ mod tests {
     }
 
     fn held_agent(account: &str) -> akort_daemon::state::AgentMeta {
-        let mut meta: akort_daemon::state::AgentMeta = serde_json::from_value(serde_json::json!({
-            "mission_id": "m", "turn_id": "t", "explicit_stop": false, "recovery_paused": false,
-            "failback_pending": false, "route_ordinal": 0, "reconnect_attempts": 0, "ordinal": 0
-        }))
-        .unwrap();
+        let mut meta = akort_daemon::state::AgentMeta {
+            mission_id: "m".into(),
+            turn_id: "t".into(),
+            turn_generation: 1,
+            ..Default::default()
+        };
         meta.hold = Some(akort_daemon::state::AgentHold {
             reason: akort_daemon::state::HoldReason::Outage {
                 account: account.to_owned(),
