@@ -4,19 +4,19 @@ use akort_client::shadow::atlas::{IMPORT_SHADOW_CLAUDE as CLAUDE, IMPORT_SHADOW_
 use gpui::TestAppContext;
 
 use super::host::Setup;
-use super::{discard, error_of, folder, import, listed, run};
+use super::{GONE, discard, error_of, folder, import, listed, run};
 use crate::session::HistoryImportPhase::{Cancelled, Failed, Queued, Running, Succeeded};
-use crate::session::{ToastKind, WorkspaceImportOp};
+use crate::session::{OnboardingBatchPhase, ToastKind, WorkspaceImportOp};
 use crate::test_support::TestDir;
 use crate::v1;
 
 const CHANGED: &str = "the selection was changed elsewhere; review it and import again";
 
-fn item_id(item: &v1::ImportItem) -> String {
+pub(super) fn item_id(item: &v1::ImportItem) -> String {
     item.r#ref.as_ref().expect("a ref").id.clone()
 }
 
-fn import_items(setup: &Setup, id: &str, ids: Vec<String>) -> WorkspaceImportOp {
+pub(super) fn import_items(setup: &Setup, id: &str, ids: Vec<String>) -> WorkspaceImportOp {
     WorkspaceImportOp::StageAndCommit {
         label: id.into(),
         manifest_ref: setup.manifest_ref(id),
@@ -25,7 +25,7 @@ fn import_items(setup: &Setup, id: &str, ids: Vec<String>) -> WorkspaceImportOp 
     }
 }
 
-fn commit(setup: &Setup, id: &str) -> WorkspaceImportOp {
+pub(super) fn commit(setup: &Setup, id: &str) -> WorkspaceImportOp {
     WorkspaceImportOp::CommitStaged {
         label: id.into(),
         manifest_ref: setup.manifest_ref(id),
@@ -107,7 +107,7 @@ fn a_manifest_committed_with_fewer_items_is_no_success(cx: &mut TestAppContext) 
     setup.finish(cx);
     assert_eq!(setup.phases(cx), listed(&[(CODEX, Failed)]));
     setup.session.read_with(cx, |s, _| {
-        assert!(error_of(s, CODEX).starts_with("another selection"));
+        assert!(error_of(s, CODEX).contains("without some of the selected items"));
     });
 }
 
@@ -197,7 +197,11 @@ fn a_running_import_keeps_its_selection_and_says_so(cx: &mut TestAppContext) {
     assert_eq!(info_titles(&setup, cx), std::slice::from_ref(&title));
     let dropped = vec![discard(&setup, CLAUDE)];
     run(&setup, cx, Vec::new(), dropped);
-    assert_eq!(info_titles(&setup, cx), [title.clone(), title]);
+    assert_eq!(
+        info_titles(&setup, cx),
+        [title],
+        "a late discard is only logged"
+    );
 
     release.send(()).expect("the commit waits");
     setup.finish(cx);
@@ -261,4 +265,95 @@ fn ops_made_for_another_revision_touch_nothing(cx: &mut TestAppContext) {
             .read_with(cx, |s, _| assert_eq!(error_of(s, CODEX), CHANGED));
     }
     assert_eq!(setup.calls(), [format!("stage {CODEX}")], "only the host's");
+}
+
+#[gpui::test]
+fn a_plan_that_cannot_open_leaves_the_queued_history_alone(cx: &mut TestAppContext) {
+    for is_discard in [false, true] {
+        let setup = Setup::open(cx);
+        let items = setup.read_import(CODEX);
+        let release = setup.hold_commit(CLAUDE);
+        let first = vec![import(&setup, CLAUDE), import(&setup, CODEX)];
+        run(&setup, cx, Vec::new(), first);
+        setup.settle(cx);
+        let second = match is_discard {
+            true => discard(&setup, CODEX),
+            false => import_items(&setup, CODEX, vec![item_id(&items[0])]),
+        };
+        run(&setup, cx, vec![folder(GONE, false)], vec![second]);
+        setup.until(cx, |s| {
+            s.onboarding_workspaces_batch.phase == OnboardingBatchPhase::Failed
+        });
+        let waiting = [(CLAUDE, Running), (CODEX, Queued)];
+        assert_eq!(setup.phases(cx), listed(&waiting));
+        assert!(info_titles(&setup, cx).is_empty());
+
+        release.send(()).expect("the commit waits");
+        setup.finish(cx);
+        let done = [(CLAUDE, Succeeded), (CODEX, Succeeded)];
+        assert_eq!(setup.phases(cx), listed(&done));
+        assert_eq!(selected(&setup.read_import(CODEX)), items.len());
+        assert_eq!(setup.count_all("cancel"), 0);
+        assert_eq!(info_titles(&setup, cx), ["History imported"]);
+    }
+}
+
+#[gpui::test]
+fn a_failed_plan_keeps_an_earlier_discard(cx: &mut TestAppContext) {
+    let setup = Setup::open(cx);
+    let release = setup.hold_commit(CLAUDE);
+    let first = vec![import(&setup, CLAUDE), discard(&setup, CODEX)];
+    run(&setup, cx, Vec::new(), first);
+    setup.settle(cx);
+    let second = vec![import(&setup, CODEX)];
+    run(&setup, cx, vec![folder(GONE, false)], second);
+    setup.settle(cx);
+    release.send(()).expect("the commit waits");
+    setup.finish(cx);
+    assert_eq!(setup.status(CODEX), v1::ImportStatus::Cancelled);
+}
+
+#[gpui::test]
+fn a_change_that_opens_after_its_import_ran_is_not_applied(cx: &mut TestAppContext) {
+    for (is_discard, is_running) in [(false, false), (false, true), (true, false), (true, true)] {
+        let setup = Setup::open(cx);
+        let items = setup.read_import(CODEX);
+        let release_claude = setup.hold_commit(CLAUDE);
+        let release_codex = setup.hold_commit(CODEX);
+        let first = vec![import(&setup, CLAUDE), import(&setup, CODEX)];
+        run(&setup, cx, Vec::new(), first);
+        setup.settle(cx);
+
+        let dir = TestDir::new();
+        let path = dir.path().to_string_lossy().into_owned();
+        setup.seed_folder(&path);
+        let release_open = setup.hold(&format!("preview {path}"));
+        let second = match is_discard {
+            true => discard(&setup, CODEX),
+            false => import_items(&setup, CODEX, vec![item_id(&items[0])]),
+        };
+        run(&setup, cx, vec![folder(&path, false)], vec![second]);
+        release_claude.send(()).expect("the commit waits");
+        setup.settle(cx);
+        let mut release_codex = Some(release_codex);
+        if !is_running {
+            let release = release_codex.take().expect("held");
+            release.send(()).expect("the commit waits");
+            setup.until(cx, |s| !s.history_import.is_active());
+        }
+        release_open.send(()).expect("the folder waits");
+        setup.until(cx, |s| {
+            s.onboarding_workspaces_batch.phase == OnboardingBatchPhase::Succeeded
+        });
+        drop(release_codex);
+        setup.finish(cx);
+
+        let done = [(CLAUDE, Succeeded), (CODEX, Succeeded)];
+        assert_eq!(setup.phases(cx), listed(&done));
+        assert_eq!(selected(&setup.read_import(CODEX)), items.len());
+        let commits = setup.count(&format!("commit {CODEX}"));
+        assert_eq!((commits, setup.count_all("cancel")), (1, 0));
+        let title = format!("Changed {CODEX} selection not applied");
+        assert_eq!(info_titles(&setup, cx).contains(&title), !is_discard);
+    }
 }

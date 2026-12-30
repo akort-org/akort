@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use gpui::Context;
 
-use super::history_reconcile::{refresh_imported, run_history_op};
+use super::history_reconcile::{everything_previewed, refresh_imported, run_history_op};
 use super::import_ops::ImportProgress;
 use super::{DesktopSession, WorkspaceImportOp};
 use crate::v1;
@@ -231,9 +231,17 @@ struct HistoryWork {
     is_cleanup: bool,
 }
 
-/// The history ops of a plan that go on once its workspaces are open.
+struct AcceptedOp {
+    id: String,
+    op: WorkspaceImportOp,
+    /// Set if an import of the manifest was queued or running: whether it asked for the same.
+    met_same: Option<bool>,
+    everything: Option<BTreeSet<String>>,
+}
+
+/// The history ops of a plan and what they met; nothing changes before its workspaces are open.
 pub(super) struct AcceptedHistory {
-    ops: Vec<WorkspaceImportOp>,
+    ops: Vec<AcceptedOp>,
     /// The last run, when it was over at acceptance: unless another one ran since, its list makes way.
     ended_run: Option<u64>,
 }
@@ -309,62 +317,82 @@ impl DesktopSession {
             || self.history_import.is_active()
     }
 
-    /// Settles a plan's history against the imports that are queued or running right now.
-    pub(super) fn accept_history(
-        &mut self,
-        ops: Vec<WorkspaceImportOp>,
-        cx: &mut Context<Self>,
-    ) -> AcceptedHistory {
+    /// Remembers what a plan's history meets now, because a plan that cannot open must leave all of it alone.
+    pub(super) fn accept_history(&self, ops: Vec<WorkspaceImportOp>) -> AcceptedHistory {
         let is_idle = self.history_runner.live.is_none();
-        let ended_run = is_idle.then_some(self.history_runner.seq);
-        for op in ops.iter().filter(|op| !op.is_cleanup()) {
-            if let Some(wanted) = op.manifest_ref() {
-                self.history_runner.drop_cleanup(&wanted.id);
-            }
+        let accept = |op: WorkspaceImportOp| {
+            let Some(id) = op.manifest_ref().map(|r| r.id.clone()) else {
+                tracing::error!(label = op.label(), "a history import names no manifest");
+                return None;
+            };
+            let active = self.history_import.active_source(&id);
+            Some(AcceptedOp {
+                met_same: active.map(|met| asks_same(&met.op, &op, &self.import_items(&id))),
+                everything: everything_previewed(&op, &self.snapshot),
+                id,
+                op,
+            })
+        };
+        AcceptedHistory {
+            ops: ops.into_iter().filter_map(accept).collect(),
+            ended_run: is_idle.then_some(self.history_runner.seq),
         }
-        let ops = ops
-            .into_iter()
-            .filter_map(|op| self.settle_with_active(op, cx))
-            .collect();
-        AcceptedHistory { ops, ended_run }
     }
 
-    /// Returns `op` if no active import of its manifest takes care of it.
-    fn settle_with_active(
+    /// Returns the op if it still has to be queued after what the import it met has done since.
+    fn settle_with_known(
         &mut self,
-        op: WorkspaceImportOp,
+        accepted: AcceptedOp,
         cx: &mut Context<Self>,
-    ) -> Option<WorkspaceImportOp> {
-        let Some(id) = op.manifest_ref().map(|r| r.id.clone()) else {
-            tracing::error!(label = op.label(), "a history import names no manifest");
-            return None;
+    ) -> Option<AcceptedOp> {
+        use HistoryImportPhase::{Cancelled, Failed, Queued, Running, Succeeded};
+        let id = accepted.id.as_str();
+        let mut sources = self.history_import.sources.iter();
+        let Some(known) = sources.find(|known| known.id == id) else {
+            return Some(accepted);
         };
-        let Some(active) = self.history_import.active_source(&id) else {
-            return Some(op);
+        let phase = known.phase;
+        // A retry can have started it while the workspaces opened.
+        let met_same = accepted.met_same.or_else(|| {
+            let is_active = known.is_active();
+            is_active.then(|| {
+                let items = self.snapshot.import_items_for_manifest(id);
+                asks_same(&known.op, &accepted.op, &items)
+            })
+        });
+        let Some(is_same) = met_same else {
+            return Some(accepted);
         };
-        let is_queued = active.can_cancel();
-        let is_same = asks_same(&active.op, &op, &self.import_items(&id));
-        if is_queued && op.is_cleanup() {
-            self.cancel_history_import(&id, cx);
-            return Some(op);
-        }
-        if is_queued {
-            tracing::info!(manifest_id = %id, is_same, "a queued history import takes over the newer request");
-            if let Some(source) = self.history_import.source_mut(&id) {
-                source.op = op;
-                if !is_same {
-                    source.progress = ImportProgress::default();
-                    source.committed_manifest = None;
+        match phase {
+            Queued if accepted.op.is_cleanup() => {
+                self.cancel_history_import(id, cx);
+                return Some(accepted);
+            }
+            Queued => {
+                tracing::info!(manifest_id = %id, is_same, "a queued history import takes over the newer request");
+                if let Some(source) = self.history_import.source_mut(id) {
+                    source.op = accepted.op;
+                    if !is_same {
+                        source.progress = ImportProgress {
+                            everything: accepted.everything,
+                            ..Default::default()
+                        };
+                        source.committed_manifest = None;
+                    }
                 }
             }
-        } else if is_same {
-            tracing::info!(manifest_id = %id, "history of this manifest is already being imported");
-        } else {
-            let label = op.label();
-            tracing::warn!(manifest_id = %id, %label, "a changed selection came too late for a running history import");
-            let title = format!("Changed {label} selection not applied");
-            let detail = "Its history is already being imported with the earlier selection. Preview the source again afterwards to change it.";
-            self.push_info_toast(title, Some(detail.into()), cx);
+            Failed if !is_same && !accepted.op.is_cleanup() => return Some(accepted),
+            Running | Succeeded if !is_same && !accepted.op.is_cleanup() => {
+                let label = accepted.op.label();
+                tracing::warn!(manifest_id = %id, %label, ?phase, "a changed selection came too late for a history import");
+                let title = format!("Changed {label} selection not applied");
+                let detail = "Its history was already being imported with the earlier selection. Preview the source again afterwards to change it.";
+                self.push_info_toast(title, Some(detail.into()), cx);
+            }
+            Running | Succeeded | Failed | Cancelled => {
+                let is_discard = accepted.op.is_cleanup();
+                tracing::info!(manifest_id = %id, ?phase, is_discard, "left a history import as it is");
+            }
         }
         None
     }
@@ -381,17 +409,17 @@ impl DesktopSession {
         if runner.live.is_none() && ended_run == Some(runner.seq) {
             earlier = std::mem::take(&mut self.history_import);
         }
-        for op in ops {
-            // A retry can have started the same manifest while the workspaces opened.
-            let Some(op) = self.settle_with_active(op, cx) else {
+        for accepted in ops {
+            let Some(accepted) = self.settle_with_known(accepted, cx) else {
                 continue;
             };
-            let Some(id) = op.manifest_ref().map(|r| r.id.clone()) else {
-                continue;
-            };
+            let AcceptedOp {
+                id, op, everything, ..
+            } = accepted;
             if !op.is_cleanup() {
                 self.history_runner.drop_cleanup(&id);
                 let mut source = HistoryImportSource::new(id, op);
+                source.progress.everything = everything;
                 let mut ended = self.history_import.sources.iter().chain(&earlier.sources);
                 // Asking again for the same goes on from where that import stopped, like a retry.
                 if let Some(known) = ended.find(|known| known.id == source.id)

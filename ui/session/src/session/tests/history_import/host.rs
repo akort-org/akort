@@ -29,6 +29,7 @@ struct Script {
     refused: Mutex<HashSet<String>>,
     projects_fail: Mutex<bool>,
     projects_end_early: Mutex<bool>,
+    items_end_early: Mutex<bool>,
 }
 
 #[derive(Default)]
@@ -45,6 +46,12 @@ impl Script {
             return Verdict {
                 is_down: *self.projects_fail.lock(),
                 is_cut_short: *self.projects_end_early.lock(),
+                ..Default::default()
+            };
+        }
+        if request.is::<v1::ListImportItemsRequest>() {
+            return Verdict {
+                is_cut_short: *self.items_end_early.lock(),
                 ..Default::default()
             };
         }
@@ -114,10 +121,15 @@ impl ScriptedClient {
                 return Ok(as_answer(refusal).expect("a receipt"));
             }
             let mut answer = ask(inner.as_ref(), request).await?;
-            let list =
-                (&mut answer as &mut dyn Any).downcast_mut::<v1::ListProjectRecordsResponse>();
-            if let Some(list) = list.filter(|_| verdict.is_cut_short) {
-                list.page.get_or_insert_default().has_more = true;
+            let listed = &mut answer as &mut dyn Any;
+            let page = if let Some(list) = listed.downcast_mut::<v1::ListProjectRecordsResponse>() {
+                Some(&mut list.page)
+            } else {
+                let list = listed.downcast_mut::<v1::ListImportItemsResponse>();
+                list.map(|list| &mut list.page)
+            };
+            if let Some(page) = page.filter(|_| verdict.is_cut_short) {
+                page.get_or_insert_default().has_more = true;
             }
             Ok(answer)
         })
@@ -239,6 +251,37 @@ impl Setup {
 
     pub(super) fn end_project_lists_early(&self) {
         *self.script.projects_end_early.lock() = true;
+    }
+
+    pub(super) fn end_item_lists_early(&self) {
+        *self.script.items_end_early.lock() = true;
+    }
+
+    /// Previews a Codex folder with these threads and returns the new manifest's id.
+    pub(super) fn preview_threads(&self, path: &str, threads: &[&str]) -> String {
+        let item = |thread: &&str| {
+            format!(r#"{{"source_path":"{thread}","turns":[{{"assistant":false,"text":"hi"}}]}}"#)
+        };
+        let source = ScenarioInput::SeedImportSource {
+            kind: "codex".into(),
+            path: path.into(),
+            fingerprint: "fp".into(),
+            title: String::new(),
+            item_ids: threads.iter().map(item).collect(),
+        };
+        let source_ref = v1::Ref {
+            kind: "codex".into(),
+            id: path.into(),
+            environment_id: ENV_LOCAL.to_owned(),
+            ..Default::default()
+        };
+        let receipt = self.rt.block_on(async {
+            self.controls.inject(source).await.expect("seeded");
+            self.store.preview_import(source_ref).await
+        });
+        let id = receipt.expect("previewed").result.expect("a manifest").id;
+        self.read_import(&id);
+        id
     }
 
     /// Reads the manifests and the items of `id` into the store.

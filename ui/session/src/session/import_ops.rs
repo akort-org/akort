@@ -23,6 +23,37 @@ pub(super) struct ImportProgress {
     pub(super) replacement: Option<Replacement>,
     /// The manifest whose commit the host completed.
     pub(super) committed: Option<String>,
+    /// For an import of everything: the source paths that were not skipped at preview, which no later listing tells.
+    pub(super) everything: Option<BTreeSet<String>>,
+}
+
+/// True when a committed manifest's item is in Akort. The host deselects duplicates itself, so a verified copy counts anyway.
+pub(super) fn is_imported(item: &v1::ImportItem) -> bool {
+    let disposition = item
+        .disposition
+        .and_then(|raw| v1::ImportItemDisposition::try_from(raw).ok());
+    match disposition {
+        Some(v1::ImportItemDisposition::Imported | v1::ImportItemDisposition::Duplicate) => {
+            item.selected != Some(false)
+        }
+        Some(v1::ImportItemDisposition::Skipped) => item.verified_existing_copy == Some(true),
+        _ => false,
+    }
+}
+
+/// All items of a committed manifest; a part of them proves nothing.
+pub(super) async fn committed_items(
+    store: &AkortStore,
+    manifest_ref: v1::Ref,
+) -> Result<Vec<v1::ImportItem>, String> {
+    let listed = store
+        .import_items(manifest_ref)
+        .await
+        .map_err(|error| format!("the imported items could not be read: {error}"))?;
+    match listed.complete {
+        true => Ok(listed.rows),
+        false => Err("the list of imported items ended early".to_owned()),
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -307,32 +338,10 @@ pub(super) async fn finish_restage(
         }
         return Err(reason);
     }
-    let committed_items = store.import_items(staged).await.map_err(|e| {
-        format!(
-            "{label}: failed to verify committed items ({e}); original staged import was preserved"
-        )
-    })?;
-    if !committed_items.complete {
-        return Err(format!(
-            "{label}: committed item list was truncated; original staged import was preserved"
-        ));
-    }
-    let is_confirmed = |item: &&v1::ImportItem| {
-        let disposition = item
-            .disposition
-            .and_then(|raw| v1::ImportItemDisposition::try_from(raw).ok());
-        item.selected != Some(false)
-            && match disposition {
-                Some(
-                    v1::ImportItemDisposition::Imported | v1::ImportItemDisposition::Duplicate,
-                ) => true,
-                Some(v1::ImportItemDisposition::Skipped) => {
-                    item.verified_existing_copy == Some(true)
-                }
-                _ => false,
-            }
-    };
-    let confirmed = committed_items.rows.iter().filter(is_confirmed);
+    let items = committed_items(store, staged)
+        .await
+        .map_err(|error| format!("{label}: {error}; original staged import was preserved"))?;
+    let confirmed = items.iter().filter(|item| is_imported(item));
     let confirmed: BTreeSet<&str> = confirmed.map(|item| item.source_path.as_str()).collect();
     let is_missing = |path: &&String| !confirmed.contains(path.as_str());
     let unconfirmed = confirm_paths.iter().filter(is_missing).count();

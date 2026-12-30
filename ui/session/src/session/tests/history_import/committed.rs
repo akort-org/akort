@@ -63,6 +63,8 @@ fn an_import_names_its_own_manifest_together_with_its_end(cx: &mut TestAppContex
 #[gpui::test]
 fn a_manifest_found_committed_is_named_too(cx: &mut TestAppContext) {
     let setup = Setup::open(cx);
+    setup.read_import(CODEX);
+    setup.settle(cx);
     let history = vec![import(&setup, CODEX)];
     setup.stage_on_host(CODEX, Vec::new());
     setup.commit_on_host(CODEX);

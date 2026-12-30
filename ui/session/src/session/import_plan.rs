@@ -67,7 +67,7 @@ impl DesktopSession {
             );
             open.extend(folders);
         }
-        let history = self.accept_history(history, cx);
+        let history = self.accept_history(history);
         let origin_step = match self.active_management {
             Some(ManagementView::Onboarding(step)) => Some(step),
             _ => None,

@@ -1,16 +1,16 @@
 //! Runs one history op against its manifest as the host has it now, not as it was when the op was made.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use akort_client::AkortStore;
+use akort_client::{AkortStore, StoreSnapshot};
 
-use super::import_ops::{ImportProgress, finish_restage};
+use super::import_ops::{ImportProgress, committed_items, finish_restage, is_imported};
 use super::{WorkspaceImportOp, execute_workspace_import_op};
 use crate::v1;
 
 const CHANGED: &str = "the selection was changed elsewhere; review it and import again";
-const OTHER_SELECTION: &str =
-    "another selection of this import was imported already; preview the source again for the rest";
+const NOT_ALL_IMPORTED: &str = "this import was committed without some of the selected items; preview the source again to see them";
+const SELECTION_UNKNOWN: &str = "it was imported elsewhere and what was selected is no longer known; preview the source again to compare";
 
 /// What a run still has to do.
 enum Remaining {
@@ -77,46 +77,71 @@ fn remaining_op(
     }
 }
 
+fn is_import_of_everything(op: &WorkspaceImportOp) -> bool {
+    matches!(op, WorkspaceImportOp::StageAndCommit { selected_item_ids, .. } if selected_item_ids.is_empty())
+}
+
+/// What an import of everything covers, as long as `snapshot` still shows its manifest previewed.
+pub(super) fn everything_previewed(
+    op: &WorkspaceImportOp,
+    snapshot: &StoreSnapshot,
+) -> Option<BTreeSet<String>> {
+    let id = &op
+        .manifest_ref()
+        .filter(|_| is_import_of_everything(op))?
+        .id;
+    let status = snapshot.import_manifests.get(id).and_then(status_of);
+    if status != Some(v1::ImportStatus::Previewed) {
+        return None;
+    }
+    let items = snapshot.import_items_for_manifest(id);
+    let skipped = Some(v1::ImportItemDisposition::Skipped as i32);
+    let wanted = items.iter().filter(|item| item.disposition != skipped);
+    let wanted = wanted.map(|item| item.source_path.clone()).collect();
+    (!items.is_empty()).then_some(wanted)
+}
+
 /// Fails unless a committed manifest holds what `op` was going to import.
 async fn check_committed(
     store: &AkortStore,
     op: &WorkspaceImportOp,
-    own_stage: Option<&v1::Ref>,
+    progress: &ImportProgress,
     current: v1::Ref,
 ) -> Result<(), String> {
-    let staged = match op {
-        WorkspaceImportOp::CancelUnselectedManifest { .. } => return Ok(()),
-        WorkspaceImportOp::CommitStaged { manifest_ref, .. } => Some(manifest_ref),
-        _ => own_stage,
-    };
-    // A commit is the one step after its stage.
-    if staged.is_some_and(|staged| staged.revision.saturating_add(1) == current.revision) {
-        return Ok(());
+    use WorkspaceImportOp::{CommitStaged, RestageAndCommit, StageAndCommit};
+    // A commit is the one step after its stage, and it keeps what the stage selected.
+    let is_next = |staged: &v1::Ref| staged.revision.saturating_add(1) == current.revision;
+    if matches!(op, CommitStaged { manifest_ref, .. } if !is_next(manifest_ref)) {
+        return Err(CHANGED.to_owned());
     }
-    let (ids, paths): (&[String], &[String]) = match op {
-        WorkspaceImportOp::StageAndCommit {
+    let items = committed_items(store, current).await?;
+    let imported = || items.iter().filter(|item| is_imported(item));
+    let has_path = |path: &String| imported().any(|item| item.source_path == *path);
+    let has_id =
+        |id: &String| imported().any(|item| item.r#ref.as_ref().is_some_and(|r| r.id == *id));
+    let missing = match op {
+        CommitStaged { .. } => {
+            let mut staged = items.iter().filter(|item| item.selected != Some(false));
+            staged.any(|item| !is_imported(item))
+        }
+        StageAndCommit { .. } if is_import_of_everything(op) => {
+            let everything = progress.everything.as_ref();
+            let everything = everything.ok_or_else(|| SELECTION_UNKNOWN.to_owned())?;
+            !everything.iter().all(has_path)
+        }
+        StageAndCommit {
             selected_item_ids, ..
-        } => (selected_item_ids, &[]),
-        WorkspaceImportOp::RestageAndCommit {
+        } => !selected_item_ids.iter().all(has_id),
+        RestageAndCommit {
             selected_source_paths,
             ..
-        } => (&[], selected_source_paths),
-        _ => return Err(CHANGED.to_owned()),
+        } => !selected_source_paths.iter().all(has_path),
+        WorkspaceImportOp::ImportLocalRepo { .. }
+        | WorkspaceImportOp::CancelUnselectedManifest { .. } => false,
     };
-    let listed = store
-        .import_items(current)
-        .await
-        .map_err(|error| format!("the imported items could not be read: {error}"))?;
-    if !listed.complete {
-        return Err("the list of imported items ended early".to_owned());
-    }
-    let imported = || listed.rows.iter().filter(|i| i.selected != Some(false));
-    let has_id = |id: &String| imported().any(|i| i.r#ref.as_ref().is_some_and(|r| r.id == *id));
-    let has_path = |path: &String| imported().any(|i| i.source_path == *path);
-    if ids.iter().all(has_id) && paths.iter().all(has_path) {
-        Ok(())
-    } else {
-        Err(OTHER_SELECTION.to_owned())
+    match missing {
+        true => Err(NOT_ALL_IMPORTED.to_owned()),
+        false => Ok(()),
     }
 }
 
@@ -171,7 +196,7 @@ fn replacement_to_finish(
 
 /// The manifests as just read from the host.
 struct Imports {
-    snapshot: std::sync::Arc<akort_client::StoreSnapshot>,
+    snapshot: std::sync::Arc<StoreSnapshot>,
     is_complete: bool,
 }
 
@@ -222,14 +247,31 @@ async fn reconcile(
     let status = status_of(manifest);
     let current = manifest.r#ref.clone();
     let current = current.ok_or_else(|| "the import has no reference any more".to_owned())?;
-    let own_stage = progress.own_stage.as_ref();
     if status == Some(v1::ImportStatus::Committed) {
-        check_committed(store, &op, own_stage, current).await?;
         if !op.is_cleanup() {
+            // The host did commit it, whether or not that covers the selection.
             progress.committed = Some(id);
+            check_committed(store, &op, progress, current).await?;
         }
         return Ok(Remaining::Nothing);
     }
+    if status == Some(v1::ImportStatus::Previewed)
+        && is_import_of_everything(&op)
+        && progress.everything.is_none()
+    {
+        match store.import_items(current.clone()).await {
+            Ok(listed) if listed.complete => {
+                progress.everything = everything_previewed(&op, &store.snapshot());
+            }
+            Ok(_) => {
+                tracing::warn!(manifest_id = %id, "the previewed items were listed only in part")
+            }
+            Err(error) => {
+                tracing::warn!(manifest_id = %id, %error, "the previewed items could not be read");
+            }
+        }
+    }
+    let own_stage = progress.own_stage.as_ref();
     remaining_op(op, own_stage, status, current)
 }
 
