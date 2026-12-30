@@ -179,19 +179,6 @@ fn needs_restart(
     Ok(load_handle(tx, &to_key)?.is_some_and(|handle| holds_native_session(&handle)))
 }
 
-/// Whether moving the agent from its installed `pin` to this target restarts it, which closes its open deliveries.
-pub(crate) fn switch_restarts(
-    tx: &Tx,
-    agent_id: &str,
-    pin: &v1::Pin,
-    route: &v1::RouteTarget,
-    account_key: &str,
-    policy: ContextPolicy,
-) -> Result<bool, Rejection> {
-    let (from, to) = (Route::of_pin(pin), Route::new(route, account_key));
-    needs_restart(tx, agent_id, from, to, policy, false)
-}
-
 /// True while an outbox intent of one of `kinds` for the agent is staged in this tx or written and not done.
 fn outbox_open(tx: &Tx, agent_id: &str, kinds: &[&str]) -> Result<bool, Rejection> {
     if tx.has_staged_outbox_for(("agents", agent_id), kinds) {

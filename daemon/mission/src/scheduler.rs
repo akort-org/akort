@@ -1051,22 +1051,6 @@ pub fn set_agent_route(tx: &mut Tx, request: &v1::SetAgentRouteRequest) -> Decis
                 tx.wake_outbox();
                 return Ok(Accepted::completed(next.generation, next.r#ref));
             }
-            let unsettled = apply_timing == RouteApplyTiming::Immediate && !turn_settled;
-            if let Some(pin) = &existing_pin
-                && has_carded_route(tx, &request.agent_id)?
-            {
-                let next = land_over_pin(
-                    tx,
-                    &request.agent_id,
-                    pin,
-                    target_route,
-                    &account_key,
-                    context_policy,
-                    unsettled,
-                    "manual_switch",
-                )?;
-                return Ok(Accepted::completed(next.generation, next.r#ref));
-            }
             let source = existing_pin
                 .as_ref()
                 .map(Source::Installed)
@@ -1078,7 +1062,7 @@ pub fn set_agent_route(tx: &mut Tx, request: &v1::SetAgentRouteRequest) -> Decis
                 &target_route,
                 &account_key,
                 context_policy,
-                unsettled,
+                apply_timing == RouteApplyTiming::Immediate && !turn_settled,
             )?;
             let next = apply_manual_route_switch(
                 tx,
@@ -1345,57 +1329,11 @@ fn deny_fallback_state(tx: &mut Tx, agent_id: &str) -> Result<(), crate::error::
     Ok(())
 }
 
-/// Moves the agent from `pin` to the route its card, or the owner in its place, decided. Queued work held in the outbox
-/// follows the new pin; a switch that restarts the agent would close it, so then it is queued again first.
-#[allow(clippy::too_many_arguments)]
-fn land_over_pin(
-    tx: &mut Tx,
-    agent_id: &str,
-    pin: &v1::Pin,
-    route: v1::RouteTarget,
-    account_key: &str,
-    policy: ContextPolicy,
-    unsettled: bool,
-    reason: &str,
-) -> Result<v1::Pin, crate::error::Rejection> {
-    let mode = validate_route(&route, &initial_route::execution_env(tx, agent_id))?;
-    if crate::handoff::switch_restarts(tx, agent_id, pin, &route, account_key, policy)? {
-        crate::mission::return_waiting_items(tx, agent_id)?;
-    }
-    let source = crate::handoff::Source::Installed(pin);
-    crate::handoff::gate(
-        tx,
-        agent_id,
-        Some(source),
-        &route,
-        account_key,
-        policy,
-        unsettled,
-    )?;
-    let before = crate::harness::session_store::turn_fence(tx, agent_id);
-    let next = apply_manual_route_switch(
-        tx,
-        agent_id,
-        route,
-        account_key,
-        policy,
-        mode,
-        Some(pin),
-        reason,
-    )?;
-    crate::mission::continue_pending_sends(tx, agent_id, before)?;
-    tx.wake_outbox();
-    Ok(next)
-}
-
-fn parked_policy(pending: &PendingRouteSwitch) -> ContextPolicy {
-    ContextPolicy::try_from(pending.context_policy).unwrap_or(ContextPolicy::Keep)
-}
-
 fn resume_approved_pin(
     tx: &mut Tx,
     agent_id: &str,
     pending: &PendingRouteSwitch,
+    agent: &v1::Agent,
 ) -> Result<(), crate::error::Rejection> {
     let target_route = v1::RouteTarget::decode(pending.route_bytes.as_slice())
         .map_err(|_| issue(IssueCode::Unsupported))?;
@@ -1416,16 +1354,35 @@ fn resume_approved_pin(
             "launch_approved",
         )?,
         Some(pin) if crate::handoff::keeps_pin(&pin, &target_route, &account_key) => pin,
-        Some(pin) => land_over_pin(
-            tx,
-            agent_id,
-            &pin,
-            target_route,
-            &account_key,
-            parked_policy(pending),
-            false,
-            "manual_switch_approved",
-        )?,
+        Some(pin) => {
+            let context_policy =
+                ContextPolicy::try_from(pending.context_policy).unwrap_or(ContextPolicy::Keep);
+            let exec_env = if agent.execution_environment_id.is_empty() {
+                tx.env.to_owned()
+            } else {
+                agent.execution_environment_id.clone()
+            };
+            let mode = validate_route(&target_route, &exec_env)?;
+            crate::handoff::gate(
+                tx,
+                agent_id,
+                Some(crate::handoff::Source::Installed(&pin)),
+                &target_route,
+                &account_key,
+                context_policy,
+                false,
+            )?;
+            apply_manual_route_switch(
+                tx,
+                agent_id,
+                target_route,
+                &account_key,
+                context_policy,
+                mode,
+                Some(&pin),
+                "manual_switch_approved",
+            )?
+        }
     };
     settle_pending_route_completed(tx, agent_id, pending.clone(), &next)?;
     resume_parked_turn(tx, agent_id, was_settled)
@@ -1517,14 +1474,31 @@ fn resume_denied_primary(
         }
         Some(pin) if crate::handoff::keeps_pin(&pin, &primary_route, &account_key) => {}
         Some(pin) => {
-            land_over_pin(
+            let context_policy =
+                ContextPolicy::try_from(pending.context_policy).unwrap_or(ContextPolicy::Keep);
+            let exec_env = if agent.execution_environment_id.is_empty() {
+                tx.env.to_owned()
+            } else {
+                agent.execution_environment_id.clone()
+            };
+            let mode = validate_route(&primary_route, &exec_env)?;
+            crate::handoff::gate(
                 tx,
                 agent_id,
-                &pin,
+                Some(crate::handoff::Source::Installed(&pin)),
+                &primary_route,
+                &account_key,
+                context_policy,
+                false,
+            )?;
+            apply_manual_route_switch(
+                tx,
+                agent_id,
                 primary_route,
                 &account_key,
-                parked_policy(pending),
-                false,
+                context_policy,
+                mode,
+                Some(&pin),
                 "denial_fallback_primary",
             )?;
         }
@@ -1568,7 +1542,7 @@ fn land_approved_route(
         standard_primary.as_deref(),
         on_account,
     )? {
-        GovernanceDecision::Admit { .. } => resume_approved_pin(tx, agent_id, &pending),
+        GovernanceDecision::Admit { .. } => resume_approved_pin(tx, agent_id, &pending, agent),
         GovernanceDecision::NeedsOwnerApproval {
             approval_id, tuple, ..
         } => {

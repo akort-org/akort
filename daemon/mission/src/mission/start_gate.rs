@@ -4,12 +4,9 @@ use akort_proto::v1;
 use akort_proto::v1::{AgentState, IssueCode};
 
 use super::auto_pin::missing_route;
-use super::{
-    mission_of_agent, pause_phase, unsettled_beside_waiting_items, unsettled_send_or_restart,
-};
+use super::{mission_of_agent, pause_phase, unsettled_send_or_restart};
 use crate::error::{ROUTES_BUSY_REASON, Rejection, issue};
 use crate::scheduler;
-use crate::session::DispatchBlock;
 use crate::state::{account_status, agent_state, ref_id};
 use crate::storage::Tx;
 
@@ -22,8 +19,6 @@ pub(crate) enum Start {
     NextTurn,
     /// A queued item steered into the turn that already runs, so that turn and its waves do not count.
     JoinTurn,
-    /// The turn of an item claimed earlier: its own Send is the open one.
-    Claimed,
     /// The agent's parked route, which starts or restarts a turn.
     Route,
 }
@@ -83,15 +78,6 @@ impl StartWait {
     pub(crate) fn refusal(&self) -> Rejection {
         issue(IssueCode::GateBlocked).with_reason(&self.reason())
     }
-
-    /// How the outbox names this reason while an intent it holds stays pending.
-    pub(crate) fn dispatch_block(&self) -> DispatchBlock {
-        match self {
-            Self::Stopped => DispatchBlock::Stopped,
-            Self::Paused => DispatchBlock::Paused,
-            _ => DispatchBlock::FenceMoved,
-        }
-    }
 }
 
 /// Decides from current state only; `None` means it may start. An `Err` is a storage failure, never a reason.
@@ -137,9 +123,6 @@ pub(crate) fn start_waits(
     if waits_for_wave(tx, agent_id) {
         return Ok(Some(StartWait::Barrier));
     }
-    if start == Start::Claimed {
-        return Ok(None);
-    }
     // A turn is settled before its attempt is cleared, so only an attempt of another turn is still open then.
     let other_attempt = meta.active_attempt.as_ref().is_some_and(|attempt| {
         attempt.turn_id != meta.turn_id || attempt.turn_generation != meta.turn_generation
@@ -147,12 +130,7 @@ pub(crate) fn start_waits(
     if !meta.turn_settled || other_attempt {
         return Ok(Some(StartWait::TurnOpen));
     }
-    // Only a route gets here while it is held, and the queued work it holds back cannot go before it.
-    let unsettled = match route_held {
-        true => unsettled_beside_waiting_items(tx, agent_id)?,
-        false => unsettled_send_or_restart(tx, agent_id)?,
-    };
-    if unsettled {
+    if unsettled_send_or_restart(tx, agent_id)? {
         return Ok(Some(StartWait::UnsettledSend));
     }
     if start != Start::NextTurn {

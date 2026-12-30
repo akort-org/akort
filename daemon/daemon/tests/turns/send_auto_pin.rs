@@ -248,7 +248,7 @@ async fn a_scarce_model_is_never_auto_picked() {
 }
 
 #[tokio::test]
-async fn a_send_with_no_route_is_refused_and_writes_nothing() {
+async fn a_send_with_no_route_is_refused_and_writes_nothing_unless_it_queues() {
     let dir = TestDir::new("auto-pin-refused");
     let d = common::open_seeded(&dir, clock());
     let thread = create_unpinned(&d).await;
@@ -266,17 +266,18 @@ async fn a_send_with_no_route_is_refused_and_writes_nothing() {
         (queue, reserved, agent, route_events, transcript, outbox)
     };
     let before = facts(&d);
-    for mode in [
-        None,
-        Some(Mode::Auto),
-        Some(Mode::Queue),
-        Some(Mode::Restart),
-    ] {
+    for mode in [None, Some(Mode::Auto), Some(Mode::Restart)] {
         let refused = send(&d, &thread, mode, true).await;
         assert_rejected(&refused, v1::IssueCode::GateBlocked);
         assert_eq!(reason(&refused), NO_ROUTE_REASON, "{mode:?}");
         assert_eq!(facts(&d), before, "{mode:?}");
     }
+    let kept = send(&d, &thread, Some(Mode::Queue), false).await;
+    assert_accepted(&kept);
+    assert_eq!(reason(&kept), NO_ROUTE_REASON);
+    let id = kept.result.expect("queue item").id;
+    let item = d.read(|s| s.get::<v1::QueueItem>(&id).cloned().unwrap());
+    assert!(!item.held && item.claim_id.is_none());
 
     connect_only(&d, &[ids::HARNESS_CLAUDE]).await;
     assert_accepted(&send(&d, &thread, Some(Mode::Auto), false).await);

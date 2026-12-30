@@ -475,6 +475,7 @@ pub(crate) fn withdraw_system_wake(tx: &mut Tx, agent_id: &str, key: &str) {
 /// Turn-boundary hook: continues the agent, then whoever waits for the account its turn may have freed.
 pub fn on_turn_settled(tx: &mut Tx, agent_id: &str) -> Result<(), Rejection> {
     wake_if_idle(tx, agent_id)?;
+    super::delivery::hold_unroutable(tx, agent_id)?;
     let account = tx
         .get::<v1::Pin>(agent_id)
         .map(|pin| pin.account_key.clone());
@@ -505,8 +506,23 @@ fn outbox_state(tx: &Tx, intent_key: &str) -> Result<Option<String>, Rejection> 
         .map_err(sql_err)
 }
 
+/// Goes on after a delivery that ended without a turn. The inbox keeps its backoff: a failure never wakes at once,
+/// unless a decided route lands now.
+pub(super) fn continue_after_failure(tx: &mut Tx, agent_id: &str) -> Result<(), Rejection> {
+    retry_waiting_work(tx, agent_id)?;
+    super::delivery::hold_unroutable(tx, agent_id)
+}
+
+/// Retries the parked route and the queue, and the inbox only behind a route that lands.
+pub(super) fn retry_waiting_work(tx: &mut Tx, agent_id: &str) -> Result<(), Rejection> {
+    match super::blockers::retry_parked_route(tx, agent_id)? {
+        true => wake_if_idle(tx, agent_id),
+        false => super::delivery::start_queued_work(tx, agent_id).map(drop),
+    }
+}
+
 /// Settles the parked route if it may land, then starts the next queued message; `true` when one started.
-pub(super) fn start_next_work(tx: &mut Tx, agent_id: &str) -> Result<bool, Rejection> {
+fn start_next_work(tx: &mut Tx, agent_id: &str) -> Result<bool, Rejection> {
     super::blockers::retry_parked_route(tx, agent_id)?;
     super::delivery::start_queued_work(tx, agent_id)
 }

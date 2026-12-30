@@ -3,8 +3,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use akort_proto::v1;
-use prost::Message;
-use rusqlite::OptionalExtension;
 
 use super::start_gate::{Start, start_waits};
 use super::{AGENT_OUTBOX_KINDS, decode_claimed_intent, delivery};
@@ -90,7 +88,7 @@ fn intents(tx: &Tx) -> Result<Vec<Intent>, rusqlite::Error> {
     Ok(intents)
 }
 
-/// A message is queued or claimed by exactly one live intent, and what was delivered is no longer queued.
+/// A claimed item has exactly one live intent, and no live intent is without the item it claimed.
 fn misplaced_messages(tx: &Tx, intents: &[Intent]) -> BTreeSet<String> {
     let mut live: BTreeMap<&str, Vec<&Intent>> = BTreeMap::new();
     for intent in intents.iter().filter(|intent| intent.live) {
@@ -122,54 +120,9 @@ fn misplaced_messages(tx: &Tx, intents: &[Intent]) -> BTreeSet<String> {
         }
         if !carriers.is_empty() {
             faults.insert(format!(
-                "{item_id} is queued while a live intent carries it"
+                "a live intent carries {item_id}, which is not claimed"
             ));
-        }
-        // It may have been promoted before, and still be in the transcript, only if that Send failed or went stale.
-        let earlier = intents
-            .iter()
-            .filter(|intent| !intent.live && intent.promoted.as_ref() == Some(&item_id));
-        for intent in earlier {
-            let key = &intent.key;
-            match last_receipt(tx, &intent.command_id) {
-                Ok(Some(v1::ReceiptPhase::Failed)) => {}
-                Ok(phase) => {
-                    faults.insert(format!(
-                        "{item_id} is queued again, but {key} ended {phase:?}"
-                    ));
-                }
-                Err(error) => {
-                    faults.insert(format!("the receipt of {key} cannot be read: {error}"));
-                }
-            }
         }
     }
     faults
-}
-
-/// How the command of an intent ended, from the event log: a promotion by the host has no stored receipt.
-fn last_receipt(
-    tx: &Tx,
-    command_id: &str,
-) -> Result<Option<v1::ReceiptPhase>, Box<dyn std::error::Error>> {
-    let row: Option<(Vec<u8>, i64)> = tx
-        .sql()
-        .query_row(
-            "SELECT body, codec FROM event_log WHERE aggregate_kind = 'receipts' AND aggregate_id = ?1
-             ORDER BY cursor DESC LIMIT 1",
-            [command_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()?;
-    let Some((body, codec)) = row else {
-        return Ok(None);
-    };
-    let event =
-        v1::Event::decode(crate::storage::codec::decode(&command_id, codec, &body)?.as_ref())?;
-    Ok(match event.change {
-        Some(v1::event::Change::Receipt(receipt)) => {
-            receipt.phase.map(v1::ReceiptPhase::try_from).transpose()?
-        }
-        _ => None,
-    })
 }

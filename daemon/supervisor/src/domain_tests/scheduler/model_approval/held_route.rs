@@ -56,7 +56,7 @@ fn model(daemon: &AkortDaemon, agent: &str) -> String {
 }
 
 /// Ends the restart turn that a switch of the model on the same account starts.
-pub(super) async fn finish_restart(daemon: &AkortDaemon, agent: &str) {
+async fn finish_restart(daemon: &AkortDaemon, agent: &str) {
     let target = agent.to_owned();
     let ended = daemon
         .host(move |tx| {
@@ -166,26 +166,6 @@ pub(super) async fn choose_route(daemon: &AkortDaemon, agent: &str) -> v1::Recei
         .submit(&Actor::owner(), request)
         .await
         .expect("choose route")
-}
-
-/// Moves `agent` to the other Claude account on the model it already runs.
-pub(super) async fn choose_other_account(daemon: &AkortDaemon, agent: &str) -> v1::Receipt {
-    let pin = daemon.read(|s| s.get::<v1::Pin>(agent).cloned().expect("pin"));
-    let other = match pin.account_key.as_str() {
-        ids::ACCOUNT_CLAUDE_MAX => ids::ACCOUNT_CLAUDE_TEAM,
-        _ => ids::ACCOUNT_CLAUDE_MAX,
-    };
-    let request = v1::SetAgentRouteRequest {
-        meta: owner_meta(target_of(daemon, agent), 0),
-        agent_id: agent.to_owned(),
-        target_route: pin.route,
-        context_policy: Some(ContextPolicy::Keep as i32),
-        apply_timing: Some(RouteApplyTiming::Immediate as i32),
-        expected_generation: pin.generation,
-        target_account_key: Some(other.into()),
-    };
-    let chosen = daemon.submit(&Actor::owner(), request).await;
-    chosen.expect("choose route")
 }
 
 #[tokio::test]

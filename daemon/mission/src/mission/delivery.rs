@@ -17,7 +17,7 @@ use super::{
     OUTBOX_KIND_STEER, close_unsettled_sends, encode_intent, expect_revision, meta,
     mission_of_agent, refresh_mission, repin_after_stop, require_current_turn, revision,
     send_intent_key, set_agent_state, steer_intent_key, target, thread_agent, truncate_utf8,
-    unsettled_send, unsettled_send_or_restart, with_envelope,
+    unsettled_send_or_restart, with_envelope,
 };
 use crate::clock::ts;
 use crate::error::{Rejection, invalid, issue, not_found, revision_conflict};
@@ -126,8 +126,8 @@ pub(crate) fn apply_fresh_context_in_tx(
     let watermark = i64::try_from(ordinal).unwrap_or(i64::MAX);
     crate::handoff::write_fresh_watermark_for_agent(tx, &agent_id, watermark)?;
     let meta = tx.internal().agents.entry(agent_id).or_default();
-    meta.fresh_context_watermark = Some(ordinal);
     meta.pending_fresh_context = true;
+    meta.fresh_context_watermark = Some(ordinal);
     Ok(marker_ref)
 }
 
@@ -773,6 +773,31 @@ fn waiting_items(tx: &Tx, thread_id: &str) -> Vec<v1::QueueItem> {
     items
 }
 
+/// Holds the messages of an agent that lost its route, until the owner releases them. Not for one that is queued with
+/// no route from the start: that waits unheld, and only its own Send and account events look at it.
+pub(super) fn hold_unroutable(tx: &mut Tx, agent_id: &str) -> Result<(), Rejection> {
+    let Some(agent) = tx.get::<v1::Agent>(agent_id).cloned() else {
+        return Ok(());
+    };
+    let items = waiting_items(tx, &agent.thread_id);
+    // The scheduler routes a Queued agent itself.
+    if items.is_empty() || agent_state(&agent) == Some(AgentState::Queued) {
+        return Ok(());
+    }
+    let Some(wait @ StartWait::NoRoute { .. }) = start_waits(tx, agent_id, Start::NextTurn)? else {
+        return Ok(());
+    };
+    tracing::warn!(%agent_id, ?wait, "queued Sends held: the agent has no route");
+    for item in items {
+        hold_queued_item(tx, item);
+    }
+    let marker_id = tx.next_id("marker");
+    let turn_id = current_turn(tx, agent_id);
+    let label = format!("Not delivered: {}", wait.reason());
+    mark_queue_held(tx, &agent, turn_id, marker_id, label);
+    Ok(())
+}
+
 /// Dispatches the first item whose body reads; the ones before it are held.
 fn promote_first(
     tx: &mut Tx,
@@ -803,10 +828,6 @@ pub(crate) fn start_queued_work(tx: &mut Tx, agent_id: &str) -> Result<bool, Rej
     let Some(agent) = tx.get::<v1::Agent>(agent_id).cloned() else {
         return Ok(false);
     };
-    // Work claimed earlier may have waited for the reason that just ended.
-    if unsettled_send(tx, agent_id)? {
-        tx.wake_outbox();
-    }
     let candidates = waiting_items(tx, &agent.thread_id);
     if candidates.is_empty() {
         return Ok(false);

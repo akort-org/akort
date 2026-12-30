@@ -2,13 +2,9 @@
 
 use akort_proto::v1;
 use akort_proto::v1::IssueCode;
-use rusqlite::{OptionalExtension, params};
 
-use super::start_gate::{Start, StartWait, start_waits};
-use super::{
-    ClaimSettlement, MAX_QUEUE_PREVIEW, SteerDraft, bump, decode_claimed_intent, mission_of_agent,
-    thread_agent, truncate_utf8,
-};
+use super::start_gate::{Start, start_waits};
+use super::{MAX_QUEUE_PREVIEW, bump, mission_of_agent, thread_agent, truncate_utf8};
 use crate::error::{Rejection, invalid, issue, not_found};
 use crate::state::{QueuedSendMeta, ref_id};
 use crate::storage::Tx;
@@ -71,73 +67,6 @@ pub(super) fn claim_item(
     item.claim_id = Some(claim);
     tx.put(item);
     Ok(())
-}
-
-/// Why the queue item that outbox intent `intent_key` carries may not start any more; `None` for the owner's own text.
-pub(crate) fn claimed_item_waits(
-    tx: &Tx,
-    agent_id: &str,
-    intent_key: &str,
-) -> Result<Option<StartWait>, Rejection> {
-    let Some(wait) = start_waits(tx, agent_id, Start::Claimed)? else {
-        return Ok(None);
-    };
-    let payload: Option<Vec<u8>> = tx
-        .sql
-        .query_row(
-            "SELECT payload FROM outbox WHERE intent_key = ?1",
-            params![intent_key],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(|error| {
-            tracing::error!(%intent_key, %error, "outbox payload cannot be read");
-            issue(IssueCode::Unsupported)
-        })?;
-    let Some(payload) = payload else {
-        return Ok(None);
-    };
-    let settlement = decode_claimed_intent(intent_key.to_owned(), 0, &payload)?.settlement();
-    match (settlement.promoted_item_id, settlement.started_turn) {
-        (None, _) => Ok(None),
-        (Some(_), Some(_)) => Ok(Some(wait)),
-        (Some(_), None) => start_waits(tx, agent_id, Start::JoinTurn),
-    }
-}
-
-/// Ends a claim: the item, or a Steer's own draft, is queued again. What its promotion wrote in the thread stays.
-pub(super) fn return_to_queue(tx: &mut Tx, settlement: &ClaimSettlement, hold: bool) {
-    if let Some(item_id) = &settlement.promoted_item_id
-        && let Some(mut item) = tx.get::<v1::QueueItem>(item_id).cloned()
-        && [&settlement.command_id, &settlement.intent_key]
-            .iter()
-            .any(|claim| item.claim_id.as_ref() == Some(claim))
-    {
-        bump(&mut item.r#ref);
-        item.claim_id = None;
-        item.held |= hold || settlement.hold_promoted;
-        tx.put(item);
-    }
-    if let Some((thread_id, draft)) = settlement.draft.clone() {
-        restore_draft(tx, thread_id, draft);
-    }
-}
-
-/// OD1: a Steer that never ran comes back as the thread's first queued item, held so it is not sent unasked.
-fn restore_draft(tx: &mut Tx, thread_id: String, draft: SteerDraft) {
-    let id = tx.next_id("queue");
-    let order_key = format!("a{:012}", tx.internal_ref().sequence);
-    tx.put(v1::QueueItem {
-        r#ref: Some(tx.make_ref("queue", &id, 1)),
-        thread_id,
-        order_key,
-        message_ref: Some(draft.message),
-        origin_device: tx.device.to_owned(),
-        held: true,
-        claim_id: None,
-        text_preview: draft.preview,
-    });
-    tx.internal().queued_send_meta.insert(id, draft.meta);
 }
 
 /// Queues a spawn's task on `child` without starting it: the scheduler, or the child's next turn end, does that.
