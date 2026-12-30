@@ -118,11 +118,10 @@ pub enum When {
     Reply,
 }
 
-/// Wraps the production origin link: one-shot holds per call kind, call counters, scripted refusals.
+/// Wraps the production origin link: one-shot holds per call kind, call counters.
 pub struct OriginHooks {
     inner: MeshOriginLink,
     holds: Mutex<Vec<(OriginCall, When, Arc<LinkHold>)>>,
-    refusals: Mutex<HashMap<OriginCall, Vec<Status>>>,
     calls: Mutex<HashMap<OriginCall, usize>>,
 }
 
@@ -131,7 +130,6 @@ impl OriginHooks {
         Arc::new(Self {
             inner: MeshOriginLink,
             holds: Mutex::default(),
-            refusals: Mutex::default(),
             calls: Mutex::default(),
         })
     }
@@ -140,15 +138,6 @@ impl OriginHooks {
         let hold = LinkHold::new();
         self.holds.lock().push((call, when, hold.clone()));
         hold
-    }
-
-    /// The next calls of `call` answer these statuses without reaching the peer, in order.
-    pub fn refuse(&self, call: OriginCall, statuses: impl IntoIterator<Item = Status>) {
-        self.refusals
-            .lock()
-            .entry(call)
-            .or_default()
-            .extend(statuses);
     }
 
     pub fn calls(&self, call: OriginCall) -> usize {
@@ -161,21 +150,12 @@ impl OriginHooks {
         Some(holds.remove(at).2)
     }
 
-    fn note(&self, call: OriginCall) -> Option<Status> {
-        *self.calls.lock().entry(call).or_default() += 1;
-        let mut refusals = self.refusals.lock();
-        let queue = refusals.get_mut(&call)?;
-        (!queue.is_empty()).then(|| queue.remove(0))
-    }
-
     async fn around<T>(
         &self,
         call: OriginCall,
         reply: impl Future<Output = Result<T, Status>>,
     ) -> Result<T, Status> {
-        if let Some(status) = self.note(call) {
-            return Err(status);
-        }
+        *self.calls.lock().entry(call).or_default() += 1;
         if let Some(hold) = self.take_hold(call, When::Before) {
             hold.park().await;
         }
@@ -256,7 +236,6 @@ pub struct PeerHooks {
     blocked: watch::Sender<bool>,
     activity: watch::Sender<u64>,
     returns: AtomicUsize,
-    delivered: Mutex<Vec<String>>,
 }
 
 impl PeerHooks {
@@ -268,7 +247,6 @@ impl PeerHooks {
             blocked: watch::channel(false).0,
             activity: watch::channel(0).0,
             returns: AtomicUsize::new(0),
-            delivered: Mutex::default(),
         })
     }
 
@@ -295,10 +273,6 @@ impl PeerHooks {
     /// Return uploads that reached the link (held, blocked or sent).
     pub fn return_calls(&self) -> usize {
         self.returns.load(Ordering::SeqCst)
-    }
-
-    pub fn delivered_ids(&self) -> Vec<String> {
-        self.delivered.lock().clone()
     }
 
     fn take_hold(&self, call: PeerCall, when: When, id: &str) -> Option<Arc<LinkHold>> {
@@ -337,9 +311,6 @@ impl PeerLink for PeerHooks {
                 .inner
                 .deliver(daemon, env_id, message_id, payload)
                 .await;
-            if result.is_ok() {
-                self.delivered.lock().push(message_id.to_owned());
-            }
             if let Some(hold) = self.take_hold(PeerCall::Deliver(""), When::Reply, message_id) {
                 hold.park().await;
             }
@@ -940,11 +911,6 @@ impl Gate {
     /// worker deadline fire exactly as production would.
     pub fn tick(&self, side: Side, by: Duration) {
         self.node(side).boot.advance(by);
-    }
-
-    pub fn tick_both(&self, by: Duration) {
-        self.tick(Side::Origin, by);
-        self.tick(Side::Peer, by);
     }
 
     pub fn node(&self, side: Side) -> &Node {
