@@ -396,7 +396,23 @@ pub fn node_launchable(state: &DaemonState, mission_id: &str, node: &v1::PlanNod
 
 #[doc(hidden)]
 pub fn run_ready(tx: &mut Tx, request: &v1::RunReadyRequest) -> Decision {
-    launch_ready(tx, request).map(|(accepted, _over_budget)| accepted)
+    let (accepted, over_budget) = launch_ready(tx, request)?;
+    let blockers = tx.make_ref(DESIGN_VERIFICATION_BUDGET, &over_budget.join(","), 0);
+    Ok(name_over_budget(
+        accepted,
+        blockers,
+        over_budget.len() as u64,
+    ))
+}
+
+/// Blocker kind of an accepted `run_ready` receipt; its id lists the nodes left alone, comma separated.
+pub const DESIGN_VERIFICATION_BUDGET: &str = "design_verification_budget";
+
+fn name_over_budget(accepted: Accepted, blockers: v1::Ref, count: u64) -> Accepted {
+    if count == 0 {
+        return accepted;
+    }
+    accepted.with_issue(gate_blocked(blockers, count).into_issue())
 }
 
 /// Launches what is ready; also names the nodes left alone because the request ran out of design check budget.
@@ -485,7 +501,7 @@ pub fn launch_ready(
     }
     if !over_budget.is_empty() {
         tracing::warn!(
-            code = "design_verification_budget",
+            code = DESIGN_VERIFICATION_BUDGET,
             %mission_id,
             nodes = %over_budget.join(","),
             "design verification budget reached; run these nodes again"
@@ -3103,6 +3119,9 @@ pub fn read_milestone_range(
     }
     Ok(out)
 }
+
+#[cfg(test)]
+mod run_ready_tests;
 
 #[cfg(all(test, target_os = "linux"))]
 mod adopt_evidence_tests {

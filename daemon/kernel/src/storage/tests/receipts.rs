@@ -352,6 +352,65 @@ async fn post_0006_replay_enforces_exact_raw_epoch_without_zero_to_one_normaliza
 }
 
 #[tokio::test]
+async fn an_accepted_receipt_replays_with_its_issue() {
+    let dir = std::env::temp_dir().join(format!("akort-accepted-issue-{}", uuid::Uuid::now_v7()));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let store = Store::open(
+        OpenOptions {
+            state_dir: &dir,
+            environment_id: Some("env-issue"),
+            clock: Arc::new(crate::clock::SystemClock),
+            outbox_notify: Arc::new(Notify::new()),
+            mesh: Default::default(),
+        },
+        |_| Ok(()),
+    )
+    .expect("open store");
+
+    let request_id = akort_proto::new_request_id();
+    let envelope = || CommandEnvelope {
+        method: "RunReadyRequest",
+        actor: "principal".into(),
+        device: "device".into(),
+        request_id: request_id.clone(),
+        target: Some(v1::Target {
+            environment_id: "env-issue".into(),
+            owner_epoch: 1,
+            ..Default::default()
+        }),
+        request: b"payload".to_vec(),
+        redacted_request: None,
+    };
+    let blockers = v1::Ref {
+        kind: "design_verification_budget".into(),
+        id: "n1,n2".into(),
+        ..Default::default()
+    };
+    let issue = crate::error::gate_blocked(blockers, 2).into_issue();
+    let accepted = Accepted::intent(3, None).with_issue(issue.clone());
+    let first_envelope = envelope();
+    let first = store
+        .run(move |w| w.command(&first_envelope, |_| Ok(accepted)))
+        .await
+        .expect("run")
+        .expect("command");
+    assert_eq!(first.phase, Some(v1::ReceiptPhase::Accepted as i32));
+    assert_eq!(first.revision, 3);
+    assert_eq!(first.issue, Some(issue));
+
+    let again = envelope();
+    let replayed = store
+        .run(move |w| w.command(&again, |_| panic!("a replay must not decide again")))
+        .await
+        .expect("run")
+        .expect("command");
+    assert_eq!(replayed, first);
+
+    store.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
 async fn settle_receipt_scopes_updates_to_device_pk() {
     let dir = std::env::temp_dir().join(format!("akort-settle-device-{}", uuid::Uuid::now_v7()));
     std::fs::create_dir_all(&dir).expect("create temp dir");

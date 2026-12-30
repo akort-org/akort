@@ -7,7 +7,7 @@ use akort_proto::v1;
 
 use crate::adopt_command::AdmittedAdopt;
 use crate::design::gate::{AdmittedDesignAttachment, NativeBindingMeta, VerifiedDesign};
-use crate::error::{Rejection, invalid, not_found, revision_conflict, unsupported};
+use crate::error::{Rejection, gate_blocked, invalid, not_found, revision_conflict, unsupported};
 use crate::harness::workspace::WorkspaceResolver;
 
 pub(crate) async fn admit_adopt_agent(
@@ -150,8 +150,9 @@ async fn verify_attachment(
         .query_ledger(move |sql| Ok(crate::docs::bound_root(sql, &bound_project)?))
         .await
         .map_err(|error| {
-            tracing::warn!(code = "design_attach_failed", %error, "cannot read the repo binding");
-            unsupported()
+            refused(&DesignHostError::Io(format!(
+                "cannot read the repo binding: {error}"
+            )))
         })?;
     let workspaces = daemon.workspaces().cloned();
     let expected_digest = request.content_digest.clone();
@@ -202,7 +203,7 @@ fn workspace_root(
     })
 }
 
-/// The receipt carries only a code, so the log keeps the reason.
+/// `design_capture` blockers mean the host failed and a retry can work; the log keeps the reason.
 fn refused(error: &DesignHostError) -> Rejection {
     tracing::warn!(code = error.code(), %error, "design attachment refused");
     match error {
@@ -217,6 +218,51 @@ fn refused(error: &DesignHostError) -> Rejection {
         | DesignHostError::DeadlineExceeded
         | DesignHostError::Stalled
         | DesignHostError::Panicked { .. }
-        | DesignHostError::Io(_) => unsupported(),
+        | DesignHostError::Io(_) => gate_blocked(
+            v1::Ref {
+                kind: "design_capture".into(),
+                id: error.code().into(),
+                ..Default::default()
+            },
+            1,
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_failures_are_blocked_with_their_code_and_bad_designs_are_not() {
+        for (error, id) in [
+            (DesignHostError::Busy, "BUSY"),
+            (DesignHostError::DeadlineExceeded, "DEADLINE_EXCEEDED"),
+            (DesignHostError::Stalled, "STALLED"),
+            (
+                DesignHostError::Panicked {
+                    message: "x".into(),
+                },
+                "PANICKED",
+            ),
+            (DesignHostError::Io("x".into()), "IO_ERROR"),
+        ] {
+            let rejection = refused(&error);
+            assert_eq!(rejection.code(), Some(v1::IssueCode::GateBlocked));
+            let blockers = rejection.issue().blockers.as_ref().expect("blockers");
+            assert_eq!(
+                (blockers.kind.as_str(), blockers.id.as_str()),
+                ("design_capture", id)
+            );
+        }
+        for (code, expected) in [
+            (ErrorCode::NotFound, v1::IssueCode::NotFound),
+            (ErrorCode::ParseError, v1::IssueCode::InvalidArgument),
+        ] {
+            let message = "x".into();
+            let rejection = refused(&DesignHostError::Engine { code, message });
+            assert_eq!(rejection.code(), Some(expected));
+            assert_eq!(rejection.issue().blockers, None);
+        }
     }
 }

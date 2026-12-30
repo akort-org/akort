@@ -27,6 +27,8 @@ pub struct Accepted {
     pub phase: Option<v1::ReceiptPhase>,
     pub revision: u64,
     pub result: Option<v1::Ref>,
+    /// What the command left undone; the receipt stays accepted.
+    pub issue: Option<v1::Issue>,
 }
 
 impl Accepted {
@@ -35,6 +37,7 @@ impl Accepted {
             phase: Some(v1::ReceiptPhase::Accepted),
             revision,
             result,
+            issue: None,
         }
     }
 
@@ -43,7 +46,13 @@ impl Accepted {
             phase: Some(v1::ReceiptPhase::Completed),
             revision,
             result,
+            issue: None,
         }
+    }
+
+    pub fn with_issue(mut self, issue: v1::Issue) -> Self {
+        self.issue = Some(issue);
+        self
     }
 }
 
@@ -239,6 +248,7 @@ impl Writer {
                 receipt.phase = Some(accepted.phase.unwrap_or(v1::ReceiptPhase::Accepted) as i32);
                 receipt.revision = accepted.revision;
                 receipt.result = accepted.result;
+                receipt.issue = accepted.issue;
             }
             Err(rejection) => {
                 receipt.phase = Some(v1::ReceiptPhase::Rejected as i32);
