@@ -58,7 +58,7 @@ pub(super) fn name(text: Option<String>) -> Option<String> {
         .filter(|text| !text.is_empty())
 }
 
-/// The names in the first row of `from`; one over the id limit is counted and left out, never cut.
+/// The names in the first row of `from`, which may start with more columns; one over the id limit is counted and left out, never cut.
 fn names<const N: usize>(
     reader: &Reader<'_>,
     query: &'static str,
@@ -127,8 +127,9 @@ pub(super) fn resolve_provider_info(
     if (info.provider.is_none() || info.model.is_none() || info.native_session_id.is_none())
         && schema.has(SESSIONS, "thread_id")
     {
-        let order = if schema.has(SESSIONS, "updated_at") {
-            " ORDER BY updated_at DESC"
+        // Beside a lone `max` SQLite takes the other columns from the row that holds it, so nothing is sorted.
+        let newest = if schema.has(SESSIONS, "updated_at") {
+            ", max(updated_at) "
         } else {
             ""
         };
@@ -142,7 +143,7 @@ pub(super) fn resolve_provider_info(
                 json_text(&payload, "$.nativeSessionId"),
                 json_text(&payload, "$.resume"),
             ],
-            &format!("FROM \"{SESSIONS}\" WHERE thread_id = ?1{order}"),
+            &format!("{newest}FROM \"{SESSIONS}\" WHERE thread_id = ?1"),
             thread_id,
         )?;
         info.fill([provider], [model], [session, resume]);

@@ -171,6 +171,13 @@ fn an_automatic_index_counts_as_a_scan_and_a_constant_row_does_not() {
 
     let conn = db("CREATE TABLE a (id TEXT PRIMARY KEY, x TEXT); CREATE TABLE b (x TEXT, y TEXT);");
     let reader = Reader::new(&conn);
+    // SQLite calls this read of the whole table a search.
+    assert_eq!(
+        reader.rows(query("SELECT max(y) FROM b WHERE x = ?1"), &[&"1"], |_| Ok(
+            ()
+        )),
+        Err(ReadError::NoIndex("probe"))
+    );
     assert_eq!(
         reader.rows(
             query("SELECT b.y FROM a CROSS JOIN b ON b.x = a.x WHERE a.id = ?1"),

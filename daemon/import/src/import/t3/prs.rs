@@ -100,7 +100,7 @@ impl Collector {
     ) -> Result<bool, ReadError> {
         let guarded = |value: &str| {
             format!(
-                "CASE WHEN length(CAST(payload_json AS BLOB)) <= {MAX_PAYLOAD_BYTES} THEN
+                "CASE WHEN octet_length(payload_json) <= {MAX_PAYLOAD_BYTES} THEN
                    CASE WHEN json_valid(payload_json) THEN {value} END END"
             )
         };
@@ -158,7 +158,7 @@ impl Collector {
         const NAME: &str = "umcode_pr_links_v1";
         let sql = format!(
             "SELECT {}, {}, number, {},
-               CASE WHEN length(CAST(snapshot_json AS BLOB)) > {MAX_PAYLOAD_BYTES} THEN '' ELSE CAST(snapshot_json AS TEXT) END
+               CASE WHEN octet_length(snapshot_json) > {MAX_PAYLOAD_BYTES} THEN '' ELSE CAST(snapshot_json AS TEXT) END
              {V1_FILTER} LIMIT {}",
             whole_sql("host", MAX_NAME_BYTES),
             whole_sql("repository", MAX_NAME_BYTES),

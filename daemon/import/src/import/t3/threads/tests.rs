@@ -186,10 +186,10 @@ fn the_preview_and_the_loader_agree_on_how_many_hidden_rows_are_read() {
 }
 
 #[test]
-fn the_text_of_a_message_past_the_limit_is_never_loaded_even_when_rows_are_sorted() {
-    let sorted = "DROP INDEX orchestration_v2_projection_messages_thread_created_idx;
+fn the_text_of_a_message_past_the_limit_is_never_loaded_in_either_order() {
+    let by_rowid = "DROP INDEX orchestration_v2_projection_messages_thread_created_idx;
         CREATE INDEX by_thread ON orchestration_v2_projection_messages(thread_id);";
-    for index in ["", sorted] {
+    for index in ["", by_rowid] {
         let conn = umcode_db(&[("t", "1", &lineage("t", None, "", ""))]);
         conn.execute_batch(index).unwrap();
         add_row(&conn, 1, "user", false, &"x".repeat(1024 * 1024));

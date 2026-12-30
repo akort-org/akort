@@ -21,19 +21,22 @@ use crate::import::umcode::AgentSlot;
 const CHEAP_STEPS: i32 = 5_000;
 const V2: &str = "orchestration_v2_projection_messages";
 
-struct Run {
-    sql: String,
-    steps: i32,
+pub(super) struct Run {
+    pub sql: String,
+    pub steps: i32,
 }
 
 impl Run {
     /// Looks at the role of messages, so it cannot be answered by an index alone.
-    fn reads_messages(&self) -> bool {
+    pub fn reads_messages(&self) -> bool {
         self.sql.contains("projection_") && self.sql.contains("lower(role)")
     }
 }
 
-fn traced<T>(conn: &mut Connection, run: impl FnOnce(&Connection) -> T) -> (T, Vec<Run>) {
+pub(super) fn traced<T>(
+    conn: &mut Connection,
+    run: impl FnOnce(&Connection) -> T,
+) -> (T, Vec<Run>) {
     let runs = Arc::new(Mutex::new(Vec::new()));
     let sink = Arc::clone(&runs);
     let watch = move |event: TraceEvent<'_>| {
@@ -54,7 +57,13 @@ fn traced<T>(conn: &mut Connection, run: impl FnOnce(&Connection) -> T) -> (T, V
 }
 
 /// `count` rows of one thread; `role` and `streaming` are SQL over the row number `i`.
-fn add_messages(conn: &Connection, thread: &str, count: usize, role: &str, streaming: &str) {
+pub(super) fn add_messages(
+    conn: &Connection,
+    thread: &str,
+    count: usize,
+    role: &str,
+    streaming: &str,
+) {
     conn.execute_batch(&format!(
         "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {count})
          INSERT INTO {V2} (message_id, thread_id, role, streaming, created_at, updated_at, payload_json)
@@ -64,7 +73,7 @@ fn add_messages(conn: &Connection, thread: &str, count: usize, role: &str, strea
     .unwrap();
 }
 
-const TALK: &str = "CASE i % 2 WHEN 0 THEN 'assistant' ELSE 'user' END";
+pub(super) const TALK: &str = "CASE i % 2 WHEN 0 THEN 'assistant' ELSE 'user' END";
 
 fn one_thread(count: usize, role: &str, streaming: &str) -> Connection {
     let conn = umcode_db(&[("t", "1", &lineage("t", None, "", ""))]);

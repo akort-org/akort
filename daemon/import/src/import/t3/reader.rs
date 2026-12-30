@@ -234,10 +234,7 @@ impl Reader<'_> {
             Shape::Indexed => {}
             Shape::ListsThreads if access == Access::ThreadList => {}
             Shape::ListsThreads | Shape::Refused => {
-                if self.first_report("umcode_query_refused", q.name) {
-                    tracing::warn!(reason = "umcode_query_refused", query = q.name);
-                }
-                return Err(ReadError::NoIndex(q.name));
+                return Err(self.refused(q.name));
             }
         }
         let mut stmt = self.conn.prepare_cached(q.sql).map_err(failed)?;
@@ -355,6 +352,14 @@ impl Reader<'_> {
         ReadError::Sql
     }
 
+    /// The error for a query that no index can answer.
+    pub(super) fn refused(&self, query: &'static str) -> ReadError {
+        if self.first_report("umcode_query_refused", query) {
+            tracing::warn!(reason = "umcode_query_refused", query);
+        }
+        ReadError::NoIndex(query)
+    }
+
     fn first_report(&self, reason: &'static str, query: &'static str) -> bool {
         self.reported.borrow_mut().insert((reason, query))
     }
@@ -368,6 +373,10 @@ fn classify(plan: &[(i64, String)]) -> Shape {
             || detail.contains("(ANY(")
             || detail.starts_with("BLOOM FILTER")
         {
+            return Shape::Refused;
+        }
+        // For a lone `min` or `max`, SQLite also calls a read of the whole table a search.
+        if detail.starts_with("SEARCH") && !detail.contains(" USING ") {
             return Shape::Refused;
         }
         if !detail.starts_with("SCAN") || detail == "SCAN CONSTANT ROW" {

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+mod commit_reads;
 pub(super) mod logs;
 mod read_bounds;
 mod settings;

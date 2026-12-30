@@ -21,6 +21,8 @@ use crate::error::{Rejection, invalid, unsupported};
 use crate::import::snapshots::{Dir, Entry, T3_DB, same_file, split};
 
 const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
+/// SQLite's default of 2 MB drops inner pages between the rows of one thread and reads them again.
+const PAGE_CACHE_KIB: i64 = 32 * 1024;
 const SHM_RETRIES: u32 = 10;
 const SHM_RETRY_DELAY: Duration = Duration::from_millis(50);
 
@@ -174,6 +176,7 @@ fn load_schema(conn: &mut Connection) -> rusqlite::Result<()> {
     conn.trace_v2(TraceEventCodes::empty(), None::<fn(TraceEvent<'_>)>)?;
     meter(conn)?;
     loaded?;
+    conn.pragma_update(None, "cache_size", -PAGE_CACHE_KIB)?;
     conn.pragma_update(None, "query_only", true)
 }
 

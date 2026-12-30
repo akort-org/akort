@@ -15,7 +15,7 @@ use self::sql::{V2_THREADS, warn_capped};
 use super::provider::resolve_provider_info;
 use super::reader::{Query, Reader, id_sql, id_too_long_sql, messages_unreadable};
 use super::schema::Schema;
-use super::turns::{MAX_HIDDEN_ROWS, visible_sql};
+use super::turns::{MAX_HIDDEN_ROWS, message_order, visible_sql};
 use crate::error::Rejection;
 use crate::import::snapshots::{
     MAX_DETAIL_BYTES, MAX_IMPORT_THREADS, MAX_TITLE_BYTES, MigrationThread, clip_clean, scrub_title,
@@ -74,6 +74,10 @@ pub(super) fn count_thread_messages(
         let count = count_rows(reader, name, &from, &[&thread_id]).map_err(messages_unreadable)?;
         if count.rows == 0 {
             continue;
+        }
+        // The loader could not tell which messages are the newest, so the preview refuses too.
+        if message_order(schema, table).is_none() {
+            return Err(messages_unreadable(reader.refused(name)));
         }
         if schema.has(table, "role") {
             let sql = format!(

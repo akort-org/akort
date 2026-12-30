@@ -197,7 +197,8 @@ fn message_reads_use_the_thread_index_without_a_sort_and_stay_off_the_budget() {
     assert_eq!(sources.len(), indexes.len());
     for (source, index) in sources.iter().zip(indexes) {
         let counted = format!("SELECT 1 {}", source.from);
-        for (sql, covering) in [(&counted, true), (&source.newest, false)] {
+        let newest = source.newest.as_ref().expect("an index gives the order");
+        for (sql, covering) in [(&counted, true), (newest, false)] {
             let mut plan = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
             let args = [&"child" as &dyn rusqlite::ToSql, &3];
             let details: Vec<String> = plan
