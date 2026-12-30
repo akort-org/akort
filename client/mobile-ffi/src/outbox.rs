@@ -150,7 +150,7 @@ impl MobileDeviceStorage {
             .clone()
     }
 
-    fn scope_file(dir: &Path, scope: &DeviceScope) -> PathBuf {
+    pub(crate) fn scope_file(dir: &Path, scope: &DeviceScope) -> PathBuf {
         let key = format!(
             "{}__{}__{}",
             sanitize(&scope.environment_id),
@@ -165,12 +165,15 @@ impl MobileDeviceStorage {
             return Ok(ScopedBlob::default());
         };
         let path = Self::scope_file(dir, scope);
-        if !path.exists() {
-            return Ok(ScopedBlob::default());
-        }
-        let raw = fs::read(&path).map_err(|e| MobileError::Storage {
-            message: format!("read {}: {e}", path.display()),
-        })?;
+        let raw = match fs::read(&path) {
+            Ok(raw) => raw,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(ScopedBlob::default()),
+            Err(e) => {
+                return Err(MobileError::Storage {
+                    message: format!("read {}: {e}", path.display()),
+                });
+            }
+        };
         serde_json::from_slice(&raw).map_err(|e| MobileError::Storage {
             message: format!("decode {}: {e}", path.display()),
         })
@@ -683,6 +686,24 @@ mod tests {
             Some((19, 11))
         );
 
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_outbox_that_cannot_be_read_is_an_error_not_an_empty_queue() {
+        let dir = std::env::temp_dir().join(format!("akort-outbox-loop-{}", Uuid::now_v7()));
+        let storage = MobileDeviceStorage::file_backed(dir.clone()).unwrap();
+        let scope = test_scope();
+        assert!(storage.list_offline_queue(&scope).unwrap().is_empty());
+
+        let path = MobileDeviceStorage::scope_file(&dir, &scope);
+        std::os::unix::fs::symlink(&path, &path).unwrap();
+        let reopened = MobileDeviceStorage::file_backed(dir.clone()).unwrap();
+        assert!(matches!(
+            reopened.list_offline_queue(&scope),
+            Err(MobileError::Storage { .. })
+        ));
         let _ = fs::remove_dir_all(dir);
     }
 
