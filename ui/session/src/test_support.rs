@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use akort_client::shadow::atlas::ENV_LOCAL;
-use akort_client::{AkortStore, BackendMode, DeviceScope, connect};
+use akort_client::{AkortStore, BackendMode, DeviceScope, InterestPhase, connect};
 use gpui::{AppContext as _, Entity, TestAppContext};
 
 use crate::session::{DesktopSession, bootstrap_store};
@@ -100,6 +100,15 @@ pub fn wait_until(
         cx.run_until_parked();
         pass = pass.saturating_add(1);
     }
+}
+
+/// The session has the store's newest snapshot, and everything it opened there has loaded.
+#[doc(hidden)]
+pub fn interests_live(session: &DesktopSession) -> bool {
+    let interests = &session.snapshot.interests;
+    session.snapshot.revision == session.store.snapshot().revision
+        && !interests.is_empty()
+        && interests.iter().all(|i| i.phase == InterestPhase::Live)
 }
 
 /// Transcript interests the store really has open.
