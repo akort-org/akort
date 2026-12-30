@@ -84,7 +84,6 @@ pub(crate) use role_draft::has_unsaved_roles;
 pub use role_draft::hydrate_role_fallback_chain;
 pub use roles::{MODELS_COLUMNS, ModelsRow, models_rows};
 pub use search_facts::UsageBy;
-pub use state::set_selected_harness;
 
 use std::collections::{HashMap, HashSet};
 use std::path::Component;

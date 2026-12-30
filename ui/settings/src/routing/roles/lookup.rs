@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use akort_client::{AkortStore, ClientError, get_model_approval_policy_request};
 
-use super::models_text::{OLD_KEYS, ROLES};
+use super::models_text::ROLES;
 use super::*;
 use crate::settings::page::first_time;
 
@@ -34,7 +34,7 @@ impl Sources {
     }
 
     fn keys(&self) -> HashSet<RuleKey> {
-        let mut roles: HashSet<&str> = ROLES.iter().map(|(key, _)| *key).chain(OLD_KEYS).collect();
+        let mut roles: HashSet<&str> = ROLES.iter().map(|(key, _)| *key).collect();
         roles.extend(self.agents.values().map(|agent| agent.role_key.as_str()));
         roles.extend(self.policies.values().filter_map(role_scope));
         roles.remove("");

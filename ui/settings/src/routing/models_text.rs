@@ -19,18 +19,6 @@ pub(super) const ROLES: [(&str, &str); 13] = [
     ("watcher", "Watcher"),
 ];
 
-/// Host aliases no agent is started under, then keys this page used to offer; listed only while rules are stored under them.
-pub(super) const OLD_KEYS: [&str; 8] = [
-    "root",
-    "worker",
-    "probe",
-    "research",
-    "architect",
-    "release",
-    "docs",
-    "security",
-];
-
 /// Most models a chain names before the rest become "+N".
 const MAX_NAMED: usize = 2;
 /// A chain up to this long is written out when it fits.
@@ -255,7 +243,6 @@ mod tests {
         let mut known = quoted("authz.rs", "pub fn parse(role_key: &str)", "_ => None");
         for alias in ["root", "worker"] {
             assert!(known.remove(alias), "{alias} is an alias of the host");
-            assert!(OLD_KEYS.contains(&alias));
         }
         assert_eq!(known, listed);
 
