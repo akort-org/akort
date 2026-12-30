@@ -25,7 +25,6 @@ use zeroize::Zeroizing;
 pub const MAX_FRAME_CIPHERTEXT_BYTES: usize = 1024 * 1024;
 const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 const TUNNEL_HELLO_LABEL: &str = "akort-tunnel-v1";
-const RELAY_V2_LABEL: &str = "akort-relay-v2";
 
 #[derive(Debug, thiserror::Error)]
 pub enum TunnelError {
@@ -355,72 +354,12 @@ impl TunnelClient {
     }
 }
 
-/// Headers for `POST /v1/relay` (`X-Akort-Node-Pub`, `X-Akort-Node-Sig`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RelayPostAuth {
-    pub node_pub_b64: String,
-    pub node_sig_b64: String,
-}
-
-/// Signs a relay POST over the v2 string, which binds the full routing envelope.
-pub fn sign_relay_v2(
-    node_signing_key: &[u8; 32],
-    dest_id: &str,
-    session_id: &str,
-    signal_kind: Option<SignalKind>,
-    timestamp_ms: u64,
-    ciphertext: &[u8],
-) -> RelayPostAuth {
-    let signing = SigningKey::from_bytes(node_signing_key);
-    let node_pub = signing.verifying_key().to_bytes();
-    let msg = relay_message_v2(
-        &node_id_from_pub(&node_pub),
-        dest_id,
-        session_id,
-        signal_kind,
-        timestamp_ms,
-        ciphertext,
-    );
-    RelayPostAuth {
-        node_pub_b64: b64(&node_pub),
-        node_sig_b64: b64(&signing.sign(msg.as_bytes()).to_bytes()),
-    }
-}
-
 pub fn node_id_from_pub(node_pub: &[u8; 32]) -> String {
     hex::encode(Sha256::digest(node_pub))
 }
 
 fn tunnel_hello_message(nonce_b64: &str, environment_id: &str) -> String {
     format!("{TUNNEL_HELLO_LABEL}\n{nonce_b64}\n{environment_id}")
-}
-
-fn relay_message_v2(
-    source_id: &str,
-    dest_id: &str,
-    session_id: &str,
-    signal_kind: Option<SignalKind>,
-    timestamp_ms: u64,
-    ciphertext: &[u8],
-) -> String {
-    let kind = signal_kind.map_or("-", SignalKind::as_str);
-    let digest = hex::encode(Sha256::digest(ciphertext));
-    format!(
-        "{RELAY_V2_LABEL}\n{source_id}\n{dest_id}\n{session_id}\n{kind}\n{timestamp_ms}\n{digest}"
-    )
-}
-
-impl SignalKind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::IceOffer => "ice_offer",
-            Self::IceAnswer => "ice_answer",
-            Self::IceCandidate => "ice_candidate",
-            Self::DirectUpgraded => "direct_upgraded",
-            Self::DirectLost => "direct_lost",
-            Self::SessionClose => "session_close",
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -899,41 +838,6 @@ mod tests {
             TunnelClient::connect(plain).await,
             Err(TunnelError::InsecureUrl)
         ));
-    }
-
-    #[test]
-    fn relay_v2_signature_binds_the_routing_envelope() {
-        let key = [3u8; 32];
-        let auth = sign_relay_v2(&key, PEER, "s1", None, 42, b"ct");
-        let pub_bytes = SigningKey::from_bytes(&key).verifying_key().to_bytes();
-        let source = node_id_from_pub(&pub_bytes);
-        let msg = relay_message_v2(&source, PEER, "s1", None, 42, b"ct");
-        assert_eq!(
-            msg,
-            format!(
-                "akort-relay-v2\n{source}\n{PEER}\ns1\n-\n42\n{}",
-                hex::encode(Sha256::digest(b"ct"))
-            )
-        );
-        let sig: [u8; 64] = URL_SAFE_NO_PAD
-            .decode(&auth.node_sig_b64)
-            .unwrap()
-            .try_into()
-            .unwrap();
-        let vk = VerifyingKey::from_bytes(&pub_bytes).unwrap();
-        vk.verify_strict(msg.as_bytes(), &Signature::from_bytes(&sig))
-            .unwrap();
-        let other = relay_message_v2(&source, PEER, "s2", None, 42, b"ct");
-        assert!(
-            vk.verify_strict(other.as_bytes(), &Signature::from_bytes(&sig))
-                .is_err()
-        );
-        assert_eq!(
-            relay_message_v2(&source, PEER, "s1", Some(SignalKind::IceOffer), 42, b"ct")
-                .lines()
-                .nth(4),
-            Some("ice_offer")
-        );
     }
 
     #[test]
