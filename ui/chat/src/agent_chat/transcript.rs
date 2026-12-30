@@ -8,6 +8,7 @@ use crate::chat_view::{
     ChatModel, ChatRows, ChatStyle, ChatView, RowId, RowScope, follow_citation, load_ahead,
     render_search,
 };
+use crate::coordinator::phase;
 use crate::thread_chat::row::{RowContext, RowSurface};
 
 /// Consecutive tools or workers sit together; everything else gets the full turn gap.
@@ -167,7 +168,10 @@ pub(super) fn render_transcript(
     let has_jumped = follow_citation(session, &target.thread_id, &view, cx);
 
     let is_empty = model.window.is_empty() && model.outgoing.is_empty() && !model.shows_older();
-    let content = if is_empty {
+    let failure = session.transcript_failure(&target.thread_id);
+    let content = if let Some(reason) = failure.as_deref().filter(|_| is_empty) {
+        phase::render_failed(reason, cx)
+    } else if is_empty {
         div()
             .size_full()
             .flex()
@@ -195,6 +199,9 @@ pub(super) fn render_transcript(
         rows.into_any_element()
     };
 
+    let outdated = failure
+        .filter(|_| !is_empty)
+        .map(|reason| phase::render_outdated_marker(&reason, bump, cx));
     let load_ahead = load_ahead(&target.thread_id, &view, cx);
     let search = render_search(&view, bump, cx);
     let jump_view = view.clone();
@@ -222,6 +229,7 @@ pub(super) fn render_transcript(
         .child(on_screen::keep_on_screen(view, surface, window_id))
         .child(content)
         .child(load_ahead)
+        .children(outdated)
         .children(pill)
         .children(search)
         .into_any_element()

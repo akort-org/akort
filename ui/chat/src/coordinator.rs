@@ -5,7 +5,7 @@ mod composer;
 mod demo;
 mod jump_strip;
 mod live;
-mod phase;
+pub(crate) mod phase;
 mod queue;
 mod timeline;
 mod transcript_row;

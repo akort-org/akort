@@ -114,7 +114,7 @@ fn retry_button(id: &'static str, cx: &mut Context<DesktopSession>) -> impl Into
         .on_click(cx.listener(|session, _: &ClickEvent, _, _| session.store.reconnect_now()))
 }
 
-fn render_failed(reason: &str, cx: &mut Context<DesktopSession>) -> AnyElement {
+pub(crate) fn render_failed(reason: &str, cx: &mut Context<DesktopSession>) -> AnyElement {
     components::empty_state(
         "circle-x",
         "Conversation could not be loaded",
@@ -199,7 +199,7 @@ pub(super) fn render_updating_marker(bump: f32) -> AnyElement {
 }
 
 /// Lies over the conversation like the updating marker, which would otherwise never go away.
-pub(super) fn render_outdated_marker(
+pub(crate) fn render_outdated_marker(
     reason: &str,
     bump: f32,
     cx: &mut Context<DesktopSession>,
