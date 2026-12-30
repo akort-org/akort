@@ -138,13 +138,6 @@ pub fn timestamp_to_utc(
         .ok_or(ConversionError::InvalidTimestamp { field })
 }
 
-pub fn require_timestamp(
-    field: &'static str,
-    value: Option<&Timestamp>,
-) -> Result<DateTime<Utc>, ConversionError> {
-    timestamp_to_utc(field, value.ok_or(ConversionError::Missing { field })?)
-}
-
 /// Folds a chrono leap-second representation into the last nanosecond, since Timestamp forbids nanos >= 1e9.
 pub fn utc_to_timestamp(value: DateTime<Utc>) -> Timestamp {
     let nanos = value.timestamp_subsec_nanos().min(NANOS_PER_SECOND - 1);
