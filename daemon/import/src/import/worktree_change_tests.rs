@@ -275,6 +275,62 @@ fn a_worktree_that_loses_its_link_after_the_admission_is_refused() {
     });
 }
 
+#[test]
+fn a_folder_that_vanishes_or_changes_kind_after_the_commit_admission_is_never_bound() {
+    let vanish = |fixture: &Fixture| {
+        fs::rename(&fixture.folder, fixture.tmp.path().join("renamed")).expect("rename");
+    };
+    let become_repo = |fixture: &Fixture| {
+        fs::create_dir(fixture.folder.join(".git")).expect("git dir");
+    };
+    let changes: [(&str, &dyn Fn(&Fixture)); 2] =
+        [("vanished", &vanish), ("became a repo", &become_repo)];
+    for source in [Source::Claude, Source::Codex, Source::T3] {
+        for (name, change) in changes {
+            let case = format!("{source:?} {name}");
+            let fixture = Fixture::new(source);
+            let mut state = DaemonState::default();
+            run_detached(&mut state, "env", chrono::Utc::now(), |tx| {
+                let manifest = fixture.preview(tx);
+                let staged = fixture.commit_ready(tx, manifest)?;
+                let admitted = fixture.admit();
+                change(&fixture);
+                let result = commit_import(tx, &commit_req(staged.clone()), admitted);
+                assert_refused(tx, result, &staged, State::Staged, &case);
+                Ok(())
+            })
+            .expect("run")
+            .expect("accepted");
+        }
+    }
+}
+
+/// The folder can be gone for good: such a thread still imports, without a binding.
+#[test]
+fn a_folder_missing_at_the_commit_admission_imports_unbound() {
+    for source in [Source::Claude, Source::Codex, Source::T3] {
+        let case = format!("{source:?}");
+        let fixture = Fixture::new(source);
+        fs::remove_dir_all(&fixture.folder).expect("remove the folder");
+        let mut state = DaemonState::default();
+        run_detached(&mut state, "env", chrono::Utc::now(), |tx| {
+            let manifest = fixture.preview(tx);
+            let staged = fixture.commit_ready(tx, manifest)?;
+            fixture.commit(tx, staged)?;
+            let kinds: Vec<&str> = tx
+                .rows::<v1::Project>()
+                .values()
+                .filter_map(|project| Some(project.workspace_ref.as_ref()?.kind.as_str()))
+                .collect();
+            assert_eq!(kinds, [IMPORTED_WORKSPACE_KIND], "{case}");
+            assert_eq!(tx.rows::<v1::Mission>().len(), 1, "{case}");
+            Ok(())
+        })
+        .expect("run")
+        .expect("accepted");
+    }
+}
+
 /// Runs `change` between the admission and the decision of a stage and of a commit.
 fn refuses_after_admission(prepare: fn(&Fixture), change: fn(&Fixture)) {
     for source in [

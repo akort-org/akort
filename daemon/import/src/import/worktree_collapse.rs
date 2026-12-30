@@ -208,7 +208,15 @@ pub(super) fn leads_elsewhere(
     false
 }
 
-/// True when a selected root was classified as another folder than the scan bound.
+/// True when `root` is on disk what `contained_repo` (with `.git`) or `contained_dir` (without) admitted.
+fn is_still(root: &str, repo: bool) -> bool {
+    let root = Path::new(root);
+    std::fs::symlink_metadata(root).is_ok_and(|meta| meta.is_dir())
+        && std::fs::symlink_metadata(root.join(".git")).is_ok() == repo
+}
+
+/// True when a selected root was classified as another folder than the scan bound, or is no longer
+/// what the classification found. A root that was already missing then has no binding to check.
 pub(super) fn is_classified_elsewhere(
     selected: &HashSet<&str>,
     plan: &MigrationPlan,
@@ -219,8 +227,11 @@ pub(super) fn is_classified_elsewhere(
         .filter(|project| selected.contains(project.source_path.as_str()))
         .filter_map(|project| project.workspace_root.as_deref());
     roots.any(|root| match kinds.get(root) {
-        Some(WorkspaceClassification::Repo(bound) | WorkspaceClassification::Dir(bound)) => {
-            !roots_match_normalized(bound, root)
+        Some(WorkspaceClassification::Repo(bound)) => {
+            !roots_match_normalized(bound, root) || !is_still(bound, true)
+        }
+        Some(WorkspaceClassification::Dir(bound)) => {
+            !roots_match_normalized(bound, root) || !is_still(bound, false)
         }
         Some(WorkspaceClassification::Imported) | None => false,
     })
