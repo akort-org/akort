@@ -1517,7 +1517,7 @@ mod tests {
             };
         }
         crate::client::for_each_unary_rpc!(check);
-        assert_eq!(receipts, 96);
+        assert_eq!(receipts, 95);
     }
 
     #[test]
