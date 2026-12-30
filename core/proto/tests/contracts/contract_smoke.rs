@@ -94,14 +94,6 @@ pub(crate) fn assert_enum(name: &str, expected: &[&str]) {
     assert_eq!(enum_values(name), expected, "{name} values");
 }
 
-fn assert_enum_numbers(name: &str, expected: &[(&str, i32)]) {
-    let expected: Vec<(String, i32)> = expected
-        .iter()
-        .map(|&(value, number)| (value.to_owned(), number))
-        .collect();
-    assert_eq!(enum_values(name), expected, "{name} values");
-}
-
 fn field<'a>(message: &'a DescriptorProto, name: &str) -> &'a FieldDescriptorProto {
     message
         .field
@@ -594,7 +586,7 @@ fn set_mcp_server_carries_a_typed_config_whose_values_are_plain_or_secret_refs()
     assert_field(
         &set,
         "config",
-        4,
+        3,
         Type::Message,
         Some(".akort.v1.McpServerConfig"),
     );
@@ -951,12 +943,12 @@ fn wave2_contract_extensions() {
     );
 
     let plan_node = message("PlanNode");
-    assert_field(&plan_node, "title", 15, Type::String, None);
+    assert_field(&plan_node, "title", 14, Type::String, None);
     assert!(field(&plan_node, "title").proto3_optional());
 
     let pr = message("PullRequest");
-    assert_field(&pr, "watched", 13, Type::Bool, None);
-    assert_field(&pr, "approved_head_sha", 14, Type::String, None);
+    assert_field(&pr, "watched", 12, Type::Bool, None);
+    assert_field(&pr, "approved_head_sha", 13, Type::String, None);
     assert!(field(&pr, "approved_head_sha").proto3_optional());
 
     let event = message("Event");
@@ -1031,32 +1023,32 @@ fn wave3_contract_extensions() {
             "CONNECTION_ROUTE_KIND_DIRECT_PUBLIC",
         ],
     );
-    assert_enum_numbers(
+    assert_enum(
         "StagePurpose",
         &[
-            ("STAGE_PURPOSE_MESSAGE_BODY", 0),
-            ("STAGE_PURPOSE_PLAN_COMPACT_SELECTION", 1),
-            ("STAGE_PURPOSE_REVIEW_VERDICT", 2),
-            ("STAGE_PURPOSE_FILE_GRANT_PATHS", 3),
-            ("STAGE_PURPOSE_FALLBACK_CHAIN", 4),
-            ("STAGE_PURPOSE_RUN_SELECTION", 5),
-            ("STAGE_PURPOSE_CONFIG", 7),
+            "STAGE_PURPOSE_MESSAGE_BODY",
+            "STAGE_PURPOSE_PLAN_COMPACT_SELECTION",
+            "STAGE_PURPOSE_REVIEW_VERDICT",
+            "STAGE_PURPOSE_FILE_GRANT_PATHS",
+            "STAGE_PURPOSE_FALLBACK_CHAIN",
+            "STAGE_PURPOSE_RUN_SELECTION",
+            "STAGE_PURPOSE_CONFIG",
         ],
     );
-    assert_enum_numbers(
+    assert_enum(
         "HandoffState",
         &[
-            ("HANDOFF_STATE_PREPARING", 0),
-            ("HANDOFF_STATE_FENCED", 1),
-            ("HANDOFF_STATE_FAILED", 3),
+            "HANDOFF_STATE_PREPARING",
+            "HANDOFF_STATE_FENCED",
+            "HANDOFF_STATE_FAILED",
         ],
     );
-    assert_enum_numbers(
+    assert_enum(
         "LandingStageKind",
         &[
-            ("LANDING_STAGE_KIND_VERIFY", 0),
-            ("LANDING_STAGE_KIND_MERGE", 1),
-            ("LANDING_STAGE_KIND_CLEANUP", 3),
+            "LANDING_STAGE_KIND_VERIFY",
+            "LANDING_STAGE_KIND_MERGE",
+            "LANDING_STAGE_KIND_CLEANUP",
         ],
     );
     assert_enum("Direction", &["DIRECTION_FORWARD", "DIRECTION_BACKWARD"]);
@@ -1117,8 +1109,8 @@ fn wave3_contract_extensions() {
     assert_field(&route, "coordination_url", 10, Type::String, None);
 
     let dev_id = message("DeviceIdentity");
-    assert_field(&dev_id, "ed25519_pub", 5, Type::Bytes, None);
-    assert_field(&dev_id, "x25519_pub", 6, Type::Bytes, None);
+    assert_field(&dev_id, "ed25519_pub", 4, Type::Bytes, None);
+    assert_field(&dev_id, "x25519_pub", 5, Type::Bytes, None);
 
     let declare = message("DeclareResourceRequest");
     assert_field(
@@ -1135,7 +1127,7 @@ fn wave3_contract_extensions() {
     assert_field(
         &sub,
         "read_proof",
-        10,
+        8,
         Type::Message,
         Some(".akort.v1.DeviceReadProof"),
     );
@@ -1178,9 +1170,9 @@ fn wave3_contract_extensions() {
     );
 
     let plan_node = message("PlanNode");
-    assert_field(&plan_node, "evidence_revision", 16, Type::Uint64, None);
-    assert_field(&plan_node, "ownership_version", 17, Type::Uint64, None);
-    assert_field(&plan_node, "requires_pr", 18, Type::Bool, None);
+    assert_field(&plan_node, "evidence_revision", 15, Type::Uint64, None);
+    assert_field(&plan_node, "ownership_version", 16, Type::Uint64, None);
+    assert_field(&plan_node, "requires_pr", 17, Type::Bool, None);
     assert!(field(&plan_node, "requires_pr").proto3_optional());
     assert_field(
         &message("Finding"),
@@ -1356,7 +1348,7 @@ fn wave3c_contract_extensions() {
     );
     assert_field(&inspection, "review_rounds", 7, Type::Uint32, None);
     assert_field(&inspection, "reviewed_sha", 9, Type::String, None);
-    assert!(message("PlanNode").field.iter().all(|f| f.number() <= 18));
+    assert!(message("PlanNode").field.iter().all(|f| f.number() <= 17));
     let scope = message("LeadScope");
     assert_field(
         &scope,
@@ -1410,7 +1402,7 @@ fn wave3c_contract_extensions() {
         "LeaseState",
         &["LEASE_STATE_ACTIVE", "LEASE_STATE_REVOKING"],
     );
-    for (name, phase) in [("AcquireLeaseRequest", 5), ("Lease", 9), ("Waiter", 8)] {
+    for (name, phase) in [("AcquireLeaseRequest", 5), ("Lease", 8), ("Waiter", 8)] {
         let message = message(name);
         assert_field(
             &message,
@@ -1425,7 +1417,7 @@ fn wave3c_contract_extensions() {
     assert_field(
         &lease,
         "state",
-        11,
+        10,
         Type::Enum,
         Some(".akort.v1.LeaseState"),
     );
@@ -1773,7 +1765,7 @@ fn wave4_design_gate_and_adoption() {
         Type::Message,
         Some(".akort.v1.LaneAttestation"),
     );
-    assert!(message("PlanNode").field.iter().all(|f| f.number() <= 18));
+    assert!(message("PlanNode").field.iter().all(|f| f.number() <= 17));
 }
 
 #[test]

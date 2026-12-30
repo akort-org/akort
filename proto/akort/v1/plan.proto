@@ -100,7 +100,7 @@ enum DeltaDecision {
 enum LandingStageKind {
   LANDING_STAGE_KIND_VERIFY = 0;
   LANDING_STAGE_KIND_MERGE = 1;
-  LANDING_STAGE_KIND_CLEANUP = 3;
+  LANDING_STAGE_KIND_CLEANUP = 2;
 }
 
 enum LandingStageState {
@@ -150,17 +150,17 @@ message PlanNode {
   uint64 structural_revision = 4;
   uint64 review_generation = 5;
   string owner = 6;
-  Ref worktree_ref = 8;
-  optional string exclusive_resource = 9;
-  optional string reviewed_sha = 10;
-  optional Verdict verdict = 11;
-  uint64 review_count = 12;
-  optional string review_slot_id = 13;
-  Ref gate_ref = 14;
-  optional string title = 15;
-  uint64 evidence_revision = 16;
-  uint64 ownership_version = 17;
-  optional bool requires_pr = 18;
+  Ref worktree_ref = 7;
+  optional string exclusive_resource = 8;
+  optional string reviewed_sha = 9;
+  optional Verdict verdict = 10;
+  uint64 review_count = 11;
+  optional string review_slot_id = 12;
+  Ref gate_ref = 13;
+  optional string title = 14;
+  uint64 evidence_revision = 15;
+  uint64 ownership_version = 16;
+  optional bool requires_pr = 17;
 }
 
 message Edge {

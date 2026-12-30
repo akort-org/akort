@@ -38,8 +38,8 @@ message SubscribeRequest {
   string filter = 5;
   optional uint64 after_cursor = 6;
   optional string stream_epoch = 7;
-  optional DeviceReadProof read_proof = 10;
-  optional DeviceReadProof gateway_read_proof = 11;
+  optional DeviceReadProof read_proof = 8;
+  optional DeviceReadProof gateway_read_proof = 9;
 }
 
 message ServerFrame {

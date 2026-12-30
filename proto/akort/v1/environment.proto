@@ -57,7 +57,7 @@ enum PairingJoinerKind {
 enum HandoffState {
   HANDOFF_STATE_PREPARING = 0;
   HANDOFF_STATE_FENCED = 1;
-  HANDOFF_STATE_FAILED = 3;
+  HANDOFF_STATE_FAILED = 2;
 }
 
 enum LeasePhase {
@@ -78,8 +78,8 @@ message Environment {
   Ref route_ref = 3;
   google.protobuf.Timestamp last_contact = 4;
   optional uint32 latency_ms = 5;
-  uint64 active_roots = 7;
-  google.protobuf.Timestamp stale_since = 8;
+  uint64 active_roots = 6;
+  google.protobuf.Timestamp stale_since = 7;
 }
 
 message ConnectionRoute {
@@ -98,9 +98,9 @@ message ConnectionRoute {
 message DeviceIdentity {
   string device_id = 1;
   string label = 2;
-  string platform_key = 4;
-  bytes ed25519_pub = 5;
-  bytes x25519_pub = 6;
+  string platform_key = 3;
+  bytes ed25519_pub = 4;
+  bytes x25519_pub = 5;
 }
 
 message Device {
@@ -121,9 +121,9 @@ message Lease {
   string holder_id = 5;
   uint64 fence = 6;
   google.protobuf.Timestamp acquired_at = 7;
-  optional LeasePhase phase = 9;
-  string plan_node_id = 10;
-  optional LeaseState state = 11;
+  optional LeasePhase phase = 8;
+  string plan_node_id = 9;
+  optional LeaseState state = 10;
 }
 
 message Waiter {
@@ -241,12 +241,12 @@ message UnlinkEnvironmentRequest {
 // Lane = meta.target (mission_id, node_id); the worktree comes from that lane's state.
 message DispatchBranchRequest {
   CommandMeta meta = 1;
-  string peer_env_id = 3;
-  string repo_id = 4;
-  string trust_profile = 5;
-  bool include_untracked = 6;
+  string peer_env_id = 2;
+  string repo_id = 3;
+  string trust_profile = 4;
+  bool include_untracked = 5;
   // Absolute path of the lane's git worktree on this host; validated before staging.
-  string worktree_path = 7;
+  string worktree_path = 6;
 }
 
 // handoff_fence must be the next monotonic owner epoch, including on return.

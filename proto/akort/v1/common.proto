@@ -43,8 +43,8 @@ message Window {
   Target target = 1;
   PageRequest page = 2;
   Cursor at = 3;
-  optional Direction direction = 5;
-  string filter = 6;
+  optional Direction direction = 4;
+  string filter = 5;
 }
 
 message CommandMeta {

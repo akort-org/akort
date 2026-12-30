@@ -468,9 +468,9 @@ message UpdateRoleRequest {
 
 message SetMcpServerRequest {
   CommandMeta meta = 1;
-  optional McpServerAction action = 3;
+  optional McpServerAction action = 2;
   // Required for ADD and UPDATE.
-  McpServerConfig config = 4;
+  McpServerConfig config = 3;
 }
 
 // A config value inline as plain text, or a reference to a host secret that is never sent inline.

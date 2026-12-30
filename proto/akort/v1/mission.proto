@@ -60,7 +60,7 @@ enum StagePurpose {
   STAGE_PURPOSE_FILE_GRANT_PATHS = 3;
   STAGE_PURPOSE_FALLBACK_CHAIN = 4;
   STAGE_PURPOSE_RUN_SELECTION = 5;
-  STAGE_PURPOSE_CONFIG = 7;
+  STAGE_PURPOSE_CONFIG = 6;
 }
 
 enum ImportStatus {
@@ -402,7 +402,7 @@ message EscalationBody {
 message GrantBody {
   string repo_id = 1;
   uint64 path_count = 2;
-  string reason = 4;
+  string reason = 3;
 }
 
 message ApprovalBody {
