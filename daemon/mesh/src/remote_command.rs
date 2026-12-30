@@ -918,16 +918,16 @@ pub(crate) async fn run_attached(
 /// SQL: a recorded command run with no exit proof (`remote_commands_unproven_idx`, G4).
 const UNPROVEN: &str = "sandbox_cgroup_path IS NOT NULL AND sandbox_exited_at_ms IS NULL";
 
-/// A recorded command run whose exit is not yet proven.
+/// Every recorded command run bound to a dispatch whose exit is not yet proven; [`unbound`] lists the rest.
 fn unproven(
     sql: &Connection,
     dispatch_id: Option<&str>,
 ) -> rusqlite::Result<Vec<(String, String, ProcIdentity)>> {
     let mut statement = sql.prepare(&format!(
-        "SELECT command_id, COALESCE(dispatch_id, ''), sandbox_cgroup_path, sandbox_shim_pid,
+        "SELECT command_id, dispatch_id, sandbox_cgroup_path, sandbox_shim_pid,
            sandbox_start_identity, COALESCE(sandbox_boot_id, ''), sandbox_proc_state
          FROM remote_commands
-         WHERE {UNPROVEN} AND (?1 IS NULL OR dispatch_id = ?1)
+         WHERE {UNPROVEN} AND dispatch_id IS NOT NULL AND (?1 IS NULL OR dispatch_id = ?1)
          ORDER BY command_id"
     ))?;
     statement
@@ -950,6 +950,15 @@ fn unproven(
             ))
         })?
         .collect()
+}
+
+/// Unproven runs that name no dispatch: no lane can own or quarantine them.
+fn unbound(sql: &Connection) -> rusqlite::Result<Vec<String>> {
+    sql.prepare(&format!(
+        "SELECT command_id FROM remote_commands WHERE {UNPROVEN} AND dispatch_id IS NULL ORDER BY command_id"
+    ))?
+    .query_map([], |row| row.get(0))?
+    .collect()
 }
 
 /// `cgroup.kill` every attached run of `dispatch_id` that has a cgroup; one not created yet aborts at its gate.
@@ -1104,8 +1113,9 @@ pub struct CommandReconcile {
     pub unproven: Vec<String>,
 }
 
-/// Boot, before lane recovery: kill and prove every recorded run (legacy rows too), then mark unfinished rows
+/// Boot, before lane recovery: kill and prove every recorded run, then mark unfinished rows
 /// `exec_uncertain`. A failed proof quarantines only its lane: the row keeps `sandbox_exited_at_ms` NULL.
+/// A run with no `dispatch_id` fails the boot, after every other row was recovered.
 pub async fn boot_reconcile(daemon: &Arc<DaemonCore>) -> Result<CommandReconcile, Status> {
     let runs = daemon.query_ledger(|sql| Ok(unproven(sql, None)?)).await?;
     if !runs.is_empty() {
@@ -1117,7 +1127,7 @@ pub async fn boot_reconcile(daemon: &Arc<DaemonCore>) -> Result<CommandReconcile
             }
         }
     }
-    write(daemon, |sql, _| {
+    let (report, unbound) = write(daemon, |sql, _| {
         let uncertain = recover_uncertain(sql)?;
         let mut lanes: Vec<String> = unproven(sql, None)?
             .into_iter()
@@ -1125,12 +1135,21 @@ pub async fn boot_reconcile(daemon: &Arc<DaemonCore>) -> Result<CommandReconcile
             .collect();
         lanes.sort();
         lanes.dedup();
-        Ok(CommandReconcile {
+        let report = CommandReconcile {
             uncertain,
             unproven: lanes,
-        })
+        };
+        Ok((report, unbound(sql)?))
     })
-    .await
+    .await?;
+    if !unbound.is_empty() {
+        tracing::error!(commands = ?unbound, "unproven remote commands name no dispatch");
+        return Err(Status::data_loss(format!(
+            "unproven remote commands name no dispatch: {}",
+            unbound.join(", ")
+        )));
+    }
+    Ok(report)
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -1235,6 +1254,36 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(claim(&fx, &replay).await, None, "uncertain never execs");
+    }
+
+    #[tokio::test]
+    async fn a_run_without_a_dispatch_fails_the_boot_after_the_other_rows_recovered() {
+        let fx = fixture().await;
+        fx.daemon
+            .host(|tx| {
+                tx.sql()
+                    .execute_batch(
+                        "INSERT INTO remote_commands (command_id, mission_id, lane_id, peer_env_id, owner_epoch,
+                           dispatch_fence, lease_id, lease_fence, state, updated_cursor, dispatch_id, sandbox_cgroup_path)
+                         VALUES ('c-unbound', '', 'l1', 'env-a', 1, 3, 'x', 1, 'exited', 0, NULL, '/x'),
+                                ('c-bound', '', 'l1', 'env-a', 1, 3, 'x', 1, 'running', 0, 'd1', NULL);",
+                    )
+                    .map_err(|_| issue(IssueCode::InvalidArgument))
+            })
+            .await
+            .expect("host")
+            .expect("seed");
+        let refused = boot_reconcile(&fx.daemon)
+            .await
+            .expect_err("a run no lane owns is an error");
+        assert_eq!(refused.code(), tonic::Code::DataLoss);
+        assert!(refused.message().contains("c-unbound"), "{refused:?}");
+        assert!(!refused.message().contains("c-bound"), "{refused:?}");
+        assert_eq!(
+            state(&fx, "c-bound").await.as_deref(),
+            Some(STATE_EXEC_UNCERTAIN),
+            "the other rows are still recovered"
+        );
     }
 
     fn grant(fx: &Fx, ttl_ms: u64) -> ReadAuthorized {

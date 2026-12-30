@@ -665,62 +665,36 @@ async fn cancel_kills_attached_commands_before_the_cancel_ack_and_slot_release()
 }
 
 #[tokio::test]
-async fn reopen_proves_command_exit_including_legacy_rows_before_lane_slot_recovery() {
+async fn reopen_proves_command_exit_before_lane_slot_recovery() {
     let mut lane = running_lane().await;
     let id = lane.dispatch_id.clone();
-    for command in ["c-bound", "c-legacy"] {
-        lane.run(lane.request(command, "exec sleep 600"))
-            .await
-            .unwrap_or_else(|e| panic!("{command}: {e}"));
-        lane.live(command).await;
-    }
-    let cgroups = [
-        lane.cgroup_path("c-bound").await,
-        lane.cgroup_path("c-legacy").await,
-    ];
-    assert!(cgroups.iter().all(|cgroup| populated(cgroup)));
-    // A row from before commands were bound to a lane and slot.
-    lane.gate
-        .b
-        .daemon
-        .host(|tx| {
-            tx.sql()
-                .execute(
-                    "UPDATE remote_commands SET dispatch_id = NULL, slot_claim = NULL
-                     WHERE command_id = 'c-legacy'",
-                    [],
-                )
-                .map(drop)
-                .map_err(|_| akort_daemon::error::issue(v1::IssueCode::InvalidArgument))
-        })
+    lane.run(lane.request("c-bound", "exec sleep 600"))
         .await
-        .expect("host")
-        .expect("legacy row");
+        .expect("reserved");
+    lane.live("c-bound").await;
+    let cgroup = lane.cgroup_path("c-bound").await;
+    assert!(populated(&cgroup));
 
     lane.gate.restart_peer().await;
 
-    for cgroup in &cgroups {
-        assert!(!populated(cgroup), "{cgroup:?} was killed at reopen");
-    }
+    assert!(!populated(&cgroup), "{cgroup:?} was killed at reopen");
     lane.gate
         .until_peer(&id, "slot_released_at_ms IS NOT NULL")
         .await;
     let released_at = lane.gate.peer_col::<i64>(&id, "slot_released_at_ms").await;
-    for command in ["c-bound", "c-legacy"] {
-        let exited_at = lane
-            .command_col::<Option<i64>>(command, "sandbox_exited_at_ms")
-            .await
-            .unwrap_or_else(|| panic!("{command}: exit unproven when the slot was released"));
-        assert!(
-            exited_at <= released_at,
-            "{command}: exit {exited_at} precedes the slot release {released_at}"
-        );
-        assert_eq!(
-            lane.command_state(command).await.as_deref(),
-            Some("exec_uncertain"),
-            "{command} is never re-run"
-        );
-    }
+    let exited_at = lane
+        .command_col::<Option<i64>>("c-bound", "sandbox_exited_at_ms")
+        .await
+        .expect("exit unproven when the slot was released");
+    assert!(
+        exited_at <= released_at,
+        "exit {exited_at} precedes the slot release {released_at}"
+    );
+    assert_eq!(
+        lane.command_state("c-bound").await.as_deref(),
+        Some("exec_uncertain"),
+        "never re-run"
+    );
     lane.gate.settled(&id).await;
 }
 
