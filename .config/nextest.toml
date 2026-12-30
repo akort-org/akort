@@ -6,15 +6,40 @@ slow-timeout = { period = "60s", terminate-after = 10 }
 budget = { max-threads = 1 }
 owner-pipe = { max-threads = 1 }
 
-# The longest tests start first, so that none of them runs alone at the end.
+# Tests with time or heap limits run one by one, so they start first; the excluded test measures neither.
 [[profile.default.overrides]]
-filter = 'test(=authz::cross_read::window::comparison::random_threads_match_the_full_scan_at_every_start_and_bound) | test(=transcript::write::tests::random_edits_and_nested_rollbacks_match_a_full_recount) | test(=transcript::backfill::tests::too_little_free_space_names_both_sizes_and_changes_nothing)'
+filter = 'package(akort-daemon) & (binary(verify_streaming) | binary(updater_stage)) - test(=nonzero_git_diff_exit_is_diff_unavailable_and_an_rlimit_breach_is_a_memory_limit)'
+test-group = 'budget'
+priority = 100
+
+# Modules with tests of 10 s and more.
+[[profile.default.overrides]]
+filter = '''
+test(authz::cross_read::window::comparison::)
+| test(real_daemon_e2e::cli::)
+| (package(akort-design-host) & test(stage::tests::mapping::))
+| test(design_inspector::loader::)
+| test(design_inspector::canvas::)
+| test(chat_view::follow_tests::)
+| test(leases::scopes::launch::)
+'''
 priority = 90
 
-# Tests with time or heap limits; an in-process lock cannot keep them apart here.
+# Modules with tests of 5 s and more, most of which only wait.
 [[profile.default.overrides]]
-filter = 'package(akort-daemon) & (binary(verify_streaming) | binary(updater_stage))'
-test-group = 'budget'
+filter = '''
+(package(akort-daemon) & (binary(verify_streaming) | test(processes::tray::) | test(processes::pipelining_shutdown::) | test(desktop_attach::) | test(design_preview::workspace::)))
+| test(import_and_pr_sync::import::t3_code_refuses)
+| (package(akort-daemon-import) & test(assemble::tests::budgets::))
+| (package(akort-daemon-kernel) & test(transcript::write::tests::random_edits))
+| (package(akort-provider-opencode) & test(models_tests::))
+| (package(akort-desktop) & (binary(desktop_supervise) | test(supervisor::tests::)))
+| (package(akort-tray) & test(host::tests::))
+| (package(akort-client-core) & test(transcripts::tests::model::))
+| (package(akort-client) & test(threads::transcript_scale::))
+| (package(akort-gpui) & (test(regions::tests::rail::) | test(chat::older_messages::) | test(work::project_edge_cases::)))
+'''
+priority = 80
 
 # These tests share the pipe name in AKORTD_SLOT.
 [[profile.default.overrides]]
