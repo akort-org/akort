@@ -57,6 +57,43 @@ async fn a_corrupt_request_fails_and_the_healthy_one_behind_it_is_served() {
 }
 
 #[tokio::test]
+async fn a_request_naming_a_missing_receipt_fails_its_own() {
+    let mut rig = Rig::started().await;
+    rig.sync.take().expect("running").stop().await;
+    let corrupt = asked_then(
+        &rig,
+        "UPDATE outbox SET payload = CAST(json_set(CAST(payload AS TEXT), '$.client_request_id', 'missing') AS BLOB)
+         WHERE instr(intent_key, ?1)",
+    )
+    .await;
+    rig.start().await;
+    let refused = rig.settled(&corrupt).await;
+    assert_eq!(refused.phase(), ReceiptPhase::Failed);
+    assert_eq!(reason(&refused), UNREADABLE_LISTING);
+    let open = crate::internal::read_sql(&rig.daemon, pending_listings).await;
+    assert_eq!(open.expect("ledger"), []);
+}
+
+#[tokio::test]
+async fn a_request_naming_the_receipt_of_another_fails_its_own_and_leaves_that_one() {
+    let mut rig = Rig::started().await;
+    let other = rig.ask("codex").await;
+    let before = rig.settled(&other).await;
+    rig.sync.take().expect("running").stop().await;
+    let corrupt = asked_then(
+        &rig,
+        "UPDATE outbox SET payload = (SELECT payload FROM outbox WHERE kind = 'discover_models' AND state = 'done')
+         WHERE instr(intent_key, ?1)",
+    )
+    .await;
+    rig.start().await;
+    let refused = rig.settled(&corrupt).await;
+    assert_eq!(refused.phase(), ReceiptPhase::Failed);
+    assert_eq!(reason(&refused), UNREADABLE_LISTING);
+    assert_eq!(rig.receipt(&other).await, before);
+}
+
+#[tokio::test]
 async fn a_corrupt_request_with_two_possible_receipts_is_closed_and_settles_neither() {
     let mut rig = Rig::started().await;
     rig.sync.take().expect("running").stop().await;

@@ -96,15 +96,13 @@ pub fn pending_listings(sql: &Connection) -> Result<Vec<ListingIntent>, DaemonEr
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
-/// The asker of the one `DiscoverModels` receipt committed together with the request; none when that is ambiguous.
-fn asker_by_commit(
-    tx: &Tx,
-    intent: &ListingIntent,
-) -> Result<Option<ListingRequester>, DaemonError> {
+/// The asker of the request's own receipt: the `DiscoverModels` receipt committed with the row, whatever its payload says.
+/// The payload only chooses among several; none when it does not settle the choice.
+fn own_asker(tx: &Tx, intent: &ListingIntent) -> Result<Option<ListingRequester>, DaemonError> {
     let mut stmt = tx.sql.prepare(
         "SELECT actor, device_id, client_request_id FROM receipts
          WHERE environment_id = ?1 AND method = ?2
-           AND committed_cursor = (SELECT created_cursor FROM outbox WHERE rowid = ?3) LIMIT 2",
+           AND committed_cursor = (SELECT created_cursor FROM outbox WHERE rowid = ?3)",
     )?;
     let mut askers = stmt
         .query_map(params![tx.env, LISTING_METHOD, intent.rowid], |row| {
@@ -115,8 +113,10 @@ fn asker_by_commit(
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
-    let only = askers.pop();
-    Ok(only.filter(|_| askers.is_empty()))
+    if askers.len() > 1 {
+        askers.retain(|asker| intent.requester.as_ref() == Some(asker));
+    }
+    Ok(askers.pop())
 }
 
 /// Closes one request and its receipt: `Completed` with the harness, or `Failed` with the reason.
@@ -139,10 +139,7 @@ pub fn settle_listing(
     if closed == 0 {
         return Ok(());
     }
-    let asker = match &intent.requester {
-        Some(asker) => Some(asker.clone()),
-        None => asker_by_commit(tx, intent).map_err(refused)?,
-    };
+    let asker = own_asker(tx, intent).map_err(refused)?;
     let receipt = match &asker {
         Some(asker) => lookup_receipt(
             tx.sql,
@@ -157,6 +154,12 @@ pub fn settle_listing(
     let (Some(asker), Some(mut receipt)) = (asker, receipt) else {
         tracing::error!(intent_key = %intent.intent_key, "a model listing request was closed without a receipt to settle");
         return Ok(());
+    };
+    let outcome = if intent.requester.as_ref() == Some(&asker) {
+        outcome
+    } else {
+        tracing::error!(intent_key = %intent.intent_key, "a model listing request does not name its own receipt; that receipt fails");
+        Err(UNREADABLE_LISTING)
     };
     match outcome {
         Ok(()) => {
