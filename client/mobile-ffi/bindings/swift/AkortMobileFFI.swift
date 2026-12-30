@@ -1145,14 +1145,19 @@ public protocol MobileSessionProtocol: AnyObject, Sendable {
     func upsertDoc(projectId: String, relPath: String, markdown: String, expectedRevision: UInt64) throws  -> MobileReceipt
     
     /**
+     * Sends the drafts of this one's thread up to now, in order, and says what became of this one; an error never means that a stored text is gone.
+     */
+    func deliverDraft(environmentId: String, clientRequestId: String) throws  -> MobileReceipt
+    
+    /**
      * Sends what the outbox holds and returns the receipts; what stays behind carries its error in the snapshot.
      */
     func flushOutbox() throws  -> [MobileReceipt]
     
     /**
-     * Queues a message fenced on the mission's current owner; after any receipt the outbox or the host has it, an error means that neither does.
+     * Stores a message in the outbox, fenced on the mission's current owner; a call that fails stored nothing. The apps make these calls one at a time, in the order of the taps.
      */
-    func queueMessageFenced(environmentId: String, threadId: String, text: String, clientRequestId: String) throws  -> MobileReceipt
+    func queueDraft(environmentId: String, threadId: String, text: String, clientRequestId: String) throws 
     
     /**
      * Sends a message now; `environment_id` is the host it was written for, and any other host refuses it.
@@ -1669,6 +1674,20 @@ open func upsertDoc(projectId: String, relPath: String, markdown: String, expect
 }
     
     /**
+     * Sends the drafts of this one's thread up to now, in order, and says what became of this one; an error never means that a stored text is gone.
+     */
+open func deliverDraft(environmentId: String, clientRequestId: String)throws  -> MobileReceipt  {
+    return try  FfiConverterTypeMobileReceipt_lift(try rustCallWithError(FfiConverterTypeMobileError_lift) {
+        uniffiCallStatus in
+    uniffi_akort_mobile_ffi_fn_method_mobilesession_deliver_draft(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(environmentId),
+        FfiConverterString.lower(clientRequestId),uniffiCallStatus
+    )
+})
+}
+    
+    /**
      * Sends what the outbox holds and returns the receipts; what stays behind carries its error in the snapshot.
      */
 open func flushOutbox()throws  -> [MobileReceipt]  {
@@ -1681,19 +1700,18 @@ open func flushOutbox()throws  -> [MobileReceipt]  {
 }
     
     /**
-     * Queues a message fenced on the mission's current owner; after any receipt the outbox or the host has it, an error means that neither does.
+     * Stores a message in the outbox, fenced on the mission's current owner; a call that fails stored nothing. The apps make these calls one at a time, in the order of the taps.
      */
-open func queueMessageFenced(environmentId: String, threadId: String, text: String, clientRequestId: String)throws  -> MobileReceipt  {
-    return try  FfiConverterTypeMobileReceipt_lift(try rustCallWithError(FfiConverterTypeMobileError_lift) {
+open func queueDraft(environmentId: String, threadId: String, text: String, clientRequestId: String)throws   {try rustCallWithError(FfiConverterTypeMobileError_lift) {
         uniffiCallStatus in
-    uniffi_akort_mobile_ffi_fn_method_mobilesession_queue_message_fenced(
+    uniffi_akort_mobile_ffi_fn_method_mobilesession_queue_draft(
             self.uniffiCloneHandle(),
         FfiConverterString.lower(environmentId),
         FfiConverterString.lower(threadId),
         FfiConverterString.lower(text),
         FfiConverterString.lower(clientRequestId),uniffiCallStatus
     )
-})
+}
 }
     
     /**
@@ -12903,10 +12921,13 @@ private let initializationResult: InitializationResult = {
     if (uniffi_akort_mobile_ffi_checksum_method_mobilesession_upsert_doc() != 50176) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_akort_mobile_ffi_checksum_method_mobilesession_deliver_draft() != 11025) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_akort_mobile_ffi_checksum_method_mobilesession_flush_outbox() != 48804) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_akort_mobile_ffi_checksum_method_mobilesession_queue_message_fenced() != 36449) {
+    if (uniffi_akort_mobile_ffi_checksum_method_mobilesession_queue_draft() != 20069) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_akort_mobile_ffi_checksum_method_mobilesession_send_message() != 34970) {

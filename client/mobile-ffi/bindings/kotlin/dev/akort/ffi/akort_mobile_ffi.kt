@@ -875,9 +875,11 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_akort_mobile_ffi_checksum_method_mobilesession_upsert_doc(
     ): Int
+    external fun uniffi_akort_mobile_ffi_checksum_method_mobilesession_deliver_draft(
+    ): Int
     external fun uniffi_akort_mobile_ffi_checksum_method_mobilesession_flush_outbox(
     ): Int
-    external fun uniffi_akort_mobile_ffi_checksum_method_mobilesession_queue_message_fenced(
+    external fun uniffi_akort_mobile_ffi_checksum_method_mobilesession_queue_draft(
     ): Int
     external fun uniffi_akort_mobile_ffi_checksum_method_mobilesession_send_message(
     ): Int
@@ -1114,10 +1116,12 @@ internal object UniffiLib {
     ): RustBuffer.ByValue
     external fun uniffi_akort_mobile_ffi_fn_method_mobilesession_upsert_doc(`ptr`: Long,`projectId`: RustBuffer.ByValue,`relPath`: RustBuffer.ByValue,`markdown`: RustBuffer.ByValue,`expectedRevision`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
+    external fun uniffi_akort_mobile_ffi_fn_method_mobilesession_deliver_draft(`ptr`: Long,`environmentId`: RustBuffer.ByValue,`clientRequestId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
     external fun uniffi_akort_mobile_ffi_fn_method_mobilesession_flush_outbox(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_akort_mobile_ffi_fn_method_mobilesession_queue_message_fenced(`ptr`: Long,`environmentId`: RustBuffer.ByValue,`threadId`: RustBuffer.ByValue,`text`: RustBuffer.ByValue,`clientRequestId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
-    ): RustBuffer.ByValue
+    external fun uniffi_akort_mobile_ffi_fn_method_mobilesession_queue_draft(`ptr`: Long,`environmentId`: RustBuffer.ByValue,`threadId`: RustBuffer.ByValue,`text`: RustBuffer.ByValue,`clientRequestId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): Unit
     external fun uniffi_akort_mobile_ffi_fn_method_mobilesession_send_message(`ptr`: Long,`environmentId`: RustBuffer.ByValue,`threadId`: RustBuffer.ByValue,`text`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_akort_mobile_ffi_fn_method_mobilesession_close(`ptr`: Long,uniffi_out_err: Pointer, 
@@ -1480,10 +1484,13 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_akort_mobile_ffi_checksum_method_mobilesession_upsert_doc() and 0xFFFF) != 50176) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_akort_mobile_ffi_checksum_method_mobilesession_deliver_draft() and 0xFFFF) != 11025) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_akort_mobile_ffi_checksum_method_mobilesession_flush_outbox() and 0xFFFF) != 48804) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_akort_mobile_ffi_checksum_method_mobilesession_queue_message_fenced() and 0xFFFF) != 36449) {
+    if ((lib.uniffi_akort_mobile_ffi_checksum_method_mobilesession_queue_draft() and 0xFFFF) != 20069) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_akort_mobile_ffi_checksum_method_mobilesession_send_message() and 0xFFFF) != 34970) {
@@ -2875,14 +2882,19 @@ public interface MobileSessionInterface {
     fun `upsertDoc`(`projectId`: kotlin.String, `relPath`: kotlin.String, `markdown`: kotlin.String, `expectedRevision`: kotlin.ULong): MobileReceipt
     
     /**
+     * Sends the drafts of this one's thread up to now, in order, and says what became of this one; an error never means that a stored text is gone.
+     */
+    fun `deliverDraft`(`environmentId`: kotlin.String, `clientRequestId`: kotlin.String): MobileReceipt
+    
+    /**
      * Sends what the outbox holds and returns the receipts; what stays behind carries its error in the snapshot.
      */
     fun `flushOutbox`(): List<MobileReceipt>
     
     /**
-     * Queues a message fenced on the mission's current owner; after any receipt the outbox or the host has it, an error means that neither does.
+     * Stores a message in the outbox, fenced on the mission's current owner; a call that fails stored nothing. The apps make these calls one at a time, in the order of the taps.
      */
-    fun `queueMessageFenced`(`environmentId`: kotlin.String, `threadId`: kotlin.String, `text`: kotlin.String, `clientRequestId`: kotlin.String): MobileReceipt
+    fun `queueDraft`(`environmentId`: kotlin.String, `threadId`: kotlin.String, `text`: kotlin.String, `clientRequestId`: kotlin.String)
     
     /**
      * Sends a message now; `environment_id` is the host it was written for, and any other host refuses it.
@@ -3572,6 +3584,25 @@ open class MobileSession: Disposable, AutoCloseable, MobileSessionInterface
 
     
     /**
+     * Sends the drafts of this one's thread up to now, in order, and says what became of this one; an error never means that a stored text is gone.
+     */
+    @Throws(MobileException::class)override fun `deliverDraft`(`environmentId`: kotlin.String, `clientRequestId`: kotlin.String): MobileReceipt {
+            return FfiConverterTypeMobileReceipt.lift(
+    callWithHandle {
+    uniffiRustCallWithError(MobileException) { _status ->
+    UniffiLib.uniffi_akort_mobile_ffi_fn_method_mobilesession_deliver_draft(
+        it,
+        
+        FfiConverterString.lower(`environmentId`),
+        FfiConverterString.lower(`clientRequestId`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
      * Sends what the outbox holds and returns the receipts; what stays behind carries its error in the snapshot.
      */
     @Throws(MobileException::class)override fun `flushOutbox`(): List<MobileReceipt> {
@@ -3589,13 +3620,13 @@ open class MobileSession: Disposable, AutoCloseable, MobileSessionInterface
 
     
     /**
-     * Queues a message fenced on the mission's current owner; after any receipt the outbox or the host has it, an error means that neither does.
+     * Stores a message in the outbox, fenced on the mission's current owner; a call that fails stored nothing. The apps make these calls one at a time, in the order of the taps.
      */
-    @Throws(MobileException::class)override fun `queueMessageFenced`(`environmentId`: kotlin.String, `threadId`: kotlin.String, `text`: kotlin.String, `clientRequestId`: kotlin.String): MobileReceipt {
-            return FfiConverterTypeMobileReceipt.lift(
+    @Throws(MobileException::class)override fun `queueDraft`(`environmentId`: kotlin.String, `threadId`: kotlin.String, `text`: kotlin.String, `clientRequestId`: kotlin.String)
+        = 
     callWithHandle {
     uniffiRustCallWithError(MobileException) { _status ->
-    UniffiLib.uniffi_akort_mobile_ffi_fn_method_mobilesession_queue_message_fenced(
+    UniffiLib.uniffi_akort_mobile_ffi_fn_method_mobilesession_queue_draft(
         it,
         
         FfiConverterString.lower(`environmentId`),
@@ -3604,8 +3635,7 @@ open class MobileSession: Disposable, AutoCloseable, MobileSessionInterface
         FfiConverterString.lower(`clientRequestId`),_status)
 }
     }
-    )
-    }
+    
     
 
     
