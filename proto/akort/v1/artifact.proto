@@ -78,7 +78,21 @@ message DesignDiagnosticItem {
   string node_id = 4;
 }
 
+// The exact files a design uses. Canonical: files sorted by path, encoded once with prost.
+message DesignBundle {
+  uint32 version = 1;
+  // Path of the design inside the bundle.
+  string entry = 2;
+  repeated DesignBundleFile files = 3;
+}
+
+message DesignBundleFile {
+  string path = 1;
+  bytes data = 2;
+}
+
 message RenderDesignPreviewResponse {
+  // Lowercase hex SHA-256 of the encoded DesignBundle; also the value for AttachDesign.content_digest.
   string content_sha256 = 1;
   bool cache_hit = 2;
   string title = 3;
@@ -94,4 +108,6 @@ message RenderDesignPreviewResponse {
   uint32 info_count = 13;
   repeated DesignDiagnosticItem diagnostics = 14;
   string unavailable_reason = 15;
+  // FetchArtifact id of the encoded DesignBundle.
+  string bundle_artifact_id = 16;
 }

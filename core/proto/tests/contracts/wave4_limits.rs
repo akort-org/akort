@@ -4,10 +4,10 @@ use akort_proto::{
     ConversionError, MAX_ARTIFACT_CHUNK_BYTES, MAX_ATTACHMENT_METADATA_BYTES,
     MAX_ATTACHMENTS_PER_ITEM, MAX_DESIGN_WAIVER_REASON_BYTES, MAX_DIFFSTAT_BYTES,
     MAX_SECRET_REF_BYTES, MAX_TEST_COMMAND_BYTES, MAX_TEST_EXCERPT_BYTES, MAX_TEST_IDS_JSON_BYTES,
-    MAX_TRANSCRIPT_READ_ITEMS, MAX_TRANSCRIPT_READ_TOKENS, v1, validate_account_source,
-    validate_attach_design, validate_attachments, validate_lane_attestation,
-    validate_model_approval_policy, validate_red_before_green, validate_transcript_read,
-    validate_waive_design_gate,
+    MAX_TRANSCRIPT_READ_ITEMS, MAX_TRANSCRIPT_READ_TOKENS, design_path_stem, v1,
+    validate_account_source, validate_attach_design, validate_attachments,
+    validate_lane_attestation, validate_model_approval_policy, validate_red_before_green,
+    validate_transcript_read, validate_waive_design_gate,
 };
 use akort_proto::{
     MAX_ACCOUNT_BASE_URL_BYTES, MAX_ACCOUNT_HOME_PATH_BYTES, MAX_PROVIDER_ACCOUNT_ID_BYTES,
@@ -601,13 +601,26 @@ fn attach_design_accepts_a_relative_design_file_or_an_external_ref() {
         source,
         content_digest: digest.into(),
     };
-    assert_eq!(
-        validate_attach_design(&request(
-            Some(Source::Path("ui/home.akort.design.json".into())),
-            DIGEST
-        )),
-        Ok(())
-    );
+    for (good, stem) in [
+        ("ui/home.akd", "home"),
+        ("ui/home.akdesign", "home"),
+        ("home.v2.fig", "home.v2"),
+    ] {
+        assert_eq!(design_path_stem(good), Some(stem));
+        let attach = request(Some(Source::Path(good.into())), DIGEST);
+        assert_eq!(validate_attach_design(&attach), Ok(()), "{good:?}");
+    }
+    for bad in [
+        "ui/home.json",
+        "ui/home.akort.design.json",
+        "x.akd.json",
+        "x.AKD",
+        "x.akd/",
+        ".akd",
+        "dir/.fig",
+    ] {
+        assert_eq!(design_path_stem(bad), None, "{bad:?}");
+    }
     assert_eq!(
         validate_attach_design(&request(
             Some(Source::ExternalRef("figma:file/abc.fig".into())),
@@ -621,10 +634,14 @@ fn attach_design_accepts_a_relative_design_file_or_an_external_ref() {
     );
     for bad in [
         "ui/home.json",
-        "/abs/home.akort.design.json",
-        "../up.akort.design.json",
-        "a/../b.akort.design.json",
-        ".akort.design.json",
+        "ui/home.akort.design.json",
+        "x.akd.json",
+        "x.AKD",
+        ".akd",
+        "dir/.fig",
+        "/abs/home.akd",
+        "../up.akdesign",
+        "a/../b.fig",
     ] {
         assert!(
             matches!(
@@ -641,10 +658,7 @@ fn attach_design_accepts_a_relative_design_file_or_an_external_ref() {
         })
     );
     assert!(matches!(
-        validate_attach_design(&request(
-            Some(Source::Path("ui/home.akort.design.json".into())),
-            "nope"
-        )),
+        validate_attach_design(&request(Some(Source::Path("ui/home.akd".into())), "nope")),
         Err(ConversionError::Invalid {
             field: "content_digest",
             ..

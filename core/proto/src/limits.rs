@@ -33,6 +33,7 @@ pub const SECRET_REF_SCHEMES: [&str; 2] = ["keychain:", "vault:"];
 pub const MAX_QUOTA_PCT: u32 = 100;
 pub const MAX_DESIGN_WAIVER_REASON_BYTES: usize = 1_024;
 pub const DESIGN_FILE_SUFFIX: &str = ".akort.design.json";
+pub const DESIGN_FILE_SUFFIXES: [&str; 3] = [".akd", ".akdesign", ".fig"];
 pub const MAX_STAGE_IMPORT_SELECTED_ITEMS: usize = 500;
 pub const MIN_SCHEDULE_INTERVAL_MS: u64 = 60_000;
 pub const MAX_SCHEDULE_TITLE_BYTES: usize = 200;
@@ -530,13 +531,20 @@ pub fn validate_waive_design_gate(
     bounded_text("reason", &request.reason, MAX_DESIGN_WAIVER_REASON_BYTES)
 }
 
+/// The file name without its design suffix; `None` for another suffix or an empty stem.
+pub fn design_path_stem(path: &str) -> Option<&str> {
+    let name = path.rsplit('/').next()?;
+    DESIGN_FILE_SUFFIXES
+        .iter()
+        .find_map(|suffix| name.strip_suffix(suffix))
+        .filter(|stem| !stem.is_empty())
+}
+
 fn validate_design_path(path: &str) -> Result<(), ConversionError> {
-    let stem = path
-        .strip_suffix(DESIGN_FILE_SUFFIX)
-        .ok_or(invalid("path", "must end in .akort.design.json"))?;
-    if stem.rsplit('/').next().unwrap_or_default().is_empty() {
-        return Err(invalid("path", "missing file name"));
-    }
+    design_path_stem(path).ok_or(invalid(
+        "path",
+        "must be a named .akd, .akdesign or .fig file",
+    ))?;
     if path.starts_with('/') || path.split('/').any(|part| part.is_empty() || part == "..") {
         return Err(invalid("path", "must be a normalized repo-relative path"));
     }

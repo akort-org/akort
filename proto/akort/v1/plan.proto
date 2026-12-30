@@ -373,7 +373,7 @@ message DesignArtifact {
   string plan_id = 2;
   string node_id = 3;
   oneof source {
-    // A repo-relative *.akort.design.json.
+    // A repo-relative *.akd, *.akdesign or *.fig.
     string path = 4;
     // A user-integrated design reference such as a .fig file; never part of the shipped runtime.
     string external_ref = 5;
@@ -726,9 +726,11 @@ message AdoptAgentRequest {
 message AttachDesignRequest {
   CommandMeta meta = 1;
   oneof source {
+    // A repo-relative *.akd, *.akdesign or *.fig.
     string path = 2;
     string external_ref = 3;
   }
+  // For a path, the bundle digest: RenderDesignPreviewResponse.content_sha256.
   string content_digest = 4;
 }
 
