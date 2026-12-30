@@ -515,14 +515,11 @@ pub(super) struct FirstTurn {
 pub(super) async fn turn_one_text(
     docs: &Arc<dyn DocHintSource>,
     first: FirstTurn,
-    harness_key: &str,
     text: String,
 ) -> Result<String, DispatchError> {
     let docs = docs.clone();
-    let harness_key = harness_key.to_owned();
     let instructions = tokio::task::spawn_blocking(move || {
-        build_role_instructions(first.role, &[harness_key.as_str()])
-            .for_turn_one(&first.ctx, docs.as_ref())
+        build_role_instructions(first.role).for_turn_one(&first.ctx, docs.as_ref())
     })
     .await
     .map_err(|error| DispatchError::Transient(format!("turn-1 instructions failed: {error}")))?;
@@ -1040,7 +1037,7 @@ impl PoolRunner {
             .await?;
         let (prepared, first) = prepared;
         let text = match first {
-            Some(first) => turn_one_text(&self.docs, first, &warm.key.harness_key, text).await?,
+            Some(first) => turn_one_text(&self.docs, first, text).await?,
             None => text,
         };
         let reserved = ActiveAttempt {

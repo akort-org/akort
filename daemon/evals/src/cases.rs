@@ -258,7 +258,7 @@ fn catalog_text(role: CanonicalRole) -> String {
 }
 
 fn preamble_text(role: CanonicalRole) -> String {
-    build_role_instructions(role, &[]).render()
+    build_role_instructions(role).render()
 }
 
 fn strings(items: &[&str]) -> Vec<String> {

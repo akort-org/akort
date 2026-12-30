@@ -342,7 +342,7 @@ pub fn golden_run(case: &Case, model: &str) -> BehavioralRun {
 
 /// The system prompt a behavioral run gives the model: the role's preamble, exactly as the driver sends it.
 pub fn system_prompt(role: CanonicalRole) -> String {
-    akort_daemon::mcp::build_role_instructions(role, &[]).render()
+    akort_daemon::mcp::build_role_instructions(role).render()
 }
 
 /// Digest of the system prompt `role` runs under; a preamble edit makes every recorded trace for that role stale.

@@ -414,7 +414,7 @@ fn red_first_rules(role: CanonicalRole) -> Option<[&'static str; 2]> {
     Some([RED_FIRST_RULE, tail])
 }
 
-pub fn build_role_instructions(role: CanonicalRole, _adapters: &[&str]) -> RoleInstructions {
+pub fn build_role_instructions(role: CanonicalRole) -> RoleInstructions {
     let mut sections = Vec::with_capacity(2);
 
     push_bounded_sections(
@@ -1636,7 +1636,7 @@ mod tests {
     }
 
     fn role_contract(role: CanonicalRole) -> String {
-        build_role_instructions(role, &[])
+        build_role_instructions(role)
             .sections
             .into_iter()
             .filter(|section| section.id.starts_with("role_contract"))
@@ -1703,10 +1703,7 @@ mod tests {
     #[test]
     fn f183_every_role_section_stays_under_4000_bytes_and_lead_contract_under_1400() {
         for role in CanonicalRole::ALL {
-            let instructions = build_role_instructions(
-                role,
-                &["claude", "codex", "opencode", "antigravity", "local-v1"],
-            );
+            let instructions = build_role_instructions(role);
             instructions.verify_bounds().expect("within bounds");
             for section in &instructions.sections {
                 assert!(
@@ -1810,9 +1807,8 @@ mod tests {
 
     #[test]
     fn static_role_instructions_place_static_prefix_before_unique_ids_under_3800_bytes() {
-        let adapters = ["claude", "codex", "opencode", "antigravity", "local-v1"];
         for role in CanonicalRole::ALL {
-            let base = build_role_instructions(role, &adapters);
+            let base = build_role_instructions(role);
             base.verify_bounds().expect("static sections within 3800B");
 
             let ctx_a = RoleInstructionContext {
@@ -2375,7 +2371,7 @@ mod tests {
 
     #[test]
     fn doc_hints_render_bounded_pointers_and_nothing_when_empty() {
-        let base = build_role_instructions(CanonicalRole::Implementer, &[]);
+        let base = build_role_instructions(CanonicalRole::Implementer);
         assert_eq!(
             render_doc_hints(&NoDocHints.matching_doc_ids("agent-w001", &["a.rs".into()])),
             ""

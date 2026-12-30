@@ -22,13 +22,6 @@ use akort_daemon::mcp::{
 
 pub const EXPECTED_COUNTS: [usize; 11] = [23, 22, 27, 11, 11, 11, 8, 12, 9, 11, 7];
 
-/// The harness key of every production provider.
-pub fn adapters() -> Vec<&'static str> {
-    let port = akort_daemon::harness::providers::account_port();
-    let entries = port.catalog().entries().iter();
-    entries.map(|entry| entry.meta.harness_key).collect()
-}
-
 pub const fn is_coordinator(role: CanonicalRole) -> bool {
     matches!(
         role,
