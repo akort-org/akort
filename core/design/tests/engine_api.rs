@@ -26,6 +26,7 @@ type LoadGraph = fn(
     &DesignLimits,
     Option<Option<&str>>,
 ) -> DesignResult<ProjectGraph>;
+type RectToAabb = fn(Transform2D, f32, f32, f32, f32) -> (f32, f32, f32, f32);
 type OpenAssets = fn(
     &JailedFs,
     &AkDesignDocument,
@@ -86,8 +87,7 @@ fn the_engine_offers_the_functions_the_lanes_use() {
     };
 
     let _: fn(&str) -> Option<String> = akort_design::source_path::twin_path;
-    let _: fn(Transform2D, f32, f32, f32, f32) -> (f32, f32, f32, f32) =
-        akort_design::layout::transformed_rect_aabb;
+    let _: RectToAabb = akort_design::layout::transformed_rect_aabb;
     let _: fn(&dyn DesignService) -> std::io::Result<()> = akort_design::mcp::run_stdio_server;
     assert!(akort_design::engine::COMPILER_VERSION.contains("1.2.0"));
 }
