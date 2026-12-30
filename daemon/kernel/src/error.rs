@@ -75,7 +75,7 @@ impl From<DaemonError> for tonic::Status {
     }
 }
 
-/// A `guardrail_events.kind` value (the `guardrail_events_kind` CHECK, migration 0013).
+/// A `guardrail_events.kind` value (the `guardrail_events_kind` CHECK).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GuardrailKind {
     FileLockConflictPrevented,

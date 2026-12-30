@@ -217,7 +217,6 @@ pub(super) fn commit(
         path: "/src".into(),
         state: State::Previewed,
         record: ImportRecord {
-            snapshot_flavor: kind.stored_flavor().map(str::to_owned),
             items: paths
                 .iter()
                 .map(|path| v1::ImportItem {

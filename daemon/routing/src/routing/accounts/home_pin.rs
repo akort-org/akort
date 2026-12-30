@@ -31,7 +31,7 @@ impl HomePin {
         serde_json::to_string(&self.chain).expect("integer pairs serialize")
     }
 
-    /// The pin a row stores, or `None` for a non-Local or legacy 0012 row.
+    /// The pin a row stores, or `None` for a non-Local or unpinned row.
     pub(super) fn load(sql: &Connection, account_id: &str) -> Result<Option<Self>, AccountError> {
         let row: Option<(Option<i64>, Option<i64>, Option<String>)> = sql
             .query_row(
@@ -142,7 +142,7 @@ mod tests {
         let dir = Dir::new();
         let database = dir.0.join("state").join(crate::storage::DATABASE_FILE);
         let mut sql = Connection::open(database).unwrap();
-        crate::storage::migrate_through(&mut sql, i64::MAX).unwrap();
+        crate::storage::migrate_schema(&mut sql).unwrap();
         let pool = dir.pool(Arc::new(Shown::default()));
         pool.register(&sql, &local(&pool, "a1"), 1).await.unwrap();
         (dir, pool, sql)

@@ -2,7 +2,7 @@ use super::*;
 
 pub(super) fn wave4_db() -> Connection {
     let mut conn = Connection::open_in_memory().expect("open memory db");
-    migrate(&mut conn).expect("migrate");
+    migrate_schema(&mut conn).expect("migrate");
     conn
 }
 

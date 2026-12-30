@@ -16,9 +16,7 @@ use crate::harness::workspace::DIR_BINDING_KIND;
 use crate::import::commit::tree::{initial_agent_meta, initial_mission_meta, initial_node_meta};
 use crate::import::source::SourceKind;
 use crate::import::store::{ImportRecord, ImportRow};
-use crate::import::{
-    AGENTS, IMPORT_THREAD_PREFIX, MCP_SERVERS, MISSIONS, PINS, PROJECTS, TRANSCRIPT,
-};
+use crate::import::{AGENTS, IMPORT_THREAD_PREFIX, MCP_SERVERS, MISSIONS, PROJECTS, TRANSCRIPT};
 use crate::state::Entity;
 use crate::storage::{Tx, codec};
 
@@ -76,7 +74,6 @@ fn stored_revision(tx: &Tx, created: &v1::Ref, transcripts: &StoredRows<'_>) -> 
         PROJECTS => &tx.get::<v1::Project>(id)?.r#ref,
         MISSIONS => &tx.get::<v1::Mission>(id)?.r#ref,
         AGENTS => &tx.get::<v1::Agent>(id)?.r#ref,
-        PINS => &tx.get::<v1::Pin>(id)?.r#ref,
         MCP_SERVERS => &tx.get::<v1::McpServer>(id)?.r#ref,
         v1::Edge::KIND => &tx.get::<v1::Edge>(id)?.r#ref,
         v1::Finding::KIND => &tx.get::<v1::Finding>(id)?.r#ref,
@@ -214,19 +211,14 @@ fn scoped_sessions(tx: &Tx, missions: &HashSet<&str>) -> Result<u64, Rejection> 
     }
     let query =
         "SELECT preview FROM import_sessions WHERE state = 'committed' AND source_kind = ?1";
-    let stored = SourceKind::Session.sql_kind();
-    each_row(tx.sql(), query, [stored], |row| {
+    each_row(tx.sql(), query, [SourceKind::Session.as_str()], |row| {
         let record = ImportRecord::decode(
             row.get::<_, Option<Vec<u8>>>(0)?
                 .unwrap_or_default()
                 .as_slice(),
         )?;
-        let kind = SourceKind::from_stored(stored, record.snapshot_flavor.as_deref());
         let scope = record.mission_id.as_deref();
-        if kind == Some(SourceKind::Session)
-            && !record.created.is_empty()
-            && scope.is_some_and(|mission| missions.contains(mission))
-        {
+        if !record.created.is_empty() && scope.is_some_and(|mission| missions.contains(mission)) {
             scoped += 1;
         }
         Ok(())

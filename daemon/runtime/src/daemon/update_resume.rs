@@ -194,23 +194,6 @@ impl AkortDaemon {
         .await
     }
 
-    /// Commits `update_id`'s activation in the open Store; false when the database predates the activation tables.
-    pub async fn ensure_update_activation_committed(
-        &self,
-        update_id: &str,
-    ) -> Result<bool, DaemonError> {
-        let update_id = update_id.to_owned();
-        self.host_update(move |tx| {
-            if !storage::has_update_activation_tables(tx.sql)? {
-                return Ok(false);
-            }
-            let now_ms = tx.now.timestamp_millis();
-            storage::ensure_update_activation_committed(tx.sql, &update_id, now_ms)?;
-            Ok(true)
-        })
-        .await
-    }
-
     async fn session_handles(
         &self,
     ) -> Result<Vec<crate::harness::session_store::SessionHandle>, DaemonError> {

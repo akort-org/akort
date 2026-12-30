@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Track 4B §1: strict model and quota governance over the 0012 approval tables.
+//! Track 4B §1: strict model and quota governance over the approval tables.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
@@ -29,9 +29,7 @@ use akort_daemon::routing::governance::{
 };
 use akort_daemon::scheduler::InFlight;
 use akort_daemon::state::{AccountEndpoint, AccountMeta, AgentMeta, SecretRef};
-use akort_daemon::storage::{
-    IMPLICIT_MODEL_POLICY_REVISION, ResolvedSpawn, consume_model_approval, migrate_through,
-};
+use akort_daemon::storage::{IMPLICIT_MODEL_POLICY_REVISION, migrate_schema};
 use akort_daemon::{Actor, AkortDaemon, DaemonConfig, v1};
 use prost::Message;
 use rusqlite::{Connection, params};
@@ -46,7 +44,7 @@ const NOW: i64 = 1_800_000_000_000;
 
 fn db() -> Connection {
     let mut conn = Connection::open_in_memory().expect("open");
-    migrate_through(&mut conn, i64::MAX).expect("migrate");
+    migrate_schema(&mut conn).expect("migrate");
     for (account, provider_account) in [(ACCOUNT, "user-1"), (OTHER_ACCOUNT, "user-2")] {
         conn.execute(
             "INSERT INTO account_sources (account_id, provider, provider_account_id, source_kind, priority,
@@ -1544,136 +1542,6 @@ fn f224_mission_and_role_scopes_admit_reuse_grant_ids_and_stale_on_epochs() {
             assert_eq!(fresh.account_generation(), 2);
         }
     }
-}
-
-fn insert_legacy_binding(conn: &Connection, id: &str, approved: bool) {
-    let route = route(SCARCE, Some("high"));
-    let tuple = tuple(&route, ACCOUNT);
-    conn.execute(
-        "INSERT INTO model_approval_bindings (approval_id, role, route_spec, selected_model,
-           reasoning_effort, account_id, account_generation, policy_revision, state, requested_at_ms)
-         VALUES (?1, 'implementer', ?2, ?3, ?4, ?5, ?6, ?7, 'pending', ?8)",
-        params![
-            id,
-            tuple.route_spec(),
-            tuple.selected_model(),
-            tuple.reasoning_effort(),
-            tuple.account_id(),
-            tuple.account_generation() as i64,
-            tuple.policy_revision() as i64,
-            NOW,
-        ],
-    )
-    .expect("legacy pending binding");
-    if approved {
-        conn.execute(
-            "UPDATE model_approval_bindings SET state = 'approved', decided_at_ms = ?2,
-               decided_by = 'owner' WHERE approval_id = ?1",
-            params![id, NOW + 1],
-        )
-        .expect("legacy approved binding");
-    }
-}
-
-#[test]
-fn f400_legacy_requesterless_bindings_are_ignored_refused_and_unconsumable() {
-    let route = route(SCARCE, Some("high"));
-    let tuple = tuple(&route, ACCOUNT);
-
-    let pending_conn = db();
-    insert_legacy_binding(&pending_conn, "legacy-pending", false);
-    let live = Live::healthy();
-    let input = input_for(
-        DispatchKind::FreshLaunch,
-        &route,
-        ACCOUNT,
-        "mission-1",
-        "agent-1",
-        "implementer",
-    );
-    let (fresh, _) =
-        needs(governance::evaluate(&pending_conn, &input, &live, NOW).expect("evaluate"));
-    assert_ne!(fresh, "legacy-pending");
-    let pending_rows: i64 = pending_conn
-        .query_row(
-            "SELECT COUNT(*) FROM model_approval_bindings WHERE state = 'pending'",
-            [],
-            |row| row.get(0),
-        )
-        .expect("pending count");
-    assert_eq!(
-        pending_rows, 2,
-        "a requester-scoped pending row was created"
-    );
-    assert!(matches!(
-        governance::decide_approval(
-            &pending_conn,
-            "implementer",
-            "legacy-pending",
-            &tuple,
-            true,
-            "owner",
-            NOW
-        ),
-        Err(GovernanceError::Stale)
-    ));
-    let legacy_state: String = pending_conn
-        .query_row(
-            "SELECT state FROM model_approval_bindings WHERE approval_id = 'legacy-pending'",
-            [],
-            |row| row.get(0),
-        )
-        .expect("state");
-    assert_eq!(legacy_state, "pending");
-
-    let approved_conn = db();
-    insert_legacy_binding(&approved_conn, "legacy-approved", true);
-    let (fresh_approved, _) =
-        needs(governance::evaluate(&approved_conn, &input, &live, NOW).expect("evaluate"));
-    assert_ne!(fresh_approved, "legacy-approved");
-    let handed = ApprovedDispatch {
-        approval_id: "legacy-approved".into(),
-        scope: ApprovalScope::Once,
-        tuple: tuple.clone(),
-    };
-    assert!(matches!(
-        governance::recheck_before_dispatch(&approved_conn, &input, &live, Some(&handed), NOW),
-        Err(GovernanceError::Stale)
-    ));
-    assert!(matches!(
-        governance::decide_approval(
-            &approved_conn,
-            "implementer",
-            "legacy-approved",
-            &tuple,
-            true,
-            "owner",
-            NOW
-        ),
-        Err(GovernanceError::Stale)
-    ));
-    let spawn = ResolvedSpawn {
-        role: "implementer",
-        route_spec: tuple.route_spec(),
-        selected_model: tuple.selected_model(),
-        reasoning_effort: tuple.reasoning_effort(),
-        account_id: tuple.account_id(),
-        account_generation: tuple.account_generation() as i64,
-        policy_revision: tuple.policy_revision() as i64,
-        requester_mission_id: "mission-1",
-        requester_agent_id: "agent-1",
-    };
-    assert!(
-        !consume_model_approval(&approved_conn, "legacy-approved", &spawn, NOW).expect("consume")
-    );
-    let empty = ResolvedSpawn {
-        requester_mission_id: "",
-        requester_agent_id: "",
-        ..spawn
-    };
-    assert!(
-        !consume_model_approval(&approved_conn, "legacy-approved", &empty, NOW).expect("consume")
-    );
 }
 
 #[test]
@@ -4988,53 +4856,5 @@ async fn f522_set_agent_route_approval_installs_and_denial_never_installs_the_de
         Some(ids::MODEL_CLAUDE_OPUS),
         "denial falls back to the role standard primary"
     );
-    daemon.shutdown();
-}
-
-#[tokio::test]
-async fn f539_deny_model_on_requester_less_legacy_binding_returns_not_found() {
-    let dir = common::TestDir::new("gov-f539-legacy");
-    let daemon = AkortDaemon::open(
-        DaemonConfig::new(dir.path())
-            .with_environment(ids::ENV_LOCAL, ids::ENV_LOCAL)
-            .with_clock(common::clock()),
-    )
-    .expect("open");
-    let conn = db();
-    let route = route(SCARCE, None);
-    let tuple = tuple(&route, ACCOUNT);
-    let daemon_for_seed = daemon.clone();
-    let id = "legacy-row".to_owned();
-    let route_spec = tuple.route_spec().to_owned();
-    let selected = tuple.selected_model().to_owned();
-    let effort = tuple.reasoning_effort().to_owned();
-    let account = tuple.account_id().to_owned();
-    daemon_for_seed
-        .host(move |tx| {
-            tx.sql
-                .execute(
-                    "INSERT INTO model_approval_bindings (approval_id, role, route_spec, selected_model,
-                       reasoning_effort, account_id, account_generation, policy_revision, state, requested_at_ms)
-                     VALUES (?1, 'implementer', ?2, ?3, ?4, ?5, 1, 1, 'pending', ?6)",
-                    params![id, route_spec, selected, effort, account, NOW],
-                )
-                .map_err(|_| akort_daemon::error::issue(v1::IssueCode::Unsupported))?;
-            Ok(())
-        })
-        .await
-        .expect("host")
-        .expect("legacy binding");
-    drop(conn);
-    let receipt = daemon
-        .submit(
-            &Actor::owner(),
-            v1::DenyModelRequest {
-                meta: common::meta(common::local(), 0),
-                request_id: "legacy-row".into(),
-            },
-        )
-        .await
-        .expect("deny");
-    common::assert_rejected(&receipt, v1::IssueCode::NotFound);
     daemon.shutdown();
 }

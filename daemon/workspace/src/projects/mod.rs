@@ -483,11 +483,8 @@ mod tests {
     use crate::test_support::TempDir;
 
     fn open_mem_db() -> Connection {
-        let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch(include_str!(
-            "../../../kernel/migrations/0017_project_settings_and_multirepo.sql"
-        ))
-        .unwrap();
+        let mut conn = Connection::open_in_memory().unwrap();
+        crate::storage::migrate_schema(&mut conn).unwrap();
         conn
     }
 

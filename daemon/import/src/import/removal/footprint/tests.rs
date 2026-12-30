@@ -29,7 +29,6 @@ fn created() -> Vec<v1::Ref> {
         ("findings", "finding-000007"),
         ("todos", "todo-000008"),
         ("prs", PR),
-        ("pins", AGENT),
         ("transcript", ITEM),
         ("mcp_servers", "github"),
     ]
@@ -132,11 +131,6 @@ fn put_import(tx: &mut Tx) {
         lane_id: NODE.into(),
         ..Default::default()
     });
-    tx.put(v1::Pin {
-        r#ref: row(AGENT),
-        agent_id: AGENT.into(),
-        ..Default::default()
-    });
     set_meta(tx.sql(), &format!("migrated_thread:{AGENT}"), "{}").expect("meta");
 }
 
@@ -223,8 +217,7 @@ fn every_entity_kind_and_state_field_has_a_class() {
     let fields = fields!(
         seeded_atlas sequence agent_ordinal agents nodes node_design_adoption accounts missions
         review_slots policy_active_ordinal resources pairing_codes staged_bindings
-        device_credentials credential_verifier_version devices_requiring_repair
-        inference_reservations transfer_acknowledgments uncertain_outbox_intents
+        device_credentials inference_reservations transfer_acknowledgments uncertain_outbox_intents
         removed_watcher_missions removed_watcher_targets wave_meta lease_scopes route_endpoints
         queued_send_meta node_specs lane_pr_order pipelining
     );

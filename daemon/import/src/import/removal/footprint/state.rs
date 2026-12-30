@@ -274,9 +274,7 @@ pub(super) const STATE_FIELDS: &[(&str, Class<Foreign>)] = &[
             })
         }),
     ),
-    ("credential_verifier_version", Unrelated),
     ("device_credentials", Unrelated),
-    ("devices_requiring_repair", Unrelated),
     (
         "inference_reservations",
         Blocks(|f, s| {

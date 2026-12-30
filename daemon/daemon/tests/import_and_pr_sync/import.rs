@@ -3138,11 +3138,7 @@ async fn import_t3_snapshot(has_turns_table: bool) {
     let before = tree_state(source.path());
 
     let id = import_id(&preview_as(&daemon, &owner(), "t3_code", &root).await);
-    assert_eq!(
-        source_kind_column(&daemon, &id),
-        "session",
-        "the 0012 CHECK only admits repo|session"
-    );
+    assert_eq!(source_kind_column(&daemon, &id), "t3_code");
     let manifest = manifest_of(&daemon, &id).await;
     let source_ref = manifest.source_ref.clone().expect("source ref");
     assert_eq!(
@@ -3582,7 +3578,7 @@ async fn claude_code_snapshot_dir_and_single_file_import_inert_scrubbed_transcri
     let before = tree_state(source.path());
     let p1 = under(&root, "projects/-work-app");
     let id = import_id(&preview_as(&daemon, &owner(), "claude_code", &root).await);
-    assert_eq!(source_kind_column(&daemon, &id), "session");
+    assert_eq!(source_kind_column(&daemon, &id), "claude_code");
     use v1::ImportItemDisposition::New;
     let expected: std::collections::BTreeMap<String, v1::ImportItemDisposition> = [
         ("thread:projects/-work-app/a.jsonl".into(), New),

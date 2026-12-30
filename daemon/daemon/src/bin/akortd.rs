@@ -1765,6 +1765,8 @@ fn run_update_preflight(
     let report =
         akort_daemon::storage::preflight_state_dir(&args.state_dir, args.environment_id.as_deref())
             .map_err(|error| failed(&error))?;
+    akort_daemon::updater::control::check_saved_state(&args.state_dir)
+        .map_err(|error| failed(&error))?;
     fence()?;
     tracing::info!(
         schema_version = report.schema_version,
@@ -2249,10 +2251,7 @@ async fn run(
     let rotation_sink = std::sync::Arc::new(akort_daemon::mission::rotation::RotationSink::new(
         daemon.clone(),
     ));
-    mcp_gateway
-        .advisories()
-        .set_context_sink(rotation_sink.clone());
-    mcp_gateway.advisories().set_direct_work_sink(rotation_sink);
+    mcp_gateway.advisories().set_context_sink(rotation_sink);
     let turn_ledger = std::sync::Arc::new(akort_daemon::harness::settle::TurnLedger::new(
         daemon.clone(),
     ));

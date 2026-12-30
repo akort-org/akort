@@ -10,7 +10,7 @@ use std::time::Duration;
 use akort_daemon_containment::containment::{ContainmentPolicy, DEFAULT_BWRAP_BINARY};
 use akort_daemon_containment::process::ProcfsHost;
 use akort_daemon_kernel::Io;
-use akort_daemon_kernel::storage::{DATABASE_FILE, migrate_through};
+use akort_daemon_kernel::storage::{DATABASE_FILE, migrate_schema};
 use akort_daemon_routing::routing::accounts::{AccountPool, Binding, NewAccount};
 use akort_daemon_routing::routing::cliproxy::{AuthFile, CliProxyError, ProxyReader};
 use akort_providers::pool::{
@@ -173,7 +173,7 @@ impl World {
 
     pub(crate) fn ledger(&self) -> rusqlite::Connection {
         let mut db = rusqlite::Connection::open(self.state_dir().join(DATABASE_FILE)).unwrap();
-        migrate_through(&mut db, i64::MAX).unwrap();
+        migrate_schema(&mut db).unwrap();
         db
     }
 

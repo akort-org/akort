@@ -1,3 +1,5 @@
+use rusqlite::types::Value;
+
 use super::*;
 
 #[test]
@@ -12,149 +14,121 @@ fn command_digest_matches_sha256_method_nul_request() {
 }
 
 #[test]
-fn receipts_v6_constraints_and_unknown_prov_index_plan() {
+fn receipts_require_a_decimal_owner_epoch_and_a_command_digest() {
     let mut conn = Connection::open_in_memory().expect("open memory db");
-    migrate(&mut conn).expect("apply migrations 1..=7");
-
-    let plan: Vec<String> = {
-        let mut stmt = conn
-            .prepare(
-                "EXPLAIN QUERY PLAN
-                 SELECT 1 FROM receipts
-                 WHERE actor = 'principal-a' AND environment_id = 'env-1' AND client_request_id = 'req-1' AND provenance_unknown = 1
-                 LIMIT 1",
-            )
-            .expect("prepare explain");
-        stmt.query_map([], |row| row.get::<_, String>(3))
-            .expect("query explain")
-            .collect::<Result<_, _>>()
-            .expect("collect explain")
+    migrate_schema(&mut conn).expect("migrate");
+    let insert = |request_id: &str, owner_epoch: Value, digest: Option<&[u8]>| {
+        conn.execute(
+            "INSERT INTO receipts (
+                actor, device_id, environment_id, client_request_id, method, request, receipt,
+                committed_cursor, owner_epoch, command_digest
+             ) VALUES ('a', 'd', 'e', ?1, 'M', X'', X'', 1, ?2, ?3)",
+            params![request_id, owner_epoch, digest],
+        )
     };
-    assert!(
-        plan.iter()
-            .any(|detail| detail.contains("receipts_unknown_prov_idx")),
-        "expected query plan to use receipts_unknown_prov_idx, got: {plan:?}"
-    );
-
-    let zero_epoch = conn.execute(
-        "INSERT INTO receipts (
-            actor, environment_id, client_request_id, device_id, method, digest, request, receipt,
-            committed_cursor, format_version, owner_epoch, command_digest, legacy_target_id,
-            is_legacy_pre_0006, legacy_epoch_unset, provenance_unknown
-         ) VALUES ('a', 'e', 'r1', 'd1', 'M', '0', X'', X'', 1, 1, 0, X'01', NULL, 0, 0, 0)",
-        [],
-    );
-    assert!(zero_epoch.is_err(), "owner_epoch = 0 must violate CHECK");
-
-    let null_digest_new = conn.execute(
-        "INSERT INTO receipts (
-            actor, environment_id, client_request_id, device_id, method, digest, request, receipt,
-            committed_cursor, format_version, owner_epoch, command_digest, legacy_target_id,
-            is_legacy_pre_0006, legacy_epoch_unset, provenance_unknown
-         ) VALUES ('a', 'e', 'r2', 'd1', 'M', '0', X'', X'', 1, 1, 1, NULL, NULL, 0, 0, 0)",
-        [],
-    );
-    assert!(
-        null_digest_new.is_err(),
-        "is_legacy_pre_0006 = 0 with NULL command_digest must violate CHECK"
-    );
-
-    let bad_raw_epoch = conn.execute(
-        "INSERT INTO receipts (
-            actor, environment_id, client_request_id, device_id, method, digest, request, receipt,
-            committed_cursor, format_version, owner_epoch, owner_epoch_raw, command_digest, legacy_target_id,
-            is_legacy_pre_0006, legacy_epoch_unset, provenance_unknown
-         ) VALUES ('a', 'e', 'r3', 'd1', 'M', '0', X'', X'', 1, 1, 1, 'not-a-u64', X'01', NULL, 0, 0, 0)",
-        [],
-    );
-    assert!(
-        bad_raw_epoch.is_err(),
-        "non-decimal owner_epoch_raw must violate CHECK"
-    );
-}
-
-#[test]
-fn canonical_legacy_target_distinguishes_target_key_collisions() {
-    let injected = v1::Target {
-        environment_id: "env-1".into(),
-        mission_id: Some("m1;entity=a1".into()),
-        entity_id: None,
-        owner_epoch: 1,
-        ..Default::default()
-    };
-    let separate = v1::Target {
-        environment_id: "env-1".into(),
-        mission_id: Some("m1".into()),
-        entity_id: Some("a1".into()),
-        owner_epoch: 1,
-        ..Default::default()
-    };
-    assert_eq!(
-        crate::staging::target_key(&injected),
-        crate::staging::target_key(&separate),
-        "target_key collides delimiter-injected mission_id with separate fields"
-    );
-    assert_ne!(
-        canonical_legacy_target(Some(&injected)),
-        canonical_legacy_target(Some(&separate))
-    );
-
-    let empty_mission = v1::Target {
-        environment_id: "env-1".into(),
-        mission_id: Some(String::new()),
-        entity_id: Some("a1".into()),
-        owner_epoch: 0,
-        ..Default::default()
-    };
-    let unset_mission = v1::Target {
-        environment_id: "env-1".into(),
-        mission_id: None,
-        entity_id: Some("a1".into()),
-        owner_epoch: 0,
-        ..Default::default()
-    };
-    assert_eq!(
-        crate::staging::target_key(&empty_mission),
-        crate::staging::target_key(&unset_mission)
-    );
-    assert_ne!(
-        canonical_legacy_target(Some(&empty_mission)),
-        canonical_legacy_target(Some(&unset_mission))
-    );
-
-    let other_env = v1::Target {
-        environment_id: "env-2".into(),
-        entity_id: Some("a1".into()),
-        owner_epoch: 0,
-        ..Default::default()
-    };
-    assert_eq!(
-        crate::staging::target_key(&unset_mission),
-        crate::staging::target_key(&other_env)
-    );
-    assert_ne!(
-        canonical_legacy_target(Some(&unset_mission)),
-        canonical_legacy_target(Some(&other_env))
-    );
-
-    assert_ne!(
-        canonical_legacy_target(None),
-        canonical_legacy_target(Some(&v1::Target::default()))
-    );
-
-    let epoch_max = v1::Target {
-        owner_epoch: u64::MAX,
-        ..separate.clone()
-    };
-    assert_eq!(
-        canonical_legacy_target(Some(&separate)),
-        canonical_legacy_target(Some(&epoch_max)),
-        "canonical_legacy_target zeroes owner_epoch before encoding"
-    );
+    let digest = Some(b"\x01".as_slice());
+    for epoch in ["0", "1", "18446744073709551615"] {
+        insert(epoch, Value::Text(epoch.into()), digest).expect("a decimal epoch is stored");
+    }
+    let bad = [
+        "",
+        "-1",
+        "not-a-u64",
+        "01",
+        "00",
+        "1\0",
+        "1\0x",
+        "\0",
+        "18446744073709551616",
+        "99999999999999999999",
+        "100000000000000000000",
+    ]
+    .map(|epoch| Value::Text(epoch.into()));
+    for epoch in bad
+        .into_iter()
+        .chain([Value::Null, Value::Blob(b"12".to_vec())])
+    {
+        let shown = format!("{epoch:?}");
+        let error = insert("bad-epoch", epoch, digest).expect_err(&shown);
+        assert!(
+            error.to_string().contains("owner_epoch"),
+            "{shown}: {error}"
+        );
+    }
+    let error = insert("no-digest", Value::Text("1".into()), None)
+        .expect_err("a missing digest is refused");
+    assert!(error.to_string().contains("command_digest"), "{error}");
 }
 
 #[tokio::test]
-async fn post_0006_replay_enforces_exact_raw_epoch_without_zero_to_one_normalization() {
+async fn a_replay_compares_the_command_digest_and_fails_on_an_epoch_past_u64() {
+    let dir = std::env::temp_dir().join(format!("akort-replay-digest-{}", uuid::Uuid::now_v7()));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let store = Store::open(
+        OpenOptions {
+            state_dir: &dir,
+            environment_id: Some("env-digest"),
+            clock: Arc::new(crate::clock::SystemClock),
+            outbox_notify: Arc::new(Notify::new()),
+            mesh: Default::default(),
+        },
+        |_| Ok(()),
+    )
+    .expect("open store");
+    store
+        .run(|w| {
+            let first = CommandEnvelope {
+                method: "QueueRequest",
+                actor: "principal-a".into(),
+                device: "device-a".into(),
+                request_id: akort_proto::new_request_id(),
+                target: Some(v1::Target {
+                    environment_id: "env-digest".into(),
+                    owner_epoch: 1,
+                    ..Default::default()
+                }),
+                request: b"payload".to_vec(),
+                redacted_request: None,
+            };
+            w.command(&first, |_| Ok(Accepted::completed(1, None)))?;
+            let other_request = CommandEnvelope {
+                request: b"other payload".to_vec(),
+                ..first.clone()
+            };
+            let other_method = CommandEnvelope {
+                method: "SteerRequest",
+                ..first.clone()
+            };
+            for changed in [other_request, other_method] {
+                let refused = w.command(&changed, |_| panic!("must not decide again"))?;
+                assert_eq!(refused.phase, Some(v1::ReceiptPhase::Rejected as i32));
+                assert_eq!(
+                    refused.issue.and_then(|issue| issue.code),
+                    Some(v1::IssueCode::IdempotencyConflict as i32)
+                );
+            }
+            w.conn.pragma_update(None, "ignore_check_constraints", true)?;
+            w.conn.execute(
+                "UPDATE receipts SET owner_epoch = '18446744073709551616' WHERE client_request_id = ?1",
+                params![first.request_id],
+            )?;
+            w.conn.pragma_update(None, "ignore_check_constraints", false)?;
+            let error = w
+                .command(&first, |_| panic!("must not decide again"))
+                .expect_err("an epoch past u64 fails the replay");
+            assert!(error.to_string().contains("invalid owner_epoch"), "{error}");
+            Ok::<_, DaemonError>(())
+        })
+        .await
+        .expect("run")
+        .expect("commands");
+
+    store.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn a_replay_compares_the_exact_owner_epoch() {
     let dir = std::env::temp_dir().join(format!("akort-epoch-exact-{}", uuid::Uuid::now_v7()));
     std::fs::create_dir_all(&dir).expect("create temp dir");
     let store = Store::open(
@@ -508,106 +482,6 @@ async fn settle_receipt_scopes_updates_to_device_pk() {
         .expect("present b");
     assert_eq!(rec_a.phase, Some(v1::ReceiptPhase::Completed as i32));
     assert_eq!(rec_b.phase, Some(v1::ReceiptPhase::Accepted as i32));
-
-    store.shutdown();
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[tokio::test]
-async fn resolve_legacy_receipt_device_enforces_unique_known_legacy_row() {
-    let dir = std::env::temp_dir().join(format!("akort-resolve-legacy-{}", uuid::Uuid::now_v7()));
-    std::fs::create_dir_all(&dir).expect("create temp dir");
-    let store = Store::open(
-        OpenOptions {
-            state_dir: &dir,
-            environment_id: Some("env-legacy"),
-            clock: Arc::new(crate::clock::SystemClock),
-            outbox_notify: Arc::new(Notify::new()),
-            mesh: Default::default(),
-        },
-        |_| Ok(()),
-    )
-    .expect("open store");
-
-    let insert_row = |tx: &Tx,
-                      actor: &str,
-                      device_id: &str,
-                      req_id: &str,
-                      is_legacy: i64,
-                      prov_unknown: i64| {
-        let cmd_digest = (is_legacy == 0).then(|| vec![1u8; 32]);
-        tx.sql
-            .execute(
-                "INSERT INTO receipts (
-                    actor, environment_id, client_request_id, device_id, method, digest, request, receipt,
-                    committed_cursor, format_version, owner_epoch, owner_epoch_raw, command_digest,
-                    legacy_target_id, is_legacy_pre_0006, legacy_epoch_unset, provenance_unknown
-                 ) VALUES (?1, 'env-legacy', ?2, ?3, 'SteerRequest', 'd', X'', X'', 1, 1, 1, '1', ?4, 'none', ?5, 0, ?6)",
-                params![actor, req_id, device_id, cmd_digest, is_legacy, prov_unknown],
-            )
-            .expect("insert receipt row");
-    };
-
-    store
-        .run(move |w| {
-            w.internal(move |tx| {
-                insert_row(tx, "principal-a", "device-legacy", "rid-unique", 1, 0);
-                insert_row(tx, "principal-a", "device-post", "rid-unique", 0, 0);
-                insert_row(tx, "principal-a", "device-post-only", "rid-post-only", 0, 0);
-                insert_row(tx, "principal-a", "", "rid-unknown", 1, 1);
-                insert_row(
-                    tx,
-                    "principal-a",
-                    "device-marked-unknown",
-                    "rid-unknown-nonempty",
-                    1,
-                    1,
-                );
-                insert_row(tx, "principal-a", "device-1", "rid-ambiguous", 1, 0);
-                insert_row(tx, "principal-a", "device-2", "rid-ambiguous", 1, 0);
-
-                assert_eq!(
-                    tx.resolve_legacy_receipt_device("principal-a", "rid-unique")
-                        .expect("resolve unique"),
-                    Some("device-legacy".to_owned())
-                );
-                assert_eq!(
-                    tx.resolve_legacy_receipt_device("principal-a", "rid-post-only")
-                        .expect("post-0006 must not match"),
-                    None
-                );
-                assert_eq!(
-                    tx.resolve_legacy_receipt_device("principal-a", "rid-unknown")
-                        .expect("unknown provenance empty must not match"),
-                    None
-                );
-                assert_eq!(
-                    tx.resolve_legacy_receipt_device("principal-a", "rid-unknown-nonempty")
-                        .expect("unknown provenance non-empty must not match"),
-                    None
-                );
-                assert_eq!(
-                    tx.resolve_legacy_receipt_device("principal-a", "rid-ambiguous")
-                        .expect("ambiguous multi-row must not match"),
-                    None
-                );
-                assert_eq!(
-                    tx.resolve_legacy_receipt_device("", "rid-unique")
-                        .expect("empty actor"),
-                    None
-                );
-                assert_eq!(
-                    tx.resolve_legacy_receipt_device("principal-a", "")
-                        .expect("empty request id"),
-                    None
-                );
-                Ok(())
-            })
-        })
-        .await
-        .expect("run")
-        .expect("internal")
-        .expect("ok");
 
     store.shutdown();
     let _ = std::fs::remove_dir_all(&dir);

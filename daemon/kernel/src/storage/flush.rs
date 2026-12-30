@@ -108,7 +108,7 @@ pub(super) fn flush(
     }
     for (actor, device_id, cid, body, settled_cursor) in settled_updates {
         sql.prepare_cached("UPDATE receipts SET receipt = ?1, committed_cursor = ?2
-             WHERE actor = ?3 AND device_id = ?4 AND environment_id = ?5 AND client_request_id = ?6 AND provenance_unknown = 0")?.execute(params![body, settled_cursor as i64, actor, device_id, env, cid],
+             WHERE actor = ?3 AND device_id = ?4 AND environment_id = ?5 AND client_request_id = ?6")?.execute(params![body, settled_cursor as i64, actor, device_id, env, cid],
         )?;
     }
     for write in staged.writes.drain(..) {

@@ -10,8 +10,8 @@ use tokio::sync::Notify;
 
 use super::codec;
 use super::flush::INTERNAL_SNAPSHOT_KEY;
+use super::meta::schema_version_conn;
 use super::migrations::LATEST_SCHEMA_VERSION;
-use super::scrub::schema_version_conn;
 use super::store::Store;
 use super::writer::Writer;
 use crate::error::DaemonError;

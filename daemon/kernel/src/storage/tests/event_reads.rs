@@ -8,7 +8,7 @@ const EPOCH: &str = "epoch-a";
 /// A log holding one event at each of `cursors`.
 fn log(cursors: &[i64]) -> Connection {
     let mut sql = Connection::open_in_memory().expect("open");
-    migrate(&mut sql).expect("migrate");
+    migrate_schema(&mut sql).expect("migrate");
     for cursor in cursors {
         append(&sql, EPOCH, *cursor);
     }
@@ -17,8 +17,8 @@ fn log(cursors: &[i64]) -> Connection {
 
 fn append(sql: &Connection, epoch: &str, cursor: i64) {
     sql.execute(
-        "INSERT INTO event_log (environment_id, stream_epoch, cursor, event_id, aggregate_kind, aggregate_id, body)
-         VALUES (?1, ?2, ?3, ?4, 'agents', 'a', ?5)",
+        "INSERT INTO event_log (environment_id, stream_epoch, cursor, event_id, aggregate_kind, aggregate_id, body, scope, committed_at_ms)
+         VALUES (?1, ?2, ?3, ?4, 'agents', 'a', ?5, x'', 0)",
         params![
             ENV,
             epoch,
@@ -79,4 +79,17 @@ fn the_head_is_the_newest_event_or_the_watermark_past_it() {
     assert_eq!(bounds(&sql), of(12, 12), "an empty log keeps its head");
     append(&sql, EPOCH, 13);
     assert_eq!(bounds(&sql), of(13, 12));
+}
+
+#[test]
+fn an_event_without_a_scope_or_a_commit_time_is_refused() {
+    let sql = log(&[1]);
+    for column in ["scope", "committed_at_ms"] {
+        let error = sql
+            .execute(&format!("UPDATE event_log SET {column} = NULL"), [])
+            .expect_err(column)
+            .to_string();
+        let named = format!("NOT NULL constraint failed: event_log.{column}");
+        assert!(error.contains(&named), "{error}");
+    }
 }

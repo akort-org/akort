@@ -31,13 +31,8 @@ pub fn ensure_device_pairable(tx: &Tx, device_id: &str) -> Result<(), crate::err
     if has_mesh_key {
         return Err(issue(IssueCode::RevisionConflict));
     }
-    let requires_repair = tx
-        .internal_ref()
-        .devices_requiring_repair
-        .contains(device_id);
     if let Some(existing) = tx.get::<v1::Device>(device_id)
         && !existing.revoked
-        && !requires_repair
     {
         return Err(crate::error::conflict_with(
             IssueCode::RevisionConflict,

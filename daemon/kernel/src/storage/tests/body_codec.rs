@@ -20,11 +20,11 @@ const ZSTD: i64 = 1;
 
 const PROSE: &str = include_str!("../../../../../docs/architecture/02-backend-daemon.md");
 const CODE: &str = include_str!("../tx.rs");
-const SQL: &str = include_str!("../../../migrations/0001_initial.sql");
+const SQL: &str = include_str!("../../../migrations/0001_init.sql");
 
-fn ledger(schema: i64) -> Connection {
+fn ledger() -> Connection {
     let mut sql = Connection::open_in_memory().expect("open");
-    migrate_through(&mut sql, schema).expect("migrate");
+    migrate_schema(&mut sql).expect("migrate");
     sql
 }
 
@@ -44,8 +44,8 @@ fn said(cursor: u64, text: &str) -> v1::Event {
 
 fn append(sql: &Connection, cursor: u64, body: &[u8], codec: i64) {
     sql.execute(
-        "INSERT INTO event_log (environment_id, stream_epoch, cursor, event_id, aggregate_kind, aggregate_id, body, codec)
-         VALUES (?1, ?2, ?3, ?4, 'transcript', 'a', ?5, ?6)",
+        "INSERT INTO event_log (environment_id, stream_epoch, cursor, event_id, aggregate_kind, aggregate_id, body, codec, scope, committed_at_ms)
+         VALUES (?1, ?2, ?3, ?4, 'transcript', 'a', ?5, ?6, x'', 0)",
         params![ENV, EPOCH, cursor as i64, format!("{EPOCH}:{cursor}"), body, codec],
     )
     .expect("append");
@@ -187,7 +187,7 @@ async fn a_flush_compresses_large_events_and_counts_what_it_stores() {
             panic!("{item:?}")
         };
         assert_eq!(&body.text, text);
-        assert!(scope.is_some());
+        assert_eq!(scope.thread_id.as_deref(), Some("thread-1"));
         assert_eq!(*codec, expected);
         let raw = event.encoded_len() as i64;
         assert_eq!(*bytes < raw, expected == ZSTD, "{bytes} of {raw}");
@@ -198,7 +198,7 @@ async fn a_flush_compresses_large_events_and_counts_what_it_stores() {
 
 #[test]
 fn a_page_ends_at_its_decoded_bytes_and_loses_no_event() {
-    let sql = ledger(i64::MAX);
+    let sql = ledger();
     let sizes = [3 << 20, 3 << 20, 3 << 20, 9 << 20, 10, 3 << 20, 20];
     let mut expected = Vec::new();
     for (cursor, size) in (1..).zip(sizes) {
@@ -238,7 +238,7 @@ fn a_snapshot_turns_from_text_to_a_frame_and_back_across_reopens() {
     std::fs::create_dir_all(&dir).expect("create temp dir");
     let open = || {
         let mut sql = Connection::open(dir.join(DATABASE_FILE)).expect("open");
-        migrate(&mut sql).expect("migrate");
+        migrate_schema(&mut sql).expect("migrate");
         sql
     };
     for (cursor, (agents, kind, codec)) in
@@ -258,36 +258,10 @@ fn a_snapshot_turns_from_text_to_a_frame_and_back_across_reopens() {
 }
 
 #[test]
-fn rows_of_schema_21_read_back_unchanged() {
-    let mut sql = ledger(21);
-    let event = said(1, &pieces(CODE, 4_000)[0]);
-    let state = internal(200);
-    let json = serde_json::to_string(&state).expect("json");
-    sql.execute(
-        "INSERT INTO event_log (environment_id, stream_epoch, cursor, event_id, aggregate_kind, aggregate_id, body)
-         VALUES (?1, ?2, 1, 'e', 'transcript', 'a', ?3)",
-        params![ENV, EPOCH, event.encode_to_vec()],
-    )
-    .expect("event");
-    sql.execute(
-        "INSERT INTO state_snapshots (key, cursor, body) VALUES ('internal', 1, ?1)",
-        [&json],
-    )
-    .expect("snapshot");
-    migrate(&mut sql).expect("upgrade");
-    let (kind, codec, body) = snapshot(&sql);
-    assert_eq!((kind.as_str(), codec), ("text", RAW));
-    assert!(body == json.as_bytes());
-    assert!(load_state(&sql).expect("load").internal == state);
-    let events = page(&sql, ENV, EPOCH, 0).expect("page");
-    assert_eq!(events, [(1, event, None)]);
-}
-
-#[test]
 fn a_corrupt_event_fails_the_read_by_name() {
     let raw = said(42, &pieces(CODE, 4_000)[0]).encode_to_vec();
     for (body, codec) in [(broken_frame(&raw), ZSTD), (raw.clone(), 2), (raw, ZSTD)] {
-        let sql = ledger(i64::MAX);
+        let sql = ledger();
         append(&sql, 41, &said(41, "fine").encode_to_vec(), RAW);
         append(&sql, 42, &body, codec);
         let reason = corrupt(page(&sql, ENV, EPOCH, 0));
@@ -298,7 +272,7 @@ fn a_corrupt_event_fails_the_read_by_name() {
 
 #[test]
 fn a_corrupt_snapshot_fails_the_load_by_name() {
-    let sql = ledger(i64::MAX);
+    let sql = ledger();
     let state = internal(200);
     let raw = serde_json::to_vec(&state).expect("json");
     for (body, codec) in [(broken_frame(&raw), ZSTD), (raw.clone(), 2), (raw, ZSTD)] {
@@ -326,7 +300,7 @@ fn a_mistyped_snapshot_is_refused_without_quoting_it() {
     let quoted = serde_json::from_str::<InternalState>(&mistyped).expect_err("mistyped");
     assert!(quoted.to_string().contains(SENTINEL), "{quoted}");
 
-    let sql = ledger(i64::MAX);
+    let sql = ledger();
     persist_snapshot(&sql, 1, &internal(1)).expect("persist");
     let frame = codec::encode(mistyped.as_bytes(), 0).expect("encode");
     assert_eq!(frame.codec, ZSTD);
@@ -448,7 +422,7 @@ async fn realistic_events_shrink() {
 
 #[test]
 fn a_realistic_snapshot_shrinks() {
-    let sql = ledger(i64::MAX);
+    let sql = ledger();
     for agents in [30, 120] {
         let state = internal(agents);
         assert!(agents <= pieces(PROSE, 200).len(), "a spec repeats");

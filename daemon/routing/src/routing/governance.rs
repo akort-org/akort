@@ -741,7 +741,6 @@ fn find_binding(
                AND account_id = ?5 AND account_generation = ?6 AND policy_revision = ?7
                AND scope = 'once'
                AND requester_mission_id = ?8 AND requester_agent_id = ?9
-               AND requester_mission_id <> '' AND requester_agent_id <> ''
                AND state IN ('pending','approved')
              ORDER BY state = 'pending'
              LIMIT 1",
@@ -1023,8 +1022,7 @@ pub fn decide_approval_with_scope(
                 "UPDATE model_approval_bindings SET state = 'denied', decided_at_ms = ?2, decided_by = ?3
                  WHERE approval_id = ?1 AND state = 'pending' AND role = ?4 AND route_spec = ?5
                    AND selected_model = ?6 AND reasoning_effort = ?7 AND account_id = ?8
-                   AND account_generation = ?9 AND policy_revision = ?10
-                   AND requester_mission_id <> '' AND requester_agent_id <> ''",
+                   AND account_generation = ?9 AND policy_revision = ?10",
             )?
             .execute(params![
                 approval_id,
@@ -1053,8 +1051,7 @@ pub fn decide_approval_with_scope(
                 "UPDATE model_approval_bindings SET state = 'approved', decided_at_ms = ?2, decided_by = ?3
                  WHERE approval_id = ?1 AND state = 'pending' AND role = ?4 AND route_spec = ?5
                    AND selected_model = ?6 AND reasoning_effort = ?7 AND account_id = ?8
-                   AND account_generation = ?9 AND policy_revision = ?10
-                   AND requester_mission_id <> '' AND requester_agent_id <> ''",
+                   AND account_generation = ?9 AND policy_revision = ?10",
             )?
             .execute(params![
                 approval_id,
@@ -1081,8 +1078,7 @@ pub fn decide_approval_with_scope(
                 "SELECT requester_mission_id FROM model_approval_bindings
                  WHERE approval_id = ?1 AND state = 'pending' AND role = ?2 AND route_spec = ?3
                    AND selected_model = ?4 AND reasoning_effort = ?5 AND account_id = ?6
-                   AND account_generation = ?7 AND policy_revision = ?8
-                   AND requester_mission_id <> '' AND requester_agent_id <> ''",
+                   AND account_generation = ?7 AND policy_revision = ?8",
             )?
             .query_row(
                 params![
@@ -1104,8 +1100,7 @@ pub fn decide_approval_with_scope(
                 "UPDATE model_approval_bindings SET state = 'approved', scope = ?2, decided_at_ms = ?3, decided_by = ?4
                  WHERE approval_id = ?1 AND state = 'pending' AND role = ?5 AND route_spec = ?6
                    AND selected_model = ?7 AND reasoning_effort = ?8 AND account_id = ?9
-                   AND account_generation = ?10 AND policy_revision = ?11
-                   AND requester_mission_id <> '' AND requester_agent_id <> ''",
+                   AND account_generation = ?10 AND policy_revision = ?11",
             )?
             .execute(params![
                 approval_id,
@@ -1761,7 +1756,7 @@ mod tests {
 
     fn db() -> Connection {
         let mut conn = Connection::open_in_memory().expect("open");
-        crate::storage::migrate_through(&mut conn, i64::MAX).expect("migrate");
+        crate::storage::migrate_schema(&mut conn).expect("migrate");
         conn
     }
 

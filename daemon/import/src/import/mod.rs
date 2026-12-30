@@ -107,7 +107,6 @@ const ITEMS: &str = "import_items";
 const PROJECTS: &str = "projects";
 const MISSIONS: &str = "missions";
 const AGENTS: &str = "agents";
-const PINS: &str = "pins";
 const THREADS: &str = "threads";
 const TRANSCRIPT: &str = "transcript";
 const MCP_SERVERS: &str = "mcp_servers";
@@ -305,7 +304,6 @@ pub fn preview_import(
         fingerprint: Some(scan.fingerprint),
         created: Vec::new(),
         mission_id,
-        snapshot_flavor: kind.stored_flavor().map(str::to_owned),
         selected_item_ids: Vec::new(),
         resolved_workspace_root,
         resolved_fingerprint,

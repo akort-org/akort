@@ -184,7 +184,6 @@ fn put_session(tx: &Tx, kind: SourceKind, mission: &str, created: Vec<v1::Ref>, 
         record: ImportRecord {
             created,
             mission_id: Some(mission.into()),
-            snapshot_flavor: kind.stored_flavor().map(str::to_owned),
             ..Default::default()
         },
     };

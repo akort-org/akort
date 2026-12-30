@@ -1,4 +1,4 @@
-//! How a stored `body` is encoded: the `codec` column of migration 0022.
+//! How a stored `body` is encoded: the `codec` column beside it.
 
 use std::borrow::Cow;
 use std::fmt::Display;

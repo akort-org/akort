@@ -4162,7 +4162,7 @@ mod tests {
         let mut conn =
             rusqlite::Connection::open(state_dir.join(akort_daemon_kernel::storage::DATABASE_FILE))
                 .unwrap();
-        akort_daemon_kernel::storage::migrate_through(&mut conn, i64::MAX).unwrap();
+        akort_daemon_kernel::storage::migrate_schema(&mut conn).unwrap();
         pool.register(
             &conn,
             &akort_daemon_routing::routing::accounts::NewAccount {

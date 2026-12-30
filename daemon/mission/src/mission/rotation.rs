@@ -12,9 +12,7 @@ use crate::authz::CanonicalRole;
 use crate::clock::ts;
 use crate::error::{Rejection, issue, not_found};
 use crate::harness::session_store::{HandleState, resume_fence};
-use crate::mcp::advisories::{
-    ADVISORY_MARKER_PREFIX, DirectWorkCounts, LeadDelegationNudge, SampleSession, UsageSample,
-};
+use crate::mcp::advisories::{ADVISORY_MARKER_PREFIX, SampleSession, UsageSample};
 use crate::mcp::preamble::{MAX_DELTA_PREAMBLE_TOKENS, estimate_tokens};
 use crate::mission::citations::next_ordinal;
 use crate::mission::{RestartRotation, restart_in_tx};
@@ -36,9 +34,6 @@ pub trait ContextSink: Send + Sync {
         session: Option<&SampleSession>,
     );
 }
-
-/// The existing lead direct-work telemetry seam; `RotationSink` writes `lead_direct_work_counters`.
-pub use crate::mcp::advisories::DirectWorkTelemetry as DirectWorkSink;
 
 pub const ROTATION_ADVISORY_TOKENS: u64 = 160_000;
 pub const ROTATION_CAP_TOKENS: u64 = 220_000;
@@ -790,39 +785,4 @@ pub fn abandon_in_tx(tx: &mut Tx, agent_id: &str, rotation_gen: u64) -> bool {
 fn sql_failed(err: rusqlite::Error) -> Rejection {
     tracing::error!(%err, "rotation sql failed");
     issue(IssueCode::Unsupported)
-}
-
-/// Upserts one `lead_direct_work_counters` crossing.
-#[doc(hidden)]
-pub fn record_direct_work_in_tx(
-    tx: &mut Tx,
-    nudge: &LeadDelegationNudge,
-    counts: DirectWorkCounts,
-) -> Result<(), Rejection> {
-    let Some(mission_id) = tx
-        .internal_ref()
-        .agents
-        .get(&nudge.agent_id)
-        .map(|meta| meta.mission_id.clone())
-    else {
-        return Ok(());
-    };
-    tx.sql
-        .execute(
-            "INSERT INTO lead_direct_work_counters (agent_id, mission_id, threshold, crossings, edited_files, changed_loc, last_crossed_at)
-             VALUES (?1, ?2, ?3, 1, ?4, ?5, ?6)
-             ON CONFLICT (agent_id, threshold) DO UPDATE SET
-               crossings = crossings + 1, mission_id = excluded.mission_id, edited_files = excluded.edited_files,
-               changed_loc = excluded.changed_loc, last_crossed_at = excluded.last_crossed_at",
-            params![
-                nudge.agent_id,
-                mission_id,
-                nudge.threshold.as_str(),
-                i64::try_from(counts.edited_files).unwrap_or(i64::MAX),
-                i64::try_from(counts.changed_loc).unwrap_or(i64::MAX),
-                tx.now.to_rfc3339()
-            ],
-        )
-        .map_err(sql_failed)?;
-    Ok(())
 }

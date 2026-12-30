@@ -701,18 +701,18 @@ fn pending_route_target(tx: &Tx, agent_id: &str, pending: &PendingRouteSwitch) -
     }
 }
 
-fn resolve_pending_route_device(
-    tx: &Tx,
+/// The device whose receipt the switch settles; `None` for a switch no command asked for.
+fn pending_route_device(
     pending: &PendingRouteSwitch,
 ) -> Result<Option<String>, crate::error::Rejection> {
     if pending.command_id.is_empty() || pending.actor.is_empty() {
         return Ok(None);
     }
-    if !pending.device_id.is_empty() {
-        return Ok(Some(pending.device_id.clone()));
+    if pending.device_id.is_empty() {
+        tracing::error!(command_id = %pending.command_id, actor = %pending.actor, "pending route names no device; its receipt cannot be settled");
+        return Err(issue(IssueCode::InvalidArgument));
     }
-    tx.resolve_legacy_receipt_device(&pending.actor, &pending.command_id)
-        .map_err(|_| issue(IssueCode::Unsupported))
+    Ok(Some(pending.device_id.clone()))
 }
 
 fn settle_pending_route_completed(
@@ -721,7 +721,7 @@ fn settle_pending_route_completed(
     pending: PendingRouteSwitch,
     next: &v1::Pin,
 ) -> Result<(), crate::error::Rejection> {
-    let Some(device_id) = resolve_pending_route_device(tx, &pending)? else {
+    let Some(device_id) = pending_route_device(&pending)? else {
         return Ok(());
     };
     let target = pending_route_target(tx, agent_id, &pending);
@@ -760,7 +760,7 @@ fn settle_pending_route_blocked(
     winner: Option<v1::Ref>,
     blockers: Option<v1::Ref>,
 ) -> Result<(), crate::error::Rejection> {
-    let Some(device_id) = resolve_pending_route_device(tx, &pending)? else {
+    let Some(device_id) = pending_route_device(&pending)? else {
         return Ok(());
     };
     let target = pending_route_target(tx, agent_id, &pending);
@@ -1136,9 +1136,7 @@ fn ledger_decision_for_card(sql: &rusqlite::Connection, approval_id: &str) -> Op
     let state: String = sql
         .prepare_cached(
             "SELECT state FROM model_approval_bindings
-             WHERE approval_id = ?1
-               AND requester_mission_id <> ''
-               AND requester_agent_id <> ''",
+             WHERE approval_id = ?1",
         )
         .ok()?
         .query_row(rusqlite::params![approval_id], |row| row.get(0))
@@ -4827,50 +4825,4 @@ pub(crate) mod initial_route;
 pub mod test_support;
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn spawn_triggers_design_gate_covers_implement_and_ui_scoped_fanout() {
-        let request = |action, owned: &[&str]| v1::SpawnRequest {
-            action: Some(action as i32),
-            owned_files: owned.iter().map(|p| (*p).to_owned()).collect(),
-            ..Default::default()
-        };
-        assert!(spawn_triggers_design_gate(&request(
-            v1::SpawnAction::Implement,
-            &["src/lib.rs"]
-        )));
-        for path in ["src/App.tsx", "src/components/Button.rs", "ui/App.rs"] {
-            assert!(
-                spawn_triggers_design_gate(&request(v1::SpawnAction::Fanout, &[path])),
-                "{path}"
-            );
-        }
-        assert!(spawn_triggers_design_gate(&request(
-            v1::SpawnAction::Fanout,
-            &[]
-        )));
-        assert!(!spawn_triggers_design_gate(&request(
-            v1::SpawnAction::Fanout,
-            &["src/lib.rs", "crates/daemon/src/main.rs"]
-        )));
-        for action in [v1::SpawnAction::Research, v1::SpawnAction::RequestReview] {
-            assert!(!spawn_triggers_design_gate(&request(
-                action,
-                &["src/App.tsx"]
-            )));
-        }
-    }
-
-    #[test]
-    fn stale_approvals_map_to_a_revision_conflict_in_scheduler_tests() {
-        assert_eq!(
-            crate::mcp::tools::spawn::governance_rejection(
-                crate::routing::governance::GovernanceError::Stale
-            )
-            .code(),
-            Some(IssueCode::RevisionConflict)
-        );
-    }
-}
+mod tests;

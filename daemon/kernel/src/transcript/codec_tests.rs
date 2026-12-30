@@ -1,4 +1,4 @@
-//! Transcript bodies stored raw and as zstd frames, through every read path and both upgrade shapes.
+//! Transcript bodies stored raw and as zstd frames, through every read path.
 
 use std::ops::ControlFlow;
 
@@ -8,11 +8,10 @@ use prost::Message;
 use rusqlite::{Connection, params};
 
 use super::test_support::{Rng, ledger, recounted, row, seed};
-use super::{Listed, Order, Transcripts, write};
+use super::{Listed, Order, Transcripts};
 use crate::error::DaemonError;
 use crate::state::ref_id;
 use crate::storage::codec::{self, MIN_ROW_BYTES};
-use crate::storage::migrate_through;
 
 const RAW: i64 = 0;
 const ZSTD: i64 = 1;
@@ -204,44 +203,6 @@ fn a_damaged_or_unknown_body_fails_every_read_and_names_its_row() {
     }
 }
 
-fn older(version: i64) -> Connection {
-    let mut sql = Connection::open_in_memory().expect("open");
-    migrate_through(&mut sql, version).expect("older schema");
-    sql
-}
-
-/// Asserts the upgraded row kept its raw bytes, reads back, and is compressed by its next write.
-fn assert_legacy(sql: &Connection, item: &v1::TranscriptItem) {
-    let id = ref_id(&item.r#ref);
-    assert_eq!(stored(sql, &id), (RAW, item.encode_to_vec()));
-    let read = || Transcripts::new(sql).get(&id).expect("read");
-    assert_eq!(read().as_ref(), Some(item));
-    seed(sql, item.clone());
-    assert_eq!(stored(sql, &id).0, ZSTD);
-    assert_eq!(read().as_ref(), Some(item));
-}
-
-#[test]
-fn a_large_row_from_before_the_transcript_table_upgrades_and_reads_back() {
-    let mut sql = older(19);
-    let item = tool("old", 1, "shell", &compiler_log(&mut Rng(5), 400));
-    let insert =
-        "INSERT INTO entities (kind, id, body, updated_cursor) VALUES ('transcript', 'old', ?1, 7)";
-    sql.execute(insert, [item.encode_to_vec()]).expect("row");
-    migrate_through(&mut sql, i64::MAX).expect("upgrade");
-    assert_eq!(recounted(&sql).0[0].6, 7, "the cursor is kept");
-    assert_legacy(&sql, &item);
-}
-
-#[test]
-fn a_large_row_from_before_the_codec_column_upgrades_and_reads_back() {
-    let mut sql = older(21);
-    let item = tool("old", 1, "shell", &compiler_log(&mut Rng(6), 400));
-    write::insert(&sql, "old", &item, &item.encode_to_vec(), 7, None).expect("row");
-    migrate_through(&mut sql, i64::MAX).expect("upgrade");
-    assert_legacy(&sql, &item);
-}
-
 /// Distinct assistant messages; none repeats another, so the ratio is not flattered.
 const PROSE: [&str; 6] = [
     "I traced the hang to the retry loop in the outbox worker. When the peer closes the stream before acknowledging, the worker puts the message back at the head of the queue and wakes itself immediately, so one unreachable host keeps a core busy and starves every other destination.",
@@ -343,7 +304,7 @@ fn realistic_payloads_shrink_by_kind() {
     let sources = [
         ("transcript/mod.rs", include_str!("mod.rs")),
         ("transcript/window.rs", include_str!("window.rs")),
-        ("transcript/backfill.rs", include_str!("backfill.rs")),
+        ("transcript/sql.rs", include_str!("sql.rs")),
         ("transcript/derived.rs", include_str!("derived.rs")),
     ];
     let mut prose: Vec<_> = PROSE.iter().map(|message| text("p", 1, message)).collect();

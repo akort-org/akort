@@ -1,5 +1,7 @@
 //! How a transcript row's immediate SQL write behaves on every way a transaction can end.
 
+use prost::Message;
+
 use super::savepoints::{agent, savepoint_store};
 use super::*;
 use crate::transcript::Transcripts;
@@ -298,4 +300,29 @@ async fn rejections_and_failed_commits_keep_the_committed_rows() {
         Ok((transcripts.contains("new")?, transcripts.max_ordinal("t")?))
     });
     assert_eq!(live.expect("rows"), (false, 1));
+}
+
+#[tokio::test]
+async fn a_transcript_row_left_in_entities_fails_the_boot() {
+    let rig = rig("row-stray").await;
+    rig.store.shutdown();
+    let sql = Connection::open(&rig.store.path).expect("open");
+    sql.execute(
+        "INSERT INTO entities (kind, id, body, updated_cursor) VALUES ('transcript', 'stray', ?1, 1)",
+        [row("stray", "t", 1).encode_to_vec()],
+    )
+    .expect("stray row");
+    let error = Store::open_preflight(&rig.dir, None)
+        .err()
+        .expect("refused")
+        .to_string();
+    assert!(error.contains("unknown entity kind transcript"), "{error}");
+    let kept: i64 = sql
+        .query_row(
+            "SELECT COUNT(*) FROM entities WHERE kind = 'transcript'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("count");
+    assert_eq!(kept, 1, "the row is still there to repair");
 }

@@ -2757,44 +2757,6 @@ pub fn resolve_thread(tx: &mut Tx, request: &v1::ResolveThreadRequest) -> Decisi
     Ok(Accepted::completed(rev, result))
 }
 
-/// Boot: binds landing intents written before outbox targets existed to their lane.
-#[doc(hidden)]
-pub fn backfill_outbox_targets(tx: &mut Tx) -> Result<(), crate::error::Rejection> {
-    let untargeted: Vec<(String, String)> = {
-        let mut stmt = tx
-            .sql
-            .prepare(
-                "SELECT intent_key, kind FROM outbox WHERE target_id = '' AND kind IN ('land_lane', 'retry_landing')",
-            )
-            .map_err(|_| issue(IssueCode::Unsupported))?;
-        let rows = stmt
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
-            .map_err(|_| issue(IssueCode::Unsupported))?;
-        rows.collect::<Result<_, _>>()
-            .map_err(|_| issue(IssueCode::Unsupported))?
-    };
-    for (key, kind) in untargeted {
-        let stage_prefix = match kind.as_str() {
-            "land_lane" => format!("{key}:"),
-            _ => key.split("#retry").next().unwrap_or_default().to_owned(),
-        };
-        let lane = tx
-            .rows::<v1::LandingStage>()
-            .range(stage_prefix.clone()..)
-            .take_while(|(id, _)| id.starts_with(&stage_prefix))
-            .map(|(_, stage)| stage.lane_id.clone())
-            .next()
-            .ok_or_else(not_found)?;
-        tx.sql
-            .execute(
-                "UPDATE outbox SET target_kind = 'plan_nodes', target_id = ?2 WHERE intent_key = ?1",
-                params![key, lane],
-            )
-            .map_err(|_| issue(IssueCode::Unsupported))?;
-    }
-    Ok(())
-}
-
 /// Every unfinished outbox intent (verify, land, retry, effect, ...) targeting one of the nodes.
 fn pending_lane_intents(
     sql: &rusqlite::Connection,

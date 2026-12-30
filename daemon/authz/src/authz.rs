@@ -3546,25 +3546,16 @@ fn own_unlink_pr_receipt(
     {
         return false;
     }
-    type ReceiptCheckRow = (
-        Vec<u8>,
-        Vec<u8>,
-        Option<Vec<u8>>,
-        i64,
-        Option<String>,
-        i64,
-        i64,
-    );
+    type ReceiptCheckRow = (Vec<u8>, Vec<u8>, Vec<u8>, String);
     let Ok(Some(row)) = conn
         .query_row(
-            "SELECT request, receipt, command_digest, owner_epoch, owner_epoch_raw, is_legacy_pre_0006, legacy_epoch_unset
+            "SELECT request, receipt, command_digest, owner_epoch
              FROM receipts
              WHERE actor = ?1
                AND device_id = ?2
                AND environment_id = ?3
                AND client_request_id = ?4
-               AND method = 'UnlinkPrRequest'
-               AND provenance_unknown = 0",
+               AND method = 'UnlinkPrRequest'",
             params![
                 actor_principal,
                 actor_device,
@@ -3572,42 +3563,19 @@ fn own_unlink_pr_receipt(
                 ctx.client_request_id
             ],
             |row| -> rusqlite::Result<ReceiptCheckRow> {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get(4)?,
-                    row.get(5)?,
-                    row.get(6)?,
-                ))
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
             },
         )
         .optional()
     else {
         return false;
     };
-    let (
-        request_bytes,
-        receipt_bytes,
-        stored_command_digest,
-        epoch_col,
-        epoch_raw,
-        is_legacy_pre_0006,
-        legacy_epoch_unset,
-    ) = row;
-    if is_legacy_pre_0006 != 0 && legacy_epoch_unset != 0 {
-        return false;
-    }
-    let recorded_epoch = match epoch_raw {
-        Some(raw) => raw.parse::<u64>().ok(),
-        None => u64::try_from(epoch_col).ok(),
-    };
-    if recorded_epoch != Some(target.owner_epoch) {
+    let (request_bytes, receipt_bytes, stored_command_digest, recorded_epoch) = row;
+    if recorded_epoch.parse::<u64>().ok() != Some(target.owner_epoch) {
         return false;
     }
     let incoming_digest = crate::storage::command_digest(ctx.method, ctx.request_bytes);
-    if stored_command_digest.as_deref() != Some(incoming_digest.as_slice()) {
+    if stored_command_digest != incoming_digest {
         return false;
     }
     let Ok(receipt) = v1::Receipt::decode(receipt_bytes.as_slice()) else {
@@ -5261,12 +5229,9 @@ mod tests {
                  method TEXT NOT NULL,
                  request BLOB NOT NULL,
                  receipt BLOB NOT NULL,
-                 command_digest BLOB NULL,
-                 owner_epoch INTEGER NOT NULL,
-                 owner_epoch_raw TEXT NULL,
-                 is_legacy_pre_0006 INTEGER NOT NULL DEFAULT 0,
-                 legacy_epoch_unset INTEGER NOT NULL DEFAULT 0,
-                 provenance_unknown INTEGER NOT NULL DEFAULT 0
+                 owner_epoch TEXT NOT NULL
+                     CHECK (length(owner_epoch) > 0 AND owner_epoch NOT GLOB '*[^0-9]*'),
+                 command_digest BLOB NOT NULL
              );",
         )
         .unwrap();

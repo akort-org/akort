@@ -3,7 +3,6 @@ use akort_proto::v1::{self, IssueCode};
 use super::test_support::*;
 use super::*;
 use crate::daemon::Actor;
-use crate::error::issue;
 use crate::harness::update_role;
 use crate::staging::{STAGED_BATCH_KIND, digest as staged_digest};
 use crate::storage::Accepted;
@@ -206,52 +205,23 @@ async fn stage_batch_receipts_redact_the_chunk_but_keep_idempotency() {
     );
 
     let original = prost::Message::encode_to_vec(&request);
-    let (digest, command_digest): (String, Vec<u8>) = daemon
+    let command_digest: Vec<u8> = daemon
         .query_ledger({
             let request_id = request_id.clone();
             move |conn| {
                 Ok(conn.query_row(
-                    "SELECT digest, command_digest FROM receipts WHERE client_request_id = ?1",
+                    "SELECT command_digest FROM receipts WHERE client_request_id = ?1",
                     [request_id],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
+                    |row| row.get(0),
                 )?)
             }
         })
         .await
-        .expect("read digests");
-    assert_eq!(
-        digest,
-        crate::clock::digest_hex(&[b"StageBatchRequest", &original]),
-        "digest covers the original request bytes, as before redaction existed"
-    );
+        .expect("read digest");
     assert_eq!(
         command_digest,
-        crate::storage::command_digest("StageBatchRequest", &original)
-    );
-
-    daemon
-        .host({
-            let request_id = request_id.clone();
-            move |tx| {
-                tx.sql
-                    .execute(
-                        "UPDATE receipts SET request = ?1 WHERE client_request_id = ?2",
-                        rusqlite::params![original, request_id],
-                    )
-                    .map_err(|_| issue(IssueCode::Unsupported))?;
-                Ok(())
-            }
-        })
-        .await
-        .expect("host")
-        .expect("rewrite as a pre-redaction receipt");
-    let after_upgrade = daemon
-        .submit(&Actor::owner(), request.clone())
-        .await
-        .expect("retry against a pre-upgrade receipt");
-    assert_eq!(
-        after_upgrade, first,
-        "a pre-upgrade receipt replays, never IDEMPOTENCY_CONFLICT"
+        crate::storage::command_digest("StageBatchRequest", &original),
+        "the digest covers the request bytes before redaction"
     );
 
     let mut changed = request;

@@ -11,8 +11,9 @@ pub use akort_daemon_updater::updater::control::{
     DESKTOP_HANDOFF_FAILED_FILE, DESKTOP_HANDOFF_FILE, DESKTOP_HANDOFF_LOCK_FILE,
     DESKTOP_HANDOFF_SCHEMA_VERSION, DaemonActivationOutcome, DesktopHandoffClaim,
     DesktopHandoffRecord, DesktopHandoffVerifyOptions, MAX_DRAIN_GRACE_SECS, PENDING_RPCS,
-    PendingDaemonActivation, UpdaterOverrideGuard, UpdaterRuntimeOverrides, claim_desktop_handoff,
-    claim_desktop_handoff_with, complete_desktop_handoff_if_installed, install_runtime_overrides,
-    read_desktop_handoff, read_desktop_handoff_with, record_daemon_activation_outcome,
-    should_run_auto_check, wait_for_active_stage, wait_for_post_commit,
+    PendingDaemonActivation, UpdaterOverrideGuard, UpdaterRuntimeOverrides, check_saved_state,
+    claim_desktop_handoff, claim_desktop_handoff_with, complete_desktop_handoff_if_installed,
+    install_runtime_overrides, read_desktop_handoff, read_desktop_handoff_with,
+    record_daemon_activation_outcome, should_run_auto_check, wait_for_active_stage,
+    wait_for_post_commit,
 };

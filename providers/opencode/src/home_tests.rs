@@ -185,7 +185,7 @@ impl TestEnv {
         let pool = AccountPool::new(&self.state, Some(&self.user), Arc::new(CaptureProxy)).unwrap();
         let home = pool.prepare_local_home("opencode", account_id).unwrap();
         let mut conn = rusqlite::Connection::open(self.state.join(akort_daemon_kernel::storage::DATABASE_FILE)).unwrap();
-        akort_daemon_kernel::storage::migrate_through(&mut conn, i64::MAX).unwrap();
+        akort_daemon_kernel::storage::migrate_schema(&mut conn).unwrap();
         pool.register(&conn, &NewAccount { account_id: account_id.into(), provider: "opencode".into(), provider_account_id: format!("opencode-key-{account_id}"), priority: 0, binding: Binding::Local { home_path: home.clone() } }, 1).await.unwrap();
         home
     }

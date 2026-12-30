@@ -91,7 +91,7 @@ fn stage_update_resume_rows(
     entries: &[UpdateResumeEntry],
     listed_at_ms: i64,
 ) -> Result<(), DaemonError> {
-    // 0012/0013 refuse a replacing INSERT with RAISE(ABORT), which INSERT OR IGNORE does not suppress.
+    // The tables' triggers refuse a replacing INSERT with RAISE(ABORT), which INSERT OR IGNORE does not suppress.
     tx.sql.execute(
         "INSERT INTO update_activations (update_id, listed_at_ms)
          SELECT ?1, ?2 WHERE NOT EXISTS (SELECT 1 FROM update_activations WHERE update_id = ?1)",
@@ -159,7 +159,7 @@ pub fn put_update_resume_entries(
     })?
 }
 
-/// Idempotently imports a handoff into the 0012+ tables honoring its recorded commit and resume times; returns the agents still pending.
+/// Idempotently imports a handoff into the update tables honoring its recorded commit and resume times; returns the agents still pending.
 pub fn import_update_resume_handoff(
     tx: &mut Tx<'_>,
     update_id: &str,
@@ -271,7 +271,7 @@ pub fn abandon_update_resume_intents(
     )?)
 }
 
-/// Commits `update_id`'s activation, first listing it when a pre-0012 predecessor never could; a replay is a no-op.
+/// Commits `update_id`'s activation, listing it first when it is not listed; a replay is a no-op.
 pub fn ensure_update_activation_committed(
     conn: &Connection,
     update_id: &str,
@@ -311,7 +311,7 @@ pub fn complete_update_agent_resume(
     Ok(first)
 }
 
-/// The agents of `update_id` the 0012+ resume list records as resumed.
+/// The agents of `update_id` the resume list records as resumed.
 pub fn resumed_update_agents(
     conn: &Connection,
     update_id: &str,
@@ -333,15 +333,6 @@ pub fn environment_id_of(conn: &Connection) -> Result<Option<String>, DaemonErro
     )
     .optional()
     .map_err(DaemonError::from)
-}
-
-/// Whether the database has the 0012 update activation tables.
-pub fn has_update_activation_tables(conn: &Connection) -> Result<bool, DaemonError> {
-    Ok(conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'update_activations')",
-        [],
-        |row| row.get(0),
-    )?)
 }
 
 /// The durable activation record of one update.

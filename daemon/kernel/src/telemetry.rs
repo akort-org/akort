@@ -1,4 +1,4 @@
-//! ROI telemetry writers (migration 0007 tables) and the server-side `GetMissionRoiSummary`.
+//! ROI telemetry writers and the server-side `GetMissionRoiSummary`.
 // Review and guardrail producers land with the Track A/B decisions.
 #![allow(dead_code)]
 
@@ -466,11 +466,8 @@ mod tests {
     use std::sync::Arc;
 
     fn telemetry_db() -> Connection {
-        let sql = Connection::open_in_memory().expect("open");
-        sql.execute_batch(include_str!(
-            "../migrations/0007_usage_and_roi_telemetry.sql"
-        ))
-        .expect("0007");
+        let mut sql = Connection::open_in_memory().expect("open");
+        crate::storage::migrate_schema(&mut sql).expect("migrate");
         sql
     }
 

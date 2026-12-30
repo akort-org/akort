@@ -1,9 +1,7 @@
 //! A removal leaves nothing that names the import, found by reading every table.
 
 use super::*;
-use crate::harness::session_store::{MigratedThreadMeta, write_migrated_thread_meta};
 use crate::import::removal::verify::TRANSCRIPT_ROWS;
-use crate::import::store;
 use crate::storage::codec;
 
 /// Writes every staged row, and the internal state, which a savepoint stores only once it was borrowed.
@@ -214,104 +212,6 @@ fn flat_imports_of_every_tool_are_removed_with_all_their_missions() {
             assert_eq!(places_naming(tx, &ids), BTreeSet::new(), "{kind:?}");
         });
     }
-}
-
-/// Writes what the commit code before agent trees (0bbd6368) wrote for one flat thread.
-fn put_flat_import(tx: &mut Tx) -> Vec<v1::Ref> {
-    // Metadata as the first version stored it: fields added since are absent and take their serde defaults.
-    let mission = serde_json::json!({
-        "owner_epoch": 1,
-        "owner_environment_id": "env",
-        "runtime_mode": v1::RuntimeMode::ApprovalRequired as i32,
-    });
-    let agent = serde_json::json!({
-        "mission_id": MISSION,
-        "turn_id": format!("turn-{AGENT}-1"),
-        "explicit_stop": false,
-        "recovery_paused": false,
-        "failback_pending": false,
-        "policy_id": null,
-        "route_ordinal": 0,
-        "reconnect_attempts": 0,
-        "ordinal": 0,
-        "turn_settled": true,
-    });
-    let mission = serde_json::from_value(mission).expect("mission");
-    let agent = serde_json::from_value(agent).expect("agent");
-    tx.internal().missions.insert(MISSION.into(), mission);
-    tx.internal().agents.insert(AGENT.into(), agent);
-    let origin = MigratedThreadMeta {
-        source_flavor: "t3_code".into(),
-        source_thread_id: "t".into(),
-        source_provider: None,
-        source_model: None,
-        native_session_id: None,
-        imported_through_ordinal: 1,
-    };
-    write_migrated_thread_meta(tx.sql(), AGENT, &origin).expect("origin");
-    let refs = [
-        (PROJECTS, PROJECT),
-        (TRANSCRIPT, ITEM),
-        (AGENTS, AGENT),
-        (MISSIONS, MISSION),
-    ]
-    .map(|(kind, id)| tx.make_ref(kind, id, 1));
-    let [project_ref, item_ref, agent_ref, mission_ref] = refs.clone().map(Some);
-    tx.put(v1::Project {
-        r#ref: project_ref,
-        workspace_ref: Some(tx.make_ref("imported", "imported:t3_code", 0)),
-        ..Default::default()
-    });
-    tx.put(v1::Mission {
-        r#ref: mission_ref,
-        project_id: PROJECT.into(),
-        root_id: AGENT.into(),
-        pause_phase: Some(v1::PausePhase::Live as i32),
-        counts: Some(v1::AgentCounts {
-            waiting: 1,
-            ..Default::default()
-        }),
-        ..Default::default()
-    });
-    tx.put(v1::Agent {
-        r#ref: agent_ref,
-        thread_id: THREAD.into(),
-        role_key: "coordinator".into(),
-        state: Some(v1::AgentState::Waiting as i32),
-        ..Default::default()
-    });
-    let mut item = crate::transcript::test_support::row(ITEM, THREAD, 1);
-    item.r#ref = item_ref;
-    tx.put(item);
-    refs.to_vec()
-}
-
-#[test]
-fn an_import_from_before_agent_trees_is_removed() {
-    with_tx(|tx| {
-        let created = put_flat_import(tx);
-        let mut row = ImportRow {
-            id: "old".into(),
-            actor: tx.actor.to_owned(),
-            kind: SourceKind::T3Code,
-            path: "/src".into(),
-            state: State::Previewed,
-            record: ImportRecord {
-                created,
-                snapshot_flavor: Some("t3_code".into()),
-                ..Default::default()
-            },
-        };
-        store::insert(tx.sql(), &row, 1).expect("insert");
-        for state in [State::Staged, State::Committed] {
-            let from = std::mem::replace(&mut row.state, state);
-            store::update(tx.sql(), &row, from, 1).expect("advance");
-        }
-        let ids = footprint_ids(&row.record.created);
-        assert!(!places_naming(tx, &ids).is_empty());
-        remove(tx, named(MISSIONS, MISSION)).expect("removed");
-        assert_eq!(places_naming(tx, &ids), BTreeSet::new());
-    });
 }
 
 #[test]

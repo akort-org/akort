@@ -95,7 +95,7 @@ fn legacy_requester(
     };
     let mut stmt = sql.prepare(
         "SELECT actor, device_id FROM receipts
-         WHERE client_request_id = ?1 AND method = ?2 AND provenance_unknown = 0 LIMIT 2",
+         WHERE client_request_id = ?1 AND method = ?2 LIMIT 2",
     )?;
     let mut askers = stmt
         .query_map(params![request_id, LISTING_METHOD], |row| {

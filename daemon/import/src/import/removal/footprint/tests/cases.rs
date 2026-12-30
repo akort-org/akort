@@ -120,13 +120,12 @@ pub(super) const KIND_CASES: &[Case] = &[
             project_id: PROJECT.into()
         }),
     ),
-    ("pins", |tx| {
-        tx.remove::<v1::Pin>(AGENT);
-        tx.put(v1::Pin {
-            agent_id: THREAD.into(),
-            ..Default::default()
-        });
-    }),
+    (
+        "pins",
+        put!(Pin {
+            agent_id: AGENT.into()
+        }),
+    ),
     ("plan_nodes", |tx| {
         tx.put(v1::PlanNode {
             id: "foreign".into(),

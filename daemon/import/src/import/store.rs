@@ -81,9 +81,6 @@ pub struct ImportRecord {
     pub created: Vec<v1::Ref>,
     #[prost(string, optional, tag = "6")]
     pub mission_id: Option<String>,
-    /// The snapshot migrator flavor behind a `session` row; absent for plain `repo` and `session` imports.
-    #[prost(string, optional, tag = "7")]
-    pub snapshot_flavor: Option<String>,
     #[prost(string, repeated, tag = "8")]
     pub selected_item_ids: Vec<String>,
     #[prost(string, optional, tag = "9")]
@@ -150,7 +147,7 @@ pub(super) fn insert(sql: &Connection, row: &ImportRow, now_ms: i64) -> Result<(
         params![
             row.id,
             row.actor,
-            row.kind.sql_kind(),
+            row.kind.as_str(),
             row.path,
             row.state.as_str(),
             row.record.encode_to_vec(),
@@ -181,7 +178,7 @@ fn decode((id, actor, kind, path, state, preview): Raw) -> Option<ImportRow> {
     Some(ImportRow {
         id,
         actor,
-        kind: SourceKind::from_stored(&kind, record.snapshot_flavor.as_deref())?,
+        kind: SourceKind::parse(&kind)?,
         path,
         state: State::parse(&state)?,
         record,
@@ -207,28 +204,22 @@ pub fn load(sql: &Connection, id: &str, actor: &str) -> Result<ImportRow, Reject
         .ok_or_else(not_found)
 }
 
-/// Exact kind (flavor included) and path of `actor`'s import; an undecodable row yields "" and fails closed.
+/// The stored kind and path of `actor`'s import.
 #[doc(hidden)]
 pub fn source_of(
     sql: &Connection,
     id: &str,
     actor: &str,
 ) -> Result<Option<(String, String)>, DaemonError> {
-    let row: Option<(String, String, Option<Vec<u8>>)> = sql
+    let row = sql
         .query_row(
-            "SELECT source_kind, source_path, preview FROM import_sessions
+            "SELECT source_kind, source_path FROM import_sessions
              WHERE import_id = ?1 AND actor = ?2",
             [id, actor],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?;
-    Ok(row.map(|(kind, path, preview)| {
-        let kind = ImportRecord::decode(preview.unwrap_or_default().as_slice())
-            .ok()
-            .and_then(|record| SourceKind::from_stored(&kind, record.snapshot_flavor.as_deref()))
-            .map_or("", SourceKind::as_str);
-        (kind.to_owned(), path)
-    }))
+    Ok(row)
 }
 
 /// Another actor's committed import is indistinguishable from a missing one.
@@ -276,7 +267,7 @@ pub(super) fn find_by_copy(
         .ok_or_else(not_found)
 }
 
-/// Item source paths that committed imports of exactly `kind` still hold a copy of; flavors never collide.
+/// Item source paths that committed imports of exactly `kind` still hold a copy of.
 pub(super) fn copied_item_paths(
     sql: &Connection,
     kind: SourceKind,
@@ -284,11 +275,10 @@ pub(super) fn copied_item_paths(
     Ok(query(
         sql,
         "WHERE state = 'committed' AND source_kind = ?1",
-        [kind.sql_kind()],
+        [kind.as_str()],
     )
     .map_err(storage_failed)?
     .into_iter()
-    .filter(|row| row.kind == kind)
     .flat_map(|row| row.record.items)
     .filter(|item| item.copy_ref.is_some())
     .map(|item| item.source_path)
@@ -303,12 +293,11 @@ pub(super) fn copied_item_paths_for_source(
 ) -> Result<std::collections::HashSet<String>, Rejection> {
     Ok(query(
         sql,
-        "WHERE state = 'committed' AND source_kind = ?1",
-        [kind.sql_kind()],
+        "WHERE state = 'committed' AND source_kind = ?1 AND source_path = ?2",
+        [kind.as_str(), source_root],
     )
     .map_err(storage_failed)?
     .into_iter()
-    .filter(|row| row.kind == kind && row.path == source_root)
     .flat_map(|row| row.record.items)
     .filter(|item| item.copy_ref.is_some())
     .map(|item| item.source_path)
@@ -414,64 +403,60 @@ pub(super) fn update(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::DaemonState;
+    use crate::storage::run_detached;
+
+    const KINDS: [(SourceKind, &str); 6] = [
+        (SourceKind::Repo, "repo"),
+        (SourceKind::Dir, "dir"),
+        (SourceKind::Session, "session"),
+        (SourceKind::T3Code, "t3_code"),
+        (SourceKind::ClaudeCode, "claude_code"),
+        (SourceKind::Codex, "codex"),
+    ];
 
     #[test]
-    fn legacy_records_without_a_flavor_decode_as_repo_or_session() {
-        let legacy = ImportRecord {
-            mission_id: Some("m".into()),
-            ..Default::default()
-        };
-        let bytes = legacy.encode_to_vec();
-        let decoded = ImportRecord::decode(bytes.as_slice()).expect("decode legacy");
-        assert_eq!(decoded.snapshot_flavor, None);
-        let raw = |kind: &str, preview: &[u8]| {
-            decode((
-                "i".into(),
-                "a".into(),
-                kind.into(),
-                "/p".into(),
-                "previewed".into(),
-                Some(preview.to_vec()),
-            ))
-            .map(|row| row.kind)
-        };
-        assert_eq!(raw("repo", &bytes), Some(SourceKind::Repo));
-        assert_eq!(raw("session", &bytes), Some(SourceKind::Session));
-        let dir_record = ImportRecord {
-            snapshot_flavor: Some("dir".into()),
-            ..Default::default()
-        }
-        .encode_to_vec();
-        assert_eq!(raw("repo", &dir_record), Some(SourceKind::Dir));
-        assert_eq!(
-            raw("session", &dir_record),
-            None,
-            "dir only rides a repo row"
-        );
-        for flavor in ["t3_code", "claude_code", "codex"] {
-            let record = ImportRecord {
-                snapshot_flavor: Some(flavor.into()),
-                ..Default::default()
+    fn every_source_kind_is_stored_as_itself_and_found_only_by_itself() {
+        let mut state = DaemonState::default();
+        let stored = run_detached(&mut state, "env", chrono::Utc::now(), |tx| {
+            let sql = tx.sql();
+            for (kind, name) in KINDS {
+                let mut row = ImportRow {
+                    id: format!("import-{name}"),
+                    actor: "owner".into(),
+                    kind,
+                    path: "/src".into(),
+                    state: State::Previewed,
+                    record: ImportRecord {
+                        items: vec![v1::ImportItem {
+                            source_path: format!("item-{name}"),
+                            copy_ref: Some(v1::Ref::default()),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    },
+                };
+                insert(sql, &row, 1)?;
+                for state in [State::Staged, State::Committed] {
+                    let from = std::mem::replace(&mut row.state, state);
+                    update(sql, &row, from, 1)?;
+                }
             }
-            .encode_to_vec();
-            assert_eq!(
-                raw("session", &record).map(SourceKind::as_str),
-                Some(flavor)
-            );
-            assert_eq!(
-                raw("repo", &record),
-                None,
-                "a flavor only rides a session row"
-            );
-        }
-        for bogus in ["session", "repo", "claude", "nope"] {
-            let record = ImportRecord {
-                snapshot_flavor: Some(bogus.into()),
-                ..Default::default()
+            for (kind, name) in KINDS {
+                let id = format!("import-{name}");
+                assert_eq!(load(sql, &id, "owner")?.kind, kind);
+                assert_eq!(
+                    source_of(sql, &id, "owner").expect("source"),
+                    Some((name.to_owned(), "/src".to_owned()))
+                );
+                let own = std::collections::HashSet::from([format!("item-{name}")]);
+                assert_eq!(copied_item_paths(sql, kind)?, own);
+                assert_eq!(copied_item_paths_for_source(sql, kind, "/src")?, own);
+                assert!(copied_item_paths_for_source(sql, kind, "/other")?.is_empty());
             }
-            .encode_to_vec();
-            assert_eq!(raw("session", &record), None, "{bogus} fails closed");
-        }
+            Ok(())
+        });
+        stored.expect("run").expect("accepted");
     }
 
     #[test]
@@ -608,7 +593,6 @@ mod tests {
                     mk_ref("missions", "mission-000001"),
                     mk_ref("mcp_servers", "github"),
                 ],
-                snapshot_flavor: Some("t3_code".into()),
                 ..Default::default()
             },
         };

@@ -14,7 +14,7 @@
 //! | staged gc references | 0 | 1,000 / 100,000 | 0 |
 //! | append one row (already bounded) | 0 | 0 / 0 | 0 |
 //!
-//! After 0020, rows in `transcript_items`; `counted` is the index entries a `COUNT(*)` stepped over:
+//! With the indexed columns, rows in `transcript_items`; `counted` is the index entries a `COUNT(*)` stepped over:
 //!
 //! | operation | visited | counted | decoded |
 //! |---|---|---|---|

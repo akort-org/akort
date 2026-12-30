@@ -37,7 +37,7 @@ async fn seed_long_owner_message(daemon: &AkortDaemon, k: &SessionKey, body: Str
             .staged_bindings
             .insert("batch-1".into(), staged);
         tx.sql.execute(
-            "INSERT INTO staged_batches (batch_id, purpose, digest, body, sealed_cursor) VALUES ('batch-1', ?1, ?2, ?3, 1)",
+            "INSERT INTO staged_batches (batch_id, purpose, digest, body, sealed_cursor, sealed_at_ms) VALUES ('batch-1', ?1, ?2, ?3, 1, 1)",
             params![
                 v1::StagePurpose::MessageBody as i32,
                 crate::staging::digest(body.as_bytes()),

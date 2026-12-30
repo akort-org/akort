@@ -49,23 +49,6 @@ fn once_bindings_are_scoped_to_their_requester() {
         "model_approval_bindings rows are never replaced",
     );
     conn.execute(
-        "INSERT INTO model_approval_bindings (approval_id, role, route_spec, selected_model,
-           reasoning_effort, account_id, account_generation, policy_revision, state,
-           requested_at_ms)
-         VALUES ('legacy', 'implementer', 'implementer/primary', 'm', 'high', 'acct', 1, 1,
-                 'pending', 1)",
-        [],
-    )
-    .expect("legacy requester-less binding");
-    let defaults: (String, String, String) = conn
-        .query_row(
-            "SELECT requester_mission_id, requester_agent_id, scope FROM model_approval_bindings WHERE approval_id = 'legacy'",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
-        .expect("defaults");
-    assert_eq!(defaults, (String::new(), String::new(), "once".into()));
-    conn.execute(
         "UPDATE model_approval_bindings SET state = 'approved', decided_at_ms = 2,
            decided_by = 'owner', scope = 'mission' WHERE approval_id = 'b1'",
         [],
@@ -91,31 +74,72 @@ fn once_bindings_are_scoped_to_their_requester() {
         &conn,
         "INSERT INTO model_approval_bindings (approval_id, role, route_spec, selected_model,
            reasoning_effort, account_id, account_generation, policy_revision, state,
-           requested_at_ms, scope)
-         VALUES ('w-forever', 'r', 's', 'm', 'high', 'acct', 1, 1, 'pending', 1, 'forever')",
+           requested_at_ms, requester_mission_id, requester_agent_id, scope)
+         VALUES ('w-forever', 'r', 's', 'm', 'high', 'acct', 1, 1, 'pending', 1, 'm7', 'a7', 'forever')",
         "model_approval_bindings_scope",
     );
-    // Reaches the update guard through a pending non-once row, which only a pre-F400 schema could hold.
-    conn.execute_batch("DROP TRIGGER model_approval_bindings_insert_once")
-        .expect("seed the legacy shape");
-    request_binding(&conn, "x1", "m6", "a6", "mission").expect("a mission-scope request");
-    request_binding(&conn, "x2", "m6", "a6", "once").expect("a once request by the same requester");
-    refused_with(
-        &conn,
-        "UPDATE OR REPLACE model_approval_bindings SET state = 'approved', decided_at_ms = 2,
-           decided_by = 'owner', scope = 'once' WHERE approval_id = 'x1'",
-        "model_approval_bindings rows are never replaced",
-    );
-    let x2: String = conn
-        .query_row(
-            "SELECT state FROM model_approval_bindings WHERE approval_id = 'x2'",
-            [],
-            |row| row.get(0),
+    // b1 now shares b4's requester and tuple, so any of these would delete b4 if it went through.
+    for (id, change) in [
+        ("b1", "scope = 'once'"),
+        ("b1", "approval_id = 'b4'"),
+        (
+            "b2",
+            "requester_mission_id = 'm1', requester_agent_id = 'a1'",
+        ),
+    ] {
+        refused_any(
+            &conn,
+            &format!(
+                "UPDATE OR REPLACE model_approval_bindings SET {change} WHERE approval_id = '{id}'"
+            ),
+        );
+    }
+    let kept: Vec<(String, String, String)> = conn
+        .prepare(
+            "SELECT approval_id, scope, state FROM model_approval_bindings ORDER BY approval_id",
         )
-        .expect("x2 survives");
-    assert_eq!(x2, "pending");
+        .expect("prepare")
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .expect("query")
+        .collect::<Result<_, _>>()
+        .expect("rows");
+    let row =
+        |id: &str, scope: &str, state: &str| (id.to_owned(), scope.to_owned(), state.to_owned());
+    assert_eq!(
+        kept,
+        [
+            row("b1", "mission", "approved"),
+            row("b2", "once", "pending"),
+            row("b4", "once", "pending"),
+        ]
+    );
     drop(conn);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_binding_without_a_requester_is_refused() {
+    let conn = wave4_db();
+    for (mission, agent) in [("", "a1"), ("m1", ""), ("", "")] {
+        let refused = request_binding(&conn, "b1", mission, agent, "once");
+        let code = refused.expect_err("empty requester").sqlite_error_code();
+        assert_eq!(code, Some(rusqlite::ErrorCode::ConstraintViolation));
+    }
+    for (column, value) in [
+        ("requester_mission_id", "'m1'"),
+        ("requester_agent_id", "'a1'"),
+    ] {
+        refused_any(
+            &conn,
+            &format!(
+                "INSERT INTO model_approval_bindings (approval_id, role, route_spec, selected_model,
+                   reasoning_effort, account_id, account_generation, policy_revision, state,
+                   requested_at_ms, {column})
+                 VALUES ('b1', 'r', 's', 'm', 'high', 'acct', 1, 1, 'pending', 1, {value})"
+            ),
+        );
+    }
+    request_binding(&conn, "b1", "m1", "a1", "once").expect("a named requester");
 }
 
 #[test]

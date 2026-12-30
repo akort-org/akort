@@ -88,22 +88,13 @@ impl AkortDaemon {
         }
         let device_id =
             device_header.ok_or_else(|| Status::unauthenticated("device credentials required"))?;
-        let (device, stored, requires_repair) = self.read(|s| {
+        let (device, stored) = self.read(|s| {
             (
                 s.get::<v1::Device>(device_id).cloned(),
                 s.internal.device_credentials.get(device_id).cloned(),
-                s.internal.devices_requiring_repair.contains(device_id),
             )
         });
-        let Some(device) = device else {
-            return Err(Status::unauthenticated("unknown device"));
-        };
-        let Some(stored) = stored else {
-            if requires_repair {
-                return Err(Status::unauthenticated(
-                    "device credential requires re-pairing",
-                ));
-            }
+        let (Some(device), Some(stored)) = (device, stored) else {
             return Err(Status::unauthenticated("unknown device"));
         };
         if !credential_matches(&stored, device_id, presented) {

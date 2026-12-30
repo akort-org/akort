@@ -42,8 +42,8 @@ pub fn change_identity(change: &Change) -> (String, String) {
 /// A page ends once its decoded bodies reach this, so it holds at most this plus one body.
 pub(super) const PAGE_BYTES: usize = 8 << 20;
 
-/// One logged event with its cursor; the scope is `None` on events older than migration 0003.
-pub type LoggedEvent = (u64, v1::Event, Option<EventScope>);
+/// One logged event with its cursor and scope.
+pub type LoggedEvent = (u64, v1::Event, EventScope);
 
 /// What one snapshot of `event_log` still answers for one stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -143,10 +143,8 @@ fn logged_events(
         let cursor: i64 = row.get(0)?;
         let stored = row.get_ref(1)?.as_blob().map_err(rusqlite::Error::from)?;
         let body = codec::decode(&format_args!("event {cursor}"), row.get(2)?, stored)?;
-        let scope: Option<Vec<u8>> = row.get(3)?;
-        let scope = scope
-            .map(|bytes| EventScope::decode(bytes.as_slice()))
-            .transpose()?;
+        let scope = row.get_ref(3)?.as_blob().map_err(rusqlite::Error::from)?;
+        let scope = EventScope::decode(scope)?;
         held += body.len();
         events.push((cursor as u64, v1::Event::decode(body.as_ref())?, scope));
     }

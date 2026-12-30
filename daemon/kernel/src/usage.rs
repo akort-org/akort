@@ -51,17 +51,6 @@ pub enum DirectWorkThreshold {
     CommandDuration,
 }
 
-impl DirectWorkThreshold {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::FileEdits => "file_edits",
-            Self::ChangedLoc => "changed_loc",
-            Self::CommandOutput => "command_output",
-            Self::CommandDuration => "command_duration",
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LeadDelegationNudge {
     pub agent_id: String,
@@ -80,18 +69,6 @@ impl LeadDelegationNudge {
             "lead_delegation_nudge: you {what}; delegate edits to akort.implement and builds/tests to akort.run_tests"
         )
     }
-}
-
-/// `lead_direct_work` sink; migration 0007's `guardrail_events.kind` CHECK does not admit that kind yet.
-pub trait DirectWorkTelemetry: Send + Sync {
-    fn lead_direct_work(&self, nudge: &LeadDelegationNudge, counts: DirectWorkCounts);
-}
-
-/// The lead's direct-work totals at the moment a nudge threshold was crossed.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct DirectWorkCounts {
-    pub edited_files: u64,
-    pub changed_loc: u64,
 }
 
 /// Marker ids with this prefix are classified as advisories on the normal preamble stream.

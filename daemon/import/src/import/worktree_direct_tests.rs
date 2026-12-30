@@ -54,7 +54,6 @@ fn seed_committed_t3_row(
                 },
             ],
             created: vec![proj_ref],
-            snapshot_flavor: Some("t3_code".into()),
             ..Default::default()
         },
     };
