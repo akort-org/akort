@@ -3965,13 +3965,17 @@ mod tests {
             d.relay.data(session, &frame);
         }
         let mut closed = Vec::new();
-        while closed.len() < 3 {
-            match d.relay.next().await {
-                Sent::Close { session_id, .. } => closed.push(session_id),
-                Sent::Ack(_) => {}
-                other => panic!("only signals close IK sessions: {other:?}"),
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while closed.len() < 3 {
+                match d.relay.next().await {
+                    Sent::Close { session_id, .. } => closed.push(session_id),
+                    Sent::Ack(_) => {}
+                    other => panic!("only signals close IK sessions: {other:?}"),
+                }
             }
-        }
+        })
+        .await
+        .expect("three closes");
         closed.sort();
         assert_eq!(closed, ["a", "b", "c"]);
         d.relay.release();
