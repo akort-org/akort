@@ -44,8 +44,8 @@ pub use bridge::{
 };
 pub use forge_ref::{
     ForgeCredentialDisplay, ForgeCredentialSourceView, ForgeCredentialStatusView,
-    forge_ref_cli_command, format_forge_cli_command,
-    parse_forge_credential_ref, redact_forge_display,
+    forge_ref_cli_command, format_forge_cli_command, parse_forge_credential_ref,
+    redact_forge_display,
 };
 pub use search_index::{SearchEntry, SearchGroup, SearchTarget, search_index, search_settings};
 pub use update_policy::{

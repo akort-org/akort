@@ -53,5 +53,4 @@ impl DesktopSession {
     pub fn pr_hunks(&self, file_id: &str) -> Vec<&v1::Hunk> {
         self.snapshot.pr_hunks(file_id)
     }
-
 }
