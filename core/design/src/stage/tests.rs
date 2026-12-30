@@ -2,13 +2,13 @@ use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt as _;
 use std::time::Duration;
 
-use akort_design::engine::inspect::{InspectDepth, InspectReport, InspectRequest};
 use akort_design::fs::WorkspaceFs as _;
-use akort_design::ir::Transform2D;
 
 use super::picture::{origin_of, picture_size};
 use super::*;
 use crate::job::DesignJobs;
+
+mod mapping;
 
 const PATIENCE: Duration = Duration::from_secs(120);
 
@@ -263,7 +263,7 @@ async fn a_bad_scale_or_node_is_refused() {
 }
 
 #[tokio::test]
-async fn ignored_manifest_limits_and_foreign_fonts_are_noted() {
+async fn ignored_manifest_limits_are_noted() {
     let codes = on_job(|scratch| {
         let allowed = crate::engine_config().limits.max_nodes;
         let manifest = format!("name = \"p\"\n\n[limits]\nmax_nodes = {}\n", allowed + 1);
@@ -282,103 +282,93 @@ async fn ignored_manifest_limits_and_foreign_fonts_are_noted() {
             .collect::<Vec<_>>())
     });
     assert_eq!(codes.await.unwrap(), ["ManifestLimitsIgnored"]);
-
-    let note = private::font_note("abc");
-    assert_eq!(note.code, "FontsFromEnvironment");
-    assert!(note.message.contains("abc"));
 }
 
-fn at(t: Transform2D, [x, y]: [f32; 2]) -> [f32; 2] {
-    [t.m00 * x + t.m01 * y + t.m02, t.m10 * x + t.m11 * y + t.m12]
+/// Runs itself again in a process of its own, because the engine reads the fonts from the environment.
+#[tokio::test]
+async fn fonts_from_the_environment_are_noted() {
+    const NAME: &str = "stage::tests::fonts_from_the_environment_are_noted";
+    const IS_CHILD: &str = "AKORT_STAGE_FONTS_CHILD";
+    if std::env::var_os(IS_CHILD).is_none() {
+        let fonts = Scratch::new();
+        // One more byte makes it another font than the built-in one.
+        let other = [akort_design::fixtures::INTER_FONT_TTF, &[0]].concat();
+        std::fs::write(fonts.0.join("Other.ttf"), other).unwrap();
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME, "--nocapture"])
+            .env("OPENPENCIL_FONT_DIRS", &fonts.0)
+            .env(IS_CHILD, "1")
+            .output()
+            .unwrap();
+        let output = String::from_utf8_lossy(&child.stdout);
+        let errors = String::from_utf8_lossy(&child.stderr);
+        assert!(child.status.success(), "{output}\n{errors}");
+        assert!(
+            output.contains("1 passed"),
+            "the child ran no test: {output}"
+        );
+        return;
+    }
+
+    on_job(|scratch| {
+        let files = DesignBundle::inline(&plain_board())?;
+        let stage = DesignStage::open(&files, StageMode::Preview, &scratch.0)?;
+        let fingerprint = stage.engine().shaper().font_fingerprint().unwrap();
+        let [note] = stage.notes() else {
+            panic!("not one note: {:?}", stage.notes());
+        };
+        assert_eq!(note.code, "FontsFromEnvironment");
+        assert!(note.message.contains(fingerprint), "{}", note.message);
+        Ok(())
+    })
+    .await
+    .unwrap();
 }
 
-fn world_of(doc: &StagedDocument, id: &NodeId) -> Transform2D {
-    let is_wanted = |occurrence: &str| occurrence.rsplit('/').next() == Some(id.as_str());
-    let mut found = (doc.resolved.world_transforms.iter())
-        .filter(|(occurrence, _)| is_wanted(occurrence.as_str()));
-    let (_, world) = found.next().unwrap();
-    assert!(found.next().is_none());
-    *world
+#[tokio::test]
+async fn a_manifest_over_the_source_limit_is_refused_before_it_is_parsed() {
+    let max = crate::engine_config().limits.max_source_bytes;
+    // Not UTF-8, so that anything but the size check fails with another code.
+    for (size, code) in [(max, "PARSE_ERROR"), (max + 1, "LIMIT_EXCEEDED")] {
+        let refused = on_job(move |scratch| {
+            let manifest = vec![0xff; size];
+            let source = plain_board();
+            let files = bundle(
+                "screens/x.akd",
+                &[
+                    ("akdesign.toml", &manifest),
+                    ("screens/x.akd", source.as_bytes()),
+                ],
+            );
+            DesignStage::open(&files, StageMode::Raw, &scratch.0).map(drop)
+        });
+        let error = refused.await.unwrap_err();
+        assert_eq!(error.code(), code, "{size}");
+        assert_eq!(error.to_string().contains("MAX_SOURCE_BYTES"), size > max);
+    }
 }
 
-fn assert_near(actual: &[f32], expected: &[f32]) {
-    assert_eq!(actual.len(), expected.len());
-    let is_near = |(a, b): (&f32, &f32)| (a - b).abs() < 0.01;
-    assert!(
-        actual.iter().zip(expected).all(is_near),
-        "{actual:?} is not {expected:?}"
-    );
-}
-
-fn inspect(
-    stage: &DesignStage,
-    [x, y]: [f32; 2],
-    scale: f32,
-) -> Result<InspectReport, DesignHostError> {
-    let request = InspectRequest {
-        x,
-        y,
-        depth: InspectDepth::All,
-        render: RenderRequest {
-            scale,
-            list_cache: ListCacheMode::Off,
-            ..RenderRequest::default()
-        },
-        ..InspectRequest::default()
-    };
-    let engine = stage.engine();
-    Ok(engine.inspect_at(stage.entry(), Some("board"), &request)?)
-}
-
-/// Asks `inspect_at` just inside and just outside each edge of the probe, `w` by `h`, through the mapping of the picture.
-async fn assert_mapping(artboard: &str, probe: &str, [w, h]: [f32; 2]) {
-    const SCALE: f32 = 12.0;
-    // More than the diagonal of a pixel, so that a whole pixel lies on one side of the edge.
-    const STEP: f32 = 2.0 / SCALE;
-    let source = board(artboard, &format!("{probe} w={w} h={h}"));
-    on_job(move |scratch| {
-        let files = DesignBundle::inline(&source)?;
+#[tokio::test]
+async fn a_document_and_its_pictures_share_one_budget() {
+    on_job(|scratch| {
+        let data = fig(&plain_board(), scratch)?;
+        let files = bundle("x.fig", &[("x.fig", &data)]);
         let stage = DesignStage::open(&files, StageMode::Preview, &scratch.0)?;
         let doc = stage.document()?;
-        let picture = stage.picture(&doc, &id_of(&doc, "Board"), SCALE)?;
-        let origin = picture.origin.unwrap();
-        let world = world_of(&doc, &id_of(&doc, "Probe"));
+        let artboard = id_of(&doc, "Board");
+        let reserved = doc.budget.current_bytes();
+        assert!(reserved > 0, "the document reserved nothing");
+        let max = stage.engine().limits().max_peak_request_bytes;
+        assert_eq!(doc.budget.limit_bytes(), max);
 
-        let edges = [
-            ([0.0, h / 2.0], [1.0, 0.0]),
-            ([w, h / 2.0], [-1.0, 0.0]),
-            ([w / 2.0, 0.0], [0.0, 1.0]),
-            ([w / 2.0, h], [0.0, -1.0]),
-        ];
-        for (edge, inwards) in edges {
-            for step in [STEP, -STEP] {
-                let local = [edge[0] + inwards[0] * step, edge[1] + inwards[1] * step];
-                let page = at(world, local);
-                let point = [page[0] - origin[0], page[1] - origin[1]];
-                let is_in_picture = (point.iter().zip(picture.size))
-                    .all(|(at, side)| (0.0..side as f32).contains(&(at * picture.scale)));
-                if !is_in_picture {
-                    assert!(step < 0.0, "{local:?} of the probe is not in the picture");
-                    continue;
-                }
-                let report = inspect(&stage, point, SCALE)?;
-                assert_eq!(report.picture_size, picture.size);
-                assert_eq!(report.scale_applied, picture.scale);
-                let hit = report.hits.iter().find(|hit| hit.details.name == "Probe");
-                assert_eq!(hit.is_some(), step > 0.0, "{local:?} of the probe");
-                if let Some(hit) = hit {
-                    let t = hit.world_transform;
-                    assert_near(
-                        &[t.m00, t.m01, t.m02, t.m10, t.m11, t.m12],
-                        &[
-                            world.m00, world.m01, world.m02, world.m10, world.m11, world.m12,
-                        ],
-                    );
-                    let (x0, y0, x1, y1) =
-                        akort_design::layout::transformed_rect_aabb(world, 0.0, 0.0, w, h);
-                    assert_near(&hit.world_bounds, &[x0, y0, x1, y1]);
-                }
-            }
+        // Too little to record, and too little for the 307,200 bytes of the drawing.
+        for left in [16, 200_000] {
+            let held = doc.budget.try_reserve(max - reserved - left)?;
+            let refused = stage.picture(&doc, &artboard, 8.0).unwrap_err();
+            assert_eq!(refused.code(), "LIMIT_EXCEEDED");
+            assert!(refused.to_string().contains("MAX_PEAK_REQUEST_BYTES"));
+            assert_eq!(doc.budget.remaining_bytes(), left);
+            drop(held);
         }
         Ok(())
     })
@@ -387,33 +377,25 @@ async fn assert_mapping(artboard: &str, probe: &str, [w, h]: [f32; 2]) {
 }
 
 #[tokio::test]
-async fn the_mapping_holds_on_a_fractional_artboard() {
-    assert_mapping("x=100.25 y=50.5 w=40 h=30", "x=6.5 y=4.25", [12.0, 10.0]).await;
-}
-
-#[tokio::test]
-async fn the_mapping_holds_on_a_rotated_artboard() {
-    assert_mapping(
-        "x=100.25 y=50.5 w=40 h=30 rotation=30",
-        "x=6.5 y=4.25",
-        [12.0, 10.0],
-    )
-    .await;
-}
-
-#[tokio::test]
-async fn the_mapping_holds_on_an_overflowing_artboard() {
-    assert_mapping("x=-20.75 y=50.5 w=40 h=30", "x=-9.5 y=-3.25", [12.0, 10.0]).await;
-}
-
-#[tokio::test]
-async fn the_mapping_holds_on_a_rotated_overflowing_artboard() {
-    assert_mapping(
-        "x=100.25 y=50.5 w=40 h=30 rotation=-20",
-        "x=-9.5 y=-3.25 rotation=15",
-        [12.0, 10.0],
-    )
-    .await;
+async fn an_open_document_can_be_drawn_again_and_again() {
+    on_job(|scratch| {
+        let files = DesignBundle::inline(&plain_board())?;
+        let stage = DesignStage::open(&files, StageMode::Preview, &scratch.0)?;
+        let doc = stage.document()?;
+        let artboard = id_of(&doc, "Board");
+        let reserved = doc.budget.current_bytes();
+        let first = stage.picture(&doc, &artboard, 8.0)?;
+        for _ in 0..3 {
+            let too_large = stage.picture(&doc, &artboard, 1000.0).unwrap_err();
+            assert!(too_large.to_string().contains("MAX_RENDER_EDGE"));
+            assert_eq!(doc.budget.current_bytes(), reserved);
+            assert!(stage.picture(&doc, &artboard, 8.0)? == first);
+            assert_eq!(doc.budget.current_bytes(), reserved);
+        }
+        Ok(())
+    })
+    .await
+    .unwrap();
 }
 
 #[test]

@@ -1,5 +1,5 @@
 use akort_design::ir::{CapabilityDiagnostic, extend_diagnostics_dedup};
-use akort_design::limits::{MAX_CPU_RENDER_PIXELS, RequestMemoryBudget};
+use akort_design::limits::MAX_CPU_RENDER_PIXELS;
 use akort_design::raster::{RasterOptions, Rasterizer};
 use akort_design::{DesignEngine, DesignError, DesignLimits, NodeId, RenderBackend};
 
@@ -20,7 +20,7 @@ pub(super) fn draw(
     let (config, limits) = (engine.config(), engine.limits());
     let options = RasterOptions {
         scale,
-        budget: RequestMemoryBudget::new(limits.max_peak_request_bytes),
+        budget: doc.budget.clone(),
         backend: RenderBackend::Cpu,
         emoji: config.emoji.clone(),
         font_dirs: config.font_dirs.clone(),

@@ -66,6 +66,8 @@ pub struct StagedDocument {
     pub linked: LinkedProject,
     pub resolved: ResolvedView,
     pub assets: WorkspaceAssetStore,
+    /// Holds what the document reserved; its pictures draw from what is left.
+    budget: RequestMemoryBudget,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -145,6 +147,7 @@ impl DesignStage {
             linked,
             resolved,
             assets,
+            budget,
         })
     }
 
@@ -179,8 +182,8 @@ mod private {
     use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
     use std::path::{Path, PathBuf};
 
-    use akort_design::DesignEngineConfig;
     use akort_design::linker::{LoadedManifest, MANIFEST_FILE, parse_manifest_toml};
+    use akort_design::{DesignEngineConfig, DesignError};
     use rustix::fs::{Mode, OFlags};
 
     use super::{
@@ -287,6 +290,12 @@ mod private {
         let Some(bytes) = bundle.files().get(MANIFEST_FILE) else {
             return Ok(None);
         };
+        let max = engine_config().limits.max_source_bytes;
+        if bytes.len() > max {
+            let (actual, max) = (bytes.len() as u64, max as u64);
+            let limit = "MAX_SOURCE_BYTES";
+            return Err(DesignError::LimitExceeded { limit, actual, max }.into());
+        }
         let text = std::str::from_utf8(bytes).map_err(|error| DesignHostError::Engine {
             code: ErrorCode::ParseError,
             message: format!("{MANIFEST_FILE} is not UTF-8: {error}"),
@@ -302,7 +311,7 @@ mod private {
         }
     }
 
-    pub(super) fn font_note(fingerprint: &str) -> CapabilityDiagnostic {
+    fn font_note(fingerprint: &str) -> CapabilityDiagnostic {
         CapabilityDiagnostic {
             code: "FontsFromEnvironment".to_owned(),
             node_id: None,
