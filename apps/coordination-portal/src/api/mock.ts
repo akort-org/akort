@@ -1,12 +1,12 @@
 import { CoordinationApiError, type CoordinationApi } from "./client";
 import {
   ID_PATTERN,
+  NAMESPACE_PATTERN,
   type AdminEnvironment,
   type AdminEnvironments,
   type AdminOverview,
   type RevocationAccepted,
   type RevocationEnvelope,
-  type RevocationList,
   type TunnelProbeResult,
   type WakePolicy,
   type WakePolicyResponse,
@@ -65,11 +65,11 @@ function fixtureEnvironments(): AdminEnvironment[] {
 export class MockCoordinationApi implements CoordinationApi {
   private wakePolicy: WakePolicy = "typed";
   private readonly environments = fixtureEnvironments();
-  private readonly revocations = new Map<string, RevocationEnvelope[]>();
+  private readonly revocationCounts = new Map<string, number>();
   private readonly seenNonces = new Set<string>();
 
   async getOverview(): Promise<AdminOverview> {
-    const totalRevocations = [...this.revocations.values()].reduce((sum, list) => sum + list.length, 0);
+    const totalRevocations = [...this.revocationCounts.values()].reduce((sum, count) => sum + count, 0);
     return {
       version: "0.1.0-mock",
       uptime_secs: 93_784,
@@ -93,7 +93,7 @@ export class MockCoordinationApi implements CoordinationApi {
     return {
       environments: this.environments.map((env) => ({
         ...env,
-        revocations: this.revocations.get(env.environment_id)?.length ?? 0,
+        revocations: this.revocationCounts.get(env.environment_id) ?? 0,
         nodes: env.nodes.map((node) => ({ ...node, sessions: node.sessions.map((s) => ({ ...s })) })),
       })),
     };
@@ -104,30 +104,16 @@ export class MockCoordinationApi implements CoordinationApi {
     return { wake_policy: mode };
   }
 
-  async postRevocation(envelope: RevocationEnvelope): Promise<RevocationAccepted> {
+  async postRevocation(namespace: string, envelope: RevocationEnvelope): Promise<RevocationAccepted> {
+    if (!NAMESPACE_PATTERN.test(namespace)) throw new CoordinationApiError("invalid_namespace", 400);
     if (!ID_PATTERN.test(envelope.environment_id) || !ID_PATTERN.test(envelope.device_id)) {
       throw new CoordinationApiError("invalid_id", 400);
     }
-    const list = this.revocations.get(envelope.environment_id) ?? [];
-    const replayKey = JSON.stringify([envelope.environment_id, envelope.operator_pub_b64, envelope.nonce_b64]);
+    const replayKey = JSON.stringify([namespace, envelope.operator_pub_b64, envelope.nonce_b64]);
     if (this.seenNonces.has(replayKey)) throw new CoordinationApiError("replay", 409);
     this.seenNonces.add(replayKey);
-    this.revocations.set(
-      envelope.environment_id,
-      [...list, envelope].sort((a, b) => a.issued_at_ms - b.issued_at_ms),
-    );
+    this.revocationCounts.set(envelope.environment_id, (this.revocationCounts.get(envelope.environment_id) ?? 0) + 1);
     return { accepted: true };
-  }
-
-  async listRevocations(environmentId: string, sinceMs = 0, operatorPubB64?: string): Promise<RevocationList> {
-    const list = this.revocations.get(environmentId) ?? [];
-    return {
-      revocations: list.filter(
-        (envelope) =>
-          envelope.issued_at_ms >= sinceMs &&
-          (operatorPubB64 === undefined || envelope.operator_pub_b64 === operatorPubB64),
-      ),
-    };
   }
 
   async probeTunnel(): Promise<TunnelProbeResult> {

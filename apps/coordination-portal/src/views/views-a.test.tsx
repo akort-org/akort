@@ -29,6 +29,9 @@ afterEach(() => {
 });
 
 const SEED_HEX = "00".repeat(31) + "09";
+// core/mesh/src/canon.rs: coord_namespace(&[1; 32]).
+const ENV_PUB_HEX = "01".repeat(32);
+const ENV_NS = "72cd6e8422c407fb6d098690f1130b7ded7ec2f7f5e1d30bd9d521f015363793";
 // The mock's own probeTunnel ignores the signal; spying through the interface type keeps the signal visible.
 const mockApiProto: CoordinationApi = MockCoordinationApi.prototype;
 const SIGN_BUTTON = "Sign and relay revocation";
@@ -165,6 +168,7 @@ describe("RevokeDialog", () => {
   }
 
   function fillAndSubmit(dialog: HTMLElement) {
+    fireEvent.change(within(dialog).getByLabelText("Environment public key"), { target: { value: ENV_PUB_HEX } });
     fireEvent.change(within(dialog).getByLabelText("device_id"), { target: { value: "dev-1" } });
     fireEvent.change(within(dialog).getByLabelText("Operator seed"), { target: { value: SEED_HEX } });
     fireEvent.click(within(dialog).getByRole("button", { name: SIGN_BUTTON }));
@@ -231,6 +235,8 @@ describe("RevokeDialog", () => {
     expect(submit.disabled).toBe(true);
     fireEvent.change(device, { target: { value: "dev_1-ok" } });
     expect(device.getAttribute("aria-invalid")).toBe("false");
+    expect(submit.disabled).toBe(true);
+    fireEvent.change(within(dialog).getByLabelText("Environment public key"), { target: { value: ENV_PUB_HEX } });
     expect(submit.disabled).toBe(false);
   });
 
@@ -247,7 +253,9 @@ describe("RevokeDialog", () => {
 
   it("posts a verifiable signed envelope and never persists the seed", async () => {
     const posted: RevocationEnvelope[] = [];
-    const post = vi.spyOn(MockCoordinationApi.prototype, "postRevocation").mockImplementation(async (envelope) => {
+    const namespaces: string[] = [];
+    const post = vi.spyOn(MockCoordinationApi.prototype, "postRevocation").mockImplementation(async (namespace, envelope) => {
+      namespaces.push(namespace);
       posted.push(envelope);
       return { accepted: true };
     });
@@ -256,11 +264,13 @@ describe("RevokeDialog", () => {
     const { dialog } = await openDialog();
     const seedInput = within(dialog).getByLabelText("Operator seed") as HTMLInputElement;
     fireEvent.change(within(dialog).getByLabelText("device_id"), { target: { value: "dev-42" } });
+    fireEvent.change(within(dialog).getByLabelText("Environment public key"), { target: { value: ENV_PUB_HEX } });
     fireEvent.change(seedInput, { target: { value: SEED_HEX } });
     fireEvent.click(within(dialog).getByRole("button", { name: SIGN_BUTTON }));
     await screen.findByText(/relayed/);
     expect(post).toHaveBeenCalledTimes(1);
 
+    expect(namespaces).toEqual([ENV_NS]);
     const envelope = posted[0]!;
     expect(Object.keys(envelope).sort()).toEqual([
       "device_id",
@@ -272,9 +282,9 @@ describe("RevokeDialog", () => {
     ]);
     expect(envelope.environment_id).toBe("env-workstation");
     expect(envelope.device_id).toBe("dev-42");
-    const canonical = `akort-revocation-v1\n${envelope.environment_id}\n${envelope.device_id}\n${envelope.issued_at_ms}\n${envelope.nonce_b64}`;
+    const canonical = `akort-revocation-v2\n${ENV_NS}\n${envelope.environment_id}\n${envelope.device_id}\n${envelope.issued_at_ms}\n${envelope.nonce_b64}`;
     expect(canonical).toBe(
-      revocationCanonicalString(envelope.environment_id, envelope.device_id, envelope.issued_at_ms, envelope.nonce_b64),
+      revocationCanonicalString(ENV_NS, envelope.environment_id, envelope.device_id, envelope.issued_at_ms, envelope.nonce_b64),
     );
     const publicKey = await crypto.subtle.importKey("raw", base64UrlDecode(envelope.operator_pub_b64), { name: "Ed25519" }, false, [
       "verify",
@@ -301,6 +311,51 @@ describe("RevokeDialog", () => {
     const alert = await within(dialog).findByRole("alert");
     expect(alert.textContent).toContain("Retry after 7s");
     expect(alert.textContent).toContain("rate_limited");
+  });
+
+  it("posts to a typed namespace unchanged and clears the value when its kind changes", async () => {
+    const post = vi.spyOn(MockCoordinationApi.prototype, "postRevocation");
+    const { dialog } = await openDialog();
+    fireEvent.change(within(dialog).getByLabelText("Environment public key"), { target: { value: ENV_PUB_HEX } });
+    fireEvent.change(within(dialog).getByLabelText("Identify the environment by"), { target: { value: "namespace" } });
+    const namespace = within(dialog).getByLabelText("Namespace") as HTMLInputElement;
+    expect(namespace.value).toBe("");
+    fireEvent.change(namespace, { target: { value: ENV_NS } });
+    fireEvent.change(within(dialog).getByLabelText("device_id"), { target: { value: "dev-1" } });
+    fireEvent.change(within(dialog).getByLabelText("Operator seed"), { target: { value: SEED_HEX } });
+    fireEvent.click(within(dialog).getByRole("button", { name: SIGN_BUTTON }));
+    await within(dialog).findByRole("status");
+    expect(post.mock.calls[0]![0]).toBe(ENV_NS);
+  });
+
+  it("refuses a malformed environment key without posting", async () => {
+    const post = vi.spyOn(MockCoordinationApi.prototype, "postRevocation");
+    const { dialog } = await openDialog();
+    fireEvent.change(within(dialog).getByLabelText("device_id"), { target: { value: "dev-1" } });
+    fireEvent.change(within(dialog).getByLabelText("Environment public key"), { target: { value: "env-workstation" } });
+    fireEvent.change(within(dialog).getByLabelText("Operator seed"), { target: { value: SEED_HEX } });
+    fireEvent.click(within(dialog).getByRole("button", { name: SIGN_BUTTON }));
+    const alert = await within(dialog).findByRole("alert");
+    expect(alert.textContent).toContain("environment public key must be exactly 32 bytes");
+    expect(post).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["signer_not_enrolled", 403, "the device keeps its access"],
+    ["namespace_quota", 429, "maximum number of namespaces"],
+    ["replay", 409, "nonce was already used"],
+    ["bad_signature", 400, "could not verify the signature"],
+    ["capacity", 503, "out of space"],
+    ["network_error", 0, "not confirmed"],
+    ["invalid_response", 200, "Treat the device as not revoked"],
+  ])("explains %s and never shows success", async (code, status, text) => {
+    vi.spyOn(MockCoordinationApi.prototype, "postRevocation").mockRejectedValue(new CoordinationApiError(code, status));
+    const { dialog } = await openDialog();
+    fillAndSubmit(dialog);
+    const alert = await within(dialog).findByRole("alert");
+    expect(alert.textContent).toContain(text);
+    expect(alert.textContent).toContain(`(${code})`);
+    expect(within(dialog).queryByRole("status")).toBeNull();
   });
 
   it("Cancel while signing invalidates the pending post", async () => {

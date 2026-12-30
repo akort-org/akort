@@ -183,7 +183,7 @@ function DeployTabs() {
       )}
       <p className="field__hint">
         The origin in <span className="mono">COORD_PORTAL_ORIGINS</span> gets CORS on <span className="mono">/v1/admin/*</span>{" "}
-        and <span className="mono">/v1/revocations*</span> only. Admin calls still need the bearer token.
+        and <span className="mono">{"/v2/ns/{ns}/revocations"}</span>. Admin calls still need the bearer token.
       </p>
     </div>
   );

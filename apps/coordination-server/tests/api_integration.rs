@@ -1172,7 +1172,25 @@ async fn revocation_routes_follow_the_portal_origin_allowlist() {
         ..Config::default()
     });
     let app = app!(h);
-    let operator = signing_key(5);
+    let (env_key, operator) = (signing_key(4), signing_key(5));
+    let ns = node_id(&env_key);
+    let revocations = format!("/v2/ns/{ns}/revocations");
+    let signers = format!("/v2/ns/{ns}/signers");
+    let enroll_nonce = crypto::b64_encode(b"n-enroll");
+    let enrollment = json!({
+        "env_pub_b64": pub_b64(&env_key),
+        "operator_pub_b64": pub_b64(&operator),
+        "issued_at_ms": TEST_START_MS,
+        "nonce_b64": enroll_nonce,
+        "sig_b64": sign(
+            &env_key,
+            &crypto::enroll_message_v2(&ns, &pub_b64(&operator), TEST_START_MS, &enroll_nonce),
+        ),
+    });
+    let enroll = post(&signers, &enrollment, ip(1)).insert_header(("Origin", ALLOWED));
+    let (status, origin) = allow_origin!(app, enroll);
+    assert_eq!((status, origin), (StatusCode::OK, None));
+
     let preflight = |origin: &str, method: &str, path: &str| {
         TestRequest::default()
             .method(actix_web::http::Method::OPTIONS)
@@ -1181,33 +1199,31 @@ async fn revocation_routes_follow_the_portal_origin_allowlist() {
             .insert_header(("Access-Control-Request-Method", method.to_owned()))
             .insert_header(("Access-Control-Request-Headers", "content-type"))
     };
-
-    for (method, path) in [
-        ("POST", "/v1/revocations"),
-        ("GET", "/v1/revocations/env_1"),
+    let (status, origin) = allow_origin!(app, preflight(ALLOWED, "POST", &revocations));
+    assert!(status.is_success(), "preflight: {status}");
+    assert_eq!(origin.as_deref(), Some(ALLOWED));
+    for (origin, method, path) in [
+        (DENIED, "POST", &revocations),
+        (ALLOWED, "GET", &revocations),
+        (ALLOWED, "POST", &signers),
     ] {
-        let (status, origin) = allow_origin!(app, preflight(ALLOWED, method, path));
-        assert!(status.is_success(), "preflight {method} {path}: {status}");
-        assert_eq!(
-            origin.as_deref(),
-            Some(ALLOWED),
-            "preflight {method} {path}"
-        );
-        let (_, origin) = allow_origin!(app, preflight(DENIED, method, path));
-        assert_eq!(origin, None, "denied preflight {method} {path}");
+        let (status, granted) = allow_origin!(app, preflight(origin, method, path));
+        assert!(!status.is_success(), "{origin} {method} {path}: {status}");
+        assert_eq!(granted, None, "{origin} {method} {path}");
     }
 
     let post_with = |origin: &str, nonce: &[u8]| {
-        TestRequest::post()
-            .uri("/v1/revocations")
-            .insert_header(("Origin", origin.to_owned()))
-            .set_json(revocation_json(
-                &operator,
-                "env_1",
-                "dev",
-                1,
-                &crypto::b64_encode(nonce),
-            ))
+        let nonce = crypto::b64_encode(nonce);
+        let message = crypto::revocation_message_v2(&ns, "env_1", "dev", 1, &nonce);
+        let envelope = json!({
+            "environment_id": "env_1",
+            "device_id": "dev",
+            "operator_pub_b64": pub_b64(&operator),
+            "issued_at_ms": 1,
+            "nonce_b64": nonce,
+            "signature_b64": sign(&operator, &message),
+        });
+        post(&revocations, &envelope, ip(1)).insert_header(("Origin", origin.to_owned()))
     };
     let (status, origin) = allow_origin!(app, post_with(ALLOWED, b"n-allowed"));
     assert_eq!(
@@ -1219,15 +1235,6 @@ async fn revocation_routes_follow_the_portal_origin_allowlist() {
         origin, None,
         "no CORS grant for {status}; the browser enforces it"
     );
-    let list = |origin: &'static str| {
-        TestRequest::get()
-            .uri("/v1/revocations/env_1")
-            .insert_header(("Origin", origin))
-    };
-    let (status, origin) = allow_origin!(app, list(ALLOWED));
-    assert_eq!((status, origin.as_deref()), (StatusCode::OK, Some(ALLOWED)));
-    let (_, origin) = allow_origin!(app, list(DENIED));
-    assert_eq!(origin, None);
 
     for path in [
         "/healthz",

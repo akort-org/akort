@@ -668,6 +668,24 @@ impl RevocationStore {
         self.lock_ns().by_ns.len()
     }
 
+    /// Unexpired v2 envelopes per `environment_id`, summed across namespaces.
+    pub fn ns_counts_by_environment(&self, now_ms: u64) -> BTreeMap<String, usize> {
+        let inner = self.lock_ns();
+        let mut counts = BTreeMap::new();
+        let live = inner
+            .by_ns
+            .values()
+            .flat_map(|space| space.signers.values())
+            .flat_map(|log| &log.entries)
+            .filter(|r| !expired(r.received_at_ms, now_ms));
+        for stored in live {
+            *counts
+                .entry(stored.envelope.environment_id.clone())
+                .or_default() += 1;
+        }
+        counts
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, RevocationInner> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }

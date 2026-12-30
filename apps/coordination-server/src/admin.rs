@@ -101,7 +101,10 @@ pub async fn environments(
         environment_entry(&mut by_env, id).nodes = nodes;
     }
     for (id, count) in state.revocations.counts_by_environment(state.now_ms()) {
-        environment_entry(&mut by_env, id).revocations = count;
+        environment_entry(&mut by_env, id).revocations += count;
+    }
+    for (id, count) in state.revocations.ns_counts_by_environment(state.now_ms()) {
+        environment_entry(&mut by_env, id).revocations += count;
     }
     Ok(HttpResponse::Ok().json(AdminEnvironmentsResponse {
         environments: by_env.into_values().collect(),
@@ -367,5 +370,54 @@ mod tests {
                 {"environment_id": "env-b", "privacy_mode": null, "push_registrations": 0, "revocations": 1, "nodes": []}
             ]})
         );
+    }
+
+    #[actix_web::test]
+    async fn environments_count_live_v2_revocations_across_namespaces() {
+        use crate::revocation::{REVOCATION_TTL_MS, SourceKey};
+
+        let h = with_token();
+        let auth = format!("Bearer {TOKEN}");
+        let operator = SigningKey::from_bytes(&[5u8; 32]);
+        let operator_pub = crypto::b64_encode(operator.verifying_key().as_bytes());
+        for (seed, env, nonce) in [(1u8, "env-a", "AQ"), (2, "env-a", "Ag"), (2, "env-b", "Aw")] {
+            let ns = crypto::namespace_of(&[seed; 32]);
+            h.clock.advance(1);
+            let now = h.state.now_ms();
+            h.state
+                .revocations
+                .enroll(SourceKey::default(), &ns, &operator_pub, now, now)
+                .unwrap();
+            let msg = crypto::revocation_message_v2(&ns, env, "dev", 1, nonce);
+            let envelope = RevocationEnvelope {
+                environment_id: env.into(),
+                device_id: "dev".into(),
+                operator_pub_b64: operator_pub.clone(),
+                issued_at_ms: 1,
+                nonce_b64: nonce.into(),
+                signature_b64: crypto::b64_encode(&operator.sign(msg.as_bytes()).to_bytes()),
+            };
+            let (status, _) = call(
+                &h,
+                test::TestRequest::post()
+                    .uri(&format!("/v2/ns/{ns}/revocations"))
+                    .set_json(&envelope),
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::ACCEPTED);
+        }
+        let list = || test::TestRequest::get().uri("/v1/admin/environments");
+        let (_, body) = call(&h, list(), Some(&auth)).await;
+        assert_eq!(
+            body,
+            serde_json::json!({"environments": [
+                {"environment_id": "env-a", "privacy_mode": null, "push_registrations": 0, "revocations": 2, "nodes": []},
+                {"environment_id": "env-b", "privacy_mode": null, "push_registrations": 0, "revocations": 1, "nodes": []}
+            ]})
+        );
+        h.clock.advance(REVOCATION_TTL_MS);
+        let (_, body) = call(&h, list(), Some(&auth)).await;
+        assert_eq!(body, serde_json::json!({"environments": []}));
     }
 }
