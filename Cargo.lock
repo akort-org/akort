@@ -956,6 +956,7 @@ dependencies = [
  "akort-chat-ux",
  "akort-client",
  "akort-client-core",
+ "akort-design-host",
  "akort-proto",
  "akort-ui-chat",
  "akort-ui-design",
