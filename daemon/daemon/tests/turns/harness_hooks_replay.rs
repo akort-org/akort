@@ -408,7 +408,7 @@ async fn assert_delivered_staged_notice_replays_as_text(
             let body = b"full watcher output";
             tx.sql
                 .execute(
-                    "INSERT INTO staged_batches (batch_id, purpose, digest, body, sealed_cursor) VALUES ('watch-batch', ?1, ?2, ?3, 1)",
+                    "INSERT INTO staged_batches (batch_id, purpose, digest, body, sealed_cursor, sealed_at_ms) VALUES ('watch-batch', ?1, ?2, ?3, 1, 1)",
                     rusqlite::params![
                         purpose as i32,
                         akort_daemon::staging::digest(body),

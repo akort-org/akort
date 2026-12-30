@@ -42,6 +42,35 @@ fn a_held_update_lock_keeps_every_other_open_out() {
         .shutdown();
 }
 
+#[test]
+fn a_refused_database_gets_no_owner_record_keys_or_token() {
+    let dir = TempDir::new("refused-database");
+    let database = dir.0.join(storage::DATABASE_FILE);
+    let old = rusqlite::Connection::open(&database).expect("create");
+    old.execute_batch(
+        "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, checksum TEXT NOT NULL, applied_at TEXT NOT NULL);
+         INSERT INTO schema_migrations VALUES (1, 'c1082fecc47670fc', 'then');",
+    )
+    .expect("a pre-release database");
+    old.close().expect("close");
+    let before = std::fs::read(&database).expect("read");
+    let refused = AkortDaemon::open(DaemonConfig::new(&dir.0));
+    assert!(
+        refused
+            .as_ref()
+            .is_err_and(|error| error.to_string().contains("pre-release")),
+        "{:?}",
+        refused.err()
+    );
+    assert_eq!(std::fs::read(&database).expect("read"), before);
+    let host_keys = std::path::Path::new(crate::mesh::host_keys::HOST_KEYS_DIR)
+        .join(crate::mesh::host_keys::HOST_KEYS_FILE);
+    assert!(!dir.0.join(host_keys).exists(), "no host key");
+    assert!(!dir.0.join(SESSION_TOKEN_FILE).exists(), "no session token");
+    let owners = std::fs::read(dir.0.join(LOCK_FILE)).expect("lock file");
+    assert!(owners.is_empty(), "no owner record");
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn reopen_waits_out_a_child_still_holding_the_released_lock_fd() {

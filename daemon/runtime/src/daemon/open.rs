@@ -70,10 +70,10 @@ impl AkortDaemon {
         let mesh_boot = mesh.clone();
         let (state_dir_pin, state_lock) = if !state_dir.as_os_str().is_empty() {
             let pin = crate::ipc::open_verified_state_dir(&state_dir)?;
-            (
-                Some(pin),
-                Some(lock_state_dir_for_open(&state_dir, acquire_state_lock)?),
-            )
+            let lock = lock_state_dir_for_open(&state_dir, acquire_state_lock)?;
+            // Before the owner record, host keys and credentials, so a refused directory gains nothing of ours.
+            storage::refuse_foreign_database(&state_dir)?;
+            (Some(pin), Some(lock))
         } else {
             (None, None)
         };

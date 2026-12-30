@@ -28,11 +28,12 @@ INSERT INTO event_log_usage (singleton, logged_bytes) VALUES (1, 0);
 CREATE TABLE event_log_floor (
   environment_id TEXT NOT NULL, stream_epoch TEXT NOT NULL, pruned_through INTEGER NOT NULL, PRIMARY KEY (environment_id, stream_epoch));
 
--- `owner_epoch` is the exact decimal u64, which an INTEGER column cannot hold.
+-- `owner_epoch` is the exact u64 as canonical decimal text, which an INTEGER column cannot hold.
 CREATE TABLE receipts (
   actor TEXT NOT NULL, device_id TEXT NOT NULL, environment_id TEXT NOT NULL, client_request_id TEXT NOT NULL, method TEXT NOT NULL,
   request BLOB NOT NULL, receipt BLOB NOT NULL, committed_cursor INTEGER NOT NULL,
-  owner_epoch TEXT NOT NULL CHECK (length(owner_epoch) > 0 AND owner_epoch NOT GLOB '*[^0-9]*'), command_digest BLOB NOT NULL,
+  owner_epoch TEXT NOT NULL CHECK (typeof(owner_epoch) = 'text' AND length(owner_epoch) BETWEEN 1 AND 20
+    AND owner_epoch NOT GLOB '*[^0-9]*' AND (owner_epoch = '0' OR owner_epoch NOT GLOB '0*')), command_digest BLOB NOT NULL,
   PRIMARY KEY (actor, device_id, environment_id, client_request_id));
 
 CREATE TABLE outbox (

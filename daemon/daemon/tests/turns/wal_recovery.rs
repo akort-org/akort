@@ -179,11 +179,17 @@ async fn receipts_events_and_projection_survive_restart() {
         events.windows(2).all(|pair| pair[0].0 + 1 == pair[1].0),
         "dense monotonic cursors"
     );
-    assert!(
-        events.iter().all(|(_, _, scope)| scope.is_some()),
-        "every event persists its scope"
-    );
-    let (last_cursor, last, _) = events.last().expect("events");
+    let mission_scope = events
+        .iter()
+        .find_map(|(_, event, scope)| match &event.change {
+            Some(v1::event::Change::Mission(_)) => Some(scope),
+            _ => None,
+        })
+        .expect("a mission event");
+    assert_eq!(mission_scope.mission_id.as_ref(), Some(&mission_id));
+    assert_eq!(mission_scope.project_id.as_ref(), Some(&project_id));
+    let (last_cursor, last, last_scope) = events.last().expect("events");
+    assert!(last_scope.entities.contains(&queue_rid), "{last_scope:?}");
     assert_eq!(*last_cursor, head_before);
     assert!(matches!(
         last.change,

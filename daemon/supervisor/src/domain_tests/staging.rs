@@ -202,45 +202,29 @@ async fn staging_gc_consumed_boundary_removes_binding() {
 }
 
 #[tokio::test]
-async fn staging_gc_stamps_legacy_rows_without_deleting() {
-    let h = open("legacy");
+async fn staging_refuses_rows_without_their_times() {
+    let h = open("times");
     h.stage("chunks", "partial", false).await;
     h.stage("batch", "body", true).await;
-    h.daemon
-        .host(|tx| {
-            tx.sql
-                .execute_batch(
-                    "UPDATE staged_chunks SET staged_at_ms = NULL;
-                         UPDATE staged_batches SET sealed_at_ms = NULL;",
-                )
-                .map_err(storage)
-        })
-        .await
-        .expect("host tx")
-        .expect("null out");
-    let sweep = 100 * HOUR;
-    assert_eq!(h.gc(sweep).await, 0);
-    assert_eq!(h.exists("chunks").await, (true, false, true));
-    assert_eq!(h.exists("batch").await, (false, true, true));
-    let stamped = h.after(sweep).timestamp_millis();
-    assert_eq!(
-        h.sql_i64(
-            "SELECT staged_at_ms FROM staged_chunks WHERE batch_id = ?1",
-            "chunks"
-        )
-        .await,
-        Some(stamped)
-    );
-    assert_eq!(
-        h.sql_i64(
-            "SELECT sealed_at_ms FROM staged_batches WHERE batch_id = ?1",
-            "batch"
-        )
-        .await,
-        Some(stamped)
-    );
-    assert_eq!(h.gc(sweep + HOUR).await, 1);
-    assert_eq!(h.gc(sweep + 24 * HOUR).await, 1);
+    for (table, column) in [
+        ("staged_chunks", "staged_at_ms"),
+        ("staged_batches", "sealed_at_ms"),
+    ] {
+        let refused = h
+            .daemon
+            .host(move |tx| {
+                let update = format!("UPDATE {table} SET {column} = NULL");
+                Ok::<_, Rejection>(tx.sql.execute(&update, []).map_err(|e| e.to_string()))
+            })
+            .await
+            .expect("host tx")
+            .expect("ran")
+            .expect_err(column);
+        assert!(
+            refused.contains(&format!("NOT NULL constraint failed: {table}.{column}")),
+            "{refused}"
+        );
+    }
 }
 
 #[tokio::test]

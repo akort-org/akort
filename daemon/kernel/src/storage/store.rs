@@ -13,7 +13,7 @@ use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, broadcast, oneshot};
 
 use super::events::log_bounds;
 use super::flush::CommitBatch;
-use super::migrations::{configure, migrate_schema, refuse_foreign_schema};
+use super::migrations::{configure, migrate_schema, refuse_foreign_database};
 use super::open::{DATABASE_FILE, OpenOptions, PreflightStore, StoreRuntime, load_state};
 use super::projection::Projection;
 use super::readers::Readers;
@@ -74,8 +74,8 @@ impl Store {
     ) -> Result<PreflightStore, DaemonError> {
         std::fs::create_dir_all(state_dir)?;
         let path = state_dir.join(DATABASE_FILE);
+        refuse_foreign_database(state_dir)?;
         let mut conn = Connection::open(&path)?;
-        refuse_foreign_schema(&conn)?;
         configure(&conn)?;
         migrate_schema(&mut conn)?;
         let existing: Option<(String, String)> = conn

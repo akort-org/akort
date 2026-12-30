@@ -1,13 +1,16 @@
 //! The append-only schema migrations and the connection pragmas.
 
+use std::io::ErrorKind;
 use std::path::Path;
 
 use chrono::Utc;
 use rusqlite::config::DbConfig;
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 
+use super::open::DATABASE_FILE;
 use crate::clock::digest_hex;
 use crate::error::DaemonError;
+use crate::fsutil::strip_windows_verbatim;
 
 /// Append-only migrations: never rewrite a shipped entry, add a new numbered file instead.
 const MIGRATIONS: &[(i64, &str)] = &[(1, include_str!("../../migrations/0001_init.sql"))];
@@ -34,9 +37,50 @@ pub(super) fn configure(conn: &Connection) -> Result<(), DaemonError> {
     Ok(())
 }
 
-/// Refuses a database that is not Akort's or that this binary cannot read, leaving its file unchanged.
-pub(super) fn refuse_foreign_schema(conn: &Connection) -> Result<(), DaemonError> {
-    refuse_unless_shipped(conn, MIGRATIONS)
+/// Refuses a state directory whose database is not Akort's or that this binary cannot read, changing neither it nor its WAL.
+pub fn refuse_foreign_database(state_dir: &Path) -> Result<(), DaemonError> {
+    let database = state_dir.join(DATABASE_FILE);
+    if file_len(&database)?.unwrap_or(0) == 0 {
+        return Ok(());
+    }
+    let beside = |suffix: &str| file_len(&state_dir.join(format!("{DATABASE_FILE}{suffix}")));
+    let committed_wal = beside("-wal")?.is_some_and(|len| len > 0);
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = if committed_wal || beside("-journal")?.is_some() {
+        Connection::open_with_flags(&database, flags)?
+    } else {
+        // Any other open of a WAL-mode file creates its sidecars.
+        let uri = immutable_uri(&database)?;
+        Connection::open_with_flags(uri, flags | OpenFlags::SQLITE_OPEN_URI)?
+    };
+    refuse_unless_shipped(&conn, MIGRATIONS)
+}
+
+fn file_len(path: &Path) -> Result<Option<u64>, DaemonError> {
+    match std::fs::metadata(path) {
+        Ok(meta) => Ok(Some(meta.len())),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// SQLite decodes `%XX` to raw bytes, so a path that is not UTF-8 survives.
+fn immutable_uri(path: &Path) -> Result<String, DaemonError> {
+    let path = strip_windows_verbatim(&std::path::absolute(path)?);
+    let mut uri = String::from("file://");
+    if cfg!(windows) {
+        uri.push('/');
+    }
+    for &byte in path.as_os_str().as_encoded_bytes() {
+        match byte {
+            b'\\' if cfg!(windows) => uri.push('/'),
+            b'/' | b'.' | b'-' | b'_' | b':' => uri.push(byte.into()),
+            _ if byte.is_ascii_alphanumeric() => uri.push(byte.into()),
+            _ => uri.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    uri.push_str("?mode=ro&immutable=1");
+    Ok(uri)
 }
 
 /// Applies the shipped migrations a database does not have yet, once its recorded ones are checked.
@@ -178,6 +222,57 @@ mod tests {
     fn rows(conn: &Connection) -> i64 {
         conn.query_row("SELECT COUNT(*) FROM a", [], |row| row.get(0))
             .expect("count")
+    }
+
+    #[test]
+    fn the_probe_reads_a_path_with_uri_characters_and_leaves_the_directory_alone() {
+        let dir = std::env::temp_dir().join(format!("akort probe %41#ü-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let conn = Connection::open(dir.join(DATABASE_FILE)).expect("open");
+        configure(&conn).expect("wal mode");
+        conn.execute_batch(FIRST.1)
+            .expect("another program's table");
+        drop(conn);
+        let error = refuse_foreign_database(&dir)
+            .expect_err("foreign")
+            .to_string();
+        let files = std::fs::read_dir(&dir).expect("list").count();
+        std::fs::remove_dir_all(&dir).expect("remove");
+        assert!(error.contains("not an Akort database"), "{error}");
+        assert_eq!(files, 1, "no sidecar");
+    }
+
+    #[test]
+    fn a_wal_left_by_a_crash_is_read_but_not_folded_in() {
+        let dir = std::env::temp_dir().join(format!("akort-probe-wal-{}", uuid::Uuid::now_v7()));
+        let (live, crashed) = (dir.join("live"), dir.join("crashed"));
+        for dir in [&live, &crashed] {
+            std::fs::create_dir_all(dir).expect("dir");
+        }
+        let conn = Connection::open(live.join(DATABASE_FILE)).expect("open");
+        configure(&conn).expect("wal mode");
+        conn.execute_batch(FIRST.1).expect("only in the wal");
+        let names = [DATABASE_FILE.to_owned(), format!("{DATABASE_FILE}-wal")];
+        for name in &names {
+            std::fs::copy(live.join(name), crashed.join(name)).expect("copy");
+        }
+        let read = || {
+            names
+                .clone()
+                .map(|name| std::fs::read(crashed.join(name)).expect("read"))
+        };
+        let before = read();
+        let probed = refuse_foreign_database(&crashed)
+            .expect_err("foreign")
+            .to_string();
+        let raw =
+            Connection::open(crashed.join(DATABASE_FILE)).map(|mut conn| migrate_schema(&mut conn));
+        let after = read();
+        drop(conn);
+        std::fs::remove_dir_all(&dir).expect("remove");
+        assert!(probed.contains("not an Akort database"), "{probed}");
+        assert_eq!(raw.expect("open").expect_err("foreign").to_string(), probed);
+        assert!(before == after, "the database or its WAL changed");
     }
 
     #[test]

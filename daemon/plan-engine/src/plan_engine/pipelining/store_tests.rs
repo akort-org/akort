@@ -60,11 +60,8 @@ fn load_fails_closed_on_an_undecodable_row() {
             ),
         ),
     ] {
-        let conn = Connection::open_in_memory().expect("memory db");
-        conn.execute_batch(include_str!(
-            "../../../../kernel/migrations/0019_speculative_pipelining.sql"
-        ))
-        .expect("schema");
+        let mut conn = Connection::open_in_memory().expect("memory db");
+        crate::storage::migrate_schema(&mut conn).expect("schema");
         assert_eq!(load(&conn).expect("empty"), PipeliningState::default());
         conn.execute_batch("PRAGMA ignore_check_constraints = ON")
             .expect("allow corruption");

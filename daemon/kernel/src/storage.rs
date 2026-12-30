@@ -30,7 +30,7 @@ pub use grants::{
     read_lane_completion_witness, record_lane_completion_witness, revoke_thread_read_grant,
 };
 pub use meta::schema_version;
-pub use migrations::{LATEST_SCHEMA_VERSION, migrate_schema};
+pub use migrations::{LATEST_SCHEMA_VERSION, migrate_schema, refuse_foreign_database};
 pub use model_approval::{
     IMPLICIT_MODEL_POLICY_REVISION, ResolvedSpawn, consume_model_approval, validate_account_home,
     verify_model_approval_grant,

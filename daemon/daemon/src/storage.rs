@@ -13,6 +13,7 @@ pub use akort_daemon_kernel::storage::{
     list_pending_update_resume_agents, log_bounds, lookup_receipt, mark_update_agent_resumed,
     migrate_schema, preflight_state_dir, put_update_resume_entries, put_update_resume_list,
     read_events, read_lane_completion_witness, record_lane_completion_witness,
-    resumed_update_agents, revoke_thread_read_grant, schema_version, settle_update_resume_intent,
-    sha256_file_hex, update_resume_intent_key, validate_account_home, verify_model_approval_grant,
+    refuse_foreign_database, resumed_update_agents, revoke_thread_read_grant, schema_version,
+    settle_update_resume_intent, sha256_file_hex, update_resume_intent_key, validate_account_home,
+    verify_model_approval_grant,
 };
