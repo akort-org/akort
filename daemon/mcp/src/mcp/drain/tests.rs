@@ -8,7 +8,6 @@ use crate::bound::harness::test_support::{cmd_meta, temp_daemon};
 use crate::daemon::Actor;
 use crate::error::invalid;
 use crate::harness::set_mcp_server;
-use crate::outbox::McpServerDrainAction;
 
 fn mcp_server_enabled(daemon: &AkortDaemon, server_key: &str) -> bool {
     committed_mcp_server(daemon, server_key).is_some_and(|(enabled, _)| enabled)

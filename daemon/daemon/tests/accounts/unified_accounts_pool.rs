@@ -21,6 +21,7 @@ use akort_daemon::harness::pool::{
 use akort_daemon::harness::providers::account_port;
 #[cfg(target_os = "linux")]
 use akort_daemon::mcp::advisories::{CommandSample, UsageSample};
+use akort_daemon::mesh::clock::FakeBootClock;
 use akort_daemon::mesh::credentials::{CredentialConfig, CredentialError};
 use akort_daemon::mesh::refresh::{self, AccountLocks};
 use akort_daemon::mesh::{SecretVault, TokenGrant};
@@ -35,7 +36,7 @@ use akort_daemon::storage::migrate_schema;
 use akort_daemon::{AkortDaemon, DaemonConfig, v1};
 use akort_daemon_kernel::provider_catalog::HomeContract;
 use common::TestDir;
-use common::mesh::{FakeBootClock, FakeTokenEndpoint, MemoryVault};
+use common::mesh::{FakeTokenEndpoint, MemoryVault};
 use rusqlite::{Connection, params};
 
 const NOW: i64 = 1_800_000_000_000;

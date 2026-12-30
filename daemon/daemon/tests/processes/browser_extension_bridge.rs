@@ -2092,7 +2092,12 @@ mod unix {
         let (picker_id, picker_prompt) = rig.action_prompt(&rig.invoke_unbound(&agent, tool).await);
         assert_eq!(picker_prompt.category, "browser.no_tab_attached");
         assert_eq!(picker_prompt.title, "Choose a browser tab to attach");
-        assert_eq!(picker_prompt.actions.len(), 3, "{:?}", picker_prompt.actions);
+        assert_eq!(
+            picker_prompt.actions.len(),
+            3,
+            "{:?}",
+            picker_prompt.actions
+        );
         let tab_action = &picker_prompt.actions[0];
         assert!(
             tab_action.action_id.starts_with("tab-"),

@@ -9,7 +9,6 @@ use akort_daemon::mesh::{SecretVault, TokenEndpoint, TokenEndpointError, TokenGr
 use parking_lot::Mutex;
 use zeroize::Zeroizing;
 
-pub use akort_daemon::mesh::clock::FakeBootClock;
 
 /// In-memory vault with confirmed delete: `get` after `delete` is `None`.
 #[derive(Default)]

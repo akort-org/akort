@@ -1207,7 +1207,10 @@ fn popup_tab_action_label(origin: &str, profile_id: &str, tab_id: &str) -> Strin
         origin_text
     };
     let mut label = format!("Use {origin_text} ({profile} · tab {tab})");
-    truncate_utf8(&mut label, akort_proto::MAX_ACTION_PROMPT_ACTION_LABEL_BYTES);
+    truncate_utf8(
+        &mut label,
+        akort_proto::MAX_ACTION_PROMPT_ACTION_LABEL_BYTES,
+    );
     label
 }
 
