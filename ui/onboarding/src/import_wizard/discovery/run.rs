@@ -51,7 +51,7 @@ pub struct DiscoveryProgress {
     pub completed_steps: usize,
     pub total_steps: usize,
     pub sources: Vec<DiscoverySource>,
-    /// The saved imports, or the items of one, could not be read; they are a step, not one of `sources`.
+    /// The saved imports, or the items of one, could not be read or were refused; they are a step, not one of `sources`.
     pub saved_imports_failed: bool,
 }
 
