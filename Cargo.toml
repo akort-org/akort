@@ -182,9 +182,6 @@ gpui_platform = { version = "0.3.0", features = ["wayland", "x11"] }
 raw-window-handle = "0.6"
 png = "0.18.1"
 akort-design = { version = "1.2.0", default-features = false }
-resvg = { version = "=0.50.0", default-features = false }
-tiny-skia = { version = "=0.12.0", default-features = false, features = ["std", "simd"] }
-taffy = { version = "=0.16.1", default-features = false, features = ["std", "taffy_tree", "flexbox", "grid", "block_layout"] }
 
 # Line tables keep backtraces useful; full DWARF dominates link time and target size.
 [profile.dev]
@@ -206,7 +203,7 @@ opt-level = 1
 opt-level = 1
 
 # Keep opt-level=2 overrides mirrored in [profile.test] so dev/test share deps; named overrides do not inherit "*".
-# Limited to small pure-Rust crypto loops and SVG rasterization (design_engine::perf_*); avoid ubiquitous/heavy crates
+# Limited to small pure-Rust crypto loops and SVG rasterization; avoid ubiquitous/heavy crates
 # (serde_json, prost, image, font stack, regex) whose -O2 builds bloat cold and feature-reunified compiles.
 
 # Pure-Rust crypto / hashing hot loops
@@ -241,7 +238,7 @@ debug = 0
 opt-level = 2
 debug = 0
 
-# SVG / canvas rasterization (cuts exclusive-machine design_engine::perf_* stall ~7.6x)
+# SVG / canvas rasterization, used by akort-design
 [profile.dev.package.resvg]
 opt-level = 2
 debug = 0
@@ -305,7 +302,7 @@ debug = 0
 opt-level = 2
 debug = 0
 
-# SVG / canvas rasterization (cuts exclusive-machine design_engine::perf_* stall ~7.6x)
+# SVG / canvas rasterization, used by akort-design
 [profile.test.package.resvg]
 opt-level = 2
 debug = 0
