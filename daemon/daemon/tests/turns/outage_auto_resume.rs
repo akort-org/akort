@@ -1143,7 +1143,7 @@ async fn enqueue_send(
     command: &str,
     generation: u64,
 ) -> String {
-    let payload = AgentOutboxPayload::Send {
+    let mut payload = serde_json::to_value(AgentOutboxPayload::Send {
         agent_id: agent.to_owned(),
         thread_id: thread_id(0),
         turn_id: format!("turn-{command}"),
@@ -1155,10 +1155,12 @@ async fn enqueue_send(
         target_bytes: Vec::new(),
         result_ref_bytes: Vec::new(),
         revision: 0,
-    };
+    })
+    .unwrap();
     let intent_key = send_intent_key(agent, "", "", command);
     let (stored, agent) = (intent_key.clone(), agent.to_owned());
     store::write(daemon, move |tx| {
+        payload["origin"] = serde_json::to_value(store::turn_fence(tx, &agent)).unwrap();
         tx.enqueue(
             stored,
             OUTBOX_KIND_SEND,
@@ -1277,6 +1279,34 @@ async fn owner_recovery_settles_a_same_process_in_process_attempt() {
     );
     assert_eq!(rig.adapter.live_sessions(&rig.key), 0);
     assert_eq!(rig.cold_recovery_markers(), 1);
+}
+
+/// An Owner request names a hold by id, so a held session without one is refused instead of silently skipped.
+#[tokio::test]
+async fn owner_resume_refuses_a_held_session_without_a_hold_id() {
+    let rig = held_rig("oa-hold-without-id", RuntimeClass::InProcess).await;
+    rig.hold_session().await;
+    store::write(&rig.daemon, |tx| {
+        let meta = tx.internal().agents.get_mut(&agent_id(0)).expect("meta");
+        meta.session_holds.clear();
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let receipt = rig
+        .daemon
+        .submit(
+            &owner(),
+            v1::ResumeAgentRequest {
+                meta: meta(entity(&agent_id(0)), 0),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("resume");
+    assert_rejected(&receipt, v1::IssueCode::OwnershipUncertain);
+    assert_eq!(rig.session_state().await, HandleState::RecoveryHold);
+    assert_eq!(rig.owner_requests(), 0);
 }
 
 /// Review r1 #2: a Stop's cancel row stored as TEXT never decodes; the Owner's proven exit resolves it by its durable
@@ -2449,7 +2479,7 @@ async fn a_claim_refused_before_its_reservation_survives_a_restart_as_not_execut
 }
 
 /// Claims `intent_key` at generation 1 as the drain would; `marked` adds the pre-reservation marker a current claim
-/// carries, and its absence is a claim minted before that marker existed.
+/// carries; without it nothing proves the claim never ran.
 fn mint_claim(tx: &mut akort_daemon::storage::Tx, intent_key: &str, marked: bool) {
     let payload = match marked {
         true => "CAST(json_set(CAST(payload AS TEXT), '$.pre_reservation_claim', 1) AS BLOB)",
@@ -2482,15 +2512,19 @@ async fn reconcile_unrecorded(
 }
 
 /// Round-2 P1-2: a durable `Reserved` attempt may have reached the provider, so its Send is never replay-authorized,
-/// whether its claim predates the pre-reservation marker or carries it.
+/// whether or not its claim carries the pre-reservation marker.
 #[tokio::test]
 async fn a_send_with_a_durable_reserved_attempt_is_never_retried() {
     use akort_daemon::harness::pool::TurnRequest;
     use akort_daemon::mission::ReconcileOutcome;
 
     for marked in [false, true] {
-        let rig = held_rig(&format!("oa-legacy-send-{marked}"), RuntimeClass::InProcess).await;
-        let queued = rig.send("accepted before the upgraded daemon booted").await;
+        let rig = held_rig(
+            &format!("oa-reserved-send-{marked}"),
+            RuntimeClass::InProcess,
+        )
+        .await;
+        let queued = rig.send("accepted before the daemon rebooted").await;
         rig.open_attempt_on_session().await;
         let (key, intent_key) = (rig.key.clone(), queued.clone());
         let (launch, turn) = store::write(&rig.daemon, move |tx| {
@@ -2523,7 +2557,7 @@ async fn a_send_with_a_durable_reserved_attempt_is_never_retried() {
                 &TurnRequest {
                     attempt: turn,
                     thread_id: thread_id(0),
-                    text: "accepted before the upgraded daemon booted".into(),
+                    text: "accepted before the daemon rebooted".into(),
                     replay: None,
                 },
             )
@@ -2565,7 +2599,7 @@ async fn a_drained_send_claim_carries_its_pre_reservation_marker() {
 }
 
 /// Round-2 P1-2: only a claim minted with the pre-reservation marker and never reserved is proven unexecuted and
-/// retried; a legacy claim without the marker stays uncertain.
+/// retried; a claim without the marker stays uncertain.
 #[tokio::test]
 async fn only_a_marked_unreserved_claim_is_not_executed() {
     use akort_daemon::mission::ReconcileOutcome;
@@ -2600,7 +2634,7 @@ async fn only_a_marked_unreserved_claim_is_not_executed() {
             }
             false => assert!(
                 matches!(outcome, ReconcileOutcome::Uncertain(_)),
-                "a legacy claim proves nothing: {outcome:?}"
+                "an unmarked claim proves nothing: {outcome:?}"
             ),
         }
     }

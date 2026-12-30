@@ -2163,12 +2163,13 @@ async fn f219_f228_pool_runner_gate_blocks_until_approved_and_verifies_dispatche
         async move {
             daemon
                 .host(move |tx| {
+                    let payload = json!({ "origin": store::turn_fence(tx, "a1") });
                     tx.sql
                         .execute(
                             "INSERT INTO outbox (intent_key, kind, payload, state, claim_generation, created_cursor, target_kind, target_id)
-                             VALUES (?1, 'send_agent', x'7B7D', 'claimed', 1, 0, 'agents', 'a1')
+                             VALUES (?1, 'send_agent', ?2, 'claimed', 1, 0, 'agents', 'a1')
                              ON CONFLICT(intent_key) DO UPDATE SET state = 'claimed', claim_generation = claim_generation + 1",
-                            [&intent_key_for_tx],
+                            params![intent_key_for_tx, payload.to_string().into_bytes()],
                         )
                         .expect("outbox claim");
                     if let Some(meta) = tx.internal().agents.get_mut("a1") {
@@ -2199,7 +2200,10 @@ async fn f219_f228_pool_runner_gate_blocks_until_approved_and_verifies_dispatche
                     action: AgentDispatchAction::Send {
                         payload_text: "hello".into(),
                     },
-                    origin: None,
+                    origin: store::TurnFence {
+                        turn_gen: authorization.turn_gen,
+                        pin_gen: authorization.pin_gen,
+                    },
                     authorization: Some(authorization),
                 })
                 .await
@@ -2707,12 +2711,13 @@ impl GovRig {
         let key = intent_key.to_owned();
         self.daemon
             .host(move |tx| {
+                let payload = json!({ "origin": store::turn_fence(tx, "a1") });
                 tx.sql
                     .execute(
                         "INSERT INTO outbox (intent_key, kind, payload, state, claim_generation, created_cursor, target_kind, target_id)
-                         VALUES (?1, 'send_agent', x'7B7D', 'claimed', 1, 0, 'agents', 'a1')
+                         VALUES (?1, 'send_agent', ?2, 'claimed', 1, 0, 'agents', 'a1')
                          ON CONFLICT(intent_key) DO UPDATE SET state = 'claimed', claim_generation = claim_generation + 1",
-                        [&key],
+                        params![key, payload.to_string().into_bytes()],
                     )
                     .expect("outbox claim");
                 if let Some(meta) = tx.internal().agents.get_mut("a1") {
@@ -2753,7 +2758,10 @@ impl GovRig {
                 turn_generation: turn,
                 command_id: format!("cmd-{turn}"),
                 action,
-                origin: None,
+                origin: store::TurnFence {
+                    turn_gen: authorization.turn_gen,
+                    pin_gen: authorization.pin_gen,
+                },
                 authorization: Some(authorization),
             })
             .await
@@ -3534,12 +3542,13 @@ async fn f561_retired_local_v1_endpoint_refuses_delivery_for_existing_pin() {
         async move {
             daemon
                 .host(move |tx| {
+                    let payload = json!({ "origin": store::turn_fence(tx, "a1") });
                     tx.sql
                         .execute(
                             "INSERT INTO outbox (intent_key, kind, payload, state, claim_generation, created_cursor, target_kind, target_id)
-                             VALUES (?1, 'send_agent', x'7B7D', 'claimed', 1, 0, 'agents', 'a1')
+                             VALUES (?1, 'send_agent', ?2, 'claimed', 1, 0, 'agents', 'a1')
                              ON CONFLICT(intent_key) DO UPDATE SET state = 'claimed', claim_generation = claim_generation + 1",
-                            [&intent_key_for_tx],
+                            params![intent_key_for_tx, payload.to_string().into_bytes()],
                         )
                         .expect("outbox claim");
                     if let Some(meta) = tx.internal().agents.get_mut("a1") {
@@ -3573,7 +3582,10 @@ async fn f561_retired_local_v1_endpoint_refuses_delivery_for_existing_pin() {
                     action: AgentDispatchAction::Send {
                         payload_text: "hello".into(),
                     },
-                    origin: None,
+                    origin: store::TurnFence {
+                        turn_gen: authorization.turn_gen,
+                        pin_gen: authorization.pin_gen,
+                    },
                     authorization: Some(authorization),
                 })
                 .await

@@ -1519,21 +1519,25 @@ mod gated_dispatch {
         let agent_id = agent_id.to_owned();
         store::write(daemon, move |tx| {
             let command_id = format!("cmd-{agent_id}");
-            let payload = akort_daemon::mission::AgentOutboxPayload::Steer {
-                agent_id: agent_id.clone(),
-                thread_id: format!("thread-{agent_id}"),
-                turn_id: format!("turn-{agent_id}-1"),
-                turn_generation: 1,
-                method: v1::SteerMethod::SendNow as i32,
-                payload_text: "go".into(),
-                promoted_item_id: None,
-                command_id: command_id.clone(),
-                actor: String::new(),
-                device_id: String::new(),
-                target_bytes: Vec::new(),
-                result_ref_bytes: Vec::new(),
-                revision: 0,
-            };
+            let mut payload =
+                serde_json::to_value(akort_daemon::mission::AgentOutboxPayload::Steer {
+                    agent_id: agent_id.clone(),
+                    thread_id: format!("thread-{agent_id}"),
+                    turn_id: format!("turn-{agent_id}-1"),
+                    turn_generation: 1,
+                    method: v1::SteerMethod::SendNow as i32,
+                    payload_text: "go".into(),
+                    promoted_item_id: None,
+                    command_id: command_id.clone(),
+                    actor: String::new(),
+                    device_id: String::new(),
+                    target_bytes: Vec::new(),
+                    result_ref_bytes: Vec::new(),
+                    revision: 0,
+                })
+                .expect("payload");
+            payload["origin"] =
+                serde_json::to_value(store::turn_fence(tx, &agent_id)).expect("origin");
             tx.enqueue(
                 akort_daemon::mission::steer_intent_key(&agent_id, "", "", &command_id),
                 akort_daemon::mission::OUTBOX_KIND_STEER,
@@ -2214,30 +2218,31 @@ mod gated_dispatch {
     }
 
     #[tokio::test]
-    async fn legacy_intent_without_a_recorded_fence_is_unbound_and_still_dispatches() {
-        let rig = SeededRig::warm("d1-legacy-unbound").await;
+    async fn an_intent_without_a_turn_fence_is_held_and_never_dispatched() {
+        let rig = SeededRig::warm("d1-no-turn-fence").await;
         enqueue_steer(&rig.daemon, ids::AGENT_COORDINATOR).await;
-        let restarted = rig
-            .daemon
-            .submit(
-                &owner(),
-                v1::RestartAgentRequest {
-                    meta: meta(entity(ids::AGENT_COORDINATOR), 0),
-                    context_policy: Some(v1::ContextPolicy::Keep as i32),
-                },
-            )
-            .await
-            .expect("restart moves the turn");
-        assert_accepted(&restarted);
+        let command_id = format!("cmd-{}", ids::AGENT_COORDINATOR);
+        let intent_key =
+            akort_daemon::mission::steer_intent_key(ids::AGENT_COORDINATOR, "", "", &command_id);
+        let unfenced = intent_key.clone();
+        store::write(&rig.daemon, move |tx| {
+            tx.sql.execute(
+                "UPDATE outbox SET payload = CAST(json_remove(CAST(payload AS TEXT), '$.origin') AS BLOB)
+                 WHERE intent_key = ?1",
+                [&unfenced],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("drop the fence");
         let runner = CountingRunner::default();
         let report = rig.drain_with(&runner).await;
-        let actions: Vec<_> = runner.seen().into_iter().map(|d| d.action).collect();
-        assert_eq!(report.failed, 0, "{report:?}");
+        assert_eq!(report.claimed, 0, "{report:?}");
+        assert!(runner.seen().is_empty());
         assert!(
-            actions
-                .iter()
-                .any(|a| matches!(a, akort_daemon::mission::AgentDispatchAction::Steer { .. })),
-            "the pre-upgrade Steer is not settled stale: {actions:?}"
+            rig.daemon
+                .uncertain_outbox_intents()
+                .contains_key(&intent_key)
         );
     }
 
@@ -3542,21 +3547,25 @@ mod dispatch_runner {
         let agent_id = agent_id.to_owned();
         store::write(daemon, move |tx| {
             let command_id = format!("cmd-{agent_id}");
-            let payload = akort_daemon::mission::AgentOutboxPayload::Steer {
-                agent_id: agent_id.clone(),
-                thread_id: format!("thread-{agent_id}"),
-                turn_id: format!("turn-{agent_id}-1"),
-                turn_generation: 1,
-                method: v1::SteerMethod::SendNow as i32,
-                payload_text: "go".into(),
-                promoted_item_id: None,
-                command_id: command_id.clone(),
-                actor: String::new(),
-                device_id: String::new(),
-                target_bytes: Vec::new(),
-                result_ref_bytes: Vec::new(),
-                revision: 0,
-            };
+            let mut payload =
+                serde_json::to_value(akort_daemon::mission::AgentOutboxPayload::Steer {
+                    agent_id: agent_id.clone(),
+                    thread_id: format!("thread-{agent_id}"),
+                    turn_id: format!("turn-{agent_id}-1"),
+                    turn_generation: 1,
+                    method: v1::SteerMethod::SendNow as i32,
+                    payload_text: "go".into(),
+                    promoted_item_id: None,
+                    command_id: command_id.clone(),
+                    actor: String::new(),
+                    device_id: String::new(),
+                    target_bytes: Vec::new(),
+                    result_ref_bytes: Vec::new(),
+                    revision: 0,
+                })
+                .expect("payload");
+            payload["origin"] =
+                serde_json::to_value(store::turn_fence(tx, &agent_id)).expect("origin");
             tx.enqueue(
                 akort_daemon::mission::steer_intent_key(&agent_id, "", "", &command_id),
                 akort_daemon::mission::OUTBOX_KIND_STEER,

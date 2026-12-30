@@ -524,11 +524,10 @@ impl RestartRow {
     }
 
     fn matches_origin(&self, expected: TurnFence) -> bool {
-        self.envelopes.origin.is_some_and(|recorded| {
-            recorded == expected
-                || (recorded.pin_gen == expected.pin_gen
-                    && self.safe_restart_gen == Some(expected.turn_gen))
-        })
+        let recorded = self.envelopes.origin;
+        recorded == expected
+            || (recorded.pin_gen == expected.pin_gen
+                && self.safe_restart_gen == Some(expected.turn_gen))
     }
 }
 
@@ -2538,7 +2537,7 @@ pub fn reserve_relaunch(
     let Some(row) = restart_row(tx, &claim.intent_key)?.filter(|row| {
         row.state == "claimed"
             && row.claim_generation == claim.claim_generation
-            && (row.envelopes.origin.is_none() || row.matches_origin(origin))
+            && row.matches_origin(origin)
             && row.progress().phase == RestartPhase::Retired
     }) else {
         return Err(StoreError::Blocked(DispatchBlock::FenceMoved));

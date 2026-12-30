@@ -1817,7 +1817,7 @@ mod stop_and_steer {
                 (intent_key.clone(), text.to_owned(), command_id.to_owned());
             store::write(&self.daemon, move |tx| {
                 let turn_generation = tx.internal_ref().agents[AGENT].turn_generation + 1;
-                let payload = AgentOutboxPayload::Send {
+                let mut payload = serde_json::to_value(AgentOutboxPayload::Send {
                     agent_id: AGENT.into(),
                     thread_id: THREAD.into(),
                     turn_id: format!("turn-mc-{turn_generation}"),
@@ -1829,7 +1829,9 @@ mod stop_and_steer {
                     target_bytes: Vec::new(),
                     result_ref_bytes: Vec::new(),
                     revision: 0,
-                };
+                })
+                .unwrap();
+                payload["origin"] = serde_json::to_value(store::turn_fence(tx, AGENT)).unwrap();
                 tx.enqueue(
                     key,
                     OUTBOX_KIND_SEND,
@@ -2784,8 +2786,8 @@ mod stop_and_steer {
     /// Round-3 P1-3: an uncertain claim is held for the Owner across drains, then the Owner's resume closes it.
     #[tokio::test]
     async fn an_uncertain_claim_stays_held_across_drains_until_the_owner_closes_it() {
-        let rig = rig("mc-r3-legacy-claim", "local-v1", RuntimeClass::InProcess).await;
-        let intent = rig.send("legacy", "keep for Owner review").await;
+        let rig = rig("mc-r3-uncertain-claim", "local-v1", RuntimeClass::InProcess).await;
+        let intent = rig.send("uncertain", "keep for Owner review").await;
         let target = intent.clone();
         store::write(&rig.daemon, move |tx| {
             tx.sql.execute(

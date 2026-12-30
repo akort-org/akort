@@ -863,8 +863,8 @@ async fn fresh_watermark_survives_reserve_and_retry() {
 }
 
 #[tokio::test]
-async fn legacy_hibernation_packet_still_replays() {
-    let t = replayed("hooks-replay-legacy-hibernation", 10).await;
+async fn session_gen_named_hibernation_packet_replays() {
+    let t = replayed("hooks-replay-session-gen-hibernation", 10).await;
     let old_session_gen = t.pin_generation + 1;
     let id = format!("{}{old_session_gen}", t.prefix("acct"));
     t.packet(

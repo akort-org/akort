@@ -2454,7 +2454,7 @@ mod tests {
                     .agents
                     .get("a1")
                     .map_or(1, |meta| meta.turn_generation + 1);
-                let payload = AgentOutboxPayload::Send {
+                let mut payload = serde_json::to_value(AgentOutboxPayload::Send {
                     agent_id: "a1".into(),
                     thread_id: "thread-a1".into(),
                     turn_id: format!("turn-a1-{turn_generation}"),
@@ -2466,7 +2466,9 @@ mod tests {
                     target_bytes: Vec::new(),
                     result_ref_bytes: Vec::new(),
                     revision: 0,
-                };
+                })
+                .unwrap();
+                payload["origin"] = serde_json::to_value(store::turn_fence(tx, "a1")).unwrap();
                 tx.enqueue(
                     key,
                     OUTBOX_KIND_SEND,
@@ -2497,13 +2499,18 @@ mod tests {
             })
             .await
             .unwrap();
+            let origin = TurnFence {
+                turn_gen: authorization.turn_gen,
+                pin_gen: authorization.pin_gen,
+            };
+            let payload = serde_json::json!({ "pre_reservation_claim": 1, "origin": origin });
             self.daemon
-                .host(|tx| {
+                .host(move |tx| {
                     tx.sql
                         .execute(
                             "INSERT OR IGNORE INTO outbox (intent_key, kind, payload, state, claim_generation, created_cursor, target_kind, target_id)
-                             VALUES ('intent-1', ?1, CAST('{\"pre_reservation_claim\":1}' AS BLOB), 'claimed', 1, 0, 'agents', 'a1')",
-                            [crate::mission::OUTBOX_KIND_SEND],
+                             VALUES ('intent-1', ?1, ?2, 'claimed', 1, 0, 'agents', 'a1')",
+                            rusqlite::params![crate::mission::OUTBOX_KIND_SEND, payload.to_string().into_bytes()],
                         )
                         .unwrap();
                     Ok(())
@@ -2520,7 +2527,7 @@ mod tests {
                 turn_generation: 1,
                 command_id: "cmd-1".into(),
                 action,
-                origin: None,
+                origin,
                 authorization: Some(authorization),
             }
         }

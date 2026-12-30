@@ -580,7 +580,7 @@ async fn claim_reserved(rig: &OutageRig, agent: &str, claim_generation: i64) {
             tx.sql
                 .execute(
                     "INSERT INTO outbox (intent_key, kind, payload, state, claim_generation, created_cursor, target_kind, target_id)
-                         VALUES (?1, ?2, x'7B7D', 'claimed', ?3, 0, 'agents', ?4)",
+                         VALUES (?1, ?2, CAST(json_object('origin', json_object('turn_gen', 1, 'pin_gen', 1)) AS BLOB), 'claimed', ?3, 0, 'agents', ?4)",
                     params![
                         attempt_of(&agent).intent_key,
                         crate::mission::OUTBOX_KIND_SEND,

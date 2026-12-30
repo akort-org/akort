@@ -112,7 +112,7 @@ fn plan(tx: &mut Tx, agent_id: &str, claim: &OutboxClaim) -> Result<Step, StoreE
         None => {}
     }
     let turn = store::turn_fence(tx, agent_id);
-    if envelopes.origin.is_some_and(|origin| origin != turn) {
+    if envelopes.origin != turn {
         return Ok(Step::NotExecuted("restart origin fence moved".into()));
     }
     if let Err(refusal) = probe_in_tx(tx, agent_id, DispatchKind::FreshLaunch)? {

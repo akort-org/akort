@@ -242,7 +242,7 @@ impl Rig {
     /// A pending Send outbox intent for turn 1, as `SendRequest` writes one.
     async fn enqueue_send(&self, text: &str) {
         self.transcript(1).await;
-        let payload = AgentOutboxPayload::Send {
+        let mut payload = serde_json::to_value(AgentOutboxPayload::Send {
             agent_id: "a1".into(),
             thread_id: "thread-a1".into(),
             turn_id: "turn-a1-1".into(),
@@ -254,8 +254,10 @@ impl Rig {
             target_bytes: Vec::new(),
             result_ref_bytes: Vec::new(),
             revision: 0,
-        };
+        })
+        .expect("payload");
         store::write(&self.daemon, move |tx| {
+            payload["origin"] = serde_json::to_value(store::turn_fence(tx, "a1")).expect("origin");
             tx.enqueue(
                 send_intent_key("a1", "", "", "cmd-1"),
                 OUTBOX_KIND_SEND,
@@ -348,13 +350,14 @@ impl Rig {
         let claim_generation = self
             .daemon
             .host(move |tx| {
+                let payload = serde_json::json!({ "origin": store::turn_fence(tx, "a1") });
                 tx.sql
                     .execute(
                         "INSERT INTO outbox (intent_key, kind, payload, state, claim_generation, created_cursor, target_kind, target_id)
-                         VALUES (?1, 'send_agent', x'7B7D', 'claimed', 1, 0, 'agents', 'a1')
+                         VALUES (?1, 'send_agent', ?2, 'claimed', 1, 0, 'agents', 'a1')
                          ON CONFLICT(intent_key) DO UPDATE SET state = 'claimed', claim_generation = claim_generation + 1
                          WHERE state = 'pending'",
-                        [&intent_key],
+                        rusqlite::params![intent_key, payload.to_string().into_bytes()],
                     )
                     .unwrap();
                 let generation: i64 = tx
@@ -385,7 +388,10 @@ impl Rig {
                 action: AgentDispatchAction::Send {
                     payload_text: text.into(),
                 },
-                origin: None,
+                origin: store::TurnFence {
+                    turn_gen: authorization.turn_gen,
+                    pin_gen: authorization.pin_gen,
+                },
                 authorization: Some(authorization),
             })
             .await

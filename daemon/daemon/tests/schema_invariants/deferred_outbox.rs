@@ -568,7 +568,7 @@ async fn deferred_outbox_and_route_switch_settlement_are_device_scoped() {
     );
 
     let deviceless_key = format!("restart:{agent_a}:deviceless");
-    let deviceless_payload = serde_json::to_vec(&AgentOutboxPayload::RestartAgent {
+    let mut deviceless_payload = serde_json::to_value(AgentOutboxPayload::RestartAgent {
         agent_id: agent_a.clone(),
         thread_id: daemon.read(|s| s.get::<v1::Agent>(&agent_a).expect("a").thread_id.clone()),
         turn_id: "turn-deviceless".into(),
@@ -582,6 +582,8 @@ async fn deferred_outbox_and_route_switch_settlement_are_device_scoped() {
         revision: 99,
     })
     .expect("serialize a payload without a device");
+    deviceless_payload["origin"] = serde_json::json!({ "turn_gen": 1, "pin_gen": 1 });
+    let deviceless_payload = deviceless_payload.to_string().into_bytes();
     let deviceless_key_sql = deviceless_key.clone();
     daemon
         .host(move |tx| {

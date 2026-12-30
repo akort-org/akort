@@ -268,8 +268,10 @@ async fn queue_user_send(daemon: &AkortDaemon, agent: &str, text: &'static str) 
         .host(move |tx| {
             let thread_id = tx.get::<v1::Agent>(&agent).expect("agent").thread_id.clone();
             let generation = tx.internal_ref().agents[&agent].turn_generation + 1;
+            let origin = akort_daemon::harness::session_store::turn_fence(tx, &agent);
             let payload = serde_json::json!({
                 "kind": "send",
+                "origin": origin,
                 "agent_id": agent,
                 "thread_id": thread_id,
                 "turn_id": format!("turn-{agent}-user"),
