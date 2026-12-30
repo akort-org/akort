@@ -2,7 +2,10 @@
 
 use gpui::{Edges, WindowId};
 
-use super::phase::{conversation_phase, render_phase_placeholder, render_updating_marker};
+use super::phase::{
+    ConversationPhase, conversation_phase, render_outdated_marker, render_phase_placeholder,
+    render_updating_marker,
+};
 use super::timeline::UnrecordedSwitch;
 use super::transcript_row::{ThreadScope, render_transcript_row};
 use super::*;
@@ -185,23 +188,6 @@ pub(super) fn render_live_conversation(
     filter: JumpFilter,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
-    let transcript = &scope.session.snapshot.transcript;
-    let is_updating = transcript
-        .thread(scope.thread_id)
-        .is_some_and(|window| window.is_stale() && !window.is_empty());
-    div()
-        .relative()
-        .size_full()
-        .child(render_conversation(scope, filter, cx))
-        .children(is_updating.then(|| render_updating_marker(scope.bump)))
-        .into_any_element()
-}
-
-fn render_conversation(
-    scope: ThreadScope<'_>,
-    filter: JumpFilter,
-    cx: &mut Context<DesktopSession>,
-) -> AnyElement {
     let ThreadScope {
         session,
         root_id,
@@ -226,10 +212,38 @@ fn render_conversation(
     );
     let has_rows = !model.window.is_empty() || shows_outgoing || model.shows_older();
     let phase = conversation_phase(session, thread_id, has_rows);
-    if let Some(placeholder) = render_phase_placeholder(phase) {
+    if let Some(placeholder) = render_phase_placeholder(&phase, cx) {
         return placeholder;
     }
+    let marker = match &phase {
+        ConversationPhase::Outdated(reason) => Some(render_outdated_marker(reason, bump, cx)),
+        _ => snapshot
+            .transcript
+            .thread(thread_id)
+            .is_some_and(|window| window.is_stale() && !window.is_empty())
+            .then(|| render_updating_marker(bump)),
+    };
+    div()
+        .relative()
+        .size_full()
+        .child(render_rows(scope, filter, &model, switch, cx))
+        .children(marker)
+        .into_any_element()
+}
 
+fn render_rows(
+    scope: ThreadScope<'_>,
+    filter: JumpFilter,
+    model: &ChatModel,
+    switch: Option<Arc<UnrecordedSwitch>>,
+    cx: &mut Context<DesktopSession>,
+) -> AnyElement {
+    let ThreadScope {
+        session,
+        root_id,
+        thread_id,
+        bump,
+    } = scope;
     let view = registry::open(
         Surface::Coordinator,
         session.main_window_id,
@@ -237,7 +251,7 @@ fn render_conversation(
         row_gap,
         cx,
     );
-    let tail = view.update(cx, |view, _| view.sync(&model));
+    let tail = view.update(cx, |view, _| view.sync(model));
     let mut has_jumped = false;
     if filter == JumpFilter::Errors {
         view.update(cx, ChatView::cancel_search);
