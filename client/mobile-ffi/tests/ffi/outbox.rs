@@ -17,6 +17,8 @@ use akort_mobile_ffi::{
 };
 use uuid::Uuid;
 
+use super::support::QueueMessage;
+
 const TIMEOUT: Duration = Duration::from_secs(5);
 
 struct TempDir(PathBuf);
@@ -115,28 +117,22 @@ fn offline_queue_persists_across_session_recreation_with_single_idempotent_deliv
         .unwrap();
     load_agents(&session2);
 
-    assert_eq!(
-        session2.storage().offline_pending_count(session2.scope()),
-        1
-    );
-    let snap2 = session2.snapshot();
-    assert_eq!(snap2.outbox.len(), 1);
-    assert_eq!(
-        snap2.outbox[0].client_request_id,
-        pending_receipt.client_request_id
-    );
-
-    let flushed = session2.flush_outbox().unwrap();
-    assert_eq!(flushed.len(), 1);
-    assert_eq!(
-        flushed[0].client_request_id,
-        pending_receipt.client_request_id
-    );
-    assert_eq!(flushed[0].phase, MobileReceiptPhase::Completed);
+    // The first Live delivers what the last run left behind.
+    session2
+        .wait_until(|s| s.outbox.is_empty(), TIMEOUT)
+        .unwrap();
     assert_eq!(
         session2.storage().offline_pending_count(session2.scope()),
         0
     );
+    let receipt = rt
+        .block_on(
+            session2
+                .store()
+                .find_receipt(&pending_receipt.client_request_id),
+        )
+        .unwrap();
+    assert!(receipt.is_some());
     assert_eq!(controls.dispatch_count("send"), 1);
 
     // Flushing again produces zero duplicate receipts or dispatches.
@@ -314,8 +310,7 @@ fn concurrent_outbox_and_storage_commits_preserve_every_entry_and_cursor() {
                         method: "send".to_owned(),
                         payload: vec![t as u8, i as u8],
                     }],
-                    remove_intents: Vec::new(),
-                    setup_skipped: None,
+                    ..LocalBatch::new(scope.clone())
                 };
                 rt.block_on(storage.commit(batch)).unwrap();
             }

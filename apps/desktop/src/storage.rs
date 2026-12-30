@@ -20,7 +20,9 @@ pub const DEVICE_STORAGE_FILE: &str = "desktop-device.json";
 pub const BRIDGE_TOKEN_FILE: &str = "bridge.token";
 pub const BRIDGE_TOKEN_PREFIX: &str = "akort-bridge:";
 
-const STORAGE_SCHEMA_VERSION: u32 = 1;
+const STORAGE_SCHEMA_VERSION: u32 = 2;
+/// Settled request ids whose first use is remembered, as on mobile; the oldest go first.
+const MAX_SETTLED_IDENTITIES: usize = 1024;
 const MAX_STORAGE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_BRIDGE_TOKEN_BYTES: u64 = 4096;
 
@@ -281,11 +283,18 @@ fn apply_batch(scopes: &mut PersistedScopes, batch: LocalBatch) -> bool {
             changed = true;
         }
     }
+    for (id, identity) in batch.put_identities {
+        changed |= entry.identities.get(&id) != Some(&identity);
+        entry.identities.insert(id, identity);
+    }
     for id in batch.remove_intents {
-        if entry.intents.remove(&id).is_some() {
-            changed = true;
+        changed |= entry.intents.remove(&id).is_some();
+        // Without a receipt the host never took it, so the id is free again.
+        if !batch.settled.iter().any(|r| r.client_request_id == id) {
+            changed |= entry.identities.remove(&id).is_some();
         }
     }
+    changed |= drop_oldest_identities(entry);
     if let Some(skipped) = batch.setup_skipped {
         changed |= entry.setup_skipped != skipped;
         entry.setup_skipped = skipped;
@@ -294,6 +303,20 @@ fn apply_batch(scopes: &mut PersistedScopes, batch: LocalBatch) -> bool {
         scopes.remove(&scope);
     }
     changed
+}
+
+fn drop_oldest_identities(state: &mut LocalState) -> bool {
+    let intents = &state.intents;
+    let ids = state.identities.keys();
+    let settled: Vec<String> = ids
+        .filter(|id| !intents.contains_key(*id))
+        .cloned()
+        .collect();
+    let excess = settled.len().saturating_sub(MAX_SETTLED_IDENTITIES);
+    for id in &settled[..excess] {
+        state.identities.remove(id);
+    }
+    excess > 0
 }
 
 fn encode_scopes(scopes: &PersistedScopes) -> Vec<u8> {
@@ -334,6 +357,17 @@ fn encode_scopes(scopes: &PersistedScopes) -> Vec<u8> {
             out.push_str(&escape_string(&intent.method));
             out.push_str(",\"payload_hex\":");
             out.push_str(&escape_string(&encode_hex(&intent.payload)));
+            out.push('}');
+        }
+        out.push_str("],\"identities\":[");
+        for (identity_idx, (client_request_id, identity)) in state.identities.iter().enumerate() {
+            if identity_idx > 0 {
+                out.push(',');
+            }
+            out.push_str("{\"client_request_id\":");
+            out.push_str(&escape_string(client_request_id));
+            out.push_str(",\"identity\":");
+            out.push_str(&escape_string(identity));
             out.push('}');
         }
         out.push(']');
@@ -404,6 +438,18 @@ fn decode_scopes(raw: &[u8]) -> Result<PersistedScopes, String> {
                 .is_some()
             {
                 return Err(format!("duplicate intent `{client_request_id}`"));
+            }
+        }
+        for identity_val in take_array(&mut obj, "identities")? {
+            let mut i = take_object(identity_val, "identity entry")?;
+            let client_request_id = take_nonempty_string(&mut i, "client_request_id")?;
+            let identity = take_string(&mut i, "identity")?;
+            if state
+                .identities
+                .insert(client_request_id.clone(), identity)
+                .is_some()
+            {
+                return Err(format!("duplicate identity `{client_request_id}`"));
             }
         }
         if scopes.insert(scope, state).is_some() {
@@ -593,6 +639,59 @@ mod tests {
     }
 
     #[test]
+    fn identities_are_written_with_their_intent_and_outlive_only_a_settled_one() {
+        let dir = TempDir::new("storage-identities");
+        let s = scope("env-local", "desktop-1");
+        let reload = || {
+            let reopened = FileDeviceStorage::in_state_dir(dir.path()).unwrap();
+            block_on(reopened.load(s.clone())).unwrap()
+        };
+        let commit = |batch: LocalBatch| {
+            let storage = FileDeviceStorage::in_state_dir(dir.path()).unwrap();
+            block_on(storage.commit(batch)).unwrap();
+        };
+        let mut put = LocalBatch::new(s.clone());
+        for id in ["req-settled", "req-dropped"] {
+            put.put_intents.push(PendingIntent {
+                client_request_id: id.to_owned(),
+                method: "send".to_owned(),
+                payload: vec![1],
+            });
+            put.put_identities
+                .push((id.to_owned(), format!("first \"use\" of {id}")));
+        }
+        commit(put);
+        let loaded = reload();
+        assert_eq!(loaded.intents.len(), 2);
+        assert_eq!(
+            loaded.identities["req-settled"],
+            "first \"use\" of req-settled"
+        );
+        assert_eq!(loaded.identities.len(), 2);
+
+        let mut remove = LocalBatch::new(s.clone());
+        remove.remove_intents = vec!["req-settled".to_owned(), "req-dropped".to_owned()];
+        remove.settled.push(v1::Receipt {
+            client_request_id: "req-settled".to_owned(),
+            ..Default::default()
+        });
+        commit(remove);
+        let loaded = reload();
+        assert!(loaded.intents.is_empty());
+        let kept: Vec<&String> = loaded.identities.keys().collect();
+        assert_eq!(kept, ["req-settled"]);
+
+        let mut many = LocalBatch::new(s.clone());
+        many.put_identities = (0..MAX_SETTLED_IDENTITIES)
+            .map(|i| (format!("s-{i:05}"), "use".to_owned()))
+            .collect();
+        commit(many);
+        let loaded = reload();
+        assert_eq!(loaded.identities.len(), MAX_SETTLED_IDENTITIES);
+        assert!(!loaded.identities.contains_key("req-settled"));
+    }
+
+    #[test]
     fn a_scope_that_only_holds_a_skipped_setup_survives_reopen_until_it_is_cleared() {
         let dir = TempDir::new("storage-setup-skipped");
         let open = || {
@@ -622,7 +721,7 @@ mod tests {
     #[test]
     fn a_file_without_the_setup_field_loads_and_keeps_its_rows() {
         let dir = TempDir::new("storage-before-setup");
-        let old = br#"{"schema_version":1,"scopes":[{"environment_id":"e","principal_id":"owner","device_id":"d","cursors":[{"interest_id":"env","stream_epoch":"ep","cursor":7}],"intents":[]}]}"#;
+        let old = br#"{"schema_version":2,"scopes":[{"environment_id":"e","principal_id":"owner","device_id":"d","cursors":[{"interest_id":"env","stream_epoch":"ep","cursor":7}],"intents":[],"identities":[]}]}"#;
         std::fs::write(dir.path().join(DEVICE_STORAGE_FILE), old).unwrap();
         let storage = FileDeviceStorage::in_state_dir(dir.path()).unwrap();
         let loaded = block_on(storage.load(scope("e", "d"))).unwrap();
@@ -674,13 +773,14 @@ mod tests {
     #[test]
     fn corrupt_or_truncated_json_fails_closed_without_overwriting() {
         let cases: &[(&str, &[u8])] = &[
-            ("truncated", b"{\"schema_version\":1,\"scopes\":["),
+            ("truncated", b"{\"schema_version\":2,\"scopes\":["),
             ("bad_version", b"{\"schema_version\":99,\"scopes\":[]}"),
-            ("bad_hex", b"{\"schema_version\":1,\"scopes\":[{\"environment_id\":\"e\",\"principal_id\":\"p\",\"device_id\":\"d\",\"cursors\":[],\"intents\":[{\"client_request_id\":\"r\",\"method\":\"queue\",\"payload_hex\":\"zz\"}]}]}"),
-            ("odd_hex", b"{\"schema_version\":1,\"scopes\":[{\"environment_id\":\"e\",\"principal_id\":\"p\",\"device_id\":\"d\",\"cursors\":[],\"intents\":[{\"client_request_id\":\"r\",\"method\":\"queue\",\"payload_hex\":\"abc\"}]}]}"),
-            ("bad_setup_skipped", b"{\"schema_version\":1,\"scopes\":[{\"environment_id\":\"e\",\"principal_id\":\"p\",\"device_id\":\"d\",\"cursors\":[],\"intents\":[],\"setup_skipped\":1}]}"),
+            ("bad_hex", b"{\"schema_version\":2,\"scopes\":[{\"environment_id\":\"e\",\"principal_id\":\"p\",\"device_id\":\"d\",\"cursors\":[],\"intents\":[{\"client_request_id\":\"r\",\"method\":\"queue\",\"payload_hex\":\"zz\"}],\"identities\":[]}]}"),
+            ("odd_hex", b"{\"schema_version\":2,\"scopes\":[{\"environment_id\":\"e\",\"principal_id\":\"p\",\"device_id\":\"d\",\"cursors\":[],\"intents\":[{\"client_request_id\":\"r\",\"method\":\"queue\",\"payload_hex\":\"abc\"}],\"identities\":[]}]}"),
+            ("bad_setup_skipped", b"{\"schema_version\":2,\"scopes\":[{\"environment_id\":\"e\",\"principal_id\":\"p\",\"device_id\":\"d\",\"cursors\":[],\"intents\":[],\"identities\":[],\"setup_skipped\":1}]}"),
+            ("missing_identities", b"{\"schema_version\":2,\"scopes\":[{\"environment_id\":\"e\",\"principal_id\":\"p\",\"device_id\":\"d\",\"cursors\":[],\"intents\":[]}]}"),
             ("non_utf8", &[0xff, 0xfe, 0x00]),
-            ("duplicate_scope", b"{\"schema_version\":1,\"scopes\":[{\"environment_id\":\"e\",\"principal_id\":\"p\",\"device_id\":\"d\",\"cursors\":[],\"intents\":[]},{\"environment_id\":\"e\",\"principal_id\":\"p\",\"device_id\":\"d\",\"cursors\":[],\"intents\":[]}]}"),
+            ("duplicate_scope", b"{\"schema_version\":2,\"scopes\":[{\"environment_id\":\"e\",\"principal_id\":\"p\",\"device_id\":\"d\",\"cursors\":[],\"intents\":[],\"identities\":[]},{\"environment_id\":\"e\",\"principal_id\":\"p\",\"device_id\":\"d\",\"cursors\":[],\"intents\":[],\"identities\":[]}]}"),
         ];
         for (name, bytes) in cases {
             let dir = TempDir::new(&format!("storage-corrupt-{name}"));
@@ -718,7 +818,7 @@ mod tests {
 
         let dir = TempDir::new("storage-symlink");
         let real_file = dir.path().join("outside.json");
-        std::fs::write(&real_file, b"{\"schema_version\":1,\"scopes\":[]}").unwrap();
+        std::fs::write(&real_file, b"{\"schema_version\":2,\"scopes\":[]}").unwrap();
         let linked_target = dir.path().join(DEVICE_STORAGE_FILE);
         symlink(&real_file, &linked_target).unwrap();
         assert!(FileDeviceStorage::in_state_dir(dir.path()).is_err());

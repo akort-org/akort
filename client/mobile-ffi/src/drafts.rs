@@ -7,7 +7,9 @@ use akort_client::{AkortStore, DeviceScope, PendingPhase};
 use uuid::Uuid;
 
 use crate::outbox::{MobileDeviceStorage, OutboxClaim, StoredOutboxEntry};
-use crate::records::{MobileError, MobileReceipt, MobileReceiptPhase, project_receipt};
+use crate::records::{
+    MobileError, MobileOutboxEntry, MobileReceipt, MobileReceiptPhase, project_receipt,
+};
 use crate::session::MobileSession;
 
 /// A request id for one message; the apps make it at the tap and keep it until the message settles.
@@ -136,28 +138,18 @@ impl MobileSession {
         Ok(project_receipt(&receipt))
     }
 
-    /// Queues a message fenced on the mission's current owner; after any receipt the outbox or the host has it, an error means that neither does.
-    pub fn queue_message_fenced(
+    /// Stores a message in the outbox, fenced on the mission's current owner; a call that fails stored nothing. The apps make these calls one at a time, in the order of the taps.
+    pub fn queue_draft(
         &self,
         environment_id: String,
         thread_id: String,
         text: String,
         client_request_id: String,
-    ) -> Result<MobileReceipt, MobileError> {
+    ) -> Result<(), MobileError> {
         self.ensure_open()?;
         self.ensure_host(&environment_id)?;
         require_request_id(&client_request_id)?;
-        let owner_epoch = self
-            .store
-            .snapshot()
-            .thread_mission(&thread_id)
-            .map(|mission| mission.owner_epoch)
-            .filter(|epoch| *epoch != 0)
-            .ok_or_else(|| MobileError::NotFound {
-                message: format!(
-                    "the mission of thread {thread_id} is not loaded, so the message was not queued"
-                ),
-            })?;
+        let owner_epoch = self.owner_epoch(&thread_id)?;
         self.storage.enqueue_draft(
             &self.scope,
             &client_request_id,
@@ -167,15 +159,25 @@ impl MobileSession {
             owner_epoch,
         )?;
         self.notify_local_change();
-        if self.is_offline() {
-            return Ok(receipt_of(
-                client_request_id,
-                MobileReceiptPhase::PendingOffline,
-            ));
+        Ok(())
+    }
+
+    /// Sends the drafts of this one's thread up to now, in order, and says what became of this one; an error never means that a stored text is gone.
+    pub fn deliver_draft(
+        &self,
+        environment_id: String,
+        client_request_id: String,
+    ) -> Result<MobileReceipt, MobileError> {
+        self.ensure_open()?;
+        if environment_id != self.scope.environment_id {
+            return Err(MobileError::Conflict {
+                message: format!(
+                    "the message waits in the outbox of host `{environment_id}`, because `{}` is connected",
+                    self.scope.environment_id
+                ),
+            });
         }
-        let receipt = self
-            .runtime
-            .block_on(self.deliver(&thread_id, &client_request_id));
+        let receipt = self.runtime.block_on(self.deliver(&client_request_id));
         self.notify_local_change();
         receipt
     }
@@ -204,29 +206,59 @@ impl MobileSession {
         })
     }
 
-    /// Sends the thread's drafts up to now and says what became of this one.
-    async fn deliver(&self, thread_id: &str, id: &str) -> Result<MobileReceipt, MobileError> {
+    /// The owner a draft is fenced on: the one the host shows, else the one it showed last.
+    fn owner_epoch(&self, thread_id: &str) -> Result<u64, MobileError> {
+        let snapshot = self.store.snapshot();
+        let shown = snapshot.thread_mission(thread_id).map(|m| m.owner_epoch);
+        if let Some(epoch) = shown.filter(|epoch| *epoch != 0) {
+            return Ok(epoch);
+        }
+        let Some(stored) = self.storage.thread_mission(&self.scope, thread_id)? else {
+            return Err(MobileError::NotFound {
+                message: format!(
+                    "the mission of thread {thread_id} is not loaded and was never seen on this device, so the message was not queued"
+                ),
+            });
+        };
+        let mission = snapshot.missions.get(&stored.mission_id);
+        let loaded = mission.map(|m| m.owner_epoch).filter(|epoch| *epoch != 0);
+        let owner_epoch = loaded.unwrap_or(stored.owner_epoch);
+        tracing::warn!(
+            thread_id,
+            mission_id = %stored.mission_id,
+            owner_epoch,
+            is_mission_loaded = loaded.is_some(),
+            "the agents of this thread are not loaded; its draft is fenced on the stored mission"
+        );
+        Ok(owner_epoch)
+    }
+
+    fn stored_draft(&self, id: &str) -> Result<Option<MobileOutboxEntry>, MobileError> {
+        let drafts = self.storage.list_offline_queue(&self.scope)?;
+        Ok(drafts.into_iter().find(|d| d.client_request_id == id))
+    }
+
+    async fn deliver(&self, id: &str) -> Result<MobileReceipt, MobileError> {
         let turn = self.storage.flush_turn(&self.scope);
         let _turn = turn.lock().await;
         let note = |error: String| self.storage.note_flush_error(&self.scope, Some(error));
-        match flush_drafts(&self.store, &self.scope, &self.storage, Some(thread_id)).await {
-            Ok(receipts) => {
-                let mut receipts = receipts.into_iter();
-                if let Some(receipt) = receipts.find(|receipt| receipt.client_request_id == id) {
-                    return Ok(receipt);
+        if let Some(draft) = self.stored_draft(id)?
+            && !self.is_offline()
+        {
+            let thread_id = Some(draft.thread_id.as_str());
+            match flush_drafts(&self.store, &self.scope, &self.storage, thread_id).await {
+                Ok(receipts) => {
+                    let mut receipts = receipts.into_iter();
+                    if let Some(receipt) = receipts.find(|receipt| receipt.client_request_id == id)
+                    {
+                        return Ok(receipt);
+                    }
                 }
+                Err(error) => note(error.to_string()),
             }
-            Err(error) => note(error.to_string()),
         }
         let pending = receipt_of(id.to_owned(), MobileReceiptPhase::PendingOffline);
-        let drafts = match self.storage.list_offline_queue(&self.scope) {
-            Ok(drafts) => drafts,
-            Err(error) => {
-                note(error.to_string());
-                return Ok(pending);
-            }
-        };
-        if let Some(draft) = drafts.into_iter().find(|d| d.client_request_id == id) {
+        if let Some(draft) = self.stored_draft(id)? {
             return Ok(match draft.refused_code {
                 None => pending,
                 refused_code => MobileReceipt {

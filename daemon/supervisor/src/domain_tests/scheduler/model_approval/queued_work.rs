@@ -7,7 +7,7 @@ use crate::mission::{
 };
 
 /// Requests review round `head` from the one reviewer of `slot-parked`; returns that reviewer.
-async fn request_round(daemon: &AkortDaemon, head: &str) -> String {
+pub(super) async fn request_round(daemon: &AkortDaemon, head: &str) -> String {
     let mut request = fresh_spawn("reviewer", 0, v1::SpawnAction::RequestReview);
     request.lane_id = ids::NODE_MAP_VIEW.into();
     request.head_sha = head.into();
@@ -19,7 +19,7 @@ async fn request_round(daemon: &AkortDaemon, head: &str) -> String {
 }
 
 /// Puts the reviewer's own model behind owner approval, then requests a second round, which parks it mid-turn.
-async fn park_on_card(daemon: &AkortDaemon, reviewer: &str) {
+pub(super) async fn park_on_card(daemon: &AkortDaemon, reviewer: &str) {
     let model = daemon.read(|s| {
         let pin = s.get::<v1::Pin>(reviewer).expect("reviewer pin");
         pin.route.as_ref().expect("route").model_key.clone()
@@ -40,7 +40,7 @@ async fn park_on_card(daemon: &AkortDaemon, reviewer: &str) {
 }
 
 /// The reviewer's queue in order, as `(item ref, held, claimed)`.
-fn queue(daemon: &AkortDaemon, agent: &str) -> Vec<(v1::Ref, bool, bool)> {
+pub(super) fn queue(daemon: &AkortDaemon, agent: &str) -> Vec<(v1::Ref, bool, bool)> {
     daemon.read(|s| {
         let thread = &s.get::<v1::Agent>(agent).expect("agent").thread_id;
         let mut items: Vec<_> = s
@@ -59,7 +59,7 @@ fn queue(daemon: &AkortDaemon, agent: &str) -> Vec<(v1::Ref, bool, bool)> {
     })
 }
 
-fn target_of(daemon: &AkortDaemon, agent: &str) -> v1::Target {
+pub(super) fn target_of(daemon: &AkortDaemon, agent: &str) -> v1::Target {
     let thread = daemon.read(|s| s.get::<v1::Agent>(agent).expect("agent").thread_id.clone());
     v1::Target {
         environment_id: ids::ENV_LOCAL.into(),
@@ -69,7 +69,7 @@ fn target_of(daemon: &AkortDaemon, agent: &str) -> v1::Target {
     }
 }
 
-fn owner_meta(target: v1::Target, expected_revision: u64) -> Option<v1::CommandMeta> {
+pub(super) fn owner_meta(target: v1::Target, expected_revision: u64) -> Option<v1::CommandMeta> {
     Some(v1::CommandMeta {
         client_request_id: uuid::Uuid::now_v7().to_string(),
         device_id: "desktop-local".into(),
@@ -79,7 +79,7 @@ fn owner_meta(target: v1::Target, expected_revision: u64) -> Option<v1::CommandM
 }
 
 /// Steers `agent`'s current turn with a queued item (`Ok`) or the owner's own staged text (`Err`).
-async fn steer(
+pub(super) async fn steer(
     daemon: &AkortDaemon,
     agent: &str,
     method: v1::SteerMethod,
@@ -103,7 +103,7 @@ async fn steer(
         .expect("steer")
 }
 
-fn reason(receipt: &v1::Receipt) -> String {
+pub(super) fn reason(receipt: &v1::Receipt) -> String {
     let issue = receipt.issue.as_ref().expect("issue");
     issue
         .provider
@@ -113,7 +113,28 @@ fn reason(receipt: &v1::Receipt) -> String {
         .clone()
 }
 
-async fn turn_end_hook(daemon: &AkortDaemon, agent: &str) {
+/// The marker texts of `agent`'s thread, in order.
+pub(super) async fn marker_labels(daemon: &AkortDaemon, agent: &str) -> Vec<String> {
+    let thread = target_of(daemon, agent).thread_id.expect("thread");
+    daemon
+        .host(move |tx| {
+            let transcripts = tx.transcripts();
+            let unreadable = crate::transcript::unreadable;
+            let mut labels = Vec::new();
+            for id in transcripts.thread_item_ids(&thread).map_err(unreadable)? {
+                let item = transcripts.get(&id).map_err(unreadable)?.expect("row");
+                if let Some(v1::transcript_item::Body::Marker(marker)) = item.body {
+                    labels.push(marker.label);
+                }
+            }
+            Ok(labels)
+        })
+        .await
+        .expect("host")
+        .expect("markers")
+}
+
+pub(super) async fn turn_end_hook(daemon: &AkortDaemon, agent: &str) {
     let agent = agent.to_owned();
     daemon
         .host(move |tx| {
@@ -130,7 +151,7 @@ async fn turn_end_hook(daemon: &AkortDaemon, agent: &str) {
 }
 
 /// Claims `agent`'s only undelivered Send or Steer the way the outbox worker does.
-async fn claim(
+pub(super) async fn claim(
     daemon: &AkortDaemon,
     agent: &str,
 ) -> (String, Box<ClaimedAgentIntent>, DispatchAuthorization) {
@@ -285,6 +306,8 @@ async fn a_card_raised_after_the_claim_takes_the_queued_item_back() {
         assert_eq!(send_outbox_count(&daemon, &reviewer).await, 0);
 
         decide(&daemon, &reviewer, true).await;
+        // The steered turn is still open; its end starts the item it gave back.
+        turn_end_hook(&daemon, &reviewer).await;
         let started = queue(&daemon, &reviewer);
         assert_eq!(started[0].0.id, task);
         assert_eq!((started[0].2, started[1].2), (true, false));
@@ -373,23 +396,7 @@ async fn an_undecodable_attachment_holds_the_queued_message_with_a_reason() {
     let (_, held, claimed) = queue(&daemon, &reviewer)[0].clone();
     assert_eq!((held, claimed), (true, false));
     assert_eq!(send_outbox_count(&daemon, &reviewer).await, 0);
-    let thread = target_of(&daemon, &reviewer).thread_id.expect("thread");
-    let labels = daemon
-        .host(move |tx| {
-            let transcripts = tx.transcripts();
-            let unreadable = crate::transcript::unreadable;
-            let mut labels = Vec::new();
-            for id in transcripts.thread_item_ids(&thread).map_err(unreadable)? {
-                let item = transcripts.get(&id).map_err(unreadable)?.expect("row");
-                if let Some(v1::transcript_item::Body::Marker(marker)) = item.body {
-                    labels.push(marker.label);
-                }
-            }
-            Ok(labels)
-        })
-        .await
-        .expect("host")
-        .expect("markers");
+    let labels = marker_labels(&daemon, &reviewer).await;
     assert!(
         labels
             .iter()

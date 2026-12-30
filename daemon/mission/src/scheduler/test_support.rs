@@ -60,4 +60,10 @@ pub fn parked_route_for_approval(
     approved: bool,
 ) -> Option<PendingRouteSwitch> {
     super::parked_route_for_approval(tx, agent_id, approval_id, approved)
+        .expect("readable parked route")
+}
+
+#[doc(hidden)]
+pub fn on_route_landed(tx: &mut Tx, agent_id: &str) -> Result<(), Rejection> {
+    super::on_route_landed(tx, agent_id)
 }

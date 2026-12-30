@@ -10,12 +10,14 @@ use akort_mobile_ffi::*;
 use parking_lot::Mutex;
 use tokio_stream::wrappers::ReceiverStream;
 
+use super::support::QueueMessage;
+
 pub(super) const TIMEOUT: Duration = Duration::from_secs(5);
 const ROLE: &str = "builder";
 const SCARCE_MODEL: &str = "gpt-6.3-astra";
 const APPROVAL_ACCOUNT: &str = "acct-claude-1";
 
-fn test_scope() -> DeviceScope {
+pub(super) fn test_scope() -> DeviceScope {
     DeviceScope {
         environment_id: ENV_LOCAL.to_owned(),
         principal_id: "principal-mobile".to_owned(),
@@ -117,7 +119,9 @@ pub(super) struct FakeState {
     docs_upsert_requests: Mutex<Vec<v1::DocsUpsertRequest>>,
     docs_rebuild_requests: Mutex<Vec<v1::DocsRebuildIndexRequest>>,
     push_token_requests: Mutex<Vec<v1::RegisterPushTokenRequest>>,
-    sync_fail_next: Mutex<usize>,
+    pub(super) sync_fail_next: Mutex<usize>,
+    /// Once a message was sent, its receipt cannot be looked up.
+    pub(super) lookups_fail_after_send: Mutex<bool>,
     no_updater: Mutex<bool>,
     queue_accept_any_fence: Mutex<bool>,
     /// The host answers a receipt lookup with neither a receipt nor its absence.
@@ -125,7 +129,7 @@ pub(super) struct FakeState {
     /// The next queued sends reach the host, but their replies are lost.
     pub(super) lost_replies: Mutex<usize>,
     /// The mission's owner epoch after a change of owner; a queued send fenced on another one is refused.
-    moved_owner_epoch: Mutex<Option<u64>>,
+    pub(super) moved_owner_epoch: Mutex<Option<u64>>,
 }
 
 /// How the fake answers a queued `Send`: pass to Shadow, hold until released, or lose every send.
@@ -452,6 +456,15 @@ impl AkortClient for FakeClient {
     }
 
     fn get_receipt(&self, query: v1::ReceiptQuery) -> Rpc<v1::ReceiptLookup> {
+        let is_sent = |id: &str| {
+            let queued = self.state.queued.lock();
+            queued
+                .iter()
+                .any(|sent| sent.meta.as_ref().unwrap().client_request_id == id)
+        };
+        if *self.state.lookups_fail_after_send.lock() && is_sent(&query.client_request_id) {
+            return ready_rpc(Err(ClientError::Transport("link down".into())));
+        }
         if *self.state.empty_lookups.lock() {
             return ready_rpc(Ok(v1::ReceiptLookup::default()));
         }
@@ -606,9 +619,24 @@ impl AkortClient for FakeClient {
 pub(super) fn fake_session(
     state: Arc<FakeState>,
 ) -> (Arc<MobileSession>, akort_client::ShadowControls) {
-    let scope = test_scope();
+    let (connected, controls) = fake_client(state);
+    let session = session_on(connected, Arc::new(MobileDeviceStorage::in_memory()));
+    ready(&session);
+    (session, controls)
+}
+
+pub(super) fn session_on(
+    host: ConnectedClient,
+    storage: Arc<MobileDeviceStorage>,
+) -> Arc<MobileSession> {
+    MobileSession::from_connected(host, test_scope(), storage, DEFAULT_MAX_ROWS).unwrap()
+}
+
+pub(super) fn fake_client(
+    state: Arc<FakeState>,
+) -> (ConnectedClient, akort_client::ShadowControls) {
     let (backend, controls) = ShadowBackend::atlas();
-    let backend = backend.with_device_id(scope.device_id.clone());
+    let backend = backend.with_device_id(test_scope().device_id);
     let connected = ConnectedClient {
         client: Arc::new(FakeClient {
             inner: Arc::new(backend),
@@ -618,15 +646,7 @@ pub(super) fn fake_session(
         host_pins: None,
         mesh: None,
     };
-    let session = MobileSession::from_connected(
-        connected,
-        scope,
-        Arc::new(MobileDeviceStorage::in_memory()),
-        DEFAULT_MAX_ROWS,
-    )
-    .unwrap();
-    ready(&session);
-    (session, controls)
+    (connected, controls)
 }
 
 fn source_input(id: &str, identity: &str, priority: u32) -> MobileAccountSourceInput {
@@ -2796,7 +2816,7 @@ fn restore_settling_a_queued_send_never_leaves_an_editable_row() {
 }
 
 #[test]
-fn clearing_an_unclaimed_intent_retires_its_queued_row_in_the_same_write() {
+fn a_receipt_retires_the_queued_row_and_its_intent_in_the_same_write() {
     use akort_client::{DeviceStorage, LocalBatch, PendingIntent};
     let storage = MobileDeviceStorage::in_memory();
     let scope = test_scope();
@@ -2816,6 +2836,11 @@ fn clearing_an_unclaimed_intent_retires_its_queued_row_in_the_same_write() {
 
     let mut settle = LocalBatch::new(scope.clone());
     settle.remove_intents.push(id.clone());
+    settle.settled.push(v1::Receipt {
+        client_request_id: id.clone(),
+        phase: Some(v1::ReceiptPhase::Completed as i32),
+        ..Default::default()
+    });
     rt.block_on(storage.commit(settle)).unwrap();
     assert!(storage.list_offline_queue(&scope).unwrap().is_empty());
     assert_eq!(
@@ -2856,56 +2881,14 @@ fn fetch_artifact_rejects_empty_non_final_chunks_but_serves_empty_artifacts() {
     assert_eq!((empty.total_bytes, empty.bytes.len()), (0, 0));
 }
 
-/// Leaves `client_request_id` exactly as an earlier flush whose reply was lost would: a persisted, unsettled queued-send intent.
-fn uncertain_queue_send(session: &Arc<MobileSession>, client_request_id: &str, body: &str) {
-    let store = session.store().clone();
-    let scope = session.scope().clone();
-    tokio::runtime::Runtime::new()
-        .unwrap()
-        .block_on(async move {
-            let message_ref = store
-                .stage(v1::StagePurpose::MessageBody, body.as_bytes().to_vec())
-                .await
-                .unwrap();
-            let entity_id = store
-                .snapshot()
-                .agent_by_thread(THREAD_COORDINATOR)
-                .and_then(|a| a.r#ref.as_ref().map(|r| r.id.clone()));
-            let request = v1::SendRequest {
-                meta: Some(v1::CommandMeta {
-                    client_request_id: client_request_id.to_owned(),
-                    target: Some(v1::Target {
-                        environment_id: scope.environment_id.clone(),
-                        thread_id: Some(THREAD_COORDINATOR.to_owned()),
-                        entity_id,
-                        ..Default::default()
-                    }),
-                    expected_revision: 0,
-                    device_id: scope.device_id.clone(),
-                }),
-                message_ref: Some(message_ref),
-                delivery_mode: Some(v1::SendDeliveryMode::Queue as i32),
-                ..Default::default()
-            };
-            assert!(
-                store
-                    .submit(akort_client::Command::Send(request))
-                    .await
-                    .is_err()
-            );
-        });
-}
-
 #[test]
 fn partially_settled_restore_retires_the_delivered_row_and_guards_the_rest() {
     let state = Arc::new(FakeState::default());
     let (session, _) = fake_session(state.clone());
     let settled = queue_offline(&session, "first body");
-    let failing = queue_offline(&session, "second body");
+    let failing = queue_offline_in(&session, THREAD_MAP_VIEW, "second body");
     *state.fail_ids.lock() = [settled.clone(), failing.clone()].into();
-    for id in [&settled, &failing] {
-        uncertain_queue_send(&session, id, "body");
-    }
+    assert!(session.flush_outbox().unwrap().is_empty());
     let scope = session.scope().clone();
     assert!(session.storage().has_pending_intent(&scope, &settled));
     assert!(session.storage().has_pending_intent(&scope, &failing));

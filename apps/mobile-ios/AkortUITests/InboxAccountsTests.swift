@@ -459,8 +459,8 @@ final class InboxAccountsTests: XCTestCase {
         XCTAssertTrue(resumed)
 
         // Edit queue & saved drafts lifecycle.
-        store.draftsByThread[mission.rootThreadId] = "  Check PR checks before merge  "
-        store.draftsByThread["thread-empty"] = "   "
+        store.updateDraft(store.composerDraft(threadId: mission.rootThreadId).token, text: "  Check PR checks before merge  ")
+        store.updateDraft(store.composerDraft(threadId: "thread-empty").token, text: "   ")
         let drafts = PlanPrView.nonEmptyDrafts(store.draftsByThread)
         XCTAssertEqual(drafts.count, 1)
         XCTAssertEqual(drafts.first?.threadId, mission.rootThreadId)

@@ -903,6 +903,7 @@ public struct PlanPrView: View {
                         .foregroundStyle(AkortColor.muted)
 
                     ForEach(savedDrafts) { draft in
+                        let token = store.composerDraft(threadId: draft.threadId).token
                         VStack(alignment: .leading, spacing: 8) {
                             Text(draft.threadId)
                                 .font(AkortTypography.mono)
@@ -912,8 +913,8 @@ public struct PlanPrView: View {
                                 .foregroundStyle(AkortColor.ink)
                             HStack(spacing: 8) {
                                 Button {
-                                    guard let claim = store.claimDraft(threadId: draft.threadId, text: draft.body) else { return }
-                                    Task { await store.queueDraft(claim) }
+                                    guard let claim = store.claimDraft(token, text: draft.body) else { return }
+                                    store.startQueueing(claim)
                                 } label: {
                                     Text(LocalizedStringKey(store.isEnvironmentDisconnected ? "composer.queue_offline" : "composer.queue"))
                                         .font(AkortTypography.badge)
@@ -925,7 +926,7 @@ public struct PlanPrView: View {
                                 .accessibilityIdentifier("plan_pr.draft.queue.\(draft.threadId)")
 
                                 Button {
-                                    store.draftsByThread[draft.threadId] = ""
+                                    store.discardDraft(token)
                                 } label: {
                                     Text("plan_pr.drafts.discard")
                                         .font(AkortTypography.badge)
@@ -1176,9 +1177,10 @@ private struct NewMissionWorkflowSheet: View {
                         )
                         .accessibilityIdentifier("plan_pr.new_mission.prompt")
 
+                    let token = targetMission.map { store.composerDraft(threadId: $0.rootThreadId).token }
                     Button {
-                        guard !isSubmitting, let mission = targetMission,
-                              let claim = store.claimDraft(threadId: mission.rootThreadId, text: trimmedPrompt) else { return }
+                        guard !isSubmitting, let mission = targetMission, let token, token.threadId == mission.rootThreadId,
+                              let claim = store.claimDraft(token, text: trimmedPrompt) else { return }
                         isSubmitting = true
                         Task {
                             await store.selectMission(mission.id)

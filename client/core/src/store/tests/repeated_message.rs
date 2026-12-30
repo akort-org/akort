@@ -20,7 +20,8 @@ enum Lookups {
     #[default]
     Served,
     Empty,
-    Down,
+    /// The link goes down with the first send, so its outcome stays unknown.
+    DownAfterSend,
 }
 
 /// A host that keeps receipts and refuses an id that returns with another command.
@@ -76,12 +77,16 @@ impl Host {
     fn look_up(&self, query: &v1::ReceiptQuery) -> Result<Vec<u8>, ClientError> {
         use v1::receipt_lookup::Lookup;
         let lookup = match self.lookups {
-            Lookups::Down => return Err(ClientError::Transport("link down".into())),
+            Lookups::DownAfterSend if !self.sends.is_empty() => {
+                return Err(ClientError::Transport("link down".into()));
+            }
             Lookups::Empty => None,
-            Lookups::Served => Some(match self.receipts.get(&query.client_request_id) {
-                Some((_, receipt)) => Lookup::Receipt(receipt.clone()),
-                None => Lookup::Absent(Default::default()),
-            }),
+            Lookups::Served | Lookups::DownAfterSend => {
+                Some(match self.receipts.get(&query.client_request_id) {
+                    Some((_, receipt)) => Lookup::Receipt(receipt.clone()),
+                    None => Lookup::Absent(Default::default()),
+                })
+            }
         };
         Ok(v1::ReceiptLookup { lookup }.encode_to_vec())
     }
@@ -96,9 +101,9 @@ fn receipt(meta: Option<&v1::CommandMeta>, result: Option<v1::Ref>) -> v1::Recei
     }
 }
 
-/// Yields on every call, so that two attempts really overlap.
+/// Yields on every call, so that two attempts really overlap, and keeps every write.
 #[derive(Clone, Default)]
-struct YieldingStorage(MemoryDeviceStorage);
+struct YieldingStorage(MemoryDeviceStorage, Arc<Mutex<Vec<LocalBatch>>>);
 
 impl DeviceStorage for YieldingStorage {
     fn load(&self, scope: DeviceScope) -> Rpc<LocalState> {
@@ -111,6 +116,7 @@ impl DeviceStorage for YieldingStorage {
 
     fn commit(&self, batch: LocalBatch) -> Rpc<()> {
         let storage = self.0.clone();
+        self.1.lock().push(batch.clone());
         Box::pin(async move {
             tokio::task::yield_now().await;
             storage.commit(batch).await
@@ -164,7 +170,7 @@ async fn a_delivered_message_is_answered_by_its_receipt() {
 async fn a_lost_reply_is_answered_by_the_receipt_after_a_restart() {
     let (host, storage): (Arc<Mutex<Host>>, YieldingStorage) = Default::default();
     host.lock().lost_replies = 1;
-    host.lock().lookups = Lookups::Down;
+    host.lock().lookups = Lookups::DownAfterSend;
     let id = akort_proto::new_request_id();
     let first = queue(&open(&host, &storage), &id).await;
     assert!(matches!(first, Err(ClientError::Transport(_))));
@@ -179,7 +185,7 @@ async fn a_lost_reply_is_answered_by_the_receipt_after_a_restart() {
 async fn a_lost_request_is_repeated_with_the_body_that_was_staged_first() {
     let (host, storage): (Arc<Mutex<Host>>, YieldingStorage) = Default::default();
     host.lock().lost_requests = 1;
-    host.lock().lookups = Lookups::Down;
+    host.lock().lookups = Lookups::DownAfterSend;
     let id = akort_proto::new_request_id();
     let first = queue(&open(&host, &storage), &id).await;
     assert!(matches!(first, Err(ClientError::Transport(_))));
@@ -242,4 +248,77 @@ async fn an_unresolved_request_does_not_hold_up_the_others() {
     let kept = storage.0.state(&scope()).intents;
     assert_eq!(kept.keys().collect::<Vec<_>>(), [&ids[0]]);
     assert!(host.lock().receipts.contains_key(&ids[1]));
+}
+
+/// Every way in which a second message under a used id can differ from the first.
+async fn assert_another_message_is_refused(host: &Mutex<Host>, store: &AkortStore, id: &str) {
+    let sends = host.lock().sends.len();
+    for (thread, text, revision, epoch) in [
+        ("thread-1", "good bye", 0, 3),
+        ("thread-2", "hello", 0, 3),
+        ("thread-1", "hello", 1, 3),
+        ("thread-1", "hello", 0, 4),
+    ] {
+        let id = Some(id.to_owned());
+        let answer = store.queue_message_fenced(thread, text, id, revision, epoch);
+        let answer = answer.await.unwrap();
+        assert_eq!(answer.phase, Some(v1::ReceiptPhase::Rejected as i32));
+        let code = answer.issue.unwrap().code;
+        assert_eq!(code, Some(v1::IssueCode::IdempotencyConflict as i32));
+    }
+    let host = host.lock();
+    assert_eq!((host.sends.len(), host.stages), (sends, 1));
+}
+
+#[tokio::test]
+async fn a_settled_id_refuses_another_message_and_still_answers_its_own() {
+    let (host, storage) = Default::default();
+    let id = akort_proto::new_request_id();
+    let store = open(&host, &storage);
+    queue(&store, &id).await.unwrap();
+    for store in [store, open(&host, &storage)] {
+        assert_another_message_is_refused(&host, &store, &id).await;
+        assert_taken_once(&host, queue(&store, &id).await);
+    }
+}
+
+#[tokio::test]
+async fn an_unresolved_id_refuses_another_message_and_keeps_its_own() {
+    let (host, storage): (Arc<Mutex<Host>>, YieldingStorage) = Default::default();
+    host.lock().lost_requests = 1;
+    host.lock().lookups = Lookups::DownAfterSend;
+    let id = akort_proto::new_request_id();
+    let store = open(&host, &storage);
+    queue(&store, &id).await.unwrap_err();
+    for store in [store, open(&host, &storage)] {
+        assert_another_message_is_refused(&host, &store, &id).await;
+    }
+    host.lock().lookups = Lookups::Served;
+    assert_taken_once(&host, queue(&open(&host, &storage), &id).await);
+}
+
+#[tokio::test]
+async fn a_receipt_without_a_known_first_use_is_no_answer() {
+    let (host, storage) = Default::default();
+    let id = akort_proto::new_request_id();
+    queue(&open(&host, &storage), &id).await.unwrap();
+    let reinstalled = YieldingStorage::default();
+    let answer = queue(&open(&host, &reinstalled), &id).await.unwrap();
+    assert_eq!(answer.phase, Some(v1::ReceiptPhase::Rejected as i32));
+    assert_eq!(host.lock().sends.len(), 1);
+}
+
+#[tokio::test]
+async fn the_receipt_is_stored_in_the_write_that_removes_the_intent() {
+    let (host, storage): (Arc<Mutex<Host>>, YieldingStorage) = Default::default();
+    let id = akort_proto::new_request_id();
+    queue(&open(&host, &storage), &id).await.unwrap();
+    let commits = storage.1.lock();
+    let removals: Vec<_> = commits
+        .iter()
+        .filter(|batch| batch.remove_intents.contains(&id))
+        .collect();
+    assert_eq!(removals.len(), 1);
+    assert_eq!(removals[0].settled.len(), 1);
+    assert_eq!(removals[0].settled[0].client_request_id, id);
 }

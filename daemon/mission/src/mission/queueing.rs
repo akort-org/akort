@@ -4,12 +4,12 @@ use akort_proto::v1;
 use akort_proto::v1::IssueCode;
 use rusqlite::{OptionalExtension, params};
 
+use super::start_gate::{Start, StartWait, start_waits};
 use super::{
     ClaimSettlement, MAX_QUEUE_PREVIEW, bump, decode_claimed_intent, fail_claim, mission_of_agent,
     thread_agent, truncate_utf8,
 };
 use crate::error::{Rejection, invalid, issue, not_found};
-use crate::scheduler;
 use crate::state::{QueuedSendMeta, ref_id};
 use crate::storage::Tx;
 
@@ -51,14 +51,18 @@ pub(super) fn put_item(
     result
 }
 
-/// Claims a queue item for the intent that will deliver it; no other code sets a `claim_id`, so no path starts parked work.
+/// Claims a queue item for the intent that will deliver it. No other code sets a `claim_id`, and this asks the start
+/// gate itself, so no caller can start work that has to wait.
 pub(super) fn claim_item(
     tx: &mut Tx,
     agent_id: &str,
     item_id: &str,
     claim: String,
+    start: Start,
 ) -> Result<(), Rejection> {
-    scheduler::refuse_while_parked(tx, agent_id)?;
+    if let Some(wait) = start_waits(tx, agent_id, start)? {
+        return Err(wait.refusal());
+    }
     let mut item = tx
         .get::<v1::QueueItem>(item_id)
         .cloned()
@@ -69,11 +73,15 @@ pub(super) fn claim_item(
     Ok(())
 }
 
-/// Whether outbox intent `intent_key` carries a queue item its agent may not start yet: the card may be raised after the claim.
-pub(crate) fn intent_parked(tx: &Tx, agent_id: &str, intent_key: &str) -> Result<bool, Rejection> {
-    if !scheduler::agent_parked(tx, agent_id) {
-        return Ok(false);
-    }
+/// Why the queue item that outbox intent `intent_key` carries may not start any more; `None` for the owner's own text.
+pub(crate) fn claimed_item_waits(
+    tx: &Tx,
+    agent_id: &str,
+    intent_key: &str,
+) -> Result<Option<StartWait>, Rejection> {
+    let Some(wait) = start_waits(tx, agent_id, Start::Claimed)? else {
+        return Ok(None);
+    };
     let payload: Option<Vec<u8>> = tx
         .sql
         .query_row(
@@ -87,19 +95,24 @@ pub(crate) fn intent_parked(tx: &Tx, agent_id: &str, intent_key: &str) -> Result
             issue(IssueCode::Unsupported)
         })?;
     let Some(payload) = payload else {
-        return Ok(false);
+        return Ok(None);
     };
-    let intent = decode_claimed_intent(intent_key.to_owned(), 0, &payload)?;
-    Ok(intent.settlement().promoted_item_id.is_some())
+    let settlement = decode_claimed_intent(intent_key.to_owned(), 0, &payload)?.settlement();
+    match (settlement.promoted_item_id, settlement.started_turn) {
+        (None, _) => Ok(None),
+        (Some(_), Some(_)) => Ok(Some(wait)),
+        (Some(_), None) => start_waits(tx, agent_id, Start::JoinTurn),
+    }
 }
 
-/// Ends a claimed, undelivered intent of a parked agent: its item is queued again, unheld, and the owner's decision starts it.
-pub(super) fn withdraw_parked(tx: &mut Tx, settlement: ClaimSettlement) -> Result<bool, Rejection> {
-    let Err(refusal) = scheduler::refuse_while_parked(tx, &settlement.agent_id) else {
-        return Ok(false);
-    };
-    tracing::info!(agent_id = %settlement.agent_id, intent_key = %settlement.intent_key, "queued work withdrawn: its agent waits on an owner card");
-    fail_claim(tx, settlement, refusal.into_issue(), None)
+/// Ends a claimed, undelivered intent whose item has to wait: the item is queued again, unheld.
+pub(super) fn withdraw(
+    tx: &mut Tx,
+    settlement: ClaimSettlement,
+    wait: &StartWait,
+) -> Result<bool, Rejection> {
+    tracing::info!(agent_id = %settlement.agent_id, intent_key = %settlement.intent_key, ?wait, "queued work withdrawn");
+    fail_claim(tx, settlement, wait.refusal().into_issue(), None)
 }
 
 /// Queues a spawn's task on `child` without starting it: the scheduler, or the child's next turn end, does that.

@@ -10,13 +10,14 @@ use super::citations::{
     validate_send_request_in_tx,
 };
 use super::queueing::{claim_item, put_item, read_queued, read_sealed_text, send_meta};
+use super::start_gate::{Start, start_waits, waits_for_wave};
 use super::{
     AgentOutboxPayload, ENVELOPE_DRAFT, ENVELOPE_DRAFT_META, ENVELOPE_DRAFT_PREVIEW,
     ENVELOPE_FRESH_CONTEXT, ENVELOPE_PROMOTED_ITEM, MAX_QUEUE_PREVIEW, OUTBOX_KIND_SEND,
     OUTBOX_KIND_STEER, close_unsettled_sends, encode_intent, expect_revision, meta,
-    mission_of_agent, pause_phase, refresh_mission, repin_after_stop, require_current_turn,
-    revision, send_intent_key, set_agent_state, steer_intent_key, target, thread_agent,
-    truncate_utf8, unsettled_send_or_restart, with_envelope,
+    mission_of_agent, refresh_mission, repin_after_stop, require_current_turn, revision,
+    send_intent_key, set_agent_state, steer_intent_key, target, thread_agent, truncate_utf8,
+    unsettled_send_or_restart, with_envelope,
 };
 use crate::clock::ts;
 use crate::error::{DaemonError, Rejection, invalid, issue, not_found, revision_conflict};
@@ -52,10 +53,7 @@ const NO_OWNER_RECORD_REASON: &str =
     "The thread's mission has no owner record, so the message's owner epoch cannot be checked.";
 
 fn is_blocked(tx: &Tx, agent: &v1::Agent, agent_id: &str) -> Result<bool, Rejection> {
-    let barrier = tx
-        .rows::<v1::Wave>()
-        .values()
-        .any(|w| w.parent_id == agent_id && w.wake_receipt.is_none());
+    let barrier = waits_for_wave(tx, agent_id);
     let busy = match agent_state(agent) {
         // Running alone proves nothing: a resumed agent is Running with its turn already closed.
         Some(AgentState::Running) => barrier || turn_open(tx, agent_id),
@@ -257,7 +255,7 @@ pub fn send(tx: &mut Tx, request: &v1::SendRequest) -> Decision {
 
 /// Promotes the next queued item, then refreshes `accepted`: a promotion or a hold may have moved the item just queued.
 fn promote_into(tx: &mut Tx, agent_id: &str, mut accepted: Accepted) -> Decision {
-    promote_next_queued_send(tx, agent_id, true)?;
+    start_queued_work(tx, agent_id)?;
     if let Some(ref_id_str) = accepted.result.as_ref().map(|r| r.id.clone())
         && let Some(updated) = tx.get::<v1::QueueItem>(&ref_id_str)
     {
@@ -411,15 +409,11 @@ fn dispatch_send_body(
     if let Some(item_id) = &promoted_item_id {
         bytes = with_envelope(&bytes, ENVELOPE_PROMOTED_ITEM, item_id)?;
     }
-    tx.enqueue(
-        intent_key.clone(),
-        OUTBOX_KIND_SEND,
-        ("agents", &agent_id),
-        bytes,
-    );
+    // Claimed before its own Send is staged, or that Send would be the open one the gate refuses.
     if let Some(item_id) = promoted_item_id {
-        claim_item(tx, &agent_id, &item_id, intent_key)?;
+        claim_item(tx, &agent_id, &item_id, intent_key.clone(), Start::NextTurn)?;
     }
+    tx.enqueue(intent_key, OUTBOX_KIND_SEND, ("agents", &agent_id), bytes);
     Ok(Accepted::intent(turn_gen, result))
 }
 
@@ -654,6 +648,17 @@ pub fn mark_held(tx: &mut Tx, agent_id: &str, reason: &str) -> Result<(), Reject
     )
 }
 
+/// Tells the Owner, in the thread, why a route they decided has not started and what starts it.
+pub(super) fn mark_route_held(tx: &mut Tx, agent_id: &str, reason: &str) -> Result<(), Rejection> {
+    let Some(agent) = tx.get::<v1::Agent>(agent_id).cloned() else {
+        return Ok(());
+    };
+    let marker_id = tx.next_id("marker");
+    let turn_id = current_turn(tx, agent_id);
+    let label = format!("Route not started yet: {reason}");
+    put_marker(tx, &agent, turn_id, marker_id, label)
+}
+
 /// Tells the Owner, in the thread, that a message's turn ended before the agent wrote anything.
 pub fn mark_unanswered(
     tx: &mut Tx,
@@ -711,9 +716,6 @@ fn promote_one_queued_item(
     item: v1::QueueItem,
 ) -> Result<bool, Rejection> {
     let item_id = ref_id(&item.r#ref);
-    if scheduler::agent_parked(tx, &ref_id(&agent.r#ref)) {
-        return Ok(false);
-    }
     let qmeta = send_meta(tx, &item_id)?;
     let full_text = match read_queued(tx, agent, &item_id) {
         Ok(text) => text,
@@ -776,56 +778,18 @@ fn promote_first(
     Ok(false)
 }
 
-/// Starts the oldest queued message of an agent the scheduler just gave a route; `false` when nothing could start.
-pub(crate) fn start_parked_task(tx: &mut Tx, agent_id: &str) -> Result<bool, Rejection> {
-    let Some(agent) = tx.get::<v1::Agent>(agent_id).cloned() else {
-        return Ok(false);
-    };
-    if unsettled_send_or_restart(tx, agent_id)? {
+/// Starts the agent's oldest queued message if the start gate lets it; `false` when nothing started.
+pub(crate) fn start_queued_work(tx: &mut Tx, agent_id: &str) -> Result<bool, Rejection> {
+    if let Some(wait) = start_waits(tx, agent_id, Start::NextTurn)? {
+        tracing::debug!(%agent_id, ?wait, "queued work waits");
         return Ok(false);
     }
-    let items = waiting_items(tx, &agent.thread_id);
-    promote_first(tx, &agent, items)
-}
-
-pub(crate) fn promote_next_queued_send(
-    tx: &mut Tx,
-    agent_id: &str,
-    require_waiting: bool,
-) -> Result<bool, Rejection> {
     let Some(agent) = tx.get::<v1::Agent>(agent_id).cloned() else {
         return Ok(false);
     };
     let Some(meta) = tx.internal_ref().agents.get(agent_id).cloned() else {
         return Ok(false);
     };
-    let state = agent_state(&agent);
-    let terminal = matches!(
-        state,
-        Some(AgentState::Done | AgentState::Failed | AgentState::Stopped)
-    );
-    // A Running agent whose turn is settled (checked below) is as idle as a Waiting one.
-    let idle_mismatch = require_waiting
-        && (!matches!(state, Some(AgentState::Waiting | AgentState::Running))
-            || meta.active_attempt.is_some());
-    let paused = mission_of_agent(tx.state(), agent_id)
-        .and_then(|mid| tx.get::<v1::Mission>(&mid))
-        .is_some_and(|m| pause_phase(m) != v1::PausePhase::Live);
-    let barrier = tx
-        .rows::<v1::Wave>()
-        .values()
-        .any(|w| w.parent_id == agent_id && w.wake_receipt.is_none());
-    if idle_mismatch
-        || !meta.turn_settled
-        || meta.explicit_stop
-        || terminal
-        || paused
-        || barrier
-        || scheduler::parked_on_owner_card(&meta)
-        || unsettled_send_or_restart(tx, agent_id)?
-    {
-        return Ok(false);
-    }
     let candidates = waiting_items(tx, &agent.thread_id);
     if candidates.is_empty() {
         return Ok(false);
