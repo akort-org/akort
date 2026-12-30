@@ -16,7 +16,9 @@ use akort_gpui::session::{
     AgentTarget, HandoffContextMode, HandoffTiming, OutgoingPhase, StagedHandoff,
 };
 use akort_gpui::v1::{self, SendDeliveryMode as Mode};
-use akort_gpui::views::agent_chat::{citations, stage_pasted_image, staged_attachments};
+use akort_gpui::views::agent_chat::{
+    citations, clear_staged_attachments, stage_pasted_image, staged_attachments,
+};
 use gpui::{Image, ImageFormat, Modifiers, TestAppContext};
 use tokio::sync::oneshot;
 
@@ -629,6 +631,13 @@ fn a_committed_route_switch_is_never_staged_again(cx: &mut TestAppContext) {
                 .update(|_, cx| staged_attachments(&tid, cx).len());
             assert_eq!(chips, usize::from(with_attachment));
             assert_eq!(chat.count(SEND) + chat.count("send_with_attachments"), 0);
+            assert_eq!(chat.sent().len() as u64, switches + 1);
+            let with_files = chat.faults.attachment_sends.load(Ordering::SeqCst);
+            assert_eq!(with_files, usize::from(with_attachment && switches == 1));
+            // Staged chips are kept per thread for the whole app, so the next case would see this one's.
+            chat.h
+                .vcx
+                .update(|_, cx| clear_staged_attachments(&tid, cx));
         }
     }
 }
