@@ -2143,7 +2143,7 @@ pub fn spawn(tx: &mut Tx, request: &v1::SpawnRequest) -> Decision {
                 continue;
             }
             let triggered = candidate.trigger.on_macro_quota
-                || candidate.trigger.on_provider_outage_after_secs.is_some();
+                || outage_threshold_secs(policy, &candidate.trigger).is_some();
             let switch_allowed = candidate.ordinal == 0 || candidate.ordinal == active || triggered;
             // F533: a configured trigger alone is not a failover; an earlier entry must have had no account.
             let failover_eligible = candidate.ordinal > 0
@@ -2891,7 +2891,7 @@ fn try_rollover(
             let triggered = match cause {
                 Some(ErrorClass::MacroQuotaExhausted) => candidate.trigger.on_macro_quota,
                 Some(ErrorClass::ProviderOutage) => {
-                    candidate.trigger.on_provider_outage_after_secs.is_some()
+                    outage_threshold_secs(&policy, &candidate.trigger).is_some()
                 }
                 Some(_) => false,
                 None => true,
@@ -2942,6 +2942,19 @@ fn try_rollover(
     Ok(None)
 }
 
+/// The outage failover threshold of one of `policy`'s triggers; a stored value no write accepts never fails over.
+fn outage_threshold_secs(
+    policy: &v1::FallbackPolicy,
+    trigger: &v1::FallbackTrigger,
+) -> Option<u64> {
+    let secs = trigger.on_provider_outage_after_secs;
+    if let Err(error) = akort_proto::validate_outage_failover_secs(secs) {
+        tracing::error!(policy_id = %policy_id(policy), %error, "a fallback policy has an invalid outage threshold; it causes no failover");
+        return None;
+    }
+    secs
+}
+
 /// Applies one classified provider error observed on the agent's pin `observed_generation`.
 #[doc(hidden)]
 pub fn report_provider_error(
@@ -2969,8 +2982,8 @@ pub fn report_provider_error(
                 .agents
                 .get(agent_id)
                 .and_then(|meta| meta.policy_id.clone())
-                .and_then(|id| tx.get::<v1::FallbackPolicy>(&id).cloned())
-                .and_then(|policy| policy.trigger.and_then(|t| t.on_provider_outage_after_secs));
+                .and_then(|id| tx.get::<v1::FallbackPolicy>(&id))
+                .and_then(|policy| outage_threshold_secs(policy, policy.trigger.as_ref()?));
             if let Some(secs) = threshold {
                 let threshold_ms = i64::try_from(secs)
                     .unwrap_or(i64::MAX)

@@ -1230,6 +1230,39 @@ async fn set_agent_route_generation_conflict_next_turn_and_immediate() {
 }
 
 #[tokio::test]
+async fn a_stored_outage_threshold_out_of_range_never_fails_over() {
+    let dir = TestDir::new("outage-invalid-threshold");
+    let clock = clock();
+    let daemon = open_seeded(&dir, clock.clone());
+    install_probe_policy(&daemon).await;
+    let agent = spawn(&daemon, ids::ROLE_PROBE, None).await;
+    let first = pin(&daemon, &agent).account_key;
+    let above = akort_proto::MAX_OUTAGE_FAILOVER_SECS + 1;
+    for (secs, moves) in [(0, false), (44, false), (above, false), (45, true)] {
+        daemon
+            .host(move |tx| {
+                let mut policy = tx
+                    .get::<v1::FallbackPolicy>(POLICY_PROBE)
+                    .cloned()
+                    .expect("policy");
+                let trigger = policy.trigger.as_mut().expect("trigger");
+                trigger.on_provider_outage_after_secs = Some(secs);
+                tx.put(policy);
+                Ok(())
+            })
+            .await
+            .expect("host")
+            .expect("store the threshold");
+        let outage = || error(ErrorClass::ProviderOutage, None, None);
+        report(&daemon, &agent, outage()).await;
+        clock.advance(Duration::seconds(60));
+        report(&daemon, &agent, outage()).await;
+        let moved = pin(&daemon, &agent).account_key != first;
+        assert_eq!(moved, moves, "{secs}s");
+    }
+}
+
+#[tokio::test]
 async fn outage_failover_enforces_45s_minimum_and_emits_all_four_handoff_reasons() {
     let dir = TestDir::new("outage-45s-handoffs");
     let clock = clock();

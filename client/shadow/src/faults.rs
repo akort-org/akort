@@ -2,7 +2,7 @@ use chrono::Duration;
 
 use super::Shared;
 use super::atlas::{BEACON_FAILING_CHECK, PR_92, REQUEST_BEACON_CI};
-use super::routing::MoveCause;
+use super::routing::{MoveCause, outage_threshold_secs};
 use super::world::{World, bump, ts};
 use crate::v1::event::Change;
 use crate::{ClientError, v1};
@@ -317,13 +317,10 @@ impl World {
             .collect();
         for (account, since) in outages {
             for agent in self.pinned_to(&account) {
-                let threshold = self
-                    .policy_for(&agent)
-                    .map(|p| {
-                        let index = self.fallback.get(&agent).and_then(|s| s.chain_index);
-                        self.effective_trigger(&p, index)
-                    })
-                    .and_then(|t| t.on_provider_outage_after_secs);
+                let threshold = self.policy_for(&agent).and_then(|p| {
+                    let index = self.fallback.get(&agent).and_then(|s| s.chain_index);
+                    outage_threshold_secs(&p, &self.effective_trigger(&p, index))
+                });
                 if let Some(secs) = threshold {
                     let threshold_secs = i64::try_from(secs).unwrap_or(i64::MAX);
                     if (now - since).num_seconds() >= threshold_secs {
@@ -850,5 +847,29 @@ impl Shared {
             } => super::wave4_plan::inject_set_project_root(w, project_id, root_path)?,
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::ShadowBackend;
+    use crate::atlas::{AGENT_EVENTS, POLICY_CODEX_POOL};
+
+    #[tokio::test]
+    async fn an_outage_threshold_out_of_range_never_fails_over() {
+        let (backend, _) = ShadowBackend::atlas();
+        let mut world = backend.shared.world.lock();
+        let first = world.pins[AGENT_EVENTS].account_key.clone();
+        let now = world.now;
+        world.set_account(&first, |rec| rec.outage_since = Some(now));
+        let above = akort_proto::MAX_OUTAGE_FAILOVER_SECS + 1;
+        for (secs, moves) in [(0, false), (44, false), (above, false), (45, true)] {
+            let policy = world.policies.get_mut(POLICY_CODEX_POOL).expect("policy");
+            let trigger = policy.trigger.get_or_insert_default();
+            trigger.on_provider_outage_after_secs = Some(secs);
+            world.advance(60);
+            let moved = world.pins[AGENT_EVENTS].account_key != first;
+            assert_eq!(moved, moves, "{secs}s");
+        }
     }
 }
