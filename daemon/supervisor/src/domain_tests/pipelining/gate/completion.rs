@@ -8,7 +8,7 @@ use crate::error::Rejection;
 use crate::plan_engine::pipelining::command::TipAdmission;
 use crate::plan_engine::pipelining::test_support::completion_head;
 use crate::plan_engine::review_gates::{
-    CURRENT_PR_UNKNOWN, land_lane, lane_pr, mark_done, mark_done_admitted, mark_done_blockers,
+    land_lane, lane_pr, mark_done, mark_done_admitted, mark_done_blockers,
 };
 use crate::plan_engine::test_support::link_pr;
 
@@ -82,7 +82,7 @@ fn verify_at(tx: &mut Tx, head_sha: String) -> Result<(), Rejection> {
 }
 
 #[tokio::test]
-async fn an_unknown_current_pr_refuses_every_judgement_until_a_relink() {
+async fn a_lane_whose_pr_order_is_lost_is_refused_by_every_judgement() {
     in_tx(|tx| {
         landable(tx, true);
         tx.remove::<v1::PullRequest>("pr-a");
@@ -107,7 +107,10 @@ async fn an_unknown_current_pr_refuses_every_judgement_until_a_relink() {
         stage_check(tx).expect("248 binds the evidence");
 
         tx.internal().lane_pr_order.clear();
-        assert_eq!(reasons(tx, LANE), [CURRENT_PR_UNKNOWN, LINEAGE_UNPROVEN]);
+        assert_eq!(
+            reasons(tx, LANE),
+            ["lane_pr_order_corrupt", LINEAGE_UNPROVEN]
+        );
         let refusals = [
             mark_done(tx, &mark_done_request(LANE)).map(drop),
             mark_done(tx, &tip::witnessed(&head())).map(drop),
@@ -116,15 +119,11 @@ async fn an_unknown_current_pr_refuses_every_judgement_until_a_relink() {
             stage_check(tx),
         ];
         for (index, refused) in refusals.into_iter().enumerate() {
-            let refused = refused.expect_err("unknown");
-            assert_eq!(blocking_kind(&refused), Some(CURRENT_PR_UNKNOWN), "{index}");
+            let refused = refused.expect_err("no order");
+            assert_eq!(refused.code(), Some(IssueCode::GateBlocked), "{index}");
         }
+        assert_eq!(pr_id(tx), None);
         assert!(!is_done(tx, LANE));
-
-        assert_eq!(link(tx, 248), next);
-        assert_eq!(pr_id(tx), Some(next));
-        stage_check(tx).expect("bound again");
-        assert!(mark_done(tx, &mark_done_request(LANE)).is_ok());
     })
     .await;
 }

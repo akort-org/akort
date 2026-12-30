@@ -7,7 +7,6 @@ use rusqlite::{Connection, OptionalExtension};
 
 use super::pipelining::tip::TipAdmission;
 use super::pipelining::{gate, hooks, launch};
-use super::pr_order::PrUnknown;
 use super::{add_edge, add_node, check_evidence_ref, live_node, node_target, put_node};
 use super::{contracts, scope};
 use crate::error::{
@@ -27,8 +26,8 @@ pub use crate::families::{
 pub use crate::mission::control::STAGE_CHECK_UNMET;
 #[doc(hidden)]
 pub use crate::pr_evidence::bound_pr;
-pub use crate::pr_evidence::{CURRENT_PR_UNKNOWN, requires_pr};
-pub(crate) use crate::pr_evidence::{current_pr, current_pr_unknown};
+pub(crate) use crate::pr_evidence::current_pr;
+pub use crate::pr_evidence::requires_pr;
 pub(crate) use crate::review_binding::binding_subject;
 #[doc(hidden)]
 pub use crate::review_binding::{BindingMismatch, binding_matches};
@@ -671,7 +670,7 @@ pub(crate) fn is_merged(pr: &v1::PullRequest) -> bool {
     pr.queue_state == Some(v1::MergeQueueState::Merged as i32)
 }
 
-/// `current_pr` for display and lookups, also `None` when it is unknown; a decision must tell the two apart.
+/// `current_pr` for display and lookups, also `None` when the lane's PR order is corrupt; a decision must tell the two apart.
 pub fn lane_pr<'a>(state: &'a DaemonState, lane_id: &str) -> Option<&'a v1::PullRequest> {
     current_pr(state, lane_id).ok().flatten()
 }
@@ -700,7 +699,7 @@ fn pr_blockers(
     let pr = match current_pr(state, lane_id) {
         Ok(Some(pr)) => pr,
         missing => {
-            let reason = missing.map_or(CURRENT_PR_UNKNOWN, |_| "no_linked_pr");
+            let reason = missing.map_or("lane_pr_order_corrupt", |_| "no_linked_pr");
             out.push(blocker(env, lane_id, lane_ref, reason));
             return out;
         }
@@ -814,9 +813,7 @@ pub fn blockers_for(
                 )
             })
             .collect(),
-        "lane_blockers" | CURRENT_PR_UNKNOWN => {
-            lane_blockers(state, sql, env, &reference.id, None)?
-        }
+        "lane_blockers" => lane_blockers(state, sql, env, &reference.id, None)?,
         USE_LAND_LANE => mark_done_blockers(state, sql, env, &reference.id)?,
         MISSION_FENCED => mission_fenced_blockers(state, sql, env, &reference.id)?,
         _ => Vec::new(),
@@ -951,10 +948,12 @@ fn completion_rejection(
     if blockers.is_empty() {
         return Ok(None);
     }
-    let kind = [CURRENT_PR_UNKNOWN, USE_LAND_LANE]
-        .into_iter()
-        .find(|kind| blockers.iter().any(|b| b.reason_code == *kind))
-        .unwrap_or("lane_blockers");
+    let use_land_lane = blockers.iter().any(|b| b.reason_code == USE_LAND_LANE);
+    let kind = if use_land_lane {
+        USE_LAND_LANE
+    } else {
+        "lane_blockers"
+    };
     Err(gate_blocked(
         tx.make_ref(kind, &node.id, node.revision),
         blockers.len() as u64,
@@ -983,8 +982,7 @@ fn evidence_binds_to_head(
     attestation: &v1::LaneAttestation,
     record: &v1::RedBeforeGreen,
 ) -> Result<(), Rejection> {
-    let bound = bound_pr(tx.state(), node_id);
-    let bound = bound.map_err(|PrUnknown| current_pr_unknown(tx, node_id))?;
+    let bound = bound_pr(tx.state(), node_id)?;
     let on_pr_head = bound.is_none_or(|pr| pr.head_sha == attestation.head_sha);
     if record.green_at_sha == attestation.head_sha && on_pr_head {
         Ok(())

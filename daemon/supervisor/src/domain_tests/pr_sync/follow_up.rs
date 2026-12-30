@@ -335,39 +335,3 @@ async fn a_landing_of_a_removed_node_is_never_merged() {
         assert_eq!(stage_states(&daemon, HEAD), [Some(expected); 3]);
     }
 }
-
-/// Both PRs merged at HEAD before their order was recorded, each with a landing; no cleanup may pick one.
-#[tokio::test]
-async fn no_landing_finishes_a_lane_whose_current_pr_is_unknown() {
-    let (_s, daemon, vault) = seeded("land-unknown-pr").await;
-    edit(&daemon, |tx| {
-        unlinked_lane(tx);
-        for number in [249, 248] {
-            link(tx, number, HEAD, v1::MergeQueueState::Merged);
-            check(tx, number, HEAD, CheckStatus::Success);
-            stage_landing(tx, number, HEAD);
-        }
-        tx.internal().lane_pr_order.clear();
-    })
-    .await;
-    let forge = Recorder::default();
-    drain(&daemon, &forge, &vault).await;
-    for number in [249, 248] {
-        let recorded = [Some(FAILED), Some(OK), Some(FAILED)];
-        assert_eq!(stages(&daemon, number, HEAD), recorded, "{number}");
-    }
-    assert!(!mark_done(&daemon).await);
-    assert!(!lane_done(&daemon));
-    assert!(forge.merges.lock().unwrap().is_empty());
-
-    edit(&daemon, |tx| {
-        link(tx, 248, HEAD, v1::MergeQueueState::Merged)
-    })
-    .await;
-    for ordinal in [0, 2] {
-        retry_stage(&daemon, format!("{}:{ordinal}", key(248, HEAD))).await;
-    }
-    drain(&daemon, &forge, &vault).await;
-    assert_eq!(stages(&daemon, 248, HEAD), [Some(OK); 3]);
-    assert!(lane_done(&daemon));
-}

@@ -81,11 +81,8 @@ mod plan_engine {
     pub(crate) mod pipelining {
         pub(crate) use crate::pr_evidence as gate;
     }
-    pub(crate) mod pr_order {
-        pub(crate) use crate::pr_evidence::{PrUnknown, current};
-    }
     pub(crate) mod review_gates {
-        pub(crate) use crate::pr_evidence::{bound_pr, current_pr_unknown};
+        pub(crate) use crate::pr_evidence::bound_pr;
         pub(crate) use akort_daemon_authz::review_binding::binding_subject;
         pub(crate) use akort_daemon_routing::families::{
             WAITING_ON_CROSS_FAMILY_QUOTA, check_cross_family, context_window_for, family_of,

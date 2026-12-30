@@ -84,10 +84,8 @@ pub(super) fn verification(
         Some(dep.proof.as_ref().map_or(moved_to, |proof| &proof.tip))
     })?;
     let tip = marked_tip.unwrap_or(reconciled);
-    let Ok(bound) = plan_engine::review_gates::bound_pr(state, node_id) else {
-        let hint = crate::mcp::tools::next_step::current_pr_unknown_hint(node_id);
-        return Some((clip(hint), None));
-    };
+    // A corrupt PR order is logged where it is read, and `lane_verify` refuses it.
+    let bound = plan_engine::review_gates::bound_pr(state, node_id).ok()?;
     let pr_head = bound
         .map(|pr| pr.head_sha.as_str())
         .filter(|head| !head.is_empty() && *head != tip);

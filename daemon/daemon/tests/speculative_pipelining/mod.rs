@@ -6,7 +6,6 @@ mod durability;
 mod forge;
 mod landing;
 mod launch;
-mod legacy_prs;
 mod mcp;
 mod merge_bases;
 mod overtaken;

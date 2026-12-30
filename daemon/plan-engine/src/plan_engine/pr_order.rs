@@ -1,7 +1,6 @@
-//! Which of a lane's linked PRs is current: the last one linked. An order that was not recorded is unknown, never guessed.
+//! Which of a lane's linked PRs is current: the last one linked.
 
-use super::pipelining::gate;
-pub(crate) use crate::pr_evidence::{PrUnknown, current, linked};
+use crate::pr_evidence::linked;
 use crate::state::{DaemonState, ref_id};
 use crate::storage::Tx;
 
@@ -27,7 +26,7 @@ pub(super) fn on_linked(tx: &mut Tx, lane_id: &str, pr_id: &str) {
     let mut order = recorded.unwrap_or_else(|| {
         let ids = linked(state, lane_id).map(|pr| ref_id(&pr.r#ref));
         let earlier: Vec<String> = ids.filter(|id| id != pr_id).collect();
-        // The order among several earlier PRs is unknown, so only the new one is recorded.
+        // A lone earlier PR has no record; several without one are corrupt, and their order is not guessed.
         if earlier.len() == 1 {
             earlier
         } else {
@@ -36,14 +35,6 @@ pub(super) fn on_linked(tx: &mut Tx, lane_id: &str, pr_id: &str) {
     });
     order.push(pr_id.to_owned());
     store(tx, lane_id, order);
-}
-
-/// Linking a PR again is the explicit choice of a lane whose current PR is unknown; else it changes nothing.
-pub(super) fn on_relinked(tx: &mut Tx, lane_id: &str, pr_id: &str) {
-    let state = tx.state();
-    if gate::has_obligations(state, lane_id) && current(state, lane_id).is_err() {
-        store(tx, lane_id, vec![pr_id.to_owned()]);
-    }
 }
 
 /// Call once the row of an unlinked PR is gone.
