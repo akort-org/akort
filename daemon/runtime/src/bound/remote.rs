@@ -54,11 +54,6 @@ pub fn deliver_peer_message(tx: &mut Tx, request: &v1::DeliverPeerMessageRequest
             false => Accepted::intent(1, existing.r#ref.clone()),
         });
     }
-    // Pre-seam deliveries were keyed `origin:message_id` with no digest: unverifiable, so a conflict, never a replay.
-    let legacy_id = format!("{}:{}", request.origin_id, request.message_id);
-    if tx.get::<v1::HostReceipt>(&legacy_id).is_some() {
-        return Err(issue(IssueCode::IdempotencyConflict));
-    }
     let receipt = v1::HostReceipt {
         r#ref: Some(tx.make_ref("host_receipts", &id, 1)),
         origin_environment_id: request.origin_id.clone(),

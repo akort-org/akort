@@ -4850,7 +4850,6 @@ async fn wave4_rpcs_are_served_behind_authentication() {
     assert_eq!(refused.code(), tonic::Code::InvalidArgument, "{refused:?}");
 
     let mut browser = BrowserServiceClient::with_interceptor(channel.clone(), auth.clone());
-    assert!(akort_daemon::browser::PENDING_RPCS.is_empty());
     let invoke = browser
         .invoke_browser_tool(v1::BrowserToolRequest {
             target: Some(local()),
@@ -4969,13 +4968,6 @@ async fn wave4_rpcs_are_served_behind_authentication() {
         .await;
     assert_served(&adopt, "AdoptAgent");
     let adopt = adopt.expect("AdoptAgent returns a receipt").into_inner();
-    for pending in [
-        akort_daemon::ipc::PENDING_RPCS,
-        akort_daemon::browser::PENDING_RPCS,
-        akort_daemon::updater::PENDING_RPCS,
-    ] {
-        assert!(!pending.contains(&"AdoptAgent"));
-    }
     // This daemon has no workspace manager, so admission cannot collect the agent's worktree evidence.
     assert_rejected(&adopt, v1::IssueCode::Unsupported);
 

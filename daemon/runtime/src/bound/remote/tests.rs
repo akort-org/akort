@@ -12,22 +12,6 @@ impl Drop for TempDir {
     }
 }
 
-fn legacy_transfer_receipt(tx: &mut Tx, id: &str, message_id: &str) {
-    let receipt = v1::HostReceipt {
-        r#ref: Some(tx.make_ref("host_receipts", id, 1)),
-        origin_environment_id: PEER_ENV.into(),
-        message_id: message_id.into(),
-        payload_sha256: Vec::new(),
-        receipt: Some(v1::Receipt {
-            client_request_id: message_id.into(),
-            phase: Some(v1::ReceiptPhase::Completed as i32),
-            revision: 1,
-            ..Default::default()
-        }),
-    };
-    tx.put(receipt);
-}
-
 fn signed_delivery(
     key: &ed25519_dalek::SigningKey,
     here: &str,
@@ -174,15 +158,15 @@ async fn a_delivered_cancel_ack_applies_once_and_a_failed_apply_writes_no_receip
     daemon.shutdown();
 }
 
-/// A pre-seam delivery row, exactly as HEAD^ wrote it: colon key, Completed, no digest.
+/// A receipt at the peer key that carries no payload digest proves nothing about the delivery.
 #[tokio::test]
-async fn a_pre_seam_colon_keyed_delivery_is_a_conflict_never_a_replay() {
+async fn an_inbox_row_without_a_digest_is_a_conflict_never_a_replay() {
     let dir =
-        TempDir(std::env::temp_dir().join(format!("akort-remote-preseam-{}", std::process::id())));
+        TempDir(std::env::temp_dir().join(format!("akort-remote-nodigest-{}", std::process::id())));
     let daemon = crate::AkortDaemon::open(crate::DaemonConfig::new(&dir.0)).expect("open");
     let key = ed25519_dalek::SigningKey::from_bytes(&[8; 32]);
     let here = daemon.environment_id().to_owned();
-    let message_id = "m-legacy";
+    let message_id = "m-nodigest";
     let request = signed_delivery(
         &key,
         &here,
@@ -190,128 +174,30 @@ async fn a_pre_seam_colon_keyed_delivery_is_a_conflict_never_a_replay() {
         prost::Message::encode_to_vec(&v1::PeerPayload::default()),
     );
     let pin = peer_pin(&key);
-    let hashed = peer_message_key(PEER_ENV, message_id);
-    let (outcome, legacy_after, hashed_written) = daemon
+    let peer_key = peer_message_key(PEER_ENV, message_id);
+    let outcome = daemon
         .host(move |tx| {
             crate::mesh::pin_peer(tx, &pin, 0)?;
-            let id = format!("{PEER_ENV}:{message_id}");
-            let legacy = v1::HostReceipt {
-                r#ref: Some(tx.make_ref("host_receipts", &id, 1)),
+            tx.put(v1::HostReceipt {
+                r#ref: Some(tx.make_ref("host_receipts", &peer_key, 1)),
                 origin_environment_id: PEER_ENV.into(),
                 message_id: message_id.into(),
+                payload_sha256: Vec::new(),
                 receipt: Some(v1::Receipt {
                     client_request_id: message_id.into(),
                     phase: Some(v1::ReceiptPhase::Completed as i32),
                     revision: 1,
-                    result: request.payload_ref.clone(),
                     ..Default::default()
                 }),
-                ..Default::default()
-            };
-            tx.put(legacy.clone());
+            });
             tx.actor = PEER;
             tx.device = PEER;
-            let outcome = deliver_peer_message(tx, &request).map(|_| ());
-            Ok((
-                outcome,
-                tx.get::<v1::HostReceipt>(&id).cloned() == Some(legacy),
-                tx.get::<v1::HostReceipt>(&hashed).is_some(),
-            ))
+            Ok(deliver_peer_message(tx, &request).map(|_| ()))
         })
         .await
         .expect("host")
         .expect("tx");
     assert_eq!(outcome, Err(issue(IssueCode::IdempotencyConflict)));
-    assert!(legacy_after, "the legacy row is left untouched");
-    assert!(!hashed_written, "no new receipt, so nothing is re-applied");
-    daemon.shutdown();
-}
-
-/// Dismissal proof for the legacy-transfer collision: a legacy `transfer:` HostReceipt has an
-/// empty digest and a `:`-delimited id, while peer keys are hex; even a planted empty-digest row
-/// at the peer key is a conflict, never a replay.
-#[tokio::test]
-async fn peer_delivery_never_replays_a_legacy_transfer_receipt() {
-    let dir =
-        TempDir(std::env::temp_dir().join(format!("akort-remote-legacy-{}", std::process::id())));
-    let daemon = crate::AkortDaemon::open(crate::DaemonConfig::new(&dir.0)).expect("open");
-    let key = ed25519_dalek::SigningKey::from_bytes(&[8; 32]);
-    let here = daemon.environment_id().to_owned();
-    let message_id = "transfer:h1";
-    let legacy_id = format!("{PEER_ENV}:transfer:h1");
-    let peer_key = peer_message_key(PEER_ENV, message_id);
-    assert_ne!(peer_key, legacy_id);
-    assert!(
-        peer_key.bytes().all(|b| b.is_ascii_hexdigit()),
-        "peer keys are hex, so no `:`-delimited legacy id can equal one"
-    );
-
-    let payload = prost::Message::encode_to_vec(&v1::PeerPayload::default());
-    let sent_at_ms = 1_700_000_000_000;
-    let signature = akort_mesh::canon::sign(
-        &key,
-        &akort_mesh::canon::peer_envelope(&akort_mesh::canon::PeerEnvelopeFields {
-            origin_env_id: PEER_ENV,
-            destination_env_id: &here,
-            message_id,
-            sent_at_ms,
-            payload: &payload,
-        }),
-    );
-    let request = v1::DeliverPeerMessageRequest {
-        origin_id: PEER_ENV.into(),
-        message_id: message_id.into(),
-        payload_ref: Some(v1::Ref {
-            kind: "peer_payloads".into(),
-            id: message_id.into(),
-            ..Default::default()
-        }),
-        envelope: Some(v1::PeerEnvelope {
-            origin_env_id: PEER_ENV.into(),
-            destination_env_id: here,
-            message_id: message_id.into(),
-            sent_at: akort_mesh::canon::timestamp_from_ms(sent_at_ms).ok(),
-            payload,
-            origin_ed25519_sig: signature.to_vec(),
-        }),
-        ..Default::default()
-    };
-    let pin = crate::mesh::PeerPin {
-        env_id: PEER_ENV.into(),
-        ed25519_pub: key.verifying_key().to_bytes(),
-        noise_x25519_pub: [5; 32],
-        sealing_x25519_pub: [6; 32],
-        revoked: false,
-    };
-    let outcome = daemon
-        .host(move |tx| {
-            crate::mesh::pin_peer(tx, &pin, 0)?;
-            legacy_transfer_receipt(tx, &legacy_id, message_id);
-            tx.actor = PEER;
-            tx.device = PEER;
-            let beside_legacy = deliver_peer_message(tx, &request).map(|_| ());
-            let no_new_row = tx.get::<v1::HostReceipt>(&peer_key).is_none();
-            legacy_transfer_receipt(tx, &peer_key, message_id);
-            let on_planted = deliver_peer_message(tx, &request).map(|_| ());
-            Ok((beside_legacy, on_planted, no_new_row))
-        })
-        .await
-        .expect("host")
-        .expect("tx");
-    assert_eq!(
-        outcome.0,
-        Err(issue(IssueCode::IdempotencyConflict)),
-        "a legacy colon-keyed row is a conflict, never a replay"
-    );
-    assert_eq!(
-        outcome.1,
-        Err(issue(IssueCode::IdempotencyConflict)),
-        "an empty-digest row at the peer key is a conflict, not a replay"
-    );
-    assert!(
-        outcome.2,
-        "the conflicting legacy retry wrote no new receipt"
-    );
     daemon.shutdown();
 }
 

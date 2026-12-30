@@ -192,19 +192,6 @@ impl CommitDagCommitted {
             contract_count: input.contracts.len(),
         }
     }
-
-    pub fn fallback_replay(input: &CommitDagInput, revision: u64) -> Self {
-        let mut out = Self::from_validated(
-            input,
-            revision,
-            false,
-            CommitDagMetrics::default(),
-            Vec::new(),
-            input.nodes.iter().map(|n| n.id.clone()).collect(),
-        );
-        out.replayed = true;
-        out
-    }
 }
 
 impl CommitDagRejected {

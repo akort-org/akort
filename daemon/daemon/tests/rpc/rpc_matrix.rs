@@ -300,16 +300,7 @@ fn public_proto_rpcs() -> BTreeSet<String> {
     rpcs
 }
 
-fn pending_rpcs() -> BTreeSet<&'static str> {
-    akort_daemon::ipc::PENDING_RPCS
-        .iter()
-        .chain(akort_daemon::browser::PENDING_RPCS)
-        .chain(akort_daemon::updater::PENDING_RPCS)
-        .copied()
-        .collect()
-}
-
-/// A response downcast to `Receipt` when it is one, so pending commands can be told apart.
+/// A response downcast to `Receipt` when it is one, so stub answers can be told apart.
 fn receipt_of<T: Any>(value: T) -> Option<v1::Receipt> {
     (Box::new(value) as Box<dyn Any>)
         .downcast::<v1::Receipt>()
@@ -386,7 +377,7 @@ fn thread_window(thread: Option<&str>, entity: Option<&str>) -> Option<v1::Windo
     })
 }
 
-fn is_pending_answer(outcome: &Outcome) -> bool {
+fn is_stub_answer(outcome: &Outcome) -> bool {
     match outcome {
         Err(status) => status.code() == Code::Unimplemented,
         Ok(Some(receipt)) => {
@@ -809,7 +800,7 @@ async fn drive_streams(live: &Live, m: &mut Matrix) {
 }
 
 #[tokio::test]
-async fn every_public_rpc_is_served_and_pending_rpcs_stay_truthful() {
+async fn every_public_rpc_is_served() {
     let dir = TestDir::new("rpc-matrix");
     let live = Live::start(open_seeded(&dir, clock())).await;
     let mut m = Matrix::default();
@@ -845,51 +836,30 @@ async fn every_public_rpc_is_served_and_pending_rpcs_stay_truthful() {
         "the matrix must exercise exactly the declared public RPCs"
     );
 
-    let pending = pending_rpcs();
-    let rpc_names: BTreeSet<&str> = declared
-        .iter()
-        .map(|rpc| rpc.split('/').nth(1).expect("rpc"))
-        .collect();
-    for name in &pending {
-        assert!(
-            rpc_names.contains(name),
-            "PENDING_RPCS names unknown {name}"
-        );
-    }
-    let mut pending_seen = 0;
-    let mut violations = Vec::new();
-    for (rpc, outcome) in &m.0 {
-        let is_pending = pending.contains(rpc.split('/').nth(1).expect("rpc"));
-        pending_seen += usize::from(is_pending);
-        violations.extend(matrix_violations(rpc, outcome, is_pending));
-    }
+    let violations: Vec<String> =
+        m.0.iter()
+            .flat_map(|(rpc, outcome)| matrix_violations(rpc, outcome))
+            .collect();
     assert_eq!(violations, Vec::<String>::new());
-    assert_eq!(pending_seen, pending.len());
     live.shutdown().await;
 }
 
-/// Pending RPCs must answer like their stub and every other RPC must not.
-fn matrix_violations(rpc: &str, outcome: &Outcome, is_pending: bool) -> Vec<String> {
+/// Every way an RPC answers like an unwired stub.
+fn matrix_violations(rpc: &str, outcome: &Outcome) -> Vec<String> {
     let mut violations = Vec::new();
     if let Err(status) = outcome
         && status.message().contains(NOT_SERVED)
     {
         violations.push(format!("{rpc} answers not_served: {status:?}"));
     }
-    if is_pending != is_pending_answer(outcome) {
-        violations.push(if is_pending {
-            format!(
-                "{rpc} is in PENDING_RPCS but the Owner call did not reach its stub: {outcome:?}"
-            )
-        } else {
-            format!("{rpc} is not pending yet answers like a stub: {outcome:?}")
-        });
+    if is_stub_answer(outcome) {
+        violations.push(format!("{rpc} answers like a stub: {outcome:?}"));
     }
     violations
 }
 
 #[test]
-fn matrix_classifier_rejects_stub_answers_from_non_pending_rpcs() {
+fn matrix_classifier_rejects_stub_answers() {
     let stub_receipt = Ok(Some(v1::Receipt {
         phase: Some(v1::ReceiptPhase::Rejected as i32),
         issue: Some(v1::Issue {
@@ -901,18 +871,9 @@ fn matrix_classifier_rejects_stub_answers_from_non_pending_rpcs() {
     let unimplemented = Err(tonic::Status::unimplemented("stub"));
     let served = Ok(None);
     for stub in [&stub_receipt, &unimplemented] {
-        assert_eq!(
-            matrix_violations("S/Live", stub, false).len(),
-            1,
-            "{stub:?}"
-        );
-        assert!(
-            matrix_violations("S/Pending", stub, true).is_empty(),
-            "{stub:?}"
-        );
+        assert_eq!(matrix_violations("S/Live", stub).len(), 1, "{stub:?}");
     }
-    assert!(matrix_violations("S/Live", &served, false).is_empty());
-    assert_eq!(matrix_violations("S/Pending", &served, true).len(), 1);
+    assert!(matrix_violations("S/Live", &served).is_empty());
 }
 
 fn assert_code<T: std::fmt::Debug>(result: Result<T, tonic::Status>, code: Code, what: &str) {
@@ -1094,7 +1055,7 @@ async fn fetch_artifact_streams_from_the_configured_manifest_root_to_mission_age
 }
 
 #[tokio::test]
-async fn browser_reads_and_tools_deny_cross_mission_agents_before_the_stub() {
+async fn browser_reads_and_tools_deny_cross_mission_agents() {
     let dir = TestDir::new("rpc-matrix-browser-scope");
     let live = Live::start(open_seeded(&dir, clock())).await;
     let live_mission = || v1::Target {
@@ -1521,7 +1482,7 @@ async fn adopt_agent_admits_the_coordinator_and_denies_a_foreign_agent() {
 }
 
 #[tokio::test]
-async fn update_and_bridge_rpcs_are_owner_only_before_their_pending_stubs() {
+async fn update_and_bridge_rpcs_are_owner_only() {
     let dir = TestDir::new("rpc-matrix-owner-only");
     let live = Live::start(open_seeded(&dir, clock())).await;
     let agent = Agent::mint(&live.daemon, ids::AGENT_COORDINATOR, "coordinator").await;

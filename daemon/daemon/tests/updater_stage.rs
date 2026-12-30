@@ -13,7 +13,6 @@ use akort_daemon::daemon::{Actor, AkortDaemon, DaemonConfig};
 use akort_daemon::error::DaemonError;
 use akort_daemon::fixture::{at, ids};
 use akort_daemon::storage::{DATABASE_FILE, LATEST_SCHEMA_VERSION};
-use akort_daemon::updater;
 use akort_daemon::updater::control::{
     DESKTOP_HANDOFF_CLAIM_PREFIX, DESKTOP_HANDOFF_CONSUMED_FILE, DESKTOP_HANDOFF_FAILED_FILE,
     DESKTOP_HANDOFF_FILE, DESKTOP_HANDOFF_LOCK_FILE, DesktopHandoffRecord,
@@ -358,12 +357,7 @@ async fn disable_auto_stage(daemon: &AkortDaemon, owner: &Actor) -> u64 {
 }
 
 #[tokio::test]
-async fn updater_rpcs_are_no_longer_pending_and_owner_status_succeeds() {
-    assert!(
-        updater::PENDING_RPCS.is_empty(),
-        "updater::PENDING_RPCS must be empty once w4c-updater-download lands, got {:?}",
-        updater::PENDING_RPCS
-    );
+async fn owner_update_status_succeeds() {
     let dir = TempDir::new("status");
     let daemon = open_daemon(&dir);
     let owner = Actor::owner();

@@ -30,9 +30,6 @@ use crate::updater::stage::{
     read_file_bounded_nofollow_sync, reject_if_symlink, verify_staged_update_sync,
 };
 
-/// All `UpdateService` RPCs are implemented; none remain pending.
-pub const PENDING_RPCS: &[&str] = &[];
-
 pub const DESKTOP_HANDOFF_FILE: &str = "desktop-handoff.json";
 pub const DESKTOP_HANDOFF_LOCK_FILE: &str = ".desktop-handoff.lock";
 pub const DESKTOP_HANDOFF_CONSUMED_FILE: &str = ".desktop-handoff.consumed";

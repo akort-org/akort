@@ -85,8 +85,7 @@ type LogStream = Pin<Box<dyn Stream<Item = Result<v1::LogChunk, Status>> + Send 
 
 macro_rules! peer_mesh_service {
     (
-        stubs { $($method:ident($req:ty) -> $resp:ty => $rpc:ident;)* }
-        handled { $($hmethod:ident($hreq:ty) -> $hresp:ty => $hrpc:ident, $handler:path;)* }
+        $($method:ident($req:ty) -> $resp:ty => $rpc:ident, $handler:path;)*
     ) => {
         #[tonic::async_trait]
         impl PeerMeshService for AkortService {
@@ -94,12 +93,6 @@ macro_rules! peer_mesh_service {
             $(
                 async fn $method(&self, request: Request<$req>) -> Result<Response<$resp>, Status> {
                     self.authorize(&request, Rpc::$rpc).await?;
-                    Err(pending(stringify!($rpc)))
-                }
-            )*
-            $(
-                async fn $hmethod(&self, request: Request<$hreq>) -> Result<Response<$hresp>, Status> {
-                    self.authorize(&request, Rpc::$hrpc).await?;
                     $handler(self.daemon(), request).await.map(Response::new)
                 }
             )*
@@ -220,26 +213,22 @@ mod credential_rpc {
 }
 
 peer_mesh_service! {
-    stubs {
-    }
-    handled {
-        run_remote_command(v1::RunRemoteCommandRequest) -> v1::Receipt => RunRemoteCommand, super::remote_command::run_remote_command;
-        stream_remote_command_logs(v1::RemoteCommandLogRequest) -> LogStream => StreamRemoteCommandLogs, super::remote_command::stream_remote_command_logs;
-        negotiate_bundle_refs(v1::NegotiateBundleRefsRequest) -> v1::NegotiateBundleRefsResponse => NegotiateBundleRefs, dispatch_rpc::negotiate;
-        stream_git_bundle(Streaming<v1::BundleChunk>) -> v1::BundleReceipt => StreamGitBundle, dispatch_rpc::stream_git_bundle;
-        return_lane_bundle(Streaming<v1::BundleChunk>) -> v1::BundleReceipt => ReturnLaneBundle, dispatch::return_lane_bundle_rpc;
-        cancel_dispatch(v1::CancelDispatchRequest) -> v1::Receipt => CancelDispatch, dispatch_rpc::cancel;
-        force_fence_dispatch(v1::ForceFenceDispatchRequest) -> v1::Receipt => ForceFenceDispatch, dispatch_rpc::force_fence;
-        start_remote_lane(v1::StartRemoteLaneRequest) -> v1::Receipt => StartRemoteLane, peer_lane::start_remote_lane_rpc;
-        renew_dispatch_lease(v1::RenewDispatchLeaseRequest) -> v1::Receipt => RenewDispatchLease, peer_lane::renew_dispatch_lease_rpc;
-        forward_signed_command(v1::ForwardedCommandEnvelope) -> v1::Receipt => ForwardSignedCommand, super::forward::forward_signed_command;
-        forward_signed_read(v1::ForwardSignedReadRequest) -> v1::ForwardSignedReadResponse => ForwardSignedRead, super::signed_read::forward_signed_read;
-        push_credential_lease(v1::PushCredentialLeaseRequest) -> v1::Receipt => PushCredentialLease, credential_rpc::push_lease;
-        request_access_token(v1::RequestAccessTokenRequest) -> v1::RequestAccessTokenResponse => RequestAccessToken, credential_rpc::request_access_token;
-        revoke_token_lease(v1::RevokeTokenLeaseRequest) -> v1::Receipt => RevokeTokenLease, credential_rpc::revoke_lease;
-        set_credential_share(v1::SetCredentialShareRequest) -> v1::Receipt => SetCredentialShare, credential_rpc::set_share;
-        transfer_credential_owner(v1::TransferCredentialOwnerRequest) -> v1::Receipt => TransferCredentialOwner, credential_rpc::transfer_owner;
-        activate_credential_owner(v1::ActivateCredentialOwnerRequest) -> v1::Receipt => ActivateCredentialOwner, credential_rpc::activate_owner;
-        list_credential_grants(v1::ListCredentialGrantsRequest) -> v1::ListCredentialGrantsResponse => ListCredentialGrants, credential_rpc::list_grants;
-    }
+    run_remote_command(v1::RunRemoteCommandRequest) -> v1::Receipt => RunRemoteCommand, super::remote_command::run_remote_command;
+    stream_remote_command_logs(v1::RemoteCommandLogRequest) -> LogStream => StreamRemoteCommandLogs, super::remote_command::stream_remote_command_logs;
+    negotiate_bundle_refs(v1::NegotiateBundleRefsRequest) -> v1::NegotiateBundleRefsResponse => NegotiateBundleRefs, dispatch_rpc::negotiate;
+    stream_git_bundle(Streaming<v1::BundleChunk>) -> v1::BundleReceipt => StreamGitBundle, dispatch_rpc::stream_git_bundle;
+    return_lane_bundle(Streaming<v1::BundleChunk>) -> v1::BundleReceipt => ReturnLaneBundle, dispatch::return_lane_bundle_rpc;
+    cancel_dispatch(v1::CancelDispatchRequest) -> v1::Receipt => CancelDispatch, dispatch_rpc::cancel;
+    force_fence_dispatch(v1::ForceFenceDispatchRequest) -> v1::Receipt => ForceFenceDispatch, dispatch_rpc::force_fence;
+    start_remote_lane(v1::StartRemoteLaneRequest) -> v1::Receipt => StartRemoteLane, peer_lane::start_remote_lane_rpc;
+    renew_dispatch_lease(v1::RenewDispatchLeaseRequest) -> v1::Receipt => RenewDispatchLease, peer_lane::renew_dispatch_lease_rpc;
+    forward_signed_command(v1::ForwardedCommandEnvelope) -> v1::Receipt => ForwardSignedCommand, super::forward::forward_signed_command;
+    forward_signed_read(v1::ForwardSignedReadRequest) -> v1::ForwardSignedReadResponse => ForwardSignedRead, super::signed_read::forward_signed_read;
+    push_credential_lease(v1::PushCredentialLeaseRequest) -> v1::Receipt => PushCredentialLease, credential_rpc::push_lease;
+    request_access_token(v1::RequestAccessTokenRequest) -> v1::RequestAccessTokenResponse => RequestAccessToken, credential_rpc::request_access_token;
+    revoke_token_lease(v1::RevokeTokenLeaseRequest) -> v1::Receipt => RevokeTokenLease, credential_rpc::revoke_lease;
+    set_credential_share(v1::SetCredentialShareRequest) -> v1::Receipt => SetCredentialShare, credential_rpc::set_share;
+    transfer_credential_owner(v1::TransferCredentialOwnerRequest) -> v1::Receipt => TransferCredentialOwner, credential_rpc::transfer_owner;
+    activate_credential_owner(v1::ActivateCredentialOwnerRequest) -> v1::Receipt => ActivateCredentialOwner, credential_rpc::activate_owner;
+    list_credential_grants(v1::ListCredentialGrantsRequest) -> v1::ListCredentialGrantsResponse => ListCredentialGrants, credential_rpc::list_grants;
 }

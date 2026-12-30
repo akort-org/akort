@@ -1,15 +1,6 @@
 //! Browser bridge end to end: tab bindings, the per-call identity recheck, the external-origin
 //! `NeedsYou` gate, network redaction, and the real `akort-browser-host` over the local-IPC hub.
 
-#[test]
-fn no_browser_rpc_is_pending() {
-    assert!(
-        akort_daemon::browser::PENDING_RPCS.is_empty(),
-        "{:?}",
-        akort_daemon::browser::PENDING_RPCS
-    );
-}
-
 #[cfg(unix)]
 mod unix {
     use std::path::{Path, PathBuf};
