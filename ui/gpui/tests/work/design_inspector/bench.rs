@@ -17,12 +17,13 @@ use akort_gpui::views::design_inspector::loader::{LoadedDesign, load_design};
 use akort_gpui::views::design_inspector::picture_canvas::PictureCanvasState;
 use akort_gpui::views::design_inspector::{
     AkDesignPreviewState, ArtifactCacheKey, ArtifactFetchState, DesignInspectorUiState,
-    render_design_inspector, reset_ui_state, select_node,
+    render_design_inspector, reset_ui_state, select_node, trigger_approve,
 };
 use akort_gpui::views::details::render_details;
 use gpui::{
     AppContext as _, Bounds, Context, Entity, IntoElement, Modifiers, ParentElement, Pixels, Point,
-    Render, Styled, TestAppContext, VisualTestContext, Window, div, point, px,
+    Render, Styled, TestAppContext, VisualTestContext, Window, WindowHandle, WindowId, div, point,
+    px,
 };
 use parking_lot::{Mutex, MutexGuard};
 
@@ -143,7 +144,7 @@ fn snapshot_with(
 pub enum Surface {
     Inspector,
     Details,
-    /// Draws nothing, so that the inspector does not touch its state.
+    /// Draws nothing; closing the last inspector this way lets go of its designs.
     Nothing,
 }
 
@@ -253,6 +254,25 @@ impl<'a> Bench<'a> {
         self.draw();
     }
 
+    /// A second window on the same session, drawn once.
+    pub fn open_window(&mut self, surface: Surface) -> WindowHandle<InspectorHost> {
+        let session = self.session.clone();
+        let window = self
+            .vcx
+            .add_window(|_, _| InspectorHost { session, surface });
+        self.draw();
+        window
+    }
+
+    pub fn show_in(&mut self, window: WindowHandle<InspectorHost>, surface: Surface) {
+        let shown = window.update(self.vcx, |host, _, cx| {
+            host.surface = surface;
+            cx.notify();
+        });
+        shown.expect("the window is open");
+        self.draw();
+    }
+
     fn pump(&mut self, pass: u32) {
         self.rt.block_on(async {
             for _ in 0..16 {
@@ -311,7 +331,9 @@ impl<'a> Bench<'a> {
     pub fn until_previewed(&mut self) {
         self.until("the preview", |bench| {
             let design = match bench.ui(|ui| ui.akdesign_state.clone()) {
-                AkDesignPreviewState::Idle | AkDesignPreviewState::Loading { .. } => return false,
+                AkDesignPreviewState::Idle
+                | AkDesignPreviewState::Released { .. }
+                | AkDesignPreviewState::Loading { .. } => return false,
                 AkDesignPreviewState::Ready { design, .. } => design.ok(),
                 _ => None,
             };
@@ -320,9 +342,9 @@ impl<'a> Bench<'a> {
         self.draw();
     }
 
-    /// Whether the canvas holds a decoded picture of exactly `design`.
+    /// Whether a window has painted the picture of exactly `design`.
     pub fn is_picture_of(&mut self, design: &Arc<LoadedDesign>) -> bool {
-        self.canvas(|canvas| canvas.is_showing(design) && canvas.has_picture())
+        self.canvas(|canvas| canvas.is_showing(design) && canvas.was_painted())
     }
 
     pub fn load(&self, design: &DesignBundle) -> LoadedDesign {
@@ -392,6 +414,25 @@ impl<'a> Bench<'a> {
         run: impl FnOnce(&mut DesktopSession, &mut Context<DesktopSession>) -> T,
     ) -> T {
         self.session.update(self.vcx, run)
+    }
+
+    pub fn window_id(&mut self) -> WindowId {
+        self.vcx
+            .update(|window, _| window.window_handle().window_id())
+    }
+
+    /// What approving `key` in the first window without the button would do.
+    pub fn approve(&mut self, key: &ArtifactCacheKey) -> Result<(), &'static str> {
+        let window = self.window_id();
+        self.approve_in(window, key)
+    }
+
+    pub fn approve_in(
+        &mut self,
+        window: WindowId,
+        key: &ArtifactCacheKey,
+    ) -> Result<(), &'static str> {
+        self.on_session(|s, cx| trigger_approve(s, key, window, cx))
     }
 
     pub fn status(&mut self) -> String {

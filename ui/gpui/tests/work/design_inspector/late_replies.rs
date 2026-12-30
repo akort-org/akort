@@ -4,7 +4,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use akort_client::shadow::atlas::NODE_MAP_VIEW;
-use akort_gpui::views::design_inspector::{pin_block, select_node, trigger_approve};
+use akort_gpui::views::design_inspector::{pin_block, select_node};
 use gpui::{TestAppContext, point, px};
 use tokio::sync::oneshot;
 
@@ -104,8 +104,7 @@ fn retry_an_unanswered_decision(cx: &mut TestAppContext, decide: impl FnOnce(&mu
     pass_a_minute(&mut bench);
     assert_eq!(bench.status(), WAITING);
     let key = key_of(&version(1, &first_design()));
-    let second = bench.on_session(|s, cx| trigger_approve(s, &key, cx));
-    assert_eq!(second, Err(WAITING));
+    assert_eq!(bench.approve(&key), Err(WAITING));
 
     bench.on_session(|_, cx| {
         select_node(None, cx);

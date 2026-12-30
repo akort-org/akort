@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use akort_gpui::views::design_inspector::{confirm_feedback, pin_block, trigger_approve};
+use akort_gpui::views::design_inspector::{confirm_feedback, pin_block};
 use gpui::{TestAppContext, point, px};
 
 use super::bench::{
@@ -25,8 +25,7 @@ fn a_newer_revision_is_offered_and_must_be_reviewed_before_approval(cx: &mut Tes
     assert_eq!(bench.approvals(), []);
     assert_eq!(bench.ui(|ui| ui.feedback_mode), None);
     let unseen = key_of(&version(2, &second_design()));
-    let direct = bench.on_session(|s, cx| trigger_approve(s, &unseen, cx));
-    assert_eq!(direct, Err("Open this version first"));
+    assert_eq!(bench.approve(&unseen), Err("Open this version first"));
 
     bench.click("design-review-newer");
     bench.click("design-approve");

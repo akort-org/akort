@@ -264,6 +264,39 @@ fn a_platform_that_cannot_draw_offers_no_retry(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn a_preview_closed_and_reopened_is_requested_again(cx: &mut TestAppContext) {
+    let design = first_design();
+    let hero = file(PROJECT_ATLAS, "designs/hero.akd");
+    let mut bench = Bench::start(cx, Surface::Inspector);
+    bench.client.serve(&design);
+    open_answered(&mut bench, &hero, preview_of("Hero 1", &design));
+
+    bench.show(Surface::Nothing);
+    let AkDesignPreviewState::Released { source, .. } = state(&mut bench) else {
+        panic!("the closed preview is still held");
+    };
+    assert_eq!(source, hero);
+    assert!(!bench.canvas(|canvas| canvas.has_picture()));
+    bench.settle();
+    assert_eq!(preview_requests(&bench), 1, "nothing is asked while closed");
+
+    bench.client.push_preview(preview_of("Hero 2", &design));
+    bench.show(Surface::Inspector);
+    bench.until_previewed();
+    let AkDesignPreviewState::Ready {
+        source,
+        response,
+        design: Ok(_),
+        ..
+    } = state(&mut bench)
+    else {
+        panic!("the preview is not ready");
+    };
+    assert_eq!((source, response.title.as_str()), (hero, "Hero 2"));
+    assert_eq!((preview_requests(&bench), fetches(&bench)), (2, 2));
+}
+
+#[gpui::test]
 fn select_node_clears_akdesign_mode_and_restores_gate_view(cx: &mut TestAppContext) {
     let mut bench = Bench::start(cx, Surface::Details);
     bench.arrive(linked("figma://file/abc"));

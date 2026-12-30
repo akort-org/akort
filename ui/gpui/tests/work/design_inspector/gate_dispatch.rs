@@ -72,9 +72,10 @@ fn design_gate_approve_revise_waive_revoke_dispatch_against_shadow(cx: &mut Test
     assert_eq!(receipts(&bench), before);
 
     let shown = bench.ui(|ui| ui.displayed.clone()).expect("on screen").key;
+    let window = bench.window_id();
     bench.on_session(|s, cx| {
-        assert_eq!(trigger_approve(s, &shown, cx), Ok(()));
-        let second = trigger_approve(s, &shown, cx);
+        assert_eq!(trigger_approve(s, &shown, window, cx), Ok(()));
+        let second = trigger_approve(s, &shown, window, cx);
         assert_eq!(
             second,
             Err("Sending your approval"),
