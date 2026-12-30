@@ -4,11 +4,6 @@ use akort_proto::v1::event::Change;
 use crate::state::DaemonState;
 use crate::storage::change_identity;
 
-#[doc(hidden)]
-pub fn is_scheduled_task_kind(kind: &str) -> bool {
-    matches!(kind, "scheduled_tasks" | "scheduled_task")
-}
-
 /// Where an event belongs, fixed at commit (a deletion keeps its row's last scope) for live and replay.
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct EventScope {
@@ -192,7 +187,7 @@ pub fn event_scope(state: &DaemonState, change: &Change) -> EventScope {
             scope.entities.push(lead.recovery_id.clone());
         }
         Change::Deleted(r) | Change::Invalidated(r) => match kind.as_str() {
-            "project" | "projects" => scope.project_id = Some(r.id.clone()),
+            "projects" => scope.project_id = Some(r.id.clone()),
             "missions" => {
                 scope.mission_id = Some(r.id.clone());
                 scope.project_id = mission_project(state, &r.id);
@@ -224,7 +219,7 @@ pub fn event_scope(state: &DaemonState, change: &Change) -> EventScope {
                     }
                 }
             }
-            kind if is_scheduled_task_kind(kind) => {
+            "scheduled_tasks" => {
                 if let Some(task) = state.get::<v1::ScheduledTask>(&r.id) {
                     if !task.project_id.is_empty() {
                         scope.project_id = Some(task.project_id.clone());
