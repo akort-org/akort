@@ -15,8 +15,8 @@ fn activity_service_and_messages_match_wire_contract() {
     assert_rpc(
         "ActivityService",
         "GetActivity",
-        ".akort.v1.GetActivityRequest",
-        ".akort.v1.ActivityJournal",
+        "GetActivityRequest",
+        "ActivityJournal",
     );
 
     assert_enum(
@@ -125,6 +125,9 @@ fn activity_service_and_messages_match_wire_contract() {
 
     let req = message("GetActivityRequest");
     assert_field(&req, "target", 1, Type::Message, Some(".akort.v1.Target"));
+
+    assert_eq!(req.field.len(), 1, "GetActivity has no pages");
+    assert_eq!(req.field[0].label(), Label::Optional, "one target");
 
     let journal = message("ActivityJournal");
     assert_field(
