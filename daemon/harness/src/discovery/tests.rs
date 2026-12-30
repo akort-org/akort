@@ -270,11 +270,22 @@ async fn a_request_without_a_usable_account_fails_with_that_reason() {
 async fn requests_of_an_earlier_boot_are_answered() {
     let mut rig = Rig::started().await;
     rig.sync.take().expect("running").stop().await;
-    let (named, legacy) = (rig.ask("codex").await, rig.ask("codex").await);
-    let id = legacy.clone();
+    let asked = rig.ask("codex").await;
+    rig.start().await;
+    assert_eq!(rig.settled(&asked).await.phase(), ReceiptPhase::Failed);
+    let open = crate::internal::read_sql(&rig.daemon, pending_listings).await;
+    assert_eq!(open.expect("ledger"), []);
+}
+
+#[tokio::test]
+async fn a_request_that_does_not_name_its_asker_is_closed_without_an_answer() {
+    let mut rig = Rig::started().await;
+    rig.sync.take().expect("running").stop().await;
+    let nameless = rig.ask("codex").await;
+    let id = nameless.clone();
     rig.write(move |tx| {
         let changed = tx.sql.execute(
-            "UPDATE outbox SET payload = x'', intent_key = 'discover:codex:' || ?1
+            "UPDATE outbox SET payload = x''
              WHERE kind = 'discover_models' AND instr(intent_key, ?1)",
             [id],
         );
@@ -282,9 +293,8 @@ async fn requests_of_an_earlier_boot_are_answered() {
     })
     .await;
     rig.start().await;
-    for asked in [&named, &legacy] {
-        assert_eq!(rig.settled(asked).await.phase(), ReceiptPhase::Failed);
-    }
+    rig.barrier().await;
+    assert_eq!(rig.receipt(&nameless).await.phase(), ReceiptPhase::Accepted);
     let open = crate::internal::read_sql(&rig.daemon, pending_listings).await;
     assert_eq!(open.expect("ledger"), []);
 }

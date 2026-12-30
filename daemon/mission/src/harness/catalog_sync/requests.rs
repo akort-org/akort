@@ -10,8 +10,6 @@ use crate::outbox::OUTBOX_KIND_DISCOVER_MODELS;
 use crate::state::Entity;
 use crate::storage::{Tx, lookup_receipt};
 
-const LISTING_METHOD: &str = "DiscoverModelsRequest";
-
 /// Whose `DiscoverModels` receipt a listing settles.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListingRequester {
@@ -25,7 +23,7 @@ pub struct ListingRequester {
 pub struct ListingIntent {
     pub intent_key: String,
     pub harness_key: String,
-    /// `None` when no single receipt can be told to be the asker's.
+    /// `None` when the payload does not name the asker, so no receipt can be settled.
     requester: Option<ListingRequester>,
 }
 
@@ -65,49 +63,21 @@ pub fn pending_listings(sql: &Connection) -> Result<Vec<ListingIntent>, DaemonEr
             ))
         })?
         .collect::<Result<Vec<(String, String, Option<Vec<u8>>)>, _>>()?;
-    rows.into_iter()
+    Ok(rows
+        .into_iter()
         .map(|(intent_key, harness_key, payload)| {
-            let requester = match payload.as_deref() {
-                None | Some([]) => legacy_requester(sql, &intent_key, &harness_key)?,
-                Some(bytes) => serde_json::from_slice(bytes)
-                    .inspect_err(|error| {
-                        tracing::warn!(%intent_key, %error, "a model listing request has an unreadable payload");
-                    })
-                    .ok(),
-            };
-            Ok(ListingIntent {
+            let requester = serde_json::from_slice(payload.as_deref().unwrap_or_default())
+                .inspect_err(|error| {
+                    tracing::warn!(%intent_key, %error, "a model listing request has an unreadable payload");
+                })
+                .ok();
+            ListingIntent {
                 intent_key,
                 harness_key,
                 requester,
-            })
+            }
         })
-        .collect()
-}
-
-/// Requests queued before the payload named the asker carry the request id in their key alone.
-fn legacy_requester(
-    sql: &Connection,
-    intent_key: &str,
-    harness_key: &str,
-) -> Result<Option<ListingRequester>, DaemonError> {
-    let Some(request_id) = intent_key.strip_prefix(&format!("discover:{harness_key}:")) else {
-        return Ok(None);
-    };
-    let mut stmt = sql.prepare(
-        "SELECT actor, device_id FROM receipts
-         WHERE client_request_id = ?1 AND method = ?2 LIMIT 2",
-    )?;
-    let mut askers = stmt
-        .query_map(params![request_id, LISTING_METHOD], |row| {
-            Ok(ListingRequester {
-                actor: row.get(0)?,
-                device_id: row.get(1)?,
-                client_request_id: request_id.to_owned(),
-            })
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    let only = askers.pop();
-    Ok(only.filter(|_| askers.is_empty()))
+        .collect())
 }
 
 /// Closes one request and its receipt: `Completed` with the harness, or `Failed` with the reason.
