@@ -150,6 +150,9 @@ impl tonic::server::NamedService for Fake<5> {
 impl tonic::server::NamedService for Fake<6> {
     const NAME: &'static str = "akort.v1.PlanService";
 }
+impl tonic::server::NamedService for Fake<7> {
+    const NAME: &'static str = "akort.v1.ActivityService";
+}
 
 impl<const SERVICE: u8> Service<http::Request<tonic::body::Body>> for Fake<SERVICE> {
     type Response = http::Response<tonic::body::Body>;
@@ -211,7 +214,8 @@ impl Harness {
                 .add_service(Fake::<3>(routes.clone()))
                 .add_service(Fake::<4>(routes.clone()))
                 .add_service(Fake::<5>(routes.clone()))
-                .add_service(Fake::<6>(routes))
+                .add_service(Fake::<6>(routes.clone()))
+                .add_service(Fake::<7>(routes))
                 .serve_with_incoming(ReceiverStream::new(conn_rx))
                 .await;
         });
@@ -285,10 +289,10 @@ async fn every_extended_rpc_reaches_its_path_with_auth_headers() {
     let auth = GrpcAuth::owner("desktop-local", "secret-token");
     let transport = harness.transport(Some(auth)).await;
     let sent = call_all(&transport).await;
-    assert_eq!(sent.len(), 28);
+    assert_eq!(sent.len(), 29);
 
     let calls = harness.calls();
-    assert_eq!(calls.len(), 28);
+    assert_eq!(calls.len(), 29);
     for (call, (path, body)) in calls.iter().zip(&sent) {
         assert_eq!(&call.path, path);
         assert_eq!(&call.body, body, "{path}");
@@ -330,7 +334,7 @@ async fn every_extended_rpc_reaches_its_path_with_auth_headers() {
 async fn pairing_only_transport_refuses_every_extended_rpc() {
     let mut transport = GrpcTransport::lazy("grpc://127.0.0.1:1").unwrap();
     transport.pairing_only = true;
-    assert_eq!(refuse_all(&transport).await, 28);
+    assert_eq!(refuse_all(&transport).await, 29);
 }
 
 #[tokio::test]

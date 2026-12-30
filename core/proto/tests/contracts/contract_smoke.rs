@@ -15,7 +15,7 @@ mod waves;
 
 pub(crate) use waves::assert_rpc;
 
-const FILES: [&str; 17] = [
+const FILES: [&str; 18] = [
     "akort/v1/common.proto",
     "akort/v1/project.proto",
     "akort/v1/mission.proto",
@@ -33,9 +33,10 @@ const FILES: [&str; 17] = [
     "akort/v1/update.proto",
     "akort/v1/schedule.proto",
     "akort/v1/desktop.proto",
+    "akort/v1/activity.proto",
 ];
 
-const SERVICES: [&str; 16] = [
+const SERVICES: [&str; 17] = [
     "ProjectService",
     "MissionService",
     "TreeService",
@@ -52,6 +53,7 @@ const SERVICES: [&str; 16] = [
     "UpdateService",
     "ScheduleService",
     "DesktopService",
+    "ActivityService",
 ];
 
 fn akort_files() -> Vec<FileDescriptorProto> {
@@ -130,7 +132,7 @@ pub(crate) fn assert_field(
 }
 
 #[test]
-fn descriptor_set_contains_exactly_the_seventeen_akort_files() {
+fn descriptor_set_contains_exactly_the_eighteen_akort_files() {
     let files = akort_files();
     let names: BTreeSet<&str> = files.iter().map(|file| file.name()).collect();
     assert_eq!(names, FILES.into_iter().collect());
@@ -160,7 +162,7 @@ fn descriptor_set_contains_exactly_the_seventeen_akort_files() {
 }
 
 #[test]
-fn exactly_sixteen_services_and_only_allowlisted_rpcs_stream() {
+fn exactly_seventeen_services_and_only_allowlisted_rpcs_stream() {
     let services: Vec<_> = akort_files()
         .into_iter()
         .flat_map(|file| file.service)

@@ -42,6 +42,7 @@ service_stubs! {
     schedule_service_client::ScheduleServiceClient, schedule_service_server::ScheduleServiceServer::ScheduleService;
     docs_service_client::DocsServiceClient, docs_service_server::DocsServiceServer::DocsService;
     desktop_service_client::DesktopServiceClient, desktop_service_server::DesktopServiceServer::DesktopService;
+    activity_service_client::ActivityServiceClient, activity_service_server::ActivityServiceServer::ActivityService;
 }
 
 #[test]
