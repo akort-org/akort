@@ -918,6 +918,7 @@ pub fn set_agent_route(tx: &mut Tx, request: &v1::SetAgentRouteRequest) -> Decis
         // Asking for the pin a parked dispatch already has decides nothing: its card still stands.
         if !has_parked_dispatch(tx, &request.agent_id) {
             supersede_pending_route(tx, &request.agent_id, pin)?;
+            on_route_landed(tx, &request.agent_id)?;
         }
         return Ok(Accepted::completed(pin.generation, pin.r#ref.clone()));
     }
@@ -1297,7 +1298,7 @@ pub(crate) fn on_route_landed(tx: &mut Tx, agent_id: &str) -> Result<(), crate::
     if queued && turn_settled(tx, agent_id) {
         set_agent_state(tx, agent_id, AgentState::Waiting)?;
     }
-    crate::mission::delivery::start_queued_work(tx, agent_id)?;
+    crate::mission::waves::wake_if_idle(tx, agent_id)?;
     if let Some(mission_id) = mission_of_agent(tx.state(), agent_id) {
         refresh_mission(tx, &mission_id);
     }
@@ -1585,7 +1586,8 @@ pub(crate) fn parked_decision(
     Ok(parked_switch_card(tx, agent_id)?.and_then(|(_, decision)| decision))
 }
 
-/// The agents that wait for `account_key`: with a parked route on it, or Queued on their pin.
+/// The agents that wait for `account_key`: with a parked route on it, Queued on their pin, or with queued messages
+/// and no pin at all.
 pub(crate) fn waiting_on_account(tx: &Tx, account_key: &str) -> Vec<String> {
     let parked = tx.internal_ref().agents.iter().filter(|(_, meta)| {
         let pending = meta.pending_route.as_ref();
@@ -1595,9 +1597,14 @@ pub(crate) fn waiting_on_account(tx: &Tx, account_key: &str) -> Vec<String> {
         let agent = tx.get::<v1::Agent>(agent_id);
         pin.account_key == account_key && agent.and_then(agent_state) == Some(AgentState::Queued)
     });
+    let unpinned = tx.rows::<v1::Agent>().keys().filter(|agent_id| {
+        tx.get::<v1::Pin>(agent_id).is_none()
+            && crate::mission::delivery::has_waiting_items(tx, agent_id)
+    });
     let parked = parked.map(|(agent_id, _)| agent_id.clone());
     let waiting: std::collections::BTreeSet<String> = parked
         .chain(queued.map(|(agent_id, _)| agent_id.clone()))
+        .chain(unpinned.cloned())
         .collect();
     waiting.into_iter().collect()
 }

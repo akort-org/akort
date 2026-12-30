@@ -41,14 +41,29 @@ pub(super) fn ensure_send_route(tx: &mut Tx, agent_id: &str) -> Result<SendRoute
     if route_pending(tx, agent_id) {
         return Ok(SendRoute::Pending);
     }
-    let migrated = crate::harness::session_store::read_migrated_thread_meta(tx.sql(), agent_id);
-    let (provider, model) = migrated
-        .map(|meta| (meta.source_provider, meta.source_model))
-        .unwrap_or_default();
+    let (provider, model) = migrated_route(tx, agent_id);
     if pin_best_route(tx, agent_id, provider.as_deref(), model.as_deref())? {
         return Ok(SendRoute::Installed);
     }
     Ok(SendRoute::Missing(missing_reason(tx, agent_id)?))
+}
+
+fn migrated_route(tx: &Tx, agent_id: &str) -> (Option<String>, Option<String>) {
+    crate::harness::session_store::read_migrated_thread_meta(tx.sql(), agent_id)
+        .map(|meta| (meta.source_provider, meta.source_model))
+        .unwrap_or_default()
+}
+
+/// Why [`ensure_send_route`] would find no route for an unpinned agent now; `None` when it would.
+pub(super) fn missing_route(tx: &Tx, agent_id: &str) -> Result<Option<&'static str>, Rejection> {
+    if awaits_repin(tx, agent_id) || route_pending(tx, agent_id) {
+        return Ok(None);
+    }
+    let (provider, model) = migrated_route(tx, agent_id);
+    match best_route(tx, agent_id, provider.as_deref(), model.as_deref())? {
+        Some(_) => Ok(None),
+        None => missing_reason(tx, agent_id).map(Some),
+    }
 }
 
 fn awaits_repin(tx: &Tx, agent_id: &str) -> bool {

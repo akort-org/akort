@@ -682,17 +682,55 @@ fn write_fresh_watermark(
     }
 }
 
+/// One session row as a context clear found it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct ClearedHandle {
+    harness_key: String,
+    provider_key: String,
+    account_key: String,
+    session_gen: i64,
+    /// The clear wrote this row; there was none.
+    inserted: bool,
+    checkpoint_ref: Option<String>,
+    /// What a hibernated row lost: its native session, resume attempt, channel, process group and bind token.
+    native: Option<[Option<String>; 5]>,
+}
+
+impl ClearedHandle {
+    fn of(handle: &SessionHandle) -> Self {
+        let native = (handle.state == HandleState::Hibernated).then(|| {
+            [
+                handle.external_session_id.clone(),
+                handle.resume_attempt_id.clone(),
+                handle.control_channel_uri.clone(),
+                handle.process_group_token.clone(),
+                handle.session_bind_token.clone(),
+            ]
+        });
+        Self {
+            harness_key: handle.key.harness_key.clone(),
+            provider_key: handle.key.provider_key.clone(),
+            account_key: handle.key.account_key.clone(),
+            session_gen: handle.session_gen,
+            inserted: false,
+            checkpoint_ref: handle.checkpoint_ref.clone(),
+            native,
+        }
+    }
+}
+
+/// Marks everything the agent's sessions hold through `committed` as discarded; returns the rows as they were.
 pub(crate) fn write_fresh_watermark_for_agent(
     tx: &Tx,
     agent_id: &str,
     committed: i64,
-) -> Result<(), Rejection> {
+) -> Result<Vec<ClearedHandle>, Rejection> {
     let handles = store::list_for_agent(tx.sql, agent_id).map_err(|_| unsupported())?;
     let marker = format!("{FRESH_CHECKPOINT_PREFIX}{committed}");
-    let mut covered_pin = false;
     let pin_key = tx
         .get::<v1::Pin>(agent_id)
         .map(|pin| Route::of_pin(pin).session_key(agent_id));
+    let mut cleared = Vec::with_capacity(handles.len() + 1);
     for handle in &handles {
         if handle
             .checkpoint_ref
@@ -701,9 +739,7 @@ pub(crate) fn write_fresh_watermark_for_agent(
         {
             return Err(issue(IssueCode::GateBlocked));
         }
-        if pin_key.as_ref() == Some(&handle.key) {
-            covered_pin = true;
-        }
+        cleared.push(ClearedHandle::of(handle));
         if handle.state == HandleState::Hibernated {
             tx.sql
                 .execute(
@@ -729,9 +765,91 @@ pub(crate) fn write_fresh_watermark_for_agent(
         }
     }
     if let Some(key) = pin_key
-        && !covered_pin
+        && !handles.iter().any(|handle| handle.key == key)
     {
         write_fresh_watermark(tx, &key, None, committed)?;
+        cleared.push(ClearedHandle {
+            harness_key: key.harness_key,
+            provider_key: key.provider_key,
+            account_key: key.account_key,
+            session_gen: 0,
+            inserted: true,
+            checkpoint_ref: None,
+            native: None,
+        });
+    }
+    Ok(cleared)
+}
+
+/// Puts back what [`write_fresh_watermark_for_agent`] overwrote through `committed`. A row that a runtime has since
+/// moved keeps its new session and only loses the mark, so the next turn replays the history again.
+pub(crate) fn restore_cleared_handles(
+    tx: &Tx,
+    agent_id: &str,
+    committed: i64,
+    cleared: &[ClearedHandle],
+) -> Result<(), Rejection> {
+    let marker = format!("{FRESH_CHECKPOINT_PREFIX}{committed}");
+    for row in cleared {
+        let key = params![
+            agent_id,
+            row.harness_key,
+            row.provider_key,
+            row.account_key,
+            marker,
+            row.session_gen
+        ];
+        if row.inserted {
+            let removed = tx.sql.execute(
+                "DELETE FROM session_handles
+                 WHERE agent_id = ?1 AND harness_key = ?2 AND provider_key = ?3 AND account_key = ?4
+                   AND checkpoint_ref = ?5 AND session_gen = ?6 AND state = 'closed'",
+                key,
+            );
+            if removed.map_err(sql_failed)? == 1 {
+                continue;
+            }
+        }
+        if let Some([external, resume, channel, group, bind]) = &row.native {
+            tx.sql
+                .execute(
+                    "UPDATE session_handles
+                     SET external_session_id = ?7, resume_attempt_id = ?8, control_channel_uri = ?9,
+                         process_group_token = ?10, session_bind_token = ?11
+                     WHERE agent_id = ?1 AND harness_key = ?2 AND provider_key = ?3 AND account_key = ?4
+                       AND checkpoint_ref = ?5 AND session_gen = ?6 AND state = 'hibernated'",
+                    params![
+                        agent_id,
+                        row.harness_key,
+                        row.provider_key,
+                        row.account_key,
+                        marker,
+                        row.session_gen,
+                        external,
+                        resume,
+                        channel,
+                        group,
+                        bind
+                    ],
+                )
+                .map_err(sql_failed)?;
+        }
+        tx.sql
+            .execute(
+                "UPDATE session_handles SET checkpoint_ref = CASE WHEN session_gen = ?6 THEN ?7 END
+                 WHERE agent_id = ?1 AND harness_key = ?2 AND provider_key = ?3 AND account_key = ?4
+                   AND checkpoint_ref = ?5",
+                params![
+                    agent_id,
+                    row.harness_key,
+                    row.provider_key,
+                    row.account_key,
+                    marker,
+                    row.session_gen,
+                    row.checkpoint_ref
+                ],
+            )
+            .map_err(sql_failed)?;
     }
     Ok(())
 }

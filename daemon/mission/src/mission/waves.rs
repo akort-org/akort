@@ -505,12 +505,17 @@ fn outbox_state(tx: &Tx, intent_key: &str) -> Result<Option<String>, Rejection> 
         .map_err(sql_err)
 }
 
+/// Settles the parked route if it may land, then starts the next queued message; `true` when one started.
+pub(super) fn start_next_work(tx: &mut Tx, agent_id: &str) -> Result<bool, Rejection> {
+    super::blockers::retry_parked_route(tx, agent_id)?;
+    super::delivery::start_queued_work(tx, agent_id)
+}
+
 /// The one retry of everything an agent waits with: its parked route, then its queue, then its inbox. A queued or
 /// running turn drains the inbox itself; otherwise an idle agent gets one ordinary Send for it.
 #[doc(hidden)]
 pub fn wake_if_idle(tx: &mut Tx, agent_id: &str) -> Result<(), Rejection> {
-    super::blockers::retry_parked_route(tx, agent_id)?;
-    if super::delivery::start_queued_work(tx, agent_id)? {
+    if start_next_work(tx, agent_id)? {
         return Ok(());
     }
     // A wake Send now would be the open work that keeps a decided route from landing; its landing wakes the agent.

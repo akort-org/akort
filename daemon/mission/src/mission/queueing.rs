@@ -4,10 +4,12 @@ use akort_proto::v1;
 use akort_proto::v1::IssueCode;
 use rusqlite::{OptionalExtension, params};
 
+use super::citations::remove_owner_item;
+use super::delivery::undo_fresh_context;
 use super::start_gate::{Start, StartWait, start_waits};
 use super::{
-    ClaimSettlement, MAX_QUEUE_PREVIEW, bump, decode_claimed_intent, fail_claim, mission_of_agent,
-    thread_agent, truncate_utf8,
+    ClaimSettlement, MAX_QUEUE_PREVIEW, SteerDraft, bump, decode_claimed_intent, fail_claim,
+    mission_of_agent, thread_agent, truncate_utf8,
 };
 use crate::error::{Rejection, invalid, issue, not_found};
 use crate::state::{QueuedSendMeta, ref_id};
@@ -113,6 +115,63 @@ pub(super) fn withdraw(
 ) -> Result<bool, Rejection> {
     tracing::info!(agent_id = %settlement.agent_id, intent_key = %settlement.intent_key, ?wait, "queued work withdrawn");
     fail_claim(tx, settlement, wait.refusal().into_issue(), None)
+}
+
+/// Undoes a claim nothing was delivered under: the item, or a Steer's own draft, is queued again, and what promoting
+/// it wrote goes away. The queue is then the only place the message is.
+pub(super) fn return_to_queue(
+    tx: &mut Tx,
+    settlement: &ClaimSettlement,
+    hold: bool,
+) -> Result<(), Rejection> {
+    let mut returned = false;
+    if let Some(item_id) = &settlement.promoted_item_id
+        && let Some(mut item) = tx.get::<v1::QueueItem>(item_id).cloned()
+        && [&settlement.command_id, &settlement.intent_key]
+            .iter()
+            .any(|claim| item.claim_id.as_ref() == Some(claim))
+    {
+        bump(&mut item.r#ref);
+        item.claim_id = None;
+        item.held |= hold;
+        tx.put(item);
+        returned = true;
+    }
+    if let Some((thread_id, draft)) = settlement.draft.clone() {
+        restore_draft(tx, thread_id, draft);
+        returned = true;
+    }
+    if !returned {
+        return Ok(());
+    }
+    if let Some(message) = settlement
+        .result_ref
+        .as_ref()
+        .filter(|result| result.kind == "transcript")
+    {
+        remove_owner_item(tx, &message.id)?;
+    }
+    match &settlement.cleared_context {
+        Some(cleared) => undo_fresh_context(tx, &settlement.agent_id, cleared),
+        None => Ok(()),
+    }
+}
+
+/// OD1: a Steer that never ran comes back as the thread's first queued item, held so it is not sent unasked.
+fn restore_draft(tx: &mut Tx, thread_id: String, draft: SteerDraft) {
+    let id = tx.next_id("queue");
+    let order_key = format!("a{:012}", tx.internal_ref().sequence);
+    tx.put(v1::QueueItem {
+        r#ref: Some(tx.make_ref("queue", &id, 1)),
+        thread_id,
+        order_key,
+        message_ref: Some(draft.message),
+        origin_device: tx.device.to_owned(),
+        held: true,
+        claim_id: None,
+        text_preview: draft.preview,
+    });
+    tx.internal().queued_send_meta.insert(id, draft.meta);
 }
 
 /// Queues a spawn's task on `child` without starting it: the scheduler, or the child's next turn end, does that.

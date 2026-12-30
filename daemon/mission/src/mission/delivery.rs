@@ -10,17 +10,17 @@ use super::citations::{
     validate_send_request_in_tx,
 };
 use super::queueing::{claim_item, put_item, read_queued, read_sealed_text, send_meta};
-use super::start_gate::{Start, start_waits, waits_for_wave};
+use super::start_gate::{Start, StartWait, start_waits, waits_for_wave};
 use super::{
-    AgentOutboxPayload, ENVELOPE_DRAFT, ENVELOPE_DRAFT_META, ENVELOPE_DRAFT_PREVIEW,
-    ENVELOPE_FRESH_CONTEXT, ENVELOPE_PROMOTED_ITEM, MAX_QUEUE_PREVIEW, OUTBOX_KIND_SEND,
-    OUTBOX_KIND_STEER, close_unsettled_sends, encode_intent, expect_revision, meta,
-    mission_of_agent, refresh_mission, repin_after_stop, require_current_turn, revision,
+    AgentOutboxPayload, ENVELOPE_CLEARED_CONTEXT, ENVELOPE_DRAFT, ENVELOPE_DRAFT_META,
+    ENVELOPE_DRAFT_PREVIEW, ENVELOPE_FRESH_CONTEXT, ENVELOPE_PROMOTED_ITEM, MAX_QUEUE_PREVIEW,
+    OUTBOX_KIND_SEND, OUTBOX_KIND_STEER, close_unsettled_sends, encode_intent, expect_revision,
+    meta, mission_of_agent, refresh_mission, repin_after_stop, require_current_turn, revision,
     send_intent_key, set_agent_state, steer_intent_key, target, thread_agent, truncate_utf8,
     unsettled_send_or_restart, with_envelope,
 };
 use crate::clock::ts;
-use crate::error::{DaemonError, Rejection, invalid, issue, not_found, revision_conflict};
+use crate::error::{Rejection, invalid, issue, not_found, revision_conflict};
 use crate::scheduler;
 use crate::state::{QueuedSendMeta, agent_state, ref_id};
 use crate::storage::{Accepted, Decision, Tx};
@@ -93,11 +93,21 @@ fn encode_meta(
     (tx.actor.to_owned(), device, target_bytes, result_bytes)
 }
 
+/// Everything a context clear changed, so an undelivered message that asked for it can take it back.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct ClearedContext {
+    marker_item_id: String,
+    watermark: u64,
+    prior_watermark: Option<u64>,
+    prior_pending: bool,
+    handles: Vec<crate::handoff::ClearedHandle>,
+}
+
 pub(crate) fn apply_fresh_context_in_tx(
     tx: &mut Tx,
     agent: &v1::Agent,
     cmd_id: &str,
-) -> Result<v1::Ref, Rejection> {
+) -> Result<(v1::Ref, ClearedContext), Rejection> {
     let agent_id = ref_id(&agent.r#ref);
     let ordinal = next_ordinal(tx, &agent.thread_id)?;
     let item_id = tx.next_id("transcript");
@@ -124,11 +134,34 @@ pub(crate) fn apply_fresh_context_in_tx(
         citations: Vec::new(),
     });
     let watermark = i64::try_from(ordinal).unwrap_or(i64::MAX);
-    crate::handoff::write_fresh_watermark_for_agent(tx, &agent_id, watermark)?;
+    let handles = crate::handoff::write_fresh_watermark_for_agent(tx, &agent_id, watermark)?;
     let meta = tx.internal().agents.entry(agent_id).or_default();
-    meta.pending_fresh_context = true;
-    meta.fresh_context_watermark = Some(ordinal);
-    Ok(marker_ref)
+    let cleared = ClearedContext {
+        marker_item_id: item_id,
+        watermark: ordinal,
+        prior_watermark: meta.fresh_context_watermark.replace(ordinal),
+        prior_pending: std::mem::replace(&mut meta.pending_fresh_context, true),
+        handles,
+    };
+    Ok((marker_ref, cleared))
+}
+
+/// Undoes exactly what [`apply_fresh_context_in_tx`] did, unless a later clear replaced it.
+pub(super) fn undo_fresh_context(
+    tx: &mut Tx,
+    agent_id: &str,
+    cleared: &ClearedContext,
+) -> Result<(), Rejection> {
+    tx.remove::<v1::TranscriptItem>(&cleared.marker_item_id);
+    let watermark = i64::try_from(cleared.watermark).unwrap_or(i64::MAX);
+    crate::handoff::restore_cleared_handles(tx, agent_id, watermark, &cleared.handles)?;
+    if let Some(meta) = tx.internal().agents.get_mut(agent_id)
+        && meta.fresh_context_watermark == Some(cleared.watermark)
+    {
+        meta.fresh_context_watermark = cleared.prior_watermark;
+        meta.pending_fresh_context = cleared.prior_pending;
+    }
+    Ok(())
 }
 
 #[doc(hidden)]
@@ -153,7 +186,7 @@ pub fn clear_context(tx: &mut Tx, request: &v1::ClearContextRequest) -> Decision
         .unwrap_or_else(|| tx.next_id("clear"));
     Ok(Accepted::completed(
         1,
-        Some(apply_fresh_context_in_tx(tx, &agent, &cmd_id)?),
+        Some(apply_fresh_context_in_tx(tx, &agent, &cmd_id)?.0),
     ))
 }
 
@@ -165,6 +198,18 @@ pub fn send(tx: &mut Tx, request: &v1::SendRequest) -> Decision {
     check_send_fences(tx, request, &agent)?;
     let attachments = resolve_attachments(tx, &request.attachment_refs)?;
     let agent_id = ref_id(&agent.r#ref);
+    // A queued message is written before anything asks for a route: having none is a reason to wait, not to refuse it.
+    // Auto queues only where it could not start at once anyway; to an idle agent it needs a route, like a plain Send.
+    let queues = match mode {
+        Some(SendDeliveryMode::Queue) => true,
+        Some(SendDeliveryMode::Auto) => is_blocked(tx, &agent, &agent_id)?,
+        _ => false,
+    };
+    if queues {
+        let accepted =
+            enqueue_queued_send(tx, &agent, &stored_target, request, message, attachments)?;
+        return promote_into(tx, &agent_id, accepted);
+    }
     // A Steer joins a turn that already runs; every other mode may start one, so it needs a route first.
     if mode != Some(SendDeliveryMode::Steer) {
         match ensure_send_route(tx, &agent_id)? {
@@ -175,7 +220,13 @@ pub fn send(tx: &mut Tx, request: &v1::SendRequest) -> Decision {
     }
     let agent = tx.get::<v1::Agent>(&agent_id).cloned().unwrap_or(agent);
     match mode {
-        None => {
+        // The route that just landed may have started something else.
+        Some(SendDeliveryMode::Auto) if is_blocked(tx, &agent, &agent_id)? => {
+            let accepted =
+                enqueue_queued_send(tx, &agent, &stored_target, request, message, attachments)?;
+            promote_into(tx, &agent_id, accepted)
+        }
+        None | Some(SendDeliveryMode::Auto | SendDeliveryMode::Queue) => {
             if is_blocked(tx, &agent, &agent_id)? {
                 return Err(issue(IssueCode::GateBlocked));
             }
@@ -189,30 +240,6 @@ pub fn send(tx: &mut Tx, request: &v1::SendRequest) -> Decision {
                 attachments,
                 SendOrigin::Owner,
             )
-        }
-        Some(SendDeliveryMode::Auto) => {
-            if is_blocked(tx, &agent, &agent_id)? {
-                let accepted =
-                    enqueue_queued_send(tx, &agent, &stored_target, request, message, attachments)?;
-                // An idle agent has no turn end to promote its queue.
-                promote_into(tx, &agent_id, accepted)
-            } else {
-                let text = read_sealed_text(tx, &message, &stored_target)?;
-                dispatch_send_body(
-                    tx,
-                    &agent,
-                    request,
-                    Some(message),
-                    text,
-                    attachments,
-                    SendOrigin::Owner,
-                )
-            }
-        }
-        Some(SendDeliveryMode::Queue) => {
-            let accepted =
-                enqueue_queued_send(tx, &agent, &stored_target, request, message, attachments)?;
-            promote_into(tx, &agent_id, accepted)
         }
         Some(SendDeliveryMode::Steer) => {
             if request.fresh_context {
@@ -253,9 +280,27 @@ pub fn send(tx: &mut Tx, request: &v1::SendRequest) -> Decision {
     }
 }
 
-/// Promotes the next queued item, then refreshes `accepted`: a promotion or a hold may have moved the item just queued.
+/// Routes the agent for the owner, starts what may start, then refreshes `accepted`: the item just queued may have
+/// moved. One that waits for a route says so on the receipt and in the thread.
 fn promote_into(tx: &mut Tx, agent_id: &str, mut accepted: Accepted) -> Decision {
-    start_queued_work(tx, agent_id)?;
+    match ensure_send_route(tx, agent_id)? {
+        SendRoute::Installed => scheduler::on_route_landed(tx, agent_id)?,
+        SendRoute::Pinned | SendRoute::Pending | SendRoute::Missing(_) => {
+            super::waves::wake_if_idle(tx, agent_id)?;
+        }
+    }
+    if let Some(wait @ StartWait::NoRoute { .. }) = start_waits(tx, agent_id, Start::NextTurn)?
+        && let Some(agent) = tx.get::<v1::Agent>(agent_id).cloned()
+        && !waiting_items(tx, &agent.thread_id).is_empty()
+    {
+        if waiting_items(tx, &agent.thread_id).len() == 1 {
+            let marker_id = tx.next_id("marker");
+            let turn_id = current_turn(tx, agent_id);
+            let label = format!("Not delivered yet: {}", wait.reason());
+            put_marker(tx, &agent, turn_id, marker_id, label)?;
+        }
+        accepted.issue = Some(wait.refusal().into_issue());
+    }
     if let Some(ref_id_str) = accepted.result.as_ref().map(|r| r.id.clone())
         && let Some(updated) = tx.get::<v1::QueueItem>(&ref_id_str)
     {
@@ -358,9 +403,10 @@ fn dispatch_send_body(
         SendOrigin::Promoted(_) => format!("promote-{}", tx.next_id("send")),
         SendOrigin::Goal => format!("create-{}", owner_id(tx)),
     };
-    if request.fresh_context {
-        apply_fresh_context_in_tx(tx, agent, &cmd_id)?;
-    }
+    let cleared = match request.fresh_context {
+        true => Some(apply_fresh_context_in_tx(tx, agent, &cmd_id)?.1),
+        false => None,
+    };
     let turn_id = format!("turn-{agent_id}-{}", next_ordinal(tx, &agent.thread_id)?);
     let payload_text = format_turn_payload(&full_text, &attachments, &request.citations);
     let result = put_owner_item(
@@ -403,8 +449,9 @@ fn dispatch_send_body(
         revision: turn_gen,
     };
     let mut bytes = encode_intent(tx, &agent_id, &payload)?;
-    if request.fresh_context {
+    if let Some(cleared) = &cleared {
         bytes = with_envelope(&bytes, ENVELOPE_FRESH_CONTEXT, &true)?;
+        bytes = with_envelope(&bytes, ENVELOPE_CLEARED_CONTEXT, cleared)?;
     }
     if let Some(item_id) = &promoted_item_id {
         bytes = with_envelope(&bytes, ENVELOPE_PROMOTED_ITEM, item_id)?;
@@ -496,9 +543,9 @@ fn enqueue_steer(
         .request_id
         .map(str::to_owned)
         .unwrap_or_else(|| tx.next_id("steer"));
-    // SafeRestart defers context clear until `begin_safe_restart_in_tx` owns the next turn.
+    // Only a SafeRestart may clear context, and only once `begin_safe_restart_in_tx` owns the next turn.
     if request.fresh_context && method != v1::SteerMethod::SafeRestart {
-        apply_fresh_context_in_tx(tx, agent, &cmd_id)?;
+        return Err(invalid());
     }
     let turn_gen = tx
         .internal()
@@ -625,9 +672,6 @@ pub(super) fn mark_undelivered(
         format!("Not delivered: {reason}"),
     )
 }
-
-const ROUTING_FAILED_REASON: &str =
-    "The daemon could not choose an account for this thread. Send it again.";
 
 /// Tells the Owner, in the thread, that a runtime which may still run holds the thread's messages back.
 pub fn mark_held(tx: &mut Tx, agent_id: &str, reason: &str) -> Result<(), Rejection> {
@@ -778,45 +822,35 @@ fn promote_first(
     Ok(false)
 }
 
-/// Starts the agent's oldest queued message if the start gate lets it; `false` when nothing started.
+/// The agent has a message that could start: queued, unheld and unclaimed.
+pub(crate) fn has_waiting_items(tx: &Tx, agent_id: &str) -> bool {
+    tx.get::<v1::Agent>(agent_id).is_some_and(|agent| {
+        tx.rows::<v1::QueueItem>()
+            .values()
+            .any(|item| item.thread_id == agent.thread_id && item.claim_id.is_none() && !item.held)
+    })
+}
+
+/// Starts the agent's oldest queued message if the start gate lets it; `false` when nothing started. An error is
+/// internal and fails the caller's transaction; everything else is a reason to wait.
 pub(crate) fn start_queued_work(tx: &mut Tx, agent_id: &str) -> Result<bool, Rejection> {
-    if let Some(wait) = start_waits(tx, agent_id, Start::NextTurn)? {
-        tracing::debug!(%agent_id, ?wait, "queued work waits");
-        return Ok(false);
-    }
     let Some(agent) = tx.get::<v1::Agent>(agent_id).cloned() else {
-        return Ok(false);
-    };
-    let Some(meta) = tx.internal_ref().agents.get(agent_id).cloned() else {
         return Ok(false);
     };
     let candidates = waiting_items(tx, &agent.thread_id);
     if candidates.is_empty() {
         return Ok(false);
     }
-    // Never an error: this runs inside a resume, a settle or an edit, which must stand.
-    let route = tx
-        .savepoint(|tx| ensure_send_route(tx, agent_id).map_err(DaemonError::from))
-        .map_err(|_| issue(IssueCode::Unsupported))?
-        .unwrap_or_else(|error| {
-            tracing::error!(%agent_id, %error, "routing a queued Send failed");
-            SendRoute::Missing(ROUTING_FAILED_REASON)
-        });
-    match route {
-        SendRoute::Pinned | SendRoute::Installed => {}
-        // A re-pin carries Sends that are already in the outbox, not queue items.
-        SendRoute::Pending if meta.awaiting_repin => {}
-        // The owner decision or the scheduler that pins the agent promotes its queue itself.
-        SendRoute::Pending => return Ok(false),
+    if let Some(wait) = start_waits(tx, agent_id, Start::NextTurn)? {
+        tracing::debug!(%agent_id, ?wait, "queued work waits");
+        return Ok(false);
+    }
+    match ensure_send_route(tx, agent_id)? {
+        // A resumed agent's re-pin is pending; its Send waits for that pin in the outbox.
+        SendRoute::Pinned | SendRoute::Installed | SendRoute::Pending => {}
         SendRoute::Missing(reason) => {
-            tracing::warn!(%agent_id, reason, "queued Sends held: the agent has no route");
-            for item in candidates {
-                hold_queued_item(tx, item);
-            }
-            let marker_id = tx.next_id("marker");
-            let label = format!("Not delivered: {reason}");
-            mark_queue_held(tx, &agent, meta.turn_id, marker_id, label);
-            return Ok(false);
+            tracing::error!(%agent_id, reason, "the start gate admitted an agent without a route");
+            return Err(issue(IssueCode::Unsupported));
         }
     }
     promote_first(tx, &agent, candidates)

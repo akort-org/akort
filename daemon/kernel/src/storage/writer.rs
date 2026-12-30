@@ -304,6 +304,8 @@ impl Writer {
                 if notify_process_effects {
                     self.process_effects_notify.notify_one();
                 }
+                #[cfg(any(test, feature = "test-support"))]
+                self.check_commit(envelope.method)?;
                 Ok(Ok(receipt))
             }
             Err(error) => {
@@ -319,6 +321,8 @@ impl Writer {
         &mut self,
         decide: impl FnOnce(&mut Tx) -> Result<R, crate::error::Rejection>,
     ) -> Result<Result<R, crate::error::Rejection>, DaemonError> {
+        #[cfg(any(test, feature = "test-support"))]
+        let what = std::any::type_name_of_val(&decide);
         let now = self.clock.now();
         let sql = self
             .conn
@@ -393,6 +397,8 @@ impl Writer {
                 if notify_process_effects {
                     self.process_effects_notify.notify_one();
                 }
+                #[cfg(any(test, feature = "test-support"))]
+                self.check_commit(what)?;
                 Ok(Ok(value))
             }
             Err(error) => {
@@ -400,6 +406,42 @@ impl Writer {
                 Err(error)
             }
         }
+    }
+
+    /// Runs the installed [`super::commit_check`] over what was just committed, in a transaction that writes nothing.
+    #[cfg(any(test, feature = "test-support"))]
+    fn check_commit(&mut self, what: &str) -> Result<(), DaemonError> {
+        let Some(check) = super::commit_check::installed() else {
+            return Ok(());
+        };
+        let sql = self.conn.transaction()?;
+        let found = check(&Tx {
+            state: &mut self.state.write(),
+            sql: &sql,
+            now: self.clock.now(),
+            env: &self.env,
+            actor: "commit-check",
+            device: "commit-check",
+            request_id: None,
+            next_cursor: self.head + 1,
+            undo: Vec::new(),
+            writes: Vec::new(),
+            events: Vec::new(),
+            settled_receipts: Vec::new(),
+            outbox: Vec::new(),
+            wake_outbox: false,
+            internal_backup: None,
+            epoch: &self.epoch,
+            flushed: Flushed::default(),
+            fatal: None,
+            failed: None,
+            file_lock_before: Default::default(),
+            mesh_effects: Vec::new(),
+            rollback_hooks: RollbackHooks::default(),
+        });
+        drop(sql);
+        super::commit_check::report(what, found);
+        Ok(())
     }
 
     fn publish(&mut self, batch: CommitBatch) {

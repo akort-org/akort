@@ -35,7 +35,7 @@ pub(super) async fn set_paused(daemon: &AkortDaemon, paused: bool) {
     assert_eq!(rejected_with(&receipt), None, "{receipt:?}");
 }
 
-async fn queue_message(daemon: &AkortDaemon, agent: &str) {
+pub(super) async fn queue_message(daemon: &AkortDaemon, agent: &str) {
     let body = stage_task(target_of(daemon, agent), "queued task");
     let staged = daemon.submit(&Actor::owner(), body).await.expect("stage");
     let request = v1::SendRequest {
@@ -150,7 +150,7 @@ async fn set_source_enabled(daemon: &AkortDaemon, enabled: bool) {
     assert_eq!(changed, 1);
 }
 
-async fn choose_route(daemon: &AkortDaemon, agent: &str) -> v1::Receipt {
+pub(super) async fn choose_route(daemon: &AkortDaemon, agent: &str) -> v1::Receipt {
     let request = v1::SetAgentRouteRequest {
         meta: owner_meta(target_of(daemon, agent), 0),
         agent_id: agent.to_owned(),

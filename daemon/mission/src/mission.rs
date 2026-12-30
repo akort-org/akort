@@ -42,6 +42,8 @@ pub mod blockers;
 pub mod citations;
 pub mod control;
 pub mod delivery;
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) mod queue_invariant;
 mod queueing;
 pub mod rotation;
 pub(crate) mod start_gate;
@@ -417,6 +419,7 @@ pub struct ClaimedAgentIntent {
     revision: u64,
     draft: Option<SteerDraft>,
     promoted_send_item_id: Option<String>,
+    cleared_context: Option<delivery::ClearedContext>,
 }
 
 /// A Steer's own message, restored to the queue if it never executes (OD1).
@@ -1083,10 +1086,6 @@ pub fn steer(tx: &mut Tx, request: &v1::SteerRequest) -> Decision {
         .request_id
         .map(str::to_owned)
         .unwrap_or_else(|| tx.next_id("steer"));
-    // SafeRestart defers context clear until `begin_safe_restart_in_tx` owns the next turn.
-    if fresh_context && method != v1::SteerMethod::SafeRestart {
-        delivery::apply_fresh_context_in_tx(tx, &agent, &command_id)?;
-    }
     // SafeRestart bumps the generation only once the runner proved the old attempt settled.
     let turn_generation = tx
         .internal()
@@ -1636,6 +1635,7 @@ pub fn resume_agent(tx: &mut Tx, request: &v1::ResumeAgentRequest) -> Decision {
             release_hold(tx, &agent_id, hold)?;
         }
         request_session_recovery(tx, &agent_id)?;
+        waves::wake_if_idle(tx, &agent_id)?;
     }
     refresh_mission(tx, &mission_id);
     Ok(Accepted::intent(rev, agent.r#ref))
@@ -2321,7 +2321,14 @@ pub fn begin_safe_restart_in_tx(
             }
             _ => (tx.next_id("clear"), None),
         };
-        delivery::apply_fresh_context_in_tx(tx, &agent, &cmd_id)?;
+        let (_, cleared) = delivery::apply_fresh_context_in_tx(tx, &agent, &cmd_id)?;
+        let stamped = with_envelope(&stamped, ENVELOPE_CLEARED_CONTEXT, &cleared)?;
+        tx.sql
+            .execute(
+                "UPDATE outbox SET payload = ?2 WHERE intent_key = ?1",
+                params![intent_key, stamped],
+            )
+            .map_err(|_| issue(IssueCode::Unsupported))?;
         if let Some(item_id) = owner_item_id
             && let Some(mut owner_item) = tx
                 .transcripts()
@@ -2508,6 +2515,7 @@ fn decode_claimed_intent(
     let mut intent = decode_outbox_payload(intent_key, claim_generation, payload_bytes)?;
     intent.draft = decode_steer_draft(&intent.dispatch.intent_key, payload_bytes)?;
     intent.promoted_send_item_id = envelope::<String>(payload_bytes, ENVELOPE_PROMOTED_ITEM);
+    intent.cleared_context = envelope(payload_bytes, ENVELOPE_CLEARED_CONTEXT);
     Ok(intent)
 }
 
@@ -2549,6 +2557,8 @@ pub(super) const ENVELOPE_DRAFT_META: &str = "draft_meta";
 pub(super) const ENVELOPE_DRAFT_PREVIEW: &str = "draft_preview";
 pub(super) const ENVELOPE_PROMOTED_ITEM: &str = "promoted_item_id";
 pub const ENVELOPE_FRESH_CONTEXT: &str = "fresh_context";
+/// The [`delivery::ClearedContext`] of a message that cleared the context when it was promoted or began.
+const ENVELOPE_CLEARED_CONTEXT: &str = "cleared_context";
 /// The turn generation a SafeRestart Steer began; it owns that generation from then on.
 pub(crate) const ENVELOPE_SAFE_RESTART: &str = "safe_restart_gen";
 /// The claim generation whose delivery was reserved; nothing reaches a runtime before it is stamped.
@@ -2809,6 +2819,7 @@ fn decode_outbox_payload(
                 revision: 0,
                 draft: None,
                 promoted_send_item_id: None,
+                cleared_context: None,
             });
         }
     };
@@ -2880,6 +2891,7 @@ fn decode_outbox_payload(
                 revision,
                 draft: None,
                 promoted_send_item_id: None,
+                cleared_context: None,
             })
         }
         AgentOutboxPayload::Send {
@@ -2914,6 +2926,7 @@ fn decode_outbox_payload(
             revision,
             draft: None,
             promoted_send_item_id: None,
+            cleared_context: None,
         }),
         AgentOutboxPayload::RestartAgent {
             agent_id,
@@ -2950,6 +2963,7 @@ fn decode_outbox_payload(
                 revision,
                 draft: None,
                 promoted_send_item_id: None,
+                cleared_context: None,
             })
         }
     }
@@ -3184,6 +3198,7 @@ pub fn revalidate_for_dispatch(
         && !waves::copy_into_send(tx, &intent_key, &item.dispatch.agent_id, payload_text)?
     {
         finish_claim(tx, &intent_key, claim_generation, "done")?;
+        waves::wake_if_idle(tx, &item.dispatch.agent_id)?;
         return Ok(Ok(None));
     }
     Ok(Ok(Some(item)))
@@ -3283,6 +3298,7 @@ pub struct ClaimSettlement {
     target: Option<v1::Target>,
     result_ref: Option<v1::Ref>,
     revision: u64,
+    cleared_context: Option<delivery::ClearedContext>,
 }
 
 impl ClaimedAgentIntent {
@@ -3342,6 +3358,7 @@ impl ClaimedAgentIntent {
             target: self.target.clone(),
             result_ref: self.result_ref.clone(),
             revision: self.revision,
+            cleared_context: self.cleared_context.clone(),
         }
     }
 }
@@ -3481,6 +3498,7 @@ pub fn fail_restart(
                 .iter()
                 .any(|code| rejection.issue().code == Some(*code as i32)) =>
         {
+            waves::wake_if_idle(tx, &agent_id)?;
             Ok(RestartEnd::Failed)
         }
         Err(rejection) => Err(rejection),
@@ -3594,6 +3612,7 @@ pub fn settle_dispatched(
         && s.origin != turn_fence(tx, agent_id)
     {
         close_send(tx, &s.intent_key, true, "stale")?;
+        waves::wake_if_idle(tx, &s.agent_id)?;
         return Ok(Dispatched::Settled);
     }
     if !finish_claim(tx, &s.intent_key, s.claim_generation, "done")? {
@@ -3658,27 +3677,16 @@ fn fail_claim(
     let agent_id = s.agent_id.clone();
     // A failed restart's turn is settled right after, and that settlement retries.
     let retries = s.restart_turn.is_none();
+    let wake = s.intent_key.starts_with(waves::WAKE_KEY_PREFIX);
     let from_queue = s.promoted_item_id.is_some();
     // A stale fence or a reason to wait proves the item never ran, so it returns to the queue as it was.
     let returns = [IssueCode::StaleTurn, IssueCode::GateBlocked]
         .iter()
         .any(|code| failure.code == Some(*code as i32));
     let withdrawn = failure.code == Some(IssueCode::GateBlocked as i32);
-    if let Some(qid) = s.promoted_item_id
-        && let Some(mut q) = tx.get::<v1::QueueItem>(&qid).cloned()
-        && (q.claim_id.as_deref() == Some(s.command_id.as_str())
-            || q.claim_id.as_deref() == Some(s.intent_key.as_str()))
-    {
-        let next_rev = revision(&q.r#ref) + 1;
-        q.r#ref = Some(tx.make_ref("queue", &qid, next_rev));
-        q.claim_id = None;
-        let hold_send_failure = s.started_turn.is_some() && !returns;
-        q.held |= (s.hold_promoted && !withdrawn) || hold_send_failure;
-        tx.put(q);
-    }
-    if let Some((thread_id, draft)) = s.draft {
-        restore_draft(tx, thread_id, draft);
-    }
+    let hold_send_failure = s.started_turn.is_some() && !returns;
+    let hold = (s.hold_promoted && !withdrawn) || hold_send_failure;
+    queueing::return_to_queue(tx, &s, hold)?;
     if s.safe_restart {
         end_unexecuted_safe_restart(tx, &s.agent_id, &s.intent_key)?;
         waves::on_turn_settled(tx, &s.agent_id)?;
@@ -3703,29 +3711,13 @@ fn fail_claim(
         },
     );
     if retries {
-        blockers::retry_parked_route(tx, &agent_id)?;
-        if from_queue && returns {
-            delivery::start_queued_work(tx, &agent_id)?;
+        match wake {
+            // The failed wake backs off; everything else that waited behind it goes on.
+            true => waves::start_next_work(tx, &agent_id).map(drop)?,
+            false => waves::wake_if_idle(tx, &agent_id)?,
         }
     }
     Ok(true)
-}
-
-/// OD1: a Steer that never ran comes back as the thread's first queued item, held so it is not sent unasked.
-fn restore_draft(tx: &mut Tx, thread_id: String, draft: SteerDraft) {
-    let id = tx.next_id("queue");
-    let order_key = format!("a{:012}", tx.internal_ref().sequence);
-    tx.put(v1::QueueItem {
-        r#ref: Some(tx.make_ref("queue", &id, 1)),
-        thread_id,
-        order_key,
-        message_ref: Some(draft.message),
-        origin_device: tx.device.to_owned(),
-        held: true,
-        claim_id: None,
-        text_preview: draft.preview,
-    });
-    tx.internal().queued_send_meta.insert(id, draft.meta);
 }
 
 /// Holds a still-claimed intent whose runtime outcome is unknowable for the Owner; never retried or closed unasked.
@@ -3897,17 +3889,7 @@ fn close_send(
         return Ok(true);
     };
     let s = intent.settlement();
-    if let Some(qid) = &s.promoted_item_id
-        && let Some(mut q) = tx.get::<v1::QueueItem>(qid).cloned()
-        && (q.claim_id.as_deref() == Some(s.command_id.as_str())
-            || q.claim_id.as_deref() == Some(s.intent_key.as_str()))
-    {
-        let next_rev = revision(&q.r#ref) + 1;
-        q.r#ref = Some(tx.make_ref("queue", qid, next_rev));
-        q.claim_id = None;
-        q.held |= claimed;
-        tx.put(q);
-    }
+    queueing::return_to_queue(tx, &s, claimed)?;
     let (code, label) = match claimed {
         true => (
             IssueCode::OwnershipUncertain,

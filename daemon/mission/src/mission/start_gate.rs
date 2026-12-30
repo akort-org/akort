@@ -3,11 +3,14 @@
 use akort_proto::v1;
 use akort_proto::v1::{AgentState, IssueCode};
 
+use super::auto_pin::missing_route;
 use super::{mission_of_agent, pause_phase, unsettled_send_or_restart};
-use crate::error::{Rejection, issue};
+use crate::error::{ROUTES_BUSY_REASON, Rejection, issue};
 use crate::scheduler;
 use crate::state::{account_status, agent_state, ref_id};
 use crate::storage::Tx;
+
+const PICK_ROUTE_REASON: &str = "The agent has no model to run on. Pick a model for it, or send it a message once an account can run it.";
 
 /// What is about to start.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,8 +44,8 @@ pub(crate) enum StartWait {
     TurnOpen,
     /// Retried when that Send's turn ends or its claim fails.
     UnsettledSend,
-    /// Queued without a usable route; retried when a route lands or the pinned account recovers.
-    NoRoute,
+    /// No route can run it; retried when one lands or an account recovers.
+    NoRoute { why: &'static str },
 }
 
 impl StartWait {
@@ -70,7 +73,7 @@ impl StartWait {
             Self::UnsettledSend => {
                 "an earlier message is still being delivered. It starts after that message.".into()
             }
-            Self::NoRoute => "The agent has no usable route. Pick a model for it.".into(),
+            Self::NoRoute { why } => (*why).into(),
         }
     }
 
@@ -140,10 +143,19 @@ pub(crate) fn start_waits(
     if unsettled_send_or_restart(tx, agent_id)? {
         return Ok(Some(StartWait::UnsettledSend));
     }
-    if start == Start::NextTurn && state == Some(AgentState::Queued) && !pin_usable(tx, agent_id) {
-        return Ok(Some(StartWait::NoRoute));
+    if start != Start::NextTurn {
+        return Ok(None);
     }
-    Ok(None)
+    let queued = state == Some(AgentState::Queued);
+    let why = match tx.get::<v1::Pin>(agent_id) {
+        Some(pin) => {
+            (queued && !account_usable(tx, &pin.account_key)).then_some(ROUTES_BUSY_REASON)
+        }
+        // Only the owner routes an agent the scheduler left without a route: a denied model is never swapped silently.
+        None if queued => Some(PICK_ROUTE_REASON),
+        None => missing_route(tx, agent_id)?,
+    };
+    Ok(why.map(|why| StartWait::NoRoute { why }))
 }
 
 pub(crate) fn has_open_request(tx: &Tx, agent_id: &str) -> bool {
@@ -189,11 +201,8 @@ fn terminal(state: Option<AgentState>) -> bool {
 }
 
 /// A throttle that ends by itself is left to dispatch: no event would retry it here.
-fn pin_usable(tx: &Tx, agent_id: &str) -> bool {
-    let account = tx
-        .get::<v1::Pin>(agent_id)
-        .and_then(|pin| tx.get::<v1::Account>(&pin.account_key));
-    account.is_some_and(|account| {
+fn account_usable(tx: &Tx, account_key: &str) -> bool {
+    tx.get::<v1::Account>(account_key).is_some_and(|account| {
         account_status(account) == Some(v1::AccountLifecycleStatus::AccountStatusActive)
             && scheduler::account_health_admits(account)
     })
