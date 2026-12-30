@@ -3264,7 +3264,11 @@ mod tests {
 
         let pending = fx.pair_qr_for_existing(&env);
         let second = confirm(&fx.hosts, pending.pending_id);
-        assert_eq!(second.retired_intent_count, 1, "one request, not two rows");
+        assert_eq!(
+            second.retired_intent_count,
+            Some(1),
+            "one request, not two rows"
+        );
         let retired = fx.hosts.retired_intents(env.clone()).unwrap();
         assert_eq!(retired.len(), 1);
         assert_eq!(retired[0].body, "hello");
