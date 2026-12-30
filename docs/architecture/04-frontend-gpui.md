@@ -128,7 +128,8 @@ Use GPUI `uniform_list` for Coordinator transcript and waves, Harness Registry, 
 - A held provider is a disabled card with its reason. A provider without hooks and without a reason, such as OpenCode, is left out.
 - Step 01 shows the logins that the host found. A login that cannot be copied is only mentioned, with the reason.
 - For a pasted-code sign-in both views show the same form (`ui/session/src/paste_code_form.rs`): "Open the sign-in page", a field for the code or the full landing address, and "Finish". The field is cleared on send. A failed attempt offers to start again.
-- `HostTooOld` and `Denied` each have their own text. Neither looks like loading or like an empty list.
+- `Unloaded` and `Denied` each have their own text. `Denied` does not look like loading or like an empty list.
+- When a conversation or the project list could not be loaded, the view says so, gives the host's reason and offers Retry. Messages that were already loaded stay visible.
 
 `src/routing/pools.rs` and `src/routing/roles.rs` render service decisions. Read `ListPolicies`, `ListFallbackEntries`, `ListPins` and `ListRouteHistory` by cursor. Save with `SetFallbackPolicy(policy, entries_ref)` and bind the manual `Failback` action to the current pin generation. Never rank candidates locally.
 
