@@ -627,8 +627,7 @@ fn history_failure_is_visible_in_step_3_and_wizard_and_retry_calls_through(
     for _ in 0..40 {
         setup.answer();
         let failed = setup.live.update(&mut setup.vcx, |s, _| {
-            !s.history_import.is_active()
-                && s.history_import.failures().into_iter().next().is_some()
+            !s.history_import.is_active() && s.history_import.failures().next().is_some()
         });
         if failed {
             break;
@@ -651,8 +650,7 @@ fn history_failure_is_visible_in_step_3_and_wizard_and_retry_calls_through(
     for _ in 0..40 {
         setup.answer();
         let done = setup.live.update(&mut setup.vcx, |s, _| {
-            !s.history_import.is_active()
-                && s.history_import.failures().into_iter().next().is_none()
+            !s.history_import.is_active() && s.history_import.failures().next().is_none()
         });
         if done {
             break;
@@ -671,8 +669,7 @@ fn history_failure_is_visible_in_step_3_and_wizard_and_retry_calls_through(
     for _ in 0..40 {
         wiz.answer();
         let failed = wiz.live.update(&mut wiz.vcx, |s, _| {
-            !s.history_import.is_active()
-                && s.history_import.failures().into_iter().next().is_some()
+            !s.history_import.is_active() && s.history_import.failures().next().is_some()
         });
         if failed {
             break;
@@ -694,8 +691,7 @@ fn history_failure_is_visible_in_step_3_and_wizard_and_retry_calls_through(
     for _ in 0..40 {
         wiz.answer();
         let done = wiz.live.update(&mut wiz.vcx, |s, _| {
-            !s.history_import.is_active()
-                && s.history_import.failures().into_iter().next().is_none()
+            !s.history_import.is_active() && s.history_import.failures().next().is_none()
         });
         if done {
             break;

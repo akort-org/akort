@@ -114,7 +114,6 @@ pub fn history_import_status_copy(history: &HistoryImportState) -> Option<String
 pub fn history_failure_messages(history: &HistoryImportState) -> Vec<(String, String)> {
     history
         .failures()
-        .into_iter()
         .map(|source| {
             let err = source.error.as_deref().unwrap_or("import failed");
             (

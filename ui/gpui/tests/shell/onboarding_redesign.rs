@@ -305,13 +305,12 @@ fn step_02_restage_guard_dir_import_and_batch_advance(cx: &mut TestAppContext) {
     });
     pump_until(&rt, &mut vcx, |v| {
         sess.read_with(v, |s, _| {
-            !s.history_import.is_active()
-                && s.history_import.failures().into_iter().next().is_some()
+            !s.history_import.is_active() && s.history_import.failures().next().is_some()
         })
     });
     sess.read_with(&vcx, |s, _| {
         assert_eq!(s.active_management, Some(Onb(Step::Project)));
-        assert!(s.history_import.failures().into_iter().any(|f| {
+        assert!(s.history_import.failures().any(|f| {
             f.error
                 .as_deref()
                 .is_some_and(|e| e.contains("original staged import was preserved"))
