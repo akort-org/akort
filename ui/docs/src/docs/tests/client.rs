@@ -246,7 +246,6 @@ macro_rules! forward_docs_test_client {
 }
 
 forward_docs_test_client! {
-    list_projects(ListProjectsRequest) -> ListProjectsResponse;
     list_imports(ListImportsRequest) -> ListImportsResponse;
     list_import_items(ListImportItemsRequest) -> ListImportItemsResponse;
     list_missions(ListMissionsRequest) -> ListMissionsResponse;
@@ -264,7 +263,6 @@ forward_docs_test_client! {
     list_thread_read_grants(ListThreadReadGrantsRequest) -> ListThreadReadGrantsResponse;
     stage_batch(StageBatchRequest) -> Receipt;
     get_receipt(ReceiptQuery) -> ReceiptLookup;
-    create_project(CreateProjectRequest) -> Receipt;
     preview_import(PreviewImportRequest) -> Receipt;
     stage_import(StageImportRequest) -> Receipt;
     commit_import(CommitImportRequest) -> Receipt;
@@ -273,7 +271,6 @@ forward_docs_test_client! {
     create_mission(CreateMissionRequest) -> Receipt;
     archive_mission(ArchiveMissionRequest) -> Receipt;
     send(SendRequest) -> Receipt;
-    queue(QueueRequest) -> Receipt;
     edit_queue(EditQueueRequest) -> Receipt;
     steer(SteerRequest) -> Receipt;
     answer_request(AnswerRequestRequest) -> Receipt;
@@ -286,7 +283,6 @@ forward_docs_test_client! {
     revoke_thread_read_grant(RevokeThreadReadGrantRequest) -> Receipt;
     list_subtree(ListSubtreeRequest) -> ListSubtreeResponse;
     list_ancestors(ListAncestorsRequest) -> ListAncestorsResponse;
-    list_folded_milestones(ListFoldedMilestonesRequest) -> ListFoldedMilestonesResponse;
     list_wave_members(ListWaveMembersRequest) -> ListWaveMembersResponse;
     list_watchers(ListWatchersRequest) -> ListWatchersResponse;
     list_watcher_runs(ListWatcherRunsRequest) -> ListWatcherRunsResponse;
@@ -311,7 +307,6 @@ forward_docs_test_client! {
     list_recovery_outcomes(ListRecoveryOutcomesRequest) -> ResumeAllResponse;
     list_nodes(ListNodesRequest) -> ListNodesResponse;
     list_edges(ListEdgesRequest) -> ListEdgesResponse;
-    list_delta(ListDeltaRequest) -> ListDeltaResponse;
     list_findings(ListFindingsRequest) -> ListFindingsResponse;
     list_milestones(ListMilestonesRequest) -> ListMilestonesResponse;
     list_milestone_range(ListMilestoneRangeRequest) -> ListMilestoneRangeResponse;
@@ -395,8 +390,6 @@ forward_docs_test_client! {
     list_waiters(ListWaitersRequest) -> ListWaitersResponse;
     list_host_receipts(ListHostReceiptsRequest) -> ListHostReceiptsResponse;
     list_handoffs(ListHandoffsRequest) -> ListHandoffsResponse;
-    begin_pairing(BeginPairingRequest) -> Receipt;
-    pair_device(PairDeviceRequest) -> Receipt;
     revoke_device(RevokeDeviceRequest) -> Receipt;
     link_environment(LinkEnvironmentRequest) -> Receipt;
     unlink_environment(UnlinkEnvironmentRequest) -> Receipt;
