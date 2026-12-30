@@ -1,0 +1,95 @@
+use "components/command-center.akdesign" as cc
+use "components/chrome.akdesign" as chrome
+use "components/conversation.akdesign" as conv
+use "components/primitives.akdesign" as prim
+use "tokens/akort.akdesign" as tok
+use "components/workspace.akdesign" as work
+artboard "Command Center Drawer" id="drawer.artboard" clip=true w=1512 h=960 layout=row fill=$tok.bg.canvas {
+  instance "chrome::Rail" id="drawer.rail" {
+    slot "live-row" {
+      instance "chrome::ThreadSelected" id="drawer.rail.live" {
+        override "chrome.thread-row.selected.count" text="26"
+        override "chrome.thread-row.selected.dot" fill=$tok.state.needs-you
+      }
+    }
+  }
+  frame "Main" id="drawer.main" w=1280 h=960 layout=column {
+    instance "chrome::ThreadHeader" id="drawer.header" {
+      slot "tabs" {
+        instance "chrome::TabsTree" id="drawer.tabs"
+      }
+      slot "trigger" {
+        instance "cc::TriggerOpen" id="drawer.trigger"
+      }
+    }
+    frame "Work" id="drawer.work" w=1280 h=886 layout=row {
+      instance "conv::CoordinatorPane" id="drawer.coordinator"
+      frame "Pane" id="drawer.pane" w=783 h=886 layout=column {
+        frame "Pane Toolbar" id="drawer.pane.toolbar" w=783 h=36 layout=row items=center gap=$tok.space.xs pr=$tok.space.md pb=$tok.space.line pl=$tok.space.card-y strokes-in-layout=true stroke-weights=[0, 0, 1, 0] {
+          stroke $tok.border.hairline
+          frame "Pane Mode" id="drawer.pane.mode" w=hug h=28 layout=row items=center gap=$tok.space.hair p=$tok.space.hair strokes-in-layout=true fill=$tok.bg.sidebar radius=$tok.radius.input {
+            stroke $tok.border.card
+            instance "prim::SegmentSmallActive" id="drawer.pane.mode.canvas" {
+              override "prim.segment.small-active.label" text="Canvas"
+            }
+            instance "prim::SegmentSmallIdle" id="drawer.pane.mode.outline" {
+              override "prim.segment.small-idle.label" text="Outline"
+            }
+          }
+          instance "prim::IconBtn" id="drawer.pane.fit" {
+            override "prim.icon-btn.icon" icon="scan"
+          }
+          instance "prim::IconBtn" id="drawer.pane.focus" {
+            override "prim.icon-btn.icon" icon="focus"
+          }
+        }
+        frame "Pane Canvas" id="drawer.pane.canvas" clip=true w=783 h=850 layout=none {
+          instance "work::TreeDeck" id="drawer.pane.coordinator" x=15 y=367 position=absolute {
+            slot "card" {
+              instance "work::TreeWaiting" id="drawer.pane.coordinator.card" {
+                override "work.tree-card.waiting.title" text="Coordinator"
+                override "work.tree-card.waiting.summary" text="4/6 leads"
+                override "work.tree-card.waiting.role" icon="orbit"
+                override "work.tree-card.waiting.folded.label" text="+55"
+                override "work.tree-card.waiting.tokens" text="300k"
+                override "work.tree-card.waiting.progress.fill" size=[96, 2]
+              }
+            }
+          }
+          instance "work::TreeDeck" id="drawer.pane.location" x=207 y=218 position=absolute {
+            slot "card" {
+              instance "work::TreeNeedsYou" id="drawer.pane.location.card" {
+                override "work.tree-card.needs-you.title" text="Location stream"
+                override "work.tree-card.needs-you.summary" text="How often should we r…"
+                override "work.tree-card.needs-you.folded.label" text="+12"
+              }
+            }
+          }
+          instance "work::TreeDeck" id="drawer.pane.client" x=207 y=367 position=absolute {
+            slot "card" {
+              instance "work::TreeWaiting" id="drawer.pane.client.card" {
+                override "work.tree-card.waiting.title" text="Client"
+                override "work.tree-card.waiting.summary" text="Fallback marker"
+                override "work.tree-card.waiting.folded.label" text="+13"
+                override "work.tree-card.waiting.tokens" visible=false
+              }
+            }
+          }
+          instance "work::TreeLeaf" id="drawer.pane.watch" x=207 y=515 position=absolute {
+            override "work.tree-card.leaf.title" text="PR watch"
+            override "work.tree-card.leaf.summary" text="Watcher"
+            override "work.tree-card.leaf.role" icon="radar"
+          }
+          frame "Pane Fan" id="drawer.pane.fan" clip=true x=191 y=271 w=16 h=298 position=absolute layout=none {
+            vector "Pane Fan Paths" id="drawer.pane.fan.paths" paths=["M0 149C12 149 12 0.75 24 0.75", "M0 149H24", "M0 149C12 149 12 297 24 297"] x=-8 w=24 h=298 position=absolute {
+              stroke $tok.border.path weight=1.5 align=center
+            }
+          }
+          instance "work::ZoomGroup" id="drawer.pane.zoom" x=11 y=810 position=absolute
+        }
+      }
+    }
+    instance "chrome::StatusBar" id="drawer.status"
+  }
+  instance "cc::Drawer" id="drawer.panel" x=1092 y=40 position=absolute
+}

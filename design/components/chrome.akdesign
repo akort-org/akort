@@ -1,10 +1,11 @@
+use "components/command-center.akdesign" as cc
 use "components/primitives.akdesign" as prim
 use "tokens/akort.akdesign" as tok
 component-set "NavRow" id="chrome.nav-row" w=hug h=hug layout=column gap=$tok.space.md fill=$tok.bg.sidebar {
   component "NavHome" id="chrome.nav-row.home" w=215 h=34 layout=row justify=between items=center px=$tok.space.compact radius=$tok.radius.btn {
     frame "Nav Row Home Lead" id="chrome.nav-row.home.lead" w=fill h=hug layout=row items=center gap=$tok.space.compact {
       instance "prim::IconHouse" id="chrome.nav-row.home.icon"
-      text "Home" id="chrome.nav-row.home.label" w=fill h=hug font="Inter" color=$tok.text.body auto-resize=height text-style=@tok.app-note
+      text "Command Center" id="chrome.nav-row.home.label" w=fill h=hug font="Inter" color=$tok.text.body auto-resize=height text-style=@tok.app-note
     }
   }
   component "NavHomeActive" id="chrome.nav-row.home-active" w=215 h=34 layout=row justify=between items=center px=$tok.space.compact fill=$tok.bg.surface-active radius=$tok.radius.btn {
@@ -12,7 +13,7 @@ component-set "NavRow" id="chrome.nav-row" w=hug h=hug layout=column gap=$tok.sp
       instance "prim::IconHouse" id="chrome.nav-row.home-active.icon" {
         override "prim.house.path" stroke=$tok.text.ink
       }
-      text "Home" id="chrome.nav-row.home-active.label" w=fill h=hug font="Inter" color=$tok.text.ink auto-resize=height text-style=@tok.app-note
+      text "Command Center" id="chrome.nav-row.home-active.label" w=fill h=hug font="Inter" color=$tok.text.ink auto-resize=height text-style=@tok.app-note
     }
   }
   component "NavSearch" id="chrome.nav-row.search" w=215 h=34 layout=row justify=between items=center px=$tok.space.compact radius=$tok.radius.btn {
@@ -257,34 +258,91 @@ component "ThreadHeader" id="chrome.thread-header" w=1280 h=40 layout=row justif
       text "100/125" id="chrome.thread-header.stages.label" font="Inter" color=$tok.text.muted auto-resize=width-and-height text-style=@tok.app-counter
     }
   }
-  frame "Thread Header Trail" id="chrome.thread-header.trail" w=hug h=hug layout=row items=center gap=$tok.space.snug {
-    slot "tabs" {
-      instance "chrome.panel-tabs.tree" id="chrome.thread-header.tabs"
-    }
-    frame "Thread Header Pause" id="chrome.thread-header.pause" w=hug h=28 layout=row items=center strokes-in-layout=true fill=$tok.bg.card radius=$tok.radius.btn {
-      stroke $tok.border.card
-      frame "Thread Header Pause Main" id="chrome.thread-header.pause.main" w=hug h=26 layout=row items=center gap=$tok.space.snug pr=$tok.space.snug pl=$tok.space.compact {
-        icon "pause" id="chrome.thread-header.pause.icon" size=12 color=$tok.text.muted
-        text "Pause" id="chrome.thread-header.pause.label" font="Inter" color=$tok.text.body auto-resize=width-and-height text-style=@tok.app-chrome
+  frame "Thread Header Right" id="chrome.thread-header.right" w=hug h=hug layout=row items=center gap=$tok.space.md {
+    frame "Thread Header Trail" id="chrome.thread-header.trail" w=hug h=hug layout=row items=center gap=$tok.space.snug {
+      slot "tabs" {
+        instance "chrome.panel-tabs.tree" id="chrome.thread-header.tabs"
       }
-      frame "Thread Header Pause Menu" id="chrome.thread-header.pause.menu" w=22 h=26 layout=row justify=center items=center {
-        icon "chevron-down" id="chrome.thread-header.pause.chevron" size=12 color=$tok.text.muted
+      frame "Thread Header Pause" id="chrome.thread-header.pause" w=hug h=28 layout=row items=center strokes-in-layout=true fill=$tok.bg.card radius=$tok.radius.btn {
+        stroke $tok.border.card
+        frame "Thread Header Pause Main" id="chrome.thread-header.pause.main" w=hug h=26 layout=row items=center gap=$tok.space.snug pr=$tok.space.snug pl=$tok.space.compact {
+          icon "pause" id="chrome.thread-header.pause.icon" size=12 color=$tok.text.muted
+          text "Pause" id="chrome.thread-header.pause.label" font="Inter" color=$tok.text.body auto-resize=width-and-height text-style=@tok.app-chrome
+        }
+        frame "Thread Header Pause Menu" id="chrome.thread-header.pause.menu" w=22 h=26 layout=row justify=center items=center {
+          icon "chevron-down" id="chrome.thread-header.pause.chevron" size=12 color=$tok.text.muted
+        }
+      }
+      instance "prim::IconBtn" id="chrome.thread-header.popout" {
+        override "prim.icon-btn.icon" icon="external-link"
+      }
+      frame "Thread Header Panel" id="chrome.thread-header.panel" w=28 h=28 layout=row justify=center items=center radius=$tok.radius.btn {
+        icon "panel-left" id="chrome.thread-header.panel.icon" size=14 flip-x=true color=$tok.text.muted
       }
     }
-    instance "prim::IconBtn" id="chrome.thread-header.popout" {
-      override "prim.icon-btn.icon" icon="external-link"
+    slot "trigger" {
+      instance "cc::TriggerNeedsWorking" id="chrome.thread-header.trigger"
     }
-    frame "Thread Header Panel" id="chrome.thread-header.panel" w=28 h=28 layout=row justify=center items=center radius=$tok.radius.btn {
-      icon "panel-left" id="chrome.thread-header.panel.icon" size=14 flip-x=true color=$tok.text.muted
+  }
+}
+component-set "PageTabs" id="chrome.page-tabs" w=hug h=hug layout=column gap=$tok.space.md fill=$tok.bg.sidebar {
+  component "PageTabsOverview" id="chrome.page-tabs.overview" w=hug h=30 layout=row items=center gap=$tok.space.hair p=$tok.space.hair strokes-in-layout=true fill=$tok.bg.sidebar radius=$tok.radius.input {
+    stroke $tok.border.card
+    instance "prim::SegmentActive" id="chrome.page-tabs.overview.overview" {
+      override "prim.segment.active.label" text="Overview"
+    }
+    frame "Page Tabs Overview Needs" id="chrome.page-tabs.overview.needs" w=hug h=24 layout=row items=center gap=$tok.space.snug px=$tok.space.compact radius=$tok.radius.btn {
+      text "Needs you" id="chrome.page-tabs.overview.needs.label" font="Inter" color=$tok.text.muted auto-resize=width-and-height text-style=@tok.app-chrome
+      instance "prim::CountWarnSmall" id="chrome.page-tabs.overview.needs.count"
+    }
+    frame "Page Tabs Overview Ongoing" id="chrome.page-tabs.overview.ongoing" w=hug h=24 layout=row items=center gap=$tok.space.snug px=$tok.space.compact radius=$tok.radius.btn {
+      text "Ongoing" id="chrome.page-tabs.overview.ongoing.label" font="Inter" color=$tok.text.muted auto-resize=width-and-height text-style=@tok.app-chrome
+      frame "Page Tabs Overview Ongoing Count" id="chrome.page-tabs.overview.ongoing.count" w=20 h=16 layout=row justify=center items=center px=$tok.space.snug fill=$tok.bg.elevated radius=$tok.radius.pill {
+        text "5" id="chrome.page-tabs.overview.ongoing.count.label" font="JetBrains Mono" color=$tok.text.muted align=center auto-resize=width-and-height text-style=@tok.app-counter-tight
+      }
+    }
+    frame "Page Tabs Overview Recent" id="chrome.page-tabs.overview.recent" w=hug h=24 layout=row items=center gap=$tok.space.snug px=$tok.space.compact radius=$tok.radius.btn {
+      text "Recent" id="chrome.page-tabs.overview.recent.label" font="Inter" color=$tok.text.muted auto-resize=width-and-height text-style=@tok.app-chrome
+      frame "Page Tabs Overview Recent Count" id="chrome.page-tabs.overview.recent.count" w=20 h=16 layout=row justify=center items=center px=$tok.space.snug fill=$tok.status.rose radius=$tok.radius.pill {
+        text "1" id="chrome.page-tabs.overview.recent.count.label" font="JetBrains Mono" color=$tok.state.rose align=center auto-resize=width-and-height text-style=@tok.app-counter-tight
+      }
+    }
+  }
+  component "PageTabsOverviewZero" id="chrome.page-tabs.overview-zero" w=hug h=30 layout=row items=center gap=$tok.space.hair p=$tok.space.hair strokes-in-layout=true fill=$tok.bg.sidebar radius=$tok.radius.input {
+    stroke $tok.border.card
+    instance "prim::SegmentActive" id="chrome.page-tabs.overview-zero.overview" {
+      override "prim.segment.active.label" text="Overview"
+    }
+    instance "prim::SegmentIdle" id="chrome.page-tabs.overview-zero.needs" {
+      override "prim.segment.idle.label" text="Needs you"
+    }
+    frame "Page Tabs Zero Ongoing" id="chrome.page-tabs.overview-zero.ongoing" w=hug h=24 layout=row items=center gap=$tok.space.snug px=$tok.space.compact radius=$tok.radius.btn {
+      text "Ongoing" id="chrome.page-tabs.overview-zero.ongoing.label" font="Inter" color=$tok.text.muted auto-resize=width-and-height text-style=@tok.app-chrome
+      frame "Page Tabs Zero Ongoing Count" id="chrome.page-tabs.overview-zero.ongoing.count" w=20 h=16 layout=row justify=center items=center px=$tok.space.snug fill=$tok.bg.elevated radius=$tok.radius.pill {
+        text "4" id="chrome.page-tabs.overview-zero.ongoing.count.label" font="JetBrains Mono" color=$tok.text.muted align=center auto-resize=width-and-height text-style=@tok.app-counter-tight
+      }
+    }
+    instance "prim::SegmentIdle" id="chrome.page-tabs.overview-zero.recent" {
+      override "prim.segment.idle.label" text="Recent"
     }
   }
 }
 component "PageHeader" id="chrome.page-header" w=1280 h=40 layout=row justify=between items=center px=$tok.space.md pb=$tok.space.line strokes-in-layout=true fill=$tok.bg.sidebar stroke-weights=[0, 0, 1, 0] {
   stroke $tok.border.hairline
-  text "Home" id="chrome.page-header.title" font="Inter" color=$tok.text.ink auto-resize=width-and-height text-style=@tok.app-heading
-  frame "Page Header Back" id="chrome.page-header.back" w=hug h=28 layout=row items=center gap=$tok.space.snug px=$tok.space.card-y radius=$tok.radius.btn {
-    icon "arrow-left" id="chrome.page-header.back.icon" size=12 color=$tok.text.muted
-    text "Back to thread" id="chrome.page-header.back.label" font="Inter" color=$tok.text.muted auto-resize=width-and-height text-style=@tok.app-chrome
+  frame "Page Header Lead" id="chrome.page-header.lead" w=hug h=hug layout=row items=center gap=$tok.space.md {
+    text "Command Center" id="chrome.page-header.title" font="Inter" color=$tok.text.ink auto-resize=width-and-height text-style=@tok.app-heading
+    slot "segments" {
+      instance "chrome.page-tabs.overview" id="chrome.page-header.segments"
+    }
+  }
+  frame "Page Header Right" id="chrome.page-header.right" w=hug h=hug layout=row items=center gap=$tok.space.md {
+    frame "Page Header Back" id="chrome.page-header.back" w=hug h=28 layout=row items=center gap=$tok.space.snug px=$tok.space.card-y radius=$tok.radius.btn {
+      icon "arrow-left" id="chrome.page-header.back.icon" size=12 color=$tok.text.muted
+      text "Back to thread" id="chrome.page-header.back.label" font="Inter" color=$tok.text.muted auto-resize=width-and-height text-style=@tok.app-chrome
+    }
+    slot "trigger" {
+      instance "cc::TriggerAlert" id="chrome.page-header.trigger"
+    }
   }
 }
 component "StatusBar" id="chrome.status-bar" w=1280 h=34 layout=row justify=between items=center px=$tok.space.md pb=$tok.space.line strokes-in-layout=true fill=$tok.bg.sidebar stroke-weights=[1, 0, 0, 0] {

@@ -1,6 +1,6 @@
 use "components/primitives.akdesign" as prim
 use "tokens/akort.akdesign" as tok
-component "HomeTopRow" id="home.top" w=1080 h=24 layout=row justify=between items=center fill=$tok.bg.canvas {
+component "HomeTopRow" id="home.top" w=912 h=24 layout=row justify=between items=center fill=$tok.bg.canvas {
   frame "Top Filters" id="home.top.filters" w=hug h=hug layout=row items=center gap=$tok.space.snug {
     instance "prim::FilterActive" id="home.top.filter.all"
     instance "prim::FilterIdle" id="home.top.filter.atlas" {
@@ -22,7 +22,7 @@ component "HomeTopRow" id="home.top" w=1080 h=24 layout=row justify=between item
     }
   }
 }
-component "LaunchComposer" id="home.launch" w=1080 h=58 layout=row items=center gap=$tok.space.md p=$tok.space.md strokes-in-layout=true fill=$tok.bg.card radius=$tok.radius.card {
+component "LaunchComposer" id="home.launch" w=912 h=58 layout=row items=center gap=$tok.space.md p=$tok.space.md strokes-in-layout=true fill=$tok.bg.card radius=$tok.radius.card {
   stroke $tok.border.card
   frame "Launch Project" id="home.launch.project" w=hug h=32 layout=row items=center gap=$tok.space.snug px=$tok.space.compact strokes-in-layout=true fill=$tok.bg.elevated radius=$tok.radius.btn {
     stroke $tok.border.card
@@ -47,17 +47,17 @@ component "LaunchComposer" id="home.launch" w=1080 h=58 layout=row items=center 
   }
 }
 component-set "SectionLabel" id="home.section" w=hug h=hug layout=column gap=$tok.space.md fill=$tok.bg.sidebar {
-  component "SectionNeedsYou" id="home.section.needs" w=1080 h=24 layout=row items=center gap=$tok.space.sm {
+  component "SectionNeedsYou" id="home.section.needs" w=912 h=24 layout=row items=center gap=$tok.space.sm {
     text "NEEDS YOU" id="home.section.needs.label" font="Inter" color=$tok.text.tertiary auto-resize=width-and-height text-style=@tok.app-section
     instance "prim::CountWarn" id="home.section.needs.count"
   }
-  component "SectionActive" id="home.section.active" w=1080 h=24 layout=row items=center gap=$tok.space.sm {
+  component "SectionActive" id="home.section.active" w=912 h=24 layout=row items=center gap=$tok.space.sm {
     text "ACTIVE THREADS" id="home.section.active.label" font="Inter" color=$tok.text.tertiary auto-resize=width-and-height text-style=@tok.app-section
     instance "prim::CountNeutral" id="home.section.active.count"
   }
 }
 component-set "TriageCard" id="home.triage" w=hug h=hug layout=column gap=$tok.space.md fill=$tok.bg.sidebar {
-  component "TriageBlocking" id="home.triage.blocking" w=532 h=139 layout=column justify=between p=$tok.space.lg strokes-in-layout=true fill=$tok.bg.card radius=$tok.radius.card {
+  component "TriageBlocking" id="home.triage.blocking" w=448 h=139 layout=column justify=between p=$tok.space.lg strokes-in-layout=true fill=$tok.bg.card radius=$tok.radius.card {
     stroke $tok.border.amber
     frame "Triage Blocking Ask" id="home.triage.blocking.ask" w=fill h=hug layout=column gap=$tok.space.md {
       frame "Triage Blocking Head" id="home.triage.blocking.head" w=fill h=21 layout=row justify=between items=center {
@@ -84,7 +84,7 @@ component-set "TriageCard" id="home.triage" w=hug h=hug layout=column gap=$tok.s
       text "16d ago" id="home.triage.blocking.age" font="Inter" color=$tok.text.tertiary auto-resize=width-and-height text-style=@tok.app-meta
     }
   }
-  component "TriageApproval" id="home.triage.approval" w=532 h=139 layout=column justify=between p=$tok.space.lg strokes-in-layout=true fill=$tok.bg.card radius=$tok.radius.card {
+  component "TriageApproval" id="home.triage.approval" w=448 h=139 layout=column justify=between p=$tok.space.lg strokes-in-layout=true fill=$tok.bg.card radius=$tok.radius.card {
     stroke $tok.border.amber
     frame "Triage Approval Ask" id="home.triage.approval.ask" w=fill h=hug layout=column gap=$tok.space.md {
       frame "Triage Approval Head" id="home.triage.approval.head" w=fill h=21 layout=row justify=between items=center {
@@ -109,7 +109,7 @@ component-set "TriageCard" id="home.triage" w=hug h=hug layout=column gap=$tok.s
     }
   }
 }
-component "ProjectHead" id="home.project-head" w=1078 h=44 layout=row justify=between items=center px=$tok.space.lg fill=$tok.bg.elevated radius=[14, 14, 0, 0] {
+component "ProjectHead" id="home.project-head" w=910 h=44 layout=row justify=between items=center px=$tok.space.lg fill=$tok.bg.elevated radius=[14, 14, 0, 0] {
   bind corner_radius.top_left = $tok.radius.card
   bind corner_radius.top_right = $tok.radius.card
   frame "Project Head Lead" id="home.project-head.lead" w=hug h=hug layout=row items=center gap=$tok.space.sm {
@@ -118,7 +118,7 @@ component "ProjectHead" id="home.project-head" w=1078 h=44 layout=row justify=be
   }
   text "3 threads" id="home.project-head.count" font="Inter" color=$tok.text.tertiary auto-resize=width-and-height text-style=@tok.app-meta
 }
-component "HomeThreadRow" id="home.thread-row" w=1078 h=59 layout=row justify=between items=center px=$tok.space.lg fill=$tok.bg.card stroke-weights=[1, 0, 0, 0] {
+component "HomeThreadRow" id="home.thread-row" w=910 h=59 layout=row justify=between items=center px=$tok.space.lg fill=$tok.bg.card stroke-weights=[1, 0, 0, 0] {
   stroke $tok.border.hairline
   frame "Thread Row Lead" id="home.thread-row.lead" w=hug h=hug layout=row items=center gap=$tok.space.md {
     ellipse "Thread Row Dot" id="home.thread-row.dot" w=8 h=8 fill=$tok.state.running

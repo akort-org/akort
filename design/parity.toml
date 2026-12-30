@@ -71,3 +71,10 @@ view = "w2-onboarding-project"
 size = "1512x960"
 mode = "guided"
 enabled = false # design source predates the shipped workspace step (card height, list, counts): 4.19% diff, SSIM 0.708
+
+[[screen]]
+id = "command-center-drawer"
+source = "design/screens/command-center-drawer.akdesign"
+view = "w2-command-center-drawer"
+size = "1512x960"
+enabled = false # capture stem w2-command-center-drawer lands in lane 8a
