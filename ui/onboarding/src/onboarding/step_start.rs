@@ -19,7 +19,6 @@ use super::chrome::{
     STATUS_ERROR_BG, STATUS_ERROR_FG, TEXT_BODY, TEXT_INK, TEXT_MUTED, TEXT_TERTIARY, footer_bar,
 };
 use super::shell::{StepContent, step_head};
-use akort_ui_session::projects_cache::last_created_project_id_for_env;
 
 pub const PICK_WORKSPACE_NOTICE: &str =
     "Pick or add a workspace before starting your first thread.";
@@ -152,14 +151,12 @@ pub fn launch_first_thread_from_onboarding(
         return true;
     }
     let env_id = session.snapshot.environment_id.clone();
-    let target_project_id = last_created_project_id_for_env(&env_id).or_else(|| {
-        session
-            .all_projects()
-            .first()
-            .and_then(|p| p.r#ref.as_ref())
-            .map(|r| r.id.clone())
-            .filter(|id| !id.is_empty())
-    });
+    let target_project_id = session
+        .all_projects()
+        .first()
+        .and_then(|p| p.r#ref.as_ref())
+        .map(|r| r.id.clone())
+        .filter(|id| !id.is_empty());
     if let Some(project_id) = target_project_id {
         session.status_notice = None;
         session.create_thread(

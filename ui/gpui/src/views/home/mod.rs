@@ -27,7 +27,6 @@ use akort_ui_kit::layout::{LayoutMode, LayoutRects};
 use akort_ui_kit::theme;
 use akort_ui_session::favicon_cache::{FaviconCache, FaviconSurface};
 use akort_ui_session::project_index::{ProjectIndex, project_index};
-use akort_ui_session::projects_cache;
 use akort_ui_session::session::DesktopSession;
 use akort_ui_work::needs_you;
 
@@ -356,7 +355,7 @@ fn render_no_projects(session: &DesktopSession, cx: &mut Context<DesktopSession>
                 components::primary_button("home-add-project", "Add project")
                     .debug_selector(|| "home-add-project".to_owned())
                     .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
-                        projects_cache::open_create_project_flow(s, cx);
+                        s.open_create_project_flow(cx);
                     })),
             )
             .child(

@@ -10,7 +10,6 @@ use akort_client::{
 };
 use akort_gpui::RootView;
 use akort_gpui::session::{DesktopSession, ManagementView, OnboardingStep, bootstrap_store};
-use akort_gpui::views::onboarding::reset_onboarding_ui_state;
 use akort_gpui::views::shortcuts::register_keybindings;
 use gpui::{
     AppContext as _, Bounds, Entity, Modifiers, Pixels, TestAppContext, VisualTestContext, px, size,
@@ -329,7 +328,6 @@ impl Setup {
     }
 
     pub fn on(cx: &mut TestAppContext, host: Host) -> Self {
-        reset_onboarding_ui_state();
         let rt = Arc::new(
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()

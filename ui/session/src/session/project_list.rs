@@ -9,21 +9,14 @@ use super::DesktopSession;
 use crate::v1;
 
 impl DesktopSession {
-    /// Returns authoritative `StoreSnapshot.projects` once hydrated; falls back to legacy/onboarding cache before hydration.
+    /// Returns authoritative `StoreSnapshot.projects` once hydrated; before that, also the listed projects.
     pub fn all_projects(&self) -> Vec<v1::Project> {
         if self.projects_hydrated {
             return self.snapshot.projects.values().cloned().collect();
         }
         let mut seen = HashSet::new();
         let mut merged = Vec::new();
-        let cached = crate::projects_cache::cached_projects_for_env(&self.snapshot.environment_id);
-        for project in self
-            .snapshot
-            .projects
-            .values()
-            .chain(self.projects.iter())
-            .chain(cached.iter())
-        {
+        for project in self.snapshot.projects.values().chain(self.projects.iter()) {
             let key = project
                 .r#ref
                 .as_ref()

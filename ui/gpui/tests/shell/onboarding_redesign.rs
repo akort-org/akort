@@ -28,7 +28,6 @@ type Fix = (
 );
 
 fn build_shadow_root(cx: &mut TestAppContext) -> Fix {
-    reset_onboarding_ui_state();
     let rt = Arc::new(
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -505,8 +504,7 @@ fn copy_has_no_banned_terms() {
     let files = [root.clone(), root.join("accounts")]
         .into_iter()
         .flat_map(|dir| fs::read_dir(dir).unwrap())
-        .map(|e| e.unwrap().path())
-        .chain([Path::new(env!("CARGO_MANIFEST_DIR")).join("../session/src/projects_cache.rs")]);
+        .map(|e| e.unwrap().path());
     for p in files {
         if p.is_file() && !p.ends_with("tests.rs") {
             let s = fs::read_to_string(&p).unwrap();

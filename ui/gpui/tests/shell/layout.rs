@@ -16,7 +16,6 @@ use akort_gpui::session::{
 };
 use akort_gpui::theme;
 use akort_gpui::v1;
-use akort_gpui::views::onboarding::reset_onboarding_ui_state;
 use akort_gpui::views::shell::{
     footer_update_pill, grouped_projects, open_update_settings, should_start_setup,
 };
@@ -425,7 +424,6 @@ fn open_fresh_empty_root(
     gpui::Entity<RootView>,
     gpui::VisualTestContext,
 ) {
-    reset_onboarding_ui_state();
     let rt = Arc::new(
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -845,7 +843,6 @@ fn open_unloaded_root(
     gpui::Entity<RootView>,
     gpui::VisualTestContext,
 ) {
-    reset_onboarding_ui_state();
     let rt = Arc::new(
         tokio::runtime::Builder::new_current_thread()
             .enable_all()

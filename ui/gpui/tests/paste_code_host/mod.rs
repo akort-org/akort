@@ -13,7 +13,6 @@ use akort_client::{
 use akort_client_core::{for_each_extended_unary_rpc, for_each_unary_rpc};
 use akort_gpui::RootView;
 use akort_gpui::session::{DesktopSession, bootstrap_store};
-use akort_gpui::views::onboarding::reset_onboarding_ui_state;
 use akort_gpui::views::shortcuts::register_keybindings;
 use akort_ui_session::test_support::{shadow_session, wait_until};
 use gpui::{
@@ -101,7 +100,6 @@ pub struct App {
 
 impl App {
     pub fn open(cx: &mut TestAppContext, logins: Vec<v1::DetectedLogin>) -> Self {
-        reset_onboarding_ui_state();
         // Single-threaded: GPUI's test scheduler rejects wakes from other threads.
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -149,7 +147,6 @@ impl App {
 
     /// What the capture of `stem` shows, on the demo host.
     pub fn capture(cx: &mut TestAppContext, stem: &str) -> Self {
-        reset_onboarding_ui_state();
         let (rt, _, session) = shadow_session(cx);
         let listed = |s: &DesktopSession| !s.snapshot.provider_listing.providers().is_empty();
         wait_until(cx, &rt, &session, listed);

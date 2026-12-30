@@ -28,10 +28,7 @@ use akort_ui_kit::layout::LayoutRects;
 use akort_ui_kit::theme::{self, AgentState, Token};
 use akort_ui_session::session::{DesktopSession, OnboardingBatchPhase};
 
-pub use detect::{
-    DetectedImportSource, DetectedLocalRepo, detect_local_git_repos, detect_local_sources,
-    shorten_home_path,
-};
+pub use detect::{DetectedImportSource, DetectedLocalRepo, shorten_home_path};
 pub(crate) use discovery::drive_discovery;
 pub use discovery::{DiscoveryProgress, DiscoverySource, DiscoveryStatus};
 pub(crate) use discovery_card::DISCOVERY_COPY;
@@ -45,7 +42,6 @@ pub use model::{
     DISABLED_MCP_INERT_COPY_NOTICE, ImportSourceKind, ImportWizardActions,
     available_import_actions, build_import_source_ref, import_item_disposition_label,
     import_status_presentation, openable_mission_id, resolve_selected_manifest_id,
-    step_pill_active,
 };
 pub use state::{set_keep_older_history_background, set_selected_workspace_paths};
 pub use workspace_data::{

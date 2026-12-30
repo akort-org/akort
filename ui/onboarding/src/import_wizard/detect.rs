@@ -100,10 +100,6 @@ pub(super) fn detect_local_sources_under(home: &Path) -> Vec<DetectedImportSourc
     scan_local_sources_under(home).found
 }
 
-pub fn detect_local_sources() -> Vec<DetectedImportSource> {
-    scan_local_sources().found
-}
-
 /// A folder that cannot be checked may be a repo, so it leaves the scan incomplete. One this user may not enter, such as `lost+found`, is only logged: no import could use it.
 fn has_git_entry(dir: &Path, is_incomplete: &mut bool) -> bool {
     let git = dir.join(".git");
@@ -269,10 +265,6 @@ pub(super) fn detect_local_git_repos_with_aliases() -> LocalRepoScan {
     let mut scan = detect_local_git_repos_with_aliases_in_roots(&roots);
     scan.is_incomplete |= !has_home;
     scan
-}
-
-pub fn detect_local_git_repos() -> Vec<DetectedLocalRepo> {
-    detect_local_git_repos_with_aliases().repos
 }
 
 pub(super) fn looks_like_folder_path(raw: &str) -> bool {

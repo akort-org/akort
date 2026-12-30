@@ -1501,7 +1501,7 @@ pub fn activate_palette_action(
             session.open_project_settings(project_id, cx);
         }
         PaletteAction::OpenCreateProject => {
-            akort_ui_session::projects_cache::open_create_project_flow(session, cx);
+            session.open_create_project_flow(cx);
         }
         PaletteAction::OpenDocs => {
             session.open_management(Some(ManagementView::Docs), cx);
