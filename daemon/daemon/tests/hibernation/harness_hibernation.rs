@@ -2246,6 +2246,53 @@ mod gated_dispatch {
         );
     }
 
+    /// Rewrites a real Steer's stored payload with the SQL expression `edit`, then proves it is held undispatched.
+    async fn assert_edited_steer_is_held(label: &str, edit: &'static str) {
+        let rig = SeededRig::warm(label).await;
+        rig.steer("keep my draft").await;
+        let intent_key = store::write(&rig.daemon, move |tx| {
+            Ok(tx.sql.query_row(
+                &format!(
+                    "UPDATE outbox SET payload = CAST({edit} AS BLOB)
+                     WHERE kind = ?1 AND state = 'pending'
+                       AND json_type(CAST(payload AS TEXT), '$.draft_meta') = 'object'
+                     RETURNING intent_key"
+                ),
+                [akort_daemon::mission::OUTBOX_KIND_STEER],
+                |row| row.get::<_, String>(0),
+            )?)
+        })
+        .await
+        .expect("the Steer was written with draft metadata");
+        let runner = CountingRunner::default();
+        let report = rig.drain_with(&runner).await;
+        assert_eq!(report.claimed, 0, "{report:?}");
+        assert!(runner.seen().is_empty());
+        assert!(
+            rig.daemon
+                .uncertain_outbox_intents()
+                .contains_key(&intent_key)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_steer_draft_without_metadata_is_held_and_never_dispatched() {
+        assert_edited_steer_is_held(
+            "d1-draft-meta-missing",
+            "json_remove(CAST(payload AS TEXT), '$.draft_meta')",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_steer_draft_with_malformed_metadata_is_held_and_never_dispatched() {
+        assert_edited_steer_is_held(
+            "d1-draft-meta-malformed",
+            "json_set(CAST(payload AS TEXT), '$.draft_meta', 'unreadable')",
+        )
+        .await;
+    }
+
     #[tokio::test]
     async fn closed_admission_leaves_pending_work_unclaimed() {
         let rig = SeededRig::warm("d1-admission").await;

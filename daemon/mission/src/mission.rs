@@ -406,10 +406,16 @@ pub struct ClaimedAgentIntent {
     target: Option<v1::Target>,
     result_ref: Option<v1::Ref>,
     revision: u64,
-    draft: Option<v1::Ref>,
-    draft_meta: Option<crate::state::QueuedSendMeta>,
-    draft_preview: Option<String>,
+    draft: Option<SteerDraft>,
     promoted_send_item_id: Option<String>,
+}
+
+/// A Steer's own message, restored to the queue if it never executes (OD1).
+#[derive(Clone)]
+struct SteerDraft {
+    message: v1::Ref,
+    meta: crate::state::QueuedSendMeta,
+    preview: String,
 }
 
 pub(crate) fn agent_target(
@@ -2621,12 +2627,37 @@ fn decode_claimed_intent(
     payload_bytes: &[u8],
 ) -> Result<ClaimedAgentIntent, crate::error::Rejection> {
     let mut intent = decode_outbox_payload(intent_key, claim_generation, payload_bytes)?;
-    intent.draft = envelope::<Vec<u8>>(payload_bytes, ENVELOPE_DRAFT)
-        .and_then(|bytes| v1::Ref::decode(bytes.as_slice()).ok());
-    intent.draft_meta = envelope(payload_bytes, ENVELOPE_DRAFT_META);
-    intent.draft_preview = envelope::<String>(payload_bytes, ENVELOPE_DRAFT_PREVIEW);
+    intent.draft = decode_steer_draft(&intent.dispatch.intent_key, payload_bytes)?;
     intent.promoted_send_item_id = envelope::<String>(payload_bytes, ENVELOPE_PROMOTED_ITEM);
     Ok(intent)
+}
+
+/// The draft fields are written together: all absent is no draft, and any one missing or unreadable refuses the row.
+fn decode_steer_draft(
+    intent_key: &str,
+    payload_bytes: &[u8],
+) -> Result<Option<SteerDraft>, crate::error::Rejection> {
+    let payload: serde_json::Value =
+        serde_json::from_slice(payload_bytes).map_err(|_| invalid())?;
+    if [ENVELOPE_DRAFT, ENVELOPE_DRAFT_META, ENVELOPE_DRAFT_PREVIEW]
+        .iter()
+        .all(|field| payload.get(field).is_none())
+    {
+        return Ok(None);
+    }
+    let refused = |field: &str| {
+        tracing::error!(%intent_key, field, "outbox draft field is missing or unreadable; the intent is never dispatched");
+        invalid()
+    };
+    Ok(Some(SteerDraft {
+        message: envelope::<Vec<u8>>(payload_bytes, ENVELOPE_DRAFT)
+            .and_then(|bytes| v1::Ref::decode(bytes.as_slice()).ok())
+            .ok_or_else(|| refused(ENVELOPE_DRAFT))?,
+        meta: envelope(payload_bytes, ENVELOPE_DRAFT_META)
+            .ok_or_else(|| refused(ENVELOPE_DRAFT_META))?,
+        preview: envelope(payload_bytes, ENVELOPE_DRAFT_PREVIEW)
+            .ok_or_else(|| refused(ENVELOPE_DRAFT_PREVIEW))?,
+    }))
 }
 
 const ENVELOPE_ORIGIN: &str = "origin";
@@ -2898,8 +2929,6 @@ fn decode_outbox_payload(
                 result_ref: None,
                 revision: 0,
                 draft: None,
-                draft_meta: None,
-                draft_preview: None,
                 promoted_send_item_id: None,
             });
         }
@@ -2971,8 +3000,6 @@ fn decode_outbox_payload(
                 result_ref: decode_ref(&result_ref_bytes),
                 revision,
                 draft: None,
-                draft_meta: None,
-                draft_preview: None,
                 promoted_send_item_id: None,
             })
         }
@@ -3007,8 +3034,6 @@ fn decode_outbox_payload(
             result_ref: decode_ref(&result_ref_bytes),
             revision,
             draft: None,
-            draft_meta: None,
-            draft_preview: None,
             promoted_send_item_id: None,
         }),
         AgentOutboxPayload::RestartAgent {
@@ -3045,8 +3070,6 @@ fn decode_outbox_payload(
                 result_ref: decode_ref(&result_ref_bytes),
                 revision,
                 draft: None,
-                draft_meta: None,
-                draft_preview: None,
                 promoted_send_item_id: None,
             })
         }
@@ -3345,9 +3368,8 @@ pub struct ClaimSettlement {
     /// A Stop's cancel: idempotent, so an interrupted claim is simply run again.
     #[doc(hidden)]
     pub cancel: bool,
-    /// A Steer's own message `(thread_id, ref, preview)`, restored to the queue if it never executes (OD1).
-    draft: Option<(String, v1::Ref, String)>,
-    draft_meta: Option<crate::state::QueuedSendMeta>,
+    /// A Steer's own draft and the thread it returns to.
+    draft: Option<(String, SteerDraft)>,
     /// A SendNow's promoted item comes back held: it was meant for a turn that is gone.
     hold_promoted: bool,
     /// A SafeRestart owns the generation it began: an uncertain delivery keeps its claim for reconcile.
@@ -3394,19 +3416,10 @@ impl ClaimedAgentIntent {
             started_turn,
             restart_turn,
             cancel: matches!(dispatch.action, AgentDispatchAction::CancelTurn { .. }),
-            draft: self.draft.clone().map(|draft| {
-                let preview =
-                    self.draft_preview
-                        .clone()
-                        .unwrap_or_else(|| match &dispatch.action {
-                            AgentDispatchAction::Steer { payload_text, .. } => {
-                                truncate_utf8(payload_text, MAX_QUEUE_PREVIEW).to_owned()
-                            }
-                            _ => String::new(),
-                        });
-                (dispatch.thread_id.clone(), draft, preview)
-            }),
-            draft_meta: self.draft_meta.clone(),
+            draft: self
+                .draft
+                .clone()
+                .map(|draft| (dispatch.thread_id.clone(), draft)),
             hold_promoted: matches!(
                 dispatch.action,
                 AgentDispatchAction::Steer {
@@ -3754,8 +3767,8 @@ fn fail_claim(
         q.held |= s.hold_promoted || hold_send_failure;
         tx.put(q);
     }
-    if let Some((thread_id, message, preview)) = s.draft {
-        restore_draft(tx, thread_id, message, preview, s.draft_meta);
+    if let Some((thread_id, draft)) = s.draft {
+        restore_draft(tx, thread_id, draft);
     }
     if s.safe_restart {
         end_unexecuted_safe_restart(tx, &s.agent_id, &s.intent_key)?;
@@ -3785,28 +3798,20 @@ fn fail_claim(
 }
 
 /// OD1: a Steer that never ran comes back as the thread's first queued item, held so it is not sent unasked.
-fn restore_draft(
-    tx: &mut Tx,
-    thread_id: String,
-    message: v1::Ref,
-    text_preview: String,
-    meta: Option<crate::state::QueuedSendMeta>,
-) {
+fn restore_draft(tx: &mut Tx, thread_id: String, draft: SteerDraft) {
     let id = tx.next_id("queue");
     let order_key = format!("a{:012}", tx.internal_ref().sequence);
     tx.put(v1::QueueItem {
         r#ref: Some(tx.make_ref("queue", &id, 1)),
         thread_id,
         order_key,
-        message_ref: Some(message),
+        message_ref: Some(draft.message),
         origin_device: tx.device.to_owned(),
         held: true,
         claim_id: None,
-        text_preview,
+        text_preview: draft.preview,
     });
-    if let Some(meta) = meta {
-        tx.internal().queued_send_meta.insert(id, meta);
-    }
+    tx.internal().queued_send_meta.insert(id, draft.meta);
 }
 
 /// Holds a still-claimed intent whose runtime outcome is unknowable for the Owner; never retried or closed unasked.
