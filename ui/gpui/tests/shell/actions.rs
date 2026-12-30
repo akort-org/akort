@@ -14,13 +14,14 @@ use akort_client::{
     StoreSnapshot, connect, v1,
 };
 use akort_gpui::layout::{Rect, compute_layout};
-use akort_gpui::session::{AgentAction, DesktopSession, PanelTab, VIEW_STEMS, bootstrap_store};
+use akort_gpui::session::{AgentAction, PanelTab, VIEW_STEMS, bootstrap_store};
 use akort_gpui::views::overlays::{
     MENU_H, MENU_W, PALETTE_MAX_H, PALETTE_W, ROUTE_PICKER_H, ROUTE_PICKER_W, menu_rect,
     palette_rect, route_picker_rect,
 };
 use akort_gpui::{AkortAssets, RootView};
-use gpui::{AppContext as _, AssetSource, TestAppContext};
+use akort_ui_session::test_support::shadow_session;
+use gpui::{AssetSource, TestAppContext};
 
 fn device_scope() -> DeviceScope {
     DeviceScope {
@@ -398,16 +399,7 @@ fn akort_assets_load_all_icons_and_reject_unknown_paths() {
 
 #[gpui::test]
 fn agent_click_opens_inline_chat_and_only_pop_out_detaches(cx: &mut TestAppContext) {
-    let rt = Arc::new(tokio::runtime::Runtime::new().expect("tokio runtime"));
-    let (store, controls, mission_id) = rt.block_on(async {
-        let connected = connect(BackendMode::Shadow).await.expect("shadow connects");
-        let store = AkortStore::new(connected.client.clone(), device_scope());
-        let mission_id = bootstrap_store(&store).await.expect("bootstraps");
-        (store, connected.shadow, mission_id)
-    });
-    let session = cx.new(|cx| {
-        DesktopSession::new(rt.clone(), store, controls, "shadow", mission_id, false, cx)
-    });
+    let (.., session) = shadow_session(cx);
     let (_root, vcx) = cx.add_window_view(|window, cx| RootView::new(session.clone(), window, cx));
 
     session.update(vcx, |s, cx| {

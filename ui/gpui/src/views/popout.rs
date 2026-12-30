@@ -477,6 +477,7 @@ mod tests {
         PrSubTab, bootstrap_store, open_inline_interest_pair, open_thread_interest_pair,
         thread_interests_live,
     };
+    use akort_ui_session::test_support::shadow_session;
 
     #[test]
     fn escape_dismisses_only_popout_local_layers_in_order() {
@@ -644,29 +645,14 @@ mod tests {
     fn detached_tree_popout_supports_context_menu_overlay_and_keyboard_navigation(
         cx: &mut gpui::TestAppContext,
     ) {
-        use std::sync::Arc;
-
         use akort_client::shadow::atlas::AGENT_PR_WATCH;
         use gpui::{Modifiers, MouseButton, VisualContext as _, point, size};
 
         use akort_ui_kit::perf::layout_tree;
         use akort_ui_work::tree::{build_topology, effective_camera, metrics_for_layout};
 
-        let rt = Arc::new(tokio::runtime::Runtime::new().expect("tokio runtime"));
-        let (store, shadow, mission_id) = rt.block_on(async {
-            let connected = connect(BackendMode::Shadow).await.expect("shadow connects");
-            let scope = DeviceScope {
-                environment_id: ENV_LOCAL.to_owned(),
-                principal_id: "owner-test".to_owned(),
-                device_id: "desktop-local".to_owned(),
-            };
-            let store = AkortStore::new(connected.client.clone(), scope);
-            let mission_id = bootstrap_store(&store).await.expect("store bootstraps");
-            (store, connected.shadow, mission_id)
-        });
-        let session = cx.new(|cx| {
-            DesktopSession::new(rt, store, shadow, "shadow", mission_id.clone(), false, cx)
-        });
+        let (.., session) = shadow_session(cx);
+        let mission_id = session.read_with(cx, |s, _| s.active_mission_id.clone());
         let key = WindowKey::tree(mission_id);
         let (popout, vcx) =
             cx.add_window_view(|window, cx| PopoutView::new(session.clone(), key, window, cx));
@@ -755,8 +741,6 @@ mod tests {
     fn popout_never_renders_or_dismisses_main_or_sibling_window_overlays(
         cx: &mut gpui::TestAppContext,
     ) {
-        use std::sync::Arc;
-
         use akort_client::shadow::atlas::AGENT_PR_WATCH;
         use gpui::{Modifiers, MouseButton, VisualContext as _, point, size};
 
@@ -765,22 +749,9 @@ mod tests {
         use akort_ui_kit::shortcuts::register_keybindings;
         use akort_ui_work::tree::{build_topology, effective_camera, metrics_for_layout};
 
-        let rt = Arc::new(tokio::runtime::Runtime::new().expect("tokio runtime"));
-        let (store, shadow, mission_id) = rt.block_on(async {
-            let connected = connect(BackendMode::Shadow).await.expect("shadow connects");
-            let scope = DeviceScope {
-                environment_id: ENV_LOCAL.to_owned(),
-                principal_id: "owner-test".to_owned(),
-                device_id: "desktop-local".to_owned(),
-            };
-            let store = AkortStore::new(connected.client.clone(), scope);
-            let mission_id = bootstrap_store(&store).await.expect("store bootstraps");
-            (store, connected.shadow, mission_id)
-        });
         cx.update(register_keybindings);
-        let session = cx.new(|cx| {
-            DesktopSession::new(rt, store, shadow, "shadow", mission_id.clone(), false, cx)
-        });
+        let (.., session) = shadow_session(cx);
+        let mission_id = session.read_with(cx, |s, _| s.active_mission_id.clone());
 
         let (_root, main_vcx) =
             cx.add_window_view(|window, cx| RootView::new(session.clone(), window, cx));
@@ -937,25 +908,10 @@ mod tests {
 
     #[gpui::test]
     fn return_to_main_same_mission_preserves_camera_and_selection(cx: &mut gpui::TestAppContext) {
-        use std::sync::Arc;
-
         use akort_client::shadow::atlas::AGENT_MAP_VIEW;
 
-        let rt = Arc::new(tokio::runtime::Runtime::new().expect("tokio runtime"));
-        let (store, shadow, mission_id) = rt.block_on(async {
-            let connected = connect(BackendMode::Shadow).await.expect("shadow connects");
-            let scope = DeviceScope {
-                environment_id: ENV_LOCAL.to_owned(),
-                principal_id: "owner-test".to_owned(),
-                device_id: "desktop-local".to_owned(),
-            };
-            let store = AkortStore::new(connected.client.clone(), scope);
-            let mission_id = bootstrap_store(&store).await.expect("store bootstraps");
-            (store, connected.shadow, mission_id)
-        });
-        let session = cx.new(|cx| {
-            DesktopSession::new(rt, store, shadow, "shadow", mission_id.clone(), false, cx)
-        });
+        let (.., session) = shadow_session(cx);
+        let mission_id = session.read_with(cx, |s, _| s.active_mission_id.clone());
         session.update(cx, |s, _| {
             s.tree_zoom = 1.42;
             s.tree_pan = (120.0, -45.0);

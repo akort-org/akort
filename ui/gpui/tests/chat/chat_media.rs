@@ -20,6 +20,7 @@ use akort_gpui::views::agent_chat::{
 };
 use akort_gpui::views::coordinator::resolve_composer_target;
 use akort_ui_kit::images::{decode, sanitize};
+use akort_ui_session::test_support::shadow_session;
 use gpui::{
     AppContext as _, ClipboardEntry, ClipboardItem, ExternalPaths, Image, ImageFormat,
     TestAppContext,
@@ -130,23 +131,6 @@ impl Drop for TempDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.path);
     }
-}
-
-fn shadow_session(cx: &mut TestAppContext) -> gpui::Entity<DesktopSession> {
-    let rt = Arc::new(tokio::runtime::Runtime::new().expect("tokio runtime"));
-    let (store, shadow, mission_id) = rt.block_on(async {
-        let connected = connect(BackendMode::Shadow).await.expect("shadow connects");
-        let scope = DeviceScope {
-            environment_id: ENV_LOCAL.to_owned(),
-            principal_id: "owner-test".to_owned(),
-            device_id: "desktop-local".to_owned(),
-        };
-        let store = AkortStore::new(connected.client.clone(), scope);
-        let mission_id = bootstrap_store(&store).await.expect("store bootstraps");
-        store.close();
-        (store, connected.shadow, mission_id)
-    });
-    cx.new(|cx| DesktopSession::new(rt, store, shadow, "shadow", mission_id, false, cx))
 }
 
 #[test]
@@ -1156,7 +1140,7 @@ fn composer_drop_reads_bounded_files_and_rejects_unsafe_or_oversized(cx: &mut Te
 fn coordinator_composer_target_stays_on_coordinator_under_selection_and_inline(
     cx: &mut TestAppContext,
 ) {
-    let session = shadow_session(cx);
+    let (.., session) = shadow_session(cx);
 
     let initial = cx.read(|cx| {
         let s = session.read(cx);
@@ -1362,7 +1346,7 @@ fn overlays_are_isolated_per_window_and_clipped_host_handles_scrim_and_close_cli
         }
     }
 
-    let session = shadow_session(cx);
+    let (.., session) = shadow_session(cx);
     let panel_clicks = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let clicks_for_host = panel_clicks.clone();
     let session_for_host = session.clone();
@@ -1524,7 +1508,7 @@ fn media_overlay_restores_prior_focus_on_close_f894(cx: &mut TestAppContext) {
         }
     }
 
-    let session = shadow_session(cx);
+    let (.., session) = shadow_session(cx);
     let session_for_host = session.clone();
     let (host, vcx) = cx.add_window_view(move |_window, cx| {
         cx.observe(&session_for_host, |_, _, cx| cx.notify())
@@ -1597,7 +1581,7 @@ fn media_overlay_restores_prior_focus_on_close_f894(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn workspace_link_root_does_not_blindly_pick_first_plan_worktree_f894(cx: &mut TestAppContext) {
-    let session = shadow_session(cx);
+    let (.., session) = shadow_session(cx);
     session.update(cx, |s, _| {
         let snap = Arc::make_mut(&mut s.snapshot);
         Arc::make_mut(&mut snap.plan_nodes).insert(

@@ -1,6 +1,7 @@
 use super::composer::coordinator_queue_is_primary_for;
 use super::*;
 use akort_client::shadow::atlas::AGENT_MAP_VIEW;
+use akort_ui_session::test_support::shadow_session;
 use gpui::AssetSource;
 
 #[test]
@@ -40,27 +41,7 @@ fn coordinator_queue_primary_emphasis_toggles_off_when_inline_agent_open() {
 
 #[gpui::test]
 fn coordinator_speaker_attribution_respects_author_role_and_label(cx: &mut gpui::TestAppContext) {
-    use akort_client::shadow::atlas::ENV_LOCAL;
-    use akort_client::{AkortStore, BackendMode, DeviceScope, connect};
-    use gpui::AppContext as _;
-
-    use akort_ui_session::session::bootstrap_store;
-
-    let rt = Arc::new(tokio::runtime::Runtime::new().expect("tokio runtime"));
-    let (store, shadow, mission_id) = rt.block_on(async {
-        let connected = connect(BackendMode::Shadow).await.expect("shadow connects");
-        let scope = DeviceScope {
-            environment_id: ENV_LOCAL.to_owned(),
-            principal_id: "owner-test".to_owned(),
-            device_id: "desktop-local".to_owned(),
-        };
-        let store = AkortStore::new(connected.client.clone(), scope);
-        let mission_id = bootstrap_store(&store).await.expect("store bootstraps");
-        store.close();
-        (store, connected.shadow, mission_id)
-    });
-    let session =
-        cx.new(|cx| DesktopSession::new(rt, store, shadow, "shadow", mission_id, false, cx));
+    let (.., session) = shadow_session(cx);
 
     session.read_with(cx, |s, _| {
         let coord_seg = v1::TextSegment {
