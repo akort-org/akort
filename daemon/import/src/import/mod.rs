@@ -390,8 +390,7 @@ pub fn stage_import(tx: &mut Tx, request: &v1::StageImportRequest, admitted: Adm
                 && (policy == v1::DuplicatePolicy::KeepBoth
                     || item.disposition != Some(v1::ImportItemDisposition::Duplicate as i32))
         };
-        let has_moved =
-            consistency::has_moved(&row.record.items, is_written, plan, &BTreeMap::new());
+        let has_moved = consistency::has_moved(&row.record.items, is_written, plan);
         let duplicate_count = duplicates(&row.record.items);
         if policy == v1::DuplicatePolicy::Skip {
             for item in &mut row.record.items {

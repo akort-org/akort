@@ -21,9 +21,8 @@ use crate::error::{Rejection, invalid, issue, not_found};
 
 #[allow(unused_imports)]
 pub use super::snapshots::{
-    ImportError, LoadedThreadTurns, MigrationItemMeta, MigrationMcpServer, MigrationMcpTransport,
-    MigrationPlan, MigrationPreferences, MigrationProject, MigrationThread, MigrationTurn,
-    load_snapshot_threads_turns, scan_and_load_snapshot,
+    LoadedThreadTurns, MigrationItemMeta, MigrationMcpServer, MigrationMcpTransport, MigrationPlan,
+    MigrationPreferences, MigrationProject, MigrationThread, MigrationTurn, scan_and_load_snapshot,
 };
 #[allow(unused_imports)]
 pub use super::umcode::{
@@ -148,7 +147,6 @@ pub struct SessionTurn {
 pub struct ScannedItem {
     pub source_path: String,
     pub skipped: bool,
-    pub turns: Vec<SessionTurn>,
 }
 
 pub struct Scan {

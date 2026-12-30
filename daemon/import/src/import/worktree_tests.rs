@@ -109,9 +109,9 @@ pub(super) fn admit_with_turns(kind: SourceKind, source_path: &str, state_dir: &
         .as_ref()
         .map(|p| p.threads.iter().map(|t| t.source_path.clone()).collect())
         .unwrap_or_default();
-    let thread_turns = source::load_snapshot_threads_turns(
+    let (scan, thread_turns) = source::scan_and_load_snapshot(
         kind,
-        Path::new(&scan.path),
+        &scan.path,
         state_dir,
         &thread_paths,
         MAX_MIGRATED_THREAD_MESSAGES,

@@ -97,7 +97,6 @@ pub(super) fn commit_mcp_servers(
             MigrationMcpTransport::Stdio {
                 command,
                 args,
-                cwd: _,
                 safe_env,
             } => ExternalMcpTransport::Stdio {
                 command: command.clone(),

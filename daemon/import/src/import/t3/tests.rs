@@ -18,7 +18,7 @@ use super::schema::Schema;
 use super::threads::{Candidate, read_candidates};
 use crate::harness::session_store::test_support::TempDir;
 use crate::import::add_t3_lookup_indexes;
-use crate::import::snapshots::{T3_DB, load_snapshot_threads_turns, scan};
+use crate::import::snapshots::{T3_DB, scan, scan_and_load_snapshot};
 use crate::import::source::SourceKind;
 use crate::import::test_support::UMCODE_MAIN_SQL;
 
@@ -129,9 +129,9 @@ fn t3_preview_and_commit_loader_handle_malformed_and_bounded_turns() {
     assert!(!ids.contains(&"empty"), "0-message threads are skipped");
     assert!(ids.contains(&"big") && ids.contains(&"ok") && ids.contains(&"sys"));
 
-    let loaded = load_snapshot_threads_turns(
+    let (_, loaded) = scan_and_load_snapshot(
         SourceKind::T3Code,
-        &root,
+        root.to_str().unwrap(),
         &state.0,
         &[
             "thread:big".into(),

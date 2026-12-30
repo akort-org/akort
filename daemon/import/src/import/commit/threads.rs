@@ -76,9 +76,6 @@ pub(super) fn commit_threads(
             }
             continue;
         };
-        // The later read decides, so mission, transcript and tree come from one snapshot.
-        let snapshot = loaded.snapshot.as_deref();
-        let thread = snapshot.map_or(thread, |snapshot| &snapshot.thread);
         let part = loaded.tree.as_deref().map(|tree| {
             let prs = stored_prs.choose(tree);
             left.prs_taken += prs.already_linked;
@@ -140,7 +137,7 @@ pub(super) fn commit_threads(
         let item = &mut row.record.items[idx];
         item.copy_ref = Some(mission_ref);
         item.disposition = Some(v1::ImportItemDisposition::Imported as i32);
-        if snapshot.is_some() {
+        if row.kind == SourceKind::T3Code {
             item.title = Some(thread.title.clone());
             item.detail = Some(thread.detail.clone());
             item.message_count = Some(thread.message_count);
@@ -209,7 +206,6 @@ fn put_mission(
         pause_phase: Some(v1::PausePhase::Live as i32),
         counts: Some(agent_counts(tree)),
         request_count: 0,
-        archived: thread.archived,
         ..Default::default()
     });
 

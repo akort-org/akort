@@ -130,7 +130,7 @@ pub(super) fn loaded(
         turns: turns.iter().map(|text| turn("user", text)).collect(),
         truncated_earlier: earlier,
         tree: tree.map(Box::new),
-        snapshot: None,
+        notices: Vec::new(),
     }
 }
 
@@ -147,7 +147,6 @@ pub(super) fn thread(id: &str) -> MigrationThread {
         message_count: 9,
         created_at: None,
         updated_at: None,
-        archived: false,
         detail: "from preview".into(),
         outline: TreeOutline::default(),
     }
@@ -223,7 +222,6 @@ pub(super) fn commit(
             .map(|source_path| ScannedItem {
                 source_path,
                 skipped: false,
-                turns: Vec::new(),
             })
             .collect(),
         migration: Some(plan),

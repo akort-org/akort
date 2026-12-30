@@ -131,7 +131,6 @@ fn ordinary_servers_are_imported_unchanged() {
         let expected = MigrationMcpTransport::Stdio {
             command: (*command).to_owned(),
             args: args.iter().map(|a| (*a).to_owned()).collect(),
-            cwd: None,
             safe_env: Default::default(),
         };
         assert_eq!(server.transport, expected);

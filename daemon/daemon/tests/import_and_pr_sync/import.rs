@@ -2903,7 +2903,6 @@ CREATE TABLE projection_threads (thread_id TEXT PRIMARY KEY, project_id TEXT, ti
 CREATE TABLE projection_thread_messages (message_id TEXT PRIMARY KEY, thread_id TEXT, turn_id TEXT, role TEXT, text TEXT,
   is_streaming INTEGER, created_at TEXT, updated_at TEXT);
 CREATE TABLE projection_thread_sessions (thread_id TEXT PRIMARY KEY, status TEXT, active_turn_id TEXT);
-CREATE TABLE projection_turns (thread_id TEXT, turn_id TEXT, state TEXT);
 CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, project_id TEXT, title TEXT,
   default_provider TEXT, created_at TEXT, updated_at TEXT, archived_at TEXT, deleted_at TEXT, payload_json TEXT);
 CREATE TABLE orchestration_v2_projection_messages (message_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, run_id TEXT,
@@ -3061,7 +3060,6 @@ INSERT INTO projection_thread_messages VALUES
   ('m5', 't-deleted', 'u4', 'user', 'deleted question', 0, '2026-01-01T00:00:01Z', '2026-01-01'),
   ('m6', 't-sys', 'u5', 'system', 'system only', 0, '2026-01-01T00:00:01Z', '2026-01-01');
 INSERT INTO projection_thread_sessions VALUES ('t-ok', 'stopped', NULL), ('t-live', 'running', 'u2');
-INSERT INTO projection_turns VALUES ('t-ok', 'u1', 'completed'), ('t-turn', 'u3', 'pending');
 INSERT INTO orchestration_v2_projection_threads (thread_id, project_id, title, created_at, updated_at, payload_json) VALUES
   ('v2-ok', 'p1', 'v2', '2026-01-01', '2026-01-01', '{{}}'),
   ('v2-run', 'p1', 'run', '2026-01-01', '2026-01-01', '{{}}'),

@@ -196,7 +196,6 @@ fn describe(
         message_count,
         created_at: listed.created_at,
         updated_at: listed.updated_at,
-        archived: false,
         detail,
         outline: TreeOutline {
             fork: listed.fork,
@@ -246,7 +245,6 @@ fn read_message_only_threads(
                 message_count,
                 created_at: None,
                 updated_at: None,
-                archived: false,
                 detail: thread_detail(None, None, message_count),
                 outline: TreeOutline::default(),
             };

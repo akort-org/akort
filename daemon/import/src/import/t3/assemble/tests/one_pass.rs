@@ -8,58 +8,43 @@ use std::path::PathBuf;
 use super::end_to_end::full;
 use super::logged;
 use super::support::*;
-use crate::error::Rejection;
-use crate::import::MAX_MIGRATED_THREAD_MESSAGES;
-use crate::import::snapshots::scan_and_load_snapshot;
 #[cfg(unix)]
 use crate::import::source::hooks::{on_before_open, opened_paths};
-use crate::import::source::{LoadedThreadTurns, Scan, SourceKind};
+use crate::import::source::{LoadedThreadTurns, Scan};
 #[cfg(unix)]
 use crate::import::t3::read_source;
-
-type Loaded = BTreeMap<String, LoadedThreadTurns>;
 
 fn paths(ids: &[&str]) -> Vec<String> {
     ids.iter().map(|id| format!("thread:{id}")).collect()
 }
 
-fn combined(source: &Umcode, paths: &[String]) -> Result<(Scan, Loaded), Rejection> {
-    let max = MAX_MIGRATED_THREAD_MESSAGES;
-    scan_and_load_snapshot(
-        SourceKind::T3Code,
-        source.path(),
-        &source.state.0,
-        paths,
-        max,
-    )
-}
-
-/// The combined read, after a check that it equals a scan and a separate load.
-fn same_as_two_reads(source: &Umcode, ids: &[&str]) -> (Scan, Loaded) {
-    let paths = paths(ids);
-    let (scan, loaded) = combined(source, &paths).unwrap();
+/// The commit read, after a check that it lists what the preview lists.
+fn read_like_a_preview(
+    source: &Umcode,
+    ids: &[&str],
+) -> (Scan, BTreeMap<String, LoadedThreadTurns>) {
+    let (scan, loaded) = source.scan_and_load(&paths(ids)).unwrap();
     let alone = source.scan().unwrap();
     assert_eq!(scan.path, alone.path);
     assert_eq!(scan.fingerprint, alone.fingerprint);
     assert_eq!(scan.items, alone.items);
     assert_eq!(scan.migration, alone.migration);
-    assert_eq!(loaded, source.load_paths(&paths).unwrap());
     assert_eq!(loaded.len(), ids.len());
     (scan, loaded)
 }
 
 #[test]
-fn one_pass_equals_a_scan_and_a_separate_load() {
+fn one_pass_lists_what_a_scan_lists_and_loads_the_selected_threads() {
     let source = full("one-pass");
-    let (scan, loaded) = same_as_two_reads(&source, &["r", "f", "gone"]);
+    let (scan, loaded) = read_like_a_preview(&source, &["r", "f", "gone"]);
     assert_eq!(scan.migration.unwrap().threads.len(), 2);
     let tree = loaded["thread:r"].tree.as_ref().unwrap();
     assert_eq!((tree.agents.len(), tree.plan_nodes.len()), (3, 4));
     assert_eq!((tree.todos.len(), tree.prs.len()), (2, 2));
     assert_eq!(loaded["thread:gone"], LoadedThreadTurns::default());
 
-    same_as_two_reads(&source, &["f"]);
-    same_as_two_reads(&source, &[]);
+    read_like_a_preview(&source, &["f"]);
+    read_like_a_preview(&source, &[]);
 }
 
 /// Replaces a fork table with a copy that has no index, so lookups in it are refused.
@@ -84,10 +69,10 @@ fn an_unread_fork_marks_the_scan_and_every_loaded_thread() {
     for break_it in breaks {
         let source = full("one-pass-unread");
         break_it(&source);
-        let (scan, loaded) = same_as_two_reads(&source, &["r", "f"]);
+        let (scan, loaded) = read_like_a_preview(&source, &["r", "f"]);
         assert_eq!(scan.migration.unwrap().markers.len(), 1);
         for turns in loaded.values() {
-            assert_eq!(turns.snapshot.as_ref().unwrap().notices.len(), 1);
+            assert_eq!(turns.notices.len(), 1);
         }
     }
 }
@@ -96,10 +81,9 @@ fn an_unread_fork_marks_the_scan_and_every_loaded_thread() {
 fn a_role_lookup_that_fails_in_the_load_leaves_the_digest_alone() {
     let source = full("one-pass-roles");
     unindex(&source, "fork_orch_members");
-    let (scan, loaded) = same_as_two_reads(&source, &["r"]);
+    let (scan, loaded) = read_like_a_preview(&source, &["r"]);
     assert!(scan.migration.unwrap().markers.is_empty());
-    let snapshot = loaded["thread:r"].snapshot.as_ref().unwrap();
-    assert_eq!(snapshot.notices.len(), 1);
+    assert_eq!(loaded["thread:r"].notices.len(), 1);
 }
 
 #[test]
@@ -114,9 +98,9 @@ fn one_pass_reports_the_cuts_of_the_selected_threads_only() {
     let cut = |found: usize, kept: usize| {
         format!("reason=\"umcode_agents_capped\" found={found} kept={kept}")
     };
-    let (_, log) = logged(|| combined(&source, &paths(&["x"])).unwrap());
+    let (_, log) = logged(|| source.scan_and_load(&paths(&["x"])).unwrap());
     assert!(log.contains(&cut(201, 200)), "{log}");
-    let (_, log) = logged(|| combined(&source, &[]).unwrap());
+    let (_, log) = logged(|| source.scan_and_load(&[]).unwrap());
     assert!(log.contains(&cut(402, 400)), "{log}");
 }
 
@@ -140,9 +124,16 @@ fn one_pass_opens_each_database_as_often_as_one_scan() {
     };
     let once = opens(&|| drop(source.scan().unwrap()));
     assert!(once.iter().all(|opens| *opens > 0), "{once:?}");
-    let load = opens(&|| drop(source.load_paths(&paths).unwrap()));
-    assert_eq!(load, once, "every pass over the databases is counted");
-    let both = opens(&|| drop(combined(&source, &paths).unwrap()));
+    let twice = opens(&|| {
+        source.scan().unwrap();
+        source.scan().unwrap();
+    });
+    assert_eq!(
+        twice,
+        once.map(|opens| opens * 2),
+        "every pass over the databases is counted"
+    );
+    let both = opens(&|| drop(source.scan_and_load(&paths).unwrap()));
     assert_eq!(both, once);
 }
 
@@ -156,9 +147,11 @@ fn a_main_database_swapped_during_the_pass_is_refused() {
     on_before_open(move || {
         on_before_open(move || std::fs::rename(&from, &to).unwrap());
     });
-    assert!(combined(&source, &paths(&["r"])).is_err());
+    assert!(source.scan_and_load(&paths(&["r"])).is_err());
     assert!(!databases(&other)[0].exists(), "the swap ran");
-    combined(&source, &paths(&["r"])).expect("the new database is read by a new pass");
+    source
+        .scan_and_load(&paths(&["r"]))
+        .expect("the new database is read by a new pass");
 }
 
 #[cfg(unix)]

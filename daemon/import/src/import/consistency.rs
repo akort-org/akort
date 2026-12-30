@@ -22,10 +22,7 @@ pub(super) fn check_preview(
     plan: &MigrationPlan,
     loaded: &BTreeMap<String, LoadedThreadTurns>,
 ) -> Result<(), Rejection> {
-    let snapshots = loaded
-        .values()
-        .filter_map(|turns| turns.snapshot.as_deref());
-    let notices = snapshots.flat_map(|snapshot| &snapshot.notices);
+    let notices = loaded.values().flat_map(|turns| &turns.notices);
     if has_new_notice(items, plan.markers.iter().chain(notices)) {
         return Err(unread());
     }
@@ -35,20 +32,14 @@ pub(super) fn check_preview(
         .map(|thread| (thread.source_path.as_str(), thread))
         .collect();
     for (index, item) in items.iter().enumerate() {
-        let Some(&scan) = scanned.get(item.source_path.as_str()) else {
+        let Some(thread) = scanned.get(item.source_path.as_str()) else {
             continue;
         };
         if !selected(index, item) {
             continue;
         }
-        let load = loaded
-            .get(&item.source_path)
-            .and_then(|turns| turns.snapshot.as_deref())
-            .map(|snapshot| &snapshot.thread);
-        for thread in std::iter::once(scan).chain(load) {
-            if thread.outline.is_unread_since(item.detail()) {
-                return Err(unread());
-            }
+        if thread.outline.is_unread_since(item.detail()) {
+            return Err(unread());
         }
     }
     Ok(())
@@ -69,12 +60,11 @@ fn has_new_notice<'a>(
     })
 }
 
-/// True when a written thread or project is not where its preview showed it, or `loaded` differs from the scan.
+/// True when a written thread or project is not where its preview showed it.
 pub(super) fn has_moved(
     items: &[v1::ImportItem],
     is_written: impl Fn(&v1::ImportItem) -> bool,
     plan: &MigrationPlan,
-    loaded: &BTreeMap<String, LoadedThreadTurns>,
 ) -> bool {
     let is_misplaced = |item: &v1::ImportItem| match plan.item_meta.get(&item.source_path) {
         Some(now) => {
@@ -83,22 +73,9 @@ pub(super) fn has_moved(
         // A folder that joined another repository takes its project item away.
         None => item.item_kind.as_deref() == Some("project"),
     };
-    let changed_in_load = |scan: &MigrationThread| {
-        let turns = loaded.get(&scan.source_path);
-        turns
-            .and_then(|turns| turns.snapshot.as_deref())
-            .is_some_and(|load| {
-                (&load.thread.project_key, &load.thread.workspace_root)
-                    != (&scan.project_key, &scan.workspace_root)
-            })
-    };
-    let written: Vec<&v1::ImportItem> = items.iter().filter(|item| is_written(item)).collect();
-    let paths: HashSet<&str> = written.iter().map(|i| i.source_path.as_str()).collect();
-    written.into_iter().any(is_misplaced)
-        || plan
-            .threads
-            .iter()
-            .any(|scan| paths.contains(scan.source_path.as_str()) && changed_in_load(scan))
+    items
+        .iter()
+        .any(|item| is_written(item) && is_misplaced(item))
 }
 
 /// Shows in the item of a selected thread that it is gone.

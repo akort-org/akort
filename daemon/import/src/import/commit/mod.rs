@@ -163,7 +163,7 @@ pub(super) fn commit_snapshot(
         check_preview(&row.record.items, selected, plan, admitted_turns)?;
     }
     let is_written = |item: &v1::ImportItem| !is_left_out(item);
-    if has_moved(&row.record.items, is_written, plan, admitted_turns) {
+    if has_moved(&row.record.items, is_written, plan) {
         return Err(moved(&row));
     }
     let items = CommitItems {

@@ -15,10 +15,8 @@ use super::source::{
     is_sensitive_key_name, rejected, scrub_session_text, strip_windows_verbatim,
 };
 use super::t3;
-use super::umcode::{LoadedTree, SkippedMarker, ThreadSnapshot, TreeOutline};
+use super::umcode::{LoadedTree, SkippedMarker, TreeOutline};
 use crate::error::{Rejection, invalid};
-
-pub type ImportError = Rejection;
 
 pub(crate) const MAX_IMPORT_ITEMS: usize = 500;
 pub(crate) const MAX_RECORD_BYTES: usize = 4 * 1024 * 1024;
@@ -62,7 +60,6 @@ pub struct MigrationThread {
     pub message_count: u32,
     pub created_at: Option<String>,
     pub updated_at: Option<String>,
-    pub archived: bool,
     pub detail: String,
     pub outline: TreeOutline,
 }
@@ -72,7 +69,6 @@ pub enum MigrationMcpTransport {
     Stdio {
         command: String,
         args: Vec<String>,
-        cwd: Option<String>,
         safe_env: BTreeMap<String, String>,
     },
     Http {
@@ -139,8 +135,8 @@ pub struct LoadedThreadTurns {
     pub turns: Vec<MigrationTurn>,
     pub truncated_earlier: usize,
     pub tree: Option<Box<LoadedTree>>,
-    /// Set for Umcode threads, whose load is a later read than the scan.
-    pub snapshot: Option<Box<ThreadSnapshot>>,
+    /// What the read that loaded an Umcode thread could not reach.
+    pub notices: Vec<SkippedMarker>,
 }
 
 /// A credential-bearing name: `secrets`, `.credentials.json`, `auth.json`, `.env`, `.env.*`, `*.key`, `*.pem`.
@@ -274,14 +270,19 @@ pub(super) fn unchanged(kind: SourceKind, path: &Path, expected: &Fingerprint) -
     fs::symlink_metadata(&db).is_ok_and(|m| !is_link(&m) && m.is_file())
 }
 
-/// Commit-time bounded message reader for T3 Code, Claude Code, and Codex CLI snapshots.
-pub fn load_snapshot_threads_turns(
+/// The id or relative file of a thread in its source.
+pub(super) fn thread_key(source_path: &str) -> Result<&str, Rejection> {
+    source_path.strip_prefix("thread:").ok_or_else(invalid)
+}
+
+/// Bounded message reader for Claude Code and Codex, which read their files again after the scan.
+fn load_snapshot_threads_turns(
     kind: SourceKind,
     source_root: &Path,
     state_dir: &Path,
     thread_source_paths: &[String],
     max_messages_per_thread: usize,
-) -> Result<BTreeMap<String, LoadedThreadTurns>, ImportError> {
+) -> Result<BTreeMap<String, LoadedThreadTurns>, Rejection> {
     if thread_source_paths.is_empty() {
         return Ok(BTreeMap::new());
     }
@@ -294,13 +295,6 @@ pub fn load_snapshot_threads_turns(
         return Err(invalid());
     }
     match kind {
-        SourceKind::T3Code => t3::load_threads_turns(
-            &root,
-            meta.is_dir(),
-            state_dir,
-            thread_source_paths,
-            max_messages_per_thread,
-        ),
         SourceKind::ClaudeCode => claude::load_threads_turns(
             &root,
             meta.is_dir(),
@@ -313,7 +307,9 @@ pub fn load_snapshot_threads_turns(
             thread_source_paths,
             max_messages_per_thread,
         ),
-        SourceKind::Repo | SourceKind::Dir | SourceKind::Session => Err(invalid()),
+        SourceKind::T3Code | SourceKind::Repo | SourceKind::Dir | SourceKind::Session => {
+            Err(invalid())
+        }
     }
 }
 
@@ -442,7 +438,6 @@ fn finalize_plan(
             items.push(ScannedItem {
                 source_path: clipped,
                 skipped: true,
-                turns: Vec::new(),
             });
             return false;
         }
@@ -450,7 +445,6 @@ fn finalize_plan(
         items.push(ScannedItem {
             source_path,
             skipped: false,
-            turns: Vec::new(),
         });
         true
     };
@@ -552,7 +546,6 @@ fn finalize_plan(
         items.push(ScannedItem {
             source_path: bounded(root, &format!("#skipped:over_limit:{over_limit}")),
             skipped: true,
-            turns: Vec::new(),
         });
     }
 
@@ -573,7 +566,6 @@ fn finalize_plan(
         items.push(ScannedItem {
             source_path,
             skipped: true,
-            turns: Vec::new(),
         });
     }
 
@@ -1125,7 +1117,7 @@ pub(super) fn split(path: &Path) -> Result<(&Path, &str), Rejection> {
     }
 }
 
-const MCP_FIELDS: [&str; 6] = ["command", "args", "url", "type", "transport", "cwd"];
+const MCP_FIELDS: [&str; 5] = ["command", "args", "url", "type", "transport"];
 
 fn redact_flag_values(args: &[Value]) -> Vec<Value> {
     let mut out = Vec::with_capacity(args.len());
@@ -1297,12 +1289,6 @@ pub(super) fn parse_mcp_server(
             MigrationMcpTransport::Stdio {
                 command: command.to_owned(),
                 args: scrub_mcp_args(t.get("args")),
-                cwd: t
-                    .get("cwd")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned),
                 safe_env: extract_safe_stdio_env(t.get("env")),
             }
         } else if matches!(
@@ -1329,12 +1315,6 @@ pub(super) fn parse_mcp_server(
         MigrationMcpTransport::Stdio {
             command: command.to_owned(),
             args: scrub_mcp_args(obj.get("args")),
-            cwd: obj
-                .get("cwd")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned),
             safe_env: extract_safe_stdio_env(obj.get("env")),
         }
     } else {
@@ -1777,7 +1757,6 @@ mod claude {
             message_count,
             created_at,
             updated_at,
-            archived: false,
             detail: clip_clean(&detail, MAX_DETAIL_BYTES),
             outline: TreeOutline::default(),
         }))
@@ -1793,10 +1772,8 @@ mod claude {
         if !is_dir {
             let (parent, name) = split(root)?;
             let dir = Dir::open(parent)?;
-            let stem = file_stem_of(name);
             for requested in thread_source_paths {
-                let key = requested.strip_prefix("thread:").unwrap_or(requested);
-                if key == name || key == stem {
+                if thread_key(requested)? == name {
                     let file = dir.open_file(name)?;
                     out.insert(
                         requested.clone(),
@@ -1809,9 +1786,7 @@ mod claude {
 
         let dir = Dir::open(root)?;
         for requested in thread_source_paths {
-            let Some(rel) = requested.strip_prefix("thread:") else {
-                continue;
-            };
+            let rel = thread_key(requested)?;
             if let Ok(file) = dir.open_relative_file(rel) {
                 out.insert(
                     requested.clone(),
@@ -1887,7 +1862,7 @@ mod claude {
             turns,
             truncated_earlier,
             tree: None,
-            snapshot: None,
+            notices: Vec::new(),
         })
     }
 }
@@ -2273,7 +2248,6 @@ mod codex {
             message_count,
             created_at,
             updated_at,
-            archived: false,
             detail: clip_clean(&detail, MAX_DETAIL_BYTES),
             outline: TreeOutline::default(),
         }))
@@ -2289,10 +2263,8 @@ mod codex {
         if !is_dir {
             let (parent, name) = split(root)?;
             let dir = Dir::open(parent)?;
-            let stem = file_stem_of(name);
             for requested in thread_source_paths {
-                let key = requested.strip_prefix("thread:").unwrap_or(requested);
-                if key == name || key == stem {
+                if thread_key(requested)? == name {
                     let file = dir.open_file(name)?;
                     out.insert(
                         requested.clone(),
@@ -2305,9 +2277,7 @@ mod codex {
 
         let dir = Dir::open(root)?;
         for requested in thread_source_paths {
-            let Some(rel) = requested.strip_prefix("thread:") else {
-                continue;
-            };
+            let rel = thread_key(requested)?;
             if let Ok(file) = dir.open_relative_file(rel) {
                 out.insert(
                     requested.clone(),
@@ -2422,7 +2392,7 @@ mod codex {
             turns,
             truncated_earlier,
             tree: None,
-            snapshot: None,
+            notices: Vec::new(),
         })
     }
 
@@ -2791,10 +2761,6 @@ mod tests {
         let plan = scanned.migration.expect("migration plan");
         assert_eq!(plan.threads.len(), MAX_PREVIEW_CLAUDE_SESSIONS);
         assert!(
-            scanned.items.iter().all(|i| i.turns.is_empty()),
-            "preview must never buffer full transcripts"
-        );
-        assert!(
             plan.threads
                 .iter()
                 .all(|t| t.source_path.starts_with("thread:projects/p/"))
@@ -2878,6 +2844,47 @@ mod tests {
     }
 
     #[test]
+    fn a_selected_path_without_the_thread_prefix_is_refused() {
+        let state = TempDir::new("snap-prefix-state");
+        let source = TempDir::new("snap-prefix-src");
+        let root = fs::canonicalize(&source.0).unwrap();
+        let file = root.join("s.jsonl");
+        fs::write(&file, claude_line("hello")).unwrap();
+        t3_db(
+            &root.join(T3_DB),
+            "CREATE TABLE projection_thread_messages (message_id TEXT PRIMARY KEY, thread_id TEXT, role TEXT, text TEXT, created_at TEXT);
+             INSERT INTO projection_thread_messages VALUES ('m', 's', 'user', 'hello', '1');",
+        );
+        for (kind, path, id) in [
+            (SourceKind::ClaudeCode, &root, "s.jsonl"),
+            (SourceKind::ClaudeCode, &file, "s.jsonl"),
+            (SourceKind::Codex, &root, "s.jsonl"),
+            (SourceKind::Codex, &file, "s.jsonl"),
+            (SourceKind::T3Code, &root, "s"),
+        ] {
+            let load = |selected: String| {
+                let raw = path.to_str().unwrap();
+                scan_and_load_snapshot(kind, raw, &state.0, &[selected], 5)
+            };
+            let good = format!("thread:{id}");
+            let (_, loaded) = load(good.clone()).expect("the current form loads");
+            assert_eq!(loaded[&good].turns[0].text, "hello", "{kind:?}");
+            for old in ["s".to_owned(), id.to_owned(), format!("/db#thread:{id}")] {
+                assert!(load(old.clone()).is_err(), "{kind:?} {old}");
+            }
+        }
+        let (_, loaded) = scan_and_load_snapshot(
+            SourceKind::ClaudeCode,
+            file.to_str().unwrap(),
+            &state.0,
+            &["thread:s".into()],
+            5,
+        )
+        .unwrap();
+        assert!(loaded.is_empty(), "a bare stem names no file");
+    }
+
+    #[test]
     fn source_paths_past_the_row_budget_become_bounded_skipped_markers() {
         let long = format!("thread:/x/{}", "é".repeat(1_000));
         let clipped = bounded(&long, "#skipped:path_too_long");
@@ -2898,7 +2905,6 @@ mod tests {
                 message_count: 1,
                 created_at: None,
                 updated_at: None,
-                archived: false,
                 detail: String::new(),
                 outline: TreeOutline::default(),
             }],
@@ -2910,7 +2916,7 @@ mod tests {
         let (_, items, _) = finalize_plan("/root", plan, "v");
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].source_path, clipped);
-        assert!(items[0].skipped && items[0].turns.is_empty());
+        assert!(items[0].skipped);
     }
 
     #[test]
