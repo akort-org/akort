@@ -1,3 +1,5 @@
+use rusqlite::types::Value;
+
 use super::*;
 
 #[test]
@@ -15,7 +17,7 @@ fn command_digest_matches_sha256_method_nul_request() {
 fn receipts_require_a_decimal_owner_epoch_and_a_command_digest() {
     let mut conn = Connection::open_in_memory().expect("open memory db");
     migrate_schema(&mut conn).expect("migrate");
-    let insert = |request_id: &str, owner_epoch: Option<&str>, digest: Option<&[u8]>| {
+    let insert = |request_id: &str, owner_epoch: Value, digest: Option<&[u8]>| {
         conn.execute(
             "INSERT INTO receipts (
                 actor, device_id, environment_id, client_request_id, method, request, receipt,
@@ -26,13 +28,35 @@ fn receipts_require_a_decimal_owner_epoch_and_a_command_digest() {
     };
     let digest = Some(b"\x01".as_slice());
     for epoch in ["0", "1", "18446744073709551615"] {
-        insert(epoch, Some(epoch), digest).expect("a decimal epoch is stored");
+        insert(epoch, Value::Text(epoch.into()), digest).expect("a decimal epoch is stored");
     }
-    for epoch in [None, Some(""), Some("-1"), Some("not-a-u64")] {
-        let error = insert("bad-epoch", epoch, digest).expect_err("a bad epoch is refused");
-        assert!(error.to_string().contains("owner_epoch"), "{error}");
+    let bad = [
+        "",
+        "-1",
+        "not-a-u64",
+        "01",
+        "00",
+        "1\0",
+        "1\0x",
+        "\0",
+        "18446744073709551616",
+        "99999999999999999999",
+        "100000000000000000000",
+    ]
+    .map(|epoch| Value::Text(epoch.into()));
+    for epoch in bad
+        .into_iter()
+        .chain([Value::Null, Value::Blob(b"12".to_vec())])
+    {
+        let shown = format!("{epoch:?}");
+        let error = insert("bad-epoch", epoch, digest).expect_err(&shown);
+        assert!(
+            error.to_string().contains("owner_epoch"),
+            "{shown}: {error}"
+        );
     }
-    let error = insert("no-digest", Some("1"), None).expect_err("a missing digest is refused");
+    let error = insert("no-digest", Value::Text("1".into()), None)
+        .expect_err("a missing digest is refused");
     assert!(error.to_string().contains("command_digest"), "{error}");
 }
 
@@ -83,10 +107,12 @@ async fn a_replay_compares_the_command_digest_and_fails_on_an_epoch_past_u64() {
                     Some(v1::IssueCode::IdempotencyConflict as i32)
                 );
             }
+            w.conn.pragma_update(None, "ignore_check_constraints", true)?;
             w.conn.execute(
                 "UPDATE receipts SET owner_epoch = '18446744073709551616' WHERE client_request_id = ?1",
                 params![first.request_id],
             )?;
+            w.conn.pragma_update(None, "ignore_check_constraints", false)?;
             let error = w
                 .command(&first, |_| panic!("must not decide again"))
                 .expect_err("an epoch past u64 fails the replay");

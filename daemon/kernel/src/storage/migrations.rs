@@ -110,21 +110,20 @@ fn check_recorded(
         [],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
-    let newest: Option<i64> = if versioned {
-        conn.query_row("SELECT MAX(version) FROM schema_migrations", [], |row| {
-            row.get(0)
-        })?
-    } else {
-        None
-    };
-    let Some(newest) = newest else {
+    let recorded = versioned
+        && conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM schema_migrations)",
+            [],
+            |row| row.get(0),
+        )?;
+    if !recorded {
         if populated {
             return Err(DaemonError::Invalid(format!(
                 "{path} is not an Akort database: it has content but records no schema version"
             )));
         }
         return Ok(());
-    };
+    }
     for (version, sql) in migrations {
         let shipped = digest_hex(&[sql.as_bytes()]);
         match recorded_checksum(conn, *version)? {
@@ -151,6 +150,9 @@ fn check_recorded(
         }
     }
     let latest = migrations.last().map_or(0, |(version, _)| *version);
+    let newest: i64 = conn.query_row("SELECT MAX(version) FROM schema_migrations", [], |row| {
+        row.get(0)
+    })?;
     if newest > latest {
         return Err(DaemonError::Invalid(format!(
             "database schema version {newest} is newer than this akortd supports ({latest}); refusing to open a forward-migrated database"

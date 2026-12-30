@@ -137,6 +137,19 @@ fn a_pre_release_database_is_refused_untouched_and_asks_for_a_reset() {
 }
 
 #[test]
+fn recorded_rows_without_a_version_number_are_not_an_empty_history() {
+    for journal_mode in ["delete", "wal"] {
+        let dir = Dir::new("refuse-null-version");
+        dir.write(
+            journal_mode,
+            "CREATE TABLE schema_migrations (version INTEGER, checksum TEXT, applied_at TEXT);
+             INSERT INTO schema_migrations VALUES (NULL, 'other', 'then');",
+        );
+        dir.assert_asks_for_a_reset();
+    }
+}
+
+#[test]
 fn a_forward_migrated_database_is_refused_untouched_as_newer() {
     let dir = Dir::new("refuse-newer");
     drop(Store::open_preflight(&dir.0, None).expect("a fresh database"));

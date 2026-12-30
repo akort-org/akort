@@ -28,13 +28,14 @@ INSERT INTO event_log_usage (singleton, logged_bytes) VALUES (1, 0);
 CREATE TABLE event_log_floor (
   environment_id TEXT NOT NULL, stream_epoch TEXT NOT NULL, pruned_through INTEGER NOT NULL, PRIMARY KEY (environment_id, stream_epoch));
 
--- `owner_epoch` is the exact u64 as canonical decimal text, which an INTEGER column cannot hold.
+-- `owner_epoch` is the exact u64 as canonical decimal text, which an INTEGER column cannot hold; `length` and GLOB stop at a NUL.
 CREATE TABLE receipts (
   actor TEXT NOT NULL, device_id TEXT NOT NULL, environment_id TEXT NOT NULL, client_request_id TEXT NOT NULL, method TEXT NOT NULL,
   request BLOB NOT NULL, receipt BLOB NOT NULL, committed_cursor INTEGER NOT NULL,
   owner_epoch TEXT NOT NULL CHECK (typeof(owner_epoch) = 'text' AND length(owner_epoch) BETWEEN 1 AND 20
-    AND owner_epoch NOT GLOB '*[^0-9]*' AND (owner_epoch = '0' OR owner_epoch NOT GLOB '0*')), command_digest BLOB NOT NULL,
-  PRIMARY KEY (actor, device_id, environment_id, client_request_id));
+    AND length(CAST(owner_epoch AS BLOB)) = length(owner_epoch) AND owner_epoch NOT GLOB '*[^0-9]*'
+    AND (owner_epoch = '0' OR owner_epoch NOT GLOB '0*') AND (length(owner_epoch) < 20 OR owner_epoch <= '18446744073709551615')),
+  command_digest BLOB NOT NULL, PRIMARY KEY (actor, device_id, environment_id, client_request_id));
 
 CREATE TABLE outbox (
   intent_key TEXT PRIMARY KEY, kind TEXT NOT NULL, payload BLOB NOT NULL,
