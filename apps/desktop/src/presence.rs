@@ -35,7 +35,7 @@ pub enum PresenceEvent {
 enum Contact {
     Waiting,
     Failing(String),
-    /// The akortd that answered does not serve desktops.
+    /// The akortd that answered cannot serve desktops.
     Incompatible(String),
     /// akortd described itself.
     Settled,
@@ -67,7 +67,7 @@ impl Presence {
             Contact::Quit => return Ok(Readiness::QuitRequested),
             Contact::Incompatible(error) => {
                 return Err(format!(
-                    "the akortd at this endpoint does not serve desktops ({error}); run the akortd of this release"
+                    "the akortd at this endpoint cannot serve desktops ({error}); run the akortd of this release"
                 ));
             }
             Contact::Failing(error) if unknown() => {
@@ -170,7 +170,13 @@ async fn stay_attached<A, S, E>(
                     (failure_reported, incompatible_reported) = (false, false);
                     match event {
                         Some(Event::Supervision(supervision)) => {
-                            fence.owner().reported(&supervision.state_dir);
+                            if !fence.owner().reported(&supervision.state_dir) {
+                                let error = "its supervision report names no state directory";
+                                tracing::error!(code = "akortd_state_dir_missing", "{error}");
+                                tell(PresenceEvent::Host(BackgroundHost::Unknown));
+                                contact.send_replace(Contact::Incompatible(error.to_owned()));
+                                continue;
+                            }
                             let host = host_of(&supervision, fence.owner().get());
                             tell(PresenceEvent::Host(host));
                             contact.send_replace(Contact::Settled);

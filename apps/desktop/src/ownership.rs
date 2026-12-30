@@ -93,15 +93,15 @@ impl Owner {
         }
     }
 
-    /// Takes the state directory akortd reports; an empty one says nothing.
-    pub fn reported(&self, reported: &str) {
+    /// Takes the state directory akortd reports; false when it is empty, which says nothing.
+    pub fn reported(&self, reported: &str) -> bool {
         if reported.is_empty() {
-            return;
+            return false;
         }
         let own = is_own_state_dir(&self.state_dir, reported);
         // Its akortd may name our directory, but ours would not listen at this endpoint.
         if own && self.by_endpoint {
-            return;
+            return true;
         }
         let next = if own {
             Ownership::Ours
@@ -112,6 +112,7 @@ impl Owner {
         if next == Ownership::Foreign && before != next as u8 {
             warn_foreign(&self.state_dir, reported);
         }
+        true
     }
 }
 
@@ -254,7 +255,7 @@ mod tests {
 
         let found = owner();
         found.answered(false);
-        found.reported("");
+        assert!(!found.reported(""), "an empty report is refused");
         assert_eq!(found.get(), Ownership::Unknown);
         assert!(!found.get().may_start());
         found.reported(&name(&other));

@@ -279,9 +279,24 @@ impl<O: SupervisorOps> Supervisor<O> {
 
     fn attached(&mut self) {
         let status = self.child.as_mut().map(|c| self.ops.child_status(c));
+        match status {
+            // A clean exit stays: the re-exec grace of a later restart starts from it.
+            None | Some(ChildStatus::Running | ChildStatus::Exited { code: Some(0) }) => {}
+            Some(ChildStatus::Exited { code }) => self.child_failed(code),
+        }
         self.ops.answered(status == Some(ChildStatus::Running));
         self.backoff = Backoff::new();
         self.set(SupervisorState::Attached);
+    }
+
+    fn child_failed(&mut self, code: Option<i32>) {
+        self.child = None;
+        tracing::warn!(
+            code = "akortd_exited",
+            exit_code = ?code,
+            program = %self.program.display(),
+            "the akortd this desktop started ended with a failure"
+        );
     }
 
     async fn converge(
@@ -293,10 +308,10 @@ impl<O: SupervisorOps> Supervisor<O> {
         let mut grace = ReexecGrace::default();
         let mut last = self.ops.now();
         loop {
-            if self.ops.probe_health().await.is_ok() {
+            let Err(probe_error) = self.ops.probe_health().await else {
                 self.attached();
                 return Ok(Readiness::Attached);
-            }
+            };
             // Before anything below may start akortd: it is gone because the owner quit it.
             if self.ops.quit_requested() {
                 self.set(SupervisorState::QuitRequested);
@@ -312,20 +327,19 @@ impl<O: SupervisorOps> Supervisor<O> {
                 started += elapsed;
             }
             if deadlines.is_some() && started >= REEXEC_GRACE && !self.ops.ownership().may_start() {
-                return Err(
-                    "no akortd answers at this endpoint, and it is not the one of this state directory"
-                        .to_owned(),
-                );
+                return Err(format!(
+                    "no akortd answers at this endpoint, and it is not the one of this state directory (last probe: {probe_error})"
+                ));
             }
             if let Some((start_limit, update_limit)) = deadlines {
                 if started >= start_limit {
                     return Err(format!(
-                        "akortd did not become ready within {start_limit:?}"
+                        "akortd did not become ready within {start_limit:?} (last probe: {probe_error})"
                     ));
                 }
                 if waited_update >= update_limit {
                     return Err(format!(
-                        "an akortd update still held its lock after {update_limit:?}"
+                        "an akortd update still held its lock after {update_limit:?} (last probe: {probe_error})"
                     ));
                 }
             }
@@ -381,13 +395,7 @@ impl<O: SupervisorOps> Supervisor<O> {
                 START_POLL
             }
             Some(ChildStatus::Exited { code }) => {
-                self.child = None;
-                tracing::warn!(
-                    code = "akortd_exited",
-                    exit_code = ?code,
-                    program = %self.program.display(),
-                    "akortd ended with a failure; starting it again after a pause"
-                );
+                self.child_failed(code);
                 self.set(SupervisorState::Backoff);
                 self.backoff.take()
             }

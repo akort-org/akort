@@ -354,6 +354,54 @@ fn write_quit_marker(dir: &TempDir, at: std::time::SystemTime) {
     std::fs::write(marker, since.as_millis().to_string()).unwrap();
 }
 
+#[derive(Clone, Default)]
+struct Log(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Log {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_failed_child_is_reported_once_even_when_a_successor_already_answers() {
+    let log = Log::default();
+    let writer = log.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    let _logged = tracing::subscriber::set_default(subscriber);
+    let fake = Fake::new(
+        |w| {
+            *w.children.last_mut().unwrap() = ChildStatus::Exited { code: Some(101) };
+            w.healthy = true;
+        },
+        |_| {},
+    );
+    let mut sup = fake.supervisor(false);
+    assert_eq!(block_on(sup.ensure_ready()), Ok(Readiness::Attached));
+    assert!(sup.child.is_none(), "reaped");
+    block_on(sup.keep_alive());
+    let logged = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+    assert_eq!(logged.matches("akortd_exited").count(), 1, "{logged}");
+    assert!(logged.contains("101"), "{logged}");
+    assert_eq!(fake.world().spawns.len(), 1);
+}
+
+#[test]
+fn a_startup_that_times_out_names_the_last_probe_error() {
+    let fake = Fake::new(|_| {}, |_| {});
+    let error = block_on(fake.supervisor(false).ensure_ready()).unwrap_err();
+    assert!(error.contains("did not become ready"), "{error}");
+    assert!(error.contains("last probe: down"), "{error}");
+}
+
 #[test]
 fn a_refused_configuration_keeps_the_tray_flags() {
     let fake = Fake::new(
