@@ -28,7 +28,6 @@ pub use tooltip::{text_tooltip, tooltip_with_shortcut};
 
 use gpui::{Div, Styled, div, px};
 
-pub use crate::form::{rows_card, setting_row};
 use crate::theme;
 
 fn sans(size: f32) -> Div {

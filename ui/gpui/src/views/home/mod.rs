@@ -37,7 +37,7 @@ pub use pulse::{HostPulse, ProviderQuota, host_pulse, provider_quotas};
 use rows::{Head, HomeList, Row, Rows, page_row};
 pub use threads::{MAX_THREADS_PER_PROJECT, ThreadState, thread_state, thread_summary};
 use triage::HomeRequests;
-pub use triage::{MAX_TRIAGE_CARDS, relative_age, requests_for_project};
+pub use triage::{MAX_TRIAGE_CARDS, requests_for_project};
 
 const PAGE_W: f32 = 1080.0;
 const PAGE_PAD: f32 = 24.0;

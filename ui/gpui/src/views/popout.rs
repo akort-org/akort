@@ -3,7 +3,7 @@
 mod breadcrumb;
 mod open;
 
-pub use akort_ui_work::popout_state::PopoutLocalState;
+use akort_ui_work::popout_state::PopoutLocalState;
 pub use open::open_popout_window;
 
 use std::sync::atomic::{AtomicU64, Ordering};

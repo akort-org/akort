@@ -53,7 +53,6 @@ use tray::render_attached_tray;
 use crate::popout_state::PopoutLocalState;
 use crate::v1;
 use akort_ui_kit::components;
-pub use akort_ui_kit::dot_grid::DOT_PITCH;
 pub(crate) use akort_ui_kit::dot_grid::paint_dot_grid;
 use akort_ui_kit::layout::{LayoutMode, LayoutRects, Rect};
 use akort_ui_kit::perf::{
