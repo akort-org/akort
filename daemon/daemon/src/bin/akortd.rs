@@ -4184,7 +4184,7 @@ mod tests {
             pid: 1,
             started_at_ms: 0,
             activation_committed: false,
-            phase: Default::default(),
+            phase: akort_daemon::updater::activate::UpdateLockPhase::Draining,
             preflight_pid: None,
             pre_update_db_path: PathBuf::new(),
             pre_update_db_sha256: None,
