@@ -126,6 +126,8 @@ class CheckDocTests(unittest.TestCase):
             ("/*!\n\n    indented();\n\nb\n*/\n", 3),
             ('#[doc="~~~\\nx\\n~~~"]\nfn f() {}\n', 1),
             ('#[doc  =  r"~~~\nx\n~~~"]\nfn f() {}\n', 1),
+            (f'#[doc /* why */ = "{FENCE}\\nx\\n{FENCE}"]\nfn f() {{}}\n', 1),
+            (f'#[doc // why\n= "{FENCE}\\nx\\n{FENCE}"]\nfn f() {{}}\n', 1),
             ('#[doc = "a"]\n#[doc = ""]\n#[doc = "\\tindented();"]\nfn f() {}\n', 3),
             (f"macro_rules! m {{ () => {{\n/// {FENCE}\n/// x\n/// {FENCE}\nfn f() {{}}\n}} }}\n", 2),
             (f'macro_rules! m {{ () => {{\n#[doc = "{FENCE}\\nx\\n{FENCE}"]\nfn f() {{}}\n}} }}\n', 2),

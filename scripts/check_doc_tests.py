@@ -24,7 +24,7 @@ SEPARATE_TARGETS = ("tests", "benches", "examples", "target", "src/bin", "src/ma
 MAYBE_CODE = (
     re.compile(rb"//[/!][^\n]*(?:```|~~~|[ ]{4}|\t)"),
     re.compile(rb"/\*(?:!|\*(?![*/]))"),
-    re.compile(rb"doc(?<![\w.]doc)\s*=(?!=)"),
+    re.compile(rb"doc(?<![\w.]doc)(?:\s|/\*.*?\*/|//[^\n]*\n)*=(?!=)", re.DOTALL),
 )
 TOKEN = re.compile(
     r"""(?P<line>//[^\n]*)
@@ -33,7 +33,7 @@ TOKEN = re.compile(
     |(?P<string>"(?P<text>(?:[^"\\]|\\.)*)")
     |(?P<char>'(?:\\.[^'\n]*|[^\\'\n])')
     |(?P<attribute>\#!?\s*\[)
-    |(?P<doc>(?<![\w.])doc\s*=(?!=))
+    |(?P<doc>(?<![\w.])doc(?:\s|/\*.*?\*/|//[^\n]*\n)*=(?!=))
     |(?P<open>\[)
     |(?P<close>\])""",
     re.DOTALL | re.VERBOSE,
