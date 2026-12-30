@@ -2434,7 +2434,7 @@ mod tests {
         rusqlite::Connection::open(&daemon.store.path)
             .expect("side connection")
             .execute(
-                "INSERT INTO event_log (environment_id, stream_epoch, cursor, event_id, aggregate_kind, aggregate_id, body) VALUES (?1, ?2, ?3, ?4, 'test', 'test', x'')",
+                "INSERT INTO event_log (environment_id, stream_epoch, cursor, event_id, aggregate_kind, aggregate_id, body, scope, committed_at_ms) VALUES (?1, ?2, ?3, ?4, 'test', 'test', x'', x'', 0)",
                 rusqlite::params![
                     pinned.environment_id,
                     pinned.stream_epoch,

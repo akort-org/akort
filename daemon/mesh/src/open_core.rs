@@ -79,17 +79,12 @@ pub(crate) fn open_core(config: CoreConfig) -> Result<Arc<DaemonCore>, DaemonErr
             writer
                 .internal(|tx| {
                     akort_daemon_mission::remote::register_self(tx, &name)?;
-                    crate::storage::scrub_legacy_pairing_credentials(tx)?;
-                    akort_daemon_mission::remote::backfill_reservations(tx)?;
                     super::boot_reconcile(tx)?;
                     super::host_keys::converge_rotation(tx, &mesh_boot)?;
                     super::credentials::settle_interrupted_refreshes(tx)?;
                     super::dispatch::record_roots(tx, &boot_state_dir, boot_work_root.as_deref())
                 })?
                 .map_err(|issue| DaemonError::Invalid(format!("boot rejected: {issue:?}")))?;
-            if writer.credential_scrub_pending()? {
-                writer.compact_after_scrub()?;
-            }
             Ok(())
         },
     )?;

@@ -646,16 +646,14 @@ fn format_line_capped(cursor: u64, tag: &str, detail: &str, max_bytes: usize) ->
     format!("{prefix}{clipped}")
 }
 
-fn scope_matches_mission(scope: Option<&EventScope>, mission_id: &str) -> bool {
-    scope
-        .and_then(|s| s.mission_id.as_deref())
-        .is_some_and(|m| m == mission_id)
+fn scope_matches_mission(scope: &EventScope, mission_id: &str) -> bool {
+    scope.mission_id.as_deref() == Some(mission_id)
 }
 
 fn file_lock_relevant(
     state: &DaemonState,
     ctx: &AgentDeltaContext,
-    scope: Option<&EventScope>,
+    scope: &EventScope,
     lock_key: &str,
 ) -> bool {
     if scope_matches_mission(scope, &ctx.mission_id) {
@@ -676,7 +674,7 @@ fn classify_event(
     ctx: &AgentDeltaContext,
     cursor: u64,
     event: &v1::Event,
-    scope: Option<&EventScope>,
+    scope: &EventScope,
 ) -> Option<ClassifiedDelta> {
     let change = event.change.as_ref()?;
     match change {
@@ -1538,7 +1536,7 @@ impl DeltaPreambleBuilder {
             let mut critical = Vec::new();
             let mut normal = Vec::new();
             for (cursor, event, scope) in &raw_events {
-                match classify_event(state, &ctx, *cursor, event, scope.as_ref()) {
+                match classify_event(state, &ctx, *cursor, event, scope) {
                     Some(ClassifiedDelta::Critical(line))
                         if *cursor > cursors.critical_cursor_seq =>
                     {

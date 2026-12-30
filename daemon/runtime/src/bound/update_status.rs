@@ -1,6 +1,5 @@
 use akort_proto::v1;
 use akort_proto::v1::IssueCode;
-use rusqlite::{OptionalExtension, params};
 use tokio::sync::oneshot;
 use tonic::Status;
 
@@ -263,50 +262,25 @@ async fn fail_daemon_activation(
     }
 }
 
-/// Device-scoped replay pre-check matching `storage.rs::replay_receipt` so replayed calls
-/// skip redundant network I/O before entering the writer transaction.
+/// Lets a replayed call skip network I/O; on a failed check the writer transaction still finds the replay.
 pub(crate) async fn is_replayed_request(
     daemon: &AkortDaemon,
     actor: &Actor,
     meta: Option<&v1::CommandMeta>,
 ) -> bool {
-    let Some(request_id) = meta.map(|m| m.client_request_id.clone()) else {
+    let Some(request_id) = meta
+        .map(|m| m.client_request_id.as_str())
+        .filter(|id| !id.is_empty())
+    else {
         return false;
     };
-    if request_id.is_empty() {
-        return false;
+    match daemon.has_receipt_for_request(actor, request_id).await {
+        Ok(replayed) => replayed,
+        Err(error) => {
+            tracing::warn!(%request_id, %error, "could not check for a replayed update request");
+            false
+        }
     }
-    let principal = actor.principal.clone();
-    let device = actor.device.clone();
-    let env = daemon.environment_id().to_owned();
-    daemon
-        .store
-        .read_sql(move |sql| {
-            let unknown_prov: Option<i64> = sql
-                .query_row(
-                    "SELECT 1 FROM receipts
-                     WHERE actor = ?1 AND environment_id = ?2 AND client_request_id = ?3
-                       AND provenance_unknown = 1
-                     LIMIT 1",
-                    params![principal, env, request_id],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            if unknown_prov.is_some() {
-                return Ok(true);
-            }
-            let exists: Option<i64> = sql
-                .query_row(
-                    "SELECT 1 FROM receipts
-                     WHERE actor = ?1 AND device_id = ?2 AND environment_id = ?3 AND client_request_id = ?4",
-                    params![principal, device, env, request_id],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            Ok(exists.is_some())
-        })
-        .await
-        .unwrap_or(false)
 }
 
 pub(crate) fn prepare_post_commit_dispatcher(daemon: &AkortDaemon) -> PostCommitArm {

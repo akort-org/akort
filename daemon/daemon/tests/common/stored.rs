@@ -64,7 +64,7 @@ pub fn compressed_rows_holding(conn: &Connection, needle: &str) -> Result<i64, D
     Ok(found)
 }
 
-/// Rewrites the one stored snapshot through `edit`, as the uncompressed text an older daemon wrote.
+/// Rewrites the one stored snapshot through `edit`, as uncompressed text.
 pub fn edit_snapshot(conn: &Connection, edit: impl FnOnce(&mut serde_json::Value)) {
     let (key, codec, stored): (String, i64, Vec<u8>) = conn
         .query_row(

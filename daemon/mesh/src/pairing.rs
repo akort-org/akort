@@ -1079,13 +1079,11 @@ pub(crate) fn admit_device(
     };
     tx.put(device);
     let internal = tx.internal();
-    internal.devices_requiring_repair.remove(&grant.device_id);
     match verifier {
         Some(verifier) => {
             internal
                 .device_credentials
                 .insert(grant.device_id.clone(), verifier.to_owned());
-            internal.credential_verifier_version = crate::storage::CREDENTIAL_VERIFIER_VERSION;
         }
         None => {
             internal.device_credentials.remove(&grant.device_id);

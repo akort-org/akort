@@ -786,11 +786,6 @@ async fn serve_interest(
             if revoked() || !out.is_current() {
                 return;
             }
-            // Events committed before scopes were persisted cannot be filtered faithfully.
-            let Some(scope) = scope else {
-                let _ = out.frame(gap(last, head, "replay_unscoped")).await;
-                return;
-            };
             let matched = matches(
                 &request.collection,
                 &request.filter,

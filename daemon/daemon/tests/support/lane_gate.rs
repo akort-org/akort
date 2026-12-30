@@ -900,22 +900,8 @@ impl Gate {
             })?;
             Ok(rows.collect::<Result<Vec<_>, _>>()?)
         });
-        let inbox = self.a.daemon.query_ledger(|sql| {
-            let mut stmt =
-                sql.prepare("SELECT origin_env_id, message_id, dispatch_fence FROM peer_inbox")?;
-            let rows = stmt.query_map([], |r| {
-                Ok(format!(
-                    "origin inbox {:?} {:?} fence={:?}",
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, i64>(2)?
-                ))
-            })?;
-            Ok(rows.collect::<Result<Vec<_>, _>>()?)
-        });
-        let (origin, peer, outbox, attempts, inbox) =
-            tokio::join!(origin, peer, outbox, attempts, inbox);
-        [origin, peer, outbox, attempts, inbox]
+        let (origin, peer, outbox, attempts) = tokio::join!(origin, peer, outbox, attempts);
+        [origin, peer, outbox, attempts]
             .into_iter()
             .flat_map(|rows| rows.unwrap_or_else(|e| vec![format!("dump failed: {e}")]))
             .collect::<Vec<_>>()

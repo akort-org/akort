@@ -89,8 +89,9 @@ impl AkortDaemon {
                 use rusqlite::OptionalExtension;
                 Ok(conn
                     .query_row(
-                        "SELECT 1 FROM receipts WHERE actor = ?1 AND environment_id = ?2 AND client_request_id = ?3 AND (provenance_unknown = 1 OR device_id = ?4) LIMIT 1",
-                        rusqlite::params![principal, env, request_id, device],
+                        "SELECT 1 FROM receipts
+                         WHERE actor = ?1 AND device_id = ?2 AND environment_id = ?3 AND client_request_id = ?4",
+                        rusqlite::params![principal, device, env, request_id],
                         |_| Ok(()),
                     )
                     .optional()?

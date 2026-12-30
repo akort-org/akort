@@ -2564,7 +2564,7 @@ fn apply_heartbeat(
 }
 
 /// Origin receiver for `CancelAck`/`DispatchHeartbeat`, called by DeliverPeerMessage inside the same
-/// writer transaction that inserts the `peer_inbox` row, so dedupe and the state change commit together.
+/// writer transaction that inserts the `HostReceipt` row, so dedupe and the state change commit together.
 /// `from_env` is the authenticated envelope signer; it must equal the dispatch's peer.
 pub fn apply_peer_payload(
     tx: &mut Tx,

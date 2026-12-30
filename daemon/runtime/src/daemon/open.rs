@@ -15,7 +15,7 @@ use crate::bound::account_fence::RoutingAccountFence;
 use crate::design::preview::DesignPreviewer;
 use crate::error::DaemonError;
 use crate::storage::{self, OpenOptions, Store};
-use crate::{fixture, mesh, mission, plan_engine, remote};
+use crate::{fixture, mesh, mission, remote};
 
 /// Contained git refuses sandbox paths that overlap the state dir, so the work root never may.
 fn check_mesh_work_root(state_dir: &Path, root: &Path) -> Result<PathBuf, DaemonError> {
@@ -108,9 +108,6 @@ impl AkortDaemon {
                     .internal(|tx| {
                         tx.install_providers(catalog);
                         remote::register_self(tx, &name)?;
-                        storage::scrub_legacy_pairing_credentials(tx)?;
-                        plan_engine::backfill_outbox_targets(tx)?;
-                        remote::backfill_reservations(tx)?;
                         let report = mesh::boot_reconcile(tx)?;
                         mesh::host_keys::converge_rotation(tx, &mesh_boot)?;
                         // Sync local/fence phase; the async CLIProxy probe + transactional settle runs in akortd boot before Mode 2 / live refreshes.
@@ -130,9 +127,6 @@ impl AkortDaemon {
                         Ok(())
                     })?
                     .map_err(|issue| DaemonError::Invalid(format!("boot rejected: {issue:?}")))?;
-                if writer.credential_scrub_pending()? {
-                    writer.compact_after_scrub()?;
-                }
                 if seed {
                     writer.internal(fixture::seed)?.map_err(|issue| {
                         DaemonError::Invalid(format!("seed rejected: {issue:?}"))

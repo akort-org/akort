@@ -125,32 +125,11 @@ async fn a_batch_ends_at_its_rows_or_bytes_and_a_larger_event_goes_alone() {
 }
 
 #[tokio::test]
-async fn events_from_before_the_migration_age_from_it() {
-    let rig = Rig::open(false);
-    rig.say(1..4, 10).await;
-    rig.write_sql("UPDATE event_log SET committed_at_ms = NULL")
-        .await;
-    let before = rig.log();
-    let migrated = rig.daemon.now().timestamp_millis() + DAY_MS;
-    rig.host(move |tx| {
-        let set = "UPDATE event_log_usage SET legacy_committed_at_ms = ?1";
-        tx.sql.execute(set, [migrated]).expect("legacy");
-        Ok(())
-    })
-    .await;
-    rig.pass(8 * DAY_MS);
-    assert_eq!(rig.prune(LIMITS.prune).await.aged.rows, 0);
-    rig.pass(1);
-    rig.prune(LIMITS.prune).await;
-    assert_eq!(rig.log(), before[before.len() - 1..]);
-}
-
-#[tokio::test]
 async fn pruning_stops_at_the_first_event_it_keeps_and_leaves_other_streams_alone() {
     let rig = Rig::open(false);
     rig.say(1..8, 10).await;
-    let foreign = "INSERT INTO event_log (environment_id, stream_epoch, cursor, event_id, aggregate_kind, aggregate_id, body, committed_at_ms)
-                   SELECT environment_id, 'older-epoch', 1, 'older-epoch:1', 'agents', 'a', x'00', 0 FROM environment;
+    let foreign = "INSERT INTO event_log (environment_id, stream_epoch, cursor, event_id, aggregate_kind, aggregate_id, body, scope, committed_at_ms)
+                   SELECT environment_id, 'older-epoch', 1, 'older-epoch:1', 'agents', 'a', x'00', x'', 0 FROM environment;
                    UPDATE event_log_usage SET logged_bytes = logged_bytes + 1;";
     rig.write_sql(foreign).await;
     let before = rig.log();
