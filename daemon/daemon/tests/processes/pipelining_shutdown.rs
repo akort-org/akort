@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+use akort_daemon::daemon::UNIX_SOCKET_FILE;
 use akort_daemon::error::{DaemonError, Rejection, issue};
 use akort_daemon::storage::{DATABASE_FILE, Tx};
 use akort_daemon::{AkortDaemon, DaemonConfig, v1};
@@ -20,8 +21,8 @@ const P: &str = "lane-p";
 const N: &str = "lane-n";
 /// Only ever elapses when the test is about to fail.
 const LIMIT: Duration = Duration::from_secs(60);
-/// How long the lock is watched after the stop request while git is held.
-const WATCH: Duration = Duration::from_secs(5);
+/// How long the lock is watched while git is held, once the stopping akortd has only the move left to wait for.
+const WATCH: Duration = Duration::from_secs(1);
 
 fn git(dir: &Path, args: &[&str]) -> String {
     let output = Command::new("git")
@@ -267,13 +268,22 @@ async fn the_state_lock_outlives_a_worktree_move() {
     );
     akortd.wait_until("git was asked to move the lane", |_| held.exists());
     assert_eq!(lane.tip(), lane.c2);
+    let socket = lane.state_dir().join(UNIX_SOCKET_FILE);
+    akortd.wait_until("akortd served", |_| socket.exists());
 
     let pid = i32::try_from(akortd.child.id())
         .ok()
         .and_then(Pid::from_raw);
     kill_process(pid.expect("pid"), Signal::TERM).expect("SIGTERM");
-    let until = Instant::now() + WATCH;
-    while Instant::now() < until {
+    // The socket goes after the servers drained, right before akortd waits for the move.
+    let stopping = Instant::now();
+    let mut drained: Option<Instant> = None;
+    while drained.is_none_or(|at| at.elapsed() < WATCH) {
+        if drained.is_none() && !socket.exists() {
+            drained = Some(Instant::now());
+        }
+        let late = drained.is_none() && stopping.elapsed() >= LIMIT;
+        assert!(!late, "akortd kept serving\n{}", akortd.logged());
         let free = lane.lock_is_free();
         assert!(
             !free,

@@ -3013,6 +3013,7 @@ mod scopes {
             root: PathBuf,
             pause: Option<(Stage, Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
             on_prepare: Option<Hook>,
+            join_timeout: Option<Duration>,
             children: Mutex<Vec<ContainedChild>>,
         }
 
@@ -3028,6 +3029,7 @@ mod scopes {
                     root,
                     pause: None,
                     on_prepare: None,
+                    join_timeout: None,
                     children: Mutex::default(),
                 }
             }
@@ -3076,12 +3078,15 @@ mod scopes {
             fn launch(&self, key: &SessionKey, spec: &LaunchSpec) -> Result<u32, PoolError> {
                 let sock_dir = ensure_agent_socket_dir(&self.root.join("state"), &key.agent_id)
                     .map_err(Self::mapped)?;
-                let policy = match self.mode {
+                let mut policy = match self.mode {
                     Mode::FallsBack => ContainmentPolicy::new()
                         .with_bwrap_binary("/nonexistent/bwrap")
                         .with_allow_uncontained_local_workers(true),
                     _ => ContainmentPolicy::new(),
                 };
+                if let Some(timeout) = self.join_timeout {
+                    policy = policy.with_scope_join_timeout(timeout);
+                }
                 let sandbox = WorkerSandboxSpec::new(&key.agent_id, self.worktree(), sock_dir)
                     .with_scope_join(spec.scope_join.clone());
                 let io = SpawnIo {
@@ -3653,7 +3658,10 @@ mod scopes {
             let daemon = open_seeded(&dir, clock());
             let agent = "agent-unacked";
             let (lease_id, _, turn) = scoped_holder(&daemon, &fs, agent).await;
-            let adapter = ScopedAdapter::new("unacked", Mode::Contained);
+            let mut adapter = ScopedAdapter::build("unacked", Mode::Contained);
+            // The full fifo never takes the join, so this wait always runs out.
+            adapter.join_timeout = Some(Duration::from_millis(500));
+            let adapter = Arc::new(adapter);
 
             let failed = hibernator(&daemon, &fs, &adapter)
                 .launch_fresh(&session(agent), turn)
