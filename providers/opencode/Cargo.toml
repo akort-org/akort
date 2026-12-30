@@ -50,4 +50,5 @@ rustix.workspace = true
 [dev-dependencies]
 akort-daemon-kernel = { workspace = true, features = ["test-support"] }
 akort-shim.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 tracing-subscriber.workspace = true

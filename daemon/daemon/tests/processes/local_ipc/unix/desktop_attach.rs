@@ -2,6 +2,7 @@
 
 use akort_client::{BackendMode, ClientError, attach_desktop};
 use akort_daemon::daemon::UNIX_SOCKET_FILE;
+use akort_daemon_runtime::desktop::DETACH_GRACE;
 use akort_rpc::v1::desktop_service_client::DesktopServiceClient;
 use tokio_stream::StreamExt;
 use v1::desktop_event::Event;
@@ -50,7 +51,7 @@ fn supervision(rig: &Rig, managed: bool, tray: v1::DesktopTrayState) -> Event {
     })
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn the_owner_attaches_over_local_ipc_and_a_dropped_stream_detaches() {
     let rig = Rig::start().await;
     let hub = rig.daemon.desktop().clone();
@@ -69,9 +70,21 @@ async fn the_owner_attaches_over_local_ipc_and_a_dropped_stream_detaches() {
 
     hub.set_managed();
     drop(events);
-    tokio::time::timeout(ANSWER, hub.abandoned(|| false))
-        .await
-        .expect("the server noticed the dropped stream");
+    // Nothing is left to raise once the server noticed; only then does the grace run out at once.
+    let grace_over = async {
+        while hub.raise() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::pause();
+        tokio::time::advance(DETACH_GRACE).await;
+        tokio::time::resume();
+    };
+    let (abandoned, detached) = tokio::join!(
+        tokio::time::timeout(ANSWER, hub.abandoned(|| false)),
+        tokio::time::timeout(ANSWER, grace_over),
+    );
+    detached.expect("the server noticed the dropped stream");
+    abandoned.expect("a managed akortd ends after its last desktop");
     let late = attach(&rig, "ui-2").await.expect_err("closing");
     assert!(
         late.is_transport(),

@@ -490,9 +490,15 @@ fn a_socket_in_another_directory_never_starts_ours() {
     let fence = QuitFence::new(&state, &mode, std::time::SystemTime::now(), None);
     let args = DaemonArgs::plain(&state, false);
     let mut sup = supervise(&mode, None, Some(&install), args, &fence).unwrap();
-    let ready =
-        block_on(async { tokio::time::timeout(Duration::from_secs(20), sup.ensure_ready()).await });
+    let ready = block_on(async {
+        tokio::time::pause();
+        tokio::time::timeout(Duration::from_secs(20), sup.ensure_ready()).await
+    });
     assert!(ready.expect("gives up soon").is_err());
+    assert!(
+        sup.child.is_none(),
+        "a script just started may not have run yet"
+    );
     assert!(!spawned.exists() && !state.exists());
 }
 
