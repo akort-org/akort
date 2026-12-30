@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
 
 use prost::Message;
 
@@ -8,6 +9,9 @@ use crate::v1::client_frame::Frame as ClientFrameKind;
 use crate::v1::server_frame::Frame as ServerFrameKind;
 
 mod coverage;
+mod load_failure;
+
+pub(crate) use load_failure::LoadFailure;
 
 /// Default per-interest byte budget for deltas buffered while a snapshot loads.
 pub const DEFAULT_BUFFER_BUDGET: usize = 4 * 1024 * 1024;
@@ -207,11 +211,13 @@ pub struct InterestSpec {
     pub page_size: u32,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InterestPhase {
     Subscribing,
     Loading,
     Live,
+    /// The host cannot serve it, for this reason; only a new stream session or opening it again retries.
+    Failed(Arc<str>),
 }
 
 /// Observable status of one interest for selectors and destructive-command gating.
@@ -258,6 +264,7 @@ enum Phase {
     Live {
         staged: u64,
     },
+    Failed(Arc<str>),
 }
 
 #[derive(Debug)]
@@ -274,6 +281,8 @@ struct Interest {
     is_overflowed: bool,
     /// Where the last resume after a lag started; the next one must start later, or the interest loads again.
     lag_resume: Option<u64>,
+    /// Loads that failed since the last one that was installed.
+    failed_loads: u32,
 }
 
 impl Interest {
@@ -373,10 +382,11 @@ impl InterestTable {
             .map(|i| InterestStatus {
                 interest_id: i.spec.interest_id.clone(),
                 generation: i.generation,
-                phase: match i.phase {
+                phase: match &i.phase {
                     Phase::Subscribing { .. } => InterestPhase::Subscribing,
                     Phase::Loading { .. } => InterestPhase::Loading,
                     Phase::Live { .. } => InterestPhase::Live,
+                    Phase::Failed(reason) => InterestPhase::Failed(Arc::clone(reason)),
                 },
                 applied_cursor: i.applied,
                 caught_up: i.caught_up,
@@ -401,6 +411,7 @@ impl InterestTable {
             caught_up: false,
             is_overflowed: false,
             lag_resume: None,
+            failed_loads: 0,
         };
         let frame = self.subscribe_frame(&interest, None);
         self.interests
@@ -436,7 +447,7 @@ impl InterestTable {
             Phase::Live { .. } => interest.applied,
             // A resume the host has not answered yet still stands at its applied cursor.
             Phase::Subscribing { after } => after.and(interest.applied),
-            Phase::Loading { .. } => None,
+            Phase::Loading { .. } | Phase::Failed(_) => None,
         };
         if after.is_none() {
             interest.applied = None;
@@ -547,7 +558,7 @@ impl InterestTable {
             return Vec::new();
         }
         match &mut interest.phase {
-            Phase::Subscribing { .. } => Vec::new(),
+            Phase::Subscribing { .. } | Phase::Failed(_) => Vec::new(),
             Phase::Loading {
                 cut, buffer, bytes, ..
             } => {
@@ -582,6 +593,9 @@ impl InterestTable {
         let Some(interest) = self.current_mut(&gap.interest_id, gap.generation) else {
             return Vec::new();
         };
+        if matches!(interest.phase, Phase::Failed(_)) {
+            return Vec::new();
+        }
         if interest.is_overflowed {
             tracing::debug!(
                 interest = %gap.interest_id,
@@ -630,7 +644,7 @@ impl InterestTable {
             return Vec::new();
         }
         match &mut interest.phase {
-            Phase::Subscribing { .. } => Vec::new(),
+            Phase::Subscribing { .. } | Phase::Failed(_) => Vec::new(),
             Phase::Loading { caught_up, .. } => {
                 *caught_up = Some(caught_up.unwrap_or(0).max(frame.cursor));
                 Vec::new()
@@ -674,6 +688,7 @@ impl InterestTable {
         interest.caught_up = caught_up.is_some();
         interest.phase = Phase::Live { staged: cursor };
         interest.epoch = epoch;
+        interest.failed_loads = 0;
         Some(SyncAction::Apply {
             interest_id: interest_id.to_owned(),
             generation,

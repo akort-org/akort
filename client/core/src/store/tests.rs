@@ -6,6 +6,7 @@ mod generations;
 mod helpers;
 mod hot_tail;
 mod late_pages;
+mod load_failures;
 mod named_login;
 mod older_pages;
 mod optional_reads;

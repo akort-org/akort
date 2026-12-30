@@ -1,10 +1,12 @@
 use prost::Message;
+use tokio_stream::StreamExt;
 use tokio_stream::wrappers::ReceiverStream;
 
 use crate::client::{AkortClient, Inbound, Rpc};
 use crate::{ClientError, for_each_unary_rpc, v1};
 
 /// Answers every call with the encoded response its closure returns for the method name and encoded request.
+/// Its event stream accepts each interest at cursor 1 and says nothing more.
 pub(super) struct ScriptedClient<F>(pub(super) F);
 
 impl<F: Fn(&str, Vec<u8>) -> Result<Vec<u8>, ClientError>> ScriptedClient<F> {
@@ -12,6 +14,20 @@ impl<F: Fn(&str, Vec<u8>) -> Result<Vec<u8>, ClientError>> ScriptedClient<F> {
         let answer = (self.0)(method, request).map(|body| R::decode(body.as_slice()).unwrap());
         Box::pin(async move { answer })
     }
+}
+
+fn ready(frame: v1::ClientFrame) -> Option<v1::ServerFrame> {
+    let Some(v1::client_frame::Frame::Subscribe(request)) = frame.frame else {
+        return None;
+    };
+    let ready = v1::SubscribeReady {
+        interest_id: request.interest_id,
+        generation: request.generation,
+        snapshot_cursor: 1,
+    };
+    Some(v1::ServerFrame {
+        frame: Some(v1::server_frame::Frame::Ready(ready)),
+    })
 }
 
 macro_rules! impl_scripted_client {
@@ -40,8 +56,9 @@ macro_rules! impl_scripted_client {
                 self.call("list_scheduled_tasks", request.encode_to_vec())
             }
 
-            fn sync_events(&self, _outbound: ReceiverStream<v1::ClientFrame>) -> Rpc<Inbound> {
-                Box::pin(async { Err(ClientError::Closed) })
+            fn sync_events(&self, outbound: ReceiverStream<v1::ClientFrame>) -> Rpc<Inbound> {
+                let inbound: Inbound = Box::pin(outbound.filter_map(ready).map(Ok::<_, ClientError>));
+                Box::pin(async move { Ok(inbound) })
             }
         }
     };

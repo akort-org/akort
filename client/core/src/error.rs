@@ -51,6 +51,11 @@ impl ClientError {
     pub fn is_transport(&self) -> bool {
         matches!(self, Self::Transport(_) | Self::Closed)
     }
+
+    /// True when the same host will answer the same request with this error again, so retrying is useless.
+    pub fn is_permanent(&self) -> bool {
+        matches!(self, Self::IncompatibleProtocol(_))
+    }
 }
 
 impl From<tonic::Status> for ClientError {
