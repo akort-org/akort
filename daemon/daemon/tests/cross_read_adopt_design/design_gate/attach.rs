@@ -10,13 +10,13 @@ use super::super::adopt_gate::{host, ui_lane};
 use super::support::{Workspace, attach_request};
 use crate::common::*;
 
-const PATH: &str = "design/map.akd";
+const PATH: &str = "design/screens/map.akd";
 const LANE: &str = "attach";
 const FILES: [(&str, &str); 2] = [
     ("design/akdesign.toml", "name = \"demo\"\n"),
-    (PATH, "frame \"Map\" id=\"home\" w=100 h=100 {\n}\n"),
+    (PATH, "artboard \"Map\" id=\"home\" w=100 h=100 {\n}\n"),
 ];
-const EDITED: &str = "frame \"Mop\" id=\"home\" w=100 h=100 {\n}\n";
+const EDITED: &str = "artboard \"Mop\" id=\"home\" w=100 h=100 {\n}\n";
 
 async fn attach(workspace: &Workspace, digest: &str) -> v1::Receipt {
     workspace
@@ -73,8 +73,8 @@ async fn attach_stores_the_bundle_with_its_media_type() {
     let stored = read_artifact_blob(&state_dir, &digest).expect("blob");
     let decoded = DesignBundle::decode_expecting(&stored, &digest).expect("bundle");
     assert_eq!(decoded, bundle);
-    assert_eq!(decoded.entry(), "map.akd");
-    assert!(decoded.files().keys().eq(["akdesign.toml", "map.akd"]));
+    assert_eq!(decoded.entry(), "screens/map.akd");
+    assert!(decoded.files().keys().eq(["akdesign.toml", "screens/map.akd"]));
 
     let artifact = format!("{LANE}@1");
     let artifact = workspace
