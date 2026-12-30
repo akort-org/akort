@@ -74,7 +74,12 @@ async fn attach_stores_the_bundle_with_its_media_type() {
     let decoded = DesignBundle::decode_expecting(&stored, &digest).expect("bundle");
     assert_eq!(decoded, bundle);
     assert_eq!(decoded.entry(), "screens/map.akd");
-    assert!(decoded.files().keys().eq(["akdesign.toml", "screens/map.akd"]));
+    assert!(
+        decoded
+            .files()
+            .keys()
+            .eq(["akdesign.toml", "screens/map.akd"])
+    );
 
     let artifact = format!("{LANE}@1");
     let artifact = workspace
