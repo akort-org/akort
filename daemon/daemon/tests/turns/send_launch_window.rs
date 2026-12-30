@@ -179,22 +179,3 @@ async fn a_turn_ended_outside_the_normal_settle_is_no_longer_in_flight() {
     .await;
     assert_eq!(window(&d).await, (WINDOW, 0));
 }
-
-/// A database written while the count was stored, full and with no way to tell whose launches they were.
-#[tokio::test]
-async fn a_reopened_account_stored_as_full_admits_again() {
-    let dir = TestDir::new("window-legacy");
-    let d = one_account(&dir).await;
-    let path = d.database_path().to_owned();
-    common::shutdown(d);
-    let ledger = rusqlite::Connection::open(path).unwrap();
-    common::stored::edit_snapshot(&ledger, |state| {
-        state["accounts"][ids::ACCOUNT_CLAUDE_TEAM]["launches_in_window"] = WINDOW.into();
-    });
-    drop(ledger);
-
-    let d = common::open_seeded(&dir, clock());
-    let thread = create(&d).await;
-    assert_accepted(&send(&d, &thread, None, false).await);
-    assert_eq!(window(&d).await, (WINDOW, 1));
-}

@@ -146,12 +146,6 @@ async fn bind_reviewer(
     daemon
         .host(move |tx| {
             let node = tx.get::<v1::PlanNode>(&lane_id).cloned().expect("lane");
-            // These tests exercise binding authz, not the round budget the fixture's review history would seed.
-            tx.internal()
-                .nodes
-                .entry(lane_id.clone())
-                .or_default()
-                .review_rounds_seeded = true;
             let meta = tx
                 .internal()
                 .agents

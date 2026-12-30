@@ -100,11 +100,8 @@ async fn dropping_an_attestation_retires_pending_and_claimed_attempts() {
     }
 }
 
-fn rounds(f: &Fixture) -> (bool, u32) {
-    f.daemon.read(|s| {
-        let meta = &s.internal.nodes[N];
-        (meta.review_rounds_seeded, meta.review_rounds)
-    })
+fn rounds(f: &Fixture) -> u32 {
+    f.daemon.read(|s| s.internal.nodes[N].review_rounds)
 }
 
 #[tokio::test]
@@ -126,17 +123,13 @@ async fn evidence_at_the_tip_survives_and_evidence_elsewhere_goes() {
         .await;
     assert_eq!(f.node(N), before);
     assert!(f.attestation().is_some());
-    assert_eq!(rounds(&f), (false, 3));
+    assert_eq!(rounds(&f), 3);
 
     f.run(|tx| drop_stale_evidence(tx, N, &sha('3'), false))
         .await;
     assert_eq!(f.attestation(), None);
     assert_eq!((f.node(N).verdict, f.node(N).reviewed_sha), (None, None));
-    assert_eq!(
-        rounds(&f),
-        (true, 1),
-        "one free round is left and the history never reseeds it"
-    );
+    assert_eq!(rounds(&f), 1, "one free round is left");
 }
 
 #[tokio::test]

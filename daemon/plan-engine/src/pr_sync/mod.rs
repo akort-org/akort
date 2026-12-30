@@ -1549,7 +1549,7 @@ pub fn prepare_landing(tx: &mut Tx, row: &OutboxRow) -> Result<Prep<MergeJob>, R
     let replaced = superseded(tx, &landing, &pr_id) || !merged && removed;
     // The result of a merge that was already sent is still recorded.
     if replaced && !sent {
-        tracing::warn!(lane = %landing.lane_id, landing = %landing.key, merged, "the lane is gone, lands through another PR, or its current PR is unknown; this landing never finishes it");
+        tracing::warn!(lane = %landing.lane_id, landing = %landing.key, merged, "the lane is gone, lands through another PR, or its PR order is corrupt; this landing never finishes it");
         if merged {
             set_stage(tx, &ids[1], S::Succeeded);
         }

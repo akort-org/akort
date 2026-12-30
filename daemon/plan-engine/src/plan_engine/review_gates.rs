@@ -124,7 +124,7 @@ pub fn review_submit(tx: &mut Tx, request: &v1::ReviewSubmitRequest) -> Decision
     // Only bound reviewer submits spend the round budget; an exempt Owner submit records a review without one.
     let round = match &binding {
         Some(_) => admit_review_round(tx, &node)?,
-        None => seed_review_rounds(tx, &node).saturating_add(1),
+        None => review_rounds(tx.state(), &lane_id).saturating_add(1),
     };
     let baseline_review_id = (round > 1 && node.review_count > 0)
         .then(|| format!("review-{lane_id}-{}", node.review_count));
@@ -272,21 +272,16 @@ fn check_submit_binding(
     Ok(Some(binding))
 }
 
-/// Rounds already spent on the node, seeding a node that predates `review_rounds` from its review history once.
-fn seed_review_rounds(tx: &mut Tx, node: &v1::PlanNode) -> u32 {
-    let mut meta = tx.internal().nodes.entry(node.id.clone()).or_default();
-    if !meta.review_rounds_seeded {
-        meta.review_rounds_seeded = true;
-        let history = u32::try_from(node.review_count).unwrap_or(u32::MAX);
-        meta.review_rounds = meta.review_rounds.max(history);
-    }
-    meta.review_rounds
+/// Rounds bound reviewers already spent on the node.
+fn review_rounds(state: &DaemonState, node_id: &str) -> u32 {
+    let meta = state.internal.nodes.get(node_id);
+    meta.map_or(0, |meta| meta.review_rounds)
 }
 
 /// Rounds 1 and 2 are free; a later round needs an open explicitly-PRODUCTION P0/P1 on the node and a one-shot override.
 fn admit_review_round(tx: &mut Tx, node: &v1::PlanNode) -> Result<u32, Rejection> {
     let node_id = node.id.as_str();
-    let round = seed_review_rounds(tx, node).saturating_add(1);
+    let round = review_rounds(tx.state(), node_id).saturating_add(1);
     if round >= 3 {
         let production_blocker = tx.state().tables.findings.values().any(|finding| {
             concerns(finding, node_id)

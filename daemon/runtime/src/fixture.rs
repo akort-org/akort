@@ -1192,7 +1192,6 @@ fn plan_node(tx: &mut Tx, seed: &NodeSeed<'_>, attestation: Option<Attestation>)
             ownership_version,
             attestation,
             review_rounds: 0,
-            review_rounds_seeded: false,
             review_round_override: None,
             rereview_after_generation: None,
             last_approve_generation: None,

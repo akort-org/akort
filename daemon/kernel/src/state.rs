@@ -500,23 +500,15 @@ fn admit_project(project: &v1::Project) -> Result<(), String> {
     Ok(())
 }
 
-fn default_turn_generation() -> u64 {
-    1
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingRouteSwitch {
     pub route_bytes: Vec<u8>,
     pub account_key: Option<String>,
     pub context_policy: i32,
     pub requested_generation: u64,
-    #[serde(default)]
     pub command_id: String,
-    #[serde(default)]
     pub actor: String,
-    #[serde(default)]
     pub device_id: String,
-    #[serde(default)]
     pub target_bytes: Vec<u8>,
 }
 
@@ -524,7 +516,6 @@ pub struct PendingRouteSwitch {
 pub struct AgentMeta {
     pub mission_id: String,
     pub turn_id: String,
-    #[serde(default = "default_turn_generation")]
     pub turn_generation: u64,
     pub explicit_stop: bool,
     pub recovery_paused: bool,
@@ -535,70 +526,47 @@ pub struct AgentMeta {
     /// Spawn order among the agent's depth peers; subtree pages sort by (depth, ordinal).
     pub ordinal: u64,
     /// True only once `turn_boundary` affirmatively recorded the end of `turn_id`.
-    #[serde(default)]
     pub turn_settled: bool,
-    #[serde(default)]
     pub pending_route: Option<PendingRouteSwitch>,
     /// Bound by `request_review`/`request_spec_review` in the spawn tx; `ReviewSubmit` authz enforces it.
-    #[serde(default)]
     pub review_binding: Option<ReviewBinding>,
     /// Latest context-token count observed for the agent's session (rotation input).
-    #[serde(default)]
     pub last_context_tokens: u64,
     /// Durable, fenced context-rotation intent recorded by the rotation sink.
-    #[serde(default)]
     pub rotation: Option<RotationIntent>,
     /// Runtime-mode override set by `SetPermissions` at AGENT or SUBTREE scope.
-    #[serde(default)]
     pub runtime_mode: Option<ScopedMode>,
     /// System wakes (wave wakes, nudges, answers) awaiting the agent's next turn.
-    #[serde(default)]
     pub system_inbox: Vec<SystemWake>,
     /// The last wake Send minted for this inbox; a new one waits until it is done.
-    #[serde(default)]
     pub wake_send: Option<String>,
     /// Wake Sends minted since entries were last delivered; keys the next attempt and its backoff.
-    #[serde(default)]
     pub wake_attempts: u32,
     /// When maintenance may re-arm a released wake; cleared on delivery.
-    #[serde(default)]
     pub wake_retry_at_ms: Option<i64>,
     /// The spawn's structured `owned_files`, so the first turn's doc hints need no lane lock yet.
-    #[serde(default)]
     pub owned_files: Vec<String>,
     /// The turn attempt the runner reserved or the provider accepted; cleared by that attempt's settle, a release or an outage close.
-    #[serde(default)]
     pub active_attempt: Option<ActiveAttempt>,
     /// Durable reason the agent's outbox claims stay pending; cleared only by proof of recovery or an Owner resume.
-    #[serde(default)]
     pub hold: Option<AgentHold>,
     /// Highest pin generation ever issued to the agent; a re-pin after a released pin never reuses one.
-    #[serde(default)]
     pub pin_high_water: u64,
     /// Last hold id minted for the agent; every new hold instance, agent or session, takes the next one.
-    #[serde(default)]
     pub hold_seq: u64,
     /// Hold id minted with the latest `hold`; meaningful only while `hold` is set.
-    #[serde(default)]
     pub agent_hold_id: u64,
     /// Hold id of each of the agent's sessions in `recovery_hold`, keyed by `session_store::hold_slot`.
-    #[serde(default)]
     pub session_holds: BTreeMap<String, u64>,
     /// The Owner's requests to recover exactly these session hold instances.
-    #[serde(default)]
     pub owner_recovery: Vec<OwnerRecovery>,
     /// The daemon instance that reserved the open attempt.
-    #[serde(default)]
     pub attempt_daemon: Option<AttemptDaemon>,
     /// Boot's proof that this exact open in-process attempt's runtime died with an earlier daemon instance.
-    #[serde(default)]
     pub boot_absence: Option<ActiveAttempt>,
     /// The Owner resumed this agent after Stop, and its re-pin was not admitted; its Sends wait for a pin.
-    #[serde(default)]
     pub awaiting_repin: bool,
-    #[serde(default)]
     pub pending_fresh_context: bool,
-    #[serde(default)]
     pub fresh_context_watermark: Option<u64>,
 }
 
@@ -610,7 +578,6 @@ pub struct AttemptDaemon {
     pub turn_generation: u64,
     pub instance: String,
     /// The delivering adapter's runtime class was InProcess at reservation.
-    #[serde(default)]
     pub in_process: bool,
 }
 
@@ -627,7 +594,6 @@ impl AttemptDaemon {
 pub struct OwnerRecovery {
     pub hold_id: u64,
     /// Epoch of the recovery pass that claimed this request (0: unclaimed); only that pass may tear down the runtime.
-    #[serde(default)]
     pub claim: u64,
 }
 
@@ -651,10 +617,7 @@ pub enum AttemptPhase {
     /// Written in the revalidate tx, before the adapter is asked to deliver.
     Reserved,
     /// Written when the delivery is accepted; `provider_turn_id` is known only to adapters with turn identity.
-    Accepted {
-        #[serde(default)]
-        provider_turn_id: Option<String>,
-    },
+    Accepted { provider_turn_id: Option<String> },
 }
 
 /// One turn attempt delivered, or about to be delivered, to a provider session.
@@ -668,7 +631,6 @@ pub struct ActiveAttempt {
     pub session_gen: i64,
     pub session_bind_token: String,
     /// The pin generation at reservation; a settle arms rotation only against this pin, never a later one.
-    #[serde(default)]
     pub pin_generation: u64,
     pub phase: AttemptPhase,
 }
@@ -680,21 +642,16 @@ pub enum HoldReason {
         account: String,
         /// `v1::ErrorClass` as i32.
         class: i32,
-        #[serde(default)]
         retry_after_until_ms: Option<i64>,
-        #[serde(default)]
         resets_at: Option<i64>,
     },
     /// The DB refused the attempt's settle; it is never settled, and only an Owner `ResumeAgent` clears it.
     SettleFailed {
         attempt: ActiveAttempt,
         /// The attempt's usage, never written to `usage_calls`; the Owner resume replays it.
-        #[serde(default)]
         usage: Vec<crate::mcp::advisories::UsageSample>,
         /// The transcript tail that was never written.
-        #[serde(default)]
         truncated_bytes: u64,
-        #[serde(default)]
         truncated_rows: u32,
     },
 }
@@ -711,10 +668,8 @@ pub struct SystemWake {
     pub key: String,
     pub text: String,
     /// The transcript notice stamped with the turn that drains it.
-    #[serde(default)]
     pub transcript_id: String,
     /// The in-flight Send carrying this entry; it leaves the inbox only when that Send's turn starts.
-    #[serde(default)]
     pub claimed_by: Option<String>,
 }
 
@@ -763,13 +718,10 @@ pub struct ReviewBinding {
     pub tail_items: Vec<String>,
     pub plan_id: String,
     /// `PlanNode.structural_revision` the reviewer was bound at.
-    #[serde(default)]
     pub structural_revision: u64,
     /// `PlanNode.review_generation` the reviewer was bound at.
-    #[serde(default)]
     pub review_generation: u64,
     /// Review admitted under this binding; a re-submit on it never consumes another round.
-    #[serde(default)]
     pub admitted_review_id: Option<String>,
 }
 
@@ -778,7 +730,7 @@ impl Default for AgentMeta {
         Self {
             mission_id: String::new(),
             turn_id: String::new(),
-            turn_generation: default_turn_generation(),
+            turn_generation: 1,
             explicit_stop: false,
             recovery_paused: false,
             failback_pending: false,
@@ -818,31 +770,19 @@ pub struct Attestation {
     pub head_sha: String,
     pub baseline_id: String,
     pub passed: Option<bool>,
-    #[serde(default)]
     pub attempt_id: String,
-    #[serde(default)]
     pub repo_id: String,
-    #[serde(default)]
     pub evidence_revision: u64,
-    #[serde(default)]
     pub scope_grant_version: u64,
-    #[serde(default)]
     pub policy_hash: String,
-    #[serde(default)]
     pub commands_hash: String,
-    #[serde(default)]
     pub owner_epoch: u64,
-    #[serde(default)]
     pub claim_generation: u64,
-    #[serde(default)]
     pub artifact_ref: Option<String>,
     /// Whole-attempt diffstat written with the settlement; `lane_inspect` reads it.
-    #[serde(default)]
     pub diffstat: Option<DiffCounts>,
     /// The first 20 non-passing manifest entries of the settled attempt.
-    #[serde(default)]
     pub failed_entries: Vec<FailedEntry>,
-    #[serde(default)]
     pub failed_entries_total: u64,
 }
 
@@ -870,29 +810,19 @@ pub struct DiffCounts {
 pub struct NodeMeta {
     pub mission_id: String,
     pub done: bool,
-    #[serde(default)]
     pub running: bool,
     pub repo_id: String,
-    #[serde(default)]
     pub ownership_version: u64,
     pub attestation: Option<Attestation>,
     /// Review rounds submitted against this node; a fresh reviewer never resets it.
-    #[serde(default)]
     pub review_rounds: u32,
-    /// False only on nodes predating `review_rounds`; the first submit seeds the count from `review_count`.
-    #[serde(default)]
-    pub review_rounds_seeded: bool,
     /// Lead/Coordinator reason allowing a review round beyond the second.
-    #[serde(default)]
     pub review_round_override: Option<String>,
     /// Set by FixNow triage: an APPROVE at or after this review generation is required.
-    #[serde(default)]
     pub rereview_after_generation: Option<u64>,
     /// Review generation of the latest APPROVE.
-    #[serde(default)]
     pub last_approve_generation: Option<u64>,
     /// `ownership_version` at the latest APPROVE; locks granted after it form the review delta.
-    #[serde(default)]
     pub approved_ownership_version: Option<u64>,
 }
 
@@ -900,15 +830,11 @@ pub struct NodeMeta {
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NodeDesignAdoption {
     /// Mirror of the node's latest `design_approvals` row, written in the same tx as the row.
-    #[serde(default)]
     pub design_bound: Option<DesignBinding>,
-    #[serde(default)]
     pub adopted_at_sha: Option<String>,
     /// The agent that adopted the node; `adopted_at_sha` is valid only while it still owns the node.
-    #[serde(default)]
     pub adopted_by: Option<String>,
     /// Paths already dirty in a shared workspace at adoption; empty when the workspace is private.
-    #[serde(default)]
     pub dirty_snapshot: Vec<String>,
 }
 
@@ -934,25 +860,17 @@ pub struct AccountMeta {
     pub pool_key: String,
     pub aimd_window: u32,
     pub aimd_capacity: u32,
-    /// Retired: launches are derived (`routing::capacity::InFlight`). Always 0, and written only so an older build can load the row.
-    #[serde(rename = "launches_in_window", default, skip_deserializing)]
-    pub retired_launches: u32,
     pub retry_after_until_ms: Option<i64>,
     pub outage_since_ms: Option<i64>,
     pub drain_request: Option<String>,
-    #[serde(default)]
     pub in_flight_reservations: u32,
     /// Where the account is reached: its `--route-endpoint` flag, else its enabled keyless owner-added local endpoint; rebuilt on every account sync and start.
-    #[serde(default)]
     pub endpoint: Option<AccountEndpoint>,
     /// Bumped whenever a hold is recorded for the account; a probe result carrying an older epoch is stale.
-    #[serde(default)]
     pub probe_epoch: u64,
     /// Native codex thread id to the cumulative token total already counted for it; one u64 per thread per account, pruned when sessions retire (L4b follow-up).
-    #[serde(default)]
     pub codex_thread_totals: BTreeMap<String, u64>,
     /// What the account last listed; read it through [`Self::known_models`].
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub served_models: Option<ServedModels>,
 }
 
@@ -970,14 +888,12 @@ pub struct ServedModels {
     pub endpoint: Option<AccountEndpoint>,
     pub models: BTreeMap<String, String>,
     /// The list was cut short, so a model missing from it may still be served.
-    #[serde(default)]
     pub partial: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccountEndpoint {
     pub url: String,
-    #[serde(default)]
     pub secret: Option<SecretRef>,
 }
 
@@ -1012,17 +928,13 @@ pub struct LeaseScope {
     /// Every process of the holder and its lanes was inside the scope from the grant on.
     pub covered: bool,
     /// The holder's ownership revision the grant's coverage proof was taken at; any other revision voids it.
-    #[serde(default)]
     pub granted_revision: u64,
     /// The `leases` directory the scope was made in; `None` (never made, or a name collision) is never joined,
     /// killed or ENOENT proof.
-    #[serde(default)]
     pub parent: Option<ScopeParent>,
     /// `resume_attempt_id`s authorized to join, not yet recorded as processes.
-    #[serde(default)]
     pub reservations: BTreeSet<String>,
     /// Exact admitted identities `<pid>:<start_identity>` (see `cgroup::member_key`); a ref alone is reusable.
-    #[serde(default)]
     pub members: BTreeSet<String>,
 }
 
@@ -1040,37 +952,24 @@ pub struct MissionMeta {
     pub owner_epoch: u64,
     pub owner_environment_id: String,
     /// Recorded when the tree reaches `Paused`; cleared when it runs again.
-    #[serde(default)]
     pub checkpoint: Option<MissionCheckpoint>,
     /// Mission-scope `v1::RuntimeMode`, validated at create and updated by `SetPermissions`.
-    #[serde(default)]
     pub runtime_mode: Option<i32>,
     /// Mission-scope `v1::InteractionMode`, validated and persisted at create.
-    #[serde(default)]
     pub interaction_mode: Option<i32>,
-    #[serde(default)]
     pub auto_title_reserved: bool,
-    #[serde(default)]
     pub auto_title_pending: Option<PendingAutoTitle>,
-    #[serde(default)]
     pub title_revision: u64,
-    #[serde(default)]
     pub target_folders: Vec<String>,
-    #[serde(default)]
     pub plan_revision: u64,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NodeSpecMeta {
-    #[serde(default)]
     pub spec: Option<String>,
-    #[serde(default)]
     pub summary: Option<String>,
-    #[serde(default)]
     pub repo_id: String,
-    #[serde(default)]
     pub planned_owned_files: Vec<String>,
-    #[serde(default)]
     pub released_files: BTreeSet<String>,
 }
 
@@ -1107,7 +1006,6 @@ pub struct InternalState {
     pub agent_ordinal: u64,
     pub agents: BTreeMap<String, AgentMeta>,
     pub nodes: NodeMetaTable,
-    #[serde(default)]
     pub node_design_adoption: BTreeMap<String, NodeDesignAdoption>,
     pub accounts: BTreeMap<String, AccountMeta>,
     pub missions: BTreeMap<String, MissionMeta>,
@@ -1115,39 +1013,26 @@ pub struct InternalState {
     pub policy_active_ordinal: BTreeMap<String, u64>,
     pub resources: BTreeMap<String, ResourceMeta>,
     pub pairing_codes: BTreeMap<String, PairingCode>,
-    #[serde(default)]
     pub staged_bindings: BTreeMap<String, StagedBinding>,
     /// Device ID to the SHA-256 hex digest of its paired credential.
-    #[serde(default)]
     pub device_credentials: BTreeMap<String, String>,
     /// Unresolved remote inference reservations keyed by their reservation intent key.
-    #[serde(default)]
     pub inference_reservations: BTreeMap<String, InferenceReservation>,
     /// Handoff ID to the destination acknowledgment of one exact preparation.
-    #[serde(default)]
     pub transfer_acknowledgments: BTreeMap<String, TransferAck>,
     /// Claimed agent outbox intents fenced as uncertain after recovery reconciliation.
-    #[serde(default)]
     pub uncertain_outbox_intents: BTreeMap<String, String>,
-    #[serde(default)]
     pub removed_watcher_missions: BTreeMap<String, String>,
-    #[serde(default)]
     pub removed_watcher_targets: BTreeMap<String, RemovedWatcherTarget>,
     /// Wave id to host-only barrier state; retired ids are never reused.
-    #[serde(default)]
     pub wave_meta: BTreeMap<String, WaveMeta>,
     /// Lease id to its cgroup scope.
-    #[serde(default)]
     pub lease_scopes: BTreeMap<String, LeaseScope>,
     /// `--route-endpoint` routes as of this boot, keyed by account; an account connected later starts with its route.
-    #[serde(default)]
     pub route_endpoints: BTreeMap<String, AccountEndpoint>,
-    #[serde(default)]
     pub queued_send_meta: BTreeMap<String, QueuedSendMeta>,
-    #[serde(default)]
     pub node_specs: BTreeMap<String, NodeSpecMeta>,
     /// Lane id to its linked PR ids as far as their order is known, last link last; only lanes with several PRs have an entry.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub lane_pr_order: BTreeMap<String, Vec<String>>,
     /// Mirror of the pipelining tables, loaded by `load_state`; never part of the JSON snapshot.
     #[serde(skip)]
@@ -1159,39 +1044,27 @@ pub struct QueuedCitation {
     pub id: String,
     pub source_item_id: String,
     pub quoted_text: String,
-    #[serde(default)]
     pub comment: String,
-    #[serde(default)]
     pub start_offset: u32,
-    #[serde(default)]
     pub end_offset: u32,
-    #[serde(default)]
     pub prefix: String,
-    #[serde(default)]
     pub suffix: String,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QueuedSendMeta {
-    #[serde(default)]
     pub citations: Vec<QueuedCitation>,
-    #[serde(default)]
     pub fresh_context: bool,
-    #[serde(default)]
     pub attachments: Vec<Vec<u8>>,
-    #[serde(default)]
     pub legacy_parked: bool,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemovedWatcherTarget {
     pub root_id: String,
-    #[serde(default)]
     pub rule_id: String,
     /// Watcher cursor generation at removal; notifications at other generations are stale.
-    #[serde(default)]
     pub generation: u64,
-    #[serde(default)]
     pub mission_id: String,
 }
 
@@ -1314,37 +1187,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rows_without_track4a_fields_decode_to_defaults() {
-        let agent: AgentMeta = serde_json::from_str(
-            r#"{"mission_id":"m","turn_id":"t","explicit_stop":false,"recovery_paused":false,"failback_pending":false,"policy_id":null,"route_ordinal":0,"reconnect_attempts":0,"ordinal":1}"#,
-        )
-        .expect("old agent row");
-        assert_eq!((agent.active_attempt, agent.hold), (None, None));
-        let account: AccountMeta = serde_json::from_str(
-            r#"{"pool_key":"p","aimd_window":1,"aimd_capacity":1,"launches_in_window":8,"retry_after_until_ms":null,"outage_since_ms":null,"drain_request":null}"#,
-        )
-        .expect("old account row");
-        assert_eq!(account.known_models(), None);
-        assert_eq!((account.retired_launches, account.probe_epoch), (0, 0));
-        assert_eq!(account.endpoint, None);
-        let row = serde_json::to_value(AccountMeta::default()).unwrap();
-        assert_eq!(
-            row["launches_in_window"], 0,
-            "an older build still needs it"
-        );
-        let internal: InternalState = serde_json::from_str(
-            r#"{"seeded_atlas":true,"sequence":3,"agent_ordinal":0,"agents":{},"nodes":{},"accounts":{},"missions":{},"review_slots":{},"policy_active_ordinal":{},"resources":{},"pairing_codes":{}}"#,
-        )
-        .expect("old internal state");
-        assert!(internal.lease_scopes.is_empty());
-        let intent: RotationIntent = serde_json::from_str(
-            r#"{"rotation_gen":1,"target_session_gen":2,"seed_ref":null,"observed_tokens":9,"turn_generation":1,"pin_generation":1,"state":"Applied"}"#,
-        )
-        .expect("old intent");
-        assert_eq!(intent.state, RotationState::Applied);
-    }
-
-    #[test]
     fn hold_evidence_round_trips() {
         let attempt = ActiveAttempt {
             intent_key: "send:a".into(),
@@ -1367,7 +1209,7 @@ mod tests {
                 resets_at: Some(20),
             },
             HoldReason::SettleFailed {
-                attempt: attempt.clone(),
+                attempt,
                 usage: vec![crate::mcp::advisories::UsageSample {
                     context_tokens: 3,
                     ..Default::default()
@@ -1384,21 +1226,6 @@ mod tests {
                 serde_json::from_slice(&serde_json::to_vec(&hold).unwrap()).unwrap();
             assert_eq!(back, hold);
         }
-        let old = format!(
-            r#"{{"reason":{{"SettleFailed":{{"attempt":{}}}}},"since_ms":5}}"#,
-            serde_json::to_string(&attempt).unwrap()
-        );
-        let decoded: AgentHold =
-            serde_json::from_str(&old).expect("pre-evidence settle-failed hold");
-        assert_eq!(
-            decoded.reason,
-            HoldReason::SettleFailed {
-                attempt,
-                usage: Vec::new(),
-                truncated_bytes: 0,
-                truncated_rows: 0,
-            }
-        );
     }
 
     #[test]
