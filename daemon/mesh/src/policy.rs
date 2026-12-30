@@ -96,15 +96,6 @@ pub enum Proof {
     GatewayReadProof,
 }
 
-impl Proof {
-    /// Flip to `true` only in the lane that verifies the proof; until then the verdict fails closed.
-    pub const fn is_enforced(self) -> bool {
-        match self {
-            Proof::GatewayIngress | Proof::ReadProof | Proof::GatewayReadProof => true,
-        }
-    }
-}
-
 /// The peer-side condition the handler must prove from ledger state before acting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PeerCondition {
@@ -122,26 +113,6 @@ pub enum PeerCondition {
     PinnedOldOwner,
 }
 
-impl PeerCondition {
-    /// Flip to `true` only in the lane that enforces the condition; until then the verdict fails closed.
-    pub const fn is_enforced(self) -> bool {
-        match self {
-            PeerCondition::EnvelopeOrigin
-            | PeerCondition::LeaseHolderIsPeerDispatch
-            | PeerCondition::RelayingGateway
-            | PeerCondition::CredentialOwner
-            | PeerCondition::ActiveGrant
-            | PeerCondition::PinnedOldOwner
-            | PeerCondition::RelayingDestinationProof
-            | PeerCondition::RelayingForDevice
-            | PeerCondition::ForwardedDeviceProof
-            | PeerCondition::DispatchOrigin
-            | PeerCondition::CommandOrigin
-            | PeerCondition::DispatchPeer => true,
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verdict {
     /// Run the existing `authz.rs` path unchanged.
@@ -155,18 +126,10 @@ pub enum Verdict {
 }
 
 impl Verdict {
-    /// Conditional verdicts nobody enforces yet are refused, never passed through.
+    /// `Deny` as an error; a conditional verdict passes through for its handler to prove.
     pub fn into_result(self) -> Result<Self, Status> {
         match self {
             Verdict::Deny => Err(Status::permission_denied("denied by mesh policy")),
-            Verdict::Peer(condition) if !condition.is_enforced() => Err(Status::permission_denied(
-                format!("mesh condition {condition:?} is not enforced on this host"),
-            )),
-            Verdict::AllowWithProof(proof) if !proof.is_enforced() => {
-                Err(Status::permission_denied(format!(
-                    "mesh proof {proof:?} is not verified on this host"
-                )))
-            }
             verdict => Ok(verdict),
         }
     }
@@ -1308,41 +1271,6 @@ mod tests {
         assert_eq!(
             check(Rpc::ExistingRead, &device, &unbound_coord, Some(&full)),
             Verdict::Deny
-        );
-    }
-
-    #[test]
-    fn every_peer_condition_is_enforced_once_its_handler_reproves_it() {
-        use PeerCondition as C;
-        for condition in [
-            C::EnvelopeOrigin,
-            C::DispatchOrigin,
-            C::DispatchPeer,
-            C::CommandOrigin,
-            C::RelayingDestinationProof,
-            C::RelayingGateway,
-            C::RelayingForDevice,
-            C::ForwardedDeviceProof,
-        ] {
-            assert!(
-                Verdict::Peer(condition).into_result().is_ok(),
-                "{condition:?}"
-            );
-        }
-        assert!(
-            Verdict::AllowWithProof(Proof::GatewayReadProof)
-                .into_result()
-                .is_ok()
-        );
-        assert_eq!(
-            Verdict::Peer(PeerCondition::LeaseHolderIsPeerDispatch)
-                .into_result()
-                .ok(),
-            Some(Verdict::Peer(PeerCondition::LeaseHolderIsPeerDispatch))
-        );
-        assert_eq!(
-            Verdict::Delegate.into_result().ok(),
-            Some(Verdict::Delegate)
         );
     }
 
