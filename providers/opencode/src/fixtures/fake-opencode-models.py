@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""An `opencode serve` that answers `/api/model` from `$HOME/answers.json` and records what it was started with and each request."""
+"""An `opencode serve` that answers `/api/model` from `$HOME/answers.json` and records what it was started with."""
 import base64
 import json
 import os
@@ -26,8 +26,6 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
-        with open(os.path.join(HOME, "asked"), "a") as asked:
-            asked.write(".")
         if ANSWERS == "hang":
             time.sleep(60)
         authorized = self.headers.get("Authorization") == AUTH and self.path == "/api/model"

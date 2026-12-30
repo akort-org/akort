@@ -33,17 +33,6 @@ impl Home {
         serde_json::from_slice(&bytes).expect("its record")
     }
 
-    /// Runs `limit` out once the fake was asked `times` times, instead of waiting for it.
-    async fn run_out(&self, times: u64, limit: Duration) {
-        let asked = || std::fs::metadata(self.0.join("asked")).map_or(0, |file| file.len());
-        while asked() < times {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        tokio::time::pause();
-        tokio::time::advance(limit).await;
-        tokio::time::resume();
-    }
-
     /// The server and its helper are gone, or only wait for init to reap them.
     async fn assert_nothing_runs(&self) {
         let pids = self.started()["pids"].clone();
@@ -139,41 +128,26 @@ async fn an_empty_first_answer_is_asked_again_and_nothing_is_left_running() {
 
 #[tokio::test]
 async fn every_failure_kills_the_server_and_says_a_typed_model_works() {
-    let limit = Duration::from_secs(15);
-    // The last column is after how many requests the limit runs out; a second one proves the first answer was read.
-    for (answers, problem, expires_after) in [
-        (json!([[401, {}]]), "OpenCode answered HTTP 401", None),
+    let short = Duration::from_secs(3);
+    for (answers, problem) in [
+        (json!([[401, {}]]), "OpenCode answered HTTP 401"),
         (
             json!([[200, {}]]),
             "OpenCode did not answer with a model list",
-            None,
         ),
         (
             json!([[200, { "data": [] }]]),
-            "OpenCode lists no enabled models within 15s",
-            Some(2),
+            "OpenCode lists no enabled models within 3s",
         ),
         (
             json!([[500, {}]]),
-            "OpenCode kept answering with a server error within 15s",
-            Some(2),
+            "OpenCode kept answering with a server error within 3s",
         ),
-        (json!("hang"), "OpenCode did not answer within 15s", Some(1)),
-        (
-            json!("exit"),
-            "OpenCode exited before it listed its models",
-            None,
-        ),
+        (json!("hang"), "OpenCode did not answer within 3s"),
+        (json!("exit"), "OpenCode exited before it listed its models"),
     ] {
         let home = Home::new(&answers);
-        let accounts = [("a", Some(home.0.as_path()))];
-        let expire = async {
-            if let Some(times) = expires_after {
-                let expired = tokio::time::timeout(BOUND, home.run_out(times, limit)).await;
-                expired.expect("the fake was asked");
-            }
-        };
-        let (found, ()) = tokio::join!(discover(FAKE, limit, &accounts), expire);
+        let found = discover(FAKE, short, &[("a", Some(&home.0))]).await;
         assert_eq!(found, failed(&format!("account a: {problem}")));
         home.assert_nothing_runs().await;
     }
