@@ -189,7 +189,9 @@ akort-design = { version = "1.2.0", default-features = false }
 [profile.dev]
 debug = "line-tables-only"
 
+# Dependencies at -O1 halve the CPU time of the largest test suites; akort-design costs most to build, 254 instead of 51 CPU-s.
 [profile.dev.package."*"]
+opt-level = 1
 debug = 0
 
 # Unoptimized SQLite takes most of the CPU time of the daemon tests.
@@ -201,6 +203,11 @@ debug = 0
 opt-level = 2
 debug = 0
 
+# Its C bignum code takes about 6% of a typical daemon test at -O0.
+[profile.dev.package.ring]
+opt-level = 2
+debug = 0
+
 # Their token counting makes one randomized test run for 50 s of CPU time.
 [profile.dev.package.akort-daemon-kernel]
 opt-level = 1
@@ -209,8 +216,7 @@ opt-level = 1
 opt-level = 1
 
 # Keep opt-level=2 overrides mirrored in [profile.test] so dev/test share deps; named overrides do not inherit "*".
-# Limited to small pure-Rust crypto loops and SVG rasterization; avoid ubiquitous/heavy crates
-# (serde_json, prost, image, font stack, regex) whose -O2 builds bloat cold and feature-reunified compiles.
+# Limited to C code, crypto loops and SVG rasterization; every other dependency gets opt-level=1 from "*".
 
 # Pure-Rust crypto / hashing hot loops
 [profile.dev.package.sha2]
@@ -262,6 +268,7 @@ debug = 0
 debug = "line-tables-only"
 
 [profile.test.package."*"]
+opt-level = 1
 debug = 0
 
 [profile.test.package.libsqlite3-sys]
@@ -269,6 +276,10 @@ opt-level = 2
 debug = 0
 
 [profile.test.package.zstd-sys]
+opt-level = 2
+debug = 0
+
+[profile.test.package.ring]
 opt-level = 2
 debug = 0
 
