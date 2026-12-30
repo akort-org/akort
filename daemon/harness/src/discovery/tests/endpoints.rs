@@ -10,6 +10,7 @@ use tokio::sync::mpsc;
 use super::*;
 use crate::daemon::Actor;
 use crate::mission::test_support::try_pin_migrated_route;
+use crate::routing::accounts::{SourceBinding, register_source};
 use crate::routing::endpoint_source::RouteEndpoints;
 use crate::state::{AccountEndpoint, AgentMeta};
 
@@ -113,6 +114,13 @@ async fn a_turn_goes_to_the_server_that_has_its_model() {
     let mut rig = Rig::local();
     rig.account("gpu-1", "local_v1", &first_url, true).await;
     rig.account("gpu-2", "local_v1", &second_url, true).await;
+    for (id, url) in [("gpu-1", first_url), ("gpu-2", second_url)] {
+        rig.write(move |tx| {
+            register_source(tx, "local_v1", id, id, 0, SourceBinding::Endpoint(&url))
+                .expect("source");
+        })
+        .await;
+    }
     rig.start().await;
     rig.until_models("local-v1", &["alpha", "beta", "shared"])
         .await;

@@ -43,7 +43,11 @@ async fn a_registered_account_launches_on_its_own_home() {
 #[tokio::test]
 async fn an_account_without_a_home_is_refused_with_the_way_out() {
     let world = World::new();
-    world.ledger();
+    // A registered account whose source has no Local home.
+    let sql = "INSERT INTO account_sources (account_id, provider, provider_account_id, source_kind,
+                 priority, enabled, refresh_owner, base_url, generation, created_at_ms, updated_at_ms)
+               VALUES (?1, 'antigravity', ?1, 'custom', 0, 1, 'none', 'https://own.example', 1, 0, 0)";
+    world.ledger().execute(sql, [ACCOUNT]).unwrap();
     let reason = refusal(&world).await;
     assert!(
         reason.contains("add this account in Settings, Accounts"),

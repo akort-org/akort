@@ -1691,6 +1691,34 @@ async fn add_codex_account(daemon: &AkortDaemon, dir: &TestDir, id: &str) {
     assert_eq!(phase(&added), v1::ReceiptPhase::Completed, "{added:?}");
 }
 
+/// Adds an enabled keyless `local_v1` endpoint account.
+async fn add_local_endpoint(daemon: &AkortDaemon, id: &str) {
+    let source = v1::AccountSource {
+        r#ref: Some(v1::Ref {
+            kind: "account_sources".into(),
+            id: id.into(),
+            ..Default::default()
+        }),
+        kind: Some(v1::AccountSourceKind::Custom as i32),
+        harness_key: "local_v1".into(),
+        label: id.into(),
+        priority: 200,
+        enabled: true,
+        base_url: Some("https://own.example/v1".into()),
+        upstream_identity: id.into(),
+        refresh_owner: Some(v1::AccountRefreshOwner::None as i32),
+        generation: 1,
+        ..Default::default()
+    };
+    let request = v1::AddAccountSourceRequest {
+        meta: meta(local(), 0),
+        source: Some(source),
+        ..Default::default()
+    };
+    let added = daemon.submit(&owner(), request).await.expect("add");
+    assert_eq!(phase(&added), v1::ReceiptPhase::Completed, "{added:?}");
+}
+
 #[tokio::test]
 async fn an_account_added_after_boot_starts_with_its_route_endpoint() {
     let dir = TestDir::new("added-account-route-endpoint");
@@ -1704,17 +1732,17 @@ async fn an_account_added_after_boot_starts_with_its_route_endpoint() {
         .host(move |tx| {
             tx.internal()
                 .route_endpoints
-                .insert("codex-routed".into(), wanted);
+                .insert("local-routed".into(), wanted);
             Ok(())
         })
         .await
         .expect("host")
         .expect("routes");
-    add_codex_account(&daemon, &dir, "codex-routed").await;
+    add_local_endpoint(&daemon, "local-routed").await;
     let stored = daemon.read(|s| {
         s.internal
             .accounts
-            .get("codex-routed")
+            .get("local-routed")
             .and_then(|meta| meta.endpoint.clone())
     });
     assert_eq!(

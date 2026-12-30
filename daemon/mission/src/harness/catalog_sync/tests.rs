@@ -127,6 +127,19 @@ impl Host {
     }
 }
 
+/// A source row in this transaction's database; the schema's provider check does not know the made-up providers.
+fn add_source(tx: &mut Tx, account: &str, provider: &str) {
+    let sql = "INSERT INTO account_sources (account_id, provider, provider_account_id, source_kind,
+                 priority, enabled, refresh_owner, home_path, generation, created_at_ms, updated_at_ms)
+               VALUES (?1, ?2, ?1, 'local', 0, 1, 'local_harness', '/home/' || ?1, 1, 0, 0)";
+    tx.sql
+        .pragma_update(None, "ignore_check_constraints", true)
+        .expect("relax the checks");
+    tx.sql
+        .execute(sql, [account, provider])
+        .expect("insert the source");
+}
+
 fn route(harness: &str, model: &str) -> v1::RouteTarget {
     v1::RouteTarget {
         harness_key: harness.into(),
@@ -417,6 +430,7 @@ fn a_model_kept_for_a_pin_is_not_picked_for_a_new_agent() {
     let picks = |host: &mut Host, agent: &str| {
         let agent = agent.to_owned();
         host.run(move |tx| {
+            add_source(tx, "a", "quill-1");
             let meta = tx.internal().accounts.get_mut("a").unwrap();
             meta.pool_key = "pool".into();
             (meta.aimd_window, meta.aimd_capacity) = (4, 4);
@@ -492,6 +506,9 @@ fn a_new_pin_prefers_the_account_that_listed_the_model() {
     }
     host.answers(&[("a-silent", None), ("b-listed", Some(&["x"]))]);
     host.run(|tx| {
+        for key in ["a-silent", "b-listed"] {
+            add_source(tx, key, "sable-1");
+        }
         tx.put(v1::Agent {
             r#ref: Some(tx.make_ref("agents", "agent", 1)),
             role_key: "implementer".into(),

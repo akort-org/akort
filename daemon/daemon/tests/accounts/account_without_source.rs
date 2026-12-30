@@ -40,7 +40,8 @@ async fn an_account_is_picked_only_once_it_has_a_source() {
         .expect("put an account without a source");
     drain_seeded_claude(&daemon).await;
 
-    assert_eq!(picked(&daemon).await, None);
+    // The probe policy's chain goes on to Codex.
+    assert_eq!(picked(&daemon).await.as_deref(), Some(ids::ACCOUNT_NORTH));
 
     daemon
         .host(|tx| {
