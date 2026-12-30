@@ -13,6 +13,7 @@ use crate::design_inspector::loader::DesignLoadError;
 use crate::design_inspector::review::approve_block_in;
 use crate::design_inspector::test_support::*;
 use crate::design_inspector::*;
+use akort_client::shadow::atlas::NODE_MAP_VIEW;
 
 struct Host {
     session: Entity<DesktopSession>,
@@ -44,6 +45,8 @@ impl<'a> Bench<'a> {
         let design = load(&rt, &["a", "b"]);
         let weak = Arc::downgrade(&design);
         let key = session.update(cx, |s, cx| {
+            // The first render resets what was loaded if no node is selected yet.
+            select_node(Some(NODE_MAP_VIEW.to_owned()), cx);
             let key = put_on_screen(s, attached(&design), cx);
             let fetch_state = ArtifactFetchState::Loaded {
                 key: key.clone(),
