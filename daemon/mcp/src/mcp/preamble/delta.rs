@@ -472,6 +472,7 @@ pub(super) fn classify_event(
         | Change::RecoveryBatch(_)
         | Change::RecoveryLead(_)
         | Change::ScheduledTask(_)
-        | Change::Project(_) => None,
+        | Change::Project(_)
+        | Change::Activity(_) => None,
     }
 }

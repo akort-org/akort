@@ -15,6 +15,7 @@ pub(super) type Foreign = fn(&Footprint<'_>, &DaemonState) -> u64;
 
 pub(super) const ENTITY_KINDS: &[(&str, Class<Foreign>)] = &[
     ("accounts", Unrelated),
+    ("activity", Owned),
     (
         "agents",
         Blocks(|f, s| {

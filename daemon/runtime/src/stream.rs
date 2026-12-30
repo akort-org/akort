@@ -23,8 +23,11 @@ use crate::mesh::read_auth::{
     subscribe_request_scope_digest, verify_read_proof,
 };
 use crate::mesh::{BootClock, ConnCtx, Scope};
+use crate::state::Entity;
 use crate::storage::{EventPage, change_identity, read_events};
 
+mod activity;
+mod audience;
 mod imports;
 
 pub(crate) use crate::event_scope::non_empty;
@@ -197,6 +200,10 @@ async fn fail(out: &mpsc::Sender<Queued>, status: Status) {
 }
 
 fn collection_matches(collection: &str, kind: &str) -> bool {
+    // Journal rows go only to an interest that names their collection, never to `*`.
+    if kind == v1::ActivityEvent::KIND {
+        return collection == kind;
+    }
     if collection.is_empty() || collection == "*" || collection == kind {
         return true;
     }
@@ -745,6 +752,15 @@ async fn serve_interest(
             cursor,
         })
     };
+    let wanted = |event: &v1::Event, scope: &EventScope| {
+        matches(
+            &request.collection,
+            &request.filter,
+            request.target.as_ref(),
+            event,
+            scope,
+        ) && audience::event_visible_to(&subscriber, event, scope)
+    };
     let mut last = start;
     while last < head {
         if revoked() || !out.is_current() {
@@ -776,13 +792,7 @@ async fn serve_interest(
             if revoked() || !out.is_current() {
                 return;
             }
-            let matched = matches(
-                &request.collection,
-                &request.filter,
-                request.target.as_ref(),
-                &event,
-                &scope,
-            ) && !hidden.contains(&cursor);
+            let matched = !hidden.contains(&cursor) && wanted(&event, &scope);
             if matched && !out.frame(delta(cursor, event)).await {
                 return;
             }
@@ -809,14 +819,7 @@ async fn serve_interest(
                     if *cursor <= last {
                         continue;
                     }
-                    let matched = matches(
-                        &request.collection,
-                        &request.filter,
-                        request.target.as_ref(),
-                        event,
-                        scope,
-                    ) && !hidden.contains(cursor);
-                    if matched {
+                    if !hidden.contains(cursor) && wanted(event, scope) {
                         if !out.frame(delta(*cursor, event.clone())).await {
                             return;
                         }

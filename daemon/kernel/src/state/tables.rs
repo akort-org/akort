@@ -443,6 +443,7 @@ tables! {
     contracts: v1::Contract => "contracts", |v| ref_id(&v.r#ref);
     log_chunks: v1::LogChunk => "log_chunks", |v| ref_id(&v.r#ref);
     scheduled_tasks: v1::ScheduledTask => "scheduled_tasks", |v| v.id.clone(), change ScheduledTask;
+    activity: v1::ActivityEvent => "activity", |v| ref_id(&v.r#ref), change Activity, admit admit_activity;
 }
 
 fn admit_owner_request(req: &v1::OwnerRequest) -> Result<(), String> {
@@ -457,6 +458,17 @@ fn admit_owner_request(req: &v1::OwnerRequest) -> Result<(), String> {
 fn admit_project(project: &v1::Project) -> Result<(), String> {
     if let Some(settings) = project.settings.as_ref() {
         akort_proto::validate_project_settings(settings).map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
+fn admit_activity(row: &v1::ActivityEvent) -> Result<(), String> {
+    let (bytes, max) = (
+        prost::Message::encoded_len(row),
+        akort_proto::MAX_ACTIVITY_ROW_BYTES,
+    );
+    if bytes > max {
+        return Err(format!("an activity row of {bytes} bytes exceeds {max}"));
     }
     Ok(())
 }

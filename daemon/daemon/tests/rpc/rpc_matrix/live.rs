@@ -1,3 +1,5 @@
+use akort_rpc::v1::activity_service_client::ActivityServiceClient;
+
 use super::*;
 
 pub(super) const NOT_SERVED: &str = "is not served yet";
@@ -209,6 +211,13 @@ impl Live {
         caller: &Caller,
     ) -> BrowserServiceClient<InterceptedService<Channel, Caller>> {
         BrowserServiceClient::with_interceptor(self.channel.clone(), caller.clone())
+    }
+
+    pub(super) fn activity(
+        &self,
+        caller: &Caller,
+    ) -> ActivityServiceClient<InterceptedService<Channel, Caller>> {
+        ActivityServiceClient::with_interceptor(self.channel.clone(), caller.clone())
     }
 
     pub(super) fn update(

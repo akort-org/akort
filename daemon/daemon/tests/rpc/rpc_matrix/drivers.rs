@@ -404,6 +404,19 @@ async fn drive_update(live: &Live, m: &mut Matrix) {
     });
 }
 
+async fn drive_activity(live: &Live, m: &mut Matrix) {
+    let owner = live.owner();
+    let mut activity = live.activity(&owner);
+    drive!(m, "ActivityService", activity {
+        get_activity(v1::GetActivityRequest { target: Some(local()) }),
+    });
+    let answered = m.0["ActivityService/GetActivity"].as_ref();
+    assert!(
+        answered.is_ok(),
+        "the owner reads the journal: {answered:?}"
+    );
+}
+
 /// The matrix server is loopback TCP, where even the owner is refused; `processes::local_ipc` proves the served path.
 async fn drive_desktop(live: &Live, m: &mut Matrix) {
     let mut desktop = DesktopServiceClient::with_interceptor(live.channel.clone(), live.owner());
@@ -508,6 +521,7 @@ async fn every_public_rpc_is_served() {
     Box::pin(drive_docs(&live, &mut m)).await;
     Box::pin(drive_browser(&live, &mut m)).await;
     Box::pin(drive_update(&live, &mut m)).await;
+    Box::pin(drive_activity(&live, &mut m)).await;
     Box::pin(drive_desktop(&live, &mut m)).await;
     Box::pin(drive_streams(&live, &mut m)).await;
 
@@ -516,8 +530,8 @@ async fn every_public_rpc_is_served() {
         .iter()
         .map(|rpc| rpc.split('/').next().expect("service"))
         .collect();
-    assert_eq!(services.len(), 15, "public services: {services:?}");
-    assert_eq!(declared.len(), 205, "public RPC count drifted");
+    assert_eq!(services.len(), 16, "public services: {services:?}");
+    assert_eq!(declared.len(), 206, "public RPC count drifted");
     let exercised: BTreeSet<String> = m.0.keys().cloned().collect();
     assert_eq!(
         exercised
