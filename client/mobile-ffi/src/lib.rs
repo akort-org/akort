@@ -2,6 +2,7 @@
 
 pub mod actions;
 pub mod docs;
+pub mod drafts;
 pub mod hosts;
 pub mod outbox;
 pub mod records;
@@ -19,6 +20,7 @@ pub use docs::{
     MobileDocContent, MobileDocKind, MobileDocMeta, MobileDocReadResult, MobileDocSectionHit,
     MobileDocTocEntry, MobileDocsForFilesResult, MobileDocsIndexPage, MobileDocsSearchPage,
 };
+pub use drafts::new_request_id;
 pub use hosts::{
     InMemorySecretStore, MobileHost, MobileHostModes, MobileHostStatus, MobileHosts,
     MobilePendingPairing, MobileRouteHop, MobileRouteKind, MobileRouteMode, SecureSecretStore,

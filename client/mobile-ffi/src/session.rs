@@ -426,9 +426,10 @@ impl MobileSession {
                         let af_local = fwd_local.clone();
                         let af_local_tx = fwd_local_tx.clone();
                         tokio::spawn(async move {
-                            let _ =
-                                crate::actions::flush_outbox_async(af_store, af_scope, af_storage)
-                                    .await;
+                            // Its errors are in the storage, and the next snapshot shows them.
+                            crate::drafts::flush_outbox_async(&af_store, &af_scope, &af_storage)
+                                .await
+                                .ok();
                             af_flag.store(false, Ordering::SeqCst);
                             let bump = {
                                 let mut guard = af_local.lock();
@@ -707,9 +708,19 @@ fn build_snapshot_from(
         is_shadow,
         store_snap.connection,
     );
-    let outbox = storage.list_offline_queue(scope).unwrap_or_default();
+    let (outbox, outbox_error) = match storage.list_offline_queue(scope) {
+        Ok(outbox) => (outbox, storage.outbox_error(scope)),
+        Err(error) => (Vec::new(), Some(error.to_string())),
+    };
     let local_guard = local.lock();
-    project_snapshot(&store_snap, is_offline, max_rows, outbox, &local_guard)
+    project_snapshot(
+        &store_snap,
+        is_offline,
+        max_rows,
+        outbox,
+        outbox_error,
+        &local_guard,
+    )
 }
 
 fn deliver_one(

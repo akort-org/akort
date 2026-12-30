@@ -8,7 +8,11 @@ import dev.akort.bridge.RecoveryOutcomeStatus
 import dev.akort.bridge.ResumeAllResponse
 import dev.akort.bridge.ShadowAkortMobileClient
 import dev.akort.theme.AkortDimens
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
@@ -73,6 +77,39 @@ class CommandCenterTest {
         assertTrue(viewModel.uiState.value.pendingOutbox.isEmpty())
         assertNotNull(viewModel.uiState.value.lastBridgeError)
         assertEquals("Nobody owns this", viewModel.uiState.value.draftsByThread["thread-unknown"])
+    }
+
+    @Test
+    fun twoTapsOnOneDraftQueueItOnce() = runBlocking {
+        val viewModel = AkortMobileViewModel(ShadowAkortMobileClient())
+        viewModel.bootstrap()
+        val threadId = viewModel.uiState.value.missions.first().rootThreadId
+        viewModel.setEnvironmentDisconnected(true)
+        viewModel.updateDraft(threadId, "Only once")
+
+        withContext(Dispatchers.Main) {
+            viewModel.queueMessage(threadId, "Only once")
+            assertEquals("", viewModel.uiState.value.draftsByThread[threadId])
+            viewModel.queueMessage(threadId, "Only once")
+        }
+
+        withTimeout(5_000) { viewModel.uiState.first { it.pendingOutbox.isNotEmpty() } }
+        withContext(Dispatchers.Main) { }
+        assertEquals(listOf("Only once"), viewModel.uiState.value.pendingOutbox.map { it.body })
+    }
+
+    @Test
+    fun aDraftStaysWithTheHostItWasWrittenFor() = runBlocking {
+        val viewModel = AkortMobileViewModel(ShadowAkortMobileClient())
+        viewModel.bootstrap()
+        val threadId = viewModel.uiState.value.missions.first().rootThreadId
+        viewModel.updateDraft(threadId, "For the studio")
+
+        viewModel.connectHost("env-north")
+        withTimeout(5_000) { viewModel.uiState.first { it.draftsByThread[threadId].isNullOrEmpty() } }
+        viewModel.connectHost("env-studio")
+        withTimeout(5_000) { viewModel.uiState.first { it.draftsByThread[threadId] == "For the studio" } }
+        Unit
     }
 
     @Test

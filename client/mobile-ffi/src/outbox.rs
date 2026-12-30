@@ -52,7 +52,7 @@ pub(crate) struct StoredOutboxEntry {
 }
 
 impl StoredOutboxEntry {
-    pub(crate) fn to_public(&self) -> MobileOutboxEntry {
+    pub(crate) fn to_public(&self, send_error: Option<String>) -> MobileOutboxEntry {
         MobileOutboxEntry {
             client_request_id: self.client_request_id.clone(),
             thread_id: self.thread_id.clone(),
@@ -64,6 +64,7 @@ impl StoredOutboxEntry {
                 OutboxState::Queued => None,
                 OutboxState::Refused { issue_code } => Some(issue_code.clone()),
             },
+            send_error,
         }
     }
 }
@@ -76,6 +77,12 @@ struct ScopedBlob {
 }
 
 impl ScopedBlob {
+    fn draft(&self, client_request_id: &str) -> Option<&StoredOutboxEntry> {
+        self.offline_queue
+            .iter()
+            .find(|entry| entry.client_request_id == client_request_id)
+    }
+
     fn to_local_state(&self) -> LocalState {
         LocalState {
             setup_skipped: false,
@@ -116,6 +123,16 @@ impl ScopedBlob {
 struct ScopeSlot {
     blob: Option<ScopedBlob>,
     claims: Claims,
+    errors: SendErrors,
+    /// Held by a flush from its first draft to its last, so that drafts leave in the order they were written.
+    flush_turn: Arc<tokio::sync::Mutex<()>>,
+}
+
+/// What the last flush could not do; kept in memory because the next flush finds out again.
+#[derive(Default)]
+struct SendErrors {
+    by_request: BTreeMap<String, String>,
+    flush: Option<String>,
 }
 
 /// Entries a flush holds across a send or restore: edit and cancel are refused and only the flush settles the row.
@@ -188,6 +205,14 @@ impl MobileDeviceStorage {
         scope: &DeviceScope,
         f: impl FnOnce(&ScopedBlob) -> T,
     ) -> Result<T, MobileError> {
+        self.read_slot(scope, |blob, _| f(blob))
+    }
+
+    fn read_slot<T>(
+        &self,
+        scope: &DeviceScope,
+        f: impl FnOnce(&ScopedBlob, &SendErrors) -> T,
+    ) -> Result<T, MobileError> {
         let lock = self.scope_lock(scope);
         let mut slot = lock.lock();
         if slot.blob.is_none() {
@@ -196,7 +221,47 @@ impl MobileDeviceStorage {
         let blob = slot.blob.as_ref().ok_or_else(|| MobileError::Internal {
             message: "scope slot unexpectedly empty".to_owned(),
         })?;
-        Ok(f(blob))
+        Ok(f(blob, &slot.errors))
+    }
+
+    pub(crate) fn flush_turn(&self, scope: &DeviceScope) -> Arc<tokio::sync::Mutex<()>> {
+        self.scope_lock(scope).lock().flush_turn.clone()
+    }
+
+    /// Records why a request is still unsent or unresolved, or with `None` that it no longer is.
+    pub(crate) fn note_send_error(&self, scope: &DeviceScope, id: &str, error: Option<String>) {
+        let lock = self.scope_lock(scope);
+        let errors = &mut lock.lock().errors.by_request;
+        match error {
+            Some(error) => errors.insert(id.to_owned(), error),
+            None => errors.remove(id),
+        };
+    }
+
+    /// Records why a whole flush stopped, or with `None` that the last one did not.
+    pub(crate) fn note_flush_error(&self, scope: &DeviceScope, error: Option<String>) {
+        self.scope_lock(scope).lock().errors.flush = error;
+    }
+
+    /// What keeps this scope's outbox from settling apart from the drafts, which carry their own errors.
+    pub(crate) fn outbox_error(&self, scope: &DeviceScope) -> Option<String> {
+        let lock = self.scope_lock(scope);
+        let slot = lock.lock();
+        let blob = slot.blob.as_ref()?;
+        let unresolved = blob.intents.values().filter_map(|intent| {
+            let id = &intent.client_request_id;
+            let is_draft = blob.draft(id).is_some();
+            let error = slot.errors.by_request.get(id).filter(|_| !is_draft)?;
+            Some(format!("{} {id}: {error}", intent.method))
+        });
+        let messages: Vec<String> = slot
+            .errors
+            .flush
+            .iter()
+            .cloned()
+            .chain(unresolved)
+            .collect();
+        (!messages.is_empty()).then(|| messages.join("; "))
     }
 
     fn update_blob<T>(
@@ -246,6 +311,20 @@ impl MobileDeviceStorage {
         expected_revision: u64,
         owner_epoch: u64,
     ) -> Result<MobileOutboxEntry, MobileError> {
+        let id = Uuid::now_v7().to_string();
+        self.enqueue_draft(scope, &id, thread_id, body, expected_revision, owner_epoch)
+    }
+
+    /// Stores a draft under the id its sender chose; the same draft again changes nothing.
+    pub(crate) fn enqueue_draft(
+        &self,
+        scope: &DeviceScope,
+        client_request_id: &str,
+        thread_id: &str,
+        body: &str,
+        expected_revision: u64,
+        owner_epoch: u64,
+    ) -> Result<MobileOutboxEntry, MobileError> {
         if thread_id.trim().is_empty() {
             return Err(MobileError::InvalidArgument {
                 message: "thread_id must not be empty".to_owned(),
@@ -257,7 +336,7 @@ impl MobileDeviceStorage {
             });
         }
         let entry = StoredOutboxEntry {
-            client_request_id: Uuid::now_v7().to_string(),
+            client_request_id: client_request_id.to_owned(),
             thread_id: thread_id.to_owned(),
             body: body.to_owned(),
             created_at_ms: Utc::now().timestamp_millis(),
@@ -267,9 +346,19 @@ impl MobileDeviceStorage {
             owner_epoch,
             state: OutboxState::Queued,
         };
-        self.update_blob(scope, |blob| {
+        self.update_slot(scope, |blob, _| {
+            if let Some(known) = blob.draft(client_request_id) {
+                if known.thread_id != thread_id || known.body != body {
+                    return Err(MobileError::Conflict {
+                        message: format!(
+                            "outbox entry {client_request_id} already holds another message"
+                        ),
+                    });
+                }
+                return Ok((false, known.to_public(None)));
+            }
             blob.offline_queue.push(entry.clone());
-            (true, entry.to_public())
+            Ok((true, entry.to_public(None)))
         })
     }
 
@@ -279,9 +368,7 @@ impl MobileDeviceStorage {
         client_request_id: &str,
     ) -> Result<Option<(u64, u64)>, MobileError> {
         self.read_blob(scope, |blob| {
-            blob.offline_queue
-                .iter()
-                .find(|entry| entry.client_request_id == client_request_id)
+            blob.draft(client_request_id)
                 .map(|entry| (entry.expected_revision, entry.owner_epoch))
         })
     }
@@ -302,11 +389,11 @@ impl MobileDeviceStorage {
         &self,
         scope: &DeviceScope,
     ) -> Result<Vec<MobileOutboxEntry>, MobileError> {
-        self.read_blob(scope, |blob| {
-            blob.offline_queue
-                .iter()
-                .map(StoredOutboxEntry::to_public)
-                .collect()
+        self.read_slot(scope, |blob, errors| {
+            let public = |entry: &StoredOutboxEntry| {
+                entry.to_public(errors.by_request.get(&entry.client_request_id).cloned())
+            };
+            blob.offline_queue.iter().map(public).collect()
         })
     }
 
@@ -375,7 +462,7 @@ impl MobileDeviceStorage {
                     }
                     Some(entry) => {
                         entry.body = body.to_owned();
-                        (true, Some(entry.to_public()))
+                        (true, Some(entry.to_public(None)))
                     }
                     None => (false, None),
                 },
@@ -399,14 +486,14 @@ impl MobileDeviceStorage {
         })
     }
 
-    /// Queued messages whose earlier send left a persisted intent for the SDK to reconcile.
-    pub fn queued_with_intents(&self, scope: &DeviceScope) -> Result<Vec<String>, MobileError> {
+    /// Requests other than drafts whose outcome was never read, oldest id first.
+    pub(crate) fn unresolved_requests(
+        &self,
+        scope: &DeviceScope,
+    ) -> Result<Vec<String>, MobileError> {
         self.read_blob(scope, |blob| {
-            blob.offline_queue
-                .iter()
-                .filter(|entry| blob.intents.contains_key(&entry.client_request_id))
-                .map(|entry| entry.client_request_id.clone())
-                .collect()
+            let ids = blob.intents.keys();
+            ids.filter(|id| blob.draft(id).is_none()).cloned().collect()
         })
     }
 
@@ -579,12 +666,8 @@ impl OutboxClaim {
                 return Ok((false, None));
             }
             let entry = blob
-                .offline_queue
-                .iter()
-                .find(|entry| {
-                    entry.client_request_id == client_request_id
-                        && entry.state == OutboxState::Queued
-                })
+                .draft(client_request_id)
+                .filter(|entry| entry.state == OutboxState::Queued)
                 .cloned();
             if entry.is_some() {
                 claims.insert(client_request_id.to_owned());
@@ -605,6 +688,7 @@ impl OutboxClaim {
     /// Records the host's receipt, then releases the claim: a taken message leaves the queue, a refused one stays visible.
     pub(crate) fn settle(self, receipt: &MobileReceipt) -> Result<(), MobileError> {
         let id = &self.entry.client_request_id;
+        self.storage.note_send_error(&self.scope, id, None);
         match receipt.phase {
             MobileReceiptPhase::Accepted | MobileReceiptPhase::Completed => {
                 self.storage.remove_offline_queue(&self.scope, id)

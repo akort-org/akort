@@ -200,40 +200,4 @@ impl Inner {
         batch.remove_intents.push(id.to_owned());
         self.storage.commit(batch).await
     }
-
-    /// Follows a committed outcome; only explicit absence permits resending an eligible identical intent.
-    pub(super) fn reconcile(inner: Arc<Self>, id: String) -> Rpc<v1::Receipt> {
-        Box::pin(async move {
-            let lookup = inner
-                .client
-                .get_receipt(v1::ReceiptQuery {
-                    environment_id: inner.scope.environment_id.clone(),
-                    device_id: inner.scope.device_id.clone(),
-                    client_request_id: id.clone(),
-                })
-                .await?;
-            match lookup.lookup {
-                Some(v1::receipt_lookup::Lookup::Receipt(receipt)) => {
-                    inner.settle(receipt.clone()).await?;
-                    Ok(receipt)
-                }
-                Some(v1::receipt_lookup::Lookup::Absent(_)) => {
-                    let command = inner.state.lock().commands.get(&id).cloned();
-                    match command {
-                        Some(command) if command.resend_eligible() => {
-                            let receipt = command.dispatch(inner.client.as_ref()).await?;
-                            inner.settle(receipt.clone()).await?;
-                            Ok(receipt)
-                        }
-                        _ => Err(ClientError::Transport(format!(
-                            "outcome of {id} unknown; held for validation"
-                        ))),
-                    }
-                }
-                None => Err(ClientError::IncompatibleProtocol(
-                    "empty receipt lookup".into(),
-                )),
-            }
-        })
-    }
 }

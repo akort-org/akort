@@ -14,6 +14,7 @@ mod pins;
 mod prefetched_pages;
 mod provider_rows;
 mod queue_message;
+mod repeated_message;
 mod replace;
 mod request_rows;
 mod rows;

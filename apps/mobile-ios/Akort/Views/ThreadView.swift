@@ -320,6 +320,9 @@ public struct ThreadView: View {
                                         if let code = item.refusedCode {
                                             RefusedOutboxNotice(code: code)
                                         }
+                                        if let error = item.sendError {
+                                            OutboxSendErrorNotice(error: error)
+                                        }
                                         HStack(spacing: 8) {
                                             if item.refusedCode == nil {
                                                 Button {
@@ -379,8 +382,8 @@ public struct ThreadView: View {
                     let hasDraft = !draftBinding.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                     if store.isEnvironmentDisconnected {
                         Button {
-                            let text = draftBinding.wrappedValue
-                            Task { await store.queueMessageAsync(threadId: activeThreadId, text: text) }
+                            guard let claim = store.claimDraft(threadId: activeThreadId, text: draftBinding.wrappedValue) else { return }
+                            Task { await store.queueDraft(claim) }
                         } label: {
                             Text("composer.queue_offline")
                                 .font(AkortTypography.sectionTitle)
@@ -393,8 +396,8 @@ public struct ThreadView: View {
                         .accessibilityIdentifier("thread.composer.queue")
                     } else {
                         Button {
-                            let text = draftBinding.wrappedValue
-                            Task { await store.sendMessage(threadId: activeThreadId, text: text) }
+                            guard let claim = store.claimDraft(threadId: activeThreadId, text: draftBinding.wrappedValue) else { return }
+                            Task { await store.sendDraft(claim) }
                         } label: {
                             Text("composer.send")
                                 .font(AkortTypography.sectionTitle)

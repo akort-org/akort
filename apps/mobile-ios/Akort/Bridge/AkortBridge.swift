@@ -199,7 +199,6 @@ public struct MissionRow: Equatable, Identifiable, Sendable {
     public let activeAgentCount: Int
     public let updatedLabel: String
     public let rootThreadId: String
-    public let ownerEpoch: UInt64
     public let pausePhase: String
 
     public var isPausedOrPausing: Bool {
@@ -216,7 +215,6 @@ public struct MissionRow: Equatable, Identifiable, Sendable {
         activeAgentCount: Int,
         updatedLabel: String,
         rootThreadId: String,
-        ownerEpoch: UInt64,
         pausePhase: String = "Live"
     ) {
         self.id = id
@@ -228,7 +226,6 @@ public struct MissionRow: Equatable, Identifiable, Sendable {
         self.activeAgentCount = activeAgentCount
         self.updatedLabel = updatedLabel
         self.rootThreadId = rootThreadId
-        self.ownerEpoch = ownerEpoch
         self.pausePhase = pausePhase
     }
 }
@@ -287,6 +284,7 @@ public struct PendingOutboxItem: Equatable, Identifiable, Sendable {
     public let environmentId: String
     public let deviceId: String
     public let refusedCode: String?
+    public let sendError: String?
 
     public var id: String { clientRequestId }
 
@@ -297,10 +295,12 @@ public struct PendingOutboxItem: Equatable, Identifiable, Sendable {
         createdAtLabel: String,
         environmentId: String = "env-studio",
         deviceId: String = "ios-local",
-        refusedCode: String? = nil
+        refusedCode: String? = nil,
+        sendError: String? = nil
     ) {
         self.clientRequestId = clientRequestId
         self.refusedCode = refusedCode
+        self.sendError = sendError
         self.threadId = threadId
         self.body = body
         self.createdAtLabel = createdAtLabel
@@ -2146,8 +2146,12 @@ public protocol AkortMobileClient: Sendable {
     func closeMissionTree(missionId: String) async
     func openThread(threadId: String) async
     func closeThread(threadId: String) async
-    func sendMessage(threadId: String, text: String) async throws -> ReceiptRecord
-    func queueMessageFenced(threadId: String, text: String, expectedRevision: UInt64, ownerEpoch: UInt64) async throws -> ReceiptRecord
+    /// The host of the current session; empty when there is none.
+    var sessionEnvironmentId: String { get }
+    func newRequestId() -> String
+    func sendMessage(environmentId: String, threadId: String, text: String) async throws -> ReceiptRecord
+    /// After any receipt the outbox or the host has the message; an error means that neither does.
+    func queueMessageFenced(environmentId: String, threadId: String, text: String, clientRequestId: String) async throws -> ReceiptRecord
     func steerAgent(agentId: String, turnId: String, method: SteerMethod, text: String?, promoteItemId: String?) async throws -> ReceiptRecord
     func stopAgent(agentId: String, turnId: String) async throws -> ReceiptRecord
     func pauseMission(missionId: String) async throws -> ReceiptRecord
@@ -2673,7 +2677,6 @@ public actor ShadowAkortMobileClient: AkortMobileClient {
                 activeAgentCount: 6,
                 updatedLabel: "14s",
                 rootThreadId: "thread-atlas-root",
-                ownerEpoch: 1,
                 pausePhase: pausedMissionIds.contains("mission-atlas") ? "Paused" : "Live"
             ),
             MissionRow(
@@ -2686,7 +2689,6 @@ public actor ShadowAkortMobileClient: AkortMobileClient {
                 activeAgentCount: 3,
                 updatedLabel: "2m",
                 rootThreadId: "thread-beacon-root",
-                ownerEpoch: 1,
                 pausePhase: pausedMissionIds.contains("mission-beacon") ? "Paused" : "Live"
             ),
             MissionRow(
@@ -2699,7 +2701,6 @@ public actor ShadowAkortMobileClient: AkortMobileClient {
                 activeAgentCount: 2,
                 updatedLabel: "9m",
                 rootThreadId: "thread-cedar-root",
-                ownerEpoch: 1,
                 pausePhase: pausedMissionIds.contains("mission-cedar") ? "Paused" : "Live"
             )
         ]
@@ -2906,6 +2907,10 @@ public actor ShadowAkortMobileClient: AkortMobileClient {
 
     nonisolated public func setChangeHandler(_ handler: (@Sendable () -> Void)?) {}
 
+    nonisolated public var sessionEnvironmentId: String { "env-studio" }
+
+    nonisolated public func newRequestId() -> String { UUID().uuidString.lowercased() }
+
     public func refreshSnapshot() async {}
 
     public func connectHost(envId: String) async -> Bool {
@@ -2939,7 +2944,7 @@ public actor ShadowAkortMobileClient: AkortMobileClient {
         answeredRequestIds.insert(requestId)
     }
 
-    public func sendMessage(threadId: String, text: String) async throws -> ReceiptRecord {
+    public func sendMessage(environmentId: String, threadId: String, text: String) async throws -> ReceiptRecord {
         guard !isOffline else {
             throw AkortBridgeError.rejected(message: String(localized: "error.action_requires_online"))
         }
@@ -2962,8 +2967,20 @@ public actor ShadowAkortMobileClient: AkortMobileClient {
         return ReceiptRecord(clientRequestId: requestId, phase: .completed, resultId: requestId)
     }
 
-    public func queueMessageFenced(threadId: String, text: String, expectedRevision: UInt64, ownerEpoch: UInt64) async throws -> ReceiptRecord {
-        let requestId = UUID().uuidString.lowercased()
+    private func isKnownThread(_ threadId: String) async -> Bool {
+        for mission in await fetchMissions() {
+            if mission.rootThreadId == threadId { return true }
+            let nodes = await fetchTreeNodes(missionId: mission.id)
+            if nodes.contains(where: { $0.threadId == threadId }) { return true }
+        }
+        return false
+    }
+
+    public func queueMessageFenced(environmentId: String, threadId: String, text: String, clientRequestId: String) async throws -> ReceiptRecord {
+        let requestId = clientRequestId
+        guard await isKnownThread(threadId) else {
+            throw AkortBridgeError.bridgeFailure(message: String(localized: "error.queue_mission_unknown"))
+        }
         if isOffline {
             outbox.append(PendingOutboxItem(clientRequestId: requestId, threadId: threadId, body: text, createdAtLabel: "Pending on this device"))
             return ReceiptRecord(clientRequestId: requestId, phase: .pendingOffline)
@@ -4262,6 +4279,8 @@ public final class UnavailableAkortMobileClient: AkortMobileClient, @unchecked S
     public var staleCollections: Set<String> { [] }
     public var hasActiveSession: Bool { false }
     public var isOfflineSession: Bool { true }
+    public var sessionEnvironmentId: String { "" }
+    public func newRequestId() -> String { UUID().uuidString.lowercased() }
 
     public func setChangeHandler(_ handler: (@Sendable () -> Void)?) {}
     public func refreshSnapshot() async {}
@@ -4271,10 +4290,10 @@ public final class UnavailableAkortMobileClient: AkortMobileClient, @unchecked S
     public func closeMissionTree(missionId: String) async {}
     public func openThread(threadId: String) async {}
     public func closeThread(threadId: String) async {}
-    public func sendMessage(threadId: String, text: String) async throws -> ReceiptRecord {
+    public func sendMessage(environmentId: String, threadId: String, text: String) async throws -> ReceiptRecord {
         throw AkortBridgeError.bridgeFailure(message: errorMessage)
     }
-    public func queueMessageFenced(threadId: String, text: String, expectedRevision: UInt64, ownerEpoch: UInt64) async throws -> ReceiptRecord {
+    public func queueMessageFenced(environmentId: String, threadId: String, text: String, clientRequestId: String) async throws -> ReceiptRecord {
         throw AkortBridgeError.bridgeFailure(message: errorMessage)
     }
     public func steerAgent(agentId: String, turnId: String, method: SteerMethod, text: String?, promoteItemId: String?) async throws -> ReceiptRecord {
@@ -4439,6 +4458,15 @@ private final class WeakStoreRef: @unchecked Sendable {
     }
 }
 
+/// One message from the tap until it settles, with the host and the request id it had at the tap.
+public struct DraftClaim: Equatable, Sendable {
+    public let requestId: String
+    public let environmentId: String
+    public let threadId: String
+    public let text: String
+    let wasInComposer: Bool
+}
+
 @MainActor
 @Observable
 public final class AkortMobileStore {
@@ -4468,6 +4496,10 @@ public final class AkortMobileStore {
 
     // Preserved drafts and offline queue scoped by thread ID
     public var draftsByThread: [String: String] = [:]
+    /// The host the composer and its drafts belong to; it changes with the screen, not with the session.
+    @ObservationIgnored private var draftsEnvironmentId: String
+    @ObservationIgnored private var draftsOfOtherHosts: [String: [String: String]] = [:]
+    @ObservationIgnored private var draftsInFlight: [DraftClaim] = []
     public var pendingOutbox: [PendingOutboxItem] = []
     public var selectedMissionId: String? = nil
     public var isEnvironmentDisconnected: Bool = false
@@ -4512,6 +4544,7 @@ public final class AkortMobileStore {
 
     public init(client: any AkortMobileClient = ShadowAkortMobileClient(), initialPairedEnvId: String? = nil) {
         self.client = client
+        self.draftsEnvironmentId = client.sessionEnvironmentId
         self.initialPairedEnvId = initialPairedEnvId
         self.backendMode = client.mode
         self.isUsingShadowBackend = client is ShadowAkortMobileClient
@@ -4608,7 +4641,7 @@ public final class AkortMobileStore {
             }
             if let targetEnv = preferred ?? pairedHosts.first(where: { $0.status == .ready })?.envId {
                 if await client.connectHost(envId: targetEnv) {
-                    adoptHostSwitch()
+                    adoptHostSwitch(to: targetEnv)
                 }
             }
         }
@@ -4681,7 +4714,7 @@ public final class AkortMobileStore {
         if !client.hasActiveSession,
            let targetEnv = pairedHosts.first(where: { $0.status == .ready })?.envId ?? pairedHosts.first?.envId {
             if await client.connectHost(envId: targetEnv) {
-                adoptHostSwitch()
+                adoptHostSwitch(to: targetEnv)
             }
         }
         await bootstrap()
@@ -4715,7 +4748,7 @@ public final class AkortMobileStore {
 
     public func connectHost(envId: String) async {
         if await client.connectHost(envId: envId) {
-            adoptHostSwitch()
+            adoptHostSwitch(to: envId)
             await bootstrap()
         }
         syncDiagnostics()
@@ -4723,7 +4756,7 @@ public final class AkortMobileStore {
 
     public func selectHost(envId: String) async {
         if await client.selectHost(envId: envId) {
-            adoptHostSwitch()
+            adoptHostSwitch(to: envId)
             await bootstrap()
         }
         syncDiagnostics()
@@ -4740,7 +4773,12 @@ public final class AkortMobileStore {
         syncDiagnostics()
     }
 
-    private func adoptHostSwitch() {
+    private func adoptHostSwitch(to envId: String) {
+        if envId != draftsEnvironmentId {
+            draftsOfOtherHosts[draftsEnvironmentId] = draftsByThread
+            draftsByThread = draftsOfOtherHosts.removeValue(forKey: envId) ?? [:]
+            draftsEnvironmentId = envId
+        }
         backendMode = client.mode
         messagesByThread = [:]
         treeNodes = []
@@ -4899,56 +4937,90 @@ public final class AkortMobileStore {
         isRecoveryBannerDismissed = true
     }
 
-    /// The owner epoch of the thread's mission, or nil when the mission is unknown and nothing may be queued.
-    private func missionOwnerEpoch(threadId: String) async -> UInt64? {
-        let known = await client.fetchMissions()
-        var match = known.first { $0.rootThreadId == threadId }
-        if match == nil {
-            for mission in known {
-                let nodes = await client.fetchTreeNodes(missionId: mission.id)
-                if nodes.contains(where: { $0.threadId == threadId }) {
-                    match = mission
-                    break
-                }
-            }
+    /// Takes the text out of the composer at the tap, before anything can suspend; nil when a tap already took it.
+    public func claimDraft(threadId: String, text: String) -> DraftClaim? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let wasInComposer = draftsByThread[threadId]?.trimmingCharacters(in: .whitespacesAndNewlines) == trimmed
+        let isInFlight = draftsInFlight.contains {
+            $0.environmentId == draftsEnvironmentId && $0.threadId == threadId && $0.text == trimmed
         }
-        guard let match, match.ownerEpoch > 0 else { return nil }
-        return match.ownerEpoch
+        guard wasInComposer || !isInFlight else { return nil }
+        let claim = DraftClaim(
+            requestId: client.newRequestId(),
+            environmentId: draftsEnvironmentId,
+            threadId: threadId,
+            text: trimmed,
+            wasInComposer: wasInComposer
+        )
+        if wasInComposer {
+            draftsByThread[threadId] = ""
+        }
+        draftsInFlight.append(claim)
+        return claim
     }
 
-    public func queueMessageAsync(threadId: String, text: String) async {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
+    private func endClaim(_ claim: DraftClaim) {
+        draftsInFlight.removeAll { $0.requestId == claim.requestId }
+    }
+
+    /// Gives the text back to the composer of the host it was written for, before anything written since.
+    private func restoreDraft(_ claim: DraftClaim) {
+        guard claim.wasInComposer else { return }
+        func restored(_ current: String?) -> String {
+            guard let current, !current.isEmpty else { return claim.text }
+            return claim.text + "\n" + current
+        }
+        if claim.environmentId == draftsEnvironmentId {
+            draftsByThread[claim.threadId] = restored(draftsByThread[claim.threadId])
+        } else {
+            var drafts = draftsOfOtherHosts[claim.environmentId] ?? [:]
+            drafts[claim.threadId] = restored(drafts[claim.threadId])
+            draftsOfOtherHosts[claim.environmentId] = drafts
+        }
+    }
+
+    @discardableResult
+    public func queueMessageAsync(threadId: String, text: String) async -> Bool {
+        guard let claim = claimDraft(threadId: threadId, text: text) else { return false }
+        return await queueDraft(claim)
+    }
+
+    /// True once the outbox or the host has the message, even if the host refused it: the outbox shows that.
+    @discardableResult
+    public func queueDraft(_ claim: DraftClaim) async -> Bool {
+        defer { endClaim(claim) }
         if let shadow = client as? ShadowAkortMobileClient {
             await shadow.setOffline(isEnvironmentDisconnected)
         }
-        guard let ownerEpoch = await missionOwnerEpoch(threadId: threadId) else {
-            syncDiagnostics()
-            lastBridgeError = String(localized: "error.queue_mission_unknown")
-            return
-        }
+        let receipt: ReceiptRecord
         do {
-            let receipt = try await client.queueMessageFenced(
-                threadId: threadId,
-                text: trimmed,
-                expectedRevision: 0,
-                ownerEpoch: ownerEpoch
+            receipt = try await client.queueMessageFenced(
+                environmentId: claim.environmentId,
+                threadId: claim.threadId,
+                text: claim.text,
+                clientRequestId: claim.requestId
             )
-            guard receipt.phase.isSuccess else {
-                syncDiagnostics()
-                lastBridgeError = receipt.failureMessage
-                return
-            }
-            if draftsByThread[threadId]?.trimmingCharacters(in: .whitespacesAndNewlines) == trimmed {
-                draftsByThread[threadId] = ""
-            }
-            pendingOutbox = await client.fetchOutbox()
-            messagesByThread[threadId] = await client.fetchThreadMessages(threadId: threadId)
-            syncDiagnostics()
         } catch {
+            restoreDraft(claim)
             syncDiagnostics()
             lastBridgeError = error.localizedDescription
+            return false
         }
+        pendingOutbox = await client.fetchOutbox()
+        await reloadMessages(after: claim)
+        syncDiagnostics()
+        if !receipt.phase.isSuccess {
+            lastBridgeError = receipt.failureMessage
+        }
+        return true
+    }
+
+    private func reloadMessages(after claim: DraftClaim) async {
+        guard claim.environmentId == draftsEnvironmentId else { return }
+        let messages = await client.fetchThreadMessages(threadId: claim.threadId)
+        guard claim.environmentId == draftsEnvironmentId else { return }
+        messagesByThread[claim.threadId] = messages
     }
 
     public func submitNeedsYouAnswer(requestId: String, answer: String, optionKey: String? = nil) {
@@ -5070,29 +5142,36 @@ public final class AkortMobileStore {
 
     @discardableResult
     public func sendMessage(threadId: String, text: String) async -> Bool {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return false }
+        guard let claim = claimDraft(threadId: threadId, text: text) else { return false }
+        return await sendDraft(claim)
+    }
+
+    @discardableResult
+    public func sendDraft(_ claim: DraftClaim) async -> Bool {
         if isEnvironmentDisconnected {
-            await queueMessageAsync(threadId: threadId, text: trimmed)
-            return false
+            return await queueDraft(claim)
         }
+        defer { endClaim(claim) }
         if let shadow = client as? ShadowAkortMobileClient {
             await shadow.setOffline(isEnvironmentDisconnected)
         }
         do {
-            let receipt = try await client.sendMessage(threadId: threadId, text: trimmed)
+            let receipt = try await client.sendMessage(
+                environmentId: claim.environmentId,
+                threadId: claim.threadId,
+                text: claim.text
+            )
             guard receipt.phase.isSuccess else {
+                restoreDraft(claim)
                 syncDiagnostics()
                 lastBridgeError = receipt.failureMessage
                 return false
             }
-            if draftsByThread[threadId]?.trimmingCharacters(in: .whitespacesAndNewlines) == trimmed {
-                draftsByThread[threadId] = ""
-            }
-            messagesByThread[threadId] = await client.fetchThreadMessages(threadId: threadId)
+            await reloadMessages(after: claim)
             syncDiagnostics()
             return true
         } catch {
+            restoreDraft(claim)
             syncDiagnostics()
             lastBridgeError = error.localizedDescription
             return false
@@ -5964,6 +6043,7 @@ public final class FfiAkortMobileClient: AkortMobileClient, @unchecked Sendable 
     // Kept apart from storedError, which the next successful call clears.
     private var storedHostsError: String?
     private var storedStaleCollections: Set<String> = []
+    private var storedOutboxError: String?
     private var activeMode: BackendMode
     private var activeSession: MobileSession?
     private var activeEnvironmentId: String
@@ -5982,7 +6062,7 @@ public final class FfiAkortMobileClient: AkortMobileClient, @unchecked Sendable 
     }
 
     public var lastError: String? {
-        withStateLock { storedError ?? storedHostsError }
+        withStateLock { storedError ?? storedHostsError ?? storedOutboxError }
     }
 
     public var staleCollections: Set<String> {
@@ -6008,6 +6088,12 @@ public final class FfiAkortMobileClient: AkortMobileClient, @unchecked Sendable 
 
     private var environmentId: String {
         withStateLock { activeEnvironmentId }
+    }
+
+    public var sessionEnvironmentId: String { environmentId }
+
+    public func newRequestId() -> String {
+        AkortMobileFFI.newRequestId()
     }
 
     public static func connectPaired(
@@ -6094,6 +6180,7 @@ public final class FfiAkortMobileClient: AkortMobileClient, @unchecked Sendable 
             activeMode = mode
             subscriptionId = nil
             cachedSnapshot = nil
+            storedOutboxError = nil
             openMission = nil
             openThreadId = nil
             lastConfirmedFallbackPolicy = nil
@@ -6142,6 +6229,7 @@ public final class FfiAkortMobileClient: AkortMobileClient, @unchecked Sendable 
         }
         cachedSnapshot = snapshot
         storedStaleCollections = Set(snapshot.staleCollections)
+        storedOutboxError = snapshot.outboxError
     }
 
     private func currentSnapshot() -> MobileSnapshot? {
@@ -6330,12 +6418,12 @@ public final class FfiAkortMobileClient: AkortMobileClient, @unchecked Sendable 
         )
     }
 
-    public func sendMessage(threadId: String, text: String) async throws -> ReceiptRecord {
+    public func sendMessage(environmentId: String, threadId: String, text: String) async throws -> ReceiptRecord {
         guard let session else {
             throw AkortBridgeError.bridgeFailure(message: Self.sessionUnavailableMessage)
         }
         do {
-            let receipt = try session.sendMessage(threadId: threadId, text: text)
+            let receipt = try session.sendMessage(environmentId: environmentId, threadId: threadId, text: text)
             clearError()
             _ = accepted(receipt)
             return mapReceipt(receipt)
@@ -6345,18 +6433,19 @@ public final class FfiAkortMobileClient: AkortMobileClient, @unchecked Sendable 
         }
     }
 
-    public func queueMessageFenced(threadId: String, text: String, expectedRevision: UInt64, ownerEpoch: UInt64) async throws -> ReceiptRecord {
+    public func queueMessageFenced(environmentId: String, threadId: String, text: String, clientRequestId: String) async throws -> ReceiptRecord {
         guard let session else {
             throw AkortBridgeError.bridgeFailure(message: Self.sessionUnavailableMessage)
         }
         do {
             let receipt = try session.queueMessageFenced(
+                environmentId: environmentId,
                 threadId: threadId,
                 text: text,
-                expectedRevision: expectedRevision,
-                ownerEpoch: ownerEpoch
+                clientRequestId: clientRequestId
             )
             clearError()
+            invalidateSnapshot()
             _ = accepted(receipt)
             return mapReceipt(receipt)
         } catch {
@@ -6770,7 +6859,6 @@ public final class FfiAkortMobileClient: AkortMobileClient, @unchecked Sendable 
             activeAgentCount: Int(min(active, UInt64(Int.max))),
             updatedLabel: mission.staleSinceMs == nil ? String(localized: "now") : String(localized: "stale"),
             rootThreadId: rootThread,
-            ownerEpoch: mission.ownerEpoch,
             pausePhase: mission.pausePhase
         )
     }
@@ -7491,7 +7579,8 @@ public final class FfiAkortMobileClient: AkortMobileClient, @unchecked Sendable 
             createdAtLabel: String(entry.createdAtMs),
             environmentId: entry.environmentId,
             deviceId: entry.deviceId,
-            refusedCode: entry.refusedCode
+            refusedCode: entry.refusedCode,
+            sendError: entry.sendError
         )
     }
 

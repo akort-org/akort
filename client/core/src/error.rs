@@ -54,7 +54,28 @@ impl ClientError {
 
     /// True when the same host will answer the same request with this error again, so retrying is useless.
     pub fn is_permanent(&self) -> bool {
-        matches!(self, Self::IncompatibleProtocol(_))
+        match self {
+            // The link failed, not the request.
+            Self::Transport(_) | Self::Closed => false,
+            // A grant can arrive while the session is open.
+            Self::Unauthorized(_) => false,
+            // The host does not serve this call.
+            Self::IncompatibleProtocol(_) => true,
+            // The request or its answer breaks a rule of the protocol, and a repeat is the same request.
+            Self::InvalidArgument(_) => true,
+            // A repeat starts from a fresh cut.
+            Self::InvalidPageCut(_) => false,
+            // Another device or agent can still create the entity.
+            Self::NotFound(_) => false,
+            // The state it conflicts with moves on.
+            Self::Conflict(_) => false,
+            // The device's own disk, not an answer of the host.
+            Self::DeviceStorage(_) => false,
+            // The host keeps this key until the user pairs again.
+            Self::SpkiPinMismatch => true,
+            // The pairing offer is spent or refused; only a new offer can succeed.
+            Self::Pairing(_) => true,
+        }
     }
 }
 

@@ -128,6 +128,22 @@ internal struct RefusedOutboxNotice: View {
     }
 }
 
+internal struct OutboxSendErrorNotice: View {
+    let error: String
+
+    var body: some View {
+        Text(
+            InboxFormat.render(
+                String(localized: "inbox.outbox.send_error", table: "Inbox"),
+                ["error": error]
+            )
+        )
+        .font(AkortTypography.metadata)
+        .foregroundStyle(AkortColor.stateFailed)
+        .accessibilityIdentifier("outbox.send_error")
+    }
+}
+
 internal struct OfflineOutboxSection: View {
     @Bindable var store: AkortMobileStore
 
@@ -141,11 +157,15 @@ internal struct OfflineOutboxSection: View {
         store.pairedHosts.filter(\.hasRetiredIntents)
     }
 
+    private var hasOutboxFailure: Bool {
+        (outboxActionFailed && !store.pendingOutbox.isEmpty) || store.pendingOutbox.contains { $0.sendError != nil }
+    }
+
     private var outboxStateLabel: String {
         if isReconciling {
             return String(localized: "inbox.outbox.state_reconciling", table: "Inbox")
         }
-        if outboxActionFailed, !store.pendingOutbox.isEmpty {
+        if hasOutboxFailure {
             return String(localized: "inbox.outbox.state_failed", table: "Inbox")
         }
         if store.isEnvironmentDisconnected {
@@ -161,7 +181,7 @@ internal struct OfflineOutboxSection: View {
         if isReconciling {
             return AkortColor.stateWaiting
         }
-        if outboxActionFailed, !store.pendingOutbox.isEmpty {
+        if hasOutboxFailure {
             return AkortColor.stateFailed
         }
         if store.isEnvironmentDisconnected || !store.pendingOutbox.isEmpty {
@@ -249,6 +269,9 @@ internal struct OfflineOutboxSection: View {
 
                         if let code = item.refusedCode {
                             RefusedOutboxNotice(code: code)
+                        }
+                        if let error = item.sendError {
+                            OutboxSendErrorNotice(error: error)
                         }
                         HStack(spacing: 8) {
                             if item.refusedCode == nil {

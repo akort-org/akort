@@ -10,7 +10,7 @@ impl AkortStore {
         self.queue_message_fenced(thread_id, text, None, 0, 0)
     }
 
-    /// Queues a message; a non-zero fence must still match, and a given `client_request_id` replays that request.
+    /// Queues a message; a non-zero fence must still match, and a repeated `client_request_id` never makes a second message.
     pub fn queue_message_fenced(
         &self,
         thread_id: &str,
@@ -25,6 +25,7 @@ impl AkortStore {
             return Box::pin(async move { Err(error) });
         }
         let store = self.clone();
+        let repeatable = client_request_id.clone();
         let (thread_id, text) = (thread_id.to_owned(), text.to_owned());
         let target = self.thread_target(&thread_id);
         let fenced = v1::Target {
@@ -47,6 +48,21 @@ impl AkortStore {
         };
         let shown = self.show(&mut request.meta, "send", preview);
         Box::pin(async move {
+            let inner = store.inner.clone();
+            let _turn = match &repeatable {
+                Some(id) => Some(inner.turns.take(id).await),
+                None => None,
+            };
+            if let Some(id) = &repeatable {
+                if let Some(command) = inner.recorded(id).await? {
+                    shown.set_recorded(command.clone());
+                    return inner.repeat(id, command).await;
+                }
+                if let Some(receipt) = inner.find_receipt(id).await? {
+                    inner.settle(receipt.clone()).await?;
+                    return Ok(receipt);
+                }
+            }
             let stage_target = if target.mission_id.is_some() && target.entity_id.is_some() {
                 target
             } else {

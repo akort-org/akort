@@ -144,6 +144,7 @@ fun OutboxPanel(
                                 Text(item.body, style = MaterialTheme.typography.bodyMedium, color = AkortColors.Ink)
                             }
                             item.refusedCode?.let { RefusedOutboxNotice(it) }
+                            item.sendError?.let { OutboxSendErrorNotice(it) }
                             Text(
                                 text = stringResource(R.string.inbox_outbox_item_host, item.environmentId, item.deviceId),
                                 style = MaterialTheme.typography.labelSmall,
@@ -301,6 +302,16 @@ internal fun RefusedOutboxNotice(code: String) {
         style = MaterialTheme.typography.labelMedium,
         color = AkortColors.Danger,
         modifier = Modifier.testTag("outbox.refused")
+    )
+}
+
+@Composable
+internal fun OutboxSendErrorNotice(error: String) {
+    Text(
+        text = stringResource(R.string.inbox_outbox_send_error, error),
+        style = MaterialTheme.typography.labelMedium,
+        color = AkortColors.Danger,
+        modifier = Modifier.testTag("outbox.send_error")
     )
 }
 

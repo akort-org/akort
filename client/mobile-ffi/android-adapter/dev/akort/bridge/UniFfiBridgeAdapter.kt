@@ -738,8 +738,16 @@ class UniFfiBridgeAdapter private constructor(
 
     override suspend fun fetchRetiredIntents(envId: String): List<PendingOutboxItem> = hostsIo { it.retiredIntents(envId) }.map(::mapOutboxEntry)
 
-    override suspend fun sendMessage(threadId: String, text: String): ReceiptRecord =
-        receipt("sendMessage") { it.sendMessage(threadId, text) }
+    override fun sessionEnvironmentId(): String = cached?.environmentId.orEmpty()
+
+    override fun newRequestId(): String = dev.akort.ffi.newRequestId()
+
+    // No refresh in these two: an exception after the call would claim that the message is not sent.
+    override suspend fun sendMessage(environmentId: String, threadId: String, text: String): ReceiptRecord =
+        mapReceipt(io { it.sendMessage(environmentId, threadId, text) })
+
+    override suspend fun queueMessageFenced(environmentId: String, threadId: String, text: String, clientRequestId: String): ReceiptRecord =
+        mapReceipt(io { it.queueMessageFenced(environmentId, threadId, text, clientRequestId) })
 
     override suspend fun steerAgent(
         agentId: String,
@@ -759,14 +767,6 @@ class UniFfiBridgeAdapter private constructor(
 
     override suspend fun resumeMission(missionId: String): ReceiptRecord =
         receipt("resumeMission") { it.resumeTree(missionId) }
-
-    override suspend fun queueMessageFenced(threadId: String, text: String, expectedRevision: Long, ownerEpoch: Long): ReceiptRecord {
-        require(expectedRevision >= 0L) { "expectedRevision must be non-negative" }
-        require(ownerEpoch >= 0L) { "ownerEpoch must be non-negative" }
-        val mapped = mapReceipt(io { it.queueMessageFenced(threadId, text, expectedRevision.toULong(), ownerEpoch.toULong()) })
-        refreshCached()
-        return mapped
-    }
 
     override suspend fun revokeDevice(deviceId: String): ReceiptRecord = receipt("revokeDevice") { it.revokeDevice(deviceId) }
 
@@ -889,7 +889,8 @@ class UniFfiBridgeAdapter private constructor(
             updateStatus = snapshot.updateStatus?.let(::mapUpdateStatus),
             missionRoiSummaries = snapshot.missionRoiSummaries.associate { it.missionId to mapMissionRoi(it) },
             delegationEfficiency = mapDelegationEfficiency(snapshot.delegationEfficiency),
-            staleCollections = snapshot.staleCollections.toSet()
+            staleCollections = snapshot.staleCollections.toSet(),
+            outboxError = snapshot.outboxError
         )
     }
 
@@ -911,6 +912,7 @@ class UniFfiBridgeAdapter private constructor(
             fallbackPolicies = emptyList(),
             environments = emptyList(),
             outbox = emptyList(),
+            outboxError = null,
             accountSources = emptyList(),
             modelApprovalPolicies = emptyList(),
             designGates = emptyList(),
@@ -954,6 +956,8 @@ class UniFfiBridgeAdapter private constructor(
             staleCollections = emptyList(),
             truncated = false
         )
+
+        fun newRequestId(): String = dev.akort.ffi.newRequestId()
 
         fun parseDeepLink(url: String): MobileDeepLinkTarget = dev.akort.ffi.parseDeepLink(url)
 
@@ -1084,7 +1088,6 @@ private fun mapMission(mission: MobileMission, snapshot: MobileSnapshot): Missio
         activeAgentCount = active.toSafeInt(),
         updatedLabel = mission.staleSinceMs?.let { "stale ${formatAge(it)}" } ?: "live",
         rootThreadId = root?.threadId ?: mission.rootId,
-        ownerEpoch = mission.ownerEpoch.toSafeLong(),
         rootAgentId = mission.rootId,
         pausePhase = mission.pausePhase
     )
@@ -1741,7 +1744,8 @@ private fun mapOutboxEntry(entry: MobileOutboxEntry): PendingOutboxItem = Pendin
     createdAtLabel = "Queued ${formatClock(entry.createdAtMs)}",
     environmentId = entry.environmentId,
     deviceId = entry.deviceId,
-    refusedCode = entry.refusedCode
+    refusedCode = entry.refusedCode,
+    sendError = entry.sendError
 )
 
 private fun mapRouteMode(mode: MobileRouteMode): RouteMode = when (mode) {

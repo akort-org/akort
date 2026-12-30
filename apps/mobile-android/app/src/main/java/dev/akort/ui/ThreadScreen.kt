@@ -66,6 +66,7 @@ import dev.akort.ui.chat.DesignPreviewCard
 import dev.akort.ui.chat.HandoffNoticeCard
 import dev.akort.ui.chat.InertAttachmentList
 import dev.akort.ui.chat.TranscriptRichBody
+import dev.akort.ui.inbox.OutboxSendErrorNotice
 import dev.akort.ui.inbox.RefusedOutboxNotice
 import kotlinx.coroutines.launch
 
@@ -693,6 +694,7 @@ private fun OutboxCard(
                     color = AkortColors.StateQueued
                 )
             }
+            item.sendError?.let { OutboxSendErrorNotice(it) }
             if (editing) {
                 OutlinedTextField(
                     value = editingBody,

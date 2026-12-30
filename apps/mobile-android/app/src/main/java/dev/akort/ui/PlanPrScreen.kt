@@ -58,6 +58,7 @@ import dev.akort.theme.AkortColors
 import dev.akort.theme.AkortDimens
 import dev.akort.ui.inbox.InboxErrorBanner
 import dev.akort.ui.inbox.InboxOfflineBanner
+import dev.akort.ui.inbox.OutboxSendErrorNotice
 import dev.akort.ui.inbox.RefusedOutboxNotice
 import dev.akort.ui.inbox.RetiredIntentsDiscardControl
 import dev.akort.ui.inbox.designGateStateLabel
@@ -787,6 +788,7 @@ fun PlanPrScreen(
                                             )
                                         }
                                         item.refusedCode?.let { RefusedOutboxNotice(it) }
+                                        item.sendError?.let { OutboxSendErrorNotice(it) }
                                         Text(
                                             text = stringResource(
                                                 R.string.inbox_outbox_item_host,

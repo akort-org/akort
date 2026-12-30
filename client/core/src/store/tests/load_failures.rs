@@ -10,7 +10,7 @@ use super::scripted::ScriptedClient;
 use crate::outbox::DeviceScope;
 use crate::store::{AkortStore, StoreSnapshot};
 use crate::sync::{Collection, InterestPhase, InterestSpec};
-use crate::{ClientError, v1};
+use crate::{ClientError, PairingFailure, v1};
 
 const WAVES: &str = "waves";
 /// Paused time jumps over this, so a retry that should not happen would have happened by then.
@@ -27,6 +27,16 @@ struct Host {
 impl Host {
     fn loads(&self) -> usize {
         self.loads.lock().len()
+    }
+
+    async fn until_loads(&self, count: usize) {
+        let reached = async {
+            while self.loads() < count {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        let in_time = tokio::time::timeout(LONG, reached).await;
+        assert!(in_time.is_ok(), "{} of {count} loads", self.loads());
     }
 }
 
@@ -107,6 +117,34 @@ async fn a_permanent_failure_is_shown_and_loads_once_per_session() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn an_invalid_load_is_permanent_too() {
+    let (store, host) = open(ClientError::InvalidArgument("bad filter".into()), 1);
+    until(&store, has_failed).await;
+    tokio::time::sleep(LONG).await;
+    assert_eq!(host.loads(), 1);
+}
+
+#[test]
+fn only_errors_a_repeat_cannot_change_are_permanent() {
+    let text = String::new;
+    for (error, is_permanent) in [
+        (ClientError::Transport(text()), false),
+        (ClientError::Closed, false),
+        (ClientError::Unauthorized(text()), false),
+        (ClientError::IncompatibleProtocol(text()), true),
+        (ClientError::InvalidArgument(text()), true),
+        (ClientError::InvalidPageCut(text()), false),
+        (ClientError::NotFound(text()), false),
+        (ClientError::Conflict(text()), false),
+        (ClientError::DeviceStorage(text()), false),
+        (ClientError::SpkiPinMismatch, true),
+        (ClientError::Pairing(PairingFailure::Expired), true),
+    ] {
+        assert_eq!(error.is_permanent(), is_permanent, "{error:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn opening_a_failed_interest_again_retries_it() {
     let error = ClientError::IncompatibleProtocol("waves are not served".into());
     let (store, host) = open(error, 1);
@@ -130,9 +168,7 @@ async fn a_passing_failure_is_retried_later_each_time_until_it_loads() {
 #[tokio::test(start_paused = true)]
 async fn a_waiting_retry_neither_restarts_a_newer_load_nor_keeps_the_store() {
     let (store, host) = open(ClientError::Transport("busy".into()), 3);
-    while host.loads() < 3 {
-        tokio::time::sleep(Duration::from_millis(1)).await;
-    }
+    host.until_loads(3).await;
     store.open_interest(spec());
     until(&store, is_live).await;
     let generation = store.snapshot().interest(WAVES).unwrap().generation;
@@ -142,9 +178,7 @@ async fn a_waiting_retry_neither_restarts_a_newer_load_nor_keeps_the_store() {
     assert_eq!(now, generation);
 
     let (store, host) = open(ClientError::Transport("busy".into()), usize::MAX);
-    while host.loads() < 5 {
-        tokio::time::sleep(Duration::from_millis(1)).await;
-    }
+    host.until_loads(5).await;
     tokio::task::yield_now().await;
     let weak = Arc::downgrade(&store.inner);
     drop(store);

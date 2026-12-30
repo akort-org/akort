@@ -1,18 +1,13 @@
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
-use akort_client::{
-    AkortStore, Command, DeviceScope, list_transcript_bounded_request, v1,
-    validate_transcript_attachments,
-};
+use akort_client::{Command, list_transcript_bounded_request, v1, validate_transcript_attachments};
 
-use crate::outbox::{MobileDeviceStorage, OutboxClaim};
 use crate::records::{
     MobileAccountDrainPolicy, MobileAccountLifecycleStatus, MobileError, MobileFallbackPolicy,
-    MobileMission, MobileNeedsYouRequest, MobileReceipt, MobileReceiptPhase,
-    MobileRecoveryLeadsPage, MobileRequestAnswer, MobileResumeAllResult, MobileSteerMethod,
-    project_mission, project_owner_request, project_receipt, project_recovery_lead,
-    project_resume_all, ref_id, ref_rev, ts_ms,
+    MobileMission, MobileNeedsYouRequest, MobileReceipt, MobileRecoveryLeadsPage,
+    MobileRequestAnswer, MobileResumeAllResult, MobileSteerMethod, project_mission,
+    project_owner_request, project_receipt, project_recovery_lead, project_resume_all, ref_id,
+    ref_rev, ts_ms,
 };
 use crate::session::MobileSession;
 use crate::wave4::{MobileTranscriptPage, project_transcript_item};
@@ -305,129 +300,8 @@ fn project_marker(marker: &v1::Marker) -> MobileMarker {
     }
 }
 
-/// Shared outbox flush runner used by both explicit `flush_outbox` and automatic reconnect/resume flush.
-pub(crate) async fn flush_outbox_async(
-    store: AkortStore,
-    scope: DeviceScope,
-    storage: Arc<MobileDeviceStorage>,
-) -> Result<Vec<MobileReceipt>, MobileError> {
-    let mut out = Vec::new();
-    // Rows awaiting reconciliation stay claimed through restore, even one that fails partway, until their receipts settle them.
-    let mut reconciling = Vec::new();
-    for id in storage.queued_with_intents(&scope)? {
-        reconciling.extend(OutboxClaim::take(&storage, &scope, &id)?);
-    }
-    let restored = store.restore_outbox().await.map_err(MobileError::from);
-    let settled = store.snapshot();
-    for claim in reconciling {
-        let id = &claim.entry().client_request_id;
-        if storage.has_pending_intent(&scope, id) {
-            continue;
-        }
-        if let Some(receipt) = settled.receipts.get(id).map(project_receipt) {
-            claim.settle(&receipt)?;
-        }
-    }
-    let restored = restored?;
-    out.extend(restored.iter().map(project_receipt));
-
-    let ids: Vec<String> = storage
-        .list_offline_queue(&scope)?
-        .into_iter()
-        .map(|entry| entry.client_request_id)
-        .collect();
-    for id in ids {
-        // The claim pins the entry's latest body until the send settles; edit and cancel refuse it meanwhile.
-        let Some(claim) = OutboxClaim::take(&storage, &scope, &id)? else {
-            continue;
-        };
-        let entry = claim.entry().clone();
-        let lookup = store
-            .receipt(v1::ReceiptQuery {
-                environment_id: scope.environment_id.clone(),
-                device_id: scope.device_id.clone(),
-                client_request_id: entry.client_request_id.clone(),
-            })
-            .await
-            .map_err(MobileError::from)?;
-        if let Some(v1::receipt_lookup::Lookup::Receipt(existing)) = lookup.lookup {
-            let receipt = project_receipt(&existing);
-            claim.settle(&receipt)?;
-            out.push(receipt);
-            continue;
-        }
-
-        let receipt = store
-            .queue_message_fenced(
-                &entry.thread_id,
-                &entry.body,
-                Some(entry.client_request_id.clone()),
-                entry.expected_revision,
-                entry.owner_epoch,
-            )
-            .await
-            .map_err(MobileError::from)?;
-        let receipt = project_receipt(&receipt);
-        claim.settle(&receipt)?;
-        out.push(receipt);
-    }
-    Ok(out)
-}
-
 #[uniffi::export]
 impl MobileSession {
-    pub fn send_message(
-        &self,
-        thread_id: String,
-        text: String,
-    ) -> Result<MobileReceipt, MobileError> {
-        self.ensure_online("send_message")?;
-        let receipt = self
-            .runtime
-            .block_on(self.store.send_message(&thread_id, &text))
-            .map_err(MobileError::from)?;
-        Ok(project_receipt(&receipt))
-    }
-
-    /// Queues a message with explicit `expected_revision` and `owner_epoch` fences persisted in the outbox.
-    pub fn queue_message_fenced(
-        &self,
-        thread_id: String,
-        text: String,
-        expected_revision: u64,
-        owner_epoch: u64,
-    ) -> Result<MobileReceipt, MobileError> {
-        self.ensure_open()?;
-        if self.is_offline() {
-            let entry = self.storage.enqueue_offline_queue_fenced(
-                &self.scope,
-                &thread_id,
-                &text,
-                expected_revision,
-                owner_epoch,
-            )?;
-            self.notify_local_change();
-            return Ok(MobileReceipt {
-                client_request_id: entry.client_request_id,
-                phase: MobileReceiptPhase::PendingOffline,
-                revision: 0,
-                result_id: None,
-                issue_code: None,
-            });
-        }
-        let receipt = self
-            .runtime
-            .block_on(self.store.queue_message_fenced(
-                &thread_id,
-                &text,
-                None,
-                expected_revision,
-                owner_epoch,
-            ))
-            .map_err(MobileError::from)?;
-        Ok(project_receipt(&receipt))
-    }
-
     pub fn revoke_device(&self, device_id: String) -> Result<MobileReceipt, MobileError> {
         self.ensure_online("revoke_device")?;
         if device_id.trim().is_empty() || device_id.chars().any(char::is_control) {
@@ -945,17 +819,6 @@ impl MobileSession {
             .block_on(self.store.set_fallback_policy(wire_policy, wire_entries))
             .map_err(MobileError::from)?;
         Ok(project_receipt(&receipt))
-    }
-
-    pub fn flush_outbox(&self) -> Result<Vec<MobileReceipt>, MobileError> {
-        self.ensure_online("flush_outbox")?;
-        let receipts = self.runtime.block_on(flush_outbox_async(
-            self.store.clone(),
-            self.scope.clone(),
-            self.storage.clone(),
-        ))?;
-        self.notify_local_change();
-        Ok(receipts)
     }
 }
 

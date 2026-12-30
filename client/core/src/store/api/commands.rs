@@ -20,7 +20,18 @@ impl AkortStore {
         Inner::submit(self.inner.clone(), command, PendingPreview::None)
     }
 
-    /// Reconciles every intent whose outcome is unknown via `GetReceipt` on the same environment and device.
+    /// Follows one recorded request to its receipt; it is sent again only if the host never got it and that is safe.
+    pub fn reconcile_request(&self, id: &str) -> Rpc<v1::Receipt> {
+        Inner::reconcile(self.inner.clone(), id.to_owned())
+    }
+
+    /// The host's receipt of this device's request; `None` only when the host says that it has none.
+    pub fn find_receipt(&self, id: &str) -> Rpc<Option<v1::Receipt>> {
+        let (inner, id) = (self.inner.clone(), id.to_owned());
+        Box::pin(async move { inner.find_receipt(&id).await })
+    }
+
+    /// Reconciles every intent whose outcome is unknown; one that stays unknown does not hold up the others, and the first error is returned.
     pub fn reconcile_pending(&self) -> Rpc<Vec<v1::Receipt>> {
         let inner = self.inner.clone();
         Box::pin(async move {
@@ -35,10 +46,17 @@ impl AkortStore {
                     .collect()
             };
             let mut out = Vec::new();
+            let mut first_error = None;
             for id in ids {
-                out.push(Inner::reconcile(inner.clone(), id).await?);
+                match Inner::reconcile(inner.clone(), id.clone()).await {
+                    Ok(receipt) => out.push(receipt),
+                    Err(error) => {
+                        tracing::warn!(%error, client_request_id = %id, "a command stays unresolved");
+                        first_error.get_or_insert(error);
+                    }
+                }
             }
-            Ok(out)
+            first_error.map_or(Ok(out), Err)
         })
     }
 

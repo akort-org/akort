@@ -137,7 +137,6 @@ data class MissionRow(
     val activeAgentCount: Int,
     val updatedLabel: String,
     val rootThreadId: String,
-    val ownerEpoch: Long,
     val rootAgentId: String = "",
     val pausePhase: String = ""
 ) {
@@ -317,7 +316,8 @@ data class PendingOutboxItem(
     val createdAtLabel: String,
     val environmentId: String = "env-studio",
     val deviceId: String = "android-local",
-    val refusedCode: String? = null
+    val refusedCode: String? = null,
+    val sendError: String? = null
 )
 
 data class TreeNodeRow(
@@ -1021,9 +1021,13 @@ interface AkortMobileClient {
     val mode: BackendMode
     fun close() {}
     suspend fun refreshSnapshot() {}
-    suspend fun sendMessage(threadId: String, text: String): ReceiptRecord =
+    /** The host of the current session; empty when there is none. */
+    fun sessionEnvironmentId(): String
+    fun newRequestId(): String
+    suspend fun sendMessage(environmentId: String, threadId: String, text: String): ReceiptRecord =
         throw UnsupportedOperationException("sendMessage is not implemented by ${mode::class.simpleName}")
-    suspend fun queueMessageFenced(threadId: String, text: String, expectedRevision: Long, ownerEpoch: Long): ReceiptRecord
+    /** After any receipt the outbox or the host has the message; an exception means that neither does. */
+    suspend fun queueMessageFenced(environmentId: String, threadId: String, text: String, clientRequestId: String): ReceiptRecord
     suspend fun steerAgent(
         agentId: String,
         turnId: String = "",
@@ -1211,9 +1215,8 @@ class ShadowAkortMobileClient(override val mode: BackendMode = BackendMode.Shado
         isOffline = offline
     }
 
-    fun queueLocally(threadId: String, text: String): ReceiptRecord {
+    private fun queueLocally(threadId: String, text: String, clientRequestId: String): ReceiptRecord {
         val trimmed = text.trim()
-        val clientRequestId = UUID.randomUUID().toString()
         if (trimmed.isEmpty()) return ReceiptRecord(clientRequestId, ReceiptPhase.Rejected, receiptRevision, issueCode = "EMPTY_MESSAGE")
         receiptRevision += 1L
         if (isOffline) {
@@ -1259,7 +1262,11 @@ class ShadowAkortMobileClient(override val mode: BackendMode = BackendMode.Shado
         return ReceiptRecord(clientRequestId, ReceiptPhase.Completed, receiptRevision, resultId = requestId)
     }
 
-    override suspend fun sendMessage(threadId: String, text: String): ReceiptRecord {
+    override fun sessionEnvironmentId(): String = currentEnvironmentId
+
+    override fun newRequestId(): String = UUID.randomUUID().toString()
+
+    override suspend fun sendMessage(environmentId: String, threadId: String, text: String): ReceiptRecord {
         val trimmed = text.trim()
         val clientRequestId = UUID.randomUUID().toString()
         if (isOffline) return ReceiptRecord(clientRequestId, ReceiptPhase.Rejected, receiptRevision, issueCode = "OFFLINE_ACTION_FORBIDDEN")
@@ -1281,10 +1288,13 @@ class ShadowAkortMobileClient(override val mode: BackendMode = BackendMode.Shado
         return ReceiptRecord(clientRequestId, ReceiptPhase.Completed, receiptRevision, resultId = clientRequestId)
     }
 
-    override suspend fun queueMessageFenced(threadId: String, text: String, expectedRevision: Long, ownerEpoch: Long): ReceiptRecord {
-        require(expectedRevision >= 0L) { "expectedRevision must be non-negative" }
-        require(ownerEpoch >= 0L) { "ownerEpoch must be non-negative" }
-        return queueLocally(threadId, text)
+    override suspend fun queueMessageFenced(environmentId: String, threadId: String, text: String, clientRequestId: String): ReceiptRecord {
+        val isKnown = fetchMissions().any { mission ->
+            mission.rootThreadId == threadId || fetchTreeNodes(mission.id).any { it.threadId == threadId }
+        }
+        check(isKnown) { "The mission of thread $threadId is not loaded, so the message was not queued. Refresh and try again." }
+        check(environmentId == currentEnvironmentId) { "The message was written for host $environmentId, but $currentEnvironmentId is connected" }
+        return queueLocally(threadId, text, clientRequestId)
     }
 
     override suspend fun steerAgent(
@@ -1838,7 +1848,6 @@ class ShadowAkortMobileClient(override val mode: BackendMode = BackendMode.Shado
             6,
             "14s",
             "thread-atlas-root",
-            ownerEpoch = 1L,
             rootAgentId = "node-root",
             pausePhase = if ("mission-atlas" in pausedMissionIds) "Paused" else "Live"
         ),
@@ -1852,7 +1861,6 @@ class ShadowAkortMobileClient(override val mode: BackendMode = BackendMode.Shado
             3,
             "2m",
             "thread-beacon-root",
-            ownerEpoch = 1L,
             rootAgentId = "node-root",
             pausePhase = if ("mission-beacon" in pausedMissionIds) "Paused" else "Live"
         ),
@@ -1866,7 +1874,6 @@ class ShadowAkortMobileClient(override val mode: BackendMode = BackendMode.Shado
             2,
             "9m",
             "thread-cedar-root",
-            ownerEpoch = 1L,
             rootAgentId = "node-root",
             pausePhase = if ("mission-cedar" in pausedMissionIds) "Paused" else "Live"
         )
@@ -2847,6 +2854,14 @@ data class AkortUiState(
         }
 }
 
+/** One message from the tap until it settles, with the host and the request id it had at the tap. */
+data class DraftClaim(
+    val requestId: String,
+    val environmentId: String,
+    val threadId: String,
+    val text: String
+)
+
 class AkortMobileViewModel(
     private val client: AkortMobileClient,
     private val lastHostPreference: LastHostPreference? = null
@@ -2873,6 +2888,11 @@ class AkortMobileViewModel(
     private var openedMissionTreeId: String? = null
     private val threadTranscriptGenerations = ConcurrentHashMap<String, Long>()
     private val nextThreadTranscriptGen = AtomicLong(0L)
+    private val draftLock = Any()
+    /** The host the composer and its drafts belong to; it changes with the screen, not with the session. */
+    private var draftsEnvironmentId: String = client.sessionEnvironmentId()
+    private val draftsOfOtherHosts = mutableMapOf<String, Map<String, String>>()
+    private val draftsInFlight = mutableSetOf<DraftClaim>()
     @Volatile
     private var pendingPushRegistration: Pair<String, PushPrivacy>? = null
 
@@ -2980,7 +3000,8 @@ class AkortMobileViewModel(
                     isEnvironmentDisconnected = record.isOffline,
                     treeNodes = resolvedTree,
                     messagesByThread = state.messagesByThread + messages,
-                    pendingOutbox = outbox
+                    pendingOutbox = outbox,
+                    lastBridgeError = record.outboxError ?: state.lastBridgeError
                 )
             }
             record.recoveryBanner?.let { applyConfirmedRecoveryBatch(it) }
@@ -3022,6 +3043,7 @@ class AkortMobileViewModel(
                         val connected = client.connectHost(preferredEnvId)
                         if (connected) {
                             lastHostPreference?.setLastHostId(preferredEnvId)
+                            showDraftsOf(preferredEnvId)
                             subscribeToSnapshots()
                         } else {
                             _uiState.update {
@@ -3280,6 +3302,9 @@ class AkortMobileViewModel(
     }
 
     fun updateDraft(threadId: String, text: String) {
+        synchronized(draftLock) {
+            if (draftsEnvironmentId.isEmpty()) draftsEnvironmentId = client.sessionEnvironmentId()
+        }
         _uiState.update { state ->
             state.copy(draftsByThread = state.draftsByThread + (threadId to text))
         }
@@ -3290,39 +3315,107 @@ class AkortMobileViewModel(
         _uiState.update { it.copy(isEnvironmentDisconnected = disconnected) }
     }
 
-    fun sendMessage(threadId: String, text: String) {
-        val trimmed = text.trim()
-        if (trimmed.isEmpty()) return
-        if (_uiState.value.isEnvironmentDisconnected) {
-            _uiState.update { it.copy(lastBridgeError = "Sending live messages requires an active host connection") }
-            return
+    /** Swaps the drafts of the host on screen for those of `envId`. */
+    private fun showDraftsOf(envId: String) {
+        synchronized(draftLock) {
+            if (envId == draftsEnvironmentId) return
+            draftsOfOtherHosts[draftsEnvironmentId] = _uiState.value.draftsByThread
+            val drafts = draftsOfOtherHosts.remove(envId).orEmpty()
+            draftsEnvironmentId = envId
+            _uiState.update { it.copy(draftsByThread = drafts) }
         }
-        viewModelScope.launch { sendMessageAsync(threadId, trimmed) }
     }
 
-    suspend fun sendMessageAsync(threadId: String, text: String) {
+    /** Takes the text out of the composer at the tap, before anything can suspend; null when a tap already took it. */
+    private fun claimDraft(threadId: String, text: String): DraftClaim? = synchronized(draftLock) {
         val trimmed = text.trim()
-        if (trimmed.isEmpty()) return
-        if (_uiState.value.isEnvironmentDisconnected) {
-            _uiState.update { it.copy(lastBridgeError = "Sending live messages requires an active host connection") }
+        if (trimmed.isEmpty()) return@synchronized null
+        if (draftsEnvironmentId.isEmpty()) draftsEnvironmentId = client.sessionEnvironmentId()
+        val wasInComposer = _uiState.value.draftsByThread[threadId]?.trim() == trimmed
+        val isInFlight = draftsInFlight.any {
+            it.environmentId == draftsEnvironmentId && it.threadId == threadId && it.text == trimmed
+        }
+        if (isInFlight && !wasInComposer) return@synchronized null
+        val claim = DraftClaim(client.newRequestId(), draftsEnvironmentId, threadId, trimmed)
+        if (wasInComposer) _uiState.update { it.copy(draftsByThread = it.draftsByThread + (threadId to "")) }
+        draftsInFlight += claim
+        claim
+    }
+
+    private fun endClaim(claim: DraftClaim) {
+        synchronized(draftLock) { draftsInFlight.remove(claim) }
+    }
+
+    /** Gives the text to the composer of the host it was written for, before anything written since. */
+    private fun restoreDraft(claim: DraftClaim) {
+        fun restored(drafts: Map<String, String>): Map<String, String> {
+            val current = drafts[claim.threadId].orEmpty()
+            val text = if (current.isBlank()) claim.text else "${claim.text}\n$current"
+            return drafts + (claim.threadId to text)
+        }
+        synchronized(draftLock) {
+            if (claim.environmentId != draftsEnvironmentId) {
+                draftsOfOtherHosts[claim.environmentId] = restored(draftsOfOtherHosts[claim.environmentId].orEmpty())
+                return
+            }
+            _uiState.update { it.copy(draftsByThread = restored(it.draftsByThread)) }
+        }
+    }
+
+    /** Delivers a claimed draft; only a failed `deliver` gives the text back, because after it the message has left the composer. */
+    private suspend fun submitDraft(claim: DraftClaim, action: String, deliver: suspend () -> ReceiptRecord) {
+        val receipt = try {
+            deliver()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Throwable) {
+            restoreDraft(claim)
+            reportBridgeError(error)
             return
+        } finally {
+            endClaim(claim)
         }
         try {
-            val receipt = client.sendMessage(threadId, trimmed)
-            if (!receipt.isConfirmed) throw BridgeReceiptException("sendMessage", receipt)
-            val messages = client.fetchThreadMessages(threadId)
+            client.refreshSnapshot()
+            val outbox = client.fetchPendingOutbox()
+            val messages = client.fetchThreadMessages(claim.threadId)
+            val isOnScreen = synchronized(draftLock) { claim.environmentId == draftsEnvironmentId }
             _uiState.update { state ->
                 state.copy(
-                    messagesByThread = state.messagesByThread + (threadId to messages),
-                    draftsByThread = clearedDraft(state.draftsByThread, threadId, trimmed),
+                    pendingOutbox = outbox,
+                    messagesByThread = if (isOnScreen) state.messagesByThread + (claim.threadId to messages) else state.messagesByThread,
                     lastBridgeError = null
                 )
             }
+            if (!receipt.isConfirmed) throw BridgeReceiptException(action, receipt)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Throwable) {
             reportBridgeError(error)
         }
+    }
+
+    private fun rejectOfflineSend(): Boolean {
+        if (!_uiState.value.isEnvironmentDisconnected) return false
+        _uiState.update { it.copy(lastBridgeError = "Sending live messages requires an active host connection") }
+        return true
+    }
+
+    fun sendMessage(threadId: String, text: String) {
+        if (text.isBlank() || rejectOfflineSend()) return
+        val claim = claimDraft(threadId, text) ?: return
+        viewModelScope.launch { sendDraft(claim) }
+    }
+
+    suspend fun sendMessageAsync(threadId: String, text: String) {
+        if (text.isBlank() || rejectOfflineSend()) return
+        claimDraft(threadId, text)?.let { sendDraft(it) }
+    }
+
+    private suspend fun sendDraft(claim: DraftClaim) = submitDraft(claim, "sendMessage") {
+        val receipt = client.sendMessage(claim.environmentId, claim.threadId, claim.text)
+        if (!receipt.isConfirmed) throw BridgeReceiptException("sendMessage", receipt)
+        receipt
     }
 
     fun steerAgent(
@@ -3456,41 +3549,16 @@ class AkortMobileViewModel(
     }
 
     fun queueMessage(threadId: String, text: String) {
-        val trimmed = text.trim()
-        if (trimmed.isEmpty()) return
-        viewModelScope.launch { queueMessageAsync(threadId, trimmed) }
-    }
-
-    /** The owner epoch of the thread's mission; throws when the mission is unknown, so nothing is queued without a fence. */
-    private suspend fun missionOwnerEpoch(threadId: String): Long {
-        val missions = client.fetchMissions()
-        val mission = missions.firstOrNull { it.rootThreadId == threadId }
-            ?: missions.firstOrNull { row -> client.fetchTreeNodes(row.id).any { it.threadId == threadId } }
-        return mission?.ownerEpoch?.takeIf { it > 0L }
-            ?: throw IllegalStateException("The mission of thread $threadId is not loaded, so the message was not queued. Refresh and try again.")
+        val claim = claimDraft(threadId, text) ?: return
+        viewModelScope.launch { queueDraft(claim) }
     }
 
     suspend fun queueMessageAsync(threadId: String, text: String) {
-        val trimmed = text.trim()
-        if (trimmed.isEmpty()) return
-        try {
-            val receipt = client.queueMessageFenced(threadId, trimmed, expectedRevision = 0L, ownerEpoch = missionOwnerEpoch(threadId))
-            if (!receipt.isConfirmed) throw BridgeReceiptException("queueMessageFenced", receipt)
-            val outbox = client.fetchPendingOutbox()
-            val messages = client.fetchThreadMessages(threadId)
-            _uiState.update { state ->
-                state.copy(
-                    pendingOutbox = outbox,
-                    messagesByThread = state.messagesByThread + (threadId to messages),
-                    draftsByThread = clearedDraft(state.draftsByThread, threadId, trimmed),
-                    lastBridgeError = null
-                )
-            }
-        } catch (cancelled: kotlinx.coroutines.CancellationException) {
-            throw cancelled
-        } catch (error: Throwable) {
-            reportBridgeError(error)
-        }
+        claimDraft(threadId, text)?.let { queueDraft(it) }
+    }
+
+    private suspend fun queueDraft(claim: DraftClaim) = submitDraft(claim, "queueMessageFenced") {
+        client.queueMessageFenced(claim.environmentId, claim.threadId, claim.text, claim.requestId)
     }
 
     private fun clearedDraft(drafts: Map<String, String>, threadId: String, submitted: String): Map<String, String> {
@@ -3593,6 +3661,7 @@ class AkortMobileViewModel(
         launchAction {
             if (!client.connectHost(envId)) throw IllegalStateException("Could not connect to host $envId")
             lastHostPreference?.setLastHostId(envId)
+            showDraftsOf(envId)
             missionTreeGeneration.incrementAndGet()
             desiredMissionTreeId = null
             missionTreeMutex.withLock { openedMissionTreeId = null }
@@ -4456,7 +4525,8 @@ data class FfiSnapshotRecord(
     val updateStatus: UpdateStatusRecord?,
     val missionRoiSummaries: Map<String, MissionRoiSummaryRecord>,
     val delegationEfficiency: DelegationEfficiencyRecord?,
-    val staleCollections: Set<String>
+    val staleCollections: Set<String>,
+    val outboxError: String?
 )
 
 interface FfiSessionBridge {
@@ -4468,7 +4538,9 @@ interface FfiSessionBridge {
 
     suspend fun snapshot(): FfiSnapshotRecord
     suspend fun refreshSnapshot()
-    suspend fun queueMessageFenced(threadId: String, text: String, expectedRevision: Long, ownerEpoch: Long): ReceiptRecord
+    fun sessionEnvironmentId(): String
+    fun newRequestId(): String
+    suspend fun queueMessageFenced(environmentId: String, threadId: String, text: String, clientRequestId: String): ReceiptRecord
     suspend fun answerRequest(requestId: String, answer: String, optionKey: String? = null): ReceiptRecord
     suspend fun fetchPendingOutbox(): List<PendingOutboxItem>
     suspend fun fetchDesignGates(): List<DesignGateRecord>
@@ -4549,7 +4621,7 @@ interface FfiSessionBridge {
     suspend fun editOutboxEntry(clientRequestId: String, newBody: String): PendingOutboxItem? = null
     suspend fun flushOutbox(): List<PendingOutboxItem> = emptyList()
 
-    suspend fun sendMessage(threadId: String, text: String): ReceiptRecord =
+    suspend fun sendMessage(environmentId: String, threadId: String, text: String): ReceiptRecord =
         throw UnsupportedOperationException("sendMessage is not implemented")
     suspend fun steerAgent(
         agentId: String,
@@ -4628,9 +4700,12 @@ class FfiAkortMobileClient(
 
     override fun close() = bridge.close()
     override suspend fun refreshSnapshot() = bridge.refreshSnapshot()
-    override suspend fun sendMessage(threadId: String, text: String): ReceiptRecord = bridge.sendMessage(threadId, text)
-    override suspend fun queueMessageFenced(threadId: String, text: String, expectedRevision: Long, ownerEpoch: Long): ReceiptRecord =
-        bridge.queueMessageFenced(threadId, text, expectedRevision, ownerEpoch)
+    override fun sessionEnvironmentId(): String = bridge.sessionEnvironmentId()
+    override fun newRequestId(): String = bridge.newRequestId()
+    override suspend fun sendMessage(environmentId: String, threadId: String, text: String): ReceiptRecord =
+        bridge.sendMessage(environmentId, threadId, text)
+    override suspend fun queueMessageFenced(environmentId: String, threadId: String, text: String, clientRequestId: String): ReceiptRecord =
+        bridge.queueMessageFenced(environmentId, threadId, text, clientRequestId)
     override suspend fun steerAgent(
         agentId: String,
         turnId: String,
@@ -4899,9 +4974,12 @@ class LazyUniFfiBridgeAdapter(
 
     override suspend fun snapshot(): FfiSnapshotRecord = ensureAdapter().snapshot()
     override suspend fun refreshSnapshot() = ensureAdapter().refreshSnapshot()
-    override suspend fun sendMessage(threadId: String, text: String): ReceiptRecord = ensureAdapter().sendMessage(threadId, text)
-    override suspend fun queueMessageFenced(threadId: String, text: String, expectedRevision: Long, ownerEpoch: Long): ReceiptRecord =
-        ensureAdapter().queueMessageFenced(threadId, text, expectedRevision, ownerEpoch)
+    override fun sessionEnvironmentId(): String = delegate?.sessionEnvironmentId().orEmpty()
+    override fun newRequestId(): String = UniFfiBridgeAdapter.newRequestId()
+    override suspend fun sendMessage(environmentId: String, threadId: String, text: String): ReceiptRecord =
+        ensureAdapter().sendMessage(environmentId, threadId, text)
+    override suspend fun queueMessageFenced(environmentId: String, threadId: String, text: String, clientRequestId: String): ReceiptRecord =
+        ensureAdapter().queueMessageFenced(environmentId, threadId, text, clientRequestId)
     override suspend fun steerAgent(agentId: String, turnId: String, method: SteerMethod, text: String?, promoteItemId: String?): ReceiptRecord =
         ensureAdapter().steerAgent(agentId, turnId, method, text, promoteItemId)
     override suspend fun stopAgent(agentId: String, turnId: String): ReceiptRecord = ensureAdapter().stopAgent(agentId, turnId)

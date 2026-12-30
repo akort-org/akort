@@ -192,8 +192,7 @@ public struct AkortApp: App {
                     overlay: nil,
                     activeAgentCount: 0,
                     updatedLabel: "",
-                    rootThreadId: threadId,
-                    ownerEpoch: 0
+                    rootThreadId: threadId
                 )
                 selectedTab = .missions
                 deepLinkedThread = DeepLinkThreadRoute(mission: routeMission, threadId: threadId)

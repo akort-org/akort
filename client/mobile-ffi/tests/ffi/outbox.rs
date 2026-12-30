@@ -13,7 +13,7 @@ use akort_client::{
 use akort_mobile_ffi::{
     MobileAccountDrainPolicy, MobileAccountLifecycleStatus, MobileApprovalDecision,
     MobileBackendMode, MobileConnectionState, MobileDeviceStorage, MobileError, MobileReceiptPhase,
-    MobileRequestAnswer, MobileSession, MobileSteerMethod,
+    MobileRequestAnswer, MobileSession, MobileSteerMethod, new_request_id,
 };
 use uuid::Uuid;
 
@@ -47,6 +47,17 @@ fn scope() -> DeviceScope {
     }
 }
 
+/// A thread belongs to a mission only once the agents of its tree are loaded.
+fn load_agents(session: &Arc<MobileSession>) {
+    session.open_mission_tree(MISSION_LIVE.to_owned(), AGENT_COORDINATOR.to_owned());
+    session
+        .wait_until(
+            |s| s.agents.iter().any(|agent| agent.id == AGENT_COORDINATOR),
+            TIMEOUT,
+        )
+        .unwrap();
+}
+
 #[test]
 fn offline_queue_persists_across_session_recreation_with_single_idempotent_delivery() {
     let dir = TempDir::new();
@@ -68,14 +79,15 @@ fn offline_queue_persists_across_session_recreation_with_single_idempotent_deliv
             TIMEOUT,
         )
         .unwrap();
+    load_agents(&session1);
 
     session1.set_offline(true);
     let pending_receipt = session1
         .queue_message_fenced(
+            ENV_LOCAL.to_owned(),
             THREAD_COORDINATOR.to_owned(),
             "Verify offline queue survives restart".to_owned(),
-            0,
-            1,
+            new_request_id(),
         )
         .unwrap();
     assert_eq!(pending_receipt.phase, MobileReceiptPhase::PendingOffline);
@@ -101,6 +113,7 @@ fn offline_queue_persists_across_session_recreation_with_single_idempotent_deliv
             TIMEOUT,
         )
         .unwrap();
+    load_agents(&session2);
 
     assert_eq!(
         session2.storage().offline_pending_count(session2.scope()),
@@ -136,10 +149,10 @@ fn offline_queue_persists_across_session_recreation_with_single_idempotent_deliv
         .unwrap();
     let online_receipt = session2
         .queue_message_fenced(
+            ENV_LOCAL.to_owned(),
             THREAD_COORDINATOR.to_owned(),
             "Lost reply check".to_owned(),
-            0,
-            1,
+            new_request_id(),
         )
         .unwrap();
     assert_eq!(online_receipt.phase, MobileReceiptPhase::Completed);
@@ -198,7 +211,11 @@ fn offline_approvals_steers_and_unsafe_mutations_are_explicitly_rejected() {
     ));
 
     let send_err = session
-        .send_message(THREAD_COORDINATOR.to_owned(), "send now".to_owned())
+        .send_message(
+            ENV_LOCAL.to_owned(),
+            THREAD_COORDINATOR.to_owned(),
+            "send now".to_owned(),
+        )
         .unwrap_err();
     assert!(matches!(
         send_err,
@@ -388,7 +405,11 @@ fn disconnected_grpc_connection_forbids_unsafe_mutations_without_explicit_offlin
     ));
 
     let send_err = session
-        .send_message(THREAD_COORDINATOR.to_owned(), "send now".to_owned())
+        .send_message(
+            ENV_LOCAL.to_owned(),
+            THREAD_COORDINATOR.to_owned(),
+            "send now".to_owned(),
+        )
         .unwrap_err();
     assert!(matches!(
         send_err,
@@ -428,16 +449,14 @@ fn disconnected_grpc_connection_forbids_unsafe_mutations_without_explicit_offlin
         MobileError::OfflineActionForbidden { .. }
     ));
 
-    let receipt = session
-        .queue_message_fenced(
-            THREAD_COORDINATOR.to_owned(),
-            "Queued while gRPC disconnected".to_owned(),
-            0,
-            1,
-        )
-        .unwrap();
-    assert_eq!(receipt.phase, MobileReceiptPhase::PendingOffline);
-    assert_eq!(session.storage().offline_pending_count(session.scope()), 1);
+    let refused = session.queue_message_fenced(
+        ENV_LOCAL.to_owned(),
+        THREAD_COORDINATOR.to_owned(),
+        "Written before the mission was ever loaded".to_owned(),
+        new_request_id(),
+    );
+    assert!(matches!(refused, Err(MobileError::NotFound { .. })));
+    assert_eq!(session.storage().offline_pending_count(session.scope()), 0);
 
     session.close();
 }

@@ -36,7 +36,7 @@ impl ShownCommand {
     }
 
     /// Makes `command` available to resends: `State::commands` only ever holds recorded intents.
-    fn set_recorded(mut self, command: Command) {
+    pub(super) fn set_recorded(mut self, command: Command) {
         self.is_recorded = true;
         let id = &self.row.client_request_id;
         let mut state = self.inner.state.lock();

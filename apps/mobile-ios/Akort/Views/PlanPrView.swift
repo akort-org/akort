@@ -851,6 +851,9 @@ public struct PlanPrView: View {
                         if let code = item.refusedCode {
                             RefusedOutboxNotice(code: code)
                         }
+                        if let error = item.sendError {
+                            OutboxSendErrorNotice(error: error)
+                        }
                         HStack(spacing: 8) {
                             if item.refusedCode == nil {
                                 Button {
@@ -909,9 +912,8 @@ public struct PlanPrView: View {
                                 .foregroundStyle(AkortColor.ink)
                             HStack(spacing: 8) {
                                 Button {
-                                    Task {
-                                        await store.queueMessageAsync(threadId: draft.threadId, text: draft.body)
-                                    }
+                                    guard let claim = store.claimDraft(threadId: draft.threadId, text: draft.body) else { return }
+                                    Task { await store.queueDraft(claim) }
                                 } label: {
                                     Text(LocalizedStringKey(store.isEnvironmentDisconnected ? "composer.queue_offline" : "composer.queue"))
                                         .font(AkortTypography.badge)
@@ -1175,17 +1177,14 @@ private struct NewMissionWorkflowSheet: View {
                         .accessibilityIdentifier("plan_pr.new_mission.prompt")
 
                     Button {
-                        guard let mission = targetMission, !trimmedPrompt.isEmpty else { return }
+                        guard !isSubmitting, let mission = targetMission,
+                              let claim = store.claimDraft(threadId: mission.rootThreadId, text: trimmedPrompt) else { return }
+                        isSubmitting = true
                         Task {
-                            isSubmitting = true
                             await store.selectMission(mission.id)
-                            if store.isEnvironmentDisconnected {
-                                await store.queueMessageAsync(threadId: mission.rootThreadId, text: trimmedPrompt)
-                            } else {
-                                _ = await store.sendMessage(threadId: mission.rootThreadId, text: trimmedPrompt)
-                            }
+                            let isTaken = await store.sendDraft(claim)
                             isSubmitting = false
-                            if store.lastBridgeError == nil {
+                            if isTaken {
                                 objectivePrompt = ""
                                 onDismiss()
                             }

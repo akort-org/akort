@@ -10,7 +10,7 @@ use akort_mobile_ffi::*;
 use parking_lot::Mutex;
 use tokio_stream::wrappers::ReceiverStream;
 
-const TIMEOUT: Duration = Duration::from_secs(5);
+pub(super) const TIMEOUT: Duration = Duration::from_secs(5);
 const ROLE: &str = "builder";
 const SCARCE_MODEL: &str = "gpt-6.3-astra";
 const APPROVAL_ACCOUNT: &str = "acct-claude-1";
@@ -85,7 +85,7 @@ fn is_completed(receipt: &MobileReceipt) -> bool {
 
 /// Scripted responses for the RPCs the Shadow peer does not serve; everything else reaches Shadow.
 #[derive(Default)]
-struct FakeState {
+pub(super) struct FakeState {
     tab_bindings: Mutex<Vec<v1::BrowserTabBinding>>,
     lane: Mutex<Option<v1::LaneInspection>>,
     update_status: Mutex<Option<v1::UpdateStatus>>,
@@ -98,11 +98,11 @@ struct FakeState {
     policies: Mutex<Vec<v1::SetUpdatePolicyRequest>>,
     update_calls: Mutex<Vec<&'static str>>,
     routes: Mutex<Vec<v1::SetAgentRouteRequest>>,
-    staged: Mutex<Vec<Vec<u8>>>,
-    queued: Mutex<Vec<v1::SendRequest>>,
-    queue_mode: Mutex<QueueMode>,
-    delivered: Mutex<usize>,
-    fail_ids: Mutex<std::collections::BTreeSet<String>>,
+    pub(super) staged: Mutex<Vec<Vec<u8>>>,
+    pub(super) queued: Mutex<Vec<v1::SendRequest>>,
+    pub(super) queue_mode: Mutex<QueueMode>,
+    pub(super) delivered: Mutex<usize>,
+    pub(super) fail_ids: Mutex<std::collections::BTreeSet<String>>,
     artifact_open_error: Mutex<Option<ClientError>>,
     docs_index_resp: Mutex<Option<v1::DocsIndexResponse>>,
     docs_index_requests: Mutex<Vec<v1::DocsIndexRequest>>,
@@ -120,13 +120,17 @@ struct FakeState {
     sync_fail_next: Mutex<usize>,
     no_updater: Mutex<bool>,
     queue_accept_any_fence: Mutex<bool>,
+    /// The host answers a receipt lookup with neither a receipt nor its absence.
+    pub(super) empty_lookups: Mutex<bool>,
+    /// The next queued sends reach the host, but their replies are lost.
+    pub(super) lost_replies: Mutex<usize>,
     /// The mission's owner epoch after a change of owner; a queued send fenced on another one is refused.
     moved_owner_epoch: Mutex<Option<u64>>,
 }
 
 /// How the fake answers a queued `Send`: pass to Shadow, hold until released, or lose every send.
 #[derive(Default)]
-enum QueueMode {
+pub(super) enum QueueMode {
     #[default]
     Delegate,
     Gate {
@@ -182,7 +186,6 @@ impl AkortClient for FakeClient {
         list_artifacts(ListArtifactsRequest) -> ListArtifactsResponse;
         list_chunks(ListChunksRequest) -> ListChunksResponse;
         list_thread_read_grants(ListThreadReadGrantsRequest) -> ListThreadReadGrantsResponse;
-        get_receipt(ReceiptQuery) -> ReceiptLookup;
         preview_import(PreviewImportRequest) -> Receipt;
         stage_import(StageImportRequest) -> Receipt;
         commit_import(CommitImportRequest) -> Receipt;
@@ -448,6 +451,13 @@ impl AkortClient for FakeClient {
         self.inner.stage_batch(request)
     }
 
+    fn get_receipt(&self, query: v1::ReceiptQuery) -> Rpc<v1::ReceiptLookup> {
+        if *self.state.empty_lookups.lock() {
+            return ready_rpc(Ok(v1::ReceiptLookup::default()));
+        }
+        self.inner.get_receipt(query)
+    }
+
     fn send(&self, request: v1::SendRequest) -> Rpc<v1::Receipt> {
         if request.delivery_mode != Some(v1::SendDeliveryMode::Queue as i32) {
             return self.inner.send(request);
@@ -492,6 +502,11 @@ impl AkortClient for FakeClient {
             Box::pin(async move {
                 let receipt = call.await?;
                 *state.delivered.lock() += 1;
+                let mut lost = state.lost_replies.lock();
+                if *lost > 0 {
+                    *lost -= 1;
+                    return Err(ClientError::Transport("reply lost".into()));
+                }
                 Ok(receipt)
             })
         };
@@ -588,7 +603,9 @@ impl AkortClient for FakeClient {
 }
 
 /// A non-Shadow session (no `ShadowControls`) over a Shadow world with scripted Wave 4 RPCs.
-fn fake_session(state: Arc<FakeState>) -> (Arc<MobileSession>, akort_client::ShadowControls) {
+pub(super) fn fake_session(
+    state: Arc<FakeState>,
+) -> (Arc<MobileSession>, akort_client::ShadowControls) {
     let scope = test_scope();
     let (backend, controls) = ShadowBackend::atlas();
     let backend = backend.with_device_id(scope.device_id.clone());
@@ -1904,13 +1921,14 @@ fn update_status_projects_and_every_update_action_reaches_the_wire() {
 #[test]
 fn offline_outbox_entries_can_be_edited_and_cancelled() {
     let session = shadow_session();
+    load_agents(&session);
     session.set_offline(true);
     let queued = session
         .queue_message_fenced(
+            ENV_LOCAL.to_owned(),
             THREAD_COORDINATOR.to_owned(),
             "first draft".to_owned(),
-            0,
-            1,
+            new_request_id(),
         )
         .unwrap();
     assert_eq!(queued.phase, MobileReceiptPhase::PendingOffline);
@@ -2226,13 +2244,47 @@ fn route_execution_mode_round_trips_onto_the_wire() {
 }
 
 fn queue_offline(session: &Arc<MobileSession>, body: &str) -> String {
+    queue_offline_in(session, THREAD_COORDINATOR, body)
+}
+
+pub(super) fn queue_offline_in(
+    session: &Arc<MobileSession>,
+    thread_id: &str,
+    body: &str,
+) -> String {
+    load_agents(session);
     session.set_offline(true);
     let receipt = session
-        .queue_message_fenced(THREAD_COORDINATOR.to_owned(), body.to_owned(), 0, 1)
+        .queue_message_fenced(
+            ENV_LOCAL.to_owned(),
+            thread_id.to_owned(),
+            body.to_owned(),
+            new_request_id(),
+        )
         .unwrap();
     assert_eq!(receipt.phase, MobileReceiptPhase::PendingOffline);
     session.set_offline(false);
     receipt.client_request_id
+}
+
+/// A thread belongs to a mission only once the agents of its tree are loaded.
+pub(super) fn load_agents(session: &Arc<MobileSession>) {
+    session.open_mission_tree(MISSION_LIVE.to_owned(), AGENT_COORDINATOR.to_owned());
+    session
+        .wait_until(
+            |s| {
+                let loaded = |id: &str| s.agents.iter().any(|agent| agent.id == id);
+                loaded(AGENT_COORDINATOR) && loaded(AGENT_MAP_VIEW)
+            },
+            TIMEOUT,
+        )
+        .unwrap();
+}
+
+pub(super) fn send_error(session: &Arc<MobileSession>, id: &str) -> Option<String> {
+    let outbox = session.snapshot().outbox;
+    let draft = outbox.into_iter().find(|e| e.client_request_id == id);
+    draft.expect("the draft is in the outbox").send_error
 }
 
 fn is_conflict<T: std::fmt::Debug>(result: Result<T, MobileError>) -> bool {
@@ -2298,10 +2350,8 @@ fn outbox_edit_and_cancel_are_refused_while_an_uncertain_send_awaits_reconciliat
     let id = queue_offline(&session, "uncertain body");
     *state.queue_mode.lock() = QueueMode::Fail;
 
-    assert!(matches!(
-        session.flush_outbox(),
-        Err(MobileError::Transport { .. })
-    ));
+    assert!(session.flush_outbox().unwrap().is_empty());
+    assert!(send_error(&session, &id).unwrap().contains("reply lost"));
     let scope = session.scope().clone();
     assert!(session.storage().has_pending_intent(&scope, &id));
     assert!(session.store().snapshot().pending.contains_key(&id));
@@ -2702,7 +2752,8 @@ fn restore_settling_a_queued_send_never_leaves_an_editable_row() {
     let (session, _) = fake_session(state.clone());
     let id = queue_offline(&session, "settles on restore");
     *state.queue_mode.lock() = QueueMode::Fail;
-    assert!(session.flush_outbox().is_err());
+    assert!(session.flush_outbox().unwrap().is_empty());
+    assert!(send_error(&session, &id).unwrap().contains("reply lost"));
     let scope = session.scope().clone();
     assert!(session.storage().has_pending_intent(&scope, &id));
 
@@ -2849,9 +2900,8 @@ fn uncertain_queue_send(session: &Arc<MobileSession>, client_request_id: &str, b
 fn partially_settled_restore_retires_the_delivered_row_and_guards_the_rest() {
     let state = Arc::new(FakeState::default());
     let (session, _) = fake_session(state.clone());
-    let a = queue_offline(&session, "first body");
-    let b = queue_offline(&session, "second body");
-    let (settled, failing) = if a < b { (a, b) } else { (b, a) };
+    let settled = queue_offline(&session, "first body");
+    let failing = queue_offline(&session, "second body");
     *state.fail_ids.lock() = [settled.clone(), failing.clone()].into();
     for id in [&settled, &failing] {
         uncertain_queue_send(&session, id, "body");
@@ -2861,10 +2911,14 @@ fn partially_settled_restore_retires_the_delivered_row_and_guards_the_rest() {
     assert!(session.storage().has_pending_intent(&scope, &failing));
 
     *state.fail_ids.lock() = [failing.clone()].into();
-    assert!(matches!(
-        session.flush_outbox(),
-        Err(MobileError::Transport { .. })
-    ));
+    let receipts = session.flush_outbox().unwrap();
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(receipts[0].client_request_id, settled);
+    assert!(
+        send_error(&session, &failing)
+            .unwrap()
+            .contains("reply lost")
+    );
     assert_eq!(*state.delivered.lock(), 1);
     assert!(!session.storage().has_pending_intent(&scope, &settled));
     assert!(matches!(
@@ -3100,15 +3154,16 @@ fn suspend_resume_and_fenced_outbox_auto_flush() {
     assert!(session.is_suspended());
     assert!(session.is_offline());
 
-    let pending = session
-        .queue_message_fenced(
-            THREAD_COORDINATOR.to_owned(),
-            "queued while backgrounded".to_owned(),
+    session
+        .storage()
+        .enqueue_offline_queue_fenced(
+            session.scope(),
+            THREAD_COORDINATOR,
+            "queued while backgrounded",
             42,
             9,
         )
         .unwrap();
-    assert_eq!(pending.phase, MobileReceiptPhase::PendingOffline);
     assert_eq!(session.storage().offline_pending_count(session.scope()), 1);
 
     // Resuming re-establishes sync and automatically flushes the fenced outbox entry.
@@ -3179,7 +3234,8 @@ fn a_lost_send_refused_after_a_change_of_owner_stays_visible() {
     let (session, _) = fake_session(state.clone());
     let id = queue_offline(&session, "sent into the void");
     *state.queue_mode.lock() = QueueMode::Fail;
-    assert!(session.flush_outbox().is_err());
+    assert!(session.flush_outbox().unwrap().is_empty());
+    assert!(send_error(&session, &id).unwrap().contains("reply lost"));
     assert!(session.storage().has_pending_intent(session.scope(), &id));
 
     *state.queue_mode.lock() = QueueMode::Delegate;
@@ -3195,16 +3251,9 @@ fn a_lost_send_refused_after_a_change_of_owner_stays_visible() {
 fn a_draft_with_the_same_owner_is_delivered_although_the_agent_moved() {
     let state = Arc::new(FakeState::default());
     let (session, controls) = fake_session(state.clone());
-    session.open_mission_tree(MISSION_LIVE.to_owned(), AGENT_COORDINATOR.to_owned());
-    session
-        .wait_until(
-            |s| s.agents.iter().any(|a| a.id == AGENT_COORDINATOR),
-            TIMEOUT,
-        )
-        .unwrap();
+    load_agents(&session);
     let snap = session.snapshot();
-    let mission = snap.missions.iter().find(|m| m.id == MISSION_LIVE).unwrap();
-    let owner_epoch = mission.owner_epoch;
+    let owner_epoch = session.store().snapshot().missions[MISSION_LIVE].owner_epoch;
     assert_ne!(owner_epoch, 0, "a mission always has an owner epoch");
     let revision = |snap: &MobileSnapshot| {
         let mut agents = snap.agents.iter();
@@ -3215,10 +3264,10 @@ fn a_draft_with_the_same_owner_is_delivered_although_the_agent_moved() {
     session.set_offline(true);
     session
         .queue_message_fenced(
+            ENV_LOCAL.to_owned(),
             THREAD_COORDINATOR.to_owned(),
             "still yours".to_owned(),
-            0,
-            owner_epoch,
+            new_request_id(),
         )
         .unwrap();
     inject(

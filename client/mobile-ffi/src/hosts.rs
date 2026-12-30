@@ -1279,6 +1279,7 @@ impl MobileHosts {
                     environment_id: env_id.to_owned(),
                     device_id: device_id.clone(),
                     refused_code: None,
+                    send_error: None,
                 })
                 .collect::<Vec<_>>();
             entries.extend(queued);
@@ -2085,6 +2086,13 @@ mod tests {
             dialer.clone(),
         )
         .expect("open hosts")
+    }
+
+    fn enqueue(session: &MobileSession, body: &str) -> MobileOutboxEntry {
+        let storage = session.storage();
+        storage
+            .enqueue_offline_queue_fenced(session.scope(), "thread-1", body, 0, 1)
+            .unwrap()
     }
 
     fn fixture() -> Fixture {
@@ -3068,13 +3076,7 @@ mod tests {
 
         let old = hosts.connect_host(env.clone()).unwrap();
         old.set_offline(true);
-        let receipt = old
-            .queue_message_fenced("thread-1".into(), "hello".into(), 0, 1)
-            .unwrap();
-        assert_eq!(
-            receipt.phase,
-            crate::records::MobileReceiptPhase::PendingOffline
-        );
+        enqueue(&old, "hello");
         assert_eq!(old.storage().offline_pending_count(old.scope()), 1);
 
         let second = pair_via(&hosts, &dialer);
@@ -3250,9 +3252,7 @@ mod tests {
         let env = first.env_id.clone();
         let old = fx.hosts.connect_host(env.clone()).unwrap();
         old.set_offline(true);
-        let queued = old
-            .queue_message_fenced("thread-1".into(), "hello".into(), 0, 1)
-            .unwrap();
+        let queued = enqueue(&old, "hello");
         let mut batch = LocalBatch::new(old.scope().clone());
         batch.put_intents.push(akort_client::PendingIntent {
             client_request_id: queued.client_request_id.clone(),
@@ -3382,8 +3382,7 @@ mod tests {
         let env = first.env_id.clone();
         let old = fx.hosts.connect_host(env.clone()).unwrap();
         old.set_offline(true);
-        old.queue_message_fenced("thread-1".into(), "hello".into(), 0, 1)
-            .unwrap();
+        enqueue(&old, "hello");
         let mut batch = LocalBatch::new(old.scope().clone());
         batch.put_intents.push(akort_client::PendingIntent {
             client_request_id: "req-uncertain".into(),

@@ -51,6 +51,38 @@ final class ChatTests: XCTestCase {
         XCTAssertEqual(store.draftsByThread["thread-unknown"], "Nobody owns this")
     }
 
+    func testTwoTapsOnOneDraftQueueItOnce() async throws {
+        let store = AkortMobileStore(client: ShadowAkortMobileClient(mode: .shadow))
+        await store.bootstrap()
+        store.isEnvironmentDisconnected = true
+        let threadId = try XCTUnwrap(store.missions.first?.rootThreadId)
+        store.draftsByThread[threadId] = "Only once"
+
+        let claim = try XCTUnwrap(store.claimDraft(threadId: threadId, text: "Only once"))
+        XCTAssertEqual(store.draftsByThread[threadId], "")
+        XCTAssertNil(store.claimDraft(threadId: threadId, text: "Only once"))
+
+        let isTaken = await store.queueDraft(claim)
+        XCTAssertTrue(isTaken)
+        XCTAssertEqual(store.pendingOutbox.map(\.clientRequestId), [claim.requestId])
+        XCTAssertEqual(store.draftsByThread[threadId], "")
+    }
+
+    func testADraftStaysWithTheHostItWasWrittenFor() async throws {
+        let store = AkortMobileStore(client: ShadowAkortMobileClient(mode: .shadow))
+        await store.bootstrap()
+        store.draftsByThread["thread-unknown"] = "For the studio"
+        let claim = try XCTUnwrap(store.claimDraft(threadId: "thread-unknown", text: "For the studio"))
+
+        await store.selectHost(envId: "env-north")
+        let isTaken = await store.queueDraft(claim)
+        XCTAssertFalse(isTaken)
+        XCTAssertNil(store.draftsByThread["thread-unknown"])
+
+        await store.selectHost(envId: "env-studio")
+        XCTAssertEqual(store.draftsByThread["thread-unknown"], "For the studio")
+    }
+
     func testInertRichMediaBlocksHostileMarkupWhilePreservingRealTranscriptProse() {
         let mixedMarkdown = """
         # Release Check
