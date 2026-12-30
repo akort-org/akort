@@ -278,28 +278,6 @@ async fn requests_of_an_earlier_boot_are_answered() {
 }
 
 #[tokio::test]
-async fn a_request_that_does_not_name_its_asker_is_closed_without_an_answer() {
-    let mut rig = Rig::started().await;
-    rig.sync.take().expect("running").stop().await;
-    let nameless = rig.ask("codex").await;
-    let id = nameless.clone();
-    rig.write(move |tx| {
-        let changed = tx.sql.execute(
-            "UPDATE outbox SET payload = x''
-             WHERE kind = 'discover_models' AND instr(intent_key, ?1)",
-            [id],
-        );
-        assert_eq!(changed.expect("outbox"), 1);
-    })
-    .await;
-    rig.start().await;
-    rig.barrier().await;
-    assert_eq!(rig.receipt(&nameless).await.phase(), ReceiptPhase::Accepted);
-    let open = crate::internal::read_sql(&rig.daemon, pending_listings).await;
-    assert_eq!(open.expect("ledger"), []);
-}
-
-#[tokio::test]
 async fn demo_data_keeps_its_catalogue_and_answers_requests() {
     let mut rig = Rig::open(true);
     let before = rig.harness("claude");

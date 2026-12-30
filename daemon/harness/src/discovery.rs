@@ -6,8 +6,9 @@ use std::time::Duration;
 
 use akort_daemon_kernel::provider_catalog::AccountModels;
 use akort_daemon_mission::harness::catalog_sync::{
-    AccountSet, Listing, ListingIntent, accounts_fingerprint, discovery_accounts, install_listing,
-    needs_sync, pending_listings, settle_listing, sync_catalog, sync_harness,
+    AccountSet, Listing, ListingIntent, UNREADABLE_LISTING, accounts_fingerprint,
+    discovery_accounts, install_listing, needs_sync, pending_listings, settle_listing,
+    sync_catalog, sync_harness,
 };
 use akort_proto::v1;
 use akort_proto::v1::event::Change;
@@ -253,11 +254,14 @@ impl Service {
             if !self.taken.insert(intent.intent_key.clone()) {
                 continue;
             }
-            match self.lanes.get_mut(&intent.harness_key) {
+            let Some(key) = intent.harness().map(str::to_owned) else {
+                self.refuse(vec![intent], UNREADABLE_LISTING.into()).await;
+                continue;
+            };
+            match self.lanes.get_mut(&key) {
                 Some(lane) => lane.waiting.push(intent),
                 None => {
-                    let key = &intent.harness_key;
-                    let accounts = self.daemon.read(|state| discovery_accounts(state, key));
+                    let accounts = self.daemon.read(|state| discovery_accounts(state, &key));
                     let reason = accounts.err().unwrap_or_else(|| {
                         "no installed provider can list the models of this harness".into()
                     });

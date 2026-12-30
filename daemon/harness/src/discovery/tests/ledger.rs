@@ -25,24 +25,64 @@ fn some(models: &[&str], failed: &str) -> ModelListing {
     }
 }
 
+/// A request asked while the service was stopped, its stored row then changed by `sql` (`?1` is the request id).
+async fn asked_then(rig: &Rig, sql: &'static str) -> String {
+    let asked = rig.ask("codex").await;
+    let id = asked.clone();
+    rig.write(move |tx| assert_eq!(tx.sql.execute(sql, [id]).expect("sql"), 1))
+        .await;
+    asked
+}
+
 #[tokio::test]
-async fn a_request_the_ledger_could_not_name_is_found_later() {
-    let rig = Rig::started().await;
-    // A row no scan can read.
-    run_sql(
+async fn a_corrupt_request_fails_and_the_healthy_one_behind_it_is_served() {
+    for sql in [
+        "UPDATE outbox SET payload = x'' WHERE instr(intent_key, ?1)",
+        "UPDATE outbox SET target_id = x'ff' WHERE instr(intent_key, ?1)",
+        "UPDATE outbox SET target_id = x'ff', payload = x'7b' WHERE instr(intent_key, ?1)",
+    ] {
+        let mut rig = Rig::started().await;
+        rig.sync.take().expect("running").stop().await;
+        let corrupt = asked_then(&rig, sql).await;
+        let healthy = rig.ask("codex").await;
+        rig.start().await;
+        let refused = rig.settled(&corrupt).await;
+        assert_eq!(refused.phase(), ReceiptPhase::Failed, "{sql}");
+        assert_eq!(reason(&refused), UNREADABLE_LISTING, "{sql}");
+        let served = rig.settled(&healthy).await;
+        assert_eq!(reason(&served), "Fake has no usable account", "{sql}");
+        let open = crate::internal::read_sql(&rig.daemon, pending_listings).await;
+        assert_eq!(open.expect("ledger"), [], "{sql}");
+    }
+}
+
+#[tokio::test]
+async fn a_corrupt_request_with_two_possible_receipts_is_closed_and_settles_neither() {
+    let mut rig = Rig::started().await;
+    rig.sync.take().expect("running").stop().await;
+    let corrupt = asked_then(
         &rig,
-        "INSERT INTO outbox (intent_key, kind, target_kind, target_id, payload, state, created_cursor)
-         VALUES ('broken', 'discover_models', 'harnesses', x'ff', x'', 'pending', 0)",
+        "UPDATE outbox SET payload = x'' WHERE instr(intent_key, ?1)",
     )
     .await;
-    let asked = rig.ask("codex").await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert_eq!(rig.receipt(&asked).await.phase(), ReceiptPhase::Accepted);
-    run_sql(&rig, "DELETE FROM outbox WHERE intent_key = 'broken'").await;
-    tokio::time::pause();
-    tokio::time::sleep(RETRY_FIRST).await;
-    tokio::time::resume();
-    assert_eq!(rig.settled(&asked).await.phase(), ReceiptPhase::Failed);
+    let id = corrupt.clone();
+    rig.write(move |tx| {
+        let copied = tx.sql.execute(
+            "INSERT INTO receipts (actor, device_id, environment_id, client_request_id, method, request,
+               receipt, committed_cursor, owner_epoch, command_digest)
+             SELECT actor, 'another-device', environment_id, client_request_id, method, request,
+               receipt, committed_cursor, owner_epoch, command_digest
+             FROM receipts WHERE client_request_id = ?1",
+            [id],
+        );
+        assert_eq!(copied.expect("receipt"), 1);
+    })
+    .await;
+    rig.start().await;
+    rig.barrier().await;
+    assert_eq!(rig.receipt(&corrupt).await.phase(), ReceiptPhase::Accepted);
+    let open = crate::internal::read_sql(&rig.daemon, pending_listings).await;
+    assert_eq!(open.expect("ledger"), []);
 }
 
 #[tokio::test]
