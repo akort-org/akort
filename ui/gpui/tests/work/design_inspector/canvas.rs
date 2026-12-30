@@ -140,14 +140,19 @@ fn the_empty_corners_around_a_rotated_layer_do_not_count(cx: &mut TestAppContext
     let mut bench = Bench::reviewing(cx, &design);
     let loaded = bench.ui(|ui| ui.fetch_state.design().cloned());
     let loaded = loaded.expect("the design is loaded");
-    let layer = loaded.scene.artboards[0].layer("home/turned").expect("listed");
+    let layer = loaded.scene.artboards[0]
+        .layer("home/turned")
+        .expect("listed");
     let around = layer.bounds.expect("placed");
     assert!(around.width > 140.0, "{around:?}");
     let (left, top) = (around.x as f32, around.y as f32);
     let half = around.width as f32 / 2.0;
 
     let middle = bench.on_home([left + half, top + half]);
-    assert_eq!(click_layer(&mut bench, middle).as_deref(), Some("home/turned"));
+    assert_eq!(
+        click_layer(&mut bench, middle).as_deref(),
+        Some("home/turned")
+    );
     let corner = bench.on_home([left + 10.0, top + 10.0]);
     assert_eq!(click_layer(&mut bench, corner), None);
 }
@@ -158,10 +163,15 @@ fn collapsing_a_layer_hides_its_rows_but_nothing_on_the_canvas(cx: &mut TestAppC
     assert!(bench.has("design-layer-home/card/title") && bench.has("design-layer-home/card/chip"));
     bench.click("design-toggle-home/card");
     assert!(bench.has("design-layer-home/card"));
-    assert!(!bench.has("design-layer-home/card/title") && !bench.has("design-layer-home/card/chip"));
+    assert!(
+        !bench.has("design-layer-home/card/title") && !bench.has("design-layer-home/card/chip")
+    );
 
     let title = bench.on_home([135.0, 85.0]);
-    assert_eq!(click_layer(&mut bench, title).as_deref(), Some("home/card/title"));
+    assert_eq!(
+        click_layer(&mut bench, title).as_deref(),
+        Some("home/card/title")
+    );
 
     bench.click("design-toggle-home/card");
     assert!(bench.has("design-layer-home/card/title") && bench.has("design-layer-home/card/chip"));
