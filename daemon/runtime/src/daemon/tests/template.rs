@@ -74,11 +74,7 @@ fn normalized(table: &str, epoch: &str, mut row: BTreeMap<String, Value>) -> Str
 
 fn query(conn: &Connection, sql: &str) -> Vec<BTreeMap<String, Value>> {
     let mut statement = conn.prepare(sql).expect("prepare");
-    let columns: Vec<String> = statement
-        .column_names()
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
+    let columns: Vec<String> = statement.column_names().map(str::to_owned).collect();
     statement
         .query_map([], |row| {
             let cells = columns.iter().enumerate();
