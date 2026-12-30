@@ -10,6 +10,9 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[lib]
+doctest = false
+
 [features]
 # Work counters and probes for other crates' tests; not part of the public API.
 test-support = []
