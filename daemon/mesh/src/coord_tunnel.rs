@@ -2746,6 +2746,9 @@ impl<'a, H: CoordHttp> Conn<'a, H> {
             for barrier in self.barriers.iter_mut() {
                 barrier.capacity = true;
             }
+            // The refused close may be one whose barrier is still waiting for room behind it.
+            let unbarriered = std::mem::take(&mut self.unbarriered);
+            self.retry(unbarriered);
         } else {
             tracing::error!(%error, "coordination relay refused a frame");
         }
@@ -2764,14 +2767,18 @@ impl<'a, H: CoordHttp> Conn<'a, H> {
 
     fn resolve(&mut self, barrier: Barrier) {
         if barrier.capacity {
-            let now = self.now_ms();
-            for mut control in barrier.controls {
-                control.attempt += 1;
-                if control.attempt < CONTROL_MAX_ATTEMPTS {
-                    let backoff = CONTROL_RETRY_BASE.saturating_mul(1 << control.attempt.min(8));
-                    self.retries
-                        .push((now + backoff.as_millis() as u64, control));
-                }
+            self.retry(barrier.controls);
+        }
+    }
+
+    fn retry(&mut self, controls: Vec<Control>) {
+        let now = self.now_ms();
+        for mut control in controls {
+            control.attempt += 1;
+            if control.attempt < CONTROL_MAX_ATTEMPTS {
+                let backoff = CONTROL_RETRY_BASE.saturating_mul(1 << control.attempt.min(8));
+                self.retries
+                    .push((now + backoff.as_millis() as u64, control));
             }
         }
     }
@@ -3949,6 +3956,47 @@ mod tests {
         );
         drop(d.relay.events);
         d.task.await.unwrap();
+    }
+
+    /// The close took the last outbound slot, so the refusal arrives before its barrier is queued.
+    #[tokio::test]
+    async fn a_close_refused_before_its_barrier_is_queued_is_retried() {
+        let o = origin("refused-unbarriered");
+        let core = core(&o, FakeHttp::relay(Arc::default()));
+        let mut relay = RelayState::default();
+        let (served, _served) = mpsc::channel(1);
+        let (_events_tx, events) = mpsc::channel(1);
+        let (wire_tx, _wire) = mpsc::channel(1);
+        let mut conn = Conn::new(&core, &mut relay, served, "node".into(), events, wire_tx);
+        for _ in 1..WIRE_QUEUE_MAX {
+            conn.push_wire(Wire::Data {
+                session_id: "busy".into(),
+                dest: "peer".into(),
+                bytes: Vec::new(),
+            });
+        }
+        let control = Control {
+            key: ("peer".into(), "full".into()),
+            reason: CloseReason::Invalid,
+            attempt: 0,
+        };
+        conn.controls.push_back(control.clone());
+        conn.flush();
+        assert_eq!(conn.unbarriered, [control.clone()]);
+        assert!(conn.barriers.is_empty(), "no room for the barrier");
+
+        conn.on_relay_error(RELAY_CAPACITY);
+        conn.wire.clear();
+        conn.flush();
+        assert!(conn.barriers.is_empty(), "no barrier vouches for it");
+        let retried: Vec<_> = conn.retries.iter().map(|(_, control)| control).collect();
+        assert_eq!(
+            retried,
+            [&Control {
+                attempt: 1,
+                ..control
+            }]
+        );
     }
 
     #[tokio::test]
