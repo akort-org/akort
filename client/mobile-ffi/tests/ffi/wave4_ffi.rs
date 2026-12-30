@@ -118,6 +118,7 @@ struct FakeState {
     docs_rebuild_requests: Mutex<Vec<v1::DocsRebuildIndexRequest>>,
     push_token_requests: Mutex<Vec<v1::RegisterPushTokenRequest>>,
     sync_fail_next: Mutex<usize>,
+    no_updater: Mutex<bool>,
     queue_accept_any_fence: Mutex<bool>,
     /// The mission's owner epoch after a change of owner; a queued send fenced on another one is refused.
     moved_owner_epoch: Mutex<Option<u64>>,
@@ -350,6 +351,20 @@ impl AkortClient for FakeClient {
         }
     }
 
+    fn list_project_records(
+        &self,
+        request: v1::ListProjectRecordsRequest,
+    ) -> Rpc<v1::ListProjectRecordsResponse> {
+        self.inner.list_project_records(request)
+    }
+
+    fn list_scheduled_tasks(
+        &self,
+        request: v1::ListScheduledTasksRequest,
+    ) -> Rpc<v1::ListScheduledTasksResponse> {
+        self.inner.list_scheduled_tasks(request)
+    }
+
     fn answer_request(&self, request: v1::AnswerRequestRequest) -> Rpc<v1::Receipt> {
         let receipt = completed(request.meta.as_ref(), "requests", &request.request_id);
         self.state.answered.lock().push(request);
@@ -389,14 +404,14 @@ impl AkortClient for FakeClient {
         }))
     }
 
-    fn get_update_status(&self, _request: v1::GetUpdateStatusRequest) -> Rpc<v1::UpdateStatus> {
-        ready_rpc(
-            self.state
-                .update_status
-                .lock()
-                .clone()
-                .ok_or_else(|| ClientError::IncompatibleProtocol("no updater".into())),
-        )
+    fn get_update_status(&self, request: v1::GetUpdateStatusRequest) -> Rpc<v1::UpdateStatus> {
+        if *self.state.no_updater.lock() {
+            return ready_rpc(Err(ClientError::IncompatibleProtocol("no updater".into())));
+        }
+        match self.state.update_status.lock().clone() {
+            Some(status) => ready_rpc(Ok(status)),
+            None => self.inner.get_update_status(request),
+        }
     }
 
     fn check_for_update(&self, request: v1::CheckForUpdateRequest) -> Rpc<v1::Receipt> {
@@ -1822,7 +1837,9 @@ fn update_status_projects_and_every_update_action_reaches_the_wire() {
         ..Default::default()
     });
 
-    let (unsupported, _) = fake_session(Arc::new(FakeState::default()));
+    let old_host = Arc::new(FakeState::default());
+    let (unsupported, _) = fake_session(old_host.clone());
+    *old_host.no_updater.lock() = true;
     assert!(matches!(
         unsupported.refresh_update_status(),
         Err(MobileError::Unsupported { .. })
@@ -3178,6 +3195,13 @@ fn a_lost_send_refused_after_a_change_of_owner_stays_visible() {
 fn a_draft_with_the_same_owner_is_delivered_although_the_agent_moved() {
     let state = Arc::new(FakeState::default());
     let (session, controls) = fake_session(state.clone());
+    session.open_mission_tree(MISSION_LIVE.to_owned(), AGENT_COORDINATOR.to_owned());
+    session
+        .wait_until(
+            |s| s.agents.iter().any(|a| a.id == AGENT_COORDINATOR),
+            TIMEOUT,
+        )
+        .unwrap();
     let snap = session.snapshot();
     let mission = snap.missions.iter().find(|m| m.id == MISSION_LIVE).unwrap();
     let owner_epoch = mission.owner_epoch;
