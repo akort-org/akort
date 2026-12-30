@@ -24,7 +24,8 @@ use crate::state::{DaemonState, DesignBinding, DesignDecision, NodeMeta};
 use crate::storage::Tx;
 
 pub use self::check::{
-    check_design_gate, check_design_gate_for_grant, design_gate_open, verify_design_gate,
+    check_design_gate, check_design_gate_for_adopt, check_design_gate_for_grant, design_gate_open,
+    verify_design_gate,
 };
 pub use self::cleanup::cleanup_compacted_node_meta;
 pub use self::commands::{

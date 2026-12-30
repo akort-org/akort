@@ -93,6 +93,7 @@ message Issue {
   optional IssueCode code = 1;
   optional uint64 current_revision = 2;
   Ref winner = 3;
+  // For kind `design_verification_budget`, `id` is a JSON array of the ids of the plan nodes that were not started.
   Ref blockers = 4;
   optional uint64 blocker_count = 5;
   ProviderError provider = 6;

@@ -20,6 +20,8 @@ pub(super) enum SelectedFolder<'s> {
     MissionTargets {
         folders: &'s [String],
         tracked: Vec<v1::TrackedFolder>,
+        /// A folder that only this configured workspace allows, so the workspace must still resolve.
+        through_workspace: Option<(&'s str, &'s str)>,
     },
     Configured(&'s str, Option<PathBuf>),
     /// The stored binding names the same folder.
@@ -130,7 +132,7 @@ pub(super) fn select_folder<'s>(
 }
 
 fn select_targets<'s>(
-    project: &v1::Project,
+    project: &'s v1::Project,
     sql: Option<&Connection>,
     configured: impl Fn(&str) -> Option<Option<PathBuf>>,
     state_dir: Option<&Path>,
@@ -152,22 +154,41 @@ fn select_targets<'s>(
         Ok(bound) => (bound, None),
         Err(error) => (None, Some(error)),
     };
-    let configured = target_workspace_id(project).and_then(configured).flatten();
-    let allowed = target_candidates(bound.as_deref(), configured.as_deref(), &tracked);
-    let refused = folders
-        .iter()
-        .find(|raw| !allowed.contains(&akort_proto::normalize_folder_path(raw)));
+    let workspace_id = target_workspace_id(project);
+    let configured = workspace_id.and_then(configured).flatten();
+    let outside = |allowed: Vec<String>| {
+        folders
+            .iter()
+            .find(|raw| !allowed.contains(&akort_proto::normalize_folder_path(raw)))
+    };
+    let refused = outside(target_candidates(
+        bound.as_deref(),
+        configured.as_deref(),
+        &tracked,
+    ));
     match (refused, bound_error) {
-        (None, _) => Ok(SelectedFolder::MissionTargets { folders, tracked }),
+        (None, _) => {
+            let through_workspace = outside(target_candidates(bound.as_deref(), None, &tracked))
+                .map(String::as_str)
+                .zip(workspace_id);
+            Ok(SelectedFolder::MissionTargets {
+                folders,
+                tracked,
+                through_workspace,
+            })
+        }
         // The unread binding could have been the one that allows this folder.
         (Some(raw), Some(error)) => Err(unreadable(raw, Path::new(raw), "bound root", error)),
-        (Some(raw), None) => Err(invalid(
-            raw,
-            Path::new(raw),
-            "target folder is not in the project's persisted tracked folders, configured workspace, or bound root",
-        )
-        .into()),
+        (Some(raw), None) => Err(ineligible_target(raw).into()),
     }
+}
+
+pub(super) fn ineligible_target(folder: &str) -> WorkspaceError {
+    invalid(
+        folder,
+        Path::new(folder),
+        "target folder is not in the project's persisted tracked folders, configured workspace, or bound root",
+    )
 }
 
 /// The workspace whose configured folder a mission of `project` may target.

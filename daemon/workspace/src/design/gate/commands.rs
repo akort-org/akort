@@ -6,7 +6,7 @@ use akort_proto::v1::IssueCode;
 use rusqlite::params;
 
 use super::decide::{decide_rev, waive_design_gate};
-use super::native::{NativeBindingMeta, write_native_binding};
+use super::native::{NativeBindingMeta, Runner, write_native_binding};
 use super::pass::WitnessPass;
 use super::snapshot::register_design_snapshot;
 use super::{bind, next_revision, node_meta, sql_failed, sql_revision};
@@ -136,7 +136,12 @@ pub fn attach_design_command(
     };
     if let Some((binding, _)) = &local {
         let is_current = binding
-            .is_current(tx.state(), tx.sql, &meta.mission_id)
+            .is_current(
+                tx.state(),
+                tx.sql,
+                &meta.mission_id,
+                Runner::Mission(&meta.mission_id),
+            )
             .map_err(sql_failed)?;
         let mut pass = WitnessPass::default();
         if !is_current

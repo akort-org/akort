@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Which changes in a workspace close the gate, at each step that opens it.
 
-use akort_daemon::v1::{DesignGateState, IssueCode};
+use akort_daemon::fixture::ids;
+use akort_daemon::v1::{self, DesignGateState, IssueCode};
 use akort_daemon_workspace::design::gate::record_workspace_roots;
 
 use super::super::adopt_gate::{code, gate_check, host, ui_lane};
@@ -252,6 +253,86 @@ async fn assert_every_step_opens(
         workspace.gate_state("approved").await,
         DesignGateState::Approved
     );
+    assert!(workspace.launch(Some("approved")).await.is_empty());
+    assert!(workspace.is_running("approved"));
+    workspace.daemon.shutdown();
+}
+
+/// Assigns `lanes` to an agent of another mission, whose own target folders are `targets`.
+async fn run_from_another_mission(workspace: &Workspace, lanes: &[&str], targets: Vec<String>) {
+    let lanes: Vec<String> = lanes.iter().map(|lane| (*lane).to_owned()).collect();
+    host(&workspace.daemon, move |tx| {
+        let agents = tx.internal_ref().agents.iter();
+        let (agent_id, _) = agents
+            .filter(|(_, meta)| meta.mission_id == ids::MISSION_SEARCH)
+            .find(|(id, _)| {
+                tx.get::<v1::Agent>(id)
+                    .is_some_and(|agent| agent.state != Some(v1::AgentState::Running as i32))
+            })
+            .expect("idle agent of another mission");
+        let agent_id = agent_id.clone();
+        for lane in lanes {
+            let mut node = tx.get::<v1::PlanNode>(&lane).cloned().expect("lane");
+            node.owner.clone_from(&agent_id);
+            tx.put(node);
+        }
+        for (ordinal, folder) in targets.iter().enumerate() {
+            tx.sql
+                .execute(
+                    "INSERT INTO project_tracked_folders (project_id, ordinal, folder_path, folder_name)
+                     VALUES (?1, ?2, ?3, 'other')",
+                    rusqlite::params![ids::PROJECT_ATLAS, ordinal as i64, folder],
+                )
+                .expect("track folder");
+        }
+        let missions = &mut tx.internal().missions;
+        missions
+            .get_mut(ids::MISSION_SEARCH)
+            .expect("other mission")
+            .target_folders = targets;
+        Ok(())
+    })
+    .await
+    .expect("assign");
+}
+
+#[tokio::test]
+async fn an_owner_whose_mission_works_in_another_folder_keeps_the_gate_closed() {
+    let workspace = Workspace::new("gate-other-mission", &FILES);
+    let captured = workspace.capture(PAGE);
+    ui_lane(&workspace.daemon, "attached").await;
+    workspace
+        .commit_attach("attached", PAGE, &captured)
+        .await
+        .expect("attach");
+    workspace.approved_lane("approved", PAGE, &captured).await;
+
+    let elsewhere = workspace.dir.path().join("elsewhere");
+    std::fs::create_dir(&elsewhere).expect("folder");
+    let elsewhere = elsewhere.to_str().expect("utf-8").to_owned();
+    let lanes = ["attached", "approved"];
+    run_from_another_mission(&workspace, &lanes, vec![elsewhere]).await;
+    let approval = workspace
+        .approve("attached", &captured)
+        .await
+        .expect_err("another folder");
+    assert_eq!(code(&approval), Some(IssueCode::RevisionConflict));
+    assert!(workspace.launch(Some("approved")).await.is_empty());
+    assert!(!workspace.is_running("approved"));
+    let admission = gate_check(&workspace.daemon, "approved")
+        .await
+        .expect_err("another folder");
+    assert_eq!(code(&admission), Some(IssueCode::GateBlocked));
+    let state = workspace.gate_state("approved").await;
+    assert_eq!(state, DesignGateState::Pending);
+
+    run_from_another_mission(&workspace, &lanes, Vec::new()).await;
+    let state = workspace.gate_state("approved").await;
+    assert_eq!(state, DesignGateState::Approved);
+    workspace
+        .approve("attached", &captured)
+        .await
+        .expect("same folder");
     assert!(workspace.launch(Some("approved")).await.is_empty());
     assert!(workspace.is_running("approved"));
     workspace.daemon.shutdown();

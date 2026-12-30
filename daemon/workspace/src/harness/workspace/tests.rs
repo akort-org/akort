@@ -191,3 +191,59 @@ fn a_mission_may_target_the_configured_folder_only_while_it_is_there() {
     project.workspace_ref.as_mut().unwrap().kind = DIR_BINDING_KIND.into();
     assert_eq!(eligible(&project), [bound, tracked]);
 }
+
+#[cfg(unix)]
+#[test]
+fn a_vanished_configured_folder_does_not_vouch_for_its_unspaced_sibling() {
+    let dir = TempDir::new("workspace-spaced");
+    let base = std::fs::canonicalize(&dir.0).unwrap();
+    let [state_dir, spaced, sibling] = ["state", "ws ", "ws"].map(|name| base.join(name));
+    for folder in [&state_dir, &spaced, &sibling] {
+        std::fs::create_dir(folder).unwrap();
+    }
+    let resolver = WorkspaceResolver::new([("ws-1".to_owned(), spaced.clone())]).unwrap();
+    let sql = rusqlite::Connection::open_in_memory().unwrap();
+    sql.execute_batch(
+        "CREATE TABLE project_repo_bindings (project_id TEXT PRIMARY KEY, repo_root TEXT NOT NULL);
+         CREATE TABLE project_settings (project_id TEXT, icon_kind, icon_value, icon_color, favicon_path, archived);
+         CREATE TABLE project_tracked_folders (project_id TEXT, ordinal INTEGER, folder_path TEXT, folder_name TEXT);",
+    )
+    .unwrap();
+    let mut state = DaemonState::default();
+    let project = v1::Project {
+        workspace_ref: Some(v1::Ref {
+            kind: crate::projects::WORKSPACE_REF_KIND.into(),
+            id: "ws-1".into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    state.tables.projects.insert("p1".into(), project);
+    let target = sibling.to_str().unwrap().to_owned();
+    let mission = v1::Mission {
+        project_id: "p1".into(),
+        target_folders: vec![target.clone()],
+        ..Default::default()
+    };
+    state.tables.missions.insert("m1".into(), mission);
+    let resolve = || {
+        resolve_mission_or_project_workspace(
+            &state,
+            Some(&sql),
+            Some(&resolver),
+            Some(&state_dir),
+            "p1",
+            Some("m1"),
+        )
+    };
+    assert_eq!(resolve().unwrap().cwd, sibling);
+    std::fs::remove_dir(&spaced).unwrap();
+    assert_eq!(resolve().unwrap_err(), ineligible_target(&target));
+
+    sql.execute(
+        "INSERT INTO project_tracked_folders VALUES ('p1', 0, ?1, '')",
+        [&target],
+    )
+    .unwrap();
+    assert_eq!(resolve().unwrap().cwd, sibling, "tracked on its own");
+}

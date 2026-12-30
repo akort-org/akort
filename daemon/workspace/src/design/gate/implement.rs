@@ -6,7 +6,8 @@ use std::collections::BTreeSet;
 use akort_proto::v1;
 use akort_proto::v1::IssueCode;
 
-use super::check::check_design_gate_within;
+use super::check::check_design_gate_as;
+use super::native::Runner;
 use super::node_meta;
 use super::pass::WitnessPass;
 use super::scope::{is_ui_scope, node_covers_scope, scope_covers};
@@ -32,6 +33,8 @@ pub fn check_design_gate_for_implement(
     mission_id: &str,
     request: &v1::SpawnRequest,
 ) -> Result<(), Rejection> {
+    // The spawned agent joins the mission of its parent, whoever owns the node.
+    let runner = Runner::Mission(mission_id);
     let mut pass = WitnessPass::default();
     let owned_scopes: Vec<String> = request
         .owned_files
@@ -69,7 +72,7 @@ pub fn check_design_gate_for_implement(
                 ));
             }
         }
-        return check_design_gate_within(tx, &node, &owned_scopes, &mut pass);
+        return check_design_gate_as(tx, &node, runner, &owned_scopes, &mut pass);
     }
 
     if !ui_scopes.is_empty() {
@@ -95,7 +98,7 @@ pub fn check_design_gate_for_implement(
                 return Err(gate_blocked(tx.make_ref("design_gate", mission_id, 0), 1));
             }
             for node in covering {
-                check_design_gate_within(tx, node, &owned_scopes, &mut pass)?;
+                check_design_gate_as(tx, node, runner, &owned_scopes, &mut pass)?;
             }
         }
         return Ok(());
@@ -121,7 +124,7 @@ pub fn check_design_gate_for_implement(
     if !matched_ids.is_empty() {
         for node_id in &matched_ids {
             if let Some(node) = tx.get::<v1::PlanNode>(node_id) {
-                check_design_gate_within(tx, node, &owned_scopes, &mut pass)?;
+                check_design_gate_as(tx, node, runner, &owned_scopes, &mut pass)?;
             }
         }
     } else {
@@ -133,7 +136,7 @@ pub fn check_design_gate_for_implement(
                     .get(&node.id)
                     .is_some_and(|meta| meta.mission_id == mission_id && !meta.done)
         }) {
-            check_design_gate_within(tx, node, &owned_scopes, &mut pass)?;
+            check_design_gate_as(tx, node, runner, &owned_scopes, &mut pass)?;
         }
     }
     Ok(())

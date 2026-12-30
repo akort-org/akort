@@ -5,7 +5,7 @@ use akort_proto::v1;
 use akort_proto::v1::PlanNodeKind;
 use rusqlite::{OptionalExtension, params};
 
-use super::native::{NativeAttachment, check_native_source};
+use super::native::{NativeAttachment, Runner, check_native_source};
 use super::pass::{WitnessCheck, WitnessPass};
 use super::revocation::read_waiver_revocation;
 use super::scope::{in_ui_scope, is_ui_scope};
@@ -63,7 +63,7 @@ pub fn check_design_gate_for_grant(
             1,
         ));
     }
-    let check = confirm_binding(tx, node, &mut WitnessPass::default())?;
+    let check = confirm_binding(tx, node, None, &mut WitnessPass::default())?;
     require_unchanged(tx, node, check)
 }
 
@@ -73,16 +73,29 @@ pub fn check_design_gate(
     node: &v1::PlanNode,
     extra_paths: &[String],
 ) -> Result<(), Rejection> {
-    check_design_gate_within(tx, node, extra_paths, &mut WitnessPass::default())
+    let check = verify_design_gate(tx, node, extra_paths, &mut WitnessPass::default())?;
+    require_unchanged(tx, node, check)
 }
 
-pub(super) fn check_design_gate_within(
+/// [`check_design_gate`] for `agent_id`, who takes `node` over and does not own it yet.
+pub fn check_design_gate_for_adopt(
     tx: &Tx,
     node: &v1::PlanNode,
+    agent_id: &str,
+    extra_paths: &[String],
+) -> Result<(), Rejection> {
+    let runner = Runner::Agent(agent_id);
+    check_design_gate_as(tx, node, runner, extra_paths, &mut WitnessPass::default())
+}
+
+pub(super) fn check_design_gate_as(
+    tx: &Tx,
+    node: &v1::PlanNode,
+    runner: Runner<'_>,
     extra_paths: &[String],
     pass: &mut WitnessPass,
 ) -> Result<(), Rejection> {
-    let check = verify_design_gate(tx, node, extra_paths, pass)?;
+    let check = verify_as(tx, node, Some(runner), extra_paths, pass)?;
     require_unchanged(tx, node, check)
 }
 
@@ -104,6 +117,17 @@ pub fn verify_design_gate(
     extra_paths: &[String],
     pass: &mut WitnessPass,
 ) -> Result<WitnessCheck, Rejection> {
+    verify_as(tx, node, None, extra_paths, pass)
+}
+
+/// Without a `runner` it is the node's owner, or its mission while it has none.
+fn verify_as(
+    tx: &Tx,
+    node: &v1::PlanNode,
+    runner: Option<Runner<'_>>,
+    extra_paths: &[String],
+    pass: &mut WitnessPass,
+) -> Result<WitnessCheck, Rejection> {
     let blocked = || gate_blocked(tx.make_ref("design_gate", &node.id, node.revision), 1);
     if !design_gate_open(tx.state(), node, extra_paths) {
         return Err(blocked());
@@ -111,13 +135,14 @@ pub fn verify_design_gate(
     if is_hotfix(node) {
         return Ok(WitnessCheck::Unchanged);
     }
-    confirm_binding(tx, node, pass)
+    confirm_binding(tx, node, runner, pass)
 }
 
 /// Confirms the mirrored binding against revocation state, the latest `design_approvals` row and, last, the design files.
 fn confirm_binding(
     tx: &Tx,
     node: &v1::PlanNode,
+    runner: Option<Runner<'_>>,
     pass: &mut WitnessPass,
 ) -> Result<WitnessCheck, Rejection> {
     let blocked = || gate_blocked(tx.make_ref("design_gate", &node.id, node.revision), 1);
@@ -166,6 +191,7 @@ fn confirm_binding(
         &NativeAttachment {
             plan_id: &meta.mission_id,
             node_id: &node.id,
+            runner: runner.unwrap_or_else(|| Runner::of_node(node, &meta.mission_id)),
             revision: binding.revision,
             artifact_kind: artifact_kind.as_deref(),
             artifact_ref: artifact_ref.as_deref(),

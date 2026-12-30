@@ -7,7 +7,7 @@ use rusqlite::{OptionalExtension, params};
 use sha2::Digest;
 
 use super::native::{
-    NativeAttachment, check_native_source, read_native_binding, write_native_binding,
+    NativeAttachment, Runner, check_native_source, read_native_binding, write_native_binding,
 };
 use super::pass::WitnessPass;
 use super::revocation::{WaiverRevocation, revocation_key};
@@ -81,6 +81,7 @@ pub(super) fn decide_rev(
                     &NativeAttachment {
                         plan_id: &meta.mission_id,
                         node_id,
+                        runner: Runner::of_node(&node, &meta.mission_id),
                         revision,
                         artifact_kind: kind.as_deref(),
                         artifact_ref: reference.as_deref(),
@@ -209,6 +210,7 @@ pub(super) fn decide_rev(
             &NativeAttachment {
                 plan_id: &meta.mission_id,
                 node_id,
+                runner: Runner::of_node(&node, &meta.mission_id),
                 revision: source_rev_u64,
                 artifact_kind: Some(&kind),
                 artifact_ref: Some(&reference),

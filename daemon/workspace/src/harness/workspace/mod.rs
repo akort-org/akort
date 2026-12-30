@@ -17,7 +17,7 @@ use crate::state::DaemonState;
 mod selection;
 
 pub use self::selection::{ConfiguredFolders, launch_folder};
-use self::selection::{SelectedFolder, select_folder};
+use self::selection::{SelectedFolder, ineligible_target, select_folder};
 pub(crate) use self::selection::{target_candidates, target_workspace_id};
 
 pub const DIR_BINDING_KIND: &str = "dir_binding";
@@ -250,7 +250,16 @@ pub fn resolve_mission_or_project_workspace(
     )?;
     let legacy = |cwd| ResolvedWorkspace::simple(cwd, WorkspaceOrigin::LegacyBinding);
     match selected {
-        SelectedFolder::MissionTargets { folders, tracked } => {
+        SelectedFolder::MissionTargets {
+            folders,
+            tracked,
+            through_workspace,
+        } => {
+            if let Some((folder, id)) = through_workspace
+                && workspaces.is_none_or(|resolver| resolver.resolve(id).is_err())
+            {
+                return Err(ineligible_target(folder));
+            }
             resolve_multirepo_folders(project_id, folders, &tracked, state_dir)
         }
         SelectedFolder::Configured(id, _) => {
@@ -587,7 +596,11 @@ pub fn agent_workspace_id(state: &DaemonState, agent_id: &str) -> Option<String>
     agent_workspace(state, agent_id).map(|(_, workspace)| workspace.id.clone())
 }
 
-fn agent_mission_project<'s>(state: &'s DaemonState, agent_id: &str) -> Option<(&'s str, &'s str)> {
+/// The mission and project whose folder a session of `agent_id` starts in.
+pub(crate) fn agent_mission_project<'s>(
+    state: &'s DaemonState,
+    agent_id: &str,
+) -> Option<(&'s str, &'s str)> {
     let mission_id = state.internal.agents.get(agent_id)?.mission_id.as_str();
     let project_id = state.get::<v1::Mission>(mission_id)?.project_id.as_str();
     Some((mission_id, project_id))

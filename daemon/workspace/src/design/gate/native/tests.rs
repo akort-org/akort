@@ -4,10 +4,13 @@ use std::path::Path;
 use super::super::roots::record_workspace_roots;
 use super::*;
 use crate::harness::workspace::{WorkspaceResolver, resolve_mission_or_project_workspace};
+use crate::state::AgentMeta;
 use crate::test_support::TempDir;
 
 const PROJECT: &str = "p1";
 const MISSION: &str = "m1";
+const OTHER_MISSION: &str = "m2";
+const OTHER_AGENT: &str = "a2";
 const WORKSPACE: &str = "ws";
 
 const A: Option<usize> = Some(0);
@@ -20,6 +23,8 @@ struct Setup {
     bound: Option<usize>,
     targets: &'static [usize],
     tracked: &'static [usize],
+    /// The targets of [`OTHER_MISSION`], if one of its agents owns the node.
+    other_mission: Option<&'static [usize]>,
 }
 
 /// Tracks both folders.
@@ -29,12 +34,20 @@ fn setup(configured: Option<usize>, bound: Option<usize>, targets: &'static [usi
         bound,
         targets,
         tracked: &[0, 1],
+        other_mission: None,
     }
 }
 
 impl Setup {
     fn tracking(self, tracked: &'static [usize]) -> Self {
         Self { tracked, ..self }
+    }
+
+    fn owned_from(self, targets: &'static [usize]) -> Self {
+        Self {
+            other_mission: Some(targets),
+            ..self
+        }
     }
 }
 
@@ -48,6 +61,7 @@ struct Host {
     state: DaemonState,
     sql: rusqlite::Connection,
     resolver: WorkspaceResolver,
+    runner: Runner<'static>,
 }
 
 impl World {
@@ -113,31 +127,46 @@ impl World {
             ..Default::default()
         };
         state.tables.projects.insert(PROJECT.into(), project);
-        let mission = v1::Mission {
-            project_id: PROJECT.into(),
-            target_folders: setup
-                .targets
-                .iter()
-                .map(|&folder| self.text(folder).to_owned())
-                .collect(),
-            ..Default::default()
-        };
-        state.tables.missions.insert(MISSION.into(), mission);
+        let mut runner = Runner::Mission(MISSION);
+        let mut missions = vec![(MISSION, setup.targets)];
+        if let Some(targets) = setup.other_mission {
+            missions.push((OTHER_MISSION, targets));
+            let agent = AgentMeta {
+                mission_id: OTHER_MISSION.into(),
+                ..Default::default()
+            };
+            state.internal.agents.insert(OTHER_AGENT.into(), agent);
+            runner = Runner::Agent(OTHER_AGENT);
+        }
+        for (id, targets) in missions {
+            let targets = targets.iter().map(|&folder| self.text(folder).to_owned());
+            let mission = v1::Mission {
+                project_id: PROJECT.into(),
+                target_folders: targets.collect(),
+                ..Default::default()
+            };
+            state.tables.missions.insert(id.into(), mission);
+        }
         Host {
             state,
             sql,
             resolver,
+            runner,
         }
     }
 
     fn launch(&self, host: &Host) -> Option<PathBuf> {
+        let mission_id = match host.runner {
+            Runner::Agent(id) => host.state.internal.agents[id].mission_id.as_str(),
+            Runner::Mission(id) => id,
+        };
         resolve_mission_or_project_workspace(
             &host.state,
             Some(&host.sql),
             Some(&host.resolver),
             Some(&self.state_dir),
             PROJECT,
-            Some(MISSION),
+            Some(mission_id),
         )
         .ok()
         .map(|resolved| crate::import::strip_windows_verbatim(&resolved.cwd))
@@ -155,7 +184,7 @@ fn attached(root: &Path, host: &Host) -> NativeBindingMeta {
 
 fn is_open(binding: &NativeBindingMeta, host: &Host) -> bool {
     binding
-        .is_current(&host.state, &host.sql, MISSION)
+        .is_current(&host.state, &host.sql, MISSION, host.runner)
         .expect("ledger")
 }
 
@@ -296,6 +325,24 @@ fn a_design_stays_open_only_while_launch_uses_its_folder_and_the_repo_binding_is
             false,
         ),
         (
+            "owner of another mission in the same folder",
+            setup(A, None, &[]),
+            setup(A, None, &[]).owned_from(&[]),
+            true,
+        ),
+        (
+            "owner of another mission in another folder",
+            setup(A, None, &[]),
+            setup(A, None, &[]).owned_from(&[1]),
+            false,
+        ),
+        (
+            "owner of another mission in the captured folder",
+            setup(A, None, &[1]),
+            setup(A, None, &[0]).owned_from(&[1]),
+            true,
+        ),
+        (
             "untracked target still bound",
             setup(None, A, &[0, 1]),
             setup(None, A, &[0, 1]).tracking(&[1]),
@@ -350,7 +397,7 @@ fn a_ledger_that_cannot_be_read_is_an_error_and_not_a_closed_gate() {
     host.sql
         .execute_batch("DROP TABLE project_tracked_folders")
         .expect("drop");
-    let check = binding.is_current(&host.state, &host.sql, MISSION);
+    let check = binding.is_current(&host.state, &host.sql, MISSION, host.runner);
     assert!(check.is_err(), "{check:?}");
     assert_eq!(world.launch(&host), None);
 }
@@ -389,4 +436,14 @@ fn only_a_complete_binding_of_the_current_format_is_read() {
         let read = read_native_binding(&sql, MISSION, "n1", 1).expect("query");
         assert_eq!(read, expected, "{stored}");
     }
+}
+
+#[test]
+fn an_owner_without_a_mission_closes_the_gate() {
+    let world = World::new();
+    let mut host = world.start(setup(A, None, &[]));
+    let binding = attached(&world.launch(&host).expect("launch"), &host);
+    assert!(is_open(&binding, &host));
+    host.runner = Runner::Agent("nobody");
+    assert!(!is_open(&binding, &host));
 }

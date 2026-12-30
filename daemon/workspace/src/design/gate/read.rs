@@ -5,7 +5,7 @@ use akort_proto::v1;
 use rusqlite::{OptionalExtension, params};
 
 use super::bound;
-use super::native::{NativeAttachment, NativeBindingMeta, SourceClaim, source_claim};
+use super::native::{NativeAttachment, NativeBindingMeta, Runner, SourceClaim, source_claim};
 use super::pass::WitnessPass;
 use super::revocation::read_waiver_revocation;
 use crate::authz::ReadScope;
@@ -296,6 +296,7 @@ pub fn get_design_gate(
                 &NativeAttachment {
                     plan_id: &meta.mission_id,
                     node_id,
+                    runner: Runner::of_node(node, &meta.mission_id),
                     revision,
                     artifact_kind: artifact_kind.as_deref(),
                     artifact_ref: artifact_ref.as_deref(),

@@ -12,7 +12,7 @@ use super::pass::{WitnessCheck, WitnessPass};
 use super::roots::configured_folders;
 use super::sql_failed;
 use crate::error::{Rejection, unsupported};
-use crate::harness::workspace::launch_folder;
+use crate::harness::workspace::{agent_mission_project, launch_folder};
 use crate::import::strip_windows_verbatim;
 use crate::state::DaemonState;
 use crate::storage::Tx;
@@ -36,16 +36,46 @@ pub struct NativeBindingMeta {
     pub witness: SourceWitness,
 }
 
+/// Whose session works on the node; launch takes the folder from the mission of that session.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Runner<'a> {
+    Agent(&'a str),
+    /// No agent yet: one of this mission.
+    Mission(&'a str),
+}
+
+impl<'a> Runner<'a> {
+    /// The node's owner, who may belong to another mission than the node.
+    pub(super) fn of_node(node: &'a v1::PlanNode, node_mission_id: &'a str) -> Self {
+        if node.owner.is_empty() {
+            Self::Mission(node_mission_id)
+        } else {
+            Self::Agent(&node.owner)
+        }
+    }
+
+    fn mission_and_project(self, state: &'a DaemonState) -> Option<(&'a str, &'a str)> {
+        match self {
+            Self::Agent(id) => agent_mission_project(state, id),
+            Self::Mission(id) => {
+                let mission = state.get::<v1::Mission>(id)?;
+                Some((id, mission.project_id.as_str()))
+            }
+        }
+    }
+}
+
 impl NativeBindingMeta {
-    /// Whether launch would still use `root` for the mission and the owner has not rebound the project's repo.
+    /// Whether launch would use `root` for `runner`, and the owner has not rebound the repo of the node's project.
     pub(super) fn is_current(
         &self,
         state: &DaemonState,
         sql: &rusqlite::Connection,
-        mission_id: &str,
+        node_mission_id: &str,
+        runner: Runner<'_>,
     ) -> Result<bool, rusqlite::Error> {
         let project_id = state
-            .get::<v1::Mission>(mission_id)
+            .get::<v1::Mission>(node_mission_id)
             .map(|mission| mission.project_id.as_str());
         if project_id != Some(self.project_id.as_str())
             || crate::docs::bound_root(sql, &self.project_id)? != self.repo_root
@@ -55,7 +85,15 @@ impl NativeBindingMeta {
         let Some(configured) = configured_folders(sql)? else {
             return Ok(false);
         };
-        let folder = launch_folder(state, sql, &configured, &self.project_id, mission_id)?;
+        let Some((mission_id, project_id)) = runner.mission_and_project(state) else {
+            tracing::warn!(
+                code = "design_runner_unknown",
+                ?runner,
+                "design gate stays closed: launch has no mission for this session"
+            );
+            return Ok(false);
+        };
+        let folder = launch_folder(state, sql, &configured, project_id, mission_id)?;
         Ok(folder == Some(strip_windows_verbatim(&self.root)))
     }
 }
@@ -119,6 +157,7 @@ pub(super) fn write_native_binding(
 pub(super) struct NativeAttachment<'a> {
     pub(super) plan_id: &'a str,
     pub(super) node_id: &'a str,
+    pub(super) runner: Runner<'a>,
     pub(super) revision: u64,
     pub(super) artifact_kind: Option<&'a str>,
     pub(super) artifact_ref: Option<&'a str>,
@@ -155,7 +194,7 @@ pub(super) fn source_claim(
     match stored {
         Some(binding)
             if binding.witness.files.contains_key(path)
-                && binding.is_current(state, sql, attachment.plan_id)? =>
+                && binding.is_current(state, sql, attachment.plan_id, attachment.runner)? =>
         {
             Ok(SourceClaim::Unchecked(binding))
         }

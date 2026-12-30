@@ -876,7 +876,7 @@ pub fn adopt_agent_fenced(
             Some(&node.id),
         ));
     }
-    crate::design::gate::check_design_gate(tx, &node, &scope)?;
+    crate::design::gate::check_design_gate_for_adopt(tx, &node, request.agent_id, &scope)?;
     let dirty_snapshot = if workspace_shared(tx.state(), request.agent_id) {
         dirty
     } else {
