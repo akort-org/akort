@@ -1,7 +1,7 @@
 //! Signed operator revocation relay: verify, dedupe, store verbatim, serve back.
 //!
-//! Retention, eviction and replay are isolated per `(environment_id, operator_pub_b64)`, so an
-//! unrelated self-signed signer can never evict a genuine signer's envelopes or nonces.
+//! Retention, eviction and replay are isolated per namespace and enrolled operator, so nobody else
+//! can evict a genuine operator's envelopes or nonces.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::net::IpAddr;
@@ -13,23 +13,19 @@ use crate::error::ApiError;
 use crate::metrics::Counter;
 use crate::state::AppState;
 use crate::wire::{
-    self, NsRevocationListQuery, RevocationAccepted, RevocationEnvelope, RevocationListQuery,
-    RevocationListResponse, SignerEnrolled, SignerEnrollment, is_valid_id,
+    self, NsRevocationListQuery, RevocationAccepted, RevocationEnvelope, RevocationListResponse,
+    SignerEnrolled, SignerEnrollment,
 };
 use crate::{crypto, ratelimit, read_body};
 
 pub const MAX_PER_SIGNER: usize = 256;
 pub const MAX_REPLAY_PER_SIGNER: usize = 1024;
-pub const MAX_SIGNERS_PER_ENVIRONMENT: usize = 16;
-/// Bounds v1 environments and, separately, v2 namespaces.
-pub const MAX_ENVIRONMENTS: usize = 10_000;
-pub const MAX_REVOCATIONS_TOTAL: usize = 100_000;
-/// Every stored envelope has a replay record, so this also bounds envelopes.
-pub const MAX_REPLAY_TOTAL: usize = 100_000;
-/// Each v2 namespace may hold this many envelopes and this many replay records outside the shared
+pub const MAX_SIGNERS_PER_NAMESPACE: usize = 16;
+pub const MAX_NAMESPACES: usize = 10_000;
+/// Each namespace may hold this many envelopes and this many replay records outside the shared
 /// pools, so a flood in other namespaces can never starve an enrolled operator's first posts.
 pub const NS_RESERVED_ENTRIES: usize = 8;
-/// v2 envelopes and replay records above the per-namespace reservations, across all namespaces.
+/// Envelopes and replay records above the per-namespace reservations, across all namespaces.
 pub const MAX_NS_SHARED_ENTRIES: usize = 10_000;
 pub const MAX_NS_SHARED_REPLAY: usize = 10_000;
 /// An enrollment's signed `issued_at_ms` must be in `[now - ENROLL_MAX_AGE_MS, now +
@@ -39,16 +35,15 @@ pub const MAX_NS_SHARED_REPLAY: usize = 10_000;
 /// honest enrollment, while a daemon's clock is only ever a little off.
 pub const ENROLL_MAX_AGE_MS: u64 = 5 * 60 * 1000;
 pub const ENROLL_MAX_SKEW_MS: u64 = 30 * 1000;
-/// Live v2 namespaces one source (IPv4 /32 or IPv6 /64) may have created. Namespaces are free to
+/// Live namespaces one source (IPv4 /32 or IPv6 /64) may have created. Namespaces are free to
 /// mint, and one live envelope makes a namespace unevictable, so without this one client could pin
 /// every slot.
 pub const MAX_LIVE_NAMESPACES_PER_SOURCE: usize = 16;
 /// Bounds the per-source table; it can only fill if every namespace slot is held.
-pub const MAX_TRACKED_SOURCES: usize = MAX_ENVIRONMENTS;
+pub const MAX_TRACKED_SOURCES: usize = MAX_NAMESPACES;
 const MAX_BODY_BYTES: usize = 4 * 1024;
 pub const REVOCATION_TTL_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 const GLOBAL_SWEEP_INTERVAL_MS: u64 = 60_000;
-const OPERATOR_KEY_BYTES: usize = 32;
 
 #[derive(Debug)]
 struct StoredRevocation {
@@ -121,23 +116,22 @@ impl SignerLog {
         removed
     }
 
-    /// Records one envelope and its nonce, filed by `now_ms`; true when no envelope was added to
-    /// the count because the signer's oldest was evicted to stay within [`MAX_PER_SIGNER`]. Both
+    /// Records one envelope and its nonce, filed by `now_ms`, evicting the signer's oldest
+    /// envelope to stay within [`MAX_PER_SIGNER`]. Both
     /// queues stay sorted by receipt time even if calls arrive out of order (clock steps), which
     /// the front-popping sweep relies on: an older record queued behind a newer one would
     /// otherwise outlive its expiry. The queues grow 1, 2, 4, ... instead of taking the four-slot
     /// minimum: signers are attacker-chosen, so tiny logs are the worst case.
-    fn push(&mut self, envelope: RevocationEnvelope, now_ms: u64) -> bool {
+    fn push(&mut self, envelope: RevocationEnvelope, now_ms: u64) {
         self.nonces.insert(envelope.nonce_b64.clone(), now_ms);
         grow_exact(&mut self.replay);
         let at = self.replay.partition_point(|(_, at)| *at <= now_ms);
         self.replay.insert(at, (envelope.nonce_b64.clone(), now_ms));
         let mut at = self.entries.partition_point(|r| r.received_at_ms <= now_ms);
-        let evicts = self.entries.len() >= MAX_PER_SIGNER;
-        if evicts {
+        if self.entries.len() >= MAX_PER_SIGNER {
             if at == 0 {
                 // Older than everything held, so it is the one a full log evicts.
-                return true;
+                return;
             }
             self.entries.pop_front();
             at -= 1;
@@ -150,7 +144,6 @@ impl SignerLog {
                 received_at_ms: now_ms,
             },
         );
-        evicts
     }
 
     /// Keeps capacity within twice the length: a log that was once full would otherwise keep its
@@ -166,65 +159,6 @@ impl SignerLog {
         if self.nonces.len() <= self.nonces.capacity() / 2 {
             self.nonces.shrink_to(self.nonces.len());
         }
-    }
-
-    fn live_entries(&self, now_ms: u64) -> usize {
-        self.entries
-            .iter()
-            .filter(|r| !expired(r.received_at_ms, now_ms))
-            .count()
-    }
-}
-
-#[derive(Debug, Default)]
-struct EnvLog {
-    signers: HashMap<String, SignerLog>,
-}
-
-impl EnvLog {
-    fn sweep(&mut self, now_ms: u64) -> Totals {
-        let mut removed = Totals::default();
-        self.signers.retain(|_, log| {
-            removed.add(log.sweep(now_ms));
-            !log.replay.is_empty()
-        });
-        removed
-    }
-}
-
-#[derive(Debug, Default)]
-struct RevocationInner {
-    by_env: HashMap<String, EnvLog>,
-    totals: Totals,
-    last_global_sweep_ms: u64,
-}
-
-impl RevocationInner {
-    fn sweep_all(&mut self, now_ms: u64) {
-        let mut removed = Totals::default();
-        self.by_env.retain(|_, log| {
-            removed.add(log.sweep(now_ms));
-            !log.signers.is_empty()
-        });
-        self.totals.sub(removed);
-        self.last_global_sweep_ms = now_ms;
-    }
-
-    fn sweep_env(&mut self, environment_id: &str, now_ms: u64) {
-        if let Some(log) = self.by_env.get_mut(environment_id) {
-            let removed = log.sweep(now_ms);
-            if log.signers.is_empty() {
-                self.by_env.remove(environment_id);
-            }
-            self.totals.sub(removed);
-        }
-    }
-
-    fn is_replay(&self, envelope: &RevocationEnvelope) -> bool {
-        self.by_env
-            .get(&envelope.environment_id)
-            .and_then(|env| env.signers.get(&envelope.operator_pub_b64))
-            .is_some_and(|log| log.nonces.contains_key(&envelope.nonce_b64))
     }
 }
 
@@ -256,7 +190,7 @@ impl Default for Limits {
     }
 }
 
-/// A v2 failure: a plain [`ApiError`], or the per-source quota, which has no `ApiError` code.
+/// A failure: a plain [`ApiError`], or the per-source quota, which has no `ApiError` code.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NsError {
     Api(ApiError),
@@ -324,7 +258,7 @@ fn release_slot(sources: &mut Sources, space: &mut Namespace) {
     }
 }
 
-/// One v2 namespace. Only operators enrolled by the namespace's `env_pub` may post into it.
+/// One namespace. Only operators enrolled by the namespace's `env_pub` may post into it.
 #[derive(Debug, Default)]
 struct Namespace {
     /// The source that enrolled this namespace. It is charged one quota slot (`holds_slot`) only
@@ -398,7 +332,7 @@ impl Namespace {
     }
 }
 
-/// v2 state, fully separate from v1: per-`ns` storage, replay and caps.
+/// Per-`ns` storage, replay and caps.
 #[derive(Debug, Default)]
 struct NsInner {
     by_ns: HashMap<String, Namespace>,
@@ -479,7 +413,6 @@ impl NsInner {
 
 #[derive(Debug, Default)]
 pub struct RevocationStore {
-    inner: Mutex<RevocationInner>,
     ns: Mutex<NsInner>,
     limits: Limits,
 }
@@ -498,7 +431,7 @@ impl RevocationStore {
     }
 
     pub fn responsive(&self) -> bool {
-        crate::state::lock_healthy(&self.inner) && crate::state::lock_healthy(&self.ns)
+        crate::state::lock_healthy(&self.ns)
     }
 
     fn lock_ns(&self) -> std::sync::MutexGuard<'_, NsInner> {
@@ -536,7 +469,7 @@ impl RevocationStore {
                 return Err(ApiError::Conflict("stale_enrollment").into());
             }
             if !space.operators.contains(operator_pub_b64)
-                && space.operators.len() >= MAX_SIGNERS_PER_ENVIRONMENT
+                && space.operators.len() >= MAX_SIGNERS_PER_NAMESPACE
             {
                 return Err(ApiError::Capacity.into());
             }
@@ -546,7 +479,7 @@ impl RevocationStore {
             reindex(idle, ns, space);
             return Ok(());
         }
-        if by_ns.len() >= MAX_ENVIRONMENTS && !inner.evict_idle() {
+        if by_ns.len() >= MAX_NAMESPACES && !inner.evict_idle() {
             return Err(ApiError::Capacity.into());
         }
         let mut space = Namespace {
@@ -561,7 +494,7 @@ impl RevocationStore {
         Ok(())
     }
 
-    /// Stores a signature-verified v2 envelope from an enrolled operator of `ns`. A namespace's
+    /// Stores a signature-verified envelope from an enrolled operator of `ns`. A namespace's
     /// first [`NS_RESERVED_ENTRIES`] envelopes and replay records never count against the shared
     /// pools, so other namespaces cannot lock an enrolled operator out. A namespace holding no
     /// envelope is not charged to its creating source; its first post charges one slot, or gets
@@ -668,8 +601,8 @@ impl RevocationStore {
         self.lock_ns().by_ns.len()
     }
 
-    /// Unexpired v2 envelopes per `environment_id`, summed across namespaces.
-    pub fn ns_counts_by_environment(&self, now_ms: u64) -> BTreeMap<String, usize> {
+    /// Unexpired envelopes per `environment_id`, summed across namespaces.
+    pub fn counts_by_environment(&self, now_ms: u64) -> BTreeMap<String, usize> {
         let inner = self.lock_ns();
         let mut counts = BTreeMap::new();
         let live = inner
@@ -685,168 +618,6 @@ impl RevocationStore {
         }
         counts
     }
-
-    fn lock(&self) -> std::sync::MutexGuard<'_, RevocationInner> {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    /// Stores a signature-verified envelope verbatim. Evicts the signer's oldest envelope past
-    /// 256; rejects with `Capacity` (global caps included) rather than evicting another signer or
-    /// forgetting a nonce. All rejections happen before any state is created.
-    pub fn insert(&self, envelope: RevocationEnvelope, now_ms: u64) -> Result<(), ApiError> {
-        self.insert_now(envelope, || now_ms)
-    }
-
-    /// [`insert`](Self::insert) reading the clock inside the critical section, so concurrent
-    /// posts are stamped in the order they are stored.
-    pub fn insert_now(
-        &self,
-        envelope: RevocationEnvelope,
-        now: impl FnOnce() -> u64,
-    ) -> Result<(), ApiError> {
-        let mut inner = self.lock();
-        let now_ms = now();
-        if now_ms.saturating_sub(inner.last_global_sweep_ms) >= GLOBAL_SWEEP_INTERVAL_MS {
-            inner.sweep_all(now_ms);
-        } else {
-            inner.sweep_env(&envelope.environment_id, now_ms);
-        }
-        if inner.is_replay(&envelope) {
-            return Err(ApiError::Conflict("replay"));
-        }
-        if inner.totals.entries >= MAX_REVOCATIONS_TOTAL || inner.totals.replay >= MAX_REPLAY_TOTAL
-        {
-            return Err(ApiError::Capacity);
-        }
-        if !inner.by_env.contains_key(&envelope.environment_id) {
-            if inner.by_env.len() >= MAX_ENVIRONMENTS {
-                inner.sweep_all(now_ms);
-            }
-            if inner.by_env.len() >= MAX_ENVIRONMENTS {
-                return Err(ApiError::Capacity);
-            }
-        }
-        let env_log = inner
-            .by_env
-            .entry(envelope.environment_id.clone())
-            .or_default();
-        let known_signer = env_log.signers.contains_key(&envelope.operator_pub_b64);
-        if !known_signer && env_log.signers.len() >= MAX_SIGNERS_PER_ENVIRONMENT {
-            return Err(ApiError::Capacity);
-        }
-        let log = env_log
-            .signers
-            .entry(envelope.operator_pub_b64.clone())
-            .or_default();
-        if log.nonces.contains_key(&envelope.nonce_b64) {
-            return Err(ApiError::Conflict("replay"));
-        }
-        if log.replay.len() >= MAX_REPLAY_PER_SIGNER {
-            return Err(ApiError::Capacity);
-        }
-        let evicted = log.push(envelope, now_ms);
-        inner.totals.add(Totals {
-            entries: usize::from(!evicted),
-            replay: 1,
-        });
-        Ok(())
-    }
-
-    /// Envelopes with `issued_at_ms >= since_ms`, sorted by `issued_at_ms` ascending; only
-    /// `operator_pub_b64`'s envelopes when given, otherwise all signers merged.
-    pub fn list(
-        &self,
-        environment_id: &str,
-        since_ms: Option<u64>,
-        operator_pub_b64: Option<&str>,
-        now_ms: u64,
-    ) -> Vec<RevocationEnvelope> {
-        let mut inner = self.lock();
-        inner.sweep_env(environment_id, now_ms);
-        let Some(env_log) = inner.by_env.get(environment_id) else {
-            return Vec::new();
-        };
-        let since = since_ms.unwrap_or(0);
-        let mut out: Vec<RevocationEnvelope> = env_log
-            .signers
-            .iter()
-            .filter(|(operator, _)| {
-                operator_pub_b64.is_none_or(|wanted| wanted == operator.as_str())
-            })
-            .flat_map(|(_, log)| log.entries.iter().map(|r| &r.envelope))
-            .filter(|e| e.issued_at_ms >= since)
-            .cloned()
-            .collect();
-        out.sort_by_key(|e| e.issued_at_ms);
-        out
-    }
-
-    /// Unexpired envelopes per environment across signers (TTL measured from `received_at_ms`).
-    pub fn counts_by_environment(&self, now_ms: u64) -> BTreeMap<String, usize> {
-        let inner = self.lock();
-        inner
-            .by_env
-            .iter()
-            .map(|(env, log)| {
-                let live = log.signers.values().map(|s| s.live_entries(now_ms)).sum();
-                (env.clone(), live)
-            })
-            .filter(|(_, n)| *n > 0)
-            .collect()
-    }
-}
-
-/// `POST /v1/revocations` → 202 `RevocationAccepted`. The body is read only after the per-IP
-/// rate-limit gate admits the request.
-pub async fn post(
-    state: web::Data<AppState>,
-    req: HttpRequest,
-    payload: web::Payload,
-) -> Result<HttpResponse, ApiError> {
-    ratelimit::admit(&state, &req)?;
-    let body = read_body(payload, MAX_BODY_BYTES).await?;
-    let envelope: RevocationEnvelope = wire::parse_json(&body)?;
-    envelope.validate()?;
-    let message = crypto::revocation_message(
-        &envelope.environment_id,
-        &envelope.device_id,
-        envelope.issued_at_ms,
-        &envelope.nonce_b64,
-    );
-    crypto::verify_ed25519(
-        &envelope.operator_pub_b64,
-        message.as_bytes(),
-        &envelope.signature_b64,
-    )
-    .map_err(|_| ApiError::BadSignature)?;
-    state.revocations.insert_now(envelope, || state.now_ms())?;
-    state.metrics.inc(Counter::Revocations);
-    Ok(HttpResponse::Accepted().json(RevocationAccepted { accepted: true }))
-}
-
-/// `GET /v1/revocations/{environment_id}?since_ms=&operator_pub_b64=` → 200 `RevocationListResponse`.
-pub async fn list(
-    state: web::Data<AppState>,
-    environment_id: web::Path<String>,
-    query: web::Query<RevocationListQuery>,
-) -> Result<HttpResponse, ApiError> {
-    let environment_id = environment_id.into_inner();
-    if !is_valid_id(&environment_id) {
-        return Err(ApiError::Validation("invalid_id"));
-    }
-    if let Some(operator) = query.operator_pub_b64.as_deref() {
-        let is_key = crypto::b64_decode(operator).is_ok_and(|b| b.len() == OPERATOR_KEY_BYTES);
-        if !is_key {
-            return Err(ApiError::Validation("invalid_query"));
-        }
-    }
-    let revocations = state.revocations.list(
-        &environment_id,
-        query.since_ms,
-        query.operator_pub_b64.as_deref(),
-        state.now_ms(),
-    );
-    Ok(HttpResponse::Ok().json(RevocationListResponse { revocations }))
 }
 
 fn namespace_path(ns: web::Path<String>) -> Result<String, ApiError> {
@@ -958,44 +729,8 @@ mod tests {
     use actix_web::test;
     use ed25519_dalek::{Signer, SigningKey};
 
-    fn signed(
-        sk: &SigningKey,
-        env: &str,
-        device: &str,
-        issued_at_ms: u64,
-        nonce: &str,
-    ) -> RevocationEnvelope {
-        let msg = crypto::revocation_message(env, device, issued_at_ms, nonce);
-        RevocationEnvelope {
-            environment_id: env.into(),
-            device_id: device.into(),
-            operator_pub_b64: crypto::b64_encode(sk.verifying_key().as_bytes()),
-            issued_at_ms,
-            nonce_b64: nonce.into(),
-            signature_b64: crypto::b64_encode(&sk.sign(msg.as_bytes()).to_bytes()),
-        }
-    }
-
-    fn key() -> SigningKey {
-        SigningKey::from_bytes(&[9u8; 32])
-    }
-
     fn nonce(i: usize) -> String {
         crypto::b64_encode(&(i as u64).to_be_bytes())
-    }
-
-    async fn post_env(
-        h: &TestHarness,
-        env: &RevocationEnvelope,
-    ) -> (StatusCode, serde_json::Value) {
-        let app = test::init_service(build_app(h.state.clone())).await;
-        let req = test::TestRequest::post()
-            .uri("/v1/revocations")
-            .set_json(env)
-            .to_request();
-        let resp = test::call_service(&app, req).await;
-        let status = resp.status();
-        (status, test::read_body_json(resp).await)
     }
 
     async fn get_list(h: &TestHarness, uri: &str) -> (StatusCode, serde_json::Value) {
@@ -1003,229 +738,6 @@ mod tests {
         let resp = test::call_service(&app, test::TestRequest::get().uri(uri).to_request()).await;
         let status = resp.status();
         (status, test::read_body_json(resp).await)
-    }
-
-    #[actix_web::test]
-    async fn good_signature_is_accepted_and_served_verbatim() {
-        let h = harness(Config::default());
-        let env = signed(&key(), "env1", "dev1", 10, &nonce(1));
-        let (status, body) = post_env(&h, &env).await;
-        assert_eq!(status, StatusCode::ACCEPTED);
-        assert_eq!(body, serde_json::json!({"accepted": true}));
-        assert_eq!(h.state.metrics.get(Counter::Revocations), 1);
-
-        let (status, body) = get_list(&h, "/v1/revocations/env1").await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(body, serde_json::json!({"revocations": [env]}));
-        let (_, other) = get_list(&h, "/v1/revocations/env2").await;
-        assert_eq!(other, serde_json::json!({"revocations": []}));
-    }
-
-    #[actix_web::test]
-    async fn bad_or_tampered_signature_is_rejected() {
-        let h = harness(Config::default());
-        let good = signed(&key(), "env1", "dev1", 10, &nonce(1));
-
-        let tampered = [
-            RevocationEnvelope {
-                device_id: "dev2".into(),
-                ..good.clone()
-            },
-            RevocationEnvelope {
-                issued_at_ms: 11,
-                ..good.clone()
-            },
-            RevocationEnvelope {
-                environment_id: "env2".into(),
-                ..good.clone()
-            },
-            RevocationEnvelope {
-                operator_pub_b64: crypto::b64_encode(
-                    SigningKey::from_bytes(&[3u8; 32])
-                        .verifying_key()
-                        .as_bytes(),
-                ),
-                ..good.clone()
-            },
-            RevocationEnvelope {
-                signature_b64: "AAAA".into(),
-                ..good.clone()
-            },
-            RevocationEnvelope {
-                operator_pub_b64: "not*base64".into(),
-                ..good.clone()
-            },
-        ];
-        for env in tampered {
-            let (status, body) = post_env(&h, &env).await;
-            assert_eq!(status, StatusCode::BAD_REQUEST);
-            assert_eq!(body, serde_json::json!({"error": "bad_signature"}));
-        }
-        assert_eq!(h.state.metrics.get(Counter::Revocations), 0);
-        assert!(
-            h.state
-                .revocations
-                .list("env1", None, None, h.state.now_ms())
-                .is_empty()
-        );
-    }
-
-    #[actix_web::test]
-    async fn invalid_ids_and_nonce_are_validation_errors() {
-        let h = harness(Config::default());
-        let bad_id = signed(&key(), "env/1", "dev1", 10, &nonce(1));
-        let (status, body) = post_env(&h, &bad_id).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert_eq!(body["error"], "invalid_id");
-        let bad_nonce = signed(&key(), "env1", "dev1", 10, "!!");
-        let (status, body) = post_env(&h, &bad_nonce).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert_eq!(body["error"], "invalid_nonce");
-        let (status, body) = get_list(&h, "/v1/revocations/env%2F1").await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert_eq!(body["error"], "invalid_id");
-    }
-
-    #[actix_web::test]
-    async fn replayed_nonce_conflicts_per_environment() {
-        let h = harness(Config::default());
-        let first = signed(&key(), "env1", "dev1", 10, &nonce(1));
-        assert_eq!(post_env(&h, &first).await.0, StatusCode::ACCEPTED);
-        let (status, body) = post_env(&h, &first).await;
-        assert_eq!(status, StatusCode::CONFLICT);
-        assert_eq!(body, serde_json::json!({"error": "replay"}));
-        let same_nonce_new_device = signed(&key(), "env1", "dev2", 11, &nonce(1));
-        assert_eq!(
-            post_env(&h, &same_nonce_new_device).await.0,
-            StatusCode::CONFLICT
-        );
-        let other_env = signed(&key(), "env2", "dev1", 10, &nonce(1));
-        assert_eq!(post_env(&h, &other_env).await.0, StatusCode::ACCEPTED);
-        assert_eq!(h.state.metrics.get(Counter::Revocations), 2);
-    }
-
-    #[actix_web::test]
-    async fn oldest_is_evicted_past_the_per_signer_bound() {
-        let store = RevocationStore::new();
-        let sk = key();
-        for i in 0..=MAX_PER_SIGNER {
-            store
-                .insert(signed(&sk, "env1", "dev", i as u64, &nonce(i)), 1_000)
-                .unwrap();
-        }
-        let all = store.list("env1", None, None, 1_000);
-        assert_eq!(all.len(), MAX_PER_SIGNER);
-        assert_eq!(all.first().unwrap().issued_at_ms, 1);
-        assert_eq!(all.last().unwrap().issued_at_ms, MAX_PER_SIGNER as u64);
-        assert_eq!(store.counts_by_environment(1_000)["env1"], MAX_PER_SIGNER);
-    }
-
-    #[actix_web::test]
-    async fn replay_is_rejected_after_envelope_eviction_within_ttl() {
-        let store = RevocationStore::new();
-        let sk = key();
-        for i in 0..=MAX_PER_SIGNER {
-            store
-                .insert(signed(&sk, "env1", "dev", i as u64, &nonce(i)), 1_000)
-                .unwrap();
-        }
-        let evicted = signed(&sk, "env1", "dev", 0, &nonce(0));
-        assert_eq!(
-            store.insert(evicted.clone(), 2_000).unwrap_err(),
-            ApiError::Conflict("replay")
-        );
-        let almost = 1_000 + REVOCATION_TTL_MS - 1;
-        assert_eq!(
-            store.insert(evicted.clone(), almost).unwrap_err(),
-            ApiError::Conflict("replay")
-        );
-        store.insert(evicted, 1_000 + REVOCATION_TTL_MS).unwrap();
-    }
-
-    #[actix_web::test]
-    async fn replay_table_full_rejects_with_capacity_instead_of_forgetting() {
-        let store = RevocationStore::new();
-        let sk = key();
-        for i in 0..MAX_REPLAY_PER_SIGNER {
-            store
-                .insert(signed(&sk, "env1", "dev", i as u64, &nonce(i)), 1_000)
-                .unwrap();
-        }
-        let next = MAX_REPLAY_PER_SIGNER;
-        assert_eq!(
-            store
-                .insert(signed(&sk, "env1", "dev", 0, &nonce(next)), 1_000)
-                .unwrap_err(),
-            ApiError::Capacity
-        );
-        assert_eq!(
-            store
-                .insert(signed(&sk, "env1", "dev", 0, &nonce(0)), 1_000)
-                .unwrap_err(),
-            ApiError::Conflict("replay")
-        );
-        store
-            .insert(
-                signed(&sk, "env1", "dev", 0, &nonce(next)),
-                1_000 + REVOCATION_TTL_MS,
-            )
-            .unwrap();
-    }
-
-    #[actix_web::test]
-    async fn foreign_signer_flood_cannot_evict_the_genuine_signer() {
-        let store = RevocationStore::new();
-        let genuine = key();
-        let genuine_env = signed(&genuine, "env1", "victim", 7, &nonce(0));
-        store.insert(genuine_env.clone(), 1_000).unwrap();
-        let attacker = SigningKey::from_bytes(&[4u8; 32]);
-        for i in 0..(MAX_REPLAY_PER_SIGNER + 10) {
-            let _ = store.insert(signed(&attacker, "env1", "dev", i as u64, &nonce(i)), 1_001);
-        }
-        let mine = store.list("env1", None, Some(&genuine_env.operator_pub_b64), 1_002);
-        assert_eq!(mine, vec![genuine_env.clone()]);
-        assert_eq!(
-            store.insert(genuine_env, 1_002).unwrap_err(),
-            ApiError::Conflict("replay")
-        );
-        let attacker_count = store.list("env1", None, None, 1_002).len() - 1;
-        assert_eq!(attacker_count, MAX_PER_SIGNER);
-    }
-
-    #[actix_web::test]
-    async fn signer_count_is_bounded_without_evicting_existing_signers() {
-        let store = RevocationStore::new();
-        let signers: Vec<SigningKey> = (0..=MAX_SIGNERS_PER_ENVIRONMENT as u8)
-            .map(|i| SigningKey::from_bytes(&[100 + i; 32]))
-            .collect();
-        for (i, sk) in signers.iter().take(MAX_SIGNERS_PER_ENVIRONMENT).enumerate() {
-            store
-                .insert(signed(sk, "env1", "dev", i as u64, &nonce(i)), 1_000)
-                .unwrap();
-        }
-        let newcomer = signers.last().unwrap();
-        assert_eq!(
-            store
-                .insert(signed(newcomer, "env1", "dev", 99, &nonce(99)), 1_000)
-                .unwrap_err(),
-            ApiError::Capacity
-        );
-        assert_eq!(
-            store.list("env1", None, None, 1_000).len(),
-            MAX_SIGNERS_PER_ENVIRONMENT
-        );
-        store
-            .insert(signed(&signers[0], "env1", "dev", 50, &nonce(50)), 1_000)
-            .unwrap();
-        store
-            .insert(signed(newcomer, "env2", "dev", 99, &nonce(99)), 1_000)
-            .unwrap();
-        store
-            .insert(
-                signed(newcomer, "env1", "dev", 99, &nonce(99)),
-                1_000 + REVOCATION_TTL_MS,
-            )
-            .unwrap();
     }
 
     fn raw(env: &str, operator: &str, i: usize) -> RevocationEnvelope {
@@ -1237,233 +749,6 @@ mod tests {
             nonce_b64: nonce(i),
             signature_b64: String::new(),
         }
-    }
-
-    #[actix_web::test]
-    async fn global_cap_rejects_without_evicting_or_creating_state() {
-        let store = RevocationStore::new();
-        let signers = MAX_REVOCATIONS_TOTAL / MAX_ENVIRONMENTS;
-        for e in 0..MAX_ENVIRONMENTS {
-            for s in 0..signers {
-                store
-                    .insert(raw(&format!("e{e}"), &format!("s{s}"), 1), 1_000)
-                    .unwrap();
-            }
-        }
-        assert_eq!(store.lock().totals.entries, MAX_REVOCATIONS_TOTAL);
-
-        let newcomer = raw("e0", "s0", 2);
-        assert_eq!(
-            store.insert(newcomer.clone(), 1_001).unwrap_err(),
-            ApiError::Capacity
-        );
-        assert_eq!(
-            store.insert(raw("e0", "s0", 1), 1_001).unwrap_err(),
-            ApiError::Conflict("replay")
-        );
-        assert_eq!(
-            store.insert(raw("fresh", "s0", 1), 1_001).unwrap_err(),
-            ApiError::Capacity
-        );
-        {
-            let inner = store.lock();
-            assert_eq!(inner.by_env.len(), MAX_ENVIRONMENTS);
-            assert!(!inner.by_env.contains_key("fresh"));
-            assert_eq!(inner.totals.entries, MAX_REVOCATIONS_TOTAL);
-            assert_eq!(inner.totals.replay, MAX_REPLAY_TOTAL);
-        }
-        assert_eq!(store.list("e0", None, None, 1_001).len(), signers);
-
-        store.insert(newcomer, 1_000 + REVOCATION_TTL_MS).unwrap();
-        assert_eq!(store.lock().totals.entries, 1);
-    }
-
-    #[actix_web::test]
-    async fn totals_track_eviction_and_expiry() {
-        let store = RevocationStore::new();
-        let sk = key();
-        for i in 0..=MAX_PER_SIGNER {
-            store
-                .insert(signed(&sk, "env1", "dev", i as u64, &nonce(i)), 1_000)
-                .unwrap();
-        }
-        let totals = store.lock().totals;
-        assert_eq!(totals.entries, MAX_PER_SIGNER);
-        assert_eq!(totals.replay, MAX_PER_SIGNER + 1);
-        store.list("env1", None, None, 1_000 + REVOCATION_TTL_MS);
-        let totals = store.lock().totals;
-        assert_eq!((totals.entries, totals.replay), (0, 0));
-    }
-
-    #[actix_web::test]
-    async fn post_is_rate_limited_per_ip_before_the_body_is_read() {
-        let h = harness(Config::default());
-        for i in 0..ratelimit::BUCKET_CAPACITY as usize {
-            let env = signed(&key(), "env1", "dev1", i as u64, &nonce(i));
-            assert_eq!(post_env(&h, &env).await.0, StatusCode::ACCEPTED);
-        }
-        let env = signed(&key(), "env1", "dev1", 99, &nonce(99));
-        let app = test::init_service(build_app(h.state.clone())).await;
-        let req = test::TestRequest::post()
-            .uri("/v1/revocations")
-            .set_json(&env)
-            .to_request();
-        let resp = test::call_service(&app, req).await;
-        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
-        assert!(resp.headers().contains_key("retry-after"));
-        let body: serde_json::Value = test::read_body_json(resp).await;
-        assert_eq!(body["error"], "rate_limited");
-        assert_eq!(h.state.metrics.get(Counter::RateLimited), 1);
-        assert_eq!(
-            h.state.metrics.get(Counter::Revocations),
-            u64::from(ratelimit::BUCKET_CAPACITY)
-        );
-
-        h.clock.advance(ratelimit::BUCKET_REFILL_WINDOW_MS);
-        assert_eq!(post_env(&h, &env).await.0, StatusCode::ACCEPTED);
-    }
-
-    #[actix_web::test]
-    async fn oversized_body_is_payload_too_large() {
-        let h = harness(Config::default());
-        let app = test::init_service(build_app(h.state.clone())).await;
-        let req = test::TestRequest::post()
-            .uri("/v1/revocations")
-            .set_payload(vec![b'x'; MAX_BODY_BYTES + 1])
-            .to_request();
-        let resp = test::call_service(&app, req).await;
-        assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
-        let body: serde_json::Value = test::read_body_json(resp).await;
-        assert_eq!(body["error"], "payload_too_large");
-    }
-
-    #[actix_web::test]
-    async fn operator_filter_returns_only_that_signer_and_validates_the_key() {
-        let h = harness(Config::default());
-        let a = key();
-        let b = SigningKey::from_bytes(&[5u8; 32]);
-        let env_a = signed(&a, "env1", "dev1", 20, &nonce(1));
-        let env_b = signed(&b, "env1", "dev1", 10, &nonce(2));
-        assert_eq!(post_env(&h, &env_a).await.0, StatusCode::ACCEPTED);
-        assert_eq!(post_env(&h, &env_b).await.0, StatusCode::ACCEPTED);
-
-        let (_, merged) = get_list(&h, "/v1/revocations/env1").await;
-        assert_eq!(merged, serde_json::json!({"revocations": [env_b, env_a]}));
-        let uri = format!(
-            "/v1/revocations/env1?operator_pub_b64={}",
-            env_a.operator_pub_b64
-        );
-        let (status, only_a) = get_list(&h, &uri).await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(only_a, serde_json::json!({"revocations": [env_a]}));
-        let unknown = format!(
-            "/v1/revocations/env1?operator_pub_b64={}",
-            crypto::b64_encode(&[8u8; 32])
-        );
-        let (status, none) = get_list(&h, &unknown).await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(none, serde_json::json!({"revocations": []}));
-
-        for bad in ["!!", &crypto::b64_encode(&[1u8; 31])] {
-            let (status, body) =
-                get_list(&h, &format!("/v1/revocations/env1?operator_pub_b64={bad}")).await;
-            assert_eq!(status, StatusCode::BAD_REQUEST);
-            assert_eq!(body["error"], "invalid_query");
-        }
-    }
-
-    #[actix_web::test]
-    async fn entries_expire_thirty_days_after_receipt() {
-        let store = RevocationStore::new();
-        let sk = key();
-        store
-            .insert(signed(&sk, "env1", "dev", 5, &nonce(1)), 1_000)
-            .unwrap();
-        let almost = 1_000 + REVOCATION_TTL_MS - 1;
-        assert_eq!(store.list("env1", None, None, almost).len(), 1);
-        assert_eq!(store.counts_by_environment(almost).len(), 1);
-        let expired = 1_000 + REVOCATION_TTL_MS;
-        assert!(store.counts_by_environment(expired).is_empty());
-        assert!(store.list("env1", None, None, expired).is_empty());
-        assert!(store.lock().by_env.is_empty());
-        store
-            .insert(signed(&sk, "env1", "dev", 5, &nonce(1)), expired)
-            .unwrap();
-    }
-
-    #[actix_web::test]
-    async fn global_sweep_drops_expired_environments_on_insert() {
-        let store = RevocationStore::new();
-        let sk = key();
-        store
-            .insert(signed(&sk, "old", "dev", 1, &nonce(1)), 1_000)
-            .unwrap();
-        let later = 1_000 + REVOCATION_TTL_MS + GLOBAL_SWEEP_INTERVAL_MS;
-        store
-            .insert(signed(&sk, "new", "dev", 2, &nonce(2)), later)
-            .unwrap();
-        let inner = store.lock();
-        assert!(!inner.by_env.contains_key("old"));
-        assert!(inner.by_env.contains_key("new"));
-    }
-
-    #[actix_web::test]
-    async fn environment_count_is_bounded() {
-        let store = RevocationStore::new();
-        let sk = key();
-        for i in 0..MAX_ENVIRONMENTS {
-            store
-                .insert(signed(&sk, &format!("e{i}"), "dev", 1, &nonce(1)), 1_000)
-                .unwrap();
-        }
-        let err = store
-            .insert(signed(&sk, "overflow", "dev", 1, &nonce(1)), 1_000)
-            .unwrap_err();
-        assert_eq!(err, ApiError::Capacity);
-        store
-            .insert(signed(&sk, "e0", "dev2", 2, &nonce(2)), 1_000)
-            .unwrap();
-        let later = 1_000 + REVOCATION_TTL_MS;
-        store
-            .insert(signed(&sk, "overflow", "dev", 1, &nonce(1)), later)
-            .unwrap();
-    }
-
-    #[actix_web::test]
-    async fn list_filters_by_since_and_sorts_by_issued_at() {
-        let h = harness(Config::default());
-        let sk = key();
-        for (i, issued) in [30u64, 10, 20].into_iter().enumerate() {
-            let env = signed(&sk, "env1", "dev1", issued, &nonce(i));
-            assert_eq!(post_env(&h, &env).await.0, StatusCode::ACCEPTED);
-        }
-        let issued = |body: &serde_json::Value| -> Vec<u64> {
-            body["revocations"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|e| e["issued_at_ms"].as_u64().unwrap())
-                .collect()
-        };
-        let (_, all) = get_list(&h, "/v1/revocations/env1").await;
-        assert_eq!(issued(&all), [10, 20, 30]);
-        let (_, since) = get_list(&h, "/v1/revocations/env1?since_ms=20").await;
-        assert_eq!(issued(&since), [20, 30]);
-        let (_, none) = get_list(&h, "/v1/revocations/env1?since_ms=31").await;
-        assert!(issued(&none).is_empty());
-        let (status, body) = get_list(&h, "/v1/revocations/env1?since_ms=abc").await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert_eq!(body["error"], "invalid_query");
-    }
-
-    #[actix_web::test]
-    async fn expired_entries_are_not_served_after_clock_advance() {
-        let h = harness(Config::default());
-        let env = signed(&key(), "env1", "dev1", 10, &nonce(1));
-        assert_eq!(post_env(&h, &env).await.0, StatusCode::ACCEPTED);
-        h.clock.advance(REVOCATION_TTL_MS);
-        let (_, body) = get_list(&h, "/v1/revocations/env1").await;
-        assert_eq!(body, serde_json::json!({"revocations": []}));
     }
 
     mod v2 {
@@ -1565,8 +850,15 @@ mod tests {
                 get_list(&h, &format!("/v2/ns/{ns}/revocations?since_ms=10")).await;
             assert_eq!(status, StatusCode::OK);
             assert_eq!(body, serde_json::json!({"revocations": [envelope]}));
-            let (status, _) = post(&h, &format!("/v2/ns/{ns}/revocations"), &envelope).await;
-            assert_eq!(status, StatusCode::CONFLICT);
+            let same_nonce = signed_v2(&op, &ns, "env-a", "dev-2", 2);
+            for replay in [&envelope, &same_nonce] {
+                let (status, body) = post(&h, &format!("/v2/ns/{ns}/revocations"), replay).await;
+                assert_eq!(
+                    (status, body),
+                    (StatusCode::CONFLICT, serde_json::json!({"error": "replay"}))
+                );
+            }
+            assert_eq!(h.state.metrics.get(Counter::Revocations), 1);
         }
 
         #[actix_web::test]
@@ -1659,35 +951,6 @@ mod tests {
 
             let (_, body) = get_list(&h, &format!("/v2/ns/{ns}/revocations")).await;
             assert_eq!(body, serde_json::json!({"revocations": []}));
-            let (_, body) = get_list(&h, "/v1/revocations/env-a").await;
-            assert_eq!(
-                body,
-                serde_json::json!({"revocations": []}),
-                "v1 never sees v2 state"
-            );
-        }
-
-        #[actix_web::test]
-        async fn legacy_v1_post_is_invisible_to_v2() {
-            let h = harness(Config::default());
-            let (env, op) = keys();
-            let ns = ns_of(&env);
-            post(
-                &h,
-                &format!("/v2/ns/{ns}/signers"),
-                &enrollment(&env, &ns, &op, 1),
-            )
-            .await;
-            let v1 = signed(&op, "env-a", "dev-1", 10, &nonce(2));
-            assert_eq!(post_env(&h, &v1).await.0, StatusCode::ACCEPTED);
-            let (_, body) = get_list(&h, &format!("/v2/ns/{ns}/revocations")).await;
-            assert_eq!(body, serde_json::json!({"revocations": []}));
-            let (status, _) = post(&h, &format!("/v2/ns/{ns}/revocations"), &v1).await;
-            assert_eq!(
-                status,
-                StatusCode::BAD_REQUEST,
-                "a v1 signature is not a v2 signature"
-            );
         }
 
         #[actix_web::test]
@@ -1751,7 +1014,7 @@ mod tests {
         fn operator_count_is_bounded_per_namespace() {
             let ns = "a".repeat(64);
             let store = open_store();
-            for i in 0..MAX_SIGNERS_PER_ENVIRONMENT {
+            for i in 0..MAX_SIGNERS_PER_NAMESPACE {
                 store
                     .enroll(src(), &ns, &format!("op{i}"), NOW + i as u64 + 1, NOW)
                     .unwrap();
@@ -1766,17 +1029,17 @@ mod tests {
         #[::core::prelude::v1::test]
         fn idle_namespaces_never_block_a_new_origin() {
             let store = open_store();
-            enroll_idle(&store, MAX_ENVIRONMENTS);
-            assert_eq!(idle_len(&store), MAX_ENVIRONMENTS);
+            enroll_idle(&store, MAX_NAMESPACES);
+            assert_eq!(idle_len(&store), MAX_NAMESPACES);
 
             // Re-enrolling the oldest namespace makes it the most recently active.
-            let later = NOW + MAX_ENVIRONMENTS as u64;
+            let later = NOW + MAX_NAMESPACES as u64;
             store.enroll(src(), &ns_n(0), "op", later, later).unwrap();
             store
                 .enroll(src(), "f".repeat(64).as_str(), "op", later + 1, later + 1)
                 .unwrap();
-            assert_eq!(store.namespace_count(), MAX_ENVIRONMENTS);
-            assert_eq!(idle_len(&store), MAX_ENVIRONMENTS);
+            assert_eq!(store.namespace_count(), MAX_NAMESPACES);
+            assert_eq!(idle_len(&store), MAX_NAMESPACES);
             assert!(store.list_ns(&ns_n(0), None, later + 2).is_ok());
             assert_eq!(
                 store.list_ns(&ns_n(1), None, later + 2),
@@ -1788,7 +1051,7 @@ mod tests {
         #[::core::prelude::v1::test]
         fn namespaces_with_live_envelopes_are_never_evicted() {
             let store = open_store();
-            for i in 0..MAX_ENVIRONMENTS {
+            for i in 0..MAX_NAMESPACES {
                 store.enroll(src(), &ns_n(i), "op", NOW + 1, NOW).unwrap();
                 store.insert_ns(&ns_n(i), raw("e", "op", i), NOW).unwrap();
             }
@@ -1798,7 +1061,7 @@ mod tests {
                 store.enroll(src(), &newcomer, "op", NOW + 1, NOW),
                 Err(ApiError::Capacity.into())
             );
-            assert_eq!(store.namespace_count(), MAX_ENVIRONMENTS);
+            assert_eq!(store.namespace_count(), MAX_NAMESPACES);
             assert_eq!(
                 store.list_ns(&newcomer, None, NOW),
                 Err(ApiError::Forbidden("signer_not_enrolled")),
@@ -1810,8 +1073,8 @@ mod tests {
             store
                 .enroll(src(), &newcomer, "op", expired, expired)
                 .unwrap();
-            assert_eq!(store.namespace_count(), MAX_ENVIRONMENTS);
-            assert_eq!(idle_len(&store), MAX_ENVIRONMENTS);
+            assert_eq!(store.namespace_count(), MAX_NAMESPACES);
+            assert_eq!(idle_len(&store), MAX_NAMESPACES);
         }
 
         #[::core::prelude::v1::test]
@@ -2000,7 +1263,7 @@ mod tests {
         #[::core::prelude::v1::test]
         fn expired_but_unswept_envelopes_cause_no_false_capacity() {
             let store = open_store();
-            for i in 0..MAX_ENVIRONMENTS {
+            for i in 0..MAX_NAMESPACES {
                 store.enroll(src(), &ns_n(i), "op", NOW + 1, NOW).unwrap();
                 store.insert_ns(&ns_n(i), raw("e", "op", i), NOW).unwrap();
             }
@@ -2011,7 +1274,7 @@ mod tests {
             store
                 .enroll(src(), &newcomer, "op", due, due)
                 .expect("every namespace is idle at `due`, so one is evicted instead of a 503");
-            assert_eq!(store.namespace_count(), MAX_ENVIRONMENTS);
+            assert_eq!(store.namespace_count(), MAX_NAMESPACES);
             assert_indexes_consistent(&store);
 
             let store = RevocationStore::new();
@@ -2085,11 +1348,11 @@ mod tests {
             let store = open_store();
             let (victim, other) = (ns_n(0), "f".repeat(64));
             store.enroll(src(), &victim, "op", NOW, NOW).unwrap();
-            for i in 1..MAX_ENVIRONMENTS {
+            for i in 1..MAX_NAMESPACES {
                 let at = NOW + i as u64;
                 store.enroll(src(), &ns_n(i), "op", at, at).unwrap();
             }
-            let later = NOW + 1 + MAX_ENVIRONMENTS as u64;
+            let later = NOW + 1 + MAX_NAMESPACES as u64;
             store.enroll(src(), &other, "op", later, later).unwrap();
             assert_eq!(
                 store.list_ns(&victim, None, later),
@@ -2118,12 +1381,12 @@ mod tests {
             loop {
                 let ns = ns_n(used);
                 used += 1;
-                for o in 0..MAX_SIGNERS_PER_ENVIRONMENT {
+                for o in 0..MAX_SIGNERS_PER_NAMESPACE {
                     store
                         .enroll(src(), &ns, &format!("op{o}"), NOW + o as u64 + 1, NOW)
                         .unwrap();
                 }
-                for o in 0..MAX_SIGNERS_PER_ENVIRONMENT {
+                for o in 0..MAX_SIGNERS_PER_NAMESPACE {
                     for i in 0..MAX_PER_SIGNER {
                         let envelope = raw("e", &format!("op{o}"), i);
                         match store.insert_ns(&ns, envelope, NOW) {
@@ -2258,7 +1521,7 @@ mod tests {
             for i in 0..MAX_PER_SIGNER {
                 log.push(raw("e", "op", i), 5_000 + i as u64);
             }
-            assert!(log.push(raw("e", "op", 9_000), 1_000));
+            log.push(raw("e", "op", 9_000), 1_000);
             assert_eq!(log.entries.len(), MAX_PER_SIGNER);
             assert_eq!(log.entries[0].received_at_ms, 5_000);
             assert_eq!(
@@ -2270,19 +1533,6 @@ mod tests {
 
         #[::core::prelude::v1::test]
         fn stores_expire_a_record_stored_after_a_newer_one() {
-            let store = RevocationStore::new();
-            let sk = key();
-            store
-                .insert(signed(&sk, "env1", "dev", 1, &nonce(1)), 2_000)
-                .unwrap();
-            store
-                .insert(signed(&sk, "env1", "dev", 2, &nonce(2)), 1_000)
-                .unwrap();
-            let listed = store.list("env1", None, None, 1_000 + REVOCATION_TTL_MS);
-            assert_eq!(listed.len(), 1);
-            assert_eq!(listed[0].issued_at_ms, 1);
-            assert_eq!(store.lock().totals.entries, 1);
-
             let store = open_store();
             let ns = ns_n(1);
             store.enroll(src(), &ns, "op", NOW, NOW).unwrap();
@@ -2305,42 +1555,180 @@ mod tests {
             store.enroll(src(), &ns, "op", NOW, NOW).unwrap();
             store
                 .insert_ns_now(&ns, raw("e", "op", 1), || {
-                    assert!(store.ns.try_lock().is_err(), "v2 lock is held");
-                    NOW
-                })
-                .unwrap();
-            store
-                .insert_now(raw("e", "op", 1), || {
-                    assert!(store.inner.try_lock().is_err(), "v1 lock is held");
+                    assert!(store.ns.try_lock().is_err(), "the lock is held");
                     NOW
                 })
                 .unwrap();
         }
 
-        #[::core::prelude::v1::test]
-        fn v1_signer_logs_shrink_and_empty_logs_are_dropped() {
-            let store = open_store();
-            let sk = key();
-            let last = MAX_REPLAY_PER_SIGNER - 1;
-            for i in 0..last {
-                store
-                    .insert(signed(&sk, "env1", "dev", i as u64, &nonce(i)), 1_000)
-                    .unwrap();
-            }
-            let late = 1_000 + REVOCATION_TTL_MS - 1;
-            store
-                .insert(signed(&sk, "env1", "dev", 1, &nonce(last)), late)
+        /// Enrolls `op` in the store directly, leaving the per-IP bucket full.
+        fn enrolled(h: &TestHarness) -> (SigningKey, String, String) {
+            let (env, op) = keys();
+            let ns = ns_of(&env);
+            h.state
+                .revocations
+                .enroll(src(), &ns, &pub_b64(&op), NOW, NOW)
                 .unwrap();
-            store.list("env1", None, None, 1_000 + REVOCATION_TTL_MS);
-            {
-                let inner = store.lock();
-                let log = inner.by_env["env1"].signers.values().next().unwrap();
-                assert_eq!(log.replay.len(), 1);
-                assert!(log.replay.capacity() < MAX_REPLAY_PER_SIGNER / 4);
-                assert!(log.entries.capacity() < MAX_PER_SIGNER / 4);
+            let uri = format!("/v2/ns/{ns}/revocations");
+            (op, ns, uri)
+        }
+
+        #[actix_web::test]
+        async fn bad_or_tampered_signature_is_rejected() {
+            let h = harness(Config::default());
+            let (op, ns, uri) = enrolled(&h);
+            let good = signed_v2(&op, &ns, "env1", "dev1", 1);
+            let tampered = [
+                RevocationEnvelope {
+                    device_id: "dev2".into(),
+                    ..good.clone()
+                },
+                RevocationEnvelope {
+                    issued_at_ms: 11,
+                    ..good.clone()
+                },
+                RevocationEnvelope {
+                    environment_id: "env2".into(),
+                    ..good.clone()
+                },
+                RevocationEnvelope {
+                    nonce_b64: nonce(2),
+                    ..good.clone()
+                },
+                RevocationEnvelope {
+                    operator_pub_b64: pub_b64(&SigningKey::from_bytes(&[3; 32])),
+                    ..good.clone()
+                },
+                RevocationEnvelope {
+                    signature_b64: "AAAA".into(),
+                    ..good.clone()
+                },
+                RevocationEnvelope {
+                    operator_pub_b64: "not*base64".into(),
+                    ..good.clone()
+                },
+            ];
+            for envelope in tampered {
+                let (status, body) = post(&h, &uri, &envelope).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST);
+                assert_eq!(body, serde_json::json!({"error": "bad_signature"}));
             }
-            store.list("env1", None, None, late + REVOCATION_TTL_MS);
-            assert!(store.lock().by_env.is_empty());
+            assert_eq!(h.state.metrics.get(Counter::Revocations), 0);
+            assert_eq!(h.state.revocations.list_ns(&ns, None, NOW), Ok(vec![]));
+        }
+
+        #[actix_web::test]
+        async fn invalid_ids_and_nonce_are_validation_errors() {
+            let h = harness(Config::default());
+            let (op, ns, uri) = enrolled(&h);
+            let good = signed_v2(&op, &ns, "env1", "dev1", 1);
+            let bad_env = signed_v2(&op, &ns, "env/1", "dev1", 1);
+            let bad_device = signed_v2(&op, &ns, "env1", "dev/1", 1);
+            let bad_nonce = RevocationEnvelope {
+                nonce_b64: "!!".into(),
+                ..good
+            };
+            for (envelope, code) in [
+                (bad_env, "invalid_id"),
+                (bad_device, "invalid_id"),
+                (bad_nonce, "invalid_nonce"),
+            ] {
+                let (status, body) = post(&h, &uri, &envelope).await;
+                assert_eq!(
+                    (status, body["error"].as_str()),
+                    (StatusCode::BAD_REQUEST, Some(code))
+                );
+            }
+        }
+
+        #[actix_web::test]
+        async fn post_is_rate_limited_before_the_body_is_read_and_the_body_is_capped() {
+            let h = harness(Config::default());
+            let (op, ns, uri) = enrolled(&h);
+            for i in 0..ratelimit::BUCKET_CAPACITY as usize {
+                let envelope = signed_v2(&op, &ns, "env1", "dev1", i);
+                assert_eq!(post(&h, &uri, &envelope).await.0, StatusCode::ACCEPTED);
+            }
+            let app = test::init_service(build_app(h.state.clone())).await;
+            let oversized = || {
+                test::TestRequest::post()
+                    .uri(&uri)
+                    .set_payload(vec![b'x'; MAX_BODY_BYTES + 1])
+                    .to_request()
+            };
+            let resp = test::call_service(&app, oversized()).await;
+            assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+            assert!(resp.headers().contains_key("retry-after"));
+            let body: serde_json::Value = test::read_body_json(resp).await;
+            assert_eq!(body["error"], "rate_limited");
+            assert_eq!(h.state.metrics.get(Counter::RateLimited), 1);
+            assert_eq!(
+                h.state.metrics.get(Counter::Revocations),
+                u64::from(ratelimit::BUCKET_CAPACITY)
+            );
+
+            h.clock.advance(ratelimit::BUCKET_REFILL_WINDOW_MS);
+            let resp = test::call_service(&app, oversized()).await;
+            assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+            let body: serde_json::Value = test::read_body_json(resp).await;
+            assert_eq!(body["error"], "payload_too_large");
+        }
+
+        #[::core::prelude::v1::test]
+        fn eviction_past_the_operator_bound_keeps_the_nonce_until_the_ttl() {
+            let store = RevocationStore::new();
+            let ns = ns_n(1);
+            store.enroll(src(), &ns, "op", NOW, NOW).unwrap();
+            for i in 0..=MAX_PER_SIGNER {
+                store.insert_ns(&ns, raw("e", "op", i), NOW).unwrap();
+            }
+            let almost = NOW + REVOCATION_TTL_MS - 1;
+            let held = store.list_ns(&ns, None, almost).unwrap();
+            assert_eq!(held.len(), MAX_PER_SIGNER);
+            assert_eq!(held[0].issued_at_ms, 1, "the oldest was evicted");
+            assert_eq!(store.counts_by_environment(almost)["e"], MAX_PER_SIGNER);
+            assert_eq!(
+                store.insert_ns(&ns, raw("e", "op", 0), almost),
+                Err(ApiError::Conflict("replay").into())
+            );
+
+            let due = NOW + REVOCATION_TTL_MS;
+            assert!(store.counts_by_environment(due).is_empty());
+            assert_eq!(store.list_ns(&ns, None, due), Ok(vec![]));
+            assert!(store.lock_ns().by_ns[&ns].signers.is_empty());
+            store.insert_ns(&ns, raw("e", "op", 0), due).unwrap();
+        }
+
+        #[::core::prelude::v1::test]
+        fn a_full_replay_table_rejects_instead_of_forgetting_and_spares_other_operators() {
+            let store = RevocationStore::new();
+            let ns = ns_n(1);
+            store.enroll(src(), &ns, "quiet", NOW, NOW).unwrap();
+            store.enroll(src(), &ns, "flood", NOW + 1, NOW).unwrap();
+            let quiet = raw("e", "quiet", 0);
+            store.insert_ns(&ns, quiet.clone(), NOW).unwrap();
+            for i in 0..MAX_REPLAY_PER_SIGNER {
+                store.insert_ns(&ns, raw("e", "flood", i), NOW).unwrap();
+            }
+            let next = raw("e", "flood", MAX_REPLAY_PER_SIGNER);
+            assert_eq!(
+                store.insert_ns(&ns, next.clone(), NOW),
+                Err(ApiError::Capacity.into())
+            );
+            assert_eq!(
+                store.insert_ns(&ns, raw("e", "flood", 0), NOW),
+                Err(ApiError::Conflict("replay").into())
+            );
+
+            let held = store.list_ns(&ns, None, NOW).unwrap();
+            assert_eq!(held.len(), MAX_PER_SIGNER + 1);
+            assert!(held.contains(&quiet), "a flood evicts only its own entries");
+            assert_eq!(
+                store.insert_ns(&ns, quiet, NOW),
+                Err(ApiError::Conflict("replay").into())
+            );
+            store.insert_ns(&ns, raw("e", "quiet", 1), NOW).unwrap();
+            store.insert_ns(&ns, next, NOW + REVOCATION_TTL_MS).unwrap();
         }
 
         #[actix_web::test]

@@ -74,9 +74,9 @@ fn portal_cors(origins: &[String], methods: &[&str], headers: &[header::HeaderNa
         .max_age(600)
 }
 
-/// Registers every contract route. CORS (from `COORD_PORTAL_ORIGINS`) covers `/v1/admin`,
-/// `/v1/revocations` and `/v2/ns/{ns}/revocations`, but never `/v2/ns/{ns}/signers`, which only
-/// daemons call; rendezvous responses are `Cache-Control: no-store`.
+/// Registers every contract route. CORS (from `COORD_PORTAL_ORIGINS`) covers `/v1/admin`
+/// and `/v2/ns/{ns}/revocations`, but never `/v2/ns/{ns}/signers`, which only daemons call;
+/// rendezvous responses are `Cache-Control: no-store`.
 pub fn configure(cfg: &mut web::ServiceConfig, config: &Config) {
     let origins = &config.portal_origins;
     cfg.app_data(
@@ -101,16 +101,6 @@ pub fn configure(cfg: &mut web::ServiceConfig, config: &Config) {
     .route("/v1/push/registrations", web::put().to(push::register))
     .route("/v1/push/registrations", web::delete().to(push::unregister))
     .route("/v1/wakeups", web::post().to(wakeup::post))
-    .service(
-        web::scope("/v1/revocations")
-            .wrap(portal_cors(
-                origins,
-                &["GET", "POST"],
-                &[header::CONTENT_TYPE],
-            ))
-            .route("", web::post().to(revocation::post))
-            .route("/{environment_id}", web::get().to(revocation::list)),
-    )
     .service(
         web::scope("/v2/ns/{ns}")
             .route("/signers", web::post().to(revocation::enroll_v2))
@@ -203,8 +193,6 @@ mod tests {
             ("PUT", "/v1/push/registrations"),
             ("DELETE", "/v1/push/registrations"),
             ("POST", "/v1/wakeups"),
-            ("POST", "/v1/revocations"),
-            ("GET", "/v1/revocations/env"),
             ("POST", "/v2/ns/ns/signers"),
             ("POST", "/v2/ns/ns/revocations"),
             ("GET", "/v2/ns/ns/revocations"),
