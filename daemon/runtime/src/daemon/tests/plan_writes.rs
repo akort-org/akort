@@ -1,5 +1,18 @@
 use super::*;
 
+fn run_selection(nodes: &[&str]) -> Vec<u8> {
+    let mut body = Vec::new();
+    for node in nodes {
+        v1::NodeRevisionPrecondition {
+            node_id: (*node).into(),
+            expected_revision: 0,
+        }
+        .encode_length_delimited(&mut body)
+        .expect("encode");
+    }
+    body
+}
+
 #[tokio::test]
 async fn plan_writes_authorize_all_secondary_entities_inline_and_staged() {
     let dir = TempDir::new("plan-secondary-authz");
@@ -151,7 +164,7 @@ async fn plan_writes_authorize_all_secondary_entities_inline_and_staged() {
         &lead_map,
         live_target(),
         v1::StagePurpose::RunSelection,
-        b"node-own-ready\nnode-sibling-ready\n".to_vec(),
+        run_selection(&["node-own-ready", "node-sibling-ready"]),
     )
     .await;
     assert_eq!(
@@ -176,7 +189,7 @@ async fn plan_writes_authorize_all_secondary_entities_inline_and_staged() {
         &lead_map,
         live_target(),
         v1::StagePurpose::RunSelection,
-        b"node-own-ready\n".to_vec(),
+        run_selection(&["node-own-ready"]),
     )
     .await;
     let ran_own = daemon

@@ -2396,36 +2396,25 @@ impl Shared {
                         v1::StagePurpose::RunSelection,
                         &ctx.target,
                     )?;
-                    let decoded = staging::decode_rows::<v1::NodeRevisionPrecondition>(&body)
+                    let rows = staging::decode_rows::<v1::NodeRevisionPrecondition>(&body)
                         .ok()
                         .filter(|rows| {
                             !rows.is_empty()
                                 && rows.iter().all(|row| {
-                                    !row.node_id.is_empty()
-                                        && !row.node_id.contains('\n')
-                                        && !row.node_id.contains('\r')
+                                    !row.node_id.is_empty() && !row.node_id.contains(['\n', '\r'])
                                 })
-                        });
-                    let ids: BTreeSet<String> = if let Some(preconditions) = decoded {
-                        let mut out = BTreeSet::new();
-                        for item in preconditions {
-                            if item.expected_revision != 0
-                                && let Some(rec) = w.nodes.get(&item.node_id)
-                                && rec.node.revision != item.expected_revision
-                            {
-                                return Err(revision_conflict(rec.node.revision));
-                            }
-                            out.insert(item.node_id);
+                        })
+                        .ok_or_else(|| issue(v1::IssueCode::InvalidArgument))?;
+                    let mut ids = BTreeSet::new();
+                    for item in rows {
+                        if item.expected_revision != 0
+                            && let Some(rec) = w.nodes.get(&item.node_id)
+                            && rec.node.revision != item.expected_revision
+                        {
+                            return Err(revision_conflict(rec.node.revision));
                         }
-                        out
-                    } else {
-                        String::from_utf8_lossy(&body)
-                            .lines()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_owned)
-                            .collect()
-                    };
+                        ids.insert(item.node_id);
+                    }
                     Some(ids)
                 }
                 Some(r) if !r.id.is_empty() => Some(BTreeSet::from([r.id.clone()])),

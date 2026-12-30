@@ -321,32 +321,30 @@ fn decode_run_selection(
 ) -> Result<BTreeSet<String>, crate::error::Rejection> {
     if selection_ref.kind == STAGED_BATCH_KIND {
         let bytes = read_sealed(tx, selection_ref, v1::StagePurpose::RunSelection, consumer)?;
-        let (ids, preconditions) = decode_run_selection_bytes(&bytes)?;
-        for id in &ids {
+        let preconditions = decode_run_selection_bytes(&bytes)?;
+        for item in &preconditions {
             if tx
                 .internal_ref()
                 .nodes
-                .get(id)
+                .get(&item.node_id)
                 .is_some_and(|meta| !meta.mission_id.is_empty() && meta.mission_id != mission_id)
             {
                 return Err(issue(IssueCode::PermissionDenied));
             }
         }
-        if let Some(preconditions) = preconditions {
-            for item in preconditions {
-                if item.expected_revision != 0
-                    && let Some(node) = tx.get::<v1::PlanNode>(&item.node_id)
-                    && node.revision != item.expected_revision
-                {
-                    return Err(revision_conflict(node.revision).with_winner(tx.make_ref(
-                        "plan_nodes",
-                        &node.id,
-                        node.revision,
-                    )));
-                }
+        for item in &preconditions {
+            if item.expected_revision != 0
+                && let Some(node) = tx.get::<v1::PlanNode>(&item.node_id)
+                && node.revision != item.expected_revision
+            {
+                return Err(revision_conflict(node.revision).with_winner(tx.make_ref(
+                    "plan_nodes",
+                    &node.id,
+                    node.revision,
+                )));
             }
         }
-        return Ok(ids);
+        return Ok(preconditions.into_iter().map(|item| item.node_id).collect());
     }
     if selection_ref.id.is_empty() {
         return Err(invalid());
