@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use akort_client::shadow::atlas::ENV_LOCAL;
 use akort_client::{
-    AkortClient, AkortStore, ArtifactStream, BackendMode, ClientError, DeviceScope, Inbound,
-    MemoryDeviceStorage, Rpc, connect, v1,
+    AkortClient, AkortStore, ArtifactStream, BackendMode, ClientError, ConnectionState,
+    DeviceScope, Inbound, MemoryDeviceStorage, Rpc, connect, v1,
 };
 use akort_gpui::RootView;
 use akort_gpui::session::{DesktopSession, bootstrap_store};
@@ -106,8 +106,8 @@ pub struct ScheduleInterceptControl {
     pub upsert_calls: AtomicUsize,
     pub list_calls: AtomicUsize,
     pub run_calls: AtomicUsize,
-    /// Every list request fails with this reason.
-    pub fail_list: Mutex<Option<String>>,
+    /// Every list request fails with this error.
+    pub fail_list: Mutex<Option<ClientError>>,
     /// Listed schedules report that their last dispatch failed with this reason.
     pub failed_dispatch: Mutex<Option<String>>,
 }
@@ -139,8 +139,8 @@ macro_rules! forward_schedule_client {
                 request: v1::ListScheduledTasksRequest,
             ) -> Rpc<v1::ListScheduledTasksResponse> {
                 self.ctrl.list_calls.fetch_add(1, Ordering::SeqCst);
-                if let Some(reason) = self.ctrl.fail_list.lock().clone() {
-                    return Box::pin(async move { Err(ClientError::Transport(reason)) });
+                if let Some(error) = self.ctrl.fail_list.lock().clone() {
+                    return Box::pin(async move { Err(error) });
                 }
                 let failed = self.ctrl.failed_dispatch.lock().clone();
                 let listed = self.inner.list_scheduled_tasks(request);
@@ -247,16 +247,26 @@ forward_schedule_client! {
     cancel_update(CancelUpdateRequest) -> Receipt; set_update_policy(SetUpdatePolicyRequest) -> Receipt;
 }
 
-pub fn open_intercept_root(
-    cx: &mut TestAppContext,
-) -> (
+pub type InterceptRoot = (
     Arc<tokio::runtime::Runtime>,
     Arc<ScheduleInterceptControl>,
     Entity<DesktopSession>,
     Entity<RootView>,
     VisualTestContext,
-) {
+);
+
+pub fn open_intercept_root(cx: &mut TestAppContext) -> InterceptRoot {
+    open_intercept_root_on(cx, None)
+}
+
+/// With `list_error`, no schedule list has ever loaded, so the store itself is not synced.
+pub fn open_intercept_root_on(
+    cx: &mut TestAppContext,
+    list_error: Option<ClientError>,
+) -> InterceptRoot {
     let (rt, ctrl) = (test_rt(), Arc::new(ScheduleInterceptControl::default()));
+    let is_failing = list_error.is_some();
+    *ctrl.fail_list.lock() = list_error;
     let (store, controls, mission_id) = rt.block_on(async {
         let connected = connect(BackendMode::Shadow).await.expect("shadow connects");
         let client: Arc<dyn AkortClient> = Arc::new(ScheduleInterceptClient {
@@ -265,7 +275,15 @@ pub fn open_intercept_root(
         });
         let store =
             AkortStore::with_storage(client, device_scope(), Arc::new(MemoryDeviceStorage::new()));
-        let mission_id = bootstrap_store(&store).await.expect("store bootstraps");
+        let mission_id = if is_failing {
+            store.open_environment_interest();
+            store.start();
+            let connected = store.wait_for(|s| s.connection == ConnectionState::Live);
+            connected.await.expect("store connects");
+            String::new()
+        } else {
+            bootstrap_store(&store).await.expect("store bootstraps")
+        };
         (store, connected.shadow.clone(), mission_id)
     });
     let (session, root, vcx) = mount_session_root(cx, rt.clone(), store, controls, mission_id);

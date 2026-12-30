@@ -20,6 +20,8 @@ pub struct SchedulesUi {
     pub delete_confirm: Option<String>,
     /// Why the last list request failed.
     pub list_error: Option<String>,
+    /// The host has answered a request for every schedule, so no rows means there are none.
+    pub is_listed: bool,
 }
 
 fn recorded_run(task: Option<&v1::ScheduledTask>) -> Result<String, String> {
@@ -59,6 +61,7 @@ impl DesktopSession {
         const LABEL: &str = "refresh scheduled tasks";
         self.schedules_ui.list_error = None;
         cx.notify();
+        let is_full_list = project_id.is_none();
         let handle = self
             .rt
             .spawn(self.store.refresh_scheduled_tasks(project_id.as_deref()));
@@ -77,6 +80,7 @@ impl DesktopSession {
                         session.last_error = Some(format!("{LABEL}: {reason}"));
                     }
                 }
+                session.schedules_ui.is_listed |= is_full_list && failure.is_none();
                 session.schedules_ui.list_error = failure;
                 cx.notify();
             })

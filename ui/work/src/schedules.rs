@@ -174,12 +174,15 @@ pub fn render_schedules(s: &DesktopSession, layout: &LayoutRects, cx: &mut Cx) -
     if tasks.is_empty() {
         return any(page.child(if s.schedule_form_open {
             form::render_form(s, &projects, bump, cx)
-        } else if s.scheduled_tasks_live_synced() {
+        } else if s.scheduled_tasks_live_synced()
+            || (s.schedules_ui.is_listed && s.schedules_ui.list_error.is_none())
+        {
             any(empty_state(
                 "clock",
                 "Put routine work on a schedule",
                 "A schedule sends a prompt to an agent by itself, once or on repeat.",
             )
+            .debug_selector(|| "schedules-empty".to_owned())
             .child(
                 div()
                     .pt(px(8.0))
