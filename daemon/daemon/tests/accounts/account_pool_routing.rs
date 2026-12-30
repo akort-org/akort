@@ -1249,7 +1249,8 @@ async fn p1_5_cliproxy_telemetry_is_recorded_but_a_cli_agent_gets_the_local_acco
         let skipped = |line: &&str| {
             line.contains("WARN")
                 && line.contains("account_id=src-cliproxy-1")
-                && line.contains("is reached through CLIProxy")
+                && line.contains("account_binding_unsupported")
+                && line.contains("CLIProxy")
         };
         assert!(log.lines().any(|line| skipped(&line)), "the skip is logged");
     }
