@@ -1,5 +1,5 @@
 use super::*;
-use crate::design_inspector::scene::LayerKind;
+use crate::design_inspector::scene::{LayerKind, LayerShape};
 
 fn picture(size: [u32; 2], scale: f32, origin: Option<[f32; 2]>) -> ArtboardPicture {
     ArtboardPicture {
@@ -24,14 +24,16 @@ fn rect(x: f64, y: f64, width: f64, height: f64) -> PageRect {
     }
 }
 
-fn layer(id: &str, depth: usize, reach: Option<PageRect>) -> LayerRow {
+fn layer(id: &str, depth: usize, place: Option<PageRect>) -> LayerRow {
     LayerRow {
         id: id.to_owned(),
         name: id.to_owned(),
         kind: LayerKind::Frame,
         depth,
-        bounds: reach,
-        reach,
+        bounds: place,
+        shape: place.and_then(LayerShape::upright),
+        clip: None,
+        is_mask: false,
         fill: None,
         text: None,
     }
@@ -169,7 +171,7 @@ fn a_picture_without_a_usable_size_or_scale_is_refused() {
 #[test]
 fn the_step_follows_the_density_and_stays_within_the_limits() {
     use PictureStep::{X1, X2, X4};
-    let limits = PictureLimits::of_engine();
+    let limits = PictureLimits::of_viewer();
     assert_eq!(limits.pixels, 8_388_608);
     let screen = [1512.0, 960.0];
     let step = |shown, density, size| sharper_step(shown, density, size, limits, |_| false);
@@ -215,4 +217,38 @@ fn the_latest_request_wins_and_only_one_runs() {
     assert_eq!(queue.ask(third), None);
     assert_eq!(queue.finish(), None);
     assert!(!queue.is_busy());
+}
+
+#[test]
+fn a_picture_below_full_size_keeps_outlines_and_pins_in_place() {
+    // 9,000 x 100 page units, drawn at 4,096 / 9,000.
+    let scale = 4_096.0_f32 / 9_000.0;
+    let map = map([4_096, 46], scale, Some([100.25, -50.5]));
+    let whole = map.page_size();
+    assert!((whole[0] - 9_000.0).abs() < 0.01 && whole[1] >= 100.0);
+    let point = [8_000.5, 20.25];
+    for zoom in [None, Some(1.0), Some(4.0)] {
+        let view = StageView::new(whole, [800.0, 600.0], zoom, [0.0, 0.0]);
+        let on_stage = view.page_to_stage(&map, point).unwrap();
+        close(view.stage_to_page(&map, on_stage).unwrap(), point);
+        let [corner, size] = view
+            .rect_to_stage(&map, rect(point[0], point[1], 30.0, 10.0))
+            .unwrap();
+        close(corner, on_stage);
+        close(size, [30.0 * view.zoom, 10.0 * view.zoom]);
+    }
+}
+
+#[test]
+fn the_limits_shrink_what_is_too_long_or_too_large() {
+    let limits = PictureLimits::of_viewer();
+    assert_eq!(limits.edge, 4_096);
+    assert_eq!(limits.fit([1_512.0, 960.0], 1.0), 1.0);
+    let long = limits.fit([9_000.0, 100.0], 1.0);
+    assert!((long * 9_000.0 - 4_096.0).abs() < 1e-6);
+    let large = limits.fit([4_000.0, 4_000.0], 1.0);
+    let side = (4_000.0 * large).ceil();
+    assert!(large < 1.0 && side * side <= limits.pixels as f64);
+    assert!(!limits.allow([9_000.0, 100.0], PictureStep::X1));
+    assert!(limits.allow([2_048.0, 100.0], PictureStep::X2));
 }

@@ -182,14 +182,16 @@ fn close_feedback(sent: PendingDecision, cx: &mut Context<DesktopSession>) {
     ui.feedback_artifact = None;
 }
 
-/// Approves exactly the revision and digest the owner has on screen.
+/// Approves exactly the revision and digest the owner has on screen in `window`.
 pub fn trigger_approve(
     session: &mut DesktopSession,
     reviewed: &ArtifactCacheKey,
+    window: gpui::WindowId,
     cx: &mut Context<DesktopSession>,
 ) -> Result<(), &'static str> {
-    if let Some(reason) =
-        sending_block(&reviewed.node_id, cx).or_else(|| approve_block(session, reviewed, cx))
+    if let Some(reason) = sending_block(&reviewed.node_id, cx)
+        .or_else(|| approve_block(session, reviewed, cx))
+        .or_else(|| review::window_block(session, reviewed, window, cx))
     {
         return Err(reason);
     }

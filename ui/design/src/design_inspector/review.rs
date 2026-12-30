@@ -3,6 +3,7 @@
 use super::loader::LoadedDesign;
 use super::picture_canvas::PictureCanvasState;
 use super::*;
+use gpui::WindowId;
 
 pub(super) const OUTDATED: &str = "A newer version is out. Review it first";
 const PIN_OUTDATED: &str =
@@ -173,7 +174,7 @@ pub fn approve_block(
     }
 }
 
-/// A picture of another design does not count, whatever artboard it shows.
+/// A picture of another design does not count, nor one that no window could paint.
 fn picture_block(
     design: &Arc<LoadedDesign>,
     canvas: Option<&PictureCanvasState>,
@@ -182,12 +183,27 @@ fn picture_block(
         return Some("This design has no artboards to approve");
     }
     match canvas.filter(|canvas| canvas.is_showing(design)) {
-        Some(canvas) if canvas.has_picture() => None,
-        Some(canvas) if canvas.problem().is_some() => {
+        Some(canvas) if canvas.was_painted() => None,
+        Some(canvas) if !canvas.has_picture() && canvas.problem().is_some() => {
             Some("This artboard could not be drawn. Refresh to try again")
         }
         _ => Some("Wait for the design to be drawn"),
     }
+}
+
+/// Why `window` cannot approve `reviewed`, although another window may have shown it.
+pub(super) fn window_block(
+    session: &DesktopSession,
+    reviewed: &ArtifactCacheKey,
+    window: WindowId,
+    cx: &App,
+) -> Option<&'static str> {
+    let live = live_design(session, &reviewed.node_id);
+    let is_drawn_here = live.is_some_and(|live| is_native(&live.artifact));
+    let was_painted = cx
+        .try_global::<PictureCanvasState>()
+        .is_some_and(|canvas| canvas.was_painted_in(window));
+    (is_drawn_here && !was_painted).then_some("Look at the design in this window first")
 }
 
 fn bound_block(

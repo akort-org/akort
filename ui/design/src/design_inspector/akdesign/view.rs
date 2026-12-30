@@ -21,9 +21,9 @@ fn count(n: u32, noun: &str) -> String {
 
 fn status(state: &AkDesignPreviewState) -> (String, Tone) {
     match state {
-        AkDesignPreviewState::Idle | AkDesignPreviewState::Loading { .. } => {
-            ("Rendering".into(), Tone::Info)
-        }
+        AkDesignPreviewState::Idle
+        | AkDesignPreviewState::Released { .. }
+        | AkDesignPreviewState::Loading { .. } => ("Rendering".into(), Tone::Info),
         AkDesignPreviewState::Unavailable { .. } => ("Unavailable".into(), Tone::Warn),
         AkDesignPreviewState::Error { .. } => ("Failed".into(), Tone::Danger),
         AkDesignPreviewState::Ready {
@@ -148,13 +148,19 @@ pub fn render_akdesign_inspector(
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
+    let ui = cx.default_global::<DesignInspectorUiState>();
+    if matches!(ui.akdesign_state, AkDesignPreviewState::Released { .. }) {
+        refresh_akdesign_source(session, cx);
+    }
     let state = cx
         .default_global::<DesignInspectorUiState>()
         .akdesign_state
         .clone();
     let header = render_header(session, &state, bump, cx);
     let center = match &state {
-        AkDesignPreviewState::Idle | AkDesignPreviewState::Loading { .. } => {
+        AkDesignPreviewState::Idle
+        | AkDesignPreviewState::Released { .. }
+        | AkDesignPreviewState::Loading { .. } => {
             let name = state
                 .source()
                 .map_or_else(|| "the design".into(), AkDesignSource::display_title);

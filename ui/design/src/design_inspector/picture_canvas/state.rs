@@ -1,8 +1,11 @@
 //! Which picture the canvas shows, and the request for the next one.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
-use gpui::{App, Bounds, Context, Global, Pixels, Point, RenderImage, WeakEntity, Window};
+use gpui::{
+    App, Bounds, Context, Global, Pixels, Point, RenderImage, Task, WeakEntity, Window, WindowId,
+};
 
 use akort_design::ir::CapabilityDiagnostic;
 use akort_design_host::ArtboardPicture;
@@ -10,10 +13,11 @@ use akort_ui_kit::images::decode::{SupportedImageFormat, decode_image_off_thread
 use akort_ui_session::session::DesktopSession;
 
 use super::{
-    PictureKey, PictureLimits, PictureMap, PictureQueue, StageView, clamp_pan, fitted_zoom,
-    hit_test, sharper_step, stepped_zoom,
+    PictureKey, PictureMap, PictureQueue, StageView, clamp_pan, fitted_zoom, hit_test,
+    sharper_step, stepped_zoom,
 };
-use crate::design_inspector::loader::{DesignLoadError, LoadedDesign, PictureStep};
+use crate::design_inspector::fetch::Job;
+use crate::design_inspector::loader::{DesignLoadError, LoadedDesign, PictureLimits, PictureStep};
 use crate::design_inspector::scene::Artboard;
 
 struct Shown {
@@ -55,6 +59,11 @@ pub struct PictureCanvasState {
     problem: Option<(PictureStep, DesignLoadError)>,
     refused: Vec<PictureStep>,
     pub(super) queue: PictureQueue,
+    /// The picture that still counts when it is done; the engine cannot stop one it has started.
+    wanted: Option<PictureKey>,
+    drawing: Option<Task<()>>,
+    /// The windows that have painted the current artboard of the current design.
+    painted: HashSet<WindowId>,
     pub(super) zoom: Option<f64>,
     pub(super) pan: [f64; 2],
     pub(super) stage: Option<Bounds<Pixels>>,
@@ -63,7 +72,7 @@ pub struct PictureCanvasState {
 impl Global for PictureCanvasState {}
 
 impl PictureCanvasState {
-    /// Whether the owner can see the current artboard.
+    /// Whether the picture of the current artboard is decoded; see [`Self::was_painted`].
     pub fn has_picture(&self) -> bool {
         self.picture.is_some()
     }
@@ -73,6 +82,15 @@ impl PictureCanvasState {
         self.shown
             .as_ref()
             .is_some_and(|shown| Arc::ptr_eq(&shown.design, design))
+    }
+
+    /// Whether some window has painted the current artboard, so that the owner could see it.
+    pub fn was_painted(&self) -> bool {
+        self.has_picture() && !self.painted.is_empty()
+    }
+
+    pub fn was_painted_in(&self, window: WindowId) -> bool {
+        self.has_picture() && self.painted.contains(&window)
     }
 
     /// Whether the picture on show can take notes.
@@ -92,6 +110,12 @@ impl PictureCanvasState {
         self.picture
             .as_ref()
             .map_or(&[], |picture| &picture.diagnostics)
+    }
+
+    /// Whether `key` is the latest picture asked for, and of what is on show.
+    fn wants(&self, key: &PictureKey) -> bool {
+        let is_shown = self.shown.as_ref().is_some_and(|shown| shown.is_for(key));
+        is_shown && self.wanted.as_ref() == Some(key)
     }
 
     fn has_step(&self, step: PictureStep) -> bool {
@@ -136,6 +160,8 @@ fn reset_picture(state: &mut PictureCanvasState, cx: &mut App) {
     state.problem = None;
     state.refused.clear();
     state.queue.forget_waiting();
+    state.wanted = None;
+    state.painted.clear();
     state.zoom = None;
     state.pan = [0.0, 0.0];
     if let Some(old) = state.picture.take() {
@@ -175,6 +201,7 @@ pub fn show_design(
         artboard: artboard.to_owned(),
     };
     let key = shown.key(PictureStep::X1);
+    state.wanted = Some(key.clone());
     state.shown = Some(shown);
     cx.set_global(state);
     match first {
@@ -193,11 +220,13 @@ pub fn show_design(
     cx.notify();
 }
 
-/// Lets go of the design, its private folder and its picture.
+/// Lets go of the design, its private folder, its picture and what is still being drawn.
 pub fn clear_design(cx: &mut App) {
     let mut state = std::mem::take(cx.default_global::<PictureCanvasState>());
     reset_picture(&mut state, cx);
     state.shown = None;
+    state.drawing = None;
+    state.queue = PictureQueue::default();
     cx.set_global(state);
 }
 
@@ -205,6 +234,7 @@ pub fn clear_design(cx: &mut App) {
 pub fn retry_picture(session: &DesktopSession, cx: &mut Context<DesktopSession>) {
     let state = cx.default_global::<PictureCanvasState>();
     state.refused.clear();
+    state.painted.clear();
     let failed = state.problem.take();
     if let Some((step, _)) = failed
         && let Some(shown) = &state.shown
@@ -223,33 +253,44 @@ fn ask(session: &DesktopSession, key: PictureKey, cx: &mut Context<DesktopSessio
     if state.has_step(key.step) {
         return;
     }
+    state.wanted = Some(key.clone());
     let Some(key) = state.queue.ask(key) else {
         return;
     };
-    let job = session.rt.spawn(shown.design.draw(&key.artboard, key.step));
-    cx.notify();
-    cx.spawn(async move |this, cx| {
-        let drawn = match job.await {
+    let job = Job::spawn(&session.rt, shown.design.draw(&key.artboard, key.step));
+    let drawing = cx.spawn(async move |this, cx| {
+        let drawn = match job.join().await {
             Ok(drawn) => drawn,
             Err(join) => Err(DesignLoadError::Task(join.to_string())),
         };
-        let result = match drawn {
-            Ok(picture) => cx.update(|cx| decode(picture, cx)).await,
-            Err(error) => Err(error),
+        let decoding = cx.update(|cx| match drawn {
+            // The owner went back to a smaller one meanwhile, so this one is not worth decoding.
+            Ok(_) if !cx.default_global::<PictureCanvasState>().wants(&key) => None,
+            Ok(picture) => Some(Ok(decode(picture, cx))),
+            Err(error) => Some(Err(error)),
+        });
+        let result = match decoding {
+            Some(Ok(decoding)) => Some(decoding.await),
+            Some(Err(error)) => Some(Err(error)),
+            None => None,
         };
         let finished = this.update(cx, |session, cx| {
             let next = cx.default_global::<PictureCanvasState>().queue.finish();
-            apply_picture(&key, result, cx);
+            if let Some(result) = result {
+                apply_picture(&key, result, cx);
+            }
             if let Some(next) = next {
                 ask(session, next, cx);
             }
+            cx.notify();
         });
         if finished.is_err() {
             // The session is gone; the next one must not wait for this picture.
             cx.update(|cx| cx.default_global::<PictureCanvasState>().queue.finish());
         }
-    })
-    .detach();
+    });
+    cx.default_global::<PictureCanvasState>().drawing = Some(drawing);
+    cx.notify();
 }
 
 fn decode(
@@ -285,8 +326,7 @@ fn apply_picture(
         );
     }
     let state = cx.default_global::<PictureCanvasState>();
-    let is_wanted = state.shown.as_ref().is_some_and(|shown| shown.is_for(key));
-    if !is_wanted || state.has_step(key.step) {
+    if !state.wants(key) || state.has_step(key.step) {
         return;
     }
     let old = match result {
@@ -333,20 +373,65 @@ pub(super) fn ask_for_sharper(weak: &WeakEntity<DesktopSession>, window: &Window
         picture.step,
         density,
         map.page_size(),
-        PictureLimits::of_engine(),
+        PictureLimits::of_viewer(),
         |step| state.refused.contains(&step),
     );
     let Some(step) = step else {
         state.queue.forget_waiting();
+        state.wanted = None;
         return;
     };
     let key = shown.key(step);
+    state.wanted = Some(key.clone());
     if state.queue.ends_with(&key) {
         return;
     }
     let weak = weak.clone();
     cx.defer(move |cx| {
         weak.update(cx, |session, cx| ask(session, key, cx)).ok();
+    });
+}
+
+/// Notes whether `window` could paint `picture`; what it could not paint, the owner has not seen.
+pub(super) fn record_paint(
+    weak: &WeakEntity<DesktopSession>,
+    picture: &ShownPicture,
+    window: WindowId,
+    result: Result<(), DesignLoadError>,
+    cx: &mut App,
+) {
+    let state = cx.default_global::<PictureCanvasState>();
+    let on_show = state.picture.as_ref();
+    if on_show.is_none_or(|on_show| !Arc::ptr_eq(&on_show.image, &picture.image)) {
+        return;
+    }
+    let mut again = None;
+    match result {
+        Ok(()) if !state.painted.insert(window) => return,
+        Ok(()) => {}
+        Err(error) => {
+            tracing::warn!(code = error.code(), %error, "design picture could not be painted");
+            state.picture = None;
+            state.painted.clear();
+            state.refused.push(picture.step);
+            state.problem = Some((picture.step, error));
+            let shown = state.shown.as_ref();
+            // A smaller picture may still fit into the window.
+            again = shown
+                .filter(|_| picture.step > PictureStep::X1)
+                .map(|shown| shown.key(PictureStep::X1));
+        }
+    }
+    let weak = weak.clone();
+    // The window is drawing right now and would not notice.
+    cx.defer(move |cx| {
+        let update = weak.update(cx, |session, cx| {
+            if let Some(key) = again {
+                ask(session, key, cx);
+            }
+            cx.notify();
+        });
+        update.ok();
     });
 }
 

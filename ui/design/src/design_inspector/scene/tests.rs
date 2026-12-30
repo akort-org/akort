@@ -1,4 +1,7 @@
-use akort_design::ir::{AutoLayout, LayoutBox, PageMeta, TextData, Transform2D};
+use akort_design::ir::{
+    AutoLayout, BlendMode, Effect, EffectKind, LayoutBox, PageMeta, Paint, PaintKind, TextData,
+    Transform2D,
+};
 
 use super::*;
 
@@ -182,7 +185,7 @@ fn sections_are_opened_and_internal_or_hidden_roots_are_left_out() {
 }
 
 #[test]
-fn clipping_ancestors_limit_the_reach_but_not_the_box() {
+fn clipping_ancestors_limit_what_can_be_hit_but_not_the_box() {
     let mut board = node("board", NodeKind::Frame, &["partly", "outside"]);
     board.clips_content = true;
     let scene = Fixture::default()
@@ -202,10 +205,12 @@ fn clipping_ancestors_limit_the_reach_but_not_the_box() {
     let board = &scene.artboards[0];
     let partly = board.layer("partly").unwrap();
     assert_eq!(partly.bounds, Some(rect(90.0, 0.0, 20.0, 20.0)));
-    assert_eq!(partly.reach, Some(rect(90.0, 0.0, 10.0, 20.0)));
+    assert_eq!(partly.visible_middle(), Some([95.0, 10.0]));
+    assert!(partly.is_at([95.0, 10.0]) && !partly.is_at([105.0, 10.0]));
     let outside = board.layer("outside").unwrap();
     assert_eq!(outside.bounds, Some(rect(200.0, 0.0, 20.0, 20.0)));
-    assert_eq!(outside.reach, None);
+    assert_eq!(outside.visible_middle(), None);
+    assert!(!outside.is_at([210.0, 10.0]));
 }
 
 #[test]
@@ -305,7 +310,9 @@ fn collapsing_a_layer_hides_everything_below_it() {
         kind: LayerKind::Frame,
         depth,
         bounds: None,
-        reach: None,
+        shape: None,
+        clip: None,
+        is_mask: false,
         fill: None,
         text: None,
     };
@@ -328,4 +335,90 @@ fn collapsing_a_layer_hides_everything_below_it() {
     assert!(board.has_children(1));
     assert!(!board.has_children(3));
     assert!(!board.has_children(4));
+}
+
+/// Turned by 45 degrees around its upper left corner.
+fn turned(x: f32, y: f32) -> Transform2D {
+    let half = std::f32::consts::FRAC_1_SQRT_2;
+    Transform2D {
+        m00: half,
+        m01: -half,
+        m02: x,
+        m10: half,
+        m11: half,
+        m12: y,
+    }
+}
+
+#[test]
+fn a_turned_layer_is_hit_in_its_rectangle_and_not_in_the_corners_of_its_box() {
+    let mut window = node("window", NodeKind::Frame, &["wide"]);
+    window.clips_content = true;
+    let scene = Fixture::default()
+        .page("p", &["board"])
+        .node(
+            node("board", NodeKind::Frame, &["window"]),
+            at(0.0, 0.0),
+            [100.0, 100.0],
+        )
+        .node(window, turned(50.0, 0.0), [40.0, 40.0])
+        .node(
+            node("wide", NodeKind::Rectangle, &[]),
+            at(0.0, 0.0),
+            [50.0, 100.0],
+        )
+        .scene();
+    let board = &scene.artboards[0];
+    let window = board.layer("window").unwrap();
+    let place = window.bounds.unwrap();
+    let corner = [place.x + 2.0, place.y + 2.0];
+    assert!(place.x < 25.0 && !window.is_at(corner));
+    assert!(window.is_at([50.0, 28.0]));
+
+    // An upright layer in it is cut along the turned edges.
+    let wide = board.layer("wide").unwrap();
+    assert!(!wide.is_at(corner) && wide.is_at([45.0, 28.0]));
+    let [x, y] = wide.visible_middle().unwrap();
+    assert!(wide.is_at([x, y]));
+    assert!((y - 28.28).abs() < 0.1 && x > 35.0 && x < 45.0, "{x} {y}");
+}
+
+#[test]
+fn a_mask_cuts_the_siblings_after_it_and_is_never_hit() {
+    let size = [100.0, 100.0];
+    let small = [20.0, 20.0];
+    let mask = |effects: Vec<Effect>| {
+        let mut mask = node("mask", NodeKind::Rectangle, &[]);
+        mask.is_mask = true;
+        mask.effects = effects;
+        mask
+    };
+    let scene = |mask: NodeRecord| {
+        Fixture::default()
+            .page("p", &["board"])
+            .node(
+                node("board", NodeKind::Frame, &["before", "mask", "after"]),
+                at(0.0, 0.0),
+                size,
+            )
+            .node(node("before", NodeKind::Rectangle, &[]), at(0.0, 0.0), size)
+            .node(mask, at(10.0, 10.0), small)
+            .node(node("after", NodeKind::Rectangle, &[]), at(0.0, 0.0), size)
+            .scene()
+    };
+    let (inside, beside) = ([15.0, 15.0], [50.0, 50.0]);
+    let cut = scene(mask(Vec::new()));
+    let layer = |id| cut.artboards[0].layer(id).unwrap();
+    assert!(layer("before").is_at(beside));
+    assert!(layer("after").is_at(inside) && !layer("after").is_at(beside));
+    assert_eq!(layer("after").visible_middle(), Some([20.0, 20.0]));
+    assert!(!layer("mask").is_at(inside));
+
+    // A blur or shadow can let something through beside the box, so nothing is excluded.
+    let soft = scene(mask(vec![Effect {
+        visible: true,
+        blend_mode: BlendMode::Normal,
+        kind: EffectKind::LayerBlur { radius: 4.0 },
+    }]));
+    assert!(soft.artboards[0].layer("after").unwrap().is_at(beside));
 }

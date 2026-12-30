@@ -110,3 +110,135 @@ async fn document_notes_name_what_a_picture_is_silent_about() {
     assert_eq!(notes.len(), 1, "{notes:?}");
     assert!(is_lost(&notes[0]) && notes[0].node_id.as_deref() == Some("a.box"));
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn hidden_artboards_still_have_document_notes() {
+    let source = concat!(
+        "design \"D\" version=1 {\n",
+        "artboard \"A\" id=\"a\" w=40 h=30 visible=false {\n",
+        "instance \"Box\" id=\"a.box\" component=\"1:2\" x=10 y=5 w=20 h=10\n}\n}\n",
+    );
+    let (bytes, sha256) = bundle(source);
+    let design = load_design(bytes, sha256, None).await.unwrap();
+    assert!(design.scene.artboards.is_empty() && design.first.is_none());
+    let notes = design.document_notes().await.unwrap();
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert_eq!(notes[0].code, "ComponentNotInFile");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn artboards_over_the_limits_are_drawn_smaller() {
+    // The second is small itself, but what it holds makes its picture long; the third has too many pixels.
+    let source = concat!(
+        "design \"D\" version=1 {\n",
+        "artboard \"Long\" id=\"long\" x=10.5 y=0 w=9000 h=100 fill=#ffffff {}\n",
+        "artboard \"Over\" id=\"over\" x=0 y=500 w=100 h=100 layout=none clip=false fill=#ffffff {\n",
+        "rect \"Bar\" id=\"bar\" x=0 y=10 w=20000 h=10 fill=#ff0000\n}\n",
+        "artboard \"Large\" id=\"large\" x=0 y=1000 w=4000 h=4000 fill=#ffffff {}\n}\n",
+    );
+    let (bytes, sha256) = bundle(source);
+    let design = load_design(bytes, sha256, None).await.unwrap();
+    let limits = PictureLimits::of_viewer();
+    for (id, width) in [("long", 9_000.0), ("over", 20_000.0), ("large", 4_000.0)] {
+        let picture = design.draw(id, PictureStep::X1).await.unwrap();
+        assert!(limits.hold(picture.size), "{id}: {:?}", picture.size);
+        assert!(picture.scale < 1.0 && picture.origin.is_some(), "{id}");
+        let shown = f64::from(picture.size[0]) / f64::from(picture.scale);
+        assert!((shown - width).abs() < width * 0.02, "{id} shows {shown}");
+    }
+}
+
+/// Compares every point that is not within a pixel of an edge with what the engine finds there.
+#[cfg(unix)]
+#[tokio::test]
+async fn hits_and_outlines_agree_with_the_engine() {
+    use super::super::picture_canvas::hit_test;
+    use akort_design::RenderBackend;
+    use akort_design::engine::RenderRequest;
+    use akort_design::engine::inspect::InspectRequest;
+
+    let source = concat!(
+        "design \"D\" version=1 {\n",
+        "artboard \"A\" id=\"a\" x=100.25 y=50.5 w=200 h=120 layout=none fill=#ffffff {\n",
+        "rect \"Below\" id=\"below\" x=20 y=20 w=80 h=80 fill=#0000ff\n",
+        "rect \"Turned\" id=\"turned\" x=30 y=50 w=60 h=20 rotation=45 fill=#ff0000\n",
+        "frame \"Window\" id=\"window\" x=130 y=30 w=40 h=40 rotation=30 clips=true layout=none fill=#eeeeee {\n",
+        "rect \"Inner\" id=\"inner\" x=20 y=20 w=60 h=60 fill=#00ff00\n}\n}\n}\n",
+    );
+    let (bytes, sha256) = bundle(source);
+    let design = load_design(bytes, sha256, None).await.unwrap();
+    let picture = design.first.as_ref().unwrap().result.as_ref().unwrap();
+    let origin = picture.origin.unwrap().map(f64::from);
+    let layers = design.scene.artboards[0].layers.clone();
+    let find = |[x, y]: [f64; 2]| hit_test(&layers, [origin[0] + x, origin[1] + y]);
+
+    let mut points = Vec::new();
+    for column in 0..12 {
+        for row in 0..7 {
+            let at = [8.5 + 16.0 * f64::from(column), 8.5 + 16.0 * f64::from(row)];
+            let near = [[-1.0, 0.0], [1.0, 0.0], [0.0, -1.0], [0.0, 1.0]];
+            let is_clear = near.iter().all(|[dx, dy]| {
+                let beside = find([at[0] + dx, at[1] + dy]);
+                beside.map(|layer| &layer.id) == find(at).map(|layer| &layer.id)
+            });
+            if is_clear {
+                points.push(at);
+            }
+        }
+    }
+    // In the box of the turned layer and in that of the turned window, but beside both.
+    points.extend([[36.5, 36.5], [134.5, 34.5]]);
+    let staged = Arc::clone(&design.staged);
+    let asked = points.clone();
+    let job = move || {
+        let render = RenderRequest {
+            backend: RenderBackend::Cpu,
+            ..RenderRequest::default()
+        };
+        let engine = staged.stage.engine();
+        let mut found = Vec::new();
+        for [x, y] in asked {
+            let request = InspectRequest {
+                x: x as f32,
+                y: y as f32,
+                render: render.clone(),
+                ..InspectRequest::default()
+            };
+            let report = engine.inspect_at(staged.stage.entry(), Some("a"), &request)?;
+            let hit = report.hits.into_iter().next();
+            found.push(hit.map(|hit| (hit.occurrence_id.as_str().to_owned(), hit.world_bounds)));
+        }
+        Ok(found)
+    };
+    let found = JOBS.run("inspect".to_owned(), job).await.unwrap();
+
+    let mut seen = std::collections::BTreeSet::new();
+    for (at, engine) in points.into_iter().zip(found) {
+        let ours = find(at);
+        let ids = (
+            ours.map(|layer| layer.id.as_str()),
+            engine.as_ref().map(|(id, _)| id.as_str()),
+        );
+        assert_eq!(ids.0, ids.1, "at {at:?}");
+        let (Some(layer), Some((id, [x0, y0, x1, y1]))) = (ours, engine) else {
+            continue;
+        };
+        let place = layer.bounds.unwrap();
+        let box_of = [
+            place.x,
+            place.y,
+            place.x + place.width,
+            place.y + place.height,
+        ];
+        for (ours, engine) in box_of.into_iter().zip([x0, y0, x1, y1]) {
+            assert!(
+                (ours - f64::from(engine)).abs() < 0.01,
+                "{id}: {ours} {engine}"
+            );
+        }
+        seen.insert(id);
+    }
+    assert_eq!(seen.len(), 5, "not every layer was compared: {seen:?}");
+}

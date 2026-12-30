@@ -17,9 +17,11 @@ use akort_ui_kit::theme;
 use akort_ui_session::session::DesktopSession;
 
 use super::state::{
-    PictureCanvasState, ShownPicture, ask_for_sharper, pan_by, retry_picture, zoom_by,
+    PictureCanvasState, ShownPicture, ask_for_sharper, pan_by, record_paint, retry_picture, zoom_by,
 };
 use super::{StageView, ZOOM_STEP};
+use crate::design_inspector::format_number;
+use crate::design_inspector::loader::DesignLoadError;
 use crate::design_inspector::scene::{LayerRow, PageRect};
 
 const NO_ORIGIN: &str =
@@ -92,20 +94,26 @@ struct Marks {
     pins: Vec<[f64; 2]>,
 }
 
+/// Whether any of the picture was in view.
 fn paint_picture(
     stage: Bounds<Pixels>,
     view: StageView,
     picture: &ShownPicture,
     marks: &Marks,
     window: &mut Window,
-) {
+) -> Result<bool, DesignLoadError> {
     let map = &picture.map;
     let extent = map.page_size().map(|side| side * view.zoom);
     let place = stage_bounds(stage, view.offset, extent);
     let image = Arc::clone(&picture.image);
-    if let Err(error) = window.paint_image(place, place, Corners::default(), image, 0, false) {
-        tracing::warn!(%error, "design picture could not be painted");
-    }
+    let in_view = place
+        .intersect(&stage)
+        .intersect(&window.content_mask().bounds);
+    window
+        .paint_image(place, place, Corners::default(), image, 0, false)
+        .map_err(|error| {
+            DesignLoadError::Paint(format!("the window could not take the picture: {error}"))
+        })?;
     let mut frame = |rect: Option<PageRect>, color: Hsla, width: f32| {
         if let Some([corner, extent]) = rect.and_then(|rect| view.rect_to_stage(map, rect)) {
             let place = stage_bounds(stage, corner, extent);
@@ -128,6 +136,7 @@ fn paint_picture(
         quad.border_color = theme::INK.hsla();
         window.paint_quad(quad);
     }
+    Ok(!in_view.is_empty())
 }
 
 fn notice(message: String, retry: bool, bump: f32, cx: &mut Context<DesktopSession>) -> Div {
@@ -208,12 +217,13 @@ pub fn render_picture_canvas(
         ""
     };
     let label = format!(
-        "{width:.0} × {height:.0} · {:.0}x{is_drawing}",
-        picture.map.scale()
+        "{width:.0} × {height:.0} · {}x{is_drawing}",
+        format_number(picture.map.scale())
     );
     let has_origin = picture.map.has_origin();
     let known = props.hovered;
     let weak = cx.weak_entity();
+    let weak_paint = weak.clone();
     let drawing = canvas(
         move |bounds, window, cx| {
             cx.default_global::<PictureCanvasState>().stage = Some(bounds);
@@ -222,7 +232,13 @@ pub fn render_picture_canvas(
         move |bounds, (), window, cx| {
             dot_grid::paint_dot_grid(bounds, Camera::default(), window);
             if let Some((view, _)) = cx.default_global::<PictureCanvasState>().view() {
-                paint_picture(bounds, view, &picture, &marks, window);
+                let painted = match paint_picture(bounds, view, &picture, &marks, window) {
+                    Ok(true) => Ok(()),
+                    Ok(false) => return,
+                    Err(error) => Err(error),
+                };
+                let window_id = window.window_handle().window_id();
+                record_paint(&weak_paint, &picture, window_id, painted, cx);
             }
         },
     )

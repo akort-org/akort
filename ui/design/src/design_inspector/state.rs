@@ -5,11 +5,11 @@ use std::sync::Arc;
 
 use akort_client::StoreSnapshot;
 use akort_design::ir::CapabilityDiagnostic;
-use gpui::{App, Context, Global, Subscription};
+use gpui::{App, Context, Global, Subscription, Task};
 
 use super::akdesign::{AkDesignPreviewState, AkDesignSource};
 use super::decision::PendingDecision;
-use super::fetch::{DesignProblem, fetch_design};
+use super::fetch::{DesignProblem, Job, fetch_design};
 use super::is_native;
 use super::loader::LoadedDesign;
 use super::picture_canvas::{PictureCanvasState, clear_design, retry_picture};
@@ -117,6 +117,10 @@ pub struct DesignInspectorUiState {
     pub pending_decisions: HashMap<String, PendingDecision>,
     pub fetch_state: ArtifactFetchState,
     pub fetch_generation: u64,
+    /// Dropping a task stops what it waits for.
+    pub(super) fetching: Option<Task<()>>,
+    pub(super) reading_notes: Option<Task<()>>,
+    pub(super) previewing: Option<Task<()>>,
     /// What the engine says about the whole design under review; `None` until it has answered.
     pub document_notes: Option<Result<Vec<CapabilityDiagnostic>, DesignProblem>>,
     pub last_status: Option<String>,
@@ -135,6 +139,7 @@ impl DesignInspectorUiState {
     pub fn clear_akdesign(&mut self) {
         self.akdesign_generation = self.akdesign_generation.wrapping_add(1);
         self.akdesign_state = AkDesignPreviewState::Idle;
+        self.previewing = None;
         self.akdesign_target = None;
     }
 }
@@ -244,7 +249,7 @@ pub fn ensure_artifact_loaded(
     let expected_sha256 = canonical_expected_sha256(&key.content_digest).to_owned();
     let rpc = session.fetch_design_artifact(node_id, &key.artifact_id, &expected_sha256);
     let fetched = fetch_design(session, rpc, expected_sha256, preferred);
-    cx.spawn(async move |this, cx| {
+    let fetching = cx.spawn(async move |this, cx| {
         let result = fetched.await;
         this.update(cx, |session, cx| {
             if let Some(design) = apply_fetch_outcome(generation, key, result, cx) {
@@ -253,8 +258,11 @@ pub fn ensure_artifact_loaded(
             cx.notify();
         })
         .ok();
-    })
-    .detach();
+    });
+    let ui = cx.default_global::<DesignInspectorUiState>();
+    ui.fetching = Some(fetching);
+    ui.reading_notes = None;
+    cx.notify();
 }
 
 /// Asks the engine about the whole design under review, after its picture and off the UI thread.
@@ -263,9 +271,9 @@ fn read_document_notes(
     design: Arc<LoadedDesign>,
     cx: &mut Context<DesktopSession>,
 ) {
-    let task = session.rt.spawn(design.document_notes());
-    cx.spawn(async move |this, cx| {
-        let notes = match task.await {
+    let job = Job::spawn(&session.rt, design.document_notes());
+    let reading = cx.spawn(async move |this, cx| {
+        let notes = match job.join().await {
             Ok(notes) => notes.map_err(|error| {
                 tracing::warn!(code = error.code(), %error, "design findings are incomplete");
                 DesignProblem::from(&error)
@@ -281,8 +289,8 @@ fn read_document_notes(
             }
         })
         .ok();
-    })
-    .detach();
+    });
+    cx.default_global::<DesignInspectorUiState>().reading_notes = Some(reading);
 }
 
 /// Repeats what failed for `node_id`: the authorized fetch, the picture or the notes on the design.
@@ -296,6 +304,7 @@ pub fn retry_artifact_fetch(
         if matches!(ui.document_notes, Some(Err(_))) {
             ui.document_notes = None;
             read_document_notes(session, Arc::clone(&design), cx);
+            cx.notify();
         }
         let canvas = cx.default_global::<PictureCanvasState>();
         if canvas.is_showing(&design) && canvas.problem().is_some() {
@@ -358,6 +367,19 @@ pub(super) fn reset_view(cx: &mut App) {
     ui.last_status = None;
 }
 
+/// Stops all work on designs and lets go of them; what the owner selected and wrote stays.
+///
+/// Whatever was open is fetched again when the inspector is next on screen.
+pub(super) fn release_designs(cx: &mut App) {
+    clear_design(cx);
+    let ui = cx.default_global::<DesignInspectorUiState>();
+    ui.hovered_layer_id = None;
+    ui.drop_review_design();
+    ui.akdesign_generation = ui.akdesign_generation.wrapping_add(1);
+    ui.previewing = None;
+    ui.akdesign_state.release();
+}
+
 fn reset_node_fields(cx: &mut App) {
     reset_view(cx);
     let ui = cx.default_global::<DesignInspectorUiState>();
@@ -366,14 +388,20 @@ fn reset_node_fields(cx: &mut App) {
     ui.displayed = None;
     ui.feedback_mode = None;
     ui.feedback_artifact = None;
-    ui.fetch_state = ArtifactFetchState::Idle;
-    ui.fetch_generation = ui.fetch_generation.wrapping_add(1);
-    ui.document_notes = None;
+    ui.drop_review_design();
     ui.pin_input_sub = None;
     ui.gate_input_sub = None;
 }
 
 impl DesignInspectorUiState {
+    fn drop_review_design(&mut self) {
+        self.fetch_state = ArtifactFetchState::Idle;
+        self.fetch_generation = self.fetch_generation.wrapping_add(1);
+        self.document_notes = None;
+        self.fetching = None;
+        self.reading_notes = None;
+    }
+
     pub(super) fn is_showing(&self, node_id: &str) -> bool {
         self.selected_node_id
             .as_ref()

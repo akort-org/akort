@@ -2,11 +2,13 @@
 
 use akort_design_host::ArtboardPicture;
 
-use super::loader::{DesignLoadError, PictureStep};
+use super::loader::{DesignLoadError, PictureLimits, PictureStep};
 use super::scene::{LayerRow, PageRect};
 
 #[cfg(test)]
 mod tests;
+#[cfg(all(test, unix))]
+mod window_tests;
 
 mod state;
 mod view;
@@ -143,32 +145,7 @@ impl StageView {
 
 /// The topmost, deepest layer at a page point; `layers` are in paint order with parents first.
 pub fn hit_test(layers: &[LayerRow], point: [f64; 2]) -> Option<&LayerRow> {
-    layers
-        .iter()
-        .rfind(|layer| layer.reach.is_some_and(|reach| reach.contains(point)))
-}
-
-/// What one picture may measure in pixels.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PictureLimits {
-    pub edge: u32,
-    pub pixels: u64,
-}
-
-impl PictureLimits {
-    pub fn of_engine() -> Self {
-        let limits = akort_design_host::engine_config().limits;
-        Self {
-            edge: limits.max_render_edge,
-            pixels: limits.max_render_pixels,
-        }
-    }
-
-    fn allow(self, page_size: [f64; 2], step: PictureStep) -> bool {
-        let [width, height] = page_size.map(|side| (side * f64::from(step.scale())).ceil());
-        let edge = f64::from(self.edge);
-        width <= edge && height <= edge && width * height <= self.pixels as f64
-    }
+    layers.iter().rfind(|layer| layer.is_at(point))
 }
 
 /// The step worth drawing for `density` screen pixels per page unit, if it beats the one shown.

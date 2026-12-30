@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use gpui::{App, Context};
 
-use super::fetch::{DesignProblem, fetch_design};
+use super::fetch::{DesignProblem, Job, fetch_design};
 use super::loader::LoadedDesign;
 use super::state::{
     ArtifactFetchState, DesignInspectorUiState, canonical_expected_sha256, reset_view,
@@ -112,6 +112,11 @@ impl AkDesignSource {
 pub enum AkDesignPreviewState {
     #[default]
     Idle,
+    /// The inspector was closed; the design is asked for again when it is back on screen.
+    Released {
+        scope: AkDesignScopeKey,
+        source: AkDesignSource,
+    },
     Loading {
         scope: AkDesignScopeKey,
         source: AkDesignSource,
@@ -140,6 +145,7 @@ impl fmt::Debug for AkDesignPreviewState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Idle => f.write_str("Idle"),
+            Self::Released { scope, source } => write!(f, "Released({scope:?}, {source:?})"),
             Self::Loading {
                 scope,
                 source,
@@ -166,10 +172,17 @@ impl fmt::Debug for AkDesignPreviewState {
 }
 
 impl AkDesignPreviewState {
+    pub(super) fn release(&mut self) {
+        if let (Some(scope), Some(source)) = (self.scope().cloned(), self.source().cloned()) {
+            *self = Self::Released { scope, source };
+        }
+    }
+
     pub fn source(&self) -> Option<&AkDesignSource> {
         match self {
             Self::Idle => None,
-            Self::Loading { source, .. }
+            Self::Released { source, .. }
+            | Self::Loading { source, .. }
             | Self::Ready { source, .. }
             | Self::Unavailable { source, .. }
             | Self::Error { source, .. } => Some(source),
@@ -179,7 +192,8 @@ impl AkDesignPreviewState {
     pub fn scope(&self) -> Option<&AkDesignScopeKey> {
         match self {
             Self::Idle => None,
-            Self::Loading { scope, .. }
+            Self::Released { scope, .. }
+            | Self::Loading { scope, .. }
             | Self::Ready { scope, .. }
             | Self::Unavailable { scope, .. }
             | Self::Error { scope, .. } => Some(scope),
@@ -380,9 +394,9 @@ fn start_load(
         };
         g
     };
-    let handle = session.rt.spawn(session.render_design_preview(req));
-    cx.spawn(async move |this, cx| {
-        let resp = match handle.await {
+    let job = Job::spawn(&session.rt, session.render_design_preview(req));
+    let previewing = cx.spawn(async move |this, cx| {
+        let resp = match job.join().await {
             Ok(Ok(r)) => r,
             Ok(Err(e)) => {
                 let s = AkDesignPreviewState::Error {
@@ -441,8 +455,9 @@ fn start_load(
             design,
         };
         finish(&this, generation, next, cx);
-    })
-    .detach();
+    });
+    cx.default_global::<DesignInspectorUiState>().previewing = Some(previewing);
+    cx.notify();
 }
 
 fn finish(

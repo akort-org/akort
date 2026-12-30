@@ -1,0 +1,157 @@
+//! Where a layer lies on its page: its box, its own turned rectangle and what cuts it off.
+
+use std::sync::Arc;
+
+use akort_design::ir::Transform2D;
+
+type Point = [f64; 2];
+
+/// A rectangle in page units.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PageRect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+impl PageRect {
+    pub(super) fn from_corners(x0: f64, y0: f64, x1: f64, y1: f64) -> Self {
+        Self {
+            x: x0,
+            y: y0,
+            width: x1 - x0,
+            height: y1 - y0,
+        }
+    }
+
+    pub fn middle(self) -> Point {
+        [self.x + self.width / 2.0, self.y + self.height / 2.0]
+    }
+}
+
+/// The own rectangle of a layer, which its transform may turn, skew or flip on the page.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LayerShape {
+    size: Point,
+    /// From the page to the layer: `[x, y] = [a * px + b * py + c, d * px + e * py + f]`.
+    inverse: [f64; 6],
+    /// On the page, in order around the rectangle.
+    corners: [Point; 4],
+}
+
+impl LayerShape {
+    /// `None` for a rectangle without an area.
+    pub(super) fn new(transform: Transform2D, width: f32, height: f32) -> Option<Self> {
+        let t = transform;
+        let [a, b, c, d, e, f] = [t.m00, t.m01, t.m02, t.m10, t.m11, t.m12].map(f64::from);
+        let [width, height] = [width, height].map(f64::from);
+        let area = a * e - b * d;
+        let is_usable = area.is_finite() && area != 0.0 && width > 0.0 && height > 0.0;
+        if !is_usable || !(c + f + width + height).is_finite() {
+            return None;
+        }
+        let on_page = |[x, y]: Point| [a * x + b * y + c, d * x + e * y + f];
+        Some(Self {
+            size: [width, height],
+            inverse: [
+                e / area,
+                -b / area,
+                (b * f - e * c) / area,
+                -d / area,
+                a / area,
+                (d * c - a * f) / area,
+            ],
+            corners: [[0.0, 0.0], [width, 0.0], [width, height], [0.0, height]].map(on_page),
+        })
+    }
+
+    /// The right and bottom edges belong to the neighbour.
+    pub fn contains(&self, [px, py]: Point) -> bool {
+        let [a, b, c, d, e, f] = self.inverse;
+        let (x, y) = (a * px + b * py + c, d * px + e * py + f);
+        x >= 0.0 && y >= 0.0 && x < self.size[0] && y < self.size[1]
+    }
+
+    #[cfg(test)]
+    pub fn upright(place: PageRect) -> Option<Self> {
+        let transform = Transform2D {
+            m02: place.x as f32,
+            m12: place.y as f32,
+            ..Transform2D::identity()
+        };
+        Self::new(transform, place.width as f32, place.height as f32)
+    }
+}
+
+/// One clipping ancestor or mask and those around it.
+#[derive(Debug, PartialEq)]
+pub struct Clip {
+    /// `None` lets nothing through.
+    pub(super) shape: Option<LayerShape>,
+    pub(super) outer: Option<Arc<Self>>,
+}
+
+impl Clip {
+    fn chain(first: Option<&Arc<Self>>) -> impl Iterator<Item = &Self> {
+        std::iter::successors(first.map(Arc::as_ref), |clip| clip.outer.as_deref())
+    }
+
+    pub(super) fn let_through(clip: Option<&Arc<Self>>, point: Point) -> bool {
+        Self::chain(clip).all(|clip| {
+            let shape = clip.shape.as_ref();
+            shape.is_some_and(|shape| shape.contains(point))
+        })
+    }
+}
+
+/// The middle of what the clips leave of `shape`; `None` if that is nothing.
+pub(super) fn visible_middle(shape: &LayerShape, clip: Option<&Arc<Clip>>) -> Option<Point> {
+    let mut left = shape.corners.to_vec();
+    for clip in Clip::chain(clip) {
+        left = cut(left, &clip.shape.as_ref()?.corners);
+    }
+    centroid(&left)
+}
+
+/// Twice the signed area of a triangle.
+fn turn(a: Point, b: Point, c: Point) -> f64 {
+    (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+}
+
+/// The part of a convex polygon inside the convex `window`.
+fn cut(mut polygon: Vec<Point>, window: &[Point; 4]) -> Vec<Point> {
+    let side = turn(window[0], window[1], window[2]).signum();
+    for index in 0..4 {
+        let (from, to) = (window[index], window[(index + 1) % 4]);
+        let depth = |point| turn(from, to, point) * side;
+        let mut kept = Vec::with_capacity(polygon.len() + 1);
+        for (at, &point) in polygon.iter().enumerate() {
+            let next = polygon[(at + 1) % polygon.len()];
+            let (here, there) = (depth(point), depth(next));
+            if here >= 0.0 {
+                kept.push(point);
+            }
+            if (here >= 0.0) != (there >= 0.0) {
+                let share = here / (here - there);
+                kept.push([0, 1].map(|axis| point[axis] + (next[axis] - point[axis]) * share));
+            }
+        }
+        polygon = kept;
+    }
+    polygon
+}
+
+fn centroid(polygon: &[Point]) -> Option<Point> {
+    const NOTHING: f64 = 1e-6;
+    let first = *polygon.first()?;
+    let (mut total, mut sum) = (0.0, [0.0; 2]);
+    for pair in polygon.windows(2) {
+        let area = turn(first, pair[0], pair[1]);
+        total += area;
+        for axis in 0..2 {
+            sum[axis] += area * (first[axis] + pair[0][axis] + pair[1][axis]) / 3.0;
+        }
+    }
+    (total.abs() > NOTHING).then(|| sum.map(|part| part / total))
+}

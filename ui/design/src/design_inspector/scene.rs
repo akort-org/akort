@@ -1,20 +1,27 @@
 //! What a loaded design holds: its artboards, their layers in page space and its tokens.
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use akort_design::NodeId;
 use akort_design::ir::{
-    AkDesignDocument, BindingField, ColorRgba, INTERNAL_COMPONENTS_PAGE_ID, NodeKind, NodeRecord,
-    OccurrenceId, Paint, PaintKind, ResolvedView, TextPaintSource, VariableValue,
-    effective_binding, node_text_paint_source,
+    AkDesignDocument, ColorRgba, INTERNAL_COMPONENTS_PAGE_ID, NodeKind, NodeRecord, OccurrenceId,
+    ResolvedView, StrokeAlign, Transform2D, VariableValue,
 };
-use akort_design::layout::{resolve_occurrence, resolve_root_occurrence, transformed_rect_aabb};
+use akort_design::layout::{
+    ResolvedOccurrence, resolve_occurrence, resolve_root_occurrence, transformed_rect_aabb,
+};
 use akort_design_host::StagedDocument;
 
 use crate::v1;
 
+mod fill;
+mod shape;
 #[cfg(test)]
 mod tests;
+
+use fill::layer_fill;
+pub use shape::{Clip, LayerShape, PageRect};
 
 /// Where an attached design comes from; only an `ExternalRef` is a linked Figma file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,49 +48,6 @@ impl<'a> ArtifactSource<'a> {
             .iter()
             .any(|host| reference.starts_with(host))
             .then_some(reference)
-    }
-}
-
-/// A rectangle in page units.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct PageRect {
-    pub x: f64,
-    pub y: f64,
-    pub width: f64,
-    pub height: f64,
-}
-
-impl PageRect {
-    fn from_corners(x0: f64, y0: f64, x1: f64, y1: f64) -> Self {
-        Self {
-            x: x0,
-            y: y0,
-            width: x1 - x0,
-            height: y1 - y0,
-        }
-    }
-
-    pub fn right(self) -> f64 {
-        self.x + self.width
-    }
-
-    pub fn bottom(self) -> f64 {
-        self.y + self.height
-    }
-
-    /// The right and bottom edges belong to the neighbour.
-    pub fn contains(self, [x, y]: [f64; 2]) -> bool {
-        x >= self.x && y >= self.y && x < self.right() && y < self.bottom()
-    }
-
-    fn intersection(self, other: Self) -> Option<Self> {
-        let cut = Self::from_corners(
-            self.x.max(other.x),
-            self.y.max(other.y),
-            self.right().min(other.right()),
-            self.bottom().min(other.bottom()),
-        );
-        (cut.width > 0.0 && cut.height > 0.0).then_some(cut)
     }
 }
 
@@ -165,10 +129,33 @@ pub struct LayerRow {
     pub depth: usize,
     /// The page-space box; `None` when the engine placed no box for this layer.
     pub bounds: Option<PageRect>,
-    /// The part of `bounds` that no clipping ancestor cuts off.
-    pub reach: Option<PageRect>,
+    /// The layer's own rectangle inside `bounds`; `None` without an area.
+    pub shape: Option<LayerShape>,
+    pub clip: Option<Arc<Clip>>,
+    /// A mask, or a part of one, only cuts others and is never seen itself.
+    pub is_mask: bool,
     pub fill: Option<LayerFill>,
     pub text: Option<String>,
+}
+
+impl LayerRow {
+    /// Whether the layer lies under a page point; its unpainted parts and round corners count.
+    pub fn is_at(&self, point: [f64; 2]) -> bool {
+        let is_inside = |shape: &LayerShape| shape.contains(point);
+        !self.is_mask
+            && self.shape.as_ref().is_some_and(is_inside)
+            && Clip::let_through(self.clip.as_ref(), point)
+    }
+
+    /// The middle of what clips and masks leave of the layer; `None` if nothing can be seen.
+    pub fn visible_middle(&self) -> Option<[f64; 2]> {
+        if let Some(shape) = &self.shape {
+            return shape::visible_middle(shape, self.clip.as_ref());
+        }
+        // A line has no area, but it has a middle.
+        let middle = self.bounds?.middle();
+        Clip::let_through(self.clip.as_ref(), middle).then_some(middle)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -182,6 +169,12 @@ pub struct Artboard {
 }
 
 impl Artboard {
+    /// The size of the artboard's own box in page units.
+    pub fn size(&self) -> Option<[f64; 2]> {
+        let place = self.layers.first()?.bounds?;
+        Some([place.width, place.height])
+    }
+
     pub fn layer(&self, id: &str) -> Option<&LayerRow> {
         self.layers.iter().find(|layer| layer.id == id)
     }
@@ -305,12 +298,11 @@ fn is_drawn(node: &NodeRecord) -> bool {
     node.visible && node.opacity > 0.0
 }
 
-struct Pending {
-    occurrence: OccurrenceId,
-    source: NodeId,
+struct Pending<'a> {
+    found: ResolvedOccurrence<'a>,
     depth: usize,
-    /// What the clipping ancestors leave; the outer `None` means nothing clips.
-    clip: Option<Option<PageRect>>,
+    clip: Option<Arc<Clip>>,
+    is_mask: bool,
 }
 
 fn artboard(doc: &AkDesignDocument, view: &ResolvedView, (top, root): Placed) -> Artboard {
@@ -321,18 +313,18 @@ fn artboard(doc: &AkDesignDocument, view: &ResolvedView, (top, root): Placed) ->
         hidden: 0,
     };
     let mut unplaced = 0_usize;
-    let mut stack = vec![Pending {
-        occurrence: top,
-        source: root,
-        depth: 0,
-        clip: None,
-    }];
+    let mut stack = Vec::new();
+    match resolve_occurrence(doc, view, &top, &root) {
+        Some(found) => stack.push(Pending {
+            found,
+            depth: 0,
+            clip: None,
+            is_mask: false,
+        }),
+        None => unplaced += 1,
+    }
     while let Some(at) = stack.pop() {
-        let Some(found) = resolve_occurrence(doc, view, &at.occurrence, &at.source) else {
-            unplaced += 1;
-            continue;
-        };
-        let node = found.node.as_ref();
+        let node = at.found.node.as_ref();
         if !is_drawn(node) {
             board.hidden += 1;
             continue;
@@ -340,36 +332,53 @@ fn artboard(doc: &AkDesignDocument, view: &ResolvedView, (top, root): Placed) ->
         if node.kind == NodeKind::Slice {
             continue;
         }
-        let bounds = page_box(view, &at.occurrence, node);
+        let occurrence = &at.found.occ_id;
+        let bounds = page_box(view, occurrence, node);
         unplaced += usize::from(bounds.is_none());
-        let reach = match at.clip {
-            None => bounds,
-            Some(clip) => bounds
-                .zip(clip)
-                .and_then(|(bounds, clip)| bounds.intersection(clip)),
-        };
+        let shape = shape_of(view, occurrence, node);
         let clip = if node.clips_content {
-            Some(reach)
+            Some(Arc::new(Clip {
+                shape: shape.clone(),
+                outer: at.clip.clone(),
+            }))
         } else {
-            at.clip
+            at.clip.clone()
         };
-        let mut children = found.children.clone();
-        // The stack hands them out from the back, so the topmost child goes in first.
-        if !node.auto_layout.as_ref().is_some_and(|l| l.reverse_z_index) {
+        let mut children = at.found.children.clone();
+        if node.auto_layout.as_ref().is_some_and(|l| l.reverse_z_index) {
             children.reverse();
         }
-        stack.extend(children.into_iter().map(|(occurrence, source)| Pending {
-            occurrence,
-            source,
-            depth: at.depth + 1,
-            clip,
-        }));
+        let below = stack.len();
+        // What masks the siblings painted after it, up to the next mask.
+        let mut masked = clip.clone();
+        for (occurrence, source) in &children {
+            let Some(found) = resolve_occurrence(doc, view, occurrence, source) else {
+                unplaced += 1;
+                continue;
+            };
+            let is_mask = found.node.visible && found.node.is_mask;
+            if is_mask {
+                masked = mask_clip(view, &found, clip.as_ref());
+            }
+            stack.push(Pending {
+                clip: if is_mask {
+                    clip.clone()
+                } else {
+                    masked.clone()
+                },
+                found,
+                depth: at.depth + 1,
+                is_mask: at.is_mask || is_mask,
+            });
+        }
+        // The stack hands them out from the back, so the first child must come last.
+        stack[below..].reverse();
         let name = display_name(node);
         if at.depth == 0 {
             board.name.clone_from(&name);
         }
         board.layers.push(LayerRow {
-            id: at.occurrence.as_str().to_owned(),
+            id: occurrence.as_str().to_owned(),
             name,
             kind: if at.depth == 0 {
                 LayerKind::Artboard
@@ -378,7 +387,9 @@ fn artboard(doc: &AkDesignDocument, view: &ResolvedView, (top, root): Placed) ->
             },
             depth: at.depth,
             bounds,
-            reach,
+            shape,
+            clip: at.clip,
+            is_mask: at.is_mask,
             fill: layer_fill(node),
             text: node.text.as_ref().map(|text| text.content.clone()),
         });
@@ -387,6 +398,30 @@ fn artboard(doc: &AkDesignDocument, view: &ResolvedView, (top, root): Placed) ->
         tracing::warn!(artboard = %board.id, unplaced, "design layers without a box cannot be outlined");
     }
     board
+}
+
+/// Cuts at the rectangle of a mask that cannot let anything through beside it; other masks do not cut here.
+fn mask_clip(
+    view: &ResolvedView,
+    mask: &ResolvedOccurrence<'_>,
+    outer: Option<&Arc<Clip>>,
+) -> Option<Arc<Clip>> {
+    let node = mask.node.as_ref();
+    let is_box = matches!(
+        node.kind,
+        NodeKind::Rectangle | NodeKind::RoundedRectangle | NodeKind::Ellipse
+    );
+    let reaches_out = node.strokes.iter().any(|stroke| {
+        stroke.paint.visible && stroke.weight > 0.0 && stroke.align != StrokeAlign::Inside
+    });
+    let has_effect = node.effects.iter().any(|effect| effect.visible);
+    if !is_box || reaches_out || has_effect || !mask.children.is_empty() {
+        return outer.cloned();
+    }
+    Some(Arc::new(Clip {
+        shape: shape_of(view, &mask.occ_id, node),
+        outer: outer.cloned(),
+    }))
 }
 
 fn display_name(node: &NodeRecord) -> String {
@@ -399,101 +434,27 @@ fn display_name(node: &NodeRecord) -> String {
     name.to_owned()
 }
 
-fn page_box(view: &ResolvedView, id: &OccurrenceId, node: &NodeRecord) -> Option<PageRect> {
+fn place_of(
+    view: &ResolvedView,
+    id: &OccurrenceId,
+    node: &NodeRecord,
+) -> Option<(Transform2D, f32, f32)> {
     let transform = *view.world_transforms.get(id)?;
-    let (width, height) = view
-        .layout
-        .get(id)
-        .map_or((node.width, node.height), |place| {
-            (place.width, place.height)
-        });
-    let parts = [
-        transform.m00,
-        transform.m01,
-        transform.m02,
-        transform.m10,
-        transform.m11,
-        transform.m12,
-        width,
-        height,
-    ];
-    if parts.iter().any(|part| !part.is_finite()) {
-        return None;
-    }
-    let (x0, y0, x1, y1) =
-        transformed_rect_aabb(transform, 0.0, 0.0, width.max(0.0), height.max(0.0));
-    Some(PageRect::from_corners(
-        x0.into(),
-        y0.into(),
-        x1.into(),
-        y1.into(),
-    ))
+    let place = view.layout.get(id);
+    let (width, height) = place.map_or((node.width, node.height), |at| (at.width, at.height));
+    Some((transform, width.max(0.0), height.max(0.0)))
 }
 
-fn layer_fill(node: &NodeRecord) -> Option<LayerFill> {
-    if !matches!(node.kind, NodeKind::Text | NodeKind::TextPath) {
-        return topmost_paint(node, &node.fills);
-    }
-    let token = |token: &str, color| LayerFill {
-        label: token_label(token),
-        color,
-    };
-    let plain = |color: ColorRgba| LayerFill {
-        label: color.to_hex_string(),
-        color: Some(color),
-    };
-    match node_text_paint_source(node) {
-        TextPaintSource::Fills(paints) | TextPaintSource::FillStyle { paints, .. } => {
-            topmost_paint(node, paints)
-        }
-        TextPaintSource::FillToken(name) | TextPaintSource::ColorToken(name) => {
-            Some(token(name, None))
-        }
-        TextPaintSource::ColorWithToken { color, token: name } => Some(token(name, Some(color))),
-        TextPaintSource::Color(color) => Some(plain(color)),
-        TextPaintSource::DefaultBlack => Some(plain(ColorRgba::default())),
-        TextPaintSource::StyleRef(name) => Some(LayerFill {
-            label: name.to_owned(),
-            color: None,
-        }),
-        TextPaintSource::NoFill => None,
-    }
+fn shape_of(view: &ResolvedView, id: &OccurrenceId, node: &NodeRecord) -> Option<LayerShape> {
+    let (transform, width, height) = place_of(view, id, node)?;
+    LayerShape::new(transform, width, height)
 }
 
-fn topmost_paint(node: &NodeRecord, paints: &[Paint]) -> Option<LayerFill> {
-    let index = paints
-        .iter()
-        .rposition(|paint| paint.visible && paint.opacity > 0.0)?;
-    let paint = &paints[index];
-    let named = |label: &str| LayerFill {
-        label: label.to_owned(),
-        color: None,
-    };
-    Some(match &paint.kind {
-        PaintKind::Solid { color, token_ref } => {
-            let shown = ColorRgba {
-                a: color.a * paint.opacity,
-                ..*color
-            };
-            let bound = token_ref.as_deref().or_else(|| {
-                effective_binding(&node.variable_bindings.fields, BindingField::Fill(index))
-            });
-            LayerFill {
-                label: bound.map_or_else(|| shown.to_hex_string(), token_label),
-                color: Some(shown),
-            }
-        }
-        PaintKind::GradientLinear { .. } => named("Linear gradient"),
-        PaintKind::GradientRadial { .. } => named("Radial gradient"),
-        PaintKind::GradientAngular { .. } => named("Angular gradient"),
-        PaintKind::GradientDiamond { .. } => named("Diamond gradient"),
-        PaintKind::Image { .. } => named("Image"),
-        PaintKind::Video { .. } => named("Video"),
-        PaintKind::Pattern { .. } => named("Pattern"),
-        PaintKind::Custom { kind, .. } => named(kind),
-    })
-}
-
-fn token_label(name: &str) -> String {
-    format!("${}", name.trim_start_matches('$'))
+fn page_box(view: &ResolvedView, id: &OccurrenceId, node: &NodeRecord) -> Option<PageRect> {
+    let (transform, width, height) = place_of(view, id, node)?;
+    let (x0, y0, x1, y1) = transformed_rect_aabb(transform, 0.0, 0.0, width, height);
+    let corners = [x0, y0, x1, y1].map(f64::from);
+    let [x0, y0, x1, y1] = corners;
+    let is_finite = corners.iter().all(|corner| corner.is_finite());
+    is_finite.then(|| PageRect::from_corners(x0, y0, x1, y1))
 }

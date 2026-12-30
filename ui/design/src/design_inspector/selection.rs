@@ -7,9 +7,11 @@ use gpui::Context;
 use super::loader::LoadedDesign;
 use super::picture_canvas::PictureCanvasState;
 use super::review::is_loaded;
-use super::scene::{Artboard, LayerKind, LayerRow, PageRect};
+use super::scene::{Artboard, LayerKind, LayerRow};
 use super::state::{ArtifactCacheKey, DesignInspectorUiState, PendingPin};
 use akort_ui_session::session::DesktopSession;
+
+pub(super) const NOTHING_VISIBLE: &str = "No part of this layer is visible, so it takes no note";
 
 /// The shown artboard: the selected one, falling back to the design's first.
 pub(super) fn active_artboard<'a>(
@@ -21,15 +23,14 @@ pub(super) fn active_artboard<'a>(
         .or_else(|| design.scene.artboards.first())
 }
 
-/// A note at `at`, or in the middle of the layer; `None` for a layer without a place.
+/// A note at `at`, or in the middle of what can be seen of the layer; `None` if that is nothing.
 fn pin_on(
     artboard: &str,
     layer: &LayerRow,
     at: Option<[f64; 2]>,
     artifact: &ArtifactCacheKey,
 ) -> Option<PendingPin> {
-    let middle = |place: PageRect| [place.x + place.width / 2.0, place.y + place.height / 2.0];
-    let [x, y] = at.or_else(|| layer.bounds.map(middle))?;
+    let [x, y] = at.or_else(|| layer.visible_middle())?;
     let is_layer = layer.kind != LayerKind::Artboard;
     Some(PendingPin {
         artifact: artifact.clone(),
@@ -74,7 +75,7 @@ pub(super) fn select_layer(
     let placed = takes_notes.then(|| pin_on(artboard, layer, at, key));
     match placed {
         Some(Some(pin)) => ui.pending_pin = Some(pin),
-        Some(None) => ui.last_status = Some("This layer has no place to put a note on".to_owned()),
+        Some(None) => ui.last_status = Some(NOTHING_VISIBLE.to_owned()),
         None => ui.last_status = Some("This picture cannot take notes".to_owned()),
     }
 }

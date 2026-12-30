@@ -1,88 +1,17 @@
+use std::cell::Cell;
 use std::collections::BTreeSet;
+use std::rc::Rc;
 
-use akort_client::shadow::atlas::{ENV_LOCAL, NODE_MAP_VIEW};
-use akort_client::{AkortStore, BackendMode, DeviceScope, connect};
-use gpui::{AppContext as _, Entity, TestAppContext};
+use akort_client::shadow::atlas::NODE_MAP_VIEW;
+use gpui::TestAppContext;
 
 use super::super::fetch::ProblemKind;
-use super::super::review::{approve_block, review_block, sync_displayed_design};
-use super::super::scene::LayerRow;
+use super::super::review::{approve_block, review_block};
+use super::super::scene::{LayerKind, PageRect};
 use super::super::selection::{LayerClick, select_artboard, select_layer, toggle_layer_collapse};
+use super::super::test_support::*;
 use super::*;
-use akort_ui_session::session::bootstrap_store;
 use v1::design_artifact::Source;
-
-type Runtime = Arc<tokio::runtime::Runtime>;
-
-fn boot(cx: &mut TestAppContext) -> (Runtime, AkortStore, Entity<DesktopSession>) {
-    let rt = Arc::new(
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("tokio runtime"),
-    );
-    let (store, shadow, mission_id) = rt.block_on(async {
-        let connected = connect(BackendMode::Shadow).await.expect("shadow connects");
-        let scope = DeviceScope {
-            environment_id: ENV_LOCAL.to_owned(),
-            principal_id: "owner-test".to_owned(),
-            device_id: "desktop-local".to_owned(),
-        };
-        let store = AkortStore::new(connected.client, scope);
-        let mission_id = bootstrap_store(&store).await.expect("bootstraps");
-        (store, connected.shadow, mission_id)
-    });
-    let session = cx.new(|cx| {
-        let (rt, store) = (rt.clone(), store.clone());
-        DesktopSession::new(rt, store, shadow, "Shadow", mission_id, false, cx)
-    });
-    (rt, store, session)
-}
-
-fn artifact(source: Source) -> v1::DesignArtifact {
-    v1::DesignArtifact {
-        r#ref: Some(v1::Ref {
-            kind: "design_artifacts".to_owned(),
-            id: format!("{NODE_MAP_VIEW}@3"),
-            revision: 3,
-            ..Default::default()
-        }),
-        plan_id: "mission-live".to_owned(),
-        node_id: NODE_MAP_VIEW.to_owned(),
-        source: Some(source),
-        content_digest: "sha256:abc123".to_owned(),
-        revision: 3,
-    }
-}
-
-fn native() -> v1::DesignArtifact {
-    artifact(Source::Path("ui/map.akd".to_owned()))
-}
-
-fn layer(id: &str, kind: LayerKind, bounds: Option<PageRect>) -> LayerRow {
-    LayerRow {
-        id: id.to_owned(),
-        name: id.to_owned(),
-        kind,
-        depth: usize::from(kind != LayerKind::Artboard),
-        bounds,
-        reach: bounds,
-        fill: None,
-        text: None,
-    }
-}
-
-#[cfg(unix)]
-fn load(rt: &Runtime, boards: &[&str]) -> Arc<LoadedDesign> {
-    let boards: String = boards
-        .iter()
-        .map(|id| format!("artboard \"{id}\" id=\"{id}\" w=10 h=10 fill=#ffffff {{}}\n"))
-        .collect();
-    let source = format!("design \"D\" version=1 {{\n{boards}}}\n");
-    let bundle = akort_design_host::DesignBundle::inline(&source).expect("a small source fits");
-    let loading = super::super::loader::load_design(bundle.encode(), bundle.digest(), None);
-    Arc::new(rt.block_on(loading).expect("the design loads"))
-}
 
 #[test]
 fn canonical_expected_sha256_strips_only_the_prefix() {
@@ -265,57 +194,6 @@ fn a_late_design_is_dropped_and_a_newer_one_keeps_the_artboard(cx: &mut TestAppC
     store.close();
 }
 
-/// Makes `artifact` the only design of the mission and opens its review.
-fn put_on_screen(
-    session: &mut DesktopSession,
-    artifact: v1::DesignArtifact,
-    cx: &mut Context<DesktopSession>,
-) -> ArtifactCacheKey {
-    session.snapshot = Arc::new(StoreSnapshot {
-        design_gates: Arc::new(Default::default()),
-        design_artifacts: Arc::new([("design".to_owned(), artifact)].into_iter().collect()),
-        ..(*session.snapshot).clone()
-    });
-    let shown = sync_displayed_design(session, NODE_MAP_VIEW, cx);
-    shown.expect("a design is attached").key
-}
-
-#[cfg(unix)]
-#[gpui::test]
-fn only_a_picture_of_the_design_under_review_allows_approval(cx: &mut TestAppContext) {
-    use super::super::picture_canvas::show_design;
-
-    let (rt, store, session) = boot(cx);
-    let (earlier, reviewed) = (load(&rt, &["a"]), load(&rt, &["a", "b"]));
-    let key = session.update(cx, |s, cx| {
-        show_design(s, earlier.clone(), "a", cx);
-        put_on_screen(s, native(), cx)
-    });
-    cx.run_until_parked();
-    session.update(cx, |s, cx| {
-        assert!(cx.global::<PictureCanvasState>().has_picture());
-        assert!(approve_block(s, &key, cx).is_some(), "still loading");
-        cx.default_global::<DesignInspectorUiState>().fetch_state = ArtifactFetchState::Loaded {
-            key: key.clone(),
-            design: reviewed.clone(),
-        };
-        assert_eq!(review_block(s, &key, cx), None);
-        assert!(
-            approve_block(s, &key, cx).is_some(),
-            "the picture shows an earlier design"
-        );
-        show_design(s, reviewed.clone(), "a", cx);
-        assert!(approve_block(s, &key, cx).is_some(), "nothing is drawn yet");
-    });
-    cx.run_until_parked();
-    session.update(cx, |s, cx| {
-        assert_eq!(approve_block(s, &key, cx), None);
-        reset_view(cx);
-        assert!(approve_block(s, &key, cx).is_some(), "the canvas is empty");
-    });
-    store.close();
-}
-
 #[gpui::test]
 fn a_design_this_platform_cannot_draw_can_be_revised_but_not_approved(cx: &mut TestAppContext) {
     let (_rt, store, session) = boot(cx);
@@ -361,5 +239,27 @@ fn leaving_a_node_clears_what_was_selected_on_it(cx: &mut TestAppContext) {
         assert!(ui.collapsed_layers.is_empty());
         assert_eq!(ui.selected_artboard_id, None);
     });
+    store.close();
+}
+
+#[gpui::test]
+fn trying_again_shows_that_it_loads_at_once(cx: &mut TestAppContext) {
+    let (_rt, store, session) = boot(cx);
+    session.update(cx, |s, cx| {
+        let key = put_on_screen(s, native(), cx);
+        let problem = DesignProblem::failed("FETCH_FAILED", "why");
+        cx.default_global::<DesignInspectorUiState>().fetch_state =
+            ArtifactFetchState::Error { key, problem };
+    });
+    let redrawn = Rc::new(Cell::new(false));
+    let seen = Rc::clone(&redrawn);
+    let watching = cx.update(|cx| cx.observe(&session, move |_, _| seen.set(true)));
+    session.update(cx, |s, cx| {
+        retry_artifact_fetch(s, NODE_MAP_VIEW, cx);
+        let ui = cx.default_global::<DesignInspectorUiState>();
+        assert!(matches!(ui.fetch_state, ArtifactFetchState::Loading { .. }));
+    });
+    assert!(redrawn.get(), "the old error stays on screen");
+    drop(watching);
     store.close();
 }

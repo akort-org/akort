@@ -86,13 +86,13 @@ fn action_button(
     label: &'static str,
     blocked: Option<&'static str>,
     enabled: impl FnOnce(&'static str, &'static str) -> gpui::Stateful<gpui::Div>,
-    on_click: impl Fn(&mut DesktopSession, &mut Context<DesktopSession>) + 'static,
+    on_click: impl Fn(&mut DesktopSession, &gpui::Window, &mut Context<DesktopSession>) + 'static,
     cx: &mut Context<DesktopSession>,
 ) -> gpui::Stateful<gpui::Div> {
     match blocked {
         Some(reason) => components::disabled_cta(id, label, reason),
         None => enabled(id, label)
-            .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| on_click(s, cx))),
+            .on_click(cx.listener(move |s, _: &ClickEvent, window, cx| on_click(s, window, cx))),
     }
     .debug_selector(move || id.to_owned())
 }
@@ -114,9 +114,10 @@ fn approve_button(
         "Approve",
         blocked,
         look,
-        move |s, cx| {
+        move |s, window, cx| {
+            let window = window.window_handle().window_id();
             let result = match &shown {
-                Some(shown) => trigger_approve(s, shown, cx),
+                Some(shown) => trigger_approve(s, shown, window, cx),
                 None => Err(NO_DESIGN),
             };
             if let Err(message) = result {
@@ -161,9 +162,10 @@ fn render_actions(
     });
     let feedback = |id, label, mode, blocked, look: fn(&'static str, &'static str) -> _| {
         let shown = shown.cloned();
-        let open = move |_: &mut DesktopSession, cx: &mut Context<DesktopSession>| {
-            open_feedback(mode, shown.as_ref(), cx);
-        };
+        let open =
+            move |_: &mut DesktopSession, _: &gpui::Window, cx: &mut Context<DesktopSession>| {
+                open_feedback(mode, shown.as_ref(), cx);
+            };
         (id, label, blocked, look, open)
     };
     let buttons = if waived {
@@ -313,7 +315,7 @@ fn render_feedback_bar(
         action_label,
         blocked,
         components::primary_button,
-        move |s, cx| {
+        move |s, _, cx| {
             let text = submit_input.read(cx).text().to_owned();
             let result = match mode {
                 GateFeedbackMode::Revise => trigger_revise(s, &text, cx),

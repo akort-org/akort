@@ -5,9 +5,32 @@ use std::sync::Arc;
 use akort_client::{ArtifactStream, Rpc};
 use akort_design_host::{DesignHostError, MAX_BUNDLE_BYTES};
 use akort_ui_session::session::DesktopSession;
+use tokio::runtime::Runtime;
+use tokio::task::{JoinError, JoinHandle};
 
 use super::loader::{DesignLoadError, LoadedDesign, load_design};
 use super::steer::collect_artifact_bytes;
+
+/// Work on the session's runtime that stops with whoever waits for it.
+///
+/// A design job that has started runs to its end, but one that waits for its slot never starts.
+pub(super) struct Job<T>(JoinHandle<T>);
+
+impl<T: Send + 'static> Job<T> {
+    pub fn spawn(rt: &Runtime, work: impl Future<Output = T> + Send + 'static) -> Self {
+        Self(rt.spawn(work))
+    }
+
+    pub async fn join(mut self) -> Result<T, JoinError> {
+        (&mut self.0).await
+    }
+}
+
+impl<T> Drop for Job<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProblemKind {
@@ -78,7 +101,7 @@ pub(super) fn fetch_design(
     sha256: String,
     preferred_artboard: Option<String>,
 ) -> impl Future<Output = Result<Arc<LoadedDesign>, DesignProblem>> + use<> {
-    let task = session.rt.spawn(async move {
+    let job = Job::spawn(&session.rt, async move {
         let bytes = match rpc.await {
             Ok(stream) => collect_artifact_bytes(stream, MAX_BUNDLE_BYTES).await,
             Err(error) => Err(error),
@@ -90,7 +113,8 @@ pub(super) fn fetch_design(
             .map_err(|error| DesignProblem::from(&error))
     });
     async move {
-        task.await
+        job.join()
+            .await
             .unwrap_or_else(|join| Err(DesignProblem::failed("TASK_FAILED", join.to_string())))
     }
 }

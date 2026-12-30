@@ -27,6 +27,7 @@ pub mod loader;
 pub mod open;
 pub mod picture_canvas;
 mod pin;
+mod presence;
 mod receipt;
 pub mod review;
 pub mod scene;
@@ -34,6 +35,8 @@ mod sections;
 mod selection;
 pub mod state;
 pub mod steer;
+#[cfg(test)]
+mod test_support;
 mod tokens;
 mod viewer;
 
@@ -268,8 +271,24 @@ fn is_native(artifact: &v1::DesignArtifact) -> bool {
     )
 }
 
-/// Renders the inspector body mounted by Details; returns the full gate header and panes.
+/// Renders the inspector body mounted by Details; its designs are let go once it leaves the screen.
 pub fn render_design_inspector_body(
+    session: &DesktopSession,
+    bump: f32,
+    cx: &mut Context<DesktopSession>,
+) -> AnyElement {
+    col(0.0)
+        .relative()
+        .flex_1()
+        .min_h_0()
+        .size_full()
+        .child(render_body(session, bump, cx))
+        .child(presence::render_presence())
+        .into_any_element()
+}
+
+/// The gate header and panes, a preview, or what there is to say instead.
+fn render_body(
     session: &DesktopSession,
     bump: f32,
     cx: &mut Context<DesktopSession>,
@@ -311,10 +330,13 @@ pub fn render_design_inspector_body(
     }
     let header = gate::render_gate_header(session, &node_id, shown.as_ref(), bump, cx);
     let center = render_center_pane(session, shown.as_ref(), &fetch_state, viewed, bump, cx);
-    let right = viewed.map(|viewed| {
-        let notes = document_notes.as_ref();
-        let findings = findings::render_review_findings(viewed.design, notes, bump, cx);
-        sections::render_inspector_pane(findings, Some(viewed), bump, cx)
+    let is_shown_native = shown
+        .as_ref()
+        .is_some_and(|shown| is_native(&shown.artifact));
+    let design = fetch_state.design().filter(|_| is_shown_native);
+    let right = design.map(|design| {
+        let findings = findings::render_review_findings(design, document_notes.as_ref(), bump, cx);
+        sections::render_inspector_pane(findings, viewed, bump, cx)
     });
     render_split(header, center, right)
 }

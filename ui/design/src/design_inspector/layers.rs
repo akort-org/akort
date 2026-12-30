@@ -4,7 +4,9 @@ use gpui::uniform_list;
 
 use super::loader::LoadedDesign;
 use super::scene::{Artboard, LayerRow};
-use super::selection::{LayerClick, click_layer, select_artboard, toggle_layer_collapse};
+use super::selection::{
+    LayerClick, NOTHING_VISIBLE, click_layer, select_artboard, toggle_layer_collapse,
+};
 use super::viewer::Viewed;
 use super::*;
 
@@ -134,6 +136,7 @@ struct LayerList {
     selected: Option<String>,
     hovered: Option<String>,
     collapsed: std::collections::BTreeSet<String>,
+    pin_mode: bool,
     weak: gpui::WeakEntity<DesktopSession>,
     bump: f32,
 }
@@ -152,6 +155,7 @@ impl LayerList {
         let (weak, design) = (self.weak.clone(), Arc::clone(&self.design));
         let (board_id, artifact) = (self.artboard.clone(), self.artifact.clone());
         let layer_id = layer.id.clone();
+        let takes_no_note = self.pin_mode && layer.visible_middle().is_none();
         let row = list_row(format!("design-layer-{}", layer.id), selected, hovered)
             .pl(px(8.0 + layer.depth as f32 * 12.0))
             .child(div().flex_none().child(toggle))
@@ -161,6 +165,10 @@ impl LayerList {
                 selected,
                 self.bump,
             ))
+            .when(takes_no_note, |row| {
+                row.cursor_not_allowed()
+                    .tooltip(components::text_tooltip(NOTHING_VISIBLE))
+            })
             .on_hover(move |is_over: &bool, _, cx: &mut App| {
                 let update = weak_hover.update(cx, |_, cx| {
                     let ui = cx.default_global::<DesignInspectorUiState>();
@@ -209,6 +217,7 @@ pub(super) fn render_layer_card(
         selected: ui.selected_layer_id.clone(),
         hovered: ui.hovered_layer_id.clone(),
         collapsed: ui.collapsed_layers.clone(),
+        pin_mode: viewed.artifact.is_some() && ui.pin_mode,
         weak: cx.weak_entity(),
         bump,
     };
