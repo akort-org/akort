@@ -17,12 +17,15 @@ use akort_ui_kit::theme;
 use akort_ui_session::session::DesktopSession;
 
 use super::state::{
-    PictureCanvasState, ShownPicture, ask_for_sharper, pan_by, record_paint, retry_picture, zoom_by,
+    PictureCanvasState, ShownPicture, ask_for_sharper, pan_by, refuse_picture, retry_picture,
+    zoom_by,
 };
 use super::{StageView, ZOOM_STEP};
 use crate::design_inspector::format_number;
 use crate::design_inspector::loader::DesignLoadError;
+use crate::design_inspector::presence::note_painted;
 use crate::design_inspector::scene::{LayerRow, PageRect};
+use crate::design_inspector::state::ArtifactCacheKey;
 
 const NO_ORIGIN: &str =
     "Outlines and notes are off, because this picture's place on its page is unknown.";
@@ -38,6 +41,8 @@ pub enum CanvasEvent {
 pub type CanvasHandler = Rc<dyn Fn(&mut DesktopSession, CanvasEvent, &mut Context<DesktopSession>)>;
 
 pub struct CanvasProps {
+    /// The design under review; `None` for a standalone preview, which nobody approves.
+    pub review: Option<ArtifactCacheKey>,
     pub selected: Option<String>,
     pub hovered: Option<String>,
     /// Page points.
@@ -94,6 +99,12 @@ struct Marks {
     pins: Vec<[f64; 2]>,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Stands in for a graphics card without room, because the headless window takes every image.
+    pub(super) static REFUSE_IMAGES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Whether any of the picture was in view.
 fn paint_picture(
     stage: Bounds<Pixels>,
@@ -109,6 +120,10 @@ fn paint_picture(
     let in_view = place
         .intersect(&stage)
         .intersect(&window.content_mask().bounds);
+    #[cfg(test)]
+    if REFUSE_IMAGES.get() {
+        return Err(DesignLoadError::Paint("no room".to_owned()));
+    }
     window
         .paint_image(place, place, Corners::default(), image, 0, false)
         .map_err(|error| {
@@ -221,6 +236,7 @@ pub fn render_picture_canvas(
         format_number(picture.map.scale())
     );
     let has_origin = picture.map.has_origin();
+    let frame = state.frame_of(props.review);
     let known = props.hovered;
     let weak = cx.weak_entity();
     let weak_paint = weak.clone();
@@ -232,13 +248,13 @@ pub fn render_picture_canvas(
         move |bounds, (), window, cx| {
             dot_grid::paint_dot_grid(bounds, Camera::default(), window);
             if let Some((view, _)) = cx.default_global::<PictureCanvasState>().view() {
-                let painted = match paint_picture(bounds, view, &picture, &marks, window) {
-                    Ok(true) => Ok(()),
-                    Ok(false) => return,
-                    Err(error) => Err(error),
-                };
-                let window_id = window.window_handle().window_id();
-                record_paint(&weak_paint, &picture, window_id, painted, cx);
+                match (paint_picture(bounds, view, &picture, &marks, window), frame) {
+                    (Ok(true), Some(frame)) => {
+                        note_painted(window.window_handle().window_id(), frame, cx);
+                    }
+                    (Ok(_), _) => {}
+                    (Err(error), _) => refuse_picture(&weak_paint, &picture, error, cx),
+                }
             }
         },
     )

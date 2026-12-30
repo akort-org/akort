@@ -3,12 +3,14 @@
 use std::time::Duration;
 
 use gpui::{
-    Entity, IntoElement, ParentElement, Render, Styled, TestAppContext, VisualTestContext, Window,
-    WindowId, div,
+    AnyWindowHandle, Entity, IntoElement, ParentElement, Render, Styled, TestAppContext,
+    VisualTestContext, Window, div, size,
 };
 
-use super::state::{PictureCanvasState, record_paint, retry_picture};
+use super::state::{PictureCanvasState, retry_picture};
+use super::view::REFUSE_IMAGES;
 use crate::design_inspector::loader::DesignLoadError;
+use crate::design_inspector::review::approve_block_in;
 use crate::design_inspector::test_support::*;
 use crate::design_inspector::*;
 
@@ -106,21 +108,33 @@ impl<'a> Bench<'a> {
             .update(|_, cx| read(cx.default_global::<PictureCanvasState>()))
     }
 
-    /// Reports for this window what a graphics card out of memory would.
-    fn fail_to_paint(&mut self) {
-        let weak = self.session.downgrade();
-        self.vcx.update(|window, cx| {
-            let canvas = cx.default_global::<PictureCanvasState>();
-            let picture = canvas.picture.clone().expect("a picture on show");
-            let error = Err(DesignLoadError::Paint("no room".to_owned()));
-            let window = window.window_handle().window_id();
-            record_paint(&weak, &picture, window, error, cx);
-        });
+    fn window(&mut self) -> AnyWindowHandle {
+        self.vcx.update(|window, _| window.window_handle())
+    }
+
+    /// Why Approve in `window` would do nothing at this very moment.
+    fn block_in(&mut self, window: AnyWindowHandle) -> Option<&'static str> {
+        let (key, id) = (self.key.clone(), Some(window.window_id()));
+        self.session
+            .update(self.vcx, |s, cx| approve_block_in(s, &key, id, cx))
+    }
+
+    fn select(&mut self, artboard: &str) {
+        self.session
+            .update(self.vcx, |_, cx| select_artboard(artboard, cx));
+    }
+
+    fn resize(&mut self, width: f32, height: f32) {
+        self.vcx.simulate_resize(size(px(width), px(height)));
+        self.draw();
     }
 }
 
+const NOT_DRAWN: &str = "Wait for the design to be drawn";
+const NOT_HERE: &str = "Look at the design in this window first";
+
 #[gpui::test]
-fn approve_needs_a_window_that_painted_the_current_artboard(cx: &mut TestAppContext) {
+fn approve_needs_a_frame_of_the_design_and_not_just_its_picture(cx: &mut TestAppContext) {
     let (mut bench, _) = Bench::new(cx);
     bench.session.clone().update(bench.vcx, |s, cx| {
         let ui = cx.default_global::<DesignInspectorUiState>();
@@ -129,26 +143,11 @@ fn approve_needs_a_window_that_painted_the_current_artboard(cx: &mut TestAppCont
     });
     bench.vcx.run_until_parked();
     assert!(bench.canvas(|canvas| canvas.has_picture()), "decoded");
-    assert!(bench.block().is_some(), "but in no window");
+    assert_eq!(bench.block(), Some(NOT_DRAWN), "but in no window");
 
     bench.open(true);
     bench.until_allowed();
-    let key = bench.key.clone();
-    let elsewhere = bench.session.clone().update(bench.vcx, |s, cx| {
-        trigger_approve(s, &key, WindowId::default(), cx)
-    });
-    assert_eq!(elsewhere, Err("Look at the design in this window first"));
-
-    let session = bench.session.clone();
-    session.update(bench.vcx, |_, cx| select_artboard("b", cx));
-    let is_blocked = bench.vcx.update(|window, cx| {
-        window.draw(cx).clear(cx);
-        session.update(cx, |s, cx| approve_block(s, &key, cx).is_some())
-    });
-    assert!(is_blocked, "the other artboard is not drawn yet");
-    bench.until_allowed();
-
-    session.update(bench.vcx, |s, cx| {
+    bench.session.clone().update(bench.vcx, |s, cx| {
         let source = AkDesignSource::Inline {
             title: "Other".to_owned(),
             source: "design \"D\" version=1 {}".to_owned(),
@@ -156,7 +155,107 @@ fn approve_needs_a_window_that_painted_the_current_artboard(cx: &mut TestAppCont
         };
         open_akdesign_source(s, source, cx);
     });
-    assert!(bench.block().is_some(), "a preview is on the canvas");
+    assert_eq!(bench.block(), Some(NOT_DRAWN), "a preview was opened");
+}
+
+#[gpui::test]
+fn selecting_another_artboard_blocks_before_the_next_frame(cx: &mut TestAppContext) {
+    let (mut bench, _) = Bench::new(cx);
+    bench.open(true);
+    bench.until_allowed();
+    let window = bench.window();
+    let session = bench.session.clone();
+    let key = bench.key.clone();
+    // Nothing is drawn within one update.
+    let (seen, stale) = session.update(bench.vcx, |s, cx| {
+        let id = Some(window.window_id());
+        let seen = approve_block_in(s, &key, id, cx);
+        select_artboard("b", cx);
+        let stale = trigger_approve(s, &key, window.window_id(), cx);
+        (seen, stale)
+    });
+    assert_eq!((seen, stale), (None, Err(NOT_DRAWN)));
+    bench.until_allowed();
+    assert_eq!(bench.block_in(window), None);
+}
+
+#[gpui::test]
+fn another_revision_of_the_same_bytes_needs_its_own_frame(cx: &mut TestAppContext) {
+    let (mut bench, _) = Bench::new(cx);
+    bench.open(true);
+    bench.until_allowed();
+    let session = bench.session.clone();
+    let (key, blocked) = session.update(bench.vcx, |s, cx| {
+        let shown = cx
+            .default_global::<DesignInspectorUiState>()
+            .displayed
+            .clone();
+        let mut next = shown.expect("a design under review").artifact;
+        next.revision += 1;
+        let key = put_on_screen(s, next, cx);
+        let blocked = approve_block(s, &key, cx);
+        (key, blocked)
+    });
+    assert_eq!(blocked, Some(NOT_DRAWN));
+    bench.key = key;
+    bench.until_allowed();
+}
+
+#[gpui::test]
+fn each_window_answers_for_its_own_latest_frame(cx: &mut TestAppContext) {
+    let (mut bench, _) = Bench::new(cx);
+    bench.open(true);
+    bench.until_allowed();
+    let first = bench.window();
+    let hosted = bench.session.clone();
+    let other = bench
+        .vcx
+        .open_window(size(px(900.0), px(600.0)), |_, _| Host {
+            session: hosted,
+            is_open: false,
+        });
+    let second = AnyWindowHandle::from(other);
+    let draw_second = |bench: &mut Bench<'_>, is_open: bool| {
+        let host = other.update(bench.vcx, |host, _, cx| {
+            host.is_open = is_open;
+            cx.notify();
+        });
+        host.expect("the second window is open");
+        let drawn = second.update(bench.vcx, |_, window, cx| window.draw(cx).clear(cx));
+        drawn.expect("the second window is open");
+        bench.vcx.run_until_parked();
+    };
+    draw_second(&mut bench, false);
+    assert_eq!(
+        (bench.block_in(first), bench.block_in(second)),
+        (None, Some(NOT_HERE))
+    );
+
+    draw_second(&mut bench, true);
+    assert_eq!(
+        (bench.block_in(first), bench.block_in(second)),
+        (None, None)
+    );
+
+    // Too small for anything below the header.
+    bench.resize(40.0, 10.0);
+    assert_eq!(
+        (bench.block_in(first), bench.block_in(second)),
+        (Some(NOT_HERE), None)
+    );
+
+    draw_second(&mut bench, false);
+    assert_eq!(bench.block_in(first), Some(NOT_DRAWN), "neither shows it");
+    assert_eq!(bench.block_in(second), Some(NOT_DRAWN));
+
+    bench.resize(1_200.0, 800.0);
+    bench.until_allowed();
+    assert_eq!(
+        (bench.block_in(first), bench.block_in(second)),
+        (None, Some(NOT_HERE))
+    );
+    bench.select("b");
+    assert_eq!(bench.block_in(second), Some(NOT_DRAWN));
 }
 
 #[gpui::test]
@@ -165,14 +264,19 @@ fn a_picture_that_cannot_be_painted_is_a_problem_until_a_retry_works(cx: &mut Te
     bench.open(true);
     bench.until_allowed();
 
-    bench.fail_to_paint();
-    assert!(bench.block().is_some());
+    REFUSE_IMAGES.set(true);
+    bench.until("the smallest picture to be refused", |bench| {
+        bench.canvas(|canvas| !canvas.has_picture() && !canvas.queue.is_busy())
+    });
+    let failed = "This artboard could not be drawn. Refresh to try again";
+    assert_eq!(bench.block(), Some(failed));
     let code = bench.canvas(|canvas| canvas.problem().map(DesignLoadError::code));
     assert_eq!(code, Some("PICTURE_NOT_PAINTED"));
 
+    REFUSE_IMAGES.set(false);
     let session = bench.session.clone();
     session.update(bench.vcx, |s, cx| retry_picture(s, cx));
-    assert!(bench.block().is_some(), "nothing is painted again yet");
+    assert_eq!(bench.block(), Some(NOT_DRAWN), "no frame shows it yet");
     bench.until_allowed();
 }
 

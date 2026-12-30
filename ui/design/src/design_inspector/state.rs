@@ -394,7 +394,8 @@ fn reset_node_fields(cx: &mut App) {
 }
 
 impl DesignInspectorUiState {
-    fn drop_review_design(&mut self) {
+    /// Drops the design under review and stops its fetch; the inspector asks for it again.
+    pub(super) fn drop_review_design(&mut self) {
         self.fetch_state = ArtifactFetchState::Idle;
         self.fetch_generation = self.fetch_generation.wrapping_add(1);
         self.document_notes = None;

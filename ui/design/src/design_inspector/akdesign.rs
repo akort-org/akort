@@ -380,10 +380,8 @@ fn start_load(
     let generation = {
         let ui = cx.default_global::<DesignInspectorUiState>();
         ui.akdesign_generation = ui.akdesign_generation.wrapping_add(1);
-        // Bump fetch_generation so that a stale gate fetch cannot collide.
-        ui.fetch_generation = ui.fetch_generation.wrapping_add(1);
         if matches!(ui.fetch_state, ArtifactFetchState::Loading { .. }) {
-            ui.fetch_state = ArtifactFetchState::Idle;
+            ui.drop_review_design();
         }
         let g = ui.akdesign_generation;
         ui.akdesign_target = target_override;

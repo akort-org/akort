@@ -21,6 +21,7 @@ mod shape;
 mod tests;
 
 use fill::layer_fill;
+use shape::Form;
 pub use shape::{Clip, LayerShape, PageRect};
 
 /// Where an attached design comes from; only an `ExternalRef` is a linked Figma file.
@@ -129,7 +130,7 @@ pub struct LayerRow {
     pub depth: usize,
     /// The page-space box; `None` when the engine placed no box for this layer.
     pub bounds: Option<PageRect>,
-    /// The layer's own rectangle inside `bounds`; `None` without an area.
+    /// The layer's own rectangle or ellipse inside `bounds`; `None` without an area.
     pub shape: Option<LayerShape>,
     pub clip: Option<Arc<Clip>>,
     /// A mask, or a part of one, only cuts others and is never seen itself.
@@ -169,12 +170,6 @@ pub struct Artboard {
 }
 
 impl Artboard {
-    /// The size of the artboard's own box in page units.
-    pub fn size(&self) -> Option<[f64; 2]> {
-        let place = self.layers.first()?.bounds?;
-        Some([place.width, place.height])
-    }
-
     pub fn layer(&self, id: &str) -> Option<&LayerRow> {
         self.layers.iter().find(|layer| layer.id == id)
     }
@@ -400,14 +395,14 @@ fn artboard(doc: &AkDesignDocument, view: &ResolvedView, (top, root): Placed) ->
     board
 }
 
-/// Cuts at the rectangle of a mask that cannot let anything through beside it; other masks do not cut here.
+/// Cuts at the rectangle or ellipse of a mask that cannot let anything through beside it; other masks do not cut here.
 fn mask_clip(
     view: &ResolvedView,
     mask: &ResolvedOccurrence<'_>,
     outer: Option<&Arc<Clip>>,
 ) -> Option<Arc<Clip>> {
     let node = mask.node.as_ref();
-    let is_box = matches!(
+    let is_plain = matches!(
         node.kind,
         NodeKind::Rectangle | NodeKind::RoundedRectangle | NodeKind::Ellipse
     );
@@ -415,7 +410,7 @@ fn mask_clip(
         stroke.paint.visible && stroke.weight > 0.0 && stroke.align != StrokeAlign::Inside
     });
     let has_effect = node.effects.iter().any(|effect| effect.visible);
-    if !is_box || reaches_out || has_effect || !mask.children.is_empty() {
+    if !is_plain || reaches_out || has_effect || !mask.children.is_empty() {
         return outer.cloned();
     }
     Some(Arc::new(Clip {
@@ -447,7 +442,12 @@ fn place_of(
 
 fn shape_of(view: &ResolvedView, id: &OccurrenceId, node: &NodeRecord) -> Option<LayerShape> {
     let (transform, width, height) = place_of(view, id, node)?;
-    LayerShape::new(transform, width, height)
+    let form = if node.kind == NodeKind::Ellipse {
+        Form::Ellipse
+    } else {
+        Form::Rectangle
+    };
+    LayerShape::new(form, transform, width, height)
 }
 
 fn page_box(view: &ResolvedView, id: &OccurrenceId, node: &NodeRecord) -> Option<PageRect> {

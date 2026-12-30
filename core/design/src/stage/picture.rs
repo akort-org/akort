@@ -3,8 +3,45 @@ use akort_design::limits::MAX_CPU_RENDER_PIXELS;
 use akort_design::raster::{RasterOptions, Rasterizer};
 use akort_design::{DesignEngine, DesignError, DesignLimits, NodeId, RenderBackend};
 
-use super::{ArtboardPicture, StagedDocument};
+use super::{ArtboardPicture, DesignStage, StagedDocument};
 use crate::error::DesignHostError;
+
+impl DesignStage {
+    /// The page units the picture of `artboard` covers, shadows and overflow included; draws nothing.
+    pub fn picture_extent(
+        &self,
+        doc: &StagedDocument,
+        artboard: &NodeId,
+    ) -> Result<[f32; 2], DesignHostError> {
+        let options = raster_options(&self.engine, doc, 1.0);
+        let (list, _) = rasterizer(&self.engine, doc).record_node(artboard, &options)?;
+        let [_, _, width, height] = list.crop_bounds;
+        Ok([width, height])
+    }
+}
+
+fn raster_options(engine: &DesignEngine, doc: &StagedDocument, scale: f32) -> RasterOptions {
+    let config = engine.config();
+    RasterOptions {
+        scale,
+        budget: doc.budget.clone(),
+        backend: RenderBackend::Cpu,
+        emoji: config.emoji.clone(),
+        font_dirs: config.font_dirs.clone(),
+        ..RasterOptions::default()
+    }
+}
+
+fn rasterizer<'a>(engine: &'a DesignEngine, doc: &'a StagedDocument) -> Rasterizer<'a> {
+    Rasterizer::new_with_cosmic_shaper(
+        &doc.linked.document,
+        &doc.resolved,
+        &doc.assets,
+        engine.shaper(),
+        engine.icons(),
+    )
+    .with_limits(*engine.limits())
+}
 
 /// Records `artboard` for its crop, checks the size, and only then draws it with the same rasterizer.
 pub(super) fn draw(
@@ -17,23 +54,9 @@ pub(super) fn draw(
         let message = format!("invalid picture scale {scale}: expected a finite number above 0");
         return Err(DesignError::InvalidParams(message).into());
     }
-    let (config, limits) = (engine.config(), engine.limits());
-    let options = RasterOptions {
-        scale,
-        budget: doc.budget.clone(),
-        backend: RenderBackend::Cpu,
-        emoji: config.emoji.clone(),
-        font_dirs: config.font_dirs.clone(),
-        ..RasterOptions::default()
-    };
-    let rasterizer = Rasterizer::new_with_cosmic_shaper(
-        &doc.linked.document,
-        &doc.resolved,
-        &doc.assets,
-        engine.shaper(),
-        engine.icons(),
-    )
-    .with_limits(*limits);
+    let limits = engine.limits();
+    let options = raster_options(engine, doc, scale);
+    let rasterizer = rasterizer(engine, doc);
 
     let (list, _) = rasterizer.record_node(artboard, &options)?;
     let (page_origin, crop) = (list.page_origin, list.crop_bounds);

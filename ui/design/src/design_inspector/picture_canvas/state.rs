@@ -1,6 +1,5 @@
 //! Which picture the canvas shows, and the request for the next one.
 
-use std::collections::HashSet;
 use std::sync::Arc;
 
 use gpui::{
@@ -18,7 +17,9 @@ use super::{
 };
 use crate::design_inspector::fetch::Job;
 use crate::design_inspector::loader::{DesignLoadError, LoadedDesign, PictureLimits, PictureStep};
+use crate::design_inspector::presence::{OpenWindows, PaintedFrame};
 use crate::design_inspector::scene::Artboard;
+use crate::design_inspector::state::ArtifactCacheKey;
 
 struct Shown {
     design: Arc<LoadedDesign>,
@@ -62,8 +63,8 @@ pub struct PictureCanvasState {
     /// The picture that still counts when it is done; the engine cannot stop one it has started.
     wanted: Option<PictureKey>,
     drawing: Option<Task<()>>,
-    /// The windows that have painted the current artboard of the current design.
-    painted: HashSet<WindowId>,
+    /// The windows that show the inspector, each with what its latest frame had of the design.
+    pub(in crate::design_inspector) windows: OpenWindows,
     pub(super) zoom: Option<f64>,
     pub(super) pan: [f64; 2],
     pub(super) stage: Option<Bounds<Pixels>>,
@@ -72,7 +73,7 @@ pub struct PictureCanvasState {
 impl Global for PictureCanvasState {}
 
 impl PictureCanvasState {
-    /// Whether the picture of the current artboard is decoded; see [`Self::was_painted`].
+    /// Whether the picture of the current artboard is decoded, which does not say that a window painted it.
     pub fn has_picture(&self) -> bool {
         self.picture.is_some()
     }
@@ -84,13 +85,31 @@ impl PictureCanvasState {
             .is_some_and(|shown| Arc::ptr_eq(&shown.design, design))
     }
 
-    /// Whether some window has painted the current artboard, so that the owner could see it.
+    /// Whether the latest frame of some window shows what is on the canvas now.
     pub fn was_painted(&self) -> bool {
-        self.has_picture() && !self.painted.is_empty()
+        self.windows.painted().any(|frame| self.is_of_canvas(frame))
     }
 
+    /// Whether the latest frame of `window` shows what is on the canvas now.
     pub fn was_painted_in(&self, window: WindowId) -> bool {
-        self.has_picture() && self.painted.contains(&window)
+        let frame = self.windows.painted_in(window);
+        frame.is_some_and(|frame| self.is_of_canvas(frame))
+    }
+
+    fn is_of_canvas(&self, frame: &PaintedFrame) -> bool {
+        self.shown.as_ref().is_some_and(|shown| {
+            shown.design.sha256() == frame.sha256 && shown.artboard == frame.artboard
+        })
+    }
+
+    /// What a window shows if it paints the artboard on the canvas.
+    pub(super) fn frame_of(&self, review: Option<ArtifactCacheKey>) -> Option<PaintedFrame> {
+        let shown = self.shown.as_ref()?;
+        Some(PaintedFrame {
+            review,
+            sha256: shown.design.sha256().to_owned(),
+            artboard: shown.artboard.clone(),
+        })
     }
 
     /// Whether the picture on show can take notes.
@@ -161,7 +180,6 @@ fn reset_picture(state: &mut PictureCanvasState, cx: &mut App) {
     state.refused.clear();
     state.queue.forget_waiting();
     state.wanted = None;
-    state.painted.clear();
     state.zoom = None;
     state.pan = [0.0, 0.0];
     if let Some(old) = state.picture.take() {
@@ -234,7 +252,6 @@ pub fn clear_design(cx: &mut App) {
 pub fn retry_picture(session: &DesktopSession, cx: &mut Context<DesktopSession>) {
     let state = cx.default_global::<PictureCanvasState>();
     state.refused.clear();
-    state.painted.clear();
     let failed = state.problem.take();
     if let Some((step, _)) = failed
         && let Some(shown) = &state.shown
@@ -392,12 +409,11 @@ pub(super) fn ask_for_sharper(weak: &WeakEntity<DesktopSession>, window: &Window
     });
 }
 
-/// Notes whether `window` could paint `picture`; what it could not paint, the owner has not seen.
-pub(super) fn record_paint(
+/// Takes a picture that a window could not paint off the canvas and says why.
+pub(super) fn refuse_picture(
     weak: &WeakEntity<DesktopSession>,
     picture: &ShownPicture,
-    window: WindowId,
-    result: Result<(), DesignLoadError>,
+    error: DesignLoadError,
     cx: &mut App,
 ) {
     let state = cx.default_global::<PictureCanvasState>();
@@ -405,28 +421,21 @@ pub(super) fn record_paint(
     if on_show.is_none_or(|on_show| !Arc::ptr_eq(&on_show.image, &picture.image)) {
         return;
     }
-    let mut again = None;
-    match result {
-        Ok(()) if !state.painted.insert(window) => return,
-        Ok(()) => {}
-        Err(error) => {
-            tracing::warn!(code = error.code(), %error, "design picture could not be painted");
-            state.picture = None;
-            state.painted.clear();
-            state.refused.push(picture.step);
-            state.problem = Some((picture.step, error));
-            let shown = state.shown.as_ref();
-            // A smaller picture may still fit into the window.
-            again = shown
-                .filter(|_| picture.step > PictureStep::X1)
-                .map(|shown| shown.key(PictureStep::X1));
-        }
-    }
+    tracing::warn!(code = error.code(), %error, "design picture could not be painted");
+    state.picture = None;
+    state.refused.push(picture.step);
+    state.problem = Some((picture.step, error));
+    // A smaller picture may still fit into the window.
+    let smaller = state
+        .shown
+        .as_ref()
+        .filter(|_| picture.step > PictureStep::X1)
+        .map(|shown| shown.key(PictureStep::X1));
     let weak = weak.clone();
     // The window is drawing right now and would not notice.
     cx.defer(move |cx| {
         let update = weak.update(cx, |session, cx| {
-            if let Some(key) = again {
+            if let Some(key) = smaller {
                 ask(session, key, cx);
             }
             cx.notify();

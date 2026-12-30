@@ -263,3 +263,27 @@ fn trying_again_shows_that_it_loads_at_once(cx: &mut TestAppContext) {
     drop(watching);
     store.close();
 }
+
+#[gpui::test]
+fn opening_a_preview_stops_the_fetch_it_replaces(cx: &mut TestAppContext) {
+    use super::super::akdesign::open_akdesign_source;
+
+    let (_rt, store, session) = boot(cx);
+    session.update(cx, |s, cx| {
+        ensure_artifact_loaded(s, NODE_MAP_VIEW, &native(), cx);
+        assert!(
+            cx.default_global::<DesignInspectorUiState>()
+                .fetching
+                .is_some()
+        );
+        let source = AkDesignSource::WorkspaceFile {
+            project_id: String::new(),
+            rel_path: "ui/map.akd".to_owned(),
+        };
+        open_akdesign_source(s, source, cx);
+        let ui = cx.default_global::<DesignInspectorUiState>();
+        assert!(ui.fetching.is_none() && ui.previewing.is_some());
+        assert!(matches!(ui.fetch_state, ArtifactFetchState::Idle));
+    });
+    store.close();
+}

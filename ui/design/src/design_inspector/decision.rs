@@ -190,8 +190,7 @@ pub fn trigger_approve(
     cx: &mut Context<DesktopSession>,
 ) -> Result<(), &'static str> {
     if let Some(reason) = sending_block(&reviewed.node_id, cx)
-        .or_else(|| approve_block(session, reviewed, cx))
-        .or_else(|| review::window_block(session, reviewed, window, cx))
+        .or_else(|| review::approve_block_in(session, reviewed, Some(window), cx))
     {
         return Err(reason);
     }

@@ -85,6 +85,7 @@ pub(super) fn render_stage(
         .map(|pin| [pin.x, pin.y])
         .collect();
     let props = CanvasProps {
+        review: viewed.artifact.cloned(),
         selected: ui.selected_layer_id.clone(),
         hovered: ui.hovered_layer_id.clone(),
         pins,

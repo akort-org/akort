@@ -11,7 +11,7 @@ use akort_design_host::{
     StagedDocument, scratch_outside,
 };
 
-use super::scene::{Artboard, DesignScene};
+use super::scene::DesignScene;
 
 #[cfg(test)]
 mod tests;
@@ -32,9 +32,6 @@ const DOCUMENT_NOTES_EDGE: u32 = 16;
 
 /// The longest edge of a picture: the image decoder and common graphics cards take twice as much.
 const MAX_PICTURE_EDGE: u32 = 4_096;
-
-/// The longest edge of the drawing that only measures an artboard.
-const MEASURE_EDGE: u32 = 256;
 
 /// One job at a time for the whole desktop process.
 static JOBS: LazyLock<DesignJobs> = LazyLock::new(|| DesignJobs::new(SLOTS, DEADLINE));
@@ -147,10 +144,6 @@ impl PictureLimits {
         let wanted = f64::from(step.scale());
         self.fit(page_size, wanted) >= wanted
     }
-
-    fn hold(self, [width, height]: [u32; 2]) -> bool {
-        width.max(height) <= self.edge && u64::from(width) * u64::from(height) <= self.pixels
-    }
 }
 
 /// The picture that was drawn while loading, always at [`PictureStep::X1`].
@@ -199,11 +192,10 @@ impl LoadedDesign {
         step: PictureStep,
     ) -> impl Future<Output = Result<ArtboardPicture, DesignLoadError>> + Send + use<> {
         let staged = Arc::clone(&self.staged);
-        let size = self.scene.artboard(artboard).and_then(Artboard::size);
         let artboard = artboard.to_owned();
         async move {
             let key = staged.sha256.clone();
-            let job = move || picture(&staged, &artboard, size, step);
+            let job = move || picture(&staged, &artboard, step);
             Ok(JOBS.run(key, job).await?)
         }
     }
@@ -278,7 +270,7 @@ fn load(
         .or_else(|| scene.artboards.first());
     let first = board.map(|board| FirstPicture {
         artboard: board.id.clone(),
-        result: picture(&staged, &board.id, board.size(), PictureStep::X1).map_err(|error| {
+        result: picture(&staged, &board.id, PictureStep::X1).map_err(|error| {
             tracing::warn!(
                 code = error.code(), %error, artboard = %board.id,
                 "first design picture could not be drawn"
@@ -295,37 +287,14 @@ fn load(
 }
 
 /// Draws at the scale of `step`, or smaller if the picture would go over the limits of the viewer.
-///
-/// `size` is the box of the artboard; shadows and layers beside it can make the picture larger.
 fn picture(
     staged: &StagedDesign,
     artboard: &str,
-    size: Option<[f64; 2]>,
     step: PictureStep,
 ) -> Result<ArtboardPicture, DesignHostError> {
-    let limits = PictureLimits::of_viewer();
-    let node = NodeId::from(artboard);
-    let draw = |scale: f64| staged.stage.picture(&staged.document, &node, scale as f32);
-    let scale = limits.fit(size.unwrap_or_default(), f64::from(step.scale()));
-    let drawn = draw(scale);
-    let page_size = match &drawn {
-        Ok(picture) if limits.hold(picture.size) => return drawn,
-        Ok(picture) => picture
-            .size
-            .map(|side| f64::from(side) / f64::from(picture.scale)),
-        Err(error) if error.code() == "LIMIT_EXCEEDED" => measure(staged, artboard)?,
-        Err(_) => return drawn,
-    };
-    let fitted = limits.fit(page_size, scale);
-    if fitted < scale { draw(fitted) } else { drawn }
-}
-
-/// The size of the whole picture in page units, a little generous.
-fn measure(staged: &StagedDesign, artboard: &str) -> Result<[f64; 2], DesignHostError> {
-    let small = staged
-        .stage
-        .render(Some(artboard), 1.0, Some(MEASURE_EDGE))?
-        .output;
-    let scale = f64::from(small.scale_applied);
-    Ok([small.image.width, small.image.height].map(|side| f64::from(side) / scale))
+    let (stage, document) = (&staged.stage, &staged.document);
+    let artboard = NodeId::from(artboard);
+    let extent = stage.picture_extent(document, &artboard)?.map(f64::from);
+    let scale = PictureLimits::of_viewer().fit(extent, f64::from(step.scale()));
+    stage.picture(document, &artboard, scale as f32)
 }

@@ -422,3 +422,42 @@ fn a_mask_cuts_the_siblings_after_it_and_is_never_hit() {
     }]));
     assert!(soft.artboards[0].layer("after").unwrap().is_at(beside));
 }
+
+#[test]
+fn an_ellipse_mask_lets_nothing_through_in_the_corners_of_its_box() {
+    let mut mask = node("mask", NodeKind::Ellipse, &[]);
+    mask.is_mask = true;
+    // Squeezed, turned and moved, so that only its own coordinates tell its corners.
+    let scene = Fixture::default()
+        .page("p", &["board"])
+        .node(
+            node("board", NodeKind::Frame, &["mask", "photo", "corner"]),
+            at(0.0, 0.0),
+            [200.0, 200.0],
+        )
+        .node(mask, turned(100.0, 0.0), [80.0, 40.0])
+        .node(
+            node("photo", NodeKind::Rectangle, &[]),
+            at(0.0, 0.0),
+            [200.0, 200.0],
+        )
+        // Around the first corner of the mask's rectangle, which the ellipse leaves empty.
+        .node(
+            node("corner", NodeKind::Rectangle, &[]),
+            at(98.0, 0.0),
+            [4.0, 4.0],
+        )
+        .scene();
+    let half = f64::from(std::f32::consts::FRAC_1_SQRT_2);
+    let on_page = |x: f64, y: f64| [100.0 + half * (x - y), half * (x + y)];
+    let board = &scene.artboards[0];
+    let photo = board.layer("photo").unwrap();
+    assert!(photo.is_at(on_page(40.0, 20.0)) && photo.is_at(on_page(2.0, 20.0)));
+    for (x, y) in [(3.0, 3.0), (77.0, 3.0), (77.0, 37.0), (3.0, 37.0)] {
+        assert!(!photo.is_at(on_page(x, y)), "{x} {y}");
+    }
+    let middle = photo.visible_middle().unwrap();
+    let expected = on_page(40.0, 20.0);
+    assert!((0..2).all(|axis| (middle[axis] - expected[axis]).abs() < 1e-3));
+    assert_eq!(board.layer("corner").unwrap().visible_middle(), None);
+}

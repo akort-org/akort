@@ -283,7 +283,7 @@ pub fn render_design_inspector_body(
         .min_h_0()
         .size_full()
         .child(render_body(session, bump, cx))
-        .child(presence::render_presence())
+        .child(presence::render_presence(cx.weak_entity()))
         .into_any_element()
 }
 

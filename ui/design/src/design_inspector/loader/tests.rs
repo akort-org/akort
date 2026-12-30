@@ -141,9 +141,17 @@ async fn artboards_over_the_limits_are_drawn_smaller() {
     let (bytes, sha256) = bundle(source);
     let design = load_design(bytes, sha256, None).await.unwrap();
     let limits = PictureLimits::of_viewer();
+    let (stage, document) = (&design.staged.stage, &design.staged.document);
+    let extent = stage.picture_extent(document, &"over".into()).unwrap();
+    assert!(
+        (extent[0] - 20_000.0).abs() < 1.0,
+        "known before drawing: {extent:?}"
+    );
     for (id, width) in [("long", 9_000.0), ("over", 20_000.0), ("large", 4_000.0)] {
         let picture = design.draw(id, PictureStep::X1).await.unwrap();
-        assert!(limits.hold(picture.size), "{id}: {:?}", picture.size);
+        let [w, h] = picture.size;
+        let is_within = w.max(h) <= limits.edge && u64::from(w) * u64::from(h) <= limits.pixels;
+        assert!(is_within, "{id}: {w} x {h}");
         assert!(picture.scale < 1.0 && picture.origin.is_some(), "{id}");
         let shown = f64::from(picture.size[0]) / f64::from(picture.scale);
         assert!((shown - width).abs() < width * 0.02, "{id} shows {shown}");

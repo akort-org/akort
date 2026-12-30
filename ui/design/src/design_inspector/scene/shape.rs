@@ -30,19 +30,27 @@ impl PageRect {
     }
 }
 
-/// The own rectangle of a layer, which its transform may turn, skew or flip on the page.
+/// What a layer fills of its own rectangle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Form {
+    Rectangle,
+    Ellipse,
+}
+
+/// The own form of a layer, which its transform may turn, skew or flip on the page.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LayerShape {
+    form: Form,
     size: Point,
+    /// From the layer to the page, in the order of `inverse`.
+    transform: [f64; 6],
     /// From the page to the layer: `[x, y] = [a * px + b * py + c, d * px + e * py + f]`.
     inverse: [f64; 6],
-    /// On the page, in order around the rectangle.
-    corners: [Point; 4],
 }
 
 impl LayerShape {
-    /// `None` for a rectangle without an area.
-    pub(super) fn new(transform: Transform2D, width: f32, height: f32) -> Option<Self> {
+    /// `None` for a form without an area.
+    pub(super) fn new(form: Form, transform: Transform2D, width: f32, height: f32) -> Option<Self> {
         let t = transform;
         let [a, b, c, d, e, f] = [t.m00, t.m01, t.m02, t.m10, t.m11, t.m12].map(f64::from);
         let [width, height] = [width, height].map(f64::from);
@@ -51,9 +59,10 @@ impl LayerShape {
         if !is_usable || !(c + f + width + height).is_finite() {
             return None;
         }
-        let on_page = |[x, y]: Point| [a * x + b * y + c, d * x + e * y + f];
         Some(Self {
+            form,
             size: [width, height],
+            transform: [a, b, c, d, e, f],
             inverse: [
                 e / area,
                 -b / area,
@@ -62,7 +71,6 @@ impl LayerShape {
                 a / area,
                 (d * c - a * f) / area,
             ],
-            corners: [[0.0, 0.0], [width, 0.0], [width, height], [0.0, height]].map(on_page),
         })
     }
 
@@ -70,7 +78,31 @@ impl LayerShape {
     pub fn contains(&self, [px, py]: Point) -> bool {
         let [a, b, c, d, e, f] = self.inverse;
         let (x, y) = (a * px + b * py + c, d * px + e * py + f);
-        x >= 0.0 && y >= 0.0 && x < self.size[0] && y < self.size[1]
+        let [width, height] = self.size;
+        match self.form {
+            Form::Rectangle => x >= 0.0 && y >= 0.0 && x < width && y < height,
+            Form::Ellipse => (x / width - 0.5).hypot(y / height - 0.5) < 0.5,
+        }
+    }
+
+    /// On the page and in order around the form; an ellipse holds its outline.
+    fn outline(&self) -> Vec<Point> {
+        const ELLIPSE_CORNERS: usize = 48;
+        let parts = match self.form {
+            Form::Rectangle => vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+            Form::Ellipse => (0..ELLIPSE_CORNERS)
+                .map(|corner| {
+                    let angle = std::f64::consts::TAU * corner as f64 / ELLIPSE_CORNERS as f64;
+                    [0.5 + angle.cos() / 2.0, 0.5 + angle.sin() / 2.0]
+                })
+                .collect(),
+        };
+        let [a, b, c, d, e, f] = self.transform;
+        let on_page = |[x, y]: Point| {
+            let (x, y) = (x * self.size[0], y * self.size[1]);
+            [a * x + b * y + c, d * x + e * y + f]
+        };
+        parts.into_iter().map(on_page).collect()
     }
 
     #[cfg(test)]
@@ -80,7 +112,12 @@ impl LayerShape {
             m12: place.y as f32,
             ..Transform2D::identity()
         };
-        Self::new(transform, place.width as f32, place.height as f32)
+        Self::new(
+            Form::Rectangle,
+            transform,
+            place.width as f32,
+            place.height as f32,
+        )
     }
 }
 
@@ -107,11 +144,11 @@ impl Clip {
 
 /// The middle of what the clips leave of `shape`; `None` if that is nothing.
 pub(super) fn visible_middle(shape: &LayerShape, clip: Option<&Arc<Clip>>) -> Option<Point> {
-    let mut left = shape.corners.to_vec();
+    let mut left = shape.outline();
     for clip in Clip::chain(clip) {
-        left = cut(left, &clip.shape.as_ref()?.corners);
+        left = cut(left, &clip.shape.as_ref()?.outline());
     }
-    centroid(&left)
+    centroid(&left).filter(|&middle| shape.contains(middle) && Clip::let_through(clip, middle))
 }
 
 /// Twice the signed area of a triangle.
@@ -120,10 +157,10 @@ fn turn(a: Point, b: Point, c: Point) -> f64 {
 }
 
 /// The part of a convex polygon inside the convex `window`.
-fn cut(mut polygon: Vec<Point>, window: &[Point; 4]) -> Vec<Point> {
+fn cut(mut polygon: Vec<Point>, window: &[Point]) -> Vec<Point> {
     let side = turn(window[0], window[1], window[2]).signum();
-    for index in 0..4 {
-        let (from, to) = (window[index], window[(index + 1) % 4]);
+    for index in 0..window.len() {
+        let (from, to) = (window[index], window[(index + 1) % window.len()]);
         let depth = |point| turn(from, to, point) * side;
         let mut kept = Vec::with_capacity(polygon.len() + 1);
         for (at, &point) in polygon.iter().enumerate() {
