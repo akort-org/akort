@@ -1451,7 +1451,10 @@ fn checks_json() -> String {
 async fn vault_with_forge_token() -> Arc<MemoryVault> {
     let vault = Arc::new(MemoryVault::new());
     vault
-        .put(&pr_sync::token_key("github"), FORGE_TOKEN.as_bytes())
+        .put(
+            &pr_sync::token_key("github"),
+            pr_sync::vault_record("env:GH_TOKEN", FORGE_TOKEN).as_bytes(),
+        )
         .await
         .expect("provision token");
     vault

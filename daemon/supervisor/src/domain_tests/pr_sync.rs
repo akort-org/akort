@@ -90,7 +90,10 @@ async fn seeded(label: &str) -> (Scratch, Arc<AkortDaemon>, Arc<MemoryVault>) {
         AkortDaemon::open(DaemonConfig::new(scratch.0.join("state")).with_atlas_seed()).unwrap();
     let vault = Arc::new(MemoryVault::new());
     vault
-        .put(&token_key(GITHUB), TOKEN.as_bytes())
+        .put(
+            &token_key(GITHUB),
+            crate::pr_sync::vault_record("env:GH_TOKEN", TOKEN).as_bytes(),
+        )
         .await
         .unwrap();
     (scratch, daemon, vault)

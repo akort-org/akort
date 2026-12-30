@@ -58,7 +58,8 @@ impl ForgeClient for Forge {
 async fn forge_calls(rig: &Rig, head: &str) -> Vec<String> {
     let vault = Arc::new(MemoryVault::new());
     let key = token_key(GITHUB);
-    let stored = vault.put(&key, b"ghp_UNITprovisioned0123456789");
+    let record = crate::pr_sync::vault_record("env:GH_TOKEN", "ghp_UNITprovisioned0123456789");
+    let stored = vault.put(&key, record.as_bytes());
     within("token", stored).await.expect("token");
     let forge = Arc::new(Forge {
         head: head.to_owned(),

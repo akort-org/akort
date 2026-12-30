@@ -39,14 +39,9 @@ pub fn token_key(forge_key: &str) -> String {
     format!("forge:{forge_key}")
 }
 
-/// The `PrCheck` key of `(pr_id, name)`; length-prefixed so it is injective and disjoint from [`legacy_check_id`].
+/// The `PrCheck` key of `(pr_id, name)`; length-prefixed so it is injective.
 pub fn check_id(pr_id: &str, name: &str) -> String {
     format!("check:v2:{}:{pr_id}:{name}", pr_id.len())
-}
-
-/// The pre-F330 key, ambiguous when `pr_id` or `name` contains `-`; only re-keyed, never written.
-pub fn legacy_check_id(pr_id: &str, name: &str) -> String {
-    format!("check-{pr_id}-{name}")
 }
 
 /// Where a provisioned forge credential came from; never the secret itself.
@@ -54,8 +49,6 @@ pub fn legacy_check_id(pr_id: &str, name: &str) -> String {
 pub enum ForgeCredentialSource {
     Env(String),
     File(String),
-    /// A token in the vault without a recorded reference.
-    Vault,
 }
 
 /// A forge credential's provisioning state, safe to show in Settings.
@@ -67,6 +60,7 @@ pub enum ForgeCredentialStatus {
         forge: String,
         source: ForgeCredentialSource,
     },
+    /// The vault read failed or the stored record is unusable; never carries record bytes.
     VaultError(String),
 }
 
@@ -110,7 +104,7 @@ pub fn validate_token(raw: &str) -> Result<(), &'static str> {
 
 pub use akort_proto::is_valid_secret_path;
 
-/// Header of a provisioned vault record; a bare token can never start with it because tokens hold no newline.
+/// Header every provisioned vault record starts with.
 const RECORD_V1: &str = "akort-forge-v1\n";
 
 /// The single vault record of a provisioned token: version header, non-secret provenance, token.
@@ -131,18 +125,13 @@ fn parse_ref_spec(spec: &str) -> Option<ForgeCredentialSource> {
     }
 }
 
-/// A vault record as its token and source: a v1 record must parse exactly, else a legacy bare token reads as `Vault`.
+/// A vault record as its token and source; anything but an exact v1 record is refused.
 fn parse_vault_record(bytes: &[u8]) -> Option<(ForgeToken, ForgeCredentialSource)> {
-    let text = std::str::from_utf8(bytes).ok()?;
-    if let Some(record) = text.strip_prefix(RECORD_V1) {
-        let (spec, token) = record.split_once('\n')?;
-        let source = parse_ref_spec(spec)?;
-        validate_token(token).ok()?;
-        return Some((ForgeToken::new(token), source));
-    }
-    let token = text.trim_end_matches(['\r', '\n']);
+    let record = std::str::from_utf8(bytes).ok()?.strip_prefix(RECORD_V1)?;
+    let (spec, token) = record.split_once('\n')?;
+    let source = parse_ref_spec(spec)?;
     validate_token(token).ok()?;
-    Some((ForgeToken::new(token), ForgeCredentialSource::Vault))
+    Some((ForgeToken::new(token), source))
 }
 
 #[doc(hidden)]
@@ -151,15 +140,15 @@ pub async fn credential_status_in_vault(
     forge_key: &str,
 ) -> ForgeCredentialStatus {
     match vault.get(&token_key(forge_key)).await {
-        Ok(record) => match record
-            .as_deref()
-            .and_then(|bytes| parse_vault_record(bytes))
-        {
+        Ok(None) => ForgeCredentialStatus::NotProvisioned,
+        Ok(Some(bytes)) => match parse_vault_record(&bytes) {
             Some((_, source)) => ForgeCredentialStatus::Provisioned {
                 forge: forge_key.to_owned(),
                 source,
             },
-            None => ForgeCredentialStatus::NotProvisioned,
+            None => ForgeCredentialStatus::VaultError(
+                "stored credential record is unusable; provision it again".into(),
+            ),
         },
         Err(_) => ForgeCredentialStatus::VaultError("credential vault read failed".into()),
     }
@@ -737,34 +726,12 @@ pub fn observe_check_with(
     if canonical.as_ref().is_some_and(|row| !owned(row)) {
         return Err(issue(IssueCode::OwnershipUncertain));
     }
-    let legacy_id = legacy_check_id(pr_id, name);
-    let legacy = tx
-        .get::<v1::PrCheck>(&legacy_id)
-        .filter(|row| owned(row))
-        .cloned();
-    if legacy.is_some() {
-        tx.remove::<v1::PrCheck>(&legacy_id);
-    }
-    let mut check = match (canonical, legacy) {
-        (Some(mut check), Some(legacy)) => {
-            check.log_ref = check.log_ref.or(legacy.log_ref);
-            let base =
-                crate::mission::revision(&check.r#ref).max(crate::mission::revision(&legacy.r#ref));
-            check.r#ref = Some(tx.make_ref("pr_checks", &id, base));
-            check
-        }
-        (Some(check), None) => check,
-        (None, Some(legacy)) => v1::PrCheck {
-            r#ref: Some(tx.make_ref("pr_checks", &id, crate::mission::revision(&legacy.r#ref))),
-            ..legacy
-        },
-        (None, None) => v1::PrCheck {
-            r#ref: Some(tx.make_ref("pr_checks", &id, 0)),
-            pr_id: pr_id.to_owned(),
-            name: name.to_owned(),
-            ..Default::default()
-        },
-    };
+    let mut check = canonical.unwrap_or_else(|| v1::PrCheck {
+        r#ref: Some(tx.make_ref("pr_checks", &id, 0)),
+        pr_id: pr_id.to_owned(),
+        name: name.to_owned(),
+        ..Default::default()
+    });
     let settled = check.status == Some(status as i32)
         && check.head_sha == head_sha
         && check.completed_at.is_some()
@@ -825,15 +792,11 @@ pub fn apply(tx: &mut Tx, target: &Target, observed: &ForgePr) -> Result<Observe
     }
     for (name, status) in &statuses {
         let owned = |row: &v1::PrCheck| row.pr_id == pr_id && row.name == *name;
-        let legacy = tx
-            .get::<v1::PrCheck>(&legacy_check_id(pr_id, name))
-            .is_some_and(owned);
-        let unchanged = !legacy
-            && tx
-                .get::<v1::PrCheck>(&check_id(pr_id, name))
-                .is_some_and(|row| {
-                    owned(row) && row.status == Some(*status as i32) && row.head_sha == head
-                });
+        let unchanged = tx
+            .get::<v1::PrCheck>(&check_id(pr_id, name))
+            .is_some_and(|row| {
+                owned(row) && row.status == Some(*status as i32) && row.head_sha == head
+            });
         if !unchanged {
             observe_check(tx, pr_id, name, head, *status)?;
         }
@@ -1855,14 +1818,10 @@ mod tests {
     const TOKEN: &str = "ghp_UNITprovisioned0123456789";
 
     #[test]
-    fn check_ids_are_length_prefixed_and_disjoint_from_legacy() {
+    fn check_ids_are_length_prefixed_and_injective() {
         assert_eq!(check_id("pr-a", "b-ci"), "check:v2:4:pr-a:b-ci");
         assert_ne!(check_id("pr-a", "b-ci"), check_id("pr-a-b", "ci"));
         assert_ne!(check_id("a:b", "c"), check_id("a", "b:c"));
-        assert_eq!(
-            legacy_check_id("pr-a", "b-ci"),
-            legacy_check_id("pr-a-b", "ci")
-        );
     }
 
     #[test]
@@ -1892,7 +1851,7 @@ mod tests {
     }
 
     #[test]
-    fn vault_records_parse_strictly_and_bare_tokens_fall_back() {
+    fn vault_records_parse_strictly_and_bare_tokens_are_refused() {
         let env = vault_record("env:GH_TOKEN", "ghp_ok");
         assert_eq!(
             parsed(env.as_bytes()),
@@ -1909,12 +1868,10 @@ mod tests {
                 ForgeCredentialSource::File("/run/t".into())
             ))
         );
-        assert_eq!(
-            parsed(b"ghp_ok\r\n"),
-            Some(("ghp_ok".into(), ForgeCredentialSource::Vault))
-        );
         for malformed in [
-            &b"akort-forge-v1\nenv:GH_TOKEN"[..],
+            &b"ghp_ok"[..],
+            b"ghp_ok\r\n",
+            b"akort-forge-v1\nenv:GH_TOKEN",
             b"akort-forge-v1\nenv:GH_TOKEN\nghp_ok\nextra",
             b"akort-forge-v1\nenv:GH_TOKEN\nghp_ok\n",
             b"akort-forge-v1\nfile:rel\nghp_ok",

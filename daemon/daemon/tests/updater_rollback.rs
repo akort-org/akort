@@ -19,7 +19,7 @@ use akort_daemon::mesh::credentials::CredentialConfig;
 use akort_daemon::mesh::vault::MemoryVault;
 use akort_daemon::pr_sync::{
     ForgeCredentialSource, ForgeCredentialStatus, GITHUB, forge_credential_status,
-    provision_forge_tokens, token_key,
+    provision_forge_tokens, token_key, vault_record,
 };
 use akort_daemon::state::SecretRef;
 use akort_daemon::storage::{
@@ -1290,14 +1290,15 @@ async fn the_resume_list_and_its_outbox_commit_atomically_and_settle_idempotentl
 }
 
 #[tokio::test]
-async fn a_legacy_bare_forge_token_survives_rollback_and_is_upgraded_only_after_commit() {
+async fn a_forge_credential_survives_rollback_and_is_rewritten_only_after_commit() {
     let _serial = SERIAL.lock().await;
     let fx = Fixture::new("f425", "upd-f425-a");
     let vault = Arc::new(MemoryVault::new());
+    let seeded = vault_record("env:GH_TOKEN", "ghp_seeded");
     vault
-        .put(&token_key(GITHUB), b"ghp_legacy\n")
+        .put(&token_key(GITHUB), seeded.as_bytes())
         .await
-        .expect("seed legacy token");
+        .expect("seed token");
     let raw_token = || {
         let vault = vault.clone();
         async move {
@@ -1308,28 +1309,28 @@ async fn a_legacy_bare_forge_token_survives_rollback_and_is_upgraded_only_after_
                 .map(|bytes| bytes.to_vec())
         }
     };
-    let provisioned_from_vault = ForgeCredentialStatus::Provisioned {
+    let provisioned_from_env = ForgeCredentialStatus::Provisioned {
         forge: GITHUB.into(),
-        source: ForgeCredentialSource::Vault,
+        source: ForgeCredentialSource::Env("GH_TOKEN".into()),
     };
 
     let daemon = open_predecessor(&fx, Some(&vault));
     assert_eq!(
         forge_credential_status(&daemon, GITHUB).await,
-        provisioned_from_vault
+        provisioned_from_env
     );
     let hooks = LiveHooks::new(&fx, Some(daemon), Preflight::FailAfterMigration);
     run_activation(&fx.plan, &hooks)
         .await
         .expect_err("rolled back");
-    assert_eq!(raw_token().await.as_deref(), Some(&b"ghp_legacy\n"[..]));
+    assert_eq!(raw_token().await.as_deref(), Some(seeded.as_bytes()));
     let restarted = open_daemon(&fx.state_dir, Some(&vault));
     assert_eq!(
         forge_credential_status(&restarted, GITHUB).await,
-        provisioned_from_vault
+        provisioned_from_env
     );
     shutdown(restarted);
-    assert_eq!(raw_token().await.as_deref(), Some(&b"ghp_legacy\n"[..]));
+    assert_eq!(raw_token().await.as_deref(), Some(seeded.as_bytes()));
 
     put_meta(
         &fx.db(),
@@ -1343,7 +1344,7 @@ async fn a_legacy_bare_forge_token_survives_rollback_and_is_upgraded_only_after_
         .expect("committed");
     assert_eq!(
         raw_token().await.as_deref(),
-        Some(&b"ghp_legacy\n"[..]),
+        Some(seeded.as_bytes()),
         "nothing before the commit point rewrites the vault"
     );
     let state = match recover_interrupted_update_on_boot(&fx.state_dir, "2.0.0").expect("boot") {
@@ -1371,7 +1372,7 @@ async fn a_legacy_bare_forge_token_survives_rollback_and_is_upgraded_only_after_
     assert_eq!(
         raw_token().await,
         Some(format!("akort-forge-v1\nfile:{token_path}\nghp_rotated").into_bytes()),
-        "the v1 record is written after the commit"
+        "the new record is written after the commit"
     );
     assert_eq!(
         forge_credential_status(&candidate, GITHUB).await,

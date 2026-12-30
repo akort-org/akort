@@ -275,7 +275,8 @@ impl World {
     pub async fn drain_forge(&self, forge: &Forge) {
         let vault = MemoryVault::new();
         let key = pr_sync::token_key(pr_sync::GITHUB);
-        let token = vault.put(&key, b"ghp_PIPELININGtoken0123456789");
+        let record = pr_sync::vault_record("env:GH_TOKEN", "ghp_PIPELININGtoken0123456789");
+        let token = vault.put(&key, record.as_bytes());
         within(token).await.expect("token");
         let drained = pr_sync::drain_forge_outbox(&self.daemon, forge, &vault);
         within(drained).await.expect("forge outbox");
