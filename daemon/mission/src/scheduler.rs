@@ -686,7 +686,15 @@ fn resolve_route_account(
                 .iter()
                 .any(|admitted| admitted == key)
             {
-                return Err(no_account(tx.state(), agent_id));
+                let author = reviewer_author(tx.state(), agent_id);
+                return Err(
+                    cross_family_wait(tx.state(), author.as_deref()).unwrap_or_else(|| {
+                        let reason = governance::RejectReason::AccountIneligible;
+                        let model = &target_route.model_key;
+                        let why = account_wait_reason(tx, key, model, &reason);
+                        issue(IssueCode::GateBlocked).with_reason(&why)
+                    }),
+                );
             }
             Ok(key.to_owned())
         }

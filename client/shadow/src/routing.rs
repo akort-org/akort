@@ -560,16 +560,14 @@ impl World {
         );
     }
 
-    /// Returns a fallen-back agent to its primary route; execution authority never moves.
+    /// Returns a fallen-back agent to its primary route, on the first account in sign-in order as the daemon does; execution authority never moves.
     pub(crate) fn fail_back(&mut self, agent_id: &str) -> Option<v1::Pin> {
         let state = self.fallback.get(agent_id).cloned()?;
-        if !self.account_eligible(&state.primary_account) {
-            return None;
-        }
+        let account = self.best_account(&state.primary_route.pool_key, &[])?;
         let pin = self.repin_with_handoff(
             agent_id,
             state.primary_route.clone(),
-            &state.primary_account,
+            &account,
             v1::RouteEventKind::Failback,
             None,
             "failback",

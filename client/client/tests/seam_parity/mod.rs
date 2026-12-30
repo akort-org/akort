@@ -4027,8 +4027,12 @@ async fn zero_stub_live_ui_commands_scenario(b: Backend) -> LiveUiCommandsObs {
     let reconnected_health = reconnected_acct.health;
     let reconnected_measured_absent = reconnected_acct.measured_at.is_none();
 
-    // 10. failback emitting Handoff(Failback)
+    // 10. failback emitting Handoff(Failback); it takes the first account in sign-in order, so Studio goes first.
     b.recover_studio_quota().await;
+    let order = ["codex-studio", "codex-north", "codex-team"];
+    let reordered = reorder_sources(&b, HARNESS_CODEX, &order).await;
+    let reordered = reordered.expect("reorder").phase;
+    assert_eq!(reordered, v1::ReceiptPhase::Completed);
     let fb = b.store.failback(AGENT_MAP_VIEW, 2).await.expect("failback");
     let s_fb = until(&b.store, |s| {
         s.pins
