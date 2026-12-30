@@ -259,16 +259,8 @@ export function isJsonValue(root: unknown): root is JsonValue {
   return true;
 }
 
-// Bind replies carry the assigned id on `binding`, a legacy `receipt.binding_id`, or `receipt.result.id` (common.proto Receipt.result: Ref).
 export function extractBoundIdFromResult(reply: ResultMessage): string | null {
-  const nonEmpty = (value: unknown): string | null => (typeof value === "string" && value.length > 0 ? value : null);
-  const fromBinding = nonEmpty(reply.binding?.binding_id);
-  if (fromBinding !== null) return fromBinding;
-  if (reply.outcome !== "ok" || reply.receipt === undefined) return null;
-  const fromReceipt = nonEmpty(reply.receipt.binding_id);
-  if (fromReceipt !== null) return fromReceipt;
-  const ref = reply.receipt.result;
-  return isPlainObject(ref) ? nonEmpty(ref.id) : null;
+  return reply.binding?.binding_id || null;
 }
 
 const badJson = (message: string) => new ProtocolError("bad_json", message);
