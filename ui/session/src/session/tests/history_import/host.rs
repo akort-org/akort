@@ -21,13 +21,14 @@ use crate::v1;
 
 #[derive(Default)]
 struct Script {
-    /// Every stage, commit and cancel, as `stage <manifest id>`.
+    /// Every preview, stage, commit and cancel, as `preview <path>` or `stage <manifest id>`.
     calls: Mutex<Vec<String>>,
-    /// The next commit of a manifest waits until the sender is used or dropped.
+    /// The next such call waits until the sender is used or dropped.
     held: Mutex<HashMap<String, oneshot::Receiver<()>>>,
     /// The next such call is refused.
     refused: Mutex<HashSet<String>>,
     projects_fail: Mutex<bool>,
+    projects_end_early: Mutex<bool>,
 }
 
 #[derive(Default)]
@@ -35,6 +36,7 @@ struct Verdict {
     held: Option<oneshot::Receiver<()>>,
     refusal: Option<v1::Receipt>,
     is_down: bool,
+    is_cut_short: bool,
 }
 
 impl Script {
@@ -42,11 +44,14 @@ impl Script {
         if request.is::<v1::ListProjectRecordsRequest>() {
             return Verdict {
                 is_down: *self.projects_fail.lock(),
+                is_cut_short: *self.projects_end_early.lock(),
                 ..Default::default()
             };
         }
-        let (verb, manifest, meta) =
-            if let Some(call) = request.downcast_ref::<v1::StageImportRequest>() {
+        let (verb, subject, meta) =
+            if let Some(call) = request.downcast_ref::<v1::PreviewImportRequest>() {
+                ("preview", &call.source_ref, &call.meta)
+            } else if let Some(call) = request.downcast_ref::<v1::StageImportRequest>() {
                 ("stage", &call.manifest_ref, &call.meta)
             } else if let Some(call) = request.downcast_ref::<v1::CommitImportRequest>() {
                 ("commit", &call.manifest_ref, &call.meta)
@@ -55,9 +60,12 @@ impl Script {
             } else {
                 return Verdict::default();
             };
-        let id = &manifest.as_ref().expect("a manifest").id;
+        let id = &subject.as_ref().expect("a subject").id;
         let call = format!("{verb} {id}");
-        let refusal = self.refused.lock().remove(&call).then(|| v1::Receipt {
+        let mut refused = self.refused.lock();
+        let is_refused = refused.remove(&call) || refused.remove(&format!("{verb} *"));
+        drop(refused);
+        let refusal = is_refused.then(|| v1::Receipt {
             client_request_id: meta.as_ref().expect("meta").client_request_id.clone(),
             phase: Some(v1::ReceiptPhase::Rejected as i32),
             issue: Some(v1::Issue {
@@ -71,7 +79,7 @@ impl Script {
         Verdict {
             held,
             refusal,
-            is_down: false,
+            ..Default::default()
         }
     }
 }
@@ -102,10 +110,16 @@ impl ScriptedClient {
             if verdict.is_down {
                 return Err(ClientError::Transport("host down".into()));
             }
-            match verdict.refusal {
-                Some(refusal) => Ok(as_answer(refusal).expect("a receipt")),
-                None => ask(inner.as_ref(), request).await,
+            if let Some(refusal) = verdict.refusal {
+                return Ok(as_answer(refusal).expect("a receipt"));
             }
+            let mut answer = ask(inner.as_ref(), request).await?;
+            let list =
+                (&mut answer as &mut dyn Any).downcast_mut::<v1::ListProjectRecordsResponse>();
+            if let Some(list) = list.filter(|_| verdict.is_cut_short) {
+                list.page.get_or_insert_default().has_more = true;
+            }
+            Ok(answer)
         })
     }
 }
@@ -214,12 +228,56 @@ impl Setup {
     }
 
     pub(super) fn hold_commit(&self, id: &str) -> oneshot::Sender<()> {
+        self.hold(&format!("commit {id}"))
+    }
+
+    pub(super) fn hold(&self, call: &str) -> oneshot::Sender<()> {
         let (release, held) = oneshot::channel();
-        self.script.held.lock().insert(format!("commit {id}"), held);
+        self.script.held.lock().insert(call.to_owned(), held);
         release
     }
 
-    /// Refuses the next such call, for example `commit <manifest id>`.
+    pub(super) fn end_project_lists_early(&self) {
+        *self.script.projects_end_early.lock() = true;
+    }
+
+    /// Reads the manifests and the items of `id` into the store.
+    pub(super) fn read_import(&self, id: &str) -> Vec<v1::ImportItem> {
+        self.rt.block_on(async {
+            self.store.refresh_imports().await.expect("listed");
+            let listed = self.store.import_items(self.manifest_ref(id)).await;
+            listed.expect("items are listed").rows
+        })
+    }
+
+    /// Stages a manifest behind the session's back; no `ids` means every item.
+    pub(super) fn stage_on_host(&self, id: &str, ids: Vec<String>) {
+        let skip = v1::DuplicatePolicy::Skip;
+        let stage = self
+            .store
+            .stage_import_selected(self.manifest_ref(id), skip, ids);
+        self.rt.block_on(stage).expect("the host answers");
+        self.read_import(id);
+    }
+
+    pub(super) fn commit_on_host(&self, id: &str) {
+        let commit = self.store.commit_import(self.manifest_ref(id));
+        self.rt.block_on(commit).expect("the host answers");
+        self.read_import(id);
+    }
+
+    pub(super) fn source_ref(&self, id: &str) -> v1::Ref {
+        let snapshot = self.store.snapshot();
+        let source_ref = snapshot.import_manifests[id].source_ref.clone();
+        source_ref.expect("a source")
+    }
+
+    pub(super) fn status(&self, id: &str) -> v1::ImportStatus {
+        self.read_import(id);
+        self.store.snapshot().import_manifests[id].status()
+    }
+
+    /// Refuses the next such call, for example `commit <manifest id>`, or `commit *` for any manifest.
     pub(super) fn refuse_next(&self, call: &str) {
         self.script.refused.lock().insert(call.to_owned());
     }
@@ -230,6 +288,15 @@ impl Setup {
 
     pub(super) fn calls(&self) -> Vec<String> {
         self.script.calls.lock().clone()
+    }
+
+    /// How many calls of this kind the host got.
+    pub(super) fn count_all(&self, verb: &str) -> usize {
+        let calls = self.calls();
+        calls
+            .iter()
+            .filter(|c| c.split(' ').next() == Some(verb))
+            .count()
     }
 
     pub(super) fn count(&self, call: &str) -> usize {

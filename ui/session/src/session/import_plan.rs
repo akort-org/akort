@@ -2,12 +2,13 @@
 
 use gpui::Context;
 
-use super::history_import::refresh_imported;
+use super::history_import::AcceptedHistory;
+use super::history_reconcile::refresh_imported;
+use super::import_ops::ImportProgress;
 use super::{
     DesktopSession, ManagementView, OnboardingBatchPhase, OnboardingBatchState, OnboardingStep,
     WorkspaceImportOp, WorkspaceImportPlan, execute_workspace_import_op,
 };
-use crate::v1;
 
 /// How one op of the open phase ended when it did not fail.
 enum Opened {
@@ -20,7 +21,7 @@ async fn open_workspace(
     store: &akort_client::AkortStore,
     env_id: &str,
     op: WorkspaceImportOp,
-    touched: &mut Vec<v1::Ref>,
+    progress: &mut ImportProgress,
 ) -> Result<Opened, String> {
     let covered = match &op {
         WorkspaceImportOp::ImportLocalRepo {
@@ -31,7 +32,7 @@ async fn open_workspace(
         _ => None,
     };
     match (
-        execute_workspace_import_op(store, env_id, op, touched).await,
+        execute_workspace_import_op(store, env_id, op, progress).await,
         covered,
     ) {
         (Ok(()), _) => Ok(Opened::Done),
@@ -66,6 +67,7 @@ impl DesktopSession {
             );
             open.extend(folders);
         }
+        let history = self.accept_history(history, cx);
         let origin_step = match self.active_management {
             Some(ManagementView::Onboarding(step)) => Some(step),
             _ => None,
@@ -92,9 +94,9 @@ impl DesktopSession {
             for op in open {
                 let (op_store, op_env) = (store.clone(), env_id.clone());
                 let ended = rt.spawn(async move {
-                    let mut op_touched = Vec::new();
-                    let opened = open_workspace(&op_store, &op_env, op, &mut op_touched).await;
-                    (opened, op_touched)
+                    let mut progress = ImportProgress::default();
+                    let opened = open_workspace(&op_store, &op_env, op, &mut progress).await;
+                    (opened, progress.touched)
                 });
                 let opened = match ended.await {
                     Ok((opened, op_touched)) => {
@@ -156,7 +158,7 @@ impl DesktopSession {
     fn finish_open_phase(
         &mut self,
         steps: Option<(OnboardingStep, OnboardingStep)>,
-        history: Vec<WorkspaceImportOp>,
+        history: AcceptedHistory,
         cx: &mut Context<Self>,
     ) {
         cx.notify();

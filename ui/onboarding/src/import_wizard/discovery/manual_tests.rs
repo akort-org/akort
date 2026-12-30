@@ -396,7 +396,7 @@ fn refresh_and_manual_preview_are_locked_while_history_imports(cx: &mut TestAppC
 }
 
 #[gpui::test]
-fn a_refused_restage_during_active_history_still_opens_workspaces(cx: &mut TestAppContext) {
+fn a_restage_during_active_history_runs_after_it(cx: &mut TestAppContext) {
     let live = idle(cx);
     let repo_a = TempRepoDir::new("a");
     let repo_fresh = TempRepoDir::new("fresh");
@@ -463,13 +463,6 @@ fn a_refused_restage_during_active_history_still_opens_workspaces(cx: &mut TestA
         );
         let started = trigger_workspace_import_with_advance(s, Some(OnboardingStep::Launch), cx);
         assert_eq!(started, 2);
-        assert!(
-            s.status_notice
-                .as_deref()
-                .is_some_and(|n| n.contains("Skipped restaging")),
-            "{:?}",
-            s.status_notice
-        );
     });
     let deadline = Instant::now() + Duration::from_secs(5);
     while live.update(cx, |s, _| {
@@ -487,9 +480,23 @@ fn a_refused_restage_during_active_history_still_opens_workspaces(cx: &mut TestA
             s.active_management,
             Some(ManagementView::Onboarding(OnboardingStep::Launch))
         );
+        assert_eq!(s.history_import.summary().queued, 1, "behind the first");
     });
+    assert_eq!(live.count("codex"), 1, "not previewed again yet");
     gate.add_permits(1);
-    live.pump(cx);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while live.update(cx, |s, _| s.history_import.is_active()) {
+        assert!(Instant::now() < deadline, "the restage never ran");
+        live.pump(cx);
+    }
+    live.update(cx, |s, _| {
+        let failed: Vec<_> = s.history_import.failures().collect();
+        assert!(failed.is_empty(), "{failed:?}");
+        assert_eq!(s.history_import.summary().succeeded, 2);
+        let old = s.import_manifest(&codex_id).expect("the staged import");
+        assert_eq!(old.status(), v1::ImportStatus::Cancelled, "replaced");
+    });
+    assert_eq!(live.count("codex"), 2);
 }
 
 /// Leaves the only import committed without its second item, so its source is previewed again.

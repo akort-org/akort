@@ -101,6 +101,7 @@ impl DesktopSession {
             onboarding_workspaces_batch: OnboardingBatchState::default(),
             history_import: HistoryImportState::default(),
             history_runner: HistoryRunner::default(),
+            open_previews: HashMap::new(),
             onboarding_accounts_batch_seq: 0,
             named_sign_ins: Vec::new(),
             renewals: Vec::new(),

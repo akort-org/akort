@@ -1,6 +1,8 @@
 //! Workspaces open first and setup moves on; their history follows in the background.
 
+mod committed;
 mod host;
+mod overlap;
 
 use akort_client::shadow::atlas::{
     IMPORT_SHADOW_CLAUDE as CLAUDE, IMPORT_SHADOW_CODEX as CODEX, IMPORT_SHADOW_T3 as T3,
@@ -196,6 +198,26 @@ fn a_project_list_that_cannot_be_read_keeps_setup_there(cx: &mut TestAppContext)
         assert_eq!(s.active_management, ON_WORKSPACES);
         assert!(s.onboarding_workspaces_batch.errors[0].contains("host down"));
         assert!(s.projects_error.is_some() && s.history_import.sources().is_empty());
+    });
+}
+
+#[gpui::test]
+fn a_project_list_that_ends_early_keeps_setup_there(cx: &mut TestAppContext) {
+    let setup = Setup::open(cx);
+    let dir = TestDir::new();
+    let path = dir.path().to_string_lossy().into_owned();
+    setup.seed_folder(&path);
+    setup.end_project_lists_early();
+    let history = vec![import(&setup, CLAUDE)];
+    run(&setup, cx, vec![folder(&path, false)], history);
+    setup.until(cx, |s| {
+        s.onboarding_workspaces_batch.phase == OnboardingBatchPhase::Failed
+    });
+    setup.session.read_with(cx, |s, _| {
+        assert_eq!(s.active_management, ON_WORKSPACES);
+        let errors = &s.onboarding_workspaces_batch.errors;
+        assert!(errors[0].contains("ended early"), "{errors:?}");
+        assert!(s.history_import.sources().is_empty());
     });
 }
 

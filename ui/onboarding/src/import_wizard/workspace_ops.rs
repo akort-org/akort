@@ -10,7 +10,7 @@ use akort_ui_session::session::{
 };
 
 use super::detect::DetectedImportSource;
-use super::discovery::{discovery_settled, non_busy_restage_refusal, restage_refusal};
+use super::discovery::{discovery_settled, restage_refusal};
 use super::items::item_id;
 use super::model::ImportSourceKind;
 use super::scan::{cached_detected_sources, cached_root_aliases};
@@ -278,7 +278,7 @@ pub fn build_workspace_import_plan(
 }
 
 /// Changing a staged selection previews its source again, so it obeys the same rule as every preview.
-/// A history import in progress is no refusal here: the rest of the plan can still go on.
+/// A history import in progress is no refusal: the session queues the restage behind it.
 pub(super) fn refused_restage(
     session: &DesktopSession,
     ops: &[WorkspaceImportOp],
@@ -288,7 +288,7 @@ pub(super) fn refused_restage(
         let WorkspaceImportOp::RestageAndCommit { source_ref, .. } = op else {
             return None;
         };
-        non_busy_restage_refusal(session, source_ref, cx)
+        restage_refusal(session, source_ref, cx)
     })
 }
 
@@ -305,7 +305,7 @@ pub fn trigger_workspace_import_with_advance(
         tracing::warn!("ignored a workspace import before discovery settled");
         return 0;
     }
-    let (mut plan, selected_count) = build_workspace_import_plan(session, cx);
+    let (plan, selected_count) = build_workspace_import_plan(session, cx);
     if let Some(refusal) = refused_restage(session, &plan.history, cx) {
         tracing::warn!(refusal, "ignored a workspace import");
         session.onboarding_workspaces_batch = OnboardingBatchState {
@@ -315,31 +315,6 @@ pub fn trigger_workspace_import_with_advance(
         };
         cx.notify();
         return 0;
-    }
-    if session.history_import.is_active() {
-        let mut skipped = Vec::new();
-        let mut kept = Vec::with_capacity(plan.history.len());
-        for op in plan.history {
-            if let WorkspaceImportOp::RestageAndCommit {
-                ref label,
-                ref source_ref,
-                ..
-            } = op
-                && restage_refusal(session, source_ref, cx).is_some()
-            {
-                tracing::warn!(source = %label, "skipped restage while history import is active");
-                skipped.push(label.clone());
-                continue;
-            }
-            kept.push(op);
-        }
-        plan.history = kept;
-        if !skipped.is_empty() {
-            session.status_notice = Some(format!(
-                "Skipped restaging {} while history import is running; try again once it finishes.",
-                skipped.join(", ")
-            ));
-        }
     }
     session.last_error = None;
     session.run_workspace_import_plan(plan, advance_on_success, cx);

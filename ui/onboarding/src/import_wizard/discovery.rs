@@ -21,8 +21,7 @@ mod manual;
 mod run;
 
 pub(super) use manual::{
-    manual_preview_refusal, non_busy_restage_refusal, preview_manually, read_items_manually,
-    restage_refusal,
+    manual_preview_refusal, preview_manually, read_items_manually, restage_refusal,
 };
 pub use run::{DiscoveryProgress, DiscoverySource, DiscoveryStatus};
 

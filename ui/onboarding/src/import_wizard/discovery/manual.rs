@@ -13,7 +13,7 @@ fn source_index(kind: ImportSourceKind) -> Option<usize> {
     SOURCES.iter().position(|(source, _)| *source == kind)
 }
 
-fn non_busy_preview_refusal(
+fn unanswered_preview_refusal(
     session: &DesktopSession,
     kind: ImportSourceKind,
     cx: &mut Context<DesktopSession>,
@@ -48,32 +48,17 @@ pub(in super::super) fn manual_preview_refusal(
     if session.is_workspace_import_busy() {
         return Some("Wait for the workspace import to finish");
     }
-    non_busy_preview_refusal(session, kind, cx)
+    unanswered_preview_refusal(session, kind, cx)
 }
 
-/// Why an import batch cannot preview this source anew, ignoring an active background history import.
-pub(in super::super) fn non_busy_restage_refusal(
-    session: &DesktopSession,
-    source_ref: &v1::Ref,
-    cx: &mut Context<DesktopSession>,
-) -> Option<&'static str> {
-    let kind = ImportSourceKind::from_ref_kind(&source_ref.kind)?;
-    non_busy_preview_refusal(session, kind, cx).or_else(|| {
-        let is_lost = !session.is_shadow() && run_mut(cx).lost_preview(source_ref).is_some();
-        is_lost.then_some(
-            "An earlier preview of this source has no answer yet. Refresh, or preview it again",
-        )
-    })
-}
-
-/// Why an import batch cannot preview this source anew.
+/// Why an import batch cannot preview this source anew; a running history import only delays it.
 pub(in super::super) fn restage_refusal(
     session: &DesktopSession,
     source_ref: &v1::Ref,
     cx: &mut Context<DesktopSession>,
 ) -> Option<&'static str> {
     let kind = ImportSourceKind::from_ref_kind(&source_ref.kind)?;
-    manual_preview_refusal(session, kind, cx).or_else(|| {
+    unanswered_preview_refusal(session, kind, cx).or_else(|| {
         let is_lost = !session.is_shadow() && run_mut(cx).lost_preview(source_ref).is_some();
         is_lost.then_some(
             "An earlier preview of this source has no answer yet. Refresh, or preview it again",

@@ -140,6 +140,13 @@ impl DesktopSession {
         Ok(command)
     }
 
+    /// True while a preview of this folder runs or its outcome is unknown: it can still make a manifest.
+    pub(super) fn has_open_preview(&self, source_ref: &v1::Ref) -> bool {
+        let folder = |r: &v1::Ref| std::path::PathBuf::from(&r.id);
+        let mut open = self.open_previews.values();
+        open.any(|sent| sent.kind == source_ref.kind && folder(sent) == folder(source_ref))
+    }
+
     /// Previews a source, then reads the manifests and the new one's items. `on_settled` runs once, after the last step, the first failure or the preview's deadline. `on_ended` runs once when the preview itself ends, even after that deadline, told how.
     pub fn preview_import_then(
         &mut self,
@@ -153,6 +160,16 @@ impl DesktopSession {
             _ => None,
         };
         let subject = source.map(|r| r.id.clone()).unwrap_or_default();
+        let request = preview.meta().map(|meta| meta.client_request_id.clone());
+        if let Some((id, source)) = request.clone().zip(source.cloned()) {
+            self.open_previews.insert(id, source);
+        }
+        let on_ended = move |s: &mut Self, end: PreviewEnd, cx: &mut Context<Self>| {
+            if let Some(id) = request.filter(|_| end != PreviewEnd::Unanswered) {
+                s.open_previews.remove(&id);
+            }
+            on_ended(s, end, cx);
+        };
         let call = BackgroundCall::new("preview import", subject);
         let rpc = self.store.submit(preview);
         self.settle_preview(call, rpc, cx, on_ended, on_settled);
