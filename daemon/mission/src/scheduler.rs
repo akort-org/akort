@@ -167,6 +167,15 @@ fn report_missing_source(account_id: &str) {
     );
 }
 
+/// Whether the account's source is on; `None`, and reported, when it has none.
+fn source_enabled(tx: &Tx, account_id: &str) -> Result<Option<bool>, crate::error::Rejection> {
+    let source = crate::routing::accounts::get(tx.sql, account_id).map_err(pool_error)?;
+    if source.is_none() {
+        report_missing_source(account_id);
+    }
+    Ok(source.map(|source| source.enabled))
+}
+
 /// Reports every account of `route`'s pool that has no row of `provider`, once per call.
 fn report_pool_without_sources(
     tx: &Tx,
@@ -200,10 +209,12 @@ pub fn sourced_ranked_accounts(
 ) -> Result<Vec<String>, crate::error::Rejection> {
     let mut accounts = Vec::new();
     for key in ranked_accounts(tx.state(), in_flight, pool_key, now_ms(tx)) {
-        match crate::routing::accounts::get(tx.sql, &key).map_err(pool_error)? {
-            Some(source) if source.enabled => accounts.push(key),
-            Some(_) => tracing::debug!(account_id = %key, "a disabled account source is skipped"),
-            None => report_missing_source(&key),
+        match source_enabled(tx, &key)? {
+            Some(true) => accounts.push(key),
+            Some(false) => {
+                tracing::debug!(account_id = %key, "a disabled account source is skipped")
+            }
+            None => {}
         }
     }
     Ok(accounts)
@@ -653,11 +664,11 @@ fn waits_on_cross_family_quota(state: &DaemonState, agent_id: &str) -> bool {
 /// A route the reviewer may run on (its pin or a policy entry) that an account now admits.
 /// A green report on one account says nothing about the cross-family rule, so the wait overlay outlives it until this holds.
 fn cross_family_route_recovered(
-    state: &DaemonState,
+    tx: &Tx,
     in_flight: &InFlight,
     agent_id: &str,
-    now_ms: i64,
-) -> bool {
+) -> Result<bool, crate::error::Rejection> {
+    let state = tx.state();
     let author = reviewer_author(state, agent_id);
     let policy = state
         .internal
@@ -669,13 +680,17 @@ fn cross_family_route_recovered(
         .get::<v1::Pin>(agent_id)
         .and_then(|pin| pin.route.clone());
     let chain = policy.map(|policy| policy_routes(state, policy));
-    pinned
+    let routes = pinned
         .into_iter()
-        .chain(chain.into_iter().flatten().map(|candidate| candidate.route))
-        .any(|route| {
-            cross_family_ok(state, author.as_deref(), &route).is_ok()
-                && !ranked_accounts(state, in_flight, &route.pool_key, now_ms).is_empty()
-        })
+        .chain(chain.into_iter().flatten().map(|candidate| candidate.route));
+    for route in routes {
+        if cross_family_ok(state, author.as_deref(), &route).is_ok()
+            && !sourced_ranked_accounts(tx, in_flight, &route.pool_key)?.is_empty()
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// A route with no admitting account: the typed cross-family wait for a reviewer, a plain `GATE_BLOCKED` otherwise.
@@ -714,9 +729,7 @@ fn resolve_route_account(
                 return Err(invalid());
             }
             let model = &target_route.model_key;
-            let source = crate::routing::accounts::get(tx.sql, key).map_err(pool_error)?;
-            if source.is_none() {
-                report_missing_source(key);
+            if source_enabled(tx, key)?.is_none() {
                 let reason = governance::RejectReason::AccountNotRegistered;
                 let why = account_wait_reason(tx, key, model, &reason);
                 return Err(reject_reason_rejection(reason).with_reason(&why));
@@ -3287,6 +3300,7 @@ pub fn report_provider_error(
 /// One unhealthy → healthy edge for an account: clear unheld overlays, restore cooled accounts past reset
 /// and apply each affected policy's failback mode. Never moves a healthy replacement pin; while a live
 /// network-class outage hold remains on the account its health stays as it is and nothing fails back.
+/// An account without a source is refused: nothing may run on it, so nothing about it recovers.
 #[doc(hidden)]
 pub fn report_green(
     tx: &mut Tx,
@@ -3296,6 +3310,9 @@ pub fn report_green(
         .get::<v1::Account>(account_key)
         .cloned()
         .ok_or_else(not_found)?;
+    if source_enabled(tx, account_key)?.is_none() {
+        return Err(not_found());
+    }
     let network_held = network_hold_remains(tx, account_key);
     if !network_held {
         account.health = Some(AccountHealth::Healthy as i32);
@@ -3351,7 +3368,7 @@ pub fn report_green(
             .is_some_and(|meta| meta.hold.is_some());
         if held
             || waits_on_cross_family_quota(tx.state(), agent_id)
-                && !cross_family_route_recovered(tx.state(), &in_flight, agent_id, now_ms(tx))
+                && !cross_family_route_recovered(tx, &in_flight, agent_id)?
         {
             continue;
         }
@@ -3759,7 +3776,7 @@ fn hold_for_outage_in_tx(
 /// What one recovery proof did for an account.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Recovery {
-    /// A hold was recorded after the proof's epoch was read; nothing changed.
+    /// A hold was recorded after the proof's epoch was read, or the account's source is missing or off; nothing changed.
     Stale,
     Applied {
         resumed: Vec<String>,
@@ -3778,6 +3795,9 @@ pub fn recover_account_in_tx(
     epoch: u64,
 ) -> Result<Recovery, crate::error::Rejection> {
     if account_probe_epoch(tx.state(), account_key) != epoch {
+        return Ok(Recovery::Stale);
+    }
+    if source_enabled(tx, account_key)? != Some(true) {
         return Ok(Recovery::Stale);
     }
     let now = now_ms(tx);
@@ -3815,11 +3835,19 @@ pub fn recover_account_in_tx(
     })
 }
 
-/// A failed or unsupported reachability probe re-arms each network hold's backoff and records `reason_code`; `false` when stale.
+/// A failed or unsupported reachability probe re-arms each network hold's backoff and records `reason_code`; `false` when
+/// stale as in [`Recovery::Stale`].
 #[doc(hidden)]
-pub fn probe_failed_in_tx(tx: &mut Tx, account_key: &str, epoch: u64, reason_code: &str) -> bool {
-    if account_probe_epoch(tx.state(), account_key) != epoch {
-        return false;
+pub fn probe_failed_in_tx(
+    tx: &mut Tx,
+    account_key: &str,
+    epoch: u64,
+    reason_code: &str,
+) -> Result<bool, crate::error::Rejection> {
+    if account_probe_epoch(tx.state(), account_key) != epoch
+        || source_enabled(tx, account_key)? != Some(true)
+    {
+        return Ok(false);
     }
     for hold in outage_holds(tx.state()) {
         if hold.account == account_key && hold.proof == ProofClass::Network {
@@ -3831,7 +3859,7 @@ pub fn probe_failed_in_tx(tx: &mut Tx, account_key: &str, epoch: u64, reason_cod
             set_overlay(tx, &hold.agent_id, &error);
         }
     }
-    true
+    Ok(true)
 }
 
 /// The model-facing resume wake: only recorded facts, well under 4,000 bytes.

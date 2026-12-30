@@ -1,11 +1,12 @@
 //! Provider outages: [`HealthBridge`] routes an attempt's terminal through the outage close, and the
 //! [`Supervisor`] proves each held account's recovery (reachability or its persisted timer) and resumes it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
 use akort_proto::v1::{self, AccountLifecycleStatus};
+use parking_lot::Mutex;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
@@ -15,10 +16,12 @@ use super::{ProviderSignal, classify};
 use crate::Io;
 use crate::clock::from_ts;
 use crate::daemon::AkortDaemon;
+use crate::error::DaemonError;
 use crate::mcp::advisories::{CommandSample, UsageSample};
 pub use crate::providers::core::probe::{
     PROBE_TIMEOUT, models_uri, probe_base, probe_fixed_base, proves_path,
 };
+use crate::routing::accounts;
 use crate::scheduler::{self, OutageHold, ProofClass, Recovery};
 use crate::state::{AccountEndpoint, DaemonState, account_status};
 
@@ -149,7 +152,7 @@ pub fn due_set(state: &DaemonState, now_ms: i64) -> Vec<DueAccount> {
 pub struct RoundReport {
     pub probed: Vec<(String, ProbeOutcome)>,
     pub resumed: Vec<String>,
-    /// Accounts whose proof was discarded because a hold was recorded after its epoch was read.
+    /// Accounts whose proof was discarded: a hold was recorded after its epoch was read, or their source went away.
     pub stale: Vec<String>,
 }
 
@@ -158,6 +161,8 @@ pub struct Supervisor {
     daemon: Arc<AkortDaemon>,
     /// Keyed by harness key; each probes through its own transport, so a route endpoint keeps its TLS and URL policy.
     adapters: BTreeMap<String, Arc<dyn RuntimeAdapter>>,
+    /// Due accounts already reported to have no source; each is logged once until it has one or is no longer due.
+    sourceless: Mutex<BTreeSet<String>>,
 }
 
 impl Supervisor {
@@ -165,7 +170,11 @@ impl Supervisor {
         daemon: Arc<AkortDaemon>,
         adapters: BTreeMap<String, Arc<dyn RuntimeAdapter>>,
     ) -> Self {
-        Self { daemon, adapters }
+        Self {
+            daemon,
+            adapters,
+            sourceless: Mutex::default(),
+        }
     }
 
     /// Runs [`Self::round`] every [`SUPERVISOR_TICK`] until the handle is aborted.
@@ -180,9 +189,58 @@ impl Supervisor {
         })
     }
 
+    /// Keeps the accounts whose source is on; the write that applies a proof checks it again.
+    async fn with_enabled_source(&self, due: Vec<DueAccount>) -> Vec<DueAccount> {
+        if due.is_empty() {
+            self.sourceless.lock().clear();
+            return due;
+        }
+        let looked_up = crate::internal::read_sql(&self.daemon, move |sql| {
+            due.into_iter()
+                .map(|account| match accounts::get(sql, &account.account) {
+                    Ok(source) => Ok((account, source.map(|source| source.enabled))),
+                    Err(error) => Err(DaemonError::Invalid(error.to_string())),
+                })
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .await;
+        let looked_up = match looked_up {
+            Ok(looked_up) => looked_up,
+            Err(error) => {
+                tracing::error!(%error, "account sources unreadable; no account is probed or recovered");
+                return Vec::new();
+            }
+        };
+        let mut usable = Vec::new();
+        let mut missing = BTreeSet::new();
+        for (account, enabled) in looked_up {
+            match enabled {
+                Some(true) => usable.push(account),
+                Some(false) => {
+                    tracing::debug!(account_id = %account.account, "a turned off account keeps its hold")
+                }
+                None => {
+                    missing.insert(account.account);
+                }
+            }
+        }
+        let mut reported = self.sourceless.lock();
+        for account_id in missing.difference(&reported) {
+            tracing::error!(
+                code = "account_without_source",
+                %account_id,
+                "a held account has no account source; it is neither probed nor recovered"
+            );
+        }
+        *reported = missing;
+        usable
+    }
+
     pub async fn round(&self) -> RoundReport {
         let now_ms = self.daemon.now().timestamp_millis();
-        let due = self.daemon.read(|state| due_set(state, now_ms));
+        let mut due = self.daemon.read(|state| due_set(state, now_ms));
+        due.retain(|account| account.timer || account.probe);
+        let due = self.with_enabled_source(due).await;
         let mut report = RoundReport::default();
         for account in due.iter().filter(|account| account.timer) {
             self.recover(&mut report, account, ProofClass::Timer).await;
@@ -225,7 +283,7 @@ impl Supervisor {
             let (key, epoch) = (account.account.clone(), account.epoch);
             match self
                 .daemon
-                .host(move |tx| Ok(scheduler::probe_failed_in_tx(tx, &key, epoch, reason)))
+                .host(move |tx| scheduler::probe_failed_in_tx(tx, &key, epoch, reason))
                 .await
             {
                 Ok(Ok(true)) => {}
@@ -259,7 +317,9 @@ impl Supervisor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain_tests::outage::{OutageRig, attempt_of, network_signal, quota_signal};
+    use crate::domain_tests::outage::{
+        OutageRig, SourceChange, attempt_of, network_signal, quota_signal, rate_signal,
+    };
     use crate::pool::TurnOutcome;
     use crate::pool::{FakeAdapter, FakeCall, RuntimeClass};
     use crate::settle::Settled;
@@ -382,6 +442,78 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_account_without_a_source_that_is_on_is_neither_probed_nor_recovered() {
+        for change in [SourceChange::Delete, SourceChange::TurnOff] {
+            let rig = OutageRig::new("outage-sourceless", 2).await;
+            let (net, rate) = (rig.agents[0].clone(), rig.agents[1].clone());
+            rig.close(&net, network_signal()).await.expect("close");
+            rig.close(&rate, rate_signal(30_000)).await.expect("close");
+            rig.change_source(change).await;
+            let fake = Arc::new(FakeAdapter::new("fake", RuntimeClass::PerSessionSubprocess));
+            fake.script_probe(ProbeOutcome::Reachable);
+            let supervisor = supervisor(&rig, Some(fake.clone()));
+            for _ in 0..2 {
+                rig.clock.advance(chrono::Duration::seconds(31));
+                let due = due(&rig).expect("held");
+                assert!(due.probe && due.timer, "{change:?}: {due:?}");
+                assert_eq!(supervisor.round().await, RoundReport::default());
+            }
+            assert_eq!(probes(&fake), 0, "{change:?}");
+            for agent in [&net, &rate] {
+                assert!(rig.meta(agent).hold.is_some(), "{change:?}");
+                assert!(rig.agent(agent).overlay.is_some(), "{change:?}");
+                assert_eq!(rig.resume_wakes(agent), 0, "{change:?}");
+            }
+            let reported = supervisor.sourceless.lock().contains(&rig.account);
+            assert_eq!(reported, change == SourceChange::Delete);
+            if change == SourceChange::TurnOff {
+                rig.change_source(SourceChange::TurnOn).await;
+                let resumed = supervisor.round().await.resumed;
+                assert_eq!(resumed, [rate.clone(), net.clone()], "timer, then probe");
+                assert_eq!(probes(&fake), 1);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_source_that_goes_away_during_the_probe_discards_its_result() {
+        use crate::adapters::local_v1::{LocalOpenAiV1, LocalV1Config};
+        for change in [SourceChange::Delete, SourceChange::TurnOff] {
+            for (status, outcome) in [
+                ("200 OK", ProbeOutcome::Reachable),
+                ("503 Service Unavailable", ProbeOutcome::Unreachable),
+            ] {
+                let rig = Arc::new(OutageRig::new("outage-source-race", 1).await);
+                let agent = rig.agents[0].clone();
+                rig.close(&agent, network_signal()).await.expect("close");
+                let changed = rig.clone();
+                let url = serve_after(status, move || {
+                    let rig = changed.clone();
+                    async move { rig.change_source(change).await }
+                })
+                .await;
+                rig.set_endpoint(&url).await;
+                rig.clock.advance(chrono::Duration::seconds(3));
+                let before = (rig.agent(&agent), rig.account_row());
+                let adapter: Arc<dyn RuntimeAdapter> =
+                    Arc::new(LocalOpenAiV1::new(LocalV1Config::default()));
+                let adapters = BTreeMap::from([(rig.account_row().harness_key, adapter)]);
+                let supervisor = Supervisor::new(rig.daemon.clone(), adapters);
+                let report = supervisor.round().await;
+                let expected = RoundReport {
+                    probed: vec![(rig.account.clone(), outcome)],
+                    stale: vec![rig.account.clone()],
+                    ..Default::default()
+                };
+                assert_eq!(report, expected, "{change:?} {status}");
+                assert_eq!((rig.agent(&agent), rig.account_row()), before);
+                assert!(rig.meta(&agent).hold.is_some(), "{change:?} {status}");
+                assert_eq!(rig.resume_wakes(&agent), 0, "{change:?} {status}");
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn network_only_hold_tracked_without_cooldown() {
         let rig = OutageRig::new("outage-network-only", 1).await;
         let agent = rig.agents[0].clone();
@@ -465,19 +597,7 @@ mod tests {
         let rig = OutageRig::new("outage-endpoint-adapter", 1).await;
         let agent = rig.agents[0].clone();
         rig.close(&agent, network_signal()).await.expect("close");
-        let account = rig.account.clone();
-        rig.daemon
-            .host(move |tx| {
-                tx.internal().accounts.entry(account).or_default().endpoint =
-                    Some(crate::state::AccountEndpoint {
-                        url: "http://192.0.2.1".into(),
-                        secret: None,
-                    });
-                Ok(())
-            })
-            .await
-            .expect("host")
-            .expect("route endpoint");
+        rig.set_endpoint("http://192.0.2.1").await;
         assert_eq!(
             models_uri("http://192.0.2.1"),
             None,
@@ -620,6 +740,14 @@ mod tests {
     }
 
     async fn serve_status(status: &'static str) -> String {
+        serve_after(status, || async {}).await
+    }
+
+    /// Serves `status`, running `before` once each request is read and before it is answered.
+    async fn serve_after<F: Future<Output = ()> + Send + 'static>(
+        status: &'static str,
+        before: impl Fn() -> F + Send + 'static,
+    ) -> String {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -629,6 +757,7 @@ mod tests {
             while let Ok((mut socket, _)) = listener.accept().await {
                 let mut buf = [0u8; 1024];
                 let _ = socket.read(&mut buf).await;
+                before().await;
                 let reply =
                     format!("HTTP/1.1 {status}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
                 let _ = socket.write_all(reply.as_bytes()).await;

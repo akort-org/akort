@@ -177,3 +177,43 @@ fn a_named_account_without_a_source_is_not_found_and_one_that_is_off_is_blocked(
         assert_eq!(named.unwrap(), "c-last");
     });
 }
+
+#[test]
+fn a_reviewers_wait_outlives_a_green_report_while_only_an_account_without_a_source_admits() {
+    let mut state = DaemonState::default();
+    crate::storage::run_detached(&mut state, "env", chrono::Utc::now(), |tx| {
+        add_account(tx, "a-bare", None);
+        add_account(tx, "b-cooling", Some((0, true)));
+        let mut cooling = tx.get::<v1::Account>("b-cooling").cloned().unwrap();
+        cooling.status = Some(Status::AccountStatusCooldown as i32);
+        cooling.resets_at = Some(ts(tx.now + chrono::Duration::hours(1)));
+        tx.put(cooling);
+        tx.put(v1::Agent {
+            r#ref: Some(tx.make_ref("agents", "reviewer", 1)),
+            state: Some(AgentState::Queued as i32),
+            ..Default::default()
+        });
+        tx.put(v1::Pin {
+            r#ref: Some(tx.make_ref("pins", "reviewer", 1)),
+            agent_id: "reviewer".into(),
+            route: Some(codex_route()),
+            account_key: "b-cooling".into(),
+            generation: 1,
+            ..Default::default()
+        });
+        let wait = v1::ProviderError {
+            class: Some(ErrorClass::MacroQuotaExhausted as i32),
+            reason_code: review_gates::WAITING_ON_CROSS_FAMILY_QUOTA.to_owned(),
+            ..Default::default()
+        };
+        set_overlay(tx, "reviewer", &wait);
+        report_green(tx, "b-cooling").unwrap();
+        assert!(waits_on_cross_family_quota(tx.state(), "reviewer"));
+        add_account(tx, "c-on", Some((1, true)));
+        report_green(tx, "b-cooling").unwrap();
+        assert!(!waits_on_cross_family_quota(tx.state(), "reviewer"));
+        Ok(())
+    })
+    .expect("no storage error")
+    .expect("accepted");
+}
