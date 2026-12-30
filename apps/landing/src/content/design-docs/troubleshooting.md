@@ -89,7 +89,7 @@ parse error: 3:17: duplicate node id `a` (hint: every node and page in a module 
 parse error: 3:17: invalid SourceId `R One` (hint: expected dot-kebab-case like `header.title`)
 ```
 
-Ids must be unique within a file and lowercase, with `-` between words and `.` between levels.
+Ids must be unique within a file and lowercase, with `-` between words and `.` between levels. An id starts with a letter; a level after a `.` may start with a digit, as in `stat.1`.
 
 ```akd-fragment
 // wrong
@@ -188,6 +188,10 @@ validation error: [wcag-contrast] Text node `low` contrast ratio 1.16:1 is below
 ```
 
 The text doesn't stand out enough from its background, which fails `check`. Pick a darker or lighter color; `lint --fix` can't do this for you. `render` still works.
+
+The rule looks at everything painted below and above the text, not only its parents. If the message ends with ``: layer `Curtain` covers it``, that layer lies on top of the text and hides it: reorder the layers or move one of them. If an opaque layer hides all of the text, as an open dialog does, this is only a warning; if it hides a part, it is an error. A translucent layer that alone makes the text fail is named the same way, as ``layer `Veil` lies over it and lowers the contrast``.
+
+An issue of severity `Info` that says `contrast not determined` neither passes nor fails. The message names the reason, such as an image, a mixed gradient, a blend mode, or a background blur, and the layer. Check that text by eye, or put an opaque solid between it and the layer.
 
 ### unknown mode, unknown collection
 
@@ -406,6 +410,24 @@ warning[MissingGlyphTofu] (a/t): font family 'Inter' (face 'inter-regular#0') is
 
 The font doesn't include one of the characters. Choose a font family that does. For text with emoji, this warning can appear even when the emoji rendered correctly, so check the image.
 
+### warning GlassNotDrawn
+
+```text
+warning[GlassNotDrawn] (hello): `glass` is kept for the .fig file but not drawn on text; put it on a frame or shape behind the text instead
+```
+
+`check` reports the same as `glass-not-drawn`. Glass needs the outline of a frame or shape, so it isn't drawn on `text`, `text-path`, `icon`, or `line`.
+
+```akd-fragment
+// wrong
+text "Hello" id="hello" size=14 { glass depth=20 }
+// right
+frame "Pane" id="pane" w=120 h=40 radius=12 {
+  glass depth=20
+  text "Hello" id="hello" x=12 y=10 size=14
+}
+```
+
 ### the GPU is not used
 
 `GpuFallbackToCpu` means no usable GPU was found, so the CPU rendered the image. Use `--backend cpu` to choose the CPU directly and avoid the warning. `--backend gpu` fails instead of falling back.
@@ -461,6 +483,14 @@ limit exceeded for MAX_MATRIX: actual 24 > max 16
 ### warning ManifestLimitsRaised
 
 `--large-file` overrides lower limits in `akdesign.toml`. If you want the lower limits, leave the flag out.
+
+### warning IdInvalid, IdMissing
+
+```text
+warning[IdInvalid] (Home.Recent): 1 id(s) in `card.akd` are not dot-kebab-case: `Home.Recent` (line 3); `check` refuses them, so rename them to match `^[a-z][a-z0-9-]*(\.[a-z0-9][a-z0-9-]*)*$`
+```
+
+`render` and `build` accept these ids, but `check` fails. There is one warning per file, with the first few places. Rename the ids, or add missing ones with `fmt --assign-ids`. Ids like `12:34` don't cause a warning in a project imported from a `.fig`; check it with `check --lossless`.
 
 ## Git drivers
 

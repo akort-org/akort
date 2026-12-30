@@ -32,10 +32,21 @@ export interface DocContent {
   readonly sections: readonly DocSection[];
 }
 
-const INLINE = /`([^`]+)`|\*\*(.+?)\*\*|\[([^\]]+)\]\(([^()\s]+)\)/g;
-const FENCE = /^```([\w-]*)(?:\s+file=(\S+))?$/;
+const INLINE = /``((?:[^`]|`(?!`))+?)``|`([^`]+)`|\*\*(.+?)\*\*|\[([^\]]+)\]\(([^()\s]+)\)/g;
+const DOC_FILE_LINK = /^(README|language|cli|patterns|troubleshooting)\.md(#[\w-]+)?$/;
+const FENCE = /^```([\w-]*)(?:\s+file=(\S+))?(?:\s+expect-error=[\w-]+)?$/;
 const TABLE_RULE = /^\|(\s*:?-+:?\s*\|)+$/;
 const UNSUPPORTED = /^(?:\s|>|\d+[.)]\s|#{4,}\s|[*+]\s|!\[|<[a-zA-Z!/]|-{3,}$|\*{3,}$|={3,}$|~~~)/;
+
+function resolveDocHref(href: string): string {
+  if (/^(#|https:\/\/)/.test(href)) return href;
+  const docLink = DOC_FILE_LINK.exec(href);
+  if (docLink) {
+    const base = docLink[1] === "README" ? "/design/docs" : `/design/docs/${docLink[1]}`;
+    return `${base}${docLink[2] ?? ""}`;
+  }
+  throw new Error(`Unsupported link target: ${href}`);
+}
 
 export function parseInline(source: string): Inline[] {
   const result: Inline[] = [];
@@ -48,12 +59,12 @@ export function parseInline(source: string): Inline[] {
   };
   for (const match of source.matchAll(INLINE)) {
     text(source.slice(end, match.index));
-    const [whole, code, strong, label, href] = match;
-    if (code !== undefined) result.push({ type: "code", text: code });
+    const [whole, doubleCode, code, strong, label, href] = match;
+    if (doubleCode !== undefined) result.push({ type: "code", text: doubleCode.trim() });
+    else if (code !== undefined) result.push({ type: "code", text: code });
     else if (strong !== undefined) result.push({ type: "strong", children: parseInline(strong) });
     else if (label !== undefined && href !== undefined) {
-      if (!/^(#|https:\/\/)/.test(href)) throw new Error(`Unsupported link target: ${href}`);
-      result.push({ type: "link", href, children: parseInline(label) });
+      result.push({ type: "link", href: resolveDocHref(href), children: parseInline(label) });
     }
     end = match.index + whole.length;
   }

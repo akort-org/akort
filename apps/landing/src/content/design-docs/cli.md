@@ -16,7 +16,7 @@ Global flags can appear before or after the command name.
 | `--json` | Print the result as JSON on stdout. Errors are written to stderr as `{"error":{"code","message"}}`. |
 | `--large-file` | Raise the limits: 100,000 nodes instead of 5,000, and 256 MB per project instead of 32 MB. |
 | `-h`, `--help`, `help [command]` | Show general help, or help for `build`, `render`, `inspect-at`, `diff`, `parity`, `icons`, `docs`, or `vcs`. |
-| `-V`, `--version` | Print the version, such as `akort-design 1.4.0`. |
+| `-V`, `--version` | Print the version, such as `akort-design 1.5.0`. |
 
 - Long flags accept `--flag value` or `--flag=value`. Short flags accept only `-o value`.
 - Without `--root`, relative paths use the current directory as the root. An absolute path uses the nearest parent directory that contains an `akdesign.toml`, or the file's own directory if there is none.
@@ -60,9 +60,11 @@ akort-design check card.akd
 | `--lossless` | Allow things that imports may contain but strict authoring forbids, such as missing ids. |
 | `--font-dir DIR` | See [Fonts and emoji](#fonts-and-emoji). |
 
+- After the totals, `check` lists validation warnings and the findings about correctness, then counts the [style hints](#lint) per rule with a few examples. Three or more overlapping pairs under one parent take one line. `lint --all` lists everything.
 - Warnings alone exit with 0. Errors, including lint errors such as `wcag-contrast`, exit with 1 or 3.
 - Unknown icon names and malformed path data are errors. With `--lossless`, they are only warnings on nodes with a `.fig` id such as `1:2`.
 - Overrides, `bind` fields, and tokens that have no effect are also errors. In content imported from a `.fig`, you get one warning per kind instead.
+- Glass on `text`, `text-path`, `icon`, or `line` is kept but not drawn, and gives the warning `glass-not-drawn`. `glass-not-checked` means that a layer could not be expanded to look for it.
 - `check` doesn't detect missing fonts; `render` does.
 - `--json`: `{passed, file, validation_issues[], lint: {issues[], overlaps, error_count, warning_count, info_count}}`. If the check fails, stdout is empty and the error is written to stderr.
 
@@ -159,11 +161,14 @@ akort-design fmt card.akd
 | `--assign-ids` | Add missing ids. |
 
 - `fmt` puts each node header on one line, so headers you wrapped by hand are joined again.
+- Comments stay at the statement they were written at: above it, at the end of its line, or at the end of its block. If `fmt` sorts statements, the comments move with them. A comment inside a header, or at a body line that `fmt` joins into the header, goes above the node.
+- Comments above the first statement stay at the top of the file if an empty line follows them.
+- If `fmt` can't keep a comment or the design as it is, it reports the file and line and writes nothing.
 - `--json`: `{formatted_files[], commit}`, or `{checked, passed, unformatted[]}` with `--check`.
 
 ### lint
 
-List every lint finding.
+List the lint findings: first those about correctness, then a summary of the style hints.
 
 ```bash
 akort-design lint card.akd --preset recommended
@@ -172,11 +177,18 @@ akort-design lint card.akd --preset recommended
 | Flag | Meaning |
 | --- | --- |
 | `--preset` | `all` (default); `recommended`: everything except `no-hidden-layers`; `strict`: treats warnings as errors; `accessibility` or `a11y`: only contrast, text size, touch target, and zero size |
+| `--all` | List every overlapping pair and style hint instead of a summary. |
 | `--fix` | Apply safe fixes to the source files. Can't be combined with matrix flags. |
 | `--font-dir DIR` | See [Fonts and emoji](#fonts-and-emoji). |
 | Theme, viewport, matrix flags | See [Theme and viewport flags](#theme-and-viewport-flags). |
 
-- `--fix` covers `pixel-perfect`, `consistent-spacing`, `consistent-radius`, `consistent-typography`, `no-hardcoded-colors`, and `no-detached-opacity`. Fix other findings by hand.
+- Style hints come from `pixel-perfect`, `consistent-spacing`, `consistent-radius`, and `consistent-typography`. They are warnings like any other: they count in the totals, and `--preset strict` turns them into errors, which are always listed in full. `--json` always contains every finding.
+- Style hints are about values you wrote. Hugged, filled, and scaled sizes, positions set by auto-layout, pills and circles, and an inner radius equal to the outer radius minus the inset aren't reported.
+- A value is reported once, on the node that states it. If components repeat it, the message ends with the number of occurrences. Overlapping siblings are reported once per pair of nodes in the same way; `overlaps` in `--json` has each occurrence.
+- If one parent has three or more overlapping pairs, the text output shows one line for them, with two examples. A note says when the overlap check reached its limit; the overlap counts are then minimums.
+- `repeated-siblings` warns about 6 or more identical siblings under one parent that aren't instances. `repeated-paint` warns about the same inline gradient or paint stack on 4 or more nodes. Each group gives one warning. These aren't style hints, so they are always listed in full, and `--fix` doesn't change them. For what to do instead, run `akort-design docs --search reuse`.
+- To turn rules off or move these limits, use `[lint]` in `akdesign.toml`: `disabled = ["repeated-paint"]`, `min_repeated_siblings`, and `min_repeated_paints`. See the [manifest section](language.md#akdesigntoml-manifest).
+- `--fix` covers `pixel-perfect`, `consistent-spacing`, `consistent-radius`, `consistent-typography`, `no-hardcoded-colors`, and `no-detached-opacity`. Fix other findings, and values set in an instance override, by hand.
 - Exits with 1 if there are any errors.
 - `--json`: `{issues[{rule, severity, node_id, file, line, message, fix_hint}], overlaps, error_count, warning_count, info_count}`; with `--fix` `{file, ops_count, plan, commit}`.
 

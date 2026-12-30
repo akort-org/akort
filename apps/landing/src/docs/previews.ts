@@ -26,7 +26,7 @@ export interface DocPreview {
   readonly images: readonly DocPreviewImage[];
 }
 
-export const PREVIEW_VERSION = "1.4.0";
+export const PREVIEW_VERSION = "1.5.0";
 export const PREVIEW_SCALE = 2;
 export const PREVIEW_URL = "/design/docs/";
 

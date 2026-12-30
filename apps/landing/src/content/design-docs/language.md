@@ -1,6 +1,6 @@
 # The .akd language
 
-This reference covers version 1.4.0. An `.akd` file is a static description of a design, with no expressions or loops. All keywords are lowercase: there is no `Canvas`, `Rect`, or `BooleanOp`.
+This reference covers version 1.5.0. An `.akd` file is a static description of a design, with no expressions or loops. All keywords are lowercase: there is no `Canvas`, `Rect`, or `BooleanOp`.
 
 In the tables, a name in parentheses, such as `row` (`horizontal`), is an alias you can use instead. Names labeled CSS or Figma are for comparison only and are errors in a file.
 
@@ -52,7 +52,9 @@ design "Hello" version=1 {
 - If you repeat an attribute, the last value wins. The exception is `fill=`: each one adds a paint.
 
 ### Ids
-Every page and node needs an `id`, such as `id="header.title"`, that is unique in the project. Ids use dot-kebab-case: `^[a-z][a-z0-9-]*(\.[a-z][a-z0-9-]*)*$`. Ids like `12:34` come from a `.fig` and require `check --lossless`. Run `fmt --assign-ids` to add missing ids.
+Every page and node needs an `id`, such as `id="header.title"`, that is unique in its `.akd` file; other files of the project may use the same id. Ids use dot-kebab-case: `^[a-z][a-z0-9-]*(\.[a-z0-9][a-z0-9-]*)*$`. The first segment starts with a letter; later ones may start with a digit, as in `stat.1`. Ids like `12:34` come from a `.fig` and require `check --lossless`. `render` and `build` accept ids that `check` rejects, but warn with `IdInvalid` or `IdMissing`. Run `fmt --assign-ids` to add missing ids.
+
+Inside a file, an id means the layer of that file. Reach a component of another file through its import, as in `component="card.header"`. Where a command, `link-to`, or a pattern needs a layer whose id several files use, write the file in front: `--node "screens/home.akd#header"`. A bare id that fits several files is an error that lists the choices. Ids like `12:34` must stay unique in the whole project.
 
 ## Projects and imports
 ### File extensions: .akd and .akdesign
@@ -90,6 +92,9 @@ pages = ["pages/home.akd"]
 [rules]
 spacing_grid = 4
 
+[lint]
+disabled = ["no-hidden-layers"]
+
 [viewports.phone]
 width = 390
 height = 844
@@ -105,13 +110,17 @@ height = 844
 | `rules.spacing_grid` | grid step for the lint rule `consistent-spacing`, above 0 | lint default |
 | `rules.min_duplicate_nodes` | size of the smallest subtree that lint reports as a duplicate | 4 |
 | `rules.allow_orphan_assets` | report unused files in `assets/` as warnings instead of errors | false |
+| `lint.disabled` | ids of lint rules to switch off, for `check` and `lint`; an unknown id is an error | none |
+| `lint.min_repeated_siblings` | number of identical siblings from which `repeated-siblings` reports them, at least 2 | 6 |
+| `lint.min_repeated_paints` | number of nodes with the same inline paint from which `repeated-paint` reports them, at least 2 | 4 |
 | `[viewports.NAME]` | viewports for `--all-viewports`; `width` and `height` are required, `scale` and `name` are optional | `scale` 1 |
 | `[limits]` | see [Limits](#limits) | |
 | `[parity]` | `targets` for the `parity` command | |
 | `page_root_order`, `child_order` | layer order, written by import | |
-| `default_mode`, `rules.strict_ids`, `rules.forbid_placeholder_names`, `rules.max_matrix` | accepted, but have no effect on `check` or `render`; `max_matrix = 0` is an error | |
+| `rules.strict_ids` | with `false`, `render` and `build` don't warn about ids like `12:34`; no effect on `check` | true |
+| `default_mode`, `rules.forbid_placeholder_names`, `rules.max_matrix` | accepted, but have no effect on `check` or `render`; `max_matrix = 0` is an error | |
 
-Unknown keys are silently ignored, except in `[limits]`, where they are errors.
+Unknown keys are errors in `[limits]` and `[lint]`. Elsewhere they are silently ignored.
 
 ## Pages and nodes
 ```akd-fragment
@@ -121,7 +130,7 @@ keyword "Name" id="kebab.id" key=value ... { children and directives }
 The name and the body are both optional. Later siblings are drawn on top of earlier ones.
 
 ### Page
-`page "Name" id="page.home" bg=#f5f5f5 { ... }`. A page takes `id` and `bg` (aliases `background`, `fill`), which must be a literal color, and contains only nodes. If you don't declare a `page`, top-level nodes go on an implicit "Page 1".
+`page "Name" id="page.home" bg=#f5f5f5 { ... }`. A page takes `id` and `bg` (aliases `background`, `fill`), which is a color or a color token such as `$bg.page`, and contains only nodes. `bg-token="..."` names a token that `$` can't spell. If you don't declare a `page`, top-level nodes go on an implicit "Page 1".
 
 ### Node keywords
 | Keyword | Description | The string after it is |
@@ -277,22 +286,29 @@ You can use the same paints after `fill` and `stroke`, and in styles.
 
 | Attribute of every paint | Value | Default |
 |---|---|---|
-| `opacity` | 0 to 1; **ignored on a `$token` color**, which uses its own alpha (with a warning) | 1 |
+| `opacity` | 0 to 1; **ignored on a plain `$token` color**, which uses its own alpha (with a warning), but multiplied with the alpha of `$token/20%` | 1 |
 | `visible` | bool | true |
 | `blend` | blend mode, see [below](#blend-modes-and-masks) | `normal` |
 
 ### Gradients
 ```akd-fragment
 fill linear(#3b82f6 0, #a855f7 0.5, #ec4899 1)
-fill linear(#ffffff 0, #000000 1) transform=[0, 1, 0, -1, 0, 1]
+fill linear(#ffffff 0, #000000 1) angle=180deg
+fill angular(#3b82f6 0, #ec4899 1) angle=0deg
+stroke linear(#3b82f6 0, #ec4899 1) angle=45deg weight=2
+fill linear(#ffffff 0, #000000 1) transform=[2, 0, -0.5, 0, 1, 0]
 fill radial(#fde68a 0, #fde68a00 1) opacity=0.8
 ```
 
 - A stop is a color followed by a position from 0 to 1, not a percentage. Token stops: `$brand 0`, `$brand #3b82f6 0`, or `#3b82f6 token="brand" 0`.
-- `linear` (CSS `linear-gradient`) runs left to right. Add `transform=[0, 1, 0, -1, 0, 1]` to run top to bottom. There is no angle attribute.
+- `linear` (CSS `linear-gradient`) runs left to right. Add `angle=180deg` to run top to bottom.
+- `angle` turns `linear`, `angular` and `diamond` gradients, in fills and strokes. It takes degrees clockwise, as in CSS: `0deg` runs up, `90deg` right (the default), `180deg` down, `270deg` left. The unit `deg` is optional, so `angle=180` means the same; there are no other units.
+- Angles are measured in the unit box, which is then stretched to the size of the layer. So on a box that is not square, a diagonal `linear` goes corner to corner: `angle=135deg` equals CSS `to bottom right`, not CSS `135deg`.
+- On `angular`, `angle` is where stop 0 starts, like `from` in CSS `conic-gradient(from 0deg, ...)`. On `diamond` it turns the shape about its center.
+- `angle` on `radial` is an error, because turning it changes nothing. `angle` together with `transform` on one paint is an error too; keep one of them.
 - `radial` starts at the center and ends at the middle of each side. `diamond` covers the same distance.
-- `angular` (CSS `conic-gradient`) starts at 3 o'clock and runs clockwise.
-- `transform=[a, b, c, d, e, f]` maps the box, from 0 to 1 on both axes, to gradient space. For `linear`, position = `a*x + b*y + c`.
+- `angular` (CSS `conic-gradient`) starts at 3 o'clock and runs clockwise; `angle=0deg` starts it at 12 o'clock, as in CSS.
+- `transform=[a, b, c, d, e, f]` maps the box, from 0 to 1 on both axes, to gradient space. For `linear`, position = `a*x + b*y + c`. Use it for what an angle cannot say, such as a scale or an offset. `fmt` writes `angle=` instead wherever an angle gives exactly the same matrix, so `transform=[0, 1, 0, -1, 0, 1]` on a `linear` becomes `angle=180deg`.
 - `interpolation`: `default`, `oklab`, `oklch`, `hsl`, `srgb-linear`; `hue`: `shorter`, `longer`, `increasing`, `decreasing`. Both are preserved in the `.fig` but not rendered; `check` and `render` warn with `GradientInterpolationNotDrawn`.
 
 ### Image fills
@@ -392,7 +408,7 @@ Effects are directives in a node's body or in an `effect` style; there is no sho
 | texture | `texture` |
 | glass, liquid glass | `glass` |
 
-Every effect also accepts `visible` (bool, default true) and `blend` (a blend mode, default `normal`). Effect colors must be literals; `$token` isn't accepted.
+Every effect also accepts `visible` (bool, default true) and `blend` (a blend mode, default `normal`). `shadow` and `inner-shadow` take a color token, with or without an [alpha](#fade-a-color-with-tokenalpha); the colors of `noise` and `glass` must be literals.
 
 ### Drop shadow and inner shadow
 `shadow x=0 y=4 blur=12 spread=0 color=#00000026`
@@ -402,7 +418,8 @@ Every effect also accepts `visible` (bool, default true) and `blend` (a blend mo
 | `x`, `y` | offset in px | 0 |
 | `blur` (alias `radius`) | px, up to 16384 | 0 |
 | `spread` | px | 0 |
-| `color` | color with alpha | opaque black |
+| `color` | color with alpha, `$token`, or `$token/<alpha>` | opaque black |
+| `color-token` | `$token` or `"token"`, for names that `$` can't spell; wins over a literal `color` | |
 | `behind` | bool, for `shadow`: show the shadow through a transparent node | false |
 
 `inner-shadow` accepts the same attributes, but `behind` has no effect on it.
@@ -460,7 +477,11 @@ At most 16 textures are drawn per node.
 | `frost` | background blur, in px | 0 |
 | `bevel`, `reflection` | extra rim and reflection; approximated, with a warning | 0 |
 
-Glass refracts whatever is behind the node, so give the node a transparent fill and place something under it. SVG export doesn't support glass, noise, texture, or background blur, and warns when it leaves them out.
+Glass refracts whatever is behind the node, so give the node a transparent fill and place something under it.
+
+Glass isn't drawn on `text`, `text-path`, `icon`, or `line`. It is preserved in the `.fig`, and `check` warns with `glass-not-drawn` and `render` with `GlassNotDrawn`. Put the glass on a frame or shape behind the layer instead.
+
+SVG export doesn't support glass, noise, texture, or background blur, and warns when it leaves them out.
 
 ### Raw effects: effect-exotic
 `effect-exotic "KIND" kiwi("<base64>")`, or `{ ... }` or `null` as payload. Import writes this for effects that have no keyword of their own. Don't write it by hand.
@@ -653,9 +674,41 @@ Scopes control where Figma offers the variable: `all`, `text-content`, `corner-r
 ### Use a token with $ref
 Write `fill=$surface`, `$Theme.surface` to name the collection, or `$t.surface` with an import alias (see `akort-design docs header`). These attributes accept a `$token`:
 
-`fill`, `stroke`, `color`, `color-token`, `opacity`, `radius`, `stroke-width`, `w`, `h`, `size`, `min-w`, `max-w`, `min-h`, `max-h`, `gap`, `row-gap`, `p`, `px`, `py`, `pt`, `pr`, `pb`, `pl`, plus paints and gradient stops in a body.
+`fill`, `stroke`, `color`, `color-token`, `opacity`, `radius`, `stroke-width`, `w`, `h`, `size`, `min-w`, `max-w`, `min-h`, `max-h`, `gap`, `row-gap`, `p`, `px`, `py`, `pt`, `pr`, `pb`, `pl`, plus `bg` on a page, and paints, gradient stops, and the `color` of a `shadow` or `inner-shadow` in a body.
 
-All other attributes take literal values, including `x`, `y`, `weight`, `line-height`, `padding`, `rotation`, effect colors, and page backgrounds. An unknown token is an error, and so is a non-color token where a color is needed (`must resolve to Color`). Elsewhere, such as in `w` or `gap`, a token whose type is wrong in any mode has no effect: `check` fails with `token-type-mismatch`, and `render` warns with `TokenTypeMismatch`.
+All other attributes take literal values, including `x`, `y`, `weight`, `line-height`, `padding`, `rotation`, and the colors of `noise` and `glass`. An unknown token is an error, and so is a non-color token where a color is needed (`must resolve to Color`). Elsewhere, such as in `w` or `gap`, a token whose type is wrong in any mode has no effect: `check` fails with `token-type-mismatch`, and `render` warns with `TokenTypeMismatch`.
+
+### Fade a color with $token/<alpha>
+```akd
+design "Faded" version=1 {
+  tokens "Theme" modes=[light, dark] {
+    color bg    = #ffffff dark=#111318
+    color ink   = #17251d dark=#000000
+    color brand = #166534 dark=#4ade80
+    color line  = $brand/12.5%
+  }
+  page "Home" id="home" bg=$bg {
+    artboard "Hero" id="hero" w=320 h=160 fill=$bg {
+      rect "Glow" id="hero.glow" x=24 y=24 w=272 h=112 radius=16 {
+        fill linear($brand 0, $brand/0 1)
+        stroke $line weight=1
+        shadow y=8 blur=24 color=$ink/20%
+      }
+    }
+  }
+}
+```
+
+Write the alpha right after the name, without spaces: a percentage such as `$ink/20%` or `$ink/12.5%`, or a number from 0 to 1 such as `$ink/0.2`. `/1` means 100%, not 1%. `fmt` always writes a percentage. A value out of range, such as `$ink/20` or `$ink/120%`, is an error.
+
+- The alpha multiplies the token's own alpha: if `ink` is `#00000080`, `$ink/50%` has an alpha of about 25%. The color still follows the mode, the theme, and `--mode`.
+- It works wherever a color token does: `fill`, `stroke`, text, `span`, and icon colors, gradient stops, `shadow` and `inner-shadow`, instance overrides, page backgrounds, and the value of another color token. Everywhere else, such as in `p` or `opacity`, it is an error. Literal colors take no `/<alpha>`; write `#17251d33` instead.
+- `opacity` on the same paint multiplies as well: `fill $ink/20% opacity=0.5` is `$ink/10%`. The same goes for a paint colored by `bind fill = $ink/20%`.
+- A token name can't end in a percentage in braces, such as `"x{20%}"`, because the quoted form of a faded token ends that way. Other braces are fine.
+
+Figma can't fade a variable, so the `.fig` holds a generated variable for each token and alpha, with a value for every mode: `$brand/20%` becomes `brand-alpha-20`, and `$brand/12.5%` becomes `brand-alpha-12_5`. Import turns it back into the token with its alpha, unless someone changed the variable in Figma. In a node, it is written in the quoted form, `token="Theme/brand{20%}"`, which means the same as `$brand/20%`.
+
+A page background that uses a token is a plain color in the `.fig`. It no longer follows the variable there, and `build` warns with `PageBackgroundTokenNotExported`. `sync-back` keeps the token as long as the page still has that color. If the color was changed in Figma, the new color replaces the token, with the warning `PageBackgroundTokenReplaced`.
 
 ### Bind other fields
 To bind a field that has no attribute, write `bind <field> $token` in the body. Put the field in quotes if it contains brackets:
@@ -721,6 +774,7 @@ design "Buttons" version=1 {
 - Component names use PascalCase (`^[A-Z][A-Za-z0-9]*$`), except for [variants](#variants-and-component-sets).
 - `instance "button"` refers to the component by id or name. `instance "Save button" component="button"` also names the layer. For an imported component, use `component="alias.button"`.
 - An instance inherits its component's size and appearance. `w`, `h`, `fill`, and other attributes in the instance's header override them.
+- `opacity` and `radius` in the header replace the component's values; they are not multiplied or combined. This includes the defaults: `opacity=1` makes an instance of a half-transparent component opaque, and `radius=0` makes its corners sharp. Leave the attribute out to inherit.
 - A top-level `internal-components { component ... }` block holds components that don't appear on any page. Each file can have one, containing only `component` and `component-set`.
 - A component can't contain itself.
 
@@ -748,7 +802,7 @@ The target is a layer id (`"button.label"`), the component's own id for its root
 |---|---|
 | `text="..."` | replace the text |
 | `visible=false` | hide or show the layer |
-| `fill=#fff`, `fill=$token`, `fill=none` | replace all fills |
+| `fill=#fff`, `fill=$token`, `fill=none`, `color=$token` | replace all fills; `color=` means `fill=` |
 | `{ fill ... fill ... }` | replace all fills, using any paint |
 | `stroke=#fff` | replace the stroke paint |
 | `stroke-paints { paint ... }` (or `fill ...`), `stroke-paints=[]` | replace the stroke with any paint, or remove it |

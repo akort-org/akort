@@ -129,5 +129,5 @@ export const DESIGN_INSTALL = {
     { indent: 0, parts: ['std::fs::write("app.png", ', "&picture.output.png_bytes)?;"] },
   ] as readonly CodeLine[],
   limits:
-    "Figma's noise and texture grain depends on the graphics card, so 1.4.0 matches one card's grain. Strong glass reflections and progressive blurs above 256 px are approximate, and files over 100,000 nodes aren't supported yet. It always tells you when it meets one.",
+    "Figma's noise and texture grain depends on the graphics card, so 1.5.0 matches one card's grain. Strong glass reflections and progressive blurs above 256 px are approximate, and files over 100,000 nodes aren't supported yet. It always tells you when it meets one.",
 } as const;
