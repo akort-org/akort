@@ -31,7 +31,7 @@ pub mod lane_process {
     pub use akort_daemon_lanes::mesh::lane_process::set_test_shim;
     pub use akort_daemon_lanes::mesh::lane_process::{
         CgroupRoot, GatePermit, LaneLauncher, Launched, MESH_LANES_DISABLED, PidHandle, ProcLedger,
-        RunCgroup, RunLimits, RunsRoot, ShimSpawn, contained, shim_main, start_identity,
+        RunCgroup, RunLimits, ShimSpawn, contained, shim_main, start_identity,
     };
 }
 
@@ -91,18 +91,16 @@ pub mod dialer {
 
 pub mod dispatch {
     pub use akort_daemon_mesh::dispatch::{
-        Begin, Begun, BundleChunkStream, CUTOVER_LIST_CAP, CancelOrigin, CancelPlan,
-        CutoverRefusal, DEFAULT_LEASE, DispatchHost, DispatchRow, Dispatcher, DispatcherConfig,
-        LaneLayout, MAX_ACTIVE_DISPATCHES, META_CUTOVER, META_CUTOVER_PENDING_BOOT,
-        META_LAST_BOOT_ID, META_STATE_ROOT, META_WORK_ROOT, MeshBootError, MeshLanes,
-        MeshLanesConfig, MeshOriginLink, OriginLink, PEER_RPC_DEADLINE, PeerVerdict, Recorded,
-        RenewOutcome, ReturnClaim, ReturnKind, ReturnRefusal, S8EditFence, UPLOAD_DEADLINE,
-        abort_start, accept_no_change, accept_return, ack_start, apply_peer_payload,
-        begin_dispatch, boot_mesh_lanes, boot_reconcile, can_transition, cancel_dispatch,
-        cancel_in_tx, check_return, claim_return, classify, commit_start, fail_publish,
-        force_fence_dispatch, force_fence_in_tx, install, load_dispatch, mesh_cutover,
-        origin_ready, persist_renewal, pinned_ed25519, receive_into_attempt, receive_return,
-        record_roots, record_runs_root, refusal_answer, reject_return, resolve_dispatch_worktree,
+        Begin, Begun, BundleChunkStream, CancelOrigin, CancelPlan, DEFAULT_LEASE, DispatchHost,
+        DispatchRow, Dispatcher, DispatcherConfig, LaneLayout, MAX_ACTIVE_DISPATCHES,
+        META_STATE_ROOT, META_WORK_ROOT, MeshBootError, MeshLanes, MeshLanesConfig, MeshOriginLink,
+        OriginLink, PEER_RPC_DEADLINE, PeerVerdict, Recorded, RenewOutcome, ReturnClaim,
+        ReturnKind, ReturnRefusal, S8EditFence, UPLOAD_DEADLINE, abort_start, accept_no_change,
+        accept_return, ack_start, apply_peer_payload, begin_dispatch, boot_mesh_lanes,
+        boot_reconcile, can_transition, cancel_dispatch, cancel_in_tx, check_return, claim_return,
+        classify, commit_start, fail_publish, force_fence_dispatch, force_fence_in_tx, install,
+        load_dispatch, origin_ready, persist_renewal, pinned_ed25519, receive_into_attempt,
+        receive_return, record_roots, refusal_answer, reject_return, resolve_dispatch_worktree,
         return_id, return_lane_bundle_rpc, route_dispatch_branch, sweep,
     };
 }

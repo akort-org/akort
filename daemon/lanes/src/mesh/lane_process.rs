@@ -921,69 +921,6 @@ impl LaneLauncher {
         })
         .await
     }
-
-    /// G4: removes each `run-*` under `runs_root` proven empty and returns the populated ones; `Err` is uninspectable.
-    #[cfg(target_os = "linux")]
-    pub fn populated_runs_at(runs_root: &Path) -> std::io::Result<RunsRoot> {
-        let entries = match std::fs::read_dir(runs_root) {
-            Ok(entries) => entries,
-            Err(error)
-                if error.kind() == std::io::ErrorKind::NotFound
-                    && Path::new(CGROUP_FS).join("cgroup.controllers").is_file() =>
-            {
-                return Ok(RunsRoot::Retired);
-            }
-            Err(error) => return Err(error),
-        };
-        let mut populated = Vec::new();
-        for entry in entries {
-            let entry = entry?;
-            let is_run = entry
-                .file_name()
-                .to_str()
-                .is_some_and(|name| name.starts_with("run-"));
-            if !is_run || !entry.file_type()?.is_dir() {
-                continue;
-            }
-            let cgroup = RunCgroup { path: entry.path() };
-            let live = cgroup.populated().map_err(std::io::Error::other)?;
-            if live {
-                populated.push(cgroup.path);
-            } else {
-                // The kernel refuses rmdir of a populated cgroup, so a run that joined since the read stays.
-                match std::fs::remove_dir(&cgroup.path) {
-                    Err(error)
-                        if error.raw_os_error() == Some(rustix::io::Errno::BUSY.raw_os_error()) =>
-                    {
-                        populated.push(cgroup.path);
-                    }
-                    Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-                        return Err(error);
-                    }
-                    _ => {}
-                }
-            }
-        }
-        Ok(RunsRoot::Inspected { populated })
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    pub fn populated_runs_at(runs_root: &Path) -> std::io::Result<RunsRoot> {
-        let _ = runs_root;
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "cgroup runs inspection requires Linux",
-        ))
-    }
-}
-
-/// What [`LaneLauncher::populated_runs_at`] found at a runs root.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum RunsRoot {
-    /// Gone while cgroup v2 is mounted: no process can still be in it.
-    Retired,
-    /// Every unpopulated `run-*` was removed; these still hold processes.
-    Inspected { populated: Vec<PathBuf> },
 }
 
 /// Kills each run cgroup `select` picks by path and name, proves it empty, then removes it.
@@ -2018,49 +1955,6 @@ mod tests {
         foreign.exited().await.expect("exited");
         foreign.remove().expect("rmdir");
         std::fs::remove_dir(&unprefixed).expect("rmdir");
-    }
-
-    #[tokio::test]
-    #[ignore = "needs exclusive delegated cgroup; run via the systemd-run runner in tests/bundle_security_containment.rs"]
-    async fn populated_runs_at_removes_empty_runs_and_reports_live_ones() {
-        let runs = &CgroupRoot::ensure().expect("delegated cgroup v2").runs;
-        let recorded = runs.join(format!("run-{}", run_id()));
-        std::fs::create_dir(&recorded).expect("a stand-in runs root");
-        let (live, empty, other) = (
-            recorded.join("run-live"),
-            recorded.join("run-empty"),
-            recorded.join("other"),
-        );
-        let mut child = occupied(&live);
-        std::fs::create_dir(&empty).expect("empty");
-        std::fs::create_dir(&other).expect("other");
-
-        assert_eq!(
-            LaneLauncher::populated_runs_at(&recorded).expect("inspect"),
-            RunsRoot::Inspected {
-                populated: vec![live.clone()]
-            }
-        );
-        assert!(!empty.exists(), "an empty run is removed");
-        assert!(live.exists() && other.exists());
-        assert_eq!(
-            LaneLauncher::populated_runs_at(&recorded.join("absent")).expect("absent"),
-            RunsRoot::Retired
-        );
-
-        child.kill().expect("kill");
-        child.wait().expect("wait");
-        RunCgroup { path: live.clone() }
-            .exited()
-            .await
-            .expect("exited");
-        assert_eq!(
-            LaneLauncher::populated_runs_at(&recorded).expect("inspect"),
-            RunsRoot::Inspected { populated: vec![] }
-        );
-        assert!(!live.exists());
-        std::fs::remove_dir(&other).expect("rmdir");
-        std::fs::remove_dir(&recorded).expect("rmdir");
     }
 
     #[tokio::test]
