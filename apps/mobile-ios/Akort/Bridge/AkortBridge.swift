@@ -2263,6 +2263,16 @@ public protocol AkortMobileClient: Sendable {
     func discardRetiredIntents(envId: String, clientRequestIds: [String]) async -> UInt64
 }
 
+private final class ShadowSession: @unchecked Sendable {
+    private let lock = NSLock()
+    private var current = "env-studio"
+
+    var environmentId: String {
+        get { lock.withLock { current } }
+        set { lock.withLock { current = newValue } }
+    }
+}
+
 public actor ShadowAkortMobileClient: AkortMobileClient {
     public let mode: BackendMode
 
@@ -2371,6 +2381,7 @@ public actor ShadowAkortMobileClient: AkortMobileClient {
     private var answeredRequestIds: Set<String> = []
     private var isOffline = false
     private var currentEnvironmentId = "env-studio"
+    private nonisolated let shadowSession = ShadowSession()
     private var artifactFixtures: [String: ArtifactBytesResult] = [
         "art-atlas-log-92": ArtifactBytesResult(
             artifactId: "art-atlas-log-92",
@@ -2909,7 +2920,7 @@ public actor ShadowAkortMobileClient: AkortMobileClient {
 
     nonisolated public func setChangeHandler(_ handler: (@Sendable () -> Void)?) {}
 
-    nonisolated public var sessionEnvironmentId: String { "env-studio" }
+    nonisolated public var sessionEnvironmentId: String { shadowSession.environmentId }
 
     nonisolated public func newRequestId() -> String { UUID().uuidString.lowercased() }
 
@@ -2918,6 +2929,7 @@ public actor ShadowAkortMobileClient: AkortMobileClient {
     public func connectHost(envId: String) async -> Bool {
         guard pairedHosts.contains(where: { $0.envId == envId }) else { return false }
         currentEnvironmentId = envId
+        shadowSession.environmentId = envId
         return true
     }
 
@@ -2982,7 +2994,7 @@ public actor ShadowAkortMobileClient: AkortMobileClient {
         guard await isKnownThread(threadId) else {
             throw AkortBridgeError.bridgeFailure(message: String(localized: "error.queue_mission_unknown"))
         }
-        outbox.append(PendingOutboxItem(clientRequestId: clientRequestId, threadId: threadId, body: text, createdAtLabel: "Pending on this device"))
+        outbox.append(PendingOutboxItem(clientRequestId: clientRequestId, threadId: threadId, body: text, createdAtLabel: "Pending on this device", environmentId: environmentId))
     }
 
     public func deliverDraft(environmentId: String, clientRequestId: String) async throws -> ReceiptRecord {
@@ -4469,33 +4481,6 @@ private final class WeakStoreRef: @unchecked Sendable {
     }
 }
 
-/// Names one state of one draft; it is made with the text on screen and is spent by the first tap that uses it.
-public struct DraftToken: Equatable, Sendable {
-    public let environmentId: String
-    public let threadId: String
-    public let revision: UInt64
-}
-
-/// What a composer shows, and the token it hands back with that text.
-public struct ComposerDraft: Equatable, Sendable {
-    public let token: DraftToken
-    public let text: String
-}
-
-private struct HostDrafts {
-    var texts: [String: String] = [:]
-    var revisions: [String: UInt64] = [:]
-}
-
-/// One message from the tap until it settles, with the host and the request id it had at the tap.
-public struct DraftClaim: Equatable, Sendable {
-    public let requestId: String
-    public let environmentId: String
-    public let threadId: String
-    public let text: String
-    let wasInComposer: Bool
-}
-
 @MainActor
 @Observable
 public final class AkortMobileStore {
@@ -4523,13 +4508,9 @@ public final class AkortMobileStore {
     public var isRecoveryBannerDismissed: Bool = false
     public var isResumingRecovery: Bool = false
 
-    // Preserved drafts and offline queue scoped by thread ID
-    public private(set) var draftsByThread: [String: String] = [:]
-    private var draftRevisions: [String: UInt64] = [:]
-    /// The host the composer and its drafts belong to; it changes with the screen, not with the session.
-    private var draftsEnvironmentId: String
-    @ObservationIgnored private var lastDraftRevision: UInt64 = 0
-    @ObservationIgnored private var draftsOfOtherHosts: [String: HostDrafts] = [:]
+    public private(set) var drafts = Drafts()
+    /// The host on screen; it changes with the screen, not with the session.
+    public private(set) var composerEnvironmentId: String
     /// Ends when every draft tapped so far is stored or has failed to be.
     @ObservationIgnored private var lastHandoff: Task<Void, Never>?
     public var pendingOutbox: [PendingOutboxItem] = []
@@ -4576,9 +4557,10 @@ public final class AkortMobileStore {
 
     public init(client: any AkortMobileClient = ShadowAkortMobileClient(), initialPairedEnvId: String? = nil) {
         self.client = client
-        self.draftsEnvironmentId = client.sessionEnvironmentId
+        self.composerEnvironmentId = client.sessionEnvironmentId
         self.initialPairedEnvId = initialPairedEnvId
         self.backendMode = client.mode
+        self.drafts.adoptFirstHost(client.sessionEnvironmentId)
         self.isUsingShadowBackend = client is ShadowAkortMobileClient
         self.hasActiveSession = client.hasActiveSession
         self.selectedMissionId = self.isUsingShadowBackend ? "mission-atlas" : nil
@@ -4678,8 +4660,9 @@ public final class AkortMobileStore {
             }
         }
         await client.refreshSnapshot()
-        if draftsEnvironmentId.isEmpty {
-            draftsEnvironmentId = client.sessionEnvironmentId
+        if composerEnvironmentId.isEmpty {
+            composerEnvironmentId = client.sessionEnvironmentId
+            drafts.adoptFirstHost(composerEnvironmentId)
         }
         async let m = client.fetchMissions()
         async let n = client.fetchNeedsYou()
@@ -4809,15 +4792,14 @@ public final class AkortMobileStore {
     }
 
     private func adoptHostSwitch(to envId: String) {
-        if envId != draftsEnvironmentId {
-            // Drafts written before any host was known go to the first host that is shown.
-            if !draftsEnvironmentId.isEmpty {
-                draftsOfOtherHosts[draftsEnvironmentId] = HostDrafts(texts: draftsByThread, revisions: draftRevisions)
-                let drafts = draftsOfOtherHosts.removeValue(forKey: envId) ?? HostDrafts()
-                draftsByThread = drafts.texts
-                draftRevisions = drafts.revisions
-            }
-            draftsEnvironmentId = envId
+        if envId != composerEnvironmentId {
+            // Nothing listed by the previous host stays beside the drafts of this one.
+            missions = []
+            needsYouItems = []
+            designGates = []
+            accountSources = []
+            composerEnvironmentId = envId
+            drafts.adoptFirstHost(envId)
         }
         backendMode = client.mode
         messagesByThread = [:]
@@ -4977,79 +4959,74 @@ public final class AkortMobileStore {
         isRecoveryBannerDismissed = true
     }
 
-    public func composerDraft(threadId: String) -> ComposerDraft {
-        ComposerDraft(
-            token: DraftToken(
-                environmentId: draftsEnvironmentId,
-                threadId: threadId,
-                revision: draftRevisions[threadId] ?? 0
-            ),
-            text: draftsByThread[threadId] ?? ""
-        )
+    /// The draft of the host on screen for a thread id or one of `DraftKeys`.
+    public func composerDraft(_ key: String) -> ComposerDraft {
+        drafts[DraftSlot(environmentId: composerEnvironmentId, key: key)]
     }
 
-    /// Keeps what the user typed with the host of the composer it was typed in, even when another one is on screen by now.
+    /// The edited text of a queued message; it belongs to the host the message waits for.
+    public func outboxEdit(_ item: PendingOutboxItem) -> ComposerDraft {
+        drafts[DraftSlot(environmentId: item.environmentId, key: DraftKeys.outboxEdit(item.clientRequestId))]
+    }
+
+    /// Keeps what the user typed in the slot of the field it was typed in, even when another host is on screen by now.
     public func updateDraft(_ token: DraftToken, text: String) {
-        changeDraft(environmentId: token.environmentId, threadId: token.threadId) { _ in text }
+        drafts.write(token.slot, text)
     }
 
-    /// Empties the draft the token was made for; one that was edited or taken since stays.
-    public func discardDraft(_ token: DraftToken) {
-        guard isCurrent(token) else { return }
-        updateDraft(token, text: "")
+    /// Fills the field of an editor that opens; an unsent text of the user stays.
+    public func prefillDraft(_ draft: ComposerDraft, with text: String) {
+        guard drafts[draft.token.slot].isBlank else { return }
+        updateDraft(draft.token, text: text)
     }
 
-    private func isCurrent(_ token: DraftToken) -> Bool {
-        token == composerDraft(threadId: token.threadId).token
+    /// Drops drafts that nobody changed since; closing an editor uses it.
+    public func discardDrafts(_ tokens: [DraftToken]) {
+        _ = drafts.claim(tokens)
     }
 
-    /// Changes a draft and spends every token made for its earlier text.
-    private func changeDraft(environmentId: String, threadId: String, _ change: (String) -> String) {
-        lastDraftRevision += 1
-        if environmentId.isEmpty || environmentId == draftsEnvironmentId {
-            draftsByThread[threadId] = change(draftsByThread[threadId] ?? "")
-            draftRevisions[threadId] = lastDraftRevision
-        } else {
-            var drafts = draftsOfOtherHosts[environmentId] ?? HostDrafts()
-            drafts.texts[threadId] = change(drafts.texts[threadId] ?? "")
-            drafts.revisions[threadId] = lastDraftRevision
-            draftsOfOtherHosts[environmentId] = drafts
-        }
-    }
-
-    /// Spends the token and takes the text out of the composer at the tap; nil when the token is stale, and then the draft stays where it is.
-    public func claimDraft(_ token: DraftToken, text: String) -> DraftClaim? {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-        guard token.environmentId == draftsEnvironmentId else {
+    /// Spends the tokens and takes their texts at the tap; nil when one is stale or of another host, and then every draft stays where it is.
+    private func claimDrafts(_ tokens: [DraftToken]) -> [ComposerDraft]? {
+        guard tokens.allSatisfy({ $0.slot.environmentId == composerEnvironmentId }) else {
             lastBridgeError = String(localized: "error.draft_of_another_host")
             return nil
         }
         // The first tap on this text, or an edit, has spent the token already.
-        guard isCurrent(token) else { return nil }
-        let wasInComposer = draftsByThread[token.threadId]?.trimmingCharacters(in: .whitespacesAndNewlines) == trimmed
-        changeDraft(environmentId: token.environmentId, threadId: token.threadId) { wasInComposer ? "" : $0 }
+        return drafts.claim(tokens)
+    }
+
+    /// Takes a message for its composer's thread, or for `threadId` when a form chose the thread.
+    public func claimDraft(_ token: DraftToken, threadId: String? = nil) -> DraftClaim? {
+        guard !drafts[token.slot].isBlank, let taken = claimDrafts([token]) else { return nil }
         return DraftClaim(
             requestId: client.newRequestId(),
-            environmentId: token.environmentId,
-            threadId: token.threadId,
-            text: trimmed,
-            wasInComposer: wasInComposer
+            environmentId: token.slot.environmentId,
+            threadId: threadId ?? token.slot.key,
+            text: taken[0].trimmedText,
+            taken: taken
         )
     }
 
-    /// Gives the text back to the composer of the host it was written for, before anything written since.
-    private func restoreDraft(_ claim: DraftClaim) {
-        guard claim.wasInComposer else { return }
-        changeDraft(environmentId: claim.environmentId, threadId: claim.threadId) { current in
-            current.isEmpty ? claim.text : claim.text + "\n" + current
-        }
-    }
-
+    /// Takes the drafts at the tap and hands their trimmed texts to `send`; unless it accepts them, each text goes back to its own slot.
     @discardableResult
-    public func queueMessageAsync(threadId: String, text: String) async -> Bool {
-        guard let claim = claimDraft(composerDraft(threadId: threadId).token, text: text) else { return false }
-        return await queueDraft(claim)
+    public func submitDrafts(
+        _ tokens: [DraftToken],
+        send: @escaping @MainActor ([String]) async -> Bool
+    ) -> Task<Bool, Never> {
+        guard let taken = claimDrafts(tokens) else { return Task { false } }
+        return Task {
+            // These calls go to the connected session and do not name a host themselves.
+            let connected = client.sessionEnvironmentId
+            guard tokens.allSatisfy({ $0.slot.environmentId == connected }) else {
+                drafts.restore(taken)
+                lastBridgeError = String(localized: "error.draft_of_another_host")
+                return false
+            }
+            if await send(taken.map(\.trimmedText)) { return true }
+            drafts.restore(taken)
+            lastBridgeError = lastBridgeError ?? String(localized: "error.draft_not_accepted")
+            return false
+        }
     }
 
     @discardableResult
@@ -5082,7 +5059,7 @@ public final class AkortMobileStore {
         lastHandoff = Task { _ = await handoff.value }
         return Task {
             if let error = await handoff.value {
-                restoreDraft(claim)
+                drafts.restore(claim.taken)
                 syncDiagnostics()
                 lastBridgeError = error.localizedDescription
                 return false
@@ -5112,9 +5089,9 @@ public final class AkortMobileStore {
     }
 
     private func reloadMessages(after claim: DraftClaim) async {
-        guard claim.environmentId == draftsEnvironmentId else { return }
+        guard claim.environmentId == composerEnvironmentId else { return }
         let messages = await client.fetchThreadMessages(threadId: claim.threadId)
-        guard claim.environmentId == draftsEnvironmentId else { return }
+        guard claim.environmentId == composerEnvironmentId else { return }
         messagesByThread[claim.threadId] = messages
     }
 
@@ -5138,12 +5115,13 @@ public final class AkortMobileStore {
         Task { await shadow.recordLocalAnswer(requestId: requestId) }
     }
 
-    public func submitNeedsYouAnswerAsync(requestId: String, answer: String, optionKey: String? = nil) async {
+    @discardableResult
+    public func submitNeedsYouAnswerAsync(requestId: String, answer: String, optionKey: String? = nil) async -> Bool {
         let trimmed = answer.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
+        guard !trimmed.isEmpty else { return false }
         guard !isEnvironmentDisconnected else {
             lastBridgeError = Self.offlineAnswerMessage
-            return
+            return false
         }
         let item = needsYouItems.first(where: { $0.requestId == requestId })
         let resolvedOptionKey: String?
@@ -5152,20 +5130,22 @@ public final class AkortMobileStore {
             resolvedOptionKey = key
         case let .rejected(message):
             lastBridgeError = message
-            return
+            return false
         }
         do {
             let receipt = try await client.answerRequest(requestId: requestId, answer: trimmed, optionKey: resolvedOptionKey)
             guard receipt.phase.isSuccess else {
                 syncDiagnostics()
                 lastBridgeError = receipt.failureMessage
-                return
+                return false
             }
             needsYouItems = await client.fetchNeedsYou()
             syncDiagnostics()
+            return true
         } catch {
             syncDiagnostics()
             lastBridgeError = error.localizedDescription
+            return false
         }
     }
 
@@ -5236,12 +5216,6 @@ public final class AkortMobileStore {
     }
 
     @discardableResult
-    public func sendMessage(threadId: String, text: String) async -> Bool {
-        guard let claim = claimDraft(composerDraft(threadId: threadId).token, text: text) else { return false }
-        return await sendDraft(claim)
-    }
-
-    @discardableResult
     public func sendDraft(_ claim: DraftClaim) async -> Bool {
         if isEnvironmentDisconnected {
             return await queueDraft(claim)
@@ -5256,7 +5230,7 @@ public final class AkortMobileStore {
                 text: claim.text
             )
             guard receipt.phase.isSuccess else {
-                restoreDraft(claim)
+                drafts.restore(claim.taken)
                 syncDiagnostics()
                 lastBridgeError = receipt.failureMessage
                 return false
@@ -5265,7 +5239,7 @@ public final class AkortMobileStore {
             syncDiagnostics()
             return true
         } catch {
-            restoreDraft(claim)
+            drafts.restore(claim.taken)
             syncDiagnostics()
             lastBridgeError = error.localizedDescription
             return false
@@ -5289,7 +5263,6 @@ public final class AkortMobileStore {
         let payloadText = (trimmedText?.isEmpty == false) ? trimmedText : nil
         guard payloadText != nil || promoteItemId != nil else { return false }
         let targetThreadId = threadId ?? focusedThreadId
-        let environmentId = draftsEnvironmentId
         do {
             let receipt = try await client.steerAgent(
                 agentId: agentId,
@@ -5302,11 +5275,6 @@ public final class AkortMobileStore {
                 syncDiagnostics()
                 lastBridgeError = receipt.failureMessage
                 return false
-            }
-            if let targetThreadId, let payloadText {
-                changeDraft(environmentId: environmentId, threadId: targetThreadId) { current in
-                    current.trimmingCharacters(in: .whitespacesAndNewlines) == payloadText ? "" : current
-                }
             }
             if let targetThreadId {
                 messagesByThread[targetThreadId] = await client.fetchThreadMessages(threadId: targetThreadId)
@@ -5564,21 +5532,26 @@ public final class AkortMobileStore {
         syncDiagnostics()
     }
 
-    public func addAccountSource(_ input: AccountSourceInput) async {
-        if let added = await client.addAccountSource(input) {
+    @discardableResult
+    public func addAccountSource(_ input: AccountSourceInput) async -> Bool {
+        let added = await client.addAccountSource(input)
+        if let added {
             accountSources.removeAll { $0.id == added.id }
             accountSources.append(added)
             accountSources.sort { $0.priority < $1.priority }
         }
         syncDiagnostics()
+        return added != nil
     }
 
-    public func updateAccountSource(_ input: AccountSourceInput) async {
-        if let updated = await client.updateAccountSource(input),
-           let idx = accountSources.firstIndex(where: { $0.id == updated.id }) {
+    @discardableResult
+    public func updateAccountSource(_ input: AccountSourceInput) async -> Bool {
+        let updated = await client.updateAccountSource(input)
+        if let updated, let idx = accountSources.firstIndex(where: { $0.id == updated.id }) {
             accountSources[idx] = updated
         }
         syncDiagnostics()
+        return updated != nil
     }
 
     public func setAccountSourceEnabled(sourceId: String, enabled: Bool) async {
@@ -5625,8 +5598,10 @@ public final class AkortMobileStore {
         return policy
     }
 
-    public func saveModelApprovalPolicy(_ policy: ModelApprovalPolicyRecord) async {
-        if let saved = await client.saveModelApprovalPolicy(policy) {
+    @discardableResult
+    public func saveModelApprovalPolicy(_ policy: ModelApprovalPolicyRecord) async -> Bool {
+        let saved = await client.saveModelApprovalPolicy(policy)
+        if let saved {
             if let idx = modelApprovalPolicies.firstIndex(where: { $0.roleKey == saved.roleKey && $0.modelKey == saved.modelKey }) {
                 modelApprovalPolicies[idx] = saved
             } else {
@@ -5634,6 +5609,7 @@ public final class AkortMobileStore {
             }
         }
         syncDiagnostics()
+        return saved != nil
     }
 
     public func answerBrowserOriginApproval(requestId: String, decision: ApprovalDecision) async {
@@ -5728,34 +5704,43 @@ public final class AkortMobileStore {
         syncDiagnostics()
     }
 
-    public func reviseDesign(nodeId: String, reviewedStructuralRevision: UInt64, artifactRevision: UInt64, feedback: String) async {
-        if await client.reviseDesign(
+    @discardableResult
+    public func reviseDesign(nodeId: String, reviewedStructuralRevision: UInt64, artifactRevision: UInt64, feedback: String) async -> Bool {
+        let isAccepted = await client.reviseDesign(
             nodeId: nodeId,
             reviewedStructuralRevision: reviewedStructuralRevision,
             artifactRevision: artifactRevision,
             feedback: feedback
-        ) {
+        )
+        if isAccepted {
             await refreshDesignGate(nodeId: nodeId)
         }
         syncDiagnostics()
+        return isAccepted
     }
 
-    public func waiveDesignGate(nodeId: String, reviewedStructuralRevision: UInt64, reason: String) async {
-        if await client.waiveDesignGate(
+    @discardableResult
+    public func waiveDesignGate(nodeId: String, reviewedStructuralRevision: UInt64, reason: String) async -> Bool {
+        let isAccepted = await client.waiveDesignGate(
             nodeId: nodeId,
             reviewedStructuralRevision: reviewedStructuralRevision,
             reason: reason
-        ) {
+        )
+        if isAccepted {
             await refreshDesignGate(nodeId: nodeId)
         }
         syncDiagnostics()
+        return isAccepted
     }
 
-    public func adoptAgent(nodeId: String, agentId: String) async {
-        if await client.adoptAgent(nodeId: nodeId, agentId: agentId) {
+    @discardableResult
+    public func adoptAgent(nodeId: String, agentId: String) async -> Bool {
+        let isAccepted = await client.adoptAgent(nodeId: nodeId, agentId: agentId)
+        if isAccepted {
             planAdoptions = await client.fetchPlanAdoptions()
         }
         syncDiagnostics()
+        return isAccepted
     }
 
     @discardableResult
@@ -5770,11 +5755,14 @@ public final class AkortMobileStore {
         syncDiagnostics()
     }
 
-    public func createThreadReadGrant(threadId: String, granteeId: String, granteeKind: ThreadReadGranteeKind) async {
-        if await client.createThreadReadGrant(threadId: threadId, granteeId: granteeId, granteeKind: granteeKind) {
+    @discardableResult
+    public func createThreadReadGrant(threadId: String, granteeId: String, granteeKind: ThreadReadGranteeKind) async -> Bool {
+        let isAccepted = await client.createThreadReadGrant(threadId: threadId, granteeId: granteeId, granteeKind: granteeKind)
+        if isAccepted {
             threadReadGrants = await client.refreshThreadReadGrants()
         }
         syncDiagnostics()
+        return isAccepted
     }
 
     public func revokeThreadReadGrant(grantId: String) async {
@@ -5891,11 +5879,14 @@ public final class AkortMobileStore {
         syncDiagnostics()
     }
 
-    public func saveUpdatePolicy(_ policy: UpdatePolicyRecord) async {
-        if await client.saveUpdatePolicy(policy) {
+    @discardableResult
+    public func saveUpdatePolicy(_ policy: UpdatePolicyRecord) async -> Bool {
+        let isAccepted = await client.saveUpdatePolicy(policy)
+        if isAccepted {
             updateStatus = await client.refreshUpdateStatus()
         }
         syncDiagnostics()
+        return isAccepted
     }
 
     public func cancelOutboxEntry(clientRequestId: String) async {
@@ -5910,9 +5901,10 @@ public final class AkortMobileStore {
         }
     }
 
-    public func editOutboxEntry(clientRequestId: String, newBody: String) async {
+    @discardableResult
+    public func editOutboxEntry(clientRequestId: String, newBody: String) async -> Bool {
         let trimmed = newBody.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
+        guard !trimmed.isEmpty else { return false }
         let updated = await client.editOutboxEntry(clientRequestId: clientRequestId, newBody: trimmed)
         if let updated, let idx = pendingOutbox.firstIndex(where: { $0.clientRequestId == clientRequestId }) {
             pendingOutbox[idx] = updated
@@ -5922,6 +5914,7 @@ public final class AkortMobileStore {
         if updated == nil {
             lastBridgeError = client.lastError ?? String(localized: "This queued message could not be edited.")
         }
+        return updated != nil
     }
 
     private func reloadOutboxFromClient() async {
@@ -5966,6 +5959,7 @@ public final class AkortMobileStore {
 
     public func forgetHost(envId: String) async {
         if await client.forgetHost(envId: envId) {
+            drafts.removeHost(envId)
             pairedHosts = await client.listPairedHosts()
         }
         syncDiagnostics()

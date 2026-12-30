@@ -54,6 +54,8 @@ import dev.akort.bridge.AccountLifecycleStatus
 import dev.akort.bridge.AccountRecord
 import dev.akort.bridge.AccountSourceRecord
 import dev.akort.bridge.AkortUiState
+import dev.akort.bridge.DraftKeys
+import dev.akort.bridge.DraftSlot
 import dev.akort.bridge.FailbackPolicy
 import dev.akort.bridge.FallbackPolicy
 import dev.akort.bridge.RouteExecutionMode
@@ -62,6 +64,7 @@ import dev.akort.theme.AkortDimens
 import dev.akort.ui.inbox.AccountRecordCard
 import dev.akort.ui.inbox.AccountSourceCard
 import dev.akort.ui.inbox.AccountSourceEditorDialog
+import dev.akort.ui.inbox.AccountSourceText
 import dev.akort.ui.inbox.AccountsActions
 import dev.akort.ui.inbox.AccountsErrorBanner
 import dev.akort.ui.inbox.ForceMigrateConfirmDialog
@@ -76,11 +79,16 @@ fun AccountsScreen(
     actions: AccountsActions = AccountsActions()
 ) {
     var searchQuery by rememberSaveable { mutableStateOf("") }
-    var stagedPolicy by remember(state.fallbackPolicy) { mutableStateOf(state.fallbackPolicy) }
-    var forceMigrateTarget by remember { mutableStateOf<AccountRecord?>(null) }
-    var showSourceEditor by remember { mutableStateOf(false) }
-    var editSourceTarget by remember { mutableStateOf<AccountSourceRecord?>(null) }
-    var removeSourceTarget by remember { mutableStateOf<AccountSourceRecord?>(null) }
+    val hostId = state.composerEnvironmentId
+    var stagedPolicy by remember(hostId, state.fallbackPolicy) { mutableStateOf(state.fallbackPolicy) }
+    val outageSecs = state.drafts.stored(DraftSlot(hostId, DraftKeys.FALLBACK_OUTAGE_SECS))
+    var forceMigrateTarget by remember(hostId) { mutableStateOf<AccountRecord?>(null) }
+    var showSourceEditor by remember(hostId) { mutableStateOf(false) }
+    var editSourceTarget by remember(hostId) { mutableStateOf<AccountSourceRecord?>(null) }
+    var removeSourceTarget by remember(hostId) { mutableStateOf<AccountSourceRecord?>(null) }
+    val sourceTexts = { source: AccountSourceRecord? ->
+        AccountSourceText.entries.associateWith { state.composerDraft(DraftKeys.accountSource(source?.id, it.field)) }
+    }
 
     val accountsById = state.accounts.associateBy { it.id }
     val linkedAccountIds = state.accountSources.mapNotNull { it.accountId }.toSet()
@@ -246,6 +254,10 @@ fun AccountsScreen(
                         }
                     },
                     onEdit = {
+                        val texts = sourceTexts(source)
+                        if (texts.values.all { it.text.isBlank() }) {
+                            texts.forEach { (text, draft) -> actions.onDraftChange(draft.token, text.initial(source).orEmpty()) }
+                        }
                         editSourceTarget = source
                         showSourceEditor = true
                     },
@@ -297,8 +309,17 @@ fun AccountsScreen(
                 FallbackPolicyEditor(
                     policy = policy,
                     onUpdate = { stagedPolicy = it },
-                    onCancel = { stagedPolicy = state.fallbackPolicy },
-                    onSave = { onSaveFallbackPolicy(policy) }
+                    outageText = outageSecs?.text ?: policy.onProviderOutageAfterSecs?.toString().orEmpty(),
+                    onOutageChange = {
+                        actions.onDraftChange(state.composerDraft(DraftKeys.FALLBACK_OUTAGE_SECS).token, it)
+                    },
+                    onCancel = {
+                        outageSecs?.let { actions.onDiscardDrafts(listOf(it.token)) }
+                        stagedPolicy = state.fallbackPolicy
+                    },
+                    onSave = {
+                        if (outageSecs == null) onSaveFallbackPolicy(policy) else actions.onSaveFallbackPolicy(policy, outageSecs.token)
+                    }
                 )
             }
         }
@@ -307,18 +328,18 @@ fun AccountsScreen(
     }
 
     if (showSourceEditor) {
+        val texts = sourceTexts(editSourceTarget)
         AccountSourceEditorDialog(
             initial = editSourceTarget,
+            texts = texts,
+            onDraftChange = actions.onDraftChange,
             onDismiss = {
+                actions.onDiscardDrafts(texts.values.map { it.token })
                 showSourceEditor = false
                 editSourceTarget = null
             },
-            onSave = { input ->
-                if (editSourceTarget == null) {
-                    actions.onAddSource(input)
-                } else {
-                    actions.onUpdateSource(input)
-                }
+            onSave = { fields, build ->
+                actions.onSaveSource(fields, build)
                 showSourceEditor = false
                 editSourceTarget = null
             }
@@ -359,6 +380,8 @@ private fun fullHarnessOrder(sources: List<AccountSourceRecord>, harnessKey: Str
 @Composable
 private fun FallbackPolicyEditor(
     policy: FallbackPolicy,
+    outageText: String,
+    onOutageChange: (String) -> Unit,
     onUpdate: (FallbackPolicy) -> Unit,
     onCancel: () -> Unit,
     onSave: () -> Unit
@@ -502,20 +525,9 @@ private fun FallbackPolicyEditor(
                 onCheckedChange = { onUpdate(policy.copy(onOfflineUseLocal = it)) }
             )
 
-            var outageDraft by remember(policy.onProviderOutageAfterSecs) {
-                mutableStateOf(policy.onProviderOutageAfterSecs?.toString().orEmpty())
-            }
             OutlinedTextField(
-                value = outageDraft,
-                onValueChange = { value ->
-                    val digits = value.filter { it.isDigit() }
-                    outageDraft = digits
-                    onUpdate(
-                        policy.copy(
-                            onProviderOutageAfterSecs = digits.toIntOrNull()
-                        )
-                    )
-                },
+                value = outageText,
+                onValueChange = { value -> onOutageChange(value.filter { it.isDigit() }) },
                 modifier = Modifier
                     .fillMaxWidth()
                     .testTag("fallback.trigger.outage_secs"),

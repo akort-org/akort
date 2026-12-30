@@ -56,6 +56,8 @@ import dev.akort.bridge.AkortUiState
 import dev.akort.bridge.ArtifactBytesResult
 import dev.akort.bridge.DesignGateRecord
 import dev.akort.bridge.DesignGateState
+import dev.akort.bridge.ComposerDraft
+import dev.akort.bridge.DraftKeys
 import dev.akort.bridge.DraftToken
 import dev.akort.bridge.MissionRow
 import dev.akort.bridge.PendingOutboxItem
@@ -85,23 +87,24 @@ fun ThreadScreen(
     mission: MissionRow,
     onBack: () -> Unit,
     onDraftChange: (DraftToken, String) -> Unit,
-    onQueueMessage: (DraftToken, String) -> Unit,
+    onQueueMessage: (DraftToken) -> Unit,
     onResumeAll: () -> Unit,
     onDismissRecovery: () -> Unit,
     threadId: String = mission.rootThreadId,
     onFetchArtifact: (suspend (artifactId: String, expectedSha256: String, maxBytes: Long) -> Result<ArtifactBytesResult>)? = null,
     onOpenSubtree: ((nodeId: String) -> Unit)? = null,
     onApproveDesign: ((nodeId: String, reviewedStructuralRevision: Long, artifactRevision: Long, contentDigest: String) -> Unit)? = null,
-    onReviseDesign: ((nodeId: String, reviewedStructuralRevision: Long, artifactRevision: Long, feedback: String) -> Unit)? = null,
-    onWaiveDesignGate: ((nodeId: String, reviewedStructuralRevision: Long, reason: String) -> Unit)? = null,
+    onReviseDesign: ((nodeId: String, reviewedStructuralRevision: Long, artifactRevision: Long, feedback: DraftToken) -> Unit)? = null,
+    onWaiveDesignGate: ((nodeId: String, reviewedStructuralRevision: Long, reason: DraftToken) -> Unit)? = null,
     onRefreshDesignGate: ((nodeId: String) -> Unit)? = null,
     onCancelOutboxEntry: ((clientRequestId: String) -> Unit)? = null,
-    onEditOutboxEntry: ((clientRequestId: String, newBody: String) -> Unit)? = null,
+    onEditOutboxEntry: ((clientRequestId: String, newBody: DraftToken) -> Unit)? = null,
     onFlushOutbox: (() -> Unit)? = null,
     onOpenThreadLifecycle: ((threadId: String) -> Unit)? = null,
     onCloseThreadLifecycle: ((threadId: String) -> Unit)? = null,
-    onSendMessage: ((DraftToken, String) -> Unit)? = null,
-    onSteerAgent: ((agentId: String, text: String) -> Unit)? = null,
+    onDiscardDrafts: ((List<DraftToken>) -> Unit)? = null,
+    onSendMessage: ((DraftToken) -> Unit)? = null,
+    onSteerAgent: ((agentId: String, draft: DraftToken) -> Unit)? = null,
     onStopAgent: ((agentId: String) -> Unit)? = null,
     onPauseMission: ((missionId: String) -> Unit)? = null,
     onResumeMission: ((missionId: String) -> Unit)? = null
@@ -112,8 +115,7 @@ fun ThreadScreen(
     }
 
     var activeFilter by rememberSaveable { mutableStateOf(ThreadFilter.Latest) }
-    var editingOutboxId by rememberSaveable { mutableStateOf<String?>(null) }
-    var editingOutboxBody by rememberSaveable { mutableStateOf("") }
+    var editingOutboxId by rememberSaveable(state.composerEnvironmentId) { mutableStateOf<String?>(null) }
     var dismissedBridgeError by rememberSaveable { mutableStateOf<String?>(null) }
 
     val transcriptState = rememberLazyListState()
@@ -341,6 +343,9 @@ fun ThreadScreen(
                             DesignGateCard(
                                 gate = gate,
                                 isOffline = state.isEnvironmentDisconnected,
+                                feedback = state.composerDraft(DraftKeys.reviseFeedback(gate.nodeId)),
+                                waiveReason = state.composerDraft(DraftKeys.waiveReason(gate.nodeId)),
+                                onDraftChange = onDraftChange,
                                 onApproveDesign = onApproveDesign,
                                 onReviseDesign = onReviseDesign,
                                 onWaiveDesignGate = onWaiveDesignGate,
@@ -379,6 +384,9 @@ fun ThreadScreen(
                             DesignGateCard(
                                 gate = gate,
                                 isOffline = state.isEnvironmentDisconnected,
+                                feedback = state.composerDraft(DraftKeys.reviseFeedback(gate.nodeId)),
+                                waiveReason = state.composerDraft(DraftKeys.waiveReason(gate.nodeId)),
+                                onDraftChange = onDraftChange,
                                 onApproveDesign = onApproveDesign,
                                 onReviseDesign = onReviseDesign,
                                 onWaiveDesignGate = onWaiveDesignGate,
@@ -407,18 +415,22 @@ fun ThreadScreen(
                     }
 
                     items(pendingForThread, key = { "outbox-${it.clientRequestId}" }) { item ->
+                        val editedBody = state.outboxEdit(item)
                         OutboxCard(
                             item = item,
                             editing = editingOutboxId == item.clientRequestId,
-                            editingBody = editingOutboxBody,
-                            onEditingBodyChange = { editingOutboxBody = it },
+                            editingBody = editedBody.text,
+                            onEditingBodyChange = { onDraftChange(editedBody.token, it) },
                             onStartEdit = {
                                 editingOutboxId = item.clientRequestId
-                                editingOutboxBody = item.body
+                                if (editedBody.text.isBlank()) onDraftChange(editedBody.token, item.body)
                             },
-                            onCancelEdit = { editingOutboxId = null },
+                            onCancelEdit = {
+                                onDiscardDrafts?.invoke(listOf(editedBody.token))
+                                editingOutboxId = null
+                            },
                             onSaveEdit = {
-                                onEditOutboxEntry?.invoke(item.clientRequestId, editingOutboxBody.trim())
+                                onEditOutboxEntry?.invoke(item.clientRequestId, editedBody.token)
                                 editingOutboxId = null
                             },
                             onCancelEntry = { onCancelOutboxEntry?.invoke(item.clientRequestId) },
@@ -464,7 +476,7 @@ fun ThreadScreen(
             if (state.isEnvironmentDisconnected) {
                 item(key = "queue-offline") {
                     Button(
-                        onClick = { onQueueMessage(draft.token, draft.text) },
+                        onClick = { onQueueMessage(draft.token) },
                         enabled = draft.text.isNotBlank(),
                         modifier = Modifier
                             .heightIn(min = AkortDimens.MinTarget)
@@ -478,7 +490,7 @@ fun ThreadScreen(
             } else {
                 item(key = "send-live") {
                     Button(
-                        onClick = { (onSendMessage ?: onQueueMessage)(draft.token, draft.text) },
+                        onClick = { (onSendMessage ?: onQueueMessage)(draft.token) },
                         enabled = draft.text.isNotBlank(),
                         modifier = Modifier
                             .heightIn(min = AkortDimens.MinTarget)
@@ -491,7 +503,7 @@ fun ThreadScreen(
                 }
                 item(key = "queue-live") {
                     Button(
-                        onClick = { onQueueMessage(draft.token, draft.text) },
+                        onClick = { onQueueMessage(draft.token) },
                         enabled = draft.text.isNotBlank(),
                         modifier = Modifier
                             .heightIn(min = AkortDimens.MinTarget)
@@ -506,7 +518,7 @@ fun ThreadScreen(
                     Button(
                         onClick = {
                             val agentId = targetAgentId ?: return@Button
-                            onSteerAgent?.invoke(agentId, draft.text)
+                            onSteerAgent?.invoke(agentId, draft.token)
                         },
                         enabled = onSteerAgent != null && targetAgentId != null && draft.text.isNotBlank(),
                         modifier = Modifier
@@ -646,14 +658,20 @@ private fun ThreadMessageCard(
 private fun DesignGateCard(
     gate: DesignGateRecord,
     isOffline: Boolean,
+    feedback: ComposerDraft,
+    waiveReason: ComposerDraft,
+    onDraftChange: (DraftToken, String) -> Unit,
     onApproveDesign: ((nodeId: String, reviewedStructuralRevision: Long, artifactRevision: Long, contentDigest: String) -> Unit)?,
-    onReviseDesign: ((nodeId: String, reviewedStructuralRevision: Long, artifactRevision: Long, feedback: String) -> Unit)?,
-    onWaiveDesignGate: ((nodeId: String, reviewedStructuralRevision: Long, reason: String) -> Unit)?,
+    onReviseDesign: ((nodeId: String, reviewedStructuralRevision: Long, artifactRevision: Long, feedback: DraftToken) -> Unit)?,
+    onWaiveDesignGate: ((nodeId: String, reviewedStructuralRevision: Long, reason: DraftToken) -> Unit)?,
     onRefreshDesignGate: ((nodeId: String) -> Unit)?
 ) {
     DesignPreviewCard(
         gate = gate,
         isOffline = isOffline,
+        feedback = feedback,
+        waiveReason = waiveReason,
+        onDraftChange = onDraftChange,
         onApprove = onApproveDesign,
         onRevise = onReviseDesign,
         onWaive = onWaiveDesignGate,

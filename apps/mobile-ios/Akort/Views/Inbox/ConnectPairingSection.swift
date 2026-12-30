@@ -717,7 +717,6 @@ internal struct DaemonUpdateSection: View {
     @State private var draftAutoCheck: Bool = true
     @State private var draftAutoStage: Bool = false
     @State private var draftChannel: UpdateChannel = .stable
-    @State private var draftGraceSecs: String = "60"
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -884,11 +883,12 @@ internal struct DaemonUpdateSection: View {
                         Spacer()
 
                         Button {
+                            let graceSecs = store.composerDraft(DraftKeys.updateGraceSecs)
+                            store.prefillDraft(graceSecs, with: "\(status.policy?.drainGraceSecs ?? 60)")
                             if let policy = status.policy {
                                 draftAutoCheck = policy.autoCheck
                                 draftAutoStage = policy.autoStage
                                 draftChannel = policy.channel
-                                draftGraceSecs = "\(policy.drainGraceSecs)"
                             }
                             isPolicySheetPresented = true
                         } label: {
@@ -918,7 +918,9 @@ internal struct DaemonUpdateSection: View {
             }
         }
         .accessibilityIdentifier("settings.update.section")
+        .onChange(of: store.composerEnvironmentId) { isPolicySheetPresented = false }
         .sheet(isPresented: $isPolicySheetPresented) {
+            let graceSecs = store.composerDraft(DraftKeys.updateGraceSecs)
             VStack(alignment: .leading, spacing: 14) {
                 Text(String(localized: "settings.update.policy_sheet_title", table: "Inbox"))
                     .font(AkortTypography.navTitle)
@@ -946,7 +948,7 @@ internal struct DaemonUpdateSection: View {
 
                 TextField(
                     String(localized: "settings.update.policy_grace_placeholder", table: "Inbox"),
-                    text: $draftGraceSecs
+                    text: store.draftBinding(graceSecs.token)
                 )
                 .font(AkortTypography.mono)
                 .foregroundStyle(AkortColor.ink)
@@ -959,6 +961,7 @@ internal struct DaemonUpdateSection: View {
 
                 HStack(spacing: 10) {
                     Button("common.cancel") {
+                        store.discardDrafts([graceSecs.token])
                         isPolicySheetPresented = false
                     }
                     .frame(maxWidth: .infinity, minHeight: AkortMetrics.minHitTarget)
@@ -966,15 +969,19 @@ internal struct DaemonUpdateSection: View {
                     .foregroundStyle(AkortColor.ink)
 
                     Button("common.save") {
-                        let grace = UInt32(draftGraceSecs.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 60
-                        let policy = UpdatePolicyRecord(
-                            autoCheck: draftAutoCheck,
-                            autoStage: draftAutoStage,
-                            channel: draftChannel,
-                            drainGraceSecs: grace,
-                            manifestUrl: store.updateStatus?.policy?.manifestUrl
-                        )
-                        Task { await store.saveUpdatePolicy(policy) }
+                        let (autoCheck, autoStage, channel) = (draftAutoCheck, draftAutoStage, draftChannel)
+                        let manifestUrl = store.updateStatus?.policy?.manifestUrl
+                        store.submitDrafts([graceSecs.token]) { texts in
+                            await store.saveUpdatePolicy(
+                                UpdatePolicyRecord(
+                                    autoCheck: autoCheck,
+                                    autoStage: autoStage,
+                                    channel: channel,
+                                    drainGraceSecs: UInt32(texts[0]) ?? 60,
+                                    manifestUrl: manifestUrl
+                                )
+                            )
+                        }
                         isPolicySheetPresented = false
                     }
                     .frame(maxWidth: .infinity, minHeight: AkortMetrics.minHitTarget)

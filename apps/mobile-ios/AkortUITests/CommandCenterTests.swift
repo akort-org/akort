@@ -9,9 +9,9 @@ final class CommandCenterTests: XCTestCase {
 
         XCTAssertEqual(store.missions.map(\.project), ["Atlas", "Beacon", "Cedar"])
         let threadId = try XCTUnwrap(store.missions.first?.rootThreadId)
-        store.updateDraft(store.composerDraft(threadId: threadId).token, text: "Keep 2s refresh on LAN")
+        store.type("Keep 2s refresh on LAN", into: threadId)
 
-        XCTAssertEqual(store.draftsByThread[threadId], "Keep 2s refresh on LAN")
+        XCTAssertEqual(store.composerDraft(threadId).text, "Keep 2s refresh on LAN")
         XCTAssertGreaterThanOrEqual(AkortMetrics.minHitTarget, 44)
         XCTAssertEqual(AkortMetrics.topBarHeight, 88)
         XCTAssertEqual(AkortMetrics.tabBarHeight, 83)

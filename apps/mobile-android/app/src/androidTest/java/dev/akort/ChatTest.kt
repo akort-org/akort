@@ -17,6 +17,7 @@ import androidx.compose.ui.test.performTextInput
 import dev.akort.bridge.AkortMobileViewModel
 import dev.akort.bridge.AttachmentRecord
 import dev.akort.bridge.DesignGateState
+import dev.akort.bridge.DraftKeys
 import dev.akort.bridge.MAX_MOBILE_ARTIFACT_BYTES
 import dev.akort.bridge.ShadowAkortMobileClient
 import dev.akort.bridge.sha256Hex
@@ -218,7 +219,7 @@ class ChatTest {
                     mission = mission,
                     onBack = {},
                     onDraftChange = { token, text -> viewModel.updateDraft(token, text) },
-                    onQueueMessage = { token, text -> viewModel.queueMessage(token, text) },
+                    onQueueMessage = { token -> viewModel.queueMessage(token) },
                     onResumeAll = { viewModel.resumeAllUnresolvedLeads() },
                     onDismissRecovery = { viewModel.dismissRecoveryBanner() },
                     onFetchArtifact = { id, digest, maxBytes ->
@@ -269,6 +270,9 @@ class ChatTest {
                 DesignPreviewCard(
                     gate = gate,
                     isOffline = isOffline,
+                    feedback = state.composerDraft(DraftKeys.reviseFeedback("node-map")),
+                    waiveReason = state.composerDraft(DraftKeys.waiveReason("node-map")),
+                    onDraftChange = viewModel::updateDraft,
                     onApprove = if (wireHandlers) {
                         { nodeId, structuralRev, artifactRev, digest ->
                             viewModel.approveDesign(nodeId, structuralRev, artifactRev, digest)
@@ -356,6 +360,7 @@ class ChatTest {
                     TreeOutlineScreen(
                         state = state,
                         onOpenThread = {},
+                        onDraftChange = viewModel::updateDraft,
                         onOpenNodeThread = { openedThread = it.threadId },
                         onInspectLane = { nodeId -> viewModel.inspectLane(nodeId) },
                         onApproveDesign = { nodeId, sr, ar, digest ->
