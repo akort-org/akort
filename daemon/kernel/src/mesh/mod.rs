@@ -39,9 +39,6 @@ use crate::{Io, v1};
 mod coord_tunnel {
     pub(super) use super::push::{CoordPushBridge, PushCommand, WakeKind};
 }
-pub(crate) mod quarantine {
-    pub(crate) use crate::fsutil::free_bytes;
-}
 mod read_auth {
     pub(super) use super::{evict_device, evict_peer};
 }

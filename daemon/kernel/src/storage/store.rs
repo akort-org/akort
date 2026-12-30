@@ -13,7 +13,7 @@ use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, broadcast, oneshot};
 
 use super::events::log_bounds;
 use super::flush::CommitBatch;
-use super::migrations::{configure, migrate};
+use super::migrations::{configure, migrate_schema, refuse_foreign_schema};
 use super::open::{DATABASE_FILE, OpenOptions, PreflightStore, StoreRuntime, load_state};
 use super::projection::Projection;
 use super::readers::Readers;
@@ -66,7 +66,7 @@ impl Store {
         )
     }
 
-    /// Runs the append-only migrations, checks identity and loads the projection, writing no boot rows.
+    /// Refuses a foreign database before any write, then migrates, checks identity and loads the projection, writing no boot rows.
     #[doc(hidden)]
     pub fn open_preflight(
         state_dir: &Path,
@@ -75,8 +75,9 @@ impl Store {
         std::fs::create_dir_all(state_dir)?;
         let path = state_dir.join(DATABASE_FILE);
         let mut conn = Connection::open(&path)?;
+        refuse_foreign_schema(&conn)?;
         configure(&conn)?;
-        migrate(&mut conn)?;
+        migrate_schema(&mut conn)?;
         let existing: Option<(String, String)> = conn
             .query_row(
                 "SELECT environment_id, stream_epoch FROM environment WHERE singleton = 1",
@@ -276,7 +277,7 @@ pub fn run_detached<R>(
     decide: impl FnOnce(&mut Tx) -> Result<R, crate::error::Rejection>,
 ) -> Result<Result<R, crate::error::Rejection>, DaemonError> {
     let mut conn = Connection::open_in_memory()?;
-    migrate(&mut conn)?;
+    migrate_schema(&mut conn)?;
     let sql = conn.transaction()?;
     let mut tx = Tx {
         state,

@@ -1,7 +1,7 @@
 -- The Akort state database. A shipped file never changes: a later schema change is a new numbered file.
 -- REPLACE deletes a conflicting row without firing delete triggers (recursive_triggers is off), so `*_never_replaced` refuses the key first.
 -- Triggers of one table fire newest first, so their order here decides which message a refused write reports.
--- Protected tables are WITHOUT ROWID, as REPLACE on a rowid deletes its holder unseen; two are read in rowid order and guard it with triggers.
+-- Protected tables are WITHOUT ROWID, as REPLACE on a rowid deletes its holder unseen; update_resume_list and import_sessions guard theirs.
 
 -- ===== Environment, events, receipts and effects =====
 
