@@ -606,8 +606,7 @@ pub async fn dial_noise<S: AsyncRead + AsyncWrite + Unpin>(
     Ok((stream, ChannelBinding::Noise(session.handshake_hash.0)))
 }
 
-/// Mode 2: a fresh tunnel connection, node key, `session_id` and IK every time.
-/// `tls: None` trusts the bundled web roots for the relay.
+#[cfg(test)]
 pub(crate) async fn coord_dial(
     tunnel_url: &str,
     peer: &CoordPeer,
@@ -616,7 +615,7 @@ pub(crate) async fn coord_dial(
     coord_dial_until(tunnel_url, peer, tls, CloseSignal::default()).await
 }
 
-/// [`coord_dial`] whose tunnel session ends, with a `SessionClose`, when `closed` is raised.
+/// Mode 2 dial; `tls: None` trusts the web roots, and raising `closed` sends a `SessionClose`.
 async fn coord_dial_until(
     tunnel_url: &str,
     peer: &CoordPeer,

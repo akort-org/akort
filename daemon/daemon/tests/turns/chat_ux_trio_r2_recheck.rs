@@ -19,7 +19,9 @@ use akort_daemon_runtime::daemon::{AkortDaemon, DaemonConfig};
 use akort_daemon_runtime::fixture::ids;
 use akort_daemon_workspace::harness::workspace::{LaunchSpecSource, WorkspaceError};
 use akort_proto::v1;
-use akort_providers::pool::{FakeAdapter, FakeCall, LaunchSpec, TurnAttempt, TurnOutcome};
+use akort_providers::pool::{
+    FakeAdapter, FakeCall, LaunchSpec, TurnAttempt, TurnObserver, TurnOutcome,
+};
 use akort_providers::registry::RuntimeTable;
 use common::{TestDir, assert_accepted, clock, entity, local, meta, mission, owner, rid};
 use parking_lot::Mutex;

@@ -18,7 +18,7 @@ use std::process::{Child, Command as Process, Stdio};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use akort_client::mesh::{DeviceKeys, ForwardOptions, sign_forwarded_command};
+use akort_client::identity::{DeviceKeys, ForwardOptions, sign_forwarded_command};
 use akort_client::{
     AkortClient, BackendMode, ClientError, Command, ConnectedClient, DeviceSigner, GrpcTransport,
     Inbound, PairingInput, connect_with_auth,

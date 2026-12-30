@@ -91,7 +91,7 @@ async fn without_a_vault_nothing_provisions_and_status_says_so() {
     assert!(error.contains("vault is unavailable"), "{error}");
     assert!(!error.contains(TOKEN));
     assert_eq!(
-        github::credential_status(&daemon).await,
+        crate::pr_poller::credential_status(&daemon).await,
         ForgeCredentialStatus::VaultUnavailable
     );
     assert_eq!(
@@ -121,7 +121,7 @@ async fn a_failed_put_leaves_the_prior_record_untouched() {
         .unwrap();
         let path = scratch.token_file(TOKEN);
 
-        let error = github::provision_token(&daemon, &SecretRef::File(path))
+        let error = crate::pr_poller::provision_token(&daemon, &SecretRef::File(path))
             .await
             .expect_err("put fails");
         assert!(!error.contains(TOKEN), "{error}");
@@ -159,7 +159,7 @@ async fn a_failed_vault_read_never_echoes_the_backend_detail() {
 
     for status in [
         forge_credential_status(&daemon, GITHUB).await,
-        github::credential_status(&daemon).await,
+        crate::pr_poller::credential_status(&daemon).await,
         PrSync::new(Arc::new(NoForge), vault.clone())
             .credential_status()
             .await,
@@ -193,7 +193,7 @@ async fn provisioning_writes_one_versioned_record() {
     )
     .unwrap();
     let path = scratch.token_file(&format!("{TOKEN}\n"));
-    github::provision_token(&daemon, &SecretRef::File(path.clone()))
+    crate::pr_poller::provision_token(&daemon, &SecretRef::File(path.clone()))
         .await
         .unwrap();
     let stored = vault.get(&token_key(GITHUB)).await.unwrap().unwrap();
