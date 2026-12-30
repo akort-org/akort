@@ -3982,7 +3982,7 @@ mod tests {
         };
         conn.controls.push_back(control.clone());
         conn.flush();
-        assert_eq!(conn.unbarriered, [control.clone()]);
+        assert_eq!(conn.unbarriered, std::slice::from_ref(&control));
         assert!(conn.barriers.is_empty(), "no room for the barrier");
 
         conn.on_relay_error(RELAY_CAPACITY);
