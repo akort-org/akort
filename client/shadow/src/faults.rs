@@ -360,7 +360,7 @@ impl World {
         {
             quota.used_fraction = 0.0;
         }
-        self.primary_green(account);
+        self.account_green(account);
     }
 }
 
@@ -482,7 +482,7 @@ impl Shared {
                         )
                     });
                 }
-                w.primary_green(&account_key);
+                w.account_green(&account_key);
             }
             ScenarioInput::SessionLost { agent_id } => {
                 w.require_agent(&agent_id)?;

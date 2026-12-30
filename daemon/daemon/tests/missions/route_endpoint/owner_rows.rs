@@ -50,7 +50,7 @@ async fn stored_binding(host: &Host, id: &str) -> Binding {
 }
 
 #[tokio::test]
-async fn a_start_and_a_connect_leave_local_and_proxied_rows_alone() {
+async fn a_start_and_a_reconnect_leave_local_and_proxied_rows_alone() {
     for is_local in [true, false] {
         for is_legacy_like in [false, true] {
             let host = Host::new("route-owner-row");
@@ -78,33 +78,25 @@ async fn a_start_and_a_connect_leave_local_and_proxied_rows_alone() {
                 .await;
             assert_eq!(stored_binding(&host, id).await, before, "start: {identity}");
 
-            let activated = host.daemon.host(move |tx| {
+            let disconnected = host.daemon.host(move |tx| {
                 let mut account = tx.get::<v1::Account>(id).cloned().expect("account");
-                account.status = Some(v1::AccountLifecycleStatus::AccountStatusActive as i32);
+                account.status = Some(Status::AccountStatusDisconnected as i32);
                 tx.put(account);
                 Ok(())
             });
-            activated.await.expect("host").expect("connectable");
-            let request = v1::ConnectAccountRequest {
-                meta: common::meta(common::local(), 0),
-                host_profile_ref: Some(v1::Ref {
-                    kind: ids::HARNESS_CLAUDE.into(),
-                    id: id.into(),
-                    environment_id: ids::ENV_LOCAL.into(),
-                    ..Default::default()
-                }),
-            };
-            assert_accepted(
-                &host
-                    .daemon
-                    .submit(&owner(), request)
-                    .await
-                    .expect("connect"),
-            );
+            disconnected.await.expect("host").expect("disconnected");
+            let reconnected = host
+                .set_status(ids::HARNESS_CLAUDE, id, Status::AccountStatusActive)
+                .await;
+            // The proxied row was added turned off, so its reconnect is refused.
+            match is_local {
+                true => assert_accepted(&reconnected),
+                false => assert_rejected(&reconnected, v1::IssueCode::GateBlocked),
+            }
             assert_eq!(
                 stored_binding(&host, id).await,
                 before,
-                "connect: {identity}"
+                "reconnect: {identity}"
             );
             host.daemon.shutdown();
         }

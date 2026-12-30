@@ -80,7 +80,7 @@ fn publish(run: &Path, template: &Path, build: impl FnOnce(&Path)) {
         .unwrap_or_else(|error| panic!("publish {template:?}: {error}"));
 }
 
-/// Seeds all but the account sources: each daemon's own open registers those on its own state dir.
+/// Seeds all but the account sources: the marker it leaves makes each copy's first open register those on its own state dir.
 fn build_seeded(dir: &Path, config: &DaemonConfig) {
     let environment = config.environment_id.as_deref().expect("a seeded id");
     let clock = Arc::new(ManualClock::new(fixture::at(10, 50)));
@@ -105,7 +105,7 @@ fn build_seeded(dir: &Path, config: &DaemonConfig) {
         |writer| {
             let seeded = writer.internal(|tx| {
                 tx.install_providers(catalog);
-                fixture::seed_records(tx)
+                fixture::seed_template(tx)
             })?;
             seeded.map_err(|issue| DaemonError::Invalid(format!("seed rejected: {issue:?}")))
         },

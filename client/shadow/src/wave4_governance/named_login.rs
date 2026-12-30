@@ -60,16 +60,16 @@ pub(super) fn ensure_not_signing_in(w: &World, id: &str) -> Result<(), Rejection
     }
 }
 
-/// The daemon's checks of a new source: its id is free and names no account of another harness, no enabled account has its login, and its name is not signing in.
+/// The daemon's checks of a new source: its id has no source and names no account of another harness, no enabled account has its login, and its name is not signing in.
 pub(super) fn admit_added_source(
     w: &World,
     source: &v1::AccountSource,
     id: &str,
 ) -> Result<(), Rejection> {
-    account_sync::ensure_harness_fits(w, source, id)?;
     if w.governance.sources.contains_key(id) {
         return Err(issue(v1::IssueCode::RevisionConflict));
     }
+    account_sync::ensure_harness_fits(w, &source.harness_key, id)?;
     if source.enabled
         && let Some(active) = w.governance.active_alias(source, id)
     {
@@ -78,9 +78,10 @@ pub(super) fn admit_added_source(
     ensure_not_signing_in(w, id)
 }
 
+/// The daemon's check of a new account's id: no source and no account holds it, in any case.
 fn ensure_id_free(w: &World, id: &str) -> Result<(), Rejection> {
-    let mut taken = w.governance.sources.keys().chain(w.accounts.keys());
-    if taken.any(|other| other.eq_ignore_ascii_case(id)) {
+    let same = |other: &String| other.eq_ignore_ascii_case(id);
+    if w.governance.sources.keys().any(same) || w.accounts.keys().any(same) {
         let mut rejection = issue(v1::IssueCode::RevisionConflict);
         rejection.winner = Some(v1::Ref {
             kind: SOURCE_REF_KIND.into(),

@@ -153,13 +153,6 @@ impl DesktopSession {
                 ToastUndoAction::RepinGrid { agent_id } => {
                     let _ = self.pin_to_grid(&agent_id, cx);
                 }
-                ToastUndoAction::ReconnectAccount {
-                    harness_key,
-                    account_id,
-                    pool_key,
-                } => {
-                    self.reconnect_account(&harness_key, &account_id, pool_key, cx);
-                }
                 ToastUndoAction::OpenThread { mission_id } => self.select_mission(mission_id, cx),
             }
         }

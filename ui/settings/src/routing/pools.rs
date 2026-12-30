@@ -89,7 +89,7 @@ pub(super) fn render_accounts_card(
     let rows: Vec<AnyElement> = accounts
         .iter()
         .map(|account| {
-            let row = pool_account::render_account(session, account, narrow, now, bump, cx);
+            let row = pool_account::render_account(account, narrow, now, bump, cx);
             let anchor = match &session.settings_anchor {
                 Some(SettingsAnchor::Account(id)) if account.answers_to(id) => id.clone(),
                 _ => account.row.id.clone(),

@@ -606,3 +606,16 @@ async fn an_account_whose_name_is_signing_in_is_not_added() {
     ])
     .await;
 }
+
+/// `Add` adds Antigravity accounts, so these ids belong to accounts of another harness.
+#[tokio::test]
+async fn an_id_that_has_a_source_is_taken_for_every_harness() {
+    table(&[
+        (Add("codex-team"), "RevisionConflict"),
+        (Start(Me, "codex", "Team"), "RevisionConflict"),
+        (Add("codex-work"), "Completed"),
+        (Start(Me, "codex", "Work"), "RevisionConflict"),
+        (Accounts, "[(\"codex-work\", "),
+    ])
+    .await;
+}

@@ -49,6 +49,30 @@ impl ShadowControls {
         let mut w = self.shared.world.lock();
         std::mem::replace(&mut w.governance.seeded_unlisted, !listed) == listed
     }
+
+    /// Removes an account's source but keeps the account, to stand for corruption; `false` when it had none.
+    pub fn drop_account_source(&self, account_id: &str) -> bool {
+        let mut w = self.shared.world.lock();
+        w.governance.seeded.remove(account_id);
+        w.governance.sources.remove(account_id).is_some()
+    }
+}
+
+impl World {
+    /// Whether a disconnected account's source is on; one that is missing or of another harness is refused.
+    pub(crate) fn reconnect_source_enabled(&self, account_id: &str) -> Result<bool, Rejection> {
+        let Some(source) = self.governance.sources.get(account_id) else {
+            report_missing_source(account_id);
+            return Err(issue(v1::IssueCode::NotFound));
+        };
+        ensure_harness_fits(self, &source.harness_key, account_id)?;
+        Ok(source.enabled)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn edit_source(&mut self, id: &str, change: fn(&mut v1::AccountSource)) {
+        change(self.governance.sources.get_mut(id).expect("a source"));
+    }
 }
 
 /// Seeds the source of an account that already exists: its own home, or a keyed endpoint at `keyed_endpoint`.
@@ -88,13 +112,9 @@ pub(crate) fn seed_account_source(
     w.governance.seeded.insert(account_id.to_owned());
 }
 
-/// The daemon's check that a new source's id does not name an account of another harness.
-pub(super) fn ensure_harness_fits(
-    w: &World,
-    source: &v1::AccountSource,
-    id: &str,
-) -> Result<(), Rejection> {
-    let harness_key = harness_for_provider(&source.harness_key);
+/// The daemon's check that `id` names no account of a harness other than the provider's.
+pub(super) fn ensure_harness_fits(w: &World, provider: &str, id: &str) -> Result<(), Rejection> {
+    let harness_key = harness_for_provider(provider);
     match w.accounts.get(id) {
         Some(rec) if rec.account.harness_key != harness_key => {
             Err(issue(v1::IssueCode::InvalidArgument))
@@ -271,5 +291,53 @@ mod tests {
         let account = w.accounts[ACCOUNT_CLAUDE_MAX].account.clone();
         assert_eq!(account.status, Some(Status::AccountStatusActive as i32));
         assert_eq!(w.harnesses[HARNESS_CLAUDE].account_count, 2);
+    }
+
+    #[test]
+    fn an_id_with_a_source_conflicts_before_its_harness_is_compared() {
+        use super::super::named_login::{add_named_account, admit_added_source};
+        use akort_accounts::account_name::named_account;
+
+        let controls = atlas();
+        let mut w = controls.shared.world.lock();
+        let row = source(&w, ACCOUNT_CLAUDE_MAX);
+        let added = |w: &World, provider: &str| {
+            let wanted = v1::AccountSource {
+                harness_key: provider.into(),
+                upstream_identity: "someone-else".into(),
+                ..row.clone()
+            };
+            admit_added_source(w, &wanted, ACCOUNT_CLAUDE_MAX).map_err(|refused| refused.code())
+        };
+        let named = |w: &mut World| {
+            let account = named_account("claude", "Max").expect("a name");
+            assert_eq!(account.account_id, ACCOUNT_CLAUDE_MAX);
+            add_named_account(w, "claude", account)
+                .map(|_| ())
+                .map_err(|refused| refused.code())
+        };
+        let conflict = Err(v1::IssueCode::RevisionConflict);
+        let foreign = Err(v1::IssueCode::InvalidArgument);
+
+        assert_eq!(added(&w, "claude"), conflict);
+        assert_eq!(added(&w, "codex"), conflict);
+        let max = w.accounts.get_mut(ACCOUNT_CLAUDE_MAX).expect("max");
+        max.account.harness_key = "codex".into();
+        assert_eq!(named(&mut w), conflict);
+
+        w.governance.sources.remove(ACCOUNT_CLAUDE_MAX);
+        assert_eq!(added(&w, "claude"), foreign);
+        assert_eq!(added(&w, "codex"), Ok(()));
+        assert_eq!(named(&mut w), conflict, "a sign-in's name must be free");
+    }
+
+    #[test]
+    fn a_dropped_source_leaves_its_account() {
+        let controls = atlas();
+        assert!(controls.drop_account_source(ACCOUNT_CLAUDE_MAX));
+        assert!(!controls.drop_account_source(ACCOUNT_CLAUDE_MAX));
+        let w = controls.shared.world.lock();
+        assert!(w.accounts.contains_key(ACCOUNT_CLAUDE_MAX));
+        assert!(!w.governance.sources.contains_key(ACCOUNT_CLAUDE_MAX));
     }
 }

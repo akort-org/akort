@@ -25,7 +25,6 @@ service RoutingService {
 
   rpc RegisterHarness(RegisterHarnessRequest) returns (Receipt);
   rpc DiscoverModels(DiscoverModelsRequest) returns (Receipt);
-  rpc ConnectAccount(ConnectAccountRequest) returns (Receipt);
   rpc SetFallbackPolicy(SetFallbackPolicyRequest) returns (Receipt);
   rpc Failback(FailbackRequest) returns (Receipt);
   rpc UpdateRole(UpdateRoleRequest) returns (Receipt);
@@ -443,11 +442,6 @@ message RegisterHarnessRequest {
 
 message DiscoverModelsRequest {
   CommandMeta meta = 1;
-}
-
-message ConnectAccountRequest {
-  CommandMeta meta = 1;
-  Ref host_profile_ref = 2;
 }
 
 message SetFallbackPolicyRequest {

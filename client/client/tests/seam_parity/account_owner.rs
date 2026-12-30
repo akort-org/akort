@@ -74,14 +74,15 @@ async fn answers(host: &Host) -> Vec<(&'static str, String)> {
         harness_key: "codex".into(),
         source_ids: Vec::new(),
     };
-    let connect = v1::ConnectAccountRequest {
-        meta: from_phone(),
-        host_profile_ref: Some(v1::Ref {
-            kind: HARNESS_CODEX.into(),
-            id: "acct-phone".into(),
-            ..Default::default()
-        }),
+    let move_main = |status: v1::AccountLifecycleStatus| v1::SetAccountStatusRequest {
+        harness_id: HARNESS_ANTIGRAVITY.into(),
+        account_id: ACCOUNT_ANTIGRAVITY_MAIN.into(),
+        status: Some(status as i32),
+        drain_policy: Some(v1::AccountDrainPolicy::AccountDrainKeepPins as i32),
+        idempotency_key: akort_proto::new_request_id(),
     };
+    let disconnect = move_main(v1::AccountLifecycleStatus::AccountStatusDisconnected);
+    let reconnect = move_main(v1::AccountLifecycleStatus::AccountStatusActive);
     let status = v1::SetAccountStatusRequest {
         harness_id: HARNESS_CODEX.into(),
         account_id: ACCOUNT_NORTH.into(),
@@ -113,7 +114,8 @@ async fn answers(host: &Host) -> Vec<(&'static str, String)> {
         ("update", ask!(host, update_account_source, update)),
         ("remove", ask!(host, remove_account_source, remove)),
         ("reorder", ask!(host, reorder_account_sources, reorder)),
-        ("connect", ask!(host, connect_account, connect)),
+        ("disconnect", ask!(host, set_account_status, disconnect)),
+        ("reconnect", ask!(host, set_account_status, reconnect)),
         ("status", ask!(host, set_account_status, status)),
         ("list", format!("{:?}", listed.map_err(|e| e.to_string()))),
     ]
@@ -128,5 +130,10 @@ async fn a_paired_device_gets_the_daemons_answer_to_every_account_call() {
     assert!(differ.is_empty(), "{differ:#?}");
     for (call, answer) in &real[..4] {
         assert!(answer.contains("owner-only command"), "{call}: {answer}");
+    }
+    for call in ["disconnect", "reconnect"] {
+        let answer = real.iter().find(|(name, _)| *name == call);
+        let answer = &answer.expect("asked").1;
+        assert!(answer.starts_with("Completed"), "{call}: {answer}");
     }
 }

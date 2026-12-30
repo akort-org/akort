@@ -19,6 +19,7 @@ use axum::{Router, routing::post};
 use parking_lot::Mutex;
 
 use crate::common::{self, TestDir, assert_accepted, assert_rejected, owner};
+use v1::AccountLifecycleStatus as Status;
 
 mod delivery;
 mod owner_rows;
@@ -137,6 +138,22 @@ impl Host {
             source: Some(source),
         };
         self.daemon.submit(&owner(), request).await.expect("update")
+    }
+
+    async fn set_status(&self, harness: &str, account: &str, status: Status) -> v1::Receipt {
+        let request = v1::SetAccountStatusRequest {
+            idempotency_key: common::rid(),
+            harness_id: harness.into(),
+            account_id: account.into(),
+            status: Some(status as i32),
+            drain_policy: Some(v1::AccountDrainPolicy::AccountDrainKeepPins as i32),
+        };
+        self.daemon.submit(&owner(), request).await.expect("status")
+    }
+
+    fn account_status(&self, account: &str) -> Option<i32> {
+        self.daemon
+            .read(|state| state.get::<v1::Account>(account).and_then(|row| row.status))
     }
 
     /// The stored endpoint's address and the account's probe epoch.
@@ -495,25 +512,25 @@ async fn a_stored_address_that_can_never_route_is_neither_dispatched_to_nor_upda
     host.daemon.shutdown();
 }
 
-/// Both rewrite a source row from the flag, so both must spare an owner's.
+/// A start reads the flags and a reconnect clears the account's holds; neither may touch an owner's row.
 #[tokio::test]
-async fn connecting_an_account_or_starting_never_writes_a_flag_into_an_owners_row() {
+async fn reconnecting_an_account_or_starting_never_writes_a_flag_into_an_owners_row() {
     let host = Host::new("route-connect");
     let key = account_secret_ref(SecretScheme::Vault, "local_v1", ACCOUNT);
     host.add(GPU, Some(key)).await;
     host.start_with(&flags(FLAG)).await;
     let before = host.row().await;
-    let request = v1::ConnectAccountRequest {
-        meta: common::meta(common::local(), 0),
-        host_profile_ref: Some(v1::Ref {
-            kind: ids::HARNESS_LOCAL_V1.into(),
-            id: ACCOUNT.into(),
-            environment_id: ids::ENV_LOCAL.into(),
-            ..Default::default()
-        }),
-    };
-    let connected = host.daemon.submit(&owner(), request).await;
-    assert_accepted(&connected.expect("connect"));
+    for status in [
+        Status::AccountStatusDisconnected,
+        Status::AccountStatusActive,
+    ] {
+        assert_accepted(
+            &host
+                .set_status(ids::HARNESS_LOCAL_V1, ACCOUNT, status)
+                .await,
+        );
+        assert_eq!(host.account_status(ACCOUNT), Some(status as i32));
+    }
     assert_eq!(host.row().await, before);
     assert_eq!(host.stored().0.as_deref(), Some(FLAG));
     host.daemon.shutdown();

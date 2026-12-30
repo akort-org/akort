@@ -133,7 +133,6 @@ define_commands! {
         WithdrawMerge(WithdrawMergeRequest) => withdraw_merge,
         RegisterHarness(RegisterHarnessRequest) => register_harness,
         DiscoverModels(DiscoverModelsRequest) => discover_models,
-        ConnectAccount(ConnectAccountRequest) => connect_account,
         SetFallbackPolicy(SetFallbackPolicyRequest) => set_fallback_policy,
         Failback(FailbackRequest) => failback,
         UpdateRole(UpdateRoleRequest) => update_role,

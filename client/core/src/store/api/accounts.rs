@@ -10,28 +10,6 @@ use crate::store::{AkortStore, PagedList, ProviderListing};
 use crate::{staging, v1};
 
 impl AkortStore {
-    pub fn connect_account(
-        &self,
-        harness_key: &str,
-        account_id: &str,
-        pool_key: Option<&str>,
-    ) -> Rpc<v1::Receipt> {
-        let target = v1::Target {
-            entity_id: pool_key.map(str::to_owned),
-            ..self.target()
-        };
-        let request = v1::ConnectAccountRequest {
-            meta: self.meta(target, 0),
-            host_profile_ref: Some(v1::Ref {
-                kind: harness_key.to_owned(),
-                id: account_id.to_owned(),
-                revision: 0,
-                environment_id: self.inner.scope.environment_id.clone(),
-            }),
-        };
-        self.submit(Command::ConnectAccount(request))
-    }
-
     pub fn set_account_status(
         &self,
         harness_id: &str,

@@ -2286,7 +2286,6 @@ fn seed_routing(world: &mut World) {
         FallbackState {
             policy_id: POLICY_CODEX_POOL.to_owned(),
             primary_route: codex_route(),
-            primary_account: ACCOUNT_CODEX_STUDIO.to_owned(),
             chain_index: None,
             failback_pending: false,
         },

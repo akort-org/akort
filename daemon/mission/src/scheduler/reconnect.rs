@@ -1,0 +1,200 @@
+//! Reconnect: `SetAccountStatus(ACTIVE)` on a Disconnected account.
+
+use akort_proto::v1::{self, AccountHealth, AccountLifecycleStatus as Status, IssueCode};
+
+use super::pool_error;
+use crate::error::{invalid, issue, not_found};
+use crate::mission::{blockers, bump};
+use crate::routing::accounts;
+use crate::storage::{Accepted, Decision, Tx};
+
+const SOURCE_OFF_REASON: &str = "turn this account on first";
+
+/// Makes the Disconnected `account` Active with unknown health, if its source is enabled and of the same harness.
+pub(super) fn reconnect(tx: &mut Tx, account_id: &str, mut account: v1::Account) -> Decision {
+    let Some(source) = accounts::get(tx.sql, account_id).map_err(pool_error)? else {
+        tracing::error!(
+            code = "account_without_source",
+            account_id,
+            "an account has no account source; its reconnect is refused"
+        );
+        return Err(not_found());
+    };
+    if accounts::harness_for_provider(&source.provider) != account.harness_key {
+        tracing::error!(
+            code = "account_source_harness_mismatch",
+            account_id,
+            provider = %source.provider,
+            harness_key = %account.harness_key,
+            "an account's source belongs to another harness; its reconnect is refused"
+        );
+        return Err(invalid());
+    }
+    if !source.enabled {
+        tracing::warn!(
+            code = "reconnect_source_disabled",
+            account_id,
+            "a turned off account cannot reconnect"
+        );
+        return Err(issue(IssueCode::GateBlocked).with_reason(SOURCE_OFF_REASON));
+    }
+    match tx.internal().accounts.get_mut(account_id) {
+        Some(meta) => {
+            meta.outage_since_ms = None;
+            meta.retry_after_until_ms = None;
+        }
+        None => tracing::warn!(
+            code = "account_without_meta",
+            account_id,
+            "a reconnected account has no scheduler record; no outage or retry time to clear"
+        ),
+    }
+    account.status = Some(Status::AccountStatusActive as i32);
+    account.pending_status = None;
+    account.health = Some(AccountHealth::Unknown as i32);
+    account.measured_at = None;
+    let rev = bump(&mut account.r#ref);
+    let result = account.r#ref.clone();
+    tx.put(account);
+    blockers::account_freed(tx, account_id, None);
+    Ok(Accepted::completed(rev, result))
+}
+
+#[cfg(test)]
+mod tests {
+    use akort_proto::v1::AccountDrainPolicy;
+    use rusqlite::params;
+
+    use super::super::set_account_status;
+    use super::*;
+    use crate::error::Rejection;
+    use crate::state::{AccountMeta, DaemonState};
+    use crate::storage::run_detached;
+
+    const ID: &str = "work";
+
+    /// A Disconnected, unhealthy codex account with an outage and a retry time; `source` is its row's provider and switch.
+    fn disconnected(source: Option<(&str, bool)>) -> DaemonState {
+        let mut state = DaemonState::default();
+        state.internal.accounts.insert(
+            ID.into(),
+            AccountMeta {
+                pool_key: "second-pool".into(),
+                outage_since_ms: Some(1),
+                retry_after_until_ms: Some(i64::MAX),
+                ..Default::default()
+            },
+        );
+        decide(&mut state, source, |tx| {
+            let account = v1::Account {
+                r#ref: Some(tx.make_ref("accounts", ID, 4)),
+                harness_key: "codex".into(),
+                status: Some(Status::AccountStatusDisconnected as i32),
+                pending_status: Some(Status::AccountStatusDisconnected as i32),
+                health: Some(AccountHealth::Unhealthy as i32),
+                measured_at: Some(Default::default()),
+                ..Default::default()
+            };
+            tx.put(account);
+            Ok(Accepted::completed(4, None))
+        })
+        .expect("seeded");
+        state
+    }
+
+    /// Runs `command` on a fresh database, which holds only the source row.
+    fn decide(
+        state: &mut DaemonState,
+        source: Option<(&str, bool)>,
+        command: impl FnOnce(&mut Tx) -> Decision,
+    ) -> Decision {
+        run_detached(state, "env", chrono::Utc::now(), |tx| {
+            if let Some((provider, enabled)) = source {
+                tx.sql
+                    .execute(
+                        "INSERT INTO account_sources (account_id, provider, provider_account_id,
+                           source_kind, priority, enabled, refresh_owner, home_path, generation,
+                           created_at_ms, updated_at_ms)
+                         VALUES (?1, ?2, 'identity', 'local', 0, ?3, 'local_harness', '/home', 1, 0, 0)",
+                        params![ID, provider, enabled],
+                    )
+                    .expect("insert the source");
+            }
+            command(tx)
+        })
+        .expect("no storage error")
+    }
+
+    fn set(state: &mut DaemonState, source: Option<(&str, bool)>, status: Status) -> Decision {
+        let request = v1::SetAccountStatusRequest {
+            harness_id: "codex".into(),
+            account_id: ID.into(),
+            status: Some(status as i32),
+            drain_policy: Some(AccountDrainPolicy::AccountDrainKeepPins as i32),
+            idempotency_key: "key".into(),
+        };
+        decide(state, source, |tx| set_account_status(tx, &request))
+    }
+
+    fn reason(rejection: &Rejection) -> Option<&str> {
+        let provider = rejection.issue().provider.as_ref();
+        provider.map(|provider| provider.reason_code.as_str())
+    }
+
+    #[test]
+    fn reconnect_activates_the_account_and_forgets_its_old_health() {
+        let source = Some(("codex", true));
+        let mut state = disconnected(source);
+        let accepted = set(&mut state, source, Status::AccountStatusActive).expect("reconnected");
+        let account = state.get::<v1::Account>(ID).unwrap();
+        assert_eq!(accepted.phase, Some(v1::ReceiptPhase::Completed));
+        assert_eq!((accepted.revision, &accepted.result), (5, &account.r#ref));
+        assert_eq!(account.status, Some(Status::AccountStatusActive as i32));
+        assert_eq!(account.health, Some(AccountHealth::Unknown as i32));
+        assert_eq!((account.pending_status, account.measured_at), (None, None));
+        let meta = &state.internal.accounts[ID];
+        assert_eq!(meta.pool_key, "second-pool");
+        assert_eq!(
+            (meta.outage_since_ms, meta.retry_after_until_ms),
+            (None, None)
+        );
+    }
+
+    #[test]
+    fn a_refused_reconnect_changes_nothing() {
+        for (source, code, why) in [
+            (None, IssueCode::NotFound, None),
+            (Some(("claude", false)), IssueCode::InvalidArgument, None),
+            (
+                Some(("codex", false)),
+                IssueCode::GateBlocked,
+                Some("turn this account on first"),
+            ),
+        ] {
+            let mut state = disconnected(source);
+            let before = state.get::<v1::Account>(ID).cloned();
+            let refused = set(&mut state, source, Status::AccountStatusActive).unwrap_err();
+            assert_eq!(refused.code(), Some(code), "{source:?}");
+            assert_eq!(reason(&refused), why, "{source:?}");
+            assert_eq!(state.get::<v1::Account>(ID).cloned(), before);
+            let meta = &state.internal.accounts[ID];
+            assert_eq!(meta.outage_since_ms, Some(1), "{source:?}");
+            assert_eq!(meta.retry_after_until_ms, Some(i64::MAX), "{source:?}");
+        }
+    }
+
+    #[test]
+    fn a_disconnected_account_takes_no_other_status() {
+        let source = Some(("codex", true));
+        for status in [
+            Status::AccountStatusCooldown,
+            Status::AccountStatusDraining,
+            Status::AccountStatusDisabled,
+            Status::AccountStatusDisconnected,
+        ] {
+            let mut state = disconnected(source);
+            let refused = set(&mut state, source, status).unwrap_err();
+            assert_eq!(refused.code(), Some(IssueCode::GateBlocked), "{status:?}");
+        }
+    }
+}

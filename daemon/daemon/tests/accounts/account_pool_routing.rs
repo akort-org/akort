@@ -548,6 +548,40 @@ async fn p1_7_p2_9_label_edits_respect_moves_and_clearing_resets_the_account_lab
     daemon.shutdown();
 }
 
+#[tokio::test]
+async fn p1_7_an_account_without_a_source_is_never_taken_over_by_another_harness() {
+    const BARE: &str = "codex-bare";
+    let dir = TestDir::new("r5-p1-7-bare");
+    let state = dir.path().to_path_buf();
+    let daemon = common::open_seeded(&dir, clock());
+    daemon
+        .host(|tx| {
+            let mut bare = tx
+                .get::<v1::Account>(ids::ACCOUNT_NORTH)
+                .cloned()
+                .expect("codex account");
+            bare.r#ref = Some(tx.make_ref("accounts", BARE, 1));
+            tx.put(bare);
+            Ok(())
+        })
+        .await
+        .expect("host")
+        .expect("put an account without a source");
+    let before = account(&daemon, BARE).expect("codex account");
+
+    let colliding = add_source(&daemon, wire_local(&state, BARE, "up-bare", 1, "Collider")).await;
+
+    common::assert_rejected(&colliding, v1::IssueCode::InvalidArgument);
+    let sources = common::count(
+        &daemon,
+        "SELECT COUNT(*) FROM account_sources WHERE account_id = 'codex-bare'",
+    );
+    assert_eq!(sources, 0);
+    assert!(!managed_home(&state, BARE).exists());
+    assert_eq!(account(&daemon, BARE), Some(before));
+    daemon.shutdown();
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn p1_4_add_account_source_syncs_routable_account_and_routes_by_priority_with_local_failover()

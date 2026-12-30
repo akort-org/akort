@@ -228,9 +228,9 @@ fn disconnecting_and_reconnecting_act_on_the_clicked_account(cx: &mut TestAppCon
     assert!(!page.has(format!("drain-{ACCOUNT_CODEX_STUDIO}")));
     page.click(format!("reconnect-{ACCOUNT_CODEX_STUDIO}"));
     page.settle("Studio reconnects", |s| {
-        s.accounts[ACCOUNT_CODEX_STUDIO].status != Some(Status::AccountStatusDisconnected as i32)
+        s.accounts[ACCOUNT_CODEX_STUDIO].status == Some(Status::AccountStatusActive as i32)
     });
-    assert_eq!(page.sent("connect_account"), 1);
+    assert_eq!(page.sent("set_account_status"), 2);
     assert_eq!(
         [ACCOUNT_NORTH, ACCOUNT_CODEX_TEAM].map(|id| page.status(id)),
         others

@@ -1,5 +1,6 @@
 //! Shadow ↔ loopback gRPC seam parity: each scenario runs the same `AkortStore` code on both `BackendMode`s and compares observations.
 
+mod account_lifecycle;
 mod account_owner;
 use crate::common;
 #[cfg(unix)]
@@ -3004,14 +3005,15 @@ struct PendingKeepsPinObs {
     pin_after_boundary: (String, u64),
 }
 
-async fn pending_keeps_pin_skips_failback_scenario(b: Backend) -> PendingKeepsPinObs {
+/// Uses up both Codex accounts under a next-turn failback policy, so the agent runs on the policy's Claude entry.
+async fn roll_events_onto_claude(b: &Backend) -> v1::Pin {
     let claude = local_route(HARNESS_CLAUDE, MODEL_CLAUDE_OPUS, POOL_CLAUDE);
     let mut policy = b.store.snapshot().policies[POLICY_CODEX_POOL].clone();
     policy.failback = Some(v1::FailbackPolicy::FailbackNextTurn as i32);
     let entry = v1::FallbackEntry {
         r#ref: None,
         ordinal: 1,
-        route: Some(claude.clone()),
+        route: Some(claude),
         trigger_override: None,
     };
     let set = b
@@ -3035,7 +3037,24 @@ async fn pending_keeps_pin_skips_failback_scenario(b: Backend) -> PendingKeepsPi
         s.pins.get(AGENT_EVENTS).is_some_and(|p| p.generation == 3)
     })
     .await;
-    let rolled = &s_roll.pins[AGENT_EVENTS];
+    s_roll.pins[AGENT_EVENTS].clone()
+}
+
+/// Adds an unrelated account; its row on the event stream comes after everything that happened before.
+async fn account_barrier(b: &Backend, id: &'static str) -> Arc<StoreSnapshot> {
+    let home = b.state_dir().join("accounts/antigravity").join(id);
+    let source = v1::AccountSource {
+        harness_key: "antigravity".into(),
+        ..local_source(id, &home)
+    };
+    let added = add_source(b, source).await;
+    assert_eq!(added.expect("barrier account").issue, None);
+    until(&b.store, move |s| s.accounts.contains_key(id)).await
+}
+
+async fn pending_keeps_pin_skips_failback_scenario(b: Backend) -> PendingKeepsPinObs {
+    let claude = local_route(HARNESS_CLAUDE, MODEL_CLAUDE_OPUS, POOL_CLAUDE);
+    let rolled = roll_events_onto_claude(&b).await;
     let rollover_pin = (rolled.account_key.clone(), rolled.generation);
     b.recover_quota(ACCOUNT_NORTH).await;
 
@@ -3065,16 +3084,7 @@ async fn pending_keeps_pin_skips_failback_scenario(b: Backend) -> PendingKeepsPi
     .await;
     let settled = s_done.receipts[&cid].clone();
     // A later account row on the same stream orders any stray failback pin before the read below.
-    let barrier = b
-        .store
-        .connect_account(HARNESS_CLAUDE, "acct-boundary-barrier", Some(POOL_CLAUDE))
-        .await
-        .expect("barrier account");
-    assert_eq!(phase(&barrier), v1::ReceiptPhase::Completed);
-    let s_end = until(&b.store, |s| {
-        s.accounts.contains_key("acct-boundary-barrier")
-    })
-    .await;
+    let s_end = account_barrier(&b, "acct-boundary-barrier").await;
     // A pending switch that resolves to the current pin still consumes the boundary, so failback waits for the next one.
     let pin_after_boundary = {
         let pin = &s_end.pins[AGENT_EVENTS];
@@ -3771,8 +3781,7 @@ struct LiveUiCommandsObs {
     approve_pr_ok: (v1::ReceiptPhase, Option<String>),
     run_ready_first: (v1::ReceiptPhase, u64, u64),
     run_ready_repeat: (v1::ReceiptPhase, u64),
-    reactivate_disconnected: (v1::ReceiptPhase, Option<v1::IssueCode>),
-    connect_account: (v1::ReceiptPhase, Option<i32>, Option<i32>, bool),
+    reconnect: (v1::ReceiptPhase, Option<i32>, Option<i32>, bool),
     failback_phase: v1::ReceiptPhase,
     failback_pin: (u64, String),
     failback_handoff: (Option<i32>, Option<i32>, String, String, u64),
@@ -3983,7 +3992,7 @@ async fn zero_stub_live_ui_commands_scenario(b: Backend) -> LiveUiCommandsObs {
         .await
         .expect("run_ready repeat");
 
-    // 9. connect_account vs set_account_status(Active) on Disconnected account
+    // 9. disconnect and reconnect an account
     let disc = b
         .store
         .set_account_status(
@@ -4001,7 +4010,7 @@ async fn zero_stub_live_ui_commands_scenario(b: Backend) -> LiveUiCommandsObs {
         })
     })
     .await;
-    let reactivate_blocked = b
+    let reconnected = b
         .store
         .set_account_status(
             HARNESS_CLAUDE,
@@ -4010,12 +4019,7 @@ async fn zero_stub_live_ui_commands_scenario(b: Backend) -> LiveUiCommandsObs {
             v1::AccountDrainPolicy::AccountDrainKeepPins,
         )
         .await
-        .expect("reactivate disconnected must be GateBlocked");
-    let reconnected = b
-        .store
-        .connect_account(HARNESS_CLAUDE, ACCOUNT_CLAUDE_MAX, Some(POOL_CLAUDE))
-        .await
-        .expect("connect_account");
+        .expect("reconnect claude-max");
     let s_reconn = until(&b.store, |s| {
         s.accounts.get(ACCOUNT_CLAUDE_MAX).is_some_and(|a| {
             a.status == Some(v1::AccountLifecycleStatus::AccountStatusActive as i32)
@@ -4075,8 +4079,7 @@ async fn zero_stub_live_ui_commands_scenario(b: Backend) -> LiveUiCommandsObs {
         approve_pr_ok: (phase(&ok_approve), approved_sha),
         run_ready_first: (phase(&rr1), rr1.revision, node_rev_after - node_rev_before),
         run_ready_repeat: (phase(&rr2), rr2.revision),
-        reactivate_disconnected: (phase(&reactivate_blocked), issue_code(&reactivate_blocked)),
-        connect_account: (
+        reconnect: (
             phase(&reconnected),
             reconnected_status,
             reconnected_health,
@@ -4164,11 +4167,7 @@ async fn zero_stub_live_ui_commands_parity() {
     assert_eq!(seen.run_ready_first, (v1::ReceiptPhase::Accepted, 1, 1));
     assert_eq!(seen.run_ready_repeat, (v1::ReceiptPhase::Accepted, 0));
     assert_eq!(
-        seen.reactivate_disconnected,
-        (v1::ReceiptPhase::Rejected, Some(v1::IssueCode::GateBlocked))
-    );
-    assert_eq!(
-        seen.connect_account,
+        seen.reconnect,
         (
             v1::ReceiptPhase::Completed,
             Some(v1::AccountLifecycleStatus::AccountStatusActive as i32),
@@ -5406,9 +5405,6 @@ struct PauseAdmissionBoundsObs {
     pause_pending_phase: v1::ReceiptPhase,
     pause_pending_mission_phase: Option<i32>,
     repeat_pause_blocked: (v1::ReceiptPhase, Option<v1::IssueCode>),
-    connect_wrong_pool_harness: (v1::ReceiptPhase, Option<v1::IssueCode>),
-    connect_wrong_account_harness: (v1::ReceiptPhase, Option<v1::IssueCode>),
-    codex_count_unchanged: bool,
     outage_explicit_account_blocked: (v1::ReceiptPhase, Option<v1::IssueCode>),
     outage_above_max_rejected: (v1::ReceiptPhase, Option<v1::IssueCode>),
 }
@@ -5436,19 +5432,6 @@ async fn pause_admission_bounds_scenario(b: Backend) -> PauseAdmissionBoundsObs 
         .pause_tree(MISSION_LIVE)
         .await
         .expect("repeat pause while pending");
-
-    let codex_count_before = b.store.snapshot().harnesses[HARNESS_CODEX].account_count;
-    let connect_wrong_pool = b
-        .store
-        .connect_account(HARNESS_CODEX, "acct-new-bad-pool", Some(POOL_CLAUDE))
-        .await
-        .expect("connect into wrong harness pool");
-    let connect_wrong_account = b
-        .store
-        .connect_account(HARNESS_CODEX, ACCOUNT_CLAUDE_MAX, Some(POOL_CODEX_ATLAS))
-        .await
-        .expect("connect existing account under wrong harness");
-    let codex_count_after = b.store.snapshot().harnesses[HARNESS_CODEX].account_count;
 
     b.micro_rate_limit(AGENT_EVENTS, ACCOUNT_NORTH, 30_000)
         .await;
@@ -5485,12 +5468,6 @@ async fn pause_admission_bounds_scenario(b: Backend) -> PauseAdmissionBoundsObs 
             phase(&repeat_pause_blocked),
             issue_code(&repeat_pause_blocked),
         ),
-        connect_wrong_pool_harness: (phase(&connect_wrong_pool), issue_code(&connect_wrong_pool)),
-        connect_wrong_account_harness: (
-            phase(&connect_wrong_account),
-            issue_code(&connect_wrong_account),
-        ),
-        codex_count_unchanged: codex_count_after == codex_count_before,
         outage_explicit_account_blocked: (phase(&outage_explicit), issue_code(&outage_explicit)),
         outage_above_max_rejected: (phase(&above_max), issue_code(&above_max)),
     };
@@ -5513,9 +5490,6 @@ async fn pause_resume_and_admission_and_outage_bounds_parity() {
         Some(v1::PausePhase::PausePending as i32)
     );
     assert_eq!(seen.repeat_pause_blocked, gate_blocked);
-    assert_eq!(seen.connect_wrong_pool_harness, invalid);
-    assert_eq!(seen.connect_wrong_account_harness, invalid);
-    assert!(seen.codex_count_unchanged);
     assert_eq!(seen.outage_explicit_account_blocked, gate_blocked);
     assert_eq!(seen.outage_above_max_rejected, invalid);
 }

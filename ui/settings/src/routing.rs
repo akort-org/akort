@@ -101,7 +101,7 @@ use gpui::{
 };
 use parking_lot::Mutex;
 
-use account_rows::{account_pool_key, account_quota_display, account_source_kind};
+use account_rows::{account_quota_display, account_source_kind};
 use add_source::AddSourceForm;
 use add_source_submit::{AddSourceSubmissionEntry, fail_add_source};
 use cooldown::CooldownTickerState;

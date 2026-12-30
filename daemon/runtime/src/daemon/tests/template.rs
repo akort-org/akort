@@ -170,7 +170,7 @@ fn assert_own_homes(daemon: &AkortDaemon) {
 }
 
 #[test]
-fn a_store_with_only_some_seeded_sources_is_refused() {
+fn a_seed_over_an_existing_source_is_refused() {
     let dir = TempDir::new("template-partial");
     let daemon = AkortDaemon::open(config(&dir, false)).expect("open a bare daemon");
     daemon.shutdown();
@@ -189,6 +189,55 @@ fn a_store_with_only_some_seeded_sources_is_refused() {
         .expect("a refusal");
     assert!(refused.to_string().contains("seed rejected"), "{refused}");
     assert!(!dir.0.join("accounts/claude/claude-max").exists());
+}
+
+#[test]
+fn a_seeded_store_with_a_missing_or_foreign_source_is_refused() {
+    let run = TempDir::new("template-damaged-run");
+    for (damage, left) in [
+        ("DELETE FROM account_sources", 0),
+        (
+            "DELETE FROM account_sources WHERE account_id = 'codex-team'",
+            6,
+        ),
+        (
+            "UPDATE account_sources SET provider = 'codex', generation = generation + 1 WHERE account_id = 'claude-max'",
+            7,
+        ),
+    ] {
+        for templated in [false, true] {
+            let dir = TempDir::new("template-damaged");
+            let daemon = match templated {
+                true => open_in(&run.0, config(&dir, true)),
+                false => AkortDaemon::open(config(&dir, true)),
+            }
+            .expect("open a seeded daemon");
+            daemon.shutdown();
+            drop(daemon);
+
+            let conn = Connection::open(dir.0.join(storage::DATABASE_FILE)).expect("open");
+            let guard: String = conn
+                .query_row(
+                    "SELECT sql FROM sqlite_master WHERE name = 'account_sources_never_deleted'",
+                    [],
+                    |row| row.get(0),
+                )
+                .expect("the delete guard");
+            conn.execute_batch(&format!(
+                "DROP TRIGGER account_sources_never_deleted; {damage}; {guard};"
+            ))
+            .expect("damage the sources");
+
+            let refused = AkortDaemon::open(config(&dir, true))
+                .err()
+                .unwrap_or_else(|| panic!("templated {templated}: opened after {damage}"));
+            assert!(refused.to_string().contains("seed rejected"), "{refused}");
+            let count: i64 = conn
+                .query_row("SELECT COUNT(*) FROM account_sources", [], |row| row.get(0))
+                .expect("count the sources");
+            assert_eq!(count, left, "nothing is refilled after {damage}");
+        }
+    }
 }
 
 #[test]

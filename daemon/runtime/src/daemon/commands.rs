@@ -243,7 +243,6 @@ commands! {
 
     RegisterHarnessRequest => harness::register_harness;
     DiscoverModelsRequest => harness::discover_models;
-    ConnectAccountRequest => scheduler::connect_account;
     SetFallbackPolicyRequest => scheduler::set_fallback_policy;
     FailbackRequest => scheduler::failback;
     UpdateRoleRequest => harness::update_role, auth |_r, _id| CommandAction::OwnerOnly("UpdateRoleRequest");

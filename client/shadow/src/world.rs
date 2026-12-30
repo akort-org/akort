@@ -217,7 +217,6 @@ pub(crate) struct AccountRec {
 pub(crate) struct FallbackState {
     pub policy_id: String,
     pub primary_route: v1::RouteTarget,
-    pub primary_account: String,
     pub chain_index: Option<u64>,
     pub failback_pending: bool,
 }

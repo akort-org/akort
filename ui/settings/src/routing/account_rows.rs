@@ -304,14 +304,6 @@ pub(super) fn account_quota_display(
     (quota_pct, resets_str, cache_str)
 }
 
-pub(super) fn account_pool_key(snapshot: &StoreSnapshot, harness_key: &str) -> Option<String> {
-    snapshot
-        .pools
-        .values()
-        .find(|p| p.harness_key == harness_key)
-        .map(|p| p.pool_key.clone())
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
