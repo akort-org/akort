@@ -117,6 +117,26 @@ class CheckDocTests(unittest.TestCase):
             with self.subTest(source):
                 self.assert_found(source, line)
 
+    def test_the_quick_filter_and_the_tokens_outside_attributes_miss_nothing(self):
+        for source, *lines in (
+            ("/// a\n///\n/// \tindented();\nfn f() {}\n", 3),
+            ("//! ~~~\n//! x\n//! ~~~\n", 1),
+            ("/** a\n\n~~~\nx\n~~~\n*/\nfn f() {}\n", 3),
+            ("/** a\n\n        indented();\n\nb\n*/\nfn f() {}\n", 3),
+            ("/*!\n\n    indented();\n\nb\n*/\n", 3),
+            ('#[doc="~~~\\nx\\n~~~"]\nfn f() {}\n', 1),
+            ('#[doc  =  r"~~~\nx\n~~~"]\nfn f() {}\n', 1),
+            ('#[doc = "a"]\n#[doc = ""]\n#[doc = "\\tindented();"]\nfn f() {}\n', 3),
+            (f"macro_rules! m {{ () => {{\n/// {FENCE}\n/// x\n/// {FENCE}\nfn f() {{}}\n}} }}\n", 2),
+            (f'macro_rules! m {{ () => {{\n#[doc = "{FENCE}\\nx\\n{FENCE}"]\nfn f() {{}}\n}} }}\n', 2),
+            ("macro_rules! m { ($d:expr) => { #[doc = $d] fn f() {} } }\n", 1),
+            (f'const S: &[u8] = br##"\n"# /// {FENCE}\n"##;\n/// {FENCE}\n/// x\n/// {FENCE}\nfn f() {{}}\n', 4),
+            (f'm!(xr"\\", "/*");\n/// {FENCE}\n/// x\n/// {FENCE}\nfn f() {{}}\n',),
+            (f'const G: &str = "src/**";\n/// {FENCE}\n/// x\n/// {FENCE}\nfn f() {{ let doc = 1; }}\n', 2),
+        ):
+            with self.subTest(source):
+                self.assert_found(source, *lines)
+
     def test_what_rustdoc_does_not_run(self):
         for source in (
             f"// {FENCE}\n// x\n// {FENCE}\n",
