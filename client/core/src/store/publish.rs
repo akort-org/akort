@@ -180,12 +180,13 @@ impl Inner {
         {
             let mut state = self.state.lock();
             let State { view, seen, .. } = &mut *state;
-            view.reduce_receipt(receipt, seen);
+            view.reduce_receipt(receipt.clone(), seen);
             state.commands.remove(&id);
             self.publish(&mut state);
         }
         let mut batch = LocalBatch::new(self.scope.clone());
         batch.remove_intents.push(id);
+        batch.settled.push(receipt);
         self.storage.commit(batch).await
     }
 

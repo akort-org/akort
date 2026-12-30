@@ -4,6 +4,8 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Weak};
 
 use parking_lot::Mutex;
+use prost::Message;
+use sha2::{Digest, Sha256};
 use tokio::sync::OwnedMutexGuard;
 
 use super::Inner;
@@ -29,6 +31,46 @@ impl RequestTurns {
             })
         };
         turn.lock_owned().await
+    }
+}
+
+/// What a caller asked for with its own request id: target, fences, delivery mode and body.
+pub(super) fn message_identity(request: &v1::SendRequest, thread_id: &str, body: &str) -> String {
+    let meta = request.meta.as_ref();
+    let target = meta.and_then(|meta| meta.target.as_ref());
+    // The mission and agent in the target are looked up in the snapshot, so they may differ between two equal calls.
+    let asked = v1::SendRequest {
+        meta: Some(v1::CommandMeta {
+            target: Some(v1::Target {
+                environment_id: target.map_or_else(String::new, |t| t.environment_id.clone()),
+                thread_id: Some(thread_id.to_owned()),
+                owner_epoch: target.map_or(0, |t| t.owner_epoch),
+                ..Default::default()
+            }),
+            expected_revision: meta.map_or(0, |meta| meta.expected_revision),
+            ..Default::default()
+        }),
+        delivery_mode: request.delivery_mode,
+        ..Default::default()
+    };
+    let mut hasher = Sha256::new();
+    hasher.update(asked.encode_length_delimited_to_vec());
+    hasher.update(body);
+    let digest = hasher.finalize();
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// The answer the host gives when an id returns with another request; nothing is sent for it.
+fn idempotency_conflict(id: &str, target: Option<v1::Target>) -> v1::Receipt {
+    v1::Receipt {
+        client_request_id: id.to_owned(),
+        target,
+        phase: Some(v1::ReceiptPhase::Rejected as i32),
+        issue: Some(v1::Issue {
+            code: Some(v1::IssueCode::IdempotencyConflict as i32),
+            ..Default::default()
+        }),
+        ..Default::default()
     }
 }
 
@@ -70,6 +112,26 @@ impl Inner {
                 intent.method
             ))
         })
+    }
+
+    /// Refuses an id that was first used for another request; an id whose first use is unknown is refused too.
+    pub(super) async fn check_identity(
+        &self,
+        id: &str,
+        identity: &str,
+        target: Option<v1::Target>,
+    ) -> Result<Option<v1::Receipt>, ClientError> {
+        let local = self.storage.load(self.scope.clone()).await?;
+        let first = local.identities.get(id);
+        if first.is_some_and(|first| first == identity) {
+            return Ok(None);
+        }
+        tracing::warn!(
+            client_request_id = %id,
+            is_first_use_known = first.is_some(),
+            "a request id returned with another message; it is refused"
+        );
+        Ok(Some(idempotency_conflict(id, target)))
     }
 
     /// Follows a committed outcome; only explicit absence permits resending an eligible identical intent.

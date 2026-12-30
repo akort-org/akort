@@ -1,6 +1,7 @@
 use crate::client::Rpc;
 use crate::command::Command;
 use crate::store::bounded::{rid, rrev};
+use crate::store::replay::message_identity;
 use crate::store::validate::require_text;
 use crate::store::{AkortStore, Inner, PendingPreview, QueueEdit, SendOptions};
 use crate::{ClientError, v1};
@@ -10,7 +11,7 @@ impl AkortStore {
         self.queue_message_fenced(thread_id, text, None, 0, 0)
     }
 
-    /// Queues a message; a non-zero fence must still match, and a repeated `client_request_id` never makes a second message.
+    /// Queues a message; a non-zero fence must still match, a repeated `client_request_id` never makes a second message, and one that returns with another message is rejected as an idempotency conflict.
     pub fn queue_message_fenced(
         &self,
         thread_id: &str,
@@ -42,6 +43,7 @@ impl AkortStore {
             delivery_mode: Some(v1::SendDeliveryMode::Queue as i32),
             ..Default::default()
         };
+        let identity = message_identity(&request, &thread_id, &text);
         let preview = PendingPreview::Queue {
             thread_id,
             text: text.clone(),
@@ -54,11 +56,18 @@ impl AkortStore {
                 None => None,
             };
             if let Some(id) = &repeatable {
+                let asked = request.meta.as_ref().and_then(|meta| meta.target.clone());
                 if let Some(command) = inner.recorded(id).await? {
+                    if let Some(refused) = inner.check_identity(id, &identity, asked).await? {
+                        return Ok(refused);
+                    }
                     shown.set_recorded(command.clone());
                     return inner.repeat(id, command).await;
                 }
                 if let Some(receipt) = inner.find_receipt(id).await? {
+                    if let Some(refused) = inner.check_identity(id, &identity, asked).await? {
+                        return Ok(refused);
+                    }
                     inner.settle(receipt.clone()).await?;
                     return Ok(receipt);
                 }
@@ -76,7 +85,8 @@ impl AkortStore {
                 )
                 .await?;
             request.message_ref = Some(message_ref);
-            Inner::submit_shown(shown, Command::Send(request)).await
+            let identity = repeatable.map(|_| identity);
+            Inner::submit_shown(shown, Command::Send(request), identity).await
         })
     }
 
@@ -246,7 +256,7 @@ impl AkortStore {
                 let staged = store.stage_for(purpose, target, text.into_bytes()).await?;
                 request.edit = Some(Edit::ReplaceMessageRef(staged));
             }
-            Inner::submit_shown(shown, Command::EditQueue(request)).await
+            Inner::submit_shown(shown, Command::EditQueue(request), None).await
         })
     }
 

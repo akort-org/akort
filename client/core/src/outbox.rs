@@ -4,6 +4,7 @@ use std::sync::Arc;
 use parking_lot::Mutex;
 
 use crate::client::Rpc;
+use crate::v1;
 
 /// Binds local state to one environment, paired principal and device.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -34,6 +35,8 @@ pub struct LocalState {
     pub cursors: BTreeMap<String, AppliedCursor>,
     pub intents: BTreeMap<String, PendingIntent>,
     pub setup_skipped: bool,
+    /// What a caller's own request ids were first used for, by id; kept after the request settles.
+    pub identities: BTreeMap<String, String>,
 }
 
 /// One atomic local write.
@@ -42,7 +45,12 @@ pub struct LocalBatch {
     pub scope: DeviceScope,
     pub put_cursors: Vec<AppliedCursor>,
     pub put_intents: Vec<PendingIntent>,
+    /// An intent removed without a receipt in `settled` was never taken, so its identity goes with it.
     pub remove_intents: Vec<String>,
+    /// The host's receipts of removed intents; storage that keeps its own copy of a request settles it in this same write.
+    pub settled: Vec<v1::Receipt>,
+    /// `(client_request_id, identity)` of recorded intents whose caller may repeat the id.
+    pub put_identities: Vec<(String, String)>,
     /// `None` leaves the stored choice as it is.
     pub setup_skipped: Option<bool>,
 }
@@ -54,6 +62,8 @@ impl LocalBatch {
             put_cursors: Vec::new(),
             put_intents: Vec::new(),
             remove_intents: Vec::new(),
+            settled: Vec::new(),
+            put_identities: Vec::new(),
             setup_skipped: None,
         }
     }
@@ -104,8 +114,12 @@ impl DeviceStorage for MemoryDeviceStorage {
                     .intents
                     .insert(intent.client_request_id.clone(), intent);
             }
+            state.identities.extend(batch.put_identities);
             for id in batch.remove_intents {
                 state.intents.remove(&id);
+                if !batch.settled.iter().any(|r| r.client_request_id == id) {
+                    state.identities.remove(&id);
+                }
             }
             if let Some(skipped) = batch.setup_skipped {
                 state.setup_skipped = skipped;
