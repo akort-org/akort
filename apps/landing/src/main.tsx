@@ -7,13 +7,19 @@ import "./styles/hero.css";
 import "./styles/economics.css";
 import "./styles/bento.css";
 import "./styles/install.css";
+import "./styles/design.css";
+import "./styles/docs.css";
 import { App } from "./App";
+import { loadPageContent } from "./docs/content";
+import { matchRoute } from "./routes";
 
-const rootElement = document.getElementById("root");
-if (rootElement) {
+async function start(rootElement: HTMLElement) {
+  const route = matchRoute(window.location.pathname) ?? "/";
+  // The prerendered page is already on screen; hydration waits for the text it was made from.
+  await loadPageContent(route);
   const tree = (
     <StrictMode>
-      <App />
+      <App initialRoute={route} />
     </StrictMode>
   );
   if (rootElement.hasChildNodes() && rootElement.innerHTML.trim() !== "<!--app-html-->") {
@@ -22,3 +28,6 @@ if (rootElement) {
     createRoot(rootElement).render(tree);
   }
 }
+
+const rootElement = document.getElementById("root");
+if (rootElement) void start(rootElement);

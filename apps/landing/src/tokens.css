@@ -9,60 +9,25 @@
   Every text token is >= 4.5:1 on every surface, so any of them is safe for body copy.
 */
 
-@font-face {
-  font-family: "Inter";
-  font-style: normal;
-  font-weight: 400;
-  font-display: swap;
-  src: local("Inter Regular"), local("Inter-Regular"), local("Inter");
-}
+/*
+  Bundled variable fonts (Latin subset, SIL OFL 1.1, licences in src/fonts), so that every machine sets the same
+  type. Inter keeps its optical-size axis: large headings get the tighter display cut.
+*/
 
 @font-face {
   font-family: "Inter";
   font-style: normal;
-  font-weight: 500;
+  font-weight: 400 700;
   font-display: swap;
-  src: local("Inter Medium"), local("Inter-Medium");
-}
-
-@font-face {
-  font-family: "Inter";
-  font-style: normal;
-  font-weight: 600;
-  font-display: swap;
-  src: local("Inter SemiBold"), local("Inter-SemiBold");
-}
-
-@font-face {
-  font-family: "Inter";
-  font-style: normal;
-  font-weight: 700;
-  font-display: swap;
-  src: local("Inter Bold"), local("Inter-Bold");
+  src: url("./fonts/inter-latin-var.woff2") format("woff2");
 }
 
 @font-face {
   font-family: "JetBrains Mono";
   font-style: normal;
-  font-weight: 400;
+  font-weight: 400 600;
   font-display: swap;
-  src: local("JetBrains Mono Regular"), local("JetBrainsMono-Regular"), local("JetBrains Mono");
-}
-
-@font-face {
-  font-family: "JetBrains Mono";
-  font-style: normal;
-  font-weight: 500;
-  font-display: swap;
-  src: local("JetBrains Mono Medium"), local("JetBrainsMono-Medium");
-}
-
-@font-face {
-  font-family: "JetBrains Mono";
-  font-style: normal;
-  font-weight: 600;
-  font-display: swap;
-  src: local("JetBrains Mono SemiBold"), local("JetBrainsMono-SemiBold");
+  src: url("./fonts/jetbrains-mono-latin-var.woff2") format("woff2");
 }
 
 :root {
