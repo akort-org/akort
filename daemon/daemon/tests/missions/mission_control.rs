@@ -1390,6 +1390,7 @@ mod stop_and_steer {
         OUTBOX_KIND_CANCEL_TURN, OUTBOX_KIND_SEND, cancel_intent_key, send_intent_key,
     };
     use akort_daemon::process::{Liveness, ProcessHost, ProcfsHost};
+    use akort_daemon::routing::accounts::{SourceBinding, register_source};
     use akort_daemon::state::{
         AccountEndpoint, AccountMeta, ActiveAttempt, AgentMeta, AttemptKey, AttemptKind,
         AttemptPhase, DaemonState,
@@ -1701,6 +1702,15 @@ mod stop_and_steer {
                     ..Default::default()
                 },
             );
+            // "acp" is no account provider, so its account can have no source.
+            let source = match harness {
+                "acp" => None,
+                "local-v1" => Some(("local_v1", SourceBinding::Endpoint("http://127.0.0.1:9"))),
+                provider => Some((provider, SourceBinding::OwnHome)),
+            };
+            if let Some((provider, binding)) = source {
+                register_source(tx, provider, "acct", "acct", 0, binding).expect("source");
+            }
             let route = v1::RouteTarget {
                 harness_key: harness.into(),
                 model_key: "model".into(),
@@ -3626,6 +3636,15 @@ mod stop_and_steer {
                     ..Default::default()
                 },
             );
+            register_source(
+                tx,
+                "codex",
+                alternate_account,
+                alternate_account,
+                1,
+                SourceBinding::OwnHome,
+            )
+            .expect("source");
             tx.put(v1::FallbackPolicy {
                 r#ref: Some(tx.make_ref("policies", policy_id, 1)),
                 scope: Some(v1::fallback_policy::Scope::MissionId(MISSION.into())),

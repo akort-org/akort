@@ -14,6 +14,8 @@ use akort_gpui::views::routing::{LocalLoginUiState, local_login_state};
 use gpui::{Bounds, Modifiers, MouseButton, Pixels, TestAppContext, point, px, size};
 
 const SOURCES: [&str; 2] = ["src-first", "src-second"];
+/// The seeded Codex accounts in their sign-in order.
+const SEEDED: [&str; 3] = [ACCOUNT_NORTH, ACCOUNT_CODEX_TEAM, ACCOUNT_CODEX_STUDIO];
 
 fn leak(id: String) -> &'static str {
     Box::leak(id.into_boxed_str())
@@ -110,16 +112,20 @@ impl<'a> Page<'a> {
                 .update(&mut self.h.vcx, |s, cx| s.add_account_source(source, cx));
         }
         self.settle("sources are listed", |s| {
-            SOURCES.iter().all(|id| s.account_sources.contains_key(*id))
+            SOURCES
+                .iter()
+                .all(|id| s.account_sources.contains_key(*id) && s.accounts.contains_key(*id))
         });
     }
 
-    fn settle_order(&mut self, expected: [&str; 2]) {
+    /// Waits until the added sign-ins stand in this order, before the seeded ones.
+    fn settle_order(&mut self, added: [&str; 2]) {
+        let expected = added.into_iter().chain(SEEDED).collect::<Vec<_>>();
         self.settle(&format!("order {expected:?}"), |s| {
             s.account_sources_for_harness("codex")
                 .iter()
                 .filter_map(|source| source.r#ref.as_ref().map(|r| r.id.as_str()))
-                .eq(expected)
+                .eq(expected.iter().copied())
         });
     }
 }
@@ -234,6 +240,10 @@ fn disconnecting_and_reconnecting_act_on_the_clicked_account(cx: &mut TestAppCon
 #[gpui::test]
 fn a_folder_is_shown_only_for_the_account_it_was_reported_for(cx: &mut TestAppContext) {
     let mut page = Page::open(cx);
+    for id in SEEDED {
+        assert!(page.has(format!("acct-path-{id}")), "{id}");
+    }
+    page.overlay(|s| s.account_sources = Arc::default());
     assert!(!page.has(format!("acct-path-{ACCOUNT_CODEX_TEAM}")));
     page.overlay(|s| {
         Arc::make_mut(&mut s.account_sources).insert(
@@ -348,12 +358,6 @@ fn the_sign_in_order_keeps_every_action(cx: &mut TestAppContext) {
 fn a_sign_in_stops_and_resumes_the_account_it_belongs_to(cx: &mut TestAppContext) {
     let mut page = Page::open(cx);
     page.click("provider-sign-in-order");
-    page.overlay(|s| {
-        Arc::make_mut(&mut s.account_sources).insert(
-            ACCOUNT_CODEX_TEAM.to_owned(),
-            local_source(ACCOUNT_CODEX_TEAM),
-        );
-    });
     let north = page.status(ACCOUNT_NORTH);
     page.click(format!("source-drain-{ACCOUNT_CODEX_TEAM}"));
     page.settle("Team stops taking agents", |s| {
@@ -366,20 +370,18 @@ fn a_sign_in_stops_and_resumes_the_account_it_belongs_to(cx: &mut TestAppContext
 fn a_local_sign_in_stops_and_resumes_its_account(cx: &mut TestAppContext) {
     let mut page = Page::open(cx);
     page.visit(HARNESS_LOCAL_V1, Some(SettingsAnchor::SignInOrder));
+    // The host spells the provider "local_v1" on sign-ins and "local-v1" on accounts.
+    let snapshot = page.h.store.snapshot();
+    assert_eq!(
+        (
+            snapshot.account_sources[ACCOUNT_STUDIO_GPU]
+                .harness_key
+                .as_str(),
+            snapshot.accounts[ACCOUNT_STUDIO_GPU].harness_key.as_str(),
+        ),
+        ("local_v1", HARNESS_LOCAL_V1)
+    );
     for next in [Status::AccountStatusDraining, Status::AccountStatusActive] {
-        // The host spells the provider "local_v1" on sign-ins and "local-v1" on accounts.
-        page.overlay(|s| {
-            Arc::make_mut(&mut s.account_sources).insert(
-                ACCOUNT_STUDIO_GPU.to_owned(),
-                v1::AccountSource {
-                    harness_key: "local_v1".to_owned(),
-                    kind: Some(v1::AccountSourceKind::Custom as i32),
-                    home_path: None,
-                    base_url: Some("http://127.0.0.1:8000/v1".to_owned()),
-                    ..local_source(ACCOUNT_STUDIO_GPU)
-                },
-            );
-        });
         page.click(format!("source-drain-{ACCOUNT_STUDIO_GPU}"));
         page.settle("the local account changes", |s| {
             s.accounts[ACCOUNT_STUDIO_GPU].status == Some(next as i32)
@@ -478,6 +480,13 @@ fn links_open_and_mark_what_they_point_at(cx: &mut TestAppContext) {
     marked(&mut page, "unified-sources-refresh".to_owned());
 
     page.add_sources();
+    let added = SettingsAnchor::Account(SOURCES[0].to_owned());
+    page.visit("codex", Some(added));
+    marked(&mut page, format!("drain-{}", SOURCES[0]));
+
+    page.overlay(|s| {
+        Arc::make_mut(&mut s.accounts).remove(SOURCES[1]);
+    });
     let lone = SettingsAnchor::Account(SOURCES[1].to_owned());
     page.visit("codex", Some(lone));
     marked(
@@ -505,16 +514,16 @@ fn an_account_looks_the_same_here_and_in_the_accounts_table(cx: &mut TestAppCont
         (SOURCES[0], "Not checked yet", "Not reported", "—"),
         (ACCOUNT_NORTH, "Active", "38% used", "in 3h 13m"),
         (
-            ACCOUNT_CODEX_STUDIO,
-            "Out of quota",
-            "100% used",
-            "in 2h 25m",
-        ),
-        (
             ACCOUNT_CODEX_TEAM,
             "Not responding",
             "62% used",
             "in 2h 43m",
+        ),
+        (
+            ACCOUNT_CODEX_STUDIO,
+            "Out of quota",
+            "100% used",
+            "in 2h 25m",
         ),
     ];
     let mut last = px(0.0);

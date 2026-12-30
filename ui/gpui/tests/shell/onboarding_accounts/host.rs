@@ -337,6 +337,11 @@ impl Setup {
         let host = Arc::new(host);
         let (client, store, mission_id) = rt.block_on(async {
             let connected = connect(BackendMode::Shadow).await.expect("shadow connects");
+            let shadow = connected.shadow.as_ref().expect("the demo host");
+            assert!(
+                shadow.list_seeded_sources(false),
+                "a first run has no accounts"
+            );
             let client = Arc::new(ScriptedClient {
                 inner: connected.client.clone(),
                 host: host.clone(),

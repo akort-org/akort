@@ -11,7 +11,7 @@ use crate::clock::{ManualClock, digest_hex};
 use crate::daemon::{AkortDaemon, DaemonConfig};
 use crate::error::DaemonError;
 use crate::fixture;
-use crate::storage::{DATABASE_FILE, Store};
+use crate::storage::{DATABASE_FILE, OpenOptions, Store};
 use crate::test_support::TempDir;
 
 /// The temp folder of one run of `scripts/test.sh`, deleted when it ends, so no template outlives its schema.
@@ -80,17 +80,37 @@ fn publish(run: &Path, template: &Path, build: impl FnOnce(&Path)) {
         .unwrap_or_else(|error| panic!("publish {template:?}: {error}"));
 }
 
+/// Seeds all but the account sources: each daemon's own open registers those on its own state dir.
 fn build_seeded(dir: &Path, config: &DaemonConfig) {
-    let environment = config.environment_id.clone().expect("a seeded id");
+    let environment = config.environment_id.as_deref().expect("a seeded id");
+    let clock = Arc::new(ManualClock::new(fixture::at(10, 50)));
     let daemon = AkortDaemon::open(
         DaemonConfig::new(dir)
             .with_environment(environment, config.environment_name.clone())
-            .with_clock(Arc::new(ManualClock::new(fixture::at(10, 50))))
-            .with_account_providers(Arc::clone(&config.account_providers))
-            .with_atlas_seed(),
+            .with_clock(clock.clone())
+            .with_account_providers(Arc::clone(&config.account_providers)),
     )
     .expect("open the seeded template");
     daemon.shutdown();
+    drop(daemon);
+    let catalog = Arc::clone(config.account_providers.catalog());
+    let store = Store::open(
+        OpenOptions {
+            state_dir: dir,
+            environment_id: Some(environment),
+            clock,
+            outbox_notify: Default::default(),
+            mesh: Default::default(),
+        },
+        |writer| {
+            let seeded = writer.internal(|tx| {
+                tx.install_providers(catalog);
+                fixture::seed_records(tx)
+            })?;
+            seeded.map_err(|issue| DaemonError::Invalid(format!("seed rejected: {issue:?}")))
+        },
+    );
+    drop(store.expect("seed the template"));
     let conn = Connection::open(dir.join(DATABASE_FILE)).expect("open the template");
     let removed = conn
         .execute("DELETE FROM meta WHERE key = ?1", [ROTATION_KEY])

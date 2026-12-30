@@ -85,8 +85,12 @@ enum Host {
     Real(Live),
 }
 
+type AccountRow = (String, String, u32, bool);
+
 struct Run {
     host: Host,
+    /// What the host listed before any sign-in.
+    seeded: Vec<AccountRow>,
     started: Vec<(Who, v1::LaunchLocalAccountLoginRequest)>,
     held: Option<oneshot::Sender<()>>,
 }
@@ -123,11 +127,27 @@ impl Run {
             };
             accounts::set_local_login_config(live.daemon.state_dir(), config);
         }
-        Self {
+        let mut run = Self {
             host,
+            seeded: Vec::new(),
             started: Vec::new(),
             held: None,
-        }
+        };
+        run.seeded = run.listed().await;
+        let ids: Vec<_> = run.seeded.iter().map(|row| row.0.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                ACCOUNT_ANTIGRAVITY_MAIN,
+                ACCOUNT_CLAUDE_MAX,
+                ACCOUNT_CLAUDE_TEAM,
+                ACCOUNT_NORTH,
+                ACCOUNT_CODEX_TEAM,
+                ACCOUNT_CODEX_STUDIO,
+                ACCOUNT_STUDIO_GPU,
+            ]
+        );
+        run
     }
 
     fn hold_file(live: &Live) -> PathBuf {
@@ -259,7 +279,7 @@ impl Run {
         }
     }
 
-    async fn accounts(&self) -> String {
+    async fn listed(&self) -> Vec<AccountRow> {
         let request = v1::ListAccountSourcesRequest::default();
         let listed = match &self.host {
             Host::Demo(backend, _) => within(backend.list_account_sources(request)).await,
@@ -270,8 +290,19 @@ impl Run {
             }
         };
         let rows = listed.expect("listed").rows.into_iter();
-        let rows = rows.map(|row| (rid(&row.r#ref), row.label, row.priority, row.enabled));
-        format!("{:?}", rows.collect::<Vec<_>>())
+        rows.map(|row| (rid(&row.r#ref), row.label, row.priority, row.enabled))
+            .collect()
+    }
+
+    /// The accounts added since the start; the seeded ones must still be listed unchanged.
+    async fn accounts(&self) -> String {
+        let (seeded, added): (Vec<_>, Vec<_>) = self
+            .listed()
+            .await
+            .into_iter()
+            .partition(|row| self.seeded.contains(row));
+        assert_eq!(seeded, self.seeded);
+        format!("{added:?}")
     }
 
     async fn step(&mut self, step: Step) -> String {
@@ -388,7 +419,7 @@ async fn a_good_code_adds_the_account() {
         (Ask(Me, 2, GOOD), "Finishing"),
         (Until(2, S::Ended), "Ended"),
         (Receipt(2), "Completed"),
-        (Accounts, "\"Private\", 1, true"),
+        (Accounts, "\"Private\", 102, true"),
     ])
     .await;
 }
@@ -541,10 +572,10 @@ async fn a_renewal_settles_its_receipt_and_keeps_the_account() {
         (Ask(Me, 6, BAD), "Finishing"),
         (Until(6, S::Ended), "Ended"),
         (Receipt(6), "Failed r0 None Some((ProviderFailure"),
-        (Accounts, "[(\"antigravity-work\", \"Work\", 0, true)]"),
+        (Accounts, "[(\"antigravity-work\", \"Work\", 101, true)]"),
         (Ask(Me, 4, GOOD), "Finishing"),
         (Until(4, S::Ended), "Ended"),
-        (Accounts, "\"Private\", 1, true"),
+        (Accounts, "\"Private\", 102, true"),
     ])
     .await;
 }

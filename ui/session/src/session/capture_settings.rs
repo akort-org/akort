@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use akort_accounts::account_name::named_account;
 use akort_client::shadow::atlas::{
-    ACCOUNT_CODEX_TEAM, HARNESS_ANTIGRAVITY, HARNESS_CODEX, PROJECT_ATLAS,
+    ACCOUNT_ANTIGRAVITY_MAIN, ACCOUNT_CODEX_TEAM, HARNESS_ANTIGRAVITY, HARNESS_CODEX, PROJECT_ATLAS,
 };
 use akort_client::{AkortStore, ClientError};
 
@@ -56,7 +56,6 @@ impl DesktopSession {
         };
         match stem {
             "settings-provider" => {
-                shadow.seed_account_homes(HARNESS_CODEX);
                 self.read_from_host(stem, async |store| {
                     store.refresh_account_sources().await.map(|_| ())
                 });
@@ -80,16 +79,13 @@ impl DesktopSession {
                 });
             }
             "settings-renew-paste-code" => {
-                shadow.seed_account_homes(HARNESS_ANTIGRAVITY);
                 self.read_from_host(stem, async |store| store.refresh_account_sources().await);
                 let provider = self.demo_provider(HARNESS_ANTIGRAVITY);
-                let sources = self.account_sources_for_harness(&provider);
-                let source_id = sources
-                    .into_iter()
-                    .find_map(|source| Some(source.r#ref.as_ref()?.id.clone()));
-                match source_id {
-                    Some(id) => self.capture_waiting_renewal(stem, provider, &id),
-                    None => tracing::warn!(stem, "the demo has no account to renew"),
+                let id = ACCOUNT_ANTIGRAVITY_MAIN;
+                if self.snapshot.account_sources.contains_key(id) {
+                    self.capture_waiting_renewal(stem, provider, id);
+                } else {
+                    tracing::warn!(stem, "the demo has no account to renew");
                 }
             }
             "settings-add-account-held" => {
@@ -122,10 +118,14 @@ impl DesktopSession {
         self.read_from_host(stem, async |store| store.refresh_account_sources().await);
     }
 
-    /// The board before this one may have left the simulated machine without Antigravity.
+    /// Undoes what the board before left on the simulated machine, which has no accounts yet on the boards of a first run.
     pub(super) fn release_held_provider(&mut self, stem: &str) {
-        let released = self.shadow.as_ref();
-        if released.is_some_and(|shadow| shadow.release_provider()) {
+        let Some(shadow) = self.shadow.as_ref() else {
+            return;
+        };
+        let released = shadow.release_provider();
+        let relisted = shadow.list_seeded_sources(!stem.starts_with("w2-onboarding"));
+        if released || relisted {
             self.read_from_host(stem, async |store| store.refresh_account_sources().await);
         }
     }

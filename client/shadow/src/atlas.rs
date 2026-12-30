@@ -2202,6 +2202,31 @@ fn seed_routing(world: &mut World) {
             h.account_count += 1;
         }
     }
+    let studio_endpoint = Some("https://studio-gpu.example/v1");
+    for (provider, account, label, priority, keyed_endpoint) in [
+        ("claude", ACCOUNT_CLAUDE_MAX, "Max", 100, None),
+        ("claude", ACCOUNT_CLAUDE_TEAM, "Team", 101, None),
+        ("codex", ACCOUNT_NORTH, "North", 100, None),
+        ("codex", ACCOUNT_CODEX_TEAM, "Team", 101, None),
+        ("codex", ACCOUNT_CODEX_STUDIO, "Studio", 102, None),
+        ("antigravity", ACCOUNT_ANTIGRAVITY_MAIN, "Main", 100, None),
+        (
+            "local_v1",
+            ACCOUNT_STUDIO_GPU,
+            "Studio GPU",
+            100,
+            studio_endpoint,
+        ),
+    ] {
+        super::wave4_governance::seed_account_source(
+            world,
+            provider,
+            account,
+            label,
+            priority,
+            keyed_endpoint,
+        );
+    }
     for (key, used, resets) in [
         (ACCOUNT_NORTH, 0.38, at(14, 0)),
         (ACCOUNT_CODEX_TEAM, 0.62, at(13, 30)),

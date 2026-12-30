@@ -265,6 +265,15 @@ async fn remote_harness_commit_leaves_routes_unpinned_and_preserves_existing_pre
                     ..Default::default()
                 },
             );
+            crate::routing::accounts::register_source(
+                tx,
+                "claude",
+                "acct-remote",
+                "Remote Account",
+                0,
+                crate::routing::accounts::SourceBinding::OwnHome,
+            )
+            .expect("source");
             Ok(())
         })
         .await

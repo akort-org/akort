@@ -277,16 +277,10 @@ fn sign_in_again_without_a_provider_takes_the_one_of_the_account(cx: &mut TestAp
     let _ui = fresh_ui();
     let mut h = Harness::open(cx, true);
     let session_id = h.session.entity_id();
-    h.controls.seed_account_homes("antigravity");
-    h.session
-        .update(&mut h.vcx, |s, cx| s.refresh_account_sources(cx));
-    h.drive();
-    let id = h.session.read_with(&h.vcx, |s, _| {
-        s.snapshot.account_sources.keys().next().cloned()
-    });
-    let id = id.expect("the seeded account");
+    let id = "antigravity-main";
+    assert_eq!(stored_provider(&h, id).as_deref(), Some("antigravity"));
     h.session.update(&mut h.vcx, |s, cx| {
-        trigger_local_account_login(s, &id, "", None, None, cx);
+        trigger_local_account_login(s, id, "", None, None, cx);
     });
     h.drive();
     assert_eq!(local_login_state(session_id), LocalLoginUiState::Idle);
@@ -294,7 +288,7 @@ fn sign_in_again_without_a_provider_takes_the_one_of_the_account(cx: &mut TestAp
         let [renewal] = s.renewals() else {
             panic!("one renewal");
         };
-        assert!(renewal.is_for("antigravity", &id));
+        assert!(renewal.is_for("antigravity", id));
     });
 
     let sent = h.sent("launch_local_account_login");

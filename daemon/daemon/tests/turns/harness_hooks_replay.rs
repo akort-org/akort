@@ -98,6 +98,15 @@ async fn rig(label: &str) -> Rig {
                 health: Some(v1::AccountHealth::Healthy as i32),
                 ..Default::default()
             });
+            akort_daemon::routing::accounts::register_source(
+                tx,
+                &seeded.harness_key,
+                &seeded.account_key,
+                &seeded.account_key,
+                0,
+                akort_daemon::routing::accounts::SourceBinding::OwnHome,
+            )
+            .expect("source");
         }
         store::put_handle(
             tx,

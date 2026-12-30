@@ -1,3 +1,4 @@
+use akort_client::shadow::atlas::{ACCOUNT_CLAUDE_MAX, ACCOUNT_CLAUDE_TEAM};
 use akort_gpui::session::{DesktopSession, SettingsPage};
 use akort_gpui::v1;
 use akort_gpui::views::routing::{
@@ -379,8 +380,8 @@ fn shadow_unified_accounts_add_reorder_toggle_remove_roundtrip(cx: &mut TestAppC
         s.add_account_source(proxy.clone(), cx);
         s.add_account_source(gateway.clone(), cx);
     });
-    h.settle_session(cx, "session sees three sources", |s| {
-        s.account_sources_for_harness("claude").len() == 3
+    h.settle_session(cx, "session sees the added sources", |s| {
+        s.account_sources_for_harness("claude").len() == 5
     });
     let ids = |s: &DesktopSession| -> Vec<String> {
         s.account_sources_for_harness("claude")
@@ -390,13 +391,21 @@ fn shadow_unified_accounts_add_reorder_toggle_remove_roundtrip(cx: &mut TestAppC
     };
     assert_eq!(
         h.session.read_with(&h.vcx, |s, _| ids(s)),
-        ["src-local", "src-proxy", "src-gateway"]
+        [
+            "src-local",
+            "src-proxy",
+            "src-gateway",
+            ACCOUNT_CLAUDE_MAX,
+            ACCOUNT_CLAUDE_TEAM
+        ]
     );
 
     let reordered = vec![
         "src-gateway".to_owned(),
         "src-local".to_owned(),
         "src-proxy".to_owned(),
+        ACCOUNT_CLAUDE_MAX.to_owned(),
+        ACCOUNT_CLAUDE_TEAM.to_owned(),
     ];
     let expected = reordered.clone();
     h.session.update(&mut h.vcx, |s, cx| {
@@ -405,7 +414,13 @@ fn shadow_unified_accounts_add_reorder_toggle_remove_roundtrip(cx: &mut TestAppC
     h.settle_session(cx, "reordered account sources", move |s| ids(s) == expected);
     assert_eq!(
         h.session.read_with(&h.vcx, |s, _| ids(s)),
-        ["src-gateway", "src-local", "src-proxy"]
+        [
+            "src-gateway",
+            "src-local",
+            "src-proxy",
+            ACCOUNT_CLAUDE_MAX,
+            ACCOUNT_CLAUDE_TEAM
+        ]
     );
 
     let current = h.session.read_with(&h.vcx, |s, _| {
@@ -438,7 +453,16 @@ fn shadow_unified_accounts_add_reorder_toggle_remove_roundtrip(cx: &mut TestAppC
     });
     h.session.read_with(&h.vcx, |s, _| {
         assert_eq!(s.last_error, None);
-        assert_eq!(ids(s), ["src-gateway", "src-local", "src-proxy"]);
+        assert_eq!(
+            ids(s),
+            [
+                "src-gateway",
+                "src-local",
+                "src-proxy",
+                ACCOUNT_CLAUDE_MAX,
+                ACCOUNT_CLAUDE_TEAM
+            ]
+        );
     });
 }
 
@@ -454,7 +478,7 @@ fn unified_accounts_render_pools_and_account_popover(cx: &mut TestAppContext) {
         s.add_account_source(proxy, cx);
     });
     h.settle_session(cx, "session sees rendered sources", |s| {
-        s.account_sources_for_harness("claude").len() == 2
+        s.account_sources_for_harness("claude").len() == 4
     });
 
     let now_secs = SystemTime::now()
@@ -463,9 +487,16 @@ fn unified_accounts_render_pools_and_account_popover(cx: &mut TestAppContext) {
     let rows = h.session.read_with(&h.vcx, |s, _| {
         unified_account_rows_for_harness(&s.snapshot, "claude", now_secs)
     });
-    assert_eq!(rows.len(), 2);
-    assert_eq!(rows[0].source_id, "src-local");
-    assert_eq!(rows[1].source_id, "src-proxy");
+    let ids: Vec<&str> = rows.iter().map(|row| row.source_id.as_str()).collect();
+    assert_eq!(
+        ids,
+        [
+            "src-local",
+            "src-proxy",
+            ACCOUNT_CLAUDE_MAX,
+            ACCOUNT_CLAUDE_TEAM
+        ]
+    );
 
     h.session.update(&mut h.vcx, |s, cx| {
         open_add_source_form(s, "claude", cx);
@@ -622,7 +653,9 @@ fn shadow_local_account_login_dispatches_rpc_surfaces_status_and_errors_honestly
         s.add_account_source(proxy, cx);
     });
     h.settle_session(cx, "local and proxy sources visible", |s| {
-        s.account_sources_for_harness("claude").len() == 2
+        ["src-cli-local", "src-cli-proxy"].iter().all(|id| {
+            s.snapshot.account_sources.contains_key(*id) && s.snapshot.accounts.contains_key(*id)
+        })
     });
     let accounts_before = h
         .session

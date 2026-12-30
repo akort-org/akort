@@ -195,10 +195,10 @@ async fn a_named_sign_in_looks_the_same_on_both_backends() {
     let (shadow, _controls) = common::shadow();
     let demo = observe(shadow, None).await;
     assert_eq!(demo.first.label, "Client work");
-    assert_eq!((demo.first.priority, demo.second.priority), (0, 1));
+    assert_eq!((demo.first.priority, demo.second.priority), (103, 104));
     assert_eq!(demo.second.account_label, "Müşteri");
     assert!(demo.first.home_is_the_preview);
-    assert_eq!(demo.sources, 2);
+    assert_eq!(demo.sources, 9, "seven seeded and two added");
     use v1::{IssueCode, ReceiptPhase};
     assert_eq!(
         demo.phases[2..],

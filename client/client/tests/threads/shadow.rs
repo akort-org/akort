@@ -3406,7 +3406,7 @@ async fn request_resolution(
 #[tokio::test]
 async fn model_approval_once_scope_resolves_the_card_and_is_consumed() {
     let (c, controls) = shadow();
-    let (role, model, account) = ("builder", "gpt-6.3-astra", "acct-shadow-once");
+    let (role, model, account) = ("builder", "gpt-6.3-astra", ACCOUNT_NORTH);
     inject(
         &controls,
         ScenarioInput::SeedModelApprovalPending {
@@ -3468,7 +3468,7 @@ async fn model_approval_once_scope_resolves_the_card_and_is_consumed() {
             mission_id: MISSION_LIVE.into(),
             role_key: role.into(),
             model_key: model.into(),
-            account_id: "acct-shadow-once-scope".into(),
+            account_id: ACCOUNT_CODEX_TEAM.into(),
             account_generation: 1,
             policy_revision: 1,
         },
@@ -3487,7 +3487,7 @@ async fn model_approval_once_scope_resolves_the_card_and_is_consumed() {
             mission_id: MISSION_LIVE.into(),
             role_key: role.into(),
             model_key: model.into(),
-            account_id: "acct-shadow-once-scope".into(),
+            account_id: ACCOUNT_CODEX_TEAM.into(),
         })
         .await
         .expect("first dispatch succeeds");
@@ -3497,7 +3497,7 @@ async fn model_approval_once_scope_resolves_the_card_and_is_consumed() {
                 mission_id: MISSION_LIVE.into(),
                 role_key: role.into(),
                 model_key: model.into(),
-                account_id: "acct-shadow-once-scope".into(),
+                account_id: ACCOUNT_CODEX_TEAM.into(),
             })
             .await
             .is_err(),
@@ -3508,7 +3508,7 @@ async fn model_approval_once_scope_resolves_the_card_and_is_consumed() {
 #[tokio::test]
 async fn model_approval_mission_scope_is_mission_bound_and_staled_by_generation_and_policy() {
     let (c, controls) = shadow();
-    let (role, model, account) = ("builder", "gpt-6.3-astra", "acct-shadow-mission");
+    let (role, model, account) = ("builder", "gpt-6.3-astra", ACCOUNT_NORTH);
     inject(
         &controls,
         ScenarioInput::SeedModelApprovalPending {
@@ -3564,7 +3564,7 @@ async fn model_approval_mission_scope_is_mission_bound_and_staled_by_generation_
     );
 
     // A fresh grant at generation 2 is staled by a policy revision bump.
-    let account2 = "acct-shadow-mission-policy";
+    let account2 = ACCOUNT_CODEX_TEAM;
     inject(
         &controls,
         ScenarioInput::SeedModelApprovalPending {
@@ -3614,7 +3614,7 @@ async fn model_approval_mission_scope_is_mission_bound_and_staled_by_generation_
 #[tokio::test]
 async fn model_approval_role_scope_crosses_missions_and_is_staled_by_generation_and_policy() {
     let (c, controls) = shadow();
-    let (role, model, account) = ("reviewer", "gpt-6.3-astra", "acct-shadow-role");
+    let (role, model, account) = ("reviewer", "gpt-6.3-astra", ACCOUNT_NORTH);
     inject(
         &controls,
         ScenarioInput::SeedModelApprovalPending {
@@ -3668,7 +3668,7 @@ async fn model_approval_role_scope_crosses_missions_and_is_staled_by_generation_
         "a new account generation stales a role grant"
     );
 
-    let account2 = "acct-shadow-role-policy";
+    let account2 = ACCOUNT_CODEX_TEAM;
     inject(
         &controls,
         ScenarioInput::SeedModelApprovalPending {
@@ -3718,7 +3718,7 @@ async fn model_approval_role_scope_crosses_missions_and_is_staled_by_generation_
 #[tokio::test]
 async fn model_approval_deny_resolves_card_and_later_decisions_conflict() {
     let (c, controls) = shadow();
-    let (role, model, account) = ("builder", "gpt-6.3-astra", "acct-shadow-deny");
+    let (role, model, account) = ("builder", "gpt-6.3-astra", ACCOUNT_NORTH);
     inject(
         &controls,
         ScenarioInput::SeedModelApprovalPending {
@@ -3784,6 +3784,184 @@ async fn model_approval_deny_resolves_card_and_later_decisions_conflict() {
         .unwrap();
     assert_eq!(phase(&redeny), v1::ReceiptPhase::Rejected);
     assert_eq!(issue_code(&redeny), Some(v1::IssueCode::RevisionConflict));
+}
+
+const SOURCELESS: &str = "codex-sourceless";
+
+/// Makes a Codex account that has no account source.
+async fn connect_sourceless(c: &std::sync::Arc<dyn AkortClient>) {
+    let connected = c
+        .connect_account(v1::ConnectAccountRequest {
+            meta: meta(
+                v1::Target {
+                    entity_id: Some(POOL_CODEX_ATLAS.into()),
+                    ..target()
+                },
+                0,
+            ),
+            host_profile_ref: Some(v1::Ref {
+                kind: HARNESS_CODEX.into(),
+                id: SOURCELESS.into(),
+                ..Default::default()
+            }),
+        })
+        .await
+        .unwrap();
+    assert_eq!(phase(&connected), v1::ReceiptPhase::Completed);
+    assert_eq!(
+        account(c, SOURCELESS).await.status,
+        Some(v1::AccountLifecycleStatus::AccountStatusActive as i32)
+    );
+}
+
+async fn give_it_a_source(c: &std::sync::Arc<dyn AkortClient>) {
+    let added = c
+        .add_account_source(v1::AddAccountSourceRequest {
+            meta: meta(target(), 0),
+            source: Some(v1::AccountSource {
+                r#ref: Some(v1::Ref {
+                    kind: "account_sources".into(),
+                    id: SOURCELESS.into(),
+                    ..Default::default()
+                }),
+                kind: Some(v1::AccountSourceKind::Local as i32),
+                harness_key: HARNESS_CODEX.into(),
+                label: "Now registered".into(),
+                enabled: true,
+                upstream_identity: "up-sourceless".into(),
+                refresh_owner: Some(v1::AccountRefreshOwner::LocalHarness as i32),
+                generation: 1,
+                ..Default::default()
+            }),
+            import_source_path: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(phase(&added), v1::ReceiptPhase::Completed, "{added:?}");
+}
+
+#[tokio::test]
+async fn selection_refuses_an_account_without_a_source() {
+    let (c, _controls) = shadow();
+    connect_sourceless(&c).await;
+    let route_to = |account: Option<&str>| {
+        c.set_agent_route(v1::SetAgentRouteRequest {
+            meta: meta(target(), 0),
+            agent_id: AGENT_MAP_VIEW.into(),
+            target_route: Some(v1::RouteTarget {
+                environment_id: ENV_LOCAL.into(),
+                harness_key: HARNESS_CODEX.into(),
+                model_key: MODEL_GPT5.into(),
+                pool_key: POOL_CODEX_ATLAS.into(),
+                effort_key: None,
+                execution_mode: Some(v1::RouteExecutionMode::LocalExecution as i32),
+            }),
+            context_policy: Some(v1::ContextPolicy::Compact as i32),
+            apply_timing: Some(v1::RouteApplyTiming::Immediate as i32),
+            expected_generation: 2,
+            target_account_key: account.map(str::to_owned),
+        })
+    };
+    let before = pin(&c, AGENT_MAP_VIEW).await.unwrap();
+
+    let named = route_to(Some(SOURCELESS)).await.unwrap();
+    assert_eq!(issue_code(&named), Some(v1::IssueCode::GateBlocked));
+    let spawned = store(&c)
+        .spawn(
+            AGENT_COORDINATOR,
+            "worker",
+            Some(v1::Ref {
+                kind: "account".into(),
+                id: SOURCELESS.into(),
+                revision: 0,
+                environment_id: ENV_LOCAL.into(),
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(issue_code(&spawned), Some(v1::IssueCode::GateBlocked));
+
+    for id in [ACCOUNT_NORTH, ACCOUNT_CODEX_TEAM] {
+        let drained = store(&c)
+            .set_account_status(
+                HARNESS_CODEX,
+                id,
+                v1::AccountLifecycleStatus::AccountStatusDraining,
+                v1::AccountDrainPolicy::AccountDrainKeepPins,
+            )
+            .await
+            .unwrap();
+        assert_ne!(phase(&drained), v1::ReceiptPhase::Rejected, "{drained:?}");
+    }
+    let pooled = route_to(None).await.unwrap();
+    assert_eq!(
+        issue_code(&pooled),
+        Some(v1::IssueCode::GateBlocked),
+        "the only active account of the pool has no source"
+    );
+    assert_eq!(pin(&c, AGENT_MAP_VIEW).await.unwrap(), before);
+
+    give_it_a_source(&c).await;
+    let routed = route_to(Some(SOURCELESS)).await.unwrap();
+    assert_eq!(phase(&routed), v1::ReceiptPhase::Completed, "{routed:?}");
+    assert_eq!(
+        pin(&c, AGENT_MAP_VIEW).await.unwrap().account_key,
+        SOURCELESS,
+        "only the source was missing"
+    );
+}
+
+#[tokio::test]
+async fn ungated_dispatch_refuses_an_account_without_a_source() {
+    let (c, controls) = shadow();
+    connect_sourceless(&c).await;
+    let dispatch = |account: &str| {
+        controls.inject(ScenarioInput::CheckModelDispatch {
+            mission_id: MISSION_LIVE.into(),
+            role_key: "builder".into(),
+            model_key: MODEL_GPT5.into(),
+            account_id: account.into(),
+        })
+    };
+    dispatch(ACCOUNT_NORTH)
+        .await
+        .expect("the model needs no approval");
+    for id in [SOURCELESS, "acct-nowhere"] {
+        let refused = dispatch(id).await;
+        assert!(
+            matches!(refused, Err(ClientError::NotFound(_))),
+            "{id}: {refused:?}"
+        );
+    }
+
+    let seeded = controls
+        .inject(ScenarioInput::SeedModelApprovalPending {
+            request_id: "appr-sourceless".into(),
+            agent_id: AGENT_MAP_VIEW.into(),
+            mission_id: MISSION_LIVE.into(),
+            role_key: "builder".into(),
+            model_key: "gpt-6.3-astra".into(),
+            account_id: SOURCELESS.into(),
+            account_generation: 1,
+            policy_revision: 1,
+        })
+        .await;
+    assert!(
+        matches!(seeded, Err(ClientError::NotFound(_))),
+        "{seeded:?}"
+    );
+    let moved = controls
+        .inject(ScenarioInput::SetAccountGeneration {
+            account_id: SOURCELESS.into(),
+            generation: 2,
+        })
+        .await;
+    assert!(matches!(moved, Err(ClientError::NotFound(_))), "{moved:?}");
+
+    give_it_a_source(&c).await;
+    dispatch(SOURCELESS)
+        .await
+        .expect("only the source was missing");
 }
 
 #[tokio::test]

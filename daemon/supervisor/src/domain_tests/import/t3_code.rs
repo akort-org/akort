@@ -59,6 +59,15 @@ async fn t3_code_migration_creates_real_entities_and_removes_atomically() {
                     ..Default::default()
                 },
             );
+            crate::routing::accounts::register_source(
+                tx,
+                "claude",
+                "acct-claude",
+                "Claude Main",
+                0,
+                crate::routing::accounts::SourceBinding::OwnHome,
+            )
+            .expect("source");
             Ok(())
         })
         .await

@@ -46,6 +46,7 @@ pub mod identity;
 pub mod login_process;
 #[doc(hidden)]
 pub use login_process::open_login_url;
+mod register;
 #[doc(hidden)]
 pub mod usable;
 #[cfg(any(windows, test))]
@@ -53,6 +54,7 @@ pub(crate) use crate::fsutil::is_unique_file_id;
 #[doc(hidden)]
 pub use home_pin::HomePin;
 use home_pin::verify_pin;
+pub use register::{SourceBinding, register_source};
 
 /// `rotation_attempts.agent_id` of an owner source move; agent ids are UUIDv7 and never contain `:`.
 pub const MOVE_AGENT_ID: &str = "owner:account-move";

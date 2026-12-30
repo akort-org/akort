@@ -2336,6 +2336,15 @@ mod tests {
                     health: Some(v1::AccountHealth::Healthy as i32),
                     ..Default::default()
                 });
+                crate::routing::accounts::register_source(
+                    tx,
+                    &key.harness_key,
+                    &key.account_key,
+                    &key.account_key,
+                    100,
+                    crate::routing::accounts::SourceBinding::OwnHome,
+                )
+                .expect("source");
             }
             Ok(())
         })
@@ -3415,8 +3424,6 @@ mod tests {
         store::write(daemon, |tx| {
             let now_ms = tx.now.timestamp_millis();
             governance::put_policy(tx.sql, "test-worker", "claude-sonnet", true, None, now_ms)
-                .map_err(refused)?;
-            governance::ensure_legacy_account_source(tx.sql, tx.state(), "acct", now_ms)
                 .map_err(refused)?;
             let route = tx.get::<v1::Pin>("a1").unwrap().route.clone().unwrap();
             let input = GovernanceInput {

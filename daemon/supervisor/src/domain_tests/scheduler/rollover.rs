@@ -40,6 +40,16 @@ async fn rollover_walks_past_a_gated_first_candidate_to_an_eligible_cold_one() {
                 .cloned()
                 .expect("claude-max meta");
             tx.internal().accounts.insert("claude-zeta".into(), meta);
+            // Ahead of the seeded sources, so the gated candidate is the first one tried.
+            crate::routing::accounts::register_source(
+                tx,
+                ids::HARNESS_CLAUDE,
+                "claude-zeta",
+                "Claude zeta",
+                0,
+                crate::routing::accounts::SourceBinding::OwnHome,
+            )
+            .expect("source");
             let alternatives: Vec<String> = ranked_accounts(
                 tx.state(),
                 &Default::default(),

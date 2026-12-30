@@ -5174,6 +5174,15 @@ async fn real_t3_userdata_readonly_e2e_migration_and_continuation() {
                     ..Default::default()
                 },
             );
+            akort_daemon::routing::accounts::register_source(
+                tx,
+                "claude",
+                "acct-e2e",
+                "E2E Account",
+                0,
+                akort_daemon::routing::accounts::SourceBinding::OwnHome,
+            )
+            .expect("source");
             Ok(())
         })
         .await

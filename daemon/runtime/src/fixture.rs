@@ -13,10 +13,10 @@ use crate::clock::ts;
 use crate::harness::{self, DiscoveredModel};
 use crate::mission::refresh_mission;
 use crate::remote::INFERENCE_SLOT_RESOURCE;
+use crate::routing::accounts::{self, SourceBinding, register_source};
 use crate::scheduler::DEFAULT_ACCOUNT_CAPACITY;
 use crate::state::{
-    AccountMeta, AgentMeta, Attestation, DaemonState, MissionMeta, NodeMeta, QueuedSendMeta,
-    ResourceMeta,
+    AccountMeta, AgentMeta, Attestation, MissionMeta, NodeMeta, QueuedSendMeta, ResourceMeta,
 };
 use crate::storage::Tx;
 
@@ -218,11 +218,16 @@ fn pin(tx: &mut Tx, agent_id: &str, route: v1::RouteTarget, account_key: &str, g
     }
 }
 
-/// Seeds the Atlas fixture once; later opens see `seeded_atlas` and leave live state alone.
+/// Seeds the Atlas fixture once; later opens find its records and account sources and leave live state alone.
 pub fn seed(tx: &mut Tx) -> Result<(), crate::error::Rejection> {
-    if tx.internal_ref().seeded_atlas {
-        return Ok(());
+    if !tx.internal_ref().seeded_atlas {
+        seed_records(tx)?;
     }
+    seed_account_sources(tx)
+}
+
+/// Everything but the account sources, whose home paths and pins belong to one state dir; the test template holds only this.
+pub(crate) fn seed_records(tx: &mut Tx) -> Result<(), crate::error::Rejection> {
     seed_environments(tx);
     seed_projects_and_agents(tx);
     seed_missions(tx);
@@ -235,6 +240,82 @@ pub fn seed(tx: &mut Tx) -> Result<(), crate::error::Rejection> {
         refresh_mission(tx, mission_id);
     }
     tx.internal().seeded_atlas = true;
+    Ok(())
+}
+
+/// `(provider, account, label, priority, binding)` of every seeded account.
+const ACCOUNT_SOURCES: [(&str, &str, &str, u32, SourceBinding<'static>); 7] = [
+    (
+        "claude",
+        ACCOUNT_CLAUDE_MAX,
+        "Max",
+        100,
+        SourceBinding::OwnHome,
+    ),
+    (
+        "claude",
+        ACCOUNT_CLAUDE_TEAM,
+        "Team",
+        101,
+        SourceBinding::OwnHome,
+    ),
+    ("codex", ACCOUNT_NORTH, "North", 100, SourceBinding::OwnHome),
+    (
+        "codex",
+        ACCOUNT_CODEX_TEAM,
+        "Team",
+        101,
+        SourceBinding::OwnHome,
+    ),
+    (
+        "codex",
+        ACCOUNT_CODEX_STUDIO,
+        "Studio",
+        102,
+        SourceBinding::OwnHome,
+    ),
+    (
+        "antigravity",
+        ACCOUNT_ANTIGRAVITY_MAIN,
+        "Main",
+        100,
+        SourceBinding::OwnHome,
+    ),
+    (
+        "local_v1",
+        ACCOUNT_STUDIO_GPU,
+        "Studio GPU",
+        100,
+        SourceBinding::KeyedEndpoint("https://studio-gpu.example/v1"),
+    ),
+];
+
+/// Registers the seeded sources on this daemon's state dir; a store that holds only some of them is refused.
+fn seed_account_sources(tx: &mut Tx) -> Result<(), crate::error::Rejection> {
+    let refused = |error: accounts::AccountError| {
+        tracing::error!(code = "atlas_account_sources_refused", %error, "the Atlas account sources were not seeded");
+        accounts::rejection(error)
+    };
+    let mut missing = Vec::new();
+    for source in ACCOUNT_SOURCES {
+        if accounts::get(tx.sql, source.1).map_err(refused)?.is_none() {
+            missing.push(source.1);
+        }
+    }
+    if missing.is_empty() {
+        return Ok(());
+    }
+    if missing.len() != ACCOUNT_SOURCES.len() {
+        tracing::error!(
+            code = "atlas_account_sources_incomplete",
+            ?missing,
+            "the store holds only some of the Atlas account sources; reset its state dir"
+        );
+        return Err(crate::error::invalid());
+    }
+    for (provider, account_id, label, priority, binding) in ACCOUNT_SOURCES {
+        register_source(tx, provider, account_id, label, priority, binding).map_err(refused)?;
+    }
     Ok(())
 }
 
@@ -1912,15 +1993,4 @@ fn seed_routing(tx: &mut Tx) {
             config_ref: r(tx, "mcp_config", key),
         });
     }
-}
-
-/// The Atlas initial cut as a detached in-memory projection (no daemon, no files).
-pub fn seeded_atlas_state() -> Result<DaemonState, crate::DaemonError> {
-    let mut state = DaemonState::default();
-    crate::storage::run_detached(&mut state, ENV_LOCAL, at(10, 50), |tx| {
-        crate::remote::register_self(tx, "Local")?;
-        seed(tx)
-    })?
-    .map_err(|issue| crate::DaemonError::Invalid(format!("atlas seed rejected: {issue:?}")))?;
-    Ok(state)
 }

@@ -20,6 +20,7 @@ use akort_daemon::mcp::advisories::{CallUsage, SampleSession, UsageSample};
 use akort_daemon::mcp::{McpTokenAuthority, MintTokenSpec, dispatch_builtin_tool};
 use akort_daemon::mission::{AgentDispatch, AgentDispatchAction, AgentRunner, DispatchError};
 use akort_daemon::process::ProcfsHost;
+use akort_daemon::routing::accounts::{SourceBinding, register_source};
 use akort_daemon::routing::endpoints::reconcile_route_endpoints;
 use akort_daemon::routing::governance::{
     self, ApprovalChoice, ApprovalRequester, ApprovalScope, ApprovalTuple, ApprovedDispatch,
@@ -1855,22 +1856,6 @@ async fn governance_rpcs_set_get_approve_and_deny_models() {
     common::assert_accepted(&updated);
     assert_eq!(updated.revision, 3);
 
-    let account = ids::ACCOUNT_CLAUDE_TEAM;
-    daemon
-        .host(move |tx| {
-            tx.sql
-                .execute(
-                    "INSERT INTO account_sources (account_id, provider, provider_account_id, source_kind, priority,
-                       refresh_owner, home_path, created_at_ms, updated_at_ms)
-                     VALUES (?1, 'claude', 'user-approve', 'local', 0, 'local_harness', ?2, ?3, ?3)",
-                    params![account, format!("/state/accounts/claude/{account}"), tx.now.timestamp_millis()],
-                )
-                .map_err(|_| akort_daemon::error::issue(v1::IssueCode::Unsupported))?;
-            Ok(())
-        })
-        .await
-        .expect("host")
-        .expect("seed source");
     let high_route = route(SCARCE, Some("high"));
     let low_route = route(SCARCE, Some("low"));
     let (approval_id, tuple) = daemon
@@ -2100,6 +2085,8 @@ async fn f219_f228_pool_runner_gate_blocks_until_approved_and_verifies_dispatche
                 ..Default::default()
             };
             tx.internal().accounts.insert("acct".into(), meta);
+            register_source(tx, "claude", "acct", "acct", 100, SourceBinding::OwnHome)
+                .expect("source");
             tx.put(v1::Pin {
                 r#ref: Some(tx.make_ref("pins", "a1", 1)),
                 agent_id: "a1".into(),
@@ -2210,21 +2197,6 @@ async fn f219_f228_pool_runner_gate_blocks_until_approved_and_verifies_dispatche
         }
     };
 
-    let legacy_before: i64 = daemon
-        .query_ledger(|conn| {
-            Ok(conn.query_row(
-                "SELECT COUNT(*) FROM account_sources WHERE account_id = 'acct'",
-                [],
-                |row| row.get(0),
-            )?)
-        })
-        .await
-        .expect("legacy source absent");
-    assert_eq!(
-        legacy_before, 0,
-        "F535 no account_sources row is pre-seeded"
-    );
-
     let refused = dispatch_turn(runner.clone(), daemon.clone(), "intent-1".into(), 1)
         .await
         .expect_err("scarce model without approval is refused before delivery");
@@ -2252,16 +2224,6 @@ async fn f219_f228_pool_runner_gate_blocks_until_approved_and_verifies_dispatche
     let approval_id = daemon
         .host(move |tx| {
             let now = tx.now.timestamp_millis();
-            tx.sql
-                .execute(
-                    "INSERT OR IGNORE INTO account_sources (account_id, provider, provider_account_id,
-                       source_kind, priority, enabled, refresh_owner, home_path, generation,
-                       created_at_ms, updated_at_ms)
-                     VALUES ('acct', 'claude', 'legacy:acct', 'local', 100, 1, 'local_harness',
-                             '/legacy/accounts/acct', 1, ?1, ?1)",
-                    params![now],
-                )
-                .map_err(|_| akort_daemon::error::issue(v1::IssueCode::Unsupported))?;
             let tuple = ApprovalTuple::new(
                 &route,
                 "claude",
@@ -2271,7 +2233,7 @@ async fn f219_f228_pool_runner_gate_blocks_until_approved_and_verifies_dispatche
                 governance::DEFAULT_POLICY_REVISION,
             )
             .map_err(|_| akort_daemon::error::issue(v1::IssueCode::Unsupported))?;
-            let id = "approval-legacy-on-demand".to_owned();
+            let id = "approval-acct".to_owned();
             tx.sql
                 .execute(
                     "INSERT INTO model_approval_bindings
@@ -2310,11 +2272,11 @@ async fn f219_f228_pool_runner_gate_blocks_until_approved_and_verifies_dispatche
             )?)
         })
         .await
-        .expect("legacy source");
+        .expect("source row");
     assert_eq!(
         account_sources,
         (1, 1),
-        "F219 legacy account source is provisioned at generation 1 on demand"
+        "neither the refused nor the approved dispatch touches the registered source"
     );
     assert_eq!(adapter.delivered_turns().len(), 1);
     let policy = runner
@@ -2642,6 +2604,8 @@ impl GovRig {
                         ..Default::default()
                     },
                 );
+                register_source(tx, "claude", "acct", "acct", 100, SourceBinding::OwnHome)
+                    .expect("source");
                 tx.put(v1::Pin {
                     r#ref: Some(tx.make_ref("pins", "a1", 1)),
                     agent_id: "a1".into(),
@@ -2840,20 +2804,6 @@ async fn insert_approved_once(
     daemon
         .host(move |tx| {
             let now = tx.now.timestamp_millis();
-            tx.sql
-                .execute(
-                    "INSERT OR IGNORE INTO account_sources (account_id, provider, provider_account_id,
-                       source_kind, priority, enabled, refresh_owner, home_path, generation,
-                       created_at_ms, updated_at_ms)
-                     VALUES (?1, 'claude', ?2, 'local', 100, 1, 'local_harness', ?3, 1, ?4, ?4)",
-                    params![
-                        account,
-                        format!("legacy:{account}"),
-                        format!("/legacy/accounts/{account}"),
-                        now
-                    ],
-                )
-                .map_err(|_| akort_daemon::error::issue(v1::IssueCode::Unsupported))?;
             let tuple =
                 ApprovalTuple::new(&route, &adapter_key, &account, None, 1, 1).expect("tuple");
             tx.sql
@@ -3347,7 +3297,11 @@ async fn f555_local_v1_route_retirement_preserves_enabled_and_restore_uses_new_g
             .await
             .expect("source row")
     };
-    assert_eq!(read_source(daemon.clone()).await, (1, 1));
+    assert_eq!(
+        read_source(daemon.clone()).await,
+        (2, 1),
+        "the seeded row starts at generation 1 and the new flag bumps it once"
+    );
     let added = spawn_once(daemon.clone()).await;
     common::assert_accepted(&added);
     let added_child = added.result.expect("child").id;
@@ -3361,7 +3315,7 @@ async fn f555_local_v1_route_retirement_preserves_enabled_and_restore_uses_new_g
     reconcile_route_endpoints(&daemon, &BTreeMap::new())
         .await
         .expect("retire route");
-    assert_eq!(read_source(daemon.clone()).await, (2, 1));
+    assert_eq!(read_source(daemon.clone()).await, (3, 1));
     assert_eq!(
         daemon.read(|state| state.internal.accounts[account].endpoint.clone()),
         None,
@@ -3372,7 +3326,7 @@ async fn f555_local_v1_route_retirement_preserves_enabled_and_restore_uses_new_g
     reconcile_route_endpoints(&daemon, &a_wanted)
         .await
         .expect("restore route");
-    assert_eq!(read_source(daemon.clone()).await, (3, 1));
+    assert_eq!(read_source(daemon.clone()).await, (4, 1));
     let restored = spawn_once(daemon.clone()).await;
     common::assert_accepted(&restored);
     let restored_child = restored.result.expect("child").id;
@@ -3400,20 +3354,30 @@ async fn f555_local_v1_route_retirement_preserves_enabled_and_restore_uses_new_g
     reconcile_route_endpoints(&daemon, &BTreeMap::new())
         .await
         .expect("retire after disable");
-    assert_eq!(read_source(daemon.clone()).await, (4, 0));
+    assert_eq!(read_source(daemon.clone()).await, (5, 0));
     reconcile_route_endpoints(&daemon, &a_wanted)
         .await
         .expect("restore while disabled");
     assert_eq!(
         read_source(daemon.clone()).await,
-        (5, 0),
+        (6, 0),
         "owner disablement survives route restore"
     );
-    let disabled = spawn_once(daemon.clone()).await;
+    let queued = spawn_once(daemon.clone()).await;
+    common::assert_accepted(&queued);
+    let queued_child = queued.result.expect("child").id;
+    let (state, pinned) = daemon.read(|state| {
+        (
+            state
+                .get::<v1::Agent>(&queued_child)
+                .and_then(|agent| agent.state),
+            state.get::<v1::Pin>(&queued_child).is_some(),
+        )
+    });
     assert_eq!(
-        common::phase(&disabled),
-        v1::ReceiptPhase::Rejected,
-        "an owner-disabled source stays disabled after route restore"
+        (state, pinned),
+        (Some(v1::AgentState::Queued as i32), false),
+        "a disabled source is never picked, so the spawn waits without a pin"
     );
     daemon.shutdown();
 }
@@ -3961,27 +3925,18 @@ async fn f524_reconcile_preserves_disabled_and_unrelated_sources() {
     let daemon = common::open_seeded(&dir, common::clock());
     daemon
         .host(|tx| {
-            for (account, provider, home) in [
-                (ids::ACCOUNT_CLAUDE_MAX, "claude", "/state/claude-max"),
-                (ids::ACCOUNT_NORTH, "codex", "/state/codex-north"),
-            ] {
-                tx.sql
-                    .execute(
-                        "INSERT INTO account_sources (account_id, provider, provider_account_id,
-                           source_kind, priority, enabled, refresh_owner, home_path, created_at_ms,
-                           updated_at_ms)
-                         VALUES (?1, ?2, ?3, 'local', 0, 1, 'local_harness', ?4, 0, 0)",
-                        params![account, provider, format!("local-{provider}"), home],
-                    )
-                    .map_err(|_| akort_daemon::error::issue(v1::IssueCode::Unsupported))?;
-            }
+            register_source(
+                tx,
+                "local_v1",
+                "acct-disabled-v1",
+                "acct-disabled-v1",
+                100,
+                SourceBinding::Endpoint("https://same.example/v1"),
+            )
+            .expect("source");
             tx.sql
                 .execute(
-                    "INSERT INTO account_sources (account_id, provider, provider_account_id,
-                       source_kind, priority, enabled, refresh_owner, home_path, base_url, secret_ref,
-                       generation, created_at_ms, updated_at_ms)
-                     VALUES ('acct-disabled-v1', 'local_v1', 'legacy:acct-disabled-v1', 'custom', 100,
-                             0, 'none', NULL, 'https://same.example/v1', NULL, 1, 0, 0)",
+                    "UPDATE account_sources SET enabled = 0 WHERE account_id = 'acct-disabled-v1'",
                     [],
                 )
                 .map_err(|_| akort_daemon::error::issue(v1::IssueCode::Unsupported))?;
@@ -4009,8 +3964,13 @@ async fn f524_reconcile_preserves_disabled_and_unrelated_sources() {
         rows,
         vec![
             ("acct-disabled-v1".into(), 1, 0),
+            (ids::ACCOUNT_ANTIGRAVITY_MAIN.into(), 1, 1),
             (ids::ACCOUNT_CLAUDE_MAX.into(), 1, 1),
+            (ids::ACCOUNT_CLAUDE_TEAM.into(), 1, 1),
             (ids::ACCOUNT_NORTH.into(), 1, 1),
+            (ids::ACCOUNT_CODEX_STUDIO.into(), 1, 1),
+            (ids::ACCOUNT_CODEX_TEAM.into(), 1, 1),
+            (ids::ACCOUNT_STUDIO_GPU.into(), 1, 1),
         ]
     );
     let wanted = BTreeMap::from([(
@@ -4036,7 +3996,8 @@ async fn f524_reconcile_preserves_disabled_and_unrelated_sources() {
         .expect("disabled row");
     assert_eq!(
         (generation, enabled, secret),
-        (2, 0, Some("vault:env/NEW_KEY".into()))
+        (2, 0, None),
+        "a flag bumps the generation but never writes its key into the owner's row"
     );
 
     daemon
@@ -4060,13 +4021,18 @@ async fn f524_reconcile_preserves_disabled_and_unrelated_sources() {
                     ..Default::default()
                 },
             );
+            register_source(
+                tx,
+                "codex",
+                "acct-disabled",
+                "acct-disabled",
+                110,
+                SourceBinding::OwnHome,
+            )
+            .expect("source");
             tx.sql
                 .execute(
-                    "INSERT INTO account_sources (account_id, provider, provider_account_id,
-                       source_kind, priority, enabled, refresh_owner, home_path, base_url, secret_ref,
-                       generation, created_at_ms, updated_at_ms)
-                     VALUES ('acct-disabled', 'codex', 'legacy:acct-disabled', 'local', 100, 0,
-                             'local_harness', '/legacy/accounts/acct-disabled', NULL, NULL, 2, 0, 0)",
+                    "UPDATE account_sources SET enabled = 0 WHERE account_id = 'acct-disabled'",
                     [],
                 )
                 .map_err(|_| akort_daemon::error::issue(v1::IssueCode::Unsupported))?;
@@ -4102,8 +4068,8 @@ async fn f524_reconcile_preserves_disabled_and_unrelated_sources() {
         .expect("connect row");
     assert_eq!(
         (generation, enabled),
-        (3, 0),
-        "connect preserves enabled = 0"
+        (1, 0),
+        "connect neither enables nor rewrites the owner's row"
     );
     daemon.shutdown();
 }

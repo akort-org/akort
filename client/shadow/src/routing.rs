@@ -61,17 +61,6 @@ impl MoveCause {
     }
 }
 
-fn account_health_rank(account: &v1::Account) -> u8 {
-    match account
-        .health
-        .and_then(|h| v1::AccountHealth::try_from(h).ok())
-    {
-        Some(v1::AccountHealth::Healthy) => 0,
-        Some(v1::AccountHealth::Unknown) => 1,
-        _ => 2,
-    }
-}
-
 /// The daemon's `outage_threshold_secs`: a stored value no write accepts never fails over.
 pub(crate) fn outage_threshold_secs(policy_id: &str, trigger: &v1::FallbackTrigger) -> Option<u64> {
     let secs = trigger.on_provider_outage_after_secs;
@@ -94,6 +83,7 @@ impl World {
                 && a.outage_since.is_none()
                 && !a.fatal
                 && slots_ok
+                && self.governance.sign_in_order(key).is_some()
         })
     }
 
@@ -136,36 +126,14 @@ impl World {
         }
     }
 
-    fn quota_used(&self, key: &str) -> f64 {
-        self.quotas
-            .values()
-            .filter(|q| q.account_key == key)
-            .map(|q| q.used_fraction)
-            .fold(0.0, f64::max)
-    }
-
-    /// The healthiest ACTIVE account in a pool, by lowest quota use, then fewest pins, then key (the daemon's `ranked_accounts` order).
+    /// The pool's first eligible account in sign-in order: by its source's priority, then id.
     pub(crate) fn best_account(&self, pool: &str, exclude: &[&str]) -> Option<String> {
-        let mut candidates: Vec<&String> = self
-            .accounts
+        self.accounts
             .iter()
             .filter(|(key, rec)| rec.pool_key == pool && !exclude.contains(&key.as_str()))
             .filter(|(key, _)| self.account_eligible(key))
-            .map(|(key, _)| key)
-            .collect();
-        candidates.sort_by(|a, b| {
-            let rank = |key: &str| {
-                self.accounts
-                    .get(key)
-                    .map_or(2, |rec| account_health_rank(&rec.account))
-            };
-            rank(a)
-                .cmp(&rank(b))
-                .then_with(|| self.quota_used(a).total_cmp(&self.quota_used(b)))
-                .then_with(|| self.pin_count(a).cmp(&self.pin_count(b)))
-                .then_with(|| a.cmp(b))
-        });
-        candidates.first().map(|k| (*k).clone())
+            .min_by_key(|(key, _)| self.governance.sign_in_order(key))
+            .map(|(key, _)| key.clone())
     }
 
     /// Resolves the effective policy: mission override, then role, then harness pool.
@@ -407,7 +375,7 @@ impl World {
         self.settle_account(&pin.account_key);
     }
 
-    /// Adds an account and counts it on its harness and pool, making the pool when it is new.
+    /// Adds an account and counts it on its pool, making the pool when it is new.
     pub(crate) fn insert_account(
         &mut self,
         harness_key: &str,
@@ -415,10 +383,6 @@ impl World {
         account_key: &str,
         label: &str,
     ) {
-        if let Some(harness) = self.harnesses.get_mut(harness_key) {
-            harness.account_count += 1;
-            bump(&mut harness.r#ref);
-        }
         let pool_ref = self.r("pool", pool_key, 0);
         let pool = self
             .pools
@@ -1236,6 +1200,10 @@ impl Shared {
                     return Err(gate(w, "account_not_reconnectable", &account_key));
                 }
             } else {
+                if let Some(harness) = w.harnesses.get_mut(&harness_key) {
+                    harness.account_count += 1;
+                    bump(&mut harness.r#ref);
+                }
                 w.insert_account(&harness_key, &pool_key, &account_key, &account_key);
             }
             Ok(Committed::completed(w.activate_account(&account_key)?))

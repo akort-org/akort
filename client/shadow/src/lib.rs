@@ -208,11 +208,6 @@ impl ShadowControls {
         projects::seed_tracked_folders(&mut self.shared.world.lock(), project_id, folders)
     }
 
-    /// Gives every account of `harness_key` without a sign-in source its own folder below the demo's accounts root.
-    pub fn seed_account_homes(&self, harness_key: &str) {
-        wave4_governance::seed_account_homes(&mut self.shared.world.lock(), harness_key);
-    }
-
     pub fn inject(&self, input: ScenarioInput) -> Rpc<()> {
         let shared = self.shared.clone();
         Box::pin(async move { shared.inject(input) })

@@ -25,6 +25,7 @@ use akort_daemon::mission::{
     AgentOutboxPayload, OUTBOX_KIND_SEND, OWNER_RECOVERED_COLD, OutboxRetry, send_intent_key,
 };
 use akort_daemon::process::ProcfsHost;
+use akort_daemon::routing::accounts::{SourceBinding, register_source};
 use akort_daemon::state::{
     AccountEndpoint, ActiveAttempt, AgentHold, AgentMeta, AttemptKind, AttemptPhase, DaemonState,
     HoldReason, PendingRouteSwitch,
@@ -243,6 +244,15 @@ impl Rig {
                     health: Some(v1::AccountHealth::Healthy as i32),
                     ..Default::default()
                 });
+                register_source(
+                    tx,
+                    "local_v1",
+                    ACCOUNT,
+                    ACCOUNT,
+                    0,
+                    SourceBinding::Endpoint(&base),
+                )
+                .expect("source");
                 for n in 0..agents {
                     seed_running(tx, n);
                 }
@@ -812,6 +822,15 @@ async fn held_rig(label: &str, class: RuntimeClass) -> HeldRig {
                 url: "http://127.0.0.1:9".into(),
                 secret: None,
             });
+            register_source(
+                tx,
+                "local_v1",
+                ACCOUNT,
+                ACCOUNT,
+                0,
+                SourceBinding::Endpoint("http://127.0.0.1:9"),
+            )
+            .expect("source");
             tx.internal()
                 .agents
                 .get_mut(&wake_agent)
@@ -1434,6 +1453,15 @@ async fn drop_hold_restore_auto_resume() {
                 url: base.clone(),
                 secret: None,
             });
+            register_source(
+                tx,
+                "local_v1",
+                ACCOUNT,
+                ACCOUNT,
+                0,
+                SourceBinding::Endpoint(&base),
+            )
+            .expect("source");
             seed_running(tx, 0);
             let meta = tx.internal().agents.get_mut(&seed_agent).expect("meta");
             meta.active_attempt = None;
@@ -1903,6 +1931,15 @@ async fn an_ordinary_repin_keeps_the_stale_fence() {
             url: "http://127.0.0.1:9".into(),
             secret: None,
         });
+        register_source(
+            tx,
+            "local_v1",
+            "acct-oa-2",
+            "acct-oa-2",
+            1,
+            SourceBinding::Endpoint("http://127.0.0.1:9"),
+        )
+        .expect("source");
         Ok(())
     })
     .await
@@ -2061,6 +2098,15 @@ async fn awaiting_repin_route_change_writes_handoff_packet_and_gates_model_switc
             url: "http://127.0.0.1:9".into(),
             secret: None,
         });
+        register_source(
+            tx,
+            "local_v1",
+            "acct-oa-2",
+            "acct-oa-2",
+            1,
+            SourceBinding::Endpoint("http://127.0.0.1:9"),
+        )
+        .expect("source");
         Ok(())
     })
     .await

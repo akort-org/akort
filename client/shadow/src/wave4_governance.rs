@@ -11,10 +11,10 @@ use super::{Committed, Rejection, Shared, issue, revision_conflict};
 use crate::v1::event::Change;
 use crate::{ClientError, staging, v1};
 
-mod account_homes;
 pub(super) mod account_login;
+mod account_sync;
 mod named_login;
-pub(super) use account_homes::seed_account_homes;
+pub(super) use account_sync::seed_account_source;
 pub(super) use named_login::{launch_named_login, launch_unnamed_login};
 
 type R<T> = Result<T, ClientError>;
@@ -190,8 +190,10 @@ pub(crate) struct GovernanceState {
     approvals: BTreeMap<String, Approval>,
     approval_grants: BTreeMap<String, ApprovalGrant>,
     sources: BTreeMap<String, v1::AccountSource>,
-    /// Generations of accounts the shadow knows only from seeded approvals, not from an `AccountSource` row.
-    seeded_generations: BTreeMap<String, u64>,
+    /// Ids of the sources the demo starts with.
+    seeded: BTreeSet<String>,
+    /// Leaves the seeded sources out of the listing, as on a computer that was never set up.
+    seeded_unlisted: bool,
     read_grants: BTreeMap<String, v1::ThreadReadGrant>,
     update: UpdateState,
 }
@@ -206,10 +208,8 @@ impl GovernanceState {
 
     /// The daemon's `account_generation`: the generation of an enabled source, `None` when disabled or unknown.
     fn account_generation(&self, account_id: &str) -> Option<u64> {
-        match self.sources.get(account_id) {
-            Some(source) => source.enabled.then_some(source.generation),
-            None => self.seeded_generations.get(account_id).copied(),
-        }
+        let source = self.sources.get(account_id)?;
+        source.enabled.then_some(source.generation)
     }
 
     /// F529: an approval lands only on a tuple whose account generation and policy revision are current.
@@ -252,6 +252,14 @@ impl GovernanceState {
         revision
     }
 
+    /// The account's source, on or off; an account without one is refused.
+    fn registered_source(&self, account_id: &str) -> R<&v1::AccountSource> {
+        self.sources.get(account_id).ok_or_else(|| {
+            account_sync::report_missing_source(account_id);
+            ClientError::NotFound(format!("account {account_id} is not registered"))
+        })
+    }
+
     /// The daemon's `assess`: `None` when ungated, else the id of the live grant or approved `once` binding covering it.
     fn assess(&self, dispatch: &ModelDispatch) -> R<Option<String>> {
         let mission_id = exact_field("requester.mission_id", dispatch.mission_id)?;
@@ -263,23 +271,21 @@ impl GovernanceState {
             "" | NO_REASONING_EFFORT => NO_REASONING_EFFORT,
             effort => exact_field("reasoning_effort", effort)?,
         };
-        if self.sources.get(account).is_some_and(|s| !s.enabled) {
+        let source = self.registered_source(account)?;
+        if !source.enabled {
             return Err(ClientError::Conflict("account is not eligible".into()));
         }
         let policy = self.policy(role, model);
         if !policy.gates() {
             return Ok(None);
         }
-        let generation = self
-            .account_generation(account)
-            .ok_or_else(|| ClientError::NotFound(format!("account {account} is not registered")))?;
         let tuple = Tuple {
             role: role.to_owned(),
             route_spec: route_spec.to_owned(),
             selected_model: model.to_owned(),
             reasoning_effort: reasoning_effort.to_owned(),
             account_id: account.to_owned(),
-            account_generation: generation,
+            account_generation: source.generation,
             policy_revision: policy.policy_revision,
         };
         let grant = self.approval_grants.iter().find(|(_, grant)| {
@@ -1182,6 +1188,7 @@ impl Shared {
             .sources
             .values()
             .filter(|source| provider.is_empty() || source.harness_key == provider)
+            .filter(|source| w.governance.is_listed(source_id(source)))
             .collect();
         let total = rows.len() as u64;
         let order =
@@ -1288,7 +1295,7 @@ impl Shared {
                 let binding = Binding::checked(&effective, &id)?;
                 let row = stored_source(&effective, &binding, &id, 1);
                 let result = source_ref(&row);
-                w.governance.sources.insert(id, row);
+                account_sync::store_source(w, row);
                 Ok(Committed::completed(result))
             },
         )
@@ -1339,7 +1346,7 @@ impl Shared {
                 let generation = current.generation + u64::from(changed);
                 let row = stored_source(wanted, &binding, &id, generation);
                 let result = source_ref(&row);
-                w.governance.sources.insert(id, row);
+                account_sync::store_source(w, row);
                 Ok(Committed::completed(result))
             },
         )
@@ -1359,13 +1366,16 @@ impl Shared {
                 if request.source_id.is_empty() {
                     return Err(issue(v1::IssueCode::InvalidArgument));
                 }
-                let row = w
+                let mut row = w
                     .governance
                     .sources
-                    .get_mut(&request.source_id)
+                    .get(&request.source_id)
+                    .cloned()
                     .ok_or_else(|| issue(v1::IssueCode::NotFound))?;
                 row.enabled = false;
-                Ok(Committed::completed(source_ref(row)))
+                let result = source_ref(&row);
+                account_sync::store_source(w, row);
+                Ok(Committed::completed(result))
             },
         )
     }
@@ -1633,12 +1643,7 @@ pub(crate) fn inject_seed_model_approval_pending(
             "approval {request_id} exists"
         )));
     }
-    if !w.governance.sources.contains_key(&account_id) {
-        w.governance
-            .seeded_generations
-            .entry(account_id.clone())
-            .or_insert(account_generation);
-    }
+    w.governance.registered_source(&account_id)?;
     let key = (role_key.clone(), model_key.clone());
     if policy_revision > DEFAULT_POLICY_REVISION && !w.governance.policies.contains_key(&key) {
         w.governance.policies.insert(
@@ -1789,19 +1794,12 @@ pub(crate) fn inject_set_account_generation(
             "account generation starts at 1".into(),
         ));
     }
-    match w.governance.sources.get_mut(&account_id) {
-        Some(source) => {
-            source.generation = generation;
-            if let Some(r) = source.r#ref.as_mut() {
-                r.revision = generation;
-            }
-        }
-        None => {
-            w.governance
-                .seeded_generations
-                .insert(account_id, generation);
-        }
+    let mut row = w.governance.registered_source(&account_id)?.clone();
+    row.generation = generation;
+    if let Some(r) = row.r#ref.as_mut() {
+        r.revision = generation;
     }
+    w.governance.sources.insert(account_id, row);
     Ok(())
 }
 
@@ -1814,7 +1812,7 @@ mod tests {
 
     const ROLE: &str = "builder";
     const MODEL: &str = "gpt-6.3-astra";
-    const ACCOUNT: &str = "acct-claude-1";
+    const ACCOUNT: &str = crate::atlas::ACCOUNT_CLAUDE_MAX;
 
     fn meta(client: &ShadowBackend) -> Option<v1::CommandMeta> {
         Some(v1::CommandMeta {
@@ -2257,7 +2255,7 @@ mod tests {
         assert!(page1.at.is_none());
         let page = page1.page.unwrap();
         assert!(page.has_more);
-        assert_eq!(page.total_count_hint, Some(3));
+        assert_eq!(page.total_count_hint, Some(4));
         let page2 = client
             .list_account_sources(v1::ListAccountSourcesRequest {
                 window: Some(v1::Window {
@@ -2274,7 +2272,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             page2.rows.iter().map(source_id).collect::<Vec<_>>(),
-            ["src-c"]
+            ["src-c", crate::atlas::ACCOUNT_STUDIO_GPU]
         );
         let bad = client
             .list_account_sources(v1::ListAccountSourcesRequest {
@@ -2347,7 +2345,12 @@ mod tests {
             .unwrap();
         assert_eq!(code(&doubled), Some(v1::IssueCode::InvalidArgument));
         let ordered = client
-            .reorder_account_sources(reorder(vec!["src-c", &minted_id, "src-a"]))
+            .reorder_account_sources(reorder(vec![
+                "src-c",
+                &minted_id,
+                "src-a",
+                crate::atlas::ACCOUNT_STUDIO_GPU,
+            ]))
             .await
             .unwrap();
         assert!(completed(&ordered));

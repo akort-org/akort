@@ -375,7 +375,7 @@ mod tests {
 
     use super::*;
     use crate::ShadowBackend;
-    use crate::atlas::{ENV_LOCAL, HARNESS_CLAUDE, HARNESS_CODEX};
+    use crate::atlas::ENV_LOCAL;
     use crate::client::AkortClient;
 
     fn meta(client: &ShadowBackend) -> Option<v1::CommandMeta> {
@@ -444,18 +444,21 @@ mod tests {
 
     #[tokio::test]
     async fn only_the_first_page_lists_the_providers_and_scans_when_asked() {
-        let (client, controls) = ShadowBackend::atlas();
-        controls.seed_account_homes(HARNESS_CODEX);
+        let (client, _controls) = ShadowBackend::atlas();
         let first = page(&client, 1, "", false).await;
         assert_eq!(first.providers, descriptors(&World::default()));
         assert_eq!(first.local_logins, None);
         let scanned = page(&client, 1, "", true).await;
         assert_eq!(scanned.local_logins, Some(login_scan(&World::default())));
 
+        let all = page(&client, 0, "", false).await.rows;
         let token = first.page.expect("page").next_page_token;
         assert!(!token.is_empty());
         let later = page(&client, 1, &token, true).await;
-        assert_eq!(later.rows.len(), 1);
+        assert_eq!(
+            (first.rows, later.rows),
+            (vec![all[0].clone()], vec![all[1].clone()])
+        );
         assert!(later.providers.is_empty());
         assert_eq!(later.local_logins, None);
     }
@@ -489,10 +492,7 @@ mod tests {
 
     #[tokio::test]
     async fn found_logins_have_derived_keys_that_no_seeded_account_uses() {
-        let (client, controls) = ShadowBackend::atlas();
-        for harness in [HARNESS_CLAUDE, HARNESS_CODEX, "antigravity", "opencode"] {
-            controls.seed_account_homes(harness);
-        }
+        let (client, _controls) = ShadowBackend::atlas();
         let listed = page(&client, 0, "", true).await;
         assert!(!listed.rows.is_empty());
         let seeded: BTreeSet<_> = listed.rows.iter().map(|s| &s.upstream_identity).collect();
@@ -513,7 +513,9 @@ mod tests {
     #[tokio::test]
     async fn every_found_login_can_be_imported() {
         let (client, _controls) = ShadowBackend::atlas();
-        for login in login_scan(&World::default()).logins {
+        let logins = login_scan(&World::default()).logins;
+        assert_eq!(logins.len(), 4);
+        for login in logins {
             let provider = &login.provider_key;
             let id = format!("{provider}-imported");
             let receipt = client
@@ -525,19 +527,24 @@ mod tests {
                 .await
                 .expect(provider);
             assert_eq!(receipt.phase, Some(v1::ReceiptPhase::Completed as i32));
+            let mut listed = page(&client, 0, "", false).await.rows.into_iter();
+            assert!(
+                listed.any(|row| row.r#ref.is_some_and(|r| r.id == id)),
+                "{id}"
+            );
         }
-        assert_eq!(page(&client, 0, "", false).await.rows.len(), 4);
     }
 
     #[tokio::test]
     async fn providers_without_a_browser_login_refuse_a_named_sign_in() {
         let (client, _controls) = ShadowBackend::atlas();
+        let before = page(&client, 0, "", false).await.rows;
         for provider in ["local_v1"] {
             let receipt = sign_in(&client, provider, "Work").await;
             let code = receipt.issue.and_then(|issue| issue.code);
             assert_eq!(code, Some(v1::IssueCode::Unsupported as i32), "{provider}");
         }
-        assert!(page(&client, 0, "", false).await.rows.is_empty());
+        assert_eq!(page(&client, 0, "", false).await.rows, before);
 
         let opencode = sign_in(&client, "opencode", "Work").await;
         assert!(opencode.issue.is_none(), "{opencode:?}");

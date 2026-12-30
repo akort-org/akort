@@ -1,8 +1,6 @@
 //! The Atlas fixture of the runtime crate.
 
-pub use akort_daemon_runtime::fixture::{
-    ATLAS_AGENT_COUNT, at, epoch_time, seed, seeded_atlas_state,
-};
+pub use akort_daemon_runtime::fixture::{ATLAS_AGENT_COUNT, at, epoch_time, seed};
 
 pub mod ids {
     pub use akort_daemon_runtime::fixture::ids::{

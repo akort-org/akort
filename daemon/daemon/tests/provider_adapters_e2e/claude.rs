@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use akort_daemon::clock::ManualClock;
 use akort_daemon::containment::{
-    ContainmentMode, ContainmentPolicy, ENV_AGENT_TOKEN, ensure_agent_home_dir,
-    ensure_agent_socket_dir, probe_containment_available,
+    ContainmentMode, ContainmentPolicy, ENV_AGENT_TOKEN, ensure_agent_socket_dir,
+    probe_containment_available,
 };
 use akort_daemon::fixture::at;
 use akort_daemon::harness::adapters::claude::McpBridge;
@@ -25,6 +25,7 @@ use akort_daemon::harness::workspace::{LaunchSpecSource, WorkspaceError};
 use akort_daemon::harness::{ProviderSignal, QuotaWindowKind, classify};
 use akort_daemon::mcp::advisories::{CallUsage, CommandSample, UsageSample};
 use akort_daemon::process::{Liveness, ProcessHost, ProcfsHost};
+use akort_daemon::routing::accounts::{Binding, SourceBinding, register_source};
 use akort_daemon::state::DaemonState;
 use akort_daemon::v1::ErrorClass;
 use akort_daemon::{AkortDaemon, DaemonConfig, Io, v1};
@@ -341,12 +342,24 @@ impl Rig {
         std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
         let sock_dir = ensure_agent_socket_dir(&state_dir, AGENT).unwrap();
         let mcp = UnixListener::bind(sock_dir.join("mcp.sock")).unwrap();
-        let home = ensure_agent_home_dir(&state_dir, AGENT).unwrap();
 
         let daemon = akort_daemon_runtime::daemon::test_support::template::open(
             DaemonConfig::new(&state_dir).with_clock(Arc::new(ManualClock::new(at(10, 50)))),
         )
         .unwrap();
+        let home = daemon
+            .host(|tx| {
+                let source =
+                    register_source(tx, "claude", "acct", "acct", 100, SourceBinding::OwnHome)
+                        .expect("source");
+                match source.binding {
+                    Binding::Local { home_path } => Ok(home_path),
+                    other => panic!("an own home is Local: {other:?}"),
+                }
+            })
+            .await
+            .expect("host")
+            .expect("register acct");
 
         let contained = ContainmentPolicy::new().with_extra_ro_path(&bin);
         let (policy, mode) = match probe_containment_available(&contained) {
@@ -682,7 +695,7 @@ async fn streams_turns_and_survives_hibernation_with_native_resume() {
     assert_eq!(
         rig.config_dirs(),
         vec![rig.home.clone(), rig.home.clone()],
-        "both launches use the per-agent CLAUDE_CONFIG_DIR"
+        "both launches use the account's own home as CLAUDE_CONFIG_DIR"
     );
 
     let seen = rig.recorder.take();

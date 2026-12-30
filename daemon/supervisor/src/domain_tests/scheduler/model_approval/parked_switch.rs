@@ -246,22 +246,22 @@ async fn repark_card_as_local_v1(
                 });
             }
             tx.put(request);
-            // F573: seed an enabled account_sources row at the carded generation so approval mismatch tests the moved endpoint itself.
-            tx.sql
-                .execute(
-                    "INSERT INTO account_sources (account_id, provider, provider_account_id,
-                           source_kind, priority, enabled, refresh_owner, home_path, base_url,
-                           secret_ref, generation, created_at_ms, updated_at_ms)
-                         VALUES (?1, 'local_v1', 'legacy:account-local-v1', 'custom', 100, 1, 'none',
-                                 NULL, 'https://gpu-a.internal/v1', NULL, ?2, 1, 1)",
-                    params![ACCOUNT, binding.account_generation as i64],
-                )
-                .map_err(|_| issue(IssueCode::Unsupported))?;
-            let endpoints = &mut tx.internal().route_endpoints;
-            match moved_to {
-                Some(url) => endpoints.insert(ACCOUNT.into(), endpoint(url)),
-                None => endpoints.remove(ACCOUNT),
-            };
+            // F573: register an enabled source at the carded generation so approval mismatch tests the moved endpoint itself.
+            let source = crate::routing::accounts::register_source(
+                tx,
+                "local_v1",
+                ACCOUNT,
+                "Local /v1",
+                0,
+                crate::routing::accounts::SourceBinding::Endpoint("https://gpu-a.internal/v1"),
+            )
+            .expect("source");
+            assert_eq!(source.generation, binding.account_generation);
+            tx.internal()
+                .accounts
+                .entry(ACCOUNT.into())
+                .or_default()
+                .endpoint = moved_to.map(endpoint);
             Ok((
                 parked_route_for_approval(tx, &child, &approval_id, true).is_some(),
                 parked_route_for_approval(tx, &child, &approval_id, false).is_some(),
