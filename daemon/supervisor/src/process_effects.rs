@@ -150,8 +150,7 @@ pub async fn drain_effects(
             "leases"
         };
         let (kind, key, target) = (&effect.kind, &effect.key, &effect.target_id);
-        let listed =
-            (effect.payload.as_deref()).and_then(|body| decode(kind, key, target, &env, body));
+        let listed = (effect.payload.as_deref()).and_then(|body| decode(kind, body));
         if listed.is_some_and(|fence| fence.backoff) && !include_retries {
             report.retries_pending += 1;
             continue;
@@ -160,7 +159,8 @@ pub async fn drain_effects(
         let Some(payload) = claim_effect(daemon, key, target_kind, target).await? else {
             continue;
         };
-        let Some(fence) = payload.and_then(|body| decode(kind, key, target, &env, &body)) else {
+        let Some(fence) = payload.and_then(|body| decode(kind, &body)) else {
+            tracing::error!(%kind, %key, %target, "undecodable process effect: nothing was signalled or released");
             let (key, target) = (key.clone(), target.clone());
             host_tx(daemon, move |tx| {
                 settle_effect(tx, &key, target_kind, &target, "undecodable")

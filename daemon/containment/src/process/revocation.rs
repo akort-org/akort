@@ -61,13 +61,6 @@ pub enum Phase {
     Alive(u64),
     /// Its pid is held by no task, or by another start identity.
     Exited(u64),
-    /// Earlier roster shapes' phases are re-observed rather than trusted.
-    #[serde(
-        alias = "Signaling",
-        alias = "Signaled",
-        alias = "Quiescent",
-        alias = "Orphaned"
-    )]
     Unknown(u64),
 }
 
@@ -85,7 +78,7 @@ pub struct Member {
     pub identity: Identity,
     pub phase: Phase,
     /// Written in the same persist as `phase`; reset with it when the observation is discarded.
-    #[serde(default)]
+    #[serde(deserialize_with = "Option::deserialize")]
     pub observed: Option<Observed>,
 }
 
@@ -146,30 +139,25 @@ pub enum Kind {
 pub struct Fence {
     #[serde(skip)]
     pub kind: Kind,
-    /// A revocation's lease; on a kill, the fence that must still be REVOKING for it to signal.
+    /// A revocation's lease; empty on a kill.
     pub lease_id: String,
     pub fence: u64,
     pub holder_id: String,
-    /// Written by `conclude` when this exact attempt parked; every attempt bump clears it, and a payload without it
-    /// (every legacy shape) starts unobserved.
-    #[serde(default)]
+    /// Written by `conclude` when this exact attempt parked; every attempt bump clears it.
+    #[serde(deserialize_with = "Option::deserialize")]
     pub parked: Option<Observed>,
     pub attempt: u64,
     /// A retry waiting for the backoff timer (a fresh or re-armed attempt runs on notification).
-    #[serde(default)]
     pub backoff: bool,
-    #[serde(default)]
     pub overflow: bool,
     /// Rearmed beside rows it could not read (their bytes are kept): the Owner's confirm is tagged
     /// `degraded:unreadable_roster`.
-    #[serde(default)]
     pub degraded: bool,
     /// The decide a direct kill came from (see `process::command_id`); part of its effect key, so each accepted
     /// command runs once.
-    #[serde(default)]
     pub command_id: String,
-    /// The lease's scope as the bump tx withdrew it; `None` (legacy or unscoped) never auto-releases.
-    #[serde(default)]
+    /// The lease's scope as the bump tx withdrew it; `None` (unscoped) never auto-releases.
+    #[serde(deserialize_with = "Option::deserialize")]
     pub scope: Option<ScopeFence>,
     pub roster: Roster,
 }
@@ -210,10 +198,6 @@ impl Fence {
         self.kind == Kind::Revocation
     }
 
-    fn guarded(&self) -> bool {
-        !self.lease_id.is_empty()
-    }
-
     fn target(&self) -> (&'static str, String) {
         if self.is_lease() {
             ("leases", self.lease_id.clone())
@@ -228,11 +212,8 @@ impl Fence {
         }
         let requested = &self.roster.0[0].identity;
         let (process_ref, pid) = (&requested.process_ref, requested.pid);
-        let key = format!("kill:{process_ref}:{pid}:{}", requested.start_identity);
-        if self.command_id.is_empty() {
-            return key;
-        }
-        format!("{key}#{}", self.command_id)
+        let start = &requested.start_identity;
+        format!("kill:{process_ref}:{pid}:{start}#{}", self.command_id)
     }
 }
 
@@ -259,141 +240,24 @@ pub(crate) fn enqueue(tx: &mut Tx, fence: &Fence) {
     );
 }
 
-/// The one decode adapter: the current roster, the two earlier JSON revocation shapes, the JSON kill payloads (a
-/// member kill keeps its fence), and the original binary kill (little-endian pid; its key `kill:<ref>:<start>` holds
-/// the identity).
-pub fn decode(kind: &str, key: &str, target_id: &str, env: &str, body: &[u8]) -> Option<Fence> {
-    let identity = |process_ref: &str, environment_id: &str, pid, start: &str| Identity {
-        process_ref: process_ref.to_owned(),
-        environment_id: environment_id.to_owned(),
-        pid,
-        start_identity: start.to_owned(),
-    };
-    let fence_kind = match kind {
+/// Decodes exactly what [`enqueue`] and [`persist`] write; an incomplete or foreign payload is `None`, never defaulted.
+pub fn decode(kind: &str, body: &[u8]) -> Option<Fence> {
+    let kind = match kind {
         KIND_LEASE_REVOCATION => Kind::Revocation,
         KIND_KILL_PROCESS => Kind::Kill,
         _ => return None,
     };
-    if fence_kind == Kind::Kill
-        && let Ok(bytes) = <[u8; 4]>::try_from(body)
-    {
-        let start = key
-            .strip_prefix("kill:")?
-            .strip_prefix(target_id)?
-            .strip_prefix(':')?;
-        if start.is_empty() {
-            return None;
-        }
-        let mut roster = Roster::default();
-        roster.bind(identity(target_id, env, u32::from_le_bytes(bytes), start));
-        return Some(Fence {
-            kind: Kind::Kill,
-            roster,
-            ..Fence::default()
-        });
-    }
-    let wire: Wire = serde_json::from_slice(body).ok()?;
-    let mut fence = Fence {
-        kind: fence_kind,
-        lease_id: wire.lease_id,
-        fence: wire.fence,
-        holder_id: wire.holder_id,
-        parked: wire.parked,
-        attempt: wire.attempt,
-        backoff: wire.backoff,
-        overflow: wire.overflow,
-        degraded: wire.degraded,
-        command_id: wire.command_id,
-        scope: wire.scope,
-        roster: wire.roster,
+    let fence = Fence {
+        kind,
+        ..serde_json::from_slice(body).ok()?
     };
-    let mut bound = true;
-    for legacy in &wire.processes {
-        let (process_ref, env_id) = (&legacy.process_ref, &legacy.environment_id);
-        bound &= fence.roster.bind(identity(
-            process_ref,
-            env_id,
-            legacy.pid,
-            &legacy.start_identity,
-        ));
-        for (member, start) in &legacy.known_members {
-            bound &= fence
-                .roster
-                .bind(identity(process_ref, env_id, *member, start));
+    let valid = match kind {
+        Kind::Revocation => !fence.lease_id.is_empty(),
+        Kind::Kill => {
+            fence.lease_id.is_empty() && !fence.command_id.is_empty() && fence.roster.0.len() == 1
         }
-    }
-    if let (Some(pid), Some(start)) = (wire.pid, wire.start_identity.as_deref()) {
-        if fence_kind == Kind::Revocation {
-            let process_ref = wire.holder_process_ref.as_deref().unwrap_or_default();
-            let env_id = &wire.holder_environment_id;
-            bound &= fence.roster.bind(identity(process_ref, env_id, pid, start));
-        } else {
-            fence.roster.bind(identity(target_id, env, pid, start));
-            match wire.origin {
-                Some(LegacyOrigin::Request { attempt }) => fence.attempt = attempt,
-                Some(LegacyOrigin::Revocation {
-                    lease_id,
-                    fence: at,
-                }) => {
-                    fence.lease_id = lease_id;
-                    fence.fence = at;
-                }
-                None => {}
-            }
-            for (member, member_start) in &wire.known_members {
-                bound &= fence
-                    .roster
-                    .bind(identity(target_id, env, *member, member_start));
-            }
-        }
-    }
-    fence.overflow |= !bound;
-    let valid = match fence_kind {
-        Kind::Revocation => fence.guarded(),
-        Kind::Kill => !fence.roster.0.is_empty(),
     };
     valid.then_some(fence)
-}
-
-/// Every field any shipped payload shape carried; serde defaults fill what a shape lacks. Shapes from intermediate,
-/// never-shipped commits of the 3C branch are not decoded: they fail closed as unreadable (see `rearm_revocation`).
-#[derive(Deserialize, Default)]
-#[serde(default)]
-struct Wire {
-    lease_id: String,
-    fence: u64,
-    holder_id: String,
-    parked: Option<Observed>,
-    attempt: u64,
-    backoff: bool,
-    overflow: bool,
-    degraded: bool,
-    command_id: String,
-    scope: Option<ScopeFence>,
-    roster: Roster,
-    processes: Vec<LegacyBound>,
-    holder_environment_id: String,
-    holder_process_ref: Option<String>,
-    pid: Option<u32>,
-    start_identity: Option<String>,
-    origin: Option<LegacyOrigin>,
-    known_members: Vec<(u32, String)>,
-}
-
-#[derive(Deserialize)]
-struct LegacyBound {
-    process_ref: String,
-    environment_id: String,
-    pid: u32,
-    start_identity: String,
-    #[serde(default)]
-    known_members: Vec<(u32, String)>,
-}
-
-#[derive(Deserialize)]
-enum LegacyOrigin {
-    Request { attempt: u64 },
-    Revocation { lease_id: String, fence: u64 },
 }
 
 /// Signals exactly `(pid, start_identity)` or nothing; implementations must never signal by bare pid or PGID.
@@ -571,7 +435,7 @@ pub fn removable_scope(state: &DaemonState, fence: &Fence) -> Option<crate::stat
 /// Settles `key` as superseded when its lease fence moved on; `true` if it did.
 #[doc(hidden)]
 pub fn superseded(tx: &mut Tx, key: &str, fence: &Fence) -> Result<bool, Rejection> {
-    if !fence.guarded() || still_revoking(tx, fence) {
+    if !fence.is_lease() || still_revoking(tx, fence) {
         return Ok(false);
     }
     let (target_kind, target_id) = fence.target();
@@ -735,8 +599,7 @@ fn revocation_rows(
     Ok(rows
         .into_iter()
         .map(|(key, state, body)| {
-            let decoded =
-                body.and_then(|body| decode(KIND_LEASE_REVOCATION, &key, lease_id, tx.env, &body));
+            let decoded = body.and_then(|body| decode(KIND_LEASE_REVOCATION, &body));
             (key, state != "done", decoded)
         })
         .collect())
@@ -766,7 +629,7 @@ fn revocation_attempts(
     Ok((attempts, unreadable))
 }
 
-/// The highest attempt by its numeric field, never by key text or cursor (legacy fences kept one row per attempt).
+/// The highest attempt by its numeric field, never by key text or cursor.
 fn latest(attempts: &[Attempt]) -> Option<&Attempt> {
     attempts.iter().max_by_key(|attempt| attempt.fence.attempt)
 }
@@ -972,81 +835,75 @@ mod tests {
     }
 
     #[test]
-    fn legacy_payloads_decode_through_one_adapter() {
-        let bound = |identity| member(identity, Phase::Bound);
-        let binary = decode(
-            KIND_KILL_PROCESS,
-            "kill:proc-a:procfs:120",
-            "proc-a",
-            ENV,
-            &903_000u32.to_le_bytes(),
-        )
-        .expect("binary kill");
-        assert_eq!(binary.roster.0, vec![bound(id("proc-a", 903_000, 120))]);
-        assert_eq!(binary.intent_key(), "kill:proc-a:903000:procfs:120");
-        let foreign = decode(
-            KIND_KILL_PROCESS,
-            "kill:x:procfs:1",
-            "a",
-            ENV,
-            &[1, 0, 0, 0],
-        );
-        assert!(foreign.is_none());
-
-        let kill = br#"{"pid":5,"start_identity":"procfs:50","origin":{"Request":{"attempt":2}},"known_members":[[6,"procfs:60"]]}"#;
-        let kill = decode(KIND_KILL_PROCESS, "k", "proc-k", ENV, kill).expect("json kill");
-        assert_eq!((kill.attempt, kill.guarded()), (2, false));
-        assert_eq!(
-            kill.roster.0,
-            vec![bound(id("proc-k", 5, 50)), bound(id("proc-k", 6, 60))]
-        );
-        let member_kill = br#"{"pid":5,"start_identity":"procfs:50","origin":{"Revocation":{"lease_id":"l","fence":2,"attempt":1}}}"#;
-        let member_kill =
-            decode(KIND_KILL_PROCESS, "k", "proc-k", ENV, member_kill).expect("member");
-        assert_eq!((member_kill.lease_id.as_str(), member_kill.fence), ("l", 2));
-
-        let r2 = br#"{"lease_id":"l","fence":4,"attempt":9,"holder_id":"h","processes":[{"process_ref":"p","environment_id":"env-local","pid":7,"start_identity":"procfs:70","known_members":[[8,"procfs:80"]]}]}"#;
-        let r2 = decode(KIND_LEASE_REVOCATION, "k", "l", ENV, r2).expect("r2 revocation");
-        assert_eq!((r2.fence, r2.attempt, r2.parked), (4, 9, None));
-        assert_eq!(
-            r2.roster.0,
-            vec![bound(id("p", 7, 70)), bound(id("p", 8, 80))]
-        );
-        let r1 = br#"{"lease_id":"l","fence":4,"attempt":0,"holder_id":"h","holder_environment_id":"env-local","holder_process_ref":"p","pid":7,"start_identity":"procfs:70"}"#;
-        let r1 = decode(KIND_LEASE_REVOCATION, "k", "l", ENV, r1).expect("r1 revocation");
-        assert_eq!(r1.roster.0, vec![bound(id("p", 7, 70))]);
-        assert!(
-            r1.parked.is_none(),
-            "a legacy singleton must be re-observed"
-        );
-        let r3 = br#"{"lease_id":"l","fence":4,"attempt":3,"holder_id":"h","holder_owner":"o","roster":[{"identity":{"process_ref":"p","environment_id":"env-local","pid":7,"start_identity":"procfs:70","pgid":7},"phase":{"Quiescent":2}}]}"#;
-        let r3 = decode(KIND_LEASE_REVOCATION, "k", "l", ENV, r3).expect("r3 roster");
-        assert!(r3.parked.is_none() && r3.roster.0[0].observed.is_none());
-        assert_eq!(
-            r3.roster.0[0].phase,
-            Phase::Unknown(2),
-            "re-observed, never trusted"
-        );
-
-        let current = Fence {
-            lease_id: "l".into(),
+    fn fence_payloads_round_trip_and_an_incomplete_or_foreign_one_is_refused() {
+        let observed = Observed {
+            ownership_revision: 2,
             fence: 4,
             attempt: 10,
+        };
+        let revocation = Fence {
+            lease_id: "l".into(),
+            fence: 4,
+            holder_id: "h".into(),
+            attempt: 10,
             backoff: true,
-            parked: Some(Observed {
-                ownership_revision: 2,
-                fence: 4,
-                attempt: 10,
-            }),
-            roster: r2.roster.clone(),
+            parked: Some(observed.clone()),
+            roster: Roster(vec![Member {
+                observed: Some(observed),
+                ..member(id("p", 7, 70), Phase::Exited(10))
+            }]),
             ..Fence::default()
         };
-        let body = serde_json::to_vec(&current).expect("encode");
-        assert_eq!(
-            decode(KIND_LEASE_REVOCATION, "k", "l", ENV, &body),
-            Some(current)
-        );
-        assert!(decode(KIND_LEASE_REVOCATION, "k", "l", ENV, b"\x00garbage").is_none());
-        assert!(decode(KIND_KILL_PROCESS, "k", "p", ENV, b"{}").is_none());
+        let kill = Fence {
+            kind: Kind::Kill,
+            command_id: "c".into(),
+            ..fence(vec![member(id("p", 5, 50), Phase::Bound)])
+        };
+        for current in [revocation.clone(), kill.clone()] {
+            let kind = kind_name(&current);
+            let encoded = serde_json::to_value(&current).expect("encode");
+            let read = |body: &serde_json::Value| decode(kind, body.to_string().as_bytes());
+            assert_eq!(read(&encoded), Some(current));
+            let missing = |pointer: &str| {
+                let target = encoded.pointer(pointer).and_then(|v| v.as_object());
+                for key in target.expect("object").keys() {
+                    let mut body = encoded.clone();
+                    let object = body.pointer_mut(pointer).and_then(|v| v.as_object_mut());
+                    object.expect("object").remove(key);
+                    assert!(read(&body).is_none(), "{kind} without {pointer}/{key}");
+                }
+            };
+            missing("");
+            missing("/roster/0");
+            missing("/roster/0/identity");
+            for phase in ["Signaling", "Signaled", "Quiescent", "Orphaned"] {
+                let mut body = encoded.clone();
+                body["roster"][0]["phase"] = serde_json::json!({ phase: 2 });
+                assert!(read(&body).is_none(), "{kind} in phase {phase}");
+            }
+            assert!(decode(kind, b"\x00garbage").is_none());
+            assert!(decode(kind, b"{}").is_none());
+            assert!(decode(kind, &903_000u32.to_le_bytes()).is_none());
+        }
+        let refused = |fence: Fence| {
+            let body = serde_json::to_vec(&fence).expect("encode");
+            assert!(decode(kind_name(&fence), &body).is_none(), "{fence:?}");
+        };
+        refused(Fence {
+            lease_id: String::new(),
+            ..revocation
+        });
+        refused(Fence {
+            command_id: String::new(),
+            ..kill.clone()
+        });
+        refused(Fence {
+            lease_id: "l".into(),
+            ..kill.clone()
+        });
+        refused(Fence {
+            roster: Roster::default(),
+            ..kill
+        });
     }
 }
