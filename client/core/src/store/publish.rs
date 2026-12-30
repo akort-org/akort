@@ -53,19 +53,7 @@ impl Inner {
         }
     }
 
-    /// Runs a fallible snapshot reduction, counting a refusal, then publishes either way.
-    pub(super) fn reduce<T>(
-        &self,
-        f: impl FnOnce(&mut StoreSnapshot) -> Result<T, ClientError>,
-    ) -> Result<T, ClientError> {
-        let mut state = self.state.lock();
-        let result = f(&mut state.view);
-        let result = state.view.note_rejection(result);
-        self.publish(&mut state);
-        result
-    }
-
-    /// Like `reduce`, but refuses a malformed read even when superseded, then drops it if a later refresh of `key` landed.
+    /// Reduces the snapshot with a fresh read and publishes. A malformed read is refused and counted even when superseded; a sound one is dropped if a later refresh of `key` landed.
     pub(super) fn reduce_fresh(
         &self,
         key: &str,
