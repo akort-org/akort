@@ -3211,7 +3211,7 @@ fn a_draft_with_the_same_owner_is_delivered_although_the_agent_moved() {
     );
     session.set_offline(false);
     session
-        .wait_until(|s| revision(s) > before, TIMEOUT)
+        .wait_until(move |s| revision(s) > before, TIMEOUT)
         .unwrap();
 
     let receipts = session.flush_outbox().unwrap();

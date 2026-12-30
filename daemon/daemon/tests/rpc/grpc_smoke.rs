@@ -1013,6 +1013,7 @@ async fn deleted_queue_and_transcript_rows_reach_only_their_threads_live_and_on_
         .filter_map(|item| item.r#ref.map(|r| r.id))
         .min()
         .expect("coordinator transcript item");
+    let message = staged_message(&daemon, &owner(), local(), "scoped-delete").await;
     let start = daemon.head();
 
     let (_coord_tx, mut coord) = open_interest(&daemon, ids::THREAD_COORDINATOR, None);
@@ -1023,7 +1024,7 @@ async fn deleted_queue_and_transcript_rows_reach_only_their_threads_live_and_on_
     }
 
     let queued = daemon
-        .submit(&owner(), queue("scoped-delete"))
+        .submit(&owner(), queue(&message))
         .await
         .expect("queue");
     assert_accepted(&queued);

@@ -496,7 +496,10 @@ fn a_provider_nobody_has_heard_of_reads_like_the_others() {
     case.saved = listing(five);
     let view = case.view();
     let keys: Vec<&str> = view.sign_ins.iter().map(|p| &*p.key).collect();
-    assert_eq!(keys, ["claude", "sixth", "codex", "antigravity", "opencode"]);
+    assert_eq!(
+        keys,
+        ["claude", "sixth", "codex", "antigravity", "opencode"]
+    );
     assert_eq!(
         command_text(&view.commands),
         "the claude, sixth, codex, antigravity or opencode command"
