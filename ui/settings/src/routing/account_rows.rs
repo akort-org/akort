@@ -42,26 +42,13 @@ pub(super) fn account_source_kind(source: &v1::AccountSource) -> v1::AccountSour
         .unwrap_or(v1::AccountSourceKind::Local)
 }
 
-/// True for the row the host makes up for an account that has no sign-in of its own; its folder does not exist.
-pub(super) fn is_stand_in(source: &v1::AccountSource) -> bool {
-    let id = source.r#ref.as_ref().map_or("", |r| r.id.as_str());
-    let made_up = match account_source_kind(source) {
-        v1::AccountSourceKind::Local => {
-            source.home_path.as_deref() == Some(&format!("/legacy/accounts/{id}"))
-        }
-        v1::AccountSourceKind::Custom => source.harness_key == "local_v1",
-        v1::AccountSourceKind::Cliproxy => false,
-    };
-    made_up && source.upstream_identity == format!("legacy:{id}")
-}
-
 /// The identity a person typed for a sign-in; `None` for the keys the host and this app make up.
 pub(super) fn typed_identity<'a>(source_id: &str, identity: &'a str) -> Option<&'a str> {
     let identity = identity.trim();
     let made_up = identity.is_empty()
         || is_placeholder_identity(identity)
         || is_derived_identity(identity)
-        || ["proxy", "custom", "legacy"]
+        || ["proxy", "custom"]
             .iter()
             .any(|kind| identity == format!("{kind}:{source_id}"));
     (!made_up).then_some(identity)
@@ -302,14 +289,6 @@ pub(super) fn account_quota_display(
         .unwrap_or_else(|| "—".to_owned());
 
     (quota_pct, resets_str, cache_str)
-}
-
-pub(super) fn account_pool_key(snapshot: &StoreSnapshot, harness_key: &str) -> Option<String> {
-    snapshot
-        .pools
-        .values()
-        .find(|p| p.harness_key == harness_key)
-        .map(|p| p.pool_key.clone())
 }
 
 #[cfg(test)]

@@ -158,18 +158,88 @@ pub(crate) fn pool_error(error: crate::routing::accounts::AccountError) -> crate
     }
 }
 
-/// Every owner-added source of `provider`, routable or not: a disabled or moving one must never fall back to legacy.
-fn managed_account_ids(
-    sql: &rusqlite::Connection,
+/// Reports an account without a source, which nothing may use.
+fn report_missing_source(account_id: &str) {
+    tracing::error!(
+        code = "account_without_source",
+        account_id,
+        "an account has no account source; it is refused"
+    );
+}
+
+/// The account's source; a missing one is reported.
+fn account_source(
+    tx: &Tx,
+    account_id: &str,
+) -> Result<Option<crate::routing::accounts::AccountSource>, crate::error::Rejection> {
+    let source = crate::routing::accounts::get(tx.sql, account_id).map_err(pool_error)?;
+    if source.is_none() {
+        report_missing_source(account_id);
+    }
+    Ok(source)
+}
+
+/// Whether the account's source is on; `None`, and reported, when it has none.
+fn source_enabled(tx: &Tx, account_id: &str) -> Result<Option<bool>, crate::error::Rejection> {
+    Ok(account_source(tx, account_id)?.map(|source| source.enabled))
+}
+
+/// Whether an agent of its harness can use `source`; one that cannot is reported as skipped.
+fn supports_binding(source: &crate::routing::accounts::AccountSource) -> bool {
+    let Some(kind) = crate::routing::accounts::unsupported_binding(source) else {
+        return true;
+    };
+    tracing::warn!(
+        code = "account_binding_unsupported",
+        account_id = %source.account_id,
+        kind,
+        "an account no agent of its harness can use yet is skipped"
+    );
+    false
+}
+
+/// Reports every account of `route`'s pool that has no row of `provider`, once per call.
+fn report_pool_without_sources(
+    tx: &Tx,
+    route: &v1::RouteTarget,
     provider: &str,
-) -> Result<std::collections::HashSet<String>, crate::error::Rejection> {
-    use crate::routing::accounts;
-    Ok(accounts::list(sql, provider)
-        .map_err(pool_error)?
-        .into_iter()
-        .filter(accounts::is_managed_source)
-        .map(|source| source.account_id)
-        .collect())
+) -> Result<(), crate::error::Rejection> {
+    let sources: std::collections::HashSet<String> =
+        crate::routing::accounts::list(tx.sql, provider)
+            .map_err(pool_error)?
+            .into_iter()
+            .map(|source| source.account_id)
+            .collect();
+    for (key, meta) in &tx.internal_ref().accounts {
+        let of_route = meta.pool_key == route.pool_key
+            && tx
+                .get::<v1::Account>(key)
+                .is_some_and(|account| account.harness_key == route.harness_key);
+        if of_route && !sources.contains(key) {
+            report_missing_source(key);
+        }
+    }
+    Ok(())
+}
+
+/// [`ranked_accounts`] without those whose source is missing, disabled or unusable for a CLI agent.
+#[doc(hidden)]
+pub fn sourced_ranked_accounts(
+    tx: &Tx,
+    in_flight: &InFlight,
+    pool_key: &str,
+) -> Result<Vec<String>, crate::error::Rejection> {
+    let mut accounts = Vec::new();
+    for key in ranked_accounts(tx.state(), in_flight, pool_key, now_ms(tx)) {
+        match account_source(tx, &key)? {
+            Some(source) if !source.enabled => {
+                tracing::debug!(account_id = %key, "a disabled account source is skipped")
+            }
+            Some(source) if supports_binding(&source) => accounts.push(key),
+            _ => {}
+        }
+    }
+    Ok(accounts)
 }
 
 /// [`admitting_accounts`] without those known not to serve the route's model; those that listed it come first.
@@ -187,8 +257,8 @@ fn route_accounts(
     Ok(accounts)
 }
 
-/// Admitting accounts of `route`'s pool in dispatch order. With owner-added sources for its provider, eligible
-/// sources come first in `account_sources` pick order (F503-verified, CLIProxy cooldowns skipped), then legacy accounts.
+/// Admitting accounts of `route`'s pool in `account_sources` pick order (F503-verified, CLIProxy cooldowns skipped).
+/// An account without a source is reported and never picked.
 fn admitting_accounts(
     tx: &Tx,
     in_flight: &InFlight,
@@ -198,12 +268,8 @@ fn admitting_accounts(
 ) -> Result<Vec<String>, crate::error::Rejection> {
     use crate::routing::accounts::{self, AccountError, PoolDecision};
     let now = now_ms(tx);
-    let ranked = ranked_accounts(tx.state(), in_flight, &route.pool_key, now);
     let provider = accounts::provider_for_harness(&route.harness_key);
-    let managed = managed_account_ids(tx.sql, provider)?;
-    if managed.is_empty() {
-        return Ok(ranked);
-    }
+    report_pool_without_sources(tx, route, provider)?;
     let state_dir = tx_state_dir(tx);
     let now_secs = tx.now.timestamp();
     let verdicts = std::cell::RefCell::new(std::collections::HashMap::<String, bool>::new());
@@ -211,14 +277,14 @@ fn admitting_accounts(
         if let Some(&known) = verdicts.borrow().get(&source.account_id) {
             return known;
         }
-        let verdict = accounts::is_managed_source(source)
-            && leaving != Some(source.account_id.as_str())
+        let verdict = leaving != Some(source.account_id.as_str())
             && tx
                 .internal_ref()
                 .accounts
                 .get(&source.account_id)
                 .is_some_and(|meta| meta.pool_key == route.pool_key)
             && account_admits(tx.state(), in_flight, &source.account_id, now)
+            && supports_binding(source)
             && !state_dir
                 .is_some_and(|dir| accounts::is_source_in_cliproxy_cooldown(dir, source, now_secs))
             && state_dir.is_none_or(|dir| {
@@ -277,7 +343,6 @@ fn admitting_accounts(
             Err(error) => return Err(pool_error(error)),
         }
     }
-    ordered.extend(ranked.into_iter().filter(|key| !managed.contains(key)));
     Ok(ordered)
 }
 
@@ -622,11 +687,11 @@ fn waits_on_cross_family_quota(state: &DaemonState, agent_id: &str) -> bool {
 /// A route the reviewer may run on (its pin or a policy entry) that an account now admits.
 /// A green report on one account says nothing about the cross-family rule, so the wait overlay outlives it until this holds.
 fn cross_family_route_recovered(
-    state: &DaemonState,
+    tx: &Tx,
     in_flight: &InFlight,
     agent_id: &str,
-    now_ms: i64,
-) -> bool {
+) -> Result<bool, crate::error::Rejection> {
+    let state = tx.state();
     let author = reviewer_author(state, agent_id);
     let policy = state
         .internal
@@ -638,13 +703,17 @@ fn cross_family_route_recovered(
         .get::<v1::Pin>(agent_id)
         .and_then(|pin| pin.route.clone());
     let chain = policy.map(|policy| policy_routes(state, policy));
-    pinned
+    let routes = pinned
         .into_iter()
-        .chain(chain.into_iter().flatten().map(|candidate| candidate.route))
-        .any(|route| {
-            cross_family_ok(state, author.as_deref(), &route).is_ok()
-                && !ranked_accounts(state, in_flight, &route.pool_key, now_ms).is_empty()
-        })
+        .chain(chain.into_iter().flatten().map(|candidate| candidate.route));
+    for route in routes {
+        if cross_family_ok(state, author.as_deref(), &route).is_ok()
+            && !sourced_ranked_accounts(tx, in_flight, &route.pool_key)?.is_empty()
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// A route with no admitting account: the typed cross-family wait for a reviewer, a plain `GATE_BLOCKED` otherwise.
@@ -682,13 +751,31 @@ fn resolve_route_account(
             if !in_pool || account.harness_key != target_route.harness_key {
                 return Err(invalid());
             }
-            if !route_accounts(tx, &in_flight, target_route, None, None)?
+            let model = &target_route.model_key;
+            let Some(source) = account_source(tx, key)? else {
+                let reason = governance::RejectReason::AccountNotRegistered;
+                let why = account_wait_reason(tx, key, model, &reason);
+                return Err(reject_reason_rejection(reason).with_reason(&why));
+            };
+            let admitted = admitting_accounts(tx, &in_flight, target_route, None, None)?
                 .iter()
-                .any(|admitted| admitted == key)
-            {
-                return Err(no_account(tx.state(), agent_id));
-            }
-            Ok(key.to_owned())
+                .any(|admitted| admitted == key);
+            let why = if let Some(kind) = crate::routing::accounts::unsupported_binding(&source) {
+                unsupported_binding_reason(tx, key, kind)
+            } else if !admitted {
+                let reason = governance::RejectReason::AccountIneligible;
+                account_wait_reason(tx, key, model, &reason)
+            } else if !crate::routing::accounts::usable::may_serve(tx.state(), key, target_route) {
+                let label = account_label(tx, key);
+                format!(
+                    "account {label} does not offer {model}. Choose another model or account for this agent."
+                )
+            } else {
+                return Ok(key.to_owned());
+            };
+            let author = reviewer_author(tx.state(), agent_id);
+            Err(cross_family_wait(tx.state(), author.as_deref())
+                .unwrap_or_else(|| issue(IssueCode::GateBlocked).with_reason(&why)))
         }
         None => route_accounts(tx, &in_flight, target_route, None, None)?
             .into_iter()
@@ -859,6 +946,8 @@ fn supersede_pending_route(
     Ok(())
 }
 
+#[doc(hidden)]
+pub use initial_route::admitted_failover_account;
 pub(crate) use initial_route::pin_initial_route;
 
 #[doc(hidden)]
@@ -1557,6 +1646,32 @@ fn land_approved_route(
     }
 }
 
+fn harness_label(tx: &Tx, harness_key: &str) -> String {
+    tx.get::<v1::Harness>(harness_key)
+        .map(|harness| harness.label.clone())
+        .filter(|label| !label.is_empty())
+        .unwrap_or_else(|| harness_key.to_owned())
+}
+
+fn account_label(tx: &Tx, account_key: &str) -> String {
+    tx.get::<v1::Account>(account_key)
+        .map(|account| account.label.clone())
+        .filter(|label| !label.is_empty())
+        .unwrap_or_else(|| account_key.to_owned())
+}
+
+/// Why no agent of the account's harness can run on it, whatever else changes.
+fn unsupported_binding_reason(tx: &Tx, account_key: &str, kind: &str) -> String {
+    let label = account_label(tx, account_key);
+    let harness_key = tx
+        .get::<v1::Account>(account_key)
+        .map_or("", |account| account.harness_key.as_str());
+    let harness = harness_label(tx, harness_key);
+    format!(
+        "account {label} is reached through {kind}, which {harness} agents cannot use yet. Choose another account for this agent."
+    )
+}
+
 /// Why an approved route waits for its account, and the owner action that retries it at once.
 fn account_wait_reason(
     tx: &Tx,
@@ -1565,16 +1680,15 @@ fn account_wait_reason(
     reason: &governance::RejectReason,
 ) -> String {
     use governance::RejectReason as R;
-    let label = tx
-        .get::<v1::Account>(account_key)
-        .map(|account| account.label.clone())
-        .filter(|label| !label.is_empty())
-        .unwrap_or_else(|| account_key.to_owned());
+    let label = account_label(tx, account_key);
     let state = match reason {
         R::HardCap => "has no quota left",
         R::AccountIneligible => "is disabled, busy or rate limited",
         R::EndpointChanged => "has no usable endpoint",
         R::AccountNotRegistered | R::FallbackOnly => "is not available",
+        R::UnsupportedBinding { kind, .. } => {
+            return unsupported_binding_reason(tx, account_key, kind);
+        }
     };
     format!(
         "account {label} {state}. When it is available again, choose {model} on {label} for this agent to start it."
@@ -2127,7 +2241,6 @@ fn dispatch_endpoint_fingerprint(
         .accounts
         .get(account_key)
         .and_then(|meta| meta.endpoint.as_ref())
-        .or_else(|| state.internal.route_endpoints.get(account_key))
         .map(governance::endpoint_fingerprint)
 }
 
@@ -2145,8 +2258,6 @@ fn evaluate_dispatch_governance(
     existing_pin: bool,
 ) -> Result<GovernanceDecision, crate::error::Rejection> {
     let now = now_ms(tx);
-    governance::ensure_legacy_account_source(tx.sql, tx.state(), account_key, now)
-        .map_err(governance_rejection)?;
     let fingerprint = dispatch_endpoint_fingerprint(tx.state(), route, account_key);
     let input = GovernanceInput {
         kind,
@@ -2970,8 +3081,7 @@ pub(crate) fn clear_overlay(tx: &mut Tx, agent_id: &str) {
 
 /// The first of the ranked `accounts` whose switch from `pin` to `route` the handoff gate admits: a gated warm account
 /// never hides a lower-ranked eligible one.
-#[doc(hidden)]
-pub fn admitted_account(
+fn admitted_account(
     tx: &Tx,
     pin: &v1::Pin,
     route: &v1::RouteTarget,
@@ -3238,6 +3348,7 @@ pub fn report_provider_error(
 /// One unhealthy → healthy edge for an account: clear unheld overlays, restore cooled accounts past reset
 /// and apply each affected policy's failback mode. Never moves a healthy replacement pin; while a live
 /// network-class outage hold remains on the account its health stays as it is and nothing fails back.
+/// An account without a source is refused: nothing may run on it, so nothing about it recovers.
 #[doc(hidden)]
 pub fn report_green(
     tx: &mut Tx,
@@ -3247,6 +3358,9 @@ pub fn report_green(
         .get::<v1::Account>(account_key)
         .cloned()
         .ok_or_else(not_found)?;
+    if source_enabled(tx, account_key)?.is_none() {
+        return Err(not_found());
+    }
     let network_held = network_hold_remains(tx, account_key);
     if !network_held {
         account.health = Some(AccountHealth::Healthy as i32);
@@ -3302,7 +3416,7 @@ pub fn report_green(
             .is_some_and(|meta| meta.hold.is_some());
         if held
             || waits_on_cross_family_quota(tx.state(), agent_id)
-                && !cross_family_route_recovered(tx.state(), &in_flight, agent_id, now_ms(tx))
+                && !cross_family_route_recovered(tx, &in_flight, agent_id)?
         {
             continue;
         }
@@ -3610,18 +3724,6 @@ pub fn outage_rejected_in_tx(
     Ok(true)
 }
 
-/// Whether the agent's pinned route is served by owner-added account sources (legacy pools keep timer holds).
-fn pinned_to_managed_pool(tx: &Tx, agent_id: &str) -> Result<bool, crate::error::Rejection> {
-    let Some(route) = tx
-        .get::<v1::Pin>(agent_id)
-        .and_then(|pin| pin.route.as_ref())
-    else {
-        return Ok(false);
-    };
-    let provider = crate::routing::accounts::provider_for_harness(&route.harness_key);
-    Ok(!managed_account_ids(tx.sql, provider)?.is_empty())
-}
-
 /// A rejected quota window is fully used until it resets.
 fn record_exhausted_window(tx: &mut Tx, account: &str, signal: &crate::harness::ProviderSignal) {
     use crate::harness::QuotaWindowKind;
@@ -3640,7 +3742,7 @@ fn record_exhausted_window(tx: &mut Tx, account: &str, signal: &crate::harness::
 }
 
 /// Records the class's account evidence, the durable hold with its deadline, the overlay, and a new probe epoch.
-/// A quota-exhausted agent on a managed pool with a known reset fails over at once when another source admits it.
+/// A quota-exhausted pinned agent with a known reset fails over at once when another source admits it.
 fn hold_for_outage_in_tx(
     tx: &mut Tx,
     agent_id: &str,
@@ -3665,7 +3767,7 @@ fn hold_for_outage_in_tx(
             }
             record_exhausted_window(tx, &account, signal);
             if signal.resets_at.is_some()
-                && pinned_to_managed_pool(tx, agent_id)?
+                && tx.get::<v1::Pin>(agent_id).is_some()
                 && try_rollover(tx, agent_id, Some(class), "macro_quota_failover")?.is_some()
             {
                 clear_overlay(tx, agent_id);
@@ -3722,7 +3824,7 @@ fn hold_for_outage_in_tx(
 /// What one recovery proof did for an account.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Recovery {
-    /// A hold was recorded after the proof's epoch was read; nothing changed.
+    /// A hold was recorded after the proof's epoch was read, or the account's source is missing or off; nothing changed.
     Stale,
     Applied {
         resumed: Vec<String>,
@@ -3741,6 +3843,9 @@ pub fn recover_account_in_tx(
     epoch: u64,
 ) -> Result<Recovery, crate::error::Rejection> {
     if account_probe_epoch(tx.state(), account_key) != epoch {
+        return Ok(Recovery::Stale);
+    }
+    if source_enabled(tx, account_key)? != Some(true) {
         return Ok(Recovery::Stale);
     }
     let now = now_ms(tx);
@@ -3778,11 +3883,19 @@ pub fn recover_account_in_tx(
     })
 }
 
-/// A failed or unsupported reachability probe re-arms each network hold's backoff and records `reason_code`; `false` when stale.
+/// A failed or unsupported reachability probe re-arms each network hold's backoff and records `reason_code`; `false` when
+/// stale as in [`Recovery::Stale`].
 #[doc(hidden)]
-pub fn probe_failed_in_tx(tx: &mut Tx, account_key: &str, epoch: u64, reason_code: &str) -> bool {
-    if account_probe_epoch(tx.state(), account_key) != epoch {
-        return false;
+pub fn probe_failed_in_tx(
+    tx: &mut Tx,
+    account_key: &str,
+    epoch: u64,
+    reason_code: &str,
+) -> Result<bool, crate::error::Rejection> {
+    if account_probe_epoch(tx.state(), account_key) != epoch
+        || source_enabled(tx, account_key)? != Some(true)
+    {
+        return Ok(false);
     }
     for hold in outage_holds(tx.state()) {
         if hold.account == account_key && hold.proof == ProofClass::Network {
@@ -3794,7 +3907,7 @@ pub fn probe_failed_in_tx(tx: &mut Tx, account_key: &str, epoch: u64, reason_cod
             set_overlay(tx, &hold.agent_id, &error);
         }
     }
-    true
+    Ok(true)
 }
 
 /// The model-facing resume wake: only recorded facts, well under 4,000 bytes.
@@ -4239,178 +4352,6 @@ pub fn advance_congestion_window(
     Ok(window)
 }
 
-#[doc(hidden)]
-pub fn connect_account(tx: &mut Tx, request: &v1::ConnectAccountRequest) -> Decision {
-    let profile = request.host_profile_ref.clone().ok_or_else(invalid)?;
-    let harness_key = profile.kind.clone();
-    let account_key = profile.id.clone();
-    if harness_key.is_empty() || account_key.is_empty() {
-        return Err(invalid());
-    }
-    let mut harness = tx
-        .get::<v1::Harness>(&harness_key)
-        .cloned()
-        .ok_or_else(not_found)?;
-    let requested_pool = target(&request.meta)?
-        .entity_id
-        .clone()
-        .filter(|pool| !pool.is_empty());
-    let pool_key = requested_pool
-        .clone()
-        .unwrap_or_else(|| format!("{harness_key}-default"));
-    if let Some(pool) = tx.get::<v1::Pool>(&pool_key)
-        && pool.harness_key != harness_key
-    {
-        return Err(invalid());
-    }
-    let entity = account_key;
-    let mut account = match tx.get::<v1::Account>(&entity).cloned() {
-        Some(existing) => {
-            if existing.harness_key != harness_key {
-                return Err(invalid());
-            }
-            if let Some(req_pool) = requested_pool.as_deref()
-                && tx
-                    .internal_ref()
-                    .accounts
-                    .get(&entity)
-                    .is_some_and(|meta| !meta.pool_key.is_empty() && meta.pool_key != req_pool)
-            {
-                return Err(invalid());
-            }
-            let status = account_status(&existing);
-            if !matches!(
-                status,
-                Some(Status::AccountStatusDisconnected | Status::AccountStatusActive)
-            ) {
-                return Err(issue(IssueCode::GateBlocked));
-            }
-            if let Some(meta) = tx.internal().accounts.get_mut(&entity) {
-                meta.outage_since_ms = None;
-                meta.retry_after_until_ms = None;
-            }
-            existing
-        }
-        None => {
-            harness.account_count += 1;
-            bump(&mut harness.r#ref);
-            tx.put(harness);
-            let mut pool = tx
-                .get::<v1::Pool>(&pool_key)
-                .cloned()
-                .unwrap_or_else(|| v1::Pool {
-                    r#ref: Some(tx.make_ref("pools", &pool_key, 0)),
-                    pool_key: pool_key.clone(),
-                    harness_key: harness_key.clone(),
-                    label: pool_key.clone(),
-                    account_count: 0,
-                });
-            pool.account_count += 1;
-            bump(&mut pool.r#ref);
-            tx.put(pool);
-            let endpoint = tx.internal_ref().route_endpoints.get(&entity).cloned();
-            tx.internal().accounts.insert(
-                entity.clone(),
-                AccountMeta {
-                    pool_key: pool_key.clone(),
-                    aimd_window: DEFAULT_ACCOUNT_CAPACITY,
-                    aimd_capacity: DEFAULT_ACCOUNT_CAPACITY,
-                    endpoint,
-                    ..Default::default()
-                },
-            );
-            v1::Account {
-                r#ref: Some(tx.make_ref("accounts", &entity, 0)),
-                harness_key: harness_key.clone(),
-                label: entity.clone(),
-                ..Default::default()
-            }
-        }
-    };
-    account.status = Some(Status::AccountStatusActive as i32);
-    account.pending_status = None;
-    account.health = Some(AccountHealth::Unknown as i32);
-    account.measured_at = None;
-    let rev = bump(&mut account.r#ref);
-    let result = account.r#ref.clone();
-    tx.put(account);
-    let endpoint = tx
-        .internal_ref()
-        .accounts
-        .get(&entity)
-        .and_then(|meta| meta.endpoint.clone());
-    crate::routing::governance::ensure_legacy_account_source(
-        tx.sql,
-        tx.state(),
-        &entity,
-        now_ms(tx),
-    )
-    .map_err(crate::mcp::tools::spawn::governance_rejection)?;
-    if let Some(endpoint) = endpoint
-        && !crate::routing::accounts::endpoint::is_owner_added(tx.sql, &entity)?
-    {
-        let update_failed = |error: rusqlite::Error| {
-            tracing::error!(%error, "connect_account account source update failed");
-            issue(IssueCode::Unsupported)
-        };
-        let new_secret = crate::routing::governance::endpoint_secret_ref(&endpoint.secret);
-        let old = tx
-            .sql
-            .prepare_cached(
-                "SELECT source_kind, base_url, secret_ref FROM account_sources WHERE account_id = ?1",
-            )
-            .and_then(|mut statement| {
-                statement
-                    .query_row(params![entity], |row| {
-                        Ok((
-                            row.get::<_, String>(0)?,
-                            row.get::<_, Option<String>>(1)?,
-                            row.get::<_, Option<String>>(2)?,
-                        ))
-                    })
-                    .optional()
-            })
-            .map_err(|error| {
-                tracing::error!(%error, "connect_account account source read failed");
-                issue(IssueCode::Unsupported)
-            })?;
-        if let Some((old_kind, old_base_url, old_secret_ref)) = old
-            && (old_base_url.as_deref() != Some(endpoint.url.as_str())
-                || old_secret_ref != new_secret)
-        {
-            if old_kind == "local" {
-                tx.sql
-                    .prepare_cached(
-                        "UPDATE account_sources
-                         SET source_kind = 'custom', refresh_owner = 'none', home_path = NULL,
-                             home_dev = NULL, home_ino = NULL, home_chain_pins = NULL,
-                             base_url = ?2, secret_ref = ?3,
-                             generation = generation + 1, updated_at_ms = ?4
-                         WHERE account_id = ?1",
-                    )
-                    .and_then(|mut statement| {
-                        statement.execute(params![entity, endpoint.url, new_secret, now_ms(tx)])
-                    })
-                    .map_err(update_failed)?;
-            } else {
-                tx.sql
-                    .prepare_cached(
-                        "UPDATE account_sources
-                         SET base_url = ?2, secret_ref = ?3,
-                             generation = generation + 1, updated_at_ms = ?4
-                         WHERE account_id = ?1",
-                    )
-                    .and_then(|mut statement| {
-                        statement.execute(params![entity, endpoint.url, new_secret, now_ms(tx)])
-                    })
-                    .map_err(update_failed)?;
-            }
-        }
-    }
-    blockers::account_freed(tx, &entity, None);
-    Ok(Accepted::completed(rev, result))
-}
-
 fn validate_fallback_entries(
     entries: &[v1::FallbackEntry],
     env: &str,
@@ -4619,7 +4560,11 @@ fn force_migrate_pins(
 }
 
 #[doc(hidden)]
-pub fn set_account_status(tx: &mut Tx, request: &v1::SetAccountStatusRequest) -> Decision {
+pub fn set_account_status(
+    tx: &mut Tx,
+    request: &v1::SetAccountStatusRequest,
+    evidence: Option<ReconnectEvidence>,
+) -> Decision {
     let wanted: Status = enum_field("status", request.status)?;
     let drain: AccountDrainPolicy = enum_field("drain_policy", request.drain_policy)?;
     let entity = request.account_id.clone();
@@ -4637,6 +4582,9 @@ pub fn set_account_status(tx: &mut Tx, request: &v1::SetAccountStatusRequest) ->
         .collect();
     let healthy = account_health_admits(&account);
     match (current, wanted) {
+        (Status::AccountStatusDisconnected, Status::AccountStatusActive) => {
+            return reconnect::reconnect(tx, &entity, account, evidence);
+        }
         (Status::AccountStatusDisconnected, _) => return Err(issue(IssueCode::GateBlocked)),
         (
             Status::AccountStatusActive
@@ -5030,6 +4978,9 @@ pub fn load_attempt_remaining(
 }
 
 pub(crate) mod initial_route;
+mod reconnect;
+#[doc(hidden)]
+pub use reconnect::{ReconnectEvidence, SignIn};
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub mod test_support;

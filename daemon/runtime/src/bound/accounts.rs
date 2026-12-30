@@ -12,9 +12,11 @@ use rusqlite::Connection;
 use crate::bound::login_code::{LoginCode, LoginFlow, NO_SIGN_IN_LINK, check_saved};
 use crate::daemon::AkortDaemon;
 use crate::error::DaemonError;
+use crate::mission::blockers::AccountReach;
+use crate::routing::accounts::endpoint::ensure_flag_fits;
 use crate::routing::accounts::identity::{
-    AdmittedImport, LoginIdentity, active_accounts, already_active, find_same_login, identify,
-    lock_provider,
+    AdmittedImport, LoginIdentity, UnreadLogin, active_accounts, already_active, find_same_login,
+    identify, lock_provider,
 };
 use crate::routing::accounts::login_process::{
     LoginEnv, LoginTalk, login_command, login_env, make_login_dirs, offers_login_with,
@@ -130,7 +132,10 @@ async fn admit_add(
         false => ProxyReads::none(),
     };
     let provider = match source.enabled && import.is_none() {
-        true => Some(admit_enabling(daemon, pool.owner_uid(), &account).await?),
+        true => {
+            let unread = UnreadLogin::ByStoredKey;
+            Some(admit_enabling(daemon, pool.owner_uid(), &account, unread).await?)
+        }
         false => None,
     };
     Ok(Admitted::Add {
@@ -202,6 +207,8 @@ pub(crate) fn add_account_source(
             reason: "account_id belongs to another harness".into(),
         }));
     }
+    ensure_flag_fits(tx, &account.account_id, &account.provider).map_err(rejection)?;
+    let before = AccountReach::read(tx, &account.account_id)?;
     let (sql, now_ms) = (tx.sql, tx.now.timestamp_millis());
     let mut created_home = false;
     let mut written = None;
@@ -239,6 +246,7 @@ pub(crate) fn add_account_source(
     tx.on_rollback(undo);
     sync_routable_account_in_tx(tx, &row);
     record_admission_reads(tx, &state_dir, &reads);
+    before.retry_if_opened(tx, &row.account_id)?;
     Ok(Accepted::completed(row.generation, Some(source_ref(&row))))
 }
 
@@ -269,7 +277,10 @@ async fn admit_update(
         false => ProxyReads::none(),
     };
     let enabling = match enables {
-        true => Some(admit_enabling(daemon, pool.owner_uid(), &as_new(&current)).await?),
+        true => {
+            let unread = UnreadLogin::ByStoredKey;
+            Some(admit_enabling(daemon, pool.owner_uid(), &as_new(&current), unread).await?)
+        }
         false => None,
     };
     Ok(Admitted::Update {
@@ -296,10 +307,11 @@ pub(crate) fn update_account_source(
     else {
         return Err(crate::error::invalid());
     };
+    let source = wire_source(request.source.as_ref()).map_err(rejection)?;
+    let wanted = new_account_from_wire(source, false).map_err(rejection)?;
+    let before = AccountReach::read(tx, &wanted.account_id)?;
     let (sql, now_ms) = (tx.sql, tx.now.timestamp_millis());
     let row = atomic(sql, || {
-        let source = wire_source(request.source.as_ref())?;
-        let wanted = new_account_from_wire(source, false)?;
         let current = load(sql, &wanted.account_id)?;
         if source.generation != current.generation {
             return Err(AccountError::MoveTokenMismatch("stale account generation"));
@@ -340,6 +352,7 @@ pub(crate) fn update_account_source(
     .map_err(rejection)?;
     sync_routable_account_in_tx(tx, &row);
     record_admission_reads(tx, &state_dir, &reads);
+    before.retry_if_opened(tx, &row.account_id)?;
     Ok(Accepted::completed(row.generation, Some(source_ref(&row))))
 }
 
@@ -468,7 +481,7 @@ pub(crate) fn local_login_settled(
         Some(name) => Some(NamedLogin::new(daemon, &request.provider_key, name)?),
         None => None,
     };
-    let target = LoginTarget {
+    let mut target = LoginTarget {
         state_dir: daemon.state_dir().to_path_buf(),
         database: daemon.database_path().to_path_buf(),
         source_id: request.source_id.clone(),
@@ -477,7 +490,12 @@ pub(crate) fn local_login_settled(
         providers: Arc::clone(daemon.account_providers()),
         user_home: daemon.user_home().map(Path::to_path_buf),
     };
-    let style = expected_style(daemon, &target);
+    // The registry counts sign-ins by provider, so this one is claimed under its own.
+    if target.provider.is_empty() {
+        target.provider = stored_provider(daemon, &target.source_id).unwrap_or_default();
+    }
+    // How the sign-in will finish; `prepare_login` confirms it.
+    let style = target.providers.login_style(&target.provider);
     let actor = actor.clone();
     let (shutdown, this) = (daemon.shutdown_receiver(), daemon.self_weak());
     Some(Box::new(move |receipt| {
@@ -531,16 +549,13 @@ pub(crate) fn local_login_settled(
     }))
 }
 
-/// How the sign-in will finish; one by source alone does not name its provider. `prepare_login` confirms it.
-fn expected_style(daemon: &AkortDaemon, target: &LoginTarget) -> Option<LoginStyle> {
-    if !target.provider.is_empty() {
-        return target.providers.login_style(&target.provider);
-    }
+/// The provider of a sign-in that names only its account; it never changes.
+fn stored_provider(daemon: &AkortDaemon, account_id: &str) -> Option<String> {
     let row = daemon
         .store
-        .read_sql_blocking(|sql| Ok(get(sql, &target.source_id)));
+        .read_sql_blocking(|sql| Ok(get(sql, account_id)));
     match row {
-        Ok(Ok(row)) => target.providers.login_style(&row?.provider),
+        Ok(Ok(row)) => row.map(|row| row.provider),
         Ok(Err(error)) => {
             tracing::warn!(%error, "the account to sign in to again was not read");
             None
@@ -617,15 +632,15 @@ async fn finish_local_login(
     let flow = code.begin(style);
     let tracked = flow != LoginFlow::Background;
     let mut unnamed = prepared.unnamed;
-    if !tracked
-        && let Some(home) = unnamed.take()
-    {
+    if !tracked && let Some(home) = unnamed.take() {
         home.keep();
     }
     let talk: Option<LoginTalk<'_>> = match flow {
         LoginFlow::PasteCode(hosts) => {
             let code = &code;
-            Some(Box::new(move |to, from| Box::pin(code.talk(hosts, to, from))))
+            Some(Box::new(move |to, from| {
+                Box::pin(code.talk(hosts, to, from))
+            }))
         }
         LoginFlow::OpenPrintedUrl(url_hosts) => {
             let code = &code;
@@ -870,9 +885,17 @@ pub(crate) async fn admit_import(
         let of = provider.clone();
         let accounts = writer_read(daemon, move |sql| active_accounts(sql, &of)).await?;
         let same = tokio::task::spawn_blocking(move || {
-            find_same_login(&*providers, &provider, &identity, accounts, owner_uid)
+            let unread = UnreadLogin::ByStoredKey;
+            find_same_login(
+                &*providers,
+                &provider,
+                &identity,
+                accounts,
+                owner_uid,
+                unread,
+            )
         });
-        if let Some(active) = same.await.map_err(failed)? {
+        if let Some(active) = same.await.map_err(failed)?? {
             return Err(already_active(account, active));
         }
     }

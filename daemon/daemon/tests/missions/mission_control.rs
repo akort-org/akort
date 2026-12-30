@@ -1390,6 +1390,7 @@ mod stop_and_steer {
         OUTBOX_KIND_CANCEL_TURN, OUTBOX_KIND_SEND, cancel_intent_key, send_intent_key,
     };
     use akort_daemon::process::{Liveness, ProcessHost, ProcfsHost};
+    use akort_daemon::routing::accounts::{SourceBinding, register_source};
     use akort_daemon::state::{
         AccountEndpoint, AccountMeta, ActiveAttempt, AgentMeta, AttemptKey, AttemptKind,
         AttemptPhase, DaemonState,
@@ -1701,6 +1702,11 @@ mod stop_and_steer {
                     ..Default::default()
                 },
             );
+            let (provider, binding) = match harness {
+                "local-v1" => ("local_v1", SourceBinding::Endpoint("http://127.0.0.1:9")),
+                provider => (provider, SourceBinding::OwnHome),
+            };
+            register_source(tx, provider, "acct", "acct", 0, binding).expect("source");
             let route = v1::RouteTarget {
                 harness_key: harness.into(),
                 model_key: "model".into(),
@@ -2269,7 +2275,7 @@ mod stop_and_steer {
 
     #[tokio::test]
     async fn acp_reserved_cancel_across_reopen_holds() {
-        let rig = rig("mc-acp-reopen", "acp", RuntimeClass::Multiplexed).await;
+        let rig = rig("mc-acp-reopen", "antigravity", RuntimeClass::Multiplexed).await;
         rig.adapter.reconcile_unknown.store(true, Ordering::SeqCst);
         let attempt = rig.open_attempt("send-acp", AttemptPhase::Reserved).await;
         stop_agent(&rig.daemon).await;
@@ -2741,7 +2747,7 @@ mod stop_and_steer {
             RuntimeClass::PerSessionSubprocess,
             RuntimeClass::Multiplexed,
         ] {
-            let harness = "mc-r3-driver";
+            let harness = "opencode";
             let mut rig = rig_on("mc-r3-class", harness, class, Arc::new(AliveHost)).await;
             rig.send("live", "open turn on a runtime that can survive")
                 .await;
@@ -3626,6 +3632,15 @@ mod stop_and_steer {
                     ..Default::default()
                 },
             );
+            register_source(
+                tx,
+                "codex",
+                alternate_account,
+                alternate_account,
+                1,
+                SourceBinding::OwnHome,
+            )
+            .expect("source");
             tx.put(v1::FallbackPolicy {
                 r#ref: Some(tx.make_ref("policies", policy_id, 1)),
                 scope: Some(v1::fallback_policy::Scope::MissionId(MISSION.into())),

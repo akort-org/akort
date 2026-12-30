@@ -133,7 +133,6 @@ define_commands! {
         WithdrawMerge(WithdrawMergeRequest) => withdraw_merge,
         RegisterHarness(RegisterHarnessRequest) => register_harness,
         DiscoverModels(DiscoverModelsRequest) => discover_models,
-        ConnectAccount(ConnectAccountRequest) => connect_account,
         SetFallbackPolicy(SetFallbackPolicyRequest) => set_fallback_policy,
         Failback(FailbackRequest) => failback,
         UpdateRole(UpdateRoleRequest) => update_role,
@@ -1518,7 +1517,7 @@ mod tests {
             };
         }
         crate::client::for_each_unary_rpc!(check);
-        assert_eq!(receipts, 96);
+        assert_eq!(receipts, 95);
     }
 
     #[test]

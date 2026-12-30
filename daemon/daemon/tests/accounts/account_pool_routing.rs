@@ -25,7 +25,7 @@ use zeroize::Zeroizing;
 
 const MGMT_KEY: &str = "mgmt-key-r5-do-not-leak";
 
-fn wire_meta() -> Option<v1::CommandMeta> {
+pub(super) fn wire_meta() -> Option<v1::CommandMeta> {
     common::meta(common::local(), 0)
 }
 
@@ -41,7 +41,7 @@ fn managed_home(state: &Path, id: &str) -> PathBuf {
     state.join("accounts").join("claude").join(id)
 }
 
-fn wire_local(
+pub(super) fn wire_local(
     state: &Path,
     id: &str,
     upstream: &str,
@@ -88,7 +88,7 @@ fn wire_cliproxy(
     }
 }
 
-async fn add_source(daemon: &AkortDaemon, source: v1::AccountSource) -> v1::Receipt {
+pub(super) async fn add_source(daemon: &AkortDaemon, source: v1::AccountSource) -> v1::Receipt {
     daemon
         .submit(
             &owner(),
@@ -102,7 +102,7 @@ async fn add_source(daemon: &AkortDaemon, source: v1::AccountSource) -> v1::Rece
         .expect("submit add account source")
 }
 
-async fn list_sources(daemon: &AkortDaemon) -> Vec<v1::AccountSource> {
+pub(super) async fn list_sources(daemon: &AkortDaemon) -> Vec<v1::AccountSource> {
     daemon
         .read_account_sources(
             &owner(),
@@ -116,13 +116,13 @@ async fn list_sources(daemon: &AkortDaemon) -> Vec<v1::AccountSource> {
         .rows
 }
 
-fn listed<'a>(rows: &'a [v1::AccountSource], id: &str) -> &'a v1::AccountSource {
+pub(super) fn listed<'a>(rows: &'a [v1::AccountSource], id: &str) -> &'a v1::AccountSource {
     rows.iter()
         .find(|row| row.r#ref.as_ref().is_some_and(|r| r.id == id))
         .unwrap_or_else(|| panic!("account source {id} is not listed"))
 }
 
-fn account(daemon: &AkortDaemon, id: &str) -> Option<v1::Account> {
+pub(super) fn account(daemon: &AkortDaemon, id: &str) -> Option<v1::Account> {
     daemon.read(|state| state.get::<v1::Account>(id).cloned())
 }
 
@@ -149,7 +149,7 @@ async fn spawn_probe(daemon: &AkortDaemon) -> String {
     receipt.result.expect("spawned agent").id
 }
 
-async fn spawn_probe_receipt(daemon: &AkortDaemon) -> v1::Receipt {
+pub(super) async fn spawn_probe_receipt(daemon: &AkortDaemon) -> v1::Receipt {
     daemon
         .submit(
             &owner(),
@@ -180,7 +180,7 @@ fn pin(daemon: &AkortDaemon, agent: &str) -> v1::Pin {
 }
 
 /// Drains the two seeded Claude accounts (no new pins, existing pins kept) so only synced account sources compete.
-async fn drain_seeded_claude(daemon: &AkortDaemon) {
+pub(super) async fn drain_seeded_claude(daemon: &AkortDaemon) {
     for key in [ids::ACCOUNT_CLAUDE_MAX, ids::ACCOUNT_CLAUDE_TEAM] {
         let receipt = daemon
             .submit(
@@ -275,7 +275,7 @@ async fn close_on_five_hour_quota(
     );
 }
 
-fn status_of(account: &v1::Account) -> Option<v1::AccountLifecycleStatus> {
+pub(super) fn status_of(account: &v1::Account) -> Option<v1::AccountLifecycleStatus> {
     akort_daemon::state::account_status(account)
 }
 
@@ -536,7 +536,7 @@ async fn p1_7_p2_9_label_edits_respect_moves_and_clearing_resets_the_account_lab
         wire_local(&state, ids::ACCOUNT_NORTH, "up-collide", 1, "Collider"),
     )
     .await;
-    common::assert_rejected(&colliding, v1::IssueCode::InvalidArgument);
+    common::assert_rejected(&colliding, v1::IssueCode::RevisionConflict);
     assert!(!managed_home(&state, ids::ACCOUNT_NORTH).exists());
     assert_eq!(
         account(&daemon, ids::ACCOUNT_NORTH)
@@ -545,6 +545,40 @@ async fn p1_7_p2_9_label_edits_respect_moves_and_clearing_resets_the_account_lab
         ids::HARNESS_CODEX,
         "a cross-harness account_id never rewrites the other harness's account"
     );
+    daemon.shutdown();
+}
+
+#[tokio::test]
+async fn p1_7_an_account_without_a_source_is_never_taken_over_by_another_harness() {
+    const BARE: &str = "codex-bare";
+    let dir = TestDir::new("r5-p1-7-bare");
+    let state = dir.path().to_path_buf();
+    let daemon = common::open_seeded(&dir, clock());
+    daemon
+        .host(|tx| {
+            let mut bare = tx
+                .get::<v1::Account>(ids::ACCOUNT_NORTH)
+                .cloned()
+                .expect("codex account");
+            bare.r#ref = Some(tx.make_ref("accounts", BARE, 1));
+            tx.put(bare);
+            Ok(())
+        })
+        .await
+        .expect("host")
+        .expect("put an account without a source");
+    let before = account(&daemon, BARE).expect("codex account");
+
+    let colliding = add_source(&daemon, wire_local(&state, BARE, "up-bare", 1, "Collider")).await;
+
+    common::assert_rejected(&colliding, v1::IssueCode::InvalidArgument);
+    let sources = common::count(
+        &daemon,
+        "SELECT COUNT(*) FROM account_sources WHERE account_id = 'codex-bare'",
+    );
+    assert_eq!(sources, 0);
+    assert!(!managed_home(&state, BARE).exists());
+    assert_eq!(account(&daemon, BARE), Some(before));
     daemon.shutdown();
 }
 
@@ -1030,7 +1064,9 @@ impl ProxyReader for StubReader {
 }
 
 #[tokio::test]
-async fn p1_5_cliproxy_quota_telemetry_and_0ms_all_in_cooldown_failover() {
+async fn p1_5_cliproxy_telemetry_is_recorded_but_a_cli_agent_gets_the_local_account_behind_it() {
+    #[cfg(unix)]
+    let log = crate::pasted_code_login::silence::log();
     let dir = TestDir::new("r5-p1-5-cliproxy");
     let state = dir.path().to_path_buf();
     let clock = clock();
@@ -1204,9 +1240,20 @@ async fn p1_5_cliproxy_quota_telemetry_and_0ms_all_in_cooldown_failover() {
     let recovered_agent = spawn_probe(&daemon).await;
     assert_eq!(
         pin(&daemon, &recovered_agent).account_key,
-        "src-cliproxy-1",
-        "the priority-1 CLIProxy source routes again once its cooldown expired"
+        "src-local-fallback",
+        "no CLI can use CLIProxy yet, so the healthy Local account behind it gets the work"
     );
+    #[cfg(unix)]
+    {
+        let log = String::from_utf8_lossy(&log.0.lock()).into_owned();
+        let skipped = |line: &&str| {
+            line.contains("WARN")
+                && line.contains("account_id=src-cliproxy-1")
+                && line.contains("account_binding_unsupported")
+                && line.contains("CLIProxy")
+        };
+        assert!(log.lines().any(|line| skipped(&line)), "the skip is logged");
+    }
     daemon.shutdown();
 }
 

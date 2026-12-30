@@ -44,8 +44,13 @@ mod home_pin;
 pub mod identity;
 #[doc(hidden)]
 pub mod login_process;
+#[cfg(all(test, unix))]
+mod no_source_tests;
 #[doc(hidden)]
 pub use login_process::open_login_url;
+mod register;
+#[cfg(all(test, unix))]
+mod unsupported_binding_tests;
 #[doc(hidden)]
 pub mod usable;
 #[cfg(any(windows, test))]
@@ -53,6 +58,7 @@ pub(crate) use crate::fsutil::is_unique_file_id;
 #[doc(hidden)]
 pub use home_pin::HomePin;
 use home_pin::verify_pin;
+pub use register::{SourceBinding, register_source};
 
 /// `rotation_attempts.agent_id` of an owner source move; agent ids are UUIDv7 and never contain `:`.
 pub const MOVE_AGENT_ID: &str = "owner:account-move";
@@ -110,6 +116,14 @@ pub enum AccountError {
     InvalidMove(&'static str),
     #[error("no healthy {0} account")]
     Exhausted(String),
+    #[error(
+        "account {account_id} is reached through {kind}, which {provider} agents cannot use yet"
+    )]
+    UnsupportedBinding {
+        account_id: String,
+        kind: &'static str,
+        provider: String,
+    },
     #[error(transparent)]
     Sql(#[from] rusqlite::Error),
     #[error(transparent)]
@@ -654,6 +668,7 @@ pub fn verify_isolated_cli_home(home: &Path, extra_user_homes: &[&Path]) -> Resu
 
 /// Launch-time resolution of `(provider, account_key)`'s isolated CLI home: the explicit one or the account's own Local home,
 /// held to live-home isolation, a strict private `O_NOFOLLOW` chain and its persisted F292 pin; `None` when it has no Local home.
+/// With an account database, an account without a source row is always refused.
 pub fn resolve_and_verify_launch_home(
     daemon_state_dir: &Path,
     provider: &str,
@@ -704,9 +719,18 @@ fn resolve_and_verify_launch_home_with_case(
     };
     let managed =
         |resolved: &Path| is_under_managed_accounts_with_case(resolved, &state, case_insensitive);
-    if let Some(db) = &db
-        && let Some(row) = get(db, account_key).map_err(|error| error.to_string())?
-    {
+    if let Some(db) = &db {
+        let Some(row) = get(db, account_key).map_err(|error| error.to_string())? else {
+            tracing::error!(
+                code = "account_without_source",
+                account_id = %account_key,
+                %provider,
+                "launch refused: the account has no source row"
+            );
+            return Err(format!(
+                "account {account_key} is not registered; add it in Settings, Accounts"
+            ));
+        };
         if row.provider != provider {
             return Err(format!(
                 "account {account_key} belongs to {}, not {provider}",
@@ -718,6 +742,7 @@ fn resolve_and_verify_launch_home_with_case(
         }
         ensure_not_moving(db, &row)
             .and_then(|()| ensure_no_pending_move(db, &row.provider, &row.provider_account_id))
+            .and_then(|()| ensure_supported_binding(&row))
             .map_err(|error| error.to_string())?;
         return match &row.binding {
             Binding::Local { home_path } => {
@@ -762,7 +787,7 @@ fn resolve_and_verify_launch_home_with_case(
         }
         verify_launch_account_home(
             &state,
-            db.as_ref(),
+            None,
             provider,
             account_key,
             &resolved,
@@ -778,9 +803,6 @@ fn resolve_and_verify_launch_home_with_case(
     let home = state.join("accounts").join(provider).join(account_key);
     if std::fs::symlink_metadata(&home).is_err() {
         return Ok(None);
-    }
-    if db.is_some() {
-        return Err(format!("account {account_key} is not registered"));
     }
     verify_isolated_cli_home(&home, extra_user_homes)?;
     verify_launch_account_home(&state, None, provider, account_key, &home, case_insensitive)?;
@@ -838,7 +860,9 @@ fn verify_launch_account_home(
     };
     let account_id = account_key;
     let Some(row) = get(db, account_id).map_err(|error| error.to_string())? else {
-        return Err(format!("account {account_id} is not registered"));
+        return Err(format!(
+            "account {account_id} is not registered; add it in Settings, Accounts"
+        ));
     };
     let owns = row.provider == provider
         && matches!(&row.binding, Binding::Local { home_path }
@@ -1093,7 +1117,6 @@ impl AccountPool {
     ) -> Result<(), AccountError> {
         ensure_insertable(sql, account, enabled)?;
         endpoint::ensure_usable_address(account)?;
-        endpoint::ensure_not_mirror_identity(account)?;
         let (binding, pin) = self.checked_binding(account)?;
         if enabled {
             let candidate = as_source(account, &binding);
@@ -1158,6 +1181,7 @@ impl AccountPool {
             ));
         }
         ensure_not_moving(sql, &current)?;
+        ensure_supported_binding(&current)?;
         let account = current;
         let home = match self.checked_row_binding(sql, &as_new(&account))? {
             Binding::Local { home_path } => Some(home_path),
@@ -3026,6 +3050,7 @@ pub fn rejection(error: AccountError) -> Rejection {
         | AccountError::OwnerNotQuiesced { .. }
         | AccountError::RemoteNotEnabled { .. }
         | AccountError::UpstreamReactivated { .. }
+        | AccountError::UnsupportedBinding { .. }
         | AccountError::Exhausted(_) => issue(IssueCode::GateBlocked),
         AccountError::Invalid { .. }
         | AccountError::LoginConflict { .. }
@@ -3126,6 +3151,8 @@ pub fn sync_routable_account_in_tx(tx: &mut Tx, row: &AccountSource) {
         row.label.clone()
     };
     let status = match account_status(&account) {
+        // Only Reconnect takes back the owner's Disconnect.
+        Some(Status::AccountStatusDisconnected) => Status::AccountStatusDisconnected,
         _ if !row.enabled => Status::AccountStatusDisabled,
         Some(held @ (Status::AccountStatusCooldown | Status::AccountStatusDraining)) => held,
         _ => Status::AccountStatusActive,
@@ -3135,7 +3162,7 @@ pub fn sync_routable_account_in_tx(tx: &mut Tx, row: &AccountSource) {
     tx.put(account);
     usable::sync_account_count(tx, &harness_key);
     let flag = tx.internal_ref().route_endpoints.get(&row.account_id);
-    let endpoint = endpoint::route_endpoint(flag, row);
+    let endpoint = endpoint::resolve_endpoint(flag, row);
     let meta = tx
         .internal()
         .accounts
@@ -3280,21 +3307,25 @@ pub fn is_source_in_cliproxy_cooldown(
     )
 }
 
-/// F503: false for the synthetic rows governance mirrors from legacy accounts, true for owner-added sources.
-pub fn is_managed_source(row: &AccountSource) -> bool {
-    let synthetic_binding = match &row.binding {
-        Binding::Local { home_path } => {
-            *home_path == Path::new("/legacy/accounts").join(&row.account_id)
-        }
-        Binding::Custom { .. } => row.provider == "local_v1",
-        Binding::Cliproxy { .. } => false,
-    };
-    !(synthetic_binding && row.provider_account_id == format!("legacy:{}", row.account_id))
+/// What a CLI agent of this row's provider cannot run on; `None` when the row's binding works.
+pub fn unsupported_binding(row: &AccountSource) -> Option<&'static str> {
+    match &row.binding {
+        Binding::Local { .. } => None,
+        Binding::Custom { .. } if row.provider == "local_v1" => None,
+        Binding::Cliproxy { .. } => Some("CLIProxy"),
+        Binding::Custom { .. } => Some("a custom endpoint"),
+    }
 }
 
-/// Whether `provider` has a routable owner-added source, so the pool (not legacy accounts) routes it.
-pub fn has_managed_sources(sql: &Connection, provider: &str) -> Result<bool, AccountError> {
-    Ok(routable(sql, provider)?.iter().any(is_managed_source))
+fn ensure_supported_binding(row: &AccountSource) -> Result<(), AccountError> {
+    match unsupported_binding(row) {
+        None => Ok(()),
+        Some(kind) => Err(AccountError::UnsupportedBinding {
+            account_id: row.account_id.clone(),
+            kind,
+            provider: row.provider.clone(),
+        }),
+    }
 }
 
 /// Rechecks a picked source right before a fresh launch and returns its isolated home, if it has one.
@@ -3313,6 +3344,7 @@ pub fn verify_fresh_launch(
     if row.generation != account.generation {
         return Err(AccountError::MoveTokenMismatch("stale account generation"));
     }
+    ensure_supported_binding(&row)?;
     let user_home = env_user_home();
     let pool = AccountPool::open(
         state_dir,
@@ -3397,6 +3429,18 @@ pub struct LocalLogins {
     #[doc(hidden)]
     pub statuses: HashMap<LoginKey, LocalLoginStatus>,
     order: VecDeque<LoginKey>,
+    /// By state dir and provider: how many sign-ins were ever claimed, and whose the last one is.
+    claims: HashMap<(PathBuf, String), (u64, Option<String>)>,
+}
+
+/// The sign-ins of one provider so far; while `claimed` stays and none is running, no sign-in has written a login.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[doc(hidden)]
+pub struct ProviderSignIns {
+    pub claimed: u64,
+    pub running: bool,
+    /// The account of a running one, else of the last one; `None` for a sign-in that names no account.
+    pub account: Option<String>,
 }
 
 impl LocalLogins {
@@ -3418,10 +3462,41 @@ impl LocalLogins {
                 self.statuses.remove(&evicted);
             }
         }
+        let claim = (key.0.clone(), status.provider.clone());
+        let (claimed, last) = self.claims.entry(claim).or_default();
+        *claimed += 1;
+        *last = signing_in_account(&status);
         self.order.push_back(key.clone());
         self.statuses.insert(key, status);
         true
     }
+
+    /// A sign-in claimed without a provider may be of any, so it counts for each.
+    fn of_provider(&self, state_dir: &Path, provider: &str) -> ProviderSignIns {
+        let mut found = ProviderSignIns::default();
+        for of in ["", provider] {
+            let key = (state_dir.to_path_buf(), of.to_owned());
+            if let Some((claimed, last)) = self.claims.get(&key) {
+                found.claimed += claimed;
+                found.account = last.clone().or(found.account);
+            }
+        }
+        let running = self.statuses.iter().find(|((dir, _), status)| {
+            dir == state_dir
+                && status.outcome == LocalLoginOutcome::Running
+                && (status.provider.is_empty() || status.provider == provider)
+        });
+        if let Some((_, status)) = running {
+            found.running = true;
+            found.account = signing_in_account(status);
+        }
+        found
+    }
+}
+
+/// A sign-in that names no account stands under its session id.
+fn signing_in_account(status: &LocalLoginStatus) -> Option<String> {
+    (status.source_id != status.session_id).then(|| status.source_id.clone())
 }
 
 #[doc(hidden)]
@@ -3444,6 +3519,12 @@ pub fn login_pending(state_dir: &Path, account_id: &str) -> bool {
                 && status.outcome == LocalLoginOutcome::Running
                 && status.source_id.eq_ignore_ascii_case(account_id)
         })
+}
+
+/// Exact on the writer thread, which claims each sign-in right after the commit of its launch. `state_dir` is canonical.
+#[doc(hidden)]
+pub fn provider_sign_ins(state_dir: &Path, provider: &str) -> ProviderSignIns {
+    local_logins().0.lock().of_provider(state_dir, provider)
 }
 
 /// Overrides the login CLIs of the daemon at `state_dir`; without one, each provider's own browser login applies.
@@ -3852,18 +3933,33 @@ mod tests {
 
         let mut conn = Connection::open(state.join(crate::storage::DATABASE_FILE)).unwrap();
         crate::storage::migrate_schema(&mut conn).unwrap();
-        let proxy = proxied("p", "org-p");
-        insert(&conn, &proxy, &proxy.binding, None, true, 1).unwrap();
+        let served = NewAccount {
+            provider: "local_v1".into(),
+            binding: Binding::Custom {
+                base_url: "https://gpu.example/v1".into(),
+                secret_ref: None,
+            },
+            ..proxied("p", "org-p")
+        };
+        insert(&conn, &served, &served.binding, None, true, 1).unwrap();
         assert!(!state.join("accounts").exists());
         for root in ["ACCOUNTS", "Accounts"] {
             let explicit = state.join(root).join("claude").join("a1");
-            let proxied_home = resolve(&explicit, "p", true).unwrap_err();
-            assert!(proxied_home.contains("no Local binding"), "{proxied_home}");
-            let unregistered = resolve(&explicit, "a1", true).unwrap_err();
-            assert!(unregistered.contains("account home"), "{unregistered}");
+            let resolve = |insensitive: bool| {
+                let home = Some(explicit.as_path());
+                resolve_and_verify_launch_home_with_case(
+                    &state,
+                    "local_v1",
+                    "p",
+                    home,
+                    &[&user],
+                    insensitive,
+                )
+            };
+            let served_home = resolve(true).unwrap_err();
+            assert!(served_home.contains("no Local binding"), "{served_home}");
             assert_eq!(
-                resolve_and_verify_launch_home(&state, "claude", "p", Some(&explicit), &[&user])
-                    .is_err(),
+                resolve(CASE_INSENSITIVE_PATHS).is_err(),
                 CASE_INSENSITIVE_PATHS
             );
         }
@@ -4488,19 +4584,6 @@ mod tests {
                 .contains("not the registered Local home")
         );
 
-        let orphan = pool.prepare_local_home("claude", "orphan").unwrap();
-        assert!(
-            resolve(None, "orphan")
-                .unwrap_err()
-                .contains("not registered")
-        );
-        assert!(
-            resolve(Some(&orphan), "orphan")
-                .unwrap_err()
-                .contains("not registered")
-        );
-        assert_eq!(resolve(None, "absent"), Ok(None));
-
         disable(&conn, "b", 2).unwrap();
         assert!(resolve(None, "b").unwrap_err().contains("disabled"));
         assert!(
@@ -4539,12 +4622,6 @@ mod tests {
         let home_a = pool.prepare_local_home("claude", "a").unwrap();
         let mut conn = Connection::open(state.join(crate::storage::DATABASE_FILE)).unwrap();
         crate::storage::migrate_schema(&mut conn).unwrap();
-        assert_eq!(
-            resolve(Some(&cached), "a"),
-            Ok(Some(cached.clone())),
-            "an unregistered account may still use its cached fallback"
-        );
-
         for id in ["a", "b", "c"] {
             pool.register(&conn, &local(&pool, id), 1).await.unwrap();
         }
@@ -4577,13 +4654,10 @@ mod tests {
 
         let proxy = proxied("p", "org-p");
         insert(&conn, &proxy, &proxy.binding, None, true, 1).unwrap();
-        assert_eq!(resolve(Some(&cached), "p"), Ok(Some(cached.clone())));
-        assert_eq!(resolve(None, "p"), Ok(None));
-        assert!(
-            resolve(Some(&home_a), "p")
-                .unwrap_err()
-                .contains("no Local binding")
-        );
+        for explicit in [None, Some(cached.as_path()), Some(home_a.as_path())] {
+            let refused = resolve(explicit, "p").unwrap_err();
+            assert!(refused.contains("through CLIProxy"), "{refused}");
+        }
     }
 
     #[cfg(unix)]
@@ -4692,45 +4766,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn legacy_mirrors_are_not_managed_sources() {
-        let row = |provider_account_id: &str, home: &str| AccountSource {
-            account_id: "a".into(),
-            provider: "claude".into(),
-            provider_account_id: provider_account_id.into(),
-            priority: 0,
-            enabled: true,
-            binding: Binding::Local {
-                home_path: home.into(),
-            },
-            generation: 1,
-            label: String::new(),
-        };
-        assert!(is_managed_source(&row("acct", "/state/accounts/claude/a")));
-        assert!(!is_managed_source(&row("legacy:a", "/legacy/accounts/a")));
-        assert!(is_managed_source(&row(
-            "legacy:a",
-            "/state/accounts/claude/a"
-        )));
-        assert!(is_managed_source(&row(
-            "legacy:other",
-            "/legacy/accounts/a"
-        )));
-        assert!(is_managed_source(&row("acct", "/legacy/accounts/a")));
-        let custom = |provider: &str, provider_account_id: &str| AccountSource {
-            provider: provider.into(),
-            provider_account_id: provider_account_id.into(),
-            binding: Binding::Custom {
-                base_url: "https://legacy.test".into(),
-                secret_ref: None,
-            },
-            ..row("", "/")
-        };
-        assert!(!is_managed_source(&custom("local_v1", "legacy:a")));
-        assert!(is_managed_source(&custom("local_v1", "legacy:b")));
-        assert!(is_managed_source(&custom("claude", "legacy:a")));
-    }
-
     #[cfg(unix)]
     #[tokio::test]
     async fn p1_1_a_replayed_login_hook_claims_its_session_once() {
@@ -4752,6 +4787,46 @@ mod tests {
             local_login_status(&key, "c1").map(|status| status.outcome),
             Some(LocalLoginOutcome::Succeeded)
         );
+    }
+
+    #[test]
+    fn sign_ins_count_per_provider_and_state_dir_from_the_moment_they_are_claimed() {
+        let (here, there) = (PathBuf::from("/here"), PathBuf::from("/there"));
+        let mut logins = LocalLogins::default();
+        let mut claim = |dir: &Path, session: &str, account: &str, provider: &str| {
+            let status = LocalLoginStatus {
+                session_id: session.into(),
+                source_id: account.into(),
+                provider: provider.into(),
+                isolated_home: PathBuf::new(),
+                outcome: LocalLoginOutcome::Running,
+            };
+            let key = (dir.to_path_buf(), session.to_owned());
+            assert!(logins.claim(key.clone(), status));
+            let running = logins.of_provider(&here, "claude");
+            logins.statuses.get_mut(&key).unwrap().outcome = LocalLoginOutcome::Succeeded;
+            (running, logins.of_provider(&here, "claude"))
+        };
+        let seen = |claimed, running, account: Option<&str>| ProviderSignIns {
+            claimed,
+            running,
+            account: account.map(str::to_owned),
+        };
+        let none = seen(0, false, None);
+        assert_eq!(
+            claim(&there, "s1", "a", "claude"),
+            (none.clone(), none.clone())
+        );
+        assert_eq!(claim(&here, "s2", "b", "codex"), (none.clone(), none));
+        let ended = seen(1, false, Some("a"));
+        assert_eq!(
+            claim(&here, "s3", "a", "claude"),
+            (seen(1, true, Some("a")), ended)
+        );
+        // Of an unknown provider, so possibly of this one.
+        assert_eq!(claim(&here, "s4", "c", "").0, seen(2, true, Some("c")));
+        // A first sign-in without a name.
+        assert_eq!(claim(&here, "s5", "s5", "claude").0, seen(3, true, None));
     }
 
     #[test]

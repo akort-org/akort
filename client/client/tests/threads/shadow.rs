@@ -1924,10 +1924,19 @@ async fn keep_pins_drain_waits_for_zero_pins_before_disconnect() {
         .await
         .unwrap();
     assert_eq!(
-        issue_code(&reactivate),
-        Some(v1::IssueCode::GateBlocked),
-        "DISCONNECTED requires reconnect"
+        phase(&reactivate),
+        v1::ReceiptPhase::Completed,
+        "ACTIVE reconnects a DISCONNECTED account"
     );
+    let north = account(&c, ACCOUNT_NORTH).await;
+    assert_eq!(
+        (north.status, north.health),
+        (
+            Some(v1::AccountLifecycleStatus::AccountStatusActive as i32),
+            Some(v1::AccountHealth::Unknown as i32)
+        )
+    );
+    assert!(north.measured_at.is_none());
 }
 
 #[tokio::test]
@@ -2981,10 +2990,9 @@ async fn set_agent_route_and_handoff_reasons_work_end_to_end() {
         .unwrap();
     assert_eq!(issue_code(&too_short), Some(v1::IssueCode::InvalidArgument));
 
-    let valid_policy = c
-        .set_fallback_policy(v1::SetFallbackPolicyRequest {
-            meta: meta(target(), 1),
-            policy: Some(v1::FallbackPolicy {
+    let valid_policy = store(&c)
+        .set_fallback_policy(
+            v1::FallbackPolicy {
                 r#ref: Some(v1::Ref {
                     kind: "policy".into(),
                     id: POLICY_CODEX_POOL.into(),
@@ -3008,9 +3016,12 @@ async fn set_agent_route_and_handoff_reasons_work_end_to_end() {
                 }),
                 failback: Some(v1::FailbackPolicy::FailbackNextTurn as i32),
                 ..Default::default()
-            }),
-            entries_ref: None,
-        })
+            },
+            vec![v1::FallbackEntry {
+                route: Some(claude),
+                ..Default::default()
+            }],
+        )
         .await
         .unwrap();
     assert_eq!(phase(&valid_policy), v1::ReceiptPhase::Completed);
@@ -3047,9 +3058,47 @@ async fn set_agent_route_and_handoff_reasons_work_end_to_end() {
         },
     )
     .await;
+    let same_pool = pin(&c, AGENT_EVENTS).await.unwrap();
     assert_eq!(
-        pin(&c, AGENT_EVENTS).await.unwrap().account_key,
-        ACCOUNT_NORTH
+        same_pool.account_key, ACCOUNT_CODEX_TEAM,
+        "a move within the pool arms no failback"
+    );
+
+    for id in [ACCOUNT_NORTH, ACCOUNT_CODEX_TEAM] {
+        inject(
+            &controls,
+            ScenarioInput::ProviderOutage {
+                account_key: id.into(),
+            },
+        )
+        .await;
+    }
+    inject(&controls, ScenarioInput::AdvanceClock { seconds: 45 }).await;
+    let chained = pin(&c, AGENT_EVENTS).await.unwrap();
+    assert_eq!(
+        (chained.account_key.as_str(), chained.generation),
+        (ACCOUNT_CLAUDE_MAX, same_pool.generation + 1),
+        "with the whole pool out the agent moves down the chain"
+    );
+    inject(
+        &controls,
+        ScenarioInput::ProviderRecovered {
+            account_key: ACCOUNT_NORTH.into(),
+        },
+    )
+    .await;
+    assert_eq!(pin(&c, AGENT_EVENTS).await.unwrap(), chained);
+    inject(
+        &controls,
+        ScenarioInput::TurnBoundary {
+            agent_id: AGENT_EVENTS.into(),
+        },
+    )
+    .await;
+    let back = pin(&c, AGENT_EVENTS).await.unwrap();
+    assert_eq!(
+        (back.account_key.as_str(), back.generation),
+        (ACCOUNT_NORTH, chained.generation + 1)
     );
 
     let mut ev_w = window(50, "").unwrap();
@@ -3071,7 +3120,10 @@ async fn set_agent_route_and_handoff_reasons_work_end_to_end() {
         })
         .collect();
     assert!(ev_handoffs.contains(&v1::HandoffReason::Outage));
-    assert!(ev_handoffs.contains(&v1::HandoffReason::Failback));
+    let failbacks = ev_handoffs
+        .iter()
+        .filter(|reason| **reason == v1::HandoffReason::Failback);
+    assert_eq!(failbacks.count(), 1);
 }
 
 #[tokio::test]
@@ -3289,34 +3341,6 @@ async fn live_ui_commands_execute_without_stubs() {
         .unwrap();
     assert_eq!(phase(&run_ready), v1::ReceiptPhase::Accepted);
     assert!(run_ready.revision >= 1);
-
-    // ConnectAccount registers a new account in pool
-    let connected = c
-        .connect_account(v1::ConnectAccountRequest {
-            meta: meta(
-                v1::Target {
-                    entity_id: Some(POOL_CODEX_ATLAS.into()),
-                    ..target()
-                },
-                0,
-            ),
-            host_profile_ref: Some(v1::Ref {
-                kind: HARNESS_CODEX.into(),
-                id: "codex-east".into(),
-                revision: 0,
-                environment_id: ENV_LOCAL.into(),
-            }),
-        })
-        .await
-        .unwrap();
-    assert_eq!(phase(&connected), v1::ReceiptPhase::Completed);
-    let east = account(&c, "codex-east").await;
-    assert_eq!(
-        east.status,
-        Some(v1::AccountLifecycleStatus::AccountStatusActive as i32)
-    );
-    assert_eq!(east.health, Some(v1::AccountHealth::Unknown as i32));
-    assert!(east.measured_at.is_none());
 }
 
 #[tokio::test]
@@ -3406,7 +3430,7 @@ async fn request_resolution(
 #[tokio::test]
 async fn model_approval_once_scope_resolves_the_card_and_is_consumed() {
     let (c, controls) = shadow();
-    let (role, model, account) = ("builder", "gpt-6.3-astra", "acct-shadow-once");
+    let (role, model, account) = ("builder", "gpt-6.3-astra", ACCOUNT_NORTH);
     inject(
         &controls,
         ScenarioInput::SeedModelApprovalPending {
@@ -3468,7 +3492,7 @@ async fn model_approval_once_scope_resolves_the_card_and_is_consumed() {
             mission_id: MISSION_LIVE.into(),
             role_key: role.into(),
             model_key: model.into(),
-            account_id: "acct-shadow-once-scope".into(),
+            account_id: ACCOUNT_CODEX_TEAM.into(),
             account_generation: 1,
             policy_revision: 1,
         },
@@ -3487,7 +3511,7 @@ async fn model_approval_once_scope_resolves_the_card_and_is_consumed() {
             mission_id: MISSION_LIVE.into(),
             role_key: role.into(),
             model_key: model.into(),
-            account_id: "acct-shadow-once-scope".into(),
+            account_id: ACCOUNT_CODEX_TEAM.into(),
         })
         .await
         .expect("first dispatch succeeds");
@@ -3497,7 +3521,7 @@ async fn model_approval_once_scope_resolves_the_card_and_is_consumed() {
                 mission_id: MISSION_LIVE.into(),
                 role_key: role.into(),
                 model_key: model.into(),
-                account_id: "acct-shadow-once-scope".into(),
+                account_id: ACCOUNT_CODEX_TEAM.into(),
             })
             .await
             .is_err(),
@@ -3508,7 +3532,7 @@ async fn model_approval_once_scope_resolves_the_card_and_is_consumed() {
 #[tokio::test]
 async fn model_approval_mission_scope_is_mission_bound_and_staled_by_generation_and_policy() {
     let (c, controls) = shadow();
-    let (role, model, account) = ("builder", "gpt-6.3-astra", "acct-shadow-mission");
+    let (role, model, account) = ("builder", "gpt-6.3-astra", ACCOUNT_NORTH);
     inject(
         &controls,
         ScenarioInput::SeedModelApprovalPending {
@@ -3564,7 +3588,7 @@ async fn model_approval_mission_scope_is_mission_bound_and_staled_by_generation_
     );
 
     // A fresh grant at generation 2 is staled by a policy revision bump.
-    let account2 = "acct-shadow-mission-policy";
+    let account2 = ACCOUNT_CODEX_TEAM;
     inject(
         &controls,
         ScenarioInput::SeedModelApprovalPending {
@@ -3614,7 +3638,7 @@ async fn model_approval_mission_scope_is_mission_bound_and_staled_by_generation_
 #[tokio::test]
 async fn model_approval_role_scope_crosses_missions_and_is_staled_by_generation_and_policy() {
     let (c, controls) = shadow();
-    let (role, model, account) = ("reviewer", "gpt-6.3-astra", "acct-shadow-role");
+    let (role, model, account) = ("reviewer", "gpt-6.3-astra", ACCOUNT_NORTH);
     inject(
         &controls,
         ScenarioInput::SeedModelApprovalPending {
@@ -3668,7 +3692,7 @@ async fn model_approval_role_scope_crosses_missions_and_is_staled_by_generation_
         "a new account generation stales a role grant"
     );
 
-    let account2 = "acct-shadow-role-policy";
+    let account2 = ACCOUNT_CODEX_TEAM;
     inject(
         &controls,
         ScenarioInput::SeedModelApprovalPending {
@@ -3718,7 +3742,7 @@ async fn model_approval_role_scope_crosses_missions_and_is_staled_by_generation_
 #[tokio::test]
 async fn model_approval_deny_resolves_card_and_later_decisions_conflict() {
     let (c, controls) = shadow();
-    let (role, model, account) = ("builder", "gpt-6.3-astra", "acct-shadow-deny");
+    let (role, model, account) = ("builder", "gpt-6.3-astra", ACCOUNT_NORTH);
     inject(
         &controls,
         ScenarioInput::SeedModelApprovalPending {
@@ -3784,6 +3808,200 @@ async fn model_approval_deny_resolves_card_and_later_decisions_conflict() {
         .unwrap();
     assert_eq!(phase(&redeny), v1::ReceiptPhase::Rejected);
     assert_eq!(issue_code(&redeny), Some(v1::IssueCode::RevisionConflict));
+}
+
+/// An account of the Codex pool whose source the tests take away.
+const SOURCELESS: &str = ACCOUNT_CODEX_TEAM;
+
+/// Adds a Local source of `provider`'s for the account `id`.
+async fn add_local(c: &std::sync::Arc<dyn AkortClient>, provider: &str, id: &str) -> v1::Receipt {
+    c.add_account_source(v1::AddAccountSourceRequest {
+        meta: meta(target(), 0),
+        source: Some(v1::AccountSource {
+            r#ref: Some(v1::Ref {
+                kind: "account_sources".into(),
+                id: id.into(),
+                ..Default::default()
+            }),
+            kind: Some(v1::AccountSourceKind::Local as i32),
+            harness_key: provider.into(),
+            label: "Now registered".into(),
+            enabled: true,
+            upstream_identity: format!("up-{id}"),
+            refresh_owner: Some(v1::AccountRefreshOwner::LocalHarness as i32),
+            generation: 1,
+            ..Default::default()
+        }),
+        import_source_path: None,
+    })
+    .await
+    .unwrap()
+}
+
+async fn give_it_a_source(c: &std::sync::Arc<dyn AkortClient>) {
+    let added = add_local(c, HARNESS_CODEX, SOURCELESS).await;
+    assert_eq!(phase(&added), v1::ReceiptPhase::Completed, "{added:?}");
+}
+
+/// Only the demo host can lose a source; no client call leaves an account without one.
+#[tokio::test]
+async fn an_account_without_a_source_does_not_reconnect_or_give_its_id_away() {
+    let (c, controls) = shadow();
+    let store = store(&c);
+    let set_max = |status: v1::AccountLifecycleStatus| {
+        store.set_account_status(
+            HARNESS_CLAUDE,
+            ACCOUNT_CLAUDE_MAX,
+            status,
+            v1::AccountDrainPolicy::AccountDrainKeepPins,
+        )
+    };
+    let gone = set_max(v1::AccountLifecycleStatus::AccountStatusDisconnected).await;
+    assert_eq!(phase(&gone.unwrap()), v1::ReceiptPhase::Completed);
+    let taken = add_local(&c, HARNESS_CODEX, ACCOUNT_CLAUDE_MAX).await;
+    assert_eq!(issue_code(&taken), Some(v1::IssueCode::RevisionConflict));
+
+    assert!(controls.drop_account_source(ACCOUNT_CLAUDE_MAX));
+    assert!(!controls.drop_account_source(ACCOUNT_CLAUDE_MAX));
+    let refused = set_max(v1::AccountLifecycleStatus::AccountStatusActive).await;
+    assert_eq!(issue_code(&refused.unwrap()), Some(v1::IssueCode::NotFound));
+    let foreign = add_local(&c, HARNESS_CODEX, ACCOUNT_CLAUDE_MAX).await;
+    assert_eq!(issue_code(&foreign), Some(v1::IssueCode::InvalidArgument));
+    assert_eq!(
+        account(&c, ACCOUNT_CLAUDE_MAX).await.status,
+        Some(v1::AccountLifecycleStatus::AccountStatusDisconnected as i32)
+    );
+
+    let other = add_local(&c, HARNESS_ANTIGRAVITY, "codex-work").await;
+    assert_eq!(phase(&other), v1::ReceiptPhase::Completed, "{other:?}");
+    let sign_in = || store.launch_named_account_login(HARNESS_CODEX, "Work");
+    let taken = sign_in().await.unwrap();
+    assert_eq!(issue_code(&taken), Some(v1::IssueCode::RevisionConflict));
+    assert!(controls.drop_account_source("codex-work"));
+    let foreign = sign_in().await.unwrap();
+    assert_eq!(issue_code(&foreign), Some(v1::IssueCode::RevisionConflict));
+}
+
+#[tokio::test]
+async fn selection_refuses_an_account_without_a_source() {
+    let (c, controls) = shadow();
+    assert!(controls.drop_account_source(SOURCELESS));
+    let route_to = |account: Option<&str>| {
+        c.set_agent_route(v1::SetAgentRouteRequest {
+            meta: meta(target(), 0),
+            agent_id: AGENT_MAP_VIEW.into(),
+            target_route: Some(v1::RouteTarget {
+                environment_id: ENV_LOCAL.into(),
+                harness_key: HARNESS_CODEX.into(),
+                model_key: MODEL_GPT5.into(),
+                pool_key: POOL_CODEX_ATLAS.into(),
+                effort_key: None,
+                execution_mode: Some(v1::RouteExecutionMode::LocalExecution as i32),
+            }),
+            context_policy: Some(v1::ContextPolicy::Compact as i32),
+            apply_timing: Some(v1::RouteApplyTiming::Immediate as i32),
+            expected_generation: 2,
+            target_account_key: account.map(str::to_owned),
+        })
+    };
+    let before = pin(&c, AGENT_MAP_VIEW).await.unwrap();
+
+    let named = route_to(Some(SOURCELESS)).await.unwrap();
+    assert_eq!(issue_code(&named), Some(v1::IssueCode::NotFound));
+    let spawned = store(&c)
+        .spawn(
+            AGENT_COORDINATOR,
+            "worker",
+            Some(v1::Ref {
+                kind: "account".into(),
+                id: SOURCELESS.into(),
+                revision: 0,
+                environment_id: ENV_LOCAL.into(),
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(issue_code(&spawned), Some(v1::IssueCode::GateBlocked));
+
+    let drained = store(&c)
+        .set_account_status(
+            HARNESS_CODEX,
+            ACCOUNT_NORTH,
+            v1::AccountLifecycleStatus::AccountStatusDraining,
+            v1::AccountDrainPolicy::AccountDrainKeepPins,
+        )
+        .await
+        .unwrap();
+    assert_eq!(phase(&drained), v1::ReceiptPhase::Completed, "{drained:?}");
+    let pooled = route_to(None).await.unwrap();
+    assert_eq!(
+        issue_code(&pooled),
+        Some(v1::IssueCode::GateBlocked),
+        "the only active account of the pool has no source"
+    );
+    assert_eq!(pin(&c, AGENT_MAP_VIEW).await.unwrap(), before);
+
+    give_it_a_source(&c).await;
+    let routed = route_to(Some(SOURCELESS)).await.unwrap();
+    assert_eq!(phase(&routed), v1::ReceiptPhase::Completed, "{routed:?}");
+    assert_eq!(
+        pin(&c, AGENT_MAP_VIEW).await.unwrap().account_key,
+        SOURCELESS,
+        "only the source was missing"
+    );
+}
+
+#[tokio::test]
+async fn ungated_dispatch_refuses_an_account_without_a_source() {
+    let (c, controls) = shadow();
+    assert!(controls.drop_account_source(SOURCELESS));
+    let dispatch = |account: &str| {
+        controls.inject(ScenarioInput::CheckModelDispatch {
+            mission_id: MISSION_LIVE.into(),
+            role_key: "builder".into(),
+            model_key: MODEL_GPT5.into(),
+            account_id: account.into(),
+        })
+    };
+    dispatch(ACCOUNT_NORTH)
+        .await
+        .expect("the model needs no approval");
+    for id in [SOURCELESS, "acct-nowhere"] {
+        let refused = dispatch(id).await;
+        assert!(
+            matches!(refused, Err(ClientError::NotFound(_))),
+            "{id}: {refused:?}"
+        );
+    }
+
+    let seeded = controls
+        .inject(ScenarioInput::SeedModelApprovalPending {
+            request_id: "appr-sourceless".into(),
+            agent_id: AGENT_MAP_VIEW.into(),
+            mission_id: MISSION_LIVE.into(),
+            role_key: "builder".into(),
+            model_key: "gpt-6.3-astra".into(),
+            account_id: SOURCELESS.into(),
+            account_generation: 1,
+            policy_revision: 1,
+        })
+        .await;
+    assert!(
+        matches!(seeded, Err(ClientError::NotFound(_))),
+        "{seeded:?}"
+    );
+    let moved = controls
+        .inject(ScenarioInput::SetAccountGeneration {
+            account_id: SOURCELESS.into(),
+            generation: 2,
+        })
+        .await;
+    assert!(matches!(moved, Err(ClientError::NotFound(_))), "{moved:?}");
+
+    give_it_a_source(&c).await;
+    dispatch(SOURCELESS)
+        .await
+        .expect("only the source was missing");
 }
 
 #[tokio::test]

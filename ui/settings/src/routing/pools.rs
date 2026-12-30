@@ -28,7 +28,6 @@ impl PoolAccount<'_> {
     pub(super) fn home(&self) -> Option<String> {
         self.sources
             .iter()
-            .filter(|source| !account_rows::is_stand_in(source))
             .find_map(|source| source.home_path.as_deref().filter(|path| !path.is_empty()))
             .map(add_account::shorten_host_home)
     }
@@ -89,7 +88,7 @@ pub(super) fn render_accounts_card(
     let rows: Vec<AnyElement> = accounts
         .iter()
         .map(|account| {
-            let row = pool_account::render_account(session, account, narrow, now, bump, cx);
+            let row = pool_account::render_account(account, narrow, now, bump, cx);
             let anchor = match &session.settings_anchor {
                 Some(SettingsAnchor::Account(id)) if account.answers_to(id) => id.clone(),
                 _ => account.row.id.clone(),
@@ -113,7 +112,7 @@ mod tests {
         })
     }
 
-    fn snapshot(home: Option<&str>, identity: &str) -> StoreSnapshot {
+    fn snapshot(home: Option<&str>) -> StoreSnapshot {
         let mut snapshot = StoreSnapshot::default();
         for id in ["one", "two"] {
             Arc::make_mut(&mut snapshot.accounts).insert(
@@ -133,7 +132,6 @@ mod tests {
                 harness_key: "codex".to_owned(),
                 kind: Some(v1::AccountSourceKind::Local as i32),
                 home_path: home.map(str::to_owned),
-                upstream_identity: identity.to_owned(),
                 ..Default::default()
             },
         );
@@ -152,7 +150,7 @@ mod tests {
         let home = std::env::var("HOME").expect("HOME is set");
         let path = format!("{home}/state/accounts/codex/one");
         assert_eq!(
-            homes(&snapshot(Some(&path), "me@example.com")),
+            homes(&snapshot(Some(&path))),
             [
                 (
                     "one".to_owned(),
@@ -161,11 +159,6 @@ mod tests {
                 ("two".to_owned(), None)
             ]
         );
-        assert_eq!(homes(&snapshot(None, "me"))[0].1, None);
-        assert_eq!(
-            homes(&snapshot(Some("/legacy/accounts/one"), "legacy:one"))[0].1,
-            None,
-            "a stand-in folder does not exist"
-        );
+        assert_eq!(homes(&snapshot(None))[0].1, None);
     }
 }

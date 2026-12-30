@@ -13,10 +13,10 @@ use crate::clock::ts;
 use crate::harness::{self, DiscoveredModel};
 use crate::mission::refresh_mission;
 use crate::remote::INFERENCE_SLOT_RESOURCE;
+use crate::routing::accounts::{self, SourceBinding, register_source};
 use crate::scheduler::DEFAULT_ACCOUNT_CAPACITY;
 use crate::state::{
-    AccountMeta, AgentMeta, Attestation, DaemonState, MissionMeta, NodeMeta, QueuedSendMeta,
-    ResourceMeta,
+    AccountMeta, AgentMeta, Attestation, MissionMeta, NodeMeta, QueuedSendMeta, ResourceMeta,
 };
 use crate::storage::Tx;
 
@@ -218,11 +218,35 @@ fn pin(tx: &mut Tx, agent_id: &str, route: v1::RouteTarget, account_key: &str, g
     }
 }
 
-/// Seeds the Atlas fixture once; later opens see `seeded_atlas` and leave live state alone.
+/// The `meta` key of a test template: its records are seeded, and the first open of a copy registers the account sources.
+const ACCOUNT_SOURCES_PENDING: &str = "atlas.account_sources_pending";
+
+/// Seeds the Atlas fixture once; a later open changes nothing and refuses a store that lost a seeded account source.
 pub fn seed(tx: &mut Tx) -> Result<(), crate::error::Rejection> {
-    if tx.internal_ref().seeded_atlas {
-        return Ok(());
+    if !tx.internal_ref().seeded_atlas {
+        seed_records(tx)?;
+        return register_account_sources(tx);
     }
+    let pending = tx
+        .sql
+        .execute("DELETE FROM meta WHERE key = ?1", [ACCOUNT_SOURCES_PENDING])
+        .map_err(|error| sources_refused(error.into()))?;
+    match pending {
+        0 => check_account_sources(tx),
+        _ => register_account_sources(tx),
+    }
+}
+
+/// Seeds a test template: account homes belong to one state dir, so it holds a marker in place of the sources.
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) fn seed_template(tx: &mut Tx) -> Result<(), crate::error::Rejection> {
+    seed_records(tx)?;
+    crate::storage::set_meta(tx.sql, ACCOUNT_SOURCES_PENDING, "1")
+        .map_err(|error| sources_refused(error.into()))
+}
+
+/// Everything but the account sources.
+fn seed_records(tx: &mut Tx) -> Result<(), crate::error::Rejection> {
     seed_environments(tx);
     seed_projects_and_agents(tx);
     seed_missions(tx);
@@ -236,6 +260,87 @@ pub fn seed(tx: &mut Tx) -> Result<(), crate::error::Rejection> {
     }
     tx.internal().seeded_atlas = true;
     Ok(())
+}
+
+/// `(provider, account, label, priority, binding)` of every seeded account.
+const ACCOUNT_SOURCES: [(&str, &str, &str, u32, SourceBinding<'static>); 7] = [
+    (
+        "claude",
+        ACCOUNT_CLAUDE_MAX,
+        "Max",
+        100,
+        SourceBinding::OwnHome,
+    ),
+    (
+        "claude",
+        ACCOUNT_CLAUDE_TEAM,
+        "Team",
+        101,
+        SourceBinding::OwnHome,
+    ),
+    ("codex", ACCOUNT_NORTH, "North", 100, SourceBinding::OwnHome),
+    (
+        "codex",
+        ACCOUNT_CODEX_TEAM,
+        "Team",
+        101,
+        SourceBinding::OwnHome,
+    ),
+    (
+        "codex",
+        ACCOUNT_CODEX_STUDIO,
+        "Studio",
+        102,
+        SourceBinding::OwnHome,
+    ),
+    (
+        "antigravity",
+        ACCOUNT_ANTIGRAVITY_MAIN,
+        "Main",
+        100,
+        SourceBinding::OwnHome,
+    ),
+    (
+        "local_v1",
+        ACCOUNT_STUDIO_GPU,
+        "Studio GPU",
+        100,
+        SourceBinding::KeyedEndpoint("https://studio-gpu.example/v1"),
+    ),
+];
+
+fn sources_refused(error: accounts::AccountError) -> crate::error::Rejection {
+    tracing::error!(code = "atlas_account_sources_refused", %error, "the Atlas account sources could not be seeded or checked");
+    accounts::rejection(error)
+}
+
+/// Registers the seeded sources on this daemon's state dir.
+fn register_account_sources(tx: &mut Tx) -> Result<(), crate::error::Rejection> {
+    for (provider, account_id, label, priority, binding) in ACCOUNT_SOURCES {
+        register_source(tx, provider, account_id, label, priority, binding)
+            .map_err(sources_refused)?;
+    }
+    Ok(())
+}
+
+/// Sources are never deleted, so a seeded store without each one under its own provider is damaged.
+fn check_account_sources(tx: &Tx) -> Result<(), crate::error::Rejection> {
+    let mut damaged = Vec::new();
+    for (provider, account_id, ..) in ACCOUNT_SOURCES {
+        let row = accounts::get(tx.sql, account_id).map_err(sources_refused)?;
+        if row.is_none_or(|row| row.provider != provider) {
+            damaged.push(account_id);
+        }
+    }
+    if damaged.is_empty() {
+        return Ok(());
+    }
+    tracing::error!(
+        code = "atlas_account_sources_damaged",
+        ?damaged,
+        "seeded account sources are missing or under another provider; reset the state dir"
+    );
+    Err(crate::error::invalid())
 }
 
 /// Seals the owner's body of a queued coordinator message, as a real Send stages it.
@@ -1912,15 +2017,4 @@ fn seed_routing(tx: &mut Tx) {
             config_ref: r(tx, "mcp_config", key),
         });
     }
-}
-
-/// The Atlas initial cut as a detached in-memory projection (no daemon, no files).
-pub fn seeded_atlas_state() -> Result<DaemonState, crate::DaemonError> {
-    let mut state = DaemonState::default();
-    crate::storage::run_detached(&mut state, ENV_LOCAL, at(10, 50), |tx| {
-        crate::remote::register_self(tx, "Local")?;
-        seed(tx)
-    })?
-    .map_err(|issue| crate::DaemonError::Invalid(format!("atlas seed rejected: {issue:?}")))?;
-    Ok(state)
 }

@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use rusqlite::{OptionalExtension, params};
 
-use super::identity;
+use super::identity::{self, UnreadLogin};
 use super::login_receipt::{LoginEnd, LoginReceipt, refused};
 use super::named_login::{account_name, ensure_login_offered, same_login, sign_in_running};
 use super::{
@@ -81,7 +81,16 @@ impl Renewed<'_> {
         };
         let provider_lock = identity::lock_provider(self.provider).await;
         let own = Some(self.account_id);
-        let same = same_login(&daemon, self.provider, self.home, self.owner_uid, own).await;
+        let unread = UnreadLogin::ByStoredKey;
+        let same = same_login(
+            &daemon,
+            self.provider,
+            self.home,
+            self.owner_uid,
+            own,
+            unread,
+        )
+        .await;
         let conflict = match same {
             Ok((_, None)) => return self.complete(&daemon, receipt).await,
             Ok((_, Some(active))) => AccountError::AliasConflict {

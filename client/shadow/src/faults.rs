@@ -4,6 +4,7 @@ use super::Shared;
 use super::atlas::{BEACON_FAILING_CHECK, PR_92, REQUEST_BEACON_CI};
 use super::routing::{MoveCause, outage_threshold_secs};
 use super::world::{World, bump, ts};
+use crate::v1::AccountLifecycleStatus as Status;
 use crate::v1::event::Change;
 use crate::{ClientError, v1};
 
@@ -332,9 +333,7 @@ impl World {
         let cooled: Vec<String> = self
             .accounts
             .iter()
-            .filter(|(_, a)| {
-                a.account.status == Some(v1::AccountLifecycleStatus::AccountStatusCooldown as i32)
-            })
+            .filter(|(_, a)| a.account.status() == Status::AccountStatusCooldown)
             .filter(|(_, a)| {
                 a.account
                     .resets_at
@@ -348,10 +347,13 @@ impl World {
         }
     }
 
+    /// As in the daemon's `report_green`, only a cooldown ends; an account that is off, draining or disconnected stays so.
     fn reset_quota(&mut self, account: &str) {
         self.set_account(account, |rec| {
-            rec.account.status = Some(v1::AccountLifecycleStatus::AccountStatusActive as i32);
-            rec.account.resets_at = None;
+            if rec.account.status() == Status::AccountStatusCooldown {
+                rec.account.status = Some(Status::AccountStatusActive as i32);
+                rec.account.resets_at = None;
+            }
         });
         for quota in self
             .quotas
@@ -360,7 +362,7 @@ impl World {
         {
             quota.used_fraction = 0.0;
         }
-        self.primary_green(account);
+        self.account_green(account);
     }
 }
 
@@ -430,8 +432,10 @@ impl Shared {
                     .find_map(|q| q.resets_at)
                     .or_else(|| ts(w.now + Duration::hours(5)));
                 w.set_account(&account_key, |rec| {
-                    rec.account.status =
-                        Some(v1::AccountLifecycleStatus::AccountStatusCooldown as i32);
+                    // As in the daemon's `cool_account`, only an active account cools down.
+                    if rec.account.status() == Status::AccountStatusActive {
+                        rec.account.status = Some(Status::AccountStatusCooldown as i32);
+                    }
                     rec.account.resets_at = resets;
                 });
                 for quota in w
@@ -482,7 +486,7 @@ impl Shared {
                         )
                     });
                 }
-                w.primary_green(&account_key);
+                w.account_green(&account_key);
             }
             ScenarioInput::SessionLost { agent_id } => {
                 w.require_agent(&agent_id)?;
@@ -852,8 +856,65 @@ impl Shared {
 
 #[cfg(test)]
 mod tests {
+    use super::{ScenarioInput, Status};
     use crate::ShadowBackend;
-    use crate::atlas::{AGENT_EVENTS, POLICY_CODEX_POOL};
+    use crate::atlas::{ACCOUNT_CLAUDE_MAX, AGENT_EVENTS, POLICY_CODEX_POOL};
+
+    #[tokio::test]
+    async fn no_scenario_brings_an_account_back_that_the_owner_took_away() {
+        let (backend, controls) = ShadowBackend::atlas();
+        let account_key = || ACCOUNT_CLAUDE_MAX.to_owned();
+        for (before, after) in [
+            (
+                Status::AccountStatusDisconnected,
+                Status::AccountStatusDisconnected,
+            ),
+            (Status::AccountStatusDisabled, Status::AccountStatusDisabled),
+            (Status::AccountStatusDraining, Status::AccountStatusDraining),
+            (Status::AccountStatusActive, Status::AccountStatusCooldown),
+        ] {
+            let set = |status: Status| {
+                let mut world = backend.shared.world.lock();
+                world.set_account(ACCOUNT_CLAUDE_MAX, |rec| {
+                    rec.account.status = Some(status as i32);
+                });
+            };
+            let status = || {
+                let world = backend.shared.world.lock();
+                world.accounts[ACCOUNT_CLAUDE_MAX].account.status()
+            };
+            let ends = match after {
+                Status::AccountStatusCooldown => Status::AccountStatusActive,
+                kept => kept,
+            };
+            for ending in [
+                ScenarioInput::QuotaReset {
+                    account_key: account_key(),
+                },
+                ScenarioInput::AdvanceClock { seconds: 86_400 },
+            ] {
+                set(before);
+                let exhausted = ScenarioInput::MacroQuotaExhausted {
+                    account_key: account_key(),
+                };
+                controls.inject(exhausted).await.expect("exhausted");
+                assert_eq!(status(), after, "{before:?} out of quota");
+                controls.inject(ending).await.expect("quota is back");
+                assert_eq!(status(), ends, "{before:?} with quota again");
+            }
+            for input in [
+                ScenarioInput::ProviderOutage {
+                    account_key: account_key(),
+                },
+                ScenarioInput::ProviderRecovered {
+                    account_key: account_key(),
+                },
+            ] {
+                controls.inject(input).await.expect("injected");
+                assert_eq!(status(), ends, "{before:?} after an outage");
+            }
+        }
+    }
 
     #[tokio::test]
     async fn an_outage_threshold_out_of_range_never_fails_over() {

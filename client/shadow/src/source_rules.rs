@@ -21,15 +21,12 @@ pub(crate) fn admit_address(source: &v1::AccountSource) -> Result<(), Rejection>
     }
 }
 
-/// The daemon's `ensure_not_mirror_identity`: `legacy:<id>` belongs to the row a `--route-endpoint` flag makes.
-pub(crate) fn admit_identity(source: &v1::AccountSource) -> Result<(), Rejection> {
-    let mirrors = source.r#ref.as_ref().is_some_and(|named| {
-        !named.id.is_empty() && source.upstream_identity == format!("legacy:{}", named.id)
-    });
-    match source.harness_key == "local_v1" && mirrors {
-        true => Err(issue(v1::IssueCode::InvalidArgument)),
-        false => Ok(()),
+/// The daemon's `unsupported_binding`: what a CLI agent of the source's provider cannot run on, `None` when it can.
+pub(crate) fn unsupported_binding(source: &v1::AccountSource) -> Option<&'static str> {
+    if is(source, Cliproxy) {
+        return Some("CLIProxy");
     }
+    (is(source, Custom) && source.harness_key != "local_v1").then_some("a custom endpoint")
 }
 
 /// An update keeps the source's kind and a CLIProxy base, and needs a usable local endpoint address.
@@ -145,12 +142,10 @@ mod tests {
         code(&real)
     }
 
-    const REFUSED: Option<i32> = Some(v1::IssueCode::InvalidArgument as i32);
-
     #[tokio::test]
     async fn the_demo_host_refuses_the_addresses_the_daemon_refuses() {
         let hosts = Hosts::open();
-        let refused = REFUSED;
+        let refused = Some(v1::IssueCode::InvalidArgument as i32);
         let addresses = [
             ("localhost", "http://localhost:11434", refused),
             ("lan", "http://192.168.1.20:8000", refused),
@@ -174,21 +169,5 @@ mod tests {
             ..endpoint("tls", USABLE)
         };
         assert_eq!(hosts.update(renamed).await, None);
-    }
-
-    #[tokio::test]
-    async fn the_demo_host_refuses_the_identity_of_a_flags_own_row() {
-        let hosts = Hosts::open();
-        for (id, identity, expected) in [
-            ("gpu", "legacy:gpu", REFUSED),
-            ("other", "legacy:gpu", None),
-            ("", "legacy:", None),
-        ] {
-            let source = v1::AccountSource {
-                upstream_identity: identity.into(),
-                ..endpoint(id, USABLE)
-            };
-            assert_eq!(hosts.add(source).await, expected, "{id:?} {identity}");
-        }
     }
 }

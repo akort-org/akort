@@ -138,12 +138,12 @@ fn follow_anchor(
     }
 }
 
-/// The host moves agents on by itself only between enabled sign-ins it manages.
+/// The host moves agents on by itself only between enabled sign-ins.
 fn agents_move_on(snapshot: &StoreSnapshot, harness: &str) -> bool {
     snapshot
         .account_sources_for_harness(harness)
         .into_iter()
-        .filter(|source| source.enabled && !account_rows::is_stand_in(source))
+        .filter(|source| source.enabled)
         .count()
         > 1
 }
@@ -257,9 +257,9 @@ mod tests {
 
     #[test]
     fn agents_are_said_to_move_on_only_with_two_usable_sign_ins() {
-        let with = |sources: &[(&str, bool, &str)]| {
+        let with = |sources: &[(&str, bool)]| {
             let mut snapshot = StoreSnapshot::default();
-            for (id, enabled, identity) in sources {
+            for (id, enabled) in sources {
                 Arc::make_mut(&mut snapshot.account_sources).insert(
                     (*id).to_owned(),
                     v1::AccountSource {
@@ -270,17 +270,14 @@ mod tests {
                         harness_key: "codex".to_owned(),
                         kind: Some(v1::AccountSourceKind::Local as i32),
                         enabled: *enabled,
-                        home_path: Some(format!("/legacy/accounts/{id}")),
-                        upstream_identity: (*identity).to_owned(),
                         ..Default::default()
                     },
                 );
             }
             agents_move_on(&snapshot, "codex")
         };
-        assert!(with(&[("a", true, "a@x"), ("b", true, "b@x")]));
-        assert!(!with(&[("a", true, "a@x")]));
-        assert!(!with(&[("a", true, "a@x"), ("b", false, "b@x")]));
-        assert!(!with(&[("a", true, "a@x"), ("b", true, "legacy:b")]));
+        assert!(with(&[("a", true), ("b", true)]));
+        assert!(!with(&[("a", true)]));
+        assert!(!with(&[("a", true), ("b", false)]));
     }
 }

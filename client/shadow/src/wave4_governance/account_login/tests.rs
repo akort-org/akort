@@ -62,10 +62,15 @@ async fn ended(client: &ShadowBackend, id: &str) {
     tokio::time::timeout(limit, ends).await.expect("it ends");
 }
 
-async fn rows(client: &ShadowBackend) -> Vec<v1::AccountSource> {
+/// The source of the account that `start` signs in, once it is there.
+async fn signed_in(client: &ShadowBackend) -> Option<v1::AccountSource> {
     let request = v1::ListAccountSourcesRequest::default();
     let listed = client.list_account_sources(request).await;
-    listed.expect("listed").rows
+    let mut rows = listed.expect("listed").rows.into_iter();
+    rows.find(|row| {
+        let id = row.r#ref.as_ref().map(|r| r.id.as_str());
+        id == Some("antigravity-client-work")
+    })
 }
 
 fn world_text(controls: &ShadowControls) -> String {
@@ -88,7 +93,7 @@ async fn neither_the_code_nor_the_link_is_kept() {
         for kept in [finishing, world_text(&controls)] {
             assert!(!kept.contains(code) && !kept.contains(SIGN_IN_URL));
         }
-        assert_eq!(rows(&client).await.len(), usize::from(code == CODE));
+        assert_eq!(signed_in(&client).await.is_some(), code == CODE);
     }
 }
 
@@ -98,7 +103,7 @@ async fn an_account_that_signed_in_with_a_code_can_be_renamed() {
     let id = start(&client, "Client work").await;
     ask(&client, &id, Some(CODE)).await.expect("taken");
     ended(&client, &id).await;
-    let mut row = rows(&client).await.remove(0);
+    let mut row = signed_in(&client).await.expect("added");
     assert_eq!(row.harness_key, "antigravity");
     assert_eq!(row.label, "Client work");
     row.label = "Studio".into();
@@ -109,5 +114,6 @@ async fn an_account_that_signed_in_with_a_code_can_be_renamed() {
     let receipt = client.update_account_source(request).await;
     let receipt = receipt.expect("renamed");
     assert_eq!(receipt.phase(), v1::ReceiptPhase::Completed);
-    assert_eq!(rows(&client).await[0].label, "Studio");
+    let renamed = signed_in(&client).await.expect("still there");
+    assert_eq!(renamed.label, "Studio");
 }

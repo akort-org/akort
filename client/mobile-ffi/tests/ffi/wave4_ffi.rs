@@ -15,7 +15,7 @@ use super::support::QueueMessage;
 pub(super) const TIMEOUT: Duration = Duration::from_secs(5);
 const ROLE: &str = "builder";
 const SCARCE_MODEL: &str = "gpt-6.3-astra";
-const APPROVAL_ACCOUNT: &str = "acct-claude-1";
+const APPROVAL_ACCOUNT: &str = ACCOUNT_NORTH;
 
 pub(super) fn test_scope() -> DeviceScope {
     DeviceScope {
@@ -313,7 +313,6 @@ impl AkortClient for FakeClient {
         list_mcp_servers(ListMcpServersRequest) -> ListMcpServersResponse;
         register_harness(RegisterHarnessRequest) -> Receipt;
         discover_models(DiscoverModelsRequest) -> Receipt;
-        connect_account(ConnectAccountRequest) -> Receipt;
         set_fallback_policy(SetFallbackPolicyRequest) -> Receipt;
         failback(FailbackRequest) -> Receipt;
         update_role(UpdateRoleRequest) -> Receipt;
@@ -744,9 +743,20 @@ fn account_sources_add_list_enable_reorder_and_remove_against_shadow() {
     );
     assert_eq!(a.base_url.as_deref(), Some("https://proxy.example:8443"));
     let snap = session
-        .wait_until(|s| s.account_sources.len() >= 2, TIMEOUT)
+        .wait_until(
+            |s| {
+                ["src-a", "src-b"]
+                    .iter()
+                    .all(|id| s.account_sources.iter().any(|r| r.id == *id))
+            },
+            TIMEOUT,
+        )
         .unwrap();
-    assert!(snap.account_sources.iter().any(|r| r.id == "src-b"));
+    assert!(
+        snap.account_sources
+            .iter()
+            .any(|r| r.id == ACCOUNT_STUDIO_GPU)
+    );
 
     let disabled = session
         .set_account_source_enabled("src-a".to_owned(), false)
@@ -767,16 +777,24 @@ fn account_sources_add_list_enable_reorder_and_remove_against_shadow() {
     let reordered = session
         .reorder_account_sources(
             "local_v1".to_owned(),
-            vec!["src-b".to_owned(), "src-a".to_owned()],
+            vec![
+                "src-b".to_owned(),
+                "src-a".to_owned(),
+                ACCOUNT_STUDIO_GPU.to_owned(),
+            ],
         )
         .unwrap();
     assert!(is_completed(&reordered), "{reordered:?}");
     let page = session.refresh_account_sources(None).unwrap();
     assert_eq!(source_row(&page, "src-b").priority, 0);
     assert_eq!(source_row(&page, "src-a").priority, 1);
+    assert_eq!(source_row(&page, ACCOUNT_STUDIO_GPU).priority, 2);
 
     let partial = session
-        .reorder_account_sources("local_v1".to_owned(), vec!["src-a".to_owned()])
+        .reorder_account_sources(
+            "local_v1".to_owned(),
+            vec!["src-a".to_owned(), ACCOUNT_STUDIO_GPU.to_owned()],
+        )
         .unwrap();
     assert_eq!(partial.phase, MobileReceiptPhase::Rejected);
 

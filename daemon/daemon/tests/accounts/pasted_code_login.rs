@@ -7,7 +7,7 @@ mod renew;
 mod replace;
 #[cfg(target_os = "linux")]
 mod shutdown;
-mod silence;
+pub(crate) mod silence;
 
 use std::path::PathBuf;
 use std::time::Duration;

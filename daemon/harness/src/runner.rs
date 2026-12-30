@@ -390,7 +390,7 @@ pub(super) fn probe_in_tx(
     }
 }
 
-/// The live governance gate for `agent_id`'s pin: exact route identity, honored effort, legacy account source,
+/// The live governance gate for `agent_id`'s pin: exact route identity, honored effort, account source,
 /// live eligibility and the policy recheck (consuming a once approval last); fails closed on anything missing.
 fn gate_in_tx(
     tx: &mut Tx,
@@ -437,19 +437,13 @@ fn gate_in_tx(
     let adapter_key = route.harness_key.clone();
     let endpoint_fingerprint = (adapter_key == governance::LOCAL_V1_ADAPTER)
         .then(|| {
-            tx.state()
-                .internal
-                .accounts
-                .get(&pin.account_key)
-                .and_then(|meta| meta.endpoint.as_ref())
-                .or_else(|| tx.state().internal.route_endpoints.get(&pin.account_key))
+            let meta = tx.internal_ref().accounts.get(&pin.account_key)?;
+            meta.endpoint.as_ref()
         })
         .flatten()
         .map(governance::endpoint_fingerprint);
     let plan_node_id = plan_node_id_of(tx.state(), agent_id);
     let now_ms = tx.now.timestamp_millis();
-    governance::ensure_legacy_account_source(tx.sql, tx.state(), &pin.account_key, now_ms)
-        .map_err(refused)?;
     let input = GovernanceInput {
         kind,
         requester: ApprovalRequester {
@@ -2336,6 +2330,15 @@ mod tests {
                     health: Some(v1::AccountHealth::Healthy as i32),
                     ..Default::default()
                 });
+                crate::routing::accounts::register_source(
+                    tx,
+                    &key.harness_key,
+                    &key.account_key,
+                    &key.account_key,
+                    100,
+                    crate::routing::accounts::SourceBinding::OwnHome,
+                )
+                .expect("source");
             }
             Ok(())
         })
@@ -3415,8 +3418,6 @@ mod tests {
         store::write(daemon, |tx| {
             let now_ms = tx.now.timestamp_millis();
             governance::put_policy(tx.sql, "test-worker", "claude-sonnet", true, None, now_ms)
-                .map_err(refused)?;
-            governance::ensure_legacy_account_source(tx.sql, tx.state(), "acct", now_ms)
                 .map_err(refused)?;
             let route = tx.get::<v1::Pin>("a1").unwrap().route.clone().unwrap();
             let input = GovernanceInput {

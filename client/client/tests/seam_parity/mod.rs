@@ -1,5 +1,6 @@
 //! Shadow ↔ loopback gRPC seam parity: each scenario runs the same `AkortStore` code on both `BackendMode`s and compares observations.
 
+mod account_lifecycle;
 mod account_owner;
 use crate::common;
 #[cfg(unix)]
@@ -2913,82 +2914,86 @@ async fn set_agent_route_immediate_and_next_turn_parity() {
 }
 
 #[derive(Debug, PartialEq)]
-struct TiedAccountObs {
-    first: (v1::ReceiptPhase, u64),
-    retarget: (v1::ReceiptPhase, u64),
-    pin: (String, u64),
+struct SignInOrderObs {
+    added: Vec<W4>,
+    first: (v1::ReceiptPhase, String, u64),
+    reordered: W4,
+    after_reorder: (v1::ReceiptPhase, String, u64),
+    repeated: (v1::ReceiptPhase, String, u64),
 }
 
-async fn tied_account_pin_count_scenario(b: Backend) -> TiedAccountObs {
-    let pool = "pool-tied-claude";
-    for account in ["acct-tie-a", "acct-tie-b"] {
-        let connected = b
-            .store
-            .connect_account(HARNESS_CLAUDE, account, Some(pool))
-            .await
-            .expect("connect tied account");
-        assert_eq!(phase(&connected), v1::ReceiptPhase::Completed);
-    }
-    until(&b.store, |s| {
-        ["acct-tie-a", "acct-tie-b"].iter().all(|key| {
-            s.accounts.get(*key).is_some_and(|a| {
-                a.status == Some(v1::AccountLifecycleStatus::AccountStatusActive as i32)
-            })
-        })
-    })
-    .await;
-    let route = local_route(HARNESS_CLAUDE, MODEL_CLAUDE_OPUS, pool);
-    let first = b
+/// Routes the map-view agent to the Codex pool without naming an account; returns the account and generation it got.
+async fn pick_from_codex_pool(b: &Backend) -> (v1::ReceiptPhase, String, u64) {
+    let receipt = b
         .store
         .set_agent_route(
             AGENT_MAP_VIEW,
-            route.clone(),
-            v1::ContextPolicy::Compact,
-            v1::RouteApplyTiming::Immediate,
-            Some("acct-tie-a".into()),
-        )
-        .await
-        .expect("pin the first tied account");
-    until(&b.store, |s| {
-        s.pins
-            .get(AGENT_MAP_VIEW)
-            .is_some_and(|p| p.generation == 3 && p.account_key == "acct-tie-a")
-    })
-    .await;
-    // Both accounts tie on health and quota, so only the daemon's fewest-pins rule can rank acct-tie-b first.
-    let retarget = b
-        .store
-        .set_agent_route(
-            AGENT_MAP_VIEW,
-            route,
+            local_route(HARNESS_CODEX, MODEL_GPT5, POOL_CODEX_ATLAS),
             v1::ContextPolicy::Compact,
             v1::RouteApplyTiming::Immediate,
             None,
         )
         .await
-        .expect("retarget through the ranked account");
-    let s = until(&b.store, |s| {
+        .expect("route through the pool");
+    let generation = receipt.revision;
+    let s = until(&b.store, move |s| {
         s.pins
             .get(AGENT_MAP_VIEW)
-            .is_some_and(|p| p.generation == 4)
+            .is_some_and(|p| p.generation == generation)
     })
     .await;
-    let pin = &s.pins[AGENT_MAP_VIEW];
-    let out = TiedAccountObs {
-        first: (phase(&first), first.revision),
-        retarget: (phase(&retarget), retarget.revision),
-        pin: (pin.account_key.clone(), pin.generation),
-    };
+    let account = s.pins[AGENT_MAP_VIEW].account_key.clone();
+    (phase(&receipt), account, generation)
+}
+
+async fn sign_in_order_scenario(b: Backend) -> SignInOrderObs {
+    let homes = b.state_dir().join("accounts").join("codex");
+    let mut added = Vec::new();
+    // The ids sort against the order, and both are unverified while the seeded accounts are healthy.
+    for (priority, id) in [(0, "acct-order-z"), (1, "acct-order-a")] {
+        let source = v1::AccountSource {
+            priority,
+            ..local_source(id, &homes.join(id))
+        };
+        added.push(add_source(&b, source).await);
+    }
+    let first = pick_from_codex_pool(&b).await;
+    let order = [
+        "acct-order-a",
+        "acct-order-z",
+        ACCOUNT_NORTH,
+        ACCOUNT_CODEX_TEAM,
+        ACCOUNT_CODEX_STUDIO,
+    ];
+    let reordered = reorder_sources(&b, "codex", &order).await;
+    let after_reorder = pick_from_codex_pool(&b).await;
+    let repeated = pick_from_codex_pool(&b).await;
     b.close();
-    out
+    SignInOrderObs {
+        added,
+        first,
+        reordered,
+        after_reorder,
+        repeated,
+    }
 }
 
 #[tokio::test]
-async fn tied_accounts_rank_by_fewest_pins_before_key_parity() {
-    let seen = each_backend!(tied_account_pin_count_scenario);
-    assert_eq!(seen.first, (v1::ReceiptPhase::Completed, 3));
-    assert_eq!(seen.retarget, (v1::ReceiptPhase::Completed, 4));
-    assert_eq!(seen.pin, ("acct-tie-b".into(), 4));
+async fn sign_in_order_decides_the_pick_and_reordering_changes_it_parity() {
+    let seen = each_backend!(sign_in_order_scenario);
+    let completed = v1::ReceiptPhase::Completed;
+    for receipt in seen.added.iter().chain([&seen.reordered]) {
+        assert!(
+            receipt.as_ref().is_ok_and(|r| r.phase == completed),
+            "{receipt:?}"
+        );
+    }
+    assert_eq!(seen.first, (completed, "acct-order-z".into(), 3));
+    assert_eq!(seen.after_reorder, (completed, "acct-order-a".into(), 4));
+    assert_eq!(
+        seen.repeated, seen.after_reorder,
+        "the first account keeps the agent although the next one has fewer pins"
+    );
 }
 
 #[derive(Debug, PartialEq)]
@@ -3000,14 +3005,15 @@ struct PendingKeepsPinObs {
     pin_after_boundary: (String, u64),
 }
 
-async fn pending_keeps_pin_skips_failback_scenario(b: Backend) -> PendingKeepsPinObs {
+/// Uses up both Codex accounts under a next-turn failback policy, so the agent runs on the policy's Claude entry.
+async fn roll_events_onto_claude(b: &Backend) -> v1::Pin {
     let claude = local_route(HARNESS_CLAUDE, MODEL_CLAUDE_OPUS, POOL_CLAUDE);
     let mut policy = b.store.snapshot().policies[POLICY_CODEX_POOL].clone();
     policy.failback = Some(v1::FailbackPolicy::FailbackNextTurn as i32);
     let entry = v1::FallbackEntry {
         r#ref: None,
         ordinal: 1,
-        route: Some(claude.clone()),
+        route: Some(claude),
         trigger_override: None,
     };
     let set = b
@@ -3031,7 +3037,24 @@ async fn pending_keeps_pin_skips_failback_scenario(b: Backend) -> PendingKeepsPi
         s.pins.get(AGENT_EVENTS).is_some_and(|p| p.generation == 3)
     })
     .await;
-    let rolled = &s_roll.pins[AGENT_EVENTS];
+    s_roll.pins[AGENT_EVENTS].clone()
+}
+
+/// Adds an unrelated account; its row on the event stream comes after everything that happened before.
+async fn account_barrier(b: &Backend, id: &'static str) -> Arc<StoreSnapshot> {
+    let home = b.state_dir().join("accounts/antigravity").join(id);
+    let source = v1::AccountSource {
+        harness_key: "antigravity".into(),
+        ..local_source(id, &home)
+    };
+    let added = add_source(b, source).await;
+    assert_eq!(added.expect("barrier account").issue, None);
+    until(&b.store, move |s| s.accounts.contains_key(id)).await
+}
+
+async fn pending_keeps_pin_skips_failback_scenario(b: Backend) -> PendingKeepsPinObs {
+    let claude = local_route(HARNESS_CLAUDE, MODEL_CLAUDE_OPUS, POOL_CLAUDE);
+    let rolled = roll_events_onto_claude(&b).await;
     let rollover_pin = (rolled.account_key.clone(), rolled.generation);
     b.recover_quota(ACCOUNT_NORTH).await;
 
@@ -3061,16 +3084,7 @@ async fn pending_keeps_pin_skips_failback_scenario(b: Backend) -> PendingKeepsPi
     .await;
     let settled = s_done.receipts[&cid].clone();
     // A later account row on the same stream orders any stray failback pin before the read below.
-    let barrier = b
-        .store
-        .connect_account(HARNESS_CLAUDE, "acct-boundary-barrier", Some(POOL_CLAUDE))
-        .await
-        .expect("barrier account");
-    assert_eq!(phase(&barrier), v1::ReceiptPhase::Completed);
-    let s_end = until(&b.store, |s| {
-        s.accounts.contains_key("acct-boundary-barrier")
-    })
-    .await;
+    let s_end = account_barrier(&b, "acct-boundary-barrier").await;
     // A pending switch that resolves to the current pin still consumes the boundary, so failback waits for the next one.
     let pin_after_boundary = {
         let pin = &s_end.pins[AGENT_EVENTS];
@@ -3767,8 +3781,7 @@ struct LiveUiCommandsObs {
     approve_pr_ok: (v1::ReceiptPhase, Option<String>),
     run_ready_first: (v1::ReceiptPhase, u64, u64),
     run_ready_repeat: (v1::ReceiptPhase, u64),
-    reactivate_disconnected: (v1::ReceiptPhase, Option<v1::IssueCode>),
-    connect_account: (v1::ReceiptPhase, Option<i32>, Option<i32>, bool),
+    reconnect: (v1::ReceiptPhase, Option<i32>, Option<i32>, bool),
     failback_phase: v1::ReceiptPhase,
     failback_pin: (u64, String),
     failback_handoff: (Option<i32>, Option<i32>, String, String, u64),
@@ -3979,7 +3992,8 @@ async fn zero_stub_live_ui_commands_scenario(b: Backend) -> LiveUiCommandsObs {
         .await
         .expect("run_ready repeat");
 
-    // 9. connect_account vs set_account_status(Active) on Disconnected account
+    // 9. disconnect and reconnect an account
+    account_lifecycle::sign_in_max(&b);
     let disc = b
         .store
         .set_account_status(
@@ -3997,7 +4011,7 @@ async fn zero_stub_live_ui_commands_scenario(b: Backend) -> LiveUiCommandsObs {
         })
     })
     .await;
-    let reactivate_blocked = b
+    let reconnected = b
         .store
         .set_account_status(
             HARNESS_CLAUDE,
@@ -4006,12 +4020,7 @@ async fn zero_stub_live_ui_commands_scenario(b: Backend) -> LiveUiCommandsObs {
             v1::AccountDrainPolicy::AccountDrainKeepPins,
         )
         .await
-        .expect("reactivate disconnected must be GateBlocked");
-    let reconnected = b
-        .store
-        .connect_account(HARNESS_CLAUDE, ACCOUNT_CLAUDE_MAX, Some(POOL_CLAUDE))
-        .await
-        .expect("connect_account");
+        .expect("reconnect claude-max");
     let s_reconn = until(&b.store, |s| {
         s.accounts.get(ACCOUNT_CLAUDE_MAX).is_some_and(|a| {
             a.status == Some(v1::AccountLifecycleStatus::AccountStatusActive as i32)
@@ -4023,8 +4032,12 @@ async fn zero_stub_live_ui_commands_scenario(b: Backend) -> LiveUiCommandsObs {
     let reconnected_health = reconnected_acct.health;
     let reconnected_measured_absent = reconnected_acct.measured_at.is_none();
 
-    // 10. failback emitting Handoff(Failback)
+    // 10. failback emitting Handoff(Failback); it takes the first account in sign-in order, so Studio goes first.
     b.recover_studio_quota().await;
+    let order = ["codex-studio", "codex-north", "codex-team"];
+    let reordered = reorder_sources(&b, HARNESS_CODEX, &order).await;
+    let reordered = reordered.expect("reorder").phase;
+    assert_eq!(reordered, v1::ReceiptPhase::Completed);
     let fb = b.store.failback(AGENT_MAP_VIEW, 2).await.expect("failback");
     let s_fb = until(&b.store, |s| {
         s.pins
@@ -4067,8 +4080,7 @@ async fn zero_stub_live_ui_commands_scenario(b: Backend) -> LiveUiCommandsObs {
         approve_pr_ok: (phase(&ok_approve), approved_sha),
         run_ready_first: (phase(&rr1), rr1.revision, node_rev_after - node_rev_before),
         run_ready_repeat: (phase(&rr2), rr2.revision),
-        reactivate_disconnected: (phase(&reactivate_blocked), issue_code(&reactivate_blocked)),
-        connect_account: (
+        reconnect: (
             phase(&reconnected),
             reconnected_status,
             reconnected_health,
@@ -4156,11 +4168,7 @@ async fn zero_stub_live_ui_commands_parity() {
     assert_eq!(seen.run_ready_first, (v1::ReceiptPhase::Accepted, 1, 1));
     assert_eq!(seen.run_ready_repeat, (v1::ReceiptPhase::Accepted, 0));
     assert_eq!(
-        seen.reactivate_disconnected,
-        (v1::ReceiptPhase::Rejected, Some(v1::IssueCode::GateBlocked))
-    );
-    assert_eq!(
-        seen.connect_account,
+        seen.reconnect,
         (
             v1::ReceiptPhase::Completed,
             Some(v1::AccountLifecycleStatus::AccountStatusActive as i32),
@@ -5398,9 +5406,6 @@ struct PauseAdmissionBoundsObs {
     pause_pending_phase: v1::ReceiptPhase,
     pause_pending_mission_phase: Option<i32>,
     repeat_pause_blocked: (v1::ReceiptPhase, Option<v1::IssueCode>),
-    connect_wrong_pool_harness: (v1::ReceiptPhase, Option<v1::IssueCode>),
-    connect_wrong_account_harness: (v1::ReceiptPhase, Option<v1::IssueCode>),
-    codex_count_unchanged: bool,
     outage_explicit_account_blocked: (v1::ReceiptPhase, Option<v1::IssueCode>),
     outage_above_max_rejected: (v1::ReceiptPhase, Option<v1::IssueCode>),
 }
@@ -5428,19 +5433,6 @@ async fn pause_admission_bounds_scenario(b: Backend) -> PauseAdmissionBoundsObs 
         .pause_tree(MISSION_LIVE)
         .await
         .expect("repeat pause while pending");
-
-    let codex_count_before = b.store.snapshot().harnesses[HARNESS_CODEX].account_count;
-    let connect_wrong_pool = b
-        .store
-        .connect_account(HARNESS_CODEX, "acct-new-bad-pool", Some(POOL_CLAUDE))
-        .await
-        .expect("connect into wrong harness pool");
-    let connect_wrong_account = b
-        .store
-        .connect_account(HARNESS_CODEX, ACCOUNT_CLAUDE_MAX, Some(POOL_CODEX_ATLAS))
-        .await
-        .expect("connect existing account under wrong harness");
-    let codex_count_after = b.store.snapshot().harnesses[HARNESS_CODEX].account_count;
 
     b.micro_rate_limit(AGENT_EVENTS, ACCOUNT_NORTH, 30_000)
         .await;
@@ -5477,12 +5469,6 @@ async fn pause_admission_bounds_scenario(b: Backend) -> PauseAdmissionBoundsObs 
             phase(&repeat_pause_blocked),
             issue_code(&repeat_pause_blocked),
         ),
-        connect_wrong_pool_harness: (phase(&connect_wrong_pool), issue_code(&connect_wrong_pool)),
-        connect_wrong_account_harness: (
-            phase(&connect_wrong_account),
-            issue_code(&connect_wrong_account),
-        ),
-        codex_count_unchanged: codex_count_after == codex_count_before,
         outage_explicit_account_blocked: (phase(&outage_explicit), issue_code(&outage_explicit)),
         outage_above_max_rejected: (phase(&above_max), issue_code(&above_max)),
     };
@@ -5505,9 +5491,6 @@ async fn pause_resume_and_admission_and_outage_bounds_parity() {
         Some(v1::PausePhase::PausePending as i32)
     );
     assert_eq!(seen.repeat_pause_blocked, gate_blocked);
-    assert_eq!(seen.connect_wrong_pool_harness, invalid);
-    assert_eq!(seen.connect_wrong_account_harness, invalid);
-    assert!(seen.codex_count_unchanged);
     assert_eq!(seen.outage_explicit_account_blocked, gate_blocked);
     assert_eq!(seen.outage_above_max_rejected, invalid);
 }
@@ -5673,22 +5656,23 @@ async fn pause_pending_settles_and_creates_checkpoint_after_all_hosts_recover_pa
 }
 
 #[derive(Debug, PartialEq)]
-struct ConnectUnverifiedObs {
+struct AddedUnverifiedObs {
     new_account: (v1::ReceiptPhase, Option<i32>, Option<i32>, bool),
     drain_and_reactivate: (v1::ReceiptPhase, v1::ReceiptPhase),
     explicit_route: (v1::ReceiptPhase, String),
 }
 
-async fn connect_unverified_health_scenario(b: Backend) -> ConnectUnverifiedObs {
-    let connected = b
+async fn added_unverified_health_scenario(b: Backend) -> AddedUnverifiedObs {
+    let home = b.state_dir().join("accounts/codex/codex-unverified");
+    let added = b
         .store
-        .connect_account(HARNESS_CODEX, "codex-unverified", Some(POOL_CODEX_ATLAS))
+        .add_account_source(local_source("codex-unverified", &home))
         .await
-        .expect("connect unverified account");
+        .expect("add unverified account");
     let s1 = until(&b.store, |s| s.accounts.contains_key("codex-unverified")).await;
     let acct = &s1.accounts["codex-unverified"];
     let new_account = (
-        phase(&connected),
+        phase(&added),
         acct.status,
         acct.health,
         acct.measured_at.is_none(),
@@ -5743,7 +5727,7 @@ async fn connect_unverified_health_scenario(b: Backend) -> ConnectUnverifiedObs 
     })
     .await;
 
-    let out = ConnectUnverifiedObs {
+    let out = AddedUnverifiedObs {
         new_account,
         drain_and_reactivate: (phase(&drained), phase(&reactivated)),
         explicit_route: (
@@ -5756,8 +5740,8 @@ async fn connect_unverified_health_scenario(b: Backend) -> ConnectUnverifiedObs 
 }
 
 #[tokio::test]
-async fn connect_account_unverified_health_and_admission_parity() {
-    let seen = each_backend!(connect_unverified_health_scenario);
+async fn added_account_unverified_health_and_admission_parity() {
+    let seen = each_backend!(added_unverified_health_scenario);
     assert_eq!(
         seen.new_account,
         (
@@ -7566,7 +7550,7 @@ async fn account_sources_scenario(b: Backend) -> AccountSourcesObs {
     loop {
         let (rows, has_more, next) = list_sources(&b, "", 1, &token).await.expect("source page");
         pages.push(rows);
-        assert!(pages.len() <= 10, "source cursor never cycles");
+        assert!(pages.len() <= 20, "source cursor never cycles");
         if !has_more {
             break;
         }
@@ -7610,15 +7594,29 @@ async fn account_sources_scenario(b: Backend) -> AccountSourcesObs {
     let disabled = update_source(&b, current(false)).await;
     let reenabled = update_source(&b, current(true)).await;
 
-    let reordered = reorder_sources(&b, "local_v1", &["src-e", "src-b", "src-a"]).await;
+    let reordered = reorder_sources(
+        &b,
+        "local_v1",
+        &["src-e", "src-b", "src-a", ACCOUNT_STUDIO_GPU],
+    )
+    .await;
     let after_reorder = list_sources(&b, "harness_key=local_v1", 50, "")
         .await
         .map(|p| p.0);
-    let reorder_missing = reorder_sources(&b, "local_v1", &["src-b", "src-a"]).await;
-    let reorder_extra =
-        reorder_sources(&b, "local_v1", &["src-e", "src-b", "src-a", "src-x"]).await;
-    let reorder_duplicate =
-        reorder_sources(&b, "local_v1", &["src-e", "src-b", "src-b", "src-a"]).await;
+    let reorder_missing =
+        reorder_sources(&b, "local_v1", &["src-b", "src-a", ACCOUNT_STUDIO_GPU]).await;
+    let reorder_extra = reorder_sources(
+        &b,
+        "local_v1",
+        &["src-e", "src-b", "src-a", ACCOUNT_STUDIO_GPU, "src-x"],
+    )
+    .await;
+    let reorder_duplicate = reorder_sources(
+        &b,
+        "local_v1",
+        &["src-e", "src-b", "src-b", "src-a", ACCOUNT_STUDIO_GPU],
+    )
+    .await;
 
     let removed = w4(b
         .client
@@ -7708,9 +7706,27 @@ async fn wave4_account_sources_parity() {
     ] {
         assert_eq!(denied, &Err("InvalidArgument".into()));
     }
-    assert_eq!(seen.unfiltered.as_ref().map(Vec::len), Ok(4));
-    assert_eq!(seen.filtered.as_ref().map(Vec::len), Ok(3));
-    assert_eq!(seen.pages.iter().map(Vec::len).sum::<usize>(), 4);
+    let seeded: Vec<SourceRow> = [
+        (ACCOUNT_ANTIGRAVITY_MAIN, "antigravity", 100),
+        (ACCOUNT_CLAUDE_MAX, "claude", 100),
+        (ACCOUNT_CLAUDE_TEAM, "claude", 101),
+        (ACCOUNT_NORTH, "codex", 100),
+        (ACCOUNT_CODEX_TEAM, "codex", 101),
+        (ACCOUNT_CODEX_STUDIO, "codex", 102),
+        (ACCOUNT_STUDIO_GPU, "local_v1", 100),
+    ]
+    .map(|(id, harness, priority)| (id.to_owned(), harness.to_owned(), priority, true, 1))
+    .to_vec();
+    let (listed_seeds, added): (Vec<SourceRow>, Vec<SourceRow>) = seen
+        .unfiltered
+        .clone()
+        .expect("sources")
+        .into_iter()
+        .partition(|row| seeded.iter().any(|seed| seed.0 == row.0));
+    assert_eq!(listed_seeds, seeded);
+    assert_eq!(added.len(), 4);
+    assert_eq!(seen.filtered.as_ref().map(Vec::len), Ok(4));
+    assert_eq!(Ok(seen.pages.concat()), seen.unfiltered);
     assert_eq!(seen.invalid_cursor, Err("InvalidArgument".into()));
     assert_eq!(
         seen.rebound
@@ -7749,7 +7765,10 @@ async fn wave4_account_sources_parity() {
             .map(|r| r.iter().map(|s| s.0.clone()).collect())
             .unwrap_or_default()
     };
-    assert_eq!(order(&seen.after_reorder), ["src-e", "src-b", "src-a"]);
+    assert_eq!(
+        order(&seen.after_reorder),
+        ["src-e", "src-b", "src-a", ACCOUNT_STUDIO_GPU]
+    );
     for denied in [
         &seen.reorder_missing,
         &seen.reorder_extra,

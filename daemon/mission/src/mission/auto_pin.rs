@@ -136,8 +136,7 @@ pub(super) fn missing_reason(tx: &Tx, agent_id: &str) -> Result<&'static str, Re
         let (usable, busy) = match account_status(account) {
             Some(AccountLifecycleStatus::AccountStatusActive) => (
                 scheduler::account_health_admits(account),
-                !scheduler::account_admits(state, &in_flight, key, now_ms)
-                    || cliproxy_cooling_down(tx, key)?,
+                !scheduler::account_admits(state, &in_flight, key, now_ms),
             ),
             Some(AccountLifecycleStatus::AccountStatusCooldown) => (true, true),
             _ => (false, false),
@@ -150,7 +149,16 @@ pub(super) fn missing_reason(tx: &Tx, agent_id: &str) -> Result<&'static str, Re
         if !usable || !serves() {
             continue;
         }
-        if home_failed(tx, key)? {
+        let source = accounts::get(tx.sql, key).map_err(scheduler::pool_error)?;
+        // Neither time nor reconnecting makes a CLI able to use such an account.
+        if source
+            .as_ref()
+            .and_then(accounts::unsupported_binding)
+            .is_some()
+        {
+            continue;
+        }
+        if home_failed(tx, source.as_ref()) {
             home_refused = true;
         } else if busy {
             return Ok(ROUTES_BUSY_REASON);
@@ -163,34 +171,18 @@ pub(super) fn missing_reason(tx: &Tx, agent_id: &str) -> Result<&'static str, Re
     })
 }
 
-fn cliproxy_cooling_down(tx: &Tx, account_id: &str) -> Result<bool, Rejection> {
-    let Some(state_dir) = scheduler::tx_state_dir(tx) else {
-        return Ok(false);
-    };
-    let source = accounts::get(tx.sql, account_id).map_err(scheduler::pool_error)?;
-    let Some(source) = source.filter(|row| row.enabled && accounts::is_managed_source(row)) else {
-        return Ok(false);
-    };
-    Ok(accounts::is_source_in_cliproxy_cooldown(
-        state_dir,
-        &source,
-        tx.now.timestamp(),
-    ))
-}
-
 /// Whether dispatch refuses the account's enabled source over its home folder.
-fn home_failed(tx: &Tx, account_id: &str) -> Result<bool, Rejection> {
-    let Some(state_dir) = scheduler::tx_state_dir(tx) else {
-        return Ok(false);
+fn home_failed(tx: &Tx, source: Option<&accounts::AccountSource>) -> bool {
+    let (Some(state_dir), Some(source)) = (
+        scheduler::tx_state_dir(tx),
+        source.filter(|row| row.enabled),
+    ) else {
+        return false;
     };
-    let source = accounts::get(tx.sql, account_id).map_err(scheduler::pool_error)?;
-    let Some(source) = source.filter(|row| row.enabled && accounts::is_managed_source(row)) else {
-        return Ok(false);
-    };
-    Ok(matches!(
-        accounts::verify_fresh_launch(tx.sql, state_dir, &source),
+    matches!(
+        accounts::verify_fresh_launch(tx.sql, state_dir, source),
         Err(AccountError::HomeContainment { .. } | AccountError::LiveHome { .. })
-    ))
+    )
 }
 
 /// A scarce model is never picked for the Owner, however its key is prefixed and whatever was approved before.

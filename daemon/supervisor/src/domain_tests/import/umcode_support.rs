@@ -99,6 +99,15 @@ fn put_route(tx: &mut Tx) {
         ..Default::default()
     };
     tx.internal().accounts.insert("claude-acct".into(), account);
+    crate::routing::accounts::register_source(
+        tx,
+        "claude",
+        "claude-acct",
+        "Claude account",
+        0,
+        crate::routing::accounts::SourceBinding::OwnHome,
+    )
+    .expect("source");
 }
 
 impl Rig {

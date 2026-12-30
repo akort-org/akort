@@ -117,7 +117,7 @@ struct Line {
 }
 
 impl Line {
-    async fn open(host: &Host, flags: &Flags) -> Self {
+    async fn open(host: &Host) -> Self {
         let daemon = host.daemon.clone();
         let agent = format!("courier-{}", uuid::Uuid::now_v7());
         let id = agent.clone();
@@ -147,7 +147,7 @@ impl Line {
         seeded.await.expect("host").expect("courier");
         let ledger = Arc::new(TurnLedger::manual(daemon.clone()));
         let adapter = Arc::new(Between {
-            inner: host.adapter_with(flags, ledger.clone()),
+            inner: host.adapter_with(ledger.clone()),
             step: Mutex::default(),
         });
         let table = RuntimeTable::empty().with(adapter.clone());
@@ -237,8 +237,8 @@ impl Line {
 
 impl Host {
     /// One admitted turn over a new session.
-    pub(super) async fn deliver(&self, flags: &Flags) {
-        let line = Line::open(self, flags).await;
+    pub(super) async fn deliver(&self) {
+        let line = Line::open(self).await;
         line.send(1).await.expect("a delivered turn");
     }
 }
@@ -269,7 +269,7 @@ async fn a_turn_admitted_to_the_old_address_is_gated_again_before_the_new_one() 
     let calls = Arc::default();
     let (first, second) = (serve("first", &calls).await, serve("second", &calls).await);
     host.add(&first, None).await;
-    let line = Line::open(&host, &Flags::new()).await;
+    let line = Line::open(&host).await;
     moved_after_admission(&host, &line, Some(second)).await;
     assert!(calls.lock().is_empty(), "neither address was called");
     line.send(1).await.expect("the retry passes the gate");
@@ -286,7 +286,7 @@ async fn an_approval_for_the_old_address_never_reaches_the_new_one() {
     host.route_implementers(true).await;
     let (_, card) = host.spawned().await;
     host.grant(card.expect("card").1, ApprovalScope::Role).await;
-    let line = Line::open(&host, &Flags::new()).await;
+    let line = Line::open(&host).await;
     moved_after_admission(&host, &line, Some(second)).await;
     let retried = line.send(1).await;
     assert!(retried.is_err(), "the gate asks the owner again");
@@ -299,7 +299,7 @@ async fn an_endpoint_disabled_after_admission_is_not_called() {
     let host = Arc::new(Host::new("route-race-disabled"));
     let calls = Arc::default();
     host.add(&serve("own", &calls).await, None).await;
-    let line = Line::open(&host, &Flags::new()).await;
+    let line = Line::open(&host).await;
     moved_after_admission(&host, &line, None).await;
     assert!(line.send(1).await.is_err());
     assert!(calls.lock().is_empty());

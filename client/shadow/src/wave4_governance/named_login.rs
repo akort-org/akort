@@ -3,7 +3,8 @@
 use akort_accounts::account_name::{NamedAccount, account_home_path, named_account};
 
 use super::{
-    ACCOUNTS_ROOT, Binding, SOURCE_REF_KIND, account_login, alias_conflict, stored_source,
+    ACCOUNTS_ROOT, Binding, SOURCE_REF_KIND, account_login, account_sync, alias_conflict,
+    stored_source,
 };
 use crate::world::World;
 use crate::{Ctx, Rejection, issue, providers, receipt_key, v1};
@@ -59,7 +60,7 @@ pub(super) fn ensure_not_signing_in(w: &World, id: &str) -> Result<(), Rejection
     }
 }
 
-/// The daemon's checks of a new source: its id is free, no enabled account has its login, and its name is not signing in.
+/// The daemon's checks of a new source: its id has no source and names no account of another harness, no enabled account has its login, and its name is not signing in.
 pub(super) fn admit_added_source(
     w: &World,
     source: &v1::AccountSource,
@@ -68,6 +69,7 @@ pub(super) fn admit_added_source(
     if w.governance.sources.contains_key(id) {
         return Err(issue(v1::IssueCode::RevisionConflict));
     }
+    account_sync::ensure_harness_fits(w, &source.harness_key, id)?;
     if source.enabled
         && let Some(active) = w.governance.active_alias(source, id)
     {
@@ -76,9 +78,10 @@ pub(super) fn admit_added_source(
     ensure_not_signing_in(w, id)
 }
 
+/// The daemon's check of a new account's id: no source and no account holds it, in any case.
 fn ensure_id_free(w: &World, id: &str) -> Result<(), Rejection> {
-    let mut taken = w.governance.sources.keys().chain(w.accounts.keys());
-    if taken.any(|other| other.eq_ignore_ascii_case(id)) {
+    let same = |other: &String| other.eq_ignore_ascii_case(id);
+    if w.governance.sources.keys().any(same) || w.accounts.keys().any(same) {
         let mut rejection = issue(v1::IssueCode::RevisionConflict);
         rejection.winner = Some(v1::Ref {
             kind: SOURCE_REF_KIND.into(),
@@ -110,7 +113,7 @@ pub(super) fn add_named_account(
     let source = v1::AccountSource {
         kind: Some(v1::AccountSourceKind::Local as i32),
         harness_key: provider.to_owned(),
-        label: named.label.clone(),
+        label: named.label,
         priority,
         enabled: true,
         upstream_identity: named.upstream_identity,
@@ -120,10 +123,6 @@ pub(super) fn add_named_account(
     let binding = Binding::checked(&source, &id)?;
     let row = stored_source(&source, &binding, &id, 1);
     let added = row.r#ref.clone().unwrap_or_default();
-    w.governance.sources.insert(id.clone(), row);
-    let pool = w.pools.values().find(|pool| pool.harness_key == provider);
-    let pool_key = pool.map_or_else(|| format!("pool-{provider}"), |pool| pool.pool_key.clone());
-    w.insert_account(provider, &pool_key, &id, &named.label);
-    w.activate_account(&id)?;
+    account_sync::store_source(w, row);
     Ok(added)
 }

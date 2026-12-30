@@ -1065,7 +1065,6 @@ service! {
     commands {
         register_harness(RegisterHarnessRequest);
         discover_models(DiscoverModelsRequest);
-        connect_account(ConnectAccountRequest);
         set_fallback_policy(SetFallbackPolicyRequest);
         failback(FailbackRequest);
         update_role(UpdateRoleRequest);

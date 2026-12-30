@@ -768,7 +768,6 @@ forward_projects_client! {
     list_mcp_servers(ListMcpServersRequest) -> ListMcpServersResponse;
     register_harness(RegisterHarnessRequest) -> Receipt;
     discover_models(DiscoverModelsRequest) -> Receipt;
-    connect_account(ConnectAccountRequest) -> Receipt;
     set_fallback_policy(SetFallbackPolicyRequest) -> Receipt;
     failback(FailbackRequest) -> Receipt;
     update_role(UpdateRoleRequest) -> Receipt;

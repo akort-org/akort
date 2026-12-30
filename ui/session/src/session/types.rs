@@ -203,20 +203,9 @@ pub enum ToastKind {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ToastUndoAction {
-    CancelStagedHandoff {
-        agent_id: String,
-    },
-    RepinGrid {
-        agent_id: String,
-    },
-    ReconnectAccount {
-        harness_key: String,
-        account_id: String,
-        pool_key: Option<String>,
-    },
-    OpenThread {
-        mission_id: String,
-    },
+    CancelStagedHandoff { agent_id: String },
+    RepinGrid { agent_id: String },
+    OpenThread { mission_id: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

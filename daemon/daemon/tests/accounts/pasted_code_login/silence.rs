@@ -11,7 +11,7 @@ use parking_lot::Mutex;
 use super::host::{CODE, Host, LIMIT, SIGNS_IN, files_outside_accounts};
 
 #[derive(Clone, Default)]
-struct Log(Arc<Mutex<Vec<u8>>>);
+pub(crate) struct Log(pub(crate) Arc<Mutex<Vec<u8>>>);
 
 impl io::Write for Log {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
@@ -25,7 +25,7 @@ impl io::Write for Log {
 }
 
 /// Everything this process logs from now on, on every thread.
-fn log() -> Log {
+pub(crate) fn log() -> Log {
     static LOG: OnceLock<Log> = OnceLock::new();
     let start = || {
         let log = Log::default();

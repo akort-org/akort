@@ -70,25 +70,6 @@ impl AccountCopyState {
 }
 
 impl DesktopSession {
-    pub fn reconnect_account(
-        &mut self,
-        harness_key: &str,
-        account_id: &str,
-        pool_key: Option<String>,
-        cx: &mut Context<Self>,
-    ) {
-        let rpc = self
-            .store
-            .connect_account(harness_key, account_id, pool_key.as_deref());
-        self.run_receipt_with_toast(
-            "reconnect account",
-            rpc,
-            Some("Account reconnect recorded locally"),
-            cx,
-            |_, _, _| {},
-        );
-    }
-
     pub fn set_account_status(
         &mut self,
         harness_id: &str,
@@ -100,7 +81,7 @@ impl DesktopSession {
         let rpc = self
             .store
             .set_account_status(harness_id, account_id, status, drain_policy);
-        self.run_receipt("account status", rpc, cx, |_, _, _| {});
+        self.run_receipt_with_toast("account status", rpc, None, cx, |_, _, _| {});
     }
 
     pub fn set_fallback_policy(

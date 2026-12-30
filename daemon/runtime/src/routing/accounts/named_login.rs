@@ -11,7 +11,8 @@ use akort_accounts::account_name::{NamedAccount, named_account};
 use rusqlite::{Connection, params};
 use tokio::sync::OwnedMutexGuard;
 
-use super::identity::{self, LoginIdentity};
+use super::endpoint::ensure_flag_fits;
+use super::identity::{self, LoginIdentity, UnreadLogin};
 use super::login_process::offers_login;
 use super::login_receipt::{LoginEnd, LoginReceipt, refused};
 use super::{
@@ -22,6 +23,7 @@ use super::{
 use crate::bound::login_code;
 use crate::daemon::{Actor, AkortDaemon, Command, admitted_while_draining};
 use crate::error::{Rejection, conflict_with, gate_blocked, invalid, issue};
+use crate::mission::blockers::AccountReach;
 use crate::routing::cliproxy::cache_dir_key;
 use crate::storage::{Tx, lookup_receipt};
 use crate::v1;
@@ -341,7 +343,9 @@ impl NamedHome {
         account: &mut NewAccount,
     ) -> Result<Option<String>, AccountError> {
         let uid = self.pool.owner_uid();
-        let (login, active) = same_login(daemon, &self.provider, &self.home, uid, None).await?;
+        let unread = UnreadLogin::ByStoredKey;
+        let (login, active) =
+            same_login(daemon, &self.provider, &self.home, uid, None, unread).await?;
         LoginIdentity::apply(login.as_deref(), account);
         Ok(active)
     }
@@ -369,6 +373,7 @@ pub(super) async fn same_login(
     home: &Path,
     owner_uid: u32,
     except: Option<&str>,
+    unread: UnreadLogin,
 ) -> Result<(Option<Arc<LoginIdentity>>, Option<String>), AccountError> {
     let failed = |error: tokio::task::JoinError| AccountError::Invalid {
         field: "home_path",
@@ -376,7 +381,7 @@ pub(super) async fn same_login(
     };
     let (of, home) = (provider.to_owned(), home.to_path_buf());
     let providers = Arc::clone(daemon.account_providers());
-    let read = move || identity::identify_home(&*providers, &of, &home, owner_uid);
+    let read = move || identity::identify_home(&*providers, &of, &home, owner_uid, unread);
     let login = tokio::task::spawn_blocking(read).await.map_err(failed)??;
     let Some(login) = login.map(Arc::new) else {
         return Ok((None, None));
@@ -386,17 +391,19 @@ pub(super) async fn same_login(
     accounts.retain(|account| !except.is_some_and(|id| account.is(id)));
     let (of, held) = (provider.to_owned(), Arc::clone(&login));
     let providers = Arc::clone(daemon.account_providers());
-    let find = move || identity::find_same_login(&*providers, &of, &held, accounts, owner_uid);
-    let active = tokio::task::spawn_blocking(find).await.map_err(failed)?;
+    let find =
+        move || identity::find_same_login(&*providers, &of, &held, accounts, owner_uid, unread);
+    let active = tokio::task::spawn_blocking(find).await.map_err(failed)??;
     Ok((Some(login), active))
 }
 
 /// Keeps every other sign-in, add and enable of this provider out until the caller has committed, and refuses `account` when
-/// another enabled account holds the login in its home. A home without a readable login refuses nothing.
+/// another enabled account holds the login in its home. What a home without a readable login does is up to `unread`.
 pub(crate) async fn admit_enabling(
     daemon: &AkortDaemon,
     owner_uid: u32,
     account: &NewAccount,
+    unread: UnreadLogin,
 ) -> Result<OwnedMutexGuard<()>, AccountError> {
     let guard = identity::lock_provider(&account.provider).await;
     let Binding::Local { home_path } = &account.binding else {
@@ -407,7 +414,8 @@ pub(crate) async fn admit_enabling(
         return Ok(guard);
     }
     let own = Some(account.account_id.as_str());
-    match same_login(daemon, &account.provider, home_path, owner_uid, own).await? {
+    let provider = &account.provider;
+    match same_login(daemon, provider, home_path, owner_uid, own, unread).await? {
         (_, Some(active)) => Err(identity::already_active(account, active)),
         (_, None) => Ok(guard),
     }
@@ -439,6 +447,8 @@ fn add_in_tx(
         return Err(rejection(identity::already_active(&account, active)));
     }
     ensure_id_free(tx, &account.account_id)?;
+    ensure_flag_fits(tx, &account.account_id, &account.provider).map_err(rejection)?;
+    let before = AccountReach::read(tx, &account.account_id)?;
     let (sql, now_ms) = (tx.sql, tx.now.timestamp_millis());
     let row = atomic(sql, || -> Result<AccountSource, AccountError> {
         account.priority = sql.query_row(
@@ -453,5 +463,6 @@ fn add_in_tx(
     .map_err(rejection)?;
     receipt.complete_in_tx(tx, &row)?;
     sync_routable_account_in_tx(tx, &row);
+    before.retry_if_opened(tx, &row.account_id)?;
     Ok(())
 }

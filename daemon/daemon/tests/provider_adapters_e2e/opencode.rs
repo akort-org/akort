@@ -2260,6 +2260,7 @@ mod mcp {
     };
     use akort_daemon::mcp::auth::next_pin_generation;
     use akort_daemon::mcp::{ExternalMcpPool, McpGateway, McpTokenAuthority, MintTokenSpec};
+    use akort_daemon::routing::accounts::{SourceBinding, register_source};
     use akort_daemon::{AkortDaemon, DaemonConfig, v1};
 
     use super::*;
@@ -2375,6 +2376,15 @@ mod mcp {
                     .with_atlas_seed(),
             )
             .expect("open daemon");
+            daemon
+                .host(|tx| {
+                    register_source(tx, "opencode", "acct", "acct", 100, SourceBinding::OwnHome)
+                        .expect("source");
+                    Ok(())
+                })
+                .await
+                .expect("host")
+                .expect("register acct");
             let gateway = McpGateway::new(
                 daemon.clone(),
                 McpTokenAuthority::new().expect("authority"),

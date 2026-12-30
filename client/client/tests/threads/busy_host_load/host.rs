@@ -394,7 +394,7 @@ impl AkortClient for Host {
             waive_design_gate(WaiveDesignGateRequest) link_pr(LinkPrRequest) unlink_pr(UnlinkPrRequest) watch_pr(WatchPrRequest)
             generate_guide(GenerateGuideRequest) reply(ReplyRequest) resolve_thread(ResolveThreadRequest) approve_pr(ApprovePrRequest)
             withdraw_merge(WithdrawMergeRequest) register_harness(RegisterHarnessRequest) discover_models(DiscoverModelsRequest)
-            connect_account(ConnectAccountRequest) set_fallback_policy(SetFallbackPolicyRequest) failback(FailbackRequest)
+            set_fallback_policy(SetFallbackPolicyRequest) failback(FailbackRequest)
             update_role(UpdateRoleRequest) set_mcp_server(SetMcpServerRequest) set_account_status(SetAccountStatusRequest)
             set_agent_route(SetAgentRouteRequest) set_model_approval_policy(SetModelApprovalPolicyRequest) approve_model(ApproveModelRequest)
             deny_model(DenyModelRequest) add_account_source(AddAccountSourceRequest) update_account_source(UpdateAccountSourceRequest)

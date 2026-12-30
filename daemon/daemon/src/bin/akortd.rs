@@ -47,7 +47,8 @@ const USAGE: &str = "usage: akortd --state-dir <dir> [--listen 127.0.0.1:50051] 
 [--coord-url https://<relay>] [--coord-operator-pub <b64url>] [--coord-generic-wake] [--coord-ca <pem>] \
 [--mesh-lanes [--mesh-work-root <dir>]] [--update-check-interval-secs <secs>] [--update-preflight [--preflight-update-id <id>]] \
 [--tray [--desktop-bin <path>] [--desktop-managed]] [--allow-insecure-plaintext-remote]\n\
-The local API is always served over owner-only IPC (<state-dir>/akortd.sock, or \\\\.\\pipe\\akortd-<SID> on Windows); --listen adds TCP.";
+The local API is always served over owner-only IPC (<state-dir>/akortd.sock, or \\\\.\\pipe\\akortd-<SID> on Windows); --listen adds TCP.\n\
+--route-endpoint overrides the address of an account that already exists; it creates none.";
 
 #[cfg(not(feature = "dev-insecure-plaintext"))]
 const USAGE: &str = "usage: akortd --state-dir <dir> [--listen 127.0.0.1:50051] [--listen-tls 0.0.0.0:50443] [--seed-atlas] \
@@ -60,7 +61,8 @@ const USAGE: &str = "usage: akortd --state-dir <dir> [--listen 127.0.0.1:50051] 
 [--coord-url https://<relay>] [--coord-operator-pub <b64url>] [--coord-generic-wake] [--coord-ca <pem>] \
 [--mesh-lanes [--mesh-work-root <dir>]] [--update-check-interval-secs <secs>] [--update-preflight [--preflight-update-id <id>]] \
 [--tray [--desktop-bin <path>] [--desktop-managed]]\n\
-The local API is always served over owner-only IPC (<state-dir>/akortd.sock, or \\\\.\\pipe\\akortd-<SID> on Windows); --listen adds TCP.";
+The local API is always served over owner-only IPC (<state-dir>/akortd.sock, or \\\\.\\pipe\\akortd-<SID> on Windows); --listen adds TCP.\n\
+--route-endpoint overrides the address of an account that already exists; it creates none.";
 
 /// Path-list (`:`-separated on unix) of `<id>=<dir>` entries, merged with `--workspace`.
 const WORKSPACES_ENV: &str = "AKORT_WORKSPACES";
@@ -1037,8 +1039,10 @@ fn route_endpoint_entry(raw: &str) -> Result<(String, AccountEndpoint), String> 
     let bad = |why: &str| format!("--route-endpoint: {why} (value not shown)");
     let (account, rest) = raw
         .split_once('=')
-        .filter(|(account, _)| !account.trim().is_empty())
         .ok_or_else(|| bad("expected <account_key>=<https-url>[;secret=env:NAME|file:/abs]"))?;
+    // The check every added account passes, so a flag can name any of them.
+    akort_daemon_routing::routing::accounts::single_component("account_id", account)
+        .map_err(|_| bad("the account key must be an account id, without / or \\"))?;
     let (url, secret) = match rest.split_once(';') {
         Some((url, secret)) => (url, Some(secret)),
         None => (rest, None),
@@ -1061,6 +1065,20 @@ fn route_endpoint_entry(raw: &str) -> Result<(String, AccountEndpoint), String> 
             secret,
         },
     ))
+}
+
+fn add_route_endpoint(
+    routes: &mut BTreeMap<String, AccountEndpoint>,
+    raw: &str,
+) -> Result<(), String> {
+    let (account, endpoint) = route_endpoint_entry(raw)?;
+    match routes.insert(account.clone(), endpoint) {
+        Some(_) => {
+            let shown = akort_daemon_routing::routing::accounts::endpoint::shown_flag_id(&account);
+            Err(format!("--route-endpoint: {shown} is given twice"))
+        }
+        None => Ok(()),
+    }
 }
 
 /// Resolves a relative `--state-dir` once against the cwd, lexically, so symlinks and Win32-trimmed names stay visible to the verifier.
@@ -1357,10 +1375,13 @@ fn parse(
                 adapter_bins.push(workspace_entry(&value("--adapter-bin")?, "--adapter-bin")?)
             }
             "--route-endpoint" => {
-                let (account, endpoint) = route_endpoint_entry(&value("--route-endpoint")?)?;
-                if route_endpoints.insert(account.clone(), endpoint).is_some() {
-                    return Err(format!("--route-endpoint: {account:?} is given twice"));
-                }
+                add_route_endpoint(&mut route_endpoints, &value("--route-endpoint")?)?;
+            }
+            other if other.starts_with("--route-endpoint") => {
+                let raw = other.strip_prefix("--route-endpoint=").ok_or(
+                    "--route-endpoint: expected a space or = after the flag (value not shown)",
+                )?;
+                add_route_endpoint(&mut route_endpoints, raw)?;
             }
             "--forge-token" => {
                 let (forge, secret) = forge_token_entry(&value("--forge-token")?)?;
@@ -2270,7 +2291,6 @@ async fn run(
     );
     let endpoints = Arc::new(akort_daemon::routing::endpoints::RouteEndpoints::new(
         daemon.clone(),
-        args.route_endpoints.clone(),
         turn_ledger.clone(),
     ));
     let adapters = providers.runtimes(&RuntimeWiring {
@@ -2323,6 +2343,17 @@ async fn run(
         let recovered_moves = akort_daemon::routing::accounts::recover_moves_async(&daemon)
             .await
             .map_err(|error| format!("account move recovery failed: {error}"))?;
+        // After move recovery, which may turn an account off, and before anything can ask for an endpoint.
+        let reconciled = akort_daemon::routing::endpoints::reconcile_route_endpoints(
+            &daemon,
+            &args.route_endpoints,
+        )
+        .await
+        .map_err(|error| format!("route endpoints not reconciled: {error}"))?;
+        tracing::info!(
+            reconciled,
+            "route endpoints match the flags and the local endpoint rows"
+        );
         let design_mcp = akort_daemon::mcp::presets::register_builtin_akort_design_mcp(
             &daemon,
             mcp_gateway.pool(),
@@ -2347,16 +2378,6 @@ async fn run(
         akort_daemon::maintenance::boot_pass(&daemon, &verify_config)
             .await
             .map_err(|error| format!("maintenance boot pass failed: {error}"))?;
-        let reconciled = akort_daemon::routing::endpoints::reconcile_route_endpoints(
-            &daemon,
-            &args.route_endpoints,
-        )
-        .await
-        .map_err(|error| format!("route endpoints not reconciled: {error}"))?;
-        tracing::info!(
-            reconciled,
-            "route endpoints match the flags and the local endpoint rows"
-        );
         if !args.forge_tokens.is_empty() {
             akort_daemon::pr_sync::provision_forge_tokens(&daemon, &args.forge_tokens)
                 .await
@@ -3646,30 +3667,112 @@ mod tests {
         }
     }
 
+    /// Adds a Local /v1 account whose own row has no endpoint, so only a flag routes it.
+    fn register_keyed(
+        tx: &mut akort_daemon::storage::Tx,
+        account: &str,
+    ) -> Result<(), akort_daemon::error::Rejection> {
+        use akort_daemon_routing::routing::accounts::{
+            SourceBinding, register_source, rejection, sync_routable_account_in_tx,
+        };
+        let own = SourceBinding::KeyedEndpoint("https://own.example/v1");
+        let row = register_source(tx, "local_v1", account, "", 0, own).map_err(rejection)?;
+        sync_routable_account_in_tx(tx, &row);
+        Ok(())
+    }
+
+    /// The unresolvable forge token stops the boot after the steps under test; the state is then read from a reopened daemon.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_account_that_boot_recovery_turns_off_gets_no_flag_endpoint() {
+        let dir = PathBuf::from("/tmp").join(format!(
+            "akortd-recovery-{}",
+            &uuid::Uuid::now_v7().simple().to_string()[20..]
+        ));
+        let daemon = AkortDaemon::open(DaemonConfig::new(&dir)).unwrap();
+        daemon
+            .host(|tx| {
+                register_keyed(tx, "from")?;
+                register_keyed(tx, "to")?;
+                // Both ends on is no finished switch, so recovery rolls back and turns the target off.
+                tx.sql
+                    .execute(
+                        "INSERT INTO rotation_attempts (attempt_id, agent_id, provider,
+                           from_account_id, to_account_id, reason, outcome, started_at_ms)
+                         VALUES ('move', ?1, 'local_v1', 'from', 'to', ?2, 'pending', 1)",
+                        [
+                            akort_daemon::routing::accounts::MOVE_AGENT_ID,
+                            akort_daemon::routing::accounts::MOVE_REASON,
+                        ],
+                    )
+                    .expect("a pending move");
+                Ok(())
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        daemon.shutdown();
+        drop(daemon);
+
+        let state_dir = dir.to_string_lossy().into_owned();
+        let missing_token = format!("github=file:{state_dir}/no-token");
+        let parsed = parse(
+            args(&[
+                "--state-dir",
+                &state_dir,
+                "--route-endpoint",
+                "from=https://from.example",
+                "--route-endpoint",
+                "to=https://to.example",
+                "--forge-token",
+                &missing_token,
+            ]),
+            no_env,
+        )
+        .expect("parse");
+        let providers = providers_of(&parsed);
+        let failed = run(parsed, providers, test_install_path(), None).await;
+        assert!(
+            matches!(&failed, Err(StartupError::Failed(message)) if message.contains("forge token")),
+            "{failed:?}"
+        );
+
+        let reopened = AkortDaemon::open(DaemonConfig::new(&dir)).expect("state released");
+        let enabled = reopened
+            .query_ledger(|sql| Ok(akort_daemon::routing::accounts::get(sql, "to")))
+            .await
+            .unwrap()
+            .unwrap()
+            .expect("the row stays")
+            .enabled;
+        assert!(!enabled, "recovery turned the target off");
+        reopened.read(|state| {
+            let internal = &state.internal;
+            assert!(internal.route_endpoints.contains_key("to"), "reconciled");
+            assert_eq!(internal.accounts["to"].endpoint, None);
+            assert_eq!(
+                internal.accounts["from"].endpoint,
+                Some(endpoint("https://from.example"))
+            );
+        });
+        reopened.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test]
     async fn a_restart_without_a_route_flag_never_proves_a_hold_against_the_retired_endpoint() {
         let dir = std::env::temp_dir().join(format!("akortd-reconcile-{}", std::process::id()));
         let daemon = AkortDaemon::open(DaemonConfig::new(&dir)).unwrap();
         daemon
             .host(|tx| {
-                for (account, url) in [
-                    ("acct-a", "https://a-old.example"),
-                    ("acct-b", "https://b-old.example"),
-                ] {
-                    tx.internal()
-                        .accounts
-                        .entry(account.to_owned())
-                        .or_default()
-                        .endpoint = Some(endpoint(url));
+                for account in ["acct-a", "acct-b", "acct-c"] {
+                    register_keyed(tx, account)?;
+                }
+                for account in ["acct-a", "acct-b"] {
                     tx.internal()
                         .agents
                         .insert(format!("agent-{account}"), held_agent(account));
                 }
-                tx.internal()
-                    .accounts
-                    .entry("acct-c".to_owned())
-                    .or_default()
-                    .endpoint = Some(endpoint("https://c-old.example"));
                 Ok(())
             })
             .await
@@ -3683,6 +3786,13 @@ mod tests {
                     .collect::<BTreeMap<_, _>>()
             })
         };
+        let old = ["a", "b", "c"].map(|name| {
+            let url = format!("https://{name}-old.example");
+            (format!("acct-{name}"), endpoint(&url))
+        });
+        akort_daemon::routing::endpoints::reconcile_route_endpoints(&daemon, &old.into())
+            .await
+            .unwrap();
         assert_eq!(
             probed(&daemon)["acct-a"].as_deref(),
             Some("https://a-old.example")
@@ -3779,6 +3889,71 @@ mod tests {
             );
         }
         assert!(route_endpoint_entry("acct=http://[::1]:8080").is_ok());
+    }
+
+    #[test]
+    fn a_route_flag_never_echoes_a_pasted_url_in_either_form() {
+        // These pass for account ids, so only a second one is refused.
+        let accepted = [
+            "owner:hunter2@gpu.example?x=https://other.example/v1",
+            "hunter2@gpu.example?x=https://other.example/v1",
+        ];
+        let pasted = [
+            "https://owner:hunter2@gpu.example/v1?x=https://other.example/v1",
+            "acct=https://owner:hunter2@gpu.example/v1",
+            "acct=https://gpu.example/v1;secret=hunter2",
+            "=https://owner:hunter2@gpu.example/v1",
+            "https://owner:hunter2@gpu.example/v1",
+        ];
+        let refused = |raw: &[&str]| {
+            let flags = [&["--state-dir", S_DIR][..], raw].concat();
+            let error = parse(args(&flags), no_env).err().expect("refused");
+            assert!(error.starts_with("--route-endpoint"), "{error}");
+            for leaked in ["example", "owner", "hunter2"] {
+                assert!(!error.contains(leaked), "{error}");
+            }
+        };
+        for raw in pasted {
+            refused(&["--route-endpoint", raw]);
+            refused(&[&format!("--route-endpoint={raw}")]);
+            refused(&[&format!("--route-endpoints={raw}")]);
+            refused(&[&format!("--route-endpoint:{raw}")]);
+        }
+        for raw in accepted {
+            let joined = format!("--route-endpoint={raw}");
+            for flag in [&["--route-endpoint", raw][..], &[joined.as_str()][..]] {
+                let once = [&["--state-dir", S_DIR][..], flag].concat();
+                assert!(parse(args(&once), no_env).is_ok());
+                refused(&[flag, flag].concat());
+            }
+        }
+    }
+
+    #[test]
+    fn a_route_flag_takes_every_id_an_added_account_can_have() {
+        for id in ["GPU-West", "gpu.example", "GPU West"] {
+            let flag = format!("--route-endpoint={id}=https://x");
+            let parsed = parse(args(&["--state-dir", S_DIR, &flag]), no_env).unwrap();
+            assert!(parsed.route_endpoints.contains_key(id), "{id}");
+        }
+        let twice = ["--state-dir", S_DIR, "--route-endpoint=GPU-West=https://x"];
+        let twice = [&twice[..], &twice[2..]].concat();
+        let error = parse(args(&twice), no_env).err().expect("refused");
+        assert!(error.contains("GPU-West is given twice"), "{error}");
+    }
+
+    #[test]
+    fn a_route_flag_with_an_equals_sign_parses_like_the_spaced_one() {
+        let joined = "--route-endpoint=acct=https://gpu.example/v1;secret=env:GPU_KEY";
+        let parsed = parse(args(&["--state-dir", S_DIR, joined]), no_env).unwrap();
+        let expected = AccountEndpoint {
+            url: "https://gpu.example/v1".into(),
+            secret: Some(SecretRef::Env("GPU_KEY".into())),
+        };
+        assert_eq!(parsed.route_endpoints["acct"], expected);
+        let twice = ["--route-endpoint", "acct=https://x", joined];
+        let twice = [&["--state-dir", S_DIR][..], &twice[..]].concat();
+        assert!(parse(args(&twice), no_env).is_err());
     }
 
     #[cfg(unix)]

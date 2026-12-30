@@ -170,11 +170,7 @@ fn render_source(
 ) -> gpui::Stateful<Div> {
     let source_id = source.source_id.clone();
     let stored = session.snapshot.account_sources.get(&source_id);
-    let address = source
-        .endpoint_or_home
-        .as_deref()
-        .filter(|_| !stored.is_some_and(account_rows::is_stand_in))
-        .map(shorten_home_path);
+    let address = source.endpoint_or_home.as_deref().map(shorten_home_path);
     let technical = format!(
         "Refreshed by {}, {}",
         source.refresh_owner_label,

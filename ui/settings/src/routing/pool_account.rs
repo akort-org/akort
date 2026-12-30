@@ -63,7 +63,6 @@ fn render_menu_button(
 }
 
 pub(super) fn render_account(
-    session: &DesktopSession,
     data: &PoolAccount<'_>,
     narrow: bool,
     now: i64,
@@ -146,7 +145,7 @@ pub(super) fn render_account(
     let body = if confirming {
         render_force_confirm(data, account, bump, cx)
     } else {
-        render_actions(session, data, account, bump, cx)
+        render_actions(data, account, bump, cx)
     };
     block.bg(theme::RAISED).child(body)
 }
@@ -179,7 +178,6 @@ fn danger(id: SharedString, label: &'static str) -> gpui::Stateful<Div> {
 }
 
 fn render_actions(
-    session: &DesktopSession,
     data: &PoolAccount<'_>,
     account: &v1::Account,
     bump: f32,
@@ -226,16 +224,10 @@ fn render_actions(
         ));
     }
     let connection = if disconnected {
-        let harness = account.harness_key.clone();
-        let pool = account_pool_key(&session.snapshot, &harness);
-        let account_id = id.to_owned();
-        named(format!("reconnect-{id}"), |id| {
+        let button = named(format!("reconnect-{id}"), |id| {
             components::secondary_button(id, "Reconnect")
-        })
-        .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
-            ui_state().lock().expanded_account_actions = None;
-            s.reconnect_account(&harness, &account_id, pool.clone(), cx);
-        }))
+        });
+        status_button(button, id, account, Status::AccountStatusActive, cx)
     } else {
         let button = named(format!("disconnect-{id}"), |id| danger(id, "Disconnect"));
         status_button(button, id, account, Status::AccountStatusDisconnected, cx)

@@ -503,6 +503,16 @@ mod tests {
             crate::daemon::DaemonConfig::new(dir.0.join("state")).with_clock(ts::clock()),
         )
         .unwrap();
+        daemon
+            .host(|tx| {
+                use crate::routing::accounts::{SourceBinding, register_source};
+                register_source(tx, "claude", "acct", "acct", 0, SourceBinding::OwnHome)
+                    .expect("source");
+                Ok(())
+            })
+            .await
+            .expect("host")
+            .expect("register the launch account");
         let state_dir = daemon.state_dir().to_path_buf();
         let worktree = dir.0.join("worktree");
         std::fs::create_dir_all(&worktree).unwrap();

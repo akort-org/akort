@@ -63,7 +63,7 @@ fn wave4_seam_hydrates_and_dispatches_against_shadow(cx: &mut gpui::TestAppConte
 
     session.read_with(cx, |s, _| {
         assert!(s.is_settled());
-        assert!(s.account_sources().is_empty());
+        assert!(s.account_source_status("src-seam").is_none());
         assert!(s.import_manifests().is_empty());
         assert!(s.thread_read_grants().is_empty());
         assert!(s.plan_adoptions().is_empty());
@@ -123,7 +123,7 @@ fn wave4_seam_hydrates_and_dispatches_against_shadow(cx: &mut gpui::TestAppConte
             .into_iter()
             .filter_map(|src| src.r#ref.as_ref().map(|r| r.id.as_str()))
             .collect();
-        assert_eq!(ids, ["src-seam"]);
+        assert_eq!(ids, ["src-seam", "claude-max", "claude-team"]);
         assert!(s.account_source_status("src-seam").is_some());
         let grants = s.active_thread_read_grants(THREAD_MAP_VIEW);
         assert_eq!(grants.len(), 1);

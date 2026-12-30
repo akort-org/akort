@@ -8,6 +8,8 @@ mod claude;
 mod codex;
 mod local_v1;
 mod opencode;
+#[cfg(target_os = "linux")]
+mod unsupported_binding;
 
 /// What the installed provider's catalog entry says about `low_memory`.
 fn low_memory_support(harness_key: &str) -> akort_daemon::v1::CapabilitySupport {

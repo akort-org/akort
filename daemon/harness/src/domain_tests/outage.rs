@@ -190,6 +190,15 @@ async fn send_while_hibernating_is_delivered_without_a_hold() {
     assert_eq!(rig.delivered(), expected);
 }
 
+/// What happens to the source row of the rig's account.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SourceChange {
+    /// Stands for corruption: a source is never deleted.
+    Delete,
+    TurnOff,
+    TurnOn,
+}
+
 /// Agents mid-turn on one account, closed through the outage close as the turn ledger would.
 pub(crate) struct OutageRig {
     pub daemon: Arc<AkortDaemon>,
@@ -302,6 +311,62 @@ impl OutageRig {
             rig.agents.push(agent);
         }
         rig
+    }
+
+    /// Leaves the rig's account as the only enabled source, so a quota hold has nowhere to fail over to.
+    pub(crate) async fn disable_other_sources(&self) {
+        let account = self.account.clone();
+        self.daemon
+            .host(move |tx| {
+                crate::storage::commit_check::expect_silent_change(tx);
+                let sql = "UPDATE account_sources SET enabled = 0 WHERE account_id != ?1";
+                tx.sql.execute(sql, [&account]).expect("disable sources");
+                Ok(())
+            })
+            .await
+            .expect("host")
+            .expect("isolate the account");
+    }
+
+    pub(crate) async fn change_source(&self, change: SourceChange) {
+        let account = self.account.clone();
+        self.daemon
+            .host(move |tx| {
+                crate::storage::commit_check::expect_silent_change(tx);
+                let sql = match change {
+                    SourceChange::Delete => {
+                        tx.sql
+                            .execute_batch("DROP TRIGGER account_sources_never_deleted")
+                            .expect("drop the delete guard");
+                        "DELETE FROM account_sources WHERE account_id = ?1"
+                    }
+                    SourceChange::TurnOff => {
+                        "UPDATE account_sources SET enabled = 0 WHERE account_id = ?1"
+                    }
+                    SourceChange::TurnOn => {
+                        "UPDATE account_sources SET enabled = 1 WHERE account_id = ?1"
+                    }
+                };
+                let changed = tx.sql.execute(sql, [&account]).expect("change the source");
+                assert_eq!(changed, 1);
+                Ok(())
+            })
+            .await
+            .expect("host")
+            .expect("change the source");
+    }
+
+    pub(crate) async fn set_endpoint(&self, url: &str) {
+        let (account, url) = (self.account.clone(), url.to_owned());
+        self.daemon
+            .host(move |tx| {
+                tx.internal().accounts.entry(account).or_default().endpoint =
+                    Some(crate::state::AccountEndpoint { url, secret: None });
+                Ok(())
+            })
+            .await
+            .expect("host")
+            .expect("route endpoint");
     }
 
     pub(crate) async fn close(
@@ -472,6 +537,7 @@ async fn stale_probe_epoch_rejected_and_resume_wakes_once() {
 #[tokio::test]
 async fn quota_hold_waits_for_reset_not_probe() {
     let rig = OutageRig::new("outage-quota-reset", 1).await;
+    rig.disable_other_sources().await;
     let agent = rig.agents[0].clone();
     let reset = at(11, 50);
     rig.close(&agent, quota_signal(reset)).await.expect("close");
@@ -570,6 +636,22 @@ async fn green_waits_for_every_network_hold() {
     assert!(rig.meta(&held).hold.is_some());
     assert!(rig.agent(&held).overlay.is_some());
     assert!(rig.meta(&other).hold.is_none());
+}
+
+#[tokio::test]
+async fn an_explicit_green_report_refuses_an_account_without_a_source() {
+    let rig = OutageRig::new("outage-green-sourceless", 1).await;
+    rig.change_source(SourceChange::Delete).await;
+    let before = rig.account_row();
+    let account = rig.account.clone();
+    let refused = rig
+        .daemon
+        .host(move |tx| report_green(tx, &account))
+        .await
+        .expect("host")
+        .expect_err("refused");
+    assert_eq!(refused.code(), Some(IssueCode::NotFound));
+    assert_eq!(rig.account_row(), before);
 }
 
 /// Claims `agent`'s Send at `claim_generation` and turns its attempt back into the reservation a delivery holds.

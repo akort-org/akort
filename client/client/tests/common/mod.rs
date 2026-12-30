@@ -517,7 +517,7 @@ impl AkortClient for HookedClient {
         list_capabilities(ListCapabilitiesRequest)->ListCapabilitiesResponse; list_policies(ListPoliciesRequest)->ListPoliciesResponse;
         list_fallback_entries(ListFallbackEntriesRequest)->ListFallbackEntriesResponse; list_route_history(ListRouteHistoryRequest)->ListRouteHistoryResponse;
         list_roles(ListRolesRequest)->ListRolesResponse; list_mcp_servers(ListMcpServersRequest)->ListMcpServersResponse; register_harness(RegisterHarnessRequest)->Receipt;
-        discover_models(DiscoverModelsRequest)->Receipt; connect_account(ConnectAccountRequest)->Receipt; set_fallback_policy(SetFallbackPolicyRequest)->Receipt;
+        discover_models(DiscoverModelsRequest)->Receipt; set_fallback_policy(SetFallbackPolicyRequest)->Receipt;
         failback(FailbackRequest)->Receipt; update_role(UpdateRoleRequest)->Receipt; set_mcp_server(SetMcpServerRequest)->Receipt; set_account_status(SetAccountStatusRequest)->Receipt;
         set_agent_route(SetAgentRouteRequest)->Receipt; get_model_approval_policy(GetModelApprovalPolicyRequest)->ModelApprovalPolicy;
         set_model_approval_policy(SetModelApprovalPolicyRequest)->Receipt; approve_model(ApproveModelRequest)->Receipt; deny_model(DenyModelRequest)->Receipt;

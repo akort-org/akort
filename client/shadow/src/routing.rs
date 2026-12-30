@@ -61,17 +61,6 @@ impl MoveCause {
     }
 }
 
-fn account_health_rank(account: &v1::Account) -> u8 {
-    match account
-        .health
-        .and_then(|h| v1::AccountHealth::try_from(h).ok())
-    {
-        Some(v1::AccountHealth::Healthy) => 0,
-        Some(v1::AccountHealth::Unknown) => 1,
-        _ => 2,
-    }
-}
-
 /// The daemon's `outage_threshold_secs`: a stored value no write accepts never fails over.
 pub(crate) fn outage_threshold_secs(policy_id: &str, trigger: &v1::FallbackTrigger) -> Option<u64> {
     let secs = trigger.on_provider_outage_after_secs;
@@ -83,7 +72,12 @@ pub(crate) fn outage_threshold_secs(policy_id: &str, trigger: &v1::FallbackTrigg
 }
 
 impl World {
+    /// Whether the account can take work now and its harness can use its source.
     fn account_eligible(&self, key: &str) -> bool {
+        self.account_admits(key) && self.governance.unsupported_binding(key).is_none()
+    }
+
+    fn account_admits(&self, key: &str) -> bool {
         self.accounts.get(key).is_some_and(|a| {
             let slots_ok = match (a.account.slots_used, a.account.slots_total) {
                 (Some(used), Some(total)) => used < total,
@@ -94,6 +88,7 @@ impl World {
                 && a.outage_since.is_none()
                 && !a.fatal
                 && slots_ok
+                && self.governance.sign_in_order(key).is_some()
         })
     }
 
@@ -120,8 +115,15 @@ impl World {
                 {
                     return Err(issue(v1::IssueCode::InvalidArgument));
                 }
+                let model = &target_route.model_key;
+                if !self.governance.has_source(key) {
+                    return Err(unregistered_account(&acc.account, key, model));
+                }
+                if let Some(kind) = self.governance.unsupported_binding(key) {
+                    return Err(unsupported_account(self, &acc.account, key, kind));
+                }
                 if !self.account_eligible(key) {
-                    return Err(gate(self, "account_unavailable", key));
+                    return Err(refused_account(&acc.account, key, model));
                 }
                 Ok(key.to_owned())
             }
@@ -136,36 +138,26 @@ impl World {
         }
     }
 
-    fn quota_used(&self, key: &str) -> f64 {
-        self.quotas
-            .values()
-            .filter(|q| q.account_key == key)
-            .map(|q| q.used_fraction)
-            .fold(0.0, f64::max)
-    }
-
-    /// The healthiest ACTIVE account in a pool, by lowest quota use, then fewest pins, then key (the daemon's `ranked_accounts` order).
+    /// The pool's first eligible account in sign-in order: by its source's priority, then id.
     pub(crate) fn best_account(&self, pool: &str, exclude: &[&str]) -> Option<String> {
-        let mut candidates: Vec<&String> = self
-            .accounts
+        self.accounts
             .iter()
             .filter(|(key, rec)| rec.pool_key == pool && !exclude.contains(&key.as_str()))
-            .filter(|(key, _)| self.account_eligible(key))
-            .map(|(key, _)| key)
-            .collect();
-        candidates.sort_by(|a, b| {
-            let rank = |key: &str| {
-                self.accounts
-                    .get(key)
-                    .map_or(2, |rec| account_health_rank(&rec.account))
-            };
-            rank(a)
-                .cmp(&rank(b))
-                .then_with(|| self.quota_used(a).total_cmp(&self.quota_used(b)))
-                .then_with(|| self.pin_count(a).cmp(&self.pin_count(b)))
-                .then_with(|| a.cmp(b))
-        });
-        candidates.first().map(|k| (*k).clone())
+            .filter(|(key, _)| self.account_admits(key))
+            .filter(|(key, _)| {
+                let kind = self.governance.unsupported_binding(key);
+                if let Some(kind) = kind {
+                    tracing::warn!(
+                        code = "account_binding_unsupported",
+                        account_id = %key,
+                        kind,
+                        "an account no agent of its harness can use yet is skipped"
+                    );
+                }
+                kind.is_none()
+            })
+            .min_by_key(|(key, _)| self.governance.sign_in_order(key))
+            .map(|(key, _)| key.clone())
     }
 
     /// Resolves the effective policy: mission override, then role, then harness pool.
@@ -407,7 +399,7 @@ impl World {
         self.settle_account(&pin.account_key);
     }
 
-    /// Adds an account and counts it on its harness and pool, making the pool when it is new.
+    /// Adds an account and counts it on its pool, making the pool when it is new.
     pub(crate) fn insert_account(
         &mut self,
         harness_key: &str,
@@ -415,10 +407,6 @@ impl World {
         account_key: &str,
         label: &str,
     ) {
-        if let Some(harness) = self.harnesses.get_mut(harness_key) {
-            harness.account_count += 1;
-            bump(&mut harness.r#ref);
-        }
         let pool_ref = self.r("pool", pool_key, 0);
         let pool = self
             .pools
@@ -589,23 +577,20 @@ impl World {
             FallbackState {
                 policy_id: policy.unwrap_or_default().to_owned(),
                 primary_route: pin.route.clone().unwrap_or_default(),
-                primary_account: pin.account_key.clone(),
                 chain_index: None,
                 failback_pending: false,
             },
         );
     }
 
-    /// Returns a fallen-back agent to its primary route; execution authority never moves.
+    /// Returns a fallen-back agent to its primary route, on the first account in sign-in order as the daemon does; execution authority never moves.
     pub(crate) fn fail_back(&mut self, agent_id: &str) -> Option<v1::Pin> {
         let state = self.fallback.get(agent_id).cloned()?;
-        if !self.account_eligible(&state.primary_account) {
-            return None;
-        }
+        let account = self.best_account(&state.primary_route.pool_key, &[])?;
         let pin = self.repin_with_handoff(
             agent_id,
             state.primary_route.clone(),
-            &state.primary_account,
+            &account,
             v1::RouteEventKind::Failback,
             None,
             "failback",
@@ -762,25 +747,25 @@ impl World {
         true
     }
 
-    /// The primary's green edge: apply each fallen-back agent's failback policy.
-    pub(crate) fn primary_green(&mut self, account: &str) {
-        let agents: Vec<(String, String)> = self
-            .fallback
-            .iter()
-            .filter(|(_, s)| s.primary_account == account)
-            .map(|(id, s)| (id.clone(), s.policy_id.clone()))
-            .collect();
-        for (agent, policy) in agents {
-            let mode = self
-                .policies
-                .get(&policy)
-                .and_then(|p| p.failback)
-                .and_then(|f| v1::FailbackPolicy::try_from(f).ok())
-                .unwrap_or(v1::FailbackPolicy::FailbackNewAgentsImmediately);
-            if mode == v1::FailbackPolicy::FailbackNextTurn
-                && let Some(s) = self.fallback.get_mut(&agent)
+    /// The daemon's `report_green`: an account that takes work again arms the next-turn failback of agents down the chain of every policy whose primary it serves.
+    pub(crate) fn account_green(&mut self, account: &str) {
+        let Some(rec) = self.accounts.get(account) else {
+            return;
+        };
+        if status_of(&rec.account) != Some(Status::AccountStatusActive) {
+            return;
+        }
+        let next_turn = Some(v1::FailbackPolicy::FailbackNextTurn as i32);
+        for state in self.fallback.values_mut() {
+            let policy = self.policies.get(&state.policy_id);
+            let serves_primary = policy.and_then(|p| p.primary.as_ref()).is_some_and(|p| {
+                p.pool_key == rec.pool_key && p.harness_key == rec.account.harness_key
+            });
+            if serves_primary
+                && state.chain_index.is_some()
+                && policy.is_some_and(|p| p.failback == next_turn)
             {
-                s.failback_pending = true;
+                state.failback_pending = true;
             }
         }
     }
@@ -803,6 +788,9 @@ impl World {
                     .ok_or_else(|| issue(v1::IssueCode::NotFound))?;
                 if rec.fatal {
                     return Err(fatal_route(self, &r.id));
+                }
+                if let Some(kind) = self.governance.unsupported_binding(&r.id) {
+                    return Err(unsupported_account(self, &rec.account, &r.id, kind));
                 }
                 if !self.account_eligible(&r.id) {
                     return Err(gate(self, "account_not_admitting", &r.id));
@@ -860,6 +848,55 @@ fn gate(world: &World, kind: &str, id: &str) -> Rejection {
         blocker_count: Some(1),
         ..Default::default()
     })
+}
+
+/// `code` with the owner-facing text where the daemon's `with_reason` puts it.
+fn issue_with_reason(code: v1::IssueCode, reason: String) -> Rejection {
+    let mut rejection = issue(code);
+    rejection.provider.get_or_insert_default().reason_code = reason;
+    rejection
+}
+
+/// The account's label, or its key when it has none.
+fn account_label<'a>(account: &'a v1::Account, key: &'a str) -> &'a str {
+    match account.label.as_str() {
+        "" => key,
+        label => label,
+    }
+}
+
+/// The daemon's refusal of a named account whose harness cannot use its source; `kind` is what it is reached through.
+fn unsupported_account(world: &World, account: &v1::Account, key: &str, kind: &str) -> Rejection {
+    let label = account_label(account, key);
+    let harness = match world.harnesses.get(&account.harness_key) {
+        Some(harness) if !harness.label.is_empty() => &harness.label,
+        _ => &account.harness_key,
+    };
+    let reason = format!(
+        "account {label} is reached through {kind}, which {harness} agents cannot use yet. Choose another account for this agent."
+    );
+    issue_with_reason(v1::IssueCode::GateBlocked, reason)
+}
+
+/// The daemon's `account_wait_reason`.
+fn account_wait_reason(account: &v1::Account, key: &str, model: &str, state: &str) -> String {
+    let label = account_label(account, key);
+    format!(
+        "account {label} {state}. When it is available again, choose {model} on {label} for this agent to start it."
+    )
+}
+
+/// The daemon's refusal of a named account that takes no work now.
+fn refused_account(account: &v1::Account, key: &str, model: &str) -> Rejection {
+    let state = "is disabled, busy or rate limited";
+    let reason = account_wait_reason(account, key, model, state);
+    issue_with_reason(v1::IssueCode::GateBlocked, reason)
+}
+
+/// The daemon's refusal of a named account without a source.
+fn unregistered_account(account: &v1::Account, key: &str, model: &str) -> Rejection {
+    let reason = account_wait_reason(account, key, model, "is not available");
+    issue_with_reason(v1::IssueCode::NotFound, reason)
 }
 
 /// The only class that may surface as "not accepted".
@@ -1195,53 +1232,6 @@ impl Shared {
         self.keyed("set_account_status", &req, &key, |w, _| set_status(w, &req))
     }
 
-    pub(crate) fn connect_account(&self, req: v1::ConnectAccountRequest) -> R<v1::Receipt> {
-        self.command("connect_account", &req, req.meta.as_ref(), |w, ctx| {
-            let profile = req
-                .host_profile_ref
-                .clone()
-                .ok_or_else(|| issue(v1::IssueCode::InvalidArgument))?;
-            let harness_key = profile.kind;
-            let account_key = profile.id;
-            if harness_key.is_empty() || account_key.is_empty() {
-                return Err(issue(v1::IssueCode::InvalidArgument));
-            }
-            if !w.harnesses.contains_key(&harness_key) {
-                return Err(issue(v1::IssueCode::NotFound));
-            }
-            let requested_pool = ctx.target.entity_id.clone().filter(|pool| !pool.is_empty());
-            let pool_key = requested_pool
-                .clone()
-                .unwrap_or_else(|| format!("{harness_key}-default"));
-            if let Some(pool) = w.pools.get(&pool_key)
-                && pool.harness_key != harness_key
-            {
-                return Err(issue(v1::IssueCode::InvalidArgument));
-            }
-            if let Some(existing) = w.accounts.get(&account_key) {
-                if existing.account.harness_key != harness_key {
-                    return Err(issue(v1::IssueCode::InvalidArgument));
-                }
-                if let Some(req_pool) = requested_pool.as_deref()
-                    && !existing.pool_key.is_empty()
-                    && existing.pool_key != req_pool
-                {
-                    return Err(issue(v1::IssueCode::InvalidArgument));
-                }
-                let status = status_of(&existing.account);
-                if !matches!(
-                    status,
-                    Some(Status::AccountStatusDisconnected | Status::AccountStatusActive)
-                ) {
-                    return Err(gate(w, "account_not_reconnectable", &account_key));
-                }
-            } else {
-                w.insert_account(&harness_key, &pool_key, &account_key, &account_key);
-            }
-            Ok(Committed::completed(w.activate_account(&account_key)?))
-        })
-    }
-
     pub(crate) fn set_agent_route(&self, req: v1::SetAgentRouteRequest) -> R<v1::Receipt> {
         self.command("set_agent_route", &req, req.meta.as_ref(), |w, ctx| {
             let rec = w
@@ -1342,6 +1332,18 @@ impl Shared {
     }
 }
 
+/// The daemon's reconnect: the owner's decision ends a disconnect, but only for an account whose source is on.
+/// The demo host holds no login files, so unlike the daemon it asks for no evidence of a login.
+fn reconnect(w: &mut World, account_id: &str) -> Outcome {
+    if !w.reconnect_source_enabled(account_id)? {
+        return Err(issue_with_reason(
+            v1::IssueCode::GateBlocked,
+            "turn this account on first".to_owned(),
+        ));
+    }
+    Ok(Committed::completed(w.activate_account(account_id)?))
+}
+
 fn set_status(w: &mut World, req: &v1::SetAccountStatusRequest) -> Outcome {
     let status = req
         .status
@@ -1361,7 +1363,10 @@ fn set_status(w: &mut World, req: &v1::SetAccountStatusRequest) -> Outcome {
     }
     let current = status_of(&rec.account);
     if current == Some(Status::AccountStatusDisconnected) {
-        return Err(gate(w, "reconnect_required", &req.account_id));
+        return match status {
+            Status::AccountStatusActive => reconnect(w, &req.account_id),
+            _ => Err(gate(w, "reconnect_required", &req.account_id)),
+        };
     }
     match status {
         Status::AccountStatusCooldown => return Err(issue(v1::IssueCode::Unsupported)),
@@ -1528,9 +1533,186 @@ fn set_status(w: &mut World, req: &v1::SetAccountStatusRequest) -> Outcome {
 mod tests {
     use akort_daemon::{AkortDaemon, DaemonConfig};
 
+    use super::Status;
     use crate::ShadowBackend;
-    use crate::atlas::{AGENT_COORDINATOR, AGENT_EVENTS, AGENT_QUALITY, ENV_LOCAL, MISSION_LIVE};
+    use crate::atlas::{
+        ACCOUNT_CLAUDE_MAX, ACCOUNT_CODEX_STUDIO, ACCOUNT_CODEX_TEAM, AGENT_COORDINATOR,
+        AGENT_EVENTS, AGENT_QUALITY, ENV_LOCAL, HARNESS_CLAUDE, MISSION_LIVE, MODEL_CLAUDE_OPUS,
+        POLICY_CODEX_POOL, claude_route, codex_route,
+    };
+    use crate::world::FallbackState;
     use crate::{AkortClient, v1};
+
+    async fn set_max(backend: &ShadowBackend, status: Status) -> v1::Receipt {
+        let request = v1::SetAccountStatusRequest {
+            harness_id: HARNESS_CLAUDE.to_owned(),
+            account_id: ACCOUNT_CLAUDE_MAX.to_owned(),
+            status: Some(status as i32),
+            drain_policy: Some(v1::AccountDrainPolicy::AccountDrainKeepPins as i32),
+            idempotency_key: akort_proto::new_request_id(),
+        };
+        backend.set_account_status(request).await.expect("answered")
+    }
+
+    /// The issue code and owner-facing reason of a refusal.
+    fn refusal(issue: &v1::Issue) -> (v1::IssueCode, &str) {
+        let reason = issue.provider.as_ref().map(|p| p.reason_code.as_str());
+        (issue.code(), reason.unwrap_or_default())
+    }
+
+    #[tokio::test]
+    async fn activating_a_disconnected_account_reconnects_it() {
+        let (backend, _controls) = ShadowBackend::atlas();
+        let left = set_max(&backend, Status::AccountStatusDisconnected).await;
+        assert_eq!(left.phase(), v1::ReceiptPhase::Completed);
+        {
+            let mut world = backend.shared.world.lock();
+            let now = world.now;
+            let rec = world.accounts.get_mut(ACCOUNT_CLAUDE_MAX).expect("max");
+            rec.outage_since = Some(now);
+            rec.account.pending_status = Some(Status::AccountStatusDisabled as i32);
+        }
+        for other in [
+            Status::AccountStatusDraining,
+            Status::AccountStatusDisabled,
+            Status::AccountStatusCooldown,
+        ] {
+            let refused = set_max(&backend, other).await.issue.expect("refused");
+            assert_eq!(refused.code(), v1::IssueCode::GateBlocked, "{other:?}");
+        }
+        let back = set_max(&backend, Status::AccountStatusActive).await;
+        assert_eq!(back.phase(), v1::ReceiptPhase::Completed);
+        let world = backend.shared.world.lock();
+        let rec = &world.accounts[ACCOUNT_CLAUDE_MAX];
+        assert_eq!(back.result, rec.account.r#ref);
+        assert_eq!(rec.account.status(), Status::AccountStatusActive);
+        assert_eq!(rec.account.health(), v1::AccountHealth::Unknown);
+        assert_eq!(
+            (rec.account.pending_status, rec.account.measured_at),
+            (None, None)
+        );
+        assert_eq!(rec.outage_since, None);
+    }
+
+    #[tokio::test]
+    async fn a_reconnect_needs_a_source_of_the_same_harness_that_is_on() {
+        let (backend, controls) = ShadowBackend::atlas();
+        backend
+            .shared
+            .world
+            .lock()
+            .accounts
+            .get_mut(ACCOUNT_CLAUDE_MAX)
+            .expect("max")
+            .account
+            .status = Some(Status::AccountStatusDisconnected as i32);
+        let edit = |change: fn(&mut v1::AccountSource)| {
+            let mut world = backend.shared.world.lock();
+            world.edit_source(ACCOUNT_CLAUDE_MAX, change);
+        };
+        edit(|source| source.enabled = false);
+        let off = set_max(&backend, Status::AccountStatusActive).await;
+        let off = off.issue.expect("refused");
+        let expected = (v1::IssueCode::GateBlocked, "turn this account on first");
+        assert_eq!(refusal(&off), expected);
+        edit(|source| source.harness_key = "codex".to_owned());
+        let foreign = set_max(&backend, Status::AccountStatusActive).await;
+        let foreign = foreign.issue.expect("refused");
+        assert_eq!(foreign.code(), v1::IssueCode::InvalidArgument);
+        assert!(controls.drop_account_source(ACCOUNT_CLAUDE_MAX));
+        let gone = set_max(&backend, Status::AccountStatusActive).await;
+        assert_eq!(gone.issue.expect("refused").code(), v1::IssueCode::NotFound);
+        let world = backend.shared.world.lock();
+        let account = &world.accounts[ACCOUNT_CLAUDE_MAX].account;
+        assert_eq!(account.status(), Status::AccountStatusDisconnected);
+    }
+
+    #[test]
+    fn a_source_the_cli_cannot_use_is_skipped_and_refused_by_name() {
+        let (backend, controls) = ShadowBackend::atlas();
+        let source = |id: &str, kind: v1::AccountSourceKind| v1::AccountSource {
+            r#ref: Some(v1::Ref {
+                id: id.to_owned(),
+                ..Default::default()
+            }),
+            kind: Some(kind as i32),
+            harness_key: HARNESS_CLAUDE.to_owned(),
+            label: "Office".to_owned(),
+            enabled: true,
+            base_url: Some("https://proxy.example".to_owned()),
+            secret_ref: Some("keychain:office".to_owned()),
+            upstream_identity: id.to_owned(),
+            ..Default::default()
+        };
+        for (id, kind, named) in [
+            ("proxied", v1::AccountSourceKind::Cliproxy, "CLIProxy"),
+            ("custom", v1::AccountSourceKind::Custom, "a custom endpoint"),
+        ] {
+            assert!(controls.put_account_source(source(id, kind)));
+            let world = backend.shared.world.lock();
+            let route = claude_route();
+            let picked = world.resolve_route_account(&route, None);
+            assert_eq!(picked.expect("Max is behind it"), ACCOUNT_CLAUDE_MAX);
+            let refused = world.resolve_route_account(&route, Some(id));
+            let refused = refused.expect_err("refused");
+            let text = format!(
+                "account Office is reached through {named}, which Claude agents cannot use yet. Choose another account for this agent."
+            );
+            let expected = (v1::IssueCode::GateBlocked, text.as_str());
+            assert_eq!(refusal(&refused), expected);
+        }
+    }
+
+    #[test]
+    fn a_refused_named_account_says_why() {
+        let (backend, controls) = ShadowBackend::atlas();
+        let mut world = backend.shared.world.lock();
+        let rec = world.accounts.get_mut(ACCOUNT_CLAUDE_MAX).expect("max");
+        rec.account.status = Some(Status::AccountStatusDisabled as i32);
+        let refused = world
+            .resolve_route_account(&claude_route(), Some(ACCOUNT_CLAUDE_MAX))
+            .expect_err("refused");
+        let text = format!(
+            "account Max is disabled, busy or rate limited. When it is available again, choose {MODEL_CLAUDE_OPUS} on Max for this agent to start it."
+        );
+        assert_eq!(
+            refusal(&refused),
+            (v1::IssueCode::GateBlocked, text.as_str())
+        );
+        drop(world);
+        assert!(controls.drop_account_source(ACCOUNT_CLAUDE_MAX));
+        let world = backend.shared.world.lock();
+        let refused = world
+            .resolve_route_account(&claude_route(), Some(ACCOUNT_CLAUDE_MAX))
+            .expect_err("refused");
+        let text = text.replace("is disabled, busy or rate limited", "is not available");
+        assert_eq!(refusal(&refused), (v1::IssueCode::NotFound, text.as_str()));
+    }
+
+    #[test]
+    fn any_usable_account_of_the_primarys_pool_arms_the_failback_of_a_chain_fallback() {
+        let (backend, _controls) = ShadowBackend::atlas();
+        let mut world = backend.shared.world.lock();
+        let policy = world.policies.get_mut(POLICY_CODEX_POOL).expect("policy");
+        policy.failback = Some(v1::FailbackPolicy::FailbackNextTurn as i32);
+        for (green, chain_index, armed) in [
+            (ACCOUNT_CODEX_TEAM, Some(1), true),
+            (ACCOUNT_CODEX_TEAM, None, false),
+            (ACCOUNT_CODEX_STUDIO, Some(1), false),
+            (ACCOUNT_CLAUDE_MAX, Some(1), false),
+        ] {
+            let state = FallbackState {
+                policy_id: POLICY_CODEX_POOL.to_owned(),
+                primary_route: codex_route(),
+                chain_index,
+                failback_pending: false,
+            };
+            world.fallback.insert(AGENT_EVENTS.to_owned(), state);
+            world.account_green(green);
+            let pending = world.fallback[AGENT_EVENTS].failback_pending;
+            assert_eq!(pending, armed, "{green} {chain_index:?}");
+        }
+    }
 
     fn call(
         event: &str,

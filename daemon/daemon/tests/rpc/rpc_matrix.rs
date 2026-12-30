@@ -571,7 +571,6 @@ async fn drive_routing(live: &Live, m: &mut Matrix) {
         list_account_sources(v1::ListAccountSourcesRequest { window: win(), ..Default::default() }),
         register_harness(cmd!(RegisterHarnessRequest)),
         discover_models(cmd!(DiscoverModelsRequest)),
-        connect_account(cmd!(ConnectAccountRequest)),
         set_fallback_policy(cmd!(SetFallbackPolicyRequest)),
         failback(cmd!(FailbackRequest)),
         update_role(cmd!(UpdateRoleRequest)),
@@ -818,7 +817,7 @@ async fn every_public_rpc_is_served() {
         .map(|rpc| rpc.split('/').next().expect("service"))
         .collect();
     assert_eq!(services.len(), 15, "public services: {services:?}");
-    assert_eq!(declared.len(), 206, "public RPC count drifted");
+    assert_eq!(declared.len(), 205, "public RPC count drifted");
     let exercised: BTreeSet<String> = m.0.keys().cloned().collect();
     assert_eq!(
         exercised

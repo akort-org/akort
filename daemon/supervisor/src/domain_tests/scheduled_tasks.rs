@@ -85,6 +85,15 @@ impl TestEnv {
                             ..Default::default()
                         },
                     );
+                    crate::routing::accounts::register_source(
+                        tx,
+                        "claude",
+                        "claude-acct-1",
+                        "Claude Acct 1",
+                        0,
+                        crate::routing::accounts::SourceBinding::OwnHome,
+                    )
+                    .expect("source");
                 }
                 Ok(())
             })

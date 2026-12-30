@@ -11,7 +11,7 @@ use common::*;
 
 const PINNED_NORTH: &str = "agent-w001";
 
-async fn spawn(daemon: &AkortDaemon, role: &str, pool: Option<&str>) -> String {
+pub(super) async fn spawn(daemon: &AkortDaemon, role: &str, pool: Option<&str>) -> String {
     let receipt = daemon
         .submit(
             &owner(),
@@ -641,26 +641,12 @@ async fn account_drain_and_disconnect_lifecycle() {
         daemon.read(|s| s.tables.route_events.len()) - events_before,
         8
     );
+    super::account_reconnect::sign_in(&daemon, "codex", ids::ACCOUNT_NORTH);
     let reconnect = daemon
         .submit(&owner(), set(AccountStatusActive, Keep, rid()))
         .await
         .expect("reactivate");
-    assert_rejected(&reconnect, v1::IssueCode::GateBlocked);
-    let connect = daemon
-        .submit(
-            &owner(),
-            v1::ConnectAccountRequest {
-                meta: meta(entity(ids::POOL_CODEX_ATLAS), 0),
-                host_profile_ref: Some(v1::Ref {
-                    kind: ids::HARNESS_CODEX.into(),
-                    id: ids::ACCOUNT_NORTH.into(),
-                    ..Default::default()
-                }),
-            },
-        )
-        .await
-        .expect("connect");
-    assert_accepted(&connect);
+    assert_accepted(&reconnect);
     assert_eq!(
         status(ids::ACCOUNT_NORTH),
         (Some(AccountStatusActive as i32), None)
@@ -1677,9 +1663,66 @@ async fn turn_boundary_settles_independently_and_draining_force_migrate_and_boun
     assert_rejected(&degraded_route, v1::IssueCode::GateBlocked);
 }
 
+/// Adds an enabled Codex account on its own home, after the seeded ones in sign-in order.
+async fn add_codex_account(daemon: &AkortDaemon, dir: &TestDir, id: &str) {
+    let home = dir.path().join("accounts/codex").join(id);
+    let source = v1::AccountSource {
+        r#ref: Some(v1::Ref {
+            kind: "account_sources".into(),
+            id: id.into(),
+            ..Default::default()
+        }),
+        kind: Some(v1::AccountSourceKind::Local as i32),
+        harness_key: "codex".into(),
+        label: id.into(),
+        priority: 200,
+        enabled: true,
+        upstream_identity: format!("{id}@example.com"),
+        refresh_owner: Some(v1::AccountRefreshOwner::LocalHarness as i32),
+        home_path: Some(home.to_string_lossy().into_owned()),
+        generation: 1,
+        ..Default::default()
+    };
+    let request = v1::AddAccountSourceRequest {
+        meta: meta(local(), 0),
+        source: Some(source),
+        ..Default::default()
+    };
+    let added = daemon.submit(&owner(), request).await.expect("add");
+    assert_eq!(phase(&added), v1::ReceiptPhase::Completed, "{added:?}");
+}
+
+/// Adds an enabled keyless `local_v1` endpoint account.
+async fn add_local_endpoint(daemon: &AkortDaemon, id: &str) {
+    let source = v1::AccountSource {
+        r#ref: Some(v1::Ref {
+            kind: "account_sources".into(),
+            id: id.into(),
+            ..Default::default()
+        }),
+        kind: Some(v1::AccountSourceKind::Custom as i32),
+        harness_key: "local_v1".into(),
+        label: id.into(),
+        priority: 200,
+        enabled: true,
+        base_url: Some("https://own.example/v1".into()),
+        upstream_identity: id.into(),
+        refresh_owner: Some(v1::AccountRefreshOwner::None as i32),
+        generation: 1,
+        ..Default::default()
+    };
+    let request = v1::AddAccountSourceRequest {
+        meta: meta(local(), 0),
+        source: Some(source),
+        ..Default::default()
+    };
+    let added = daemon.submit(&owner(), request).await.expect("add");
+    assert_eq!(phase(&added), v1::ReceiptPhase::Completed, "{added:?}");
+}
+
 #[tokio::test]
-async fn an_account_connected_after_boot_starts_with_its_route_endpoint() {
-    let dir = TestDir::new("connect-account-route-endpoint");
+async fn an_account_added_after_boot_starts_with_its_route_endpoint() {
+    let dir = TestDir::new("added-account-route-endpoint");
     let daemon = open_seeded(&dir, clock());
     let route = akort_daemon::state::AccountEndpoint {
         url: "https://route.example".into(),
@@ -1690,63 +1733,34 @@ async fn an_account_connected_after_boot_starts_with_its_route_endpoint() {
         .host(move |tx| {
             tx.internal()
                 .route_endpoints
-                .insert("codex-routed".into(), wanted);
+                .insert("local-routed".into(), wanted);
             Ok(())
         })
         .await
         .expect("host")
         .expect("routes");
-    daemon
-        .submit(
-            &owner(),
-            v1::ConnectAccountRequest {
-                meta: meta(entity(ids::POOL_CODEX_ATLAS), 0),
-                host_profile_ref: Some(v1::Ref {
-                    kind: ids::HARNESS_CODEX.into(),
-                    id: "codex-routed".into(),
-                    revision: 0,
-                    environment_id: ids::ENV_LOCAL.into(),
-                }),
-            },
-        )
-        .await
-        .expect("connect routed account");
+    add_local_endpoint(&daemon, "local-routed").await;
     let stored = daemon.read(|s| {
         s.internal
             .accounts
-            .get("codex-routed")
+            .get("local-routed")
             .and_then(|meta| meta.endpoint.clone())
     });
     assert_eq!(
         stored,
         Some(route),
-        "a connect after boot keeps the --route-endpoint route"
+        "an account added after boot keeps the --route-endpoint route"
     );
 }
 
 #[tokio::test]
-async fn connect_account_keeps_unverified_health_until_probed_and_admits_consistently() {
-    let dir = TestDir::new("connect-account-unverified-health");
+async fn a_new_or_reconnected_account_keeps_unverified_health_until_probed() {
+    let dir = TestDir::new("account-unverified-health");
     let clock = clock();
     let daemon = open_seeded(&dir, clock);
     let now_ms = daemon.now().timestamp_millis();
 
-    let created = daemon
-        .submit(
-            &owner(),
-            v1::ConnectAccountRequest {
-                meta: meta(entity(ids::POOL_CODEX_ATLAS), 0),
-                host_profile_ref: Some(v1::Ref {
-                    kind: ids::HARNESS_CODEX.into(),
-                    id: "codex-unprobed".into(),
-                    revision: 0,
-                    environment_id: ids::ENV_LOCAL.into(),
-                }),
-            },
-        )
-        .await
-        .expect("connect new account");
-    assert_eq!(phase(&created), v1::ReceiptPhase::Completed);
+    add_codex_account(&daemon, &dir, "codex-unprobed").await;
     let unprobed = daemon
         .read(|s| s.get::<v1::Account>("codex-unprobed").cloned())
         .expect("new account stored");
@@ -1757,7 +1771,7 @@ async fn connect_account_keeps_unverified_health_until_probed_and_admits_consist
     assert_eq!(unprobed.health, Some(v1::AccountHealth::Unknown as i32));
     assert!(
         unprobed.measured_at.is_none(),
-        "connect_account must not fabricate a probe timestamp"
+        "adding an account must not fabricate a probe timestamp"
     );
 
     assert!(daemon.read(|s| akort_daemon::scheduler::account_admits(
@@ -1859,17 +1873,16 @@ async fn connect_account_keeps_unverified_health_until_probed_and_admits_consist
         .await
         .expect("disconnect claude-max");
     assert_eq!(phase(&disc), v1::ReceiptPhase::Completed);
+    super::account_reconnect::sign_in(&daemon, "claude", ids::ACCOUNT_CLAUDE_MAX);
     let reconnected = daemon
         .submit(
             &owner(),
-            v1::ConnectAccountRequest {
-                meta: meta(entity(ids::POOL_CLAUDE), 0),
-                host_profile_ref: Some(v1::Ref {
-                    kind: ids::HARNESS_CLAUDE.into(),
-                    id: ids::ACCOUNT_CLAUDE_MAX.into(),
-                    revision: 0,
-                    environment_id: ids::ENV_LOCAL.into(),
-                }),
+            v1::SetAccountStatusRequest {
+                idempotency_key: rid(),
+                harness_id: ids::HARNESS_CLAUDE.into(),
+                account_id: ids::ACCOUNT_CLAUDE_MAX.into(),
+                status: Some(v1::AccountLifecycleStatus::AccountStatusActive as i32),
+                drain_policy: Some(v1::AccountDrainPolicy::AccountDrainKeepPins as i32),
             },
         )
         .await

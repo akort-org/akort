@@ -296,6 +296,15 @@ async fn rig(label: &str) -> Rig {
             health: Some(v1::AccountHealth::Healthy as i32),
             ..Default::default()
         });
+        akort_daemon::routing::accounts::register_source(
+            tx,
+            "claude",
+            "acct",
+            "acct",
+            0,
+            akort_daemon::routing::accounts::SourceBinding::OwnHome,
+        )
+        .expect("source");
         for (ordinal, (role, text)) in [
             (
                 v1::TranscriptSpeakerRole::TranscriptSpeakerOwner,

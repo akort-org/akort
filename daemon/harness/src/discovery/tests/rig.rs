@@ -177,8 +177,7 @@ impl Rig {
 
     pub(super) fn endpoints(&self) -> Arc<RouteEndpoints> {
         let ledger = Arc::new(TurnLedger::manual(self.daemon.clone()));
-        let daemon = self.daemon.clone();
-        Arc::new(RouteEndpoints::new(daemon, BTreeMap::new(), ledger))
+        Arc::new(RouteEndpoints::new(self.daemon.clone(), ledger))
     }
 
     pub(super) async fn restart(&mut self) {

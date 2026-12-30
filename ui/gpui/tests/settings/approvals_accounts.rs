@@ -1,4 +1,4 @@
-use akort_client::shadow::atlas::{AGENT_MAP_VIEW, MISSION_LIVE};
+use akort_client::shadow::atlas::{ACCOUNT_NORTH, AGENT_MAP_VIEW, MISSION_LIVE};
 use akort_client::{ScenarioInput, StoreSnapshot};
 use akort_gpui::session::{PanelTab, SettingsPage};
 use akort_gpui::v1;
@@ -272,7 +272,7 @@ fn shadow_model_approval_approves_renders_reverse_state_and_updates_policy(
                 mission_id: MISSION_LIVE.to_owned(),
                 role_key: "builder".to_owned(),
                 model_key: "gpt-6.3-astra".to_owned(),
-                account_id: "acct-ui-allow".to_owned(),
+                account_id: ACCOUNT_NORTH.to_owned(),
                 account_generation: 1,
                 policy_revision: 1,
             })
@@ -380,7 +380,7 @@ fn shadow_model_approval_deny_surfaces_standard_fallback_reverse_state(cx: &mut 
                 mission_id: MISSION_LIVE.to_owned(),
                 role_key: "builder".to_owned(),
                 model_key: "gpt-6.3-astra".to_owned(),
-                account_id: "acct-ui-deny".to_owned(),
+                account_id: ACCOUNT_NORTH.to_owned(),
                 account_generation: 1,
                 policy_revision: 1,
             })
@@ -508,7 +508,7 @@ fn needs_you_confirm_focused_request_approves_model_and_browser_origin(cx: &mut 
                 mission_id: MISSION_LIVE.to_owned(),
                 role_key: "builder".to_owned(),
                 model_key: "gpt-6.3-astra".to_owned(),
-                account_id: "acct-codex-north".to_owned(),
+                account_id: ACCOUNT_NORTH.to_owned(),
                 account_generation: 1,
                 policy_revision: 1,
             })

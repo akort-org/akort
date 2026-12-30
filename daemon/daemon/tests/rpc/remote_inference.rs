@@ -1,11 +1,36 @@
+use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::common;
 use akort_daemon::fixture::ids;
 use akort_daemon::remote::{LoopbackPeer, ToolCall, ToolExecutor, ToolOutcome};
+use akort_daemon::routing::accounts::{SourceBinding, register_source};
+use akort_daemon::routing::endpoints::reconcile_route_endpoints;
+use akort_daemon::scheduler::ranked_accounts;
+use akort_daemon::state::AccountEndpoint;
 use akort_daemon::v1;
 use akort_daemon::{AkortDaemon, Io};
 use common::*;
+
+mod admission;
+mod reservation;
+
+/// A seeded origin started with a flag for its Local /v1 account, which has no endpoint of its own.
+async fn open_origin(
+    dir: &TestDir,
+    clock: Arc<akort_daemon::clock::ManualClock>,
+) -> Arc<AkortDaemon> {
+    let daemon = open_seeded(dir, clock);
+    let endpoint = AccountEndpoint {
+        url: "https://studio-flag.example/v1".into(),
+        secret: None,
+    };
+    let flags = BTreeMap::from([(ids::ACCOUNT_STUDIO_GPU.to_owned(), endpoint)]);
+    let routed = reconcile_route_endpoints(&daemon, &flags).await;
+    assert_eq!(routed.expect("route the studio account"), 1);
+    daemon
+}
 
 #[derive(Default)]
 struct CountingExecutor(AtomicUsize);
@@ -48,7 +73,7 @@ async fn remote_inference_fallback_keeps_execution_and_ledger_on_origin() {
     let local_dir = TestDir::new("origin");
     let studio_dir = TestDir::new("studio");
     let clock = clock();
-    let local = open_seeded(&local_dir, clock.clone());
+    let local = open_origin(&local_dir, clock.clone()).await;
     install_probe_policy(&local).await;
     let studio = open_plain(&studio_dir, ids::ENV_STUDIO, clock.clone());
     let linked = studio
@@ -270,12 +295,21 @@ async fn linked_studio(
     dir: &TestDir,
     clock: std::sync::Arc<akort_daemon::clock::ManualClock>,
 ) -> std::sync::Arc<AkortDaemon> {
-    let studio = open_plain(dir, ids::ENV_STUDIO, clock);
-    let linked = studio
+    linked_peer(dir, ids::ENV_STUDIO, clock).await
+}
+
+/// A host that knows the origin, so it grants the origin whatever slot it asks for.
+async fn linked_peer(
+    dir: &TestDir,
+    env: &str,
+    clock: Arc<akort_daemon::clock::ManualClock>,
+) -> Arc<AkortDaemon> {
+    let peer = open_plain(dir, env, clock);
+    let linked = peer
         .submit(
             &owner(),
             v1::LinkEnvironmentRequest {
-                meta: meta(target(ids::ENV_STUDIO), 0),
+                meta: meta(target(env), 0),
                 route_ref: Some(v1::Ref {
                     kind: "tailscale".into(),
                     id: "local.tailnet.ts.net".into(),
@@ -287,7 +321,7 @@ async fn linked_studio(
         .await
         .expect("link origin");
     assert_accepted(&linked);
-    studio
+    peer
 }
 
 fn owner_epoch(daemon: &AkortDaemon) -> Option<(u64, String)> {
@@ -511,7 +545,7 @@ async fn superseded_reservation_keeps_blocking_its_original_account_until_releas
     let local_dir = TestDir::new("res-origin");
     let studio_dir = TestDir::new("res-studio");
     let clock = clock();
-    let local = open_seeded(&local_dir, clock.clone());
+    let local = open_origin(&local_dir, clock.clone()).await;
     install_probe_policy(&local).await;
     let studio = linked_studio(&studio_dir, clock).await;
     let agent_id = spawn_researcher(&local).await;
@@ -597,6 +631,79 @@ async fn superseded_reservation_keeps_blocking_its_original_account_until_releas
         1
     );
     assert!(local.read(|s| s.internal.inference_reservations.is_empty()));
+}
+
+async fn turn_source(daemon: &AkortDaemon, account_id: &'static str, enabled: bool) {
+    let turned = daemon.host(move |tx| {
+        tx.sql
+            .execute(
+                "UPDATE account_sources SET enabled = ?2 WHERE account_id = ?1",
+                rusqlite::params![account_id, enabled],
+            )
+            .map_err(|_| akort_daemon::error::issue(v1::IssueCode::Unsupported))
+    });
+    assert_eq!(turned.await.expect("host").expect("turn the source"), 1);
+}
+
+#[tokio::test]
+async fn the_remote_fallback_skips_accounts_whose_source_is_missing_or_off() {
+    const BARE: &str = "a-bare";
+    const OFF: &str = "b-off";
+    let local_dir = TestDir::new("sourceless-origin");
+    let studio_dir = TestDir::new("sourceless-studio");
+    let clock = clock();
+    let local = open_origin(&local_dir, clock.clone()).await;
+    install_probe_policy(&local).await;
+    let studio = linked_studio(&studio_dir, clock).await;
+    let agent_id = spawn_researcher(&local).await;
+    local
+        .host(|tx| {
+            let seeded = tx.get::<v1::Account>(ids::ACCOUNT_STUDIO_GPU).cloned();
+            let seeded = seeded.expect("studio account");
+            let meta = tx.internal_ref().accounts[ids::ACCOUNT_STUDIO_GPU].clone();
+            for id in [BARE, OFF] {
+                let mut account = seeded.clone();
+                account.r#ref = Some(tx.make_ref("accounts", id, 1));
+                tx.put(account);
+                tx.internal().accounts.insert(id.into(), meta.clone());
+            }
+            let endpoint = SourceBinding::Endpoint("https://off.example/v1");
+            register_source(tx, "local_v1", OFF, "Off", 0, endpoint).expect("register");
+            Ok(())
+        })
+        .await
+        .expect("host")
+        .expect("add the accounts");
+    turn_source(&local, OFF, false).await;
+    turn_source(&local, ids::ACCOUNT_STUDIO_GPU, false).await;
+    let now_ms = chrono::DateTime::<chrono::Utc>::MAX_UTC.timestamp_millis();
+    let ranked =
+        local.read(|s| ranked_accounts(s, &Default::default(), ids::POOL_STUDIO_GPU, now_ms));
+    assert_eq!(ranked, [BARE, OFF, ids::ACCOUNT_STUDIO_GPU]);
+
+    let peer = LoopbackPeer::new(studio.clone());
+    let cause = Some(v1::ErrorClass::ProviderOutage);
+    let refused = local
+        .fallback_to_remote_inference(&agent_id, 3, cause, &peer)
+        .await
+        .expect_err("no account of the pool has a source that is on");
+    assert_eq!(refused.code(), tonic::Code::FailedPrecondition);
+    assert!(refused.message().contains("ISSUE_CODE_GATE_BLOCKED"));
+    let pin = local.read(|s| s.get::<v1::Pin>(&agent_id).cloned());
+    let pin = pin.expect("pin");
+    assert_eq!(
+        (pin.generation, pin.account_key.as_str()),
+        (1, ids::ACCOUNT_CLAUDE_MAX)
+    );
+    let reservations = "SELECT COUNT(*) FROM outbox WHERE kind = 'inference_slot_reserve'";
+    assert_eq!(count(&local, reservations), 0);
+
+    turn_source(&local, ids::ACCOUNT_STUDIO_GPU, true).await;
+    let remote = local
+        .fallback_to_remote_inference(&agent_id, 3, cause, &peer)
+        .await
+        .expect("remote fallback");
+    assert_eq!(remote.account_key, ids::ACCOUNT_STUDIO_GPU);
 }
 
 fn mission_revision(daemon: &AkortDaemon) -> u64 {
@@ -925,7 +1032,7 @@ async fn a_reservation_with_an_unreadable_row_survives_boot_and_holds_its_slot_u
     let local_dir = TestDir::new("res-unreadable-origin");
     let studio_dir = TestDir::new("res-unreadable-studio");
     let clock = clock();
-    let local = open_seeded(&local_dir, clock.clone());
+    let local = open_origin(&local_dir, clock.clone()).await;
     install_probe_policy(&local).await;
     let studio = linked_studio(&studio_dir, clock.clone()).await;
     let agent_id = spawn_researcher(&local).await;

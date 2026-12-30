@@ -1,14 +1,16 @@
 //! Closing an owner request, and what its agent may start once nothing blocks it any more.
 
 use akort_proto::v1;
-use akort_proto::v1::{AgentState, IssueCode};
+use akort_proto::v1::{AccountLifecycleStatus, AgentState, IssueCode};
 
 use super::start_gate::{self, Start, StartWait, start_waits};
 use super::{bump, delivery, mission_of_agent, refresh_mission, set_agent_state, waves};
 use crate::clock::ts;
 use crate::error::{DaemonError, Rejection, issue};
+use crate::routing::accounts;
+use crate::routing::governance::LOCAL_V1_ADAPTER;
 use crate::scheduler;
-use crate::state::{agent_state, ref_id};
+use crate::state::{AccountEndpoint, account_status, agent_state, ref_id};
 use crate::storage::Tx;
 
 /// What the agent's next turn is told about the request that closed; `key` makes it idempotent.
@@ -134,6 +136,45 @@ pub(crate) fn account_freed(tx: &mut Tx, account_key: &str, except: Option<&str>
         if let Err(error) | Ok(Err(error)) = continued {
             tracing::error!(%agent_id, %account_key, %error, "an agent waiting for this account could not go on");
         }
+    }
+}
+
+/// Retries whatever waits for an account that takes work again; a waiter that still cannot go on is only logged.
+pub fn account_usable_again(tx: &mut Tx, account_id: &str) {
+    account_freed(tx, account_id, None);
+}
+
+/// Whether an account takes work and where it is reached; the first one is read before the source row is written.
+#[derive(Debug, PartialEq, Eq)]
+pub struct AccountReach {
+    usable: bool,
+    endpoint: Option<AccountEndpoint>,
+}
+
+impl AccountReach {
+    pub fn read(tx: &Tx, account_id: &str) -> Result<Self, Rejection> {
+        // `SetAccountStatus` can make the account Active while its source is off or missing.
+        let source = accounts::get(tx.sql, account_id).map_err(scheduler::pool_error)?;
+        let source_on = source.is_some_and(|source| source.enabled);
+        let meta = tx.internal_ref().accounts.get(account_id);
+        let endpoint = meta.and_then(|meta| meta.endpoint.clone());
+        // Health is left out: no source change touches it, and its own recovery retries the waiters.
+        let account = tx.get::<v1::Account>(account_id).filter(|account| {
+            account_status(account) == Some(AccountLifecycleStatus::AccountStatusActive)
+                && (account.harness_key != LOCAL_V1_ADAPTER || endpoint.is_some())
+        });
+        let usable = source_on && account.is_some();
+        Ok(Self { usable, endpoint })
+    }
+
+    /// Runs [`account_usable_again`] when the account became usable, or its endpoint appeared or changed, since `self`.
+    pub fn retry_if_opened(&self, tx: &mut Tx, account_id: &str) -> Result<(), Rejection> {
+        let now = Self::read(tx, account_id)?;
+        let moved = now.endpoint.is_some() && now.endpoint != self.endpoint;
+        if (now.usable && !self.usable) || moved {
+            account_usable_again(tx, account_id);
+        }
+        Ok(())
     }
 }
 
