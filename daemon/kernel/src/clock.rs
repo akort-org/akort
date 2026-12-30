@@ -43,7 +43,7 @@ impl Clock for ManualClock {
     }
 }
 
-/// FNV-1a 64-bit, used for stable digests of canonical request bytes and page-token scopes.
+/// FNV-1a 64-bit, used for stable digests of migration files and page-token scopes.
 pub fn fnv64(parts: &[&[u8]]) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for part in parts {

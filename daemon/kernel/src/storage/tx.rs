@@ -6,7 +6,7 @@ use akort_proto::v1;
 use akort_proto::v1::event::Change;
 use chrono::{DateTime, Utc};
 use prost::Message;
-use rusqlite::{Connection, params};
+use rusqlite::Connection;
 
 use super::events::change_identity;
 use super::flush::{flush, persist_snapshot};
@@ -335,31 +335,6 @@ impl<'a> Tx<'a> {
             return;
         }
         self.settled_receipts.push((actor, device_id, receipt));
-    }
-
-    pub fn resolve_legacy_receipt_device(
-        &self,
-        actor: &str,
-        client_request_id: &str,
-    ) -> Result<Option<String>, DaemonError> {
-        if actor.is_empty() || client_request_id.is_empty() {
-            return Ok(None);
-        }
-        let mut stmt = self.sql.prepare(
-            "SELECT device_id FROM receipts
-             WHERE actor = ?1 AND environment_id = ?2 AND client_request_id = ?3
-               AND is_legacy_pre_0006 = 1 AND provenance_unknown = 0
-             LIMIT 2",
-        )?;
-        let rows = stmt
-            .query_map(params![actor, self.env, client_request_id], |row| {
-                row.get::<_, String>(0)
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        match rows.as_slice() {
-            [device_id] if !device_id.is_empty() => Ok(Some(device_id.clone())),
-            _ => Ok(None),
-        }
     }
 
     /// Records an idempotent effect intent against its target entity; a repeated key keeps the first.

@@ -16,7 +16,7 @@ fn a_truncate_checkpoint_of_a_written_wal_leaves_it_empty() {
     let path = dir.join(DATABASE_FILE);
     let mut conn = Connection::open(&path).expect("open");
     configure(&conn).expect("configure");
-    migrate(&mut conn).expect("migrate");
+    migrate_schema(&mut conn).expect("migrate");
     set_meta(&conn, "wal.probe", "1").expect("write a frame");
     checkpoint_truncate(&conn).expect("an unblocked truncate empties the WAL");
     let wal = std::fs::metadata(dir.join(format!("{DATABASE_FILE}-wal"))).map(|m| m.len());
@@ -26,8 +26,8 @@ fn a_truncate_checkpoint_of_a_written_wal_leaves_it_empty() {
 }
 
 #[test]
-fn blocked_wal_checkpoint_keeps_credential_scrub_pending() {
-    let dir = std::env::temp_dir().join(format!("akort-scrub-busy-{}", uuid::Uuid::now_v7()));
+fn a_truncate_checkpoint_blocked_by_a_reader_fails_until_it_closes() {
+    let dir = std::env::temp_dir().join(format!("akort-wal-busy-{}", uuid::Uuid::now_v7()));
     std::fs::create_dir_all(&dir).expect("create temp dir");
     let path = dir.join(DATABASE_FILE);
 
@@ -36,34 +36,26 @@ fn blocked_wal_checkpoint_keeps_credential_scrub_pending() {
     writer
         .busy_timeout(std::time::Duration::from_millis(50))
         .expect("short busy timeout");
-    migrate(&mut writer).expect("migrate");
-    set_meta(&writer, CREDENTIAL_SCRUB_PENDING_KEY, "1").expect("mark scrub pending");
+    migrate_schema(&mut writer).expect("migrate");
 
     let reader = Connection::open(&path).expect("open reader");
     reader
         .execute_batch("BEGIN; SELECT value FROM meta;")
         .expect("hold wal read snapshot");
+    set_meta(&writer, "wal.probe", "1").expect("write a frame past the snapshot");
 
-    let err =
-        compact_after_scrub_conn(&writer).expect_err("blocked wal_checkpoint(TRUNCATE) must fail");
+    let err = checkpoint_truncate(&writer).expect_err("a blocked truncate must fail");
     assert!(
         err.to_string().contains("busy=1"),
         "expected busy=1 from wal_checkpoint(TRUNCATE), got: {err}"
     );
-    assert_eq!(
-        read_meta(&writer, CREDENTIAL_SCRUB_PENDING_KEY).expect("read meta"),
-        Some("1".to_owned()),
-        "blocked checkpoint must keep credential_scrub_pending='1'"
-    );
 
     reader.execute_batch("COMMIT;").expect("release snapshot");
     drop(reader);
-
-    compact_after_scrub_conn(&writer).expect("retry succeeds once reader closes");
+    checkpoint_truncate(&writer).expect("retry succeeds once the reader closes");
     assert_eq!(
-        read_meta(&writer, CREDENTIAL_SCRUB_PENDING_KEY).expect("read meta"),
-        Some("0".to_owned()),
-        "verified checkpoint clears credential_scrub_pending='0'"
+        read_meta(&writer, "wal.probe").expect("read meta"),
+        Some("1".to_owned())
     );
 
     drop(writer);

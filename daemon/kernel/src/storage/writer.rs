@@ -10,14 +10,9 @@ use tokio::sync::{Notify, broadcast};
 
 use super::flush::{CommitBatch, flush};
 use super::projection::Projection;
-use super::receipts::{
-    RECEIPT_FORMAT_VERSION, command_digest, encode_owner_epoch_columns, replay_receipt,
-    request_owner_epoch,
-};
-use super::scrub::{CREDENTIAL_SCRUB_PENDING_KEY, compact_after_scrub_conn, read_meta};
+use super::receipts::{command_digest, replay_receipt, request_owner_epoch};
 use super::staged::{Flushed, Staged};
 use super::tx::{RollbackHooks, Tx};
-use crate::clock::digest_hex;
 use crate::error::DaemonError;
 use crate::state::DaemonState;
 
@@ -66,7 +61,7 @@ pub struct CommandEnvelope {
     pub device: String,
     pub request_id: String,
     pub target: Option<v1::Target>,
-    /// Feeds the idempotency digest exactly as earlier releases did.
+    /// Feeds the idempotency digest.
     pub request: Vec<u8>,
     /// Stored in `receipts.request` instead of `request` when the command redacts fields.
     pub redacted_request: Option<Vec<u8>>,
@@ -175,8 +170,7 @@ impl Writer {
             drop(sql);
             return Ok(Err(status));
         }
-        let raw_owner_epoch = request_owner_epoch(envelope.target.as_ref());
-        let (owner_epoch, owner_epoch_raw) = encode_owner_epoch_columns(raw_owner_epoch);
+        let owner_epoch = request_owner_epoch(envelope.target.as_ref()).to_string();
         let cmd_digest = command_digest(envelope.method, &envelope.request);
         let now = self.clock.now();
         let mut state_guard = self.state.write();
@@ -269,27 +263,28 @@ impl Writer {
             now,
         )
         .and_then(|batch| {
-            sql.prepare_cached("INSERT INTO receipts (
-                    actor, environment_id, client_request_id, device_id, method, digest, request, receipt,
-                    committed_cursor, format_version, owner_epoch, owner_epoch_raw, command_digest, legacy_target_id,
-                    is_legacy_pre_0006, legacy_epoch_unset, provenance_unknown
+            sql.prepare_cached(
+                "INSERT INTO receipts (
+                    actor, device_id, environment_id, client_request_id, method, request, receipt,
+                    committed_cursor, owner_epoch, command_digest
                  )
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, NULL, 0, 0, 0)")?.execute(params![
-                    envelope.actor,
-                    self.env,
-                    envelope.request_id,
-                    envelope.device,
-                    envelope.method,
-                    digest_hex(&[envelope.method.as_bytes(), &envelope.request]),
-                    envelope.redacted_request.as_ref().unwrap_or(&envelope.request),
-                    receipt.encode_to_vec(),
-                    batch.head as i64,
-                    RECEIPT_FORMAT_VERSION,
-                    owner_epoch,
-                    owner_epoch_raw,
-                    cmd_digest,
-                ],
-            )?;
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            )?
+            .execute(params![
+                envelope.actor,
+                envelope.device,
+                self.env,
+                envelope.request_id,
+                envelope.method,
+                envelope
+                    .redacted_request
+                    .as_ref()
+                    .unwrap_or(&envelope.request),
+                receipt.encode_to_vec(),
+                batch.head as i64,
+                owner_epoch,
+                cmd_digest,
+            ])?;
             post_receipt(&sql, &receipt)?;
             Ok(batch)
         })
@@ -405,16 +400,6 @@ impl Writer {
                 Err(error)
             }
         }
-    }
-
-    #[doc(hidden)]
-    pub fn credential_scrub_pending(&self) -> Result<bool, DaemonError> {
-        Ok(read_meta(&self.conn, CREDENTIAL_SCRUB_PENDING_KEY)?.as_deref() == Some("1"))
-    }
-
-    #[doc(hidden)]
-    pub fn compact_after_scrub(&mut self) -> Result<(), DaemonError> {
-        compact_after_scrub_conn(&self.conn)
     }
 
     fn publish(&mut self, batch: CommitBatch) {

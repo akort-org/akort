@@ -4,7 +4,7 @@ use std::path::Path;
 
 use rusqlite::{Connection, OpenFlags, params};
 
-use super::scrub::checkpoint_truncate;
+use super::meta::checkpoint_truncate;
 use crate::error::DaemonError;
 
 /// SHA-256 hex digest of a file's bytes, streamed.
