@@ -25,7 +25,7 @@ use crate::{Io, scheduler};
 /// What is left to do for the slot of an agent's current pin.
 enum PinSlot {
     /// The pin already holds its lease.
-    Held(v1::Pin),
+    Held(Box<v1::Pin>),
     /// The committed reservation the peer still has to answer.
     Reserve(SlotReservation),
 }
@@ -48,7 +48,7 @@ fn pin_slot(tx: &Tx, agent_id: &str, peer_env: &str) -> Result<PinSlot, Rejectio
         return Err(invalid());
     }
     if pin.inference_slot_lease_id.is_some() {
-        return Ok(PinSlot::Held(pin.clone()));
+        return Ok(PinSlot::Held(Box::new(pin.clone())));
     }
     let uncommitted = || {
         tracing::warn!(
@@ -420,7 +420,7 @@ impl AkortDaemon {
             .await?
             .map_err(map_issue)?;
         let reservation = match slot {
-            PinSlot::Held(pin) => return Ok(pin),
+            PinSlot::Held(pin) => return Ok(*pin),
             PinSlot::Reserve(reservation) => reservation,
         };
         let mut last_error = None;
