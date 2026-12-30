@@ -1270,7 +1270,12 @@ async fn ledgered_runs(daemon: &DaemonCore) -> Result<HashSet<PathBuf>, DaemonEr
 
 /// A ledger reset on the same boot leaves earlier lane runs alive with no row to recover them: refuse, never kill.
 async fn refuse_unowned_runs(daemon: &DaemonCore) -> Result<(), DaemonError> {
-    let unowned = LaneLauncher::unowned_populated_runs(&ledgered_runs(daemon).await?)?;
+    require_owned(&LaneLauncher::unowned_populated_runs(
+        &ledgered_runs(daemon).await?,
+    )?)
+}
+
+fn require_owned(unowned: &[PathBuf]) -> Result<(), DaemonError> {
     if unowned.is_empty() {
         return Ok(());
     }
@@ -4403,6 +4408,47 @@ mod tests {
             })
             .await
             .expect("dump")
+    }
+
+    #[test]
+    fn unowned_runs_refuse_the_boot_naming_each_cgroup_and_the_way_out() {
+        require_owned(&[]).expect("nothing to refuse");
+        let refused = require_owned(&["/runs/run-cmd-a".into(), "/runs/run-b".into()])
+            .expect_err("refused")
+            .to_string();
+        for part in [
+            "/runs/run-cmd-a, /runs/run-b",
+            "writing 1 to its cgroup.kill",
+            "reboot the host",
+        ] {
+            assert!(refused.contains(part), "{part}: {refused}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_run_named_by_any_ledger_row_counts_as_owned() {
+        let fx = Fixture::new().await;
+        let begun = fx.begin(LANE).await.expect("begin");
+        exec(
+            &fx,
+            format!(
+                "UPDATE remote_dispatches SET promotion_cgroup_path = '/runs/run-git-p' WHERE dispatch_id = '{}';
+                 INSERT INTO dispatch_worktrees (dispatch_id, repo_id, trust_profile, slot_id, origin_env_id,
+                   lease_expires_at, state, last_contact_ms, sandbox_cgroup_path)
+                 VALUES ('lane-d', 'repo', 'default', 'slot-0', 'env-o', 0, 'failed', 0, '/runs/run-lane');
+                 INSERT INTO remote_commands (command_id, mission_id, lane_id, peer_env_id, owner_epoch,
+                   dispatch_fence, lease_id, lease_fence, state, updated_cursor, sandbox_cgroup_path)
+                 VALUES ('c-unbound', '', 'l1', 'env-o', 1, 1, 'lease', 1, 'exited', 0, '/runs/run-cmd-c');",
+                begun.dispatch_id
+            ),
+        )
+        .await;
+        assert_eq!(
+            ledgered_runs(&fx.daemon).await.expect("rows"),
+            HashSet::from(
+                ["/runs/run-git-p", "/runs/run-lane", "/runs/run-cmd-c"].map(PathBuf::from)
+            )
+        );
     }
 
     /// Tests that boot lanes or strand a run share one runs root under plain `cargo test`.

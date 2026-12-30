@@ -275,13 +275,17 @@ pub struct RunCgroup {
 impl RunCgroup {
     /// Accepts only `run-*` directly under the delegated `akortd-runs`, so a ledger row can't aim elsewhere.
     pub fn at(path: &Path) -> Result<Self, DaemonError> {
-        let root = CgroupRoot::get()?;
+        Self::within(&CgroupRoot::get()?.runs, path)
+    }
+
+    /// Checks the path alone, before anything is read from or written to it.
+    fn within(runs: &Path, path: &Path) -> Result<Self, DaemonError> {
         let valid_name = path
             .file_name()
             .and_then(|name| name.to_str())
             .and_then(|name| name.strip_prefix("run-"))
             .is_some_and(valid_run_id);
-        if path.parent() != Some(root.runs.as_path()) || !valid_name {
+        if path.parent() != Some(runs) || !valid_name {
             return Err(containment(format!(
                 "{} is not a run cgroup",
                 path.display()
@@ -927,8 +931,15 @@ impl LaneLauncher {
     pub fn unowned_populated_runs(
         ledgered: &std::collections::HashSet<PathBuf>,
     ) -> Result<Vec<PathBuf>, DaemonError> {
+        Self::unowned_populated_runs_in(&CgroupRoot::get()?.runs, ledgered)
+    }
+
+    fn unowned_populated_runs_in(
+        runs: &Path,
+        ledgered: &std::collections::HashSet<PathBuf>,
+    ) -> Result<Vec<PathBuf>, DaemonError> {
         let mut unowned = Vec::new();
-        for entry in std::fs::read_dir(&CgroupRoot::get()?.runs)? {
+        for entry in std::fs::read_dir(runs)? {
             let path = entry?.path();
             let lane_run = path
                 .file_name()
@@ -1477,6 +1488,80 @@ mod tests {
 
     fn run_id() -> String {
         uuid::Uuid::now_v7().simple().to_string()
+    }
+
+    /// A plain directory standing in for the runs root; removed on drop.
+    struct FakeRuns(PathBuf);
+
+    impl FakeRuns {
+        fn new() -> Self {
+            let root = std::env::temp_dir().join(format!("akort-runs-{}", run_id()));
+            std::fs::create_dir(&root).expect("runs root");
+            Self(root)
+        }
+
+        fn add(&self, name: &str, events: Option<&str>) -> PathBuf {
+            let path = self.0.join(name);
+            std::fs::create_dir(&path).expect("run");
+            if let Some(events) = events {
+                std::fs::write(path.join("cgroup.events"), events).expect("events");
+            }
+            path
+        }
+    }
+
+    impl Drop for FakeRuns {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    const POPULATED: Option<&str> = Some("populated 1\nfrozen 0\n");
+    const EMPTY: Option<&str> = Some("populated 0\nfrozen 0\n");
+
+    #[test]
+    fn the_unowned_run_scan_picks_only_populated_lane_runs_without_a_row() {
+        let runs = FakeRuns::new();
+        let owned = runs.add("run-owned", POPULATED);
+        let second = runs.add("run-cmd-b", POPULATED);
+        let first = runs.add("run-cmd-a", POPULATED);
+        runs.add("run-empty", EMPTY);
+        runs.add("run-git-claim-1", POPULATED);
+        runs.add("other", POPULATED);
+        let ledgered = std::collections::HashSet::from([owned]);
+        assert_eq!(
+            LaneLauncher::unowned_populated_runs_in(&runs.0, &ledgered).expect("scan"),
+            [first, second]
+        );
+    }
+
+    #[test]
+    fn the_unowned_run_scan_refuses_a_run_it_cannot_read() {
+        let runs = FakeRuns::new();
+        runs.add("run-unreadable", None);
+        let none = std::collections::HashSet::new();
+        assert!(LaneLauncher::unowned_populated_runs_in(&runs.0, &none).is_err());
+        assert!(LaneLauncher::unowned_populated_runs_in(&runs.0.join("absent"), &none).is_err());
+    }
+
+    #[test]
+    fn a_run_cgroup_is_accepted_only_directly_under_the_runs_root() {
+        let runs = Path::new("/sys/fs/cgroup/unit/akortd-runs");
+        assert!(RunCgroup::within(runs, &runs.join("run-cmd-c1")).is_ok());
+        for refused in [
+            "/sys/fs/cgroup/unit/run-cmd-c1",
+            "/sys/fs/cgroup/unit/akortd-runs",
+            "/sys/fs/cgroup/unit/akortd-runs/cmd-c1",
+            "/sys/fs/cgroup/unit/akortd-runs/run-",
+            "/sys/fs/cgroup/unit/akortd-runs/run-a/run-b",
+            "/sys/fs/cgroup/unit/akortd-runs/run-../run-b",
+            "/sys/fs/cgroup/other/akortd-runs/run-cmd-c1",
+        ] {
+            assert!(
+                RunCgroup::within(runs, Path::new(refused)).is_err(),
+                "{refused}"
+            );
+        }
     }
 
     const LIMITS: RunLimits = RunLimits {

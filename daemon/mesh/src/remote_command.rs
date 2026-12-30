@@ -1301,6 +1301,66 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn boot_selects_runs_without_a_dispatch_and_never_signals_outside_the_runs_root() {
+        let fx = fixture().await;
+        let outside = fx.root.join("run-cmd-outside");
+        std::fs::create_dir(&outside).expect("a stand-in cgroup");
+        std::fs::write(outside.join("cgroup.events"), "populated 1\n").expect("events");
+        let path = outside.to_string_lossy().into_owned();
+        fx.daemon
+            .host(move |tx| {
+                for (id, dispatch, path) in [
+                    ("c-bound", Some("d1"), Some(&path)),
+                    ("c-pathless", None, None),
+                    ("c-unbound", None, Some(&path)),
+                ] {
+                    tx.sql()
+                        .execute(
+                            "INSERT INTO remote_commands (command_id, mission_id, lane_id, peer_env_id, owner_epoch,
+                               dispatch_fence, lease_id, lease_fence, state, updated_cursor, dispatch_id,
+                               sandbox_cgroup_path, sandbox_boot_id, sandbox_proc_state)
+                             VALUES (?1, '', 'l1', ?2, 1, 3, 'x', 1, 'running', 0, ?3, ?4, 'fake-boot-0', 'running')",
+                            params![id, ORIGIN, dispatch, path],
+                        )
+                        .map_err(|_| issue(IssueCode::InvalidArgument))?;
+                }
+                Ok(())
+            })
+            .await
+            .expect("host")
+            .expect("seed");
+
+        let selected: Vec<_> = fx
+            .daemon
+            .query_ledger(|sql| Ok(unproven(sql, None)?))
+            .await
+            .expect("runs")
+            .into_iter()
+            .map(|(id, dispatch, identity)| (id, dispatch, identity.cgroup_path))
+            .collect();
+        assert_eq!(
+            selected,
+            [
+                ("c-bound".to_owned(), Some("d1".to_owned()), outside.clone()),
+                ("c-unbound".to_owned(), None, outside.clone()),
+            ]
+        );
+
+        let report = boot_reconcile(&fx.daemon).await.expect("reconcile");
+        assert!(
+            !outside.join("cgroup.kill").exists(),
+            "a path outside the runs root is never signalled"
+        );
+        assert_eq!(report.unproven, ["d1"]);
+        assert_eq!(report.unbound, ["c-pathless", "c-unbound"]);
+        let refused = report.require_bound().expect_err("refused").to_string();
+        assert!(
+            refused.ends_with("dispatch: c-pathless, c-unbound"),
+            "{refused}"
+        );
+    }
+
     fn grant(fx: &Fx, ttl_ms: u64) -> ReadAuthorized {
         ReadAuthorized {
             device_id: "phone".into(),
