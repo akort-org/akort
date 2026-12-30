@@ -1047,9 +1047,7 @@ mod wave4 {
             r#ref: ref_of("design_artifact", id, revision),
             plan_id: "plan-1".into(),
             node_id: node_id.into(),
-            source: Some(v1::design_artifact::Source::Path(
-                "ui/flow.akort.design.json".into(),
-            )),
+            source: Some(v1::design_artifact::Source::Path("ui/flow.akd".into())),
             content_digest: digest(),
             revision,
         }
@@ -1945,12 +1943,12 @@ mod wave4 {
             Some(NODE_MAP_VIEW)
         );
 
-        done(store.attach_design_path(NODE_MAP_VIEW, "ui/flow.akort.design.json", &digest())).await;
+        done(store.attach_design_path(NODE_MAP_VIEW, "ui/flow.akd", &digest())).await;
         let request: v1::AttachDesignRequest = last_decoded(&state, "attach_design");
         assert_eq!(
             request.source,
             Some(v1::attach_design_request::Source::Path(
-                "ui/flow.akort.design.json".into()
+                "ui/flow.akd".into()
             ))
         );
         assert_eq!(request.content_digest, digest());

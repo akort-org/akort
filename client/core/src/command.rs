@@ -1631,8 +1631,7 @@ mod tests {
             )
             .unwrap(),
             Command::adopt_agent(meta(), "agent-1").unwrap(),
-            Command::attach_design_path(meta(), "designs/flow.akort.design.json", digest())
-                .unwrap(),
+            Command::attach_design_path(meta(), "designs/flow.akd", digest()).unwrap(),
             Command::attach_design_external(meta(), "fig://flow", digest()).unwrap(),
             Command::approve_design(meta(), 1, digest()).unwrap(),
             Command::revise_design(meta(), 1, "tighten layout").unwrap(),
@@ -1819,9 +1818,7 @@ mod tests {
         assert!(Command::revoke_thread_read_grant(meta(), "").is_err());
         assert!(Command::adopt_agent(meta(), "").is_err());
         assert!(Command::attach_design_path(meta(), "designs/flow.json", digest()).is_err());
-        assert!(
-            Command::attach_design_path(meta(), "designs/flow.akort.design.json", "bad").is_err()
-        );
+        assert!(Command::attach_design_path(meta(), "designs/flow.akd", "bad").is_err());
         assert!(Command::attach_design_external(meta(), "", digest()).is_err());
         assert!(Command::approve_design(meta(), 0, digest()).is_err());
         assert!(Command::approve_design(meta(), 1, "bad").is_err());

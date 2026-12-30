@@ -1087,9 +1087,7 @@ fn design_artifact(id: &str, node: &str, revision: u64) -> v1::DesignArtifact {
         r#ref: r("design_artifact", id, revision),
         plan_id: "plan-1".into(),
         node_id: node.into(),
-        source: Some(v1::design_artifact::Source::Path(
-            "ui/flow.akort.design.json".into(),
-        )),
+        source: Some(v1::design_artifact::Source::Path("ui/flow.akd".into())),
         content_digest: "b".repeat(64),
         revision,
     }
@@ -2427,17 +2425,14 @@ fn wave4_every_row_budget_and_residency_cap_is_enforced() {
         r#ref: r("design_artifact", "max", 1),
         plan_id: "plan".into(),
         node_id: "node".into(),
-        source: Some(v1::design_artifact::Source::Path(
-            "ui/x.akort.design.json".into(),
-        )),
+        source: Some(v1::design_artifact::Source::Path("ui/x.akd".into())),
         content_digest: "b".repeat(64),
         revision: 1,
     };
     let base = estimate_design_artifact_row_bytes(&artifact);
     artifact.source = Some(v1::design_artifact::Source::Path(format!(
-        "ui/{}{}",
-        "x".repeat(MAX_DESIGN_ARTIFACT_ROW_BYTES - base + 1),
-        akort_proto::DESIGN_FILE_SUFFIX
+        "ui/{}.akd",
+        "x".repeat(MAX_DESIGN_ARTIFACT_ROW_BYTES - base + 1)
     )));
     assert_eq!(
         estimate_design_artifact_row_bytes(&artifact),
@@ -2599,9 +2594,8 @@ fn wave4_every_row_budget_and_residency_cap_is_enforced() {
         let mut row = artifact.clone();
         row.r#ref = r("design_artifact", "over", 1);
         if let Some(v1::design_artifact::Source::Path(path)) = row.source.as_mut() {
-            let suffix = akort_proto::DESIGN_FILE_SUFFIX;
-            let stem = path.strip_suffix(suffix).unwrap().to_owned();
-            *path = format!("{stem}xx{suffix}");
+            let stem = path.strip_suffix(".akd").unwrap();
+            *path = format!("{stem}xx.akd");
         }
         assert!(estimate_design_artifact_row_bytes(&row) > MAX_DESIGN_ARTIFACT_ROW_BYTES);
         let before = view.design_artifacts.clone();
