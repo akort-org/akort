@@ -318,7 +318,6 @@ pub fn branch_request(worktree: &Path, include_untracked: bool) -> v1::DispatchB
         trust_profile: "default".into(),
         worktree_path: worktree.to_string_lossy().into_owned(),
         include_untracked,
-        ..Default::default()
     }
 }
 

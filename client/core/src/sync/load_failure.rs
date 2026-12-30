@@ -10,7 +10,7 @@ use crate::{ClientError, v1};
 #[derive(Debug)]
 pub(crate) enum LoadFailure {
     /// The interest has failed; the host may stop its changes.
-    Stop(v1::ClientFrame),
+    Stop(Box<v1::ClientFrame>),
     /// Load again after the backoff of this attempt, unless the generation has changed by then.
     Retry { attempt: u32 },
 }
@@ -33,9 +33,9 @@ impl InterestTable {
                 interest_id: interest_id.to_owned(),
                 generation,
             };
-            return Some(LoadFailure::Stop(v1::ClientFrame {
+            return Some(LoadFailure::Stop(Box::new(v1::ClientFrame {
                 frame: Some(ClientFrameKind::Close(close)),
-            }));
+            })));
         }
         interest.discard_buffer();
         interest.failed_loads = interest.failed_loads.saturating_add(1);

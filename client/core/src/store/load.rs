@@ -106,7 +106,7 @@ impl Inner {
             None => {}
             Some(LoadFailure::Stop(frame)) => {
                 tracing::error!(%error, interest = %interest_id, "snapshot load failed for good; the next connection tries again");
-                state.send(frame);
+                state.send(*frame);
                 self.publish(&mut state);
             }
             Some(LoadFailure::Retry { attempt }) => {

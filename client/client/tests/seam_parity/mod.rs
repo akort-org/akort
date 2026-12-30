@@ -12003,7 +12003,6 @@ async fn r5_commands_parity_scenario(b: Backend) -> R5CommandsObs {
             worktree_path: String::new(),
             trust_profile: "default".into(),
             include_untracked: false,
-            ..Default::default()
         })
         .await,
     );
