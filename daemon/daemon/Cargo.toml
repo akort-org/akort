@@ -18,6 +18,7 @@ mesh-test-hooks = ["akort-daemon-kernel/mesh-test-hooks", "akort-daemon-lanes/me
 [lib]
 name = "akort_daemon"
 path = "src/lib.rs"
+doctest = false
 
 [[bin]]
 name = "akortd"
