@@ -738,9 +738,9 @@ public protocol MobileHostsProtocol: AnyObject, Sendable {
      */
     func forgetHost(envId: String) throws 
     
-    func host(envId: String)  -> MobileHost?
+    func host(envId: String) throws  -> MobileHost?
     
-    func hosts()  -> [MobileHost]
+    func hosts() throws  -> [MobileHost]
     
     /**
      * Drops a pairing that was never confirmed; the host never enrolled this device.
@@ -974,8 +974,8 @@ open func forgetHost(envId: String)throws   {try rustCallWithError(FfiConverterT
 }
 }
     
-open func host(envId: String) -> MobileHost?  {
-    return try!  FfiConverterOptionTypeMobileHost.lift(try! rustCall() {
+open func host(envId: String)throws  -> MobileHost?  {
+    return try  FfiConverterOptionTypeMobileHost.lift(try rustCallWithError(FfiConverterTypeMobileError_lift) {
         uniffiCallStatus in
     uniffi_akort_mobile_ffi_fn_method_mobilehosts_host(
             self.uniffiCloneHandle(),
@@ -984,8 +984,8 @@ open func host(envId: String) -> MobileHost?  {
 })
 }
     
-open func hosts() -> [MobileHost]  {
-    return try!  FfiConverterSequenceTypeMobileHost.lift(try! rustCall() {
+open func hosts()throws  -> [MobileHost]  {
+    return try  FfiConverterSequenceTypeMobileHost.lift(try rustCallWithError(FfiConverterTypeMobileError_lift) {
         uniffiCallStatus in
     uniffi_akort_mobile_ffi_fn_method_mobilehosts_hosts(
             self.uniffiCloneHandle(),uniffiCallStatus
@@ -4497,9 +4497,10 @@ public struct MobileHost: Equatable, Hashable {
     public var modes: MobileHostModes
     /**
      * Actions queued under an enrollment that re-confirmation replaced. They are never sent: review them
-     * with `retired_intents` and cancel them with `discard_retired_intents`.
+     * with `retired_intents` and cancel them with `discard_retired_intents`. `None` when they cannot be
+     * read, so unsent messages may exist; `retired_intents` then returns the storage error.
      */
-    public var retiredIntentCount: UInt64
+    public var retiredIntentCount: UInt64?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
@@ -4512,8 +4513,9 @@ public struct MobileHost: Equatable, Hashable {
          */deviceFingerprint: String, originFingerprint: String, spkiFingerprint: String?, scopes: [String], pairedAtMs: Int64, status: MobileHostStatus, modes: MobileHostModes, 
         /**
          * Actions queued under an enrollment that re-confirmation replaced. They are never sent: review them
-         * with `retired_intents` and cancel them with `discard_retired_intents`.
-         */retiredIntentCount: UInt64) {
+         * with `retired_intents` and cancel them with `discard_retired_intents`. `None` when they cannot be
+         * read, so unsent messages may exist; `retired_intents` then returns the storage error.
+         */retiredIntentCount: UInt64?) {
         self.envId = envId
         self.address = address
         self.deviceId = deviceId
@@ -4553,7 +4555,7 @@ public struct FfiConverterTypeMobileHost: FfiConverterRustBuffer {
                 pairedAtMs: FfiConverterInt64.read(from: &buf), 
                 status: FfiConverterTypeMobileHostStatus.read(from: &buf), 
                 modes: FfiConverterTypeMobileHostModes.read(from: &buf), 
-                retiredIntentCount: FfiConverterUInt64.read(from: &buf)
+                retiredIntentCount: FfiConverterOptionUInt64.read(from: &buf)
         )
     }
 
@@ -4568,7 +4570,7 @@ public struct FfiConverterTypeMobileHost: FfiConverterRustBuffer {
         FfiConverterInt64.write(value.pairedAtMs, into: &buf)
         FfiConverterTypeMobileHostStatus.write(value.status, into: &buf)
         FfiConverterTypeMobileHostModes.write(value.modes, into: &buf)
-        FfiConverterUInt64.write(value.retiredIntentCount, into: &buf)
+        FfiConverterOptionUInt64.write(value.retiredIntentCount, into: &buf)
     }
 }
 
@@ -9334,7 +9336,8 @@ public enum MobileHostStatus: Equatable, Hashable {
     
     case ready
     /**
-     * The host's TLS key changed without a signed rotation; pair again to re-confirm it.
+     * The host's TLS key changed without a signed rotation, or this device lost its enrollment keys; pair
+     * again to re-confirm it.
      */
     case reconfirmRequired
 
@@ -12764,10 +12767,10 @@ private let initializationResult: InitializationResult = {
     if (uniffi_akort_mobile_ffi_checksum_method_mobilehosts_forget_host() != 4664) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_akort_mobile_ffi_checksum_method_mobilehosts_host() != 52461) {
+    if (uniffi_akort_mobile_ffi_checksum_method_mobilehosts_host() != 60197) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_akort_mobile_ffi_checksum_method_mobilehosts_hosts() != 56109) {
+    if (uniffi_akort_mobile_ffi_checksum_method_mobilehosts_hosts() != 11689) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_akort_mobile_ffi_checksum_method_mobilehosts_reject_pairing() != 54126) {

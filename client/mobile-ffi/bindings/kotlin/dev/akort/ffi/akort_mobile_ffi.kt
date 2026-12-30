@@ -1384,10 +1384,10 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_akort_mobile_ffi_checksum_method_mobilehosts_forget_host() and 0xFFFF) != 4664) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_akort_mobile_ffi_checksum_method_mobilehosts_host() and 0xFFFF) != 52461) {
+    if ((lib.uniffi_akort_mobile_ffi_checksum_method_mobilehosts_host() and 0xFFFF) != 60197) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_akort_mobile_ffi_checksum_method_mobilehosts_hosts() and 0xFFFF) != 56109) {
+    if ((lib.uniffi_akort_mobile_ffi_checksum_method_mobilehosts_hosts() and 0xFFFF) != 11689) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_akort_mobile_ffi_checksum_method_mobilehosts_reject_pairing() and 0xFFFF) != 54126) {
@@ -2578,10 +2578,11 @@ open class MobileHosts: Disposable, AutoCloseable, MobileHostsInterface
     
     
 
-    override fun `host`(`envId`: kotlin.String): MobileHost? {
+    
+    @Throws(MobileException::class)override fun `host`(`envId`: kotlin.String): MobileHost? {
             return FfiConverterOptionalTypeMobileHost.lift(
     callWithHandle {
-    uniffiRustCall() { _status ->
+    uniffiRustCallWithError(MobileException) { _status ->
     UniffiLib.uniffi_akort_mobile_ffi_fn_method_mobilehosts_host(
         it,
         
@@ -2592,10 +2593,11 @@ open class MobileHosts: Disposable, AutoCloseable, MobileHostsInterface
     }
     
 
-    override fun `hosts`(): List<MobileHost> {
+    
+    @Throws(MobileException::class)override fun `hosts`(): List<MobileHost> {
             return FfiConverterSequenceTypeMobileHost.lift(
     callWithHandle {
-    uniffiRustCall() { _status ->
+    uniffiRustCallWithError(MobileException) { _status ->
     UniffiLib.uniffi_akort_mobile_ffi_fn_method_mobilehosts_hosts(
         it,
         _status)
@@ -6411,9 +6413,10 @@ data class MobileHost (
     , 
     /**
      * Actions queued under an enrollment that re-confirmation replaced. They are never sent: review them
-     * with `retired_intents` and cancel them with `discard_retired_intents`.
+     * with `retired_intents` and cancel them with `discard_retired_intents`. `None` when they cannot be
+     * read, so unsent messages may exist; `retired_intents` then returns the storage error.
      */
-    var `retiredIntentCount`: kotlin.ULong
+    var `retiredIntentCount`: kotlin.ULong?
     
 ){
     
@@ -6440,7 +6443,7 @@ public object FfiConverterTypeMobileHost: FfiConverterRustBuffer<MobileHost> {
             FfiConverterLong.read(buf),
             FfiConverterTypeMobileHostStatus.read(buf),
             FfiConverterTypeMobileHostModes.read(buf),
-            FfiConverterULong.read(buf),
+            FfiConverterOptionalULong.read(buf),
         )
     }
 
@@ -6455,7 +6458,7 @@ public object FfiConverterTypeMobileHost: FfiConverterRustBuffer<MobileHost> {
             FfiConverterLong.allocationSize(value.`pairedAtMs`) +
             FfiConverterTypeMobileHostStatus.allocationSize(value.`status`) +
             FfiConverterTypeMobileHostModes.allocationSize(value.`modes`) +
-            FfiConverterULong.allocationSize(value.`retiredIntentCount`)
+            FfiConverterOptionalULong.allocationSize(value.`retiredIntentCount`)
     )
 
     override fun write(value: MobileHost, buf: ByteBuffer) {
@@ -6469,7 +6472,7 @@ public object FfiConverterTypeMobileHost: FfiConverterRustBuffer<MobileHost> {
             FfiConverterLong.write(value.`pairedAtMs`, buf)
             FfiConverterTypeMobileHostStatus.write(value.`status`, buf)
             FfiConverterTypeMobileHostModes.write(value.`modes`, buf)
-            FfiConverterULong.write(value.`retiredIntentCount`, buf)
+            FfiConverterOptionalULong.write(value.`retiredIntentCount`, buf)
     }
 }
 
@@ -10338,7 +10341,8 @@ enum class MobileHostStatus {
     
     READY,
     /**
-     * The host's TLS key changed without a signed rotation; pair again to re-confirm it.
+     * The host's TLS key changed without a signed rotation, or this device lost its enrollment keys; pair
+     * again to re-confirm it.
      */
     RECONFIRM_REQUIRED;
 
