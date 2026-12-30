@@ -37,9 +37,20 @@ pub fn effective_limits(
     };
     let limits = DesignLimits::resolve_with_manifest(&caller, false, wanted.as_ref());
     let raised = DesignLimits::resolve_with_manifest(&caller, true, wanted.as_ref());
+    // Our caps for these two are below the engine defaults, where the engine never raises them.
+    let above_our_caps = manifest
+        .and_then(|manifest| manifest.manifest.limits.as_ref())
+        .is_some_and(|wanted| {
+            wanted
+                .max_render_pixels
+                .is_some_and(|n| n > caller.max_render_pixels)
+                || wanted
+                    .max_peak_request_bytes
+                    .is_some_and(|n| n > caller.max_peak_request_bytes)
+        });
     Ok(EffectiveLimits {
         limits,
-        manifest_ignored: limits != raised,
+        manifest_ignored: above_our_caps || limits != raised,
     })
 }
 
@@ -66,5 +77,21 @@ mod tests {
         assert!(higher.manifest_ignored);
 
         assert_eq!(effective_limits(None).unwrap().limits, default);
+    }
+
+    #[test]
+    fn asking_for_more_than_our_lowered_caps_is_reported() {
+        for (field, cap) in [
+            ("max_render_pixels", MAX_RENDER_PIXELS),
+            ("max_peak_request_bytes", MAX_PEAK_REQUEST_BYTES as u64),
+        ] {
+            for (value, is_ignored) in [(cap, false), (cap + 1, true)] {
+                let raw = format!("name = \"p\"\n\n[limits]\n{field} = {value}\n");
+                let effective =
+                    effective_limits(Some(&parse_manifest_toml(&raw).unwrap())).unwrap();
+                assert_eq!(effective.manifest_ignored, is_ignored, "{field} = {value}");
+                assert_eq!(effective.limits, engine_config().limits);
+            }
+        }
     }
 }
