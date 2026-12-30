@@ -419,7 +419,7 @@ async fn a_route_dispatch_would_refuse_is_never_pinned() {
     assert_eq!(rig.1.delivered_turns().len(), 1);
 }
 
-/// Sends, then takes the pin away as an older daemon would have left it; `keep_origin` keeps the recorded fence.
+/// Sends, then takes the pin away; `keep_origin` keeps the recorded fence, else the send is fenced to the unpinned agent.
 async fn strand_send(d: &Arc<AkortDaemon>, keep_origin: bool) -> Thread {
     connect_only(d, &[ids::HARNESS_CLAUDE]).await;
     let thread = create(d).await;
@@ -428,10 +428,11 @@ async fn strand_send(d: &Arc<AkortDaemon>, keep_origin: bool) -> Thread {
     host(d, move |tx| {
         tx.remove::<v1::Pin>(&agent);
         if !keep_origin {
+            let unpinned = akort_daemon::harness::session_store::turn_fence(tx, &agent);
             let changed = tx.sql().execute(
-                "UPDATE outbox SET payload = CAST(json_remove(CAST(payload AS TEXT), '$.origin') AS BLOB)
+                "UPDATE outbox SET payload = CAST(json_set(CAST(payload AS TEXT), '$.origin', json(?2)) AS BLOB)
                  WHERE kind = 'send_agent' AND target_id = ?1",
-                [&agent],
+                [&agent, &serde_json::to_string(&unpinned).unwrap()],
             );
             assert_eq!(changed.unwrap(), 1);
         }

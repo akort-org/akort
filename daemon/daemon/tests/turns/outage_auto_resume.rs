@@ -361,6 +361,7 @@ fn seed_running(tx: &mut akort_daemon::storage::Tx, n: usize) {
             mission_id: MISSION.into(),
             turn_id: attempt.turn_id.clone(),
             turn_generation: 1,
+            pin_high_water: 1,
             turn_settled: false,
             active_attempt: Some(ActiveAttempt {
                 intent_key: attempt.intent_key,
