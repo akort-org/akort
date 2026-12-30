@@ -96,7 +96,7 @@ artboard "Onboarding Providers" id="screen.onboarding-providers" w=1512 h=960 la
                 }
                 frame "More Copy" id="found.more-copy-20" w=fill h=hug layout=column gap=$tok.space.hair {
                   text "Add another account" id="found.text-18" font="Inter" color=$tok.text.ink auto-resize=width-and-height text-style=@tok.label-md
-                  text "A second Claude, Codex, Antigravity or OpenCode, for example one for work." id="found.text-19" font="Inter" color=$tok.text.muted auto-resize=width-and-height text-style=@tok.app-meta-row
+                  text "A second Claude, Codex, Antigravity or OpenCode, like one for work." id="found.text-19" font="Inter" color=$tok.text.muted auto-resize=width-and-height text-style=@tok.app-meta-row
                 }
                 icon "chevron-right" id="found.icon-21" size=14 color=$tok.text.tertiary
               }

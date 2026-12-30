@@ -204,7 +204,7 @@ fn add_another(view: &StepView, bump: f32, cx: &mut Context<DesktopSession>) -> 
         )
         .child(text_pair(
             "Add another account".to_owned(),
-            format!("A second {}, for example one for work.", either(&labels)),
+            format!("A second {}, like one for work.", either(&labels)),
             TEXT_MUTED,
             bump,
         ))
