@@ -1593,12 +1593,13 @@ fn snapshot_turn_entry(path: &str, text: &str) -> String {
     .to_string()
 }
 
-fn snapshot_project_entry(path: &str, title: &str, detail: &str) -> String {
+fn snapshot_project_entry(path: &str, title: &str, workspace_root: &str) -> String {
     serde_json::json!({
         "source_path": path,
         "item_kind": "project",
         "title": title,
-        "detail": detail,
+        "detail": workspace_root,
+        "workspace_root": workspace_root,
         "project_key": title,
     })
     .to_string()

@@ -35,6 +35,7 @@ const THREADS: &str = "threads";
 const TRANSCRIPT: &str = "transcript";
 const REPO_BINDING_KIND: &str = "repo_binding";
 const DIR_BINDING_KIND: &str = "dir_binding";
+const IMPORTED_WORKSPACE_KIND: &str = "imported_workspace";
 const IMPORT_THREAD_PREFIX: &str = "import-";
 const IMPORT_AUTHOR_PREFIX: &str = "import:v1:";
 
@@ -1644,36 +1645,29 @@ impl World {
         &mut self,
         name: &str,
         path: &str,
+        binding_kind: &str,
         keep_both: bool,
     ) -> (v1::Ref, Option<v1::Ref>) {
-        if !keep_both {
-            if let Some((existing_id, _)) = self
+        if !keep_both
+            && let Some((existing_id, _)) = self
                 .plan_w4
                 .project_roots
                 .iter()
                 .find(|(_, root)| root.as_str() == path)
-                && let Some(proj) = self.projects.get(existing_id)
-            {
-                let r = proj
-                    .r#ref
-                    .clone()
-                    .unwrap_or_else(|| self.r(PROJECTS, existing_id, 1));
-                return (r, None);
-            }
-            if let Some((existing_id, proj)) = self.projects.iter().find(|(_, p)| p.name == name) {
-                let r = proj
-                    .r#ref
-                    .clone()
-                    .unwrap_or_else(|| self.r(PROJECTS, existing_id, 1));
-                return (r, None);
-            }
+            && let Some(proj) = self.projects.get(existing_id)
+        {
+            let r = proj
+                .r#ref
+                .clone()
+                .unwrap_or_else(|| self.r(PROJECTS, existing_id, 1));
+            return (r, None);
         }
         let id = self.next_project_id();
         let project_ref = self.r(PROJECTS, &id, 1);
         let project = v1::Project {
             r#ref: Some(project_ref.clone()),
             name: name.to_owned(),
-            workspace_ref: Some(self.r(REPO_BINDING_KIND, path, 0)),
+            workspace_ref: Some(self.r(binding_kind, path, 0)),
             created_at: ts(self.now),
             settings: None,
         };
@@ -1871,7 +1865,14 @@ impl World {
                 if missions > 0 {
                     return Err(gate(missions));
                 }
-                if self.plan_w4.project_roots.get(project_id) != Some(&row.path) {
+                let root = direct_import_root(row)?;
+                if self
+                    .plan_w4
+                    .project_roots
+                    .get(project_id)
+                    .map(String::as_str)
+                    != Some(root)
+                {
                     return Err(gate(1));
                 }
                 self.plan_w4.project_roots.remove(project_id);
@@ -1958,6 +1959,13 @@ impl World {
         }
         Ok(())
     }
+}
+
+/// The folder a Repo or Dir preview showed; it is committed at that folder and no other.
+fn direct_import_root(row: &ImportRow) -> Result<&str, Rejection> {
+    let item = row.items.first();
+    item.and_then(|item| item.workspace_root.as_deref())
+        .ok_or_else(|| issue(v1::IssueCode::InvalidArgument))
 }
 
 fn requested_mission(ctx: &Ctx) -> Option<String> {
@@ -2201,6 +2209,8 @@ impl Shared {
                 items: vec![v1::ImportItem {
                     r#ref: Some(w.r(ITEMS, &id, 1)),
                     manifest_id: id.clone(),
+                    workspace_root: matches!(kind, SourceKind::Repo | SourceKind::Dir)
+                        .then(|| path.clone()),
                     source_path: path,
                     disposition: Some(disposition as i32),
                     copy_ref: None,
@@ -2336,13 +2346,20 @@ impl Shared {
                         .clone()
                         .or_else(|| scanned.title.clone())
                         .unwrap_or_else(|| item.source_path.clone());
-                    let proj_path = item
-                        .detail
-                        .as_deref()
-                        .unwrap_or(&item.source_path)
-                        .to_owned();
-                    let (proj_ref, maybe_created) =
-                        w.create_import_project_named(&name, &proj_path, keep_both);
+                    let (binding_kind, workspace_id) = match &item.workspace_root {
+                        Some(root) => (REPO_BINDING_KIND, root.clone()),
+                        None => {
+                            let key = item.project_key.as_deref().unwrap_or(&item.source_path);
+                            let id = format!("{}:{key}", row.kind.as_str());
+                            (IMPORTED_WORKSPACE_KIND, id)
+                        }
+                    };
+                    let (proj_ref, maybe_created) = w.create_import_project_named(
+                        &name,
+                        &workspace_id,
+                        binding_kind,
+                        keep_both,
+                    );
                     if let Some(created_ref) = maybe_created {
                         created.push(created_ref);
                     }
@@ -2398,8 +2415,12 @@ impl Shared {
                                         .file_name()
                                         .and_then(|n| n.to_str())
                                         .unwrap_or("Imported");
-                                    let (proj_ref, maybe_created) =
-                                        w.create_import_project_named(name, &row.path, false);
+                                    let (proj_ref, maybe_created) = w.create_import_project_named(
+                                        name,
+                                        &row.path,
+                                        REPO_BINDING_KIND,
+                                        false,
+                                    );
                                     if let Some(created_ref) = maybe_created {
                                         created.push(created_ref);
                                     }
@@ -2439,8 +2460,12 @@ impl Shared {
                 return Ok(w.save_import(&id, row));
             }
             let (copy, created) = match row.kind {
-                SourceKind::Repo => w.create_import_project(&row.path, REPO_BINDING_KIND),
-                SourceKind::Dir => w.create_import_project(&row.path, DIR_BINDING_KIND),
+                SourceKind::Repo => {
+                    w.create_import_project(direct_import_root(&row)?, REPO_BINDING_KIND)
+                }
+                SourceKind::Dir => {
+                    w.create_import_project(direct_import_root(&row)?, DIR_BINDING_KIND)
+                }
                 SourceKind::Session => {
                     let mission_id = row.mission_id.clone();
                     w.create_import_transcript(&id, mission_id.as_deref(), &source)?
@@ -4702,6 +4727,71 @@ mod tests {
     }
 
     #[test]
+    fn a_snapshot_project_is_committed_at_the_root_its_preview_showed() {
+        let (backend, _controls) = ShadowBackend::atlas();
+        let shared = &backend.shared;
+        let entry = |key: &str, root: Option<&str>| {
+            serde_json::json!({
+                "source_path": format!("project:{key}"),
+                "item_kind": "project",
+                "title": "app",
+                "detail": "/repos/detail",
+                "project_key": key,
+                "workspace_root": root,
+            })
+            .to_string()
+        };
+        inject_seed_import_source(
+            &mut shared.world.lock(),
+            "codex".into(),
+            "/src/codex-commit".into(),
+            "fp-commit".into(),
+            "Codex".into(),
+            vec![
+                entry("one", Some("/repos/one")),
+                entry("two", Some("/repos/two")),
+                entry("three", None),
+            ],
+        )
+        .unwrap();
+        let preview = preview_kind(shared, "codex", "/src/codex-commit");
+        let previewed = import_items(shared, &preview);
+        let manifest = preview.result.clone();
+        shared
+            .stage_import(v1::StageImportRequest {
+                meta: meta(v1::Target::default(), 1),
+                manifest_ref: manifest.clone(),
+                duplicate_policy: None,
+                selected_item_ids: Vec::new(),
+            })
+            .unwrap();
+        let committed = shared
+            .commit_import(v1::CommitImportRequest {
+                meta: meta(v1::Target::default(), 2),
+                manifest_ref: manifest,
+            })
+            .unwrap();
+        assert_eq!(committed.phase, COMPLETED);
+        let items = import_items(shared, &preview);
+        let world = shared.world.lock();
+        let workspaces: Vec<v1::Ref> = items
+            .iter()
+            .map(|item| {
+                let id = &item.copy_ref.as_ref().expect("a committed copy").id;
+                world.projects[id].workspace_ref.clone().unwrap()
+            })
+            .collect();
+        for (shown, workspace) in previewed.iter().zip(&workspaces).take(2) {
+            assert_eq!(shown.workspace_root.as_ref(), Some(&workspace.id));
+            assert_eq!(workspace.kind, REPO_BINDING_KIND);
+        }
+        assert_ne!(workspaces[0].id, workspaces[1].id, "one title, two folders");
+        assert_eq!(previewed[2].workspace_root, None);
+        assert_eq!(workspaces[2].kind, IMPORTED_WORKSPACE_KIND);
+        assert_eq!(workspaces[2].id, "codex:three");
+    }
+
+    #[test]
     fn repo_import_previews_stages_commits_and_removes_its_project() {
         let (backend, _controls) = ShadowBackend::atlas();
         let shared = &backend.shared;
@@ -4726,6 +4816,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(outcome(&preview), (COMPLETED, None, 1));
+        let previewed_root = import_items(shared, &preview)[0].workspace_root.clone();
         let manifest = preview.result.clone();
         let staged = shared
             .stage_import(v1::StageImportRequest {
@@ -4755,7 +4846,9 @@ mod tests {
         assert_eq!(committed.phase, COMPLETED);
         let copy = committed.result.clone().unwrap();
         assert_eq!(copy.kind, PROJECTS);
-        assert!(shared.world.lock().projects.contains_key(&copy.id));
+        assert_eq!(previewed_root.as_deref(), Some("/src/atlas-copy"));
+        let workspace = shared.world.lock().projects[&copy.id].workspace_ref.clone();
+        assert_eq!(workspace.map(|w| w.id), previewed_root);
 
         let removed = shared
             .remove_import(v1::RemoveImportRequest {
@@ -4792,6 +4885,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(outcome(&preview), (COMPLETED, None, 1));
+        let previewed_root = import_items(shared, &preview)[0].workspace_root.clone();
         let manifest = preview.result.clone();
         let staged = shared
             .stage_import(v1::StageImportRequest {
@@ -4817,6 +4911,7 @@ mod tests {
             .unwrap();
         assert_eq!(ws_ref.kind, DIR_BINDING_KIND);
         assert_eq!(ws_ref.id, "/src/plain-notes");
+        assert_eq!(Some(ws_ref.id), previewed_root);
         let removed = shared
             .remove_import(v1::RemoveImportRequest {
                 meta: meta(none, 3),
