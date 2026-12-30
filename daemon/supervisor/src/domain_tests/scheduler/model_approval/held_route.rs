@@ -16,7 +16,7 @@ async fn holds(daemon: &AkortDaemon, agent: &str) -> Vec<String> {
     labels
 }
 
-async fn set_paused(daemon: &AkortDaemon, paused: bool) {
+pub(super) async fn set_paused(daemon: &AkortDaemon, paused: bool) {
     let revision = daemon.read(|s| {
         let mission = s.get::<v1::Mission>(ids::MISSION_LIVE).expect("mission");
         mission.r#ref.as_ref().expect("ref").revision

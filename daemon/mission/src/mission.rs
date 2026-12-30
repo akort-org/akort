@@ -34,6 +34,8 @@ use crate::scheduler;
 use crate::state::{ActiveAttempt, AgentMeta, DaemonState, MissionMeta, agent_state, ref_id};
 use crate::storage::{Accepted, Decision, Tx, blob_payload};
 
+use self::start_gate::{Start, StartWait};
+
 mod attachments;
 mod auto_pin;
 pub mod blockers;
@@ -42,6 +44,7 @@ pub mod control;
 pub mod delivery;
 mod queueing;
 pub mod rotation;
+pub(crate) mod start_gate;
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub mod test_support;
@@ -52,7 +55,7 @@ pub mod waves;
 pub(crate) use auto_pin::pin_best_route;
 #[doc(hidden)]
 pub use delivery::send;
-pub(crate) use queueing::{intent_parked, park_spawn_task};
+pub(crate) use queueing::{claimed_item_waits, park_spawn_task};
 
 pub fn cancel_intent_key(attempt_intent_key: &str) -> String {
     format!("cancel:{attempt_intent_key}")
@@ -996,7 +999,7 @@ pub fn edit_queue(tx: &mut Tx, request: &v1::EditQueueRequest) -> Decision {
             .find(|(_, a)| a.thread_id == thread_id)
             .map(|(id, _)| id.clone())
     {
-        delivery::promote_next_queued_send(tx, &agent_id, true)?;
+        delivery::start_queued_work(tx, &agent_id)?;
         if let Some(updated) = tx.get::<v1::QueueItem>(&request.item_id) {
             rev = revision(&updated.r#ref);
             result = updated.r#ref.clone();
@@ -1184,7 +1187,7 @@ pub fn steer(tx: &mut Tx, request: &v1::SteerRequest) -> Decision {
         payload_bytes,
     );
     if let Some(item_id) = promoted_item_id {
-        queueing::claim_item(tx, &agent_id, &item_id, command_id)?;
+        queueing::claim_item(tx, &agent_id, &item_id, command_id, Start::JoinTurn)?;
     }
     tx.put(item);
     Ok(Accepted::intent(turn_generation, result))
@@ -2213,10 +2216,8 @@ pub fn steer_fence_in_tx(
     if agent_dispatch_held(tx, agent_id)? {
         return Ok(Some(SteerFence::Wait("the agent is held".into())));
     }
-    if queueing::intent_parked(tx, agent_id, intent_key)? {
-        return Ok(Some(SteerFence::Wait(
-            "the agent waits on an owner card".into(),
-        )));
+    if let Some(wait) = queueing::claimed_item_waits(tx, agent_id, intent_key)? {
+        return Ok(Some(SteerFence::Wait(wait.reason())));
     }
     let live = tx
         .internal_ref()
@@ -3001,7 +3002,7 @@ pub enum IntentClaim {
     Claimed(Box<ClaimedAgentIntent>, DispatchAuthorization),
     Cold,
     Blocked(DispatchBlock),
-    /// Settled failed, never re-authorized: its turn or pin has moved, or its queued item went back to wait for an owner card.
+    /// Settled failed, never re-authorized: its turn or pin has moved, or its queued item went back to the queue to wait.
     Stale,
     /// Another drain claimed or settled it first.
     Gone,
@@ -3065,9 +3066,10 @@ pub fn claim_intent(
         };
         return Ok(IntentClaim::Claimed(Box::new(intent), auth));
     }
-    if queueing::intent_parked(tx, &intent.dispatch.agent_id, intent_key)? {
+    let waits = queueing::claimed_item_waits(tx, &intent.dispatch.agent_id, intent_key)?;
+    if let Some(wait) = waits.filter(StartWait::returns_claim) {
         take_pending(tx, intent_key, next_gen)?;
-        queueing::withdraw_parked(tx, intent.settlement())?;
+        queueing::withdraw(tx, intent.settlement(), &wait)?;
         return Ok(IntentClaim::Stale);
     }
     // Never two runtimes for one agent: nothing new starts on any route while any of its sessions is held.
@@ -3141,7 +3143,7 @@ pub fn claim_intent(
 }
 
 /// The dispatch-time revalidation tx: a still-authorized Send takes the system inbox as it stands now.
-/// `Ok(None)` retires a wake Send with nothing left to deliver, or queued work whose agent now waits on an owner card.
+/// `Ok(None)` retires a wake Send with nothing left to deliver, or queued work that may not start any more.
 #[doc(hidden)]
 pub fn revalidate_for_dispatch(
     tx: &mut Tx,
@@ -3168,8 +3170,9 @@ pub fn revalidate_for_dispatch(
             false => Err(DispatchBlock::FenceMoved),
         });
     }
-    if queueing::intent_parked(tx, &item.dispatch.agent_id, &intent_key)? {
-        return Ok(match queueing::withdraw_parked(tx, item.settlement())? {
+    let waits = queueing::claimed_item_waits(tx, &item.dispatch.agent_id, &intent_key)?;
+    if let Some(wait) = waits.filter(StartWait::returns_claim) {
+        return Ok(match queueing::withdraw(tx, item.settlement(), &wait)? {
             true => Ok(None),
             false => Err(DispatchBlock::FenceMoved),
         });
@@ -3656,11 +3659,11 @@ fn fail_claim(
     // A failed restart's turn is settled right after, and that settlement retries.
     let retries = s.restart_turn.is_none();
     let from_queue = s.promoted_item_id.is_some();
-    // A stale fence or an owner card proves the item never ran, so it returns to the queue as it was.
+    // A stale fence or a reason to wait proves the item never ran, so it returns to the queue as it was.
     let returns = [IssueCode::StaleTurn, IssueCode::GateBlocked]
         .iter()
         .any(|code| failure.code == Some(*code as i32));
-    let parked = scheduler::agent_parked(tx, &s.agent_id);
+    let withdrawn = failure.code == Some(IssueCode::GateBlocked as i32);
     if let Some(qid) = s.promoted_item_id
         && let Some(mut q) = tx.get::<v1::QueueItem>(&qid).cloned()
         && (q.claim_id.as_deref() == Some(s.command_id.as_str())
@@ -3670,7 +3673,7 @@ fn fail_claim(
         q.r#ref = Some(tx.make_ref("queue", &qid, next_rev));
         q.claim_id = None;
         let hold_send_failure = s.started_turn.is_some() && !returns;
-        q.held |= (s.hold_promoted && !parked) || hold_send_failure;
+        q.held |= (s.hold_promoted && !withdrawn) || hold_send_failure;
         tx.put(q);
     }
     if let Some((thread_id, draft)) = s.draft {
@@ -3701,6 +3704,9 @@ fn fail_claim(
     );
     if retries {
         blockers::retry_parked_route(tx, &agent_id)?;
+        if from_queue && returns {
+            delivery::start_queued_work(tx, &agent_id)?;
+        }
     }
     Ok(true)
 }

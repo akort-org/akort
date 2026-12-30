@@ -79,7 +79,7 @@ pub(super) fn owner_meta(target: v1::Target, expected_revision: u64) -> Option<v
 }
 
 /// Steers `agent`'s current turn with a queued item (`Ok`) or the owner's own staged text (`Err`).
-async fn steer(
+pub(super) async fn steer(
     daemon: &AkortDaemon,
     agent: &str,
     method: v1::SteerMethod,
@@ -151,7 +151,7 @@ pub(super) async fn turn_end_hook(daemon: &AkortDaemon, agent: &str) {
 }
 
 /// Claims `agent`'s only undelivered Send or Steer the way the outbox worker does.
-async fn claim(
+pub(super) async fn claim(
     daemon: &AkortDaemon,
     agent: &str,
 ) -> (String, Box<ClaimedAgentIntent>, DispatchAuthorization) {
@@ -306,6 +306,8 @@ async fn a_card_raised_after_the_claim_takes_the_queued_item_back() {
         assert_eq!(send_outbox_count(&daemon, &reviewer).await, 0);
 
         decide(&daemon, &reviewer, true).await;
+        // The steered turn is still open; its end starts the item it gave back.
+        turn_end_hook(&daemon, &reviewer).await;
         let started = queue(&daemon, &reviewer);
         assert_eq!(started[0].0.id, task);
         assert_eq!((started[0].2, started[1].2), (true, false));

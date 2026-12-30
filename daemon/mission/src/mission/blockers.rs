@@ -3,12 +3,11 @@
 use akort_proto::v1;
 use akort_proto::v1::{AgentState, IssueCode};
 
-use super::{
-    bump, delivery, mission_of_agent, pause_phase, refresh_mission, set_agent_state, waves,
-};
+use super::start_gate::{self, Start, StartWait, start_waits};
+use super::{bump, delivery, mission_of_agent, refresh_mission, set_agent_state, waves};
 use crate::clock::ts;
 use crate::error::{DaemonError, Rejection, issue};
-use crate::scheduler::{self, ParkedRoute};
+use crate::scheduler;
 use crate::state::{agent_state, ref_id};
 use crate::storage::Tx;
 
@@ -36,7 +35,7 @@ pub fn close_request(
     let closed = request.r#ref.clone();
     let source = request.source_id.clone();
     tx.put(request.clone());
-    if !has_open_blocker(tx, &source) {
+    if !start_gate::has_open_request(tx, &source) {
         release(tx, &source, &request, notice)?;
     }
     if let Some(mission_id) = mission_of_agent(tx.state(), &source) {
@@ -45,35 +44,34 @@ pub fn close_request(
     Ok(closed)
 }
 
-pub(crate) fn has_open_blocker(tx: &Tx, agent_id: &str) -> bool {
-    tx.rows::<v1::OwnerRequest>()
-        .values()
-        .any(|open| open.source_id == agent_id && open.blocking && open.resolution.is_none())
+/// What became of the agent's parked route.
+enum Settled {
+    /// None is parked.
+    Absent,
+    /// It may not land yet; the route stays as it is.
+    Waits(StartWait),
+    /// Its admission was refused; the route stays as it is.
+    Refused(Rejection),
+    /// It landed, was denied or replaced, or the owner was asked again.
+    Done,
 }
 
-/// A decided route nothing but its own admission holds back.
-fn awaits_retry(tx: &Tx, agent_id: &str) -> bool {
-    let agent = tx.internal_ref().agents.get(agent_id);
-    agent.is_some_and(|meta| meta.pending_route.is_some() && !meta.explicit_stop)
-        && scheduler::parked_decision(tx, agent_id).is_some()
-        && !has_open_blocker(tx, agent_id)
-}
-
-/// Queued work of the agent waits for the route the owner approved.
-pub(super) fn holds_approved_route(tx: &Tx, agent_id: &str) -> bool {
-    awaits_retry(tx, agent_id) && scheduler::parked_decision(tx, agent_id) == Some(true)
-}
-
-/// Reconciles in its own savepoint. A refused admission undoes only that and leaves the route parked (`Ok(Err)`); a
-/// storage or decode failure is an `Err` and aborts the caller's transaction.
-fn reconcile(tx: &mut Tx, agent_id: &str) -> Result<Result<ParkedRoute, Rejection>, Rejection> {
+/// Lands or retires the parked route when the start gate lets it, in its own savepoint: a refused admission undoes only
+/// that. A storage or decode failure is an `Err` and aborts the caller's transaction.
+fn settle_route(tx: &mut Tx, agent_id: &str) -> Result<Settled, Rejection> {
+    if !scheduler::has_pending_route(tx, agent_id) {
+        return Ok(Settled::Absent);
+    }
+    if let Some(wait) = start_waits(tx, agent_id, Start::Route)? {
+        return Ok(Settled::Waits(wait));
+    }
     let outcome = tx
-        .savepoint(|tx| scheduler::reconcile_parked_route(tx, agent_id).map_err(DaemonError::from))
+        .savepoint(|tx| scheduler::settle_pending_route(tx, agent_id).map_err(DaemonError::from))
         .map_err(|error| internal(agent_id, &error))?;
     match outcome {
-        Ok(found) => Ok(Ok(found)),
+        Ok(()) => Ok(Settled::Done),
         Err(DaemonError::Rejected(rejection)) if refuses_admission(&rejection) => {
-            Ok(Err(rejection))
+            Ok(Settled::Refused(rejection))
         }
         Err(DaemonError::Rejected(rejection)) => Err(rejection),
         Err(error) => Err(internal(agent_id, &error)),
@@ -100,36 +98,41 @@ fn refuses_admission(rejection: &Rejection) -> bool {
     )
 }
 
-/// Tries a decided route again because what refused it may be gone; does nothing while a blocker is open.
-pub(crate) fn retry_parked_route(tx: &mut Tx, agent_id: &str) -> Result<(), Rejection> {
-    if !awaits_retry(tx, agent_id) {
-        return Ok(());
-    }
-    match reconcile(tx, agent_id)? {
-        Ok(_) => waves::wake_if_idle(tx, agent_id),
-        Err(refusal) => {
-            tracing::info!(%agent_id, ?refusal, "a decided route is still refused; it stays parked");
-            Ok(())
+/// Tries the parked route again because what it waited for may be gone; `true` when it was settled.
+pub(crate) fn retry_parked_route(tx: &mut Tx, agent_id: &str) -> Result<bool, Rejection> {
+    match settle_route(tx, agent_id)? {
+        Settled::Done => Ok(true),
+        Settled::Absent => Ok(false),
+        Settled::Waits(wait) => {
+            tracing::debug!(%agent_id, ?wait, "a parked route still waits");
+            Ok(false)
+        }
+        Settled::Refused(refusal) => {
+            tracing::info!(%agent_id, ?refusal, "a parked route is still refused; it stays parked");
+            Ok(false)
         }
     }
 }
 
-/// [`retry_parked_route`] for every agent whose decided route waits on `account_key`.
+/// Continues every agent that waits for `account_key` to take it.
 pub(crate) fn retry_on_account(tx: &mut Tx, account_key: &str) -> Result<(), Rejection> {
-    for agent_id in scheduler::parked_on_account(tx, account_key) {
-        retry_parked_route(tx, &agent_id)?;
+    for agent_id in scheduler::waiting_on_account(tx, account_key) {
+        waves::wake_if_idle(tx, &agent_id)?;
     }
     Ok(())
 }
 
-/// The owner asks for the held route again: a refusal is their answer; `false` when nothing is held.
+/// The owner asks for the held route again: a refusal is their answer; `false` when no decided route is parked.
 pub(crate) fn retry_now(tx: &mut Tx, agent_id: &str) -> Result<bool, Rejection> {
-    if !awaits_retry(tx, agent_id) {
+    if scheduler::parked_decision(tx, agent_id)?.is_none() {
         return Ok(false);
     }
-    reconcile(tx, agent_id)??;
-    waves::wake_if_idle(tx, agent_id)?;
-    Ok(true)
+    match settle_route(tx, agent_id)? {
+        Settled::Done => waves::wake_if_idle(tx, agent_id).map(|()| true),
+        Settled::Absent => Ok(false),
+        Settled::Waits(wait) => Err(wait.refusal()),
+        Settled::Refused(refusal) => Err(refusal),
+    }
 }
 
 /// Tells the owner why the decided route of `agent_id` has not started; the queue and the approval stay as they are.
@@ -137,20 +140,22 @@ fn hold(
     tx: &mut Tx,
     agent_id: &str,
     closed: &v1::OwnerRequest,
-    refusal: &Rejection,
+    reason: &str,
 ) -> Result<(), Rejection> {
     let request_id = ref_id(&closed.r#ref);
-    let paused = mission_of_agent(tx.state(), agent_id)
-        .and_then(|mission_id| tx.get::<v1::Mission>(&mission_id))
-        .is_some_and(|mission| pause_phase(mission) != v1::PausePhase::Live);
-    let provider = refusal.issue().provider.as_ref();
-    let reason = match provider.map(|provider| provider.reason_code.as_str()) {
-        Some(reason) if !reason.is_empty() => reason,
-        _ if paused => "the mission is paused. It starts when you resume the mission.",
-        _ => "the agent still has unfinished work. It starts when that work ends.",
-    };
-    tracing::warn!(%agent_id, %request_id, code = ?refusal.code(), %reason, "a decided route cannot start; it stays parked");
+    tracing::warn!(%agent_id, %request_id, %reason, "a decided route cannot start; it stays parked");
     delivery::mark_route_held(tx, agent_id, reason)
+}
+
+fn refusal_reason(refusal: &Rejection) -> String {
+    let provider = refusal.issue().provider.as_ref();
+    match provider.map(|provider| provider.reason_code.as_str()) {
+        Some(reason) if !reason.is_empty() => reason.to_owned(),
+        _ => format!(
+            "it was refused ({}). Choose the model again for this agent to retry.",
+            refusal.code().map_or("unknown", |code| code.as_str_name())
+        ),
+    }
 }
 
 /// Continues an agent whose last blocker, `closed`, is gone: its parked route first, else its queue and inbox.
@@ -162,25 +167,31 @@ fn release(
 ) -> Result<(), Rejection> {
     use v1::owner_request::Body;
     let model_card = matches!(closed.body, Some(Body::ModelApproval(_)));
-    let found = match reconcile(tx, agent_id)? {
-        Ok(found) => found,
-        Err(refusal) => {
-            hold(tx, agent_id, closed, &refusal)?;
-            if !model_card {
-                // A wake now would be open work that refuses the route again; the retry sends it.
-                waves::push_system_notice(tx, agent_id, &notice.key, notice.text, None)?;
-            }
-            return Ok(());
+    if scheduler::has_carded_route(tx, agent_id)? {
+        let outcome = settle_route(tx, agent_id)?;
+        if matches!(outcome, Settled::Waits(StartWait::Stopped)) {
+            // F552: a decision never reopens a stopped spawn; it only retires the parked route.
+            return scheduler::retire_parked_route(tx, agent_id);
         }
-    };
-    match found {
-        ParkedRoute::Held => return Ok(()),
         // The decided route is the news; an answer to anything else still has to reach the agent.
-        ParkedRoute::Settled if model_card => return Ok(()),
-        ParkedRoute::Settled => {
-            return waves::enqueue_system_wake(tx, agent_id, &notice.key, notice.text, None);
+        if !model_card {
+            waves::push_system_notice(tx, agent_id, &notice.key, notice.text, None)?;
         }
-        ParkedRoute::Absent => {}
+        return match outcome {
+            Settled::Refused(refusal) => hold(tx, agent_id, closed, &refusal_reason(&refusal)),
+            Settled::Waits(wait) => {
+                let state = match wait {
+                    StartWait::TurnOpen | StartWait::UnsettledSend => AgentState::Running,
+                    _ => {
+                        hold(tx, agent_id, closed, &wait.reason())?;
+                        AgentState::Waiting
+                    }
+                };
+                set_agent_state(tx, agent_id, state).map(drop)
+            }
+            Settled::Done if start_gate::has_open_request(tx, agent_id) => Ok(()),
+            Settled::Done | Settled::Absent => waves::wake_if_idle(tx, agent_id),
+        };
     }
     let blocked = match tx.get::<v1::Agent>(agent_id).and_then(agent_state) {
         Some(AgentState::NeedsYou) => true,
@@ -188,14 +199,12 @@ fn release(
         Some(AgentState::Waiting) => model_card || matches!(closed.body, Some(Body::Escalation(_))),
         _ => false,
     };
-    if !blocked {
-        return Ok(());
+    if blocked {
+        set_agent_state(tx, agent_id, AgentState::Running)?;
+        // The inbox holds the continuation through a pause; resume schedules it.
+        waves::push_system_notice(tx, agent_id, &notice.key, notice.text, None)?;
     }
-    set_agent_state(tx, agent_id, AgentState::Running)?;
-    // The inbox holds the continuation through a pause; resume schedules it.
-    waves::enqueue_system_wake(tx, agent_id, &notice.key, notice.text, None)?;
-    // Queued work suppresses the wake and an idle agent has no turn end to promote it, so it starts here.
-    delivery::promote_next_queued_send(tx, agent_id, true)?;
+    waves::wake_if_idle(tx, agent_id)?;
     tx.wake_outbox();
     Ok(())
 }

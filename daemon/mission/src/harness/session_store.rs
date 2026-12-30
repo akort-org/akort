@@ -739,8 +739,8 @@ pub fn reserve_delivery(
     let refused = match revalidate_delivery(tx, auth, key, session_gen, launch) {
         Err(block) => Some(block),
         Ok(()) if agent_has_recovery_hold(tx, &key.agent_id)? => Some(DispatchBlock::RecoveryHold),
-        // Requeued, not failed: the next claim puts the queued item back until the owner decides.
-        Ok(()) if queued_work_parked(tx, &key.agent_id, &claim.intent_key)? => {
+        // Requeued, not failed: the next claim puts the queued item back until it may start.
+        Ok(()) if queued_work_waits(tx, &key.agent_id, &claim.intent_key)? => {
             Some(DispatchBlock::FenceMoved)
         }
         Ok(()) => None,
@@ -792,9 +792,10 @@ pub fn reserve_delivery(
     Ok(Ok(()))
 }
 
-fn queued_work_parked(tx: &Tx, agent_id: &str, intent_key: &str) -> Result<bool, StoreError> {
-    crate::mission::intent_parked(tx, agent_id, intent_key)
-        .map_err(|rejection| StoreError::Corrupt(format!("parked check: {rejection:?}")))
+fn queued_work_waits(tx: &Tx, agent_id: &str, intent_key: &str) -> Result<bool, StoreError> {
+    crate::mission::claimed_item_waits(tx, agent_id, intent_key)
+        .map(|wait| wait.is_some())
+        .map_err(|rejection| StoreError::Corrupt(format!("start check: {rejection:?}")))
 }
 
 /// A refused reservation: a restart rolls back to its durable progress; any other claim goes back to `pending` in this tx.

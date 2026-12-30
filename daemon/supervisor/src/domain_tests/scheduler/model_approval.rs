@@ -2,6 +2,7 @@ mod held_route;
 mod parked_switch;
 mod queued_work;
 mod second_blocker;
+mod start_gate;
 
 use prost::Message;
 
