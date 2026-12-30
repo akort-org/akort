@@ -14,16 +14,19 @@ use crate::session::{DesktopSession, bootstrap_store};
 #[doc(hidden)]
 pub mod scale;
 
+/// A runtime that works only inside `block_on`: the gpui test scheduler rejects wake-ups from other threads.
+#[doc(hidden)]
+pub fn test_runtime() -> Arc<tokio::runtime::Runtime> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build();
+    Arc::new(runtime.expect("tokio runtime"))
+}
+
 /// `live` sessions have no shadow controls, so they probe the machine like a real one.
 #[doc(hidden)]
 pub fn test_session(cx: &mut TestAppContext, live: bool) -> Entity<DesktopSession> {
-    // No worker threads: the gpui test scheduler rejects wake-ups from other threads.
-    let rt = Arc::new(
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("tokio runtime"),
-    );
+    let rt = test_runtime();
     let (store, shadow, mission_id) = rt.block_on(async {
         let connected = connect(BackendMode::Shadow).await.expect("shadow connects");
         let scope = DeviceScope {
@@ -48,13 +51,7 @@ pub fn shadow_session(
     AkortStore,
     Entity<DesktopSession>,
 ) {
-    // Single-threaded: GPUI's test scheduler rejects wakes from other threads.
-    let rt = Arc::new(
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap(),
-    );
+    let rt = test_runtime();
     let (store, shadow, mission_id) = rt.block_on(async {
         let connected = connect(BackendMode::Shadow).await.unwrap();
         let scope = DeviceScope {
