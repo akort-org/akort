@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use super::*;
 
 /// Migrates and writes as a later release would while booting, and leaves its WAL frames on disk, as a crash would.
-fn leave_candidate_wal(state_dir: &Path) -> Result<(), DaemonError> {
+pub(super) fn leave_candidate_wal(state_dir: &Path) -> Result<(), DaemonError> {
     let db = state_dir.join(DATABASE_FILE);
     let parent = state_dir.parent().expect("parent");
     let conn = Connection::open(&db)?;
@@ -37,6 +37,8 @@ pub(super) enum Preflight {
     /// A later release migrated the database and passed, leaving its WAL behind.
     PassLeavingWal,
     FailAfterMigration,
+    /// A later release migrated the database and then refused it, as the real `akortd` does.
+    RefuseAfterMigration,
 }
 
 /// The predecessor's runtime: drains the real daemon when it has one, then runs the real `akortd --update-preflight`.
@@ -221,7 +223,12 @@ impl ActivationRuntimeHooks for LiveHooks {
             let files = listing(state_dir);
             let session_token = std::fs::read(state_dir.join(SESSION_TOKEN_FILE)).ok();
             let receipts = count(&db, "SELECT COUNT(*) FROM receipts");
-            spawn_candidate_preflight(candidate, state_dir, update_id).await?;
+            let ran = spawn_candidate_preflight(candidate, state_dir, update_id).await;
+            if self.preflight == Preflight::RefuseAfterMigration {
+                leave_candidate_wal(state_dir)?;
+                return Err(ran.expect_err("the real akortd refuses the database"));
+            }
+            ran?;
             assert_eq!(
                 listing(state_dir),
                 with_state_lock(files),

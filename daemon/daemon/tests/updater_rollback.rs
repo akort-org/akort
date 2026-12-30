@@ -60,6 +60,8 @@ use tokio::sync::Notify;
 mod hooks;
 #[path = "updater_rollback/predecessor.rs"]
 mod predecessor;
+#[path = "updater_rollback/undecodable_state.rs"]
+mod undecodable_state;
 
 use hooks::*;
 use predecessor::*;

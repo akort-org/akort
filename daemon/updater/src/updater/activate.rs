@@ -1052,6 +1052,16 @@ fn record_rolled_back(state_dir: &Path, update_id: &str, reason: &str) -> Result
     }
     let conn = open_raw(&db)?;
     storage::abandon_update_resume_intents(&conn, update_id)?;
+    // The files are already restored, so a state nobody can decode must not keep the lock.
+    if let Some(defect) = control::saved_state_defect(&conn)? {
+        tracing::error!(
+            update_id,
+            reason,
+            defect,
+            "rolled back, but the saved updater state does not decode and was left unchanged"
+        );
+        return Ok(());
+    }
     control::record_daemon_activation_outcome(
         &conn,
         update_id,

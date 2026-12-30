@@ -2322,6 +2322,7 @@ pub fn recheck_candidate_policy(
 }
 
 mod saved_state;
+pub(crate) use saved_state::saved_state_defect;
 pub use saved_state::{check_saved_state, read_committed_state_from_path};
 
 #[cfg(any(test, feature = "test-support"))]
