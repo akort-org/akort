@@ -45,6 +45,8 @@ use crate::process::ProcfsHost;
 #[cfg(unix)]
 use crate::process::{Liveness, ProcessHost};
 
+mod protected;
+
 pub const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 pub const DEFAULT_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -513,6 +515,8 @@ pub struct ExternalPoolConfig {
     pub http_client: Arc<dyn ExternalHttpClient>,
     /// Maps a pool key's `workspace_scope` to the stdio worker's cwd; unknown scopes get none.
     pub workspaces: Arc<WorkspaceResolver>,
+    /// Never launched from a workspace, where agents could replace it.
+    pub protected_executable: Option<PathBuf>,
 }
 
 impl Default for ExternalPoolConfig {
@@ -530,6 +534,7 @@ impl ExternalPoolConfig {
             state_dir: None,
             http_client: Arc::new(HyperStreamableHttpClient),
             workspaces: Arc::default(),
+            protected_executable: None,
         }
     }
 
@@ -546,6 +551,7 @@ impl ExternalPoolConfig {
             state_dir,
             http_client: Arc::new(HyperStreamableHttpClient),
             workspaces: Arc::default(),
+            protected_executable: protected::own_executable(),
         }
     }
 
@@ -572,6 +578,11 @@ impl ExternalPoolConfig {
 
     pub fn with_workspaces(mut self, workspaces: Arc<WorkspaceResolver>) -> Self {
         self.workspaces = workspaces;
+        self
+    }
+
+    pub fn with_protected_executable(mut self, path: impl Into<PathBuf>) -> Self {
+        self.protected_executable = Some(path.into());
         self
     }
 }
@@ -1073,6 +1084,9 @@ fn spawn_stdio_child(
     workspace_path: Option<&Path>,
     config: &ExternalPoolConfig,
 ) -> Result<Child, McpError> {
+    if let (Some(protected), Some(workspace)) = (&config.protected_executable, workspace_path) {
+        protected::refuse_in_workspace(protected, command, env, workspace)?;
+    }
     if let Some(policy) = &config.containment {
         let Some(workspace_path) = workspace_path else {
             tracing::error!(server_key = %key.server_key, workspace_scope = %key.workspace_scope, "contained stdio MCP worker refused: workspace path not resolvable from canonical state");

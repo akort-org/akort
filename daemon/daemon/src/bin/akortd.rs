@@ -1460,6 +1460,9 @@ fn main() -> ExitCode {
         )
         .with_writer(std::io::stderr)
         .init();
+    if std::env::args().nth(1).as_deref() == Some(akort_daemon_workspace::design::mcp::SUBCOMMAND) {
+        return akort_daemon_workspace::design::mcp::main(std::env::args_os().skip(2));
+    }
     let parsed = parse(std::env::args().skip(1), |name| std::env::var_os(name));
     if let Ok(args) = &parsed
         && args.update_preflight
