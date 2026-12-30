@@ -20,7 +20,11 @@ fn the_preset_runs_a_subcommand_of_akortd() {
 #[test]
 fn a_pool_without_akortd_leaves_the_preset_without_a_binary() {
     let refused = prepare_preset_payload(served_binary(&ExternalMcpPool::new())).unwrap_err();
-    let reason = if cfg!(unix) { "without the akortd binary" } else { "not supported" };
+    let reason = if cfg!(unix) {
+        "without the akortd binary"
+    } else {
+        "not supported"
+    };
     assert!(refused.contains(reason), "{refused}");
 }
 
