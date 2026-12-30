@@ -101,7 +101,7 @@ fn sync(session: &DesktopSession, project_id: &str, cx: &mut Context<DesktopSess
 
 /// Said instead of a form when there is no project to change.
 fn render_missing(session: &DesktopSession) -> Div {
-    let (title, detail) = if session.projects_hydrated || session.projects_loaded {
+    let (title, detail) = if session.snapshot.projects_hydrated || session.projects_loaded {
         (
             "Project not found",
             "It was deleted, or this workspace no longer lists it.".to_owned(),

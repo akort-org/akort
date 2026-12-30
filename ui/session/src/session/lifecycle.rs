@@ -78,12 +78,6 @@ impl DesktopSession {
         } else {
             snapshot.prs.keys().next().cloned().unwrap_or_default()
         };
-        let projects_hydrated = snapshot.projects_hydrated;
-        let projects = if projects_hydrated {
-            Arc::new(snapshot.projects.values().cloned().collect())
-        } else {
-            Arc::default()
-        };
         let mut session = Self {
             entity_id: cx.entity_id(),
             rt,
@@ -177,9 +171,7 @@ impl DesktopSession {
             palette_search_in_flight: false,
             palette_search_pending: None,
             palette_search_last_query: None,
-            projects,
             projects_loaded: false,
-            projects_hydrated,
             projects_fetch_in_flight: false,
             projects_error: None,
             fresh_onboarding_dismissed: false,
@@ -254,8 +246,7 @@ impl DesktopSession {
         cx: &mut Context<Self>,
     ) -> bool {
         if next.revision == self.snapshot.revision {
-            return next.projects_hydrated != self.projects_hydrated
-                && self.follow_snapshot_projects(&next, cx);
+            return false;
         }
         let advanced_local: Vec<String> = self
             .staged_handoffs
@@ -285,27 +276,7 @@ impl DesktopSession {
         }
         self.reconcile_delivery_selections(cx);
         self.settle_resolved_answers(cx);
-        let snapshot = Arc::clone(&self.snapshot);
-        self.follow_snapshot_projects(&snapshot, cx);
         self.reconcile_backend_queued_handoffs(cx);
         true
-    }
-
-    /// Returns whether the project list or its hydration changed.
-    fn follow_snapshot_projects(
-        &mut self,
-        snapshot: &StoreSnapshot,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        let mut changed = snapshot.projects_hydrated != self.projects_hydrated;
-        self.projects_hydrated = snapshot.projects_hydrated;
-        if self.projects_hydrated && !self.projects.iter().eq(snapshot.projects.values()) {
-            self.projects = Arc::new(snapshot.projects.values().cloned().collect());
-            changed = true;
-        }
-        if changed {
-            cx.notify();
-        }
-        changed
     }
 }

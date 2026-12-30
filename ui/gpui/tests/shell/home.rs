@@ -187,9 +187,7 @@ fn launching_creates_the_thread_and_opens_it(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn a_rejected_launch_keeps_the_draft_and_says_why(cx: &mut TestAppContext) {
-    let (session, mut vcx) = open_home(cx, false, |s| {
-        Arc::make_mut(&mut s.projects).push(project("project-ghost", "Ghost"));
-    });
+    let (session, mut vcx) = open_home(cx, false, ghost);
     vcx.simulate_input("Keep this draft");
     click(&mut vcx, "home-start-thread");
     settle(&session, &mut vcx, |s| !s.new_thread_submitting);

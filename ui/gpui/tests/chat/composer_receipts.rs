@@ -338,9 +338,9 @@ fn two_quick_submits_from_a_grid_pane_send_once(cx: &mut TestAppContext) {
     h.vcx.run_until_parked();
     let count = |h: &Harness| {
         let shadow = shadow(h);
-        ["send", "queue", "steer"].map(|method| shadow.dispatch_count(method))
+        ["send", "steer"].map(|method| shadow.dispatch_count(method))
     };
-    for (key, method) in [("enter", 0), (STEER_KEY, 2)] {
+    for (key, method) in [("enter", 0), (STEER_KEY, 1)] {
         h.vcx.update(|w, cx| {
             let key = format!("grid-draft:main:{AGENT_MAP_VIEW}");
             text_input::input_for(&key, TextInputConfig::composer("Message agent…"), cx)
@@ -489,11 +489,9 @@ fn a_removal_is_confirmed_first_and_never_sends_the_preview_back(cx: &mut TestAp
         cx.notify();
     });
     h.vcx.run_until_parked();
-    let sends = |h: &Harness| {
-        let shadow = shadow(h);
-        ["send", "queue"].map(|method| shadow.dispatch_count(method))
-    };
+    let sends = |h: &Harness| shadow(h).dispatch_count("send");
     let sent = sends(&h);
+    assert_eq!(sent, 2, "each queued prompt was one counted send");
 
     for (prefix, thread) in [("q", THREAD_COORDINATOR), ("agent-chat-q", tid)] {
         let last = queued(&h, thread).len() - 1;

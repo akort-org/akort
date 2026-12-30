@@ -141,8 +141,7 @@ fn a_draft_rejected_after_its_popover_closed_returns_in_the_next_one(cx: &mut Te
 fn a_failed_launch_never_lands_in_another_projects_popover(cx: &mut TestAppContext) {
     const OTHER: &str = "project-other";
     let (session, mut vcx) = open_home(cx, false, |s| {
-        ghost(s);
-        Arc::make_mut(&mut s.projects).push(project(OTHER, "Other"));
+        list_ghosts(s, &[("project-ghost", "Ghost"), (OTHER, "Other")]);
     });
     let open = |vcx: &mut VisualTestContext, id: &str| {
         session.update(vcx, |s, cx| {

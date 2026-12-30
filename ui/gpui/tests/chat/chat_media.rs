@@ -1647,7 +1647,7 @@ struct MediaInterceptState {
     uploads: Mutex<Vec<wire_v1::UploadArtifactRequest>>,
     upload_outcomes: Mutex<VecDeque<UploadOutcome>>,
     next_artifact_seq: AtomicU64,
-    sends: Mutex<Vec<wire_v1::SendWithAttachmentsRequest>>,
+    sends: Mutex<Vec<wire_v1::SendRequest>>,
     send_outcomes: Mutex<VecDeque<SendOutcome>>,
     staged_bodies: Mutex<HashMap<String, Vec<u8>>>,
     fetches: Mutex<Vec<wire_v1::FetchArtifactRequest>>,
@@ -1703,7 +1703,7 @@ impl MediaInterceptClient {
         self.state.uploads.lock().clone()
     }
 
-    fn sends(&self) -> Vec<wire_v1::SendWithAttachmentsRequest> {
+    fn sends(&self) -> Vec<wire_v1::SendRequest> {
         self.state.sends.lock().clone()
     }
 
@@ -1733,19 +1733,19 @@ macro_rules! delegate_media_client {
                 self.inner.sync_events(outbound)
             }
 
-            fn list_projects(
+            fn list_project_records(
                 &self,
-                request: wire_v1::ListProjectsRequest,
-            ) -> Rpc<wire_v1::ListProjectsResponse> {
-                if let Some(rows) = self.state.projects.lock().clone() {
-                    return Box::pin(async move {
-                        Ok(wire_v1::ListProjectsResponse {
-                            rows,
-                            ..Default::default()
-                        })
-                    });
-                }
-                self.inner.list_projects(request)
+                request: wire_v1::ListProjectRecordsRequest,
+            ) -> Rpc<wire_v1::ListProjectRecordsResponse> {
+                let listed = self.inner.list_project_records(request);
+                let rows = self.state.projects.lock().clone();
+                Box::pin(async move {
+                    let mut listed = listed.await?;
+                    if let Some(rows) = rows {
+                        listed.rows = rows;
+                    }
+                    Ok(listed)
+                })
             }
 
             fn stage_batch(&self, request: wire_v1::StageBatchRequest) -> Rpc<wire_v1::Receipt> {
@@ -1801,10 +1801,10 @@ macro_rules! delegate_media_client {
                 })
             }
 
-            fn send_with_attachments(
-                &self,
-                request: wire_v1::SendWithAttachmentsRequest,
-            ) -> Rpc<wire_v1::Receipt> {
+            fn send(&self, request: wire_v1::SendRequest) -> Rpc<wire_v1::Receipt> {
+                if request.attachment_refs.is_empty() {
+                    return self.inner.send(request);
+                }
                 self.state.sends.lock().push(request);
                 let outcome = self
                     .state
@@ -1879,6 +1879,7 @@ macro_rules! delegate_media_client {
 }
 
 delegate_media_client! {
+    list_scheduled_tasks(ListScheduledTasksRequest) -> ListScheduledTasksResponse;
     list_imports(ListImportsRequest) -> ListImportsResponse;
     list_import_items(ListImportItemsRequest) -> ListImportItemsResponse;
     list_missions(ListMissionsRequest) -> ListMissionsResponse;
@@ -1895,7 +1896,6 @@ delegate_media_client! {
     list_chunks(ListChunksRequest) -> ListChunksResponse;
     list_thread_read_grants(ListThreadReadGrantsRequest) -> ListThreadReadGrantsResponse;
     get_receipt(ReceiptQuery) -> ReceiptLookup;
-    create_project(CreateProjectRequest) -> Receipt;
     preview_import(PreviewImportRequest) -> Receipt;
     stage_import(StageImportRequest) -> Receipt;
     commit_import(CommitImportRequest) -> Receipt;
@@ -1903,8 +1903,6 @@ delegate_media_client! {
     remove_import(RemoveImportRequest) -> Receipt;
     create_mission(CreateMissionRequest) -> Receipt;
     archive_mission(ArchiveMissionRequest) -> Receipt;
-    send(SendRequest) -> Receipt;
-    queue(QueueRequest) -> Receipt;
     edit_queue(EditQueueRequest) -> Receipt;
     steer(SteerRequest) -> Receipt;
     answer_request(AnswerRequestRequest) -> Receipt;
@@ -1917,7 +1915,6 @@ delegate_media_client! {
     revoke_thread_read_grant(RevokeThreadReadGrantRequest) -> Receipt;
     list_subtree(ListSubtreeRequest) -> ListSubtreeResponse;
     list_ancestors(ListAncestorsRequest) -> ListAncestorsResponse;
-    list_folded_milestones(ListFoldedMilestonesRequest) -> ListFoldedMilestonesResponse;
     list_wave_members(ListWaveMembersRequest) -> ListWaveMembersResponse;
     list_watchers(ListWatchersRequest) -> ListWatchersResponse;
     list_watcher_runs(ListWatcherRunsRequest) -> ListWatcherRunsResponse;
@@ -1942,7 +1939,6 @@ delegate_media_client! {
     list_recovery_outcomes(ListRecoveryOutcomesRequest) -> ResumeAllResponse;
     list_nodes(ListNodesRequest) -> ListNodesResponse;
     list_edges(ListEdgesRequest) -> ListEdgesResponse;
-    list_delta(ListDeltaRequest) -> ListDeltaResponse;
     list_findings(ListFindingsRequest) -> ListFindingsResponse;
     list_milestones(ListMilestonesRequest) -> ListMilestonesResponse;
     list_milestone_range(ListMilestoneRangeRequest) -> ListMilestoneRangeResponse;
@@ -2027,8 +2023,6 @@ delegate_media_client! {
     list_waiters(ListWaitersRequest) -> ListWaitersResponse;
     list_host_receipts(ListHostReceiptsRequest) -> ListHostReceiptsResponse;
     list_handoffs(ListHandoffsRequest) -> ListHandoffsResponse;
-    begin_pairing(BeginPairingRequest) -> Receipt;
-    pair_device(PairDeviceRequest) -> Receipt;
     revoke_device(RevokeDeviceRequest) -> Receipt;
     link_environment(LinkEnvironmentRequest) -> Receipt;
     unlink_environment(UnlinkEnvironmentRequest) -> Receipt;
@@ -2163,12 +2157,11 @@ fn composer_upload_and_send_with_attachments_dispatches_real_rpcs_and_clears_chi
     drain_async(&rt, cx);
 
     let sends = intercept.sends();
-    assert_eq!(sends.len(), 1, "must dispatch real SendWithAttachments");
+    assert_eq!(sends.len(), 1, "must dispatch a real Send with attachments");
     assert_eq!(sends[0].attachment_refs, uploaded_refs);
     let batch_id = sends[0]
-        .send
+        .message_ref
         .as_ref()
-        .and_then(|s| s.message_ref.as_ref())
         .map(|r| r.id.as_str())
         .expect("staged message_ref");
     let body = intercept
@@ -2183,11 +2176,11 @@ fn composer_upload_and_send_with_attachments_dispatches_real_rpcs_and_clears_chi
     cx.read(|cx| {
         assert!(
             staged_attachments(&target.thread_id, cx).is_empty(),
-            "staged chips clear once SendWithAttachments succeeds"
+            "staged chips clear once the send succeeds"
         );
         assert!(
             session.read(cx).thread_draft(&target.thread_id).is_empty(),
-            "draft clears once SendWithAttachments succeeds"
+            "draft clears once the send succeeds"
         );
     });
     store.close();
@@ -2273,7 +2266,7 @@ fn composer_upload_and_send_failures_preserve_staged_chips_and_surface_errors(
         assert_eq!(
             staged_attachments(&target.thread_id, cx).len(),
             1,
-            "rejected SendWithAttachments must preserve staged chips"
+            "a rejected send must preserve staged chips"
         );
         assert_eq!(
             session.read(cx).thread_draft(&target.thread_id),
@@ -2379,7 +2372,7 @@ fn blank_enter_with_staged_chips_never_silently_clears_chips_f894(cx: &mut TestA
         "Steer must not silently clear staged chips"
     );
 
-    // 3. Blank Enter whose SendWithAttachments got no reply keeps the attachment on the message shown as sent.
+    // 3. Blank Enter whose send got no reply keeps the attachment on the message shown as sent.
     intercept.queue_send(SendOutcome::Error(ClientError::Transport(
         "daemon offline".to_owned(),
     )));
@@ -2395,7 +2388,7 @@ fn blank_enter_with_staged_chips_never_silently_clears_chips_f894(cx: &mut TestA
     });
     assert_eq!(kept, [1], "an unanswered send must not lose its attachment");
 
-    // 4. Blank Enter when daemon accepts attachment-only SendWithAttachments dispatches real RPC and clears on receipt.
+    // 4. Blank Enter when daemon accepts an attachment-only send dispatches real RPC and clears on receipt.
     intercept.queue_send(SendOutcome::Accepted);
     session.update(cx, |s, cx| {
         StagedComposerAttachment::submit_for_target(s, &target, "   ", cx);
@@ -2405,9 +2398,8 @@ fn blank_enter_with_staged_chips_never_silently_clears_chips_f894(cx: &mut TestA
     assert_eq!(sends.len(), 2);
     assert_eq!(sends[1].attachment_refs.len(), 1);
     let batch_id = sends[1]
-        .send
+        .message_ref
         .as_ref()
-        .and_then(|s| s.message_ref.as_ref())
         .map(|r| r.id.as_str())
         .expect("staged message_ref");
     assert_eq!(intercept.staged_body_for(batch_id).as_deref(), Some(""));
@@ -2588,7 +2580,7 @@ fn real_daemon_transcript_item_attachments_fetch_decode_and_render_in_media(
 }
 
 #[gpui::test]
-fn workspace_link_root_resolves_active_mission_project_root_via_list_projects_f894(
+fn workspace_link_root_resolves_active_mission_project_root_via_project_records_f894(
     cx: &mut TestAppContext,
 ) {
     let (rt, session, intercept, store) = intercepted_session(cx);
@@ -2596,7 +2588,7 @@ fn workspace_link_root_resolves_active_mission_project_root_via_list_projects_f8
         r#ref: Some(wire_v1::Ref {
             kind: "projects".to_owned(),
             id: PROJECT_ATLAS.to_owned(),
-            revision: 1,
+            revision: 2,
             environment_id: ENV_LOCAL.to_owned(),
         }),
         name: "Active Repo".to_owned(),
@@ -2608,8 +2600,10 @@ fn workspace_link_root_resolves_active_mission_project_root_via_list_projects_f8
         }),
         ..Default::default()
     }]);
+    session.update(cx, DesktopSession::refresh_projects);
+    drain_async(&rt, cx);
 
-    session.update(cx, |s, cx| {
+    session.update(cx, |s, _| {
         let snap = Arc::make_mut(&mut s.snapshot);
         Arc::make_mut(&mut snap.plan_nodes).insert(
             "000-unrelated-lane".to_owned(),
@@ -2625,9 +2619,7 @@ fn workspace_link_root_resolves_active_mission_project_root_via_list_projects_f8
                 ..Default::default()
             },
         );
-        links::ensure_project_roots_loaded(s, cx);
     });
-    drain_async(&rt, cx);
 
     let resolved = cx.read(|cx| links::workspace_root_for_session(session.read(cx), cx));
     assert_eq!(
@@ -2637,11 +2629,13 @@ fn workspace_link_root_resolves_active_mission_project_root_via_list_projects_f8
     );
 
     // When active project has no absolute root, active agent's own plan node worktree is used (not another lane's).
-    cx.update(|cx| {
-        links::cache_project_roots(ENV_LOCAL, &[], cx);
-    });
     session.update(cx, |s, _| {
         let snap = Arc::make_mut(&mut s.snapshot);
+        Arc::make_mut(&mut snap.projects)
+            .get_mut(PROJECT_ATLAS)
+            .and_then(|project| project.workspace_ref.as_mut())
+            .expect("the listed project has a workspace")
+            .id = "atlas-workspace".to_owned();
         Arc::make_mut(&mut snap.plan_nodes).insert(
             "lane-active-agent".to_owned(),
             wire_v1::PlanNode {

@@ -465,7 +465,6 @@ fn sidebar_700_projects_settles_without_favicon_refetch_cycle(cx: &mut TestAppCo
     }
     session.update(cx, |s, cx| {
         s.snapshot = store.snapshot();
-        s.projects_hydrated = true;
         cx.default_global::<FaviconCache>().clear();
     });
 

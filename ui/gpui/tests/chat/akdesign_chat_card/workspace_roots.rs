@@ -5,7 +5,7 @@ use akort_client::shadow::atlas::PROJECT_ATLAS;
 use akort_client::v1;
 use akort_gpui::views::agent_chat::design_card::{clear_design_card_cache, source_card_cache_key};
 use akort_gpui::views::agent_chat::links::{
-    cache_project_roots, extract_design_file_tokens_for_root, normalize_design_rel_path_for_root,
+    extract_design_file_tokens_for_root, normalize_design_rel_path_for_root,
     set_workspace_root_for_test, workspace_root_for_target,
 };
 use akort_gpui::views::design_inspector::akdesign::AkDesignSource;
@@ -26,7 +26,6 @@ fn mission_selected_folder_overrides_legacy_root_for_absolute_links(cx: &mut Tes
     let legacy = PathBuf::from("/workspace/repo-legacy");
     let selected = PathBuf::from("/workspace/repo-selected");
     let root = session.update(cx, |s, cx| {
-        let env_id = s.store.scope().environment_id.clone();
         let mid = s.active_mission_id.clone();
         let snap = Arc::make_mut(&mut s.snapshot);
         Arc::make_mut(&mut snap.missions)
@@ -38,7 +37,7 @@ fn mission_selected_folder_overrides_legacy_root_for_absolute_links(cx: &mut Tes
             workspace_ref: v1_ref(&legacy.to_string_lossy()),
             ..Default::default()
         };
-        cache_project_roots(&env_id, &[legacy_project], cx);
+        Arc::make_mut(&mut snap.projects).insert(PROJECT_ATLAS.into(), legacy_project);
         set_workspace_root_for_test(None, cx);
         clear_design_card_cache(cx);
         workspace_root_for_target(s, None, cx)
@@ -106,9 +105,7 @@ fn tracked_folder_only_project_uses_first_tracked_folder(cx: &mut TestAppContext
     let (_rt, session, _store, _intercept) = boot(cx);
     let tracked = PathBuf::from("/workspace/repo-tracked");
     let root = session.update(cx, |s, cx| {
-        let env_id = s.store.scope().environment_id.clone();
         let mid = s.active_mission_id.clone();
-        cache_project_roots(&env_id, &[], cx);
         let snap = Arc::make_mut(&mut s.snapshot);
         let mission = Arc::make_mut(&mut snap.missions).get_mut(&mid).unwrap();
         mission.project_id = "proj-tracked".into();

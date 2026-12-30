@@ -18,7 +18,6 @@ pub(crate) fn render_composer(
     queue_strip: Option<AnyElement>,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
-    links::ensure_project_roots_loaded(session, cx);
     let draft_key = composer_draft_key(presentation, window_id, &target.agent_id);
     let steers = session.delivery_mode(&target.thread_id, cx) == session.steer_delivery_mode();
     let overlay_owns_focus =

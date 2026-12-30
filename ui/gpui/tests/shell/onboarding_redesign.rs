@@ -483,7 +483,7 @@ fn a_launch_without_a_project_goes_back_to_workspaces(cx: &mut TestAppContext) {
     setup.session.update(&mut setup.vcx, |s, cx| {
         let mut snap = (*s.snapshot).clone();
         Arc::make_mut(&mut snap.projects).clear();
-        (s.snapshot, s.projects) = (Arc::new(snap), Arc::default());
+        s.snapshot = Arc::new(snap);
         cx.notify();
     });
     setup.click("onboard-launch-thread");

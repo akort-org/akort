@@ -266,8 +266,7 @@ fn inside(outer: Bounds<Pixels>, inner: Bounds<Pixels>) -> bool {
 fn the_controls_fit_at_every_width(cx: &mut TestAppContext) {
     let (session, mut vcx) = open_home(cx, false, |s| {
         let long = "A project whose name is far too long for its chip";
-        Arc::make_mut(&mut s.projects).push(project("project-long", long));
-        Arc::make_mut(&mut s.projects).push(project("project-other", "Other"));
+        list_ghosts(s, &[("project-long", long), ("project-other", "Other")]);
     });
     for (height, width) in [700.0, 1600.0]
         .into_iter()

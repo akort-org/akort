@@ -77,7 +77,7 @@ impl Page {
         page.resize(1512.0, 1400.0);
         page.pump_until("the project list", |page| {
             page.session
-                .read_with(&page.vcx, |s, _| s.projects_hydrated)
+                .read_with(&page.vcx, |s, _| s.snapshot.projects_hydrated)
         });
         page.show(PROJECT_ATLAS);
         page

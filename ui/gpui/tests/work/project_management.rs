@@ -721,22 +721,9 @@ fn sidebar_archived_disclosure_click_and_hydrated_deletion_without_resurrection(
         "expanding archived section must expose archived project threads"
     );
 
-    // Once hydrated, removing a project from snapshot.projects must NOT resurrect via legacy self.projects.
+    // Once hydrated, removing a project from snapshot.projects removes it everywhere.
     h.session.update(&mut h.vcx, |s, cx| {
-        assert!(s.projects_hydrated);
-        let stale = v1::Project {
-            r#ref: Some(v1::Ref {
-                kind: "projects".into(),
-                id: "proj-deleted-ghost".into(),
-                revision: 1,
-                environment_id: ENV_LOCAL.into(),
-            }),
-            name: "Deleted Ghost".into(),
-            workspace_ref: None,
-            created_at: None,
-            settings: None,
-        };
-        Arc::make_mut(&mut s.projects).push(stale);
+        assert!(s.snapshot.projects_hydrated);
         let mut next = (*s.snapshot).clone();
         let mut projects_map = (*next.projects).clone();
         projects_map.remove(PROJECT_BEACON);
@@ -752,9 +739,7 @@ fn sidebar_archived_disclosure_click_and_hydrated_deletion_without_resurrection(
             .into_iter()
             .filter_map(|p| p.r#ref.map(|r| r.id))
             .collect();
-        assert!(!ids.iter().any(|id| id == "proj-deleted-ghost"));
         assert!(!ids.iter().any(|id| id == PROJECT_BEACON));
-        assert!(s.project_by_id("proj-deleted-ghost").is_none());
         assert!(s.project_by_id(PROJECT_BEACON).is_none());
     });
     h.store.close();

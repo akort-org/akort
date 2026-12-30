@@ -630,7 +630,7 @@ fn a_committed_route_switch_is_never_staged_again(cx: &mut TestAppContext) {
                 .vcx
                 .update(|_, cx| staged_attachments(&tid, cx).len());
             assert_eq!(chips, usize::from(with_attachment));
-            assert_eq!(chat.count(SEND) + chat.count("send_with_attachments"), 0);
+            assert_eq!(chat.count(SEND), 0);
             assert_eq!(chat.sent().len() as u64, switches + 1);
             let with_files = chat.faults.attachment_sends.load(Ordering::SeqCst);
             assert_eq!(with_files, usize::from(with_attachment && switches == 1));
@@ -822,7 +822,7 @@ fn a_restart_refused_by_the_host_keeps_its_attachments(cx: &mut TestAppContext) 
         stage_pasted_image(&tid, &png, cx).expect("stage png");
     });
     let staged = |h: &mut Harness| h.vcx.update(|_, cx| staged_attachments(&tid, cx).len());
-    let (started, release) = storage.hold_next("send_with_attachments");
+    let (started, release) = storage.hold_next(SEND);
     h.vcx.simulate_input("With a picture");
     h.vcx.simulate_keystrokes("enter");
     let mut started = Some(started);

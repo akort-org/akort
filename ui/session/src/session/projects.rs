@@ -25,15 +25,7 @@ fn committed_revision(receipt: &v1::Receipt, project_id: &str) -> Option<u64> {
 
 impl DesktopSession {
     pub fn project_by_id(&self, project_id: &str) -> Option<v1::Project> {
-        if self.projects_hydrated {
-            return self.snapshot.projects.get(project_id).cloned();
-        }
-        if let Some(project) = self.snapshot.projects.get(project_id) {
-            return Some(project.clone());
-        }
-        self.all_projects()
-            .into_iter()
-            .find(|project| project.r#ref.as_ref().is_some_and(|r| r.id == project_id))
+        self.snapshot.projects.get(project_id).cloned()
     }
 
     /// The project's stored name, or the readable form of its id while no name is known.

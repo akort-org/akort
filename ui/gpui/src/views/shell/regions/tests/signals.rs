@@ -45,21 +45,6 @@ fn a_store_change_that_drops_a_staged_switch_counts_as_a_notify(cx: &mut TestApp
     assert_fresh(&mut app, "staged switch applied");
 }
 
-#[gpui::test]
-fn a_store_change_that_replaces_the_project_list_counts_as_a_notify(cx: &mut TestAppContext) {
-    let mut app = open(cx);
-    // A page's own read can run ahead of the store.
-    app.act(|session, cx| {
-        session.projects = Arc::default();
-        cx.notify();
-    });
-    app.take_counts();
-    app.publish(|_| {});
-    assert_eq!(app.take_counts().renders, UNCOMPARED);
-    let projects = app.session.read_with(&app.vcx, |s, _| s.projects.len());
-    assert_eq!(projects, app.scale.projects);
-}
-
 /// Losing the open thread lands on Home, which no UI action asked for.
 #[gpui::test]
 fn a_store_change_that_opens_another_page_moves_the_whole_window(cx: &mut TestAppContext) {

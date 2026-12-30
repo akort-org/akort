@@ -66,12 +66,7 @@ impl Attempts {
     /// What to send right now: a message whose turn is not provably the current one is only queued.
     fn command(&mut self, store: &AkortStore, original: &Command) -> Command {
         let mut command = original.clone();
-        let send = match &mut command {
-            Command::Send(send) => Some(send),
-            Command::SendWithAttachments(request) => request.send.as_mut(),
-            _ => None,
-        };
-        let Some(send) = send else {
+        let Command::Send(send) = &mut command else {
             return command;
         };
         // Keep on retries too: the host refuses a second payload under one ID (daemon storage.rs), so one runs.

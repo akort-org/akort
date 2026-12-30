@@ -117,15 +117,12 @@ impl ThreadProject {
             return None;
         }
         let is_it = |p: &v1::Project| p.r#ref.as_ref().is_some_and(|r| r.id.trim() == id);
-        let project = if session.projects_hydrated {
-            let rows = &session.snapshot.projects;
-            rows.get(id)
-                .filter(|p| is_it(p))
-                .or_else(|| rows.values().find(|p| is_it(p)))
-                .cloned()
-        } else {
-            session.all_projects().into_iter().find(is_it)
-        };
+        let rows = &session.snapshot.projects;
+        let project = rows
+            .get(id)
+            .filter(|p| is_it(p))
+            .or_else(|| rows.values().find(|p| is_it(p)))
+            .cloned();
         let name = project
             .as_ref()
             .map(|p| p.name.trim())

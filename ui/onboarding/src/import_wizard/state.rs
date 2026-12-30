@@ -40,6 +40,8 @@ pub(super) struct ImportWizardUiState {
     pub initial_refreshed_sessions: HashSet<EntityId>,
     /// Manifests whose items were asked for.
     pub hydrated_manifests: HashSet<(EntityId, String)>,
+    /// Manifests whose unknown source kind was logged, so a redraw does not log it again.
+    pub warned_sources: HashSet<String>,
 }
 
 impl Global for ImportWizardUiState {}
@@ -66,6 +68,7 @@ impl Default for ImportWizardUiState {
             discovery: HashMap::new(),
             initial_refreshed_sessions: HashSet::new(),
             hydrated_manifests: HashSet::new(),
+            warned_sources: HashSet::new(),
         }
     }
 }
