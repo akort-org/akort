@@ -74,6 +74,19 @@ pub enum VerifyAbort {
     OutOfScope(String),
 }
 
+/// The typed status of `entry`; a missing or unknown one aborts instead of reading as `Passed`.
+#[doc(hidden)]
+pub fn entry_status(
+    entry: &v1::VerificationEntry,
+) -> Result<v1::VerificationEntryStatus, VerifyAbort> {
+    entry
+        .status
+        .and_then(|raw| v1::VerificationEntryStatus::try_from(raw).ok())
+        .ok_or(VerifyAbort::Status(
+            v1::VerificationEntryStatus::DiffUnavailable,
+        ))
+}
+
 /// Consumer of one attempt's diff stream (C3 implements it; C2 drives it).
 #[doc(hidden)]
 pub trait DiffSink {

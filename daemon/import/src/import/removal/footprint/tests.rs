@@ -206,8 +206,8 @@ macro_rules! fields {
 #[test]
 fn every_entity_kind_and_state_field_has_a_class() {
     let kinds = kinds!(
-        agents missions waves queue_items requests todos projects tree_milestones watchers plan_nodes
-        edges findings milestones file_locks landing_stages structural_changes prs pr_checks
+        agents missions waves queue_items requests todos projects watchers plan_nodes
+        edges findings milestones file_locks landing_stages prs pr_checks
         review_threads guides harnesses models pools accounts pins route_events policies
         fallback_entries capabilities roles mcp_servers quotas usage environments routes devices
         leases waiters handoffs host_receipts processes recovery_batches recovery_leads stages
@@ -216,7 +216,7 @@ fn every_entity_kind_and_state_field_has_a_class() {
     assert_eq!(kinds, listed(ENTITY_KINDS));
     let fields = fields!(
         seeded_atlas sequence agent_ordinal agents nodes node_design_adoption accounts missions
-        review_slots policy_active_ordinal resources pairing_codes staged_bindings
+        review_slots policy_active_ordinal resources staged_bindings
         device_credentials inference_reservations transfer_acknowledgments uncertain_outbox_intents
         removed_watcher_missions removed_watcher_targets wave_meta lease_scopes route_endpoints
         queued_send_meta node_specs lane_pr_order pipelining

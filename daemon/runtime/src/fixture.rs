@@ -15,13 +15,14 @@ use crate::mission::refresh_mission;
 use crate::remote::INFERENCE_SLOT_RESOURCE;
 use crate::scheduler::DEFAULT_ACCOUNT_CAPACITY;
 use crate::state::{
-    AccountMeta, AgentMeta, Attestation, DaemonState, MissionMeta, NodeMeta, ResourceMeta,
+    AccountMeta, AgentMeta, Attestation, DaemonState, MissionMeta, NodeMeta, QueuedSendMeta,
+    ResourceMeta,
 };
 use crate::storage::Tx;
 
 pub mod ids {
     pub const DEVICE_PHONE: &str = "device-phone";
-    /// Paired credential of `device-phone`; every seeded device's is `atlas-credential-<device id>`.
+    /// Credential of `device-phone`, `atlas-credential-<device id>` for each; seeded devices hold no grant, so they cannot stream.
     pub const DEVICE_PHONE_CREDENTIAL: &str = "atlas-credential-device-phone";
     pub const ENV_LOCAL: &str = "env-local";
     pub const ENV_STUDIO: &str = "env-studio";
@@ -237,6 +238,36 @@ pub fn seed(tx: &mut Tx) -> Result<(), crate::error::Rejection> {
     Ok(())
 }
 
+/// Seals the owner's body of a queued coordinator message, as a real Send stages it.
+fn seal_queued_body(
+    tx: &mut Tx,
+    item_id: &str,
+    text: &str,
+) -> Result<Option<v1::Ref>, crate::error::Rejection> {
+    let request = v1::StageBatchRequest {
+        meta: Some(v1::CommandMeta {
+            target: Some(v1::Target {
+                environment_id: tx.env.to_owned(),
+                mission_id: Some(MISSION_LIVE.to_owned()),
+                thread_id: Some(THREAD_COORDINATOR.to_owned()),
+                entity_id: Some(AGENT_COORDINATOR.to_owned()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+        batch_id: format!("body-{item_id}"),
+        purpose: Some(v1::StagePurpose::MessageBody as i32),
+        ordinal: 0,
+        chunk: text.as_bytes().to_vec(),
+        final_chunk: true,
+        digest: crate::staging::digest(text.as_bytes()),
+    };
+    let host = std::mem::replace(&mut tx.actor, "owner");
+    let sealed = crate::staging::stage_batch(tx, &request);
+    tx.actor = host;
+    Ok(sealed?.result)
+}
+
 fn seed_environments(tx: &mut Tx) {
     let self_routes: Vec<String> = tx.rows::<v1::ConnectionRoute>().keys().cloned().collect();
     for id in self_routes {
@@ -256,11 +287,8 @@ fn seed_environments(tx: &mut Tx) {
             route_ref: r(tx, "routes", &format!("route-{id}")),
             last_contact: Some(ts(stale.unwrap_or(epoch_time()))),
             latency_ms: latency,
-            load_ref: r(tx, "loads", &format!("load-{id}")),
             active_roots: roots,
             stale_since: stale.map(ts),
-            ram_high_watermark_pct: None,
-            idle_hibernate_secs: None,
         });
     }
     use v1::ConnectionRouteKind::{Lan, Local, SelfHostedRelay, Ssh, Tailscale};
@@ -634,6 +662,7 @@ fn seed_missions(tx: &mut Tx) {
             title: title.to_owned(),
             stage_ref: r(tx, "stages", &format!("stage-{id}-build")),
             pause_phase: Some(v1::PausePhase::Live as i32),
+            owner_epoch: 1,
             ..Default::default()
         });
         tx.internal().missions.insert(
@@ -892,11 +921,15 @@ fn seed_coordinator(tx: &mut Tx) -> Result<(), crate::error::Rejection> {
             "Summarize Wave 03 when the barrier wakes",
         ),
     ] {
+        let message_ref = seal_queued_body(tx, id, text)?;
+        tx.internal()
+            .queued_send_meta
+            .insert(id.to_owned(), QueuedSendMeta::default());
         tx.put(v1::QueueItem {
             r#ref: r(tx, "queue", id),
             thread_id: THREAD_COORDINATOR.to_owned(),
             order_key: order_key.to_owned(),
-            message_ref: r(tx, "messages", &format!("body-{id}")),
+            message_ref,
             origin_device: "device-desktop".to_owned(),
             held: false,
             claim_id: None,
@@ -1022,31 +1055,6 @@ fn seed_coordinator(tx: &mut Tx) -> Result<(), crate::error::Rejection> {
             root_model_cost_micros: None,
         });
     }
-    for (id, title, turns, evidence, folded) in [
-        (
-            "tree-milestone-01",
-            "01 Location events",
-            38,
-            "evidence-w01",
-            at(9, 40),
-        ),
-        (
-            "tree-milestone-02",
-            "02 Map prototype",
-            62,
-            "evidence-w02",
-            at(10, 20),
-        ),
-    ] {
-        tx.put(v1::Milestone {
-            r#ref: r(tx, "tree_milestones", id),
-            root_agent_id: AGENT_COORDINATOR.to_owned(),
-            title: title.to_owned(),
-            folded_count: turns,
-            evidence_ref: r(tx, "evidence", evidence),
-            folded_at: Some(ts(folded)),
-        });
-    }
     let rule_id = "rule-3-prs-every-30m";
     crate::mission::watchers::insert_cursor(tx, WATCHER_PRS, rule_id, 1)?;
     tx.put(v1::Watcher {
@@ -1166,7 +1174,6 @@ fn plan_node(tx: &mut Tx, seed: &NodeSeed<'_>, attestation: Option<Attestation>)
         structural_revision: 4,
         review_generation: if seed.id == NODE_MAP_VIEW { 2 } else { 1 },
         owner: seed.owner.to_owned(),
-        owned_files_ref: r(tx, "owned_files", seed.id),
         worktree_ref: r(tx, "worktrees", &format!("wt-{}", seed.id)),
         exclusive_resource: seed.exclusive_resource.map(str::to_owned),
         reviewed_sha: seed.reviewed_sha.map(str::to_owned),
@@ -1303,15 +1310,6 @@ fn seed_plan(tx: &mut Tx) -> Result<(), crate::error::Rejection> {
             required_output: output.to_owned(),
         });
     }
-    tx.put(v1::StructuralChange {
-        r#ref: r(tx, "structural_changes", "delta-04"),
-        structural_revision: 4,
-        kind: Some(v1::StructuralChangeKind::NodeAdded as i32),
-        subject: r(tx, "plan_nodes", NODE_FALLBACK_MARKER),
-        before_ref: None,
-        after_ref: Some(tx.make_ref("plan_nodes", NODE_FALLBACK_MARKER, 2)),
-    });
-
     for (grant, path, holder) in [
         (
             "lock-stream",
@@ -1477,7 +1475,6 @@ fn seed_prs(tx: &mut Tx) -> Result<(), crate::error::Rejection> {
             base: "main".to_owned(),
             branch: branch.to_owned(),
             head_sha: head.to_owned(),
-            checks_ref: r(tx, "pr_checks", id),
             unresolved_count: unresolved,
             queue_state: Some(v1::MergeQueueState::NotQueued as i32),
             gate_ref: (!lane.is_empty()).then(|| tx.make_ref("lane_blockers", lane, 0)),

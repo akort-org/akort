@@ -21,6 +21,7 @@ fn add_mission(state: &mut DaemonState, mission_id: &str) {
                 environment_id: ENV_LOCAL.into(),
             }),
             project_id: format!("proj-{mission_id}"),
+            owner_epoch: 1,
             ..Default::default()
         },
     );

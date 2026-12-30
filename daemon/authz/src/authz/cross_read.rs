@@ -1041,11 +1041,6 @@ fn list_thread_read_grants_with_stats(
     let backward = match direction {
         None | Some(v1::Direction::Forward) => false,
         Some(v1::Direction::Backward) => true,
-        Some(v1::Direction::Around) => {
-            return Err(DaemonError::Unsupported(
-                "DIRECTION_AROUND windows are not served yet; page forward from the anchor".into(),
-            ));
-        }
     };
 
     let target = window.and_then(|w| w.target.as_ref());
@@ -1067,9 +1062,6 @@ fn list_thread_read_grants_with_stats(
     };
 
     let filter = window.map(|w| w.filter.as_str()).unwrap_or_default();
-    let anchor = window
-        .and_then(|w| w.anchor_id.as_deref())
-        .unwrap_or_default();
     let scope = format!(
         "thread_read_grants:{scope_actor}:{}:{}",
         target_thread.unwrap_or(""),
@@ -1079,7 +1071,6 @@ fn list_thread_read_grants_with_stats(
         cut.env.as_bytes(),
         scope.as_bytes(),
         filter.as_bytes(),
-        anchor.as_bytes(),
         &[u8::from(backward)],
     ]);
 
@@ -1117,8 +1108,8 @@ fn list_thread_read_grants_with_stats(
     };
 
     let filter_param = (!filter.is_empty()).then_some(filter);
-    let (keyset_bound, sql_text) = match (backward, after.as_deref(), !anchor.is_empty()) {
-        (false, Some(last), _) => (
+    let (keyset_bound, sql_text) = match (backward, after.as_deref()) {
+        (false, Some(last)) => (
             Some(last),
             "SELECT grant_id, grantor_principal, grantee_kind, grantee_id, target_thread_id,
                     target_mission_id, created_at_ms, revoked_at_ms, revoked_by
@@ -1133,22 +1124,7 @@ fn list_thread_read_grants_with_stats(
              ORDER BY grant_id ASC
              LIMIT ?7",
         ),
-        (false, None, true) => (
-            Some(anchor),
-            "SELECT grant_id, grantor_principal, grantee_kind, grantee_id, target_thread_id,
-                    target_mission_id, created_at_ms, revoked_at_ms, revoked_by
-             FROM thread_read_grants
-             WHERE (?1 IS NULL
-                    OR (grantee_kind = 'agent' AND grantee_id = ?1)
-                    OR (grantee_kind = 'principal' AND grantee_id = ?2))
-               AND (?3 IS NULL OR target_thread_id = ?3)
-               AND (?4 IS NULL OR target_mission_id = ?4)
-               AND (?5 IS NULL OR instr(grant_id, ?5) > 0)
-               AND grant_id >= ?6
-             ORDER BY grant_id ASC
-             LIMIT ?7",
-        ),
-        (false, None, false) => (
+        (false, None) => (
             None,
             "SELECT grant_id, grantor_principal, grantee_kind, grantee_id, target_thread_id,
                     target_mission_id, created_at_ms, revoked_at_ms, revoked_by
@@ -1159,11 +1135,11 @@ fn list_thread_read_grants_with_stats(
                AND (?3 IS NULL OR target_thread_id = ?3)
                AND (?4 IS NULL OR target_mission_id = ?4)
                AND (?5 IS NULL OR instr(grant_id, ?5) > 0)
-               AND (?6 IS NULL OR grant_id >= ?6)
+               AND ?6 IS NULL
              ORDER BY grant_id ASC
              LIMIT ?7",
         ),
-        (true, Some(last), _) => (
+        (true, Some(last)) => (
             Some(last),
             "SELECT grant_id, grantor_principal, grantee_kind, grantee_id, target_thread_id,
                     target_mission_id, created_at_ms, revoked_at_ms, revoked_by
@@ -1178,22 +1154,7 @@ fn list_thread_read_grants_with_stats(
              ORDER BY grant_id DESC
              LIMIT ?7",
         ),
-        (true, None, true) => (
-            Some(anchor),
-            "SELECT grant_id, grantor_principal, grantee_kind, grantee_id, target_thread_id,
-                    target_mission_id, created_at_ms, revoked_at_ms, revoked_by
-             FROM thread_read_grants
-             WHERE (?1 IS NULL
-                    OR (grantee_kind = 'agent' AND grantee_id = ?1)
-                    OR (grantee_kind = 'principal' AND grantee_id = ?2))
-               AND (?3 IS NULL OR target_thread_id = ?3)
-               AND (?4 IS NULL OR target_mission_id = ?4)
-               AND (?5 IS NULL OR instr(grant_id, ?5) > 0)
-               AND grant_id <= ?6
-             ORDER BY grant_id DESC
-             LIMIT ?7",
-        ),
-        (true, None, false) => (
+        (true, None) => (
             None,
             "SELECT grant_id, grantor_principal, grantee_kind, grantee_id, target_thread_id,
                     target_mission_id, created_at_ms, revoked_at_ms, revoked_by
@@ -1204,7 +1165,7 @@ fn list_thread_read_grants_with_stats(
                AND (?3 IS NULL OR target_thread_id = ?3)
                AND (?4 IS NULL OR target_mission_id = ?4)
                AND (?5 IS NULL OR instr(grant_id, ?5) > 0)
-               AND (?6 IS NULL OR grant_id <= ?6)
+               AND ?6 IS NULL
              ORDER BY grant_id DESC
              LIMIT ?7",
         ),
@@ -1301,8 +1262,7 @@ fn list_thread_read_grants_with_stats(
         }
         _ => String::new(),
     };
-    let total_count_hint =
-        (!has_more && after.is_none() && anchor.is_empty()).then_some(out.len() as u64);
+    let total_count_hint = (!has_more && after.is_none()).then_some(out.len() as u64);
 
     Ok((
         v1::ListThreadReadGrantsResponse {

@@ -471,6 +471,7 @@ pub(super) async fn dispatch_agent_control(
                         delivery_mode: None,
                         fresh_context: false,
                         expected_turn_id: None,
+                        attachment_refs: Vec::new(),
                     },
                 )
                 .await?
@@ -481,9 +482,14 @@ pub(super) async fn dispatch_agent_control(
             daemon
                 .submit(
                     actor,
-                    v1::QueueRequest {
+                    v1::SendRequest {
                         meta,
                         message_ref: Some(message_ref),
+                        citations: Vec::new(),
+                        delivery_mode: Some(v1::SendDeliveryMode::Queue as i32),
+                        fresh_context: false,
+                        expected_turn_id: None,
+                        attachment_refs: Vec::new(),
                     },
                 )
                 .await?
@@ -1153,7 +1159,7 @@ pub(super) async fn dispatch_lease_manage(
                                     "holder_id": l.holder_id,
                                     "slots": l.slots,
                                     "fence": l.fence,
-                                    "revoking": l.revoking,
+                                    "revoking": l.state == Some(v1::LeaseState::Revoking as i32),
                                 })
                             })
                             .collect();

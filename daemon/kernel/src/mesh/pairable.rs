@@ -15,7 +15,7 @@ fn is_reserved_device_id(device_id: &str) -> bool {
         || lower.starts_with(crate::mesh::PEER_DEVICE_PREFIX)
 }
 
-/// Shared by legacy and S2 pairing: neither may shadow a live device, legacy credential or mesh key row.
+/// Pairing may not shadow a live device, its bearer credential or a mesh key row.
 pub fn ensure_device_pairable(tx: &Tx, device_id: &str) -> Result<(), crate::error::Rejection> {
     if device_id.trim().is_empty() || device_id == tx.device || is_reserved_device_id(device_id) {
         return Err(invalid());

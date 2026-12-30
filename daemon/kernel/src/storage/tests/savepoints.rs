@@ -102,7 +102,7 @@ async fn wake_outbox_notifies_only_after_a_commit() {
     )
     .expect("open store");
     let envelope = |label: &str| CommandEnvelope {
-        method: "QueueRequest",
+        method: "SendRequest",
         actor: "owner".into(),
         device: "desktop-local".into(),
         request_id: akort_proto::new_request_id(),
@@ -187,7 +187,7 @@ async fn wake_outbox_notifies_only_after_a_commit() {
 async fn failed_savepoint_undoes_only_its_own_sql_memory_and_events() {
     let (dir, store) = savepoint_store("savepoint-fail");
     let envelope = CommandEnvelope {
-        method: "QueueRequest",
+        method: "SendRequest",
         actor: "agent-1".into(),
         device: "agent:agent-1".into(),
         request_id: akort_proto::new_request_id(),

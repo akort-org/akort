@@ -21,8 +21,8 @@ use super::git::{TempHome, pinned_git};
 use super::{
     DiffBudget, DiffCounts, DiffSink, LEASE_REQUIRED, MANIFEST_MEDIA_TYPE, ManifestRecord,
     RawEntry, Settlement, VERIFY_KIND, VerifyAbort, VerifyCommand, VerifyConfig, attempt_of,
-    attempt_row, current_attempt, git, intent_key, lane_policy, manifest_path, reconciled_baseline,
-    require_verify_lease, settle,
+    attempt_row, current_attempt, entry_status, git, intent_key, lane_policy, manifest_path,
+    reconciled_baseline, require_verify_lease, settle,
 };
 use crate::daemon::AkortDaemon;
 use crate::error::{Rejection, issue, issue_status};
@@ -575,7 +575,7 @@ impl DiffSink for ManifestSink<'_> {
     fn on_added(&mut self, _path: &str, _bytes: &[u8]) {}
 
     fn on_entry(&mut self, entry: v1::VerificationEntry) -> Result<(), VerifyAbort> {
-        let status = entry.status();
+        let status = entry_status(&entry)?;
         if !matches!(status, EntryStatus::Passed | EntryStatus::MetadataChanged) {
             self.failed_total += 1;
             if self.failed.len() < MAX_FAILED_ENTRIES {
@@ -1536,6 +1536,7 @@ mod tests {
                 tx.put(v1::Mission {
                     r#ref: Some(tx.make_ref("missions", "mission-verify", 1)),
                     project_id: "project-verify".into(),
+                    owner_epoch: 1,
                     ..Default::default()
                 });
                 tx.internal().missions.insert(

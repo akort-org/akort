@@ -459,7 +459,6 @@ service! {
     MissionService;
     commands {
         stage_batch(StageBatchRequest);
-        create_project(CreateProjectRequest);
         preview_import(PreviewImportRequest);
         stage_import(StageImportRequest);
         commit_import(CommitImportRequest);
@@ -471,8 +470,6 @@ service! {
         regenerate_mission_title(RegenerateMissionTitleRequest);
         clear_context(ClearContextRequest);
         send(SendRequest);
-        send_with_attachments(SendWithAttachmentsRequest);
-        queue(QueueRequest);
         edit_queue(EditQueueRequest);
         steer(SteerRequest);
         answer_request(AnswerRequestRequest);
@@ -485,19 +482,6 @@ service! {
         revoke_thread_read_grant(RevokeThreadReadGrantRequest);
     }
     lists {
-        list_projects(ListProjectsRequest) -> ListProjectsResponse |s, r, _actor| (ReadScope::HostAdmin) [{
-            let project_id = window_target(&r.window).project_id.unwrap_or_default();
-            if project_id.is_empty() {
-                "projects".into()
-            } else {
-                format!("projects:{project_id}")
-            }
-        }] {
-            let project_id = window_target(&r.window).project_id.unwrap_or_default();
-            by::<v1::Project>(s, |project| {
-                project_id.is_empty() || ref_id(&project.r#ref) == project_id
-            })
-        };
         list_missions(ListMissionsRequest) -> ListMissionsResponse |s, r, _actor| (ReadScope::HostAdmin) [with_project_scope("missions".into(), &window_project_id(&r.window))] {
             let project_id = window_project_id(&r.window);
             by::<v1::Mission>(s, |mission| {
@@ -728,14 +712,6 @@ service! {
             }
             rows
         };
-        list_folded_milestones(ListFoldedMilestonesRequest) -> ListFoldedMilestonesResponse |s, r, actor| (ReadScope::Subtree { root_id: r.root_id.clone() }) [with_project_scope(format!("folded:{}", r.root_id), &window_project_id(&r.window))] {
-            let project_id = window_project_id(&r.window);
-            by::<v1::Milestone>(s, |milestone| {
-                (r.root_id.is_empty() || milestone.root_agent_id == r.root_id)
-                    && agent_in_project(s, &milestone.root_agent_id, &project_id)
-                    && authz::agent_can_see_agent(s, actor, &milestone.root_agent_id)
-            })
-        };
         list_watchers(ListWatchersRequest) -> ListWatchersResponse |s, _r, actor| (ReadScope::Watchers { watcher_id: None }) ["watchers".into()] {
             by::<v1::Watcher>(s, |watcher| authz::agent_can_see_watcher(s, actor, watcher))
         };
@@ -838,13 +814,6 @@ service! {
         list_edges(ListEdgesRequest) -> ListEdgesResponse |s, r, actor| (ReadScope::Plan { mission_id: window_target(&r.window).mission_id, node_id: None }) [with_project_scope("edges".into(), &window_project_id(&r.window))] {
             let project_id = window_project_id(&r.window);
             by::<v1::Edge>(s, |edge| edge_in_project(s, edge, &project_id) && authz::agent_can_see_edge(s, actor, edge))
-        };
-        list_delta(ListDeltaRequest) -> ListDeltaResponse |s, r, actor| (ReadScope::Plan { mission_id: window_target(&r.window).mission_id, node_id: None }) [format!("delta:{}:{}", r.from_structural_revision, r.to_structural_revision)] {
-            by::<v1::StructuralChange>(s, |change| {
-                change.structural_revision > r.from_structural_revision
-                    && (r.to_structural_revision == 0 || change.structural_revision <= r.to_structural_revision)
-                    && authz::agent_can_see_structural_change(s, actor, change)
-            })
         };
         list_findings(ListFindingsRequest) -> ListFindingsResponse |s, r, actor| (ReadScope::Plan { mission_id: window_target(&r.window).mission_id, node_id: window_target(&r.window).node_id }) [with_project_scope(format!("findings:{}", opt(&window_target(&r.window).node_id)), &window_project_id(&r.window))] {
             let target = window_target(&r.window);
@@ -1371,8 +1340,6 @@ service! {
 service! {
     EnvironmentService;
     commands {
-        begin_pairing(BeginPairingRequest);
-        pair_device(PairDeviceRequest);
         revoke_device(RevokeDeviceRequest);
         register_push_token(RegisterPushTokenRequest);
         launch_local_account_login(LaunchLocalAccountLoginRequest);
@@ -2209,7 +2176,7 @@ mod tests {
             .expect("query");
         assert!(
             revoked_in_sql,
-            "legacy revoke marks device_keys in the same writer tx"
+            "revoke marks device_keys in the same writer tx"
         );
         daemon.shutdown();
         drop(daemon);

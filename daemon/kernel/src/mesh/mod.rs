@@ -701,7 +701,7 @@ pub fn insert_device_key(
     Ok(inserted)
 }
 
-/// Revokes the device's mesh grant in the caller's transaction; legacy devices just bump their epoch.
+/// Revokes the device's mesh grant in the caller's transaction; a device without one just bumps its epoch.
 pub fn revoke_device_key(tx: &mut Tx, device_id: &str) -> Result<(), Rejection> {
     tx.sql()
         .execute(

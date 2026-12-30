@@ -780,7 +780,6 @@ mod tests {
         let mut raw: Vec<i32> = actions.iter().map(|a| *a as i32).collect();
         raw.dedup();
         assert_eq!(raw.len(), 9);
-        assert!(!raw.contains(&(v1::SpawnAction::Unspecified as i32)));
     }
 
     #[test]

@@ -51,7 +51,7 @@ impl Rig {
         decide: impl FnOnce(&mut Tx) -> Decision + Send + 'static,
     ) -> Result<v1::Receipt, DaemonError> {
         let envelope = CommandEnvelope {
-            method: "QueueRequest",
+            method: "SendRequest",
             actor: "owner".into(),
             device: "desktop-local".into(),
             request_id: akort_proto::new_request_id(),

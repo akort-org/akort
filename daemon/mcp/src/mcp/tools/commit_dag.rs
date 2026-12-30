@@ -245,6 +245,7 @@ mod tests {
                     root_id: format!("root-{mid}"),
                     title: format!("Clean {mid}"),
                     pause_phase: Some(v1::PausePhase::Live as i32),
+                    owner_epoch: 1,
                     ..Default::default()
                 });
                 Ok(())

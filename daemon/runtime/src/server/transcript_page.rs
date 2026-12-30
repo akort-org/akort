@@ -15,9 +15,9 @@ use crate::transcript::{Listed, Order, ThreadKey, Transcripts};
 
 type Page<T> = (Vec<T>, v1::PageInfo);
 
-/// Zero-padded width of an ordinal in the label a window's filter and anchor match.
+/// Zero-padded width of an ordinal in the label a window's filter matches.
 const ORDINAL_DIGITS: usize = 12;
-/// Rows read per step while a filter or an anchor passes over some of them.
+/// Rows read per step while a filter passes over some of them.
 const WALK_STEP: usize = 1_024;
 
 /// Single-thread pages carry no total: counting the thread would cost more than the page.
@@ -117,7 +117,7 @@ trait Entry: Sized {
 
     fn key(&self) -> ThreadKey;
 
-    /// What a window's filter and anchor are compared with.
+    /// What a window's filter is compared with.
     fn label(&self, thread_id: &str) -> String;
 }
 
@@ -280,13 +280,12 @@ impl Query {
         })
     }
 
-    fn filter_and_anchor(&self) -> (&str, &str) {
-        paging::filter_and_anchor(self.window.as_ref())
+    fn filter(&self) -> &str {
+        paging::window_filter(self.window.as_ref())
     }
 
     fn narrowed(&self) -> bool {
-        let (filter, anchor) = self.filter_and_anchor();
-        !filter.is_empty() || (self.after.is_none() && !anchor.is_empty())
+        !self.filter().is_empty()
     }
 
     /// Every row past the token, in page order; each is read and decoded only when it is asked for.
@@ -321,25 +320,16 @@ impl Query {
 
     /// The page's rows and the one that proves another follows.
     fn next<E: Entry>(&self, transcripts: Transcripts<'_>) -> Result<Vec<(Position, E)>, Status> {
-        let (filter, anchor) = self.filter_and_anchor();
-        let narrowed = self.narrowed();
-        let mut anchored = self.after.is_some() || anchor.is_empty();
+        let filter = self.filter();
         let keep = |thread_id: &str, entry: &E| {
-            if !narrowed {
-                return true;
-            }
-            let label = entry.label(thread_id);
-            label.contains(filter) && {
-                anchored |= label.as_str() >= anchor;
-                anchored
-            }
+            filter.is_empty() || entry.label(thread_id).contains(filter)
         };
         self.walk(transcripts, self.after.as_ref(), self.page.reach(), keep)
     }
 
     /// Every row the filter admits, whatever the page; without a filter it only counts index entries.
     fn total<E: Entry>(&self, transcripts: Transcripts<'_>) -> Result<u64, Status> {
-        let (filter, _) = self.filter_and_anchor();
+        let filter = self.filter();
         let mut total = 0;
         if filter.is_empty() {
             for thread in &self.threads {

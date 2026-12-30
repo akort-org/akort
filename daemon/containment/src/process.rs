@@ -70,7 +70,6 @@ fn grant(
         holder_id: holder.to_owned(),
         fence,
         acquired_at: Some(ts(tx.now)),
-        revoking: false,
         phase,
         plan_node_id: plan_node_id.to_owned(),
         state: Some(v1::LeaseState::Active as i32),
@@ -81,7 +80,7 @@ fn grant(
 }
 
 pub(crate) fn is_revoking(lease: &v1::Lease) -> bool {
-    lease.revoking || lease.state == Some(v1::LeaseState::Revoking as i32)
+    lease.state == Some(v1::LeaseState::Revoking as i32)
 }
 
 /// VERIFY/GATE work on a node with an `exclusive_resource` needs an active lease held for that node and phase.
@@ -315,7 +314,6 @@ pub fn force_release(tx: &mut Tx, request: &v1::ForceReleaseRequest) -> Decision
         meta.fence = meta.fence.max(lease.fence) + 1;
         meta.fence
     };
-    lease.revoking = true;
     lease.state = Some(v1::LeaseState::Revoking as i32);
     if let Some(lease_ref) = lease.r#ref.as_mut() {
         lease_ref.revision = lease.fence;
@@ -676,7 +674,6 @@ mod liveness_tests {
                 ..Default::default()
             }),
             holder_id: holder.into(),
-            revoking,
             state: Some(if revoking {
                 v1::LeaseState::Revoking
             } else {

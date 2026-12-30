@@ -130,6 +130,7 @@ fn create_mission_in_tx(
         pause_phase: Some(v1::PausePhase::Live as i32),
         counts: Some(counts),
         request_count: 0,
+        owner_epoch: 1,
         ..Default::default()
     });
     tx.internal().agents.insert(

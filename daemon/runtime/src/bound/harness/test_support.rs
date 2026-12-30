@@ -73,7 +73,6 @@ pub fn set_request(
 ) -> v1::SetMcpServerRequest {
     v1::SetMcpServerRequest {
         meta: cmd_meta(env, key, 0),
-        config_ref: None,
         action: Some(action as i32),
         config,
     }

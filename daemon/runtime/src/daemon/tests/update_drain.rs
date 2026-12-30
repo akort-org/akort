@@ -112,7 +112,7 @@ async fn a_draining_daemon_refuses_new_work_but_still_takes_cancel_update() {
     let daemon = open_seeded(&dir);
     daemon.set_draining_for_update(true);
     let refused = daemon
-        .submit(&Actor::owner(), v1::CreateProjectRequest::default())
+        .submit(&Actor::owner(), v1::UpsertProjectRequest::default())
         .await
         .expect_err("draining refuses new work");
     assert_eq!(refused.code(), tonic::Code::Unavailable);
@@ -128,7 +128,7 @@ async fn a_draining_daemon_refuses_new_work_but_still_takes_cancel_update() {
     );
     daemon.set_draining_for_update(false);
     let reopened = daemon
-        .submit(&Actor::owner(), v1::CreateProjectRequest::default())
+        .submit(&Actor::owner(), v1::UpsertProjectRequest::default())
         .await
         .expect_err("an empty request is still invalid");
     assert_ne!(reopened.message(), DRAINING_FOR_UPDATE);

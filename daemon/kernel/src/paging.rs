@@ -78,9 +78,6 @@ fn backward(window: Option<&v1::Window>) -> Result<bool, Status> {
     match direction {
         None | Some(v1::Direction::Forward) => Ok(false),
         Some(v1::Direction::Backward) => Ok(true),
-        Some(v1::Direction::Around) => Err(Status::unimplemented(
-            "DIRECTION_AROUND windows are not served yet; page forward from the anchor",
-        )),
     }
 }
 
@@ -147,12 +144,8 @@ pub fn resolve_window(
 }
 
 #[doc(hidden)]
-pub fn filter_and_anchor(window: Option<&v1::Window>) -> (&str, &str) {
-    let filter = window.map(|w| w.filter.as_str()).unwrap_or_default();
-    let anchor = window
-        .and_then(|w| w.anchor_id.as_deref())
-        .unwrap_or_default();
-    (filter, anchor)
+pub fn window_filter(window: Option<&v1::Window>) -> &str {
+    window.map(|w| w.filter.as_str()).unwrap_or_default()
 }
 
 fn resolve(
@@ -162,12 +155,11 @@ fn resolve(
     backward: bool,
     window: Option<&v1::Window>,
 ) -> Result<ResolvedPage, Status> {
-    let (filter, anchor) = filter_and_anchor(window);
+    let filter = window_filter(window);
     let scope_hash = fnv64(&[
         cut.env.as_bytes(),
         scope.as_bytes(),
         filter.as_bytes(),
-        anchor.as_bytes(),
         &[u8::from(backward)],
     ]);
     let size = page
@@ -214,7 +206,7 @@ fn page_rows<T: Message + Clone>(
     window: Option<&v1::Window>,
     mut rows: Vec<(String, &T)>,
 ) -> Result<(Vec<T>, v1::PageInfo), Status> {
-    let (filter, anchor) = filter_and_anchor(window);
+    let filter = window_filter(window);
     let backward = request.backward;
     if !filter.is_empty() {
         rows.retain(|(key, _)| key.contains(filter));
@@ -224,10 +216,6 @@ fn page_rows<T: Message + Clone>(
     }
     let total = rows.len() as u64;
     let start = match &request.after {
-        None if !anchor.is_empty() => rows
-            .iter()
-            .position(|(key, _)| key.as_str() >= anchor)
-            .unwrap_or(rows.len()),
         None => 0,
         Some(last) => rows
             .iter()

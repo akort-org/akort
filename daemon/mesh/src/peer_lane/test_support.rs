@@ -499,7 +499,6 @@ pub async fn seed_ghost_command(lanes: &Lanes) -> PathBuf {
                 holder_id: "d1".into(),
                 fence: 1,
                 acquired_at: None,
-                revoking: false,
                 ..Default::default()
             });
             Ok(())

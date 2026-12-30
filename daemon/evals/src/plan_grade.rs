@@ -448,6 +448,7 @@ pub fn seed_oneshot_mission_tx(tx: &mut Tx<'_>) {
             title: "One-shot DAG eval mission".to_owned(),
             stage_ref: Some(tx.make_ref("stages", "stage-evals-oneshot", 1)),
             pause_phase: Some(v1::PausePhase::Live as i32),
+            owner_epoch: 1,
             ..Default::default()
         });
     }

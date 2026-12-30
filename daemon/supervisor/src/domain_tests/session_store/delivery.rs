@@ -111,7 +111,7 @@ async fn reserve_delivery_rejects_revoked_lease_and_stale_claim() {
         tx.put(v1::Lease {
             r#ref: Some(tx.make_ref("leases", "lease-1", 1)),
             holder_id: "a1".into(),
-            revoking: true,
+            state: Some(v1::LeaseState::Revoking as i32),
             ..Default::default()
         });
         Ok(())
