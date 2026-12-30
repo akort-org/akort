@@ -49,7 +49,10 @@ fn store() -> (AkortStore, Arc<Mutex<Seen>>) {
                 Ok(receipt.encode_to_vec())
             }
             "get_receipt" => {
-                let absent = v1::receipt_lookup::Lookup::Absent(Default::default());
+                let query = v1::ReceiptQuery::decode(body.as_slice()).unwrap();
+                let absent = v1::receipt_lookup::Lookup::Absent(v1::ReceiptAbsent {
+                    client_request_id: query.client_request_id,
+                });
                 let lookup = v1::ReceiptLookup {
                     lookup: Some(absent),
                 };

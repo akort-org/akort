@@ -781,77 +781,98 @@ pub(crate) fn write_fresh_watermark_for_agent(
     Ok(cleared)
 }
 
-/// Puts back what [`write_fresh_watermark_for_agent`] overwrote through `committed`. A row that a runtime has since
-/// moved keeps its new session and only loses the mark, so the next turn replays the history again.
+/// Puts back what [`write_fresh_watermark_for_agent`] overwrote through `committed`, after it is proven that nothing was
+/// delivered under it. `prior` is the clear that then holds again, if any. A session launched in between is empty: it
+/// was told to skip the history through `committed`, so its replay starts after `prior` again.
 pub(crate) fn restore_cleared_handles(
     tx: &Tx,
     agent_id: &str,
     committed: i64,
+    prior: i64,
     cleared: &[ClearedHandle],
 ) -> Result<(), Rejection> {
-    let marker = format!("{FRESH_CHECKPOINT_PREFIX}{committed}");
-    for row in cleared {
-        let key = params![
-            agent_id,
-            row.harness_key,
-            row.provider_key,
-            row.account_key,
-            marker,
-            row.session_gen
-        ];
-        if row.inserted {
-            let removed = tx.sql.execute(
-                "DELETE FROM session_handles
-                 WHERE agent_id = ?1 AND harness_key = ?2 AND provider_key = ?3 AND account_key = ?4
-                   AND checkpoint_ref = ?5 AND session_gen = ?6 AND state = 'closed'",
-                key,
-            );
-            if removed.map_err(sql_failed)? == 1 {
-                continue;
-            }
-        }
-        if let Some([external, resume, channel, group, bind]) = &row.native {
+    let handles = store::list_for_agent(tx.sql, agent_id).map_err(|_| unsupported())?;
+    for handle in handles {
+        let was = cleared.iter().find(|row| {
+            row.harness_key == handle.key.harness_key
+                && row.provider_key == handle.key.provider_key
+                && row.account_key == handle.key.account_key
+        });
+        let mark = handle.checkpoint();
+        let marked = mark.fresh == Some(committed);
+        let untouched = was.filter(|row| {
+            marked
+                && row.session_gen == handle.session_gen
+                && mark.handoff.is_none()
+                && mark.retire.is_none()
+        });
+        if untouched.is_some_and(|row| row.inserted) && handle.state == HandleState::Closed {
             tx.sql
                 .execute(
-                    "UPDATE session_handles
-                     SET external_session_id = ?7, resume_attempt_id = ?8, control_channel_uri = ?9,
-                         process_group_token = ?10, session_bind_token = ?11
-                     WHERE agent_id = ?1 AND harness_key = ?2 AND provider_key = ?3 AND account_key = ?4
-                       AND checkpoint_ref = ?5 AND session_gen = ?6 AND state = 'hibernated'",
+                    "DELETE FROM session_handles
+                     WHERE agent_id = ?1 AND harness_key = ?2 AND provider_key = ?3 AND account_key = ?4",
                     params![
                         agent_id,
-                        row.harness_key,
-                        row.provider_key,
-                        row.account_key,
-                        marker,
-                        row.session_gen,
-                        external,
-                        resume,
-                        channel,
-                        group,
-                        bind
+                        handle.key.harness_key,
+                        handle.key.provider_key,
+                        handle.key.account_key
                     ],
                 )
                 .map_err(sql_failed)?;
+            continue;
         }
+        let mut restored = handle.clone();
+        if let Some(row) = untouched {
+            restored.checkpoint_ref.clone_from(&row.checkpoint_ref);
+            if let Some(native) = &row.native
+                && handle.state == HandleState::Hibernated
+            {
+                [
+                    restored.external_session_id,
+                    restored.resume_attempt_id,
+                    restored.control_channel_uri,
+                    restored.process_group_token,
+                    restored.session_bind_token,
+                ] = native.clone();
+            }
+        } else if marked {
+            restored.checkpoint_ref = store::CheckpointRef {
+                fresh: (prior > 0).then_some(prior),
+                ..mark
+            }
+            .encode();
+        }
+        if handle.last_delivered_ordinal == committed {
+            restored.last_delivered_ordinal = prior;
+        }
+        if restored != handle {
+            store::put_handle(tx, &restored).map_err(|_| unsupported())?;
+        }
+        // The packet of a session retired under the clear starts after it; extended, it covers the history again.
         tx.sql
             .execute(
-                "UPDATE session_handles SET checkpoint_ref = CASE WHEN session_gen = ?6 THEN ?7 END
-                 WHERE agent_id = ?1 AND harness_key = ?2 AND provider_key = ?3 AND account_key = ?4
-                   AND checkpoint_ref = ?5",
+                "UPDATE handoff_packets SET covered_from = ?3
+                 WHERE substr(packet_id, 1, length(?1)) = ?1 AND covered_from = ?2
+                   AND substr(artifact_ref, 1, length(?4)) = ?4",
                 params![
-                    agent_id,
-                    row.harness_key,
-                    row.provider_key,
-                    row.account_key,
-                    marker,
-                    row.session_gen,
-                    row.checkpoint_ref
+                    packet_prefix(&handle.key),
+                    committed.saturating_add(1),
+                    prior.saturating_add(1),
+                    TRANSCRIPT_ARTIFACT_PREFIX
                 ],
             )
             .map_err(sql_failed)?;
     }
     Ok(())
+}
+
+/// The newest context clear among `cleared` rows and the agent's own `watermark`, 0 without one.
+pub(crate) fn prior_clear(watermark: Option<u64>, cleared: &[ClearedHandle]) -> i64 {
+    let marks = cleared.iter().filter_map(|row| {
+        let raw = row.checkpoint_ref.as_deref()?;
+        store::CheckpointRef::parse(raw).fresh
+    });
+    marks.chain(watermark.map(ordinal)).max().unwrap_or(0)
 }
 
 fn is_retire_marker(checkpoint_ref: &str) -> bool {

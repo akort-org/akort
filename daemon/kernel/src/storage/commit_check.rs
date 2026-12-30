@@ -16,6 +16,16 @@ thread_local! {
     static KNOWN: RefCell<BTreeSet<String>> = const { RefCell::new(BTreeSet::new()) };
 }
 
+thread_local! {
+    static SILENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Called inside a transaction that changes, on purpose and by hand, something no event announces: what it leaves
+/// behind is noted, not reported.
+pub fn expect_silent_change() {
+    SILENT.set(true);
+}
+
 /// Installs `check` for every writer of this process; the first one stays.
 pub fn install(check: CommitCheck) {
     let _ = CHECK.set(check);
@@ -32,5 +42,8 @@ pub(super) fn report(what: &str, found: BTreeSet<String>) {
         *known = found;
         new
     });
+    if SILENT.take() {
+        return;
+    }
     assert!(new.is_empty(), "commit check failed after {what}: {new:#?}");
 }

@@ -26,3 +26,42 @@ mod transcript_scale;
 mod transcript_write;
 mod updater_control;
 mod watchers;
+
+use std::sync::Arc;
+
+use crate::daemon::{AkortDaemon, DaemonConfig};
+use crate::error::DaemonError;
+
+/// Opens a daemon that checks every queue after every commit. Domain tests open theirs only here or below.
+fn open(config: DaemonConfig) -> Result<Arc<AkortDaemon>, DaemonError> {
+    crate::mission::test_support::check_queues_on_commit();
+    AkortDaemon::open(config)
+}
+
+fn open_seeded(dir: &crate::daemon::test_support::TempDir) -> Arc<AkortDaemon> {
+    crate::mission::test_support::check_queues_on_commit();
+    crate::daemon::test_support::open_seeded(dir)
+}
+
+#[test]
+fn every_domain_test_opens_a_checked_daemon() {
+    let mut folders =
+        vec![std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/domain_tests")];
+    let (mut files, mut unchecked) = (0, Vec::new());
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(folder).expect("read folder") {
+            let path = entry.expect("entry").path();
+            if path.is_dir() {
+                folders.push(path);
+                continue;
+            }
+            files += 1;
+            let text = std::fs::read_to_string(&path).expect("source");
+            if text.contains(concat!("AkortDaemon::", "open(")) {
+                unchecked.push(path);
+            }
+        }
+    }
+    assert!(files > 20, "found {files} files");
+    assert_eq!(unchecked, Vec::<std::path::PathBuf>::new());
+}

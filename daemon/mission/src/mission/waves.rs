@@ -478,10 +478,10 @@ pub fn on_turn_settled(tx: &mut Tx, agent_id: &str) -> Result<(), Rejection> {
     let account = tx
         .get::<v1::Pin>(agent_id)
         .map(|pin| pin.account_key.clone());
-    match account {
-        Some(account) => super::blockers::retry_on_account(tx, &account),
-        None => Ok(()),
+    if let Some(account) = account {
+        super::blockers::account_freed(tx, &account, None);
     }
+    Ok(())
 }
 
 /// Placeholder text of a wake Send; its claim carries the inbox instead.

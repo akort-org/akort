@@ -1,6 +1,6 @@
 use akort_proto::v1;
 
-use crate::daemon::{AkortDaemon, DaemonConfig};
+use crate::daemon::DaemonConfig;
 use crate::error::{DaemonError, Rejection, issue};
 use crate::state::DaemonState;
 use crate::state::test_support::{agent, by_thread, change_entities, reset_visited, rows, visited};
@@ -94,7 +94,7 @@ fn the_index_follows_every_edit_and_rollback_like_a_scan() {
 /// Agents reached while one row is appended and committed on the last agent's thread.
 async fn visited_by_append(agents: usize) -> usize {
     let dir = std::env::temp_dir().join(format!("akort-agents-{}", uuid::Uuid::now_v7()));
-    let daemon = AkortDaemon::open(DaemonConfig::new(&dir)).expect("open daemon");
+    let daemon = crate::domain_tests::open(DaemonConfig::new(&dir)).expect("open daemon");
     let last = format!("agent-{agents:06}");
     let appended = crate::internal::store(&daemon).run(move |writer| {
         let seeded = writer.internal(|tx| {

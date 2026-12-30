@@ -111,7 +111,14 @@ impl Inner {
             Some(v1::receipt_lookup::Lookup::Receipt(receipt)) => {
                 check_receipt(id, receipt).map(Some)
             }
-            Some(v1::receipt_lookup::Lookup::Absent(_)) => Ok(None),
+            // Only an absence of this very request permits sending it again.
+            Some(v1::receipt_lookup::Lookup::Absent(absent)) if absent.client_request_id == id => {
+                Ok(None)
+            }
+            Some(v1::receipt_lookup::Lookup::Absent(absent)) => {
+                let other = format!("absence names request `{}`", absent.client_request_id);
+                Err(malformed(id, &other))
+            }
             None => Err(ClientError::IncompatibleProtocol(
                 "empty receipt lookup".into(),
             )),

@@ -11,7 +11,7 @@ use crate::watchers::due_cursors;
 
 fn seeded(label: &str) -> (Arc<AkortDaemon>, std::path::PathBuf) {
     let dir = std::env::temp_dir().join(format!("akort-{label}-{}", uuid::Uuid::now_v7()));
-    let daemon = AkortDaemon::open(
+    let daemon = crate::domain_tests::open(
         DaemonConfig::new(&dir)
             .with_clock(Arc::new(ManualClock::new(at(10, 50))))
             .with_atlas_seed(),

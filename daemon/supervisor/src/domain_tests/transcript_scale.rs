@@ -155,8 +155,10 @@ fn silent_item(ordinal: u64) -> v1::TranscriptItem {
 }
 
 fn open(dir: &Path) -> Arc<AkortDaemon> {
-    AkortDaemon::open(DaemonConfig::new(dir).with_clock(Arc::new(ManualClock::new(at(10, 0)))))
-        .expect("open daemon")
+    crate::domain_tests::open(
+        DaemonConfig::new(dir).with_clock(Arc::new(ManualClock::new(at(10, 0)))),
+    )
+    .expect("open daemon")
 }
 
 struct Scratch(PathBuf);

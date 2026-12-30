@@ -30,7 +30,7 @@ async fn stored_root(daemon: &AkortDaemon, project_id: &str) -> Option<String> {
 #[tokio::test]
 async fn windows_drive_roots_bind_and_other_forms_are_invalid_not_unsupported() {
     let state = TempDir::new("windows-roots-state");
-    let daemon = AkortDaemon::open(DaemonConfig::new(&state.0)).expect("open");
+    let daemon = crate::domain_tests::open(DaemonConfig::new(&state.0)).expect("open");
     seed_project(&daemon, "p-win", REPO_BINDING_KIND, "/old").await;
     for root in ROOTS {
         let bound = daemon.host(move |tx| bind_repo(tx, "p-win", root)).await;
@@ -71,7 +71,7 @@ async fn set_project_repo_stores_the_root_without_a_verbatim_prefix() {
     let state = TempDir::new("windows-bind-state");
     let work = TempDir::new("windows-bind-work");
     std::fs::create_dir_all(work.0.join("repo/.git")).expect("git dir");
-    let daemon = AkortDaemon::open(DaemonConfig::new(&state.0)).expect("open");
+    let daemon = crate::domain_tests::open(DaemonConfig::new(&state.0)).expect("open");
     seed_project(&daemon, "p-bind", "workspaces", "local").await;
     let raw = std::fs::canonicalize(work.0.join("repo")).expect("canonical");
     let plain = canonical(&raw);
@@ -148,7 +148,7 @@ async fn folders_and_claude_history_import_onto_the_plain_root() {
         let session = work.0.join(".claude/projects/p/s-1.jsonl");
         std::fs::write(session, transcript).expect("session");
 
-        let daemon = AkortDaemon::open(DaemonConfig::new(&state.0)).expect("open");
+        let daemon = crate::domain_tests::open(DaemonConfig::new(&state.0)).expect("open");
         import(&daemon, "repo", &repo.0).await;
         import(&daemon, "dir", &dir.0).await;
         import(&daemon, "claude_code", &claude.0).await;

@@ -8,8 +8,8 @@ use super::citations::remove_owner_item;
 use super::delivery::undo_fresh_context;
 use super::start_gate::{Start, StartWait, start_waits};
 use super::{
-    ClaimSettlement, MAX_QUEUE_PREVIEW, SteerDraft, bump, decode_claimed_intent, fail_claim,
-    mission_of_agent, thread_agent, truncate_utf8,
+    ClaimSettlement, ENVELOPE_RETURNED, MAX_QUEUE_PREVIEW, SteerDraft, bump, decode_claimed_intent,
+    fail_claim, mission_of_agent, stamp_intent, thread_agent, truncate_utf8,
 };
 use crate::error::{Rejection, invalid, issue, not_found};
 use crate::state::{QueuedSendMeta, ref_id};
@@ -114,16 +114,47 @@ pub(super) fn withdraw(
     wait: &StartWait,
 ) -> Result<bool, Rejection> {
     tracing::info!(agent_id = %settlement.agent_id, intent_key = %settlement.intent_key, ?wait, "queued work withdrawn");
-    fail_claim(tx, settlement, wait.refusal().into_issue(), None)
+    let outcome = before_dispatch(&settlement);
+    fail_claim(tx, settlement, outcome, wait.refusal().into_issue(), None)
 }
 
-/// Undoes a claim nothing was delivered under: the item, or a Steer's own draft, is queued again, and what promoting
-/// it wrote goes away. The queue is then the only place the message is.
+/// A claim that ends before this dispatch proves nothing about an earlier one: a SendNow may be retried after its
+/// injection got no answer, while every other intent only goes back to pending on proof.
+pub(super) fn before_dispatch(settlement: &ClaimSettlement) -> Returned {
+    match settlement.hold_promoted && settlement.claim_generation > 1 {
+        true => Returned::Unknown,
+        false => Returned::NeverTaken(NotTaken::NotDispatched),
+    }
+}
+
+/// How it is known that no provider took a message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) enum NotTaken {
+    /// Its claim ended before it was handed to a runner.
+    NotDispatched,
+    /// The runner failed before it reserved the delivery, the last step before a provider sees anything.
+    NotReserved,
+    /// The reservation was released because the delivery was proven never to have run.
+    ReservationReleased,
+}
+
+/// What became of a message that comes back. Every caller has to say; there is no default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) enum Returned {
+    /// Everything its promotion wrote is undone: the queue is then the only place the message is.
+    NeverTaken(NotTaken),
+    /// The provider may have it, so the thread keeps the message and the context stays as it was cleared.
+    Unknown,
+}
+
+/// Ends a claim: the item, or a Steer's own draft, is queued again, held if `hold` or if its outcome is unknown.
 pub(super) fn return_to_queue(
     tx: &mut Tx,
     settlement: &ClaimSettlement,
+    outcome: Returned,
     hold: bool,
 ) -> Result<(), Rejection> {
+    let hold = hold || outcome == Returned::Unknown;
     let mut returned = false;
     if let Some(item_id) = &settlement.promoted_item_id
         && let Some(mut item) = tx.get::<v1::QueueItem>(item_id).cloned()
@@ -142,6 +173,11 @@ pub(super) fn return_to_queue(
         returned = true;
     }
     if !returned {
+        return Ok(());
+    }
+    stamp_intent(tx, &settlement.intent_key, ENVELOPE_RETURNED, &outcome)?;
+    if outcome == Returned::Unknown {
+        tracing::warn!(agent_id = %settlement.agent_id, intent_key = %settlement.intent_key, "a message of unknown outcome is held; the thread keeps it");
         return Ok(());
     }
     if let Some(message) = settlement

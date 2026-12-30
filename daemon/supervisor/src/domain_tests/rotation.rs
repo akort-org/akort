@@ -30,7 +30,7 @@ const LOCK: &str = "lock-rot";
 
 async fn setup(objective: &str) -> (TempDir, Arc<AkortDaemon>) {
     let dir = TempDir::new("rotation");
-    let daemon = AkortDaemon::open(
+    let daemon = crate::domain_tests::open(
         DaemonConfig::new(&dir.0).with_clock(Arc::new(ManualClock::new(at(10, 50)))),
     )
     .unwrap();

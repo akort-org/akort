@@ -1,4 +1,5 @@
 use crate::mission::{RestartEnvelopes, RestartPhase};
+use crate::state::AttemptPhase;
 use crate::storage::Tx;
 use crate::turns::clear_attempt_in_tx;
 
@@ -22,7 +23,12 @@ pub fn seed_in_flight(envelopes: &RestartEnvelopes) -> bool {
     )
 }
 
-/// Clears `agent_id`'s active attempt when it is still `intent_key`'s: the attempt was proven never to run.
+/// Clears `agent_id`'s active attempt when it is still `intent_key`'s: the attempt was proven never to run, which the
+/// intent's own row records too. Without that record its outcome counts as unknown.
 pub fn release_attempt_in_tx(tx: &mut Tx, agent_id: &str, intent_key: &str) {
-    clear_attempt_in_tx(tx, agent_id, |active| active.intent_key == intent_key);
+    let released = clear_attempt_in_tx(tx, agent_id, |active| active.intent_key == intent_key);
+    let reserved = released.is_some_and(|attempt| attempt.phase == AttemptPhase::Reserved);
+    if reserved && let Err(rejection) = crate::mission::stamp_reservation_released(tx, intent_key) {
+        tracing::error!(%agent_id, %intent_key, ?rejection, "a released reservation was not recorded; its outcome counts as unknown");
+    }
 }

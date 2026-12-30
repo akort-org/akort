@@ -27,7 +27,7 @@ impl Fixture {
     /// Lane `n`, with one speculative dep when `obliged`.
     async fn new(obliged: bool) -> Self {
         let dir = std::env::temp_dir().join(format!("akort-pr-order-{}", uuid::Uuid::now_v7()));
-        let daemon = AkortDaemon::open(DaemonConfig::new(&dir)).expect("open daemon");
+        let daemon = crate::domain_tests::open(DaemonConfig::new(&dir)).expect("open daemon");
         let fixture = Self { dir, daemon };
         fixture
             .run(move |tx| {
@@ -79,7 +79,7 @@ impl Fixture {
 
     fn reopen(&mut self) {
         self.daemon.shutdown();
-        self.daemon = AkortDaemon::open(DaemonConfig::new(&self.dir)).expect("reopen");
+        self.daemon = crate::domain_tests::open(DaemonConfig::new(&self.dir)).expect("reopen");
     }
 
     async fn link(&self, number: u64) {

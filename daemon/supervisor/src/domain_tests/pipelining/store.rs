@@ -38,7 +38,7 @@ impl Drop for StateDir {
 }
 
 fn open(dir: &Path) -> Arc<AkortDaemon> {
-    AkortDaemon::open(DaemonConfig::new(dir)).expect("open daemon")
+    crate::domain_tests::open(DaemonConfig::new(dir)).expect("open daemon")
 }
 
 async fn write(
@@ -327,7 +327,7 @@ async fn an_undecodable_row_refuses_to_open_the_daemon() {
     .expect("seed");
     daemon.shutdown();
     drop(daemon);
-    let error = AkortDaemon::open(DaemonConfig::new(&dir.0))
+    let error = crate::domain_tests::open(DaemonConfig::new(&dir.0))
         .err()
         .expect("fails closed");
     assert!(

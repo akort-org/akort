@@ -117,8 +117,10 @@ pub(super) fn inbox(daemon: &AkortDaemon, agent: &str) -> Vec<String> {
 fn restart(daemon: Arc<AkortDaemon>, dir: &std::path::Path) -> Arc<AkortDaemon> {
     daemon.shutdown();
     drop(daemon);
-    AkortDaemon::open(DaemonConfig::new(dir).with_clock(Arc::new(ManualClock::new(at(10, 50)))))
-        .expect("reopen daemon")
+    crate::domain_tests::open(
+        DaemonConfig::new(dir).with_clock(Arc::new(ManualClock::new(at(10, 50)))),
+    )
+    .expect("reopen daemon")
 }
 
 pub(super) fn close(daemon: Arc<AkortDaemon>, dir: &std::path::Path) {

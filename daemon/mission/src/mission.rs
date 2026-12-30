@@ -43,7 +43,7 @@ pub mod citations;
 pub mod control;
 pub mod delivery;
 #[cfg(any(test, feature = "test-support"))]
-pub(crate) mod queue_invariant;
+mod queue_invariant;
 mod queueing;
 pub mod rotation;
 pub(crate) mod start_gate;
@@ -471,6 +471,8 @@ pub fn set_agent_state(
     if agent_state(&agent) == Some(state) && agent.overlay.is_none() {
         return Ok(Some(revision(&agent.r#ref)));
     }
+    let stops_running =
+        agent_state(&agent) == Some(AgentState::Running) && state != AgentState::Running;
     agent.state = Some(state as i32);
     if !matches!(
         state,
@@ -485,6 +487,9 @@ pub fn set_agent_state(
         AgentState::Done | AgentState::Failed | AgentState::Stopped
     ) {
         waves::on_member_terminal(tx, agent_id)?;
+    }
+    if stops_running {
+        blockers::capacity_freed(tx, agent_id);
     }
     Ok(Some(rev))
 }
@@ -2354,6 +2359,16 @@ pub(crate) fn stamp_delivery_reserved(
     intent_key: &str,
     claim_generation: u64,
 ) -> Result<(), crate::error::Rejection> {
+    stamp_intent(tx, intent_key, ENVELOPE_RESERVED, &claim_generation)
+}
+
+/// Writes one envelope field on an outbox row that exists.
+fn stamp_intent<T: serde::Serialize>(
+    tx: &Tx,
+    intent_key: &str,
+    field: &str,
+    entry: &T,
+) -> Result<(), crate::error::Rejection> {
     let payload: Vec<u8> = tx
         .sql
         .query_row(
@@ -2362,7 +2377,7 @@ pub(crate) fn stamp_delivery_reserved(
             |row| row.get(0),
         )
         .map_err(|_| issue(IssueCode::Unsupported))?;
-    let stamped = with_envelope(&payload, ENVELOPE_RESERVED, &claim_generation)?;
+    let stamped = with_envelope(&payload, field, entry)?;
     tx.sql
         .execute(
             "UPDATE outbox SET payload = ?2 WHERE intent_key = ?1",
@@ -2370,6 +2385,76 @@ pub(crate) fn stamp_delivery_reserved(
         )
         .map_err(|_| issue(IssueCode::Unsupported))?;
     Ok(())
+}
+
+/// Records that the reserved delivery of `intent_key`'s live claim was proven never to have run.
+pub(crate) fn stamp_reservation_released(
+    tx: &Tx,
+    intent_key: &str,
+) -> Result<(), crate::error::Rejection> {
+    let live: Option<Vec<u8>> = tx
+        .sql
+        .query_row(
+            "SELECT payload FROM outbox WHERE intent_key = ?1 AND state != 'done'",
+            params![intent_key],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| issue(IssueCode::Unsupported))?;
+    match live.and_then(|payload| envelope::<u64>(&payload, ENVELOPE_RESERVED)) {
+        Some(reserved) => stamp_intent(tx, intent_key, ENVELOPE_RELEASED, &reserved),
+        None => Ok(()),
+    }
+}
+
+/// What the ledger proves about a claim its runner gave up on; read before the claim is finished.
+fn dispatch_outcome(
+    tx: &Tx,
+    s: &ClaimSettlement,
+) -> Result<queueing::Returned, crate::error::Rejection> {
+    use queueing::{NotTaken, Returned};
+    // An injection into a running turn reserves nothing, so its failure proves nothing.
+    if s.hold_promoted {
+        return Ok(Returned::Unknown);
+    }
+    let payload: Option<Vec<u8>> = tx
+        .sql
+        .query_row(
+            "SELECT payload FROM outbox WHERE intent_key = ?1",
+            params![s.intent_key],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| issue(IssueCode::Unsupported))?;
+    let Some(payload) = payload else {
+        return Ok(Returned::Unknown);
+    };
+    if never_reserved(tx, &payload, s.claim_generation, &s.agent_id, &s.intent_key) {
+        return Ok(Returned::NeverTaken(NotTaken::NotReserved));
+    }
+    let released = envelope::<u64>(&payload, ENVELOPE_RELEASED) == Some(s.claim_generation);
+    Ok(match released {
+        true => Returned::NeverTaken(NotTaken::ReservationReleased),
+        false => Returned::Unknown,
+    })
+}
+
+/// The claim was minted with pre-reservation evidence, never reserved its delivery, and no open attempt names it.
+fn never_reserved(
+    tx: &Tx,
+    payload: &[u8],
+    generation: u64,
+    agent_id: &str,
+    intent_key: &str,
+) -> bool {
+    let attempt = tx
+        .internal_ref()
+        .agents
+        .get(agent_id)
+        .and_then(|meta| meta.active_attempt.as_ref());
+    envelope::<u64>(payload, ENVELOPE_PRE_RESERVATION) == Some(generation)
+        && envelope::<u64>(payload, ENVELOPE_RESERVED) != Some(generation)
+        && attempt.is_none_or(|attempt| attempt.intent_key != intent_key)
 }
 
 /// A claimed Send provably never reached a runtime only when its current claim was minted with pre-reservation
@@ -2390,18 +2475,9 @@ pub fn send_never_reserved(tx: &Tx, intent_key: &str) -> Result<bool, crate::err
         return Ok(false);
     };
     let generation = generation.max(0) as u64;
-    if envelope::<u64>(&payload, ENVELOPE_PRE_RESERVATION) != Some(generation)
-        || envelope::<u64>(&payload, ENVELOPE_RESERVED) == Some(generation)
-    {
-        return Ok(false);
-    }
-    let attempt_open = tx
-        .internal_ref()
-        .agents
-        .get(&agent_id)
-        .and_then(|meta| meta.active_attempt.as_ref())
-        .is_some_and(|attempt| attempt.intent_key == intent_key);
-    Ok(!attempt_open)
+    Ok(never_reserved(
+        tx, &payload, generation, &agent_id, intent_key,
+    ))
 }
 
 #[doc(hidden)]
@@ -2563,6 +2639,10 @@ const ENVELOPE_CLEARED_CONTEXT: &str = "cleared_context";
 pub(crate) const ENVELOPE_SAFE_RESTART: &str = "safe_restart_gen";
 /// The claim generation whose delivery was reserved; nothing reaches a runtime before it is stamped.
 const ENVELOPE_RESERVED: &str = "reserved_claim";
+/// The claim generation whose reservation was released because its delivery was proven never to have run.
+const ENVELOPE_RELEASED: &str = "released_claim";
+/// The [`queueing::Returned`] with which this intent gave its message back to the queue.
+pub(super) const ENVELOPE_RETURNED: &str = "returned";
 /// The claim generation minted with explicit pre-reservation evidence; claims without it are never replayed.
 const ENVELOPE_PRE_RESERVATION: &str = "pre_reservation_claim";
 /// A Stop cancel's resolution phase, on its own `cancel:` row.
@@ -3144,9 +3224,12 @@ pub fn claim_intent(
     let owns_turn = envelope::<u64>(&payload, ENVELOPE_SAFE_RESTART) == Some(auth.turn_gen);
     if !owns_turn && (created_for.turn_gen != auth.turn_gen || created_for.pin_gen != auth.pin_gen)
     {
+        let settlement = intent.settlement();
+        let outcome = queueing::before_dispatch(&settlement);
         fail_claim(
             tx,
-            intent.settlement(),
+            settlement,
+            outcome,
             issue(IssueCode::StaleTurn).into_issue(),
             None,
         )?;
@@ -3199,6 +3282,7 @@ pub fn revalidate_for_dispatch(
     {
         finish_claim(tx, &intent_key, claim_generation, "done")?;
         waves::wake_if_idle(tx, &item.dispatch.agent_id)?;
+        blockers::capacity_freed(tx, &item.dispatch.agent_id);
         return Ok(Ok(None));
     }
     Ok(Ok(Some(item)))
@@ -3226,12 +3310,10 @@ pub fn refuse_intent(
     let next_gen = (generation.max(0) as u64) + 1;
     let intent = decode_claimed_intent(intent_key.to_owned(), next_gen, &payload)?;
     take_pending(tx, intent_key, next_gen)?;
-    fail_dispatched(
-        tx,
-        intent.settlement(),
-        format!("resume refused: {reason}"),
-        None,
-    )
+    let settlement = intent.settlement();
+    let outcome = queueing::before_dispatch(&settlement);
+    let failure = provider_failure(format!("resume refused: {reason}"));
+    fail_claim(tx, settlement, outcome, failure, None)
 }
 
 /// Claims a pending intent only to settle it: nothing is dispatched under this claim.
@@ -3646,7 +3728,7 @@ pub fn settle_dispatched(
     Ok(Dispatched::Settled)
 }
 
-/// Runtime rejection or proven non-execution: fails the claim with a provider issue carrying `reason`.
+/// Ends a claim its runner gave up on with a provider issue carrying `reason`; the ledger says whether it was taken.
 #[doc(hidden)]
 pub fn fail_dispatched(
     tx: &mut Tx,
@@ -3654,20 +3736,25 @@ pub fn fail_dispatched(
     reason: String,
     shown: Option<&str>,
 ) -> Result<bool, crate::error::Rejection> {
-    let failure = v1::Issue {
+    let outcome = dispatch_outcome(tx, &s)?;
+    fail_claim(tx, s, outcome, provider_failure(reason), shown)
+}
+
+fn provider_failure(reason: String) -> v1::Issue {
+    v1::Issue {
         provider: Some(v1::ProviderError {
             reason_code: reason,
             ..Default::default()
         }),
         ..issue(IssueCode::ProviderFailure).into_issue()
-    };
-    fail_claim(tx, s, failure, shown)
+    }
 }
 
-/// Marks a claim done without running it: restores a promoted item's rank and fails the receipt with `failure`.
+/// Marks a claim done without a turn: returns a promoted item at its rank and fails the receipt with `failure`.
 fn fail_claim(
     tx: &mut Tx,
     s: ClaimSettlement,
+    outcome: queueing::Returned,
     failure: v1::Issue,
     shown: Option<&str>,
 ) -> Result<bool, crate::error::Rejection> {
@@ -3686,7 +3773,7 @@ fn fail_claim(
     let withdrawn = failure.code == Some(IssueCode::GateBlocked as i32);
     let hold_send_failure = s.started_turn.is_some() && !returns;
     let hold = (s.hold_promoted && !withdrawn) || hold_send_failure;
-    queueing::return_to_queue(tx, &s, hold)?;
+    queueing::return_to_queue(tx, &s, outcome, hold)?;
     if s.safe_restart {
         end_unexecuted_safe_restart(tx, &s.agent_id, &s.intent_key)?;
         waves::on_turn_settled(tx, &s.agent_id)?;
@@ -3717,6 +3804,7 @@ fn fail_claim(
             false => waves::wake_if_idle(tx, &agent_id)?,
         }
     }
+    blockers::capacity_freed(tx, &agent_id);
     Ok(true)
 }
 
@@ -3828,6 +3916,7 @@ fn close_unstarted_unreadable_restarts(
         tx.internal().uncertain_outbox_intents.remove(&intent_key);
         tracing::warn!(%intent_key, %agent_id, "owner closed an unstarted unreadable restart row");
     }
+    blockers::capacity_freed(tx, agent_id);
     Ok(())
 }
 
@@ -3889,7 +3978,13 @@ fn close_send(
         return Ok(true);
     };
     let s = intent.settlement();
-    queueing::return_to_queue(tx, &s, claimed)?;
+    let sender = s.agent_id.clone();
+    // An unclaimed Send was only ever put back on proof; a claimed one may be with the provider, or was just taken.
+    let outcome = match claimed {
+        true => queueing::Returned::Unknown,
+        false => queueing::Returned::NeverTaken(queueing::NotTaken::NotDispatched),
+    };
+    queueing::return_to_queue(tx, &s, outcome, claimed)?;
     let (code, label) = match claimed {
         true => (
             IssueCode::OwnershipUncertain,
@@ -3936,6 +4031,7 @@ fn close_send(
             ..Default::default()
         },
     );
+    blockers::capacity_freed(tx, &sender);
     Ok(true)
 }
 

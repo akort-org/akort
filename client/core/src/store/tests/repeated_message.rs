@@ -22,6 +22,8 @@ enum Lookups {
     Empty,
     /// The link goes down with the first send, so its outcome stays unknown.
     DownAfterSend,
+    /// Every absence names another request.
+    Misnamed,
 }
 
 /// A host that keeps receipts and refuses an id that returns with another command.
@@ -81,10 +83,15 @@ impl Host {
                 return Err(ClientError::Transport("link down".into()));
             }
             Lookups::Empty => None,
+            Lookups::Misnamed => Some(Lookup::Absent(v1::ReceiptAbsent {
+                client_request_id: "another-request".into(),
+            })),
             Lookups::Served | Lookups::DownAfterSend => {
                 Some(match self.receipts.get(&query.client_request_id) {
                     Some((_, receipt)) => Lookup::Receipt(receipt.clone()),
-                    None => Lookup::Absent(Default::default()),
+                    None => Lookup::Absent(v1::ReceiptAbsent {
+                        client_request_id: query.client_request_id.clone(),
+                    }),
                 })
             }
         };
@@ -321,4 +328,24 @@ async fn the_receipt_is_stored_in_the_write_that_removes_the_intent() {
     assert_eq!(removals.len(), 1);
     assert_eq!(removals[0].settled.len(), 1);
     assert_eq!(removals[0].settled[0].client_request_id, id);
+}
+
+#[tokio::test]
+async fn an_absence_of_another_request_never_permits_a_resend() {
+    let (host, storage): (Arc<Mutex<Host>>, YieldingStorage) = Default::default();
+    host.lock().lost_replies = 1;
+    host.lock().lookups = Lookups::DownAfterSend;
+    let id = akort_proto::new_request_id();
+    let first = queue(&open(&host, &storage), &id).await;
+    assert!(matches!(first, Err(ClientError::Transport(_))));
+    assert_eq!(host.lock().sends.len(), 1, "the host took it");
+
+    host.lock().lookups = Lookups::Misnamed;
+    let again = queue(&open(&host, &storage), &id).await;
+    assert!(matches!(again, Err(ClientError::Transport(_))));
+    assert_eq!(host.lock().sends.len(), 1);
+
+    host.lock().lookups = Lookups::Served;
+    assert_taken_once(&host, queue(&open(&host, &storage), &id).await);
+    assert_eq!(host.lock().sends.len(), 1);
 }

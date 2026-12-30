@@ -33,7 +33,7 @@ async fn footprint(daemon: &AkortDaemon, agent: &str) -> String {
     .await
 }
 
-async fn messages(daemon: &AkortDaemon, agent: &str) -> usize {
+pub(super) async fn messages(daemon: &AkortDaemon, agent: &str) -> usize {
     footprint(daemon, agent).await.matches(TEXT).count()
 }
 
@@ -53,7 +53,7 @@ async fn queue_text(daemon: &AkortDaemon, agent: &str, fresh_context: bool) {
 }
 
 /// An idle agent whose queue holds only `TEXT`, with a hibernated native session a context clear would discard.
-async fn waiting_text(daemon: &AkortDaemon, fresh_context: bool) -> String {
+pub(super) async fn waiting_text(daemon: &AkortDaemon, fresh_context: bool) -> String {
     let agent = idle_with_task(daemon).await;
     let task = queue(daemon, &agent)[0].0.id.clone();
     let id = agent.clone();
@@ -216,7 +216,7 @@ async fn without_route(daemon: &AkortDaemon, agent: &str) {
     .await;
 }
 
-async fn send_mode(
+pub(super) async fn send_mode(
     daemon: &AkortDaemon,
     agent: &str,
     mode: Option<v1::SendDeliveryMode>,

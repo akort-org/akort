@@ -12,11 +12,11 @@ use crate::storage::Tx;
 #[tokio::test]
 async fn try_pin_migrated_route_prefers_matching_harness_then_policy_then_first_ready() {
     use crate::clock::ManualClock;
-    use crate::daemon::{AkortDaemon, DaemonConfig};
+    use crate::daemon::DaemonConfig;
     use crate::fixture::at;
 
     let dir = crate::harness::session_store::test_support::TempDir::new("mission-mig-route");
-    let daemon = AkortDaemon::open(
+    let daemon = crate::domain_tests::open(
         DaemonConfig::new(dir.0.join("state"))
             .with_clock(Arc::new(ManualClock::new(at(10, 50))))
             .with_atlas_seed(),
@@ -135,11 +135,11 @@ async fn try_pin_migrated_route_prefers_matching_harness_then_policy_then_first_
 #[tokio::test]
 async fn send_auto_pins_unpinned_migrated_agent_and_stamps_origin_pin_gen() {
     use crate::clock::ManualClock;
-    use crate::daemon::{Actor, AkortDaemon, DaemonConfig};
+    use crate::daemon::{Actor, DaemonConfig};
     use crate::fixture::at;
 
     let dir = crate::harness::session_store::test_support::TempDir::new("mission-mig-send");
-    let daemon = AkortDaemon::open(
+    let daemon = crate::domain_tests::open(
         DaemonConfig::new(dir.0.join("state"))
             .with_clock(Arc::new(ManualClock::new(at(10, 50))))
             .with_atlas_seed(),
@@ -297,7 +297,7 @@ mod queue_and_fences {
         let config = DaemonConfig::new(dir.0.join("state"))
             .with_clock(Arc::new(ManualClock::new(at(10, 50))))
             .with_atlas_seed();
-        (AkortDaemon::open(config).expect("open daemon"), dir)
+        (crate::domain_tests::open(config).expect("open daemon"), dir)
     }
 
     fn target() -> v1::Target {

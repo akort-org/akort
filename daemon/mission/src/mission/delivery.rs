@@ -103,6 +103,13 @@ pub(crate) struct ClearedContext {
     handles: Vec<crate::handoff::ClearedHandle>,
 }
 
+#[cfg(any(test, feature = "test-support"))]
+impl ClearedContext {
+    pub(super) fn watermark(&self) -> u64 {
+        self.watermark
+    }
+}
+
 pub(crate) fn apply_fresh_context_in_tx(
     tx: &mut Tx,
     agent: &v1::Agent,
@@ -146,18 +153,25 @@ pub(crate) fn apply_fresh_context_in_tx(
     Ok((marker_ref, cleared))
 }
 
-/// Undoes exactly what [`apply_fresh_context_in_tx`] did, unless a later clear replaced it.
+/// Undoes exactly what [`apply_fresh_context_in_tx`] did, the replay position of a session launched under it included.
+/// A later clear stands and covers everything this one did, so then nothing is undone.
 pub(super) fn undo_fresh_context(
     tx: &mut Tx,
     agent_id: &str,
     cleared: &ClearedContext,
 ) -> Result<(), Rejection> {
+    let agents = &tx.internal_ref().agents;
+    let watermark = agents
+        .get(agent_id)
+        .and_then(|meta| meta.fresh_context_watermark);
+    if watermark != Some(cleared.watermark) {
+        return Ok(());
+    }
     tx.remove::<v1::TranscriptItem>(&cleared.marker_item_id);
-    let watermark = i64::try_from(cleared.watermark).unwrap_or(i64::MAX);
-    crate::handoff::restore_cleared_handles(tx, agent_id, watermark, &cleared.handles)?;
-    if let Some(meta) = tx.internal().agents.get_mut(agent_id)
-        && meta.fresh_context_watermark == Some(cleared.watermark)
-    {
+    let committed = i64::try_from(cleared.watermark).unwrap_or(i64::MAX);
+    let prior = crate::handoff::prior_clear(cleared.prior_watermark, &cleared.handles);
+    crate::handoff::restore_cleared_handles(tx, agent_id, committed, prior, &cleared.handles)?;
+    if let Some(meta) = tx.internal().agents.get_mut(agent_id) {
         meta.fresh_context_watermark = cleared.prior_watermark;
         meta.pending_fresh_context = cleared.prior_pending;
     }
@@ -822,13 +836,14 @@ fn promote_first(
     Ok(false)
 }
 
-/// The agent has a message that could start: queued, unheld and unclaimed.
-pub(crate) fn has_waiting_items(tx: &Tx, agent_id: &str) -> bool {
-    tx.get::<v1::Agent>(agent_id).is_some_and(|agent| {
-        tx.rows::<v1::QueueItem>()
-            .values()
-            .any(|item| item.thread_id == agent.thread_id && item.claim_id.is_none() && !item.held)
-    })
+/// The agents with a message that could start: queued, unheld and unclaimed.
+pub(crate) fn agents_with_waiting_items(tx: &Tx) -> std::collections::BTreeSet<String> {
+    let items = tx.rows::<v1::QueueItem>().values();
+    let agents = &tx.state().tables.agents;
+    items
+        .filter(|item| item.claim_id.is_none() && !item.held)
+        .filter_map(|item| agents.on_thread(&item.thread_id).map(str::to_owned))
+        .collect()
 }
 
 /// Starts the agent's oldest queued message if the start gate lets it; `false` when nothing started. An error is

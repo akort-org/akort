@@ -1,7 +1,7 @@
 use akort_proto::v1::IssueCode;
 use rusqlite::params;
 
-use crate::daemon::{AkortDaemon, DaemonConfig};
+use crate::daemon::DaemonConfig;
 use crate::error::{Rejection, issue};
 use crate::plan_engine::verify::*;
 
@@ -12,7 +12,7 @@ fn sql_error(_: rusqlite::Error) -> Rejection {
 #[tokio::test]
 async fn text_typed_verify_row_is_isolated_per_attempt_and_never_aborts_sweep() {
     let dir = std::env::temp_dir().join(format!("akort-verify-p2b-{}", uuid::Uuid::now_v7()));
-    let daemon = AkortDaemon::open(DaemonConfig::new(&dir)).expect("open daemon");
+    let daemon = crate::domain_tests::open(DaemonConfig::new(&dir)).expect("open daemon");
     let bad_id = uuid::Uuid::now_v7().to_string();
     let good_id = uuid::Uuid::now_v7().to_string();
     let binding = serde_json::to_vec(&AttemptBinding {

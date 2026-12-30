@@ -553,6 +553,9 @@ pub fn install_pin(
         }
         _ => {}
     }
+    if let Some(left) = previous.filter(|previous| previous.account_key != pin.account_key) {
+        blockers::account_freed(tx, &left.account_key, Some(agent_id));
+    }
     Ok(pin)
 }
 
@@ -1597,16 +1600,56 @@ pub(crate) fn waiting_on_account(tx: &Tx, account_key: &str) -> Vec<String> {
         let agent = tx.get::<v1::Agent>(agent_id);
         pin.account_key == account_key && agent.and_then(agent_state) == Some(AgentState::Queued)
     });
-    let unpinned = tx.rows::<v1::Agent>().keys().filter(|agent_id| {
-        tx.get::<v1::Pin>(agent_id).is_none()
-            && crate::mission::delivery::has_waiting_items(tx, agent_id)
-    });
+    let unpinned = crate::mission::delivery::agents_with_waiting_items(tx)
+        .into_iter()
+        .filter(|agent_id| tx.get::<v1::Pin>(agent_id).is_none());
     let parked = parked.map(|(agent_id, _)| agent_id.clone());
     let waiting: std::collections::BTreeSet<String> = parked
         .chain(queued.map(|(agent_id, _)| agent_id.clone()))
-        .chain(unpinned.cloned())
+        .chain(unpinned)
         .collect();
     waiting.into_iter().collect()
+}
+
+/// Test support: the agent's approved route is held although its account would take it now.
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) fn held_route_fits(tx: &Tx, agent_id: &str) -> Result<bool, crate::error::Rejection> {
+    let agents = &tx.internal_ref().agents;
+    let pending = agents.get(agent_id).and_then(|m| m.pending_route.as_ref());
+    let (Some(pending), Some(agent)) = (pending, tx.get::<v1::Agent>(agent_id)) else {
+        return Ok(false);
+    };
+    if parked_decision(tx, agent_id)? != Some(true)
+        || start_waits(tx, agent_id, Start::Route)?.is_some()
+    {
+        return Ok(false);
+    }
+    let route = v1::RouteTarget::decode(pending.route_bytes.as_slice())
+        .map_err(|_| issue(IssueCode::Unsupported))?;
+    let account_key = pending.account_key.as_deref().unwrap_or_default();
+    let mission_id = mission_of_agent(tx.state(), agent_id).unwrap_or_default();
+    let fingerprint = dispatch_endpoint_fingerprint(tx.state(), &route, account_key);
+    let input = GovernanceInput {
+        kind: DispatchKind::SetAgentRoute,
+        requester: ApprovalRequester {
+            mission_id: &mission_id,
+            agent_id,
+        },
+        role: &agent.role_key,
+        route: &route,
+        adapter_key: &route.harness_key,
+        dispatch_account_key: account_key,
+        endpoint_fingerprint: fingerprint.as_deref(),
+        chain_entry: ChainEntry::Standard,
+        standard_primary_model: None,
+    };
+    let in_flight = InFlight::read(tx, agent_id)?;
+    let live = governance::DaemonLiveState {
+        state: tx.state(),
+        in_flight: &in_flight,
+        now_ms: now_ms(tx),
+    };
+    governance::would_admit(tx.sql, &input, &live).map_err(governance_rejection)
 }
 
 /// Whether the owner asks for exactly the route `agent_id` already has parked.
@@ -1875,6 +1918,7 @@ pub(crate) fn release_pin(
         reason,
     );
     complete_pending_disconnect(tx, &pin.account_key)?;
+    blockers::account_freed(tx, &pin.account_key, Some(agent_id));
     Ok(())
 }
 
@@ -3267,7 +3311,7 @@ pub fn report_green(
     if !active_after || network_held {
         return Ok(Vec::new());
     }
-    blockers::retry_on_account(tx, account_key)?;
+    blockers::account_freed(tx, account_key, None);
     let pool_key = tx
         .internal_ref()
         .accounts
@@ -4190,7 +4234,9 @@ pub fn advance_congestion_window(
         .get_mut(account_key)
         .ok_or_else(not_found)?;
     aimd_grow(meta);
-    Ok(meta.aimd_window)
+    let window = meta.aimd_window;
+    blockers::account_freed(tx, account_key, None);
+    Ok(window)
 }
 
 #[doc(hidden)]
@@ -4361,7 +4407,7 @@ pub fn connect_account(tx: &mut Tx, request: &v1::ConnectAccountRequest) -> Deci
             }
         }
     }
-    blockers::retry_on_account(tx, &entity)?;
+    blockers::account_freed(tx, &entity, None);
     Ok(Accepted::completed(rev, result))
 }
 
@@ -4670,7 +4716,7 @@ pub fn set_account_status(tx: &mut Tx, request: &v1::SetAccountStatusRequest) ->
     let result = account.r#ref.clone();
     tx.put(account);
     if wanted == Status::AccountStatusActive {
-        blockers::retry_on_account(tx, &entity)?;
+        blockers::account_freed(tx, &entity, None);
     }
     Ok(Accepted::completed(rev, result))
 }

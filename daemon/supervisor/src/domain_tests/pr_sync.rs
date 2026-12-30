@@ -87,7 +87,8 @@ impl ForgeClient for Recorder {
 async fn seeded(label: &str) -> (Scratch, Arc<AkortDaemon>, Arc<MemoryVault>) {
     let scratch = Scratch::new(label);
     let daemon =
-        AkortDaemon::open(DaemonConfig::new(scratch.0.join("state")).with_atlas_seed()).unwrap();
+        crate::domain_tests::open(DaemonConfig::new(scratch.0.join("state")).with_atlas_seed())
+            .unwrap();
     let vault = Arc::new(MemoryVault::new());
     vault
         .put(

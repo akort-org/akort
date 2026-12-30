@@ -67,6 +67,7 @@ async fn repair(daemon: &AkortDaemon, account: &str, status: v1::AccountLifecycl
         row.health = Some(v1::AccountHealth::Healthy as i32);
         row.status = Some(status as i32);
         tx.put(row);
+        crate::storage::commit_check::expect_silent_change();
         Ok(())
     })
     .await;

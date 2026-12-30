@@ -32,7 +32,7 @@ fn grant_request(lane: &str) -> v1::GrantFilesRequest {
 async fn conflicting_grant_rejection_carries_the_file_lock_guardrail() {
     let dir = std::env::temp_dir().join(format!("akort-grants-{}", uuid::Uuid::now_v7()));
     std::fs::create_dir_all(&dir).expect("temp dir");
-    let daemon = crate::AkortDaemon::open(
+    let daemon = crate::domain_tests::open(
         DaemonConfig::new(&dir)
             .with_clock(Arc::new(ManualClock::new(at(10, 50))))
             .with_atlas_seed(),

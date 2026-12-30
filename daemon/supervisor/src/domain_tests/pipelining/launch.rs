@@ -29,7 +29,7 @@ impl Fixture {
     fn new() -> Self {
         let dir = std::env::temp_dir().join(format!("akort-launch-{}", uuid::Uuid::now_v7()));
         std::fs::create_dir_all(&dir).expect("temp dir");
-        let daemon = crate::AkortDaemon::open(DaemonConfig::new(&dir).with_atlas_seed())
+        let daemon = crate::domain_tests::open(DaemonConfig::new(&dir).with_atlas_seed())
             .expect("open daemon");
         Self(dir, daemon)
     }

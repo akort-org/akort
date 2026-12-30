@@ -114,12 +114,27 @@ pub(crate) fn retry_parked_route(tx: &mut Tx, agent_id: &str) -> Result<bool, Re
     }
 }
 
-/// Continues every agent that waits for `account_key` to take it.
-pub(crate) fn retry_on_account(tx: &mut Tx, account_key: &str) -> Result<(), Rejection> {
-    for agent_id in scheduler::waiting_on_account(tx, account_key) {
-        waves::wake_if_idle(tx, &agent_id)?;
+/// Everything that lowers what `agent_id` holds of its account calls this: a claim or attempt that ends, a turn that
+/// stops running, a pin that goes. Whoever waits for that account goes on.
+pub(crate) fn capacity_freed(tx: &mut Tx, agent_id: &str) {
+    let pin = tx.get::<v1::Pin>(agent_id);
+    if let Some(account_key) = pin.map(|pin| pin.account_key.clone()) {
+        account_freed(tx, &account_key, Some(agent_id));
     }
-    Ok(())
+}
+
+/// Continues every agent that waits for `account_key` to take it, except the one whose own change is under way.
+/// Each goes in its own savepoint: a waiter that cannot go on must not undo the end of another agent's work.
+pub(crate) fn account_freed(tx: &mut Tx, account_key: &str, except: Option<&str>) {
+    let mut waiting = scheduler::waiting_on_account(tx, account_key);
+    waiting.retain(|agent_id| Some(agent_id.as_str()) != except);
+    for agent_id in waiting {
+        let continued =
+            tx.savepoint(|tx| waves::wake_if_idle(tx, &agent_id).map_err(DaemonError::from));
+        if let Err(error) | Ok(Err(error)) = continued {
+            tracing::error!(%agent_id, %account_key, %error, "an agent waiting for this account could not go on");
+        }
+    }
 }
 
 /// The owner asks for the held route again: a refusal is their answer; `false` when no decided route is parked.

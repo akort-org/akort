@@ -56,8 +56,6 @@ fn upsert_route(
 /// Boot: make sure this host's own Environment and Local route exist (no writes if unchanged).
 #[doc(hidden)]
 pub fn register_self(tx: &mut Tx, name: &str) -> Result<(), crate::error::Rejection> {
-    #[cfg(any(test, feature = "test-support"))]
-    crate::mission::queue_invariant::install();
     let env = tx.env.to_owned();
     if tx.get::<v1::Environment>(&env).is_some() {
         return Ok(());

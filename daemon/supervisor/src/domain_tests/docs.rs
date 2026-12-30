@@ -41,7 +41,7 @@ impl Drop for TempDir {
     }
 }
 fn open(dir: &TempDir) -> Arc<AkortDaemon> {
-    AkortDaemon::open(
+    crate::domain_tests::open(
         DaemonConfig::new(dir.0.join("state"))
             .with_clock(Arc::new(ManualClock::new(at(10, 50))))
             .with_atlas_seed(),
