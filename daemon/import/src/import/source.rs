@@ -212,14 +212,6 @@ pub(super) fn resolves_to(path: &str, dest: &str) -> bool {
     }
 }
 
-/// A scanned workspace root is never in a linked worktree, so one that is changed after the scan.
-pub(super) fn is_in_linked_worktree(root: &str) -> bool {
-    matches!(
-        inspect_git_checkout(Path::new(root)),
-        Ok(GitCheckoutKind::LinkedWorktree { .. } | GitCheckoutKind::DanglingLinkedWorktree)
-    )
-}
-
 fn contained_source(
     kind: SourceKind,
     raw: &str,

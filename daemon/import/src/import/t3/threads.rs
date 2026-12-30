@@ -166,6 +166,8 @@ fn describe(
         &thread_id,
         listed.provider_thread.as_deref(),
     )?;
+    let project = listed.project_id.as_ref();
+    let folder = project.and_then(|id| project_remap.get(id)?.folder.clone());
     let (project_key, workspace_root, default_model, dropped_ws) =
         resolve_t3_thread_project(listed.project_id, project_remap);
     let provider = resolved.provider.or(listed.fallback_provider);
@@ -202,6 +204,7 @@ fn describe(
             worktree,
             ..TreeOutline::default()
         },
+        folder,
     };
     Ok(Candidate {
         thread,
@@ -247,6 +250,7 @@ fn read_message_only_threads(
                 updated_at: None,
                 detail: thread_detail(None, None, message_count),
                 outline: TreeOutline::default(),
+                folder: None,
             };
             out.push(Candidate {
                 thread,

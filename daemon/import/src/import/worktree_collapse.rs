@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Worktree collapsing and workspace path canonicalization for snapshot migrators.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 use akort_host_fs::discovery::{is_raw_project_key_title, normalize_workspace_key};
@@ -10,16 +10,19 @@ use akort_host_fs::worktree::{
     is_ephemeral_worktree_path, resolve_workspace_path, workspace_basename,
 };
 
+use super::WorkspaceClassification;
 use super::snapshots::{
-    MAX_DETAIL_BYTES, MigrationPlan, MigrationProject, UNTITLED_PROJECT_TITLE, clip_clean,
-    project_key_from_cwd,
+    LoadedThreadTurns, MAX_DETAIL_BYTES, MigrationPlan, MigrationProject, UNTITLED_PROJECT_TITLE,
+    canonical_or_trimmed_cwd, clip_clean, project_key_from_cwd,
 };
+use super::source::SourceKind;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct CollapsedT3Project {
     pub target: Option<MigrationProject>,
     pub source_default_model: Option<String>,
     pub original_workspace_root: Option<String>,
+    pub folder: Option<String>,
 }
 
 pub(super) fn append_workspace_provenance(detail: &mut String, raw_ws: &str) {
@@ -46,6 +49,11 @@ pub(super) fn resolve_thread_workspaces(plan: &mut MigrationPlan) {
             .iter()
             .filter_map(|t| t.workspace_root.as_deref()),
     );
+    plan.folders = plan
+        .threads
+        .iter()
+        .filter_map(|thread| thread.folder.clone())
+        .collect();
     let mut projects_by_cwd: BTreeMap<String, MigrationProject> = BTreeMap::new();
     for thread in &mut plan.threads {
         let Some(raw_ws) = thread.workspace_root.clone() else {
@@ -63,8 +71,10 @@ pub(super) fn resolve_thread_workspaces(plan: &mut MigrationPlan) {
                         workspace_root: Some(root.clone()),
                         default_model: None,
                         updated_at: None,
+                        folders: Vec::new(),
                     }
                 });
+                entry.folders.extend(thread.folder.clone());
                 thread.project_key = Some(entry.project_key.clone());
                 thread.workspace_root = Some(root);
             }
@@ -112,6 +122,110 @@ fn roots_match_normalized(a: &str, b: &str) -> bool {
             && normalize_workspace_key(a) == normalize_workspace_key(b))
 }
 
+/// The other T3 projects keep their folder as it is.
+fn is_worktree_candidate(ws: &str) -> bool {
+    matches!(
+        inspect_git_checkout(Path::new(ws)),
+        Ok(GitCheckoutKind::LinkedWorktree { .. } | GitCheckoutKind::DanglingLinkedWorktree)
+            | Err(_)
+    ) || is_ephemeral_worktree_path(ws)
+}
+
+/// Resolves the named folders again as the scan did, and remembers each answer.
+struct Resolver<'a> {
+    flavor: SourceKind,
+    known_roots: Vec<String>,
+    seen: HashMap<&'a str, Option<String>>,
+}
+
+impl<'a> Resolver<'a> {
+    fn new(plan: &MigrationPlan) -> Self {
+        let named: BTreeSet<&str> = plan.folders.iter().map(String::as_str).collect();
+        let named: Vec<String> = named
+            .into_iter()
+            .filter_map(canonical_or_trimmed_cwd)
+            .collect();
+        Self {
+            flavor: plan.flavor,
+            known_roots: collect_known_workspace_roots(named.iter().map(String::as_str)),
+            seen: HashMap::new(),
+        }
+    }
+
+    fn leads_to(&mut self, folder: Option<&'a str>, root: Option<&str>) -> bool {
+        let now = folder.and_then(|folder| {
+            let (flavor, known) = (self.flavor, &self.known_roots);
+            let now = self.seen.entry(folder);
+            now.or_insert_with(|| destination(flavor, folder, known))
+                .as_deref()
+        });
+        match (now, root) {
+            (Some(now), Some(root)) => roots_match_normalized(now, root),
+            (now, root) => now.is_none() && root.is_none(),
+        }
+    }
+}
+
+fn destination(flavor: SourceKind, folder: &str, known_roots: &[String]) -> Option<String> {
+    let path = canonical_or_trimmed_cwd(folder)?;
+    if flavor == SourceKind::T3Code && !is_worktree_candidate(&path) {
+        return Some(path);
+    }
+    match resolve_workspace_path(&path, known_roots) {
+        ResolvedWorkspace::Canonical(root) => Some(root),
+        ResolvedWorkspace::LinkedWithoutParent
+        | ResolvedWorkspace::UnresolvedEphemeral
+        | ResolvedWorkspace::InspectionError(_) => None,
+    }
+}
+
+/// True when the folder of a selected thread or project no longer leads where the scan of `plan` bound it.
+pub(super) fn leads_elsewhere(
+    selected: &HashSet<&str>,
+    plan: &MigrationPlan,
+    loaded: &BTreeMap<String, LoadedThreadTurns>,
+) -> bool {
+    let mut resolver = Resolver::new(plan);
+    let is_selected = |path: &str| selected.contains(path);
+    for thread in plan.threads.iter().filter(|t| is_selected(&t.source_path)) {
+        // The file of the turns decides; it can name another folder than the scanned one.
+        let session = loaded
+            .get(&thread.source_path)
+            .and_then(|turns| turns.session.as_ref());
+        let folder = session.map_or(&thread.folder, |session| &session.folder);
+        if !resolver.leads_to(folder.as_deref(), thread.workspace_root.as_deref()) {
+            return true;
+        }
+    }
+    let projects = plan.projects.iter().filter(|p| is_selected(&p.source_path));
+    for project in projects {
+        let root = project.workspace_root.as_deref();
+        let mut folders = project.folders.iter();
+        if root.is_some() && !folders.any(|folder| resolver.leads_to(Some(folder), root)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// True when a selected root was classified as another folder than the scan bound.
+pub(super) fn is_classified_elsewhere(
+    selected: &HashSet<&str>,
+    plan: &MigrationPlan,
+    kinds: &BTreeMap<String, WorkspaceClassification>,
+) -> bool {
+    let projects = plan.projects.iter();
+    let mut roots = projects
+        .filter(|project| selected.contains(project.source_path.as_str()))
+        .filter_map(|project| project.workspace_root.as_deref());
+    roots.any(|root| match kinds.get(root) {
+        Some(WorkspaceClassification::Repo(bound) | WorkspaceClassification::Dir(bound)) => {
+            !roots_match_normalized(bound, root)
+        }
+        Some(WorkspaceClassification::Imported) | None => false,
+    })
+}
+
 pub(super) fn collapse_t3_projects(
     raw_projects: Vec<MigrationProject>,
 ) -> (Vec<MigrationProject>, HashMap<String, CollapsedT3Project>) {
@@ -123,15 +237,11 @@ pub(super) fn collapse_t3_projects(
     let mut normal = Vec::new();
     let mut worktrees = Vec::new();
     for proj in raw_projects {
-        let needs_resolution = proj.workspace_root.as_deref().is_some_and(|ws| {
-            matches!(
-                inspect_git_checkout(Path::new(ws)),
-                Ok(GitCheckoutKind::LinkedWorktree { .. }
-                    | GitCheckoutKind::DanglingLinkedWorktree)
-                    | Err(_)
-            ) || is_ephemeral_worktree_path(ws)
-        });
-        if needs_resolution {
+        if proj
+            .workspace_root
+            .as_deref()
+            .is_some_and(is_worktree_candidate)
+        {
             worktrees.push(proj);
         } else {
             normal.push(proj);
@@ -147,6 +257,7 @@ pub(super) fn collapse_t3_projects(
             CollapsedT3Project {
                 source_default_model: proj.default_model.clone(),
                 original_workspace_root: proj.workspace_root.clone(),
+                folder: proj.folders.first().cloned(),
                 target: Some(proj.clone()),
             },
         );
@@ -157,12 +268,14 @@ pub(super) fn collapse_t3_projects(
         let old_id = proj.project_key.clone();
         let source_default_model = proj.default_model.clone();
         let original_workspace_root = proj.workspace_root.clone();
+        let folder = proj.folders.first().cloned();
         let Some(ws) = proj.workspace_root.clone() else {
             project_remap.insert(
                 old_id,
                 CollapsedT3Project {
                     source_default_model,
                     original_workspace_root,
+                    folder,
                     target: Some(proj.clone()),
                 },
             );
@@ -183,6 +296,7 @@ pub(super) fn collapse_t3_projects(
                                 target: Some(existing.clone()),
                                 source_default_model,
                                 original_workspace_root,
+                                folder,
                             },
                         );
                         continue;
@@ -203,6 +317,7 @@ pub(super) fn collapse_t3_projects(
                         target: Some(proj.clone()),
                         source_default_model,
                         original_workspace_root,
+                        folder,
                     },
                 );
                 collapsed_projects.push(proj);
@@ -220,6 +335,7 @@ pub(super) fn collapse_t3_projects(
                         target: None,
                         source_default_model,
                         original_workspace_root,
+                        folder,
                     },
                 );
             }
@@ -236,6 +352,7 @@ pub(super) fn collapse_t3_projects(
                         target: None,
                         source_default_model,
                         original_workspace_root,
+                        folder,
                     },
                 );
             }
@@ -252,6 +369,7 @@ pub(super) fn collapse_t3_projects(
                         target: None,
                         source_default_model,
                         original_workspace_root,
+                        folder,
                     },
                 );
             }

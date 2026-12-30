@@ -302,6 +302,7 @@ pub(super) fn load_one_thread(
         truncated_earlier: if more { 0 } else { earlier },
         tree: None,
         notices: Vec::new(),
+        session: None,
     })
 }
 

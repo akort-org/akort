@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use akort_proto::v1::{self, IssueCode};
 
-use super::source::{self, LoadedThreadTurns, MigrationPlan, MigrationThread};
+use super::source::{LoadedThreadTurns, MigrationPlan, MigrationThread, SourceKind};
 use super::umcode::{OVER_LIMIT, SkippedMarker};
 use crate::error::{Rejection, issue};
 
@@ -70,22 +70,22 @@ pub(super) fn has_drifted<'a>(
     })
 }
 
-/// True when a selected thread was gone at its load, or a folder became a linked worktree after the scan.
-pub(super) fn has_drifted_since_scan<'a>(
-    selected: impl Iterator<Item = &'a v1::ImportItem>,
+/// True when a selected thread was gone at its load, or its file then held another session.
+pub(super) fn is_reloaded_otherwise(
+    selected: &HashSet<&str>,
     plan: &MigrationPlan,
     loaded: &BTreeMap<String, LoadedThreadTurns>,
 ) -> bool {
-    let paths: HashSet<&str> = selected.map(|item| item.source_path.as_str()).collect();
-    let mut threads = plan.threads.iter();
-    if threads.any(|thread| {
-        paths.contains(thread.source_path.as_str()) && !loaded.contains_key(&thread.source_path)
-    }) {
-        return true;
-    }
-    let metas = paths.iter().filter_map(|path| plan.item_meta.get(*path));
-    let roots: HashSet<&str> = metas
-        .filter_map(|meta| meta.workspace_root.as_deref())
-        .collect();
-    roots.into_iter().any(source::is_in_linked_worktree)
+    let threads = plan.threads.iter();
+    let mut threads = threads.filter(|thread| selected.contains(thread.source_path.as_str()));
+    threads.any(|thread| {
+        loaded.get(&thread.source_path).is_none_or(|turns| {
+            // One read lists and loads Umcode, so only the others have a second header.
+            plan.flavor != SourceKind::T3Code
+                && turns
+                    .session
+                    .as_ref()
+                    .is_none_or(|session| session.thread_id != thread.thread_id)
+        })
+    })
 }

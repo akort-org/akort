@@ -379,7 +379,9 @@ pub fn stage_import(tx: &mut Tx, request: &v1::StageImportRequest, admitted: Adm
         // Before the dispositions below, which would hide an item whose new place is a duplicate.
         let previewed = row.record.items.iter();
         let selected = previewed.filter(|item| is_wanted(item) && item.disposition != skipped);
-        let has_drifted = consistency::has_drifted(selected, plan);
+        let paths = selected.clone().map(|item| item.source_path.as_str());
+        let has_drifted = consistency::has_drifted(selected.clone(), plan)
+            || worktree_collapse::leads_elsewhere(&paths.collect(), plan, &BTreeMap::new());
         for item in &mut row.record.items {
             let disp = match scanned_by_path.get(item.source_path.as_str()) {
                 Some(scanned) => snapshot_item_disposition(tx, scanned, plan, &copied)?,

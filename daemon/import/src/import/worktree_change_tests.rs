@@ -130,6 +130,34 @@ impl Fixture {
         Ok(staged.result.expect("staged"))
     }
 
+    /// Admits a commit as the daemon does, with `change` between its scan and its second read.
+    #[cfg(unix)]
+    fn admit_with_change(
+        &self,
+        tx: &Tx,
+        staged: &v1::Ref,
+        change: impl FnOnce() + 'static,
+    ) -> Admitted {
+        let items = list_manifest_items(tx, &staged.id);
+        let threads = items_of_kind(&items, "thread").into_iter();
+        let paths: Vec<String> = threads.map(|item| item.source_path.clone()).collect();
+        source::hooks::on_before_open(change);
+        let (scan, thread_turns) = source::scan_and_load_snapshot(
+            self.kind,
+            &self.path,
+            &self.tmp.state_dir(),
+            &paths,
+            MAX_MIGRATED_THREAD_MESSAGES,
+        )
+        .expect("scan and load");
+        let listed = scan.migration.as_ref().expect("plan").threads.len();
+        assert_eq!(listed, paths.len(), "the scan came before the change");
+        Admitted {
+            thread_turns,
+            ..Admitted::from_scan(Ok(scan))
+        }
+    }
+
     fn commit(&self, tx: &mut Tx, staged: v1::Ref) -> Decision {
         commit_import(tx, &commit_req(staged), self.admit())
     }
@@ -237,30 +265,43 @@ fn a_moved_item_that_is_not_selected_does_not_block_the_others() {
 
 #[test]
 fn a_folder_that_becomes_a_worktree_after_the_admission_is_refused() {
-    let snapshots = [Source::Claude, Source::Codex, Source::T3];
-    for source in [Source::Dir].into_iter().chain(snapshots) {
+    refuses_after_admission(|_| (), Fixture::become_worktree);
+}
+
+#[test]
+fn a_worktree_that_loses_its_link_after_the_admission_is_refused() {
+    refuses_after_admission(Fixture::become_worktree, |fixture| {
+        fs::remove_file(fixture.folder.join(".git")).expect("remove the link");
+    });
+}
+
+/// Runs `change` between the admission and the decision of a stage and of a commit.
+fn refuses_after_admission(prepare: fn(&Fixture), change: fn(&Fixture)) {
+    for source in [
+        Source::Dir,
+        Source::Claude,
+        Source::Codex,
+        Source::T3,
+        Source::T3WithParent,
+    ] {
         for at_stage in [true, false] {
-            // The stage of a snapshot binds nothing, and its commit scans again.
-            if at_stage && source != Source::Dir {
-                continue;
-            }
             let case = format!("{source:?} at_stage={at_stage}");
             let fixture = Fixture::new(source);
+            prepare(&fixture);
             let mut state = DaemonState::default();
             run_detached(&mut state, "env", chrono::Utc::now(), |tx| {
                 let manifest = fixture.preview(tx);
                 if at_stage {
                     let admitted = fixture.admit();
-                    fixture.become_worktree();
+                    change(&fixture);
                     let request = stage_req(manifest.clone(), Vec::new());
                     let result = stage_import(tx, &request, admitted);
                     assert_refused(tx, result, &manifest, State::Previewed, &case);
                     return Ok(());
                 }
-                let staged = fixture.stage(tx, manifest, Selected::All)?;
-                let staged = staged.result.expect("staged");
+                let staged = fixture.commit_ready(tx, manifest)?;
                 let admitted = fixture.admit();
-                fixture.become_worktree();
+                change(&fixture);
                 let result = commit_import(tx, &commit_req(staged.clone()), admitted);
                 assert_refused(tx, result, &staged, State::Staged, &case);
                 Ok(())
@@ -370,28 +411,77 @@ fn a_thread_file_that_vanishes_between_the_two_reads_of_a_commit_refuses_it() {
         run_detached(&mut state, "env", chrono::Utc::now(), |tx| {
             let manifest = fixture.preview(tx);
             let staged = fixture.commit_ready(tx, manifest)?;
-            let items = list_manifest_items(tx, &staged.id);
-            let threads = items_of_kind(&items, "thread").into_iter();
-            let paths: Vec<String> = threads.map(|item| item.source_path.clone()).collect();
-            source::hooks::on_before_open(remove);
-            let (scan, thread_turns) = source::scan_and_load_snapshot(
-                fixture.kind,
-                &fixture.path,
-                &fixture.tmp.state_dir(),
-                &paths,
-                MAX_MIGRATED_THREAD_MESSAGES,
-            )?;
-            let listed = scan.migration.as_ref().expect("plan").threads.len();
-            assert_eq!((listed, thread_turns.len()), (2, 1), "{case}");
-            let admitted = Admitted {
-                thread_turns,
-                ..Admitted::from_scan(Ok(scan))
-            };
+            let admitted = fixture.admit_with_change(tx, &staged, remove);
+            assert_eq!(admitted.thread_turns.len(), 1, "{case}");
             let result = commit_import(tx, &commit_req(staged.clone()), admitted);
             assert_refused(tx, result, &staged, State::Staged, &case);
             Ok(())
         })
         .expect("run")
         .expect("accepted");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_thread_file_rewritten_between_the_two_reads_keeps_its_folder_and_session_or_is_refused() {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Rewrite {
+        OtherFolder,
+        NoFolder,
+        OtherSession,
+        Emptied,
+        NewMessage,
+    }
+    use Rewrite::{Emptied, NewMessage, NoFolder, OtherFolder, OtherSession};
+    for (source, file, session) in [
+        (Source::Claude, "projects/p/s.jsonl", "s"),
+        (Source::Codex, "sessions/2026/04/01/r.jsonl", "r"),
+    ] {
+        for rewrite in [OtherFolder, NoFolder, OtherSession, Emptied, NewMessage] {
+            let case = format!("{source:?} {rewrite:?}");
+            let fixture = Fixture::new(source);
+            let other = fixture.tmp.path().join("dirs/other");
+            fs::create_dir_all(&other).expect("other folder");
+            let file = PathBuf::from(&fixture.path).join(file);
+            let cwd = match rewrite {
+                OtherFolder => pstr(&other),
+                NoFolder => String::new(),
+                _ => pstr(&fixture.folder),
+            };
+            let session = if rewrite == OtherSession {
+                "another"
+            } else {
+                session
+            };
+            let change = move || match (rewrite, source) {
+                (Emptied, _) => fs::write(&file, "").expect("empty"),
+                (_, Source::Claude) => write_claude_session(&file, session, &cwd, "Changed"),
+                _ => write_codex_rollout(&file, session, &cwd, "Changed"),
+            };
+            let mut state = DaemonState::default();
+            run_detached(&mut state, "env", chrono::Utc::now(), |tx| {
+                let manifest = fixture.preview(tx);
+                let staged = fixture.commit_ready(tx, manifest)?;
+                let admitted = fixture.admit_with_change(tx, &staged, change);
+                let result = commit_import(tx, &commit_req(staged.clone()), admitted);
+                if rewrite != NewMessage {
+                    assert_refused(tx, result, &staged, State::Staged, &case);
+                    return Ok(());
+                }
+                result?;
+                let agent = tx.rows::<v1::Agent>().values().next().expect("agent");
+                let ids = tx.transcripts().thread_item_ids(&agent.thread_id);
+                let ids = ids.expect("ids");
+                let first = tx.transcripts().get(&ids[0]).expect("read").expect("row");
+                let Some(v1::transcript_item::Body::Text(text)) = first.body else {
+                    panic!("{case}: no text");
+                };
+                assert_eq!(text.text, "Changed", "{case}");
+                Ok(())
+            })
+            .expect("run")
+            .expect("accepted");
+        }
     }
 }

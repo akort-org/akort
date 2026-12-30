@@ -87,6 +87,8 @@ pub(super) fn scan(
     let read = read_source(root, is_dir, state_dir, |tx, cx| {
         let version = version(tx, cx.schema)?;
         let raw_projects = read_projects(tx, cx.schema)?;
+        let named = raw_projects.iter().flat_map(|project| &project.folders);
+        let folders = named.cloned().collect();
         let (projects, project_remap) = collapse_t3_projects(raw_projects);
         let candidates = read_candidates(cx.main, cx.schema, &project_remap)?;
         let (listing, loaded) = if selection.ids.is_empty() {
@@ -102,6 +104,7 @@ pub(super) fn scan(
             preferences: None,
             item_meta: BTreeMap::new(),
             markers: Vec::new(),
+            folders,
         };
         let left = (listing.left, listing.fork_failed);
         Ok((plan, project_remap, left, loaded, version))

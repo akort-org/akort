@@ -132,6 +132,7 @@ pub(super) fn loaded(
         truncated_earlier: earlier,
         tree: tree.map(Box::new),
         notices: Vec::new(),
+        session: None,
     }
 }
 
@@ -150,6 +151,7 @@ pub(super) fn thread(id: &str) -> MigrationThread {
         updated_at: None,
         detail: "from preview".into(),
         outline: TreeOutline::default(),
+        folder: None,
     }
 }
 
@@ -168,17 +170,22 @@ pub(super) fn commit(
             workspace_root: None,
             default_model: None,
             updated_at: None,
+            folders: Vec::new(),
         }],
         threads: Vec::new(),
         mcp_servers: Vec::new(),
         preferences: None,
         item_meta: BTreeMap::new(),
         markers: Vec::new(),
+        folders: Vec::new(),
     };
     let mut turns = BTreeMap::new();
     for (id, found) in threads {
         let thread = thread(id);
-        if let Some(found) = found {
+        if let Some(mut found) = found {
+            if kind != SourceKind::T3Code {
+                found.session = Some(thread.clone().into());
+            }
             turns.insert(thread.source_path.clone(), found);
         }
         plan.threads.push(thread);
