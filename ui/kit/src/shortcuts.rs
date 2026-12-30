@@ -75,6 +75,7 @@ pub enum DismissTarget {
     CommandPalette,
     ImportModal,
     ActionPromptModal,
+    CommandCenterDrawer,
     ShellDropdown,
     RecoveryDrawer,
     QueueEditor,
@@ -99,6 +100,7 @@ impl DismissTarget {
                 | Self::CommandPalette
                 | Self::ImportModal
                 | Self::ActionPromptModal
+                | Self::CommandCenterDrawer
         )
     }
 }
@@ -113,6 +115,7 @@ pub struct DismissState {
     pub command_palette_open: bool,
     pub import_modal_open: bool,
     pub action_prompt_modal_open: bool,
+    pub command_center_drawer_open: bool,
     pub shell_dropdown_open: bool,
     pub recovery_drawer_open: bool,
     pub queue_editor_open: bool,
@@ -141,6 +144,8 @@ pub fn resolve_dismiss_state(state: &DismissState) -> Option<DismissTarget> {
         Some(DismissTarget::ImportModal)
     } else if state.action_prompt_modal_open {
         Some(DismissTarget::ActionPromptModal)
+    } else if state.command_center_drawer_open {
+        Some(DismissTarget::CommandCenterDrawer)
     } else if state.shell_dropdown_open {
         Some(DismissTarget::ShellDropdown)
     } else if state.recovery_drawer_open {
@@ -288,7 +293,7 @@ mod tests {
     }
 
     #[test]
-    fn escape_precedence_unwinds_all_eighteen_layers_in_order() {
+    fn escape_precedence_unwinds_all_nineteen_layers_in_order() {
         let mut state = DismissState {
             settings_search_active: true,
             context_menu_open: true,
@@ -298,6 +303,7 @@ mod tests {
             command_palette_open: true,
             import_modal_open: true,
             action_prompt_modal_open: true,
+            command_center_drawer_open: true,
             shell_dropdown_open: true,
             recovery_drawer_open: true,
             queue_editor_open: true,
@@ -323,6 +329,7 @@ mod tests {
                 DismissTarget::CommandPalette => state.command_palette_open = false,
                 DismissTarget::ImportModal => state.import_modal_open = false,
                 DismissTarget::ActionPromptModal => state.action_prompt_modal_open = false,
+                DismissTarget::CommandCenterDrawer => state.command_center_drawer_open = false,
                 DismissTarget::ShellDropdown => state.shell_dropdown_open = false,
                 DismissTarget::RecoveryDrawer => state.recovery_drawer_open = false,
                 DismissTarget::QueueEditor => state.queue_editor_open = false,
@@ -345,6 +352,7 @@ mod tests {
                 DismissTarget::CommandPalette,
                 DismissTarget::ImportModal,
                 DismissTarget::ActionPromptModal,
+                DismissTarget::CommandCenterDrawer,
                 DismissTarget::ShellDropdown,
                 DismissTarget::RecoveryDrawer,
                 DismissTarget::QueueEditor,

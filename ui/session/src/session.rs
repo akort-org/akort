@@ -15,11 +15,13 @@ mod capture_models;
 mod capture_onboarding;
 mod capture_settings;
 mod chat_ux;
+mod command_center;
 mod design;
 mod doc_library;
 mod docs;
 mod drafts;
 mod events;
+mod failures;
 mod grants;
 mod history_import;
 mod history_reconcile;
@@ -89,8 +91,12 @@ pub use chat_ux::turns::TURN_ITEMS_READ;
 #[doc(hidden)]
 pub use chat_ux::{Followed, OutgoingExtras, QueueItemBase, Retry, SubmissionStatus};
 pub use chat_ux::{OutgoingMessage, OutgoingPhase};
+pub use command_center::{
+    ActivityMarks, CommandCenter, CommandCenterView, DeviceLogEntry, ExposedRows,
+};
 use drafts::coordinator_thread_id_in_snapshot;
 pub use events::SessionEvent;
+pub use failures::{Failure, FailureToast};
 pub use history_import::{
     HistoryImportPhase, HistoryImportSource, HistoryImportState, HistoryImportSummary,
     WorkspaceImportPlan,
@@ -243,7 +249,7 @@ pub struct DesktopSession {
     pub import_modal_open: bool,
     pub route_picker_open: bool,
     pub context_menu: Option<ContextMenuState>,
-    pub recovery_banner_dismissed: bool,
+    pub center: CommandCenter,
     pub tree_zoom: f32,
     pub tree_pan: (f32, f32),
     pub tree_camera_custom: bool,

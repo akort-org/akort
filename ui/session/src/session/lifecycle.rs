@@ -10,10 +10,10 @@ use akort_client::{AkortStore, ShadowControls, StoreSnapshot};
 use gpui::{App, Context};
 
 use super::{
-    AccountsBatch, COORDINATOR_TRANSCRIPT, DesktopSession, DetailsSubView, HistoryImportState,
-    OnboardingBatchState, PanelTab, PlanSubView, PrSubTab, SchedulesUi, SessionEvent, SettingsPage,
-    WindowSlot, chat_ux, default_workflow_stages, history_import::HistoryRunner,
-    interests::COORDINATOR_QUEUE, pr_guides,
+    AccountsBatch, COORDINATOR_TRANSCRIPT, CommandCenter, DesktopSession, DetailsSubView,
+    HistoryImportState, OnboardingBatchState, PanelTab, PlanSubView, PrSubTab, SchedulesUi,
+    SessionEvent, SettingsPage, WindowSlot, chat_ux, default_workflow_stages,
+    history_import::HistoryRunner, interests::COORDINATOR_QUEUE, pr_guides,
 };
 use crate::v1;
 
@@ -182,7 +182,7 @@ impl DesktopSession {
             import_modal_open: false,
             route_picker_open: false,
             context_menu: None,
-            recovery_banner_dismissed: false,
+            center: CommandCenter::default(),
             tree_zoom: 1.0,
             tree_pan: (0.0, 0.0),
             tree_camera_custom: false,
@@ -275,6 +275,9 @@ impl DesktopSession {
             self.staged_handoffs.remove(&agent_id);
         }
         self.snapshot = next;
+        self.center
+            .seen_recoveries
+            .retain(|id| self.snapshot.recovery_batches.contains_key(id));
         if self.advance_mission_switch() {
             cx.notify();
         }

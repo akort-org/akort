@@ -147,11 +147,7 @@ impl Overlays {
             self.window_id
                 .is_none_or(|window_id| menu.matches_window(window_id, true))
         });
-        let recovery_banner = !session.recovery_banner_dismissed
-            && session
-                .snapshot
-                .recovery_banner()
-                .is_some_and(|banner| banner.unresolved_count > 0);
+        let recovery_banner = session.active_recovery_banner().is_some();
         menu_in_window
             || recovery_banner
             || session.active_action_prompt_banner().is_some()

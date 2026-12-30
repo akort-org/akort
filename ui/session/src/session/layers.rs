@@ -22,6 +22,7 @@ impl DesktopSession {
             command_palette_open: self.command_palette_open,
             import_modal_open: self.import_modal_open,
             action_prompt_modal_open: self.active_action_prompt_modal().is_some(),
+            command_center_drawer_open: self.center.drawer_open,
             shell_dropdown_open,
             recovery_drawer_open: self.recovery_drawer_open,
             queue_editor_open: self.queue_editor_open && thread_visible,
@@ -65,6 +66,7 @@ impl DesktopSession {
             DismissTarget::ActionPromptModal => {
                 self.dismiss_active_action_prompt_modal(cx);
             }
+            DismissTarget::CommandCenterDrawer => self.center.drawer_open = false,
             DismissTarget::ShellDropdown => {}
             DismissTarget::RecoveryDrawer => self.recovery_drawer_open = false,
             DismissTarget::QueueEditor => self.queue_editor_open = false,
