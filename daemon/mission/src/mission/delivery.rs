@@ -2,30 +2,54 @@ use akort_proto::v1;
 use akort_proto::v1::{AgentState, IssueCode, SendDeliveryMode};
 use prost::Message;
 
+use super::attachments::resolve_attachments;
 use super::auto_pin::{SendRoute, ensure_send_route, missing_reason, no_route};
 use super::citations::{
     decode_queued_attachments, encode_queued_attachments, format_turn_payload,
-    from_queued_citations, next_ordinal, put_owner_item, read_queued_item_body,
-    to_queued_citations, validate_send_request_in_tx,
+    from_queued_citations, next_ordinal, put_owner_item, to_queued_citations,
+    validate_send_request_in_tx,
 };
+use super::queueing::{put_item, read_queued, read_sealed_text, send_meta};
 use super::{
     AgentOutboxPayload, ENVELOPE_DRAFT, ENVELOPE_DRAFT_META, ENVELOPE_DRAFT_PREVIEW,
     ENVELOPE_FRESH_CONTEXT, ENVELOPE_PROMOTED_ITEM, MAX_QUEUE_PREVIEW, OUTBOX_KIND_SEND,
-    OUTBOX_KIND_STEER, close_unsettled_sends, encode_intent, mission_of_agent, pause_phase,
-    refresh_mission, repin_after_stop, require_current_turn, revision, send_intent_key,
-    set_agent_state, steer_intent_key, target, thread_agent, truncate_utf8,
-    unsettled_send_or_restart, with_envelope,
+    OUTBOX_KIND_STEER, close_unsettled_sends, encode_intent, expect_revision, meta,
+    mission_of_agent, pause_phase, refresh_mission, repin_after_stop, require_current_turn,
+    revision, send_intent_key, set_agent_state, steer_intent_key, target, thread_agent,
+    truncate_utf8, unsettled_send_or_restart, with_envelope,
 };
 use crate::clock::ts;
-use crate::error::{DaemonError, Rejection, invalid, issue, not_found};
+use crate::error::{DaemonError, Rejection, invalid, issue, not_found, revision_conflict};
 use crate::scheduler;
 use crate::state::{QueuedSendMeta, agent_state, ref_id};
 use crate::storage::{Accepted, Decision, Tx};
 
-fn read_sealed_text(tx: &Tx, msg: &v1::Ref, tgt: &v1::Target) -> Result<String, Rejection> {
-    let bytes = crate::staging::read_sealed(tx, msg, v1::StagePurpose::MessageBody, tgt)?;
-    String::from_utf8(bytes).map_err(|_| invalid())
+/// Refuses a Send aimed at an owner epoch or agent revision that has passed; 0 is no fence.
+fn check_send_fences(
+    tx: &Tx,
+    request: &v1::SendRequest,
+    agent: &v1::Agent,
+) -> Result<(), Rejection> {
+    let given_epoch = target(&request.meta)?.owner_epoch;
+    if given_epoch != 0 {
+        let current = mission_of_agent(tx.state(), &ref_id(&agent.r#ref))
+            .and_then(|mission_id| tx.internal_ref().missions.get(&mission_id))
+            .map(|meta| meta.owner_epoch)
+            .ok_or_else(|| {
+                issue(IssueCode::OwnershipUncertain).with_reason(NO_OWNER_RECORD_REASON)
+            })?;
+        if given_epoch != current {
+            return Err(revision_conflict(current));
+        }
+    }
+    if meta(&request.meta)?.expected_revision != 0 {
+        expect_revision(&request.meta, revision(&agent.r#ref))?;
+    }
+    Ok(())
 }
+
+const NO_OWNER_RECORD_REASON: &str =
+    "The thread's mission has no owner record, so the message's owner epoch cannot be checked.";
 
 fn is_blocked(tx: &Tx, agent: &v1::Agent, agent_id: &str) -> Result<bool, Rejection> {
     let barrier = tx
@@ -136,14 +160,12 @@ pub fn clear_context(tx: &mut Tx, request: &v1::ClearContextRequest) -> Decision
 }
 
 #[doc(hidden)]
-pub fn send_with_attachments(
-    tx: &mut Tx,
-    request: &v1::SendRequest,
-    attachments: Vec<v1::Attachment>,
-) -> Decision {
+pub fn send(tx: &mut Tx, request: &v1::SendRequest) -> Decision {
     let mode = validate_send_request_in_tx(request)?;
     let message = request.message_ref.clone().ok_or_else(invalid)?;
     let (agent, stored_target) = thread_agent(tx, target(&request.meta)?)?;
+    check_send_fences(tx, request, &agent)?;
+    let attachments = resolve_attachments(tx, &request.attachment_refs)?;
     let agent_id = ref_id(&agent.r#ref);
     // A Steer joins a turn that already runs; every other mode may start one, so it needs a route first.
     if mode != Some(SendDeliveryMode::Steer) {
@@ -254,30 +276,13 @@ fn enqueue_queued_send(
     attachments: Vec<v1::Attachment>,
 ) -> Decision {
     let full_text = read_sealed_text(tx, &message, stored_target)?;
-    let text_preview = truncate_utf8(&full_text, MAX_QUEUE_PREVIEW).to_owned();
-    let agent_id = ref_id(&agent.r#ref);
-    let id = tx.next_id("queue");
-    let item = v1::QueueItem {
-        r#ref: Some(tx.make_ref("queue", &id, 1)),
-        thread_id: agent.thread_id.clone(),
-        order_key: format!("q{:012}", tx.internal_ref().sequence),
-        message_ref: Some(message),
-        origin_device: tx.device.to_owned(),
-        held: false,
-        claim_id: None,
-        text_preview,
+    let send_meta = QueuedSendMeta {
+        citations: to_queued_citations(&request.citations),
+        fresh_context: request.fresh_context,
+        attachments: encode_queued_attachments(&attachments),
     };
-    let result = item.r#ref.clone();
-    tx.internal().queued_send_meta.insert(
-        id,
-        QueuedSendMeta {
-            citations: to_queued_citations(&request.citations),
-            fresh_context: request.fresh_context,
-            attachments: encode_queued_attachments(&attachments),
-            legacy_parked: false,
-        },
-    );
-    tx.put(item);
+    let result = put_item(tx, agent, message, &full_text, send_meta);
+    let agent_id = ref_id(&agent.r#ref);
     super::title::reserve_auto_title_in_tx(tx, &agent_id, result.as_ref(), &full_text);
     Ok(Accepted::completed(1, result))
 }
@@ -517,7 +522,6 @@ fn enqueue_steer(
         citations: to_queued_citations(&request.citations),
         fresh_context: request.fresh_context,
         attachments: encode_queued_attachments(&attachments),
-        legacy_parked: false,
     };
     let draft_preview = truncate_utf8(&full_text, MAX_QUEUE_PREVIEW).to_owned();
     let result = put_owner_item(
@@ -708,22 +712,17 @@ fn put_marker(
     Ok(())
 }
 
-pub(crate) fn promote_one_queued_item(
+fn promote_one_queued_item(
     tx: &mut Tx,
     agent: &v1::Agent,
     item: v1::QueueItem,
-    strict_body: bool,
 ) -> Result<bool, Rejection> {
     let item_id = ref_id(&item.r#ref);
-    let qmeta = tx
-        .internal_ref()
-        .queued_send_meta
-        .get(&item_id)
-        .cloned()
-        .unwrap_or_default();
-    let full_text = match read_queued_item_body(tx, agent, &item, strict_body) {
+    let qmeta = send_meta(tx, &item_id)?;
+    let full_text = match read_queued(tx, agent, &item_id) {
         Ok(text) => text,
-        Err(_) => {
+        Err(rejection) => {
+            tracing::warn!(%item_id, ?rejection, "queued Send held: its body cannot be read");
             hold_unreadable_queued_item(tx, agent, item);
             return Ok(false);
         }
@@ -735,6 +734,7 @@ pub(crate) fn promote_one_queued_item(
         delivery_mode: None,
         fresh_context: qmeta.fresh_context,
         expected_turn_id: None,
+        attachment_refs: Vec::new(),
     };
     let attachments = decode_queued_attachments(&qmeta.attachments);
     dispatch_send_body(
@@ -747,6 +747,44 @@ pub(crate) fn promote_one_queued_item(
         SendOrigin::Promoted(item_id),
     )?;
     Ok(true)
+}
+
+/// The thread's unclaimed, unheld queue items in order.
+fn waiting_items(tx: &Tx, thread_id: &str) -> Vec<v1::QueueItem> {
+    let mut items: Vec<v1::QueueItem> = tx
+        .rows::<v1::QueueItem>()
+        .values()
+        .filter(|item| item.thread_id == thread_id && item.claim_id.is_none() && !item.held)
+        .cloned()
+        .collect();
+    items.sort_by(|a, b| a.order_key.cmp(&b.order_key));
+    items
+}
+
+/// Dispatches the first item whose body reads; the ones before it are held.
+fn promote_first(
+    tx: &mut Tx,
+    agent: &v1::Agent,
+    items: Vec<v1::QueueItem>,
+) -> Result<bool, Rejection> {
+    for item in items {
+        if promote_one_queued_item(tx, agent, item)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Starts the oldest queued message of an agent the scheduler just gave a route; `false` when nothing could start.
+pub(crate) fn start_parked_task(tx: &mut Tx, agent_id: &str) -> Result<bool, Rejection> {
+    let Some(agent) = tx.get::<v1::Agent>(agent_id).cloned() else {
+        return Ok(false);
+    };
+    if unsettled_send_or_restart(tx, agent_id)? {
+        return Ok(false);
+    }
+    let items = waiting_items(tx, &agent.thread_id);
+    promote_first(tx, &agent, items)
 }
 
 pub(crate) fn promote_next_queued_send(
@@ -782,29 +820,15 @@ pub(crate) fn promote_next_queued_send(
         || terminal
         || paused
         || barrier
+        || scheduler::parked_on_owner_card(&meta)
         || unsettled_send_or_restart(tx, agent_id)?
     {
         return Ok(false);
     }
-    // Only auto-dispatch items enqueued via Send(Auto|Queue) so legacy QueueRequest tests stay unchanged.
-    let mut candidates: Vec<v1::QueueItem> = tx
-        .rows::<v1::QueueItem>()
-        .values()
-        .filter(|i| {
-            i.thread_id == agent.thread_id
-                && i.claim_id.is_none()
-                && !i.held
-                && tx
-                    .internal_ref()
-                    .queued_send_meta
-                    .contains_key(&ref_id(&i.r#ref))
-        })
-        .cloned()
-        .collect();
+    let candidates = waiting_items(tx, &agent.thread_id);
     if candidates.is_empty() {
         return Ok(false);
     }
-    candidates.sort_by(|a, b| a.order_key.cmp(&b.order_key));
     // Never an error: this runs inside a resume, a settle or an edit, which must stand.
     let route = tx
         .savepoint(|tx| ensure_send_route(tx, agent_id).map_err(DaemonError::from))
@@ -830,15 +854,5 @@ pub(crate) fn promote_next_queued_send(
             return Ok(false);
         }
     }
-    for item in candidates {
-        let strict = tx
-            .internal_ref()
-            .queued_send_meta
-            .get(&ref_id(&item.r#ref))
-            .is_none_or(|meta| !meta.legacy_parked);
-        if promote_one_queued_item(tx, &agent, item, strict)? {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+    promote_first(tx, &agent, candidates)
 }

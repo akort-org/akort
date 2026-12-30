@@ -133,10 +133,6 @@ pub fn send(request: &v1::SendRequest) -> Result<(), Status> {
     admitted(akort_proto::validate_send_request(request))
 }
 
-pub fn send_with_attachments(request: &v1::SendWithAttachmentsRequest) -> Result<(), Status> {
-    admitted(akort_proto::validate_send_with_attachments_request(request))
-}
-
 pub fn rename_mission(request: &v1::RenameMissionRequest) -> Result<(), Status> {
     admitted(akort_chat_ux::validate_rename_mission_request(request))
 }

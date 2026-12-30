@@ -1,17 +1,6 @@
 use akort_proto::v1;
 
-use super::credential_digest;
 use crate::staging;
-
-/// Pairing has always digested and stored the verifier, never the raw public key.
-pub(super) fn canonicalize_identity(identity: &mut Option<v1::DeviceIdentity>) {
-    if let Some(identity) = identity.as_mut().filter(|i| !i.public_key.is_empty()) {
-        identity.public_key = format!(
-            "sha256:{}",
-            credential_digest(&identity.device_id, &identity.public_key)
-        );
-    }
-}
 
 /// A command field rewritten only in the stored copy of its request bytes.
 pub(super) trait LedgerRedact {

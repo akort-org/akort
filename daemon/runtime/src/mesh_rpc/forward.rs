@@ -140,7 +140,7 @@ macro_rules! forwardable {
 
 forwardable! {
     MissionService: StageBatch => StageBatchRequest,
-    MissionService: CreateProject => CreateProjectRequest,
+    ProjectService: UpsertProject => UpsertProjectRequest,
     MissionService: PreviewImport => PreviewImportRequest,
     MissionService: StageImport => StageImportRequest,
     MissionService: CommitImport => CommitImportRequest,
@@ -152,7 +152,6 @@ forwardable! {
     MissionService: RegenerateMissionTitle => RegenerateMissionTitleRequest,
     MissionService: ClearContext => ClearContextRequest,
     MissionService: Send => SendRequest,
-    MissionService: Queue => QueueRequest,
     MissionService: EditQueue => EditQueueRequest,
     MissionService: Steer => SteerRequest,
     MissionService: AnswerRequest => AnswerRequestRequest,

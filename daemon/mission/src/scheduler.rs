@@ -1105,6 +1105,12 @@ fn parked_dispatch_pending(
     }
 }
 
+/// A parked spawn or reviewer reuse: nothing queued may run before the owner decides, though a reused reviewer is pinned.
+pub(crate) fn parked_on_owner_card(meta: &AgentMeta) -> bool {
+    let pending = meta.pending_route.as_ref();
+    pending.is_some_and(|pending| pending.command_id.is_empty())
+}
+
 /// `OwnerRequest.route_ref` kind binding a model-approval card to the parked switch it was raised for (id = `command_id`).
 const PARKED_SWITCH_REF_KIND: &str = "parked_switch";
 
@@ -1220,52 +1226,12 @@ pub(crate) fn on_route_landed(tx: &mut Tx, agent_id: &str) -> Result<(), crate::
         return Ok(());
     }
     set_agent_state(tx, agent_id, AgentState::Waiting)?;
-    flush_parked_task(tx, agent_id)?;
+    crate::mission::delivery::start_parked_task(tx, agent_id)?;
     if let Some(mission_id) = mission_of_agent(tx.state(), agent_id) {
         refresh_mission(tx, &mission_id);
     }
     tx.wake_outbox();
     Ok(())
-}
-
-/// Promotes one unheld parked queue item through the shared single-item promotion helper; `false` when nothing was parked.
-fn flush_parked_task(tx: &mut Tx, agent_id: &str) -> Result<bool, crate::error::Rejection> {
-    let Some(agent) = tx.get::<v1::Agent>(agent_id).cloned() else {
-        return Ok(false);
-    };
-    if crate::mission::unsettled_send_or_restart(tx, agent_id)? {
-        return Ok(false);
-    }
-    let mut items: Vec<v1::QueueItem> = tx
-        .rows::<v1::QueueItem>()
-        .values()
-        .filter(|item| item.thread_id == agent.thread_id && item.claim_id.is_none() && !item.held)
-        .cloned()
-        .collect();
-    if items.is_empty() {
-        return Ok(false);
-    }
-    items.sort_by(|a, b| a.order_key.cmp(&b.order_key));
-    for item in &items {
-        tx.internal()
-            .queued_send_meta
-            .entry(ref_id(&item.r#ref))
-            .or_insert_with(|| crate::state::QueuedSendMeta {
-                legacy_parked: true,
-                ..Default::default()
-            });
-    }
-    for item in items {
-        let strict = tx
-            .internal_ref()
-            .queued_send_meta
-            .get(&ref_id(&item.r#ref))
-            .is_none_or(|meta| !meta.legacy_parked);
-        if crate::mission::delivery::promote_one_queued_item(tx, &agent, item, strict)? {
-            return Ok(true);
-        }
-    }
-    Ok(false)
 }
 
 fn deny_fallback_state(tx: &mut Tx, agent_id: &str) -> Result<(), crate::error::Rejection> {
@@ -1360,7 +1326,7 @@ fn resume_parked_turn(
     agent_id: &str,
     was_settled: bool,
 ) -> Result<(), crate::error::Rejection> {
-    let flushed = flush_parked_task(tx, agent_id)?;
+    let flushed = crate::mission::delivery::start_parked_task(tx, agent_id)?;
     let started = flushed || !was_settled || crate::handoff::restart_open(tx, agent_id)?;
     let state = if started {
         AgentState::Running
@@ -2343,7 +2309,7 @@ enum SpawnTask {
     None,
     Staged {
         task: v1::Ref,
-        bound_key: Option<String>,
+        bound_key: String,
         /// Review binding text queued after the sealed body, which cannot carry the footer.
         binding_notice: Option<String>,
     },
@@ -2427,10 +2393,8 @@ fn deliver_task(
             bound_key,
             binding_notice,
         } => {
-            if let Some(bound_key) = bound_key {
-                rebind_task(tx, &task.id, &bound_key, child)?;
-            }
-            queue_message(tx, child, task)?;
+            rebind_task(tx, &task.id, &bound_key, child)?;
+            crate::mission::park_spawn_task(tx, child, task)?;
             match binding_notice {
                 Some(notice) => stage_and_queue_text(
                     tx,
@@ -2469,25 +2433,7 @@ fn stage_and_queue_text(
         },
     )?;
     let message = tx.make_ref(STAGED_BATCH_KIND, &batch_id, 1);
-    queue_message(tx, child, message)
-}
-
-fn queue_message(
-    tx: &mut Tx,
-    child: &v1::Target,
-    message: v1::Ref,
-) -> Result<(), crate::error::Rejection> {
-    crate::mission::queue(
-        tx,
-        &v1::QueueRequest {
-            meta: Some(v1::CommandMeta {
-                target: Some(child.clone()),
-                ..Default::default()
-            }),
-            message_ref: Some(message),
-        },
-    )?;
-    Ok(())
+    crate::mission::park_spawn_task(tx, child, message)
 }
 
 fn agent_target(env: &str, agent_id: &str, thread_id: &str) -> v1::Target {
@@ -2687,10 +2633,7 @@ fn validate_task_ref(
     tx: &Tx,
     task: &v1::Ref,
     spawn_target: &v1::Target,
-) -> Result<Option<String>, crate::error::Rejection> {
-    if task.kind != STAGED_BATCH_KIND {
-        return Ok(None);
-    }
+) -> Result<String, crate::error::Rejection> {
     read_sealed(tx, task, v1::StagePurpose::MessageBody, spawn_target)?;
     let bound_key = tx
         .internal_ref()
@@ -2701,7 +2644,7 @@ fn validate_task_ref(
     if !bound_key.is_empty() && bound_key != target_key(spawn_target) {
         return Err(issue(IssueCode::PermissionDenied));
     }
-    Ok(Some(bound_key))
+    Ok(bound_key)
 }
 
 /// CAS-rebinds the task batch from the spawn target to the child thread so later queue promotion can read it.

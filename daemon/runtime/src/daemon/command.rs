@@ -88,14 +88,6 @@ pub(super) fn send_auto_title_hook(
     mission::title::send_auto_title_settled(daemon)
 }
 
-pub(super) fn send_with_attachments_auto_title_hook(
-    _request: &v1::SendWithAttachmentsRequest,
-    daemon: &AkortDaemon,
-    _actor: &Actor,
-) -> Option<SettledHook> {
-    mission::title::send_auto_title_settled(daemon)
-}
-
 pub(super) fn receipt_accepted(receipt: &v1::Receipt) -> bool {
     matches!(
         receipt.phase.map(v1::ReceiptPhase::try_from),

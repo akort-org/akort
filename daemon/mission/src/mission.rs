@@ -34,10 +34,12 @@ use crate::scheduler;
 use crate::state::{ActiveAttempt, AgentMeta, DaemonState, MissionMeta, agent_state, ref_id};
 use crate::storage::{Accepted, Decision, Tx, blob_payload};
 
+mod attachments;
 mod auto_pin;
 pub mod citations;
 pub mod control;
 pub mod delivery;
+mod queueing;
 pub mod rotation;
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
@@ -47,6 +49,9 @@ pub mod watchers;
 pub mod waves;
 
 pub(crate) use auto_pin::pin_best_route;
+#[doc(hidden)]
+pub use delivery::send;
+pub(crate) use queueing::park_spawn_task;
 
 pub fn cancel_intent_key(attempt_intent_key: &str) -> String {
     format!("cancel:{attempt_intent_key}")
@@ -478,25 +483,6 @@ pub fn set_agent_state(
 }
 
 #[doc(hidden)]
-pub fn create_project(tx: &mut Tx, request: &v1::CreateProjectRequest) -> Decision {
-    let workspace = request.workspace_ref.clone().ok_or_else(invalid)?;
-    if workspace.id.is_empty() || workspace.kind == crate::docs::REPO_BINDING_KIND {
-        return Err(invalid());
-    }
-    let id = crate::projects::next_project_id(tx);
-    let project = v1::Project {
-        r#ref: Some(tx.make_ref("projects", &id, 1)),
-        name: workspace.id.clone(),
-        workspace_ref: Some(workspace),
-        created_at: Some(ts(tx.now)),
-        settings: None,
-    };
-    let result = project.r#ref.clone();
-    tx.put(project);
-    Ok(Accepted::completed(1, result))
-}
-
-#[doc(hidden)]
 pub fn create_mission_admitted(
     tx: &mut Tx,
     request: &v1::CreateMissionRequest,
@@ -510,6 +496,7 @@ pub fn create_mission(tx: &mut Tx, request: &v1::CreateMissionRequest) -> Decisi
     create_mission_with_workspaces(tx, request, None)
 }
 
+const INITIAL_OWNER_EPOCH: u64 = 1;
 const WORKFLOW_STAGES_PREFIX: &str = "workflow:";
 const MAX_WORKFLOW_STAGES: usize = 12;
 
@@ -667,7 +654,7 @@ fn create_mission_with_workspaces(
     tx.internal().missions.insert(
         mission_id.clone(),
         MissionMeta {
-            owner_epoch: 1,
+            owner_epoch: INITIAL_OWNER_EPOCH,
             owner_environment_id: env,
             checkpoint: None,
             runtime_mode: Some(runtime_mode as i32),
@@ -685,6 +672,7 @@ fn create_mission_with_workspaces(
         pause_phase: Some(v1::PausePhase::Live as i32),
         counts: Some(counts),
         request_count: 0,
+        owner_epoch: INITIAL_OWNER_EPOCH,
         title_locked_by_user: initial_title.title_locked_by_user,
         last_title_regeneration_at_ms: initial_title.last_title_regeneration_at_ms,
         target_folders,
@@ -786,21 +774,6 @@ pub(super) fn thread_agent(
     Ok((agent, stored_target))
 }
 
-/// A staged message reference must be a sealed `MessageBody` batch this principal staged for `consumer`.
-pub(super) fn verify_and_preview_message(
-    tx: &Tx,
-    message: &v1::Ref,
-    consumer: &v1::Target,
-) -> Result<String, crate::error::Rejection> {
-    if message.kind == crate::staging::STAGED_BATCH_KIND {
-        let bytes =
-            crate::staging::read_sealed(tx, message, v1::StagePurpose::MessageBody, consumer)?;
-        let text = String::from_utf8_lossy(&bytes);
-        return Ok(truncate_utf8(&text, MAX_QUEUE_PREVIEW).to_owned());
-    }
-    Ok(truncate_utf8(&message.id, MAX_QUEUE_PREVIEW).to_owned())
-}
-
 pub(super) const MAX_INLINE_EXCERPT: usize = 64 * 1024;
 pub(super) const MAX_QUEUE_PREVIEW: usize = 4096;
 
@@ -879,20 +852,6 @@ pub fn format_send_payload_with_attachments(
     }
 }
 
-#[doc(hidden)]
-pub fn send(tx: &mut Tx, request: &v1::SendRequest) -> Decision {
-    send_with_attachments(tx, request, Vec::new())
-}
-
-#[doc(hidden)]
-pub fn send_with_attachments(
-    tx: &mut Tx,
-    request: &v1::SendRequest,
-    attachments: Vec<v1::Attachment>,
-) -> Decision {
-    delivery::send_with_attachments(tx, request, attachments)
-}
-
 /// A Send whose turn the runtime has not yet acknowledged; a second Send would start a competing turn.
 pub(super) fn unsettled_send(tx: &Tx, agent_id: &str) -> Result<bool, crate::error::Rejection> {
     if tx.has_staged_outbox_for(("agents", agent_id), &[OUTBOX_KIND_SEND]) {
@@ -941,28 +900,6 @@ pub(crate) fn unsettled_send_or_restart(
 }
 
 #[doc(hidden)]
-pub fn queue(tx: &mut Tx, request: &v1::QueueRequest) -> Decision {
-    let message = request.message_ref.clone().ok_or_else(invalid)?;
-    let (agent, stored_target) = thread_agent(tx, target(&request.meta)?)?;
-    let text_preview = verify_and_preview_message(tx, &message, &stored_target)?;
-    let id = tx.next_id("queue");
-    let order_key = format!("q{:012}", tx.internal_ref().sequence);
-    let item = v1::QueueItem {
-        r#ref: Some(tx.make_ref("queue", &id, 1)),
-        thread_id: agent.thread_id.clone(),
-        order_key,
-        message_ref: Some(message),
-        origin_device: tx.device.to_owned(),
-        held: false,
-        claim_id: None,
-        text_preview,
-    };
-    let result = item.r#ref.clone();
-    tx.put(item);
-    Ok(Accepted::completed(1, result))
-}
-
-#[doc(hidden)]
 pub fn edit_queue(tx: &mut Tx, request: &v1::EditQueueRequest) -> Decision {
     use v1::edit_queue_request::Edit;
     let mut item = tx
@@ -996,41 +933,14 @@ pub fn edit_queue(tx: &mut Tx, request: &v1::EditQueueRequest) -> Decision {
     }
     match request.edit.as_ref().ok_or_else(invalid)? {
         Edit::ReplaceMessageRef(message) => {
-            if tx
-                .internal_ref()
-                .queued_send_meta
-                .contains_key(&request.item_id)
-            {
-                let mut thread_target = stored_target.clone();
-                if let Some((aid, _)) = tx
-                    .rows::<v1::Agent>()
-                    .iter()
-                    .find(|(_, a)| a.thread_id == item.thread_id)
-                {
-                    thread_target.entity_id = Some(aid.clone());
-                }
-                let bytes = match crate::staging::read_sealed(
-                    tx,
-                    message,
-                    v1::StagePurpose::MessageBody,
-                    &stored_target,
-                ) {
-                    Ok(bytes) => bytes,
-                    Err(rej) if rej.code() == Some(IssueCode::PermissionDenied) => {
-                        crate::staging::read_sealed(
-                            tx,
-                            message,
-                            v1::StagePurpose::MessageBody,
-                            &thread_target,
-                        )?
-                    }
-                    Err(rej) => return Err(rej),
-                };
-                let text = String::from_utf8(bytes).map_err(|_| invalid())?;
-                item.text_preview = truncate_utf8(&text, MAX_QUEUE_PREVIEW).to_owned();
-            } else {
-                item.text_preview = verify_and_preview_message(tx, message, &stored_target)?;
-            }
+            queueing::send_meta(tx, &request.item_id)?;
+            let agent = tx
+                .rows::<v1::Agent>()
+                .values()
+                .find(|agent| agent.thread_id == item.thread_id)
+                .ok_or_else(not_found)?;
+            let text = queueing::read_replacement(tx, agent, &request.item_id, message)?;
+            item.text_preview = truncate_utf8(&text, MAX_QUEUE_PREVIEW).to_owned();
             item.message_ref = Some(message.clone());
         }
         Edit::SetHeld(held) => item.held = *held,
@@ -1131,12 +1041,7 @@ pub fn steer(tx: &mut Tx, request: &v1::SteerRequest) -> Decision {
             if item.claim_id.is_some() {
                 return Err(issue(IssueCode::StaleTurn));
             }
-            let strict = tx
-                .internal_ref()
-                .queued_send_meta
-                .get(&item_id)
-                .is_some_and(|meta| !meta.legacy_parked);
-            let text = citations::read_queued_item_body(tx, &agent, &item, strict)?;
+            let text = queueing::read_queued(tx, &agent, &item_id)?;
             (text, item.message_ref, Some(item_id))
         }
         (Some(msg_ref), None) => {
@@ -1152,7 +1057,8 @@ pub fn steer(tx: &mut Tx, request: &v1::SteerRequest) -> Decision {
     };
     let queued_meta = promoted_item_id
         .as_deref()
-        .and_then(|item_id| tx.internal_ref().queued_send_meta.get(item_id).cloned());
+        .map(|item_id| queueing::send_meta(tx, item_id))
+        .transpose()?;
     if queued_meta.as_ref().is_some_and(|meta| meta.fresh_context)
         && method == v1::SteerMethod::SendNow
     {
@@ -1199,7 +1105,6 @@ pub fn steer(tx: &mut Tx, request: &v1::SteerRequest) -> Decision {
         citations: citations::to_queued_citations(&citations),
         fresh_context,
         attachments: citations::encode_queued_attachments(&attachments),
-        legacy_parked: false,
     });
     let draft_preview = draft
         .is_some()
