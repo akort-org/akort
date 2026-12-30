@@ -28,7 +28,7 @@ use super::{
 };
 
 /// What a manifest's source is previewed again as; a plain folder goes through the repository preview.
-fn preview_kind(ref_kind: &str) -> Option<ImportSourceKind> {
+pub(super) fn preview_kind(ref_kind: &str) -> Option<ImportSourceKind> {
     match ref_kind {
         "dir" => Some(ImportSourceKind::Repo),
         _ => ImportSourceKind::from_ref_kind(ref_kind),

@@ -14,6 +14,7 @@ use akort_ui_session::session::{DesktopSession, OnboardingBatchPhase};
 
 use super::detect::{DetectedLocalRepo, looks_like_folder_path};
 use super::discovery::{DiscoveryProgress, discovery_progress, discovery_settled};
+use super::history_detail::preview_kind;
 use super::items::{
     ImportItemGroup, classify_import_item_group, item_id, parse_skipped_cap_summary,
 };
@@ -104,12 +105,9 @@ pub(super) fn manifest_covers_local_source(
     }
 }
 
-fn manifest_source_kind(manifest: &v1::ImportManifest) -> ImportSourceKind {
-    manifest
-        .source_ref
-        .as_ref()
-        .and_then(|r| ImportSourceKind::from_ref_kind(&r.kind))
-        .unwrap_or(ImportSourceKind::Repo)
+/// `None` for an unknown source, which the import history reports and refuses to preview again.
+fn manifest_source_kind(manifest: &v1::ImportManifest) -> Option<ImportSourceKind> {
+    preview_kind(&manifest.source_ref.as_ref()?.kind)
 }
 
 fn is_skipped_item(item: &v1::ImportItem) -> bool {
@@ -132,7 +130,9 @@ fn is_refused_folder_row(source_kind: ImportSourceKind, item: &v1::ImportItem) -
 /// Whether a saved Repo or Dir import has a row that discovery refuses to list.
 pub(super) fn has_refused_folder_import(session: &DesktopSession) -> bool {
     session.import_manifests().into_iter().any(|manifest| {
-        let source_kind = manifest_source_kind(manifest);
+        let Some(source_kind) = manifest_source_kind(manifest) else {
+            return false;
+        };
         source_kind == ImportSourceKind::Repo
             && is_active_import_status(manifest.status)
             && manifest.r#ref.as_ref().is_some_and(|r| {
@@ -237,7 +237,9 @@ pub(super) fn discover_workspaces_from_parts_with_aliases<'a>(
         let Some(manifest_id) = manifest.r#ref.as_ref().map(|r| r.id.as_str()) else {
             continue;
         };
-        let source_kind = manifest_source_kind(manifest);
+        let Some(source_kind) = manifest_source_kind(manifest) else {
+            continue;
+        };
         let ws_source = source_kind_to_workspace_source(source_kind);
         let items = items_for(manifest_id);
 

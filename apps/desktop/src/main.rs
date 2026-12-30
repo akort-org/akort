@@ -524,7 +524,7 @@ mod tests {
         let mut batch = LocalBatch::new(scope.clone());
         batch.put_intents.push(PendingIntent {
             client_request_id: "shadow-req".to_owned(),
-            method: "queue".to_owned(),
+            method: "send".to_owned(),
             payload: vec![1, 2],
         });
         rt.block_on(shadow_storage.commit(batch.clone())).unwrap();

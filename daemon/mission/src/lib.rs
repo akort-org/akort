@@ -33,14 +33,13 @@ use akort_daemon_kernel::{
     Io, clock, error, ledger, outbox, pipelining, session, staging, state, storage, transcript,
 };
 use akort_daemon_routing::{capacity, routing};
-use akort_daemon_workspace::{design, docs, projects};
+use akort_daemon_workspace::{design, projects};
 
 use state::DaemonState;
 
 // Paths that moved files still name; the modules of these names live in higher crates.
 mod daemon {
     pub(crate) use akort_daemon_containment::daemon::instance::DaemonInstance;
-    pub(crate) use akort_daemon_kernel::identity::credential_digest;
 }
 mod mcp {
     pub(crate) use akort_daemon_authz::mcp::catalog;
@@ -74,7 +73,7 @@ mod mcp {
     }
 }
 mod mesh {
-    pub(crate) use akort_daemon_kernel::mesh::{interlock, pairable};
+    pub(crate) use akort_daemon_kernel::mesh::interlock;
 }
 mod plan_engine {
     pub(crate) use crate::effects::settle_effect;
