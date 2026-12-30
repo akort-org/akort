@@ -11,13 +11,15 @@ use crate::daemon::AkortDaemon;
 use crate::error::DaemonError;
 use crate::routing::accounts::{
     AccountError, AccountPool, AccountSource, Binding, account_admission_locks, admit_enabling,
-    as_new, get,
+    as_new, get, identity::UnreadLogin, login_pending,
 };
+use crate::routing::cliproxy::cache_dir_key;
 use crate::scheduler::{ReconnectEvidence, SignIn};
 use crate::state::account_status;
 use crate::v1::{self, AccountLifecycleStatus as Status};
 
-/// The evidence, and the locks that keep every other change of the account's login out until the command is decided.
+/// The evidence, and the locks that keep every other change of the account's login out until the command is decided: a sign-in
+/// into its home takes the account's lock before it may start, and settles under the provider's.
 pub(crate) struct AdmittedReconnect {
     /// `None` when the account has no source that is on, so nothing was looked at.
     pub(crate) evidence: Option<ReconnectEvidence>,
@@ -59,7 +61,8 @@ pub(crate) async fn admit(daemon: &AkortDaemon, account_id: &str) -> AdmittedRec
 
 type Collected = (Option<ReconnectEvidence>, Option<OwnedMutexGuard<()>>);
 
-/// The caller holds the account's admission lock. An error is a failed read and says nothing about the login.
+/// The caller holds the account's admission lock, so no sign-in starts from here on; one that started before is seen, because
+/// the writer thread claims it right after its commit. An error is a failed read and says nothing about the login.
 async fn collect(
     daemon: &AkortDaemon,
     pool: AccountPool,
@@ -67,20 +70,25 @@ async fn collect(
 ) -> Result<Collected, AccountError> {
     let pool = Arc::new(pool);
     let (checker, id) = (Arc::clone(&pool), account_id.to_owned());
+    let state_dir = cache_dir_key(daemon.state_dir());
     let stored = writer_read(daemon, move |sql| {
         let Some(row) = get(sql, &id)?.filter(|row| row.enabled) else {
             return Ok(None);
         };
+        let signing_in = login_pending(&state_dir, &id);
         let home = match row.binding {
             Binding::Local { .. } => Some(checker.verify_local_home(sql, &id)),
             _ => None,
         };
-        Ok(Some((row, home)))
+        Ok(Some((row, home, signing_in)))
     })
     .await?;
-    let Some((row, home)) = stored else {
+    let Some((row, home, signing_in)) = stored else {
         return Ok((None, None));
     };
+    if signing_in {
+        return Ok((Some(ReconnectEvidence::SigningIn), None));
+    }
     let (sign_in, provider) = match &row.binding {
         Binding::Local { .. } => match home {
             Some(Ok(home)) => local_sign_in(daemon, pool.owner_uid(), &row, home).await?,
@@ -148,7 +156,7 @@ async fn local_sign_in(
     if let Err(reason) = checked {
         return Ok((missing(row, reason), None));
     }
-    match admit_enabling(daemon, owner_uid, &as_new(row)).await {
+    match admit_enabling(daemon, owner_uid, &as_new(row), UnreadLogin::Refused).await {
         Ok(provider) => Ok((SignIn::Found, Some(provider))),
         Err(AccountError::AliasConflict {
             active_account_id, ..

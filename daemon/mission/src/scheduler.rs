@@ -761,11 +761,7 @@ fn resolve_route_account(
                 .iter()
                 .any(|admitted| admitted == key);
             let why = if let Some(kind) = crate::routing::accounts::unsupported_binding(&source) {
-                let label = account_label(tx, key);
-                let harness = harness_label(tx, &target_route.harness_key);
-                format!(
-                    "account {label} is reached through {kind}, which {harness} agents cannot use yet. Choose another account for this agent."
-                )
+                unsupported_binding_reason(tx, key, kind)
             } else if !admitted {
                 let reason = governance::RejectReason::AccountIneligible;
                 account_wait_reason(tx, key, model, &reason)
@@ -1664,6 +1660,18 @@ fn account_label(tx: &Tx, account_key: &str) -> String {
         .unwrap_or_else(|| account_key.to_owned())
 }
 
+/// Why no agent of the account's harness can run on it, whatever else changes.
+fn unsupported_binding_reason(tx: &Tx, account_key: &str, kind: &str) -> String {
+    let label = account_label(tx, account_key);
+    let harness_key = tx
+        .get::<v1::Account>(account_key)
+        .map_or("", |account| account.harness_key.as_str());
+    let harness = harness_label(tx, harness_key);
+    format!(
+        "account {label} is reached through {kind}, which {harness} agents cannot use yet. Choose another account for this agent."
+    )
+}
+
 /// Why an approved route waits for its account, and the owner action that retries it at once.
 fn account_wait_reason(
     tx: &Tx,
@@ -1678,6 +1686,9 @@ fn account_wait_reason(
         R::AccountIneligible => "is disabled, busy or rate limited",
         R::EndpointChanged => "has no usable endpoint",
         R::AccountNotRegistered | R::FallbackOnly => "is not available",
+        R::UnsupportedBinding { kind, .. } => {
+            return unsupported_binding_reason(tx, account_key, kind);
+        }
     };
     format!(
         "account {label} {state}. When it is available again, choose {model} on {label} for this agent to start it."

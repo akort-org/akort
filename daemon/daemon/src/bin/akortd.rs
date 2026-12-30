@@ -1040,8 +1040,9 @@ fn route_endpoint_entry(raw: &str) -> Result<(String, AccountEndpoint), String> 
     let (account, rest) = raw
         .split_once('=')
         .ok_or_else(|| bad("expected <account_key>=<https-url>[;secret=env:NAME|file:/abs]"))?;
-    let account = akort_daemon_harness::routing::endpoints::flag_account_id(account)
-        .map_err(|why| bad(&format!("the account key is not usable: {why}")))?;
+    // The check every added account passes, so a flag can name any of them.
+    akort_daemon_routing::routing::accounts::single_component("account_id", account)
+        .map_err(|_| bad("the account key must be an account id, without / or \\"))?;
     let (url, secret) = match rest.split_once(';') {
         Some((url, secret)) => (url, Some(secret)),
         None => (rest, None),
@@ -1058,7 +1059,7 @@ fn route_endpoint_entry(raw: &str) -> Result<(String, AccountEndpoint), String> 
         })
         .transpose()?;
     Ok((
-        account,
+        account.to_owned(),
         AccountEndpoint {
             url: url.to_owned(),
             secret,
@@ -1072,7 +1073,10 @@ fn add_route_endpoint(
 ) -> Result<(), String> {
     let (account, endpoint) = route_endpoint_entry(raw)?;
     match routes.insert(account.clone(), endpoint) {
-        Some(_) => Err(format!("--route-endpoint: {account:?} is given twice")),
+        Some(_) => {
+            let shown = akort_daemon_routing::routing::accounts::endpoint::shown_flag_id(&account);
+            Err(format!("--route-endpoint: {shown} is given twice"))
+        }
         None => Ok(()),
     }
 }
@@ -3889,11 +3893,13 @@ mod tests {
 
     #[test]
     fn a_route_flag_never_echoes_a_pasted_url_in_either_form() {
-        let pasted = [
-            "https://owner:hunter2@gpu.example/v1?x=https://other.example/v1",
+        // These pass for account ids, so only a second one is refused.
+        let accepted = [
             "owner:hunter2@gpu.example?x=https://other.example/v1",
             "hunter2@gpu.example?x=https://other.example/v1",
-            "gpu.example=https://other.example/v1",
+        ];
+        let pasted = [
+            "https://owner:hunter2@gpu.example/v1?x=https://other.example/v1",
             "acct=https://owner:hunter2@gpu.example/v1",
             "acct=https://gpu.example/v1;secret=hunter2",
             "=https://owner:hunter2@gpu.example/v1",
@@ -3913,6 +3919,27 @@ mod tests {
             refused(&[&format!("--route-endpoints={raw}")]);
             refused(&[&format!("--route-endpoint:{raw}")]);
         }
+        for raw in accepted {
+            let joined = format!("--route-endpoint={raw}");
+            for flag in [&["--route-endpoint", raw][..], &[joined.as_str()][..]] {
+                let once = [&["--state-dir", S_DIR][..], flag].concat();
+                assert!(parse(args(&once), no_env).is_ok());
+                refused(&[flag, flag].concat());
+            }
+        }
+    }
+
+    #[test]
+    fn a_route_flag_takes_every_id_an_added_account_can_have() {
+        for id in ["GPU-West", "gpu.example", "GPU West"] {
+            let flag = format!("--route-endpoint={id}=https://x");
+            let parsed = parse(args(&["--state-dir", S_DIR, &flag]), no_env).unwrap();
+            assert!(parsed.route_endpoints.contains_key(id), "{id}");
+        }
+        let twice = ["--state-dir", S_DIR, "--route-endpoint=GPU-West=https://x"];
+        let twice = [&twice[..], &twice[2..]].concat();
+        let error = parse(args(&twice), no_env).err().expect("refused");
+        assert!(error.contains("GPU-West is given twice"), "{error}");
     }
 
     #[test]

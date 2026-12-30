@@ -15,8 +15,8 @@ use crate::error::DaemonError;
 use crate::mission::blockers::AccountReach;
 use crate::routing::accounts::endpoint::ensure_flag_fits;
 use crate::routing::accounts::identity::{
-    AdmittedImport, LoginIdentity, active_accounts, already_active, find_same_login, identify,
-    lock_provider,
+    AdmittedImport, LoginIdentity, UnreadLogin, active_accounts, already_active, find_same_login,
+    identify, lock_provider,
 };
 use crate::routing::accounts::login_process::{
     LoginEnv, LoginTalk, login_command, login_env, make_login_dirs, offers_login_with,
@@ -132,7 +132,10 @@ async fn admit_add(
         false => ProxyReads::none(),
     };
     let provider = match source.enabled && import.is_none() {
-        true => Some(admit_enabling(daemon, pool.owner_uid(), &account).await?),
+        true => {
+            let unread = UnreadLogin::ByStoredKey;
+            Some(admit_enabling(daemon, pool.owner_uid(), &account, unread).await?)
+        }
         false => None,
     };
     Ok(Admitted::Add {
@@ -274,7 +277,10 @@ async fn admit_update(
         false => ProxyReads::none(),
     };
     let enabling = match enables {
-        true => Some(admit_enabling(daemon, pool.owner_uid(), &as_new(&current)).await?),
+        true => {
+            let unread = UnreadLogin::ByStoredKey;
+            Some(admit_enabling(daemon, pool.owner_uid(), &as_new(&current), unread).await?)
+        }
         false => None,
     };
     Ok(Admitted::Update {
@@ -877,9 +883,17 @@ pub(crate) async fn admit_import(
         let of = provider.clone();
         let accounts = writer_read(daemon, move |sql| active_accounts(sql, &of)).await?;
         let same = tokio::task::spawn_blocking(move || {
-            find_same_login(&*providers, &provider, &identity, accounts, owner_uid)
+            let unread = UnreadLogin::ByStoredKey;
+            find_same_login(
+                &*providers,
+                &provider,
+                &identity,
+                accounts,
+                owner_uid,
+                unread,
+            )
         });
-        if let Some(active) = same.await.map_err(failed)? {
+        if let Some(active) = same.await.map_err(failed)?? {
             return Err(already_active(account, active));
         }
     }

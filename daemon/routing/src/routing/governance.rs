@@ -10,6 +10,7 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
+use super::accounts::{self, AccountError};
 use crate::authz::CanonicalRole;
 use crate::error::{GuardrailEvent, GuardrailKind, Rejection};
 use crate::scheduler::InFlight;
@@ -54,7 +55,7 @@ pub enum GovernanceError {
     InvalidTuple(&'static str),
     #[error("the approval is stale, already used, or does not match this dispatch")]
     Stale,
-    #[error("dispatch refused: {0:?}")]
+    #[error("dispatch refused: {0}")]
     Rejected(RejectReason),
     /// A strict role or policy-gated model ran something other than its authorized model; the turn must stop.
     #[error("executed model {} differs from authorized {}", .0.executed_model, .0.authorized_model)]
@@ -451,6 +452,23 @@ pub enum RejectReason {
     EndpointChanged,
     /// The account has no `account_sources` row, so nothing says what it reaches.
     AccountNotRegistered,
+    /// No CLI agent of `harness` can run on the account's binding, not even one that was started on it before.
+    UnsupportedBinding {
+        kind: &'static str,
+        harness: &'static str,
+    },
+}
+
+impl std::fmt::Display for RejectReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnsupportedBinding { kind, harness } => write!(
+                f,
+                "the account is reached through {kind}, which {harness} agents cannot use yet. Choose another account for this agent."
+            ),
+            other => write!(f, "{other:?}"),
+        }
+    }
 }
 
 /// The approval a gated dispatch was admitted under; [`recheck_before_dispatch`] requires it echoed back unchanged.
@@ -684,27 +702,47 @@ pub fn account_generation(
         .and_then(|generation| u64::try_from(generation).ok()))
 }
 
-/// Live eligibility, also refused when the account's `account_sources` row is disabled; `None` without a row.
+fn account_error(error: AccountError) -> GovernanceError {
+    match error {
+        AccountError::Sql(error) => GovernanceError::Db(error),
+        other => {
+            tracing::error!(%other, "account source read failed");
+            GovernanceError::Db(rusqlite::Error::InvalidQuery)
+        }
+    }
+}
+
+/// Live eligibility, also refused when the account's `account_sources` row is disabled; `Err` without a usable row.
 fn live_account(
     sql: &Connection,
     live: &dyn LiveDispatchState,
     account_id: &str,
-) -> Result<Option<LiveAccount>, GovernanceError> {
-    let enabled = sql
-        .prepare_cached("SELECT enabled FROM account_sources WHERE account_id = ?1")?
-        .query_row(params![account_id], |row| row.get::<_, bool>(0))
-        .optional()?;
-    let Some(enabled) = enabled else {
+) -> Result<Result<LiveAccount, RejectReason>, GovernanceError> {
+    let Some(source) = accounts::get(sql, account_id).map_err(account_error)? else {
         tracing::error!(
             code = "account_without_source",
             %account_id,
             "dispatch refused: the account has no source row"
         );
-        return Ok(None);
+        return Ok(Err(RejectReason::AccountNotRegistered));
     };
+    if let Some(kind) = accounts::unsupported_binding(&source) {
+        let provider = akort_proto::ACCOUNT_PROVIDERS
+            .into_iter()
+            .find(|provider| *provider == source.provider);
+        let harness = provider.map_or("CLI", accounts::harness_for_provider);
+        tracing::warn!(
+            code = "account_binding_unsupported",
+            %account_id,
+            kind,
+            harness,
+            "dispatch refused: no agent of this harness can run on the account's binding"
+        );
+        return Ok(Err(RejectReason::UnsupportedBinding { kind, harness }));
+    }
     let mut account = live.account(account_id);
-    account.eligible &= enabled;
-    Ok(Some(account))
+    account.eligible &= source.enabled;
+    Ok(Ok(account))
 }
 
 impl ApprovalScope {
@@ -827,8 +865,9 @@ fn assess(
     let requester_mission_id = exact_id("requester.mission_id", input.requester.mission_id)?;
     let requester_agent_id = exact_id("requester.agent_id", input.requester.agent_id)?;
     let account_id = exact_id("account_id", input.dispatch_account_key)?;
-    let Some(account) = live_account(sql, live, account_id)? else {
-        return Ok(Assessment::Reject(RejectReason::AccountNotRegistered));
+    let account = match live_account(sql, live, account_id)? {
+        Ok(account) => account,
+        Err(reason) => return Ok(Assessment::Reject(reason)),
     };
     ApprovalTuple::for_input(input, 1, 1)?;
     let policy = load_policy(sql, role, model)?;
@@ -1227,11 +1266,7 @@ pub fn recheck_before_dispatch(
     let requester_mission_id = exact_id("requester.mission_id", input.requester.mission_id)?;
     let requester_agent_id = exact_id("requester.agent_id", input.requester.agent_id)?;
     let account_id = exact_id("account_id", input.dispatch_account_key)?;
-    let Some(account) = live_account(sql, live, account_id)? else {
-        return Err(GovernanceError::Rejected(
-            RejectReason::AccountNotRegistered,
-        ));
-    };
+    let account = live_account(sql, live, account_id)?.map_err(GovernanceError::Rejected)?;
     ApprovalTuple::for_input(input, 1, 1)?;
     let policy = load_policy(sql, role, model)?;
     match approval_requirement(input, &policy, account) {
@@ -1487,7 +1522,9 @@ pub fn write_rejection(error: GovernanceError) -> Rejection {
         GovernanceError::InvalidTuple(_) => crate::error::invalid(),
         GovernanceError::Stale => crate::error::issue(v1::IssueCode::RevisionConflict),
         GovernanceError::Rejected(reason) => crate::error::issue(match reason {
-            RejectReason::HardCap | RejectReason::AccountIneligible => v1::IssueCode::GateBlocked,
+            RejectReason::HardCap
+            | RejectReason::AccountIneligible
+            | RejectReason::UnsupportedBinding { .. } => v1::IssueCode::GateBlocked,
             RejectReason::FallbackOnly => v1::IssueCode::PermissionDenied,
             RejectReason::EndpointChanged => v1::IssueCode::RevisionConflict,
             RejectReason::AccountNotRegistered => v1::IssueCode::NotFound,
@@ -1560,6 +1597,8 @@ pub fn get_model_approval_policy(
 
 #[cfg(test)]
 mod no_source_tests;
+#[cfg(test)]
+mod unsupported_binding_tests;
 #[cfg(test)]
 mod tests {
     use super::*;

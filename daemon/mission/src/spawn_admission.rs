@@ -70,7 +70,9 @@ pub(crate) fn bypass_rejection(bypass: SpawnBypass) -> Rejection {
 
 pub(crate) fn reject_reason_rejection(reason: RejectReason) -> Rejection {
     match reason {
-        RejectReason::HardCap | RejectReason::AccountIneligible => issue(IssueCode::GateBlocked),
+        RejectReason::HardCap
+        | RejectReason::AccountIneligible
+        | RejectReason::UnsupportedBinding { .. } => issue(IssueCode::GateBlocked),
         RejectReason::FallbackOnly => issue(IssueCode::PermissionDenied),
         RejectReason::EndpointChanged => issue(IssueCode::RevisionConflict),
         RejectReason::AccountNotRegistered => issue(IssueCode::NotFound),

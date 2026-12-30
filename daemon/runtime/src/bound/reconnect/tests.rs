@@ -7,7 +7,10 @@ use super::*;
 use crate::daemon::test_support::account_port::FakeAccountPort;
 use crate::daemon::{Actor, Command, DaemonConfig};
 use crate::error::Rejection;
-use crate::routing::accounts::{SourceBinding, register_source, sync_routable_account_in_tx};
+use crate::routing::accounts::{
+    LocalLoginOutcome, LocalLoginStatus, SourceBinding, claim_login, end_login, register_source,
+    sync_routable_account_in_tx,
+};
 use crate::routing::cliproxy::{AuthFile, CliProxyError, ProxyReader, parse_auth_files};
 use crate::storage::{Accepted, Tx};
 use crate::test_support::TempDir;
@@ -38,9 +41,12 @@ struct Rig {
 
 impl Rig {
     fn new() -> Self {
+        Self::on(FakeAccountPort::new(Err("no CLI here".into())))
+    }
+
+    fn on(port: FakeAccountPort) -> Self {
         let dir = TempDir::new("reconnect-evidence");
         let state = std::fs::canonicalize(&dir.0).unwrap().join("state");
-        let port = FakeAccountPort::new(Err("no CLI here".into()));
         let config = DaemonConfig::new(&state)
             .with_environment("env-local", "Local")
             .with_account_providers(Arc::new(port));
@@ -140,6 +146,26 @@ impl Rig {
         assert_eq!(meta.outage_since_ms, None);
     }
 
+    async fn assert_blocked_by(&self, holder: &str) {
+        let before = self.row();
+        let issue = self.reconnect().await.issue.expect("refused");
+        assert_eq!(issue.code(), IssueCode::GateBlocked);
+        assert_eq!(issue.blockers.expect("the blocker").id, holder);
+        assert_eq!(self.row(), before, "a refusal changes nothing");
+    }
+
+    /// A sign-in into the account's home, as the writer claims it.
+    fn sign_in_starts(&self) {
+        let status = LocalLoginStatus {
+            session_id: "s1".into(),
+            source_id: ID.into(),
+            provider: "claude".into(),
+            isolated_home: PathBuf::new(),
+            outcome: LocalLoginOutcome::Running,
+        };
+        assert!(claim_login(self.state.clone(), status));
+    }
+
     /// The evidence with `files` at the proxy; `None` fails the read.
     async fn proxied(
         &self,
@@ -207,14 +233,109 @@ async fn a_login_that_another_account_holds_does_not_reconnect_this_one() {
     rig.add("claude", "other", SourceBinding::OwnHome).await;
     rig.sign_in(ID, "key=me");
     rig.sign_in("other", "key=me");
-    let before = rig.row();
+    rig.assert_blocked_by("other").await;
     let issue = rig.reconnect().await.issue.expect("refused");
-    assert_eq!(issue.code(), IssueCode::GateBlocked);
     assert_eq!(issue.provider.expect("a reason").reason_code, AGAIN);
-    assert_eq!(issue.blockers.expect("the holder").id, "other");
-    assert_eq!(rig.row(), before);
     rig.sign_in("other", "key=someone-else");
     rig.assert_reconnects().await;
+}
+
+#[tokio::test]
+async fn an_unreadable_home_of_another_account_is_an_error_not_a_pass() {
+    let rig = Rig::new();
+    rig.add("claude", ID, SourceBinding::OwnHome).await;
+    rig.add("claude", "other", SourceBinding::OwnHome).await;
+    rig.sign_in(ID, "key=me");
+    let other = rig.login("other");
+    std::fs::create_dir_all(other.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(rig.login(ID), &other).unwrap();
+    rig.assert_refused(IssueCode::Unsupported, None).await;
+    // Its files name two people, so either could be this one.
+    std::fs::remove_file(&other).unwrap();
+    rig.sign_in("other", "key=one key=two");
+    rig.assert_refused(IssueCode::Unsupported, None).await;
+    std::fs::remove_dir_all(rig.state.join("accounts/claude/other")).unwrap();
+    rig.assert_reconnects().await;
+}
+
+#[tokio::test]
+async fn a_running_sign_in_blocks_the_reconnect_until_it_ends() {
+    let rig = Rig::new();
+    rig.add("claude", ID, SourceBinding::OwnHome).await;
+    rig.sign_in(ID, "key=me");
+    rig.sign_in_starts();
+    rig.assert_blocked_by(ID).await;
+    end_login(&rig.state, "s1", LocalLoginOutcome::Succeeded);
+    rig.assert_reconnects().await;
+}
+
+#[tokio::test]
+async fn a_sign_in_seen_only_by_the_transaction_blocks_the_reconnect() {
+    let rig = Rig::new();
+    rig.add("claude", ID, SourceBinding::OwnHome).await;
+    rig.sign_in(ID, "key=me");
+    let (request, owner) = (rig.request(), Actor::owner());
+    let admission = request.admit(&rig.daemon, &owner);
+    let admission = admission.expect("a reconnect is admitted").await;
+    // No launch can get here while the admission lives; the transaction does not rely on that.
+    rig.sign_in_starts();
+    let before = rig.row();
+    let refused = decide(&rig, request, Some(admission)).await.unwrap_err();
+    assert_eq!(refused.code(), Some(IssueCode::GateBlocked));
+    assert_eq!(refused.issue().blockers.as_ref().unwrap().id, ID);
+    assert_eq!(rig.row(), before);
+}
+
+/// The whole sign-in, up to a login of another account in the home, waits until the reconnect is decided.
+#[tokio::test]
+async fn a_launch_during_the_reconnect_starts_only_after_its_decision() {
+    let limit = std::time::Duration::from_secs(10);
+    let script = "umask 077; mkdir -p \"$HOME/kept\"; echo key=them > \"$HOME/kept/first\"";
+    let rig = Rig::on(FakeAccountPort::signing_in(script));
+    rig.add("claude", ID, SourceBinding::OwnHome).await;
+    rig.add("claude", "other", SourceBinding::OwnHome).await;
+    rig.sign_in(ID, "key=me");
+    rig.sign_in("other", "key=them");
+    let owner = Actor::owner();
+    let launch = v1::LaunchLocalAccountLoginRequest {
+        meta: Some(v1::CommandMeta {
+            client_request_id: akort_proto::new_request_id(),
+            target: Some(v1::Target {
+                environment_id: "env-local".into(),
+                ..Default::default()
+            }),
+            device_id: owner.device.clone(),
+            ..Default::default()
+        }),
+        source_id: ID.into(),
+        ..Default::default()
+    };
+
+    let request = rig.request();
+    let admission = request.admit(&rig.daemon, &owner);
+    let admission = admission.expect("a reconnect is admitted").await;
+    let mut launched = Box::pin(rig.daemon.submit(&owner, launch));
+    let short = std::time::Duration::from_millis(150);
+    let early = tokio::time::timeout(short, launched.as_mut()).await;
+    assert!(early.is_err(), "the launch waits for the account's lock");
+    assert!(!login_pending(&rig.state, ID));
+    assert_eq!(std::fs::read(rig.login(ID)).unwrap(), b"key=me");
+    let decided = decide(&rig, request, Some(admission)).await;
+    decided.expect("the login that was checked is still there");
+    assert_eq!(rig.row().0.status(), Status::AccountStatusActive);
+
+    let launched = tokio::time::timeout(limit, launched).await;
+    let receipt = launched.expect("the lock is free").expect("launch");
+    let session = receipt.result.expect("a session").id;
+    let ended = crate::routing::accounts::wait_local_login(&rig.state, &session, limit).await;
+    let ended = ended.expect("the session").outcome;
+    assert_eq!(ended, LocalLoginOutcome::Succeeded);
+    let left = rig.host(|tx| {
+        disconnected(tx, ID);
+        Ok(())
+    });
+    left.await.expect("disconnect");
+    rig.assert_blocked_by("other").await;
 }
 
 #[tokio::test]

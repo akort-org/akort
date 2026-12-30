@@ -8,16 +8,16 @@ use super::*;
 
 const SECOND: &str = "gpu-second";
 
-struct Rig {
-    local: Arc<AkortDaemon>,
-    studio: Arc<AkortDaemon>,
-    peer: LoopbackPeer,
-    agent: String,
+pub(super) struct Rig {
+    pub(super) local: Arc<AkortDaemon>,
+    pub(super) studio: Arc<AkortDaemon>,
+    pub(super) peer: LoopbackPeer,
+    pub(super) agent: String,
     _dirs: [TestDir; 2],
 }
 
 impl Rig {
-    async fn new(label: &str) -> Self {
+    pub(super) async fn new(label: &str) -> Self {
         let dirs = ["origin", "studio"].map(|host| TestDir::new(&format!("{label}-{host}")));
         let clock = clock();
         let local = open_origin(&dirs[0], clock.clone()).await;
@@ -32,7 +32,7 @@ impl Rig {
         }
     }
 
-    async fn write(&self, change: impl FnOnce(&mut Tx) + Send + 'static) {
+    pub(super) async fn write(&self, change: impl FnOnce(&mut Tx) + Send + 'static) {
         let written = self.local.host(move |tx| {
             change(tx);
             Ok(())
@@ -40,7 +40,7 @@ impl Rig {
         written.await.expect("host").expect("write");
     }
 
-    async fn fall_back(&self) -> Result<v1::Pin, tonic::Status> {
+    pub(super) async fn fall_back(&self) -> Result<v1::Pin, tonic::Status> {
         let cause = Some(v1::ErrorClass::ProviderOutage);
         self.local
             .fallback_to_remote_inference(&self.agent, 3, cause, &self.peer)
@@ -180,5 +180,26 @@ async fn a_refused_first_account_falls_to_the_next_ranked_one() {
 async fn the_first_ranked_account_wins_when_every_account_passes() {
     let rig = Rig::new("remote-ranked").await;
     rig.add_second().await;
+    rig.assert_lands_on(ids::ACCOUNT_STUDIO_GPU).await;
+}
+
+#[tokio::test]
+async fn a_route_with_an_effort_nothing_enforces_is_neither_pinned_nor_reserved() {
+    let rig = Rig::new("remote-effort").await;
+    let set_effort = async |effort: Option<&'static str>| {
+        rig.write(move |tx| {
+            let entries = tx.rows::<v1::FallbackEntry>().values();
+            let mut remote = entries.filter(|entry| entry.ordinal == 3);
+            let mut entry = remote.next().cloned().expect("the studio entry");
+            let route = entry.route.as_mut().expect("route");
+            assert_eq!(route.environment_id, ids::ENV_STUDIO);
+            route.effort_key = effort.map(str::to_owned);
+            tx.put(entry);
+        })
+        .await;
+    };
+    set_effort(Some("high")).await;
+    rig.assert_refused("the effort cannot be enforced").await;
+    set_effort(None).await;
     rig.assert_lands_on(ids::ACCOUNT_STUDIO_GPU).await;
 }

@@ -12,7 +12,7 @@ use rusqlite::{Connection, params};
 use tokio::sync::OwnedMutexGuard;
 
 use super::endpoint::ensure_flag_fits;
-use super::identity::{self, LoginIdentity};
+use super::identity::{self, LoginIdentity, UnreadLogin};
 use super::login_process::offers_login;
 use super::login_receipt::{LoginEnd, LoginReceipt, refused};
 use super::{
@@ -343,7 +343,9 @@ impl NamedHome {
         account: &mut NewAccount,
     ) -> Result<Option<String>, AccountError> {
         let uid = self.pool.owner_uid();
-        let (login, active) = same_login(daemon, &self.provider, &self.home, uid, None).await?;
+        let unread = UnreadLogin::ByStoredKey;
+        let (login, active) =
+            same_login(daemon, &self.provider, &self.home, uid, None, unread).await?;
         LoginIdentity::apply(login.as_deref(), account);
         Ok(active)
     }
@@ -371,6 +373,7 @@ pub(super) async fn same_login(
     home: &Path,
     owner_uid: u32,
     except: Option<&str>,
+    unread: UnreadLogin,
 ) -> Result<(Option<Arc<LoginIdentity>>, Option<String>), AccountError> {
     let failed = |error: tokio::task::JoinError| AccountError::Invalid {
         field: "home_path",
@@ -378,7 +381,7 @@ pub(super) async fn same_login(
     };
     let (of, home) = (provider.to_owned(), home.to_path_buf());
     let providers = Arc::clone(daemon.account_providers());
-    let read = move || identity::identify_home(&*providers, &of, &home, owner_uid);
+    let read = move || identity::identify_home(&*providers, &of, &home, owner_uid, unread);
     let login = tokio::task::spawn_blocking(read).await.map_err(failed)??;
     let Some(login) = login.map(Arc::new) else {
         return Ok((None, None));
@@ -388,17 +391,19 @@ pub(super) async fn same_login(
     accounts.retain(|account| !except.is_some_and(|id| account.is(id)));
     let (of, held) = (provider.to_owned(), Arc::clone(&login));
     let providers = Arc::clone(daemon.account_providers());
-    let find = move || identity::find_same_login(&*providers, &of, &held, accounts, owner_uid);
-    let active = tokio::task::spawn_blocking(find).await.map_err(failed)?;
+    let find =
+        move || identity::find_same_login(&*providers, &of, &held, accounts, owner_uid, unread);
+    let active = tokio::task::spawn_blocking(find).await.map_err(failed)??;
     Ok((Some(login), active))
 }
 
 /// Keeps every other sign-in, add and enable of this provider out until the caller has committed, and refuses `account` when
-/// another enabled account holds the login in its home. A home without a readable login refuses nothing.
+/// another enabled account holds the login in its home. What a home without a readable login does is up to `unread`.
 pub(crate) async fn admit_enabling(
     daemon: &AkortDaemon,
     owner_uid: u32,
     account: &NewAccount,
+    unread: UnreadLogin,
 ) -> Result<OwnedMutexGuard<()>, AccountError> {
     let guard = identity::lock_provider(&account.provider).await;
     let Binding::Local { home_path } = &account.binding else {
@@ -409,7 +414,8 @@ pub(crate) async fn admit_enabling(
         return Ok(guard);
     }
     let own = Some(account.account_id.as_str());
-    match same_login(daemon, &account.provider, home_path, owner_uid, own).await? {
+    let provider = &account.provider;
+    match same_login(daemon, provider, home_path, owner_uid, own, unread).await? {
         (_, Some(active)) => Err(identity::already_active(account, active)),
         (_, None) => Ok(guard),
     }

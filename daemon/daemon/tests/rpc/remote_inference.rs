@@ -14,6 +14,7 @@ use akort_daemon::{AkortDaemon, Io};
 use common::*;
 
 mod admission;
+mod reservation;
 
 /// A seeded origin started with a flag for its Local /v1 account, which has no endpoint of its own.
 async fn open_origin(
@@ -294,12 +295,21 @@ async fn linked_studio(
     dir: &TestDir,
     clock: std::sync::Arc<akort_daemon::clock::ManualClock>,
 ) -> std::sync::Arc<AkortDaemon> {
-    let studio = open_plain(dir, ids::ENV_STUDIO, clock);
-    let linked = studio
+    linked_peer(dir, ids::ENV_STUDIO, clock).await
+}
+
+/// A host that knows the origin, so it grants the origin whatever slot it asks for.
+async fn linked_peer(
+    dir: &TestDir,
+    env: &str,
+    clock: Arc<akort_daemon::clock::ManualClock>,
+) -> Arc<AkortDaemon> {
+    let peer = open_plain(dir, env, clock);
+    let linked = peer
         .submit(
             &owner(),
             v1::LinkEnvironmentRequest {
-                meta: meta(target(ids::ENV_STUDIO), 0),
+                meta: meta(target(env), 0),
                 route_ref: Some(v1::Ref {
                     kind: "tailscale".into(),
                     id: "local.tailnet.ts.net".into(),
@@ -311,7 +321,7 @@ async fn linked_studio(
         .await
         .expect("link origin");
     assert_accepted(&linked);
-    studio
+    peer
 }
 
 fn owner_epoch(daemon: &AkortDaemon) -> Option<(u64, String)> {

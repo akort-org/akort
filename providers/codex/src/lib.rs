@@ -1860,7 +1860,9 @@ impl CodexLauncher {
         })?;
         let account_key = context.account_key.as_str();
         let daemon_state = self.config.daemon_state();
-        let socket_dir = ensure_agent_home_dir(&daemon_state, &context.agent_id)
+        let canonical_state = std::fs::canonicalize(&daemon_state)
+            .map_err(|error| launch_error(ContainmentError::from(error)))?;
+        let socket_dir = agent_home_dir(&canonical_state, &context.agent_id)
             .map_err(launch_error)?
             .join(HOSTS_DIR)
             .join(short_id(instance_id));
@@ -1876,6 +1878,8 @@ impl CodexLauncher {
             .ok_or_else(|| {
                 PoolError::LaunchRefused("codex: failed to resolve isolated CODEX_HOME".into())
             })?;
+        // Only an admitted account gets the agent a home.
+        ensure_agent_home_dir(&daemon_state, &context.agent_id).map_err(launch_error)?;
         let socket = socket_dir.join(SOCKET_FILE);
         if socket.as_os_str().len() > SUN_PATH_MAX {
             return Err(PoolError::LaunchRefused(format!(

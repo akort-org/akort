@@ -317,96 +317,173 @@ async fn queue_message(host: &Host, agent: &str, text: &str) {
     assert_accepted(&queued.expect("queue"));
 }
 
-/// The steps of akortd's boot in its order: move recovery, the flags, the sessions, then the outbox worker.
-#[tokio::test]
-async fn at_boot_the_earlier_message_settles_before_the_held_route_starts_once() {
-    const EARLIER: &str = "the earlier message";
-    const LATER: &str = "the message for the new route";
-    let providers = Providers::new();
-    let host = Host::new("route-held-boot");
-    let key = account_secret_ref(SecretScheme::Vault, "local_v1", ACCOUNT);
-    host.add(GPU, Some(key)).await;
-    let flag = flags(FLAG);
-    host.start_with(&flag).await;
-    let runtime = Runtime::new(&host, &providers);
-    let (agent, before) = idle_on_claude(&host, &runtime).await;
+const EARLIER: &str = "the earlier message";
+const LATER: &str = "the message queued behind the switch";
 
-    queue_message(&host, &agent, EARLIER).await;
-    assert_eq!(started(&host, &agent), 1, "promoted, not delivered yet");
-    gate_local_model(&host, true).await;
-    let switch = v1::SetAgentRouteRequest {
-        meta: common::meta(common::entity(&agent), 0),
-        agent_id: agent.clone(),
-        target_route: Some(local_route()),
-        context_policy: Some(v1::ContextPolicy::Compact as i32),
-        apply_timing: Some(v1::RouteApplyTiming::Immediate as i32),
-        expected_generation: before.generation,
-        target_account_key: Some(ACCOUNT.into()),
-    };
-    let parked = host.daemon.submit(&owner(), switch).await.expect("switch");
-    assert_eq!(common::phase(&parked), v1::ReceiptPhase::Accepted);
-    let (_, open) = cards(&host, &agent);
-    assert_accepted(&host.approve(&open[0]).await);
-    queue_message(&host, &agent, LATER).await;
-    host.start_with(&Flags::new()).await;
-    // The returning flag stales the approval; without the gate the route needs none and may start by itself.
-    gate_local_model(&host, false).await;
-    assert!(is_parked(&host, &agent));
-    assert_eq!(started(&host, &agent), 1);
+/// An agent on Claude with an undelivered message, an approved switch to Local /v1 behind it, and a message behind that.
+struct Switching {
+    host: Host,
+    providers: Providers,
+    agent: String,
+    before: v1::Pin,
+    command_id: String,
+}
 
-    drop(runtime);
-    let Host { daemon, dir } = host;
-    common::shutdown(daemon);
-    let daemon = common::open_seeded(&dir, common::clock());
-    let host = Host { daemon, dir };
-    let recovered = recover_moves_async(&host.daemon).await;
-    assert_eq!(recovered.expect("move recovery"), 0);
-    host.start_with(&flag).await;
-    assert_eq!(host.stored().0.as_deref(), Some(FLAG));
-    assert!(is_parked(&host, &agent), "it waits for the earlier message");
-    let runtime = Runtime::new(&host, &providers);
-    let booted = runtime.hibernator.reconcile_on_boot().await;
-    booted.expect("sessions reconciled");
-    let calls = providers.claude.calls();
-    let reattached = calls
-        .iter()
-        .any(|call| matches!(call, FakeCall::Reattach { .. }));
-    assert!(reattached, "{calls:?}");
-    assert!(is_parked(&host, &agent));
-    assert_eq!(
-        providers.delivered(""),
-        (0, 0),
-        "boot delivers nothing itself"
-    );
-
-    let earlier = || providers.delivered(EARLIER) == (1, 0);
-    runtime
-        .work_until(&agent, false, "the earlier message arrives", earlier)
-        .await;
-    runtime.drain().await;
-    assert!(is_parked(&host, &agent), "its turn still runs");
-    assert_eq!(providers.delivered(LATER), (0, 0));
-    let pin = || {
-        let pin = |state: &akort_daemon::state::DaemonState| state.get::<v1::Pin>(&agent).cloned();
-        host.daemon.read(pin).expect("pin")
-    };
-    assert_eq!(pin(), before);
-
-    let later = || providers.delivered(LATER) == (0, 1);
-    runtime
-        .work_until(&agent, true, "the held route starts", later)
-        .await;
-    for _ in 0..3 {
-        runtime.finish_turn(&agent).await;
-        runtime.drain().await;
+impl Switching {
+    async fn new(name: &str) -> Self {
+        let providers = Providers::new();
+        let host = Host::new(name);
+        let key = account_secret_ref(SecretScheme::Vault, "local_v1", ACCOUNT);
+        host.add(GPU, Some(key)).await;
+        host.start_with(&flags(FLAG)).await;
+        let runtime = Runtime::new(&host, &providers);
+        let (agent, before) = idle_on_claude(&host, &runtime).await;
+        queue_message(&host, &agent, EARLIER).await;
+        assert_eq!(started(&host, &agent), 1, "promoted, not delivered yet");
+        gate_local_model(&host, true).await;
+        let switch = v1::SetAgentRouteRequest {
+            meta: common::meta(common::entity(&agent), 0),
+            agent_id: agent.clone(),
+            target_route: Some(local_route()),
+            context_policy: Some(v1::ContextPolicy::Compact as i32),
+            apply_timing: Some(v1::RouteApplyTiming::Immediate as i32),
+            expected_generation: before.generation,
+            target_account_key: Some(ACCOUNT.into()),
+        };
+        let parked = host.daemon.submit(&owner(), switch).await.expect("switch");
+        assert_eq!(common::phase(&parked), v1::ReceiptPhase::Accepted);
+        let (_, open) = cards(&host, &agent);
+        assert_accepted(&host.approve(&open[0]).await);
+        queue_message(&host, &agent, LATER).await;
+        assert!(is_parked(&host, &agent));
+        assert_eq!(started(&host, &agent), 1);
+        Self {
+            host,
+            providers,
+            agent,
+            before,
+            command_id: parked.client_request_id,
+        }
     }
-    assert!(!is_parked(&host, &agent));
-    assert_eq!(pin().account_key, ACCOUNT);
-    assert_eq!(pin().generation, before.generation + 1);
-    // The handoff to the new route may quote it, so only the host that ran it counts.
-    assert_eq!(providers.delivered(EARLIER).0, 1);
-    assert_eq!(providers.delivered(LATER), (0, 1));
-    assert_eq!(cards(&host, &agent), (1, vec![]), "nobody is asked again");
+
+    /// Reopens the daemon and takes the steps of akortd's boot in its order, up to the outbox worker.
+    async fn rebooted(self) -> (Self, Runtime) {
+        let Host { daemon, dir } = self.host;
+        common::shutdown(daemon);
+        let daemon = common::open_seeded(&dir, common::clock());
+        let host = Host { daemon, dir };
+        let recovered = recover_moves_async(&host.daemon).await;
+        assert_eq!(recovered.expect("move recovery"), 0);
+        host.start_with(&flags(FLAG)).await;
+        assert_eq!(host.stored().0.as_deref(), Some(FLAG));
+        let this = Self { host, ..self };
+        assert!(this.is_parked(), "it waits for the earlier message");
+        let runtime = Runtime::new(&this.host, &this.providers);
+        let booted = runtime.hibernator.reconcile_on_boot().await;
+        booted.expect("sessions reconciled");
+        let calls = this.providers.claude.calls();
+        let mut calls = calls.iter();
+        assert!(calls.any(|call| matches!(call, FakeCall::Reattach { .. })));
+        assert!(this.is_parked());
+        assert_eq!(
+            this.providers.delivered(""),
+            (0, 0),
+            "boot delivers nothing"
+        );
+        (this, runtime)
+    }
+
+    fn is_parked(&self) -> bool {
+        is_parked(&self.host, &self.agent)
+    }
+
+    fn pin(&self) -> v1::Pin {
+        let daemon = &self.host.daemon;
+        let pin = daemon.read(|state| state.get::<v1::Pin>(&self.agent).cloned());
+        pin.expect("pin")
+    }
+
+    async fn switch_receipt(&self) -> v1::Receipt {
+        let query = v1::ReceiptQuery {
+            environment_id: ids::ENV_LOCAL.into(),
+            device_id: owner().device,
+            client_request_id: self.command_id.clone(),
+        };
+        let found = self.host.daemon.get_receipt(&owner(), query).await;
+        match found.expect("receipt").lookup {
+            Some(v1::receipt_lookup::Lookup::Receipt(receipt)) => receipt,
+            other => panic!("the switch has a receipt, got {other:?}"),
+        }
+    }
+
+    /// Delivers the earlier message; while its turn runs, nothing behind it moves.
+    async fn deliver_earlier(&self, runtime: &Runtime) {
+        let arrived = || self.providers.delivered(EARLIER) == (1, 0);
+        runtime
+            .work_until(&self.agent, false, "the earlier message arrives", arrived)
+            .await;
+        runtime.drain().await;
+        assert!(self.is_parked(), "its turn still runs");
+        assert_eq!(self.providers.delivered(LATER), (0, 0));
+        assert_eq!(self.pin(), self.before);
+        let receipt = self.switch_receipt().await;
+        assert_eq!(common::phase(&receipt), v1::ReceiptPhase::Accepted);
+    }
+
+    /// Ends turns until the later message was delivered as `wanted`, then shows that nothing runs again.
+    async fn deliver_later(&self, runtime: &Runtime, wanted: (usize, usize)) {
+        let arrived = || self.providers.delivered(LATER) != (0, 0);
+        runtime
+            .work_until(&self.agent, true, "the later message arrives", arrived)
+            .await;
+        let settled = self.switch_receipt().await;
+        for _ in 0..3 {
+            runtime.finish_turn(&self.agent).await;
+            runtime.drain().await;
+        }
+        assert_eq!(self.providers.delivered(LATER), wanted);
+        // A handoff to another host may quote it, so only the host that ran it counts.
+        assert_eq!(self.providers.delivered(EARLIER).0, 1);
+        assert!(!self.is_parked());
+        assert_eq!(self.switch_receipt().await, settled, "settled once");
+        let asked = cards(&self.host, &self.agent);
+        assert_eq!(asked, (1, vec![]), "nobody is asked again");
+    }
+}
+
+#[tokio::test]
+async fn after_a_boot_with_the_same_flag_the_approved_switch_lands_behind_the_earlier_message() {
+    let (switching, runtime) = Switching::new("route-held-same").await.rebooted().await;
+    switching.deliver_earlier(&runtime).await;
+    switching.deliver_later(&runtime, (0, 1)).await;
+    let landed = switching.pin();
+    assert_eq!(landed.account_key, ACCOUNT);
+    assert_eq!(landed.generation, switching.before.generation + 1);
+    let receipt = switching.switch_receipt().await;
+    assert_eq!(common::phase(&receipt), v1::ReceiptPhase::Completed);
     drop(runtime);
-    host.daemon.shutdown();
+    switching.host.daemon.shutdown();
+}
+
+/// F562/F571: the approval covered the endpoint of its generation, so the switch never lands on the returned one.
+#[tokio::test]
+async fn an_endpoint_that_returns_at_boot_ends_the_approved_switch_and_the_queue_stays_on_the_pin()
+{
+    let switching = Switching::new("route-held-returns").await;
+    switching.host.start_with(&Flags::new()).await;
+    assert_eq!(switching.host.stored().0, None);
+    assert!(switching.is_parked());
+    let (switching, runtime) = switching.rebooted().await;
+    switching.deliver_earlier(&runtime).await;
+    switching.deliver_later(&runtime, (1, 0)).await;
+    assert_eq!(switching.pin(), switching.before);
+    assert_eq!(
+        switching.providers.local.delivered_turns().len(),
+        0,
+        "the returned endpoint was never used"
+    );
+    let receipt = switching.switch_receipt().await;
+    assert_rejected(&receipt, v1::IssueCode::RevisionConflict);
+    drop(runtime);
+    switching.host.daemon.shutdown();
 }

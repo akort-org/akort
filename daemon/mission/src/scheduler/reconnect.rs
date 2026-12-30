@@ -2,10 +2,11 @@
 
 use akort_proto::v1::{self, AccountHealth, AccountLifecycleStatus as Status, IssueCode};
 
-use super::{pool_error, report_missing_source};
-use crate::error::{Rejection, invalid, issue, not_found};
+use super::{pool_error, report_missing_source, tx_state_dir};
+use crate::error::{Rejection, gate_blocked, invalid, issue, not_found};
 use crate::mission::{blockers, bump};
 use crate::routing::accounts;
+use crate::routing::cliproxy::cache_dir_key;
 use crate::storage::{Accepted, Decision, Tx};
 
 /// What the host found about the login of a Disconnected account before the transaction.
@@ -14,6 +15,8 @@ use crate::storage::{Accepted, Decision, Tx};
 pub enum ReconnectEvidence {
     /// The login, the proxy or the database could not be read; that proves nothing either way.
     Unreadable,
+    /// A sign-in into the account's home was running, so its login may still change.
+    SigningIn,
     /// `generation` is the account source the finding belongs to.
     Read { generation: u64, sign_in: SignIn },
 }
@@ -60,6 +63,12 @@ pub(super) fn reconnect(
         );
         return Err(issue(IssueCode::GateBlocked).with_reason(SOURCE_OFF_REASON));
     }
+    let signing_in = tx_state_dir(tx)
+        .is_some_and(|dir| accounts::login_pending(&cache_dir_key(dir), account_id));
+    let evidence = match signing_in {
+        true => Some(ReconnectEvidence::SigningIn),
+        false => evidence,
+    };
     check_evidence(account_id, source.generation, evidence)?;
     match tx.internal().accounts.get_mut(account_id) {
         Some(meta) => {
@@ -98,6 +107,14 @@ fn check_evidence(
             );
             return Err(issue(IssueCode::Unsupported));
         }
+        Some(ReconnectEvidence::SigningIn) => {
+            tracing::warn!(
+                code = "reconnect_while_signing_in",
+                account_id,
+                "a reconnect is refused: a sign-in of the account is running"
+            );
+            return Err(gate_blocked(source_ref(account_id.to_owned()), 1));
+        }
         Some(ReconnectEvidence::Read {
             generation,
             sign_in,
@@ -116,12 +133,16 @@ fn check_evidence(
         SignIn::Found => Ok(()),
         SignIn::Missing => Err(sign_in_again),
         SignIn::HeldBy(holder) => Err(sign_in_again
-            .with_blockers(v1::Ref {
-                kind: "account_sources".into(),
-                id: holder,
-                ..Default::default()
-            })
+            .with_blockers(source_ref(holder))
             .with_count(1)),
+    }
+}
+
+fn source_ref(account_id: String) -> v1::Ref {
+    v1::Ref {
+        kind: "account_sources".into(),
+        id: account_id,
+        ..Default::default()
     }
 }
 
@@ -291,6 +312,12 @@ mod tests {
                 IssueCode::Unsupported,
                 None,
                 None,
+            ),
+            (
+                Some(ReconnectEvidence::SigningIn),
+                IssueCode::GateBlocked,
+                None,
+                Some(ID),
             ),
             (
                 read(1, SignIn::Missing),

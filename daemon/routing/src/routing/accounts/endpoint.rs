@@ -9,6 +9,15 @@ use crate::storage::Tx;
 /// The only `account_sources.provider` that is reached at an endpoint.
 pub const PROVIDER: &str = "local_v1";
 
+/// An account id that a flag may name, as a log or error may show it: a pasted URL can pass for an id, and it may hold a credential.
+pub fn shown_flag_id(account_id: &str) -> &str {
+    let plain = |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_');
+    match account_id.bytes().all(plain) {
+        true => account_id,
+        false => "<id not shown>",
+    }
+}
+
 /// Refuses a local endpoint address that could never route.
 pub fn ensure_usable_address(account: &NewAccount) -> Result<(), AccountError> {
     let Binding::Custom { base_url, .. } = &account.binding else {
@@ -22,7 +31,7 @@ pub fn ensure_usable_address(account: &NewAccount) -> Result<(), AccountError> {
         .map_err(|reason| {
             tracing::warn!(
                 code = "local_endpoint_address_refused",
-                account_id = %account.account_id,
+                account_id = shown_flag_id(&account.account_id),
                 %reason,
                 "a local endpoint was not saved: its address could never be routed"
             );
@@ -40,7 +49,7 @@ pub fn ensure_flag_fits(tx: &Tx, account_id: &str, provider: &str) -> Result<(),
     }
     tracing::warn!(
         code = "route_endpoint_wrong_provider",
-        account_id,
+        account_id = shown_flag_id(account_id),
         provider,
         "an account was not added: --route-endpoint names its id, but only a Local /v1 account takes an endpoint"
     );
@@ -71,7 +80,7 @@ pub fn resolve_endpoint(
     if secret_ref.is_some() {
         tracing::warn!(
             code = "local_endpoint_key_unsupported",
-            account_id = %row.account_id,
+            account_id = shown_flag_id(&row.account_id),
             "a local endpoint with a stored key is not routed; add it without a key or name it with --route-endpoint"
         );
         return None;
@@ -79,7 +88,7 @@ pub fn resolve_endpoint(
     if let Err(reason) = local_v1_uri(base_url, "models") {
         tracing::warn!(
             code = "local_endpoint_address_refused",
-            account_id = %row.account_id,
+            account_id = shown_flag_id(&row.account_id),
             %reason,
             "a local endpoint is not routed: its address breaks the --route-endpoint rules"
         );
@@ -160,6 +169,16 @@ mod tests {
         for row in [disabled, codex] {
             assert_eq!(resolve_endpoint(Some(&flag), &row), None);
             assert_eq!(resolve_endpoint(None, &row), None);
+        }
+    }
+
+    #[test]
+    fn only_a_plain_flag_id_is_shown() {
+        for plain in ["GPU-West", "gpu.west", "gpu_1"] {
+            assert_eq!(shown_flag_id(plain), plain);
+        }
+        for pasted in ["owner:pw@gpu.example?x", "pw@gpu", "a b", "a\nb", "gpü"] {
+            assert_eq!(shown_flag_id(pasted), "<id not shown>", "{pasted}");
         }
     }
 

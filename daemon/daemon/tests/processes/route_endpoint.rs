@@ -84,6 +84,24 @@ impl Host {
         let (mut akortd, path) = self.start(flags);
         reconciled(&mut akortd, &path)
     }
+
+    /// Starts akortd, waits until it refuses to run and returns its log.
+    fn refused(&self, flags: &[String]) -> String {
+        let (mut akortd, path) = self.start(flags);
+        let deadline = Instant::now() + LIMIT;
+        let status = loop {
+            if let Some(status) = akortd.0.try_wait().expect("poll akortd") {
+                break status;
+            }
+            let log = fs::read_to_string(&path).expect("log");
+            assert!(Instant::now() < deadline, "akortd kept running: {log}");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let log = fs::read_to_string(&path).expect("log");
+        assert!(!status.success(), "{log}");
+        assert!(!log.contains(RECONCILED), "{log}");
+        log
+    }
 }
 
 fn flag() -> [String; 2] {
@@ -170,9 +188,9 @@ fn codex_account(daemon: &AkortDaemon, id: &str) -> v1::AccountSource {
     }
 }
 
-fn stored_endpoint(daemon: &AkortDaemon) -> Option<AccountEndpoint> {
+fn stored_endpoint(daemon: &AkortDaemon, id: &str) -> Option<AccountEndpoint> {
     daemon.read(|state| {
-        let meta = state.internal.accounts.get(ACCOUNT).expect("account");
+        let meta = state.internal.accounts.get(id).expect("account");
         meta.endpoint.clone()
     })
 }
@@ -210,14 +228,14 @@ async fn a_flag_without_an_account_is_named_and_routes_the_account_once_it_is_ad
         url: FLAG_URL.into(),
         secret: Some(SecretRef::Env(FLAG_SECRET.into())),
     };
-    assert_eq!(stored_endpoint(&daemon), Some(routed.clone()));
+    assert_eq!(stored_endpoint(&daemon, ACCOUNT), Some(routed.clone()));
     common::shutdown(daemon);
 
     let log = host.run(&flag());
     assert!(!log.contains("route_endpoint_without_account"), "{log}");
     assert_private(&log);
     let daemon = host.open();
-    assert_eq!(stored_endpoint(&daemon), Some(routed));
+    assert_eq!(stored_endpoint(&daemon, ACCOUNT), Some(routed));
     common::shutdown(daemon);
 }
 
@@ -229,28 +247,127 @@ async fn a_flag_for_another_providers_account_stops_the_start() {
     common::assert_accepted(&submit(&daemon, codex).await);
     common::shutdown(daemon);
 
-    let (mut akortd, path) = host.start(&flag());
-    let deadline = Instant::now() + LIMIT;
-    let status = loop {
-        if let Some(status) = akortd.0.try_wait().expect("poll akortd") {
-            break status;
-        }
-        let log = fs::read_to_string(&path).expect("log");
-        assert!(Instant::now() < deadline, "akortd kept running: {log}");
-        std::thread::sleep(Duration::from_millis(20));
-    };
-    let log = fs::read_to_string(&path).expect("log");
-    assert!(!status.success(), "{log}");
+    let log = host.refused(&flag());
     let mut lines = log.lines();
     assert!(
         lines.any(|line| line.contains(ACCOUNT) && line.contains("codex")),
         "{log}"
     );
-    assert!(!log.contains(RECONCILED), "{log}");
     assert_private(&log);
     let daemon = host.open();
-    assert_eq!(stored_endpoint(&daemon), None);
+    assert_eq!(stored_endpoint(&daemon, ACCOUNT), None);
     common::shutdown(daemon);
+}
+
+/// One `--route-endpoint` in its spaced and in its `=` spelling.
+fn spellings(value: &str) -> [Vec<String>; 2] {
+    let spaced = vec!["--route-endpoint".into(), value.into()];
+    [spaced, vec![format!("--route-endpoint={value}")]]
+}
+
+#[tokio::test]
+async fn a_flag_routes_an_account_whose_id_is_no_slug() {
+    let host = Host::new();
+    let daemon = host.open();
+    let ids = ["GPU-West", "gpu.west"];
+    for id in ids {
+        let own = keyed_endpoint(id, "https://own-gpu.example/v1");
+        common::assert_accepted(&submit(&daemon, own).await);
+    }
+    common::shutdown(daemon);
+    for spelling in [0, 1] {
+        let url = |id: &str| format!("https://private-gpu.example/{id}/{spelling}");
+        let flags = ids.map(|id| spellings(&format!("{id}={}", url(id)))[spelling].clone());
+        let log = host.run(&flags.concat());
+        assert!(!log.contains("route_endpoint_without_account"), "{log}");
+        assert_private(&log);
+        let daemon = host.open();
+        for id in ids {
+            let routed = AccountEndpoint {
+                url: url(id),
+                secret: None,
+            };
+            assert_eq!(stored_endpoint(&daemon, id), Some(routed));
+        }
+        common::shutdown(daemon);
+    }
+}
+
+#[test]
+fn a_pasted_url_never_reaches_the_log() {
+    let private = |log: &str| {
+        for leaked in ["hunter2", "owner:", "gpu.example", "other.example"] {
+            assert!(!log.contains(leaked), "{log}");
+        }
+    };
+    let host = Host::new();
+    for refused in [
+        "https://owner:hunter2@gpu.example/v1?x=https://other.example/v1",
+        "acct=https://owner:hunter2@gpu.example/v1",
+        "acct=https://gpu.example/v1;secret=hunter2",
+        "=https://owner:hunter2@gpu.example/v1",
+        "https://owner:hunter2@gpu.example/v1",
+    ] {
+        for flags in spellings(refused) {
+            private(&host.refused(&flags));
+        }
+    }
+    for passes_for_an_id in [
+        "owner:hunter2@gpu.example?x=https://other.example/v1",
+        "hunter2@gpu.example?x=https://other.example/v1",
+    ] {
+        for flags in spellings(passes_for_an_id) {
+            let log = host.run(&flags);
+            let mut lines = log.lines();
+            let warned = lines.find(|line| line.contains("route_endpoint_without_account"));
+            let redacted = warned.is_some_and(|line| line.contains("<id not shown>"));
+            assert!(redacted, "{log}");
+            private(&log);
+        }
+    }
+    // A bare host is a valid dotted id, so it is shown; its address is not.
+    for flags in spellings("gpu.example=https://other.example/v1") {
+        let log = host.run(&flags);
+        assert!(log.contains("route_endpoint_without_account"), "{log}");
+        assert!(!log.contains("other.example"), "{log}");
+    }
+}
+
+/// Checks the flag directly: the daemon's writer thread would log past this test's subscriber.
+#[test]
+fn an_add_refused_for_a_flag_never_logs_a_pasted_url_as_its_id() {
+    use akort_daemon_routing::routing::accounts::endpoint::ensure_flag_fits;
+
+    let dir = ShortDir::new();
+    let path = dir.0.join("refused.log");
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(Arc::new(File::create(&path).expect("log")))
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    // A parallel test may have cached this callsite as off.
+    tracing::callsite::rebuild_interest_cache();
+
+    let pasted = "owner:hunter2@gpu.example?x";
+    let flag = AccountEndpoint {
+        url: FLAG_URL.into(),
+        secret: Some(SecretRef::Env(FLAG_SECRET.into())),
+    };
+    let mut state = akort_daemon::state::DaemonState::default();
+    state.internal.route_endpoints.insert(pasted.into(), flag);
+    let now = chrono::Utc::now();
+    let refused = akort_daemon_kernel::storage::run_detached(&mut state, "env", now, |tx| {
+        Ok(ensure_flag_fits(tx, pasted, "codex"))
+    });
+    let error = refused.expect("storage").expect("accepted").unwrap_err();
+    let log = fs::read_to_string(&path).expect("log");
+    assert!(log.contains("route_endpoint_wrong_provider"), "{log}");
+    assert!(log.contains("<id not shown>"), "{log}");
+    for text in [log, error.to_string()] {
+        assert!(!text.contains("hunter2"), "{text}");
+        assert!(!text.contains("gpu.example"), "{text}");
+        assert_private(&text);
+    }
 }
 
 /// An interrupted move with both accounts on is rolled back at boot, which turns its target off in SQL only.
@@ -265,7 +382,10 @@ async fn an_account_that_boot_recovery_turns_off_gets_no_endpoint_from_its_flag(
     host.run(&flag());
 
     let daemon = host.open();
-    assert!(stored_endpoint(&daemon).is_some(), "routed before the move");
+    assert!(
+        stored_endpoint(&daemon, ACCOUNT).is_some(),
+        "routed before the move"
+    );
     let interrupted = daemon.host(|tx| {
         let own = SourceBinding::KeyedEndpoint("https://old-gpu.example/v1");
         let old = register_source(tx, "local_v1", OLD, OLD, 0, own);
@@ -292,7 +412,7 @@ async fn an_account_that_boot_recovery_turns_off_gets_no_endpoint_from_its_flag(
         "SELECT COUNT(*) FROM account_sources WHERE account_id = '{ACCOUNT}' AND enabled = 0"
     );
     assert_eq!(common::count(&daemon, &off), 1, "{log}");
-    assert_eq!(stored_endpoint(&daemon), None);
+    assert_eq!(stored_endpoint(&daemon, ACCOUNT), None);
     let recorded = daemon.read(|state| state.internal.route_endpoints.contains_key(ACCOUNT));
     assert!(
         recorded,

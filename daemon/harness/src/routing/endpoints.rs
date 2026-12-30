@@ -3,14 +3,15 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use akort_accounts::account_slug::validate_account_slug;
 use akort_proto::v1;
 use rusqlite::params;
 
 use crate::daemon::AkortDaemon;
 use crate::error::{Rejection, invalid, issue};
 use crate::mission::blockers;
-use crate::routing::accounts::endpoint::{PROVIDER, resolve_endpoint, set_route_endpoint};
+use crate::routing::accounts::endpoint::{
+    PROVIDER, resolve_endpoint, set_route_endpoint, shown_flag_id,
+};
 use crate::routing::accounts::{get, list, rejection};
 use crate::state::AccountEndpoint;
 use crate::storage::Tx;
@@ -20,31 +21,27 @@ fn sql_rejection(error: rusqlite::Error) -> Rejection {
     issue(v1::IssueCode::Unsupported)
 }
 
-/// The account id of a `--route-endpoint` value: it is logged, so it must be a slug and never a piece of a pasted URL.
-pub fn flag_account_id(raw: &str) -> Result<String, &'static str> {
-    validate_account_slug(raw)
-}
-
 /// Refuses a flag for another provider's account; one that names no account only warns, never with its URL or secret.
 fn check_flags(tx: &Tx, flags: &BTreeMap<String, AccountEndpoint>) -> Result<(), Rejection> {
     for account_id in flags.keys() {
+        let shown = shown_flag_id(account_id);
         match get(tx.sql, account_id).map_err(rejection)? {
             Some(row) if row.provider != PROVIDER => {
                 let provider = &row.provider;
                 tracing::error!(
                     code = "route_endpoint_wrong_provider",
-                    %account_id,
+                    account_id = shown,
                     %provider,
                     "--route-endpoint names an account of another provider"
                 );
                 return Err(invalid().with_reason(&format!(
-                    "--route-endpoint names account {account_id} of provider {provider}, but only a Local /v1 account takes an endpoint"
+                    "--route-endpoint names account {shown} of provider {provider}, but only a Local /v1 account takes an endpoint"
                 )));
             }
             Some(_) => {}
             None => tracing::warn!(
                 code = "route_endpoint_without_account",
-                %account_id,
+                account_id = shown,
                 "--route-endpoint names no account; add a Local /v1 account with this id in Settings, Accounts"
             ),
         }

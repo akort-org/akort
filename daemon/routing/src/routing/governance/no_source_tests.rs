@@ -4,7 +4,7 @@ use rusqlite::Connection;
 
 use super::*;
 
-fn route(model: &str) -> v1::RouteTarget {
+pub(super) fn route(model: &str) -> v1::RouteTarget {
     v1::RouteTarget {
         environment_id: "env".into(),
         harness_key: "codex".into(),
@@ -14,7 +14,7 @@ fn route(model: &str) -> v1::RouteTarget {
     }
 }
 
-fn healthy(_: &str) -> LiveAccount {
+pub(super) fn healthy(_: &str) -> LiveAccount {
     LiveAccount {
         eligible: true,
         remaining_quota_pct: Some(50),
@@ -23,7 +23,7 @@ fn healthy(_: &str) -> LiveAccount {
     }
 }
 
-fn input<'a>(route: &'a v1::RouteTarget, adapter_key: &'a str) -> GovernanceInput<'a> {
+pub(super) fn input<'a>(route: &'a v1::RouteTarget, adapter_key: &'a str) -> GovernanceInput<'a> {
     GovernanceInput {
         kind: DispatchKind::FreshLaunch,
         requester: ApprovalRequester {
@@ -40,7 +40,7 @@ fn input<'a>(route: &'a v1::RouteTarget, adapter_key: &'a str) -> GovernanceInpu
     }
 }
 
-fn db() -> Connection {
+pub(super) fn db() -> Connection {
     let mut conn = Connection::open_in_memory().expect("open");
     crate::storage::migrate_schema(&mut conn).expect("migrate");
     conn

@@ -84,16 +84,31 @@ fn read_login(
     }
 }
 
-/// Blocking: the login a sign-in left in its new home, `None` when it holds none this host can name or read; an error only when its files name two.
+/// What a duplicate check makes of a home whose login it cannot read.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnreadLogin {
+    /// Only its stored key is compared, so one broken home blocks no other account.
+    ByStoredKey,
+    /// An error: whether the login is a duplicate stays unknown.
+    Refused,
+}
+
+/// Blocking: the login in an account's home, `None` when it holds none this host can name. An error when its files name two, and
+/// for a home that cannot be read when `unread` says so.
 #[doc(hidden)]
 pub fn identify_home(
     providers: &dyn AccountProviders,
     provider: &str,
     home: &Path,
     owner_uid: u32,
+    unread: UnreadLogin,
 ) -> Result<Option<LoginIdentity>, AccountError> {
     match read_login(providers, provider, home, owner_uid) {
-        Err(error) if !matches!(error, AccountError::LoginConflict { .. }) => {
+        Err(error)
+            if unread == UnreadLogin::ByStoredKey
+                && !matches!(error, AccountError::LoginConflict { .. }) =>
+        {
             tracing::warn!(provider, %error, "account credentials not readable; its login is unknown");
             Ok(None)
         }
@@ -115,27 +130,24 @@ impl ActiveAccount {
         self.account_id == account_id
     }
 
-    /// Blocking: a home that cannot be read, or whose files name two accounts, leaves only the stored key to compare.
+    /// Blocking: an error when its home cannot be read or its files name two accounts, unless the stored key already matches.
+    /// A home that is gone holds no login.
     fn holds(
         &self,
         providers: &dyn AccountProviders,
         login: &LoginIdentity,
         provider: &str,
         owner_uid: u32,
-    ) -> bool {
-        login.has_key(&self.stored_key)
-            || read_login(providers, provider, &self.home, owner_uid)
-                .inspect_err(|error| {
-                    tracing::warn!(
-                        account_id = %self.account_id,
-                        provider,
-                        %error,
-                        "login of an account home unknown; compared by its stored identity only"
-                    );
-                })
-                .ok()
-                .flatten()
-                .is_some_and(|held| held.is_same_login(login))
+    ) -> Result<bool, AccountError> {
+        if login.has_key(&self.stored_key) {
+            return Ok(true);
+        }
+        let found = std::fs::symlink_metadata(&self.home);
+        if found.is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound) {
+            return Ok(false);
+        }
+        let held = read_login(providers, provider, &self.home, owner_uid)?;
+        Ok(held.is_some_and(|held| held.is_same_login(login)))
     }
 }
 
@@ -157,7 +169,7 @@ pub fn active_accounts(
         .collect())
 }
 
-/// Blocking: the first of `accounts` that holds the same login.
+/// Blocking: the first of `accounts` that holds the same login; when none does, an unread one is an error if `unread` says so.
 #[doc(hidden)]
 pub fn find_same_login(
     providers: &dyn AccountProviders,
@@ -165,11 +177,38 @@ pub fn find_same_login(
     login: &LoginIdentity,
     accounts: Vec<ActiveAccount>,
     owner_uid: u32,
-) -> Option<String> {
-    accounts
-        .into_iter()
-        .find(|account| account.holds(providers, login, provider, owner_uid))
-        .map(|account| account.account_id)
+    unread: UnreadLogin,
+) -> Result<Option<String>, AccountError> {
+    let mut unknown = None;
+    for account in accounts {
+        match account.holds(providers, login, provider, owner_uid) {
+            Ok(true) => return Ok(Some(account.account_id)),
+            Ok(false) => {}
+            Err(error) if unread == UnreadLogin::Refused => {
+                tracing::error!(
+                    code = "duplicate_login_unknown",
+                    account_id = %account.account_id,
+                    provider,
+                    %error,
+                    "login of an account home unknown; another account's login cannot be compared with it"
+                );
+                unknown.get_or_insert(AccountError::Invalid {
+                    field: "home_path",
+                    reason: format!(
+                        "the login of account {} could not be compared",
+                        account.account_id
+                    ),
+                });
+            }
+            Err(error) => tracing::warn!(
+                account_id = %account.account_id,
+                provider,
+                %error,
+                "login of an account home unknown; compared by its stored identity only"
+            ),
+        }
+    }
+    unknown.map_or(Ok(None), Err)
 }
 
 #[doc(hidden)]
