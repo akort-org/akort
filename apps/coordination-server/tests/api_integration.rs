@@ -925,8 +925,11 @@ async fn health_ready_and_metrics() {
     );
 
     let clock = Arc::new(ManualClock::new(TEST_START_MS));
-    let state =
-        actix_web::web::Data::new(AppState::new(Config::default(), clock, Arc::new(ApnsSink)));
+    let state = actix_web::web::Data::new(AppState::new(
+        Config::default(),
+        clock,
+        Arc::new(ApnsSink::unconfigured()),
+    ));
     let stub_app = test::init_service(build_app(state)).await;
     let (status, body, _) = send!(stub_app, get("/readyz", ip(1)));
     assert_eq!(
@@ -1294,7 +1297,7 @@ async fn every_rendezvous_response_is_no_store() {
 #[actix_web::test]
 async fn readyz_follows_the_configured_sink() {
     use coordination_server::config::PushSinkKind;
-    use coordination_server::push::sink_for;
+    use coordination_server::push::sink_for_config;
 
     for (kind, expected) in [
         (PushSinkKind::Memory, StatusCode::OK),
@@ -1305,10 +1308,11 @@ async fn readyz_follows_the_configured_sink() {
             push_sink: kind,
             ..Config::default()
         };
+        let sink = sink_for_config(&config);
         let state = actix_web::web::Data::new(AppState::new(
             config,
             Arc::new(ManualClock::new(TEST_START_MS)),
-            sink_for(kind),
+            sink,
         ));
         let app = test::init_service(build_app(state)).await;
         let (status, body, _) = send!(app, get("/readyz", ip(1)));
