@@ -5,7 +5,7 @@ use akort_host_fs::discovery::{
     is_raw_project_key_title, merge_and_deduplicate_workspaces, normalize_workspace_key,
 };
 use akort_host_fs::worktree::{
-    ResolvedWorkspace, collect_known_workspace_roots, is_agent_scratch_path,
+    ResolvedWorkspace, collect_known_workspace_roots, is_agent_scratch_spelling,
     is_agent_scratch_workspace, resolve_workspace_path, workspace_basename,
 };
 use gpui::{App, Context};
@@ -265,7 +265,7 @@ pub(super) fn discover_workspaces_from_parts_with_aliases<'a>(
             let Some(raw_path) = item_workspace_path(item) else {
                 continue;
             };
-            if is_agent_scratch_path(&raw_path) {
+            if is_agent_scratch_spelling(&raw_path) {
                 tracing::debug!(
                     path = %raw_path,
                     manifest_id,
@@ -285,7 +285,7 @@ pub(super) fn discover_workspaces_from_parts_with_aliases<'a>(
             collect_known_workspace_roots(raw_aliased.iter().map(String::as_str))
                 .into_iter()
                 .map(|root| apply_root_aliases(&root, root_aliases))
-                .filter(|root| !is_agent_scratch_path(root) && seen_known.insert(root.clone()))
+                .filter(|root| !is_agent_scratch_spelling(root) && seen_known.insert(root.clone()))
                 .collect();
 
         let mut resolved_cache: HashMap<String, ResolvedWorkspace> = HashMap::new();
@@ -358,7 +358,7 @@ pub(super) fn discover_workspaces_from_parts_with_aliases<'a>(
     }
     let mut repo_resolved_cache: HashMap<String, ResolvedWorkspace> = HashMap::new();
     for repo in local_repos {
-        if is_agent_scratch_path(&repo.canonical_path) {
+        if is_agent_scratch_spelling(&repo.canonical_path) {
             tracing::debug!(
                 path = %repo.canonical_path,
                 reason = "agent_scratch",
@@ -416,7 +416,7 @@ pub(super) fn discover_workspaces_from_parts_with_aliases<'a>(
         });
     }
     for folder in manual_folders {
-        if is_agent_scratch_path(folder) {
+        if is_agent_scratch_spelling(folder) {
             tracing::debug!(
                 path = %folder,
                 reason = "agent_scratch",
@@ -574,7 +574,7 @@ pub(super) fn try_add_folder_path(
         return false;
     };
     let root_aliases = cached_root_aliases(cx);
-    if is_agent_scratch_path(&canonical) {
+    if is_agent_scratch_spelling(&canonical) {
         tracing::debug!(
             path = %canonical,
             reason = "agent_scratch",

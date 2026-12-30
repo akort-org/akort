@@ -160,6 +160,60 @@ fn onboarding_discovery_hides_scratch_manifest_local_and_manual_while_keeping_re
     assert_eq!(paths, vec![real_c.as_str()]);
 }
 
+#[cfg(unix)]
+#[test]
+fn onboarding_hides_process_temp_claude_scratchpad_symlink_even_with_root_alias() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new("temp-claude-alias");
+    let home = tmp.0.join("home");
+    let real_repo = home.join("projects/akort");
+    let other_real = home.join("projects/other-real");
+    fs::create_dir_all(real_repo.join(".git")).unwrap();
+    fs::create_dir_all(other_real.join(".git")).unwrap();
+
+    let claude_tmp = TempClaudeDir::new();
+    let pad_parent = claude_tmp.0.join("project/session");
+    fs::create_dir_all(&pad_parent).unwrap();
+    let pad_link = pad_parent.join("scratchpad");
+    symlink(&other_real, &pad_link).unwrap();
+
+    let real_c = canon_str(&real_repo);
+    let pad_raw = raw_str(&pad_link);
+    let aliased_target = format!("{}/projects/aliased-from-pad", canon_str(&home));
+
+    let manifest = make_manifest("m-temp-pad", "claude_code");
+    let items = [
+        make_item("m-temp-pad", "p-real", "project", &real_c),
+        make_item("m-temp-pad", "t-pad", "thread", &pad_raw),
+    ];
+    let local_repos = vec![
+        DetectedLocalRepo {
+            canonical_path: pad_raw.clone(),
+            display_name: "scratchpad".to_owned(),
+            modified_at_ms: Some(NOW_MS),
+        },
+        DetectedLocalRepo {
+            canonical_path: real_c.clone(),
+            display_name: "akort".to_owned(),
+            modified_at_ms: Some(NOW_MS),
+        },
+    ];
+    let manual_folders = vec![pad_raw.clone()];
+    let aliases = vec![(pad_raw, aliased_target)];
+
+    let cards = discover_workspaces_from_parts_with_aliases(
+        &[&manifest],
+        |_| items.iter().collect(),
+        &local_repos,
+        &manual_folders,
+        &aliases,
+        NOW_MS,
+    );
+    let paths: Vec<&str> = cards.iter().map(|c| c.canonical_path.as_str()).collect();
+    assert_eq!(paths, vec![real_c.as_str()]);
+}
+
 #[gpui::test]
 fn try_add_folder_path_rejects_agent_scratch_with_clear_error(cx: &mut gpui::TestAppContext) {
     let tmp = TempDir::new("manual-reject");

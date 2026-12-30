@@ -358,3 +358,79 @@ fn snapshots_drop_both_symlink_directions_to_and_from_scratch_through_commit() {
         );
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn snapshots_drop_process_temp_claude_scratchpad_symlink_to_real_repo_through_commit() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new("temp-claude-symlink");
+    let state_dir = tmp.state_dir();
+    let real_repo = tmp.path().join("home/projects/real-repo");
+    fs::create_dir_all(real_repo.join(".git")).expect("real repo");
+
+    let claude_tmp = TempClaudeDir::new();
+    let pad_parent = claude_tmp.0.join("project/session");
+    fs::create_dir_all(&pad_parent).expect("pad parent");
+    let pad_link = pad_parent.join("scratchpad");
+    symlink(&real_repo, &pad_link).expect("scratchpad->real symlink");
+
+    let t3_dir = tmp.path().join("t3-pad-sym");
+    let sql = format!(
+        "INSERT INTO projection_projects VALUES
+            ('p-pad', 'scratchpad', '{}', 'claude', '2026-04-01T10:00:00Z', '2026-04-01T10:00:00Z');
+         INSERT INTO projection_threads VALUES
+            ('t-pad', 'p-pad', 'Scratchpad symlink thread', 'claude', '2026-04-01T10:00:00Z', '2026-04-01T10:00:00Z');
+         INSERT INTO projection_thread_messages VALUES
+            ('m-pad', 't-pad', 'user', 'Note in scratchpad symlink', '2026-04-01T10:00:01Z');",
+        pstr(&pad_link),
+    );
+    write_t3_db(&t3_dir, "title", &sql);
+
+    let claude_dir = tmp.path().join("claude-pad-sym");
+    write_claude_session(
+        &claude_dir.join("projects/p1/s1.jsonl"),
+        "s-pad",
+        &pstr(&pad_link),
+        "Claude scratchpad symlink",
+    );
+
+    let codex_dir = tmp.path().join("codex-pad-sym");
+    write_codex_rollout(
+        &codex_dir.join("sessions/2026/04/01/r1.jsonl"),
+        "c-pad",
+        &pstr(&pad_link),
+        "Codex scratchpad symlink",
+    );
+
+    for (kind, dir) in [
+        (SourceKind::T3Code, &t3_dir),
+        (SourceKind::ClaudeCode, &claude_dir),
+        (SourceKind::Codex, &codex_dir),
+    ] {
+        let mut state = DaemonState::default();
+        let (preview_items, projects) = run_detached(&mut state, "env", chrono::Utc::now(), |tx| {
+            let (preview_items, _) = run_snapshot_wave(tx, kind, &pstr(dir), &state_dir)?;
+            let projects: Vec<v1::Project> = tx.rows::<v1::Project>().values().cloned().collect();
+            Ok((preview_items, projects))
+        })
+        .expect("run")
+        .expect("accepted");
+
+        assert!(
+            items_of_kind(&preview_items, "project").is_empty(),
+            "{kind:?} emitted project for temp-dir Claude scratchpad symlink"
+        );
+        let threads = items_of_kind(&preview_items, "thread");
+        assert_eq!(threads.len(), 1);
+        assert_eq!(threads[0].project_key, None);
+        assert_eq!(threads[0].workspace_root, None);
+        assert!(
+            projects
+                .iter()
+                .all(|p| p.workspace_ref.as_ref().map(|w| w.kind.as_str())
+                    == Some(IMPORTED_WORKSPACE_KIND)),
+            "{kind:?} created a bound project for temp-dir Claude scratchpad symlink: {projects:?}"
+        );
+    }
+}

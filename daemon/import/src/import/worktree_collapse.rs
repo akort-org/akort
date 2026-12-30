@@ -7,7 +7,7 @@ use std::path::Path;
 use akort_host_fs::discovery::{is_raw_project_key_title, normalize_workspace_key};
 use akort_host_fs::worktree::{
     GitCheckoutKind, ResolvedWorkspace, collect_known_workspace_roots, inspect_git_checkout,
-    is_agent_scratch_path, is_agent_scratch_workspace, is_ephemeral_worktree_path,
+    is_agent_scratch_spelling, is_agent_scratch_workspace, is_ephemeral_worktree_path,
     resolve_workspace_path, workspace_basename,
 };
 
@@ -62,7 +62,11 @@ pub(super) fn resolve_thread_workspaces(plan: &mut MigrationPlan) {
             thread.project_key = None;
             continue;
         };
-        let resolved = if thread.folder.as_deref().is_some_and(is_agent_scratch_path) {
+        let resolved = if thread
+            .folder
+            .as_deref()
+            .is_some_and(is_agent_scratch_spelling)
+        {
             ResolvedWorkspace::AgentScratch
         } else {
             resolved_cache
@@ -179,7 +183,7 @@ impl<'a> Resolver<'a> {
 }
 
 fn destination(flavor: SourceKind, folder: &str, known_roots: &[String]) -> Option<String> {
-    if is_agent_scratch_path(folder) {
+    if is_agent_scratch_spelling(folder) {
         return None;
     }
     let path = canonical_or_trimmed_cwd(folder)?;
@@ -264,7 +268,7 @@ pub(super) fn collapse_t3_projects(
     let mut normal = Vec::new();
     let mut worktrees = Vec::new();
     for proj in raw_projects {
-        if proj.folders.iter().any(|f| is_agent_scratch_path(f))
+        if proj.folders.iter().any(|f| is_agent_scratch_spelling(f))
             || proj
                 .workspace_root
                 .as_deref()
@@ -310,7 +314,7 @@ pub(super) fn collapse_t3_projects(
             collapsed_projects.push(proj);
             continue;
         };
-        let resolved = if proj.folders.iter().any(|f| is_agent_scratch_path(f)) {
+        let resolved = if proj.folders.iter().any(|f| is_agent_scratch_spelling(f)) {
             ResolvedWorkspace::AgentScratch
         } else {
             resolve_workspace_path(&ws, &known_roots)

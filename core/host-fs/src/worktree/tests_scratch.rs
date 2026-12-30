@@ -4,7 +4,11 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use super::ephemeral::{is_agent_scratch_norm_with_temp, resolve_workspace_path_inner};
+use super::ephemeral::{
+    is_agent_scratch_norm_with_temp, is_agent_scratch_path_builtin,
+    is_agent_scratch_spelling_with_temp, resolve_workspace_path_inner,
+    resolve_workspace_path_with_temp,
+};
 use super::tests::*;
 use super::*;
 
@@ -52,7 +56,7 @@ fn is_agent_scratch_path_matches_confirmed_layouts_and_rejects_lookalikes() {
         r"C:\Users\dev\AppData\Local\Temp\claude-0\proj\sess-4\scratchpad\sub",
         r"C:\Users\dev\APPDATA\LOCAL\TEMP\CLAUDE-0\proj\sess-4\SCRATCHPAD\sub",
     ] {
-        assert!(is_agent_scratch_path(ok), "expected scratch: {ok}");
+        assert!(is_agent_scratch_path_builtin(ok), "expected scratch: {ok}");
     }
 
     for no in [
@@ -77,7 +81,10 @@ fn is_agent_scratch_path_matches_confirmed_layouts_and_rejects_lookalikes() {
         r"C:\Users\dev\projects\scratch",
         r"C:\Users\dev\projects\claude-1\a\b\scratchpad",
     ] {
-        assert!(!is_agent_scratch_path(no), "expected non-scratch: {no}");
+        assert!(
+            !is_agent_scratch_path_builtin(no),
+            "expected non-scratch: {no}"
+        );
     }
 
     assert!(is_agent_scratch_norm_with_temp(
@@ -219,8 +226,26 @@ fn resolve_workspace_path_handles_both_symlink_directions_and_missing_leaf() {
         );
     }
 
-    assert!(!is_agent_scratch_path(&pstr(&aliased_repo)));
-    assert!(is_agent_scratch_path(&pstr(&scratch_link_to_real)));
+    assert!(!is_agent_scratch_spelling(&pstr(&aliased_repo)));
+    assert!(is_agent_scratch_spelling(&pstr(&scratch_link_to_real)));
+
+    // Injected custom temp root (e.g. TMPDIR=/srv/agent-temp) with scratchpad symlink -> real repo.
+    let custom_temp = tmp.0.join("agent-temp");
+    let pad_parent = custom_temp.join("claude-1000/project/session");
+    fs::create_dir_all(&pad_parent).unwrap();
+    let pad_link = pad_parent.join("scratchpad");
+    symlink(&real_repo, &pad_link).unwrap();
+    let custom_temp_s = pstr(&custom_temp);
+    let pad_link_s = pstr(&pad_link);
+    assert!(!is_agent_scratch_path_builtin(&pad_link_s));
+    assert!(is_agent_scratch_spelling_with_temp(
+        &pad_link_s,
+        &[custom_temp_s.as_str()]
+    ));
+    assert_eq!(
+        resolve_workspace_path_with_temp(&pad_link_s, &[], &[], &[custom_temp_s.as_str()]),
+        ResolvedWorkspace::AgentScratch
+    );
 
     let roots = collect_known_workspace_roots([
         pstr(&aliased_repo).as_str(),
