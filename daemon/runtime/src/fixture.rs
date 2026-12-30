@@ -208,6 +208,8 @@ fn pin(tx: &mut Tx, agent_id: &str, route: v1::RouteTarget, account_key: &str, g
         inference_slot_lease_id: None,
     };
     let pin_ref = record.r#ref.clone();
+    akort_daemon_authz::agent_tokens::record_issued_pin(tx, agent_id, generation)
+        .expect("a seeded pin records its issued generation");
     tx.put(record);
     if let Some(mut agent) = tx.get::<v1::Agent>(agent_id).cloned() {
         agent.pin_ref = pin_ref;

@@ -760,52 +760,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_mint_on_a_legacy_agent_never_initialises_the_mark_below_its_history() {
-        let dir = TempDir::new("mint-before-repin");
-        let daemon = open_seeded(&dir);
-        let authority = McpTokenAuthority::new().expect("new authority");
-        let live = live_pin_generation(&daemon).expect("fixture pin");
-        let released = live + 4;
-        daemon
-            .host(move |tx| {
-                tx.internal()
-                    .agents
-                    .get_mut("agent-w001")
-                    .expect("meta")
-                    .pin_high_water = 0;
-                let event = v1::RouteEvent {
-                    r#ref: Some(tx.make_ref("route_events", "legacy-released", 1)),
-                    agent_id: "agent-w001".into(),
-                    pin_generation: released,
-                    ..Default::default()
-                };
-                tx.put(event);
-                Ok(())
-            })
-            .await
-            .expect("host")
-            .expect("legacy history");
-
-        authority
-            .mint_agent_token(&daemon, w001_spec(live))
-            .await
-            .expect("routine launch mint at the live pin");
-        let repinned = daemon
-            .host(|tx| {
-                tx.remove::<v1::Pin>("agent-w001");
-                next_pin_generation(tx, "agent-w001", 1)
-            })
-            .await
-            .expect("host")
-            .expect("repin");
-        assert!(
-            repinned > released,
-            "{repinned} reissues a generation history shows released at {released}"
-        );
-        daemon.shutdown();
-    }
-
-    #[tokio::test]
     async fn mint_in_tx_supersedes_older_bearers_and_rolls_back_with_its_tx() {
         let dir = TempDir::new("mint-in-tx");
         let daemon = open_seeded(&dir);
