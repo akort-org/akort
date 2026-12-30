@@ -18,16 +18,36 @@ fn the_preset_runs_a_subcommand_of_akortd() {
 }
 
 #[test]
-fn a_missing_akortd_and_an_unsupported_platform_give_the_reason() {
-    let gone = prepare_preset_payload(Ok(PathBuf::from("/nowhere/akortd (deleted)")));
-    assert!(gone.unwrap_err().contains("/nowhere/akortd (deleted)"));
-    let refused = prepare_preset_payload(Err("why".to_owned()));
-    assert_eq!(refused.unwrap_err(), "why");
-    if cfg!(unix) {
-        assert!(own_binary().is_ok());
-    } else {
-        assert!(own_binary().unwrap_err().contains("not supported"));
-    }
+fn a_pool_without_akortd_leaves_the_preset_without_a_binary() {
+    let refused = prepare_preset_payload(served_binary(&ExternalMcpPool::new())).unwrap_err();
+    let reason = if cfg!(unix) { "without the akortd binary" } else { "not supported" };
+    assert!(refused.contains(reason), "{refused}");
+}
+
+#[cfg(unix)]
+#[test]
+fn the_preset_takes_the_path_or_the_failure_that_the_pool_has() {
+    use crate::harness::session_store::test_support::TempDir;
+    use crate::mcp::ExternalPoolConfig;
+
+    let dir = TempDir::new("preset-shared-path");
+    let (akortd, link) = (dir.0.join("akortd"), dir.0.join("link"));
+    std::fs::write(&akortd, "").unwrap();
+    std::os::unix::fs::symlink(&akortd, &link).unwrap();
+    let canonical = akortd.canonicalize().unwrap();
+    let pool =
+        ExternalMcpPool::with_config(ExternalPoolConfig::new().with_protected_executable(&link));
+    // The link now leads elsewhere, so a second lookup would give another path.
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(dir.0.join("other"), &link).unwrap();
+    assert_eq!(pool.protected_executable(), Ok(canonical.clone()));
+    let (binary, _, _) = prepare_preset_payload(served_binary(&pool)).unwrap();
+    assert_eq!(binary, canonical);
+
+    let pool =
+        ExternalMcpPool::with_config(ExternalPoolConfig::new().with_protected_executable(&link));
+    let reason = pool.protected_executable().unwrap_err();
+    assert_eq!(prepare_preset_payload(served_binary(&pool)), Err(reason));
 }
 
 #[cfg(unix)]

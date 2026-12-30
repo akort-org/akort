@@ -8,7 +8,8 @@ use crate::daemon::AkortDaemon;
 use crate::design::mcp::{ROOT_FLAG, SUBCOMMAND};
 use crate::harness::MCP_SERVER_GENERATION_META_PREFIX;
 use crate::mcp::pool::{
-    ConfigValue, ExternalMcpServerConfig, ExternalMcpTransport, MCP_SERVER_CONFIG_META_PREFIX,
+    ConfigValue, ExternalMcpPool, ExternalMcpServerConfig, ExternalMcpTransport,
+    MCP_SERVER_CONFIG_META_PREFIX,
 };
 pub use crate::preset_provenance::{
     AKORT_DESIGN_SERVER_KEY, MCP_BUILTIN_PRESET_META_PREFIX, PRESET_PROVENANCE_OWNER_MANAGED,
@@ -81,27 +82,28 @@ pub fn akort_design_server_config(akortd: &Path) -> ExternalMcpServerConfig {
     }
 }
 
-pub async fn register_builtin_akort_design_mcp(daemon: &AkortDaemon) -> AkortDesignMcpStatus {
-    register_builtin_akort_design_mcp_with(daemon, own_binary()).await
+/// Registers the binary that `pool` protects, so that the two cannot disagree about it.
+pub async fn register_builtin_akort_design_mcp(
+    daemon: &AkortDaemon,
+    pool: &ExternalMcpPool,
+) -> AkortDesignMcpStatus {
+    register_builtin_akort_design_mcp_with(daemon, served_binary(pool)).await
 }
 
-/// Why this platform or process cannot serve designs, or the path of akortd.
-fn own_binary() -> Result<PathBuf, String> {
+fn served_binary(pool: &ExternalMcpPool) -> Result<PathBuf, String> {
     if cfg!(not(unix)) {
         return Err(format!(
             "designs are not supported on {} yet: the design engine cannot confine itself to a folder there (UNSUPPORTED_PLATFORM_JAIL)",
             std::env::consts::OS
         ));
     }
-    std::env::current_exe().map_err(|error| format!("cannot locate the akortd binary: {error}"))
+    pool.protected_executable()
 }
 
 fn prepare_preset_payload(
     akortd: Result<PathBuf, String>,
 ) -> Result<(PathBuf, String, String), String> {
-    let akortd = akortd?;
-    let binary = std::fs::canonicalize(&akortd)
-        .map_err(|error| format!("akortd binary {} is unusable: {error}", akortd.display()))?;
+    let binary = akortd?;
     if binary.to_str().is_none() {
         return Err(format!(
             "the path of the akortd binary {} is not UTF-8",

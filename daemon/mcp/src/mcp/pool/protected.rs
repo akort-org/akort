@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Keeps akortd's own binary from running out of a workspace, which agents can write.
 
-use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::{Path, PathBuf, is_separator};
 
-use crate::containment::resolve_contained_executable;
+use akort_daemon_containment::exec_path::canonical_executable_file;
+
 use crate::mcp::McpError;
 
 #[cfg(all(test, unix))]
@@ -33,16 +33,26 @@ impl ProtectedExecutable {
         Self(located)
     }
 
-    /// `asked` is the command as configured and `program` what it resolved to, if it did.
-    fn check(
+    pub(super) fn path(&self) -> Result<PathBuf, String> {
+        self.0.clone()
+    }
+
+    /// `program` is what `command` resolves to; `None` if it does not, which the launch reports.
+    pub(super) fn guard(
         &self,
-        asked: &Path,
+        command: &str,
         program: Option<&Path>,
         workspace: &Path,
     ) -> Result<(), McpError> {
+        let workspace = &std::fs::canonicalize(workspace)
+            .map_err(|err| McpError::PermissionDenied(format!("workspace_path invalid: {err}")))?;
+        // A configured path counts too: the file may be missing, or swapped for a link.
+        let named = command
+            .contains(is_separator)
+            .then(|| workspace.join(command.trim()));
         match &self.0 {
             Ok(akortd) => {
-                let is_akortd = asked == akortd || program == Some(akortd);
+                let is_akortd = named.as_ref() == Some(akortd) || program == Some(akortd);
                 if is_akortd && akortd.starts_with(workspace) {
                     return Err(McpError::PermissionDenied(format!(
                         "akortd ({}) lies inside the workspace {}, where agents can replace it, so it does not serve tools there; \
@@ -66,21 +76,11 @@ impl ProtectedExecutable {
     }
 }
 
-/// The one resolution of `command`: the caller must launch exactly the returned path.
-pub(super) fn resolve_program(
-    protected: Option<&ProtectedExecutable>,
-    command: &str,
-    env: &BTreeMap<String, String>,
-    workspace: &Path,
-) -> Result<PathBuf, McpError> {
-    let workspace = std::fs::canonicalize(workspace)
-        .map_err(|err| McpError::PermissionDenied(format!("workspace_path invalid: {err}")))?;
-    let env_path = env.get("PATH").map(String::as_str);
-    let resolved = resolve_contained_executable(command, &workspace, env_path);
-    if let Some(protected) = protected {
-        // The configured path counts too: the file may be missing, or swapped for a link.
-        let asked = workspace.join(command.trim());
-        protected.check(&asked, resolved.as_deref().ok(), &workspace)?;
+/// What the system runs for an uncontained `command` in `cwd`: a path as it is, a bare name through `path`.
+pub(super) fn find_uncontained(command: &str, path: &str, cwd: &Path) -> Option<PathBuf> {
+    if command.contains(is_separator) {
+        return canonical_executable_file(&cwd.join(command)).ok();
     }
-    resolved.map_err(|err| McpError::PermissionDenied(err.to_string()))
+    std::env::split_paths(path)
+        .find_map(|folder| canonical_executable_file(&cwd.join(folder).join(command)).ok())
 }

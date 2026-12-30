@@ -1037,8 +1037,18 @@ pub fn prepare_contained_stdio_launch(
     state_dir: &Path,
     policy: &ContainmentPolicy,
 ) -> Result<ContainedStdioLaunch, McpError> {
-    let program = protected::resolve_program(None, command, env, workspace_path)?;
+    let program = resolve_contained(command, env, workspace_path)?;
     contain_program(key, program, env, workspace_path, state_dir, policy)
+}
+
+fn resolve_contained(
+    command: &str,
+    env: &BTreeMap<String, String>,
+    workspace_path: &Path,
+) -> Result<PathBuf, McpError> {
+    let env_path = env.get("PATH").map(String::as_str);
+    crate::containment::resolve_contained_executable(command, workspace_path, env_path)
+        .map_err(|err| McpError::PermissionDenied(err.to_string()))
 }
 
 /// `canonical_exe` is launched as it is, without another look at the command.
@@ -1092,13 +1102,6 @@ fn spawn_stdio_child(
     workspace_path: Option<&Path>,
     config: &ExternalPoolConfig,
 ) -> Result<Child, McpError> {
-    let program = match workspace_path {
-        Some(workspace) => {
-            let protected = config.protected_executable.as_ref();
-            protected::resolve_program(protected, command, env, workspace)?
-        }
-        None => PathBuf::from(command),
-    };
     if let Some(policy) = &config.containment {
         let Some(workspace_path) = workspace_path else {
             tracing::error!(server_key = %key.server_key, workspace_scope = %key.workspace_scope, "contained stdio MCP worker refused: workspace path not resolvable from canonical state");
@@ -1107,7 +1110,11 @@ fn spawn_stdio_child(
             ));
         };
         if let Some(state_dir) = &config.state_dir {
-            let launch = contain_program(key, program, env, workspace_path, state_dir, policy)?;
+            let program = resolve_contained(command, env, workspace_path);
+            if let Some(protected) = &config.protected_executable {
+                protected.guard(command, program.as_deref().ok(), workspace_path)?;
+            }
+            let launch = contain_program(key, program?, env, workspace_path, state_dir, policy)?;
             let io = SpawnIo {
                 stdin: Stdio::piped(),
                 stdout: Stdio::piped(),
@@ -1124,12 +1131,14 @@ fn spawn_stdio_child(
         }
     }
 
-    let mut cmd = Command::new(program);
-    // Programs such as busybox choose what to do by the name they were called with.
-    #[cfg(unix)]
-    cmd.arg0(command);
+    let mut cmd = Command::new(command);
     cmd.env_clear();
     let path_env = std::env::var("PATH").unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin".into());
+    if let (Some(protected), Some(workspace)) = (&config.protected_executable, workspace_path) {
+        let path = env.get("PATH").unwrap_or(&path_env);
+        let program = protected::find_uncontained(command, path, workspace);
+        protected.guard(command, program.as_deref(), workspace)?;
+    }
     cmd.env("PATH", path_env);
     cmd.envs(env);
     if let Some(workspace_path) = workspace_path {
@@ -1591,6 +1600,14 @@ impl ExternalMcpPool {
             reconciled: tokio::sync::watch::Sender::new(0),
             drained_generations: RwLock::new(HashMap::new()),
             claim_settlers: Arc::default(),
+        }
+    }
+
+    /// akortd's canonical path, resolved when the config was made; the preset registers this same value.
+    pub fn protected_executable(&self) -> Result<PathBuf, String> {
+        match &self.config.protected_executable {
+            Some(protected) => protected.path(),
+            None => Err("the MCP pool was set up without the akortd binary".to_owned()),
         }
     }
 

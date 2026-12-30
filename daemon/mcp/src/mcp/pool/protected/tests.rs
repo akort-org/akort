@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -8,7 +9,7 @@ use crate::daemon::Actor;
 use crate::harness::session_store::test_support::TempDir;
 use crate::harness::workspace::WorkspaceResolver;
 use crate::mcp::pool::{
-    ExternalMcpPool, ExternalMcpServerSpec, ExternalMcpTransport, ExternalPoolConfig,
+    ConfigValue, ExternalMcpPool, ExternalMcpServerSpec, ExternalMcpTransport, ExternalPoolConfig,
 };
 
 const SERVER: &str = r#"#!/bin/sh
@@ -36,11 +37,19 @@ fn config(workspace: &Path) -> ExternalPoolConfig {
 
 /// Starts `command` as a server of the workspace; the names of its tools, or the refusal.
 async fn launch(config: ExternalPoolConfig, command: &str) -> Result<Vec<String>, McpError> {
+    launch_with(config, command, BTreeMap::new()).await
+}
+
+async fn launch_with(
+    config: ExternalPoolConfig,
+    command: &str,
+    env: BTreeMap<String, ConfigValue>,
+) -> Result<Vec<String>, McpError> {
     let pool = ExternalMcpPool::with_config(config);
     let transport = ExternalMcpTransport::Stdio {
         command: command.to_owned(),
         args: Vec::new(),
-        env: BTreeMap::new(),
+        env,
     };
     pool.register_server(ExternalMcpServerSpec::new("probe", transport, "cred", "ws"))
         .unwrap();
@@ -110,8 +119,42 @@ async fn akortd_outside_and_other_servers_inside_the_workspace_start() {
         assert_eq!(tools, ["ext__probe__probe"], "{command}");
     }
     let missing = launch(protecting(), "./tools/missing").await.unwrap_err();
-    assert_eq!(missing.code(), "PERMISSION_DENIED");
-    assert!(missing.to_string().contains("does not exist"), "{missing}");
+    assert_eq!(missing.code(), "INTERNAL");
+}
+
+#[tokio::test]
+async fn an_uncontained_command_may_lead_out_of_the_workspace() {
+    let dir = TempDir::new("mcp-protected-parent");
+    let workspace = dir.0.join("ws");
+    std::fs::create_dir(&workspace).unwrap();
+    let akortd = dir.0.join("bin/akortd");
+    write_server(&akortd);
+    write_server(&dir.0.join("tools/server"));
+    let plain = config(&workspace);
+    for config in [plain.clone(), plain.with_protected_executable(&akortd)] {
+        let tools = launch(config, "../tools/server").await.unwrap();
+        assert_eq!(tools, ["ext__probe__probe"]);
+    }
+}
+
+#[tokio::test]
+async fn a_bare_name_is_judged_by_what_path_finds() {
+    let dir = TempDir::new("mcp-protected-bare");
+    let workspace = dir.0.join("ws");
+    let (akortd, other) = (workspace.join("akortd"), dir.0.join("bin/akortd"));
+    write_server(&akortd);
+    write_server(&other);
+    let with_path = |first: &str| {
+        let path = format!("{first}:/usr/bin:/bin");
+        let env = BTreeMap::from([("PATH".to_owned(), ConfigValue::Plain(path))]);
+        let config = config(&workspace).with_protected_executable(&akortd);
+        launch_with(config, "akortd", env)
+    };
+    let tools = with_path(other.parent().unwrap().to_str().unwrap()).await;
+    assert_eq!(tools.unwrap(), ["ext__probe__probe"]);
+    for inside in [workspace.to_str().unwrap(), "."] {
+        assert_refused(with_path(inside).await);
+    }
 }
 
 #[tokio::test]
