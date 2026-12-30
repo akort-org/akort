@@ -14,7 +14,6 @@ macro_rules! has_ref {
     };
 }
 has_ref!(
-    Project,
     ImportManifest,
     ImportItem,
     Mission,
@@ -30,14 +29,12 @@ has_ref!(
     Artifact,
     Chunk,
     Agent,
-    Milestone,
     Member,
     Watcher,
     WatcherRun,
     OwnedProcess,
     LogChunk,
     Edge,
-    StructuralChange,
     Finding,
     MilestoneSummary,
     ArchivedNode,
@@ -144,19 +141,12 @@ fn pr_id_in_project(w: &World, pr_id: &str, project_id: &str) -> bool {
             .is_some_and(|pr| pr_in_project(w, pr, project_id))
 }
 
-/// The daemon's `paging::backward` on SQL-backed lists: unknown directions are invalid, AROUND is unserved.
-pub(crate) fn check_sql_direction(window: Option<&v1::Window>) -> R<()> {
-    let Some(raw) = window.and_then(|w| w.direction) else {
-        return Ok(());
-    };
-    match v1::Direction::try_from(raw) {
-        Err(_) => Err(ClientError::InvalidArgument(
-            "window.direction is unknown".into(),
-        )),
-        Ok(v1::Direction::Around) => Err(ClientError::IncompatibleProtocol(
-            "DIRECTION_AROUND windows are not served yet; page forward from the anchor".into(),
-        )),
-        Ok(_) => Ok(()),
+/// The daemon's `paging::backward`: an unset direction pages forward and an unknown one is invalid.
+pub(crate) fn window_direction(window: Option<&v1::Window>) -> R<v1::Direction> {
+    match window.and_then(|w| w.direction) {
+        None => Ok(v1::Direction::Forward),
+        Some(raw) => v1::Direction::try_from(raw)
+            .map_err(|_| ClientError::InvalidArgument("window.direction is unknown".into())),
     }
 }
 
@@ -176,32 +166,7 @@ macro_rules! respond {
 }
 
 impl Shared {
-    pub(crate) fn list_projects(
-        &self,
-        req: v1::ListProjectsRequest,
-    ) -> R<v1::ListProjectsResponse> {
-        let w = self.world.lock();
-        let t = target(&req.window);
-        let project_id = t.project_id.as_deref().unwrap_or_default();
-        let scope = if project_id.is_empty() {
-            "projects".to_owned()
-        } else {
-            format!("projects:{project_id}")
-        };
-        let rows = w
-            .projects
-            .values()
-            .filter(|project| project_id.is_empty() || project.rid() == project_id)
-            .map(|project| Row::new(project.rid(), project.rid(), project.clone()))
-            .collect();
-        respond!(
-            ListProjectsResponse,
-            w.page(&scope, req.window.as_ref(), rows)?
-        )
-    }
-
     pub(crate) fn list_imports(&self, req: v1::ListImportsRequest) -> R<v1::ListImportsResponse> {
-        check_sql_direction(req.window.as_ref())?;
         let w = self.world.lock();
         let rows = w.import_manifest_rows();
         respond!(
@@ -220,7 +185,6 @@ impl Shared {
             .filter(|m| m.kind == "imports" && !m.id.is_empty())
             .map(|m| m.id.clone())
             .ok_or_else(|| ClientError::InvalidArgument("manifest_ref is required".into()))?;
-        check_sql_direction(req.window.as_ref())?;
         let w = self.world.lock();
         let scope = format!("import_items|{manifest_id}");
         let rows = w.import_item_rows(&manifest_id);
@@ -287,7 +251,7 @@ impl Shared {
     ) -> R<v1::ListTranscriptResponse> {
         if req.bounds.is_some() {
             return Err(ClientError::IncompatibleProtocol(
-                akort_proto::LIST_TRANSCRIPT_BOUNDS_NOT_SERVED.to_owned(),
+                "the shadow backend does not implement ListTranscript bounds".into(),
             ));
         }
         let w = self.world.lock();
@@ -634,31 +598,6 @@ impl Shared {
         )
     }
 
-    pub(crate) fn list_folded_milestones(
-        &self,
-        req: v1::ListFoldedMilestonesRequest,
-    ) -> R<v1::ListFoldedMilestonesResponse> {
-        let w = self.world.lock();
-        let project_id = window_project_id(&req.window);
-        let rows = w
-            .tree_milestones
-            .values()
-            .filter(|m| {
-                (req.root_id.is_empty() || m.root_agent_id == req.root_id)
-                    && agent_in_project(&w, &m.root_agent_id, project_id)
-            })
-            .map(|m| Row::new(m.rid(), m.rid(), m.clone()))
-            .collect();
-        respond!(
-            ListFoldedMilestonesResponse,
-            w.page(
-                &with_project_scope(format!("folded|{}", req.root_id), project_id),
-                req.window.as_ref(),
-                rows
-            )?
-        )
-    }
-
     pub(crate) fn list_wave_members(
         &self,
         req: v1::ListWaveMembersRequest,
@@ -812,37 +751,6 @@ impl Shared {
                 req.window.as_ref(),
                 rows
             )?
-        )
-    }
-
-    pub(crate) fn list_delta(&self, req: v1::ListDeltaRequest) -> R<v1::ListDeltaResponse> {
-        let w = self.world.lock();
-        let to = if req.to_structural_revision == 0 {
-            u64::MAX
-        } else {
-            req.to_structural_revision
-        };
-        let rows = w
-            .deltas
-            .values()
-            .filter(|d| {
-                d.structural_revision > req.from_structural_revision && d.structural_revision <= to
-            })
-            .map(|d| {
-                Row::new(
-                    format!("{:012}:{}", d.structural_revision, d.rid()),
-                    d.rid(),
-                    d.clone(),
-                )
-            })
-            .collect();
-        let scope = format!(
-            "delta|{}|{}",
-            req.from_structural_revision, req.to_structural_revision
-        );
-        respond!(
-            ListDeltaResponse,
-            w.page(&scope, req.window.as_ref(), rows)?
         )
     }
 

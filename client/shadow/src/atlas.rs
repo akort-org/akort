@@ -2,7 +2,9 @@
 
 use chrono::{DateTime, Duration, TimeZone, Utc};
 
-use super::world::{AccountRec, AgentRec, FallbackState, MissionRec, NodeRec, World, rref, ts};
+use super::world::{
+    AccountRec, AgentRec, FallbackState, MissionRec, NodeRec, QueuedSendRec, World, rref, ts,
+};
 use crate::v1;
 
 /// The one pasted code the demo host's sign-in page refuses; any other valid one signs in.
@@ -200,11 +202,8 @@ fn seed_environments(world: &mut World) {
                 route_ref: Some(rref("route", &format!("route-{id}"), 1, id)),
                 last_contact: ts(stale.unwrap_or(epoch_time())),
                 latency_ms: latency,
-                load_ref: Some(rref("load", &format!("load-{id}"), 1, id)),
                 active_roots: roots,
                 stale_since: stale.and_then(ts),
-                ram_high_watermark_pct: None,
-                idle_hibernate_secs: None,
             },
         );
     }
@@ -700,6 +699,7 @@ fn seed_mission_records(world: &mut World) {
                     title_locked_by_user: false,
                     last_title_regeneration_at_ms: 0,
                     target_folders: Vec::new(),
+                    owner_epoch: 1,
                 },
                 owner_epoch: 1,
                 execution_environment_id: env.to_owned(),
@@ -1041,6 +1041,15 @@ fn seed_coordinator(world: &mut World) {
         world
             .bodies
             .insert(body_id.clone(), text.as_bytes().to_vec());
+        world.queued_send_meta.insert(
+            id.to_owned(),
+            QueuedSendRec {
+                body: text.to_owned(),
+                citations: Vec::new(),
+                attachments: Vec::new(),
+                fresh_context: false,
+            },
+        );
         world.queue.insert(
             id.to_owned(),
             v1::QueueItem {
@@ -1192,28 +1201,6 @@ fn seed_coordinator(world: &mut World) {
             },
         );
     }
-    world.tree_milestones.insert(
-        "tree-milestone-01".to_owned(),
-        v1::Milestone {
-            r#ref: Some(rref("milestone", "tree-milestone-01", 1, ENV_LOCAL)),
-            root_agent_id: AGENT_COORDINATOR.to_owned(),
-            title: "01 Location events".to_owned(),
-            folded_count: 38,
-            evidence_ref: Some(rref("evidence", "evidence-w01", 1, ENV_LOCAL)),
-            folded_at: ts(at(9, 40)),
-        },
-    );
-    world.tree_milestones.insert(
-        "tree-milestone-02".to_owned(),
-        v1::Milestone {
-            r#ref: Some(rref("milestone", "tree-milestone-02", 1, ENV_LOCAL)),
-            root_agent_id: AGENT_COORDINATOR.to_owned(),
-            title: "02 Map prototype".to_owned(),
-            folded_count: 62,
-            evidence_ref: Some(rref("evidence", "evidence-w02", 1, ENV_LOCAL)),
-            folded_at: ts(at(10, 20)),
-        },
-    );
     world.watchers.insert(
         "watcher-prs".to_owned(),
         v1::Watcher {
@@ -1383,7 +1370,6 @@ fn node(
             structural_revision: 4,
             review_generation: 1,
             owner: owner.to_owned(),
-            owned_files_ref: Some(rref("owned_files", id, 1, ENV_LOCAL)),
             worktree_ref: Some(rref("worktree", &format!("wt-{id}"), 1, ENV_LOCAL)),
             exclusive_resource: None,
             reviewed_sha: None,
@@ -1516,17 +1502,6 @@ fn seed_plan(world: &mut World) {
             },
         );
     }
-    world.deltas.insert(
-        "delta-04".to_owned(),
-        v1::StructuralChange {
-            r#ref: Some(rref("structural_change", "delta-04", 1, ENV_LOCAL)),
-            structural_revision: 4,
-            kind: Some(v1::StructuralChangeKind::NodeAdded as i32),
-            subject: Some(rref("plan_node", NODE_FALLBACK_MARKER, 1, ENV_LOCAL)),
-            before_ref: None,
-            after_ref: Some(rref("plan_node", NODE_FALLBACK_MARKER, 2, ENV_LOCAL)),
-        },
-    );
     world.plan_milestones.insert(
         MILESTONE_01.to_owned(),
         v1::MilestoneSummary {
@@ -1732,7 +1707,6 @@ fn seed_prs(world: &mut World) {
                 base: "main".to_owned(),
                 branch: branch.to_owned(),
                 head_sha: head.to_owned(),
-                checks_ref: Some(rref("pr_checks", id, 1, ENV_LOCAL)),
                 unresolved_count: unresolved,
                 queue_state: Some(v1::MergeQueueState::NotQueued as i32),
                 gate_ref: (!lane.is_empty()).then(|| rref("lane_gate", lane, 1, ENV_LOCAL)),
@@ -2440,7 +2414,6 @@ fn seed_leases(world: &mut World) {
                 holder_id: holder.to_owned(),
                 fence: 1,
                 acquired_at: ts(at(10, 30)),
-                revoking: false,
                 phase: None,
                 plan_node_id: String::new(),
                 state: None,

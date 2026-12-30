@@ -259,7 +259,6 @@ pub(crate) struct World {
     pub artifacts: BTreeMap<String, v1::Artifact>,
     pub bodies: BTreeMap<String, Vec<u8>>,
     pub staged: BTreeMap<String, StagedBatch>,
-    pub tree_milestones: BTreeMap<String, v1::Milestone>,
     pub watchers: BTreeMap<String, v1::Watcher>,
     pub watcher_runs: BTreeMap<String, v1::WatcherRun>,
     pub processes: BTreeMap<String, v1::OwnedProcess>,
@@ -270,7 +269,6 @@ pub(crate) struct World {
 
     pub nodes: BTreeMap<String, NodeRec>,
     pub edges: BTreeMap<String, v1::Edge>,
-    pub deltas: BTreeMap<String, v1::StructuralChange>,
     pub findings: BTreeMap<String, v1::Finding>,
     pub plan_milestones: BTreeMap<String, v1::MilestoneSummary>,
     pub archived: BTreeMap<String, v1::ArchivedNode>,
@@ -1104,10 +1102,7 @@ impl World {
         let bound_scope = format!("{scope}|{filter}");
         let scope_hash = staging::digest(bound_scope.as_bytes());
         let scope_hash = &scope_hash[scope_hash.len() - 12..];
-        let requested_direction = w
-            .direction
-            .and_then(|d| v1::Direction::try_from(d).ok())
-            .unwrap_or(v1::Direction::Forward);
+        let requested_direction = super::lists::window_direction(window)?;
         let (cut, direction, last) = if page.page_token.is_empty() {
             (self.resolve_window(window)?, requested_direction, None)
         } else {
@@ -1134,32 +1129,16 @@ impl World {
             (cut, direction, Some((*last).to_owned()))
         };
         let total = rows.len() as u64;
-        let anchor_index = w
-            .anchor_id
-            .as_ref()
-            .and_then(|anchor| rows.iter().position(|row| &row.id == anchor));
-        let (start, end, has_more, forward) = match (direction, last) {
-            (v1::Direction::Backward, last) => {
-                let end = match (last, anchor_index) {
-                    (Some(last), _) => rows.partition_point(|row| row.key < last),
-                    (None, Some(i)) => i + 1,
-                    (None, None) => rows.len(),
-                };
+        let (start, end, has_more, forward) = match direction {
+            v1::Direction::Backward => {
+                let end = last.map_or(rows.len(), |last| {
+                    rows.partition_point(|row| row.key < last)
+                });
                 let start = end.saturating_sub(size);
                 (start, end, start > 0, false)
             }
-            (v1::Direction::Around, None) => {
-                let center = anchor_index.unwrap_or(0);
-                let start = center.saturating_sub(size / 2);
-                let end = (start + size).min(rows.len());
-                (start, end, end < rows.len(), true)
-            }
-            (_, last) => {
-                let start = match (last, anchor_index) {
-                    (Some(last), _) => rows.partition_point(|row| row.key <= last),
-                    (None, Some(i)) => i,
-                    (None, None) => 0,
-                };
+            v1::Direction::Forward => {
+                let start = last.map_or(0, |last| rows.partition_point(|row| row.key <= last));
                 let end = (start + size).min(rows.len());
                 (start, end, end < rows.len(), true)
             }
