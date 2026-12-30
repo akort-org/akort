@@ -2,9 +2,7 @@ use akort_proto::v1;
 
 use crate::daemon::{AkortDaemon, DaemonConfig};
 use crate::fsutil::strip_windows_verbatim;
-use crate::projects::{
-    project_tracked_folder_paths, resolve_project_root, update_project, upsert_project,
-};
+use crate::projects::{resolve_project_root_with_workspaces, update_project, upsert_project};
 use crate::test_support::TempDir;
 
 fn meta(project_id: Option<&str>, expected_revision: u64) -> Option<v1::CommandMeta> {
@@ -65,9 +63,17 @@ async fn upsert_update_archive_and_root_resolution() {
             assert_eq!(updated.revision, 2);
             assert!(tx.get::<v1::Mission>("m-1").is_some());
             let proj = tx.get::<v1::Project>("proj-alpha").unwrap();
-            assert_eq!(project_tracked_folder_paths(proj), vec![alpha_str.clone()]);
+            let folders = &proj.settings.as_ref().unwrap().tracked_folders;
+            let paths: Vec<_> = folders.iter().map(|f| f.path.clone()).collect();
+            assert_eq!(paths, vec![alpha_str.clone()]);
             assert_eq!(
-                resolve_project_root(tx.state(), Some(tx.sql()), &state_root, "proj-alpha"),
+                resolve_project_root_with_workspaces(
+                    tx.state(),
+                    Some(tx.sql()),
+                    None,
+                    &state_root,
+                    "proj-alpha"
+                ),
                 Some(alpha.clone())
             );
             assert!(

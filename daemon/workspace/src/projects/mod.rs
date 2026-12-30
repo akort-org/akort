@@ -449,15 +449,6 @@ pub fn eligible_project_folders(
     folders
 }
 
-pub fn resolve_project_root(
-    state: &DaemonState,
-    ledger: Option<&Connection>,
-    state_dir: &Path,
-    project_id: &str,
-) -> Option<PathBuf> {
-    resolve_project_root_with_workspaces(state, ledger, None, state_dir, project_id)
-}
-
 pub fn resolve_project_root_with_workspaces(
     state: &DaemonState,
     ledger: Option<&Connection>,
@@ -505,14 +496,6 @@ pub fn resolve_project_root_with_workspaces(
     }
 
     None
-}
-
-pub fn project_tracked_folder_paths(project: &v1::Project) -> Vec<String> {
-    project
-        .settings
-        .as_ref()
-        .map(|s| s.tracked_folders.iter().map(|f| f.path.clone()).collect())
-        .unwrap_or_default()
 }
 
 #[cfg(test)]
