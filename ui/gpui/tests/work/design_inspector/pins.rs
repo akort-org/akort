@@ -34,7 +34,7 @@ fn a_note_lands_where_the_owner_clicked(cx: &mut TestAppContext) {
     let pin = place_note(&mut bench, [140.0, 134.0]);
     assert_at(&pin, [140.0, 134.0]);
     assert_eq!(pin.artboard_id, "home");
-    assert_eq!(pin.layer_id.as_deref(), Some("chip"));
+    assert_eq!(pin.layer_id.as_deref(), Some("home/card/chip"));
     assert_eq!(pin.layer_kind, Some(LayerKind::Shape));
     let chip = PageRect {
         x: 128.0,
@@ -63,14 +63,14 @@ fn a_note_lands_where_the_owner_clicked(cx: &mut TestAppContext) {
 fn a_click_in_the_layer_list_puts_the_note_in_the_middle_of_the_layer(cx: &mut TestAppContext) {
     let mut bench = Bench::reviewing(cx, &first_design());
     bench.click("design-pin-mode");
-    bench.click("design-layer-chip");
+    bench.click("design-layer-home/card/chip");
     let pin = bench.ui(|ui| ui.pending_pin.clone()).expect("a note");
     assert_eq!((pin.x, pin.y), (148.0, 136.0));
-    assert_eq!(pin.layer_id.as_deref(), Some("chip"));
+    assert_eq!(pin.layer_id.as_deref(), Some("home/card/chip"));
 
     bench.click("design-inspect-mode");
     assert_eq!(bench.ui(|ui| ui.pending_pin.clone()), None);
-    bench.click("design-layer-title");
+    bench.click("design-layer-home/card/title");
     assert_eq!(bench.ui(|ui| ui.pending_pin.clone()), None);
 }
 

@@ -113,9 +113,9 @@ fn click_layer(bench: &mut Bench<'_>, at: Point<Pixels>) -> Option<String> {
 fn the_pointer_finds_the_layer_that_is_painted_there(cx: &mut TestAppContext) {
     let mut bench = Bench::reviewing(cx, &first_design());
     let places = [
-        ([140.0, 134.0], Some("chip")),
-        ([135.0, 85.0], Some("title")),
-        ([300.0, 180.0], Some("card")),
+        ([140.0, 134.0], Some("home/card/chip")),
+        ([135.0, 85.0], Some("home/card/title")),
+        ([300.0, 180.0], Some("home/card")),
         ([450.0, 300.0], None),
     ];
     for (at, layer) in places {
@@ -140,14 +140,14 @@ fn the_empty_corners_around_a_rotated_layer_do_not_count(cx: &mut TestAppContext
     let mut bench = Bench::reviewing(cx, &design);
     let loaded = bench.ui(|ui| ui.fetch_state.design().cloned());
     let loaded = loaded.expect("the design is loaded");
-    let layer = loaded.scene.artboards[0].layer("turned").expect("listed");
+    let layer = loaded.scene.artboards[0].layer("home/turned").expect("listed");
     let around = layer.bounds.expect("placed");
     assert!(around.width > 140.0, "{around:?}");
     let (left, top) = (around.x as f32, around.y as f32);
     let half = around.width as f32 / 2.0;
 
     let middle = bench.on_home([left + half, top + half]);
-    assert_eq!(click_layer(&mut bench, middle).as_deref(), Some("turned"));
+    assert_eq!(click_layer(&mut bench, middle).as_deref(), Some("home/turned"));
     let corner = bench.on_home([left + 10.0, top + 10.0]);
     assert_eq!(click_layer(&mut bench, corner), None);
 }
@@ -155,16 +155,16 @@ fn the_empty_corners_around_a_rotated_layer_do_not_count(cx: &mut TestAppContext
 #[gpui::test]
 fn collapsing_a_layer_hides_its_rows_but_nothing_on_the_canvas(cx: &mut TestAppContext) {
     let mut bench = Bench::reviewing(cx, &first_design());
-    assert!(bench.has("design-layer-title") && bench.has("design-layer-chip"));
-    bench.click("design-toggle-card");
-    assert!(bench.has("design-layer-card"));
-    assert!(!bench.has("design-layer-title") && !bench.has("design-layer-chip"));
+    assert!(bench.has("design-layer-home/card/title") && bench.has("design-layer-home/card/chip"));
+    bench.click("design-toggle-home/card");
+    assert!(bench.has("design-layer-home/card"));
+    assert!(!bench.has("design-layer-home/card/title") && !bench.has("design-layer-home/card/chip"));
 
     let title = bench.on_home([135.0, 85.0]);
-    assert_eq!(click_layer(&mut bench, title).as_deref(), Some("title"));
+    assert_eq!(click_layer(&mut bench, title).as_deref(), Some("home/card/title"));
 
-    bench.click("design-toggle-card");
-    assert!(bench.has("design-layer-title") && bench.has("design-layer-chip"));
+    bench.click("design-toggle-home/card");
+    assert!(bench.has("design-layer-home/card/title") && bench.has("design-layer-home/card/chip"));
 }
 
 #[gpui::test]
@@ -215,7 +215,7 @@ fn details_and_the_standalone_inspector_show_a_loaded_design(cx: &mut TestAppCon
         bench.click(CANVAS);
         bench.write(PIN_INPUT, "Make this larger");
         assert!(bench.has("design-pin-send"));
-        bench.click("design-layer-chip");
+        bench.click("design-layer-home/card/chip");
         assert!(bench.has(CANVAS) && bench.has("design-selected-layer-card"));
     }
 }
