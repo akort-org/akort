@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Wave 4B §3: the unified account pool over the real `account_sources` schema (0012).
+//! Wave 4B §3: the unified account pool over the real `account_sources` schema.
 
 #[cfg(target_os = "linux")]
 use std::collections::BTreeMap;
@@ -3081,7 +3081,7 @@ async fn f292_f401_persisted_local_home_pins_catch_restart_swaps_and_backfill_le
         }
     )));
 
-    // Legacy unpinned 0012 row: first verification backfills all three columns without a generation bump.
+    // Unpinned row: first verification backfills all three columns without a generation bump.
     let legacy_env = Env::new("pool-f292-legacy");
     let (pool, conn) = (legacy_env.pool(), legacy_env.open());
     let home = pool.prepare_local_home("claude", "legacy").unwrap();

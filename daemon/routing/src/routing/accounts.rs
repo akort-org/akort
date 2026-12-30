@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Unified priority-ordered provider account pool over `account_sources` (migration 0012); every call nests a savepoint in the caller's transaction.
+//! Unified priority-ordered provider account pool over `account_sources`; every call nests a savepoint in the caller's transaction.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -1715,7 +1715,7 @@ impl AccountPool {
             other => (other.clone(), None),
         };
         let (owner, _) = binding.refresh_owner();
-        // F169: the wire validator owns the one base_url authority rule the 0013 trigger mirrors.
+        // F169: the wire validator owns the one base_url authority rule the schema trigger mirrors.
         akort_proto::validate_account_source(&v1::AccountSource {
             kind: Some(binding.kind() as i32),
             harness_key: account.provider.clone(),
@@ -1914,7 +1914,7 @@ pub fn set_priority(
 const COLUMNS: &str = "account_id, provider, provider_account_id, source_kind, priority, enabled,
     home_path, base_url, secret_ref, generation, label";
 
-/// Mirrors the 0015 `account_sources.label` CHECK.
+/// Mirrors the `account_sources.label` CHECK.
 const MAX_LABEL_BYTES: usize = 256;
 
 #[doc(hidden)]
@@ -2136,7 +2136,7 @@ fn ensure_not_moving(sql: &Connection, account: &AccountSource) -> Result<(), Ac
     Ok(())
 }
 
-/// A CLIProxy account's `account_id` is its CLIProxy `auth_index`, immutable by the 0012 trigger.
+/// A CLIProxy account's `account_id` is its CLIProxy `auth_index`, immutable by trigger.
 fn proxy_origin(base_url: &str) -> Result<String, AccountError> {
     CliProxyEndpoint::parse(base_url)
         .map(|endpoint| endpoint.origin())
@@ -2406,7 +2406,7 @@ fn insert(
     Ok(())
 }
 
-/// Writes a binding, bumping the generation exactly when it changed (the 0012 trigger requires it).
+/// Writes a binding, bumping the generation exactly when it changed (the schema trigger requires it).
 fn write_binding(
     sql: &Connection,
     current: &AccountSource,

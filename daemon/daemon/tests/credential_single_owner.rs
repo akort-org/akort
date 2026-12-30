@@ -1392,7 +1392,7 @@ async fn static_class_cannot_carry_an_oauth_bearer() {
         .await
         .expect("writer")
         .expect("query");
-    assert!(rewrite, "the 0010 trigger fixes the class");
+    assert!(rewrite, "the trigger fixes the class");
 
     // D9 on the consumer: an opted-in consumer that lost its vault refuses installation.
     let push = a

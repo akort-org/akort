@@ -31,7 +31,7 @@ impl HomePin {
         serde_json::to_string(&self.chain).expect("integer pairs serialize")
     }
 
-    /// The pin a row stores, or `None` for a non-Local or legacy 0012 row.
+    /// The pin a row stores, or `None` for a non-Local or unpinned row.
     pub(super) fn load(sql: &Connection, account_id: &str) -> Result<Option<Self>, AccountError> {
         let row: Option<(Option<i64>, Option<i64>, Option<String>)> = sql
             .query_row(

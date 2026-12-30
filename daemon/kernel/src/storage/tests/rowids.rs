@@ -273,7 +273,9 @@ fn no_write_replaces_a_row_of_a_table_without_a_rowid() {
             .map(|change| format!("UPDATE {table} SET {change}"));
         for sql in inserts.chain(updates) {
             let error = conn.execute(&sql, []).expect_err(&sql);
-            let code = error.sqlite_error().map(|error| error.extended_code);
+            let code = error
+                .sqlite_error()
+                .map(|error| i32::from(error.extended_code));
             assert!(
                 matches!(
                     code,

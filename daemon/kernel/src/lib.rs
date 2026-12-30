@@ -62,7 +62,7 @@ mod authz {
     };
 }
 mod daemon {
-    pub(crate) use crate::identity::{PeerTransport, credential_digest};
+    pub(crate) use crate::identity::PeerTransport;
     #[cfg(unix)]
     pub(crate) use crate::ipc::UNIX_SOCKET_FILE;
 }

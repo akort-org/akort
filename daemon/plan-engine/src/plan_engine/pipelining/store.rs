@@ -1,4 +1,4 @@
-//! The only writer of the 0019 tables: each mutation updates SQL and the in-memory mirror together.
+//! The only writer of the pipelining tables: each mutation updates SQL and the in-memory mirror together.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;

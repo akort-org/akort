@@ -1,4 +1,4 @@
-//! ROI telemetry writers (migration 0007 tables) and the server-side `GetMissionRoiSummary`.
+//! ROI telemetry writers and the server-side `GetMissionRoiSummary`.
 // Review and guardrail producers land with the Track A/B decisions.
 #![allow(dead_code)]
 

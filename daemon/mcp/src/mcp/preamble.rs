@@ -992,7 +992,7 @@ fn classify_event(
             "devices" | "agent_tokens" => {
                 let affects_self = r.id == ctx.device_id
                     || r.id == ctx.agent_id
-                    || scope.is_some_and(|s| s.entities.iter().any(|e| e == &ctx.agent_id));
+                    || scope.entities.contains(&ctx.agent_id);
                 if !affects_self {
                     return None;
                 }
@@ -1003,11 +1003,10 @@ fn classify_event(
                 )))
             }
             "leases" => {
-                let affects_self = scope.is_some_and(|s| {
-                    s.entities
-                        .iter()
-                        .any(|e| e == &ctx.agent_id || ctx.owned_lanes.contains(e))
-                });
+                let affects_self = scope
+                    .entities
+                    .iter()
+                    .any(|e| e == &ctx.agent_id || ctx.owned_lanes.contains(e));
                 if !affects_self {
                     return None;
                 }

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Track 4B §1: strict model and quota governance over the 0012 approval tables.
+//! Track 4B §1: strict model and quota governance over the approval tables.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};

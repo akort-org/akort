@@ -84,7 +84,7 @@ pub struct AccountRow {
     pub old_token_digest: Option<Vec<u8>>,
     pub purge_proof: Option<Vec<u8>>,
     pub updated_at_ms: i64,
-    /// `static` or `oauth_lease`; fixed at enrollment (0010 trigger).
+    /// `static` or `oauth_lease`; fixed at enrollment (by trigger).
     pub kind: String,
     pub token_revision: u64,
     pub activation_acked_at_ms: Option<i64>,

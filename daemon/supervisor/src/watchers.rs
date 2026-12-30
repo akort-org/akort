@@ -11,7 +11,7 @@ use crate::mission::watchers::{
 use crate::mission::waves::wake_if_idle;
 use crate::state::ref_id;
 
-/// Cursors for watchers enabled before 0005 cursors existed, so `run_due` sees every enabled watcher.
+/// Inserts a cursor for each enabled watcher that has none, so `run_due` sees every enabled watcher.
 pub(crate) async fn bootstrap_cursors(daemon: &AkortDaemon) -> Result<(), Status> {
     let enabled: Vec<(String, String, u64)> = daemon.read(|s| {
         s.rows::<v1::Watcher>()

@@ -91,7 +91,7 @@ fn stage_update_resume_rows(
     entries: &[UpdateResumeEntry],
     listed_at_ms: i64,
 ) -> Result<(), DaemonError> {
-    // 0012/0013 refuse a replacing INSERT with RAISE(ABORT), which INSERT OR IGNORE does not suppress.
+    // The tables' triggers refuse a replacing INSERT with RAISE(ABORT), which INSERT OR IGNORE does not suppress.
     tx.sql.execute(
         "INSERT INTO update_activations (update_id, listed_at_ms)
          SELECT ?1, ?2 WHERE NOT EXISTS (SELECT 1 FROM update_activations WHERE update_id = ?1)",
@@ -159,7 +159,7 @@ pub fn put_update_resume_entries(
     })?
 }
 
-/// Idempotently imports a handoff into the 0012+ tables honoring its recorded commit and resume times; returns the agents still pending.
+/// Idempotently imports a handoff into the update tables honoring its recorded commit and resume times; returns the agents still pending.
 pub fn import_update_resume_handoff(
     tx: &mut Tx<'_>,
     update_id: &str,
