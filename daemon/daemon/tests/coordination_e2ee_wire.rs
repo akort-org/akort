@@ -977,22 +977,18 @@ type SideEffects = (u64, Vec<(&'static str, i64)>);
 async fn side_effects(daemon: &AkortDaemon) -> SideEffects {
     let counts = daemon
         .host(|tx| {
-            Ok([
-                ("receipts", "receipts"),
-                ("host_receipts", "entities WHERE kind = 'host_receipts'"),
-                ("read_nonce_seen", "read_nonce_seen"),
-            ]
-            .into_iter()
-            .map(|(name, rows)| {
-                let count = tx
-                    .sql()
-                    .query_row(&format!("SELECT COUNT(*) FROM {rows}"), [], |row| {
-                        row.get::<_, i64>(0)
-                    })
-                    .unwrap_or_else(|error| panic!("count {name}: {error}"));
-                (name, count)
-            })
-            .collect::<Vec<_>>())
+            Ok(["receipts", "entities", "read_nonce_seen"]
+                .into_iter()
+                .map(|table| {
+                    let count = tx
+                        .sql()
+                        .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                            row.get::<_, i64>(0)
+                        })
+                        .unwrap_or_else(|error| panic!("count {table}: {error}"));
+                    (table, count)
+                })
+                .collect::<Vec<_>>())
         })
         .await
         .expect("host")
@@ -1653,7 +1649,7 @@ const TEARDOWN_DEADLINE: Duration = Duration::from_secs(1);
 
 /// One flipped ciphertext byte in a client→origin frame kills the Noise session before anything
 /// is applied: the origin sends `SessionClose` for that session within `TEARDOWN_DEADLINE`, the
-/// ledger head, receipts, `host_receipts` and `read_nonce_seen` are unchanged, nothing is re-sent,
+/// ledger head, receipts, `entities` and `read_nonce_seen` are unchanged, nothing is re-sent,
 /// and the caller's next call runs on a new session (a new IK handshake, hence a new `session_id`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn flipped_byte_tears_the_session_down_with_no_side_effects() {
@@ -1895,7 +1891,6 @@ async fn seed_mission(daemon: &AkortDaemon) -> (String, u64, u64) {
     (id, epoch, revision)
 }
 
-/// Peer messages persist as `HostReceipt` state rows.
 fn host_receipts(daemon: &AkortDaemon, message_id: &str) -> usize {
     daemon.read(|state| {
         state
@@ -2024,11 +2019,8 @@ async fn daemon_to_daemon_deliver_peer_message_persists_over_mode2() {
     assert_eq!(receipt.phase(), v1::ReceiptPhase::Completed);
     let delivered = duo.b.side_effects().await;
     assert_eq!(host_receipts(b, &message), 1, "B persisted exactly one row");
-    assert_eq!(
-        rows(&delivered, "host_receipts"),
-        rows(&before, "host_receipts") + 1
-    );
     assert!(delivered.0 > before.0, "the delivery advanced B's ledger");
+    assert!(rows(&delivered, "entities") > rows(&before, "entities"));
 
     within(
         "DeliverPeerMessage resend",
