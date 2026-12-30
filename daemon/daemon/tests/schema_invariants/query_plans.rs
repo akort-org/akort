@@ -1,6 +1,6 @@
 use rusqlite::Connection;
 
-use super::peer_lane_support::fresh_db;
+use super::support::fresh_db;
 
 fn plan(conn: &Connection, sql: &str) -> String {
     conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
@@ -22,7 +22,7 @@ fn assert_uses(conn: &Connection, sql: &str, index: &str) {
 
 #[tokio::test]
 async fn gc_scan_uses_the_partial_index() {
-    let (_dir, conn) = fresh_db("migration-0011-explain-gc");
+    let (_dir, conn) = fresh_db("query-plan-gc");
     assert_uses(
         &conn,
         "SELECT dispatch_id, attempt_id FROM quarantine_attempts
@@ -35,7 +35,7 @@ async fn gc_scan_uses_the_partial_index() {
 
 #[tokio::test]
 async fn active_dispatch_scan_uses_the_state_index() {
-    let (_dir, conn) = fresh_db("migration-0011-explain-state");
+    let (_dir, conn) = fresh_db("query-plan-state");
     assert_uses(
         &conn,
         "SELECT dispatch_id FROM remote_dispatches
@@ -46,7 +46,7 @@ async fn active_dispatch_scan_uses_the_state_index() {
 
 #[tokio::test]
 async fn wip_gc_scan_uses_the_partial_index() {
-    let (_dir, conn) = fresh_db("migration-0011-explain-wip");
+    let (_dir, conn) = fresh_db("query-plan-wip");
     assert_uses(
         &conn,
         "SELECT dispatch_id FROM remote_dispatches
@@ -59,7 +59,7 @@ async fn wip_gc_scan_uses_the_partial_index() {
 
 #[tokio::test]
 async fn held_slot_scan_uses_the_partial_index() {
-    let (_dir, conn) = fresh_db("migration-0011-explain-slot");
+    let (_dir, conn) = fresh_db("query-plan-slot");
     assert_uses(
         &conn,
         "SELECT dispatch_id FROM dispatch_worktrees WHERE slot_released_at_ms IS NULL AND slot_id <> ''",
@@ -69,7 +69,7 @@ async fn held_slot_scan_uses_the_partial_index() {
 
 #[tokio::test]
 async fn unproven_command_scan_uses_the_partial_index() {
-    let (_dir, conn) = fresh_db("migration-0011-explain-unproven");
+    let (_dir, conn) = fresh_db("query-plan-unproven");
     assert_uses(
         &conn,
         "SELECT command_id FROM remote_commands
@@ -77,5 +77,3 @@ async fn unproven_command_scan_uses_the_partial_index() {
         "remote_commands_unproven_idx",
     );
 }
-
-pub(crate) type Rows = Vec<Vec<rusqlite::types::Value>>;

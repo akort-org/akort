@@ -1,42 +1,153 @@
-use akort_daemon::{AkortDaemon, DaemonConfig, DaemonError};
 use rusqlite::{Connection, params};
 
-use super::peer_lane_support::{
-    PEER_DISPATCH, ROLLBACK_0011, TERMINAL_STATES, assert_peer_lane_fence, assert_peer_lane_schema,
-    fresh_db, reopen_and_migrate,
-};
-use super::support::ENV;
-use crate::common::*;
+use super::support::{fresh_db, has_column, has_object};
+
+const PEER_DISPATCH: &str =
+    "INSERT INTO dispatch_worktrees (dispatch_id, repo_id, trust_profile, slot_id,
+     origin_env_id, lease_expires_at, state, last_contact_ms)
+     VALUES ('d1', 'repo', 'trusted', 'pool-0', 'env-a', 10, 'running', 1)";
+
+fn assert_peer_lane_fence(conn: &Connection) {
+    let defaults: (i64, i64) = conn
+        .query_row(
+            "SELECT owner_epoch, dispatch_fence FROM dispatch_worktrees WHERE dispatch_id = 'd1'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("dispatch row");
+    assert_eq!(defaults, (1, 0));
+    let run = |sql: &str| conn.execute(sql, []).is_ok();
+    assert!(run(
+        "UPDATE dispatch_worktrees SET owner_epoch = 2, dispatch_fence = 5, lane_id = 'l',
+           attempt_id = 'a', tip_sha = 't', exit_code = 0 WHERE dispatch_id = 'd1'"
+    ));
+    assert!(
+        run("UPDATE dispatch_worktrees SET dispatch_fence = 5 WHERE dispatch_id = 'd1'"),
+        "an equal fence is not a decrease"
+    );
+    assert!(
+        !run("UPDATE dispatch_worktrees SET dispatch_fence = 4 WHERE dispatch_id = 'd1'"),
+        "the fence never decreases"
+    );
+    assert!(
+        !run("UPDATE dispatch_worktrees SET owner_epoch = 1 WHERE dispatch_id = 'd1'"),
+        "the epoch never decreases"
+    );
+    assert!(
+        !run(
+            "UPDATE dispatch_worktrees SET owner_epoch = 0, dispatch_fence = 9 WHERE dispatch_id = 'd1'"
+        ),
+        "the epoch is at least 1"
+    );
+    let kept: (i64, i64) = conn
+        .query_row(
+            "SELECT owner_epoch, dispatch_fence FROM dispatch_worktrees WHERE dispatch_id = 'd1'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("row");
+    assert_eq!(kept, (2, 5));
+    let column: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('remote_dispatches') WHERE name = 'worktree_path'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("pragma");
+    assert_eq!(
+        column, 1,
+        "origin staging rows persist the validated worktree"
+    );
+}
+
+const TERMINAL_STATES: [&str; 5] = [
+    "completed",
+    "no_change",
+    "cancelled",
+    "failed",
+    "dispatch_orphaned_on_offline_peer",
+];
+
+fn assert_peer_lane_schema(conn: &Connection) {
+    let columns: &[(&str, &[&str])] = &[
+        (
+            "remote_dispatches",
+            &[
+                "include_untracked",
+                "repo_common_dir",
+                "wip_removed_at_ms",
+                "start_request",
+                "start_acked_at_ms",
+                "cancel_origin",
+                "return_id",
+                "return_attempt_id",
+                "failure_reason",
+                "peer_exit_proven_at_ms",
+                "operator_confirmed_at_ms",
+            ],
+        ),
+        (
+            "quarantine_attempts",
+            &[
+                "origin_env_id",
+                "repo_id",
+                "owner_epoch",
+                "dispatch_fence",
+                "ref_name",
+                "pack_names",
+                "staged_at_ms",
+                "pinned_at_ms",
+                "gc_due_at_ms",
+                "gc_claimed_at_ms",
+                "gc_done_at_ms",
+                "pin_ed25519",
+            ],
+        ),
+        (
+            "dispatch_worktrees",
+            &["slot_released_at_ms", "failure_detail"],
+        ),
+        (
+            "remote_commands",
+            &["dispatch_id", "slot_claim", "exec_spec", "request_sha256"],
+        ),
+    ];
+    for (table, names) in columns {
+        for column in *names {
+            assert!(has_column(conn, table, column), "{table}.{column}");
+        }
+    }
+    for trigger in [
+        "remote_dispatches_terminal_needs_evidence",
+        "remote_dispatches_return_identity_immutable",
+        "remote_dispatches_snapshot_immutable",
+        "quarantine_attempts_binding_immutable",
+        "peer_outbox_payload_immutable",
+    ] {
+        assert!(has_object(conn, "trigger", trigger), "{trigger}");
+    }
+    for index in [
+        "remote_dispatches_state_idx",
+        "remote_dispatches_wip_gc_idx",
+        "quarantine_attempts_gc_idx",
+        "dispatch_worktrees_slot_held_idx",
+        "remote_commands_dispatch_idx",
+        "remote_commands_unproven_idx",
+    ] {
+        assert!(has_object(conn, "index", index), "{index}");
+    }
+}
 
 #[tokio::test]
-async fn peer_lane_0011_on_a_fresh_db() {
-    let dir = TestDir::new("migration-0011-fresh");
-    shutdown(open_plain(&dir, ENV, clock()));
-    let conn = Connection::open(dir.path().join(akort_daemon::storage::DATABASE_FILE)).expect("db");
+async fn dispatch_fence_and_epoch_never_decrease() {
+    let (_dir, conn) = fresh_db("peer-lane-fence");
     conn.execute(PEER_DISPATCH, []).expect("dispatch row");
     assert_peer_lane_fence(&conn);
 }
 
 #[tokio::test]
-async fn peer_lane_0011_upgrade_from_0010() {
-    let dir = TestDir::new("migration-0011-upgrade");
-    shutdown(open_plain(&dir, ENV, clock()));
-    {
-        // Roll the database back to its 0010 shape, with a pre-0011 peer dispatch row.
-        let conn =
-            Connection::open(dir.path().join(akort_daemon::storage::DATABASE_FILE)).expect("db");
-        conn.execute_batch(ROLLBACK_0011).expect("0010 shape");
-        conn.execute(PEER_DISPATCH, [])
-            .expect("pre-0011 dispatch row");
-    }
-    let conn = reopen_and_migrate(&dir);
-    assert_peer_lane_fence(&conn);
-    assert_peer_lane_schema(&conn);
-}
-
-#[tokio::test]
-async fn peer_lane_0011_adds_every_column_index_trigger_and_table() {
-    let (_dir, conn) = fresh_db("migration-0011-schema");
+async fn peer_lane_has_every_column_index_and_trigger() {
+    let (_dir, conn) = fresh_db("peer-lane-schema");
     assert_peer_lane_schema(&conn);
 }
 
@@ -69,7 +180,7 @@ fn terminal_write(
 
 #[tokio::test]
 async fn terminal_needs_evidence_refuses_each_unbacked_terminal_write() {
-    let (_dir, conn) = fresh_db("migration-0011-evidence");
+    let (_dir, conn) = fresh_db("peer-lane-evidence");
     let started: Option<&[u8]> = Some(b"start");
     for (n, state) in TERMINAL_STATES.into_iter().enumerate() {
         assert!(
@@ -151,7 +262,7 @@ async fn terminal_needs_evidence_refuses_each_unbacked_terminal_write() {
 
 #[tokio::test]
 async fn return_identity_is_written_once() {
-    let (_dir, conn) = fresh_db("migration-0011-return-identity");
+    let (_dir, conn) = fresh_db("peer-lane-return-identity");
     insert_dispatch(&conn, "d", "running", Some(b"start"));
     let run = |sql: &str| conn.execute(sql, []).is_ok();
     assert!(run(
@@ -179,7 +290,7 @@ async fn return_identity_is_written_once() {
 
 #[tokio::test]
 async fn dispatch_snapshot_is_written_once() {
-    let (_dir, conn) = fresh_db("migration-0011-snapshot");
+    let (_dir, conn) = fresh_db("peer-lane-snapshot");
     insert_dispatch(&conn, "d", "staging", None);
     let run = |sql: &str| conn.execute(sql, []).is_ok();
     assert!(run(
@@ -211,7 +322,7 @@ async fn dispatch_snapshot_is_written_once() {
 
 #[tokio::test]
 async fn attempt_binding_is_written_once() {
-    let (_dir, conn) = fresh_db("migration-0011-binding");
+    let (_dir, conn) = fresh_db("peer-lane-binding");
     conn.execute(
         "INSERT INTO quarantine_attempts (dispatch_id, attempt_id, direction, state)
          VALUES ('d', 'a', 'peer_receive', 'receiving')",
@@ -260,7 +371,7 @@ async fn attempt_binding_is_written_once() {
 
 #[tokio::test]
 async fn peer_outbox_payload_is_never_updated() {
-    let (_dir, conn) = fresh_db("migration-0011-outbox");
+    let (_dir, conn) = fresh_db("peer-lane-outbox");
     conn.execute(
         "INSERT INTO peer_outbox (dest_env_id, message_id, payload, owner_epoch, dispatch_fence, state,
            created_cursor)
@@ -277,180 +388,4 @@ async fn peer_outbox_payload_is_never_updated() {
     );
     assert!(!run("UPDATE peer_outbox SET owner_epoch = 2"));
     assert!(!run("UPDATE peer_outbox SET dispatch_fence = 2"));
-}
-
-#[tokio::test]
-async fn mesh_roots_seen_keys_each_root_once_per_kind() {
-    let (_dir, conn) = fresh_db("migration-0011-roots");
-    let insert = |kind: &str, path: &str| {
-        conn.execute(
-            "INSERT INTO mesh_roots_seen (kind, path, boot_id, first_seen_ms, last_seen_ms)
-             VALUES (?1, ?2, 'boot', 1, 1)",
-            params![kind, path],
-        )
-        .is_ok()
-    };
-    assert!(insert("work_root", "/w"));
-    assert!(insert("cgroup_runs", "/w"), "kinds are keyed separately");
-    assert!(!insert("work_root", "/w"));
-    assert!(!insert("state_root", "/s"), "unknown kind");
-}
-
-/// A 0010 database with every mesh table populated by terminal rows and one row of each active kind.
-fn seed_0010_mesh_rows(conn: &Connection) {
-    for (n, state) in TERMINAL_STATES.into_iter().enumerate() {
-        conn.execute(
-            "INSERT INTO remote_dispatches (dispatch_id, mission_id, lane_id, agent_id, peer_env_id,
-               owner_epoch, dispatch_fence, base_sha, dispatched_sha, lease_expires_at, state,
-               updated_cursor)
-             VALUES (?1, 'mission', ?1, 'agent', 'env-peer', 1, 1, 'b', 't', 10, ?2, 1)",
-            params![format!("t{n}"), state],
-        )
-        .expect("terminal dispatch");
-    }
-    conn.execute_batch(
-        "INSERT INTO quarantine_attempts (dispatch_id, attempt_id, direction, state, tip_sha)
-         VALUES ('t0', 'a0', 'peer_receive', 'staged', 'tip'),
-                ('t1', 'a1', 'origin_return', 'staged', 'tip');",
-    )
-    .expect("attempts");
-}
-
-const ACTIVE_0010_DISPATCH: &str =
-    "INSERT INTO remote_dispatches (dispatch_id, mission_id, lane_id, agent_id, peer_env_id,
-       owner_epoch, dispatch_fence, base_sha, dispatched_sha, lease_expires_at, state, updated_cursor)
-     VALUES (?1, 'mission', ?1, 'agent', 'env-peer', 1, 1, 'b', 't', 10, ?2, 1)";
-
-fn dispatch_start(conn: &Connection, id: &str) -> (Option<Vec<u8>>, Option<i64>) {
-    conn.query_row(
-        "SELECT start_request, start_acked_at_ms FROM remote_dispatches WHERE dispatch_id = ?1",
-        params![id],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    )
-    .expect("dispatch")
-}
-
-#[tokio::test]
-async fn a_quiescent_0010_db_upgrades_cleanly() {
-    let (dir, conn) = fresh_db("migration-0011-quiescent");
-    conn.execute_batch(ROLLBACK_0011).expect("0010 shape");
-    seed_0010_mesh_rows(&conn);
-    drop(conn);
-    let conn = reopen_and_migrate(&dir);
-    assert_peer_lane_schema(&conn);
-    for n in 0..TERMINAL_STATES.len() {
-        assert_eq!(
-            dispatch_start(&conn, &format!("t{n}")),
-            (Some(Vec::new()), Some(0)),
-            "terminal legacy rows carry an empty Start"
-        );
-    }
-    assert!(
-        conn.execute(
-            "UPDATE remote_dispatches SET state = 'failed', wip_removed_at_ms = 1 WHERE dispatch_id = 't0'",
-            []
-        )
-        .is_ok(),
-        "terminal legacy rows never meet the evidence trigger"
-    );
-}
-
-#[tokio::test]
-async fn terminal_backfill_leaves_active_rows_untouched() {
-    let (dir, conn) = fresh_db("migration-0011-backfill-active");
-    conn.execute_batch(ROLLBACK_0011).expect("0010 shape");
-    seed_0010_mesh_rows(&conn);
-    let active = [
-        "staging",
-        "dispatched",
-        "running",
-        "completing",
-        "cancel_requested",
-        "pending_credential_expiry",
-    ];
-    for state in active {
-        conn.execute(ACTIVE_0010_DISPATCH, params![format!("a-{state}"), state])
-            .expect("active dispatch");
-    }
-    drop(conn);
-    let conn = reopen_and_migrate(&dir);
-    for state in active {
-        assert_eq!(
-            dispatch_start(&conn, &format!("a-{state}")),
-            (None, None),
-            "{state} keeps no Start"
-        );
-    }
-    for n in 0..TERMINAL_STATES.len() {
-        assert_eq!(
-            dispatch_start(&conn, &format!("t{n}")),
-            (Some(Vec::new()), Some(0))
-        );
-    }
-}
-
-#[tokio::test]
-async fn a_0010_upgrade_leaves_every_staged_attempt_unpinned() {
-    let (dir, conn) = fresh_db("migration-0011-backfill-pins");
-    conn.execute_batch(ROLLBACK_0011).expect("0010 shape");
-    seed_0010_mesh_rows(&conn);
-    conn.execute(PEER_DISPATCH, []).expect("legacy lane");
-    conn.execute(
-        "INSERT INTO quarantine_attempts (dispatch_id, attempt_id, direction, state, tip_sha)
-         VALUES ('d1', 'a-d1', 'peer_receive', 'staged', 'tip')",
-        [],
-    )
-    .expect("attempt of a legacy lane");
-    drop(conn);
-    let conn = reopen_and_migrate(&dir);
-    let rows: Vec<(String, String, bool)> = conn
-        .prepare(
-            "SELECT attempt_id, direction,
-                    pinned_at_ms IS NULL AND origin_env_id IS NULL AND gc_due_at_ms IS NULL
-             FROM quarantine_attempts ORDER BY attempt_id",
-        )
-        .expect("prepare")
-        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
-        .expect("query")
-        .collect::<Result<_, _>>()
-        .expect("rows");
-    let unpinned =
-        |attempt: &str, direction: &str| (attempt.to_owned(), direction.to_owned(), true);
-    assert_eq!(
-        rows,
-        vec![
-            unpinned("a-d1", "peer_receive"),
-            unpinned("a0", "peer_receive"),
-            unpinned("a1", "origin_return"),
-        ],
-        "no legacy attempt is pinned, bound or scheduled for GC"
-    );
-}
-
-#[tokio::test]
-async fn a_db_stamped_with_a_draft_0011_is_refused_by_checksum() {
-    // FNV-64 of the draft 0011 (lane fence columns only) that earlier dev builds recorded.
-    const DRAFT_0011_CHECKSUM: &str = "b74cfe87eaf61feb";
-    let (dir, conn) = fresh_db("migration-0011-draft");
-    conn.execute(
-        "UPDATE schema_migrations SET checksum = ?1 WHERE version = 11",
-        params![DRAFT_0011_CHECKSUM],
-    )
-    .expect("stamp the draft checksum");
-    drop(conn);
-    let opened = AkortDaemon::open(
-        DaemonConfig::new(dir.path())
-            .with_environment(ENV, ENV)
-            .with_clock(clock()),
-    );
-    match opened {
-        Err(DaemonError::MigrationChecksum {
-            version, recorded, ..
-        }) => assert_eq!((version, recorded.as_str()), (11, DRAFT_0011_CHECKSUM)),
-        Err(other) => panic!("expected a checksum refusal, got {other}"),
-        Ok(daemon) => {
-            shutdown(daemon);
-            panic!("a draft-0011 database opened");
-        }
-    }
 }

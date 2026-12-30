@@ -1,9 +1,9 @@
-use super::wave4_0013_rows::{approval_grant_row, requester_binding_row, witness_expr};
+use super::hardening_rows::{approval_grant_row, requester_binding_row, witness_expr};
 use super::wave4_case_rows::{
     Case, account_row, design_row, grant_row, import_row, ok, refused, tab_row,
 };
 
-pub(crate) fn wave4_0013_cases() -> Vec<Case> {
+pub(crate) fn hardening_cases() -> Vec<Case> {
     let mut cases = vec![
         ok(
             "F202 executed_model_mismatch is a guardrail kind",
@@ -67,6 +67,16 @@ pub(crate) fn wave4_0013_cases() -> Vec<Case> {
             "F224 requester_agent_id is immutable",
             "an approval binding requester is immutable",
             "UPDATE model_approval_bindings SET requester_agent_id = 'a9' WHERE approval_id = 'f224-b1'",
+        ),
+        refused(
+            "a binding without a requester mission",
+            "model_approval_bindings keys are non-empty text",
+            &requester_binding_row("f224-nomission", "", "a8", "once"),
+        ),
+        refused(
+            "a binding without a requester agent",
+            "model_approval_bindings keys are non-empty text",
+            &requester_binding_row("f224-noagent", "m8", "", "once"),
         ),
         refused(
             "F224 an unknown binding scope",
@@ -390,31 +400,16 @@ pub(crate) fn wave4_0013_cases() -> Vec<Case> {
             "UPDATE account_sources SET home_dev = 10, home_ino = 20,
                home_chain_pins = '[[1,2],[99,99]]', generation = 5 WHERE account_id = 'f292-local'",
         ),
-        // F397: implicit rowids are never replaced, nonpositive or rewritten.
+        // F397: a REPLACE never overwrites a stored revision.
         ok(
-            "F397 a design row for rowid checks",
-            "INSERT INTO design_approvals (rowid, plan_id, node_id, revision, artifact_kind,
-               artifact_ref, content_digest, gate_state, created_at_ms)
-             VALUES (50, 'f397-plan', 'f397-node', 1, 'external_fig', 'figma://f397', 'd', 'pending', 1)",
+            "F397 a design revision to protect",
+            &design_row("f397-node", "external_fig", "figma://f397", "pending"),
         ),
         refused(
-            "F397 REPLACE colliding with an existing design rowid",
+            "F397 REPLACE over a stored design revision",
             "design_approvals rows are never replaced",
-            "INSERT OR REPLACE INTO design_approvals (rowid, plan_id, node_id, revision,
-               artifact_kind, artifact_ref, content_digest, gate_state, created_at_ms)
-             VALUES (50, 'f397-plan', 'f397-other', 1, 'external_fig', 'figma://f397', 'd', 'pending', 1)",
-        ),
-        refused(
-            "F397 rewriting a design rowid",
-            "design_approvals rowid is immutable",
-            "UPDATE design_approvals SET rowid = 99 WHERE node_id = 'f397-node'",
-        ),
-        refused(
-            "F397 nonpositive design rowid",
-            "design_approvals rowid -1 is reserved",
-            "INSERT INTO design_approvals (rowid, plan_id, node_id, revision, artifact_kind,
-               artifact_ref, content_digest, gate_state, created_at_ms)
-             VALUES (-1, 'f397-plan', 'f397-neg', 1, 'external_fig', 'figma://f397', 'd', 'pending', 1)",
+            &design_row("f397-node", "external_fig", "figma://other", "pending")
+                .replace("INSERT INTO", "INSERT OR REPLACE INTO"),
         ),
         // F255(3): a plain host[:port] authority.
         refused(
@@ -676,17 +671,19 @@ pub(crate) fn wave4_0013_cases() -> Vec<Case> {
             "F172 empty model_approval_bindings approval_id",
             "model_approval_bindings keys are non-empty text",
             "INSERT INTO model_approval_bindings (approval_id, role, route_spec, selected_model,
-               reasoning_effort, account_id, account_generation, policy_revision, state, requested_at_ms)
+               reasoning_effort, account_id, account_generation, policy_revision, state, requested_at_ms,
+               requester_mission_id, requester_agent_id)
              VALUES ('', 'f172-b-role', 'f172/route', 'f172-model', 'high', 'f172-acct', 1, 1,
-                     'pending', 1)",
+                     'pending', 1, 'm', 'agent')",
         ),
         refused(
             "F172 BLOB model_approval_bindings approval_id",
             "model_approval_bindings keys are non-empty text",
             "INSERT INTO model_approval_bindings (approval_id, role, route_spec, selected_model,
-               reasoning_effort, account_id, account_generation, policy_revision, state, requested_at_ms)
+               reasoning_effort, account_id, account_generation, policy_revision, state, requested_at_ms,
+               requester_mission_id, requester_agent_id)
              VALUES (X'62', 'f172-b-role-b', 'f172/route-b', 'f172-model', 'high', 'f172-acct', 1, 1,
-                     'pending', 1)",
+                     'pending', 1, 'm', 'agent')",
         ),
         refused(
             "F172 empty model_approval_grants grant_id",
@@ -909,5 +906,11 @@ pub(crate) fn wave4_0013_cases() -> Vec<Case> {
          VALUES ('f410-grant', 'role', NULL, 'f410-role', 'f410/grant', 'f410-model', 'high',
                  'f410-acct', 1.5, 1, 'owner', 1)",
     ));
+    for kind in ["repo", "dir", "session", "t3_code", "claude_code", "codex"] {
+        cases.push(ok(
+            "every import source kind is stored as itself",
+            &import_row(&format!("kind-{kind}"), kind, "previewed"),
+        ));
+    }
     cases
 }

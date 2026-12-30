@@ -5,8 +5,8 @@ use crate::common::*;
 
 #[tokio::test]
 async fn project_settings_sqlite_failure_rolls_back_entities_and_tables() {
-    let dir = TestDir::new("migration-0016-tx-rollback");
-    let work = TestDir::new("migration-0016-tx-work");
+    let dir = TestDir::new("project-settings-tx-rollback");
+    let work = TestDir::new("project-settings-tx-work");
     let base =
         akort_daemon::import::strip_windows_verbatim(&std::fs::canonicalize(work.path()).unwrap());
     let (repo_a, repo_b) = (base.join("repo-a"), base.join("repo-b"));

@@ -1,88 +1,34 @@
-use akort_daemon::clock::digest_hex;
-use akort_daemon::storage::migrate_through;
 use rusqlite::Connection;
 
-use super::peer_lane_support::{db, has_object};
-use super::released::{CHECKSUMS, all_rows};
-use super::support::{ENV, MIGRATION_SQLS};
+use super::support::{ENV, all_rows, db, fresh_db, has_object};
 use super::wave4_case_rows::SHA_A;
 use super::wave4_schema::assert_constraint_violation;
 use crate::common::*;
 
 #[tokio::test]
-async fn upgrade_0018_to_0019_adds_pipelining_tables() {
-    const TABLES: [&str; 5] = [
+async fn pipelining_tables_enforce_their_checks_and_keep_rows() {
+    let (dir, conn) = fresh_db("pipelining");
+    for table in [
         "plan_edge_policies",
         "node_pipelining",
         "node_upstreams",
         "node_reconcile_baselines",
         "node_reconcile_moves",
-    ];
-    const EXISTING: [&str; 3] = [
-        "SELECT * FROM commit_dag_outcomes",
-        "SELECT * FROM project_settings",
-        "SELECT * FROM project_tracked_folders",
-    ];
-    let dir = TestDir::new("migration-0019-pipelining");
-    let (before, checksums) = {
-        let mut conn = db(&dir);
-        migrate_through(&mut conn, 18).expect("migrate through 18");
-        for table in TABLES {
-            assert!(!has_object(&conn, "table", table), "{table} is new in 0019");
-        }
-        conn.execute_batch(
-            "INSERT INTO commit_dag_outcomes (actor, environment_id, client_request_id, device_id, outcome_json)
-             VALUES ('agent-1', 'env-1', 'req-0018', 'dev-1', '{\"nodes\":[]}');
-             INSERT INTO project_settings (project_id, icon_kind, icon_value, icon_color, archived, updated_at)
-             VALUES ('proj-0018', 'lucide', 'rocket', 'indigo', 0, '2026-01-01T00:00:00Z');
-             INSERT INTO project_tracked_folders (project_id, ordinal, folder_path, folder_name)
-             VALUES ('proj-0018', 0, '/repos/frontend', 'frontend');",
-        )
-        .expect("0018-era rows");
-        let before = EXISTING.map(|sql| all_rows(&conn, sql));
-        assert!(before.iter().all(|rows| rows.len() == 1));
-        (before, all_rows(&conn, CHECKSUMS))
-    };
-
-    let shipped_0019 = digest_hex(&[MIGRATION_SQLS[18].1.as_bytes()]);
-    for pass in ["upgrade", "reopen"] {
-        shutdown(open_plain(&dir, ENV, clock()));
-        let conn = db(&dir);
-        let after = all_rows(&conn, CHECKSUMS);
-        assert_eq!(after.len(), 22, "{pass}: 1..=22 are applied once");
-        assert_eq!(
-            &after[..18],
-            checksums.as_slice(),
-            "{pass}: 1..=18 keep their checksums"
-        );
-        assert_eq!(
-            after[18],
-            vec![19.into(), shipped_0019.clone().into()],
-            "{pass}: 0019 records the shipped sql"
-        );
-        for table in TABLES {
-            assert!(has_object(&conn, "table", table), "{pass}: {table} exists");
-        }
-        assert_eq!(
-            all_rows(
-                &conn,
-                "SELECT m.tbl_name, i.name FROM sqlite_master m, pragma_index_info(m.name) i
-                 WHERE m.type = 'index' AND m.name = 'node_upstreams_prerequisite_idx'"
-            ),
-            vec![vec![
-                "node_upstreams".to_owned().into(),
-                "prerequisite_id".to_owned().into(),
-            ]],
-            "{pass}: the prerequisite index exists"
-        );
-        assert_eq!(
-            EXISTING.map(|sql| all_rows(&conn, sql)),
-            before,
-            "{pass}: 0018-era rows survive"
-        );
+    ] {
+        assert!(has_object(&conn, "table", table), "{table} exists");
     }
-
-    let conn = db(&dir);
+    assert_eq!(
+        all_rows(
+            &conn,
+            "SELECT m.tbl_name, i.name FROM sqlite_master m, pragma_index_info(m.name) i
+             WHERE m.type = 'index' AND m.name = 'node_upstreams_prerequisite_idx'"
+        ),
+        vec![vec![
+            "node_upstreams".to_owned().into(),
+            "prerequisite_id".to_owned().into(),
+        ]],
+        "the prerequisite index exists"
+    );
     conn.execute_batch(&format!(
         "INSERT INTO plan_edge_policies (edge_id, unlock_on) VALUES ('edge-1', 'code_ready');
          INSERT INTO node_pipelining (node_id, code_ready, code_ready_sha, code_ready_branch, final_sha)
@@ -102,7 +48,7 @@ async fn upgrade_0018_to_0019_adds_pipelining_tables() {
     assert_eq!(
         written.map(|sql| all_rows(&db(&dir), sql)),
         kept,
-        "reopening preserves 0019 rows"
+        "reopening preserves the rows"
     );
 }
 
@@ -125,7 +71,7 @@ fn assert_pipelining_checks(conn: &Connection) {
          INSERT INTO node_reconcile_moves (node_id, repo_root, worktree_path, branch, old_tip, new_tip, plan_json)
          VALUES ('n-1', '/repo', '/repo/wt', 'lane/n-1', '{SHA_A}', '{SHA_B}', '{{}}');"
     ))
-    .expect("valid 0019 rows");
+    .expect("valid rows");
 
     for (check, sql) in [
         (

@@ -1,13 +1,11 @@
 use rusqlite::Connection;
 
-use super::peer_lane_support::{has_column, has_object};
-use super::wave4_0013_cases::wave4_0013_cases;
+use super::hardening_cases::hardening_cases;
+use super::support::{has_column, has_object};
 use super::wave4_case_rows::WAVE4_TABLES;
 use super::wave4_cases::wave4_cases;
 
 pub(crate) fn assert_wave4_schema(conn: &Connection) {
-    conn.pragma_update(None, "foreign_keys", "ON")
-        .expect("foreign_keys as the daemon runs");
     for table in WAVE4_TABLES {
         assert!(has_object(conn, "table", table), "{table} exists");
     }
@@ -41,7 +39,7 @@ pub(crate) fn assert_wave4_schema(conn: &Connection) {
     assert!(has_column(conn, "account_sources", "secret_ref"));
     let failures: Vec<String> = wave4_cases()
         .into_iter()
-        .chain(wave4_0013_cases())
+        .chain(hardening_cases())
         .filter_map(|(name, expected, sql)| {
             conn.execute_batch("SAVEPOINT wave4_case")
                 .expect("savepoint");

@@ -64,9 +64,9 @@ pub(crate) fn binding_row(id: &str, state: &str) -> String {
     format!(
         "INSERT INTO model_approval_bindings (approval_id, role, route_spec, selected_model,
            reasoning_effort, account_id, account_generation, policy_revision, state, requested_at_ms,
-           decided_at_ms, decided_by, used_at_ms)
+           decided_at_ms, decided_by, used_at_ms, requester_mission_id, requester_agent_id)
          VALUES ('{id}', 'implementer', 'implementer/primary', 'gpt-6.3-astra', 'high', 'a1', 1, 1,
-                 '{state}', 1, {decided_at}, {decided_by}, {used_at})"
+                 '{state}', 1, {decided_at}, {decided_by}, {used_at}, 'm', 'agent')"
     )
 }
 

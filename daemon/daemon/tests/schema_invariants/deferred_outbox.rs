@@ -3,84 +3,23 @@ use akort_daemon::mission::{
     AgentDispatch, AgentOutboxPayload, AgentOutboxReport, AgentRunner, DispatchAck, DispatchError,
     ReconcileOutcome, restart_intent_key,
 };
-use akort_daemon::state::PendingRouteSwitch;
 use akort_daemon::{Actor, AkortDaemon, Io, v1};
 use rusqlite::params;
 
-use super::support::{DEVICE_A, DEVICE_B, PRINCIPAL_SHARED};
+use super::support::{DEVICE_A, DEVICE_B, PRINCIPAL_SHARED, register_shared_devices};
 use crate::common::*;
 
-#[tokio::test]
-async fn deferred_outbox_and_route_switch_settlement_are_device_scoped() {
-    let legacy_pending: PendingRouteSwitch = serde_json::from_str(
-        r#"{"route_bytes":[],"account_key":null,"context_policy":0,"requested_generation":1,"command_id":"cid-1","actor":"principal-shared","target_bytes":[]}"#,
-    )
-    .expect("PendingRouteSwitch deserializes without device_id");
-    assert_eq!(legacy_pending.device_id, "");
+async fn shared_devices(daemon: &AkortDaemon) -> [Actor; 2] {
+    register_shared_devices(daemon).await;
+    [(DEVICE_A, "secret-device-a"), (DEVICE_B, "secret-device-b")].map(|(device, secret)| {
+        daemon
+            .authenticate(Some(PRINCIPAL_SHARED), Some(device), Some(secret), false)
+            .expect("authenticate a paired device")
+    })
+}
 
-    let legacy_steer: AgentOutboxPayload = serde_json::from_str(
-        r#"{"kind":"steer","agent_id":"a1","thread_id":"t1","turn_id":"turn-1","turn_generation":1,"method":0,"payload_text":"hi","promoted_item_id":null,"command_id":"cid-1","actor":"principal-shared","target_bytes":[],"result_ref_bytes":[],"revision":1}"#,
-    )
-    .expect("AgentOutboxPayload::Steer deserializes without device_id");
-    assert!(matches!(
-        legacy_steer,
-        AgentOutboxPayload::Steer { ref device_id, .. } if device_id.is_empty()
-    ));
-
-    let legacy_restart: AgentOutboxPayload = serde_json::from_str(
-        r#"{"kind":"restart_agent","agent_id":"a1","thread_id":"t1","turn_id":"turn-1","turn_generation":1,"context_policy":0,"command_id":"cid-1","actor":"principal-shared","target_bytes":[],"result_ref_bytes":[],"revision":1}"#,
-    )
-    .expect("AgentOutboxPayload::RestartAgent deserializes without device_id");
-    assert!(matches!(
-        legacy_restart,
-        AgentOutboxPayload::RestartAgent { ref device_id, .. } if device_id.is_empty()
-    ));
-
-    let dir = TestDir::new("deferred-device-settle");
-    let daemon = open_seeded(&dir, clock());
-
-    daemon
-        .host(|tx| {
-            for (dev_id, secret) in [(DEVICE_A, "secret-a"), (DEVICE_B, "secret-b")] {
-                tx.put(v1::Device {
-                    r#ref: Some(tx.make_ref("devices", dev_id, 1)),
-                    label: dev_id.to_owned(),
-                    principal_id: PRINCIPAL_SHARED.into(),
-                    platform_key: "ios".into(),
-                    revoked: false,
-                    ..Default::default()
-                });
-                tx.internal().device_credentials.insert(
-                    dev_id.to_owned(),
-                    akort_daemon::daemon::credential_digest(dev_id, secret),
-                );
-            }
-            Ok(())
-        })
-        .await
-        .expect("host")
-        .expect("register paired devices");
-
-    let device_a = daemon
-        .authenticate(
-            Some(PRINCIPAL_SHARED),
-            Some(DEVICE_A),
-            Some("secret-a"),
-            false,
-        )
-        .expect("auth device A");
-    let device_b = daemon
-        .authenticate(
-            Some(PRINCIPAL_SHARED),
-            Some(DEVICE_B),
-            Some("secret-b"),
-            false,
-        )
-        .expect("auth device B");
-    assert_eq!(device_a, Actor::device(PRINCIPAL_SHARED, DEVICE_A));
-    assert_eq!(device_b, Actor::device(PRINCIPAL_SHARED, DEVICE_B));
-
-    let running_pinned: Vec<String> = daemon.read(|s| {
+fn two_running_pinned_agents(daemon: &AkortDaemon) -> [String; 2] {
+    let running: Vec<String> = daemon.read(|s| {
         s.tables
             .agents
             .iter()
@@ -98,9 +37,36 @@ async fn deferred_outbox_and_route_switch_settlement_are_device_scoped() {
             .take(2)
             .collect()
     });
-    assert_eq!(running_pinned.len(), 2, "need two running pinned agents");
-    let agent_a = running_pinned[0].clone();
-    let agent_b = running_pinned[1].clone();
+    running.try_into().expect("two running pinned agents")
+}
+
+async fn lookup_phase(daemon: &AkortDaemon, actor: &Actor, request_id: &str) -> v1::ReceiptPhase {
+    let query = v1::ReceiptQuery {
+        environment_id: ids::ENV_LOCAL.into(),
+        device_id: actor.device.clone(),
+        client_request_id: request_id.to_owned(),
+    };
+    match daemon
+        .get_receipt(actor, query)
+        .await
+        .expect("get_receipt")
+        .lookup
+    {
+        Some(v1::receipt_lookup::Lookup::Receipt(receipt)) => phase(&receipt),
+        other => panic!("expected receipt, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn deferred_outbox_and_route_switch_settlement_are_device_scoped() {
+    let dir = TestDir::new("deferred-device-settle");
+    let daemon = open_seeded(&dir, clock());
+
+    let [device_a, device_b] = shared_devices(&daemon).await;
+    assert_eq!(device_a, Actor::device(PRINCIPAL_SHARED, DEVICE_A));
+    assert_eq!(device_b, Actor::device(PRINCIPAL_SHARED, DEVICE_B));
+
+    let [agent_a, agent_b] = two_running_pinned_agents(&daemon);
 
     let agent_target = |agent_id: &str| {
         daemon.read(|s| {
@@ -163,27 +129,6 @@ async fn deferred_outbox_and_route_switch_settlement_are_device_scoped() {
         }
         fn reconcile(&self, _intent_key: &str) -> Io<'_, Result<ReconcileOutcome, DispatchError>> {
             Box::pin(async { Ok(ReconcileOutcome::NotExecuted) })
-        }
-    }
-
-    async fn lookup_phase(
-        daemon: &AkortDaemon,
-        actor: &Actor,
-        request_id: &str,
-    ) -> v1::ReceiptPhase {
-        let query = v1::ReceiptQuery {
-            environment_id: ids::ENV_LOCAL.into(),
-            device_id: actor.device.clone(),
-            client_request_id: request_id.to_owned(),
-        };
-        match daemon
-            .get_receipt(actor, query)
-            .await
-            .expect("get_receipt")
-            .lookup
-        {
-            Some(v1::receipt_lookup::Lookup::Receipt(receipt)) => phase(&receipt),
-            other => panic!("expected receipt, got {other:?}"),
         }
     }
 
@@ -622,11 +567,11 @@ async fn deferred_outbox_and_route_switch_settlement_are_device_scoped() {
         v1::ReceiptPhase::Accepted
     );
 
-    let legacy_empty_dev_key = format!("restart:{agent_a}:legacy-empty-device");
-    let legacy_payload = serde_json::to_vec(&AgentOutboxPayload::RestartAgent {
+    let deviceless_key = format!("restart:{agent_a}:deviceless");
+    let deviceless_payload = serde_json::to_vec(&AgentOutboxPayload::RestartAgent {
         agent_id: agent_a.clone(),
         thread_id: daemon.read(|s| s.get::<v1::Agent>(&agent_a).expect("a").thread_id.clone()),
-        turn_id: "turn-legacy".into(),
+        turn_id: "turn-deviceless".into(),
         turn_generation: 1,
         context_policy: v1::ContextPolicy::Keep as i32,
         command_id: shared_reconcile_rid.clone(),
@@ -636,33 +581,107 @@ async fn deferred_outbox_and_route_switch_settlement_are_device_scoped() {
         result_ref_bytes: Vec::new(),
         revision: 99,
     })
-    .expect("serialize legacy empty-device outbox");
-    let legacy_key_sql = legacy_empty_dev_key.clone();
+    .expect("serialize a payload without a device");
+    let deviceless_key_sql = deviceless_key.clone();
     daemon
         .host(move |tx| {
             tx.sql
                 .execute(
                     "INSERT INTO outbox (intent_key, kind, target_kind, target_id, payload, state, claim_generation, created_cursor)
                      VALUES (?1, 'restart_agent', 'agents', ?2, ?3, 'claimed', 1, 1)",
-                    params![legacy_key_sql, agent_a, legacy_payload],
+                    params![deviceless_key_sql, agent_a, deviceless_payload],
                 )
-                .expect("insert legacy claimed row");
+                .expect("insert claimed row");
             Ok(())
         })
         .await
         .expect("host")
-        .expect("insert legacy");
-    daemon
+        .expect("insert claimed");
+    let deviceless_report = daemon
         .drain_agent_outbox(&ReconcileConfirmRunner {
-            confirm_key: legacy_empty_dev_key,
+            confirm_key: deviceless_key.clone(),
         })
         .await
-        .expect("drain legacy empty-device");
+        .expect("one refused payload never blocks the drain");
+    assert_eq!(deviceless_report.settled, 0);
+    assert!(
+        daemon.read(|s| s
+            .internal
+            .uncertain_outbox_intents
+            .contains_key(&deviceless_key)),
+        "a payload that names an actor but no device is held for the Owner"
+    );
     assert_eq!(
         lookup_phase(&daemon, &device_b, &shared_reconcile_rid).await,
         v1::ReceiptPhase::Accepted,
-        "legacy outbox payload with empty device_id must never overwrite Device B receipt"
+        "a payload without a device never settles another device's receipt"
     );
 
+    shutdown(daemon);
+}
+
+#[tokio::test]
+async fn stopping_an_agent_rejects_only_its_own_deferred_route() {
+    let dir = TestDir::new("deferred-route-stop");
+    let daemon = open_seeded(&dir, clock());
+    let devices = shared_devices(&daemon).await;
+    let agents = two_running_pinned_agents(&daemon);
+    let shared_rid = rid();
+    for (device, agent) in devices.iter().zip(&agents) {
+        let deferred = daemon
+            .submit(
+                device,
+                v1::SetAgentRouteRequest {
+                    meta: Some(v1::CommandMeta {
+                        client_request_id: shared_rid.clone(),
+                        target: Some(entity(agent)),
+                        expected_revision: 0,
+                        device_id: device.device.clone(),
+                    }),
+                    agent_id: agent.clone(),
+                    target_route: Some(v1::RouteTarget {
+                        environment_id: ids::ENV_LOCAL.into(),
+                        harness_key: ids::HARNESS_CODEX.into(),
+                        model_key: ids::MODEL_GPT5.into(),
+                        pool_key: ids::POOL_CODEX_ATLAS.into(),
+                        effort_key: Some("high".into()),
+                        execution_mode: Some(v1::RouteExecutionMode::LocalExecution as i32),
+                    }),
+                    context_policy: Some(v1::ContextPolicy::Compact as i32),
+                    apply_timing: Some(v1::RouteApplyTiming::NextTurn as i32),
+                    expected_generation: daemon
+                        .read(|s| s.get::<v1::Pin>(agent).expect("pin").generation),
+                    target_account_key: Some(ids::ACCOUNT_CODEX_TEAM.into()),
+                },
+            )
+            .await
+            .expect("next-turn route");
+        assert_eq!(phase(&deferred), v1::ReceiptPhase::Accepted);
+    }
+
+    let stopped = daemon
+        .submit(
+            &devices[0],
+            v1::StopAgentRequest {
+                meta: Some(v1::CommandMeta {
+                    client_request_id: rid(),
+                    target: Some(entity(&agents[0])),
+                    expected_revision: 0,
+                    device_id: DEVICE_A.into(),
+                }),
+                turn_id: daemon.active_turn(&agents[0]).expect("active turn").0,
+            },
+        )
+        .await
+        .expect("stop");
+    assert_eq!(phase(&stopped), v1::ReceiptPhase::Completed);
+    assert_eq!(
+        lookup_phase(&daemon, &devices[0], &shared_rid).await,
+        v1::ReceiptPhase::Rejected
+    );
+    assert_eq!(
+        lookup_phase(&daemon, &devices[1], &shared_rid).await,
+        v1::ReceiptPhase::Accepted
+    );
     shutdown(daemon);
 }

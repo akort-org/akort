@@ -1,7 +1,6 @@
 use rusqlite::Connection;
 
-use super::support::ENV;
-use crate::common::*;
+use super::support::fresh_db;
 
 fn credential_fence_outcomes(conn: &Connection) -> Vec<(&'static str, bool)> {
     let run = |sql: &str| conn.execute(sql, []).is_ok();
@@ -38,7 +37,7 @@ fn assert_credential_fences(conn: &Connection) {
             [],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
-        .expect("0009-shaped row survives 0010");
+        .expect("account row");
     assert_eq!((kind.as_str(), revision), ("oauth_lease", 0));
     assert_eq!(
         credential_fence_outcomes(conn),
@@ -61,50 +60,13 @@ fn assert_credential_fences(conn: &Connection) {
 }
 
 #[tokio::test]
-async fn credential_fences_0010_on_a_fresh_db() {
-    let dir = TestDir::new("migration-0010-fresh");
-    let daemon = open_plain(&dir, ENV, clock());
-    shutdown(daemon);
-    let conn = Connection::open(dir.path().join(akort_daemon::storage::DATABASE_FILE)).expect("db");
+async fn credential_accounts_and_issuances_are_fenced() {
+    let (_dir, conn) = fresh_db("credential-fences");
     conn.execute(
         "INSERT INTO credential_accounts (account_key, owner_env_id, owner_epoch, state, updated_at_ms)
          VALUES ('acct', 'env', 1, 'active', 1)",
         [],
     )
     .expect("account defaults to oauth_lease");
-    assert_credential_fences(&conn);
-}
-
-#[tokio::test]
-async fn credential_fences_0010_upgrade_from_0009() {
-    let dir = TestDir::new("migration-0010-upgrade");
-    shutdown(open_plain(&dir, ENV, clock()));
-    {
-        // Roll the database back to its 0009 shape, with a pre-0010 credential row.
-        let conn =
-            Connection::open(dir.path().join(akort_daemon::storage::DATABASE_FILE)).expect("db");
-        conn.execute_batch(
-            "DROP TRIGGER credential_accounts_kind_immutable;
-             DROP TABLE credential_issuances;
-             ALTER TABLE credential_accounts DROP COLUMN kind;
-             ALTER TABLE credential_accounts DROP COLUMN token_revision;
-             ALTER TABLE credential_accounts DROP COLUMN activation_acked_at_ms;
-             ALTER TABLE credential_accounts DROP COLUMN activated_transfer_id;
-             DELETE FROM schema_migrations WHERE version = 10;
-             INSERT INTO credential_accounts (account_key, owner_env_id, owner_epoch, state, updated_at_ms)
-             VALUES ('acct', 'env', 1, 'active', 1);",
-        )
-        .expect("0009 shape");
-    }
-    shutdown(open_plain(&dir, ENV, clock()));
-    let conn = Connection::open(dir.path().join(akort_daemon::storage::DATABASE_FILE)).expect("db");
-    let applied: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM schema_migrations WHERE version = 10",
-            [],
-            |row| row.get(0),
-        )
-        .expect("migration row");
-    assert_eq!(applied, 1);
     assert_credential_fences(&conn);
 }

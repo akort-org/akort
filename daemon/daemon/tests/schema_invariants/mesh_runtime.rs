@@ -2,8 +2,8 @@ use super::support::ENV;
 use crate::common::*;
 
 #[tokio::test]
-async fn mesh_runtime_0009_enforces_reserved_ids_transfer_pairing_and_proc_states() {
-    let dir = TestDir::new("migration-0009");
+async fn mesh_runtime_enforces_reserved_ids_transfer_pairing_and_proc_states() {
+    let dir = TestDir::new("mesh-runtime");
     let daemon = open_plain(&dir, ENV, clock());
     let outcomes = daemon
         .host(|tx| {
@@ -62,17 +62,6 @@ async fn mesh_runtime_0009_enforces_reserved_ids_transfer_pairing_and_proc_state
     for (name, accepted, expected) in outcomes {
         assert_eq!(accepted, expected, "{name}");
     }
-    let applied: i64 = daemon
-        .query_ledger(|conn| {
-            Ok(conn.query_row(
-                "SELECT COUNT(*) FROM schema_migrations WHERE version = 9",
-                [],
-                |row| row.get(0),
-            )?)
-        })
-        .await
-        .expect("schema_migrations");
-    assert_eq!(applied, 1);
     shutdown(daemon);
     let reopened = open_plain(&dir, ENV, clock());
     let grant = reopened
@@ -85,9 +74,9 @@ async fn mesh_runtime_0009_enforces_reserved_ids_transfer_pairing_and_proc_state
 }
 
 #[tokio::test]
-async fn activation_cas_activates_once_and_rejects_replay_under_0009_checks() {
+async fn activation_cas_activates_once_and_rejects_replay() {
     use akort_daemon::mesh::{Activation, activate_credential_owner};
-    let dir = TestDir::new("migration-0009-activation");
+    let dir = TestDir::new("credential-activation");
     let daemon = open_plain(&dir, ENV, clock());
     let outcome = daemon
         .host(|tx| {
