@@ -52,7 +52,6 @@ akort-daemon-routing = { workspace = true, features = ["test-support"] }
 akort-daemon-runtime = { workspace = true, features = ["mesh-test-hooks", "test-support"] }
 akort-daemon-workspace = { workspace = true, features = ["test-support"] }
 akort-provider-claude = { workspace = true, features = ["test-support"] }
-akort-provider-codex = { workspace = true, features = ["test-support"] }
 akort-provider-opencode = { workspace = true, features = ["test-support"] }
 tokio = { workspace = true, features = ["test-util"] }
 uuid.workspace = true
