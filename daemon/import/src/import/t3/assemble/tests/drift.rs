@@ -79,9 +79,9 @@ fn commit(
     Ok(list_manifest_items(tx, &id))
 }
 
-fn assert_refused<T>(tx: &Tx, result: Result<T, Rejection>, part: &str) {
+fn assert_refused<T>(tx: &Tx, result: Result<T, Rejection>, code: IssueCode, part: &str) {
     let rejection = result.err().expect("a refusal");
-    assert_eq!(rejection.code(), Some(IssueCode::SnapshotExpired));
+    assert_eq!(rejection.code(), Some(code));
     let reason = &rejection
         .issue()
         .provider
@@ -113,7 +113,12 @@ fn a_thread_that_changes_its_project_between_two_reads_refuses_the_commit() {
                     moved();
                 }
             });
-            assert_refused(tx, result, "moved to another project");
+            assert_refused(
+                tx,
+                result,
+                IssueCode::RevisionConflict,
+                "moved to another project",
+            );
 
             set(&source, "project_id = 'p'");
             commit(tx, &source, staged, || {}).expect("the same commit works once it is back");
@@ -207,7 +212,12 @@ fn a_part_that_becomes_unreadable_after_the_preview_refuses_stage_and_commit() {
                 if at == "stage" {
                     break_it(&source);
                     let result = stage(tx, &source, &manifest);
-                    return assert_refused(tx, result, "could not be read");
+                    return assert_refused(
+                        tx,
+                        result,
+                        IssueCode::SnapshotExpired,
+                        "could not be read",
+                    );
                 }
                 let staged = stage(tx, &source, &manifest).unwrap();
                 if at == "commit scan" {
@@ -218,7 +228,7 @@ fn a_part_that_becomes_unreadable_after_the_preview_refuses_stage_and_commit() {
                         break_it(&source);
                     }
                 });
-                assert_refused(tx, result, "could not be read");
+                assert_refused(tx, result, IssueCode::SnapshotExpired, "could not be read");
             });
         }
         // What the preview already showed as unread does not block.
@@ -249,7 +259,7 @@ fn an_unread_part_of_the_preview_never_hides_another_that_breaks_later() {
         let staged = stage(tx, &source, &manifest).expect("the unread list was shown");
         set_plan(&source, "pp-r", "'{'");
         let result = commit(tx, &source, staged, || {});
-        assert_refused(tx, result, "could not be read");
+        assert_refused(tx, result, IssueCode::SnapshotExpired, "could not be read");
     });
 }
 

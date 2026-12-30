@@ -78,10 +78,10 @@ async fn t3_code_migration_creates_real_entities_and_removes_atomically() {
     assert_completed(&preview);
     let manifest_id = preview.result.expect("manifest ref").id;
 
-    let items = crate::internal::store(&daemon)
+    let (items, _) = crate::internal::store(&daemon)
         .read_sql({
             let manifest_id = manifest_id.clone();
-            move |sql| list_items(sql, &manifest_id, Some("owner"))
+            move |sql| list_items_with_cut(sql, &manifest_id, Some("owner"))
         })
         .await
         .expect("list items");

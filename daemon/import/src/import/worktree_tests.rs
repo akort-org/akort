@@ -86,7 +86,7 @@ pub(super) fn write_claude_session(path: &Path, session_id: &str, cwd: &str, pro
     fs::write(path, format!("{body}\n")).expect("write claude session");
 }
 
-fn write_codex_rollout(path: &Path, session_id: &str, cwd: &str, prompt: &str) {
+pub(super) fn write_codex_rollout(path: &Path, session_id: &str, cwd: &str, prompt: &str) {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).expect("create rollout dir");
     }
@@ -183,11 +183,8 @@ pub(super) fn commit_req(sref: v1::Ref) -> v1::CommitImportRequest {
 }
 
 pub(super) fn list_manifest_items(tx: &Tx, id: &str) -> Vec<v1::ImportItem> {
-    store::list_items(tx.sql(), id, None)
-        .expect("list items")
-        .into_iter()
-        .map(|(_, item)| item)
-        .collect()
+    let row = store::load(tx.sql(), id, tx.actor).expect("load import");
+    row.record.items
 }
 
 pub(super) fn run_snapshot_wave(
@@ -354,95 +351,6 @@ fn assert_claude_and_t3_unbound(tmp: &TempDir, state_dir: &Path, ws: &Path, tag:
     );
     let t3_out = run_full_import(SourceKind::T3Code, &pstr(&t3_dir), state_dir);
     assert_unbound_with_provenance(&t3_out, &ws_s);
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn seed_cached_claude_manifest_custom(
-    tx: &mut Tx,
-    claude_root: &Path,
-    state_dir: &Path,
-    extra_main: Option<&Path>,
-    proj_key: &str,
-    proj_title: &str,
-    ws: &str,
-    thread_source: &str,
-    thread_title: &str,
-    initial_state: store::State,
-) -> (v1::Ref, String, String) {
-    let scan = source::scan(SourceKind::ClaudeCode, &pstr(claude_root), state_dir).expect("scan");
-    let mid = tx.next_id("import");
-    let mut items = Vec::new();
-    let mut push = |src: String, kind: &str, title: String, key: String, root: String| -> String {
-        let id = format!("{mid}:{:06}", items.len());
-        items.push(v1::ImportItem {
-            r#ref: Some(tx.make_ref(ITEMS, &id, 1)),
-            manifest_id: mid.clone(),
-            source_path: src,
-            disposition: Some(v1::ImportItemDisposition::New as i32),
-            item_kind: Some(kind.into()),
-            title: Some(title),
-            project_key: Some(key),
-            selected: Some(true),
-            workspace_root: Some(root),
-            ..Default::default()
-        });
-        id
-    };
-    if let Some(main_repo) = extra_main {
-        let (ck, ct) = snapshots::project_key_from_cwd(&pstr(main_repo));
-        push(format!("project:{ck}"), "project", ct, ck, pstr(main_repo));
-    }
-    let pid = push(
-        format!("project:{proj_key}"),
-        "project",
-        proj_title.to_owned(),
-        proj_key.to_owned(),
-        ws.to_owned(),
-    );
-    let tid = push(
-        thread_source.to_owned(),
-        "thread",
-        thread_title.to_owned(),
-        proj_key.to_owned(),
-        ws.to_owned(),
-    );
-    let mut row = store::ImportRow {
-        id: mid.clone(),
-        actor: tx.actor.to_owned(),
-        kind: SourceKind::ClaudeCode,
-        path: scan.path.clone(),
-        state: store::State::Previewed,
-        record: store::ImportRecord {
-            manifest: Some(v1::ImportManifest {
-                r#ref: Some(tx.make_ref(MANIFESTS, &mid, 1)),
-                source_ref: Some(tx.make_ref("claude_code", &scan.path, 0)),
-                status: Some(store::State::Previewed.status() as i32),
-                item_count: items.len() as u64,
-                created_at: Some(ts(tx.now)),
-                ..Default::default()
-            }),
-            items,
-            duplicate_policy: Some(v1::DuplicatePolicy::Skip as i32),
-            fingerprint: Some(scan.fingerprint),
-            snapshot_flavor: Some("claude_code".into()),
-            selected_item_ids: vec![pid.clone(), tid.clone()],
-            ..Default::default()
-        },
-    };
-    let now_ms = tx.now.timestamp_millis();
-    store::insert(tx.sql(), &row, now_ms).expect("seed previewed");
-    if initial_state == store::State::Staged {
-        row.state = store::State::Staged;
-        if let Some(m) = row.record.manifest.as_mut() {
-            m.status = Some(store::State::Staged.status() as i32);
-            if let Some(r) = m.r#ref.as_mut() {
-                r.revision = 2;
-            }
-        }
-        store::update(tx.sql(), &row, store::State::Previewed, now_ms).expect("seed staged");
-    }
-    let mref = row.record.manifest.expect("m").r#ref.expect("ref");
-    (mref, pid, tid)
 }
 
 #[test]
@@ -634,92 +542,22 @@ fn t3_worktree_only_project_rewrites_root_and_uuid_title_to_main_repo() {
 }
 
 #[test]
-fn cached_prefix_manifest_reconciles_on_stage_commit_and_reuses_existing_parent() {
-    let tmp = TempDir::new("cached-prefix");
+fn claude_worktree_thread_joins_the_project_already_bound_to_the_parent() {
+    let tmp = TempDir::new("claude-bound-parent");
     let state_dir = tmp.state_dir();
     let main_repo = tmp.path().join("repos/horizonmc");
     let wt_dir = tmp.path().join("wt/horizonmc-feat");
     make_live_worktree(&main_repo, &wt_dir, "feat");
-    let claude_root = tmp.path().join("claude-cached");
-    let wt_s = pstr(&wt_dir);
-    let main_s = pstr(&main_repo);
-    let root_s = pstr(&claude_root);
-    write_claude_session(
-        &claude_root.join("projects/p1/s-wt.jsonl"),
-        "s-wt",
-        &wt_s,
-        "Worktree task",
-    );
-    let (old_key, old_title) = snapshots::project_key_from_cwd(&wt_s);
-
-    for (pre_bound, with_canon_row) in [(false, false), (true, false), (false, true)] {
-        let mut state = DaemonState::default();
-        let stage_adm =
-            Admitted::from_scan(source::scan(SourceKind::ClaudeCode, &root_s, &state_dir));
-        let commit_adm = admit_with_turns(SourceKind::ClaudeCode, &root_s, &state_dir);
-        run_detached(&mut state, "env", chrono::Utc::now(), |tx| {
-            let existing_id = pre_bound.then(|| {
-                create_project(tx, &main_s, REPO_BINDING_KIND)
-                    .expect("bind")
-                    .0
-                    .id
-            });
-            let extra = with_canon_row.then_some(main_repo.as_path());
-            let (mref, pid, tid) = seed_cached_claude_manifest_custom(
-                tx,
-                &claude_root,
-                &state_dir,
-                extra,
-                &old_key,
-                &old_title,
-                &wt_s,
-                "thread:projects/p1/s-wt.jsonl",
-                "Worktree task",
-                store::State::Previewed,
-            );
-            let sref = stage_import(tx, &stage_req(mref, vec![pid, tid]), stage_adm)?
-                .result
-                .expect("staged");
-            commit_import(tx, &commit_req(sref), commit_adm)?;
-            let projs: Vec<v1::Project> = tx.rows::<v1::Project>().values().cloned().collect();
-            let miss: Vec<v1::Mission> = tx.rows::<v1::Mission>().values().cloned().collect();
-            assert_eq!((projs.len(), miss.len()), (1, 1));
-            let ws = projs[0].workspace_ref.as_ref().expect("ws");
-            assert_eq!(
-                (ws.kind.as_str(), ws.id.as_str()),
-                (REPO_BINDING_KIND, main_s.as_str())
-            );
-            assert_eq!(miss[0].project_id, projs[0].r#ref.as_ref().expect("ref").id);
-            if let Some(eid) = existing_id {
-                assert_eq!(miss[0].project_id, eid);
-            }
-            Ok(())
-        })
-        .expect("detached")
-        .expect("ok");
-    }
+    let claude_root = tmp.path().join("claude-src");
+    let session = claude_root.join("projects/p1/s-wt.jsonl");
+    write_claude_session(&session, "s-wt", &pstr(&wt_dir), "Worktree task");
 
     let mut state = DaemonState::default();
-    let commit_adm = admit_with_turns(SourceKind::ClaudeCode, &root_s, &state_dir);
     run_detached(&mut state, "env", chrono::Utc::now(), |tx| {
-        let (mref, _, _) = seed_cached_claude_manifest_custom(
-            tx,
-            &claude_root,
-            &state_dir,
-            None,
-            &old_key,
-            &old_title,
-            &wt_s,
-            "thread:projects/p1/s-wt.jsonl",
-            "Worktree task",
-            store::State::Staged,
-        );
-        commit_import(tx, &commit_req(mref), commit_adm)?;
-        let projs: Vec<v1::Project> = tx.rows::<v1::Project>().values().cloned().collect();
-        let miss: Vec<v1::Mission> = tx.rows::<v1::Mission>().values().cloned().collect();
-        assert_eq!(projs.len(), 1);
-        assert_eq!(projs[0].workspace_ref.as_ref().expect("ws").id, main_s);
-        assert_eq!(miss[0].project_id, projs[0].r#ref.as_ref().expect("ref").id);
+        let (bound, _) = create_project(tx, &pstr(&main_repo), REPO_BINDING_KIND)?;
+        run_snapshot_wave(tx, SourceKind::ClaudeCode, &pstr(&claude_root), &state_dir)?;
+        assert_eq!(tx.rows::<v1::Project>().len(), 1);
+        assert_eq!(tx_mission_pid(tx, "Worktree task"), bound.id);
         Ok(())
     })
     .expect("detached")

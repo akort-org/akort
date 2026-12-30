@@ -11,7 +11,7 @@ use super::{cmd_meta, owner, ref_of};
 use crate::daemon::test_support::{TempDir, clock};
 use crate::daemon::{AkortDaemon, Command, DaemonConfig};
 use crate::harness::session_store::{MigratedThreadMeta, read_migrated_thread_meta};
-use crate::import::{MANIFESTS, list_items};
+use crate::import::{MANIFESTS, list_items_with_cut};
 use crate::maintenance::{boot_pass, run_maintenance};
 use crate::plan_engine::commit_dag::{CommitDagInput, CommitDagOutcome, test_support};
 use crate::plan_engine::verify::VerifyConfig;
@@ -189,8 +189,8 @@ impl Rig {
     pub(super) async fn items(&self, import: &str) -> Vec<v1::ImportItem> {
         let id = import.to_owned();
         let read = crate::internal::store(&self.daemon)
-            .read_sql(move |sql| list_items(sql, &id, Some("owner")));
-        let rows = within("items", read).await.expect("items");
+            .read_sql(move |sql| list_items_with_cut(sql, &id, Some("owner")));
+        let (rows, _) = within("items", read).await.expect("items");
         rows.into_iter().map(|(_, item)| item).collect()
     }
 

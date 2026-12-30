@@ -123,7 +123,6 @@ pub struct MigrationPlan {
     pub mcp_servers: Vec<MigrationMcpServer>,
     pub preferences: Option<MigrationPreferences>,
     pub item_meta: BTreeMap<String, MigrationItemMeta>,
-    pub project_source_aliases: BTreeMap<String, String>,
     pub markers: Vec<SkippedMarker>,
 }
 
@@ -1497,7 +1496,6 @@ mod claude {
             mcp_servers: Vec::new(),
             preferences: None,
             item_meta: BTreeMap::new(),
-            project_source_aliases: BTreeMap::new(),
             markers: Vec::new(),
         };
 
@@ -1911,7 +1909,6 @@ mod codex {
             mcp_servers: Vec::new(),
             preferences: None,
             item_meta: BTreeMap::new(),
-            project_source_aliases: BTreeMap::new(),
             markers: Vec::new(),
         };
 
@@ -2908,7 +2905,6 @@ mod tests {
             mcp_servers: Vec::new(),
             preferences: None,
             item_meta: BTreeMap::new(),
-            project_source_aliases: BTreeMap::new(),
             markers: Vec::new(),
         };
         let (_, items, _) = finalize_plan("/root", plan, "v");
@@ -2935,7 +2931,6 @@ mod tests {
             mcp_servers,
             preferences: None,
             item_meta: BTreeMap::new(),
-            project_source_aliases: BTreeMap::new(),
             markers: vec![SkippedMarker {
                 source_path: "notice:fork".into(),
                 item_kind: "notice",

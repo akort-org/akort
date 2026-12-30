@@ -315,29 +315,6 @@ pub(super) fn copied_item_paths_for_source(
     .collect())
 }
 
-/// Most recent committed `copy_ref` for `item_source_path` from the exact same `kind` and `source_root`.
-pub(super) fn copied_item_copy_ref_for_source(
-    sql: &Connection,
-    kind: SourceKind,
-    source_root: &str,
-    item_source_path: &str,
-) -> Result<Option<v1::Ref>, Rejection> {
-    Ok(query(
-        sql,
-        "WHERE state = 'committed' AND source_kind = ?1 AND source_path = ?2 ORDER BY updated_at_ms DESC, rowid DESC",
-        [kind.sql_kind(), source_root],
-    )
-    .map_err(storage_failed)?
-    .into_iter()
-    .filter(|row| row.kind == kind && row.path == source_root)
-    .flat_map(|row| row.record.items)
-    .find_map(|item| {
-        (item.source_path == item_source_path)
-            .then_some(item.copy_ref)
-            .flatten()
-    }))
-}
-
 /// Reads the SQLite `ReadCut` (`environment_id`, `stream_epoch`, head) inside the active snapshot.
 fn read_cut_in_snapshot(sql: &Connection) -> Result<ReadCut, DaemonError> {
     let (env, epoch): (String, String) = sql.query_row(
@@ -383,14 +360,6 @@ fn items_in_tx(
         .collect())
 }
 
-/// Every import `actor` created, or every import when `actor` is `None` (the owner).
-pub fn list_manifests(
-    sql: &Connection,
-    actor: Option<&str>,
-) -> Result<Vec<(String, v1::ImportManifest)>, DaemonError> {
-    manifests_in_tx(sql, actor)
-}
-
 /// Every import `actor` created (or all for owner) paired with the SQLite `ReadCut` from the same snapshot.
 pub fn list_manifests_with_cut(
     sql: &Connection,
@@ -401,15 +370,6 @@ pub fn list_manifests_with_cut(
         let rows = manifests_in_tx(conn, actor)?;
         Ok((rows, cut))
     })
-}
-
-/// The items of `manifest_id` when `actor` may see it; empty otherwise, so existence never leaks.
-pub fn list_items(
-    sql: &Connection,
-    manifest_id: &str,
-    actor: Option<&str>,
-) -> Result<Vec<(String, v1::ImportItem)>, DaemonError> {
-    items_in_tx(sql, manifest_id, actor)
 }
 
 /// The items of `manifest_id` paired with the SQLite `ReadCut` from the same snapshot.
@@ -573,57 +533,6 @@ mod tests {
     }
 
     #[test]
-    fn selected_item_ids_tag_8_is_additive_and_backward_compatible() {
-        let legacy = ImportRecord {
-            mission_id: Some("m1".into()),
-            ..Default::default()
-        };
-        let decoded = ImportRecord::decode(legacy.encode_to_vec().as_slice()).expect("decode");
-        assert!(decoded.selected_item_ids.is_empty());
-
-        let with_sel = ImportRecord {
-            selected_item_ids: vec!["project:p1".into(), "thread:t1".into()],
-            ..legacy
-        };
-        let decoded = ImportRecord::decode(with_sel.encode_to_vec().as_slice()).expect("decode");
-        assert_eq!(decoded.selected_item_ids, vec!["project:p1", "thread:t1"]);
-    }
-
-    #[test]
-    fn workspace_root_and_updated_at_roundtrip_and_legacy_decode_cleanly() {
-        let legacy = ImportRecord {
-            items: vec![v1::ImportItem {
-                source_path: "project:p1".into(),
-                ..Default::default()
-            }],
-            ..Default::default()
-        };
-        let decoded = ImportRecord::decode(legacy.encode_to_vec().as_slice()).expect("decode");
-        assert_eq!(decoded.items[0].workspace_root, None);
-        assert_eq!(decoded.items[0].updated_at, None);
-
-        let updated = prost_types::Timestamp {
-            seconds: 1_777_636_800,
-            nanos: 0,
-        };
-        let enriched = ImportRecord {
-            items: vec![v1::ImportItem {
-                source_path: "project:p1".into(),
-                workspace_root: Some("/workspaces/akort".into()),
-                updated_at: Some(updated),
-                ..Default::default()
-            }],
-            ..Default::default()
-        };
-        let decoded = ImportRecord::decode(enriched.encode_to_vec().as_slice()).expect("decode");
-        assert_eq!(
-            decoded.items[0].workspace_root.as_deref(),
-            Some("/workspaces/akort")
-        );
-        assert_eq!(decoded.items[0].updated_at, Some(updated));
-    }
-
-    #[test]
     fn find_by_copy_and_load_committed_handle_all_kinds_and_ignore_reused_refs() {
         let sql = Connection::open_in_memory().expect("mem db");
         sql.execute_batch(
@@ -743,89 +652,6 @@ mod tests {
         assert!(
             find_by_copy(&sql, &mk_ref("projects", "project-reused"), "owner").is_err(),
             "reused copy_ref not in record.created must not match"
-        );
-    }
-
-    #[test]
-    fn copied_item_copy_ref_for_source_returns_latest_matching_copy_ref() {
-        let sql = Connection::open_in_memory().expect("mem db");
-        sql.execute_batch(
-            "CREATE TABLE import_sessions (
-                import_id TEXT PRIMARY KEY,
-                actor TEXT NOT NULL,
-                source_kind TEXT NOT NULL,
-                source_path TEXT NOT NULL,
-                state TEXT NOT NULL,
-                preview BLOB,
-                created_at_ms INTEGER NOT NULL,
-                updated_at_ms INTEGER NOT NULL
-            );",
-        )
-        .expect("schema");
-        let mk_ref = |kind: &str, id: &str| v1::Ref {
-            kind: kind.into(),
-            id: id.into(),
-            revision: 1,
-            ..Default::default()
-        };
-        let insert_committed =
-            |id: &str, kind: SourceKind, path: &str, copy: Option<v1::Ref>, ts: i64| {
-                let row = ImportRow {
-                    id: id.into(),
-                    actor: "owner".into(),
-                    kind,
-                    path: path.into(),
-                    state: State::Committed,
-                    record: ImportRecord {
-                        items: vec![v1::ImportItem {
-                            source_path: "project:u1".into(),
-                            copy_ref: copy,
-                            ..Default::default()
-                        }],
-                        snapshot_flavor: kind.stored_flavor().map(str::to_owned),
-                        ..Default::default()
-                    },
-                };
-                insert(&sql, &row, ts).expect("insert");
-            };
-        insert_committed(
-            "imp-1",
-            SourceKind::T3Code,
-            "/t3",
-            Some(mk_ref("projects", "p-old")),
-            10,
-        );
-        insert_committed(
-            "imp-2",
-            SourceKind::T3Code,
-            "/t3",
-            Some(mk_ref("projects", "p-new")),
-            20,
-        );
-        insert_committed("imp-3", SourceKind::T3Code, "/t3", None, 30);
-        insert_committed(
-            "imp-other-src",
-            SourceKind::T3Code,
-            "/other",
-            Some(mk_ref("projects", "p-other")),
-            40,
-        );
-        insert_committed(
-            "imp-other-kind",
-            SourceKind::ClaudeCode,
-            "/t3",
-            Some(mk_ref("projects", "p-claude")),
-            50,
-        );
-
-        let found = copied_item_copy_ref_for_source(&sql, SourceKind::T3Code, "/t3", "project:u1")
-            .expect("query")
-            .expect("some");
-        assert_eq!(found.id, "p-new");
-        assert!(
-            copied_item_copy_ref_for_source(&sql, SourceKind::T3Code, "/missing", "project:u1")
-                .expect("query")
-                .is_none()
         );
     }
 }

@@ -88,7 +88,7 @@ pub(super) fn scan(
     let read = read_source(root, is_dir, state_dir, |tx, cx| {
         let version = version(tx, cx.schema)?;
         let raw_projects = read_projects(tx, cx.schema)?;
-        let (projects, project_remap, project_source_aliases) = collapse_t3_projects(raw_projects);
+        let (projects, project_remap) = collapse_t3_projects(raw_projects);
         let candidates = read_candidates(cx.main, cx.schema, &project_remap)?;
         let (listing, loaded) = if selection.ids.is_empty() {
             (list(cx, candidates), Vec::new())
@@ -102,12 +102,12 @@ pub(super) fn scan(
             mcp_servers: Vec::new(),
             preferences: None,
             item_meta: BTreeMap::new(),
-            project_source_aliases,
             markers: Vec::new(),
         };
-        Ok((plan, listing.left, listing.fork_failed, loaded, version))
+        let left = (listing.left, listing.fork_failed);
+        Ok((plan, project_remap, left, loaded, version))
     })?;
-    let (mut plan, left, fork_failed, loaded, version) = read.out;
+    let (mut plan, project_remap, (left, fork_failed), loaded, version) = read.out;
     let opened = read.opened;
     if left > 0 {
         let root = root.to_str().ok_or_else(invalid)?;
@@ -123,7 +123,7 @@ pub(super) fn scan(
     }
 
     if is_dir {
-        settings::read_settings(&opened.dir, &mut plan);
+        settings::read_settings(&opened.dir, &project_remap, &mut plan);
     }
     Ok(Scanned {
         plan,
@@ -241,7 +241,7 @@ pub(super) fn load_threads_turns(
 ) -> Result<BTreeMap<String, LoadedThreadTurns>, Rejection> {
     let selection = select(thread_source_paths, max_messages_per_thread);
     let read = read_source(root, is_dir, state_dir, |tx, cx| {
-        let (_, project_remap, _) = collapse_t3_projects(read_projects(tx, cx.schema)?);
+        let (_, project_remap) = collapse_t3_projects(read_projects(tx, cx.schema)?);
         let candidates = read_candidates(cx.main, cx.schema, &project_remap)?;
         load_all(cx, candidates, &selection)
     })?;

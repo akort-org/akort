@@ -7,8 +7,7 @@ use std::path::Path;
 use akort_host_fs::discovery::{is_raw_project_key_title, normalize_workspace_key};
 use akort_host_fs::worktree::{
     GitCheckoutKind, ResolvedWorkspace, collect_known_workspace_roots, inspect_git_checkout,
-    is_ephemeral_worktree_path, legacy_posix_cwd_project_key, resolve_workspace_path,
-    workspace_basename,
+    is_ephemeral_worktree_path, resolve_workspace_path, workspace_basename,
 };
 
 use super::snapshots::{
@@ -41,42 +40,6 @@ pub(super) fn append_workspace_provenance(detail: &mut String, raw_ws: &str) {
     }
 }
 
-fn record_cwd_project_alias(
-    aliases: &mut BTreeMap<String, String>,
-    raw_ws: &str,
-    canonical_root: &str,
-    canonical_source_path: &str,
-) {
-    let mut insert_alias = |key: String| {
-        let source = format!("project:{key}");
-        if source != canonical_source_path {
-            aliases.insert(source, canonical_source_path.to_owned());
-        }
-    };
-    if raw_ws != canonical_root {
-        let (old_key, _) = project_key_from_cwd(raw_ws);
-        insert_alias(old_key);
-    }
-    if let Some(legacy_key) = legacy_posix_cwd_project_key(raw_ws) {
-        insert_alias(legacy_key);
-    }
-    if canonical_root != raw_ws
-        && let Some(legacy_root_key) = legacy_posix_cwd_project_key(canonical_root)
-    {
-        insert_alias(legacy_root_key);
-    }
-    if let Some(norm_raw) = normalize_workspace_key(raw_ws)
-        && norm_raw != raw_ws
-        && norm_raw != canonical_root
-    {
-        let (norm_key, _) = project_key_from_cwd(&norm_raw);
-        insert_alias(norm_key);
-        if let Some(legacy_norm_key) = legacy_posix_cwd_project_key(&norm_raw) {
-            insert_alias(legacy_norm_key);
-        }
-    }
-}
-
 pub(super) fn resolve_thread_workspaces(plan: &mut MigrationPlan) {
     let known_roots = collect_known_workspace_roots(
         plan.threads
@@ -102,12 +65,6 @@ pub(super) fn resolve_thread_workspaces(plan: &mut MigrationPlan) {
                         updated_at: None,
                     }
                 });
-                record_cwd_project_alias(
-                    &mut plan.project_source_aliases,
-                    &raw_ws,
-                    &root,
-                    &entry.source_path,
-                );
                 thread.project_key = Some(entry.project_key.clone());
                 thread.workspace_root = Some(root);
             }
@@ -157,11 +114,7 @@ fn roots_match_normalized(a: &str, b: &str) -> bool {
 
 pub(super) fn collapse_t3_projects(
     raw_projects: Vec<MigrationProject>,
-) -> (
-    Vec<MigrationProject>,
-    HashMap<String, CollapsedT3Project>,
-    BTreeMap<String, String>,
-) {
+) -> (Vec<MigrationProject>, HashMap<String, CollapsedT3Project>) {
     let known_roots = collect_known_workspace_roots(
         raw_projects
             .iter()
@@ -187,7 +140,6 @@ pub(super) fn collapse_t3_projects(
 
     let mut collapsed_projects: Vec<MigrationProject> = Vec::with_capacity(normal.len());
     let mut project_remap: HashMap<String, CollapsedT3Project> = HashMap::new();
-    let mut project_source_aliases: BTreeMap<String, String> = BTreeMap::new();
 
     for proj in normal {
         project_remap.insert(
@@ -203,7 +155,6 @@ pub(super) fn collapse_t3_projects(
 
     for mut proj in worktrees {
         let old_id = proj.project_key.clone();
-        let old_source_path = proj.source_path.clone();
         let source_default_model = proj.default_model.clone();
         let original_workspace_root = proj.workspace_root.clone();
         let Some(ws) = proj.workspace_root.clone() else {
@@ -226,10 +177,6 @@ pub(super) fn collapse_t3_projects(
                             .as_deref()
                             .is_some_and(|r| roots_match_normalized(r, &resolved))
                     }) {
-                        if old_source_path != existing.source_path {
-                            project_source_aliases
-                                .insert(old_source_path, existing.source_path.clone());
-                        }
                         project_remap.insert(
                             old_id,
                             CollapsedT3Project {
@@ -311,7 +258,7 @@ pub(super) fn collapse_t3_projects(
         }
     }
 
-    (collapsed_projects, project_remap, project_source_aliases)
+    (collapsed_projects, project_remap)
 }
 
 pub(super) fn resolve_t3_thread_project(

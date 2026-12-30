@@ -2770,11 +2770,8 @@ fn disposition_of(item: &v1::ImportItem) -> v1::ImportItemDisposition {
 fn import_items(daemon: &AkortDaemon, id: &str) -> Vec<v1::ImportItem> {
     let conn = rusqlite::Connection::open_with_flags(daemon.database_path(), ledger())
         .expect("open ledger");
-    akort_daemon::import::list_items(&conn, id, None)
-        .expect("items")
-        .into_iter()
-        .map(|(_, item)| item)
-        .collect()
+    let (items, _) = akort_daemon::import::list_items_with_cut(&conn, id, None).expect("items");
+    items.into_iter().map(|(_, item)| item).collect()
 }
 
 fn dispositions(

@@ -173,7 +173,6 @@ pub(super) fn commit(
         mcp_servers: Vec::new(),
         preferences: None,
         item_meta: BTreeMap::new(),
-        project_source_aliases: BTreeMap::new(),
         markers: Vec::new(),
     };
     let mut turns = BTreeMap::new();

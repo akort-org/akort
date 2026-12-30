@@ -5,7 +5,6 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use akort_proto::v1::{self, IssueCode};
 
-use super::preview::resolve_aliased_source_path;
 use super::source::{LoadedThreadTurns, MigrationPlan, MigrationThread};
 use super::umcode::{OVER_LIMIT, SkippedMarker};
 use crate::error::{Rejection, issue};
@@ -16,7 +15,7 @@ fn preview_again(what: &str) -> Rejection {
     issue(IssueCode::SnapshotExpired).with_reason(&format!("{what} Preview the import again."))
 }
 
-/// Compares the previewed items with the scan, and the scan with the later load; `selected` tells what is written.
+/// Looks for parts that the preview showed and that cannot be read now; `selected` tells what is written.
 pub(super) fn check_preview(
     items: &[v1::ImportItem],
     selected: impl Fn(usize, &v1::ImportItem) -> bool,
@@ -39,8 +38,6 @@ pub(super) fn check_preview(
         let Some(&scan) = scanned.get(item.source_path.as_str()) else {
             continue;
         };
-        // An item without a title comes from an old manifest that recorded nothing to compare.
-        let is_shown = item.title.is_some();
         if !selected(index, item) {
             continue;
         }
@@ -49,17 +46,9 @@ pub(super) fn check_preview(
             .and_then(|turns| turns.snapshot.as_deref())
             .map(|snapshot| &snapshot.thread);
         for thread in std::iter::once(scan).chain(load) {
-            if is_shown && thread.outline.is_unread_since(item.detail()) {
+            if thread.outline.is_unread_since(item.detail()) {
                 return Err(unread());
             }
-        }
-        let moved = load.is_some_and(|load| {
-            (&load.project_key, &load.workspace_root) != (&scan.project_key, &scan.workspace_root)
-        });
-        if moved || is_shown && is_moved(item, scan, plan) {
-            return Err(preview_again(
-                "A selected thread was moved to another project or folder in Umcode.",
-            ));
         }
     }
     Ok(())
@@ -80,18 +69,36 @@ fn has_new_notice<'a>(
     })
 }
 
-/// A project that was only merged into its main repository is still the previewed place.
-fn is_moved(item: &v1::ImportItem, thread: &MigrationThread, plan: &MigrationPlan) -> bool {
-    if item.project_key != thread.project_key {
-        let path = |key: &Option<String>| key.as_deref().map(|key| format!("project:{key}"));
-        let previewed = path(&item.project_key);
-        let canonical = previewed
-            .as_deref()
-            .map(|path| resolve_aliased_source_path(plan, path));
-        return canonical != path(&thread.project_key).as_deref();
-    }
-    let meta = plan.item_meta.get(&thread.source_path);
-    meta.is_some_and(|meta| meta.workspace_root != item.workspace_root)
+/// True when a written thread or project is not where its preview showed it, or `loaded` differs from the scan.
+pub(super) fn has_moved(
+    items: &[v1::ImportItem],
+    is_written: impl Fn(&v1::ImportItem) -> bool,
+    plan: &MigrationPlan,
+    loaded: &BTreeMap<String, LoadedThreadTurns>,
+) -> bool {
+    let is_misplaced = |item: &v1::ImportItem| match plan.item_meta.get(&item.source_path) {
+        Some(now) => {
+            (&now.project_key, &now.workspace_root) != (&item.project_key, &item.workspace_root)
+        }
+        // A folder that joined another repository takes its project item away.
+        None => item.item_kind.as_deref() == Some("project"),
+    };
+    let changed_in_load = |scan: &MigrationThread| {
+        let turns = loaded.get(&scan.source_path);
+        turns
+            .and_then(|turns| turns.snapshot.as_deref())
+            .is_some_and(|load| {
+                (&load.thread.project_key, &load.thread.workspace_root)
+                    != (&scan.project_key, &scan.workspace_root)
+            })
+    };
+    let written: Vec<&v1::ImportItem> = items.iter().filter(|item| is_written(item)).collect();
+    let paths: HashSet<&str> = written.iter().map(|i| i.source_path.as_str()).collect();
+    written.into_iter().any(is_misplaced)
+        || plan
+            .threads
+            .iter()
+            .any(|scan| paths.contains(scan.source_path.as_str()) && changed_in_load(scan))
 }
 
 /// Shows in the item of a selected thread that it is gone.
