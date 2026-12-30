@@ -26,16 +26,12 @@ pub fn is_owner_added(sql: &Connection, account_id: &str) -> Result<bool, Reject
     Ok(row.as_ref().is_some_and(is_managed_source))
 }
 
-/// Refuses a new or changed local endpoint address that could never route; `was` is the stored binding of an update.
-pub fn ensure_usable_address(
-    account: &NewAccount,
-    was: Option<&Binding>,
-) -> Result<(), AccountError> {
+/// Refuses a local endpoint address that could never route.
+pub fn ensure_usable_address(account: &NewAccount) -> Result<(), AccountError> {
     let Binding::Custom { base_url, .. } = &account.binding else {
         return Ok(());
     };
-    let unchanged = was.is_some_and(|was| was.base_url() == Some(base_url));
-    if account.provider != PROVIDER || unchanged {
+    if account.provider != PROVIDER {
         return Ok(());
     }
     local_v1_uri(base_url, "models")
@@ -65,20 +61,6 @@ pub(super) fn ensure_not_mirror_identity(account: &NewAccount) -> Result<(), Acc
         field: "upstream_identity",
         reason: "is reserved for a route endpoint given to akortd".into(),
     })
-}
-
-/// The dispatch refusal of a stored row whose address can never route, without quoting it.
-pub fn refused_address_text(row: &AccountSource) -> Option<&'static str> {
-    let Binding::Custom {
-        base_url,
-        secret_ref: None,
-    } = &row.binding
-    else {
-        return None;
-    };
-    let refused =
-        row.provider == PROVIDER && row.enabled && local_v1_uri(base_url, "models").is_err();
-    refused.then_some("its address is not usable; use https, or http on 127.0.0.1 or [::1]")
 }
 
 /// The endpoint `row` routes to; a flag always wins, and a row that cannot be used says why in the log, never its address.

@@ -289,7 +289,7 @@ pub(crate) fn admit_new_source(
     if (is_custom && !hooks.endpoint) || (imports && !hooks.auth_import) {
         return Err(issue(v1::IssueCode::InvalidArgument));
     }
-    crate::source_rules::admit_address(source, None)?;
+    crate::source_rules::admit_address(source)?;
     crate::source_rules::admit_identity(source)
 }
 

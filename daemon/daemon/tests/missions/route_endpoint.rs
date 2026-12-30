@@ -472,7 +472,7 @@ async fn an_owners_endpoint_cannot_take_the_identity_of_a_flags_row() {
 }
 
 #[tokio::test]
-async fn a_stored_address_that_can_never_route_stays_listed_and_says_what_works() {
+async fn a_stored_address_that_can_never_route_is_neither_dispatched_to_nor_updated_in_place() {
     let host = Host::new("route-stored-unsafe");
     host.add(GPU, None).await;
     let stored = host.daemon.host(|tx| {
@@ -484,19 +484,13 @@ async fn a_stored_address_that_can_never_route_stays_listed_and_says_what_works(
             .map(drop)
             .map_err(|_| akort_daemon::error::issue(v1::IssueCode::Unsupported))
     });
-    stored.await.expect("host").expect("an older row");
+    stored.await.expect("host").expect("an unroutable row");
     host.start_with(&Flags::new()).await;
     assert_eq!(host.stored().0, None);
-    assert_eq!(
-        host.refusal().await,
-        "local-v1 account gpu-own has no route endpoint: its address is not usable; use https, or http on 127.0.0.1 or [::1]"
-    );
-    host.update(|row| row.label = "Renamed".into()).await;
-    let row = host.row().await;
-    assert_eq!(row.base_url.as_deref(), Some("http://localhost:11434"));
-    host.update(|row| row.enabled = false).await;
+    assert!(host.refusal().await.contains("no route endpoint"));
+    let renamed = host.submit_update(|row| row.label = "Renamed".into());
+    assert_rejected(&renamed.await, v1::IssueCode::InvalidArgument);
     host.update(|row| row.base_url = Some(GPU.into())).await;
-    host.update(|row| row.enabled = true).await;
     assert_eq!(host.stored().0.as_deref(), Some(GPU));
     host.daemon.shutdown();
 }

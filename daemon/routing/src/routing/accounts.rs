@@ -1092,7 +1092,7 @@ impl AccountPool {
         now_ms: i64,
     ) -> Result<(), AccountError> {
         ensure_insertable(sql, account, enabled)?;
-        endpoint::ensure_usable_address(account, None)?;
+        endpoint::ensure_usable_address(account)?;
         endpoint::ensure_not_mirror_identity(account)?;
         let (binding, pin) = self.checked_binding(account)?;
         if enabled {
@@ -1203,7 +1203,7 @@ impl AccountPool {
                 binding,
                 ..as_new(&current)
             };
-            endpoint::ensure_usable_address(&wanted, Some(&current.binding))?;
+            endpoint::ensure_usable_address(&wanted)?;
             let binding = self.checked_row_binding(sql, &wanted)?;
             write_binding(sql, &current, &binding, now_ms)?;
             load(sql, account_id)
@@ -1481,7 +1481,7 @@ impl AccountPool {
         target: &NewAccount,
         now_ms: i64,
     ) -> Result<(), AccountError> {
-        endpoint::ensure_usable_address(target, None)?;
+        endpoint::ensure_usable_address(target)?;
         let Some(existing) = get(sql, &target.account_id)? else {
             let (binding, pin) = self.checked_binding(target)?;
             return insert(sql, target, &binding, pin.as_ref(), false, now_ms);
