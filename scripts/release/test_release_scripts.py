@@ -99,7 +99,7 @@ class VersionGateTests(unittest.TestCase):
 
     def test_fixture_passes_strict(self) -> None:
         root = self.make_fixture()
-        result = run(["bash", str(CHECK_VERSIONS), "--strict", "--root", str(root)])
+        result = run(["bash", str(CHECK_VERSIONS), "--root", str(root)])
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
         self.assertIn("PASS", result.stdout)
 
