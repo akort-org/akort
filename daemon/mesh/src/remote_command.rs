@@ -1116,9 +1116,22 @@ pub struct CommandReconcile {
     pub unproven: Vec<String>,
     /// Commands whose row names no dispatch, in any state.
     pub unbound: Vec<String>,
+    /// The `unbound` commands whose run may still be alive; the slot they use is unknown.
+    pub unbound_unproven: Vec<String>,
 }
 
 impl CommandReconcile {
+    /// Refuses before any lane is settled: such a run may still use a slot that settling would release.
+    pub fn require_unbound_proven(&self) -> Result<(), DaemonError> {
+        if self.unbound_unproven.is_empty() {
+            return Ok(());
+        }
+        Err(DaemonError::Containment(format!(
+            "remote commands without a dispatch may still be running, so no lane slot is released: {}",
+            self.unbound_unproven.join(", ")
+        )))
+    }
+
     /// The error that refuses mesh lanes while a command names no dispatch.
     pub fn require_bound(&self) -> Result<(), DaemonError> {
         if self.unbound.is_empty() {
@@ -1147,16 +1160,20 @@ pub async fn boot_reconcile(daemon: &Arc<DaemonCore>) -> Result<CommandReconcile
     }
     let report = write(daemon, |sql, _| {
         let uncertain = recover_uncertain(sql)?;
-        let mut lanes: Vec<String> = unproven(sql, None)?
-            .into_iter()
-            .filter_map(|(_, dispatch_id, _)| dispatch_id)
-            .collect();
+        let (mut lanes, mut unbound_unproven) = (Vec::new(), Vec::new());
+        for (command_id, dispatch_id, _) in unproven(sql, None)? {
+            match dispatch_id {
+                Some(dispatch_id) => lanes.push(dispatch_id),
+                None => unbound_unproven.push(command_id),
+            }
+        }
         lanes.sort();
         lanes.dedup();
         Ok(CommandReconcile {
             uncertain,
             unproven: lanes,
             unbound: unbound(sql)?,
+            unbound_unproven,
         })
     })
     .await?;
@@ -1289,6 +1306,9 @@ mod tests {
             .expect("seed");
         let report = boot_reconcile(&fx.daemon).await.expect("reconcile");
         assert_eq!(report.unbound, ["c-unbound"]);
+        report
+            .require_unbound_proven()
+            .expect("a run without a cgroup holds no slot");
         let refused = report
             .require_bound()
             .expect_err("a command no lane owns is refused")
@@ -1354,6 +1374,9 @@ mod tests {
         );
         assert_eq!(report.unproven, ["d1"]);
         assert_eq!(report.unbound, ["c-pathless", "c-unbound"]);
+        assert_eq!(report.unbound_unproven, ["c-unbound"]);
+        let held = report.require_unbound_proven().expect_err("held");
+        assert!(held.to_string().ends_with("released: c-unbound"), "{held}");
         let refused = report.require_bound().expect_err("refused").to_string();
         assert!(
             refused.ends_with("dispatch: c-pathless, c-unbound"),

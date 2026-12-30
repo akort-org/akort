@@ -1237,6 +1237,10 @@ pub async fn boot_mesh_lanes(
             .map_err(|status| DaemonError::Invalid(status.message().to_owned())),
     )?;
     step(
+        "remote command exit proof",
+        commands.require_unbound_proven(),
+    )?;
+    step(
         "peer lane reconcile",
         super::peer_lane::boot_reconcile(daemon).await.map(drop),
     )?;
@@ -4499,12 +4503,8 @@ mod tests {
         }
         assert!(!ready, "nothing was reconciled");
         assert!(alive, "the run is left running");
-        for (case, result) in [("owned", owned), ("empty", empty)] {
-            let named = result
-                .err()
-                .is_some_and(|error| error.to_string().contains(run.to_str().expect("utf-8")));
-            assert!(!named, "an {case} run is accepted");
-        }
+        owned.expect("an owned run is accepted");
+        empty.expect("an empty run is accepted");
     }
 
     #[tokio::test]
