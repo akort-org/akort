@@ -102,8 +102,7 @@ pub fn deny_model(
         .sql
         .prepare_cached(
             "UPDATE model_approval_bindings SET state = 'denied', decided_at_ms = ?2, decided_by = ?3
-             WHERE approval_id = ?1 AND state = 'pending'
-               AND requester_mission_id <> '' AND requester_agent_id <> ''",
+             WHERE approval_id = ?1 AND state = 'pending'",
         )
         .and_then(|mut statement| {
             statement.execute(params![
@@ -118,8 +117,7 @@ pub fn deny_model(
             .sql
             .prepare_cached(
                 "SELECT 1 FROM model_approval_bindings
-                 WHERE approval_id = ?1
-                   AND requester_mission_id <> '' AND requester_agent_id <> ''",
+                 WHERE approval_id = ?1",
             )
             .and_then(|mut statement| statement.exists(params![request_id]))
             .map_err(|error| write_rejection(GovernanceError::Db(error)))?;

@@ -8,16 +8,14 @@ use tonic::Status;
 use crate::authz::CanonicalRole;
 use crate::daemon::AkortDaemon;
 use crate::error::issue_status;
-use crate::mcp::advisories::{
-    DirectWorkCounts, DirectWorkTelemetry as DirectWorkSink, LeadDelegationNudge, SampleSession,
-};
+use crate::mcp::advisories::SampleSession;
 use crate::mission::rotation::{
-    ContextSink, Observation, PERSIST_COALESCE_TOKENS, Sample, band, observe_in_tx,
-    record_direct_work_in_tx, spawn_write, try_apply_in_tx,
+    ContextSink, Observation, PERSIST_COALESCE_TOKENS, Sample, band, observe_in_tx, spawn_write,
+    try_apply_in_tx,
 };
 use crate::state::RotationState;
 
-/// Daemon-backed `ContextSink` and `DirectWorkSink`.
+/// Daemon-backed `ContextSink`.
 pub struct RotationSink {
     pub(crate) inner: Arc<SinkInner>,
 }
@@ -114,17 +112,6 @@ impl SinkInner {
         obs.dirty = false;
         obs.latest.clone()
     }
-
-    pub(crate) async fn record_direct_work(
-        &self,
-        nudge: LeadDelegationNudge,
-        counts: DirectWorkCounts,
-    ) -> Result<(), Status> {
-        self.daemon
-            .host(move |tx| record_direct_work_in_tx(tx, &nudge, counts))
-            .await
-            .and_then(|r| r.map_err(issue_status))
-    }
 }
 
 /// Owns an agent's drain slot from admission on; dropping it unreleased (a future that never ran or was
@@ -171,16 +158,6 @@ impl ContextSink for RotationSink {
         spawn_write("context_tokens", async move {
             inner.drain(slot).await;
             Ok(())
-        });
-    }
-}
-
-impl DirectWorkSink for RotationSink {
-    fn lead_direct_work(&self, nudge: &LeadDelegationNudge, counts: DirectWorkCounts) {
-        let inner = Arc::clone(&self.inner);
-        let nudge = nudge.clone();
-        spawn_write("lead_direct_work", async move {
-            inner.record_direct_work(nudge, counts).await
         });
     }
 }

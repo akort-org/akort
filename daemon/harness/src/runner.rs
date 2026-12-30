@@ -292,7 +292,6 @@ fn existing_approval(
                AND role = ?1 AND route_spec = ?2 AND selected_model = ?3 AND reasoning_effort = ?4
                AND account_id = ?5 AND account_generation = ?6 AND policy_revision = ?7
                AND requester_mission_id = ?8 AND requester_agent_id = ?9
-               AND requester_mission_id <> '' AND requester_agent_id <> ''
              LIMIT 1",
         )?
         .query_row(

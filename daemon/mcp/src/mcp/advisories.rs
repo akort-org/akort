@@ -15,8 +15,8 @@ use crate::mcp::McpError;
 use crate::mission::rotation::ContextSink;
 use crate::state::DaemonState;
 pub use crate::usage::{
-    ADVISORY_MARKER_PREFIX, CallUsage, CommandSample, DirectWorkCounts, DirectWorkTelemetry,
-    DirectWorkThreshold, LeadDelegationNudge, SampleSession, UsageSample,
+    ADVISORY_MARKER_PREFIX, CallUsage, CommandSample, DirectWorkThreshold, LeadDelegationNudge,
+    SampleSession, UsageSample,
 };
 
 pub const HIGH_CONTEXT_TOKENS: u64 = 150_000;
@@ -129,13 +129,33 @@ impl AgentCounters {
                 || self.elapsed >= RESEARCH_CHECKIN_ELAPSED);
         self.fire_once(AdvisoryKind::ResearchCheckin, crossed, agent_id)
     }
+
+    /// Queues one nudge per threshold crossed for the first time and returns the first of them.
+    fn nudge(
+        &mut self,
+        agent_id: &str,
+        crossed: &[(DirectWorkThreshold, bool)],
+    ) -> Option<LeadDelegationNudge> {
+        let mut first = None;
+        for (threshold, _) in crossed.iter().filter(|(_, hit)| *hit) {
+            if !self.nudged.insert(*threshold) {
+                continue;
+            }
+            let nudge = LeadDelegationNudge {
+                agent_id: agent_id.to_owned(),
+                threshold: *threshold,
+            };
+            self.pending_nudges.push_back(nudge.clone());
+            first.get_or_insert(nudge);
+        }
+        first
+    }
 }
 
 /// In-memory per-session counters fed by the gateway (tool calls) and the harness (`record_*`).
 #[derive(Default)]
 pub struct AdvisoryTracker {
     agents: Mutex<HashMap<String, AgentCounters>>,
-    telemetry: OnceLock<Arc<dyn DirectWorkTelemetry>>,
     context_sink: OnceLock<Arc<dyn ContextSink>>,
 }
 
@@ -144,16 +164,7 @@ impl AdvisoryTracker {
         Self::default()
     }
 
-    pub fn with_telemetry(self, sink: Arc<dyn DirectWorkTelemetry>) -> Self {
-        self.set_direct_work_sink(sink);
-        self
-    }
-
     /// First sink wins; the gateway shares the tracker, so wiring happens once after the daemon exists.
-    pub fn set_direct_work_sink(&self, sink: Arc<dyn DirectWorkTelemetry>) {
-        let _ = self.telemetry.set(sink);
-    }
-
     pub fn set_context_sink(&self, sink: Arc<dyn ContextSink>) {
         let _ = self.context_sink.set(sink);
     }
@@ -220,7 +231,7 @@ impl AdvisoryTracker {
                 counters.changed_loc > LEAD_DIRECT_CHANGED_LOC,
             ),
         ];
-        self.nudge(counters, agent_id, &crossed)
+        counters.nudge(agent_id, &crossed)
     }
 
     pub fn record_command(
@@ -244,7 +255,7 @@ impl AdvisoryTracker {
                 sample.elapsed > LEAD_DIRECT_ELAPSED,
             ),
         ];
-        self.nudge(counters, agent_id, &crossed)
+        counters.nudge(agent_id, &crossed)
     }
 
     /// The oldest unsurfaced nudge for `agent_id`, consumed by the next `next_step` rail.
@@ -284,38 +295,6 @@ impl AdvisoryTracker {
         let result = write.await;
         settle.delivered = result.is_ok();
         result
-    }
-
-    fn nudge(
-        &self,
-        counters: &mut AgentCounters,
-        agent_id: &str,
-        crossed: &[(DirectWorkThreshold, bool)],
-    ) -> Option<LeadDelegationNudge> {
-        let mut first = None;
-        for threshold in crossed
-            .iter()
-            .filter(|(_, hit)| *hit)
-            .map(|(threshold, _)| *threshold)
-        {
-            if !counters.nudged.insert(threshold) {
-                continue;
-            }
-            let nudge = LeadDelegationNudge {
-                agent_id: agent_id.to_owned(),
-                threshold,
-            };
-            if let Some(sink) = self.telemetry.get() {
-                let counts = DirectWorkCounts {
-                    edited_files: counters.edited_files.len() as u64,
-                    changed_loc: counters.changed_loc,
-                };
-                sink.lead_direct_work(&nudge, counts);
-            }
-            counters.pending_nudges.push_back(nudge.clone());
-            first.get_or_insert(nudge);
-        }
-        first
     }
 }
 
@@ -461,22 +440,6 @@ async fn write_advisory(
 mod tests {
     use super::*;
 
-    #[derive(Default)]
-    struct RecordingSink(Mutex<Vec<(DirectWorkThreshold, DirectWorkCounts)>>);
-
-    impl DirectWorkTelemetry for RecordingSink {
-        fn lead_direct_work(&self, nudge: &LeadDelegationNudge, counts: DirectWorkCounts) {
-            self.0.lock().push((nudge.threshold, counts));
-        }
-    }
-
-    fn counts(edited_files: u64, changed_loc: u64) -> DirectWorkCounts {
-        DirectWorkCounts {
-            edited_files,
-            changed_loc,
-        }
-    }
-
     type Observed = (String, CanonicalRole, u64, Option<SampleSession>);
 
     #[derive(Default)]
@@ -533,20 +496,6 @@ mod tests {
                     Some(session)
                 )
             ]
-        );
-    }
-
-    #[test]
-    fn direct_work_sink_can_be_set_after_construction() {
-        let sink = Arc::new(RecordingSink::default());
-        let tracker = AdvisoryTracker::new();
-        tracker.set_direct_work_sink(sink.clone());
-        for path in ["a.rs", "b.rs", "c.rs"] {
-            tracker.record_file_edit("lead", CanonicalRole::Lead, path, 1);
-        }
-        assert_eq!(
-            *sink.0.lock(),
-            [(DirectWorkThreshold::FileEdits, counts(3, 3))]
         );
     }
 
@@ -654,9 +603,8 @@ mod tests {
     }
 
     #[test]
-    fn lead_nudge_fires_once_per_threshold_crossing_and_logs_telemetry() {
-        let sink = Arc::new(RecordingSink::default());
-        let tracker = AdvisoryTracker::new().with_telemetry(sink.clone());
+    fn lead_nudge_fires_once_per_threshold_crossing() {
+        let tracker = AdvisoryTracker::new();
         assert_eq!(
             tracker.record_file_edit("lead", CanonicalRole::Lead, "a.rs", 5),
             None
@@ -719,15 +667,6 @@ mod tests {
             None
         );
 
-        assert_eq!(
-            *sink.0.lock(),
-            [
-                (DirectWorkThreshold::FileEdits, counts(3, 20)),
-                (DirectWorkThreshold::ChangedLoc, counts(4, 55)),
-                (DirectWorkThreshold::CommandOutput, counts(5, 555)),
-                (DirectWorkThreshold::CommandDuration, counts(5, 555))
-            ]
-        );
         let queued: Vec<_> = std::iter::from_fn(|| tracker.take_nudge("lead"))
             .map(|n| n.threshold)
             .collect();

@@ -12,7 +12,7 @@ use crate::error::{invalid, issue, not_found, revision_conflict};
 use crate::mesh::pairable::ensure_device_pairable;
 use crate::mission::{bump, pause_phase, required, revision, target};
 use crate::state::{InferenceReservation, MissionMeta, PairingCode, TransferAck, agent_state};
-use crate::storage::{Accepted, Decision, Tx, blob_payload};
+use crate::storage::{Accepted, Decision, Tx};
 
 pub const ROUTE_KINDS: &[(&str, v1::ConnectionRouteKind)] = &[
     ("local", v1::ConnectionRouteKind::Local),
@@ -234,14 +234,9 @@ pub fn pair_device(tx: &mut Tx, request: &v1::PairDeviceRequest) -> Decision {
         .unwrap_or(0)
         + 1;
     let credential = crate::daemon::credential_digest(&identity.device_id, &identity.public_key);
-    let internal = tx.internal();
-    internal
+    tx.internal()
         .device_credentials
         .insert(identity.device_id.clone(), credential);
-    internal
-        .devices_requiring_repair
-        .remove(&identity.device_id);
-    internal.credential_verifier_version = crate::storage::CREDENTIAL_VERIFIER_VERSION;
     let device = v1::Device {
         r#ref: Some(tx.make_ref("devices", &identity.device_id, rev)),
         label: identity.label,
@@ -558,86 +553,6 @@ pub(crate) fn enqueue_slot_release(tx: &mut Tx, agent_id: &str, lease_id: &str) 
         ("agents", agent_id),
         agent_id.as_bytes().to_vec(),
     );
-}
-
-/// Boot: binds pre-record reservation intents to their pin generation's account; one that does not decode or bind is held for the Owner, still fencing its agent.
-#[doc(hidden)]
-pub fn backfill_reservations(tx: &mut Tx) -> Result<(), crate::error::Rejection> {
-    let rows: Vec<(String, String, Option<Vec<u8>>)> = {
-        let mut stmt = tx
-            .sql
-            .prepare(
-                "SELECT intent_key, target_id, payload FROM outbox WHERE kind = 'inference_slot_reserve' AND state != 'done'",
-            )
-            .map_err(|_| issue(IssueCode::Unsupported))?;
-        let rows = stmt
-            .query_map([], |row| {
-                Ok((row.get(0)?, row.get(1)?, blob_payload(row, 2)?))
-            })
-            .map_err(|_| issue(IssueCode::Unsupported))?;
-        rows.collect::<Result<_, _>>()
-            .map_err(|_| issue(IssueCode::Unsupported))?
-    };
-    for (key, target_id, payload) in rows {
-        if tx.internal_ref().inference_reservations.contains_key(&key) {
-            continue;
-        }
-        let decoded = payload
-            .and_then(|bytes| serde_json::from_slice::<SlotReservation>(&bytes).ok())
-            .map(|r| (r.agent_id, r.turn_id, r.pin_generation));
-        let readable = decoded.is_some();
-        let Some((agent_id, turn_id, pin_generation)) =
-            decoded.or_else(|| reservation_identity(tx.env, &key, target_id))
-        else {
-            hold_reservation(tx, key, "unreadable inference slot reservation");
-            continue;
-        };
-        let account_key = tx
-            .rows::<v1::RouteEvent>()
-            .values()
-            .find(|event| {
-                event.agent_id == agent_id
-                    && event.pin_generation == pin_generation
-                    && !event.to_account_key.is_empty()
-            })
-            .map(|event| event.to_account_key.clone());
-        let reason = match (readable, &account_key) {
-            (true, Some(_)) => None,
-            (true, None) => Some("inference slot reservation binds no account"),
-            (false, _) => Some("unreadable inference slot reservation"),
-        };
-        tx.internal().inference_reservations.insert(
-            key.clone(),
-            InferenceReservation {
-                agent_id,
-                turn_id,
-                account_key: account_key.unwrap_or_default(),
-                pin_generation,
-                lease_id: None,
-            },
-        );
-        if let Some(reason) = reason {
-            hold_reservation(tx, key, reason);
-        }
-    }
-    Ok(())
-}
-
-/// The agent, turn and pin generation an unreadable row still names: its target and the parts of its intent key.
-fn reservation_identity(env: &str, key: &str, agent_id: String) -> Option<(String, String, u64)> {
-    let rest = key
-        .strip_prefix("inference-slot:")?
-        .strip_prefix(env)?
-        .strip_prefix(':')?;
-    let (turn_id, generation) = rest.rsplit_once(':')?;
-    Some((agent_id, turn_id.to_owned(), generation.parse().ok()?))
-}
-
-fn hold_reservation(tx: &mut Tx, key: String, reason: &str) {
-    tracing::warn!(intent_key = %key, reason, "inference slot reservation held for the Owner");
-    tx.internal()
-        .uncertain_outbox_intents
-        .insert(key, reason.to_owned());
 }
 
 /// Retires a reservation intent and its in-memory fence, held or not.

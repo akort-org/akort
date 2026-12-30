@@ -2920,6 +2920,19 @@ fn decode_outbox_payload(
             });
         }
     };
+    let (AgentOutboxPayload::Steer {
+        actor, device_id, ..
+    }
+    | AgentOutboxPayload::Send {
+        actor, device_id, ..
+    }
+    | AgentOutboxPayload::RestartAgent {
+        actor, device_id, ..
+    }) = &payload;
+    if !actor.is_empty() && device_id.is_empty() {
+        tracing::error!(%intent_key, %actor, "outbox payload names an actor but no device; its receipt cannot be settled");
+        return Err(invalid());
+    }
     let decode_target = |bytes: &[u8]| {
         (!bytes.is_empty())
             .then(|| v1::Target::decode(bytes).ok())
@@ -3329,30 +3342,6 @@ fn revalidate_claim(
     Ok(checked)
 }
 
-fn settle_outbox_receipt(
-    tx: &mut Tx,
-    actor: String,
-    device_id: String,
-    receipt: v1::Receipt,
-) -> Result<(), crate::error::Rejection> {
-    if receipt.client_request_id.is_empty() || actor.is_empty() {
-        return Ok(());
-    }
-    let resolved_device = if device_id.is_empty() {
-        let Some(legacy) = tx
-            .resolve_legacy_receipt_device(&actor, &receipt.client_request_id)
-            .map_err(|_| issue(IssueCode::Unsupported))?
-        else {
-            return Ok(());
-        };
-        legacy
-    } else {
-        device_id
-    };
-    tx.settle_receipt(actor, resolved_device, receipt);
-    Ok(())
-}
-
 /// Settlement data copied off a claimed intent before its dispatch moves into the runner.
 #[doc(hidden)]
 pub struct ClaimSettlement {
@@ -3722,8 +3711,7 @@ pub fn settle_dispatched(
         waves::on_send_started(tx, &agent_id, &s.intent_key, &turn_id)?;
         start_turn(tx, &agent_id, turn_id)?;
     }
-    settle_outbox_receipt(
-        tx,
+    tx.settle_receipt(
         s.actor,
         s.device_id,
         v1::Receipt {
@@ -3734,7 +3722,7 @@ pub fn settle_dispatched(
             result: s.result_ref,
             ..Default::default()
         },
-    )?;
+    );
     Ok(Dispatched::Settled)
 }
 
@@ -3794,8 +3782,7 @@ fn fail_claim(
             delivery::mark_undelivered(tx, agent_id, turn_id, &s.intent_key, &failure, shown)?;
         }
     }
-    settle_outbox_receipt(
-        tx,
+    tx.settle_receipt(
         s.actor,
         s.device_id,
         v1::Receipt {
@@ -3807,7 +3794,7 @@ fn fail_claim(
             issue: Some(failure),
             ..Default::default()
         },
-    )?;
+    );
     Ok(true)
 }
 
@@ -4049,8 +4036,7 @@ fn close_send(
             citations: Vec::new(),
         });
     }
-    settle_outbox_receipt(
-        tx,
+    tx.settle_receipt(
         s.actor,
         s.device_id,
         v1::Receipt {
@@ -4062,7 +4048,7 @@ fn close_send(
             issue: Some(issue(code).into_issue()),
             ..Default::default()
         },
-    )?;
+    );
     Ok(true)
 }
 
@@ -4980,6 +4966,13 @@ mod tests {
         ));
         let envelopes: RestartEnvelopes = serde_json::from_str(LEGACY_RESTART).expect("envelopes");
         assert_eq!(envelopes, RestartEnvelopes::default());
+    }
+
+    #[test]
+    fn an_actor_without_a_device_is_refused_at_decode() {
+        let decode = |json: &str| super::decode_outbox_payload("k".into(), 1, json.as_bytes());
+        assert!(decode(LEGACY_RESTART).is_err());
+        assert!(decode(&LEGACY_RESTART.replace("principal-shared", "")).is_ok());
     }
 
     #[test]

@@ -469,8 +469,6 @@ pub fn on_turn_settled(tx: &mut Tx, agent_id: &str) -> Result<(), Rejection> {
 /// Placeholder text of a wake Send; its claim carries the inbox instead.
 pub const WAKE_TEXT: &str = "[system wake]";
 
-const WAKE_ACTOR: &str = "system";
-
 /// Intent-key prefix of wake Sends; owner Sends are keyed `send:` and can never produce it.
 pub const WAKE_KEY_PREFIX: &str = "wake:";
 
@@ -543,7 +541,7 @@ pub fn wake_if_idle(tx: &mut Tx, agent_id: &str) -> Result<(), Rejection> {
         turn_generation,
         payload_text: WAKE_TEXT.to_owned(),
         command_id,
-        actor: WAKE_ACTOR.to_owned(),
+        actor: String::new(),
         device_id: String::new(),
         target_bytes: Vec::new(),
         result_ref_bytes: Vec::new(),

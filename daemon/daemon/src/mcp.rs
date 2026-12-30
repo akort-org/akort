@@ -30,11 +30,11 @@ pub use akort_daemon_mcp::mcp::{bind_agent_mcp_uds, bind_mcp_uds, serve_mcp_uds_
 pub mod advisories {
     pub use akort_daemon_mcp::mcp::advisories::{
         ADVISORY_MARKER_PREFIX, AdvisoryKind, AdvisoryTracker, AdvisoryTrigger, CallUsage,
-        CommandSample, DirectWorkCounts, DirectWorkTelemetry, DirectWorkThreshold,
-        HIGH_CONTEXT_TOKENS, HIGH_CONTEXT_TOOL_CALLS, LEAD_DIRECT_CHANGED_LOC,
-        LEAD_DIRECT_EDIT_FILES, LEAD_DIRECT_ELAPSED, LEAD_DIRECT_OUTPUT_BYTES, LeadDelegationNudge,
-        RESEARCH_CHECKIN_ELAPSED, RESEARCH_CHECKIN_INPUT_TOKENS, SampleSession, UsageSample,
-        advisory_recipient, is_read_only_check,
+        CommandSample, DirectWorkThreshold, HIGH_CONTEXT_TOKENS, HIGH_CONTEXT_TOOL_CALLS,
+        LEAD_DIRECT_CHANGED_LOC, LEAD_DIRECT_EDIT_FILES, LEAD_DIRECT_ELAPSED,
+        LEAD_DIRECT_OUTPUT_BYTES, LeadDelegationNudge, RESEARCH_CHECKIN_ELAPSED,
+        RESEARCH_CHECKIN_INPUT_TOKENS, SampleSession, UsageSample, advisory_recipient,
+        is_read_only_check,
     };
 }
 

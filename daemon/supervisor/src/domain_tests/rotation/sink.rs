@@ -1,7 +1,6 @@
 use super::*;
 use crate::authz::CanonicalRole;
 use crate::rotation_sink::{DrainSlot, RotationSink};
-use crate::usage::{DirectWorkCounts, DirectWorkThreshold, LeadDelegationNudge};
 
 fn sample(tokens: u64, session_gen: Option<u64>, seq: u64) -> Sample {
     Sample {
@@ -198,47 +197,6 @@ fn observe_never_waits_on_the_projection_lock() {
     assert!(
         observed.is_ok(),
         "observe returned while the writer held the state"
-    );
-    daemon.shutdown();
-}
-
-#[tokio::test]
-async fn direct_work_counters_take_the_latest_totals() {
-    let (_dir, daemon) = setup("ship").await;
-    let sink = RotationSink::new(daemon.clone());
-    for (edited_files, changed_loc) in [(3, 12), (5, 90)] {
-        sink.inner
-            .record_direct_work(
-                LeadDelegationNudge {
-                    agent_id: LEAD.into(),
-                    threshold: DirectWorkThreshold::FileEdits,
-                },
-                DirectWorkCounts {
-                    edited_files,
-                    changed_loc,
-                },
-            )
-            .await
-            .unwrap();
-    }
-    let row: (i64, String, i64, i64) = daemon
-        .host(|tx| {
-            Ok(tx
-                .sql
-                .query_row(
-                    "SELECT crossings, mission_id, edited_files, changed_loc FROM lead_direct_work_counters WHERE agent_id = ?1 AND threshold = 'file_edits'",
-                    params![LEAD],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-                )
-                .unwrap())
-        })
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        row,
-        (2, MISSION.to_owned(), 5, 90),
-        "latest totals overwrite"
     );
     daemon.shutdown();
 }

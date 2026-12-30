@@ -45,10 +45,8 @@ mod daemon {
 mod mcp {
     pub(crate) use akort_daemon_authz::mcp::catalog;
     pub(crate) mod advisories {
-        pub use akort_daemon_kernel::usage::DirectWorkTelemetry;
         pub(crate) use akort_daemon_kernel::usage::{
-            ADVISORY_MARKER_PREFIX, DirectWorkCounts, LeadDelegationNudge, SampleSession,
-            UsageSample,
+            ADVISORY_MARKER_PREFIX, SampleSession, UsageSample,
         };
     }
     pub(crate) mod auth {

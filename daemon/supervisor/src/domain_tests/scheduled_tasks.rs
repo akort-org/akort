@@ -154,8 +154,24 @@ fn get_task(daemon: &AkortDaemon, id: &str) -> v1::ScheduledTask {
     daemon.read(|s| s.get::<v1::ScheduledTask>(id).cloned().unwrap())
 }
 
+async fn stored_tasks(daemon: &AkortDaemon) -> Vec<v1::ScheduledTask> {
+    let bodies: Vec<Vec<u8>> = daemon
+        .query_ledger(|c| {
+            let mut stmt =
+                c.prepare("SELECT body FROM entities WHERE kind = 'scheduled_tasks' ORDER BY id")?;
+            let rows = stmt.query_map([], |r| r.get(0))?;
+            Ok(rows.collect::<Result<_, _>>()?)
+        })
+        .await
+        .unwrap();
+    bodies
+        .iter()
+        .map(|body| prost::Message::decode(body.as_slice()).unwrap())
+        .collect()
+}
+
 #[tokio::test]
-async fn crud_upsert_partial_update_list_delete_and_sql_sync() {
+async fn crud_upsert_partial_update_list_delete_and_stored_entity() {
     let t0 = base_time();
     let env = TestEnv::new("crud", t0, true).await;
     let (daemon, clock) = (&env.daemon, &env.clock);
@@ -169,21 +185,17 @@ async fn crud_upsert_partial_update_list_delete_and_sql_sync() {
     let task_id = created.result.expect("ref").id;
     assert_eq!(created.revision, 1);
 
-    let id_sql = task_id.clone();
-    let row: (String, i64, Option<i64>, i64) = daemon
-        .query_ledger(move |c| {
-            Ok(c.query_row(
-                "SELECT title, enabled, next_run_at_ms, run_count FROM scheduled_tasks WHERE id = ?1",
-                [id_sql],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-            )?)
-        })
-        .await
-        .unwrap();
-    assert_eq!(row.0, "Nightly Check");
+    let stored = stored_tasks(daemon).await;
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].id, task_id);
+    assert_eq!(stored[0].title, "Nightly Check");
     assert_eq!(
-        (row.1, row.2, row.3),
-        (1, Some(t0.timestamp_millis() + 60_000), 0)
+        (
+            stored[0].enabled,
+            stored[0].next_run_at_ms,
+            stored[0].run_count
+        ),
+        (true, Some(t0.timestamp_millis() + 60_000), 0)
     );
 
     clock.advance(chrono::Duration::seconds(10));
@@ -194,6 +206,11 @@ async fn crud_upsert_partial_update_list_delete_and_sql_sync() {
         ..Default::default()
     };
     assert_eq!(upsert(daemon, upd).await.revision, 2);
+    let stored = stored_tasks(daemon).await;
+    assert_eq!(
+        (stored[0].title.as_str(), stored[0].revision),
+        ("Renamed Check", 2)
+    );
 
     let list_req = v1::ListScheduledTasksRequest {
         project_id: Some("proj-1".to_owned()),
@@ -219,13 +236,7 @@ async fn crud_upsert_partial_update_list_delete_and_sql_sync() {
         .unwrap()
         .unwrap();
     assert!(daemon.read(|s| s.get::<v1::ScheduledTask>(&task_id).is_none()));
-    let n: i64 = daemon
-        .query_ledger(
-            |c| Ok(c.query_row("SELECT COUNT(*) FROM scheduled_tasks", [], |r| r.get(0))?),
-        )
-        .await
-        .unwrap();
-    assert_eq!(n, 0);
+    assert!(stored_tasks(daemon).await.is_empty());
 }
 
 #[tokio::test]

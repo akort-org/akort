@@ -11,8 +11,7 @@ use akort_daemon::docs::DocHints;
 use akort_daemon::error::Rejection;
 use akort_daemon::fixture::ids;
 use akort_daemon::mcp::advisories::{
-    AdvisoryTracker, CommandSample, DirectWorkCounts, DirectWorkTelemetry, DirectWorkThreshold,
-    LeadDelegationNudge, SampleSession, UsageSample,
+    AdvisoryTracker, CommandSample, DirectWorkThreshold, SampleSession, UsageSample,
 };
 use akort_daemon::mcp::auth::next_pin_generation;
 use akort_daemon::mcp::preamble::{
@@ -25,7 +24,6 @@ use akort_daemon::plan_engine::scope::{check_scope_criteria, completion_gate};
 use akort_daemon::state::{AgentMeta, RotationState};
 use akort_daemon::{Actor, AkortDaemon, v1};
 use common::{TestDir, clock, open_plain, open_seeded, owner};
-use parking_lot::Mutex;
 use serde_json::{Value, json};
 
 // ---------------------------------------------------------------- shared harness (patterns from mcp_gateway.rs)
@@ -253,21 +251,9 @@ async fn flush(daemon: &AkortDaemon) {
 
 // ---------------------------------------------------------------- 1. lead direct work
 
-#[derive(Default)]
-struct RecordingSink(Mutex<Vec<(String, DirectWorkThreshold, DirectWorkCounts)>>);
-
-impl DirectWorkTelemetry for RecordingSink {
-    fn lead_direct_work(&self, nudge: &LeadDelegationNudge, counts: DirectWorkCounts) {
-        self.0
-            .lock()
-            .push((nudge.agent_id.clone(), nudge.threshold, counts));
-    }
-}
-
 #[test]
 fn lead_direct_work_nudges_once_per_crossing_and_spares_trivial_fixes_and_read_only_checks() {
-    let sink = Arc::new(RecordingSink::default());
-    let tracker = AdvisoryTracker::new().with_telemetry(sink.clone());
+    let tracker = AdvisoryTracker::new();
     let lead = CanonicalRole::Lead;
 
     assert_eq!(
@@ -279,10 +265,10 @@ fn lead_direct_work_nudges_once_per_crossing_and_spares_trivial_fixes_and_read_o
         None,
         "40 changed lines in one file is still within bounds"
     );
-    assert_eq!(tracker.take_nudge("agent-trivial"), None);
-    assert!(
-        sink.0.lock().is_empty(),
-        "a trivial surgical fix is neither nudged nor recorded"
+    assert_eq!(
+        tracker.take_nudge("agent-trivial"),
+        None,
+        "a trivial surgical fix is not nudged"
     );
 
     let agent = "agent-direct";
@@ -360,56 +346,6 @@ fn lead_direct_work_nudges_once_per_crossing_and_spares_trivial_fixes_and_read_o
             DirectWorkThreshold::CommandDuration
         ]
     );
-    let recorded = sink.0.lock().clone();
-    assert_eq!(recorded.len(), 4);
-    assert_eq!(
-        recorded[0].2,
-        DirectWorkCounts {
-            edited_files: 3,
-            changed_loc: 35
-        }
-    );
-    assert_eq!(
-        recorded[1].2,
-        DirectWorkCounts {
-            edited_files: 4,
-            changed_loc: 46
-        }
-    );
-}
-
-#[tokio::test]
-async fn lead_direct_work_counters_persist_real_edited_files_and_changed_loc() {
-    let dir = TestDir::new("lsd-direct");
-    let daemon = open_seeded(&dir, clock());
-    let lead = ids::AGENT_LOCATION_STREAM;
-    let tracker = AdvisoryTracker::new();
-    tracker.set_direct_work_sink(Arc::new(RotationSink::new(daemon.clone())));
-    for (path, loc) in [("a.rs", 10), ("b.rs", 20), ("c.rs", 5), ("a.rs", 10)] {
-        tracker.record_file_edit(lead, CanonicalRole::Lead, path, loc);
-    }
-    flush(&daemon).await;
-    let row = |threshold: &str, column: &str| {
-        common::count(
-            &daemon,
-            &format!(
-                "SELECT {column} FROM lead_direct_work_counters WHERE agent_id = '{lead}' AND threshold = '{threshold}'"
-            ),
-        )
-    };
-    assert_eq!(row("file_edits", "edited_files"), 3);
-    assert_eq!(row("file_edits", "changed_loc"), 35);
-    assert_eq!(row("changed_loc", "edited_files"), 3);
-    assert_eq!(row("changed_loc", "changed_loc"), 45);
-    assert_eq!(
-        common::count(
-            &daemon,
-            "SELECT SUM(crossings) FROM lead_direct_work_counters"
-        ),
-        2,
-        "one crossing per threshold, not per edit"
-    );
-    common::shutdown(daemon);
 }
 
 // ---------------------------------------------------------------- 2. rotation

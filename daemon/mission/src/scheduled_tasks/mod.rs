@@ -9,9 +9,7 @@ use akort_proto::v1;
 
 use crate::error::{DaemonError, Rejection, invalid, issue, not_found, revision_conflict};
 use crate::state::{AgentMeta, DaemonState, Entity, MissionMeta};
-use crate::storage::{
-    Accepted, Decision, Tx, delete_scheduled_task_row, upsert_scheduled_task_row,
-};
+use crate::storage::{Accepted, Decision, Tx};
 
 #[doc(hidden)]
 pub const MAX_LOOP_SLEEP_MS: i64 = 3_600_000;
@@ -223,7 +221,6 @@ fn compute_next_run(trigger: &v1::ScheduledTaskTrigger, now_ms: i64) -> Result<i
 fn persist_task(tx: &mut Tx<'_>, task: v1::ScheduledTask) -> Decision {
     let id = task.id.clone();
     let rev = task.revision;
-    upsert_scheduled_task_row(tx, &task).map_err(db_rejection)?;
     tx.put(task);
     Ok(Accepted::completed(
         rev,
@@ -390,7 +387,6 @@ pub fn decide_delete(tx: &mut Tx<'_>, req: &v1::DeleteScheduledTaskRequest) -> D
         .cloned()
         .ok_or_else(not_found)?;
     check_expected_revision(&req.meta, existing.revision)?;
-    delete_scheduled_task_row(tx, id).map_err(db_rejection)?;
     let _ = tx.remove::<v1::ScheduledTask>(id);
     let next_rev = existing.revision.saturating_add(1);
     Ok(Accepted::completed(
@@ -533,7 +529,6 @@ pub fn fire_task_at_ms(
             task.next_run_at_ms = None;
             task.updated_at_ms = now_ms;
             task.revision = task.revision.saturating_add(1);
-            upsert_scheduled_task_row(tx, &task).map_err(db_rejection)?;
             tx.put(task);
         }
         return Ok(None);
@@ -594,7 +589,6 @@ pub fn fire_task_at_ms(
     task.updated_at_ms = now_ms;
     task.revision = next_revision;
 
-    upsert_scheduled_task_row(tx, &task).map_err(db_rejection)?;
     tx.put(task);
     if dispatched_mission_id.is_some() {
         tx.wake_outbox();
