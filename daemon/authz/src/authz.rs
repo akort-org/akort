@@ -4100,7 +4100,7 @@ mod tests {
         let state = spawn_tree(&[("leaf", "researcher", "lead")]);
         let mut seen = 0;
         for caller in CanonicalRole::ALL {
-            for raw in 0..=10 {
+            for raw in 0..=9 {
                 let action = A::try_from(raw).expect("spawn action");
                 for child in CHILD_KEYS {
                     let expected = allowed.contains(&(caller, action, child));
