@@ -45,6 +45,10 @@ impl PartialEq for SnapshotArcs {
             thread_summaries: _,
             // Changes with every message the owner sends; compared by `ChatKey`.
             request_rows: _,
+            // Changes with every journal event; no region behind this key draws the journal.
+            activity: _,
+            // Tells the session to read the update status again; nothing draws it.
+            update_status_invalidations: _,
             // Private lookup tables, derived from `requests` and `import_items`.
             indexes: _,
             environment_id,

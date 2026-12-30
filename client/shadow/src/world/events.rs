@@ -102,6 +102,7 @@ impl World {
                 None,
                 None,
             ),
+            Change::Activity(row) => return activity::scope_of_row(row),
             Change::RecoveryBatch(_) => (Collection::Recovery, None, None, None),
             Change::RecoveryLead(lead) => (
                 Collection::Recovery,
@@ -110,6 +111,9 @@ impl World {
                 None,
             ),
             Change::Deleted(r) | Change::Invalidated(r) => {
+                if let Some(row) = self.journal.row_of(r) {
+                    return activity::scope_of_row(row);
+                }
                 let (proj, miss, thread) = match r.kind.as_str() {
                     "projects" => (non_empty(&r.id), None, None),
                     "mission" | "missions" => (self.mission_project(&r.id), non_empty(&r.id), None),

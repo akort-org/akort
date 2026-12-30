@@ -11,6 +11,7 @@ use crate::transcripts::{ThreadSummaries, Transcripts};
 use crate::v1;
 
 mod account_listing;
+mod activity;
 mod api;
 mod bounded;
 mod bounded_rows;
@@ -42,6 +43,7 @@ mod transcript_tail;
 mod types;
 mod validate;
 
+pub use activity::ActivityFeed;
 pub use hot_tail::ThreadPin;
 pub use limits::*;
 pub use named_login::{NamedLoginOutcome, named_login_outcome};
@@ -133,6 +135,9 @@ pub struct StoreSnapshot {
     /// Lightweight design metadata only; design bytes are fetched out of band and never cached here.
     pub design_artifacts: Arc<BTreeMap<String, v1::DesignArtifact>>,
     pub update_status: Option<Arc<v1::UpdateStatus>>,
+    /// Times the host said that its update status changed; a reader that has seen fewer reads the status again.
+    pub update_status_invalidations: u64,
+    pub activity: Arc<ActivityFeed>,
     pub import_manifests: Arc<BTreeMap<String, v1::ImportManifest>>,
     pub import_items: Arc<BTreeMap<String, v1::ImportItem>>,
     pub pr_guides: Arc<BTreeMap<String, v1::GuideEntry>>,

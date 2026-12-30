@@ -5,6 +5,7 @@ use super::load::ScopedRows;
 use super::request_rows::request_row;
 use super::scoped_rows::ScopedRow;
 use super::{Inner, SEEN_EVENT_IDS, State};
+use crate::sync::Collection;
 use crate::v1;
 use crate::v1::event::Change;
 
@@ -15,6 +16,11 @@ impl State {
         }
         let mut min_applied: Option<u64> = None;
         for status in self.table.statuses() {
+            // The journal delivers no projects, and a host may not serve it at all.
+            let spec = self.table.spec(&status.interest_id);
+            if spec.is_some_and(|spec| spec.collection == Collection::Activity) {
+                continue;
+            }
             if status.phase != crate::sync::InterestPhase::Live {
                 return None;
             }

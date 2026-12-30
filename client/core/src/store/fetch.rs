@@ -613,6 +613,14 @@ impl Inner {
                         ));
                     }
                 }
+                Collection::Activity => {
+                    let request = v1::GetActivityRequest {
+                        target: Some(target.clone()),
+                    };
+                    let journal = client.get_activity(request).await?;
+                    at = journal.at.clone();
+                    rows.push(Loaded::Activity(journal));
+                }
                 Collection::Receipts | Collection::All => {}
             }
         }

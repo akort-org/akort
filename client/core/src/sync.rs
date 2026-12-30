@@ -142,10 +142,12 @@ pub enum Collection {
     PrHunks,
     Markers,
     ScheduledTasks,
+    /// The activity journal; `All` leaves it out.
+    Activity,
 }
 
 impl Collection {
-    pub const ALL: [Collection; 20] = [
+    pub const ALL: [Collection; 21] = [
         Self::All,
         Self::Projects,
         Self::Missions,
@@ -166,6 +168,7 @@ impl Collection {
         Self::PrHunks,
         Self::Markers,
         Self::ScheduledTasks,
+        Self::Activity,
     ];
 
     pub fn wire(self) -> &'static str {
@@ -190,7 +193,13 @@ impl Collection {
             Self::PrHunks => "pr_hunks",
             Self::Markers => "markers",
             Self::ScheduledTasks => "scheduled_tasks",
+            Self::Activity => "activity",
         }
+    }
+
+    /// Whether a new connection may go on after the last cursor; a restored host counts the journal's cursors again.
+    fn resumes_across_connections(self) -> bool {
+        self != Self::Activity
     }
 
     pub fn from_wire(value: &str) -> Option<Self> {
@@ -434,7 +443,17 @@ impl InterestTable {
     pub fn reconnect(&mut self) -> Vec<v1::ClientFrame> {
         let ids: Vec<String> = self.interests.keys().cloned().collect();
         ids.into_iter()
-            .filter_map(|id| self.resubscribe(&id))
+            .filter_map(|id| {
+                let resumes = self.interests[&id]
+                    .spec
+                    .collection
+                    .resumes_across_connections();
+                if resumes {
+                    self.resubscribe(&id)
+                } else {
+                    self.rebase(&id)
+                }
+            })
             .collect()
     }
 

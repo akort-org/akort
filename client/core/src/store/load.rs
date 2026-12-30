@@ -1,11 +1,13 @@
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
+use super::activity::JournalAnswer;
 use super::bounded::{admit_rows, rid, rrev, upsert};
 use super::listing::{ListReport, ListSource};
 use super::page_reads::PageRead;
 use super::reduce::ProjectReadGuard;
 use super::scheduled::{ScheduledTasksFilter, covers_scheduled_tasks};
+use super::state_cell::StateGuard;
 use super::stream::backoff;
 use super::transcript_tail::{TranscriptTail, whole_thread};
 use super::{Inner, PagedList, ProviderListing, State};
@@ -55,6 +57,7 @@ pub(super) enum Loaded {
     PrHunks(ScopedRows<v1::Hunk>),
     Markers(ScopedRows<v1::Marker>),
     ScheduledTasks(ScopedRows<v1::ScheduledTask>, Option<v1::Cursor>),
+    Activity(v1::ActivityJournal),
 }
 
 /// One listing of a scoped collection: `scope` is the PR, file or thread id the interest targets, if any.
@@ -93,6 +96,15 @@ async fn load_again(weak: Weak<Inner>, interest_id: String, generation: u64, del
     }
 }
 
+impl StateGuard<'_> {
+    /// Takes over the stream epoch a read names, wherever cursors are kept.
+    fn observe_epoch(&mut self, epoch: &str) {
+        self.table.observe_epoch(epoch);
+        self.scheduled_tasks_watermark.observe_epoch(epoch);
+        self.project_sync.observe_epoch(epoch);
+    }
+}
+
 impl Inner {
     /// Publishes a permanent failure, and starts any other load over after a growing delay.
     fn end_failed_load(
@@ -102,7 +114,11 @@ impl Inner {
         error: &ClientError,
     ) {
         let mut state = self.state.lock();
-        match state.table.load_failed(&interest_id, generation, error) {
+        let failure = state.table.load_failed(&interest_id, generation, error);
+        let spec = state.table.spec(&interest_id);
+        let is_journal = spec.is_some_and(|spec| spec.collection == Collection::Activity);
+        let is_news = failure.is_some() && is_journal && state.view.note_activity_load_failed();
+        match failure {
             None => {}
             Some(LoadFailure::Stop(frame)) => {
                 tracing::error!(%error, interest = %interest_id, "snapshot load failed for good; the next connection tries again");
@@ -112,6 +128,9 @@ impl Inner {
             Some(LoadFailure::Retry { attempt }) => {
                 let delay = backoff(attempt);
                 tracing::warn!(%error, interest = %interest_id, attempt, ?delay, "snapshot load failed; starting over");
+                if is_news {
+                    self.publish(&mut state);
+                }
                 let weak = Arc::downgrade(self);
                 tokio::spawn(load_again(weak, interest_id, generation, delay));
             }
@@ -167,10 +186,20 @@ impl Inner {
                 }
                 return;
             }
-            if let Some(ep) = at.as_ref().map(|c| c.stream_epoch.clone()) {
-                state.table.observe_epoch(&ep);
-                state.scheduled_tasks_watermark.observe_epoch(&ep);
-                state.project_sync.observe_epoch(&ep);
+            if spec.collection == Collection::Activity
+                && let JournalAnswer::Foreign { error, new_epoch } =
+                    state.judge_journal(at.as_ref(), epoch.as_deref(), cut)
+            {
+                if let Some(new_epoch) = new_epoch {
+                    state.observe_epoch(&new_epoch);
+                    state.follow_epoch();
+                }
+                drop(state);
+                self.end_failed_load(interest_id, generation, &error);
+                return;
+            }
+            if let Some(ep) = at.as_ref().map(|c| c.stream_epoch.as_str()) {
+                state.observe_epoch(ep);
             }
             state.follow_epoch();
             let Some(SyncAction::Apply { cursor, events, .. }) =
@@ -404,6 +433,10 @@ impl Inner {
                         generation_fetch,
                         listed,
                     ),
+                    Loaded::Activity(journal) => {
+                        let head = journal.at.as_ref().map_or(cut, |at| at.cursor);
+                        state.view.install_activity(journal, head);
+                    }
                     Loaded::ScheduledTasks(listed, list_at) => {
                         let filter = ScheduledTasksFilter::from_spec(&spec);
                         let effective_at = list_at

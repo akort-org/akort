@@ -248,6 +248,9 @@ macro_rules! for_each_extended_unary_rpc {
                 update_project => update_project(UpdateProjectRequest) -> Receipt;
                 get_project_favicon => get_project_favicon(GetProjectFaviconRequest) -> GetProjectFaviconResponse;
             }
+            activity_service_client::ActivityServiceClient {
+                get_activity => get_activity(GetActivityRequest) -> ActivityJournal;
+            }
         }
     };
 }

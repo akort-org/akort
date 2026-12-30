@@ -44,6 +44,13 @@ pub(crate) struct SessionInterest {
 
 impl SessionInterest {
     fn matches(&self, scope: &EventScope) -> bool {
+        if scope.collection == Collection::Activity {
+            return self.collection == Collection::Activity
+                && activity::is_in_target(
+                    [&self.project_id, &self.mission_id, &self.thread_id],
+                    scope,
+                );
+        }
         let collection = match self.collection {
             Collection::All => true,
             other => other == scope.collection,
@@ -323,6 +330,7 @@ pub(crate) struct World {
     pub sign_ins: super::wave4_governance::account_login::SignIns,
     pub plan_w4: super::wave4_plan::PlanWave4State,
     pub scheduled_tasks: BTreeMap<String, v1::ScheduledTask>,
+    pub journal: activity::Journal,
 }
 
 /// One row of a keyset-ordered collection: `key` sorts, `id` is the immutable tie-break and anchor.
@@ -641,6 +649,7 @@ impl World {
     }
 }
 
+mod activity;
 mod events;
 mod sessions;
 
@@ -677,6 +686,7 @@ pub(crate) fn collection_of_kind(kind: &str) -> Collection {
         "recovery_batch" | "recovery_lead" => Collection::Recovery,
         "pull_request" => Collection::Prs,
         "scheduled_tasks" => Collection::ScheduledTasks,
+        activity::ACTIVITY_KIND => Collection::Activity,
         _ => Collection::All,
     }
 }

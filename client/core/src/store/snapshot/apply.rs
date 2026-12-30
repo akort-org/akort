@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use crate::store::activity::ACTIVITY_KIND;
 use crate::store::bounded::{
     BoundedRow, check_row, collect_rows, guide_pr_id, keep_newer, remove_row, rid, rrev,
     stale_or_unchanged, unindex_item, upsert, upsert_admitted,
@@ -157,7 +158,14 @@ impl StoreSnapshot {
                 }
                 upsert_admitted(&mut self.scheduled_tasks, task);
             }
+            Change::Activity(row) => self.apply_activity(row)?,
+            Change::Deleted(r) if r.kind == ACTIVITY_KIND => self.delete_activity(&r.id),
             Change::Deleted(r) => self.delete(&r),
+            // Not `stale`: no read removes a kind from there.
+            Change::Invalidated(r) if r.kind == "update_status" => {
+                self.update_status_invalidations =
+                    self.update_status_invalidations.saturating_add(1);
+            }
             Change::Invalidated(r) if matches!(r.kind.as_str(), "guides" | "guide") => {
                 if r.id.is_empty() {
                     self.mark_stale("guides");

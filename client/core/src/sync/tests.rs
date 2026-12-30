@@ -12,7 +12,7 @@ const NOW: u64 = 5_000_000;
 
 #[test]
 fn collection_wire_round_trips_for_all_variants() {
-    assert_eq!(Collection::ALL.len(), 20);
+    assert_eq!(Collection::ALL.len(), 21);
     for collection in Collection::ALL {
         assert_eq!(Collection::from_wire(collection.wire()), Some(collection));
     }
@@ -21,6 +21,7 @@ fn collection_wire_round_trips_for_all_variants() {
         Collection::from_wire("scheduled_tasks"),
         Some(Collection::ScheduledTasks)
     );
+    assert_eq!(Collection::Activity.wire(), "activity");
     assert_eq!(Collection::Projects.wire(), "projects");
     assert_eq!(
         Collection::from_wire("projects"),
@@ -384,6 +385,15 @@ fn a_lagging_host_is_resumed_only_while_that_makes_progress() {
     advance(&mut t, 5, 5);
     assert_eq!(reopened_after(&mut t, "overflow"), None, "no progress");
     assert!(t.statuses()[0].applied_cursor.is_none());
+}
+
+#[test]
+fn the_journal_resumes_after_a_lag_but_never_across_connections() {
+    let mut t = loading_at(1, 1024);
+    install(&mut t);
+    t.interests.get_mut("A").unwrap().spec.collection = Collection::Activity;
+    assert_eq!(reopened_after(&mut t, "overflow"), Some(1));
+    assert_eq!(resumed_after(t.reconnect().pop()), (3, None));
 }
 
 #[test]
