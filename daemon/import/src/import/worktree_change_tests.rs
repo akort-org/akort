@@ -283,8 +283,7 @@ fn a_folder_that_vanishes_or_changes_kind_after_the_commit_admission_is_never_bo
     let become_repo = |fixture: &Fixture| {
         fs::create_dir(fixture.folder.join(".git")).expect("git dir");
     };
-    let changes: [(&str, &dyn Fn(&Fixture)); 2] =
-        [("vanished", &vanish), ("became a repo", &become_repo)];
+    let changes: [(&str, fn(&Fixture)); 2] = [("vanished", vanish), ("became a repo", become_repo)];
     for source in [Source::Claude, Source::Codex, Source::T3] {
         for (name, change) in changes {
             let case = format!("{source:?} {name}");

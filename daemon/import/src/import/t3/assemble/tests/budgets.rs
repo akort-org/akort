@@ -35,8 +35,9 @@ fn a_hundred_plans_with_a_plan_wide_finding_stay_within_the_state_budget() {
             assert_eq!(previewed, committed);
         }
         let cut = "reason=\"umcode_plan_nodes_capped\" found=800 kept=700";
-        assert_eq!(log.matches("umcode_plan_nodes_capped").count(), 4, "{log}");
-        assert_eq!(log.matches(cut).count(), 4, "one per scan and load: {log}");
+        assert_eq!(log.matches("umcode_plan_nodes_capped").count(), 3, "{log}");
+        // Preview, stage and commit read the source once each.
+        assert_eq!(log.matches(cut).count(), 3, "one per read: {log}");
     });
 }
 
