@@ -3,7 +3,6 @@ use akort_proto::v1::{IssueCode, PlanNodeKind};
 
 use crate::error::{Rejection, issue};
 use crate::pipelining::UnlockOn;
-use crate::plan_engine::pipelining::gate;
 use crate::state::DaemonState;
 
 /// Incoming edges whose prerequisite still exists, with their storage keys; a compacted one owes nothing.
@@ -110,7 +109,7 @@ pub fn current_pr<'a>(
     lane_id: &str,
 ) -> Result<Option<&'a v1::PullRequest>, Rejection> {
     let order = link_order(state, lane_id)?;
-    let current = if gate::has_obligations(state, lane_id) {
+    let current = if has_obligations(state, lane_id) {
         order.last()
     } else {
         order.iter().min()
@@ -126,7 +125,7 @@ pub fn bound_pr<'a>(
 ) -> Result<Option<&'a v1::PullRequest>, Rejection> {
     let at_local_tip = state
         .get::<v1::PlanNode>(node_id)
-        .is_some_and(|node| gate::needs_local_tip(state, node));
+        .is_some_and(|node| needs_local_tip(state, node));
     if at_local_tip {
         Ok(None)
     } else {

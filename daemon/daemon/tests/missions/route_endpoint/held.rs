@@ -2,17 +2,18 @@
 
 use std::time::Duration;
 
-use akort_daemon::harness::hibernation::Hibernator;
-use akort_daemon::harness::memory::FakeSampler;
-use akort_daemon::harness::pool::{
-    FakeAdapter, FakeCall, RuntimeClass, RuntimeTable, TurnAttempt, TurnObserver, TurnOutcome,
-};
-use akort_daemon::harness::runner::PoolRunner;
-use akort_daemon::harness::session_store as store;
-use akort_daemon::harness::settle::SettlementBridge;
-use akort_daemon::harness::workspace::{LaunchSpecSource, WorkspaceError};
-use akort_daemon::process::ProcfsHost;
-use akort_daemon::routing::accounts::recover_moves_async;
+use akort_daemon_containment::process::ProcfsHost;
+use akort_daemon_harness::hibernation::Hibernator;
+use akort_daemon_harness::memory::FakeSampler;
+use akort_daemon_harness::runner::PoolRunner;
+use akort_daemon_harness::settle::SettlementBridge;
+use akort_daemon_kernel::session::RuntimeClass;
+use akort_daemon_mission::harness::session_store as store;
+use akort_daemon_runtime::bound;
+use akort_daemon_supervisor::cliproxy_refresh::recover_moves_async;
+use akort_daemon_workspace::harness::workspace::{LaunchSpecSource, WorkspaceError};
+use akort_providers::pool::{FakeAdapter, FakeCall, TurnAttempt, TurnObserver, TurnOutcome};
+use akort_providers::registry::RuntimeTable;
 
 use super::*;
 
@@ -122,7 +123,8 @@ async fn a_returning_endpoint_asks_the_owner_once_and_the_new_approval_runs_the_
             host.start_with(&flag).await;
         }
         assert!(!is_parked(&host, &child));
-        let pin = |state: &akort_daemon::state::DaemonState| state.get::<v1::Pin>(&child).cloned();
+        let pin =
+            |state: &akort_daemon_kernel::state::DaemonState| state.get::<v1::Pin>(&child).cloned();
         assert_eq!(host.daemon.read(pin).expect("pin").account_key, ACCOUNT);
         assert_eq!(started(&host, &child), 1, "start={start}");
         assert_eq!(cards(&host, &child), (2, vec![]));
@@ -135,7 +137,7 @@ struct DefaultSpecs;
 impl LaunchSpecSource for DefaultSpecs {
     fn launch_spec(
         &self,
-        _state: &akort_daemon::state::DaemonState,
+        _state: &akort_daemon_kernel::state::DaemonState,
         _key: &SessionKey,
     ) -> Result<LaunchSpec, WorkspaceError> {
         Ok(LaunchSpec::default())
@@ -248,7 +250,7 @@ async fn gate_local_model(host: &Host, require_approval: bool) {
         let (role, model) = ("implementer", ids::MODEL_QWEN);
         governance::put_policy(tx.sql, role, model, require_approval, None, now_ms)
             .map(drop)
-            .map_err(|_| akort_daemon::error::issue(v1::IssueCode::Unsupported))
+            .map_err(|_| akort_daemon_kernel::error::issue(v1::IssueCode::Unsupported))
     });
     gated.await.expect("host").expect("model policy");
 }
@@ -295,7 +297,7 @@ async fn idle_on_claude(host: &Host, runtime: &Runtime) -> (String, v1::Pin) {
         account_key: pin.account_key.clone(),
     };
     let id = agent.clone();
-    let turn = store::write(&host.daemon, move |tx| Ok(store::turn_fence(tx, &id))).await;
+    let turn = bound::harness::write(&host.daemon, move |tx| Ok(store::turn_fence(tx, &id))).await;
     let launched = runtime.hibernator.launch_fresh(&key, turn.expect("fence"));
     launched.await.expect("a warm session");
     (agent, pin)

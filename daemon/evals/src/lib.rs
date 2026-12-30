@@ -13,9 +13,9 @@ pub mod report;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
-use akort_daemon::authz::CanonicalRole;
-use akort_daemon::mcp::tools::ToolDefinition;
-use akort_daemon::mcp::{
+use akort_daemon_authz::authz::CanonicalRole;
+use akort_daemon_mcp::mcp::tools::ToolDefinition;
+use akort_daemon_mcp::mcp::{
     MAX_COORDINATOR_SCHEMA_TOKENS, MAX_WORKER_SCHEMA_TOKENS, estimate_schema_tokens,
     list_tools_for_role,
 };

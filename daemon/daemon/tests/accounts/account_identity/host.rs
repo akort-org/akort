@@ -8,13 +8,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use akort_accounts::account_name::named_account;
-use akort_daemon::harness::providers::{AccountProviders, account_port};
-use akort_daemon::routing::accounts::{
-    self, LocalLoginCommand, LocalLoginConfig, LocalLoginOutcome,
-};
-use akort_daemon::v1::client_frame::Frame as Out;
-use akort_daemon::v1::server_frame::Frame as In;
-use akort_daemon::{AkortDaemon, DaemonConfig, v1};
+use akort_daemon_harness::test_support::account_port;
+use akort_daemon_kernel::login_files::LocalLoginCommand;
+use akort_daemon_routing::routing::accounts::{self, LocalLoginConfig, LocalLoginOutcome};
+use akort_daemon_routing::routing::provider_port::AccountProviders;
+use akort_daemon_runtime::daemon::{AkortDaemon, DaemonConfig};
+use akort_proto::v1;
+use akort_proto::v1::client_frame::Frame as Out;
+use akort_proto::v1::server_frame::Frame as In;
 use akort_rpc::v1::event_stream_service_client::EventStreamServiceClient;
 use base64::Engine as _;
 use tokio_stream::StreamExt;
@@ -191,7 +192,7 @@ impl Host {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let served = daemon.clone();
-        tokio::spawn(akort_daemon::serve_with_shutdown(
+        tokio::spawn(akort_daemon_runtime::server::serve_with_shutdown(
             listener,
             served,
             std::future::pending(),

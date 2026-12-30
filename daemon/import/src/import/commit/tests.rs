@@ -10,7 +10,8 @@ use super::tree::{
 };
 use super::*;
 use crate::import::UNSCRUBBED_MIGRATION_REDACTED;
-use crate::import::source::{AgentSlot, LoadedThreadTurns, LoadedTree, MigrationTurn, TreeOutline};
+use crate::import::snapshots::{LoadedThreadTurns, MigrationTurn};
+use crate::import::umcode::{AgentSlot, LoadedTree, TreeOutline};
 use support::*;
 
 const NOTHING: &str = "Imported from Umcode; nothing was resumed.";

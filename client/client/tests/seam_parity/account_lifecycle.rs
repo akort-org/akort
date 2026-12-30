@@ -244,7 +244,7 @@ async fn put_unusable_sources(b: &Backend) {
             }
         }
         Driver::Live(live) => {
-            use akort_daemon::routing::accounts;
+            use akort_daemon_routing::routing::accounts;
             let stored = live.daemon.host(|tx| {
                 let rows = format!(
                     "INSERT INTO account_sources (account_id, provider, provider_account_id, source_kind, priority,

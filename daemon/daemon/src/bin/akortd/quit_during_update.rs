@@ -3,14 +3,14 @@
 use std::path::Path;
 use std::time::Instant;
 
-use akort_daemon::daemon::Actor;
-use akort_daemon::storage::LATEST_SCHEMA_VERSION;
-use akort_daemon::updater::control::{UpdaterRuntimeOverrides, install_runtime_overrides};
-use akort_daemon::updater::manifest::{
+use akort_daemon_kernel::identity::Actor;
+use akort_daemon_kernel::storage::LATEST_SCHEMA_VERSION;
+use akort_daemon_updater::updater::control::{UpdaterRuntimeOverrides, install_runtime_overrides};
+use akort_daemon_updater::updater::manifest::{
     KNOWN_TARGETS, ReleaseManifest, TargetArtifact, canonical_unsigned_bytes,
 };
-use akort_daemon::v1;
 use akort_host_fs::desktop_state::{QUIT_FILE, quit_after};
+use akort_proto::v1;
 use akort_tray::{TrayActions, TrayCommand, TrayPort};
 use axum::routing::get;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -154,7 +154,7 @@ fn update(quit: Quit) {
     let id = uuid::Uuid::now_v7().simple().to_string();
     let dir = TempDir(std::env::temp_dir().join(format!("akortd-quit-{}", &id[20..])));
     let state_dir = dir.0.join("state");
-    akort_daemon::ipc::ensure_private_dir(&state_dir).expect("state dir");
+    akort_daemon_kernel::ipc::ensure_private_dir(&state_dir).expect("state dir");
     let install_path = dir.0.join("akortd");
     std::fs::write(&install_path, "#!/bin/sh\nexit 1\n").expect("the installed akortd");
     let signing = SigningKey::from_bytes(&[73; 32]);

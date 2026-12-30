@@ -1,13 +1,13 @@
 mod config;
 
+use akort_daemon_mission::harness::set_mcp_server;
+use akort_daemon_runtime::bound::harness::committed_mcp_server;
+use akort_daemon_runtime::bound::harness::test_support::{cmd_meta, temp_daemon};
 use akort_proto::v1;
 
 use super::*;
-use crate::bound::harness::committed_mcp_server;
-use crate::bound::harness::test_support::{cmd_meta, temp_daemon};
 use crate::daemon::Actor;
 use crate::error::invalid;
-use crate::harness::set_mcp_server;
 
 fn mcp_server_enabled(daemon: &AkortDaemon, server_key: &str) -> bool {
     committed_mcp_server(daemon, server_key).is_some_and(|(enabled, _)| enabled)

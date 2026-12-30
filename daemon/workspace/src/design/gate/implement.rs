@@ -39,14 +39,14 @@ pub fn check_design_gate_for_implement(
     let owned_scopes: Vec<String> = request
         .owned_files
         .iter()
-        .map(|path| crate::plan_engine::canonical_scope(path).ok_or_else(invalid))
+        .map(|path| akort_daemon_kernel::ledger::canonical_scope(path).ok_or_else(invalid))
         .collect::<Result<_, _>>()?;
     let ui_scopes: Vec<&str> = owned_scopes
         .iter()
         .map(String::as_str)
         .filter(|scope| is_ui_scope(scope))
         .collect();
-    let target_node = crate::mission::target(&request.meta)
+    let target_node = akort_daemon_kernel::ledger::target(&request.meta)
         .ok()
         .and_then(|t| t.node_id.as_deref())
         .filter(|id| !id.is_empty());

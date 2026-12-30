@@ -68,7 +68,7 @@ impl World {
     fn new() -> Self {
         let dir = TempDir::new("gate-launch-folder");
         let base = std::fs::canonicalize(&dir.0).expect("canonical temp dir");
-        let base = crate::import::strip_windows_verbatim(&base);
+        let base = akort_daemon_kernel::fsutil::strip_windows_verbatim(&base);
         let [a, b, state_dir] = ["a", "b", "state"].map(|name| base.join(name));
         for folder in [&a, &b, &state_dir] {
             std::fs::create_dir(folder).expect("folder");
@@ -169,7 +169,7 @@ impl World {
             Some(mission_id),
         )
         .ok()
-        .map(|resolved| crate::import::strip_windows_verbatim(&resolved.cwd))
+        .map(|resolved| akort_daemon_kernel::fsutil::strip_windows_verbatim(&resolved.cwd))
     }
 }
 

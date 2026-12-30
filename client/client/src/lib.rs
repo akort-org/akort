@@ -1,6 +1,6 @@
 //! Akort client SDK: one transport-neutral `AkortClient`, the shared `AkortStore` reducer, `GrpcTransport` and the Shadow peer.
 
-pub use akort_client_core::{staging, transcripts};
+pub use akort_client_core::{identity, staging, transcripts};
 pub use akort_client_grpc::mesh;
 pub use akort_client_shadow as shadow;
 pub use akort_proto::v1;

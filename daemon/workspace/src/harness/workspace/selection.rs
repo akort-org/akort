@@ -3,12 +3,12 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use akort_daemon_kernel::fsutil::strip_windows_verbatim;
 use akort_proto::v1;
 use rusqlite::Connection;
 
 use super::{DIR_BINDING_KIND, WorkspaceError, invalid, mission_target_folders, open_ledger_ro};
 use crate::docs::REPO_BINDING_KIND;
-use crate::import::strip_windows_verbatim;
 use crate::projects::WORKSPACE_REF_KIND;
 use crate::state::DaemonState;
 

@@ -3,16 +3,15 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use akort_daemon::harness::adapters::claude::{ClaudeCli, ClaudeConfig, McpBridge};
-use akort_daemon::harness::adapters::codex::{CodexAppServer, CodexConfig};
-use akort_daemon::harness::adapters::opencode::{OpenCodeConfig, OpenCodeServe};
-use akort_daemon::harness::pool::{
-    LaunchSpec, PoolError, RuntimeAdapter, SessionBinding, SessionKey,
-};
-use akort_daemon::process::ProcfsHost;
-use akort_daemon::routing::accounts::{
+use akort_daemon_containment::process::ProcfsHost;
+use akort_daemon_harness::adapters::claude::{ClaudeCli, ClaudeConfig, McpBridge};
+use akort_daemon_harness::adapters::codex::{CodexAppServer, CodexConfig};
+use akort_daemon_harness::adapters::opencode::{OpenCodeConfig, OpenCodeServe};
+use akort_daemon_kernel::session::{PoolError, SessionBinding, SessionKey};
+use akort_daemon_routing::routing::accounts::{
     SecretScheme, SourceBinding, account_secret_ref, register_source,
 };
+use akort_providers::pool::{LaunchSpec, RuntimeAdapter};
 
 use crate::common::{TestDir, clock, open_plain};
 

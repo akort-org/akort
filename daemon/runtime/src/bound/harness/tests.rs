@@ -1,9 +1,9 @@
+use akort_daemon_mission::harness::update_role;
 use akort_proto::v1::{self, IssueCode};
 
 use super::test_support::*;
 use super::*;
 use crate::daemon::Actor;
-use crate::harness::update_role;
 use crate::staging::digest as staged_digest;
 use crate::storage::Accepted;
 use crate::tokens::MAX_SECTION_BYTES;

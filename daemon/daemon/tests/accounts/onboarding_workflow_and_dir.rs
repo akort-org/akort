@@ -4,12 +4,13 @@
 use std::fs;
 use std::path::Path;
 
-use akort_daemon::harness::workspace::{
+use akort_daemon_mission::mission::control::{applicable_stages, mission_interaction_mode};
+use akort_daemon_runtime::daemon::AkortDaemon;
+use akort_daemon_runtime::server::AkortService;
+use akort_daemon_workspace::harness::workspace::{
     DIR_BINDING_KIND, WorkspaceResolver, resolve_mission_or_project_workspace,
 };
-use akort_daemon::mission::control::{applicable_stages, mission_interaction_mode};
-use akort_daemon::server::AkortService;
-use akort_daemon::{AkortDaemon, v1};
+use akort_proto::v1;
 use akort_rpc::v1::mission_service_server::MissionService;
 
 use crate::common::*;
@@ -436,7 +437,7 @@ fn an_import_stages_only_logins_that_fit_the_strict_provider_schemas() {
         std::fs::canonicalize(user.path()).unwrap(),
     );
     let uid = std::fs::symlink_metadata(&state).unwrap().uid();
-    let port = akort_daemon::harness::providers::account_port();
+    let port = akort_daemon_harness::test_support::account_port();
 
     let cases: &[(&str, &[u8], bool)] = &[
         (

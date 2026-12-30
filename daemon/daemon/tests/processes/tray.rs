@@ -8,9 +8,9 @@ use std::process::{ExitStatus, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use akort_client::{BackendMode, attach_desktop};
-use akort_daemon::daemon::UNIX_SOCKET_FILE;
-use akort_daemon::v1;
+use akort_daemon_kernel::ipc::UNIX_SOCKET_FILE;
 use akort_host_fs::desktop_state::{BACKGROUND_FILE, background_text, quit_after};
+use akort_proto::v1;
 use rustix::process::{Pid, Signal, kill_process};
 use tokio::io::{AsyncBufReadExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdout, Command};
@@ -69,7 +69,7 @@ impl Akortd {
         let home = dir.path().join(name);
         let state = home.join("state");
         fs::create_dir(&home).expect("home");
-        akort_daemon::ipc::ensure_private_dir(&state).expect("state dir");
+        akort_daemon_kernel::ipc::ensure_private_dir(&state).expect("state dir");
         let program = Command::new(env!("CARGO_BIN_EXE_akortd"));
         Self::start_as(program, home, state, bus, flags).await
     }
@@ -424,7 +424,7 @@ async fn a_successor_reaps_the_desktop_it_was_handed() {
     let home = dir.path().join("a");
     let state = home.join("state");
     fs::create_dir(&home).expect("home");
-    akort_daemon::ipc::ensure_private_dir(&state).expect("state dir");
+    akort_daemon_kernel::ipc::ensure_private_dir(&state).expect("state dir");
     let (go, pid_file) = (home.join("go"), home.join("pid"));
     let mut shell = Command::new("/bin/sh");
     let script = r#"

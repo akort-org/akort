@@ -14,10 +14,10 @@ use zeroize::Zeroizing;
 use crate::bridge::{BrowserDaemonClient, DaemonError, ReverseChannel, ReverseEvent, ToolCall};
 use crate::protocol::{Binding, ErrorCode, encode_frame, encode_message, read_frame};
 
-/// Matches `akort_daemon::ipc::BRIDGE_TOKEN_FILE`.
+/// Matches `akort_daemon_kernel::ipc::BRIDGE_TOKEN_FILE`.
 pub const BRIDGE_TOKEN_FILE: &str = "bridge.token";
 pub const BRIDGE_TOKEN_FILE_ENV: &str = "AKORT_BRIDGE_TOKEN_FILE";
-/// Matches `akort_daemon::authz::BRIDGE_TOKEN_PREFIX`.
+/// Matches `akort_daemon_kernel::identity::BRIDGE_TOKEN_PREFIX`.
 pub const BRIDGE_TOKEN_PREFIX: &str = "akort-bridge:";
 const OWNER_TOKEN_FILE: &str = "session.token";
 
@@ -232,7 +232,7 @@ impl BridgeCredential {
         &self.token_id
     }
 
-    /// The actor and device the daemon expects for this bridge token (`akort_daemon::authz::bridge_device_id`).
+    /// The actor and device the daemon expects for this bridge token (`akort_daemon_kernel::identity::bridge_device_id`).
     pub fn device_id(&self) -> String {
         format!("bridge:{}", self.token_id)
     }

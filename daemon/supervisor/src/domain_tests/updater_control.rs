@@ -1,6 +1,10 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use akort_daemon_updater::updater::activate;
+use akort_daemon_updater::updater::control::test_support::*;
+use akort_daemon_updater::updater::control::*;
+use akort_daemon_updater::updater::stage::UPDATES_DIR_NAME;
 use akort_proto::v1;
 use akort_proto::v1::IssueCode;
 use rusqlite::Connection;
@@ -10,10 +14,6 @@ use crate::daemon::{Actor, AkortDaemon, DaemonConfig};
 use crate::error::{DaemonError, Rejection, issue};
 use crate::fixture::at;
 use crate::storage::{self, Accepted, DATABASE_FILE};
-use crate::updater::activate;
-use crate::updater::control::test_support::*;
-use crate::updater::control::*;
-use crate::updater::stage::UPDATES_DIR_NAME;
 
 fn open(dir: &TempDir) -> Arc<AkortDaemon> {
     crate::domain_tests::open(

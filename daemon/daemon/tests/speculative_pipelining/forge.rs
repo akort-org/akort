@@ -1,7 +1,7 @@
 //! A merge the forge performed is recorded, but it finishes a speculative lane only through the full gate.
 
-use akort_daemon::pr_sync::{ForgeMergeOutcome, ForgePr, ForgePrState};
-use akort_daemon::v1::{self, LandingStageState as Stage};
+use akort_daemon_plan_engine::pr_sync::{ForgeMergeOutcome, ForgePr, ForgePrState};
+use akort_proto::v1::{self, LandingStageState as Stage};
 
 use super::roles::{Forge, green};
 use super::support::*;

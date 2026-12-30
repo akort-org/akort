@@ -6,11 +6,12 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use tonic::Status;
 
+use akort_daemon_kernel::staging::sweep_staged;
+
 use crate::daemon::AkortDaemon;
 pub use crate::daemon::config::DEFAULT_MAINTENANCE_INTERVAL;
 use crate::plan_engine::verify::VerifyConfig;
 use crate::retention::Retention;
-use crate::staging::sweep_staged;
 
 /// Floor for the tick period; `tokio::time::interval` panics on zero.
 pub const MIN_MAINTENANCE_INTERVAL: Duration = Duration::from_secs(1);
@@ -21,14 +22,14 @@ pub async fn run_maintenance(
     verify: &VerifyConfig,
     now: DateTime<Utc>,
 ) -> Result<(), Status> {
-    crate::staging::gc_staged(daemon, now).await?;
+    gc_staged(daemon, now).await?;
     crate::plan_engine::verify::sweep_orphans(daemon, verify, now).await?;
     crate::plan_engine::pipelining::recover(daemon).await?;
-    crate::docs::reconcile(daemon).await?;
-    crate::mission::watchers::recover_stranded(daemon, now).await?;
-    crate::mission::waves::rearm_released_wakes(daemon, now).await?;
-    crate::mission::rotation::recover_pending(daemon).await?;
-    crate::mission::watchers::run_due(daemon, now).await
+    crate::docs_watch::reconcile(daemon).await?;
+    crate::watchers::recover_stranded(daemon, now).await?;
+    crate::watchers::rearm_released_wakes(daemon, now).await?;
+    crate::rotation_sink::recover_pending(daemon).await?;
+    crate::watchers::run_due(daemon, now).await
 }
 
 /// Runs once after open, before serving: crash recovery for verify, lane reconciles, docs and watchers.
@@ -36,8 +37,8 @@ pub async fn boot_pass(daemon: &AkortDaemon, verify: &VerifyConfig) -> Result<()
     let now = daemon.now();
     crate::plan_engine::verify::sweep_orphans(daemon, verify, now).await?;
     crate::plan_engine::pipelining::recover(daemon).await?;
-    crate::docs::reconcile(daemon).await?;
-    crate::mission::watchers::recover_stranded(daemon, now).await
+    crate::docs_watch::reconcile(daemon).await?;
+    crate::watchers::recover_stranded(daemon, now).await
 }
 
 /// Ticks `run_maintenance` and an event log pass every `interval` (raised to `MIN_MAINTENANCE_INTERVAL`) until daemon shutdown.

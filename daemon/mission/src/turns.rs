@@ -1,7 +1,8 @@
+use akort_daemon_kernel::usage::UsageSample;
+use akort_provider_types::launch::TurnAttempt;
+
 use crate::error::Rejection;
 use crate::harness::ProviderSignal;
-use crate::mcp::advisories::UsageSample;
-use crate::providers::types::launch::TurnAttempt;
 use crate::state::ActiveAttempt;
 use crate::storage::Tx;
 
@@ -21,8 +22,8 @@ pub fn record_usage_in_tx(
     usage: &[UsageSample],
 ) -> Result<(), Rejection> {
     for sample in usage {
-        match crate::telemetry::usage_call_for(tx.state(), agent_id, sample, tx.now) {
-            Some(call) => crate::telemetry::record_usage_call(tx, &call)?,
+        match crate::usage_record::usage_call_for(tx.state(), agent_id, sample, tx.now) {
+            Some(call) => akort_daemon_kernel::telemetry::record_usage_call(tx, &call)?,
             None => tracing::warn!(
                 agent_id,
                 "usage sample without session or agent; not recorded"

@@ -1,7 +1,7 @@
 //! `AttachDesktop` over the served UDS and loopback listeners.
 
 use akort_client::{BackendMode, ClientError, attach_desktop};
-use akort_daemon::daemon::UNIX_SOCKET_FILE;
+use akort_daemon_kernel::ipc::UNIX_SOCKET_FILE;
 use akort_daemon_runtime::desktop::DETACH_GRACE;
 use akort_rpc::v1::desktop_service_client::DesktopServiceClient;
 use tokio_stream::StreamExt;

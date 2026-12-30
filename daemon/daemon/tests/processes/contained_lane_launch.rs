@@ -5,13 +5,13 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use akort_daemon::containment::{
+use akort_daemon_containment::containment::{
     ContainmentPolicy, SpawnIo, WorkerSandboxSpec, ensure_agent_socket_dir,
 };
-use akort_daemon::mesh::MeshRuntime;
-use akort_daemon::mesh::clock::SystemBootClock;
-use akort_daemon::mesh::git::NoLedger;
-use akort_daemon::mesh::lane_process::{self, CgroupRoot, LaneLauncher, RunLimits};
+use akort_daemon_kernel::mesh::MeshRuntime;
+use akort_daemon_kernel::mesh::clock::SystemBootClock;
+use akort_daemon_lanes::mesh::git::NoLedger;
+use akort_daemon_lanes::mesh::lane_process::{self, CgroupRoot, LaneLauncher, RunLimits};
 
 const LIMITS: RunLimits = RunLimits {
     memory_bytes: 256 * 1024 * 1024,

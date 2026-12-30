@@ -1,6 +1,6 @@
 //! What a lane is verified against once upstream changes were merged under it.
 
-use akort_daemon::plan_engine::pipelining::ReconcileBaseline;
+use akort_daemon_kernel::pipelining::ReconcileBaseline;
 use serde_json::json;
 
 use super::support::*;

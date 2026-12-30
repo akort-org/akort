@@ -1,10 +1,9 @@
 use crate::common;
-use akort_daemon::fixture::ids;
-use akort_daemon::v1;
-use akort_daemon::v1::IssueCode;
+use akort_daemon_runtime::fixture::ids;
+use akort_proto::v1::{self, IssueCode};
 use common::*;
 
-fn land(daemon: &akort_daemon::AkortDaemon) -> v1::LandLaneRequest {
+fn land(daemon: &akort_daemon_runtime::daemon::AkortDaemon) -> v1::LandLaneRequest {
     v1::LandLaneRequest {
         meta: meta(
             node(ids::NODE_MAP_VIEW),
@@ -15,7 +14,7 @@ fn land(daemon: &akort_daemon::AkortDaemon) -> v1::LandLaneRequest {
     }
 }
 
-fn ledger(daemon: &akort_daemon::AkortDaemon) -> rusqlite::Connection {
+fn ledger(daemon: &akort_daemon_runtime::daemon::AkortDaemon) -> rusqlite::Connection {
     rusqlite::Connection::open_with_flags(
         daemon.database_path(),
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
@@ -24,7 +23,7 @@ fn ledger(daemon: &akort_daemon::AkortDaemon) -> rusqlite::Connection {
 }
 
 /// Stands in for the landing worker settling a merged lane (no consumer exists yet).
-async fn settle_landed(daemon: &akort_daemon::AkortDaemon, node_id: &str) {
+async fn settle_landed(daemon: &akort_daemon_runtime::daemon::AkortDaemon, node_id: &str) {
     let node_id = node_id.to_owned();
     daemon
         .host(move |tx| {
@@ -36,12 +35,17 @@ async fn settle_landed(daemon: &akort_daemon::AkortDaemon, node_id: &str) {
         .expect("settle landed");
 }
 
-fn gate(daemon: &akort_daemon::AkortDaemon) -> v1::LaneGate {
+fn gate(daemon: &akort_daemon_runtime::daemon::AkortDaemon) -> v1::LaneGate {
     let sql = ledger(daemon);
     daemon.read(|s| {
-        akort_daemon::plan_engine::lane_gate(s, &sql, ids::ENV_LOCAL, &node(ids::NODE_MAP_VIEW))
-            .expect("gate query")
-            .expect("gate")
+        akort_daemon_plan_engine::plan_engine::lane_gate(
+            s,
+            &sql,
+            ids::ENV_LOCAL,
+            &node(ids::NODE_MAP_VIEW),
+        )
+        .expect("gate query")
+        .expect("gate")
     })
 }
 
@@ -147,8 +151,9 @@ async fn land_lane_requires_triage_of_every_follow_up_and_green_checks() {
         .await
         .expect("typed");
     assert_accepted(&typed);
-    let materialized =
-        daemon.read(|s| akort_daemon::plan_engine::untriaged(s, ids::NODE_LOCATION_STREAM).len());
+    let materialized = daemon.read(|s| {
+        akort_daemon_plan_engine::plan_engine::untriaged(s, ids::NODE_LOCATION_STREAM).len()
+    });
     assert_eq!(materialized, 1);
     assert_eq!(
         gate(&daemon).blocker_count,
@@ -262,7 +267,7 @@ async fn land_lane_requires_triage_of_every_follow_up_and_green_checks() {
     assert_eq!(blocker_count(&check_blocked), 1);
     let sql = ledger(&daemon);
     let blockers = daemon.read(|s| {
-        akort_daemon::plan_engine::lane_blockers(
+        akort_daemon_plan_engine::plan_engine::lane_blockers(
             s,
             &sql,
             ids::ENV_LOCAL,

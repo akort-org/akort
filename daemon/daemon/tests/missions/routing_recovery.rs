@@ -1,11 +1,11 @@
 use crate::common;
-use akort_daemon::AkortDaemon;
-use akort_daemon::clock::ts;
-use akort_daemon::fixture::ids;
-use akort_daemon::harness::{ProviderSignal, QuotaWindowKind, classify};
-use akort_daemon::scheduler::{ErrorOutcome, Reaction};
-use akort_daemon::v1;
-use akort_daemon::v1::ErrorClass;
+use akort_daemon_kernel::clock::ts;
+use akort_daemon_kernel::session::{ProviderSignal, QuotaWindowKind};
+use akort_daemon_mission::harness::classify;
+use akort_daemon_mission::scheduler::{ErrorOutcome, Reaction};
+use akort_daemon_runtime::daemon::AkortDaemon;
+use akort_daemon_runtime::fixture::ids;
+use akort_proto::v1::{self, ErrorClass};
 use chrono::Duration;
 use common::*;
 
@@ -339,9 +339,9 @@ trait NowPlus {
     fn now_plus(&self, secs: i64) -> chrono::DateTime<chrono::Utc>;
 }
 
-impl NowPlus for akort_daemon::clock::ManualClock {
+impl NowPlus for akort_daemon_kernel::clock::ManualClock {
     fn now_plus(&self, secs: i64) -> chrono::DateTime<chrono::Utc> {
-        use akort_daemon::clock::Clock;
+        use akort_daemon_kernel::clock::Clock;
         self.now() + Duration::seconds(secs)
     }
 }
@@ -372,7 +372,7 @@ async fn set_failback(daemon: &AkortDaemon, mode: v1::FailbackPolicy) {
 
 async fn cool(
     daemon: &AkortDaemon,
-    clock: &akort_daemon::clock::ManualClock,
+    clock: &akort_daemon_kernel::clock::ManualClock,
     agent: &str,
 ) -> ErrorOutcome {
     report(
@@ -821,9 +821,9 @@ async fn keep_pins_disconnect_waits_for_both_pins_and_in_flight_reservations() {
 async fn delayed_turn_boundary_from_an_earlier_turn_or_pin_cannot_settle_the_current_turn() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use akort_daemon::Io;
-    use akort_daemon::remote::{ToolCall, ToolExecutor, ToolOutcome};
-    use akort_daemon::server::AkortService;
+    use akort_daemon_kernel::Io;
+    use akort_daemon_mission::remote::{ToolCall, ToolExecutor, ToolOutcome};
+    use akort_daemon_runtime::server::AkortService;
     use akort_rpc::v1::tree_service_server::TreeService;
 
     #[derive(Default)]
@@ -850,7 +850,8 @@ async fn delayed_turn_boundary_from_an_earlier_turn_or_pin_cannot_settle_the_cur
     let executor = CountingExecutor::default();
     let owner_epoch = daemon
         .read(|s| {
-            akort_daemon::remote::mission_owner_epoch(s, ids::MISSION_LIVE).map(|(epoch, _)| epoch)
+            akort_daemon_mission::remote::mission_owner_epoch(s, ids::MISSION_LIVE)
+                .map(|(epoch, _)| epoch)
         })
         .expect("owner epoch");
     let first_call = daemon
@@ -1724,7 +1725,7 @@ async fn add_local_endpoint(daemon: &AkortDaemon, id: &str) {
 async fn an_account_added_after_boot_starts_with_its_route_endpoint() {
     let dir = TestDir::new("added-account-route-endpoint");
     let daemon = open_seeded(&dir, clock());
-    let route = akort_daemon::state::AccountEndpoint {
+    let route = akort_daemon_kernel::state::AccountEndpoint {
         url: "https://route.example".into(),
         secret: None,
     };
@@ -1774,14 +1775,16 @@ async fn a_new_or_reconnected_account_keeps_unverified_health_until_probed() {
         "adding an account must not fabricate a probe timestamp"
     );
 
-    assert!(daemon.read(|s| akort_daemon::scheduler::account_admits(
-        s,
-        &Default::default(),
-        "codex-unprobed",
-        now_ms
-    )));
+    assert!(
+        daemon.read(|s| akort_daemon_routing::capacity::account_admits(
+            s,
+            &Default::default(),
+            "codex-unprobed",
+            now_ms
+        ))
+    );
     let ranked = daemon.read(|s| {
-        akort_daemon::scheduler::ranked_accounts(
+        akort_daemon_mission::scheduler::ranked_accounts(
             s,
             &Default::default(),
             ids::POOL_CODEX_ATLAS,
@@ -1809,12 +1812,14 @@ async fn a_new_or_reconnected_account_keeps_unverified_health_until_probed() {
         .await
         .expect("drain unprobed account");
     assert_eq!(phase(&drained), v1::ReceiptPhase::Completed);
-    assert!(!daemon.read(|s| akort_daemon::scheduler::account_admits(
-        s,
-        &Default::default(),
-        "codex-unprobed",
-        now_ms
-    )));
+    assert!(
+        !daemon.read(|s| akort_daemon_routing::capacity::account_admits(
+            s,
+            &Default::default(),
+            "codex-unprobed",
+            now_ms
+        ))
+    );
     let reactivated = daemon
         .submit(
             &owner(),
@@ -1913,12 +1918,10 @@ async fn a_new_or_reconnected_account_keeps_unverified_health_until_probed() {
 
 mod handoff_synthesis {
     use super::*;
-    use akort_daemon::handoff;
-    use akort_daemon::harness::pool::SessionKey;
-    use akort_daemon::harness::session_store::{
-        HandleState, LaunchMarker, SessionHandle, put_handle,
-    };
-    use akort_daemon::mcp::preamble::estimate_tokens;
+    use akort_daemon_kernel::session::{HandleState, LaunchMarker, SessionHandle, SessionKey};
+    use akort_daemon_kernel::tokens::estimate_tokens;
+    use akort_daemon_mission::handoff;
+    use akort_daemon_mission::harness::session_store::put_handle;
     use sha2::{Digest, Sha256};
 
     #[derive(Debug, Clone, PartialEq)]

@@ -11,23 +11,25 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
-use akort_daemon::containment::ContainmentPolicy;
-use akort_daemon::error::issue;
-use akort_daemon::mesh::bundle::{
+use akort_daemon_containment::containment::ContainmentPolicy;
+use akort_daemon_kernel::Io;
+use akort_daemon_kernel::error::{DaemonError, issue};
+use akort_daemon_kernel::mesh::clock::SystemBootClock;
+use akort_daemon_kernel::mesh::failpoint::Point;
+use akort_daemon_kernel::mesh::{MeshRuntime, QuarantineDirection, QuarantineState};
+use akort_daemon_lanes::mesh::bundle::{
     self, BundlePlan, BundleReceiver, EditFence, Staged, WipLimits, WipRequest,
 };
-use akort_daemon::mesh::clock::SystemBootClock;
-use akort_daemon::mesh::failpoint::Point;
-use akort_daemon::mesh::git::{ContainedGit, GitLimits, GitSandbox};
-use akort_daemon::mesh::lane_process::{CgroupRoot, LaneLauncher};
-use akort_daemon::mesh::promotion::{Promoter, PromotionOutcome, PromotionRequest};
-use akort_daemon::mesh::quarantine::{
+use akort_daemon_lanes::mesh::git::{ContainedGit, GitLimits, GitSandbox};
+use akort_daemon_lanes::mesh::lane_process::{CgroupRoot, LaneLauncher};
+use akort_daemon_lanes::mesh::quarantine::{
     AttemptBinding, AttemptKey, AttemptLedger, Closure, Quarantine, QuarantineLimits,
     QuarantineRequest, pin_staged_attempt,
 };
-use akort_daemon::mesh::worktree_pool::WorktreePool;
-use akort_daemon::mesh::{MeshRuntime, QuarantineDirection, QuarantineState};
-use akort_daemon::{AkortDaemon, DaemonConfig, DaemonError, Io, v1};
+use akort_daemon_lanes::mesh::worktree_pool::WorktreePool;
+use akort_daemon_mesh::promotion::{Promoter, PromotionOutcome, PromotionRequest};
+use akort_daemon_runtime::daemon::{AkortDaemon, DaemonConfig};
+use akort_proto::v1;
 use parking_lot::Mutex;
 
 const IN_REF: &str = "refs/akort/dispatch/d1/in";
@@ -1514,13 +1516,13 @@ async fn empty_delta_naming_an_unchecked_ancestor_is_rejected() {
 
 struct Resealed {
     pool: WorktreePool,
-    slot: akort_daemon::mesh::worktree_pool::Slot,
+    slot: akort_daemon_lanes::mesh::worktree_pool::Slot,
     one: String,
     two: String,
 }
 
 impl Fixture {
-    fn slot_reader(&self, slot: &akort_daemon::mesh::worktree_pool::Slot) -> ContainedGit {
+    fn slot_reader(&self, slot: &akort_daemon_lanes::mesh::worktree_pool::Slot) -> ContainedGit {
         ContainedGit::private(&self.sandbox, &slot.slot_git, &slot.path, &self.ro())
             .with_work_tree(&slot.tree)
             .with_alternates([self.mirror.join("objects")])
@@ -1555,7 +1557,7 @@ impl Fixture {
 
 async fn contained(
     fx: &Fixture,
-    slot: &akort_daemon::mesh::worktree_pool::Slot,
+    slot: &akort_daemon_lanes::mesh::worktree_pool::Slot,
     args: &[&str],
 ) -> String {
     let out = fx

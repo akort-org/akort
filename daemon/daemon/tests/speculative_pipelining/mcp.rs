@@ -1,8 +1,8 @@
 //! What an agent sees: `reconcile_upstream` against the live worker, and the cost of the new schema.
 
-use akort_daemon::authz::CanonicalRole;
-use akort_daemon::mcp::{estimate_schema_tokens, list_tools_for_role};
-use akort_daemon::plan_engine::pipelining::spawn_reconcile_worker;
+use akort_daemon_authz::authz::CanonicalRole;
+use akort_daemon_mcp::mcp::{estimate_schema_tokens, list_tools_for_role};
+use akort_daemon_supervisor::plan_engine::pipelining::worker::spawn_reconcile_worker;
 use serde_json::{Value, json};
 
 use super::support::*;

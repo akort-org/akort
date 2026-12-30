@@ -3,9 +3,9 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
-use akort_daemon::Io;
-use akort_daemon::error::DaemonError;
-use akort_daemon::mesh::{SecretVault, TokenEndpoint, TokenEndpointError, TokenGrant};
+use akort_daemon_kernel::Io;
+use akort_daemon_kernel::error::DaemonError;
+use akort_daemon_kernel::mesh::{SecretVault, TokenEndpoint, TokenEndpointError, TokenGrant};
 use parking_lot::Mutex;
 use zeroize::Zeroizing;
 

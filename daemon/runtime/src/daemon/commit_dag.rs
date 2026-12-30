@@ -1,12 +1,12 @@
 use std::sync::atomic::Ordering;
 
+use akort_daemon_authz::authz::ActorKind;
 use akort_proto::v1;
 use tonic::Status;
 
 use super::{
     AGENT_NOT_ADMITTING, Actor, AkortDaemon, DRAINING_FOR_UPDATE, admitted_while_draining,
 };
-use crate::authz::ActorKind;
 use crate::error::DaemonError;
 use crate::plan_engine::{self, commit_dag::CommitDagOutcome};
 use crate::storage::{self, CommandEnvelope};
@@ -87,8 +87,8 @@ impl AkortDaemon {
             )
             .map_err(|(_, msg)| Status::permission_denied(msg))?;
             if let ActorKind::Agent { agent_id, .. } = &actor_for_guard.kind
-                && crate::harness::session_store::admission_for(sql, agent_id)
-                    != crate::harness::session_store::Admission::Admit
+                && akort_daemon_mission::harness::session_store::admission_for(sql, agent_id)
+                    != akort_daemon_mission::harness::session_store::Admission::Admit
             {
                 return Err(Status::unavailable(AGENT_NOT_ADMITTING));
             }

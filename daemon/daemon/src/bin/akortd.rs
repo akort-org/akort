@@ -6,20 +6,24 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
-use akort_daemon::containment::ContainmentPolicy;
-use akort_daemon::containment::egress::EgressPolicy;
-use akort_daemon::harness::adapters::claude::McpBridge;
-use akort_daemon::harness::outage::models_uri;
-use akort_daemon::harness::pool::{RuntimeAdapter, RuntimeTable};
-use akort_daemon::harness::providers::{
-    AccountPort, ProviderRegistry, ProviderSettings, RuntimeWiring, production,
-};
-use akort_daemon::mesh::coord_tunnel::{CoordConfig, WakePrivacy};
-use akort_daemon::process::cgroup::{CgroupFs, ScopeFs, Undelegated};
-use akort_daemon::state::{AccountEndpoint, SecretRef};
-use akort_daemon::tray_host::{HANDOVER_ENV, TrayHandle, TrayHost, TrayOptions};
-use akort_daemon::{AkortDaemon, DaemonConfig};
+use akort_daemon_containment::containment::ContainmentPolicy;
+use akort_daemon_containment::containment::egress::EgressPolicy;
+use akort_daemon_containment::process::cgroup::{CgroupFs, ScopeFs, Undelegated};
+use akort_daemon_harness::adapters::claude::McpBridge;
+use akort_daemon_harness::provider_wiring::{AccountPort, production};
+use akort_daemon_kernel::state::{AccountEndpoint, SecretRef};
+use akort_daemon_mesh::coord_tunnel::{CoordConfig, WakePrivacy};
+use akort_daemon_runtime::daemon::{AkortDaemon, DaemonConfig};
+use akort_providers::pool::RuntimeAdapter;
+use akort_providers::probe::models_uri;
+use akort_providers::provider::{ProviderSettings, RuntimeWiring};
+use akort_providers::registry::{ProviderRegistry, RuntimeTable};
 use base64::Engine;
+
+use self::tray_host::{HANDOVER_ENV, TrayHandle, TrayHost, TrayOptions};
+
+#[path = "akortd/tray_host.rs"]
+mod tray_host;
 
 const POOL_SHUTDOWN: Duration = Duration::from_secs(5);
 const SERVER_DRAIN: Duration = Duration::from_secs(5);
@@ -273,7 +277,7 @@ fn load_or_create_mcp_hmac_key(
     rand::rngs::OsRng
         .try_fill_bytes(key.as_mut())
         .map_err(|err| format!("os csprng failed: {err}"))?;
-    akort_daemon::ipc::write_private_file(state_dir, MCP_HMAC_KEY_FILE, key.as_slice())
+    akort_daemon_kernel::ipc::write_private_file(state_dir, MCP_HMAC_KEY_FILE, key.as_slice())
         .map_err(|err| format!("persist {}: {err}", path.display()))?;
     Ok(key)
 }
@@ -447,9 +451,9 @@ async fn shim_admin_shutdown_bounded(
 
 #[cfg(unix)]
 fn preserved_shim_ids(
-    handles: &[akort_daemon::harness::session_store::SessionHandle],
+    handles: &[akort_daemon_kernel::session::SessionHandle],
 ) -> std::collections::BTreeSet<akort_shim::ShimId> {
-    use akort_daemon::harness::session_store::HandleState;
+    use akort_daemon_kernel::session::HandleState;
     handles
         .iter()
         .filter(|handle| {
@@ -605,8 +609,9 @@ async fn reap_orphan_shims_on_boot(
 ) -> Result<ShimReapSummary, String> {
     let handles = daemon
         .query_ledger(|sql| {
-            akort_daemon::harness::session_store::list(sql, None)
-                .map_err(|error| akort_daemon::error::DaemonError::Invalid(error.to_string()))
+            akort_daemon_kernel::session::list(sql, None).map_err(|error| {
+                akort_daemon_kernel::error::DaemonError::Invalid(error.to_string())
+            })
         })
         .await
         .map_err(|status| {
@@ -743,7 +748,10 @@ async fn boot_then_mode2<T>(
     daemon: &Arc<AkortDaemon>,
     boot: impl Future<Output = Result<(), String>>,
     config: CoordConfig,
-    start: impl FnOnce(&Arc<AkortDaemon>, CoordConfig) -> Result<T, akort_daemon::error::DaemonError>,
+    start: impl FnOnce(
+        &Arc<AkortDaemon>,
+        CoordConfig,
+    ) -> Result<T, akort_daemon_kernel::error::DaemonError>,
 ) -> Result<T, String> {
     boot.await?;
     start(daemon, config).map_err(|error| format!("cannot start Mode 2: {error}"))
@@ -753,7 +761,7 @@ async fn boot_then_mode2<T>(
 #[cfg(not(any(unix, windows)))]
 fn wrap_adapters_with_agent_sockets(
     adapters: RuntimeTable,
-    agent_sockets: &Arc<akort_daemon::harness::agent_sockets::AgentSockets>,
+    agent_sockets: &Arc<akort_daemon_harness::agent_sockets::AgentSockets>,
 ) -> RuntimeTable {
     let _ = agent_sockets;
     adapters
@@ -763,10 +771,10 @@ fn wrap_adapters_with_agent_sockets(
 #[cfg(any(unix, windows))]
 fn wrap_adapters_with_agent_sockets(
     adapters: RuntimeTable,
-    agent_sockets: &Arc<akort_daemon::harness::agent_sockets::AgentSockets>,
+    agent_sockets: &Arc<akort_daemon_harness::agent_sockets::AgentSockets>,
 ) -> RuntimeTable {
     adapters.map(|adapter| {
-        Arc::new(akort_daemon::harness::agent_sockets::WithAgentSockets::new(
+        Arc::new(akort_daemon_harness::agent_sockets::WithAgentSockets::new(
             adapter,
             agent_sockets.clone(),
         ))
@@ -776,19 +784,19 @@ fn wrap_adapters_with_agent_sockets(
 /// Drains every task/resource started before boot, mirroring the normal shutdown path.
 async fn drain_boot_failure(
     daemon: &Arc<AkortDaemon>,
-    hibernator: &akort_daemon::harness::hibernation::Hibernator,
-    agent_sockets: &akort_daemon::harness::agent_sockets::AgentSockets,
-    mcp_gateway: &akort_daemon::mcp::McpGateway,
-    mcp_drain_consumer: akort_daemon::harness::McpDrainConsumer,
-    turn_ledger: &akort_daemon::harness::settle::TurnLedger,
+    hibernator: &akort_daemon_harness::hibernation::Hibernator,
+    agent_sockets: &akort_daemon_harness::agent_sockets::AgentSockets,
+    mcp_gateway: &akort_daemon_mcp::mcp::McpGateway,
+    mcp_drain_consumer: akort_daemon_mcp::mcp::drain::McpDrainConsumer,
+    turn_ledger: &akort_daemon_harness::settle::TurnLedger,
     mesh_sweep: tokio::task::JoinHandle<()>,
 ) {
     let now = tokio::time::Instant::now();
-    akort_daemon::harness::runner::shutdown_dispatch(
+    akort_daemon_harness::runner::shutdown_dispatch(
         hibernator,
         None,
-        now + akort_daemon::harness::hibernation::RESUME_DRAIN,
-        now + 2 * akort_daemon::harness::hibernation::RESUME_DRAIN,
+        now + akort_daemon_harness::hibernation::RESUME_DRAIN,
+        now + 2 * akort_daemon_harness::hibernation::RESUME_DRAIN,
     )
     .await;
     agent_sockets.shutdown().await;
@@ -872,7 +880,7 @@ struct Listeners {
     #[cfg(unix)]
     mcp_uds: (PathBuf, tokio::net::UnixListener),
     #[cfg(windows)]
-    pipe: akort_daemon::ipc::NamedPipeListener,
+    pipe: akort_daemon_kernel::ipc::NamedPipeListener,
     tcp: Option<(tokio::net::TcpListener, SocketAddr)>,
     tls: Option<(tokio::net::TcpListener, SocketAddr)>,
     sockets: SocketFiles,
@@ -919,8 +927,8 @@ async fn bind_listeners(
     let mut sockets = SocketFiles::default();
     #[cfg(unix)]
     let uds = {
-        let path = state_dir.join(akort_daemon::daemon::UNIX_SOCKET_FILE);
-        let listener = akort_daemon::server::bind_uds(&path)
+        let path = state_dir.join(akort_daemon_kernel::ipc::UNIX_SOCKET_FILE);
+        let listener = akort_daemon_kernel::ipc::bind_uds(&path)
             .await
             .map_err(|error| format!("cannot bind unix socket {}: {error}", path.display()))?;
         sockets
@@ -930,8 +938,8 @@ async fn bind_listeners(
     };
     #[cfg(unix)]
     let mcp_uds = {
-        let path = state_dir.join(akort_daemon::mcp::MCP_SOCKET_FILE);
-        let listener = akort_daemon::mcp::bind_mcp_uds(&path)
+        let path = state_dir.join(akort_daemon_mcp::mcp::MCP_SOCKET_FILE);
+        let listener = akort_daemon_mcp::mcp::bind_mcp_uds(&path)
             .await
             .map_err(|error| format!("cannot bind MCP unix socket {}: {error}", path.display()))?;
         sockets.track(path.clone()).map_err(|error| {
@@ -945,7 +953,7 @@ async fn bind_listeners(
     #[cfg(windows)]
     let pipe = {
         let _ = state_dir;
-        akort_daemon::ipc::NamedPipeListener::bind_current_user()
+        akort_daemon_kernel::ipc::NamedPipeListener::bind_current_user()
             .map_err(|error| format!("cannot bind the owner named pipe: {error}"))?
     };
     #[cfg(not(any(unix, windows)))]
@@ -1330,8 +1338,8 @@ fn parse(
             }
             "--state-dir" => state_dir = Some(value("--state-dir")?),
             "--update-preflight" => update_preflight = true,
-            akort_daemon::updater::activate::PREFLIGHT_UPDATE_ID_ARG => {
-                let id = value(akort_daemon::updater::activate::PREFLIGHT_UPDATE_ID_ARG)?;
+            akort_daemon_updater::updater::activate::PREFLIGHT_UPDATE_ID_ARG => {
+                let id = value(akort_daemon_updater::updater::activate::PREFLIGHT_UPDATE_ID_ARG)?;
                 if id.trim().is_empty() {
                     return Err("--preflight-update-id needs a non-empty update id".to_owned());
                 }
@@ -1430,7 +1438,7 @@ fn parse(
         }
     }
     if let Some(url) = &coord.url {
-        akort_daemon::mesh::coord_tunnel::tunnel_url(url)
+        akort_daemon_mesh::coord_tunnel::tunnel_url(url)
             .map_err(|e| format!("--coord-url: {e}"))?;
     } else if coord.operator_pub.is_some() || coord.generic_wake || coord.ca.is_some() {
         return Err(
@@ -1501,7 +1509,7 @@ fn absolute_user_home(home: Option<PathBuf>) -> Option<PathBuf> {
 
 fn main() -> ExitCode {
     if std::env::args().nth(1).as_deref() == Some("__lane-shim") {
-        return akort_daemon::mesh::lane_process::shim_main(std::env::args().skip(2));
+        return akort_daemon_lanes::mesh::lane_process::shim_main(std::env::args().skip(2));
     }
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -1741,7 +1749,7 @@ fn validate_startup_config(args: &Args) -> Result<CoordConfig, StartupError> {
     #[cfg(not(feature = "dev-insecure-plaintext"))]
     let allow_plaintext = false;
     if let Some(addr) = args.listen {
-        akort_daemon::daemon::validate_plaintext_listener(addr, allow_plaintext)
+        akort_daemon_runtime::daemon::validate_plaintext_listener(addr, allow_plaintext)
             .map_err(|error| StartupError::Failed(format!("akortd: {error}")))?;
     }
     Ok(coord)
@@ -1766,16 +1774,18 @@ fn run_update_preflight(
         if !supervisor_alive() {
             return Err(failed(&"the update supervisor exited"));
         }
-        akort_daemon::updater::activate::verify_preflight_fence(&args.state_dir, update_id)
+        akort_daemon_updater::updater::activate::verify_preflight_fence(&args.state_dir, update_id)
             .map_err(|error| failed(&error))
     };
-    let _state_lock = akort_daemon::daemon::acquire_preflight_state_lock(&args.state_dir)
+    let _state_lock = akort_daemon_runtime::daemon::acquire_preflight_state_lock(&args.state_dir)
         .map_err(|error| failed(&error))?;
     fence()?;
-    let report =
-        akort_daemon::storage::preflight_state_dir(&args.state_dir, args.environment_id.as_deref())
-            .map_err(|error| failed(&error))?;
-    akort_daemon::updater::control::check_saved_state(&args.state_dir)
+    let report = akort_daemon_kernel::storage::preflight_state_dir(
+        &args.state_dir,
+        args.environment_id.as_deref(),
+    )
+    .map_err(|error| failed(&error))?;
+    akort_daemon_updater::updater::control::check_saved_state(&args.state_dir)
         .map_err(|error| failed(&error))?;
     fence()?;
     tracing::info!(
@@ -1807,13 +1817,13 @@ fn watch_supervisor_stdin() -> Arc<std::sync::atomic::AtomicBool> {
     alive
 }
 
-type HookFuture<'a, T> = akort_daemon::updater::activate::HookFuture<'a, T>;
-type ResumeEntry = akort_daemon::storage::UpdateResumeEntry;
+type HookFuture<'a, T> = akort_daemon_updater::updater::activate::HookFuture<'a, T>;
+type ResumeEntry = akort_daemon_kernel::storage::UpdateResumeEntry;
 
 /// The live daemon's side of an activation: a two-phase stop (drain, then release) shared with `run`.
 struct UpdateRuntime {
     daemon: Arc<AkortDaemon>,
-    hibernator: Arc<akort_daemon::harness::hibernation::Hibernator>,
+    hibernator: Arc<akort_daemon_harness::hibernation::Hibernator>,
     stop: Arc<tokio::sync::watch::Sender<bool>>,
     /// The binary path read at startup; `current_exe()` after a swap names an unlinked inode.
     install_path: PathBuf,
@@ -1831,7 +1841,7 @@ struct UpdateRuntime {
 impl UpdateRuntime {
     fn new(
         daemon: Arc<AkortDaemon>,
-        hibernator: Arc<akort_daemon::harness::hibernation::Hibernator>,
+        hibernator: Arc<akort_daemon_harness::hibernation::Hibernator>,
         stop: Arc<tokio::sync::watch::Sender<bool>>,
         install_path: PathBuf,
         operator_shutdown: Arc<std::sync::atomic::AtomicBool>,
@@ -1918,8 +1928,8 @@ impl UpdateRuntime {
     /// Lets in-flight per-session turns finish (`WaitActiveTurns` only), skipping reconnectable hosted turns.
     async fn hibernate_for_update(
         &self,
-        mode: akort_daemon::v1::UpdateDrainMode,
-        candidates: &akort_daemon::daemon::UpdateResumeCandidates,
+        mode: akort_proto::v1::UpdateDrainMode,
+        candidates: &akort_daemon_runtime::daemon::UpdateResumeCandidates,
         deadline: tokio::time::Instant,
     ) {
         let per_session_agents: std::collections::BTreeSet<String> = candidates
@@ -1927,7 +1937,7 @@ impl UpdateRuntime {
             .iter()
             .map(|key| key.agent_id.clone())
             .collect();
-        if mode != akort_daemon::v1::UpdateDrainMode::HibernateNow
+        if mode != akort_proto::v1::UpdateDrainMode::HibernateNow
             && !per_session_agents.is_empty()
             && !self
                 .daemon
@@ -1948,7 +1958,7 @@ async fn wait_true(mut rx: tokio::sync::watch::Receiver<bool>) {
     let _ = rx.wait_for(|value| *value).await;
 }
 
-impl akort_daemon::updater::activate::ActivationRuntimeHooks for UpdateRuntime {
+impl akort_daemon_updater::updater::activate::ActivationRuntimeHooks for UpdateRuntime {
     fn close_admission(&self) -> HookFuture<'_, ()> {
         self.activating
             .store(true, std::sync::atomic::Ordering::Release);
@@ -1960,7 +1970,7 @@ impl akort_daemon::updater::activate::ActivationRuntimeHooks for UpdateRuntime {
 
     fn drain(
         &self,
-        mode: akort_daemon::v1::UpdateDrainMode,
+        mode: akort_proto::v1::UpdateDrainMode,
         grace: Duration,
     ) -> HookFuture<'_, Vec<ResumeEntry>> {
         Box::pin(async move {
@@ -2014,17 +2024,17 @@ impl akort_daemon::updater::activate::ActivationRuntimeHooks for UpdateRuntime {
         })
     }
 
-    fn current_binary_path(&self) -> Result<PathBuf, akort_daemon::error::DaemonError> {
+    fn current_binary_path(&self) -> Result<PathBuf, akort_daemon_kernel::error::DaemonError> {
         Ok(self.install_path.clone())
     }
 }
 
 /// The binary a boot-time rollback restored and must relaunch: the recorded install path, never `current_exe()`.
 fn rolled_back_relaunch(
-    recovery: &akort_daemon::updater::activate::BootRecovery,
+    recovery: &akort_daemon_updater::updater::activate::BootRecovery,
 ) -> Option<PathBuf> {
     match recovery {
-        akort_daemon::updater::activate::BootRecovery::RolledBack {
+        akort_daemon_updater::updater::activate::BootRecovery::RolledBack {
             state,
             relaunch_required: true,
         } => Some(state.current_binary_path.clone()),
@@ -2035,13 +2045,13 @@ fn rolled_back_relaunch(
 /// Finishes a committed activation or a post-rollback resume once the Store is open and boot reconciled.
 struct BootResume {
     daemon: Arc<AkortDaemon>,
-    hibernator: Arc<akort_daemon::harness::hibernation::Hibernator>,
+    hibernator: Arc<akort_daemon_harness::hibernation::Hibernator>,
 }
 
-impl akort_daemon::updater::activate::BootRecoveryHooks for BootResume {
+impl akort_daemon_updater::updater::activate::BootRecoveryHooks for BootResume {
     fn import_handoff<'a>(
         &'a self,
-        handoff: &'a akort_daemon::updater::activate::UpdateResumeHandoff,
+        handoff: &'a akort_daemon_updater::updater::activate::UpdateResumeHandoff,
         activation_committed_at_ms: i64,
     ) -> HookFuture<'a, usize> {
         Box::pin(self.daemon.import_update_resume_handoff(
@@ -2057,11 +2067,12 @@ impl akort_daemon::updater::activate::BootRecoveryHooks for BootResume {
 
     /// Wakes every parked session of the agent; anything short of a live session leaves the entry pending.
     fn resume_agent<'a>(&'a self, entry: &'a ResumeEntry) -> HookFuture<'a, ()> {
-        use akort_daemon::harness::hibernation::WakeOutcome;
-        use akort_daemon::harness::session_store::{self, HandleState};
+        use akort_daemon_harness::hibernation::WakeOutcome;
+        use akort_daemon_kernel::session::HandleState;
+        use akort_daemon_mission::harness::session_store;
         Box::pin(async move {
             let failed = |reason: String| {
-                akort_daemon::error::DaemonError::Invalid(format!(
+                akort_daemon_kernel::error::DaemonError::Invalid(format!(
                     "resume of agent {} failed: {reason}",
                     entry.agent_id
                 ))
@@ -2071,7 +2082,7 @@ impl akort_daemon::updater::activate::BootRecoveryHooks for BootResume {
                 .daemon
                 .query_ledger(move |sql| {
                     session_store::list_for_agent(sql, &agent_id).map_err(|error| {
-                        akort_daemon::error::DaemonError::Invalid(error.to_string())
+                        akort_daemon_kernel::error::DaemonError::Invalid(error.to_string())
                     })
                 })
                 .await
@@ -2108,7 +2119,7 @@ impl akort_daemon::updater::activate::BootRecoveryHooks for BootResume {
     fn record_outcome<'a>(
         &'a self,
         update_id: &'a str,
-        outcome: akort_daemon::updater::control::DaemonActivationOutcome,
+        outcome: akort_daemon_updater::updater::control::DaemonActivationOutcome,
         error: Option<&'a str>,
     ) -> HookFuture<'a, ()> {
         Box::pin(async move {
@@ -2123,13 +2134,13 @@ impl akort_daemon::updater::activate::BootRecoveryHooks for BootResume {
 /// First listener error; recording it stops every sibling listener so they drain before `run` returns it.
 struct ListenerFailure {
     stop: Arc<tokio::sync::watch::Sender<bool>>,
-    first: std::sync::Mutex<Option<akort_daemon::error::DaemonError>>,
+    first: std::sync::Mutex<Option<akort_daemon_kernel::error::DaemonError>>,
 }
 
 impl ListenerFailure {
     async fn guard(
         &self,
-        listener: impl Future<Output = Result<(), akort_daemon::error::DaemonError>>,
+        listener: impl Future<Output = Result<(), akort_daemon_kernel::error::DaemonError>>,
     ) {
         if let Err(error) = listener.await {
             self.first
@@ -2140,7 +2151,7 @@ impl ListenerFailure {
         }
     }
 
-    fn take(&self) -> Option<akort_daemon::error::DaemonError> {
+    fn take(&self) -> Option<akort_daemon_kernel::error::DaemonError> {
         self.first
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -2156,7 +2167,7 @@ async fn run(
     tray: Option<TrayHandle>,
 ) -> RunOutcome {
     let coord_config = validate_startup_config(&args)?;
-    use akort_daemon::updater::activate::{self, BootRecovery};
+    use akort_daemon_updater::updater::activate::{self, BootRecovery};
     let boot_recovery = match activate::recover_interrupted_update_on_boot(
         &args.state_dir,
         env!("CARGO_PKG_VERSION"),
@@ -2175,11 +2186,12 @@ async fn run(
             )));
         }
     };
-    let workspaces =
-        match akort_daemon::harness::workspace::WorkspaceResolver::new(args.workspaces.clone()) {
-            Ok(resolver) => std::sync::Arc::new(resolver.with_state_dir(&args.state_dir)),
-            Err(error) => return Err(StartupError::Usage(format!("akortd: {error}"))),
-        };
+    let workspaces = match akort_daemon_workspace::harness::workspace::WorkspaceResolver::new(
+        args.workspaces.clone(),
+    ) {
+        Ok(resolver) => std::sync::Arc::new(resolver.with_state_dir(&args.state_dir)),
+        Err(error) => return Err(StartupError::Usage(format!("akortd: {error}"))),
+    };
     let mut config = DaemonConfig::new(&args.state_dir)
         .with_allow_uncontained_local_workers(args.allow_uncontained_local_workers)
         .with_workspaces(workspaces.clone())
@@ -2220,7 +2232,7 @@ async fn run(
         }
     };
     let mcp_authority = match load_or_create_mcp_hmac_key(&args.state_dir) {
-        Ok(key) => std::sync::Arc::new(akort_daemon::mcp::McpTokenAuthority::from_key(*key)),
+        Ok(key) => std::sync::Arc::new(akort_daemon_mcp::mcp::McpTokenAuthority::from_key(*key)),
         Err(error) => {
             daemon.shutdown();
             return Err(StartupError::Failed(format!(
@@ -2245,56 +2257,60 @@ async fn run(
             return Err(StartupError::Failed(format!("akortd: {message}")));
         }
     };
-    let mesh_sweep = akort_daemon::mesh::host_keys::start(&daemon);
-    let mcp_pool = akort_daemon::mcp::ExternalMcpPool::with_config(
-        akort_daemon::mcp::ExternalPoolConfig::from_daemon(&daemon)
+    let mesh_sweep = akort_daemon_mesh::host_keys::start(&daemon);
+    let mcp_pool = akort_daemon_mcp::mcp::ExternalMcpPool::with_config(
+        akort_daemon_mcp::mcp::ExternalPoolConfig::from_daemon(&daemon)
             .with_workspaces(workspaces.clone()),
     );
-    let mcp_gateway = akort_daemon::mcp::McpGateway::with_seams(
+    let mcp_gateway = akort_daemon_mcp::mcp::McpGateway::with_seams(
         daemon.clone(),
         mcp_authority.clone(),
         std::sync::Arc::new(mcp_pool),
-        akort_daemon::mcp::McpGatewayConfig::new(),
-        std::sync::Arc::new(akort_daemon::mcp::advisories::AdvisoryTracker::new()),
-        std::sync::Arc::new(akort_daemon::docs::DocHints::new(daemon.clone())),
+        akort_daemon_mcp::mcp::McpGatewayConfig::new(),
+        std::sync::Arc::new(akort_daemon_mcp::mcp::advisories::AdvisoryTracker::new()),
+        std::sync::Arc::new(akort_daemon_harness::doc_hints::DocHints::new(
+            daemon.clone(),
+        )),
     );
-    let rotation_sink = std::sync::Arc::new(akort_daemon::mission::rotation::RotationSink::new(
-        daemon.clone(),
-    ));
+    let rotation_sink = std::sync::Arc::new(
+        akort_daemon_supervisor::rotation_sink::RotationSink::new(daemon.clone()),
+    );
     mcp_gateway.advisories().set_context_sink(rotation_sink);
-    let turn_ledger = std::sync::Arc::new(akort_daemon::harness::settle::TurnLedger::new(
+    let turn_ledger = std::sync::Arc::new(akort_daemon_harness::settle::TurnLedger::new(
         daemon.clone(),
     ));
-    let turn_observer: std::sync::Arc<dyn akort_daemon::harness::pool::TurnObserver> =
-        std::sync::Arc::new(akort_daemon::harness::settle::FanOut(vec![
-            std::sync::Arc::new(akort_daemon::harness::pool::AdvisoryBridge::new(
+    let turn_observer: std::sync::Arc<dyn akort_providers::pool::TurnObserver> =
+        std::sync::Arc::new(akort_daemon_harness::settle::FanOut(vec![
+            std::sync::Arc::new(akort_daemon_harness::observers::AdvisoryBridge::new(
                 daemon.clone(),
                 mcp_gateway.advisories().clone(),
             )),
-            std::sync::Arc::new(akort_daemon::harness::transcript::TranscriptBridge::new(
+            std::sync::Arc::new(akort_daemon_harness::transcript::TranscriptBridge::new(
                 turn_ledger.clone(),
             )),
-            std::sync::Arc::new(akort_daemon::harness::settle::SettlementBridge::new(
+            std::sync::Arc::new(akort_daemon_harness::settle::SettlementBridge::new(
                 turn_ledger.clone(),
             )),
-            std::sync::Arc::new(akort_daemon::harness::outage::HealthBridge::new(
+            std::sync::Arc::new(akort_daemon_harness::outage::HealthBridge::new(
                 turn_ledger.clone(),
             )),
-            std::sync::Arc::new(akort_daemon::harness::pool::UsageRecorder::new(
+            std::sync::Arc::new(akort_daemon_harness::observers::UsageRecorder::new(
                 daemon.clone(),
             )),
         ]));
-    let agent_sockets = akort_daemon::harness::agent_sockets::AgentSockets::new(
+    let agent_sockets = akort_daemon_harness::agent_sockets::AgentSockets::new(
         args.state_dir.clone(),
         mcp_gateway.clone(),
         Some(egress_policy(&args.egress_trusted)),
     );
-    let endpoints = Arc::new(akort_daemon::routing::endpoints::RouteEndpoints::new(
-        daemon.clone(),
-        turn_ledger.clone(),
-    ));
+    let endpoints = Arc::new(
+        akort_daemon_harness::routing::endpoint_source::RouteEndpoints::new(
+            daemon.clone(),
+            turn_ledger.clone(),
+        ),
+    );
     let adapters = providers.runtimes(&RuntimeWiring {
-        host: Arc::new(akort_daemon::process::ProcfsHost),
+        host: Arc::new(akort_daemon_containment::process::ProcfsHost),
         observer: Some(turn_observer),
         endpoints: Some(endpoints.clone()),
     });
@@ -2317,11 +2333,11 @@ async fn run(
         }
     };
     let hibernator = std::sync::Arc::new(
-        akort_daemon::harness::hibernation::Hibernator::new(
+        akort_daemon_harness::hibernation::Hibernator::new(
             daemon.clone(),
-            akort_daemon::harness::memory::default_sampler(),
-            std::sync::Arc::new(akort_daemon::clock::SystemClock),
-            std::sync::Arc::new(akort_daemon::process::ProcfsHost),
+            akort_daemon_harness::memory::default_sampler(),
+            std::sync::Arc::new(akort_daemon_kernel::clock::SystemClock),
+            std::sync::Arc::new(akort_daemon_containment::process::ProcfsHost),
         )
         .with_registry(&adapters)
         .with_providers(providers.clone())
@@ -2331,8 +2347,10 @@ async fn run(
         // Boot registers an adopted seed here so its terminal callback settles.
         .with_ledger(turn_ledger.clone()),
     );
-    let mcp_drain_consumer =
-        akort_daemon::harness::spawn_mcp_drain_consumer(daemon.clone(), mcp_gateway.pool().clone());
+    let mcp_drain_consumer = akort_daemon_mcp::mcp::drain::spawn_mcp_drain_consumer(
+        daemon.clone(),
+        mcp_gateway.pool().clone(),
+    );
     let tls_note = tls_listener
         .as_ref()
         .map(|(_, bound)| format!(" listen_tls={bound}"))
@@ -2340,11 +2358,12 @@ async fn run(
     let mut mesh_lanes = None;
     let mut harness_sync = None;
     let boot = async {
-        let recovered_moves = akort_daemon::routing::accounts::recover_moves_async(&daemon)
-            .await
-            .map_err(|error| format!("account move recovery failed: {error}"))?;
+        let recovered_moves =
+            akort_daemon_supervisor::cliproxy_refresh::recover_moves_async(&daemon)
+                .await
+                .map_err(|error| format!("account move recovery failed: {error}"))?;
         // After move recovery, which may turn an account off, and before anything can ask for an endpoint.
-        let reconciled = akort_daemon::routing::endpoints::reconcile_route_endpoints(
+        let reconciled = akort_daemon_harness::routing::endpoints::reconcile_route_endpoints(
             &daemon,
             &args.route_endpoints,
         )
@@ -2354,13 +2373,13 @@ async fn run(
             reconciled,
             "route endpoints match the flags and the local endpoint rows"
         );
-        let design_mcp = akort_daemon::mcp::presets::register_builtin_akort_design_mcp(
+        let design_mcp = akort_daemon_mcp::mcp::presets::register_builtin_akort_design_mcp(
             &daemon,
             mcp_gateway.pool(),
         )
         .await;
         tracing::info!(
-            server_key = akort_daemon::mcp::presets::AKORT_DESIGN_SERVER_KEY,
+            server_key = akort_daemon_mission::preset_provenance::AKORT_DESIGN_SERVER_KEY,
             outcome = ?design_mcp,
             "built-in akort-design MCP preset registration"
         );
@@ -2375,19 +2394,19 @@ async fn run(
             .map_err(|error| format!("hibernation boot reconciliation failed: {error}"))?;
         #[cfg(unix)]
         let shim_reap = reap_orphan_shims_on_boot(&daemon, &args.state_dir).await?;
-        akort_daemon::maintenance::boot_pass(&daemon, &verify_config)
+        akort_daemon_supervisor::maintenance::boot_pass(&daemon, &verify_config)
             .await
             .map_err(|error| format!("maintenance boot pass failed: {error}"))?;
         if !args.forge_tokens.is_empty() {
-            akort_daemon::pr_sync::provision_forge_tokens(&daemon, &args.forge_tokens)
+            akort_daemon_supervisor::pr_poller::provision_forge_tokens(&daemon, &args.forge_tokens)
                 .await
                 .map_err(|error| format!("forge token provisioning failed: {error}"))?;
         }
         harness_sync = Some(
-            akort_daemon::harness::discovery::start_harness_sync(
+            akort_daemon_harness::discovery::start_harness_sync(
                 daemon.clone(),
                 providers,
-                Arc::new(akort_daemon::process::ProcfsHost),
+                Arc::new(akort_daemon_containment::process::ProcfsHost),
                 endpoints,
             )
             .await
@@ -2395,7 +2414,7 @@ async fn run(
         );
         // The last gate: any earlier boot failure leaves no dispatcher running; Mode 2's failure stops it via shutdown.
         if args.mesh_lanes {
-            use akort_daemon::mesh::dispatch::{MeshLanesConfig, boot_mesh_lanes};
+            use akort_daemon_mesh::dispatch::{MeshLanesConfig, boot_mesh_lanes};
             mesh_lanes = Some(
                 boot_mesh_lanes(&daemon, MeshLanesConfig::production())
                     .await
@@ -2428,7 +2447,7 @@ async fn run(
         &daemon,
         boot,
         coord_config,
-        akort_daemon::mesh::coord_tunnel::start,
+        akort_daemon_runtime::mesh_rpc::coord::start,
     )
     .await;
     let _mesh_lanes = mesh_lanes;
@@ -2469,25 +2488,27 @@ async fn run(
         Ok(_) => {}
         Err(error) => tracing::error!(%error, "update boot recovery did not finish"),
     }
-    let outbox_worker = akort_daemon::harness::runner::spawn_outbox_worker(
+    let outbox_worker = akort_daemon_harness::runner::spawn_outbox_worker(
         &daemon,
         &adapters,
         hibernator.clone(),
         turn_ledger.clone(),
     );
-    let verify_worker = akort_daemon::plan_engine::verify::spawn_verify_worker(
+    let verify_worker = akort_daemon_supervisor::plan_engine::verify::worker::spawn_verify_worker(
         daemon.clone(),
         verify_config.clone(),
     );
     let reconcile_worker =
-        akort_daemon::plan_engine::pipelining::spawn_reconcile_worker(daemon.clone());
-    let revocation_worker = akort_daemon::process::revocation::spawn_scoped_effects_worker(
+        akort_daemon_supervisor::plan_engine::pipelining::worker::spawn_reconcile_worker(
+            daemon.clone(),
+        );
+    let revocation_worker = akort_daemon_supervisor::process_effects::spawn_scoped_effects_worker(
         daemon.clone(),
-        Arc::new(akort_daemon::process::ProcfsHost),
-        Arc::new(akort_daemon::process::revocation::PidfdKill),
+        Arc::new(akort_daemon_containment::process::ProcfsHost),
+        Arc::new(akort_daemon_containment::process::revocation::PidfdKill),
         scopes,
     );
-    let supervisor = Arc::new(akort_daemon::harness::outage::Supervisor::new(
+    let supervisor = Arc::new(akort_daemon_harness::outage::Supervisor::new(
         daemon.clone(),
         adapters
             .adapter_keys()
@@ -2495,14 +2516,16 @@ async fn run(
             .collect::<BTreeMap<String, Arc<dyn RuntimeAdapter>>>(),
     ))
     .spawn();
-    let maintenance_task = akort_daemon::maintenance::spawn_maintenance(
+    let maintenance_task = akort_daemon_supervisor::maintenance::spawn_maintenance(
         daemon.clone(),
         verify_config,
         maintenance_interval,
     );
-    let pr_sync_task =
-        akort_daemon::pr_sync::spawn_github(daemon.clone(), std::time::Duration::from_secs(60));
-    let auto_check_task = akort_daemon::updater::control::spawn_auto_check(
+    let pr_sync_task = akort_daemon_supervisor::pr_poller::spawn_github(
+        daemon.clone(),
+        std::time::Duration::from_secs(60),
+    );
+    let auto_check_task = akort_daemon_supervisor::update_check::spawn_auto_check(
         daemon.clone(),
         args.update_check_interval_secs,
     );
@@ -2520,12 +2543,13 @@ async fn run(
     let _activation_runtime =
         activate::install_activation_runtime(&args.state_dir, update_runtime.clone());
     let mut activation_dispatcher = daemon.spawn_activation_dispatcher(stop_rx.clone());
-    let scheduled_tasks_task =
-        tokio::spawn(akort_daemon::scheduled_tasks::run_scheduled_tasks_loop(
+    let scheduled_tasks_task = tokio::spawn(
+        akort_daemon_supervisor::schedule_loop::run_scheduled_tasks_loop(
             daemon.clone(),
             daemon.schedule_notify(),
             stop_rx.clone(),
-        ));
+        ),
+    );
     if outbox_worker.is_none() {
         tracing::warn!("agent outbox worker already active; not starting the pool runner");
     }
@@ -2583,8 +2607,12 @@ async fn run(
     let tcp_fut = async {
         match tcp_listener {
             Some((tcp, _)) => {
-                akort_daemon::serve_with_shutdown(tcp, daemon.clone(), stopped(stop_rx.clone()))
-                    .await
+                akort_daemon_runtime::server::serve_with_shutdown(
+                    tcp,
+                    daemon.clone(),
+                    stopped(stop_rx.clone()),
+                )
+                .await
             }
             None => Ok(()),
         }
@@ -2592,7 +2620,7 @@ async fn run(
     let tls_fut = async {
         match tls_listener {
             Some((tls, _)) => {
-                akort_daemon::mesh::transport::serve_tls_listener_with_shutdown(
+                akort_daemon_runtime::mesh_rpc::serve::serve_tls_listener_with_shutdown(
                     daemon.clone(),
                     tls,
                     stopped(stop_rx.clone()),
@@ -2604,12 +2632,12 @@ async fn run(
     };
     #[cfg(unix)]
     let serve = async {
-        let uds_fut = akort_daemon::server::serve_unix_listener_with_shutdown(
+        let uds_fut = akort_daemon_runtime::server::serve_unix_listener_with_shutdown(
             uds_listener,
             daemon.clone(),
             stopped(stop_rx.clone()),
         );
-        let mcp_fut = akort_daemon::mcp::serve_mcp_uds_with_shutdown(
+        let mcp_fut = akort_daemon_mcp::mcp::serve_mcp_uds_with_shutdown(
             mcp_uds_listener,
             mcp_gateway.clone(),
             stopped(stop_rx.clone()),
@@ -2623,7 +2651,7 @@ async fn run(
     };
     #[cfg(windows)]
     let serve = async {
-        let pipe_fut = akort_daemon::server::serve_named_pipe_with_shutdown(
+        let pipe_fut = akort_daemon_runtime::server::serve_named_pipe_with_shutdown(
             pipe_listener,
             daemon.clone(),
             stopped(stop_rx.clone()),
@@ -2664,8 +2692,8 @@ async fn run(
     let now = tokio::time::Instant::now();
     let drain = update_runtime
         .drain_grace()
-        .unwrap_or(akort_daemon::harness::hibernation::RESUME_DRAIN);
-    akort_daemon::harness::runner::shutdown_dispatch(
+        .unwrap_or(akort_daemon_harness::hibernation::RESUME_DRAIN);
+    akort_daemon_harness::runner::shutdown_dispatch(
         &hibernator,
         outbox_worker,
         now + drain,
@@ -2948,7 +2976,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_sign_in_finds_its_cli_on_the_daemon_path_and_names_a_missing_path() {
-        use akort_daemon::harness::providers::AccountProviders;
+        use akort_daemon_routing::routing::provider_port::AccountProviders;
         use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("akortd-path-{}", uuid::Uuid::now_v7()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -3159,17 +3187,17 @@ mod tests {
         assert!(parse(relative, no_env).is_err());
     }
 
-    fn held_agent(account: &str) -> akort_daemon::state::AgentMeta {
-        let mut meta = akort_daemon::state::AgentMeta {
+    fn held_agent(account: &str) -> akort_daemon_kernel::state::AgentMeta {
+        let mut meta = akort_daemon_kernel::state::AgentMeta {
             mission_id: "m".into(),
             turn_id: "t".into(),
             turn_generation: 1,
             ..Default::default()
         };
-        meta.hold = Some(akort_daemon::state::AgentHold {
-            reason: akort_daemon::state::HoldReason::Outage {
+        meta.hold = Some(akort_daemon_kernel::state::AgentHold {
+            reason: akort_daemon_kernel::state::HoldReason::Outage {
                 account: account.to_owned(),
-                class: akort_daemon::v1::ErrorClass::TransientNetwork as i32,
+                class: akort_proto::v1::ErrorClass::TransientNetwork as i32,
                 retry_after_until_ms: None,
                 resets_at: None,
             },
@@ -3240,32 +3268,36 @@ mod tests {
         let dir =
             std::env::temp_dir().join(format!("akortd-forge-boot-fail-{}", std::process::id()));
         let daemon = AkortDaemon::open(DaemonConfig::new(&dir)).unwrap();
-        let authority = Arc::new(akort_daemon::mcp::McpTokenAuthority::new().unwrap());
-        let pool = akort_daemon::mcp::ExternalMcpPool::with_config(
-            akort_daemon::mcp::ExternalPoolConfig::from_daemon(&daemon),
+        let authority = Arc::new(akort_daemon_mcp::mcp::McpTokenAuthority::new().unwrap());
+        let pool = akort_daemon_mcp::mcp::ExternalMcpPool::with_config(
+            akort_daemon_mcp::mcp::ExternalPoolConfig::from_daemon(&daemon),
         );
-        let gateway = akort_daemon::mcp::McpGateway::with_seams(
+        let gateway = akort_daemon_mcp::mcp::McpGateway::with_seams(
             daemon.clone(),
             authority,
             Arc::new(pool),
-            akort_daemon::mcp::McpGatewayConfig::new(),
-            Arc::new(akort_daemon::mcp::advisories::AdvisoryTracker::new()),
-            Arc::new(akort_daemon::docs::DocHints::new(daemon.clone())),
+            akort_daemon_mcp::mcp::McpGatewayConfig::new(),
+            Arc::new(akort_daemon_mcp::mcp::advisories::AdvisoryTracker::new()),
+            Arc::new(akort_daemon_harness::doc_hints::DocHints::new(
+                daemon.clone(),
+            )),
         );
-        let agent_sockets = akort_daemon::harness::agent_sockets::AgentSockets::new(
+        let agent_sockets = akort_daemon_harness::agent_sockets::AgentSockets::new(
             daemon.state_dir().to_path_buf(),
             gateway.clone(),
             None,
         );
-        let hibernator = Arc::new(akort_daemon::harness::hibernation::Hibernator::new(
+        let hibernator = Arc::new(akort_daemon_harness::hibernation::Hibernator::new(
             daemon.clone(),
-            akort_daemon::harness::memory::default_sampler(),
-            Arc::new(akort_daemon::clock::SystemClock),
-            Arc::new(akort_daemon::process::ProcfsHost),
+            akort_daemon_harness::memory::default_sampler(),
+            Arc::new(akort_daemon_kernel::clock::SystemClock),
+            Arc::new(akort_daemon_containment::process::ProcfsHost),
         ));
-        let drain_consumer =
-            akort_daemon::harness::spawn_mcp_drain_consumer(daemon.clone(), gateway.pool().clone());
-        let mesh_sweep = akort_daemon::mesh::host_keys::start(&daemon);
+        let drain_consumer = akort_daemon_mcp::mcp::drain::spawn_mcp_drain_consumer(
+            daemon.clone(),
+            gateway.pool().clone(),
+        );
+        let mesh_sweep = akort_daemon_mesh::host_keys::start(&daemon);
         let config = || {
             coord_args(&["--state-dir", TMP_S_DIR], None)
                 .expect("parse")
@@ -3283,7 +3315,7 @@ mod tests {
             SecretRef::File(dir.join("missing-token").to_string_lossy().into_owned()),
         )]);
         let boot = async {
-            akort_daemon::pr_sync::provision_forge_tokens(&daemon, &tokens)
+            akort_daemon_supervisor::pr_poller::provision_forge_tokens(&daemon, &tokens)
                 .await
                 .map_err(|error| format!("forge token provisioning failed: {error}"))?;
             Ok::<(), String>(())
@@ -3297,7 +3329,7 @@ mod tests {
         );
         assert_eq!(started.load(std::sync::atomic::Ordering::SeqCst), 0);
 
-        let turn_ledger = akort_daemon::harness::settle::TurnLedger::new(daemon.clone());
+        let turn_ledger = akort_daemon_harness::settle::TurnLedger::new(daemon.clone());
         drain_boot_failure(
             &daemon,
             &hibernator,
@@ -3309,7 +3341,7 @@ mod tests {
         )
         .await;
         assert!(
-            !akort_daemon::harness::hibernation::DispatchGate::admission_open(hibernator.as_ref()),
+            !akort_daemon_mission::dispatch_gate::DispatchGate::admission_open(hibernator.as_ref()),
             "dispatch admission closed on boot failure"
         );
         assert!(
@@ -3479,14 +3511,14 @@ mod tests {
         let dir = temp_state_dir("tcp-first");
         let daemon = AkortDaemon::open(DaemonConfig::new(&dir)).unwrap();
         // A directory at the socket path makes a UDS-first bind fail with a different error.
-        std::fs::create_dir(dir.join(akort_daemon::daemon::UNIX_SOCKET_FILE)).unwrap();
+        std::fs::create_dir(dir.join(akort_daemon_kernel::ipc::UNIX_SOCKET_FILE)).unwrap();
         let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let failed = bind_listeners(&daemon, &dir, Some(occupied.local_addr().unwrap()), None)
             .await
             .err()
             .expect("the TCP port is taken");
         assert!(failed.contains("cannot listen"), "{failed}");
-        assert!(!dir.join(akort_daemon::mcp::MCP_SOCKET_FILE).exists());
+        assert!(!dir.join(akort_daemon_mcp::mcp::MCP_SOCKET_FILE).exists());
         daemon.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -3532,17 +3564,17 @@ mod tests {
         daemon.shutdown();
         drop(daemon);
         for file in [
-            akort_daemon::daemon::SESSION_TOKEN_FILE,
-            akort_daemon::ipc::BRIDGE_TOKEN_FILE,
+            akort_daemon_kernel::ipc::SESSION_TOKEN_FILE,
+            akort_daemon_kernel::ipc::BRIDGE_TOKEN_FILE,
         ] {
             let _ = std::fs::remove_file(dir.join(file));
         }
         run_update_preflight(&preflight, &|| true).expect("a healthy database passes");
         for file in [
-            akort_daemon::daemon::SESSION_TOKEN_FILE,
-            akort_daemon::ipc::BRIDGE_TOKEN_FILE,
-            akort_daemon::daemon::UNIX_SOCKET_FILE,
-            akort_daemon::mcp::MCP_SOCKET_FILE,
+            akort_daemon_kernel::ipc::SESSION_TOKEN_FILE,
+            akort_daemon_kernel::ipc::BRIDGE_TOKEN_FILE,
+            akort_daemon_kernel::ipc::UNIX_SOCKET_FILE,
+            akort_daemon_mcp::mcp::MCP_SOCKET_FILE,
         ] {
             assert!(!dir.join(file).exists(), "preflight wrote {file}");
         }
@@ -3565,8 +3597,8 @@ mod tests {
         ));
         let daemon = AkortDaemon::open(DaemonConfig::new(&dir)).unwrap();
         let sockets = [
-            dir.join(akort_daemon::daemon::UNIX_SOCKET_FILE),
-            dir.join(akort_daemon::mcp::MCP_SOCKET_FILE),
+            dir.join(akort_daemon_kernel::ipc::UNIX_SOCKET_FILE),
+            dir.join(akort_daemon_mcp::mcp::MCP_SOCKET_FILE),
         ];
         let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let taken = occupied.local_addr().unwrap();
@@ -3624,8 +3656,8 @@ mod tests {
             "a listener failure leaves no pre-boot task alive"
         );
         for file in [
-            akort_daemon::daemon::UNIX_SOCKET_FILE,
-            akort_daemon::mcp::MCP_SOCKET_FILE,
+            akort_daemon_kernel::ipc::UNIX_SOCKET_FILE,
+            akort_daemon_mcp::mcp::MCP_SOCKET_FILE,
         ] {
             assert!(!dir.join(file).exists(), "run left {file}");
         }
@@ -3637,7 +3669,7 @@ mod tests {
 
     struct CountingConnector(std::sync::Arc<std::sync::atomic::AtomicUsize>);
 
-    impl akort_daemon::mesh::coord_tunnel::TunnelConnector for CountingConnector {
+    impl akort_daemon_mesh::coord_tunnel::TunnelConnector for CountingConnector {
         type Link = akort_mesh::tunnel::TunnelClient;
 
         fn connect(
@@ -3652,14 +3684,14 @@ mod tests {
 
     struct CountingHttp(std::sync::Arc<std::sync::atomic::AtomicUsize>);
 
-    impl akort_daemon::mesh::coord_tunnel::CoordHttp for CountingHttp {
+    impl akort_daemon_mesh::coord_tunnel::CoordHttp for CountingHttp {
         fn send(
             &self,
-            _: akort_daemon::mesh::coord_tunnel::HttpRequest,
+            _: akort_daemon_mesh::coord_tunnel::HttpRequest,
         ) -> impl Future<
             Output = Result<
-                akort_daemon::mesh::coord_tunnel::HttpReply,
-                akort_daemon::error::DaemonError,
+                akort_daemon_mesh::coord_tunnel::HttpReply,
+                akort_daemon_kernel::error::DaemonError,
             >,
         > + Send {
             self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -3669,9 +3701,9 @@ mod tests {
 
     /// Adds a Local /v1 account whose own row has no endpoint, so only a flag routes it.
     fn register_keyed(
-        tx: &mut akort_daemon::storage::Tx,
+        tx: &mut akort_daemon_kernel::storage::Tx,
         account: &str,
-    ) -> Result<(), akort_daemon::error::Rejection> {
+    ) -> Result<(), akort_daemon_kernel::error::Rejection> {
         use akort_daemon_routing::routing::accounts::{
             SourceBinding, register_source, rejection, sync_routable_account_in_tx,
         };
@@ -3701,8 +3733,8 @@ mod tests {
                            from_account_id, to_account_id, reason, outcome, started_at_ms)
                          VALUES ('move', ?1, 'local_v1', 'from', 'to', ?2, 'pending', 1)",
                         [
-                            akort_daemon::routing::accounts::MOVE_AGENT_ID,
-                            akort_daemon::routing::accounts::MOVE_REASON,
+                            akort_daemon_routing::routing::accounts::MOVE_AGENT_ID,
+                            akort_daemon_routing::routing::accounts::MOVE_REASON,
                         ],
                     )
                     .expect("a pending move");
@@ -3739,7 +3771,7 @@ mod tests {
 
         let reopened = AkortDaemon::open(DaemonConfig::new(&dir)).expect("state released");
         let enabled = reopened
-            .query_ledger(|sql| Ok(akort_daemon::routing::accounts::get(sql, "to")))
+            .query_ledger(|sql| Ok(akort_daemon_routing::routing::accounts::get(sql, "to")))
             .await
             .unwrap()
             .unwrap()
@@ -3780,7 +3812,7 @@ mod tests {
             .unwrap();
         let probed = |daemon: &AkortDaemon| {
             daemon.read(|state| {
-                akort_daemon::harness::outage::due_set(state, i64::MAX)
+                akort_daemon_harness::outage::due_set(state, i64::MAX)
                     .into_iter()
                     .map(|due| (due.account, due.endpoint.map(|endpoint| endpoint.url)))
                     .collect::<BTreeMap<_, _>>()
@@ -3790,7 +3822,7 @@ mod tests {
             let url = format!("https://{name}-old.example");
             (format!("acct-{name}"), endpoint(&url))
         });
-        akort_daemon::routing::endpoints::reconcile_route_endpoints(&daemon, &old.into())
+        akort_daemon_harness::routing::endpoints::reconcile_route_endpoints(&daemon, &old.into())
             .await
             .unwrap();
         assert_eq!(
@@ -3800,7 +3832,7 @@ mod tests {
 
         let routes = BTreeMap::from([("acct-b".to_owned(), endpoint("https://b-new.example"))]);
         assert_eq!(
-            akort_daemon::routing::endpoints::reconcile_route_endpoints(&daemon, &routes)
+            akort_daemon_harness::routing::endpoints::reconcile_route_endpoints(&daemon, &routes)
                 .await
                 .unwrap(),
             3
@@ -3812,16 +3844,19 @@ mod tests {
         );
         assert_eq!(after["acct-b"].as_deref(), Some("https://b-new.example"));
         assert_eq!(
-            akort_daemon::routing::endpoints::reconcile_route_endpoints(&daemon, &routes)
+            akort_daemon_harness::routing::endpoints::reconcile_route_endpoints(&daemon, &routes)
                 .await
                 .unwrap(),
             0
         );
 
         assert_eq!(
-            akort_daemon::routing::endpoints::reconcile_route_endpoints(&daemon, &BTreeMap::new())
-                .await
-                .unwrap(),
+            akort_daemon_harness::routing::endpoints::reconcile_route_endpoints(
+                &daemon,
+                &BTreeMap::new()
+            )
+            .await
+            .unwrap(),
             1
         );
         assert!(
@@ -3844,7 +3879,7 @@ mod tests {
                 .config()
                 .expect("config")
         };
-        let tunnel = akort_daemon::mesh::coord_tunnel::start_with(
+        let tunnel = akort_daemon_runtime::mesh_rpc::coord::start_with(
             &daemon,
             &config(),
             CountingConnector(attempts.clone()),
@@ -3852,7 +3887,8 @@ mod tests {
         )
         .expect("off");
         assert!(tunnel.is_none());
-        let production = akort_daemon::mesh::coord_tunnel::start(&daemon, config()).expect("off");
+        let production =
+            akort_daemon_runtime::mesh_rpc::coord::start(&daemon, config()).expect("off");
         assert!(production.is_none());
         tokio::task::yield_now().await;
         assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 0);
@@ -4026,7 +4062,7 @@ mod tests {
             error.contains("cgroup v2") || error.contains("delegated"),
             "{error}"
         );
-        if let Some(own) = akort_daemon::process::cgroup::self_delegated_root() {
+        if let Some(own) = akort_daemon_containment::process::cgroup::self_delegated_root() {
             probe_cgroup_delegation(&own).unwrap();
             let link = tmp.join(format!("akortd-cgroup-link-{}", std::process::id()));
             std::os::unix::fs::symlink(&own, &link).unwrap();
@@ -4060,7 +4096,7 @@ mod tests {
 
     #[test]
     fn trusted_egress_upstreams_are_exact_addresses() {
-        use akort_daemon::containment::egress::validate_egress_target;
+        use akort_daemon_containment::containment::egress::validate_egress_target;
 
         let parsed = parse(
             args(&[
@@ -4312,7 +4348,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_preflight_with_an_update_id_runs_only_under_its_live_supervisor() {
-        let id_arg = akort_daemon::updater::activate::PREFLIGHT_UPDATE_ID_ARG;
+        let id_arg = akort_daemon_updater::updater::activate::PREFLIGHT_UPDATE_ID_ARG;
         assert!(
             parse(args(&["--state-dir", S_DIR, id_arg, "upd-1"]), no_env).is_err(),
             "{id_arg} needs --update-preflight"
@@ -4345,7 +4381,7 @@ mod tests {
         )
         .expect("parse");
         assert_eq!(fenced.preflight_update_id.as_deref(), Some("upd-1"));
-        let before = std::fs::read(dir.join(akort_daemon::storage::DATABASE_FILE)).unwrap();
+        let before = std::fs::read(dir.join(akort_daemon_kernel::storage::DATABASE_FILE)).unwrap();
         let orphaned = run_update_preflight(&fenced, &|| true).expect_err("no supervisor");
         assert!(
             matches!(&orphaned, StartupError::Failed(message) if message.contains("no live update supervisor")),
@@ -4356,7 +4392,7 @@ mod tests {
             "a closed supervisor pipe aborts the preflight"
         );
         assert_eq!(
-            std::fs::read(dir.join(akort_daemon::storage::DATABASE_FILE)).unwrap(),
+            std::fs::read(dir.join(akort_daemon_kernel::storage::DATABASE_FILE)).unwrap(),
             before,
             "a fenced-out preflight never touches the database"
         );
@@ -4369,16 +4405,18 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    fn lock_state(binary: &std::path::Path) -> akort_daemon::updater::activate::UpdateLockState {
-        akort_daemon::updater::activate::UpdateLockState {
-            schema_version: akort_daemon::updater::activate::UPDATE_LOCK_SCHEMA_VERSION,
+    fn lock_state(
+        binary: &std::path::Path,
+    ) -> akort_daemon_updater::updater::activate::UpdateLockState {
+        akort_daemon_updater::updater::activate::UpdateLockState {
+            schema_version: akort_daemon_updater::updater::activate::UPDATE_LOCK_SCHEMA_VERSION,
             update_id: "upd-1".into(),
             from_version: "1.0.0".into(),
             to_version: "2.0.0".into(),
             pid: 1,
             started_at_ms: 0,
             activation_committed: false,
-            phase: akort_daemon::updater::activate::UpdateLockPhase::Draining,
+            phase: akort_daemon_updater::updater::activate::UpdateLockPhase::Draining,
             preflight_pid: None,
             pre_update_db_path: PathBuf::new(),
             pre_update_db_sha256: None,
@@ -4398,7 +4436,7 @@ mod tests {
 
     #[test]
     fn a_boot_rollback_relaunches_the_recorded_install_path() {
-        use akort_daemon::updater::activate::BootRecovery;
+        use akort_daemon_updater::updater::activate::BootRecovery;
         let recorded = std::env::temp_dir().join("install").join("akortd");
         assert_ne!(Some(&recorded), std::env::current_exe().ok().as_ref());
         assert_eq!(
@@ -4423,11 +4461,11 @@ mod tests {
         install_path: &std::path::Path,
     ) -> (UpdateRuntime, Arc<std::sync::atomic::AtomicBool>) {
         let daemon = AkortDaemon::open(DaemonConfig::new(dir)).unwrap();
-        let hibernator = Arc::new(akort_daemon::harness::hibernation::Hibernator::new(
+        let hibernator = Arc::new(akort_daemon_harness::hibernation::Hibernator::new(
             daemon.clone(),
-            akort_daemon::harness::memory::default_sampler(),
-            Arc::new(akort_daemon::clock::SystemClock),
-            Arc::new(akort_daemon::process::ProcfsHost),
+            akort_daemon_harness::memory::default_sampler(),
+            Arc::new(akort_daemon_kernel::clock::SystemClock),
+            Arc::new(akort_daemon_containment::process::ProcfsHost),
         ));
         let operator_shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let runtime = UpdateRuntime::new(
@@ -4443,7 +4481,7 @@ mod tests {
 
     #[tokio::test]
     async fn rollback_restarts_the_install_path_unless_the_operator_asked_to_stop() {
-        use akort_daemon::updater::activate::ActivationRuntimeHooks;
+        use akort_daemon_updater::updater::activate::ActivationRuntimeHooks;
         let dir = temp_state_dir("operator-stop");
         let install = std::env::temp_dir().join("install").join("akortd");
         let (runtime, operator_shutdown) = update_runtime(&dir, &install);
@@ -4470,7 +4508,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_icon_shows_an_update_through_a_rollback() {
-        use akort_daemon::updater::activate::ActivationRuntimeHooks;
+        use akort_daemon_updater::updater::activate::ActivationRuntimeHooks;
         use akort_tray::TrayActions;
         let dir = temp_state_dir("tray-update");
         let install = dir.join("akortd");
@@ -4524,78 +4562,75 @@ mod tests {
             self.0
         }
 
-        fn runtime_class(&self) -> akort_daemon::harness::pool::RuntimeClass {
-            akort_daemon::harness::pool::RuntimeClass::InProcess
+        fn runtime_class(&self) -> akort_daemon_kernel::session::RuntimeClass {
+            akort_daemon_kernel::session::RuntimeClass::InProcess
         }
 
         fn spawn<'a>(
             &'a self,
-            _key: &'a akort_daemon::harness::pool::SessionKey,
-            _spec: &'a akort_daemon::harness::pool::LaunchSpec,
-            _binding: &'a akort_daemon::harness::pool::SessionBinding,
-        ) -> akort_daemon::Io<
+            _key: &'a akort_daemon_kernel::session::SessionKey,
+            _spec: &'a akort_providers::pool::LaunchSpec,
+            _binding: &'a akort_daemon_kernel::session::SessionBinding,
+        ) -> akort_daemon_kernel::Io<
             'a,
             Result<
-                akort_daemon::harness::pool::SessionLaunch,
-                akort_daemon::harness::pool::PoolError,
+                akort_daemon_kernel::session::SessionLaunch,
+                akort_daemon_kernel::session::PoolError,
             >,
         > {
-            Box::pin(async { Err(akort_daemon::harness::pool::PoolError::Unsupported("stub")) })
+            Box::pin(async { Err(akort_daemon_kernel::session::PoolError::Unsupported("stub")) })
         }
 
         fn resume<'a>(
             &'a self,
-            _key: &'a akort_daemon::harness::pool::SessionKey,
-            _spec: &'a akort_daemon::harness::pool::LaunchSpec,
+            _key: &'a akort_daemon_kernel::session::SessionKey,
+            _spec: &'a akort_providers::pool::LaunchSpec,
             _external_session_id: &'a str,
-            _binding: &'a akort_daemon::harness::pool::SessionBinding,
-        ) -> akort_daemon::Io<
+            _binding: &'a akort_daemon_kernel::session::SessionBinding,
+        ) -> akort_daemon_kernel::Io<
             'a,
             Result<
-                akort_daemon::harness::pool::SessionLaunch,
-                akort_daemon::harness::pool::PoolError,
+                akort_daemon_kernel::session::SessionLaunch,
+                akort_daemon_kernel::session::PoolError,
             >,
         > {
-            Box::pin(async { Err(akort_daemon::harness::pool::PoolError::Unsupported("stub")) })
+            Box::pin(async { Err(akort_daemon_kernel::session::PoolError::Unsupported("stub")) })
         }
 
         fn reattach<'a>(
             &'a self,
-            _key: &'a akort_daemon::harness::pool::SessionKey,
-            _binding: &'a akort_daemon::harness::pool::SessionBinding,
-        ) -> akort_daemon::Io<
+            _key: &'a akort_daemon_kernel::session::SessionKey,
+            _binding: &'a akort_daemon_kernel::session::SessionBinding,
+        ) -> akort_daemon_kernel::Io<
             'a,
-            Result<
-                akort_daemon::harness::pool::Reattached,
-                akort_daemon::harness::pool::ReattachRefused,
-            >,
+            Result<akort_providers::pool::Reattached, akort_providers::pool::ReattachRefused>,
         > {
-            Box::pin(async { Err(akort_daemon::harness::pool::ReattachRefused::NotReconnectable) })
+            Box::pin(async { Err(akort_providers::pool::ReattachRefused::NotReconnectable) })
         }
 
         fn terminate<'a>(
             &'a self,
-            _launch: &'a akort_daemon::harness::pool::SessionLaunch,
-        ) -> akort_daemon::Io<
+            _launch: &'a akort_daemon_kernel::session::SessionLaunch,
+        ) -> akort_daemon_kernel::Io<
             'a,
             Result<
-                akort_daemon::harness::pool::TerminateOutcome,
-                akort_daemon::harness::pool::PoolError,
+                akort_providers::pool::TerminateOutcome,
+                akort_daemon_kernel::session::PoolError,
             >,
         > {
-            Box::pin(async { Ok(akort_daemon::harness::pool::TerminateOutcome::NotRunning) })
+            Box::pin(async { Ok(akort_providers::pool::TerminateOutcome::NotRunning) })
         }
     }
 
     fn agent_sockets_for_test(
         daemon: &Arc<AkortDaemon>,
-    ) -> Arc<akort_daemon::harness::agent_sockets::AgentSockets> {
-        let gateway = akort_daemon::mcp::McpGateway::new(
+    ) -> Arc<akort_daemon_harness::agent_sockets::AgentSockets> {
+        let gateway = akort_daemon_mcp::mcp::McpGateway::new(
             daemon.clone(),
-            akort_daemon::mcp::McpTokenAuthority::new().unwrap(),
-            akort_daemon::mcp::ExternalMcpPool::new(),
+            akort_daemon_mcp::mcp::McpTokenAuthority::new().unwrap(),
+            akort_daemon_mcp::mcp::ExternalMcpPool::new(),
         );
-        akort_daemon::harness::agent_sockets::AgentSockets::new(
+        akort_daemon_harness::agent_sockets::AgentSockets::new(
             daemon.state_dir().to_path_buf(),
             gateway,
             None,
@@ -4610,8 +4645,8 @@ mod tests {
         ));
         let daemon = AkortDaemon::open(DaemonConfig::new(&dir)).unwrap();
         let agent_sockets = agent_sockets_for_test(&daemon);
-        let adapters = akort_daemon::harness::providers::production_runtimes(Arc::new(
-            akort_daemon::process::ProcfsHost,
+        let adapters = akort_daemon_harness::test_support::production_runtimes(Arc::new(
+            akort_daemon_containment::process::ProcfsHost,
         ));
         assert_eq!(
             adapters.adapter_keys().collect::<Vec<_>>(),
@@ -4644,7 +4679,7 @@ mod tests {
                 adapters.with(Arc::new(StubAdapter(key)))
             });
         let wrapped = wrap_adapters_with_agent_sockets(adapters, &agent_sockets);
-        let spec = akort_daemon::harness::pool::LaunchSpec {
+        let spec = akort_providers::pool::LaunchSpec {
             cwd: dir.clone(),
             model: None,
             env: BTreeMap::new(),
@@ -4654,7 +4689,7 @@ mod tests {
         let mut sockets = Vec::new();
         for (index, adapter_key) in PRODUCTION_ADAPTER_KEYS.iter().enumerate() {
             let agent_id = format!("agent{index}");
-            let key = akort_daemon::harness::pool::SessionKey {
+            let key = akort_daemon_kernel::session::SessionKey {
                 agent_id: agent_id.clone(),
                 harness_key: (*adapter_key).to_owned(),
                 provider_key: "provider".to_owned(),
@@ -4664,7 +4699,7 @@ mod tests {
                 .state_dir()
                 .join("agent-sockets")
                 .join(&agent_id)
-                .join(akort_daemon::mcp::MCP_SOCKET_FILE);
+                .join(akort_daemon_mcp::mcp::MCP_SOCKET_FILE);
             assert!(!socket.exists(), "{adapter_key}: nothing pre-creates it");
             wrapped
                 .get(adapter_key)
@@ -4703,15 +4738,15 @@ mod tests {
         let key2 = load_or_create_mcp_hmac_key(&dir).expect("reload key");
         assert_eq!(*key1, *key2, "key persists across restarts");
 
-        let auth1 = akort_daemon::mcp::McpTokenAuthority::from_key(*key1);
-        let auth2 = akort_daemon::mcp::McpTokenAuthority::from_key(*key2);
-        let ephemeral = akort_daemon::mcp::McpTokenAuthority::new().expect("ephemeral");
+        let auth1 = akort_daemon_mcp::mcp::McpTokenAuthority::from_key(*key1);
+        let auth2 = akort_daemon_mcp::mcp::McpTokenAuthority::from_key(*key2);
+        let ephemeral = akort_daemon_mcp::mcp::McpTokenAuthority::new().expect("ephemeral");
         let mission_id =
             daemon.read(|state| state.internal.agents["agent-w001"].mission_id.clone());
         let minted = auth1
             .mint_agent_token(
                 &daemon,
-                akort_daemon::mcp::auth::MintTokenSpec {
+                akort_daemon_mcp::mcp::auth::MintTokenSpec {
                     agent_id: "agent-w001".into(),
                     role_key: "implementer".into(),
                     mission_id,
@@ -4915,11 +4950,11 @@ mod tests {
     #[cfg(unix)]
     fn mock_handle(
         agent_id: &str,
-        state: akort_daemon::harness::session_store::HandleState,
+        state: akort_daemon_kernel::session::HandleState,
         uri: Option<String>,
-    ) -> akort_daemon::harness::session_store::SessionHandle {
-        akort_daemon::harness::session_store::SessionHandle {
-            key: akort_daemon::harness::pool::SessionKey {
+    ) -> akort_daemon_kernel::session::SessionHandle {
+        akort_daemon_kernel::session::SessionHandle {
+            key: akort_daemon_kernel::session::SessionKey {
                 agent_id: agent_id.to_owned(),
                 harness_key: "claude".to_owned(),
                 provider_key: "anthropic".to_owned(),
@@ -4930,7 +4965,7 @@ mod tests {
             process_gen: 1,
             session_gen: 1,
             resume_attempt_id: None,
-            launch_marker: akort_daemon::harness::session_store::LaunchMarker::Running,
+            launch_marker: akort_daemon_kernel::session::LaunchMarker::Running,
             control_channel_uri: uri,
             process_group_token: None,
             session_bind_token: Some("tok".to_owned()),
@@ -4959,7 +4994,7 @@ mod tests {
     #[tokio::test]
     async fn boot_orphan_reaper_preserves_non_terminal_skips_inherit_unlinks_stale_and_reaps_pipe()
     {
-        use akort_daemon::harness::session_store::HandleState;
+        use akort_daemon_kernel::session::HandleState;
         use akort_shim::proto::{read_client_frame, write_shim_frame};
         use std::sync::atomic::{AtomicUsize, Ordering};
         use tokio::io::AsyncWriteExt;
@@ -5190,10 +5225,10 @@ mod tests {
             .daemon
             .host(|tx| {
                 for (id, state) in [
-                    ("agent-hosted", akort_daemon::v1::AgentState::Running),
-                    ("agent-direct", akort_daemon::v1::AgentState::Running),
+                    ("agent-hosted", akort_proto::v1::AgentState::Running),
+                    ("agent-direct", akort_proto::v1::AgentState::Running),
                 ] {
-                    tx.put(akort_daemon::v1::Agent {
+                    tx.put(akort_proto::v1::Agent {
                         r#ref: Some(tx.make_ref("agents", id, 1)),
                         state: Some(state as i32),
                         ..Default::default()
@@ -5205,27 +5240,27 @@ mod tests {
             .unwrap()
             .unwrap();
 
-        let hosted_key = akort_daemon::harness::pool::SessionKey {
+        let hosted_key = akort_daemon_kernel::session::SessionKey {
             agent_id: "agent-hosted".into(),
             harness_key: "claude".into(),
             provider_key: "anthropic".into(),
             account_key: "acct".into(),
         };
-        let direct_key = akort_daemon::harness::pool::SessionKey {
+        let direct_key = akort_daemon_kernel::session::SessionKey {
             agent_id: "agent-direct".into(),
             harness_key: "claude".into(),
             provider_key: "anthropic".into(),
             account_key: "acct".into(),
         };
 
-        let hosted_only = akort_daemon::daemon::UpdateResumeCandidates {
+        let hosted_only = akort_daemon_runtime::daemon::UpdateResumeCandidates {
             per_session: Vec::new(),
             hosted: vec![hosted_key.clone()],
         };
         let started = tokio::time::Instant::now();
         runtime
             .hibernate_for_update(
-                akort_daemon::v1::UpdateDrainMode::WaitActiveTurns,
+                akort_proto::v1::UpdateDrainMode::WaitActiveTurns,
                 &hosted_only,
                 started + Duration::from_secs(10),
             )
@@ -5235,14 +5270,14 @@ mod tests {
             "shim-hosted running turn must not block update restart"
         );
 
-        let mixed = akort_daemon::daemon::UpdateResumeCandidates {
+        let mixed = akort_daemon_runtime::daemon::UpdateResumeCandidates {
             per_session: vec![direct_key],
             hosted: vec![hosted_key],
         };
         let wait_started = tokio::time::Instant::now();
         runtime
             .hibernate_for_update(
-                akort_daemon::v1::UpdateDrainMode::WaitActiveTurns,
+                akort_proto::v1::UpdateDrainMode::WaitActiveTurns,
                 &mixed,
                 wait_started + Duration::from_millis(80),
             )
@@ -5259,7 +5294,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn operator_stop_sweep_gates_on_update_state_and_sweeps_within_budget() {
-        use akort_daemon::updater::activate::ActivationRuntimeHooks;
+        use akort_daemon_updater::updater::activate::ActivationRuntimeHooks;
         use akort_shim::proto::{read_client_frame, write_shim_frame};
         use std::sync::atomic::{AtomicUsize, Ordering};
         use tokio::io::AsyncWriteExt;

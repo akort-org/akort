@@ -11,4 +11,3 @@ pub use akort_providers::shared_host;
 pub use claude::{ClaudeCli, ClaudeConfig};
 pub use codex::{CodexAppServer, CodexConfig};
 pub use local_v1::{LocalOpenAiV1, LocalV1Config};
-pub use opencode::{OpenCodeConfig, OpenCodeServe};

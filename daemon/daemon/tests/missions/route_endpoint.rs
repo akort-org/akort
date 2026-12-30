@@ -4,17 +4,18 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use akort_daemon::fixture::ids;
-use akort_daemon::harness::adapters::local_v1::{LocalOpenAiV1, LocalV1Config};
-use akort_daemon::harness::pool::{
-    LaunchSpec, PoolError, Prepared, RuntimeAdapter, SessionBinding, SessionKey,
-};
-use akort_daemon::harness::settle::TurnLedger;
-use akort_daemon::routing::accounts::{SecretScheme, account_secret_ref};
-use akort_daemon::routing::endpoints::{RouteEndpoints, reconcile_route_endpoints};
-use akort_daemon::routing::governance::{self, ApprovalScope, ApprovalTuple};
-use akort_daemon::state::{AccountEndpoint, SecretRef};
-use akort_daemon::{AkortDaemon, v1};
+use akort_daemon_harness::adapters::local_v1::{LocalOpenAiV1, LocalV1Config};
+use akort_daemon_harness::routing::endpoint_source::RouteEndpoints;
+use akort_daemon_harness::routing::endpoints::reconcile_route_endpoints;
+use akort_daemon_harness::settle::TurnLedger;
+use akort_daemon_kernel::session::{PoolError, Prepared, SessionBinding, SessionKey};
+use akort_daemon_kernel::state::{AccountEndpoint, SecretRef};
+use akort_daemon_routing::routing::accounts::{SecretScheme, account_secret_ref};
+use akort_daemon_routing::routing::governance::{self, ApprovalScope, ApprovalTuple};
+use akort_daemon_runtime::daemon::AkortDaemon;
+use akort_daemon_runtime::fixture::ids;
+use akort_proto::v1;
+use akort_providers::pool::{LaunchSpec, RuntimeAdapter};
 use axum::{Router, routing::post};
 use parking_lot::Mutex;
 
@@ -190,7 +191,7 @@ impl Host {
                 now_ms,
             )
             .map(drop)
-            .map_err(|_| akort_daemon::error::issue(v1::IssueCode::Unsupported))
+            .map_err(|_| akort_daemon_kernel::error::issue(v1::IssueCode::Unsupported))
         });
         stored.await.expect("host").expect("implementer route");
     }
@@ -230,7 +231,7 @@ impl Host {
     /// The owner's standing approval of what the card asked.
     async fn grant(&self, binding: v1::ModelApprovalBinding, scope: ApprovalScope) {
         let granted = self.daemon.host(move |tx| {
-            let refused = |_| akort_daemon::error::issue(v1::IssueCode::Unsupported);
+            let refused = |_| akort_daemon_kernel::error::issue(v1::IssueCode::Unsupported);
             let tuple = ApprovalTuple::from_binding(&binding).map_err(refused)?;
             let approval_id: String = tx
                 .sql
@@ -239,7 +240,7 @@ impl Host {
                     [&binding.route_spec],
                     |row| row.get(0),
                 )
-                .map_err(|_| akort_daemon::error::issue(v1::IssueCode::NotFound))?;
+                .map_err(|_| akort_daemon_kernel::error::issue(v1::IssueCode::NotFound))?;
             governance::decide_approval_with_scope(
                 tx.sql,
                 "implementer",
@@ -481,7 +482,7 @@ async fn a_stored_address_that_can_never_route_is_neither_dispatched_to_nor_upda
                 [ACCOUNT],
             )
             .map(drop)
-            .map_err(|_| akort_daemon::error::issue(v1::IssueCode::Unsupported))
+            .map_err(|_| akort_daemon_kernel::error::issue(v1::IssueCode::Unsupported))
     });
     stored.await.expect("host").expect("an unroutable row");
     host.start_with(&Flags::new()).await;
@@ -526,7 +527,7 @@ async fn a_flag_is_never_served_for_an_unknown_or_a_disabled_account() {
     let flagged = flag[ACCOUNT].url.clone();
     host.start_with(&flag).await;
     assert!(host.refusal().await.contains("no route endpoint"));
-    let known = |state: &akort_daemon::state::DaemonState| {
+    let known = |state: &akort_daemon_kernel::state::DaemonState| {
         state.internal.accounts.contains_key(ACCOUNT) || state.get::<v1::Account>(ACCOUNT).is_some()
     };
     assert!(!host.daemon.read(known), "a flag creates no account");

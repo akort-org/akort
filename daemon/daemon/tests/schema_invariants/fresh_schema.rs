@@ -1,5 +1,5 @@
-use akort_daemon::storage::DATABASE_FILE;
-use akort_daemon::{AkortDaemon, DaemonConfig};
+use akort_daemon_kernel::storage::DATABASE_FILE;
+use akort_daemon_runtime::daemon::{AkortDaemon, DaemonConfig};
 use rusqlite::Connection;
 
 use super::support::{ENV, Rows, all_rows, db, fresh_db, has_object};

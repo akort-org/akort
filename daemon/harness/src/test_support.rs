@@ -1,19 +1,15 @@
-//! The installed providers: what akortd builds before the daemon opens, and their production defaults for tests.
+//! The installed providers on their default settings, for tests.
 
 use std::sync::Arc;
 
-use super::pool::RuntimeTable;
-use crate::process::ProcessHost;
+use akort_daemon_containment::process::ProcessHost;
+use akort_daemon_routing::routing::provider_port::AccountProviders;
+use akort_provider_antigravity::provider::AntigravityProvider;
+use akort_providers::provider::{ProviderSettings, RuntimeWiring};
+use akort_providers::registry::{ProviderRegistry, RuntimeTable};
 
-pub use akort_daemon_harness::adapters::acp::KeyringIsolation;
-pub use akort_daemon_harness::adapters::acp::provider::AntigravityProvider;
-pub use akort_daemon_harness::provider_wiring::{
-    AccountPort, PRODUCTION, ProviderWiringError, production, production_with_antigravity,
-};
-pub use akort_daemon_kernel::login_files::LoginStyle;
-pub use akort_daemon_routing::routing::provider_port::AccountProviders;
-pub use akort_providers::provider::{EndpointSource, Provider, ProviderSettings, RuntimeWiring};
-pub use akort_providers::registry::{ProviderBuildError, ProviderRegistry};
+use crate::adapters::acp::KeyringIsolation;
+use crate::provider_wiring::{AccountPort, production_with_antigravity};
 
 /// Antigravity's hooks must not depend on whether the test machine has bubblewrap, so nothing is detected here.
 fn default_registry() -> Arc<ProviderRegistry> {

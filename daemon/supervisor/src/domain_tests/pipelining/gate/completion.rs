@@ -126,8 +126,9 @@ fn corrupt_order_is_refused(tx: &mut Tx, obliged: bool, order: Option<&[&str]>) 
         ..Default::default()
     };
     let evidence = tx.make_ref("attestations", "attempt", 0);
-    let stage_check =
-        |tx: &Tx| crate::mission::test_support::bind_evidence(tx, &check, &stage, &evidence);
+    let stage_check = |tx: &Tx| {
+        akort_daemon_mission::mission::test_support::bind_evidence(tx, &check, &stage, &evidence)
+    };
     stage_check(tx).expect("248 binds the evidence");
     assert_eq!(reasons(tx, LANE), [""; 0], "{case}");
 

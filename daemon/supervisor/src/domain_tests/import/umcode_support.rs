@@ -4,18 +4,18 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use akort_daemon_mission::harness::session_store::{MigratedThreadMeta, read_migrated_thread_meta};
+use akort_daemon_mission::scheduled_tasks::test_support::create_mission_in_tx;
 use akort_proto::v1::{self, AgentState};
 
 use super::umcode_source::Source;
 use super::{cmd_meta, owner, ref_of};
 use crate::daemon::test_support::{TempDir, clock};
 use crate::daemon::{AkortDaemon, Command, DaemonConfig};
-use crate::harness::session_store::{MigratedThreadMeta, read_migrated_thread_meta};
 use crate::import::{MANIFESTS, list_items_with_cut};
 use crate::maintenance::{boot_pass, run_maintenance};
 use crate::plan_engine::commit_dag::{CommitDagInput, CommitDagOutcome, test_support};
 use crate::plan_engine::verify::VerifyConfig;
-use crate::scheduled_tasks::test_support::create_mission_in_tx;
 use crate::storage::Tx;
 
 const STEP_LIMIT: Duration = Duration::from_secs(30);
@@ -63,7 +63,9 @@ fn open(state: &TempDir) -> Arc<AkortDaemon> {
 }
 
 fn put_route(tx: &mut Tx) {
-    use crate::harness::{DiscoveredModel, install_models, new_harness, project_capabilities};
+    use akort_daemon_mission::harness::{
+        DiscoveredModel, install_models, new_harness, project_capabilities,
+    };
     let connected = v1::HarnessConnection::Connected;
     let mut harness = new_harness(tx, "claude", "Claude", "claude", connected);
     harness.handshake_verified = true;
@@ -267,7 +269,7 @@ impl Rig {
                 batch_id: format!("batch-{}", uuid::Uuid::now_v7()),
                 purpose: Some(v1::StagePurpose::MessageBody as i32),
                 ordinal: 0,
-                digest: crate::staging::digest(text.as_bytes()),
+                digest: akort_daemon_kernel::staging::digest(text.as_bytes()),
                 chunk: text.as_bytes().to_vec(),
                 final_chunk: true,
             })

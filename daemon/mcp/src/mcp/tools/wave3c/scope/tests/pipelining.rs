@@ -1,7 +1,8 @@
 //! `lane_inspect` carries `pipelining` only for lanes with pipelining state.
 
+use akort_daemon_plan_engine::plan_engine::pipelining::{CodeReady, store};
+
 use super::*;
-use crate::plan_engine::pipelining::{CodeReady, store};
 
 #[tokio::test]
 async fn lane_inspect_adds_pipelining_only_for_a_marked_lane() {

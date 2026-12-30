@@ -142,7 +142,7 @@ fn a_mission_may_target_the_configured_folder_only_while_it_is_there() {
     std::fs::create_dir(&folders[1]).unwrap();
     let resolver = WorkspaceResolver::new([("ws".to_owned(), folders[1].clone())]).unwrap();
     let [bound, configured, tracked] = folders.each_ref().map(|folder| {
-        let folder = crate::import::strip_windows_verbatim(folder);
+        let folder = akort_daemon_kernel::fsutil::strip_windows_verbatim(folder);
         folder.to_str().unwrap().to_owned()
     });
     let sql = rusqlite::Connection::open_in_memory().unwrap();

@@ -1,21 +1,22 @@
 use std::sync::Arc;
 
 use crate::common;
-use akort_daemon::AkortDaemon;
-use akort_daemon::fixture::ids;
-use akort_daemon::harness::hibernation::Hibernator;
-use akort_daemon::harness::memory::FakeSampler;
-use akort_daemon::harness::pool::{
-    FakeAdapter, FakeCall, LaunchSpec, RuntimeClass, RuntimeTable, SessionKey, TurnAttempt,
-    TurnObserver, TurnOutcome,
+use akort_daemon_containment::process::{Liveness, ProcessHost};
+use akort_daemon_harness::hibernation::Hibernator;
+use akort_daemon_harness::memory::FakeSampler;
+use akort_daemon_harness::runner::PoolRunner;
+use akort_daemon_harness::settle::{SettlementBridge, TurnLedger};
+use akort_daemon_kernel::session::{RuntimeClass, SessionKey};
+use akort_daemon_kernel::state::DaemonState;
+use akort_daemon_mission::harness::session_store as store;
+use akort_daemon_runtime::daemon::AkortDaemon;
+use akort_daemon_runtime::fixture::ids;
+use akort_daemon_workspace::harness::workspace::{LaunchSpecSource, WorkspaceError};
+use akort_proto::v1;
+use akort_providers::pool::{
+    FakeAdapter, FakeCall, LaunchSpec, TurnAttempt, TurnObserver, TurnOutcome,
 };
-use akort_daemon::harness::runner::PoolRunner;
-use akort_daemon::harness::session_store as store;
-use akort_daemon::harness::settle::{SettlementBridge, TurnLedger};
-use akort_daemon::harness::workspace::{LaunchSpecSource, WorkspaceError};
-use akort_daemon::process::{Liveness, ProcessHost};
-use akort_daemon::state::DaemonState;
-use akort_daemon::v1;
+use akort_providers::registry::RuntimeTable;
 use common::{TestDir, assert_accepted, clock, entity, local, meta, owner, rid};
 
 struct AliveHost;
@@ -111,7 +112,7 @@ async fn send(
                 batch_id: rid(),
                 purpose: Some(v1::StagePurpose::MessageBody as i32),
                 ordinal: 0,
-                digest: akort_daemon::staging::digest(text.as_bytes()),
+                digest: akort_daemon_kernel::staging::digest(text.as_bytes()),
                 chunk: text.as_bytes().to_vec(),
                 final_chunk: true,
             },
@@ -551,7 +552,7 @@ async fn stage(d: &AkortDaemon, target: &v1::Target, text: &str) -> Option<v1::R
         batch_id: rid(),
         purpose: Some(v1::StagePurpose::MessageBody as i32),
         ordinal: 0,
-        digest: akort_daemon::staging::digest(text.as_bytes()),
+        digest: akort_daemon_kernel::staging::digest(text.as_bytes()),
         chunk: text.as_bytes().to_vec(),
         final_chunk: true,
     };

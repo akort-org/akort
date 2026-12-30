@@ -1,17 +1,17 @@
 use crate::common;
-use akort_daemon::authz::{CanonicalRole, Viewer};
-use akort_daemon::fixture::ids;
-use akort_daemon::mcp::{SPILL_THRESHOLD_BYTES, dispatch_builtin_tool};
-use akort_daemon::plan_engine::shape::{
+use akort_daemon_authz::authz::{CanonicalRole, Viewer};
+use akort_daemon_kernel::identity::Actor;
+use akort_daemon_kernel::state::{DaemonState, NodeMeta};
+use akort_daemon_mcp::mcp::{SPILL_THRESHOLD_BYTES, dispatch_builtin_tool};
+use akort_daemon_plan_engine::plan_engine::shape::{
     HUB_FILE_NAMES, MAX_VALIDATE_CONTRACT_BYTES, MAX_VALIDATE_INCIDENT_EDGE_VISITS,
     MAX_VALIDATE_NODE_ID_BYTES, MAX_VALIDATE_NODES, MAX_VALIDATE_OWNERSHIP_BYTES,
     MAX_VALIDATE_OWNERSHIP_ENTRIES, MAX_VALIDATE_PATH_BYTES, MAX_VALIDATE_RESPONSE_BYTES,
     ValidateStats, validate_plan, validate_plan_visible_instrumented,
 };
-use akort_daemon::state::{DaemonState, NodeMeta};
-use akort_daemon::v1;
-use akort_daemon::v1::{IssueCode, PlanNodeKind};
-use akort_daemon::{Actor, AkortDaemon};
+use akort_daemon_runtime::daemon::AkortDaemon;
+use akort_daemon_runtime::fixture::ids;
+use akort_proto::v1::{self, IssueCode, PlanNodeKind};
 use common::*;
 use serde_json::{Value, json};
 
@@ -143,7 +143,7 @@ fn synth_lock(state: &mut DaemonState, lane: &str, path: &str) {
 async fn mcp_validate(
     daemon: &AkortDaemon,
     mission: &str,
-) -> Result<Value, akort_daemon::mcp::McpError> {
+) -> Result<Value, akort_daemon_authz::mcp_error::McpError> {
     let result = dispatch_builtin_tool(
         daemon,
         &Actor::owner(),
@@ -663,13 +663,22 @@ async fn validate_is_advisory_and_never_blocks_lane_gates_or_mutates_state() {
         before_nodes
     );
     let (blockers, gate) = daemon.read(|state| {
-        let blockers =
-            akort_daemon::plan_engine::lane_blockers(state, &sql, ids::ENV_LOCAL, "noisy", None)
-                .expect("lane blockers");
-        let gate =
-            akort_daemon::plan_engine::lane_gate(state, &sql, ids::ENV_LOCAL, &node("noisy"))
-                .expect("lane gate")
-                .expect("live gate");
+        let blockers = akort_daemon_plan_engine::plan_engine::lane_blockers(
+            state,
+            &sql,
+            ids::ENV_LOCAL,
+            "noisy",
+            None,
+        )
+        .expect("lane blockers");
+        let gate = akort_daemon_plan_engine::plan_engine::lane_gate(
+            state,
+            &sql,
+            ids::ENV_LOCAL,
+            &node("noisy"),
+        )
+        .expect("lane gate")
+        .expect("live gate");
         (blockers, gate)
     });
     assert!(blockers.is_empty(), "{blockers:?}");
@@ -993,7 +1002,7 @@ fn ownership_metadata_and_cross_mission_cutoff_bounds_follow_synthetic_state() {
     let mut stale_meta = DaemonState::default();
     stale_meta.internal.nodes.insert(
         "archived-only".into(),
-        akort_daemon::state::NodeMeta {
+        akort_daemon_kernel::state::NodeMeta {
             mission_id: "m".into(),
             ..Default::default()
         },
@@ -1199,7 +1208,8 @@ async fn agent_actor_for(
             if let Some(pin) = tx.get::<v1::Pin>(&pin_agent) {
                 return Ok(pin.generation);
             }
-            let generation = akort_daemon::mcp::auth::next_pin_generation(tx, &pin_agent, 1)?;
+            let generation =
+                akort_daemon_authz::agent_tokens::next_pin_generation(tx, &pin_agent, 1)?;
             tx.put(v1::Pin {
                 r#ref: Some(tx.make_ref("pins", &pin_agent, generation)),
                 agent_id: pin_agent.clone(),
@@ -1219,7 +1229,7 @@ async fn agent_actor_for(
             .map_or(1, |meta| meta.owner_epoch)
     });
     let bearer = format!("akort-agent:{token}:a1b2c3d4e5f60718293a4b5c6d7e8f90");
-    let digest = akort_daemon::authz::token_digest_hex(&bearer);
+    let digest = akort_daemon_kernel::identity::token_digest_hex(&bearer);
     let token_id = token.to_owned();
     let agent_id = agent.to_owned();
     let role_key = role.to_owned();
@@ -1252,7 +1262,7 @@ async fn agent_actor_for(
 async fn narrow_role(daemon: &AkortDaemon, role_key: &str, allowed: &[&str]) {
     let key = format!(
         "{}{role_key}",
-        akort_daemon::harness::ROLE_CONFIG_META_PREFIX
+        akort_daemon_authz::role_config::ROLE_CONFIG_META_PREFIX
     );
     let value = json!({ "allowed_builtin_tools": allowed }).to_string();
     daemon
@@ -1263,7 +1273,7 @@ async fn narrow_role(daemon: &AkortDaemon, role_key: &str, allowed: &[&str]) {
                      ON CONFLICT (key) DO UPDATE SET value = excluded.value",
                     rusqlite::params![key, value],
                 )
-                .map_err(|_| akort_daemon::error::issue(IssueCode::Unsupported))?;
+                .map_err(|_| akort_daemon_kernel::error::issue(IssueCode::Unsupported))?;
             Ok(())
         })
         .await

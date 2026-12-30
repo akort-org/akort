@@ -1,21 +1,23 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use akort_daemon::authz::CanonicalRole;
-use akort_daemon::clock::ManualClock;
-use akort_daemon::docs::DocHints;
-use akort_daemon::fixture::{at, ids};
-use akort_daemon::mcp::preamble::{DocHint, DocKind, MAX_DOC_HINT_TOKENS};
-use akort_daemon::mcp::{
-    DeltaPreambleBuilder, HARD_SECTION_LIMIT_BYTES, MAX_DELTA_PREAMBLE_TOKENS, MAX_SECTION_BYTES,
-    PreambleResult, RoleInstructionContext, build_role_instructions, estimate_tokens,
-    initialize_cursors_at_head,
+use akort_daemon_authz::authz::CanonicalRole;
+use akort_daemon_harness::doc_hints::DocHints;
+use akort_daemon_kernel::clock::ManualClock;
+use akort_daemon_kernel::tokens::{MAX_DELTA_PREAMBLE_TOKENS, MAX_SECTION_BYTES, estimate_tokens};
+use akort_daemon_mcp::mcp::preamble::MAX_DOC_HINT_TOKENS;
+use akort_daemon_mcp::mcp::{
+    DeltaPreambleBuilder, HARD_SECTION_LIMIT_BYTES, PreambleResult, RoleInstructionContext,
+    build_role_instructions, initialize_cursors_at_head,
 };
-use akort_daemon::{AkortDaemon, DaemonConfig, v1};
+use akort_daemon_runtime::daemon::{AkortDaemon, DaemonConfig};
+use akort_daemon_runtime::fixture::{at, ids};
+use akort_daemon_workspace::docs::hints::{DocHint, DocKind};
 use akort_evals::{
     EXPECTED_COUNTS, is_coordinator, listed_tool_names, listed_tools, role_tools_case,
     schema_token_cap, schema_tokens,
 };
+use akort_proto::v1;
 
 const NARROW_SCHEMA_CAP: usize = 1_500;
 const COORDINATOR_SCHEMA_CAP: usize = 2_800;
@@ -262,7 +264,7 @@ async fn turn_one_launch_prompt_points_at_seeded_docs_without_their_bodies() {
             .with_atlas_seed(),
     )
     .expect("open seeded daemon");
-    let owner = akort_daemon::Actor::owner();
+    let owner = akort_daemon_kernel::identity::Actor::owner();
     daemon
         .submit(
             &owner,

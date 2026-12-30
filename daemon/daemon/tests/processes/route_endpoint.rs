@@ -7,12 +7,13 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use akort_daemon::routing::accounts::{
+use akort_daemon_kernel::state::{AccountEndpoint, SecretRef};
+use akort_daemon_routing::routing::accounts::{
     MOVE_AGENT_ID, MOVE_REASON, SecretScheme, SourceBinding, account_secret_ref, register_source,
     sync_routable_account_in_tx,
 };
-use akort_daemon::state::{AccountEndpoint, SecretRef};
-use akort_daemon::{AkortDaemon, v1};
+use akort_daemon_runtime::daemon::AkortDaemon;
+use akort_proto::v1;
 
 use crate::common;
 
@@ -68,9 +69,9 @@ impl Host {
 
     /// The daemon as a library, on the same state; no akortd may run beside it.
     fn open(&self) -> Arc<AkortDaemon> {
-        let config = akort_daemon::DaemonConfig::new(&self.state)
+        let config = akort_daemon_runtime::daemon::DaemonConfig::new(&self.state)
             .with_user_home(Some(self.home.clone()))
-            .with_account_providers(akort_daemon::harness::providers::account_port());
+            .with_account_providers(akort_daemon_harness::test_support::account_port());
         AkortDaemon::open(config).expect("open daemon")
     }
 
@@ -353,7 +354,7 @@ fn an_add_refused_for_a_flag_never_logs_a_pasted_url_as_its_id() {
         url: FLAG_URL.into(),
         secret: Some(SecretRef::Env(FLAG_SECRET.into())),
     };
-    let mut state = akort_daemon::state::DaemonState::default();
+    let mut state = akort_daemon_kernel::state::DaemonState::default();
     state.internal.route_endpoints.insert(pasted.into(), flag);
     let now = chrono::Utc::now();
     let refused = akort_daemon_kernel::storage::run_detached(&mut state, "env", now, |tx| {

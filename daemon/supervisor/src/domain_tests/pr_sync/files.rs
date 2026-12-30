@@ -1,5 +1,6 @@
+use akort_daemon_plan_engine::pr_sync::test_support::sha256_prefixed;
+
 use super::*;
-use crate::pr_sync::test_support::sha256_prefixed;
 
 fn changed(path: &str, bodies: &[&str]) -> ForgeChangedFile {
     ForgeChangedFile {

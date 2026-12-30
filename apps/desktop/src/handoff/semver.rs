@@ -1,4 +1,4 @@
-//! SemVer 2.0.0 parsing and precedence, matching `akort_daemon::updater::manifest::SemVer`.
+//! SemVer 2.0.0 parsing and precedence, matching `akort_daemon_updater::updater::manifest::SemVer`.
 
 use std::cmp::Ordering;
 

@@ -1,8 +1,9 @@
 use crate::common;
-use akort_daemon::fixture::ids;
-use akort_daemon::mcp::auth::next_pin_generation;
-use akort_daemon::mcp::{McpTokenAuthority, MintTokenSpec};
-use akort_daemon::{AkortDaemon, v1};
+use akort_daemon_authz::agent_tokens::next_pin_generation;
+use akort_daemon_mcp::mcp::{McpTokenAuthority, MintTokenSpec};
+use akort_daemon_runtime::daemon::AkortDaemon;
+use akort_daemon_runtime::fixture::ids;
+use akort_proto::v1;
 use common::{TestDir, assert_accepted, assert_rejected, entity, meta, open_seeded, owner};
 
 const AGENT: &str = "agent-w001";

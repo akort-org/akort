@@ -7,6 +7,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
+use akort_daemon_authz::authz::{self, ActorKind, CanonicalRole};
+use akort_daemon_mission::harness::session_store::{self, Admission};
+use akort_daemon_mission::harness::workspace::{
+    WorkspaceError, WorkspaceOrigin, WorkspaceResolver, resolve_mission_or_project_workspace,
+};
 use akort_proto::v1;
 use bytes::Bytes;
 use http::header::{ACCEPT, CONNECTION, CONTENT_TYPE, HOST, HeaderName, HeaderValue};
@@ -21,15 +26,10 @@ use tokio::net::TcpStream;
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::{Mutex, Notify};
 
-use crate::authz::{self, ActorKind, CanonicalRole};
 use crate::containment::{
     ContainmentPolicy, SpawnIo, WorkerSandboxSpec, ensure_agent_socket_dir, launch_contained,
 };
 use crate::daemon::{Actor, AkortDaemon};
-use crate::harness::session_store::{self, Admission};
-use crate::harness::workspace::{
-    WorkspaceError, WorkspaceOrigin, WorkspaceResolver, resolve_mission_or_project_workspace,
-};
 use crate::mcp::McpError;
 use crate::mcp::tools::{
     MCP_TOOL_PREFIX, PreparedSpill, ToolCallResult, ToolDefinition, estimate_schema_tokens,
@@ -111,7 +111,7 @@ impl AgentExternalScope {
 fn committed_role_grants(
     conn: &rusqlite::Connection,
 ) -> Result<HashMap<CanonicalRole, BTreeSet<String>>, McpError> {
-    use crate::harness::{ROLE_CONFIG_META_PREFIX, RoleConfigOverride};
+    use akort_daemon_mission::harness::{ROLE_CONFIG_META_PREFIX, RoleConfigOverride};
     let mut stmt = conn.prepare("SELECT key, value FROM meta WHERE key LIKE ?1 || '%'")?;
     let rows = stmt
         .query_map(params![ROLE_CONFIG_META_PREFIX], |row| {
@@ -189,7 +189,7 @@ fn custom_role_grants_server(
     role_key: &str,
     server_key: &str,
 ) -> bool {
-    use crate::harness::{ROLE_CONFIG_META_PREFIX, RoleConfigOverride};
+    use akort_daemon_mission::harness::{ROLE_CONFIG_META_PREFIX, RoleConfigOverride};
     let key = format!("{ROLE_CONFIG_META_PREFIX}{role_key}");
     match crate::storage::read_meta(conn, &key) {
         Ok(Some(raw)) => match serde_json::from_str::<RoleConfigOverride>(&raw) {
@@ -242,7 +242,7 @@ fn tool_approval_required(
     spec: &ExternalMcpServerSpec,
 ) -> bool {
     spec.require_tool_approval
-        || crate::mission::control::effective_runtime_mode(state, agent_id)
+        || akort_daemon_mission::mission::control::effective_runtime_mode(state, agent_id)
             == Some(v1::RuntimeMode::ApprovalRequired)
 }
 
@@ -303,13 +303,14 @@ async fn role_tool_budget(daemon: Option<&AkortDaemon>, actor: &Actor) -> Option
     let (ActorKind::Agent { role_key, .. }, Some(daemon)) = (&actor.kind, daemon) else {
         return None;
     };
-    let configured = match crate::harness::read_role_config(daemon, role_key).await {
-        Ok(config) => config.and_then(|c| c.max_external_tools),
-        Err(err) => {
-            tracing::error!(role_key, %err, "role config unreadable; external tools denied");
-            Some(0)
-        }
-    };
+    let configured =
+        match akort_daemon_runtime::bound::harness::read_role_config(daemon, role_key).await {
+            Ok(config) => config.and_then(|c| c.max_external_tools),
+            Err(err) => {
+                tracing::error!(role_key, %err, "role config unreadable; external tools denied");
+                Some(0)
+            }
+        };
     Some(configured.unwrap_or(DEFAULT_EXTERNAL_TOOL_CAP))
 }
 
@@ -2977,7 +2978,7 @@ mod tests {
         daemon
             .host(|tx| {
                 let sql = tx.sql;
-                let prefix = crate::harness::ROLE_CONFIG_META_PREFIX;
+                let prefix = akort_daemon_mission::harness::ROLE_CONFIG_META_PREFIX;
                 for key in ["based", "plain", "rooted"] {
                     sql.execute(
                         "INSERT INTO meta (key, value) VALUES (?1, '{}')",
@@ -3177,10 +3178,10 @@ mod tests {
         );
         assert!(spec.with_allowed_roles(["lead"]).allows_actor(&agent, lead));
 
-        let absent: crate::harness::RoleConfigOverride =
+        let absent: akort_daemon_mission::harness::RoleConfigOverride =
             serde_json::from_str("{}").expect("absent field");
         assert_eq!(absent.allowed_external_mcp_servers, None);
-        let denied: crate::harness::RoleConfigOverride =
+        let denied: akort_daemon_mission::harness::RoleConfigOverride =
             serde_json::from_str(r#"{"allowed_external_mcp_servers":[]}"#).expect("empty list");
         assert_eq!(denied.allowed_external_mcp_servers, Some(Vec::new()));
     }
@@ -3393,7 +3394,8 @@ mod tests {
 
     #[tokio::test]
     async fn stdio_worker_runs_in_its_resolved_workspace_dir() {
-        let dir = crate::harness::session_store::test_support::TempDir::new("mcp-ws-cwd");
+        let dir =
+            akort_daemon_mission::harness::session_store::test_support::TempDir::new("mcp-ws-cwd");
         let ws = dir.0.join("ws");
         std::fs::create_dir(&ws).unwrap();
         let cwd_file = dir.0.join("cwd");
@@ -3432,7 +3434,8 @@ mod tests {
 
     #[tokio::test]
     async fn stdio_worker_never_uses_workspace_scope_as_cwd_and_containment_refuses() {
-        let dir = crate::harness::session_store::test_support::TempDir::new("mcp-no-cwd");
+        let dir =
+            akort_daemon_mission::harness::session_store::test_support::TempDir::new("mcp-no-cwd");
         let cwd_file = dir.0.join("cwd");
         let workspace = dir.0.display().to_string();
         let script = r#"pwd > "$1"; read l; printf '{"jsonrpc":"2.0","id":1,"result":{}}\n'; read l; read l; printf '{"jsonrpc":"2.0","id":2,"result":{"tools":[]}}\n'; exec cat >/dev/null"#;
@@ -3588,7 +3591,9 @@ mod tests {
 
     #[tokio::test]
     async fn stalled_stdio_worker_rpc_times_out_within_bound_and_is_killed() {
-        let dir = crate::harness::session_store::test_support::TempDir::new("mcp-stall-timeout");
+        let dir = akort_daemon_mission::harness::session_store::test_support::TempDir::new(
+            "mcp-stall-timeout",
+        );
         let pid_file = dir.0.join("worker.pid");
         let pool = ExternalMcpPool::with_config(
             ExternalPoolConfig::new().with_rpc_timeout(Duration::from_millis(300)),
@@ -3614,7 +3619,9 @@ mod tests {
 
     #[tokio::test]
     async fn shutdown_cancels_in_flight_call_and_reaps_stalled_worker_by_deadline() {
-        let dir = crate::harness::session_store::test_support::TempDir::new("mcp-stall-shutdown");
+        let dir = akort_daemon_mission::harness::session_store::test_support::TempDir::new(
+            "mcp-stall-shutdown",
+        );
         let pid_file = dir.0.join("worker.pid");
         let received_fifo = dir.0.join("received.fifo");
         let mkfifo = std::process::Command::new("mkfifo")
@@ -3794,11 +3801,11 @@ mod tests {
     const WAIT: Duration = Duration::from_secs(10);
 
     struct ClaimRig {
-        _dir: crate::harness::session_store::test_support::TempDir,
+        _dir: akort_daemon_mission::harness::session_store::test_support::TempDir,
         daemon: Arc<AkortDaemon>,
         actor: Actor,
         token_id: String,
-        session: crate::harness::pool::SessionKey,
+        session: akort_daemon_kernel::session::SessionKey,
         pool: Arc<ExternalMcpPool>,
         fake: Arc<ToolHttp>,
     }
@@ -3944,7 +3951,7 @@ mod tests {
         }
 
         async fn commit_lead_override(&self, servers: &[&str], max_external_tools: Option<usize>) {
-            let grant = crate::harness::RoleConfigOverride {
+            let grant = akort_daemon_mission::harness::RoleConfigOverride {
                 allowed_external_mcp_servers: Some(
                     servers.iter().map(|s| (*s).to_owned()).collect(),
                 ),
@@ -3954,7 +3961,10 @@ mod tests {
             let raw = serde_json::to_string(&grant).expect("json");
             self.daemon
                 .host(move |tx| {
-                    let key = format!("{}lead", crate::harness::ROLE_CONFIG_META_PREFIX);
+                    let key = format!(
+                        "{}lead",
+                        akort_daemon_mission::harness::ROLE_CONFIG_META_PREFIX
+                    );
                     crate::storage::set_meta(tx.sql, &key, &raw)
                         .map_err(|_| crate::error::issue(v1::IssueCode::Unsupported))
                 })
@@ -3972,7 +3982,7 @@ mod tests {
                 .expect("register alpha");
         }
 
-        async fn seed(&self, state: crate::harness::session_store::HandleState) {
+        async fn seed(&self, state: akort_daemon_mission::harness::session_store::HandleState) {
             use crate::daemon::test_support::{handle, seed};
             seed(&self.daemon, handle(&self.session, state)).await;
         }
@@ -3981,7 +3991,7 @@ mod tests {
         async fn call_parked_mid_rpc(
             &self,
         ) -> tokio::task::JoinHandle<Result<ToolCallResult, McpError>> {
-            self.seed(crate::harness::session_store::HandleState::Warm)
+            self.seed(akort_daemon_mission::harness::session_store::HandleState::Warm)
                 .await;
             self.fake.gated.store(true, Ordering::Release);
             let (pool, daemon, actor) =
@@ -4121,7 +4131,7 @@ mod tests {
 
     #[tokio::test]
     async fn external_tool_claim_is_admission_gated_inside_the_claim_transaction() {
-        use crate::harness::session_store::HandleState;
+        use akort_daemon_mission::harness::session_store::HandleState;
 
         let rig = ClaimRig::open("mcp-claim-admission").await;
         rig.seed(HandleState::Hibernating).await;
@@ -4226,7 +4236,7 @@ mod tests {
     #[tokio::test]
     async fn role_grant_revoked_at_the_same_generation_refuses_claim_and_settle() {
         let rig = ClaimRig::open("mcp-claim-grant").await;
-        rig.seed(crate::harness::session_store::HandleState::Warm)
+        rig.seed(akort_daemon_mission::harness::session_store::HandleState::Warm)
             .await;
         rig.commit_lead_grant(&["other"]).await;
         let denied = rig
@@ -4298,7 +4308,7 @@ mod tests {
             daemon.read(|s| (s.tables.artifacts.len(), s.tables.chunks.len()))
         };
         rig.fake.large.store(true, Ordering::Release);
-        rig.seed(crate::harness::session_store::HandleState::Warm)
+        rig.seed(akort_daemon_mission::harness::session_store::HandleState::Warm)
             .await;
         let spilled = rig
             .pool
@@ -4398,7 +4408,7 @@ mod tests {
     #[tokio::test]
     async fn a_permission_change_after_discovery_blocks_the_claim() {
         let rig = ClaimRig::open("mcp-claim-approval").await;
-        rig.seed(crate::harness::session_store::HandleState::Warm)
+        rig.seed(akort_daemon_mission::harness::session_store::HandleState::Warm)
             .await;
         rig.daemon
             .host(|tx| {
@@ -4435,7 +4445,7 @@ mod tests {
     #[tokio::test]
     async fn spill_failure_settles_the_claim_failed_and_a_second_settle_is_a_no_op() {
         let rig = ClaimRig::open("mcp-claim-spill").await;
-        rig.seed(crate::harness::session_store::HandleState::Warm)
+        rig.seed(akort_daemon_mission::harness::session_store::HandleState::Warm)
             .await;
         let lease = ClaimLease::claim(
             &rig.daemon,

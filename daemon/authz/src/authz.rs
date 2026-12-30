@@ -1,14 +1,14 @@
 use std::collections::BTreeSet;
 
+use akort_daemon_kernel::identity::Actor;
 use akort_proto::v1;
 use prost::Message;
 use rusqlite::{OptionalExtension, params};
 use subtle::ConstantTimeEq;
 use tonic::Status;
 
-use crate::daemon::Actor;
 use crate::error::DaemonError;
-use crate::plan_engine::{MAX_COMPACT_SELECTION, decode_run_selection_bytes};
+use crate::selection::{MAX_COMPACT_SELECTION, decode_run_selection_bytes};
 use crate::staging::{STAGED_BATCH_KIND, digest as staged_digest, target_key};
 use crate::state::{DaemonState, ref_id};
 use crate::transcript::{Transcripts, is_imported_thread};
@@ -125,13 +125,13 @@ impl BuiltInTool {
 
 /// The `UpdateRole.allowed_builtin_tools` entries for `role_key`; `None` means no narrowing. Unreadable config fails closed.
 pub fn role_allowlist(sql: &rusqlite::Connection, role_key: &str) -> Option<Vec<String>> {
-    let key = format!("{}{role_key}", crate::harness::ROLE_CONFIG_META_PREFIX);
+    let key = format!("{}{role_key}", crate::role_config::ROLE_CONFIG_META_PREFIX);
     let raw = match crate::storage::read_meta(sql, &key) {
         Ok(Some(raw)) => raw,
         Ok(None) => return None,
         Err(_) => return Some(Vec::new()),
     };
-    match serde_json::from_str::<crate::harness::RoleConfigOverride>(&raw) {
+    match serde_json::from_str::<crate::role_config::RoleConfigOverride>(&raw) {
         Ok(config) => config.allowed_builtin_tools,
         Err(_) => Some(Vec::new()),
     }
@@ -698,13 +698,13 @@ fn check_review_binding(
         ..Default::default()
     };
     // A stale binding passes authz so decide answers REVISION_CONFLICT with the current counter.
-    match crate::plan_engine::review_gates::binding_matches(binding, &request, node) {
-        Err(crate::plan_engine::review_gates::BindingMismatch::Subject) => {
+    match crate::review_binding::binding_matches(binding, &request, node) {
+        Err(crate::review_binding::BindingMismatch::Subject) => {
             Err(Status::permission_denied(format!(
                 "review_submit for {node_id} at {reviewed_sha:?}, slot {review_slot_id:?}, round {review_round} does not match the reviewer's binding"
             )))
         }
-        Ok(()) | Err(crate::plan_engine::review_gates::BindingMismatch::Stale(_)) => Ok(()),
+        Ok(()) | Err(crate::review_binding::BindingMismatch::Stale(_)) => Ok(()),
     }
 }
 
@@ -1514,7 +1514,7 @@ pub fn authorize_command_with_replay(
             CommandAction::ReviewSubmit { .. } => Err(Status::permission_denied(
                 "review_submit requires a bound reviewer or the owner",
             )),
-            CommandAction::UpdateScope { criteria } => crate::plan_engine::scope::deny_waiver(
+            CommandAction::UpdateScope { criteria } => crate::waiver::deny_waiver(
                 sql,
                 target,
                 criteria,
@@ -2440,7 +2440,7 @@ fn authorize_agent_command(
                     "stop_subtree restricted to direct children",
                 ));
             }
-            for (member_id, _) in crate::mission::descendants(state, &scope.id) {
+            for (member_id, _) in akort_daemon_kernel::ledger::descendants(state, &scope.id) {
                 if canonical_agent_mission(state, &member_id) != Some(mission_id) {
                     return Err(Status::permission_denied(
                         "stop_subtree includes agent outside caller mission",
@@ -3290,7 +3290,7 @@ fn authorize_agent_command(
         CommandAction::UpdateScope { criteria } => match role {
             CanonicalRole::Root => Ok(()),
             CanonicalRole::SubCoordinator | CanonicalRole::Lead => {
-                crate::plan_engine::scope::deny_waiver(
+                crate::waiver::deny_waiver(
                     sql,
                     target,
                     criteria,
@@ -3321,7 +3321,7 @@ fn authorize_agent_command(
             if !(speccer || matches!(role, CanonicalRole::Root) || role.is_subtree_coordinator()) {
                 return Err(Status::permission_denied("docs is read-only for this role"));
             }
-            let requested = crate::docs::project_for_target(state, Some(target));
+            let requested = akort_daemon_kernel::ledger::project_for_target(state, Some(target));
             require_own_docs_project(state, mission_id, requested.as_deref())
         }
         CommandAction::UpsertScheduledTask {

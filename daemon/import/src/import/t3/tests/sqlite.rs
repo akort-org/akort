@@ -3,6 +3,7 @@
 use std::fs;
 use std::path::Path;
 
+use akort_daemon_kernel::test_support::TempDir;
 use akort_proto::v1::IssueCode;
 
 use super::super::fork_db::tests::assert_wal_too_large;
@@ -10,7 +11,6 @@ use super::super::sqlite::hooks::on_before_copy;
 use super::super::sqlite::{open_sqlite_readonly, sqlite_uri};
 use super::logs::logged;
 use super::{T3_BASE, t3_db};
-use crate::harness::session_store::test_support::TempDir;
 use crate::import::snapshots::{
     MAX_SNAPSHOT_DB_BYTES, T3_DB, scan, scan_and_load_snapshot, unchanged,
 };

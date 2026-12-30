@@ -3,28 +3,33 @@ use std::process::Stdio;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use akort_daemon::clock::ManualClock;
-use akort_daemon::containment::{
+use akort_daemon_authz::agent_tokens::next_pin_generation;
+use akort_daemon_containment::containment::{
     ContainmentMode, ContainmentPolicy, ENV_AGENT_TOKEN, ENV_MCP_SOCK, probe_containment_available,
 };
-use akort_daemon::fixture::{at, ids};
-use akort_daemon::harness::adapters::claude::McpBridge;
-use akort_daemon::harness::agent_sockets::{AgentSockets, WithAgentSockets, agent_mcp_endpoint};
-use akort_daemon::harness::pool::{
-    CancelOutcome, CodexAppServer, CodexConfig, LaunchSpec, PoolError, Prepared, ReattachRefused,
-    RuntimeAdapter, RuntimeClass, SessionBinding, SessionKey, SessionLaunch, TerminateOutcome,
-    TurnAccepted, TurnAttempt, TurnObserver, TurnOutcome, TurnReconcile, TurnRequest,
+use akort_daemon_containment::process::ProcfsHost;
+use akort_daemon_harness::adapters::claude::McpBridge;
+use akort_daemon_harness::adapters::{CodexAppServer, CodexConfig};
+use akort_daemon_harness::agent_sockets::{AgentSockets, WithAgentSockets};
+use akort_daemon_harness::test_support::production_runtimes;
+use akort_daemon_kernel::Io;
+use akort_daemon_kernel::clock::ManualClock;
+use akort_daemon_kernel::session::{
+    PoolError, Prepared, ProviderSignal, RuntimeClass, SessionBinding, SessionKey, SessionLaunch,
     new_bind_token,
 };
-use akort_daemon::harness::providers::production_runtimes;
-use akort_daemon::harness::{ProviderSignal, classify};
-use akort_daemon::mcp::advisories::{CommandSample, UsageSample};
-use akort_daemon::mcp::auth::next_pin_generation;
-use akort_daemon::mcp::{ExternalMcpPool, McpGateway, McpTokenAuthority, MintTokenSpec};
-use akort_daemon::process::ProcfsHost;
-use akort_daemon::routing::accounts::{SourceBinding, register_source};
-use akort_daemon::v1::ErrorClass;
-use akort_daemon::{AkortDaemon, DaemonConfig, Io, v1};
+use akort_daemon_kernel::usage::{CommandSample, UsageSample};
+use akort_daemon_mcp::mcp::{ExternalMcpPool, McpGateway, McpTokenAuthority, MintTokenSpec};
+use akort_daemon_mission::harness::classify;
+use akort_daemon_routing::routing::accounts::{SourceBinding, register_source};
+use akort_daemon_runtime::daemon::{AkortDaemon, DaemonConfig};
+use akort_daemon_runtime::fixture::{at, ids};
+use akort_proto::v1::{self, ErrorClass};
+use akort_providers::agent_endpoint::agent_mcp_endpoint;
+use akort_providers::pool::{
+    CancelOutcome, LaunchSpec, ReattachRefused, RuntimeAdapter, TerminateOutcome, TurnAccepted,
+    TurnAttempt, TurnObserver, TurnOutcome, TurnReconcile, TurnRequest,
+};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 use tokio::sync::Notify;
@@ -471,7 +476,7 @@ impl TurnObserver for Recorder {
         &'a self,
         agent_id: &'a str,
         attempt: &'a TurnAttempt,
-        call: akort_daemon::harness::pool::ToolCallEvent,
+        call: akort_providers::pool::ToolCallEvent,
     ) -> Io<'a, ()> {
         Box::pin(async move { self.push(agent_id, Seen::Tool(attempt.turn_id.clone(), call.name)) })
     }
@@ -1265,7 +1270,7 @@ async fn terminate_unbinds_one_session_and_resume_reloads_its_thread() {
     assert_eq!(scratch.host_dirs().len(), 1);
 }
 
-fn usage_call(recorder: &Recorder, intent_key: &str) -> akort_daemon::mcp::advisories::CallUsage {
+fn usage_call(recorder: &Recorder, intent_key: &str) -> akort_daemon_kernel::usage::CallUsage {
     recorder
         .seen()
         .into_iter()
@@ -1614,7 +1619,7 @@ async fn second_turn_usage(
     recorder: &Recorder,
     adapter: &CodexAppServer,
     launch: &SessionLaunch,
-) -> akort_daemon::mcp::advisories::CallUsage {
+) -> akort_daemon_kernel::usage::CallUsage {
     let second = attempt("again");
     adapter
         .deliver_turn(launch, &turn(&second, "again replay"))
@@ -1629,7 +1634,7 @@ fn replay_off(config: &mut CodexConfig) {
 }
 
 /// The second turn repeats the first one's snapshot under its own id (a replay arriving late); only its own call counts.
-fn assert_own_call_only(call: &akort_daemon::mcp::advisories::CallUsage) {
+fn assert_own_call_only(call: &akort_daemon_kernel::usage::CallUsage) {
     assert_eq!(
         (call.uncached_input_tokens, call.output_tokens),
         (100 + "again replay".len() as u64, 2)
@@ -2141,7 +2146,7 @@ async fn ensure_agent(daemon: &AkortDaemon, agent_id: &str) -> u64 {
             });
             tx.internal().agents.insert(
                 agent_id.clone(),
-                akort_daemon::state::AgentMeta {
+                akort_daemon_kernel::state::AgentMeta {
                     mission_id: ids::MISSION_LIVE.to_owned(),
                     turn_id: format!("turn-{agent_id}"),
                     ..Default::default()

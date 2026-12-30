@@ -1,7 +1,7 @@
 //! Acceptance group 3: a changed upstream is merged into its dependents once, and old evidence never lands.
 
-use akort_daemon::plan_engine::pipelining::{ReconcileReason, ReconcileState};
-use akort_daemon::v1::IssueCode;
+use akort_daemon_kernel::pipelining::{ReconcileReason, ReconcileState};
+use akort_proto::v1::IssueCode;
 
 use super::support::*;
 use crate::common::{assert_accepted, assert_rejected};

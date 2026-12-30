@@ -1531,7 +1531,7 @@ fn set_status(w: &mut World, req: &v1::SetAccountStatusRequest) -> Outcome {
 
 #[cfg(test)]
 mod tests {
-    use akort_daemon::{AkortDaemon, DaemonConfig};
+    use akort_daemon_runtime::daemon::{AkortDaemon, DaemonConfig};
 
     use super::Status;
     use crate::ShadowBackend;
@@ -1783,7 +1783,7 @@ mod tests {
         let daemon_summary = daemon
             .host(move |tx| {
                 tx.sql.execute_batch(&sql).expect("seed usage_calls");
-                Ok(akort_daemon::telemetry::roi_summary(tx.sql, &target))
+                Ok(akort_daemon_kernel::telemetry::roi_summary(tx.sql, &target))
             })
             .await
             .expect("host")

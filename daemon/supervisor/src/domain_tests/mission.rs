@@ -1,9 +1,11 @@
 use std::sync::Arc;
 
+use akort_daemon_mission::mission::test_support::{
+    ENVELOPE_ORIGIN, envelope, try_pin_migrated_route,
+};
 use akort_proto::v1::{self, AgentState};
 use rusqlite::params;
 
-use crate::mission::test_support::{ENVELOPE_ORIGIN, envelope, try_pin_migrated_route};
 use crate::outbox::OUTBOX_KIND_SEND;
 use crate::session::TurnFence;
 use crate::state::AgentMeta;
@@ -15,7 +17,9 @@ async fn try_pin_migrated_route_prefers_matching_harness_then_policy_then_first_
     use crate::daemon::DaemonConfig;
     use crate::fixture::at;
 
-    let dir = crate::harness::session_store::test_support::TempDir::new("mission-mig-route");
+    let dir = akort_daemon_mission::harness::session_store::test_support::TempDir::new(
+        "mission-mig-route",
+    );
     let daemon = crate::domain_tests::open(
         DaemonConfig::new(dir.0.join("state"))
             .with_clock(Arc::new(ManualClock::new(at(10, 50))))
@@ -51,7 +55,7 @@ async fn try_pin_migrated_route_prefers_matching_harness_then_policy_then_first_
     };
 
     // Tier 1: preferred provider alias + preferred model matches connected Claude harness.
-    crate::harness::session_store::write(&daemon, move |tx| {
+    akort_daemon_runtime::bound::harness::write(&daemon, move |tx| {
         seed_unpinned_agent(tx, "mig-1");
         assert!(try_pin_migrated_route(
             tx,
@@ -70,7 +74,7 @@ async fn try_pin_migrated_route_prefers_matching_harness_then_policy_then_first_
     .unwrap();
 
     // Tier 2: preferred provider unavailable -> falls back to coordinator FallbackPolicy primary.
-    crate::harness::session_store::write(&daemon, move |tx| {
+    akort_daemon_runtime::bound::harness::write(&daemon, move |tx| {
         seed_unpinned_agent(tx, "mig-2");
         tx.put(v1::FallbackPolicy {
             r#ref: Some(tx.make_ref("policies", "policy-coord", 1)),
@@ -101,7 +105,7 @@ async fn try_pin_migrated_route_prefers_matching_harness_then_policy_then_first_
     .unwrap();
 
     // Tier 3: no matching provider and no policy -> falls back to first ready connected harness.
-    crate::harness::session_store::write(&daemon, move |tx| {
+    akort_daemon_runtime::bound::harness::write(&daemon, move |tx| {
         tx.remove::<v1::FallbackPolicy>("policy-coord");
         seed_unpinned_agent(tx, "mig-3");
         assert!(try_pin_migrated_route(tx, "mig-3", Some("cursor"), None));
@@ -114,7 +118,7 @@ async fn try_pin_migrated_route_prefers_matching_harness_then_policy_then_first_
     .unwrap();
 
     // No connected harnesses -> returns false cleanly without error or pin.
-    crate::harness::session_store::write(&daemon, move |tx| {
+    akort_daemon_runtime::bound::harness::write(&daemon, move |tx| {
         let keys: Vec<String> = tx.rows::<v1::Harness>().keys().cloned().collect();
         for key in keys {
             let mut h = tx.get::<v1::Harness>(&key).cloned().unwrap();
@@ -138,7 +142,9 @@ async fn send_auto_pins_unpinned_migrated_agent_and_stamps_origin_pin_gen() {
     use crate::daemon::{Actor, DaemonConfig};
     use crate::fixture::at;
 
-    let dir = crate::harness::session_store::test_support::TempDir::new("mission-mig-send");
+    let dir = akort_daemon_mission::harness::session_store::test_support::TempDir::new(
+        "mission-mig-send",
+    );
     let daemon = crate::domain_tests::open(
         DaemonConfig::new(dir.0.join("state"))
             .with_clock(Arc::new(ManualClock::new(at(10, 50))))
@@ -158,7 +164,7 @@ async fn send_auto_pins_unpinned_migrated_agent_and_stamps_origin_pin_gen() {
     let agent_id = "mig-send-agent";
     let thread_id = format!("thread-{agent_id}");
 
-    crate::harness::session_store::write(&daemon, {
+    akort_daemon_runtime::bound::harness::write(&daemon, {
         let mission_id = mission_id.clone();
         let thread_id = thread_id.clone();
         move |tx| {
@@ -180,10 +186,10 @@ async fn send_auto_pins_unpinned_migrated_agent_and_stamps_origin_pin_gen() {
                     ..Default::default()
                 },
             );
-            crate::harness::session_store::write_migrated_thread_meta(
+            akort_daemon_mission::harness::session_store::write_migrated_thread_meta(
                 tx.sql(),
                 agent_id,
-                &crate::harness::session_store::MigratedThreadMeta {
+                &akort_daemon_mission::harness::session_store::MigratedThreadMeta {
                     source_flavor: "t3code".into(),
                     source_thread_id: "src-send-1".into(),
                     source_provider: Some("codex_2".into()),
@@ -220,7 +226,7 @@ async fn send_auto_pins_unpinned_migrated_agent_and_stamps_origin_pin_gen() {
                 batch_id: "batch-mig-send".into(),
                 purpose: Some(v1::StagePurpose::MessageBody as i32),
                 ordinal: 0,
-                digest: crate::staging::digest(body),
+                digest: akort_daemon_kernel::staging::digest(body),
                 chunk: body.to_vec(),
                 final_chunk: true,
             },
@@ -278,12 +284,12 @@ async fn send_auto_pins_unpinned_migrated_agent_and_stamps_origin_pin_gen() {
 mod queue_and_fences {
     use std::sync::Arc;
 
+    use akort_daemon_mission::harness::session_store::test_support::TempDir;
     use akort_proto::v1::{self, AgentState, IssueCode, SendDeliveryMode};
 
     use crate::clock::ManualClock;
     use crate::daemon::{Actor, AkortDaemon, DaemonConfig};
     use crate::fixture::{at, ids};
-    use crate::harness::session_store::test_support::TempDir;
     use crate::mcp::auth::{McpTokenAuthority, MintTokenSpec};
     use crate::routing::governance;
     use crate::state::{AgentMeta, MissionCheckpoint, TransferAck, ref_id};
@@ -351,7 +357,7 @@ mod queue_and_fences {
             batch_id: format!("batch-{}", akort_proto::new_request_id()),
             purpose: Some(v1::StagePurpose::MessageBody as i32),
             ordinal: 0,
-            digest: crate::staging::digest(text.as_bytes()),
+            digest: akort_daemon_kernel::staging::digest(text.as_bytes()),
             chunk: text.as_bytes().to_vec(),
             final_chunk: true,
         };
@@ -394,7 +400,7 @@ mod queue_and_fences {
     fn agent_revision(daemon: &AkortDaemon) -> u64 {
         daemon.read(|s| {
             let agent = s.get::<v1::Agent>(AGENT).expect("agent");
-            crate::mission::revision(&agent.r#ref)
+            akort_daemon_mission::mission::revision(&agent.r#ref)
         })
     }
 
@@ -462,7 +468,7 @@ mod queue_and_fences {
         daemon
             .host(|tx| {
                 let mut agent = tx.get::<v1::Agent>(AGENT).cloned().expect("agent");
-                crate::mission::bump(&mut agent.r#ref);
+                akort_daemon_mission::mission::bump(&mut agent.r#ref);
                 tx.put(agent);
                 Ok(())
             })
@@ -660,7 +666,7 @@ mod queue_and_fences {
     async fn run_turn_end_hook(daemon: &AkortDaemon, agent: &str) {
         let agent = agent.to_owned();
         daemon
-            .host(move |tx| crate::mission::waves::on_turn_settled(tx, &agent))
+            .host(move |tx| akort_daemon_mission::mission::waves::on_turn_settled(tx, &agent))
             .await
             .expect("host")
             .expect("turn end hook");
@@ -772,8 +778,14 @@ mod queue_and_fences {
             let agent = tx.internal().agents.get_mut(&reviewer).expect("meta");
             agent.turn_generation = generation.max(1);
             let generation = agent.turn_generation;
-            crate::scheduler::turn_boundary(tx, &reviewer, &turn, generation, pin_generation)
-                .map(|_| reviewer)
+            akort_daemon_mission::scheduler::turn_boundary(
+                tx,
+                &reviewer,
+                &turn,
+                generation,
+                pin_generation,
+            )
+            .map(|_| reviewer)
         });
         let reviewer = ended.await.expect("host").expect("turn end");
         assert_eq!(sends(&daemon, &reviewer).await, 0, "ran before approval");

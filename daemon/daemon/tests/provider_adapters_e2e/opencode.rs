@@ -7,19 +7,21 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
 use std::time::Duration;
 
-use akort_daemon::Io;
-use akort_daemon::harness::adapters::opencode::{
+use akort_daemon_containment::process::{Liveness, ProcfsHost};
+use akort_daemon_harness::adapters::opencode::{
     HostPid, OpenCodeConfig, OpenCodeServe, ServeBackend,
 };
-use akort_daemon::harness::pool::{
-    CancelOutcome, LaunchSpec, PoolError, ReattachRefused, RuntimeAdapter, RuntimeClass,
-    SessionBinding, SessionKey, SessionLaunch, TerminateOutcome, ToolCallEvent, TurnAttempt,
-    TurnObserver, TurnOutcome, TurnReconcile, TurnRequest,
+use akort_daemon_harness::test_support::production_runtimes;
+use akort_daemon_kernel::Io;
+use akort_daemon_kernel::session::{
+    PoolError, ProviderSignal, RuntimeClass, SessionBinding, SessionKey, SessionLaunch,
 };
-use akort_daemon::harness::providers::production_runtimes;
-use akort_daemon::harness::{ProviderSignal, classify};
-use akort_daemon::mcp::advisories::{CommandSample, UsageSample};
-use akort_daemon::process::{Liveness, ProcfsHost};
+use akort_daemon_kernel::usage::{CommandSample, UsageSample};
+use akort_daemon_mission::harness::classify;
+use akort_providers::pool::{
+    CancelOutcome, LaunchSpec, ReattachRefused, RuntimeAdapter, TerminateOutcome, ToolCallEvent,
+    TurnAttempt, TurnObserver, TurnOutcome, TurnReconcile, TurnRequest,
+};
 use axum::Router;
 use axum::body::Body;
 use axum::extract::{Path as UrlPath, Query, State};
@@ -1962,7 +1964,7 @@ async fn an_open_turn_the_host_does_not_run_is_unproven() {
 async fn reconcile_never_reports_non_execution_without_atomic_negative_proof() {
     let reopened = running_then_reopened(false).await;
     let (fresh, _, launch) = reopened.adapter().await;
-    let accepted = TurnReconcile::Accepted(akort_daemon::harness::pool::TurnAccepted {
+    let accepted = TurnReconcile::Accepted(akort_providers::pool::TurnAccepted {
         runtime_ack_id: reopened.id.clone(),
     });
 
@@ -2249,19 +2251,19 @@ mod mcp {
     use std::process::Stdio;
     use std::sync::OnceLock;
 
-    use akort_daemon::clock::ManualClock;
-    use akort_daemon::containment::{
+    use akort_daemon_authz::agent_tokens::next_pin_generation;
+    use akort_daemon_containment::containment::{
         ContainmentPolicy, ENV_AGENT_TOKEN, probe_containment_available,
     };
-    use akort_daemon::fixture::{at, ids};
-    use akort_daemon::harness::adapters::claude::McpBridge;
-    use akort_daemon::harness::agent_sockets::{
-        AgentSockets, WithAgentSockets, agent_mcp_endpoint,
-    };
-    use akort_daemon::mcp::auth::next_pin_generation;
-    use akort_daemon::mcp::{ExternalMcpPool, McpGateway, McpTokenAuthority, MintTokenSpec};
-    use akort_daemon::routing::accounts::{SourceBinding, register_source};
-    use akort_daemon::{AkortDaemon, DaemonConfig, v1};
+    use akort_daemon_harness::adapters::claude::McpBridge;
+    use akort_daemon_harness::agent_sockets::{AgentSockets, WithAgentSockets};
+    use akort_daemon_kernel::clock::ManualClock;
+    use akort_daemon_mcp::mcp::{ExternalMcpPool, McpGateway, McpTokenAuthority, MintTokenSpec};
+    use akort_daemon_routing::routing::accounts::{SourceBinding, register_source};
+    use akort_daemon_runtime::daemon::{AkortDaemon, DaemonConfig};
+    use akort_daemon_runtime::fixture::{at, ids};
+    use akort_proto::v1;
+    use akort_providers::agent_endpoint::agent_mcp_endpoint;
 
     use super::*;
     use crate::common;
@@ -2342,7 +2344,7 @@ mod mcp {
                 });
                 tx.internal().agents.insert(
                     agent_id.clone(),
-                    akort_daemon::state::AgentMeta {
+                    akort_daemon_kernel::state::AgentMeta {
                         mission_id: ids::MISSION_LIVE.to_owned(),
                         turn_id: format!("turn-{agent_id}"),
                         ..Default::default()

@@ -19,21 +19,22 @@ use super::cliproxy::{
     AuthFile, AuthFileSnapshot, CliProxyEndpoint, CliProxyError, ProxyReader, cache_dir_key,
 };
 use super::live_homes::live_cli_homes;
+use crate::capacity::DEFAULT_ACCOUNT_CAPACITY;
 use crate::clock::ts;
 use crate::containment::{DirChainError, DirChainMode, walk_private_dir_chain};
 use crate::error::{DaemonError, Rejection};
-use crate::harness::pool::{QuotaWindowSample, SessionBinding, SessionKey};
-use crate::harness::session_store::{self, HandleState, LaunchMarker, StoreError};
-use crate::mesh::credentials::{self, CredentialError};
-use crate::mesh::refresh::AccountLocks;
-use crate::mission::bump;
-use crate::scheduler::DEFAULT_ACCOUNT_CAPACITY;
 use crate::state::{AccountMeta, account_status};
 use crate::storage::validate_account_home;
 use crate::storage::{Accepted, Decision, Tx};
 use crate::v1;
 
+use akort_daemon_kernel::ledger::bump;
 pub use akort_daemon_kernel::login_files::LocalLoginCommand;
+use akort_daemon_kernel::mesh::account_locks::AccountLocks;
+use akort_daemon_kernel::mesh::credential_row::{self, CredentialError};
+use akort_daemon_kernel::session::{
+    self, HandleState, LaunchMarker, QuotaWindowSample, SessionBinding, SessionKey, StoreError,
+};
 
 #[cfg(target_os = "linux")]
 mod browser_launcher;
@@ -1198,7 +1199,7 @@ impl AccountPool {
             session_binding: SessionBinding {
                 resume_attempt_id: format!("launch:{}", uuid::Uuid::now_v7()),
                 session_gen: 1,
-                session_bind_token: crate::harness::pool::new_bind_token(),
+                session_bind_token: akort_daemon_kernel::session::new_bind_token(),
                 control_channel_uri: None,
             },
             account,
@@ -2050,7 +2051,7 @@ fn ensure_quiesced(
     };
     match account.binding {
         Binding::Local { .. } => {
-            let live = session_store::list(sql, None)?.into_iter().any(|handle| {
+            let live = session::list(sql, None)?.into_iter().any(|handle| {
                 handle.key.account_key == account.account_id
                     && !(matches!(handle.state, HandleState::Hibernated | HandleState::Closed)
                         && handle.launch_marker == LaunchMarker::Idle)
@@ -2263,7 +2264,7 @@ fn ensure_unfenced(
     provider_account_id: &str,
 ) -> Result<(), AccountError> {
     let key = fence_key(provider, provider_account_id);
-    match credentials::load_account(sql, &key)? {
+    match credential_row::load_account(sql, &key)? {
         Some(row) if row.refresh_in_progress || row.transfer_id.is_some() => {
             Err(AccountError::RefreshFenced { fence_key: key })
         }
@@ -2550,7 +2551,7 @@ fn io_error(error: std::io::Error) -> AccountError {
 
 /// Writes an account's API key under the one name the secret store files it and returns its `secret_ref`.
 pub async fn mint_account_secret(
-    vault: &dyn crate::mesh::SecretVault,
+    vault: &dyn akort_daemon_kernel::mesh::SecretVault,
     scheme: SecretScheme,
     provider: &str,
     account_id: &str,
@@ -2619,7 +2620,7 @@ pub fn assert_session_account_key(
     agent_id: &str,
     expected_account_id: &str,
 ) -> Result<bool, AccountError> {
-    let open: Vec<_> = session_store::list_for_agent(sql, agent_id)?
+    let open: Vec<_> = session::list_for_agent(sql, agent_id)?
         .into_iter()
         .filter(|handle| handle.state != HandleState::Closed)
         .collect();
@@ -3696,11 +3697,12 @@ pub fn accounts_root(state_dir: &Path) -> Option<String> {
 pub mod test_support;
 #[cfg(test)]
 mod tests {
+    use akort_daemon_kernel::mesh::SecretVault;
+
     use super::test_support::{Dir, PROXY};
     #[cfg(unix)]
     use super::test_support::{Shown, local};
     use super::*;
-    use crate::mesh::SecretVault;
 
     #[cfg(unix)]
     fn pin_columns(sql: &Connection, id: &str) -> (Option<i64>, Option<i64>, Option<String>) {
@@ -4158,7 +4160,7 @@ mod tests {
 
     #[tokio::test]
     async fn f255_secrets_are_minted_under_their_issued_ref_and_history_hides_owner_moves() {
-        let vault = crate::mesh::memory_vault::MemoryVault::new();
+        let vault = akort_daemon_kernel::mesh::memory_vault::MemoryVault::new();
         let secret_ref = mint_account_secret(&vault, SecretScheme::Vault, "claude", "a1", b"sk")
             .await
             .unwrap();

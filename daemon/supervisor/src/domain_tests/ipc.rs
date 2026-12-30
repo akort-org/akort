@@ -19,9 +19,9 @@ fn bridge_token_record_round_trips_through_meta() {
         lookup_bridge_token(&conn, "tok-1").unwrap(),
         Some(record.clone())
     );
-    assert!(crate::authz::check_bridge_token_live(&record, 999).is_ok());
+    assert!(akort_daemon_authz::authz::check_bridge_token_live(&record, 999).is_ok());
     assert_eq!(
-        crate::authz::check_bridge_token_live(&record, 1_000)
+        akort_daemon_authz::authz::check_bridge_token_live(&record, 1_000)
             .unwrap_err()
             .code(),
         tonic::Code::Unauthenticated
@@ -33,7 +33,7 @@ fn bridge_token_record_round_trips_through_meta() {
         ..record.clone()
     };
     assert_eq!(
-        crate::authz::check_bridge_token_live(&revoked, 999)
+        akort_daemon_authz::authz::check_bridge_token_live(&revoked, 999)
             .unwrap_err()
             .code(),
         tonic::Code::PermissionDenied
@@ -41,8 +41,8 @@ fn bridge_token_record_round_trips_through_meta() {
     write_bridge_token(&conn, &revoked).unwrap();
     let bridge = |token_id: &str| Actor {
         principal: "owner".into(),
-        device: crate::authz::bridge_device_id(token_id),
-        kind: crate::authz::ActorKind::Bridge {
+        device: akort_daemon_authz::authz::bridge_device_id(token_id),
+        kind: akort_daemon_authz::authz::ActorKind::Bridge {
             token_id: token_id.into(),
             profile_id: "default".into(),
         },
@@ -57,7 +57,12 @@ fn bridge_token_record_round_trips_through_meta() {
     )
     .unwrap();
     let verify = |token_id: &str, now_ms: i64| {
-        crate::authz::verify_actor_active_in_tx_at(&conn, &state, &bridge(token_id), now_ms)
+        akort_daemon_authz::authz::verify_actor_active_in_tx_at(
+            &conn,
+            &state,
+            &bridge(token_id),
+            now_ms,
+        )
     };
     assert!(verify("tok-2", 999).is_ok());
     assert_eq!(

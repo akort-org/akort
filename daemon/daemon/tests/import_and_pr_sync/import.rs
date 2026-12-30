@@ -2,11 +2,12 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use akort_daemon::fixture::ids;
-use akort_daemon::harness::workspace::WorkspaceResolver;
-use akort_daemon::server::AkortService;
-use akort_daemon::v1::IssueCode;
-use akort_daemon::{Actor, AkortDaemon, v1};
+use akort_daemon_kernel::identity::Actor;
+use akort_daemon_runtime::daemon::AkortDaemon;
+use akort_daemon_runtime::fixture::ids;
+use akort_daemon_runtime::server::AkortService;
+use akort_daemon_workspace::harness::workspace::WorkspaceResolver;
+use akort_proto::v1::{self, IssueCode};
 use akort_rpc::v1::mission_service_server::MissionService;
 
 use crate::common::*;
@@ -32,9 +33,11 @@ fn make_repo(path: &Path) -> String {
 }
 
 fn canonical(path: &Path) -> String {
-    akort_daemon::import::strip_windows_verbatim(&std::fs::canonicalize(path).expect("canonical"))
-        .to_string_lossy()
-        .into_owned()
+    akort_daemon_kernel::fsutil::strip_windows_verbatim(
+        &std::fs::canonicalize(path).expect("canonical"),
+    )
+    .to_string_lossy()
+    .into_owned()
 }
 
 /// `base` joined with each `/`-separated segment of `rel`, so expected paths use the platform separator.
@@ -998,11 +1001,11 @@ async fn a_forged_repo_binding_mirror_never_launches_in_the_forged_path() {
 fn phone_request<T>(value: T) -> tonic::Request<T> {
     let mut request = tonic::Request::new(value);
     request.metadata_mut().insert(
-        akort_daemon::server::DEVICE_HEADER,
+        akort_daemon_runtime::server::DEVICE_HEADER,
         tonic::metadata::MetadataValue::from_static(ids::DEVICE_PHONE),
     );
     request.metadata_mut().insert(
-        akort_daemon::server::CREDENTIAL_HEADER,
+        akort_daemon_runtime::server::CREDENTIAL_HEADER,
         tonic::metadata::MetadataValue::from_static(ids::DEVICE_PHONE_CREDENTIAL),
     );
     request
@@ -1120,11 +1123,11 @@ async fn mint_agent_for_import(
             .expect("mission")
             .owner_epoch
     });
-    let minted = akort_daemon::mcp::McpTokenAuthority::new()
+    let minted = akort_daemon_mcp::mcp::McpTokenAuthority::new()
         .expect("authority")
         .mint_agent_token(
             daemon,
-            akort_daemon::mcp::MintTokenSpec {
+            akort_daemon_mcp::mcp::MintTokenSpec {
                 agent_id: agent_id.into(),
                 role_key: role.into(),
                 mission_id: mission.into(),
@@ -1148,7 +1151,7 @@ async fn mint_agent_for_import(
 fn bearer_request<T>(bearer: &str, value: T) -> tonic::Request<T> {
     let mut request = tonic::Request::new(value);
     request.metadata_mut().insert(
-        akort_daemon::server::CREDENTIAL_HEADER,
+        akort_daemon_runtime::server::CREDENTIAL_HEADER,
         bearer.parse().expect("credential header"),
     );
     request
@@ -1542,7 +1545,7 @@ async fn import_list_with_cut_returns_rows_and_coherent_sqlite_read_cut() {
 
     // 1. Works in autocommit mode (`query_ledger`).
     let (owner_rows, owner_cut) = daemon
-        .query_ledger(|sql| akort_daemon::import::list_manifests_with_cut(sql, None))
+        .query_ledger(|sql| akort_daemon_import::import::list_manifests_with_cut(sql, None))
         .await
         .expect("owner list_manifests_with_cut");
     assert_eq!(owner_cut.env, expected_env);
@@ -1558,8 +1561,10 @@ async fn import_list_with_cut_returns_rows_and_coherent_sqlite_read_cut() {
     let (items, item_cut) = daemon
         .read_state_and_sql_authorized(
             &owner(),
-            akort_daemon::authz::ReadScope::HostAdmin,
-            move |_state, sql| akort_daemon::import::list_items_with_cut(sql, &mine_for_tx, None),
+            akort_daemon_authz::authz::ReadScope::HostAdmin,
+            move |_state, sql| {
+                akort_daemon_import::import::list_items_with_cut(sql, &mine_for_tx, None)
+            },
         )
         .await
         .expect("owner list_items_with_cut inside tx");
@@ -1574,8 +1579,10 @@ async fn import_list_with_cut_returns_rows_and_coherent_sqlite_read_cut() {
     let (phone_rows, phone_cut) = daemon
         .read_sql_authorized(
             &phone,
-            akort_daemon::authz::ReadScope::HostAdmin,
-            move |sql| akort_daemon::import::list_manifests_with_cut(sql, Some(&phone_principal)),
+            akort_daemon_authz::authz::ReadScope::HostAdmin,
+            move |sql| {
+                akort_daemon_import::import::list_manifests_with_cut(sql, Some(&phone_principal))
+            },
         )
         .await
         .expect("phone list_manifests_with_cut");
@@ -1590,9 +1597,13 @@ async fn import_list_with_cut_returns_rows_and_coherent_sqlite_read_cut() {
     let (hidden_items, _) = daemon
         .read_sql_authorized(
             &phone,
-            akort_daemon::authz::ReadScope::HostAdmin,
+            akort_daemon_authz::authz::ReadScope::HostAdmin,
             move |sql| {
-                akort_daemon::import::list_items_with_cut(sql, &mine_hidden, Some(&phone_principal))
+                akort_daemon_import::import::list_items_with_cut(
+                    sql,
+                    &mine_hidden,
+                    Some(&phone_principal),
+                )
             },
         )
         .await
@@ -1765,8 +1776,8 @@ async fn session_import_scrubs_multiline_json_password_and_keeps_unparseable_sen
         "truncated secret must still be redacted in storage: {}",
         seg.text
     );
-    let parsed_scope =
-        akort_daemon::import::parse_imported_author(&seg.author_id).expect("import scope metadata");
+    let parsed_scope = akort_daemon_kernel::import_scope::parse_imported_author(&seg.author_id)
+        .expect("import scope metadata");
     assert!(
         !parsed_scope.scrubbed,
         "truncated sensitive value must not be marked fully scrubbed"
@@ -1878,8 +1889,8 @@ async fn session_import_yaml_empty_key_does_not_skip_sibling_password_and_indent
     let Some(v1::transcript_item::Body::Text(seg)) = stored.body.as_ref() else {
         panic!("expected text body");
     };
-    let parsed_scope =
-        akort_daemon::import::parse_imported_author(&seg.author_id).expect("import scope");
+    let parsed_scope = akort_daemon_kernel::import_scope::parse_imported_author(&seg.author_id)
+        .expect("import scope");
     assert!(
         !parsed_scope.scrubbed,
         "indented multiline YAML sensitive value must fail closed with scrubbed=false"
@@ -1944,8 +1955,8 @@ async fn session_import_quoted_yaml_block_incomplete_redacted_and_inline_comment
         "block scalar indicator `|` must not be replaced by `[redacted]`: {}",
         q_seg.text
     );
-    let q_scope =
-        akort_daemon::import::parse_imported_author(&q_seg.author_id).expect("import scope");
+    let q_scope = akort_daemon_kernel::import_scope::parse_imported_author(&q_seg.author_id)
+        .expect("import scope");
     assert!(
         !q_scope.scrubbed,
         "quoted YAML block scalar under sensitive key must fail closed with scrubbed=false"
@@ -2000,8 +2011,8 @@ async fn session_import_quoted_yaml_block_incomplete_redacted_and_inline_comment
     let Some(v1::transcript_item::Body::Text(f_seg)) = f_stored.body.as_ref() else {
         panic!("expected text body");
     };
-    let f_scope =
-        akort_daemon::import::parse_imported_author(&f_seg.author_id).expect("import scope");
+    let f_scope = akort_daemon_kernel::import_scope::parse_imported_author(&f_seg.author_id)
+        .expect("import scope");
     assert!(
         !f_scope.scrubbed,
         "`[redacted]` followed by indented continuation must fail closed"
@@ -2038,8 +2049,8 @@ async fn session_import_quoted_yaml_block_incomplete_redacted_and_inline_comment
     let Some(v1::transcript_item::Body::Text(t_seg)) = t_stored.body.as_ref() else {
         panic!("expected text body");
     };
-    let t_scope =
-        akort_daemon::import::parse_imported_author(&t_seg.author_id).expect("import scope");
+    let t_scope = akort_daemon_kernel::import_scope::parse_imported_author(&t_seg.author_id)
+        .expect("import scope");
     assert!(
         !t_scope.scrubbed,
         "`[redacted]` followed by trailing secret on the same line must fail closed"
@@ -2138,8 +2149,8 @@ async fn session_import_quoted_yaml_block_incomplete_redacted_and_inline_comment
     let Some(v1::transcript_item::Body::Text(cb_seg)) = cb_stored.body.as_ref() else {
         panic!("expected text body");
     };
-    let cb_scope =
-        akort_daemon::import::parse_imported_author(&cb_seg.author_id).expect("import scope");
+    let cb_scope = akort_daemon_kernel::import_scope::parse_imported_author(&cb_seg.author_id)
+        .expect("import scope");
     assert!(
         !cb_scope.scrubbed,
         "YAML key with inline comment + indented child must fail closed"
@@ -2313,8 +2324,8 @@ async fn session_import_multiline_json_number_and_yaml_punctuation_never_leak() 
         let Some(v1::transcript_item::Body::Text(seg)) = stored.body.as_ref() else {
             panic!("expected text body");
         };
-        let scope =
-            akort_daemon::import::parse_imported_author(&seg.author_id).expect("import scope");
+        let scope = akort_daemon_kernel::import_scope::parse_imported_author(&seg.author_id)
+            .expect("import scope");
         assert!(
             !scope.scrubbed,
             "`{content}` must fail closed instead of accepting `[redacted],tail-leak` as clean"
@@ -2443,8 +2454,8 @@ async fn session_import_quoted_yaml_punctuation_and_json_whitespace_before_delim
     let Some(v1::transcript_item::Body::Text(f_seg)) = f_stored.body.as_ref() else {
         panic!("expected text body");
     };
-    let f_scope =
-        akort_daemon::import::parse_imported_author(&f_seg.author_id).expect("import scope");
+    let f_scope = akort_daemon_kernel::import_scope::parse_imported_author(&f_seg.author_id)
+        .expect("import scope");
     assert!(
         !f_scope.scrubbed,
         "YAML quoted key with `[redacted],` outside JSON object must fail closed"
@@ -2551,8 +2562,8 @@ async fn session_import_quoted_yaml_punctuation_and_json_whitespace_before_delim
         "malformed JSON fallback must scrub the full line through EOL: {}",
         m_seg.text
     );
-    let m_scope =
-        akort_daemon::import::parse_imported_author(&m_seg.author_id).expect("import scope");
+    let m_scope = akort_daemon_kernel::import_scope::parse_imported_author(&m_seg.author_id)
+        .expect("import scope");
     assert!(
         !m_scope.scrubbed,
         "malformed JSON object with sensitive key must fail closed with scrubbed=false"
@@ -2772,7 +2783,8 @@ fn disposition_of(item: &v1::ImportItem) -> v1::ImportItemDisposition {
 fn import_items(daemon: &AkortDaemon, id: &str) -> Vec<v1::ImportItem> {
     let conn = rusqlite::Connection::open_with_flags(daemon.database_path(), ledger())
         .expect("open ledger");
-    let (items, _) = akort_daemon::import::list_items_with_cut(&conn, id, None).expect("items");
+    let (items, _) =
+        akort_daemon_import::import::list_items_with_cut(&conn, id, None).expect("items");
     items.into_iter().map(|(_, item)| item).collect()
 }
 
@@ -3011,7 +3023,7 @@ async fn stage_and_send_message(
                 batch_id: format!("batch-{}", uuid::Uuid::now_v7()),
                 purpose: Some(v1::StagePurpose::MessageBody as i32),
                 ordinal: 0,
-                digest: akort_daemon::staging::digest(bytes),
+                digest: akort_daemon_kernel::staging::digest(bytes),
                 chunk: bytes.to_vec(),
                 final_chunk: true,
             },
@@ -4659,7 +4671,7 @@ INSERT INTO orchestration_v2_projection_messages VALUES
     assert_eq!(m1_texts[1], "Migration plan ready.");
     assert_eq!(m1_texts[2], UNSCRUBBED_PLACEHOLDER);
     assert!(m1_texts[3].starts_with("Imported from Umcode; nothing was resumed. Agents: 2."));
-    let mig_meta: akort_daemon::harness::session_store::MigratedThreadMeta = serde_json::from_str(
+    let mig_meta: akort_daemon_kernel::session::MigratedThreadMeta = serde_json::from_str(
         &meta_value(&daemon, &format!("migrated_thread:{}", m1.root_id)).expect("mig meta"),
     )
     .expect("parse mig meta");
@@ -4698,7 +4710,7 @@ INSERT INTO orchestration_v2_projection_messages VALUES
         assert_eq!((texts.len(), texts[0].as_str()), (2, text));
         let child_id = &child.r#ref.as_ref().expect("child ref").id;
         let meta = meta_value(&daemon, &format!("migrated_thread:{child_id}")).expect("child meta");
-        let meta: akort_daemon::harness::session_store::MigratedThreadMeta =
+        let meta: akort_daemon_kernel::session::MigratedThreadMeta =
             serde_json::from_str(&meta).expect("parse child meta");
         assert_eq!(meta.source_thread_id, source);
         assert_eq!(meta.imported_through_ordinal, 2);
@@ -4788,13 +4800,13 @@ INSERT INTO orchestration_v2_projection_messages VALUES
 
 #[tokio::test]
 async fn migrated_thread_continues_on_send_and_delivers_handoff_replay_to_harness() {
-    use akort_daemon::harness::hibernation::Hibernator;
-    use akort_daemon::harness::memory::FakeSampler;
-    use akort_daemon::harness::pool::{
-        FakeAdapter, RuntimeAdapter, RuntimeClass, RuntimeTable, TurnObserver, TurnOutcome,
-    };
-    use akort_daemon::harness::runner::PoolRunner;
-    use akort_daemon::harness::settle::{SettlementBridge, TurnLedger};
+    use akort_daemon_harness::hibernation::Hibernator;
+    use akort_daemon_harness::memory::FakeSampler;
+    use akort_daemon_harness::runner::PoolRunner;
+    use akort_daemon_harness::settle::{SettlementBridge, TurnLedger};
+    use akort_daemon_kernel::session::RuntimeClass;
+    use akort_providers::pool::{FakeAdapter, RuntimeAdapter, TurnObserver, TurnOutcome};
+    use akort_providers::registry::RuntimeTable;
 
     let (dir, daemon) = seeded("import-continue");
     let proj_dir = TestDir::new("import-continue-proj");
@@ -4909,7 +4921,7 @@ INSERT INTO orchestration_v2_projection_messages VALUES
             daemon.clone(),
             Arc::new(FakeSampler::new(10.0)),
             clock(),
-            Arc::new(akort_daemon::process::ProcfsHost),
+            Arc::new(akort_daemon_containment::process::ProcfsHost),
         )
         .with_registry(&registry)
         .with_launch_specs(resolver),
@@ -4928,7 +4940,7 @@ INSERT INTO orchestration_v2_projection_messages VALUES
         &daemon,
         &format!(
             "SELECT COUNT(*) FROM outbox WHERE kind = '{}' AND target_id = '{}'",
-            akort_daemon::mission::OUTBOX_KIND_SEND,
+            akort_daemon_kernel::outbox::OUTBOX_KIND_SEND,
             root_id
         ),
     );
@@ -5022,8 +5034,10 @@ INSERT INTO orchestration_v2_projection_messages VALUES
 #[ignore = "reads live ~/.t3/userdata read-only"]
 #[tokio::test]
 async fn real_t3_userdata_readonly_e2e_migration_and_continuation() {
-    use akort_daemon::harness::pool::{SessionKey, SessionLaunch, TurnAttempt};
-    use akort_daemon::harness::session_store;
+    use akort_daemon_kernel::session::{SessionKey, SessionLaunch};
+    use akort_daemon_mission::harness::session_store;
+    use akort_daemon_runtime::bound;
+    use akort_providers::pool::TurnAttempt;
 
     let home = std::env::var_os("HOME").expect("HOME set");
     let userdata = std::path::PathBuf::from(home).join(".t3/userdata");
@@ -5051,8 +5065,8 @@ async fn real_t3_userdata_readonly_e2e_migration_and_continuation() {
         .join(format!("run-{}", uuid::Uuid::now_v7()));
     std::fs::create_dir_all(&state_dir).expect("create isolated state dir");
     let _guard = IsolatedE2eDir(state_dir.clone());
-    let daemon = akort_daemon::AkortDaemon::open(
-        akort_daemon::DaemonConfig::new(&state_dir)
+    let daemon = akort_daemon_runtime::daemon::AkortDaemon::open(
+        akort_daemon_runtime::daemon::DaemonConfig::new(&state_dir)
             .with_environment(ids::ENV_LOCAL, ids::ENV_LOCAL)
             .with_clock(clock()),
     )
@@ -5169,18 +5183,18 @@ async fn real_t3_userdata_readonly_e2e_migration_and_continuation() {
             });
             tx.internal().accounts.insert(
                 "acct-e2e".into(),
-                akort_daemon::state::AccountMeta {
+                akort_daemon_kernel::state::AccountMeta {
                     pool_key: "e2e-pool".into(),
                     ..Default::default()
                 },
             );
-            akort_daemon::routing::accounts::register_source(
+            akort_daemon_routing::routing::accounts::register_source(
                 tx,
                 "claude",
                 "acct-e2e",
                 "E2E Account",
                 0,
-                akort_daemon::routing::accounts::SourceBinding::OwnHome,
+                akort_daemon_routing::routing::accounts::SourceBinding::OwnHome,
             )
             .expect("source");
             Ok(())
@@ -5208,7 +5222,7 @@ async fn real_t3_userdata_readonly_e2e_migration_and_continuation() {
         &daemon,
         &format!(
             "SELECT COUNT(*) FROM outbox WHERE kind = '{}' AND target_id = '{}'",
-            akort_daemon::mission::OUTBOX_KIND_SEND,
+            akort_daemon_kernel::outbox::OUTBOX_KIND_SEND,
             first_root_id
         ),
     );
@@ -5231,7 +5245,7 @@ async fn real_t3_userdata_readonly_e2e_migration_and_continuation() {
         provider_key: "anthropic".into(),
         account_key: pin.account_key.clone(),
     };
-    let prepared = session_store::write(&daemon, {
+    let prepared = bound::harness::write(&daemon, {
         let key = key.clone();
         let turn_id = turn_id.clone();
         move |tx| {

@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
+use akort_daemon_kernel::session::MigratedThreadMeta;
 use akort_proto::v1;
 
 use super::plan::{ChosenPrs, StoredPrs, put_work};
@@ -12,11 +13,11 @@ use super::tree::{
 };
 use super::{CommitItems, ensure_fallback_project};
 use crate::error::Rejection;
-use crate::harness::session_store::MigratedThreadMeta;
 use crate::import::MISSIONS;
 use crate::import::preview::find_existing_project_for_root;
+use crate::import::snapshots::LoadedThreadTurns;
 use crate::import::snapshots::{MigrationThread, MigrationTurn};
-use crate::import::source::{self, SourceKind};
+use crate::import::source::SourceKind;
 use crate::import::store::ImportRow;
 use crate::import::umcode::{AgentSlot, LoadedTree, SYSTEM_ROLE, TreeOutline};
 use crate::storage::Tx;
@@ -42,7 +43,7 @@ pub(super) fn commit_threads(
     tx: &mut Tx,
     row: &mut ImportRow,
     items: CommitItems<'_>,
-    admitted_turns: &BTreeMap<String, source::LoadedThreadTurns>,
+    admitted_turns: &BTreeMap<String, LoadedThreadTurns>,
     project_ids: &HashMap<String, String>,
     created_projects: &mut Vec<v1::Ref>,
 ) -> Result<Vec<v1::Ref>, Rejection> {

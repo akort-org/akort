@@ -21,10 +21,9 @@ use akort_proto::v1;
 
 use super::*;
 use crate::import::commit::commit_snapshot;
-use crate::import::source::{
-    AgentSlot, LoadedThreadTurns, LoadedTree, MigrationPlan, MigrationThread, MigrationTurn, Scan,
-    ScannedItem, TreeOutline,
-};
+use crate::import::snapshots::{LoadedThreadTurns, MigrationPlan, MigrationThread, MigrationTurn};
+use crate::import::source::{Scan, ScannedItem};
+use crate::import::umcode::{AgentSlot, LoadedTree, TreeOutline};
 use crate::state::*;
 use support::*;
 use tables::{Class, SQL_TABLES};

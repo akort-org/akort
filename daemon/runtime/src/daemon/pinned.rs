@@ -1,11 +1,11 @@
 //! Reads on one pooled connection whose WAL snapshot equals the projection they start from.
 
+use akort_daemon_authz::authz::{self, ReadScope, UnknownBridge, Viewer};
 use akort_proto::v1;
 use rusqlite::Connection;
 use tonic::Status;
 
 use super::{Actor, AkortDaemon};
-use crate::authz::{self, ReadScope, UnknownBridge, Viewer};
 use crate::error::DaemonError;
 use crate::state::DaemonState;
 use crate::storage::Projection;

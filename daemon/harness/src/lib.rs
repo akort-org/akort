@@ -18,6 +18,9 @@ pub mod restart;
 pub mod routing;
 pub mod runner;
 pub mod settle;
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub mod test_support;
 pub mod transcript;
 
 use akort_daemon_containment::{containment, process};

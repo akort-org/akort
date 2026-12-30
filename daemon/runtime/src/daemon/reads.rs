@@ -1,11 +1,11 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use akort_daemon_authz::authz::{self, ReadScope};
 use akort_proto::v1;
 use tonic::Status;
 
 use super::{Actor, AkortDaemon};
-use crate::authz::{self, ReadScope};
 use crate::bound::local_logins::scan_local_logins;
 use crate::bound::provider_wire::provider_descriptors;
 use crate::error::DaemonError;
@@ -79,13 +79,13 @@ impl AkortDaemon {
                     .as_ref()
                     .map(|s| s.favicon_path.clone())
                     .or_else(|| {
-                        crate::projects::read_project_settings(sql, &project_id)
+                        akort_daemon_workspace::projects::read_project_settings(sql, &project_id)
                             .ok()
                             .flatten()
                             .map(|s| s.favicon_path)
                     })
                     .unwrap_or_default();
-                let root = crate::projects::resolve_project_root_with_workspaces(
+                let root = akort_daemon_workspace::projects::resolve_project_root_with_workspaces(
                     state,
                     Some(sql),
                     workspaces.as_deref(),
@@ -102,7 +102,10 @@ impl AkortDaemon {
             });
         };
         tokio::task::spawn_blocking(move || {
-            crate::projects::favicon::resolve_project_favicon(&root, &explicit_path)
+            akort_daemon_workspace::projects::favicon::resolve_project_favicon(
+                &root,
+                &explicit_path,
+            )
         })
         .await
         .map_err(|err| Status::internal(format!("favicon resolution task failed: {err}")))?
@@ -114,7 +117,7 @@ impl AkortDaemon {
         actor: &Actor,
         request: v1::ListThreadReadGrantsRequest,
     ) -> Result<v1::ListThreadReadGrantsResponse, Status> {
-        crate::authz::cross_read::normalize_grant_thread_selector(&request)
+        akort_daemon_authz::authz::cross_read::normalize_grant_thread_selector(&request)
             .map_err(Status::from)?;
         let grantor = actor.clone();
         self.read_pinned(
@@ -123,8 +126,10 @@ impl AkortDaemon {
             authz::UnknownBridge::Denied,
             |_, _, _| Ok(()),
             move |(), sql| {
-                crate::authz::cross_read::list_thread_read_grants(sql, &grantor, &request)
-                    .map_err(Status::from)
+                akort_daemon_authz::authz::cross_read::list_thread_read_grants(
+                    sql, &grantor, &request,
+                )
+                .map_err(Status::from)
             },
         )
         .await
@@ -170,7 +175,7 @@ impl AkortDaemon {
         actor: &Actor,
         request: v1::GetUpdateStatusRequest,
     ) -> Result<v1::UpdateStatus, Status> {
-        crate::updater::control::get_update_status(self, actor, &request).await
+        crate::bound::update_status::get_update_status(self, actor, &request).await
     }
 
     pub async fn read_account_sources(

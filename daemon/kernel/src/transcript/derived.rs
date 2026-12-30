@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use akort_proto::v1;
 use akort_proto::v1::transcript_item::Body;
 
-use crate::import::{IMPORT_THREAD_PREFIX, ImportedThreadScope, parse_imported_author};
+use crate::import_scope::{IMPORT_THREAD_PREFIX, ImportedThreadScope, parse_imported_author};
 use crate::staging::STAGED_BATCH_KIND;
 
 /// Which lookup a reference serves.

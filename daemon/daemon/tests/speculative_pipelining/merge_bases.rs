@@ -1,6 +1,6 @@
 //! The three outcomes of the merge-base rule on upstreams that rewrote or reverted what they had marked.
 
-use akort_daemon::plan_engine::pipelining::ReconcileReason;
+use akort_daemon_kernel::pipelining::ReconcileReason;
 
 use super::support::*;
 

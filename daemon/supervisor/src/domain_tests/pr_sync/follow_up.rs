@@ -21,7 +21,7 @@ fn link(tx: &mut Tx, number: u64, head: &str, queue: v1::MergeQueueState) {
         repo_id: SLUG.to_owned(),
         number,
     };
-    crate::mission::link_pr(tx, &request).unwrap();
+    akort_daemon_plan_engine::pr_links::link_pr(tx, &request).unwrap();
     update_pr(tx, &pr_id(number), |pr| {
         pr.head_sha = head.to_owned();
         pr.queue_state = Some(queue as i32);

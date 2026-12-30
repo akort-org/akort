@@ -2,18 +2,23 @@ use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::Duration;
 
-use akort_daemon::Io;
-use akort_daemon::harness::ProviderSignal;
-use akort_daemon::harness::pool::{
-    HandoffReplay, LaunchSpec, LocalOpenAiV1, LocalV1Config, PoolError, Prepared, ProbeOutcome,
-    ReattachRefused, ReplayMessage, ReplayRole, RuntimeAdapter, SessionBinding, SessionKey,
-    SessionLaunch, ToolCallEvent, TurnAttempt, TurnObserver, TurnOutcome, TurnReconcile,
+use akort_daemon_containment::process::ProcfsHost;
+use akort_daemon_harness::adapters::local_v1::{
+    ApiKey, ApiKeySource, EndpointSource, StaticEndpoints,
+};
+use akort_daemon_harness::adapters::{LocalOpenAiV1, LocalV1Config};
+use akort_daemon_harness::test_support::production_runtimes;
+use akort_daemon_kernel::Io;
+use akort_daemon_kernel::session::{
+    PoolError, Prepared, ProviderSignal, SessionBinding, SessionKey, SessionLaunch,
+};
+use akort_daemon_kernel::state::{AccountEndpoint, SecretRef};
+use akort_daemon_kernel::usage::{CommandSample, UsageSample};
+use akort_providers::pool::{
+    HandoffReplay, LaunchSpec, ProbeOutcome, ReattachRefused, ReplayMessage, ReplayRole,
+    RuntimeAdapter, ToolCallEvent, TurnAttempt, TurnObserver, TurnOutcome, TurnReconcile,
     TurnRequest,
 };
-use akort_daemon::harness::providers::production_runtimes;
-use akort_daemon::mcp::advisories::{CommandSample, UsageSample};
-use akort_daemon::process::ProcfsHost;
-use akort_daemon::state::{AccountEndpoint, SecretRef};
 use axum::Router;
 use axum::body::Body;
 use axum::extract::State;
@@ -27,10 +32,7 @@ use tokio::sync::{Notify, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
 
 #[cfg(unix)]
-use akort_daemon::harness::adapters::local_v1::secret_ref;
-use akort_daemon::harness::adapters::local_v1::{
-    ApiKey, ApiKeySource, EndpointSource, StaticEndpoints,
-};
+use akort_daemon_harness::adapters::local_v1::secret_ref;
 
 #[test]
 fn registered_in_production() {
@@ -1574,7 +1576,7 @@ async fn usage_is_attempt_keyed_and_provider_errors_are_classified() {
     assert!(credential.credential_rejected);
     let outage = signal_of("turn-5").expect("server_error evidence");
     assert_eq!(
-        akort_daemon::harness::classify(&outage),
+        akort_daemon_mission::harness::classify(&outage),
         akort_proto::v1::ErrorClass::ProviderOutage
     );
 }
@@ -1878,8 +1880,8 @@ async fn steer_is_unsupported() {
 }
 
 /// A probe of `account`'s own route, with no configured endpoint from a due snapshot.
-fn probe_target(account: &str) -> akort_daemon::harness::pool::ProbeTarget {
-    akort_daemon::harness::pool::ProbeTarget {
+fn probe_target(account: &str) -> akort_providers::pool::ProbeTarget {
+    akort_providers::pool::ProbeTarget {
         account_key: account.into(),
         endpoint: None,
         epoch: 0,
@@ -1888,7 +1890,7 @@ fn probe_target(account: &str) -> akort_daemon::harness::pool::ProbeTarget {
 
 #[tokio::test]
 async fn an_mcp_endpoint_without_an_agent_token_refuses_the_launch() {
-    use akort_daemon::containment::{ENV_AGENT_TOKEN, ENV_MCP_SOCK};
+    use akort_daemon_containment::containment::{ENV_AGENT_TOKEN, ENV_MCP_SOCK};
 
     let (base, server) = serve(vec![]).await;
     let state_dir = std::env::temp_dir().join("akort-local-v1-no-token");
@@ -1942,12 +1944,13 @@ async fn an_mcp_endpoint_without_an_agent_token_refuses_the_launch() {
 mod mcp {
     use std::path::PathBuf;
 
-    use akort_daemon::clock::ManualClock;
-    use akort_daemon::containment::{ENV_AGENT_TOKEN, ENV_MCP_SOCK};
-    use akort_daemon::fixture::{at, ids};
-    use akort_daemon::harness::agent_sockets::{AgentSockets, WithAgentSockets};
-    use akort_daemon::mcp::{ExternalMcpPool, McpGateway, McpTokenAuthority, MintTokenSpec};
-    use akort_daemon::{AkortDaemon, DaemonConfig, v1};
+    use akort_daemon_containment::containment::{ENV_AGENT_TOKEN, ENV_MCP_SOCK};
+    use akort_daemon_harness::agent_sockets::{AgentSockets, WithAgentSockets};
+    use akort_daemon_kernel::clock::ManualClock;
+    use akort_daemon_mcp::mcp::{ExternalMcpPool, McpGateway, McpTokenAuthority, MintTokenSpec};
+    use akort_daemon_runtime::daemon::{AkortDaemon, DaemonConfig};
+    use akort_daemon_runtime::fixture::{at, ids};
+    use akort_proto::v1;
 
     use super::*;
 
@@ -1999,7 +2002,7 @@ mod mcp {
                     if tx.get::<v1::Agent>(&id).is_none() {
                         tx.internal().agents.insert(
                             id.clone(),
-                            akort_daemon::state::AgentMeta {
+                            akort_daemon_kernel::state::AgentMeta {
                                 mission_id: ids::MISSION_LIVE.into(),
                                 turn_id: format!("turn-{id}"),
                                 ..Default::default()
@@ -2015,7 +2018,8 @@ mod mcp {
                             ..Default::default()
                         });
                     }
-                    let generation = akort_daemon::mcp::auth::next_pin_generation(tx, &id, 1)?;
+                    let generation =
+                        akort_daemon_authz::agent_tokens::next_pin_generation(tx, &id, 1)?;
                     let pin_ref = tx.make_ref("pins", &id, generation);
                     tx.put(v1::Pin {
                         r#ref: Some(pin_ref.clone()),

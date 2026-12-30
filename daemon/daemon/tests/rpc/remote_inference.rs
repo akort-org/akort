@@ -3,14 +3,16 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::common;
-use akort_daemon::fixture::ids;
-use akort_daemon::remote::{LoopbackPeer, ToolCall, ToolExecutor, ToolOutcome};
-use akort_daemon::routing::accounts::{SourceBinding, register_source};
-use akort_daemon::routing::endpoints::reconcile_route_endpoints;
-use akort_daemon::scheduler::ranked_accounts;
-use akort_daemon::state::AccountEndpoint;
-use akort_daemon::v1;
-use akort_daemon::{AkortDaemon, Io};
+use akort_daemon_harness::routing::endpoints::reconcile_route_endpoints;
+use akort_daemon_kernel::Io;
+use akort_daemon_kernel::state::AccountEndpoint;
+use akort_daemon_mission::remote::{ToolCall, ToolExecutor, ToolOutcome};
+use akort_daemon_mission::scheduler::ranked_accounts;
+use akort_daemon_routing::routing::accounts::{SourceBinding, register_source};
+use akort_daemon_runtime::bound::remote::LoopbackPeer;
+use akort_daemon_runtime::daemon::AkortDaemon;
+use akort_daemon_runtime::fixture::ids;
+use akort_proto::v1;
 use common::*;
 
 mod admission;
@@ -19,7 +21,7 @@ mod reservation;
 /// A seeded origin started with a flag for its Local /v1 account, which has no endpoint of its own.
 async fn open_origin(
     dir: &TestDir,
-    clock: Arc<akort_daemon::clock::ManualClock>,
+    clock: Arc<akort_daemon_kernel::clock::ManualClock>,
 ) -> Arc<AkortDaemon> {
     let daemon = open_seeded(dir, clock);
     let endpoint = AccountEndpoint {
@@ -190,7 +192,7 @@ async fn remote_inference_fallback_keeps_execution_and_ledger_on_origin() {
     });
     assert_eq!(execution_env.as_deref(), Some(ids::ENV_LOCAL));
     let owner_epoch =
-        local.read(|s| akort_daemon::remote::mission_owner_epoch(s, ids::MISSION_LIVE));
+        local.read(|s| akort_daemon_mission::remote::mission_owner_epoch(s, ids::MISSION_LIVE));
     assert_eq!(owner_epoch, Some((1, ids::ENV_LOCAL.to_owned())));
     assert!(local.read(|s| s.tables.handoffs.is_empty()));
     assert!(studio.read(|s| s.tables.handoffs.is_empty()));
@@ -293,7 +295,7 @@ async fn route_execution_mode_must_match_the_hosts() {
 
 async fn linked_studio(
     dir: &TestDir,
-    clock: std::sync::Arc<akort_daemon::clock::ManualClock>,
+    clock: std::sync::Arc<akort_daemon_kernel::clock::ManualClock>,
 ) -> std::sync::Arc<AkortDaemon> {
     linked_peer(dir, ids::ENV_STUDIO, clock).await
 }
@@ -302,7 +304,7 @@ async fn linked_studio(
 async fn linked_peer(
     dir: &TestDir,
     env: &str,
-    clock: Arc<akort_daemon::clock::ManualClock>,
+    clock: Arc<akort_daemon_kernel::clock::ManualClock>,
 ) -> Arc<AkortDaemon> {
     let peer = open_plain(dir, env, clock);
     let linked = peer
@@ -325,7 +327,7 @@ async fn linked_peer(
 }
 
 fn owner_epoch(daemon: &AkortDaemon) -> Option<(u64, String)> {
-    daemon.read(|s| akort_daemon::remote::mission_owner_epoch(s, ids::MISSION_LIVE))
+    daemon.read(|s| akort_daemon_mission::remote::mission_owner_epoch(s, ids::MISSION_LIVE))
 }
 
 #[tokio::test]
@@ -349,7 +351,7 @@ async fn fenced_handoff_requires_prepare_transfer_and_rejects_stale_epoch_tool_c
     });
     assert!(
         daemon
-            .read(|s| akort_daemon::remote::mission_checkpoint(s, ids::MISSION_LIVE))
+            .read(|s| akort_daemon_mission::remote::mission_checkpoint(s, ids::MISSION_LIVE))
             .is_none(),
         "a running mission has no checkpoint"
     );
@@ -364,7 +366,7 @@ async fn fenced_handoff_requires_prepare_transfer_and_rejects_stale_epoch_tool_c
         .expect("pause");
     assert_accepted(&paused);
     let checkpoint = daemon
-        .read(|s| akort_daemon::remote::mission_checkpoint(s, ids::MISSION_LIVE))
+        .read(|s| akort_daemon_mission::remote::mission_checkpoint(s, ids::MISSION_LIVE))
         .expect("pause records a checkpoint");
 
     // (a) A non-empty but unrecorded checkpoint is rejected by both steps.
@@ -450,7 +452,10 @@ async fn fenced_handoff_requires_prepare_transfer_and_rejects_stale_epoch_tool_c
             .as_ref()
             .and_then(|i| i.blockers.as_ref())
             .map(|b| (b.kind.as_str(), b.id.as_str())),
-        Some((akort_daemon::remote::TRANSFER_ACK_KIND, handoff_id.as_str()))
+        Some((
+            akort_daemon_mission::remote::TRANSFER_ACK_KIND,
+            handoff_id.as_str()
+        ))
     );
     assert_eq!(owner_epoch(&daemon), Some((1, ids::ENV_LOCAL.to_owned())));
 
@@ -640,7 +645,7 @@ async fn turn_source(daemon: &AkortDaemon, account_id: &'static str, enabled: bo
                 "UPDATE account_sources SET enabled = ?2 WHERE account_id = ?1",
                 rusqlite::params![account_id, enabled],
             )
-            .map_err(|_| akort_daemon::error::issue(v1::IssueCode::Unsupported))
+            .map_err(|_| akort_daemon_kernel::error::issue(v1::IssueCode::Unsupported))
     });
     assert_eq!(turned.await.expect("host").expect("turn the source"), 1);
 }
@@ -725,7 +730,7 @@ async fn set_paused(daemon: &AkortDaemon, paused: bool) -> Option<v1::Ref> {
     }
     .expect("pause or resume");
     assert_accepted(&receipt);
-    daemon.read(|s| akort_daemon::remote::mission_checkpoint(s, ids::MISSION_LIVE))
+    daemon.read(|s| akort_daemon_mission::remote::mission_checkpoint(s, ids::MISSION_LIVE))
 }
 
 #[tokio::test]
@@ -794,7 +799,7 @@ async fn transfer_acknowledgment_binds_one_preparation_and_checkpoint() {
             .as_ref()
             .and_then(|i| i.blockers.as_ref())
             .map(|b| b.kind.as_str()),
-        Some(akort_daemon::remote::TRANSFER_ACK_KIND)
+        Some(akort_daemon_mission::remote::TRANSFER_ACK_KIND)
     );
     assert_eq!(owner_epoch(&daemon), Some((1, ids::ENV_LOCAL.to_owned())));
     let superseded = daemon
@@ -854,8 +859,8 @@ async fn transfer_acknowledgment_binds_one_preparation_and_checkpoint() {
 
 #[tokio::test]
 async fn confirm_transfer_rejects_mismatched_destination_transfer_receipt() {
-    use akort_daemon::Io;
-    use akort_daemon::remote::{
+    use akort_daemon_kernel::Io;
+    use akort_daemon_mission::remote::{
         PeerError, RemotePeer, SlotLease, SlotReservation, TransferReceipt,
     };
 

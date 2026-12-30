@@ -7,11 +7,12 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
 use std::sync::Arc;
 
-use akort_daemon::harness::providers::account_port;
-use akort_daemon::server::AkortService;
-use akort_daemon::{AkortDaemon, v1};
+use akort_daemon_harness::test_support::account_port;
 #[cfg(unix)]
 use akort_daemon_routing::routing::login_store::{stage_login, write_login};
+use akort_daemon_runtime::daemon::AkortDaemon;
+use akort_daemon_runtime::server::AkortService;
+use akort_proto::v1;
 use akort_rpc::v1::mission_service_server::MissionService;
 
 use crate::common::*;
@@ -493,7 +494,7 @@ async fn preview_import_populates_validated_workspace_root_and_checked_timestamp
            ('m2', 't2', 'user', 0, '2026-05-01T10:00:00Z', '{{\"text\":\"hello\"}}'),
            ('m3', 't3', 'user', 0, '2026-05-01T10:00:00Z', '{{\"text\":\"extreme\"}}');"
     );
-    akort_daemon::import::seed_t3_snapshot_db(&t3_dir.join("statev2.sqlite"), &sql).unwrap();
+    akort_daemon_import::import::seed_t3_snapshot_db(&t3_dir.join("statev2.sqlite"), &sql).unwrap();
     let find_sp = |items: &[v1::ImportItem], sp: &str| {
         items.iter().find(|i| i.source_path == sp).unwrap().clone()
     };

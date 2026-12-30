@@ -5,33 +5,37 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use akort_daemon::fixture::ids;
-use akort_daemon::harness::hibernation::Hibernator;
-use akort_daemon::harness::memory::FakeSampler;
-use akort_daemon::harness::pool::{
-    FakeAdapter, LaunchSpec, RuntimeAdapter, RuntimeClass, RuntimeTable, SessionBinding,
-    SessionKey, TurnAttempt, TurnOutcome,
+use akort_daemon_containment::process::ProcfsHost;
+use akort_daemon_harness::hibernation::Hibernator;
+use akort_daemon_harness::memory::FakeSampler;
+use akort_daemon_harness::routing::endpoints::reconcile_route_endpoints;
+use akort_daemon_harness::runner::PoolRunner;
+use akort_daemon_harness::settle::{Settled, TurnLedger};
+use akort_daemon_kernel::identity::Actor;
+use akort_daemon_kernel::session::{RuntimeClass, SessionBinding, SessionKey};
+use akort_daemon_kernel::state::{AccountEndpoint, AccountMeta, AgentMeta, SecretRef};
+use akort_daemon_kernel::storage::{IMPLICIT_MODEL_POLICY_REVISION, migrate_schema};
+use akort_daemon_kernel::usage::{CallUsage, SampleSession, UsageSample};
+use akort_daemon_mcp::mcp::{McpTokenAuthority, MintTokenSpec, dispatch_builtin_tool};
+use akort_daemon_mission::harness::session_store as store;
+use akort_daemon_mission::mission::{
+    AgentDispatch, AgentDispatchAction, AgentRunner, DispatchError,
 };
-use akort_daemon::harness::runner::PoolRunner;
-use akort_daemon::harness::session_store as store;
-use akort_daemon::harness::settle::{Settled, TurnLedger};
-use akort_daemon::harness::workspace::{LaunchSpecSource, WorkspaceError};
-use akort_daemon::mcp::advisories::{CallUsage, SampleSession, UsageSample};
-use akort_daemon::mcp::{McpTokenAuthority, MintTokenSpec, dispatch_builtin_tool};
-use akort_daemon::mission::{AgentDispatch, AgentDispatchAction, AgentRunner, DispatchError};
-use akort_daemon::process::ProcfsHost;
-use akort_daemon::routing::accounts::{SourceBinding, register_source};
-use akort_daemon::routing::endpoints::reconcile_route_endpoints;
-use akort_daemon::routing::governance::{
+use akort_daemon_routing::capacity::InFlight;
+use akort_daemon_routing::routing::accounts::{SourceBinding, register_source};
+use akort_daemon_routing::routing::governance::{
     self, ApprovalChoice, ApprovalRequester, ApprovalScope, ApprovalTuple, ApprovedDispatch,
     ChainEntry, DispatchKind, EffectivePolicy, ExecutedModelCheck, ExecutedModelMismatch,
     GovernanceDecision, GovernanceError, GovernanceInput, LiveAccount, NO_REASONING_EFFORT,
     RejectReason, SpawnBypass,
 };
-use akort_daemon::scheduler::InFlight;
-use akort_daemon::state::{AccountEndpoint, AccountMeta, AgentMeta, SecretRef};
-use akort_daemon::storage::{IMPLICIT_MODEL_POLICY_REVISION, migrate_schema};
-use akort_daemon::{Actor, AkortDaemon, DaemonConfig, v1};
+use akort_daemon_runtime::bound;
+use akort_daemon_runtime::daemon::{AkortDaemon, DaemonConfig};
+use akort_daemon_runtime::fixture::ids;
+use akort_daemon_workspace::harness::workspace::{LaunchSpecSource, WorkspaceError};
+use akort_proto::v1;
+use akort_providers::pool::{FakeAdapter, LaunchSpec, RuntimeAdapter, TurnAttempt, TurnOutcome};
+use akort_providers::registry::RuntimeTable;
 use prost::Message;
 use rusqlite::{Connection, params};
 use serde_json::{Map, Value, json};
@@ -1029,7 +1033,7 @@ fn input_for<'a>(
 #[tokio::test]
 async fn f184_agent_pool_hints_are_rejected_with_a_role_chain_or_unadvertised_while_owner_spawns_work()
  {
-    use akort_daemon::mcp::McpError;
+    use akort_daemon_authz::mcp_error::McpError;
 
     let dir = common::TestDir::new("gov-f184");
     let daemon = common::open_seeded(&dir, common::clock());
@@ -1682,7 +1686,7 @@ async fn f228_f218_executed_model_check_uses_dispatched_policy_and_persists_guar
                 None,
                 tx.now.timestamp_millis(),
             )
-            .map_err(|_| akort_daemon::error::issue(v1::IssueCode::Unsupported))?;
+            .map_err(|_| akort_daemon_kernel::error::issue(v1::IssueCode::Unsupported))?;
             Ok(())
         })
         .await
@@ -1872,7 +1876,7 @@ async fn governance_rpcs_set_get_approve_and_deny_models() {
             let live = Live::healthy();
             let now = tx.now.timestamp_millis();
             let decision = governance::evaluate(tx.sql, &input, &live, now)
-                .map_err(|_| akort_daemon::error::issue(v1::IssueCode::Unsupported))?;
+                .map_err(|_| akort_daemon_kernel::error::issue(v1::IssueCode::Unsupported))?;
             let (approval_id, tuple) = needs(decision);
             Ok((approval_id, tuple))
         })
@@ -1961,7 +1965,7 @@ async fn governance_rpcs_set_get_approve_and_deny_models() {
             let live = Live::healthy();
             let now = tx.now.timestamp_millis();
             let decision = governance::evaluate(tx.sql, &input, &live, now)
-                .map_err(|_| akort_daemon::error::issue(v1::IssueCode::Unsupported))?;
+                .map_err(|_| akort_daemon_kernel::error::issue(v1::IssueCode::Unsupported))?;
             let (id, _) = needs(decision);
             Ok(id)
         })
@@ -2015,7 +2019,7 @@ async fn governance_rpcs_set_get_approve_and_deny_models() {
             let live = Live::healthy();
             let now = tx.now.timestamp_millis();
             let decision = governance::evaluate(tx.sql, &input, &live, now)
-                .map_err(|_| akort_daemon::error::issue(v1::IssueCode::Unsupported))?;
+                .map_err(|_| akort_daemon_kernel::error::issue(v1::IssueCode::Unsupported))?;
             Ok(needs(decision))
         })
         .await
@@ -2031,7 +2035,7 @@ struct GovSpecs;
 impl LaunchSpecSource for GovSpecs {
     fn launch_spec(
         &self,
-        _state: &akort_daemon::state::DaemonState,
+        _state: &akort_daemon_kernel::state::DaemonState,
         _key: &SessionKey,
     ) -> Result<LaunchSpec, WorkspaceError> {
         Ok(LaunchSpec::default())
@@ -2135,7 +2139,7 @@ async fn f219_f228_pool_runner_gate_blocks_until_approved_and_verifies_dispatche
     let binding = SessionBinding::fresh(adapter.prepare(&key, &spec).await.expect("prepare"));
     let launch = adapter.spawn(&key, &spec, &binding).await.expect("spawn");
     let warm_key = key.clone();
-    store::write(&daemon, move |tx| {
+    bound::harness::write(&daemon, move |tx| {
         store::create_warm(tx, &warm_key, &launch, 0)
     })
     .await
@@ -2167,9 +2171,11 @@ async fn f219_f228_pool_runner_gate_blocks_until_approved_and_verifies_dispatche
                 .await
                 .expect("host")
                 .expect("claim");
-            let authorization = store::write(&daemon, |tx| {
+            let authorization = bound::harness::write(&daemon, |tx| {
                 Ok(match store::check_dispatch(tx, "a1") {
-                    akort_daemon::harness::session_store::DispatchCheck::Authorized(auth) => auth,
+                    akort_daemon_mission::harness::session_store::DispatchCheck::Authorized(
+                        auth,
+                    ) => auth,
                     other => panic!("not authorized: {other:?}"),
                 })
             })
@@ -2232,7 +2238,7 @@ async fn f219_f228_pool_runner_gate_blocks_until_approved_and_verifies_dispatche
                 1,
                 governance::DEFAULT_POLICY_REVISION,
             )
-            .map_err(|_| akort_daemon::error::issue(v1::IssueCode::Unsupported))?;
+            .map_err(|_| akort_daemon_kernel::error::issue(v1::IssueCode::Unsupported))?;
             let id = "approval-acct".to_owned();
             tx.sql
                 .execute(
@@ -2251,9 +2257,9 @@ async fn f219_f228_pool_runner_gate_blocks_until_approved_and_verifies_dispatche
                         now
                     ],
                 )
-                .map_err(|_| akort_daemon::error::issue(v1::IssueCode::Unsupported))?;
+                .map_err(|_| akort_daemon_kernel::error::issue(v1::IssueCode::Unsupported))?;
             governance::decide_approval(tx.sql, "implementer", &id, &tuple, true, "owner", now)
-                .map_err(|_| akort_daemon::error::issue(v1::IssueCode::Unsupported))?;
+                .map_err(|_| akort_daemon_kernel::error::issue(v1::IssueCode::Unsupported))?;
             Ok(id)
         })
         .await
@@ -2300,7 +2306,7 @@ async fn f219_f228_pool_runner_gate_blocks_until_approved_and_verifies_dispatche
                 None,
                 tx.now.timestamp_millis(),
             )
-            .map_err(|_| akort_daemon::error::issue(v1::IssueCode::Unsupported))?;
+            .map_err(|_| akort_daemon_kernel::error::issue(v1::IssueCode::Unsupported))?;
             Ok(())
         })
         .await
@@ -2339,13 +2345,13 @@ async fn f219_f228_pool_runner_gate_blocks_until_approved_and_verifies_dispatche
         .host(|tx| {
             let now = tx.now.timestamp_millis();
             governance::put_policy(tx.sql, "implementer", SCARCE, true, None, now)
-                .map_err(|_| akort_daemon::error::issue(v1::IssueCode::Unsupported))?;
+                .map_err(|_| akort_daemon_kernel::error::issue(v1::IssueCode::Unsupported))?;
             tx.sql
                 .execute(
                     "UPDATE account_sources SET generation = generation + 1 WHERE account_id = 'acct'",
                     [],
                 )
-                .map_err(|_| akort_daemon::error::issue(v1::IssueCode::Unsupported))?;
+                .map_err(|_| akort_daemon_kernel::error::issue(v1::IssueCode::Unsupported))?;
             Ok(())
         })
         .await
@@ -2593,7 +2599,7 @@ impl GovRig {
         let binding = SessionBinding::fresh(adapter.prepare(&key, &spec).await.expect("prepare"));
         let launch = adapter.spawn(&key, &spec, &binding).await.expect("spawn");
         let warm_key = key.clone();
-        store::write(&daemon, move |tx| {
+        bound::harness::write(&daemon, move |tx| {
             store::create_warm(tx, &warm_key, &launch, 0)
         })
         .await
@@ -2608,7 +2614,10 @@ impl GovRig {
         }
     }
 
-    async fn edit(&self, edit: impl FnOnce(&mut akort_daemon::storage::Tx) + Send + 'static) {
+    async fn edit(
+        &self,
+        edit: impl FnOnce(&mut akort_daemon_kernel::storage::Tx) + Send + 'static,
+    ) {
         self.daemon
             .host(move |tx| {
                 edit(tx);
@@ -2643,7 +2652,7 @@ impl GovRig {
             .await
             .expect("host")
             .expect("claim");
-        store::write(&self.daemon, |tx| {
+        bound::harness::write(&self.daemon, |tx| {
             Ok(match store::check_dispatch(tx, "a1") {
                 store::DispatchCheck::Authorized(auth) => auth,
                 other => panic!("not authorized: {other:?}"),
@@ -2659,7 +2668,7 @@ impl GovRig {
         turn: u64,
         authorization: store::DispatchAuthorization,
         action: AgentDispatchAction,
-    ) -> Result<akort_daemon::mission::DispatchAck, DispatchError> {
+    ) -> Result<akort_daemon_mission::mission::DispatchAck, DispatchError> {
         self.runner
             .dispatch(AgentDispatch {
                 intent_key,
@@ -2683,7 +2692,7 @@ impl GovRig {
         &self,
         intent_key: &str,
         turn: u64,
-    ) -> Result<akort_daemon::mission::DispatchAck, DispatchError> {
+    ) -> Result<akort_daemon_mission::mission::DispatchAck, DispatchError> {
         let authorization = self.authorize(intent_key, turn).await;
         self.dispatch_with(
             intent_key.to_owned(),
@@ -2771,9 +2780,9 @@ async fn insert_approved_once(
                         now
                     ],
                 )
-                .map_err(|_| akort_daemon::error::issue(v1::IssueCode::Unsupported))?;
+                .map_err(|_| akort_daemon_kernel::error::issue(v1::IssueCode::Unsupported))?;
             governance::decide_approval(tx.sql, &role, &approval_id, &tuple, true, "owner", now)
-                .map_err(|_| akort_daemon::error::issue(v1::IssueCode::Unsupported))?;
+                .map_err(|_| akort_daemon_kernel::error::issue(v1::IssueCode::Unsupported))?;
             Ok(())
         })
         .await
@@ -2944,7 +2953,7 @@ async fn f523_full_account_with_no_window_still_delivers_its_existing_pin() {
         let in_flight = InFlight::read(tx, "").expect("in flight");
         assert_eq!(in_flight.on("acct"), 1);
         let now = tx.now.timestamp_millis();
-        assert!(!akort_daemon::scheduler::account_admits(
+        assert!(!akort_daemon_routing::capacity::account_admits(
             tx.state(),
             &in_flight,
             "acct",
@@ -3141,7 +3150,7 @@ async fn f556_real_quota_window_sub_percent_floor_needs_approval() {
                 Some(1),
                 now,
             )
-            .map_err(|_| akort_daemon::error::issue(v1::IssueCode::Unsupported))?;
+            .map_err(|_| akort_daemon_kernel::error::issue(v1::IssueCode::Unsupported))?;
             Ok(())
         })
         .await
@@ -3293,7 +3302,7 @@ async fn f555_local_v1_route_retirement_preserves_enabled_and_restore_uses_new_g
                     "UPDATE account_sources SET enabled = 0 WHERE account_id = ?1",
                     [account],
                 )
-                .map_err(|_| akort_daemon::error::issue(v1::IssueCode::Unsupported))?;
+                .map_err(|_| akort_daemon_kernel::error::issue(v1::IssueCode::Unsupported))?;
             Ok(())
         })
         .await
@@ -3473,7 +3482,7 @@ async fn f561_retired_local_v1_endpoint_refuses_delivery_for_existing_pin() {
     let binding = SessionBinding::fresh(adapter.prepare(&key, &spec).await.expect("prepare"));
     let launch = adapter.spawn(&key, &spec, &binding).await.expect("spawn");
     let warm_key = key.clone();
-    store::write(&daemon, move |tx| {
+    bound::harness::write(&daemon, move |tx| {
         store::create_warm(tx, &warm_key, &launch, 0)
     })
     .await
@@ -3505,9 +3514,11 @@ async fn f561_retired_local_v1_endpoint_refuses_delivery_for_existing_pin() {
                 .await
                 .expect("host")
                 .expect("claim");
-            let authorization = store::write(&daemon, |tx| {
+            let authorization = bound::harness::write(&daemon, |tx| {
                 Ok(match store::check_dispatch(tx, "a1") {
-                    akort_daemon::harness::session_store::DispatchCheck::Authorized(auth) => auth,
+                    akort_daemon_mission::harness::session_store::DispatchCheck::Authorized(
+                        auth,
+                    ) => auth,
                     other => panic!("not authorized: {other:?}"),
                 })
             })
@@ -3751,7 +3762,7 @@ async fn f558_deferred_next_turn_route_switch_parks_after_first_turn_settles() {
                 None,
                 tx.now.timestamp_millis(),
             )
-            .map_err(|_| akort_daemon::error::issue(v1::IssueCode::Unsupported))?;
+            .map_err(|_| akort_daemon_kernel::error::issue(v1::IssueCode::Unsupported))?;
             Ok(())
         })
         .await
@@ -3788,7 +3799,9 @@ async fn f558_deferred_next_turn_route_switch_parks_after_first_turn_settles() {
                                  WHERE account_id = ?1",
                                 [&account],
                             )
-                            .map_err(|_| akort_daemon::error::issue(v1::IssueCode::Unsupported))?;
+                            .map_err(|_| {
+                                akort_daemon_kernel::error::issue(v1::IssueCode::Unsupported)
+                            })?;
                     } else {
                         governance::put_policy(
                             tx.sql,
@@ -3798,7 +3811,9 @@ async fn f558_deferred_next_turn_route_switch_parks_after_first_turn_settles() {
                             None,
                             tx.now.timestamp_millis(),
                         )
-                        .map_err(|_| akort_daemon::error::issue(v1::IssueCode::Unsupported))?;
+                        .map_err(|_| {
+                            akort_daemon_kernel::error::issue(v1::IssueCode::Unsupported)
+                        })?;
                     }
                     Ok(())
                 })
@@ -3841,7 +3856,9 @@ async fn f529_approve_model_rejects_stale_generation_or_policy_revision_card() {
                              WHERE account_id = ?1",
                             [account_id.as_str()],
                         )
-                        .map_err(|_| akort_daemon::error::issue(v1::IssueCode::Unsupported))?;
+                        .map_err(|_| {
+                            akort_daemon_kernel::error::issue(v1::IssueCode::Unsupported)
+                        })?;
                     Ok(())
                 })
                 .await
@@ -3858,7 +3875,7 @@ async fn f529_approve_model_rejects_stale_generation_or_policy_revision_card() {
                         None,
                         tx.now.timestamp_millis(),
                     )
-                    .map_err(|_| akort_daemon::error::issue(v1::IssueCode::Unsupported))?;
+                    .map_err(|_| akort_daemon_kernel::error::issue(v1::IssueCode::Unsupported))?;
                     Ok(())
                 })
                 .await
@@ -3918,7 +3935,7 @@ async fn f524_reconcile_preserves_disabled_and_unrelated_sources() {
                     "UPDATE account_sources SET enabled = 0 WHERE account_id = 'acct-disabled-v1'",
                     [],
                 )
-                .map_err(|_| akort_daemon::error::issue(v1::IssueCode::Unsupported))?;
+                .map_err(|_| akort_daemon_kernel::error::issue(v1::IssueCode::Unsupported))?;
             Ok(())
         })
         .await
@@ -4043,7 +4060,7 @@ async fn f536_reconcile_round_trip_stales_approval() {
                 None,
                 tx.now.timestamp_millis(),
             )
-            .map_err(|_| akort_daemon::error::issue(v1::IssueCode::Unsupported))?;
+            .map_err(|_| akort_daemon_kernel::error::issue(v1::IssueCode::Unsupported))?;
             Ok(())
         })
         .await
@@ -4064,7 +4081,9 @@ async fn f536_reconcile_round_trip_stales_approval() {
                 *live.fingerprint.borrow_mut() = Some(fingerprint.clone());
                 let (approval_id, tuple) = needs(
                     governance::evaluate(tx.sql, &launch, &live, tx.now.timestamp_millis())
-                        .map_err(|_| akort_daemon::error::issue(v1::IssueCode::Unsupported))?,
+                        .map_err(|_| {
+                            akort_daemon_kernel::error::issue(v1::IssueCode::Unsupported)
+                        })?,
                 );
                 governance::decide_approval(
                     tx.sql,
@@ -4075,10 +4094,12 @@ async fn f536_reconcile_round_trip_stales_approval() {
                     "owner",
                     tx.now.timestamp_millis(),
                 )
-                .map_err(|_| akort_daemon::error::issue(v1::IssueCode::Unsupported))?;
+                .map_err(|_| akort_daemon_kernel::error::issue(v1::IssueCode::Unsupported))?;
                 Ok(admitted(
                     governance::evaluate(tx.sql, &launch, &live, tx.now.timestamp_millis())
-                        .map_err(|_| akort_daemon::error::issue(v1::IssueCode::Unsupported))?,
+                        .map_err(|_| {
+                            akort_daemon_kernel::error::issue(v1::IssueCode::Unsupported)
+                        })?,
                 ))
             }
         })
@@ -4113,7 +4134,7 @@ async fn f536_reconcile_round_trip_stales_approval() {
                     now,
                 );
                 let fresh = match governance::evaluate(tx.sql, &launch, &live, now)
-                    .map_err(|_| akort_daemon::error::issue(v1::IssueCode::Unsupported))?
+                    .map_err(|_| akort_daemon_kernel::error::issue(v1::IssueCode::Unsupported))?
                 {
                     GovernanceDecision::NeedsOwnerApproval { tuple, .. } => {
                         tuple.account_generation()
@@ -4249,7 +4270,7 @@ async fn send_request(daemon: &AkortDaemon, agent: &str, text: &str) -> v1::Rece
                 batch_id: format!("batch-{}", uuid::Uuid::now_v7()),
                 purpose: Some(v1::StagePurpose::MessageBody as i32),
                 ordinal: 0,
-                digest: akort_daemon::staging::digest(text.as_bytes()),
+                digest: akort_daemon_kernel::staging::digest(text.as_bytes()),
                 chunk: text.as_bytes().to_vec(),
                 final_chunk: true,
             },
@@ -4607,7 +4628,7 @@ async fn f522_set_agent_route_approval_installs_and_denial_never_installs_the_de
                 None,
                 tx.now.timestamp_millis(),
             )
-            .map_err(|_| akort_daemon::error::issue(v1::IssueCode::Unsupported))?;
+            .map_err(|_| akort_daemon_kernel::error::issue(v1::IssueCode::Unsupported))?;
             Ok(())
         })
         .await

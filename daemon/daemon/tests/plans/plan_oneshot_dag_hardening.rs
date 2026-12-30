@@ -5,20 +5,21 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use crate::common;
-use akort_daemon::clock::ManualClock;
-use akort_daemon::harness::ROLE_CONFIG_META_PREFIX;
-use akort_daemon::mcp::{
-    McpError, McpTokenAuthority, MintTokenSpec, ToolCallResult, dispatch_builtin_tool,
+use akort_daemon_authz::mcp_error::McpError;
+use akort_daemon_authz::role_config::ROLE_CONFIG_META_PREFIX;
+use akort_daemon_kernel::clock::ManualClock;
+use akort_daemon_kernel::identity::Actor;
+use akort_daemon_kernel::mesh::SecretVault;
+use akort_daemon_kernel::state::{AgentMeta, MissionMeta};
+use akort_daemon_mcp::mcp::{
+    McpTokenAuthority, MintTokenSpec, ToolCallResult, dispatch_builtin_tool,
 };
-use akort_daemon::mesh::SecretVault;
-use akort_daemon::plan_engine::shape::validate_plan;
-use akort_daemon::pr_sync::{
-    GITHUB, OUTBOX_KIND_LAND_LANE, drain_forge_outbox, github::GithubClient, token_key,
-    vault_record,
-};
-use akort_daemon::state::{AgentMeta, MissionMeta};
-use akort_daemon::v1;
-use akort_daemon::{Actor, AkortDaemon};
+use akort_daemon_plan_engine::plan_engine::shape::validate_plan;
+use akort_daemon_plan_engine::pr_sync::github::GithubClient;
+use akort_daemon_plan_engine::pr_sync::{GITHUB, OUTBOX_KIND_LAND_LANE, token_key, vault_record};
+use akort_daemon_runtime::bound::forge_outbox::drain_forge_outbox;
+use akort_daemon_runtime::daemon::AkortDaemon;
+use akort_proto::v1;
 use common::mesh::MemoryVault;
 use common::{TestDir, assert_accepted, clock, count, meta, open_plain, rid, shutdown, target};
 use serde_json::{Value, json};
@@ -186,7 +187,7 @@ async fn exec_sql(d: &AkortDaemon, sql: &'static str, p: Vec<rusqlite::types::Va
     d.host(move |tx| {
         tx.sql
             .execute(sql, rusqlite::params_from_iter(p))
-            .map_err(|_| akort_daemon::error::issue(v1::IssueCode::Unsupported))?;
+            .map_err(|_| akort_daemon_kernel::error::issue(v1::IssueCode::Unsupported))?;
         Ok(())
     })
     .await

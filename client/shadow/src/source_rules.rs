@@ -46,7 +46,8 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::Arc;
 
-    use akort_daemon::{Actor, AkortDaemon, DaemonConfig};
+    use akort_daemon_kernel::identity::Actor;
+    use akort_daemon_runtime::daemon::{AkortDaemon, DaemonConfig};
 
     use super::*;
     use crate::ShadowBackend;
@@ -92,7 +93,7 @@ mod tests {
             let dir = std::env::temp_dir().join(format!("akort-sources-{}", uuid::Uuid::now_v7()));
             let config = DaemonConfig::new(&dir)
                 .with_environment(ENV_LOCAL, ENV_LOCAL)
-                .with_account_providers(akort_daemon::harness::providers::account_port());
+                .with_account_providers(akort_daemon_harness::test_support::account_port());
             Self {
                 shadow: ShadowBackend::atlas().0,
                 daemon: AkortDaemon::open(config).expect("open daemon"),

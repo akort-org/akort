@@ -22,7 +22,7 @@ use super::{
     ChannelBinding, ConnCtx, Locality, MeshHost, MeshRuntime, Transport, connection_actor,
 };
 use crate::DaemonCore;
-pub use crate::MeshConnectInfo;
+use crate::MeshConnectInfo;
 use crate::error::DaemonError;
 
 pub const ALPN_MESH: &[u8] = tls::ALPN_MESH;

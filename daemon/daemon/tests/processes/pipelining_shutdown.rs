@@ -10,9 +10,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use akort_daemon::error::{DaemonError, Rejection, issue};
-use akort_daemon::storage::{DATABASE_FILE, Tx};
-use akort_daemon::{AkortDaemon, DaemonConfig, v1};
+use akort_daemon_kernel::error::{DaemonError, Rejection, issue};
+use akort_daemon_kernel::storage::{DATABASE_FILE, Tx};
+use akort_daemon_runtime::daemon::{AkortDaemon, DaemonConfig};
+use akort_proto::v1;
 use rustix::process::{Pid, Signal, kill_process};
 
 const MISSION: &str = "mission-stop";

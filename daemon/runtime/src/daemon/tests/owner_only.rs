@@ -25,7 +25,8 @@ async fn a_paired_device_cannot_revoke_devices() {
 
 #[tokio::test]
 async fn update_role_is_owner_only_and_only_narrows_builtin_tools() {
-    use crate::harness::{ROLE_CONFIG_META_PREFIX, RoleConfigOverride, read_role_config};
+    use crate::bound::harness::read_role_config;
+    use akort_daemon_mission::harness::{ROLE_CONFIG_META_PREFIX, RoleConfigOverride};
     let dir = TempDir::new("update-role");
     let daemon = open_seeded(&dir);
     let owner = Actor::owner();

@@ -7,9 +7,11 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
-use akort_daemon::authz::CanonicalRole;
-use akort_daemon::containment::egress::{EgressPolicy, SystemDnsResolver, spawn_egress_proxy};
-use akort_daemon::containment::{
+use akort_daemon_authz::authz::CanonicalRole;
+use akort_daemon_containment::containment::egress::{
+    EgressPolicy, SystemDnsResolver, spawn_egress_proxy,
+};
+use akort_daemon_containment::containment::{
     ContainmentError, ContainmentMode, ContainmentPolicy, ContainmentProbe, NetworkMode, SpawnIo,
     WorkerSandboxSpec, ensure_agent_home_dir, ensure_agent_socket_dir, probe_containment_available,
     seal_agent_token, spawn_contained,

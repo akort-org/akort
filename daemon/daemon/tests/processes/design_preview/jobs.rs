@@ -1,9 +1,9 @@
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use akort_daemon::design::preview::DesignPreviewConfig;
-use akort_daemon::fixture::ids;
-use akort_daemon::v1::RenderDesignPreviewResponse;
+use akort_daemon_runtime::design::preview::DesignPreviewConfig;
+use akort_daemon_runtime::fixture::ids;
+use akort_proto::v1::RenderDesignPreviewResponse;
 use tokio::sync::oneshot;
 use tokio::time::timeout;
 use tonic::Code;

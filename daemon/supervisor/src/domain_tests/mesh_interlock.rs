@@ -1,8 +1,10 @@
+use akort_daemon_kernel::mesh::interlock::test_support::{
+    LANE, code, dispatch, lock, run, state_with_lock,
+};
+use akort_daemon_runtime::mesh::{DispatchState, PromotionState};
 use akort_proto::v1;
 use akort_proto::v1::IssueCode;
 
-use crate::mesh::interlock::test_support::{LANE, code, dispatch, lock, run, state_with_lock};
-use crate::mesh::{DispatchState, PromotionState};
 use crate::release_files::guarded_release_files;
 
 #[test]

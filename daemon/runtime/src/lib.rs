@@ -9,6 +9,7 @@ pub mod daemon;
 pub mod design;
 pub mod desktop;
 pub mod fixture;
+#[cfg(any(test, feature = "test-support"))]
 mod host;
 #[doc(hidden)]
 pub mod internal;
@@ -52,88 +53,6 @@ pub mod mesh {
 #[cfg(test)]
 const SHIM_ENTRY: &str = "shim_tests::shim_entry";
 
-// Paths that moved files still name: modules of lower crates, plus their items in `bound`.
-mod artifacts {
-    pub(crate) use crate::bound::artifacts::fetch_artifact_with_verify_config;
-    pub(crate) use akort_daemon_workspace::artifacts::*;
-}
-mod authz {
-    pub(crate) use akort_daemon_authz::authz::*;
-    pub(crate) mod cross_read {
-        pub(crate) use crate::bound::transcripts::read_transcript_page_for_window;
-        pub(crate) use akort_daemon_authz::authz::cross_read::*;
-    }
-}
-mod harness {
-    #[cfg(test)]
-    pub(crate) use crate::bound::harness::read_role_config;
-    pub(crate) use akort_daemon_mission::dispatch_gate as hibernation;
-    pub(crate) use akort_daemon_mission::harness::*;
-    pub(crate) mod pool {
-        pub(crate) use akort_daemon_kernel::redact::redact_bearers;
-        pub(crate) use akort_daemon_kernel::session::SessionKey;
-    }
-}
-mod import {
-    pub(crate) use crate::bound::import::{admit_commit, admit_preview, admit_stage};
-    pub(crate) use akort_daemon_import::import::*;
-}
-mod ipc {
-    pub(crate) use crate::bound::bridge_token::admit_mint_bridge_token;
-    #[cfg(unix)]
-    pub use akort_daemon_kernel::ipc::bind_uds;
-    pub(crate) use akort_daemon_kernel::ipc::*;
-    pub use akort_daemon_kernel::ipc::{LOCK_FILE, SESSION_TOKEN_FILE, UNIX_SOCKET_FILE};
-}
-mod maintenance {
-    pub(crate) use crate::daemon::config::DEFAULT_MAINTENANCE_INTERVAL;
-}
-mod mcp {
-    pub(crate) use akort_daemon_authz::mcp::catalog;
-    #[cfg(test)]
-    pub(crate) mod auth {
-        pub(crate) use akort_daemon_authz::agent_tokens::next_pin_generation;
-    }
-}
-mod mission {
-    pub(crate) use crate::bound::mission::admit_create_mission;
-    pub(crate) use akort_daemon_mission::mission::*;
-    pub(crate) use akort_daemon_plan_engine::pr_links::{link_pr, unlink_pr, withdraw_merge};
-    pub(crate) mod title {
-        pub(crate) use crate::bound::title::{
-            admit_regenerate_mission_title, recover_pending_auto_titles, send_auto_title_settled,
-        };
-        pub(crate) use akort_daemon_mission::mission::title::*;
-    }
-}
-mod pr_sync {
-    pub(crate) use crate::bound::forge_outbox::{
-        drain_default_github_outbox, drain_forge_outbox, has_active_poller,
-    };
-    pub(crate) use akort_daemon_plan_engine::pr_sync::*;
-}
-mod projects {
-    pub(crate) use crate::bound::projects::{admit_update_project, admit_upsert_project};
-    pub(crate) use akort_daemon_workspace::projects::*;
-}
-mod remote {
-    pub(crate) use crate::bound::remote::deliver_peer_message;
-    pub(crate) use akort_daemon_mission::remote::*;
-}
-mod updater {
-    pub(crate) use akort_daemon_updater::updater::*;
-    pub(crate) mod control {
-        pub(crate) use crate::bound::update_status::{
-            dispatch_pending_activation, get_update_status,
-        };
-        pub(crate) use crate::bound::updates::{
-            admit_apply_update, admit_cancel_update, admit_check_for_update,
-            admit_set_update_policy, admit_stage_update,
-        };
-        pub(crate) use akort_daemon_updater::updater::control::*;
-    }
-}
-
 pub fn router(daemon: Arc<AkortDaemon>) -> tonic::transport::server::Router {
     router_with(tonic::transport::Server::builder(), daemon)
 }
@@ -175,7 +94,8 @@ pub fn router_with(
             ArtifactServiceServer::from_arc(service.clone())
                 // 16 MiB upload payload + 64 KiB protobuf framing headroom.
                 .max_decoding_message_size(
-                    (artifacts::MAX_FETCH_ARTIFACT_BYTES as usize) + 64 * 1024,
+                    (akort_daemon_workspace::artifacts::MAX_FETCH_ARTIFACT_BYTES as usize)
+                        + 64 * 1024,
                 ),
         )
         .add_service(BrowserServiceServer::from_arc(service.clone()))

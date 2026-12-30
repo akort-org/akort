@@ -577,7 +577,7 @@ async fn an_unauthorized_forwarded_preview_never_touches_the_host_filesystem() {
     );
     assert!(relay(&dest, bad_sig).await.is_err());
     assert!(
-        !crate::import::hooks::scanned(&forged),
+        !akort_daemon_import::import::hooks::scanned(&forged),
         "scan before signature check"
     );
 
@@ -590,7 +590,7 @@ async fn an_unauthorized_forwarded_preview_never_touches_the_host_filesystem() {
             .is_err()
     );
     assert!(
-        !crate::import::hooks::scanned(&unscoped),
+        !akort_daemon_import::import::hooks::scanned(&unscoped),
         "scan before scope check"
     );
 
@@ -601,7 +601,7 @@ async fn an_unauthorized_forwarded_preview_never_touches_the_host_filesystem() {
         .expect("revoke");
     assert!(relay(&dest, preview_envelope(R2, &revoked)).await.is_err());
     assert!(
-        !crate::import::hooks::scanned(&revoked),
+        !akort_daemon_import::import::hooks::scanned(&revoked),
         "scan for a revoked device"
     );
 }
@@ -613,7 +613,7 @@ async fn an_authorized_forwarded_preview_is_admitted() {
     let source = format!("/nonexistent/akort-forward-ok-{}", uuid::Uuid::now_v7());
     let _ = relay(&dest, preview_envelope(R1, &source)).await;
     assert!(
-        crate::import::hooks::scanned(&source),
+        akort_daemon_import::import::hooks::scanned(&source),
         "the probe can observe a scan"
     );
 }

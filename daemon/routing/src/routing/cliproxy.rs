@@ -22,10 +22,10 @@ use zeroize::Zeroizing;
 
 use super::accounts::secret_key;
 use crate::Io;
-use crate::harness::adapters::local_v1::tls_client_config;
-use crate::harness::pool::QuotaWindowSample;
-use crate::mesh::SecretVault;
 use akort_accounts::endpoint_uri::route_uri;
+use akort_daemon_kernel::mesh::SecretVault;
+use akort_daemon_kernel::net::tls_client_config;
+use akort_daemon_kernel::session::QuotaWindowSample;
 
 /// The only path this client ever requests.
 pub const MANAGEMENT_AUTH_FILES_PATH: &str = "/v0/management/auth-files";
@@ -1540,14 +1540,16 @@ mod tests {
         assert!(shown.contains("<redacted>"));
     }
 
-    fn vault_reader(vault: &Arc<crate::mesh::memory_vault::MemoryVault>) -> VaultProxyReader {
+    fn vault_reader(
+        vault: &Arc<akort_daemon_kernel::mesh::memory_vault::MemoryVault>,
+    ) -> VaultProxyReader {
         VaultProxyReader::new(vault.clone(), fast())
     }
 
     #[tokio::test]
     async fn the_vault_reader_uses_the_key_its_secret_ref_names() {
         let stub = stub(Reply::Body(SAMPLE.to_owned())).await;
-        let vault = Arc::new(crate::mesh::memory_vault::MemoryVault::new());
+        let vault = Arc::new(akort_daemon_kernel::mesh::memory_vault::MemoryVault::new());
         vault
             .put("akort/account/claude/a1/api-key", KEY.as_bytes())
             .await

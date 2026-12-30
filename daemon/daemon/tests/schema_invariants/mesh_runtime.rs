@@ -68,14 +68,22 @@ async fn mesh_runtime_enforces_reserved_ids_transfer_pairing_and_proc_states() {
         .mesh()
         .device_grant("phone")
         .expect("boot reconcile loads device_keys");
-    assert!(grant.scopes.contains(akort_daemon::mesh::Scope::Read));
-    assert!(!grant.scopes.contains(akort_daemon::mesh::Scope::Write));
+    assert!(
+        grant
+            .scopes
+            .contains(akort_daemon_kernel::mesh::Scope::Read)
+    );
+    assert!(
+        !grant
+            .scopes
+            .contains(akort_daemon_kernel::mesh::Scope::Write)
+    );
     shutdown(reopened);
 }
 
 #[tokio::test]
 async fn activation_cas_activates_once_and_rejects_replay() {
-    use akort_daemon::mesh::{Activation, activate_credential_owner};
+    use akort_daemon_kernel::mesh::{Activation, activate_credential_owner};
     let dir = TestDir::new("credential-activation");
     let daemon = open_plain(&dir, ENV, clock());
     let outcome = daemon

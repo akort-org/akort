@@ -1,6 +1,12 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
+use akort_daemon_mission::mission::{bump, revision};
+use akort_daemon_mission::remote::{
+    PEER_ATTEMPTS, PeerError, RemotePeer, SlotLease, SlotReservation, ToolCall, ToolExecutor,
+    ToolOutcome, TransferReceipt, accept_transfer, close_reservation, enqueue_slot_reservation,
+    mark_intent_done, reserve_slot, transfer_receipt_matches,
+};
 use akort_proto::v1;
 use akort_proto::v1::{IssueCode, RouteEventKind, RouteExecutionMode};
 use rusqlite::{OptionalExtension, params};
@@ -11,12 +17,6 @@ use crate::error::{
     Rejection, invalid, issue, issue_status as map_issue, not_found, revision_conflict,
 };
 use crate::mesh::peer_envelope::{peer_message_key, peer_message_settled, verify_peer_envelope};
-use crate::mission::{bump, revision};
-use crate::remote::{
-    PEER_ATTEMPTS, PeerError, RemotePeer, SlotLease, SlotReservation, ToolCall, ToolExecutor,
-    ToolOutcome, TransferReceipt, accept_transfer, close_reservation, enqueue_slot_reservation,
-    mark_intent_done, reserve_slot, transfer_receipt_matches,
-};
 use crate::routing::governance;
 use crate::state::TransferAck;
 use crate::storage::{Accepted, Decision, Tx};

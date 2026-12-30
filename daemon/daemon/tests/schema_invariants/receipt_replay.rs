@@ -1,7 +1,9 @@
 //! A stored receipt replays only for its own device, owner epoch and command, also after a restart.
 
-use akort_daemon::fixture::ids;
-use akort_daemon::{Actor, AkortDaemon, v1};
+use akort_daemon_kernel::identity::Actor;
+use akort_daemon_runtime::daemon::AkortDaemon;
+use akort_daemon_runtime::fixture::ids;
+use akort_proto::v1;
 
 use super::support::{DEVICE_A, DEVICE_B, PRINCIPAL_SHARED, register_shared_devices};
 use crate::common::*;

@@ -4,6 +4,13 @@
 mod footprint;
 mod verify;
 
+use akort_daemon_authz::mcp_config::{
+    MCP_SERVER_CONFIG_META_PREFIX, MCP_SERVER_GENERATION_META_PREFIX,
+};
+use akort_daemon_kernel::outbox::{
+    McpServerDrainAction, McpServerDrainEvent, OUTBOX_KIND_MCP_SERVER_DRAIN,
+};
+use akort_daemon_kernel::session::delete_migrated_thread_meta;
 use akort_proto::v1;
 
 use super::store::{self, ImportRow, State};
@@ -13,12 +20,6 @@ use super::{
 };
 use crate::docs::unbind_repo;
 use crate::error::{Rejection, invalid, unsupported};
-use crate::harness::session_store::delete_migrated_thread_meta;
-use crate::harness::{
-    MCP_SERVER_GENERATION_META_PREFIX, McpServerDrainAction, McpServerDrainEvent,
-    OUTBOX_KIND_MCP_SERVER_DRAIN,
-};
-use crate::mcp::pool::MCP_SERVER_CONFIG_META_PREFIX;
 use crate::state::Entity;
 use crate::storage::{Decision, Tx, read_meta, set_meta};
 use verify::{ids_of, verify_removable};

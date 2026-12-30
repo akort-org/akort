@@ -2,11 +2,11 @@
 
 use std::sync::Arc;
 
-use akort_daemon::AkortDaemon;
-use akort_daemon::error::ROUTES_BUSY_REASON;
-use akort_daemon::fixture::ids;
-use akort_daemon::scheduler::InFlight;
-use akort_daemon::v1;
+use akort_daemon_kernel::error::ROUTES_BUSY_REASON;
+use akort_daemon_routing::capacity::InFlight;
+use akort_daemon_runtime::daemon::AkortDaemon;
+use akort_daemon_runtime::fixture::ids;
+use akort_proto::v1;
 
 use super::chat_ux_trio_r2_recheck::Rig;
 use super::send_auto_pin::{connect_only, create, host, reason, send};

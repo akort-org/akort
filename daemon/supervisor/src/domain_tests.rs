@@ -35,12 +35,12 @@ use crate::error::DaemonError;
 /// Opens a daemon, on the run's database template, that checks every queue after every commit. Domain tests open theirs
 /// only here or below.
 fn open(config: DaemonConfig) -> Result<Arc<AkortDaemon>, DaemonError> {
-    crate::mission::test_support::check_queues_on_commit();
+    akort_daemon_mission::mission::test_support::check_queues_on_commit();
     crate::daemon::test_support::template::open(config)
 }
 
 fn open_seeded(dir: &crate::daemon::test_support::TempDir) -> Arc<AkortDaemon> {
-    crate::mission::test_support::check_queues_on_commit();
+    akort_daemon_mission::mission::test_support::check_queues_on_commit();
     crate::daemon::test_support::open_seeded(dir)
 }
 
@@ -53,12 +53,12 @@ fn open_at(
 }
 
 fn retention_rig(seeded: bool) -> crate::retention::test_support::Rig {
-    crate::mission::test_support::check_queues_on_commit();
+    akort_daemon_mission::mission::test_support::check_queues_on_commit();
     crate::retention::test_support::Rig::open(seeded)
 }
 
 async fn command_fixture() -> crate::plan_engine::pipelining::command::test_support::Fixture {
-    crate::mission::test_support::check_queues_on_commit();
+    akort_daemon_mission::mission::test_support::check_queues_on_commit();
     crate::plan_engine::pipelining::command::test_support::Fixture::new().await
 }
 

@@ -23,10 +23,10 @@ mod lane_gate;
 
 use std::time::Duration;
 
-use akort_daemon::mesh::DispatchState;
-use akort_daemon::mesh::dispatch;
-use akort_daemon::mesh::failpoint::Point;
-use akort_daemon::v1;
+use akort_daemon_kernel::mesh::DispatchState;
+use akort_daemon_kernel::mesh::failpoint::Point;
+use akort_daemon_mesh::dispatch;
+use akort_proto::v1;
 use lane_gate::{A, B, Gate, OriginCall, PeerCall, Side, When, commit_script, git};
 
 /// The happy path over the real dial path: DispatchBranch → WIP → negotiate → stream → StartRemoteLane
@@ -422,8 +422,8 @@ async fn a_re_pair_between_peer_admit_and_launch_settles_the_acknowledged_start(
     gate.b
         .daemon
         .host(move |tx| {
-            akort_daemon::mesh::revoke_peer_pin(tx, A)?;
-            akort_daemon::mesh::pin_peer(tx, &pin, 0)
+            akort_daemon_kernel::mesh::revoke_peer_pin(tx, A)?;
+            akort_daemon_kernel::mesh::pin_peer(tx, &pin, 0)
         })
         .await
         .expect("host")
@@ -571,7 +571,8 @@ async fn a_lane_running_past_one_lease_period_stays_alive() {
 /// peer or in the origin's row.
 #[tokio::test]
 async fn a_renew_at_a_stale_fence_is_refused_and_not_persisted() {
-    use akort_daemon::mesh::{PEER_DEVICE_PREFIX, peer_router};
+    use akort_daemon_kernel::mesh::PEER_DEVICE_PREFIX;
+    use akort_daemon_mesh::peer_router;
     use akort_mesh::canon;
     let gate = Gate::new("sleep 120").await;
     let d = gate.dispatch("lane-1").await;
@@ -646,7 +647,7 @@ async fn renewals_proceed_while_gc_and_return_delivery_are_blocked() {
         gate.until("renewal outcome recorded", || async {
             matches!(
                 gate.dispatcher.renew_outcome(&id),
-                Some(akort_daemon::mesh::dispatch::RenewOutcome::Renewed { .. })
+                Some(akort_daemon_mesh::dispatch::RenewOutcome::Renewed { .. })
             )
         })
         .await;

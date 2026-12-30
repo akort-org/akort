@@ -11,19 +11,22 @@ use std::process::{Output, Stdio};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use akort_daemon::clock::ManualClock;
-use akort_daemon::containment::egress::{EgressPolicy, SystemDnsResolver, spawn_egress_proxy};
-use akort_daemon::containment::{
+use akort_daemon_authz::agent_tokens::next_pin_generation;
+use akort_daemon_containment::containment::egress::{
+    EgressPolicy, SystemDnsResolver, spawn_egress_proxy,
+};
+use akort_daemon_containment::containment::{
     ContainedChild, ContainmentError, ContainmentMode, ContainmentPolicy, NetworkMode, SpawnIo,
     WorkerSandboxSpec, ensure_agent_socket_dir, launch_contained, probe_containment_available,
     seal_agent_token,
 };
-use akort_daemon::fixture::{at, ids};
-use akort_daemon::mcp::auth::next_pin_generation;
-use akort_daemon::mcp::{
+use akort_daemon_kernel::clock::ManualClock;
+use akort_daemon_mcp::mcp::{
     McpGateway, MintTokenSpec, bind_agent_mcp_uds, serve_mcp_uds_with_shutdown,
 };
-use akort_daemon::{AkortDaemon, DaemonConfig, v1};
+use akort_daemon_runtime::daemon::{AkortDaemon, DaemonConfig};
+use akort_daemon_runtime::fixture::{at, ids};
+use akort_proto::v1;
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper::client::conn::http1;
@@ -354,12 +357,12 @@ async fn bearer_absent_from_cmdline() {
 
 #[tokio::test]
 async fn claude_launch_runs_the_egress_forwarder_and_exports_the_proxy() {
-    use akort_daemon::containment::ENV_AGENT_TOKEN;
-    use akort_daemon::harness::adapters::claude::McpBridge;
-    use akort_daemon::harness::pool::{
-        ClaudeCli, ClaudeConfig, LaunchSpec, Prepared, RuntimeAdapter, SessionBinding, SessionKey,
-    };
-    use akort_daemon::process::ProcfsHost;
+    use akort_daemon_containment::containment::ENV_AGENT_TOKEN;
+    use akort_daemon_containment::process::ProcfsHost;
+    use akort_daemon_harness::adapters::claude::McpBridge;
+    use akort_daemon_harness::adapters::{ClaudeCli, ClaudeConfig};
+    use akort_daemon_kernel::session::{Prepared, SessionBinding, SessionKey};
+    use akort_providers::pool::{LaunchSpec, RuntimeAdapter};
 
     let Some(policy) = bwrap_policy() else { return };
     let bridge = bridge_binary();
@@ -613,7 +616,7 @@ async fn ensure_agent(daemon: &AkortDaemon, agent_id: &str) -> u64 {
             });
             tx.internal().agents.insert(
                 agent_id.clone(),
-                akort_daemon::state::AgentMeta {
+                akort_daemon_kernel::state::AgentMeta {
                     mission_id: ids::MISSION_LIVE.to_owned(),
                     turn_id: format!("turn-{agent_id}"),
                     ..Default::default()
@@ -639,8 +642,8 @@ async fn mcp_initialize_authenticated_inside_bwrap() {
     .expect("open daemon");
     let gateway = McpGateway::new(
         daemon.clone(),
-        akort_daemon::mcp::McpTokenAuthority::new().expect("authority"),
-        akort_daemon::mcp::ExternalMcpPool::new(),
+        akort_daemon_mcp::mcp::McpTokenAuthority::new().expect("authority"),
+        akort_daemon_mcp::mcp::ExternalMcpPool::new(),
     );
     let pin_generation = ensure_agent(&daemon, AGENT_ID).await;
     let owner_epoch = daemon.read(|s| {

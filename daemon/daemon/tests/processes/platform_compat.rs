@@ -5,15 +5,15 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 use akort_client::{BackendMode, ClientError};
-use akort_daemon::containment::WorkerPlatform;
-use akort_daemon::daemon::SESSION_TOKEN_FILE;
-use akort_daemon::fixture::ids;
+use akort_daemon_authz::authz;
+use akort_daemon_containment::containment::WorkerPlatform;
+use akort_daemon_kernel::ipc::{self, SESSION_TOKEN_FILE};
 #[cfg(any(unix, windows))]
-use akort_daemon::{
-    AkortDaemon,
-    artifacts::{read_artifact_blob, write_artifact_blob},
-};
-use akort_daemon::{authz, ipc, v1};
+use akort_daemon_runtime::daemon::AkortDaemon;
+use akort_daemon_runtime::fixture::ids;
+#[cfg(any(unix, windows))]
+use akort_daemon_workspace::artifacts::{read_artifact_blob, write_artifact_blob};
+use akort_proto::v1;
 
 #[cfg(any(unix, windows))]
 use crate::common;
@@ -168,7 +168,7 @@ fn worker_platform_is_the_compiled_target() {
 #[cfg(target_os = "linux")]
 #[test]
 fn linux_requires_os_containment_with_or_without_local_trust_opt_in() {
-    use akort_daemon::containment::{
+    use akort_daemon_containment::containment::{
         ContainmentDecision, ContainmentPolicy, WorkerSandboxSpec,
         evaluate_worker_containment_policy,
     };
@@ -198,7 +198,7 @@ fn linux_requires_os_containment_with_or_without_local_trust_opt_in() {
 
 #[cfg(not(target_os = "linux"))]
 mod local_trust {
-    use akort_daemon::containment::{
+    use akort_daemon_containment::containment::{
         ContainmentError, ContainmentMode, ContainmentPolicy, SpawnIo, WorkerSandboxSpec,
         ensure_agent_socket_dir, launch_contained,
     };
@@ -320,7 +320,10 @@ async fn akortd_serves_native_ipc_with_session_auth_and_contained_bridge_files()
     #[cfg(unix)]
     {
         let ipc::LocalEndpoint::UnixSocket(socket) = &endpoint;
-        assert_eq!(socket, &state.join(akort_daemon::daemon::UNIX_SOCKET_FILE));
+        assert_eq!(
+            socket,
+            &state.join(akort_daemon_kernel::ipc::UNIX_SOCKET_FILE)
+        );
         assert_eq!(
             akortd.field("socket"),
             Some(socket.display().to_string().as_str()),
@@ -628,7 +631,7 @@ async fn search_docs(daemon: &AkortDaemon, query: &str) -> Vec<String> {
         kind: None,
     };
     daemon
-        .query_ledger(move |sql| akort_daemon::docs::search(sql, &request))
+        .query_ledger(move |sql| akort_daemon_workspace::docs::search(sql, &request))
         .await
         .expect("search")
         .rows
@@ -646,7 +649,7 @@ async fn read_doc_body(daemon: &AkortDaemon, doc_id: &str) -> Option<String> {
         section: None,
     };
     let read = daemon
-        .query_ledger(move |sql| akort_daemon::docs::read(sql, &request))
+        .query_ledger(move |sql| akort_daemon_workspace::docs::read(sql, &request))
         .await
         .ok()?;
     match read.content {
@@ -824,7 +827,7 @@ mod macos {
 
 #[cfg(windows)]
 mod windows {
-    use akort_daemon::{AkortDaemon, DaemonConfig};
+    use akort_daemon_runtime::daemon::{AkortDaemon, DaemonConfig};
 
     use super::*;
 
@@ -1150,7 +1153,7 @@ mod windows {
         ipc::ensure_private_dir(&state).expect("create state dir");
         let canary = root.path().join("canary");
         std::fs::write(&canary, b"precious canary").expect("canary");
-        let lock = state.join(akort_daemon::daemon::LOCK_FILE);
+        let lock = state.join(akort_daemon_kernel::ipc::LOCK_FILE);
         match std::os::windows::fs::symlink_file(&canary, &lock) {
             Err(error) if error.raw_os_error() == Some(ERROR_PRIVILEGE_NOT_HELD) => {
                 assert!(

@@ -20,7 +20,7 @@ use crate::clock::ts;
 use crate::error::{
     Rejection, conflict_with, gate_blocked, invalid, issue, not_found, revision_conflict,
 };
-use crate::plan_engine::review_gates::bound_pr;
+use crate::pr_evidence::bound_pr;
 use crate::state::{DaemonState, ScopedMode, agent_state, ref_id};
 use crate::storage::{Accepted, Decision, Tx};
 

@@ -5,13 +5,13 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 
+use akort_daemon_kernel::test_support::TempDir;
 use akort_proto::v1;
 use rusqlite::Connection;
 
 use crate::error::Rejection;
-use crate::harness::session_store::test_support::TempDir;
-use crate::import::snapshots::{T3_DB, scan, scan_and_load_snapshot};
-use crate::import::source::{LoadedThreadTurns, Scan, SourceKind};
+use crate::import::snapshots::{LoadedThreadTurns, T3_DB, scan, scan_and_load_snapshot};
+use crate::import::source::{Scan, SourceKind};
 use crate::import::t3::tests::{add_threads, lineage};
 use crate::import::test_support::{UMCODE_FORK_SQL, UMCODE_MAIN_SQL};
 use crate::import::worktree_tests::{

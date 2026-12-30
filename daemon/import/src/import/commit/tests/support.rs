@@ -3,17 +3,15 @@
 
 use std::sync::{Arc, Mutex};
 
+use akort_daemon_kernel::session::MIGRATED_THREAD_META_PREFIX;
 use prost::Message;
 
 use super::*;
 use crate::error::DaemonError;
-use crate::harness::session_store::MIGRATED_THREAD_META_PREFIX;
-use crate::import::snapshots::MigrationItemMeta;
-use crate::import::source::{
-    Fingerprint, LoadedAgent, LoadedFinding, LoadedNode, LoadedPr, LoadedTodo, MigrationProject,
-    Tally,
-};
+use crate::import::snapshots::{MigrationItemMeta, MigrationProject};
+use crate::import::source::Fingerprint;
 use crate::import::store::ImportRecord;
+use crate::import::umcode::{LoadedAgent, LoadedFinding, LoadedNode, LoadedPr, LoadedTodo, Tally};
 use crate::state::DaemonState;
 use crate::storage::run_detached;
 

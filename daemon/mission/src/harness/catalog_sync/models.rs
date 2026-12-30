@@ -4,11 +4,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use akort_daemon_kernel::provider_catalog::{AccountModels, DiscoveredModel};
 use akort_proto::v1;
+use akort_provider_types::descriptor::CAPABILITY_KEYS;
 
 use crate::clock::ts;
 use crate::harness::capability_row_key;
 use crate::mission::{bump, revision};
-use crate::providers::types::descriptor::CAPABILITY_KEYS;
 use crate::routing::accounts::usable::usable_accounts;
 use crate::state::{CapabilityRow, DaemonState, ServedModels};
 use crate::storage::Tx;

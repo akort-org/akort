@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! The whole attach command: what it refuses and what it stores.
 
-use akort_daemon::artifacts::read_artifact_blob;
-use akort_daemon::fixture::ids;
-use akort_daemon::v1::{self, IssueCode};
+use akort_daemon_runtime::fixture::ids;
+use akort_daemon_workspace::artifacts::read_artifact_blob;
 use akort_design_host::DesignBundle;
+use akort_proto::v1::{self, IssueCode};
 
 use super::super::adopt_gate::{host, ui_lane};
 use super::support::{Workspace, attach_request};

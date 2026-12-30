@@ -1,8 +1,8 @@
+use akort_daemon_workspace::projects::{AdmittedProjectFolders, admit_tracked_folders};
 use akort_proto::v1;
 
 use crate::daemon::{Actor, AkortDaemon};
 use crate::error::{invalid, unsupported};
-use crate::projects::{AdmittedProjectFolders, admit_tracked_folders};
 
 async fn admit_folders_off_writer(
     daemon: &AkortDaemon,

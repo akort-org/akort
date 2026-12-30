@@ -1,3 +1,6 @@
+use akort_daemon_mission::mission::waves;
+use akort_daemon_mission::scheduler::test_support::on_route_landed;
+
 use super::held_route::set_paused;
 use super::parked_switch::park_gated_route_switch;
 use super::queued_work::{owner_meta, park_on_card, queue, request_round, steer, target_of};
@@ -6,8 +9,6 @@ use super::second_blocker::{
 };
 use super::*;
 use crate::daemon::Actor;
-use crate::mission::waves;
-use crate::scheduler::test_support::on_route_landed;
 
 pub(super) const WAVE: &str = "wave-gate";
 pub(super) const MEMBER: &str = "agent-wave-member";
@@ -195,7 +196,8 @@ pub(super) async fn end(daemon: &AkortDaemon, agent: &str, reason: Reason) {
         }
         Reason::Barrier => {
             host(daemon, |tx| {
-                crate::mission::set_agent_state(tx, MEMBER, AgentState::Done).map(drop)
+                akort_daemon_mission::mission::set_agent_state(tx, MEMBER, AgentState::Done)
+                    .map(drop)
             })
             .await;
         }

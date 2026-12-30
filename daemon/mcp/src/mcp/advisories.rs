@@ -5,14 +5,14 @@ use std::future::Future;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use akort_daemon_authz::authz::CanonicalRole;
+use akort_daemon_mission::mission::rotation::ContextSink;
 use akort_proto::v1;
 use parking_lot::Mutex;
 
-use crate::authz::CanonicalRole;
 use crate::clock::ts;
 use crate::daemon::AkortDaemon;
 use crate::mcp::McpError;
-use crate::mission::rotation::ContextSink;
 use crate::state::DaemonState;
 pub use crate::usage::{
     ADVISORY_MARKER_PREFIX, CallUsage, CommandSample, DirectWorkThreshold, LeadDelegationNudge,
@@ -802,7 +802,7 @@ mod tests {
         use crate::clock::ManualClock;
         use crate::daemon::DaemonConfig;
         use crate::fixture::{at, ids};
-        use crate::harness::session_store::test_support::TempDir;
+        use akort_daemon_mission::harness::session_store::test_support::TempDir;
 
         let dir = TempDir::new("advisory-restart");
         let daemon = AkortDaemon::open(

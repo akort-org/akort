@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Actor-scoped cross-mission transcript read authorization backed by `thread_read_grants`.
 
+use akort_daemon_kernel::identity::Actor;
+#[cfg(test)]
+use akort_daemon_kernel::redact::is_bearer_char;
+use akort_daemon_kernel::redact::{bearer_spans, redact_bearers};
+use akort_daemon_kernel::tokens::estimate_tokens;
 use akort_proto::MAX_TRANSCRIPT_READ_TOKENS;
 use akort_proto::v1;
 use akort_proto::v1::IssueCode;
@@ -19,10 +24,7 @@ use super::{
 };
 use crate::DaemonError;
 use crate::clock::fnv64;
-use crate::daemon::Actor;
 use crate::error::{Rejection, invalid, issue, not_found, unsupported};
-use crate::harness::pool::{bearer_spans, redact_bearers};
-use crate::mcp::preamble::estimate_tokens;
 use crate::paging::{DEFAULT_PAGE_SIZE, MAX_PAGE_BYTES, MAX_PAGE_SIZE, ReadCut};
 use crate::state::DaemonState;
 use crate::storage::{
@@ -39,7 +41,6 @@ use window::TranscriptWindow;
 
 #[cfg(test)]
 use {
-    crate::harness::pool::is_bearer_char,
     crate::state::ref_id,
     groups::{
         AdjacentKey, Grouping, Lookaround, RowClass, Side, classify_row, group_needs_after,
@@ -987,7 +988,7 @@ struct GrantQueryStats {
 ///   (rejecting conflicting values) while keeping the caller's grantee filter intact.
 pub fn list_thread_read_grants(
     sql: &rusqlite::Connection,
-    actor: &crate::daemon::Actor,
+    actor: &akort_daemon_kernel::identity::Actor,
     request: &akort_proto::v1::ListThreadReadGrantsRequest,
 ) -> Result<akort_proto::v1::ListThreadReadGrantsResponse, crate::error::DaemonError> {
     list_thread_read_grants_with_stats(sql, actor, request).map(|(response, _)| response)
@@ -1017,7 +1018,7 @@ pub fn normalize_grant_thread_selector(
 
 fn list_thread_read_grants_with_stats(
     sql: &rusqlite::Connection,
-    actor: &crate::daemon::Actor,
+    actor: &akort_daemon_kernel::identity::Actor,
     request: &akort_proto::v1::ListThreadReadGrantsRequest,
 ) -> Result<
     (

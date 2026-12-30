@@ -2,12 +2,13 @@
 
 use serde::de::DeserializeOwned;
 
-use super::*;
-use crate::plan_engine::commit_dag::{
+use akort_daemon_plan_engine::plan_engine::commit_dag::{
     CommitDagCommitted, CommitDagContractInput, CommitDagEdgeInput, CommitDagInput,
     CommitDagNodeInput, CommitDagOutcome, CommitDagRejected, MAX_COMMIT_DAG_RESPONSE_BYTES,
 };
-use crate::plan_engine::shape::MAX_VALIDATE_PATH_BYTES;
+use akort_daemon_plan_engine::plan_engine::shape::MAX_VALIDATE_PATH_BYTES;
+
+use super::*;
 use crate::state::CommitDagMetrics;
 
 const ALLOWED_KEYS: &[&str] = &[

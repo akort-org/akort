@@ -13,11 +13,11 @@ pub type ProcsFd = std::os::fd::OwnedFd;
 #[derive(Debug, Default)]
 pub struct ProcsFd(());
 
+use akort_daemon_kernel::session::{self, HandleState, LaunchMarker};
 use akort_proto::v1;
 use serde::{Deserialize, Serialize};
 
 use super::{holder_agents, holder_processes, ownership_revision};
-use crate::harness::session_store::{self, HandleState, LaunchMarker};
 pub use crate::outbox::KIND_LEASE_SCOPE;
 use crate::state::{DaemonState, InternalState, LeaseScope, LeaseScopeState, ScopeParent};
 use crate::storage::Tx;
@@ -381,7 +381,7 @@ pub(crate) fn coverage_holds(state: &DaemonState, lease_id: &str) -> bool {
 /// No launch of `agents` is live, authorized-but-unspawned, or unknown: every session row is cold and idle.
 fn sessions_cold(tx: &Tx, agents: &[String]) -> bool {
     agents.iter().all(|agent| {
-        session_store::list_for_agent(tx.sql, agent).is_ok_and(|handles| {
+        session::list_for_agent(tx.sql, agent).is_ok_and(|handles| {
             handles.iter().all(|handle| {
                 matches!(handle.state, HandleState::Closed | HandleState::Hibernated)
                     && handle.launch_marker == LaunchMarker::Idle

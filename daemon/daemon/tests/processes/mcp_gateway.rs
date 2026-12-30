@@ -6,21 +6,26 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::common;
-use akort_daemon::authz::{CanonicalRole, ReadScope};
-use akort_daemon::fixture::ids;
-use akort_daemon::mcp::pool::MCP_SERVER_CONFIG_META_PREFIX;
-use akort_daemon::mcp::preamble::{DocHint, DocKind};
-use akort_daemon::mcp::tools::list_configured_tools_for_actor;
-use akort_daemon::mcp::{
+use akort_daemon_authz::authz::{CanonicalRole, ReadScope};
+use akort_daemon_authz::mcp_config::{
+    ExternalMcpServerSpec, ExternalMcpTransport, MCP_SERVER_CONFIG_META_PREFIX, PoolKey,
+};
+use akort_daemon_authz::mcp_error::McpError;
+use akort_daemon_kernel::identity::Actor;
+use akort_daemon_kernel::tokens::MAX_SECTION_BYTES;
+use akort_daemon_mcp::mcp::tools::list_configured_tools_for_actor;
+use akort_daemon_mcp::mcp::{
     DeltaPreambleBuilder, ExternalHttpClient, ExternalHttpFuture, ExternalHttpRequest,
-    ExternalHttpResponse, ExternalMcpPool, ExternalMcpServerSpec, ExternalMcpTransport,
-    ExternalPoolConfig, HARD_SECTION_LIMIT_BYTES, MAX_DELTA_PREAMBLE_BYTES, MAX_SECTION_BYTES,
-    McpError, McpGateway, McpGatewayConfig, McpTokenAuthority, MintTokenSpec, PoolKey,
+    ExternalHttpResponse, ExternalMcpPool, ExternalPoolConfig, HARD_SECTION_LIMIT_BYTES,
+    MAX_DELTA_PREAMBLE_BYTES, McpGateway, McpGatewayConfig, McpTokenAuthority, MintTokenSpec,
     PreambleResult, RoleInstructionContext, bind_mcp_uds, build_role_instructions,
     commit_delivered_cursors, initialize_cursors_at_head, read_cursors,
     serve_mcp_uds_with_shutdown,
 };
-use akort_daemon::{Actor, AkortDaemon, v1};
+use akort_daemon_runtime::daemon::AkortDaemon;
+use akort_daemon_runtime::fixture::ids;
+use akort_daemon_workspace::docs::hints::{DocHint, DocKind};
+use akort_proto::v1;
 use bytes::Bytes;
 use common::{clock, owner};
 use http_body_util::{BodyExt, Full};
@@ -51,7 +56,7 @@ impl Drop for ShortDir {
 
 fn open_in(dir: &ShortDir) -> Arc<AkortDaemon> {
     akort_daemon_runtime::daemon::test_support::template::open(
-        akort_daemon::DaemonConfig::new(dir.path())
+        akort_daemon_runtime::daemon::DaemonConfig::new(dir.path())
             .with_clock(clock())
             .with_atlas_seed(),
     )
@@ -64,7 +69,7 @@ struct Rig {
     gateway: Arc<McpGateway>,
     socket: PathBuf,
     stop: Option<tokio::sync::oneshot::Sender<()>>,
-    server: Option<tokio::task::JoinHandle<Result<(), akort_daemon::DaemonError>>>,
+    server: Option<tokio::task::JoinHandle<Result<(), akort_daemon_kernel::error::DaemonError>>>,
 }
 
 impl Rig {
@@ -83,7 +88,7 @@ impl Rig {
             Arc::new(pool),
             McpGatewayConfig::new(),
         );
-        let socket = dir.path().join(akort_daemon::mcp::MCP_SOCKET_FILE);
+        let socket = dir.path().join(akort_daemon_mcp::mcp::MCP_SOCKET_FILE);
         let listener = bind_mcp_uds(&socket).await.expect("bind mcp uds");
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
         let server = tokio::spawn(serve_mcp_uds_with_shutdown(
@@ -288,7 +293,7 @@ async fn ensure_agent(daemon: &AkortDaemon, agent_id: &str, role: &str, mission_
             };
             tx.internal().agents.insert(
                 agent_id.clone(),
-                akort_daemon::state::AgentMeta {
+                akort_daemon_kernel::state::AgentMeta {
                     mission_id,
                     turn_id: format!("turn-{agent_id}"),
                     ..Default::default()
@@ -309,7 +314,8 @@ async fn ensure_live_pin(daemon: &AkortDaemon, agent_id: &str) -> u64 {
             if let Some(pin) = tx.get::<v1::Pin>(&agent_id) {
                 return Ok(pin.generation);
             }
-            let generation = akort_daemon::mcp::auth::next_pin_generation(tx, &agent_id, 1)?;
+            let generation =
+                akort_daemon_authz::agent_tokens::next_pin_generation(tx, &agent_id, 1)?;
             let pin_ref = tx.make_ref("pins", &agent_id, generation);
             tx.put(v1::Pin {
                 r#ref: Some(pin_ref.clone()),
@@ -385,7 +391,7 @@ async fn commit_external_server(daemon: &AkortDaemon, server_key: &str, generati
                         config.to_string()
                     ],
                 )
-                .map_err(|_| akort_daemon::error::issue(v1::IssueCode::Unsupported))?;
+                .map_err(|_| akort_daemon_kernel::error::issue(v1::IssueCode::Unsupported))?;
             Ok(())
         })
         .await
@@ -409,7 +415,7 @@ async fn unauthenticated_grpc_is_rejected_and_actor_authorized_read_and_submit_s
         .expect("bind");
     let addr = tcp.local_addr().expect("addr");
     let (stop_tcp, stopped_tcp) = tokio::sync::oneshot::channel::<()>();
-    let tcp_server = tokio::spawn(akort_daemon::serve_with_shutdown(
+    let tcp_server = tokio::spawn(akort_daemon_runtime::server::serve_with_shutdown(
         tcp,
         daemon.clone(),
         async move {
@@ -437,16 +443,20 @@ async fn unauthenticated_grpc_is_rejected_and_actor_authorized_read_and_submit_s
     let _ = stop_tcp.send(());
     tcp_server.await.expect("join").expect("serve");
 
-    let socket = dir.path().join(akort_daemon::daemon::UNIX_SOCKET_FILE);
-    let listener = akort_daemon::server::bind_uds(&socket).await.expect("uds");
+    let socket = dir.path().join(akort_daemon_kernel::ipc::UNIX_SOCKET_FILE);
+    let listener = akort_daemon_kernel::ipc::bind_uds(&socket)
+        .await
+        .expect("uds");
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-    let server = tokio::spawn(akort_daemon::server::serve_unix_listener_with_shutdown(
-        listener,
-        daemon.clone(),
-        async move {
-            let _ = stopped.await;
-        },
-    ));
+    let server = tokio::spawn(
+        akort_daemon_runtime::server::serve_unix_listener_with_shutdown(
+            listener,
+            daemon.clone(),
+            async move {
+                let _ = stopped.await;
+            },
+        ),
+    );
     let path = socket.clone();
     let uds = tonic::transport::Endpoint::try_from("http://[::]:50051")
         .expect("endpoint")
@@ -469,7 +479,7 @@ async fn unauthenticated_grpc_is_rejected_and_actor_authorized_read_and_submit_s
     );
     let mut with_token = tonic::Request::new(v1::ListMissionsRequest::default());
     with_token.metadata_mut().insert(
-        akort_daemon::server::CREDENTIAL_HEADER,
+        akort_daemon_runtime::server::CREDENTIAL_HEADER,
         MetadataValue::try_from(daemon.owner_session_token()).expect("metadata"),
     );
     assert!(
@@ -664,10 +674,10 @@ async fn delegate_custom_is_hidden_until_a_custom_role_config_exists() {
                     "INSERT INTO meta (key, value) VALUES (?1, '{}')",
                     [format!(
                         "{}auditor",
-                        akort_daemon::harness::ROLE_CONFIG_META_PREFIX
+                        akort_daemon_authz::role_config::ROLE_CONFIG_META_PREFIX
                     )],
                 )
-                .map_err(|_| akort_daemon::error::issue(v1::IssueCode::Unsupported))?;
+                .map_err(|_| akort_daemon_kernel::error::issue(v1::IssueCode::Unsupported))?;
             Ok(())
         })
         .await
@@ -1336,13 +1346,13 @@ async fn put_custom_role(daemon: &AkortDaemon, role_key: &str, base: Option<&str
     let (role_key, base) = (role_key.to_owned(), base.map(str::to_owned));
     daemon
         .host(move |tx| {
-            let issue = |_| akort_daemon::error::issue(v1::IssueCode::Unsupported);
+            let issue = |_| akort_daemon_kernel::error::issue(v1::IssueCode::Unsupported);
             tx.sql
                 .execute(
                     "INSERT INTO meta (key, value) VALUES (?1, '{}')",
                     [format!(
                         "{}{role_key}",
-                        akort_daemon::harness::ROLE_CONFIG_META_PREFIX
+                        akort_daemon_authz::role_config::ROLE_CONFIG_META_PREFIX
                     )],
                 )
                 .map_err(issue)?;
@@ -1518,7 +1528,7 @@ async fn mint_launch_bearer(
     agent_id: &str,
     mission_id: &str,
     pin_generation: u64,
-) -> akort_daemon::mcp::MintedAgentToken {
+) -> akort_daemon_mcp::mcp::MintedAgentToken {
     let (authority, spec) = (
         gateway.authority().clone(),
         MintTokenSpec {
@@ -1578,22 +1588,27 @@ async fn respawn_revokes_superseded_bearer() {
 }
 
 mod pin_bearer {
-    use akort_daemon::handoff::Route;
-    use akort_daemon::harness::hibernation::{Hibernator, WakeOutcome};
-    use akort_daemon::harness::memory::FakeSampler;
-    use akort_daemon::harness::pool::{
-        CancelOutcome, FakeAdapter, LaunchSpec, PoolError, Prepared, ReattachRefused, Reattached,
-        RuntimeAdapter, RuntimeClass, RuntimeTable, SessionBinding, SessionKey, SessionLaunch,
+    use akort_daemon_containment::process::ProcfsHost;
+    use akort_daemon_harness::hibernation::{Hibernator, WakeOutcome};
+    use akort_daemon_harness::memory::FakeSampler;
+    use akort_daemon_harness::runner::PoolRunner;
+    use akort_daemon_harness::settle::TurnLedger;
+    use akort_daemon_kernel::Io;
+    use akort_daemon_kernel::outbox::OUTBOX_KIND_RESTART_AGENT;
+    use akort_daemon_kernel::session::{
+        PoolError, Prepared, RuntimeClass, SessionBinding, SessionKey, SessionLaunch,
+    };
+    use akort_daemon_kernel::state::DaemonState;
+    use akort_daemon_mission::handoff::Route;
+    use akort_daemon_mission::harness::session_store as store;
+    use akort_daemon_runtime::bound;
+    use akort_daemon_runtime::daemon::AkortDaemon;
+    use akort_daemon_workspace::harness::workspace::{LaunchSpecSource, WorkspaceError};
+    use akort_providers::pool::{
+        CancelOutcome, FakeAdapter, LaunchSpec, ReattachRefused, Reattached, RuntimeAdapter,
         TerminateOutcome, TurnAccepted, TurnAttempt, TurnReconcile, TurnRequest,
     };
-    use akort_daemon::harness::runner::PoolRunner;
-    use akort_daemon::harness::session_store as store;
-    use akort_daemon::harness::settle::TurnLedger;
-    use akort_daemon::harness::workspace::{LaunchSpecSource, WorkspaceError};
-    use akort_daemon::mission::OUTBOX_KIND_RESTART_AGENT;
-    use akort_daemon::process::ProcfsHost;
-    use akort_daemon::state::DaemonState;
-    use akort_daemon::{AkortDaemon, Io};
+    use akort_providers::registry::RuntimeTable;
 
     use super::*;
 
@@ -1817,7 +1832,7 @@ mod pin_bearer {
 
         let team = route_to(&daemon, ids::ACCOUNT_CLAUDE_TEAM).await;
         let team_key = Route::new(&claude_route(), ids::ACCOUNT_CLAUDE_TEAM).session_key(AGENT);
-        let turn = store::write(&daemon, |tx| Ok(store::turn_fence(tx, AGENT)))
+        let turn = bound::harness::write(&daemon, |tx| Ok(store::turn_fence(tx, AGENT)))
             .await
             .expect("fence");
         assert!(matches!(
@@ -1868,15 +1883,15 @@ mod pin_bearer {
 
 mod wave3c_e {
     use super::*;
-    use akort_daemon::authz::effective_role_class;
-    use akort_daemon::harness::ROLE_CONFIG_META_PREFIX;
+    use akort_daemon_authz::authz::effective_role_class;
+    use akort_daemon_authz::role_config::ROLE_CONFIG_META_PREFIX;
 
     async fn sql(daemon: &AkortDaemon, statement: &'static str, args: Vec<String>) {
         daemon
             .host(move |tx| {
                 tx.sql
                     .execute(statement, rusqlite::params_from_iter(args))
-                    .map_err(|_| akort_daemon::error::issue(v1::IssueCode::Unsupported))?;
+                    .map_err(|_| akort_daemon_kernel::error::issue(v1::IssueCode::Unsupported))?;
                 Ok(())
             })
             .await

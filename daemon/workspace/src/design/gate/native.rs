@@ -3,6 +3,7 @@
 
 use std::path::PathBuf;
 
+use akort_daemon_kernel::fsutil::strip_windows_verbatim;
 use akort_design_host::SourceWitness;
 use akort_proto::v1;
 use rusqlite::{OptionalExtension, params};
@@ -13,7 +14,6 @@ use super::roots::configured_folders;
 use super::sql_failed;
 use crate::error::{Rejection, unsupported};
 use crate::harness::workspace::{agent_mission_project, launch_folder};
-use crate::import::strip_windows_verbatim;
 use crate::state::DaemonState;
 use crate::storage::Tx;
 

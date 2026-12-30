@@ -1,4 +1,4 @@
-use akort_daemon::fixture::ids;
+use akort_daemon_runtime::fixture::ids;
 use tonic::Code;
 
 use super::support::*;

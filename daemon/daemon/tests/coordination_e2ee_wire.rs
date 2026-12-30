@@ -18,28 +18,30 @@ use std::process::{Child, Command as Process, Stdio};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use akort_client::mesh::{DeviceKeys, ForwardOptions, sign_forwarded_command};
+use akort_client::identity::{DeviceKeys, ForwardOptions, sign_forwarded_command};
 use akort_client::{
     AkortClient, BackendMode, ClientError, Command, ConnectedClient, DeviceSigner, GrpcTransport,
     Inbound, PairingInput, connect_with_auth,
 };
-use akort_daemon::clock::ManualClock;
-use akort_daemon::fixture::ids;
-use akort_daemon::mesh::clock::FakeBootClock;
-use akort_daemon::mesh::coord_tunnel::{
+use akort_daemon_kernel::clock::ManualClock;
+use akort_daemon_kernel::identity::{Actor, PeerTransport};
+use akort_daemon_kernel::mesh::clock::FakeBootClock;
+use akort_daemon_kernel::mesh::push::WakeKind;
+use akort_daemon_kernel::mesh::{ChannelBinding, ConnCtx, PeerPin, Transport, pin_peer};
+use akort_daemon_mesh::coord_tunnel::{
     self, CoordConfig, CoordHttp, CoordTunnel, HttpReply, HttpRequest, HyperHttp, PushPlatform,
-    TunnelConnector, TunnelLink, WakeKind, WakePrivacy,
+    TunnelConnector, TunnelLink, WakePrivacy,
 };
-use akort_daemon::mesh::{
-    ChannelBinding, ConnCtx, PeerPin, Transport, pairing, peer_router, pin_peer, transport,
-};
-use akort_daemon::v1;
-use akort_daemon::v1::client_frame::Frame as Out;
-use akort_daemon::v1::server_frame::Frame as In;
-use akort_daemon::{Actor, AkortDaemon, DaemonConfig, PeerTransport};
+use akort_daemon_mesh::{pairing, peer_router};
+use akort_daemon_runtime::daemon::{AkortDaemon, DaemonConfig};
+use akort_daemon_runtime::fixture::ids;
+use akort_daemon_runtime::mesh_rpc;
 use akort_mesh::tunnel::{
     DeliveryCursor, SignalKind, TunnelClient, TunnelConfig, TunnelError, TunnelEvent,
 };
+use akort_proto::v1;
+use akort_proto::v1::client_frame::Frame as Out;
+use akort_proto::v1::server_frame::Frame as In;
 use akort_rpc::v1::environment_service_client::EnvironmentServiceClient;
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE_NO_PAD};
@@ -728,7 +730,7 @@ impl CoordHttp for TapHttp {
     async fn send(
         &self,
         request: HttpRequest,
-    ) -> Result<HttpReply, akort_daemon::error::DaemonError> {
+    ) -> Result<HttpReply, akort_daemon_kernel::error::DaemonError> {
         let (method, path) = (request.method.to_string(), request.path_and_query.clone());
         let body = request.json.clone();
         let reply = self.http.send(request).await?;
@@ -934,7 +936,7 @@ impl Node {
             welcomes: welcomes.clone(),
             signals: signals.clone(),
         };
-        let tunnel = coord_tunnel::start_with(&daemon, &config, connector, http.clone())
+        let tunnel = mesh_rpc::coord::start_with(&daemon, &config, connector, http.clone())
             .expect("start Mode 2")
             .expect("Mode 2 enabled");
         Self {
@@ -1015,7 +1017,7 @@ async fn publish_offer(node: &Node) -> v1::PairingQr {
     let before = published(&node.http.log.borrow());
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind owner");
     let addr = listener.local_addr().expect("owner addr");
-    let server = tokio::spawn(akort_daemon::serve_with_shutdown(
+    let server = tokio::spawn(akort_daemon_runtime::server::serve_with_shutdown(
         listener,
         node.daemon.clone(),
         std::future::pending(),
@@ -1796,7 +1798,7 @@ async fn pair_device_directly(daemon: &Arc<AkortDaemon>, device_id: &str) -> Dev
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind tls");
     let addr = listener.local_addr().expect("tls addr");
     let (stop, stopped) = oneshot::channel::<()>();
-    tokio::spawn(transport::serve_tls_listener_with_shutdown(
+    tokio::spawn(mesh_rpc::serve::serve_tls_listener_with_shutdown(
         daemon.clone(),
         listener,
         async move {

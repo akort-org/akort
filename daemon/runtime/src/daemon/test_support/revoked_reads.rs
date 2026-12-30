@@ -1,5 +1,8 @@
 //! What the reads that race a revocation ask for, and the one commit that revokes and changes it all.
 
+use akort_daemon_updater::updater::control::{
+    PersistedPolicy, PersistedUpdateState, write_persisted_state,
+};
 use akort_proto::v1;
 use prost::Message;
 
@@ -7,7 +10,6 @@ use super::live_target;
 use crate::daemon::{Actor, AkortDaemon};
 use crate::fixture::ids;
 use crate::storage::Tx;
-use crate::updater::control::{PersistedPolicy, PersistedUpdateState, write_persisted_state};
 
 #[doc(hidden)]
 pub const LANE: &str = ids::NODE_MAP_VIEW;

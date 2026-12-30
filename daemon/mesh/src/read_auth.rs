@@ -13,7 +13,6 @@ use super::{ChannelBinding, ConnCtx, MeshRuntime, Scope, Transport};
 use crate::DaemonCore;
 use crate::identity::{Actor, ActorKind};
 use crate::v1;
-pub use crate::{evict_device, evict_peer};
 
 /// Upper bound on any nonce, challenge or grant lifetime (§(f)).
 pub const READ_STORE_TTL_MS: u64 = 15 * 60 * 1_000;

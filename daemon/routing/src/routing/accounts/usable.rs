@@ -1,6 +1,7 @@
 //! Which accounts of a harness count as its usable ones: every account neither disabled nor disconnected.
 
-use crate::mission::bump;
+use akort_daemon_kernel::ledger::bump;
+
 use crate::state::{DaemonState, account_status};
 use crate::storage::Tx;
 use crate::v1;

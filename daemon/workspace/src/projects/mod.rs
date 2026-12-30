@@ -3,6 +3,8 @@ pub mod favicon;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
+use akort_daemon_kernel::fsutil::{Uncontained, contained_path, contained_repo};
+use akort_daemon_kernel::ledger::{bump, expect_revision, required, revision, target};
 use akort_proto::{
     MAX_TRACKED_FOLDER_NAME_BYTES, MAX_TRACKED_FOLDER_PATH_BYTES, MAX_TRACKED_FOLDERS, v1,
 };
@@ -15,8 +17,6 @@ use crate::error::{Rejection, invalid, not_found, unsupported};
 use crate::harness::workspace::{
     DIR_BINDING_KIND, WorkspaceResolver, target_candidates, target_workspace_id,
 };
-use crate::import::{Uncontained, contained_path, contained_repo};
-use crate::mission::{bump, expect_revision, required, revision, target};
 use crate::state::DaemonState;
 use crate::storage::{Accepted, Decision, Tx};
 
@@ -417,7 +417,7 @@ pub fn eligible_project_folders(
     let bound = is_known.then(|| bound_root(sql, project_id).ok()).flatten();
     let configured = target_workspace_id(project)
         .zip(workspaces)
-        .and_then(|(id, resolver)| resolver.resolve_configured_workspace(id).ok());
+        .and_then(|(id, resolver)| resolver.resolve(id).ok());
     let settings = is_known.then(|| read_project_settings(sql, project_id).ok());
     let tracked = settings
         .flatten()
@@ -458,7 +458,7 @@ pub fn resolve_project_root_with_workspaces(
         .as_ref()
         .filter(|w| w.kind == WORKSPACE_REF_KIND && !w.id.trim().is_empty())
         && let Some(resolver) = workspaces
-        && let Ok(path) = resolver.resolve_configured_workspace(&ws.id)
+        && let Ok(path) = resolver.resolve(&ws.id)
     {
         return Some(path);
     }
@@ -478,8 +478,9 @@ pub fn resolve_project_root_with_workspaces(
 
 #[cfg(test)]
 mod tests {
+    use akort_daemon_kernel::fsutil::strip_windows_verbatim;
+
     use super::*;
-    use crate::import::strip_windows_verbatim;
     use crate::test_support::TempDir;
 
     fn open_mem_db() -> Connection {

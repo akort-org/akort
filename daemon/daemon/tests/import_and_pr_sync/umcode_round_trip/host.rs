@@ -10,8 +10,9 @@ use akort_client::{
     AkortStore, BackendMode, Collection, DeviceScope, GrpcAuth, InterestPhase, InterestSpec,
     StoreSnapshot, connect_with_auth,
 };
-use akort_daemon::fixture::ids;
-use akort_daemon::{AkortDaemon, DaemonConfig, v1};
+use akort_daemon_runtime::daemon::{AkortDaemon, DaemonConfig};
+use akort_daemon_runtime::fixture::ids;
+use akort_proto::v1;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
@@ -47,7 +48,7 @@ impl Host {
             DaemonConfig::new(dir.path())
                 .with_environment(ids::ENV_LOCAL, ids::ENV_LOCAL)
                 .with_clock(clock())
-                .with_account_providers(akort_daemon::harness::providers::account_port())
+                .with_account_providers(akort_daemon_harness::test_support::account_port())
                 .with_trusted_local_device(Some(DEVICE.to_owned())),
         )
         .expect("open daemon");
@@ -56,9 +57,10 @@ impl Host {
             .expect("bind");
         let endpoint = format!("grpc://{}", listener.local_addr().expect("address"));
         let (stop, stopped) = oneshot::channel::<()>();
-        let serving = akort_daemon::serve_with_shutdown(listener, daemon.clone(), async {
-            let _ = stopped.await;
-        });
+        let serving =
+            akort_daemon_runtime::server::serve_with_shutdown(listener, daemon.clone(), async {
+                let _ = stopped.await;
+            });
         let server = tokio::spawn(async { serving.await.expect("serve") });
         Self {
             daemon,

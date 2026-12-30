@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
-use akort_daemon::containment::{
+use akort_daemon_containment::containment::{
     ContainmentError, ContainmentMode, ContainmentPolicy, ContainmentProbe, DEFAULT_BWRAP_BINARY,
     probe_containment_available,
 };

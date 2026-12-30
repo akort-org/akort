@@ -2,11 +2,11 @@
 
 use std::borrow::Cow;
 
+use akort_daemon_authz::authz::{self, ReadScope, UnknownBridge, Viewer};
 use akort_proto::v1;
 use tonic::Status;
 
 use super::{thread_in_project, window_target, with_project_scope};
-use crate::authz::{self, ReadScope, UnknownBridge, Viewer};
 use crate::daemon::{Actor, AkortDaemon};
 use crate::error::DaemonError;
 use crate::paging::{self, ReadCut, ResolvedPage};

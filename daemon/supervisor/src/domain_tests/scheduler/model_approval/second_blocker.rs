@@ -16,7 +16,8 @@ async fn open_blocker(daemon: &AkortDaemon, agent: &str, body: v1::owner_request
                 body: Some(body),
                 ..Default::default()
             });
-            crate::mission::set_agent_state(tx, &agent, AgentState::NeedsYou).map(drop)
+            akort_daemon_mission::mission::set_agent_state(tx, &agent, AgentState::NeedsYou)
+                .map(drop)
         })
         .await
         .expect("host")

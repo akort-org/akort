@@ -1,7 +1,8 @@
 //! Project roots in Windows drive form, as the binding writer stores them and as a real folder binds and imports.
 
+use akort_daemon_workspace::docs::set_project_repo;
+
 use super::*;
-use crate::docs::set_project_repo;
 use crate::storage::Decision;
 
 const ROOTS: [&str; 3] = [r"C:\Users\dev\repo", "D:/work/app", "c:/w"];

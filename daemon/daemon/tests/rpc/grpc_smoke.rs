@@ -1,11 +1,11 @@
 use std::time::Duration;
 
 use crate::common;
-use akort_daemon::fixture::ids;
-use akort_daemon::v1;
-use akort_daemon::v1::client_frame::Frame as Out;
-use akort_daemon::v1::server_frame::Frame as In;
 use akort_daemon_kernel::storage::codec;
+use akort_daemon_runtime::fixture::ids;
+use akort_proto::v1;
+use akort_proto::v1::client_frame::Frame as Out;
+use akort_proto::v1::server_frame::Frame as In;
 use akort_rpc::v1::artifact_service_client::ArtifactServiceClient;
 use akort_rpc::v1::browser_service_client::BrowserServiceClient;
 use akort_rpc::v1::environment_service_client::EnvironmentServiceClient;
@@ -58,7 +58,7 @@ async fn loopback_tonic_serves_unary_and_bidirectional_sync() {
         .expect("bind");
     let addr = listener.local_addr().expect("addr");
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-    let server = tokio::spawn(akort_daemon::serve_with_shutdown(
+    let server = tokio::spawn(akort_daemon_runtime::server::serve_with_shutdown(
         listener,
         daemon.clone(),
         async {
@@ -446,12 +446,12 @@ async fn token_for_harness(routing: &mut RoutingServiceClient<AuthedChannel>) ->
 fn with_device<T>(value: T, device: &str, credential: Option<&str>) -> tonic::Request<T> {
     let mut request = tonic::Request::new(value);
     request.metadata_mut().insert(
-        akort_daemon::server::DEVICE_HEADER,
+        akort_daemon_runtime::server::DEVICE_HEADER,
         device.parse().expect("header"),
     );
     if let Some(credential) = credential {
         request.metadata_mut().insert(
-            akort_daemon::server::CREDENTIAL_HEADER,
+            akort_daemon_runtime::server::CREDENTIAL_HEADER,
             credential.parse().expect("header"),
         );
     }
@@ -514,8 +514,8 @@ async fn paired_devices_need_verified_credentials_on_unary_and_sync_events() {
     assert_eq!(authenticated.principal, "principal-owner");
 
     let strict_dir = TestDir::new("auth-strict");
-    let strict_daemon = akort_daemon::AkortDaemon::open(
-        akort_daemon::DaemonConfig::new(strict_dir.path())
+    let strict_daemon = akort_daemon_runtime::daemon::AkortDaemon::open(
+        akort_daemon_runtime::daemon::DaemonConfig::new(strict_dir.path())
             .with_clock(clock())
             .with_atlas_seed()
             .with_trusted_local_device(None),
@@ -535,7 +535,7 @@ async fn paired_devices_need_verified_credentials_on_unary_and_sync_events() {
         .expect("bind");
     let addr = listener.local_addr().expect("addr");
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-    let server = tokio::spawn(akort_daemon::serve_with_shutdown(
+    let server = tokio::spawn(akort_daemon_runtime::server::serve_with_shutdown(
         listener,
         daemon.clone(),
         async {
@@ -718,7 +718,7 @@ async fn sync_events_filters_deltas_by_interest_target() {
         .expect("bind");
     let addr = listener.local_addr().expect("addr");
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-    let server = tokio::spawn(akort_daemon::serve_with_shutdown(
+    let server = tokio::spawn(akort_daemon_runtime::server::serve_with_shutdown(
         listener,
         daemon.clone(),
         async {
@@ -857,7 +857,7 @@ async fn sync_events_filters_deltas_by_interest_target() {
 
 #[test]
 fn paging_enforces_byte_budget_on_first_row() {
-    let cut = akort_daemon::paging::ReadCut {
+    let cut = akort_daemon_kernel::paging::ReadCut {
         env: ids::ENV_LOCAL.into(),
         epoch: "epoch-test".into(),
         head: 10,
@@ -874,13 +874,13 @@ fn paging_enforces_byte_budget_on_first_row() {
         ordinal: 1,
         body: Some(v1::transcript_item::Body::Text(v1::TextSegment {
             author_id: "owner".into(),
-            text: "x".repeat(akort_daemon::paging::MAX_PAGE_BYTES + 128),
+            text: "x".repeat(akort_daemon_kernel::paging::MAX_PAGE_BYTES + 128),
             continuation_ref: None,
             ..Default::default()
         })),
         ..Default::default()
     };
-    let err = akort_daemon::paging::page(
+    let err = akort_daemon_kernel::paging::page(
         &cut,
         None,
         "transcript:test",
@@ -907,7 +907,7 @@ fn paging_enforces_byte_budget_on_first_row() {
         })),
         ..Default::default()
     };
-    let (page1, info1) = akort_daemon::paging::page(
+    let (page1, info1) = akort_daemon_kernel::paging::page(
         &cut,
         None,
         "transcript:test",
@@ -916,7 +916,7 @@ fn paging_enforces_byte_budget_on_first_row() {
     .expect("first page returns small row");
     assert_eq!(page1.len(), 1);
     assert!(info1.has_more);
-    let page2_err = akort_daemon::paging::page(
+    let page2_err = akort_daemon_kernel::paging::page(
         &cut,
         Some(&v1::Window {
             page: Some(v1::PageRequest {
@@ -932,7 +932,7 @@ fn paging_enforces_byte_budget_on_first_row() {
     assert_eq!(page2_err.code(), tonic::Code::ResourceExhausted);
 }
 
-type Frames = akort_daemon::stream::Outbound;
+type Frames = akort_daemon_runtime::stream::Outbound;
 
 async fn next_local(frames: &mut Frames) -> In {
     tokio::time::timeout(Duration::from_secs(10), frames.next())
@@ -945,7 +945,7 @@ async fn next_local(frames: &mut Frames) -> In {
 }
 
 fn open_interest(
-    daemon: &std::sync::Arc<akort_daemon::AkortDaemon>,
+    daemon: &std::sync::Arc<akort_daemon_runtime::daemon::AkortDaemon>,
     thread: &str,
     after_cursor: Option<u64>,
 ) -> (
@@ -953,10 +953,12 @@ fn open_interest(
     Frames,
 ) {
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<v1::ClientFrame, tonic::Status>>(4);
-    let frames = akort_daemon::stream::sync_events(
+    let frames = akort_daemon_runtime::stream::sync_events(
         daemon.clone(),
         owner(),
-        akort_daemon::mesh::ConnCtx::from_peer_transport(akort_daemon::PeerTransport::InProcess),
+        akort_daemon_kernel::mesh::ConnCtx::from_peer_transport(
+            akort_daemon_kernel::identity::PeerTransport::InProcess,
+        ),
         tokio_stream::wrappers::ReceiverStream::new(rx),
     );
     tx.try_send(Ok(v1::ClientFrame {
@@ -986,7 +988,7 @@ async fn deltas_until(frames: &mut Frames, head: u64) -> Vec<(String, String, bo
         match next_local(frames).await {
             In::Delta(delta) => {
                 let change = delta.event.and_then(|e| e.change).expect("change");
-                let (kind, id) = akort_daemon::storage::change_identity(&change);
+                let (kind, id) = akort_daemon_kernel::storage::change_identity(&change);
                 seen.push((kind, id, matches!(change, v1::event::Change::Deleted(_))));
             }
             In::CaughtUp(caught) if caught.cursor >= head => return seen,
@@ -1091,11 +1093,12 @@ async fn plaintext_listener_refuses_non_loopback_without_explicit_opt_in() {
     let exposed = tokio::net::TcpListener::bind("0.0.0.0:0")
         .await
         .expect("bind all interfaces");
-    let refused = akort_daemon::serve_with_shutdown(exposed, daemon.clone(), async {}).await;
+    let refused =
+        akort_daemon_runtime::server::serve_with_shutdown(exposed, daemon.clone(), async {}).await;
     assert!(
         matches!(
             refused,
-            Err(akort_daemon::DaemonError::InsecureListener(addr)) if !addr.ip().is_loopback()
+            Err(akort_daemon_kernel::error::DaemonError::InsecureListener(addr)) if !addr.ip().is_loopback()
         ),
         "non-loopback plaintext must be refused by default: {refused:?}"
     );
@@ -1104,8 +1107,8 @@ async fn plaintext_listener_refuses_non_loopback_without_explicit_opt_in() {
     #[cfg(feature = "dev-insecure-plaintext")]
     {
         let opted_dir = TestDir::new("plaintext-remote-opt-in");
-        let opted = akort_daemon::AkortDaemon::open(
-            akort_daemon::DaemonConfig::new(opted_dir.path())
+        let opted = akort_daemon_runtime::daemon::AkortDaemon::open(
+            akort_daemon_runtime::daemon::DaemonConfig::new(opted_dir.path())
                 .with_clock(clock())
                 .with_atlas_seed()
                 .with_insecure_plaintext_remote(true),
@@ -1114,7 +1117,7 @@ async fn plaintext_listener_refuses_non_loopback_without_explicit_opt_in() {
         let exposed = tokio::net::TcpListener::bind("0.0.0.0:0")
             .await
             .expect("bind all interfaces");
-        akort_daemon::serve_with_shutdown(exposed, opted.clone(), async {})
+        akort_daemon_runtime::server::serve_with_shutdown(exposed, opted.clone(), async {})
             .await
             .expect("explicit opt-in serves");
         shutdown(opted);
@@ -1130,7 +1133,7 @@ async fn unauthenticated_loopback_grpc_calls_are_rejected() {
         .expect("bind");
     let addr = listener.local_addr().expect("addr");
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-    let server = tokio::spawn(akort_daemon::serve_with_shutdown(
+    let server = tokio::spawn(akort_daemon_runtime::server::serve_with_shutdown(
         listener,
         daemon.clone(),
         async {
@@ -1373,17 +1376,19 @@ async fn queue_and_edit_queue_enforce_staged_targets_and_one_canonical_thread() 
 }
 
 fn open_mission_interest(
-    daemon: &std::sync::Arc<akort_daemon::AkortDaemon>,
+    daemon: &std::sync::Arc<akort_daemon_runtime::daemon::AkortDaemon>,
     after_cursor: Option<u64>,
 ) -> (
     tokio::sync::mpsc::Sender<Result<v1::ClientFrame, tonic::Status>>,
     Frames,
 ) {
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<v1::ClientFrame, tonic::Status>>(4);
-    let frames = akort_daemon::stream::sync_events(
+    let frames = akort_daemon_runtime::stream::sync_events(
         daemon.clone(),
         owner(),
-        akort_daemon::mesh::ConnCtx::from_peer_transport(akort_daemon::PeerTransport::InProcess),
+        akort_daemon_kernel::mesh::ConnCtx::from_peer_transport(
+            akort_daemon_kernel::identity::PeerTransport::InProcess,
+        ),
         tokio_stream::wrappers::ReceiverStream::new(rx),
     );
     tx.try_send(Ok(v1::ClientFrame {
@@ -1490,7 +1495,7 @@ async fn create_mission_steer_restart_watcher_queue_mcp_and_typed_sync_events() 
         .expect("bind");
     let addr = listener.local_addr().expect("addr");
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-    let server = tokio::spawn(akort_daemon::serve_with_shutdown(
+    let server = tokio::spawn(akort_daemon_runtime::server::serve_with_shutdown(
         listener,
         daemon.clone(),
         async {
@@ -1590,7 +1595,7 @@ async fn create_mission_steer_restart_watcher_queue_mcp_and_typed_sync_events() 
             batch_id: rid(),
             purpose: Some(v1::StagePurpose::MessageBody as i32),
             ordinal: 0,
-            digest: akort_daemon::staging::digest(&body_1),
+            digest: akort_daemon_kernel::staging::digest(&body_1),
             chunk: body_1,
             final_chunk: true,
         })
@@ -1975,9 +1980,10 @@ async fn create_mission_steer_restart_watcher_queue_mcp_and_typed_sync_events() 
 
 #[tokio::test]
 async fn steer_and_restart_agent_durable_actions_survive_daemon_restart() {
-    use akort_daemon::mission::{
+    use akort_daemon_kernel::outbox::{OUTBOX_KIND_RESTART_AGENT, OUTBOX_KIND_STEER};
+    use akort_daemon_mission::mission::{
         AgentDispatch, AgentDispatchAction, AgentOutboxPayload, AgentOutboxReport, AgentRunner,
-        DispatchAck, DispatchError, OUTBOX_KIND_RESTART_AGENT, OUTBOX_KIND_STEER, ReconcileOutcome,
+        DispatchAck, DispatchError, ReconcileOutcome,
     };
     use std::collections::BTreeMap;
     use std::sync::{Arc, Mutex};
@@ -1994,7 +2000,7 @@ async fn steer_and_restart_agent_durable_actions_survive_daemon_restart() {
         fn dispatch(
             &self,
             intent: AgentDispatch,
-        ) -> akort_daemon::Io<'_, Result<DispatchAck, DispatchError>> {
+        ) -> akort_daemon_kernel::Io<'_, Result<DispatchAck, DispatchError>> {
             let dispatches = self.dispatches.clone();
             let confirmed = self.confirmed.clone();
             let fail_promoted = self.fail_promoted_transient;
@@ -2032,7 +2038,7 @@ async fn steer_and_restart_agent_durable_actions_survive_daemon_restart() {
         fn reconcile(
             &self,
             intent_key: &str,
-        ) -> akort_daemon::Io<'_, Result<ReconcileOutcome, DispatchError>> {
+        ) -> akort_daemon_kernel::Io<'_, Result<ReconcileOutcome, DispatchError>> {
             let confirmed = self.confirmed.clone();
             let key = intent_key.to_owned();
             Box::pin(async move {
@@ -2045,7 +2051,10 @@ async fn steer_and_restart_agent_durable_actions_survive_daemon_restart() {
         }
     }
 
-    async fn lookup_receipt(daemon: &akort_daemon::AkortDaemon, command_id: &str) -> v1::Receipt {
+    async fn lookup_receipt(
+        daemon: &akort_daemon_runtime::daemon::AkortDaemon,
+        command_id: &str,
+    ) -> v1::Receipt {
         match daemon
             .get_receipt(
                 &owner(),
@@ -2321,7 +2330,7 @@ async fn steer_and_restart_agent_durable_actions_survive_daemon_restart() {
     );
     assert_eq!(
         retried[1].intent_key,
-        akort_daemon::harness::restart::retry_key(&outbox_rows[2].0)
+        akort_daemon_mission::restart_keys::retry_key(&outbox_rows[2].0)
     );
     assert_eq!(retried[1].claim_generation, 1);
     assert_eq!(
@@ -2471,7 +2480,7 @@ async fn steer_and_restart_agent_durable_actions_survive_daemon_restart() {
         )
         .await
         .expect("restart for reconcile dedup");
-    let dedup_key = akort_daemon::mission::restart_intent_key(
+    let dedup_key = akort_daemon_mission::mission::restart_intent_key(
         ids::AGENT_CLIENT,
         &owner().principal,
         &owner().device,
@@ -2539,7 +2548,7 @@ async fn steer_and_restart_agent_durable_actions_survive_daemon_restart() {
         )
         .await
         .expect("restart for uncertain reconciliation");
-    let uncertain_key = akort_daemon::mission::restart_intent_key(
+    let uncertain_key = akort_daemon_mission::mission::restart_intent_key(
         ids::AGENT_CLIENT,
         &owner().principal,
         &owner().device,
@@ -2577,7 +2586,7 @@ async fn steer_and_restart_agent_durable_actions_survive_daemon_restart() {
         fn dispatch(
             &self,
             intent: AgentDispatch,
-        ) -> akort_daemon::Io<'_, Result<DispatchAck, DispatchError>> {
+        ) -> akort_daemon_kernel::Io<'_, Result<DispatchAck, DispatchError>> {
             let dispatches = self.dispatches.clone();
             Box::pin(async move {
                 let ack = DispatchAck::new(format!("after-uncertain:{}", intent.intent_key));
@@ -2588,7 +2597,7 @@ async fn steer_and_restart_agent_durable_actions_survive_daemon_restart() {
         fn reconcile(
             &self,
             intent_key: &str,
-        ) -> akort_daemon::Io<'_, Result<ReconcileOutcome, DispatchError>> {
+        ) -> akort_daemon_kernel::Io<'_, Result<ReconcileOutcome, DispatchError>> {
             let is_uncertain = intent_key == self.uncertain_key;
             Box::pin(async move {
                 if is_uncertain {
@@ -2661,7 +2670,7 @@ async fn steer_and_restart_agent_durable_actions_survive_daemon_restart() {
 
 #[tokio::test]
 async fn uncertain_fenced_intent_is_listed_as_mission_blocker_across_two_restarts() {
-    use akort_daemon::mission::{
+    use akort_daemon_mission::mission::{
         AgentDispatch, AgentRunner, DispatchAck, DispatchError, ReconcileOutcome,
     };
     use std::sync::Arc;
@@ -2671,13 +2680,13 @@ async fn uncertain_fenced_intent_is_listed_as_mission_blocker_across_two_restart
         fn dispatch(
             &self,
             _intent: AgentDispatch,
-        ) -> akort_daemon::Io<'_, Result<DispatchAck, DispatchError>> {
+        ) -> akort_daemon_kernel::Io<'_, Result<DispatchAck, DispatchError>> {
             Box::pin(async { Err(DispatchError::Permanent("must not dispatch".into())) })
         }
         fn reconcile(
             &self,
             _intent_key: &str,
-        ) -> akort_daemon::Io<'_, Result<ReconcileOutcome, DispatchError>> {
+        ) -> akort_daemon_kernel::Io<'_, Result<ReconcileOutcome, DispatchError>> {
             Box::pin(async {
                 Ok(ReconcileOutcome::Uncertain(
                     "provider session outcome unknowable".into(),
@@ -2686,13 +2695,15 @@ async fn uncertain_fenced_intent_is_listed_as_mission_blocker_across_two_restart
         }
     }
 
-    async fn mission_fenced_blockers(daemon: &Arc<akort_daemon::AkortDaemon>) -> Vec<v1::Blocker> {
+    async fn mission_fenced_blockers(
+        daemon: &Arc<akort_daemon_runtime::daemon::AkortDaemon>,
+    ) -> Vec<v1::Blocker> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind");
         let addr = listener.local_addr().expect("addr");
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-        let server = tokio::spawn(akort_daemon::serve_with_shutdown(
+        let server = tokio::spawn(akort_daemon_runtime::server::serve_with_shutdown(
             listener,
             daemon.clone(),
             async {
@@ -2754,7 +2765,7 @@ async fn uncertain_fenced_intent_is_listed_as_mission_blocker_across_two_restart
         )
         .await
         .expect("restart for uncertain fence");
-    let intent_key = akort_daemon::mission::restart_intent_key(
+    let intent_key = akort_daemon_mission::mission::restart_intent_key(
         ids::AGENT_CLIENT,
         &owner().principal,
         &owner().device,
@@ -2808,9 +2819,10 @@ async fn uncertain_fenced_intent_is_listed_as_mission_blocker_across_two_restart
 
 #[tokio::test]
 async fn background_outbox_worker_settles_grpc_steer_and_restart_without_manual_drain() {
-    use akort_daemon::mission::{
+    use akort_daemon_kernel::outbox::{OUTBOX_KIND_RESTART_AGENT, OUTBOX_KIND_STEER};
+    use akort_daemon_mission::mission::{
         AgentDispatch, AgentDispatchAction, AgentRunner, DispatchAck, DispatchError,
-        OUTBOX_KIND_RESTART_AGENT, OUTBOX_KIND_STEER, ReconcileOutcome,
+        ReconcileOutcome,
     };
     use std::collections::BTreeSet;
     use std::sync::{Arc, Mutex};
@@ -2866,7 +2878,7 @@ async fn background_outbox_worker_settles_grpc_steer_and_restart_without_manual_
         fn dispatch(
             &self,
             intent: AgentDispatch,
-        ) -> akort_daemon::Io<'_, Result<DispatchAck, DispatchError>> {
+        ) -> akort_daemon_kernel::Io<'_, Result<DispatchAck, DispatchError>> {
             let dispatches = self.dispatches.clone();
             let empty_ack = self.empty_ack;
             Box::pin(async move {
@@ -2886,7 +2898,7 @@ async fn background_outbox_worker_settles_grpc_steer_and_restart_without_manual_
         fn reconcile(
             &self,
             _intent_key: &str,
-        ) -> akort_daemon::Io<'_, Result<ReconcileOutcome, DispatchError>> {
+        ) -> akort_daemon_kernel::Io<'_, Result<ReconcileOutcome, DispatchError>> {
             Box::pin(async { Ok(ReconcileOutcome::NotExecuted) })
         }
     }
@@ -2897,8 +2909,8 @@ async fn background_outbox_worker_settles_grpc_steer_and_restart_without_manual_
         dispatches: live_dispatches.clone(),
         empty_ack: false,
     });
-    let daemon = akort_daemon::AkortDaemon::open(
-        akort_daemon::DaemonConfig::new(dir.path())
+    let daemon = akort_daemon_runtime::daemon::AkortDaemon::open(
+        akort_daemon_runtime::daemon::DaemonConfig::new(dir.path())
             .with_clock(clock())
             .with_atlas_seed()
             .with_agent_runner(adapter.clone()),
@@ -2909,7 +2921,7 @@ async fn background_outbox_worker_settles_grpc_steer_and_restart_without_manual_
         .expect("bind");
     let addr = listener.local_addr().expect("addr");
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-    let server = tokio::spawn(akort_daemon::serve_with_shutdown(
+    let server = tokio::spawn(akort_daemon_runtime::server::serve_with_shutdown(
         listener,
         daemon.clone(),
         async {
@@ -3139,7 +3151,7 @@ async fn background_outbox_worker_settles_grpc_steer_and_restart_without_manual_
         fn dispatch(
             &self,
             intent: AgentDispatch,
-        ) -> akort_daemon::Io<'_, Result<DispatchAck, DispatchError>> {
+        ) -> akort_daemon_kernel::Io<'_, Result<DispatchAck, DispatchError>> {
             let dispatches = self.dispatches.clone();
             let should_fail = matches!(intent.action, AgentDispatchAction::Steer { .. })
                 && self
@@ -3162,7 +3174,7 @@ async fn background_outbox_worker_settles_grpc_steer_and_restart_without_manual_
         fn reconcile(
             &self,
             _intent_key: &str,
-        ) -> akort_daemon::Io<'_, Result<ReconcileOutcome, DispatchError>> {
+        ) -> akort_daemon_kernel::Io<'_, Result<ReconcileOutcome, DispatchError>> {
             Box::pin(async { Ok(ReconcileOutcome::NotExecuted) })
         }
     }
@@ -3234,7 +3246,7 @@ async fn background_outbox_worker_settles_grpc_steer_and_restart_without_manual_
         .expect("bind 2");
     let addr2 = listener2.local_addr().expect("addr 2");
     let (stop2, stopped2) = tokio::sync::oneshot::channel::<()>();
-    let server2 = tokio::spawn(akort_daemon::serve_with_shutdown(
+    let server2 = tokio::spawn(akort_daemon_runtime::server::serve_with_shutdown(
         listener2,
         reopened.clone(),
         async {
@@ -3337,7 +3349,7 @@ async fn background_outbox_worker_settles_grpc_steer_and_restart_without_manual_
         fn dispatch(
             &self,
             intent: AgentDispatch,
-        ) -> akort_daemon::Io<'_, Result<DispatchAck, DispatchError>> {
+        ) -> akort_daemon_kernel::Io<'_, Result<DispatchAck, DispatchError>> {
             let entered = self.entered.clone();
             let release = self.release.clone();
             Box::pin(async move {
@@ -3349,7 +3361,7 @@ async fn background_outbox_worker_settles_grpc_steer_and_restart_without_manual_
         fn reconcile(
             &self,
             _intent_key: &str,
-        ) -> akort_daemon::Io<'_, Result<ReconcileOutcome, DispatchError>> {
+        ) -> akort_daemon_kernel::Io<'_, Result<ReconcileOutcome, DispatchError>> {
             Box::pin(async { Ok(ReconcileOutcome::NotExecuted) })
         }
     }
@@ -3398,10 +3410,10 @@ async fn background_outbox_worker_settles_grpc_steer_and_restart_without_manual_
 
 #[tokio::test]
 async fn two_devices_same_request_id_steer_and_restart_same_agent_enqueue_distinct_outbox_rows() {
-    use akort_daemon::mission::{
+    use akort_daemon_kernel::outbox::{OUTBOX_KIND_RESTART_AGENT, OUTBOX_KIND_STEER};
+    use akort_daemon_mission::mission::{
         AgentDispatch, AgentOutboxReport, AgentRunner, DispatchAck, DispatchError,
-        OUTBOX_KIND_RESTART_AGENT, OUTBOX_KIND_STEER, ReconcileOutcome, restart_intent_key,
-        steer_intent_key,
+        ReconcileOutcome, restart_intent_key, steer_intent_key,
     };
     use std::collections::BTreeSet;
     use std::sync::{Arc, Mutex};
@@ -3425,7 +3437,7 @@ async fn two_devices_same_request_id_steer_and_restart_same_agent_enqueue_distin
                 });
                 tx.internal().device_credentials.insert(
                     dev_id.to_owned(),
-                    akort_daemon::daemon::credential_digest(dev_id, secret),
+                    akort_daemon_kernel::identity::credential_digest(dev_id, secret),
                 );
             }
             Ok(())
@@ -3467,7 +3479,7 @@ async fn two_devices_same_request_id_steer_and_restart_same_agent_enqueue_distin
             ordinal: 0,
             chunk: bytes.clone(),
             final_chunk: true,
-            digest: akort_daemon::staging::digest(&bytes),
+            digest: akort_daemon_kernel::staging::digest(&bytes),
         }
     };
 
@@ -3550,7 +3562,7 @@ async fn two_devices_same_request_id_steer_and_restart_same_agent_enqueue_distin
         fn dispatch(
             &self,
             intent: AgentDispatch,
-        ) -> akort_daemon::Io<'_, Result<DispatchAck, DispatchError>> {
+        ) -> akort_daemon_kernel::Io<'_, Result<DispatchAck, DispatchError>> {
             let allowed = self.allow_keys.contains(&intent.intent_key);
             let key = intent.intent_key;
             let dispatched = self.dispatched.clone();
@@ -3566,14 +3578,14 @@ async fn two_devices_same_request_id_steer_and_restart_same_agent_enqueue_distin
         fn reconcile(
             &self,
             _intent_key: &str,
-        ) -> akort_daemon::Io<'_, Result<ReconcileOutcome, DispatchError>> {
+        ) -> akort_daemon_kernel::Io<'_, Result<ReconcileOutcome, DispatchError>> {
             Box::pin(async { Ok(ReconcileOutcome::NotExecuted) })
         }
     }
 
     async fn receipt_phase(
-        daemon: &akort_daemon::AkortDaemon,
-        actor: &akort_daemon::Actor,
+        daemon: &akort_daemon_runtime::daemon::AkortDaemon,
+        actor: &akort_daemon_kernel::identity::Actor,
         request_id: &str,
     ) -> v1::ReceiptPhase {
         match daemon
@@ -3722,9 +3734,10 @@ async fn two_devices_same_request_id_steer_and_restart_same_agent_enqueue_distin
 
 #[tokio::test]
 async fn colon_containing_actor_and_device_do_not_collide_in_outbox_keys() {
-    use akort_daemon::mission::{
-        AgentDispatch, AgentRunner, DispatchAck, DispatchError, OUTBOX_KIND_RESTART_AGENT,
-        OUTBOX_KIND_STEER, restart_intent_key, steer_intent_key,
+    use akort_daemon_kernel::outbox::{OUTBOX_KIND_RESTART_AGENT, OUTBOX_KIND_STEER};
+    use akort_daemon_mission::mission::{
+        AgentDispatch, AgentRunner, DispatchAck, DispatchError, restart_intent_key,
+        steer_intent_key,
     };
     use std::collections::BTreeSet;
 
@@ -3750,7 +3763,7 @@ async fn colon_containing_actor_and_device_do_not_collide_in_outbox_keys() {
                 });
                 tx.internal().device_credentials.insert(
                     dev_id.to_owned(),
-                    akort_daemon::daemon::credential_digest(dev_id, secret),
+                    akort_daemon_kernel::identity::credential_digest(dev_id, secret),
                 );
             }
             Ok(())
@@ -3792,7 +3805,7 @@ async fn colon_containing_actor_and_device_do_not_collide_in_outbox_keys() {
             ordinal: 0,
             chunk: bytes.clone(),
             final_chunk: true,
-            digest: akort_daemon::staging::digest(&bytes),
+            digest: akort_daemon_kernel::staging::digest(&bytes),
         }
     };
 
@@ -3885,14 +3898,14 @@ async fn colon_containing_actor_and_device_do_not_collide_in_outbox_keys() {
         fn dispatch(
             &self,
             intent: AgentDispatch,
-        ) -> akort_daemon::Io<'_, Result<DispatchAck, DispatchError>> {
+        ) -> akort_daemon_kernel::Io<'_, Result<DispatchAck, DispatchError>> {
             Box::pin(async move { Ok(DispatchAck::new(format!("ack-{}", intent.intent_key))) })
         }
     }
 
     async fn receipt_phase(
-        daemon: &akort_daemon::AkortDaemon,
-        actor: &akort_daemon::Actor,
+        daemon: &akort_daemon_runtime::daemon::AkortDaemon,
+        actor: &akort_daemon_kernel::identity::Actor,
         request_id: &str,
     ) -> v1::ReceiptPhase {
         match daemon
@@ -3942,8 +3955,11 @@ async fn colon_containing_actor_and_device_do_not_collide_in_outbox_keys() {
 
 mod t5_pairing {
     use super::*;
-    use akort_daemon::daemon::{Actor, AkortDaemon};
-    use akort_daemon::mesh::{ChannelBinding, ConnCtx, Locality, MeshPeer, PeerPin, Transport};
+    use akort_daemon_kernel::identity::Actor;
+    use akort_daemon_kernel::mesh::{
+        ChannelBinding, ConnCtx, Locality, MeshPeer, PeerPin, Transport,
+    };
+    use akort_daemon_runtime::daemon::AkortDaemon;
     use akort_mesh::canon;
     use akort_mesh::pake;
     use ed25519_dalek::SigningKey;
@@ -4052,7 +4068,7 @@ mod t5_pairing {
             revoked: false,
         };
         daemon
-            .host(move |tx| akort_daemon::mesh::pin_peer(tx, &pin, 0))
+            .host(move |tx| akort_daemon_kernel::mesh::pin_peer(tx, &pin, 0))
             .await
             .expect("host")
             .expect("pin");
@@ -4163,7 +4179,9 @@ mod t5_pairing {
             daemon
                 .submit_from(
                     &owner_actor,
-                    &ConnCtx::from_peer_transport(akort_daemon::daemon::PeerTransport::UnixSocket),
+                    &ConnCtx::from_peer_transport(
+                        akort_daemon_kernel::identity::PeerTransport::UnixSocket,
+                    ),
                     deliver(
                         &owner_actor,
                         PEER_ENV,
@@ -4192,7 +4210,7 @@ mod t5_pairing {
             "the same peer's retry replays its own receipt"
         );
 
-        let key_ok = akort_daemon::remote::peer_message_key(PEER_ENV, "m-ok");
+        let key_ok = akort_daemon_mesh::peer_envelope::peer_message_key(PEER_ENV, "m-ok");
         let row =
             |daemon: &AkortDaemon| daemon.read(|s| s.get::<v1::HostReceipt>(&key_ok).cloned());
         let phase_of =
@@ -4222,7 +4240,9 @@ mod t5_pairing {
 
         for attempt in ["complete", "completion is idempotent"] {
             daemon
-                .host(|tx| akort_daemon::remote::complete_peer_message(tx, PEER_ENV, "m-ok"))
+                .host(|tx| {
+                    akort_daemon_mesh::peer_envelope::complete_peer_message(tx, PEER_ENV, "m-ok")
+                })
                 .await
                 .expect("host")
                 .expect(attempt);
@@ -4275,7 +4295,7 @@ mod t5_pairing {
         assert_eq!(inbox(&daemon), 1, "the cross-peer replay wrote nothing");
 
         daemon
-            .host(|tx| akort_daemon::mesh::revoke_peer_pin(tx, PEER_ENV))
+            .host(|tx| akort_daemon_kernel::mesh::revoke_peer_pin(tx, PEER_ENV))
             .await
             .expect("host")
             .expect("revoke");
@@ -4294,7 +4314,7 @@ mod t5_pairing {
 
     #[test]
     fn peer_message_keys_never_collide_across_delimiters() {
-        use akort_daemon::remote::peer_message_key;
+        use akort_daemon_mesh::peer_envelope::peer_message_key;
         assert_ne!(
             peer_message_key("env-a:b", "c"),
             peer_message_key("env-a", "b:c")
@@ -4327,7 +4347,7 @@ mod t5_pairing {
                 .expect("pause"),
         );
         let checkpoint = daemon
-            .read(|s| akort_daemon::remote::mission_checkpoint(s, ids::MISSION_LIVE))
+            .read(|s| akort_daemon_mission::remote::mission_checkpoint(s, ids::MISSION_LIVE))
             .expect("checkpoint");
         let handoff = || v1::HandoffMissionRequest {
             meta: meta(mission(ids::MISSION_LIVE), 0),
@@ -4347,7 +4367,7 @@ mod t5_pairing {
                         rusqlite::params![ids::MISSION_LIVE, state, promotion],
                     )
                     .map(|_| ())
-                    .map_err(|_| akort_daemon::error::unsupported())
+                    .map_err(|_| akort_daemon_kernel::error::unsupported())
             })
         };
         for (state, promotion) in [("completed", "reserved"), ("running", "none")] {
@@ -4431,7 +4451,7 @@ mod t5_pairing {
             .await
             .expect("bind");
         let plain_addr = plain.local_addr().expect("addr");
-        let plain_server = tokio::spawn(akort_daemon::serve_with_shutdown(
+        let plain_server = tokio::spawn(akort_daemon_runtime::server::serve_with_shutdown(
             plain,
             daemon.clone(),
             shutdown(stopped.clone()),
@@ -4441,7 +4461,7 @@ mod t5_pairing {
             .expect("bind");
         let tls_addr = tls.local_addr().expect("addr");
         let tls_server = tokio::spawn(
-            akort_daemon::mesh::transport::serve_tls_listener_with_shutdown(
+            akort_daemon_runtime::mesh_rpc::serve::serve_tls_listener_with_shutdown(
                 daemon.clone(),
                 tls,
                 shutdown(stopped.clone()),
@@ -4487,7 +4507,7 @@ mod t5_pairing {
         assert!(
             refused
                 .message()
-                .starts_with(akort_daemon::mesh::pairing::CHANNEL_BINDING_REQUIRED)
+                .starts_with(akort_daemon_mesh::pairing::CHANNEL_BINDING_REQUIRED)
         );
 
         let (spake, p_a) = pake::Spake2::start(pake::Role::Joiner, &w).unwrap();
@@ -4498,7 +4518,7 @@ mod t5_pairing {
             .into_inner();
         let context = started.context.expect("context");
         assert_eq!(context.scopes, vec!["forward", "read"]);
-        let aad = akort_daemon::mesh::pairing::pair_aad(&context, &spki, &exporter).unwrap();
+        let aad = akort_daemon_mesh::pairing::pair_aad(&context, &spki, &exporter).unwrap();
         let keys = spake
             .finish(
                 &pake::identity_a(canon::JoinerKind::Device),
@@ -4566,7 +4586,7 @@ mod t5_pairing {
         let rotation = akort_mesh::tls::RotationPolicy::new(pins.env_id.clone(), origin_pub);
         rotation
             .install(
-                akort_daemon::mesh::pairing::rotation_message(&record).as_bytes(),
+                akort_daemon_mesh::pairing::rotation_message(&record).as_bytes(),
                 &record.origin_ed25519_sig,
             )
             .expect("client accepts the signed record");
@@ -4601,7 +4621,7 @@ async fn wave4_rpcs_are_served_behind_authentication() {
         .expect("bind");
     let addr = listener.local_addr().expect("addr");
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-    let server = tokio::spawn(akort_daemon::serve_with_shutdown(
+    let server = tokio::spawn(akort_daemon_runtime::server::serve_with_shutdown(
         listener,
         daemon.clone(),
         async {
@@ -4829,7 +4849,7 @@ async fn pasted_account_credentials_never_reach_sqlite() {
         .expect("bind");
     let addr = listener.local_addr().expect("addr");
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-    let server = tokio::spawn(akort_daemon::serve_with_shutdown(
+    let server = tokio::spawn(akort_daemon_runtime::server::serve_with_shutdown(
         listener,
         daemon.clone(),
         async {
@@ -5008,7 +5028,7 @@ async fn wave4_commands_mirror_0012_before_any_receipt() {
         .expect("bind");
     let addr = listener.local_addr().expect("addr");
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-    let server = tokio::spawn(akort_daemon::serve_with_shutdown(
+    let server = tokio::spawn(akort_daemon_runtime::server::serve_with_shutdown(
         listener,
         daemon.clone(),
         async {

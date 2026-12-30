@@ -12,15 +12,15 @@ use crate::authz::CanonicalRole;
 use crate::clock::ts;
 use crate::error::{Rejection, issue, not_found};
 use crate::harness::session_store::{HandleState, resume_fence};
-use crate::mcp::advisories::{ADVISORY_MARKER_PREFIX, SampleSession, UsageSample};
-use crate::mcp::preamble::{MAX_DELTA_PREAMBLE_TOKENS, estimate_tokens};
 use crate::mission::citations::next_ordinal;
 use crate::mission::{RestartRotation, restart_in_tx};
-use crate::plan_engine::review_gates::{context_window_for, family_of};
 use crate::state::{
     ActiveAttempt, AgentMeta, DaemonState, RotationIntent, RotationState, agent_state,
 };
 use crate::storage::Tx;
+use akort_daemon_kernel::tokens::{MAX_DELTA_PREAMBLE_TOKENS, estimate_tokens};
+use akort_daemon_kernel::usage::{ADVISORY_MARKER_PREFIX, SampleSession, UsageSample};
+use akort_daemon_routing::families::{context_window_for, family_of};
 use akort_proto::v1::IssueCode;
 
 /// Receives each usage sample's context size from `AdvisoryTracker::record_usage`.
@@ -106,7 +106,7 @@ fn intent_source<'a>(state: &'a DaemonState, intent: &RotationIntent) -> Option<
 
 /// The seed record's `source_revision` for `key`'s session at `session_gen`; `None` for a negative gen.
 pub fn session_source_tag(
-    key: &crate::harness::pool::SessionKey,
+    key: &akort_daemon_kernel::session::SessionKey,
     session_gen: i64,
 ) -> Option<String> {
     Some(source_tag(&SampleSession {
@@ -122,7 +122,7 @@ pub fn session_source_tag(
 pub fn is_rotation_source(
     tx: &Tx,
     rotation: &RestartRotation,
-    key: &crate::harness::pool::SessionKey,
+    key: &akort_daemon_kernel::session::SessionKey,
     session_gen: i64,
 ) -> bool {
     let Some(tag) = session_source_tag(key, session_gen) else {

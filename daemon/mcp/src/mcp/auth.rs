@@ -1,5 +1,6 @@
 use std::fmt;
 
+use akort_daemon_authz::authz::{self, ActorKind};
 use akort_proto::v1;
 use hmac::{Hmac, KeyInit, Mac};
 use rand::TryRngCore;
@@ -12,7 +13,6 @@ pub(crate) use crate::agent_tokens::record_issued_pin;
 pub use crate::agent_tokens::{
     next_pin_generation, pin_floor, revoke_agent_tokens_in_tx, revoke_token_in_tx,
 };
-use crate::authz::{self, ActorKind};
 use crate::daemon::{Actor, AkortDaemon, PeerTransport};
 use crate::mcp::McpError;
 use crate::storage::Tx;

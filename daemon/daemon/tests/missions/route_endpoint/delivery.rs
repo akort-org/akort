@@ -3,22 +3,24 @@
 use std::future::Future;
 use std::pin::Pin;
 
-use akort_daemon::Io;
-use akort_daemon::harness::hibernation::Hibernator;
-use akort_daemon::harness::memory::FakeSampler;
-use akort_daemon::harness::pool::{
-    ReattachRefused, Reattached, RuntimeClass, RuntimeTable, SessionLaunch, TerminateOutcome,
-    TurnAccepted, TurnReconcile, TurnRequest,
-};
-use akort_daemon::harness::runner::PoolRunner;
-use akort_daemon::harness::session_store::{self as store, DispatchCheck};
-use akort_daemon::harness::settle::TurnLedger;
-use akort_daemon::harness::workspace::{LaunchSpecSource, WorkspaceError};
-use akort_daemon::mission::{
+use akort_daemon_containment::process::ProcfsHost;
+use akort_daemon_harness::hibernation::Hibernator;
+use akort_daemon_harness::memory::FakeSampler;
+use akort_daemon_harness::runner::PoolRunner;
+use akort_daemon_harness::settle::TurnLedger;
+use akort_daemon_kernel::Io;
+use akort_daemon_kernel::session::{RuntimeClass, SessionLaunch};
+use akort_daemon_kernel::state::AgentMeta;
+use akort_daemon_mission::harness::session_store::{self as store, DispatchCheck};
+use akort_daemon_mission::mission::{
     AgentDispatch, AgentDispatchAction, AgentRunner, DispatchError, ReconcileOutcome,
 };
-use akort_daemon::process::ProcfsHost;
-use akort_daemon::state::AgentMeta;
+use akort_daemon_runtime::bound;
+use akort_daemon_workspace::harness::workspace::{LaunchSpecSource, WorkspaceError};
+use akort_providers::pool::{
+    ReattachRefused, Reattached, TerminateOutcome, TurnAccepted, TurnReconcile, TurnRequest,
+};
+use akort_providers::registry::RuntimeTable;
 
 use super::*;
 
@@ -101,7 +103,7 @@ struct DefaultSpecs;
 impl LaunchSpecSource for DefaultSpecs {
     fn launch_spec(
         &self,
-        _state: &akort_daemon::state::DaemonState,
+        _state: &akort_daemon_kernel::state::DaemonState,
         _key: &SessionKey,
     ) -> Result<LaunchSpec, WorkspaceError> {
         Ok(LaunchSpec::default())
@@ -170,7 +172,8 @@ impl Line {
         let binding = SessionBinding::fresh(Prepared::default());
         let launch = adapter.spawn(&key, &LaunchSpec::default(), &binding).await;
         let launch = launch.expect("a session");
-        let warm = store::write(&daemon, move |tx| store::create_warm(tx, &key, &launch, 0));
+        let warm =
+            bound::harness::write(&daemon, move |tx| store::create_warm(tx, &key, &launch, 0));
         warm.await.expect("warm");
         Self {
             agent,
@@ -207,7 +210,7 @@ impl Line {
         });
         let claim_generation = claim.await.expect("host").expect("claim");
         let agent = self.agent.clone();
-        let authorization = store::write(&self.daemon, move |tx| {
+        let authorization = bound::harness::write(&self.daemon, move |tx| {
             Ok(match store::check_dispatch(tx, &agent) {
                 DispatchCheck::Authorized(authorization) => authorization,
                 other => panic!("not authorized: {other:?}"),

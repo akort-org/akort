@@ -8,33 +8,43 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use crate::common;
-use akort_daemon::Io;
 #[cfg(target_os = "linux")]
-use akort_daemon::containment::ContainmentPolicy;
+use akort_daemon_containment::containment::ContainmentPolicy;
 #[cfg(target_os = "linux")]
-use akort_daemon::harness::adapters::claude::McpBridge;
+use akort_daemon_containment::process::ProcfsHost;
 #[cfg(target_os = "linux")]
-use akort_daemon::harness::pool::{
-    ClaudeCli, ClaudeConfig, LaunchSpec, Prepared, RuntimeAdapter, SessionBinding, SessionKey,
-    TurnAttempt, TurnObserver, TurnOutcome, TurnRequest,
-};
-use akort_daemon::harness::providers::account_port;
+use akort_daemon_harness::adapters::claude::McpBridge;
 #[cfg(target_os = "linux")]
-use akort_daemon::mcp::advisories::{CommandSample, UsageSample};
-use akort_daemon::mesh::clock::FakeBootClock;
-use akort_daemon::mesh::credentials::{CredentialConfig, CredentialError};
-use akort_daemon::mesh::refresh::{self, AccountLocks};
-use akort_daemon::mesh::{SecretVault, TokenGrant};
+use akort_daemon_harness::adapters::{ClaudeCli, ClaudeConfig};
+use akort_daemon_harness::test_support::account_port;
+use akort_daemon_kernel::Io;
+use akort_daemon_kernel::mesh::account_locks::AccountLocks;
+use akort_daemon_kernel::mesh::clock::FakeBootClock;
+use akort_daemon_kernel::mesh::credential_row::CredentialError;
+use akort_daemon_kernel::mesh::{SecretVault, TokenGrant};
+use akort_daemon_kernel::provider_catalog::HomeContract;
 #[cfg(target_os = "linux")]
-use akort_daemon::process::ProcfsHost;
-use akort_daemon::routing::accounts::{
+use akort_daemon_kernel::session::{Prepared, SessionBinding, SessionKey};
+use akort_daemon_kernel::storage::migrate_schema;
+#[cfg(target_os = "linux")]
+use akort_daemon_kernel::usage::{CommandSample, UsageSample};
+use akort_daemon_mesh::credentials::CredentialConfig;
+use akort_daemon_mesh::refresh;
+use akort_daemon_routing::routing::accounts::{
     self, AccountError, AccountPool, AccountSource, Binding, MOVE_AGENT_ID, MOVE_REASON, MoveFence,
     MoveOutcome, NewAccount, PoolDecision, SecretScheme, account_secret_ref, fence_key,
 };
-use akort_daemon::routing::cliproxy::{AuthFile, ProxyReader};
-use akort_daemon::storage::migrate_schema;
-use akort_daemon::{AkortDaemon, DaemonConfig, v1};
-use akort_daemon_kernel::provider_catalog::HomeContract;
+use akort_daemon_routing::routing::cliproxy::{
+    AuthFile, CliProxyClient, CliProxyError, CliProxyLimits, EpochSecs, MANAGEMENT_AUTH_FILES_PATH,
+    ProxyReader, VaultProxyReader,
+};
+use akort_daemon_runtime::daemon::{AkortDaemon, DaemonConfig};
+use akort_daemon_supervisor::cliproxy_refresh;
+use akort_proto::v1;
+#[cfg(target_os = "linux")]
+use akort_providers::pool::{
+    LaunchSpec, RuntimeAdapter, TurnAttempt, TurnObserver, TurnOutcome, TurnRequest,
+};
 use common::TestDir;
 use common::mesh::{FakeTokenEndpoint, MemoryVault};
 use rusqlite::{Connection, params};
@@ -1612,10 +1622,6 @@ async fn f311_a_dangling_live_home_symlink_target_is_never_prepared() {
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use akort_daemon::routing::cliproxy::{
-    CliProxyClient, CliProxyError, CliProxyLimits, EpochSecs, MANAGEMENT_AUTH_FILES_PATH,
-    VaultProxyReader,
-};
 use parking_lot::Mutex;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -2231,7 +2237,7 @@ fn open_pool_daemon(env: &Env, provider_vault: &Arc<MemoryVault>) -> Arc<AkortDa
         DaemonConfig::new(&env.state)
             .with_environment("env-pool", "env-pool")
             .with_account_providers(account_port())
-            .with_clock(Arc::new(akort_daemon::clock::ManualClock::new(at)))
+            .with_clock(Arc::new(akort_daemon_kernel::clock::ManualClock::new(at)))
             .with_mesh_clock(Arc::new(FakeBootClock::new(NOW)))
             .with_credentials(CredentialConfig {
                 vault: Some(vault),
@@ -2290,7 +2296,7 @@ impl SecretVault for HookVault {
         &'a self,
         key: &'a str,
         secret: &'a [u8],
-    ) -> Io<'a, Result<(), akort_daemon::DaemonError>> {
+    ) -> Io<'a, Result<(), akort_daemon_kernel::error::DaemonError>> {
         let inner = self.inner.clone();
         Box::pin(async move { inner.put(key, secret).await })
     }
@@ -2298,7 +2304,7 @@ impl SecretVault for HookVault {
     fn get<'a>(
         &'a self,
         key: &'a str,
-    ) -> Io<'a, Result<Option<Zeroizing<Vec<u8>>>, akort_daemon::DaemonError>> {
+    ) -> Io<'a, Result<Option<Zeroizing<Vec<u8>>>, akort_daemon_kernel::error::DaemonError>> {
         let hook = {
             let mut hooks = self.on_get.lock();
             (!hooks.is_empty()).then(|| hooks.remove(0))
@@ -2310,7 +2316,10 @@ impl SecretVault for HookVault {
         Box::pin(async move { inner.get(key).await })
     }
 
-    fn delete<'a>(&'a self, key: &'a str) -> Io<'a, Result<(), akort_daemon::DaemonError>> {
+    fn delete<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> Io<'a, Result<(), akort_daemon_kernel::error::DaemonError>> {
         let inner = self.inner.clone();
         Box::pin(async move { inner.delete(key).await })
     }
@@ -2551,7 +2560,7 @@ async fn f210_boot_keeps_cliproxy_moves_fenced_and_async_recovery_settles_exactl
     let reader: Arc<dyn ProxyReader> = env.proxy.clone();
     env.proxy.show("proxied", false);
     assert_eq!(
-        accounts::recover_moves_with_reader(&daemon, reader.clone())
+        cliproxy_refresh::recover_moves_with_reader(&daemon, reader.clone())
             .await
             .unwrap(),
         vec![(attempt.clone(), Ok(MoveOutcome::AwaitingQuiescence))]
@@ -2560,7 +2569,7 @@ async fn f210_boot_keeps_cliproxy_moves_fenced_and_async_recovery_settles_exactl
     assert_eq!(enabled_owners(&conn, "org-1"), 0);
     env.proxy.show("proxied", true);
     assert_eq!(
-        accounts::recover_moves_with_reader(&daemon, reader)
+        cliproxy_refresh::recover_moves_with_reader(&daemon, reader)
             .await
             .unwrap(),
         vec![(attempt, Ok(MoveOutcome::RolledBack))]
@@ -2608,7 +2617,7 @@ async fn f210_boot_keeps_cliproxy_moves_fenced_and_async_recovery_settles_exactl
     let reader: Arc<dyn ProxyReader> = env.proxy.clone();
     env.proxy.show("proxied", true);
     assert_eq!(
-        accounts::recover_moves_with_reader(&daemon, reader)
+        cliproxy_refresh::recover_moves_with_reader(&daemon, reader)
             .await
             .unwrap(),
         vec![(attempt.clone(), Ok(MoveOutcome::Switched))]
@@ -2831,7 +2840,7 @@ async fn p1_phase2_recovery_refuses_swapped_local_target_home() {
         let conn = daemon_db(&daemon);
         env.proxy.show("proxied", proxy_disabled);
         let reader: Arc<dyn ProxyReader> = env.proxy.clone();
-        let settled = accounts::recover_moves_with_reader(&daemon, reader)
+        let settled = cliproxy_refresh::recover_moves_with_reader(&daemon, reader)
             .await
             .unwrap();
         assert_eq!(settled.len(), 1, "{label}");
@@ -2889,7 +2898,7 @@ async fn p1_boot_recovery_keeps_inconclusive_reads_pending_and_isolates_per_acco
     env.proxy.fail_at(PROXY);
     let reader: Arc<dyn ProxyReader> = env.proxy.clone();
     assert_eq!(
-        accounts::recover_moves_with_reader(&daemon, reader.clone())
+        cliproxy_refresh::recover_moves_with_reader(&daemon, reader.clone())
             .await
             .unwrap(),
         vec![(attempt.clone(), Ok(MoveOutcome::AwaitingQuiescence))]
@@ -2897,7 +2906,9 @@ async fn p1_boot_recovery_keeps_inconclusive_reads_pending_and_isolates_per_acco
     assert_eq!(attempt_outcome(&conn, &attempt), "pending");
     assert_eq!(enabled_owners(&conn, "org-1"), 0);
     assert_eq!(
-        accounts::recover_moves_async(&daemon).await.unwrap(),
+        cliproxy_refresh::recover_moves_async(&daemon)
+            .await
+            .unwrap(),
         0,
         "pending and zero-owner moves are not counted as recovered"
     );
@@ -2905,7 +2916,7 @@ async fn p1_boot_recovery_keeps_inconclusive_reads_pending_and_isolates_per_acco
     env.proxy.reset();
     env.proxy.show("proxied", true);
     assert_eq!(
-        accounts::recover_moves_with_reader(&daemon, reader)
+        cliproxy_refresh::recover_moves_with_reader(&daemon, reader)
             .await
             .unwrap(),
         vec![(attempt, Ok(MoveOutcome::RolledBack))]
@@ -2986,7 +2997,7 @@ async fn p1_boot_recovery_keeps_inconclusive_reads_pending_and_isolates_per_acco
             .await
             .unwrap();
         if use_async {
-            let recovered = accounts::recover_moves_async(&daemon).await;
+            let recovered = cliproxy_refresh::recover_moves_async(&daemon).await;
             assert_eq!(recovered, Ok(1), "{label}");
             assert_eq!(attempt_outcome(&conn, &bad_attempt), "pending", "{label}");
             assert_eq!(attempt_outcome(&conn, &ok_attempt), "failed", "{label}");
@@ -2998,7 +3009,7 @@ async fn p1_boot_recovery_keeps_inconclusive_reads_pending_and_isolates_per_acco
                 vault_trait.clone(),
                 CliProxyLimits::default(),
             ));
-            let settled = accounts::recover_moves_with_reader(&daemon, reader)
+            let settled = cliproxy_refresh::recover_moves_with_reader(&daemon, reader)
                 .await
                 .unwrap();
             assert_eq!(settled.len(), 2, "{label}");
@@ -3329,7 +3340,7 @@ impl TurnObserver for SettledObserver {
         &'a self,
         _: &'a str,
         _: &'a TurnAttempt,
-        _: akort_daemon::harness::pool::ToolCallEvent,
+        _: akort_providers::pool::ToolCallEvent,
     ) -> Io<'a, ()> {
         Box::pin(async {})
     }
@@ -3416,7 +3427,8 @@ async fn f211_failover_launches_a_fresh_runner_without_reusing_old_session_ids()
         .unwrap();
 
     let agent = "agent-f211";
-    let socket_dir = akort_daemon::containment::ensure_agent_socket_dir(&state, agent).unwrap();
+    let socket_dir =
+        akort_daemon_containment::containment::ensure_agent_socket_dir(&state, agent).unwrap();
     let _mcp = tokio::net::UnixListener::bind(socket_dir.join("mcp.sock")).unwrap();
     let observer = Arc::new(SettledObserver::default());
     let claude = ClaudeCli::new(
@@ -4251,7 +4263,7 @@ async fn p1_phase2_recovery_waits_for_third_alias_and_inconclusive_source_read()
     env.proxy.show_at(PROXY, "proxied", true);
     env.proxy.show_at(third_url, "proxied-3", false);
     assert_eq!(
-        accounts::recover_moves_with_reader(&daemon, reader.clone())
+        cliproxy_refresh::recover_moves_with_reader(&daemon, reader.clone())
             .await
             .unwrap(),
         vec![(attempt.clone(), Ok(MoveOutcome::AwaitingQuiescence))]
@@ -4263,14 +4275,19 @@ async fn p1_phase2_recovery_waits_for_third_alias_and_inconclusive_source_read()
     env.proxy.show_at(third_url, "proxied-3", true);
     env.proxy.fail_at(PROXY);
     assert_eq!(
-        accounts::recover_moves_with_reader(&daemon, reader.clone())
+        cliproxy_refresh::recover_moves_with_reader(&daemon, reader.clone())
             .await
             .unwrap(),
         vec![(attempt.clone(), Ok(MoveOutcome::AwaitingQuiescence))]
     );
     assert_eq!(attempt_outcome(&conn, &attempt), "pending");
     assert!(row(&conn, "native").enabled);
-    assert_eq!(accounts::recover_moves_async(&daemon).await.unwrap(), 0);
+    assert_eq!(
+        cliproxy_refresh::recover_moves_async(&daemon)
+            .await
+            .unwrap(),
+        0
+    );
     assert_eq!(attempt_outcome(&conn, &attempt), "pending");
     assert!(row(&conn, "native").enabled);
 
@@ -4278,7 +4295,7 @@ async fn p1_phase2_recovery_waits_for_third_alias_and_inconclusive_source_read()
     env.proxy.show_at(PROXY, "proxied", true);
     env.proxy.show_at(third_url, "proxied-3", true);
     assert_eq!(
-        accounts::recover_moves_with_reader(&daemon, reader)
+        cliproxy_refresh::recover_moves_with_reader(&daemon, reader)
             .await
             .unwrap(),
         vec![(attempt.clone(), Ok(MoveOutcome::Switched))]

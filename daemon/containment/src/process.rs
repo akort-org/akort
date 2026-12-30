@@ -1,11 +1,11 @@
 //! Process identity, liveness and runtime resource leases (compile, cargo-build, gpu) per host.
 
+use akort_daemon_kernel::ledger::required;
 use akort_proto::v1;
 use akort_proto::v1::IssueCode;
 
 use crate::clock::ts;
 use crate::error::{invalid, issue, not_found, revision_conflict};
-use crate::mission::required;
 use crate::state::{DaemonState, ResourceMeta, ref_id};
 use crate::storage::{Accepted, Decision, Tx};
 use crate::telemetry::{GuardrailEvent, GuardrailKind};
@@ -151,7 +151,7 @@ pub fn acquire_lease(tx: &mut Tx, request: &v1::AcquireLeaseRequest) -> Decision
     if request.resource_key.is_empty() || request.holder_id.is_empty() || request.slots == 0 {
         return Err(invalid());
     }
-    if crate::plan_engine::is_node_archived(tx.sql, &request.holder_id)? {
+    if akort_daemon_kernel::ledger::is_node_archived(tx.sql, &request.holder_id)? {
         return Err(issue(IssueCode::GateBlocked));
     }
     let meta = resource(tx, &request.resource_key)?;

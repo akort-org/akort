@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Eval cases over Akort's model-facing text, each with a deterministic scorer.
 
-use akort_daemon::authz::CanonicalRole;
-use akort_daemon::mcp::build_role_instructions;
+use akort_daemon_authz::authz::CanonicalRole;
+use akort_daemon_mcp::mcp::build_role_instructions;
 use serde::Serialize;
 
 use crate::listed_tools;

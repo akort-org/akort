@@ -11,6 +11,9 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
+use akort_daemon_lanes::lane::{LaneLaunch, RemoteLaneRunner};
+pub use akort_daemon_lanes::mesh::worktree_pool::changed;
+use akort_daemon_lanes::mesh::worktree_pool::{MAX_SLOTS, Slot, WorktreePool};
 use akort_mesh::canon;
 use ed25519_dalek::SigningKey;
 use parking_lot::Mutex;
@@ -28,9 +31,7 @@ use super::lane_process::{
     self, CgroupRoot, GatePermit, LaneLauncher, Launched, ProcLedger, RunLimits,
 };
 use super::quarantine::{self, AttemptBinding, AttemptKey};
-pub use super::worktree_pool::changed;
-use super::worktree_pool::{Slot, WorktreePool};
-use super::{ConnCtx, LaneLaunch, ProcIdentity, ProcState, QuarantineDirection, RemoteLaneRunner};
+use super::{ConnCtx, ProcIdentity, ProcState, QuarantineDirection};
 use crate::DaemonCore;
 use crate::Io;
 use crate::containment::{ContainmentPolicy, SpawnIo, WorkerSandboxSpec, ensure_agent_socket_dir};
@@ -1994,10 +1995,7 @@ fn open_pool(
     repo_id: &str,
     trust_profile: &str,
 ) -> Result<WorktreePool, DaemonError> {
-    let capacity = lanes
-        .policy
-        .max_concurrent
-        .clamp(1, super::worktree_pool::MAX_SLOTS);
+    let capacity = lanes.policy.max_concurrent.clamp(1, MAX_SLOTS);
     let layout = &host.layout;
     WorktreePool::open(
         &host.sandbox,

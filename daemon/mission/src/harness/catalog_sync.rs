@@ -6,11 +6,11 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 
 use akort_daemon_kernel::provider_catalog::{AccountModels, CatalogEntry, DiscoveredModel};
 use akort_proto::v1::{self, HarnessConnection};
+use akort_provider_types::descriptor::CAPABILITY_KEYS;
 
 use super::{AdapterFamily, capability_row_key, describe, new_harness, project_capabilities};
 use crate::error::{Rejection, not_found};
 use crate::mission::{bump, revision};
-use crate::providers::types::descriptor::CAPABILITY_KEYS;
 use crate::routing::accounts::usable::{is_usable, usable_accounts};
 use crate::state::{CapabilityRow, DaemonState};
 use crate::storage::Tx;

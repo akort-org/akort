@@ -4,6 +4,13 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use akort_daemon_kernel::secret_ref;
+use akort_daemon_plan_engine::pr_sync::{
+    BASE_BACKOFF, Backoff, FORGE_WAKE, ForgeChangedFile, ForgeClient, ForgeCredentialStatus,
+    ForgeError, ForgeOutboxReport, ForgePr, ForgeToken, GITHUB, MAX_BACKOFF, MIN_POLL_INTERVAL,
+    Observed, POLLERS, RunReport, SECONDARY_LIMIT_FLOOR, Scope, Target, apply,
+    credential_status_in_vault, github, load_token, repo, scope_of, sync_pr_files, write_cursor,
+};
+use akort_daemon_runtime::mesh::SecretVault;
 use akort_proto::v1;
 use chrono::{DateTime, Duration, Utc};
 use parking_lot::Mutex;
@@ -11,13 +18,6 @@ use tonic::Status;
 
 use crate::bound::forge_outbox::{drain_forge_outbox, host_vault};
 use crate::daemon::AkortDaemon;
-use crate::mesh::SecretVault;
-use crate::pr_sync::{
-    BASE_BACKOFF, Backoff, FORGE_WAKE, ForgeChangedFile, ForgeClient, ForgeCredentialStatus,
-    ForgeError, ForgeOutboxReport, ForgePr, ForgeToken, GITHUB, MAX_BACKOFF, MIN_POLL_INTERVAL,
-    Observed, POLLERS, RunReport, SECONDARY_LIMIT_FLOOR, Scope, Target, apply,
-    credential_status_in_vault, github, load_token, repo, scope_of, sync_pr_files, write_cursor,
-};
 use crate::state::SecretRef;
 
 /// Resolves `secret_ref` and stores token and provenance as one vault record; errors never echo the reference or token.
@@ -26,13 +26,13 @@ pub async fn provision_token(
     secret_ref: &SecretRef,
 ) -> Result<(), String> {
     let (source_kind, ref_spec) = match secret_ref {
-        SecretRef::Env(name) if crate::pr_sync::is_valid_env_name(name) => {
+        SecretRef::Env(name) if akort_daemon_plan_engine::pr_sync::is_valid_env_name(name) => {
             ("env", format!("env:{name}"))
         }
         SecretRef::Env(_) => {
             return Err("github forge token env reference is not a valid variable name".into());
         }
-        SecretRef::File(path) if crate::pr_sync::is_valid_secret_path(path) => {
+        SecretRef::File(path) if akort_daemon_plan_engine::pr_sync::is_valid_secret_path(path) => {
             ("file", format!("file:{path}"))
         }
         SecretRef::File(_) => {
@@ -55,14 +55,17 @@ pub async fn provision_token(
         SecretRef::Env(_) => secret_ref::resolve(secret_ref),
     }
     .map_err(|_| unresolved())?;
-    crate::pr_sync::validate_token(&token)
+    akort_daemon_plan_engine::pr_sync::validate_token(&token)
         .map_err(|reason| format!("github forge token not provisioned: {reason}"))?;
-    let vault = crate::pr_sync::host_vault(daemon).ok_or_else(|| {
+    let vault = akort_daemon_runtime::bound::forge_outbox::host_vault(daemon).ok_or_else(|| {
         "host credential vault is unavailable; cannot provision github forge token".to_owned()
     })?;
-    let record = crate::pr_sync::vault_record(&ref_spec, &token);
+    let record = akort_daemon_plan_engine::pr_sync::vault_record(&ref_spec, &token);
     vault
-        .put(&crate::pr_sync::token_key(GITHUB), record.as_bytes())
+        .put(
+            &akort_daemon_plan_engine::pr_sync::token_key(GITHUB),
+            record.as_bytes(),
+        )
         .await
         .map_err(|_| {
             "github forge token not stored: credential vault write failed (detail not shown)"
@@ -79,8 +82,8 @@ pub async fn provision_token(
 /// The GitHub credential's provisioning state in the daemon's vault.
 pub async fn credential_status(
     daemon: &crate::daemon::AkortDaemon,
-) -> crate::pr_sync::ForgeCredentialStatus {
-    crate::pr_sync::forge_credential_status(daemon, GITHUB).await
+) -> akort_daemon_plan_engine::pr_sync::ForgeCredentialStatus {
+    forge_credential_status(daemon, GITHUB).await
 }
 
 /// The provisioning state of `forge_key` in the daemon's credential vault.
@@ -168,7 +171,7 @@ pub async fn provision_forge_tokens(
         ));
     }
     for secret_ref in tokens.values() {
-        github::provision_token(daemon, secret_ref).await?;
+        provision_token(daemon, secret_ref).await?;
     }
     Ok(())
 }
@@ -404,7 +407,7 @@ async fn resolve_slugs(
             .query_ledger(move |sql| {
                 let mut roots = BTreeMap::new();
                 for project in projects {
-                    if let Some(root) = crate::docs::bound_root(sql, &project)? {
+                    if let Some(root) = akort_daemon_workspace::docs::bound_root(sql, &project)? {
                         roots.insert(project, root);
                     }
                 }

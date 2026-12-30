@@ -1,8 +1,11 @@
 //! The daemon's side of the tray icon: what it shows, and what a click on it does.
 
+#[path = "tray_host/children.rs"]
 mod children;
+#[path = "tray_host/launch.rs"]
 mod launch;
 #[cfg(test)]
+#[path = "tray_host/tests.rs"]
 mod tests;
 
 use std::convert::Infallible;
@@ -11,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use akort_daemon_kernel::ipc::write_private_file;
 use akort_daemon_runtime::desktop::DesktopHub;
 use akort_host_fs::desktop_state::{QUIT_FILE, read_keep_running};
 use akort_proto::v1::DesktopTrayState;
@@ -20,7 +24,6 @@ use tokio::sync::{mpsc, watch};
 use self::children::Children;
 pub use self::children::HANDOVER_ENV;
 use self::launch::{LaunchError, Launched};
-use crate::ipc::write_private_file;
 
 const RUNNING: &str = "Akort · Running";
 const UPDATING: &str = "Akort · Updating…";

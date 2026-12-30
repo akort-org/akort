@@ -6,15 +6,20 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::common;
-use akort_daemon::fixture::ids;
-use akort_daemon::mesh::SecretVault;
-use akort_daemon::mesh::credentials::CredentialConfig;
-use akort_daemon::routing::accounts::{self, AccountSource, SecretScheme, account_secret_ref};
-use akort_daemon::routing::cliproxy::{
+use akort_daemon_kernel::Io;
+use akort_daemon_kernel::mesh::SecretVault;
+use akort_daemon_mesh::credentials::CredentialConfig;
+use akort_daemon_routing::routing::accounts::{
+    self, AccountSource, SecretScheme, account_secret_ref,
+};
+use akort_daemon_routing::routing::cliproxy::{
     AuthFile, CliProxyClient, CliProxyError, CliProxyLimits, ProxyReader, parse_auth_files,
     snapshot_cache,
 };
-use akort_daemon::{AkortDaemon, DaemonConfig, Io, v1};
+use akort_daemon_runtime::daemon::{AkortDaemon, DaemonConfig};
+use akort_daemon_runtime::fixture::ids;
+use akort_daemon_supervisor::cliproxy_refresh;
+use akort_proto::v1;
 use chrono::Duration;
 use common::mesh::MemoryVault;
 use common::{TestDir, clock, owner};
@@ -214,11 +219,11 @@ async fn close_on_five_hour_quota(
     agent: &str,
     resets_at: Option<chrono::DateTime<chrono::Utc>>,
 ) {
-    use akort_daemon::harness::outage::HealthBridge;
-    use akort_daemon::harness::pool::{TurnAttempt, TurnObserver, TurnOutcome};
-    use akort_daemon::harness::settle::{Settled, TurnLedger};
-    use akort_daemon::harness::{ProviderSignal, QuotaWindowKind};
-    use akort_daemon::state::{ActiveAttempt, AttemptKind, AttemptPhase};
+    use akort_daemon_harness::outage::HealthBridge;
+    use akort_daemon_harness::settle::{Settled, TurnLedger};
+    use akort_daemon_kernel::session::{ProviderSignal, QuotaWindowKind};
+    use akort_daemon_kernel::state::{ActiveAttempt, AttemptKind, AttemptPhase};
+    use akort_providers::pool::{TurnAttempt, TurnObserver, TurnOutcome};
 
     let attempt = TurnAttempt {
         intent_key: format!("send:{agent}:q1"),
@@ -276,7 +281,7 @@ async fn close_on_five_hour_quota(
 }
 
 pub(super) fn status_of(account: &v1::Account) -> Option<v1::AccountLifecycleStatus> {
-    akort_daemon::state::account_status(account)
+    akort_daemon_kernel::state::account_status(account)
 }
 
 fn approx(left: f64, right: f64) -> bool {
@@ -468,7 +473,7 @@ async fn p1_6_macro_quota_without_reset_stays_held_instead_of_failing_over() {
         .expect("the agent holds durably");
     assert!(matches!(
         hold.reason,
-        akort_daemon::state::HoldReason::Outage { class, resets_at: None, .. }
+        akort_daemon_kernel::state::HoldReason::Outage { class, resets_at: None, .. }
             if class == v1::ErrorClass::MacroQuotaExhausted as i32
     ));
     assert_ne!(
@@ -664,7 +669,7 @@ async fn p1_4_add_account_source_syncs_routable_account_and_routes_by_priority_w
             v1::ProviderError {
                 class: Some(v1::ErrorClass::MacroQuotaExhausted as i32),
                 retry_after_ms: None,
-                resets_at: Some(akort_daemon::clock::ts(
+                resets_at: Some(akort_daemon_kernel::clock::ts(
                     daemon.now() + Duration::seconds(60),
                 )),
                 route_ref: None,
@@ -676,7 +681,7 @@ async fn p1_4_add_account_source_syncs_routable_account_and_routes_by_priority_w
         .expect("report quota exhaustion");
     assert!(matches!(
         cooled,
-        akort_daemon::scheduler::ErrorOutcome::Applied { .. }
+        akort_daemon_mission::scheduler::ErrorOutcome::Applied { .. }
     ));
     let second = pin(&daemon, &agent);
     assert_eq!(second.account_key, "src-local-backup");
@@ -734,17 +739,20 @@ mod claude_quota {
     use std::collections::BTreeMap;
     use std::time::Duration;
 
-    use akort_daemon::Io;
-    use akort_daemon::containment::ContainmentPolicy;
-    use akort_daemon::harness::adapters::claude::McpBridge;
-    use akort_daemon::harness::pool::{
-        ClaudeCli, ClaudeConfig, LaunchSpec, Prepared, RuntimeAdapter, SessionBinding, SessionKey,
-        ToolCallEvent, TurnAttempt, TurnObserver, TurnOutcome, TurnRequest, UsageRecorder,
+    use akort_daemon_containment::containment::ContainmentPolicy;
+    use akort_daemon_containment::process::ProcfsHost;
+    use akort_daemon_harness::adapters::claude::McpBridge;
+    use akort_daemon_harness::adapters::{ClaudeCli, ClaudeConfig};
+    use akort_daemon_harness::observers::UsageRecorder;
+    use akort_daemon_harness::settle::FanOut;
+    use akort_daemon_kernel::Io;
+    use akort_daemon_kernel::session::{Prepared, SessionBinding, SessionKey};
+    use akort_daemon_kernel::usage::{CommandSample, UsageSample};
+    use akort_daemon_runtime::daemon::{AkortDaemon, DaemonConfig};
+    use akort_providers::pool::{
+        LaunchSpec, RuntimeAdapter, ToolCallEvent, TurnAttempt, TurnObserver, TurnOutcome,
+        TurnRequest,
     };
-    use akort_daemon::harness::settle::FanOut;
-    use akort_daemon::mcp::advisories::{CommandSample, UsageSample};
-    use akort_daemon::process::ProcfsHost;
-    use akort_daemon::{AkortDaemon, DaemonConfig};
     use parking_lot::Mutex;
 
     use super::{Arc, PathBuf, approx, managed_home};
@@ -910,7 +918,7 @@ exit 0
         let daemon = AkortDaemon::open(
             DaemonConfig::new(&state)
                 .with_environment("env-local", "env-local")
-                .with_account_providers(akort_daemon::harness::providers::account_port())
+                .with_account_providers(akort_daemon_harness::test_support::account_port())
                 .with_clock(super::clock()),
         )
         .expect("open daemon");
@@ -922,7 +930,8 @@ exit 0
         super::common::assert_accepted(&added);
         let config_home = managed_home(&state, account).canonicalize().unwrap();
         let agent = "agent-r5-quota";
-        let socket_dir = akort_daemon::containment::ensure_agent_socket_dir(&state, agent).unwrap();
+        let socket_dir =
+            akort_daemon_containment::containment::ensure_agent_socket_dir(&state, agent).unwrap();
         let _mcp = tokio::net::UnixListener::bind(socket_dir.join("mcp.sock")).unwrap();
 
         let settled = Arc::new(Settled::default());
@@ -1075,7 +1084,7 @@ async fn p1_5_cliproxy_telemetry_is_recorded_but_a_cli_agent_gets_the_local_acco
     let daemon = AkortDaemon::open(
         DaemonConfig::new(&state)
             .with_clock(clock.clone())
-            .with_account_providers(akort_daemon::harness::providers::account_port())
+            .with_account_providers(akort_daemon_harness::test_support::account_port())
             .with_atlas_seed()
             .with_credentials(CredentialConfig {
                 vault: Some(provider_vault),
@@ -1170,7 +1179,7 @@ async fn p1_5_cliproxy_telemetry_is_recorded_but_a_cli_agent_gets_the_local_acco
     let hot_files = parse_auth_files(auth_files.as_bytes()).expect("parse hot auth files");
     let stub: Arc<dyn ProxyReader> = Arc::new(StubReader(hot_files));
     assert_eq!(
-        accounts::refresh_cliproxy_telemetry(&daemon, Some(stub))
+        cliproxy_refresh::refresh_cliproxy_telemetry(&daemon, Some(stub))
             .await
             .expect("refresh CLIProxy telemetry"),
         1,
@@ -1263,10 +1272,12 @@ mod local_login {
     use std::path::{Path, PathBuf};
     use std::time::Duration;
 
-    use akort_daemon::routing::accounts::{
-        self, LocalLoginCommand, LocalLoginConfig, LocalLoginOutcome, LocalLoginStatus,
+    use akort_daemon_kernel::login_files::LocalLoginCommand;
+    use akort_daemon_routing::routing::accounts::{
+        self, LocalLoginConfig, LocalLoginOutcome, LocalLoginStatus,
     };
-    use akort_daemon::{AkortDaemon, v1};
+    use akort_daemon_runtime::daemon::AkortDaemon;
+    use akort_proto::v1;
 
     use super::common::{self, TestDir, clock, owner};
     use super::{add_source, managed_home, start_pending_move, wire_local, wire_meta};

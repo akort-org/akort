@@ -2,8 +2,11 @@ use std::path::PathBuf;
 
 use tonic::Status;
 
+use akort_daemon_workspace::docs::{
+    DocPath, disk, indexed_paths, invalid_docs, reindex_isolated, scan_project,
+};
+
 use crate::daemon::AkortDaemon;
-use crate::docs::{DocPath, disk, indexed_paths, invalid_docs, reindex_isolated, scan_project};
 
 /// Reconciles one project; every doc is isolated, so only infrastructure failures surface.
 async fn reconcile_project(

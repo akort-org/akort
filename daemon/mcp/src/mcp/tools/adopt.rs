@@ -35,7 +35,7 @@ pub(super) async fn dispatch_adopt(
     adopt_agent(daemon, actor, adopt).await
 }
 
-/// Resolves the agent's workspace and runs `plan_engine::collect_adopt_evidence` under an exclusive worktree fence.
+/// Resolves the agent's workspace and runs `collect_adopt_evidence` under an exclusive worktree fence.
 async fn adopt_evidence(
     daemon: &AkortDaemon,
     agent_id: &str,
@@ -50,9 +50,13 @@ async fn adopt_evidence(
     if daemon.workspaces().is_none() {
         return Err(not_served());
     }
-    plan_engine::collect_adopt_evidence(daemon, agent_id, Some(node_id))
-        .await
-        .map_err(|rejection| McpError::from_issue(rejection.issue()))
+    akort_daemon_runtime::bound::adopt_evidence::collect_adopt_evidence(
+        daemon,
+        agent_id,
+        Some(node_id),
+    )
+    .await
+    .map_err(|rejection| McpError::from_issue(rejection.issue()))
 }
 
 /// Binds a running agent to a PENDING or READY node through `plan_engine::adopt_agent`; a retry replays without git.
@@ -269,7 +273,7 @@ mod tests {
         let head = run_git(&["rev-parse", "HEAD"]);
         std::fs::write(repo.join("notes.txt"), "dirty\n").expect("dirty");
 
-        let resolver = crate::harness::workspace::WorkspaceResolver::new([(
+        let resolver = akort_daemon_mission::harness::workspace::WorkspaceResolver::new([(
             "atlas-app+atlas-api".to_owned(),
             repo.clone(),
         )])
@@ -315,7 +319,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("akort-adopt-f456-{}", uuid::Uuid::now_v7()));
         let bad_repo = dir.join("not-a-git-repo");
         std::fs::create_dir_all(&bad_repo).expect("bad repo dir");
-        let resolver = crate::harness::workspace::WorkspaceResolver::new([(
+        let resolver = akort_daemon_mission::harness::workspace::WorkspaceResolver::new([(
             "atlas-app+atlas-api".to_owned(),
             bad_repo,
         )])

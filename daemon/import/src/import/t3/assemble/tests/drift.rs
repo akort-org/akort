@@ -359,7 +359,7 @@ fn the_roots_of_one_import_share_a_byte_budget_and_say_what_was_cut() {
         .unwrap();
     let paths: Vec<String> = ids.iter().map(|id| format!("thread:{id}")).collect();
     let (loaded, log) = logged(|| source.scan_and_load(&paths).unwrap().1);
-    let bytes = |turns: &crate::import::source::LoadedThreadTurns| -> usize {
+    let bytes = |turns: &crate::import::snapshots::LoadedThreadTurns| -> usize {
         turns.turns.iter().map(|turn| turn.text.len()).sum()
     };
     let big = &loaded["thread:t000"];

@@ -4,9 +4,10 @@ use std::fs;
 
 use serde_json::{Value, json};
 
+use akort_daemon_kernel::test_support::TempDir;
+
 use super::logs::logged;
 use super::{T3_BASE, t3_db};
-use crate::harness::session_store::test_support::TempDir;
 use crate::import::snapshots::{
     MAX_RECORD_BYTES, MigrationMcpServer, MigrationMcpTransport, MigrationPlan, T3_DB, scan,
 };

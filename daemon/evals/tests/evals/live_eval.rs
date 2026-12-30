@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 
-use akort_daemon::authz::CanonicalRole;
+use akort_daemon_authz::authz::CanonicalRole;
 use akort_evals::cases::{Category, EvalCase, Scorer, all_cases};
 use akort_evals::gate::{Cert, GateError, authorize, live_enabled};
 use akort_evals::listed_tool_names;

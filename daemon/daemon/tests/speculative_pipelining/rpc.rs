@@ -1,8 +1,8 @@
 //! What the desktop sees: `ListNodePipelining` and `ReconcileUpstream` over a live gRPC server.
 
-use akort_daemon::authz::agent_device_id;
-use akort_daemon::server::{ACTOR_HEADER, CREDENTIAL_HEADER, DEVICE_HEADER};
-use akort_daemon::v1;
+use akort_daemon_kernel::identity::agent_device_id;
+use akort_daemon_runtime::server::{ACTOR_HEADER, CREDENTIAL_HEADER, DEVICE_HEADER};
+use akort_proto::v1;
 use akort_rpc::v1::plan_service_client::PlanServiceClient;
 use tonic::service::interceptor::InterceptedService;
 use tonic::transport::{Channel, Endpoint};
@@ -51,7 +51,11 @@ impl Live {
         let listener = listener.expect("bind");
         let endpoint = format!("http://{}", listener.local_addr().expect("addr"));
         let daemon = world.daemon.clone();
-        let serve = akort_daemon::serve_with_shutdown(listener, daemon, std::future::pending());
+        let serve = akort_daemon_runtime::server::serve_with_shutdown(
+            listener,
+            daemon,
+            std::future::pending(),
+        );
         let server = tokio::spawn(async move { serve.await.expect("serve") });
         let endpoint = Endpoint::from_shared(endpoint).expect("endpoint");
         let channel = within(endpoint.connect()).await.expect("connect");

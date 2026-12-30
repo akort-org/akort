@@ -1,5 +1,6 @@
+use akort_daemon_authz::authz::CanonicalRole;
+
 use super::*;
-use crate::authz::CanonicalRole;
 use crate::rotation_sink::{DrainSlot, RotationSink};
 
 fn sample(tokens: u64, session_gen: Option<u64>, seq: u64) -> Sample {

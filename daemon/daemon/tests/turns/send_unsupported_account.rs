@@ -2,19 +2,21 @@
 
 use std::sync::Arc;
 
-use akort_daemon::AkortDaemon;
-use akort_daemon::error::{NO_ROUTE_REASON, ROUTES_BUSY_REASON};
-use akort_daemon::fixture::ids;
-use akort_daemon::harness::hibernation::{Hibernator, Reconciled};
-use akort_daemon::harness::memory::FakeSampler;
-use akort_daemon::harness::pool::{FakeAdapter, LaunchSpec, RuntimeTable, SessionKey};
-use akort_daemon::harness::runner::PoolRunner;
-use akort_daemon::harness::settle::TurnLedger;
-use akort_daemon::harness::workspace::{LaunchSpecSource, WorkspaceError};
-use akort_daemon::process::{Liveness, ProcessHost};
-use akort_daemon::routing::accounts;
-use akort_daemon::state::DaemonState;
-use akort_daemon::v1::{self, AccountLifecycleStatus as Status, SendDeliveryMode as Mode};
+use akort_daemon_containment::process::{Liveness, ProcessHost};
+use akort_daemon_harness::hibernation::{Hibernator, Reconciled};
+use akort_daemon_harness::memory::FakeSampler;
+use akort_daemon_harness::runner::PoolRunner;
+use akort_daemon_harness::settle::TurnLedger;
+use akort_daemon_kernel::error::{NO_ROUTE_REASON, ROUTES_BUSY_REASON};
+use akort_daemon_kernel::session::SessionKey;
+use akort_daemon_kernel::state::DaemonState;
+use akort_daemon_routing::routing::accounts;
+use akort_daemon_runtime::daemon::AkortDaemon;
+use akort_daemon_runtime::fixture::ids;
+use akort_daemon_workspace::harness::workspace::{LaunchSpecSource, WorkspaceError};
+use akort_proto::v1::{self, AccountLifecycleStatus as Status, SendDeliveryMode as Mode};
+use akort_providers::pool::{FakeAdapter, LaunchSpec};
+use akort_providers::registry::RuntimeTable;
 
 use super::chat_ux_trio_r2_recheck::Rig;
 use super::send_auto_pin::{

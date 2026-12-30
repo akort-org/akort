@@ -1,8 +1,8 @@
+use akort_daemon_authz::authz::{self, ActorKind, UnknownBridge};
 use akort_proto::v1;
 use tonic::Status;
 
 use super::{Actor, AkortDaemon};
-use crate::authz::{self, ActorKind, UnknownBridge};
 use crate::error::DaemonError;
 use crate::state::DaemonState;
 use crate::storage;

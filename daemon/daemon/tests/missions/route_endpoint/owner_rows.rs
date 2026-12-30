@@ -1,6 +1,6 @@
 //! A flag that names an account of another provider stops the start, and nothing writes into that account's row.
 
-use akort_daemon::routing::accounts::{Binding, get};
+use akort_daemon_routing::routing::accounts::{Binding, get};
 
 use super::*;
 
@@ -73,7 +73,7 @@ async fn a_refused_start_and_a_reconnect_leave_local_and_proxied_rows_alone() {
         let refused = refused.expect_err("a flag cannot route a Claude account");
         assert!(!refused.contains(FLAG_KEY), "{refused}");
         assert!(!refused.contains("flag.example"), "{refused}");
-        let recorded = |state: &akort_daemon::state::DaemonState| {
+        let recorded = |state: &akort_daemon_kernel::state::DaemonState| {
             let endpoint = state.internal.accounts[id].endpoint.clone();
             (endpoint, state.internal.route_endpoints.clone())
         };

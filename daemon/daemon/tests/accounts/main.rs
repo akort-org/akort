@@ -18,13 +18,13 @@ mod unified_accounts_pool;
 /// The account keys whose CLI signs in through a browser, as the installed providers say.
 #[cfg(unix)]
 fn browser_sign_in_providers() -> Vec<&'static str> {
-    let port = akort_daemon::harness::providers::account_port();
+    let port = akort_daemon_harness::test_support::account_port();
     let entries = port.catalog().entries().iter();
     entries
         .map(|entry| entry.meta.account_key)
         .filter(|provider| {
             port.login_style(provider)
-                == Some(akort_daemon::harness::providers::LoginStyle::OpensBrowser)
+                == Some(akort_daemon_kernel::login_files::LoginStyle::OpensBrowser)
         })
         .collect()
 }

@@ -19,18 +19,23 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 #[cfg(target_os = "linux")]
-use akort_daemon::AkortDaemon;
+use akort_daemon_kernel::state::DiffCounts;
 #[cfg(target_os = "linux")]
-use akort_daemon::fixture::ids;
-#[cfg(target_os = "linux")]
-use akort_daemon::plan_engine::verify::{
-    AttemptOutcome, AttemptSpec, DiffBudget, DiffCounts, PathScope, StopAt, VerifyCommand,
-    manifest_path, read_manifest_counts, run_attempt, run_one, settle_attempt, sweep_orphans,
+use akort_daemon_plan_engine::plan_engine::verify::{
+    DiffBudget, VerifyCommand, manifest_path, read_manifest_counts, settle_attempt,
 };
-use akort_daemon::plan_engine::verify::{VerifyConfig, scan_patch_stats};
-use akort_daemon::v1;
+use akort_daemon_plan_engine::plan_engine::verify::{VerifyConfig, scan_patch_stats};
 #[cfg(target_os = "linux")]
-use akort_daemon::v1::IssueCode;
+use akort_daemon_runtime::daemon::AkortDaemon;
+#[cfg(target_os = "linux")]
+use akort_daemon_runtime::fixture::ids;
+#[cfg(target_os = "linux")]
+use akort_daemon_supervisor::plan_engine::verify::worker::{
+    AttemptOutcome, AttemptSpec, PathScope, StopAt, run_attempt, run_one, sweep_orphans,
+};
+use akort_proto::v1;
+#[cfg(target_os = "linux")]
+use akort_proto::v1::IssueCode;
 #[cfg(target_os = "linux")]
 use common::*;
 
@@ -1171,8 +1176,8 @@ struct Fixture {
 }
 
 #[cfg(target_os = "linux")]
-fn sql_rejection(_: rusqlite::Error) -> akort_daemon::error::Rejection {
-    akort_daemon::error::issue(IssueCode::Unsupported)
+fn sql_rejection(_: rusqlite::Error) -> akort_daemon_kernel::error::Rejection {
+    akort_daemon_kernel::error::issue(IssueCode::Unsupported)
 }
 
 #[cfg(target_os = "linux")]
@@ -1223,7 +1228,7 @@ async fn fixture(name: &str) -> Fixture {
                     ..Default::default()
                 });
             }
-            Ok::<_, akort_daemon::error::Rejection>(())
+            Ok::<_, akort_daemon_kernel::error::Rejection>(())
         })
         .await
         .expect("host")
@@ -1266,7 +1271,7 @@ impl Fixture {
         receipt.result.expect("attestation ref").id
     }
 
-    fn attestation(&self) -> akort_daemon::state::Attestation {
+    fn attestation(&self) -> akort_daemon_kernel::state::Attestation {
         self.daemon.read(|s| {
             s.internal.nodes[LANE]
                 .attestation
@@ -1565,7 +1570,7 @@ async fn out_of_scope_rename_path_settles_failed_through_the_daemon() {
             let mut lock = tx.get::<v1::FileLock>(&key).cloned().expect("lock");
             lock.holder_lane_id = "someone-else".into();
             tx.put(lock);
-            Ok::<_, akort_daemon::error::Rejection>(())
+            Ok::<_, akort_daemon_kernel::error::Rejection>(())
         })
         .await
         .expect("host")

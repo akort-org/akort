@@ -282,7 +282,10 @@ async fn t3_code_migration_creates_real_entities_and_removes_atomically() {
             let gone_id = gone_proj.r#ref.as_ref().unwrap().id.clone();
             move |sql| {
                 Ok((
-                    crate::harness::session_store::read_migrated_thread_meta(sql, &clean_root),
+                    akort_daemon_mission::harness::session_store::read_migrated_thread_meta(
+                        sql,
+                        &clean_root,
+                    ),
                     read_meta(sql, IMPORT_PREFERENCES_META_KEY)?,
                     read_meta(
                         sql,
@@ -346,7 +349,10 @@ async fn t3_code_migration_creates_real_entities_and_removes_atomically() {
             let clean_root = clean_mission.root_id.clone();
             move |sql| {
                 Ok((
-                    crate::harness::session_store::read_migrated_thread_meta(sql, &clean_root),
+                    akort_daemon_mission::harness::session_store::read_migrated_thread_meta(
+                        sql,
+                        &clean_root,
+                    ),
                     read_meta(sql, IMPORT_PREFERENCES_META_KEY)?,
                     read_meta(
                         sql,

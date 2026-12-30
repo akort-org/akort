@@ -41,17 +41,16 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use akort_daemon::daemon::Actor;
-use akort_daemon::mesh::failpoint::Point;
-use akort_daemon::mesh::host_keys::TLS_SERVER_NAME;
-use akort_daemon::mesh::pairing::{self};
-use akort_daemon::mesh::read_auth;
-use akort_daemon::mesh::{ConnCtx, peer_router, remote_command};
-use akort_daemon::server::{CREDENTIAL_HEADER, DEVICE_HEADER};
-use akort_daemon::{PeerTransport, v1};
+use akort_daemon_kernel::identity::{Actor, PeerTransport};
+use akort_daemon_kernel::mesh::ConnCtx;
+use akort_daemon_kernel::mesh::failpoint::Point;
+use akort_daemon_mesh::host_keys::TLS_SERVER_NAME;
+use akort_daemon_mesh::{pairing, peer_router, read_auth, remote_command};
+use akort_daemon_runtime::server::{CREDENTIAL_HEADER, DEVICE_HEADER};
 use akort_mesh::canon::{self, JoinerKind};
 use akort_mesh::pake::{self, PakeKeys, Role, Spake2};
 use akort_mesh::tls::{self, ClockMs, SpkiPolicy};
+use akort_proto::v1;
 use akort_rpc::v1::environment_service_client::EnvironmentServiceClient;
 use akort_rpc::v1::peer_mesh_service_client::PeerMeshServiceClient;
 use ed25519_dalek::SigningKey;
@@ -291,7 +290,7 @@ impl Lane {
 }
 
 async fn run_over(
-    origin: Arc<akort_daemon::AkortDaemon>,
+    origin: Arc<akort_daemon_runtime::daemon::AkortDaemon>,
     request: v1::RunRemoteCommandRequest,
 ) -> Result<v1::Receipt, Status> {
     let mut client = peer_router::peer_client(&origin, B).await?;
@@ -734,7 +733,7 @@ async fn a_lane_with_an_unproven_command_after_reopen_admits_nothing_until_the_t
                     rusqlite::params![A, fence, lease.0, lease.1 as i64, lane_id, path, boot_id],
                 )
                 .map(drop)
-                .map_err(|_| akort_daemon::error::issue(v1::IssueCode::InvalidArgument))
+                .map_err(|_| akort_daemon_kernel::error::issue(v1::IssueCode::InvalidArgument))
         })
         .await
         .expect("host")
@@ -775,7 +774,7 @@ async fn a_lane_with_an_unproven_command_after_reopen_admits_nothing_until_the_t
 
     std::fs::create_dir(&ghost).expect("the command's cgroup is reachable again");
     lane.gate
-        .tick(Side::Peer, akort_daemon::mesh::host_keys::SWEEP_INTERVAL);
+        .tick(Side::Peer, akort_daemon_mesh::host_keys::SWEEP_INTERVAL);
     lane.gate
         .until_peer(&id, "state = 'expired' AND slot_released_at_ms IS NOT NULL")
         .await;
@@ -1414,7 +1413,7 @@ async fn revocation_mid_stream_drops_queued_chunks() {
     lane.gate
         .b
         .daemon
-        .host(|tx| akort_daemon::mesh::revoke_device_key(tx, "phone"))
+        .host(|tx| akort_daemon_kernel::mesh::revoke_device_key(tx, "phone"))
         .await
         .expect("host")
         .expect("revoke");

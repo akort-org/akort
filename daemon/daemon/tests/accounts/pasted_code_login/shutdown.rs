@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use akort_daemon::v1::{self, AccountLoginState as S};
+use akort_proto::v1::{self, AccountLoginState as S};
 use tonic::Code;
 
 use super::ME;

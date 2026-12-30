@@ -42,16 +42,12 @@ pub use crate::mesh_host::{MeshHost, connection_actor};
 pub use akort_daemon_kernel::mesh::failpoint;
 pub(crate) use akort_daemon_kernel::mesh::*;
 pub use akort_daemon_kernel::mesh::{
-    Activation, BootClock, BootReport, BrokeredTokenSource, ChannelBinding, ConnCtx,
-    CredentialAccountState, DeviceGrant, DispatchCredentialKind, DispatchState, HostIdentity,
-    Locality, MeshConnectInfo, MeshEffect, MeshPeer, MeshRuntime, PEER_DEVICE_PREFIX, PeerPin,
-    ProcIdentity, ProcState, PromotionState, QuarantineDirection, QuarantineState, Revocable,
-    Scope, ScopeSet, SecretVault, TokenEndpoint, TokenEndpointError, TokenGrant, Transport,
-    activate_credential_owner, boot_reconcile, clock, evict_device, evict_peer, insert_device_key,
-    interlock, pin_peer, revocable, revoke_device_key, revoke_peer_pin,
+    BootClock, ChannelBinding, ConnCtx, DeviceGrant, DispatchState, Locality, MeshEffect, MeshPeer,
+    MeshRuntime, PeerPin, ProcIdentity, ProcState, PromotionState, Revocable, Scope, ScopeSet,
+    SecretVault, Transport, activate_credential_owner, boot_reconcile, clock, evict_device,
+    insert_device_key, interlock, pin_peer, revocable, revoke_device_key, revoke_peer_pin,
 };
-pub use akort_daemon_lanes::lane::{LaneLaunch, RemoteLaneRunner};
-pub use akort_daemon_lanes::mesh::{git, lane_process, quarantine, vault, worktree_pool};
+pub use akort_daemon_lanes::mesh::{git, lane_process, quarantine, vault};
 
 use akort_daemon_containment::containment;
 #[cfg(test)]
@@ -66,9 +62,3 @@ use akort_proto::v1;
 /// The test [`lane_process::test_launcher`] re-enters this crate's test binary through.
 #[cfg(test)]
 const SHIM_ENTRY: &str = "shim_tests::shim_entry";
-
-/// Paths that moved files still name.
-#[cfg(test)]
-mod authz {
-    pub(crate) use akort_daemon_kernel::identity::bridge_device_id;
-}

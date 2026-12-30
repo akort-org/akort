@@ -1,9 +1,8 @@
 use crate::common;
-use akort_daemon::fixture::{at, ids};
-use akort_daemon::scheduler::{ErrorOutcome, Reaction};
-use akort_daemon::server::AkortService;
-use akort_daemon::v1;
-use akort_daemon::v1::RecoveryOutcomeStatus as S;
+use akort_daemon_mission::scheduler::{ErrorOutcome, Reaction};
+use akort_daemon_runtime::fixture::{at, ids};
+use akort_daemon_runtime::server::AkortService;
+use akort_proto::v1::{self, RecoveryOutcomeStatus as S};
 use akort_rpc::v1::tree_service_server::TreeService;
 use common::*;
 
@@ -20,7 +19,7 @@ fn statuses(response: &v1::ResumeAllResponse) -> Vec<(String, S)> {
         .collect()
 }
 
-fn batch(daemon: &akort_daemon::AkortDaemon, id: &str) -> v1::RecoveryBatch {
+fn batch(daemon: &akort_daemon_runtime::daemon::AkortDaemon, id: &str) -> v1::RecoveryBatch {
     daemon
         .read(|s| s.get::<v1::RecoveryBatch>(id).cloned())
         .expect("batch")
@@ -44,7 +43,7 @@ async fn partial_resume_is_durable_idempotent_and_monotonic() {
     let quota = v1::ProviderError {
         class: Some(v1::ErrorClass::MacroQuotaExhausted as i32),
         retry_after_ms: None,
-        resets_at: Some(akort_daemon::clock::ts(at(13, 0))),
+        resets_at: Some(akort_daemon_kernel::clock::ts(at(13, 0))),
         route_ref: None,
         diagnostic_ref: None,
         reason_code: "weekly_cap".into(),
@@ -296,8 +295,8 @@ async fn concurrent_devices_never_launch_a_lead_twice() {
         .recovery_pause("rec-race", vec![ids::AGENT_EVENTS.into()])
         .await
         .expect("pause");
-    let phone = akort_daemon::Actor::new("owner", "phone");
-    let desktop = akort_daemon::Actor::new("owner", "desktop");
+    let phone = akort_daemon_kernel::identity::Actor::new("owner", "phone");
+    let desktop = akort_daemon_kernel::identity::Actor::new("owner", "desktop");
     let (a, b) = tokio::join!(
         daemon.resume_all(&phone, resume("rec-race", &rid(), &[ids::AGENT_EVENTS])),
         daemon.resume_all(&desktop, resume("rec-race", &rid(), &[ids::AGENT_EVENTS])),

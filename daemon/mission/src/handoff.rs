@@ -1,15 +1,15 @@
 //! Route-switch handoff synthesis: the extractive packet a committed switch leaves for its target session,
 //! the `fresh:` watermark, and the restart a same-key model change or a warm Fresh target needs.
 
+use akort_daemon_kernel::session::SessionKey;
+use akort_daemon_kernel::tokens::estimate_tokens;
 use akort_proto::v1;
 use akort_proto::v1::{ContextPolicy, IssueCode};
 use rusqlite::params;
 use sha2::{Digest, Sha256};
 
 use crate::error::{DaemonError, Rejection, issue};
-use crate::harness::pool::SessionKey;
 use crate::harness::session_store::{self as store, HandleState, SessionHandle};
-use crate::mcp::preamble::estimate_tokens;
 use crate::mission::{mission_of_agent, pause_phase, restart_seeded_in_tx};
 pub use crate::session::FRESH_CHECKPOINT_PREFIX;
 use crate::storage::Tx;

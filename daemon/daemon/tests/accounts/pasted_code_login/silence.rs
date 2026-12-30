@@ -4,8 +4,8 @@
 use std::io;
 use std::sync::{Arc, OnceLock};
 
-use akort_daemon::routing::accounts::{self, LocalLoginOutcome};
-use akort_daemon::v1::AccountLoginState as S;
+use akort_daemon_routing::routing::accounts::{self, LocalLoginOutcome};
+use akort_proto::v1::AccountLoginState as S;
 use parking_lot::Mutex;
 
 use super::host::{CODE, Host, LIMIT, SIGNS_IN, files_outside_accounts};

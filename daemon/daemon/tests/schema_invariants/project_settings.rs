@@ -1,4 +1,5 @@
-use akort_daemon::{Actor, v1};
+use akort_daemon_kernel::identity::Actor;
+use akort_proto::v1;
 
 use super::support::ENV;
 use crate::common::*;
@@ -7,8 +8,9 @@ use crate::common::*;
 async fn project_settings_sqlite_failure_rolls_back_entities_and_tables() {
     let dir = TestDir::new("project-settings-tx-rollback");
     let work = TestDir::new("project-settings-tx-work");
-    let base =
-        akort_daemon::import::strip_windows_verbatim(&std::fs::canonicalize(work.path()).unwrap());
+    let base = akort_daemon_kernel::fsutil::strip_windows_verbatim(
+        &std::fs::canonicalize(work.path()).unwrap(),
+    );
     let (repo_a, repo_b) = (base.join("repo-a"), base.join("repo-b"));
     std::fs::create_dir(&repo_a).unwrap();
     std::fs::create_dir(&repo_b).unwrap();
@@ -120,7 +122,7 @@ async fn project_settings_sqlite_failure_rolls_back_entities_and_tables() {
     });
     let sql_settings = daemon
         .query_ledger(|conn| {
-            Ok(akort_daemon::projects::read_project_settings(
+            Ok(akort_daemon_workspace::projects::read_project_settings(
                 conn,
                 "proj-rb-1",
             )?)

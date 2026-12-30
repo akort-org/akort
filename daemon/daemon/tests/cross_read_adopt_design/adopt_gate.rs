@@ -3,12 +3,14 @@
 
 use crate::common::*;
 
-use akort_daemon::design::gate::{self, DesignSource};
-use akort_daemon::error::Rejection;
-use akort_daemon::fixture::ids;
-use akort_daemon::plan_engine::{self, AdoptEvidence, AdoptRequest, Adoption};
-use akort_daemon::v1::{self, IssueCode};
-use akort_daemon::{Actor, ActorKind, AkortDaemon};
+use akort_daemon_kernel::error::Rejection;
+use akort_daemon_kernel::identity::{Actor, ActorKind};
+use akort_daemon_plan_engine::plan_engine::{self, AdoptEvidence, AdoptRequest, Adoption};
+use akort_daemon_runtime::bound;
+use akort_daemon_runtime::daemon::AkortDaemon;
+use akort_daemon_runtime::fixture::ids;
+use akort_daemon_workspace::design::gate::{self, DesignSource};
+use akort_proto::v1::{self, IssueCode};
 
 const REPO: &str = "atlas-app";
 const DIGEST: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -64,7 +66,8 @@ async fn agent_actor(daemon: &AkortDaemon, token: &str, agent: &str, role: &str)
             if let Some(pin) = tx.get::<v1::Pin>(&pin_agent) {
                 return Ok(pin.generation);
             }
-            let generation = akort_daemon::mcp::auth::next_pin_generation(tx, &pin_agent, 1)?;
+            let generation =
+                akort_daemon_authz::agent_tokens::next_pin_generation(tx, &pin_agent, 1)?;
             let pin_ref = tx.make_ref("pins", &pin_agent, generation);
             tx.put(v1::Pin {
                 r#ref: Some(pin_ref.clone()),
@@ -88,7 +91,7 @@ async fn agent_actor(daemon: &AkortDaemon, token: &str, agent: &str, role: &str)
             .map_or(1, |m| m.owner_epoch)
     });
     let bearer = format!("akort-agent:{token}:a1b2c3d4e5f60718293a4b5c6d7e8f90");
-    let digest = akort_daemon::authz::token_digest_hex(&bearer);
+    let digest = akort_daemon_kernel::identity::token_digest_hex(&bearer);
     let (token_id, agent_id, role_key, mission_id) = (
         token.to_owned(),
         agent.to_owned(),
@@ -183,7 +186,7 @@ async fn run_client_lead(daemon: &AkortDaemon) {
 
 pub(super) async fn host<R: Send + 'static>(
     daemon: &AkortDaemon,
-    decide: impl FnOnce(&mut akort_daemon::storage::Tx) -> Result<R, Rejection> + Send + 'static,
+    decide: impl FnOnce(&mut akort_daemon_kernel::storage::Tx) -> Result<R, Rejection> + Send + 'static,
 ) -> Result<R, Rejection> {
     daemon.host(decide).await.expect("host tx")
 }
@@ -1026,13 +1029,13 @@ pub(super) fn open_seeded_with_workspace(
 ) -> std::sync::Arc<AkortDaemon> {
     let state_dir = dir.path().join("state");
     std::fs::create_dir_all(&state_dir).expect("state dir");
-    let resolver = akort_daemon::harness::workspace::WorkspaceResolver::new([(
+    let resolver = akort_daemon_workspace::harness::workspace::WorkspaceResolver::new([(
         "atlas-app+atlas-api".to_owned(),
         repo.to_path_buf(),
     )])
     .expect("resolver");
     AkortDaemon::open(
-        akort_daemon::DaemonConfig::new(&state_dir)
+        akort_daemon_runtime::daemon::DaemonConfig::new(&state_dir)
             .with_clock(clock())
             .with_atlas_seed()
             .with_workspaces(std::sync::Arc::new(resolver)),
@@ -1089,7 +1092,7 @@ async fn seed_running_agent(
         });
         tx.internal().agents.insert(
             agent_id,
-            akort_daemon::state::AgentMeta {
+            akort_daemon_kernel::state::AgentMeta {
                 mission_id: ids::MISSION_LIVE.into(),
                 ..Default::default()
             },
@@ -1630,9 +1633,10 @@ async fn run_ready_and_adopt_survive_restart_and_concurrent_races() {
         .expect("approve");
     daemon.shutdown();
 
-    let reopened =
-        AkortDaemon::open(akort_daemon::DaemonConfig::new(dir.path()).with_clock(clock()))
-            .expect("reopen daemon");
+    let reopened = AkortDaemon::open(
+        akort_daemon_runtime::daemon::DaemonConfig::new(dir.path()).with_clock(clock()),
+    )
+    .expect("reopen daemon");
     let (persisted_node, persisted_running, persisted_sha) = snapshot(&reopened, adopted_id);
     assert_eq!(persisted_node.owner, ids::AGENT_CLIENT);
     assert!(persisted_running, "adopted running state survives restart");
@@ -1873,7 +1877,7 @@ async fn non_lead_adoption_requires_ad_hoc_eligibility() {
             .agents
             .entry("bound-rev".into())
             .or_default()
-            .review_binding = Some(akort_daemon::state::ReviewBinding {
+            .review_binding = Some(akort_daemon_kernel::state::ReviewBinding {
             lane_id: "f243-ok".into(),
             plan_id: String::new(),
             head_sha: sha(),
@@ -2174,10 +2178,13 @@ async fn adopt_rejects_parent_repo_discovery_and_post_collection_edits() {
     let daemon = open_seeded_with_workspace(&dir2, &repo);
     add_node(&daemon, "toctou-node", v1::PlanNodeKind::Lane).await;
 
-    let (real_ev, real_fence) =
-        plan_engine::collect_adopt_evidence(&daemon, ids::AGENT_QUALITY, Some("toctou-node"))
-            .await
-            .expect("real collector evidence");
+    let (real_ev, real_fence) = bound::adopt_evidence::collect_adopt_evidence(
+        &daemon,
+        ids::AGENT_QUALITY,
+        Some("toctou-node"),
+    )
+    .await
+    .expect("real collector evidence");
     assert!(real_ev.snapshot_fingerprint.is_some());
     assert!(real_ev.tree_fingerprint.is_some());
     assert!(real_ev.observed_agent_stamp.is_some());
@@ -2256,16 +2263,19 @@ async fn adopt_rejects_parent_repo_discovery_and_post_collection_edits() {
 
     // Revert the nested UI file, then prove advancing the agent's turn after collection is rejected in writer tx
     // WITH a live clean fence held (so rejection proves the turn-stamp check, not missing-fence rejection).
-    use akort_daemon::mesh::bundle::EditFence;
+    use akort_daemon_lanes::mesh::bundle::EditFence;
     std::fs::write(
         repo.join("web/src/nested/Clean.tsx"),
         "export const clean = 1;\n",
     )
     .expect("revert nested clean");
-    let (clean_ev, clean_fence) =
-        plan_engine::collect_adopt_evidence(&daemon, ids::AGENT_QUALITY, Some("toctou-node"))
-            .await
-            .expect("clean evidence");
+    let (clean_ev, clean_fence) = bound::adopt_evidence::collect_adopt_evidence(
+        &daemon,
+        ids::AGENT_QUALITY,
+        Some("toctou-node"),
+    )
+    .await
+    .expect("clean evidence");
     host(&daemon, |tx| {
         let agent_meta = tx
             .internal()
@@ -2299,10 +2309,13 @@ async fn adopt_rejects_parent_repo_discovery_and_post_collection_edits() {
     drop(clean_fence);
 
     // Stale observed_node_revision on real evidence also fails closed inside writer tx with a live clean fence.
-    let (mut stale_rev, stale_fence) =
-        plan_engine::collect_adopt_evidence(&daemon, ids::AGENT_QUALITY, Some("toctou-node"))
-            .await
-            .expect("real evidence after turn");
+    let (mut stale_rev, stale_fence) = bound::adopt_evidence::collect_adopt_evidence(
+        &daemon,
+        ids::AGENT_QUALITY,
+        Some("toctou-node"),
+    )
+    .await
+    .expect("real evidence after turn");
     stale_rev.observed_node_revision = Some(999);
     assert!(stale_fence.still_held().is_ok());
     let rev_fence = std::sync::Arc::clone(&stale_fence);
@@ -2366,10 +2379,13 @@ async fn adopt_rejects_parent_repo_discovery_and_post_collection_edits() {
     );
     add_node(&daemon_wt, "linked-node", v1::PlanNodeKind::Lane).await;
     let orig_dot_git = std::fs::read(linked_wt.join(".git")).expect("read orig .git");
-    let (linked_ev, linked_fence) =
-        plan_engine::collect_adopt_evidence(&daemon_wt, ids::AGENT_QUALITY, Some("linked-node"))
-            .await
-            .expect("real linked worktree evidence");
+    let (linked_ev, linked_fence) = bound::adopt_evidence::collect_adopt_evidence(
+        &daemon_wt,
+        ids::AGENT_QUALITY,
+        Some("linked-node"),
+    )
+    .await
+    .expect("real linked worktree evidence");
     // Swap the linked worktree's `.git` pointer file in place to another repo's gitdir, then acquire a fresh
     // clean fence AFTER the rewrite so we prove writer Git-directory validation itself rejects the rewritten pointer.
     std::fs::write(
@@ -2403,10 +2419,13 @@ async fn adopt_rejects_parent_repo_discovery_and_post_collection_edits() {
     drop(post_rewrite_fence);
 
     // While `.git` points to `other-repo`, EVEN a fresh collection + AdoptAgent MUST be rejected.
-    let fresh_repointed_err =
-        plan_engine::collect_adopt_evidence(&daemon_wt, ids::AGENT_QUALITY, Some("linked-node"))
-            .await
-            .expect_err("fresh collection on repointed .git must fail closed");
+    let fresh_repointed_err = bound::adopt_evidence::collect_adopt_evidence(
+        &daemon_wt,
+        ids::AGENT_QUALITY,
+        Some("linked-node"),
+    )
+    .await
+    .expect_err("fresh collection on repointed .git must fail closed");
     assert_eq!(code(&fresh_repointed_err), Some(IssueCode::Unsupported));
     let adopt_repointed = daemon_wt
         .submit(
@@ -2436,18 +2455,24 @@ async fn adopt_rejects_parent_repo_discovery_and_post_collection_edits() {
         format!("gitdir: {}\n", forged_wt_git.display()),
     )
     .expect("point to forged wt");
-    let forged_err =
-        plan_engine::collect_adopt_evidence(&daemon_wt, ids::AGENT_QUALITY, Some("linked-node"))
-            .await
-            .expect_err("forged external worktree must fail closed against project repo binding");
+    let forged_err = bound::adopt_evidence::collect_adopt_evidence(
+        &daemon_wt,
+        ids::AGENT_QUALITY,
+        Some("linked-node"),
+    )
+    .await
+    .expect_err("forged external worktree must fail closed against project repo binding");
     assert_eq!(code(&forged_err), Some(IssueCode::Unsupported));
 
     // Only after restoring the legitimate `.git` pointer does fresh collection + adoption succeed while holding fence.
     std::fs::write(linked_wt.join(".git"), &orig_dot_git).expect("restore orig .git");
-    let (fresh_ev, fresh_fence) =
-        plan_engine::collect_adopt_evidence(&daemon_wt, ids::AGENT_QUALITY, Some("linked-node"))
-            .await
-            .expect("fresh linked evidence after restore");
+    let (fresh_ev, fresh_fence) = bound::adopt_evidence::collect_adopt_evidence(
+        &daemon_wt,
+        ids::AGENT_QUALITY,
+        Some("linked-node"),
+    )
+    .await
+    .expect("fresh linked evidence after restore");
     let commit_fence = std::sync::Arc::clone(&fresh_fence);
     let fence_for_tx = std::sync::Arc::clone(&fresh_fence);
     host(&daemon_wt, move |tx| {
@@ -2695,9 +2720,10 @@ async fn pre_attachment_waiver_is_revocable_and_exposes_revision_in_get_design_g
 
     // Survives daemon restart!
     daemon.shutdown();
-    let reopened =
-        AkortDaemon::open(akort_daemon::DaemonConfig::new(dir.path()).with_clock(clock()))
-            .expect("reopen");
+    let reopened = AkortDaemon::open(
+        akort_daemon_runtime::daemon::DaemonConfig::new(dir.path()).with_clock(clock()),
+    )
+    .expect("reopen");
     let after_restart = reopened
         .read_design_gate(&owner(), gate_target("ui-pre-waive"))
         .await
@@ -2734,7 +2760,7 @@ async fn get_design_gate_requires_canonical_target_and_enforces_mission_authz() 
         });
         tx.internal().missions.insert(
             "mission-foreign".into(),
-            akort_daemon::state::MissionMeta {
+            akort_daemon_kernel::state::MissionMeta {
                 owner_epoch: 1,
                 owner_environment_id: env.clone(),
                 ..Default::default()
@@ -2751,7 +2777,7 @@ async fn get_design_gate_requires_canonical_target_and_enforces_mission_authz() 
         });
         tx.internal().agents.insert(
             "foreign-root".into(),
-            akort_daemon::state::AgentMeta {
+            akort_daemon_kernel::state::AgentMeta {
                 mission_id: "mission-foreign".into(),
                 ..Default::default()
             },
@@ -2780,7 +2806,7 @@ async fn get_design_gate_requires_canonical_target_and_enforces_mission_authz() 
     let scope = gate::design_gate_read_scope(&node("ui-authz")).expect("scope");
     assert_eq!(
         scope,
-        akort_daemon::authz::ReadScope::Plan {
+        akort_daemon_authz::authz::ReadScope::Plan {
             mission_id: None,
             node_id: Some("ui-authz".into()),
         }
@@ -3160,13 +3186,13 @@ async fn native_approval_invalidated_on_set_project_repo_rebind() {
 
     // Reopen daemon with workspace pointing at the newly bound `repo2`: AdoptAgent is still blocked by DesignGate.
     let state_dir = dir.path().join("state");
-    let resolver2 = akort_daemon::harness::workspace::WorkspaceResolver::new([(
+    let resolver2 = akort_daemon_workspace::harness::workspace::WorkspaceResolver::new([(
         "atlas-app+atlas-api".to_owned(),
         repo2.clone(),
     )])
     .expect("resolver2");
     let reopened = AkortDaemon::open(
-        akort_daemon::DaemonConfig::new(&state_dir)
+        akort_daemon_runtime::daemon::DaemonConfig::new(&state_dir)
             .with_clock(clock())
             .with_workspaces(std::sync::Arc::new(resolver2)),
     )
@@ -3356,10 +3382,13 @@ async fn adopt_fails_fast_on_fifo_and_symlink_git_metadata() {
 
     // Collect valid baseline evidence before replacing HEAD with a FIFO; clear fence_required and drop fence
     // so writer tx actually exercises non-blocking HEAD/ref validation against the FIFOs.
-    let (mut valid_ev, valid_fence) =
-        plan_engine::collect_adopt_evidence(&daemon, ids::AGENT_QUALITY, Some("fifo-node"))
-            .await
-            .expect("baseline evidence");
+    let (mut valid_ev, valid_fence) = bound::adopt_evidence::collect_adopt_evidence(
+        &daemon,
+        ids::AGENT_QUALITY,
+        Some("fifo-node"),
+    )
+    .await
+    .expect("baseline evidence");
     valid_ev.fence_required = false;
     drop(valid_fence);
     let head_path = repo.join(".git/HEAD");
@@ -3377,7 +3406,7 @@ async fn adopt_fails_fast_on_fifo_and_symlink_git_metadata() {
     let d1 = daemon.clone();
     let rt1 = rt.clone();
     let collect_res = wait_os_thread("collect FIFO HEAD", move || {
-        rt1.block_on(plan_engine::collect_adopt_evidence(
+        rt1.block_on(bound::adopt_evidence::collect_adopt_evidence(
             &d1,
             ids::AGENT_QUALITY,
             Some("fifo-node"),
@@ -3418,7 +3447,7 @@ async fn adopt_fails_fast_on_fifo_and_symlink_git_metadata() {
     let d3 = daemon.clone();
     let rt3 = rt.clone();
     let sym_err = wait_os_thread("symlink HEAD", move || {
-        rt3.block_on(plan_engine::collect_adopt_evidence(
+        rt3.block_on(bound::adopt_evidence::collect_adopt_evidence(
             &d3,
             ids::AGENT_QUALITY,
             Some("fifo-node"),
@@ -3441,7 +3470,7 @@ async fn adopt_fails_fast_on_fifo_and_symlink_git_metadata() {
     let d4 = daemon.clone();
     let rt4 = rt.clone();
     let ref_fifo_err = wait_os_thread("collect FIFO ref", move || {
-        rt4.block_on(plan_engine::collect_adopt_evidence(
+        rt4.block_on(bound::adopt_evidence::collect_adopt_evidence(
             &d4,
             ids::AGENT_QUALITY,
             Some("fifo-node"),
@@ -3647,10 +3676,13 @@ async fn adopt_rejects_symlinked_binding_anchors() {
     let relocated_wt_dir = dir.path().join("relocated-worktrees");
     std::fs::rename(&orig_wt_dir, &relocated_wt_dir).expect("relocate worktrees");
     std::os::unix::fs::symlink(&relocated_wt_dir, &orig_wt_dir).expect("symlink worktrees");
-    let err_wt_sym =
-        plan_engine::collect_adopt_evidence(&daemon, ids::AGENT_QUALITY, Some("sym-anchor-lane"))
-            .await
-            .expect_err("symlinked <common_dir>/worktrees must be rejected");
+    let err_wt_sym = bound::adopt_evidence::collect_adopt_evidence(
+        &daemon,
+        ids::AGENT_QUALITY,
+        Some("sym-anchor-lane"),
+    )
+    .await
+    .expect_err("symlinked <common_dir>/worktrees must be rejected");
     assert_eq!(code(&err_wt_sym), Some(IssueCode::Unsupported));
     let res_wt_sym = daemon
         .submit(
@@ -3673,10 +3705,13 @@ async fn adopt_rejects_symlinked_binding_anchors() {
     let relocated_git_dir = dir.path().join("relocated-dot-git");
     std::fs::rename(&orig_git_dir, &relocated_git_dir).expect("relocate .git");
     std::os::unix::fs::symlink(&relocated_git_dir, &orig_git_dir).expect("symlink .git");
-    let err_git_sym =
-        plan_engine::collect_adopt_evidence(&daemon, ids::AGENT_QUALITY, Some("sym-anchor-lane"))
-            .await
-            .expect_err("symlinked <bound_root>/.git must be rejected");
+    let err_git_sym = bound::adopt_evidence::collect_adopt_evidence(
+        &daemon,
+        ids::AGENT_QUALITY,
+        Some("sym-anchor-lane"),
+    )
+    .await
+    .expect_err("symlinked <bound_root>/.git must be rejected");
     assert_eq!(code(&err_git_sym), Some(IssueCode::Unsupported));
     let res_git_sym = daemon
         .submit(
@@ -3709,7 +3744,7 @@ async fn adopt_rejects_symlinked_binding_anchors() {
 
 #[tokio::test]
 async fn adopt_workspace_fence_serializes_concurrent_adoptions_and_rejects_dropped_fence() {
-    use akort_daemon::mesh::bundle::EditFence;
+    use akort_daemon_lanes::mesh::bundle::EditFence;
     use std::time::Duration;
 
     let dir = TestDir::new("f493-workspace-fence");
@@ -3768,10 +3803,13 @@ async fn adopt_workspace_fence_serializes_concurrent_adoptions_and_rejects_dropp
     // 2. Evidence whose `AdoptWorkspaceFenceGuard` was dropped before commit is rejected in writer tx (`RevisionConflict`).
     add_node(&daemon, "fence-lane-2", v1::PlanNodeKind::Lane).await;
     run_client_lead(&daemon).await;
-    let (ev, fence) =
-        plan_engine::collect_adopt_evidence(&daemon, ids::AGENT_CLIENT, Some("fence-lane-2"))
-            .await
-            .expect("collect fenced evidence");
+    let (ev, fence) = bound::adopt_evidence::collect_adopt_evidence(
+        &daemon,
+        ids::AGENT_CLIENT,
+        Some("fence-lane-2"),
+    )
+    .await
+    .expect("collect fenced evidence");
     drop(fence);
     let err = host(&daemon, move |tx| {
         plan_engine::adopt_agent(

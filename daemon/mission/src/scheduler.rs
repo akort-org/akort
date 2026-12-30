@@ -1,6 +1,9 @@
 //! Routing and recovery decisions: sticky account pins, AIMD admission for burst 429s, Tier 1 pool
 //! rollover, Tier 2 ordered fallback chains, failback modes, account lifecycle and recovery batches.
 
+use akort_daemon_authz::mcp::catalog::SLICE_CAP_MAX_FILES;
+use akort_daemon_authz::review_binding;
+use akort_daemon_routing::families;
 use akort_proto::v1;
 use akort_proto::v1::{
     AccountDrainPolicy, AccountHealth, AccountLifecycleStatus as Status, AgentState, CacheImpact,
@@ -20,19 +23,17 @@ pub(crate) use crate::capacity::{account_health_admits, now_ms};
 use crate::clock::{digest_hex, from_ts, ts};
 use crate::error::{invalid, issue, not_found, revision_conflict};
 use crate::harness::ROLE_CONFIG_META_PREFIX;
-use crate::mcp::catalog::SLICE_CAP_MAX_FILES;
-use crate::mcp::tools::spawn::{
-    admit_route_ref, advertised_pools_for_spawn, governance_rejection, reject_reason_rejection,
-};
 use crate::mission::blockers;
 use crate::mission::start_gate::{Start, has_open_request, start_waits};
 use crate::mission::{
     bump, enum_field, expect_revision, mission_of_agent, pause_phase, refresh_mission, required,
     revision, set_agent_state, target,
 };
-use crate::plan_engine::review_gates;
 use crate::routing::governance::{
     self, ApprovalRequester, ChainEntry, DispatchKind, GovernanceDecision, GovernanceInput,
+};
+use crate::spawn_admission::{
+    admit_route_ref, advertised_pools_for_spawn, governance_rejection, reject_reason_rejection,
 };
 use crate::staging::{STAGED_BATCH_KIND, read_sealed, target_key};
 use crate::state::{
@@ -540,7 +541,7 @@ pub fn install_pin(
     cause: Option<ErrorClass>,
     reason: &str,
 ) -> Result<v1::Pin, crate::error::Rejection> {
-    let generation = crate::mcp::auth::next_pin_generation(tx, agent_id, 1)?;
+    let generation = akort_daemon_authz::agent_tokens::next_pin_generation(tx, agent_id, 1)?;
     let previous = tx.get::<v1::Pin>(agent_id).cloned();
     let pin = v1::Pin {
         r#ref: Some(tx.make_ref("pins", agent_id, generation)),
@@ -578,9 +579,10 @@ pub fn install_pin(
     if let Some(mut agent) = tx.get::<v1::Agent>(agent_id).cloned() {
         agent.pin_ref = pin.r#ref.clone();
         if agent.overlay.as_ref().is_some_and(|overlay| {
-            overlay.error.as_ref().is_some_and(|error| {
-                error.reason_code == review_gates::WAITING_ON_CROSS_FAMILY_QUOTA
-            })
+            overlay
+                .error
+                .as_ref()
+                .is_some_and(|error| error.reason_code == families::WAITING_ON_CROSS_FAMILY_QUOTA)
         }) {
             agent.overlay = None;
         }
@@ -626,7 +628,7 @@ pub fn install_pin(
 
 /// Whose route a reviewer must not share a family with: the subject's owner, or the spawning parent for an ownerless spec review.
 fn review_author(state: &DaemonState, binding: &ReviewBinding, parent_id: &str) -> Option<String> {
-    let (subject, spec) = review_gates::binding_subject(binding);
+    let (subject, spec) = review_binding::binding_subject(binding);
     state
         .get::<v1::PlanNode>(subject)
         .map(|node| node.owner.clone())
@@ -656,7 +658,7 @@ fn cross_family_ok(
     route: &v1::RouteTarget,
 ) -> Result<(), crate::error::Rejection> {
     author.map_or(Ok(()), |author| {
-        review_gates::check_cross_family(state, author, &route.harness_key, &route.model_key)
+        families::check_cross_family(state, author, &route.harness_key, &route.model_key)
     })
 }
 
@@ -669,7 +671,7 @@ fn cross_family_wait(state: &DaemonState, author: Option<&str>) -> Option<crate:
     })?;
     Some(crate::error::gate_blocked(
         v1::Ref {
-            kind: review_gates::WAITING_ON_CROSS_FAMILY_QUOTA.to_owned(),
+            kind: families::WAITING_ON_CROSS_FAMILY_QUOTA.to_owned(),
             id: author.to_owned(),
             ..Default::default()
         },
@@ -681,7 +683,7 @@ fn waits_on_cross_family_quota(state: &DaemonState, agent_id: &str) -> bool {
     state
         .get::<v1::Agent>(agent_id)
         .and_then(|agent| agent.overlay.as_ref()?.error.as_ref())
-        .is_some_and(|error| error.reason_code == review_gates::WAITING_ON_CROSS_FAMILY_QUOTA)
+        .is_some_and(|error| error.reason_code == families::WAITING_ON_CROSS_FAMILY_QUOTA)
 }
 
 /// A route the reviewer may run on (its pin or a policy entry) that an account now admits.
@@ -3123,7 +3125,7 @@ pub fn rollover(
             agent_id,
             &v1::ProviderError {
                 class: Some(ErrorClass::MacroQuotaExhausted as i32),
-                reason_code: review_gates::WAITING_ON_CROSS_FAMILY_QUOTA.to_owned(),
+                reason_code: families::WAITING_ON_CROSS_FAMILY_QUOTA.to_owned(),
                 ..Default::default()
             },
         );
@@ -3646,9 +3648,9 @@ fn network_hold_remains(tx: &Tx, account_key: &str) -> bool {
 #[doc(hidden)]
 pub fn outage_terminal_in_tx(
     tx: &mut Tx,
-    close: &crate::harness::settle::OutageClose,
+    close: &crate::turns::OutageClose,
 ) -> Result<(), crate::error::Rejection> {
-    let crate::harness::settle::OutageClose {
+    let crate::turns::OutageClose {
         agent_id,
         attempt,
         pin_generation,
@@ -3667,7 +3669,7 @@ pub fn outage_terminal_in_tx(
     if let Some(meta) = tx.internal().agents.get_mut(agent_id) {
         meta.turn_settled = true;
     }
-    crate::harness::settle::clear_attempt_in_tx(tx, agent_id, |active| {
+    crate::turns::clear_attempt_in_tx(tx, agent_id, |active| {
         active.intent_key == attempt.intent_key
     });
     if tx
@@ -3686,7 +3688,7 @@ pub fn outage_rejected_in_tx(
     tx: &mut Tx,
     agent_id: &str,
     claim: &crate::harness::session_store::OutboxClaim,
-    attempt: &crate::harness::pool::TurnAttempt,
+    attempt: &akort_provider_types::launch::TurnAttempt,
     pin_generation: u64,
     signal: &crate::harness::ProviderSignal,
 ) -> Result<bool, crate::error::Rejection> {
@@ -3719,7 +3721,7 @@ pub fn outage_rejected_in_tx(
     {
         return Ok(false);
     }
-    crate::harness::settle::clear_attempt_in_tx(tx, agent_id, reserved);
+    crate::turns::clear_attempt_in_tx(tx, agent_id, reserved);
     hold_for_outage_in_tx(tx, agent_id, account, class, signal)?;
     Ok(true)
 }
@@ -3732,7 +3734,7 @@ fn record_exhausted_window(tx: &mut Tx, account: &str, signal: &crate::harness::
         Some(QuotaWindowKind::Weekly) => "seven_day",
         Some(QuotaWindowKind::Burst) | None => return,
     };
-    let sample = crate::harness::pool::QuotaWindowSample {
+    let sample = akort_daemon_kernel::session::QuotaWindowSample {
         window_key: window_key.to_owned(),
         used_fraction: 1.0,
         resets_at: signal.resets_at,

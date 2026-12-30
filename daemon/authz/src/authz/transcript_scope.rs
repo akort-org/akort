@@ -3,13 +3,13 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 
+use akort_daemon_kernel::import_scope::ImportedThreadScope;
 use akort_proto::v1;
 
 use super::{
     ActorKind, BuiltInTool, Viewer, canonical_agent_mission, canonical_node_mission,
     canonical_thread_agent, mission_from_identifier, non_empty,
 };
-use crate::import::ImportedThreadScope;
 use crate::staging::STAGED_BATCH_KIND;
 use crate::state::{DaemonState, ref_id};
 use crate::transcript::{ImportScope, Transcripts, is_imported_thread, item_import_scope};

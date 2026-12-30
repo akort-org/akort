@@ -1354,9 +1354,10 @@ mod tests {
     use parking_lot::Mutex;
     use tokio::io::AsyncBufReadExt;
 
+    use akort_daemon_kernel::ipc::SESSION_TOKEN_FILE;
+
     use super::*;
     use crate::containment::ensure_agent_socket_dir;
-    use crate::daemon::SESSION_TOKEN_FILE;
     use crate::mesh::clock::{FakeBootClock, SystemBootClock};
 
     /// libtest re-entry: the test binary serves as the shim when its argv carries `__lane-shim`.

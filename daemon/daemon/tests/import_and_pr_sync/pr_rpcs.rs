@@ -5,14 +5,17 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use akort_daemon::fixture::ids;
-use akort_daemon::mesh::SecretVault;
-use akort_daemon::mesh::vault::MemoryVault;
-use akort_daemon::pr_sync::github::GithubClient;
-use akort_daemon::pr_sync::{self, PrSync};
-use akort_daemon::storage::{LaneCompletionWitness, Tx, record_lane_completion_witness};
-use akort_daemon::v1;
-use akort_daemon::{Actor, AkortDaemon, mission};
+use akort_daemon_kernel::identity::Actor;
+use akort_daemon_kernel::mesh::SecretVault;
+use akort_daemon_kernel::mesh::memory_vault::MemoryVault;
+use akort_daemon_kernel::storage::{LaneCompletionWitness, Tx, record_lane_completion_witness};
+use akort_daemon_mission::mission;
+use akort_daemon_plan_engine::pr_sync;
+use akort_daemon_plan_engine::pr_sync::github::GithubClient;
+use akort_daemon_runtime::daemon::AkortDaemon;
+use akort_daemon_runtime::fixture::ids;
+use akort_daemon_supervisor::pr_poller::PrSync;
+use akort_proto::v1;
 use akort_rpc::v1::artifact_service_client::ArtifactServiceClient;
 use akort_rpc::v1::mission_service_client::MissionServiceClient;
 use akort_rpc::v1::pr_service_client::PrServiceClient;
@@ -335,7 +338,7 @@ async fn unlink_detaches_the_pr_but_keeps_its_review_history_for_a_relink() {
     );
     daemon.read(|s| {
         assert_eq!(
-            akort_daemon::plan_engine::review_gates::current_pr(s, LANE),
+            akort_daemon_mission::pr_evidence::current_pr(s, LANE),
             Ok(None),
             "the lane has no PR any more"
         );
@@ -383,8 +386,9 @@ async fn a_relink_into_another_mission_never_exposes_the_earlier_missions_histor
 
     let outsider = Actor::agent("token", "agent-x", "lead", ids::MISSION_SEARCH, 1, 1);
     daemon.read(|s| {
-        let viewer = akort_daemon::authz::Viewer::new(&outsider, None, None, None);
-        let visible = |pr_id: &str| akort_daemon::authz::agent_can_see_pr_id(s, &viewer, pr_id);
+        let viewer = akort_daemon_authz::authz::Viewer::new(&outsider, None, None, None);
+        let visible =
+            |pr_id: &str| akort_daemon_authz::authz::agent_can_see_pr_id(s, &viewer, pr_id);
         let held = |pr_id: &str| {
             s.rows::<v1::ReviewThread>()
                 .values()
@@ -846,7 +850,7 @@ async fn with_pr_client<R>(
         .expect("bind");
     let addr = listener.local_addr().expect("addr");
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-    let server = tokio::spawn(akort_daemon::serve_with_shutdown(
+    let server = tokio::spawn(akort_daemon_runtime::server::serve_with_shutdown(
         listener,
         daemon.clone(),
         async {
@@ -1112,10 +1116,10 @@ async fn an_agent_outside_the_prs_mission_cannot_see_its_guide() {
     let insider = Actor::agent("token", "agent-y", "lead", ids::MISSION_LIVE, 1, 1);
     daemon.read(|s| {
         let visible = |actor: &Actor| {
-            let viewer = akort_daemon::authz::Viewer::new(actor, None, None, None);
+            let viewer = akort_daemon_authz::authz::Viewer::new(actor, None, None, None);
             s.rows::<v1::GuideEntry>()
                 .values()
-                .filter(|e| akort_daemon::authz::agent_can_see_pr_id(s, &viewer, &e.pr_id))
+                .filter(|e| akort_daemon_authz::authz::agent_can_see_pr_id(s, &viewer, &e.pr_id))
                 .count()
         };
         assert_eq!(visible(&outsider), 0);
@@ -1147,11 +1151,11 @@ async fn mint_pr_agent(daemon: &AkortDaemon, agent_id: &str, role: &str, mission
             .expect("mission")
             .owner_epoch
     });
-    let minted = akort_daemon::mcp::McpTokenAuthority::new()
+    let minted = akort_daemon_mcp::mcp::McpTokenAuthority::new()
         .expect("authority")
         .mint_agent_token(
             daemon,
-            akort_daemon::mcp::MintTokenSpec {
+            akort_daemon_mcp::mcp::MintTokenSpec {
                 agent_id: agent_id.into(),
                 role_key: role.into(),
                 mission_id: mission.into(),
@@ -1463,14 +1467,19 @@ async fn vault_with_forge_token() -> Arc<MemoryVault> {
 
 struct IdleRunner;
 
-impl akort_daemon::AgentRunner for IdleRunner {
+impl akort_daemon_mission::mission::AgentRunner for IdleRunner {
     fn dispatch(
         &self,
-        intent: akort_daemon::mission::AgentDispatch,
-    ) -> akort_daemon::Io<'_, Result<akort_daemon::DispatchAck, akort_daemon::mission::DispatchError>>
-    {
+        intent: akort_daemon_mission::mission::AgentDispatch,
+    ) -> akort_daemon_kernel::Io<
+        '_,
+        Result<
+            akort_daemon_mission::mission::DispatchAck,
+            akort_daemon_mission::mission::DispatchError,
+        >,
+    > {
         Box::pin(async move {
-            Ok(akort_daemon::DispatchAck::new(format!(
+            Ok(akort_daemon_mission::mission::DispatchAck::new(format!(
                 "ack:{}",
                 intent.intent_key
             )))
@@ -1561,7 +1570,7 @@ async fn stage_for(daemon: &AkortDaemon, target: v1::Target, text: &str) -> v1::
                 batch_id: rid(),
                 purpose: Some(v1::StagePurpose::MessageBody as i32),
                 ordinal: 0,
-                digest: akort_daemon::staging::digest(text.as_bytes()),
+                digest: akort_daemon_kernel::staging::digest(text.as_bytes()),
                 chunk: text.as_bytes().to_vec(),
                 final_chunk: true,
             },
@@ -1587,16 +1596,16 @@ impl tonic::service::Interceptor for Caller {
         let metadata = request.metadata_mut();
         if let Some(actor) = &self.actor {
             metadata.insert(
-                akort_daemon::server::ACTOR_HEADER,
+                akort_daemon_runtime::server::ACTOR_HEADER,
                 actor.parse().expect("actor header"),
             );
         }
         metadata.insert(
-            akort_daemon::server::DEVICE_HEADER,
+            akort_daemon_runtime::server::DEVICE_HEADER,
             self.device.parse().expect("device header"),
         );
         metadata.insert(
-            akort_daemon::server::CREDENTIAL_HEADER,
+            akort_daemon_runtime::server::CREDENTIAL_HEADER,
             self.credential.parse().expect("credential header"),
         );
         Ok(request)
@@ -1652,11 +1661,11 @@ impl Caller {
                 .get(&mission_id)
                 .map_or(1, |m| m.owner_epoch)
         });
-        let minted = akort_daemon::mcp::McpTokenAuthority::new()
+        let minted = akort_daemon_mcp::mcp::McpTokenAuthority::new()
             .expect("authority")
             .mint_agent_token(
                 daemon,
-                akort_daemon::mcp::MintTokenSpec {
+                akort_daemon_mcp::mcp::MintTokenSpec {
                     agent_id: agent_id.into(),
                     role_key: role.into(),
                     mission_id,
@@ -1668,7 +1677,7 @@ impl Caller {
             .expect("mint agent token");
         Self {
             actor: Some(agent_id.into()),
-            device: akort_daemon::authz::agent_device_id(agent_id),
+            device: akort_daemon_kernel::identity::agent_device_id(agent_id),
             credential: minted.bearer.to_string(),
         }
     }
@@ -1679,7 +1688,7 @@ type Wire = tonic::service::interceptor::InterceptedService<tonic::transport::Ch
 struct Grpc {
     channel: tonic::transport::Channel,
     stop: tokio::sync::oneshot::Sender<()>,
-    server: tokio::task::JoinHandle<Result<(), akort_daemon::DaemonError>>,
+    server: tokio::task::JoinHandle<Result<(), akort_daemon_kernel::error::DaemonError>>,
 }
 
 impl Grpc {
@@ -1689,7 +1698,7 @@ impl Grpc {
             .expect("bind");
         let addr = listener.local_addr().expect("addr");
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-        let server = tokio::spawn(akort_daemon::serve_with_shutdown(
+        let server = tokio::spawn(akort_daemon_runtime::server::serve_with_shutdown(
             listener,
             daemon.clone(),
             async {
@@ -2380,7 +2389,7 @@ async fn landable(name: &str) -> (TestDir, Arc<AkortDaemon>) {
             .nodes
             .entry(LANE.to_owned())
             .or_default()
-            .attestation = Some(akort_daemon::state::Attestation {
+            .attestation = Some(akort_daemon_kernel::state::Attestation {
             head_sha: HEAD.into(),
             passed: Some(true),
             evidence_revision,
@@ -2713,7 +2722,7 @@ async fn send_with_attachment(
             batch_id: rid(),
             purpose: Some(v1::StagePurpose::MessageBody as i32),
             ordinal: 0,
-            digest: akort_daemon::staging::digest(text.as_bytes()),
+            digest: akort_daemon_kernel::staging::digest(text.as_bytes()),
             chunk: text.as_bytes().to_vec(),
             final_chunk: true,
         })
@@ -2888,7 +2897,7 @@ async fn stage_as(daemon: &AkortDaemon, agent: &Actor, target: v1::Target, text:
                 batch_id: rid(),
                 purpose: Some(v1::StagePurpose::MessageBody as i32),
                 ordinal: 0,
-                digest: akort_daemon::staging::digest(text.as_bytes()),
+                digest: akort_daemon_kernel::staging::digest(text.as_bytes()),
                 chunk: text.as_bytes().to_vec(),
                 final_chunk: true,
             },

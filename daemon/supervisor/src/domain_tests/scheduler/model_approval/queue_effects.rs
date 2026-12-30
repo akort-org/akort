@@ -1,11 +1,12 @@
 //! What a Send that fails leaves behind, and what becomes of a message that cannot be sent.
 
+use akort_daemon_mission::mission::{fail_dispatched, waves};
+
 use super::queued_work::{claim, marker_labels, owner_meta, queue, steer, target_of};
 use super::second_blocker::{ASK, answer_card, close, open_question};
 use super::start_gate::{Reason, assert_one_start, begin, end, host, idle_with_task, started};
 use super::*;
 use crate::daemon::Actor;
-use crate::mission::{fail_dispatched, waves};
 
 const TEXT: &str = "queued in detail";
 
@@ -142,7 +143,7 @@ async fn without_route(daemon: &AkortDaemon, agent: &str) {
             tx.put(account);
         }
         tx.remove::<v1::Pin>(&id);
-        crate::mission::set_agent_state(tx, &id, AgentState::Waiting).map(drop)
+        akort_daemon_mission::mission::set_agent_state(tx, &id, AgentState::Waiting).map(drop)
     })
     .await;
 }

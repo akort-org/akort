@@ -1,17 +1,18 @@
 use std::sync::Arc;
 
 use crate::common;
-use akort_daemon::fixture::ids;
-use akort_daemon::harness::pool::UsageRecorder;
-use akort_daemon::harness::pool::{ToolCallEvent, TurnAttempt, TurnObserver, TurnOutcome};
-use akort_daemon::harness::settle::{
+use akort_daemon_harness::observers::UsageRecorder;
+use akort_daemon_harness::settle::{
     ATTEMPT_CAP, DRAIN_TICKS, HOLD_ATTEMPTS, POISON_AFTER, SettleTicket, Settled, SettlementBridge,
     TICK, TICK_BYTES, TICK_TOOLS, TickReport, TurnLedger,
 };
-use akort_daemon::harness::transcript::{SEGMENT_BYTES, TOOL_SUMMARY_BYTES, TranscriptBridge};
-use akort_daemon::mcp::advisories::UsageSample;
-use akort_daemon::state::HoldReason;
-use akort_daemon::{AkortDaemon, v1};
+use akort_daemon_harness::transcript::{SEGMENT_BYTES, TOOL_SUMMARY_BYTES, TranscriptBridge};
+use akort_daemon_kernel::state::HoldReason;
+use akort_daemon_kernel::usage::UsageSample;
+use akort_daemon_runtime::daemon::AkortDaemon;
+use akort_daemon_runtime::fixture::ids;
+use akort_proto::v1;
+use akort_providers::pool::{ToolCallEvent, TurnAttempt, TurnObserver, TurnOutcome};
 use common::*;
 
 const AGENT: &str = ids::AGENT_MAP_VIEW;
@@ -126,7 +127,7 @@ impl Rig {
         })
     }
 
-    fn hold(&self) -> Option<akort_daemon::state::AgentHold> {
+    fn hold(&self) -> Option<akort_daemon_kernel::state::AgentHold> {
         self.daemon.read(|s| s.internal.agents[AGENT].hold.clone())
     }
 
@@ -1228,15 +1229,15 @@ async fn tick_wall_clock_a64_distinct_threads_50k_rows() {
     );
 }
 
-fn usage_sample(intent: &str, output_tokens: u64) -> akort_daemon::mcp::advisories::UsageSample {
-    akort_daemon::mcp::advisories::UsageSample {
-        session: Some(akort_daemon::mcp::advisories::SampleSession {
+fn usage_sample(intent: &str, output_tokens: u64) -> akort_daemon_kernel::usage::UsageSample {
+    akort_daemon_kernel::usage::UsageSample {
+        session: Some(akort_daemon_kernel::usage::SampleSession {
             harness_key: "codex".into(),
             provider_key: "openai".into(),
             account_key: "acct-usage".into(),
             session_gen: 1,
         }),
-        call: Some(akort_daemon::mcp::advisories::CallUsage {
+        call: Some(akort_daemon_kernel::usage::CallUsage {
             call_key: intent.into(),
             model_key: "gpt".into(),
             output_tokens,

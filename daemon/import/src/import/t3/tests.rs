@@ -11,12 +11,13 @@ use std::path::Path;
 
 use rusqlite::Connection;
 
+use akort_daemon_kernel::test_support::TempDir;
+
 use self::logs::logged;
 use super::assemble::{Listing, Source, list};
 use super::reader::Reader;
 use super::schema::Schema;
 use super::threads::{Candidate, read_candidates};
-use crate::harness::session_store::test_support::TempDir;
 use crate::import::add_t3_lookup_indexes;
 use crate::import::snapshots::{T3_DB, scan, scan_and_load_snapshot};
 use crate::import::source::SourceKind;

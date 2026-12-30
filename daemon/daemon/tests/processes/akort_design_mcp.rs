@@ -16,28 +16,36 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use akort_daemon::authz::CanonicalRole;
-use akort_daemon::clock::ManualClock;
-use akort_daemon::containment::{ContainmentPolicy, probe_containment_available};
-use akort_daemon::daemon::{Actor, AkortDaemon, DaemonConfig};
-use akort_daemon::docs::REPO_BINDING_KIND;
-use akort_daemon::fixture::{at, ids};
-use akort_daemon::harness::workspace::{DIR_BINDING_KIND, WorkspaceResolver, agent_workspace_id};
-use akort_daemon::mcp::auth::{McpTokenAuthority, MintTokenSpec, next_pin_generation};
-use akort_daemon::mcp::pool::{
-    ExternalMcpPool, ExternalMcpServerConfig, ExternalPoolConfig, MAX_EXTERNAL_SCHEMA_TOKENS,
-    MCP_SERVER_CONFIG_META_PREFIX, PoolKey, prepare_contained_stdio_launch,
+use akort_daemon_authz::agent_tokens::next_pin_generation;
+use akort_daemon_authz::authz::CanonicalRole;
+use akort_daemon_authz::mcp_config::{
+    ExternalMcpServerConfig, MAX_EXTERNAL_SCHEMA_TOKENS, MCP_SERVER_CONFIG_META_PREFIX, PoolKey,
 };
-use akort_daemon::mcp::presets::{
+use akort_daemon_authz::mcp_error::McpError;
+use akort_daemon_containment::containment::{ContainmentPolicy, probe_containment_available};
+use akort_daemon_kernel::clock::ManualClock;
+use akort_daemon_kernel::identity::Actor;
+use akort_daemon_mcp::mcp::auth::{McpTokenAuthority, MintTokenSpec};
+use akort_daemon_mcp::mcp::format_external_tool_name;
+use akort_daemon_mcp::mcp::pool::{
+    ExternalMcpPool, ExternalPoolConfig, prepare_contained_stdio_launch,
+};
+use akort_daemon_mcp::mcp::presets::{
     AKORT_DESIGN_MAX_TOOLS, AKORT_DESIGN_RAW_SCHEMA_TOKEN_BUDGET, AKORT_DESIGN_READ_ONLY_TOOLS,
-    AKORT_DESIGN_SCHEMA_TOKEN_BUDGET, AKORT_DESIGN_SERVER_KEY, AkortDesignMcpStatus,
-    akort_design_server_config, register_builtin_akort_design_mcp_with,
+    AKORT_DESIGN_SCHEMA_TOKEN_BUDGET, AkortDesignMcpStatus, akort_design_server_config,
+    register_builtin_akort_design_mcp_with,
 };
-use akort_daemon::mcp::tools::{
+use akort_daemon_mcp::mcp::tools::{
     MAX_COORDINATOR_SCHEMA_TOKENS, MAX_WORKER_SCHEMA_TOKENS, ToolDefinition,
     estimate_schema_tokens, list_tools_for_role,
 };
-use akort_daemon::mcp::{McpError, format_external_tool_name};
+use akort_daemon_mission::preset_provenance::AKORT_DESIGN_SERVER_KEY;
+use akort_daemon_runtime::daemon::{AkortDaemon, DaemonConfig};
+use akort_daemon_runtime::fixture::{at, ids};
+use akort_daemon_workspace::docs::REPO_BINDING_KIND;
+use akort_daemon_workspace::harness::workspace::{
+    DIR_BINDING_KIND, WorkspaceResolver, agent_workspace_id,
+};
 use akort_proto::v1;
 use serde_json::{Value, json};
 

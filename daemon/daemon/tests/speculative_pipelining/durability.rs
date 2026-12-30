@@ -1,9 +1,8 @@
 //! Acceptance group 5: every obligation, refusal and open move survives the daemon, and a crash converges.
 
-use akort_daemon::plan_engine::pipelining::{
-    self, Move, PipeliningState, ReconcileReason, ReconcileState, StopAt,
-};
-use akort_daemon::v1::IssueCode;
+use akort_daemon_kernel::pipelining::{Move, PipeliningState, ReconcileReason, ReconcileState};
+use akort_daemon_supervisor::plan_engine::pipelining::worker::{self, StopAt};
+use akort_proto::v1::IssueCode;
 
 use super::roles::Reviewer;
 use super::support::*;
@@ -105,7 +104,7 @@ impl Crash {
     }
 
     async fn recover(&self) {
-        let recovered = within(pipelining::recover(&self.world.daemon)).await;
+        let recovered = within(worker::recover(&self.world.daemon)).await;
         recovered.expect("recover");
         let gate = self.world.gate(N).await;
         let reason = "speculative_move_in_progress".to_owned();

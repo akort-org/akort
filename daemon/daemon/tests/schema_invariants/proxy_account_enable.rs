@@ -1,8 +1,10 @@
 use std::sync::Arc;
 
-use akort_daemon::Io;
-use akort_daemon::routing::accounts::{AccountPool, Binding, SecretScheme, account_secret_ref};
-use akort_daemon::routing::cliproxy::{AuthFile, CliProxyError, ProxyReader};
+use akort_daemon_kernel::Io;
+use akort_daemon_routing::routing::accounts::{
+    AccountPool, Binding, SecretScheme, account_secret_ref,
+};
+use akort_daemon_routing::routing::cliproxy::{AuthFile, CliProxyError, ProxyReader};
 
 use super::support::fresh_db;
 

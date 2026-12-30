@@ -2,15 +2,15 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use akort_daemon_authz::authz::{ActorKind, ReadScope};
+use akort_daemon_mission::harness::workspace::{
+    WorkspaceError, WorkspaceResolver, resolve_mission_or_project_workspace,
+};
 use akort_proto::v1;
 use tonic::Status;
 
 use crate::DaemonState;
-use crate::authz::{ActorKind, ReadScope};
 use crate::daemon::{Actor, AkortDaemon};
-use crate::harness::workspace::{
-    WorkspaceError, WorkspaceResolver, resolve_mission_or_project_workspace,
-};
 
 /// What a preview belongs to; a bound agent always gets its own mission.
 #[derive(Clone, Debug, PartialEq, Eq)]

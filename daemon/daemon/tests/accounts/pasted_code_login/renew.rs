@@ -5,9 +5,10 @@ use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use akort_daemon::routing::accounts::LocalLoginOutcome;
-use akort_daemon::v1::{self, AccountLifecycleStatus as Status, AccountLoginState as S};
-use akort_daemon::{Actor, AkortDaemon};
+use akort_daemon_kernel::identity::Actor;
+use akort_daemon_routing::routing::accounts::LocalLoginOutcome;
+use akort_daemon_runtime::daemon::AkortDaemon;
+use akort_proto::v1::{self, AccountLifecycleStatus as Status, AccountLoginState as S};
 
 use super::host::{CODE, Host, LIMIT, Launched, SIGNS_IN};
 use super::{ME, refused};

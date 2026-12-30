@@ -1,9 +1,9 @@
 //! A routable account whose `account_sources` row is missing is never picked.
 
-use akort_daemon::AkortDaemon;
-use akort_daemon::fixture::ids;
-use akort_daemon::routing::accounts::{SourceBinding, register_source};
-use akort_daemon::v1;
+use akort_daemon_routing::routing::accounts::{SourceBinding, register_source};
+use akort_daemon_runtime::daemon::AkortDaemon;
+use akort_daemon_runtime::fixture::ids;
+use akort_proto::v1;
 
 use crate::account_pool_routing::{drain_seeded_claude, spawn_probe_receipt};
 use crate::common::{self, TestDir, clock};

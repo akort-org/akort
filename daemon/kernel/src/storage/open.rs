@@ -58,8 +58,7 @@ pub(super) fn load_state(conn: &Connection) -> Result<DaemonState, DaemonError> 
                 serde_json::from_slice(&body).map_err(|error| malformed(&name, &error))?;
         }
     }
-    state.internal.pipelining =
-        std::sync::Arc::new(crate::plan_engine::pipelining::store::load(conn)?);
+    state.internal.pipelining = std::sync::Arc::new(crate::pipelining::load(conn)?);
     Ok(state)
 }
 

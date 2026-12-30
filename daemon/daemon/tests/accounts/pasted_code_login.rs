@@ -12,9 +12,9 @@ pub(crate) mod silence;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use akort_daemon::routing::accounts::LocalLoginOutcome;
-use akort_daemon::v1::AccountLoginState as S;
-use akort_daemon::{Actor, v1};
+use akort_daemon_kernel::identity::Actor;
+use akort_daemon_routing::routing::accounts::LocalLoginOutcome;
+use akort_proto::v1::{self, AccountLoginState as S};
 use tonic::Code;
 
 use crate::account_identity::assert_blocked_by;

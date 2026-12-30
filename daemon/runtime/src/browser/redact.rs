@@ -2,7 +2,7 @@
 
 use serde_json::Value;
 
-use crate::harness::pool::redact_bearers;
+use akort_daemon_kernel::redact::redact_bearers;
 
 pub const REDACTED_VALUE: &str = "[REDACTED]";
 const REDACTED_QUERY_VALUE: &str = "%5BREDACTED%5D";
@@ -146,8 +146,8 @@ fn is_credential_value(value: &str) -> bool {
                     && !rest.trim().is_empty()
             });
     scheme_credential
-        || trimmed.contains(crate::authz::AGENT_TOKEN_PREFIX)
-        || trimmed.contains(crate::authz::BRIDGE_TOKEN_PREFIX)
+        || trimmed.contains(akort_daemon_authz::authz::AGENT_TOKEN_PREFIX)
+        || trimmed.contains(akort_daemon_authz::authz::BRIDGE_TOKEN_PREFIX)
 }
 
 /// A query parameter name percent- and `+`-decoded and lowercased, so `to%6Ben` matches `token`.

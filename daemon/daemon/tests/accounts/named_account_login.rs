@@ -10,10 +10,12 @@ use std::time::Duration;
 
 use crate::{browser_sign_in_providers, common};
 use akort_accounts::account_name::account_home_path;
-use akort_daemon::routing::accounts::{
-    self, LocalLoginCommand, LocalLoginConfig, LocalLoginOutcome, LocalLoginStatus,
+use akort_daemon_kernel::login_files::LocalLoginCommand;
+use akort_daemon_routing::routing::accounts::{
+    self, LocalLoginConfig, LocalLoginOutcome, LocalLoginStatus,
 };
-use akort_daemon::{AkortDaemon, v1};
+use akort_daemon_runtime::daemon::AkortDaemon;
+use akort_proto::v1;
 use common::{TestDir, assert_accepted, assert_rejected, clock, open_plain, owner, write_program};
 
 const LIMIT: Duration = Duration::from_secs(10);
@@ -502,13 +504,15 @@ async fn an_imported_account_keeps_its_custom_name() {
 #[tokio::test]
 async fn only_a_provider_with_a_browser_login_offers_a_sign_in() {
     let host = Host::new("named-offered", "exit 0");
-    let port = akort_daemon::harness::providers::account_port();
+    let port = akort_daemon_harness::test_support::account_port();
     assert_eq!(browser_sign_in_providers(), ["claude", "codex"]);
     assert_eq!(
         port.login_style("opencode"),
-        Some(akort_daemon::harness::providers::LoginStyle::OpensPrintedUrl {
-            url_hosts: &["opencode.ai"],
-        })
+        Some(
+            akort_daemon_kernel::login_files::LoginStyle::OpensPrintedUrl {
+                url_hosts: &["opencode.ai"],
+            }
+        )
     );
     accounts::clear_local_login_config(host.daemon.state_dir());
     for provider in akort_proto::ACCOUNT_PROVIDERS {

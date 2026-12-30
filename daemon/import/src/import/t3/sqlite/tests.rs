@@ -6,12 +6,12 @@ use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::time::SystemTime;
 
+use akort_daemon_kernel::test_support::TempDir;
 use akort_proto::v1::IssueCode;
 
 use super::super::fork_db::tests::assert_wal_too_large;
 use super::super::tests::logs::logged;
 use super::*;
-use crate::harness::session_store::test_support::TempDir;
 use crate::import::snapshots::MAX_SNAPSHOT_DB_BYTES;
 
 const WRITER_DB: &str = "AKORT_TEST_UMCODE_WRITER_DB";

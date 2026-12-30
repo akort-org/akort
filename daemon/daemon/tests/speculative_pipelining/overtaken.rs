@@ -6,7 +6,8 @@ use std::pin::Pin;
 use std::process::Command;
 use std::task::Poll;
 
-use akort_daemon::plan_engine::pipelining::{self, ReconcileReason, StopAt};
+use akort_daemon_kernel::pipelining::ReconcileReason;
+use akort_daemon_supervisor::plan_engine::pipelining::worker::{self, StopAt};
 
 use super::support::*;
 
@@ -32,7 +33,7 @@ fn planned(world: &World) -> bool {
 
 /// Starts the next run, lets `change` happen once it has planned, then lets it finish.
 async fn change_while_planning(world: &World, change: impl Future<Output = ()>) {
-    let mut run = Box::pin(pipelining::run_one(&world.daemon, StopAt::Settled));
+    let mut run = Box::pin(worker::run_one(&world.daemon, StopAt::Settled));
     pause_at(&mut run, || planned(world)).await;
     change.await;
     within(run).await.expect("run").expect("claimed");

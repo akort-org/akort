@@ -1,6 +1,9 @@
+use akort_daemon_plan_engine::plan_engine::pipelining::{
+    BumpObservation, CodeReady, Move, Plan, Proof,
+};
+
 use super::super::tests::{N, P, dep, needs, pipelining, sha, state_with};
 use super::*;
-use crate::plan_engine::pipelining::{BumpObservation, CodeReady, Move, Plan, Proof};
 use crate::state::{Attestation, NodeDesignAdoption};
 
 /// Details as the reconciler writes them today.

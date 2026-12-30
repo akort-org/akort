@@ -17,18 +17,10 @@ use prost::Message;
 use rustix::fs::{AtFlags, FileType, Mode, OFlags, Stat};
 use sha2::{Digest, Sha256};
 
+use super::snapshots::MigrationPlan;
 use crate::error::{Rejection, invalid, issue, not_found};
 
-#[allow(unused_imports)]
-pub use super::snapshots::{
-    LoadedThreadTurns, MigrationItemMeta, MigrationMcpServer, MigrationMcpTransport, MigrationPlan,
-    MigrationPreferences, MigrationProject, MigrationThread, MigrationTurn, scan_and_load_snapshot,
-};
-#[allow(unused_imports)]
-pub use super::umcode::{
-    AgentSlot, LoadedAgent, LoadedFinding, LoadedNode, LoadedPr, LoadedTodo, LoadedTree,
-    SkippedMarker, Tally, TreeOutline, UnreadWork,
-};
+pub use super::snapshots::scan_and_load_snapshot;
 pub use crate::fsutil::{
     Uncontained, contained_dir, contained_path, contained_repo, strip_windows_verbatim,
 };
@@ -662,7 +654,7 @@ pub(crate) struct ScrubOutcome {
 /// private keys, and URL userinfo from imported session text.
 pub(crate) fn scrub_session_text(text: &str) -> ScrubOutcome {
     let (without_pem, pem_complete) = scrub_pem_private_keys(text);
-    let without_bearers = crate::harness::pool::redact_bearers(&without_pem);
+    let without_bearers = akort_daemon_kernel::redact::redact_bearers(&without_pem);
     let without_userinfo = scrub_url_userinfo(&without_bearers);
     let structured = scrub_structured_credentials(&without_userinfo);
     let final_text = scrub_credential_shapes(&structured.text);
@@ -1584,8 +1576,9 @@ pub mod hooks {
 
 #[cfg(test)]
 mod tests {
+    use akort_daemon_kernel::test_support::TempDir;
+
     use super::*;
-    use crate::harness::session_store::test_support::TempDir;
 
     #[cfg(unix)]
     #[test]

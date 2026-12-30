@@ -1,14 +1,17 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use akort_daemon_mission::scheduled_tasks::test_support::create_mission_in_tx;
+use akort_daemon_mission::scheduled_tasks::*;
 use akort_proto::v1::{self, scheduled_task_trigger::Kind};
 use chrono::{DateTime, TimeZone as _, Utc};
 use tokio::sync::watch;
 
 use crate::clock::ManualClock;
 use crate::daemon::{AkortDaemon, DaemonConfig};
-use crate::scheduled_tasks::test_support::create_mission_in_tx;
-use crate::scheduled_tasks::*;
+use crate::schedule_loop::{
+    earliest_next_run_ms, run_due, run_due_with_stop, run_scheduled_tasks_loop,
+};
 use crate::storage::Accepted;
 
 struct TestEnv {
@@ -40,7 +43,7 @@ impl TestEnv {
                     ..Default::default()
                 });
                 if routable {
-                    let mut h = crate::harness::new_harness(
+                    let mut h = akort_daemon_mission::harness::new_harness(
                         tx,
                         "claude",
                         "Claude",
@@ -51,16 +54,16 @@ impl TestEnv {
                     h.permission_reviewed = true;
                     h.account_count = 1;
                     tx.put(h);
-                    let _ = crate::harness::install_models(
+                    let _ = akort_daemon_mission::harness::install_models(
                         tx,
                         "claude",
                         "env-sched",
-                        &[crate::harness::DiscoveredModel {
+                        &[akort_daemon_mission::harness::DiscoveredModel {
                             model_key: "claude-opus".to_owned(),
                             label: "Claude Opus".to_owned(),
                         }],
                     );
-                    crate::harness::project_capabilities(tx, "claude");
+                    akort_daemon_mission::harness::project_capabilities(tx, "claude");
                     tx.put(v1::Pool {
                         r#ref: Some(tx.make_ref("pools", "claude-pool", 1)),
                         pool_key: "claude-pool".to_owned(),

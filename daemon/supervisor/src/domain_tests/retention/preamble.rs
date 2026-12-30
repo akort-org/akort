@@ -1,9 +1,10 @@
+use akort_daemon_kernel::mesh::failpoint::Point;
+
 use super::*;
 use crate::daemon::AkortDaemon;
 use crate::mcp::preamble::{
     DeltaPreambleBuilder, PendingDeltaCursors, PreambleResult, commit_delivered_cursors,
 };
-use crate::mesh::failpoint::Point;
 
 const AGENT: &str = "agent-w001";
 

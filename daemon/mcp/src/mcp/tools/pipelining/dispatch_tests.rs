@@ -1,10 +1,11 @@
 //! Sends every recommended call exactly as it was given.
 
+use akort_daemon_plan_engine::plan_engine::pipelining::store;
+
 use super::super::test_support::{install_live_pin, live_agent};
 use super::test_support::{Lane, N, P, git};
 use super::*;
 use crate::fixture::ids;
-use crate::plan_engine::pipelining::store;
 
 #[tokio::test]
 async fn a_verification_without_a_selectable_commit_names_the_argument() {

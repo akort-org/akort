@@ -27,7 +27,7 @@ Website: [akort.dev](https://akort.dev)
 | `core/rpc` | Generated tonic clients and servers for those messages |
 | `core/{host-fs,accounts,chat-ux}` | Worktrees, workspace discovery and desktop state files / account names, identity and endpoints / mission titles and chat text rules |
 | `core/design` | Design bundles, workspace capture and the bounded in-process `akort-design` engine, shared by the daemon and the desktop |
-| `daemon/daemon` | `akortd` binary and the facade over the other `daemon/` and `providers/` crates, plus the daemon integration tests |
+| `daemon/daemon` | `akortd` binary and the daemon integration tests |
 | `daemon/kernel` / `daemon/containment` / `daemon/authz` | SQLite store and migrations, state and IPC / worker sandbox, processes and leases / service-layer authorization |
 | `daemon/{routing,workspace,lanes,import,updater}` | Accounts and model policy, projects and docs index, git lanes and quarantine, session import, signed updates |
 | `daemon/{mission,plan-engine,mesh,runtime,mcp}` | Mission rules, plan gates and lane verification, the peer mesh, the running daemon with gRPC, the MCP gateway |

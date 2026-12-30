@@ -3,16 +3,20 @@
 use std::collections::VecDeque;
 use std::sync::Mutex;
 
-use akort_daemon::mcp::{McpTokenAuthority, MintTokenSpec, MintedAgentToken};
-use akort_daemon::mesh::SecretVault as _;
-use akort_daemon::mesh::vault::MemoryVault;
-use akort_daemon::plan_engine::{self, AdoptEvidence, AdoptRequest};
-use akort_daemon::pr_sync::{
+use akort_daemon_kernel::Io;
+use akort_daemon_kernel::identity::Actor;
+use akort_daemon_kernel::mesh::SecretVault as _;
+use akort_daemon_kernel::mesh::memory_vault::MemoryVault;
+use akort_daemon_kernel::state::{AgentMeta, ReviewBinding};
+use akort_daemon_mcp::mcp::{McpTokenAuthority, MintTokenSpec, MintedAgentToken};
+use akort_daemon_plan_engine::plan_engine::{self, AdoptEvidence, AdoptRequest};
+use akort_daemon_plan_engine::pr_sync::{
     self, ForgeCheck, ForgeClient, ForgeError, ForgeMergeOutcome, ForgePr, ForgePrState,
     ForgeToken, Observed,
 };
-use akort_daemon::state::{AgentMeta, ReviewBinding};
-use akort_daemon::{Actor, Io, v1};
+use akort_daemon_runtime::bound;
+use akort_daemon_supervisor::pr_poller;
+use akort_proto::v1;
 use serde_json::{Value, json};
 
 use super::support::*;
@@ -255,7 +259,7 @@ impl World {
     /// The forge reports the PR; `Open` stands for a push of `head`.
     pub async fn observe(&self, number: u64, state: ForgePrState, head: &str) {
         let (id, seen) = (format!("pr-{REPO}-{number}"), green(state, head));
-        let observed = pr_sync::observe(&self.daemon, &id, &seen);
+        let observed = pr_poller::observe(&self.daemon, &id, &seen);
         let observed = within(observed).await.expect("observe");
         assert_ne!(observed, Observed::Gone, "the PR is linked and watched");
     }
@@ -278,7 +282,7 @@ impl World {
         let record = pr_sync::vault_record("env:GH_TOKEN", "ghp_PIPELININGtoken0123456789");
         let token = vault.put(&key, record.as_bytes());
         within(token).await.expect("token");
-        let drained = pr_sync::drain_forge_outbox(&self.daemon, forge, &vault);
+        let drained = bound::forge_outbox::drain_forge_outbox(&self.daemon, forge, &vault);
         within(drained).await.expect("forge outbox");
     }
 

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 use std::sync::Arc;
 
+use akort_daemon_mission::harness::workspace::WorkspaceResolver;
 use akort_design::ir::CapabilityDiagnostic;
 use akort_design_host::DesignHostError;
 use akort_proto::v1;
@@ -15,7 +16,6 @@ use super::scope::{PreviewScope, WorkspaceSelectors};
 use super::source::{PreviewSource, RenderOptions, checked_stem};
 use super::work::StoredBlob;
 use crate::DaemonState;
-use crate::harness::workspace::WorkspaceResolver;
 use crate::test_support::TempDir;
 
 fn blob(sha256: &str) -> StoredBlob {

@@ -1,15 +1,15 @@
+use akort_daemon_authz::authz::{ActorKind, ReadScope};
 use akort_proto::v1;
 use tonic::Status;
 
 use super::{Actor, AkortDaemon, remediation};
-use crate::authz::{ActorKind, ReadScope};
 
 const MAX_UPLOAD_MEDIA_TYPE_BYTES: usize = 256;
 pub(super) const MAX_UPLOAD_FILENAME_BYTES: usize = 512;
 const MAX_UPLOAD_SCOPE_ID_BYTES: usize = 256;
 
 fn validate_upload(request: &v1::UploadArtifactRequest) -> Result<(), Status> {
-    if request.data.len() as u64 > crate::artifacts::MAX_FETCH_ARTIFACT_BYTES {
+    if request.data.len() as u64 > akort_daemon_workspace::artifacts::MAX_FETCH_ARTIFACT_BYTES {
         return Err(Status::resource_exhausted(
             "artifact exceeds the 16 MiB upload cap",
         ));
@@ -59,9 +59,14 @@ impl AkortDaemon {
         &self,
         actor: &Actor,
         request: &v1::FetchArtifactRequest,
-    ) -> Result<crate::artifacts::ArtifactChunkStream, Status> {
-        crate::artifacts::fetch_artifact_with_verify_config(self, actor, request, &self.verify)
-            .await
+    ) -> Result<akort_daemon_workspace::artifacts::ArtifactChunkStream, Status> {
+        crate::bound::artifacts::fetch_artifact_with_verify_config(
+            self,
+            actor,
+            request,
+            &self.verify,
+        )
+        .await
     }
 
     /// Persists bounded bytes content-addressed, then commits the `Artifact` row `FetchArtifact` serves.
@@ -134,7 +139,7 @@ impl AkortDaemon {
         let chunks: Vec<Vec<u8>> = {
             let state_dir = self.state_dir().to_path_buf();
             let stored = tokio::task::spawn_blocking(move || {
-                crate::artifacts::store_artifact_blob(&state_dir, &data)
+                akort_daemon_workspace::artifacts::write_artifact_blob(&state_dir, &data)
             })
             .await
             .map_err(|_| Status::internal("artifact write worker aborted"))?

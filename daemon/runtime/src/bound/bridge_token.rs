@@ -1,10 +1,10 @@
+use akort_daemon_kernel::ipc::{
+    AdmittedBridgeMint, BRIDGE_PENDING_PREFIX, validate_mint_bridge_token, write_private_file,
+};
 use akort_proto::v1;
 
 use crate::daemon::{Actor, AkortDaemon};
 use crate::error::DaemonError;
-use crate::ipc::{
-    AdmittedBridgeMint, BRIDGE_PENDING_PREFIX, validate_mint_bridge_token, write_private_file,
-};
 
 /// `commands!` admit hook: for a fresh valid request only, mints the secret off the writer into a 0600 pending file.
 pub(crate) async fn admit_mint_bridge_token(
@@ -37,10 +37,10 @@ pub(crate) async fn admit_mint_bridge_token(
         .map_err(|error| DaemonError::Invalid(format!("os csprng failed: {error}")))?;
     let bearer = zeroize::Zeroizing::new(format!(
         "{}{token_id}:{}",
-        crate::authz::BRIDGE_TOKEN_PREFIX,
+        akort_daemon_authz::authz::BRIDGE_TOKEN_PREFIX,
         hex::encode(*secret)
     ));
-    let digest_hex = crate::authz::token_digest_hex(&bearer);
+    let digest_hex = akort_daemon_authz::authz::token_digest_hex(&bearer);
     write_private_file(
         daemon.state_dir(),
         &format!("{BRIDGE_PENDING_PREFIX}{token_id}"),

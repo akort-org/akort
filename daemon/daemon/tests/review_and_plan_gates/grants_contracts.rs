@@ -1,12 +1,13 @@
 #![allow(unused_imports)]
 
-use akort_daemon::fixture::ids;
-use akort_daemon::mcp::catalog::{McpTool, compute_next_step};
-use akort_daemon::plan_engine::node_launchable;
-use akort_daemon::state::NodeMeta;
-use akort_daemon::v1;
-use akort_daemon::v1::IssueCode;
-use akort_daemon::{Actor, AkortDaemon};
+use akort_daemon_authz::mcp::catalog::McpTool;
+use akort_daemon_kernel::identity::Actor;
+use akort_daemon_kernel::state::NodeMeta;
+use akort_daemon_mcp::mcp::catalog::compute_next_step;
+use akort_daemon_plan_engine::plan_engine::node_launchable;
+use akort_daemon_runtime::daemon::AkortDaemon;
+use akort_daemon_runtime::fixture::ids;
+use akort_proto::v1::{self, IssueCode};
 
 use crate::common::*;
 
@@ -66,7 +67,7 @@ async fn stage(
                 batch_id: rid(),
                 purpose: Some(purpose as i32),
                 ordinal: 0,
-                digest: akort_daemon::staging::digest(&body),
+                digest: akort_daemon_kernel::staging::digest(&body),
                 chunk: body,
                 final_chunk: true,
             },
@@ -526,9 +527,11 @@ async fn stage_chunked(
     purpose: v1::StagePurpose,
     body: &[u8],
 ) -> v1::Ref {
-    let digest = akort_daemon::staging::digest(body);
+    let digest = akort_daemon_kernel::staging::digest(body);
     let batch = rid();
-    let chunks: Vec<&[u8]> = body.chunks(akort_daemon::staging::MAX_CHUNK).collect();
+    let chunks: Vec<&[u8]> = body
+        .chunks(akort_daemon_kernel::staging::MAX_CHUNK)
+        .collect();
     let mut sealed = None;
     for (ordinal, chunk) in chunks.iter().enumerate() {
         let receipt = daemon
@@ -659,7 +662,9 @@ async fn malformed_contract_requirements_block_and_gte_zero_still_needs_a_publis
         require_contract(&daemon, "prov", &lane, output).await;
         assert!(!launchable(&daemon, &lane), "{output} must block");
         let blockers = daemon.read(|s| {
-            akort_daemon::plan_engine::contracts::required_outputs_blockers(s, "env", &lane)
+            akort_daemon_plan_engine::plan_engine::contracts::required_outputs_blockers(
+                s, "env", &lane,
+            )
         });
         assert_eq!(blockers.len(), 1, "{output}");
         assert_eq!(blockers[0].reason_code, "contract_requirement_invalid");

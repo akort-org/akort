@@ -1,13 +1,14 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use akort_daemon_mission::mission;
 use akort_daemon_routing::routing::provider_port::AccountProviders;
 use tokio::sync::Notify;
 
 use super::{AkortDaemon, DaemonInstance};
 use crate::mesh::DaemonCore;
 use crate::paging::ReadCut;
-use crate::{mission, plan_engine};
+use crate::plan_engine;
 
 impl AkortDaemon {
     /// The host state this daemon shares with the mesh.
@@ -53,7 +54,9 @@ impl AkortDaemon {
         &self.desktop
     }
 
-    pub fn workspaces(&self) -> Option<&Arc<crate::harness::workspace::WorkspaceResolver>> {
+    pub fn workspaces(
+        &self,
+    ) -> Option<&Arc<akort_daemon_mission::harness::workspace::WorkspaceResolver>> {
         self.workspaces.as_ref()
     }
 

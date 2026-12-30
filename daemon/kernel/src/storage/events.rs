@@ -7,8 +7,8 @@ use rusqlite::{Connection, params};
 
 use super::codec;
 use crate::error::DaemonError;
+use crate::event_scope::EventScope;
 use crate::state::Entity;
-use crate::stream::EventScope;
 
 pub fn change_identity(change: &Change) -> (String, String) {
     use crate::state::ref_id;

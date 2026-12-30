@@ -8,22 +8,23 @@ mod common;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use akort_daemon::error::DaemonError;
-use akort_daemon::mesh::DaemonCore;
-use akort_daemon::mesh::clock::FakeBootClock;
-use akort_daemon::mesh::credentials::{
-    self, CredentialConfig, CredentialError, CredentialHost, CredentialPeers, HostKeySource,
-    LeaseStore,
-};
-use akort_daemon::mesh::failpoint::Point;
-use akort_daemon::mesh::vault::VaultGate;
-use akort_daemon::mesh::{
+use akort_daemon_kernel::Io;
+use akort_daemon_kernel::error::DaemonError;
+use akort_daemon_kernel::mesh::clock::FakeBootClock;
+use akort_daemon_kernel::mesh::credential_row::CredentialError;
+use akort_daemon_kernel::mesh::failpoint::Point;
+use akort_daemon_kernel::mesh::{
     ChannelBinding, ConnCtx, Locality, MeshPeer, PeerPin, SecretVault, TokenGrant, Transport,
-    pin_peer, refresh,
+    pin_peer,
 };
-use akort_daemon::server::AkortService;
-use akort_daemon::v1;
-use akort_daemon::{AkortDaemon, DaemonConfig, Io};
+use akort_daemon_lanes::mesh::vault::VaultGate;
+use akort_daemon_mesh::credentials::{
+    self, CredentialConfig, CredentialHost, CredentialPeers, HostKeySource, LeaseStore,
+};
+use akort_daemon_mesh::{DaemonCore, refresh};
+use akort_daemon_runtime::daemon::{AkortDaemon, DaemonConfig};
+use akort_daemon_runtime::server::AkortService;
+use akort_proto::v1;
 use akort_rpc::v1::peer_mesh_service_server::PeerMeshService;
 use common::mesh::{FakeTokenEndpoint, MemoryVault};
 use common::{TestDir, clock, owner_request};

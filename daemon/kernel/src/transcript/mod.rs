@@ -10,7 +10,7 @@ use rusqlite::types::ValueRef;
 use rusqlite::{Connection, Params, Row, params};
 
 use crate::error::{DaemonError, Rejection, issue};
-use crate::import::ImportedThreadScope;
+use crate::import_scope::ImportedThreadScope;
 use crate::state::ref_id;
 use crate::storage::codec;
 

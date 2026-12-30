@@ -9,7 +9,10 @@ fn adopt(tx: &mut Tx, at: char) -> Result<(), Rejection> {
     let evidence = AdoptEvidence {
         head_sha: sha(at),
         dirty_paths: Vec::new(),
-        workspace_id: crate::harness::workspace::agent_workspace_id(tx.state(), agent_id),
+        workspace_id: akort_daemon_mission::harness::workspace::agent_workspace_id(
+            tx.state(),
+            agent_id,
+        ),
         workspace_path: None,
         git_dir: None,
         snapshot_fingerprint: None,

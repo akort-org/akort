@@ -3,17 +3,17 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
+use akort_daemon_workspace::docs::test_support::{
+    IndexedRow, LEAF_TOKEN_CAP, doc_text, docs_for_paths_counted, is_temp_name, refresh_stale,
+    row_by_path, sha256_hex, sql_failed, validate_doc, write_index,
+};
+use akort_daemon_workspace::docs::*;
 use akort_proto::v1;
 use akort_proto::v1::IssueCode;
 use rusqlite::Connection;
 
 use crate::clock::ManualClock;
 use crate::daemon::{AkortDaemon, DaemonConfig};
-use crate::docs::test_support::{
-    IndexedRow, LEAF_TOKEN_CAP, doc_text, docs_for_paths_counted, is_temp_name, refresh_stale,
-    row_by_path, sha256_hex, sql_failed, validate_doc, write_index,
-};
-use crate::docs::*;
 use crate::docs_watch::reconcile;
 use crate::error::{Rejection, issue};
 use crate::fixture::at;

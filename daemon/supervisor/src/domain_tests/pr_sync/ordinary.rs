@@ -22,7 +22,7 @@ fn link(tx: &mut Tx, number: u64, head: &'static str) {
         repo_id: SLUG.to_owned(),
         number,
     };
-    crate::mission::link_pr(tx, &request).unwrap();
+    akort_daemon_plan_engine::pr_links::link_pr(tx, &request).unwrap();
     let id = format!("pr-{SLUG}-{number}");
     update_pr(tx, &id, |pr| {
         pr.head_sha = head.to_owned();

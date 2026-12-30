@@ -1,13 +1,11 @@
 //! Durable `session_handles` rows: fenced CAS state transitions and the admission gate.
 
+use akort_daemon_kernel::session::{SessionBinding, SessionKey, SessionLaunch, new_bind_token};
 use akort_proto::v1;
+use akort_provider_types::launch::{HandoffReplay, ReplayMessage, ReplayRole, TurnAttempt};
 use rusqlite::types::Value;
 use rusqlite::{Connection, params, params_from_iter};
 
-use super::pool::{
-    HandoffReplay, ReplayMessage, ReplayRole, SessionBinding, SessionKey, SessionLaunch,
-    TurnAttempt, new_bind_token,
-};
 use crate::handoff::{self, TRANSCRIPT_ARTIFACT_PREFIX};
 use crate::mission::{RestartEnvelopes, RestartPhase, RestartProgress};
 pub use crate::session::{
@@ -287,13 +285,8 @@ pub fn settle_interrupted_effects(
         return Ok(None);
     };
     for effect_key in &keys {
-        crate::plan_engine::settle_effect(
-            tx,
-            effect_key,
-            observation_id,
-            INTERRUPTED_EFFECT_OUTCOME,
-        )
-        .map_err(|rejection| StoreError::Effect(format!("{effect_key}: {rejection:?}")))?;
+        crate::effects::settle_effect(tx, effect_key, observation_id, INTERRUPTED_EFFECT_OUTCOME)
+            .map_err(|rejection| StoreError::Effect(format!("{effect_key}: {rejection:?}")))?;
     }
     Ok(Some(keys))
 }
@@ -866,8 +859,9 @@ pub fn record_self_process_handoff(
     self_instance: &str,
     bound_process: &str,
 ) -> Result<(), StoreError> {
-    if !crate::daemon::DaemonInstance::is_legacy_uuid(self_instance)
-        || crate::daemon::DaemonInstance::parse(bound_process).is_none()
+    if !akort_daemon_containment::daemon::instance::DaemonInstance::is_legacy_uuid(self_instance)
+        || akort_daemon_containment::daemon::instance::DaemonInstance::parse(bound_process)
+            .is_none()
     {
         return Err(StoreError::Corrupt(
             "process handoff requires a bare-UUID self_instance and parseable DaemonInstance"
@@ -1878,7 +1872,7 @@ fn clip_inline(text: &str, max_bytes: usize) -> String {
 }
 
 fn fit_text_to_budget(text: &str, max_bytes: usize, max_tokens: usize) -> String {
-    use crate::mcp::preamble::estimate_tokens;
+    use akort_daemon_kernel::tokens::estimate_tokens;
     let trimmed = text.trim();
     if trimmed.len() <= max_bytes && estimate_tokens(trimmed) <= max_tokens {
         return trimmed.to_owned();
@@ -1909,7 +1903,7 @@ fn fit_text_to_budget(text: &str, max_bytes: usize, max_tokens: usize) -> String
 }
 
 fn rendered_message_cost(ordinal: i64, role: ReplayRole, text: &str) -> (usize, usize) {
-    use crate::mcp::preamble::estimate_tokens;
+    use akort_daemon_kernel::tokens::estimate_tokens;
     let rendered = format!("<message ordinal=\"{ordinal}\" role=\"{role}\">\n{text}\n</message>\n");
     (rendered.len(), estimate_tokens(&rendered))
 }
@@ -1925,7 +1919,7 @@ fn migrated_continuation_replay(
     current_input: Option<i64>,
     newest: i64,
 ) -> Result<Option<HandoffReplay>, StoreError> {
-    use crate::mcp::preamble::estimate_tokens;
+    use akort_daemon_kernel::tokens::estimate_tokens;
     let Some(mig) = read_migrated_thread_meta(tx.sql, &handle.key.agent_id) else {
         return Ok(None);
     };
@@ -2897,7 +2891,7 @@ pub fn put_handle(tx: &Tx, handle: &SessionHandle) -> Result<(), StoreError> {
 
 /// Test and seeding helper: makes `key` the agent's live pin at the next issued generation.
 pub fn put_live_pin(tx: &mut Tx, key: &SessionKey) {
-    let generation = crate::mcp::auth::next_pin_generation(tx, &key.agent_id, 1)
+    let generation = akort_daemon_authz::agent_tokens::next_pin_generation(tx, &key.agent_id, 1)
         .expect("a seeded pin gets the next generation");
     let pin = v1::Pin {
         r#ref: Some(tx.make_ref("pins", &key.agent_id, generation)),

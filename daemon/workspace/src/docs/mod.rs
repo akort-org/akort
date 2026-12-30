@@ -1111,7 +1111,7 @@ pub fn set_project_repo(tx: &mut Tx, request: &v1::SetProjectRepoRequest) -> Dec
         return Err(invalid());
     }
     let root = std::fs::canonicalize(requested)
-        .map(|root| crate::import::strip_windows_verbatim(&root))
+        .map(|root| akort_daemon_kernel::fsutil::strip_windows_verbatim(&root))
         .map_err(|_| invalid())?;
     match disk::is_repo(&root) {
         Ok(true) => {}

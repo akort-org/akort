@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Writes the agents and transcripts of a mission, and the checks and notes of an imported tree.
 
+use akort_daemon_kernel::session::{MigratedThreadMeta, write_migrated_thread_meta};
 use akort_proto::v1;
 
 use crate::clock::ts;
 use crate::error::{Rejection, invalid, unsupported};
-use crate::harness::session_store::{MigratedThreadMeta, write_migrated_thread_meta};
 use crate::import::snapshots::{
     MAX_DETAIL_BYTES, MAX_TITLE_BYTES, MigrationThread, MigrationTurn, clip_clean,
 };

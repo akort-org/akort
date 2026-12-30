@@ -5,6 +5,9 @@ mod spawn;
 
 use std::sync::Arc;
 
+use akort_daemon_kernel::staging::STAGED_BATCH_KIND;
+use akort_daemon_mission::scheduler::*;
+use akort_daemon_routing::capacity::now_ms;
 use akort_proto::v1::{
     self, AgentState, ContextPolicy, IssueCode, RouteApplyTiming, RouteEventKind,
     RouteExecutionMode,
@@ -14,8 +17,6 @@ use crate::clock::ManualClock;
 use crate::daemon::{AkortDaemon, DaemonConfig};
 use crate::error::issue;
 use crate::fixture::{at, ids};
-use crate::scheduler::*;
-use crate::staging::STAGED_BATCH_KIND;
 use crate::state::{DaemonState, agent_state, ref_id};
 use crate::storage::Tx;
 
@@ -49,7 +50,7 @@ fn stage_task(target: v1::Target, text: &str) -> v1::StageBatchRequest {
         batch_id: format!("task-{}", uuid::Uuid::now_v7()),
         purpose: Some(v1::StagePurpose::MessageBody as i32),
         ordinal: 0,
-        digest: crate::staging::digest(text.as_bytes()),
+        digest: akort_daemon_kernel::staging::digest(text.as_bytes()),
         chunk: text.as_bytes().to_vec(),
         final_chunk: true,
     }

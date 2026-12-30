@@ -149,7 +149,7 @@ fn unlink(tx: &mut Tx, number: u64) -> Result<(), Rejection> {
     let request = v1::UnlinkPrRequest {
         meta: meta(target, pr.r#ref.as_ref().expect("ref").revision),
     };
-    crate::mission::unlink_pr(tx, &request).map(drop)
+    akort_daemon_plan_engine::pr_links::unlink_pr(tx, &request).map(drop)
 }
 
 #[tokio::test]

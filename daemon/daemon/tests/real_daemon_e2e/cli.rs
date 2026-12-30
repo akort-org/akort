@@ -6,7 +6,7 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use akort_daemon::v1;
+use akort_proto::v1;
 
 use super::api::{Api, Thread, accepted, reference};
 use super::harness::{Akortd, POLL, Sandbox, until};

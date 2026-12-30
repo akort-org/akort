@@ -109,7 +109,7 @@ pub(super) fn admit_with_turns(kind: SourceKind, source_path: &str, state_dir: &
         .as_ref()
         .map(|p| p.threads.iter().map(|t| t.source_path.clone()).collect())
         .unwrap_or_default();
-    let (scan, thread_turns) = source::scan_and_load_snapshot(
+    let (scan, thread_turns) = crate::import::snapshots::scan_and_load_snapshot(
         kind,
         &scan.path,
         state_dir,

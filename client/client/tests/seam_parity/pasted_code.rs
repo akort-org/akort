@@ -3,8 +3,9 @@
 use std::os::unix::fs::PermissionsExt;
 
 use akort_client::ShadowBackend;
-use akort_daemon::Actor;
-use akort_daemon::routing::accounts::{self, LocalLoginCommand, LocalLoginConfig};
+use akort_daemon_kernel::identity::Actor;
+use akort_daemon_kernel::login_files::LocalLoginCommand;
+use akort_daemon_routing::routing::accounts::{self, LocalLoginConfig};
 use v1::AccountLoginState as S;
 
 use super::*;

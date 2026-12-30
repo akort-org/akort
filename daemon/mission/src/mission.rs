@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use akort_daemon_kernel::session::SessionKey;
 use akort_proto::v1;
 use akort_proto::v1::{AgentState, IssueCode};
 use prost::Message;
@@ -15,7 +16,6 @@ use tokio::sync::watch;
 use crate::Io;
 use crate::clock::ts;
 use crate::error::{conflict_with, invalid, issue, not_found, revision_conflict};
-use crate::harness::pool::SessionKey;
 use crate::harness::session_store::{
     DispatchAuthorization, DispatchBlock, DispatchCheck, TurnFence, check_dispatch,
     revalidate_dispatch, turn_fence,
@@ -1462,7 +1462,7 @@ fn stop_one(tx: &mut Tx, agent_id: &str) -> Result<bool, crate::error::Rejection
     let Some(agent) = tx.get::<v1::Agent>(agent_id).cloned() else {
         return Ok(false);
     };
-    crate::mcp::auth::revoke_agent_tokens_in_tx(tx, agent_id)?;
+    akort_daemon_authz::agent_tokens::revoke_agent_tokens_in_tx(tx, agent_id)?;
     drop_owner_recovery(tx, agent_id);
     let live = !matches!(
         agent_state(&agent),
@@ -1814,7 +1814,7 @@ fn release_hold(
             truncated_bytes,
             truncated_rows,
         } => {
-            crate::harness::settle::record_usage_in_tx(tx, agent_id, &usage)?;
+            crate::turns::record_usage_in_tx(tx, agent_id, &usage)?;
             if let Some(agent) = tx.get::<v1::Agent>(agent_id).cloned() {
                 let ordinal = citations::next_ordinal(tx, &agent.thread_id)?;
                 let (item_id, marker_id) = (tx.next_id("transcript"), tx.next_id("marker"));
@@ -1835,7 +1835,7 @@ fn release_hold(
                     citations: Vec::new(),
                 });
             }
-            crate::harness::settle::clear_attempt_in_tx(tx, agent_id, |active| {
+            crate::turns::clear_attempt_in_tx(tx, agent_id, |active| {
                 active.intent_key == attempt.intent_key
             });
             if let Some(meta) = tx.internal().agents.get_mut(agent_id)
@@ -2652,7 +2652,7 @@ pub fn resolve_cancel_in_tx(
             params![cancel_intent_key(attempt_intent_key)],
         )
         .map_err(|_| issue(IssueCode::Unsupported))?;
-    crate::harness::restart::release_attempt_in_tx(tx, agent_id, attempt_intent_key);
+    crate::restart_keys::release_attempt_in_tx(tx, agent_id, attempt_intent_key);
     Ok(())
 }
 
@@ -3380,7 +3380,7 @@ pub fn restart_transient(
 ) -> Result<bool, crate::error::Rejection> {
     let row = crate::harness::session_store::restart_row(tx, intent_key)
         .map_err(|_| issue(IssueCode::Unsupported))?;
-    if row.is_some_and(|row| crate::harness::restart::seed_in_flight(&row.envelopes)) {
+    if row.is_some_and(|row| crate::restart_keys::seed_in_flight(&row.envelopes)) {
         return Ok(false);
     }
     requeue_claim(tx, intent_key, claim_generation)
@@ -3436,7 +3436,7 @@ pub fn fail_restart(
         == Some(crate::harness::session_store::ResumeFence::Stopped);
     if retryable
         && !stopped
-        && crate::harness::restart::retry_index(&envelopes) == 0
+        && crate::restart_keys::retry_index(&envelopes) == 0
         && let Some(retried) = retry_restart(tx, &s, &agent_id, &envelopes)?
     {
         return Ok(match retried {
@@ -3447,7 +3447,7 @@ pub fn fail_restart(
     if let Some(rotation) = &envelopes.rotation {
         rotation::abandon_in_tx(tx, &agent_id, rotation.rotation_gen);
     }
-    crate::harness::restart::release_attempt_in_tx(tx, &agent_id, &s.intent_key);
+    crate::restart_keys::release_attempt_in_tx(tx, &agent_id, &s.intent_key);
     if !fail_dispatched(tx, s, reason, None)? {
         return Ok(RestartEnd::Moved);
     }
@@ -3517,13 +3517,13 @@ fn retry_restart(
     if let Some(rotation) = &rotation {
         bytes = with_envelope(&bytes, ENVELOPE_ROTATION, rotation)?;
     }
-    let retry = crate::harness::restart::retry_index(envelopes) + 1;
+    let retry = crate::restart_keys::retry_index(envelopes) + 1;
     bytes = with_envelope(&bytes, ENVELOPE_RETRY, &retry)?;
     if !finish_claim(tx, &s.intent_key, s.claim_generation, "done")? {
         return Ok(Some(false));
     }
     tx.enqueue(
-        crate::harness::restart::retry_key(&s.intent_key),
+        crate::restart_keys::retry_key(&s.intent_key),
         OUTBOX_KIND_RESTART_AGENT,
         ("agents", agent_id),
         bytes,
@@ -3567,7 +3567,7 @@ pub fn settle_dispatched(
         _ => return Ok(Dispatched::Moved),
     };
     if let Some(accepted) = accepted.filter(|accepted| accepted.intent_key == s.intent_key) {
-        crate::harness::settle::accept_attempt_in_tx(tx, &s.agent_id, &accepted);
+        crate::turns::accept_attempt_in_tx(tx, &s.agent_id, &accepted);
     }
     if closed {
         return Ok(Dispatched::Closed);
@@ -4065,7 +4065,7 @@ pub fn set_watcher(tx: &mut Tx, request: &v1::SetWatcherRequest) -> Decision {
 
 fn has_unreachable_participant(tx: &Tx, mission_id: &str) -> bool {
     // A remote dispatch or reserved promotion is never proven quiesced by a timer (S8): pause stays pending.
-    if crate::mesh::interlock::ownership_settled(tx, mission_id, None).is_err() {
+    if akort_daemon_kernel::mesh::interlock::ownership_settled(tx, mission_id, None).is_err() {
         return true;
     }
     tx.internal_ref().agents.iter().any(|(id, meta)| {

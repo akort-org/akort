@@ -8,21 +8,23 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use akort_daemon::clock::ManualClock;
-use akort_daemon::daemon::{Actor, AkortDaemon, DaemonConfig};
-use akort_daemon::error::DaemonError;
-use akort_daemon::fixture::{at, ids};
-use akort_daemon::storage::{DATABASE_FILE, LATEST_SCHEMA_VERSION};
-use akort_daemon::updater::control::{
+use akort_daemon_kernel::clock::ManualClock;
+use akort_daemon_kernel::error::DaemonError;
+use akort_daemon_kernel::identity::Actor;
+use akort_daemon_kernel::storage::{DATABASE_FILE, LATEST_SCHEMA_VERSION};
+use akort_daemon_runtime::bound::update_status::{
+    dispatch_pending_activation, settle_desktop_handoff, settle_desktop_handoff_failed,
+};
+use akort_daemon_runtime::daemon::{AkortDaemon, DaemonConfig};
+use akort_daemon_runtime::fixture::{at, ids};
+use akort_daemon_updater::updater::control::{
     DESKTOP_HANDOFF_CLAIM_PREFIX, DESKTOP_HANDOFF_CONSUMED_FILE, DESKTOP_HANDOFF_FAILED_FILE,
     DESKTOP_HANDOFF_FILE, DESKTOP_HANDOFF_LOCK_FILE, DesktopHandoffRecord,
     DesktopHandoffVerifyOptions, UpdaterOverrideGuard, UpdaterRuntimeOverrides,
     claim_desktop_handoff, claim_desktop_handoff_with, complete_desktop_handoff_if_installed,
-    dispatch_pending_activation, install_runtime_overrides, read_desktop_handoff,
-    settle_desktop_handoff, settle_desktop_handoff_failed, wait_for_active_stage,
-    wait_for_post_commit,
+    install_runtime_overrides, read_desktop_handoff, wait_for_active_stage, wait_for_post_commit,
 };
-use akort_daemon::updater::manifest::{
+use akort_daemon_updater::updater::manifest::{
     KNOWN_TARGETS, MAX_ARTIFACT_SIZE_BYTES, ManifestVerifyOptions, ReleaseManifest, TargetArtifact,
     canonical_unsigned_bytes, current_target, verify_manifest_with,
 };
@@ -2070,10 +2072,12 @@ async fn desktop_only_apply_signed_anchor_exclusive_claim_and_settle() {
         target: current_target().expect("host target"),
         allow_http_loopback: true,
     };
-    let floor_err =
-        akort_daemon::updater::control::read_desktop_handoff_with(daemon.state_dir(), &floor_opts)
-            .await
-            .expect_err("desktop version floor must reject non-upgrade");
+    let floor_err = akort_daemon_updater::updater::control::read_desktop_handoff_with(
+        daemon.state_dir(),
+        &floor_opts,
+    )
+    .await
+    .expect_err("desktop version floor must reject non-upgrade");
     assert!(matches!(floor_err, DaemonError::QuarantineRejected(_)));
 
     // Two concurrent consumers race to claim the handoff: strictly ONE wins, the other gets None.

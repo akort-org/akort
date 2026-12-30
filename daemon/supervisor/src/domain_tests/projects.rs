@@ -1,9 +1,9 @@
+use akort_daemon_mission::harness::workspace::DIR_BINDING_KIND;
+use akort_daemon_workspace::docs::REPO_BINDING_KIND;
 use akort_proto::v1;
 
 use crate::daemon::DaemonConfig;
-use crate::docs::REPO_BINDING_KIND;
 use crate::fsutil::strip_windows_verbatim;
-use crate::harness::workspace::DIR_BINDING_KIND;
 use crate::projects::{
     WORKSPACE_REF_KIND, resolve_project_root_with_workspaces, update_project, upsert_project,
 };

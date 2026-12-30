@@ -10,6 +10,7 @@ pub(super) mod tree;
 
 use std::collections::{BTreeMap, HashMap};
 
+use akort_daemon_workspace::harness::workspace::{DIR_BINDING_KIND, IMPORTED_WORKSPACE_KIND};
 use akort_proto::v1;
 
 use super::consistency::{check_preview, has_drifted, is_reloaded_otherwise};
@@ -18,14 +19,14 @@ use super::preview::{
     project_lookup_workspace_id, rooted_plan_project_root, rootless_workspace_id,
     verify_snapshot_existing_copy,
 };
-use super::source::{self, MigrationPlan, MigrationThread, Scan, ScannedItem, SourceKind};
+use super::source::{Scan, ScannedItem, SourceKind};
 use super::store::{self, ImportRow, State};
 use super::worktree_collapse::{is_classified_elsewhere, leads_elsewhere};
 use super::{PROJECTS, WorkspaceClassification, drifted, manifest_ref, save};
 use crate::clock::ts;
 use crate::docs::{REPO_BINDING_KIND, bind_repo};
 use crate::error::{Rejection, invalid};
-use crate::harness::workspace::{DIR_BINDING_KIND, IMPORTED_WORKSPACE_KIND};
+use crate::import::snapshots::{LoadedThreadTurns, MigrationPlan, MigrationThread};
 use crate::storage::{Accepted, Decision, Tx};
 
 /// The plan and per-item verdicts every commit step reads.
@@ -108,7 +109,7 @@ pub(super) fn commit_snapshot(
     mut row: ImportRow,
     from: State,
     scan: &Scan,
-    admitted_turns: &BTreeMap<String, source::LoadedThreadTurns>,
+    admitted_turns: &BTreeMap<String, LoadedThreadTurns>,
     workspace_kinds: &BTreeMap<String, WorkspaceClassification>,
     keep_both: bool,
 ) -> Decision {

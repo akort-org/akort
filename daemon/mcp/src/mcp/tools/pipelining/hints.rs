@@ -1,7 +1,8 @@
 //! What a speculative lane needs next, in the words the reconciler recorded.
 
+use akort_daemon_plan_engine::plan_engine::pipelining::MAX_DETAIL_BYTES;
+
 use super::*;
-use crate::plan_engine::pipelining::MAX_DETAIL_BYTES;
 
 /// The rail cuts hints at this size, so they are built to fit.
 pub(super) const MAX_HINT_BYTES: usize = 280;

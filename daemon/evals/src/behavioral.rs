@@ -5,8 +5,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use akort_daemon::authz::CanonicalRole;
-use akort_daemon::{AkortDaemon, DaemonConfig, v1};
+use akort_daemon_authz::authz::CanonicalRole;
+use akort_daemon_runtime::daemon::{AkortDaemon, DaemonConfig};
+use akort_proto::v1;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -328,8 +329,8 @@ pub fn golden_run(case: &Case, model: &str) -> BehavioralRun {
         executed_model: model.to_owned(),
         provider_model_id: model.to_owned(),
         latency_ms: 1,
-        input_tokens: akort_daemon::mcp::estimate_tokens(&says).max(1) as u64,
-        output_tokens: akort_daemon::mcp::estimate_tokens(&trace).max(1) as u64,
+        input_tokens: akort_daemon_kernel::tokens::estimate_tokens(&says).max(1) as u64,
+        output_tokens: akort_daemon_kernel::tokens::estimate_tokens(&trace).max(1) as u64,
         transcript_digest: trace_digest(case, &transcript, &[], plan_validation.as_ref()),
     };
     BehavioralRun {
@@ -342,7 +343,7 @@ pub fn golden_run(case: &Case, model: &str) -> BehavioralRun {
 
 /// The system prompt a behavioral run gives the model: the role's preamble, exactly as the driver sends it.
 pub fn system_prompt(role: CanonicalRole) -> String {
-    akort_daemon::mcp::build_role_instructions(role).render()
+    akort_daemon_mcp::mcp::build_role_instructions(role).render()
 }
 
 /// Digest of the system prompt `role` runs under; a preamble edit makes every recorded trace for that role stale.

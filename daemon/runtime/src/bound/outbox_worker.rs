@@ -6,11 +6,9 @@ use std::time::Duration;
 use tokio::sync::watch;
 use tonic::Status;
 
-use crate::daemon::AkortDaemon;
-use crate::error::issue_status;
-use crate::harness::hibernation::{DispatchGate, DispatchPoll, OpenGate};
-use crate::harness::session_store::DispatchBlock;
-use crate::mission::{
+use akort_daemon_mission::dispatch_gate::{DispatchGate, DispatchPoll, OpenGate};
+use akort_daemon_mission::harness::session_store::DispatchBlock;
+use akort_daemon_mission::mission::{
     AgentOutboxReport, AgentRunner, ClaimSettlement, ClaimedAgentIntent, DispatchError, Dispatched,
     HeldRecovery, IntentClaim, OutboxRetry, OutboxWorkerGuard, ReconcileOutcome, RestartEnd,
     claim_intent, fail_dispatched, fail_restart, fence_uncertain, load_claimed_agent_outbox,
@@ -18,6 +16,9 @@ use crate::mission::{
     revalidate_for_dispatch, safe_restart_owner, settle_dispatched, wait_worker_stop,
     worker_stopped,
 };
+
+use crate::daemon::AkortDaemon;
+use crate::error::issue_status;
 use crate::state::ActiveAttempt;
 use crate::storage::Tx;
 
@@ -370,7 +371,7 @@ impl AkortDaemon {
     pub fn spawn_stoppable_outbox_worker_with_forge(
         self: &Arc<Self>,
         runner: Arc<dyn AgentRunner>,
-        forge_client: Arc<dyn crate::pr_sync::ForgeClient>,
+        forge_client: Arc<dyn akort_daemon_plan_engine::pr_sync::ForgeClient>,
         vault: Arc<dyn crate::mesh::SecretVault>,
         retry: OutboxRetry,
     ) -> Option<(watch::Sender<bool>, tokio::task::JoinHandle<()>)> {
@@ -434,7 +435,7 @@ impl AkortDaemon {
         retry: OutboxRetry,
         mut local_stop: Option<watch::Receiver<bool>>,
         forge: Option<(
-            Arc<dyn crate::pr_sync::ForgeClient>,
+            Arc<dyn akort_daemon_plan_engine::pr_sync::ForgeClient>,
             Arc<dyn crate::mesh::SecretVault>,
         )>,
     ) -> tokio::task::JoinHandle<()> {
@@ -482,14 +483,14 @@ impl AkortDaemon {
                     result = async {
                         match &forge {
                             Some((client, vault)) => {
-                                crate::pr_sync::drain_forge_outbox(&daemon, client.as_ref(), vault.as_ref()).await
+                                crate::bound::forge_outbox::drain_forge_outbox(&daemon, client.as_ref(), vault.as_ref()).await
                             }
                             None => {
-                                crate::pr_sync::wake_forge_outbox();
-                                if crate::pr_sync::has_active_poller(&daemon) {
+                                akort_daemon_plan_engine::pr_sync::wake_forge_outbox();
+                                if crate::bound::forge_outbox::has_active_poller(&daemon) {
                                     Ok(Default::default())
                                 } else {
-                                    crate::pr_sync::drain_default_github_outbox(&daemon).await
+                                    crate::bound::forge_outbox::drain_default_github_outbox(&daemon).await
                                 }
                             }
                         }

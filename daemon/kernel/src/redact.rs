@@ -23,8 +23,8 @@ pub fn is_bearer_char(c: char) -> bool {
 /// Byte ranges of every agent or bridge bearer in `text`, prefix included, in order and non-overlapping.
 pub fn bearer_spans(text: &str) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
     let prefixes = [
-        crate::authz::AGENT_TOKEN_PREFIX,
-        crate::authz::BRIDGE_TOKEN_PREFIX,
+        crate::identity::AGENT_TOKEN_PREFIX,
+        crate::identity::BRIDGE_TOKEN_PREFIX,
     ];
     let mut from = 0;
     // Next match per prefix; `None` once a prefix is exhausted, so each prefix is scanned once overall.

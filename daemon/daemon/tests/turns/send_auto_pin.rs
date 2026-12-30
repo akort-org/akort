@@ -2,13 +2,13 @@
 
 use std::sync::Arc;
 
-use akort_daemon::AkortDaemon;
-use akort_daemon::error::{ACCOUNT_HOME_REASON, NO_ROUTE_REASON};
-use akort_daemon::fixture::ids;
-use akort_daemon::harness::session_store as store;
-use akort_daemon::routing::{accounts, governance};
-use akort_daemon::storage::Tx;
-use akort_daemon::v1::{self, SendDeliveryMode as Mode};
+use akort_daemon_kernel::error::{ACCOUNT_HOME_REASON, NO_ROUTE_REASON};
+use akort_daemon_kernel::storage::Tx;
+use akort_daemon_mission::harness::session_store as store;
+use akort_daemon_routing::routing::{accounts, governance};
+use akort_daemon_runtime::daemon::AkortDaemon;
+use akort_daemon_runtime::fixture::ids;
+use akort_proto::v1::{self, SendDeliveryMode as Mode};
 
 use super::chat_ux_trio_r2_recheck::{Rig, mk_mission, stage, tgt};
 use crate::common::{
@@ -62,7 +62,7 @@ pub(crate) async fn list_models(
                 harness_key: harness.into(),
                 model_key: (*model_key).into(),
                 host_environment_id: String::new(),
-                discovered_at: Some(akort_daemon::clock::ts(tx.now)),
+                discovered_at: Some(akort_daemon_kernel::clock::ts(tx.now)),
                 ..Default::default()
             });
         }
@@ -429,7 +429,7 @@ async fn strand_send(d: &Arc<AkortDaemon>, keep_origin: bool) -> Thread {
     host(d, move |tx| {
         tx.remove::<v1::Pin>(&agent);
         if !keep_origin {
-            let unpinned = akort_daemon::harness::session_store::turn_fence(tx, &agent);
+            let unpinned = akort_daemon_mission::harness::session_store::turn_fence(tx, &agent);
             let changed = tx.sql().execute(
                 "UPDATE outbox SET payload = CAST(json_set(CAST(payload AS TEXT), '$.origin', json(?2)) AS BLOB)
                  WHERE kind = 'send_agent' AND target_id = ?1",

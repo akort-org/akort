@@ -4,15 +4,19 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use akort_daemon::clock::ManualClock;
-use akort_daemon::mcp::dispatch_builtin_tool;
-use akort_daemon::plan_engine::pipelining::{
-    self, NeedsReconcile, Proof, ReconcileState, SpeculativeDep, StopAt, Upstream,
+use akort_daemon_kernel::clock::ManualClock;
+use akort_daemon_kernel::pipelining::{
+    NeedsReconcile, Proof, ReconcileState, SpeculativeDep, Upstream,
 };
-use akort_daemon::plan_engine::verify::{self, AttemptOutcome, VerifyConfig};
-use akort_daemon::state::{Attestation, MissionMeta};
-use akort_daemon::storage::Tx;
-use akort_daemon::{AkortDaemon, v1};
+use akort_daemon_kernel::state::{Attestation, MissionMeta};
+use akort_daemon_kernel::storage::Tx;
+use akort_daemon_mcp::mcp::dispatch_builtin_tool;
+use akort_daemon_plan_engine::plan_engine::verify::VerifyConfig;
+use akort_daemon_runtime::daemon::AkortDaemon;
+use akort_daemon_supervisor::plan_engine::pipelining::worker::{self, StopAt};
+use akort_daemon_supervisor::plan_engine::verify;
+use akort_daemon_supervisor::plan_engine::verify::worker::AttemptOutcome;
+use akort_proto::v1;
 use serde_json::{Value, json};
 
 use crate::common::{
@@ -21,7 +25,7 @@ use crate::common::{
 
 pub use super::repo::*;
 
-pub const ENV: &str = akort_daemon::fixture::ids::ENV_LOCAL;
+pub const ENV: &str = akort_daemon_runtime::fixture::ids::ENV_LOCAL;
 pub const MISSION: &str = "mission-pipelining";
 pub const PROJECT: &str = "project-pipelining";
 pub const REPO: &str = "acme/app";
@@ -355,7 +359,7 @@ impl World {
         let asked = self.try_verify(id, head, baseline).await;
         assert_eq!(phase(&asked), "accepted", "{asked}");
         let config = VerifyConfig::default();
-        let run = verify::run_one(&self.daemon, &config, verify::StopAt::Settled);
+        let run = verify::worker::run_one(&self.daemon, &config, verify::worker::StopAt::Settled);
         let ran = within(run).await.expect("verify").expect("claimed");
         assert_eq!(asked["result"]["id"], ran.attempt_id.as_str());
         ran
@@ -409,7 +413,7 @@ impl World {
     }
 
     pub async fn run(&self, stop: StopAt) -> Option<String> {
-        let ran = within(pipelining::run_one(&self.daemon, stop)).await;
+        let ran = within(worker::run_one(&self.daemon, stop)).await;
         ran.expect("reconcile run")
     }
 

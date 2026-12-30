@@ -1,15 +1,15 @@
+use akort_daemon_mission::mission::rotation::apply_rotation_in_tx;
 use akort_proto::v1;
 use tonic::Status;
 
 use crate::daemon::AkortDaemon;
 use crate::error::issue_status;
-use crate::mission::rotation::apply_rotation_in_tx;
 
 pub(crate) async fn admit_create_mission(
     daemon: &crate::daemon::AkortDaemon,
     _actor: &crate::daemon::Actor,
     _request: &v1::CreateMissionRequest,
-) -> Option<std::sync::Arc<crate::harness::workspace::WorkspaceResolver>> {
+) -> Option<std::sync::Arc<akort_daemon_mission::harness::workspace::WorkspaceResolver>> {
     daemon.workspaces().cloned()
 }
 

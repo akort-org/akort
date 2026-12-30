@@ -1,11 +1,10 @@
 #![allow(unused_imports)]
 
 use crate::common::*;
-use akort_daemon::AkortDaemon;
-use akort_daemon::fixture::ids;
-use akort_daemon::plan_engine::review_gates;
-use akort_daemon::v1;
-use akort_daemon::v1::IssueCode;
+use akort_daemon_plan_engine::plan_engine::review_gates;
+use akort_daemon_runtime::daemon::AkortDaemon;
+use akort_daemon_runtime::fixture::ids;
+use akort_proto::v1::{self, IssueCode};
 
 fn route(harness: &str, model: &str, pool: &str) -> v1::RouteTarget {
     v1::RouteTarget {
@@ -32,7 +31,7 @@ fn codex() -> v1::RouteTarget {
 
 async fn host<R: Send + 'static>(
     daemon: &AkortDaemon,
-    f: impl FnOnce(&mut akort_daemon::storage::Tx) -> R + Send + 'static,
+    f: impl FnOnce(&mut akort_daemon_kernel::storage::Tx) -> R + Send + 'static,
 ) -> R {
     daemon
         .host(move |tx| Ok(f(tx)))
@@ -264,7 +263,9 @@ async fn quota_rollover_never_falls_back_onto_the_authors_family() {
             generation,
             v1::ProviderError {
                 class: Some(v1::ErrorClass::MacroQuotaExhausted as i32),
-                resets_at: Some(akort_daemon::clock::ts(akort_daemon::fixture::at(13, 0))),
+                resets_at: Some(akort_daemon_kernel::clock::ts(
+                    akort_daemon_runtime::fixture::at(13, 0),
+                )),
                 reason_code: "weekly_cap".into(),
                 ..Default::default()
             },
@@ -272,8 +273,10 @@ async fn quota_rollover_never_falls_back_onto_the_authors_family() {
         .await
         .expect("quota report");
     match outcome {
-        akort_daemon::scheduler::ErrorOutcome::Applied { pin, .. } => assert!(pin.is_none()),
-        akort_daemon::scheduler::ErrorOutcome::Stale => panic!("report applies"),
+        akort_daemon_mission::scheduler::ErrorOutcome::Applied { pin, .. } => {
+            assert!(pin.is_none())
+        }
+        akort_daemon_mission::scheduler::ErrorOutcome::Stale => panic!("report applies"),
     }
     assert_eq!(
         pinned_harness(&daemon, &reviewer).as_deref(),
@@ -382,7 +385,9 @@ async fn cross_family_cooldown_rejects_a_fresh_spawn_instead_of_queueing_it() {
             .collect();
         for mut account in claude_accounts {
             account.status = Some(v1::AccountLifecycleStatus::AccountStatusCooldown as i32);
-            account.resets_at = Some(akort_daemon::clock::ts(akort_daemon::fixture::at(13, 0)));
+            account.resets_at = Some(akort_daemon_kernel::clock::ts(
+                akort_daemon_runtime::fixture::at(13, 0),
+            ));
             tx.put(account);
         }
     })
@@ -419,7 +424,9 @@ async fn tier1_rollover_skips_a_same_family_account_and_leaves_a_readable_wait()
             generation,
             v1::ProviderError {
                 class: Some(v1::ErrorClass::MacroQuotaExhausted as i32),
-                resets_at: Some(akort_daemon::clock::ts(akort_daemon::fixture::at(13, 0))),
+                resets_at: Some(akort_daemon_kernel::clock::ts(
+                    akort_daemon_runtime::fixture::at(13, 0),
+                )),
                 reason_code: "weekly_cap".into(),
                 ..Default::default()
             },
@@ -427,8 +434,10 @@ async fn tier1_rollover_skips_a_same_family_account_and_leaves_a_readable_wait()
         .await
         .expect("quota report");
     match outcome {
-        akort_daemon::scheduler::ErrorOutcome::Applied { pin, .. } => assert!(pin.is_none()),
-        akort_daemon::scheduler::ErrorOutcome::Stale => panic!("report applies"),
+        akort_daemon_mission::scheduler::ErrorOutcome::Applied { pin, .. } => {
+            assert!(pin.is_none())
+        }
+        akort_daemon_mission::scheduler::ErrorOutcome::Stale => panic!("report applies"),
     }
     let (pin, agent) = daemon.read(|s| {
         (
@@ -463,7 +472,9 @@ async fn a_green_report_keeps_the_cross_family_wait_until_a_route_recovers() {
             generation,
             v1::ProviderError {
                 class: Some(v1::ErrorClass::MacroQuotaExhausted as i32),
-                resets_at: Some(akort_daemon::clock::ts(akort_daemon::fixture::at(13, 0))),
+                resets_at: Some(akort_daemon_kernel::clock::ts(
+                    akort_daemon_runtime::fixture::at(13, 0),
+                )),
                 reason_code: "weekly_cap".into(),
                 ..Default::default()
             },
@@ -870,7 +881,10 @@ fn review_delta_request(daemon: &AkortDaemon, id: &str, device: String) -> v1::R
 }
 
 /// An authenticated actor for an existing fixture or spawned agent, with a ledger token like a real session.
-pub(super) fn agent_actor(daemon: &AkortDaemon, agent: &str) -> akort_daemon::Actor {
+pub(super) fn agent_actor(
+    daemon: &AkortDaemon,
+    agent: &str,
+) -> akort_daemon_kernel::identity::Actor {
     let (role, epoch, pin) = daemon.read(|s| {
         (
             s.get::<v1::Agent>(agent).expect("agent").role_key.clone(),
@@ -886,7 +900,7 @@ pub(super) fn agent_actor(daemon: &AkortDaemon, agent: &str) -> akort_daemon::Ac
             rusqlite::params![token, agent, role, ids::MISSION_LIVE, epoch as i64, pin as i64],
         )
         .expect("seed agent token");
-    akort_daemon::Actor::agent(token, agent, role, ids::MISSION_LIVE, epoch, pin)
+    akort_daemon_kernel::identity::Actor::agent(token, agent, role, ids::MISSION_LIVE, epoch, pin)
 }
 
 /// Requests a code (`spec == false`) or spec review of `lane` from the coordinator and returns the bound reviewer.
@@ -982,7 +996,7 @@ async fn a_paired_device_may_not_review_delta() {
     let daemon = open_seeded(&dir, clock());
     add(&daemon, "dev").await;
     approve(&daemon, "dev").await;
-    let device = akort_daemon::Actor::device("principal-owner", ids::DEVICE_PHONE);
+    let device = akort_daemon_kernel::identity::Actor::device("principal-owner", ids::DEVICE_PHONE);
     let request = review_delta_request(&daemon, "dev", device.device.clone());
     let denied = daemon.submit(&device, request).await.expect_err("denied");
     assert_eq!(denied.code(), tonic::Code::PermissionDenied, "{denied}");
@@ -993,7 +1007,7 @@ async fn a_paired_device_may_not_review_submit() {
     let dir = TestDir::new("submit-device");
     let daemon = open_seeded(&dir, clock());
     add(&daemon, "dev-submit").await;
-    let device = akort_daemon::Actor::device("principal-owner", ids::DEVICE_PHONE);
+    let device = akort_daemon_kernel::identity::Actor::device("principal-owner", ids::DEVICE_PHONE);
     let current = plan_node(&daemon, "dev-submit");
     let denied = daemon
         .submit(

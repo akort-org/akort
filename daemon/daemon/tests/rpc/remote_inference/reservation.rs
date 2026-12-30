@@ -1,8 +1,10 @@
 //! A slot is reserved only from the intent committed with the agent's current pin, on the host that pin infers on.
 
-use akort_daemon::remote::{PeerError, RemotePeer, SlotLease, SlotReservation, TransferReceipt};
-use akort_daemon::state::InferenceReservation;
-use akort_daemon::storage::Tx;
+use akort_daemon_kernel::state::InferenceReservation;
+use akort_daemon_kernel::storage::Tx;
+use akort_daemon_mission::remote::{
+    PeerError, RemotePeer, SlotLease, SlotReservation, TransferReceipt,
+};
 
 use super::admission::Rig;
 use super::*;

@@ -1,5 +1,6 @@
-use akort_daemon::fixture::ids;
-use akort_daemon::{Actor, v1};
+use akort_daemon_kernel::identity::Actor;
+use akort_daemon_runtime::fixture::ids;
+use akort_proto::v1;
 use tonic::Code;
 
 use super::support::*;

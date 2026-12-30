@@ -1,5 +1,6 @@
+use akort_daemon_authz::authz::ActorKind;
+
 use super::Actor;
-use crate::authz::ActorKind;
 
 /// Commands that launch new agent work, refused from every actor while the daemon drains for an update.
 pub(super) const DRAIN_REFUSED_LAUNCHES: &[&str] = &[

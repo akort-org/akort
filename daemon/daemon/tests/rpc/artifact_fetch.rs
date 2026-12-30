@@ -3,13 +3,14 @@
 
 use std::sync::Arc;
 
-use akort_daemon::fixture::ids;
-use akort_daemon::mcp::{McpTokenAuthority, MintTokenSpec};
+use akort_daemon_kernel::identity::Actor;
+use akort_daemon_kernel::storage::Tx;
+use akort_daemon_mcp::mcp::{McpTokenAuthority, MintTokenSpec};
 #[cfg(any(unix, windows))]
-use akort_daemon::plan_engine::verify::MANIFEST_MEDIA_TYPE;
-use akort_daemon::storage::Tx;
-use akort_daemon::{Actor, AkortDaemon, v1};
-use akort_proto::MAX_ARTIFACT_CHUNK_BYTES;
+use akort_daemon_plan_engine::plan_engine::verify::MANIFEST_MEDIA_TYPE;
+use akort_daemon_runtime::daemon::AkortDaemon;
+use akort_daemon_runtime::fixture::ids;
+use akort_proto::{MAX_ARTIFACT_CHUNK_BYTES, v1};
 use sha2::{Digest, Sha256};
 use tokio_stream::StreamExt;
 use tonic::Code;
@@ -486,7 +487,7 @@ async fn fetch_enforces_agent_and_mission_authorization() {
     // Stale pin generation is denied.
     let stale_agent = Actor::agent(
         match &live_agent.kind {
-            akort_daemon::authz::ActorKind::Agent { token_id, .. } => token_id.clone(),
+            akort_daemon_kernel::identity::ActorKind::Agent { token_id, .. } => token_id.clone(),
             _ => unreachable!(),
         },
         ids::AGENT_EVENTS,
@@ -829,11 +830,11 @@ async fn fetch_resolves_verify_manifest_from_configured_manifest_root_with_conta
     })
     .await;
 
-    let verify_cfg = akort_daemon::plan_engine::verify::VerifyConfig {
+    let verify_cfg = akort_daemon_plan_engine::plan_engine::verify::VerifyConfig {
         manifest_root: Some(custom_root.path().to_path_buf()),
         ..Default::default()
     };
-    let mut stream = akort_daemon::artifacts::fetch_artifact_with_verify_config(
+    let mut stream = akort_daemon_runtime::bound::artifacts::fetch_artifact_with_verify_config(
         &daemon,
         &owner(),
         &fetch_req("att-custom"),
@@ -853,11 +854,11 @@ async fn fetch_resolves_verify_manifest_from_configured_manifest_root_with_conta
     let link_parent = TestDir::new("art-fetch-verify-link");
     let sym_root = link_parent.path().join("manifest-link");
     link_dir(custom_root.path(), &sym_root);
-    let sym_cfg = akort_daemon::plan_engine::verify::VerifyConfig {
+    let sym_cfg = akort_daemon_plan_engine::plan_engine::verify::VerifyConfig {
         manifest_root: Some(sym_root),
         ..Default::default()
     };
-    let sym_err = match akort_daemon::artifacts::fetch_artifact_with_verify_config(
+    let sym_err = match akort_daemon_runtime::bound::artifacts::fetch_artifact_with_verify_config(
         &daemon,
         &owner(),
         &fetch_req("att-custom"),
@@ -881,11 +882,11 @@ async fn fetch_resolves_verify_manifest_from_configured_manifest_root_with_conta
     .expect("write nested manifest");
     let anc_link = link_parent.path().join("anc-symlink");
     link_dir(nested_target.path(), &anc_link);
-    let anc_cfg = akort_daemon::plan_engine::verify::VerifyConfig {
+    let anc_cfg = akort_daemon_plan_engine::plan_engine::verify::VerifyConfig {
         manifest_root: Some(anc_link.join("manifests")),
         ..Default::default()
     };
-    let anc_err = match akort_daemon::artifacts::fetch_artifact_with_verify_config(
+    let anc_err = match akort_daemon_runtime::bound::artifacts::fetch_artifact_with_verify_config(
         &daemon,
         &owner(),
         &fetch_req("att-custom"),
@@ -918,13 +919,13 @@ fn write_design(repo: &std::path::Path) -> Vec<u8> {
 fn open_with_workspace(dir: &TestDir, repo: &std::path::Path) -> Arc<AkortDaemon> {
     let state_dir = dir.path().join("state");
     std::fs::create_dir_all(&state_dir).expect("state dir");
-    let resolver = akort_daemon::harness::workspace::WorkspaceResolver::new([(
+    let resolver = akort_daemon_workspace::harness::workspace::WorkspaceResolver::new([(
         "atlas-app+atlas-api".to_owned(),
         repo.to_path_buf(),
     )])
     .expect("resolver");
     AkortDaemon::open(
-        akort_daemon::DaemonConfig::new(&state_dir)
+        akort_daemon_runtime::daemon::DaemonConfig::new(&state_dir)
             .with_clock(clock())
             .with_atlas_seed()
             .with_workspaces(Arc::new(resolver)),
@@ -964,7 +965,8 @@ async fn attach_and_read_gate(
         .expect("attach");
     assert_accepted(&attached);
     let gate_target =
-        akort_daemon::design::gate::canonical_design_gate_target(&node(node_id)).expect("target");
+        akort_daemon_workspace::design::gate::canonical_design_gate_target(&node(node_id))
+            .expect("target");
     daemon
         .read_design_gate(&owner(), gate_target)
         .await
@@ -1103,7 +1105,8 @@ async fn external_design_ref_never_resolves_to_fetchable_bytes() {
 
 async fn read_gate_artifact(daemon: &AkortDaemon, node_id: &str) -> v1::DesignArtifact {
     let gate_target =
-        akort_daemon::design::gate::canonical_design_gate_target(&node(node_id)).expect("target");
+        akort_daemon_workspace::design::gate::canonical_design_gate_target(&node(node_id))
+            .expect("target");
     daemon
         .read_design_gate(&owner(), gate_target)
         .await
@@ -1250,7 +1253,7 @@ mod blob_store {
     use std::io::ErrorKind;
     use std::path::Path;
 
-    use akort_daemon::artifacts::{
+    use akort_daemon_workspace::artifacts::{
         MAX_FETCH_ARTIFACT_BYTES, read_artifact_blob, write_artifact_blob,
     };
 

@@ -4,16 +4,17 @@ use std::sync::{Arc, Mutex};
 
 use rusqlite::params;
 
+use akort_daemon_plan_engine::pr_sync::{
+    ForgeCheck, ForgeClient, ForgeError, ForgePr, ForgePrState, ForgeToken, GITHUB, token_key,
+};
+use akort_daemon_runtime::mesh::SecretVault;
+use akort_daemon_runtime::mesh::vault::MemoryVault;
+
 use super::super::umcode_support::{Agent, within};
 use super::*;
-use crate::mesh::SecretVault;
-use crate::mesh::vault::MemoryVault;
 use crate::plan_engine::commit_dag::CommitDagOutcome;
 use crate::plan_engine::verify::{StopAt, VerifyConfig, run_one};
-use crate::pr_sync::{
-    ForgeCheck, ForgeClient, ForgeError, ForgePr, ForgePrState, ForgeToken, GITHUB, PrSync,
-    token_key,
-};
+use crate::pr_poller::PrSync;
 
 /// Answers every poll with one open, green PR and records each call.
 struct Forge {
@@ -47,10 +48,11 @@ impl ForgeClient for Forge {
         repo: &'a str,
         number: u64,
         _: &'a str,
-    ) -> crate::Io<'a, Result<crate::pr_sync::ForgeMergeOutcome, ForgeError>> {
+    ) -> crate::Io<'a, Result<akort_daemon_plan_engine::pr_sync::ForgeMergeOutcome, ForgeError>>
+    {
         let mut calls = self.calls.lock().expect("calls");
         calls.push(format!("merge {repo}#{number}"));
-        Box::pin(async { Ok(crate::pr_sync::ForgeMergeOutcome::Merged) })
+        Box::pin(async { Ok(akort_daemon_plan_engine::pr_sync::ForgeMergeOutcome::Merged) })
     }
 }
 
@@ -58,7 +60,10 @@ impl ForgeClient for Forge {
 async fn forge_calls(rig: &Rig, head: &str) -> Vec<String> {
     let vault = Arc::new(MemoryVault::new());
     let key = token_key(GITHUB);
-    let record = crate::pr_sync::vault_record("env:GH_TOKEN", "ghp_UNITprovisioned0123456789");
+    let record = akort_daemon_plan_engine::pr_sync::vault_record(
+        "env:GH_TOKEN",
+        "ghp_UNITprovisioned0123456789",
+    );
     let stored = vault.put(&key, record.as_bytes());
     within("token", stored).await.expect("token");
     let forge = Arc::new(Forge {

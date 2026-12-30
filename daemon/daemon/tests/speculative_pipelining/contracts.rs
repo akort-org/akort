@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use akort_daemon::plan_engine::pipelining::{ContractBump, ReconcileReason, ReconcileState};
+use akort_daemon_kernel::pipelining::{ContractBump, ReconcileReason, ReconcileState};
 
 use super::support::*;
 

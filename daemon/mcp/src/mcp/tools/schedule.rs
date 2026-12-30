@@ -1,8 +1,8 @@
+use akort_daemon_authz::authz::{self, ActorKind, ReadScope};
 use akort_proto::v1;
 use serde_json::{Map, Value, json};
 
 use super::{build_meta, default_target, opt_bool, opt_str, reject_unknown_keys, req_str, req_u64};
-use crate::authz::{self, ActorKind, ReadScope};
 use crate::daemon::{Actor, AkortDaemon};
 use crate::mcp::McpError;
 

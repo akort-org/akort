@@ -10,7 +10,7 @@ use super::CanonicalRole;
 /// class; a role without one keeps the least-privilege `Researcher` default (D-10). A base that is invalid,
 /// `root` or `sub_coordinator` denies.
 pub fn base_class(sql: &Connection, role_key: &str) -> Option<CanonicalRole> {
-    let config_key = format!("{}{role_key}", crate::harness::ROLE_CONFIG_META_PREFIX);
+    let config_key = format!("{}{role_key}", crate::role_config::ROLE_CONFIG_META_PREFIX);
     crate::storage::read_meta(sql, &config_key).ok().flatten()?;
     let base: Option<String> = sql
         .query_row(

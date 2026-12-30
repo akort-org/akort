@@ -134,11 +134,6 @@ pub fn write_artifact_blob(state_dir: &Path, bytes: &[u8]) -> std::io::Result<St
     Ok(hex)
 }
 
-#[doc(hidden)]
-pub fn store_artifact_blob(state_dir: &Path, bytes: &[u8]) -> std::io::Result<String> {
-    write_artifact_blob(state_dir, bytes)
-}
-
 /// Reads `$STATE_DIR/artifacts/sha256/<digest_hex>`, refusing symlinks, reparse points, non-regular
 /// files and blobs above [`MAX_FETCH_ARTIFACT_BYTES`]. A malformed digest is `InvalidInput`.
 pub fn read_artifact_blob(state_dir: &Path, digest_hex: &str) -> std::io::Result<Vec<u8>> {
@@ -566,7 +561,7 @@ pub(crate) mod win_fs {
     pub(crate) fn file_identity(file: &File) -> Result<(u64, u64), WinFsError> {
         let info = winapi_util::file::information(file).map_err(io)?;
         let (serial, index) = (info.volume_serial_number(), info.file_index());
-        if !crate::routing::accounts::is_unique_file_id(serial, index) {
+        if !akort_daemon_kernel::fsutil::is_unique_file_id(serial, index) {
             return Err(WinFsError::Unsupported);
         }
         Ok((serial, index))
@@ -836,7 +831,7 @@ mod tests {
     use tonic::Code;
 
     use super::{
-        open_root_nofollow_from, read_store_blob, read_store_blob_bytes_from, store_artifact_blob,
+        open_root_nofollow_from, read_store_blob, read_store_blob_bytes_from, write_artifact_blob,
     };
     use crate::harness::session_store::test_support::TempDir;
 
@@ -911,9 +906,9 @@ mod tests {
     fn store_blob_round_trips_and_rewrites_identical_content() {
         let state = TempDir::new("artifact-store-write");
         let payload = b"design snapshot".to_vec();
-        let hex = store_artifact_blob(&state.0, &payload).expect("first write");
+        let hex = write_artifact_blob(&state.0, &payload).expect("first write");
         assert_eq!(
-            store_artifact_blob(&state.0, &payload).expect("same content"),
+            write_artifact_blob(&state.0, &payload).expect("same content"),
             hex
         );
         let read = read_store_blob(&state.0, &["artifacts", "sha256"], &hex).expect("read back");
@@ -934,7 +929,7 @@ mod tests {
         let state = TempDir::new("artifact-store-symlink");
         let outside = TempDir::new("artifact-store-outside");
         std::os::unix::fs::symlink(&outside.0, state.0.join("artifacts")).expect("symlink");
-        let err = store_artifact_blob(&state.0, b"payload").expect_err("symlinked store");
+        let err = write_artifact_blob(&state.0, b"payload").expect_err("symlinked store");
         assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
         assert!(
             !outside.0.join("sha256").exists(),
@@ -946,7 +941,7 @@ mod tests {
     #[test]
     fn store_blob_rejects_an_empty_state_dir_without_touching_cwd() {
         let before = Path::new("artifacts").exists();
-        let err = store_artifact_blob(Path::new(""), b"payload").expect_err("empty state dir");
+        let err = write_artifact_blob(Path::new(""), b"payload").expect_err("empty state dir");
         assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
         assert_eq!(Path::new("artifacts").exists(), before);
     }

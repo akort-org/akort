@@ -168,11 +168,11 @@ fn submit_review_as(daemon: &AkortDaemon, reviewer: &str, round: u32) -> Result<
             s.internal.missions[ids::MISSION_LIVE].owner_epoch,
             s.tables.pins.get(&reviewer).map_or(0, |pin| pin.generation),
         );
-        crate::authz::authorize_command_with_sql(
+        akort_daemon_authz::authz::authorize_command_with_sql(
             None,
             s,
             &actor,
-            &crate::authz::CommandAction::ReviewSubmit {
+            &akort_daemon_authz::authz::CommandAction::ReviewSubmit {
                 reviewed_sha: "sha-1".into(),
                 review_slot_id: slot,
                 review_round: round,
@@ -201,7 +201,7 @@ async fn replaced_reviewer_cannot_submit_for_its_slot() {
     let old = submit_spawn(&daemon, spawn()).await.result.expect("old").id;
     let done = old.clone();
     daemon
-        .host(move |tx| crate::mission::set_agent_state(tx, &done, AgentState::Done))
+        .host(move |tx| akort_daemon_mission::mission::set_agent_state(tx, &done, AgentState::Done))
         .await
         .expect("host")
         .expect("mark done");

@@ -1165,7 +1165,8 @@ pub fn recover_interrupted_update_on_boot(
 /// Takes `akortd.lock`, waiting a bounded time for an orphaned preflight that still holds it to exit.
 #[doc(hidden)]
 pub fn acquire_daemon_state_lock(state_dir: &Path) -> Result<HeldFileLock, DaemonError> {
-    let mut file = crate::ipc::open_private_lock_file(state_dir, crate::daemon::LOCK_FILE)?;
+    let mut file =
+        crate::ipc::open_private_lock_file(state_dir, akort_daemon_kernel::ipc::LOCK_FILE)?;
     let deadline = std::time::Instant::now() + RECOVERY_STATE_LOCK_WAIT;
     let mut backoff = Duration::from_millis(5);
     loop {
@@ -1176,7 +1177,7 @@ pub fn acquire_daemon_state_lock(state_dir: &Path) -> Result<HeldFileLock, Daemo
         if std::time::Instant::now() >= deadline {
             return Err(DaemonError::Invalid(format!(
                 "{} is still held; an update preflight or daemon is using the state directory",
-                crate::daemon::LOCK_FILE
+                akort_daemon_kernel::ipc::LOCK_FILE
             )));
         }
         std::thread::sleep(backoff);

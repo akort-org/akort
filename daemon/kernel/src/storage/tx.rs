@@ -12,9 +12,9 @@ use super::events::change_identity;
 use super::flush::{flush, persist_snapshot};
 use super::staged::{Flushed, Staged};
 use crate::error::DaemonError;
+use crate::event_scope::{EventScope, event_scope};
 use crate::provider_catalog::ProviderCatalog;
 use crate::state::{DaemonState, Entity, InternalState, TableEntity, Tables};
-use crate::stream::{EventScope, event_scope};
 use crate::transcript::Transcripts;
 
 /// The environment of every Tx that reached the S8 interlock in a writer.

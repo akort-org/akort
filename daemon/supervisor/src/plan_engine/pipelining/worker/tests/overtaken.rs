@@ -1,7 +1,8 @@
 //! What changes while a lane is being planned or moved, and what that run may still write.
 
+use akort_daemon_runtime::mesh::DispatchState;
+
 use super::*;
-use crate::mesh::DispatchState;
 use crate::state::MissionMeta;
 
 /// Plans a run, lets `change` happen, then carries the plan out.

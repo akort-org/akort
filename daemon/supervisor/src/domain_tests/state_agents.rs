@@ -24,7 +24,7 @@ fn assert_exact(state: &DaemonState) {
             .iter()
             .find(|(_, agent)| agent.thread_id == thread_id)
             .map(|(id, _)| id.as_str());
-        let canonical = crate::authz::canonical_thread_agent(state, thread_id);
+        let canonical = akort_daemon_authz::authz::canonical_thread_agent(state, thread_id);
         assert_eq!(canonical, scanned, "{thread_id:?}");
         let event = v1::event::Change::TranscriptItem(row("r", thread_id, 1));
         let entities = change_entities(state, &event);

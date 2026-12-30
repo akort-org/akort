@@ -1,5 +1,6 @@
 //! The outbox row of one run, and the facts it was claimed on.
 
+use akort_daemon_kernel::mesh::interlock;
 use akort_proto::v1;
 use rusqlite::{OptionalExtension as _, params};
 
@@ -10,7 +11,6 @@ use super::super::{
 use super::settle;
 pub(crate) use crate::bound::reconcile_wait::Answered;
 use crate::error::{Rejection, issue};
-use crate::mesh::interlock;
 use crate::plan_engine::{current_adoption, current_pr, has_live_adoption_with_stamp, live_node};
 use crate::state::DaemonState;
 use crate::storage::{Tx, blob_payload};

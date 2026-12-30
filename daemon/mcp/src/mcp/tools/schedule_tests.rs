@@ -1,5 +1,6 @@
+use akort_daemon_authz::authz::CanonicalRole;
+
 use super::*;
-use crate::authz::CanonicalRole;
 use crate::fixture::{at, ids};
 use crate::mcp::auth::McpTokenAuthority;
 use crate::mcp::catalog::{Access, McpTool};

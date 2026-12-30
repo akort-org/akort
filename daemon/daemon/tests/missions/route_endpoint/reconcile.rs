@@ -1,6 +1,6 @@
 //! A start that fails half way leaves every generation, endpoint and recorded flag as it was.
 
-use akort_daemon::routing::accounts::{
+use akort_daemon_routing::routing::accounts::{
     SourceBinding, register_source, sync_routable_account_in_tx,
 };
 

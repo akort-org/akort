@@ -1,12 +1,14 @@
 use std::path::PathBuf;
 
+use akort_daemon_authz::authz::CanonicalRole;
+use akort_daemon_mission::harness::workspace::test_support::{
+    agent_mission_project, agent_workspace,
+};
+use akort_daemon_mission::harness::workspace::*;
+use akort_daemon_workspace::docs::REPO_BINDING_KIND;
 use akort_proto::v1;
+use akort_providers::pool::SessionKey;
 
-use crate::authz::CanonicalRole;
-use crate::docs::REPO_BINDING_KIND;
-use crate::harness::pool::SessionKey;
-use crate::harness::workspace::test_support::{agent_mission_project, agent_workspace};
-use crate::harness::workspace::*;
 use crate::test_support::TempDir;
 
 #[tokio::test]
@@ -48,8 +50,8 @@ async fn agent_workspace_follows_mission_project_ref() {
     };
     for (model_key, expected) in [("model-x", Some("model-x".to_owned())), ("  ", None)] {
         let (pinned, model_key) = (key.clone(), model_key.to_owned());
-        crate::harness::session_store::write(&daemon, move |tx| {
-            crate::harness::session_store::put_live_pin(tx, &pinned);
+        akort_daemon_runtime::bound::harness::write(&daemon, move |tx| {
+            akort_daemon_mission::harness::session_store::put_live_pin(tx, &pinned);
             let mut pin = tx.get::<v1::Pin>(&pinned.agent_id).cloned().unwrap();
             pin.route.as_mut().unwrap().model_key = model_key;
             tx.put(pin);
@@ -103,7 +105,7 @@ async fn launch_spec_populates_role_from_canonical_agent_row() {
         ("custom-unmapped", None),
     ] {
         let (id, role_key) = (agent_id.clone(), role_key.to_owned());
-        crate::harness::session_store::write(&daemon, move |tx| {
+        akort_daemon_runtime::bound::harness::write(&daemon, move |tx| {
             let mut agent = tx.get::<v1::Agent>(&id).cloned().unwrap();
             agent.role_key = role_key;
             tx.put(agent);
@@ -155,12 +157,13 @@ async fn dir_binding_resolves_non_git_dir_and_enforces_containment() {
         let daemon = daemon.clone();
         let project_id = project_id.clone();
         async move {
-            crate::harness::session_store::write(&daemon, move |tx| {
+            akort_daemon_runtime::bound::harness::write(&daemon, move |tx| {
                 let mut project = tx.get::<v1::Project>(&project_id).cloned().unwrap();
                 project.workspace_ref = Some(tx.make_ref(kind, &root, 0));
                 tx.put(project);
                 if let Some(bound) = store_root {
-                    crate::docs::bind_repo(tx, &project_id, &bound).expect("store bound root");
+                    akort_daemon_workspace::docs::bind_repo(tx, &project_id, &bound)
+                        .expect("store bound root");
                 }
                 Ok(())
             })
@@ -291,7 +294,7 @@ async fn launch_spec_spills_oversized_folder_lists_to_secure_manifest() {
             .expect("atlas seed agent")
     });
     let target_paths_for_write = target_paths.clone();
-    crate::harness::session_store::write(&daemon, move |tx| {
+    akort_daemon_runtime::bound::harness::write(&daemon, move |tx| {
         let settings = v1::ProjectSettings {
             tracked_folders: folders,
             ..Default::default()

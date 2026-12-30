@@ -4,15 +4,17 @@
 use std::sync::Arc;
 
 use crate::common;
-use akort_daemon::authz::CanonicalRole;
-use akort_daemon::clock::ManualClock;
-use akort_daemon::mcp::{
-    McpError, McpTokenAuthority, MintTokenSpec, dispatch_builtin_tool, estimate_schema_tokens,
+use akort_daemon_authz::authz::CanonicalRole;
+use akort_daemon_authz::mcp_error::McpError;
+use akort_daemon_kernel::clock::ManualClock;
+use akort_daemon_kernel::identity::Actor;
+use akort_daemon_kernel::state::{AgentMeta, MissionMeta};
+use akort_daemon_mcp::mcp::{
+    McpTokenAuthority, MintTokenSpec, dispatch_builtin_tool, estimate_schema_tokens,
     list_tools_for_role,
 };
-use akort_daemon::state::{AgentMeta, MissionMeta};
-use akort_daemon::v1;
-use akort_daemon::{Actor, AkortDaemon};
+use akort_daemon_runtime::daemon::AkortDaemon;
+use akort_proto::v1;
 use common::{TestDir, clock, open_plain, rid, shutdown};
 use serde_json::{Value, json};
 

@@ -5,18 +5,19 @@ use rusqlite::params;
 use tokio::time::Instant;
 use tonic::Status;
 
-use crate::daemon::AkortDaemon;
-use crate::error::Rejection;
-use crate::outbox::{KIND_KILL_PROCESS, KIND_LEASE_REVOCATION};
-use crate::process::cgroup::{KIND_LEASE_SCOPE, ScopeFs, Undelegated};
-use crate::process::revocation::{
+use akort_daemon_containment::process::cgroup::{KIND_LEASE_SCOPE, ScopeFs, Undelegated};
+use akort_daemon_containment::process::revocation::{
     DrainReport, Effects, Fence, Observed, PendingEffect, Phase, PidfdKill, ProcessSignaler,
     RETRY_BASE, RETRY_CAP, claim, conclude, decode, persist, removable_scope, settle_effect,
     superseded,
 };
-use crate::process::{
+use akort_daemon_containment::process::{
     Liveness, ProcessHost, ProcfsHost, SignalOutcome, cgroup, holder_processes, ownership_revision,
 };
+
+use crate::daemon::AkortDaemon;
+use crate::error::Rejection;
+use crate::outbox::{KIND_KILL_PROCESS, KIND_LEASE_REVOCATION};
 use crate::storage::{Tx, blob_payload};
 
 /// Starts the process-effects worker; it exits on daemon shutdown.

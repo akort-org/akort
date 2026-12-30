@@ -1,10 +1,11 @@
 //! The rail for lanes that owe a reconcile step to a `code_ready` upstream.
 
-use super::*;
-use crate::plan_engine::pipelining::{
+use akort_daemon_plan_engine::plan_engine::pipelining::{
     NeedsReconcile, Proof, ReconcileBaseline, ReconcileReason, ReconcileState, SpeculativeDep,
     Upstream, store,
 };
+
+use super::*;
 
 const LANE: &str = "lane-ns-spec";
 const UPSTREAM: &str = "lane-ns-up";

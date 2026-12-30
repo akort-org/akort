@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::task::{Context, Poll};
 
+use akort_daemon_authz::authz::ActorKind;
 use akort_mesh::canon::{self, SYNC_EVENTS_METHOD};
 use akort_proto::v1;
 use akort_proto::v1::client_frame::Frame as ClientFrame;
@@ -15,7 +16,6 @@ use tokio::task::JoinHandle;
 use tokio_stream::{Stream, StreamExt};
 use tonic::Status;
 
-use crate::authz::ActorKind;
 use crate::daemon::{Actor, AkortDaemon};
 use crate::mesh::peer_router::peer_session;
 use crate::mesh::read_auth::{
@@ -1584,27 +1584,30 @@ mod tests {
             .expect("host")
             .expect("insert bob");
 
-        let alice_author =
-            crate::import::encode_imported_author(&crate::import::ImportedThreadScope {
+        let alice_author = akort_daemon_import::import::encode_imported_author(
+            &akort_daemon_import::import::ImportedThreadScope {
                 import_id: "imp-alice".into(),
                 creator: "principal-alice".into(),
                 mission_id: None,
                 scrubbed: true,
-            });
-        let phone_author =
-            crate::import::encode_imported_author(&crate::import::ImportedThreadScope {
+            },
+        );
+        let phone_author = akort_daemon_import::import::encode_imported_author(
+            &akort_daemon_import::import::ImportedThreadScope {
                 import_id: "imp-phone".into(),
                 creator: "owner".into(),
                 mission_id: None,
                 scrubbed: true,
-            });
-        let bob_author =
-            crate::import::encode_imported_author(&crate::import::ImportedThreadScope {
+            },
+        );
+        let bob_author = akort_daemon_import::import::encode_imported_author(
+            &akort_daemon_import::import::ImportedThreadScope {
                 import_id: "imp-bob".into(),
                 creator: "principal-bob".into(),
                 mission_id: None,
                 scrubbed: true,
-            });
+            },
+        );
 
         // 1. Live delivery to direct paired device `phone` (principal="owner").
         let mut live_req = subscribe("env-a", 1);
