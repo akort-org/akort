@@ -2,33 +2,33 @@
 
 use std::collections::HashMap;
 
+use rusqlite::config::DbConfig;
+
 use super::*;
 
-/// Migrates and writes as a later release would while booting, and leaves its WAL frames on disk, as a crash would.
+/// Migrates and writes as a later release would while booting, and leaves all of it in the WAL, as a crash would.
 pub(super) fn leave_candidate_wal(state_dir: &Path) -> Result<(), DaemonError> {
     let db = state_dir.join(DATABASE_FILE);
-    let parent = state_dir.parent().expect("parent");
     let conn = Connection::open(&db)?;
     conn.pragma_update(None, "wal_autocheckpoint", 0)?;
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
     apply_later_migration(&conn)?;
     conn.execute(
         "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, '1')",
         params![CANDIDATE_WRITE_KEY],
     )?;
-    for suffix in ["-wal", "-shm"] {
-        std::fs::copy(
-            state_dir.join(format!("{DATABASE_FILE}{suffix}")),
-            parent.join(format!("captured{suffix}")),
-        )?;
-    }
     drop(conn);
-    for suffix in ["-wal", "-shm"] {
-        std::fs::rename(
-            parent.join(format!("captured{suffix}")),
-            state_dir.join(format!("{DATABASE_FILE}{suffix}")),
-        )?;
-    }
+    assert_eq!(schema_of(&db), LATER_SCHEMA_VERSION, "through the WAL");
+    assert_eq!(main_file_schema(&db), LATEST_SCHEMA_VERSION, "main file");
     Ok(())
+}
+
+/// Folds the candidate's WAL into the main file, as a clean close would.
+fn checkpoint(db: &Path) {
+    raw(db)
+        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+        .expect("checkpoint");
+    assert_eq!(main_file_schema(db), LATER_SCHEMA_VERSION, "main file");
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -37,6 +37,8 @@ pub(super) enum Preflight {
     /// A later release migrated the database and passed, leaving its WAL behind.
     PassLeavingWal,
     FailAfterMigration,
+    /// As `FailAfterMigration`, but the migration already reached the main database file.
+    FailAfterCheckpoint,
     /// A later release migrated the database and then refused it, as the real `akortd` does.
     RefuseAfterMigration,
 }
@@ -252,7 +254,13 @@ impl ActivationRuntimeHooks for LiveHooks {
             if self.preflight != Preflight::Pass {
                 leave_candidate_wal(state_dir)?;
             }
-            if self.preflight == Preflight::FailAfterMigration {
+            if self.preflight == Preflight::FailAfterCheckpoint {
+                checkpoint(&db);
+            }
+            if matches!(
+                self.preflight,
+                Preflight::FailAfterMigration | Preflight::FailAfterCheckpoint
+            ) {
                 return Err(DaemonError::Invalid(
                     "candidate health check failed after migration".into(),
                 ));

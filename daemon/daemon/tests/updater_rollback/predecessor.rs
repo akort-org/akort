@@ -148,6 +148,19 @@ pub(super) fn schema_of(db: &Path) -> i64 {
     storage::schema_version(db).expect("schema").into()
 }
 
+/// The schema recorded in the main database file alone, ignoring any WAL.
+pub(super) fn main_file_schema(db: &Path) -> i64 {
+    Connection::open_with_flags(
+        format!("file:{}?immutable=1", db.display()),
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+    )
+    .expect("open the main file")
+    .query_row("SELECT MAX(version) FROM schema_migrations", [], |row| {
+        row.get(0)
+    })
+    .expect("version")
+}
+
 /// The whole schema, its recorded migrations and every seeded row.
 pub(super) fn predecessor_rows(conn: &Connection) -> Vec<Rows> {
     [

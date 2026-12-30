@@ -967,7 +967,7 @@ pub async fn rollback_failed_activation(
     hooks.terminate_candidate().await?;
     restore_pre_update_files(&mut guard)?;
     let state_dir = guard.state_dir.clone();
-    record_rolled_back(&state_dir, &guard.state.update_id, reason)?;
+    record_rolled_back(&state_dir, &guard.state.update_id, reason, true)?;
     guard.clear()
 }
 
@@ -1045,22 +1045,40 @@ fn restore_binary(state: &UpdateLockState) -> Result<(), DaemonError> {
 }
 
 /// Marks the update rolled back in the restored database and retires its resume intents there; replays are no-ops.
-fn record_rolled_back(state_dir: &Path, update_id: &str, reason: &str) -> Result<(), DaemonError> {
+/// False when the state does not decode for a binary other than the restored one, which must then settle it itself.
+fn record_rolled_back(
+    state_dir: &Path,
+    update_id: &str,
+    reason: &str,
+    is_restored_version: bool,
+) -> Result<bool, DaemonError> {
     let db = state_dir.join(DATABASE_FILE);
     if !db.exists() {
-        return Ok(());
+        return Ok(true);
     }
     let conn = open_raw(&db)?;
+    let defect = control::saved_state_defect(&conn)?;
+    if let Some(defect) = &defect
+        && !is_restored_version
+    {
+        tracing::warn!(
+            update_id,
+            reason,
+            defect,
+            "the saved updater state does not decode here; the restored binary records the rollback"
+        );
+        return Ok(false);
+    }
     storage::abandon_update_resume_intents(&conn, update_id)?;
-    // The files are already restored, so a state nobody can decode must not keep the lock.
-    if let Some(defect) = control::saved_state_defect(&conn)? {
+    // The files are already restored, so a state its own version cannot decode must not keep the lock.
+    if let Some(defect) = defect {
         tracing::error!(
             update_id,
             reason,
             defect,
             "rolled back, but the saved updater state does not decode and was left unchanged"
         );
-        return Ok(());
+        return Ok(true);
     }
     control::record_daemon_activation_outcome(
         &conn,
@@ -1068,14 +1086,15 @@ fn record_rolled_back(state_dir: &Path, update_id: &str, reason: &str) -> Result
         DaemonActivationOutcome::RolledBack,
         Some(reason),
     )?;
-    Ok(())
+    Ok(true)
 }
 
 /// What a booting daemon must do next after [`recover_interrupted_update_on_boot`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BootRecovery {
     NormalBoot,
-    /// Files are restored and the lock cleared; relaunch `state.current_binary_path` when this process is not the restored version.
+    /// Files are restored; relaunch `state.current_binary_path` when this process is not the restored version.
+    /// The lock is cleared unless that version still has to record the rollback on its own boot.
     RolledBack {
         state: UpdateLockState,
         relaunch_required: bool,
@@ -1104,18 +1123,34 @@ pub fn recover_interrupted_update_on_boot(
                 state.preflight_pid = None;
             })?;
             let state_lock = acquire_daemon_state_lock(state_dir)?;
+            let already_restored = guard.state.db_restored
+                && (guard.state.binary_restored || !guard.state.binary_swapped);
             restore_pre_update_files(&mut guard)?;
+            let relaunch_required = running_version != guard.state.from_version;
             let reason = guard
                 .state
                 .last_error
                 .clone()
                 .unwrap_or_else(|| "activation interrupted before commit".into());
-            record_rolled_back(state_dir, &guard.state.update_id, &reason)?;
+            let settled = record_rolled_back(
+                state_dir,
+                &guard.state.update_id,
+                &reason,
+                !relaunch_required,
+            )?;
             let state = guard.state.clone();
-            guard.clear()?;
+            if settled {
+                guard.clear()?;
+            } else if already_restored {
+                // A second handover means the restored binary is not that version: relaunching would loop.
+                return Err(DaemonError::Invalid(format!(
+                    "update {} was rolled back, but its saved state does not decode for akortd {running_version}; start akortd {} to record the rollback",
+                    state.update_id, state.from_version
+                )));
+            }
             drop(state_lock);
             Ok(BootRecovery::RolledBack {
-                relaunch_required: running_version != state.from_version,
+                relaunch_required,
                 state,
             })
         }
@@ -2256,7 +2291,7 @@ mod tests {
                 .expect("reclaim")
                 .expect("lock");
             restore_pre_update_files(&mut guard).expect("restore");
-            record_rolled_back(&fx.state_dir, "upd-1", "first attempt").expect("record");
+            record_rolled_back(&fx.state_dir, "upd-1", "first attempt", true).expect("record");
             assert!(guard.state.db_restored && guard.state.binary_restored);
         }
         assert!(

@@ -122,6 +122,11 @@ impl Fixture {
         std::fs::create_dir_all(&bin_dir).expect("bin dir");
         let binary = bin_dir.join("akortd");
         std::fs::write(&binary, PREDECESSOR_BINARY).expect("predecessor binary");
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755))
+                .expect("executable");
+        }
         let artifact = root.0.join("artifact.bin");
         std::fs::write(&artifact, candidate_launcher()).expect("artifact");
         let plan = ActivationPlan {
@@ -788,6 +793,7 @@ async fn a_crash_before_commit_rolls_a_migrated_db_and_binary_back_on_boot() {
         "the candidate migrated before it died"
     );
     assert!(has_table(&read_only(&fx.db()), LATER_TABLE));
+    assert_eq!(main_file_schema(&fx.db()), LATEST_SCHEMA_VERSION);
     assert!(fx.sidecar("-wal").exists() && fx.sidecar("-shm").exists());
     assert!(matches!(
         check_update_lock_for_launch(&fx.state_dir).expect("launch"),
@@ -906,7 +912,7 @@ async fn a_migrated_snapshot_rolls_back_exactly_and_its_handoff_resumes_each_age
     let _serial = SERIAL.lock().await;
     let fx = Fixture::new("f166", "upd-f166");
     let before = seed_predecessor(&fx.db(), "upd-f166");
-    let hooks = LiveHooks::new(&fx, None, Preflight::FailAfterMigration);
+    let hooks = LiveHooks::new(&fx, None, Preflight::FailAfterCheckpoint);
 
     run_activation(&fx.plan, &hooks)
         .await
