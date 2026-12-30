@@ -118,7 +118,9 @@ struct BindingRecord {
     resume_attempt_id: String,
     session_gen: i64,
     session_bind_token: String,
+    #[serde(deserialize_with = "Option::deserialize")]
     control_channel_uri: Option<String>,
+    #[serde(deserialize_with = "Option::deserialize")]
     external_session_id: Option<String>,
 }
 
