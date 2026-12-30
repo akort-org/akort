@@ -31,7 +31,7 @@ use akort_ui_session::session::{
     StagedHandoff,
 };
 
-use super::{StopButtonSpec, links, stop_spec_for_session};
+use super::{StopButtonSpec, stop_spec_for_session};
 
 pub(crate) fn composer_stop_spec(session: &DesktopSession, agent_id: &str) -> StopButtonSpec {
     stop_spec_for_session(session, agent_id)
