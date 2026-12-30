@@ -4,6 +4,9 @@ import { renderPage } from "../prerender";
 import { matchRoute, ROUTE_HEAD, ROUTE_PATHS } from "../routes";
 import { headingId, parseInline, parseMarkdown } from "./markdown";
 import { DOC_PAGES, DOC_TOPICS } from "./pages";
+import hashes from "./preview-hashes.json";
+import { previewSources, sourcesHash } from "./previewSources";
+import { DOC_PREVIEWS, PREVIEW_SCALE, PREVIEW_URL } from "./previews";
 
 const read = (path: string) => fs.readFileSync(new URL(path, import.meta.url), "utf8");
 const template = read("../../index.html");
@@ -84,6 +87,45 @@ describe("prerendered docs", () => {
     expect(page("/design").match(/href="\/design\/docs"/g)).toHaveLength(4);
     expect(page("/design/docs/cli")).toMatch(/href="\/design\/docs" class="nav-link" aria-current="page"/);
     expect(page("/design/docs/cli")).toContain('href="/design#parity"');
+  });
+});
+
+/** Pixel size from the header of a simple WebP file, lossless or lossy. */
+function webpSize(bytes: Buffer): [number, number] {
+  const kind = bytes.toString("latin1", 8, 16);
+  if (kind === "WEBPVP8L") {
+    const bits = bytes.readUInt32LE(21);
+    return [(bits & 0x3fff) + 1, ((bits >> 14) & 0x3fff) + 1];
+  }
+  if (kind === "WEBPVP8 ") return [bytes.readUInt16LE(26) & 0x3fff, bytes.readUInt16LE(28) & 0x3fff];
+  throw new Error(`Not a simple WebP file: ${kind}`);
+}
+
+describe("previews", () => {
+  const content = (path: string) => parseMarkdown(source(DOC_PAGES.find((doc) => doc.path === path)!.file));
+
+  it.each(DOC_PREVIEWS)("$entry follows one code block and shows its current source", (preview) => {
+    const blocks = content(preview.path).sections.find(({ id }) => id === preview.section)!.blocks;
+    expect(blocks.filter((block) => block.type === "code" && block.text.includes(preview.after))).toHaveLength(1);
+    const current = sourcesHash(previewSources(content(preview.path), preview));
+    expect((hashes as Record<string, string>)[preview.section], "run npm run render:design-docs").toBe(current);
+  });
+
+  it.each(DOC_PREVIEWS.flatMap(({ path, images }) => images.map((image) => ({ path, ...image }))))(
+    "$file ships at the size the page states",
+    ({ path, file, width, height }) => {
+      const bytes = fs.readFileSync(new URL(`../../public${PREVIEW_URL}${file}`, import.meta.url));
+      expect(webpSize(bytes)).toEqual([width * PREVIEW_SCALE, height * PREVIEW_SCALE]);
+      const tag = page(path).match(new RegExp(`<img src="${PREVIEW_URL}${file}"[^>]*>`))?.[0];
+      expect(tag).toContain(`width="${width}" height="${height}"`);
+    },
+  );
+
+  it("shows every preview once and has no unused file", () => {
+    const shown = DOC_PAGES.flatMap(({ path }) => [...page(path).matchAll(/<img src="\/design\/docs\/([^"]+)"/g)]);
+    const files = DOC_PREVIEWS.flatMap(({ images }) => images.map(({ file }) => file));
+    expect(shown.map((match) => match[1]).sort()).toEqual([...files].sort());
+    expect(fs.readdirSync(new URL(`../../public${PREVIEW_URL}`, import.meta.url)).sort()).toEqual([...files].sort());
   });
 });
 

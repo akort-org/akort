@@ -1,6 +1,6 @@
 # Troubleshooting
 
-Each entry starts with the message you see, then the cause and the fix. `3:42` in a message means line 3, column 42. A parse error stops at the first problem, so run `akort-design check` again after each fix.
+Each entry shows the message, explains the cause, and gives the fix. In a message, `3:42` means line 3, column 42. Parsing stops at the first error, so run `akort-design check` again after each fix.
 
 ## Syntax errors
 
@@ -10,7 +10,7 @@ Each entry starts with the message you see, then the cause and the fix. `3:42` i
 parse error: 3:42: line-height needs a unit (hint: write `150%` for a 1.5x multiplier, `1.5px` for pixels (bare numbers meant pixels up to 1.0.0), or `auto`)
 ```
 
-A bare number is not allowed. Use `px`, `%` or `auto`.
+Bare numbers aren't allowed. Use `px`, `%`, or `auto`.
 
 ```akd-fragment
 // wrong
@@ -19,7 +19,7 @@ text "Hello" id="hello" size=14 line-height=1.5
 text "Hello" id="hello" size=14 line-height=150%
 ```
 
-In files written for 1.0.0 a bare number meant pixels: `line-height=24` becomes `line-height=24px`.
+In files written for 1.0.0, a bare number meant pixels, so change `line-height=24` to `line-height=24px`.
 
 ### unexpected keyword `px` or unexpected token `%`
 
@@ -28,7 +28,7 @@ parse error: 3:25: unexpected keyword `px` inside node body
 parse error: 8:27: unexpected token `%` inside node body
 ```
 
-Sizes, gaps and radii are plain numbers. To fill the parent, use `fill`; to fit the content, `hug`.
+Sizes, gaps, and radii are plain numbers without a unit. Use `fill` to fill the parent and `hug` to fit the content.
 
 ```akd-fragment
 // wrong
@@ -39,7 +39,7 @@ frame "Row" id="row" w=fill h=48
 
 ### expected `[`, found `8`
 
-`padding` takes a list. For one value on all sides, use `p`.
+`padding` takes a list. To set the same padding on all sides, use `p`.
 
 ```akd-fragment
 // wrong
@@ -50,7 +50,7 @@ frame "Box" id="box" w=100 h=50 p=8
 
 ### expected color or `$token` for fill, found `red`
 
-There are no color names, and no CSS functions such as `linear(...)`. Write a hex color, `rgba(...)` or a token. A gradient is a `fill` line in the body; see `akort-design docs paints`.
+Color names and CSS functions such as `linear(...)` don't work here. Use a hex color, `rgba(...)`, or a token. Gradients go on a `fill` line in the node's body; see `akort-design docs paints`.
 
 ```akd-fragment
 // wrong
@@ -65,7 +65,7 @@ rect "Dot" id="dot" w=8 h=8 fill=#ff0000
 parse error: 3:36: invalid hex color `#00000` (hint: expected #rgb, #rgba, #rrggbb, or #rrggbbaa)
 ```
 
-A color has 3, 4, 6 or 8 digits. The same message with only `#` means that a comment starts with `#`; comments start with `//`.
+Hex colors have 3, 4, 6, or 8 digits. If the message shows only `#`, you probably started a comment with `#`; use `//` instead.
 
 ### missing required `id` attribute
 
@@ -73,7 +73,7 @@ A color has 3, 4, 6 or 8 digits. The same message with only `#` means that a com
 parse error: 3:5: missing required `id` attribute on `rect` (hint: add an explicit `id="..."` in strict mode)
 ```
 
-Every node needs an id. Write one, or let the formatter add them all: `akort-design fmt card.akd --assign-ids`.
+Every node needs an id. Add one yourself, or let the formatter fill in all missing ids: `akort-design fmt card.akd --assign-ids`.
 
 ```akd-fragment
 // wrong
@@ -89,7 +89,7 @@ parse error: 3:17: duplicate node id `a` (hint: every node and page in a module 
 parse error: 3:17: invalid SourceId `R One` (hint: expected dot-kebab-case like `header.title`)
 ```
 
-Ids are unique in a file, in lower case, with `-` inside words and `.` between levels.
+Ids must be unique within a file and lowercase, with `-` between words and `.` between levels.
 
 ```akd-fragment
 // wrong
@@ -104,7 +104,7 @@ text "Title" id="card.title"
 parse error: 3:31: unknown attribute `shadow`
 ```
 
-The attribute does not exist, or it is a line in the body. Shadows and blurs are such lines.
+Either the attribute doesn't exist, or it belongs on its own line in the node's body, as shadows and blurs do.
 
 ```akd-fragment
 // wrong
@@ -115,7 +115,7 @@ rect "Card" id="card" w=200 h=100 fill=#ffffff {
 }
 ```
 
-Not sure where something belongs? `akort-design docs --search shadow`.
+If you're not sure where something belongs, search for it: `akort-design docs --search shadow`.
 
 ### unexpected keyword inside node body
 
@@ -123,11 +123,11 @@ Not sure where something belongs? `akort-design docs --search shadow`.
 parse error: 3:5: unexpected keyword `box` inside node body
 ```
 
-There is no such node. For a container use `frame`, for a plain shape `rect`. The list: `akort-design docs nodes`.
+There is no node with that name. Use `frame` for a container or `rect` for a plain shape. For the full list, run `akort-design docs nodes`.
 
 ### unknown alignment `middle`
 
-`items` takes `start`, `center`, `end`, `stretch`, `baseline` or `between`.
+`items` accepts `start`, `center`, `end`, `stretch`, `baseline`, or `between`.
 
 ```akd-fragment
 // wrong
@@ -138,15 +138,15 @@ frame "Row" id="row" w=200 h=48 layout=row items=center
 
 ### expected non-negative integer for font weight, found `bold`
 
-Write `weight=700`, not `weight=bold`.
+Use a number: `weight=700`, not `weight=bold`.
 
 ### unterminated string literal, unexpected character
 
-Strings use double quotes, never single ones. No `;` or `,` between attributes. The real place of a missing quote is at or before the given column.
+Use double quotes for strings, never single quotes, and don't put `;` or `,` between attributes. If a quote is missing, the mistake is at or before the reported column.
 
 ### expected `}`, found `end of file`
 
-A block is not closed. Every `{` needs its `}`, that of `design` too.
+A block isn't closed. Every `{` needs a matching `}`, including the one that opens `design`.
 
 ### unknown import alias in a token reference
 
@@ -154,7 +154,7 @@ A block is not closed. Every `{` needs its `}`, that of `design` too.
 link error: unknown import alias `bg` in `card.akd` for token reference `bg.card`
 ```
 
-The token does not exist. In a reference with a dot, the part before it can also be the alias of an import, hence the wording. Check the spelling in the `tokens` block, or import the file that declares it.
+The token doesn't exist. The message mentions an import alias because the part before the dot could also be one. Check the spelling in your `tokens` block, or import the file that declares the token.
 
 ```akd-fragment
 // top of the file
@@ -163,7 +163,7 @@ use "tokens/colors.akd" as colors
 rect "Bar" id="bar" w=100 h=4 fill=$colors.bg.card
 ```
 
-`akort-design tokens card.akd` lists the tokens that exist.
+To list the available tokens, run `akort-design tokens card.akd`.
 
 ### unresolved component
 
@@ -171,7 +171,7 @@ rect "Bar" id="bar" w=100 h=4 fill=$colors.bg.card
 link error: unresolved component `button` in `card.akd`: `button` not found in `card.akd`
 ```
 
-`component=` takes the id of a component in this file, or `alias.Name` of an imported one. See `akort-design docs components`.
+`component=` takes the id of a component in the same file, or `alias.Name` for an imported one. See `akort-design docs components`.
 
 ### forbidden placeholder name
 
@@ -179,7 +179,7 @@ link error: unresolved component `button` in `card.akd`: `button` not found in `
 validation error: node `r` uses forbidden placeholder name `Rectangle 1`
 ```
 
-Name the node after its role: `rect "Divider"`, not `rect "Rectangle 1"`.
+Name nodes after their purpose: `rect "Divider"`, not `rect "Rectangle 1"`.
 
 ### wcag-contrast
 
@@ -187,7 +187,7 @@ Name the node after its role: `rect "Divider"`, not `rect "Rectangle 1"`.
 validation error: [wcag-contrast] Text node `low` contrast ratio 1.16:1 is below WCAG AA 4.5:1 (normal text, fg #eeeeee, bg #ffffff)
 ```
 
-Text and background are too similar, and this fails `check`. Choose a darker or lighter color. `lint --fix` does not repair it. `render` still draws the design.
+The text doesn't stand out enough from its background, which fails `check`. Pick a darker or lighter color; `lint --fix` can't do this for you. `render` still works.
 
 ### unknown mode, unknown collection
 
@@ -196,7 +196,7 @@ validation error: unknown mode `blue` for collection `Theme` in theme overlay (a
 validation error: unknown collection `Foo` in theme overlay
 ```
 
-Use the names of the `tokens` block: `--mode Theme=light`. If the warning `VariableModeFallback` appears, a token has no value for that mode and uses that of the default mode.
+Use the names from your `tokens` block, such as `--mode Theme=light`. The related warning `VariableModeFallback` means a token has no value for the selected mode, so the default mode's value is used.
 
 ## Files and projects
 
@@ -206,7 +206,7 @@ Use the names of the `tokens` block: `--mode Theme=light`. If the warning `Varia
 validation error: `card.akd` and `card.akdesign` name the same source; keep only one of them
 ```
 
-`.akd` is the extension since 1.2.0, `.akdesign` its older alias. Both may appear in a project, but not for the same name. Compare the two files, keep the current one and remove the other. The same holds for their `.fig-envelope.json` files.
+`.akd` replaced `.akdesign` in 1.2.0, and the older extension still works. A project can contain both, but not for the same name. Compare the two files, keep the current one, and delete the other. The same applies to their `.fig-envelope.json` files.
 
 ### does not exist, but ... does
 
@@ -214,7 +214,7 @@ validation error: `card.akd` and `card.akdesign` name the same source; keep only
 not found: `card.akd` does not exist, but `card.akdesign` does; use that name
 ```
 
-Use the name shown, or rename the file. After renaming, also change the extension in every `use` line, in `akdesign.toml` and in the name of its `.fig-envelope.json`.
+Use the name shown, or rename the file. If you rename it, also update the extension in every `use` line, in `akdesign.toml`, and in the name of its `.fig-envelope.json`.
 
 ### path outside the workspace root
 
@@ -225,12 +225,12 @@ path outside workspace root (../app.fig): dot path segment is forbidden
 path outside workspace root (card.akd): symlink target is forbidden
 ```
 
-Commands read only below the root, and follow no symbolic links. The root is `--root`, else the current folder.
+Commands can only read files inside the root and don't follow symbolic links. The root is `--root`, or the current directory if you don't set it.
 
 ```bash
 # wrong
 akort-design check ../other/card.akd
-# right: name the folder as the root, the file relative to it
+# right: set the root, then name the file relative to it
 akort-design --root ../other check card.akd
 ```
 
@@ -240,7 +240,7 @@ akort-design --root ../other check card.akd
 link error: module path `my-project` must end with `.akd` (or `.akdesign`)
 ```
 
-A folder is not a file argument. Name the folder as the root, and the project as `.`:
+You can't pass a directory as a file. Set the directory as the root and refer to the project as `.`:
 
 ```bash
 # wrong
@@ -249,7 +249,7 @@ akort-design build my-project -o out.fig
 akort-design --root my-project build . -o out.fig
 ```
 
-The same message for a `use` line means that the extension is missing: `use "tokens/colors.akd" as colors`.
+If the message is about a `use` line, the extension is missing. Write `use "tokens/colors.akd" as colors`.
 
 ### module path must reside under `tokens/`, `themes/` ...
 
@@ -257,7 +257,7 @@ The same message for a `use` line means that the extension is missing: `use "tok
 link error: module path `card.akd` must reside under `tokens/`, `themes/`, `components/`, `screens/`, or `pages/`
 ```
 
-The folder has an `akdesign.toml`, so it is a project and each file belongs in one of these folders. Move the file, for instance to `screens/card.akd`, or keep single files in a folder without a manifest.
+The directory contains an `akdesign.toml`, so it is treated as a project and every file must be in one of these directories. Move the file, for example to `screens/card.akd`, or keep standalone files in a directory without a manifest.
 
 ### screen module must not declare token collections
 
@@ -265,7 +265,7 @@ The folder has an `akdesign.toml`, so it is a project and each file belongs in o
 link error: screen module `screens/card.akd` must not declare token collections or shared styles
 ```
 
-In a project, `tokens` and `styles` blocks belong in a file in `tokens/`. Import it with `use "tokens/colors.akd" as colors`.
+In a project, `tokens` and `styles` blocks belong in a file under `tokens/`. Import it with `use "tokens/colors.akd" as colors`.
 
 ### forbidden import edge
 
@@ -273,21 +273,21 @@ In a project, `tokens` and `styles` blocks belong in a file in `tokens/`. Import
 link error: forbidden import edge `components/title.akd` (Component) -> `screens/card.akd` (Screen)
 ```
 
-| Folder | May import from |
+| Directory | Can import from |
 | --- | --- |
 | `tokens/`, `themes/` | `tokens/` |
 | `components/`, `screens/` | `tokens/`, `components/` |
 | `pages/` | `tokens/`, `components/`, `screens/`, `pages/` |
 
-Move the shared part down, usually into `components/` or `tokens/`.
+Move the shared part to a lower level, usually `components/` or `tokens/`.
 
-### a file of the project is not found
+### a project file is not found
 
 ```text
 not found: tokens/tokens.akd
 ```
 
-Import paths start at the root, not at the importing file. If the file exists, the root is wrong: run the command in the project folder or with `--root`.
+Import paths start at the root, not at the importing file. If the file exists, the root is wrong. Run the command from the project directory or pass `--root`.
 
 ```bash
 # wrong
@@ -298,7 +298,7 @@ akort-design --root my-project render screens/card.akd -o card.png
 
 ### akdesign.toml not found in workspace
 
-`sync-back` and `extract` work on split projects only. Import with `--split`, and set `--root` to the project.
+`sync-back` and `extract` only work on split projects. Import with `--split`, then set `--root` to the project directory.
 
 ### malformed asset reference
 
@@ -306,14 +306,14 @@ akort-design --root my-project render screens/card.akd -o card.png
 validation error: malformed asset reference `assets/photo.png` at `image_asset`: expected 64-hex SHA-256 hash or `assets/<sha256>.<ext>`
 ```
 
-Images are named after the SHA-256 of their content. Copy the picture under that name and use the name:
+Image files are named after the SHA-256 of their contents. Copy the image to a file with that name, then use it in your design:
 
 ```bash
 mkdir -p assets
 cp photo.png "assets/$(sha256sum photo.png | cut -d' ' -f1).png"
 ```
 
-See `akort-design docs nodes` for the `image` node.
+For the `image` node, see `akort-design docs nodes`.
 
 ### node not found
 
@@ -321,27 +321,27 @@ See `akort-design docs nodes` for the `image` node.
 not found: node `title` not found
 ```
 
-`--node` takes the `id`, not the name in quotes. `akort-design vcs textconv card.akd` lists all nodes; an id shown as `source:card.title` is given as `card.title`.
+`--node` takes the node's `id`, not its quoted name. `akort-design vcs textconv card.akd` lists every node. If an id is shown as `source:card.title`, pass `card.title`.
 
 ### unknown flag `--node` for `check`
 
-Each command has its own flags. See `akort-design docs check`, with the name of your command.
+Each command has its own flags. To see them, run `akort-design docs check`, replacing `check` with your command.
 
-### watch ends with an error
+### watch exits with an error
 
-`watch` stops at the first version that does not compile. Fix the error it shows and start it again.
+A design that doesn't compile won't stop `watch`: it reports the error once and recompiles when you save a fix. It exits only on problems that saving can't fix, such as an invalid flag, a file or root that is missing at startup, an unknown `--mode` or `--set` value, or a directory it can't write to. With `--once`, any error makes it exit. Correct the command and start it again.
 
 ### interrupted transaction pending
 
-A command was stopped while writing. Run `akort-design --root my-project vcs recover`, then repeat the command.
+A command was interrupted while writing. Run `akort-design --root my-project vcs recover`, then try the command again.
 
 ### unexpected character `<` after a merge
 
-`vcs merge` found a conflict, kept our value and listed both at the end of the file. Correct the value in the design if needed, then delete everything from `<<<<<<<` to `>>>>>>>`.
+`vcs merge` found a conflict, kept the value from your side, and listed both versions at the end of the file. Correct the value in the design if needed, then delete everything from `<<<<<<<` to `>>>>>>>`.
 
 ## Icons, fonts and emoji
 
-These are warnings: the exit code is 0, but the picture is not what you want. `check` does not show them, so read the output of `render`.
+`render` reports these problems as warnings: the exit code is 0, but the image may not look right. `check` treats unknown icons as errors but doesn't check fonts, so always read the output of `render`.
 
 ### unknown icon
 
@@ -349,7 +349,7 @@ These are warnings: the exit code is 0, but the picture is not what you want. `c
 warning[UnknownIconName] (i): unknown icon `gear`. Run `akort-design icons` to list all bundled icons.
 ```
 
-Only the bundled icons can be drawn. Search for one:
+`check` fails with the same text (`unknown-icon-name`). Only bundled icons can be rendered. Search for one:
 
 ```bash
 akort-design icons settings
@@ -362,25 +362,25 @@ icon "gear" id="nav.settings" size=16 color=#111827
 icon "settings" id="nav.settings" size=16 color=#111827
 ```
 
-The search looks at names, not meanings, so the suggestions for `gear` do not include `settings`. If unsure, read the whole list with `akort-design icons`. For a shape that is not there, draw a `vector`.
+Search matches names, not meanings, so searching for `gear` won't suggest `settings`. If you're not sure what an icon is called, run `akort-design icons` to see them all. If the icon you need isn't there, draw it as a `vector`.
 
-### a font is replaced
+### a fallback font is used
 
 ```text
 warning[FontFamilyFallback] (a/t): requested font family 'Nope Sans' resolved to fallback family 'Inter'
 ```
 
-The family was not found. Fonts installed on the system are not searched: give the folder, for instance `/usr/share/fonts`. Also check that `font=` is the family name inside the file.
+The font family wasn't found. Fonts installed on your system aren't searched automatically, so pass their directory, such as `/usr/share/fonts`. Also make sure `font=` matches the family name stored in the font file.
 
 ```bash
 akort-design render card.akd --font-dir ./fonts -o card.png
 ```
 
-To set it for every command: `export OPENPENCIL_FONT_DIRS=/path/to/fonts`. Inter and JetBrains Mono always work.
+To set this for every command, use `export OPENPENCIL_FONT_DIRS=/path/to/fonts`. Inter and JetBrains Mono are always available.
 
 ### warning FontDirUnusable
 
-The path of `--font-dir` is wrong, or the folder holds no font. It is relative to the current folder, not to `--root`.
+The `--font-dir` path is wrong, or the directory contains no fonts. The path is relative to the current directory, not to `--root`.
 
 ### an emoji is missing
 
@@ -388,7 +388,7 @@ The path of `--font-dir` is wrong, or the folder holds no font. It is relative t
 warning[EmojiGlyphUnavailable] (t): emoji `U+1F600` was not drawn: requested emoji source `apple` (`Apple Color Emoji`) is not installed
 ```
 
-Install a color emoji font, or point to one with `--emoji /path/to/font.ttf`. `--emoji auto` takes any that is installed.
+Install a color emoji font, or point to one with `--emoji /path/to/font.ttf`. `--emoji auto` uses any installed color emoji font.
 
 ### emoji look different from Figma
 
@@ -396,7 +396,7 @@ Install a color emoji font, or point to one with `--emoji /path/to/font.ttf`. `-
 warning[EmojiFontNotFigma]: emoji drawn with 'Noto Color Emoji' (asked for 'auto'); Figma draws emoji with 'Apple Color Emoji'
 ```
 
-Harmless, unless you compare pixels. For the same look, give your own copy of Apple Color Emoji with `--emoji PATH`.
+You can ignore this unless you're comparing pixels. To match Figma, pass your own copy of Apple Color Emoji with `--emoji PATH`.
 
 ### missing glyphs
 
@@ -404,11 +404,11 @@ Harmless, unless you compare pixels. For the same look, give your own copy of Ap
 warning[MissingGlyphTofu] (a/t): font family 'Inter' (face 'inter-regular#0') is missing one or more glyphs
 ```
 
-The font lacks a character. Choose a family that has it. For a text with emoji the warning can appear although the emoji was drawn; look at the picture.
+The font doesn't include one of the characters. Choose a font family that does. For text with emoji, this warning can appear even when the emoji rendered correctly, so check the image.
 
 ### the GPU is not used
 
-`GpuFallbackToCpu` means that no GPU could be used and the CPU drew the picture. `--backend cpu` chooses that at once, without the warning. `--backend gpu` fails instead of falling back.
+`GpuFallbackToCpu` means no usable GPU was found, so the CPU rendered the image. Use `--backend cpu` to choose the CPU directly and avoid the warning. `--backend gpu` fails instead of falling back.
 
 ## Limits and large files
 
@@ -418,20 +418,20 @@ The font lacks a character. Choose a family that has it. For a text with emoji t
 limit exceeded for MAX_NODES: actual 5001 > max 5000
 ```
 
-The design is larger than the default limits, which protect against broken files. For one command:
+The design exceeds the default limits, which protect against damaged files. To raise them for one command:
 
 ```bash
 akort-design --large-file check big.akd
 ```
 
-For a project, for good, in `akdesign.toml`:
+To raise them permanently for a project, edit `akdesign.toml`:
 
 ```toml
 [limits]
 profile = "large_file"
 ```
 
-Or raise a single value, such as `max_nodes = 20000` under `[limits]`. The profile is spelled with an underscore.
+You can also raise a single limit, such as `max_nodes = 20000` under `[limits]`. Note the underscore in `large_file`.
 
 | Limit | Default | `--large-file` |
 | --- | --- | --- |
@@ -442,13 +442,13 @@ Or raise a single value, such as `max_nodes = 20000` under `[limits]`. The profi
 | Files in a project, `max_project_files` | 256 | 2,048 |
 | Expanded instances, `max_expanded_instances` | 10,000 | 100,000 |
 
-### the picture is too large
+### the image is too large
 
 ```text
 limit exceeded for MAX_RENDER_EDGE: actual 20000 > max 16384
 ```
 
-An edge has at most 16,384 pixels, and `--large-file` does not change that. Use a smaller `--scale`, or `--max-edge 8000`. The CPU draws at most 33 million pixels, the GPU 67 million.
+Neither edge can exceed 16,384 pixels, even with `--large-file`. Use a smaller `--scale`, or set `--max-edge 8000`. The total size is limited to 33 million pixels on the CPU and 67 million on the GPU.
 
 ### too many combinations
 
@@ -456,24 +456,24 @@ An edge has at most 16,384 pixels, and `--large-file` does not change that. Use 
 limit exceeded for MAX_MATRIX: actual 24 > max 16
 ```
 
-`--matrix` or `--all-modes` gives more results than allowed. Raise the limit with `--max-matrix 24`, or leave out `--matrix` and `--all-modes` and pick one mode with `--mode`. Together with `--all-modes`, `--mode` does not lower the number.
+`--matrix` or `--all-modes` would produce more results than allowed. Raise the limit with `--max-matrix 24`, or drop those flags and select one mode with `--mode`. Adding `--mode` to `--all-modes` doesn't reduce the number of results.
 
 ### warning ManifestLimitsRaised
 
-`--large-file` wins over lower limits in `akdesign.toml`. Leave the flag out if the lower limits are meant.
+`--large-file` overrides lower limits in `akdesign.toml`. If you want the lower limits, leave the flag out.
 
 ## Git drivers
 
 ### `.akd` files show or merge as plain text
 
-The drivers were installed before `.akd` existed, so `.gitattributes` names only `*.fig` and `*.akdesign`. Install them again in each repository; what is there stays:
+The drivers were installed before `.akd` was introduced, so `.gitattributes` lists only `*.fig` and `*.akdesign`. Install them again in each repository. Existing entries are kept:
 
 ```bash
 akort-design --root . vcs install-git-drivers
 git check-attr diff merge -- card.akd
 ```
 
-The second command must print `akort-design` for both. `.gitattributes` should then contain:
+The second command should print `akort-design` for both attributes, and `.gitattributes` should contain:
 
 ```text
 *.fig diff=akort-design merge=akort-design
@@ -481,14 +481,14 @@ The second command must print `akort-design` for both. `.gitattributes` should t
 *.akdesign diff=akort-design merge=akort-design
 ```
 
-### works for me, but not for others
+### the drivers work for me, but not for others
 
-`.gitattributes` is committed, but the drivers themselves are in the local Git config. Everyone runs `vcs install-git-drivers` once per clone.
+`.gitattributes` is committed, but the drivers themselves are configured in each local Git config. Everyone needs to run `vcs install-git-drivers` once per clone.
 
 ### Git cannot run the driver
 
-The Git config holds the full path of the program. If it has moved, run `vcs install-git-drivers` again, or set the path with `--bin /path/to/akort-design`.
+The Git config stores the full path to `akort-design`. If the binary has moved, run `vcs install-git-drivers` again, or set the path with `--bin /path/to/akort-design`.
 
 ### git repository not found
 
-Run the command inside a repository, or name one with `--root`.
+Run the command inside a Git repository, or point to one with `--root`.

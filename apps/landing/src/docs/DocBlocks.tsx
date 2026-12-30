@@ -1,7 +1,10 @@
-import { useRef, type ReactNode } from "react";
+import { Fragment, useRef, type ReactNode } from "react";
 import { CopyChip } from "../CopyChip";
+import { highlight } from "./highlight";
 import type { Block, Inline } from "./markdown";
 import { DOC_TOPICS } from "./pages";
+import { Preview } from "./Preview";
+import type { DocPreview } from "./previews";
 
 const COPY_LABELS = {
   idle: "Copy",
@@ -58,27 +61,16 @@ export function DocInline({ nodes }: { nodes: readonly Inline[] }): ReactNode {
   });
 }
 
-/** Dims comments, the only highlighting: `//` in .akd, `#` in shell and TOML. */
 function CodeText({ language, text }: { language: string; text: string }): ReactNode {
-  const comment = language.startsWith("akd")
-    ? /(?<=^|\s)\/\/.*$/gm
-    : ["sh", "bash", "toml"].includes(language)
-      ? /(?<=^|\s)#\s.*$/gm
-      : null;
-  if (!comment) return text;
-  const parts: ReactNode[] = [];
-  let end = 0;
-  for (const match of text.matchAll(comment)) {
-    parts.push(text.slice(end, match.index));
-    parts.push(
-      <span key={match.index} className="docs-comment">
-        {match[0]}
-      </span>,
-    );
-    end = match.index + match[0].length;
-  }
-  parts.push(text.slice(end));
-  return parts;
+  return highlight(language, text).map((token, index) =>
+    typeof token === "string" ? (
+      token
+    ) : (
+      <span key={index} className={`tok-${token.type}`}>
+        {token.text}
+      </span>
+    ),
+  );
 }
 
 function CodeBlock({ language, file, text }: { language: string; file?: string; text: string }) {
@@ -121,7 +113,15 @@ function ListItem({ nodes, linkTopics }: { nodes: readonly Inline[]; linkTopics:
   );
 }
 
-export function DocBlocks({ blocks, linkTopics = false }: { blocks: readonly Block[]; linkTopics?: boolean }) {
+export function DocBlocks({
+  blocks,
+  linkTopics = false,
+  previews = [],
+}: {
+  blocks: readonly Block[];
+  linkTopics?: boolean;
+  previews?: readonly DocPreview[];
+}) {
   return blocks.map((block, index) => {
     switch (block.type) {
       case "heading":
@@ -176,7 +176,16 @@ export function DocBlocks({ blocks, linkTopics = false }: { blocks: readonly Blo
           </div>
         );
       case "code":
-        return <CodeBlock key={index} language={block.language} file={block.file} text={block.text} />;
+        return (
+          <Fragment key={index}>
+            <CodeBlock language={block.language} file={block.file} text={block.text} />
+            {previews
+              .filter((preview) => block.text.includes(preview.after))
+              .map((preview) => (
+                <Preview key={preview.entry} preview={preview} />
+              ))}
+          </Fragment>
+        );
     }
   });
 }

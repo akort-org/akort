@@ -4,6 +4,7 @@ import { useActiveSection } from "../useActiveSection";
 import { getDocContent } from "./content";
 import { DocBlocks, DocInline } from "./DocBlocks";
 import { DOC_PAGES, findDocPage, type DocPath } from "./pages";
+import { DOC_PREVIEWS } from "./previews";
 
 function DocsMenu({ path }: { path: DocPath }) {
   const { sections } = getDocContent(path);
@@ -97,7 +98,11 @@ export function DocsPage({ path }: { path: DocPath }) {
                 <DocInline nodes={section.children} />
               </a>
             </h2>
-            <DocBlocks blocks={section.blocks} linkTopics={path === "/design/docs" && section.id === "topics"} />
+            <DocBlocks
+              blocks={section.blocks}
+              linkTopics={path === "/design/docs" && section.id === "topics"}
+              previews={DOC_PREVIEWS.filter((preview) => preview.path === path && preview.section === section.id)}
+            />
           </section>
         ))}
         <nav className="docs-pager" aria-label="Previous and next page">
