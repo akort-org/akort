@@ -1,0 +1,141 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! Gate verdict from state and its confirmation against SQL.
+
+use akort_proto::v1;
+use akort_proto::v1::PlanNodeKind;
+use rusqlite::{OptionalExtension, params};
+
+use super::native::{NativeAttachment, verify_native_attachment_digest};
+use super::revocation::read_waiver_revocation;
+use super::scope::{in_ui_scope, is_ui_scope};
+use super::{bound, gate_state, sql_failed};
+use crate::error::{Rejection, gate_blocked};
+use crate::state::{DaemonState, DesignBinding, DesignDecision};
+use crate::storage::Tx;
+
+fn binding_open(binding: &DesignBinding, node: &v1::PlanNode) -> bool {
+    binding_open_at(binding, node.structural_revision)
+}
+
+fn binding_open_at(binding: &DesignBinding, revision: u64) -> bool {
+    binding.node_revision == revision
+        && match binding.decision {
+            DesignDecision::Approved => binding.content_digest.is_some(),
+            DesignDecision::Waived => true,
+            DesignDecision::Pending | DesignDecision::Revise => false,
+        }
+}
+
+fn is_hotfix(node: &v1::PlanNode) -> bool {
+    node.kind == Some(PlanNodeKind::Hotfix as i32)
+}
+
+/// The gate verdict from state alone; `extra_paths` adds paths beyond the node's own locks (adopt's dirty files).
+pub fn design_gate_open(state: &DaemonState, node: &v1::PlanNode, extra_paths: &[String]) -> bool {
+    if is_hotfix(node) {
+        return true;
+    }
+    bound(state, &node.id).is_some_and(|binding| binding_open(binding, node))
+        || !in_ui_scope(state, node, extra_paths)
+}
+
+/// `GrantFiles` on a RUNNING lane: UI-expanding `new_scopes` need an approval or waiver bound to `resulting_revision`; only a hotfix skips it.
+pub fn check_design_gate_for_grant(
+    tx: &Tx,
+    node: &v1::PlanNode,
+    new_scopes: &[String],
+    resulting_revision: u64,
+) -> Result<(), Rejection> {
+    let running = tx
+        .internal_ref()
+        .nodes
+        .get(&node.id)
+        .is_some_and(|meta| meta.running);
+    if !running || is_hotfix(node) || !new_scopes.iter().any(|scope| is_ui_scope(scope)) {
+        return Ok(());
+    }
+    let open = bound(tx.state(), &node.id)
+        .is_some_and(|binding| binding_open_at(binding, resulting_revision));
+    if !open {
+        return Err(gate_blocked(
+            tx.make_ref("design_gate", &node.id, node.revision),
+            1,
+        ));
+    }
+    confirm_binding(tx, node)
+}
+
+/// Admission check for every way into implementation; confirms the mirror against SQL and fails closed.
+pub fn check_design_gate(
+    tx: &Tx,
+    node: &v1::PlanNode,
+    extra_paths: &[String],
+) -> Result<(), Rejection> {
+    let blocked = || gate_blocked(tx.make_ref("design_gate", &node.id, node.revision), 1);
+    if !design_gate_open(tx.state(), node, extra_paths) {
+        return Err(blocked());
+    }
+    if is_hotfix(node) {
+        return Ok(());
+    }
+    confirm_binding(tx, node)
+}
+
+/// Confirms the mirrored binding against the latest `design_approvals` row, revocation state, and native file digest; fails closed.
+fn confirm_binding(tx: &Tx, node: &v1::PlanNode) -> Result<(), Rejection> {
+    let blocked = || gate_blocked(tx.make_ref("design_gate", &node.id, node.revision), 1);
+    let Some(meta) = tx.internal_ref().nodes.get(&node.id) else {
+        return Err(blocked());
+    };
+    let Some(binding) = bound(tx.state(), &node.id) else {
+        return Ok(());
+    };
+    if let Some(revocation) =
+        read_waiver_revocation(tx.sql, &meta.mission_id, &node.id).map_err(sql_failed)?
+        && revocation.revision >= binding.revision
+    {
+        return Err(blocked());
+    }
+    type ConfirmRow = (i64, String, Option<String>, Option<String>, Option<String>);
+    let row: Option<ConfirmRow> = tx
+        .sql
+        .query_row(
+            "SELECT revision, gate_state, artifact_kind, artifact_ref, content_digest FROM design_approvals
+             WHERE plan_id = ?1 AND node_id = ?2 ORDER BY revision DESC LIMIT 1",
+            params![meta.mission_id, node.id],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(sql_failed)?;
+    let Some((revision, state, artifact_kind, artifact_ref, digest)) = row else {
+        return Err(blocked());
+    };
+    let confirmed = u64::try_from(revision).ok() == Some(binding.revision)
+        && state == gate_state(binding.decision)
+        && digest == binding.content_digest;
+    if !confirmed {
+        return Err(blocked());
+    }
+    let native_ok = verify_native_attachment_digest(
+        tx.state(),
+        tx.sql,
+        &NativeAttachment {
+            plan_id: &meta.mission_id,
+            node_id: &node.id,
+            revision: binding.revision,
+            artifact_kind: artifact_kind.as_deref(),
+            artifact_ref: artifact_ref.as_deref(),
+            expected_digest: digest.as_deref(),
+        },
+    )
+    .map_err(sql_failed)?;
+    if native_ok { Ok(()) } else { Err(blocked()) }
+}
