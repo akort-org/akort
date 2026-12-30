@@ -2369,7 +2369,7 @@ mod mcp {
             std::fs::create_dir_all(root.join("state")).unwrap();
             std::fs::create_dir_all(root.join("ws")).unwrap();
             let root = std::fs::canonicalize(root).unwrap();
-            let daemon = AkortDaemon::open(
+            let daemon = akort_daemon_runtime::daemon::test_support::template::open(
                 DaemonConfig::new(root.join("state"))
                     .with_clock(Arc::new(ManualClock::new(at(10, 50))))
                     .with_atlas_seed(),

@@ -151,8 +151,10 @@ impl Env {
     }
 
     fn open(&self) -> Arc<AkortDaemon> {
-        AkortDaemon::open(DaemonConfig::new(self.dir.path()).with_clock(self.clock.clone()))
-            .expect("open daemon")
+        akort_daemon_runtime::daemon::test_support::template::open(
+            DaemonConfig::new(self.dir.path()).with_clock(self.clock.clone()),
+        )
+        .expect("open daemon")
     }
 
     /// Opens the daemon as if it ran in `process` rather than this test process.

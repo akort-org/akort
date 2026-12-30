@@ -52,7 +52,8 @@ impl Drop for Lane {
 }
 
 fn open(repo: &Repo) -> Arc<AkortDaemon> {
-    AkortDaemon::open(DaemonConfig::new(repo.dir().join("state"))).expect("open daemon")
+    crate::daemon::test_support::template::open(DaemonConfig::new(repo.dir().join("state")))
+        .expect("open daemon")
 }
 
 fn node(tx: &mut Tx, id: &str) -> Result<(), Rejection> {

@@ -895,7 +895,7 @@ mod tests {
     }
 
     async fn open(dir: &TempDir, clock: &Arc<FakeBootClock>) -> Arc<AkortDaemon> {
-        let daemon = AkortDaemon::open(
+        let daemon = crate::daemon::test_support::template::open(
             DaemonConfig::new(&dir.0)
                 .with_environment("env-a", "env-a")
                 .with_mesh_clock(clock.clone()),

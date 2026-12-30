@@ -12,7 +12,9 @@ pub fn temp_daemon() -> (Arc<AkortDaemon>, std::path::PathBuf) {
         "akort-harness-mod-{}",
         uuid::Uuid::now_v7().simple()
     ));
-    let daemon = AkortDaemon::open(DaemonConfig::new(&dir).with_atlas_seed()).expect("open");
+    let daemon =
+        crate::daemon::test_support::template::open(DaemonConfig::new(&dir).with_atlas_seed())
+            .expect("open");
     (daemon, dir)
 }
 

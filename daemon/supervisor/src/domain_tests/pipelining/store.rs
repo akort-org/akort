@@ -38,7 +38,7 @@ impl Drop for StateDir {
 }
 
 fn open(dir: &Path) -> Arc<AkortDaemon> {
-    AkortDaemon::open(DaemonConfig::new(dir)).expect("open daemon")
+    crate::daemon::test_support::template::open(DaemonConfig::new(dir)).expect("open daemon")
 }
 
 async fn write(

@@ -4,6 +4,8 @@
 pub mod account_port;
 #[doc(hidden)]
 pub mod revoked_reads;
+#[doc(hidden)]
+pub mod template;
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -26,7 +28,7 @@ pub fn clock() -> Arc<ManualClock> {
 }
 
 pub fn open(dir: &TempDir, clock: Arc<ManualClock>) -> Arc<AkortDaemon> {
-    AkortDaemon::open(DaemonConfig::new(&dir.0).with_clock(clock)).expect("open daemon")
+    template::open(DaemonConfig::new(&dir.0).with_clock(clock)).expect("open daemon")
 }
 
 /// Makes `key` its agent's live pin.
@@ -115,7 +117,7 @@ pub fn agent_rows(daemon: &AkortDaemon) -> Vec<v1::TranscriptItem> {
 
 #[doc(hidden)]
 pub fn open_seeded(dir: &TempDir) -> Arc<AkortDaemon> {
-    AkortDaemon::open(
+    template::open(
         DaemonConfig::new(&dir.0)
             .with_clock(Arc::new(ManualClock::new(at(10, 50))))
             .with_atlas_seed(),

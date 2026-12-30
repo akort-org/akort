@@ -3,7 +3,6 @@ use std::collections::BTreeMap;
 
 use akort_proto::v1::{self, MergeQueueState, PlanNodeKind, Verdict};
 
-use crate::AkortDaemon;
 use crate::daemon::DaemonConfig;
 use crate::plan_engine::pipelining::gate::test_support::*;
 use crate::plan_engine::pipelining::gate::*;
@@ -45,7 +44,8 @@ async fn in_txs<R: Send + 'static>(
 ) -> R {
     let dir = std::env::temp_dir().join(format!("akort-gate-{}", uuid::Uuid::now_v7()));
     std::fs::create_dir_all(&dir).expect("temp dir");
-    let daemon = AkortDaemon::open(DaemonConfig::new(&dir)).expect("open daemon");
+    let daemon =
+        crate::daemon::test_support::template::open(DaemonConfig::new(&dir)).expect("open daemon");
     let began = daemon
         .host(move |tx| {
             first(tx);

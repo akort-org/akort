@@ -137,8 +137,10 @@ impl Rig {
     fn new(label: &str) -> Self {
         let dir = TestDir::new(label);
         let clock = common::clock();
-        let daemon = AkortDaemon::open(DaemonConfig::new(dir.path()).with_clock(clock.clone()))
-            .expect("open daemon");
+        let daemon = akort_daemon_runtime::daemon::test_support::template::open(
+            DaemonConfig::new(dir.path()).with_clock(clock.clone()),
+        )
+        .expect("open daemon");
         let sampler = Arc::new(FakeSampler::new(10.0));
         let claude = Arc::new(FakeAdapter::new(
             "claude",

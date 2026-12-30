@@ -340,7 +340,7 @@ fn open_daemon(
     endpoint: &Arc<FakeTokenEndpoint>,
 ) -> Arc<AkortDaemon> {
     let vault: Arc<dyn SecretVault> = vault.clone();
-    AkortDaemon::open(
+    akort_daemon_runtime::daemon::test_support::template::open(
         DaemonConfig::new(dir.path())
             .with_environment(env, env)
             .with_clock(clock())

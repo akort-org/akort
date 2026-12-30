@@ -410,7 +410,9 @@ impl Node {
         dir: &TestDir,
         boot: &Arc<FakeBootClock>,
     ) -> (Arc<AkortDaemon>, SocketAddr, oneshot::Sender<()>) {
-        let daemon = AkortDaemon::open(config(env, dir, boot)).expect("open akortd");
+        let daemon =
+            akort_daemon_runtime::daemon::test_support::template::open(config(env, dir, boot))
+                .expect("open akortd");
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("addr");
         let (stop, stopped) = oneshot::channel::<()>();
