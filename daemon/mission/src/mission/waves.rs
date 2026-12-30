@@ -155,6 +155,7 @@ pub fn on_parent_resumed(tx: &mut Tx, agent_id: &str) -> Result<(), Rejection> {
     if !wake_deliverable(tx, agent_id) {
         return Ok(());
     }
+    super::blockers::retry_parked_route(tx, agent_id)?;
     if is_parent(tx, agent_id) {
         for wave_id in parent_waves(tx, agent_id) {
             evaluate_barrier(tx, &wave_id)?;
@@ -391,12 +392,26 @@ pub fn enqueue_system_wake(
     text: String,
     attachment: Option<v1::Ref>,
 ) -> Result<(), Rejection> {
+    match push_system_notice(tx, agent_id, key, text, attachment)? {
+        true => wake_if_idle(tx, agent_id),
+        false => Ok(()),
+    }
+}
+
+/// [`enqueue_system_wake`] without starting a turn; false when the inbox already holds `key`.
+pub(super) fn push_system_notice(
+    tx: &mut Tx,
+    agent_id: &str,
+    key: &str,
+    text: String,
+    attachment: Option<v1::Ref>,
+) -> Result<bool, Rejection> {
     let agent = tx
         .get::<v1::Agent>(agent_id)
         .cloned()
         .ok_or_else(not_found)?;
     if inbox_holds(tx, agent_id, key) {
-        return Ok(());
+        return Ok(false);
     }
     let ordinal = super::citations::next_ordinal(tx, &agent.thread_id)?;
     let id = tx.next_id("transcript");
@@ -426,7 +441,7 @@ pub fn enqueue_system_wake(
             transcript_id: id,
             claimed_by: None,
         });
-    wake_if_idle(tx, agent_id)
+    Ok(true)
 }
 
 /// Whether `key` is still waiting in the agent's inbox.
@@ -460,6 +475,19 @@ pub(crate) fn withdraw_system_wake(tx: &mut Tx, agent_id: &str, key: &str) {
 
 /// Turn-boundary hook: promotes queued Send items before waking system inbox.
 pub fn on_turn_settled(tx: &mut Tx, agent_id: &str) -> Result<(), Rejection> {
+    super::blockers::retry_parked_route(tx, agent_id)?;
+    start_next_work(tx, agent_id)?;
+    let account = tx
+        .get::<v1::Pin>(agent_id)
+        .map(|pin| pin.account_key.clone());
+    // The turn that ended may have freed the slot another agent's approved route waits for.
+    match account {
+        Some(account) => super::blockers::retry_on_account(tx, &account),
+        None => Ok(()),
+    }
+}
+
+fn start_next_work(tx: &mut Tx, agent_id: &str) -> Result<(), Rejection> {
     if super::delivery::promote_next_queued_send(tx, agent_id, false)? {
         return Ok(());
     }

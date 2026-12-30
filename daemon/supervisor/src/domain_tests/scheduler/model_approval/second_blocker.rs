@@ -2,7 +2,7 @@ use super::queued_work::{owner_meta, park_on_card, queue, reason, request_round,
 use super::*;
 use crate::daemon::Actor;
 
-const ASK: &str = "second-blocker";
+pub(super) const ASK: &str = "second-blocker";
 
 /// Opens a second blocker of `agent`, beside its model card.
 async fn open_blocker(daemon: &AkortDaemon, agent: &str, body: v1::owner_request::Body) {
@@ -23,19 +23,19 @@ async fn open_blocker(daemon: &AkortDaemon, agent: &str, body: v1::owner_request
         .expect("open blocker");
 }
 
-async fn open_question(daemon: &AkortDaemon, agent: &str) {
+pub(super) async fn open_question(daemon: &AkortDaemon, agent: &str) {
     let body = v1::owner_request::Body::Escalation(v1::EscalationBody::default());
     open_blocker(daemon, agent, body).await;
 }
 
-fn env_target() -> v1::Target {
+pub(super) fn env_target() -> v1::Target {
     v1::Target {
         environment_id: ids::ENV_LOCAL.into(),
         ..Default::default()
     }
 }
 
-async fn answer_card(daemon: &AkortDaemon, request_id: &str) -> v1::Receipt {
+pub(super) async fn answer_card(daemon: &AkortDaemon, request_id: &str) -> v1::Receipt {
     let request = v1::AnswerRequestRequest {
         meta: owner_meta(env_target(), 0),
         request_id: request_id.into(),
@@ -49,13 +49,13 @@ async fn answer_card(daemon: &AkortDaemon, request_id: &str) -> v1::Receipt {
         .expect("answer")
 }
 
-async fn answer(daemon: &AkortDaemon) {
+pub(super) async fn answer(daemon: &AkortDaemon) {
     let receipt = answer_card(daemon, ASK).await;
     assert_eq!(rejected_with(&receipt), None, "{receipt:?}");
 }
 
 /// A spawn, or a pinned reviewer's second round, whose only task waits on a model card.
-async fn parked(daemon: &AkortDaemon, reviewer: bool) -> String {
+pub(super) async fn parked(daemon: &AkortDaemon, reviewer: bool) -> String {
     if !reviewer {
         put_implementer_primary(daemon, SCARCE_MODEL).await;
         return spawn_implementer(daemon, Some("parked task")).await;
@@ -81,7 +81,7 @@ async fn parked(daemon: &AkortDaemon, reviewer: bool) -> String {
     agent
 }
 
-fn is_parked(daemon: &AkortDaemon, agent: &str) -> bool {
+pub(super) fn is_parked(daemon: &AkortDaemon, agent: &str) -> bool {
     daemon.read(|s| s.internal.agents[agent].pending_route.is_some())
 }
 
@@ -95,7 +95,7 @@ async fn assert_waiting(daemon: &AkortDaemon, agent: &str) {
 }
 
 /// The one task of `agent` is started, and later hooks do not start it again.
-async fn assert_ran_once(daemon: &AkortDaemon, agent: &str) {
+pub(super) async fn assert_ran_once(daemon: &AkortDaemon, agent: &str) {
     for _ in 0..2 {
         assert!(!is_parked(daemon, agent));
         assert!(daemon.read(|s| s.get::<v1::Pin>(agent).is_some()));
@@ -107,7 +107,7 @@ async fn assert_ran_once(daemon: &AkortDaemon, agent: &str) {
     }
 }
 
-fn inbox(daemon: &AkortDaemon, agent: &str) -> Vec<String> {
+pub(super) fn inbox(daemon: &AkortDaemon, agent: &str) -> Vec<String> {
     daemon.read(|s| {
         let wakes = &s.internal.agents[agent].system_inbox;
         wakes.iter().map(|wake| wake.key.clone()).collect()
@@ -121,9 +121,53 @@ fn restart(daemon: Arc<AkortDaemon>, dir: &std::path::Path) -> Arc<AkortDaemon> 
         .expect("reopen daemon")
 }
 
-fn close(daemon: Arc<AkortDaemon>, dir: &std::path::Path) {
+pub(super) fn close(daemon: Arc<AkortDaemon>, dir: &std::path::Path) {
     daemon.shutdown();
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Binds a tab to `agent` and blocks it on an origin approval of that tab.
+pub(super) async fn open_browser_card(daemon: &AkortDaemon, agent: &str) {
+    let owner_of_tab = agent.to_owned();
+    daemon
+        .host(move |tx| {
+            let sql = "INSERT INTO browser_tab_policies (binding_id, actor, mission_id, profile_id, tab_id,
+                frame_id, document_id, origin, attachment, external_origin_approval, created_at_ms)
+                VALUES ('btb-1', ?1, ?2, 'default', '7', '0', 'doc', 'https://a.test', 'akort_tab_group', 'pending', 1)";
+            tx.sql
+                .execute(sql, rusqlite::params![owner_of_tab, ids::MISSION_LIVE])
+                .map(drop)
+                .map_err(|_| issue(IssueCode::Unsupported))
+        })
+        .await
+        .expect("host")
+        .expect("bind tab");
+    let binding = v1::BrowserTabBinding {
+        r#ref: Some(v1::Ref {
+            kind: "tab_binding".into(),
+            id: "btb-1".into(),
+            revision: 1,
+            environment_id: ids::ENV_LOCAL.into(),
+        }),
+        ..Default::default()
+    };
+    let body = v1::BrowserOriginApprovalBody {
+        binding: Some(binding),
+        target_origin: "https://b.test".into(),
+        ..Default::default()
+    };
+    open_blocker(daemon, agent, v1::owner_request::Body::BrowserOrigin(body)).await;
+}
+
+pub(super) async fn revoke(daemon: &AkortDaemon) -> v1::Receipt {
+    let request = v1::UnbindTabRequest {
+        meta: owner_meta(env_target(), 0),
+        binding_id: "btb-1".into(),
+    };
+    daemon
+        .submit(&Actor::owner(), request)
+        .await
+        .expect("unbind")
 }
 
 #[tokio::test]
@@ -309,50 +353,10 @@ async fn an_answer_starts_the_queue_of_an_agent_with_no_parked_route() {
 async fn revoking_a_browser_binding_starts_an_approved_parked_task_once() {
     let (daemon, dir) = seeded_daemon("two-blockers-browser");
     let agent = parked(&daemon, false).await;
-    let owner_of_tab = agent.clone();
-    daemon
-        .host(move |tx| {
-            let sql = "INSERT INTO browser_tab_policies (binding_id, actor, mission_id, profile_id, tab_id,
-                frame_id, document_id, origin, attachment, external_origin_approval, created_at_ms)
-                VALUES ('btb-1', ?1, ?2, 'default', '7', '0', 'doc', 'https://a.test', 'akort_tab_group', 'pending', 1)";
-            tx.sql
-                .execute(sql, rusqlite::params![owner_of_tab, ids::MISSION_LIVE])
-                .map(drop)
-                .map_err(|_| issue(IssueCode::Unsupported))
-        })
-        .await
-        .expect("host")
-        .expect("bind tab");
-    let binding = v1::BrowserTabBinding {
-        r#ref: Some(v1::Ref {
-            kind: "tab_binding".into(),
-            id: "btb-1".into(),
-            revision: 1,
-            environment_id: ids::ENV_LOCAL.into(),
-        }),
-        ..Default::default()
-    };
-    let body = v1::BrowserOriginApprovalBody {
-        binding: Some(binding),
-        target_origin: "https://b.test".into(),
-        ..Default::default()
-    };
-    open_blocker(
-        &daemon,
-        &agent,
-        v1::owner_request::Body::BrowserOrigin(body),
-    )
-    .await;
+    open_browser_card(&daemon, &agent).await;
     decide(&daemon, &agent, true).await;
     assert!(is_parked(&daemon, &agent));
-    let unbind = v1::UnbindTabRequest {
-        meta: owner_meta(env_target(), 0),
-        binding_id: "btb-1".into(),
-    };
-    let revoked = daemon
-        .submit(&Actor::owner(), unbind)
-        .await
-        .expect("unbind");
+    let revoked = revoke(&daemon).await;
     assert_eq!(rejected_with(&revoked), None, "{revoked:?}");
     let wake = format!("browser_binding_revoked:{ASK}");
     assert_eq!(inbox(&daemon, &agent), [wake]);

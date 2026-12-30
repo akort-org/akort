@@ -3652,6 +3652,9 @@ fn fail_claim(
     if !finish_claim(tx, &s.intent_key, s.claim_generation, "done")? {
         return Ok(false);
     }
+    let agent_id = s.agent_id.clone();
+    // A failed restart's turn is settled right after, and that settlement retries.
+    let retries = s.restart_turn.is_none();
     let from_queue = s.promoted_item_id.is_some();
     // A stale fence or an owner card proves the item never ran, so it returns to the queue as it was.
     let returns = [IssueCode::StaleTurn, IssueCode::GateBlocked]
@@ -3696,6 +3699,9 @@ fn fail_claim(
             ..Default::default()
         },
     );
+    if retries {
+        blockers::retry_parked_route(tx, &agent_id)?;
+    }
     Ok(true)
 }
 

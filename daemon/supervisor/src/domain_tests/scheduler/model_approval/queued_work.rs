@@ -59,7 +59,7 @@ pub(super) fn queue(daemon: &AkortDaemon, agent: &str) -> Vec<(v1::Ref, bool, bo
     })
 }
 
-fn target_of(daemon: &AkortDaemon, agent: &str) -> v1::Target {
+pub(super) fn target_of(daemon: &AkortDaemon, agent: &str) -> v1::Target {
     let thread = daemon.read(|s| s.get::<v1::Agent>(agent).expect("agent").thread_id.clone());
     v1::Target {
         environment_id: ids::ENV_LOCAL.into(),
@@ -111,6 +111,27 @@ pub(super) fn reason(receipt: &v1::Receipt) -> String {
         .expect("owner-facing reason")
         .reason_code
         .clone()
+}
+
+/// The marker texts of `agent`'s thread, in order.
+pub(super) async fn marker_labels(daemon: &AkortDaemon, agent: &str) -> Vec<String> {
+    let thread = target_of(daemon, agent).thread_id.expect("thread");
+    daemon
+        .host(move |tx| {
+            let transcripts = tx.transcripts();
+            let unreadable = crate::transcript::unreadable;
+            let mut labels = Vec::new();
+            for id in transcripts.thread_item_ids(&thread).map_err(unreadable)? {
+                let item = transcripts.get(&id).map_err(unreadable)?.expect("row");
+                if let Some(v1::transcript_item::Body::Marker(marker)) = item.body {
+                    labels.push(marker.label);
+                }
+            }
+            Ok(labels)
+        })
+        .await
+        .expect("host")
+        .expect("markers")
 }
 
 pub(super) async fn turn_end_hook(daemon: &AkortDaemon, agent: &str) {
@@ -373,23 +394,7 @@ async fn an_undecodable_attachment_holds_the_queued_message_with_a_reason() {
     let (_, held, claimed) = queue(&daemon, &reviewer)[0].clone();
     assert_eq!((held, claimed), (true, false));
     assert_eq!(send_outbox_count(&daemon, &reviewer).await, 0);
-    let thread = target_of(&daemon, &reviewer).thread_id.expect("thread");
-    let labels = daemon
-        .host(move |tx| {
-            let transcripts = tx.transcripts();
-            let unreadable = crate::transcript::unreadable;
-            let mut labels = Vec::new();
-            for id in transcripts.thread_item_ids(&thread).map_err(unreadable)? {
-                let item = transcripts.get(&id).map_err(unreadable)?.expect("row");
-                if let Some(v1::transcript_item::Body::Marker(marker)) = item.body {
-                    labels.push(marker.label);
-                }
-            }
-            Ok(labels)
-        })
-        .await
-        .expect("host")
-        .expect("markers");
+    let labels = marker_labels(&daemon, &reviewer).await;
     assert!(
         labels
             .iter()

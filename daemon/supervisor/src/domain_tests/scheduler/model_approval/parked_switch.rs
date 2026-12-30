@@ -4,7 +4,7 @@ use super::*;
 use crate::scheduler::test_support::parked_route_for_approval;
 
 /// Parks an Immediate switch to gated `claude-sonnet` behind an owner card; returns (child, pin before, command id).
-async fn park_gated_route_switch(daemon: &AkortDaemon) -> (String, v1::Pin, String) {
+pub(super) async fn park_gated_route_switch(daemon: &AkortDaemon) -> (String, v1::Pin, String) {
     put_implementer_primary(daemon, ids::MODEL_CLAUDE_OPUS).await;
     let child = spawn_implementer(daemon, None).await;
     let (turn, pin_generation) = daemon.active_turn(&child).expect("active turn");
@@ -35,7 +35,11 @@ async fn park_gated_route_switch(daemon: &AkortDaemon) -> (String, v1::Pin, Stri
 }
 
 /// Submits an Immediate switch of `child` to gated `claude-sonnet` and asserts it parks; returns its command id.
-async fn submit_gated_switch(daemon: &AkortDaemon, child: &str, before: &v1::Pin) -> String {
+pub(super) async fn submit_gated_switch(
+    daemon: &AkortDaemon,
+    child: &str,
+    before: &v1::Pin,
+) -> String {
     let command_id = uuid::Uuid::now_v7().to_string();
     let switched = daemon
         .submit(

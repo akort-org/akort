@@ -654,6 +654,17 @@ pub fn mark_held(tx: &mut Tx, agent_id: &str, reason: &str) -> Result<(), Reject
     )
 }
 
+/// Tells the Owner, in the thread, why a route they decided has not started and what starts it.
+pub(super) fn mark_route_held(tx: &mut Tx, agent_id: &str, reason: &str) -> Result<(), Rejection> {
+    let Some(agent) = tx.get::<v1::Agent>(agent_id).cloned() else {
+        return Ok(());
+    };
+    let marker_id = tx.next_id("marker");
+    let turn_id = current_turn(tx, agent_id);
+    let label = format!("Route not started yet: {reason}");
+    put_marker(tx, &agent, turn_id, marker_id, label)
+}
+
 /// Tells the Owner, in the thread, that a message's turn ended before the agent wrote anything.
 pub fn mark_unanswered(
     tx: &mut Tx,
@@ -822,6 +833,7 @@ pub(crate) fn promote_next_queued_send(
         || paused
         || barrier
         || scheduler::parked_on_owner_card(&meta)
+        || super::blockers::holds_approved_route(tx, agent_id)
         || unsettled_send_or_restart(tx, agent_id)?
     {
         return Ok(false);
