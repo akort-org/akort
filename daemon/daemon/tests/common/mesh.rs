@@ -9,7 +9,6 @@ use akort_daemon::mesh::{SecretVault, TokenEndpoint, TokenEndpointError, TokenGr
 use parking_lot::Mutex;
 use zeroize::Zeroizing;
 
-
 /// In-memory vault with confirmed delete: `get` after `delete` is `None`.
 #[derive(Default)]
 pub struct MemoryVault {
