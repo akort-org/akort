@@ -52,7 +52,7 @@ pub mod usable;
 pub(crate) use crate::fsutil::is_unique_file_id;
 #[doc(hidden)]
 pub use home_pin::HomePin;
-use home_pin::reconcile_pin;
+use home_pin::verify_pin;
 
 /// `rotation_attempts.agent_id` of an owner source move; agent ids are UUIDv7 and never contain `:`.
 pub const MOVE_AGENT_ID: &str = "owner:account-move";
@@ -862,7 +862,8 @@ fn verify_launch_account_home(
                 "account home {shown} was replaced after it was created"
             ))
         }
-        _ => Ok(()),
+        Some(_) => Ok(()),
+        None => Err(format!("account home {shown} has no recorded home pin")),
     }
 }
 
@@ -1118,26 +1119,6 @@ impl AccountPool {
         }
     }
 
-    /// `verify_local_home` for a read-only connection: never writes a first pin, so an unpinned row is refused.
-    fn verify_pinned_local_home(
-        &self,
-        sql: &Connection,
-        account: &AccountSource,
-    ) -> Result<PathBuf, AccountError> {
-        let (binding, live) = self.checked_binding(&as_new(account))?;
-        match (binding, live, HomePin::load(sql, &account.account_id)?) {
-            (Binding::Local { home_path }, Some(live), Some(pinned))
-                if pinned.matches_live(&live, &account.account_id) =>
-            {
-                Ok(home_path)
-            }
-            (binding, ..) => Err(AccountError::HomeContainment {
-                home: binding.home_path().map(PathBuf::from).unwrap_or_default(),
-                reason: "does not match its persisted pin",
-            }),
-        }
-    }
-
     /// Checks a binding for an existing row, holding a Local home to the row's persisted pin.
     fn checked_row_binding(
         &self,
@@ -1146,7 +1127,7 @@ impl AccountPool {
     ) -> Result<Binding, AccountError> {
         let (binding, pin) = self.checked_binding(account)?;
         if let (Binding::Local { home_path }, Some(pin)) = (&binding, &pin) {
-            reconcile_pin(sql, &account.account_id, home_path, pin)?;
+            verify_pin(sql, &account.account_id, home_path, pin)?;
         }
         Ok(binding)
     }
@@ -3610,7 +3591,7 @@ pub fn relogin_home(
             reason: "unmanaged local home".into(),
         });
     }
-    pool.verify_pinned_local_home(sql, row)
+    pool.verify_local_home(sql, &row.account_id)
         .ok()
         .filter(|home| verify_isolated_cli_home(home, &[]).is_ok())
         .ok_or(LocalLoginOutcome::Refused {
@@ -3989,25 +3970,28 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn f292_a_legacy_unpinned_local_row_gets_its_first_pin_without_a_generation_bump() {
+    fn f292_an_unpinned_local_row_is_refused_and_never_pinned() {
         let dir = Dir::new();
         let conn = dir.db();
         let pool = dir.pool(Arc::new(Shown::default()));
-        let account = local(&pool, "legacy");
+        let account = local(&pool, "bare");
         let (binding, _) = pool.checked_binding(&account).unwrap();
         conn.execute(
             "INSERT INTO account_sources (account_id, provider, provider_account_id, source_kind,
                priority, enabled, refresh_owner, home_path, generation, created_at_ms, updated_at_ms)
-             VALUES ('legacy', 'claude', 'org-legacy', 'local', 0, 0, 'local_harness', ?1, 1, 1, 1)",
+             VALUES ('bare', 'claude', 'org-bare', 'local', 0, 0, 'local_harness', ?1, 1, 1, 1)",
             params![binding.home_path()],
         )
         .unwrap();
-        assert_eq!(pin_columns(&conn, "legacy"), (None, None, None));
-        pool.verify_local_home(&conn, "legacy").unwrap();
-        let (dev, ino, chain) = pin_columns(&conn, "legacy");
-        assert!(dev.is_some() && ino.is_some() && chain.is_some());
-        assert_eq!(get(&conn, "legacy").unwrap().unwrap().generation, 1);
-        pool.verify_local_home(&conn, "legacy").unwrap();
+        assert_eq!(pin_columns(&conn, "bare"), (None, None, None));
+        assert!(matches!(
+            pool.verify_local_home(&conn, "bare"),
+            Err(AccountError::HomeContainment {
+                reason: "has no recorded home pin",
+                ..
+            })
+        ));
+        assert_eq!(pin_columns(&conn, "bare"), (None, None, None));
     }
 
     #[cfg(unix)]

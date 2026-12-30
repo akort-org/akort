@@ -482,6 +482,7 @@ async fn one_local_account(
     dir: &TestDir,
     dev: fn(usize, i64) -> i64,
 ) -> std::path::PathBuf {
+    use std::os::unix::fs::MetadataExt;
     connect_only(d, &[ids::HARNESS_CLAUDE]).await;
     let state = dir.path().canonicalize().unwrap();
     let home = state.join("accounts").join("claude").join("local-1");
@@ -495,30 +496,33 @@ async fn one_local_account(
             seeded.status = Some(v1::AccountLifecycleStatus::AccountStatusDisabled as i32);
             tx.put(seeded);
         }
-        let inserted = tx.sql().execute(
-            "INSERT INTO account_sources (account_id, provider, provider_account_id, source_kind,
-               priority, enabled, refresh_owner, home_path, generation, created_at_ms, updated_at_ms)
-             VALUES ('local-1', 'claude', 'org-1', 'local', 0, 1, 'local_harness', ?1, 1, 1, 1)",
-            [&home_path],
-        );
-        assert_eq!(inserted.unwrap(), 1);
-        let unpinned = accounts::get(tx.sql(), "local-1").unwrap().unwrap();
-        accounts::verify_fresh_launch(tx.sql(), &state, &unpinned).unwrap();
-        let pins = "SELECT home_chain_pins FROM account_sources WHERE account_id = 'local-1'";
-        let pins: String = tx.sql().query_row(pins, [], |row| row.get(0)).unwrap();
-        let mut chain: Vec<(i64, i64)> = serde_json::from_str(&pins).unwrap();
+        let mut chain: Vec<(i64, i64)> = std::path::Path::new(&home_path)
+            .ancestors()
+            .take(4)
+            .map(|level| {
+                let meta = std::fs::metadata(level).unwrap();
+                (meta.dev() as i64, meta.ino() as i64)
+            })
+            .collect();
+        chain.reverse();
         for (level, pin) in chain.iter_mut().enumerate() {
             pin.0 = dev(level, pin.0);
         }
-        let changed = tx.sql().execute(
-            "UPDATE account_sources SET home_dev = ?1, home_chain_pins = ?2,
-               generation = generation + 1 WHERE account_id = 'local-1'",
+        let (home_dev, home_ino) = *chain.last().unwrap();
+        let inserted = tx.sql().execute(
+            "INSERT INTO account_sources (account_id, provider, provider_account_id, source_kind,
+               priority, enabled, refresh_owner, home_path, generation, created_at_ms, updated_at_ms,
+               home_dev, home_ino, home_chain_pins)
+             VALUES ('local-1', 'claude', 'org-1', 'local', 0, 1, 'local_harness', ?1, 1, 1, 1,
+               ?2, ?3, ?4)",
             (
-                chain.last().unwrap().0,
+                &home_path,
+                home_dev,
+                home_ino,
                 serde_json::to_string(&chain).unwrap(),
             ),
         );
-        assert_eq!(changed.unwrap(), 1);
+        assert_eq!(inserted.unwrap(), 1);
         let row = accounts::get(tx.sql(), "local-1").unwrap().unwrap();
         accounts::sync_routable_account_in_tx(tx, &row);
     })

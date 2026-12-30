@@ -3021,7 +3021,7 @@ async fn p1_boot_recovery_keeps_inconclusive_reads_pending_and_isolates_per_acco
 }
 
 #[tokio::test]
-async fn f292_f401_persisted_local_home_pins_catch_restart_swaps_and_backfill_legacy_rows() {
+async fn f292_f401_persisted_local_home_pins_catch_restart_swaps() {
     let env = Env::new("pool-f292-pin");
     let home = {
         let (pool, conn) = (env.pool(), env.open());
@@ -3080,33 +3080,6 @@ async fn f292_f401_persisted_local_home_pins_catch_restart_swaps_and_backfill_le
             handoff_artifact_id: None,
         }
     )));
-
-    // Unpinned row: first verification backfills all three columns without a generation bump.
-    let legacy_env = Env::new("pool-f292-legacy");
-    let (pool, conn) = (legacy_env.pool(), legacy_env.open());
-    let home = pool.prepare_local_home("claude", "legacy").unwrap();
-    conn.execute(
-        "INSERT INTO account_sources (account_id, provider, provider_account_id, source_kind,
-           priority, enabled, refresh_owner, home_path, generation, created_at_ms, updated_at_ms)
-         VALUES ('legacy', 'claude', 'org-legacy', 'local', 0, 0, 'local_harness', ?1, 1, 1, 1)",
-        params![home.to_string_lossy()],
-    )
-    .unwrap();
-    assert_eq!(pin_columns(&conn, "legacy"), (None, None, None));
-    pool.verify_local_home(&conn, "legacy").unwrap();
-    let (dev, ino, chain) = pin_columns(&conn, "legacy");
-    let (dev, ino) = (dev.expect("home_dev"), ino.expect("home_ino"));
-    let chain: Vec<(i64, i64)> =
-        serde_json::from_str(chain.as_deref().expect("home_chain_pins")).unwrap();
-    assert_eq!(chain.last(), Some(&(dev, ino)));
-    assert_eq!(row(&conn, "legacy").generation, 1);
-    drop(pool);
-
-    let pool = legacy_env.pool();
-    std::fs::remove_dir_all(&home).unwrap();
-    std::fs::create_dir(&home).unwrap();
-    set_mode(&home, 0o700);
-    assert!(replaced(pool.verify_local_home(&conn, "legacy")));
 }
 
 #[cfg(unix)]
