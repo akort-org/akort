@@ -39,7 +39,6 @@ pub fn consume_model_approval(
         "UPDATE model_approval_bindings AS b SET state = 'used', used_at_ms = ?11
          WHERE b.approval_id = ?1 AND b.state = 'approved' AND b.scope = 'once'
            AND b.requester_mission_id = ?9 AND b.requester_agent_id = ?10
-           AND b.requester_mission_id <> '' AND b.requester_agent_id <> ''
            AND b.role = ?2 AND b.route_spec = ?3 AND b.selected_model = ?4
            AND b.reasoning_effort = ?5 AND b.account_id = ?6
            AND b.account_generation = ?7 AND b.policy_revision = ?8

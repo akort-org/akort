@@ -14,7 +14,6 @@ use crate::import::ImportedThreadScope;
 use crate::state::ref_id;
 use crate::storage::codec;
 
-pub(crate) mod backfill;
 mod derived;
 mod sql;
 #[doc(hidden)]

@@ -26,7 +26,7 @@ impl RefRole {
     }
 }
 
-/// Every stored column computed from a row's body; live writes and the 0020 backfill share it.
+/// Every stored column computed from a row's body.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Columns<'a> {
     pub ordinal: i64,

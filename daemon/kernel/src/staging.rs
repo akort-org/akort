@@ -253,18 +253,6 @@ const CONSUMED_GRACE_MS: i64 = 60 * 60 * 1000;
 
 #[doc(hidden)]
 pub fn sweep_staged(tx: &mut Tx, now_ms: i64) -> Result<u64, Rejection> {
-    tx.sql
-        .execute(
-            "UPDATE staged_chunks SET staged_at_ms = ?1 WHERE staged_at_ms IS NULL",
-            params![now_ms],
-        )
-        .map_err(storage)?;
-    tx.sql
-        .execute(
-            "UPDATE staged_batches SET sealed_at_ms = ?1 WHERE sealed_at_ms IS NULL",
-            params![now_ms],
-        )
-        .map_err(storage)?;
     let idle_chunk_sets = batch_ids(
         tx,
         "SELECT DISTINCT c.batch_id FROM staged_chunks c

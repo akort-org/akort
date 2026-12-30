@@ -97,7 +97,7 @@ fn due(
     now_ms: i64,
     bounds: LogBounds,
 ) -> Result<PrunedBatch, DaemonError> {
-    let (logged_bytes, legacy_ms) = event_usage::read(sql)?;
+    let logged_bytes = event_usage::read(sql)?;
     let mut batch = PrunedBatch {
         pruned_through: bounds.pruned_through,
         logged_bytes,
@@ -111,7 +111,7 @@ fn due(
     let mut events = stmt.query(params![env, epoch, bounds.head as i64])?;
     while let Some(event) = events.next()? {
         let (cursor, bytes): (i64, i64) = (event.get(0)?, event.get(1)?);
-        let committed_ms = event.get::<_, Option<i64>>(2)?.unwrap_or(legacy_ms);
+        let committed_ms: i64 = event.get(2)?;
         let aged = now_ms.saturating_sub(committed_ms) > limits.max_age_ms;
         if !aged && batch.logged_bytes <= limits.max_logged_bytes {
             break;

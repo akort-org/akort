@@ -107,9 +107,6 @@ statements! {
            turn_id = excluded.turn_id, marker_id = excluded.marker_id,
            import_scope = excluded.import_scope, body = excluded.body,
            updated_cursor = excluded.updated_cursor, codec = excluded.codec";
-    INSERT_0020 = "INSERT INTO transcript_items
-           (id, thread_id, ordinal, turn_id, marker_id, import_scope, body, updated_cursor)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)";
     DELETE = "DELETE FROM transcript_items WHERE id = ?1";
     INSERT_REF = "INSERT INTO transcript_refs (ref_kind, ref_id, item_id) VALUES (?1, ?2, ?3)";
     DELETE_REFS = "DELETE FROM transcript_refs WHERE item_id = ?1";

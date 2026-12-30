@@ -43,7 +43,7 @@ pub fn row(id: &str, thread_id: &str, ordinal: u64) -> v1::TranscriptItem {
 #[doc(hidden)]
 pub fn ledger() -> Connection {
     let mut conn = Connection::open_in_memory().expect("open");
-    crate::storage::migrate_through(&mut conn, i64::MAX).expect("migrate");
+    crate::storage::migrate_schema(&mut conn).expect("migrate");
     conn
 }
 
