@@ -195,6 +195,19 @@ internal enum InboxFormat {
         }
     }
 
+    static func retiredIntentsSummary(_ host: PairedHostRecord) -> String {
+        if host.retiredIntentsUnreadable {
+            return render(
+                String(localized: "inbox.outbox.retired_intents_unreadable", table: "Inbox"),
+                ["host": host.envId]
+            )
+        }
+        return render(
+            String(localized: "inbox.outbox.retired_intents_summary", table: "Inbox"),
+            ["host": host.envId, "count": "\(host.retiredIntentCount)"]
+        )
+    }
+
     static func localizedHostStatus(_ status: HostStatus) -> String {
         switch status {
         case .ready:

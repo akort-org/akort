@@ -133,7 +133,8 @@ impl From<MobileRouteHop> for RouteHop {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum MobileHostStatus {
     Ready,
-    /// The host's TLS key changed without a signed rotation; pair again to re-confirm it.
+    /// The host's TLS key changed without a signed rotation, or this device lost its enrollment keys; pair
+    /// again to re-confirm it.
     ReconfirmRequired,
 }
 
@@ -167,8 +168,9 @@ pub struct MobileHost {
     pub status: MobileHostStatus,
     pub modes: MobileHostModes,
     /// Actions queued under an enrollment that re-confirmation replaced. They are never sent: review them
-    /// with `retired_intents` and cancel them with `discard_retired_intents`.
-    pub retired_intent_count: u64,
+    /// with `retired_intents` and cancel them with `discard_retired_intents`. `None` when they cannot be
+    /// read, so unsent messages may exist; `retired_intents` then returns the storage error.
+    pub retired_intent_count: Option<u64>,
 }
 
 /// A pairing the origin has authenticated but not enrolled: `confirm_pairing` enrolls `device_id`, and
@@ -397,7 +399,7 @@ impl StoredHost {
         }
     }
 
-    fn record(&self, retired_intent_count: u64) -> MobileHost {
+    fn record(&self, retired_intent_count: Option<u64>) -> MobileHost {
         MobileHost {
             env_id: self.env_id.clone(),
             address: self.direct_address(),
@@ -407,7 +409,7 @@ impl StoredHost {
             spki_fingerprint: spki_fingerprint(&self.spki_sha256),
             scopes: self.scopes.clone(),
             paired_at_ms: self.paired_at_ms,
-            status: if self.needs_reconfirm {
+            status: if self.needs_reconfirm || self.keys().is_err() {
                 MobileHostStatus::ReconfirmRequired
             } else {
                 MobileHostStatus::Ready
@@ -657,6 +659,8 @@ impl MobileHosts {
     /// stored environment re-confirms it and keeps its mode settings. After a transport error the
     /// pairing stays pending and `confirm_pairing` can be called again.
     pub fn confirm_pairing(&self, pending_id: String) -> Result<MobileHost, MobileError> {
+        // The origin must not enroll a device this store could not save.
+        drop(self.current()?);
         let mut pending = self
             .inner
             .lock()
@@ -755,19 +759,21 @@ impl MobileHosts {
         self.inner.lock().pending.remove(&pending_id);
     }
 
-    pub fn hosts(&self) -> Vec<MobileHost> {
-        self.current()
+    pub fn hosts(&self) -> Result<Vec<MobileHost>, MobileError> {
+        Ok(self
+            .current()?
             .hosts
             .values()
             .map(|host| self.record_of(host))
-            .collect()
+            .collect())
     }
 
-    pub fn host(&self, env_id: String) -> Option<MobileHost> {
-        self.current()
+    pub fn host(&self, env_id: String) -> Result<Option<MobileHost>, MobileError> {
+        Ok(self
+            .current()?
             .hosts
             .get(&env_id)
-            .map(|host| self.record_of(host))
+            .map(|host| self.record_of(host)))
     }
 
     /// Removes the host, its credentials and its mode settings from this device, and closes its sessions.
@@ -830,7 +836,7 @@ impl MobileHosts {
     /// current device: review them, then cancel them with `discard_retired_intents`.
     pub fn retired_intents(&self, env_id: String) -> Result<Vec<MobileOutboxEntry>, MobileError> {
         let retired = self
-            .current()
+            .current()?
             .hosts
             .get(&env_id)
             .map(|host| host.retired_device_ids.clone())
@@ -1068,7 +1074,7 @@ impl MobileHosts {
     fn dial_spec(&self, env_id: &str) -> Result<Dial, MobileError> {
         // Read before the hosts: a change in between makes this dial stale, never the other way round.
         let generation = self.store.lock().generation(env_id);
-        let inner = self.current();
+        let inner = self.current()?;
         let host = inner
             .hosts
             .get(env_id)
@@ -1209,26 +1215,25 @@ impl MobileHosts {
     }
 
     /// The hosts as the store has them: reloaded from disk so a change another handle made is seen.
-    fn current(&self) -> parking_lot::MutexGuard<'_, Inner> {
+    fn current(&self) -> Result<parking_lot::MutexGuard<'_, Inner>, MobileError> {
         let _store = self.hosts_path.as_ref().map(|_| self.store.lock());
         let mut inner = self.inner.lock();
-        if let Some(path) = &self.hosts_path
-            && let Ok(hosts) = load_hosts_with_secrets(
+        if let Some(path) = &self.hosts_path {
+            inner.hosts = load_hosts_with_secrets(
                 path,
                 &self.principal_id,
                 &self.device_id,
                 self.secret_store.as_ref(),
-            )
-        {
-            inner.hosts = hosts;
+            )?;
         }
-        inner
+        Ok(inner)
     }
 
     fn record_of(&self, host: &StoredHost) -> MobileHost {
         let queued = self
             .retired_entries(&host.env_id, &host.retired_device_ids)
-            .map_or(0, |entries| entries.len() as u64);
+            .ok()
+            .map(|entries| entries.len() as u64);
         host.record(queued)
     }
 
@@ -1341,6 +1346,7 @@ impl MobileHosts {
         route: PairRoute,
         home_env_id: String,
     ) -> Result<MobilePendingPairing, MobileError> {
+        drop(self.current()?);
         let keys = Arc::new(DeviceKeys::generate().map_err(|e| MobileError::Internal {
             message: format!("generate device keys: {e}"),
         })?);
@@ -1366,7 +1372,7 @@ impl MobileHosts {
             PairRoute::Direct(address) => Some(address.clone()),
             PairRoute::Coordination(_) => None,
         };
-        let mut inner = self.current();
+        let mut inner = self.current()?;
         let existing = inner.hosts.get(&context.origin_env_id);
         let record = MobilePendingPairing {
             pending_id: Uuid::now_v7().to_string(),
@@ -2220,7 +2226,7 @@ mod tests {
         assert_eq!(pending.spki_fingerprint.as_deref().map(str::len), Some(24));
         assert!(pending.confirm_by_ms > now_ms() && !pending.replaces_existing);
         assert!(
-            fx.hosts.hosts().is_empty(),
+            fx.hosts.hosts().unwrap().is_empty(),
             "nothing is stored before confirmation"
         );
         assert!(matches!(
@@ -2257,12 +2263,12 @@ mod tests {
         let fx = fixture();
         let pending = fx.pair_qr();
         fx.hosts.reject_pairing(pending.pending_id.clone());
-        assert!(fx.hosts.hosts().is_empty());
+        assert!(fx.hosts.hosts().unwrap().is_empty());
         assert!(matches!(
             fx.hosts.confirm_pairing(pending.pending_id),
             Err(MobileError::NotFound { .. })
         ));
-        assert!(fx.hosts.host(pending.env_id).is_none());
+        assert!(fx.hosts.host(pending.env_id).unwrap().is_none());
         fx.paired();
     }
 
@@ -2280,7 +2286,7 @@ mod tests {
                 failure: MobilePairingFailure::Expired
             }
         );
-        assert!(fx.hosts.hosts().is_empty());
+        assert!(fx.hosts.hosts().unwrap().is_empty());
     }
 
     #[test]
@@ -2300,7 +2306,7 @@ mod tests {
                 failure: MobilePairingFailure::Expired
             }
         );
-        assert!(fx.hosts.hosts().is_empty());
+        assert!(fx.hosts.hosts().unwrap().is_empty());
         fx.paired();
     }
 
@@ -2372,7 +2378,7 @@ mod tests {
                 failure: MobilePairingFailure::NotFound
             }
         );
-        assert!(fx.hosts.hosts().is_empty());
+        assert!(fx.hosts.hosts().unwrap().is_empty());
     }
 
     #[test]
@@ -2401,7 +2407,12 @@ mod tests {
             );
         }
         assert_eq!(
-            fx.hosts.host(env.clone()).unwrap().modes.public_endpoint,
+            fx.hosts
+                .host(env.clone())
+                .unwrap()
+                .unwrap()
+                .modes
+                .public_endpoint,
             None
         );
 
@@ -2495,7 +2506,10 @@ mod tests {
         ] {
             assert!(fx.hosts.set_route_order(env.clone(), bad).is_err());
         }
-        assert_eq!(fx.hosts.host(env).unwrap().modes.order, swapped.order);
+        assert_eq!(
+            fx.hosts.host(env).unwrap().unwrap().modes.order,
+            swapped.order
+        );
     }
 
     #[test]
@@ -2507,7 +2521,7 @@ mod tests {
             .unwrap();
         let session = fx.hosts.connect_host(env.clone()).expect("connect");
         assert_eq!(fx.dialer.connects.load(Ordering::SeqCst), 1);
-        let hops = fx.hosts.host(env.clone()).unwrap().modes.hops;
+        let hops = fx.hosts.host(env.clone()).unwrap().unwrap().modes.hops;
         session
             .set_remote_route(env, hops)
             .expect("route is accepted again");
@@ -2534,7 +2548,7 @@ mod tests {
             "a host that needs re-confirming keeps no session"
         );
         assert_eq!(
-            fx.hosts.host(env.clone()).unwrap().status,
+            fx.hosts.host(env.clone()).unwrap().unwrap().status,
             MobileHostStatus::ReconfirmRequired
         );
         let dialed = fx.dialer.connects.load(Ordering::SeqCst);
@@ -2578,7 +2592,7 @@ mod tests {
         let env = fx.paired().env_id;
         let pending = fx.pair_qr_for_existing(&env);
         fx.hosts.forget_host(env.clone()).unwrap();
-        assert!(fx.hosts.hosts().is_empty());
+        assert!(fx.hosts.hosts().unwrap().is_empty());
         for outcome in [
             fx.hosts.connect_host(env.clone()).map(drop),
             fx.hosts.retired_intents(env.clone()).map(drop),
@@ -2617,7 +2631,10 @@ mod tests {
         drop(first);
 
         let second = open(Some(&dir), &dialer);
-        let host = second.host(env.clone()).expect("host survives a restart");
+        let host = second
+            .host(env.clone())
+            .unwrap()
+            .expect("host survives a restart");
         assert_eq!(
             host.device_fingerprint, fingerprint,
             "and so do its enrollment keys"
@@ -2633,7 +2650,7 @@ mod tests {
         second.forget_host(env.clone()).unwrap();
         drop(second);
         assert!(
-            open(Some(&dir), &dialer).host(env).is_none(),
+            open(Some(&dir), &dialer).host(env).unwrap().is_none(),
             "forgetting persists"
         );
 
@@ -2751,7 +2768,7 @@ mod tests {
             .lock()
             .hosts
             .insert(env.clone(), relay_only_host(&env));
-        let before = fx.hosts.host(env.clone()).unwrap().modes;
+        let before = fx.hosts.host(env.clone()).unwrap().unwrap().modes;
 
         let enable = fx.hosts.enable_direct_public(
             env.clone(),
@@ -2764,7 +2781,7 @@ mod tests {
             fx.hosts.disable_coordination(env.clone()),
             Err(MobileError::InvalidArgument { .. })
         ));
-        assert_eq!(fx.hosts.host(env.clone()).unwrap().modes, before);
+        assert_eq!(fx.hosts.host(env.clone()).unwrap().unwrap().modes, before);
 
         // Data written before this rule: a Mode 3 entry the host cannot dial is not a route to fall back on.
         {
@@ -2800,7 +2817,7 @@ mod tests {
             .lock()
             .hosts
             .insert(env.clone(), relay_only_host(&env));
-        let host = fx.hosts.host(env.clone()).unwrap();
+        let host = fx.hosts.host(env.clone()).unwrap().unwrap();
         assert_eq!((host.address, host.spki_fingerprint), (None, None));
         assert_eq!(host.modes.direct_endpoint, None);
         assert_eq!(host.modes.hops.len(), 1);
@@ -2908,6 +2925,7 @@ mod tests {
             .expect("b sees a's host through the shared store");
         let reopened = open(Some(&dir), &dialer)
             .host(env)
+            .unwrap()
             .expect("both changes persisted");
         assert_eq!(reopened.device_id, first.device_id);
         assert_eq!(
@@ -3045,7 +3063,7 @@ mod tests {
         let hosts = open(Some(&dir), &dialer);
         let first = pair_via(&hosts, &dialer);
         let env = first.env_id.clone();
-        assert_eq!(first.retired_intent_count, 0);
+        assert_eq!(first.retired_intent_count, Some(0));
 
         let old = hosts.connect_host(env.clone()).unwrap();
         old.set_offline(true);
@@ -3064,8 +3082,15 @@ mod tests {
             old.is_closed(),
             "re-confirming closes the old enrollment's sessions"
         );
-        assert_eq!(second.retired_intent_count, 1);
-        assert_eq!(hosts.host(env.clone()).unwrap().retired_intent_count, 1);
+        assert_eq!(second.retired_intent_count, Some(1));
+        assert_eq!(
+            hosts
+                .host(env.clone())
+                .unwrap()
+                .unwrap()
+                .retired_intent_count,
+            Some(1)
+        );
 
         let session = hosts.connect_host(env.clone()).unwrap();
         assert_eq!(session.scope().device_id, second.device_id);
@@ -3093,7 +3118,14 @@ mod tests {
                 .unwrap(),
             0
         );
-        assert_eq!(hosts.host(env.clone()).unwrap().retired_intent_count, 1);
+        assert_eq!(
+            hosts
+                .host(env.clone())
+                .unwrap()
+                .unwrap()
+                .retired_intent_count,
+            Some(1)
+        );
 
         let id = retired[0].client_request_id.clone();
         assert_eq!(
@@ -3103,7 +3135,14 @@ mod tests {
             1
         );
         assert!(hosts.retired_intents(env.clone()).unwrap().is_empty());
-        assert_eq!(hosts.host(env.clone()).unwrap().retired_intent_count, 0);
+        assert_eq!(
+            hosts
+                .host(env.clone())
+                .unwrap()
+                .unwrap()
+                .retired_intent_count,
+            Some(0)
+        );
         assert_eq!(hosts.discard_retired_intents(env, vec![id]).unwrap(), 0);
         let _ = fs::remove_dir_all(dir);
     }
@@ -3248,7 +3287,10 @@ mod tests {
                 .is_empty(),
             "the intent cannot resurrect the discarded request"
         );
-        assert_eq!(fx.hosts.host(env).unwrap().retired_intent_count, 0);
+        assert_eq!(
+            fx.hosts.host(env).unwrap().unwrap().retired_intent_count,
+            Some(0)
+        );
     }
 
     #[test]
@@ -3274,7 +3316,7 @@ mod tests {
         assert!(matches!(error, MobileError::PinMismatch { .. }));
 
         assert_eq!(
-            hosts.host(env).unwrap().status,
+            hosts.host(env).unwrap().unwrap().status,
             MobileHostStatus::Ready,
             "the old dial's verdict is not about the new enrollment"
         );
@@ -3351,7 +3393,7 @@ mod tests {
         let second = confirm(&fx.hosts, pending.pending_id);
         assert_ne!(second.device_id, first.device_id);
         assert!(old.is_closed());
-        assert_eq!(second.retired_intent_count, 2);
+        assert_eq!(second.retired_intent_count, Some(2));
 
         let retired = fx.hosts.retired_intents(env.clone()).unwrap();
         assert_eq!(
@@ -3380,7 +3422,10 @@ mod tests {
             2
         );
         assert!(fx.hosts.retired_intents(env.clone()).unwrap().is_empty());
-        assert_eq!(fx.hosts.host(env).unwrap().retired_intent_count, 0);
+        assert_eq!(
+            fx.hosts.host(env).unwrap().unwrap().retired_intent_count,
+            Some(0)
+        );
     }
 
     fn stored_rotation(fx: &Fixture, env: &str) -> (u64, u64, Vec<u8>) {
@@ -3683,7 +3728,7 @@ mod tests {
             .unwrap();
         let err = hosts.confirm_pairing(pending.pending_id).unwrap_err();
         assert!(matches!(err, MobileError::Storage { .. }));
-        assert!(hosts.hosts().is_empty());
+        assert!(hosts.hosts().unwrap().is_empty());
         let hosts_file = dir.join(format!(
             "hosts__{}__{}.json",
             file_key(PRINCIPAL),
@@ -3761,7 +3806,118 @@ mod tests {
         );
 
         fs::write(&hosts_file, serde_json::to_vec(&written).unwrap()).unwrap();
-        assert!(open(Some(&dir), &dialer).host(env).is_some());
+        assert!(open(Some(&dir), &dialer).host(env).unwrap().is_some());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_open_handle_refuses_a_hosts_file_that_became_undecodable() {
+        let dir = temp_dir();
+        let dialer = fixture().dialer;
+        let hosts = open(Some(&dir), &dialer);
+        let env = pair_via(&hosts, &dialer).env_id;
+        let offer = fixture_offer(&dialer);
+        let pending = hosts
+            .begin_pairing_qr(qr_text(offer.qr.as_ref().unwrap()), ADDRESS.to_owned())
+            .unwrap();
+        let hosts_file = dir.join(format!(
+            "hosts__{}__{}.json",
+            file_key(PRINCIPAL),
+            file_key(DEVICE)
+        ));
+        let good = fs::read(&hosts_file).unwrap();
+        fs::write(&hosts_file, b"{").unwrap();
+
+        let pairs = dialer.pairs.load(Ordering::SeqCst);
+        for refused in [
+            hosts.hosts().map(drop),
+            hosts.host(env.clone()).map(drop),
+            hosts.connect_host(env.clone()).map(drop),
+            hosts.retired_intents(env.clone()).map(drop),
+            hosts
+                .begin_pairing_qr(qr_text(offer.qr.as_ref().unwrap()), ADDRESS.to_owned())
+                .map(drop),
+            hosts.confirm_pairing(pending.pending_id.clone()).map(drop),
+        ] {
+            assert!(
+                matches!(&refused, Err(MobileError::Storage { message }) if message.contains("decode")),
+                "{refused:?}"
+            );
+        }
+        assert_eq!(
+            dialer.connects.load(Ordering::SeqCst),
+            0,
+            "nothing is dialled"
+        );
+        assert_eq!(dialer.pairs.load(Ordering::SeqCst), pairs);
+
+        fs::write(&hosts_file, good).unwrap();
+        assert!(hosts.host(env).unwrap().is_some());
+        hosts
+            .confirm_pairing(pending.pending_id)
+            .expect("a refused confirm keeps the pairing pending");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_undecodable_retired_outbox_is_reported_as_unreadable() {
+        let dir = temp_dir();
+        let dialer = fixture().dialer;
+        let hosts = open(Some(&dir), &dialer);
+        let first = pair_via(&hosts, &dialer);
+        let env = first.env_id;
+        let outbox = MobileDeviceStorage::scope_file(
+            &dir,
+            &DeviceScope {
+                environment_id: env.clone(),
+                principal_id: PRINCIPAL.to_owned(),
+                device_id: first.device_id,
+            },
+        );
+        fs::write(&outbox, b"{").unwrap();
+
+        assert_eq!(pair_via(&hosts, &dialer).retired_intent_count, None);
+        assert_eq!(
+            hosts
+                .host(env.clone())
+                .unwrap()
+                .unwrap()
+                .retired_intent_count,
+            None
+        );
+        assert_eq!(hosts.hosts().unwrap()[0].retired_intent_count, None);
+        assert!(matches!(
+            hosts.retired_intents(env.clone()),
+            Err(MobileError::Storage { .. })
+        ));
+
+        fs::remove_file(&outbox).unwrap();
+        assert_eq!(
+            hosts.host(env).unwrap().unwrap().retired_intent_count,
+            Some(0)
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_host_without_its_enrollment_keys_needs_reconfirmation() {
+        let dir = temp_dir();
+        let dialer = fixture().dialer;
+        let host = pair_via(&open(Some(&dir), &dialer), &dialer);
+        assert_eq!(host.status, MobileHostStatus::Ready);
+        let without_secrets = MobileHosts::open_with(
+            Some(dir.to_string_lossy().into_owned()),
+            DEVICE.to_owned(),
+            PRINCIPAL.to_owned(),
+            "Pixel 9".to_owned(),
+            Arc::new(InMemorySecretStore::new()),
+            dialer,
+        )
+        .unwrap();
+        assert_eq!(
+            without_secrets.host(host.env_id).unwrap().unwrap().status,
+            MobileHostStatus::ReconfirmRequired
+        );
         let _ = fs::remove_dir_all(dir);
     }
 

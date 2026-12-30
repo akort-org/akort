@@ -348,7 +348,7 @@ fun PairedHostCard(
                 )
             }
 
-            if (host.retiredIntentCount > 0L) {
+            if (host.hasRetiredIntents) {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -358,7 +358,11 @@ fun PairedHostCard(
                     verticalArrangement = Arrangement.spacedBy(2.dp)
                 ) {
                     Text(
-                        text = stringResource(R.string.settings_host_retired_intents, host.retiredIntentCount.toInt()),
+                        text = if (host.retiredIntentsUnreadable) {
+                            stringResource(R.string.inbox_retired_unreadable, host.envId)
+                        } else {
+                            stringResource(R.string.settings_host_retired_intents, host.retiredIntentCount.toInt())
+                        },
                         style = MaterialTheme.typography.labelMedium,
                         color = AkortColors.Reconnect
                     )

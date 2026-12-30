@@ -2468,7 +2468,14 @@ fn discard_retired_intents_with_no_ids_keeps_the_warning_until_ids_are_passed() 
         Box::new(InMemorySecretStore::new()),
     )
     .unwrap();
-    assert_eq!(hosts.host(env.to_owned()).unwrap().retired_intent_count, 1);
+    assert_eq!(
+        hosts
+            .host(env.to_owned())
+            .unwrap()
+            .unwrap()
+            .retired_intent_count,
+        Some(1)
+    );
     let before = hosts.retired_intents(env.to_owned()).unwrap();
     assert_eq!(before.len(), 1);
     assert_eq!(before[0].client_request_id, queued.client_request_id);
@@ -2480,7 +2487,14 @@ fn discard_retired_intents_with_no_ids_keeps_the_warning_until_ids_are_passed() 
         0
     );
     assert_eq!(hosts.retired_intents(env.to_owned()).unwrap(), before);
-    assert_eq!(hosts.host(env.to_owned()).unwrap().retired_intent_count, 1);
+    assert_eq!(
+        hosts
+            .host(env.to_owned())
+            .unwrap()
+            .unwrap()
+            .retired_intent_count,
+        Some(1)
+    );
 
     let ids = before.into_iter().map(|e| e.client_request_id).collect();
     assert_eq!(
@@ -2488,7 +2502,14 @@ fn discard_retired_intents_with_no_ids_keeps_the_warning_until_ids_are_passed() 
         1
     );
     assert!(hosts.retired_intents(env.to_owned()).unwrap().is_empty());
-    assert_eq!(hosts.host(env.to_owned()).unwrap().retired_intent_count, 0);
+    assert_eq!(
+        hosts
+            .host(env.to_owned())
+            .unwrap()
+            .unwrap()
+            .retired_intent_count,
+        Some(0)
+    );
     let _ = std::fs::remove_dir_all(dir);
 }
 
