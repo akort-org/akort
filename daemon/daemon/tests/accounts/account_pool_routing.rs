@@ -710,7 +710,6 @@ mod claude_quota {
     use akort_daemon::harness::settle::FanOut;
     use akort_daemon::mcp::advisories::{CommandSample, UsageSample};
     use akort_daemon::process::ProcfsHost;
-    use akort_daemon::telemetry::UsageCallWriter;
     use akort_daemon::{AkortDaemon, DaemonConfig};
     use parking_lot::Mutex;
 
@@ -894,10 +893,7 @@ exit 0
 
         let settled = Arc::new(Settled::default());
         let observer: Arc<dyn TurnObserver> = Arc::new(FanOut(vec![
-            Arc::new(UsageRecorder::new(
-                daemon.clone(),
-                Arc::new(UsageCallWriter::new(daemon.clone())),
-            )),
+            Arc::new(UsageRecorder::new(daemon.clone())),
             settled.clone(),
         ]));
         let claude = ClaudeCli::new(

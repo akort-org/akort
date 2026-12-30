@@ -50,7 +50,3 @@ pub(crate) mod session_store {
 mod providers {
     pub(crate) use {akort_provider_types as types, akort_providers as core};
 }
-mod telemetry {
-    pub(crate) use akort_daemon_kernel::telemetry::*;
-    pub(crate) use akort_daemon_mission::usage_record::usage_call_for;
-}

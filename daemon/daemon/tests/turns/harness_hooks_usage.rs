@@ -16,7 +16,6 @@ use akort_daemon::harness::settle::{FanOut, SettlementBridge, TurnLedger};
 use akort_daemon::mcp::advisories::{AdvisoryTracker, CommandSample, UsageSample};
 use akort_daemon::mission::rotation::RotationSink;
 use akort_daemon::state::AgentMeta;
-use akort_daemon::telemetry::UsageCallWriter;
 use akort_daemon::{AkortDaemon, Io, v1};
 use axum::Router;
 use axum::body::Body;
@@ -280,7 +279,7 @@ struct Rig {
 }
 
 impl Rig {
-    /// The production observer chain from `akortd`: advisories, the turn ledger owning attempt usage, and the H1 recorder.
+    /// The production observer chain from `akortd`: advisories, the turn ledger owning attempt usage, and the quota recorder.
     async fn new(script: Vec<(u64, u64)>) -> Self {
         let dir = TestDir::new("hooks-usage");
         let daemon = open_plain(&dir, ids::ENV_LOCAL, clock());
@@ -292,10 +291,7 @@ impl Rig {
         let observer = FanOut(vec![
             Arc::new(AdvisoryBridge::new(daemon.clone(), tracker)),
             Arc::new(SettlementBridge::new(ledger.clone())),
-            Arc::new(UsageRecorder::new(
-                daemon.clone(),
-                Arc::new(UsageCallWriter::new(daemon.clone())),
-            )),
+            Arc::new(UsageRecorder::new(daemon.clone())),
             Arc::new(Settled(tx)),
         ]);
         let adapter = LocalOpenAiV1::new(LocalV1Config {

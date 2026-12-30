@@ -88,11 +88,6 @@ pub struct UsageCall {
     pub occurred_at: DateTime<Utc>,
 }
 
-/// Receives per-call usage from the harness (hook H1).
-pub trait UsageCallSink: Send + Sync {
-    fn record_usage_call(&self, call: &UsageCall);
-}
-
 /// The receipt identity a command is deduplicated on (`receipts` uniqueness).
 #[derive(Debug, Clone, Copy)]
 pub struct ReceiptKey<'a> {

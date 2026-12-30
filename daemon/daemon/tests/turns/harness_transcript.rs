@@ -1330,29 +1330,16 @@ async fn rolled_back_tick_leaves_neither_usage_nor_watermark() {
 }
 
 #[tokio::test]
-async fn usage_recorder_leaves_attempt_keyed_samples_to_the_ledger() {
+async fn usage_recorder_writes_no_usage_rows() {
     let rig = rig("tr-usage-owner");
     let attempt = rig.accounted("intent-usage").await;
-    let (done, mut landed) = tokio::sync::mpsc::unbounded_channel();
-    let recorder = UsageRecorder::new(
-        rig.daemon.clone(),
-        Arc::new(
-            akort_daemon::telemetry::UsageCallWriter::new(rig.daemon.clone()).with_completion(done),
-        ),
-    );
+    let recorder = UsageRecorder::new(rig.daemon.clone());
     recorder
         .on_attempt_usage(AGENT, &attempt, usage_sample("intent-usage", 42))
         .await;
     recorder.on_usage(AGENT, usage_sample("unkeyed", 1)).await;
-    let written = landed.recv().await.expect("un-keyed write committed");
 
-    let rows = rig.usage_rows();
-    assert_eq!(
-        rows.len(),
-        1,
-        "only the un-keyed sample is written asynchronously"
-    );
-    assert_eq!(rows[0].0, written);
+    assert!(rig.usage_rows().is_empty(), "the turn ledger owns usage");
 }
 
 #[tokio::test]
