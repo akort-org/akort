@@ -6,9 +6,56 @@ slow-timeout = { period = "60s", terminate-after = 10 }
 budget = { max-threads = 1 }
 owner-pipe = { max-threads = 1 }
 
-# Tests with time or heap limits run one by one, so they start first; the excluded test measures neither.
+# Tests with time, heap or RSS limits run one by one, so they start first; exclude a test only if it asserts none.
 [[profile.default.overrides]]
-filter = 'package(akort-daemon) & (binary(verify_streaming) | binary(updater_stage)) - test(=nonzero_git_diff_exit_is_diff_unavailable_and_an_rlimit_breach_is_a_memory_limit)'
+filter = '''
+package(akort-daemon) & (
+  (binary(verify_streaming) | binary(updater_stage))
+  - (binary(verify_streaming) & (
+    test(=rename_symlink_mode_submodule_binary_and_plus_lines_are_typed_entries)
+    | test(=plus_plus_plus_source_line_is_added_code_and_cannot_hide_a_following_marker)
+    | test(=rename_with_a_one_line_edit_is_one_added_line_and_checks_both_paths_against_the_scope)
+    | test(=dirty_working_tree_and_untouched_legacy_file_do_not_change_the_result)
+    | test(=committed_gitattributes_textconv_and_binary_markers_cannot_hide_additions)
+    | test(=literal_pathspec_characters_in_paths_are_taken_verbatim)
+    | test(=nonzero_git_diff_exit_is_diff_unavailable_and_an_rlimit_breach_is_a_memory_limit)
+    | test(=a_verify_command_that_writes_a_tracked_file_is_snapshot_mutated)
+    | test(=same_sha_retry_mints_a_new_attempt_id_and_stale_settles_are_rejected)
+    | test(=evidence_revision_survives_review_submit_and_bumps_only_on_head_change)
+    | test(=crash_between_manifest_fsync_and_commit_settles_exactly_once_on_recovery)
+    | test(=crash_recovery_of_a_superseded_attempt_is_discarded_as_stale)
+    | test(=out_of_scope_rename_path_settles_failed_through_the_daemon)
+    | test(=every_directory_a_first_attempt_creates_is_fsynced_with_its_parent)
+    | test(=a_manifest_metadata_error_keeps_the_claim_and_never_reruns)
+    | test(=the_orphan_gc_keeps_a_manifest_a_claimed_journal_references)
+  ))
+  - (binary(updater_stage) & (
+    test(=owner_update_status_succeeds)
+    | test(=empty_release_key_fails_closed_not_unsupported)
+    | test(=set_update_policy_round_trips_through_status)
+    | test(=tampered_signature_and_wrong_key_are_rejected_end_to_end)
+    | test(=downgrade_and_schema_below_current_are_rejected)
+    | test(=wrong_digest_is_rejected_and_leaves_no_staged_or_partial_artifact)
+    | test(=truncated_download_is_rejected_and_resumes_cleanly_on_retry)
+    | test(=oversized_download_content_length_and_insecure_redirect_are_rejected)
+    | test(=background_auto_stage_supports_opt_out_and_stages_when_enabled)
+    | test(=repeated_check_while_auto_staging_does_not_strand_verified_download)
+    | test(=stage_update_waiting_on_background_download_cannot_undo_cancel)
+    | test(=active_download_cancellation_stops_staging_and_cleans_artifacts)
+    | test(=non_owner_callers_are_rejected_on_all_update_rpcs)
+    | test(=stale_revision_and_replayed_commands_never_leak_side_effects)
+    | test(=desktop_only_apply_signed_anchor_exclusive_claim_and_settle)
+    | test(=daemon_apply_commits_verified_intent_and_dispatches_to_updater_activate)
+    | test(=desktop_claim_is_consumed_only_after_complete_and_reoffered_after_abort_or_crash)
+    | test(=a_desktop_that_swapped_before_crashing_recovers_by_installed_version)
+    | test(=desktop_apply_receipts_settle_on_completion_failure_and_supersede)
+    | test(=cancelling_a_desktop_apply_fails_its_receipt)
+    | test(=a_publish_failure_clears_once_recovery_materializes_the_handoff)
+    | test(=cancelling_another_version_keeps_the_pending_desktop_handoff)
+    | test(=cancelling_everything_removes_a_corrupt_desktop_handoff)
+  ))
+)
+'''
 test-group = 'budget'
 priority = 100
 

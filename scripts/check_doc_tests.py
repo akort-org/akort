@@ -6,6 +6,7 @@ Exit codes: 0 no such doc test, 1 violations, 2 broken input or Python older tha
 """
 
 import argparse
+import os
 import re
 import sys
 from pathlib import Path
@@ -19,8 +20,12 @@ HINT = (
 )
 SEPARATE_TARGETS = ("tests", "benches", "examples", "target", "src/bin", "src/main.rs", "build.rs")
 
-# A quick filter with false positives; only files it matches are read token by token.
-MAYBE_CODE = re.compile(rb"```|~~~|//[/!][^\n]*(?:[ ]{4}|\t)|/\*[*!]|\bdoc\s*=")
+# A quick filter with false positives, one pattern for each kind of doc because `re` is fast only with a fixed start.
+MAYBE_CODE = (
+    re.compile(rb"//[/!][^\n]*(?:```|~~~|[ ]{4}|\t)"),
+    re.compile(rb"/\*(?:!|\*(?![*/]))"),
+    re.compile(rb"doc(?<![\w.]doc)\s*=(?!=)"),
+)
 TOKEN = re.compile(
     r"""(?P<line>//[^\n]*)
     |(?P<block>/\*)
@@ -33,8 +38,20 @@ TOKEN = re.compile(
     |(?P<close>\])""",
     re.DOTALL | re.VERBOSE,
 )
+# TOKEN without what matters only in attributes; it begins with a plain character set, which `re` finds much faster.
+TOKEN_OUTSIDE = re.compile(
+    r"""[/"'\#](?:
+    (?<=/)(?:(?P<line>/[^\n]*)|(?P<block>\*))
+    |(?<=r["\#])(?:(?<!\w..)|(?<=[bc]..)(?<!\w...))(?:(?<=")|(?P<hashes>\#*)").*?"(?(hashes)\#(?P=hashes))
+    |(?<=")[^"\\]*+(?:\\.[^"\\]*+)*+"
+    |(?<=')(?:\\.[^'\n]*|[^\\'\n])'
+    |(?<=\#)(?P<attribute>!?\s*\[)
+    )""",
+    re.DOTALL | re.VERBOSE,
+)
 BLOCK_EDGE = re.compile(r"/\*|\*/")
 INCLUDE_STR = re.compile(r'\s*include_str!\s*[(\[{]\s*"([^"]+)"\s*,?\s*[)\]}]')
+MAYBE_PATH = re.compile(rb'#\[[^"\w]*path')
 OUTSIDE_FILE = re.compile(r'(?:#\[\s*path\s*=|\binclude!\s*\()\s*"([^"]+)"')
 FENCE = re.compile(r"(`{3,}|~{3,})(.*)$")
 LIST_MARKER = re.compile(r"([-*+]|\d{1,9}[.)])([ ]+|$)")
@@ -191,7 +208,7 @@ def scan_source(path, source):
         for number in doc_tests(unindented(done)):
             yield path, number, "this doc test never runs"
 
-    while match := TOKEN.search(source, position):
+    while match := (TOKEN if depth else TOKEN_OUTSIDE).search(source, position):
         start, end = match.span()
         between = source[position:start].strip()
         line += source.count("\n", counted, start)
@@ -200,7 +217,7 @@ def scan_source(path, source):
         outside = not depth
         fragment = fragment_kind = None
         if match["line"] is not None:
-            comment = match["line"]
+            comment = match[0]
             if comment.startswith(("///", "//!")) and not comment.startswith("////"):
                 fragment = (True, [Line(line, comment[3:].rstrip("\r"))])
                 fragment_kind = comment[2]
@@ -250,8 +267,12 @@ def scan_source(path, source):
 
 def source_files(folder):
     """The Rust files of a crate that its library can contain; those of other targets only when it names them."""
-    skipped = [folder / name for name in SEPARATE_TARGETS]
-    queue = [path for path in sorted(folder.rglob("*.rs")) if not any(path.is_relative_to(skip) for skip in skipped)]
+    skipped = {str(folder / name) for name in SEPARATE_TARGETS}
+    found = []
+    for parent, folders, files in os.walk(folder):
+        folders[:] = [name for name in folders if os.path.join(parent, name) not in skipped]
+        found += [os.path.join(parent, name) for name in folders + files if name.endswith(".rs")]
+    queue = [Path(path) for path in sorted(found, key=lambda path: path.split(os.sep)) if path not in skipped]
     seen = set(queue)
     while queue:
         path = queue.pop()
@@ -260,7 +281,7 @@ def source_files(folder):
         except OSError as error:
             raise BrokenInput(f"cannot read {path}: {error}") from error
         yield path, content
-        if b"path" in content or b"include!" in content:
+        if b"include!" in content or MAYBE_PATH.search(content):
             for named in OUTSIDE_FILE.findall(content.decode("utf-8", "replace")):
                 other = (path.parent / named).resolve()
                 if other not in seen and other.is_file():
@@ -304,7 +325,7 @@ def check(root):
         for file, number in generated_doc_tests(root, folder):
             violations.append(Violation(crate, path, file, number, "the doc test generated from this never runs"))
         for file, content in source_files(folder):
-            if not MAYBE_CODE.search(content):
+            if not any(pattern.search(content) for pattern in MAYBE_CODE):
                 continue
             try:
                 source = content.decode("utf-8")
