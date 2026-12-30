@@ -64,25 +64,6 @@ pub fn compressed_rows_holding(conn: &Connection, needle: &str) -> Result<i64, D
     Ok(found)
 }
 
-/// Rewrites the one stored snapshot through `edit`, as uncompressed text.
-pub fn edit_snapshot(conn: &Connection, edit: impl FnOnce(&mut serde_json::Value)) {
-    let (key, codec, stored): (String, i64, Vec<u8>) = conn
-        .query_row(
-            "SELECT key, codec, CAST(body AS BLOB) FROM state_snapshots",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
-        .expect("read snapshot");
-    let body = codec::decode(&"the snapshot", codec, &stored).expect("snapshot decodes");
-    let mut state = serde_json::from_slice(&body).expect("parse snapshot");
-    edit(&mut state);
-    let changed = conn.execute(
-        "UPDATE state_snapshots SET body = ?2, codec = 0 WHERE key = ?1",
-        params![key, state.to_string()],
-    );
-    assert_eq!(changed.expect("write snapshot"), 1);
-}
-
 /// A trigger that matches the snapshot's text would silently never fire on a compressed one.
 pub fn assert_snapshot_is_text(conn: &Connection) {
     let (kind, codec, len): (String, i64, i64) = conn
