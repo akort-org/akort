@@ -3083,6 +3083,15 @@ INSERT INTO orchestration_v2_projection_provider_sessions VALUES ('v2-ok', 'stop
     drop(conn);
 }
 
+fn add_t3_turns(dir: &Path) {
+    let conn = rusqlite::Connection::open(dir.join("statev2.sqlite")).expect("open t3 db");
+    conn.execute_batch(
+        "CREATE TABLE projection_turns (thread_id TEXT, turn_id TEXT, state TEXT);
+         INSERT INTO projection_turns VALUES ('t-ok', 'u1', 'completed'), ('t-turn', 'u3', 'pending');",
+    )
+    .expect("turns");
+}
+
 /// A T3 snapshot directory: `statev2.sqlite` plus MCP definitions in `settings.json` and `mcp.json`.
 fn t3_snapshot(dir: &Path, wal: bool) -> String {
     write_t3_db(&dir.join("statev2.sqlite"), wal);
@@ -3111,9 +3120,21 @@ fn sidecars(dir: &Path) -> Vec<String> {
 
 #[tokio::test]
 async fn t3_code_snapshot_imports_quiesced_threads_and_inert_mcp_without_touching_the_source() {
+    import_t3_snapshot(false).await;
+}
+
+#[tokio::test]
+async fn t3_code_snapshot_with_a_turns_table_imports_the_same() {
+    import_t3_snapshot(true).await;
+}
+
+async fn import_t3_snapshot(has_turns_table: bool) {
     let (_dir, daemon) = seeded("import-t3");
     let source = TestDir::new("import-t3-src");
     let root = t3_snapshot(source.path(), false);
+    if has_turns_table {
+        add_t3_turns(source.path());
+    }
     let before = tree_state(source.path());
 
     let id = import_id(&preview_as(&daemon, &owner(), "t3_code", &root).await);
