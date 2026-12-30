@@ -324,6 +324,7 @@ fn has_table(conn: &Connection, name: &str) -> bool {
 fn updater_state_json(update_id: Option<&str>, phase: v1::UpdatePhase) -> String {
     serde_json::json!({
         "revision": 4,
+        "cancel_epoch": 0,
         "policy": {
             "auto_check": true,
             "auto_stage": false,
@@ -332,8 +333,16 @@ fn updater_state_json(update_id: Option<&str>, phase: v1::UpdatePhase) -> String
             "manifest_url": null,
         },
         "phase": phase as i32,
+        "available": null,
+        "staged": null,
+        "progress": null,
+        "last_error": null,
+        "last_checked_at_ms": null,
         "active_update_id": update_id,
         "pending_target": update_id.map(|_| v1::UpdateApplyTarget::Daemon as i32),
+        "pending_desktop_handoff": null,
+        "pending_daemon_activation": null,
+        "pending_desktop_receipt": null,
     })
     .to_string()
 }

@@ -283,7 +283,7 @@ fn update_lock_state(dir: &Path) -> crate::updater::activate::UpdateLockState {
         pid: std::process::id(),
         started_at_ms: 0,
         activation_committed: false,
-        phase: Default::default(),
+        phase: crate::updater::activate::UpdateLockPhase::Draining,
         preflight_pid: None,
         pre_update_db_path: dir.join("pre"),
         pre_update_db_sha256: None,
