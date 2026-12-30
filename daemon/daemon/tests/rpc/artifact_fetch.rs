@@ -901,17 +901,18 @@ async fn fetch_resolves_verify_manifest_from_configured_manifest_root_with_conta
     shutdown(daemon);
 }
 
-fn design_json() -> Vec<u8> {
-    serde_json::to_vec(&serde_json::json!({
-        "schema_version": 1,
-        "name": "Map",
-        "tokens": { "colors": { "brand": "#3366ff" } },
-        "artboards": [{
-            "id": "home", "name": "Home", "x": 0, "y": 0, "width": 400, "height": 800,
-            "children": [{ "type": "rect", "id": "hero", "width": 100, "height": 50, "fill": "$brand" }]
-        }]
-    }))
-    .expect("design json")
+const DESIGN_PATH: &str = "design/map.akd";
+const DESIGN: &str = "frame \"Map\" id=\"home\" w=400 h=800 {\n}\n";
+
+/// Writes [`DESIGN`] into `repo` and returns the bundle that an attachment of it stores.
+fn write_design(repo: &std::path::Path) -> Vec<u8> {
+    std::fs::create_dir_all(repo.join("design")).expect("design dir");
+    std::fs::write(repo.join(DESIGN_PATH), DESIGN).expect("design file");
+    let files =
+        std::collections::BTreeMap::from([(DESIGN_PATH.to_owned(), DESIGN.as_bytes().to_vec())]);
+    akort_design_host::DesignBundle::new(DESIGN_PATH, files)
+        .expect("bundle")
+        .encode()
 }
 
 fn open_with_workspace(dir: &TestDir, repo: &std::path::Path) -> Arc<AkortDaemon> {
@@ -992,17 +993,14 @@ fn joined(chunks: &[v1::ArtifactChunk]) -> Vec<u8> {
 async fn native_design_artifact_ref_fetches_its_attached_snapshot() {
     let dir = TestDir::new("art-fetch-design");
     let repo = dir.path().join("repo");
-    std::fs::create_dir_all(repo.join("design")).expect("design dir");
-    let bytes = design_json();
-    let rel = "design/map.akort.design.json";
-    std::fs::write(repo.join(rel), &bytes).expect("design file");
+    let bytes = write_design(&repo);
     let digest = sha256_hex(&bytes);
     let daemon = open_with_workspace(&dir, &repo);
 
     let artifact = attach_and_read_gate(
         &daemon,
         "f715-native",
-        v1::attach_design_request::Source::Path(rel.into()),
+        v1::attach_design_request::Source::Path(DESIGN_PATH.into()),
         &digest,
     )
     .await;
@@ -1041,7 +1039,7 @@ async fn native_design_artifact_ref_fetches_its_attached_snapshot() {
     assert_eq!(mismatch.code(), Code::FailedPrecondition);
 
     // Editing the workspace after attach never changes what the ref serves.
-    std::fs::write(repo.join(rel), b"{\"edited\":true}").expect("edit workspace");
+    std::fs::write(repo.join(DESIGN_PATH), "edited").expect("edit workspace");
     let snapshot = collect_chunks(&daemon, &owner(), design_fetch(&artifact, None))
         .await
         .expect("snapshot survives workspace edit");
@@ -1060,16 +1058,13 @@ async fn native_design_artifact_ref_fetches_its_attached_snapshot() {
 async fn native_design_artifact_survives_restart() {
     let dir = TestDir::new("art-fetch-design-restart");
     let repo = dir.path().join("repo");
-    std::fs::create_dir_all(repo.join("design")).expect("design dir");
-    let bytes = design_json();
-    let rel = "design/map.akort.design.json";
-    std::fs::write(repo.join(rel), &bytes).expect("design file");
+    let bytes = write_design(&repo);
     let digest = sha256_hex(&bytes);
     let daemon = open_with_workspace(&dir, &repo);
     let artifact = attach_and_read_gate(
         &daemon,
         "f715-restart",
-        v1::attach_design_request::Source::Path(rel.into()),
+        v1::attach_design_request::Source::Path(DESIGN_PATH.into()),
         &digest,
     )
     .await;
@@ -1169,13 +1164,10 @@ async fn assert_fetches(daemon: &AkortDaemon, node_id: &str, rev: u64, bytes: &[
 async fn carried_design_revisions_fetch_the_attached_snapshot() {
     let dir = TestDir::new("art-fetch-design-carry");
     let repo = dir.path().join("repo");
-    std::fs::create_dir_all(repo.join("design")).expect("design dir");
-    let bytes = design_json();
-    let rel = "design/map.akort.design.json";
-    std::fs::write(repo.join(rel), &bytes).expect("design file");
+    let bytes = write_design(&repo);
     let digest = sha256_hex(&bytes);
     let daemon = open_with_workspace(&dir, &repo);
-    let source = || v1::attach_design_request::Source::Path(rel.into());
+    let source = || v1::attach_design_request::Source::Path(DESIGN_PATH.into());
 
     // Attach(1) -> Approve(1, in place) -> Revise(2) -> Approve(3).
     attach_and_read_gate(&daemon, "f715-approve", source(), &digest).await;
@@ -1209,7 +1201,7 @@ async fn carried_design_revisions_fetch_the_attached_snapshot() {
     assert_fetches(&daemon, "f715-waive", 3, &bytes).await;
 
     // Carried rows point at the immutable snapshot, across workspace edits and restart.
-    std::fs::write(repo.join(rel), b"{\"edited\":true}").expect("edit workspace");
+    std::fs::write(repo.join(DESIGN_PATH), "edited").expect("edit workspace");
     daemon.shutdown();
     drop(daemon);
     let reopened = open_with_workspace(&dir, &repo);
@@ -1223,10 +1215,7 @@ async fn carried_design_revisions_fetch_the_attached_snapshot() {
 async fn design_artifact_authz_ignores_node_ids_that_collide_with_principals() {
     let dir = TestDir::new("art-fetch-design-collide");
     let repo = dir.path().join("repo");
-    std::fs::create_dir_all(repo.join("design")).expect("design dir");
-    let bytes = design_json();
-    let rel = "design/map.akort.design.json";
-    std::fs::write(repo.join(rel), &bytes).expect("design file");
+    let bytes = write_design(&repo);
     let digest = sha256_hex(&bytes);
     let daemon = open_with_workspace(&dir, &repo);
     let search_agent_id = "agent-sr-root";
@@ -1238,7 +1227,7 @@ async fn design_artifact_authz_ignores_node_ids_that_collide_with_principals() {
         let artifact = attach_and_read_gate(
             &daemon,
             node_id,
-            v1::attach_design_request::Source::Path(rel.into()),
+            v1::attach_design_request::Source::Path(DESIGN_PATH.into()),
             &digest,
         )
         .await;

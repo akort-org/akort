@@ -1,0 +1,161 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! Which changes in a workspace close the gate, at each step that opens it.
+
+use akort_daemon::v1::{DesignGateState, IssueCode};
+
+use super::super::adopt_gate::{code, gate_check, ui_lane};
+use super::support::Workspace;
+
+const PAGE: &str = "design/pages/home.akd";
+const TOKENS: &str = "tokens \"Base\" modes=[light] {\n  color bg = #ffffff\n}\n";
+const FILES: [(&str, &str); 6] = [
+    ("design/akdesign.toml", "name = \"demo\"\n"),
+    (
+        PAGE,
+        "use \"tokens/base.akd\" as tok\nframe \"Home\" id=\"home\" w=100 h=100 {\n  image \"logo\" id=\"i0\" w=10 h=10\n}\n",
+    ),
+    ("design/tokens/base.akd", TOKENS),
+    ("design/assets/logo.png", "logo"),
+    ("design/assets/unused.png", "unused"),
+    ("design/pages/other.akd", "not even a design"),
+];
+
+/// What a file holds from now on; `None` removes it.
+type Change = (&'static str, Option<&'static str>);
+
+const CLOSING: [Change; 8] = [
+    (
+        "design/tokens/base.akd",
+        Some("tokens \"Base\" modes=[light] {\n  color bg = #000000\n}\n"),
+    ),
+    ("design/assets/logo.png", None),
+    ("design/assets/unused.png", None),
+    ("design/pages/akdesign.toml", Some("name = \"nearer\"\n")),
+    ("design/pages/home.akdesign", Some("twin of the page")),
+    ("design/tokens/base.akdesign", Some("twin of the component")),
+    ("design/preservation/fig-envelope.json", Some("{}")),
+    ("design/assets/logo.webp", Some("same stem")),
+];
+
+const UNRELATED: [Change; 5] = [
+    ("README.md", Some("new")),
+    ("design/pages/other.akd", Some("edited")),
+    ("design/pages/new.akd", Some("new")),
+    ("design/assets/unused.png", Some("edited")),
+    ("akdesign.toml", Some("name = \"outer\"\n")),
+];
+
+/// Makes the change and returns what takes it back.
+fn apply(workspace: &Workspace, (path, content): Change) -> impl FnOnce() + use<> {
+    let path = workspace.root.join(path);
+    let folder = path.parent().expect("parent").to_owned();
+    let is_new_folder = !folder.exists();
+    let before = path
+        .exists()
+        .then(|| std::fs::read(&path).expect("read before"));
+    match content {
+        Some(content) => {
+            std::fs::create_dir_all(&folder).expect("folder");
+            std::fs::write(&path, content).expect("change");
+        }
+        None => std::fs::remove_file(&path).expect("remove"),
+    }
+    move || {
+        match before {
+            Some(before) => std::fs::write(&path, before).expect("restore"),
+            None => std::fs::remove_file(&path).expect("remove again"),
+        }
+        if is_new_folder {
+            std::fs::remove_dir(&folder).expect("remove folder");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_change_that_affects_the_design_closes_every_step() {
+    let workspace = Workspace::new("gate-changes", &FILES);
+    let captured = workspace.capture(PAGE);
+    ui_lane(&workspace.daemon, "admitted").await;
+    ui_lane(&workspace.daemon, "attached").await;
+    workspace
+        .commit_attach("attached", PAGE, &captured)
+        .await
+        .expect("attach");
+    workspace.approved_lane("approved", PAGE, &captured).await;
+
+    for change in CLOSING {
+        let name = change.0;
+        assert_eq!(
+            workspace.gate_state("approved").await,
+            DesignGateState::Approved,
+            "before {name}"
+        );
+        let undo = apply(&workspace, change);
+
+        let attach = workspace
+            .commit_attach("admitted", PAGE, &captured)
+            .await
+            .expect_err(name);
+        assert_eq!(code(&attach), Some(IssueCode::RevisionConflict), "{name}");
+        let approval = workspace
+            .approve("attached", &captured)
+            .await
+            .expect_err(name);
+        assert_eq!(code(&approval), Some(IssueCode::RevisionConflict), "{name}");
+        let over_budget = workspace.launch(Some("approved")).await;
+        assert!(over_budget.is_empty(), "{name}: {over_budget:?}");
+        assert!(!workspace.is_running("approved"), "{name}");
+        let admission = gate_check(&workspace.daemon, "approved")
+            .await
+            .expect_err(name);
+        assert_eq!(code(&admission), Some(IssueCode::GateBlocked), "{name}");
+        assert_eq!(
+            workspace.gate_state("approved").await,
+            DesignGateState::Pending,
+            "{name}"
+        );
+        undo();
+    }
+    assert_every_step_opens(&workspace, &captured).await;
+}
+
+#[tokio::test]
+async fn an_unrelated_change_closes_nothing() {
+    let workspace = Workspace::new("gate-unrelated", &FILES);
+    let captured = workspace.capture(PAGE);
+    ui_lane(&workspace.daemon, "admitted").await;
+    ui_lane(&workspace.daemon, "attached").await;
+    workspace
+        .commit_attach("attached", PAGE, &captured)
+        .await
+        .expect("attach");
+    workspace.approved_lane("approved", PAGE, &captured).await;
+    for change in UNRELATED {
+        let _undo = apply(&workspace, change);
+        gate_check(&workspace.daemon, "approved")
+            .await
+            .expect(change.0);
+    }
+    assert_every_step_opens(&workspace, &captured).await;
+}
+
+async fn assert_every_step_opens(
+    workspace: &Workspace,
+    captured: &akort_design_host::CapturedDesign,
+) {
+    workspace
+        .commit_attach("admitted", PAGE, captured)
+        .await
+        .expect("attach");
+    workspace
+        .approve("attached", captured)
+        .await
+        .expect("approve");
+    assert_eq!(
+        workspace.gate_state("approved").await,
+        DesignGateState::Approved
+    );
+    assert!(workspace.launch(Some("approved")).await.is_empty());
+    assert!(workspace.is_running("approved"));
+    workspace.daemon.shutdown();
+}

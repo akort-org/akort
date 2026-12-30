@@ -34,7 +34,7 @@ fn evidence(dirty: &[&str]) -> AdoptEvidence {
     }
 }
 
-fn gate_target(id: &str) -> v1::Target {
+pub(super) fn gate_target(id: &str) -> v1::Target {
     gate::canonical_design_gate_target(&node(id)).expect("canonical design gate target")
 }
 
@@ -161,7 +161,7 @@ async fn grant(daemon: &AkortDaemon, id: &str, paths: &[&str]) {
     assert_accepted(&try_grant(daemon, id, paths).await);
 }
 
-async fn ui_lane(daemon: &AkortDaemon, id: &str) {
+pub(super) async fn ui_lane(daemon: &AkortDaemon, id: &str) {
     add_node(daemon, id, v1::PlanNodeKind::Lane).await;
     grant(daemon, id, &[&format!("web/src/{id}/Map.tsx")]).await;
 }
@@ -181,7 +181,7 @@ async fn run_client_lead(daemon: &AkortDaemon) {
     .expect("run client");
 }
 
-async fn host<R: Send + 'static>(
+pub(super) async fn host<R: Send + 'static>(
     daemon: &AkortDaemon,
     decide: impl FnOnce(&mut akort_daemon::storage::Tx) -> Result<R, Rejection> + Send + 'static,
 ) -> Result<R, Rejection> {
@@ -221,7 +221,7 @@ async fn adopt_as(
     .await
 }
 
-async fn gate_check(daemon: &AkortDaemon, node_id: &str) -> Result<(), Rejection> {
+pub(super) async fn gate_check(daemon: &AkortDaemon, node_id: &str) -> Result<(), Rejection> {
     let node_id = node_id.to_owned();
     host(daemon, move |tx| {
         let node = tx.get::<v1::PlanNode>(&node_id).cloned().expect("node");
@@ -246,7 +246,7 @@ async fn attach(daemon: &AkortDaemon, node_id: &str, digest: &str) -> u64 {
     .expect("attach design")
 }
 
-async fn approve(
+pub(super) async fn approve(
     daemon: &AkortDaemon,
     decider: Actor,
     node_id: &str,
@@ -304,11 +304,14 @@ async fn set_declared_files(daemon: &AkortDaemon, agent_id: &str, files: &[&str]
     .expect("declare files");
 }
 
-fn code(rejection: &Rejection) -> Option<IssueCode> {
+pub(super) fn code(rejection: &Rejection) -> Option<IssueCode> {
     rejection.code()
 }
 
-fn snapshot(daemon: &AkortDaemon, node_id: &str) -> (v1::PlanNode, bool, Option<String>) {
+pub(super) fn snapshot(
+    daemon: &AkortDaemon,
+    node_id: &str,
+) -> (v1::PlanNode, bool, Option<String>) {
     daemon.read(|s| {
         let meta = s.internal.nodes.get(node_id).expect("meta");
         (
@@ -839,12 +842,7 @@ async fn attach_accepts_only_a_lowercase_sha256_digest() {
     ] {
         let bad = bad.to_owned();
         let rejected = host(&daemon, move |tx| {
-            gate::attach_design(
-                tx,
-                "ui-d",
-                DesignSource::Path("design/map.akort.design.json"),
-                &bad,
-            )
+            gate::attach_design(tx, "ui-d", DesignSource::Path("design/map.akd"), &bad)
         })
         .await
         .expect_err("non-sha256 digest");
@@ -978,7 +976,10 @@ fn ui_globs_match_ui_sources_only() {
         "apps/landing/index.html",
         "src/styles/site.scss",
         "src/ui/button.rs",
-        "design/map.akort.design.json",
+        "design/map.akd",
+        "design/map.akdesign",
+        "design/map.fig",
+        "design/akdesign.toml",
     ] {
         assert!(gate::is_ui_path(path), "{path}");
     }
@@ -1009,27 +1010,17 @@ fn init_git_repo(dir: &std::path::Path) -> String {
     run(&["rev-parse", "HEAD"])
 }
 
-fn minimal_design_json() -> Vec<u8> {
-    serde_json::to_vec(&serde_json::json!({
-        "schema_version": 1,
-        "name": "Map",
-        "tokens": {
-            "colors": {"brand": "#3366ff"},
-            "spacing": {"md": 8},
-            "font_sizes": {"body": 16}
-        },
-        "artboards": [{
-            "id": "home", "name": "Home", "x": 0, "y": 0, "width": 400, "height": 800,
-            "fill": "#ffffff", "layout": "column", "gap": 10, "padding": 20,
-            "children": [
-                {"type": "rect", "id": "hero", "width": 100, "height": 50, "fill": "$brand"}
-            ]
-        }]
-    }))
-    .expect("json")
+const MINIMAL_DESIGN: &str = "frame \"Map\" id=\"home\" w=400 h=800 {\n}\n";
+
+/// Digest of the bundle that holds only `path`.
+fn design_digest(path: &str, source: &str) -> String {
+    let files = std::collections::BTreeMap::from([(path.to_owned(), source.as_bytes().to_vec())]);
+    akort_design_host::DesignBundle::new(path, files)
+        .expect("bundle")
+        .digest()
 }
 
-fn open_seeded_with_workspace(
+pub(super) fn open_seeded_with_workspace(
     dir: &TestDir,
     repo: &std::path::Path,
 ) -> std::sync::Arc<AkortDaemon> {
@@ -1114,10 +1105,9 @@ async fn design_gate_enforced_across_run_ready_adopt_agent_and_mcp_implement() {
     let dir = TestDir::new("gate-trifecta");
     let repo = dir.path().join("repo");
     let head = init_git_repo(&repo);
-    let design_bytes = minimal_design_json();
     std::fs::create_dir_all(repo.join("design")).expect("design dir");
-    std::fs::write(repo.join("design/map.akort.design.json"), &design_bytes).expect("design");
-    let digest = akort_daemon::design::engine::artifact_sha256(&design_bytes);
+    std::fs::write(repo.join("design/map.akd"), MINIMAL_DESIGN).expect("design");
+    let digest = design_digest("design/map.akd", MINIMAL_DESIGN);
 
     let daemon = open_seeded_with_workspace(&dir, &repo);
     ui_lane(&daemon, "ui-tri").await;
@@ -1204,7 +1194,7 @@ async fn design_gate_enforced_across_run_ready_adopt_agent_and_mcp_implement() {
             v1::AttachDesignRequest {
                 meta: meta(node("ui-tri"), 0),
                 source: Some(v1::attach_design_request::Source::Path(
-                    "design/map.akort.design.json".into(),
+                    "design/map.akd".into(),
                 )),
                 content_digest: OTHER_DIGEST.into(),
             },
@@ -1220,7 +1210,7 @@ async fn design_gate_enforced_across_run_ready_adopt_agent_and_mcp_implement() {
                 v1::AttachDesignRequest {
                     meta: meta(node(target_node), 0),
                     source: Some(v1::attach_design_request::Source::Path(
-                        "design/map.akort.design.json".into(),
+                        "design/map.akd".into(),
                     )),
                     content_digest: digest.clone(),
                 },
@@ -1335,10 +1325,9 @@ async fn owner_only_reverse_states_on_design_gate_close_and_reopen_the_gate() {
     let dir = TestDir::new("gate-reverse");
     let repo = dir.path().join("repo");
     let _head = init_git_repo(&repo);
-    let design_bytes = minimal_design_json();
     std::fs::create_dir_all(repo.join("design")).expect("design dir");
-    std::fs::write(repo.join("design/rev.akort.design.json"), &design_bytes).expect("design");
-    let digest = akort_daemon::design::engine::artifact_sha256(&design_bytes);
+    std::fs::write(repo.join("design/rev.akd"), MINIMAL_DESIGN).expect("design");
+    let digest = design_digest("design/rev.akd", MINIMAL_DESIGN);
 
     let daemon = open_seeded_with_workspace(&dir, &repo);
     ui_lane(&daemon, "ui-rev").await;
@@ -1349,7 +1338,7 @@ async fn owner_only_reverse_states_on_design_gate_close_and_reopen_the_gate() {
             v1::AttachDesignRequest {
                 meta: meta(node("ui-rev"), 0),
                 source: Some(v1::attach_design_request::Source::Path(
-                    "design/rev.akort.design.json".into(),
+                    "design/rev.akd".into(),
                 )),
                 content_digest: digest.clone(),
             },
@@ -2488,11 +2477,10 @@ async fn mutated_native_design_file_invalidates_approval_on_all_transitions_and_
     let dir = TestDir::new("p1-5-native-immutable");
     let repo = dir.path().join("repo");
     let _head = init_git_repo(&repo);
-    let design_bytes = minimal_design_json();
     std::fs::create_dir_all(repo.join("design")).expect("design dir");
-    let design_path = repo.join("design/live.akort.design.json");
-    std::fs::write(&design_path, &design_bytes).expect("write design");
-    let digest = akort_daemon::design::engine::artifact_sha256(&design_bytes);
+    let design_path = repo.join("design/live.akd");
+    std::fs::write(&design_path, MINIMAL_DESIGN).expect("write design");
+    let digest = design_digest("design/live.akd", MINIMAL_DESIGN);
 
     let daemon = open_seeded_with_workspace(&dir, &repo);
     ui_lane(&daemon, "ui-mut").await;
@@ -2503,7 +2491,7 @@ async fn mutated_native_design_file_invalidates_approval_on_all_transitions_and_
                 v1::AttachDesignRequest {
                     meta: meta(node("ui-mut"), 0),
                     source: Some(v1::attach_design_request::Source::Path(
-                        "design/live.akort.design.json".into(),
+                        "design/live.akd".into(),
                     )),
                     content_digest: digest.clone(),
                 },
@@ -2531,9 +2519,8 @@ async fn mutated_native_design_file_invalidates_approval_on_all_transitions_and_
         .expect("get before mutation");
     assert_eq!(before.state, Some(v1::DesignGateState::Approved as i32));
 
-    // Mutate the native `.akort.design.json` file on disk after approval!
-    let mut mutated = design_bytes;
-    mutated.push(b'\n');
+    // Mutate the native design file on disk after approval!
+    let mutated = format!("{MINIMAL_DESIGN}\n");
     std::fs::write(&design_path, &mutated).expect("mutate design");
 
     // GetDesignGate must no longer report Approved.
@@ -3031,12 +3018,10 @@ async fn native_approval_invalidated_on_set_project_repo_rebind() {
     let repo2 = dir.path().join("repo2");
     let _h1 = init_git_repo(&repo1);
     let _h2 = init_git_repo(&repo2);
-    let design_bytes = minimal_design_json();
-    let digest = akort_daemon::design::engine::artifact_sha256(&design_bytes);
+    let digest = design_digest("design/rebind.akd", MINIMAL_DESIGN);
     for repo in [&repo1, &repo2] {
         std::fs::create_dir_all(repo.join("design")).expect("design dir");
-        std::fs::write(repo.join("design/rebind.akort.design.json"), &design_bytes)
-            .expect("write design");
+        std::fs::write(repo.join("design/rebind.akd"), MINIMAL_DESIGN).expect("write design");
     }
 
     let daemon = open_seeded_with_workspace(&dir, &repo1);
@@ -3067,7 +3052,7 @@ async fn native_approval_invalidated_on_set_project_repo_rebind() {
                 v1::AttachDesignRequest {
                     meta: meta(node("ui-rebind"), 0),
                     source: Some(v1::attach_design_request::Source::Path(
-                        "design/rebind.akort.design.json".into(),
+                        "design/rebind.akd".into(),
                     )),
                     content_digest: digest.clone(),
                 },
@@ -3204,11 +3189,9 @@ async fn compaction_does_not_delete_prefix_sibling_native_meta_and_missing_root_
     let dir = TestDir::new("p1-4-prefix-and-failclosed");
     let repo = dir.path().join("repo");
     let _head = init_git_repo(&repo);
-    let design_bytes = minimal_design_json();
-    let digest = akort_daemon::design::engine::artifact_sha256(&design_bytes);
+    let digest = design_digest("design/sibling.akd", MINIMAL_DESIGN);
     std::fs::create_dir_all(repo.join("design")).expect("design dir");
-    std::fs::write(repo.join("design/sibling.akort.design.json"), &design_bytes)
-        .expect("write design");
+    std::fs::write(repo.join("design/sibling.akd"), MINIMAL_DESIGN).expect("write design");
 
     let daemon = open_seeded_with_workspace(&dir, &repo);
     ui_lane(&daemon, "n1").await;
@@ -3222,7 +3205,7 @@ async fn compaction_does_not_delete_prefix_sibling_native_meta_and_missing_root_
                     v1::AttachDesignRequest {
                         meta: meta(node(lane), 0),
                         source: Some(v1::attach_design_request::Source::Path(
-                            "design/sibling.akort.design.json".into(),
+                            "design/sibling.akd".into(),
                         )),
                         content_digest: digest.clone(),
                     },

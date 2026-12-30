@@ -24,6 +24,7 @@ akort-proto.workspace = true
 akort-accounts.workspace = true
 akort-chat-ux.workspace = true
 akort-daemon.workspace = true
+akort-design-host.workspace = true
 akort-mesh.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 tokio-stream.workspace = true

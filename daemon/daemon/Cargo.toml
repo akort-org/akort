@@ -91,6 +91,7 @@ akort-chat-ux.workspace = true
 # These features also keep tests off the OS keyring.
 akort-daemon-runtime = { workspace = true, features = ["mesh-test-hooks", "test-support"] }
 akort-client.workspace = true
+akort-design-host.workspace = true
 akort-rpc.workspace = true
 akort-test-alloc.workspace = true
 axum.workspace = true

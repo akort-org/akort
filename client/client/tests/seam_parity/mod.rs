@@ -543,7 +543,7 @@ impl Backend {
         }
     }
 
-    /// Writes a design file under `root`; Shadow, which has no disk, records its digest instead.
+    /// Writes a design file under `root`; Shadow, which has no disk, records its bundle digest instead.
     async fn put_design_file(&self, root: &std::path::Path, rel: &str, bytes: &[u8]) {
         let path = root.join(rel);
         std::fs::create_dir_all(path.parent().expect("parent")).expect("design dir");
@@ -552,7 +552,7 @@ impl Backend {
             controls
                 .inject(ScenarioInput::SeedDesignFile {
                     path: path.to_str().expect("utf8 design path").into(),
-                    content_digest: akort_daemon::design::engine::artifact_sha256(bytes),
+                    content_digest: design_digest(rel, bytes),
                     valid_json: true,
                 })
                 .await
@@ -8189,27 +8189,16 @@ async fn waive(b: &Backend, node_id: &str, reviewed: u64, reason: &str) -> W4 {
         .await)
 }
 
-fn minimal_design_json() -> Vec<u8> {
-    serde_json::to_vec(&serde_json::json!({
-        "schema_version": 1,
-        "name": "Map",
-        "tokens": {
-            "colors": {"brand": "#3366ff"},
-            "spacing": {"md": 8},
-            "font_sizes": {"body": 16}
-        },
-        "artboards": [{
-            "id": "home", "name": "Home", "x": 0, "y": 0, "width": 400, "height": 800,
-            "fill": "#ffffff", "layout": "column", "gap": 10, "padding": 20,
-            "children": [
-                {"type": "rect", "id": "hero", "width": 100, "height": 50, "fill": "$brand"}
-            ]
-        }]
-    }))
-    .expect("design json")
+/// Digest of the bundle that holds only `path`.
+fn design_digest(path: &str, source: &[u8]) -> String {
+    let files = std::collections::BTreeMap::from([(path.to_owned(), source.to_vec())]);
+    akort_design_host::DesignBundle::new(path, files)
+        .expect("bundle")
+        .digest()
 }
 
-const DESIGN_PATH: &str = "design/map.akort.design.json";
+const DESIGN: &[u8] = b"frame \"Map\" id=\"home\" w=400 h=800 {\n}\n";
+const DESIGN_PATH: &str = "design/map.akd";
 const WAIVER_REASON: &str = "backend-only lane, no visual change";
 
 #[derive(Debug, PartialEq)]
@@ -8246,8 +8235,7 @@ struct DesignGateObs {
 
 async fn design_gate_scenario(b: Backend) -> DesignGateObs {
     let repo = TempRepo::new("design");
-    let design = minimal_design_json();
-    let digest = akort_daemon::design::engine::artifact_sha256(&design);
+    let digest = design_digest(DESIGN_PATH, DESIGN);
     let node = "w4-design";
     add_lane(&b, node).await;
     let initial = gate(&b, gate_target(node)).await;
@@ -8262,11 +8250,11 @@ async fn design_gate_scenario(b: Backend) -> DesignGateObs {
     )
     .await;
     let attach_without_root = attach(&b, node, DESIGN_PATH, &digest).await;
-    b.put_design_file(&repo.0, DESIGN_PATH, &design).await;
+    b.put_design_file(&repo.0, DESIGN_PATH, DESIGN).await;
     b.bind_project_root(PROJECT_ATLAS, &repo.0).await;
     let attach_bad_suffix = attach(&b, node, "design/map.json", &digest).await;
     let attach_bad_digest_format = attach(&b, node, DESIGN_PATH, "ABC").await;
-    let attach_missing_file = attach(&b, node, "design/none.akort.design.json", &digest).await;
+    let attach_missing_file = attach(&b, node, "design/none.akd", &digest).await;
     let attach_digest_mismatch = attach(&b, node, DESIGN_PATH, OTHER_DIGEST).await;
     let attached = attach(&b, node, DESIGN_PATH, &digest).await;
     let pending = gate(&b, gate_target(node)).await;
