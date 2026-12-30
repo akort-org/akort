@@ -1002,7 +1002,6 @@ fn frame_kind(frame: &v1::ServerFrame) -> String {
         Some(Frame::Ready(_)) => "ready".into(),
         Some(Frame::CaughtUp(_)) => "caught_up".into(),
         Some(Frame::Gap(_)) => "gap".into(),
-        Some(Frame::Metrics(_)) => "metrics".into(),
         Some(Frame::Delta(delta)) => {
             use v1::event::Change;
             match delta.event.as_ref().and_then(|e| e.change.as_ref()) {
@@ -1015,7 +1014,7 @@ fn frame_kind(frame: &v1::ServerFrame) -> String {
     }
 }
 
-/// Reads frames until `until` matches, skipping metrics; returns the observed kinds and the last frame.
+/// Reads frames until `until` matches; returns the observed kinds and the last frame.
 async fn read_until(
     inbound: &mut akort_client::Inbound,
     until: impl Fn(&v1::ServerFrame) -> bool,
@@ -1026,10 +1025,7 @@ async fn read_until(
             .await
             .expect("stream open")
             .expect("frame");
-        let kind = frame_kind(&frame);
-        if kind != "metrics" {
-            kinds.push(kind);
-        }
+        kinds.push(frame_kind(&frame));
         if until(&frame) {
             return (kinds, frame);
         }
@@ -1124,8 +1120,8 @@ async fn queue_and_replay(b: Backend) -> QueueReplay {
         )
         .await
         .expect("stage body");
-    let request = v1::QueueRequest {
-        meta: Some(v1::CommandMeta {
+    let request = common::queued_send(
+        Some(v1::CommandMeta {
             client_request_id: akort_proto::new_request_id(),
             target: Some(v1::Target {
                 environment_id: ENV_LOCAL.into(),
@@ -1136,10 +1132,10 @@ async fn queue_and_replay(b: Backend) -> QueueReplay {
             expected_revision: 0,
             device_id: common::DEVICE.into(),
         }),
-        message_ref: Some(message_ref),
-    };
-    let once = b.client.queue(request.clone()).await.expect("queue once");
-    let twice = b.client.queue(request.clone()).await.expect("queue replay");
+        message_ref,
+    );
+    let once = b.client.send(request.clone()).await.expect("queue once");
+    let twice = b.client.send(request.clone()).await.expect("queue replay");
     let lookup = b
         .store
         .receipt(v1::ReceiptQuery {
@@ -1216,6 +1212,115 @@ async fn queue_message_commits_and_replays_one_receipt() {
         "the replay never duplicates the queue entry"
     );
     assert!(seen.lookup_found);
+}
+
+#[derive(Debug, PartialEq)]
+struct QueueFences {
+    owner_epochs: Vec<(String, u64)>,
+    other_epoch: (v1::ReceiptPhase, Option<v1::IssueCode>),
+    other_epoch_reports_current: bool,
+    other_revision: (v1::ReceiptPhase, Option<v1::IssueCode>),
+    other_revision_reports_current: bool,
+    queued_after_refusals: usize,
+    current_epoch: (v1::ReceiptPhase, Option<v1::IssueCode>),
+    queued_after_accept: usize,
+}
+
+async fn queued_send_fences(b: Backend) -> QueueFences {
+    let missions = b
+        .client
+        .list_missions(v1::ListMissionsRequest {
+            window: window(50, ""),
+        })
+        .await
+        .expect("list missions")
+        .rows;
+    let owner_epochs: Vec<_> = missions
+        .iter()
+        .map(|mission| (rid(&mission.r#ref), mission.owner_epoch))
+        .collect();
+    if let Driver::Live(live) = &b.driver {
+        for (id, epoch) in &owner_epochs {
+            let current = live
+                .daemon
+                .read(|s| s.internal.missions.get(id).map(|meta| meta.owner_epoch));
+            assert_eq!(Some(*epoch), current, "{id}");
+        }
+    }
+    let epoch = owner_epochs
+        .iter()
+        .find(|(id, _)| id == MISSION_LIVE)
+        .expect("live mission")
+        .1;
+    let agent = common::agent(&b.client, AGENT_COORDINATOR).await;
+    let revision = agent.r#ref.expect("agent ref").revision;
+    let message = b
+        .store
+        .stage(v1::StagePurpose::MessageBody, b"Fenced note".to_vec())
+        .await
+        .expect("stage body");
+    let send = |owner_epoch: u64, expected_revision: u64| {
+        let target = v1::Target {
+            mission_id: Some(MISSION_LIVE.into()),
+            thread_id: Some(THREAD_COORDINATOR.into()),
+            entity_id: Some(AGENT_COORDINATOR.into()),
+            owner_epoch,
+            ..common::target()
+        };
+        let meta = common::meta(target, expected_revision);
+        let sending = b.client.send(common::queued_send(meta, message.clone()));
+        async move { sending.await.expect("queued send") }
+    };
+    let queued = || async {
+        b.client
+            .list_queue(v1::ListQueueRequest {
+                window: window(50, ""),
+            })
+            .await
+            .expect("list queue")
+            .rows
+            .len()
+    };
+    let reported = |receipt: &v1::Receipt| receipt.issue.as_ref().and_then(|i| i.current_revision);
+    let outcome = |receipt: &v1::Receipt| (phase(receipt), issue_code(receipt));
+
+    let other_epoch = send(epoch + 1, 0).await;
+    let other_revision = send(epoch, revision + 1).await;
+    let queued_after_refusals = queued().await;
+    let current_epoch = send(epoch, 0).await;
+    let out = QueueFences {
+        other_epoch: outcome(&other_epoch),
+        other_epoch_reports_current: reported(&other_epoch) == Some(epoch),
+        other_revision: outcome(&other_revision),
+        other_revision_reports_current: reported(&other_revision) == Some(revision),
+        queued_after_refusals,
+        current_epoch: outcome(&current_epoch),
+        queued_after_accept: queued().await,
+        owner_epochs,
+    };
+    b.close();
+    out
+}
+
+#[tokio::test]
+async fn queued_sends_are_fenced_by_owner_epoch_and_revision() {
+    let seen = parity(queued_send_fences).await;
+    assert_eq!(seen.owner_epochs.len(), 4);
+    assert!(seen.owner_epochs.iter().all(|(_, epoch)| *epoch >= 1));
+    let conflict = (
+        v1::ReceiptPhase::Rejected,
+        Some(v1::IssueCode::RevisionConflict),
+    );
+    assert_eq!(seen.other_epoch, conflict);
+    assert!(seen.other_epoch_reports_current);
+    assert_eq!(seen.other_revision, conflict);
+    assert!(seen.other_revision_reports_current);
+    assert_eq!(
+        seen.queued_after_refusals, 2,
+        "a refused send queues nothing"
+    );
+    assert_eq!(seen.current_epoch, (v1::ReceiptPhase::Completed, None));
+    assert_eq!(seen.queued_after_accept, 3);
 }
 
 async fn gate_reasons(b: &Backend) -> (bool, Vec<String>) {
@@ -1963,6 +2068,7 @@ async fn queue_and_edit_queue_scope_rejections(b: Backend) -> ScopeRejections {
             delivery_mode: None,
             fresh_context: false,
             expected_turn_id: None,
+            attachment_refs: Vec::new(),
         })
         .await
         .expect("send mismatched");
@@ -1975,6 +2081,7 @@ async fn queue_and_edit_queue_scope_rejections(b: Backend) -> ScopeRejections {
             delivery_mode: None,
             fresh_context: false,
             expected_turn_id: None,
+            attachment_refs: Vec::new(),
         })
         .await
         .expect("send mismatched mission");
@@ -1987,6 +2094,7 @@ async fn queue_and_edit_queue_scope_rejections(b: Backend) -> ScopeRejections {
             delivery_mode: None,
             fresh_context: false,
             expected_turn_id: None,
+            attachment_refs: Vec::new(),
         })
         .await
         .expect("send cross mission batch");
@@ -1999,6 +2107,7 @@ async fn queue_and_edit_queue_scope_rejections(b: Backend) -> ScopeRejections {
             delivery_mode: None,
             fresh_context: false,
             expected_turn_id: None,
+            attachment_refs: Vec::new(),
         })
         .await
         .expect("send spoofed target");
@@ -2011,6 +2120,7 @@ async fn queue_and_edit_queue_scope_rejections(b: Backend) -> ScopeRejections {
             delivery_mode: None,
             fresh_context: false,
             expected_turn_id: None,
+            attachment_refs: Vec::new(),
         })
         .await
         .expect("send cross target");
@@ -2023,65 +2133,66 @@ async fn queue_and_edit_queue_scope_rejections(b: Backend) -> ScopeRejections {
             delivery_mode: None,
             fresh_context: false,
             expected_turn_id: None,
+            attachment_refs: Vec::new(),
         })
         .await
         .expect("send wrong purpose");
 
     let queue_mismatched = b
         .client
-        .queue(v1::QueueRequest {
-            meta: common::meta(thread_target(AGENT_COORDINATOR, &client_thread), 0),
-            message_ref: Some(for_coordinator.clone()),
-        })
+        .send(common::queued_send(
+            common::meta(thread_target(AGENT_COORDINATOR, &client_thread), 0),
+            for_coordinator.clone(),
+        ))
         .await
         .expect("queue mismatched");
     let queue_mismatched_mission = b
         .client
-        .queue(v1::QueueRequest {
-            meta: common::meta(wrong_mission_coord, 0),
-            message_ref: Some(for_wrong_mission_coord.clone()),
-        })
+        .send(common::queued_send(
+            common::meta(wrong_mission_coord, 0),
+            for_wrong_mission_coord.clone(),
+        ))
         .await
         .expect("queue mismatched mission");
     let queue_cross_mission_batch = b
         .client
-        .queue(v1::QueueRequest {
-            meta: common::meta(coordinator.clone(), 0),
-            message_ref: Some(for_wrong_mission_coord),
-        })
+        .send(common::queued_send(
+            common::meta(coordinator.clone(), 0),
+            for_wrong_mission_coord,
+        ))
         .await
         .expect("queue cross mission batch");
     let queue_spoofed = b
         .client
-        .queue(v1::QueueRequest {
-            meta: common::meta(spoofed_coord, 0),
-            message_ref: Some(for_spoofed_coord),
-        })
+        .send(common::queued_send(
+            common::meta(spoofed_coord, 0),
+            for_spoofed_coord,
+        ))
         .await
         .expect("queue spoofed target");
     let queue_cross = b
         .client
-        .queue(v1::QueueRequest {
-            meta: common::meta(client, 0),
-            message_ref: Some(for_coordinator.clone()),
-        })
+        .send(common::queued_send(
+            common::meta(client, 0),
+            for_coordinator.clone(),
+        ))
         .await
         .expect("queue cross target");
     let queue_wrong = b
         .client
-        .queue(v1::QueueRequest {
-            meta: common::meta(coordinator.clone(), 0),
-            message_ref: Some(wrong_purpose_coord),
-        })
+        .send(common::queued_send(
+            common::meta(coordinator.clone(), 0),
+            wrong_purpose_coord,
+        ))
         .await
         .expect("queue wrong purpose");
 
     let queued = b
         .client
-        .queue(v1::QueueRequest {
-            meta: common::meta(coordinator, 0),
-            message_ref: Some(for_coordinator),
-        })
+        .send(common::queued_send(
+            common::meta(coordinator, 0),
+            for_coordinator,
+        ))
         .await
         .expect("queue valid");
     assert_ne!(phase(&queued), v1::ReceiptPhase::Rejected);
@@ -5946,7 +6057,6 @@ async fn restart_fails_an_unacked_send_receipt_in_shadow_and_daemon() {
 #[derive(Debug, PartialEq)]
 struct McpServerCommands {
     disabled_by_entity: (Option<i32>, Option<i32>),
-    staged_config_ref: String,
     add_without_config: String,
     config_on_disable: String,
 }
@@ -5959,7 +6069,6 @@ async fn typed_set_mcp_server(b: Backend) -> McpServerCommands {
     };
     let request = |action: A| v1::SetMcpServerRequest {
         meta: common::meta(github.clone(), 0),
-        config_ref: None,
         action: Some(action as i32),
         config: None,
     };
@@ -5985,28 +6094,19 @@ async fn typed_set_mcp_server(b: Backend) -> McpServerCommands {
         }
         other => panic!("expected INVALID_ARGUMENT, got {other:?}"),
     };
-    let staged = v1::SetMcpServerRequest {
-        config_ref: Some(v1::Ref {
-            kind: "staged_batch".into(),
-            id: "mcp-legacy".into(),
-            ..Default::default()
-        }),
-        ..request(A::Add)
-    };
     let config_on_disable = v1::SetMcpServerRequest {
         config: Some(v1::McpServerConfig::default()),
         ..request(A::Disable)
     };
     McpServerCommands {
         disabled_by_entity: (disabled.phase, state),
-        staged_config_ref: refused(b.client.set_mcp_server(staged).await),
         add_without_config: refused(b.client.set_mcp_server(request(A::Add)).await),
         config_on_disable: refused(b.client.set_mcp_server(config_on_disable).await),
     }
 }
 
 #[tokio::test]
-async fn typed_set_mcp_server_addresses_by_entity_and_refuses_untyped_config() {
+async fn typed_set_mcp_server_addresses_by_entity_and_checks_its_config() {
     let seen = parity(typed_set_mcp_server).await;
     assert_eq!(
         seen.disabled_by_entity,
@@ -6015,7 +6115,6 @@ async fn typed_set_mcp_server_addresses_by_entity_and_refuses_untyped_config() {
             Some(v1::McpServerState::Disabled as i32)
         )
     );
-    assert_eq!(seen.staged_config_ref, "config_ref");
     assert_eq!(seen.add_without_config, "config");
     assert_eq!(seen.config_on_disable, "config");
 }
@@ -7733,7 +7832,7 @@ type GrantRow = (String, String, String, Option<i32>, String, bool, bool);
 async fn grant_page(
     b: &Backend,
     target: v1::Target,
-    direction: Option<v1::Direction>,
+    direction: Option<i32>,
     page_size: u32,
     token: &str,
 ) -> Result<(Vec<GrantRow>, String), String> {
@@ -7742,7 +7841,7 @@ async fn grant_page(
             .list_thread_read_grants(v1::ListThreadReadGrantsRequest {
                 window: Some(v1::Window {
                     target: Some(target),
-                    direction: direction.map(|d| d as i32),
+                    direction,
                     ..common::window(page_size, token).expect("window")
                 }),
             })
@@ -7777,7 +7876,7 @@ async fn grant_page(
 async fn list_grants(
     b: &Backend,
     target: v1::Target,
-    direction: Option<v1::Direction>,
+    direction: Option<i32>,
 ) -> Result<Vec<GrantRow>, String> {
     grant_page(b, target, direction, 50, "").await.map(|p| p.0)
 }
@@ -7790,7 +7889,7 @@ async fn walk_grants(b: &Backend, direction: v1::Direction) -> Result<Vec<Vec<St
         let (rows, next) = grant_page(
             b,
             thread_target(THREAD_MAP_VIEW, None),
-            Some(direction),
+            Some(direction as i32),
             1,
             &token,
         )
@@ -7803,6 +7902,9 @@ async fn walk_grants(b: &Backend, direction: v1::Direction) -> Result<Vec<Vec<St
         token = next;
     }
 }
+
+/// A `Window.direction` no protocol version defines.
+const UNKNOWN_DIRECTION: i32 = 99;
 
 fn thread_target(thread: &str, entity: Option<&str>) -> v1::Target {
     v1::Target {
@@ -7826,7 +7928,7 @@ struct ThreadReadGrantsObs {
     forward_pages: Result<Vec<Vec<String>>, String>,
     backward_pages: Result<Vec<Vec<String>>, String>,
     disagreeing_target: Result<Vec<GrantRow>, String>,
-    around: Result<Vec<GrantRow>, String>,
+    unknown_direction: Result<Vec<GrantRow>, String>,
     revoked: W4,
     revoked_again: W4,
     after_revoke: Result<Vec<GrantRow>, String>,
@@ -7873,10 +7975,10 @@ async fn thread_read_grants_scenario(b: Backend) -> ThreadReadGrantsObs {
         None,
     )
     .await;
-    let around = list_grants(
+    let unknown_direction = list_grants(
         &b,
         thread_target(THREAD_MAP_VIEW, None),
-        Some(v1::Direction::Around),
+        Some(UNKNOWN_DIRECTION),
     )
     .await;
     let revoked = revoke_grant(&b, &grant_id).await;
@@ -7900,7 +8002,7 @@ async fn thread_read_grants_scenario(b: Backend) -> ThreadReadGrantsObs {
         forward_pages,
         backward_pages,
         disagreeing_target,
-        around,
+        unknown_direction,
         third,
         revoked,
         revoked_again,
@@ -7950,7 +8052,7 @@ async fn wave4_thread_read_grants_parity() {
     );
     assert_eq!(issue(&seen.third), None);
     assert_eq!(seen.disagreeing_target, Err("InvalidArgument".into()));
-    assert_eq!(seen.around, Err("IncompatibleProtocol".into()));
+    assert_eq!(seen.unknown_direction, Err("InvalidArgument".into()));
     assert_eq!(rev(&seen.revoked), Some(2));
     assert_eq!(seen.revoked, seen.revoked_again);
     assert!(
@@ -8760,8 +8862,8 @@ struct ImportObs {
     parent_path: W4,
     items_missing_manifest: ItemRows,
     items_wrong_kind: ItemRows,
-    imports_around: Result<usize, String>,
-    items_around: Result<usize, String>,
+    imports_unknown_direction: Result<usize, String>,
+    items_unknown_direction: Result<usize, String>,
     session: SessionImportObs,
 }
 
@@ -8858,9 +8960,9 @@ async fn session_import_scenario(b: &Backend, dir: &std::path::Path) -> SessionI
     }
 }
 
-fn around_window() -> Option<v1::Window> {
+fn unknown_direction_window() -> Option<v1::Window> {
     Some(v1::Window {
-        direction: Some(v1::Direction::Around as i32),
+        direction: Some(UNKNOWN_DIRECTION),
         ..common::window(50, "").expect("window")
     })
 }
@@ -8925,18 +9027,18 @@ async fn import_scenario(b: Backend) -> ImportObs {
         &path,
     )
     .await;
-    let imports_around = read(
+    let imports_unknown_direction = read(
         b.client
             .list_imports(v1::ListImportsRequest {
-                window: around_window(),
+                window: unknown_direction_window(),
             })
             .await,
     )
     .map(|p| p.rows.len());
-    let items_around = read(
+    let items_unknown_direction = read(
         b.client
             .list_import_items(v1::ListImportItemsRequest {
-                window: around_window(),
+                window: unknown_direction_window(),
                 manifest_ref: first.clone(),
             })
             .await,
@@ -8969,8 +9071,8 @@ async fn import_scenario(b: Backend) -> ImportObs {
         parent_path,
         items_missing_manifest,
         items_wrong_kind,
-        imports_around,
-        items_around,
+        imports_unknown_direction,
+        items_unknown_direction,
         session,
     }
 }
@@ -9058,8 +9160,11 @@ async fn wave4_import_pipeline_parity() {
     );
     assert_eq!(seen.items_missing_manifest, Err("InvalidArgument".into()));
     assert_eq!(seen.items_wrong_kind, Err("InvalidArgument".into()));
-    assert_eq!(seen.imports_around, Err("IncompatibleProtocol".into()));
-    assert_eq!(seen.items_around, Err("IncompatibleProtocol".into()));
+    assert_eq!(
+        seen.imports_unknown_direction,
+        Err("InvalidArgument".into())
+    );
+    assert_eq!(seen.items_unknown_direction, Err("InvalidArgument".into()));
     let session = &seen.session;
     assert_eq!(rev(&session.previewed), 1);
     assert_eq!(rev(&session.staged), 2);
@@ -9303,14 +9408,13 @@ struct SnapObs {
 /// Preview -> stage -> commit -> real missions + MCP servers, duplicate policies, removal and root-replace fencing.
 async fn snapshot_flow(
     b: &Backend,
-    seed_kind: &str,
-    request_kind: &str,
+    kind: &str,
     root: &str,
     entries: Vec<String>,
     mutate: &dyn Fn(),
 ) -> SnapObs {
     use v1::DuplicatePolicy::{KeepBoth, Skip};
-    let previewed_raw = preview(b, request_kind, root, Some(MISSION_LIVE)).await;
+    let previewed_raw = preview(b, kind, root, Some(MISSION_LIVE)).await;
     let first = manifest(&previewed_raw);
     let ours = rid(&first);
     let source = snap_source(b, &ours, root).await;
@@ -9322,14 +9426,14 @@ async fn snapshot_flow(
     let committed_items = snap_items(b, first.clone(), root, Some(&copy.id)).await;
     let turns = mission_turns(b, &copy.id).await;
 
-    let again = manifest(&preview(b, request_kind, root, None).await);
+    let again = manifest(&preview(b, kind, root, None).await);
     let again_listed = imports(b, &rid(&again)).await;
     let again_items = snap_items(b, again.clone(), root, None).await;
     let skip_staged = stage(b, again.clone(), 1, Some(Skip)).await;
     let skip_committed = w4_anon(&commit(b, again.clone(), 2).await);
     let skip_items = snap_items(b, again, root, None).await;
 
-    let keep = manifest(&preview(b, request_kind, root, None).await);
+    let keep = manifest(&preview(b, kind, root, None).await);
     let keep_staged = stage(b, keep.clone(), 1, Some(KeepBoth)).await;
     let keep_raw = commit(b, keep.clone(), 2).await;
     let keep_copy = manifest(&keep_raw).unwrap_or_default();
@@ -9341,9 +9445,9 @@ async fn snapshot_flow(
     let after_remove = mission_turns(b, &copy.id).await;
     let keep_after_remove = mission_turns(b, &keep_copy.id).await;
 
-    let pending = manifest(&preview(b, request_kind, root, None).await);
+    let pending = manifest(&preview(b, kind, root, None).await);
     mutate();
-    seed_snapshot(b, seed_kind, root, 2, entries).await;
+    seed_snapshot(b, kind, root, 2, entries).await;
     let mutated_stage = stage(b, pending, 1, None).await;
     SnapObs {
         previewed: w4_anon(&previewed_raw),
@@ -9537,9 +9641,9 @@ async fn t3_snapshot_scenario(b: Backend) -> SnapObs {
     akort_daemon::import::seed_t3_snapshot_db(&dir.source.join("statev2.sqlite"), T3_SQL)
         .expect("t3 db");
     let entries: Vec<String> = t3_snapshot_items().iter().map(SnapItem::entry).collect();
-    seed_snapshot(&b, "t3", &root, 1, entries.clone()).await;
+    seed_snapshot(&b, "t3_code", &root, 1, entries.clone()).await;
     let mutate = || dir.replace_root();
-    let obs = snapshot_flow(&b, "t3", "umcode", &root, entries, &mutate).await;
+    let obs = snapshot_flow(&b, "t3_code", &root, entries, &mutate).await;
     b.close();
     obs
 }
@@ -9605,7 +9709,7 @@ async fn claude_snapshot_scenario(b: Backend) -> SnapObs {
         .collect();
     seed_snapshot(&b, "claude_code", &root, 1, entries.clone()).await;
     let mutate = || dir.replace_root();
-    let obs = snapshot_flow(&b, "claude_code", "claude", &root, entries, &mutate).await;
+    let obs = snapshot_flow(&b, "claude_code", &root, entries, &mutate).await;
     b.close();
     obs
 }
@@ -9677,9 +9781,9 @@ async fn flavor_scenario(b: &Backend, root: &str) -> FlavorObs {
     let first = manifest(&preview(b, "codex", &file, None).await);
     stage(b, first.clone(), 1, None).await.expect("stage");
     let codex_committed = w4_anon(&commit(b, first, 2).await);
-    let claude = manifest(&preview(b, "claude", &file, None).await);
+    let claude = manifest(&preview(b, "claude_code", &file, None).await);
     let claude_preview_items = snap_items(b, claude.clone(), &dir.root(), None).await;
-    let codex_again = manifest(&preview(b, "codex_cli", &file, None).await);
+    let codex_again = manifest(&preview(b, "codex", &file, None).await);
     let codex_again_items = snap_items(b, codex_again, &dir.root(), None).await;
     stage(b, claude.clone(), 1, None).await.expect("stage");
     let claude_raw = commit(b, claude.clone(), 2).await;
@@ -9695,9 +9799,7 @@ async fn flavor_scenario(b: &Backend, root: &str) -> FlavorObs {
         ".env.local",
         ".credentials.json",
     ] {
-        denied.push(w4_anon(
-            &preview(b, "codex_cli", &under(root, rel), None).await,
-        ));
+        denied.push(w4_anon(&preview(b, "codex", &under(root, rel), None).await));
     }
     FlavorObs {
         codex_committed,
@@ -9743,7 +9845,7 @@ async fn codex_snapshot_scenario(b: Backend) -> CodexObs {
     let entries: Vec<String> = codex_snapshot_items().iter().map(SnapItem::entry).collect();
     seed_snapshot(&b, "codex", &root, 1, entries.clone()).await;
     let mutate = || dir.replace_root();
-    let flow = snapshot_flow(&b, "codex", "codex_cli", &root, entries, &mutate).await;
+    let flow = snapshot_flow(&b, "codex", &root, entries, &mutate).await;
     let flavors = flavor_scenario(&b, &root).await;
     b.close();
     CodexObs { flow, flavors }
@@ -10827,27 +10929,21 @@ async fn artifacts_parity_scenario(b: Backend) -> ArtifactParityObs {
     let msg_ref = staged.result.expect("staged ref");
 
     let send_missing_attach = w4_anon(
-        &c.send_with_attachments(v1::SendWithAttachmentsRequest {
+        &c.send(v1::SendRequest {
             meta: m(agent_target.clone(), 0),
-            send: Some(v1::SendRequest {
-                meta: None,
-                message_ref: Some(msg_ref.clone()),
-                citations: Vec::new(),
-                delivery_mode: None,
-                fresh_context: false,
-                expected_turn_id: None,
-            }),
+            message_ref: Some(msg_ref.clone()),
             attachment_refs: vec![v1::Ref {
                 kind: "artifacts".into(),
                 id: "artifact-missing".into(),
                 revision: 1,
                 environment_id: ENV_LOCAL.into(),
             }],
+            ..Default::default()
         })
         .await,
     );
 
-    // Stop AGENT_MAP_VIEW so it is idle and ready for SendWithAttachments.
+    // Stop AGENT_MAP_VIEW so it is idle and ready for the send.
     let _ = c
         .stop_subtree(v1::StopSubtreeRequest {
             meta: m(env(), 0),
@@ -10860,20 +10956,14 @@ async fn artifacts_parity_scenario(b: Backend) -> ArtifactParityObs {
         })
         .await;
     let send_res = c
-        .send_with_attachments(v1::SendWithAttachmentsRequest {
+        .send(v1::SendRequest {
             meta: m(agent_target.clone(), 0),
-            send: Some(v1::SendRequest {
-                meta: None,
-                message_ref: Some(msg_ref),
-                citations: Vec::new(),
-                delivery_mode: None,
-                fresh_context: false,
-                expected_turn_id: None,
-            }),
+            message_ref: Some(msg_ref),
             attachment_refs: artifact_ref
                 .as_ref()
                 .map(|(r, _)| vec![r.clone()])
                 .unwrap_or_default(),
+            ..Default::default()
         })
         .await;
     let send_with_attach = w4_anon(&send_res);
@@ -11635,8 +11725,8 @@ type ReceiptKindObs = Result<
 >;
 
 #[derive(Debug, PartialEq)]
-struct TwentyCommandsObs {
-    create_project: W4,
+struct R5CommandsObs {
+    upsert_project: W4,
     update_stage_missing: W4,
     ask_parent: W4,
     escalate: W4,
@@ -11650,8 +11740,6 @@ struct TwentyCommandsObs {
     unlink_pr: W4,
     discover_models: ReceiptRefObs,
     update_role: W4,
-    begin_pairing: W4,
-    pair_device: W4,
     link_environment: W4,
     unlink_environment: W4,
     dispatch_branch: W4,
@@ -11659,18 +11747,20 @@ struct TwentyCommandsObs {
     force_release: ReceiptKindObs,
 }
 
-async fn twenty_commands_parity_scenario(b: Backend) -> TwentyCommandsObs {
+async fn r5_commands_parity_scenario(b: Backend) -> R5CommandsObs {
     let c = &b.client;
 
-    let create_project = w4_anon(
-        &c.create_project(v1::CreateProjectRequest {
+    let upsert_project = w4_anon(
+        &c.upsert_project(v1::UpsertProjectRequest {
             meta: m(env(), 0),
+            name: "R5 demo".into(),
             workspace_ref: Some(v1::Ref {
                 kind: "workspace".into(),
                 id: "ws-r5-demo".into(),
                 revision: 1,
                 environment_id: ENV_LOCAL.into(),
             }),
+            settings: None,
         })
         .await,
     );
@@ -11880,29 +11970,6 @@ async fn twenty_commands_parity_scenario(b: Backend) -> TwentyCommandsObs {
         })
         .await);
 
-    let pair_identity = v1::DeviceIdentity {
-        device_id: "tablet-r5".into(),
-        label: "R5 Tablet".into(),
-        platform_key: "ios".into(),
-        public_key: "pk-r5-tablet-01".into(),
-        ..Default::default()
-    };
-    let begin_res = c
-        .begin_pairing(v1::BeginPairingRequest {
-            meta: m(env(), 0),
-            identity: Some(pair_identity.clone()),
-        })
-        .await;
-    let begin_pairing = w4_anon(&begin_res);
-    let code_ref = begin_res.ok().and_then(|r| r.result);
-    let pair_device = w4(c
-        .pair_device(v1::PairDeviceRequest {
-            meta: m(env(), 0),
-            code_ref,
-            identity: Some(pair_identity),
-        })
-        .await);
-
     let link_environment = w4(c
         .link_environment(v1::LinkEnvironmentRequest {
             meta: m(env(), 0),
@@ -12014,8 +12081,8 @@ async fn twenty_commands_parity_scenario(b: Backend) -> TwentyCommandsObs {
     });
 
     b.close();
-    TwentyCommandsObs {
-        create_project,
+    R5CommandsObs {
+        upsert_project,
         update_stage_missing,
         ask_parent,
         escalate,
@@ -12029,8 +12096,6 @@ async fn twenty_commands_parity_scenario(b: Backend) -> TwentyCommandsObs {
         unlink_pr,
         discover_models,
         update_role,
-        begin_pairing,
-        pair_device,
         link_environment,
         unlink_environment,
         dispatch_branch,
@@ -12040,10 +12105,10 @@ async fn twenty_commands_parity_scenario(b: Backend) -> TwentyCommandsObs {
 }
 
 #[tokio::test]
-async fn r5_twenty_commands_full_parity() {
-    let seen = parity(twenty_commands_parity_scenario).await;
+async fn r5_commands_full_parity() {
+    let seen = parity(r5_commands_parity_scenario).await;
     for (name, res) in [
-        ("create_project", &seen.create_project),
+        ("upsert_project", &seen.upsert_project),
         ("update_stage_missing", &seen.update_stage_missing),
         ("ask_parent", &seen.ask_parent),
         ("escalate", &seen.escalate),
@@ -12054,8 +12119,6 @@ async fn r5_twenty_commands_full_parity() {
         ("withdraw_merge_missing", &seen.withdraw_merge_missing),
         ("unlink_pr", &seen.unlink_pr),
         ("update_role", &seen.update_role),
-        ("begin_pairing", &seen.begin_pairing),
-        ("pair_device", &seen.pair_device),
         ("link_environment", &seen.link_environment),
         ("unlink_environment", &seen.unlink_environment),
         ("dispatch_branch", &seen.dispatch_branch),
@@ -12064,7 +12127,7 @@ async fn r5_twenty_commands_full_parity() {
         assert_no_unsupported_rc(name, res);
     }
     assert_eq!(
-        seen.create_project.as_ref().unwrap().phase,
+        seen.upsert_project.as_ref().unwrap().phase,
         v1::ReceiptPhase::Completed
     );
     assert_eq!(
@@ -12117,14 +12180,6 @@ async fn r5_twenty_commands_full_parity() {
         v1::ReceiptPhase::Completed
     );
     assert_eq!(
-        seen.begin_pairing.as_ref().unwrap().phase,
-        v1::ReceiptPhase::Completed
-    );
-    assert_eq!(
-        seen.pair_device.as_ref().unwrap().phase,
-        v1::ReceiptPhase::Completed
-    );
-    assert_eq!(
         seen.link_environment.as_ref().unwrap().phase,
         v1::ReceiptPhase::Completed
     );
@@ -12150,8 +12205,6 @@ struct F922ParityObs {
     zero_ttl_err: Result<(), String>,
     over_max_ttl_err: Result<(), String>,
     invalid_bind_err: Result<(), String>,
-    wrong_device_pair: W4,
-    retry_valid_pair: W4,
 }
 
 async fn f922_parity_scenario(b: Backend) -> F922ParityObs {
@@ -12220,39 +12273,6 @@ async fn f922_parity_scenario(b: Backend) -> F922ParityObs {
         .map(|_| ()),
     );
 
-    let pair_identity = v1::DeviceIdentity {
-        device_id: "tablet-f922".into(),
-        label: "F922 Tablet".into(),
-        platform_key: "ios".into(),
-        public_key: "pk-f922-tablet".into(),
-        ..Default::default()
-    };
-    let begin_res = c
-        .begin_pairing(v1::BeginPairingRequest {
-            meta: m(env(), 0),
-            identity: Some(pair_identity.clone()),
-        })
-        .await
-        .expect("begin_pairing");
-    let code_ref = begin_res.result;
-
-    let mut wrong_identity = pair_identity.clone();
-    wrong_identity.device_id = "tablet-wrong".into();
-    let wrong_device_pair = w4(c
-        .pair_device(v1::PairDeviceRequest {
-            meta: m(env(), 0),
-            code_ref: code_ref.clone(),
-            identity: Some(wrong_identity),
-        })
-        .await);
-    let retry_valid_pair = w4(c
-        .pair_device(v1::PairDeviceRequest {
-            meta: m(env(), 0),
-            code_ref,
-            identity: Some(pair_identity),
-        })
-        .await);
-
     b.close();
     F922ParityObs {
         default_ttl_is_30d,
@@ -12260,27 +12280,17 @@ async fn f922_parity_scenario(b: Backend) -> F922ParityObs {
         zero_ttl_err,
         over_max_ttl_err,
         invalid_bind_err,
-        wrong_device_pair,
-        retry_valid_pair,
     }
 }
 
 #[tokio::test]
-async fn r5_f922_validation_ttl_and_pair_retry_parity() {
+async fn r5_f922_validation_and_ttl_parity() {
     let seen = parity(f922_parity_scenario).await;
     assert!(seen.default_ttl_is_30d);
     assert_eq!(seen.bad_profile_err, Err("InvalidArgument".into()));
     assert_eq!(seen.zero_ttl_err, Err("InvalidArgument".into()));
     assert_eq!(seen.over_max_ttl_err, Err("InvalidArgument".into()));
     assert_eq!(seen.invalid_bind_err, Err("InvalidArgument".into()));
-    assert_eq!(
-        seen.wrong_device_pair.as_ref().unwrap().issue,
-        Some(v1::IssueCode::PermissionDenied)
-    );
-    assert_eq!(
-        seen.retry_valid_pair.as_ref().unwrap().phase,
-        v1::ReceiptPhase::Completed
-    );
 }
 
 /// The sign-in call is direct on both backends: the same refusals, and never a receipt to look up.

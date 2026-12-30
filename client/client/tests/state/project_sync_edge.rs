@@ -140,22 +140,24 @@ async fn delayed_get_project_after_delete_and_refresh_does_not_resurrect() {
 #[tokio::test]
 async fn projects_hydrated_tracks_authoritative_project_service() {
     let (base, _) = shadow();
-    let legacy = HookedClient::wrap(base, false);
-    *legacy.list_mode.lock() = ProjectListMode::Incompatible;
-    let legacy_store = AkortStore::new(legacy, scope());
-    legacy_store.open_environment_interest();
-    legacy_store.start();
-    let live_legacy = until(&legacy_store, |s| {
-        s.connection == ConnectionState::Live && live_env(s)
+    let unserved = HookedClient::wrap(base, false);
+    *unserved.list_mode.lock() = ProjectListMode::Incompatible;
+    let unserved_store = AkortStore::new(unserved, scope());
+    unserved_store.open_environment_interest();
+    unserved_store.start();
+    let failed = until(&unserved_store, |s| {
+        s.interest("environment")
+            .is_some_and(|i| matches!(i.phase, InterestPhase::Failed(_)))
     })
     .await;
-    assert!(!live_legacy.projects_hydrated);
+    assert_eq!(failed.connection, ConnectionState::Live);
+    assert!(!failed.projects_hydrated && failed.missions.is_empty());
     assert!(matches!(
-        legacy_store.refresh_projects().await,
+        unserved_store.refresh_projects().await,
         Err(ClientError::IncompatibleProtocol(_))
     ));
-    assert!(!legacy_store.snapshot().projects_hydrated);
-    legacy_store.close();
+    assert!(!unserved_store.snapshot().projects_hydrated);
+    unserved_store.close();
 
     let (base2, _) = shadow();
     let empty = HookedClient::wrap(base2, false);

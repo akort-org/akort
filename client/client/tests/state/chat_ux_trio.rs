@@ -271,6 +271,7 @@ async fn citations_sync_to_snapshot_and_reject_violations() {
             delivery_mode: Some(v1::SendDeliveryMode::Steer as i32),
             fresh_context: true,
             expected_turn_id: None,
+            attachment_refs: Vec::new(),
         })
         .await
         .unwrap();

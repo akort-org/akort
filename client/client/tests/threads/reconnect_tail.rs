@@ -139,7 +139,7 @@ async fn a_reconnect_without_a_cursor_leaves_no_hole_and_shows_at_once_that_mess
     let left = store.snapshot();
     let environment = left.interest(ENVIRONMENT).unwrap();
     assert_eq!(
-        (environment.phase, environment.applied_cursor),
+        (environment.phase.clone(), environment.applied_cursor),
         (InterestPhase::Live, None)
     );
     assert_eq!(tail(&left), (run(51..=100), false));

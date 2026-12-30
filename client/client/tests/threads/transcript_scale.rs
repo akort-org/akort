@@ -210,9 +210,9 @@ macro_rules! unserved {
 
 impl AkortClient for ScriptedPeer {
     unserved! {
-        Receipt { stage_batch(StageBatchRequest) create_project(CreateProjectRequest) preview_import(PreviewImportRequest)
+        Receipt { stage_batch(StageBatchRequest) preview_import(PreviewImportRequest)
             stage_import(StageImportRequest) commit_import(CommitImportRequest) cancel_import(CancelImportRequest) remove_import(RemoveImportRequest)
-            create_mission(CreateMissionRequest) archive_mission(ArchiveMissionRequest) send(SendRequest) queue(QueueRequest)
+            create_mission(CreateMissionRequest) archive_mission(ArchiveMissionRequest) send(SendRequest)
             edit_queue(EditQueueRequest) steer(SteerRequest) answer_request(AnswerRequestRequest) update_stage(UpdateStageRequest)
             update_todo(UpdateTodoRequest) ask_parent(AskParentRequest) escalate(EscalateRequest) set_permissions(SetPermissionsRequest)
             create_thread_read_grant(CreateThreadReadGrantRequest) revoke_thread_read_grant(RevokeThreadReadGrantRequest) spawn(SpawnRequest)
@@ -231,15 +231,15 @@ impl AkortClient for ScriptedPeer {
             update_role(UpdateRoleRequest) set_mcp_server(SetMcpServerRequest) set_account_status(SetAccountStatusRequest)
             set_agent_route(SetAgentRouteRequest) set_model_approval_policy(SetModelApprovalPolicyRequest) approve_model(ApproveModelRequest)
             deny_model(DenyModelRequest) add_account_source(AddAccountSourceRequest) update_account_source(UpdateAccountSourceRequest)
-            remove_account_source(RemoveAccountSourceRequest) reorder_account_sources(ReorderAccountSourcesRequest) begin_pairing(BeginPairingRequest)
-            pair_device(PairDeviceRequest) revoke_device(RevokeDeviceRequest) link_environment(LinkEnvironmentRequest)
+            remove_account_source(RemoveAccountSourceRequest) reorder_account_sources(ReorderAccountSourcesRequest)
+            revoke_device(RevokeDeviceRequest) link_environment(LinkEnvironmentRequest)
             unlink_environment(UnlinkEnvironmentRequest) dispatch_branch(DispatchBranchRequest) handoff_mission(HandoffMissionRequest)
             prepare_transfer(PrepareTransferRequest) deliver_peer_message(DeliverPeerMessageRequest) acquire_lease(AcquireLeaseRequest)
             release_lease(ReleaseLeaseRequest) cancel_wait(CancelWaitRequest) force_release(ForceReleaseRequest)
             declare_resource(DeclareResourceRequest) bind_tab(BindTabRequest) unbind_tab(UnbindTabRequest)
             revoke_bridge_token(RevokeBridgeTokenRequest) check_for_update(CheckForUpdateRequest) stage_update(StageUpdateRequest)
             apply_update(ApplyUpdateRequest) cancel_update(CancelUpdateRequest) set_update_policy(SetUpdatePolicyRequest) }
-        ListProjectsResponse { list_projects(ListProjectsRequest) } ListImportsResponse { list_imports(ListImportsRequest) } ListImportItemsResponse {
+        ListImportsResponse { list_imports(ListImportsRequest) } ListImportItemsResponse {
             list_import_items(ListImportItemsRequest) } ListMissionsResponse { list_missions(ListMissionsRequest) } ListWavesResponse {
             list_waves(ListWavesRequest) } ListMarkersResponse { list_markers(ListMarkersRequest) } ListQueueResponse { list_queue(ListQueueRequest) }
             ListStagesResponse { list_stages(ListStagesRequest) } ListChecksResponse { list_checks(ListChecksRequest) } ListTodosResponse {
@@ -247,13 +247,13 @@ impl AkortClient for ScriptedPeer {
             list_blockers(ListBlockersRequest) } ListArtifactsResponse { list_artifacts(ListArtifactsRequest) } ListChunksResponse {
             list_chunks(ListChunksRequest) } ListThreadReadGrantsResponse { list_thread_read_grants(ListThreadReadGrantsRequest) } ReceiptLookup {
             get_receipt(ReceiptQuery) } ListSubtreeResponse { list_subtree(ListSubtreeRequest) } ListAncestorsResponse {
-            list_ancestors(ListAncestorsRequest) } ListFoldedMilestonesResponse { list_folded_milestones(ListFoldedMilestonesRequest) }
+            list_ancestors(ListAncestorsRequest) }
             ListWaveMembersResponse { list_wave_members(ListWaveMembersRequest) } ListWatchersResponse { list_watchers(ListWatchersRequest) }
             ListWatcherRunsResponse { list_watcher_runs(ListWatcherRunsRequest) } ListProcessesResponse { list_processes(ListProcessesRequest) }
             ListLogsResponse { list_logs(ListLogsRequest) } ListRecoveryBatchesResponse { list_recovery_batches(ListRecoveryBatchesRequest) }
             ListRecoveryLeadsResponse { list_recovery_leads(ListRecoveryLeadsRequest) } ResumeAllResponse { resume_all(ResumeAllRequest)
             list_recovery_outcomes(ListRecoveryOutcomesRequest) } ListNodesResponse { list_nodes(ListNodesRequest) } ListEdgesResponse {
-            list_edges(ListEdgesRequest) } ListDeltaResponse { list_delta(ListDeltaRequest) } ListFindingsResponse {
+            list_edges(ListEdgesRequest) } ListFindingsResponse {
             list_findings(ListFindingsRequest) } ListMilestonesResponse { list_milestones(ListMilestonesRequest) } ListMilestoneRangeResponse {
             list_milestone_range(ListMilestoneRangeRequest) } ListFileLocksResponse { list_file_locks(ListFileLocksRequest) } ListContractsResponse {
             list_contracts(ListContractsRequest) } ListLandingStagesResponse { list_landing_stages(ListLandingStagesRequest) } LaneGate {

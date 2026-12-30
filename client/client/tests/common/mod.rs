@@ -73,6 +73,30 @@ pub fn state(agent: &v1::Agent) -> v1::AgentState {
         .expect("agent state")
 }
 
+/// A send that waits in its agent's queue.
+pub fn queued_send(meta: Option<v1::CommandMeta>, message_ref: v1::Ref) -> v1::SendRequest {
+    v1::SendRequest {
+        meta,
+        message_ref: Some(message_ref),
+        delivery_mode: Some(v1::SendDeliveryMode::Queue as i32),
+        ..Default::default()
+    }
+}
+
+/// A well-formed row of a host's provider catalog, which is never empty.
+pub fn provider_descriptor() -> v1::ProviderDescriptor {
+    v1::ProviderDescriptor {
+        provider_key: "claude".into(),
+        harness_key: "claude".into(),
+        label: "Claude".into(),
+        badge: Some(v1::ProviderBadge {
+            letters: "Cl".into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
 /// Bounds an event-driven await so a broken invariant fails instead of hanging.
 pub async fn within<T>(future: impl Future<Output = T>) -> T {
     tokio::time::timeout(Duration::from_secs(20), future)
@@ -454,18 +478,18 @@ impl AkortClient for HookedClient {
     }
 
     fwd_hook! {
-        list_projects(ListProjectsRequest)->ListProjectsResponse; list_imports(ListImportsRequest)->ListImportsResponse; list_import_items(ListImportItemsRequest)->ListImportItemsResponse;
+        list_imports(ListImportsRequest)->ListImportsResponse; list_import_items(ListImportItemsRequest)->ListImportItemsResponse;
         list_waves(ListWavesRequest)->ListWavesResponse;
         list_markers(ListMarkersRequest)->ListMarkersResponse; list_queue(ListQueueRequest)->ListQueueResponse; list_stages(ListStagesRequest)->ListStagesResponse;
         list_checks(ListChecksRequest)->ListChecksResponse; list_todos(ListTodosRequest)->ListTodosResponse; list_requests(ListRequestsRequest)->ListRequestsResponse;
         list_blockers(ListBlockersRequest)->ListBlockersResponse; list_artifacts(ListArtifactsRequest)->ListArtifactsResponse; list_chunks(ListChunksRequest)->ListChunksResponse;
         list_thread_read_grants(ListThreadReadGrantsRequest)->ListThreadReadGrantsResponse; get_receipt(ReceiptQuery)->ReceiptLookup;
-        create_project(CreateProjectRequest)->Receipt; preview_import(PreviewImportRequest)->Receipt; stage_import(StageImportRequest)->Receipt; commit_import(CommitImportRequest)->Receipt;
+        preview_import(PreviewImportRequest)->Receipt; stage_import(StageImportRequest)->Receipt; commit_import(CommitImportRequest)->Receipt;
         cancel_import(CancelImportRequest)->Receipt; remove_import(RemoveImportRequest)->Receipt; create_mission(CreateMissionRequest)->Receipt; archive_mission(ArchiveMissionRequest)->Receipt;
-        queue(QueueRequest)->Receipt; edit_queue(EditQueueRequest)->Receipt; steer(SteerRequest)->Receipt; answer_request(AnswerRequestRequest)->Receipt;
+        edit_queue(EditQueueRequest)->Receipt; steer(SteerRequest)->Receipt; answer_request(AnswerRequestRequest)->Receipt;
         update_stage(UpdateStageRequest)->Receipt; update_todo(UpdateTodoRequest)->Receipt; ask_parent(AskParentRequest)->Receipt; escalate(EscalateRequest)->Receipt;
         set_permissions(SetPermissionsRequest)->Receipt; create_thread_read_grant(CreateThreadReadGrantRequest)->Receipt; revoke_thread_read_grant(RevokeThreadReadGrantRequest)->Receipt;
-        list_ancestors(ListAncestorsRequest)->ListAncestorsResponse; list_folded_milestones(ListFoldedMilestonesRequest)->ListFoldedMilestonesResponse;
+        list_ancestors(ListAncestorsRequest)->ListAncestorsResponse;
         list_wave_members(ListWaveMembersRequest)->ListWaveMembersResponse; list_watchers(ListWatchersRequest)->ListWatchersResponse; list_watcher_runs(ListWatcherRunsRequest)->ListWatcherRunsResponse;
         list_processes(ListProcessesRequest)->ListProcessesResponse; list_logs(ListLogsRequest)->ListLogsResponse; spawn(SpawnRequest)->Receipt; stop_agent(StopAgentRequest)->Receipt;
         stop_subtree(StopSubtreeRequest)->Receipt; stop_all(StopAllRequest)->Receipt; resume_agent(ResumeAgentRequest)->Receipt; restart_agent(RestartAgentRequest)->Receipt;
@@ -473,7 +497,7 @@ impl AkortClient for HookedClient {
         open_wave(OpenWaveRequest)->Receipt; seal_wave(SealWaveRequest)->Receipt; notify_watcher_parent(NotifyWatcherParentRequest)->Receipt;
         list_recovery_batches(ListRecoveryBatchesRequest)->ListRecoveryBatchesResponse; list_recovery_leads(ListRecoveryLeadsRequest)->ListRecoveryLeadsResponse;
         resume_all(ResumeAllRequest)->ResumeAllResponse; list_recovery_outcomes(ListRecoveryOutcomesRequest)->ResumeAllResponse; list_nodes(ListNodesRequest)->ListNodesResponse;
-        list_edges(ListEdgesRequest)->ListEdgesResponse; list_delta(ListDeltaRequest)->ListDeltaResponse; list_findings(ListFindingsRequest)->ListFindingsResponse;
+        list_edges(ListEdgesRequest)->ListEdgesResponse; list_findings(ListFindingsRequest)->ListFindingsResponse;
         list_milestones(ListMilestonesRequest)->ListMilestonesResponse; list_milestone_range(ListMilestoneRangeRequest)->ListMilestoneRangeResponse;
         list_file_locks(ListFileLocksRequest)->ListFileLocksResponse; list_contracts(ListContractsRequest)->ListContractsResponse; list_landing_stages(ListLandingStagesRequest)->ListLandingStagesResponse;
         get_lane_gate(Target)->LaneGate; lane_inspect(Target)->LaneInspection; get_scope(Target)->LeadScope; check_scope_criteria(Target)->ScopeCriteriaReport;
@@ -500,7 +524,7 @@ impl AkortClient for HookedClient {
         update_account_source(UpdateAccountSourceRequest)->Receipt; remove_account_source(RemoveAccountSourceRequest)->Receipt; reorder_account_sources(ReorderAccountSourcesRequest)->Receipt;
         list_environments(ListEnvironmentsRequest)->ListEnvironmentsResponse; list_routes(ListRoutesRequest)->ListRoutesResponse; list_devices(ListDevicesRequest)->ListDevicesResponse;
         list_leases(ListLeasesRequest)->ListLeasesResponse; list_waiters(ListWaitersRequest)->ListWaitersResponse; list_host_receipts(ListHostReceiptsRequest)->ListHostReceiptsResponse;
-        list_handoffs(ListHandoffsRequest)->ListHandoffsResponse; begin_pairing(BeginPairingRequest)->Receipt; pair_device(PairDeviceRequest)->Receipt;
+        list_handoffs(ListHandoffsRequest)->ListHandoffsResponse;
         revoke_device(RevokeDeviceRequest)->Receipt; link_environment(LinkEnvironmentRequest)->Receipt; unlink_environment(UnlinkEnvironmentRequest)->Receipt;
         dispatch_branch(DispatchBranchRequest)->Receipt; handoff_mission(HandoffMissionRequest)->Receipt; prepare_transfer(PrepareTransferRequest)->Receipt;
         deliver_peer_message(DeliverPeerMessageRequest)->Receipt; acquire_lease(AcquireLeaseRequest)->Receipt; release_lease(ReleaseLeaseRequest)->Receipt;
@@ -509,6 +533,7 @@ impl AkortClient for HookedClient {
         unbind_tab(UnbindTabRequest)->Receipt; invoke_browser_tool(BrowserToolRequest)->BrowserToolResponse; mint_bridge_token(MintBridgeTokenRequest)->MintBridgeTokenResponse;
         revoke_bridge_token(RevokeBridgeTokenRequest)->Receipt; get_update_status(GetUpdateStatusRequest)->UpdateStatus; check_for_update(CheckForUpdateRequest)->Receipt;
         stage_update(StageUpdateRequest)->Receipt; apply_update(ApplyUpdateRequest)->Receipt; cancel_update(CancelUpdateRequest)->Receipt; set_update_policy(SetUpdatePolicyRequest)->Receipt;
+        list_scheduled_tasks(ListScheduledTasksRequest)->ListScheduledTasksResponse;
         upsert_project(UpsertProjectRequest)->Receipt; update_project(UpdateProjectRequest)->Receipt; get_project_favicon(GetProjectFaviconRequest)->GetProjectFaviconResponse;
     }
 
