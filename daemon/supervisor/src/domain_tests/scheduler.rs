@@ -63,7 +63,7 @@ fn phase(receipt: &v1::Receipt) -> Option<v1::ReceiptPhase> {
 
 fn seeded_daemon(label: &str) -> (Arc<AkortDaemon>, std::path::PathBuf) {
     let dir = std::env::temp_dir().join(format!("akort-{label}-{}", uuid::Uuid::now_v7()));
-    let daemon = AkortDaemon::open(
+    let daemon = crate::daemon::test_support::template::open(
         DaemonConfig::new(&dir)
             .with_clock(Arc::new(ManualClock::new(at(10, 50))))
             .with_atlas_seed(),

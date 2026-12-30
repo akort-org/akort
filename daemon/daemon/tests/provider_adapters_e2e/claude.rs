@@ -343,7 +343,7 @@ impl Rig {
         let mcp = UnixListener::bind(sock_dir.join("mcp.sock")).unwrap();
         let home = ensure_agent_home_dir(&state_dir, AGENT).unwrap();
 
-        let daemon = AkortDaemon::open(
+        let daemon = akort_daemon_runtime::daemon::test_support::template::open(
             DaemonConfig::new(&state_dir).with_clock(Arc::new(ManualClock::new(at(10, 50)))),
         )
         .unwrap();

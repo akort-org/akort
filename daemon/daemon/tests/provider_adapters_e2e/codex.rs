@@ -2170,7 +2170,7 @@ impl McpRig {
         let scratch = Scratch::new(label);
         let state_dir = scratch.state_dir();
         std::fs::create_dir_all(&state_dir).unwrap();
-        let daemon = AkortDaemon::open(
+        let daemon = akort_daemon_runtime::daemon::test_support::template::open(
             DaemonConfig::new(&state_dir)
                 .with_clock(Arc::new(ManualClock::new(at(10, 50))))
                 .with_atlas_seed(),

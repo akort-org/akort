@@ -1526,7 +1526,9 @@ mod tests {
         repo: &Path,
         exclusive_resource: Option<&str>,
     ) -> Arc<AkortDaemon> {
-        let daemon = AkortDaemon::open(DaemonConfig::new(root.join("state"))).expect("open daemon");
+        let daemon =
+            crate::daemon::test_support::template::open(DaemonConfig::new(root.join("state")))
+                .expect("open daemon");
         let (repo, resource) = (
             repo.display().to_string(),
             exclusive_resource.map(str::to_owned),

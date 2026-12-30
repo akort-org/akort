@@ -50,7 +50,7 @@ impl Drop for ShortDir {
 }
 
 fn open_in(dir: &ShortDir) -> Arc<AkortDaemon> {
-    AkortDaemon::open(
+    akort_daemon_runtime::daemon::test_support::template::open(
         akort_daemon::DaemonConfig::new(dir.path())
             .with_clock(clock())
             .with_atlas_seed(),
