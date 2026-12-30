@@ -72,39 +72,9 @@ impl SourceKind {
         }
     }
 
-    /// The `import_sessions.source_kind` column value; the 0012 CHECK admits only `repo` and `session`.
-    pub(super) fn sql_kind(self) -> &'static str {
-        match self {
-            Self::Repo | Self::Dir => "repo",
-            Self::Session | Self::T3Code | Self::ClaudeCode | Self::Codex => "session",
-        }
-    }
-
-    pub(super) fn stored_flavor(self) -> Option<&'static str> {
-        match self {
-            Self::Dir | Self::T3Code | Self::ClaudeCode | Self::Codex => Some(self.as_str()),
-            Self::Repo | Self::Session => None,
-        }
-    }
-
     #[doc(hidden)]
     pub fn is_snapshot(self) -> bool {
         matches!(self, Self::T3Code | Self::ClaudeCode | Self::Codex)
-    }
-
-    /// Recovers the exact kind from the stored column and record flavor, failing closed on any mismatch.
-    pub(super) fn from_stored(sql_kind: &str, flavor: Option<&str>) -> Option<Self> {
-        match flavor {
-            Some("dir") => (sql_kind == "repo").then_some(Self::Dir),
-            Some(flavor) => Self::parse(flavor).filter(|kind| {
-                sql_kind == "session" && kind.is_snapshot() && kind.as_str() == flavor
-            }),
-            None => match sql_kind {
-                "repo" => Some(Self::Repo),
-                "session" => Some(Self::Session),
-                _ => None,
-            },
-        }
     }
 }
 

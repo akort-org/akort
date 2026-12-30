@@ -8,7 +8,7 @@ use akort_proto::v1;
 
 use super::store::{self, ImportRow, State};
 use super::{
-    AGENTS, IMPORT_PREFERENCES_META_KEY, MANIFESTS, MCP_SERVERS, MISSIONS, PINS, PROJECTS, THREADS,
+    AGENTS, IMPORT_PREFERENCES_META_KEY, MANIFESTS, MCP_SERVERS, MISSIONS, PROJECTS, THREADS,
     TRANSCRIPT, advance, save,
 };
 use crate::docs::unbind_repo;
@@ -96,9 +96,6 @@ fn remove_transcripts(tx: &mut Tx, created: &[v1::Ref]) -> Result<(), Rejection>
 
 /// Commit writes parents first, so the reverse order removes children first.
 fn remove_agents(tx: &mut Tx, created: &[v1::Ref]) -> Result<(), Rejection> {
-    for id in ids_of(created, PINS) {
-        tx.remove::<v1::Pin>(id);
-    }
     for id in ids_of(created, AGENTS).rev() {
         tx.remove::<v1::Agent>(id);
         tx.internal().agents.remove(id);

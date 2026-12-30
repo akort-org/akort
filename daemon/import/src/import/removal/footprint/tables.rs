@@ -72,12 +72,7 @@ pub(super) const SQL_TABLES: &[(&str, Class<Rows>)] = &[
     ("import_sessions", History),
     ("inference_slot_leases", History),
     ("lane_completion_witnesses", any(&["plan_id", "node_id"])),
-    (
-        "lead_direct_work_counters",
-        any(&["agent_id", "mission_id"]),
-    ),
     ("mesh_peer_pins", Unrelated),
-    ("mesh_roots_seen", Unrelated),
     // The docs index derives its own two prefixes from the repo and outlives the project.
     (
         "meta",
@@ -100,8 +95,6 @@ pub(super) const SQL_TABLES: &[(&str, Class<Rows>)] = &[
     ("node_reconcile_moves", any(&["node_id"])),
     ("node_upstreams", any(&["dependent_id", "prerequisite_id"])),
     ("outbox", live(&["target_id"], "state != 'done'")),
-    ("peer_acks", Unrelated),
-    ("peer_inbox", Unrelated),
     ("peer_outbox", Unrelated),
     ("peer_snapshot_cache", Unrelated),
     ("plan_edge_policies", any(&["edge_id"])),
@@ -137,7 +130,6 @@ pub(super) const SQL_TABLES: &[(&str, Class<Rows>)] = &[
     ),
     ("review_telemetry", History),
     ("rotation_attempts", any(&["agent_id"])),
-    ("scheduled_tasks", any(&["project_id", "bound_mission_id"])),
     ("schema_migrations", Unrelated),
     (
         "scope_ledgers",

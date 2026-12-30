@@ -71,7 +71,6 @@ pub(super) fn preview_snapshot(
         fingerprint: Some(scan.fingerprint),
         created: Vec::new(),
         mission_id,
-        snapshot_flavor: kind.stored_flavor().map(str::to_owned),
         selected_item_ids: Vec::new(),
         resolved_workspace_root: None,
         resolved_fingerprint: None,
