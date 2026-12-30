@@ -283,6 +283,7 @@ impl LiveDaemon {
         let cfg = akort_daemon::DaemonConfig::new(&_dir.0)
             .with_clock(clock)
             .with_atlas_seed()
+            .with_account_providers(akort_daemon::harness::providers::account_port())
             .with_trusted_local_device(Some(DEVICE.to_owned()));
         let daemon = akort_daemon::AkortDaemon::open(cfg).expect("open daemon");
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")

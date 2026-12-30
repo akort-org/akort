@@ -5796,6 +5796,7 @@ async fn grpc_transport_and_store_reload_rotated_session_token_after_daemon_rest
     let daemon1 = AkortDaemon::open(
         DaemonConfig::new(&dir)
             .with_clock(clock.clone())
+            .with_account_providers(akort_daemon::harness::providers::account_port())
             .with_atlas_seed()
             .with_trusted_local_device(Some("desktop-local".to_owned()))
             .with_agent_runner(Arc::new(TestExecutionAdapter::default())),
@@ -5858,6 +5859,7 @@ async fn grpc_transport_and_store_reload_rotated_session_token_after_daemon_rest
     let daemon2 = AkortDaemon::open(
         DaemonConfig::new(&dir)
             .with_clock(clock)
+            .with_account_providers(akort_daemon::harness::providers::account_port())
             .with_atlas_seed()
             .with_trusted_local_device(Some("desktop-local".to_owned()))
             .with_agent_runner(Arc::new(TestExecutionAdapter::default())),

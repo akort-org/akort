@@ -5441,6 +5441,7 @@ mod real_daemon {
             let dir = TempDir::new("store-live");
             let daemon = AkortDaemon::open(
                 DaemonConfig::new(&dir.0)
+                    .with_account_providers(akort_daemon::harness::providers::account_port())
                     .with_atlas_seed()
                     .with_trusted_local_device(Some(DEVICE.to_owned())),
             )

@@ -47,6 +47,7 @@ impl Host {
             DaemonConfig::new(dir.path())
                 .with_environment(ids::ENV_LOCAL, ids::ENV_LOCAL)
                 .with_clock(clock())
+                .with_account_providers(akort_daemon::harness::providers::account_port())
                 .with_trusted_local_device(Some(DEVICE.to_owned())),
         )
         .expect("open daemon");

@@ -735,6 +735,7 @@ async fn live_grpc_schedule_service_and_store_sync_round_trip() {
         DaemonConfig::new(dir.path())
             .with_clock(clock())
             .with_atlas_seed()
+            .with_account_providers(akort_daemon::harness::providers::account_port())
             .with_trusted_local_device(Some(device.clone())),
     )
     .expect("open daemon");
