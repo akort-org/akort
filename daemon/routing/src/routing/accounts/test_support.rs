@@ -72,7 +72,7 @@ impl Dir {
     #[doc(hidden)]
     pub fn db(&self) -> Connection {
         let mut conn = Connection::open(self.0.join("state").join("accounts-test.sqlite")).unwrap();
-        crate::storage::migrate_through(&mut conn, i64::MAX).unwrap();
+        crate::storage::migrate_schema(&mut conn).unwrap();
         conn
     }
 }

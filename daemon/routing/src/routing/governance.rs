@@ -1761,7 +1761,7 @@ mod tests {
 
     fn db() -> Connection {
         let mut conn = Connection::open_in_memory().expect("open");
-        crate::storage::migrate_through(&mut conn, i64::MAX).expect("migrate");
+        crate::storage::migrate_schema(&mut conn).expect("migrate");
         conn
     }
 

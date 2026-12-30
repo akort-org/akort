@@ -2005,7 +2005,7 @@ mod tests {
         let mut conn = Connection::open(state_dir.join(DATABASE_FILE)).expect("db");
         conn.pragma_update(None, "journal_mode", "WAL")
             .expect("wal");
-        storage::migrate_through(&mut conn, i64::MAX).expect("migrate");
+        storage::migrate_schema(&mut conn).expect("migrate");
         conn.execute(
             "INSERT INTO environment (singleton, environment_id, stream_epoch, created_at) VALUES (1, ?1, 'epoch', '2026-01-01T00:00:00Z')",
             [ENV],

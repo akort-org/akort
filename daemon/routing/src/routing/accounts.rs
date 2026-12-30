@@ -3870,7 +3870,7 @@ mod tests {
         }
 
         let mut conn = Connection::open(state.join(crate::storage::DATABASE_FILE)).unwrap();
-        crate::storage::migrate_through(&mut conn, i64::MAX).unwrap();
+        crate::storage::migrate_schema(&mut conn).unwrap();
         let proxy = proxied("p", "org-p");
         insert(&conn, &proxy, &proxy.binding, None, true, 1).unwrap();
         assert!(!state.join("accounts").exists());
@@ -4341,7 +4341,7 @@ mod tests {
         std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
 
         let mut conn = Connection::open(state.join(crate::storage::DATABASE_FILE)).unwrap();
-        crate::storage::migrate_through(&mut conn, i64::MAX).unwrap();
+        crate::storage::migrate_schema(&mut conn).unwrap();
         pool.register(&conn, &local(&pool, "a1"), 1).await.unwrap();
         assert_eq!(resolve(None, "a1"), Ok(Some(home.clone())));
         std::fs::remove_dir(&home).unwrap();
@@ -4485,7 +4485,7 @@ mod tests {
         let user = dir.0.join("home");
         let pool = dir.pool(Arc::new(Shown::default()));
         let mut conn = Connection::open(state.join(crate::storage::DATABASE_FILE)).unwrap();
-        crate::storage::migrate_through(&mut conn, i64::MAX).unwrap();
+        crate::storage::migrate_schema(&mut conn).unwrap();
         let resolve = |explicit: Option<&Path>, key: &str| {
             resolve_and_verify_launch_home(&state, "claude", key, explicit, &[&user])
         };
@@ -4554,7 +4554,7 @@ mod tests {
         };
         let home_a = pool.prepare_local_home("claude", "a").unwrap();
         let mut conn = Connection::open(state.join(crate::storage::DATABASE_FILE)).unwrap();
-        crate::storage::migrate_through(&mut conn, i64::MAX).unwrap();
+        crate::storage::migrate_schema(&mut conn).unwrap();
         assert_eq!(
             resolve(Some(&cached), "a"),
             Ok(Some(cached.clone())),

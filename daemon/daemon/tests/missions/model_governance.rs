@@ -30,7 +30,7 @@ use akort_daemon::routing::governance::{
 use akort_daemon::scheduler::InFlight;
 use akort_daemon::state::{AccountEndpoint, AccountMeta, AgentMeta, SecretRef};
 use akort_daemon::storage::{
-    IMPLICIT_MODEL_POLICY_REVISION, ResolvedSpawn, consume_model_approval, migrate_through,
+    IMPLICIT_MODEL_POLICY_REVISION, ResolvedSpawn, consume_model_approval, migrate_schema,
 };
 use akort_daemon::{Actor, AkortDaemon, DaemonConfig, v1};
 use prost::Message;
@@ -46,7 +46,7 @@ const NOW: i64 = 1_800_000_000_000;
 
 fn db() -> Connection {
     let mut conn = Connection::open_in_memory().expect("open");
-    migrate_through(&mut conn, i64::MAX).expect("migrate");
+    migrate_schema(&mut conn).expect("migrate");
     for (account, provider_account) in [(ACCOUNT, "user-1"), (OTHER_ACCOUNT, "user-2")] {
         conn.execute(
             "INSERT INTO account_sources (account_id, provider, provider_account_id, source_kind, priority,

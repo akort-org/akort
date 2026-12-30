@@ -31,7 +31,7 @@ use akort_daemon::routing::accounts::{
     MoveOutcome, NewAccount, PoolDecision, SecretScheme, account_secret_ref, fence_key,
 };
 use akort_daemon::routing::cliproxy::{AuthFile, ProxyReader};
-use akort_daemon::storage::migrate_through;
+use akort_daemon::storage::migrate_schema;
 use akort_daemon::{AkortDaemon, DaemonConfig, v1};
 use akort_daemon_kernel::provider_catalog::HomeContract;
 use common::TestDir;
@@ -184,7 +184,7 @@ impl Env {
 
     fn open(&self) -> Connection {
         let mut conn = Connection::open(self.state.join("akort.sqlite")).expect("open db");
-        migrate_through(&mut conn, i64::MAX).expect("migrate");
+        migrate_schema(&mut conn).expect("migrate");
         conn
     }
 }
@@ -3433,7 +3433,7 @@ async fn f211_failover_launches_a_fresh_runner_without_reusing_old_session_ids()
     let pool = AccountPool::new(&state, Some(&home), reader).unwrap();
     let conn = Connection::open(state.join("akort.sqlite")).unwrap();
     let mut conn = conn;
-    migrate_through(&mut conn, i64::MAX).unwrap();
+    migrate_schema(&mut conn).unwrap();
     pool.register(&conn, &local(&pool, "a1", "org-a", 0), NOW)
         .await
         .unwrap();

@@ -142,7 +142,7 @@ mod tests {
         let dir = Dir::new();
         let database = dir.0.join("state").join(crate::storage::DATABASE_FILE);
         let mut sql = Connection::open(database).unwrap();
-        crate::storage::migrate_through(&mut sql, i64::MAX).unwrap();
+        crate::storage::migrate_schema(&mut sql).unwrap();
         let pool = dir.pool(Arc::new(Shown::default()));
         pool.register(&sql, &local(&pool, "a1"), 1).await.unwrap();
         (dir, pool, sql)
