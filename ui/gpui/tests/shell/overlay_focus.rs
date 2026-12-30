@@ -22,7 +22,7 @@ fn every_overlay_takes_the_keyboard_from_home_and_gives_it_back(cx: &mut TestApp
             s.open_route_picker_for(None, cx);
         }),
         ("agent menu", false, |s, cx| {
-            s.open_context_menu(AGENT_CLIENT.to_owned(), (100.0, 100.0), cx);
+            s.open_context_menu_in_window(AGENT_CLIENT.to_owned(), (100.0, 100.0), None, cx);
         }),
     ];
     for (name, press_enter, open) in overlays {

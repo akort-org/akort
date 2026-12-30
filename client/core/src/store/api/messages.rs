@@ -1,4 +1,4 @@
-use crate::client::{Rpc, list_transcript_bounded_request};
+use crate::client::Rpc;
 use crate::command::Command;
 use crate::store::bounded::{rid, rrev};
 use crate::store::validate::require_text;
@@ -203,29 +203,6 @@ impl AkortStore {
                 request.edit = Some(Edit::ReplaceMessageRef(staged));
             }
             Inner::submit_shown(shown, Command::EditQueue(request)).await
-        })
-    }
-
-    /// A bounded transcript read for agents; refused whole if any item breaks the attachment caps. Never cached.
-    pub fn list_transcript_bounded(
-        &self,
-        target: v1::Target,
-        bounds: v1::TranscriptReadBounds,
-    ) -> Rpc<v1::ListTranscriptResponse> {
-        let inner = self.inner.clone();
-        let window = v1::Window {
-            target: Some(target),
-            ..Default::default()
-        };
-        let request = list_transcript_bounded_request(window, bounds);
-        Box::pin(async move {
-            let response = inner.client.list_transcript(request?).await?;
-            inner.reduce(|_| {
-                response.rows.iter().try_for_each(|item| {
-                    crate::sync::validate_transcript_attachments(&item.attachments)
-                })
-            })?;
-            Ok(response)
         })
     }
 

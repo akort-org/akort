@@ -310,17 +310,13 @@ fn short_id(instance_id: &str) -> &str {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct HostAddress {
     socket: PathBuf,
-    /// `None` for a pre-containment host, whose records sit beside its socket in `state_dir/<id>`.
-    instance_id: Option<String>,
+    instance_id: String,
 }
 
 impl HostAddress {
-    /// `unix://<agent-home>/<agent>/cx/<short_id>/app.sock#<instance_id>`, or a pre-containment `unix://<dir>/app.sock`.
+    /// `unix://<agent-home>/<agent>/cx/<short_id>/app.sock#<instance_id>`.
     fn parse(uri: &str) -> Option<Self> {
-        let (base, instance_id) = match uri.rsplit_once('#') {
-            Some((base, id)) => (base, Some(id)),
-            None => (uri, None),
-        };
+        let (base, id) = uri.rsplit_once('#')?;
         let socket = socket_path(base)?;
         let normalized = socket.components().all(|component| {
             matches!(
@@ -332,19 +328,13 @@ impl HostAddress {
         if !normalized || socket.file_name()? != SOCKET_FILE {
             return None;
         }
-        let Some(id) = instance_id else {
-            return Some(Self {
-                socket,
-                instance_id: None,
-            });
-        };
         let valid = !id.is_empty()
             && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
             && dir.file_name()? == short_id(id)
             && dir.parent()?.file_name()? == HOSTS_DIR;
         valid.then(|| Self {
             socket: socket.clone(),
-            instance_id: Some(id.to_owned()),
+            instance_id: id.to_owned(),
         })
     }
 
@@ -999,28 +989,20 @@ async fn read_loop(
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct HostRecord {
     /// The control socket this host listens on; a URI naming another socket never matches this record.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    socket: Option<PathBuf>,
+    socket: PathBuf,
     pid: u32,
     start_identity: String,
     account_key: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    codex_home: Option<PathBuf>,
-    /// The one agent this host was started for; absent on hosts that predate per-agent containment.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    agent_id: Option<String>,
-    #[serde(default)]
+    codex_home: PathBuf,
+    /// The one agent this host was started for.
+    agent_id: String,
     contained: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    worktree: Option<PathBuf>,
+    worktree: PathBuf,
 }
 
 impl HostRecord {
     fn slot(&self) -> String {
-        match &self.agent_id {
-            Some(agent_id) => host_slot(&self.account_key, agent_id),
-            None => self.account_key.clone(),
-        }
+        host_slot(&self.account_key, &self.agent_id)
     }
 }
 
@@ -1030,10 +1012,11 @@ struct BindingRecord {
     resume_attempt_id: String,
     session_gen: i64,
     session_bind_token: String,
+    #[serde(deserialize_with = "Option::deserialize")]
     control_channel_uri: Option<String>,
+    #[serde(deserialize_with = "Option::deserialize")]
     thread_id: Option<String>,
     /// Kept after an exact unbind as durable proof the binding was dropped.
-    #[serde(default)]
     unbound: bool,
 }
 
@@ -1238,90 +1221,6 @@ async fn unbind_over_teardown_conn(
     outcome
 }
 
-/// Owner-authorized retirement of one exact binding on an unverified pre-upgrade Codex host (one whose `host.json`
-/// lacks a verified `CODEX_HOME`). Verifies `account_key`, the full `SessionBinding`, and `external_session_id`
-/// before durably unbinding (never publishing the legacy host into any supervisor) or confirming host exit.
-/// Generic mismatches on verified hosts are refused.
-#[doc(hidden)]
-pub async fn retire_unverified_binding_for_owner(
-    host: &dyn ProcessHost,
-    key: &SessionKey,
-    binding: &SessionBinding,
-    external_session_id: &str,
-) -> Result<TerminateOutcome, PoolError> {
-    transport::supported()?;
-    let mismatch = |detail: &str| {
-        PoolError::BindingMismatch(format!("codex: {detail}; refusing legacy recovery"))
-    };
-    let Some(uri) = binding.control_channel_uri.as_deref() else {
-        return Err(PoolError::Unverified(
-            "codex: binding has no control channel".into(),
-        ));
-    };
-    let Some(address) = HostAddress::parse(uri) else {
-        return Err(PoolError::Unverified(format!(
-            "codex: not a codex host URI: {uri}"
-        )));
-    };
-    if address.instance_id.is_some() {
-        return Err(mismatch("host has a verified CODEX_HOME"));
-    }
-    let dirs = HostDirs {
-        meta: address.socket_dir().to_path_buf(),
-        address,
-    };
-    let dir = dirs.meta.clone();
-    let record = CodexLauncher::record_of(&dir)?;
-    if record.codex_home.is_some() {
-        return Err(mismatch("host has a verified CODEX_HOME"));
-    }
-    if record.account_key != key.account_key {
-        return Err(mismatch("host belongs to a different account"));
-    }
-    let Some(stored) = read_record(
-        &dir.join(BINDINGS_DIR)
-            .join(binding_file(&binding.session_bind_token)),
-    )?
-    else {
-        return Err(PoolError::Unverified(format!(
-            "codex: no binding record for {} on {uri}",
-            binding.session_bind_token
-        )));
-    };
-    if stored.binding() != *binding {
-        return Err(mismatch("the stored binding differs"));
-    }
-    if stored
-        .thread_id
-        .as_deref()
-        .is_some_and(|thread_id| thread_id != external_session_id)
-    {
-        return Err(mismatch("the binding names another thread"));
-    }
-    if matches!(
-        host.inspect(record.pid, &record.start_identity),
-        Liveness::Exited | Liveness::Reused
-    ) {
-        return Ok(TerminateOutcome::NotRunning);
-    }
-    if stored.unbound {
-        return Ok(TerminateOutcome::Unbound);
-    }
-    let conn = Conn::open(
-        &dirs.address.socket,
-        Duration::from_secs(30),
-        CodexConfig::default().ingress(),
-    )
-    .await
-    .map_err(|error| PoolError::Launch(format!("codex: {error}")))?;
-    unbind_over_teardown_conn(
-        CodexHost::teardown(dirs, conn),
-        binding,
-        external_session_id,
-    )
-    .await
-}
-
 fn read_record(path: &Path) -> Result<Option<BindingRecord>, PoolError> {
     match std::fs::read(path) {
         Ok(bytes) => serde_json::from_slice(&bytes)
@@ -1508,27 +1407,17 @@ impl CodexLauncher {
         Ok(sandbox.with_extra_env(ENV_CODEX_HOME, codex_home.to_string_lossy()))
     }
 
-    /// Locates `uri`'s host: a contained host's records are in `state_dir/<instance_id>`, a pre-containment host's
-    /// beside its socket in `state_dir/<id>`; a URI elsewhere has no records akortd trusts.
+    /// Locates `uri`'s host, whose records are in `state_dir/<instance_id>`.
     fn locate(&self, uri: &str) -> Result<HostDirs, PoolError> {
-        let unknown = || PoolError::Launch(format!("codex: not a codex host URI: {uri}"));
-        let address = HostAddress::parse(uri).ok_or_else(unknown)?;
+        let address = HostAddress::parse(uri)
+            .ok_or_else(|| PoolError::Launch(format!("codex: not a codex host URI: {uri}")))?;
         let state_dir = std::path::absolute(&self.config.state_dir).map_err(|error| {
             PoolError::Launch(format!(
                 "codex: state_dir {}: {error}",
                 self.config.state_dir.display()
             ))
         })?;
-        let meta = match &address.instance_id {
-            Some(instance_id) => state_dir.join(instance_id),
-            None => {
-                let dir = address.socket_dir();
-                if dir.parent() != Some(state_dir.as_path()) {
-                    return Err(unknown());
-                }
-                dir.to_path_buf()
-            }
-        };
+        let meta = state_dir.join(&address.instance_id);
         Ok(HostDirs { address, meta })
     }
 
@@ -1764,30 +1653,18 @@ impl CodexLauncher {
                 "codex: host record belongs to a different account".into(),
             ));
         }
-        let Some(recorded_home) = record.codex_home.clone() else {
-            return Err(PoolError::LaunchRefused(
-                "codex: host record has no verified CODEX_HOME".into(),
-            ));
-        };
-        let Some(agent_id) = record.agent_id.as_deref() else {
-            return Err(PoolError::LaunchRefused(
-                "codex: host record predates per-agent containment".into(),
-            ));
-        };
-        if expected.is_some_and(|expected| expected.agent_id != agent_id) {
+        if expected.is_some_and(|expected| expected.agent_id != record.agent_id) {
             return Err(PoolError::LaunchRefused(
                 "codex: host record belongs to a different agent".into(),
             ));
         }
-        if dirs.address.instance_id.is_none()
-            || record.socket.as_deref() != Some(dirs.address.socket.as_path())
-        {
+        if record.socket != dirs.address.socket {
             return Err(PoolError::LaunchRefused(
                 "codex: host record names another control socket".into(),
             ));
         }
         let socket_dir = dirs.address.socket_dir();
-        self.verify_host_dir(socket_dir, agent_id)?;
+        self.verify_host_dir(socket_dir, &record.agent_id)?;
         let expected_home = self
             .resolve_and_verify_account_home(
                 &record.account_key,
@@ -1798,7 +1675,7 @@ impl CodexLauncher {
             .ok_or_else(|| {
                 PoolError::LaunchRefused("codex: failed to resolve isolated CODEX_HOME".into())
             })?;
-        if recorded_home != expected_home {
+        if record.codex_home != expected_home {
             return Err(PoolError::LaunchRefused(
                 "codex: host CODEX_HOME does not match the account's verified home".into(),
             ));
@@ -1811,12 +1688,12 @@ impl CodexLauncher {
             .into_iter()
             .collect();
         akort_daemon_routing::routing::accounts::verify_isolated_cli_home(
-            &recorded_home,
+            &record.codex_home,
             &extra_user_homes,
         )
         .map_err(|reason| PoolError::LaunchRefused(format!("codex: {reason}")))?;
         if self.host.inspect(record.pid, &record.start_identity) == Liveness::Alive {
-            self.pin_live(&record, &recorded_home);
+            self.pin_live(&record, &record.codex_home);
         }
         Ok(record)
     }
@@ -1830,7 +1707,12 @@ impl CodexLauncher {
 
     /// For a host that fails reattach verification: whether `account_key`'s `binding` on it is provably gone, by the
     /// host's exit or the exact binding's durable unbind.
-    fn legacy_binding_gone(&self, dir: &Path, account_key: &str, binding: &SessionBinding) -> bool {
+    fn unverified_binding_gone(
+        &self,
+        dir: &Path,
+        account_key: &str,
+        binding: &SessionBinding,
+    ) -> bool {
         let Ok(record) = Self::record_of(dir) else {
             return false;
         };
@@ -1970,6 +1852,12 @@ impl CodexLauncher {
                     .into(),
             ));
         }
+        let worktree = std::fs::canonicalize(&context.worktree).map_err(|error| {
+            PoolError::LaunchRefused(format!(
+                "codex: worktree {}: {error}",
+                context.worktree.display()
+            ))
+        })?;
         let account_key = context.account_key.as_str();
         let daemon_state = self.config.daemon_state();
         let socket_dir = ensure_agent_home_dir(&daemon_state, &context.agent_id)
@@ -2096,14 +1984,14 @@ impl CodexLauncher {
             ));
         };
         let record = HostRecord {
-            socket: Some(socket),
+            socket,
             pid,
             start_identity,
             account_key: account_key.to_owned(),
-            codex_home: Some(codex_home.clone()),
-            agent_id: Some(context.agent_id.clone()),
+            codex_home: codex_home.clone(),
+            agent_id: context.agent_id.clone(),
             contained: launched.mode == ContainmentMode::Contained,
-            worktree: std::fs::canonicalize(&context.worktree).ok(),
+            worktree,
         };
         tracing::info!(agent_id = %context.agent_id, pid, mode = ?launched.mode, "codex app-server launched");
         let pinned = {
@@ -2142,7 +2030,7 @@ impl CodexLauncher {
                     dirs,
                     conn,
                     contained: record.contained,
-                    worktree: record.worktree,
+                    worktree: Some(record.worktree),
                 },
                 control_channel_uri: uri,
             }),
@@ -2227,7 +2115,7 @@ impl HostLauncher for CodexLauncher {
                 dirs,
                 conn,
                 contained: record.contained,
-                worktree: record.worktree,
+                worktree: Some(record.worktree),
             })
         })
     }
@@ -2243,8 +2131,7 @@ impl HostLauncher for CodexLauncher {
             self.stop_proven(&record).await?;
             self.retire_pin(&record.slot(), record.pid);
             // The instance dir stays: its records are the durable proof of exit and unbinds.
-            if handle.dirs.address.instance_id.is_some()
-                && let Err(error) = std::fs::remove_dir_all(handle.dirs.address.socket_dir())
+            if let Err(error) = std::fs::remove_dir_all(handle.dirs.address.socket_dir())
                 && error.kind() != std::io::ErrorKind::NotFound
             {
                 tracing::warn!(%error, "codex: could not remove a stopped host's socket dir");
@@ -2601,41 +2488,13 @@ impl CodexAppServer {
         binding: &SessionBinding,
     ) -> Option<ReattachRefused> {
         let launcher = self.supervisor.launcher();
-        launcher
-            .verify_reattach_dir(dirs, Some(key))
-            .err()
-            .map(
-                |_| match launcher.legacy_binding_gone(&dirs.meta, &key.account_key, binding) {
-                    true => ReattachRefused::Absent,
-                    false => ReattachRefused::Mismatch,
-                },
-            )
-    }
-
-    /// Owner-authorized retirement of a host that fails reattach verification (e.g. a pre-upgrade record without
-    /// `CODEX_HOME`): `NotRunning` once its recorded process is proven exited, so a held session's reattach reads `Absent`.
-    pub async fn retire_unverified_host(&self, uri: &str) -> Result<TerminateOutcome, PoolError> {
-        let launcher = self.supervisor.launcher();
-        let dirs = launcher.locate(uri)?;
-        let record = CodexLauncher::record_of(&dirs.meta)?;
-        match launcher.verify_reattach_dir(&dirs, None) {
-            Err(PoolError::LaunchRefused(_)) => {}
-            Err(error) => return Err(error),
-            Ok(_) => {
-                return Err(PoolError::LaunchRefused(
-                    "codex: host verifies; retire its sessions instead".into(),
-                ));
-            }
-        }
-        let outcome = if launcher.host_exited(&record) {
-            TerminateOutcome::NotRunning
-        } else {
-            launcher.signal_and_prove(&record).await?
-        };
-        if outcome == TerminateOutcome::NotRunning {
-            launcher.unpin(&record.slot(), Some(record.pid));
-        }
-        Ok(outcome)
+        let error = launcher.verify_reattach_dir(dirs, Some(key)).err()?;
+        let gone = launcher.unverified_binding_gone(&dirs.meta, &key.account_key, binding);
+        tracing::warn!(?key, %error, gone, "codex host failed reattach verification");
+        Some(match gone {
+            true => ReattachRefused::Absent,
+            false => ReattachRefused::Mismatch,
+        })
     }
 
     async fn reattach_live(
@@ -2666,9 +2525,10 @@ impl CodexAppServer {
         }
         if let Some(uri) = binding.control_channel_uri.as_deref() {
             let launcher = self.supervisor.launcher();
-            let Ok(dirs) = launcher.locate(uri) else {
-                return Err(ReattachRefused::Mismatch);
-            };
+            let dirs = launcher.locate(uri).map_err(|error| {
+                tracing::warn!(?key, %error, "codex host could not be located for reattach");
+                ReattachRefused::Mismatch
+            })?;
             if let Some(refused) = self.unverified(&dirs, key, binding) {
                 return Err(refused);
             }
@@ -3749,16 +3609,13 @@ mod non_unix_tests {
     }
 }
 
-#[cfg(all(any(test, feature = "test-support"), unix))]
-#[doc(hidden)]
-pub mod test_support;
+#[cfg(all(test, unix))]
+mod test_support;
 
 #[cfg(all(test, unix))]
 mod tests {
     #[cfg(target_os = "linux")]
-    use super::test_support::{
-        LegacyHost, legacy, short_root, write_binding_record, write_host_record,
-    };
+    use super::test_support::{StandInHost, short_root, write_binding_record, write_host_record};
     use super::test_support::{accept_ws, server_frame};
     use super::*;
     use std::os::unix::fs::PermissionsExt;
@@ -4168,10 +4025,11 @@ mod tests {
             HostAddress::parse(&host_uri(socket, id)),
             Some(HostAddress {
                 socket: socket.to_path_buf(),
-                instance_id: Some(id.into()),
+                instance_id: id.into(),
             })
         );
         for forged in [
+            "unix:///s/agent-home/a/cx/0123456789ab/app.sock",
             "unix:///s/agent-home/a/cx/0123456789ab/app.sock#0190-other",
             "unix:///s/agent-home/a/xx/0123456789ab/app.sock#0190abcd-0000-7000-8000-0123456789ab",
             "unix:///s/agent-home/a/cx/../0123456789ab/app.sock#x-0123456789ab",
@@ -4214,6 +4072,37 @@ mod tests {
         std::fs::create_dir_all(&socket_dir).unwrap();
         let uri = host_uri(&socket_dir.join(SOCKET_FILE), id);
         (launcher.locate(&uri).unwrap(), uri)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn fallback_home(launcher: &CodexLauncher, dirs: &HostDirs) -> PathBuf {
+        let home = launcher
+            .resolve_and_verify_account_home(
+                "acct",
+                &host_slot("acct", "a1"),
+                None,
+                Some(dirs.address.socket_dir()),
+            )
+            .unwrap()
+            .expect("fallback home");
+        std::fs::create_dir_all(&home).unwrap();
+        home
+    }
+
+    /// A contained host of `a1` recorded with another `CODEX_HOME` than its account resolves to now.
+    #[cfg(target_os = "linux")]
+    fn moved_home_host(app: &CodexAppServer, pid: u32) -> (HostDirs, String) {
+        let launcher = app.supervisor.launcher();
+        let (dirs, uri) = contained_instance(launcher, "a1", "i");
+        let moved = fallback_home(launcher, &dirs).with_file_name("moved.home");
+        std::fs::create_dir_all(&moved).unwrap();
+        write_host_record(&dirs, pid, &moved, "a1");
+        let refused = launcher.verify_reattach_dir(&dirs, None);
+        assert!(
+            matches!(&refused, Err(PoolError::LaunchRefused(reason)) if reason.contains("CODEX_HOME")),
+            "{refused:?}"
+        );
+        (dirs, uri)
     }
 
     fn worktree_spec(root: &Path, env: BTreeMap<String, String>) -> LaunchSpec {
@@ -4595,32 +4484,95 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
-    async fn reattach_refuses_pre_upgrade_host_record_without_codex_home() {
+    async fn a_host_record_missing_any_required_field_is_refused() {
         let dir = akort_daemon_kernel::test_support::TempDir::new("codex-home");
-        let user = dir.0.join("home");
-        std::fs::create_dir_all(&user).unwrap();
-        let state_dir = dir.0.join("state");
-        let _home = register_local_codex(&state_dir, &user, "acct").await;
-        let (app, config) = codex_fixture(&dir, [("HOME", user.display().to_string())]);
-        let instance = config.state_dir.join("inst");
-        write_host_record(&legacy(&instance), std::process::id(), None, None);
-        let uri = socket_uri(&instance.join(SOCKET_FILE));
-        let refused = app.supervisor.launcher().connect(&uri).await;
-        assert!(
-            matches!(&refused, Err(PoolError::LaunchRefused(msg)) if msg.contains("CODEX_HOME")),
-            "{:?}",
-            refused.err()
-        );
+        let (app, _config) = codex_fixture(&dir, []);
+        let launcher = app.supervisor.launcher();
+        let (dirs, uri) = contained_instance(launcher, "a1", "inst");
+        let home = fallback_home(launcher, &dirs);
+        write_host_record(&dirs, std::process::id(), &home, "a1");
         let key = akort_daemon_kernel::test_support::key("a1", "codex", "acct");
+        assert!(launcher.verify_reattach_dir(&dirs, Some(&key)).is_ok());
         let binding = SessionBinding {
             resume_attempt_id: "resume".into(),
             session_gen: 1,
             session_bind_token: "tok".into(),
-            control_channel_uri: Some(uri),
+            control_channel_uri: Some(uri.clone()),
         };
-        assert_eq!(
-            app.reattach(&key, &binding).await,
-            Err(ReattachRefused::Mismatch)
+        let path = dirs.meta.join(HOST_FILE);
+        let whole: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        for field in [
+            "socket",
+            "pid",
+            "start_identity",
+            "account_key",
+            "codex_home",
+            "agent_id",
+            "contained",
+            "worktree",
+        ] {
+            let mut partial = whole.clone();
+            assert!(partial.as_object_mut().unwrap().remove(field).is_some());
+            std::fs::write(&path, partial.to_string()).unwrap();
+            let refused = launcher.connect(&uri).await;
+            assert!(
+                matches!(&refused, Err(PoolError::Unverified(reason)) if reason.contains(field)),
+                "{field}: {:?}",
+                refused.err()
+            );
+            assert_eq!(
+                app.reattach(&key, &binding).await,
+                Err(ReattachRefused::Mismatch),
+                "{field}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_binding_record_missing_any_key_is_refused() {
+        let dir = akort_daemon_kernel::test_support::TempDir::new("codex-binding");
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let path = dir.0.join("tok.json");
+        let whole = serde_json::to_value(BindingRecord {
+            resume_attempt_id: "resume".into(),
+            session_gen: 1,
+            session_bind_token: "tok".into(),
+            control_channel_uri: None,
+            thread_id: None,
+            unbound: false,
+        })
+        .unwrap();
+        std::fs::write(&path, whole.to_string()).unwrap();
+        assert!(read_record(&path).unwrap().is_some());
+        for field in whole.as_object().unwrap().keys() {
+            let mut partial = whole.clone();
+            partial.as_object_mut().unwrap().remove(field).unwrap();
+            std::fs::write(&path, partial.to_string()).unwrap();
+            let refused = read_record(&path);
+            assert!(
+                matches!(&refused, Err(PoolError::Launch(reason)) if reason.contains(field)),
+                "{field}: {refused:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_host_whose_worktree_does_not_resolve_is_never_started() {
+        let dir = akort_daemon_kernel::test_support::TempDir::new("codex-no-worktree");
+        let (app, _config) = codex_fixture(&dir, []);
+        let launcher = app.supervisor.launcher();
+        let key = akort_daemon_kernel::test_support::key("a1", "codex", "acct");
+        let missing = dir.0.join("gone");
+        let context = launcher
+            .host_context(&key, &worktree_spec(&missing, BTreeMap::new()))
+            .unwrap();
+        std::fs::remove_dir_all(&missing).unwrap();
+        let slot = host_slot("acct", "a1");
+        launcher.contexts.lock().insert(slot.clone(), context);
+        let refused = launcher.start(&slot, "inst").await.map(|_| ());
+        assert!(
+            matches!(&refused, Err(PoolError::LaunchRefused(reason)) if reason.contains("codex: worktree")),
+            "{refused:?}"
         );
     }
 
@@ -4635,7 +4587,7 @@ mod tests {
         let _home = register_local_codex(&state_dir, &user, "acct").await;
         let (app, _config) = codex_fixture(&dir, [("HOME", user.display().to_string())]);
         let (dirs, uri) = contained_instance(app.supervisor.launcher(), "a1", "inst");
-        write_host_record(&dirs, std::process::id(), Some(&live), Some("a1"));
+        write_host_record(&dirs, std::process::id(), &live, "a1");
         let refused = app.supervisor.launcher().connect(&uri).await;
         assert!(
             matches!(&refused, Err(PoolError::LaunchRefused(_))),
@@ -4721,7 +4673,7 @@ mod tests {
             "the fallback home sits beside the socket dir, never inside it"
         );
         std::fs::create_dir_all(&fallback).unwrap();
-        write_host_record(&instance, std::process::id(), Some(&fallback), Some("a1"));
+        write_host_record(&instance, std::process::id(), &fallback, "a1");
         assert!(launcher.verify_reattach_dir(&instance, Some(&key)).is_ok());
         let other = akort_daemon_kernel::test_support::key("a2", "codex", "acct");
         assert!(
@@ -4861,8 +4813,8 @@ mod tests {
             .unwrap()
             .expect("fallback home");
         std::fs::create_dir_all(&fallback).unwrap();
-        let mut old = LegacyHost::spawn();
-        write_host_record(&instance, old.pid(), Some(&fallback), Some("a1"));
+        let mut old = StandInHost::spawn();
+        write_host_record(&instance, old.pid(), &fallback, "a1");
         assert!(launcher.verify_reattach_dir(&instance, Some(&key)).is_ok());
 
         let home = register_local_codex(&state_dir, &user, "acct").await;
@@ -4921,11 +4873,9 @@ mod tests {
     #[tokio::test]
     async fn an_unverified_host_binding_reads_absent_only_once_its_host_exited() {
         let dir = akort_daemon_kernel::test_support::TempDir::new("codex-home");
-        let (app, config) = codex_fixture(&dir, []);
-        let instance = config.state_dir.join("inst");
-        let mut host = LegacyHost::spawn();
-        write_host_record(&legacy(&instance), host.pid(), None, None);
-        let uri = socket_uri(&instance.join(SOCKET_FILE));
+        let (app, _config) = codex_fixture(&dir, []);
+        let mut host = StandInHost::spawn();
+        let (_, uri) = moved_home_host(&app, host.pid());
         let key = akort_daemon_kernel::test_support::key("a1", "codex", "acct");
         let binding = SessionBinding {
             resume_attempt_id: "resume".into(),
@@ -4959,11 +4909,8 @@ mod tests {
     #[tokio::test]
     async fn a_detached_terminate_unbinds_the_exact_binding_on_an_unverified_host() {
         let dir = short_root();
-        let (app, config) = codex_fixture(&dir, []);
-        let instance = config.state_dir.join("i");
-        write_host_record(&legacy(&instance), std::process::id(), None, None);
-        let socket = instance.join(SOCKET_FILE);
-        let uri = socket_uri(&socket);
+        let (app, _config) = codex_fixture(&dir, []);
+        let (dirs, uri) = moved_home_host(&app, std::process::id());
         let key = akort_daemon_kernel::test_support::key("a1", "codex", "acct");
         let binding = SessionBinding {
             resume_attempt_id: "resume".into(),
@@ -4971,7 +4918,7 @@ mod tests {
             session_bind_token: "tok".into(),
             control_channel_uri: Some(uri.clone()),
         };
-        write_binding_record(&instance, &binding, "thr-1");
+        write_binding_record(&dirs.meta, &binding, "thr-1");
         let launch = |external: &str| SessionLaunch {
             pid: None,
             start_identity: None,
@@ -4980,24 +4927,32 @@ mod tests {
             session_bind_token: "tok".into(),
             process_group_token: None,
         };
-        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let listener = tokio::net::UnixListener::bind(&dirs.address.socket).unwrap();
         let peer = tokio::spawn(async move {
-            let (mut reader, mut write) = accept_ws(&listener).await;
-            let ws::Message::Text(request) = ws::read_message(&mut reader, MAX_FRAME_BYTES)
-                .await
-                .unwrap()
-            else {
-                panic!("thread/loaded/list expected");
-            };
-            let request: Value = serde_json::from_str(&request).unwrap();
-            assert_eq!(request["method"], "thread/loaded/list");
-            let answer = json!({ "id": request["id"], "result": { "data": ["thr-1"] } });
-            write
-                .write_all(&server_frame(&answer.to_string()))
-                .await
-                .unwrap();
+            for loaded in ["thr-other", "thr-1"] {
+                let (mut reader, mut write) = accept_ws(&listener).await;
+                let ws::Message::Text(request) = ws::read_message(&mut reader, MAX_FRAME_BYTES)
+                    .await
+                    .unwrap()
+                else {
+                    panic!("thread/loaded/list expected");
+                };
+                let request: Value = serde_json::from_str(&request).unwrap();
+                assert_eq!(request["method"], "thread/loaded/list");
+                let answer = json!({ "id": request["id"], "result": { "data": [loaded] } });
+                write
+                    .write_all(&server_frame(&answer.to_string()))
+                    .await
+                    .unwrap();
+            }
         });
 
+        let stored = || {
+            let file = binding_file(&binding.session_bind_token);
+            read_record(&dirs.meta.join(BINDINGS_DIR).join(file))
+                .unwrap()
+                .expect("binding record")
+        };
         let wrong = app.terminate(&launch("thr-other")).await;
         assert!(
             matches!(&wrong, Err(PoolError::BindingMismatch(_))),
@@ -5007,21 +4962,25 @@ mod tests {
             app.reattach(&key, &binding).await,
             Err(ReattachRefused::Mismatch)
         );
+        let elsewhere = app.terminate(&launch("thr-1")).await;
+        assert!(
+            matches!(&elsewhere, Err(PoolError::BindingMismatch(_))),
+            "a live host that holds another thread proves nothing: {elsewhere:?}"
+        );
+        assert!(!stored().unbound, "a refused teardown keeps the binding");
         assert_eq!(
             app.terminate(&launch("thr-1")).await,
             Ok(TerminateOutcome::Unbound)
         );
+        assert!(
+            app.sessions.lock().is_empty(),
+            "the unverified host is never published"
+        );
         tokio::time::timeout(Duration::from_secs(10), peer)
             .await
-            .expect("the fake host answered the one lookup")
+            .expect("the fake host answered both lookups")
             .unwrap();
-        let unbound = read_record(
-            &instance
-                .join(BINDINGS_DIR)
-                .join(binding_file(&binding.session_bind_token)),
-        )
-        .unwrap()
-        .expect("durable unbind");
+        let unbound = stored();
         assert!(unbound.unbound);
         assert_eq!(unbound.binding(), binding);
         assert_eq!(unbound.thread_id.as_deref(), Some("thr-1"));

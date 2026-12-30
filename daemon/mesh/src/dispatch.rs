@@ -4,8 +4,7 @@
 //! fence against concurrent edits of the lane; [`S8EditFence`] adds nothing, and `record_snapshot`
 //! re-proves the row is still `staging` at the fence before the capture is recorded.
 //!
-//! Startup: every `--mesh-lanes` boot goes through [`boot_mesh_lanes`], whose G4 [`mesh_cutover`]
-//! refuses to enable lanes over pre-0011 mesh state before any reconciler runs.
+//! Startup: every `--mesh-lanes` boot goes through [`boot_mesh_lanes`].
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -1197,38 +1196,32 @@ pub struct MeshLanes {
     pub dispatcher: Arc<Dispatcher>,
 }
 
+/// The startup step that failed; no lane was enabled.
 #[derive(Debug)]
-pub enum MeshBootError {
-    /// G4 refused: nothing was reconciled and the cutover is not stamped.
-    Cutover(CutoverRefusal),
-    Step {
-        step: &'static str,
-        error: DaemonError,
-    },
+pub struct MeshBootError {
+    pub step: &'static str,
+    pub error: DaemonError,
 }
 
 impl std::fmt::Display for MeshBootError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Cutover(refusal) => refusal.fmt(f),
-            Self::Step { step, error } => write!(f, "mesh lanes: {step} failed: {error}"),
-        }
+        write!(f, "mesh lanes: {} failed: {}", self.step, self.error)
     }
 }
 
 impl std::error::Error for MeshBootError {}
 
 fn step<T>(step: &'static str, result: Result<T, DaemonError>) -> Result<T, MeshBootError> {
-    result.map_err(|error| MeshBootError::Step { step, error })
+    result.map_err(|error| MeshBootError { step, error })
 }
 
-/// The only `--mesh-lanes` startup path (akortd and in-process gates), in the fixed G4 order.
+/// The only `--mesh-lanes` startup path (akortd and in-process gates), in a fixed order.
 pub async fn boot_mesh_lanes(
     daemon: &Arc<DaemonCore>,
     config: MeshLanesConfig,
 ) -> Result<MeshLanes, MeshBootError> {
     step("cgroup delegation", CgroupRoot::ensure().map(drop))?;
-    step("record runs root", record_runs_root(daemon).await)?;
+    step("unowned run check", refuse_unowned_runs(daemon).await)?;
     let peer_lanes = config
         .peer_lanes
         .unwrap_or_else(|| super::peer_lane::PeerLanes::default_for(daemon));
@@ -1237,12 +1230,15 @@ pub async fn boot_mesh_lanes(
         super::peer_lane::install(daemon, peer_lanes),
     )?;
     let dispatcher = step("dispatcher install", install(daemon, config.dispatcher))?;
-    mesh_cutover(daemon).await?;
-    step(
+    let commands = step(
         "remote command reconcile",
         super::remote_command::boot_reconcile(daemon)
             .await
             .map_err(|status| DaemonError::Invalid(status.message().to_owned())),
+    )?;
+    step(
+        "remote command exit proof",
+        commands.require_unbound_proven(),
     )?;
     step(
         "peer lane reconcile",
@@ -1251,13 +1247,15 @@ pub async fn boot_mesh_lanes(
     step("origin reconcile", boot_reconcile(daemon).await)?;
     // Keyed on ledger membership alone, so a reconcile that failed or was skipped never loses its cgroup.
     step("orphan git runs", reap_orphan_git_runs(daemon).await)?;
+    // Last, so one bad row never keeps the other lanes from being recovered.
+    step("remote command binding", commands.require_bound())?;
     dispatcher.start();
     Ok(MeshLanes { dispatcher })
 }
 
-/// Reaps every git run cgroup that no ledger row names, in any state.
-async fn reap_orphan_git_runs(daemon: &Arc<DaemonCore>) -> Result<(), DaemonError> {
-    let ledgered = daemon
+/// Every run cgroup a ledger row names, in any state.
+async fn ledgered_runs(daemon: &DaemonCore) -> Result<HashSet<PathBuf>, DaemonError> {
+    daemon
         .query_ledger(|sql| {
             let mut statement = sql.prepare(
                 "SELECT promotion_cgroup_path FROM remote_dispatches WHERE promotion_cgroup_path IS NOT NULL
@@ -1267,362 +1265,44 @@ async fn reap_orphan_git_runs(daemon: &Arc<DaemonCore>) -> Result<(), DaemonErro
             let paths = statement
                 .query_map([], |row| row.get::<_, String>(0))?
                 .map(|path| path.map(PathBuf::from))
-                .collect::<Result<std::collections::HashSet<_>, _>>()?;
+                .collect::<Result<HashSet<_>, _>>()?;
             Ok(paths)
         })
         .await
-        .map_err(|status| DaemonError::Invalid(status.message().to_owned()))?;
-    LaneLauncher::reap_orphan_git_runs(&ledgered)
+        .map_err(|status| DaemonError::Invalid(status.message().to_owned()))
+}
+
+/// A ledger reset on the same boot leaves earlier lane runs alive with no row to recover them: refuse, never kill.
+async fn refuse_unowned_runs(daemon: &DaemonCore) -> Result<(), DaemonError> {
+    require_owned(&LaneLauncher::unowned_populated_runs(
+        &ledgered_runs(daemon).await?,
+    )?)
+}
+
+fn require_owned(unowned: &[PathBuf]) -> Result<(), DaemonError> {
+    if unowned.is_empty() {
+        return Ok(());
+    }
+    let names: Vec<_> = unowned
+        .iter()
+        .map(|path| path.display().to_string())
+        .collect();
+    Err(DaemonError::Containment(format!(
+        "these cgroups still run processes that no ledger row owns (was the state dir reset?): {}. \
+         End each one by writing 1 to its cgroup.kill, or reboot the host, then start akortd again",
+        names.join(", ")
+    )))
+}
+
+/// Reaps every git run cgroup that no ledger row names, in any state.
+async fn reap_orphan_git_runs(daemon: &DaemonCore) -> Result<(), DaemonError> {
+    LaneLauncher::reap_orphan_git_runs(&ledgered_runs(daemon).await?)
         .await
         .map(drop)
 }
 
-pub const META_CUTOVER: &str = "mesh.cutover_0011";
-pub const META_CUTOVER_PENDING_BOOT: &str = "mesh.cutover_pending_boot_id";
-pub const META_LAST_BOOT_ID: &str = "mesh.last_boot_id";
-/// Names kept per blocker class; `total` still counts every blocker.
-pub const CUTOVER_LIST_CAP: usize = 32;
-
-/// Why G4 refused to enable mesh lanes; each class names its own operator action.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct CutoverRefusal {
-    pub db_blockers: Vec<String>,
-    pub fs_blockers: Vec<String>,
-    pub unreachable_roots: Vec<String>,
-    pub reboot_required: bool,
-    pub total: usize,
-}
-
-impl CutoverRefusal {
-    fn is_clear(&self) -> bool {
-        self.total == 0
-    }
-
-    fn push(list: &mut Vec<String>, total: &mut usize, name: String) {
-        *total += 1;
-        if list.len() < CUTOVER_LIST_CAP {
-            list.push(name);
-        }
-    }
-}
-
-impl std::fmt::Display for CutoverRefusal {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        writeln!(
-            f,
-            "mesh lanes refused: {} blocker(s) from a build before migration 0011",
-            self.total
-        )?;
-        let classes = [
-            (
-                &self.db_blockers,
-                "active mesh rows: finish or clear them on the previous build (wiping the work root does NOT clear them)",
-            ),
-            (
-                &self.fs_blockers,
-                "pool claims and live cgroups: wipe that work root, or end those processes",
-            ),
-            (
-                &self.unreachable_roots,
-                "recorded roots that cannot be inspected: remount them, or recreate each as an empty directory",
-            ),
-        ];
-        for (names, action) in classes {
-            if !names.is_empty() {
-                writeln!(f, "- {action}:")?;
-                for name in names {
-                    writeln!(f, "    {name}")?;
-                }
-            }
-        }
-        if self.reboot_required {
-            writeln!(
-                f,
-                "- earlier builds ran lanes under an unrecorded cgroup root: reboot the host once"
-            )?;
-        }
-        Ok(())
-    }
-}
-
-impl std::error::Error for CutoverRefusal {}
-
 const DISPATCH_TERMINAL: &str =
     "('completed','no_change','cancelled','failed','dispatch_orphaned_on_offline_peer')";
-const LANE_TERMINAL: &str = "('returned','no_change','cancelled','expired','failed')";
-
-fn upsert_root(
-    sql: &rusqlite::Connection,
-    kind: &str,
-    path: &str,
-    boot_id: &str,
-    now_ms: i64,
-) -> rusqlite::Result<()> {
-    sql.execute(
-        "INSERT INTO mesh_roots_seen (kind, path, boot_id, first_seen_ms, last_seen_ms)
-         VALUES (?1, ?2, ?3, ?4, ?4)
-         ON CONFLICT (kind, path) DO UPDATE SET boot_id = excluded.boot_id, last_seen_ms = excluded.last_seen_ms",
-        params![kind, path, boot_id, now_ms],
-    )
-    .map(drop)
-}
-
-fn meta(sql: &rusqlite::Connection, key: &str) -> rusqlite::Result<Option<String>> {
-    sql.query_row("SELECT value FROM meta WHERE key = ?1", params![key], |r| {
-        r.get(0)
-    })
-    .optional()
-}
-
-fn set_meta(sql: &rusqlite::Connection, key: &str, value: &str) -> rusqlite::Result<()> {
-    sql.execute(
-        "INSERT INTO meta (key, value) VALUES (?1, ?2)
-         ON CONFLICT (key) DO UPDATE SET value = excluded.value",
-        params![key, value],
-    )
-    .map(drop)
-}
-
-/// G4 reboot proof: two readable, non-empty boot ids that differ (an unreadable read proves nothing).
-fn rebooted_since(seen: &str, current: &str) -> bool {
-    !seen.is_empty() && !current.is_empty() && seen != current
-}
-
-fn system_boot_id() -> String {
-    #[cfg(target_os = "linux")]
-    {
-        std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
-            .map(|id| id.trim().to_owned())
-            .unwrap_or_default()
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        String::new()
-    }
-}
-
-/// G4a boot step 2: records this process's cgroup runs root before anything is spawned under it.
-pub async fn record_runs_root(daemon: &Arc<DaemonCore>) -> Result<(), DaemonError> {
-    let runs = CgroupRoot::get()?.runs.to_string_lossy().into_owned();
-    let clock = daemon.mesh().clock().clone();
-    commit(daemon, move |tx| {
-        let (boot_id, wnow) = (clock.boot_id(), clock.now_ms());
-        upsert_root(tx.sql(), "cgroup_runs", &runs, &boot_id, wnow).map_err(sql_err)
-    })
-    .await
-}
-
-fn db_blockers(sql: &rusqlite::Connection) -> rusqlite::Result<(Vec<String>, usize)> {
-    let queries = [
-        format!(
-            "SELECT 'remote_dispatches ' || dispatch_id || ' (' || state || ')' FROM remote_dispatches
-             WHERE state NOT IN {DISPATCH_TERMINAL}"
-        ),
-        format!(
-            "SELECT 'dispatch_worktrees ' || dispatch_id || ' (' || state || ')' FROM dispatch_worktrees
-             WHERE state NOT IN {LANE_TERMINAL}"
-        ),
-        "SELECT 'remote_commands ' || command_id || ' (' || state || ')' FROM remote_commands
-         WHERE state IN ('exec_reserved','running')
-            OR (sandbox_cgroup_path IS NOT NULL AND sandbox_exited_at_ms IS NULL)"
-            .to_owned(),
-    ];
-    let (mut names, mut total) = (Vec::new(), 0);
-    for query in queries {
-        let mut stmt = sql.prepare(&query)?;
-        for name in stmt.query_map([], |r| r.get::<_, String>(0))? {
-            CutoverRefusal::push(&mut names, &mut total, name?);
-        }
-    }
-    Ok((names, total))
-}
-
-struct CutoverSnapshot {
-    db: (Vec<String>, usize),
-    work_roots: Vec<String>,
-    runs_roots: Vec<(String, String)>,
-    prior_activity: bool,
-    pending_boot: Option<String>,
-}
-
-fn cutover_snapshot(sql: &rusqlite::Connection) -> rusqlite::Result<CutoverSnapshot> {
-    let mut roots =
-        sql.prepare("SELECT kind, path, boot_id FROM mesh_roots_seen ORDER BY kind, path")?;
-    let (mut work_roots, mut runs_roots) = (Vec::new(), Vec::new());
-    for row in roots.query_map([], |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, String>(2)?,
-        ))
-    })? {
-        let (kind, path, boot_id) = row?;
-        match kind.as_str() {
-            "work_root" => work_roots.push(path),
-            _ => runs_roots.push((path, boot_id)),
-        }
-    }
-    if let Some(current) = meta(sql, META_WORK_ROOT)?
-        && !work_roots.contains(&current)
-    {
-        work_roots.push(current);
-    }
-    let prior_activity = sql.query_row(
-        "SELECT EXISTS (SELECT 1 FROM quarantine_attempts) OR EXISTS (SELECT 1 FROM remote_dispatches)
-             OR EXISTS (SELECT 1 FROM dispatch_worktrees) OR EXISTS (SELECT 1 FROM remote_commands)",
-        [],
-        |r| r.get(0),
-    )?;
-    Ok(CutoverSnapshot {
-        db: db_blockers(sql)?,
-        work_roots,
-        runs_roots,
-        prior_activity,
-        pending_boot: meta(sql, META_CUTOVER_PENDING_BOOT)?,
-    })
-}
-
-fn parent_readable(path: &Path) -> bool {
-    path.parent()
-        .is_some_and(|parent| std::fs::read_dir(parent).is_ok())
-}
-
-/// Check 2: claims under a work root; a root gone under a readable parent is retired.
-fn inspect_work_root(root: &str, refusal: &mut CutoverRefusal) {
-    let path = Path::new(root);
-    match std::fs::metadata(path) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound && parent_readable(path) => {}
-        Err(_) => CutoverRefusal::push(
-            &mut refusal.unreachable_roots,
-            &mut refusal.total,
-            root.into(),
-        ),
-        Ok(_) => match super::worktree_pool::WorktreePool::claims_at(path) {
-            Ok(claims) => {
-                for claim in claims {
-                    let name = claim.to_string_lossy().into_owned();
-                    CutoverRefusal::push(&mut refusal.fs_blockers, &mut refusal.total, name);
-                }
-            }
-            Err(_) => CutoverRefusal::push(
-                &mut refusal.unreachable_roots,
-                &mut refusal.total,
-                root.into(),
-            ),
-        },
-    }
-}
-
-/// Check 3: live `run-*` cgroups under a runs root of this boot; empty ones are removed.
-fn inspect_runs_root(root: &str, refusal: &mut CutoverRefusal) {
-    match LaneLauncher::populated_runs_at(Path::new(root)) {
-        Ok(super::lane_process::RunsRoot::Retired) => {}
-        Ok(super::lane_process::RunsRoot::Inspected { populated }) => {
-            for cgroup in populated {
-                let name = cgroup.to_string_lossy().into_owned();
-                CutoverRefusal::push(&mut refusal.fs_blockers, &mut refusal.total, name);
-            }
-        }
-        Err(_) => CutoverRefusal::push(
-            &mut refusal.unreachable_roots,
-            &mut refusal.total,
-            root.into(),
-        ),
-    }
-}
-
-/// G4b: once per DB, refuses mesh lanes while any pre-0011 row, claim or live run can remain. A
-/// refusal changes nothing but `rmdir` of cgroups proven empty and the pending reboot marker.
-pub async fn mesh_cutover(daemon: &Arc<DaemonCore>) -> Result<(), MeshBootError> {
-    let snapshot = step(
-        "cutover scan",
-        daemon
-            .query_ledger(|sql| {
-                if meta(sql, META_CUTOVER)?.is_some() {
-                    return Ok(None);
-                }
-                Ok(Some(cutover_snapshot(sql)?))
-            })
-            .await
-            .map_err(|status| DaemonError::Invalid(status.message().to_owned())),
-    )?;
-    let Some(snapshot) = snapshot else {
-        return Ok(());
-    };
-    let clock = daemon.mesh().clock().clone();
-    let boot_id = clock.boot_id();
-    let (db_names, db_total) = snapshot.db;
-    let mut refusal = CutoverRefusal {
-        db_blockers: db_names,
-        total: db_total,
-        ..Default::default()
-    };
-    let mut work_roots = snapshot.work_roots;
-    if let Ok(current) = daemon.mesh_work_root() {
-        let current = canonical(current).to_string_lossy().into_owned();
-        if !work_roots.contains(&current) {
-            work_roots.push(current);
-        }
-    }
-    for root in &work_roots {
-        inspect_work_root(root, &mut refusal);
-    }
-    let mut runs_roots = snapshot.runs_roots;
-    if let Ok(current) = CgroupRoot::get() {
-        let current = current.runs.to_string_lossy().into_owned();
-        if !runs_roots.iter().any(|(path, _)| *path == current) {
-            runs_roots.push((current, boot_id.clone()));
-        }
-    }
-    let prior_boot_known = runs_roots
-        .iter()
-        .any(|(_, seen)| rebooted_since(seen, &boot_id));
-    for (root, seen) in &runs_roots {
-        if !rebooted_since(seen, &boot_id) {
-            inspect_runs_root(root, &mut refusal);
-        }
-    }
-    let rebooted = snapshot
-        .pending_boot
-        .as_deref()
-        .is_some_and(|pending| rebooted_since(pending, &boot_id));
-    if snapshot.prior_activity && !prior_boot_known && !rebooted {
-        refusal.reboot_required = true;
-        refusal.total += 1;
-    }
-    let pass = refusal.is_clear();
-    let outcome = step(
-        "cutover stamp",
-        write(daemon, move |tx| {
-            if !pass {
-                if refusal.reboot_required {
-                    set_meta(tx.sql(), META_CUTOVER_PENDING_BOOT, &boot_id).map_err(sql_err)?;
-                }
-                return Ok(Err(refusal));
-            }
-            let (names, total) = db_blockers(tx.sql()).map_err(sql_err)?;
-            if total > 0 {
-                return Ok(Err(CutoverRefusal {
-                    db_blockers: names,
-                    total,
-                    ..Default::default()
-                }));
-            }
-            let wnow = clock.now_ms();
-            set_meta(tx.sql(), META_CUTOVER, &wnow.to_string()).map_err(sql_err)?;
-            tx.sql()
-                .execute(
-                    "DELETE FROM meta WHERE key = ?1",
-                    params![META_CUTOVER_PENDING_BOOT],
-                )
-                .map_err(sql_err)?;
-            Ok(Ok(()))
-        })
-        .await
-        .and_then(|decided| decided.map_err(rejected)),
-    )?;
-    outcome.map_err(MeshBootError::Cutover)
-}
 
 /// Dispatch bundle chunks as produced by the chunker, in order, first chunk carrying the signed metadata.
 pub type BundleChunkStream = tokio_stream::wrappers::ReceiverStream<v1::BundleChunk>;
@@ -1776,33 +1456,12 @@ fn checked(id: &str) -> Result<&str, DaemonError> {
         .ok_or_else(|| DaemonError::Invalid(format!("invalid id {id:?}")))
 }
 
-/// Boot writer: records (or, without a work root, clears) the roots `worktree_hygiene` re-checks, and
-/// keeps every work root ever used in `mesh_roots_seen` (G4a) so the cutover can inspect it.
+/// Boot writer: records (or, without a work root, clears) the roots `worktree_hygiene` re-checks.
 pub fn record_roots(
     tx: &mut Tx,
     state_dir: &Path,
     work_root: Option<&Path>,
 ) -> Result<(), Rejection> {
-    let now_ms = tx.now.timestamp_millis();
-    let boot_id = system_boot_id();
-    let sql = tx.sql();
-    if let Some(previous) = meta(sql, META_WORK_ROOT).map_err(sql_err)? {
-        let last_boot = meta(sql, META_LAST_BOOT_ID).map_err(sql_err)?;
-        upsert_root(
-            sql,
-            "work_root",
-            &previous,
-            last_boot.as_deref().unwrap_or(""),
-            now_ms,
-        )
-        .map_err(sql_err)?;
-    }
-    if let Some(root) = work_root {
-        let root = canonical(root);
-        upsert_root(sql, "work_root", &root.to_string_lossy(), &boot_id, now_ms)
-            .map_err(sql_err)?;
-    }
-    set_meta(sql, META_LAST_BOOT_ID, &boot_id).map_err(sql_err)?;
     for (key, root) in [
         (META_STATE_ROOT, work_root.map(|_| canonical(state_dir))),
         (META_WORK_ROOT, work_root.map(canonical)),
@@ -3719,8 +3378,6 @@ where
 pub mod test_support;
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
-    use std::process::Command;
-
     use super::test_support::*;
     use super::*;
     use crate::bundle::test_support::host_git;
@@ -4730,13 +4387,6 @@ mod tests {
             .expect("sql");
     }
 
-    async fn meta_of(fx: &Fixture, key: &'static str) -> Option<String> {
-        fx.daemon
-            .query_ledger(move |sql| Ok(meta(sql, key)?))
-            .await
-            .expect("meta")
-    }
-
     /// Every row of the mesh tables, rendered value by value, to prove nothing was rewritten.
     async fn dump_rows(fx: &Fixture) -> Vec<String> {
         fx.daemon
@@ -4764,356 +4414,120 @@ mod tests {
             .expect("dump")
     }
 
-    /// A `cgroup_runs` root recorded on another boot, so check 4 (unknowable prior root) is satisfied.
-    async fn known_prior_boot(fx: &Fixture) {
-        exec(
-            fx,
-            "INSERT INTO mesh_roots_seen (kind, path, boot_id, first_seen_ms, last_seen_ms)
-             VALUES ('cgroup_runs', '/sys/fs/cgroup/akd-retired-by-reboot', 'another-boot', 0, 0)"
-                .into(),
-        )
-        .await;
+    #[test]
+    fn unowned_runs_refuse_the_boot_naming_each_cgroup_and_the_way_out() {
+        require_owned(&[]).expect("nothing to refuse");
+        let refused = require_owned(&["/runs/run-cmd-a".into(), "/runs/run-b".into()])
+            .expect_err("refused")
+            .to_string();
+        for part in [
+            "/runs/run-cmd-a, /runs/run-b",
+            "writing 1 to its cgroup.kill",
+            "reboot the host",
+        ] {
+            assert!(refused.contains(part), "{part}: {refused}");
+        }
     }
 
-    async fn legacy_dispatch(fx: &Fixture, set: &str) -> String {
+    #[tokio::test]
+    async fn a_run_named_by_any_ledger_row_counts_as_owned() {
+        let fx = Fixture::new().await;
         let begun = fx.begin(LANE).await.expect("begin");
         exec(
-            fx,
+            &fx,
             format!(
-                "UPDATE remote_dispatches SET {set} WHERE dispatch_id = '{}'",
+                "UPDATE remote_dispatches SET promotion_cgroup_path = '/runs/run-git-p' WHERE dispatch_id = '{}';
+                 INSERT INTO dispatch_worktrees (dispatch_id, repo_id, trust_profile, slot_id, origin_env_id,
+                   lease_expires_at, state, last_contact_ms, sandbox_cgroup_path)
+                 VALUES ('lane-d', 'repo', 'default', 'slot-0', 'env-o', 0, 'failed', 0, '/runs/run-lane');
+                 INSERT INTO remote_commands (command_id, mission_id, lane_id, peer_env_id, owner_epoch,
+                   dispatch_fence, lease_id, lease_fence, state, updated_cursor, sandbox_cgroup_path)
+                 VALUES ('c-unbound', '', 'l1', 'env-o', 1, 1, 'lease', 1, 'exited', 0, '/runs/run-cmd-c');",
                 begun.dispatch_id
             ),
         )
         .await;
-        begun.dispatch_id
-    }
-
-    fn db_only(refusal: &CutoverRefusal, names: &[String]) {
-        assert_eq!(refusal.db_blockers, names);
-        assert!(refusal.fs_blockers.is_empty(), "{refusal:?}");
-        assert!(refusal.unreachable_roots.is_empty(), "{refusal:?}");
-        assert!(!refusal.reboot_required, "{refusal:?}");
-        assert_eq!(refusal.total, names.len());
-    }
-
-    #[tokio::test]
-    async fn cutover_refuses_a_legacy_completing_reserved_row() {
-        let fx = Fixture::new().await;
-        known_prior_boot(&fx).await;
-        let id = legacy_dispatch(
-            &fx,
-            "state = 'completing', promotion_state = 'reserved', result_head_sha = 'c'",
-        )
-        .await;
-        let before = dump_rows(&fx).await;
-        let refused = refusal(mesh_cutover(&fx.daemon).await);
-        db_only(&refused, &[format!("remote_dispatches {id} (completing)")]);
-        assert_eq!(dump_rows(&fx).await, before, "the legacy row is untouched");
-        assert_eq!(meta_of(&fx, META_CUTOVER).await, None);
-    }
-
-    #[tokio::test]
-    async fn cutover_refuses_a_legacy_interrupted_start() {
-        let fx = Fixture::new().await;
-        known_prior_boot(&fx).await;
-        let id = legacy_dispatch(&fx, "state = 'dispatched'").await;
-        let refused = refusal(mesh_cutover(&fx.daemon).await);
-        db_only(&refused, &[format!("remote_dispatches {id} (dispatched)")]);
-        assert_eq!(meta_of(&fx, META_CUTOVER).await, None);
-    }
-
-    #[tokio::test]
-    async fn cutover_refuses_legacy_peer_lanes_and_commands() {
-        let fx = Fixture::new().await;
-        known_prior_boot(&fx).await;
-        exec(
-            &fx,
-            "INSERT INTO dispatch_worktrees (dispatch_id, repo_id, trust_profile, slot_id, origin_env_id,
-               lease_expires_at, state, last_contact_ms)
-             VALUES ('lane-d', 'repo', 'default', 'slot-0', 'env-o', 0, 'running', 0);
-             INSERT INTO remote_commands (command_id, mission_id, lane_id, peer_env_id, owner_epoch,
-               dispatch_fence, lease_id, lease_fence, state, updated_cursor)
-             VALUES ('cmd-run', 'm', 'l', 'env-o', 1, 1, 'lease', 1, 'running', 0),
-                    ('cmd-unproven', 'm', 'l', 'env-o', 1, 1, 'lease', 1, 'exited', 0);
-             UPDATE remote_commands SET sandbox_cgroup_path = '/x' WHERE command_id = 'cmd-unproven';"
-                .into(),
-        )
-        .await;
-        let refused = refusal(mesh_cutover(&fx.daemon).await);
-        db_only(
-            &refused,
-            &[
-                "dispatch_worktrees lane-d (running)".into(),
-                "remote_commands cmd-run (running)".into(),
-                "remote_commands cmd-unproven (exited)".into(),
-            ],
-        );
-    }
-
-    #[tokio::test]
-    async fn cutover_refuses_a_legacy_claim_as_the_only_offender() {
-        let fx = Fixture::new().await;
-        let claim = legacy_claim(&fx.root.0.join("data/work"));
-        let refused = refusal(mesh_cutover(&fx.daemon).await);
         assert_eq!(
-            refused,
-            CutoverRefusal {
-                fs_blockers: vec![claim.to_string_lossy().into_owned()],
-                total: 1,
-                ..Default::default()
-            }
+            ledgered_runs(&fx.daemon).await.expect("rows"),
+            HashSet::from(
+                ["/runs/run-git-p", "/runs/run-lane", "/runs/run-cmd-c"].map(PathBuf::from)
+            )
         );
-        assert!(dump_rows(&fx).await.is_empty(), "no rows");
-        assert_eq!(meta_of(&fx, META_CUTOVER).await, None);
     }
 
-    #[tokio::test]
-    async fn cutover_refuses_an_unreachable_recorded_root() {
-        use std::os::unix::fs::PermissionsExt;
-        let fx = Fixture::new().await;
-        let locked = fx.root.0.join("data/locked");
-        let root = locked.join("w");
-        std::fs::create_dir_all(&root).expect("root");
-        exec(
-            &fx,
-            format!(
-                "INSERT INTO mesh_roots_seen (kind, path, boot_id, first_seen_ms, last_seen_ms)
-                 VALUES ('work_root', '{}', '', 0, 0)",
-                root.display()
-            ),
-        )
-        .await;
-        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).expect("chmod");
-        let result = mesh_cutover(&fx.daemon).await;
-        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-        let refused = refusal(result);
-        assert_eq!(
-            refused.unreachable_roots,
-            vec![root.to_string_lossy().into_owned()]
-        );
-        assert_eq!(refused.total, 1);
-        assert_eq!(meta_of(&fx, META_CUTOVER).await, None);
-    }
-
-    #[tokio::test]
-    async fn cutover_requires_a_reboot_when_the_prior_cgroup_root_is_unknowable() {
-        let clock = Arc::new(crate::clock::FakeBootClock::new(5_000));
-        let fx = Fixture::build(Some(clock.clone())).await;
-        legacy_dispatch(&fx, "state = 'cancelled'").await;
-        let refused = refusal(mesh_cutover(&fx.daemon).await);
-        assert_eq!(
-            refused,
-            CutoverRefusal {
-                reboot_required: true,
-                total: 1,
-                ..Default::default()
-            }
-        );
-        assert_eq!(
-            meta_of(&fx, META_CUTOVER_PENDING_BOOT).await.as_deref(),
-            Some("fake-boot-0")
-        );
-        refusal(mesh_cutover(&fx.daemon).await);
-
-        clock.reboot("fake-boot-1");
-        mesh_cutover(&fx.daemon)
-            .await
-            .expect("a reboot retires every earlier cgroup");
-        assert_eq!(meta_of(&fx, META_CUTOVER).await.as_deref(), Some("5000"));
-        assert_eq!(meta_of(&fx, META_CUTOVER_PENDING_BOOT).await, None);
-    }
-
-    #[tokio::test]
-    async fn an_unreadable_boot_id_is_never_reboot_proof() {
-        let clock = Arc::new(crate::clock::FakeBootClock::new(5_000));
-        let fx = Fixture::build(Some(clock.clone())).await;
-        legacy_dispatch(&fx, "state = 'cancelled'").await;
-        refusal(mesh_cutover(&fx.daemon).await);
-        known_prior_boot(&fx).await;
-        clock.reboot("");
-        let refused = refusal(mesh_cutover(&fx.daemon).await);
-        assert!(
-            refused.reboot_required,
-            "neither the pending boot nor a recorded root proves a reboot from an empty read: {refused:?}"
-        );
-        assert_eq!(meta_of(&fx, META_CUTOVER).await, None);
-    }
-
-    #[tokio::test]
-    async fn a_quiescent_legacy_db_cuts_over_once() {
-        let fx = Fixture::new().await;
-        known_prior_boot(&fx).await;
-        let id = legacy_dispatch(&fx, "state = 'failed'").await;
-        mesh_cutover(&fx.daemon).await.expect("terminal rows only");
-        let stamp = meta_of(&fx, META_CUTOVER).await.expect("stamped");
-        exec(
-            &fx,
-            format!("UPDATE remote_dispatches SET state = 'completing' WHERE dispatch_id = '{id}'"),
-        )
-        .await;
-        legacy_claim(&fx.root.0.join("data/work"));
-        mesh_cutover(&fx.daemon)
-            .await
-            .expect("a stamped DB is never re-checked");
-        assert_eq!(meta_of(&fx, META_CUTOVER).await, Some(stamp));
-    }
-
-    #[test]
-    fn refusal_display_names_distinct_actions_per_class() {
-        let refusal = CutoverRefusal {
-            db_blockers: vec!["remote_dispatches d1 (completing)".into()],
-            fs_blockers: vec!["/w/pools/r/p/pool-0.owner".into()],
-            unreachable_roots: vec!["/mnt/gone".into()],
-            reboot_required: true,
-            total: 4,
-        };
-        let text = refusal.to_string();
-        let actions = [
-            "finish or clear them on the previous build",
-            "wipe that work root, or end those processes",
-            "remount them, or recreate each as an empty directory",
-            "reboot the host once",
-        ];
-        for action in actions {
-            assert_eq!(text.matches(action).count(), 1, "{action}: {text}");
-        }
-        for name in ["d1", "pool-0.owner", "/mnt/gone"] {
-            assert!(text.contains(name), "{name}: {text}");
-        }
-        let db_only = CutoverRefusal {
-            db_blockers: vec!["x".into()],
-            total: 1,
-            ..Default::default()
-        }
-        .to_string();
-        assert!(actions[1..].iter().all(|action| !db_only.contains(action)));
-    }
-
-    /// A process parked in a fresh cgroup at `path`; killed and removed on drop.
-    struct LiveCgroup {
-        path: PathBuf,
-        child: std::process::Child,
-    }
-
-    impl LiveCgroup {
-        fn spawn(path: PathBuf) -> Self {
-            std::fs::create_dir_all(&path).expect("cgroup");
-            let child = Command::new("sleep").arg("600").spawn().expect("sleep");
-            std::fs::write(path.join("cgroup.procs"), child.id().to_string()).expect("join");
-            Self { path, child }
-        }
-
-        fn alive(&self) -> bool {
-            std::fs::read_to_string(self.path.join("cgroup.procs"))
-                .is_ok_and(|procs| procs.contains(&self.child.id().to_string()))
-        }
-    }
-
-    impl Drop for LiveCgroup {
-        fn drop(&mut self) {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-            let _ = std::fs::remove_dir(&self.path);
-        }
-    }
+    /// Tests that boot lanes or strand a run share one runs root under plain `cargo test`.
+    static RUNS_ROOT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     #[tokio::test]
     #[ignore = "needs exclusive delegated cgroup; run via the systemd-run runner"]
-    async fn cutover_refuses_a_populated_unprefixed_cgroup_as_the_only_offender() {
+    async fn boot_mesh_lanes_refuses_a_populated_run_no_row_owns_and_leaves_it_alive() {
+        let _serial = RUNS_ROOT.lock().await;
         let runs = CgroupRoot::ensure().expect("delegation").runs.clone();
         let fx = Fixture::new().await;
-        record_runs_root(&fx.daemon).await.expect("runs root");
-        let id = uuid::Uuid::now_v7().simple().to_string();
-        let live = LiveCgroup::spawn(runs.join(format!("run-git-{id}")));
-        let leftover = runs.join(format!("run-git-{id}x"));
-        std::fs::create_dir(&leftover).expect("leftover");
-        let refused = refusal(mesh_cutover(&fx.daemon).await);
-        assert_eq!(
-            refused,
-            CutoverRefusal {
-                fs_blockers: vec![live.path.to_string_lossy().into_owned()],
-                total: 1,
-                ..Default::default()
-            }
-        );
-        assert!(live.alive(), "the live run is left running");
-        assert!(!leftover.exists(), "the proven-empty sibling is removed");
-        assert_eq!(meta_of(&fx, META_CUTOVER).await, None);
-    }
+        let run = runs.join(format!("run-cmd-{}", uuid::Uuid::now_v7().simple()));
+        std::fs::create_dir(&run).expect("cgroup");
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("600")
+            .spawn()
+            .expect("sleep");
+        std::fs::write(run.join("cgroup.procs"), child.id().to_string()).expect("join");
 
-    #[tokio::test]
-    #[ignore = "needs exclusive delegated cgroup; run via the systemd-run runner"]
-    async fn cutover_inspects_a_previous_cgroup_runs_root_on_the_same_boot() {
-        let root = CgroupRoot::ensure().expect("delegation").root.clone();
-        let fx = Fixture::new().await;
-        record_runs_root(&fx.daemon).await.expect("runs root");
-        let id = uuid::Uuid::now_v7().simple().to_string();
-        let r1 = root.join(format!("akd-r1-{id}"));
-        let live = LiveCgroup::spawn(r1.join(format!("run-git-{id}")));
-        let boot_id = fx.daemon.mesh().clock().boot_id();
-        exec(
-            &fx,
-            format!(
-                "INSERT INTO mesh_roots_seen (kind, path, boot_id, first_seen_ms, last_seen_ms)
-                 VALUES ('cgroup_runs', '{}', '{boot_id}', 0, 0)",
-                r1.display()
-            ),
-        )
-        .await;
-        let refused = refusal(mesh_cutover(&fx.daemon).await);
-        assert_eq!(
-            refused.fs_blockers,
-            vec![live.path.to_string_lossy().into_owned()]
-        );
-        assert_eq!(refused.total, 1);
-
-        exec(
-            &fx,
-            format!(
-                "UPDATE mesh_roots_seen SET boot_id = 'an-earlier-boot' WHERE path = '{}'",
-                r1.display()
-            ),
-        )
-        .await;
-        mesh_cutover(&fx.daemon)
+        let refused = boot_mesh_lanes(&fx.daemon, MeshLanesConfig::production())
             .await
-            .expect("a root from another boot is retired");
-        assert!(meta_of(&fx, META_CUTOVER).await.is_some());
-        drop(live);
-        let _ = std::fs::remove_dir(&r1);
+            .err();
+        let ready =
+            crate::peer_lane::lanes_ready(&fx.daemon) || origin_ready(fx.daemon.environment_id());
+        let alive = child.try_wait().expect("try_wait").is_none();
+        exec(
+            &fx,
+            format!(
+                "INSERT INTO remote_commands (command_id, mission_id, lane_id, peer_env_id, owner_epoch,
+                   dispatch_fence, lease_id, lease_fence, state, updated_cursor, dispatch_id, sandbox_cgroup_path)
+                 VALUES ('c-owned', '', 'l1', 'env-o', 1, 1, 'lease', 1, 'running', 0, 'd1', '{}')",
+                run.display()
+            ),
+        )
+        .await;
+        let owned = refuse_unowned_runs(&fx.daemon).await;
+        exec(&fx, "DELETE FROM remote_commands".into()).await;
+        child.kill().expect("kill");
+        child.wait().expect("wait");
+        let cgroup = crate::lane_process::RunCgroup::at(&run).expect("run");
+        cgroup.exited().await.expect("exited");
+        let empty = refuse_unowned_runs(&fx.daemon).await;
+        cgroup.remove().expect("rmdir");
+
+        let refused = refused.expect("refused").to_string();
+        for part in [run.to_str().expect("utf-8"), "cgroup.kill", "reboot"] {
+            assert!(refused.contains(part), "{part}: {refused}");
+        }
+        assert!(!ready, "nothing was reconciled");
+        assert!(alive, "the run is left running");
+        owned.expect("an owned run is accepted");
+        empty.expect("an empty run is accepted");
     }
 
     #[tokio::test]
     #[ignore = "needs exclusive delegated cgroup; run via the systemd-run runner"]
-    async fn boot_mesh_lanes_runs_cutover_before_any_reconcile() {
-        CgroupRoot::ensure().expect("delegation");
+    async fn boot_mesh_lanes_reconciles_everything_before_refusing_a_command_without_a_dispatch() {
+        let _serial = RUNS_ROOT.lock().await;
         let fx = Fixture::new().await;
-        legacy_dispatch(
-            &fx,
-            "state = 'completing', promotion_state = 'reserved', result_head_sha = 'c'",
-        )
-        .await;
         exec(
             &fx,
-            "INSERT INTO dispatch_worktrees (dispatch_id, repo_id, trust_profile, slot_id, origin_env_id,
-               lease_expires_at, state, last_contact_ms)
-             VALUES ('lane-d', 'repo', 'default', 'slot-0', 'env-o', 0, 'running', 0)"
+            "INSERT INTO remote_commands (command_id, mission_id, lane_id, peer_env_id, owner_epoch,
+               dispatch_fence, lease_id, lease_fence, state, updated_cursor)
+             VALUES ('c-unbound', '', 'l1', 'env-o', 1, 1, 'lease', 1, 'exited', 0)"
                 .into(),
         )
         .await;
-        let before = dump_rows(&fx).await;
-        let error = boot_mesh_lanes(&fx.daemon, MeshLanesConfig::production())
+        let refused = boot_mesh_lanes(&fx.daemon, MeshLanesConfig::production())
             .await
             .err()
             .expect("refused");
-        let MeshBootError::Cutover(refused) = error else {
-            panic!("expected a cutover refusal, got {error:?}");
-        };
-        assert_eq!(refused.db_blockers.len(), 2, "{refused:?}");
-        assert_eq!(dump_rows(&fx).await, before, "no reconciler ran");
-        assert!(!crate::peer_lane::lanes_ready(&fx.daemon));
-        assert!(!origin_ready(fx.daemon.environment_id()));
-        assert_eq!(meta_of(&fx, META_CUTOVER).await, None);
+        assert_eq!(refused.step, "remote command binding");
+        assert!(refused.to_string().contains("c-unbound"), "{refused}");
+        assert!(crate::peer_lane::lanes_ready(&fx.daemon));
+        assert!(origin_ready(fx.daemon.environment_id()));
     }
 
     /// Installed and reconciled (ready) but with no worker running yet.

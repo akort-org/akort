@@ -16,7 +16,9 @@ use akort_gpui::session::{
     AgentTarget, HandoffContextMode, HandoffTiming, OutgoingPhase, StagedHandoff,
 };
 use akort_gpui::v1::{self, SendDeliveryMode as Mode};
-use akort_gpui::views::agent_chat::{citations, stage_pasted_image, staged_attachments};
+use akort_gpui::views::agent_chat::{
+    citations, clear_staged_attachments, stage_pasted_image, staged_attachments,
+};
 use gpui::{Image, ImageFormat, Modifiers, TestAppContext};
 use tokio::sync::oneshot;
 
@@ -597,24 +599,46 @@ fn opus_handoff() -> StagedHandoff {
 
 #[gpui::test]
 fn a_committed_route_switch_is_never_staged_again(cx: &mut TestAppContext) {
-    for (faults, switches) in [
-        (vec![Fault::None, Fault::Refuse], 1),
-        (vec![Fault::Refuse], 0),
-    ] {
-        let mut chat = Chat::open(cx);
-        chat.h.session.update(&mut chat.h.vcx, |s, _| {
-            s.staged_handoffs
-                .insert(AGENT_MAP_VIEW.to_owned(), opus_handoff());
-        });
-        chat.plan(faults);
-        chat.submit("On the new route");
-        chat.wait_until_settled();
-        assert_eq!(chat.count("set_agent_route"), switches);
-        let staged = chat.h.session.read_with(&chat.h.vcx, |s, _| {
-            s.staged_handoffs.contains_key(AGENT_MAP_VIEW)
-        });
-        assert_eq!(staged, switches == 0);
-        assert_eq!(chat.draft(), "On the new route");
+    for with_attachment in [false, true] {
+        for (faults, switches) in [
+            (vec![Fault::None, Fault::Refuse], 1),
+            (vec![Fault::Refuse], 0),
+        ] {
+            let mut chat = Chat::open(cx);
+            let tid = chat.tid();
+            chat.h.session.update(&mut chat.h.vcx, |s, _| {
+                s.staged_handoffs
+                    .insert(AGENT_MAP_VIEW.to_owned(), opus_handoff());
+            });
+            chat.plan(faults);
+            if with_attachment {
+                chat.h.vcx.update(|_, cx| {
+                    let png = Image::from_bytes(ImageFormat::Png, PNG_1X1.to_vec());
+                    stage_pasted_image(&tid, &png, cx).expect("stage png");
+                });
+            }
+            chat.submit("On the new route");
+            chat.wait_until_settled();
+            assert_eq!(chat.count("set_agent_route"), switches);
+            let staged = chat.h.session.read_with(&chat.h.vcx, |s, _| {
+                s.staged_handoffs.contains_key(AGENT_MAP_VIEW)
+            });
+            assert_eq!(staged, switches == 0);
+            assert_eq!(chat.draft(), "On the new route");
+            let chips = chat
+                .h
+                .vcx
+                .update(|_, cx| staged_attachments(&tid, cx).len());
+            assert_eq!(chips, usize::from(with_attachment));
+            assert_eq!(chat.count(SEND) + chat.count("send_with_attachments"), 0);
+            assert_eq!(chat.sent().len() as u64, switches + 1);
+            let with_files = chat.faults.attachment_sends.load(Ordering::SeqCst);
+            assert_eq!(with_files, usize::from(with_attachment && switches == 1));
+            // Staged chips are kept per thread for the whole app, so the next case would see this one's.
+            chat.h
+                .vcx
+                .update(|_, cx| clear_staged_attachments(&tid, cx));
+        }
     }
 }
 

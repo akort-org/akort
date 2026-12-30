@@ -10,7 +10,7 @@ use rusqlite::Connection;
 
 use crate::error::Rejection;
 use crate::harness::session_store::test_support::TempDir;
-use crate::import::snapshots::{T3_DB, load_snapshot_threads_turns, scan};
+use crate::import::snapshots::{T3_DB, scan, scan_and_load_snapshot};
 use crate::import::source::{LoadedThreadTurns, Scan, SourceKind};
 use crate::import::t3::tests::{add_threads, lineage};
 use crate::import::test_support::{UMCODE_FORK_SQL, UMCODE_MAIN_SQL};
@@ -168,41 +168,32 @@ impl Umcode {
 
     pub(super) fn load(&self, id: &str) -> LoadedThreadTurns {
         let path = format!("thread:{id}");
-        let mut loaded = self.load_paths(std::slice::from_ref(&path)).unwrap();
+        let (_, mut loaded) = self.scan_and_load(std::slice::from_ref(&path)).unwrap();
         loaded.remove(&path).unwrap()
     }
 
-    pub(super) fn load_paths(
+    pub(super) fn scan_and_load(
         &self,
         paths: &[String],
-    ) -> Result<BTreeMap<String, LoadedThreadTurns>, Rejection> {
+    ) -> Result<(Scan, BTreeMap<String, LoadedThreadTurns>), Rejection> {
         let max = MAX_MIGRATED_THREAD_MESSAGES;
-        load_snapshot_threads_turns(SourceKind::T3Code, &self.root, &self.state.0, paths, max)
+        scan_and_load_snapshot(SourceKind::T3Code, self.path(), &self.state.0, paths, max)
     }
 
-    /// The turns of the threads that are still to be imported, as the daemon loads them.
-    pub(super) fn load_selected(
-        &self,
-        items: &[v1::ImportItem],
-    ) -> Result<BTreeMap<String, LoadedThreadTurns>, Rejection> {
+    /// What the daemon admits a commit with: one read that lists all and loads what is still to be imported.
+    pub(super) fn admit_commit(&self, items: &[v1::ImportItem]) -> Admitted {
         let skipped = Some(v1::ImportItemDisposition::Skipped as i32);
         let paths: Vec<String> = items_of_kind(items, "thread")
             .into_iter()
             .filter(|item| item.selected != Some(false) && item.disposition != skipped)
             .map(|item| item.source_path.clone())
             .collect();
-        self.load_paths(&paths)
-    }
-
-    /// What commit is admitted with: a new scan and the turns of the selected threads only.
-    pub(super) fn admit_commit(&self, items: &[v1::ImportItem]) -> Admitted {
-        let scan = match self.scan() {
-            Ok(scan) => scan,
-            Err(rejection) => return Admitted::err(rejection),
-        };
-        Admitted {
-            thread_turns: self.load_selected(items).unwrap(),
-            ..Admitted::from_scan(Ok(scan))
+        match self.scan_and_load(&paths) {
+            Ok((scan, thread_turns)) => Admitted {
+                thread_turns,
+                ..Admitted::from_scan(Ok(scan))
+            },
+            Err(rejection) => Admitted::err(rejection),
         }
     }
 

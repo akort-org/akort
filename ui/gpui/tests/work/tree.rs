@@ -10,17 +10,31 @@ use akort_gpui::perf::{
     Bucket, Camera, Lod, MINIMAP_BUCKETS_MAX, MinimapCache, TreeMetrics, TreeNodeInput, cull,
     cull_rect, edge_curve, layout_tree, lod_for_zoom, rect_outline,
 };
-use akort_gpui::session::{AgentAction, bootstrap_store, sync_mission_interests};
+use akort_gpui::session::{
+    AgentAction, bootstrap_store, is_watcher_paused, operational_stop_kind, sync_mission_interests,
+};
 use akort_gpui::theme::{self, AgentState};
 use akort_gpui::v1;
 use akort_gpui::views::tree::{
-    CLOSE_GRACE_MS, HoverTracker, HoverTrayState, MORE_BUTTON_W, OPEN_ANIM_MS, TRAY_H,
+    CLOSE_GRACE_MS, HoverTracker, HoverTrayState, MORE_BUTTON_W, OPEN_ANIM_MS, TRAY_H, TrayAction,
     TrayActionKind, TreeCache, TreeNavDir, TreeTopology, TreeViewState, auto_fit_camera,
     build_topology, build_topology_with_decks, deck_backing_rects, ease_out_cubic, edge_style,
     effective_camera, graph_exceeds_viewport, metrics_for_layout, minimap_size,
-    more_button_menu_anchor, navigate_tree, project_visible_cards, tray_actions, tray_geometry,
-    use_outline_mode, write_camera,
+    more_button_menu_anchor, navigate_tree, project_visible_cards,
+    tray_actions_for_stop_kind_and_watcher, tray_geometry, use_outline_mode, write_camera,
 };
+
+fn tray_of(role_key: &str, state: v1::AgentState) -> Vec<TrayAction> {
+    let agent = v1::Agent {
+        role_key: role_key.to_owned(),
+        state: Some(state as i32),
+        ..Default::default()
+    };
+    tray_actions_for_stop_kind_and_watcher(
+        operational_stop_kind(Some(&agent)),
+        is_watcher_paused(&agent),
+    )
+}
 
 fn make_broad_tree(leaves_and_leads: usize) -> Vec<TreeNodeInput> {
     let mut nodes = Vec::with_capacity(leaves_and_leads + 1);
@@ -340,7 +354,7 @@ fn lod_transitions_and_tray_zoom_tiers() {
         Rect::new(100.0, 680.0 - TRAY_H, 256.0, TRAY_H)
     );
 
-    let worker = tray_actions("worker", AgentState::Running, false);
+    let worker = tray_of("worker", v1::AgentState::Running);
     assert_eq!(
         worker.iter().map(|a| a.kind).collect::<Vec<_>>(),
         vec![
@@ -352,7 +366,7 @@ fn lod_transitions_and_tray_zoom_tiers() {
     assert!(worker[1].danger);
     assert_eq!(TRAY_H, 30.0);
 
-    let watcher = tray_actions("watcher", AgentState::Waiting, false);
+    let watcher = tray_of("watcher", v1::AgentState::Waiting);
     assert_eq!(
         watcher.iter().map(|a| a.kind).collect::<Vec<_>>(),
         vec![
@@ -362,7 +376,7 @@ fn lod_transitions_and_tray_zoom_tiers() {
         ]
     );
 
-    let lead = tray_actions("lead", AgentState::Waiting, false);
+    let lead = tray_of("lead", v1::AgentState::Waiting);
     assert_eq!(
         lead.iter().map(|a| a.kind).collect::<Vec<_>>(),
         vec![
@@ -1018,7 +1032,7 @@ fn more_button_anchor_matches_tray_geometry_and_opens_unified_menu() {
     );
     assert!(anchor.x >= layout.panel_body.x + geom.rect.x);
 
-    let more = tray_actions("worker", AgentState::Running, false)
+    let more = tray_of("worker", v1::AgentState::Running)
         .into_iter()
         .last()
         .unwrap();

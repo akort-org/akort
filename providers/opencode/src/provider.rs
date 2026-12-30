@@ -17,9 +17,8 @@ use akort_providers::provider::{
 };
 
 use crate::auth::LoginAccount;
-use crate::lifecycle::OpenCodeLegacyHosts;
 use crate::models::OpenCodeModels;
-use crate::{OpenCodeConfig, OpenCodeServe, STOP_GRACE};
+use crate::{OpenCodeConfig, OpenCodeServe};
 
 pub static META: ProviderMeta = ProviderMeta {
     harness_key: "opencode",
@@ -65,7 +64,6 @@ impl BrowserLogin for OpenCodeLogin {
 pub struct OpenCodeProvider {
     config: OpenCodeConfig,
     login: OpenCodeLogin,
-    lifecycle: OpenCodeLegacyHosts,
     models: OpenCodeModels,
 }
 
@@ -106,7 +104,6 @@ impl OpenCodeProvider {
             search_path: settings.search_path.clone(),
         });
         Self {
-            lifecycle: OpenCodeLegacyHosts::new(config.state_dir.clone(), STOP_GRACE),
             models: OpenCodeModels::new(config.binary.clone()),
             login,
             config,
@@ -149,7 +146,7 @@ impl Provider for OpenCodeProvider {
     }
 
     fn lifecycle(&self) -> Option<&dyn Lifecycle> {
-        Some(&self.lifecycle)
+        None
     }
 
     fn held(&self) -> Option<&str> {
@@ -243,7 +240,7 @@ mod tests {
         assert!(provider.identity().is_some());
         assert!(provider.browser_login().is_some());
         assert!(provider.endpoint().is_none());
-        assert!(provider.lifecycle().is_some());
+        assert!(provider.lifecycle().is_none());
         assert!(META.uncopyable_traces.is_empty());
 
         let registry = ProviderRegistry::from_providers(vec![Arc::new(provider)]).unwrap();

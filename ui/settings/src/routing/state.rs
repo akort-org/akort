@@ -85,7 +85,3 @@ pub(super) fn ui_state() -> &'static Mutex<RoutingUiState> {
     }
     STATE.with(|state| *state)
 }
-
-pub fn set_selected_harness(harness_key: &str) {
-    ui_state().lock().selected_harness = harness_key.to_owned();
-}

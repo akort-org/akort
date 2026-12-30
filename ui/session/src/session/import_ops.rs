@@ -6,7 +6,7 @@ use akort_client::AkortStore;
 use akort_host_fs::discovery::normalize_workspace_key;
 use akort_host_fs::worktree::{
     ResolvedWorkspace, collect_known_workspace_roots, deterministic_cwd_project_key,
-    legacy_posix_cwd_project_key, resolve_workspace_path,
+    resolve_workspace_path,
 };
 
 use super::{ReceiptOutcome, WorkspaceImportOp, classify_receipt};
@@ -170,10 +170,7 @@ fn reconcile_project_source_paths<'a>(
             continue;
         };
         let (old_canon_key, _) = deterministic_cwd_project_key(old_ws);
-        let matches_old_ws = expected == format!("project:{old_canon_key}")
-            || legacy_posix_cwd_project_key(old_ws)
-                .is_some_and(|legacy| expected == format!("project:{legacy}"));
-        if !matches_old_ws {
+        if expected != format!("project:{old_canon_key}") {
             continue;
         }
         let ResolvedWorkspace::Canonical(resolved_root) =

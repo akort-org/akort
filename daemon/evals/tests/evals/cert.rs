@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use akort_daemon::authz::CanonicalRole;
 use akort_evals::behavioral::{
     BehavioralDriver, BehavioralRun, Case, CaseEnv, REQUIRED_CASES, ReplayDriver, TraceFixture,
-    UnavailableDriver, catalog_failures, golden_run, grade, load_required_cases, run_behavioral,
+    catalog_failures, golden_run, grade, load_required_cases, run_behavioral,
 };
 use akort_evals::cases::all_cases;
 use akort_evals::cli::{Backends, EXIT_BLOCKED, EXIT_FAILED, EXIT_GATE, run};
@@ -19,6 +19,19 @@ const MODEL: &str = "claude-haiku-5-5";
 
 fn traces_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/traces")
+}
+
+/// A driver whose model backend is missing.
+struct UnavailableDriver;
+
+impl BehavioralDriver for UnavailableDriver {
+    fn available(&self) -> Result<(), String> {
+        Err("no model backend".to_owned())
+    }
+
+    fn run(&self, _: &CaseEnv<'_>, _: &str, _: &Case) -> Result<BehavioralRun, String> {
+        Err("no model backend".to_owned())
+    }
 }
 
 fn temp_dir(label: &str) -> PathBuf {

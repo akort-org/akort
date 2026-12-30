@@ -28,16 +28,6 @@ pub(super) fn step_context_menu_index(current: usize, delta: isize, len: usize) 
     }
 }
 
-/// Handles Up/Down/Enter for an open main-window context menu; returns `false` for all other keys.
-pub fn handle_context_menu_key(
-    session: &mut DesktopSession,
-    event: &KeyDownEvent,
-    window: &mut Window,
-    cx: &mut Context<DesktopSession>,
-) -> bool {
-    handle_context_menu_key_for_window(session, event, true, window, cx)
-}
-
 /// Handles Up/Down/Enter only when the open context menu belongs to `window`.
 pub fn handle_context_menu_key_for_window(
     session: &mut DesktopSession,

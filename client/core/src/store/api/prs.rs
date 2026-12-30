@@ -44,24 +44,8 @@ impl AkortStore {
         self.submit(Command::ApprovePr(request))
     }
 
-    /// Lists a PR's review guide; only a complete first-page listing replaces that PR's entries and clears its stale mark.
+    /// Lists a PR's review guide; only a complete listing replaces that PR's entries and clears its stale mark.
     pub fn review_guide(&self, pr_id: &str) -> Rpc<PagedList<v1::GuideEntry>> {
-        self.list_review_guide_page(pr_id, None)
-    }
-
-    pub fn review_guide_from(
-        &self,
-        pr_id: &str,
-        page_token: &str,
-    ) -> Rpc<PagedList<v1::GuideEntry>> {
-        self.list_review_guide_page(pr_id, Some(page_token.to_owned()))
-    }
-
-    fn list_review_guide_page(
-        &self,
-        pr_id: &str,
-        start: Option<String>,
-    ) -> Rpc<PagedList<v1::GuideEntry>> {
         let inner = self.inner.clone();
         let window = v1::Window {
             target: Some(v1::Target {
@@ -79,7 +63,7 @@ impl AkortStore {
             let mut listed = collect_pages(
                 MAX_LIST_PAGES,
                 v1::GuideEntry::MAX_ROWS,
-                start.as_deref(),
+                None,
                 |token, size| {
                     let call = client.list_review_guide(v1::ListReviewGuideRequest {
                         window: with_page(request.window.clone(), token, size),
@@ -106,7 +90,7 @@ impl AkortStore {
             view.rejected_malformed_events = view
                 .rejected_malformed_events
                 .saturating_add((before - rows.len()) as u64);
-            if start.is_none() && listed.complete {
+            if listed.complete {
                 view.replace_pr_guide(&pr_id, rows.clone())?;
             } else {
                 install_rows(&mut view.pr_guides, rows.clone(), false);

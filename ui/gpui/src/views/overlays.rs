@@ -34,7 +34,7 @@ mod thread_recency;
 mod toasts;
 
 pub(crate) use action_prompt::prompt_severity;
-pub use context_menu::{handle_context_menu_key, handle_context_menu_key_for_window};
+pub use context_menu::handle_context_menu_key_for_window;
 pub(crate) use folder_picker::{
     next_project_id, resolve_selected_project, validate_submission_selection,
 };
@@ -240,25 +240,6 @@ fn context_menu_visible_in_window(
     is_main_window: bool,
 ) -> bool {
     window_id.map_or(is_main_window, |id| menu.matches_window(id, is_main_window))
-}
-
-/// Draws whichever layers are open above every region; an empty element when none are.
-pub fn render_overlays(
-    session: &DesktopSession,
-    layout: &LayoutRects,
-    cx: &mut Context<DesktopSession>,
-) -> AnyElement {
-    render_overlays_for_window(session, layout, None, true, None, cx)
-}
-
-/// Draws open overlay layers, optionally binding `palette_focus` to the command palette search.
-pub fn render_overlays_with_focus(
-    session: &DesktopSession,
-    layout: &LayoutRects,
-    palette_focus: Option<&FocusHandle>,
-    cx: &mut Context<DesktopSession>,
-) -> AnyElement {
-    render_overlays_for_window(session, layout, None, true, palette_focus, cx)
 }
 
 /// Draws open overlay layers scoped to one window so pop-outs never mirror main-window or sibling overlays.
@@ -1520,7 +1501,7 @@ pub fn activate_palette_action(
             session.open_project_settings(project_id, cx);
         }
         PaletteAction::OpenCreateProject => {
-            akort_ui_session::projects_cache::open_create_project_flow(session, cx);
+            session.open_create_project_flow(cx);
         }
         PaletteAction::OpenDocs => {
             session.open_management(Some(ManagementView::Docs), cx);
@@ -1771,13 +1752,13 @@ mod tests {
 
         let handled_closed = vcx.update(|window, cx| {
             session.update(cx, |s, cx| {
-                handle_context_menu_key(s, &key_down("down"), window, cx)
+                handle_context_menu_key_for_window(s, &key_down("down"), true, window, cx)
             })
         });
         assert!(!handled_closed);
 
         session.update(&mut vcx, |s, cx| {
-            s.open_context_menu(AGENT_MAP_VIEW.to_owned(), (500.0, 300.0), cx);
+            s.open_context_menu_in_window(AGENT_MAP_VIEW.to_owned(), (500.0, 300.0), None, cx);
         });
         vcx.run_until_parked();
 
@@ -1791,7 +1772,7 @@ mod tests {
 
         let up_handled = vcx.update(|window, cx| {
             session.update(cx, |s, cx| {
-                handle_context_menu_key(s, &key_down("up"), window, cx)
+                handle_context_menu_key_for_window(s, &key_down("up"), true, window, cx)
             })
         });
         assert!(up_handled);
@@ -1805,7 +1786,7 @@ mod tests {
 
         let down_handled = vcx.update(|window, cx| {
             session.update(cx, |s, cx| {
-                handle_context_menu_key(s, &key_down("down"), window, cx)
+                handle_context_menu_key_for_window(s, &key_down("down"), true, window, cx)
             })
         });
         assert!(down_handled);
@@ -1820,7 +1801,7 @@ mod tests {
         for ignored in ["escape", "ctrl-k", "a"] {
             let handled = vcx.update(|window, cx| {
                 session.update(cx, |s, cx| {
-                    handle_context_menu_key(s, &key_down(ignored), window, cx)
+                    handle_context_menu_key_for_window(s, &key_down(ignored), true, window, cx)
                 })
             });
             assert!(!handled, "key `{ignored}` must fall through to root");
@@ -1830,7 +1811,13 @@ mod tests {
         for _ in 0..7 {
             vcx.update(|window, cx| {
                 session.update(cx, |s, cx| {
-                    assert!(handle_context_menu_key(s, &key_down("down"), window, cx));
+                    assert!(handle_context_menu_key_for_window(
+                        s,
+                        &key_down("down"),
+                        true,
+                        window,
+                        cx
+                    ));
                 })
             });
         }
@@ -1844,7 +1831,7 @@ mod tests {
 
         let enter_handled = vcx.update(|window, cx| {
             session.update(cx, |s, cx| {
-                handle_context_menu_key(s, &key_down("enter"), window, cx)
+                handle_context_menu_key_for_window(s, &key_down("enter"), true, window, cx)
             })
         });
         assert!(enter_handled);
@@ -1859,20 +1846,32 @@ mod tests {
     fn context_menu_switch_model_opens_route_picker_for_target_agent(cx: &mut TestAppContext) {
         let (session, mut vcx) = open_test_session(cx);
         session.update(&mut vcx, |s, cx| {
-            s.open_context_menu(AGENT_MAP_VIEW.to_owned(), (500.0, 300.0), cx);
+            s.open_context_menu_in_window(AGENT_MAP_VIEW.to_owned(), (500.0, 300.0), None, cx);
         });
         vcx.run_until_parked();
 
         for _ in 0..4 {
             vcx.update(|window, cx| {
                 session.update(cx, |s, cx| {
-                    assert!(handle_context_menu_key(s, &key_down("down"), window, cx));
+                    assert!(handle_context_menu_key_for_window(
+                        s,
+                        &key_down("down"),
+                        true,
+                        window,
+                        cx
+                    ));
                 });
             });
         }
         vcx.update(|window, cx| {
             session.update(cx, |s, cx| {
-                assert!(handle_context_menu_key(s, &key_down("enter"), window, cx));
+                assert!(handle_context_menu_key_for_window(
+                    s,
+                    &key_down("enter"),
+                    true,
+                    window,
+                    cx
+                ));
             });
         });
         vcx.run_until_parked();
@@ -1930,7 +1929,7 @@ mod tests {
             });
 
         session.update(&mut vcx, |s, cx| {
-            s.open_context_menu(AGENT_MAP_VIEW.to_owned(), (24.0, 60.0), cx);
+            s.open_context_menu_in_window(AGENT_MAP_VIEW.to_owned(), (24.0, 60.0), None, cx);
         });
         vcx.run_until_parked();
         vcx.simulate_click(
@@ -1950,7 +1949,7 @@ mod tests {
             (pr_watch_center.1 - copy_row_y_offset).max(0.0),
         );
         session.update(&mut vcx, |s, cx| {
-            s.open_context_menu(AGENT_MAP_VIEW.to_owned(), menu_anchor, cx);
+            s.open_context_menu_in_window(AGENT_MAP_VIEW.to_owned(), menu_anchor, None, cx);
         });
         vcx.run_until_parked();
         vcx.simulate_click(
@@ -1966,7 +1965,7 @@ mod tests {
         });
 
         session.update(&mut vcx, |s, cx| {
-            s.open_context_menu(AGENT_MAP_VIEW.to_owned(), (24.0, 60.0), cx);
+            s.open_context_menu_in_window(AGENT_MAP_VIEW.to_owned(), (24.0, 60.0), None, cx);
         });
         vcx.run_until_parked();
         vcx.simulate_mouse_down(
@@ -2712,7 +2711,7 @@ mod tests {
         });
 
         session.update(&mut main_vcx, |s, cx| {
-            s.open_context_menu(AGENT_MAP_VIEW.to_owned(), (300.0, 200.0), cx);
+            s.open_context_menu_in_window(AGENT_MAP_VIEW.to_owned(), (300.0, 200.0), None, cx);
         });
         let popout_handled_unscoped = popout_vcx.update(|window, cx| {
             session.update(cx, |s, cx| {

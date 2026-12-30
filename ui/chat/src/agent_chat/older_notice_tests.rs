@@ -8,7 +8,7 @@ use gpui::{
 
 use super::*;
 use crate::agent_chat::render_agent_chat_for_window;
-use crate::coordinator::render_coordinator;
+use crate::coordinator::render_coordinator_with_state;
 use crate::v1;
 use akort_ui_kit::layout::compute_layout;
 use akort_ui_session::session::{AgentPresentation, AgentTarget, DesktopSession};
@@ -35,7 +35,7 @@ impl Render for Host {
         let coordinator = self.coordinator;
         let body = self.session.update(cx, |session, cx| {
             if coordinator {
-                render_coordinator(session, &layout, cx)
+                render_coordinator_with_state(session, &layout, None, cx)
             } else {
                 let detached = AgentPresentation::Detached;
                 render_agent_chat_for_window(session, &target, detached, None, &layout, cx)

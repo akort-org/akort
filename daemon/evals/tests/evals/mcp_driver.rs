@@ -180,7 +180,12 @@ fn scripted_calls_through_the_real_gateway_produce_the_turn_ordered_trace() {
     assert_eq!(run.evidence.executed_model, MODEL);
     assert_eq!(
         run.evidence.transcript_digest,
-        akort_evals::behavioral::trace_digest(&case, &run.transcript)
+        akort_evals::behavioral::trace_digest(
+            &case,
+            &run.transcript,
+            &run.assistant_texts,
+            run.plan_validation.as_ref()
+        )
     );
 }
 

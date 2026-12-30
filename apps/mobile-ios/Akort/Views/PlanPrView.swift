@@ -141,7 +141,7 @@ public struct PlanPrView: View {
     }
 
     private var hostsWithRetiredIntents: [PairedHostRecord] {
-        store.pairedHosts.filter { $0.retiredIntentCount > 0 }
+        store.pairedHosts.filter(\.hasRetiredIntents)
     }
 
     public var body: some View {
@@ -943,11 +943,13 @@ public struct PlanPrView: View {
             ForEach(hostsWithRetiredIntents) { host in
                 VStack(alignment: .leading, spacing: 6) {
                     Text(
-                        String.localizedStringWithFormat(
-                            String(localized: "plan_pr.queue.retired_summary"),
-                            host.envId,
-                            Int64(host.retiredIntentCount)
-                        )
+                        host.retiredIntentsUnreadable
+                            ? InboxFormat.retiredIntentsSummary(host)
+                            : String.localizedStringWithFormat(
+                                String(localized: "plan_pr.queue.retired_summary"),
+                                host.envId,
+                                Int64(host.retiredIntentCount)
+                            )
                     )
                     .font(AkortTypography.metadata)
                     .foregroundStyle(AkortColor.reconnect)

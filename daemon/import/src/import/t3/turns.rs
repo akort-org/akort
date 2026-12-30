@@ -301,7 +301,8 @@ pub(super) fn load_one_thread(
         // The caller shows this as an exact number, so an uncounted rest is only in the note.
         truncated_earlier: if more { 0 } else { earlier },
         tree: None,
-        snapshot: None,
+        notices: Vec::new(),
+        session: None,
     })
 }
 

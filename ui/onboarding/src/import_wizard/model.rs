@@ -66,10 +66,6 @@ impl ImportSourceKind {
         }
     }
 
-    pub fn snapshot_warning(self) -> Option<&'static str> {
-        None
-    }
-
     pub fn helper_copy(self) -> &'static str {
         match self {
             Self::Repo => "Previews a local repository as a new project.",
@@ -159,13 +155,6 @@ pub fn available_import_actions(
         Some(v1::ImportStatus::Cancelled | v1::ImportStatus::Removed) | None => {}
     }
     actions
-}
-
-pub fn step_pill_active(active_step_index: usize, pill_index: usize) -> bool {
-    matches!(
-        (pill_index, active_step_index),
-        (0, 0 | 1) | (1, 2) | (2, 3)
-    )
 }
 
 pub fn resolve_selected_manifest_id(

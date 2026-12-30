@@ -10,6 +10,7 @@ use akort_providers::pool::{
 };
 use akort_providers::shared_host::HostLauncher;
 use serde_json::json;
+use sha2::{Digest, Sha256};
 
 use crate::home::prepare_agent_runtime_home;
 use crate::home_tests::{
@@ -156,16 +157,33 @@ async fn oauth_detached_terminate_stops_host_syncs_token_and_retries_stop_failur
 }
 
 #[tokio::test]
-async fn oauth_takeover_refuses_unknown_liveness_pidless_and_upgrades_dead_v1_record() {
+async fn oauth_takeover_refuses_unknown_liveness_pidless_and_incomplete_records() {
     let env = TestEnv::new("opencode-oauth-guards");
-    let oauth_home = env.register_auth("acct-guard", br#"{"opencode":{"type":"oauth","access":"a1","refresh":"r1","expires":1000}}"#).await;
+    let oauth_home = env
+        .register_auth(
+            "acct-guard",
+            br#"{"opencode":{"type":"oauth","access":"a1","refresh":"r1","expires":1000}}"#,
+        )
+        .await;
     let backend = Arc::new(LiveMockBackend::new());
     let adapter = OpenCodeServe::with_backend(env.cfg(BTreeMap::new()), backend.clone());
     let spec = env.spec();
-    let l1 = launch_session(&adapter, &session_key("agent-1", "acct-guard"), &spec).await.unwrap();
-    let host1 = adapter.supervisor().launcher().connect(l1.control_channel_uri.as_deref().unwrap()).await.unwrap();
+    let l1 = launch_session(&adapter, &session_key("agent-1", "acct-guard"), &spec)
+        .await
+        .unwrap();
+    let host1 = adapter
+        .supervisor()
+        .launcher()
+        .connect(l1.control_channel_uri.as_deref().unwrap())
+        .await
+        .unwrap();
     backend.mark_unknown(host1.pid.pid);
-    assert!(matches!(adapter.prepare(&session_key("agent-2", "acct-guard"), &spec).await, Err(PoolError::LaunchRefused(_))));
+    assert!(matches!(
+        adapter
+            .prepare(&session_key("agent-2", "acct-guard"), &spec)
+            .await,
+        Err(PoolError::LaunchRefused(_))
+    ));
 
     let owners_dir = env.state.join("opencode/oauth-owners");
     let key = OAuthLeaseTable::lease_key(&oauth_home);
@@ -174,26 +192,91 @@ async fn oauth_takeover_refuses_unknown_liveness_pidless_and_upgrades_dead_v1_re
         slot: "acct-guard\0agent-1".into(),
         runtime_home: env.root.join("rt"),
         pid: None,
-        account_auth_sha256: Some([0; 32]),
-        host_instance_id: Some("inst-pidless".into()),
+        account_auth_sha256: [0; 32],
+        host_instance_id: "inst-pidless".into(),
     };
-    write_durably(&owners_dir, &format!("{key}.json"), &serde_json::to_vec(&pidless).unwrap()).unwrap();
-    assert!(matches!(adapter.prepare(&session_key("agent-2", "acct-guard"), &spec).await, Err(PoolError::LaunchRefused(_))));
+    write_durably(
+        &owners_dir,
+        &format!("{key}.json"),
+        &serde_json::to_vec(&pidless).unwrap(),
+    )
+    .unwrap();
+    assert!(matches!(
+        adapter
+            .prepare(&session_key("agent-2", "acct-guard"), &spec)
+            .await,
+        Err(PoolError::LaunchRefused(_))
+    ));
 
-    // Legacy c2410a5f v1 JSON (no lease_id / account_auth_sha256): refuses while live, clears when exited without unpinned write-back.
-    let v1_rt = prepare_agent_runtime_home(&env.state, "agent-1", "acct-guard", &[]).unwrap();
-    write_auth(&v1_rt, br#"{"opencode":{"type":"oauth","access":"v1_rot","refresh":"v1_rot","expires":9999}}"#);
-    backend.insert_live(77_777);
-    let v1_json = json!({
-        "slot": "acct-guard\0agent-1",
-        "runtime_home": v1_rt,
-        "pid": { "pid": 77_777, "start_identity": "mock:77777" }
-    });
-    write_durably(&owners_dir, &format!("{key}.json"), &serde_json::to_vec(&v1_json).unwrap()).unwrap();
-    assert!(matches!(adapter.prepare(&session_key("agent-2", "acct-guard"), &spec).await, Err(PoolError::LaunchRefused(_))));
-    backend.kill_pid(77_777);
-    launch_session(&adapter, &session_key("agent-2", "acct-guard"), &spec).await.unwrap();
-    assert_eq!(read_auth(&oauth_home)["opencode"]["refresh"], "r1");
+    // A lease missing a field is refused even when its owner has exited, and is neither cleared nor written back.
+    let rt = prepare_agent_runtime_home(&env.state, "agent-1", "acct-guard", &[]).unwrap();
+    write_auth(
+        &rt,
+        br#"{"opencode":{"type":"oauth","access":"rot","refresh":"rot","expires":9999}}"#,
+    );
+    let dead = OAuthOwnerRecord {
+        runtime_home: rt.clone(),
+        pid: Some(HostPid {
+            pid: 77_777,
+            start_identity: "mock:77777".into(),
+        }),
+        account_auth_sha256: Sha256::digest(
+            std::fs::read(oauth_home.join(".xdg/data/opencode/auth.json")).unwrap(),
+        )
+        .into(),
+        ..pidless
+    };
+    let lease_path = owners_dir.join(format!("{key}.json"));
+    let table = OAuthLeaseTable::new(&env.state.join("opencode"));
+    for field in [
+        "lease_id",
+        "slot",
+        "runtime_home",
+        "pid",
+        "account_auth_sha256",
+        "host_instance_id",
+    ] {
+        let mut incomplete = serde_json::to_value(&dead).unwrap();
+        assert!(incomplete.as_object_mut().unwrap().remove(field).is_some());
+        let bytes = serde_json::to_vec(&incomplete).unwrap();
+        std::fs::write(&lease_path, &bytes).unwrap();
+        let Err(PoolError::Launch(reason)) = adapter
+            .prepare(&session_key("agent-2", "acct-guard"), &spec)
+            .await
+        else {
+            panic!("a lease without {field} must be refused");
+        };
+        assert!(reason.contains(field), "{reason}");
+        assert!(
+            table
+                .lease_record_for_runtime(&oauth_home, &rt, "inst-pidless", dead.pid.as_ref())
+                .is_err(),
+            "{field}"
+        );
+        assert_eq!(std::fs::read(&lease_path).unwrap(), bytes, "{field}");
+        assert_eq!(
+            read_auth(&oauth_home)["opencode"]["refresh"],
+            "r1",
+            "{field}"
+        );
+    }
+    for field in ["lease_id", "host_instance_id"] {
+        let mut nameless = serde_json::to_value(&dead).unwrap();
+        nameless[field] = json!("");
+        std::fs::write(&lease_path, nameless.to_string()).unwrap();
+        let refused = adapter
+            .prepare(&session_key("agent-2", "acct-guard"), &spec)
+            .await;
+        assert!(
+            matches!(&refused, Err(PoolError::Launch(reason)) if reason.contains(field)),
+            "{refused:?}"
+        );
+    }
+    std::fs::write(&lease_path, serde_json::to_vec(&dead).unwrap()).unwrap();
+    launch_session(&adapter, &session_key("agent-2", "acct-guard"), &spec)
+        .await
+        .unwrap();
+    assert_eq!(read_auth(&oauth_home)["opencode"]["refresh"], "rot");
 }
 
 #[tokio::test]
@@ -279,6 +362,48 @@ async fn oauth_reattach_fails_closed_when_lease_file_is_corrupt() {
 }
 
 #[tokio::test]
+async fn oauth_reattach_refuses_a_lease_that_does_not_prove_the_host_pid() {
+    let env = TestEnv::new("opencode-oauth-pid-proof");
+    let oauth_home = env
+        .register_auth(
+            "acct-pid",
+            br#"{"opencode":{"type":"oauth","access":"a1","refresh":"r1","expires":1000}}"#,
+        )
+        .await;
+    let backend = Arc::new(LiveMockBackend::new());
+    let adapter = OpenCodeServe::with_backend(env.cfg(BTreeMap::new()), backend.clone());
+    let (key, spec) = (session_key("agent-1", "acct-pid"), env.spec());
+    let binding = SessionBinding::fresh(adapter.prepare(&key, &spec).await.unwrap());
+    let launch = adapter.spawn(&key, &spec, &binding).await.unwrap();
+    let uri = launch.control_channel_uri.as_deref().unwrap();
+    let host = adapter.supervisor().launcher().connect(uri).await.unwrap();
+
+    let lease_path = env
+        .state
+        .join("opencode/oauth-owners")
+        .join(format!("{}.json", OAuthLeaseTable::lease_key(&oauth_home)));
+    let good = std::fs::read(&lease_path).unwrap();
+    for pid in [json!(null), json!({"pid": 1, "start_identity": "mock:1"})] {
+        let mut lease: serde_json::Value = serde_json::from_slice(&good).unwrap();
+        lease["pid"] = pid;
+        std::fs::write(&lease_path, lease.to_string()).unwrap();
+        let fresh = OpenCodeServe::with_backend(env.cfg(BTreeMap::new()), backend.clone());
+        assert!(matches!(
+            fresh.supervisor().launcher().connect(uri).await,
+            Err(PoolError::Unverified(_))
+        ));
+        assert_eq!(
+            fresh.reattach(&key, &binding).await.unwrap_err(),
+            ReattachRefused::Mismatch
+        );
+        assert!(backend.is_alive(&host.pid));
+    }
+    std::fs::write(&lease_path, &good).unwrap();
+    let fresh = OpenCodeServe::with_backend(env.cfg(BTreeMap::new()), backend);
+    fresh.reattach(&key, &binding).await.unwrap();
+}
+
+#[tokio::test]
 async fn oauth_detached_retry_after_proven_host_exit_completes_writeback_without_connect() {
     let env = TestEnv::new("opencode-oauth-exited-detached");
     let oauth_home = env.register_auth(
@@ -358,47 +483,6 @@ async fn oauth_relogin_deferred_lease_recovers_after_relogin_failure() {
 }
 
 #[tokio::test]
-async fn clear_dead_legacy_lease_refuses_to_unlink_v2_lease() {
-    let env = TestEnv::new("opencode-oauth-no-clear-v2");
-    let oauth_home = env.register_auth(
-        "acct-v2-keep",
-        br#"{"opencode":{"type":"oauth","access":"a1","refresh":"r1","expires":1000}}"#,
-    ).await;
-    let opencode_dir = env.state.join("opencode");
-    let owners_dir = opencode_dir.join("oauth-owners");
-    create_private_dir(&owners_dir).unwrap();
-    let rt_home = prepare_agent_runtime_home(&env.state, "agent-1", "acct-v2-keep", &[]).unwrap();
-    let pid = HostPid { pid: 88_888, start_identity: "mock:88888".into() };
-    let key = OAuthLeaseTable::lease_key(&oauth_home);
-    let lease_file = format!("{key}.json");
-    let table = OAuthLeaseTable::new(&opencode_dir);
-
-    let v2 = OAuthOwnerRecord {
-        lease_id: "v2-lease-id".into(),
-        slot: "acct-v2-keep\0agent-1".into(),
-        runtime_home: rt_home.clone(),
-        pid: Some(pid.clone()),
-        account_auth_sha256: Some([7; 32]),
-        host_instance_id: Some("inst-v2".into()),
-    };
-    write_durably(&owners_dir, &lease_file, &serde_json::to_vec(&v2).unwrap()).unwrap();
-    table.clear_dead_legacy_lease_for_account(&oauth_home, Some(&rt_home), Some(&pid));
-    assert!(owners_dir.join(&lease_file).exists(), "v2 lease must never be unlinked by legacy cleanup");
-
-    // Non-empty lease_id without sha256 must also never be unlinked.
-    let partial_v2 = OAuthOwnerRecord { account_auth_sha256: None, ..v2.clone() };
-    write_durably(&owners_dir, &lease_file, &serde_json::to_vec(&partial_v2).unwrap()).unwrap();
-    table.clear_dead_legacy_lease_for_account(&oauth_home, Some(&rt_home), Some(&pid));
-    assert!(owners_dir.join(&lease_file).exists());
-
-    // True legacy v1 record (empty lease_id, no sha256) matching runtime_home and pid IS cleared.
-    let v1 = OAuthOwnerRecord { lease_id: String::new(), account_auth_sha256: None, host_instance_id: None, ..v2 };
-    write_durably(&owners_dir, &lease_file, &serde_json::to_vec(&v1).unwrap()).unwrap();
-    table.clear_dead_legacy_lease_for_account(&oauth_home, Some(&rt_home), Some(&pid));
-    assert!(!owners_dir.join(&lease_file).exists());
-}
-
-#[tokio::test]
 async fn oauth_detached_exit_proof_rejects_other_instance_lease() {
     let env = TestEnv::new("opencode-oauth-xinst");
     let oauth_home = env.register_auth("acct-xinst", br#"{"opencode":{"type":"oauth","access":"a1","refresh":"r1","expires":1000}}"#).await;
@@ -411,8 +495,8 @@ async fn oauth_detached_exit_proof_rejects_other_instance_lease() {
     let old_uri = "http://127.0.0.1:49991#inst-old";
     write_record(&old_dir, &HostRecord {
         control_channel_uri: old_uri.into(), account_key: "acct-xinst".into(), agent_id: Some("agent-1".into()),
-        worktree: None, launcher: None, isolation_version: HOST_ISOLATION_VERSION,
-        runtime_home: Some(rt_home.clone()), account_home: Some(oauth_home.clone()),
+        worktree: Some(env.wt.clone()), launcher: None, isolation_version: HOST_ISOLATION_VERSION,
+        runtime_home: rt_home.clone(), account_home: Some(oauth_home.clone()),
     }).unwrap();
     let stored = StoredBinding {
         control_channel_uri: Some(old_uri.into()), session_bind_token: "bind-old".into(),
@@ -426,7 +510,7 @@ async fn oauth_detached_exit_proof_rejects_other_instance_lease() {
     let newer_dead = OAuthOwnerRecord {
         lease_id: "lease-new".into(), slot: "acct-xinst\0agent-1".into(), runtime_home: rt_home.clone(),
         pid: Some(HostPid { pid: 99_001, start_identity: "mock:99001".into() }),
-        account_auth_sha256: Some([3; 32]), host_instance_id: Some("inst-new".into()),
+        account_auth_sha256: [3; 32], host_instance_id: "inst-new".into(),
     };
     write_durably(&owners_dir, &lease_file, &serde_json::to_vec(&newer_dead).unwrap()).unwrap();
 

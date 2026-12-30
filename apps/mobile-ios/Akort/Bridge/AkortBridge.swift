@@ -1726,8 +1726,10 @@ public struct PairedHostRecord: Equatable, Codable, Sendable, Identifiable {
     public let status: HostStatus
     public let modes: HostModesRecord
     public let retiredIntentCount: UInt64
+    public let retiredIntentsUnreadable: Bool
 
     public var id: String { envId }
+    public var hasRetiredIntents: Bool { retiredIntentsUnreadable || retiredIntentCount > 0 }
 
     public init(
         envId: String,
@@ -1740,7 +1742,8 @@ public struct PairedHostRecord: Equatable, Codable, Sendable, Identifiable {
         pairedAtMs: Int64,
         status: HostStatus,
         modes: HostModesRecord,
-        retiredIntentCount: UInt64 = 0
+        retiredIntentCount: UInt64 = 0,
+        retiredIntentsUnreadable: Bool = false
     ) {
         self.envId = envId
         self.address = address
@@ -1753,6 +1756,7 @@ public struct PairedHostRecord: Equatable, Codable, Sendable, Identifiable {
         self.status = status
         self.modes = modes
         self.retiredIntentCount = retiredIntentCount
+        self.retiredIntentsUnreadable = retiredIntentsUnreadable
     }
 
     public func withModes(_ modes: HostModesRecord) -> PairedHostRecord {
@@ -1767,7 +1771,8 @@ public struct PairedHostRecord: Equatable, Codable, Sendable, Identifiable {
             pairedAtMs: pairedAtMs,
             status: status,
             modes: modes,
-            retiredIntentCount: retiredIntentCount
+            retiredIntentCount: retiredIntentCount,
+            retiredIntentsUnreadable: retiredIntentsUnreadable
         )
     }
 }
@@ -5958,6 +5963,8 @@ public final class FfiAkortMobileClient: AkortMobileClient, @unchecked Sendable 
     private let lock = NSLock()
     private let snapshotLoadLock = NSLock()
     private var storedError: String?
+    // Kept apart from storedError, which the next successful call clears.
+    private var storedHostsError: String?
     private var storedStaleCollections: Set<String> = []
     private var activeMode: BackendMode
     private var activeSession: MobileSession?
@@ -5977,7 +5984,7 @@ public final class FfiAkortMobileClient: AkortMobileClient, @unchecked Sendable 
     }
 
     public var lastError: String? {
-        withStateLock { storedError }
+        withStateLock { storedError ?? storedHostsError }
     }
 
     public var staleCollections: Set<String> {
@@ -6020,7 +6027,7 @@ public final class FfiAkortMobileClient: AkortMobileClient, @unchecked Sendable 
             deviceLabel: deviceLabel,
             secretStore: secretStore
         )
-        let envId = initialEnvId ?? hosts.hosts().first(where: { $0.status == .ready })?.envId
+        let envId = try initialEnvId ?? hosts.hosts().first(where: { $0.status == .ready })?.envId
         return FfiAkortMobileClient(mode: .paired, session: nil, hosts: hosts, environmentId: envId ?? "")
     }
 
@@ -6177,9 +6184,10 @@ public final class FfiAkortMobileClient: AkortMobileClient, @unchecked Sendable 
             recordMessage(String(localized: "No paired hosts are available on this device."))
             return false
         }
+        guard let known = perform({ try hosts.host(envId: envId) }) else { return false }
         guard let next = perform({ try hosts.connectHost(envId: envId) }) else { return false }
         let nextMode: BackendMode
-        if let host = hosts.host(envId: envId) {
+        if let host = known {
             nextMode = .grpc(endpoint: host.address ?? host.modes.directEndpoint ?? host.modes.coordinationUrl ?? host.envId)
         } else {
             nextMode = mode
@@ -7537,7 +7545,8 @@ public final class FfiAkortMobileClient: AkortMobileClient, @unchecked Sendable 
             pairedAtMs: host.pairedAtMs,
             status: mapHostStatus(host.status),
             modes: mapHostModes(host.modes),
-            retiredIntentCount: host.retiredIntentCount
+            retiredIntentCount: host.retiredIntentCount ?? 0,
+            retiredIntentsUnreadable: host.retiredIntentCount == nil
         )
     }
 
@@ -8351,7 +8360,15 @@ public final class FfiAkortMobileClient: AkortMobileClient, @unchecked Sendable 
     }
 
     public func listPairedHosts() async -> [PairedHostRecord] {
-        hosts?.hosts().map(mapHost) ?? []
+        guard let hosts else { return [] }
+        do {
+            let listed = try hosts.hosts()
+            withStateLock { storedHostsError = nil }
+            return listed.map(mapHost)
+        } catch {
+            withStateLock { storedHostsError = error.localizedDescription }
+            return []
+        }
     }
 
     public func beginPairingQr(qrText: String, address: String) async -> PendingPairingRecord? {

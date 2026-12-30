@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use akort_client::shadow::atlas::{
     ENV_LOCAL, HEAD_248, MISSION_LIVE, PR_248, PROJECT_ATLAS, THREAD_MAP_VIEW,
@@ -17,34 +17,25 @@ use akort_gpui::session::{
 };
 use akort_gpui::theme::{self, AgentState};
 use akort_gpui::views::docs::{
-    DocsServiceStatus, build_docs_view_model, docs_initialize_disabled_reason, render_docs,
-    render_docs_with_meta, stale_reaudit_targets,
+    DocsServiceStatus, build_docs_view_model, render_docs, render_docs_with_meta,
+    stale_reaudit_targets,
 };
 use akort_gpui::views::import_wizard::{
     DISABLED_MCP_INERT_COPY_NOTICE, ImportCapReason, ImportItemGroup, ImportPreviewCounts,
     ImportSourceKind, SkippedCapSummary, available_import_actions, build_import_source_ref,
-    classify_import_item_group, compute_selected_item_ids, detect_local_sources,
-    import_item_disposition_label, import_status_presentation, is_mcp_definition_item,
-    item_skip_reason_label, openable_mission_id, parse_skipped_cap_summary, render_import_wizard,
-    resolve_selected_manifest_id, should_show_disabled_mcp_notice, step_pill_active,
-    summarize_import_preview,
+    classify_import_item_group, compute_selected_item_ids, import_item_disposition_label,
+    import_status_presentation, is_mcp_definition_item, item_skip_reason_label,
+    openable_mission_id, parse_skipped_cap_summary, render_import_wizard,
+    resolve_selected_manifest_id, should_show_disabled_mcp_notice, summarize_import_preview,
 };
-use akort_gpui::views::onboarding::{
-    RESERVED_WORKSPACE_KIND, apply_create_project_receipt, build_create_project_command,
-    cached_projects_for_env, cached_projects_snapshot, last_created_project_id,
-    merge_projects_page_for_tests, open_create_project_flow, render_onboarding,
-    reset_onboarding_ui_state, should_offer_create_project, submit_create_project,
-};
+use akort_gpui::views::onboarding::render_onboarding;
 use akort_gpui::views::plan::{
-    PLAN_SUMMARY_STRIP_H, PlanBadgeKind, compute_plan_summary, dag_card_border_color,
-    node_wave4_badges, plan_canvas_viewport, render_plan,
+    PLAN_SUMMARY_STRIP_H, PlanBadgeKind, dag_card_border_color, node_wave4_badges,
+    plan_canvas_viewport, render_plan,
 };
 use akort_gpui::views::prs::{
-    cached_lane_attestation_for_env, can_generate_guide, claim_lane_inspection_fetch,
-    claim_pr_guide_fetch, fallback_narrative_copy, pr_selector_items, project_pr_review_narrative,
-    record_lane_inspection_cache_for_tests, release_lane_inspection_fetch, release_pr_guide_fetch,
-    render_prs, reset_prs_fetch_caches_for_tests, should_fetch_lane_inspection,
-    should_fetch_pr_guide,
+    can_generate_guide, fallback_narrative_copy, pr_selector_items, project_pr_review_narrative,
+    render_prs,
 };
 use akort_gpui::{RootView, v1 as gv1};
 use gpui::{
@@ -398,83 +389,17 @@ fn render_prs_with_live_witness_snapshot_does_not_panic(cx: &mut TestAppContext)
 // ---------------------------------------------------------------------------
 
 #[test]
-fn compute_plan_summary_and_badges_cover_wave4_states() {
-    let nodes = BTreeMap::from([
-        (
-            "seam".to_owned(),
-            v1::PlanNode {
-                id: "seam".to_owned(),
-                kind: Some(v1::PlanNodeKind::Seam as i32),
-                verdict: Some(v1::Verdict::Approve as i32),
-                ..Default::default()
-            },
-        ),
-        (
-            "lane-a".to_owned(),
-            v1::PlanNode {
-                id: "lane-a".to_owned(),
-                kind: Some(v1::PlanNodeKind::Lane as i32),
-                owner: "agent-a".to_owned(),
-                requires_pr: Some(true),
-                evidence_revision: 3,
-                exclusive_resource: Some("ios-sim".to_owned()),
-                ..Default::default()
-            },
-        ),
-        (
-            "lane-b".to_owned(),
-            v1::PlanNode {
-                id: "lane-b".to_owned(),
-                kind: Some(v1::PlanNodeKind::Lane as i32),
-                ..Default::default()
-            },
-        ),
-        (
-            "review".to_owned(),
-            v1::PlanNode {
-                id: "review".to_owned(),
-                kind: Some(v1::PlanNodeKind::Review as i32),
-                ..Default::default()
-            },
-        ),
-    ]);
-    let edges = BTreeMap::from([
-        (
-            "e1".to_owned(),
-            v1::Edge {
-                prerequisite_id: "seam".to_owned(),
-                dependent_id: "lane-a".to_owned(),
-                ..Default::default()
-            },
-        ),
-        (
-            "e2".to_owned(),
-            v1::Edge {
-                prerequisite_id: "seam".to_owned(),
-                dependent_id: "lane-b".to_owned(),
-                ..Default::default()
-            },
-        ),
-        (
-            "e3".to_owned(),
-            v1::Edge {
-                prerequisite_id: "lane-a".to_owned(),
-                dependent_id: "review".to_owned(),
-                ..Default::default()
-            },
-        ),
-        (
-            "e4".to_owned(),
-            v1::Edge {
-                prerequisite_id: "lane-b".to_owned(),
-                dependent_id: "review".to_owned(),
-                ..Default::default()
-            },
-        ),
-    ]);
+fn node_badges_and_card_borders_cover_wave4_states() {
+    let lane_a = v1::PlanNode {
+        id: "lane-a".to_owned(),
+        kind: Some(v1::PlanNodeKind::Lane as i32),
+        owner: "agent-a".to_owned(),
+        requires_pr: Some(true),
+        evidence_revision: 3,
+        exclusive_resource: Some("ios-sim".to_owned()),
+        ..Default::default()
+    };
     let snapshot = StoreSnapshot {
-        plan_nodes: Arc::new(nodes.clone()),
-        plan_edges: Arc::new(edges),
         agents: Arc::new(BTreeMap::from([(
             "agent-a".to_owned(),
             v1::Agent {
@@ -483,32 +408,6 @@ fn compute_plan_summary_and_badges_cover_wave4_states() {
                 ..Default::default()
             },
         )])),
-        findings: Arc::new(BTreeMap::from([
-            (
-                "f-open".to_owned(),
-                v1::Finding {
-                    state: Some(v1::FindingState::Open as i32),
-                    disposition: None,
-                    ..Default::default()
-                },
-            ),
-            (
-                "f-triaged".to_owned(),
-                v1::Finding {
-                    state: Some(v1::FindingState::Open as i32),
-                    disposition: Some(v1::TriageDisposition::Deferred as i32),
-                    ..Default::default()
-                },
-            ),
-            (
-                "f-resolved".to_owned(),
-                v1::Finding {
-                    state: Some(v1::FindingState::Resolved as i32),
-                    disposition: None,
-                    ..Default::default()
-                },
-            ),
-        ])),
         plan_adoptions: Arc::new(BTreeMap::from([(
             "lane-a".to_owned(),
             v1::PlanAdoption {
@@ -553,24 +452,7 @@ fn compute_plan_summary_and_badges_cover_wave4_states() {
         ..Default::default()
     };
 
-    let summary = compute_plan_summary(&snapshot);
-    assert_eq!(summary.total_nodes, 4);
-    assert_eq!(summary.completed_nodes, 2);
-    assert_eq!(summary.progress_percent, 50);
-    assert_eq!(summary.phase_count, 3);
-    assert_eq!(summary.max_parallel_width, 2);
-    assert_eq!(summary.open_findings, 2);
-    assert_eq!(summary.untriaged_followups, 1);
-    assert_eq!(summary.live_adoptions, 1);
-    assert_eq!(summary.active_cross_read_grants, 1);
-    assert_eq!(summary.design_gates_pending, 1);
-    assert_eq!(summary.phase_groups.len(), 3);
-    assert_eq!(summary.phase_groups[0].label, "Phase 1 · Seams");
-    assert_eq!(summary.phase_groups[1].node_count, 2);
-    assert_eq!(summary.phase_groups[2].label, "Phase 3 · Review");
-
-    let lane_a = &nodes["lane-a"];
-    let badges = node_wave4_badges(&snapshot, lane_a);
+    let badges = node_wave4_badges(&snapshot, &lane_a);
     let kinds: Vec<PlanBadgeKind> = badges.iter().map(|b| b.kind).collect();
     assert!(kinds.contains(&PlanBadgeKind::AdoptAgent));
     assert!(kinds.contains(&PlanBadgeKind::CrossReadGrant));
@@ -614,7 +496,7 @@ fn compute_plan_summary_and_badges_cover_wave4_states() {
         )])),
         ..Default::default()
     };
-    let clean_badges = node_wave4_badges(&clean_snapshot, lane_a);
+    let clean_badges = node_wave4_badges(&clean_snapshot, &lane_a);
     let adopt = clean_badges
         .iter()
         .find(|b| b.kind == PlanBadgeKind::AdoptAgent)
@@ -700,7 +582,6 @@ fn render_plan_across_canvas_list_and_land_lane_with_wave4_state(cx: &mut TestAp
 
 #[gpui::test]
 fn fresh_state_reaches_create_project_without_demo_seed(cx: &mut TestAppContext) {
-    reset_onboarding_ui_state();
     let temp = TempDir::new("fresh-state");
     let rt = Arc::new(
         tokio::runtime::Builder::new_current_thread()
@@ -719,20 +600,24 @@ fn fresh_state_reaches_create_project_without_demo_seed(cx: &mut TestAppContext)
         Arc::new(MemoryDeviceStorage::new()),
     );
     let session = cx.new(|cx| {
-        DesktopSession::new(rt.clone(), store, shadow, "Fresh", String::new(), false, cx)
+        DesktopSession::new(
+            rt.clone(),
+            store.clone(),
+            shadow,
+            "Fresh",
+            String::new(),
+            false,
+            cx,
+        )
     });
 
     session.read_with(cx, |s, _| {
         assert!(s.snapshot.missions.is_empty());
         assert!(s.snapshot.agents.is_empty());
-        assert!(should_offer_create_project(&s.snapshot, &[]));
-        assert!(!should_offer_create_project(
-            &s.snapshot,
-            &[v1::Project::default()]
-        ));
+        assert!(s.is_fresh_empty_state());
     });
 
-    session.update(cx, open_create_project_flow);
+    session.update(cx, DesktopSession::open_create_project_flow);
     session.read_with(cx, |s, _| {
         assert_eq!(
             s.active_management,
@@ -756,107 +641,66 @@ fn fresh_state_reaches_create_project_without_demo_seed(cx: &mut TestAppContext)
         );
     });
 
-    // build_create_project_command validation.
-    session.read_with(cx, |s, _| {
-        assert!(build_create_project_command(&s.store, "   ", "workspace").is_err());
-        assert!(build_create_project_command(&s.store, "repo", RESERVED_WORKSPACE_KIND).is_err());
-        let fresh_path = temp.path_str();
-        let cmd = build_create_project_command(&s.store, &format!("  {fresh_path}  "), "   ")
-            .expect("valid workspace command");
-        match cmd {
-            akort_client::Command::CreateProject(req) => {
-                let workspace = req.workspace_ref.expect("workspace_ref");
-                assert_eq!(workspace.kind, "workspace");
-                assert_eq!(workspace.id, fresh_path);
-                assert_eq!(workspace.revision, 0);
-                assert_eq!(workspace.environment_id, ENV_LOCAL);
-                let meta = req.meta.expect("meta");
-                assert_eq!(meta.device_id, "desktop-local");
-                assert_eq!(
-                    meta.target.as_ref().map(|t| t.environment_id.as_str()),
-                    Some(ENV_LOCAL)
-                );
-            }
-            other => panic!("expected CreateProject command, got {other:?}"),
-        }
-        let local_repo = build_create_project_command(&s.store, &fresh_path, "local_repo")
-            .expect("local_repo command");
-        match local_repo {
-            akort_client::Command::CreateProject(req) => {
-                assert_eq!(req.workspace_ref.unwrap().kind, "local_repo");
-            }
-            other => panic!("expected CreateProject command, got {other:?}"),
-        }
-    });
-
-    // Real submit_create_project dispatch on Shadow now succeeds with a daemon-parity project ref.
-    let fresh_path = temp.path_str();
-    session.update(cx, |s, cx| {
-        let result = submit_create_project(s, &fresh_path, "workspace", cx);
-        assert!(result.is_ok());
-    });
-    for _ in 0..32 {
-        rt.block_on(tokio::task::yield_now());
-        cx.run_until_parked();
-    }
-    session.read_with(cx, |s, _| {
-        assert_eq!(
-            s.last_error, None,
-            "Shadow create_project should succeed cleanly: {:?}",
-            s.last_error
-        );
-        assert!(
-            last_created_project_id().is_some(),
-            "Shadow create_project should record the created project id"
-        );
-        assert!(
-            cached_projects_snapshot().iter().all(|p| p
-                .r#ref
-                .as_ref()
-                .is_none_or(|r| !r.id.starts_with("project-project-"))),
-            "create_project must not synthesize a double-prefixed project ref: {:?}",
-            cached_projects_snapshot()
-        );
-        assert!(should_offer_create_project(&s.snapshot, &[]));
-    });
-
-    // Simulate the successful daemon receipt path and prove the created project is recorded.
-    let receipt = v1::Receipt {
-        client_request_id: "req-fresh".to_owned(),
-        target: None,
-        phase: Some(v1::ReceiptPhase::Completed as i32),
-        revision: 1,
-        committed_at: None,
-        result: Some(v1::Ref {
-            kind: "projects".to_owned(),
-            id: "project-my-real-repo".to_owned(),
-            revision: 1,
-            environment_id: ENV_LOCAL.to_owned(),
-        }),
-        issue: None,
+    let workspace = |kind: &str, id: &str| v1::Ref {
+        kind: kind.to_owned(),
+        id: id.to_owned(),
+        revision: 0,
+        environment_id: ENV_LOCAL.to_owned(),
     };
-    session.update(cx, |s, cx| {
-        let id = apply_create_project_receipt(s, "my-real-repo", "workspace", &receipt, cx)
-            .expect("receipt succeeds");
-        assert_eq!(id, "project-my-real-repo");
-    });
+    let created = |s: &DesktopSession, workspace_id: &str| {
+        s.all_projects().into_iter().find(|p| {
+            p.workspace_ref
+                .as_ref()
+                .is_some_and(|w| w.id == workspace_id)
+        })
+    };
+    let wait_until =
+        |cx: &mut TestAppContext, what: &str, done: &dyn Fn(&DesktopSession) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !session.read_with(cx, |s, _| done(s)) {
+                assert!(Instant::now() < deadline, "timed out waiting for {what}");
+                rt.block_on(async { tokio::time::sleep(Duration::from_millis(1)).await });
+                cx.run_until_parked();
+            }
+        };
+
+    let refused = rt
+        .block_on(store.create_project(workspace("repo_binding", "repo")))
+        .expect("the host answers");
+    assert_eq!(
+        refused.phase,
+        Some(v1::ReceiptPhase::Rejected as i32),
+        "a reserved kind is refused"
+    );
+    let fresh_path = temp.path_str();
+    let accepted = rt
+        .block_on(store.create_project(workspace("workspace", &fresh_path)))
+        .expect("the host answers");
+    assert_eq!(
+        accepted.phase,
+        Some(v1::ReceiptPhase::Completed as i32),
+        "{accepted:?}"
+    );
+    // Folds in an earlier listing first: a refresh is skipped while one is in flight.
     cx.run_until_parked();
+    session.update(cx, DesktopSession::refresh_projects);
+    wait_until(cx, "the created project", &|s| {
+        created(s, &fresh_path).is_some()
+    });
     session.read_with(cx, |s, _| {
         assert_eq!(s.last_error, None);
+        assert!(created(s, "repo").is_none());
+        let project = created(s, &fresh_path).expect("the created project is listed");
         assert_eq!(
-            last_created_project_id().as_deref(),
-            Some("project-my-real-repo")
+            project.workspace_ref,
+            Some(workspace("workspace", &fresh_path))
         );
-        let projects = cached_projects_snapshot();
+        let id = project.r#ref.expect("project ref").id;
         assert!(
-            projects.iter().any(|p| p.name == "my-real-repo"
-                && p.workspace_ref
-                    .as_ref()
-                    .is_some_and(|w| w.id == "my-real-repo" && w.kind == "workspace")),
-            "created project persisted in onboarding state: {projects:?}"
+            !id.is_empty() && !id.starts_with("project-project-"),
+            "{id}"
         );
-        assert!(!should_offer_create_project(&s.snapshot, &projects));
-        assert!(s.toasts.iter().any(|t| t.title == "Project created"));
+        assert!(!s.is_fresh_empty_state());
     });
 
     // Render onboarding again on success feedback (and Step 3 launch).
@@ -1497,11 +1341,6 @@ fn import_source_kind_covers_all_five_flavors_and_backend_aliases() {
         assert_eq!(built.kind, ref_kind);
         assert_eq!(built.id, "/snap/x");
         assert_eq!(built.environment_id, ENV_LOCAL);
-        assert_eq!(
-            kind.snapshot_warning(),
-            None,
-            "{ref_kind} must not show a hostile snapshot warning"
-        );
     }
 
     for (alias, expected) in [
@@ -1775,12 +1614,13 @@ fn snapshot_turn_entry(path: &str, text: &str) -> String {
     .to_string()
 }
 
-fn snapshot_project_entry(path: &str, title: &str, detail: &str) -> String {
+fn snapshot_project_entry(path: &str, title: &str, workspace_root: &str) -> String {
     serde_json::json!({
         "source_path": path,
         "item_kind": "project",
         "title": title,
-        "detail": detail,
+        "detail": workspace_root,
+        "workspace_root": workspace_root,
         "project_key": title,
     })
     .to_string()
@@ -2326,19 +2166,6 @@ fn codex_snapshot_over_the_item_cap_reports_the_skipped_summary_and_completes(
 
 #[test]
 fn import_auto_detection_and_grouped_selection_cover_all_groups() {
-    for detected in detect_local_sources() {
-        assert!(
-            detected.kind.is_snapshot(),
-            "detected source must be a snapshot kind: {detected:?}"
-        );
-        assert_eq!(detected.display_path, detected.kind.placeholder());
-        assert!(
-            PathBuf::from(&detected.full_path).exists(),
-            "detected source path must exist: {}",
-            detected.full_path
-        );
-    }
-
     let make = |id: &str, kind: Option<&str>, path: &str, disp: v1::ImportItemDisposition| {
         v1::ImportItem {
             r#ref: Some(v1::Ref {
@@ -2640,84 +2467,6 @@ fn apply_initial_view_imports_opens_import_modal_cleanly(cx: &mut TestAppContext
 }
 
 #[test]
-fn should_fetch_pr_guide_and_lane_inspection_do_not_loop_across_revisions() {
-    reset_prs_fetch_caches_for_tests();
-    assert!(should_fetch_pr_guide(
-        "env-1", "pr-1", "abc1234", false, false
-    ));
-    assert!(claim_pr_guide_fetch("env-1", "pr-1", "abc1234", false));
-    assert!(!claim_pr_guide_fetch("env-1", "pr-1", "abc1234", false));
-    assert!(
-        !should_fetch_pr_guide("env-1", "pr-1", "abc1234", false, false),
-        "repeated render checks at the same head/staleness must not loop"
-    );
-    assert!(should_fetch_pr_guide(
-        "env-1", "pr-1", "abc1234", false, true
-    ));
-    assert!(should_fetch_pr_guide(
-        "env-1", "pr-1", "deadbeef", false, false
-    ));
-    assert!(!should_fetch_pr_guide(
-        "env-1", "pr-1", "deadbeef", true, false
-    ));
-    assert!(!should_fetch_pr_guide("env-1", "", "deadbeef", false, true));
-    release_pr_guide_fetch("env-1", "pr-1", "abc1234", false);
-    assert!(should_fetch_pr_guide(
-        "env-1", "pr-1", "abc1234", false, false
-    ));
-
-    assert!(should_fetch_lane_inspection(
-        "env-a", "lane-1", "head1", 3, 2
-    ));
-    assert!(claim_lane_inspection_fetch(
-        "env-a", "lane-1", "head1", 3, 2
-    ));
-    assert!(!should_fetch_lane_inspection(
-        "env-a", "lane-1", "head1", 3, 2
-    ));
-    assert!(!claim_lane_inspection_fetch(
-        "env-a", "lane-1", "head1", 3, 2
-    ));
-    assert!(should_fetch_lane_inspection(
-        "env-b", "lane-1", "head1", 3, 2
-    ));
-    assert!(should_fetch_lane_inspection(
-        "env-a", "lane-1", "head2", 3, 2
-    ));
-    assert!(should_fetch_lane_inspection(
-        "env-a", "lane-1", "head1", 4, 2
-    ));
-    assert!(should_fetch_lane_inspection(
-        "env-a", "lane-1", "head1", 3, 3
-    ));
-    release_lane_inspection_fetch("env-a", "lane-1", "head1", 3, 2);
-    assert!(should_fetch_lane_inspection(
-        "env-a", "lane-1", "head1", 3, 2
-    ));
-    reset_prs_fetch_caches_for_tests();
-}
-
-#[test]
-fn lane_inspection_cache_is_env_scoped_and_none_clears_some() {
-    reset_prs_fetch_caches_for_tests();
-    let attestation = v1::LaneAttestation {
-        head_sha: "head-1".to_owned(),
-        tests_passed: 5,
-        tests_failed: 0,
-        ..Default::default()
-    };
-    record_lane_inspection_cache_for_tests("env-a", "lane-1", Some(attestation));
-    assert!(cached_lane_attestation_for_env("env-a", "lane-1").is_some());
-    assert!(cached_lane_attestation_for_env("env-b", "lane-1").is_none());
-    record_lane_inspection_cache_for_tests("env-a", "lane-1", None);
-    assert!(
-        cached_lane_attestation_for_env("env-a", "lane-1").is_none(),
-        "newer None attestation must clear a cached Some"
-    );
-    reset_prs_fetch_caches_for_tests();
-}
-
-#[test]
 fn witness_head_match_requires_exact_or_at_least_seven_char_prefix() {
     let pr = v1::PullRequest {
         head_sha: "abc1234567890".to_owned(),
@@ -2815,87 +2564,8 @@ fn plan_canvas_viewport_offsets_summary_strip_and_keeps_zoom_anchor() {
     assert!((world_before.1 - world_after.1).abs() < 0.01);
 }
 
-#[gpui::test]
-fn onboarding_projects_cache_is_env_scoped_and_receipt_without_ref_is_not_synthetic(
-    cx: &mut TestAppContext,
-) {
-    reset_onboarding_ui_state();
-    let rt = Arc::new(
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("tokio runtime"),
-    );
-    let connected = rt
-        .block_on(connect(BackendMode::Shadow))
-        .expect("shadow backend connects");
-    let shadow = connected.shadow.clone();
-    let store = AkortStore::with_storage(
-        connected.client.clone(),
-        scope(),
-        Arc::new(MemoryDeviceStorage::new()),
-    );
-    let session = cx.new(|cx| {
-        DesktopSession::new(rt.clone(), store, shadow, "Fresh", String::new(), false, cx)
-    });
-
-    let real_project = v1::Project {
-        r#ref: Some(v1::Ref {
-            kind: "projects".to_owned(),
-            id: "project-real-1".to_owned(),
-            revision: 1,
-            environment_id: ENV_LOCAL.to_owned(),
-        }),
-        name: "real-repo".to_owned(),
-        ..Default::default()
-    };
-    let env_a = "env-onboarding-f836-a";
-    let env_b = "env-onboarding-f836-b";
-    merge_projects_page_for_tests(env_a, vec![real_project.clone()]);
-    assert_eq!(cached_projects_for_env(env_a).len(), 1);
-    assert!(cached_projects_for_env(env_b).is_empty());
-    session.read_with(cx, |s, _| {
-        assert!(!should_offer_create_project(
-            &s.snapshot,
-            &cached_projects_for_env(env_a)
-        ));
-    });
-
-    let receipt_without_ref = v1::Receipt {
-        client_request_id: "req-no-ref".to_owned(),
-        target: None,
-        phase: Some(v1::ReceiptPhase::Completed as i32),
-        revision: 1,
-        committed_at: None,
-        result: None,
-        issue: None,
-    };
-    session.update(cx, |s, cx| {
-        let id =
-            apply_create_project_receipt(s, "no-ref-repo", "workspace", &receipt_without_ref, cx)
-                .expect("receipt succeeds");
-        assert!(id.is_empty(), "no synthetic project-* ref is fabricated");
-    });
-    let after_receipt = cached_projects_for_env(ENV_LOCAL);
-    assert!(
-        after_receipt.iter().all(|p| p
-            .r#ref
-            .as_ref()
-            .is_none_or(|r| !r.id.starts_with("project-no-ref"))),
-        "phantom synthetic project must not stay pinned: {after_receipt:?}"
-    );
-    merge_projects_page_for_tests(env_a, vec![real_project]);
-    let refreshed = cached_projects_for_env(env_a);
-    assert_eq!(refreshed.len(), 1);
-    assert_eq!(
-        refreshed[0].r#ref.as_ref().map(|r| r.id.as_str()),
-        Some("project-real-1")
-    );
-    reset_onboarding_ui_state();
-}
-
 #[test]
-fn import_wizard_manifest_fallback_and_step_pills_follow_status() {
+fn import_wizard_manifest_fallback_and_stage_step_follow_status() {
     let m1 = manifest_with_status(v1::ImportStatus::Previewed);
     let mut m2 = manifest_with_status(v1::ImportStatus::Staged);
     m2.r#ref.as_mut().expect("ref").id = "import-2".to_owned();
@@ -2912,49 +2582,22 @@ fn import_wizard_manifest_fallback_and_step_pills_follow_status() {
 
     let previewed = available_import_actions(&m1, &[]);
     assert_eq!(previewed.stage_step_index, 0);
-    let preview_step = previewed.stage_step_index + 1;
-    assert!(step_pill_active(preview_step, 0));
-    assert!(!step_pill_active(preview_step, 1));
-    assert!(!step_pill_active(preview_step, 2));
 
     let staged = available_import_actions(&m2, &[]);
     assert_eq!(staged.stage_step_index, 1);
-    let stage_step = staged.stage_step_index + 1;
-    assert!(!step_pill_active(stage_step, 0));
-    assert!(step_pill_active(stage_step, 1));
-    assert!(!step_pill_active(stage_step, 2));
 
     let committed =
         available_import_actions(&manifest_with_status(v1::ImportStatus::Committed), &[]);
     assert_eq!(committed.stage_step_index, 2);
-    let commit_step = committed.stage_step_index + 1;
-    assert!(step_pill_active(commit_step, 2));
-    assert!(!step_pill_active(commit_step, 1));
 
     for status in [v1::ImportStatus::Cancelled, v1::ImportStatus::Removed] {
         let actions = available_import_actions(&manifest_with_status(status), &[]);
         assert_eq!(actions.stage_step_index, 0);
-        assert!(step_pill_active(0, 0));
     }
 }
 
 #[test]
-fn docs_initialize_is_disabled_honestly_and_reaudit_targets_only_stale_rows_with_head() {
-    let unsupported = DocsServiceStatus::Unsupported {
-        reason: "DocsService is not wired into akort-client yet".to_owned(),
-    };
-    let empty = DocsServiceStatus::Empty;
-    let ready = DocsServiceStatus::Ready;
-    for status in [&unsupported, &empty, &ready] {
-        let reason = docs_initialize_disabled_reason(status);
-        assert!(
-            !reason.is_empty(),
-            "status {status:?} must explain why disabled"
-        );
-    }
-    assert!(docs_initialize_disabled_reason(&empty).contains("not wired"));
-    assert!(docs_initialize_disabled_reason(&ready).contains("not wired"));
-
+fn docs_reaudit_targets_only_stale_rows_with_head() {
     let model = akort_gpui::views::docs::DocsViewModel {
         service_status: DocsServiceStatus::Unsupported {
             reason: "DocsService is not wired into akort-client yet".to_owned(),

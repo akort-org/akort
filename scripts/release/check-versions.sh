@@ -3,12 +3,11 @@
 # candidate is built. Fail-closed: missing required sources or keys are errors.
 set -euo pipefail
 
-STRICT=1
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 
 usage() {
   cat <<'EOF'
-usage: scripts/release/check-versions.sh [--strict] [--root <repo-root>]
+usage: scripts/release/check-versions.sh [--root <repo-root>]
 
 Fail-closed verification that Cargo.toml workspace version,
 apps/mobile-android/app/build.gradle.kts versionName, apps/mobile-ios/Project.yml
@@ -21,10 +20,6 @@ EOF
 
 while [ $# -gt 0 ]; do
   case "$1" in
-    --strict)
-      STRICT=1
-      shift
-      ;;
     --root)
       if [ $# -lt 2 ]; then
         echo "check-versions: --root requires a directory" >&2

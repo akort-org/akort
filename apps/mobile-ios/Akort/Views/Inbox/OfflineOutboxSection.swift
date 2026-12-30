@@ -122,7 +122,7 @@ internal struct OfflineOutboxSection: View {
     @State private var cancelTarget: PendingOutboxItem?
 
     private var hostsWithRetiredIntents: [PairedHostRecord] {
-        store.pairedHosts.filter { $0.retiredIntentCount > 0 }
+        store.pairedHosts.filter(\.hasRetiredIntents)
     }
 
     private var outboxStateLabel: String {
@@ -265,15 +265,7 @@ internal struct OfflineOutboxSection: View {
 
             ForEach(hostsWithRetiredIntents) { host in
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(
-                        InboxFormat.render(
-                            String(localized: "inbox.outbox.retired_intents_summary", table: "Inbox"),
-                            [
-                                "host": host.envId,
-                                "count": "\(host.retiredIntentCount)"
-                            ]
-                        )
-                    )
+                    Text(InboxFormat.retiredIntentsSummary(host))
                     .font(AkortTypography.metadata)
                     .foregroundStyle(AkortColor.reconnect)
                     Text(String(localized: "inbox.outbox.retired_intents_note", table: "Inbox"))

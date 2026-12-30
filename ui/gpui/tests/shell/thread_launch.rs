@@ -7,7 +7,6 @@ use akort_gpui::TextInputConfig;
 use akort_gpui::session::{DesktopSession, ManagementView, OnboardingStep, PanelTab, ToastKind};
 use akort_gpui::text_input::input_for;
 use akort_gpui::views::home::composer_error;
-use akort_gpui::views::onboarding::reset_onboarding_ui_state;
 use akort_gpui::views::overlays::selected_new_thread_project_id;
 use gpui::{Context, Entity, TestAppContext, VisualTestContext, px, size};
 
@@ -212,7 +211,6 @@ fn open_launch_step(session: &Entity<DesktopSession>, vcx: &mut VisualTestContex
 
 #[gpui::test]
 fn onboarding_stays_until_the_first_thread_exists(cx: &mut TestAppContext) {
-    reset_onboarding_ui_state();
     let (session, mut vcx) = open_home(cx, true, |_| {});
     let before = session.read_with(&vcx, |s, _| s.snapshot.missions.len());
     open_launch_step(&session, &mut vcx);
@@ -246,7 +244,6 @@ fn onboarding_stays_until_the_first_thread_exists(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn a_failed_onboarding_launch_explains_itself_and_can_be_retried(cx: &mut TestAppContext) {
-    reset_onboarding_ui_state();
     let (session, mut vcx) = open_home(cx, true, |_| {});
     session.update(&mut vcx, |s, _| {
         let ghost = project("project-ghost", "Ghost");

@@ -8,7 +8,6 @@ use akort_client::{
 };
 use akort_gpui::RootView;
 use akort_gpui::session::{DesktopSession, ManagementView, OnboardingStep};
-use akort_gpui::views::onboarding::{open_create_project_flow, reset_onboarding_ui_state};
 use akort_gpui::views::shell::should_start_setup;
 use akort_gpui::views::shortcuts::register_keybindings;
 use gpui::{AppContext as _, Entity, Modifiers, TestAppContext, VisualTestContext, px, size};
@@ -31,7 +30,6 @@ fn launch(
     cx: &mut TestAppContext,
     storage: Arc<dyn DeviceStorage>,
 ) -> (Entity<DesktopSession>, VisualTestContext) {
-    reset_onboarding_ui_state();
     let rt = Arc::new(
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -104,7 +102,7 @@ fn add_project_and_new_project_still_open_step_02(cx: &mut TestAppContext) {
     click(&mut vcx, "home-add-project");
     assert_eq!(page(&session, &vcx), STEP_02);
     session.update(&mut vcx, |s, cx| s.open_management(None, cx));
-    session.update(&mut vcx, open_create_project_flow);
+    session.update(&mut vcx, DesktopSession::open_create_project_flow);
     vcx.run_until_parked();
     assert_eq!(page(&session, &vcx), STEP_02);
     assert!(
@@ -182,7 +180,7 @@ fn setup_waits_for_the_stored_choice_and_never_covers_an_open_step(cx: &mut Test
         let (session, mut vcx) = launch(cx, Arc::new(storage));
         assert_eq!(page(&session, &vcx), HOME, "nothing opens before the read");
         if opens_step_02 {
-            session.update(&mut vcx, open_create_project_flow);
+            session.update(&mut vcx, DesktopSession::open_create_project_flow);
         }
         open.notify_one();
         vcx.run_until_parked();

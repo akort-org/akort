@@ -738,11 +738,9 @@ public protocol MobileHostsProtocol: AnyObject, Sendable {
      */
     func forgetHost(envId: String) throws 
     
-    func host(envId: String)  -> MobileHost?
+    func host(envId: String) throws  -> MobileHost?
     
-    func hosts()  -> [MobileHost]
-    
-    func modes(envId: String) throws  -> MobileHostModes
+    func hosts() throws  -> [MobileHost]
     
     /**
      * Drops a pairing that was never confirmed; the host never enrolled this device.
@@ -976,8 +974,8 @@ open func forgetHost(envId: String)throws   {try rustCallWithError(FfiConverterT
 }
 }
     
-open func host(envId: String) -> MobileHost?  {
-    return try!  FfiConverterOptionTypeMobileHost.lift(try! rustCall() {
+open func host(envId: String)throws  -> MobileHost?  {
+    return try  FfiConverterOptionTypeMobileHost.lift(try rustCallWithError(FfiConverterTypeMobileError_lift) {
         uniffiCallStatus in
     uniffi_akort_mobile_ffi_fn_method_mobilehosts_host(
             self.uniffiCloneHandle(),
@@ -986,21 +984,11 @@ open func host(envId: String) -> MobileHost?  {
 })
 }
     
-open func hosts() -> [MobileHost]  {
-    return try!  FfiConverterSequenceTypeMobileHost.lift(try! rustCall() {
+open func hosts()throws  -> [MobileHost]  {
+    return try  FfiConverterSequenceTypeMobileHost.lift(try rustCallWithError(FfiConverterTypeMobileError_lift) {
         uniffiCallStatus in
     uniffi_akort_mobile_ffi_fn_method_mobilehosts_hosts(
             self.uniffiCloneHandle(),uniffiCallStatus
-    )
-})
-}
-    
-open func modes(envId: String)throws  -> MobileHostModes  {
-    return try  FfiConverterTypeMobileHostModes_lift(try rustCallWithError(FfiConverterTypeMobileError_lift) {
-        uniffiCallStatus in
-    uniffi_akort_mobile_ffi_fn_method_mobilehosts_modes(
-            self.uniffiCloneHandle(),
-        FfiConverterString.lower(envId),uniffiCallStatus
     )
 })
 }
@@ -1100,8 +1088,6 @@ public protocol MobileSessionProtocol: AnyObject, Sendable {
     
     func answerRequest(requestId: String, answer: MobileRequestAnswer) throws  -> MobileReceipt
     
-    func dismissRecovery(recoveryId: String) throws 
-    
     func flushOutbox() throws  -> [MobileReceipt]
     
     func listDevicesPage(pageSize: UInt32, pageToken: String) throws  -> MobileDevicesPage
@@ -1109,8 +1095,6 @@ public protocol MobileSessionProtocol: AnyObject, Sendable {
     func listMarkersPage(threadId: String, pageToken: String?) throws  -> MobileMarkersPage
     
     func listMissionsPage(projectId: String?, pageSize: UInt32, pageToken: String) throws  -> MobileMissionsPage
-    
-    func listRecoveryLeads(recoveryId: String, pageSize: UInt32, pageToken: String) throws  -> [MobileRecoveryLeadEntry]
     
     func listRecoveryLeadsPage(recoveryId: String, pageSize: UInt32, pageToken: String) throws  -> MobileRecoveryLeadsPage
     
@@ -1123,8 +1107,6 @@ public protocol MobileSessionProtocol: AnyObject, Sendable {
      */
     func listTranscriptPage(threadId: String, pageSize: UInt32, pageToken: String, afterOrdinal: UInt64?, tail: UInt32?, maxTokens: UInt32?, maxItems: UInt32?) throws  -> MobileTranscriptPage
     
-    func outboxPendingCount()  -> UInt64
-    
     func pauseTree(missionId: String) throws  -> MobileReceipt
     
     func queueMessage(threadId: String, text: String) throws  -> MobileReceipt
@@ -1136,8 +1118,6 @@ public protocol MobileSessionProtocol: AnyObject, Sendable {
     
     func registerPushToken(platform: MobilePushPlatform, token: String, privacy: MobilePushPrivacy) throws  -> MobileReceipt
     
-    func resumeAll(recoveryId: String, leadIds: [String]) throws  -> MobileResumeAllResult
-    
     /**
      * Resumes with a caller-held UUIDv7 idempotency key, so a retry after a lost reply is deduplicated.
      */
@@ -1145,11 +1125,7 @@ public protocol MobileSessionProtocol: AnyObject, Sendable {
     
     func resumeTree(missionId: String) throws  -> MobileReceipt
     
-    func retryUnresolved(recoveryId: String) throws  -> [MobileResumeAllResult]
-    
     func revokeDevice(deviceId: String) throws  -> MobileReceipt
-    
-    func search(query: String, pageSize: UInt32, pageToken: String) throws  -> MobileSearchResult
     
     func sendMessage(threadId: String, text: String) throws  -> MobileReceipt
     
@@ -1198,15 +1174,6 @@ public protocol MobileSessionProtocol: AnyObject, Sendable {
      */
     func resume() throws 
     
-    func setDraft(threadId: String, text: String) 
-    
-    func setOffline(offline: Bool) 
-    
-    /**
-     * Hands the connected client the operator's route order for a host (see `MobileHosts` modes).
-     */
-    func setRemoteRoute(envId: String, hops: [MobileRouteHop]) throws 
-    
     func snapshot()  -> MobileSnapshot
     
     func subscribe(observer: MobileObserver) throws  -> UInt64
@@ -1230,10 +1197,6 @@ public protocol MobileSessionProtocol: AnyObject, Sendable {
     
     func approveModel(requestId: String, binding: MobileModelApprovalBinding) throws  -> MobileReceipt
     
-    func attachDesignExternal(nodeId: String, externalRef: String, contentDigest: String) throws  -> MobileReceipt
-    
-    func attachDesignPath(nodeId: String, path: String, contentDigest: String) throws  -> MobileReceipt
-    
     /**
      * Drops a queued offline message before it is sent; works offline.
      */
@@ -1246,8 +1209,6 @@ public protocol MobileSessionProtocol: AnyObject, Sendable {
     func closeThreadTranscript(threadId: String) 
     
     func createThreadReadGrant(threadId: String, granteeId: String, granteeKind: MobileThreadReadGranteeKind) throws  -> MobileReceipt
-    
-    func delegationEfficiency(missionId: String?, agentId: String?, accountKey: String?, harnessKey: String?)  -> MobileDelegationEfficiency
     
     func denyModel(requestId: String) throws  -> MobileReceipt
     
@@ -1273,8 +1234,6 @@ public protocol MobileSessionProtocol: AnyObject, Sendable {
     func inspectLane(nodeId: String) throws  -> MobileLaneInspection
     
     func latestHandoff(threadId: String)  -> MobileHandoffNotice?
-    
-    func listTranscriptBounded(threadId: String, afterOrdinal: UInt64?, tail: UInt32?, maxTokens: UInt32?, maxItems: UInt32?) throws  -> MobileTranscriptPage
     
     func openThreadTranscript(threadId: String) 
     
@@ -1402,15 +1361,6 @@ open func answerRequest(requestId: String, answer: MobileRequestAnswer)throws  -
 })
 }
     
-open func dismissRecovery(recoveryId: String)throws   {try rustCallWithError(FfiConverterTypeMobileError_lift) {
-        uniffiCallStatus in
-    uniffi_akort_mobile_ffi_fn_method_mobilesession_dismiss_recovery(
-            self.uniffiCloneHandle(),
-        FfiConverterString.lower(recoveryId),uniffiCallStatus
-    )
-}
-}
-    
 open func flushOutbox()throws  -> [MobileReceipt]  {
     return try  FfiConverterSequenceTypeMobileReceipt.lift(try rustCallWithError(FfiConverterTypeMobileError_lift) {
         uniffiCallStatus in
@@ -1448,18 +1398,6 @@ open func listMissionsPage(projectId: String?, pageSize: UInt32, pageToken: Stri
     uniffi_akort_mobile_ffi_fn_method_mobilesession_list_missions_page(
             self.uniffiCloneHandle(),
         FfiConverterOptionString.lower(projectId),
-        FfiConverterUInt32.lower(pageSize),
-        FfiConverterString.lower(pageToken),uniffiCallStatus
-    )
-})
-}
-    
-open func listRecoveryLeads(recoveryId: String, pageSize: UInt32, pageToken: String)throws  -> [MobileRecoveryLeadEntry]  {
-    return try  FfiConverterSequenceTypeMobileRecoveryLeadEntry.lift(try rustCallWithError(FfiConverterTypeMobileError_lift) {
-        uniffiCallStatus in
-    uniffi_akort_mobile_ffi_fn_method_mobilesession_list_recovery_leads(
-            self.uniffiCloneHandle(),
-        FfiConverterString.lower(recoveryId),
         FfiConverterUInt32.lower(pageSize),
         FfiConverterString.lower(pageToken),uniffiCallStatus
     )
@@ -1522,15 +1460,6 @@ open func listTranscriptPage(threadId: String, pageSize: UInt32, pageToken: Stri
 })
 }
     
-open func outboxPendingCount() -> UInt64  {
-    return try!  FfiConverterUInt64.lift(try! rustCall() {
-        uniffiCallStatus in
-    uniffi_akort_mobile_ffi_fn_method_mobilesession_outbox_pending_count(
-            self.uniffiCloneHandle(),uniffiCallStatus
-    )
-})
-}
-    
 open func pauseTree(missionId: String)throws  -> MobileReceipt  {
     return try  FfiConverterTypeMobileReceipt_lift(try rustCallWithError(FfiConverterTypeMobileError_lift) {
         uniffiCallStatus in
@@ -1580,17 +1509,6 @@ open func registerPushToken(platform: MobilePushPlatform, token: String, privacy
 })
 }
     
-open func resumeAll(recoveryId: String, leadIds: [String])throws  -> MobileResumeAllResult  {
-    return try  FfiConverterTypeMobileResumeAllResult_lift(try rustCallWithError(FfiConverterTypeMobileError_lift) {
-        uniffiCallStatus in
-    uniffi_akort_mobile_ffi_fn_method_mobilesession_resume_all(
-            self.uniffiCloneHandle(),
-        FfiConverterString.lower(recoveryId),
-        FfiConverterSequenceString.lower(leadIds),uniffiCallStatus
-    )
-})
-}
-    
     /**
      * Resumes with a caller-held UUIDv7 idempotency key, so a retry after a lost reply is deduplicated.
      */
@@ -1616,34 +1534,12 @@ open func resumeTree(missionId: String)throws  -> MobileReceipt  {
 })
 }
     
-open func retryUnresolved(recoveryId: String)throws  -> [MobileResumeAllResult]  {
-    return try  FfiConverterSequenceTypeMobileResumeAllResult.lift(try rustCallWithError(FfiConverterTypeMobileError_lift) {
-        uniffiCallStatus in
-    uniffi_akort_mobile_ffi_fn_method_mobilesession_retry_unresolved(
-            self.uniffiCloneHandle(),
-        FfiConverterString.lower(recoveryId),uniffiCallStatus
-    )
-})
-}
-    
 open func revokeDevice(deviceId: String)throws  -> MobileReceipt  {
     return try  FfiConverterTypeMobileReceipt_lift(try rustCallWithError(FfiConverterTypeMobileError_lift) {
         uniffiCallStatus in
     uniffi_akort_mobile_ffi_fn_method_mobilesession_revoke_device(
             self.uniffiCloneHandle(),
         FfiConverterString.lower(deviceId),uniffiCallStatus
-    )
-})
-}
-    
-open func search(query: String, pageSize: UInt32, pageToken: String)throws  -> MobileSearchResult  {
-    return try  FfiConverterTypeMobileSearchResult_lift(try rustCallWithError(FfiConverterTypeMobileError_lift) {
-        uniffiCallStatus in
-    uniffi_akort_mobile_ffi_fn_method_mobilesession_search(
-            self.uniffiCloneHandle(),
-        FfiConverterString.lower(query),
-        FfiConverterUInt32.lower(pageSize),
-        FfiConverterString.lower(pageToken),uniffiCallStatus
     )
 })
 }
@@ -1889,38 +1785,6 @@ open func resume()throws   {try rustCallWithError(FfiConverterTypeMobileError_li
 }
 }
     
-open func setDraft(threadId: String, text: String)  {try! rustCall() {
-        uniffiCallStatus in
-    uniffi_akort_mobile_ffi_fn_method_mobilesession_set_draft(
-            self.uniffiCloneHandle(),
-        FfiConverterString.lower(threadId),
-        FfiConverterString.lower(text),uniffiCallStatus
-    )
-}
-}
-    
-open func setOffline(offline: Bool)  {try! rustCall() {
-        uniffiCallStatus in
-    uniffi_akort_mobile_ffi_fn_method_mobilesession_set_offline(
-            self.uniffiCloneHandle(),
-        FfiConverterBool.lower(offline),uniffiCallStatus
-    )
-}
-}
-    
-    /**
-     * Hands the connected client the operator's route order for a host (see `MobileHosts` modes).
-     */
-open func setRemoteRoute(envId: String, hops: [MobileRouteHop])throws   {try rustCallWithError(FfiConverterTypeMobileError_lift) {
-        uniffiCallStatus in
-    uniffi_akort_mobile_ffi_fn_method_mobilesession_set_remote_route(
-            self.uniffiCloneHandle(),
-        FfiConverterString.lower(envId),
-        FfiConverterSequenceTypeMobileRouteHop.lower(hops),uniffiCallStatus
-    )
-}
-}
-    
 open func snapshot() -> MobileSnapshot  {
     return try!  FfiConverterTypeMobileSnapshot_lift(try! rustCall() {
         uniffiCallStatus in
@@ -2029,30 +1893,6 @@ open func approveModel(requestId: String, binding: MobileModelApprovalBinding)th
 })
 }
     
-open func attachDesignExternal(nodeId: String, externalRef: String, contentDigest: String)throws  -> MobileReceipt  {
-    return try  FfiConverterTypeMobileReceipt_lift(try rustCallWithError(FfiConverterTypeMobileError_lift) {
-        uniffiCallStatus in
-    uniffi_akort_mobile_ffi_fn_method_mobilesession_attach_design_external(
-            self.uniffiCloneHandle(),
-        FfiConverterString.lower(nodeId),
-        FfiConverterString.lower(externalRef),
-        FfiConverterString.lower(contentDigest),uniffiCallStatus
-    )
-})
-}
-    
-open func attachDesignPath(nodeId: String, path: String, contentDigest: String)throws  -> MobileReceipt  {
-    return try  FfiConverterTypeMobileReceipt_lift(try rustCallWithError(FfiConverterTypeMobileError_lift) {
-        uniffiCallStatus in
-    uniffi_akort_mobile_ffi_fn_method_mobilesession_attach_design_path(
-            self.uniffiCloneHandle(),
-        FfiConverterString.lower(nodeId),
-        FfiConverterString.lower(path),
-        FfiConverterString.lower(contentDigest),uniffiCallStatus
-    )
-})
-}
-    
     /**
      * Drops a queued offline message before it is sent; works offline.
      */
@@ -2103,19 +1943,6 @@ open func createThreadReadGrant(threadId: String, granteeId: String, granteeKind
         FfiConverterString.lower(threadId),
         FfiConverterString.lower(granteeId),
         FfiConverterTypeMobileThreadReadGranteeKind_lower(granteeKind),uniffiCallStatus
-    )
-})
-}
-    
-open func delegationEfficiency(missionId: String?, agentId: String?, accountKey: String?, harnessKey: String?) -> MobileDelegationEfficiency  {
-    return try!  FfiConverterTypeMobileDelegationEfficiency_lift(try! rustCall() {
-        uniffiCallStatus in
-    uniffi_akort_mobile_ffi_fn_method_mobilesession_delegation_efficiency(
-            self.uniffiCloneHandle(),
-        FfiConverterOptionString.lower(missionId),
-        FfiConverterOptionString.lower(agentId),
-        FfiConverterOptionString.lower(accountKey),
-        FfiConverterOptionString.lower(harnessKey),uniffiCallStatus
     )
 })
 }
@@ -2213,20 +2040,6 @@ open func latestHandoff(threadId: String) -> MobileHandoffNotice?  {
     uniffi_akort_mobile_ffi_fn_method_mobilesession_latest_handoff(
             self.uniffiCloneHandle(),
         FfiConverterString.lower(threadId),uniffiCallStatus
-    )
-})
-}
-    
-open func listTranscriptBounded(threadId: String, afterOrdinal: UInt64?, tail: UInt32?, maxTokens: UInt32?, maxItems: UInt32?)throws  -> MobileTranscriptPage  {
-    return try  FfiConverterTypeMobileTranscriptPage_lift(try rustCallWithError(FfiConverterTypeMobileError_lift) {
-        uniffiCallStatus in
-    uniffi_akort_mobile_ffi_fn_method_mobilesession_list_transcript_bounded(
-            self.uniffiCloneHandle(),
-        FfiConverterString.lower(threadId),
-        FfiConverterOptionUInt64.lower(afterOrdinal),
-        FfiConverterOptionUInt32.lower(tail),
-        FfiConverterOptionUInt32.lower(maxTokens),
-        FfiConverterOptionUInt32.lower(maxItems),uniffiCallStatus
     )
 })
 }
@@ -4684,9 +4497,10 @@ public struct MobileHost: Equatable, Hashable {
     public var modes: MobileHostModes
     /**
      * Actions queued under an enrollment that re-confirmation replaced. They are never sent: review them
-     * with `retired_intents` and cancel them with `discard_retired_intents`.
+     * with `retired_intents` and cancel them with `discard_retired_intents`. `None` when they cannot be
+     * read, so unsent messages may exist; `retired_intents` then returns the storage error.
      */
-    public var retiredIntentCount: UInt64
+    public var retiredIntentCount: UInt64?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
@@ -4699,8 +4513,9 @@ public struct MobileHost: Equatable, Hashable {
          */deviceFingerprint: String, originFingerprint: String, spkiFingerprint: String?, scopes: [String], pairedAtMs: Int64, status: MobileHostStatus, modes: MobileHostModes, 
         /**
          * Actions queued under an enrollment that re-confirmation replaced. They are never sent: review them
-         * with `retired_intents` and cancel them with `discard_retired_intents`.
-         */retiredIntentCount: UInt64) {
+         * with `retired_intents` and cancel them with `discard_retired_intents`. `None` when they cannot be
+         * read, so unsent messages may exist; `retired_intents` then returns the storage error.
+         */retiredIntentCount: UInt64?) {
         self.envId = envId
         self.address = address
         self.deviceId = deviceId
@@ -4740,7 +4555,7 @@ public struct FfiConverterTypeMobileHost: FfiConverterRustBuffer {
                 pairedAtMs: FfiConverterInt64.read(from: &buf), 
                 status: FfiConverterTypeMobileHostStatus.read(from: &buf), 
                 modes: FfiConverterTypeMobileHostModes.read(from: &buf), 
-                retiredIntentCount: FfiConverterUInt64.read(from: &buf)
+                retiredIntentCount: FfiConverterOptionUInt64.read(from: &buf)
         )
     }
 
@@ -4755,7 +4570,7 @@ public struct FfiConverterTypeMobileHost: FfiConverterRustBuffer {
         FfiConverterInt64.write(value.pairedAtMs, into: &buf)
         FfiConverterTypeMobileHostStatus.write(value.status, into: &buf)
         FfiConverterTypeMobileHostModes.write(value.modes, into: &buf)
-        FfiConverterUInt64.write(value.retiredIntentCount, into: &buf)
+        FfiConverterOptionUInt64.write(value.retiredIntentCount, into: &buf)
     }
 }
 
@@ -4792,7 +4607,7 @@ public struct MobileHostModes: Equatable, Hashable {
      */
     public var order: [MobileRouteMode]
     /**
-     * `order` as hops, for `MobileSession::set_remote_route`.
+     * `order` as hops, the route a connected session dials.
      */
     public var hops: [MobileRouteHop]
 
@@ -4809,7 +4624,7 @@ public struct MobileHostModes: Equatable, Hashable {
          * The operator's route order over the enabled modes.
          */order: [MobileRouteMode], 
         /**
-         * `order` as hops, for `MobileSession::set_remote_route`.
+         * `order` as hops, the route a connected session dials.
          */hops: [MobileRouteHop]) {
         self.directEndpoint = directEndpoint
         self.coordinationUrl = coordinationUrl
@@ -6773,142 +6588,6 @@ public func FfiConverterTypeMobileRouteTarget_lift(_ buf: RustBuffer) throws -> 
 #endif
 @Sendable public func FfiConverterTypeMobileRouteTarget_lower(_ value: MobileRouteTarget) -> RustBuffer {
     return FfiConverterTypeMobileRouteTarget.lower(value)
-}
-
-
-public struct MobileSearchHit: Equatable, Hashable {
-    public var id: String
-    public var kind: String
-    public var label: String
-    public var breadcrumb: String
-    public var hostId: String
-    public var roleKey: String?
-    public var state: MobileAgentState?
-
-    // Default memberwise initializers are never public by default, so we
-    // declare one manually.
-    public init(id: String, kind: String, label: String, breadcrumb: String, hostId: String, roleKey: String?, state: MobileAgentState?) {
-        self.id = id
-        self.kind = kind
-        self.label = label
-        self.breadcrumb = breadcrumb
-        self.hostId = hostId
-        self.roleKey = roleKey
-        self.state = state
-    }
-
-    
-
-    
-}
-
-#if compiler(>=6)
-extension MobileSearchHit: Sendable {}
-#endif
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public struct FfiConverterTypeMobileSearchHit: FfiConverterRustBuffer {
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MobileSearchHit {
-        return
-            try MobileSearchHit(
-                id: FfiConverterString.read(from: &buf), 
-                kind: FfiConverterString.read(from: &buf), 
-                label: FfiConverterString.read(from: &buf), 
-                breadcrumb: FfiConverterString.read(from: &buf), 
-                hostId: FfiConverterString.read(from: &buf), 
-                roleKey: FfiConverterOptionString.read(from: &buf), 
-                state: FfiConverterOptionTypeMobileAgentState.read(from: &buf)
-        )
-    }
-
-    public static func write(_ value: MobileSearchHit, into buf: inout [UInt8]) {
-        FfiConverterString.write(value.id, into: &buf)
-        FfiConverterString.write(value.kind, into: &buf)
-        FfiConverterString.write(value.label, into: &buf)
-        FfiConverterString.write(value.breadcrumb, into: &buf)
-        FfiConverterString.write(value.hostId, into: &buf)
-        FfiConverterOptionString.write(value.roleKey, into: &buf)
-        FfiConverterOptionTypeMobileAgentState.write(value.state, into: &buf)
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeMobileSearchHit_lift(_ buf: RustBuffer) throws -> MobileSearchHit {
-    return try FfiConverterTypeMobileSearchHit.lift(buf)
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-@Sendable public func FfiConverterTypeMobileSearchHit_lower(_ value: MobileSearchHit) -> RustBuffer {
-    return FfiConverterTypeMobileSearchHit.lower(value)
-}
-
-
-public struct MobileSearchResult: Equatable, Hashable {
-    public var hits: [MobileSearchHit]
-    public var nextPageToken: String
-    public var hasMore: Bool
-    public var totalCountHint: UInt64?
-
-    // Default memberwise initializers are never public by default, so we
-    // declare one manually.
-    public init(hits: [MobileSearchHit], nextPageToken: String, hasMore: Bool, totalCountHint: UInt64?) {
-        self.hits = hits
-        self.nextPageToken = nextPageToken
-        self.hasMore = hasMore
-        self.totalCountHint = totalCountHint
-    }
-
-    
-
-    
-}
-
-#if compiler(>=6)
-extension MobileSearchResult: Sendable {}
-#endif
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public struct FfiConverterTypeMobileSearchResult: FfiConverterRustBuffer {
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MobileSearchResult {
-        return
-            try MobileSearchResult(
-                hits: FfiConverterSequenceTypeMobileSearchHit.read(from: &buf), 
-                nextPageToken: FfiConverterString.read(from: &buf), 
-                hasMore: FfiConverterBool.read(from: &buf), 
-                totalCountHint: FfiConverterOptionUInt64.read(from: &buf)
-        )
-    }
-
-    public static func write(_ value: MobileSearchResult, into buf: inout [UInt8]) {
-        FfiConverterSequenceTypeMobileSearchHit.write(value.hits, into: &buf)
-        FfiConverterString.write(value.nextPageToken, into: &buf)
-        FfiConverterBool.write(value.hasMore, into: &buf)
-        FfiConverterOptionUInt64.write(value.totalCountHint, into: &buf)
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeMobileSearchResult_lift(_ buf: RustBuffer) throws -> MobileSearchResult {
-    return try FfiConverterTypeMobileSearchResult.lift(buf)
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-@Sendable public func FfiConverterTypeMobileSearchResult_lower(_ value: MobileSearchResult) -> RustBuffer {
-    return FfiConverterTypeMobileSearchResult.lower(value)
 }
 
 
@@ -9657,7 +9336,8 @@ public enum MobileHostStatus: Equatable, Hashable {
     
     case ready
     /**
-     * The host's TLS key changed without a signed rotation; pair again to re-confirm it.
+     * The host's TLS key changed without a signed rotation, or this device lost its enrollment keys; pair
+     * again to re-confirm it.
      */
     case reconfirmRequired
 
@@ -9771,7 +9451,7 @@ public struct FfiConverterTypeMobileNeedsYouKind: FfiConverterRustBuffer {
         case 8: return .other
         
         case 9: return .actionPrompt
-
+        
         default: throw UniffiInternalError.unexpectedEnumCase
         }
     }
@@ -9811,10 +9491,10 @@ public struct FfiConverterTypeMobileNeedsYouKind: FfiConverterRustBuffer {
         case .other:
             writeInt(&buf, Int32(8))
         
-
+        
         case .actionPrompt:
             writeInt(&buf, Int32(9))
-
+        
         }
     }
 }
@@ -12037,30 +11717,6 @@ fileprivate struct FfiConverterOptionTypeMobileAccountLifecycleStatus: FfiConver
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-fileprivate struct FfiConverterOptionTypeMobileAgentState: FfiConverterRustBuffer {
-    typealias SwiftType = MobileAgentState?
-
-    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
-        guard let value = value else {
-            writeInt(&buf, Int8(0))
-            return
-        }
-        writeInt(&buf, Int8(1))
-        FfiConverterTypeMobileAgentState.write(value, into: &buf)
-    }
-
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
-        switch try readInt(&buf) as Int8 {
-        case 0: return nil
-        case 1: return try FfiConverterTypeMobileAgentState.read(from: &buf)
-        default: throw UniffiInternalError.unexpectedOptionalTag
-        }
-    }
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
 fileprivate struct FfiConverterOptionTypeMobileCacheImpact: FfiConverterRustBuffer {
     typealias SwiftType = MobileCacheImpact?
 
@@ -12930,31 +12586,6 @@ fileprivate struct FfiConverterSequenceTypeMobileRecoveryLeadOutcome: FfiConvert
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-fileprivate struct FfiConverterSequenceTypeMobileResumeAllResult: FfiConverterRustBuffer {
-    typealias SwiftType = [MobileResumeAllResult]
-
-    public static func write(_ value: [MobileResumeAllResult], into buf: inout [UInt8]) {
-        let len = Int32(value.count)
-        writeInt(&buf, len)
-        for item in value {
-            FfiConverterTypeMobileResumeAllResult.write(item, into: &buf)
-        }
-    }
-
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [MobileResumeAllResult] {
-        let len: Int32 = try readInt(&buf)
-        var seq = [MobileResumeAllResult]()
-        seq.reserveCapacity(Int(len))
-        for _ in 0 ..< len {
-            seq.append(try FfiConverterTypeMobileResumeAllResult.read(from: &buf))
-        }
-        return seq
-    }
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
 fileprivate struct FfiConverterSequenceTypeMobileRouteHop: FfiConverterRustBuffer {
     typealias SwiftType = [MobileRouteHop]
 
@@ -12972,31 +12603,6 @@ fileprivate struct FfiConverterSequenceTypeMobileRouteHop: FfiConverterRustBuffe
         seq.reserveCapacity(Int(len))
         for _ in 0 ..< len {
             seq.append(try FfiConverterTypeMobileRouteHop.read(from: &buf))
-        }
-        return seq
-    }
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-fileprivate struct FfiConverterSequenceTypeMobileSearchHit: FfiConverterRustBuffer {
-    typealias SwiftType = [MobileSearchHit]
-
-    public static func write(_ value: [MobileSearchHit], into buf: inout [UInt8]) {
-        let len = Int32(value.count)
-        writeInt(&buf, len)
-        for item in value {
-            FfiConverterTypeMobileSearchHit.write(item, into: &buf)
-        }
-    }
-
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [MobileSearchHit] {
-        let len: Int32 = try readInt(&buf)
-        var seq = [MobileSearchHit]()
-        seq.reserveCapacity(Int(len))
-        for _ in 0 ..< len {
-            seq.append(try FfiConverterTypeMobileSearchHit.read(from: &buf))
         }
         return seq
     }
@@ -13112,16 +12718,6 @@ public func parseDeepLink(url: String)throws  -> MobileDeepLinkTarget  {
     )
 })
 }
-/**
- * The capability column keys, in the order of every `MobileHarnessRow.capabilities`.
- */
-public func mobileCapabilityKeys() -> [String]  {
-    return try!  FfiConverterSequenceString.lift(try! rustCall() {
-        uniffiCallStatus in
-    uniffi_akort_mobile_ffi_fn_func_mobile_capability_keys(uniffiCallStatus
-    )
-})
-}
 
 private enum InitializationResult {
     case ok
@@ -13139,9 +12735,6 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.contractVersionMismatch
     }
     if (uniffi_akort_mobile_ffi_checksum_func_parse_deep_link() != 64835) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_akort_mobile_ffi_checksum_func_mobile_capability_keys() != 20805) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_akort_mobile_ffi_checksum_method_mobilehosts_begin_pairing_qr() != 31734) {
@@ -13174,13 +12767,10 @@ private let initializationResult: InitializationResult = {
     if (uniffi_akort_mobile_ffi_checksum_method_mobilehosts_forget_host() != 4664) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_akort_mobile_ffi_checksum_method_mobilehosts_host() != 52461) {
+    if (uniffi_akort_mobile_ffi_checksum_method_mobilehosts_host() != 60197) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_akort_mobile_ffi_checksum_method_mobilehosts_hosts() != 56109) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_akort_mobile_ffi_checksum_method_mobilehosts_modes() != 28486) {
+    if (uniffi_akort_mobile_ffi_checksum_method_mobilehosts_hosts() != 11689) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_akort_mobile_ffi_checksum_method_mobilehosts_reject_pairing() != 54126) {
@@ -13195,9 +12785,6 @@ private let initializationResult: InitializationResult = {
     if (uniffi_akort_mobile_ffi_checksum_method_mobilesession_answer_request() != 19656) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_akort_mobile_ffi_checksum_method_mobilesession_dismiss_recovery() != 11946) {
-        return InitializationResult.apiChecksumMismatch
-    }
     if (uniffi_akort_mobile_ffi_checksum_method_mobilesession_flush_outbox() != 32612) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -13208,9 +12795,6 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_akort_mobile_ffi_checksum_method_mobilesession_list_missions_page() != 15049) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_akort_mobile_ffi_checksum_method_mobilesession_list_recovery_leads() != 37905) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_akort_mobile_ffi_checksum_method_mobilesession_list_recovery_leads_page() != 46253) {
@@ -13225,9 +12809,6 @@ private let initializationResult: InitializationResult = {
     if (uniffi_akort_mobile_ffi_checksum_method_mobilesession_list_transcript_page() != 50543) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_akort_mobile_ffi_checksum_method_mobilesession_outbox_pending_count() != 22674) {
-        return InitializationResult.apiChecksumMismatch
-    }
     if (uniffi_akort_mobile_ffi_checksum_method_mobilesession_pause_tree() != 38012) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -13240,22 +12821,13 @@ private let initializationResult: InitializationResult = {
     if (uniffi_akort_mobile_ffi_checksum_method_mobilesession_register_push_token() != 63044) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_akort_mobile_ffi_checksum_method_mobilesession_resume_all() != 56674) {
-        return InitializationResult.apiChecksumMismatch
-    }
     if (uniffi_akort_mobile_ffi_checksum_method_mobilesession_resume_all_with_key() != 50350) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_akort_mobile_ffi_checksum_method_mobilesession_resume_tree() != 7870) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_akort_mobile_ffi_checksum_method_mobilesession_retry_unresolved() != 44998) {
-        return InitializationResult.apiChecksumMismatch
-    }
     if (uniffi_akort_mobile_ffi_checksum_method_mobilesession_revoke_device() != 34843) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_akort_mobile_ffi_checksum_method_mobilesession_search() != 19412) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_akort_mobile_ffi_checksum_method_mobilesession_send_message() != 18118) {
@@ -13324,15 +12896,6 @@ private let initializationResult: InitializationResult = {
     if (uniffi_akort_mobile_ffi_checksum_method_mobilesession_resume() != 42521) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_akort_mobile_ffi_checksum_method_mobilesession_set_draft() != 41798) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_akort_mobile_ffi_checksum_method_mobilesession_set_offline() != 59798) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_akort_mobile_ffi_checksum_method_mobilesession_set_remote_route() != 14642) {
-        return InitializationResult.apiChecksumMismatch
-    }
     if (uniffi_akort_mobile_ffi_checksum_method_mobilesession_snapshot() != 21720) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -13363,12 +12926,6 @@ private let initializationResult: InitializationResult = {
     if (uniffi_akort_mobile_ffi_checksum_method_mobilesession_approve_model() != 35556) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_akort_mobile_ffi_checksum_method_mobilesession_attach_design_external() != 32267) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_akort_mobile_ffi_checksum_method_mobilesession_attach_design_path() != 40441) {
-        return InitializationResult.apiChecksumMismatch
-    }
     if (uniffi_akort_mobile_ffi_checksum_method_mobilesession_cancel_outbox_entry() != 41443) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -13382,9 +12939,6 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_akort_mobile_ffi_checksum_method_mobilesession_create_thread_read_grant() != 50453) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_akort_mobile_ffi_checksum_method_mobilesession_delegation_efficiency() != 49637) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_akort_mobile_ffi_checksum_method_mobilesession_deny_model() != 52514) {
@@ -13409,9 +12963,6 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_akort_mobile_ffi_checksum_method_mobilesession_latest_handoff() != 26252) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_akort_mobile_ffi_checksum_method_mobilesession_list_transcript_bounded() != 8182) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_akort_mobile_ffi_checksum_method_mobilesession_open_thread_transcript() != 15283) {

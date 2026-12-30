@@ -38,6 +38,13 @@ pub(super) fn pstr(p: &Path) -> String {
     native.to_str().unwrap().to_owned()
 }
 
+pub(super) fn resolve_live_linked_worktree(path: &Path) -> Option<String> {
+    match inspect_git_checkout(path) {
+        Ok(GitCheckoutKind::LinkedWorktree { main_repo_root }) => main_repo_root,
+        _ => None,
+    }
+}
+
 pub(super) fn git(cwd: &Path, args: &[&str]) {
     let out = Command::new("git")
         .current_dir(cwd)

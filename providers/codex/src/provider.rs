@@ -3,8 +3,6 @@
 use std::sync::Arc;
 
 use akort_accounts::upstream_identity::{LoginKeys, UpstreamIdentity};
-use akort_daemon_containment::process::ProcessHost;
-use akort_daemon_kernel::Io;
 use akort_daemon_kernel::login_files::{
     CandidateFolder, LoginConflict, LoginFile, LoginFiles, LoginLayout, SideFile,
 };
@@ -12,18 +10,17 @@ use akort_daemon_kernel::login_shape::{LoginShape, NestedShape};
 use akort_daemon_kernel::provider_catalog::{
     AdapterFamily, HomeContract, ProviderBadge, ProviderMeta,
 };
-use akort_daemon_kernel::session::{PoolError, SessionBinding, SessionKey};
 use akort_proto::v1::CapabilitySupport::Supported as S;
 use akort_providers::Observed;
 use akort_providers::cli_login::CliLogin;
-use akort_providers::pool::{RuntimeAdapter, TerminateOutcome};
+use akort_providers::pool::RuntimeAdapter;
 use akort_providers::provider::{
     AuthImport, BrowserLogin, EndpointProvider, IdentityExtractor, Lifecycle, ModelCatalog,
     Provider, ProviderSettings, RuntimeWiring,
 };
 
 use crate::models::CodexModels;
-use crate::{CodexAppServer, CodexConfig, ENV_CODEX_HOME, retire_unverified_binding_for_owner};
+use crate::{CodexAppServer, CodexConfig, ENV_CODEX_HOME};
 
 #[path = "identity.rs"]
 mod identity;
@@ -105,25 +102,6 @@ impl IdentityExtractor for LoginAccount {
     }
 }
 
-struct UnverifiedHosts;
-
-impl Lifecycle for UnverifiedHosts {
-    fn retire_for_owner<'a>(
-        &'a self,
-        host: &'a dyn ProcessHost,
-        key: &'a SessionKey,
-        binding: &'a SessionBinding,
-        external_session_id: &'a str,
-    ) -> Io<'a, Result<TerminateOutcome, PoolError>> {
-        Box::pin(retire_unverified_binding_for_owner(
-            host,
-            key,
-            binding,
-            external_session_id,
-        ))
-    }
-}
-
 pub struct CodexProvider {
     config: CodexConfig,
     login: CliLogin,
@@ -202,7 +180,7 @@ impl Provider for CodexProvider {
     }
 
     fn lifecycle(&self) -> Option<&dyn Lifecycle> {
-        Some(&UnverifiedHosts)
+        None
     }
 
     fn held(&self) -> Option<&str> {

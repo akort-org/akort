@@ -2,12 +2,12 @@
 
 use akort_proto::v1;
 use prost::Message;
-use serde_json::json;
 
 use super::live_target;
 use crate::daemon::{Actor, AkortDaemon};
 use crate::fixture::ids;
-use crate::storage::{self, Tx};
+use crate::storage::Tx;
+use crate::updater::control::{PersistedPolicy, PersistedUpdateState, write_persisted_state};
 
 #[doc(hidden)]
 pub const LANE: &str = ids::NODE_MAP_VIEW;
@@ -163,14 +163,19 @@ pub async fn revoke_and_change(daemon: &AkortDaemon, round: u64) {
                 .execute("UPDATE recovery_attempts SET remaining_unresolved = remaining_unresolved + 1", [])
                 .map_err(unsupported)?;
             rename_receipt(tx, PARKED, QUERIED)?;
-            let update = json!({
-                "revision": round + 1,
-                "policy": { "auto_check": false, "auto_stage": false, "channel": 1, "drain_grace_secs": 60 },
-                "phase": 1,
-                "last_error": format!("raced-{round}"),
-            });
-            storage::set_meta(tx.sql, "updater.state.v1", &update.to_string()).map_err(unsupported)?;
-            Ok(())
+            let update = PersistedUpdateState {
+                revision: round + 1,
+                policy: PersistedPolicy {
+                    auto_check: false,
+                    auto_stage: false,
+                    channel: 1,
+                    ..Default::default()
+                },
+                phase: 1,
+                last_error: Some(format!("raced-{round}")),
+                ..Default::default()
+            };
+            write_persisted_state(tx.sql, &update)
         })
         .await
         .expect("host")

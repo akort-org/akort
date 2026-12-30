@@ -165,23 +165,13 @@ pub(super) fn project_lookup_workspace_id<'a>(
     }
 }
 
-pub(super) fn resolve_aliased_source_path<'a>(
-    plan: &'a MigrationPlan,
-    source_path: &'a str,
-) -> &'a str {
-    plan.project_source_aliases
-        .get(source_path)
-        .map(String::as_str)
-        .unwrap_or(source_path)
-}
-
 pub(super) fn rooted_plan_project_root<'a>(
     plan: &'a MigrationPlan,
-    canonical_path: &str,
+    source_path: &str,
 ) -> Option<&'a str> {
     plan.projects
         .iter()
-        .find(|p| p.source_path == canonical_path)
+        .find(|p| p.source_path == source_path)
         .and_then(|p| p.workspace_root.as_deref())
 }
 
@@ -243,35 +233,16 @@ pub(super) fn committed_thread_identities(
     Ok((thread_ids, native_ids))
 }
 
-pub(super) fn find_prior_committed_project_id(
-    tx: &Tx,
-    kind: SourceKind,
-    source_root: &str,
-    item_source_path: &str,
-) -> Result<Option<String>, Rejection> {
-    let Some(copy_ref) =
-        store::copied_item_copy_ref_for_source(tx.sql(), kind, source_root, item_source_path)?
-    else {
-        return Ok(None);
-    };
-    if copy_ref.kind == PROJECTS && tx.get::<v1::Project>(&copy_ref.id).is_some() {
-        return Ok(Some(copy_ref.id));
-    }
-    Ok(None)
-}
-
 pub(super) fn verify_snapshot_existing_copy(
     tx: &Tx,
-    source_root: &str,
     item: &v1::ImportItem,
     plan: &MigrationPlan,
     same_source_copied: &HashSet<String>,
     committed_threads: &(HashSet<String>, HashSet<String>),
 ) -> Result<bool, Rejection> {
-    let canonical_path = resolve_aliased_source_path(plan, &item.source_path);
     let kind = plan
         .item_meta
-        .get(canonical_path)
+        .get(&item.source_path)
         .map(|m| m.item_kind.as_str())
         .or(item.item_kind.as_deref());
     match kind {
@@ -301,26 +272,17 @@ pub(super) fn verify_snapshot_existing_copy(
             if let Some(project) = plan
                 .projects
                 .iter()
-                .find(|p| p.source_path == canonical_path)
+                .find(|p| p.source_path == item.source_path)
             {
                 if let Some(root) = project.workspace_root.as_deref() {
                     return Ok(find_existing_project_for_root(tx, root)?.is_some());
                 }
                 let lookup_id = project_lookup_workspace_id(plan.flavor, project);
-                if find_existing_project_for_root(tx, &lookup_id)?.is_some()
-                    || find_prior_committed_project_id(
-                        tx,
-                        plan.flavor,
-                        source_root,
-                        canonical_path,
-                    )?
-                    .is_some()
-                {
+                if find_existing_project_for_root(tx, &lookup_id)?.is_some() {
                     return Ok(true);
                 }
             }
-            Ok(same_source_copied.contains(&item.source_path)
-                || same_source_copied.contains(canonical_path))
+            Ok(same_source_copied.contains(&item.source_path))
         }
         Some("mcp_server") => {
             let exists = plan

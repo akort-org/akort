@@ -318,8 +318,8 @@ fn only_stored_rules_bring_up_a_role_the_host_does_not_have(cx: &mut TestAppCont
         .collect();
     assert_eq!(
         extra,
-        ["auditor", "root"],
-        "a custom role in use and an old key, without the ones that only have defaults"
+        ["auditor"],
+        "a custom role in use, without a role nothing uses and the ones that only have defaults"
     );
 }
 

@@ -8,12 +8,14 @@ use akort_gpui::RootView;
 use akort_gpui::session::{DesktopSession, ManagementView, SCHEDULE_CREATE_BUSY_KEY};
 use akort_gpui::text_input::{TextInputConfig, input_for};
 use akort_gpui::views::schedules::{
-    ScheduleField, ScheduleFormDraft, ScheduleStatus, TriggerKindChoice, build_upsert_request,
-    count_active_schedules, form_errors, format_run_count, format_timestamp_ms,
-    format_trigger_summary, project_catalog, schedule_field_input, schedule_status,
-    submit_schedule_form,
+    build_upsert_request, form_errors, schedule_field_input, submit_schedule_form,
 };
 use akort_gpui::views::shortcuts::register_keybindings;
+use akort_ui_session::schedule_form::{
+    ScheduleField, ScheduleFormDraft, ScheduleStatus, TriggerKindChoice, count_active_schedules,
+    format_run_count, format_timestamp_ms, format_trigger_summary, project_catalog,
+    schedule_status,
+};
 use chrono::NaiveDateTime;
 use gpui::{AppContext as _, Entity, TestAppContext, VisualTestContext, px, size};
 use tokio::sync::Notify;

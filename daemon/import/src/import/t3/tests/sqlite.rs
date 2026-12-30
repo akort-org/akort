@@ -12,7 +12,7 @@ use super::logs::logged;
 use super::{T3_BASE, t3_db};
 use crate::harness::session_store::test_support::TempDir;
 use crate::import::snapshots::{
-    MAX_SNAPSHOT_DB_BYTES, T3_DB, load_snapshot_threads_turns, scan, unchanged,
+    MAX_SNAPSHOT_DB_BYTES, T3_DB, scan, scan_and_load_snapshot, unchanged,
 };
 use crate::import::source::SourceKind;
 
@@ -80,9 +80,9 @@ fn t3_live_wal_cold_wal_and_crashed_wal_open_strictly_readonly() {
         &live_root,
         &scanned.fingerprint
     ));
-    let turns = load_snapshot_threads_turns(
+    let (_, turns) = scan_and_load_snapshot(
         SourceKind::T3Code,
-        &live_root,
+        live_root.to_str().unwrap(),
         &state.0,
         &["thread:t-live".into()],
         10,
@@ -159,9 +159,9 @@ fn t3_live_wal_cold_wal_and_crashed_wal_open_strictly_readonly() {
         !crash_root.join("statev2.sqlite-shm").exists(),
         "crashed WAL recovery must never create -shm in source dir"
     );
-    let turns = load_snapshot_threads_turns(
+    let (_, turns) = scan_and_load_snapshot(
         SourceKind::T3Code,
-        &crash_root,
+        crash_root.to_str().unwrap(),
         &state.0,
         &["thread:t-crash".into()],
         10,

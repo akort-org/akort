@@ -29,12 +29,14 @@
       ]
     ]
   },
+  "assistant_texts": [],
+  "plan_validation": null,
   "evidence": {
     "executed_model": "claude-haiku-5-5",
     "provider_model_id": "claude-haiku-5-5",
     "latency_ms": 1,
     "input_tokens": 144,
     "output_tokens": 139,
-    "transcript_digest": "d4b6b3906ce578de2bcb18d4050b9a0762d2b65563bc95f9e692a5934834632a"
+    "transcript_digest": "1fa5213f8a9b7126dfeb9666961d8d96902cd12bdd2fcd3415ca3ff14a8518b8"
   }
 }

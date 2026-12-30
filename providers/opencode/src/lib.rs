@@ -6,7 +6,6 @@ mod auth_tests;
 mod home;
 #[cfg(test)]
 mod home_tests;
-mod lifecycle;
 mod models;
 #[cfg(all(test, unix))]
 mod models_tests;
@@ -746,9 +745,9 @@ struct StoredBinding {
     resume_attempt_id: String,
     session_gen: i64,
     session_bind_token: String,
+    #[serde(deserialize_with = "Option::deserialize")]
     control_channel_uri: Option<String>,
     /// Kept after an exact unbind as durable proof the binding was dropped.
-    #[serde(default)]
     unbound: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     external_session_id: Option<String>,
@@ -818,15 +817,18 @@ struct HostRecord {
     control_channel_uri: String,
     account_key: String,
     /// The one agent a per-agent host serves; `None` for an account-shared host.
+    #[serde(deserialize_with = "Option::deserialize")]
     agent_id: Option<String>,
+    /// Always set for a per-agent host.
+    #[serde(deserialize_with = "Option::deserialize")]
     worktree: Option<PathBuf>,
     /// The sandbox launcher behind a control socket, since the sandboxed host reports a namespace-local pid.
+    #[serde(deserialize_with = "Option::deserialize")]
     launcher: Option<HostPid>,
-    #[serde(default)]
     isolation_version: u32,
-    #[serde(default)]
-    runtime_home: Option<PathBuf>,
-    #[serde(default)]
+    runtime_home: PathBuf,
+    /// `null` for an account without a registered home; a record that omits it is refused.
+    #[serde(deserialize_with = "Option::deserialize")]
     account_home: Option<PathBuf>,
 }
 
@@ -956,29 +958,6 @@ fn authorization(password: &str) -> Result<HeaderValue, PoolError> {
 }
 
 impl OpenCodeHost {
-    pub(crate) fn for_endpoint(
-        endpoint: Endpoint,
-        dir: PathBuf,
-        password: &str,
-        timeout: Duration,
-    ) -> Result<Self, PoolError> {
-        Ok(Self {
-            endpoint,
-            authorization: authorization(password)?,
-            dir,
-            pid: HostPid {
-                pid: 0,
-                start_identity: String::new(),
-            },
-            client: new_client(),
-            timeout,
-            worktree: None,
-            socket_dir: None,
-            shared_runtime_home: None,
-            oauth_lease: None,
-        })
-    }
-
     fn request_builder(&self, method: Method, path: &str) -> http::request::Builder {
         let builder = match &self.endpoint {
             Endpoint::Tcp(base) => Request::builder().uri(format!("{base}{path}")),
@@ -1544,7 +1523,7 @@ impl OpenCodeLauncher {
                     worktree: None,
                     launcher: None,
                     isolation_version: HOST_ISOLATION_VERSION,
-                    runtime_home: Some(runtime_home.clone()),
+                    runtime_home: runtime_home.clone(),
                     account_home,
                 },
             )?;
@@ -1654,7 +1633,7 @@ impl OpenCodeLauncher {
                 worktree: Some(agent.worktree.clone()),
                 launcher: matches!(host.endpoint, Endpoint::Unix(_)).then(|| host.pid.clone()),
                 isolation_version: HOST_ISOLATION_VERSION,
-                runtime_home: Some(agent.runtime_home.clone()),
+                runtime_home: agent.runtime_home.clone(),
                 account_home: agent.account_home.clone(),
             };
             write_record(&dir, &record)?;
@@ -1700,8 +1679,6 @@ impl OpenCodeLauncher {
         record.control_channel_uri == uri
             && record.account_key == account_key
             && record.agent_id.as_deref() == agent_id
-            && record.isolation_version == HOST_ISOLATION_VERSION
-            && record.runtime_home.is_some()
     }
 
     /// Whether `uri` names a host this daemon started for exactly this account and, per-agent, this agent.
@@ -1724,7 +1701,7 @@ impl OpenCodeLauncher {
                     .map_err(|_| ReattachRefused::Mismatch)?;
             let expected_account_home = home::resolve_account_home(dsd, &key.account_key, &[])
                 .map_err(|_| ReattachRefused::Mismatch)?;
-            if record.runtime_home.as_deref() != Some(expected_runtime_home.as_path())
+            if record.runtime_home != expected_runtime_home
                 || record.account_home != expected_account_home
             {
                 return Err(ReattachRefused::Mismatch);
@@ -1746,11 +1723,33 @@ fn write_record(dir: &Path, record: &HostRecord) -> Result<(), PoolError> {
     write_durably(dir, HOST_FILE, &bytes)
 }
 
+/// Reads a host's record, refusing one that is incomplete or of another isolation version.
 fn read_record(dir: &Path) -> Result<HostRecord, PoolError> {
-    std::fs::read(dir.join(HOST_FILE))
+    let bytes = std::fs::read(dir.join(HOST_FILE))
+        .map_err(|err| PoolError::Launch(format!("no host record in {}: {err}", dir.display())))?;
+    serde_json::from_slice::<HostRecord>(&bytes)
         .map_err(|err| err.to_string())
-        .and_then(|bytes| serde_json::from_slice(&bytes).map_err(|err| err.to_string()))
-        .map_err(|err| PoolError::Launch(format!("no host record in {}: {err}", dir.display())))
+        .and_then(|record| match record.isolation_version {
+            HOST_ISOLATION_VERSION if record.agent_id.is_some() && record.worktree.is_none() => {
+                Err("per-agent host names no worktree".to_owned())
+            }
+            HOST_ISOLATION_VERSION => Ok(record),
+            found => Err(format!(
+                "isolation version {found}, expected {HOST_ISOLATION_VERSION}"
+            )),
+        })
+        .map_err(|reason| {
+            tracing::warn!(
+                code = "opencode_host_record_refused",
+                dir = %dir.display(),
+                %reason,
+                "refusing an opencode host whose record is not usable"
+            );
+            PoolError::Launch(format!(
+                "unusable host record in {}: {reason}",
+                dir.display()
+            ))
+        })
 }
 
 /// Removes a host's private instance dir, control-socket dir, and any external shared runtime home.
@@ -1836,11 +1835,8 @@ impl HostLauncher for OpenCodeLauncher {
             })?;
             let mut host = self.host(endpoint, dir.clone(), password.trim())?;
             host.worktree = record.worktree;
-            if record.agent_id.is_none()
-                && let Some(runtime_home) = &record.runtime_home
-                && !runtime_home.starts_with(&dir)
-            {
-                host.shared_runtime_home = Some(runtime_home.clone());
+            if record.agent_id.is_none() && !record.runtime_home.starts_with(&dir) {
+                host.shared_runtime_home = Some(record.runtime_home.clone());
             }
             if let Endpoint::Unix(sock) = &host.endpoint {
                 let agent_id = record.agent_id.as_deref().ok_or_else(|| {
@@ -1861,10 +1857,10 @@ impl HostLauncher for OpenCodeLauncher {
                 })?;
             }
             self.identify(&mut host).await?;
-            if let (Some(acct_home), Some(rt_home)) = (&record.account_home, &record.runtime_home) {
+            if let Some(acct_home) = &record.account_home {
                 host.oauth_lease = self.oauth_leases.lease_for_reattached(
                     acct_home,
-                    rt_home,
+                    &record.runtime_home,
                     &instance_id,
                     &host.pid,
                 )?;
@@ -1926,10 +1922,7 @@ impl HostLauncher for OpenCodeLauncher {
         binding: &'a SessionBinding,
     ) -> Io<'a, Result<HostLookup, PoolError>> {
         Box::pin(async move {
-            let Ok(record) = read_record(&handle.dir) else {
-                return Ok(HostLookup::Unknown);
-            };
-            if record.isolation_version != HOST_ISOLATION_VERSION || record.runtime_home.is_none() {
+            if read_record(&handle.dir).is_err() {
                 return Ok(HostLookup::Unknown);
             }
             let token = &binding.session_bind_token;
@@ -2498,9 +2491,9 @@ impl OpenCodeServe {
     async fn finish_stopped_detached_oauth(
         &self,
         host: &DetachedHost<'_>,
-        rt_home: &Path,
         lease: &oauth_lease::OAuthLease,
     ) -> Result<(), PoolError> {
+        let rt_home = host.record.runtime_home.as_path();
         let removed = self
             .supervisor
             .remove_if_uri(&host.host_slot, host.uri)
@@ -2535,14 +2528,14 @@ impl OpenCodeServe {
         if !launcher.has_matching_binding(&host.dir, host.uri, launch)? {
             return Ok(None);
         }
-        let oauth_record = match (&host.record.account_home, &host.record.runtime_home) {
-            (Some(acct_home), Some(rt_home)) => launcher.oauth_leases.lease_record_for_runtime(
+        let oauth_record = match &host.record.account_home {
+            Some(acct_home) => launcher.oauth_leases.lease_record_for_runtime(
                 acct_home,
-                rt_home,
+                &host.record.runtime_home,
                 &host.instance_id,
                 host.record.launcher.as_ref(),
             )?,
-            _ => None,
+            None => None,
         };
         let pid = host
             .record
@@ -2567,13 +2560,8 @@ impl OpenCodeServe {
             .values()
             .any(|other| other.host.control_channel_uri == host.uri);
         if !has_in_memory && !has_active_bindings {
-            if let (Some(_), Some(rt_home), Some((lease, _))) = (
-                &host.record.account_home,
-                &host.record.runtime_home,
-                oauth_record,
-            ) {
-                self.finish_stopped_detached_oauth(host, rt_home, &lease)
-                    .await?;
+            if let Some((lease, _)) = oauth_record {
+                self.finish_stopped_detached_oauth(host, &lease).await?;
             } else {
                 self.drop_stream(host.uri);
             }
@@ -2583,9 +2571,7 @@ impl OpenCodeServe {
 
     /// Stops and releases an OAuth-leased host after detached unbind when no active sessions or bindings remain.
     async fn release_detached_oauth_host(&self, host: &DetachedHost<'_>) -> Result<(), PoolError> {
-        let (Some(acct_home), Some(rt_home)) =
-            (&host.record.account_home, &host.record.runtime_home)
-        else {
+        let Some(acct_home) = &host.record.account_home else {
             return Ok(());
         };
         let has_in_memory = self
@@ -2617,7 +2603,7 @@ impl OpenCodeServe {
                     .oauth_leases
                     .lease_record_for_runtime(
                         acct_home,
-                        rt_home,
+                        &host.record.runtime_home,
                         &host.instance_id,
                         host.record.launcher.as_ref(),
                     )?
@@ -2644,8 +2630,7 @@ impl OpenCodeServe {
                         )));
                     }
                 }
-                self.finish_stopped_detached_oauth(host, rt_home, &lease)
-                    .await
+                self.finish_stopped_detached_oauth(host, &lease).await
             }
         }
     }

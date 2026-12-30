@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! A source that changes between preview, stage, the commit scan and the load of the selected threads.
+//! A source that changes between preview, stage and commit.
 
 use std::fs;
 
@@ -60,28 +60,16 @@ fn stage(tx: &mut Tx, source: &Umcode, manifest: &v1::Ref) -> Result<v1::Ref, Re
     Ok(staged.result.unwrap())
 }
 
-/// Commits with `between` run after the commit scan and before the load of the selected threads.
-fn commit(
-    tx: &mut Tx,
-    source: &Umcode,
-    staged: v1::Ref,
-    between: impl FnOnce(),
-) -> Result<Vec<v1::ImportItem>, Rejection> {
-    let items = list_manifest_items(tx, &staged.id);
-    let scan = Admitted::from_scan(source.scan());
-    between();
-    let admitted = Admitted {
-        thread_turns: source.load_selected(&items)?,
-        ..scan
-    };
+fn commit(tx: &mut Tx, source: &Umcode, staged: v1::Ref) -> Result<Vec<v1::ImportItem>, Rejection> {
+    let admitted = source.admit_commit(&list_manifest_items(tx, &staged.id));
     let id = staged.id.clone();
     commit_import(tx, &commit_req(staged), admitted)?;
     Ok(list_manifest_items(tx, &id))
 }
 
-fn assert_refused<T>(tx: &Tx, result: Result<T, Rejection>, part: &str) {
+fn assert_refused<T>(tx: &Tx, result: Result<T, Rejection>, code: IssueCode, part: &str) {
     let rejection = result.err().expect("a refusal");
-    assert_eq!(rejection.code(), Some(IssueCode::SnapshotExpired));
+    assert_eq!(rejection.code(), Some(code));
     let reason = &rejection
         .issue()
         .provider
@@ -97,41 +85,34 @@ fn assert_refused<T>(tx: &Tx, result: Result<T, Rejection>, part: &str) {
 }
 
 #[test]
-fn a_thread_that_changes_its_project_between_two_reads_refuses_the_commit() {
-    // Between the commit scan and the load, and between preview and the commit scan.
-    for late in [true, false] {
-        let source = source("moved");
-        with_tx(|tx| {
-            let manifest = preview(tx, &source);
-            let staged = stage(tx, &source, &manifest).unwrap();
-            let moved = || set(&source, "project_id = 'q'");
-            if !late {
-                moved();
-            }
-            let result = commit(tx, &source, staged.clone(), || {
-                if late {
-                    moved();
-                }
-            });
-            assert_refused(tx, result, "moved to another project");
+fn a_thread_that_changes_its_project_after_the_stage_refuses_the_commit() {
+    let source = source("moved");
+    with_tx(|tx| {
+        let manifest = preview(tx, &source);
+        let staged = stage(tx, &source, &manifest).unwrap();
+        set(&source, "project_id = 'q'");
+        let result = commit(tx, &source, staged.clone());
+        assert_refused(
+            tx,
+            result,
+            IssueCode::RevisionConflict,
+            "moved to another project",
+        );
 
-            set(&source, "project_id = 'p'");
-            commit(tx, &source, staged, || {}).expect("the same commit works once it is back");
-        });
-    }
+        set(&source, "project_id = 'p'");
+        commit(tx, &source, staged).expect("the same commit works once it is back");
+    });
 }
 
 #[test]
-fn a_harmless_change_takes_mission_transcript_and_tree_from_one_snapshot() {
+fn a_harmless_change_after_the_stage_is_in_mission_transcript_tree_and_item() {
     let source = source("renamed");
     with_tx(|tx| {
         let manifest = preview(tx, &source);
         let staged = stage(tx, &source, &manifest).unwrap();
-        let items = commit(tx, &source, staged, || {
-            set(&source, "title = 'Renamed', updated_at = '9'");
-            source.message("r", "m2", "user", "later");
-        })
-        .unwrap();
+        set(&source, "title = 'Renamed', updated_at = '9'");
+        source.message("r", "m2", "user", "later");
+        let items = commit(tx, &source, staged).unwrap();
         let missions = tx.rows::<v1::Mission>().values();
         let titles: Vec<&str> = missions.map(|mission| mission.title.as_str()).collect();
         assert_eq!(titles, ["Renamed"]);
@@ -196,29 +177,24 @@ fn a_part_that_becomes_unreadable_after_the_preview_refuses_stage_and_commit() {
         source
     };
     for (name, break_it) in cases {
-        for at in ["stage", "commit scan", "load"] {
-            // The load reads no settings.
-            if (name, at) == ("settings", "load") {
-                continue;
-            }
+        for at in ["stage", "commit"] {
             let source = source(name);
             with_tx(|tx| {
                 let manifest = preview(tx, &source);
                 if at == "stage" {
                     break_it(&source);
                     let result = stage(tx, &source, &manifest);
-                    return assert_refused(tx, result, "could not be read");
+                    return assert_refused(
+                        tx,
+                        result,
+                        IssueCode::SnapshotExpired,
+                        "could not be read",
+                    );
                 }
                 let staged = stage(tx, &source, &manifest).unwrap();
-                if at == "commit scan" {
-                    break_it(&source);
-                }
-                let result = commit(tx, &source, staged, || {
-                    if at == "load" {
-                        break_it(&source);
-                    }
-                });
-                assert_refused(tx, result, "could not be read");
+                break_it(&source);
+                let result = commit(tx, &source, staged);
+                assert_refused(tx, result, IssueCode::SnapshotExpired, "could not be read");
             });
         }
         // What the preview already showed as unread does not block.
@@ -227,7 +203,7 @@ fn a_part_that_becomes_unreadable_after_the_preview_refuses_stage_and_commit() {
         with_tx(|tx| {
             let manifest = preview(tx, &source);
             let staged = stage(tx, &source, &manifest).unwrap();
-            commit(tx, &source, staged, || {}).expect(name);
+            commit(tx, &source, staged).expect(name);
             assert_eq!(tx.rows::<v1::Mission>().len(), 1);
         });
     }
@@ -248,8 +224,8 @@ fn an_unread_part_of_the_preview_never_hides_another_that_breaks_later() {
         let manifest = preview(tx, &source);
         let staged = stage(tx, &source, &manifest).expect("the unread list was shown");
         set_plan(&source, "pp-r", "'{'");
-        let result = commit(tx, &source, staged, || {});
-        assert_refused(tx, result, "could not be read");
+        let result = commit(tx, &source, staged);
+        assert_refused(tx, result, IssueCode::SnapshotExpired, "could not be read");
     });
 }
 
@@ -273,7 +249,7 @@ fn a_withdrawn_plan_leaves_no_trace_in_the_committed_item() {
             .execute_batch("UPDATE orchestration_v2_projection_plans SET status = 'superseded'")
             .unwrap();
         source.message("r", "m2", "user", "again");
-        let items = commit(tx, &source, staged, || {}).unwrap();
+        let items = commit(tx, &source, staged).unwrap();
         let item = items.iter().find(|item| item.source_path == "thread:r");
         let item = item.expect("item");
         assert!(
@@ -286,56 +262,25 @@ fn a_withdrawn_plan_leaves_no_trace_in_the_committed_item() {
 }
 
 #[test]
-fn a_selected_root_that_is_gone_at_commit_is_counted_and_shown_in_its_item() {
-    for late in [false, true] {
+fn a_selected_root_that_is_gone_refuses_stage_and_commit() {
+    for at_stage in [true, false] {
         let source = source("gone");
         source.root("stays");
         source.message("stays", "m9", "user", "here");
         with_tx(|tx| {
             let manifest = preview(tx, &source);
-            let staged = stage(tx, &source, &manifest).unwrap();
-            let archive = || set(&source, "archived_at = '9'");
-            if !late {
-                archive();
+            let gone = "archived_at = '9'";
+            if at_stage {
+                set(&source, gone);
+                let result = stage(tx, &source, &manifest);
+                return assert_refused(tx, result, IssueCode::RevisionConflict, "is gone");
             }
-            let (items, log) = logged(|| {
-                commit(tx, &source, staged, || {
-                    if late {
-                        archive();
-                    }
-                })
-            });
-            let items = items.unwrap();
-            assert_eq!(
-                detail(&items, "r"),
-                "No longer among the listed Umcode threads, so not imported"
-            );
-            assert!(
-                log.contains("reason=\"umcode_root_vanished\" count=1"),
-                "{log}"
-            );
-            assert_eq!(tx.rows::<v1::Mission>().len(), 1);
+            let staged = stage(tx, &source, &manifest).unwrap();
+            set(&source, gone);
+            let result = commit(tx, &source, staged);
+            assert_refused(tx, result, IssueCode::RevisionConflict, "is gone");
         });
     }
-}
-
-#[test]
-fn a_selected_root_that_is_gone_at_stage_is_shown_in_its_item() {
-    let source = source("gone-at-stage");
-    with_tx(|tx| {
-        let manifest = preview(tx, &source);
-        set(&source, "archived_at = '9'");
-        let (staged, log) = logged(|| stage(tx, &source, &manifest).unwrap());
-        let items = list_manifest_items(tx, &staged.id);
-        assert_eq!(
-            detail(&items, "r"),
-            "No longer among the listed Umcode threads, so not imported"
-        );
-        assert!(
-            log.contains("reason=\"umcode_root_vanished\" count=1"),
-            "{log}"
-        );
-    });
 }
 
 #[test]
@@ -413,7 +358,7 @@ fn the_roots_of_one_import_share_a_byte_budget_and_say_what_was_cut() {
         )
         .unwrap();
     let paths: Vec<String> = ids.iter().map(|id| format!("thread:{id}")).collect();
-    let (loaded, log) = logged(|| source.load_paths(&paths).unwrap());
+    let (loaded, log) = logged(|| source.scan_and_load(&paths).unwrap().1);
     let bytes = |turns: &crate::import::source::LoadedThreadTurns| -> usize {
         turns.turns.iter().map(|turn| turn.text.len()).sum()
     };

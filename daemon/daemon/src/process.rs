@@ -6,7 +6,7 @@ pub mod revocation;
 pub use akort_daemon_containment::process::signal_verified;
 pub use akort_daemon_containment::process::{
     DEFAULT_RESOURCES, Liveness, ProcessHost, ProcfsHost, SignalOutcome, Topology,
-    UmbrellaWorktree, admission_fenced, declare_resource, require_phase_lease,
+    admission_fenced, declare_resource, require_phase_lease,
 };
 
 pub mod cgroup {

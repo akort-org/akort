@@ -13,7 +13,7 @@ use super::scan::{
 use super::state::{
     bind_session_scope, invalidate_discovery_caches, settle_session_selection, ui_state,
 };
-use super::workspace_data::is_active_import_status;
+use super::workspace_data::{has_refused_folder_import, is_active_import_status};
 use super::workspace_ops::{manifest_matches_source, unpreviewed_local_sources};
 use run::{DiscoveryRun, SOURCES, SourcePlan};
 
@@ -44,10 +44,12 @@ pub(super) fn discovery_progress(
     session: &DesktopSession,
     cx: &mut Context<DesktopSession>,
 ) -> DiscoveryProgress {
-    if session.is_shadow() {
-        return DiscoveryProgress::complete();
-    }
-    run_mut(cx).progress()
+    let mut progress = match session.is_shadow() {
+        true => DiscoveryProgress::complete(),
+        false => run_mut(cx).progress(),
+    };
+    progress.saved_imports_failed |= has_refused_folder_import(session);
+    progress
 }
 
 /// Everything that can be listed is listed, or has failed.

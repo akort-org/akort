@@ -4,11 +4,12 @@ use akort_client::{ProviderListing, StoreSnapshot, v1};
 use akort_gpui::session::{ManagementView, PanelTab};
 use akort_gpui::views::home::{
     MAX_THREADS_PER_PROJECT, MAX_TRIAGE_CARDS, ThreadState, composer_error, composer_input,
-    composer_project_id, host_pulse, provider_quotas, relative_age, requests_for_project,
-    thread_state, thread_summary,
+    composer_project_id, host_pulse, provider_quotas, requests_for_project, thread_state,
+    thread_summary,
 };
 use akort_gpui::views::needs_you::focused_request_id;
 use akort_gpui::views::sidebar::{ProjectGroup, grouped_projects};
+use akort_ui_kit::format::relative_age;
 use gpui::{TestAppContext, px, size};
 
 use crate::home_support::*;

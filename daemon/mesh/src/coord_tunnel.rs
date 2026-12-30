@@ -66,12 +66,6 @@ const SERVED_BACKLOG: usize = 64;
 const MAX_SESSIONS: usize = 256;
 /// Torn-down sessions still draining; they hold no live slot and the oldest are reclaimed first.
 const MAX_CLOSING: usize = 256;
-/// Fallback IK close for a relay that rejects the `session_close` signal: a zero-length Noise frame
-/// is never legal, so a peer awaiting msg2 fails at once. Mid-stream it is best effort only (IK
-/// data is arbitrarily chunked), which is why the out-of-band signal is the real close.
-const IK_TEARDOWN: [u8; 2] = [0x00, 0x00];
-/// The relay's answer to a signal kind it predates.
-const RELAY_UNKNOWN_FRAME: &str = "invalid_body";
 /// The relay's answer to a frame it has no room for.
 const RELAY_CAPACITY: &str = "capacity";
 /// Self-addressed session carrying [`Barrier`] echoes; never a real session.
@@ -367,17 +361,13 @@ pub trait TunnelLink: Send + 'static {
         dest_node: &str,
         ciphertext: &[u8],
     ) -> impl Future<Output = Result<(), TunnelError>> + Send;
-    /// Links without signal support degrade to the in-band [`IK_TEARDOWN`] (the only signal
-    /// coord_tunnel sends is an IK session close) instead of failing the whole connection.
     fn send_signal(
         &mut self,
         session_id: &str,
         dest_node: &str,
-        _kind: SignalKind,
-        _payload: &[u8],
-    ) -> impl Future<Output = Result<(), TunnelError>> + Send {
-        self.send_data(session_id, dest_node, &IK_TEARDOWN)
-    }
+        kind: SignalKind,
+        payload: &[u8],
+    ) -> impl Future<Output = Result<(), TunnelError>> + Send;
 }
 
 impl TunnelLink for TunnelClient {
@@ -1629,20 +1619,10 @@ type Served = mpsc::Sender<Result<MeshIo, std::io::Error>>;
 /// `(peer_node, session_id)`.
 type SessionKey = (String, String);
 
-/// Whether a relay instance carries `session_close`; learned (or latched) once per instance.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-enum SignalSupport {
-    #[default]
-    Unknown,
-    Supported,
-    Unsupported,
-}
-
 /// What outlives one relay connection.
 #[derive(Debug, Default)]
 struct RelayState {
     relay_instance_id: Option<String>,
-    signals: SignalSupport,
     /// Numbers connections, so a barrier echo from an earlier connection is never mistaken.
     connections: u64,
     /// Outbound IK requests from [`RelayDialer`]; served only while a connection is welcomed.
@@ -1895,7 +1875,7 @@ struct Session {
     outbound: VecDeque<Outbound>,
 }
 
-/// One IK session close travelling over the relay (a signal, or the in-band fallback).
+/// One IK session close travelling over the relay as a `session_close` signal.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Control {
     key: SessionKey,
@@ -1909,7 +1889,6 @@ struct Barrier {
     id: u64,
     due_ms: u64,
     controls: Vec<Control>,
-    probe: bool,
     capacity: bool,
 }
 
@@ -2170,12 +2149,10 @@ struct Conn<'a, H> {
     lifecycle: mpsc::UnboundedReceiver<Lifecycle>,
     /// Sessions whose queue may have something to send.
     dirty: VecDeque<SessionKey>,
-    /// IK closes not yet sent: they wait here while the relay's signal support is being probed.
+    /// IK closes not yet sent: they wait here for room in the outbound queue.
     controls: VecDeque<Control>,
     /// Closes sent since the last barrier.
     unbarriered: Vec<Control>,
-    probe_unbarriered: bool,
-    probing: bool,
     next_barrier: u64,
     barriers: VecDeque<Barrier>,
     retries: Vec<(u64, Control)>,
@@ -2212,8 +2189,6 @@ impl<'a, H: CoordHttp> Conn<'a, H> {
             dirty: VecDeque::new(),
             controls: VecDeque::new(),
             unbarriered: Vec::new(),
-            probe_unbarriered: false,
-            probing: false,
             next_barrier: 0,
             barriers: VecDeque::new(),
             retries: Vec::new(),
@@ -2314,7 +2289,6 @@ impl<'a, H: CoordHttp> Conn<'a, H> {
                 self.sessions.clear();
                 if self.relay.relay_instance_id.as_deref() != Some(relay_instance_id.as_str()) {
                     self.relay.relay_instance_id = Some(relay_instance_id);
-                    self.relay.signals = SignalSupport::Unknown;
                     if let Some(worker) = &self.relay.new_instance {
                         let _ = worker.send(());
                     }
@@ -2343,7 +2317,6 @@ impl<'a, H: CoordHttp> Conn<'a, H> {
                 }
             }
             TunnelEvent::RelayError { error } => {
-                tracing::info!(%error, "coordination relay reported an error");
                 self.on_relay_error(&error);
             }
             TunnelEvent::Closed => {}
@@ -2407,8 +2380,7 @@ impl<'a, H: CoordHttp> Conn<'a, H> {
             return;
         }
         match mode2::classify_first_frame(&frame) {
-            // A fallback close for a session already gone never opens one.
-            FirstFrame::Ik if frame != IK_TEARDOWN => {
+            FirstFrame::Ik => {
                 self.open_responder(key.clone());
                 self.feed(&key, frame);
             }
@@ -2760,54 +2732,25 @@ impl<'a, H: CoordHttp> Conn<'a, H> {
         self.controls
             .extend(due.into_iter().map(|(_, control)| control));
         while self.barriers.front().is_some_and(|b| b.due_ms <= now) {
-            if let Some(lost) = self.barriers.pop_front() {
-                self.lost(lost);
+            if let Some(mut lost) = self.barriers.pop_front() {
+                lost.capacity = true;
+                self.resolve(lost);
             }
         }
     }
 
-    /// A barrier that never came back: a lost probe latches the fallback for this relay instance
-    /// (so no second probe can draw another strike), and its closes count as possibly refused.
-    fn lost(&mut self, mut barrier: Barrier) {
-        if barrier.probe {
-            barrier.probe = false;
-            self.latch_unsupported();
-            for control in barrier.controls.drain(..).rev() {
-                self.controls.push_front(control);
-            }
-        }
-        barrier.capacity = true;
-        self.resolve(barrier);
-    }
-
-    fn latch_unsupported(&mut self) {
-        if self.relay.signals == SignalSupport::Unknown {
-            tracing::warn!("relay predates session_close; IK closes fall back in-band");
-            self.relay.signals = SignalSupport::Unsupported;
-        }
-        self.probing = false;
-    }
-
+    /// Only a full relay is worth a resend; any other refusal means the two ends disagree on the protocol.
     fn on_relay_error(&mut self, error: &str) {
-        if error == RELAY_UNKNOWN_FRAME && self.relay.signals == SignalSupport::Unknown {
-            self.latch_unsupported();
-            // The probe itself was refused: resend that same close in-band straight away.
-            let mut probes: Vec<Control> = Vec::new();
-            for barrier in self.barriers.iter_mut().filter(|b| b.probe) {
-                barrier.probe = false;
-                probes.append(&mut barrier.controls);
-            }
-            if self.probe_unbarriered {
-                self.probe_unbarriered = false;
-                probes.append(&mut self.unbarriered);
-            }
-            for control in probes.into_iter().rev() {
-                self.controls.push_front(control);
-            }
-        } else if error == RELAY_CAPACITY {
+        if error == RELAY_CAPACITY {
+            tracing::info!("coordination relay has no room; the last closes are resent");
             for barrier in self.barriers.iter_mut() {
                 barrier.capacity = true;
             }
+            // The refused close may be one whose barrier is still waiting for room behind it.
+            let unbarriered = std::mem::take(&mut self.unbarriered);
+            self.retry(unbarriered);
+        } else {
+            tracing::error!(%error, "coordination relay refused a frame");
         }
     }
 
@@ -2823,21 +2766,19 @@ impl<'a, H: CoordHttp> Conn<'a, H> {
     }
 
     fn resolve(&mut self, barrier: Barrier) {
-        if barrier.probe {
-            self.probing = false;
-            if self.relay.signals == SignalSupport::Unknown && !barrier.capacity {
-                self.relay.signals = SignalSupport::Supported;
-            }
-        }
         if barrier.capacity {
-            let now = self.now_ms();
-            for mut control in barrier.controls {
-                control.attempt += 1;
-                if control.attempt < CONTROL_MAX_ATTEMPTS {
-                    let backoff = CONTROL_RETRY_BASE.saturating_mul(1 << control.attempt.min(8));
-                    self.retries
-                        .push((now + backoff.as_millis() as u64, control));
-                }
+            self.retry(barrier.controls);
+        }
+    }
+
+    fn retry(&mut self, controls: Vec<Control>) {
+        let now = self.now_ms();
+        for mut control in controls {
+            control.attempt += 1;
+            if control.attempt < CONTROL_MAX_ATTEMPTS {
+                let backoff = CONTROL_RETRY_BASE.saturating_mul(1 << control.attempt.min(8));
+                self.retries
+                    .push((now + backoff.as_millis() as u64, control));
             }
         }
     }
@@ -2850,12 +2791,14 @@ impl<'a, H: CoordHttp> Conn<'a, H> {
             }
         }
         while self.wire.len() < WIRE_QUEUE_MAX
-            && let Some(control) = self.controls.front().cloned()
+            && let Some(control) = self.controls.pop_front()
         {
-            if !self.send_control(control) {
-                break;
-            }
-            self.controls.pop_front();
+            self.push_wire(Wire::Close {
+                session_id: control.key.1.clone(),
+                dest: control.key.0.clone(),
+                reason: control.reason,
+            });
+            self.unbarriered.push(control);
         }
         if !self.unbarriered.is_empty() && self.wire.len() < WIRE_QUEUE_MAX {
             let id = self.next_barrier;
@@ -2872,7 +2815,6 @@ impl<'a, H: CoordHttp> Conn<'a, H> {
                 id,
                 due_ms: self.now_ms() + BARRIER_TIMEOUT.as_millis() as u64,
                 controls: std::mem::take(&mut self.unbarriered),
-                probe: std::mem::take(&mut self.probe_unbarriered),
                 capacity: false,
             });
         }
@@ -2916,35 +2858,6 @@ impl<'a, H: CoordHttp> Conn<'a, H> {
                 }),
             }
         }
-    }
-
-    /// Queues one IK close, tracked for retry either way; `false` while a probe is still out.
-    fn send_control(&mut self, control: Control) -> bool {
-        let (session_id, dest) = (control.key.1.clone(), control.key.0.clone());
-        match self.relay.signals {
-            SignalSupport::Unsupported => {
-                self.push_wire(Wire::Data {
-                    session_id,
-                    dest,
-                    bytes: IK_TEARDOWN.to_vec(),
-                });
-                self.unbarriered.push(control);
-                return true;
-            }
-            SignalSupport::Unknown if self.probing => return false,
-            SignalSupport::Unknown => {
-                self.probing = true;
-                self.probe_unbarriered = true;
-            }
-            SignalSupport::Supported => {}
-        }
-        self.push_wire(Wire::Close {
-            session_id,
-            dest,
-            reason: control.reason,
-        });
-        self.unbarriered.push(control);
-        true
     }
 }
 
@@ -4045,148 +3958,87 @@ mod tests {
         d.task.await.unwrap();
     }
 
-    /// R2: on a relay predating `session_close`, the refused close itself was never resent.
+    /// The close took the last outbound slot, so the refusal arrives before its barrier is queued.
     #[tokio::test]
-    async fn an_old_relay_refuses_one_signal_and_that_same_close_falls_back_at_once() {
-        let o = origin("old-relay");
+    async fn a_close_refused_before_its_barrier_is_queued_is_retried() {
+        let o = origin("refused-unbarriered");
         let core = core(&o, FakeHttp::relay(Arc::default()));
-        let mut d = drive(&core, RelayState::default(), None);
-        d.relay.mode.lock().old = true;
-        d.relay.welcome("r1");
-        d.relay.data("first", &garbage_msg1());
-        let sent = d.relay.until(|s| matches!(s, Sent::Data { .. })).await;
-        let rejected: Vec<_> = sent
-            .iter()
-            .filter(|s| matches!(s, Sent::Rejected { .. }))
-            .collect();
-        assert_eq!(rejected.len(), 1);
+        let mut relay = RelayState::default();
+        let (served, _served) = mpsc::channel(1);
+        let (_events_tx, events) = mpsc::channel(1);
+        let (wire_tx, _wire) = mpsc::channel(1);
+        let mut conn = Conn::new(&core, &mut relay, served, "node".into(), events, wire_tx);
+        for _ in 1..WIRE_QUEUE_MAX {
+            conn.push_wire(Wire::Data {
+                session_id: "busy".into(),
+                dest: "peer".into(),
+                bytes: Vec::new(),
+            });
+        }
+        let control = Control {
+            key: ("peer".into(), "full".into()),
+            reason: CloseReason::Invalid,
+            attempt: 0,
+        };
+        conn.controls.push_back(control.clone());
+        conn.flush();
+        assert_eq!(conn.unbarriered, std::slice::from_ref(&control));
+        assert!(conn.barriers.is_empty(), "no room for the barrier");
+
+        conn.on_relay_error(RELAY_CAPACITY);
+        conn.wire.clear();
+        conn.flush();
+        assert!(conn.barriers.is_empty(), "no barrier vouches for it");
+        let retried: Vec<_> = conn.retries.iter().map(|(_, control)| control).collect();
         assert_eq!(
-            sent.last(),
-            Some(&Sent::Data {
-                session_id: "first".into(),
-                bytes: IK_TEARDOWN.to_vec(),
-            }),
-            "the refused close is resent in-band straight away"
+            retried,
+            [&Control {
+                attempt: 1,
+                ..control
+            }]
         );
-        d.relay.data("second", &garbage_msg1());
-        let sent = d.relay.until(|s| matches!(s, Sent::Data { .. })).await;
-        assert!(!sent.iter().any(|s| matches!(s, Sent::Rejected { .. })));
-        assert_eq!(
-            sent.last(),
-            Some(&Sent::Data {
-                session_id: "second".into(),
-                bytes: IK_TEARDOWN.to_vec(),
-            })
-        );
-        drop(d.relay.events);
-        d.task.await.unwrap();
     }
 
-    /// R6: concurrent closes each probed an old relay, and three strikes disconnect.
     #[tokio::test]
-    async fn concurrent_closes_on_an_old_relay_send_one_unsupported_signal_and_never_disconnect() {
-        let o = origin("old-relay-many");
+    async fn concurrent_closes_each_send_one_signal_and_never_disconnect() {
+        let o = origin("many-closes");
         let core = core(&o, FakeHttp::relay(Arc::default()));
         let mut d = drive(&core, RelayState::default(), None);
-        {
-            let mut mode = d.relay.mode.lock();
-            mode.old = true;
-            mode.hold = true;
-        }
+        d.relay.mode.lock().hold = true;
         d.relay.welcome("r1");
-        // Each first frame overflows its session's budget, so all three are torn down in the actor,
-        // in order, before the ack of the last one goes out.
-        let mut last = 0;
+        // Each first frame overflows its session's budget, so all three are torn down in the actor.
         for session in ["a", "b", "c"] {
             let mut frame = vec![0x13u8; SESSION_INBOUND_MAX + 1];
             frame[..2].copy_from_slice(&[0x00, 0x60]);
-            last = d.relay.data(session, &frame);
+            d.relay.data(session, &frame);
         }
-        let sent = d
-            .relay
-            .until(|s| matches!(s, Sent::Ack(a) if *a >= last))
-            .await;
-        let signals = sent
-            .iter()
-            .filter(|s| matches!(s, Sent::Rejected { .. } | Sent::Close { .. }))
-            .count();
-        assert_eq!(
-            signals, 1,
-            "one probe while the outcome is unknown: {sent:?}"
-        );
-        d.relay.release();
-        let mut fallbacks = std::collections::BTreeSet::new();
-        while fallbacks.len() < 3 {
-            match d.relay.next().await {
-                Sent::Data { session_id, bytes } => {
-                    assert_eq!(bytes, IK_TEARDOWN.to_vec());
-                    fallbacks.insert(session_id);
+        let mut closed = Vec::new();
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while closed.len() < 3 {
+                match d.relay.next().await {
+                    Sent::Close { session_id, .. } => closed.push(session_id),
+                    Sent::Ack(_) => {}
+                    other => panic!("only signals close IK sessions: {other:?}"),
                 }
-                Sent::Ack(_) => {}
-                other => panic!("no second signal on this relay instance: {other:?}"),
             }
-        }
+        })
+        .await
+        .expect("three closes");
+        closed.sort();
+        assert_eq!(closed, ["a", "b", "c"]);
+        d.relay.release();
+        let sync = d.relay.data("sync", &[0x7f]);
+        d.relay.until_ack(sync).await;
+        assert!(d.relay.closes.is_empty(), "{:?}", d.relay.closes);
         assert!(!d.task.is_finished(), "never disconnected");
         drop(d.relay.events);
         d.task.await.unwrap();
     }
 
-    /// R6+R2 P1-B: an old relay could refuse the in-band fallback for capacity, and that send
-    /// bypassed the retry bookkeeping.
     #[tokio::test]
-    async fn a_fallback_close_the_old_relay_has_no_room_for_is_retried() {
+    async fn a_close_whose_barrier_never_returns_is_resent() {
         let mesh_clock = Arc::new(crate::clock::FakeBootClock::new(NOW_MS as i64));
-        let o = origin_with("fallback-retry", {
-            let mesh_clock = mesh_clock.clone();
-            move |config| config.with_mesh_clock(mesh_clock)
-        });
-        let core = core(&o, FakeHttp::relay(Arc::default()));
-        let mut d = drive(&core, RelayState::default(), None);
-        {
-            let mut mode = d.relay.mode.lock();
-            mode.old = true;
-            mode.reject_fallbacks = 1;
-        }
-        d.relay.welcome("r1");
-        d.relay.data("a", &garbage_msg1());
-        let refused = d
-            .relay
-            .until(|s| {
-                *s == Sent::Rejected {
-                    session_id: "a".into(),
-                    error: RELAY_CAPACITY,
-                }
-            })
-            .await;
-        assert_eq!(
-            refused
-                .iter()
-                .filter(
-                    |s| matches!(s, Sent::Rejected { error, .. } if *error == RELAY_UNKNOWN_FRAME)
-                )
-                .count(),
-            1
-        );
-        let sync = d.relay.data("sync", &[0x7f]);
-        d.relay.until_ack(sync).await;
-        mesh_clock.advance(CONTROL_RETRY_BASE * 2);
-        let retried = d.relay.until(|s| matches!(s, Sent::Data { .. })).await;
-        assert_eq!(
-            retried.last(),
-            Some(&Sent::Data {
-                session_id: "a".into(),
-                bytes: IK_TEARDOWN.to_vec(),
-            })
-        );
-        drop(d.relay.events);
-        d.task.await.unwrap();
-    }
-
-    /// R6+R2 P1-B: a probe whose outcome never came back let the next close probe again.
-    #[tokio::test]
-    async fn a_probe_that_times_out_latches_the_fallback_for_the_relay_instance() {
-        let mesh_clock = Arc::new(crate::clock::FakeBootClock::new(NOW_MS as i64));
-        let o = origin_with("probe-timeout", {
+        let o = origin_with("barrier-timeout", {
             let mesh_clock = mesh_clock.clone();
             move |config| config.with_mesh_clock(mesh_clock)
         });
@@ -4195,31 +4047,51 @@ mod tests {
         d.relay.mode.lock().hold = true;
         d.relay.welcome("r1");
         d.relay.data("a", &garbage_msg1());
-        d.relay.until(|s| matches!(s, Sent::Close { .. })).await;
+        let first = d.relay.until(|s| matches!(s, Sent::Close { .. })).await;
         mesh_clock.advance(BARRIER_TIMEOUT);
-        let resent = d.relay.until(|s| matches!(s, Sent::Data { .. })).await;
-        assert_eq!(
-            resent.last(),
-            Some(&Sent::Data {
-                session_id: "a".into(),
-                bytes: IK_TEARDOWN.to_vec(),
+        // The actor takes its timer and a sync frame in either order, so allow it a few rounds.
+        for _ in 0..64 {
+            let sync = d.relay.data("sync", &[0x7f]);
+            d.relay.until_ack(sync).await;
+            if !d.relay.closes.is_empty() {
+                break;
+            }
+            mesh_clock.advance(CONTROL_RETRY_BASE);
+        }
+        assert_eq!(d.relay.closes.first(), first.last(), "the same close");
+        drop(d.relay.events);
+        d.task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_close_refused_as_unknown_is_neither_resent_nor_sent_in_band() {
+        let mesh_clock = Arc::new(crate::clock::FakeBootClock::new(NOW_MS as i64));
+        let o = origin_with("unknown-refusal", {
+            let mesh_clock = mesh_clock.clone();
+            move |config| config.with_mesh_clock(mesh_clock)
+        });
+        let core = core(&o, FakeHttp::relay(Arc::default()));
+        let mut d = drive(&core, RelayState::default(), None);
+        d.relay.mode.lock().refuse_controls = Some("invalid_body");
+        d.relay.welcome("r1");
+        d.relay.data("a", &garbage_msg1());
+        d.relay
+            .until(|s| {
+                *s == Sent::Rejected {
+                    session_id: "a".into(),
+                    error: "invalid_body",
+                }
             })
-        );
-        d.relay.data("b", &garbage_msg1());
-        let sent = d.relay.until(|s| matches!(s, Sent::Data { .. })).await;
-        assert!(
-            !sent
-                .iter()
-                .any(|s| matches!(s, Sent::Close { .. } | Sent::Rejected { .. })),
-            "no second probe: {sent:?}"
-        );
-        assert_eq!(
-            sent.last(),
-            Some(&Sent::Data {
-                session_id: "b".into(),
-                bytes: IK_TEARDOWN.to_vec(),
-            })
-        );
+            .await;
+        let echoed = d.relay.data("sync", &[0x7f]);
+        d.relay.until_ack(echoed).await;
+        for _ in 0..16 {
+            mesh_clock.advance(CONTROL_RETRY_BASE * 2);
+            let sync = d.relay.data("sync", &[0x7f]);
+            let sent = d.relay.until_ack(sync).await;
+            assert!(sent.iter().all(|s| matches!(s, Sent::Ack(_))), "{sent:?}");
+        }
+        assert!(d.relay.closes.is_empty(), "{:?}", d.relay.closes);
         drop(d.relay.events);
         d.task.await.unwrap();
     }

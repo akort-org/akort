@@ -28,7 +28,7 @@ pub mod test_support;
 mod transcript;
 mod verification;
 
-pub use akort_ui_kit::images::{decode, sanitize};
+use akort_ui_kit::images::{decode, sanitize};
 pub use akort_ui_session::composer::delivery;
 pub(crate) use handoff::{render_handoff_divider, render_handoff_divider_concise};
 pub(crate) use header::{StopButtonSpec, stop_spec_for_session};

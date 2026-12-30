@@ -178,19 +178,6 @@ pub(super) fn build_docs_view_model_from_snapshot(
     }
 }
 
-// Retained strictly for integration test compatibility; unused by live render_docs.
-pub fn docs_initialize_disabled_reason(status: &DocsServiceStatus) -> String {
-    match status {
-        DocsServiceStatus::Unsupported { reason } => reason.clone(),
-        DocsServiceStatus::Empty => {
-            "DocsService Upsert is not wired in akort-client yet".to_owned()
-        }
-        DocsServiceStatus::Ready => {
-            "DocsService RebuildIndex is not wired in akort-client yet".to_owned()
-        }
-    }
-}
-
 pub fn stale_reaudit_targets(model: &DocsViewModel) -> Vec<(String, String)> {
     model
         .pr_guides

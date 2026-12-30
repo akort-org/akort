@@ -123,7 +123,7 @@ pub enum SignalKind {
     DirectUpgraded,
     DirectLost,
     /// The sender ended this session; the 1-byte ciphertext is its reason code. Forwarded like
-    /// any signal; a relay without this kind rejects the frame as `invalid_body` (one strike).
+    /// any signal.
     SessionClose,
 }
 
@@ -658,7 +658,6 @@ mod tests {
             panic!("expected a signal");
         };
         assert_eq!(signal.kind, SignalKind::SessionClose);
-        // What a relay predating `session_close` does with it: a validation error, not a panic.
         assert_eq!(
             parse_json::<ClientFrame>(frame("not_a_kind").as_bytes())
                 .unwrap_err()

@@ -290,27 +290,6 @@ impl WorktreePool {
         .map_err(|error| containment(format!("claim scan task failed: {error}")))?
     }
 
-    /// Every claim marker under `<work_root>/pools/*/*`, read without opening a pool (G4 cutover).
-    pub fn claims_at(work_root: &Path) -> std::io::Result<Vec<PathBuf>> {
-        std::fs::metadata(work_root)?;
-        let mut owners = Vec::new();
-        for repo in subdirs(&work_root.join("pools"))? {
-            for pool in subdirs(&repo)? {
-                for entry in std::fs::read_dir(&pool)? {
-                    let entry = entry?;
-                    let name = entry.file_name();
-                    let marker = name
-                        .to_str()
-                        .is_some_and(|name| name.starts_with("pool-") && name.ends_with(".owner"));
-                    if marker {
-                        owners.push(entry.path());
-                    }
-                }
-            }
-        }
-        Ok(owners)
-    }
-
     /// Runs `f` under the slot's `flock` with the durable claim, or `None` once `slot` no longer holds it.
     async fn with_slot_lock<T: Send + 'static>(
         &self,
@@ -530,22 +509,6 @@ fn owner_indices(pool_root: &Path) -> std::io::Result<Vec<u32>> {
         indices.extend(index);
     }
     Ok(indices)
-}
-
-/// Directories directly under `dir` (symlinks followed, so no claim hides behind one); a missing `dir` has none.
-fn subdirs(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
-    let entries = match std::fs::read_dir(dir) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        entries => entries?,
-    };
-    let mut dirs = Vec::new();
-    for entry in entries {
-        let path = entry?.path();
-        if std::fs::metadata(&path)?.is_dir() {
-            dirs.push(path);
-        }
-    }
-    Ok(dirs)
 }
 
 /// A fresh `pool-<n>/{slot.git, tree}` with the lane's `tree/.git` gitfile; nothing a previous run left survives.
@@ -927,15 +890,10 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "needs exclusive delegated cgroup; run via the systemd-run runner in tests/bundle_security_containment.rs"]
-    async fn claims_list_every_claim_and_claims_at_finds_them_without_a_pool() {
+    async fn claims_list_every_claim_whatever_the_capacity() {
         let fx = Fixture::new();
-        let work_root = fx.root.join("data");
-        assert!(
-            WorktreePool::claims_at(&work_root)
-                .expect("scan")
-                .is_empty()
-        );
         let pool = fx.pool("repo1", "trusted", 2);
+        assert!(pool.claims().await.expect("claims").is_empty());
         let bound = pool.acquire("d1", &fx.sha).await.expect("acquire");
         let run = pool.bind_run(&bound).await.expect("bind");
         let unbound = pool.acquire("d2", &fx.sha).await.expect("acquire");
@@ -955,15 +913,6 @@ mod tests {
                 },
             ]
         );
-        let mut owners = WorktreePool::claims_at(&work_root).expect("scan");
-        owners.sort();
-        assert_eq!(
-            owners,
-            [
-                pool.root.join(owner_name(bound.index)),
-                pool.root.join(owner_name(unbound.index))
-            ]
-        );
 
         let narrower = fx.pool("repo1", "trusted", 1);
         assert_eq!(
@@ -974,17 +923,6 @@ mod tests {
         pool.release(bound, &exited(&run)).await.expect("release");
         pool.release_unbound(unbound).await.expect("release");
         assert!(pool.claims().await.expect("claims").is_empty());
-        assert!(
-            WorktreePool::claims_at(&work_root)
-                .expect("scan")
-                .is_empty()
-        );
-        assert_eq!(
-            WorktreePool::claims_at(&fx.root.join("absent"))
-                .expect_err("a missing work root")
-                .kind(),
-            std::io::ErrorKind::NotFound
-        );
     }
 
     #[tokio::test]

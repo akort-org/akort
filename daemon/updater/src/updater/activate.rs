@@ -63,10 +63,9 @@ pub struct ActivationPlan {
 }
 
 /// Where an activation stands; a preflight only runs while it reads `Preflight`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UpdateLockPhase {
-    #[default]
     Draining,
     Preflight,
     Committed,
@@ -83,31 +82,27 @@ pub struct UpdateLockState {
     pub started_at_ms: i64,
     /// The single commit point: false rolls back, true recovers forward.
     pub activation_committed: bool,
-    #[serde(default)]
     pub phase: UpdateLockPhase,
-    #[serde(default)]
+    #[serde(deserialize_with = "Option::deserialize")]
     pub preflight_pid: Option<u32>,
     pub pre_update_db_path: PathBuf,
-    #[serde(default)]
+    #[serde(deserialize_with = "Option::deserialize")]
     pub pre_update_db_sha256: Option<String>,
-    #[serde(default)]
+    #[serde(deserialize_with = "Option::deserialize")]
     pub pre_update_schema_version: Option<u32>,
     pub current_binary_path: PathBuf,
     pub prev_binary_path: PathBuf,
     pub candidate_binary_path: PathBuf,
     /// Set once `prev_binary_path` is durably verified and right before the candidate replaces the binary.
-    #[serde(default)]
     pub binary_swapped: bool,
-    #[serde(default)]
+    #[serde(deserialize_with = "Option::deserialize")]
     pub prev_binary_sha256: Option<String>,
-    #[serde(default)]
     pub db_restored: bool,
-    #[serde(default)]
     pub binary_restored: bool,
     pub handoff_path: PathBuf,
-    #[serde(default)]
+    #[serde(deserialize_with = "Option::deserialize")]
     pub handoff_sha256: Option<String>,
-    #[serde(default)]
+    #[serde(deserialize_with = "Option::deserialize")]
     pub last_error: Option<String>,
 }
 
@@ -1985,7 +1980,7 @@ mod tests {
         }
     }
 
-    const ACTIVE_STATE: &str = r#"{"revision":4,"policy":{"auto_check":true,"auto_stage":true,"channel":0,"drain_grace_secs":60,"manifest_url":null},"phase":5,"active_update_id":"upd-1","pending_target":1}"#;
+    const ACTIVE_STATE: &str = r#"{"revision":4,"cancel_epoch":0,"policy":{"auto_check":true,"auto_stage":true,"channel":0,"drain_grace_secs":60,"manifest_url":null},"phase":5,"available":null,"staged":null,"progress":null,"last_error":null,"last_checked_at_ms":null,"active_update_id":"upd-1","pending_target":1,"pending_desktop_handoff":null,"pending_daemon_activation":null,"pending_desktop_receipt":null}"#;
     const ENV: &str = "env-activate";
     const OLD_BINARY: &[u8] = b"#!/bin/sh\necho old\n";
     const NEW_BINARY: &[u8] = b"#!/bin/sh\necho new\n";
@@ -2511,6 +2506,30 @@ mod tests {
             handoff_path: fx.state_dir.join(UPDATE_RESUME_HANDOFF_FILE),
             handoff_sha256: None,
             last_error: None,
+        }
+    }
+
+    #[test]
+    fn a_lock_state_missing_any_field_is_refused() {
+        let fx = fixture("lock-fields");
+        write_update_lock_state(&fx.state_dir, &lock_state(&fx)).expect("write");
+        assert_eq!(
+            read_update_lock_state(&fx.state_dir).expect("read"),
+            Some(lock_state(&fx))
+        );
+        let written = serde_json::to_value(lock_state(&fx)).expect("json");
+        for key in written.as_object().expect("object").keys() {
+            let mut body = written.clone();
+            body.as_object_mut().expect("object").remove(key);
+            std::fs::write(fx.state_dir.join(UPDATE_LOCK_FILE), body.to_string()).expect("write");
+            assert!(
+                matches!(
+                    check_update_lock_for_launch(&fx.state_dir),
+                    Err(DaemonError::QuarantineRejected(_))
+                ),
+                "without {key}"
+            );
+            assert!(is_activation_locked(&fx.state_dir), "without {key}");
         }
     }
 

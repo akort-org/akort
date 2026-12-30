@@ -31,14 +31,14 @@ pub struct Fixture {
     host: TestHost,
 }
 
-fn open_daemon_at(
+fn open_daemon(
     host: &TestHost,
     root: &Path,
-    work: &str,
     clock: Option<Arc<dyn crate::BootClock>>,
 ) -> Arc<DaemonCore> {
-    std::fs::create_dir_all(root.join(work)).expect("work root");
-    let mut config = CoreConfig::new(root.join("state")).with_mesh_work_root(root.join(work));
+    let work = root.join("data/work");
+    std::fs::create_dir_all(&work).expect("work root");
+    let mut config = CoreConfig::new(root.join("state")).with_mesh_work_root(work);
     if let Some(clock) = clock {
         config = config.with_mesh_clock(clock);
     }
@@ -57,7 +57,7 @@ impl Fixture {
         std::fs::write(repo.join("a"), "1").expect("a");
         host_git(&repo, &["add", "-A"]);
         host_git(&repo, &["commit", "-q", "-m", "base"]);
-        let daemon = open_daemon_at(host, &root, "data/work", clock);
+        let daemon = open_daemon(host, &root, clock);
         let peer_key = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
         let pin = crate::PeerPin {
             env_id: PEER.into(),
@@ -93,10 +93,6 @@ impl Fixture {
     }
 
     pub fn reopen(self) -> Self {
-        self.reopen_at("data/work")
-    }
-
-    pub fn reopen_at(self, work: &str) -> Self {
         let Self {
             root,
             daemon,
@@ -106,7 +102,7 @@ impl Fixture {
         } = self;
         daemon.shutdown();
         drop(daemon);
-        let daemon = open_daemon_at(&host, &root.0, work, None);
+        let daemon = open_daemon(&host, &root.0, None);
         Self {
             root,
             daemon,
@@ -328,21 +324,6 @@ pub fn branch_request(worktree: &Path, include_untracked: bool) -> v1::DispatchB
 
 pub fn code(result: Result<Begun, Rejection>) -> Option<IssueCode> {
     result.expect_err("refused").code()
-}
-
-pub fn refusal(result: Result<(), MeshBootError>) -> CutoverRefusal {
-    match result {
-        Err(MeshBootError::Cutover(refusal)) => refusal,
-        other => panic!("expected a cutover refusal, got {other:?}"),
-    }
-}
-
-pub fn legacy_claim(work_root: &Path) -> PathBuf {
-    let pool = work_root.join("pools/repo/default");
-    std::fs::create_dir_all(&pool).expect("pool");
-    let claim = pool.join("pool-0.owner");
-    std::fs::write(&claim, "legacy").expect("claim");
-    claim
 }
 
 pub fn repo_common_dir(worktree: &Path) -> Result<PathBuf, DaemonError> {

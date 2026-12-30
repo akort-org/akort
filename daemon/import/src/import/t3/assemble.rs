@@ -64,16 +64,7 @@ pub(super) fn list(cx: &Source<'_>, candidates: Candidates) -> Listing {
     surveyed.into_listing()
 }
 
-/// One entry per id, empty for a thread `list` would not show.
-pub(super) fn load_all(
-    cx: &Source<'_>,
-    candidates: Candidates,
-    selection: &Selection<'_>,
-) -> Result<Vec<LoadedThreadTurns>, Rejection> {
-    Surveyed::read(cx, candidates).load(cx, selection)
-}
-
-/// Commit: what `list` and `load_all` return, from one survey.
+/// Commit: what `list` returns and one entry per selected id, empty for a thread not listed.
 pub(super) fn list_and_load(
     cx: &Source<'_>,
     candidates: Candidates,

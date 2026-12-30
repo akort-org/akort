@@ -1,14 +1,11 @@
 //! Process identity, liveness and runtime resource leases (compile, cargo-build, gpu) per host.
 
-use std::path::{Path, PathBuf};
-
 use akort_proto::v1;
 use akort_proto::v1::IssueCode;
 
 use crate::clock::ts;
 use crate::error::{invalid, issue, not_found, revision_conflict};
 use crate::mission::required;
-use crate::plan_engine::canonical_path;
 use crate::state::{DaemonState, ResourceMeta, ref_id};
 use crate::storage::{Accepted, Decision, Tx};
 use crate::telemetry::{GuardrailEvent, GuardrailKind};
@@ -652,31 +649,6 @@ impl ProcessHost for ProcfsHost {
     #[cfg(not(target_os = "linux"))]
     fn topology(&self, _pid: u32, _start_identity: &str) -> Option<Topology> {
         None
-    }
-}
-
-/// Umbrella worktree layout: one durable checkout per (repository, lane) under the host root.
-#[derive(Debug, Clone)]
-pub struct UmbrellaWorktree {
-    root: PathBuf,
-}
-
-impl UmbrellaWorktree {
-    pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
-    }
-
-    pub fn root(&self) -> &Path {
-        &self.root
-    }
-
-    pub fn lane_path(&self, repo_id: &str, lane_id: &str) -> Option<PathBuf> {
-        let repo = canonical_path(repo_id)?;
-        let lane = canonical_path(lane_id)?;
-        if repo.contains('/') || lane.contains('/') {
-            return None;
-        }
-        Some(self.root.join(repo).join(lane))
     }
 }
 

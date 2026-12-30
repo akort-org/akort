@@ -1171,15 +1171,6 @@ pub const MOBILE_CAPABILITY_KEYS: [&str; 9] = [
     "low_memory",
 ];
 
-/// The capability column keys, in the order of every `MobileHarnessRow.capabilities`.
-#[uniffi::export]
-pub fn mobile_capability_keys() -> Vec<String> {
-    MOBILE_CAPABILITY_KEYS
-        .iter()
-        .map(|k| (*k).to_owned())
-        .collect()
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct MobileHarnessRow {
     pub id: String,

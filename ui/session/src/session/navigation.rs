@@ -268,6 +268,13 @@ impl DesktopSession {
         cx.notify();
     }
 
+    pub fn open_create_project_flow(&mut self, cx: &mut Context<Self>) {
+        self.open_management(
+            Some(ManagementView::Onboarding(OnboardingStep::Project)),
+            cx,
+        );
+    }
+
     /// Leaves setup for good: it no longer opens by itself on this device.
     pub fn skip_setup(&mut self, cx: &mut Context<Self>) {
         self.save_setup_skipped(true, cx);

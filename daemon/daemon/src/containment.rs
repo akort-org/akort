@@ -16,8 +16,7 @@ pub mod egress {
     pub use akort_daemon_containment::containment::egress::{
         DnsResolver, EgressDenyReason, EgressPolicy, EgressProxyHandle, EgressResolveError,
         HostAddressProvider, IpCidr, ResolveFuture, SystemDnsResolver, SystemHostAddresses,
-        enumerate_host_ips, resolve_and_validate_pinned, spawn_egress_proxy,
-        try_enumerate_host_ips, validate_connect_target, validate_egress_ip,
-        validate_egress_target,
+        resolve_and_validate_pinned, spawn_egress_proxy, validate_connect_target,
+        validate_egress_ip, validate_egress_target,
     };
 }

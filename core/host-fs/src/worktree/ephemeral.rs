@@ -3,7 +3,6 @@
 //! Deterministic workspace keys and deleted ephemeral worktree path resolution.
 
 use std::collections::HashSet;
-use std::ffi::OsStr;
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
@@ -85,23 +84,6 @@ pub fn deterministic_cwd_project_key(cwd: &str) -> (String, String) {
         .filter(|s| !s.is_empty())
         .unwrap_or(cwd);
     (cwd_project_key_for_base(cwd, base), base.to_owned())
-}
-
-pub fn legacy_posix_cwd_project_key(cwd: &str) -> Option<String> {
-    let current_base = workspace_basename(cwd)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(cwd);
-    let legacy_base = Path::new(cwd)
-        .file_name()
-        .and_then(OsStr::to_str)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(cwd);
-    if legacy_base == current_base {
-        return None;
-    }
-    let key = cwd_project_key_for_base(cwd, legacy_base);
-    let (current_key, _) = deterministic_cwd_project_key(cwd);
-    (key != current_key).then_some(key)
 }
 
 fn split_normalized_path(norm: &str) -> Option<(&str, char, Vec<&str>)> {

@@ -391,31 +391,11 @@ describe("extractBoundIdFromResult", () => {
   const ok = (fields: Partial<ResultMessage>): ResultMessage =>
     ({ v: 1, type: "result", outcome: "ok", ...fields }) as ResultMessage;
 
-  it("reads binding.binding_id, receipt.binding_id and nested receipt.result.id", () => {
+  it("reads only binding.binding_id and handles absent/empty ids", () => {
     expect(extractBoundIdFromResult(ok({ binding: { ...binding, binding_id: "b-binding" } }))).toBe("b-binding");
-    expect(extractBoundIdFromResult(ok({ receipt: { binding_id: "b-receipt" } }))).toBe("b-receipt");
-    expect(
-      extractBoundIdFromResult({
-        v: 1,
-        type: "result",
-        outcome: "ok",
-        receipt: { result: { id: "b-ref", kind: "Binding" } },
-      }),
-    ).toBe("b-ref");
-  });
-
-  it("prefers binding.binding_id over receipt and handles absent/empty ids", () => {
-    expect(
-      extractBoundIdFromResult(ok({
-        binding: { ...binding, binding_id: "b-binding" },
-        receipt: { binding_id: "b-receipt" },
-      })),
-    ).toBe("b-binding");
     expect(extractBoundIdFromResult(ok({ result: { ok: true } }))).toBeNull();
-    expect(extractBoundIdFromResult(ok({ receipt: {} }))).toBeNull();
     expect(extractBoundIdFromResult(ok({ binding: { ...binding, binding_id: "" } }))).toBeNull();
-    expect(extractBoundIdFromResult(ok({ receipt: { result: { id: "" } } }))).toBeNull();
-    expect(extractBoundIdFromResult(ok({ receipt: { result: "not-an-object" } }))).toBeNull();
+    expect(extractBoundIdFromResult(ok({ receipt: { binding_id: "b-receipt", result: { id: "b-ref" } } }))).toBeNull();
   });
 
   it("returns null for non-ok results that do not carry a binding", () => {

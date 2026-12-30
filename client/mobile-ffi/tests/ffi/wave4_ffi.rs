@@ -1097,8 +1097,10 @@ fn bounded_transcript_reads_project_pages_and_propagate_strict_rejection() {
     });
     let (session, _) = fake_session(state.clone());
     let page = session
-        .list_transcript_bounded(
+        .list_transcript_page(
             THREAD_MAP_VIEW.to_owned(),
+            10,
+            String::new(),
             Some(3),
             None,
             Some(1500),
@@ -1117,7 +1119,15 @@ fn bounded_transcript_reads_project_pages_and_propagate_strict_rejection() {
     );
 
     assert!(matches!(
-        session.list_transcript_bounded(THREAD_MAP_VIEW.to_owned(), Some(1), Some(2), None, None),
+        session.list_transcript_page(
+            THREAD_MAP_VIEW.to_owned(),
+            10,
+            String::new(),
+            Some(1),
+            Some(2),
+            None,
+            None
+        ),
         Err(MobileError::InvalidArgument { .. })
     ));
 
@@ -1129,7 +1139,15 @@ fn bounded_transcript_reads_project_pages_and_propagate_strict_rejection() {
         ..Default::default()
     });
     assert!(matches!(
-        session.list_transcript_bounded(THREAD_MAP_VIEW.to_owned(), None, Some(1), None, None),
+        session.list_transcript_page(
+            THREAD_MAP_VIEW.to_owned(),
+            10,
+            String::new(),
+            None,
+            Some(1),
+            None,
+            None
+        ),
         Err(MobileError::InvalidArgument { .. })
     ));
 }
@@ -1260,13 +1278,14 @@ fn design_gate_attach_approve_revise_waive_against_shadow() {
         },
     );
     let node = NODE_MAP_VIEW.to_owned();
-    let attached = session
-        .attach_design_path(node.clone(), path.to_owned(), digest.clone())
+    let attached = tokio::runtime::Runtime::new()
+        .unwrap()
+        .block_on(session.store().attach_design_path(&node, path, &digest))
         .unwrap();
     assert!(
         matches!(
-            attached.phase,
-            MobileReceiptPhase::Completed | MobileReceiptPhase::Accepted
+            attached.phase(),
+            v1::ReceiptPhase::Completed | v1::ReceiptPhase::Accepted
         ),
         "{attached:?}"
     );
@@ -1332,17 +1351,6 @@ fn design_gate_attach_approve_revise_waive_against_shadow() {
     assert!(is_completed(&waived), "{waived:?}");
     let gate = session.refresh_design_gate(node.clone()).unwrap();
     assert_eq!(gate.state, MobileDesignGateState::Waived);
-
-    let external = session
-        .attach_design_external(node, "figma://file/abc".to_owned(), "e".repeat(64))
-        .unwrap();
-    assert!(
-        matches!(
-            external.phase,
-            MobileReceiptPhase::Completed | MobileReceiptPhase::Accepted
-        ),
-        "{external:?}"
-    );
 }
 
 #[test]
@@ -1525,23 +1533,8 @@ fn roi_summary_and_delegation_efficiency_come_from_the_client() {
     assert_eq!(snap.mission_roi_summaries[0], summary);
     let store_value = session.store().snapshot().delegation_efficiency();
     assert_eq!(
-        session.delegation_efficiency(None, None, None, None),
+        session.snapshot().delegation_efficiency,
         MobileDelegationEfficiency::from(store_value)
-    );
-    let scoped = session.store().snapshot().delegation_efficiency_scoped(
-        Some(MISSION_LIVE),
-        None,
-        None,
-        Some(HARNESS_CODEX),
-    );
-    assert_eq!(
-        session.delegation_efficiency(
-            Some(MISSION_LIVE.to_owned()),
-            None,
-            None,
-            Some(HARNESS_CODEX.to_owned())
-        ),
-        MobileDelegationEfficiency::from(scoped)
     );
     assert!(matches!(
         session.refresh_mission_roi(String::new()),
@@ -1911,7 +1904,7 @@ fn offline_outbox_entries_can_be_edited_and_cancelled() {
 
     assert!(session.cancel_outbox_entry(id.clone()).unwrap());
     assert!(!session.cancel_outbox_entry(id).unwrap());
-    assert_eq!(session.outbox_pending_count(), 0);
+    assert_eq!(session.storage().offline_pending_count(session.scope()), 0);
     session
         .wait_until(|s| s.outbox.is_empty(), TIMEOUT)
         .unwrap();
@@ -2007,26 +2000,12 @@ fn offline_guard_rejects_every_wave4_remote_action() {
             session.refresh_tab_bindings(None).err(),
         ),
         (
-            "list_transcript_bounded",
-            session
-                .list_transcript_bounded(s(), None, None, None, None)
-                .err(),
-        ),
-        (
             "fetch_artifact",
             session.fetch_artifact(s(), s(), None).err(),
         ),
         (
             "refresh_design_gate",
             session.refresh_design_gate(s()).err(),
-        ),
-        (
-            "attach_design_path",
-            session.attach_design_path(s(), s(), s()).err(),
-        ),
-        (
-            "attach_design_external",
-            session.attach_design_external(s(), s(), s()).err(),
         ),
         (
             "approve_design",
@@ -2271,7 +2250,7 @@ fn outbox_edit_and_cancel_are_refused_while_flush_owns_the_entry() {
     assert!(staged.iter().any(|chunk| chunk == b"original body"));
     assert!(!staged.iter().any(|chunk| chunk == b"edited body"));
     drop(staged);
-    assert_eq!(session.outbox_pending_count(), 0);
+    assert_eq!(session.storage().offline_pending_count(session.scope()), 0);
     assert!(!session.cancel_outbox_entry(id).unwrap(), "already sent");
 }
 
@@ -2453,10 +2432,8 @@ fn discard_retired_intents_with_no_ids_keeps_the_warning_until_ids_are_passed() 
     };
     let storage = MobileDeviceStorage::file_backed(dir.clone()).unwrap();
     let queued = storage
-        .enqueue_offline_queue(&scope, "thread-1", "queued under the old enrollment")
+        .enqueue_offline_queue_fenced(&scope, "thread-1", "queued under the old enrollment", 0, 0)
         .unwrap();
-    let mut keys = vec![0u8; 65];
-    keys[0] = 1;
     let hosts_json = serde_json::json!({
         env: {
             "env_id": env,
@@ -2467,11 +2444,13 @@ fn discard_retired_intents_with_no_ids_keeps_the_warning_until_ids_are_passed() 
             "rotation_record": Vec::<u8>::new(),
             "rotation_signature": Vec::<u8>::new(),
             "scopes": ["read"],
-            "bearer": null,
             "paired_at_ms": 1,
             "needs_reconfirm": false,
             "modes": { "coordination_url": null, "public": null, "order": ["Direct"] },
-            "enrollment_keys": keys,
+            "rotation_seq": 0,
+            "current_not_after_ms": 0,
+            "coord": null,
+            "device_ed25519_pub": vec![0u8; 32],
             "retired_device_ids": ["device-retired-old"]
         }
     });
@@ -2489,7 +2468,14 @@ fn discard_retired_intents_with_no_ids_keeps_the_warning_until_ids_are_passed() 
         Box::new(InMemorySecretStore::new()),
     )
     .unwrap();
-    assert_eq!(hosts.host(env.to_owned()).unwrap().retired_intent_count, 1);
+    assert_eq!(
+        hosts
+            .host(env.to_owned())
+            .unwrap()
+            .unwrap()
+            .retired_intent_count,
+        Some(1)
+    );
     let before = hosts.retired_intents(env.to_owned()).unwrap();
     assert_eq!(before.len(), 1);
     assert_eq!(before[0].client_request_id, queued.client_request_id);
@@ -2501,7 +2487,14 @@ fn discard_retired_intents_with_no_ids_keeps_the_warning_until_ids_are_passed() 
         0
     );
     assert_eq!(hosts.retired_intents(env.to_owned()).unwrap(), before);
-    assert_eq!(hosts.host(env.to_owned()).unwrap().retired_intent_count, 1);
+    assert_eq!(
+        hosts
+            .host(env.to_owned())
+            .unwrap()
+            .unwrap()
+            .retired_intent_count,
+        Some(1)
+    );
 
     let ids = before.into_iter().map(|e| e.client_request_id).collect();
     assert_eq!(
@@ -2509,7 +2502,14 @@ fn discard_retired_intents_with_no_ids_keeps_the_warning_until_ids_are_passed() 
         1
     );
     assert!(hosts.retired_intents(env.to_owned()).unwrap().is_empty());
-    assert_eq!(hosts.host(env.to_owned()).unwrap().retired_intent_count, 0);
+    assert_eq!(
+        hosts
+            .host(env.to_owned())
+            .unwrap()
+            .unwrap()
+            .retired_intent_count,
+        Some(0)
+    );
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -2542,7 +2542,7 @@ fn harness_rows_project_status_and_canonical_capability_columns() {
         ("codex", 4, "Codex", MobileHarnessConnection::Available)
     );
     assert_eq!((row.model_count, row.account_count), (3, 2));
-    assert_eq!(mobile_capability_keys().len(), 9);
+    assert_eq!(MOBILE_CAPABILITY_KEYS.len(), 9);
     assert_eq!(row.capabilities, vec![MobileCapabilitySupport::Unknown; 9]);
 
     let session = shadow_session();
@@ -2692,7 +2692,7 @@ fn restore_settling_a_queued_send_never_leaves_an_editable_row() {
     assert!(receipts.iter().any(|r| r.client_request_id == id));
     assert_eq!(*state.delivered.lock(), 1, "delivered exactly once");
     assert!(!session.storage().has_pending_intent(&scope, &id));
-    assert_eq!(session.outbox_pending_count(), 0);
+    assert_eq!(session.storage().offline_pending_count(session.scope()), 0);
     assert!(matches!(
         session.edit_outbox_entry(id.clone(), "after".to_owned()),
         Err(MobileError::NotFound { .. })
@@ -2713,7 +2713,7 @@ fn clearing_an_unclaimed_intent_retires_its_queued_row_in_the_same_write() {
     let storage = MobileDeviceStorage::in_memory();
     let scope = test_scope();
     let entry = storage
-        .enqueue_offline_queue(&scope, THREAD_COORDINATOR, "settled elsewhere")
+        .enqueue_offline_queue_fenced(&scope, THREAD_COORDINATOR, "settled elsewhere", 0, 0)
         .unwrap();
     let id = entry.client_request_id;
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -2851,7 +2851,7 @@ fn partially_settled_restore_retires_the_delivered_row_and_guards_the_rest() {
     session.flush_outbox().unwrap();
     assert_eq!(*state.delivered.lock(), 2);
     assert!(!session.storage().has_pending_intent(&scope, &failing));
-    assert_eq!(session.outbox_pending_count(), 0);
+    assert_eq!(session.storage().offline_pending_count(session.scope()), 0);
 }
 
 #[test]
@@ -3070,7 +3070,7 @@ fn suspend_resume_and_fenced_outbox_auto_flush() {
         )
         .unwrap();
     assert_eq!(pending.phase, MobileReceiptPhase::PendingOffline);
-    assert_eq!(session.outbox_pending_count(), 1);
+    assert_eq!(session.storage().offline_pending_count(session.scope()), 1);
 
     // Resuming re-establishes sync and automatically flushes the fenced outbox entry.
     session.resume().unwrap();
@@ -3081,7 +3081,7 @@ fn suspend_resume_and_fenced_outbox_auto_flush() {
             TIMEOUT,
         )
         .unwrap();
-    assert_eq!(session.outbox_pending_count(), 0);
+    assert_eq!(session.storage().offline_pending_count(session.scope()), 0);
     assert_eq!(*state.delivered.lock(), 1);
 
     let wire = state.queued.lock().pop().expect("wire queue request");
@@ -3100,13 +3100,15 @@ fn reconnect_after_transport_drop_auto_flushes_outbox() {
     *state.sync_fail_next.lock() = 1;
     session
         .storage()
-        .enqueue_offline_queue(
+        .enqueue_offline_queue_fenced(
             session.scope(),
             THREAD_COORDINATOR,
             "queued during link drop",
+            0,
+            0,
         )
         .unwrap();
-    assert_eq!(session.outbox_pending_count(), 1);
+    assert_eq!(session.storage().offline_pending_count(session.scope()), 1);
 
     session.store().reconnect_now();
     if let Err(err) = session.wait_until(
@@ -3116,13 +3118,13 @@ fn reconnect_after_transport_drop_auto_flushes_outbox() {
         panic!(
             "wait_until failed ({err:?}): conn={:?} pending={} sync_fail_next={} delivered={} queued={}",
             session.snapshot().connection,
-            session.outbox_pending_count(),
+            session.storage().offline_pending_count(session.scope()),
             *state.sync_fail_next.lock(),
             *state.delivered.lock(),
             state.queued.lock().len(),
         );
     }
-    assert_eq!(session.outbox_pending_count(), 0);
+    assert_eq!(session.storage().offline_pending_count(session.scope()), 0);
     assert_eq!(*state.delivered.lock(), 1);
     session.close();
 }

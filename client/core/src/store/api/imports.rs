@@ -28,14 +28,6 @@ impl AkortStore {
     }
 
     pub fn refresh_imports(&self) -> Rpc<PagedList<v1::ImportManifest>> {
-        self.list_imports_page(None)
-    }
-
-    pub fn refresh_imports_from(&self, page_token: &str) -> Rpc<PagedList<v1::ImportManifest>> {
-        self.list_imports_page(Some(page_token.to_owned()))
-    }
-
-    fn list_imports_page(&self, start: Option<String>) -> Rpc<PagedList<v1::ImportManifest>> {
         let inner = self.inner.clone();
         let window = self.list_window();
         Box::pin(async move {
@@ -44,7 +36,7 @@ impl AkortStore {
             let listed = collect_pages(
                 MAX_LIST_PAGES,
                 v1::ImportManifest::MAX_ROWS,
-                start.as_deref(),
+                None,
                 |token, size| {
                     let call = client.list_imports(v1::ListImportsRequest {
                         window: Some(window(token, size)),
@@ -58,29 +50,13 @@ impl AkortStore {
                 generation,
                 |v| &mut v.import_manifests,
                 listed,
-                start.is_none(),
+                true,
             ))
         })
     }
 
-    /// Lists one manifest's items; only a complete listing from the first page replaces that manifest's cached items.
+    /// Lists one manifest's items; only a complete listing replaces that manifest's cached items.
     pub fn import_items(&self, manifest_ref: v1::Ref) -> Rpc<PagedList<v1::ImportItem>> {
-        self.list_import_items_page(manifest_ref, None)
-    }
-
-    pub fn import_items_from(
-        &self,
-        manifest_ref: v1::Ref,
-        page_token: &str,
-    ) -> Rpc<PagedList<v1::ImportItem>> {
-        self.list_import_items_page(manifest_ref, Some(page_token.to_owned()))
-    }
-
-    fn list_import_items_page(
-        &self,
-        manifest_ref: v1::Ref,
-        start: Option<String>,
-    ) -> Rpc<PagedList<v1::ImportItem>> {
         let inner = self.inner.clone();
         let manifest_id = manifest_ref.id.clone();
         let request = list_import_items_request(self.window(), manifest_ref);
@@ -91,7 +67,7 @@ impl AkortStore {
             let mut listed = collect_pages(
                 MAX_LIST_PAGES,
                 v1::ImportItem::MAX_ROWS,
-                start.as_deref(),
+                None,
                 |token, size| {
                     let call = client.list_import_items(v1::ListImportItemsRequest {
                         window: with_page(request.window.clone(), token, size),
@@ -118,7 +94,7 @@ impl AkortStore {
             view.rejected_malformed_events = view
                 .rejected_malformed_events
                 .saturating_add((before - rows.len()) as u64);
-            if start.is_none() && listed.complete {
+            if listed.complete {
                 view.replace_manifest_items(&manifest_id, rows.clone());
             } else {
                 for row in rows.iter().cloned() {

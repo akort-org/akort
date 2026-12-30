@@ -301,15 +301,6 @@ impl CameraTween {
         }
     }
 
-    pub fn with_duration(from: Camera, to: Camera, started_at: Instant, duration_ms: u64) -> Self {
-        Self {
-            from,
-            to,
-            started_at,
-            duration_ms,
-        }
-    }
-
     pub fn sample(&self, now: Instant) -> (Camera, bool) {
         if self.duration_ms == 0 {
             return (self.to, true);

@@ -9,7 +9,7 @@ use crate::error::Rejection;
 use crate::mesh::DispatchState;
 use crate::mesh::dispatch::test_support::*;
 use crate::mesh::dispatch::{
-    Begin, DispatcherConfig, S8EditFence, begin_dispatch, boot_reconcile, install, mesh_cutover,
+    Begin, DispatcherConfig, S8EditFence, begin_dispatch, boot_reconcile, install,
     resolve_dispatch_worktree,
 };
 use crate::mesh_rpc::service::dispatch_branch;
@@ -24,10 +24,6 @@ async fn fixture() -> OnDaemon<Fixture> {
 impl OnDaemon<Fixture> {
     fn reopen(self) -> Self {
         self.reopen_by(Fixture::reopen)
-    }
-
-    fn reopen_at(self, work: &str) -> Self {
-        self.reopen_by(|fixture| fixture.reopen_at(work))
     }
 }
 
@@ -139,18 +135,4 @@ async fn persisted_worktree_survives_reopen() {
         repo_common_dir(&resolved).expect("common"),
         fx.repo.join(".git")
     );
-}
-
-#[tokio::test]
-async fn cutover_inspects_a_previous_work_root() {
-    let fx = fixture().await;
-    let claim = legacy_claim(&fx.root.0.join("data/work"));
-    let fx = fx.reopen_at("data/work-b");
-    let refused = refusal(mesh_cutover(&fx.daemon).await);
-    assert_eq!(
-        refused.fs_blockers,
-        vec![claim.to_string_lossy().into_owned()],
-        "root A's claim is found although the daemon now runs on root B"
-    );
-    assert_eq!(refused.total, 1);
 }

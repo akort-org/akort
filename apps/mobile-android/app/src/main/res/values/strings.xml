@@ -78,6 +78,7 @@
     <string name="inbox_retired_discard_confirm">Discard retired intents</string>
     <string name="inbox_retired_fetch_failed">Failed to load retired intents: %1$s</string>
     <string name="inbox_retired_retry">Retry</string>
+    <string name="inbox_retired_unreadable">Retired intents on %1$s could not be read; unsent messages may exist.</string>
 
     <plurals name="queued_messages_count">
         <item quantity="one">%d queued message</item>

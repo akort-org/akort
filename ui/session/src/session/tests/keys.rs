@@ -85,7 +85,7 @@ fn canonical_thread_link_and_view_stem_contracts() {
         "akort://mission/mission-live-courier/agent/agent-map-view/thread/thread-map-view"
     );
     assert_eq!(AgentAction::ALL.len(), 10);
-    assert_eq!(VIEW_STEMS.len(), 72);
+    assert_eq!(VIEW_STEMS.len(), 62);
     assert!(VIEW_STEMS.contains(&"imports"));
     assert!(VIEW_STEMS.contains(&"131-inline-agent-chat"));
     assert!(VIEW_STEMS.contains(&"102-veteran"));
@@ -94,7 +94,7 @@ fn canonical_thread_link_and_view_stem_contracts() {
     assert!(VIEW_STEMS.contains(&"w2-new-thread-popover"));
     assert!(VIEW_STEMS.contains(&"w2-context-handoff"));
     assert!(VIEW_STEMS.contains(&"w2-account-popover"));
-    assert!(VIEW_STEMS.contains(&"w2-environments-3mode"));
+    assert!(VIEW_STEMS.contains(&"settings-machines"));
     assert!(VIEW_STEMS.contains(&"w2-portrait"));
     assert!(VIEW_STEMS.contains(&"w2-4k"));
     assert!(VIEW_STEMS.contains(&"w2-onboarding-connect"));

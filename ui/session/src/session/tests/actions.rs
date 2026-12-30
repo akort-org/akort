@@ -71,7 +71,7 @@ fn wave2_view_stems_toasts_and_staged_handoff_lifecycle(cx: &mut gpui::TestAppCo
         s.apply_initial_view("w2-account-popover").unwrap();
         assert!(s.account_popover_open);
 
-        s.apply_initial_view("w2-environments-3mode").unwrap();
+        s.apply_initial_view("settings-machines").unwrap();
         assert!(s.settings_open && s.active_management.is_none());
         assert_eq!(s.settings_page, SettingsPage::Machines);
 

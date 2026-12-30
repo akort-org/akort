@@ -142,7 +142,7 @@ fn observer_receives_updates_and_stops_cleanly_on_close() {
 
     // Mutate after close and verify zero stale emissions.
     session.set_offline(false);
-    session.set_draft(THREAD_COORDINATOR.to_owned(), "after close".to_owned());
+    session.store().set_draft(THREAD_COORDINATOR, "after close");
     assert!(rx.recv_timeout(Duration::from_millis(50)).is_err());
     assert_eq!(count.load(Ordering::SeqCst), count_at_close);
 
@@ -333,11 +333,6 @@ fn uniffi_connect_constructor_and_typed_actions() {
         .find(|m| m.id == MISSION_LIVE)
         .expect("live mission present")
         .revision;
-
-    let search = session
-        .search("courier".to_owned(), 20, String::new())
-        .unwrap();
-    assert!(!search.hits.is_empty());
 
     let answer = session
         .answer_request(

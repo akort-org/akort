@@ -35,7 +35,6 @@ mod mission {
     pub(crate) use akort_daemon_kernel::ledger::required;
 }
 mod plan_engine {
-    pub(crate) use akort_daemon_kernel::fsutil::canonical_path;
     pub(crate) use akort_daemon_kernel::ledger::is_node_archived;
 }
 #[cfg(unix)]

@@ -332,6 +332,46 @@ fn resolve_shim_binary(
     Ok(is_executable_file(&canonical).then_some(canonical))
 }
 
+/// Refuses a release start without a resolved shim; a debug build gets the warning to log instead.
+#[cfg(unix)]
+fn check_shim_present(
+    shim: Option<&std::path::Path>,
+    exe: &std::path::Path,
+    debug_build: bool,
+) -> Result<Option<String>, String> {
+    if shim.is_some() {
+        return Ok(None);
+    }
+    let missing = format!(
+        "{} is not set and there is no executable {}",
+        akort_shim::ENV_SHIM_BIN,
+        exe.with_file_name(akort_shim::BINARY_NAME).display()
+    );
+    if debug_build {
+        return Ok(Some(format!(
+            "{missing}: this debug build runs workers without daemon-restart continuity; a release build refuses to start"
+        )));
+    }
+    Err(format!(
+        "akortd: {missing}: install {} next to akortd or set {} to its path",
+        akort_shim::BINARY_NAME,
+        akort_shim::ENV_SHIM_BIN
+    ))
+}
+
+/// Resolves the shim of a start or an update preflight; only a start logs the debug-build warning.
+#[cfg(unix)]
+fn require_shim(mut args: Args, exe: &std::path::Path, debug_build: bool) -> Result<Args, String> {
+    args.shim_binary = resolve_shim_binary(args.shim_binary.as_deref(), exe)?;
+    let warning = check_shim_present(args.shim_binary.as_deref(), exe, debug_build)?;
+    if let Some(warning) = warning
+        && !args.update_preflight
+    {
+        tracing::warn!(code = "shim_missing_debug_build", "{warning}");
+    }
+    Ok(args)
+}
+
 #[cfg(unix)]
 #[derive(Debug, PartialEq, Eq)]
 enum ShimCallError {
@@ -1460,7 +1500,18 @@ fn main() -> ExitCode {
         )
         .with_writer(std::io::stderr)
         .init();
+    // Read once, before any update can swap the binary: afterwards Linux reports the unlinked inode as "<path> (deleted)".
+    let install_path = match std::env::current_exe() {
+        Ok(path) => path,
+        Err(error) => {
+            eprintln!("akortd: cannot locate the akortd binary: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
     let parsed = parse(std::env::args().skip(1), |name| std::env::var_os(name));
+    // Ahead of the preflight, so an update to an akortd that could not start is never committed.
+    #[cfg(unix)]
+    let parsed = parsed.and_then(|args| require_shim(args, &install_path, cfg!(debug_assertions)));
     if let Ok(args) = &parsed
         && args.update_preflight
     {
@@ -1485,24 +1536,12 @@ fn main() -> ExitCode {
             }
         };
     }
-    // Read once, before any update can swap the binary: afterwards Linux reports the unlinked inode as "<path> (deleted)".
-    let install_path = match std::env::current_exe() {
-        Ok(path) => path,
-        Err(error) => {
-            eprintln!("akortd: cannot locate the akortd binary: {error}");
-            return ExitCode::FAILURE;
-        }
-    };
     let (args, providers) = match parsed
         .and_then(|mut args| {
             if args.mcp_bridge.is_none() {
                 args.mcp_bridge = sibling_bridge(&install_path);
             }
             args.mcp_bridge = args.mcp_bridge.take().map(normalize_bridge).transpose()?;
-            #[cfg(unix)]
-            {
-                args.shim_binary = resolve_shim_binary(args.shim_binary.as_deref(), &install_path)?;
-            }
             args.user_home =
                 absolute_user_home(akort_daemon_routing::routing::accounts::env_user_home());
             Ok(args)
@@ -1521,14 +1560,6 @@ fn main() -> ExitCode {
     if args.mcp_bridge.is_none() {
         tracing::warn!(
             "no --mcp-bridge / {MCP_BRIDGE_ENV} and no {BRIDGE_BINARY} next to akortd: claude sessions refuse to launch"
-        );
-    }
-    #[cfg(unix)]
-    if args.shim_binary.is_none() {
-        tracing::warn!(
-            "no {} and no {} next to akortd: falling back to legacy direct mode without daemon-restart worker continuity",
-            akort_shim::ENV_SHIM_BIN,
-            akort_shim::BINARY_NAME
         );
     }
     let (outcome, desktops) = if args.tray {
@@ -4184,7 +4215,7 @@ mod tests {
             pid: 1,
             started_at_ms: 0,
             activation_committed: false,
-            phase: Default::default(),
+            phase: akort_daemon::updater::activate::UpdateLockPhase::Draining,
             preflight_pid: None,
             pre_update_db_path: PathBuf::new(),
             pre_update_db_sha256: None,
@@ -4581,7 +4612,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn shim_binary_resolution_handles_env_invalid_sibling_and_fallback() {
+    fn shim_binary_resolution_handles_env_invalid_and_sibling() {
         use std::os::unix::fs::PermissionsExt;
 
         let dir = temp_state_dir("shim-resolve");
@@ -4633,7 +4664,7 @@ mod tests {
         assert_eq!(
             resolve_shim_binary(None, &exe_without_sibling).unwrap(),
             None,
-            "missing sibling falls back to legacy direct mode"
+            "a missing sibling resolves to no shim"
         );
 
         let non_exec_sibling = empty_dir.join(akort_shim::BINARY_NAME);
@@ -4659,6 +4690,62 @@ mod tests {
         });
         assert_eq!(settings.shim_binary, resolved);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_release_build_refuses_to_start_without_a_shim_and_a_debug_build_warns() {
+        let exe = std::path::Path::new("/opt/akort/bin/akortd");
+        let sibling = "/opt/akort/bin/akort-shim";
+
+        let refusal = check_shim_present(None, exe, false).unwrap_err();
+        assert!(refusal.contains("AKORT_SHIM_BIN"), "{refusal}");
+        assert!(refusal.contains(sibling), "{refusal}");
+
+        let warning = check_shim_present(None, exe, true)
+            .unwrap()
+            .expect("a debug build warns");
+        assert!(warning.contains("AKORT_SHIM_BIN"), "{warning}");
+        assert!(warning.contains(sibling), "{warning}");
+        assert!(warning.contains("debug build"), "{warning}");
+
+        for debug_build in [false, true] {
+            assert_eq!(
+                check_shim_present(Some(std::path::Path::new(sibling)), exe, debug_build),
+                Ok(None)
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_update_preflight_and_a_start_share_the_shim_rule() {
+        let dir = temp_state_dir("shim-rule");
+        let exe = dir.join("akortd");
+        let missing = dir.join("missing-shim");
+        for flags in [
+            &["--state-dir", S_DIR][..],
+            &["--state-dir", S_DIR, "--update-preflight"][..],
+        ] {
+            let parsed = || parse(args(flags), no_env).expect("parse");
+            let refusal = require_shim(parsed(), &exe, false)
+                .err()
+                .expect("a release build refuses a missing shim");
+            assert!(refusal.contains("AKORT_SHIM_BIN"), "{flags:?}: {refusal}");
+            assert!(require_shim(parsed(), &exe, true).is_ok(), "{flags:?}");
+
+            for debug_build in [false, true] {
+                let invalid = Args {
+                    shim_binary: Some(missing.clone()),
+                    ..parsed()
+                };
+                assert!(
+                    require_shim(invalid, &exe, debug_build).is_err(),
+                    "{flags:?}: an invalid AKORT_SHIM_BIN is refused in every build"
+                );
+            }
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

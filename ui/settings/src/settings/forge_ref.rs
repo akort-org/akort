@@ -130,10 +130,6 @@ pub fn format_forge_cli_command(source: &ForgeCredentialSourceView) -> Option<St
     }
 }
 
-pub fn forge_ref_helper_error(raw: &str) -> Option<String> {
-    parse_forge_credential_ref(raw).err()
-}
-
 pub fn forge_ref_cli_command(raw: &str) -> Result<String, String> {
     let source = parse_forge_credential_ref(raw)?;
     format_forge_cli_command(&source).ok_or_else(|| REF_FORMAT.to_owned())

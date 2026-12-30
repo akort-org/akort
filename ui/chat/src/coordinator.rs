@@ -120,15 +120,6 @@ pub fn resolve_composer_target(session: &DesktopSession, root_id: &str) -> Agent
         })
 }
 
-/// Fills `layout.coordinator`; children use `jump_strip`, `reading_column` and `composer`.
-pub fn render_coordinator(
-    session: &DesktopSession,
-    layout: &LayoutRects,
-    cx: &mut Context<DesktopSession>,
-) -> AnyElement {
-    render_coordinator_with_state(session, layout, None, cx)
-}
-
 /// Renders Coordinator with optional interactive view-local state (expanded batches, queue editor, jump filter).
 pub fn render_coordinator_with_state(
     session: &DesktopSession,

@@ -270,10 +270,6 @@ fn save_prior_focus(
     }
 }
 
-pub fn open_lightbox(item: MediaPreviewItem, cx: &mut App) {
-    open_lightbox_for_window(None, item, cx);
-}
-
 pub fn open_lightbox_for_window(window_id: Option<WindowId>, item: MediaPreviewItem, cx: &mut App) {
     let entry = overlay_entry_mut(cx, window_id);
     let mut lightbox = LightboxState::new(item);
@@ -300,10 +296,6 @@ pub fn open_lightbox_in_window(
         save_prior_focus(entry, current_focus, overlay_handle.as_ref());
     }
     open_lightbox_for_window(window_id, item, cx);
-}
-
-pub fn open_swipe_diff(before: MediaPreviewItem, after: MediaPreviewItem, cx: &mut App) {
-    open_swipe_diff_for_window(None, before, after, cx);
 }
 
 pub fn open_swipe_diff_for_window(
@@ -334,10 +326,6 @@ pub fn open_swipe_diff_in_window(
         save_prior_focus(entry, current_focus, overlay_handle.as_ref());
     }
     open_swipe_diff_for_window(window_id, before, after, cx);
-}
-
-pub fn close_media_overlays(cx: &mut App) {
-    close_media_overlays_for_window(None, cx);
 }
 
 pub fn close_media_overlays_for_window(window_id: Option<WindowId>, cx: &mut App) {
@@ -374,10 +362,6 @@ pub fn close_media_overlays_in_window(
     } else if overlay_handle.is_some_and(|handle| handle.is_focused(window)) {
         window.blur(cx);
     }
-}
-
-pub fn is_media_overlay_open(cx: &App) -> bool {
-    is_media_overlay_open_for_window(None, cx)
 }
 
 pub fn is_media_overlay_open_for_window(window_id: Option<WindowId>, cx: &App) -> bool {
@@ -1218,13 +1202,6 @@ fn render_swipe_diff(
         .into_any_element()
 }
 
-pub fn render_active_media_overlay(
-    bump: f32,
-    cx: &mut Context<DesktopSession>,
-) -> Option<AnyElement> {
-    render_active_media_overlay_for_window(None, bump, cx)
-}
-
 pub fn render_active_media_overlay_for_window(
     window_id: Option<WindowId>,
     bump: f32,
@@ -1435,9 +1412,9 @@ mod tests {
             _window: &mut gpui::Window,
             cx: &mut Context<Self>,
         ) -> impl IntoElement {
-            let overlay = self
-                .session
-                .update(cx, |_, cx| render_active_media_overlay(0.0, cx));
+            let overlay = self.session.update(cx, |_, cx| {
+                render_active_media_overlay_for_window(None, 0.0, cx)
+            });
             div().relative().size_full().bg(theme::BG).children(overlay)
         }
     }
@@ -1480,10 +1457,10 @@ mod tests {
     #[gpui::test]
     fn overlay_helpers_render_and_close(cx: &mut TestAppContext) {
         let (_host, mut vcx) = open_host(cx);
-        assert!(!vcx.update(|_, cx| is_media_overlay_open(cx)));
+        assert!(!vcx.update(|_, cx| is_media_overlay_open_for_window(None, cx)));
 
-        vcx.update(|_, cx| open_lightbox(item("shot", 800, 600), cx));
-        assert!(vcx.update(|_, cx| is_media_overlay_open(cx)));
+        vcx.update(|_, cx| open_lightbox_for_window(None, item("shot", 800, 600), cx));
+        assert!(vcx.update(|_, cx| is_media_overlay_open_for_window(None, cx)));
         vcx.run_until_parked();
         let state = vcx.update(|_, cx| {
             let lightbox = cx
@@ -1495,11 +1472,13 @@ mod tests {
         });
         assert_eq!(state, (1.0, "shot".to_owned()));
 
-        vcx.update(|_, cx| open_swipe_diff(item("a", 100, 100), item("b", 100, 100), cx));
+        vcx.update(|_, cx| {
+            open_swipe_diff_for_window(None, item("a", 100, 100), item("b", 100, 100), cx)
+        });
         vcx.run_until_parked();
 
-        vcx.update(|_, cx| close_media_overlays(cx));
-        assert!(!vcx.update(|_, cx| is_media_overlay_open(cx)));
+        vcx.update(|_, cx| close_media_overlays_for_window(None, cx));
+        assert!(!vcx.update(|_, cx| is_media_overlay_open_for_window(None, cx)));
         vcx.run_until_parked();
     }
 }

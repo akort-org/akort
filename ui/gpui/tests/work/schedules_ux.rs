@@ -6,9 +6,9 @@ use std::sync::atomic::Ordering;
 use akort_client::v1;
 use akort_client::v1::scheduled_task_trigger::Kind;
 use akort_gpui::session::DesktopSession;
-use akort_gpui::views::schedules::{
-    ScheduleField, ScheduleFormDraft, TriggerKindChoice, build_upsert_request, form_errors,
-    resume_blocked, run_blocked, submit_schedule_form,
+use akort_gpui::views::schedules::{build_upsert_request, form_errors, submit_schedule_form};
+use akort_ui_session::schedule_form::{
+    ScheduleField, ScheduleFormDraft, TriggerKindChoice, resume_blocked, run_blocked,
 };
 use gpui::{Entity, Modifiers, TestAppContext, VisualTestContext};
 

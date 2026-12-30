@@ -994,8 +994,11 @@ data class PairedHostRecord(
     val pairedAtMs: Long,
     val status: HostStatus,
     val modes: HostModesRecord,
-    val retiredIntentCount: Long
-)
+    val retiredIntentCount: Long,
+    val retiredIntentsUnreadable: Boolean = false
+) {
+    val hasRetiredIntents: Boolean get() = retiredIntentsUnreadable || retiredIntentCount > 0L
+}
 
 data class PendingPairingRecord(
     val pendingId: String,

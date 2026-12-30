@@ -324,6 +324,7 @@ fn has_table(conn: &Connection, name: &str) -> bool {
 fn updater_state_json(update_id: Option<&str>, phase: v1::UpdatePhase) -> String {
     serde_json::json!({
         "revision": 4,
+        "cancel_epoch": 0,
         "policy": {
             "auto_check": true,
             "auto_stage": false,
@@ -332,8 +333,16 @@ fn updater_state_json(update_id: Option<&str>, phase: v1::UpdatePhase) -> String
             "manifest_url": null,
         },
         "phase": phase as i32,
+        "available": null,
+        "staged": null,
+        "progress": null,
+        "last_error": null,
+        "last_checked_at_ms": null,
         "active_update_id": update_id,
         "pending_target": update_id.map(|_| v1::UpdateApplyTarget::Daemon as i32),
+        "pending_desktop_handoff": null,
+        "pending_daemon_activation": null,
+        "pending_desktop_receipt": null,
     })
     .to_string()
 }
@@ -2515,6 +2524,55 @@ async fn a_real_release_tar_gz_installs_its_extracted_akortd_and_preflights_it()
         .expect("lock")
         .expect("committed lock");
     assert!(lock.activation_committed && lock.binary_swapped);
+}
+
+#[tokio::test]
+async fn a_candidate_that_cannot_use_its_shim_is_rolled_back_before_the_commit() {
+    let _serial = SERIAL.lock().await;
+    let fx = Fixture::new("bad-shim", "upd-shim");
+    let before = seed_0011_predecessor(&fx.db(), "upd-shim");
+    let shim = fx.root.0.join("missing-shim");
+    let artifact = fx.root.0.join("bad-shim.bin");
+    let launcher = format!(
+        "#!/bin/sh\nexport AKORT_SHIM_BIN='{}'\nexec '{AKORTD}' \"$@\" 2>'{}'\n",
+        shim.display(),
+        fx.root.0.join("preflight.err").display()
+    );
+    std::fs::write(&artifact, launcher).expect("artifact");
+    let hooks = LiveHooks::new(&fx, None, Preflight::Pass);
+
+    let error = run_activation(&fx.with_artifact(artifact), &hooks)
+        .await
+        .expect_err("the preflight refuses the shim");
+    assert!(error.to_string().contains("exit status: 2"), "{error}");
+    let stderr = std::fs::read_to_string(fx.root.0.join("preflight.err")).expect("stderr");
+    assert!(
+        stderr.contains("AKORT_SHIM_BIN") && stderr.contains(&shim.display().to_string()),
+        "{stderr}"
+    );
+    assert_eq!(
+        hooks.calls(),
+        [
+            "close_admission",
+            "drain:HibernateNow",
+            "record:2",
+            "release",
+            "preflight",
+            "resume_after_rollback:true",
+        ],
+        "never launched"
+    );
+    assert_eq!(
+        std::fs::read(&fx.binary).expect("binary"),
+        PREDECESSOR_BINARY
+    );
+    assert!(!fx.prev().exists());
+    assert_0011_restored(&fx, &before);
+    assert!(
+        read_update_lock_state(&fx.state_dir)
+            .expect("lock")
+            .is_none()
+    );
 }
 
 #[tokio::test]

@@ -52,7 +52,8 @@ pub static META: ProviderMeta = ProviderMeta {
 pub struct AntigravityProvider {
     config: AcpConfig,
     launch: ManagedLaunch,
-    abandoned: AbandonedHosts,
+    /// The own hosts of a held provider, whose runtime adopts none of them.
+    abandoned: Option<AbandonedHosts>,
 }
 
 impl AntigravityProvider {
@@ -87,15 +88,14 @@ impl AntigravityProvider {
             keyring,
             desktop: Desktop::of_this_process(),
         };
-        let mut roots = Vec::new();
-        if let Some(state_dir) = &settings.state_dir {
-            roots.push(HostRoot::open(state_dir, META.harness_key));
-            // A held runtime adopts none of its own hosts either, so the owner must be able to free those too.
-            if launch.keyring.held().is_some() {
-                roots.push(HostRoot::sealed(state_dir, META.harness_key));
-            }
-        }
-        let abandoned = AbandonedHosts::new(roots, config.term_grace);
+        let abandoned = settings
+            .state_dir
+            .as_ref()
+            .filter(|_| launch.keyring.held().is_some())
+            .map(|state_dir| {
+                let root = HostRoot::sealed(state_dir, META.harness_key);
+                AbandonedHosts::new(root, config.term_grace)
+            });
         Self {
             config,
             launch,
@@ -149,7 +149,7 @@ impl Provider for AntigravityProvider {
     }
 
     fn lifecycle(&self) -> Option<&dyn Lifecycle> {
-        Some(&self.abandoned)
+        self.abandoned.as_ref().map(|hosts| hosts as _)
     }
 
     fn held(&self) -> Option<&str> {

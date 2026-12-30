@@ -1,13 +1,9 @@
 //! Status, count and filter pills, role tiles and keycaps.
 
-use gpui::{
-    Div, ElementId, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
-    Styled, div, px,
-};
+use gpui::{Div, FontWeight, InteractiveElement, ParentElement, SharedString, Styled, div, px};
 
-use super::{any, icon, running_icon, sans};
+use super::{icon, sans};
 use crate::theme::{self, AgentState, RECONNECTING, Token, radius};
-use crate::v1;
 
 /// Colour family for a pill that is not an agent state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -94,19 +90,6 @@ pub fn status_badge(state: AgentState) -> Div {
     pill(state.color(), state.fill())
         .child(icon(state.icon_name(), 12.0, state.color()))
         .child(state.label())
-}
-
-pub fn status_badge_animated(id: impl Into<ElementId>, state: v1::AgentState) -> impl IntoElement {
-    let theme_state = AgentState::from_wire(Some(state as i32)).unwrap_or(AgentState::Stopped);
-    let color = theme_state.color();
-    let glyph = if state == v1::AgentState::Running {
-        any(running_icon(id, 12.0, color))
-    } else {
-        any(icon(theme_state.icon_name(), 12.0, color))
-    };
-    pill(color, theme_state.fill())
-        .child(glyph)
-        .child(theme_state.label())
 }
 
 /// The Reconnecting overlay: warn fill, reconnect text, `rotate-cw`. Decorates a state, never replaces it.

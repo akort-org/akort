@@ -267,7 +267,6 @@ pub struct CheckpointManifest {
     pub session_gen: i64,
     pub last_delivered_ordinal: i64,
     pub written_at_ms: i64,
-    #[serde(default)]
     pub turn: TurnFence,
 }
 
@@ -4153,6 +4152,25 @@ mod tests {
         let (path, _) = checkpoint_ref.rsplit_once(CHECKPOINT_HASH_TAG).unwrap();
         std::fs::write(state_dir.join(path), b"{}").unwrap();
         assert!(verify_checkpoint(&state_dir, &checkpoint_ref, &manifest).is_err());
+    }
+
+    #[test]
+    fn a_checkpoint_without_its_turn_fence_is_refused() {
+        let dir = TempDir::new("hib-ckpt-no-turn");
+        let row = handle(&key("a1", "claude", "acct"), HandleState::Hibernating);
+        let manifest = CheckpointManifest::of(&row, TurnFence::default(), 0);
+        let mut partial = serde_json::to_value(&manifest).unwrap();
+        partial.as_object_mut().unwrap().remove("turn").unwrap();
+        let body = partial.to_string();
+        let relative = format!("{CHECKPOINT_DIR}/partial.json");
+        std::fs::create_dir_all(dir.0.join(CHECKPOINT_DIR)).unwrap();
+        std::fs::write(dir.0.join(&relative), &body).unwrap();
+        let hash = hex::encode(sha2::Sha256::digest(&body));
+        let refused = read_checkpoint(&dir.0, &format!("{relative}{CHECKPOINT_HASH_TAG}{hash}"));
+        assert!(
+            matches!(&refused, Err(HibernationError::Checkpoint(why)) if why.contains("missing field `turn`")),
+            "{refused:?}"
+        );
     }
 
     async fn seed_turn_meta(daemon: &AkortDaemon, agent_id: &str) {

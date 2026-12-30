@@ -53,7 +53,6 @@ use tray::render_attached_tray;
 use crate::popout_state::PopoutLocalState;
 use crate::v1;
 use akort_ui_kit::components;
-pub use akort_ui_kit::dot_grid::DOT_PITCH;
 pub(crate) use akort_ui_kit::dot_grid::paint_dot_grid;
 use akort_ui_kit::layout::{LayoutMode, LayoutRects, Rect};
 use akort_ui_kit::perf::{
@@ -66,7 +65,7 @@ use akort_ui_kit::shortcuts::{self, ZoomIn, ZoomOut, ZoomReset};
 use akort_ui_kit::surface::{local, placed};
 use akort_ui_kit::theme::{self, AgentState, Token};
 use akort_ui_session::session::{
-    AgentAction, AgentTarget, DesktopSession, MenuAnchor, OperationalStopKind, is_watcher_paused,
+    AgentAction, AgentTarget, DesktopSession, MenuAnchor, OperationalStopKind,
     operational_stop_kind,
 };
 
@@ -572,30 +571,6 @@ pub fn tray_actions_for_stop_kind_and_watcher(
         stop_action,
         act(TrayActionKind::More, "⋯", Some("ellipsis"), false, true),
     ]
-}
-
-pub fn tray_actions_for_stop_kind(stop_kind: OperationalStopKind) -> Vec<TrayAction> {
-    tray_actions_for_stop_kind_and_watcher(stop_kind, false)
-}
-
-pub fn tray_actions_for_agent(agent: &v1::Agent) -> Vec<TrayAction> {
-    tray_actions_for_stop_kind_and_watcher(
-        operational_stop_kind(Some(agent)),
-        is_watcher_paused(agent),
-    )
-}
-
-pub fn tray_actions(role_key: &str, state: AgentState, _compact: bool) -> Vec<TrayAction> {
-    let stop_kind = if role_key == "watcher" {
-        OperationalStopKind::Watcher
-    } else if role_key == "lead" || role_key == "coordinator" {
-        OperationalStopKind::Subtree
-    } else {
-        OperationalStopKind::SingleAgent
-    };
-    let watcher_paused = stop_kind == OperationalStopKind::Watcher
-        && matches!(state, AgentState::Queued | AgentState::Stopped);
-    tray_actions_for_stop_kind_and_watcher(stop_kind, watcher_paused)
 }
 
 /// Edges stay neutral; only a running child colours its edge, and the active path thickens.
@@ -2256,10 +2231,26 @@ fn paint_edges(
 mod tests {
     use super::*;
     use akort_ui_kit::layout::compute_layout_with_split;
+    use akort_ui_session::session::is_watcher_paused;
+
+    fn tray(agent: &v1::Agent) -> Vec<TrayAction> {
+        tray_actions_for_stop_kind_and_watcher(
+            operational_stop_kind(Some(agent)),
+            is_watcher_paused(agent),
+        )
+    }
+
+    fn tray_of(role_key: &str, state: v1::AgentState) -> Vec<TrayAction> {
+        tray(&v1::Agent {
+            role_key: role_key.to_owned(),
+            state: Some(state as i32),
+            ..Default::default()
+        })
+    }
 
     #[test]
     fn hover_tray_has_exactly_three_everyday_actions_per_role() {
-        let worker = tray_actions("worker", AgentState::Running, false);
+        let worker = tray_of("worker", v1::AgentState::Running);
         assert_eq!(
             worker.iter().map(|a| a.kind).collect::<Vec<_>>(),
             vec![
@@ -2273,7 +2264,7 @@ mod tests {
         assert!(worker[1].danger);
         assert!(worker[2].separator_before);
 
-        let lead = tray_actions("lead", AgentState::Running, true);
+        let lead = tray_of("lead", v1::AgentState::Running);
         assert_eq!(
             lead.iter().map(|a| a.kind).collect::<Vec<_>>(),
             vec![
@@ -2285,7 +2276,7 @@ mod tests {
         assert_eq!(lead[1].label, "Stop subtree");
         assert!(lead[1].danger);
 
-        let watcher = tray_actions("watcher", AgentState::Waiting, false);
+        let watcher = tray_of("watcher", v1::AgentState::Waiting);
         assert_eq!(
             watcher.iter().map(|a| a.kind).collect::<Vec<_>>(),
             vec![
@@ -2298,7 +2289,7 @@ mod tests {
         assert_eq!(watcher[1].icon, Some("pause"));
         assert!(!watcher[1].danger);
 
-        let paused_watcher = tray_actions("watcher", AgentState::Stopped, false);
+        let paused_watcher = tray_of("watcher", v1::AgentState::Stopped);
         assert_eq!(
             paused_watcher.iter().map(|a| a.kind).collect::<Vec<_>>(),
             vec![
@@ -2311,23 +2302,13 @@ mod tests {
         assert_eq!(paused_watcher[1].icon, Some("play"));
         assert!(!paused_watcher[1].danger);
 
-        let queued_watcher = v1::Agent {
-            role_key: "watcher".to_owned(),
-            state: Some(v1::AgentState::Queued as i32),
-            ..Default::default()
-        };
-        let queued_actions = tray_actions_for_agent(&queued_watcher);
+        let queued_actions = tray_of("watcher", v1::AgentState::Queued);
         assert_eq!(queued_actions[1].kind, TrayActionKind::Resume);
         assert_eq!(queued_actions[1].label, "Resume");
         assert_eq!(queued_actions[1].icon, Some("play"));
         assert!(!queued_actions[1].danger);
 
-        let active_watcher = v1::Agent {
-            role_key: "watcher".to_owned(),
-            state: Some(v1::AgentState::Waiting as i32),
-            ..Default::default()
-        };
-        let active_actions = tray_actions_for_agent(&active_watcher);
+        let active_actions = tray_of("watcher", v1::AgentState::Waiting);
         assert_eq!(active_actions[1].kind, TrayActionKind::Pause);
         assert_eq!(active_actions[1].label, "Pause");
         assert_eq!(active_actions[1].icon, Some("pause"));
@@ -2337,8 +2318,7 @@ mod tests {
             child_count: 2,
             ..Default::default()
         };
-        let parent_actions =
-            tray_actions_for_stop_kind(operational_stop_kind(Some(&parent_worker)));
+        let parent_actions = tray(&parent_worker);
         assert_eq!(parent_actions[1].kind, TrayActionKind::StopSubtree);
     }
 

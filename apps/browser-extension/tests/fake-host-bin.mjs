@@ -81,7 +81,6 @@ const pendingHostStops = new Map();
 const invalidReplies = [];
 let helloReceived = false;
 let bindCounter = 0;
-let bindMode = "binding";
 let holdNextBind = false;
 let heldBind = null;
 let hostInvokeCounter = 0;
@@ -89,7 +88,6 @@ let hostStopCounter = 0;
 let controlCounter = 0;
 let closing = false;
 let controlFd = null;
-if (process.argv.includes("--bind-receipt-result-id")) bindMode = "receipt_result_id";
 
 class HostError extends Error {
   constructor(code, message) {
@@ -322,16 +320,6 @@ function handleHello(msg) {
 
 function buildBindReply(id, bindingId, requested, assigned) {
   const binding = clone(assigned);
-  if (bindMode === "receipt_result_id") {
-    // Receipt.result is proto common.proto Ref { id }; omit binding so extraction must use receipt.result.id.
-    return {
-      v: PROTOCOL_VERSION,
-      id,
-      type: "result",
-      outcome: "ok",
-      receipt: { result: { id: bindingId }, status: "bound" },
-    };
-  }
   return {
     v: PROTOCOL_VERSION,
     id,
@@ -653,7 +641,6 @@ function snapshot() {
   return {
     hello_received: helloReceived,
     bind_counter: bindCounter,
-    bind_mode: bindMode,
     held_bind: heldBind ? { id: heldBind.id, binding_id: heldBind.bindingId } : null,
     invalid_replies: clone(invalidReplies),
     bindings: [...bindings.values()].map((entry) => ({ state: entry.state, binding: clone(entry.binding) })),
@@ -664,13 +651,6 @@ function snapshot() {
 function handleControl(msg) {
   if (!isPlainObject(msg)) return { ok: false, error: { code: "bad_json", message: "control message must be an object" } };
   if (msg.action === "snapshot") return { ok: true, snapshot: snapshot() };
-  if (msg.action === "set_bind_mode") {
-    if (msg.mode !== "binding" && msg.mode !== "receipt_result_id") {
-      return { ok: false, error: { code: "bad_json", message: `unknown bind mode ${JSON.stringify(msg.mode)}` } };
-    }
-    bindMode = msg.mode;
-    return { ok: true };
-  }
   if (msg.action === "hold_next_bind") {
     holdNextBind = true;
     return { ok: true };

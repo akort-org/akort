@@ -125,15 +125,6 @@ impl DesktopSession {
         }
     }
 
-    pub fn open_context_menu(
-        &mut self,
-        agent_id: String,
-        position: (f32, f32),
-        cx: &mut Context<Self>,
-    ) {
-        self.open_context_menu_in_window(agent_id, position, None, cx);
-    }
-
     pub fn open_context_menu_in_window(
         &mut self,
         agent_id: String,
@@ -153,15 +144,6 @@ impl DesktopSession {
             window_id,
         });
         cx.notify();
-    }
-
-    pub fn open_context_menu_for_target(
-        &mut self,
-        target: AgentTarget,
-        anchor: MenuAnchor,
-        cx: &mut Context<Self>,
-    ) {
-        self.open_context_menu_for_target_in_window(target, anchor, None, cx);
     }
 
     pub fn open_context_menu_for_target_in_window(

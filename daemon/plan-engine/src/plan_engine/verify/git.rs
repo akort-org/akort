@@ -1,5 +1,4 @@
 //! Pinned `git diff --raw` / `-p` invocations for one verify attempt, under an address-space limit.
-#![allow(dead_code)]
 
 use std::cell::RefCell;
 use std::io::{self, BufRead, BufReader, Read};

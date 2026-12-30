@@ -973,6 +973,7 @@ pub struct PersistedPolicy {
     #[doc(hidden)]
     pub drain_grace_secs: u32,
     #[doc(hidden)]
+    #[serde(deserialize_with = "Option::deserialize")]
     pub manifest_url: Option<String>,
 }
 
@@ -1018,7 +1019,6 @@ pub struct PersistedCandidate {
     pub size_bytes: u64,
     changelog: String,
     url: String,
-    #[serde(default)]
     signed_manifest_json: String,
 }
 
@@ -1103,7 +1103,6 @@ pub struct PersistedProgress {
 pub struct PersistedUpdateState {
     #[doc(hidden)]
     pub revision: u64,
-    #[serde(default)]
     #[doc(hidden)]
     pub cancel_epoch: u64,
     #[doc(hidden)]
@@ -1111,27 +1110,34 @@ pub struct PersistedUpdateState {
     #[doc(hidden)]
     pub phase: i32,
     #[doc(hidden)]
+    #[serde(deserialize_with = "Option::deserialize")]
     pub available: Option<PersistedCandidate>,
     #[doc(hidden)]
+    #[serde(deserialize_with = "Option::deserialize")]
     pub staged: Option<PersistedCandidate>,
     #[doc(hidden)]
+    #[serde(deserialize_with = "Option::deserialize")]
     pub progress: Option<PersistedProgress>,
     #[doc(hidden)]
+    #[serde(deserialize_with = "Option::deserialize")]
     pub last_error: Option<String>,
     #[doc(hidden)]
+    #[serde(deserialize_with = "Option::deserialize")]
     pub last_checked_at_ms: Option<i64>,
     #[doc(hidden)]
+    #[serde(deserialize_with = "Option::deserialize")]
     pub active_update_id: Option<String>,
     #[doc(hidden)]
+    #[serde(deserialize_with = "Option::deserialize")]
     pub pending_target: Option<i32>,
-    #[serde(default)]
     #[doc(hidden)]
+    #[serde(deserialize_with = "Option::deserialize")]
     pub pending_desktop_handoff: Option<DesktopHandoffRecord>,
-    #[serde(default)]
     #[doc(hidden)]
+    #[serde(deserialize_with = "Option::deserialize")]
     pub pending_daemon_activation: Option<PendingDaemonActivation>,
-    #[serde(default)]
     #[doc(hidden)]
+    #[serde(deserialize_with = "Option::deserialize")]
     pub pending_desktop_receipt: Option<PendingUpdateReceipt>,
 }
 
@@ -2330,9 +2336,36 @@ pub mod test_support;
 #[cfg(test)]
 mod tests {
     use super::test_support::{
-        TempDir, draining_state, handoff_record, plant_handoff, test_verify_options,
+        TempDir, candidate, draining_state, handoff_record, plant_handoff, test_verify_options,
     };
     use super::*;
+
+    #[test]
+    fn an_updater_state_missing_any_field_is_refused() {
+        let conn = Connection::open_in_memory().expect("db");
+        conn.execute_batch("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+            .expect("meta");
+        let store = |body: &serde_json::Value| {
+            storage::set_meta(&conn, UPDATER_STATE_META_KEY, &body.to_string()).expect("set");
+            read_persisted_state(&conn)
+        };
+        let state = PersistedUpdateState {
+            available: Some(candidate("9.0.0")),
+            ..draining_state("upd-1")
+        };
+        let written = serde_json::to_value(&state).expect("json");
+        let read = store(&written).expect("a complete state reads");
+        assert_eq!(serde_json::to_value(&read).expect("json"), written);
+        for pointer in ["", "/policy", "/available"] {
+            let object = written.pointer(pointer).and_then(|v| v.as_object());
+            for key in object.expect("object").keys() {
+                let mut body = written.clone();
+                let object = body.pointer_mut(pointer).and_then(|v| v.as_object_mut());
+                object.expect("object").remove(key);
+                assert!(store(&body).is_err(), "without {pointer}/{key}");
+            }
+        }
+    }
 
     #[test]
     fn a_cancel_that_committed_first_aborts_a_claimed_dispatch() {

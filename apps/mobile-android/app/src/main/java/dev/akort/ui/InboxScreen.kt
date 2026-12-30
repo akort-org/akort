@@ -113,7 +113,7 @@ fun InboxScreen(
     val showGatesGrants = filter == InboxFilter.All || filter == InboxFilter.GatesGrants
     val showOutbox = state.pendingOutbox.isNotEmpty() ||
         state.isEnvironmentDisconnected ||
-        state.pairedHosts.any { it.retiredIntentCount > 0 }
+        state.pairedHosts.any { it.hasRetiredIntents }
     val hasSectionContent = (showModelPolicies && state.modelApprovalPolicies.isNotEmpty()) ||
         (showBrowserBindings && state.tabBindings.isNotEmpty()) ||
         (showGatesGrants && (state.designGates.isNotEmpty() || state.threadReadGrants.isNotEmpty() || state.planAdoptions.isNotEmpty()))

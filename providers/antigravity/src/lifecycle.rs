@@ -1,4 +1,4 @@
-//! Lets the owner free a session whose host is never adopted again, such as one an older build ran on the user's own login.
+//! Lets the owner free a session whose host is never adopted again.
 
 use std::path::Path;
 use std::time::Duration;
@@ -26,8 +26,8 @@ struct OldBinding {
 }
 
 pub(crate) struct AbandonedHosts {
-    /// Only roots whose hosts no runtime uses: both sides would rewrite the same binding file.
-    roots: Vec<HostRoot>,
+    /// Only a root whose hosts no runtime uses: both sides would rewrite the same binding file.
+    root: HostRoot,
     /// One retirement at a time: each rewrites the host's whole binding file.
     retiring: tokio::sync::Mutex<()>,
     /// How long a host may take to exit after SIGTERM.
@@ -35,26 +35,21 @@ pub(crate) struct AbandonedHosts {
 }
 
 impl AbandonedHosts {
-    pub(crate) fn new(roots: Vec<HostRoot>, grace: Duration) -> Self {
+    pub(crate) fn new(root: HostRoot, grace: Duration) -> Self {
         Self {
-            roots,
+            root,
             retiring: tokio::sync::Mutex::new(()),
             grace,
         }
     }
 
     /// The host folder `binding` names, only when it is an abandoned one that `key` may own.
-    fn host_folder(
-        &self,
-        key: &SessionKey,
-        binding: &SessionBinding,
-    ) -> Option<(&HostRoot, HostFolder)> {
+    fn host_folder(&self, key: &SessionKey, binding: &SessionBinding) -> Option<HostFolder> {
         let uri = binding.control_channel_uri.as_deref()?;
         let own = [shared_slot(&key.account_key), session_slot(key)];
-        self.roots
-            .iter()
-            .find_map(|root| Some((root, root.parse(uri)?)))
-            .filter(|(_, folder)| own.contains(&folder.slot))
+        self.root
+            .parse(uri)
+            .filter(|folder| own.contains(&folder.slot))
     }
 
     async fn retire(
@@ -69,11 +64,11 @@ impl AbandonedHosts {
                 "antigravity: {detail}; refusing to retire the session"
             ))
         };
-        let (root, folder) = self
+        let folder = self
             .host_folder(key, binding)
             .ok_or_else(|| mismatch("the binding names no abandoned host of this account"))?;
         let _one_at_a_time = self.retiring.lock().await;
-        root.check(&folder)?;
+        self.root.check(&folder)?;
         let dir = folder.path;
         let process: HostRecord = read(&dir.join(HOST_FILE))?
             .ok_or_else(|| PoolError::Unverified("antigravity: the host has no record".into()))?;

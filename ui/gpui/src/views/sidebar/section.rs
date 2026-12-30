@@ -16,7 +16,6 @@ use crate::views::shell::ShellUiState;
 use akort_ui_kit::components;
 use akort_ui_kit::theme::{self, AgentState, radius};
 use akort_ui_session::favicon_cache::{FaviconCache, FaviconSurface};
-use akort_ui_session::projects_cache;
 use akort_ui_session::session::DesktopSession;
 
 /// What every row needs besides its own data.
@@ -211,7 +210,7 @@ fn render_list_header(
         if in_drawer {
             s.set_drawer_open(false, cx);
         }
-        projects_cache::open_create_project_flow(s, cx);
+        s.open_create_project_flow(cx);
     }));
     let (f_color, f_tip) = if filter_active {
         (theme::ACCENT, "Show all threads")
@@ -277,7 +276,7 @@ fn render_new_project(view: &RailView, cx: &mut Context<DesktopSession>) -> AnyE
             if in_drawer {
                 s.set_drawer_open(false, cx);
             }
-            projects_cache::open_create_project_flow(s, cx);
+            s.open_create_project_flow(cx);
         }))
         .into_any_element()
 }

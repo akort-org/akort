@@ -1,35 +1,11 @@
 use crate::store::StoreSnapshot;
 use crate::store::bounded::{
-    BoundedRow, SelectRows, admit_rows, check_row, install_rows, replace_subset_admitted, rid,
-    upsert_bounded,
+    BoundedRow, SelectRows, admit_rows, install_rows, replace_subset_admitted, rid,
 };
 use crate::store::scoped_rows::ScopedRow;
-use crate::store::validate::require_text;
-use crate::{ClientError, v1};
+use crate::v1;
 
 impl StoreSnapshot {
-    fn replace_scoped<T: ScopedRow>(
-        &mut self,
-        field: &'static str,
-        scope: &str,
-        rows: Vec<T>,
-    ) -> Result<(), ClientError> {
-        require_text(field, scope)?;
-        for row in &rows {
-            check_row(row)?;
-            if row.scope_id() != scope {
-                return Err(ClientError::InvalidArgument(format!(
-                    "{} belongs to {} {}, not {scope}",
-                    T::KIND,
-                    field,
-                    row.scope_id()
-                )));
-            }
-        }
-        replace_subset_admitted(T::select(self), |row| row.scope_id() == scope, rows);
-        Ok(())
-    }
-
     /// Admits a listed scoped page: counts malformed and foreign rows, then replaces the scope or merges.
     pub(in crate::store) fn install_scoped<T: ScopedRow>(
         &mut self,
@@ -53,66 +29,6 @@ impl StoreSnapshot {
             _ => install_rows(map, rows.clone(), replace),
         }
         rows
-    }
-
-    pub fn apply_pr_check(&mut self, check: v1::PrCheck) -> Result<(), ClientError> {
-        upsert_bounded(&mut self.pr_checks, check)
-    }
-
-    pub fn replace_pr_checks(
-        &mut self,
-        pr_id: &str,
-        rows: Vec<v1::PrCheck>,
-    ) -> Result<(), ClientError> {
-        self.replace_scoped("pr_id", pr_id, rows)
-    }
-
-    pub fn apply_pr_thread(&mut self, thread: v1::ReviewThread) -> Result<(), ClientError> {
-        upsert_bounded(&mut self.pr_threads, thread)
-    }
-
-    pub fn replace_pr_threads(
-        &mut self,
-        pr_id: &str,
-        rows: Vec<v1::ReviewThread>,
-    ) -> Result<(), ClientError> {
-        self.replace_scoped("pr_id", pr_id, rows)
-    }
-
-    pub fn apply_pr_change(&mut self, file: v1::ChangedFile) -> Result<(), ClientError> {
-        upsert_bounded(&mut self.pr_changes, file)
-    }
-
-    pub fn replace_pr_changes(
-        &mut self,
-        pr_id: &str,
-        rows: Vec<v1::ChangedFile>,
-    ) -> Result<(), ClientError> {
-        self.replace_scoped("pr_id", pr_id, rows)
-    }
-
-    pub fn apply_pr_hunk(&mut self, hunk: v1::Hunk) -> Result<(), ClientError> {
-        upsert_bounded(&mut self.pr_hunks, hunk)
-    }
-
-    pub fn replace_pr_hunks(
-        &mut self,
-        file_id: &str,
-        rows: Vec<v1::Hunk>,
-    ) -> Result<(), ClientError> {
-        self.replace_scoped("file_id", file_id, rows)
-    }
-
-    pub fn apply_marker(&mut self, marker: v1::Marker) -> Result<(), ClientError> {
-        upsert_bounded(&mut self.markers, marker)
-    }
-
-    pub fn replace_thread_markers(
-        &mut self,
-        thread_id: &str,
-        rows: Vec<v1::Marker>,
-    ) -> Result<(), ClientError> {
-        self.replace_scoped("thread_id", thread_id, rows)
     }
 
     pub fn pr_checks(&self, pr_id: &str) -> Vec<&v1::PrCheck> {

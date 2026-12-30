@@ -184,7 +184,7 @@ pub async fn set_lane(fx: &Fx, lane_state: &'static str) {
 
 /// The process ledger of `command_id` on `d1`.
 pub fn ledger(fx: &Fx, command_id: &str) -> impl ProcLedger + use<> {
-    CommandLedger::new(&fx.daemon, command_id, "d1")
+    CommandLedger::new(&fx.daemon, command_id, Some("d1"))
 }
 
 /// How many launchers `dispatch_id` holds; `None` once the last one has left.
