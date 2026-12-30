@@ -857,8 +857,9 @@ struct MetaProbe {
 }
 
 /// The daemon's `mesh::forward` allowlist; Owner-only, wave/scope and tab-binding commands stay local.
-const FORWARDABLE_METHODS: [&str; 36] = [
+const FORWARDABLE_METHODS: [&str; 37] = [
     "/akort.v1.MissionService/StageBatch",
+    "/akort.v1.ProjectService/UpsertProject",
     "/akort.v1.MissionService/PreviewImport",
     "/akort.v1.MissionService/StageImport",
     "/akort.v1.MissionService/CommitImport",
@@ -1496,7 +1497,7 @@ mod tests {
             );
             allowed += usize::from(daemon.is_some());
         }
-        assert_eq!((rpcs.len(), allowed), (116, 38));
+        assert_eq!((rpcs.len(), allowed), (111, 37));
         assert!(
             FORWARDABLE_METHODS
                 .iter()
