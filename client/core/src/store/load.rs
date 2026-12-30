@@ -11,11 +11,11 @@ use crate::sync::{Collection, SyncAction};
 use crate::v1::event::Change;
 use crate::{ClientError, v1};
 
-/// An optional Wave 4 read the peer does not serve, or keeps owner-only for this viewer, hydrates nothing.
+/// A read the host keeps owner-only for this viewer hydrates nothing; any other error fails the load.
 pub(super) fn optional<T>(result: Result<T, ClientError>) -> Result<Option<T>, ClientError> {
     match result {
         Ok(value) => Ok(Some(value)),
-        Err(ClientError::IncompatibleProtocol(_) | ClientError::Unauthorized(_)) => Ok(None),
+        Err(ClientError::Unauthorized(_)) => Ok(None),
         Err(error) => Err(error),
     }
 }

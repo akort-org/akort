@@ -43,7 +43,6 @@ impl Inner {
                     stream_epoch: epoch.clone().unwrap_or_default(),
                     cursor: cut,
                 }),
-                anchor_id: None,
                 direction: Some(direction as i32),
                 filter: spec.filter.clone(),
             })

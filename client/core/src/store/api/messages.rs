@@ -7,18 +7,45 @@ use crate::{ClientError, v1};
 
 impl AkortStore {
     pub fn queue_message(&self, thread_id: &str, text: &str) -> Rpc<v1::Receipt> {
+        self.queue_message_fenced(thread_id, text, None, 0, 0)
+    }
+
+    /// Queues a message; a non-zero fence must still match, and a given `client_request_id` replays that request.
+    pub fn queue_message_fenced(
+        &self,
+        thread_id: &str,
+        text: &str,
+        client_request_id: Option<String>,
+        expected_revision: u64,
+        owner_epoch: u64,
+    ) -> Rpc<v1::Receipt> {
+        if let Some(id) = &client_request_id
+            && let Err(error) = require_text("client_request_id", id)
+        {
+            return Box::pin(async move { Err(error) });
+        }
         let store = self.clone();
         let (thread_id, text) = (thread_id.to_owned(), text.to_owned());
         let target = self.thread_target(&thread_id);
-        let mut request = v1::QueueRequest {
-            meta: self.meta(target.clone(), 0),
-            message_ref: None,
+        let fenced = v1::Target {
+            owner_epoch,
+            ..target.clone()
+        };
+        let mut request = v1::SendRequest {
+            meta: Some(v1::CommandMeta {
+                client_request_id: client_request_id.unwrap_or_default(),
+                target: Some(fenced),
+                expected_revision,
+                device_id: self.inner.scope.device_id.clone(),
+            }),
+            delivery_mode: Some(v1::SendDeliveryMode::Queue as i32),
+            ..Default::default()
         };
         let preview = PendingPreview::Queue {
             thread_id,
             text: text.clone(),
         };
-        let shown = self.show(&mut request.meta, "queue", preview);
+        let shown = self.show(&mut request.meta, "send", preview);
         Box::pin(async move {
             let stage_target = if target.mission_id.is_some() && target.entity_id.is_some() {
                 target
@@ -33,7 +60,7 @@ impl AkortStore {
                 )
                 .await?;
             request.message_ref = Some(message_ref);
-            Inner::submit_shown(shown, Command::Queue(request)).await
+            Inner::submit_shown(shown, Command::Send(request)).await
         })
     }
 
@@ -61,6 +88,7 @@ impl AkortStore {
                 delivery_mode: None,
                 fresh_context: false,
                 expected_turn_id: None,
+                attachment_refs: Vec::new(),
             };
             store.submit(Command::Send(request)).await
         })
@@ -214,7 +242,7 @@ impl AkortStore {
     ) -> Rpc<v1::Receipt> {
         let built = require_text("thread_id", thread_id).and_then(|()| {
             let meta = self.meta(self.thread_target(thread_id), 0);
-            Command::send_with_attachments(meta, message_ref, attachment_refs)
+            Command::send_with_options(meta, message_ref, Vec::new(), None, false, attachment_refs)
         });
         self.submit_built(built)
     }
@@ -226,40 +254,10 @@ impl AkortStore {
         text: &str,
         attachment_refs: Vec<v1::Ref>,
     ) -> Rpc<v1::Receipt> {
-        let store = self.clone();
-        let (thread_id, text) = (thread_id.to_owned(), text.to_owned());
-        Box::pin(async move {
-            require_text("thread_id", &thread_id)?;
-            let target = store.thread_target(&thread_id);
-            // A placeholder body ref lets the command builder validate the attachments before staging.
-            let placeholder = v1::Ref {
-                kind: "staged".into(),
-                id: "pending".into(),
-                ..Default::default()
-            };
-            Command::send_with_attachments(
-                store.meta(target.clone(), 0),
-                placeholder,
-                attachment_refs.clone(),
-            )?;
-            let stage_target = if target.mission_id.is_some() && target.entity_id.is_some() {
-                target.clone()
-            } else {
-                store.target()
-            };
-            let message_ref = store
-                .stage_for(
-                    v1::StagePurpose::MessageBody,
-                    stage_target,
-                    text.into_bytes(),
-                )
-                .await?;
-            let command = Command::send_with_attachments(
-                store.meta(target, 0),
-                message_ref,
-                attachment_refs,
-            )?;
-            store.submit(command).await
-        })
+        let options = SendOptions {
+            attachment_refs,
+            ..Default::default()
+        };
+        self.send_message_with_options(thread_id, text, options)
     }
 }

@@ -11,13 +11,6 @@ use crate::store::{AkortStore, PagedList};
 use crate::v1;
 
 impl AkortStore {
-    pub fn create_project(&self, workspace_ref: v1::Ref) -> Rpc<v1::Receipt> {
-        self.submit_built(Command::create_project(
-            self.meta(self.target(), 0),
-            workspace_ref,
-        ))
-    }
-
     pub fn set_project_repo(&self, project_id: &str, repo_root: &str) -> Rpc<v1::Receipt> {
         let meta = self.meta(self.project_target(project_id), 0);
         self.submit_built(Command::set_project_repo(meta, project_id, repo_root))

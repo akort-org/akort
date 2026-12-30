@@ -53,6 +53,11 @@ impl AkortStore {
                 let mut state = inner.state.lock();
                 for intent in local.intents.values() {
                     let Some(command) = Command::decode(&intent.method, &intent.payload) else {
+                        tracing::error!(
+                            method = %intent.method,
+                            client_request_id = %intent.client_request_id,
+                            "a stored command cannot be read; it stays on the device and is not sent"
+                        );
                         continue;
                     };
                     let pending = PendingCommand {

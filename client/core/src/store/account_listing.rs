@@ -33,11 +33,9 @@ pub(super) async fn list_account_sources(
             async move {
                 let mut answer = call.await;
                 if is_first {
-                    let listed = answer
-                        .as_mut()
-                        .map(|response| std::mem::take(&mut response.providers))
-                        .map_err(|error| &*error);
-                    *providers.lock() = ProviderListing::of_first_page(listed);
+                    let (listing, checked) = ProviderListing::take_from_first_page(answer);
+                    *providers.lock() = listing;
+                    answer = checked;
                 }
                 let response = answer?;
                 if let Some(reported) = response.accounts_root {

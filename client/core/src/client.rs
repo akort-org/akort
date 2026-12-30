@@ -127,7 +127,6 @@ macro_rules! for_each_unary_rpc {
     ($callback:ident) => {
         $callback! {
             mission_service_client::MissionServiceClient {
-                list_projects(ListProjectsRequest) -> ListProjectsResponse;
                 list_imports(ListImportsRequest) -> ListImportsResponse;
                 list_import_items(ListImportItemsRequest) -> ListImportItemsResponse;
                 list_missions(ListMissionsRequest) -> ListMissionsResponse;
@@ -145,7 +144,6 @@ macro_rules! for_each_unary_rpc {
                 list_thread_read_grants(ListThreadReadGrantsRequest) -> ListThreadReadGrantsResponse;
                 stage_batch(StageBatchRequest) -> Receipt;
                 get_receipt(ReceiptQuery) -> ReceiptLookup;
-                create_project(CreateProjectRequest) -> Receipt;
                 preview_import(PreviewImportRequest) -> Receipt;
                 stage_import(StageImportRequest) -> Receipt;
                 commit_import(CommitImportRequest) -> Receipt;
@@ -154,7 +152,6 @@ macro_rules! for_each_unary_rpc {
                 create_mission(CreateMissionRequest) -> Receipt;
                 archive_mission(ArchiveMissionRequest) -> Receipt;
                 send(SendRequest) -> Receipt;
-                queue(QueueRequest) -> Receipt;
                 edit_queue(EditQueueRequest) -> Receipt;
                 steer(SteerRequest) -> Receipt;
                 answer_request(AnswerRequestRequest) -> Receipt;
@@ -169,7 +166,6 @@ macro_rules! for_each_unary_rpc {
             tree_service_client::TreeServiceClient {
                 list_subtree(ListSubtreeRequest) -> ListSubtreeResponse;
                 list_ancestors(ListAncestorsRequest) -> ListAncestorsResponse;
-                list_folded_milestones(ListFoldedMilestonesRequest) -> ListFoldedMilestonesResponse;
                 list_wave_members(ListWaveMembersRequest) -> ListWaveMembersResponse;
                 list_watchers(ListWatchersRequest) -> ListWatchersResponse;
                 list_watcher_runs(ListWatcherRunsRequest) -> ListWatcherRunsResponse;
@@ -196,7 +192,6 @@ macro_rules! for_each_unary_rpc {
             plan_service_client::PlanServiceClient {
                 list_nodes(ListNodesRequest) -> ListNodesResponse;
                 list_edges(ListEdgesRequest) -> ListEdgesResponse;
-                list_delta(ListDeltaRequest) -> ListDeltaResponse;
                 list_findings(ListFindingsRequest) -> ListFindingsResponse;
                 list_milestones(ListMilestonesRequest) -> ListMilestonesResponse;
                 list_milestone_range(ListMilestoneRangeRequest) -> ListMilestoneRangeResponse;
@@ -287,8 +282,6 @@ macro_rules! for_each_unary_rpc {
                 list_waiters(ListWaitersRequest) -> ListWaitersResponse;
                 list_host_receipts(ListHostReceiptsRequest) -> ListHostReceiptsResponse;
                 list_handoffs(ListHandoffsRequest) -> ListHandoffsResponse;
-                begin_pairing(BeginPairingRequest) -> Receipt;
-                pair_device(PairDeviceRequest) -> Receipt;
                 revoke_device(RevokeDeviceRequest) -> Receipt;
                 link_environment(LinkEnvironmentRequest) -> Receipt;
                 unlink_environment(UnlinkEnvironmentRequest) -> Receipt;
@@ -350,7 +343,6 @@ macro_rules! for_each_extended_unary_rpc {
                 render_design_preview => render_design_preview(RenderDesignPreviewRequest) -> RenderDesignPreviewResponse;
             }
             mission_service_client::MissionServiceClient {
-                send_with_attachments => send_with_attachments(SendWithAttachmentsRequest) -> Receipt;
                 rename_mission => rename_mission(RenameMissionRequest) -> Receipt;
                 regenerate_mission_title => regenerate_mission_title(RegenerateMissionTitleRequest) -> Receipt;
                 clear_context => clear_context(ClearContextRequest) -> Receipt;
@@ -1082,10 +1074,6 @@ mod tests {
             (
                 "render_design_preview",
                 "/akort.v1.ArtifactService/RenderDesignPreview",
-            ),
-            (
-                "send_with_attachments",
-                "/akort.v1.MissionService/SendWithAttachments",
             ),
             ("rename_mission", "/akort.v1.MissionService/RenameMission"),
             (

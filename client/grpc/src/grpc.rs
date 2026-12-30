@@ -3911,7 +3911,7 @@ mod tests {
                     "{result:?}"
                 );
             };
-            refused(pairing.list_projects(Default::default()).await.map(drop));
+            refused(pairing.list_missions(Default::default()).await.map(drop));
             refused(pairing.get_host_pins(Default::default()).await.map(drop));
             refused(
                 pairing

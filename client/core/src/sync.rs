@@ -507,7 +507,7 @@ impl InterestTable {
             Some(ServerFrameKind::Delta(delta)) => self.on_delta(delta),
             Some(ServerFrameKind::Gap(gap)) => self.on_gap(gap),
             Some(ServerFrameKind::CaughtUp(caught_up)) => self.on_caught_up(caught_up),
-            Some(ServerFrameKind::Metrics(_)) | None => Vec::new(),
+            None => Vec::new(),
         }
     }
 

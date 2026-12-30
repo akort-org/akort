@@ -25,8 +25,6 @@ const GENERATION_KEY: &str = "provider_listing";
 pub enum ProviderListing {
     #[default]
     Unloaded,
-    /// The host runs an Akort that does not list its providers.
-    HostTooOld,
     /// This device may not manage accounts on the host.
     Denied,
     Ready {
@@ -42,7 +40,7 @@ impl ProviderListing {
     pub fn providers(&self) -> &[v1::ProviderDescriptor] {
         match self {
             Self::Ready { providers, .. } => providers,
-            Self::Unloaded | Self::HostTooOld | Self::Denied => &[],
+            Self::Unloaded | Self::Denied => &[],
         }
     }
 
@@ -60,34 +58,35 @@ impl ProviderListing {
             })
     }
 
-    /// What the first page of account sources says; `None` when its error says nothing about providers.
-    pub(super) fn of_first_page(
-        answer: Result<Vec<v1::ProviderDescriptor>, &ClientError>,
-    ) -> Option<Self> {
+    /// Takes the providers out of the first page of account sources; a page without any is an error.
+    pub(super) fn take_from_first_page(
+        answer: Result<v1::ListAccountSourcesResponse, ClientError>,
+    ) -> (
+        Option<Self>,
+        Result<v1::ListAccountSourcesResponse, ClientError>,
+    ) {
         match answer {
-            Ok(rows) if rows.is_empty() => {
+            Ok(page) if page.providers.is_empty() => {
                 tracing::warn!(
                     event = "provider_catalog_missing",
-                    "the host lists no providers; it runs an older Akort"
+                    "the host listed no providers"
                 );
-                Some(Self::HostTooOld)
+                let error =
+                    ClientError::IncompatibleProtocol("the host listed no providers".into());
+                (None, Err(error))
             }
-            Ok(rows) => Some(admit_descriptors(rows)),
-            Err(ClientError::IncompatibleProtocol(_)) => {
-                tracing::warn!(
-                    event = "provider_catalog_missing",
-                    "the host does not serve account sources; it runs an older Akort"
-                );
-                Some(Self::HostTooOld)
+            Ok(mut page) => {
+                let rows = std::mem::take(&mut page.providers);
+                (Some(admit_descriptors(rows)), Ok(page))
             }
-            Err(ClientError::Unauthorized(_)) => {
+            Err(error @ ClientError::Unauthorized(_)) => {
                 tracing::warn!(
                     event = "provider_catalog_denied",
                     "this device may not list the host's providers"
                 );
-                Some(Self::Denied)
+                (Some(Self::Denied), Err(error))
             }
-            Err(_) => None,
+            Err(error) => (None, Err(error)),
         }
     }
 }

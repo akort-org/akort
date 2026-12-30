@@ -88,24 +88,14 @@ impl SendOptions {
         meta: Option<v1::CommandMeta>,
         message_ref: v1::Ref,
     ) -> Result<Command, ClientError> {
-        let command = if self.attachment_refs.is_empty() {
-            Command::send_with_options(
-                meta,
-                message_ref,
-                self.citations,
-                self.delivery_mode,
-                self.fresh_context,
-            )
-        } else {
-            Command::send_with_attachments_and_options(
-                meta,
-                message_ref,
-                self.attachment_refs,
-                self.citations,
-                self.delivery_mode,
-                self.fresh_context,
-            )
-        }?;
+        let command = Command::send_with_options(
+            meta,
+            message_ref,
+            self.citations,
+            self.delivery_mode,
+            self.fresh_context,
+            self.attachment_refs,
+        )?;
         match self.expected_turn_id {
             Some(turn_id) => command.expecting_turn(turn_id),
             None => Ok(command),
