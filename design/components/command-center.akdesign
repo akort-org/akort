@@ -75,9 +75,9 @@ component-set "Trigger" id="cc.trigger" w=hug h=hug layout=column gap=$tok.space
       text "4" id="cc.trigger.open.fail.count" font="JetBrains Mono" color=$tok.state.rose auto-resize=width-and-height text-style=@tok.app-counter
     }
     rect "Trigger Open Div 2" id="cc.trigger.open.div-2" w=1 h=14 fill=$tok.border.card
-    frame "Trigger Open Work" id="cc.trigger.open.work" w=hug h=20 layout=row items=center gap=$tok.space.xs px=$tok.space.xs {
+    frame "Trigger Open Work" id="cc.trigger.open.work" w=hug h=20 layout=row items=center gap=$tok.space.snug px=$tok.space.xs {
       icon "loader" id="cc.trigger.open.work.icon" size=13 color=$tok.state.running
-      text "4" id="cc.trigger.open.work.count" font="JetBrains Mono" color=$tok.state.running auto-resize=width-and-height text-style=@tok.app-counter
+      text "Importing Codex" id="cc.trigger.open.work.label" max-w=160 font="Inter" color=$tok.text.body auto-resize=width-and-height-truncate max-lines=1 text-style=@tok.app-meta
     }
   }
 }
@@ -145,8 +145,8 @@ component-set "DrawerThread" id="cc.thread" w=hug h=hug layout=column gap=$tok.s
     frame "Thread Idle Lead" id="cc.thread.idle.lead" w=fill h=hug layout=row items=center gap=$tok.space.sm {
       ellipse "Thread Idle Dot" id="cc.thread.idle.dot" w=7 h=7 fill=$tok.state.running
       frame "Thread Idle Copy" id="cc.thread.idle.copy" w=fill h=hug layout=column gap=$tok.space.hair {
-        text "Search ranking" id="cc.thread.idle.title" w=fill h=hug font="Inter" color=$tok.text.ink auto-resize=height text-style=@tok.app-title
-        text "4 agents working, 1 waiting" id="cc.thread.idle.summary" w=fill h=hug font="Inter" color=$tok.text.muted auto-resize=height text-style=@tok.app-meta
+        text "Search ranking" id="cc.thread.idle.title" w=fill h=hug font="Inter" color=$tok.text.ink auto-resize=height-truncate max-lines=1 text-style=@tok.app-title
+        text "4 agents working, 1 waiting" id="cc.thread.idle.summary" w=fill h=hug font="Inter" color=$tok.text.muted auto-resize=height-truncate max-lines=1 text-style=@tok.app-meta
       }
     }
   }
@@ -154,8 +154,8 @@ component-set "DrawerThread" id="cc.thread" w=hug h=hug layout=column gap=$tok.s
     frame "Thread Hover Lead" id="cc.thread.hover.lead" w=fill h=hug layout=row items=center gap=$tok.space.sm {
       ellipse "Thread Hover Dot" id="cc.thread.hover.dot" w=7 h=7 fill=$tok.state.running
       frame "Thread Hover Copy" id="cc.thread.hover.copy" w=fill h=hug layout=column gap=$tok.space.hair {
-        text "Search ranking" id="cc.thread.hover.title" w=fill h=hug font="Inter" color=$tok.text.ink auto-resize=height text-style=@tok.app-title
-        text "4 agents working, 1 waiting" id="cc.thread.hover.summary" w=fill h=hug font="Inter" color=$tok.text.muted auto-resize=height text-style=@tok.app-meta
+        text "Search ranking" id="cc.thread.hover.title" w=fill h=hug font="Inter" color=$tok.text.ink auto-resize=height-truncate max-lines=1 text-style=@tok.app-title
+        text "4 agents working, 1 waiting" id="cc.thread.hover.summary" w=fill h=hug font="Inter" color=$tok.text.muted auto-resize=height-truncate max-lines=1 text-style=@tok.app-meta
       }
     }
     frame "Thread Hover Actions" id="cc.thread.hover.actions" w=hug h=hug layout=row items=center gap=$tok.space.xs {
@@ -225,7 +225,8 @@ component-set "DrawerEvent" id="cc.event" w=hug h=hug layout=column gap=$tok.spa
 }
 component "Drawer" id="cc.drawer" w=420 h=886 layout=column strokes-in-layout=true fill=$tok.bg.tonal stroke-weights=[0, 0, 0, 1] {
   stroke $tok.border.hover
-  shadow x=-8 y=0 blur=24 spread=0 color=$tok.bg.canvas/60%
+  shadow x=0 y=10 blur=15 spread=-3 color=$tok.bg.canvas/10%
+  shadow x=0 y=4 blur=6 spread=-4 color=$tok.bg.canvas/10%
   frame "Drawer Header" id="cc.drawer.header" w=fill h=44 layout=row justify=between items=center px=$tok.space.lg pb=$tok.space.line strokes-in-layout=true stroke-weights=[0, 0, 1, 0] {
     stroke $tok.border.hairline
     text "Command Center" id="cc.drawer.title" font="Inter" color=$tok.text.ink auto-resize=width-and-height text-style=@tok.app-heading
@@ -267,7 +268,7 @@ component "Drawer" id="cc.drawer" w=420 h=886 layout=column strokes-in-layout=tr
       instance "cc.thread.idle" id="cc.drawer.ongoing.live" {
         override "cc.thread.idle.dot" fill=$tok.state.needs-you
         override "cc.thread.idle.title" text="Live courier tracking"
-        override "cc.thread.idle.summary" text="18 agents working, 6 waiting, 1 waiting for you"
+        override "cc.thread.idle.summary" text="18 agents working, 6 waiting, 1 queued, 1 waiting for you"
       }
       instance "cc.thread.hover" id="cc.drawer.ongoing.search"
       instance "cc.thread.idle" id="cc.drawer.ongoing.usage" {
