@@ -1088,8 +1088,6 @@ public protocol MobileSessionProtocol: AnyObject, Sendable {
     
     func answerRequest(requestId: String, answer: MobileRequestAnswer) throws  -> MobileReceipt
     
-    func flushOutbox() throws  -> [MobileReceipt]
-    
     func listDevicesPage(pageSize: UInt32, pageToken: String) throws  -> MobileDevicesPage
     
     func listMarkersPage(threadId: String, pageToken: String?) throws  -> MobileMarkersPage
@@ -1109,11 +1107,6 @@ public protocol MobileSessionProtocol: AnyObject, Sendable {
     
     func pauseTree(missionId: String) throws  -> MobileReceipt
     
-    /**
-     * Queues a message with explicit `expected_revision` and `owner_epoch` fences persisted in the outbox.
-     */
-    func queueMessageFenced(threadId: String, text: String, expectedRevision: UInt64, ownerEpoch: UInt64) throws  -> MobileReceipt
-    
     func registerPushToken(platform: MobilePushPlatform, token: String, privacy: MobilePushPrivacy) throws  -> MobileReceipt
     
     /**
@@ -1124,8 +1117,6 @@ public protocol MobileSessionProtocol: AnyObject, Sendable {
     func resumeTree(missionId: String) throws  -> MobileReceipt
     
     func revokeDevice(deviceId: String) throws  -> MobileReceipt
-    
-    func sendMessage(threadId: String, text: String) throws  -> MobileReceipt
     
     func setAccountStatus(harnessId: String, accountId: String, status: MobileAccountLifecycleStatus, drainPolicy: MobileAccountDrainPolicy) throws  -> MobileReceipt
     
@@ -1152,6 +1143,21 @@ public protocol MobileSessionProtocol: AnyObject, Sendable {
     func searchDocs(projectId: String, query: String, kind: MobileDocKind?, pageSize: UInt32, pageToken: String) throws  -> MobileDocsSearchPage
     
     func upsertDoc(projectId: String, relPath: String, markdown: String, expectedRevision: UInt64) throws  -> MobileReceipt
+    
+    /**
+     * Sends what the outbox holds and returns the receipts; what stays behind carries its error in the snapshot.
+     */
+    func flushOutbox() throws  -> [MobileReceipt]
+    
+    /**
+     * Queues a message fenced on the mission's current owner; after any receipt the outbox or the host has it, an error means that neither does.
+     */
+    func queueMessageFenced(environmentId: String, threadId: String, text: String, clientRequestId: String) throws  -> MobileReceipt
+    
+    /**
+     * Sends a message now; `environment_id` is the host it was written for, and any other host refuses it.
+     */
+    func sendMessage(environmentId: String, threadId: String, text: String) throws  -> MobileReceipt
     
     func close() 
     
@@ -1359,15 +1365,6 @@ open func answerRequest(requestId: String, answer: MobileRequestAnswer)throws  -
 })
 }
     
-open func flushOutbox()throws  -> [MobileReceipt]  {
-    return try  FfiConverterSequenceTypeMobileReceipt.lift(try rustCallWithError(FfiConverterTypeMobileError_lift) {
-        uniffiCallStatus in
-    uniffi_akort_mobile_ffi_fn_method_mobilesession_flush_outbox(
-            self.uniffiCloneHandle(),uniffiCallStatus
-    )
-})
-}
-    
 open func listDevicesPage(pageSize: UInt32, pageToken: String)throws  -> MobileDevicesPage  {
     return try  FfiConverterTypeMobileDevicesPage_lift(try rustCallWithError(FfiConverterTypeMobileError_lift) {
         uniffiCallStatus in
@@ -1468,22 +1465,6 @@ open func pauseTree(missionId: String)throws  -> MobileReceipt  {
 })
 }
     
-    /**
-     * Queues a message with explicit `expected_revision` and `owner_epoch` fences persisted in the outbox.
-     */
-open func queueMessageFenced(threadId: String, text: String, expectedRevision: UInt64, ownerEpoch: UInt64)throws  -> MobileReceipt  {
-    return try  FfiConverterTypeMobileReceipt_lift(try rustCallWithError(FfiConverterTypeMobileError_lift) {
-        uniffiCallStatus in
-    uniffi_akort_mobile_ffi_fn_method_mobilesession_queue_message_fenced(
-            self.uniffiCloneHandle(),
-        FfiConverterString.lower(threadId),
-        FfiConverterString.lower(text),
-        FfiConverterUInt64.lower(expectedRevision),
-        FfiConverterUInt64.lower(ownerEpoch),uniffiCallStatus
-    )
-})
-}
-    
 open func registerPushToken(platform: MobilePushPlatform, token: String, privacy: MobilePushPrivacy)throws  -> MobileReceipt  {
     return try  FfiConverterTypeMobileReceipt_lift(try rustCallWithError(FfiConverterTypeMobileError_lift) {
         uniffiCallStatus in
@@ -1527,17 +1508,6 @@ open func revokeDevice(deviceId: String)throws  -> MobileReceipt  {
     uniffi_akort_mobile_ffi_fn_method_mobilesession_revoke_device(
             self.uniffiCloneHandle(),
         FfiConverterString.lower(deviceId),uniffiCallStatus
-    )
-})
-}
-    
-open func sendMessage(threadId: String, text: String)throws  -> MobileReceipt  {
-    return try  FfiConverterTypeMobileReceipt_lift(try rustCallWithError(FfiConverterTypeMobileError_lift) {
-        uniffiCallStatus in
-    uniffi_akort_mobile_ffi_fn_method_mobilesession_send_message(
-            self.uniffiCloneHandle(),
-        FfiConverterString.lower(threadId),
-        FfiConverterString.lower(text),uniffiCallStatus
     )
 })
 }
@@ -1694,6 +1664,49 @@ open func upsertDoc(projectId: String, relPath: String, markdown: String, expect
         FfiConverterString.lower(relPath),
         FfiConverterString.lower(markdown),
         FfiConverterUInt64.lower(expectedRevision),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Sends what the outbox holds and returns the receipts; what stays behind carries its error in the snapshot.
+     */
+open func flushOutbox()throws  -> [MobileReceipt]  {
+    return try  FfiConverterSequenceTypeMobileReceipt.lift(try rustCallWithError(FfiConverterTypeMobileError_lift) {
+        uniffiCallStatus in
+    uniffi_akort_mobile_ffi_fn_method_mobilesession_flush_outbox(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Queues a message fenced on the mission's current owner; after any receipt the outbox or the host has it, an error means that neither does.
+     */
+open func queueMessageFenced(environmentId: String, threadId: String, text: String, clientRequestId: String)throws  -> MobileReceipt  {
+    return try  FfiConverterTypeMobileReceipt_lift(try rustCallWithError(FfiConverterTypeMobileError_lift) {
+        uniffiCallStatus in
+    uniffi_akort_mobile_ffi_fn_method_mobilesession_queue_message_fenced(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(environmentId),
+        FfiConverterString.lower(threadId),
+        FfiConverterString.lower(text),
+        FfiConverterString.lower(clientRequestId),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Sends a message now; `environment_id` is the host it was written for, and any other host refuses it.
+     */
+open func sendMessage(environmentId: String, threadId: String, text: String)throws  -> MobileReceipt  {
+    return try  FfiConverterTypeMobileReceipt_lift(try rustCallWithError(FfiConverterTypeMobileError_lift) {
+        uniffiCallStatus in
+    uniffi_akort_mobile_ffi_fn_method_mobilesession_send_message(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(environmentId),
+        FfiConverterString.lower(threadId),
+        FfiConverterString.lower(text),uniffiCallStatus
     )
 })
 }
@@ -4906,17 +4919,10 @@ public struct MobileMission: Equatable, Hashable {
     public var requestCount: UInt64
     public var staleSinceMs: Int64?
     public var archived: Bool
-    /**
-     * The mission's current owner generation; `queue_message_fenced` takes it so a change of owner refuses the draft.
-     */
-    public var ownerEpoch: UInt64
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(id: String, revision: UInt64, projectId: String, rootId: String, title: String, pausePhase: String, runningCount: UInt64, waitingCount: UInt64, needsYouCount: UInt64, queuedCount: UInt64, doneCount: UInt64, failedCount: UInt64, stoppedCount: UInt64, requestCount: UInt64, staleSinceMs: Int64?, archived: Bool, 
-        /**
-         * The mission's current owner generation; `queue_message_fenced` takes it so a change of owner refuses the draft.
-         */ownerEpoch: UInt64) {
+    public init(id: String, revision: UInt64, projectId: String, rootId: String, title: String, pausePhase: String, runningCount: UInt64, waitingCount: UInt64, needsYouCount: UInt64, queuedCount: UInt64, doneCount: UInt64, failedCount: UInt64, stoppedCount: UInt64, requestCount: UInt64, staleSinceMs: Int64?, archived: Bool) {
         self.id = id
         self.revision = revision
         self.projectId = projectId
@@ -4933,7 +4939,6 @@ public struct MobileMission: Equatable, Hashable {
         self.requestCount = requestCount
         self.staleSinceMs = staleSinceMs
         self.archived = archived
-        self.ownerEpoch = ownerEpoch
     }
 
     
@@ -4967,8 +4972,7 @@ public struct FfiConverterTypeMobileMission: FfiConverterRustBuffer {
                 stoppedCount: FfiConverterUInt64.read(from: &buf), 
                 requestCount: FfiConverterUInt64.read(from: &buf), 
                 staleSinceMs: FfiConverterOptionInt64.read(from: &buf), 
-                archived: FfiConverterBool.read(from: &buf), 
-                ownerEpoch: FfiConverterUInt64.read(from: &buf)
+                archived: FfiConverterBool.read(from: &buf)
         )
     }
 
@@ -4989,7 +4993,6 @@ public struct FfiConverterTypeMobileMission: FfiConverterRustBuffer {
         FfiConverterUInt64.write(value.requestCount, into: &buf)
         FfiConverterOptionInt64.write(value.staleSinceMs, into: &buf)
         FfiConverterBool.write(value.archived, into: &buf)
-        FfiConverterUInt64.write(value.ownerEpoch, into: &buf)
     }
 }
 
@@ -5504,13 +5507,20 @@ public struct MobileOutboxEntry: Equatable, Hashable {
      * Why the host refused the message; it is never sent again and waits for the user to discard it.
      */
     public var refusedCode: String?
+    /**
+     * Why the last attempt did not settle the message; the next flush tries again.
+     */
+    public var sendError: String?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
     public init(clientRequestId: String, threadId: String, body: String, createdAtMs: Int64, environmentId: String, deviceId: String, 
         /**
          * Why the host refused the message; it is never sent again and waits for the user to discard it.
-         */refusedCode: String?) {
+         */refusedCode: String?, 
+        /**
+         * Why the last attempt did not settle the message; the next flush tries again.
+         */sendError: String?) {
         self.clientRequestId = clientRequestId
         self.threadId = threadId
         self.body = body
@@ -5518,6 +5528,7 @@ public struct MobileOutboxEntry: Equatable, Hashable {
         self.environmentId = environmentId
         self.deviceId = deviceId
         self.refusedCode = refusedCode
+        self.sendError = sendError
     }
 
     
@@ -5542,7 +5553,8 @@ public struct FfiConverterTypeMobileOutboxEntry: FfiConverterRustBuffer {
                 createdAtMs: FfiConverterInt64.read(from: &buf), 
                 environmentId: FfiConverterString.read(from: &buf), 
                 deviceId: FfiConverterString.read(from: &buf), 
-                refusedCode: FfiConverterOptionString.read(from: &buf)
+                refusedCode: FfiConverterOptionString.read(from: &buf), 
+                sendError: FfiConverterOptionString.read(from: &buf)
         )
     }
 
@@ -5554,6 +5566,7 @@ public struct FfiConverterTypeMobileOutboxEntry: FfiConverterRustBuffer {
         FfiConverterString.write(value.environmentId, into: &buf)
         FfiConverterString.write(value.deviceId, into: &buf)
         FfiConverterOptionString.write(value.refusedCode, into: &buf)
+        FfiConverterOptionString.write(value.sendError, into: &buf)
     }
 }
 
@@ -6612,6 +6625,10 @@ public struct MobileSnapshot: Equatable, Hashable {
     public var fallbackPolicies: [MobileFallbackPolicy]
     public var environments: [MobileEnvironmentRow]
     public var outbox: [MobileOutboxEntry]
+    /**
+     * Why the outbox as a whole, or a request in it that is not a draft, could not be settled.
+     */
+    public var outboxError: String?
     public var accountSources: [MobileAccountSourceRow]
     public var modelApprovalPolicies: [MobileModelApprovalPolicy]
     public var designGates: [MobileDesignGate]
@@ -6631,7 +6648,10 @@ public struct MobileSnapshot: Equatable, Hashable {
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(revision: UInt64, environmentId: String, connection: MobileConnectionState, isOffline: Bool, missions: [MobileMission], agents: [MobileAgentRow], needsYou: [MobileNeedsYouRequest], recoveryBanner: MobileRecoveryBatch?, recoveryOutcomes: [MobileRecoveryLeadOutcome], accounts: [MobileAccountRow], fallbackPolicies: [MobileFallbackPolicy], environments: [MobileEnvironmentRow], outbox: [MobileOutboxEntry], accountSources: [MobileAccountSourceRow], modelApprovalPolicies: [MobileModelApprovalPolicy], designGates: [MobileDesignGate], designArtifacts: [MobileDesignArtifact], planAdoptions: [MobilePlanAdoption], threadReadGrants: [MobileThreadReadGrant], tabBindings: [MobileBrowserTabBinding], updateStatus: MobileUpdateStatus?, 
+    public init(revision: UInt64, environmentId: String, connection: MobileConnectionState, isOffline: Bool, missions: [MobileMission], agents: [MobileAgentRow], needsYou: [MobileNeedsYouRequest], recoveryBanner: MobileRecoveryBatch?, recoveryOutcomes: [MobileRecoveryLeadOutcome], accounts: [MobileAccountRow], fallbackPolicies: [MobileFallbackPolicy], environments: [MobileEnvironmentRow], outbox: [MobileOutboxEntry], 
+        /**
+         * Why the outbox as a whole, or a request in it that is not a draft, could not be settled.
+         */outboxError: String?, accountSources: [MobileAccountSourceRow], modelApprovalPolicies: [MobileModelApprovalPolicy], designGates: [MobileDesignGate], designArtifacts: [MobileDesignArtifact], planAdoptions: [MobilePlanAdoption], threadReadGrants: [MobileThreadReadGrant], tabBindings: [MobileBrowserTabBinding], updateStatus: MobileUpdateStatus?, 
         /**
          * Live harnesses; capability columns stay `Unknown` until `refresh_harness_capabilities` fetches them.
          */harnesses: [MobileHarnessRow], missionRoiSummaries: [MobileMissionRoiSummary], delegationEfficiency: MobileDelegationEfficiency, staleCollections: [String], truncated: Bool) {
@@ -6648,6 +6668,7 @@ public struct MobileSnapshot: Equatable, Hashable {
         self.fallbackPolicies = fallbackPolicies
         self.environments = environments
         self.outbox = outbox
+        self.outboxError = outboxError
         self.accountSources = accountSources
         self.modelApprovalPolicies = modelApprovalPolicies
         self.designGates = designGates
@@ -6692,6 +6713,7 @@ public struct FfiConverterTypeMobileSnapshot: FfiConverterRustBuffer {
                 fallbackPolicies: FfiConverterSequenceTypeMobileFallbackPolicy.read(from: &buf), 
                 environments: FfiConverterSequenceTypeMobileEnvironmentRow.read(from: &buf), 
                 outbox: FfiConverterSequenceTypeMobileOutboxEntry.read(from: &buf), 
+                outboxError: FfiConverterOptionString.read(from: &buf), 
                 accountSources: FfiConverterSequenceTypeMobileAccountSourceRow.read(from: &buf), 
                 modelApprovalPolicies: FfiConverterSequenceTypeMobileModelApprovalPolicy.read(from: &buf), 
                 designGates: FfiConverterSequenceTypeMobileDesignGate.read(from: &buf), 
@@ -6722,6 +6744,7 @@ public struct FfiConverterTypeMobileSnapshot: FfiConverterRustBuffer {
         FfiConverterSequenceTypeMobileFallbackPolicy.write(value.fallbackPolicies, into: &buf)
         FfiConverterSequenceTypeMobileEnvironmentRow.write(value.environments, into: &buf)
         FfiConverterSequenceTypeMobileOutboxEntry.write(value.outbox, into: &buf)
+        FfiConverterOptionString.write(value.outboxError, into: &buf)
         FfiConverterSequenceTypeMobileAccountSourceRow.write(value.accountSources, into: &buf)
         FfiConverterSequenceTypeMobileModelApprovalPolicy.write(value.modelApprovalPolicies, into: &buf)
         FfiConverterSequenceTypeMobileDesignGate.write(value.designGates, into: &buf)
@@ -12725,6 +12748,16 @@ public func parseDeepLink(url: String)throws  -> MobileDeepLinkTarget  {
     )
 })
 }
+/**
+ * A request id for one message; the apps make it at the tap and keep it until the message settles.
+ */
+public func newRequestId() -> String  {
+    return try!  FfiConverterString.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_akort_mobile_ffi_fn_func_new_request_id(uniffiCallStatus
+    )
+})
+}
 
 private enum InitializationResult {
     case ok
@@ -12742,6 +12775,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.contractVersionMismatch
     }
     if (uniffi_akort_mobile_ffi_checksum_func_parse_deep_link() != 64835) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_akort_mobile_ffi_checksum_func_new_request_id() != 16387) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_akort_mobile_ffi_checksum_method_mobilehosts_begin_pairing_qr() != 31734) {
@@ -12792,9 +12828,6 @@ private let initializationResult: InitializationResult = {
     if (uniffi_akort_mobile_ffi_checksum_method_mobilesession_answer_request() != 19656) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_akort_mobile_ffi_checksum_method_mobilesession_flush_outbox() != 32612) {
-        return InitializationResult.apiChecksumMismatch
-    }
     if (uniffi_akort_mobile_ffi_checksum_method_mobilesession_list_devices_page() != 21510) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -12819,9 +12852,6 @@ private let initializationResult: InitializationResult = {
     if (uniffi_akort_mobile_ffi_checksum_method_mobilesession_pause_tree() != 38012) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_akort_mobile_ffi_checksum_method_mobilesession_queue_message_fenced() != 40493) {
-        return InitializationResult.apiChecksumMismatch
-    }
     if (uniffi_akort_mobile_ffi_checksum_method_mobilesession_register_push_token() != 63044) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -12832,9 +12862,6 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_akort_mobile_ffi_checksum_method_mobilesession_revoke_device() != 34843) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_akort_mobile_ffi_checksum_method_mobilesession_send_message() != 18118) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_akort_mobile_ffi_checksum_method_mobilesession_set_account_status() != 56855) {
@@ -12874,6 +12901,15 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_akort_mobile_ffi_checksum_method_mobilesession_upsert_doc() != 50176) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_akort_mobile_ffi_checksum_method_mobilesession_flush_outbox() != 48804) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_akort_mobile_ffi_checksum_method_mobilesession_queue_message_fenced() != 36449) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_akort_mobile_ffi_checksum_method_mobilesession_send_message() != 34970) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_akort_mobile_ffi_checksum_method_mobilesession_close() != 36599) {
