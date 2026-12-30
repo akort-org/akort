@@ -600,7 +600,15 @@ fn fresh_state_reaches_create_project_without_demo_seed(cx: &mut TestAppContext)
         Arc::new(MemoryDeviceStorage::new()),
     );
     let session = cx.new(|cx| {
-        DesktopSession::new(rt.clone(), store, shadow, "Fresh", String::new(), false, cx)
+        DesktopSession::new(
+            rt.clone(),
+            store.clone(),
+            shadow,
+            "Fresh",
+            String::new(),
+            false,
+            cx,
+        )
     });
 
     session.read_with(cx, |s, _| {
@@ -656,26 +664,32 @@ fn fresh_state_reaches_create_project_without_demo_seed(cx: &mut TestAppContext)
             }
         };
 
-    session.update(cx, |s, cx| {
-        s.create_project(workspace("repo_binding", "repo"), cx);
-    });
-    wait_until(cx, "the refusal of a reserved kind", &|s| {
-        s.last_error.is_some()
-    });
-    session.update(cx, |s, _| {
-        s.last_error = None;
-        assert!(created(s, "repo").is_none());
-    });
-
+    let refused = rt
+        .block_on(store.create_project(workspace("repo_binding", "repo")))
+        .expect("the host answers");
+    assert_eq!(
+        refused.phase,
+        Some(v1::ReceiptPhase::Rejected as i32),
+        "a reserved kind is refused"
+    );
     let fresh_path = temp.path_str();
-    session.update(cx, |s, cx| {
-        s.create_project(workspace("workspace", &fresh_path), cx);
-    });
+    let accepted = rt
+        .block_on(store.create_project(workspace("workspace", &fresh_path)))
+        .expect("the host answers");
+    assert_eq!(
+        accepted.phase,
+        Some(v1::ReceiptPhase::Completed as i32),
+        "{accepted:?}"
+    );
+    // Folds in an earlier listing first: a refresh is skipped while one is in flight.
+    cx.run_until_parked();
+    session.update(cx, DesktopSession::refresh_projects);
     wait_until(cx, "the created project", &|s| {
-        s.last_error.is_some() || created(s, &fresh_path).is_some()
+        created(s, &fresh_path).is_some()
     });
     session.read_with(cx, |s, _| {
         assert_eq!(s.last_error, None);
+        assert!(created(s, "repo").is_none());
         let project = created(s, &fresh_path).expect("the created project is listed");
         assert_eq!(
             project.workspace_ref,
